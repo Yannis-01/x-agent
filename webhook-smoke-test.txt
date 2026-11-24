@@ -1,1 +1,2 @@
 GitCode merge request webhook smoke test.
+Verify signed GitCode merge request update delivery.
