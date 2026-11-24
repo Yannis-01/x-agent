@@ -22,6 +22,7 @@ impl Plugin for SqliteStoragePlugin {
     }
 
     fn prepare(&self, config: Self::Config) -> Result<Self::Input, Self::PrepareError> {
+        // 启动编排已校验并选择主库或只读副本。发布复用该连接及它的健康状态。
         Ok(Arc::new(config))
     }
 

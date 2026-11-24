@@ -251,6 +251,7 @@ impl<'a, P: KernelModelProvider, G: KernelTextGateway> Kernel<'a, P, G> {
         allow_tools: bool,
     ) -> Result<KernelOutcome, KernelRunError> {
         loop {
+            // 续跑从检查点指定的待执行调用继续，已经进入消息历史的工具结果直接供模型使用。
             if let Some((call, approval_id)) = pending.take() {
                 execution.check_model_capacity()?;
                 let feedback = match self
@@ -317,6 +318,7 @@ impl<'a, P: KernelModelProvider, G: KernelTextGateway> Kernel<'a, P, G> {
             remaining_cost_micros: usage.remaining_cost(limits),
         };
         let version = execution.turn.state_version;
+        // 先验证 Provider 和请求边界，再扣减预算。实际调用前记录扣减后的持久预算位置。
         self.provider
             .preflight(&request, &call)
             .map_err(|category| execution.error(category))?;

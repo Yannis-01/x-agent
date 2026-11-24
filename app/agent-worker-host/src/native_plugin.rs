@@ -18,6 +18,7 @@ use tonic::Status;
 
 pub struct WorkerHostPlugin;
 
+/// 提供当前宿主代次的会话入口。已接纳会话计入退役时的排空屏障。
 pub struct WorkerHostService {
     generation: Arc<WorkerHostGeneration>,
 }
@@ -84,6 +85,7 @@ impl Plugin for WorkerHostPlugin {
             active: Mutex::new(0),
             idle: Notify::new(),
         });
+        // 先登记排空责任，再发布入口，保证任何可用实例都拥有对应的清理动作。
         let owned = Arc::clone(&generation);
         ctx.effect(move || async move {
             owned.drain().await;
