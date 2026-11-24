@@ -7,3 +7,4 @@ Verify a successful Jenkins run removes its own temporary inline review.
 Run the temporary inline review cleanup test again on a fresh commit.
 Verify that a new source commit passes the revised Jenkins webhook filter.
 Verify that a simulated failure retains the inline review and adds the build log.
+Verify that the failed build log can be downloaded as a GitCode review attachment.
