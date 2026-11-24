@@ -1,0 +1,93 @@
+name: CodeAgent capacity baseline
+
+on:
+  schedule:
+    - cron: '29 3 1 * *'
+  workflow_dispatch:
+  pull_request:
+    paths: &capacity_paths
+      - '.github/workflows/capacity.yml'
+      - 'Cargo.*'
+      - 'app/agent-app/**'
+      - 'app/agent-capability-gateway/**'
+      - 'app/agent-config/**'
+      - 'kernel/agent-contracts/**'
+      - 'kernel/cordis-kernel/**'
+      - 'app/agent-executor/**'
+      - 'kernel/agent-kernel/**'
+      - 'app/agent-plugin-manager/**'
+      - 'app/agent-recovery/**'
+      - 'clients/agent-local-credentials/**'
+      - 'plugins/agent-plugins-memory/**'
+      - 'plugins/agent-plugins-model/**'
+      - 'plugins/agent-plugins-policy/**'
+      - 'plugins/agent-plugins-tool/**'
+      - 'app/agent-server/**'
+      - 'plugins/agent-storage-sqlite/**'
+      - 'app/agent-wasm-host/**'
+      - 'app/agent-worker-host/**'
+      - 'app/agent-worker-protocol/**'
+      - 'migrations/**'
+      - 'proto/**'
+  push:
+    branches: [main, master]
+    paths: *capacity_paths
+
+permissions:
+  contents: read
+
+jobs:
+  loopback:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup update stable --no-self-update
+      - name: Measure cold readiness and 32 simultaneous event connections
+        env:
+          CODEAGENT_CAPACITY_EVIDENCE: ${{ runner.temp }}/codeagent-capacity.json
+        run: cargo +stable test --release --locked -p agent-server --test model_stream_signals capacity::measures_local_api_and_streaming_fanout -- --ignored --exact --nocapture
+      - name: Measure SQLite writes, event append and snapshots
+        env:
+          CODEAGENT_STORAGE_CAPACITY_EVIDENCE: ${{ runner.temp }}/codeagent-storage-capacity.json
+        run: cargo +stable test --release --locked -p agent-storage-sqlite --test storage_capacity measures_sqlite_event_append_and_snapshots -- --ignored --exact --nocapture
+      - name: Compare serial and parallel Session turns
+        env:
+          CODEAGENT_TURN_CAPACITY_EVIDENCE: ${{ runner.temp }}/codeagent-turn-capacity.json
+        run: cargo +stable test --release --locked -p agent-server --test model_stream_signals turn_capacity::measures_serial_and_parallel_turns -- --ignored --exact --nocapture
+      - name: Require all measurement reports
+        shell: pwsh
+        run: |
+          $reports = 'codeagent-capacity.json', 'codeagent-storage-capacity.json', 'codeagent-turn-capacity.json'
+          foreach ($report in $reports) {
+            $file = Get-Item -LiteralPath (Join-Path $env:RUNNER_TEMP $report)
+            if ($file.Length -le 0) { throw "Empty capacity report $report" }
+          }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: codeagent-capacity-${{ matrix.os }}
+          path: |
+            ${{ runner.temp }}/codeagent-capacity.json
+            ${{ runner.temp }}/codeagent-storage-capacity.json
+            ${{ runner.temp }}/codeagent-turn-capacity.json
+          if-no-files-found: error
+
+  worker:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup update stable --no-self-update
+      - name: Measure signed Worker startup, blue-green switch and drain
+        env:
+          CODEAGENT_WORKER_CAPACITY_EVIDENCE: ${{ runner.temp }}/codeagent-worker-capacity.json
+        run: cargo +stable test --release --locked -p agent-server --test worker_startup windows::runtime_tool::capacity::measures_signed_worker_blue_green_and_drain -- --ignored --exact --nocapture
+      - uses: actions/upload-artifact@v4
+        with:
+          name: codeagent-worker-capacity-windows
+          path: ${{ runner.temp }}/codeagent-worker-capacity.json
+          if-no-files-found: error

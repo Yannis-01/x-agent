@@ -1,0 +1,68 @@
+{
+  "$id": "https://codeagent/schemas/codeagent/v1/plugin/CertificationReport.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "CertificationReport",
+  "version": "1.0.0",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["format_version", "report_id", "subject", "checks"],
+  "properties": {
+    "format_version": {"const": 1},
+    "report_id": {"$ref": "#/$defs/identifier"},
+    "subject": {"$ref": "#/$defs/subject"},
+    "checks": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["manifest_signature_and_protocol", "permission_isolation", "locked_dependency_review", "runtime_invocation", "fault_recovery"],
+      "properties": {
+        "manifest_signature_and_protocol": {"const": true},
+        "permission_isolation": {"const": true},
+        "locked_dependency_review": {"const": true},
+        "runtime_invocation": {"const": true},
+        "fault_recovery": {"const": true}
+      }
+    }
+  },
+  "$defs": {
+    "identifier": {"type": "string", "pattern": "^[A-Za-z0-9_.-]{1,128}$"},
+    "label": {"type": "string", "minLength": 1, "maxLength": 256},
+    "version_label": {"type": "string", "minLength": 5, "maxLength": 128},
+    "sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+    "subject": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["artifact", "environment", "permissions_sha256", "risk"],
+      "properties": {
+        "artifact": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["plugin_id", "plugin_version", "plugin_key_id", "manifest_sha256", "package_sha256", "signature_sha256"],
+          "properties": {
+            "plugin_id": {"$ref": "#/$defs/label"},
+            "plugin_version": {"$ref": "#/$defs/version_label"},
+            "plugin_key_id": {"$ref": "#/$defs/label"},
+            "manifest_sha256": {"$ref": "#/$defs/sha256"},
+            "package_sha256": {"$ref": "#/$defs/sha256"},
+            "signature_sha256": {"$ref": "#/$defs/sha256"}
+          }
+        },
+        "environment": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["dependency_lock_sha256", "runtime_lock_sha256", "host_api", "protocol", "target", "runtime"],
+          "properties": {
+            "dependency_lock_sha256": {"$ref": "#/$defs/sha256"},
+            "runtime_lock_sha256": {"$ref": "#/$defs/sha256"},
+            "host_api": {"$ref": "#/$defs/version_label"},
+            "protocol": {"$ref": "#/$defs/label"},
+            "target": {"$ref": "#/$defs/label"},
+            "runtime": {"enum": ["worker", "wasm"]}
+          }
+        },
+        "permissions_sha256": {"$ref": "#/$defs/sha256"},
+        "risk": {"enum": ["low", "medium", "high", "critical"]}
+      }
+    }
+  },
+  "x-codeagent-compatibility": {"additive_fields_optional": true, "breaking_fields_require_major": true}
+}

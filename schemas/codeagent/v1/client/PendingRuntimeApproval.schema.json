@@ -1,0 +1,31 @@
+{
+  "$id": "https://codeagent/schemas/codeagent/v1/client/PendingRuntimeApproval.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "PendingRuntimeApproval",
+  "version": "1.0.0",
+  "description": "会话当前运行时审批的脱敏摘要。查询没有待处理审批时单独返回 null。",
+  "type": "object",
+  "required": ["approval_id", "session_id", "turn_id", "turn_state_version", "expires_at", "plugin_id", "plugin_version", "capability", "action", "risk", "permissions", "parameter_digest"],
+  "properties": {
+    "approval_id": { "type": "string", "pattern": "^approval-turn-[0-9a-f]{32}(?![\\s\\S])" },
+    "session_id": { "type": "string", "minLength": 1 },
+    "turn_id": { "type": "string", "minLength": 1 },
+    "turn_state_version": { "type": "integer", "minimum": 0, "maximum": 9223372036854775807 },
+    "expires_at": { "type": "integer", "minimum": 1 },
+    "plugin_id": { "$ref": "#/$defs/display_id" },
+    "plugin_version": { "$ref": "#/$defs/display_id" },
+    "capability": { "$ref": "#/$defs/display_id" },
+    "action": { "$ref": "#/$defs/display_id" },
+    "risk": { "enum": ["high", "critical"] },
+    "permissions": { "type": "array", "items": { "$ref": "#/$defs/display_id" }, "uniqueItems": true },
+    "parameter_digest": { "type": "string", "pattern": "^[0-9a-f]{64}(?![\\s\\S])" }
+  },
+  "$defs": {
+    "display_id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[A-Za-z0-9._:+-]+(?![\\s\\S])" }
+  },
+  "additionalProperties": false,
+  "x-codeagent-compatibility": {
+    "additive_fields_optional": true,
+    "breaking_fields_require_major": true
+  }
+}

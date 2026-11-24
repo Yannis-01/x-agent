@@ -1,0 +1,19 @@
+syntax = "proto3";
+
+package codeagent.v1.plugin;
+
+// 发现结果只包含公开描述。签名验证仍使用规范化 Manifest 和包摘要。
+message PluginDescriptor {
+  string plugin_id = 1;
+  string plugin_version = 2;
+  string runtime_kind = 3;
+  string host_api_range = 4;
+  string protocol_version = 5;
+  repeated CapabilityDeclaration capabilities = 6;
+}
+
+message CapabilityDeclaration {
+  string type = 1;
+  string name = 2;
+  uint32 service_version = 3;
+}

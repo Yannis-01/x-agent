@@ -1,0 +1,198 @@
+{
+  "$id": "https://codeagent/schemas/codeagent/v1/client/PluginRuntime.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "PluginRuntime",
+  "version": "1.0.0",
+  "type": "object",
+  "required": [
+    "plugin_id",
+    "revision",
+    "active_version",
+    "active_package_sha256",
+    "previous_version",
+    "previous_package_sha256"
+  ],
+  "properties": {
+    "plugin_id": {
+      "type": "string",
+      "maxLength": 128,
+      "pattern": "^(?!\\.{1,2}$)[A-Za-z0-9_.+\\-]+$"
+    },
+    "revision": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9223372036854775807
+    },
+    "active_version": {
+      "anyOf": [
+        {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^(?!\\.{1,2}$)[A-Za-z0-9_.+\\-]+$"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "active_package_sha256": {
+      "anyOf": [
+        {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "previous_version": {
+      "anyOf": [
+        {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^(?!\\.{1,2}$)[A-Za-z0-9_.+\\-]+$"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "previous_package_sha256": {
+      "anyOf": [
+        {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "worker_health": {
+      "description": "只读原生 Worker 宿主观测。固定绑定的 managed 为 false，窗口缺失表示无可用业务指标。",
+      "type": "object",
+      "required": ["managed", "connection"],
+      "properties": {
+        "managed": {"type": "boolean"},
+        "connection": {"enum": ["ready", "unavailable", "not_selected"]},
+        "resources": {"$ref": "#/$defs/worker_resources"},
+        "last_fault": {"$ref": "#/$defs/worker_fault"},
+        "dependencies": {"$ref": "#/$defs/worker_dependencies"},
+        "window": {
+          "type": "object",
+          "required": ["state", "breaker", "window_seconds", "samples", "error_rate_basis_points", "p95_latency_ms", "baseline_latency_ms"],
+          "properties": {
+            "state": {"enum": ["healthy", "degraded", "unhealthy"]},
+            "breaker": {"enum": ["closed", "open", "half_open"]},
+            "window_seconds": {"type": "integer", "minimum": 1},
+            "samples": {"type": "integer", "minimum": 0},
+            "error_rate_basis_points": {"type": "integer", "minimum": 0, "maximum": 10000},
+            "p95_latency_ms": {"type": "integer", "minimum": 0},
+            "baseline_latency_ms": {"type": ["integer", "null"], "minimum": 0}
+          },
+          "additionalProperties": false
+        }
+      },
+      "dependentSchemas": {
+        "resources": {"properties": {"connection": {"const": "ready"}}},
+        "last_fault": {"properties": {"connection": {"enum": ["ready", "unavailable"]}}},
+        "dependencies": {"properties": {"connection": {"const": "ready"}}}
+      },
+      "additionalProperties": false
+    },
+    "wasi_health": {
+      "description": "当前精确选版的 WASI 宿主观测。ready 表示已装载且无超限封存记录。",
+      "type": "object",
+      "required": ["managed", "state", "exhausted_resource"],
+      "properties": {
+        "managed": {"type": "boolean"},
+        "state": {"enum": ["ready", "unhealthy", "not_selected", "unavailable"]},
+        "exhausted_resource": {"enum": ["fuel", "memory", "table", "message_bytes", "deadline", null]}
+      },
+      "if": {"properties": {"state": {"const": "unhealthy"}}},
+      "then": {"properties": {"exhausted_resource": {"type": "string"}}},
+      "else": {"properties": {"exhausted_resource": {"type": "null"}}},
+      "additionalProperties": false
+    }
+  },
+  "dependentSchemas": {
+    "worker_health": {
+      "allOf": [
+        {
+          "if": {"properties": {"worker_health": {"properties": {"connection": {"const": "not_selected"}}}}},
+          "then": {"properties": {"active_version": {"type": "null"}, "active_package_sha256": {"type": "null"}}},
+          "else": {"properties": {"active_version": {"type": "string"}, "active_package_sha256": {"type": "string"}}}
+        },
+        {
+          "if": {"properties": {"worker_health": {"properties": {"managed": {"const": false}}}}},
+          "then": {"properties": {
+            "revision": {"const": 0}, "previous_version": {"type": "null"}, "previous_package_sha256": {"type": "null"},
+            "worker_health": {"properties": {"connection": {"enum": ["ready", "unavailable"]}}}
+          }}
+        }
+      ]
+    },
+    "wasi_health": {
+      "not": {"required": ["worker_health"]},
+      "allOf": [
+        {
+          "if": {"properties": {"wasi_health": {"properties": {"state": {"const": "not_selected"}}}}},
+          "then": {"properties": {"active_version": {"type": "null"}, "active_package_sha256": {"type": "null"}}},
+          "else": {"properties": {"active_version": {"type": "string"}, "active_package_sha256": {"type": "string"}}}
+        },
+        {
+          "if": {"properties": {"wasi_health": {"properties": {"managed": {"const": false}}}}},
+          "then": {"properties": {
+            "revision": {"const": 0}, "previous_version": {"type": "null"}, "previous_package_sha256": {"type": "null"},
+            "wasi_health": {"properties": {"state": {"enum": ["ready", "unhealthy", "unavailable"]}}}
+          }}
+        }
+      ]
+    }
+  },
+  "$defs": {
+    "worker_dependencies": {
+      "type": "object",
+      "required": ["state", "bound_services", "missing_optional_services"],
+      "properties": {
+        "state": {"enum": ["satisfied", "degraded"]},
+        "bound_services": {"type": "integer", "minimum": 0, "maximum": 4294967295},
+        "missing_optional_services": {"type": "integer", "minimum": 0, "maximum": 4294967295}
+      },
+      "if": {"properties": {"state": {"const": "degraded"}}},
+      "then": {"properties": {"missing_optional_services": {"minimum": 1}}},
+      "else": {"properties": {"missing_optional_services": {"const": 0}}},
+      "additionalProperties": false
+    },
+    "worker_fault": {
+      "type": "object",
+      "required": ["code", "origin", "observed_at_unix_seconds"],
+      "properties": {
+        "code": {"enum": ["invocation_failed", "health_degraded", "health_unavailable", "invalid_reply", "invocation_timeout", "health_timeout", "transport_unavailable", "host_adapter_failed"]},
+        "origin": {"enum": ["host", "guest"]},
+        "observed_at_unix_seconds": {"type": "integer", "minimum": 0, "maximum": 18446744073709551615}
+      },
+      "if": {"properties": {"origin": {"const": "guest"}}},
+      "then": {"properties": {"code": {"enum": ["invocation_failed", "health_degraded", "health_unavailable"]}}},
+      "else": {"properties": {"code": {"enum": ["invalid_reply", "invocation_timeout", "health_timeout", "transport_unavailable", "host_adapter_failed"]}}},
+      "additionalProperties": false
+    },
+    "worker_resources": {
+      "type": "object",
+      "minProperties": 1,
+      "properties": {
+        "cpu_millis": {"type": "integer", "minimum": 0, "maximum": 18446744073709551615},
+        "resident_memory_bytes": {"type": "integer", "minimum": 0, "maximum": 18446744073709551615},
+        "disk_used_bytes": {"type": "integer", "minimum": 0, "maximum": 18446744073709551615},
+        "active_calls": {"type": "integer", "minimum": 0, "maximum": 4294967295}
+      },
+      "additionalProperties": false
+    }
+  },
+  "additionalProperties": false,
+  "x-codeagent-compatibility": {
+    "additive_fields_optional": true,
+    "breaking_fields_require_major": true
+  }
+}

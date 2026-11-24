@@ -1,0 +1,101 @@
+{
+  "$id": "https://codeagent/schemas/codeagent/v1/client/ProfileChangeReceipt.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ProfileChangeReceipt",
+  "version": "1.0.0",
+  "type": "object",
+  "required": [
+    "state",
+    "revision"
+  ],
+  "properties": {
+    "state": {
+      "enum": [
+        "confirmation_required",
+        "applied"
+      ]
+    },
+    "revision": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9223372036854775807
+    },
+    "confirmation_token": {
+      "type": "string",
+      "minLength": 64,
+      "maxLength": 64,
+      "pattern": "^[0-9a-fA-F]{64}$"
+    },
+    "expires_in_seconds": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 60
+    },
+    "fields": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "snapshot_id": {
+      "type": "string",
+      "minLength": 1
+    }
+  },
+  "oneOf": [
+    {
+      "properties": {
+        "state": {
+          "const": "confirmation_required"
+        }
+      },
+      "required": [
+        "confirmation_token",
+        "expires_in_seconds",
+        "fields"
+      ],
+      "not": {
+        "required": [
+          "snapshot_id"
+        ]
+      }
+    },
+    {
+      "properties": {
+        "state": {
+          "const": "applied"
+        }
+      },
+      "required": [
+        "snapshot_id"
+      ],
+      "not": {
+        "anyOf": [
+          {
+            "required": [
+              "confirmation_token"
+            ]
+          },
+          {
+            "required": [
+              "expires_in_seconds"
+            ]
+          },
+          {
+            "required": [
+              "fields"
+            ]
+          }
+        ]
+      }
+    }
+  ],
+  "additionalProperties": false,
+  "x-codeagent-compatibility": {
+    "additive_fields_optional": true,
+    "breaking_fields_require_major": true
+  }
+}

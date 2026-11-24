@@ -1,0 +1,32 @@
+{
+  "$id": "https://codeagent/schemas/codeagent/v1/client/ApprovalRenewalPage.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ApprovalRenewalPage",
+  "version": "1.0.0",
+  "description": "仅受信任原生审批操作者可读取的脱敏续期候选。",
+  "type": "object",
+  "required": ["candidates", "next_after"],
+  "properties": {
+    "candidates": {
+      "type": "array",
+      "maxItems": 16,
+      "items": {
+        "type": "object",
+        "required": ["approval_id", "session_id", "turn_id", "turn_state_version"],
+        "properties": {
+          "approval_id": {"type": "string", "pattern": "^approval-turn-[0-9a-f]{32}$"},
+          "session_id": {"type": "string", "minLength": 1},
+          "turn_id": {"type": "string", "minLength": 1},
+          "turn_state_version": {"type": "integer", "minimum": 1, "maximum": 9223372036854775807}
+        },
+        "additionalProperties": false
+      }
+    },
+    "next_after": {"type": ["string", "null"], "minLength": 1}
+  },
+  "additionalProperties": false,
+  "x-codeagent-compatibility": {
+    "additive_fields_optional": true,
+    "breaking_fields_require_major": true
+  }
+}

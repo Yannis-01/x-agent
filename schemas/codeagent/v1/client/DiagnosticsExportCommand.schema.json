@@ -1,0 +1,19 @@
+{
+  "$id": "https://codeagent/schemas/codeagent/v1/client/DiagnosticsExportCommand.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "DiagnosticsExportCommand",
+  "version": "1.0.0",
+  "description": "首次请求获取确认令牌。确认时沿用原请求标识和幂等键。标识须非空、无控制字符且最多 256 个 UTF-8 字节。",
+  "type": "object",
+  "required": ["request_id", "idempotency_key"],
+  "properties": {
+    "request_id": {"type": "string", "minLength": 1, "maxLength": 256, "pattern": "\\S"},
+    "idempotency_key": {"type": "string", "minLength": 1, "maxLength": 256, "pattern": "\\S"},
+    "confirmation_token": {"type": ["string", "null"], "minLength": 64, "maxLength": 64, "pattern": "^[0-9a-fA-F]{64}$"}
+  },
+  "additionalProperties": false,
+  "x-codeagent-compatibility": {
+    "additive_fields_optional": true,
+    "breaking_fields_require_major": true
+  }
+}

@@ -1,0 +1,60 @@
+{
+  "$id": "https://codeagent/schemas/codeagent/v1/client/EventBatch.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "EventBatch",
+  "version": "1.0.0",
+  "description": "单个 Session 的一页已提交领域事件。服务端校验事件顺序、Session 归属及游标位置。",
+  "type": "object",
+  "required": [
+    "session_id",
+    "events",
+    "has_more"
+  ],
+  "properties": {
+    "session_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "events": {
+      "type": "array",
+      "items": {
+        "$ref": "../common/DurableEvent.schema.json"
+      }
+    },
+    "next_cursor": {
+      "anyOf": [
+        {
+          "$ref": "../common/DurableEvent.schema.json#/$defs/cursor"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "has_more": {
+      "type": "boolean"
+    }
+  },
+  "additionalProperties": false,
+  "x-codeagent-compatibility": {
+    "additive_fields_optional": true,
+    "breaking_fields_require_major": true
+  },
+  "if": {
+    "properties": {
+      "has_more": {
+        "const": true
+      }
+    }
+  },
+  "then": {
+    "required": [
+      "next_cursor"
+    ],
+    "properties": {
+      "next_cursor": {
+        "$ref": "../common/DurableEvent.schema.json#/$defs/cursor"
+      }
+    }
+  }
+}

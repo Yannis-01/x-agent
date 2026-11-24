@@ -1,0 +1,15 @@
+[package]
+name = "agent-plugins-memory"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[dependencies]
+agent-contracts = { path = "../../kernel/agent-contracts" }
+agent-storage-sqlite = { path = "../agent-storage-sqlite" }
+cordis-kernel = { path = "../../kernel/cordis-kernel" }
+thiserror = "2"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt", "time"] }
+tempfile = "3"

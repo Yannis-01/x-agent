@@ -1,0 +1,100 @@
+"""用发行包内的服务端和 CLI 验证诊断包的生成、保存及摘要。"""
+
+import http.client
+import io
+import os
+import secrets
+import subprocess
+import zipfile
+from hashlib import sha256
+from queue import Empty, Queue
+from threading import Thread
+
+from release_assets import ReleaseError, parse_json
+
+
+DIAGNOSTIC_LIMIT = 128 * 1024
+STARTED = "CodeAgent listening on http://127.0.0.1:"
+
+
+def verify_diagnostics(raw, receipt):
+    if (not isinstance(receipt, dict) or receipt.get("state") != "ready"
+            or not 1 <= len(raw) <= DIAGNOSTIC_LIMIT
+            or receipt.get("size_bytes") != len(raw)
+            or receipt.get("sha256") != sha256(raw).hexdigest()):
+        raise ReleaseError("diagnostic archive does not match the export receipt")
+    try:
+        with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+            files = archive.infolist()
+            if (sorted(entry.filename for entry in files) != ["diagnostics.json", "manifest.json"]
+                    or sum(entry.file_size for entry in files) > DIAGNOSTIC_LIMIT):
+                raise ReleaseError("invalid diagnostic archive members")
+            payload = archive.read("diagnostics.json")
+            manifest = parse_json(archive.read("manifest.json"))
+    except (zipfile.BadZipFile, RuntimeError, NotImplementedError) as error:
+        raise ReleaseError("unable to read diagnostic archive") from error
+    expected = {"format_version": 1, "files": [{
+        "name": "diagnostics.json", "size_bytes": len(payload), "sha256": sha256(payload).hexdigest(),
+    }]}
+    if manifest != expected or not isinstance(parse_json(payload), dict):
+        raise ReleaseError("diagnostic archive manifest does not match its content")
+
+
+def bound_port(output):
+    port = Queue(maxsize=1)
+
+    def listen_for_ready():
+        for line in output:
+            if line.startswith(STARTED):
+                port.put(line.removeprefix(STARTED).strip())
+                return
+        port.put("")
+
+    Thread(target=listen_for_ready, daemon=True).start()
+    try:
+        value = port.get(timeout=15)
+    except Empty as error:
+        raise ReleaseError("diagnostic smoke server did not publish its loopback port") from error
+    if not value.isascii() or not value.isdecimal() or len(value) > 5 or not 1 <= int(value) <= 65535:
+        raise ReleaseError("invalid diagnostic smoke server address")
+    return int(value)
+
+
+def stop_service(port, bearer):
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=8)
+    try:
+        connection.request("POST", "/api/v1/status/stop", body=b'{"confirm":true}', headers={
+            "Authorization": f"Bearer {bearer}", "Content-Type": "application/json",
+        })
+        with connection.getresponse() as response:
+            if response.status != 202:
+                raise ReleaseError("diagnostic smoke server rejected shutdown")
+    finally:
+        connection.close()
+
+
+def smoke_diagnostics(server, client, root):
+    # 只启动本次解包的进程。隔离用户现有的服务、配置和凭据。
+    environment = {key: value for key, value in os.environ.items()
+                   if not key.upper().startswith("CODEAGENT_")}
+    bearer = secrets.token_hex(32)
+    environment["CODEAGENT_BEARER_TOKEN"] = bearer
+    data = root / "diagnostics-service"
+    archive = root / "diagnostics.zip"
+    with subprocess.Popen([server, "--data-dir", data, "--bind", "127.0.0.1:0"], env=environment,
+                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, encoding="utf-8") as process:
+        try:
+            port = bound_port(process.stdout)
+            export = subprocess.run([client, "diagnostics", "export", "--output", archive],
+                                    env={**environment, "CODEAGENT_ADDRESS": f"127.0.0.1:{port}"},
+                                    input="yes\n", capture_output=True, encoding="utf-8", timeout=15)
+            if export.returncode:
+                raise ReleaseError("release command could not export a diagnostic archive")
+            with archive.open("rb") as source:
+                verify_diagnostics(source.read(DIAGNOSTIC_LIMIT + 1), parse_json(export.stdout.encode()))
+            stop_service(port, bearer)
+            if process.wait(timeout=15) != 0:
+                raise ReleaseError("diagnostic smoke server did not stop cleanly")
+        finally:
+            if process.poll() is None:
+                process.kill()

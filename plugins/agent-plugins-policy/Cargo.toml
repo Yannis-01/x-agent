@@ -1,0 +1,12 @@
+[package]
+name = "agent-plugins-policy"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[dependencies]
+cordis-kernel = { path = "../../kernel/cordis-kernel" }
+thiserror = "2"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt"] }

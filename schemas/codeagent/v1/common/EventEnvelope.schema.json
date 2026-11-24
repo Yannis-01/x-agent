@@ -1,0 +1,43 @@
+{
+  "$id": "https://codeagent/schemas/codeagent/v1/common/EventEnvelope.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "EventEnvelope",
+  "version": "1.0.0",
+  "description": "WebSocket 与 SSE 共用的事件对象，根据 durability 选择唯一的事件类型。",
+  "type": "object",
+  "required": [
+    "event_id",
+    "event_type",
+    "event_version",
+    "durability",
+    "session_id",
+    "occurred_at",
+    "payload"
+  ],
+  "properties": {
+    "event_id": true,
+    "event_type": true,
+    "event_version": true,
+    "durability": true,
+    "session_id": true,
+    "turn_id": true,
+    "occurred_at": true,
+    "payload": true,
+    "sequence": true,
+    "cursor": true,
+    "stream_sequence": true
+  },
+  "additionalProperties": false,
+  "x-codeagent-compatibility": {
+    "additive_fields_optional": true,
+    "breaking_fields_require_major": true
+  },
+  "oneOf": [
+    {
+      "$ref": "DurableEvent.schema.json"
+    },
+    {
+      "$ref": "TransientSignal.schema.json"
+    }
+  ]
+}

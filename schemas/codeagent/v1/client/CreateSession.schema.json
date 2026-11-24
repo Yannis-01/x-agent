@@ -1,0 +1,42 @@
+{
+  "$id": "https://codeagent/schemas/codeagent/v1/client/CreateSession.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "CreateSession",
+  "version": "1.0.0",
+  "description": "在当前主体持有的工作区内创建 Session。",
+  "type": "object",
+  "required": [
+    "request_id",
+    "idempotency_key",
+    "workspace_id",
+    "title",
+    "config_profile"
+  ],
+  "properties": {
+    "request_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "idempotency_key": {
+      "type": "string",
+      "minLength": 1
+    },
+    "workspace_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "title": {
+      "type": "string",
+      "pattern": "\\S"
+    },
+    "config_profile": {
+      "type": "string",
+      "pattern": "\\S"
+    }
+  },
+  "additionalProperties": false,
+  "x-codeagent-compatibility": {
+    "additive_fields_optional": true,
+    "breaking_fields_require_major": true
+  }
+}

@@ -1,0 +1,27 @@
+{
+  "$id": "https://codeagent/schemas/codeagent/v1/client/CreateBranch.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "CreateBranch",
+  "version": "1.0.0",
+  "description": "创建会话分支。省略切点时从 genesis 开始。",
+  "type": "object",
+  "required": ["branch_id"],
+  "properties": {
+    "branch_id": {"$ref": "#/$defs/branch_id"},
+    "parent_branch_id": {"$ref": "#/$defs/branch_id"},
+    "fork_event_id": {"type": "string", "minLength": 1}
+  },
+  "if": {
+    "required": ["fork_event_id"],
+    "properties": {"fork_event_id": {"not": {"const": "genesis"}}}
+  },
+  "then": {"required": ["parent_branch_id"]},
+  "$defs": {
+    "branch_id": {"type": "string", "minLength": 1, "pattern": "^[^:\\u0000-\\u001f\\u007f-\\u009f]+$"}
+  },
+  "additionalProperties": false,
+  "x-codeagent-compatibility": {
+    "additive_fields_optional": true,
+    "breaking_fields_require_major": true
+  }
+}

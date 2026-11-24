@@ -1,0 +1,113 @@
+name: CodeAgent checks
+
+on:
+  pull_request:
+  push:
+
+permissions:
+  contents: read
+
+jobs:
+  format:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check test file conventions
+        run: |
+          python3 -B -m unittest discover -s scripts/tests -p test_test_layout.py
+          python3 -B scripts/check_test_layout.py
+      - run: rustup update stable --no-self-update
+      - run: rustup component add --toolchain stable rustfmt
+      - run: cargo +stable fmt --all -- --check
+
+  workspace:
+    needs: format
+    strategy:
+      fail-fast: true
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup update stable --no-self-update
+      - run: rustup component add --toolchain stable clippy
+      - run: cargo +stable clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo +stable test --workspace --all-targets --locked
+      - uses: actions/setup-node@v4
+        if: runner.os == 'Linux'
+        with:
+          node-version: '22'
+      - name: Verify the Web client with Chromium and the real local server
+        if: runner.os == 'Linux'
+        run: |
+          set -eu
+          cargo +stable build --locked -p agent-server
+          CODEAGENT_TEST_CHROME="$(command -v google-chrome)"
+          test -x "$CODEAGENT_TEST_CHROME"
+          export CODEAGENT_TEST_CHROME
+          export CODEAGENT_TEST_SERVER="$PWD/target/debug/codeagent-server"
+          node --test clients/web/tests/browser.test.mjs
+
+  contracts:
+    needs: format
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Install Protocol Buffers compiler
+        run: sudo apt-get update && sudo apt-get install --yes protobuf-compiler
+      - run: python3 -B -m unittest discover -s schemas/tests
+      - run: python3 -B -m unittest discover -s proto/tests
+      - run: node --test clients/web/tests/*.test.mjs
+
+  native-worker:
+    needs: format
+    strategy:
+      fail-fast: true
+      matrix:
+        os: [ubuntu-22.04, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup update stable --no-self-update
+      - name: Install Linux Worker isolation runtime
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install --yes bubblewrap
+      - name: Verify native process isolation
+        env:
+          CODEAGENT_TEST_NATIVE_WORKER: '1'
+        run: cargo +stable test --locked -p agent-executor --lib native_worker_cannot_read_host_data_open_tcp_or_create_a_process
+      - name: Verify signed Worker startup, invocation and shutdown
+        run: cargo +stable test --locked -p agent-server --test worker_startup native::signed_native_worker_round_trips_and_reaps -- --ignored --exact
+
+  container-integration:
+    needs: format
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup update stable --no-self-update
+      - run: rustup target add --toolchain stable x86_64-unknown-linux-musl
+      - name: Verify containerized model streaming and interruption
+        run: |
+          set -eu
+          docker info >/dev/null
+          fixture="$PWD/app/agent-server/tests/fixtures/container_model"
+          export CODEAGENT_MODEL_CONTAINER_CONTEXT="$RUNNER_TEMP/codeagent-model-container"
+          mkdir -p "$CODEAGENT_MODEL_CONTAINER_CONTEXT"
+          cp "$fixture/Dockerfile" "$CODEAGENT_MODEL_CONTAINER_CONTEXT/"
+          rustc +stable --edition=2024 --target=x86_64-unknown-linux-musl \
+            -C linker=rust-lld -C link-self-contained=yes "$fixture/fixture.rs" \
+            -o "$CODEAGENT_MODEL_CONTAINER_CONTEXT/fixture"
+          cargo +stable test --locked -p agent-server --features container-tests \
+            --test model_stream_signals container::containerized_provider_preserves_completed_output_and_drops_interrupted_output \
+            -- --ignored --exact
+
+  release-build:
+    needs: [workspace, contracts, native-worker, container-integration]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup update stable --no-self-update
+      - run: cargo +stable build --release --locked -p agent-server -p agent-client-sdk

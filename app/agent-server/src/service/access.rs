@@ -1,0 +1,723 @@
+//! 实际监听入口的来源和凭据校验。
+
+use super::maintenance_credentials::{MaintenanceCredentials, MaintenanceOperator};
+use super::rate_limit::{AdmitError, Exhaustion, TokenBucket};
+use super::scoped_operator_token::ScopedOperatorToken;
+use super::stop_control::{self, TrustedLauncher};
+use super::ui;
+use crate::{
+    ErrorResponse, RequestIdentity, ServerState, browser_auth, device_credentials::TokenScope,
+};
+use axum::{
+    Json,
+    extract::{Request, State},
+    http::{HeaderMap, Method, StatusCode, header},
+    middleware::Next,
+    response::{IntoResponse, Response},
+};
+use std::{
+    fs::File,
+    net::SocketAddr,
+    sync::{Arc, Mutex},
+    time::Instant,
+};
+use tokio::sync::{Semaphore, watch};
+
+mod business;
+pub(super) mod detached_writes;
+mod rate_audit;
+mod resources;
+use detached_writes::{DetachedWritePermit, DetachedWrites};
+
+type WriteRejection = (StatusCode, Box<ErrorResponse>);
+
+#[derive(Clone)]
+pub(crate) enum TrustedPluginOperator {
+    Launcher,
+    Managed(String),
+    Device(String),
+}
+
+#[derive(Clone)]
+pub(crate) enum TrustedProfileOperator {
+    Launcher,
+    Managed(String),
+}
+
+fn profile_operator_route(method: &Method, path: &str) -> bool {
+    (*method == Method::GET
+        && matches!(
+            path,
+            "/api/v1/admin/profile" | "/api/v1/admin/model-credential"
+        ))
+        || (*method == Method::POST
+            && matches!(
+                path,
+                "/api/v1/admin/profile/update"
+                    | "/api/v1/admin/profile/rollback"
+                    | "/api/v1/admin/model-credential/rotate"
+            ))
+}
+
+#[derive(Clone)]
+pub(crate) struct LocalAccess {
+    authority: String,
+    origin: String,
+    standard_authority: Option<String>,
+    state: ServerState,
+    writes: Arc<Mutex<TokenBucket>>,
+    browser_exchanges: Arc<Mutex<TokenBucket>>,
+    rate_audit_inflight: Arc<Semaphore>,
+    browser_issuer: browser_auth::LauncherIssuer,
+    pub(crate) browser_tickets: crate::browser_socket::BrowserTickets,
+    detached_writes: DetachedWrites,
+    business_writes: DetachedWrites,
+    maintenance: bool,
+    maintenance_credentials: Option<MaintenanceCredentials>,
+    emergency_credentials: Option<ScopedOperatorToken>,
+    _instance_lock: Arc<File>,
+    shutdown: watch::Receiver<bool>,
+}
+
+impl LocalAccess {
+    pub(crate) fn instance_lease(&self) -> Arc<File> {
+        self._instance_lock.clone()
+    }
+
+    pub(crate) fn is_maintenance(&self) -> bool {
+        self.maintenance || self.has_primary_fault() || self.business_writes.is_paused()
+    }
+
+    pub(super) fn business_writes(&self) -> DetachedWrites {
+        self.business_writes.clone()
+    }
+
+    fn has_primary_fault(&self) -> bool {
+        self.state
+            .storage
+            .as_ref()
+            .is_some_and(|store| store.runtime_fault().is_some())
+    }
+
+    pub(crate) fn browser_issuance(&self) -> (&str, &browser_auth::LauncherIssuer) {
+        (&self.origin, &self.browser_issuer)
+    }
+
+    pub(super) fn new(
+        addr: SocketAddr,
+        state: ServerState,
+        mut bucket: TokenBucket,
+        maintenance: bool,
+        instance_lock: Arc<File>,
+        shutdown: watch::Receiver<bool>,
+    ) -> Self {
+        let authority = addr.to_string();
+        // 浏览器序列化默认 HTTP 端口时会省略 :80。
+        let standard_authority = (addr.port() == 80).then(|| {
+            authority
+                .strip_suffix(":80")
+                .expect("socket address contains port")
+                .to_owned()
+        });
+        let origin = format!(
+            "http://{}",
+            standard_authority.as_deref().unwrap_or(&authority)
+        );
+        if maintenance {
+            bucket.freeze_profile();
+        }
+        Self {
+            authority,
+            origin,
+            standard_authority,
+            state,
+            browser_exchanges: Arc::new(Mutex::new(bucket.clone())),
+            rate_audit_inflight: Arc::new(Semaphore::new(1)),
+            browser_issuer: browser_auth::LauncherIssuer::default(),
+            browser_tickets: crate::browser_socket::BrowserTickets::default(),
+            writes: Arc::new(Mutex::new(bucket)),
+            detached_writes: DetachedWrites::default(),
+            business_writes: DetachedWrites::default(),
+            maintenance,
+            maintenance_credentials: None,
+            emergency_credentials: None,
+            _instance_lock: instance_lock,
+            shutdown,
+        }
+    }
+
+    pub(super) fn with_maintenance_credentials(
+        mut self,
+        credentials: Option<MaintenanceCredentials>,
+    ) -> Self {
+        self.maintenance_credentials = credentials;
+        self
+    }
+
+    pub(super) fn with_emergency_credentials(
+        mut self,
+        credentials: Option<ScopedOperatorToken>,
+    ) -> Self {
+        self.emergency_credentials = credentials;
+        self
+    }
+
+    pub(super) fn authorizes_managed_emergency(&self, headers: &HeaderMap) -> bool {
+        self.emergency_credentials
+            .as_ref()
+            .is_some_and(|token| token.authorizes(headers))
+    }
+
+    /// 升级后的 WebSocket 写入与 HTTP 写入共用维护、停机和限流状态。
+    pub(crate) fn authorize_ws_write(
+        &self,
+        headers: &HeaderMap,
+        session_id: &str,
+    ) -> Result<DetachedWritePermit, WriteRejection> {
+        if self.has_primary_fault() {
+            return Err(primary_fault_rejection());
+        }
+        let actor = self.authorize_live_session(headers, session_id, TokenScope::Write)?;
+        self.authorize_mutation(&self.writes, false, |sample| {
+            rate_audit::log(&sample, "websocket");
+            let scope = rate_audit::ResourceScope::for_session(session_id);
+            self.schedule_rate_audit(actor, scope, sample, "websocket", false);
+        })?;
+        self.business_writes.admit().ok_or_else(writes_paused)
+    }
+
+    pub(crate) fn admit_emergency_write(&self) -> Option<DetachedWritePermit> {
+        if *self.shutdown.borrow() {
+            return None;
+        }
+        self.detached_writes.admit()
+    }
+
+    pub(super) fn emergency_shutdown(&self) -> watch::Receiver<bool> {
+        self.shutdown.clone()
+    }
+
+    /// 等待升级连接和已提交的紧急撤销，覆盖客户端提前断开的写入。
+    pub(crate) async fn drain_detached_writes(&self) {
+        tokio::join!(
+            self.detached_writes.close_and_drain(),
+            self.business_writes.close_and_drain(),
+        );
+    }
+
+    pub(crate) fn can_read(&self, headers: &HeaderMap, session_id: &str) -> bool {
+        self.authorize_ws_read(headers, session_id).is_ok()
+    }
+
+    pub(crate) fn authorize_ws_read(
+        &self,
+        headers: &HeaderMap,
+        session_id: &str,
+    ) -> Result<(), WriteRejection> {
+        self.authorize_live_session(headers, session_id, TokenScope::Read)
+            .map(|_| ())
+    }
+
+    pub(crate) fn credential_revocations(&self) -> Option<tokio::sync::watch::Receiver<()>> {
+        self.state
+            .devices
+            .as_ref()
+            .map(|devices| devices.revocations())
+    }
+
+    fn authorize_live_session(
+        &self,
+        headers: &HeaderMap,
+        session_id: &str,
+        scope: TokenScope,
+    ) -> Result<RequestIdentity, WriteRejection> {
+        let Some(identity) = self.state.identify(headers, scope) else {
+            let status = StatusCode::UNAUTHORIZED;
+            return Err((
+                status,
+                Box::new(
+                    ErrorResponse::new("permission_denied", "Bearer token required", false)
+                        .with_status(status),
+                ),
+            ));
+        };
+        // 控制帧没有 HTTP 请求头，因此浏览器写入使用握手时携带的 CSRF proof。
+        if scope == TokenScope::Write
+            && matches!(&identity, RequestIdentity::Device { .. })
+            && headers.contains_key(header::ORIGIN)
+            && !browser_auth::csrf_matches(&self.state, headers)
+        {
+            let status = StatusCode::FORBIDDEN;
+            return Err((
+                status,
+                Box::new(
+                    ErrorResponse::new("permission_denied", "browser CSRF proof required", false)
+                        .with_status(status),
+                ),
+            ));
+        }
+        // 已升级连接同时校验设备归属和 Session 是否仍存在。删除后启动器的旧订阅也结束。
+        let visible = match self.state.session_projection_reader() {
+            Some(reader) => reader
+                .session_visible(session_id, identity.session_owner())
+                .unwrap_or(false),
+            None => {
+                matches!(identity, RequestIdentity::Launcher)
+                    && self.state.allows_ephemeral_session_access()
+            }
+        };
+        if !visible {
+            return Err((
+                StatusCode::NOT_FOUND,
+                Box::new(ErrorResponse::new("not_found", "resource not found", false)),
+            ));
+        }
+        Ok(identity)
+    }
+
+    fn authorize_mutation(
+        &self,
+        bucket: &Mutex<TokenBucket>,
+        maintenance_allowed: bool,
+        observe: impl FnOnce(Exhaustion),
+    ) -> Result<(), WriteRejection> {
+        let unavailable = |detail| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Box::new(ErrorResponse::new("unavailable", detail, true)),
+            )
+        };
+        if *self.shutdown.borrow() {
+            return Err(unavailable("local service is shutting down"));
+        }
+        if self.has_primary_fault() && !maintenance_allowed {
+            return Err(primary_fault_rejection());
+        }
+        if self.maintenance && !maintenance_allowed {
+            return Err(unavailable("startup recovery requires maintenance"));
+        }
+        if self.business_writes.is_paused() && !maintenance_allowed {
+            return Err(writes_paused());
+        }
+        let (admission, evidence) = {
+            let mut bucket = bucket
+                .lock()
+                .map_err(|_| unavailable("local write limiter unavailable"))?;
+            let admission = bucket.admit(Instant::now());
+            let evidence = match admission {
+                Err(AdmitError::Exhausted(retry_after)) => bucket.observe_exhaustion(retry_after),
+                _ => None,
+            };
+            (admission, evidence)
+        };
+        match admission {
+            Ok(()) => Ok(()),
+            Err(AdmitError::Exhausted(retry_after)) => {
+                if let Some(evidence) = evidence {
+                    observe(evidence);
+                }
+                let mut problem =
+                    ErrorResponse::new("rate_limited", "local write rate exceeded", true);
+                problem.retry_after = Some(retry_after);
+                Err((StatusCode::TOO_MANY_REQUESTS, Box::new(problem)))
+            }
+            Err(AdmitError::ProfileUnavailable) => {
+                Err(unavailable("local profile service unavailable"))
+            }
+        }
+    }
+}
+
+fn writes_paused() -> WriteRejection {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Box::new(ErrorResponse::new(
+            "unavailable",
+            "local service is not accepting writes",
+            true,
+        )),
+    )
+}
+
+pub(super) async fn check(
+    State(access): State<LocalAccess>,
+    request: Request,
+    next: Next,
+) -> Response {
+    // 使用实际监听地址验证 Host 和浏览器 Origin，避免其他站点借用回环服务。
+    let (mut parts, body) = request.into_parts();
+    let headers = &parts.headers;
+    let mut hosts = headers.get_all(header::HOST).iter();
+    let expected_host = hosts
+        .next()
+        .and_then(|host| host.to_str().ok())
+        .is_some_and(|host| {
+            host == access.authority || access.standard_authority.as_deref() == Some(host)
+        })
+        && hosts.next().is_none();
+    let mut origins = headers.get_all(header::ORIGIN).iter();
+    let browser_origin = origins.next();
+    let expected_origin = browser_origin.is_none_or(|origin| origin == access.origin.as_str())
+        && origins.next().is_none();
+    let native_request = browser_origin.is_none()
+        && !headers
+            .keys()
+            .any(|name| name.as_str().starts_with("sec-fetch-"));
+    if !expected_host || !expected_origin {
+        let status = StatusCode::FORBIDDEN;
+        return (
+            status,
+            Json(
+                ErrorResponse::new("permission_denied", "local origin or host rejected", false)
+                    .with_status(status),
+            ),
+        )
+            .into_response();
+    }
+    let is_write = matches!(
+        parts.method,
+        Method::POST | Method::PUT | Method::PATCH | Method::DELETE
+    );
+    let path = parts.uri.path();
+    let matched = |route| {
+        parts
+            .extensions
+            .get::<axum::extract::MatchedPath>()
+            .is_some_and(|pattern| pattern.as_str() == route)
+    };
+    // 这个精确入口仅允许票据鉴权，由升级处理器核对会话及原设备。
+    if parts.method == Method::GET && matched(crate::browser_socket::SOCKET_PATH) {
+        parts.extensions.insert(access);
+        return next.run(Request::from_parts(parts, body)).await;
+    }
+    let is_ws_ticket = parts.method == Method::POST && matched(crate::browser_socket::TICKET_PATH);
+    let is_exchange = parts.method == Method::POST && path == browser_auth::REDEEM_PATH;
+    let is_browser_issue = parts.method == Method::POST && path == browser_auth::ISSUE_PATH;
+    let is_stop = parts.method == Method::POST && path == stop_control::PATH;
+    let is_maintenance_control = super::operator_maintenance::is_route(&parts.method, path);
+    let maintenance_write = access
+        .business_writes
+        .paused_epoch()
+        .filter(|_| {
+            parts.method == Method::POST
+                && (path == super::manual_backup::PATH
+                    || parts
+                        .extensions
+                        .get::<axum::extract::MatchedPath>()
+                        .is_some_and(|pattern| {
+                            crate::plugin_admin::is_operator_route(&parts.method, pattern.as_str())
+                        }))
+        })
+        .map(super::operator_maintenance::MaintenanceWrite);
+    if (is_maintenance_control || maintenance_write.is_some())
+        && (!native_request
+            || headers.contains_key(header::COOKIE)
+            || headers.contains_key("x-codeagent-csrf"))
+    {
+        return stop_control::launcher_required();
+    }
+    let is_plugin_emergency =
+        parts.method == Method::POST && matched(super::plugin_emergency::PATH);
+    if is_plugin_emergency
+        && (!native_request
+            || headers.contains_key(header::COOKIE)
+            || headers.contains_key("x-codeagent-csrf"))
+    {
+        return super::plugin_emergency::forbidden();
+    }
+    let is_status = parts.method == Method::GET && path == "/api/v1/status";
+    let is_logout = parts.method == Method::POST && path == super::credential_revocation::LOGOUT;
+    let is_revoke_device = parts.method == Method::POST
+        && parts
+            .extensions
+            .get::<axum::extract::MatchedPath>()
+            .is_some_and(|path| path.as_str() == super::credential_revocation::REVOKE_DEVICE);
+    let is_credential_revocation = is_logout || is_revoke_device;
+    if (is_revoke_device && !native_request)
+        || (is_logout && !native_request && browser_origin.is_none())
+    {
+        return super::credential_revocation::forbidden();
+    }
+    let is_maintenance_ack = access.is_maintenance()
+        && parts.method == Method::POST
+        && matched(crate::notifications::ACKNOWLEDGE_PATH);
+    if is_browser_issue && browser_origin.is_some() {
+        return browser_auth::native_required();
+    }
+    let mut audit_actor = None;
+    if is_exchange {
+        if browser_origin.is_none() {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(ErrorResponse::new(
+                    "permission_denied",
+                    "browser origin required",
+                    false,
+                )),
+            )
+                .into_response();
+        }
+        // 未认证的引导兑换使用独立桶，失败尝试不会挤占现有客户端的写额度。
+        if let Err(rejection) =
+            access.authorize_mutation(&access.browser_exchanges, false, |sample| {
+                rate_audit::log(&sample, "browser_exchange");
+            })
+        {
+            return write_rejection(rejection);
+        }
+    } else if is_plugin_emergency && access.authorizes_managed_emergency(headers) {
+        // 专用摘要只匹配应急路由，完全独立于主库和通用设备身份。
+        parts
+            .extensions
+            .insert(super::plugin_emergency::NativeEmergencyOperator::Managed);
+    } else if access.is_maintenance()
+        && access
+            .maintenance_credentials
+            .as_ref()
+            .is_some_and(|credentials| credentials.authorizes(&parts.method, path, headers))
+    {
+        parts.extensions.insert(MaintenanceOperator);
+    } else if is_write || (path != "/health" && !ui::is_public_asset(path)) {
+        let scope = if is_browser_issue {
+            TokenScope::Bootstrap
+        } else if is_write && !is_credential_revocation && !is_ws_ticket {
+            TokenScope::Write
+        } else {
+            TokenScope::Read
+        };
+        let state = access.state.clone();
+        let headers = parts.headers.clone();
+        let matched_path = parts.extensions.get::<axum::extract::MatchedPath>();
+        let plugin_route = matched_path.is_some_and(|pattern| {
+            crate::plugin_admin::is_operator_route(&parts.method, pattern.as_str())
+        });
+        let can_manage_plugin = browser_origin.is_none() && plugin_route;
+        // 此路由的 Axum 模式允许任意操作名。专用令牌只识别可审计的精确方法和路径。
+        let can_manage_profile = native_request && profile_operator_route(&parts.method, path);
+        let can_approve = matched_path.is_some_and(|pattern| {
+            let path = pattern.as_str();
+            (parts.method == Method::POST
+                && ((path == crate::approval::owner::RESPOND_PATH && browser_origin.is_none())
+                    || (path == "/api/v1/approvals/{approval_id}/renew" && native_request)))
+                || (parts.method == Method::GET
+                    && path == crate::approval::renewal::CANDIDATES_PATH
+                    && native_request)
+        });
+        let identity = tokio::task::spawn_blocking(move || {
+            if let Some(identity) = state.identify(&headers, scope) {
+                return Some((identity, scope));
+            }
+            if is_credential_revocation {
+                return state
+                    .identify(&headers, TokenScope::Write)
+                    .map(|identity| (identity, scope));
+            }
+            let operator_scope = if can_approve {
+                TokenScope::Approve
+            } else if can_manage_plugin {
+                TokenScope::PluginManage
+            } else if can_manage_profile {
+                TokenScope::ProfileManage
+            } else {
+                return None;
+            };
+            state
+                .identify(&headers, operator_scope)
+                .map(|identity| (identity, operator_scope))
+        })
+        .await
+        .ok()
+        .flatten();
+        let Some((identity, authenticated_scope)) = identity else {
+            let status = StatusCode::UNAUTHORIZED;
+            return (
+                status,
+                [(header::WWW_AUTHENTICATE, "Bearer")],
+                Json(
+                    ErrorResponse::new("permission_denied", "Bearer token required", false)
+                        .with_status(status),
+                ),
+            )
+                .into_response();
+        };
+        let is_launcher =
+            matches!(identity, RequestIdentity::Launcher) && access.state.auth_token.is_some();
+        if (is_revoke_device && !is_launcher)
+            || (is_logout && !matches!(&identity, RequestIdentity::Device { .. }))
+        {
+            return super::credential_revocation::forbidden();
+        }
+        if (is_stop || is_maintenance_control || maintenance_write.is_some()) && !is_launcher {
+            return stop_control::launcher_required();
+        }
+        if is_plugin_emergency {
+            if !is_launcher {
+                return super::plugin_emergency::forbidden();
+            }
+            if *access.shutdown.borrow() {
+                return super::plugin_emergency::unavailable();
+            }
+            // P0 使用独立撤销账本，主库停写和普通命令限流不能阻挡已鉴权的应急动作。
+            parts
+                .extensions
+                .insert(super::plugin_emergency::NativeEmergencyOperator::Launcher);
+        }
+        if is_maintenance_ack {
+            if !is_launcher || !native_request {
+                return stop_control::launcher_required();
+            }
+            // 维护告警不使用业务库鉴权或确认，只接纳原生启动器及专用凭据。
+            parts.extensions.insert(MaintenanceOperator);
+        }
+        if is_browser_issue {
+            let source = match &identity {
+                RequestIdentity::Launcher if is_launcher => {
+                    browser_auth::BrowserIssueSource::Launcher
+                }
+                RequestIdentity::Device { .. } => browser_auth::BrowserIssueSource::Bootstrap,
+                _ => return browser_auth::native_required(),
+            };
+            parts.extensions.insert(source);
+        }
+        if let RequestIdentity::Device {
+            owner_id,
+            device_id,
+        } = &identity
+            && authenticated_scope == scope
+        {
+            if is_write
+                && browser_origin.is_some()
+                && !browser_auth::csrf_matches(&access.state, &parts.headers)
+            {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(ErrorResponse::new(
+                        "permission_denied",
+                        "browser CSRF proof required",
+                        false,
+                    )),
+                )
+                    .into_response();
+            }
+            if let Some(rejection) =
+                resources::check_device_route(&access.state, &mut parts, owner_id.clone()).await
+            {
+                return rejection;
+            }
+            if plugin_route {
+                // 验证 CSRF 和设备权限后，确认令牌绑定到这个设备而不是共享用户。
+                parts
+                    .extensions
+                    .insert(TrustedPluginOperator::Device(device_id.clone()));
+            }
+            if !access.is_maintenance() && is_status {
+                parts.extensions.insert(super::CanLogout);
+            }
+        }
+        if is_launcher {
+            parts.extensions.insert(TrustedLauncher);
+            if let Some(marker) = maintenance_write {
+                parts.extensions.insert(marker);
+            }
+            if can_manage_profile {
+                parts.extensions.insert(TrustedProfileOperator::Launcher);
+            }
+            if can_manage_plugin {
+                parts.extensions.insert(TrustedPluginOperator::Launcher);
+            }
+        }
+        // 诊断句柄和确认必须使用通过当前请求鉴权及浏览器检查的同一设备。
+        if authenticated_scope == scope
+            && parts
+                .extensions
+                .get::<axum::extract::MatchedPath>()
+                .is_some_and(|path| {
+                    super::diagnostics::is_diagnostic_route(&parts.method, path.as_str())
+                })
+        {
+            parts
+                .extensions
+                .insert(super::diagnostics::Principal::from(&identity));
+        }
+        if authenticated_scope == TokenScope::ProfileManage
+            && let RequestIdentity::Device { device_id, .. } = &identity
+        {
+            parts
+                .extensions
+                .insert(TrustedProfileOperator::Managed(device_id.clone()));
+        }
+        if authenticated_scope == TokenScope::PluginManage
+            && let RequestIdentity::Device { device_id, .. } = &identity
+        {
+            parts
+                .extensions
+                .insert(TrustedPluginOperator::Managed(device_id.clone()));
+        }
+        audit_actor = Some(identity);
+    }
+    // 状态面板是维护期间的退出入口。可信停机使用独立权限，不占普通写入限额。
+    let mut exhaustion = None;
+    let maintenance_allowed =
+        is_maintenance_ack || is_maintenance_control || maintenance_write.is_some();
+    if is_write
+        && !is_exchange
+        && !is_stop
+        && !is_plugin_emergency
+        && let Err(rejection) =
+            access.authorize_mutation(&access.writes, maintenance_allowed, |sample| {
+                exhaustion = Some(sample)
+            })
+    {
+        if let Some(sample) = exhaustion {
+            rate_audit::log(&sample, "http");
+            if let Some(actor) = audit_actor {
+                let scope = rate_audit::ResourceScope::from_http(&mut parts).await;
+                access.schedule_rate_audit(actor, scope, sample, "http", maintenance_allowed);
+            }
+        }
+        return write_rejection(rejection);
+    }
+    parts.extensions.insert(if access.is_maintenance() {
+        super::ServiceState::Maintenance
+    } else {
+        super::ServiceState::Ready
+    });
+    if is_write
+        && !is_stop
+        && !is_plugin_emergency
+        && !is_maintenance_control
+        && maintenance_write.is_none()
+        && !is_maintenance_ack
+    {
+        return business::run(access, Request::from_parts(parts, body), next).await;
+    }
+    parts.extensions.insert(access);
+    next.run(Request::from_parts(parts, body)).await
+}
+
+fn primary_fault_rejection() -> WriteRejection {
+    let status = StatusCode::SERVICE_UNAVAILABLE;
+    (
+        status,
+        Box::new(
+            ErrorResponse::new("unavailable", "primary storage requires maintenance", false)
+                .with_status(status),
+        ),
+    )
+}
+
+fn write_rejection((status, problem): WriteRejection) -> Response {
+    match problem.retry_after {
+        Some(retry_after) => (
+            status,
+            [(header::RETRY_AFTER, retry_after.to_string())],
+            Json(problem),
+        )
+            .into_response(),
+        None => (status, Json(problem)).into_response(),
+    }
+}
+
+#[cfg(test)]
+#[path = "access/tests.rs"]
+mod tests;

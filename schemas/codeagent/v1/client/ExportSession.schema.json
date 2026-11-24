@@ -1,0 +1,19 @@
+{
+  "$id": "https://codeagent/schemas/codeagent/v1/client/ExportSession.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ExportSession",
+  "version": "1.0.0",
+  "type": "object",
+  "required": ["request_id", "idempotency_key", "state_version"],
+  "properties": {
+    "request_id": {"type": "string", "minLength": 1, "maxLength": 256},
+    "idempotency_key": {"type": "string", "minLength": 1, "maxLength": 256},
+    "state_version": {"type": "integer", "minimum": 0, "maximum": 9223372036854775807},
+    "confirmation_token": {"type": "string", "pattern": "^[0-9a-fA-F]{64}$"}
+  },
+  "additionalProperties": false,
+  "x-codeagent-compatibility": {
+    "additive_fields_optional": true,
+    "breaking_fields_require_major": true
+  }
+}

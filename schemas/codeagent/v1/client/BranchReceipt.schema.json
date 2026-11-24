@@ -1,0 +1,17 @@
+{
+  "$id": "https://codeagent/schemas/codeagent/v1/client/BranchReceipt.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "BranchReceipt",
+  "version": "1.0.0",
+  "type": "object",
+  "required": ["branch_id", "session_id"],
+  "properties": {
+    "branch_id": {"$ref": "CreateBranch.schema.json#/$defs/branch_id"},
+    "session_id": {"type": "string", "minLength": 1}
+  },
+  "additionalProperties": false,
+  "x-codeagent-compatibility": {
+    "additive_fields_optional": true,
+    "breaking_fields_require_major": true
+  }
+}

@@ -1,0 +1,105 @@
+{
+  "$id": "https://codeagent/schemas/codeagent/v1/client/NotificationPage.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "NotificationPage",
+  "version": "1.0.0",
+  "type": "object",
+  "required": [
+    "notifications",
+    "next_after"
+  ],
+  "properties": {
+    "notifications": {
+      "type": "array",
+      "maxItems": 100,
+      "items": {
+        "type": "object",
+        "required": [
+          "notification_id",
+          "event_id",
+          "session_id",
+          "turn_id",
+          "category",
+          "state",
+          "occurred_at",
+          "resource_version",
+          "severity",
+          "title",
+          "suggested_action"
+        ],
+        "properties": {
+          "notification_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512
+          },
+          "event_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512
+          },
+          "session_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "minLength": 1,
+            "maxLength": 512
+          },
+          "turn_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "minLength": 1,
+            "maxLength": 512
+          },
+          "category": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512
+          },
+          "state": {
+            "const": "pending"
+          },
+          "occurred_at": {
+            "type": "string",
+            "minLength": 1
+          },
+          "resource_version": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9223372036854775807
+          },
+          "severity": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512
+          },
+          "title": {
+            "type": "string",
+            "minLength": 1
+          },
+          "suggested_action": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    "next_after": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "minLength": 1,
+      "maxLength": 512
+    }
+  },
+  "additionalProperties": false,
+  "x-codeagent-compatibility": {
+    "additive_fields_optional": true,
+    "breaking_fields_require_major": true
+  }
+}

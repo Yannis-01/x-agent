@@ -1,0 +1,117 @@
+{
+  "$id": "https://codeagent/schemas/codeagent/v1/client/ServiceStatus.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ServiceStatus",
+  "version": "1.0.0",
+  "description": "已认证本机服务状态、备份和运行观测。",
+  "type": "object",
+  "required": ["status", "active_sessions", "last_successful_full_backup_unix_seconds", "can_stop"],
+  "properties": {
+    "status": { "enum": ["ready", "maintenance"] },
+    "storage_fault": { "enum": ["corrupt", "disk_full", "critical_schema_missing"] },
+    "active_sessions": { "$ref": "#/$defs/count" },
+    "last_successful_full_backup_unix_seconds": {
+      "anyOf": [{ "$ref": "#/$defs/count" }, { "type": "null" }]
+    },
+    "can_stop": { "type": "boolean" },
+    "can_logout": { "type": "boolean", "description": "当前短期设备凭据可以主动注销。" },
+    "can_create_backup": { "type": "boolean", "description": "当前凭据可在正常服务上申请手动全量备份。" },
+    "backup_retention_days": {
+      "description": "启用的自动全量备份和 WAL 的正常保留天数。",
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 4294967295
+    },
+    "last_backup_recovery": { "$ref": "#/$defs/backup_recovery_timing" },
+    "desktop_notification_delivery": { "$ref": "#/$defs/desktop_delivery" },
+    "observations": { "$ref": "#/$defs/observations" }
+  },
+  "additionalProperties": false,
+  "x-codeagent-compatibility": {
+    "additive_fields_optional": true,
+    "breaking_fields_require_major": true
+  },
+  "$defs": {
+    "count": { "type": "integer", "minimum": 0, "maximum": 18446744073709551615 },
+    "backup_recovery_timing": {
+      "description": "最近一次实际从已校验备份启用只读维护的耗时。",
+      "type": "object",
+      "required": ["duration_millis", "completed_at_unix_seconds", "reached"],
+      "properties": {
+        "duration_millis": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
+        "completed_at_unix_seconds": { "type": "integer", "minimum": 1, "maximum": 253402300799 },
+        "reached": { "const": "read_only_maintenance" }
+      },
+      "additionalProperties": false
+    },
+    "desktop_delivery": {
+      "type": "object",
+      "required": ["state", "occurred_at"],
+      "properties": {
+        "state": { "enum": ["submitting", "interrupted", "submitted", "unavailable", "failed"] },
+        "occurred_at": { "$ref": "#/$defs/count" }
+      },
+      "additionalProperties": false
+    },
+    "event_delivery": {
+      "description": "按事件传输方式分组的服务端投递积压，不包含会话或连接身份。",
+      "type": "object",
+      "required": ["sse", "native_websocket", "browser_websocket"],
+      "properties": {
+        "sse": { "$ref": "#/$defs/event_delivery_transport" },
+        "native_websocket": { "$ref": "#/$defs/event_delivery_transport" },
+        "browser_websocket": { "$ref": "#/$defs/event_delivery_transport" }
+      },
+      "additionalProperties": false
+    },
+    "event_delivery_transport": {
+      "description": "样本数不超过活动连接数。总积压至少等于单连接最大积压，且不超过该最大值与样本数的积。零样本时两种积压均为零。",
+      "type": "object",
+      "required": ["active_connections", "sampled_connections", "pending_durable_events", "max_pending_durable_events"],
+      "properties": {
+        "active_connections": { "$ref": "#/$defs/count" },
+        "sampled_connections": { "$ref": "#/$defs/count" },
+        "pending_durable_events": { "$ref": "#/$defs/count" },
+        "max_pending_durable_events": { "$ref": "#/$defs/count" }
+      },
+      "additionalProperties": false
+    },
+    "observations": {
+      "type": "object",
+      "required": ["cordis"],
+      "properties": {
+        "cordis": {
+          "type": "object",
+          "required": ["active_fibers", "pending_fibers", "transitioning_fibers", "unavailable_fibers"],
+          "properties": {
+            "active_fibers": { "$ref": "#/$defs/count" },
+            "pending_fibers": { "$ref": "#/$defs/count" },
+            "transitioning_fibers": { "$ref": "#/$defs/count" },
+            "unavailable_fibers": { "$ref": "#/$defs/count" }
+          },
+          "additionalProperties": false
+        },
+        "activity": {
+          "type": "object",
+          "required": ["active_turns", "queued_turns"],
+          "properties": {
+            "active_turns": { "$ref": "#/$defs/count" },
+            "queued_turns": { "$ref": "#/$defs/count" }
+          },
+          "additionalProperties": false
+        },
+        "event_delivery": { "$ref": "#/$defs/event_delivery" },
+        "sqlite": {
+          "type": "object",
+          "required": ["allocated_bytes", "reusable_bytes"],
+          "properties": {
+            "allocated_bytes": { "$ref": "#/$defs/count" },
+            "reusable_bytes": { "$ref": "#/$defs/count" }
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+}

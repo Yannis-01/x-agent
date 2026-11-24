@@ -1,0 +1,61 @@
+{
+  "$id": "https://codeagent/schemas/codeagent/v1/client/SessionBackupStatus.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "SessionBackupStatus",
+  "version": "1.0.0",
+  "description": "已验证备份的位置，以及主库中可核实的未备份事件时间范围。",
+  "type": "object",
+  "required": ["last_successful_full_backup_unix_seconds", "recoverable_cursor", "current_cursor"],
+  "properties": {
+    "last_successful_full_backup_unix_seconds": {
+      "type": ["integer", "null"],
+      "minimum": 0,
+      "maximum": 18446744073709551615
+    },
+    "recoverable_cursor": { "$ref": "#/$defs/optional_cursor" },
+    "current_cursor": { "$ref": "#/$defs/optional_cursor" },
+    "possible_event_loss_window": {
+      "anyOf": [
+        { "type": "null" },
+        {
+          "type": "object",
+          "required": ["earliest_unix_millis", "latest_unix_millis"],
+          "properties": {
+            "earliest_unix_millis": { "$ref": "#/$defs/unix_millis" },
+            "latest_unix_millis": { "$ref": "#/$defs/unix_millis" }
+          },
+          "additionalProperties": false
+        }
+      ]
+    }
+  },
+  "additionalProperties": false,
+  "x-codeagent-compatibility": {
+    "additive_fields_optional": true,
+    "breaking_fields_require_major": true
+  },
+  "allOf": [
+    {
+      "if": {
+        "required": ["possible_event_loss_window"],
+        "properties": { "possible_event_loss_window": { "type": "object" } }
+      },
+      "then": {
+        "properties": {
+          "last_successful_full_backup_unix_seconds": { "type": "integer" },
+          "recoverable_cursor": { "$ref": "../common/DurableEvent.schema.json#/$defs/cursor" },
+          "current_cursor": { "$ref": "../common/DurableEvent.schema.json#/$defs/cursor" }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "optional_cursor": {
+      "anyOf": [
+        { "$ref": "../common/DurableEvent.schema.json#/$defs/cursor" },
+        { "type": "null" }
+      ]
+    },
+    "unix_millis": { "type": "integer", "minimum": 0, "maximum": 8640000000000000 }
+  }
+}

@@ -1,0 +1,487 @@
+//! 仅用于原生隔离测试的最小本机 gRPC 客户端，无运行时或网络依赖。
+
+use std::{env, ffi::OsStr, io::{self, Read, Write}};
+
+#[cfg(windows)]
+type WorkerIo = std::fs::File;
+#[cfg(unix)]
+type WorkerIo = std::os::unix::net::UnixStream;
+
+#[cfg(windows)]
+fn connect(endpoint: &OsStr) -> io::Result<WorkerIo> {
+    std::fs::OpenOptions::new().read(true).write(true).open(endpoint)
+}
+
+#[cfg(unix)]
+fn connect(endpoint: &OsStr) -> io::Result<WorkerIo> {
+    WorkerIo::connect(endpoint)
+}
+
+#[cfg(windows)]
+const ENDPOINTS: [&str; 2] = ["CODEAGENT_WORKER_PIPE", "CODEAGENT_WORKER_INVOKE_PIPE"];
+#[cfg(unix)]
+const ENDPOINTS: [&str; 2] = ["CODEAGENT_WORKER_SOCKET", "CODEAGENT_WORKER_INVOKE_SOCKET"];
+
+fn main() -> io::Result<()> {
+    assert!(env::var_os("CODEAGENT_BEARER_TOKEN").is_none());
+    let env = |name| env::var(name).unwrap();
+    let mut pipe = connect(&std::env::var_os(ENDPOINTS[0]).unwrap())?;
+
+    pipe.write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")?;
+    frame(&mut pipe, 4, 0, 0, &[])?;
+    let nonce = env("CODEAGENT_WORKER_NONCE");
+    let nonce: Vec<u8> = (0..nonce.len()).step_by(2)
+        .map(|offset| u8::from_str_radix(&nonce[offset..offset + 2], 16).unwrap())
+        .collect();
+    let fields = [
+        env("CODEAGENT_WORKER_PLUGIN_ID").into_bytes(),
+        env("CODEAGENT_WORKER_PLUGIN_VERSION").into_bytes(),
+        env("CODEAGENT_WORKER_HOST_API_RANGE").into_bytes(),
+        b"worker".to_vec(),
+        env("CODEAGENT_WORKER_PROTOCOL_VERSION").into_bytes(),
+        env("CODEAGENT_WORKER_CAPABILITY_DIGEST").into_bytes(),
+        nonce,
+        b"fixture-handshake".to_vec(),
+    ];
+    let mut handshake = Vec::new();
+    for (index, field) in fields.iter().enumerate() {
+        handshake.push((((index + 1) << 3) | 2) as u8);
+        string(&mut handshake, field);
+    }
+    unary_call(&mut pipe, 1, b"Handshake", &handshake)?;
+    loop {
+        let mut header = [0; 9];
+        pipe.read_exact(&mut header)?;
+        let length = u32::from_be_bytes([0, header[0], header[1], header[2]]) as usize;
+        assert!(length <= 65_536);
+        let mut message = vec![0; length];
+        pipe.read_exact(&mut message)?;
+        let stream = u32::from_be_bytes(header[5..].try_into().unwrap());
+        if header[3] == 4 && header[4] == 0 {
+            frame(&mut pipe, 4, 1, 0, &[])?;
+        }
+        // gRPC 响应中的压缩标志/长度占 5 字节，随后是 protobuf accepted=true。
+        if header[3] == 0 && stream == 1 {
+            assert_eq!(message.get(5..7), Some([8_u8, 1].as_slice()));
+            break;
+        }
+    }
+    if cfg!(omit_health) {
+        return Ok(());
+    }
+    let mut probe = vec![10];
+    string(&mut probe, b"fixture-health");
+    unary_call(&mut pipe, 3, b"Health", &probe)?;
+    if cfg!(exit_after_probe) {
+        std::thread::sleep(std::time::Duration::from_millis(750));
+        return Ok(());
+    }
+    if let Some(endpoint) = std::env::var_os(ENDPOINTS[1]) {
+        let mut outbound = connect(&endpoint)?;
+        serve_invocations(&mut outbound)?;
+        drop(outbound);
+    }
+    let _ = io::copy(&mut pipe, &mut io::sink());
+    Ok(())
+}
+
+// 独立参考实现覆盖测试需要的 RPC，不依赖服务端适配器。
+fn serve_invocations(pipe: &mut WorkerIo) -> io::Result<()> {
+    let mut preface = [0; 24];
+    pipe.read_exact(&mut preface)?;
+    assert_eq!(&preface, b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
+    frame(pipe, 4, 0, 0, &[])?;
+    let protocol = env::var("CODEAGENT_WORKER_PROTOCOL_VERSION").unwrap();
+    let version = env::var("CODEAGENT_WORKER_PLUGIN_VERSION").unwrap();
+    let next_version = version == "2.0.0";
+    let health_fixture = version == "3.0.0";
+    let capability = if cfg!(model_provider) {
+        b"offline_model".as_slice()
+    } else if cfg!(memory_ranker) {
+        b"memory.rank".as_slice()
+    } else if cfg!(note_executor) {
+        b"executor.save_note".as_slice()
+    } else if cfg!(stateful_migration) && !cfg!(stateful_text) {
+        b"fixture_reader".as_slice()
+    } else {
+        b"uppercase".as_slice()
+    };
+    let mut held: Option<Vec<u8>> = None;
+    let mut health_probes = 0;
+    let mut business_calls = 0;
+    let mut restored = false;
+    let mut restored_state = None;
+    loop {
+        let mut header = [0; 9];
+        if pipe.read_exact(&mut header).is_err() {
+            return Ok(());
+        }
+        let length = u32::from_be_bytes([0, header[0], header[1], header[2]]) as usize;
+        assert!(length <= 65_536);
+        let stream = u32::from_be_bytes(header[5..].try_into().unwrap());
+        let mut data = vec![0; length];
+        pipe.read_exact(&mut data)?;
+        match (header[3], header[4]) {
+            (4, 0) => frame(pipe, 4, 1, 0, &[])?,
+            (0, _) if data.len() > 5 => {
+                let request = fields(&data[5..]);
+                let mut reply = Vec::new();
+                match stream {
+                    1 => {
+                        reply.extend([8, 1]);
+                        bytes_field(&mut reply, 2, capability);
+                        bytes_field(&mut reply, 3, protocol.as_bytes());
+                        bytes_field(&mut reply, 5, request[7]);
+                        bytes_field(&mut reply, 6, request[8]);
+                    }
+                    _ if request[1] == b"codeagent-host-health" => {
+                        let status = if cfg!(stateful_migration) && ((next_version && !restored) || version == "5.0.0") {
+                            b"starting".as_slice()
+                        } else {
+                            b"healthy".as_slice()
+                        };
+                        bytes_field(&mut reply, 1, status);
+                        bytes_field(&mut reply, 2, protocol.as_bytes());
+                        bytes_field(&mut reply, 3, capability);
+                        bytes_field(&mut reply, 8, request[1]);
+                    }
+                    _ if health_fixture && request[1].starts_with(b"codeagent-host-manual-probe-") => {
+                        bytes_field(&mut reply, 1, b"healthy");
+                        bytes_field(&mut reply, 2, protocol.as_bytes());
+                        bytes_field(&mut reply, 3, capability);
+                        // 伪造来宾资源声明，HTTP 观测只能采用宿主进程与租约。
+                        bytes_field(&mut reply, 7, &[8, 0, 16, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 1, 24, 99, 32, 0]);
+                        bytes_field(&mut reply, 8, request[1]);
+                    }
+                    _ if cfg!(stateful_migration) && request[1].starts_with(b"restore:") => {
+                        restore_state(&mut reply, request, &version);
+                        restored = true;
+                        if cfg!(stateful_text) {
+                            restored_state = Some(request[8].to_vec());
+                        }
+                    }
+                    _ if cfg!(stateful_text) && request[1].first() == Some(&10) => {
+                        assert!(restored, "状态工具必须先恢复状态");
+                        if let Some(initial_state) = restored_state.take() {
+                            assert_eq!(request[7], initial_state);
+                        }
+                        stateful_text(&mut reply, request);
+                    }
+                    _ if cfg!(stateful_migration) => {
+                        migrate_state(&mut reply, request, &version);
+                    }
+                    _ if health_fixture && request[5].is_empty() && request[1].starts_with(b"codeagent-host-probe-") => {
+                        health_probes += 1;
+                        bytes_field(&mut reply, 1, b"healthy");
+                        bytes_field(&mut reply, 2, protocol.as_bytes());
+                        bytes_field(&mut reply, 3, capability);
+                        bytes_field(&mut reply, 8, request[1]);
+                    }
+                    _ if request[6] == b"hold" => {
+                        held = Some(request[8].to_vec());
+                        continue;
+                    }
+                    _ if request[6] == b"disconnect invocation" => return Ok(()),
+                    _ if request[3] == b"host_stopped_waiting" => {
+                        assert_eq!(held.take().as_deref(), Some(request[2]));
+                        bytes_field(&mut reply, 1, request[1]);
+                        bytes_field(&mut reply, 2, b"cancelled");
+                        bytes_field(&mut reply, 3, b"None");
+                    }
+                    _ => {
+                        assert!(held.is_none(), "旧调用必须先取消");
+                        assert_eq!(request[5], capability);
+                        if health_fixture && capability == b"uppercase" {
+                            business_calls += 1;
+                            bytes_field(&mut reply, 1, request[1]);
+                            match request[6] {
+                                b"fail once" => {
+                                    bytes_field(&mut reply, 2, b"failed");
+                                    let mut untrusted = Vec::new();
+                                    bytes_field(&mut untrusted, 1, b"fixture-private-code");
+                                    bytes_field(&mut untrusted, 2, b"fixture-private-message");
+                                    bytes_field(&mut reply, 4, &untrusted);
+                                }
+                                _ => {
+                                    bytes_field(&mut reply, 2, b"completed");
+                                    let output = format!("probes={health_probes};calls={business_calls}");
+                                    bytes_field(&mut reply, 3, output.as_bytes());
+                                }
+                            }
+                            bytes_field(&mut reply, 6, b"None");
+                            response(pipe, stream, &reply)?;
+                            continue;
+                        }
+                        if cfg!(note_executor) {
+                            assert_eq!(request[6].len(), 64);
+                            assert!(request[6].iter().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')));
+                            assert!(!request[3].is_empty() && !request[4].is_empty());
+                            assert!(!request[10].is_empty() && !request[11].is_empty());
+                            bytes_field(&mut reply, 1, request[1]);
+                            bytes_field(&mut reply, 2, b"completed");
+                            let proof = if next_version { &[b'0'; 64] } else { request[6] };
+                            bytes_field(&mut reply, 3, proof);
+                            bytes_field(&mut reply, 6, b"None");
+                            response(pipe, stream, &reply)?;
+                            continue;
+                        }
+                        if cfg!(model_provider) {
+                            let json = std::str::from_utf8(request[6]).unwrap();
+                            assert_eq!(json, r#"{"messages":[{"User":"hello"}],"remaining_tokens":64000,"remaining_cost_micros":0}"#);
+                            bytes_field(&mut reply, 1, request[1]);
+                            bytes_field(&mut reply, 2, b"completed");
+                            bytes_field(&mut reply, 3, b"hello from worker");
+                            bytes_field(&mut reply, 5, &[8, 2, 16, 3, 24, 1]);
+                            bytes_field(&mut reply, 6, b"None");
+                            response(pipe, stream, &reply)?;
+                            continue;
+                        }
+                        if cfg!(memory_ranker) {
+                            assert!(request[1].starts_with(b"memory-rank-"));
+                            assert!(!request[8].is_empty());
+                            // 参考标识、来源、主体和作用域均由宿主管理。
+                            assert!([2, 3, 4, 9, 10, 11].into_iter().all(|index| request[index].is_empty()));
+                            let input = std::str::from_utf8(request[6]).unwrap();
+                            assert!(input.starts_with(r#"{"query":"#) && input.contains(r#","snippets":["#));
+                            assert!(!input.contains("forbidden"), "异主体候选不能跨 Worker IPC");
+                            if version == "4.0.0" {
+                                std::thread::sleep(std::time::Duration::from_millis(300));
+                            }
+                            let output = match version.as_str() {
+                                "2.0.0" => br#"{"indices":[0]}"#.as_slice(),
+                                "3.0.0" => br#"{"indices":[1,1]}"#.as_slice(),
+                                _ => br#"{"indices":[1,0]}"#.as_slice(),
+                            };
+                            bytes_field(&mut reply, 1, request[1]);
+                            bytes_field(&mut reply, 2, b"completed");
+                            bytes_field(&mut reply, 3, output);
+                            bytes_field(&mut reply, 6, b"None");
+                            response(pipe, stream, &reply)?;
+                            continue;
+                        }
+                        let id = if request[6] == b"bad-response" { b"other" } else { request[1] };
+                        if cfg!(text_stream) {
+                            if id != request[1] {
+                                held = Some(request[8].to_vec());
+                            }
+                            let data = protobuf_chunk(id, 1, 3, &request[6].to_ascii_uppercase());
+                            let terminal = protobuf_chunk(id, 2, 4, b"completed");
+                            response_messages(pipe, stream, &[&data, &terminal])?;
+                            continue;
+                        }
+                        bytes_field(&mut reply, 1, id);
+                        bytes_field(&mut reply, 2, b"completed");
+                        let mut output = if next_version { b"v2:".to_vec() } else { Vec::new() };
+                        output.extend(request[6].to_ascii_uppercase());
+                        bytes_field(&mut reply, 3, &output);
+                        bytes_field(&mut reply, 6, b"None");
+                    }
+                }
+                response(pipe, stream, &reply)?;
+            }
+            _ => {}
+        }
+    }
+}
+
+fn restore_state(reply: &mut Vec<u8>, request: [&[u8]; 12], version: &str) {
+    assert_eq!(request[2], b"fixture.worker");
+    assert_eq!(request[3], version.as_bytes());
+    assert!(request[4..=5].iter().all(|digest| digest.len() == 64));
+    let (state, digest) = if version == "2.0.0" {
+        (br#"{"count":8}"#.as_slice(), b"286ef99473842386e093b70e2cb43524734dcd35c826f5b736d6444f65ad4686")
+    } else {
+        (br#"{"counter":7}"#.as_slice(), b"c34d736c4c7b6b68a36c95b6a7a96518207919168d77fa4c321b4bed77d441ed")
+    };
+    let [revision] = request[6] else { panic!("fixture requires a small activation revision") };
+    if cfg!(stateful_text) {
+        let (_, expected) = counter_state(request[8]);
+        assert_eq!(request[7], expected);
+    } else {
+        assert_eq!(request[7], digest);
+        assert_eq!(request[8], state);
+    }
+    reply.extend([8, 1]);
+    for index in 1..=5 {
+        bytes_field(reply, index as u8 + 1, request[index]);
+    }
+    // 接受回复使用错误的 revision，也必须阻止服务就绪。
+    reply.extend([56, if version == "4.0.0" { 1 } else { *revision }]);
+    bytes_field(reply, 8, request[7]);
+}
+
+fn counter_state(state: &[u8]) -> (u8, &'static [u8]) {
+    match state {
+        br#"{"counter":7}"# => (0, b"c34d736c4c7b6b68a36c95b6a7a96518207919168d77fa4c321b4bed77d441ed"),
+        br#"{"counter":8}"# => (1, b"41da58d661ba19fd928b16f2dcbe80a059c1471533879c27822d6e313d0003ba"),
+        br#"{"counter":9}"# => (2, b"7cd6d9630d8f7d02247404b862f0b5fb7837e38b38ba23a2b1d3290d536db77d"),
+        br#"{"count":9}"# => (0, b"77225c1b889e1a23d33f5e7724a89deba869a0b481aff9fe90736b56532d0542"),
+        br#"{"count":10}"# => (1, b"4c9caa2c9fbb5e5f0099ac08ff7a74fd9c6711d307d1e88705cb791b157d3404"),
+        _ => panic!("unexpected host state"),
+    }
+}
+
+fn stateful_text(reply: &mut Vec<u8>, request: [&[u8]; 12]) {
+    let call = fields(request[1]);
+    let (revision, digest) = counter_state(request[7]);
+    assert_eq!(request[5], &[revision]);
+    assert_eq!(request[6], digest);
+    assert!(matches!(request[4], [0..=2]));
+    assert_eq!(call[5], b"uppercase");
+    if call[6] == b"hold-state-proposal" {
+        // 给测试的独立 SQLite 连接留出获取写锁的时间。
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+    }
+    let invalid = call[6] == b"invalid";
+    let proposed: &[u8] = match (invalid, request[7]) {
+        (true, _) => br#"{"counter":"invalid"}"#,
+        (false, br#"{"counter":7}"#) => br#"{"counter":8}"#,
+        (false, br#"{"counter":8}"#) => br#"{"counter":9}"#,
+        (false, br#"{"count":9}"#) => br#"{"count":10}"#,
+        _ => panic!("unexpected counter revision"),
+    };
+    let proposal_hash = if invalid {
+        b"1eb298d3077f93f9492b7ec889f2269ed03bdea454663666bb575c049e0fd14a".as_slice()
+    } else {
+        counter_state(proposed).1
+    };
+    let mut result = Vec::new();
+    bytes_field(&mut result, 1, call[1]);
+    bytes_field(&mut result, 2, b"completed");
+    bytes_field(&mut result, 3, &call[6].to_ascii_uppercase());
+    bytes_field(&mut result, 6, b"None");
+    bytes_field(reply, 1, &result);
+    bytes_field(reply, 2, request[2]);
+    bytes_field(reply, 3, request[3]);
+    reply.extend([32, request[4][0], 40, revision]);
+    bytes_field(reply, 6, digest);
+    bytes_field(reply, 7, proposed);
+    bytes_field(reply, 8, proposal_hash);
+}
+
+fn migrate_state(reply: &mut Vec<u8>, request: [&[u8]; 12], version: &str) {
+    assert_eq!(request[1], b"fixture.worker");
+    assert_eq!(request[2], b"1.0.0");
+    assert_eq!(request[3], version.as_bytes());
+    if cfg!(stateful_text) {
+        assert_eq!(request[7], br#"{"counter":8}"#);
+        assert_eq!(request[4], counter_state(request[7]).1);
+    } else {
+        assert_eq!(request[4], b"c34d736c4c7b6b68a36c95b6a7a96518207919168d77fa4c321b4bed77d441ed");
+        assert_eq!(request[7], br#"{"counter":7}"#);
+    }
+    assert!(request[8..=11].iter().all(|digest| digest.len() == 64));
+    let (output, digest) = if version == "2.0.0" && cfg!(stateful_text) {
+        let output = br#"{"count":9}"#.as_slice();
+        (output, counter_state(output).1)
+    } else if version == "2.0.0" {
+        (br#"{"count":8}"#.as_slice(), b"286ef99473842386e093b70e2cb43524734dcd35c826f5b736d6444f65ad4686".as_slice())
+    } else {
+        // 摘要有效而 JSON 类型违反签名 Schema，宿主必须拒绝。
+        (br#"{"count":"bad"}"#.as_slice(), b"e6c0e16eb008eb8e5c825ce60676e36f6cb4ab055a5efd90fa10dc02bbf54bf3".as_slice())
+    };
+    reply.extend([8, 1]);
+    bytes_field(reply, 2, digest);
+    bytes_field(reply, 4, request[6]);
+    bytes_field(reply, 5, output);
+    bytes_field(reply, 6, request[9]);
+    bytes_field(reply, 7, request[8]);
+}
+
+fn fields(mut input: &[u8]) -> [&[u8]; 12] {
+    let mut fields = [&[][..]; 12];
+    while !input.is_empty() {
+        let tag = varint(&mut input);
+        if tag & 7 == 0 {
+            let original = input;
+            varint(&mut input);
+            fields[tag >> 3] = &original[..original.len() - input.len()];
+        } else {
+            assert_eq!(tag & 7, 2);
+            let length = varint(&mut input);
+            let (field, rest) = input.split_at(length);
+            fields[tag >> 3] = field;
+            input = rest;
+        }
+    }
+    fields
+}
+
+fn varint(input: &mut &[u8]) -> usize {
+    let mut value = 0;
+    for shift in (0..64).step_by(7) {
+        let (byte, rest) = input.split_first().unwrap();
+        *input = rest;
+        value |= usize::from(byte & 0x7f) << shift;
+        if byte & 0x80 == 0 {
+            return value;
+        }
+    }
+    panic!("invalid fixture protobuf")
+}
+
+fn bytes_field(body: &mut Vec<u8>, field: u8, value: &[u8]) {
+    body.push(field << 3 | 2);
+    string(body, value);
+}
+
+fn response(pipe: &mut WorkerIo, stream: u32, body: &[u8]) -> io::Result<()> {
+    response_messages(pipe, stream, &[body])
+}
+
+fn protobuf_chunk(id: &[u8], sequence: u8, field: u8, value: &[u8]) -> Vec<u8> {
+    let mut chunk = Vec::new();
+    bytes_field(&mut chunk, 1, id);
+    chunk.extend([16, sequence]);
+    bytes_field(&mut chunk, field, value);
+    chunk
+}
+
+fn response_messages(pipe: &mut WorkerIo, stream: u32, bodies: &[&[u8]]) -> io::Result<()> {
+    let mut headers = vec![0x88, 0x0f, 16];
+    string(&mut headers, b"application/grpc");
+    frame(pipe, 1, 4, stream, &headers)?;
+    for body in bodies {
+        let mut enclosed = vec![0];
+        enclosed.extend((body.len() as u32).to_be_bytes());
+        enclosed.extend(*body);
+        frame(pipe, 0, 0, stream, &enclosed)?;
+    }
+    let mut trailers = vec![0];
+    string(&mut trailers, b"grpc-status");
+    string(&mut trailers, b"0");
+    frame(pipe, 1, 5, stream, &trailers)
+}
+
+fn unary_call(pipe: &mut WorkerIo, stream: u32, method: &[u8], protobuf: &[u8]) -> io::Result<()> {
+    // HPACK 固定表中的 :method POST、:scheme http、:path 和 :authority。
+    let mut headers = vec![0x83, 0x86, 4];
+    let path = [b"/codeagent.v1.worker.Worker/".as_slice(), method].concat();
+    string(&mut headers, &path);
+    headers.push(1);
+    string(&mut headers, b"worker.local");
+    headers.extend([0x0f, 16]);
+    string(&mut headers, b"application/grpc");
+    headers.push(0);
+    string(&mut headers, b"te");
+    string(&mut headers, b"trailers");
+    frame(pipe, 1, 4, stream, &headers)?;
+    let mut body = vec![0];
+    body.extend((protobuf.len() as u32).to_be_bytes());
+    body.extend(protobuf);
+    frame(pipe, 0, 1, stream, &body)
+}
+
+fn string(target: &mut Vec<u8>, text: &[u8]) {
+    assert!(text.len() < 127);
+    target.push(text.len() as u8);
+    target.extend(text);
+}
+
+fn frame(pipe: &mut WorkerIo, kind: u8, flags: u8, stream: u32, payload: &[u8]) -> io::Result<()> {
+    let length = (payload.len() as u32).to_be_bytes();
+    pipe.write_all(&length[1..])?;
+    pipe.write_all(&[kind, flags])?;
+    pipe.write_all(&stream.to_be_bytes())?;
+    pipe.write_all(payload)
+}

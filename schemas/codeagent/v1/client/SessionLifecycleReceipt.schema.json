@@ -1,0 +1,18 @@
+{
+  "$id": "https://codeagent/schemas/codeagent/v1/client/SessionLifecycleReceipt.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "SessionLifecycleReceipt",
+  "version": "1.0.0",
+  "type": "object",
+  "required": ["session_id", "state", "state_version"],
+  "properties": {
+    "session_id": {"type": "string", "minLength": 1},
+    "state": {"type": "string", "enum": ["Archived", "Active"]},
+    "state_version": {"type": "integer", "minimum": 1, "maximum": 9223372036854775807}
+  },
+  "additionalProperties": false,
+  "x-codeagent-compatibility": {
+    "additive_fields_optional": true,
+    "breaking_fields_require_major": true
+  }
+}

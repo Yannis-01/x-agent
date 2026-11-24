@@ -1,0 +1,29 @@
+{
+  "$id": "https://codeagent/schemas/codeagent/v1/client/SessionArtifactPage.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "SessionArtifactPage",
+  "version": "1.0.0",
+  "type": "object",
+  "required": ["artifacts", "next_after"],
+  "properties": {
+    "artifacts": {
+      "type": "array",
+      "maxItems": 50,
+      "items": {
+        "type": "object",
+        "required": ["artifact_id", "content_digest"],
+        "properties": {
+          "artifact_id": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+          "content_digest": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+        },
+        "additionalProperties": false
+      }
+    },
+    "next_after": {"type": ["string", "null"], "pattern": "^[0-9a-f]{64}$"}
+  },
+  "additionalProperties": false,
+  "x-codeagent-compatibility": {
+    "additive_fields_optional": true,
+    "breaking_fields_require_major": true
+  }
+}
