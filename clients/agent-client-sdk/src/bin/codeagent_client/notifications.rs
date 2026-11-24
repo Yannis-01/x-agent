@@ -4,7 +4,7 @@ use super::{CliResult, authentication_missing, print_json};
 use agent_client_sdk::{Client, MaintenanceClient, NotificationAcknowledgement};
 
 #[cfg(test)]
-#[path = "notifications/tests.rs"]
+#[path = "../../../tests/unit/bin/codeagent_client/notifications/tests.rs"]
 mod tests;
 
 pub(super) enum Command {

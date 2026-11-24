@@ -262,4 +262,5 @@ fn problem(status: StatusCode, request_id: Option<&str>) -> Response {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/notifications/tests.rs"]
 mod tests;

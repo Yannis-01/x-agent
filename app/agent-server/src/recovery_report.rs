@@ -306,4 +306,5 @@ fn problem(status: StatusCode, code: &str, detail: &str, retryable: bool) -> Res
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/recovery_report/tests.rs"]
 mod tests;

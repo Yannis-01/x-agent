@@ -269,4 +269,5 @@ impl Plugin for WasiHealthPlugin {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/service/plugin_supervision/tests.rs"]
 mod tests;

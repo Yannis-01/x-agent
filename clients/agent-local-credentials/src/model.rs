@@ -67,5 +67,5 @@ fn remove(store: &impl VaultBackend, version: &str) -> Result<(), CredentialErro
 }
 
 #[cfg(test)]
-#[path = "model/tests.rs"]
+#[path = "../tests/unit/model/tests.rs"]
 mod tests;

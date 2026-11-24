@@ -7,6 +7,7 @@ use std::{fs::File, io, net::SocketAddr, sync::Arc};
 use tokio::sync::watch;
 
 #[cfg(test)]
+#[path = "../../tests/unit/service/maintenance_credentials/tests.rs"]
 mod tests;
 
 /// 只能由已校验回环监听范围的中间件添加。

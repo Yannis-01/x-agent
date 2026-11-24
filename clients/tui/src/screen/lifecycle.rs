@@ -174,5 +174,5 @@ impl<W: Write> Screen<W> {
 }
 
 #[cfg(test)]
-#[path = "lifecycle/tests.rs"]
+#[path = "../../tests/unit/screen/lifecycle/tests.rs"]
 mod tests;

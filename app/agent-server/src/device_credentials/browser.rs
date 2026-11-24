@@ -288,4 +288,5 @@ fn hmac_sha256(key: &[u8; 32], domain: &[u8], value: &[u8]) -> [u8; 32] {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/device_credentials/browser/tests.rs"]
 mod tests;

@@ -14,6 +14,7 @@ mod backend;
 pub(crate) use backend::{SessionBranchPlugin, SessionBranchService};
 
 #[cfg(test)]
+#[path = "../tests/unit/session_branches/tests.rs"]
 mod tests;
 
 pub(crate) const PATH: &str = "/api/v1/sessions/{session_id}/branches";

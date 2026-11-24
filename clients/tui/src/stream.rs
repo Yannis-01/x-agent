@@ -256,4 +256,5 @@ fn permanent(error: &ClientError) -> bool {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/stream/tests.rs"]
 mod tests;

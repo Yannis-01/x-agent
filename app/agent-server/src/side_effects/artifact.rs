@@ -387,4 +387,5 @@ impl EffectEvidence for ArtifactRuntime {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/side_effects/artifact/tests.rs"]
 mod tests;

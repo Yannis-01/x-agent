@@ -17,5 +17,5 @@ pub fn compose_fingerprints(wasi: Option<[u8; 32]>, worker: Option<[u8; 32]>) ->
 }
 
 #[cfg(test)]
-#[path = "tool_fingerprint/tests.rs"]
+#[path = "../tests/unit/tool_fingerprint/tests.rs"]
 mod tests;

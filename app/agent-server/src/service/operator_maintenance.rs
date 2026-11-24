@@ -26,6 +26,7 @@ pub(super) use exit_health::verify_store_and_backups;
 mod http;
 mod native;
 #[cfg(test)]
+#[path = "../../tests/unit/service/operator_maintenance/tests.rs"]
 mod tests;
 use confirmation::Confirmations;
 pub(super) use http::{is_route, routes};

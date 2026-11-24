@@ -139,5 +139,5 @@ fn complete_probe(
 }
 
 #[cfg(test)]
-#[path = "supervision/tests.rs"]
+#[path = "../../../tests/unit/service/wasi_online/supervision/tests.rs"]
 mod tests;

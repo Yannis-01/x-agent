@@ -291,4 +291,5 @@ fn storage_error(error: StorageError) -> Failure {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/plugin_admin/persistence/tests.rs"]
 mod tests;

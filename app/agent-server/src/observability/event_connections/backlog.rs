@@ -12,6 +12,7 @@ use std::{
 };
 
 #[cfg(test)]
+#[path = "../../../tests/unit/observability/event_connections/backlog/tests.rs"]
 mod tests;
 
 #[derive(Clone, Default)]

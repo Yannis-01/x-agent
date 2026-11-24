@@ -162,4 +162,5 @@ pub(crate) async fn observe_request(request: Request, next: Next) -> Response {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/observability/tests.rs"]
 mod tests;

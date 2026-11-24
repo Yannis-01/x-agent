@@ -13,6 +13,7 @@ use axum::{
 use serde::Serialize;
 
 #[cfg(test)]
+#[path = "../../tests/unit/events/cursor_problem/tests.rs"]
 mod tests;
 
 #[derive(Serialize)]

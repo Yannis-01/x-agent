@@ -18,6 +18,7 @@ use std::{
 };
 
 #[cfg(test)]
+#[path = "../tests/unit/memory_ranker/tests.rs"]
 mod tests;
 
 const CAPABILITY: &str = "memory.rank";

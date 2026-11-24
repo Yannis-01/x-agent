@@ -35,6 +35,7 @@ use dispatch::{DispatchRuntime, StaticDispatch};
 pub(crate) use dispatch::{NativeDispatch, OnlineDispatch};
 pub(crate) use maintenance::MaintenanceDispatch;
 #[cfg(test)]
+#[path = "../tests/unit/scheduler/tests.rs"]
 mod tests;
 
 /// 本机执行的运行时配置快照。时间限制由 Profile 提供。

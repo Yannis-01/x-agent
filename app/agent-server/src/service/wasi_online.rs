@@ -23,10 +23,10 @@ mod candidate;
 mod dependencies;
 mod health;
 #[cfg(test)]
-#[path = "wasi_online/tests/manager.rs"]
+#[path = "../../tests/unit/service/wasi_online/tests/manager.rs"]
 mod manager_tests;
 #[cfg(test)]
-#[path = "wasi_online/tests/policy.rs"]
+#[path = "../../tests/unit/service/wasi_online/tests/policy.rs"]
 mod policy_tests;
 mod probe;
 mod startup;

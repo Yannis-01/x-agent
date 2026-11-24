@@ -204,4 +204,5 @@ fn allowed(from: TurnState, to: TurnState) -> bool {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/tests.rs"]
 mod tests;

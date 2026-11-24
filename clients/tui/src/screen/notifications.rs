@@ -14,6 +14,7 @@ use std::{
 const REMEMBERED_EVENTS: usize = 512;
 
 #[cfg(test)]
+#[path = "../../tests/unit/screen/notifications/tests.rs"]
 mod tests;
 
 #[derive(Default)]

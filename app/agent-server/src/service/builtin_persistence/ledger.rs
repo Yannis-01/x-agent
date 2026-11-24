@@ -13,6 +13,7 @@ use std::{
 use subtle::ConstantTimeEq;
 
 #[cfg(test)]
+#[path = "../../../tests/unit/service/builtin_persistence/ledger/tests.rs"]
 mod tests;
 
 mod files;

@@ -96,5 +96,5 @@ impl WorkerTermination {
 }
 
 #[cfg(test)]
-#[path = "worker_termination/tests.rs"]
+#[path = "../tests/unit/worker_termination/tests.rs"]
 mod tests;

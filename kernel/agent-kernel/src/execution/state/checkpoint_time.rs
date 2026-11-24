@@ -71,5 +71,5 @@ impl CheckpointTime {
 }
 
 #[cfg(test)]
-#[path = "checkpoint_time/tests.rs"]
+#[path = "../../../tests/unit/execution/state/checkpoint_time/tests.rs"]
 mod tests;

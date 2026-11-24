@@ -7,6 +7,7 @@ use agent_contracts::{
 };
 
 #[cfg(test)]
+#[path = "../tests/unit/turn_lifecycle/tests.rs"]
 mod tests;
 
 impl TurnLifecycleStore for SqliteStore {

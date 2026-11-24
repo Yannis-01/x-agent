@@ -45,5 +45,5 @@ pub(super) fn hash(bytes: &[u8]) -> String {
 }
 
 #[cfg(test)]
-#[path = "files/tests.rs"]
+#[path = "../../tests/unit/side_effects/files/tests.rs"]
 mod tests;

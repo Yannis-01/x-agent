@@ -55,4 +55,5 @@ async fn verify_until_stop<T: Send + 'static>(
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/service/builtin_reattachment/tests.rs"]
 mod tests;

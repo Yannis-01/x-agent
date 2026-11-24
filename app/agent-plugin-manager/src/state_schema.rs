@@ -8,6 +8,7 @@ use thiserror::Error;
 mod shape;
 mod strict_json;
 #[cfg(test)]
+#[path = "../tests/unit/state_schema/tests.rs"]
 mod tests;
 
 use shape::Shape;

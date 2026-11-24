@@ -149,4 +149,5 @@ impl Plugin for CredentialJobsPlugin {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/service/credential_jobs/tests.rs"]
 mod tests;

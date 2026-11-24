@@ -413,7 +413,8 @@ fn check_shutdown(shutdown: Option<&watch::Receiver<bool>>) -> io::Result<()> {
 }
 
 #[cfg(test)]
-#[path = "backup_scheduler/tests/recovery_drill.rs"]
+#[path = "../../tests/unit/service/backup_scheduler/tests/recovery_drill.rs"]
 mod recovery_drill;
 #[cfg(test)]
+#[path = "../../tests/unit/service/backup_scheduler/tests.rs"]
 mod tests;

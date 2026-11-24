@@ -21,7 +21,7 @@ use thiserror::Error;
 mod control;
 mod maintenance;
 #[cfg(test)]
-#[path = "backup/tests/maintenance.rs"]
+#[path = "../tests/unit/backup/tests/maintenance.rs"]
 mod maintenance_tests;
 mod manual_audit;
 mod wal_replay;
@@ -29,7 +29,7 @@ pub use wal_replay::{WalArchive, WalSegment};
 mod wal_capture;
 pub use wal_capture::{WalCaptureRecord, WalGeneration};
 #[cfg(test)]
-#[path = "backup/tests/wal_archive.rs"]
+#[path = "../tests/unit/backup/tests/wal_archive.rs"]
 mod wal_archive_tests;
 
 use control::BackupControl;

@@ -388,4 +388,5 @@ async fn completed<T: Clone>(sender: &watch::Sender<Option<T>>) -> T {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/effect/tests.rs"]
 mod tests;

@@ -51,5 +51,5 @@ pub(super) fn spawn(
 }
 
 #[cfg(test)]
-#[path = "audit_retention/tests.rs"]
+#[path = "../../tests/unit/service/audit_retention/tests.rs"]
 mod tests;

@@ -81,4 +81,5 @@ impl WorkerProbeFence {
 }
 
 #[cfg(test)]
+#[path = "../../../tests/unit/service/worker_health/probe/tests.rs"]
 mod tests;

@@ -627,4 +627,5 @@ fn unary_status<T>(status: Status) -> PeerResult<T> {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/remote/tests.rs"]
 mod tests;

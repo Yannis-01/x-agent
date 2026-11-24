@@ -33,6 +33,7 @@ use std::{io, sync::Arc};
 use tokio::{sync::watch, task::spawn_blocking};
 
 #[cfg(test)]
+#[path = "../../../tests/unit/scheduler/dispatch/online/tests.rs"]
 mod tests;
 
 pub(crate) struct OnlineDispatch<G> {

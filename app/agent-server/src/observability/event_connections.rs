@@ -140,4 +140,5 @@ pub(super) fn install(meter: &Meter) {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/observability/event_connections/tests.rs"]
 mod tests;

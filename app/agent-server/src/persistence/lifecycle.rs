@@ -14,6 +14,7 @@ use cordis_kernel::{
 use std::{convert::Infallible, sync::Arc};
 
 #[cfg(test)]
+#[path = "../../tests/unit/persistence/lifecycle/tests.rs"]
 mod tests;
 
 pub(crate) struct TurnLifecycleService {

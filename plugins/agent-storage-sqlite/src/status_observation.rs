@@ -3,6 +3,7 @@
 use crate::{SqliteStore, StorageError, StorageResult};
 
 #[cfg(test)]
+#[path = "../tests/unit/status_observation/tests.rs"]
 mod tests;
 
 pub struct StorageObservation {

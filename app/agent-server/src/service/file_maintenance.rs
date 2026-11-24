@@ -53,4 +53,5 @@ impl Plugin for FileMaintenancePlugin {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/service/file_maintenance/tests.rs"]
 mod tests;

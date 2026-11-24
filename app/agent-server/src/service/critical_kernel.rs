@@ -45,4 +45,5 @@ pub(crate) async fn closed_fixture() -> std::sync::Arc<KernelService> {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/service/critical_kernel/tests.rs"]
 mod tests;

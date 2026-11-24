@@ -290,4 +290,5 @@ pub use turn_restore::RestoredTurnQueue;
 pub use turn_state::{StoredTurn, StoredTurnExecution, TurnControl, TurnVersion, TurnWrite};
 
 #[cfg(test)]
+#[path = "../tests/unit/tests.rs"]
 mod tests;

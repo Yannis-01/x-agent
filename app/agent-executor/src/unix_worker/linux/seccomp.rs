@@ -88,5 +88,5 @@ impl Program {
 }
 
 #[cfg(test)]
-#[path = "seccomp/tests.rs"]
+#[path = "../../../tests/unit/unix_worker/linux/seccomp/tests.rs"]
 mod tests;

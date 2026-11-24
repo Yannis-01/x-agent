@@ -96,5 +96,5 @@ fn valid_call_id(id: &str) -> bool {
 }
 
 #[cfg(test)]
-#[path = "tools/tests.rs"]
+#[path = "../../tests/unit/protocol/tools/tests.rs"]
 mod tests;

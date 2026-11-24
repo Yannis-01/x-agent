@@ -185,4 +185,5 @@ impl Plugin for ExecutorPlugin {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/native_plugin/tests.rs"]
 mod tests;

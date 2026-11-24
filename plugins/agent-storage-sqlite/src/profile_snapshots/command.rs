@@ -230,5 +230,5 @@ fn covers_changes(old: &Value, new: &Value, path: &str, paths: &BTreeSet<&str>) 
 }
 
 #[cfg(test)]
-#[path = "command/tests.rs"]
+#[path = "../../tests/unit/profile_snapshots/command/tests.rs"]
 mod tests;

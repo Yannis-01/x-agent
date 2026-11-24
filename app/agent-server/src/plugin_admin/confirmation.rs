@@ -161,4 +161,5 @@ pub(super) fn token_digest(actor: &str, token: &str) -> [u8; 32] {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/plugin_admin/confirmation/tests.rs"]
 mod tests;

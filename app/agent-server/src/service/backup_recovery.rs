@@ -288,4 +288,5 @@ fn ensure_directory(path: &Path) -> io::Result<()> {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/service/backup_recovery/tests.rs"]
 mod tests;

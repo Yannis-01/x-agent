@@ -132,5 +132,5 @@ impl Drop for DetachedWritePermit {
 }
 
 #[cfg(test)]
-#[path = "detached_writes/tests.rs"]
+#[path = "../../../tests/unit/service/access/detached_writes/tests.rs"]
 mod tests;

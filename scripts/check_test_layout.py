@@ -11,6 +11,7 @@ PYTHON_TEST = re.compile(r"test_[a-z0-9_]+\.py")
 WEB_TEST = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*\.test\.mjs")
 RUST_SUITE = re.compile(r"[a-z][a-z0-9_]*\.rs")
 SUPPORT_DIRECTORIES = {"fixtures", "support"}
+RUST_TEST_SUBDIRECTORIES = SUPPORT_DIRECTORIES | {"unit"}
 
 
 def check_layout(root):
@@ -27,17 +28,17 @@ def check_layout(root):
             source = member / "src"
             for path in source.rglob("*.rs"):
                 relative = path.relative_to(source)
-                if "tests" in relative.parts[:-1] or path.name == "tests.rs":
-                    continue
-                if path.stem.endswith(("_test", "_tests")) or RUST_TEST.search(path.read_text(encoding="utf-8-sig")):
-                    problem(path, "Rust unit tests belong in a sibling tests.rs or a tests/ submodule")
+                if ("tests" in relative.parts[:-1] or path.name == "tests.rs"
+                        or path.stem.endswith(("_test", "_tests"))
+                        or RUST_TEST.search(path.read_text(encoding="utf-8-sig"))):
+                    problem(path, "Rust tests and their helper modules belong under the crate's tests/ directory")
 
             integration = member / "tests"
             for path in integration.rglob("*.rs"):
                 parts = path.relative_to(integration).parts
                 if len(parts) == 1 and not RUST_SUITE.fullmatch(path.name):
                     problem(path, "Cargo integration suites use tests/<snake_case>.rs")
-                elif len(parts) > 1 and parts[0] not in SUPPORT_DIRECTORIES:
+                elif len(parts) > 1 and parts[0] not in RUST_TEST_SUBDIRECTORIES:
                     if not (integration / f"{parts[0]}.rs").is_file():
                         problem(path, "nested integration tests need a matching top-level suite")
 

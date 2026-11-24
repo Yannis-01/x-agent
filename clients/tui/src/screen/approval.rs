@@ -124,4 +124,5 @@ fn unix_now() -> Result<u64> {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/screen/approval/tests.rs"]
 mod tests;

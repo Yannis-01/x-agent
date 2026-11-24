@@ -33,13 +33,13 @@ mod service_manager;
 #[path = "codeagent-server/session_recovery.rs"]
 mod session_recovery;
 #[cfg(test)]
-#[path = "codeagent-server/tests/wasi_cli.rs"]
+#[path = "../../tests/unit/bin/codeagent-server/tests/wasi_cli.rs"]
 mod wasi_cli_tests;
 #[cfg(test)]
-#[path = "codeagent-server/tests/worker_memory_cli.rs"]
+#[path = "../../tests/unit/bin/codeagent-server/tests/worker_memory_cli.rs"]
 mod worker_memory_cli_tests;
 #[cfg(test)]
-#[path = "codeagent-server/tests/worker_provider_cli.rs"]
+#[path = "../../tests/unit/bin/codeagent-server/tests/worker_provider_cli.rs"]
 mod worker_provider_cli_tests;
 
 const DEFAULT_BIND: &str = "127.0.0.1:8765";

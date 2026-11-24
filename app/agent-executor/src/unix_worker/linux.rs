@@ -112,5 +112,5 @@ fn host_parent(pid: u32) -> Option<u32> {
 }
 
 #[cfg(test)]
-#[path = "linux/tests.rs"]
+#[path = "../../tests/unit/unix_worker/linux/tests.rs"]
 mod tests;

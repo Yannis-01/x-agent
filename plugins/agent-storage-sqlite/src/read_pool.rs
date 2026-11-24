@@ -175,4 +175,5 @@ impl Drop for Lease<'_> {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/read_pool/tests.rs"]
 mod tests;

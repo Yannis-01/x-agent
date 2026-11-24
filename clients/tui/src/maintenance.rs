@@ -16,6 +16,7 @@ use std::{
 use tokio::sync::mpsc;
 
 #[cfg(test)]
+#[path = "../tests/unit/maintenance/tests.rs"]
 mod tests;
 
 const HELP: &str = "/status 查看服务状态，/notifications 查看当前维护告警，\n\

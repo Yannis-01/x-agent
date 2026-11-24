@@ -97,5 +97,5 @@ fn read_receipt_page(store: &SqliteStore, after: &str) -> StorageResult<Vec<Stri
 }
 
 #[cfg(test)]
-#[path = "backfill/tests.rs"]
+#[path = "../../tests/unit/session_deletion_fence/backfill/tests.rs"]
 mod tests;

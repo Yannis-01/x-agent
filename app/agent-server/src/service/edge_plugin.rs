@@ -88,4 +88,5 @@ async fn admit_request(
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/service/edge_plugin/tests.rs"]
 mod tests;

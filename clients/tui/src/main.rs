@@ -4,7 +4,7 @@ mod command;
 mod inbox_poll;
 mod maintenance;
 #[cfg(test)]
-#[path = "tests/notification.rs"]
+#[path = "../tests/unit/tests/notification.rs"]
 mod notification_tests;
 mod screen;
 mod status;

@@ -244,5 +244,5 @@ pub(crate) fn combined_fingerprint(
 }
 
 #[cfg(test)]
-#[path = "wasi_memory/tests.rs"]
+#[path = "../../tests/unit/service/wasi_memory/tests.rs"]
 mod tests;

@@ -275,5 +275,5 @@ impl<G: KernelTextGateway> KernelTextGateway for WasiTextGateway<G> {
 }
 
 #[cfg(test)]
-#[path = "wasi_tool/tests.rs"]
+#[path = "../tests/unit/wasi_tool/tests.rs"]
 mod tests;

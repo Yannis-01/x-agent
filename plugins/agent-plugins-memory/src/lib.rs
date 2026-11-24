@@ -78,4 +78,5 @@ impl MemoryIndex {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/tests.rs"]
 mod tests;

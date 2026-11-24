@@ -145,5 +145,5 @@ pub(super) fn publish(address: SocketAddr, secret: &str, expires_at: i64) -> io:
 }
 
 #[cfg(test)]
-#[path = "launcher_credentials/tests.rs"]
+#[path = "../../../tests/unit/bin/codeagent-server/launcher_credentials/tests.rs"]
 mod tests;

@@ -260,5 +260,5 @@ fn problem(status: StatusCode, code: &str, detail: &str) -> Response {
 }
 
 #[cfg(test)]
-#[path = "browser_socket/tests.rs"]
+#[path = "../tests/unit/browser_socket/tests.rs"]
 mod tests;

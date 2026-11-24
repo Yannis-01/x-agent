@@ -22,10 +22,12 @@ Testcontainers 专项将仓库内的静态模型夹具构建为 `scratch` 镜像
 
 | 套件 | 入口 | 共享代码与夹具 |
 |---|---|---|
-| Rust 单元测试 | crate 根或实现模块的 `tests.rs`，通过 `#[cfg(test)]` 声明 | 较大的套件按场景拆入同层 `tests/` 子目录，保留对所属模块私有接口的访问 |
+| Rust 单元测试 | 与 `src/` 同级的 `tests/unit/`，按源模块的相对路径组织 `tests.rs` 和场景子模块 | 需要访问私有接口时，由源模块使用 `#[cfg(test)]` 与 `#[path = "..."]` 声明测试入口 |
 | Rust 集成测试 | 每个 crate 的 `tests/<snake_case>.rs` | 场景子模块与入口同名，跨套件代码放入 `tests/support/`，数据或独立夹具程序放入 `tests/fixtures/` |
 | Web | `clients/web/tests/<kebab-case>.test.mjs`，通过 Node.js test runner 运行 | 共享代码放入 `tests/support/`，所需文件或程序放入 `tests/fixtures/` |
 | Python | `scripts/tests/`、`proto/tests/`、`schemas/tests/` 的 `test_<snake_case>.py`，通过 unittest discover 运行 | 测试辅助模块及发行门禁夹具放入各套件的 `support/`、`fixtures/` |
+
+测试用例及独立辅助文件统一放在 `tests/`。`src/` 保留条件编译的测试入口及必须与生产类型定义同址的测试钩子。例如，`src/feature.rs` 的单元测试放在 `tests/unit/feature/tests.rs`，入口在源模块中声明路径 `../tests/unit/feature/tests.rs`。通过公开接口验证的用例使用 Cargo 集成测试。
 
 本地运行 `python -B scripts/check_test_layout.py` 可核对工作区测试文件的目录和命名，CI 在格式门禁执行同一检查。
 

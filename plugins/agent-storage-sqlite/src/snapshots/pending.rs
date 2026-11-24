@@ -110,5 +110,5 @@ fn pending_head(tx: &Transaction<'_>, session: &str) -> StorageResult<Option<i64
 }
 
 #[cfg(test)]
-#[path = "pending/tests.rs"]
+#[path = "../../tests/unit/snapshots/pending/tests.rs"]
 mod tests;

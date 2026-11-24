@@ -61,4 +61,5 @@ impl PolicyRule {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/tests.rs"]
 mod tests;

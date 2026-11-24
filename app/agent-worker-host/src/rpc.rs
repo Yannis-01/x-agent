@@ -506,4 +506,5 @@ fn status_for(error: HostError) -> Status {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/rpc/tests.rs"]
 mod tests;

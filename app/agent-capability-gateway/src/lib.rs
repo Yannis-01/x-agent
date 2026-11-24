@@ -9,4 +9,5 @@ pub use models::*;
 pub use policy::*;
 
 #[cfg(test)]
+#[path = "../tests/unit/tests.rs"]
 mod tests;

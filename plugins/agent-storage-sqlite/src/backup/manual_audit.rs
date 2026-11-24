@@ -96,4 +96,5 @@ fn publication_id(backup_id: &str) -> String {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/backup/manual_audit/tests.rs"]
 mod tests;

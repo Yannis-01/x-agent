@@ -177,4 +177,5 @@ impl DependencyTarget {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/service/tests.rs"]
 mod tests;
