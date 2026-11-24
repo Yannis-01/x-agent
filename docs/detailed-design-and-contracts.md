@@ -139,51 +139,15 @@ internal
 
 ### 公共 Trait 契约
 
-以下是跨模块公共方法的抽象定义。公共 Rust Trait 使用原生 `async fn`。WASM、Worker 和其他动态边界使用封装 Future 或协议适配器，避免 Rust Trait 对象直接跨进程或 ABI 边界传递。
+公共 Rust Trait 可使用原生 `async fn` 实现。进程内异步类型擦除使用封装 Future，Worker 和 WASI 使用各自的宿主协议边界。
 
-```rust
-trait Plugin {
-    type Config;
-    type Input;
-    type PrepareError;
-    type ApplyError;
+| 契约 | 定义 |
+|---|---|
+| `Plugin` | [运行时 Rust 公共接口](plugin-runtime-architecture.md#19-rust-公共接口) |
+| `ModelProvider`、`Tool`、`Policy` | [能力契约](detailed-design-contracts-protocols.md#42-capability-traits) |
+| 生产持久化 Service 与整库替换草案 | [存储契约](detailed-design-contracts-protocols.md#43-store-traits) |
 
-    fn name(&self) -> PluginName;
-    fn dependencies(&self) -> InjectSpec;
-    fn prepare(&self, config: Self::Config) -> Result<Self::Input, Self::PrepareError>;
-    async fn apply(&self, ctx: Context, input: &Self::Input) -> Result<(), Self::ApplyError>;
-}
-
-trait ModelProvider {
-    async fn complete(&self, request: ModelRequest, ctx: CallContext) -> ModelResult;
-    async fn stream(&self, request: ModelRequest, ctx: CallContext) -> ModelStream;
-}
-
-trait Tool {
-    fn descriptor(&self) -> ToolDescriptor;
-    async fn invoke(&self, input: ToolInput, ctx: ToolContext) -> ToolResult;
-}
-
-trait SessionStore {
-    async fn create(&self, input: CreateSession) -> StoreResult<SessionRecord>;
-    async fn append_message(&self, session_id: SessionId, message: Message) -> StoreResult<Version>;
-    async fn snapshot(&self, session_id: SessionId) -> StoreResult<SessionSnapshot>;
-}
-
-trait TaskStateStore {
-    async fn create_turn(&self, input: CreateTurn) -> StoreResult<TurnRecord>;
-    async fn commit_transition(&self, transition: TurnTransition) -> StoreResult<Version>;
-    async fn list_recoverable(&self) -> StoreResult<Vec<RecoverableTurn>>;
-}
-
-trait EventStore {
-    async fn append(&self, event: DurableEvent) -> StoreResult<EventPosition>;
-    async fn read_from(&self, cursor: EventCursor) -> StoreResult<EventBatch>;
-    async fn save_snapshot(&self, snapshot: SessionSnapshot) -> StoreResult<SnapshotId>;
-}
-```
-
-动态边界使用封装层转换为 Protobuf/gRPC 请求和响应。公共 Trait 的错误类型在边界层转换为统一错误对象，保留 category、code、message、retryable、request_id 和 details 字段。
+Worker 边界使用封装层转换为 Protobuf/gRPC 请求和响应。公共 Trait 的错误类型在应用边界转换为统一错误对象，保留 category、code、message、retryable、request_id 和 details 字段。
 
 ### 公共类型与错误枚举
 
@@ -873,7 +837,7 @@ Secret 引用只记录名称和版本，不记录密钥值。配置摘要使用�
 | `agent-plugins-provider-*` | 其它模型或服务 Provider | 规划独立 Crate，依赖 contracts，不反向依赖 Server |
 | `agent-plugins-tool` | 工具 Schema、目录及显式处理器适配 | 通过 `ToolGatewayPlugin` 发布产品门禁并接入生产 |
 | `agent-plugins-memory` | SQLite FTS5 记忆读写和检索候选 | 通过真正可替换的 `MemoryService` 接入生产，默认 SQLite FTS5，动态 `memory.rank` 扩展排序 |
-| `agent-plugins-policy` | 独立的风险规则建议 | crate 已实现，生产服务端未接入。生产授权由 `agent-capability-gateway` 执行 |
+| `agent-plugins-policy` | 独立的风险规则建议 | 可信 Rust 启动器可显式装配，默认发行入口未启用规则包。最终授权由 `agent-capability-gateway` 执行 |
 | `agent-plugins-storage-*` | 其它 Storage 后端适配器 | 规划独立 Crate，必须复用 Storage Trait 和恢复约束 |
 | `agent-client-sdk` | 本机 Rust SDK、命令行、消息投影和公开协议适配 | 运行时只依赖公开协议 |
 | `agent-client-tui` | 逐行终端会话、Turn 控制、答复和事件订阅 | 位于 `clients/tui`，通过 SDK 使用 HTTP 和 SSE 或 WebSocket |

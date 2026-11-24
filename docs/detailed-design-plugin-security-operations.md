@@ -34,13 +34,15 @@
 
 ### 3.1 Manifest 字段
 
+示例中的 `artifact_sha256` 是占位值，打包时须替换为实际工件 SHA-256 的 64 位十六进制字符串。签名包的运行形态为 `wasm` 或 `worker`，内建插件由服务端静态注册。
+
 ```yaml
 manifest_version: 1
 plugin_id: example.tool
 plugin_version: 1.2.3
 publisher_id: codeagent.local
 key_id: release-key-2026-01
-runtime_kind: wasm # builtin | wasm | worker
+runtime_kind: wasm
 target_platforms: [windows-x86_64]
 host_api_range: ">=1.0.0 <2.0.0"
 protocol_version: codeagent.v1.worker
@@ -76,6 +78,7 @@ resources:
   fuel: 10000000
   concurrency: 4
   deadline_seconds: 60
+artifact_sha256: "0000000000000000000000000000000000000000000000000000000000000000"
 ```
 
 ### 3.2 Manifest 校验

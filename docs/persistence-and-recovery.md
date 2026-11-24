@@ -4,9 +4,11 @@
 
 ## 持久化设计
 
-目标中可信存储插件直接由 `cordis-kernel` 托管，发布 `SessionStore`、`TaskStateStore` 和 `EventStore`。应用编排持有会话及 Turn 状态迁移，恢复组件通过持久事实与调用账本重建状态。独立 Kernel 可由调用者持有临时状态。本机服务启用生产接纳前必须确认所需的持久化能力就绪。[存储详设](detailed-design-persistence-recovery.md#数据所有权)
+可信 SQLite 存储插件由 `cordis-kernel` 托管。生产通过类型化命令和查询接入会话创建、Turn 接纳与状态转换、事件读取及快照捕获。启动装配、恢复和备份仍使用具体的 `SqliteStore`。`SessionStore`、`TaskStateStore` 和 `EventStore` 保留为整库替换的契约草案。应用编排持有会话及 Turn 状态迁移，恢复组件通过持久事实与调用账本重建状态。独立 Kernel 可由调用者持有临时状态。本机服务启用生产接纳前必须确认所需的持久化能力就绪。[存储契约](detailed-design-contracts-protocols.md#43-store-traits) · [数据所有权](detailed-design-persistence-recovery.md#数据所有权)
 
 ### 数据对象
+
+下表的 SessionStore、TaskStateStore 和 EventStore 表示逻辑存储职责。生产使用上文的类型化命令、查询和 SQLite 事务。
 
 | 对象 | 作用 | 所有者 |
 |---|---|---|
@@ -324,7 +326,7 @@ FTS5 结果必须再次执行工作区、会话和主体权限过滤。索引删
 
 ### 能力边界
 
-记忆插件负责长期事实的读写和检索。上下文插件负责把会话历史、用户输入、记忆结果和检索结果组装为模型上下文。Kernel 只消费 ContextBuilder 提供的上下文。
+记忆插件负责长期事实的读写和检索。生产由 TurnRunner 将会话历史、用户输入和检索引用组装为 Kernel 消费的模型上下文。当前可扩展记忆候选检索和排序，独立的上下文构建插件属于后续目标。
 
 首版检索后端采用 SQLite FTS5，使用 Unicode61 默认 tokenizer。记忆正文、分词索引、来源引用和权限字段由可信内建 MemoryStore 插件管理。后续更换本地索引或向量后端时，保持 Retrieval Service 契约和引用语义。
 

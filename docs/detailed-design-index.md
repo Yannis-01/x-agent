@@ -26,15 +26,15 @@
 | Plugin Manager | `agent-plugin-manager` | 内建 `PluginManagerPlugin` 发布管理服务，生产使用挂载服务校验与装配签名路由 |
 | Plugin Host | `agent-worker-host` + `agent-executor` + `agent-wasm-host` | 已验签 Worker 的本机隔离启动、握手及健康探测，Core Wasm 和受限 WASI 组件运行 |
 | Worker 协议 | `agent-worker-protocol`、[`proto/`](../proto/README.md) | `prost`/`tonic` 生成代码与版本化描述符 |
-| Recovery Coordinator | `agent-recovery` | 已实现恢复计划、应用前重扫和非法批次拒绝。生产服务端目前使用自身恢复接线 |
-| Server Edge | `agent-server` | 回环监听、凭据与 Origin 校验、限流、HTTP/SSE/WebSocket、维护诊断、后台备份与附件回收、本机服务管理 |
+| Recovery Coordinator | `agent-recovery` | 可写服务挂载 `RecoveryService` 执行启动恢复。独立的 `RecoveryEvidenceService` 提供只读诊断 |
+| Server Edge | `agent-server` | `EdgePlugin` 托管回环监听、代次接纳和停机。Axum 路由、中间件和处理器负责凭据、Origin、限流、HTTP/SSE/WebSocket 及运维入口 |
 | Cordis Runtime | `kernel/cordis-kernel/` | 已实现自研运行时，服务端直接接入 |
 | Profile 配置 | `agent-config` | 严格 YAML、分层覆盖、配置快照、变更分级与回滚 |
 | 本机模型 Provider | `agent-plugins-model` | 已实现回环 OpenAI-compatible 文本 Provider，默认非流式，可按端点配置启用 SSE |
 | Provider 扩展 | `agent-plugins-provider-*` | 每个供应商实现独立 Crate，按公共 Provider Trait 接入 |
 | Tool 插件 | `agent-plugins-tool` | 生产通过 `ToolGatewayPlugin` 发布受控调用契约，工具目录可作为独立 Service 组合 |
 | Memory / Retrieval 插件 | `agent-plugins-memory` | 由 `MemoryService` 接入生产，默认使用 SQLite FTS5 Unicode61 生成有预算限制的记忆候选，动态 `memory.rank` 扩展排序 |
-| Policy 规则插件 | `agent-plugins-policy` | 风险规则 crate 已实现，尚未接入生产服务端。最终权限门禁由 Gateway 执行 |
+| Policy 规则插件 | `agent-plugins-policy` | 可信 Rust 启动器可通过 `LocalService::open_with_policy_rules` 显式装配。默认发行入口未启用规则包，最终权限门禁由 Gateway 执行 |
 | Policy / Capability Gateway | `agent-capability-gateway`、`agent-server` 的 Policy Service | 审批和托管副作用共享 Cordis 发布的权限、风险和审批门禁。Fiber 退出后旧句柄停止接纳授权 |
 | Storage 插件 | `agent-storage-sqlite` | 已实现可信 SQLite Storage，包含事件、快照、备份、恢复和 FTS5 |
 | Storage 扩展 | `agent-plugins-storage-*` | 规划 Crate，必须实现一致的 Storage Trait 和恢复语义 |
