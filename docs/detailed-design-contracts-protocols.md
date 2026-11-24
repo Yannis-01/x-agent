@@ -71,7 +71,7 @@ pub struct CallContext {
 
 ### 4.1 Plugin
 
-`Plugin` 生命周期由 `cordis-kernel` 定义。服务端内建模块直接使用该接口，声明输入、准备和应用错误、Service 依赖及 apply 行为。`prepare` 只将配置准备为输入。运行时创建 Fiber，`apply` 通过 Context 发布 Service、注册 Event 和登记代次资源。运行时持有销毁责任。类型语义见 [插件运行时架构设计](plugin-runtime-architecture.md)。
+`Plugin` 生命周期由 `cordis-kernel` 定义。服务端内建模块直接使用该接口，声明输入、准备和应用错误、Service 依赖及 apply 行为。`prepare` 只将配置准备为输入。运行时创建 Fiber，`apply` 通过 `ApplyContext` 发布 Service、注册 Event 和登记代次资源。运行时持有销毁责任。类型语义见 [插件运行时架构设计](plugin-runtime-architecture.md)。
 
 下文 Capability Trait 表达业务调用边界。应用编排选择能力并固定 Turn 版本，执行核心只使用注入的接口。动态插件管理接口由 `PluginManagerService` 提供，Worker / WASI 调用继续使用宿主协议。
 
@@ -83,13 +83,13 @@ pub trait ModelProvider: Send + Sync {
         &self,
         request: ModelRequest,
         ctx: CallContext,
-    ) -> Result<ModelResult, ProviderError>;
+    ) -> Result<ModelResult, StoreError>;
 
     async fn stream(
         &self,
         request: ModelRequest,
         ctx: CallContext,
-    ) -> Result<ModelStream, ProviderError>;
+    ) -> Result<ModelStream, StoreError>;
 }
 
 pub trait Tool: Send + Sync {
@@ -98,17 +98,17 @@ pub trait Tool: Send + Sync {
         &self,
         input: ToolInput,
         ctx: ToolContext,
-    ) -> Result<ToolResult, ToolError>;
+    ) -> Result<ToolResult, StoreError>;
 }
 
 pub trait Policy: Send + Sync {
-    async fn decide(&self, input: PolicyInput) -> Result<PolicyDecision, PolicyError>;
+    async fn decide(&self, input: PolicyInput) -> Result<PolicyDecision, StoreError>;
 }
 ```
 
-Policy、SessionStore、TaskStateStore、EventStore 和核心 Kernel 在首版由可信内建 Rust 插件提供。动态插件只能提供 Manifest 允许的 Provider、Tool、Memory 和 Executor 能力。
+Policy、生产持久化能力和核心 Kernel 在首版由可信内建 Rust 插件提供。动态插件只能提供 Manifest 允许的 Provider、Tool、Memory 和 Executor 能力。
 
-以上公共 Trait 使用 Rust 原生 `async fn`。WASM、Worker 和其他动态边界不传递 Rust Trait 对象，统一由协议适配层转换为 Protobuf 消息或封装 Future。
+以上公共 Trait 使用 Rust 原生 `async fn`。进程内异步类型擦除使用封装 Future。Worker 使用 Protobuf/gRPC，WASI 使用 Wasmtime 宿主适配协议。跨边界传输采用各自协议定义的数据。
 
 ### 4.3 Store Traits
 
@@ -154,14 +154,14 @@ pub trait SessionStore: Send + Sync {
 }
 
 pub trait TaskStateStore: Send + Sync {
-    async fn admit_turn(&self, input: AdmitTurn) -> StoreResult<AdmittedTurn>;
+    async fn admit_turn(&self, input: SubmitTurn) -> StoreResult<TurnRecord>;
     async fn commit_transition(&self, transition: TurnTransition) -> StoreResult<Version>;
     async fn list_recoverable(&self) -> StoreResult<Vec<RecoverableTurn>>;
 }
 
 pub trait EventStore: Send + Sync {
     async fn append(&self, event: DurableEvent) -> StoreResult<EventPosition>;
-    async fn read_from(&self, cursor: EventCursor) -> StoreResult<EventBatch>;
+    async fn read_from(&self, cursor: Cursor) -> StoreResult<EventBatch>;
     async fn save_snapshot(&self, snapshot: SessionSnapshot) -> StoreResult<SnapshotId>;
 }
 ```
@@ -336,7 +336,7 @@ Profile 管理限于原生回环客户端，凭据使用可信启动器或托管
 
 ### 回环模型密钥轮换
 
-原生客户通过 `GET /api/v1/admin/model-credential` 查询 `active_version`。有版本时返回不透明标识，尚未轮换时返回 `null`。`POST /api/v1/admin/model-credential/rotate` 首次提交 `request_id`、`idempotency_key`、`expected_version` 及 `credential`，候选通过回环健康检查后返回 `confirmation_required` 和 60 秒内有效的 `confirmation_token`。确认时复用请求标识和期望版本，以票据替换凭据字段。成功返回 `applied` 和 `version`，相同确认可重放原回执。状态和确认响应标有 `Cache-Control: no-store`。浏览器、普通设备及 Worker 无法使用此管理入口。
+原生客户通过 `GET /api/v1/admin/model-credential` 查询 `active_version`。有版本时返回不透明标识，尚未轮换时返回 `null`。`POST /api/v1/admin/model-credential/rotate` 首次提交 `request_id`、`idempotency_key`、`expected_version` 及 `credential`，候选通过回环健康检查后返回 `confirmation_required` 和 60 秒内有效的 `confirmation_token`。确认时复用请求标识和期望版本，以票据替换凭据字段。首次确认还要复核预览绑定的 Provider 代次仍然活跃。成功返回 `applied` 和 `version`，相同确认可在该代次退役后重放原回执。状态和确认响应标有 `Cache-Control: no-store`。浏览器、普通设备及 Worker 无法使用此管理入口。
 
 首次轮换须显式传入 `expected_version: null`。查询及回执中的版本均为不透明标识，只有预览请求携带候选密钥。 [密钥查询 Schema](../schemas/codeagent/v1/client/ModelCredentialStatus.schema.json) · [轮换请求 Schema](../schemas/codeagent/v1/client/ModelCredentialRotate.schema.json) · [轮换回执 Schema](../schemas/codeagent/v1/client/ModelCredentialReceipt.schema.json)
 

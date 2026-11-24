@@ -14,9 +14,9 @@
 
 - Plugin ID、版本和 Host API 兼容范围
 - 配置 Schema 和默认值
-- Service、Event 和能力描述
+- 能力、必需和可选宿主 Service 声明
 - 依赖的 Service 和权限声明
-- prepare、apply、update、dispose 行为
+- Worker 或 WASI 协议约定的初始化、调用、取消和健康检查
 - 错误分类、健康检查和资源清理
 - 私有状态 Schema 和迁移策略
 
@@ -37,11 +37,18 @@
 
 ### Manifest 内容
 
+当前签名包使用严格的 v1 `manifest.yaml`。下列字段与 Rust `PluginManifest` 对应。只有 `required_services`、`optional_services`、`conflicts` 和 `permissions` 可省略，省略时为空依赖、空冲突声明或空权限。未知字段会被拒绝。完整示例见 [Manifest 字段详设](detailed-design-plugin-security-operations.md#31-manifest-字段)。
+
 ```text
+manifest_version
 plugin_id
 plugin_version
-host_api_range
+publisher_id
+key_id
 runtime_kind
+target_platforms
+host_api_range
+protocol_version
 capabilities
 required_services
 optional_services
@@ -50,7 +57,10 @@ permissions
 config_schema
 state_schema
 replace_policy
+state_migration
 health_policy
+resources
+artifact_sha256
 ```
 
 ### 装配流程
@@ -61,7 +71,7 @@ health_policy
 → 宿主确认能力可用 → 发布应用层路由
 ```
 
-任一步骤失败都不能把动态插件标记为可用。Worker 与 WASI Host 回收各自的实例，应用层撤销候选路由。目标中的可信内建插件从 `cordis-kernel` 直接发布类型化 Service 或 Event，停用时由运行时清理 Fiber 和代次资源。
+图中的 LoadPlan 由动态插件管理器生成，用于解析签名包依赖和候选路由。可信内建插件由服务端 Rust 启动代码显式挂载。Cordis 的声明式 Loader 是独立的进程内装配机制。任一步骤失败时，Worker 与 WASI Host 回收各自的实例，应用层撤销候选路由。内建插件停用时由 Cordis 清理 Fiber 和代次资源。
 
 ### 替换策略
 

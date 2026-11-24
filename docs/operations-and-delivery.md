@@ -37,10 +37,10 @@
 ### 启动
 
 ```text
-目标：校验 Profile 与启动凭据 → 创建 cordis-kernel 并注册可信插件
+校验 Profile 与启动凭据 → 创建 cordis-kernel 并显式挂载可信插件
 → 存储与授权 Service 就绪 → 应用编排恢复 Session 和 Turn
 → 管理插件与可用宿主发布已通过校验的能力路由
-→ 接入插件按就绪或维护状态提供回环 Web UI/API
+→ 服务端组装 Web UI/API 路由 → Edge 按就绪或维护状态托管回环监听
 ```
 
 服务端通过自研 `cordis-kernel` 启动插件。公开协议、部署命令和服务就绪语义沿用当前契约。
@@ -268,7 +268,7 @@ codeagent-client approval renew <审批ID> <请求ID> <幂等键> <暂停版本>
 
 服务端健康分为进程健康、Cordis Runtime 健康、插件健康、存储健康和外部依赖健康。任一插件异常必须保留插件维度的故障信息。
 
-状态面板的被动查询读取已发布的观测。手动检查通过当前已认证的原生 Worker 出站连接发送 `Health`，不重连、不启动新进程，也不修改业务错误率窗口或熔断状态。入站控制 Worker 和 WASI 读取现有就绪观察。SQLite 读取状态摘要。已配置的本机模型使用当前凭据和固定合成输入做限时探测。可选字段 `model_dependency` 返回探测结果，旧版 `external_dependencies` 继续返回 `not_checked`。报告不返回模型端点、凭据或响应正文。
+状态面板的被动查询读取已发布的观测。手动检查通过当前已认证的原生 Worker 出站连接发送 `Health`。探测复核当前插件管理器代次与精确签名包的撤销许可，代次退役或撤销阻止新的探测。检查不重连、不启动新进程，也不修改业务错误率窗口或熔断状态。入站控制 Worker 和 WASI 读取现有就绪观察。SQLite 读取状态摘要。已配置的本机模型使用当前凭据和固定合成输入做限时探测。可选字段 `model_dependency` 返回探测结果，旧版 `external_dependencies` 继续返回 `not_checked`。报告不返回模型端点、凭据或响应正文。
 
 
 ## 性能与容量设计
