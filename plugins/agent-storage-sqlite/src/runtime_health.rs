@@ -9,6 +9,7 @@ use std::sync::{
 };
 
 #[cfg(test)]
+#[path = "../tests/unit/runtime_health/tests.rs"]
 mod tests;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]

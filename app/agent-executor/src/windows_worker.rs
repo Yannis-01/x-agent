@@ -292,4 +292,5 @@ impl Drop for Staging {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/windows_worker/tests.rs"]
 mod tests;

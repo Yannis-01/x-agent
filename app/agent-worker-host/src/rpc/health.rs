@@ -142,4 +142,5 @@ impl super::LocalWorkerHost {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/rpc/health/tests.rs"]
 mod tests;

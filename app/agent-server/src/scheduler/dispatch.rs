@@ -19,6 +19,7 @@ pub(crate) use native::NativeDispatch;
 mod static_model;
 pub(super) use static_model::StaticDispatch;
 #[cfg(test)]
+#[path = "../../tests/unit/scheduler/dispatch/tests.rs"]
 mod tests;
 
 fn matches_binding(provider: &impl KernelModelProvider, pin: &TurnProviderBinding) -> bool {

@@ -79,5 +79,5 @@ fn sysconf(name: libc::c_int) -> Option<u64> {
 }
 
 #[cfg(test)]
-#[path = "linux/tests.rs"]
+#[path = "../../tests/unit/worker_resources/linux/tests.rs"]
 mod tests;

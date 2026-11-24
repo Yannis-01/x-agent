@@ -17,6 +17,7 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::{mpsc, oneshot};
 
 #[cfg(test)]
+#[path = "../../tests/unit/approval/renewal/tests.rs"]
 mod tests;
 
 mod candidates;

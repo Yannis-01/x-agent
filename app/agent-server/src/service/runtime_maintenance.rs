@@ -18,6 +18,7 @@ const SCHEMA_PROBE_INTERVAL: Duration = Duration::from_millis(500);
 const PUBLICATION_RETRY: Duration = Duration::from_secs(15);
 
 #[cfg(test)]
+#[path = "../../tests/unit/service/runtime_maintenance/tests.rs"]
 mod tests;
 
 #[derive(Clone)]

@@ -126,5 +126,5 @@ fn check_backups(
 }
 
 #[cfg(test)]
-#[path = "exit_health/tests.rs"]
+#[path = "../../../tests/unit/service/operator_maintenance/exit_health/tests.rs"]
 mod tests;

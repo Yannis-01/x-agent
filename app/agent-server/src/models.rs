@@ -26,6 +26,7 @@ use std::{
 use subtle::ConstantTimeEq;
 
 #[cfg(test)]
+#[path = "../tests/unit/models/tests.rs"]
 mod tests;
 pub type SharedState = Arc<Mutex<AppState>>;
 type AdmissionProvider = dyn Fn() -> Option<agent_kernel::TextProviderIdentity> + Send + Sync;

@@ -14,6 +14,7 @@ const ACTIVE_DRAFT_LIMIT: usize = 16;
 const RECENT_TERMINAL_TURNS: usize = 64;
 
 #[cfg(test)]
+#[path = "../../tests/unit/screen/transient/tests.rs"]
 mod tests;
 
 #[derive(Default)]

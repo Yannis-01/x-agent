@@ -17,4 +17,5 @@ pub use protocol::*;
 
 // 测试模块独立保存，避免把运行时代码与回归用例混在同一文件。
 #[cfg(test)]
+#[path = "../tests/unit/tests.rs"]
 mod tests;

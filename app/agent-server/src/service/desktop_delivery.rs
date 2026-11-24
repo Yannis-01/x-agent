@@ -82,4 +82,5 @@ impl Plugin for DesktopDeliveryPlugin {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/service/desktop_delivery/tests.rs"]
 mod tests;

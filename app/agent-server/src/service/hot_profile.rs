@@ -21,6 +21,7 @@ mod startup;
 pub(super) use http::routes;
 pub(super) use startup::StartupProfile;
 #[cfg(test)]
+#[path = "../../tests/unit/service/hot_profile/tests.rs"]
 mod tests;
 
 const LAUNCHER: &str = "local-user";

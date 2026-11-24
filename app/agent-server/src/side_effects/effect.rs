@@ -12,7 +12,7 @@ use agent_kernel::{ApprovalCapability, ApprovalRisk, Budget};
 use std::{io, time::UNIX_EPOCH};
 
 #[cfg(test)]
-#[path = "effect/tests.rs"]
+#[path = "../../tests/unit/side_effects/effect/tests.rs"]
 mod tests;
 
 #[derive(Clone, Copy)]

@@ -23,6 +23,7 @@ pub use artifacts::{ArtifactDirectory, create_private_managed_directory};
 #[cfg(target_os = "macos")]
 mod macos_permissions;
 #[cfg(test)]
+#[path = "../../tests/unit/attachment_gc/unix_files/tests.rs"]
 mod tests;
 
 const DIRECTORY_FLAGS: OFlags = OFlags::RDONLY

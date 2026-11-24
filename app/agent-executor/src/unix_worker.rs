@@ -338,5 +338,5 @@ fn apply_limits(memory: libc::rlim_t) -> io::Result<()> {
 }
 
 #[cfg(test)]
-#[path = "unix_worker/tests.rs"]
+#[path = "../tests/unit/unix_worker/tests.rs"]
 mod tests;

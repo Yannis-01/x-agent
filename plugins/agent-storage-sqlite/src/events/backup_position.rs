@@ -101,4 +101,5 @@ converted AS (
 SELECT count(*), count(floor_ms), min(floor_ms), max(floor_ms + rounded) FROM converted";
 
 #[cfg(test)]
+#[path = "../../tests/unit/events/backup_position/tests.rs"]
 mod tests;

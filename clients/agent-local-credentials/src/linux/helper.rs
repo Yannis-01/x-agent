@@ -129,4 +129,5 @@ fn read_available(pipe: &mut impl Read, buffer: &mut [u8], length: &mut usize) -
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/linux/helper/tests.rs"]
 mod tests;

@@ -94,5 +94,5 @@ fn helper_failed() -> CredentialError {
 }
 
 #[cfg(test)]
-#[path = "linux/tests.rs"]
+#[path = "../tests/unit/linux/tests.rs"]
 mod tests;

@@ -174,5 +174,5 @@ impl InstalledPluginInventory {
 }
 
 #[cfg(test)]
-#[path = "wasi_invocations/tests.rs"]
+#[path = "../../tests/unit/plugin_inventory/wasi_invocations/tests.rs"]
 mod tests;

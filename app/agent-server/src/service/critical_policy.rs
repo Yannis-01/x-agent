@@ -135,4 +135,5 @@ impl Plugin for PolicyPlugin {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/service/critical_policy/tests.rs"]
 mod tests;

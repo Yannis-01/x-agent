@@ -165,6 +165,7 @@ pub(crate) struct BuiltinRuntimeHealth {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/service/builtin_runtime/tests.rs"]
 mod tests;
 
 impl BuiltinRuntimeObserver {

@@ -23,6 +23,7 @@ mod subscriptions;
 mod transient;
 
 #[cfg(test)]
+#[path = "../tests/unit/events/tests.rs"]
 mod tests;
 
 pub(crate) use backend::{EventReadPlugin, EventReadService};

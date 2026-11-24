@@ -152,4 +152,5 @@ fn unix_seconds() -> io::Result<u64> {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/service/scoped_operator_token/tests.rs"]
 mod tests;

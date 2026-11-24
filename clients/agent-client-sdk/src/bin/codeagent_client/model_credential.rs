@@ -99,5 +99,5 @@ fn confirmed_from_terminal() -> io::Result<bool> {
 }
 
 #[cfg(test)]
-#[path = "model_credential/tests.rs"]
+#[path = "../../../tests/unit/bin/codeagent_client/model_credential/tests.rs"]
 mod tests;

@@ -22,6 +22,7 @@ const RETENTION_SECONDS: i64 = 90 * 24 * 3600;
 const SUBJECT: &str = "local-user";
 
 #[cfg(test)]
+#[path = "../../tests/unit/service/maintenance_notice/tests.rs"]
 mod tests;
 
 #[derive(Clone)]

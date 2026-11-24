@@ -151,4 +151,5 @@ fn result(reply: MeasuredText) -> Result<ModelReply, ErrorCategory> {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/worker_provider/tests.rs"]
 mod tests;

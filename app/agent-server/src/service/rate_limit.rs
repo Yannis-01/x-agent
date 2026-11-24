@@ -164,5 +164,5 @@ pub(super) struct Exhaustion {
 }
 
 #[cfg(test)]
-#[path = "rate_limit/tests.rs"]
+#[path = "../../tests/unit/service/rate_limit/tests.rs"]
 mod tests;

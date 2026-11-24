@@ -135,5 +135,5 @@ fn invalid() -> io::Error {
 }
 
 #[cfg(test)]
-#[path = "backup_timing/tests.rs"]
+#[path = "../../tests/unit/service/backup_timing/tests.rs"]
 mod tests;

@@ -4,6 +4,7 @@ mod acl;
 mod artifacts;
 mod rename;
 #[cfg(test)]
+#[path = "../../tests/unit/attachment_gc/windows_files/tests.rs"]
 mod tests;
 
 use super::{check_running, is_file_digest};

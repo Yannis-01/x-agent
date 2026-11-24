@@ -92,6 +92,7 @@ pub(crate) mod wasi_online;
 mod wasi_tool;
 
 #[cfg(test)]
+#[path = "../tests/unit/service/tests.rs"]
 mod tests;
 
 pub(crate) use access::{LocalAccess, TrustedPluginOperator};

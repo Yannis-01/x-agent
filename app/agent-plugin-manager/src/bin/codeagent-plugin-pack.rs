@@ -16,7 +16,7 @@ mod certify;
 #[path = "codeagent-plugin-pack/draft.rs"]
 mod draft;
 #[cfg(test)]
-#[path = "codeagent-plugin-pack/tests.rs"]
+#[path = "../../tests/unit/bin/codeagent-plugin-pack/tests.rs"]
 mod tests;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;

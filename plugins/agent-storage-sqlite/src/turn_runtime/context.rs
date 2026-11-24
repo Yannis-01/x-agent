@@ -11,6 +11,7 @@ use agent_contracts::{
 use rusqlite::{OptionalExtension, Transaction, params};
 
 #[cfg(test)]
+#[path = "../../tests/unit/turn_runtime/context/tests.rs"]
 mod tests;
 
 /// 当前执行绑定及按提交顺序排列的历史。正文不进入诊断输出。

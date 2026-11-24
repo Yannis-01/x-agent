@@ -40,5 +40,5 @@ fn invalid_keys() -> io::Error {
 }
 
 #[cfg(test)]
-#[path = "plugin_trust/tests.rs"]
+#[path = "../../../tests/unit/bin/codeagent-server/plugin_trust/tests.rs"]
 mod tests;

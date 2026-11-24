@@ -34,7 +34,7 @@ mod control;
 use attempts::AttemptBoundaries;
 
 #[cfg(test)]
-#[path = "subscriptions/tests.rs"]
+#[path = "../../tests/unit/events/subscriptions/tests.rs"]
 mod tests;
 
 const IDLE_POLL_INTERVAL: Duration = Duration::from_millis(500);

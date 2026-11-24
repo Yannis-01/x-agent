@@ -21,7 +21,7 @@ const MAX_SEGMENTS: usize = 128;
 const MAX_MARKER_BYTES: u64 = 8 * 1024 * 1024;
 
 #[cfg(test)]
-#[path = "wal_capture/tests.rs"]
+#[path = "../../tests/unit/backup/wal_capture/tests.rs"]
 mod tests;
 mod writer;
 

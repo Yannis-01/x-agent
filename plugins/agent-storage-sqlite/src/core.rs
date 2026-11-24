@@ -10,7 +10,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 #[cfg(test)]
-#[path = "core/tests/write_contention.rs"]
+#[path = "../tests/unit/core/tests/write_contention.rs"]
 mod write_contention_tests;
 
 impl SqliteStore {

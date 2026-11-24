@@ -133,4 +133,5 @@ fn problem(status: StatusCode, code: &str, detail: &str, request_id: String) -> 
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/session_lifecycle/tests.rs"]
 mod tests;

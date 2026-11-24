@@ -95,5 +95,5 @@ pub(super) fn belongs_to_launch(peer_pid: Option<i32>, launch_pid: u32) -> bool 
 }
 
 #[cfg(test)]
-#[path = "macos/tests.rs"]
+#[path = "../../tests/unit/unix_worker/macos/tests.rs"]
 mod tests;

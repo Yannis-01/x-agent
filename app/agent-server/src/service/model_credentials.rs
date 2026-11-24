@@ -24,6 +24,7 @@ use zeroize::Zeroizing;
 mod http;
 pub(super) use http::routes;
 #[cfg(test)]
+#[path = "../../tests/unit/service/model_credentials/tests.rs"]
 mod tests;
 
 const CONFIRMATION_TTL: Duration = Duration::from_secs(60);

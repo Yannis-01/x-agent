@@ -102,5 +102,5 @@ impl TextBudgetSnapshot {
 }
 
 #[cfg(test)]
-#[path = "retry_budget/tests.rs"]
+#[path = "../../tests/unit/execution/retry_budget/tests.rs"]
 mod tests;

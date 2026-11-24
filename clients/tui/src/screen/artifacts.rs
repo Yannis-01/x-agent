@@ -6,6 +6,7 @@ use agent_client_sdk::Client;
 use std::io::Write;
 
 #[cfg(test)]
+#[path = "../../tests/unit/screen/artifacts/tests.rs"]
 mod tests;
 
 impl<W: Write> Screen<W> {

@@ -13,6 +13,7 @@ use agent_kernel::{
 };
 
 #[cfg(test)]
+#[path = "../../tests/unit/turn_runner/provider_pin/tests.rs"]
 mod tests;
 
 pub(super) struct ProviderDispatchPin {

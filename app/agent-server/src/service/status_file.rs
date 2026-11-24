@@ -304,5 +304,5 @@ fn valid_server_version(version: &str) -> bool {
 }
 
 #[cfg(test)]
-#[path = "status_file/tests.rs"]
+#[path = "../../tests/unit/service/status_file/tests.rs"]
 mod tests;

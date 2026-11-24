@@ -276,4 +276,5 @@ impl ListenerContext {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/event/tests.rs"]
 mod tests;

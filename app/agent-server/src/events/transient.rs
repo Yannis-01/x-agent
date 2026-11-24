@@ -232,4 +232,5 @@ impl Frame {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/events/transient/tests.rs"]
 mod tests;

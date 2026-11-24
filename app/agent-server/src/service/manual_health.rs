@@ -31,6 +31,7 @@ const MAX_PLUGINS: usize = 32;
 
 mod model;
 #[cfg(test)]
+#[path = "../../tests/unit/service/manual_health/tests.rs"]
 mod tests;
 
 #[derive(Clone)]

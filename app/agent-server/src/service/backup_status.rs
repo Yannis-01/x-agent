@@ -278,5 +278,5 @@ fn storage_unavailable() -> Response {
 }
 
 #[cfg(test)]
-#[path = "backup_status/tests.rs"]
+#[path = "../../tests/unit/service/backup_status/tests.rs"]
 mod tests;

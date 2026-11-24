@@ -15,6 +15,7 @@ use axum::{
 
 mod backend;
 #[cfg(test)]
+#[path = "../tests/unit/sessions/tests.rs"]
 mod tests;
 pub(crate) use backend::{SessionCreatePlugin, SessionCreateService};
 

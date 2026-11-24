@@ -20,6 +20,7 @@ mod backend;
 pub(crate) use backend::{SessionDeletionPlugin, SessionDeletionService};
 
 #[cfg(test)]
+#[path = "../tests/unit/session_deletion/tests.rs"]
 mod tests;
 
 #[derive(Clone)]

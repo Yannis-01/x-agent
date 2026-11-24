@@ -203,5 +203,5 @@ impl<G: KernelTextGateway> KernelTextGateway for WorkerTextGateway<G> {
 }
 
 #[cfg(test)]
-#[path = "worker_text_tool/tests.rs"]
+#[path = "../tests/unit/worker_text_tool/tests.rs"]
 mod tests;

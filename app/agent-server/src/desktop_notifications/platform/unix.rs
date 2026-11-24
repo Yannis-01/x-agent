@@ -99,5 +99,5 @@ fn wait(mut command: Command, shutdown: &watch::Receiver<bool>) -> io::Result<()
 }
 
 #[cfg(test)]
-#[path = "unix/tests.rs"]
+#[path = "../../../tests/unit/desktop_notifications/platform/unix/tests.rs"]
 mod tests;

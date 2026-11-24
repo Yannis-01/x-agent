@@ -14,4 +14,5 @@ pub use session::SessionCoordinator;
 pub use state::AppState;
 
 #[cfg(test)]
+#[path = "../tests/unit/tests.rs"]
 mod tests;

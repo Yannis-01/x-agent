@@ -9,7 +9,7 @@ use std::{env, net::SocketAddr};
 use zeroize::Zeroizing;
 
 #[cfg(all(test, any(windows, target_os = "linux", target_os = "macos")))]
-#[path = "emergency/tests.rs"]
+#[path = "../../../../tests/unit/bin/codeagent_client/plugins/emergency/tests.rs"]
 mod tests;
 
 pub(super) async fn run(address: SocketAddr, args: &[&str]) -> CliResult<()> {

@@ -107,4 +107,5 @@ fn problem(status: StatusCode, code: &str, detail: &str) -> Response {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/session_catalog/tests.rs"]
 mod tests;

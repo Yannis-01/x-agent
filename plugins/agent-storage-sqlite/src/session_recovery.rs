@@ -8,6 +8,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use sha2::{Digest, Sha256};
 
 #[cfg(test)]
+#[path = "../tests/unit/session_recovery/tests.rs"]
 mod tests;
 
 impl SqliteStore {

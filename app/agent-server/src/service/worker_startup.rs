@@ -1025,9 +1025,9 @@ fn launch_error(error: WorkerProcessError) -> io::Error {
 }
 
 #[cfg(test)]
-#[path = "worker_startup/tests/binding.rs"]
+#[path = "../../tests/unit/service/worker_startup/tests/binding.rs"]
 mod binding_tests;
 
 #[cfg(test)]
-#[path = "worker_startup/tests/memory.rs"]
+#[path = "../../tests/unit/service/worker_startup/tests/memory.rs"]
 mod memory_tests;

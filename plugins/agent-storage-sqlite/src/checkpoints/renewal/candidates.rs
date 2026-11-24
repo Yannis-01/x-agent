@@ -8,6 +8,7 @@ use super::{
 const CANDIDATE_WINDOW: usize = 16;
 
 #[cfg(test)]
+#[path = "../../../tests/unit/checkpoints/renewal/candidates/tests.rs"]
 mod tests;
 
 pub use agent_contracts::{ApprovalRenewalCandidate, ApprovalRenewalPage};

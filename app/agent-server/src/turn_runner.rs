@@ -23,6 +23,7 @@ mod context;
 mod models;
 mod provider_pin;
 #[cfg(test)]
+#[path = "../tests/unit/turn_runner/tests.rs"]
 mod tests;
 
 use checkpoint::runtime::{ResolvedCheckpoint, RuntimeApproval};

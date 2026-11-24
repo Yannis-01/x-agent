@@ -27,7 +27,7 @@ pub(crate) use registry::{
     PluginAdminAdapter, PluginAdminHandle, PluginAdminMutation, PluginAdminRegistry,
 };
 #[cfg(test)]
-#[path = "plugin_admin_runtime/tests/registry.rs"]
+#[path = "../../tests/unit/service/plugin_admin_runtime/tests/registry.rs"]
 mod registry_tests;
 use state::RunningSelection;
 
@@ -453,5 +453,5 @@ impl PluginAdminAdapter for PluginAdminRuntime {
 }
 
 #[cfg(test)]
-#[path = "plugin_admin_runtime/tests.rs"]
+#[path = "../../tests/unit/service/plugin_admin_runtime/tests.rs"]
 mod tests;

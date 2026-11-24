@@ -351,4 +351,5 @@ impl DesktopNotice {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/desktop_notifications/tests.rs"]
 mod tests;

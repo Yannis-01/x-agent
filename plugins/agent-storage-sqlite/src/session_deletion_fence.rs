@@ -190,4 +190,5 @@ fn io_error(error: io::Error) -> StorageError {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/session_deletion_fence/tests.rs"]
 mod tests;

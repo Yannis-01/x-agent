@@ -93,5 +93,5 @@ fn report_completion(published: bool, elapsed: Duration) {
 }
 
 #[cfg(test)]
-#[path = "snapshot_worker/tests.rs"]
+#[path = "../../tests/unit/service/snapshot_worker/tests.rs"]
 mod tests;

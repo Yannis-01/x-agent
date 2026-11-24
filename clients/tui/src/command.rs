@@ -147,5 +147,5 @@ pub(crate) fn request_id() -> Result<String> {
 }
 
 #[cfg(test)]
-#[path = "command/tests.rs"]
+#[path = "../tests/unit/command/tests.rs"]
 mod tests;

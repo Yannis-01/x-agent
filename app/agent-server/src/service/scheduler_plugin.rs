@@ -169,4 +169,5 @@ impl Plugin for SchedulerPlugin {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/service/scheduler_plugin/tests.rs"]
 mod tests;

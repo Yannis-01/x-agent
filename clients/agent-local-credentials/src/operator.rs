@@ -150,5 +150,5 @@ fn operator_slot(purpose: &str, address: SocketAddr) -> Result<String, Credentia
 }
 
 #[cfg(test)]
-#[path = "operator/tests.rs"]
+#[path = "../tests/unit/operator/tests.rs"]
 mod tests;

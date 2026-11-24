@@ -295,4 +295,5 @@ impl RuntimeHealthPolicy {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/runtime_health/tests.rs"]
 mod tests;

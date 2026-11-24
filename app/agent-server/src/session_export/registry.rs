@@ -18,6 +18,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use zeroize::Zeroizing;
 
 #[cfg(test)]
+#[path = "../../tests/unit/session_export/registry/tests.rs"]
 mod tests;
 
 const MAX_CONTENT_BYTES: usize = 16 * 1024 * 1024;

@@ -15,4 +15,5 @@ pub use model::*;
 pub use plugin::{RecoveryPlugin, RecoveryPluginError, RecoveryService, RecoveryServiceError};
 
 #[cfg(test)]
+#[path = "../tests/unit/tests.rs"]
 mod tests;

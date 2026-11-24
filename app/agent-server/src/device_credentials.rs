@@ -394,5 +394,5 @@ fn unix_now() -> Result<i64, CredentialError> {
 }
 
 #[cfg(test)]
-#[path = "device_credentials/tests.rs"]
+#[path = "../tests/unit/device_credentials/tests.rs"]
 mod tests;

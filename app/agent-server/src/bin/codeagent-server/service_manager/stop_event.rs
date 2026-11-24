@@ -90,5 +90,5 @@ pub(super) fn stop(name: &str) -> io::Result<()> {
 }
 
 #[cfg(test)]
-#[path = "stop_event/tests.rs"]
+#[path = "../../../../tests/unit/bin/codeagent-server/service_manager/stop_event/tests.rs"]
 mod tests;

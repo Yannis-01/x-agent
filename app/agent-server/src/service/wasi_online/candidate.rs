@@ -48,5 +48,5 @@ fn closed_probe_result(
 }
 
 #[cfg(test)]
-#[path = "candidate/tests.rs"]
+#[path = "../../../tests/unit/service/wasi_online/candidate/tests.rs"]
 mod tests;

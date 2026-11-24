@@ -11,6 +11,7 @@ use std::{
 use thiserror::Error;
 
 #[cfg(test)]
+#[path = "../tests/unit/runtime_health/tests.rs"]
 mod tests;
 
 #[derive(Debug, Error)]

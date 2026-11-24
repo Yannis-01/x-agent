@@ -159,5 +159,5 @@ fn unavailable() -> Response {
 }
 
 #[cfg(test)]
-#[path = "issuance/tests.rs"]
+#[path = "../../tests/unit/browser_auth/issuance/tests.rs"]
 mod tests;

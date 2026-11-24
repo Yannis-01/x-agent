@@ -52,5 +52,5 @@ fn save(store: &impl Backend, id: &str, key: &[u8; 32]) -> Result<(), Credential
 }
 
 #[cfg(test)]
-#[path = "managed/tests.rs"]
+#[path = "../tests/unit/managed/tests.rs"]
 mod tests;

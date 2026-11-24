@@ -77,5 +77,5 @@ impl Drop for DispatchLease {
 }
 
 #[cfg(test)]
-#[path = "activity/tests.rs"]
+#[path = "../../tests/unit/side_effects/activity/tests.rs"]
 mod tests;

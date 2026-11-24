@@ -228,5 +228,5 @@ impl ObservationSubscription {
 }
 
 #[cfg(test)]
-#[path = "observation/tests.rs"]
+#[path = "../tests/unit/observation/tests.rs"]
 mod tests;

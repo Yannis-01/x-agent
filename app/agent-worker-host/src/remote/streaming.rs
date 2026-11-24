@@ -66,5 +66,5 @@ pub(super) fn interrupted(status: Status) -> PeerResult<String> {
 }
 
 #[cfg(test)]
-#[path = "streaming/tests.rs"]
+#[path = "../../tests/unit/remote/streaming/tests.rs"]
 mod tests;

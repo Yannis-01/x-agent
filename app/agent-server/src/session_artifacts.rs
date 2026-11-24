@@ -20,6 +20,7 @@ mod backend;
 pub(crate) use backend::{SessionArtifactPlugin, SessionArtifactService};
 
 #[cfg(test)]
+#[path = "../tests/unit/session_artifacts/tests.rs"]
 mod tests;
 
 pub(crate) const LIST_PATH: &str = "/api/v1/sessions/{session_id}/artifacts";

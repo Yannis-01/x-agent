@@ -7,6 +7,7 @@ use thiserror::Error;
 
 mod evidence;
 #[cfg(test)]
+#[path = "../tests/unit/certification/tests.rs"]
 mod tests;
 
 pub use evidence::{

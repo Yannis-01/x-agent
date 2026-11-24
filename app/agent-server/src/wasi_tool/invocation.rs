@@ -187,5 +187,5 @@ pub(crate) fn invoke<T>(
 }
 
 #[cfg(test)]
-#[path = "invocation/tests.rs"]
+#[path = "../../tests/unit/wasi_tool/invocation/tests.rs"]
 mod tests;

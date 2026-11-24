@@ -12,7 +12,7 @@ const TOOL_TIMEOUT: Duration = Duration::from_secs(60);
 const CANCELLATION_CHECK_INTERVAL: Duration = Duration::from_millis(10);
 
 #[cfg(test)]
-#[path = "execution_limits/tests.rs"]
+#[path = "../tests/unit/execution_limits/tests.rs"]
 mod tests;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]

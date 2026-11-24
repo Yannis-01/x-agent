@@ -203,4 +203,5 @@ pub(super) fn matches_artifact(invocation_id: &str, request_digest: &str, refere
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/invocation_dispatch/targeted/tests.rs"]
 mod tests;

@@ -18,6 +18,7 @@ use std::{
 use tokio::sync::watch;
 
 #[cfg(test)]
+#[path = "../tests/unit/worker_route/tests.rs"]
 mod tests;
 
 #[derive(Clone)]

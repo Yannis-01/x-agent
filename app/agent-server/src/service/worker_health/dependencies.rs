@@ -4,6 +4,7 @@ use agent_plugin_manager::PluginLoad;
 use serde::Serialize;
 
 #[cfg(test)]
+#[path = "../../../tests/unit/service/worker_health/dependencies/tests.rs"]
 mod tests;
 
 #[derive(Clone, Copy, Serialize)]

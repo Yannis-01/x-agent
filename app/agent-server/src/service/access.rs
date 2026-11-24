@@ -719,5 +719,5 @@ fn write_rejection((status, problem): WriteRejection) -> Response {
 }
 
 #[cfg(test)]
-#[path = "access/tests.rs"]
+#[path = "../../tests/unit/service/access/tests.rs"]
 mod tests;

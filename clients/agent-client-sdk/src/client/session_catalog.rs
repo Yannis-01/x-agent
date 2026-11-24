@@ -76,5 +76,5 @@ fn valid_id(value: &str) -> bool {
 }
 
 #[cfg(test)]
-#[path = "session_catalog/tests.rs"]
+#[path = "../../tests/unit/client/session_catalog/tests.rs"]
 mod tests;
