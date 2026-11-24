@@ -1,6 +1,9 @@
 //! 将可检索记忆显式绑定到当前 SQLite Service。
 
-use crate::{MemoryService, SqliteMemory};
+mod retrieval_service;
+pub use retrieval_service::MemoryService;
+
+use crate::SqliteMemory;
 use agent_storage_sqlite::SqliteStore;
 use cordis_kernel::{ApplyContext, InjectSpec, Plugin, ResourceError, ServiceLookupError};
 use std::convert::Infallible;

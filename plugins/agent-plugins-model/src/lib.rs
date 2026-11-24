@@ -1,10 +1,10 @@
 //! 对接用户显式配置的回环文本模型。
 
-mod cordis_plugin;
-pub use cordis_plugin::{LoopbackModelPlugin, LoopbackModelProbe, LoopbackModelService};
-
-mod provider_service;
-pub use provider_service::{ModelProviderPlugin, ModelProviderService};
+mod plugin;
+pub use plugin::{
+    LoopbackModelPlugin, LoopbackModelProbe, LoopbackModelService, ModelProviderPlugin,
+    ModelProviderService,
+};
 
 use agent_contracts::{CallContext, ErrorCategory, TurnId};
 use agent_kernel::{

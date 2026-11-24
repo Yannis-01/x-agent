@@ -1,10 +1,10 @@
 //! SQLite 持久化适配器。负责 WAL、外键约束、事务边界、事件序号、
 //! 队列幂等和附件引用计数，不负责推进应用状态机。
 
-mod cordis_plugin;
+mod plugin;
 mod verified_events;
 pub use agent_contracts::{EventRecord, RecoveryIssue, SessionRecovery, VerifiedEventPage};
-pub use cordis_plugin::SqliteStoragePlugin;
+pub use plugin::SqliteStoragePlugin;
 
 use rusqlite::Connection;
 use std::sync::{Arc, Mutex};

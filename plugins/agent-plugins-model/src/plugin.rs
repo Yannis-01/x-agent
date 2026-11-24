@@ -1,5 +1,8 @@
 //! 发布本机模型及可派生的配置视图，每份视图保留原 Cordis 代次。
 
+mod provider_service;
+pub use provider_service::{ModelProviderPlugin, ModelProviderService};
+
 use crate::LoopbackModelProvider;
 use agent_contracts::{CallContext, ErrorCategory};
 use agent_kernel::{
