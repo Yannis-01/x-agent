@@ -1,0 +1,14 @@
+(version 1)
+(deny default)
+(deny process-fork)
+
+(allow process-exec (literal (param "CODEAGENT_EXECUTABLE")))
+(allow file-read*
+    (literal (param "CODEAGENT_EXECUTABLE"))
+    (subpath "/usr/lib")
+    (subpath "/System/Library/Frameworks")
+    (subpath "/System/Library/PrivateFrameworks")
+    (subpath "/System/Volumes/Preboot/Cryptexes/OS/System/Library/dyld"))
+(allow file-read-metadata (literal (param "CODEAGENT_SOCKET")))
+(allow network-outbound
+    (remote unix-socket (path-literal (param "CODEAGENT_SOCKET"))))

@@ -1,0 +1,48 @@
+{
+  "$id": "https://codeagent/schemas/codeagent/v1/client/ProfileChange.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ProfileChange",
+  "version": "1.0.0",
+  "type": "object",
+  "description": "更新路径必须含 YAML 补丁，回滚路径省略补丁。二次确认复用原命令与补丁。服务端以 UTF-8 字节限制补丁大小。",
+  "required": [
+    "request_id",
+    "idempotency_key",
+    "expected_revision"
+  ],
+  "properties": {
+    "request_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[!-~]+(?![\\s\\S])"
+    },
+    "idempotency_key": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[!-~]+(?![\\s\\S])"
+    },
+    "expected_revision": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9223372036854775807
+    },
+    "yaml": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 65536
+    },
+    "confirmation_token": {
+      "type": "string",
+      "minLength": 64,
+      "maxLength": 64,
+      "pattern": "^[0-9a-fA-F]{64}$"
+    }
+  },
+  "additionalProperties": false,
+  "x-codeagent-compatibility": {
+    "additive_fields_optional": true,
+    "breaking_fields_require_major": true
+  }
+}

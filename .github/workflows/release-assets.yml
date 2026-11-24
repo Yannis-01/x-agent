@@ -1,0 +1,55 @@
+name: CodeAgent release assets
+
+on:
+  pull_request:
+  push:
+
+permissions:
+  contents: read
+
+jobs:
+  dependency-review:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: rustup update stable --no-self-update
+      - run: python -B -m unittest discover -s scripts/tests -p test_dependency_gate.py
+      - run: cargo +stable install cargo-audit --version 0.22.2 --locked --no-default-features
+      - name: Fetch the current RustSec advisory catalogue
+        run: git clone --depth 1 https://github.com/RustSec/advisory-db.git "$RUNNER_TEMP/codeagent-rustsec"
+      - name: Review locked Rust dependencies
+        run: python -B scripts/dependency_gate.py --db "$RUNNER_TEMP/codeagent-rustsec" --out "$RUNNER_TEMP/dependency-review.json"
+      - name: Archive the dependency review even when a vulnerability blocks release
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dependency-review
+          path: ${{ runner.temp }}/dependency-review.json
+          if-no-files-found: ignore
+
+  native-package:
+    needs: dependency-review
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: rustup update stable --no-self-update
+      - name: Select OpenSSL 3 on macOS
+        if: runner.os == 'macOS'
+        run: echo "CODEAGENT_OPENSSL=$(brew --prefix openssl@3)/bin/openssl" >> "$GITHUB_ENV"
+      - name: Validate deterministic packaging and signature rejection
+        run: python -B -m unittest discover -s scripts/tests
+      - name: Check plugin packaging, exact certification evidence and replay
+        run: cargo +stable test --locked -p agent-plugin-manager --all-targets
+      - name: Build and verify native delivery with a public test fixture
+        run: python -B scripts/tests/fixtures/fixture_gate.py

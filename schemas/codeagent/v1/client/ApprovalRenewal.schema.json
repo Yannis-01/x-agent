@@ -1,0 +1,19 @@
+{
+  "$id": "https://codeagent/schemas/codeagent/v1/client/ApprovalRenewal.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ApprovalRenewal",
+  "version": "1.0.0",
+  "description": "对当前暂停版本重新申请路径中指明的过期审批，沿用原 Turn 时限。",
+  "type": "object",
+  "required": ["request_id", "idempotency_key", "turn_state_version"],
+  "properties": {
+    "request_id": {"type": "string", "pattern": "^[!-~]{1,128}$"},
+    "idempotency_key": {"type": "string", "pattern": "^[!-~]{1,128}$"},
+    "turn_state_version": {"type": "integer", "minimum": 0, "maximum": 9223372036854775807}
+  },
+  "additionalProperties": false,
+  "x-codeagent-compatibility": {
+    "additive_fields_optional": true,
+    "breaking_fields_require_major": true
+  }
+}

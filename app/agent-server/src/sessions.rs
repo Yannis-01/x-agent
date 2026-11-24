@@ -1,0 +1,170 @@
+//! Session 创建入口和本机幂等回执。
+
+use crate::{
+    CreateSessionRequest, ErrorResponse, ServerState, SessionResponse, validation_response,
+    write_json::WriteJson,
+};
+use agent_contracts::{CreateSession, SessionCreateCommand, SessionCreateError, SessionId};
+use agent_storage_sqlite::SessionDeletionFence;
+use axum::{
+    Extension, Json,
+    extract::State,
+    http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+};
+
+mod backend;
+#[cfg(test)]
+mod tests;
+pub(crate) use backend::{SessionCreatePlugin, SessionCreateService};
+
+pub(crate) async fn create_session(
+    State(state): State<ServerState>,
+    fence: Option<Extension<SessionDeletionFence>>,
+    headers: HeaderMap,
+    WriteJson(input): WriteJson<CreateSessionRequest>,
+) -> Response {
+    if !state.allows_write(&headers) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(
+                ErrorResponse::new("permission_denied", "Bearer token required", false)
+                    .with_status(StatusCode::UNAUTHORIZED),
+            ),
+        )
+            .into_response();
+    }
+    let session = input.session_id.clone().unwrap_or_else(|| {
+        input
+            .request_id
+            .as_ref()
+            .map_or_else(String::new, |id| format!("session-{id}"))
+    });
+    let request = match complete_request(&input) {
+        Ok(request) => request,
+        Err(detail) => return validation_response(detail, input.request_id.as_deref()),
+    };
+    let id = SessionId::from(session.clone());
+    let request_id = input.request_id.as_deref().unwrap_or("");
+    let command = match SessionCreateCommand::new(&id, request.as_ref()) {
+        Ok(command) => command,
+        Err(error) => return validation_response(&error.to_string(), input.request_id.as_deref()),
+    };
+    let Ok(mut app) = state.lock_app() else {
+        return creation_error_response(SessionCreateError::Unavailable, request_id);
+    };
+    // Session ID 用于历史镜像中的身份匹配，删除确认后不把它分配给另一会话。
+    if let Some(Extension(fence)) = fence
+        && app.session(&id).is_none()
+    {
+        match fence.contains(&session) {
+            Ok(true) => return conflict(input.request_id.as_deref()),
+            Ok(false) => (),
+            Err(error) => {
+                return creation_error_response(error.into(), request_id);
+            }
+        }
+    }
+    // 旧客户端仅提交 Session ID，这个兼容入口沿用重复 ID 冲突语义。
+    if request.is_none() && app.session(&id).is_some() {
+        return conflict(None);
+    }
+    if let Some(creator) = state.session_creator() {
+        if let Err(error) = creator.create_session(command) {
+            return creation_error_response(error, request_id);
+        }
+        app.restore_session(id);
+    } else if let Some(request) = request {
+        if let Err(error) = app.create_session_request(id, request) {
+            return crate::app_error_response(error, Some(request_id.to_owned()));
+        }
+    } else {
+        app.create_session(id);
+    }
+    (
+        StatusCode::CREATED,
+        Json(SessionResponse {
+            session_id: session,
+            state: "Active",
+        }),
+    )
+        .into_response()
+}
+
+fn complete_request(input: &CreateSessionRequest) -> Result<Option<CreateSession>, &'static str> {
+    if input.request_id.is_none()
+        && input.idempotency_key.is_none()
+        && input.workspace_id.is_none()
+        && input.title.is_none()
+        && input.config_profile.is_none()
+    {
+        return Ok(None);
+    }
+    Ok(Some(CreateSession {
+        request_id: input
+            .request_id
+            .as_deref()
+            .ok_or("request_id is required")?
+            .into(),
+        idempotency_key: input
+            .idempotency_key
+            .as_deref()
+            .ok_or("idempotency_key is required")?
+            .into(),
+        workspace_id: input
+            .workspace_id
+            .as_deref()
+            .ok_or("workspace_id is required")?
+            .into(),
+        title: input.title.clone().ok_or("title is required")?,
+        config_profile: input
+            .config_profile
+            .clone()
+            .ok_or("config_profile is required")?,
+    }))
+}
+
+fn creation_error_response(error: SessionCreateError, request_id: &str) -> Response {
+    match error {
+        SessionCreateError::InvalidIdentifier | SessionCreateError::InvalidRequest => {
+            validation_response(&error.to_string(), Some(request_id))
+        }
+        SessionCreateError::Conflict => conflict(Some(request_id)),
+        SessionCreateError::Busy => (
+            StatusCode::CONFLICT,
+            Json(
+                ErrorResponse::new("conflict", "session write is temporarily busy", true)
+                    .with_request_id(request_id),
+            ),
+        )
+            .into_response(),
+        SessionCreateError::WorkspaceNotFound => (
+            StatusCode::NOT_FOUND,
+            Json(
+                ErrorResponse::new("not_found", "workspace not found", false)
+                    .with_request_id(request_id),
+            ),
+        )
+            .into_response(),
+        SessionCreateError::Unavailable => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(
+                ErrorResponse::new("unavailable", "session persistence failed", true)
+                    .with_request_id(request_id),
+            ),
+        )
+            .into_response(),
+    }
+}
+
+fn conflict(request_id: Option<&str>) -> Response {
+    let mut error = ErrorResponse::new(
+        "conflict",
+        "session already exists or the request differs",
+        false,
+    );
+    if let Some(request_id) = request_id {
+        error = error.with_request_id(request_id);
+    }
+    (StatusCode::CONFLICT, Json(error)).into_response()
+}

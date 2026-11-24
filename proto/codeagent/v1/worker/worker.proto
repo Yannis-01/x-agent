@@ -1,0 +1,216 @@
+syntax = "proto3";
+
+package codeagent.v1.worker;
+
+// Worker 服务只用于管理器启动的本机 IPC。每条连接先验证一次性 launch nonce。
+service Worker {
+  rpc Handshake(HandshakeRequest) returns (HandshakeResponse);
+  rpc Capabilities(CapabilitiesRequest) returns (CapabilitiesResponse);
+  rpc Invoke(InvokeRequest) returns (InvokeResponse);
+  rpc InvokeStream(InvokeRequest) returns (stream InvokeChunk);
+  rpc InvokeStatefulText(StatefulTextRequest) returns (StatefulTextResponse);
+  rpc Cancel(CancelRequest) returns (CancelResponse);
+  rpc Health(HealthRequest) returns (HealthReport);
+  rpc MigrateState(StateMigrationRequest) returns (StateMigrationResponse);
+  rpc RestoreState(StateRestoreRequest) returns (StateRestoreResponse);
+  rpc Shutdown(ShutdownRequest) returns (ShutdownResponse);
+}
+
+message HandshakeRequest {
+  string plugin_id = 1;
+  string plugin_version = 2;
+  string host_api_range = 3;
+  string runtime_kind = 4;
+  string protocol_version = 5;
+  string capability_digest = 6;
+  bytes launch_nonce = 7;
+  optional string request_id = 8;
+}
+
+message HandshakeResponse {
+  bool accepted = 1;
+  repeated string capabilities = 2;
+  string protocol_version = 3;
+  string error_code = 4;
+  bytes launch_nonce = 5;
+  optional string request_id = 6;
+}
+
+message CapabilitiesRequest {
+  string request_id = 1;
+}
+
+message CapabilitiesResponse {
+  string request_id = 1;
+  repeated string capabilities = 2;
+  string capability_digest = 3;
+}
+
+message InvokeRequest {
+  string request_id = 1;
+  string trace_id = 2;
+  string session_id = 3;
+  string turn_id = 4;
+  string capability = 5;
+  bytes input = 6;
+  int64 deadline_unix_ms = 7;
+  string cancellation_token = 8;
+  string idempotency_key = 9;
+  // 主体和工作区来自应用层上下文，不能作为 Worker 自己授予权限的依据。
+  optional string subject_id = 10;
+  optional string workspace_id = 11;
+}
+
+message InvokeResponse {
+  string request_id = 1;
+  string status = 2;
+  bytes output = 3;
+  Error error = 4;
+  Usage usage = 5;
+  // 结果未知的副作用必须对账，不能直接重放。
+  string side_effect_state = 6;
+  int64 duration_ms = 7;
+}
+
+message InvokeChunk {
+  string request_id = 1;
+  // 序号只在这次流式调用内递增，与 Session 持久事件游标无关。
+  int64 stream_sequence = 2;
+  bytes chunk = 3;
+  string terminal_status = 4;
+  string resume_token = 5;
+}
+
+// 宿主附带完整的私有状态快照。Worker 的输出只提出替换，持久提交由宿主完成。
+message StatefulTextRequest {
+  InvokeRequest call = 1;
+  string package_digest = 2;
+  string schema_digest = 3;
+  optional uint64 activation_revision = 4;
+  optional uint64 state_revision = 5;
+  string state_digest = 6;
+  bytes state = 7;
+}
+
+message StatefulTextResponse {
+  InvokeResponse result = 1;
+  string package_digest = 2;
+  string schema_digest = 3;
+  optional uint64 activation_revision = 4;
+  optional uint64 state_revision = 5;
+  string state_digest = 6;
+  optional bytes state_proposal = 7;
+  optional string proposal_digest = 8;
+}
+
+message CancelRequest {
+  string request_id = 1;
+  string cancellation_token = 2;
+  string reason = 3;
+}
+
+message CancelResponse {
+  string request_id = 1;
+  string status = 2;
+  string side_effect_state = 3;
+  Error error = 4;
+}
+
+message HealthRequest {
+  string request_id = 1;
+}
+
+message HealthReport {
+  string status = 1;
+  string protocol_version = 2;
+  repeated string capabilities = 3;
+  uint32 concurrency = 4;
+  double error_rate = 5;
+  double p95_latency_ms = 6;
+  ResourceUsage resource_usage = 7;
+  optional string request_id = 8;
+}
+
+message Usage {
+  uint64 input_tokens = 1;
+  uint64 output_tokens = 2;
+  uint64 cached_tokens = 3;
+  double estimated_cost = 4;
+}
+
+message ResourceUsage {
+  uint64 memory_bytes = 1;
+  uint64 cpu_millis = 2;
+  uint32 active_calls = 3;
+  uint64 file_bytes = 4;
+}
+
+message Error {
+  string code = 1;
+  string message = 2;
+  bool retryable = 3;
+  int64 retry_after_ms = 4;
+  map<string, string> details = 5;
+}
+
+message StateMigrationRequest {
+  string plugin_id = 1;
+  string from_version = 2;
+  string to_version = 3;
+  string state_digest = 4;
+  int64 deadline_unix_ms = 5;
+  optional string request_id = 6;
+  // 只传从持久状态读出的有界 UTF-8 JSON。宿主不会委托文件或数据库权限。
+  optional bytes input_state = 7;
+  optional string candidate_schema_digest = 8;
+  optional string candidate_package_digest = 9;
+  optional string source_schema_digest = 10;
+  optional string source_package_digest = 11;
+}
+
+message StateMigrationResponse {
+  bool migrated = 1;
+  string state_digest = 2;
+  Error error = 3;
+  optional string request_id = 4;
+  optional bytes output_state = 5;
+  optional string candidate_package_digest = 6;
+  optional string candidate_schema_digest = 7;
+}
+
+// 恢复已验证快照只改变 Worker 内存，不授予文件、SQLite 或业务调用权限。
+message StateRestoreRequest {
+  string request_id = 1;
+  string plugin_id = 2;
+  string plugin_version = 3;
+  string package_digest = 4;
+  string schema_digest = 5;
+  optional uint64 activation_revision = 6;
+  string state_digest = 7;
+  bytes state = 8;
+  int64 deadline_unix_ms = 9;
+}
+
+message StateRestoreResponse {
+  bool restored = 1;
+  string request_id = 2;
+  string plugin_id = 3;
+  string plugin_version = 4;
+  string package_digest = 5;
+  string schema_digest = 6;
+  optional uint64 activation_revision = 7;
+  string state_digest = 8;
+}
+
+message ShutdownRequest {
+  string request_id = 1;
+  string reason = 2;
+  optional int64 deadline_unix_ms = 3;
+  optional bool force = 4;
+}
+
+message ShutdownResponse {
+  string request_id = 1;
+  string status = 2;
+  Error error = 3;
+}

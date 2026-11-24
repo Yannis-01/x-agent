@@ -1,0 +1,37 @@
+{
+  "$id": "https://codeagent/schemas/codeagent/v1/client/DiagnosticsExportReceipt.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "DiagnosticsExportReceipt",
+  "version": "1.0.0",
+  "type": "object",
+  "required": ["state", "expires_at_unix_seconds"],
+  "properties": {
+    "state": {"type": "string", "enum": ["confirmation_required", "ready"]},
+    "expires_at_unix_seconds": {"type": "integer", "minimum": 1},
+    "confirmation_token": {"$ref": "#/$defs/digest"},
+    "export_id": {"$ref": "#/$defs/digest"},
+    "download_path": {"type": "string", "pattern": "^/api/v1/diagnostics/exports/[0-9a-f]{64}(?![\\s\\S])"},
+    "sha256": {"$ref": "#/$defs/digest"},
+    "size_bytes": {"type": "integer", "minimum": 4, "maximum": 131072}
+  },
+  "oneOf": [
+    {
+      "properties": {"state": {"const": "confirmation_required"}},
+      "required": ["confirmation_token"],
+      "not": {"anyOf": [{"required": ["export_id"]}, {"required": ["download_path"]}, {"required": ["sha256"]}, {"required": ["size_bytes"]}]}
+    },
+    {
+      "properties": {"state": {"const": "ready"}},
+      "required": ["export_id", "download_path", "sha256", "size_bytes"],
+      "not": {"required": ["confirmation_token"]}
+    }
+  ],
+  "$defs": {
+    "digest": {"type": "string", "minLength": 64, "maxLength": 64, "pattern": "^[0-9a-f]{64}$"}
+  },
+  "additionalProperties": false,
+  "x-codeagent-compatibility": {
+    "additive_fields_optional": true,
+    "breaking_fields_require_major": true
+  }
+}

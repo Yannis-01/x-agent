@@ -1,0 +1,30 @@
+{
+  "$id": "https://codeagent/schemas/codeagent/v1/client/DeleteReport.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "DeleteReport",
+  "version": "1.0.0",
+  "type": "object",
+  "required": ["session_id", "state", "state_version"],
+  "properties": {
+    "session_id": {"type": "string", "minLength": 1, "maxLength": 256},
+    "state": {"type": "string", "enum": ["confirmation_required", "Deleted"]},
+    "state_version": {"type": "integer", "minimum": 0, "maximum": 9223372036854775807},
+    "confirmation_token": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "expires_at_unix_seconds": {"type": "integer", "minimum": 0}
+  },
+  "oneOf": [
+    {
+      "properties": {"state": {"const": "confirmation_required"}},
+      "required": ["confirmation_token", "expires_at_unix_seconds"]
+    },
+    {
+      "properties": {"state": {"const": "Deleted"}, "state_version": {"minimum": 1}},
+      "not": {"anyOf": [{"required": ["confirmation_token"]}, {"required": ["expires_at_unix_seconds"]}]}
+    }
+  ],
+  "additionalProperties": false,
+  "x-codeagent-compatibility": {
+    "additive_fields_optional": true,
+    "breaking_fields_require_major": true
+  }
+}

@@ -1,0 +1,28 @@
+{
+  "$id": "https://codeagent/schemas/codeagent/v1/client/OperatorMaintenanceCommand.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "OperatorMaintenanceCommand",
+  "version": "1.0.0",
+  "description": "人工维护切换。命令标识最长 256 UTF-8 字节。确认复用预览中的命令标识和修订。",
+  "type": "object",
+  "required": ["request_id", "idempotency_key", "expected_revision"],
+  "properties": {
+    "request_id": { "$ref": "#/$defs/commandIdentity" },
+    "idempotency_key": { "$ref": "#/$defs/commandIdentity" },
+    "expected_revision": { "type": "integer", "minimum": 0, "maximum": 9223372036854775807 },
+    "confirmation_token": { "type": ["string", "null"], "pattern": "^[A-Fa-f0-9]{64}$" }
+  },
+  "$defs": {
+    "commandIdentity": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256,
+      "pattern": "^(?=.*\\S)[^\\u0000-\\u001f\\u007f-\\u009f]*$"
+    }
+  },
+  "additionalProperties": false,
+  "x-codeagent-compatibility": {
+    "additive_fields_optional": true,
+    "breaking_fields_require_major": true
+  }
+}

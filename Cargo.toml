@@ -1,0 +1,25 @@
+[workspace]
+resolver = "3"
+members = [
+    "clients/tui",
+    "kernel/agent-contracts",
+    "kernel/agent-kernel",
+    "kernel/cordis-kernel",
+    "app/agent-app",
+    "app/agent-server",
+    "plugins/agent-storage-sqlite",
+    "app/agent-plugin-manager",
+    "app/agent-worker-host",
+    "app/agent-executor",
+    "app/agent-recovery",
+    "app/agent-capability-gateway",
+    "app/agent-config",
+    "clients/agent-client-sdk",
+    "clients/agent-local-credentials",
+    "app/agent-worker-protocol",
+    "app/agent-wasm-host",
+    "plugins/agent-plugins-model",
+    "plugins/agent-plugins-tool",
+    "plugins/agent-plugins-memory",
+    "plugins/agent-plugins-policy",
+]

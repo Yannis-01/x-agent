@@ -1,0 +1,54 @@
+{
+  "$id": "https://codeagent/schemas/codeagent/v1/client/SessionSnapshot.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "SessionSnapshot",
+  "version": "1.0.0",
+  "type": "object",
+  "required": ["session_id", "state", "state_version", "last_sequence", "snapshot_id", "snapshot_json", "schema_version"],
+  "properties": {
+    "session_id": {"type": "string", "minLength": 1},
+    "state": {"type": "string", "minLength": 1},
+    "state_version": {"type": "integer", "minimum": 0, "maximum": 9223372036854775807},
+    "last_sequence": {"type": "integer", "minimum": 0, "maximum": 9223372036854775807},
+    "snapshot_id": {"type": ["string", "null"]},
+    "snapshot_json": {"type": ["string", "null"]},
+    "schema_version": {"type": ["string", "null"]},
+    "retention_until_unix_seconds": {"type": "integer", "description": "创建时记录的保留截止时间，以 UTC Unix 秒表示。"},
+    "recovery": {
+      "type": "object",
+      "required": ["state", "revision", "issue_code", "sequence"],
+      "properties": {
+        "state": {"enum": ["RecoveryError", "Recovering", "Active"]},
+        "revision": {"type": "integer", "minimum": 1, "maximum": 9223372036854775807},
+        "issue_code": {"type": "string", "minLength": 1},
+        "sequence": {
+          "anyOf": [{"type": "integer", "minimum": 0, "maximum": 9223372036854775807}, {"type": "null"}]
+        }
+      },
+      "additionalProperties": false
+    },
+    "branch_catalog": {
+      "type": "object",
+      "required": ["last_sequence", "branches"],
+      "properties": {
+        "last_sequence": {"type": "integer", "minimum": 0, "maximum": 9223372036854775807},
+        "branches": {"type": "array", "items": {
+          "type": "object",
+          "required": ["branch_id", "parent_branch_id", "latest_fork_event_id"],
+          "properties": {
+            "branch_id": {"type": "string", "minLength": 1},
+            "parent_branch_id": {"type": ["string", "null"]},
+            "latest_fork_event_id": {"type": "string", "minLength": 1}
+          },
+          "additionalProperties": false
+        }}
+      },
+      "additionalProperties": false
+    }
+  },
+  "additionalProperties": false,
+  "x-codeagent-compatibility": {
+    "additive_fields_optional": true,
+    "breaking_fields_require_major": true
+  }
+}

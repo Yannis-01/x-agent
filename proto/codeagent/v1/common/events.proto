@@ -1,0 +1,35 @@
+syntax = "proto3";
+
+package codeagent.v1.common;
+
+// 客户端事件的二进制表示。载荷是 UTF-8 JSON，结构由事件类型和版本决定。
+message DurableEvent {
+  string event_id = 1;
+  string event_type = 2;
+  uint32 event_version = 3;
+  string session_id = 4;
+  optional string turn_id = 5;
+  int64 sequence = 6;
+  string cursor = 7;
+  string occurred_at = 8;
+  bytes payload_json = 9;
+}
+
+message TransientSignal {
+  string event_id = 1;
+  string event_type = 2;
+  uint32 event_version = 3;
+  string session_id = 4;
+  optional string turn_id = 5;
+  int64 stream_sequence = 6;
+  string occurred_at = 7;
+  bytes payload_json = 8;
+}
+
+message EventEnvelope {
+  // 分支本身携带持久性，避免同一消息同时拥有两类序号。
+  oneof event {
+    DurableEvent durable = 1;
+    TransientSignal transient = 2;
+  }
+}

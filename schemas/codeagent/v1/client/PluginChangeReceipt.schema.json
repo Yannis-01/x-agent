@@ -1,0 +1,183 @@
+{
+  "$id": "https://codeagent/schemas/codeagent/v1/client/PluginChangeReceipt.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "PluginChangeReceipt",
+  "version": "1.0.0",
+  "type": "object",
+  "required": [
+    "state",
+    "action",
+    "target_version",
+    "package_sha256",
+    "plugin_id",
+    "revision"
+  ],
+  "properties": {
+    "state": {
+      "enum": [
+        "confirmation_required",
+        "applied"
+      ]
+    },
+    "action": {
+      "enum": [
+        "upgrade",
+        "rollback",
+        "disable"
+      ]
+    },
+    "target_version": {
+      "type": "string",
+      "maxLength": 128,
+      "pattern": "^(?!\\.{1,2}$)[A-Za-z0-9_.+\\-]+$"
+    },
+    "package_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "plugin_id": {
+      "type": "string",
+      "maxLength": 128,
+      "pattern": "^(?!\\.{1,2}$)[A-Za-z0-9_.+\\-]+$"
+    },
+    "revision": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9223372036854775807
+    },
+    "confirmation_token": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "expires_at_unix_seconds": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "requires_state_migration": {
+      "type": "boolean"
+    },
+    "active_version": {
+      "anyOf": [
+        {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^(?!\\.{1,2}$)[A-Za-z0-9_.+\\-]+$"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "active_package_sha256": {
+      "anyOf": [
+        {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "previous_version": {
+      "anyOf": [
+        {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^(?!\\.{1,2}$)[A-Za-z0-9_.+\\-]+$"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "previous_package_sha256": {
+      "anyOf": [
+        {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    }
+  },
+  "oneOf": [
+    {
+      "properties": {
+        "state": {
+          "const": "confirmation_required"
+        }
+      },
+      "required": [
+        "confirmation_token",
+        "expires_at_unix_seconds"
+      ],
+      "not": {
+        "anyOf": [
+          {
+            "required": [
+              "active_version"
+            ]
+          },
+          {
+            "required": [
+              "active_package_sha256"
+            ]
+          },
+          {
+            "required": [
+              "previous_version"
+            ]
+          },
+          {
+            "required": [
+              "previous_package_sha256"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "properties": {
+        "state": {
+          "const": "applied"
+        },
+        "revision": {
+          "minimum": 1
+        }
+      },
+      "required": [
+        "active_version",
+        "active_package_sha256",
+        "previous_version",
+        "previous_package_sha256"
+      ],
+      "not": {
+        "anyOf": [
+          {
+            "required": [
+              "confirmation_token"
+            ]
+          },
+          {
+            "required": [
+              "expires_at_unix_seconds"
+            ]
+          },
+          {
+            "required": [
+              "requires_state_migration"
+            ]
+          }
+        ]
+      }
+    }
+  ],
+  "additionalProperties": false,
+  "x-codeagent-compatibility": {
+    "additive_fields_optional": true,
+    "breaking_fields_require_major": true
+  }
+}

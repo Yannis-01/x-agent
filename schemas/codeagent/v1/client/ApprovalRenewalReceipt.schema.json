@@ -1,0 +1,19 @@
+{
+  "$id": "https://codeagent/schemas/codeagent/v1/client/ApprovalRenewalReceipt.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ApprovalRenewalReceipt",
+  "version": "1.0.0",
+  "description": "返回换发后的审批标识及其等待版本，重试返回同一回执。",
+  "type": "object",
+  "required": ["approval_id", "turn_id", "turn_state_version"],
+  "properties": {
+    "approval_id": {"type": "string", "pattern": "^approval-turn-[a-f0-9]{32}$"},
+    "turn_id": {"type": "string", "minLength": 1},
+    "turn_state_version": {"type": "integer", "minimum": 0, "maximum": 9223372036854775807}
+  },
+  "additionalProperties": false,
+  "x-codeagent-compatibility": {
+    "additive_fields_optional": true,
+    "breaking_fields_require_major": true
+  }
+}

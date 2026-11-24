@@ -1,0 +1,106 @@
+{
+  "$id": "https://codeagent/schemas/codeagent/v1/common/ErrorObject.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ErrorObject",
+  "version": "1.0.0",
+  "description": "CodeAgent v1 与 Problem Details 兼容的错误响应。",
+  "type": "object",
+  "required": [
+    "type",
+    "title",
+    "status",
+    "code",
+    "detail",
+    "request_id",
+    "retryable",
+    "retry_after",
+    "details"
+  ],
+  "properties": {
+    "type": {
+      "type": "string",
+      "format": "uri-reference"
+    },
+    "title": {
+      "type": "string",
+      "minLength": 1
+    },
+    "status": {
+      "type": "integer",
+      "minimum": 100,
+      "maximum": 599
+    },
+    "code": {
+      "enum": [
+        "validation",
+        "not_found",
+        "permission_denied",
+        "approval_required",
+        "conflict",
+        "session_recovery_required",
+        "queue_full",
+        "rate_limited",
+        "resource_exhausted",
+        "unavailable",
+        "timeout",
+        "version_incompatible",
+        "state_migration_failed",
+        "side_effect_unknown",
+        "cancelled",
+        "internal"
+      ]
+    },
+    "detail": {
+      "type": "string"
+    },
+    "instance": {
+      "type": ["string", "null"],
+      "format": "uri-reference"
+    },
+    "request_id": {
+      "type": ["string", "null"],
+      "minLength": 1,
+      "description": "未绑定写命令标识的读请求返回 null。"
+    },
+    "retryable": {
+      "type": "boolean"
+    },
+    "retry_after": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "minimum": 0,
+      "description": "建议重试等待秒数。没有建议等待时间时为 null。"
+    },
+    "details": {
+      "type": "object"
+    },
+    "snapshot": {
+      "$ref": "../client/SessionSnapshot.schema.json",
+      "description": "游标失效时与当前授权 Session 对应的快照。"
+    },
+    "cursor": {
+      "$ref": "DurableEvent.schema.json#/$defs/cursor",
+      "description": "从快照续订的位置。Session ID 与序号必须等于快照的 session_id 和 last_sequence。"
+    }
+  },
+  "dependentRequired": {
+    "snapshot": ["cursor"],
+    "cursor": ["snapshot"]
+  },
+  "dependentSchemas": {
+    "snapshot": {
+      "properties": {"retryable": {"const": false}},
+      "oneOf": [
+        {"properties": {"status": {"const": 400}, "code": {"const": "validation"}}},
+        {"properties": {"status": {"const": 409}, "code": {"const": "conflict"}}}
+      ]
+    }
+  },
+  "additionalProperties": false,
+  "x-codeagent-compatibility": {
+    "additive_fields_optional": true,
+    "breaking_fields_require_major": true
+  }
+}

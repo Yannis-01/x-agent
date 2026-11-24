@@ -1,0 +1,107 @@
+name: CodeAgent release compatibility
+
+on:
+  workflow_dispatch:
+    inputs:
+      artifact_run_id:
+        description: Run ID of the staged signed release files
+        required: true
+        type: string
+      artifact_name:
+        description: Artifact name containing the signed files for one native target
+        required: true
+        type: string
+      runner:
+        description: Native runner matching the candidate and predecessor
+        required: true
+        type: choice
+        options:
+          - ubuntu-latest
+          - windows-latest
+          - macos-latest
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  verify:
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: rustup update stable --no-self-update
+      - run: python -m pip install --disable-pip-version-check --only-binary=:all: protobuf==6.33.6
+      - name: Select OpenSSL 3 on macOS
+        if: runner.os == 'macOS'
+        run: echo "CODEAGENT_OPENSSL=$(brew --prefix openssl@3)/bin/openssl" >> "$GITHUB_ENV"
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ inputs.artifact_name }}
+          run-id: ${{ inputs.artifact_run_id }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/codeagent-signed-release
+      - name: Verify the signed release lineage and exercise the native binaries
+        shell: bash
+        env:
+          CANDIDATE_PUBLIC_KEY: ${{ vars.CODEAGENT_RELEASE_CURRENT_PUBLIC_KEY }}
+          PREVIOUS_PUBLIC_KEY: ${{ vars.CODEAGENT_RELEASE_PREVIOUS_PUBLIC_KEY }}
+          PREVIOUS_SHA256_BY_TARGET: ${{ vars.CODEAGENT_RELEASE_PREVIOUS_SHA256_BY_TARGET }}
+          FIRST_RELEASE_SHA256_BY_TARGET: ${{ vars.CODEAGENT_RELEASE_FIRST_SHA256_BY_TARGET }}
+        run: |
+          python -B - <<'PY'
+          import os
+          import sys
+          from pathlib import Path
+
+          sys.path.insert(0, "scripts")
+          from release_compatibility import main, target_anchor
+          from release_build import native_identity
+
+          root = Path(os.environ["RUNNER_TEMP"])
+          bundle = root / "codeagent-signed-release"
+          current_key = root / "codeagent-current.pub.pem"
+          current_key.write_text(os.environ["CANDIDATE_PUBLIC_KEY"] + "\n", encoding="ascii")
+          args = [
+              "verify", "--candidate-archive", str(bundle / "candidate.zip"),
+              "--candidate-signature", str(bundle / "candidate.zip.sig"),
+              "--candidate-public-key", str(current_key), "--lineage", str(bundle / "lineage.json"),
+              "--lineage-signature", str(bundle / "lineage.sig"),
+              "--out", str(root / "release-compatibility.json"),
+          ]
+          target = native_identity()[1]
+          expected_previous = target_anchor(os.environ["PREVIOUS_SHA256_BY_TARGET"], target)
+          expected_first = target_anchor(os.environ["FIRST_RELEASE_SHA256_BY_TARGET"], target)
+          if expected_previous is not None and expected_first is not None:
+              raise SystemExit("a Rust target cannot have both a first-release approval and an official predecessor")
+          if expected_previous is not None or (bundle / "previous.zip").exists() or (bundle / "previous.zip.sig").exists():
+              if expected_previous is None:
+                  raise SystemExit("an official predecessor ZIP SHA-256 is required for this Rust target")
+              if not os.environ["PREVIOUS_PUBLIC_KEY"].strip():
+                  raise SystemExit("the official predecessor public key is required")
+              previous_key = root / "codeagent-previous.pub.pem"
+              previous_key.write_text(os.environ["PREVIOUS_PUBLIC_KEY"] + "\n", encoding="ascii")
+              args += ["--previous-archive", str(bundle / "previous.zip"),
+                       "--previous-signature", str(bundle / "previous.zip.sig"),
+                       "--previous-public-key", str(previous_key),
+                       "--expected-previous-sha256", expected_previous]
+          elif expected_first is not None:
+              args += ["--first-release-sha256", expected_first]
+          else:
+              raise SystemExit("a Rust target requires either an official predecessor or a first-release approval")
+          if (bundle / "trust-transition.json").exists() or (bundle / "trust-transition.sig").exists():
+              args += ["--trust-transition", str(bundle / "trust-transition.json"),
+                       "--trust-transition-signature", str(bundle / "trust-transition.sig")]
+          raise SystemExit(main(args))
+          PY
+      - name: Archive the verified release evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-compatibility
+          path: ${{ runner.temp }}/release-compatibility.json
+          if-no-files-found: error

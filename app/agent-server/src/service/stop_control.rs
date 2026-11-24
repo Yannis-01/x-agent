@@ -1,0 +1,57 @@
+//! Web 状态面板发出的本机停机请求。
+
+use crate::{ErrorResponse, validation_response, write_json::WriteJson};
+use axum::{
+    Extension, Json,
+    http::StatusCode,
+    response::{IntoResponse, Response},
+};
+use serde::Deserialize;
+use tokio::sync::watch;
+
+pub(crate) const PATH: &str = "/api/v1/status/stop";
+
+/// 仅真实监听入口完成启动器凭据校验后设置。
+#[derive(Clone)]
+pub(crate) struct TrustedLauncher;
+
+#[derive(Clone)]
+pub(super) struct StopControl(pub(super) watch::Sender<bool>);
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct StopRequest {
+    confirm: bool,
+}
+
+pub(super) async fn request(
+    launcher: Option<Extension<TrustedLauncher>>,
+    Extension(stop): Extension<StopControl>,
+    WriteJson(input): WriteJson<StopRequest>,
+) -> Response {
+    if launcher.is_none() {
+        return launcher_required();
+    }
+    if !input.confirm {
+        return validation_response("stopping the service requires confirmation", None);
+    }
+    // 和系统退出信号共用排空开关。202 只确认请求已接受，随后才完成最终持久化。
+    stop.0.send_replace(true);
+    StatusCode::ACCEPTED.into_response()
+}
+
+pub(super) fn launcher_required() -> Response {
+    let status = StatusCode::FORBIDDEN;
+    (
+        status,
+        Json(
+            ErrorResponse::new(
+                "permission_denied",
+                "a trusted launcher is required for this command",
+                false,
+            )
+            .with_status(status),
+        ),
+    )
+        .into_response()
+}

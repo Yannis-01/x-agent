@@ -1,0 +1,24 @@
+[package]
+name = "agent-plugins-model"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+agent-contracts = { path = "../../kernel/agent-contracts" }
+agent-kernel = { path = "../../kernel/agent-kernel" }
+agent-plugins-tool = { path = "../agent-plugins-tool" }
+bytes = "1"
+cordis-kernel = { path = "../../kernel/cordis-kernel" }
+http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "net", "time"] }
+
+[dev-dependencies]
+axum = "0.8"
+tokio = { version = "1", features = ["io-util", "rt", "sync"] }

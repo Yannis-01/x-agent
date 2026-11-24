@@ -1,0 +1,46 @@
+{
+  "$id": "https://codeagent/schemas/codeagent/v1/client/ApprovalDecision.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ApprovalDecision",
+  "version": "1.0.0",
+  "description": "对指定版本的 Turn 审批请求提交决定。",
+  "type": "object",
+  "required": [
+    "request_id",
+    "idempotency_key",
+    "approval_id",
+    "decision",
+    "turn_state_version"
+  ],
+  "properties": {
+    "request_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "idempotency_key": {
+      "type": "string",
+      "minLength": 1
+    },
+    "approval_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "decision": {
+      "enum": [
+        "approved",
+        "denied",
+        "cancelled"
+      ]
+    },
+    "turn_state_version": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9223372036854775807
+    }
+  },
+  "additionalProperties": false,
+  "x-codeagent-compatibility": {
+    "additive_fields_optional": true,
+    "breaking_fields_require_major": true
+  }
+}

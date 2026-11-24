@@ -1,0 +1,153 @@
+use super::*;
+
+#[test]
+fn managed_platform_definitions_keep_public_options_as_separate_arguments() {
+    let id = "a".repeat(32);
+    let model = "loopback fast & safe";
+    let linux_args = vec![
+        "--profile".into(),
+        "/home/user/Code Agent/main.yaml".into(),
+        "--model".into(),
+        model.into(),
+    ];
+    let mut linux = LaunchSpec::new(
+        Platform::Systemd,
+        "/home/user/codeagent-server",
+        "/home/user/data",
+        "127.0.0.1:8765".parse().unwrap(),
+    )
+    .unwrap();
+    linux.installation = Some(&id);
+    linux.extra_arguments = &linux_args;
+    let output = systemd::render(&linux);
+    assert!(output.contains(
+        r#""--profile" "/home/user/Code Agent/main.yaml" "--model" "loopback fast & safe""#
+    ));
+    let output = macos::render(&linux);
+    assert!(output.contains("<string>/home/user/Code Agent/main.yaml</string>"));
+    assert!(output.contains("<string>loopback fast &amp; safe</string>"));
+    let win_args = vec![
+        "--profile".into(),
+        r"C:\User Files\CodeAgent\profile.yaml".into(),
+        "--model".into(),
+        model.into(),
+    ];
+    let mut windows = LaunchSpec::new(
+        Platform::Windows,
+        r"C:\CodeAgent\codeagent-server.exe",
+        r"C:\Code Agent Data",
+        "127.0.0.1:8765".parse().unwrap(),
+    )
+    .unwrap();
+    windows.installation = Some(&id);
+    windows.extra_arguments = &win_args;
+    let output = super::windows::render(&windows, "S-1-5-21-1-2-3-4");
+    assert!(output.contains(r"--profile &quot;C:\User Files\CodeAgent\profile.yaml&quot; --model &quot;loopback fast &amp; safe&quot;"));
+    assert!(output.contains(&format!(r"<URI>\CodeAgent-{id}</URI>")));
+    assert!(!output.contains("CODEAGENT_MODEL_TOKEN"));
+}
+
+#[test]
+fn windows_logon_task_uses_exact_user_least_privilege_and_no_shell() {
+    let spec = LaunchSpec::new(
+        Platform::Windows,
+        r"C:\Program Files\CodeAgent & Tools\codeagent-server.exe",
+        r"C:\Users\Local User\CodeAgent & Data\",
+        "127.0.0.1:8765".parse().unwrap(),
+    )
+    .unwrap();
+    let sid = "S-1-5-21-123-456-789-1234";
+    let task = windows::render(&spec, sid);
+    assert_eq!(task.matches(&format!("<UserId>{sid}</UserId>")).count(), 2);
+    assert!(task.contains("<LogonType>InteractiveToken</LogonType>"));
+    assert!(task.contains("<RunLevel>LeastPrivilege</RunLevel>"));
+    assert!(task.contains("<MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>"));
+    assert!(task.contains(
+        r"<Command>C:\Program Files\CodeAgent &amp; Tools\codeagent-server.exe</Command>"
+    ));
+    assert!(task.contains(r"<Arguments>--data-dir &quot;C:\Users\Local User\CodeAgent &amp; Data\\&quot; --bind 127.0.0.1:8765 --windows-client-credentials</Arguments>"));
+    for forbidden in [
+        "CODEAGENT_BEARER_TOKEN",
+        "powershell",
+        "cmd.exe",
+        "RestartOnFailure",
+    ] {
+        assert!(!task.contains(forbidden));
+    }
+}
+
+#[test]
+fn native_unix_definitions_preserve_special_characters_and_run_as_user() {
+    let spec = LaunchSpec::new(
+        Platform::Systemd,
+        "/home/user/bin/codeagent-server",
+        "/home/user/long & name/%DIR%/\"quoted\"/$data",
+        "[::1]:8765".parse().unwrap(),
+    )
+    .unwrap();
+    let unit = systemd::render(&spec);
+    assert!(unit.contains(r#"ExecStart=":/home/user/bin/codeagent-server" "--data-dir" "/home/user/long & name/%%DIR%%/\"quoted\"/$data" "--bind" "[::1]:8765""#));
+    assert!(unit.contains("WantedBy=default.target"));
+    assert!(unit.contains("Restart=no"));
+    assert!(unit.contains("KillMode=mixed"));
+    assert!(unit.contains("TimeoutStopSec=90s"));
+    assert!(!unit.contains("User="));
+    let plist = macos::render(&spec);
+    assert!(
+        plist
+            .contains("<string>/home/user/long &amp; name/%DIR%/&quot;quoted&quot;/$data</string>")
+    );
+    assert!(plist.contains("<key>RunAtLoad</key><true/>"));
+    assert!(plist.contains("<key>KeepAlive</key><false/>"));
+    assert!(!plist.contains("EnvironmentVariables"));
+}
+
+#[test]
+fn rejects_relative_remote_and_unstable_addresses_and_control_characters() {
+    for (platform, program, data) in [
+        (
+            Platform::Windows,
+            r"C:relative\codeagent-server.exe",
+            r"C:\Data",
+        ),
+        (Platform::Windows, r"\\server\binary.exe", r"C:\Data"),
+        (
+            Platform::Windows,
+            r"C:\CodeAgent\binary.exe",
+            "C:\\data\nnew prompt",
+        ),
+        (Platform::Systemd, "/usr/bin/codeagent-server", "data"),
+        (
+            Platform::Macos,
+            "/usr/bin/codeagent-server",
+            "/tmp/../other",
+        ),
+        (
+            Platform::Macos,
+            "/usr/bin/codeagent-server",
+            "/home/user/\u{ffff}",
+        ),
+    ] {
+        assert!(
+            LaunchSpec::new(platform, program, data, "127.0.0.1:8765".parse().unwrap()).is_err()
+        );
+    }
+    for address in [
+        "0.0.0.0:8765",
+        "127.0.0.1:0",
+        "127.0.0.2:8765",
+        "[::]:8765",
+        "[::1%2]:8765",
+    ] {
+        assert!(
+            LaunchSpec::new(
+                Platform::Systemd,
+                "/usr/bin/codeagent-server",
+                "/tmp/data",
+                address.parse().unwrap()
+            )
+            .is_err(),
+            "accepted {address}"
+        );
+    }
+}

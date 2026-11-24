@@ -1,0 +1,58 @@
+syntax = "proto3";
+
+package codeagent.v1.client;
+
+import "codeagent/v1/common/events.proto";
+
+// 写命令保留完整资源标识，以便协议转换层统一校验。
+message CreateSession {
+  string request_id = 1;
+  string idempotency_key = 2;
+  string workspace_id = 3;
+  string title = 4;
+  string config_profile = 5;
+}
+
+message SubmitTurn {
+  string request_id = 1;
+  string idempotency_key = 2;
+  string session_id = 3;
+  string input = 4;
+  repeated string client_capabilities = 5;
+}
+
+message CancelTurn {
+  string request_id = 1;
+  string idempotency_key = 2;
+  string turn_id = 3;
+  string reason = 4;
+  // 版本 0 有效，须区分字段缺失。
+  optional int64 state_version = 5;
+}
+
+message ResumeTurn {
+  string request_id = 1;
+  string idempotency_key = 2;
+  string turn_id = 3;
+  optional int64 state_version = 4;
+}
+
+message ApprovalDecision {
+  string request_id = 1;
+  string idempotency_key = 2;
+  string approval_id = 3;
+  string decision = 4;
+  optional int64 turn_state_version = 5;
+}
+
+message Subscribe {
+  string session_id = 1;
+  optional string cursor = 2;
+}
+
+message EventBatch {
+  string session_id = 1;
+  repeated .codeagent.v1.common.DurableEvent events = 2;
+  optional string next_cursor = 3;
+  bool has_more = 4;
+}

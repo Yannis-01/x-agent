@@ -1,0 +1,43 @@
+{
+  "$id": "https://codeagent/schemas/codeagent/v1/client/BackupReport.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "BackupReport",
+  "version": "1.0.0",
+  "description": "手动全量备份的确认请求或完成回执。",
+  "type": "object",
+  "required": ["state"],
+  "properties": {
+    "state": {"type": "string", "enum": ["confirmation_required", "completed"]},
+    "confirmation_token": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "expires_in_seconds": {"type": "integer", "minimum": 1, "maximum": 60},
+    "backup_id": {"type": "string", "pattern": "^manual-[0-9a-f]{64}$"},
+    "completed_at_unix_seconds": {"type": "integer", "minimum": 0, "maximum": 18446744073709551615},
+    "file_size_bytes": {"type": "integer", "minimum": 1, "maximum": 18446744073709551615},
+    "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+  },
+  "oneOf": [
+    {
+      "properties": {"state": {"const": "confirmation_required"}},
+      "required": ["confirmation_token", "expires_in_seconds"],
+      "not": {"anyOf": [
+        {"required": ["backup_id"]},
+        {"required": ["completed_at_unix_seconds"]},
+        {"required": ["file_size_bytes"]},
+        {"required": ["sha256"]}
+      ]}
+    },
+    {
+      "properties": {"state": {"const": "completed"}},
+      "required": ["backup_id", "completed_at_unix_seconds", "file_size_bytes", "sha256"],
+      "not": {"anyOf": [
+        {"required": ["confirmation_token"]},
+        {"required": ["expires_in_seconds"]}
+      ]}
+    }
+  ],
+  "additionalProperties": false,
+  "x-codeagent-compatibility": {
+    "additive_fields_optional": true,
+    "breaking_fields_require_major": true
+  }
+}

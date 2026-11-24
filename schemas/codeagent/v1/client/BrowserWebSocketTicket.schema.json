@@ -1,0 +1,17 @@
+{
+  "$id": "https://codeagent/schemas/codeagent/v1/client/BrowserWebSocketTicket.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "BrowserWebSocketTicket",
+  "version": "1.0.0",
+  "description": "绑定当前会话和原短期设备凭据、有效期十秒的单次只读票据。",
+  "type": "object",
+  "required": ["ticket"],
+  "properties": {
+    "ticket": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+  },
+  "additionalProperties": false,
+  "x-codeagent-compatibility": {
+    "additive_fields_optional": true,
+    "breaking_fields_require_major": true
+  }
+}

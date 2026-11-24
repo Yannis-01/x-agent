@@ -1,0 +1,37 @@
+{
+  "$id": "https://codeagent/schemas/codeagent/v1/client/PluginEmergencyRevocationReceipt.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "PluginEmergencyRevocationReceipt",
+  "version": "1.0.0",
+  "type": "object",
+  "required": ["plugin_id", "version", "package_sha256", "revoked_at_unix_seconds", "status"],
+  "properties": {
+    "plugin_id": {
+      "type": "string",
+      "maxLength": 128,
+      "pattern": "^(?=.*\\S)[^\\u0000-\\u001f\\u007f-\\u009f]+$"
+    },
+    "version": {
+      "type": "string",
+      "maxLength": 128,
+      "pattern": "^(?=.*\\S)[^\\u0000-\\u001f\\u007f-\\u009f]+$"
+    },
+    "package_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "revoked_at_unix_seconds": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 253402300799
+    },
+    "status": {
+      "const": "revoked"
+    }
+  },
+  "additionalProperties": false,
+  "x-codeagent-compatibility": {
+    "additive_fields_optional": true,
+    "breaking_fields_require_major": true
+  }
+}

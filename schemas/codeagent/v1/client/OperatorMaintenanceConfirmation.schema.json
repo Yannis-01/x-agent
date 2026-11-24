@@ -1,0 +1,19 @@
+{
+  "$id": "https://codeagent/schemas/codeagent/v1/client/OperatorMaintenanceConfirmation.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "OperatorMaintenanceConfirmation",
+  "version": "1.0.0",
+  "description": "绑定原动作、命令标识与修订的短期二次确认。",
+  "type": "object",
+  "required": ["state", "confirmation_token", "expires_in_seconds"],
+  "properties": {
+    "state": { "const": "confirmation_required" },
+    "confirmation_token": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+    "expires_in_seconds": { "type": "integer", "minimum": 1, "maximum": 60 }
+  },
+  "additionalProperties": false,
+  "x-codeagent-compatibility": {
+    "additive_fields_optional": true,
+    "breaking_fields_require_major": true
+  }
+}

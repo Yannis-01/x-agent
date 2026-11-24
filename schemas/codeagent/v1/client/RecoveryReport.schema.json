@@ -1,0 +1,83 @@
+{
+  "$id": "https://codeagent/schemas/codeagent/v1/client/RecoveryReport.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "RecoveryReport",
+  "version": "1.0.0",
+  "type": "object",
+  "required": ["state", "sessions_checked", "issues", "recoverable_turns", "unknown_side_effects", "global_issues", "global_issues_truncated", "sessions", "sessions_truncated"],
+  "properties": {
+    "state": {"enum": ["Ready", "RecoveryError"]},
+    "sessions_checked": {"type": "integer", "minimum": 0},
+    "issues": {"type": "integer", "minimum": 0},
+    "recoverable_turns": {"type": "integer", "minimum": 0},
+    "unknown_side_effects": {"type": "integer", "minimum": 0},
+    "global_issues": {"type": "array", "maxItems": 8, "items": {"$ref": "#/$defs/issueEvidence"}},
+    "global_issues_truncated": {"type": "boolean"},
+    "sessions_truncated": {"type": "boolean"},
+    "plugin_recovery_issues": {
+      "type": "array",
+      "maxItems": 64,
+      "items": {"$ref": "#/$defs/pluginRecoveryIssue"}
+    },
+    "sessions": {
+      "type": "array",
+      "maxItems": 50,
+      "items": {"$ref": "#/$defs/sessionEvidence"}
+    }
+  },
+  "additionalProperties": false,
+  "$defs": {
+    "pluginRecoveryIssue": {
+      "type": "object",
+      "required": ["plugin_id", "version", "code"],
+      "properties": {
+        "plugin_id": {"type": "string", "maxLength": 128, "pattern": "^(?!\\.{1,2}$)[A-Za-z0-9_.+\\-]+$"},
+        "version": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)(?:-(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(?:\\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?(?:\\+[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?$"
+        },
+        "code": {
+          "enum": ["worker_startup_failed", "worker_package_unavailable", "wasi_startup_failed", "wasi_package_unavailable"]
+        }
+      },
+      "additionalProperties": false
+    },
+    "sessionEvidence": {
+      "type": "object",
+      "required": ["session_id", "observed_event_cursor", "snapshot", "recoverable_turns", "unknown_side_effects", "issues", "issues_truncated"],
+      "properties": {
+        "session_id": {"type": "string", "minLength": 1, "maxLength": 128},
+        "observed_event_cursor": {"type": "string", "pattern": "^[^:]+:(0|[1-9][0-9]*)$", "maxLength": 148},
+        "snapshot": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/snapshotEvidence"}]},
+        "recoverable_turns": {"type": "integer", "minimum": 0},
+        "unknown_side_effects": {"type": "integer", "minimum": 0},
+        "issues": {"type": "array", "maxItems": 8, "items": {"$ref": "#/$defs/issueEvidence"}},
+        "issues_truncated": {"type": "boolean"}
+      },
+      "additionalProperties": false
+    },
+    "snapshotEvidence": {
+      "type": "object",
+      "required": ["snapshot_id", "sequence"],
+      "properties": {
+        "snapshot_id": {"type": "string", "minLength": 1, "maxLength": 256},
+        "sequence": {"type": "integer", "minimum": 0, "maximum": 9223372036854775807}
+      },
+      "additionalProperties": false
+    },
+    "issueEvidence": {
+      "type": "object",
+      "required": ["code", "sequence"],
+      "properties": {
+        "code": {"type": "string", "pattern": "^[a-z0-9_]{1,64}$"},
+        "sequence": {"type": ["integer", "null"], "minimum": 0, "maximum": 9223372036854775807}
+      },
+      "additionalProperties": false
+    }
+  },
+  "x-codeagent-compatibility": {
+    "additive_fields_optional": true,
+    "breaking_fields_require_major": true
+  }
+}

@@ -1,0 +1,79 @@
+{
+  "$id": "https://codeagent/schemas/codeagent/v1/common/DurableEvent.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "DurableEvent",
+  "version": "1.0.0",
+  "description": "可按 Session 序号和游标回放的已提交领域事件。",
+  "type": "object",
+  "required": [
+    "event_id",
+    "event_type",
+    "event_version",
+    "durability",
+    "session_id",
+    "occurred_at",
+    "payload",
+    "sequence",
+    "cursor"
+  ],
+  "properties": {
+    "event_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "event_type": {
+      "type": "string",
+      "minLength": 1
+    },
+    "event_version": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 4294967295
+    },
+    "durability": {
+      "const": "durable"
+    },
+    "session_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "turn_id": {
+      "anyOf": [
+        {
+          "type": "string",
+          "minLength": 1
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "occurred_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "payload": {
+      "description": "具体结构由 event_type 和 event_version 决定。"
+    },
+    "sequence": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9223372036854775807
+    },
+    "cursor": {
+      "$ref": "#/$defs/cursor"
+    }
+  },
+  "additionalProperties": false,
+  "x-codeagent-compatibility": {
+    "additive_fields_optional": true,
+    "breaking_fields_require_major": true
+  },
+  "$defs": {
+    "cursor": {
+      "type": "string",
+      "pattern": "^[^:\\r\\n]+:[0-9]+(?![\\s\\S])",
+      "description": "格式为 session_id:sequence。服务端检查序号为非负 int64，且游标绑定当前 Session 和对应事件位置。"
+    }
+  }
+}

@@ -1,0 +1,19 @@
+{
+  "$id": "https://codeagent/schemas/codeagent/v1/plugin/CertificationReceipt.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "CertificationReceipt",
+  "version": "1.0.0",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["format_version", "authority_key_id", "subject", "report_id", "report_sha256", "issued_at_unix_seconds", "expires_at_unix_seconds"],
+  "properties": {
+    "format_version": {"const": 1},
+    "authority_key_id": {"$ref": "CertificationReport.schema.json#/$defs/identifier"},
+    "subject": {"$ref": "CertificationReport.schema.json#/$defs/subject"},
+    "report_id": {"$ref": "CertificationReport.schema.json#/$defs/identifier"},
+    "report_sha256": {"$ref": "CertificationReport.schema.json#/$defs/sha256"},
+    "issued_at_unix_seconds": {"type": "integer", "minimum": 1, "maximum": 18446744073709551615},
+    "expires_at_unix_seconds": {"type": "integer", "minimum": 1, "maximum": 18446744073709551615}
+  },
+  "x-codeagent-compatibility": {"additive_fields_optional": true, "breaking_fields_require_major": true}
+}

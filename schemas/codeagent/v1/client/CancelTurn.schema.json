@@ -1,0 +1,43 @@
+{
+  "$id": "https://codeagent/schemas/codeagent/v1/client/CancelTurn.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "CancelTurn",
+  "version": "1.0.0",
+  "description": "在指定状态版本下取消 Turn。",
+  "type": "object",
+  "required": [
+    "request_id",
+    "idempotency_key",
+    "turn_id",
+    "reason",
+    "state_version"
+  ],
+  "properties": {
+    "request_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "idempotency_key": {
+      "type": "string",
+      "minLength": 1
+    },
+    "turn_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "reason": {
+      "type": "string",
+      "pattern": "\\S"
+    },
+    "state_version": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9223372036854775807
+    }
+  },
+  "additionalProperties": false,
+  "x-codeagent-compatibility": {
+    "additive_fields_optional": true,
+    "breaking_fields_require_major": true
+  }
+}

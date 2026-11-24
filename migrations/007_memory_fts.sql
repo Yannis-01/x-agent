@@ -1,0 +1,3 @@
+CREATE TABLE IF NOT EXISTS memory_documents (document_id TEXT PRIMARY KEY, owner_id TEXT NOT NULL, workspace_id TEXT NOT NULL REFERENCES workspaces(workspace_id), session_id TEXT REFERENCES sessions(session_id), source_type TEXT NOT NULL, content TEXT NOT NULL, content_digest TEXT NOT NULL, schema_version TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, deleted_at TEXT);
+CREATE VIRTUAL TABLE IF NOT EXISTS memory_documents_fts USING fts5(content, content='memory_documents', content_rowid='rowid', tokenize='unicode61');
+CREATE TABLE IF NOT EXISTS schema_migrations (version TEXT PRIMARY KEY, description TEXT NOT NULL, checksum TEXT NOT NULL, applied_at TEXT NOT NULL);

@@ -1,0 +1,35 @@
+{
+  "$id": "https://codeagent/schemas/codeagent/v1/client/SessionExport.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "SessionExport",
+  "version": "1.0.0",
+  "type": "object",
+  "required": ["session_id", "state", "state_version", "expires_at_unix_seconds"],
+  "properties": {
+    "session_id": {"type": "string", "minLength": 1, "maxLength": 256},
+    "state": {"type": "string", "enum": ["confirmation_required", "ready"]},
+    "state_version": {"type": "integer", "minimum": 0, "maximum": 9223372036854775807},
+    "expires_at_unix_seconds": {"type": "integer", "minimum": 1},
+    "confirmation_token": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "export_id": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "download_path": {"type": "string", "pattern": "^/api/v1/sessions/(?:[a-zA-Z0-9_~-]|%[0-9A-F]{2})+/exports/[0-9a-f]{64}$"},
+    "size_bytes": {"type": "integer", "minimum": 1, "maximum": 20971520}
+  },
+  "oneOf": [
+    {
+      "properties": {"state": {"const": "confirmation_required"}},
+      "required": ["confirmation_token"],
+      "not": {"anyOf": [{"required": ["export_id"]}, {"required": ["download_path"]}, {"required": ["size_bytes"]}]}
+    },
+    {
+      "properties": {"state": {"const": "ready"}},
+      "required": ["export_id", "download_path", "size_bytes"],
+      "not": {"required": ["confirmation_token"]}
+    }
+  ],
+  "additionalProperties": false,
+  "x-codeagent-compatibility": {
+    "additive_fields_optional": true,
+    "breaking_fields_require_major": true
+  }
+}

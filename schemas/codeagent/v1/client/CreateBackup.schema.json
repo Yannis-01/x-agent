@@ -1,0 +1,19 @@
+{
+  "$id": "https://codeagent/schemas/codeagent/v1/client/CreateBackup.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "CreateBackup",
+  "version": "1.0.0",
+  "description": "首次请求获取确认令牌。确认后沿用相同的请求标识和幂等键。",
+  "type": "object",
+  "required": ["request_id", "idempotency_key"],
+  "properties": {
+    "request_id": {"type": "string", "minLength": 1, "maxLength": 128},
+    "idempotency_key": {"type": "string", "minLength": 1, "maxLength": 128},
+    "confirmation_token": {"type": "string", "pattern": "^[0-9a-fA-F]{64}$"}
+  },
+  "additionalProperties": false,
+  "x-codeagent-compatibility": {
+    "additive_fields_optional": true,
+    "breaking_fields_require_major": true
+  }
+}

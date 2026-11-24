@@ -1,0 +1,39 @@
+use std::{
+    env,
+    fs::OpenOptions,
+    io::Write,
+    net::{SocketAddr, TcpStream},
+    os::windows::process::CommandExt,
+    path::Path,
+    process::Command,
+    time::Duration,
+};
+
+fn main() {
+    if env::var_os("USERPROFILE").is_some() {
+        std::process::exit(0x5001);
+    }
+    let endpoint = env::var("CODEAGENT_WORKER_PIPE").unwrap();
+    let outside = env::var_os("CODEAGENT_WORKER_CAPABILITY_DIGEST").unwrap();
+    if std::fs::read(outside).is_ok() {
+        std::process::exit(0x5002);
+    }
+    let control: SocketAddr = env::var("CODEAGENT_WORKER_PLUGIN_VERSION").unwrap().parse().unwrap();
+    if TcpStream::connect_timeout(&control, Duration::from_millis(100)).is_ok() {
+        std::process::exit(0x5003);
+    }
+    let system = env::var_os("SystemRoot").unwrap();
+    if Command::new(Path::new(&system).join("System32").join("cmd.exe"))
+        .args(["/c", "exit", "0"])
+        .creation_flags(0x0800_0000)
+        .status()
+        .is_ok()
+    {
+        std::process::exit(0x5004);
+    }
+    let mut pipe = OpenOptions::new().read(true).write(true).open(endpoint)
+        .unwrap_or_else(|error| std::process::exit(0x3000 + error.raw_os_error().unwrap_or(1)));
+    pipe.write_all(b"ready")
+        .unwrap_or_else(|error| std::process::exit(0x4000 + error.raw_os_error().unwrap_or(1)));
+    std::thread::sleep(Duration::from_secs(60));
+}

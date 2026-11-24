@@ -1,0 +1,71 @@
+{
+  "$id": "https://codeagent/schemas/codeagent/v1/client/ManualHealthReport.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ManualHealthReport",
+  "version": "1.0.0",
+  "description": "单次本机手动健康检查的有界报告。",
+  "type": "object",
+  "required": ["process", "cordis", "sqlite", "external_dependencies", "plugins", "plugins_truncated"],
+  "properties": {
+    "process": { "const": "healthy" },
+    "cordis": { "$ref": "#/$defs/status" },
+    "sqlite": { "$ref": "#/$defs/status" },
+    "external_dependencies": { "const": "not_checked" },
+    "model_dependency": {
+      "description": "显式检查当前配置的本机模型。没有可检查的模型时省略。",
+      "enum": ["healthy", "unavailable", "timed_out"]
+    },
+    "plugins": {
+      "type": "array",
+      "maxItems": 32,
+      "items": {
+        "type": "object",
+        "required": ["plugin_id", "version", "source", "status"],
+        "properties": {
+          "plugin_id": { "$ref": "#/$defs/label" },
+          "version": { "anyOf": [{ "$ref": "#/$defs/label" }, { "type": "null" }] },
+          "source": { "enum": ["probe", "observation"] },
+          "status": { "$ref": "#/$defs/status" },
+          "resources": { "$ref": "PluginRuntime.schema.json#/$defs/worker_resources" },
+          "last_fault": { "$ref": "PluginRuntime.schema.json#/$defs/worker_fault" },
+          "dependencies": { "$ref": "PluginRuntime.schema.json#/$defs/worker_dependencies" }
+        },
+        "dependentSchemas": {
+          "resources": {
+            "properties": {
+              "version": { "type": "string" },
+              "status": { "not": { "enum": ["not_selected", "not_checked"] } }
+            }
+          },
+          "last_fault": {
+            "properties": {
+              "version": { "type": "string" },
+              "status": { "not": { "enum": ["not_selected", "not_checked"] } }
+            }
+          },
+          "dependencies": {
+            "properties": {
+              "version": { "type": "string" },
+              "status": { "not": { "enum": ["not_selected", "not_checked"] } }
+            },
+            "if": { "properties": { "dependencies": { "properties": { "state": { "const": "degraded" } } } } },
+            "then": { "properties": { "status": { "not": { "const": "healthy" } } } }
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    "plugins_truncated": { "type": "boolean" }
+  },
+  "additionalProperties": false,
+  "x-codeagent-compatibility": {
+    "additive_fields_optional": true,
+    "breaking_fields_require_major": true
+  },
+  "$defs": {
+    "label": { "type": "string", "minLength": 1, "maxLength": 256 },
+    "status": {
+      "enum": ["healthy", "degraded", "unavailable", "timed_out", "not_selected", "not_checked"]
+    }
+  }
+}
