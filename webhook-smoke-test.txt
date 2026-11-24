@@ -6,3 +6,4 @@ Repeat the inline review smoke test after removing the manual comment.
 Verify a successful Jenkins run removes its own temporary inline review.
 Run the temporary inline review cleanup test again on a fresh commit.
 Verify that a new source commit passes the revised Jenkins webhook filter.
+Verify that a simulated failure retains the inline review and adds the build log.
