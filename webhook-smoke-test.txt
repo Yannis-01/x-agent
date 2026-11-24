@@ -2,3 +2,4 @@ GitCode merge request webhook smoke test.
 Verify signed GitCode merge request update delivery.
 Verify Jenkins writes its result back to pull request 3.
 Verify Jenkins opens an unresolved inline review when the source commit changes.
+Repeat the inline review smoke test after removing the manual comment.
