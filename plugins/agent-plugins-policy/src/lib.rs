@@ -2,8 +2,8 @@
 //!
 //! 规则插件只计算建议决策，最终权限和审批由 Capability Gateway 强制执行。
 
-mod cordis_plugin;
-pub use cordis_plugin::{PolicyRules, PolicyRulesConfigError, PolicyRulesPlugin};
+mod plugin;
+pub use plugin::{PolicyRules, PolicyRulesConfigError, PolicyRulesPlugin};
 
 use thiserror::Error;
 

@@ -2,15 +2,10 @@
 //!
 //! 本 Crate 只负责工具描述、注册和受控调用，不负责权限判定或执行器隔离。
 
-mod cordis_plugin;
-pub use cordis_plugin::ToolCatalogPlugin;
-
-mod gateway;
-pub use gateway::{ToolGatewayPlugin, ToolGatewayService};
-
-mod text_catalog;
-pub use text_catalog::{
-    TEXT_OPERATIONS, TextToolCatalog, TextToolCatalogPlugin, TextToolDefinition, text_tool_name,
+mod plugin;
+pub use plugin::{
+    TEXT_OPERATIONS, TextToolCatalog, TextToolCatalogPlugin, TextToolDefinition, ToolCatalogPlugin,
+    ToolGatewayPlugin, ToolGatewayService, text_tool_name,
 };
 
 use std::{collections::BTreeMap, sync::Arc};

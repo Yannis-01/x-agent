@@ -1,10 +1,10 @@
 //! CodeAgent Memory/Retrieval 插件和上下文候选接口。
 
-mod cordis_plugin;
-pub use cordis_plugin::{MemoryPluginError, SqliteMemoryPlugin};
+mod plugin;
+pub use plugin::{MemoryPluginError, MemoryService, SqliteMemoryPlugin};
 
 mod retrieval;
-pub use retrieval::{MemoryRetrieval, MemoryService};
+pub use retrieval::MemoryRetrieval;
 
 mod sqlite;
 
