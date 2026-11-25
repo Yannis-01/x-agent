@@ -1,0 +1,18 @@
+manifest_version: 1
+plugin_id: tutorial.uppercase
+plugin_version: 1.0.0
+publisher_id: tutorial
+key_id: tutorial-local-only
+runtime_kind: wasm
+target_platforms: [@PLATFORM@]
+host_api_range: ^1
+protocol_version: codeagent.v1.worker
+capabilities:
+  - { capability_type: tool, name: uppercase, service_version: 1 }
+config_schema: config.json
+state_schema: state.json
+replace_policy: fixed
+state_migration: none
+health_policy: { window_seconds: 30, error_rate_percent: 5, p95_baseline_multiplier: 2, cooldown_seconds: 30 }
+resources: { memory_bytes: 16777216, fuel: 10000000, concurrency: 1, deadline_seconds: 3 }
+artifact_sha256: @SHA256@

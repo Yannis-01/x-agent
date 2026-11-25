@@ -1,0 +1,5 @@
+package tutorial:uppercase;
+
+world plugin {
+    export codeagent-invoke-v1: func(input: list<u8>) -> list<u8>;
+}

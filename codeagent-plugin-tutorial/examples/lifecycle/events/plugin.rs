@@ -1,0 +1,75 @@
+use cordis_kernel::{
+    ApplyContext, Context, DispatchError, Event, InjectSpec, Listener, ListenerOptions, Plugin,
+    ResourceError, Routing, Service,
+};
+use std::{
+    convert::Infallible,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
+
+pub struct Tick;
+impl Event for Tick {
+    const NAME: &'static str = "tutorial.tick";
+    type Args = usize;
+    type Output = ();
+}
+
+pub struct TickSource;
+
+impl Service for TickSource {
+    const NAME: &'static str = "tutorial.tick-source";
+}
+
+impl TickSource {
+    pub async fn emit(&self, context: &Context, value: usize) -> Result<(), DispatchError> {
+        context.emit::<Tick>(Routing::Global, value).await?;
+        Ok(())
+    }
+
+    pub fn listen(
+        &self,
+        context: &ApplyContext,
+        listener: Listener<Tick>,
+    ) -> Result<(), ResourceError> {
+        context.listen(ListenerOptions::global(), listener)?;
+        Ok(())
+    }
+}
+
+pub struct EventsPlugin;
+impl Plugin for EventsPlugin {
+    type Config = Arc<AtomicUsize>;
+    type Input = Arc<AtomicUsize>;
+    type PrepareError = Infallible;
+    type ApplyError = ResourceError;
+
+    fn name(&self) -> &str {
+        TickSource::NAME
+    }
+    fn prepare(&self, config: Self::Config) -> Result<Self::Input, Self::PrepareError> {
+        Ok(config)
+    }
+    fn inject(&self, _: &Self::Input) -> InjectSpec {
+        InjectSpec::none()
+    }
+
+    async fn apply(&self, ctx: ApplyContext, counter: &Self::Input) -> Result<(), ResourceError> {
+        let counter = counter.clone();
+        let source = Arc::new(TickSource);
+        source.listen(
+            &ctx,
+            Listener::<Tick>::observer(move |_, value| {
+                let counter = counter.clone();
+                async move {
+                    counter.fetch_add(value, Ordering::SeqCst);
+                    Ok(())
+                }
+            }),
+        )?;
+        ctx.provide(source)?;
+        Ok(())
+    }
+}

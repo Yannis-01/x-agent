@@ -736,6 +736,52 @@ dependencies = [
 ]
 
 [[package]]
+name = "codeagent-plugin-tutorial"
+version = "0.1.0"
+dependencies = [
+ "agent-contracts",
+ "agent-plugin-manager",
+ "agent-wasm-host",
+ "agent-worker-protocol",
+ "cordis-kernel",
+ "ed25519-dalek",
+ "hex",
+ "prost",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "wit-component",
+ "zip",
+]
+
+[[package]]
+name = "codeagent-tutorial-agent"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "cordis-kernel",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-rustls",
+ "hyper-util",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
+name = "codeagent-tutorial-greet-tool"
+version = "0.1.0"
+dependencies = [
+ "agent-plugins-tool",
+ "cordis-kernel",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "concurrent-queue"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1665,6 +1711,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "rustls",
+ "rustls-native-certs",
  "tokio",
  "tokio-rustls",
  "tower-service",

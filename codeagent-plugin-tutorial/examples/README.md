@@ -1,0 +1,19 @@
+# CodeAgent 插件示例
+
+示例按学习主题分模块，而不是按运行时分目录：同一种能力的不同实现放在一起，方便对照。
+
+```text
+examples/
+├── lifecycle/               # Cordis 生命周期：Service 与事件监听
+│   ├── hello/               # 发布、查找和撤回 Service
+│   └── events/              # 注册、发送和撤回事件监听
+└── tools/                   # 工具开发：进程内注册与第三方能力对照
+    ├── greet-tool/          # 进程内目录插件，独立 workspace 成员
+    └── uppercase-wasi/      # 签名 WASI 工具与宿主验证
+        └── guest/           # 独立来宾 crate 和 WIT 接口
+```
+
+- [生命周期模块](lifecycle/README.md)：从注册到卸载，了解服务和监听器如何随插件代次撤回。
+- [工具模块](tools/README.md)：对照本地工具注册与第三方签名工具，选择适合你的开发路线。
+
+命令均从仓库根目录运行，无需启动生产服务端或配置模型。

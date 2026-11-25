@@ -1,6 +1,9 @@
 [workspace]
 resolver = "3"
 members = [
+    "codeagent-plugin-tutorial",
+    "codeagent-plugin-tutorial/examples/agent",
+    "codeagent-plugin-tutorial/examples/tools/greet-tool",
     "clients/tui",
     "kernel/agent-contracts",
     "kernel/agent-kernel",

@@ -1,0 +1,73 @@
+[package]
+name = "codeagent-plugin-tutorial"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[[example]]
+name = "hello"
+path = "examples/lifecycle/hello/main.rs"
+test = true
+
+[[example]]
+name = "events"
+path = "examples/lifecycle/events/main.rs"
+
+[[example]]
+name = "dependency-chain"
+path = "examples/lifecycle/dependency-chain/main.rs"
+test = true
+
+[dependencies]
+serde_json = "1"
+cordis-kernel = { path = "../kernel/cordis-kernel" }
+tokio = { version = "1", features = ["macros", "rt"] }
+
+[[example]]
+name = "uppercase-wasi"
+path = "examples/tools/uppercase-wasi/main.rs"
+required-features = ["wasi-example"]
+
+[features]
+wasi-example = ["dep:agent-contracts", "dep:agent-plugin-manager", "dep:agent-wasm-host", "dep:agent-worker-protocol", "dep:ed25519-dalek", "dep:hex", "dep:prost", "dep:sha2", "dep:zip", "dep:wit-component"]
+
+[dependencies.agent-contracts]
+path = "../kernel/agent-contracts"
+optional = true
+
+[dependencies.agent-plugin-manager]
+path = "../app/agent-plugin-manager"
+optional = true
+
+[dependencies.agent-wasm-host]
+path = "../app/agent-wasm-host"
+optional = true
+
+[dependencies.agent-worker-protocol]
+path = "../app/agent-worker-protocol"
+optional = true
+
+[dependencies.ed25519-dalek]
+version = "2.2"
+optional = true
+
+[dependencies.hex]
+version = "0.4"
+optional = true
+
+[dependencies.prost]
+version = "0.14.3"
+optional = true
+
+[dependencies.sha2]
+version = "0.10"
+optional = true
+
+[dependencies.zip]
+version = "9.0.5"
+default-features = false
+optional = true
+
+[dependencies.wit-component]
+version = "0.261"
+optional = true
