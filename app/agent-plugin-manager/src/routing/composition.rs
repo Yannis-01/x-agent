@@ -45,6 +45,7 @@ impl PluginRouter {
             manifests.insert(plugin.clone(), &record.manifest);
         }
         for (plugin, version) in &self.current {
+            // 候选只替换显式指定的插件，其余已发布版本仍参与冲突和依赖解析。
             if !selected.contains_key(plugin.as_str()) {
                 let record = self
                     .record(plugin, version)

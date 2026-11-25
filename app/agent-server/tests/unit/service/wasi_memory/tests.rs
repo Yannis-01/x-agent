@@ -39,7 +39,7 @@ async fn loopback_service_returns_mounted_provider_with_pinned_tool_identity() {
 
 #[tokio::test]
 async fn static_model_admission_does_not_pin_a_retired_provider() {
-    use super::super::{BuiltinRuntime, bind_static_provider_admission};
+    use super::super::{BuiltinRuntime, serving::bind_static_provider_admission};
     use crate::ServerState;
     use agent_plugins_model::{ModelProviderPlugin, ModelProviderService};
     use cordis_kernel::Service;

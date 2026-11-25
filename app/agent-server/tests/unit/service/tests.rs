@@ -1,14 +1,22 @@
 //! 可信启动配置通过 Cordis 选择业务观察出口。
 
-use super::*;
+use super::{LocalService, startup::TrustedStartupPlugins};
 use crate::observability::storage_metrics::StorageTelemetryService;
 use crate::observability::tool_metrics::ToolTelemetryService;
+use agent_config::Profile;
 use agent_contracts::CallContext;
-use agent_kernel::{Budget, TextOperation, TextToolCall, TextToolOutcome};
+use agent_contracts::PluginId;
+use agent_kernel::{Budget, KernelTextGateway, TextOperation, TextToolCall, TextToolOutcome};
+use agent_storage_sqlite::StorageError;
 use agent_storage_sqlite::{SessionCreate, WriteTransactionOutcome};
+use cordis_kernel::Service;
 use std::sync::{
     Mutex,
     atomic::{AtomicBool, Ordering},
+};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
 };
 
 #[tokio::test]

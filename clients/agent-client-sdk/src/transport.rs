@@ -24,6 +24,7 @@ pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub(crate) type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
+/// 持有固定回环地址及有界传输配置，业务客户端通过它发出公开协议请求。
 #[derive(Clone)]
 pub(crate) struct LoopbackTransport {
     address: SocketAddr,
@@ -45,6 +46,7 @@ impl LoopbackTransport {
             .map(|token| {
                 let mut value = HeaderValue::from_str(&format!("Bearer {token}"))
                     .map_err(|_| ClientError::InvalidToken)?;
+                // 将认证头标记为敏感值，避免 HTTP 调试输出打印令牌。
                 value.set_sensitive(true);
                 Ok::<_, ClientError>(value)
             })

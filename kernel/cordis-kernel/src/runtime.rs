@@ -14,6 +14,7 @@ use tokio::runtime::Handle;
 
 static NEXT_RUNTIME: AtomicU64 = AtomicU64::new(1);
 
+/// 可克隆的运行时句柄。克隆共享目录和 Fiber 驻留信息，适合在应用层传递。
 #[derive(Clone)]
 pub struct Runtime {
     inner: Arc<RuntimeInner>,
@@ -24,6 +25,7 @@ pub struct RuntimeSnapshot {
 }
 
 impl Runtime {
+    /// 使用调用方持有的 Tokio 执行器。应用应在执行器退出前收束已挂载的插件。
     pub fn new(executor: Handle) -> Self {
         let observations = ObservationHub::new(executor.clone());
         Self {
@@ -38,10 +40,12 @@ impl Runtime {
         }
     }
 
+    /// 创建根访问视图，服务位置和事件作用域可由调用方继续派生。
     pub fn context(&self) -> Context {
         Context::root(Arc::clone(&self.inner))
     }
 
+    /// 读取注册表中的观测快照，用于状态查询，采样本身不推进生命周期。
     pub fn snapshot(&self) -> RuntimeSnapshot {
         RuntimeSnapshot {
             fibers: self.inner.registry.snapshot(),

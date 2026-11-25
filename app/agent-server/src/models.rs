@@ -1,6 +1,7 @@
-//! ServerState、HTTP DTO 和统一错误响应模型。
+//! 服务端共享状态及原生能力绑定。
 //!
-//! 这些类型定义协议边界，路由处理器只负责解析请求和调用应用服务。
+//! HTTP 请求与响应模型放在 http 模块。这里维护处理器所需的运行代次引用，
+//! 兼容独立嵌入入口的本地存储访问。
 
 use crate::{
     device_credentials::{DeviceCredentials, TokenScope},
@@ -10,20 +11,22 @@ use crate::{
 use agent_app::{AppAccessError, AppService, AppState};
 use agent_capability_gateway::CapabilityGateway;
 use agent_contracts::{
-    EffectLedger, RuntimeApprovalStore, SessionBranchWriter, SessionCreator, SessionMessageReader,
-    TurnContextStore, TurnLifecycleStore, VerifiedEventReader,
+    EffectLedger, RuntimeApprovalStore, TurnContextStore, TurnLifecycleStore, VerifiedEventReader,
 };
 use agent_kernel::{KernelModelProvider, KernelTextGateway};
 use agent_storage_sqlite::{SqliteStore, StorageError};
-use axum::http::{HeaderMap, StatusCode};
-use serde::{Deserialize, Serialize};
+use axum::http::HeaderMap;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
     io,
     sync::{Arc, Mutex, MutexGuard, TryLockError},
 };
 use subtle::ConstantTimeEq;
+
+mod http;
+mod session_ports;
+
+pub use http::*;
 
 #[cfg(test)]
 #[path = "../tests/unit/models/tests.rs"]
@@ -31,6 +34,7 @@ mod tests;
 pub type SharedState = Arc<Mutex<AppState>>;
 type AdmissionProvider = dyn Fn() -> Option<agent_kernel::TextProviderIdentity> + Send + Sync;
 
+/// 已校验的请求身份。启动器使用进程级授权，设备请求仍按数据所有者限制访问。
 pub(crate) enum RequestIdentity {
     Launcher,
     Device { owner_id: String, device_id: String },
@@ -47,13 +51,15 @@ impl RequestIdentity {
 
 #[derive(Clone, Default)]
 enum PolicyBinding {
+    // 独立嵌入与生产不可用采用不同状态，避免退役后回退到独立授权实例。
     #[default]
     Standalone,
     Unavailable,
     Managed(Arc<PolicyService>),
 }
 
-/// 进程内服务依赖。配置令牌后保护写接口、持久事件和快照，健康检查供本机监控。
+/// 处理器共享的应用状态和已装配端口。克隆共享现有句柄及代次。
+/// 托管路径优先使用 Cordis 服务，代次不可用时由对应端口拒绝新操作。
 #[derive(Clone)]
 pub struct ServerState {
     pub app: SharedState,
@@ -316,165 +322,6 @@ impl ServerState {
         self.verified_events = Some(service);
     }
 
-    pub(crate) fn bind_session_creator(
-        &mut self,
-        service: Arc<crate::sessions::SessionCreateService>,
-    ) {
-        self.session_creator = Some(service);
-    }
-
-    pub(crate) fn bind_session_deletion(
-        &mut self,
-        service: Arc<crate::session_deletion::SessionDeletionService>,
-    ) {
-        self.session_deletion = Some(service);
-    }
-
-    pub(crate) fn session_deletion(
-        &self,
-    ) -> Option<Arc<crate::session_deletion::SessionDeletionService>> {
-        self.session_deletion.clone()
-    }
-
-    pub(crate) fn bind_session_lifecycle(
-        &mut self,
-        service: Arc<crate::session_lifecycle::SessionLifecycleService>,
-    ) {
-        self.session_lifecycle = Some(service);
-    }
-
-    pub(crate) fn session_lifecycle_backend(&self) -> Option<crate::session_lifecycle::Backend> {
-        use crate::session_lifecycle::Backend;
-        match &self.session_lifecycle {
-            Some(service) => Some(Backend::Managed(service.clone())),
-            None if self.verified_events.is_none() => self.storage.clone().map(Backend::Standalone),
-            None => None,
-        }
-    }
-
-    pub(crate) fn bind_session_branch(
-        &mut self,
-        service: Arc<crate::session_branches::SessionBranchService>,
-    ) {
-        self.session_branch = Some(service);
-    }
-
-    pub(crate) fn session_branch_writer(&self) -> Option<Arc<dyn SessionBranchWriter>> {
-        match &self.session_branch {
-            Some(service) => Some(service.clone()),
-            None if self.verified_events.is_none() => self.storage.as_ref().map(|store| {
-                let writer: Arc<dyn SessionBranchWriter> = Arc::new(store.clone());
-                writer
-            }),
-            None => None,
-        }
-    }
-
-    pub(crate) fn bind_session_messages(
-        &mut self,
-        service: Arc<crate::session_messages::SessionMessageService>,
-    ) {
-        self.session_messages = Some(service);
-    }
-
-    pub(crate) fn session_message_reader(&self) -> Option<Arc<dyn SessionMessageReader>> {
-        match &self.session_messages {
-            Some(service) => Some(service.clone()),
-            None if self.verified_events.is_none() => self.storage.as_ref().map(|store| {
-                let reader: Arc<dyn SessionMessageReader> = Arc::new(store.clone());
-                reader
-            }),
-            None => None,
-        }
-    }
-
-    pub(crate) fn bind_session_catalog(
-        &mut self,
-        service: Arc<crate::session_catalog::SessionCatalogService>,
-    ) {
-        self.session_catalog = Some(service);
-    }
-
-    pub(crate) fn session_catalog_reader(
-        &self,
-    ) -> Option<Arc<dyn agent_contracts::SessionCatalogReader>> {
-        match &self.session_catalog {
-            Some(service) => Some(service.clone()),
-            // 嵌入式状态与夹具没有插件装配。生产状态安装读端口后不会走此分支。
-            None => self.storage.as_ref().map(|store| {
-                let backend: Arc<dyn agent_contracts::SessionCatalogReader> =
-                    Arc::new(store.clone());
-                backend
-            }),
-        }
-    }
-
-    pub(crate) fn session_creator(&self) -> Option<&dyn SessionCreator> {
-        match &self.session_creator {
-            Some(service) => Some(service.as_ref()),
-            None => self
-                .storage
-                .as_ref()
-                .map(|store| store as &dyn SessionCreator),
-        }
-    }
-
-    pub(crate) fn bind_session_artifacts(
-        &mut self,
-        service: Arc<crate::session_artifacts::SessionArtifactService>,
-    ) {
-        self.session_artifacts = Some(service);
-    }
-
-    pub(crate) fn session_artifact_reader(
-        &self,
-    ) -> Option<Arc<crate::session_artifacts::SessionArtifactService>> {
-        self.session_artifacts
-            .as_ref()
-            .filter(|service| service.is_active())
-            .cloned()
-    }
-
-    pub(crate) fn bind_session_projection(
-        &mut self,
-        service: Arc<crate::session_projection::SessionProjectionService>,
-    ) {
-        self.session_projection = Some(service);
-    }
-
-    pub(crate) fn session_projection_reader(
-        &self,
-    ) -> Option<Arc<dyn agent_contracts::SessionProjectionReader>> {
-        match &self.session_projection {
-            Some(service) => Some(service.clone()),
-            None if self.verified_events.is_none() => self.storage.as_ref().map(|store| {
-                let reader: Arc<dyn agent_contracts::SessionProjectionReader> =
-                    Arc::new(store.clone());
-                reader
-            }),
-            None => None,
-        }
-    }
-
-    pub(crate) fn allows_ephemeral_session_access(&self) -> bool {
-        self.session_projection.is_none()
-            && self.verified_events.is_none()
-            && self.storage.is_none()
-    }
-
-    pub(crate) fn bind_session_export(
-        &mut self,
-        service: Arc<crate::session_export::SessionExportService>,
-    ) {
-        self.session_export = Some(service);
-    }
-
-    pub(crate) fn session_export_store(
-        &self,
-    ) -> Option<Arc<crate::session_export::SessionExportService>> {
-        self.session_export.clone()
-    }
-
     pub(crate) fn bind_recovery_evidence(
         &mut self,
         service: Arc<agent_recovery::RecoveryEvidenceService>,
@@ -702,274 +549,4 @@ impl Default for ServerState {
             maintenance_dispatch: None,
         }
     }
-}
-
-#[derive(Serialize)]
-pub struct HealthResponse {
-    pub status: &'static str,
-    pub service: &'static str,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CreateSessionRequest {
-    #[serde(default)]
-    pub session_id: Option<String>,
-    #[serde(default)]
-    pub request_id: Option<String>,
-    #[serde(default)]
-    pub idempotency_key: Option<String>,
-    #[serde(default)]
-    pub workspace_id: Option<String>,
-    #[serde(default)]
-    pub title: Option<String>,
-    #[serde(default)]
-    pub config_profile: Option<String>,
-}
-
-#[derive(Serialize)]
-pub struct SessionResponse {
-    pub session_id: String,
-    pub state: &'static str,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SubmitTurnRequest {
-    pub request_id: String,
-    pub idempotency_key: String,
-    pub input: String,
-    #[serde(default)]
-    pub branch_id: Option<String>,
-    #[serde(default)]
-    pub client_capabilities: Vec<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CancelTurnRequest {
-    pub request_id: String,
-    pub idempotency_key: String,
-    pub reason: String,
-    pub state_version: i64,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ResumeTurnRequest {
-    pub request_id: String,
-    pub idempotency_key: String,
-    pub state_version: i64,
-}
-
-#[derive(Serialize)]
-pub struct TurnResponse {
-    pub turn_id: String,
-    pub state: String,
-    pub state_version: i64,
-}
-
-#[derive(Serialize)]
-pub struct ErrorResponse {
-    #[serde(rename = "type")]
-    pub error_type: String,
-    pub title: String,
-    pub status: u16,
-    pub code: String,
-    pub detail: String,
-    pub instance: Option<String>,
-    pub request_id: Option<String>,
-    pub retryable: bool,
-    pub retry_after: Option<u64>,
-    pub details: BTreeMap<String, String>,
-}
-
-impl ErrorResponse {
-    /// 根据稳定错误码构造兼容 Problem Details 的错误响应体。
-    pub(crate) fn new(code: impl Into<String>, detail: impl Into<String>, retryable: bool) -> Self {
-        let code = code.into();
-        let status = match code.as_str() {
-            "not_found" => StatusCode::NOT_FOUND,
-            "permission_denied" => StatusCode::FORBIDDEN,
-            "queue_full" | "rate_limited" | "resource_exhausted" => StatusCode::TOO_MANY_REQUESTS,
-            "conflict"
-            | "version_incompatible"
-            | "side_effect_unknown"
-            | "session_recovery_required" => StatusCode::CONFLICT,
-            "unavailable" | "state_migration_failed" => StatusCode::SERVICE_UNAVAILABLE,
-            "timeout" => StatusCode::GATEWAY_TIMEOUT,
-            "cancelled" => StatusCode::from_u16(499).unwrap_or(StatusCode::BAD_REQUEST),
-            "internal" => StatusCode::INTERNAL_SERVER_ERROR,
-            _ => StatusCode::BAD_REQUEST,
-        };
-        Self {
-            error_type: format!("https://codeagent/errors/{code}"),
-            title: code.replace('_', " "),
-            status: status.as_u16(),
-            code,
-            detail: detail.into(),
-            instance: None,
-            request_id: None,
-            retryable,
-            retry_after: None,
-            details: BTreeMap::new(),
-        }
-    }
-
-    pub(crate) fn with_request_id(mut self, request_id: impl Into<String>) -> Self {
-        self.request_id = Some(request_id.into());
-        self
-    }
-
-    pub(crate) fn with_status(mut self, status: StatusCode) -> Self {
-        self.status = status.as_u16();
-        self
-    }
-}
-
-#[derive(Serialize)]
-pub struct ServiceStatusResponse {
-    pub status: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub storage_fault: Option<agent_storage_sqlite::RuntimeStorageFault>,
-    pub active_sessions: usize,
-    pub last_successful_full_backup_unix_seconds: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub backup_retention_days: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub last_backup_recovery: Option<BackupRecoveryTiming>,
-    pub can_stop: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub can_logout: Option<bool>,
-    pub can_create_backup: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub desktop_notification_delivery: Option<crate::desktop_notifications::DesktopDeliveryStatus>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub observations: Option<crate::RuntimeObservations>,
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct BackupRecoveryTiming {
-    pub duration_millis: u64,
-    pub completed_at_unix_seconds: u64,
-    pub reached: BackupRecoveryReadiness,
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum BackupRecoveryReadiness {
-    ReadOnlyMaintenance,
-}
-
-#[derive(Deserialize)]
-pub struct EventQuery {
-    pub cursor: Option<String>,
-    pub limit: Option<usize>,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CapabilityHttpRequest {
-    pub request_id: String,
-    pub subject_id: String,
-    pub session_id: String,
-    pub turn_id: String,
-    pub plugin_id: String,
-    pub plugin_version: String,
-    pub capability: String,
-    pub action: String,
-    pub parameter_digest: String,
-    #[serde(default)]
-    pub permissions: Vec<String>,
-    pub risk: String,
-    pub policy_version: String,
-    /// 兼容旧客户端的输入字段，审批有效期由服务端计算。
-    #[serde(default)]
-    pub now: u64,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ApprovalRespondRequest {
-    #[serde(flatten)]
-    pub capability: CapabilityHttpRequest,
-    pub decision: String,
-    #[serde(default)]
-    pub idempotency_key: Option<String>,
-    #[serde(default)]
-    pub turn_state_version: Option<i64>,
-    #[serde(default)]
-    pub approval_id: Option<String>,
-}
-
-#[derive(Clone, Debug, Serialize)]
-pub struct PolicyDecisionResponse {
-    pub decision: String,
-    pub approval_id: Option<String>,
-    pub expires_at: Option<u64>,
-    pub reason: Option<String>,
-}
-
-#[derive(Serialize)]
-pub struct EventView {
-    pub event_id: String,
-    pub event_type: String,
-    pub event_version: i64,
-    pub session_id: String,
-    pub turn_id: Option<String>,
-    pub sequence: i64,
-    pub cursor: String,
-    pub durability: &'static str,
-    pub payload_json: Option<String>,
-    pub payload_digest: String,
-    pub occurred_at: String,
-}
-
-#[derive(Serialize)]
-pub struct EventBatchResponse {
-    pub session_id: String,
-    pub events: Vec<EventView>,
-    pub next_cursor: Option<String>,
-    pub has_more: bool,
-}
-
-#[derive(Serialize)]
-pub struct SessionSnapshotResponse {
-    pub session_id: String,
-    pub state: String,
-    pub state_version: i64,
-    pub snapshot_id: Option<String>,
-    pub last_sequence: i64,
-    pub snapshot_json: Option<String>,
-    pub schema_version: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub retention_until_unix_seconds: Option<i64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub branch_catalog: Option<agent_contracts::SessionBranchCatalog>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) recovery: Option<SessionRecoveryView>,
-}
-
-#[derive(Serialize)]
-pub(crate) struct SessionRecoveryView {
-    pub state: String,
-    pub revision: i64,
-    pub issue_code: String,
-    pub sequence: Option<i64>,
-}
-
-#[derive(Serialize)]
-pub struct CapabilitiesResponse {
-    pub protocol_version: &'static str,
-    pub transports: Vec<&'static str>,
-    pub features: Vec<&'static str>,
-}
-
-#[derive(Serialize)]
-pub struct RecoveryResponse {
-    pub state: String,
-    pub sessions_checked: usize,
-    pub issues: usize,
-    pub recoverable_turns: usize,
 }
