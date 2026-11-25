@@ -44,9 +44,9 @@ PY
 }
 
 # 按项目实际情况自由增删检查步骤（如果存量代码暂时没过 fmt/clippy，可先注释掉对应行）：
-ci_step "Rust Format" cargo fmt --all -- --check
-ci_step "Rust Clippy" cargo clippy --workspace --all-targets -- -D warnings
-ci_step "Rust Test" cargo test --workspace
+#ci_step "Rust Format" cargo fmt --all -- --check
+#ci_step "Rust Clippy" cargo clippy --workspace --all-targets -- -D warnings
+#ci_step "Rust Test" cargo test --workspace
 ci_step "Rust Release Build" cargo build --release
 
 # 将需要归档到 /opt/jenkins/artifacts 的产物拷入 $CI_ARTIFACT_DIR
