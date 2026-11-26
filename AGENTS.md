@@ -2,6 +2,8 @@
 
 ## Cordis 插件模块
 
+- 插件设计先从业务目标、应有行为、状态与资源所有权推导职责和生命周期，再映射当前 rust-cordis 接口；不要直接用现有接口或示例限定插件设计。设计与接口存在差距时，先做[问题归因](docs/developer-guide.md#12-区分插件问题与框架问题)。
+- rust-cordis 接口缺失、实现缺陷或只能绕行的问题，记录到 [followup 台账](docs/cordis-followups.md)，明确插件和框架负责人并反馈。先用有边界且可验证的 workaround 推进开发；框架更新后由插件负责人完成替换、回归及临时方案清理，再关闭跟进项。
 - `plugins/` 下的 Rust crate 统一使用 `src/plugin.rs` 作为 Cordis 适配入口。生命周期实现、类型化 Service 发布及代次控制集中在 `plugin` 模块，较大的适配按职责拆入 `src/plugin/`。
 - 工具、模型和存储等业务实现保留各自的职责模块。插件入口通过 crate 根重新导出公共类型。验证插件生命周期的主集成套件使用 `tests/plugin.rs`。
 

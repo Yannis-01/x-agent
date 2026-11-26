@@ -2,6 +2,12 @@
 
 文档按主题合并维护，减少重复引用和交叉修改成本。
 
+## 开发入门
+
+- [CodeAgent 开发指南](developer-guide.md)（代码归属、Cordis 接入、调试与验证；区分当前流程和后续改造建议）
+- [CodeAgent 功能开发 SOP](development-sop.md)（需求、编码、接线、测试与提交验收）
+- [rust-cordis 问题与临时方案跟进](cordis-followups.md)（问题归因、负责人反馈、workaround 和正式能力迁移闭环）
+
 ## 总体架构
 
 - [CodeAgent 架构设计](codeagent-architecture.md)
