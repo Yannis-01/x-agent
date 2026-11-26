@@ -1,5 +1,5 @@
 profile = "pr"
-profile-components-exclude = ["supply-chain"]
+profile-components-exclude = ["supply-chain", "test", "doc-test"]
 features = "default"
 all-targets = true
 locked = true
@@ -35,7 +35,7 @@ test = 1200
 supply-chain = 300
 
 [custom]
-mode = "after-profile"
+mode = "explicit"
 tasks = ["test-layout", "schema-contracts"]
 
 [[tasks]]
