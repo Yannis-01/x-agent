@@ -1,0 +1,17 @@
+[package]
+name = "agent-background"
+version = "0.1.0"
+edition = "2024"
+[dependencies]
+agent-service-contracts = { path = "../../../commons/contracts/services" }
+cordis-kernel = { path = "../../../kernel/cordis-kernel" }
+futures-util = "0.3"
+tokio = { version = "1", features = ["rt", "macros", "sync", "time"] }
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt", "macros", "test-util"] }
+
+[package.metadata.codeagent]
+domain = "execution-and-scheduling"
+logical_plugins = ["background_jobs"]

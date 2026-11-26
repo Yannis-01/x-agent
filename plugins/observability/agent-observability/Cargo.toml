@@ -1,0 +1,12 @@
+[package]
+name = "agent-observability"
+version = "0.1.0"
+edition = "2024"
+[dependencies]
+agent-service-contracts = { path = "../../../commons/contracts/services" }
+agent-contracts = { path = "../../../commons/contracts/domain" }
+cordis-kernel = { path = "../../../kernel/cordis-kernel" }
+
+[package.metadata.codeagent]
+domain = "observability"
+logical_plugins = ["observability_service", "runtime_diagnostics"]

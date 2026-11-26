@@ -3,7 +3,6 @@
 use crate::{ClientError, Event, EventPage, SessionRecoveryState, SessionSnapshot};
 use agent_contracts::{Durability, EventCursor, SessionId};
 use serde::{Deserialize, Deserializer};
-use serde_json::Value;
 
 pub(crate) fn is_lower_hex_digest(value: &str) -> bool {
     value.len() == 64
@@ -56,61 +55,39 @@ pub(crate) fn validate_snapshot(
 }
 
 #[derive(Deserialize)]
-pub(crate) struct WireEvent {
-    event_id: String,
-    event_type: String,
-    event_version: u32,
-    durability: WireDurability,
-    session_id: String,
-    turn_id: Option<String>,
-    sequence: Option<i64>,
-    stream_sequence: Option<i64>,
-    cursor: Option<String>,
-    #[serde(default, deserialize_with = "present_payload")]
-    payload: Option<Value>,
-    payload_json: Option<String>,
-    payload_digest: Option<String>,
-    occurred_at: String,
-}
+#[serde(transparent)]
+pub(crate) struct WireEvent(agent_wire::EventEnvelope);
 
-#[derive(Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum WireDurability {
-    Durable,
-    Transient,
-}
-
-fn present_payload<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Value>, D::Error> {
-    Value::deserialize(deserializer).map(Some)
-}
+use agent_wire::EventDurability as WireDurability;
 
 impl WireEvent {
     pub(crate) fn validate(self, session: &SessionId) -> Result<Event, ClientError> {
-        if self.session_id != session.as_str() {
+        let wire = self.0;
+        if wire.session_id != session.as_str() {
             return Err(ClientError::Protocol(
                 "event belongs to a different Session",
             ));
         }
-        if self.event_id.is_empty() || self.event_type.is_empty() || self.event_version == 0 {
+        if wire.event_id.is_empty() || wire.event_type.is_empty() || wire.event_version == 0 {
             return Err(ClientError::Protocol(
                 "event identity and version must be present",
             ));
         }
-        let cursor = self.cursor.as_deref().map(parse_cursor).transpose()?;
-        let durability = match self.durability {
+        let cursor = wire.cursor.as_deref().map(parse_cursor).transpose()?;
+        let durability = match wire.durability {
             WireDurability::Durable
-                if self.stream_sequence.is_none()
-                    && self.sequence.is_some_and(|value| value > 0)
+                if wire.stream_sequence.is_none()
+                    && wire.sequence.is_some_and(|value| value > 0)
                     && cursor.as_ref().is_some_and(|cursor| {
-                        cursor.session_id() == session && Some(cursor.sequence()) == self.sequence
+                        cursor.session_id() == session && Some(cursor.sequence()) == wire.sequence
                     }) =>
             {
                 Durability::Durable
             }
             WireDurability::Transient
                 if cursor.is_none()
-                    && self.sequence.is_none()
-                    && self.stream_sequence.is_some_and(|value| value >= 0) =>
+                    && wire.sequence.is_none()
+                    && wire.stream_sequence.is_some_and(|value| value >= 0) =>
             {
                 Durability::Transient
             }
@@ -121,35 +98,31 @@ impl WireEvent {
             }
         };
         // 兼容现有投影的 payload_json，同时保留新 Envelope 的 JSON null。
-        let payload = match (self.payload, self.payload_json) {
+        let payload = match (wire.payload, wire.payload_json) {
             (Some(payload), _) => Some(payload),
             (None, Some(json)) => Some(serde_json::from_str(&json).map_err(ClientError::Decode)?),
             (None, None) => None,
         };
         Ok(Event {
-            event_id: self.event_id,
-            event_type: self.event_type,
-            event_version: self.event_version,
+            event_id: wire.event_id,
+            event_type: wire.event_type,
+            event_version: wire.event_version,
             durability,
             session_id: session.clone(),
-            turn_id: self.turn_id,
-            sequence: self.sequence,
-            stream_sequence: self.stream_sequence,
+            turn_id: wire.turn_id,
+            sequence: wire.sequence,
+            stream_sequence: wire.stream_sequence,
             cursor,
             payload,
-            payload_digest: self.payload_digest,
-            occurred_at: self.occurred_at,
+            payload_digest: wire.payload_digest,
+            occurred_at: wire.occurred_at,
         })
     }
 }
 
 #[derive(Deserialize)]
-pub(crate) struct WirePage {
-    session_id: String,
-    events: Vec<WireEvent>,
-    next_cursor: Option<String>,
-    has_more: bool,
-}
+#[serde(transparent)]
+pub(crate) struct WirePage(agent_wire::EventPage);
 
 impl WirePage {
     pub(crate) fn validate(
@@ -157,16 +130,17 @@ impl WirePage {
         after: &EventCursor,
         limit: usize,
     ) -> Result<EventPage, ClientError> {
+        let wire = self.0;
         let session = after.session_id();
-        if self.session_id != session.as_str() || self.events.len() > limit {
+        if wire.session_id != session.as_str() || wire.events.len() > limit {
             return Err(ClientError::Protocol(
                 "event page does not match its Session or limit",
             ));
         }
         let mut previous = after.sequence();
-        let mut events = Vec::with_capacity(self.events.len());
-        for event in self.events {
-            let event = event.validate(session)?;
+        let mut events = Vec::with_capacity(wire.events.len());
+        for event in wire.events {
+            let event = WireEvent(event).validate(session)?;
             if event.durability != Durability::Durable || event.sequence != previous.checked_add(1)
             {
                 return Err(ClientError::Protocol(
@@ -181,9 +155,9 @@ impl WirePage {
             events.push(event);
         }
         let last_cursor = events.last().and_then(|event| event.cursor.clone());
-        let next_cursor = self.next_cursor.as_deref().map(parse_cursor).transpose()?;
+        let next_cursor = wire.next_cursor.as_deref().map(parse_cursor).transpose()?;
         if (next_cursor.is_some() && next_cursor != last_cursor)
-            || (self.has_more && next_cursor.is_none())
+            || (wire.has_more && next_cursor.is_none())
         {
             return Err(ClientError::Protocol(
                 "next cursor would skip committed events or fail to advance",
@@ -193,7 +167,7 @@ impl WirePage {
             session_id: session.clone(),
             events,
             next_cursor: next_cursor.or(last_cursor),
-            has_more: self.has_more,
+            has_more: wire.has_more,
         })
     }
 }

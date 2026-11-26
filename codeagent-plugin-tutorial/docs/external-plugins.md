@@ -12,7 +12,7 @@ cargo run --locked -p codeagent-plugin-tutorial --features wasi-example --exampl
 
 **Worker 路线：**先从 [`proto/codeagent/v1/worker/`](../../proto/codeagent/v1/worker) 读取 RPC 定义；Rust 类型见 [`agent-worker-protocol`](../../commons/contracts/worker-protocol/src/lib.rs)。挑一种宿主已支持的能力，按契约实现相应调用和生命周期 RPC；不要只验证业务函数。用[服务端启动测试](../../app/agent-server/tests/worker_startup.rs)及其子套件对照启动、健康检查、调用、取消和退出。核对目标平台的隔离与资源约束。
 
-**Wasm 路线：**先核对所选能力对应的宿主 ABI。若学习 `bytes_v1`，可以从 [echo WAT 及宿主测试](../../plugins/agent-wasm-host/tests/bytes_v1.rs) 读起，理解线性内存、导出签名和输入输出边界；这不是任意 WASI CLI 的兼容承诺。再用[已验证包测试](../../plugins/agent-wasm-host/tests/verified_package.rs)核对包与宿主的装载关系。
+**Wasm 路线：**先核对所选能力对应的宿主 ABI。若学习 `bytes_v1`，可以从 [echo WAT 及宿主测试](../../plugins/infrastructure/agent-wasm-host/tests/bytes_v1.rs) 读起，理解线性内存、导出签名和输入输出边界；这不是任意 WASI CLI 的兼容承诺。再用[已验证包测试](../../plugins/infrastructure/agent-wasm-host/tests/verified_package.rs)核对包与宿主的装载关系。
 
 )。
 

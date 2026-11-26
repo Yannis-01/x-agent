@@ -19,7 +19,7 @@ tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
 
 [dev-dependencies]
 agent-server = { path = "../../app/agent-server" }
-agent-storage-sqlite = { path = "../../plugins/agent-storage-sqlite" }
+agent-storage-sqlite = { path = "../../plugins/infrastructure/agent-storage-sqlite" }
 axum = "0.8"
 futures-util = "0.3"
 tokio = { version = "1", features = ["net"] }

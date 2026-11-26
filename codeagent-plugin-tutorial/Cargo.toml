@@ -36,11 +36,11 @@ path = "../commons/contracts/domain"
 optional = true
 
 [dependencies.agent-plugin-manager]
-path = "../plugins/agent-plugin-manager"
+path = "../plugins/tools-and-extensions/agent-plugin-manager"
 optional = true
 
 [dependencies.agent-wasm-host]
-path = "../plugins/agent-wasm-host"
+path = "../plugins/infrastructure/agent-wasm-host"
 optional = true
 
 [dependencies.agent-worker-protocol]

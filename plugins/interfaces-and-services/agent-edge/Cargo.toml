@@ -1,0 +1,14 @@
+[package]
+name = "agent-edge"
+version = "0.1.0"
+edition = "2024"
+[dependencies]
+agent-edge-contracts = { path = "../../../commons/contracts/edge" }
+cordis-kernel = { path = "../../../kernel/cordis-kernel" }
+axum = "0.8"
+futures-util = "0.3"
+tokio = { version = "1", features = ["net", "macros"] }
+
+[package.metadata.codeagent]
+domain = "interfaces-and-services"
+logical_plugins = ["sdk_integration", "cli_integration"]

@@ -109,12 +109,13 @@ impl Client {
             .json(
                 Method::POST,
                 "/api/v1/sessions",
-                Some(json!({
-                    "request_id": input.request_id.as_str(),
-                    "idempotency_key": input.idempotency_key.as_str(),
-                    "workspace_id": input.workspace_id.as_str(),
-                    "title": input.title,
-                    "config_profile": input.config_profile,
+                Some(json!(agent_wire::CreateSessionRequest {
+                    session_id: None,
+                    request_id: Some(input.request_id.to_string()),
+                    idempotency_key: Some(input.idempotency_key.to_string()),
+                    workspace_id: Some(input.workspace_id.to_string()),
+                    title: Some(input.title.clone()),
+                    config_profile: Some(input.config_profile.clone()),
                 })),
             )
             .await
@@ -127,11 +128,11 @@ impl Client {
             .json(
                 Method::POST,
                 &path,
-                Some(json!({
-                    "request_id": input.request_id.as_str(),
-                    "idempotency_key": input.idempotency_key.as_str(),
-                    "reason": input.reason,
-                    "state_version": input.state_version,
+                Some(json!(agent_wire::CancelTurnRequest {
+                    request_id: input.request_id.to_string(),
+                    idempotency_key: input.idempotency_key.to_string(),
+                    reason: input.reason.clone(),
+                    state_version: input.state_version,
                 })),
             )
             .await
@@ -145,10 +146,10 @@ impl Client {
             .json_with_status(
                 Method::POST,
                 &path,
-                Some(json!({
-                    "request_id": input.request_id.as_str(),
-                    "idempotency_key": input.idempotency_key.as_str(),
-                    "state_version": input.state_version,
+                Some(json!(agent_wire::ResumeTurnRequest {
+                    request_id: input.request_id.to_string(),
+                    idempotency_key: input.idempotency_key.to_string(),
+                    state_version: input.state_version,
                 })),
                 REQUEST_TIMEOUT,
                 Some(StatusCode::ACCEPTED),

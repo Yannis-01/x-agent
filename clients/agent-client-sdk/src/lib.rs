@@ -2,6 +2,9 @@
 //!
 //! SDK 只依赖公开协议和公共标识，不访问服务端 AppState 或 SQLite。
 
+/// Versioned transport DTOs, independent of Cordis and server implementations.
+pub use agent_wire as protocol;
+
 mod approval_operator;
 mod browser_bootstrap;
 mod client;

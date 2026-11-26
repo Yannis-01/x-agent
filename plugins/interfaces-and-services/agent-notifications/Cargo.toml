@@ -1,0 +1,13 @@
+[package]
+name = "agent-notifications"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+agent-contracts = { path = "../../../commons/contracts/domain" }
+agent-service-contracts = { path = "../../../commons/contracts/services" }
+cordis-kernel = { path = "../../../kernel/cordis-kernel" }
+
+[package.metadata.codeagent]
+domain = "interfaces-and-services"
+logical_plugins = ["sdk_integration"]

@@ -68,6 +68,7 @@ dependencies = [
  "agent-plugin-manager",
  "agent-server",
  "agent-storage-sqlite",
+ "agent-wire",
  "axum",
  "bytes",
  "ed25519-dalek",
@@ -448,6 +449,7 @@ dependencies = [
  "agent-storage-sqlite",
  "agent-turn-storage",
  "agent-wasm-host",
+ "agent-wire",
  "agent-worker-host",
  "agent-worker-host-contracts",
  "agent-worker-protocol",
@@ -562,6 +564,14 @@ dependencies = [
  "wasmtime-wasi",
  "wat",
  "zip",
+]
+
+[[package]]
+name = "agent-wire"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

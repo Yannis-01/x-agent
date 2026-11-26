@@ -313,32 +313,28 @@ CodeAgent 以 `agent-server` 作为生产装配入口，以 `agent-app` 承担�
 
 ```text
 CodeAgent/
-├─ app/agent-server/                 # 组合根、本机资源及协议适配
-├─ plugins/                          # 所有业务插件及其具体实现
-│  ├─ agent-loop/                    # Agent Turn 执行循环
-│  ├─ agent-app/                     # Session 与 Turn 协调
-│  ├─ agent-config/                  # Profile 发布与更新
-│  ├─ agent-capability-gateway/       # 最终授权
-│  ├─ agent-recovery/                # 恢复协调
-│  ├─ agent-sessions/                # 会话服务端口的代次
-│  ├─ agent-turn-storage/            # Turn 与快照端口的代次
-│  ├─ agent-effects/                 # 副作用和产物派发
-│  ├─ agent-identity/                # 身份及浏览器凭据
-│  ├─ agent-maintenance/             # 人工维护协调
-│  ├─ agent-background/              # 后台任务生命周期
-│  └─ ...                            # 模型、工具、存储、Host 等插件
+├─ app/agent-server/                        # 进程启动、bootstrap、本机资源及协议接入
+├─ plugins/                                # 按八个业务领域组织实现
+│  ├─ context-management/                  # 会话、上下文及记忆
+│  ├─ model-management/                    # 模型后端
+│  ├─ tools-and-extensions/                # 工具及扩展包管理
+│  ├─ execution-and-scheduling/            # Agent Loop、协调、恢复及调度
+│  ├─ interfaces-and-services/             # 传输、持久事件读取及通知接入
+│  ├─ agent-permissions-and-security/      # 最终授权、审批及策略
+│  ├─ infrastructure/                      # 配置、存储、身份、维护与执行隔离
+│  └─ observability/                       # 业务观测出口
 ├─ commons/
-│  ├─ contracts/                     # 业务 DTO、接口、Service 槽及线协议
-│  ├─ agent-local-credentials/        # 本机凭据适配
-│  ├─ runtime-activity/              # 通用接纳与排空
-│  └─ runtime-health/                # 通用健康窗口
-├─ kernel/cordis-kernel/              # 通用 Cordis 框架
-├─ clients/                          # SDK、TUI、Web 等消费端
-├─ codeagent-plugin-tutorial/        # Cordis 框架教程和示例
-└─ docs/                             # 架构与详细设计
+│  ├─ contracts/                           # L0 领域端口、Service、wire、Proto 及 Schema
+│  ├─ agent-local-credentials/             # 本机凭据基础设施
+│  ├─ runtime-activity/                    # 通用活动租约
+│  └─ runtime-health/                      # 通用健康窗口
+├─ kernel/cordis-kernel/                    # 通用 Cordis 框架的唯一实现
+├─ clients/                                # SDK、TUI、Web 等消费端
+├─ codeagent-plugin-tutorial/               # Cordis 框架教程和示例
+└─ docs/                                   # 架构与详细设计
 ```
 
-完整目录、契约归属和可执行依赖规则见[插件目录与依赖边界](plugin-boundaries.md)。宿主可依赖实现构造器完成装配；插件间生产依赖统一指向公共契约。
+当前 26 个实现 crate 通过 package.metadata.codeagent 记录领域和逻辑职责，业务规划中的 28 个逻辑位置不等于实现 crate 数量。对外 HTTP 和原始事件 DTO 放在 commons/contracts/wire，SDK 通信实现仍放 clients/agent-client-sdk。完整目录、契约归属和可执行依赖规则见[插件目录与依赖边界](plugin-boundaries.md)。宿主可依赖实现构造器完成装配；插件间生产依赖统一指向公共契约。
 
 
 ##### 模块详细职责
