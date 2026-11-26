@@ -11,3 +11,4 @@ Verify that the failed build log can be downloaded as a GitCode review attachmen
 Repeat the attachment test with the revised handling of GitCode upload responses.
 Verify that Jenkins replaces only its own prior review and preserves developer comments.
 Verify Jenkins preempts superseded MR builds, reuses a single review lock, and posts the check report at the latest comment position.
+Verify approved unsandboxed Jenkins pipeline runs end-to-end on PR 11.
