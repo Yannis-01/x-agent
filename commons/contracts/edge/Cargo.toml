@@ -3,6 +3,7 @@ name = "agent-edge-contracts"
 version = "0.1.0"
 edition = "2024"
 [dependencies]
+agent-runtime-activity = { path = "../../runtime-activity" }
 cordis-kernel = { path = "../../../kernel/cordis-kernel" }
 axum = "0.8"
 futures-util = "0.3"

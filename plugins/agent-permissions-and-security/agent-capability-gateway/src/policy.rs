@@ -7,7 +7,6 @@ const RULE_DENIAL_REASON: &str = "capability is blocked by a trusted policy rule
 
 #[derive(Debug, Default)]
 pub struct CapabilityGateway {
-    source: agent_service_contracts::GatewaySourceId,
     permissions: BTreeMap<String, BTreeSet<String>>,
     restrictions: BTreeMap<String, CapabilityRestriction>,
     approvals: BTreeMap<String, ApprovalRecord>,
@@ -17,7 +16,6 @@ pub struct CapabilityGateway {
 impl Clone for CapabilityGateway {
     fn clone(&self) -> Self {
         Self {
-            source: Default::default(),
             permissions: self.permissions.clone(),
             restrictions: self.restrictions.clone(),
             approvals: self.approvals.clone(),
@@ -252,12 +250,6 @@ fn same_binding(approval: &ApprovalRecord, request: &CapabilityRequest) -> bool 
         && approval.permissions == request.permissions
         && approval.risk == request.risk
         && approval.policy_version == request.policy_version
-}
-
-impl agent_service_contracts::GatewaySource for CapabilityGateway {
-    fn gateway_source(&self) -> Option<agent_service_contracts::GatewaySourceId> {
-        Some(self.source.clone())
-    }
 }
 
 impl agent_service_contracts::GatewayAccess for CapabilityGateway {

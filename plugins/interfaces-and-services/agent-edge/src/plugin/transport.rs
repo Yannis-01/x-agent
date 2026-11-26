@@ -4,13 +4,15 @@ use cordis_kernel::GenerationCancellation;
 use futures_util::future::BoxFuture;
 use std::{
     io,
-    net::SocketAddr,
+    net::{Shutdown, SocketAddr},
     pin::Pin,
+    sync::{Arc, Mutex},
     task::{Context, Poll},
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     net::{TcpListener, TcpStream},
+    sync::oneshot,
 };
 pub(super) struct RetiringListener {
     pub listener: TcpListener,
@@ -21,17 +23,12 @@ impl axum::serve::Listener for RetiringListener {
     type Io = RetiringIo;
     type Addr = SocketAddr;
     async fn accept(&mut self) -> (Self::Io, Self::Addr) {
-        let (stream, address) = axum::serve::Listener::accept(&mut self.listener).await;
-        let generation = self.generation.clone();
-        (
-            RetiringIo {
-                stream,
-                cancelled: Box::pin(async move { generation.cancelled().await }),
-                terminated: false,
-                _lease: self.activity.admit(),
-            },
-            address,
-        )
+        loop {
+            let (stream, address) = axum::serve::Listener::accept(&mut self.listener).await;
+            if let Ok(io) = RetiringIo::new(stream, self.generation.clone(), &self.activity) {
+                return (io, address);
+            }
+        }
     }
     fn local_addr(&self) -> io::Result<SocketAddr> {
         self.listener.local_addr()
@@ -41,11 +38,48 @@ pub(super) struct RetiringIo {
     stream: TcpStream,
     cancelled: BoxFuture<'static, ()>,
     terminated: bool,
-    _lease: Option<DetachedWritePermit>,
+    lease: Arc<Mutex<Option<DetachedWritePermit>>>,
+    _closed: Option<oneshot::Sender<()>>,
 }
 impl RetiringIo {
+    fn new(
+        stream: TcpStream,
+        generation: GenerationCancellation,
+        activity: &DetachedWrites,
+    ) -> io::Result<Self> {
+        let socket = stream.into_std()?;
+        let shutdown = socket.try_clone()?;
+        let stream = TcpStream::from_std(socket)?;
+        let lease = Arc::new(Mutex::new(activity.admit()));
+        let releasing = lease.clone();
+        let (closed, dropped) = oneshot::channel::<()>();
+        let retiring = generation.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                () = retiring.cancelled() => { let _ = shutdown.shutdown(Shutdown::Both); }
+                _ = dropped => {}
+            }
+            releasing.lock().unwrap_or_else(|e| e.into_inner()).take();
+        });
+        Ok(Self {
+            stream,
+            cancelled: Box::pin(async move { generation.cancelled().await }),
+            terminated: false,
+            lease,
+            _closed: Some(closed),
+        })
+    }
+
     fn check(&mut self, cx: &mut Context<'_>) -> io::Result<()> {
-        if self.terminated || self.cancelled.as_mut().poll(cx).is_ready() || self._lease.is_none() {
+        if self.terminated
+            || self.cancelled.as_mut().poll(cx).is_ready()
+            || self
+                .lease
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_none()
+        {
             self.terminated = true;
             Err(io::Error::new(
                 io::ErrorKind::ConnectionAborted,

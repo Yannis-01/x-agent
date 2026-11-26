@@ -23,6 +23,7 @@ members = [
     "commons/contracts/wire",
     "commons/contracts/services",
     "commons/runtime-health",
+    "commons/plugin-package",
     "plugins/execution-and-scheduling/agent-loop",
     "kernel/cordis-kernel",
     "plugins/execution-and-scheduling/agent-app",

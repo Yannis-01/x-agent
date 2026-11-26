@@ -824,13 +824,14 @@ Secret 引用只记录名称和版本，不记录密钥值。配置摘要使用�
 | `agent-wire` | 公开 HTTP、错误和原始事件 DTO | 无工作区内依赖 |
 | `agent-loop` | 独立执行核心及目标 `KernelPlugin` | `agent-contracts`、`agent-service-contracts`、`cordis-kernel` |
 | `agent-app` | Session、Turn、队列、取消和应用协调 | `agent-contracts`、`agent-service-contracts`、`cordis-kernel` |
-| `agent-storage-sqlite` | SQLite、WAL、事件、快照、恢复扫描和 FTS5 | `agent-contracts`、`agent-service-contracts`、`cordis-kernel` |
+| `agent-storage-sqlite` | SQLite、WAL、事件、快照、恢复扫描和 FTS5 | `agent-contracts`、`agent-runtime-activity`、`agent-service-contracts`、`cordis-kernel` |
 | `agent-capability-gateway` | 能力鉴权、权限白名单、Policy、风险和审批门禁 | `agent-contracts`、`agent-service-contracts`、`cordis-kernel` |
-| `agent-plugin-manager` | ZIP 插件包、Manifest、签名、版本和蓝绿切换 | `agent-contracts`、`agent-runtime-health`、`cordis-kernel` |
+| `agent-plugin-manager` | ZIP 插件包、Manifest、签名、版本和蓝绿切换 | `agent-contracts`、`agent-plugin-package`、`agent-runtime-health`、`cordis-kernel` |
+| `agent-plugin-package` | 有界签名 ZIP 验证及不可伪造的验证结果 | `agent-contracts` |
 | `agent-worker-protocol` | Worker V1 Protobuf 消息、gRPC 代码和描述符 | 无工作区内依赖 |
 | `agent-worker-host` | 本机 Worker IPC、握手、调用、取消和资源状态 | `agent-contracts`、`agent-runtime-health`、`agent-service-contracts`、`agent-worker-host-contracts`、`agent-worker-protocol`、`cordis-kernel` |
-| `agent-wasm-host` | Wasmtime 模块与组件校验、燃料、内存、并发和时限 | `agent-contracts`、`agent-runtime-health`、`cordis-kernel` |
-| `agent-executor` | 受控执行适配和本机 Worker 进程生命周期 | `agent-contracts`、`agent-service-contracts`、`agent-worker-host-contracts`、`agent-worker-protocol`、`cordis-kernel` |
+| `agent-wasm-host` | Wasmtime 模块与组件校验、燃料、内存、并发和时限 | `agent-contracts`、`agent-plugin-package`、`agent-runtime-health`、`cordis-kernel` |
+| `agent-executor` | 受控执行适配和本机 Worker 进程生命周期 | `agent-contracts`、`agent-plugin-package`、`agent-service-contracts`、`agent-worker-host-contracts`、`agent-worker-protocol`、`cordis-kernel` |
 | `agent-recovery` | 启动恢复扫描、RecoveryPlan 和 AppState 重建 | `agent-contracts`、`agent-service-contracts`、`cordis-kernel` |
 | `agent-server` | 本机装配、HTTP/SSE/WebSocket、持久事件、设备引导、插件清单、隔离宿主和维护 | `agent-app`、`agent-approval`、`agent-background`、`agent-capability-gateway`、`agent-config`、`agent-contracts`、`agent-edge`、`agent-edge-contracts`、`agent-effects`、`agent-events`、`agent-executor`、`agent-identity`、`agent-local-credentials`、`agent-loop`、`agent-maintenance`、`agent-notifications`、`agent-observability`、`agent-plugin-manager`、`agent-plugins-memory`、`agent-plugins-model`、`agent-plugins-policy`、`agent-plugins-tool`、`agent-recovery`、`agent-runtime-activity`、`agent-scheduler`、`agent-service-contracts`、`agent-sessions`、`agent-storage-sqlite`、`agent-turn-storage`、`agent-wasm-host`、`agent-wire`、`agent-worker-host`、`agent-worker-host-contracts`、`agent-worker-protocol`、`cordis-kernel` |
 | `agent-config` | 严格 YAML Profile、覆盖校验、配置快照和变更策略 | `agent-contracts`、`agent-service-contracts`、`cordis-kernel` |

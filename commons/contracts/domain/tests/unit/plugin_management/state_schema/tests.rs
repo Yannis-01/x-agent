@@ -11,7 +11,7 @@ const SCHEMA: &[u8] = br#"{
 
 #[test]
 fn verifies_state_against_the_signed_shape_and_not_only_the_digest() {
-    let schema = VerifiedStateSchema::parse(SCHEMA).unwrap();
+    let schema = StateSchema::parse(SCHEMA).unwrap();
     assert!(schema.validate(br#"{"counter":1,"items":["abc"]}"#).is_ok());
     assert_eq!(schema.digest(), hex::encode(Sha256::digest(SCHEMA)));
     for value in [
@@ -29,14 +29,12 @@ fn verifies_state_against_the_signed_shape_and_not_only_the_digest() {
 #[test]
 fn refuses_unsupported_rules_even_when_their_property_is_absent() {
     assert!(
-        VerifiedStateSchema::parse(
-            br#"{"type":"object","properties":{"unused":{"$ref":"other.json"}}}"#
-        )
-        .is_err()
+        StateSchema::parse(br#"{"type":"object","properties":{"unused":{"$ref":"other.json"}}}"#)
+            .is_err()
     );
-    assert!(VerifiedStateSchema::parse(br#"{"type":"object","type":"string"}"#).is_err());
+    assert!(StateSchema::parse(br#"{"type":"object","type":"string"}"#).is_err());
     assert!(
-        VerifiedStateSchema::parse(
+        StateSchema::parse(
             br#"{"type":"object","properties":{"x":{"type":"string","maxLength":-1}}}"#
         )
         .is_err()

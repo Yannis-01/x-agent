@@ -4,8 +4,8 @@ use std::{
     collections::BTreeSet,
     sync::{Arc, Mutex},
 };
-#[derive(Clone, Debug, Default)]
-pub struct GatewaySourceId(Arc<()>);
+#[derive(Clone, Debug)]
+pub struct GatewaySourceId(Arc<dyn std::any::Any + Send + Sync>);
 impl GatewaySourceId {
     pub fn same_source(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
@@ -14,9 +14,9 @@ impl GatewaySourceId {
 pub trait GatewaySource {
     fn gateway_source(&self) -> Option<GatewaySourceId>;
 }
-impl<T: GatewaySource> GatewaySource for Arc<Mutex<T>> {
+impl<T: Send + 'static> GatewaySource for Arc<Mutex<T>> {
     fn gateway_source(&self) -> Option<GatewaySourceId> {
-        self.lock().ok()?.gateway_source()
+        Some(GatewaySourceId(self.clone()))
     }
 }
 pub trait GatewayAccess {

@@ -34,5 +34,8 @@ impl cordis_kernel::Service for EdgeService {
     const NAME: &'static str = "codeagent.edge";
 }
 
-/// 受保护请求携带此扩展；升级处理器应监听取消并释放连接，包括等待应用事件时。
+/// 受保护请求携带代次取消；处理器停止接纳新操作，在途操作持有 EdgeOperations 许可。
 pub use cordis_kernel::GenerationCancellation as EdgeCancellation;
+
+/// Request extension used to retain accepted application work during transport retirement.
+pub use agent_runtime_activity::DetachedWrites as EdgeOperations;

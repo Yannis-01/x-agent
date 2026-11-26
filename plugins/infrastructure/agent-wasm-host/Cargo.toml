@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+agent-plugin-package = { path = "../../../commons/plugin-package" }
 agent-runtime-health = { path = "../../../commons/runtime-health" }
 cordis-kernel = { path = "../../../kernel/cordis-kernel" }
 tokio = { version = "1", features = ["sync"] }

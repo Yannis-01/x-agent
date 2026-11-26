@@ -10,7 +10,7 @@ impl MemoryStore for SqliteStore {
         query: &str,
         limit: i64,
         snippet_byte_limit: i64,
-        interrupted: Box<dyn FnMut() -> bool + Send>,
+        interrupted: MemorySearchCancellation,
     ) -> Result<Vec<MemorySearchResult>, MemoryStoreError> {
         SqliteStore::search_memory_in_scope(
             self,
@@ -18,7 +18,7 @@ impl MemoryStore for SqliteStore {
             query,
             limit,
             snippet_byte_limit,
-            interrupted,
+            move || interrupted.is_cancelled(),
         )
         .map_err(|e| MemoryStoreError(Box::new(e)))
     }
@@ -72,18 +72,19 @@ impl MemoryStore for ManagedMemoryStore {
         query: &str,
         limit: i64,
         snippet_byte_limit: i64,
-        mut interrupted: Box<dyn FnMut() -> bool + Send>,
+        interrupted: MemorySearchCancellation,
     ) -> Result<Vec<MemorySearchResult>, MemoryStoreError> {
         let _activity = self.active()?;
         let generation = self.gate.generation.clone();
-        let result = MemoryStore::search_memory_in_scope(
+        let result = SqliteStore::search_memory_in_scope(
             &self.store,
             scope,
             query,
             limit,
             snippet_byte_limit,
-            Box::new(move || generation.is_cancelled() || interrupted()),
-        );
+            move || generation.is_cancelled() || interrupted.is_cancelled(),
+        )
+        .map_err(|e| MemoryStoreError(Box::new(e)));
         let _activity = self.active()?;
         result
     }

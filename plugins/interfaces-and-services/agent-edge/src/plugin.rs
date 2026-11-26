@@ -19,6 +19,7 @@ use tokio::net::TcpListener;
 
 pub struct EdgePlugin;
 
+#[derive(Clone)]
 struct ManagedEdge {
     generation: GenerationCancellation,
     activity: DetachedWrites,
@@ -57,10 +58,7 @@ impl Plugin for EdgePlugin {
 
 impl ManagedEdge {
     fn protect(&self, router: Router) -> Router {
-        router.layer(middleware::from_fn_with_state(
-            self.generation.clone(),
-            admit_request,
-        ))
+        router.layer(middleware::from_fn_with_state(self.clone(), admit_request))
     }
 
     async fn serve(
@@ -95,14 +93,15 @@ impl ManagedEdge {
 }
 
 async fn admit_request(
-    State(generation): State<GenerationCancellation>,
+    State(edge): State<ManagedEdge>,
     mut request: Request,
     next: Next,
 ) -> Response {
-    if generation.is_cancelled() {
+    if edge.generation.is_cancelled() {
         StatusCode::SERVICE_UNAVAILABLE.into_response()
     } else {
-        request.extensions_mut().insert(generation);
+        request.extensions_mut().insert(edge.generation);
+        request.extensions_mut().insert(edge.activity);
         next.run(request).await
     }
 }

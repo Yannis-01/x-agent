@@ -24,6 +24,7 @@ commons/
   agent-local-credentials/        # 本机凭据基础设施
   runtime-activity/               # 通用接纳租约、暂停代次和排空机制
   runtime-health/                 # 通用健康窗口、基线和熔断机制
+  plugin-package/                 # 有界签名包验证及不可伪造的验签结果
 kernel/
   cordis-kernel/                  # 通用插件运行时
 plugins/
@@ -153,3 +154,6 @@ cargo test --workspace --all-targets --locked
 ```
 
 依赖检查同时检查平台专属依赖、公共层反向依赖和 Cordis 适配位置，CI 在编译前执行。测试仍保留 MVP 的真实运行路径，不以空实现替换现有能力。
+
+
+`commons/plugin-package` 是可复用验证基础设施，不拥有安装、选版或路由策略。管理器选择信任根并消费验证结果；执行插件只接受验签流程生成的包。`PackageView` 仅提供只读数据，普通状态 Schema 解析也不授予已验签身份。插件可依赖这些通用基础设施，但不能依赖其他插件实现。

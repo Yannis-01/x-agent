@@ -40,6 +40,7 @@ mod tests;
 type StreamStops = (
     Option<Extension<ShutdownSignal>>,
     Option<Extension<agent_edge_contracts::EdgeCancellation>>,
+    Option<Extension<agent_edge_contracts::EdgeOperations>>,
 );
 
 const IDLE_POLL_INTERVAL: Duration = Duration::from_millis(500);
@@ -51,7 +52,7 @@ pub(crate) async fn stream_events_sse(
     Path(session_id): Path<String>,
     Query(query): Query<EventQuery>,
     headers: HeaderMap,
-    (stop, edge): StreamStops,
+    (stop, edge, _operations): StreamStops,
     access: Option<Extension<LocalAccess>>,
     backlog: Option<Extension<EventBacklog>>,
 ) -> Response {
@@ -93,7 +94,7 @@ pub(crate) async fn stream_events_websocket(
     Path(session_id): Path<String>,
     Query(query): Query<EventQuery>,
     headers: HeaderMap,
-    (stop, edge): StreamStops,
+    (stop, edge, operations): StreamStops,
     (access, backlog): (
         Option<Extension<LocalAccess>>,
         Option<Extension<EventBacklog>>,
@@ -113,15 +114,12 @@ pub(crate) async fn stream_events_websocket(
             ws.max_frame_size(MAX_CLIENT_FRAME_SIZE)
                 .max_message_size(MAX_CLIENT_FRAME_SIZE)
                 .on_upgrade(move |socket| {
-                    run_socket_in_generation(
-                        edge,
-                        send_websocket_events(
-                            socket,
-                            subscription,
-                            SocketAccess::Native(controls),
-                            stop.map(|extension| extension.0),
-                            backlog.map(|extension| extension.0),
-                        ),
+                    send_websocket_events(
+                        socket,
+                        subscription,
+                        SocketAccess::Native(controls),
+                        (stop.map(|extension| extension.0), edge, operations),
+                        backlog.map(|extension| extension.0),
                     )
                 })
                 .into_response()
@@ -140,7 +138,7 @@ pub(crate) async fn stream_events_browser_websocket(
     Path(session_id): Path<String>,
     Query(query): Query<EventQuery>,
     headers: HeaderMap,
-    (stop, edge): StreamStops,
+    (stop, edge, operations): StreamStops,
     (access, backlog): (
         Option<Extension<LocalAccess>>,
         Option<Extension<EventBacklog>>,
@@ -171,15 +169,12 @@ pub(crate) async fn stream_events_browser_websocket(
             .max_frame_size(MAX_CLIENT_FRAME_SIZE)
             .max_message_size(MAX_CLIENT_FRAME_SIZE)
             .on_upgrade(move |socket| {
-                run_socket_in_generation(
-                    edge,
-                    send_websocket_events(
-                        socket,
-                        subscription,
-                        SocketAccess::Browser(lease),
-                        stop.map(|Extension(stop)| stop),
-                        backlog.map(|extension| extension.0),
-                    ),
+                send_websocket_events(
+                    socket,
+                    subscription,
+                    SocketAccess::Browser(lease),
+                    (stop.map(|Extension(stop)| stop), edge, operations),
+                    backlog.map(|extension| extension.0),
                 )
             })
             .into_response(),
@@ -398,7 +393,11 @@ async fn send_websocket_events(
     mut socket: WebSocket,
     subscription: Subscription,
     access: SocketAccess,
-    stop: Option<ShutdownSignal>,
+    (stop, edge, operations): (
+        Option<ShutdownSignal>,
+        Option<Extension<agent_edge_contracts::EdgeCancellation>>,
+        Option<Extension<agent_edge_contracts::EdgeOperations>>,
+    ),
     backlog: Option<EventBacklog>,
 ) {
     // 升级完成后计入活动连接，重订只替换事件流，沿用当前 WebSocket 租约。
@@ -411,8 +410,11 @@ async fn send_websocket_events(
     let mut last_stream_sequence = 0_i64;
     let mut stopped = pin!(wait_for_shutdown(stop));
     let mut revoked = pin!(access.wait_for_revocation());
+    let mut retired = pin!(wait_for_edge_retirement(edge));
     loop {
         tokio::select! {
+            biased;
+            () = &mut retired => return,
             () = &mut stopped => {
                 let _ = timeout(SOCKET_WRITE_TIMEOUT, socket.send(Message::Close(None))).await;
                 return;
@@ -432,6 +434,10 @@ async fn send_websocket_events(
                         // 浏览器流不接控制命令，写请求走带 CSRF 的 HTTP。
                         let _ = timeout(SOCKET_WRITE_TIMEOUT, socket.send(Message::Close(None))).await;
                         return;
+                    };
+                    let _operation = match &operations {
+                        Some(Extension(activity)) => match activity.admit() { Some(permit) => Some(permit), None => return },
+                        None => None,
                     };
                     let (reply, replacement) = match serde_json::from_str::<Command>(&command) {
                         Ok(Command::Subscribe(input)) => match control::subscribe(controls, input).await {
@@ -485,10 +491,4 @@ async fn wait_for_edge_retirement(edge: Option<Extension<agent_edge_contracts::E
         Some(Extension(generation)) => generation.cancelled().await,
         None => std::future::pending().await,
     }
-}
-async fn run_socket_in_generation(
-    edge: Option<Extension<agent_edge_contracts::EdgeCancellation>>,
-    work: impl std::future::Future<Output = ()>,
-) {
-    tokio::select! { biased; () = wait_for_edge_retirement(edge) => {}, () = work => {} }
 }

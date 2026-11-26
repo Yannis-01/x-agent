@@ -3,38 +3,32 @@ use agent_contracts::config::ConfigSnapshot;
 use std::sync::Arc;
 use tokio::sync::watch;
 
-pub trait ProfileReader: Send + Sync + 'static {
-    fn source_id(&self) -> ProfileSourceId;
-    fn current(&self) -> Arc<ConfigSnapshot>;
-    fn subscribe(&self) -> watch::Receiver<Arc<ConfigSnapshot>>;
+/// A read-only view of one actual publication channel.
+#[derive(Clone)]
+pub struct ProfileView(watch::Receiver<Arc<ConfigSnapshot>>);
+
+impl ProfileView {
+    pub fn new(receiver: watch::Receiver<Arc<ConfigSnapshot>>) -> Self {
+        Self(receiver)
+    }
+    pub fn current(&self) -> Arc<ConfigSnapshot> {
+        self.0.borrow().clone()
+    }
+    pub fn source_id(&self) -> ProfileSourceId {
+        ProfileSourceId(self.0.clone())
+    }
+    pub fn subscribe(&self) -> watch::Receiver<Arc<ConfigSnapshot>> {
+        let mut receiver = self.0.clone();
+        drop(receiver.borrow_and_update());
+        receiver
+    }
 }
 
 #[derive(Clone)]
-pub struct ProfileView(Arc<dyn ProfileReader>);
-
-impl ProfileView {
-    pub fn new(reader: impl ProfileReader) -> Self {
-        Self(Arc::new(reader))
-    }
-
-    pub fn current(&self) -> Arc<ConfigSnapshot> {
-        self.0.current()
-    }
-
-    pub fn source_id(&self) -> ProfileSourceId {
-        self.0.source_id()
-    }
-
-    pub fn subscribe(&self) -> watch::Receiver<Arc<ConfigSnapshot>> {
-        self.0.subscribe()
-    }
-}
-
-#[derive(Clone, Default)]
-pub struct ProfileSourceId(Arc<()>);
+pub struct ProfileSourceId(watch::Receiver<Arc<ConfigSnapshot>>);
 impl ProfileSourceId {
     pub fn same_source(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
+        self.0.same_channel(&other.0)
     }
 }
 

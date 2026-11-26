@@ -166,3 +166,34 @@ class PluginBoundaries(unittest.TestCase):
         (root / "app/host/src/lib.rs").write_text(
             'mod framework { use ::cordis_kernel::Plugin as Adapter; impl Adapter for Business {} }', encoding="utf-8")
         self.assertTrue(any("app/host/src/lib.rs" in item and "Cordis lifecycle" in item for item in CHECKER.check_boundaries(root)))
+
+    def test_function_and_block_imports_do_not_escape_their_scope(self):
+        for source in (
+            "fn local() { use cordis_kernel::Plugin; } trait Plugin {} impl Plugin for Business {}",
+            "fn outer() { { use cordis_kernel::Plugin; } impl Plugin for Business {} }",
+        ):
+            self.assertFalse(CHECKER.implements_plugin(source, {"cordis_kernel"}))
+        self.assertTrue(CHECKER.implements_plugin(
+            "fn local() { use cordis_kernel::Plugin as Adapter; impl Adapter for Business {} }",
+            {"cordis_kernel"}))
+        self.assertTrue(CHECKER.implements_plugin(
+            "use cordis_kernel::Plugin; fn local() { impl Plugin for Business {} }",
+            {"cordis_kernel"}))
+
+    def test_top_level_grouped_import_trees_are_expanded(self):
+        for source in (
+            "use {cordis_kernel::Plugin as Adapter}; impl Adapter for Business {}",
+            "use {other::Thing, cordis_kernel::{Plugin as Adapter, Service}}; impl Adapter for Business {}",
+            "use {::cordis_kernel::{self as framework}}; impl framework::Plugin for Business {}",
+        ):
+            self.assertTrue(CHECKER.implements_plugin(source, {"cordis_kernel"}), source)
+
+    def test_custom_dynamic_and_static_library_entries_are_scanned(self):
+        for kind in ("cdylib", "staticlib", "dylib"):
+            with self.subTest(kind=kind):
+                root = self.fixture('', owner="app/host")
+                crate = root / "app/host"
+                with (crate / "Cargo.toml").open("a", encoding="utf-8") as output:
+                    output.write(f'\n[lib]\npath="server.rs"\ncrate-type=["{kind}"]\n')
+                (crate / "server.rs").write_text('impl cordis_kernel::Plugin for Business {}', encoding="utf-8")
+                self.assertTrue(any("app/host/server.rs" in problem for problem in CHECKER.check_boundaries(root)))

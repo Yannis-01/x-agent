@@ -1,6 +1,5 @@
-//! 对签名包中的插件状态 Schema 进行离线验证。迁移结果以宿主校验为准。
+//! 有界状态 Schema 的纯解析和验证；此类型不证明包签名或信任。
 
-use super::PackageView;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -25,22 +24,13 @@ pub enum StateSchemaError {
     InvalidState,
 }
 
-pub struct VerifiedStateSchema {
+pub struct StateSchema {
     shape: Shape,
     digest: String,
 }
 
-impl VerifiedStateSchema {
-    pub fn from_package(package: &dyn PackageView) -> Result<Self, StateSchemaError> {
-        let name = &package.plugin().manifest.state_schema;
-        let (_, schema) = package
-            .files()
-            .find(|(path, _)| *path == name)
-            .ok_or(StateSchemaError::Missing)?;
-        Self::parse(schema)
-    }
-
-    fn parse(bytes: &[u8]) -> Result<Self, StateSchemaError> {
+impl StateSchema {
+    pub fn parse(bytes: &[u8]) -> Result<Self, StateSchemaError> {
         let schema = parse_document(bytes).ok_or(StateSchemaError::Unsupported)?;
         let shape = Shape::compile(&schema, 0)?;
         Ok(Self {

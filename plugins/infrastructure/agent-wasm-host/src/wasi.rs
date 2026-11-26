@@ -8,8 +8,7 @@ use crate::{
 };
 use agent_contracts::CancellationToken;
 use agent_contracts::plugin_management::{
-    CapabilityDecl, HostCompatibility, PackageView, PermissionSet, PluginIdentity, RuntimeKind,
-    StateMigration,
+    CapabilityDecl, HostCompatibility, PermissionSet, PluginIdentity, RuntimeKind, StateMigration,
 };
 use std::{sync::Arc, time::Instant};
 use wasmtime::{
@@ -65,11 +64,13 @@ impl WasmHost {
     /// 仅加载已验签工件，协议与隔离配置固定，不接受来宾提供的宿主权限。
     pub fn load_verified_component(
         &self,
-        package: &dyn PackageView,
+        package: &dyn agent_contracts::plugin_management::PackageView,
         compatibility: &HostCompatibility,
         capability: &CapabilityDecl,
         profile: WasiProfile,
     ) -> Result<VerifiedWasiComponent, HostError> {
+        let package = agent_plugin_package::VerifiedPluginPackage::from_view(package)
+            .ok_or(HostError::UnverifiedPackage)?;
         let _generation = self.runtime.enter_generation()?;
         let manifest = &package.plugin().manifest;
         let (name, bytes) = package.artifact();

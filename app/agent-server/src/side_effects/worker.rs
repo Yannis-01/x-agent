@@ -15,6 +15,7 @@ const POLICY_PREFIX: &str = "codeagent.executor.save_note.v1";
 
 #[derive(Clone)]
 pub(crate) struct WorkerArtifactDriver {
+    runtime: Handle,
     route: VerifiedWorkerRoute,
     verifier: SaveNoteVerifier,
     package_digest: String,
@@ -35,6 +36,7 @@ impl WorkerArtifactDriver {
         let policy_version = artifact_policy_version(&package_digest);
         let verifier = SaveNoteVerifier::new(route.remote.clone());
         Self {
+            runtime: Handle::current(),
             route,
             verifier,
             package_digest,
@@ -118,6 +120,6 @@ impl agent_service_contracts::ArtifactWorker for WorkerArtifactDriver {
         invocation: &str,
         digest: &str,
     ) -> Result<(), ErrorCategory> {
-        self.verify_digest(&Handle::current(), context, invocation, digest)
+        self.verify_digest(&self.runtime, context, invocation, digest)
     }
 }

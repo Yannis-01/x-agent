@@ -88,46 +88,69 @@ def implements_plugin(source, namespaces):
     return scope_implements_plugin(rust_code(source), namespaces)
 
 
-def split_modules(code):
-    """Keep imports in their Rust module; sibling modules do not share use items."""
+def split_scopes(code):
+    """Separate lexical blocks while retaining grouped use items as one item."""
     parts, children, position = [], [], 0
-    pattern = re.compile(r"\bmod\s+\w+\s*\{")
-    while match := pattern.search(code, position):
-        start, depth = match.end(), 1
-        end = start
+    token = re.compile(r"\buse\s+[^;]+;|\{")
+    while match := token.search(code, position):
+        if match.group().startswith("use"):
+            parts.append(code[position:match.end()])
+            position = match.end()
+            continue
+        start, end, depth = match.end(), match.end(), 1
         while end < len(code) and depth:
             depth += (code[end] == "{") - (code[end] == "}")
             end += 1
+        header = code[position:match.start()]
+        module = bool(re.search(r"\bmod\s+\w+\s*$", header))
         parts.append(code[position:start] + "}")
-        children.append(code[start:end - 1])
+        children.append((code[start:end - 1], module))
         position = end
     parts.append(code[position:])
     return "".join(parts), children
 
 
-def scope_implements_plugin(code, namespaces):
-    code, children = split_modules(code)
-    imports = re.findall(r"\buse\s+([^;]+);", code)
-    namespaces = set(namespaces)
+def use_paths(tree, prefix=""):
+    """Expand grouped imports, including a group at the start of the use tree."""
+    depth, start = 0, 0
+    for index, character in enumerate(tree + ","):
+        depth += (character == "{") - (character == "}")
+        if character != "," or depth:
+            continue
+        item = tree[start:index].strip()
+        start = index + 1
+        if "{" in item:
+            head, children = item.split("{", 1)
+            yield from use_paths(children.rsplit("}", 1)[0], prefix + head.strip())
+        elif item:
+            yield re.sub(r"\s*::\s*", "::", prefix + item).lstrip(":")
+
+
+def scope_implements_plugin(code, namespaces, inherited_names=()):
+    code, children = split_scopes(code)
+    imports = [path for item in re.findall(r"\buse\s+([^;]+);", code)
+               for path in use_paths(item)]
+    visible_namespaces = set(namespaces)
     for _ in range(len(imports) + 1):
-        before = set(namespaces)
+        before = set(visible_namespaces)
         for item in imports:
-            alias = re.fullmatch(r"\s*(?:::)?(\w+)\s+as\s+(\w+)\s*", item)
-            if alias and alias[1] in namespaces:
-                namespaces.add(alias[2])
-        if before == namespaces:
+            alias = re.fullmatch(r"(\w+)(?:::self)?\s+as\s+(\w+)", item)
+            if alias and alias[1] in visible_namespaces:
+                visible_namespaces.add(alias[2])
+        if before == visible_namespaces:
             break
-    names = set()
+    names = set(inherited_names)
     for item in imports:
-        if any(re.match(r"\s*(?:::)?" + re.escape(name) + r"\s*::", item) for name in namespaces):
-            if re.search(r"::\s*\*", item):
-                names.add("Plugin")
-            names.update(match[1] or "Plugin" for match in re.finditer(r"\bPlugin\b(?:\s+as\s+(\w+))?", item))
+        match = re.fullmatch(r"(\w+)::(Plugin|\*)(?:\s+as\s+(\w+))?", item)
+        if match and match[1] in visible_namespaces:
+            names.add(match[3] or "Plugin")
     paths = [re.escape(name) for name in names]
-    paths.extend(r"(?:::)?" + re.escape(name) + r"\s*::\s*Plugin" for name in namespaces)
+    paths.extend(r"(?:::)?" + re.escape(name) + r"\s*::\s*Plugin" for name in visible_namespaces)
     pattern = r"\bimpl\b[^;{}]*?(?<![\w:])(?:" + "|".join(paths) + r")\s+for\b"
     return bool(re.search(pattern, code, re.DOTALL)) or any(
-        scope_implements_plugin(child, namespaces) for child in children)
+        scope_implements_plugin(child, namespaces if module else visible_namespaces,
+                                () if module else names)
+        for child, module in children)
 
 
 def ownership_problems(location, manifest):
@@ -181,7 +204,7 @@ def adapter_problems(member, location, namespaces, targets):
         return problems
     sources = set((member / "src").rglob("*.rs"))
     for target in targets:
-        if set(target["kind"]) & {"lib", "rlib", "proc-macro", "bin", "custom-build"}:
+        if set(target["kind"]) & {"lib", "rlib", "dylib", "cdylib", "staticlib", "proc-macro", "bin", "custom-build"}:
             entry = Path(target["src_path"])
             sources.add(entry)
             sources.update(source for source in entry.parent.rglob("*.rs")

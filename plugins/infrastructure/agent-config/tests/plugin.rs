@@ -34,3 +34,39 @@ async fn observes_the_original_profile_publication_until_retirement() {
     assert!(service.current().is_none());
     assert!(service.rate_limits_since(before.revision).is_none());
 }
+
+#[tokio::test]
+async fn publication_identity_is_bound_to_the_actual_channel_not_its_snapshot() {
+    use agent_service_contracts::ProfileView;
+    let mut manager = ConfigManager::new();
+    let original = manager.current();
+    let publication = PublishedProfile::new(original.clone());
+    let genuine = ProfileView::from(&publication);
+    let (_unrelated, receiver) = tokio::sync::watch::channel(original.clone());
+    let unrelated = ProfileView::new(receiver);
+    let runtime = Runtime::new(tokio::runtime::Handle::current());
+    let ctx = runtime.context();
+    let fiber = ctx
+        .spawn(PreparedPlugin::prepare(ProfilePlugin, publication.clone()).unwrap())
+        .await
+        .unwrap();
+    let service = ctx.try_service::<ProfileService>().unwrap();
+    assert!(Arc::ptr_eq(&genuine.current(), &unrelated.current()));
+    assert!(service.owns_publication(genuine.clone()));
+    assert!(!service.owns_publication(unrelated.clone()));
+    let mut updates = genuine.subscribe();
+    let next = manager
+        .apply(
+            "test",
+            "rate_limit: { token_bucket_capacity: 23 }",
+            UpdatePolicy::HotUpdate,
+        )
+        .unwrap()
+        .snapshot;
+    publication.publish(next.clone());
+    updates.changed().await.unwrap();
+    assert!(Arc::ptr_eq(&updates.borrow(), &next));
+    assert!(Arc::ptr_eq(&unrelated.current(), &original));
+    assert!(!genuine.subscribe().has_changed().unwrap());
+    fiber.dispose().await.unwrap();
+}

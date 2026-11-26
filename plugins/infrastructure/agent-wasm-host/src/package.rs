@@ -5,7 +5,7 @@ use crate::{
     WasmLimits,
 };
 use agent_contracts::plugin_management::{
-    CapabilityDecl, HostCompatibility, PackageView, PluginIdentity, ResourceLimits, RuntimeKind,
+    CapabilityDecl, HostCompatibility, PluginIdentity, ResourceLimits, RuntimeKind,
 };
 use agent_runtime_health::RuntimeHealthPolicy;
 use std::{
@@ -45,10 +45,12 @@ impl WasmHost {
     /// 调用方从已获授权的路由提供完整能力标识与当前宿主兼容性。
     pub fn load_verified_package(
         &self,
-        package: &dyn PackageView,
+        package: &dyn agent_contracts::plugin_management::PackageView,
         compatibility: &HostCompatibility,
         capability: &CapabilityDecl,
     ) -> Result<VerifiedWasmPlugin, HostError> {
+        let package = agent_plugin_package::VerifiedPluginPackage::from_view(package)
+            .ok_or(HostError::UnverifiedPackage)?;
         let _generation = self.runtime.enter_generation()?;
         let manifest = &package.plugin().manifest;
         let (name, bytes) = package.artifact();

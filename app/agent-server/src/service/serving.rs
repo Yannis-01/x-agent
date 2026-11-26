@@ -210,6 +210,7 @@ impl LocalService {
         };
         let (shutdown, signal) = watch::channel(false);
         let stop_on_drop = shutdown::StopOnDrop(shutdown.clone());
+        let primary_stop_on_drop = shutdown::StopOnDrop(stop_primary.clone());
         let (publish_notice, notices) =
             maintenance_notice::MaintenanceNotices::channel(self.maintenance_notice.take());
         let storage_watch = if !self.maintenance && self.state.storage.is_some() {
@@ -651,8 +652,10 @@ impl LocalService {
                 .zip(credential_jobs.as_ref())
                 .map(|((issuer, publish), jobs)| jobs.start_emergency(issuer, publish))
                 .transpose()?;
+            let stop_primary_on_shutdown = stop_primary.clone();
             edge.serve(listener, app, async move {
                 serving_stop.await;
+                stop_primary_on_shutdown.send_replace(true);
                 // 等待已进入系统凭据库的发布。监听还未释放，旧实例不能覆盖新实例的地址凭据。
                 if let Some(publisher) = emergency_credential_task
                     && publisher.await.is_err()
@@ -662,6 +665,7 @@ impl LocalService {
             })
             .await
         };
+        drop(primary_stop_on_drop);
         let _ = shutdown.send(true);
         stop_primary.send_replace(true);
         for result in futures_util::future::join_all(launcher_credential_tasks).await {

@@ -5,6 +5,7 @@ edition = "2024"
 license = "MIT"
 
 [dependencies]
+agent-plugin-package = { path = "../../../commons/plugin-package" }
 agent-runtime-health = { path = "../../../commons/runtime-health" }
 agent-contracts = { path = "../../../commons/contracts/domain" }
 cordis-kernel = { path = "../../../kernel/cordis-kernel" }

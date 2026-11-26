@@ -10,28 +10,14 @@ use tokio::sync::watch;
 
 const MAX_RATE_TRANSITIONS: usize = 64;
 
-impl agent_service_contracts::ProfileReader for PublishedProfile {
-    fn source_id(&self) -> agent_service_contracts::ProfileSourceId {
-        self.source.clone()
-    }
-    fn current(&self) -> Arc<ConfigSnapshot> {
-        PublishedProfile::current(self)
-    }
-
-    fn subscribe(&self) -> watch::Receiver<Arc<ConfigSnapshot>> {
-        PublishedProfile::subscribe(self)
-    }
-}
-
 impl From<PublishedProfile> for agent_service_contracts::ProfileView {
     fn from(publication: PublishedProfile) -> Self {
-        Self::new(publication)
+        Self::new(publication.subscribe())
     }
 }
 
 #[derive(Clone)]
 pub struct PublishedProfile {
-    source: agent_service_contracts::ProfileSourceId,
     sender: watch::Sender<Arc<ConfigSnapshot>>,
     rates: Arc<Mutex<RateHistory>>,
 }
@@ -47,7 +33,6 @@ pub use agent_contracts::config::{PublishedRateLimits, RateLimitActivation};
 impl PublishedProfile {
     pub fn new(snapshot: Arc<ConfigSnapshot>) -> Self {
         Self {
-            source: agent_service_contracts::ProfileSourceId::default(),
             sender: watch::channel(snapshot).0,
             rates: Arc::new(Mutex::new(RateHistory::default())),
         }

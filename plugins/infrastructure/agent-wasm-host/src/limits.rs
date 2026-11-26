@@ -60,6 +60,8 @@ pub enum ResourceKind {
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum HostError {
+    #[error("the package view was not issued by signed archive verification")]
+    UnverifiedPackage,
     #[error("WASM resource limits must be positive and fit in the host clock")]
     InvalidLimits,
     #[error("WASM engine initialization failed: {0}")]

@@ -30,21 +30,27 @@ struct ManagedPolicy {
 }
 
 impl ManagedPolicy {
-    fn install_rules(&self) -> io::Result<()> {
-        let Some(rules) = &self.rules else {
-            return Ok(());
+    fn try_install_and_publish(self: &Arc<Self>, context: &ApplyContext) -> io::Result<bool> {
+        let mut gateway = match self.gateway.try_lock() {
+            Ok(gateway) => gateway,
+            Err(std::sync::TryLockError::WouldBlock) => return Ok(false),
+            Err(std::sync::TryLockError::Poisoned(_)) => {
+                return Err(io::Error::other("policy gateway is poisoned"));
+            }
         };
-        let mut gateway = self
-            .gateway
-            .lock()
-            .map_err(|_| io::Error::other("policy gateway is poisoned"))?;
         if !self.is_active() {
             return Err(io::Error::other(
                 "trusted policy rules generation is closed",
             ));
         }
-        rules::tighten(&mut gateway, rules);
-        Ok(())
+        // Consumers cannot use a successful publication until this mutex releases.
+        rules::publish(&mut gateway, self.rules.as_deref(), || {
+            context
+                .provide(Arc::new(PolicyService::new(ManagedBackend(self.clone()))))
+                .map(|_| ())
+                .map_err(io::Error::other)
+        })?;
+        Ok(true)
     }
 
     pub(crate) fn lock(&self) -> Option<MutexGuard<'_, CapabilityGateway>> {
@@ -136,18 +142,22 @@ impl Plugin for PolicyPlugin {
         let _retirement = context
             .effect(move || retired.close())
             .map_err(io::Error::other)?;
-        if service.rules.is_some() {
-            // Register cleanup before the cancellable await. A retired mount
-            // rechecks its generation after acquiring the gateway lock.
-            let installing = service.clone();
-            tokio::task::spawn_blocking(move || installing.install_rules())
-                .await
-                .map_err(io::Error::other)??;
+        loop {
+            // The final apply poll publishes and commits without yielding. A
+            // blocking waiter only waits for availability; it never mutates state.
+            if service.try_install_and_publish(&context)? {
+                return Ok(());
+            }
+            let waiting = service.gateway.clone();
+            tokio::task::spawn_blocking(move || {
+                let _guard = waiting
+                    .lock()
+                    .map_err(|_| io::Error::other("policy gateway is poisoned"))?;
+                Ok::<_, io::Error>(())
+            })
+            .await
+            .map_err(io::Error::other)??;
         }
-        let _publication = context
-            .provide(Arc::new(PolicyService::new(ManagedBackend(service))))
-            .map_err(io::Error::other)?;
-        Ok(())
     }
 }
 

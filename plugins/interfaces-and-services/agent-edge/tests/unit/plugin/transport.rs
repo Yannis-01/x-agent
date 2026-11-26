@@ -12,7 +12,8 @@ async fn cancellation_is_terminal_across_read_write_flush_and_shutdown() {
         stream: client.unwrap(),
         cancelled: Box::pin(async {}),
         terminated: false,
-        _lease: activity.admit(),
+        lease: Arc::new(Mutex::new(activity.admit())),
+        _closed: None,
     };
     assert_eq!(
         io.read_u8().await.unwrap_err().kind(),

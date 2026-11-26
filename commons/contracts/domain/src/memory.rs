@@ -75,6 +75,18 @@ pub struct MemorySearchResult {
     pub rank: f64,
 }
 
+/// Passive cancellation state: evaluating it never invokes caller code.
+#[derive(Clone, Debug)]
+pub struct MemorySearchCancellation {
+    pub token: crate::CancellationToken,
+    pub deadline: std::time::Instant,
+}
+impl MemorySearchCancellation {
+    pub fn is_cancelled(&self) -> bool {
+        self.token.is_cancelled() || std::time::Instant::now() >= self.deadline
+    }
+}
+
 pub trait MemoryStore: Send + Sync + 'static {
     fn search_memory_in_scope(
         &self,
@@ -82,7 +94,7 @@ pub trait MemoryStore: Send + Sync + 'static {
         query: &str,
         limit: i64,
         snippet_byte_limit: i64,
-        interrupted: Box<dyn FnMut() -> bool + Send>,
+        interrupted: MemorySearchCancellation,
     ) -> Result<Vec<MemorySearchResult>, MemoryStoreError>;
     fn insert_memory_document(
         &self,

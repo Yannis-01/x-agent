@@ -12,7 +12,7 @@ use crate::{
 };
 use agent_contracts::config::ConfigSnapshot;
 use agent_contracts::plugin_management::{
-    PackageView, PermissionSet, PluginRouting, ReplacePolicy, RuntimeKind, StateMigration,
+    PermissionSet, PluginRouting, ReplacePolicy, RuntimeKind, StateMigration,
 };
 use agent_service_contracts::ProfileView;
 use agent_worker_host_contracts::{
@@ -90,7 +90,7 @@ impl RunningWorker {
     pub fn launch_verified(
         worker_host: &WorkerHostService,
         router: &mut dyn PluginRouting,
-        package: &dyn PackageView,
+        package: &dyn agent_contracts::plugin_management::PackageView,
         worker_data_dir: &Path,
         host_adapter: impl ReadOnlyWorker,
         report_interruption: impl Fn(InterruptedInvocation) + Send + Sync + 'static,
@@ -123,7 +123,7 @@ impl RunningWorker {
     pub fn launch_verified_with_live_profile(
         worker_host: &WorkerHostService,
         router: &mut dyn PluginRouting,
-        package: &dyn PackageView,
+        package: &dyn agent_contracts::plugin_management::PackageView,
         worker_data_dir: &Path,
         host_adapter: impl ReadOnlyWorker,
         report_interruption: impl Fn(InterruptedInvocation) + Send + Sync + 'static,
@@ -157,7 +157,7 @@ impl RunningWorker {
     pub fn launch_verified_with_live_profile_guarded<Permit>(
         worker_host: &WorkerHostService,
         router: &mut dyn PluginRouting,
-        package: &dyn PackageView,
+        package: &dyn agent_contracts::plugin_management::PackageView,
         worker_data_dir: &Path,
         host_adapter: impl ReadOnlyWorker,
         report_interruption: impl Fn(InterruptedInvocation) + Send + Sync + 'static,
@@ -191,7 +191,7 @@ impl RunningWorker {
     pub(crate) fn launch_with_worker_host<Permit>(
         worker_host: &WorkerHostService,
         router: &mut dyn PluginRouting,
-        package: &dyn PackageView,
+        package: &dyn agent_contracts::plugin_management::PackageView,
         worker_data_dir: &Path,
         host_adapter: impl ReadOnlyWorker,
         report_interruption: impl Fn(InterruptedInvocation) + Send + Sync + 'static,
@@ -227,7 +227,7 @@ impl RunningWorker {
     fn launch_pinned<Permit>(
         worker_host: &WorkerHostService,
         router: &mut dyn PluginRouting,
-        package: &dyn PackageView,
+        package: &dyn agent_contracts::plugin_management::PackageView,
         worker_data_dir: &Path,
         host_adapter: impl ReadOnlyWorker,
         report_interruption: impl Fn(InterruptedInvocation) + Send + Sync + 'static,
@@ -240,6 +240,8 @@ impl RunningWorker {
         profile_updates: Option<ProfileView>,
         acquire_creation_permit: impl FnOnce() -> io::Result<Permit>,
     ) -> Result<Self, WorkerProcessError> {
+        let package = agent_plugin_package::VerifiedPluginPackage::from_view(package)
+            .ok_or(WorkerProcessError::HostConfiguration)?;
         let worker_host = WorkerHostService::clone(worker_host);
         let manifest = &package.plugin().manifest;
         if manifest.runtime_kind != RuntimeKind::Worker {
@@ -286,7 +288,13 @@ impl RunningWorker {
                 return Err(WorkerProcessError::UnsupportedPermissions);
             }
             if let WorkerStateStartup::Restore(startup) = &startup_state {
-                agent_contracts::plugin_management::VerifiedStateSchema::from_package(package)
+                package
+                    .files()
+                    .find(|(path, _)| *path == package.plugin().manifest.state_schema)
+                    .ok_or(agent_contracts::plugin_management::StateSchemaError::Missing)
+                    .and_then(|(_, bytes)| {
+                        agent_contracts::plugin_management::StateSchema::parse(bytes)
+                    })
                     .and_then(|schema| schema.validate(&startup.state))
                     .map_err(|_| WorkerProcessError::HostConfiguration)?;
             }
@@ -409,15 +417,21 @@ impl RunningWorker {
                 let _guard = lifetime_guard;
                 let prepared = process;
                 let Some((pipe, mut process, invocation)) = prepared
-                    .accept(&mut stop_rx, Duration::from_secs(10), Some(&mut termination))
+                    .accept(
+                        &mut stop_rx,
+                        Duration::from_secs(10),
+                        Some(&mut termination),
+                    )
                     .await?
                 else {
                     return Ok(());
                 };
                 let _lifetime = observe.bind(process.resource_source(), process.artifact_bytes());
+                let (stop_outbound, outbound_stopped) = oneshot::channel::<()>();
                 let control = host.serve(pipe, async {
                     tokio::select! {
                         _ = &mut stop_rx => {}
+                        _ = outbound_stopped => {}
                         _ = process.wait() => faults.record_unattributed_disconnect(),
                     }
                 });
@@ -426,15 +440,33 @@ impl RunningWorker {
                         let timeout = Duration::from_secs(10);
                         let (io, disconnected) = listener.connect(timeout).await?.observe_drop();
                         let connect_mode = match mode {
-                            Some(WorkerInvocationMode::TextTool | WorkerInvocationMode::MemoryRanker | WorkerInvocationMode::ArtifactExecutor) => agent_worker_host_contracts::RemoteConnectMode::Monitored { health, model_input: false },
-                            Some(WorkerInvocationMode::ModelProvider) => agent_worker_host_contracts::RemoteConnectMode::Monitored { health, model_input: true },
-                            Some(WorkerInvocationMode::StatefulTextTool) => agent_worker_host_contracts::RemoteConnectMode::Stateful { health },
-                            None if needs_restore => agent_worker_host_contracts::RemoteConnectMode::PendingState,
+                            Some(
+                                WorkerInvocationMode::TextTool
+                                | WorkerInvocationMode::MemoryRanker
+                                | WorkerInvocationMode::ArtifactExecutor,
+                            ) => agent_worker_host_contracts::RemoteConnectMode::Monitored {
+                                health,
+                                model_input: false,
+                            },
+                            Some(WorkerInvocationMode::ModelProvider) => {
+                                agent_worker_host_contracts::RemoteConnectMode::Monitored {
+                                    health,
+                                    model_input: true,
+                                }
+                            }
+                            Some(WorkerInvocationMode::StatefulTextTool) => {
+                                agent_worker_host_contracts::RemoteConnectMode::Stateful { health }
+                            }
+                            None if needs_restore => {
+                                agent_worker_host_contracts::RemoteConnectMode::PendingState
+                            }
                             None => agent_worker_host_contracts::RemoteConnectMode::Migration,
                         };
-                        let peer = worker_host.connect(io, config, timeout, connect_mode).await
-                        .map_err(io::Error::other)?
-                        .with_fault_observation(faults.clone());
+                        let peer = worker_host
+                            .connect(io, config, timeout, connect_mode)
+                            .await
+                            .map_err(io::Error::other)?
+                            .with_fault_observation(faults.clone());
                         let peer = match migration_target {
                             Some((package, schema)) => peer
                                 .with_state_migration(package, schema)
@@ -444,7 +476,8 @@ impl RunningWorker {
                         if let WorkerStateStartup::Restore(snapshot) = &startup_state {
                             // 只有完全匹配恢复回执后才允许入站监督器发布 Ready。
                             peer.restore_state(snapshot, tokio::time::Instant::now() + timeout)
-                                .await.map_err(io::Error::other)?;
+                                .await
+                                .map_err(io::Error::other)?;
                         }
                         outbound.set(peer.clone()).map_err(|_| {
                             io::Error::other("Worker invocation was already initialized")
@@ -463,11 +496,13 @@ impl RunningWorker {
                     }
                     std::future::pending::<io::Result<()>>().await
                 };
-                let result = tokio::select! {
-                    result = control => result.map_err(io::Error::other),
-                    result = invocation => result,
-                    () = control_health => unreachable!("configuration observation does not shut down a Worker"),
-                };
+                let result = drain_worker_channels(
+                    async { control.await.map_err(io::Error::other) },
+                    invocation,
+                    control_health,
+                    stop_outbound,
+                )
+                .await;
                 let cleanup = process.terminate_and_wait().await;
                 termination.record_release(&cleanup);
                 cleanup.and(result)
@@ -589,3 +624,25 @@ impl RunningWorker {
         self.supervisor.await.map_err(io::Error::other)?
     }
 }
+
+async fn drain_worker_channels(
+    control: impl Future<Output = io::Result<()>>,
+    invocation: impl Future<Output = io::Result<()>>,
+    control_health: impl Future<Output = ()>,
+    stop_outbound: oneshot::Sender<()>,
+) -> io::Result<()> {
+    tokio::pin!(control);
+    tokio::select! {
+        result = &mut control => result,
+        result = invocation => {
+            let _ = stop_outbound.send(());
+            let drained = control.await;
+            result.and(drained)
+        },
+        () = control_health => unreachable!("configuration observation does not shut down a Worker"),
+    }
+}
+
+#[cfg(test)]
+#[path = "../tests/unit/worker_process.rs"]
+mod tests;

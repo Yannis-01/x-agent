@@ -39,7 +39,7 @@ impl ManagedProfile {
 
 impl agent_service_contracts::ProfileBackend for ManagedProfile {
     fn source_id(&self) -> agent_service_contracts::ProfileSourceId {
-        agent_service_contracts::ProfileReader::source_id(&self.publication)
+        agent_service_contracts::ProfileView::from(&self.publication).source_id()
     }
     fn is_active(&self) -> bool {
         ManagedProfile::is_active(self)

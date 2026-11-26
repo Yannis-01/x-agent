@@ -4,7 +4,7 @@ mod dependencies;
 mod manifest;
 mod routing;
 mod state_schema;
-pub use state_schema::{StateSchemaError, VerifiedStateSchema};
+pub use state_schema::{StateSchema, StateSchemaError};
 pub mod version_range;
 pub use compatibility::*;
 pub use dependencies::*;

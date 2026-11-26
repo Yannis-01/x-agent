@@ -2,9 +2,8 @@
 
 use crate::retrieval::{check_active, scope_ids};
 use agent_contracts::CallContext;
-use agent_contracts::memory::{MemoryScope, MemoryStore};
+use agent_contracts::memory::{MemoryScope, MemorySearchCancellation, MemoryStore};
 use std::sync::Arc;
-use std::time::Instant;
 
 pub use agent_contracts::memory::{MemoryCandidate, MemoryError, MemorySearchLimits, MemoryWrite};
 
@@ -40,7 +39,10 @@ impl SqliteMemory {
             &query,
             limit,
             snippet_limit,
-            Box::new(move || cancellation.is_cancelled() || Instant::now() >= deadline),
+            MemorySearchCancellation {
+                token: cancellation,
+                deadline,
+            },
         );
         check_active(context)?;
 

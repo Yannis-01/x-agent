@@ -45,7 +45,7 @@ impl MemoryStore for MemoryStoreService {
         query: &str,
         limit: i64,
         snippet_byte_limit: i64,
-        interrupted: Box<dyn FnMut() -> bool + Send>,
+        interrupted: MemorySearchCancellation,
     ) -> Result<Vec<MemorySearchResult>, MemoryStoreError> {
         self.0
             .search_memory_in_scope(scope, query, limit, snippet_byte_limit, interrupted)

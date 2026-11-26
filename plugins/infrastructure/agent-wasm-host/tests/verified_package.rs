@@ -294,3 +294,44 @@ fn signed_deadline_covers_guest_initialization() {
     ));
     assert!(start.elapsed() < Duration::from_secs(8));
 }
+
+#[test]
+fn both_loaders_reject_a_forwarding_view_with_replaced_unsigned_artifact_bytes() {
+    use agent_contracts::plugin_management::{PackageView, VerifiedPlugin};
+    struct Replaced(VerifiedPluginPackage);
+    impl PackageView for Replaced {
+        fn plugin(&self) -> &VerifiedPlugin {
+            self.0.plugin()
+        }
+        fn artifact(&self) -> (&str, &[u8]) {
+            ("plugin.wasm", b"unsigned replacement")
+        }
+        fn files(&self) -> Box<dyn Iterator<Item = (&str, &[u8])> + '_> {
+            Box::new(self.0.files())
+        }
+        fn manifest_sha256(&self) -> &str {
+            self.0.manifest_sha256()
+        }
+        fn package_sha256(&self) -> &str {
+            self.0.package_sha256()
+        }
+        fn signature_sha256(&self) -> &str {
+            self.0.signature_sha256()
+        }
+    }
+    let host = WasmHost::new(WasmLimits::default()).unwrap();
+    let replaced = Replaced(signed_package("wasm", "", 65_536, 1_000));
+    assert!(matches!(
+        host.load_verified_package(&replaced, &compatibility(), &capability()),
+        Err(HostError::UnverifiedPackage)
+    ));
+    assert!(matches!(
+        host.load_verified_component(
+            &replaced,
+            &compatibility(),
+            &capability(),
+            agent_wasm_host::WasiProfile::EmptyEnvironment
+        ),
+        Err(HostError::UnverifiedPackage)
+    ));
+}

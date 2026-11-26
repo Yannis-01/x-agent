@@ -199,7 +199,8 @@ flowchart TB
 | `app/` | 服务启动、公开 API 与组合根；负责选择、装配和消费插件服务 |
 | `plugins/` | 八个业务域的能力实现，包括 Agent Loop、会话、授权、调度、动态插件管理、Worker/WASI 托管及持久化 |
 | `kernel/` | 与 CodeAgent 业务无关的 Cordis 通用运行时 |
-| `clients/` | 消费端、客户端 SDK 和本机凭据适配。TUI 与 Web 连接同一个服务端 |
+| `clients/` | 消费端和客户端 SDK。TUI 与 Web 连接同一个服务端 |
+| `commons/` | 对外契约，以及本机凭据、签名包验证、活动计数和健康窗口等通用基础设施 |
 
 策略规则与强制授权门禁统一归入 `plugins/agent-permissions-and-security/`；插件管理器归入 `plugins/tools-and-extensions/`，Worker、WASI 和执行适配归入 `plugins/infrastructure/`。公共服务接口统一放在 `commons/contracts/`，`app/` 通过这些接口装配和调用插件。
 
@@ -327,7 +328,8 @@ CodeAgent/
 │  ├─ contracts/                           # L0 领域端口、Service、wire、Proto 及 Schema
 │  ├─ agent-local-credentials/             # 本机凭据基础设施
 │  ├─ runtime-activity/                    # 通用活动租约
-│  └─ runtime-health/                      # 通用健康窗口
+│  ├─ runtime-health/                      # 通用健康窗口
+│  └─ plugin-package/                      # 有界签名包验证基础设施
 ├─ kernel/cordis-kernel/                    # 通用 Cordis 框架的唯一实现
 ├─ clients/                                # SDK、TUI、Web 等消费端
 ├─ codeagent-plugin-tutorial/               # Cordis 框架教程和示例
@@ -387,6 +389,7 @@ CodeAgent/
 | `agent-wire` | 公共 HTTP 请求、错误和原始事件 DTO。 | 只依赖 serde/serde_json；宿主投影与 SDK 策略留在各自适配层。 |
 | `agent-runtime-activity` | 共享接纳租约、暂停代次和排空机制。 | 通用机制，不依赖业务实现。 |
 | `agent-runtime-health` | 共享健康窗口、基线和熔断机制。 | 通用机制，不依赖插件或服务端。 |
+| `agent-plugin-package` | 有界 ZIP、摘要及 Ed25519 验证，私有字段保护验证结果。 | 通用机制；信任根选择、安装及路由归管理器。 |
 | `agent-local-credentials` | 封装本机系统凭据库访问、短期设备令牌和受管服务凭据的读写，处理平台差异。 | 已实现，为客户端与服务端共用的本机适配。客户端读取凭据，服务端的启动与管理入口也使用此 crate 存取凭据。 |
 
 ###### `kernel/`｜通用 Cordis 框架
@@ -421,17 +424,17 @@ CodeAgent/
 | `agent-config` | `agent-contracts`、`agent-service-contracts`、`cordis-kernel` |
 | `agent-contracts` | 无 |
 | `agent-edge` | `agent-edge-contracts`、`agent-runtime-activity`、`cordis-kernel` |
-| `agent-edge-contracts` | `cordis-kernel` |
+| `agent-edge-contracts` | `agent-runtime-activity`、`cordis-kernel` |
 | `agent-effects` | `agent-contracts`、`agent-service-contracts`、`cordis-kernel` |
 | `agent-events` | `agent-contracts`、`agent-service-contracts`、`cordis-kernel` |
-| `agent-executor` | `agent-contracts`、`agent-service-contracts`、`agent-worker-host-contracts`、`agent-worker-protocol`、`cordis-kernel` |
+| `agent-executor` | `agent-contracts`、`agent-plugin-package`、`agent-service-contracts`、`agent-worker-host-contracts`、`agent-worker-protocol`、`cordis-kernel` |
 | `agent-identity` | `agent-contracts`、`agent-service-contracts`、`cordis-kernel` |
 | `agent-local-credentials` | 无 |
 | `agent-loop` | `agent-contracts`、`agent-service-contracts`、`cordis-kernel` |
 | `agent-maintenance` | `agent-contracts`、`agent-runtime-activity`、`agent-service-contracts`、`cordis-kernel` |
 | `agent-notifications` | `agent-contracts`、`agent-service-contracts`、`cordis-kernel` |
 | `agent-observability` | `agent-contracts`、`agent-service-contracts`、`cordis-kernel` |
-| `agent-plugin-manager` | `agent-contracts`、`agent-runtime-health`、`cordis-kernel` |
+| `agent-plugin-manager` | `agent-contracts`、`agent-plugin-package`、`agent-runtime-health`、`cordis-kernel` |
 | `agent-plugins-memory` | `agent-contracts`、`agent-service-contracts`、`cordis-kernel` |
 | `agent-plugins-model` | `agent-contracts`、`agent-service-contracts`、`cordis-kernel` |
 | `agent-plugins-policy` | `agent-contracts`、`agent-service-contracts`、`cordis-kernel` |
@@ -439,13 +442,14 @@ CodeAgent/
 | `agent-recovery` | `agent-contracts`、`agent-service-contracts`、`cordis-kernel` |
 | `agent-runtime-activity` | 无 |
 | `agent-runtime-health` | `agent-contracts` |
+| `agent-plugin-package` | `agent-contracts` |
 | `agent-scheduler` | `agent-service-contracts`、`cordis-kernel` |
 | `agent-server` | `agent-app`、`agent-approval`、`agent-background`、`agent-capability-gateway`、`agent-config`、`agent-contracts`、`agent-edge`、`agent-edge-contracts`、`agent-effects`、`agent-events`、`agent-executor`、`agent-identity`、`agent-local-credentials`、`agent-loop`、`agent-maintenance`、`agent-notifications`、`agent-observability`、`agent-plugin-manager`、`agent-plugins-memory`、`agent-plugins-model`、`agent-plugins-policy`、`agent-plugins-tool`、`agent-recovery`、`agent-runtime-activity`、`agent-scheduler`、`agent-service-contracts`、`agent-sessions`、`agent-storage-sqlite`、`agent-turn-storage`、`agent-wasm-host`、`agent-wire`、`agent-worker-host`、`agent-worker-host-contracts`、`agent-worker-protocol`、`cordis-kernel` |
 | `agent-service-contracts` | `agent-contracts`、`agent-runtime-activity`、`cordis-kernel` |
 | `agent-sessions` | `agent-contracts`、`agent-service-contracts`、`cordis-kernel` |
 | `agent-storage-sqlite` | `agent-contracts`、`agent-runtime-activity`、`agent-service-contracts`、`cordis-kernel` |
 | `agent-turn-storage` | `agent-contracts`、`agent-service-contracts`、`cordis-kernel` |
-| `agent-wasm-host` | `agent-contracts`、`agent-runtime-health`、`cordis-kernel` |
+| `agent-wasm-host` | `agent-contracts`、`agent-plugin-package`、`agent-runtime-health`、`cordis-kernel` |
 | `agent-wire` | 无 |
 | `agent-worker-host` | `agent-contracts`、`agent-runtime-health`、`agent-service-contracts`、`agent-worker-host-contracts`、`agent-worker-protocol`、`cordis-kernel` |
 | `agent-worker-host-contracts` | `agent-contracts`、`agent-service-contracts`、`agent-worker-protocol`、`cordis-kernel` |
@@ -1217,3 +1221,6 @@ flowchart TB
 | 状态与持久化实现 | 可信内建存储插件直接由 `cordis-kernel` 托管并发布存储 Service。应用层拥有状态迁移与恢复协调权 | 已定；首版使用 SQLite |
 | 首版部署 | 单用户本机服务，多个消费端连接同一实例 | 已定；用户登录自动启动 |
 | 事件模型 | Cordis Event 仅用于进程内分发；持久事实和实时传输分开建模 | 已定；Session sequence、游标、快照和 90 天保留 |
+
+
+签名包验证基础设施位于 `commons/plugin-package/`：它拥有不可伪造的 `VerifiedPluginPackage`，负责有界 ZIP、摘要和 Ed25519 验证，不负责安装或路由。信任根选择、安装、撤销、路由与已验签状态 Schema 的装配仍归插件管理器。`PackageView` 仅是只读数据视图，不能作为执行授权；Wasm 加载和 Worker 启动必须核对验签结果。

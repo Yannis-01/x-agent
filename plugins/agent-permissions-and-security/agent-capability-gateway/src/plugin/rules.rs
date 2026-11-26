@@ -20,3 +20,22 @@ pub(super) fn tighten(gateway: &mut CapabilityGateway, rules: &PolicyRules) {
         gateway.restrict_capability(&rule.capability, restriction);
     }
 }
+
+/// A rejected/cancelled publication must not leave an irreversible restriction.
+pub(super) fn publish(
+    gateway: &mut CapabilityGateway,
+    rules: Option<&PolicyRules>,
+    publish: impl FnOnce() -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let mut candidate = gateway.clone();
+    if let Some(rules) = rules {
+        tighten(&mut candidate, rules);
+    }
+    publish()?;
+    *gateway = candidate;
+    Ok(())
+}
+
+#[cfg(test)]
+#[path = "../../tests/unit/plugin/rules.rs"]
+mod tests;

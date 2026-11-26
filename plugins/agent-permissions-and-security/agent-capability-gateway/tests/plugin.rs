@@ -14,7 +14,9 @@ async fn state_identity_tracks_the_actual_gateway_and_old_generations_stay_close
         .await
         .unwrap();
     let old = ctx.try_service::<PolicyService>().unwrap();
+    let held = gateway.lock().unwrap();
     assert!(old.owns_gateway(&gateway));
+    drop(held);
     assert!(!old.owns_gateway(&independent));
     fiber.restart().await.unwrap();
     let current = ctx.try_service::<PolicyService>().unwrap();

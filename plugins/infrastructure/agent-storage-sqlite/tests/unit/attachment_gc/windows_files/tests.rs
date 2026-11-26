@@ -8,10 +8,11 @@ use std::{
 use windows_sys::Win32::{
     Foundation::ERROR_PRIVILEGE_NOT_HELD,
     Security::{
-        ACL, ACL_REVISION, AddAccessAllowedAceEx, CONTAINER_INHERIT_ACE, CreateWellKnownSid,
-        InitializeAcl, InitializeSecurityDescriptor, OBJECT_INHERIT_ACE, SE_DACL_PROTECTED,
-        SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, SetSecurityDescriptorControl,
-        SetSecurityDescriptorDacl, SetSecurityDescriptorOwner, TOKEN_USER, WinWorldSid,
+        ACL, ACL_REVISION, AddAccessAllowedAceEx, AddAccessDeniedAceEx, CONTAINER_INHERIT_ACE,
+        CreateWellKnownSid, INHERIT_ONLY_ACE, InitializeAcl, InitializeSecurityDescriptor,
+        OBJECT_INHERIT_ACE, SE_DACL_PROTECTED, SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR,
+        SetSecurityDescriptorControl, SetSecurityDescriptorDacl, SetSecurityDescriptorOwner,
+        TOKEN_USER, WinWorldSid,
     },
     Storage::FileSystem::{CreateDirectoryW, FILE_ALL_ACCESS, FILE_WRITE_DATA},
     System::{
@@ -22,6 +23,14 @@ use windows_sys::Win32::{
 };
 
 fn create_directory(path: &Path, permit_everyone: bool) {
+    create_directory_with_child_restrictions(path, permit_everyone, false);
+}
+
+fn create_directory_with_child_restrictions(
+    path: &Path,
+    permit_everyone: bool,
+    deny_child_writes: bool,
+) {
     let token = acl::current_user().unwrap();
     let user = unsafe { (*token.as_ptr().cast::<TOKEN_USER>()).User.Sid };
     let mut buffer = [0_usize; 128];
@@ -33,6 +42,20 @@ fn create_directory(path: &Path, permit_everyone: bool) {
         unsafe { InitializeAcl(dacl, size_of_val(&buffer) as u32, ACL_REVISION) },
         0
     );
+    if deny_child_writes {
+        assert_ne!(
+            unsafe {
+                AddAccessDeniedAceEx(
+                    dacl,
+                    ACL_REVISION,
+                    OBJECT_INHERIT_ACE | INHERIT_ONLY_ACE,
+                    FILE_WRITE_DATA,
+                    user,
+                )
+            },
+            0
+        );
+    }
     let mut everyone_buffer = [0_usize; 16];
     if permit_everyone {
         let everyone = everyone_buffer.as_mut_ptr().cast();
@@ -544,4 +567,21 @@ fn attachment_junction_is_rejected_before_opening_external_files() {
     assert!(WindowsAttachmentFiles::open(&data).is_err());
     assert_eq!(fs::read(marker).unwrap(), b"outside");
     fs::remove_dir(attachments).unwrap();
+}
+
+#[test]
+fn publishing_a_new_file_preserves_inherited_child_write_denials() {
+    let temporary = tempfile::tempdir().unwrap();
+    let directory = temporary.path().join("restricted");
+    create_directory_with_child_restrictions(&directory, false, true);
+    let path = directory.join("artifact");
+    match acl::create_private_file(&path, 0) {
+        Ok(file) => {
+            acl::require_private_owner(&file).unwrap();
+            drop(file);
+            let error = OpenOptions::new().write(true).open(&path).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        }
+        Err(error) => assert_eq!(error.kind(), io::ErrorKind::PermissionDenied),
+    }
 }

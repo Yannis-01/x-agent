@@ -157,6 +157,7 @@ dependencies = [
 name = "agent-edge-contracts"
 version = "0.1.0"
 dependencies = [
+ "agent-runtime-activity",
  "axum",
  "cordis-kernel",
  "futures-util",
@@ -198,6 +199,7 @@ dependencies = [
  "agent-config",
  "agent-contracts",
  "agent-plugin-manager",
+ "agent-plugin-package",
  "agent-service-contracts",
  "agent-worker-host",
  "agent-worker-host-contracts",
@@ -303,6 +305,7 @@ name = "agent-plugin-manager"
 version = "0.1.0"
 dependencies = [
  "agent-contracts",
+ "agent-plugin-package",
  "agent-runtime-health",
  "cordis-kernel",
  "ed25519-dalek",
@@ -317,6 +320,20 @@ dependencies = [
  "thiserror",
  "tokio",
  "windows-sys 0.61.2",
+ "zip",
+]
+
+[[package]]
+name = "agent-plugin-package"
+version = "0.1.0"
+dependencies = [
+ "agent-contracts",
+ "ed25519-dalek",
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror",
  "zip",
 ]
 
@@ -557,6 +574,7 @@ version = "0.1.0"
 dependencies = [
  "agent-contracts",
  "agent-plugin-manager",
+ "agent-plugin-package",
  "agent-runtime-health",
  "cordis-kernel",
  "ed25519-dalek",

@@ -65,8 +65,7 @@ pub(super) fn create_private_file(path: &Path, flags: u32) -> io::Result<File> {
         bInheritHandle: 0,
     };
     let path: Vec<_> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-    // Match std OpenOptions read/write sharing, while assigning a protected DACL
-    // and explicit current-user owner before any bytes become visible.
+    // Preserve inherited access rules and set the current-user owner before publication.
     let handle = unsafe {
         CreateFileW(
             path.as_ptr(),
@@ -97,13 +96,13 @@ fn private_descriptor(inherit: bool) -> io::Result<Descriptor> {
         .find(|index| unsafe { *raw_sid.add(*index) } == 0)
         .ok_or_else(private_required)?;
     let sid = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(raw_sid, end) });
-    let inheritance = if inherit { "OICI" } else { "" };
-    let descriptor: Vec<_> = format!(
-        "O:{sid}D:P(A;{inheritance};FA;;;{sid})(A;{inheritance};FA;;;SY)(A;{inheritance};FA;;;BA)"
-    )
-    .encode_utf16()
-    .chain(Some(0))
-    .collect();
+    let sddl = if inherit {
+        format!("O:{sid}D:P(A;OICI;FA;;;{sid})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)")
+    } else {
+        // An owner-only descriptor leaves the DACL to normal parent inheritance.
+        format!("O:{sid}")
+    };
+    let descriptor: Vec<_> = sddl.encode_utf16().chain(Some(0)).collect();
     let mut security = Descriptor(ptr::null_mut());
     if unsafe {
         ConvertStringSecurityDescriptorToSecurityDescriptorW(
