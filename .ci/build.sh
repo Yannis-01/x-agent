@@ -115,7 +115,7 @@ bot-gate run "${GATE_PROFILE}" --out-dir "${GATE_OUT_DIR}" --locked --strict-art
 gate_rc=$?
 gate_dur=$(( $(date +%s) - gate_start ))
 
-GATE_OUT_DIR="${GATE_OUT_DIR}" GATE_RC="${gate_rc}" GATE_DUR="${gate_dur}" BOT_GATE_VER="${BOT_GATE_VERSION}" BOT_METRIC_VER="${BOT_METRIC_VERSION}" python3 - <<'PY'
+GATE_OUT_DIR="${GATE_OUT_DIR}" GATE_RC="${gate_rc}" GATE_DUR="${gate_dur}" BOT_GATE_VER="${BOT_GATE_VERSION}" BOT_METRIC_VER="${BOT_METRIC_VERSION}" PUBLIC_LOG_BASE_URL="${PUBLIC_LOG_BASE_URL:-https://47.118.31.71}" python3 - <<'PY'
 import json
 import os
 import re
@@ -131,6 +131,14 @@ try:
     stage_path = os.environ.get("JENKINS_STAGE_REPORT", "")
     summary_path = os.environ.get("CI_SUMMARY_FILE", "")
     cwd_prefix = os.getcwd().rstrip("/\\").replace("\\", "/") + "/"
+    log_base = os.environ.get("PUBLIC_LOG_BASE_URL", "").strip().rstrip("/")
+    repo_path = os.environ.get("CI_REPO_PATH", "").strip("/")
+    build_num = os.environ.get("BUILD_NUMBER", "").strip()
+    files_base = (
+        f"{log_base}/gitcode/builds/{repo_path}/{build_num}/files"
+        if log_base and repo_path and build_num.isdigit()
+        else ""
+    )
 
     def rel_path(p):
         if not p:
@@ -236,8 +244,8 @@ try:
 
     if isinstance(report, dict) and isinstance(report.get("steps"), list):
         gate_lines.extend([
-            "| 检查工具 / 子项 | 检查内容 | 状态 | 本次改动命中 | 全仓存量 | 耗时 |",
-            "| :--- | :--- | :---: | :---: | :---: | ---: |",
+            "| 检查工具 / 子项 | 检查内容 | 状态 | 本次改动命中 | 全仓存量 | 耗时 | 日志 |",
+            "| :--- | :--- | :---: | :---: | :---: | ---: | :---: |",
         ])
         for step in report["steps"]:
             if not isinstance(step, dict) or step.get("phase") != "run":
@@ -303,15 +311,35 @@ try:
             else:
                 st_text = "⚠️ 有提示"
 
+            log_file_name = os.path.basename(step.get("rawLog") or f"{sname}.log")
+            has_step_log = os.path.isfile(os.path.join(out_dir, "logs", log_file_name))
+            log_cell = (
+                f"[预览]({files_base}/botgate/logs/{log_file_name}) / [下载]({files_base}/botgate/logs/{log_file_name}?download=1)"
+                if has_step_log and files_base
+                else "-"
+            )
             pr_cell = f"**{len(step_pr)}**" if step_pr else "0"
             gate_lines.append(
-                f"| **{sname}** | {desc_map.get(sname, sname)} | {st_text} | {pr_cell} | {len(step_repo)} | {fmt_dur(dur_s)} |"
+                f"| **{sname}** | {desc_map.get(sname, sname)} | {st_text} | {pr_cell} | {len(step_repo)} | {fmt_dur(dur_s)} | {log_cell} |"
             )
 
             for it in step_pr:
                 bg_pr_items.append((sname, it))
             if step_repo:
                 bg_repo_steps.append((sname, len(step_pr), step_repo))
+
+        if files_base:
+            bg_links = []
+            for fname, label in [
+                ("report.md", "report.md（预览）"),
+                ("report.json", "report.json"),
+                ("report.sarif.json", "SARIF"),
+                ("junit.xml", "JUnit XML"),
+            ]:
+                if os.path.isfile(os.path.join(out_dir, fname)):
+                    bg_links.append(f"[{label}]({files_base}/botgate/{fname})")
+            if bg_links:
+                gate_lines.extend(["", f"📄 **BotGate 报告附件**：{' ｜ '.join(bg_links)}"])
 
         if bg_pr_items:
             gate_lines.extend([
@@ -426,6 +454,12 @@ try:
                 val_str = fmt_val(item.get("value"), unit, mid)
                 t_str, st_str = fmt_target(mid, unit)
                 metric_lines.append(f"| **{label}** | `{val_str}` | {t_str} | {st_str} |")
+
+            if files_base:
+                metric_lines.extend([
+                    "",
+                    f"📄 **BotMetric 度量报告**：[在线预览 metric.json]({files_base}/botgate/metric.json) ｜ [下载 metric.json]({files_base}/botgate/metric.json?download=1)",
+                ])
 
             def describe_finding(fitem):
                 code = str(fitem.get("code") or "METRIC")
@@ -564,11 +598,16 @@ except Exception as exc:
 PY
 if [[ -n ${CI_ARTIFACT_DIR:-} ]]; then
     mkdir -p "${CI_ARTIFACT_DIR}/botgate"
-    for f in report.json report.md metric.json; do
+    for f in report.json report.md metric.json report.sarif.json junit.xml; do
         if [[ -f "${GATE_OUT_DIR}/${f}" ]]; then
             cp -a "${GATE_OUT_DIR}/${f}" "${CI_ARTIFACT_DIR}/botgate/"
         fi
     done
+    if [[ -d "${GATE_OUT_DIR}/logs" ]]; then
+        mkdir -p "${CI_ARTIFACT_DIR}/botgate/logs"
+        cp -a "${GATE_OUT_DIR}/logs/." "${CI_ARTIFACT_DIR}/botgate/logs/"
+    fi
+    chmod -R u+rwX,go+rX "${CI_ARTIFACT_DIR}/botgate" || true
 fi
 
 exit 0
