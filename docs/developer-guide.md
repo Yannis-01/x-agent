@@ -147,7 +147,7 @@ Worker 和 WASI 使用应用约定的协议，不能直接调用进程内全部 
 
 ### 4.1 准备开发环境
 
-以下 PowerShell 命令均在当前检出的仓库根目录执行；使用独立 worktree 时，在该 worktree 自己的根目录执行，保持在当前检出。准备支持 Rust 2024 Edition 的 Rust/Cargo 工具链与 Python 3.11+，Web 测试还需要 Node.js。环境准备见[教程环境说明](../codeagent-plugin-tutorial/docs/01-setup.md)。编译需要与 Rust target 匹配的本机构建工具；涉及协议编译时需要 `protoc`，浏览器和容器专项分别需要对应浏览器和 Docker 环境。
+以下 PowerShell 命令均在当前检出的仓库根目录执行；使用独立 worktree 时，在该 worktree 自己的根目录执行，保持在当前检出。准备支持 Rust 2024 Edition 的 Rust/Cargo 工具链与 Python 3.11+，Web 测试使用 Node.js 22 或更高版本（CI 使用 22）。环境准备见[教程环境说明](../codeagent-plugin-tutorial/docs/01-setup.md)。编译需要与 Rust target 匹配的本机构建工具；涉及协议编译时需要 `protoc`，浏览器和容器专项分别需要对应浏览器和 Docker 环境。
 
 ```powershell
 cargo --version
@@ -257,10 +257,14 @@ cargo run --locked -p codeagent-plugin-tutorial --example dependency-chain
 修改 Web 或公共契约时，按影响范围运行：
 
 ```powershell
-node --test clients/web/tests/*.test.mjs
+$codeAgentWebTests = @(Get-ChildItem -LiteralPath ./clients/web/tests -Filter '*.test.mjs' -File |
+    Sort-Object Name | ForEach-Object { $_.FullName })
+node --test @codeAgentWebTests
 python -B -m unittest discover -s schemas/tests
 python -B -m unittest discover -s proto/tests
 ```
+
+PowerShell 先枚举测试文件，再把实际路径逐项传给 Node.js，避免依赖测试运行器对通配符参数的支持。
 
 真实浏览器用例需要本次构建的服务端和浏览器，通过 `CODEAGENT_TEST_SERVER`、`CODEAGENT_TEST_CHROME` 配置。记录浏览器用例是否实际执行。普通 Node 测试通过、但浏览器场景被跳过时，只能报告前者通过。
 
