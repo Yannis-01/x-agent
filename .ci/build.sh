@@ -18,10 +18,15 @@ if ! command -v saveLogs >/dev/null 2>&1; then
     saveDist() { :; }
     saveReport() { cat >/dev/null || true; }
     runWithLog() {
+        local label="${1:-}"
         if [[ "${1:-}" == "--name" ]]; then
+            label="${2:-}"
             shift 2
         fi
-        shift
+        local log_file="${1:-}"
+        shift || true
+        [[ -z "${label}" ]] && label="${log_file}"
+        echo "▶ [${label}] $ $*"
         "$@"
     }
 fi
@@ -488,7 +493,7 @@ try:
     summary_text = "\n\n".join(s for s in sections if s).strip()
     if summary_text:
         full_summary = f"{header}\n\n{summary_text}"
-        print(full_summary)
+        print(f"[saveReport] 已生成 PR 质量门禁报告 (本次改动命中 {pr_hits_total} 项, 仓库存量 {repo_hits_total} 项, 耗时 {fmt_dur(gate_dur)})")
         subprocess.run(["saveReport"], input=full_summary, text=True, check=False)
 except Exception as exc:
     print(f"Warning: non-blocking BotGate summary generation failed: {exc}")
