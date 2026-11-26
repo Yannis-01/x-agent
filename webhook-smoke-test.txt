@@ -10,3 +10,4 @@ Verify that a simulated failure retains the inline review and adds the build log
 Verify that the failed build log can be downloaded as a GitCode review attachment.
 Repeat the attachment test with the revised handling of GitCode upload responses.
 Verify that Jenkins replaces only its own prior review and preserves developer comments.
+Verify Jenkins preempts superseded MR builds, reuses a single review lock, and posts the check report at the latest comment position.
