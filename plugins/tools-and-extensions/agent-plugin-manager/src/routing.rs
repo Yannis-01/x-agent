@@ -53,6 +53,7 @@ impl PluginRouter {
         &mut self,
         package: &dyn agent_contracts::plugin_management::PackageView,
     ) -> Result<(), RouteError> {
+        let package = verified_package(package)?;
         self.register_plugin(
             package.plugin().clone(),
             Some(package.package_sha256().to_owned()),
@@ -64,6 +65,7 @@ impl PluginRouter {
         &mut self,
         package: &dyn agent_contracts::plugin_management::PackageView,
     ) -> Result<(), RouteError> {
+        let package = verified_package(package)?;
         let manifest = &package.plugin().manifest;
         match self.record(&manifest.plugin_id, &manifest.plugin_version) {
             Ok(record) if record.package_sha256.as_deref() == Some(package.package_sha256()) => {
@@ -300,4 +302,14 @@ impl agent_contracts::plugin_management::PluginRouting for PluginRouter {
     ) -> Result<Vec<PluginIdentity>, RouteError> {
         PluginRouter::rollback_running_attempts(self, a)
     }
+}
+
+// Any 的类型身份不能由 PackageView 实现者覆盖，所有字段均读取验证器拥有的对象。
+fn verified_package(
+    package: &dyn agent_contracts::plugin_management::PackageView,
+) -> Result<&VerifiedPluginPackage, RouteError> {
+    let package: &dyn std::any::Any = package;
+    package
+        .downcast_ref::<VerifiedPluginPackage>()
+        .ok_or(RouteError::UnverifiedPackage)
 }

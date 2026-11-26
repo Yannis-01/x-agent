@@ -1,7 +1,7 @@
 pub use agent_service_contracts::PolicyRules;
 // 将已校验的规则集发布为可选建议服务，保留 Gateway 的最终授权权威。
 
-use crate::{PolicyDecision, PolicyError, PolicyRule, PolicyRuleExt, RiskLevel};
+use crate::{PolicyDecision, PolicyError, PolicyRule, RiskLevel};
 use cordis_kernel::{
     ApplyContext, GenerationCancellation, InjectSpec, Plugin, ResourceError, Service,
 };
@@ -38,7 +38,7 @@ impl PreparedRules {
     pub fn recommend(&self, capability: &str, risk: RiskLevel) -> Option<PolicyDecision> {
         self.rules
             .get(capability)
-            .map(|rule| rule.recommendation(risk))
+            .map(|rule| crate::recommendation(rule, risk))
     }
 
     /// 挂载方取得已通过校验的规则，转换为 Gateway 自己的附加约束。

@@ -122,7 +122,7 @@ impl ReadOnlyRemote {
         profile: Option<ProfileView>,
         baseline: Option<Duration>,
     ) {
-        crate::health_profile::follow(profile, |snapshot| {
+        let follow = crate::health_profile::follow(profile, |snapshot| {
             if let Some(health) = &self.state.health
                 && let Ok(mut runtime) = health.state.lock()
             {
@@ -135,8 +135,8 @@ impl ReadOnlyRemote {
                     health.changed.notify_one();
                 }
             }
-        })
-        .await;
+        });
+        tokio::select! { _ = self.cancelled() => {}, _ = follow => {} }
     }
 
     pub fn health_report(&self) -> Option<RuntimeHealthReport> {
@@ -153,6 +153,14 @@ impl ReadOnlyRemote {
 
     /// 用同一认证 IPC 执行独立 Health RPC。结果只用于当前请求，不改变熔断器。
     pub async fn manual_health_probe(
+        &self,
+        budget: Duration,
+    ) -> Result<WorkerProbeState, RemoteError> {
+        self.in_generation(self.manual_health_probe_owned(budget))
+            .await
+    }
+
+    async fn manual_health_probe_owned(
         &self,
         budget: Duration,
     ) -> Result<WorkerProbeState, RemoteError> {
@@ -189,6 +197,10 @@ impl ReadOnlyRemote {
 
     /// 由连接监督器驱动，探测使用独立 Health RPC，业务请求始终不能充当半开探测。
     pub async fn supervise_health(&self) {
+        tokio::select! { _ = self.cancelled() => {}, _ = self.supervise_health_owned() => {} }
+    }
+
+    async fn supervise_health_owned(&self) {
         let Some(health) = &self.state.health else {
             return pending().await;
         };

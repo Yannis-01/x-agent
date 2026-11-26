@@ -68,13 +68,13 @@ impl WorkerHostGeneration {
         *self.active.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    pub(crate) fn enter(&self) -> Option<ActiveSession<'_>> {
+    pub(crate) fn enter(self: &Arc<Self>) -> Option<ActiveSession> {
         let mut active = self.active.lock().unwrap_or_else(PoisonError::into_inner);
         if self.cancellation.is_cancelled() {
             return None;
         }
         *active += 1;
-        Some(ActiveSession(self))
+        Some(ActiveSession(self.clone()))
     }
 
     pub(crate) async fn cancelled(&self) {
@@ -89,9 +89,9 @@ impl WorkerHostGeneration {
     }
 }
 
-pub(crate) struct ActiveSession<'a>(&'a WorkerHostGeneration);
+pub(crate) struct ActiveSession(Arc<WorkerHostGeneration>);
 
-impl Drop for ActiveSession<'_> {
+impl Drop for ActiveSession {
     fn drop(&mut self) {
         let mut active = self.0.active.lock().unwrap_or_else(PoisonError::into_inner);
         *active -= 1;

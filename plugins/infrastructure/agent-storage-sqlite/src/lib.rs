@@ -248,8 +248,10 @@ pub use status_observation::{QueueObservation, StorageObservation};
 pub use turn_restore::RestoredTurnQueue;
 pub use turn_state::{StoredTurn, StoredTurnExecution, TurnControl, TurnVersion, TurnWrite};
 
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 mod artifact_port;
 #[cfg(test)]
 #[path = "../tests/unit/tests.rs"]
 mod tests;
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub use artifact_port::{open_artifact_files, open_existing_artifact_files};

@@ -137,9 +137,8 @@ async fn join_worker(task: Option<Task>) -> io::Result<()> {
 pub(super) struct ManagedWasiHealthService(SupervisedRun);
 
 impl ManagedWasiHealthService {
-    pub(super) async fn stop_and_join(&self) {
-        // 探测任务的故障不阻止 Turn 和主库的正常关闭。
-        let _ = self.0.stop_and_join().await;
+    pub(super) async fn stop_and_join(&self) -> io::Result<()> {
+        self.0.stop_and_join().await
     }
 }
 
@@ -177,11 +176,8 @@ impl Plugin for WasiHealthPlugin {
         let stop = work.stop.clone();
         let service = Arc::new(ManagedWasiHealthService(work));
         let retired = service.clone();
-        ctx.effect(move || async move {
-            retired.stop_and_join().await;
-            Ok::<_, Infallible>(())
-        })
-        .map_err(io::Error::other)?;
+        ctx.effect(move || async move { retired.stop_and_join().await })
+            .map_err(io::Error::other)?;
         ctx.provide(Arc::new(WasiHealthService::new(ManagedSupervisionBackend(
             service,
         ))))

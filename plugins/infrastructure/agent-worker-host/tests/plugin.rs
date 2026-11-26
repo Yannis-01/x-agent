@@ -24,20 +24,7 @@ async fn worker_host_publishes_a_live_candidate_factory() {
         .await
         .unwrap();
     let service = ctx.try_service::<WorkerHostService>().unwrap();
-    let config = WorkerRpcConfig {
-        launch_nonce: vec![1],
-        plugin_id: "example".into(),
-        plugin_version: "1.0.0".into(),
-        host_api_range: ">=1.0.0 <2.0.0".into(),
-        protocol_version: "codeagent.v1.worker".into(),
-        capability_digest: "fixture".into(),
-        capabilities: vec!["example.read".into()],
-        limits: ResourceLimits {
-            max_concurrency: 1,
-            max_fuel: 10,
-            max_deadline_ms: 5000,
-        },
-    };
+    let config = config();
     let snapshot = ConfigManager::new().current();
 
     let candidate = service
@@ -77,4 +64,79 @@ async fn worker_host_publishes_a_live_candidate_factory() {
         .err()
         .expect("retired host rejects candidates");
     assert_eq!(error.code(), tonic::Code::Unavailable);
+}
+
+fn config() -> WorkerRpcConfig {
+    WorkerRpcConfig {
+        launch_nonce: vec![1],
+        plugin_id: "example".into(),
+        plugin_version: "1.0.0".into(),
+        host_api_range: ">=1.0.0 <2.0.0".into(),
+        protocol_version: "codeagent.v1.worker".into(),
+        capability_digest: "fixture".into(),
+        capabilities: vec!["example.read".into()],
+        limits: ResourceLimits {
+            max_concurrency: 1,
+            max_fuel: 10,
+            max_deadline_ms: 5000,
+        },
+    }
+}
+
+#[tokio::test]
+async fn retirement_cancels_outbound_handshake_and_closes_cached_connections() {
+    use agent_worker_host::rpc::LocalWorkerHost;
+    use agent_worker_host_contracts::{RemoteConnectMode, RemoteError};
+    use std::{future::pending, time::Duration};
+    let runtime = Runtime::new(tokio::runtime::Handle::current());
+    let ctx = runtime.context();
+    let handle = ctx
+        .spawn(PreparedPlugin::prepare(WorkerHostPlugin, ()).unwrap())
+        .await
+        .unwrap();
+    let service = ctx.try_service::<WorkerHostService>().unwrap();
+    let (client, server) = tokio::io::duplex(32 * 1024);
+    let host = LocalWorkerHost::new(config(), Echo, |_| {}).unwrap();
+    let serving = tokio::spawn(host.serve(LocalWorkerIo::in_process(server), pending()));
+    let remote = service
+        .connect(
+            LocalWorkerIo::in_process(client),
+            config(),
+            Duration::from_secs(10),
+            RemoteConnectMode::ReadOnly,
+        )
+        .await
+        .unwrap();
+    assert!(service.active_connections() >= 1);
+    let (silent_client, _silent_server) = tokio::io::duplex(512);
+    let connecting_service = service.clone();
+    let connecting = tokio::spawn(async move {
+        connecting_service
+            .connect(
+                LocalWorkerIo::in_process(silent_client),
+                config(),
+                Duration::from_secs(10),
+                RemoteConnectMode::ReadOnly,
+            )
+            .await
+    });
+    tokio::task::yield_now().await;
+    tokio::time::timeout(Duration::from_secs(2), handle.dispose())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        connecting.await.unwrap(),
+        Err(RemoteError::Unavailable)
+    ));
+    assert_eq!(service.active_connections(), 0);
+    assert_eq!(
+        remote.manual_health_probe(Duration::from_secs(1)).await,
+        Err(RemoteError::Unavailable)
+    );
+    tokio::time::timeout(Duration::from_secs(2), serving)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
 }

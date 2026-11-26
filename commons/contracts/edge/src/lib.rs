@@ -12,6 +12,7 @@ pub trait EdgeBackend: Send + Sync + 'static {
         stop: BoxFuture<'static, ()>,
     ) -> BoxFuture<'_, io::Result<()>>;
 }
+#[derive(Clone)]
 pub struct EdgeService(Arc<dyn EdgeBackend>);
 impl EdgeService {
     pub fn new(backend: impl EdgeBackend) -> Self {

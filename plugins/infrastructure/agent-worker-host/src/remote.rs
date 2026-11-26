@@ -45,6 +45,7 @@ const CANCEL_LIMIT: Duration = Duration::from_millis(200);
 #[derive(Clone)]
 pub struct ReadOnlyRemote {
     client: WorkerClient<Channel>,
+    generation: Option<Arc<crate::plugin::WorkerHostGeneration>>,
     capability: Option<String>,
     stateful_only: bool,
     plugin_id: String,
@@ -229,6 +230,7 @@ impl ReadOnlyRemote {
             }
             Ok(Self {
                 client,
+                generation: None,
                 capability,
                 stateful_only: false,
                 plugin_id: config.plugin_id.clone(),
@@ -242,6 +244,7 @@ impl ReadOnlyRemote {
                     capacity: config.limits.max_concurrency,
                     unavailable: watch::Sender::new(()),
                     health: health_monitor,
+                    migration: std::sync::OnceLock::new(),
                 }),
                 max_duration: Duration::from_millis(config.limits.max_deadline_ms),
                 max_input_bytes,
@@ -250,6 +253,37 @@ impl ReadOnlyRemote {
         timeout(deadline, ready)
             .await
             .map_err(|_| RemoteError::Timeout)?
+    }
+
+    pub(crate) fn with_generation(
+        mut self,
+        generation: Option<Arc<crate::plugin::WorkerHostGeneration>>,
+    ) -> Self {
+        self.generation = generation;
+        self
+    }
+
+    async fn cancelled(&self) {
+        match &self.generation {
+            Some(generation) => generation.cancelled().await,
+            None => std::future::pending().await,
+        }
+    }
+
+    async fn in_generation<T>(
+        &self,
+        operation: impl Future<Output = Result<T, RemoteError>>,
+    ) -> Result<T, RemoteError> {
+        let _lease = self
+            .generation
+            .as_ref()
+            .map(|g| g.enter().ok_or(RemoteError::Unavailable))
+            .transpose()?;
+        tokio::select! {
+            biased;
+            _ = self.cancelled() => Err(RemoteError::Unavailable),
+            result = operation => result,
+        }
     }
 
     /// 原生宿主和出站 RPC 使用同一实例的故障观测。
@@ -355,6 +389,11 @@ impl ReadOnlyRemote {
         if request.input.len() > self.max_input_bytes {
             return Err(RemoteError::ResourceExhausted);
         }
+        let generation_lease = self
+            .generation
+            .as_ref()
+            .map(|g| g.enter().ok_or(RemoteError::Unavailable))
+            .transpose()?;
         let permit =
             self.state
                 .permits
@@ -386,6 +425,7 @@ impl ReadOnlyRemote {
             client: client.clone(),
             request: cancel_request,
             _permit: permit,
+            _generation: generation_lease,
             state: self.state.clone(),
             faults: self.faults.clone(),
         };
@@ -395,6 +435,7 @@ impl ReadOnlyRemote {
         request.set_timeout(deadline - now);
         let (outcome, needs_cancel, failed) = tokio::select! {
             biased;
+            () = self.cancelled() => (Err(RemoteError::Unavailable), true, None),
             () = cancelled => (Err(RemoteError::Cancelled), true, None),
             () = sleep_until(deadline) => {
                 if cancellation.0.is_some() {
@@ -497,6 +538,7 @@ struct RemoteState {
     capacity: usize,
     unavailable: watch::Sender<()>,
     health: Option<health::RemoteHealth>,
+    migration: std::sync::OnceLock<Arc<migration::MigrationBinding>>,
 }
 
 impl RemoteState {
@@ -512,6 +554,7 @@ struct ActiveCall {
     state: Arc<RemoteState>,
     faults: WorkerFaultObservation,
     _permit: OwnedSemaphorePermit,
+    _generation: Option<crate::plugin::ActiveSession>,
 }
 
 struct CancelOnDrop(Option<ActiveCall>);
@@ -537,6 +580,7 @@ fn cancel(active: ActiveCall) -> Option<JoinHandle<()>> {
             state,
             faults,
             _permit,
+            _generation,
         } = active;
         let request_id = request.request_id.clone();
         let mut request = Request::new(request);

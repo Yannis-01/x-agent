@@ -117,6 +117,21 @@ impl ManagedControl {
 
     pub(crate) async fn apply(
         &self,
+        activity: DetachedWritePermit,
+        action: Action,
+        command: Command,
+        digest: String,
+    ) -> Result<State, Failure> {
+        // The accepted operation owns its permit and exclusive lock even when
+        // its HTTP waiter disappears while a blocking transaction is running.
+        let control = self.clone();
+        tokio::spawn(async move { control.apply_owned(activity, action, command, digest).await })
+            .await
+            .map_err(|_| Failure::Unavailable)?
+    }
+
+    async fn apply_owned(
+        &self,
         _activity: DetachedWritePermit,
         action: Action,
         command: Command,

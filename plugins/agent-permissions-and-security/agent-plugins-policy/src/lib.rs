@@ -10,23 +10,24 @@ pub use plugin::{
 pub use agent_contracts::policy_advice::*;
 pub trait PolicyRuleExt {
     fn decide(&self, risk: RiskLevel) -> Result<PolicyDecision, PolicyError>;
-    fn recommendation(&self, risk: RiskLevel) -> PolicyDecision;
 }
 impl PolicyRuleExt for PolicyRule {
     /// 规则结果仅表示建议，调用方必须继续经过 Capability Gateway。
     fn decide(&self, risk: RiskLevel) -> Result<PolicyDecision, PolicyError> {
         self.validate()?;
-        Ok(self.recommendation(risk))
+        Ok(recommendation(self, risk))
     }
+}
 
-    fn recommendation(&self, risk: RiskLevel) -> PolicyDecision {
-        if self.denied {
-            PolicyDecision::Deny
-        } else if risk <= self.maximum_risk_without_approval {
-            PolicyDecision::Allow
-        } else {
-            PolicyDecision::RequireApproval
-        }
+// Only PreparedRules, whose constructor validated the whole set, bypasses the
+// single-rule validation step. This calculation is not a public entry point.
+fn recommendation(rule: &PolicyRule, risk: RiskLevel) -> PolicyDecision {
+    if rule.denied {
+        PolicyDecision::Deny
+    } else if risk <= rule.maximum_risk_without_approval {
+        PolicyDecision::Allow
+    } else {
+        PolicyDecision::RequireApproval
     }
 }
 #[cfg(test)]

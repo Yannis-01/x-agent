@@ -1,7 +1,7 @@
 //! SQLite 恢复端口适配，错误分类及恢复事务保持在存储实现中。
 use crate::{SqliteStore, StorageError};
 use agent_contracts::recovery::*;
-use cordis_kernel::GenerationCancellation;
+use std::sync::Arc;
 
 impl From<StorageError> for RecoveryError {
     fn from(error: StorageError) -> Self {
@@ -52,36 +52,33 @@ impl RecoveryStore for SqliteStore {
 }
 pub(super) struct ManagedRecoveryStore {
     pub store: SqliteStore,
-    pub generation: GenerationCancellation,
+    pub gate: Arc<super::StoreGeneration>,
 }
 impl ManagedRecoveryStore {
-    fn active(&self) -> Result<(), RecoveryStoreError> {
-        if self.generation.is_cancelled() {
-            return Err(RecoveryStoreError::Recovery(
-                "storage generation unavailable".into(),
-            ));
-        }
-        Ok(())
+    fn active(&self) -> Result<agent_runtime_activity::DetachedWritePermit, RecoveryStoreError> {
+        self.gate
+            .enter()
+            .ok_or_else(|| RecoveryStoreError::Recovery("storage generation unavailable".into()))
     }
 }
 impl RecoveryStore for ManagedRecoveryStore {
     fn scan_recovery(&self, schema: &str) -> Result<RecoveryReport, RecoveryStoreError> {
-        self.active()?;
+        let _activity = self.active()?;
         RecoveryStore::scan_recovery(&self.store, schema)
     }
     fn scan_recovery_evidence(&self, schema: &str) -> Result<RecoveryEvidence, RecoveryStoreError> {
-        self.active()?;
+        let _activity = self.active()?;
         RecoveryStore::scan_recovery_evidence(&self.store, schema)
     }
     fn validate_turn_queue(&self) -> Result<(), RecoveryStoreError> {
-        self.active()?;
+        let _activity = self.active()?;
         RecoveryStore::validate_turn_queue(&self.store)
     }
     fn synchronize_session_recovery(
         &self,
         schema: &str,
     ) -> Result<RecoveryReport, RecoveryStoreError> {
-        self.active()?;
+        let _activity = self.active()?;
         RecoveryStore::synchronize_session_recovery(&self.store, schema)
     }
     fn runtime_fault(&self) -> Option<RuntimeStorageFault> {

@@ -83,7 +83,7 @@ async fn primary_fault_stops_wasi_probes_but_only_explicit_shutdown_stops_worker
     workers.dispose().await.unwrap();
     assert!(crate::service::lock_data_dir(&data).is_err());
     release_probe.send(()).unwrap();
-    health.stop_and_join().await;
+    health.stop_and_join().await.unwrap();
     wasi.dispose().await.unwrap();
     assert!(crate::service::lock_data_dir(&data).is_ok());
 }

@@ -57,6 +57,58 @@ fn command(id: &str) -> Command {
 }
 
 #[tokio::test]
+async fn cancelling_the_waiter_keeps_the_accepted_maintenance_transition_owned() {
+    let Fixture {
+        _directory,
+        mut service,
+        store,
+        business,
+        control,
+    } = fixture().await;
+    let write = business.admit().unwrap();
+    let (token, _) = control
+        .preview(Action::Enter, command("cancel-waiter"))
+        .await
+        .unwrap();
+    let digest = hex::encode(Sha256::digest(token));
+    let activity = control.admit().unwrap();
+    let accepted = control.clone();
+    let waiter = tokio::spawn(async move {
+        accepted
+            .apply(activity, Action::Enter, command("cancel-waiter"), digest)
+            .await
+    });
+    timeout(Duration::from_secs(3), async {
+        while store.operator_maintenance_state().unwrap().phase != Phase::Draining {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    waiter.abort();
+    assert!(waiter.await.unwrap_err().is_cancelled());
+    let id = Control::NAME.into();
+    let retirement = service.runtime.unmount(&id);
+    tokio::pin!(retirement);
+    assert!(
+        timeout(Duration::from_millis(50), &mut retirement)
+            .await
+            .is_err()
+    );
+    drop(write);
+    assert!(
+        timeout(Duration::from_secs(3), retirement)
+            .await
+            .unwrap()
+            .unwrap()
+    );
+    assert_eq!(
+        store.operator_maintenance_state().unwrap().phase,
+        Phase::Maintenance
+    );
+}
+
+#[tokio::test]
 async fn retirement_waits_for_an_accepted_transition_and_rejects_new_operations() {
     let Fixture {
         _directory,
@@ -94,6 +146,7 @@ async fn retirement_waits_for_an_accepted_transition_and_rejects_new_operations(
     let retirement = service.runtime.unmount(&id);
     tokio::pin!(retirement);
     tokio::select! {
+        () = tokio::time::sleep(Duration::from_secs(3)) => panic!("retirement did not close admission within the deadline"),
         result = &mut retirement => panic!("draining operation finished early: {result:?}"),
         () = async { while control.is_active() { tokio::task::yield_now().await; } } => {}
     }
@@ -148,6 +201,7 @@ async fn retirement_waits_for_an_external_maintenance_write_permit() {
     let retirement = service.runtime.unmount(&id);
     tokio::pin!(retirement);
     tokio::select! {
+        () = tokio::time::sleep(Duration::from_secs(3)) => panic!("retirement did not close admission within the deadline"),
         result = &mut retirement => panic!("privileged write was not held: {result:?}"),
         () = async { while control.is_active() { tokio::task::yield_now().await; } } => {}
     }

@@ -1,7 +1,7 @@
 //! 将同一 SQLite 后端绑定到公共存储接口。
 use crate::SqliteStore;
 use agent_contracts::memory::*;
-use cordis_kernel::GenerationCancellation;
+use std::sync::Arc;
 
 impl MemoryStore for SqliteStore {
     fn search_memory_in_scope(
@@ -54,16 +54,15 @@ impl MemoryStore for SqliteStore {
 
 pub(super) struct ManagedMemoryStore {
     pub store: SqliteStore,
-    pub generation: GenerationCancellation,
+    pub gate: Arc<super::StoreGeneration>,
 }
 impl ManagedMemoryStore {
-    fn active(&self) -> Result<(), MemoryStoreError> {
-        if self.generation.is_cancelled() {
-            return Err(MemoryStoreError(Box::new(std::io::Error::other(
+    fn active(&self) -> Result<agent_runtime_activity::DetachedWritePermit, MemoryStoreError> {
+        self.gate.enter().ok_or_else(|| {
+            MemoryStoreError(Box::new(std::io::Error::other(
                 "memory store generation unavailable",
-            ))));
-        }
-        Ok(())
+            )))
+        })
     }
 }
 impl MemoryStore for ManagedMemoryStore {
@@ -75,8 +74,8 @@ impl MemoryStore for ManagedMemoryStore {
         snippet_byte_limit: i64,
         mut interrupted: Box<dyn FnMut() -> bool + Send>,
     ) -> Result<Vec<MemorySearchResult>, MemoryStoreError> {
-        self.active()?;
-        let generation = self.generation.clone();
+        let _activity = self.active()?;
+        let generation = self.gate.generation.clone();
         let result = MemoryStore::search_memory_in_scope(
             &self.store,
             scope,
@@ -85,7 +84,7 @@ impl MemoryStore for ManagedMemoryStore {
             snippet_byte_limit,
             Box::new(move || generation.is_cancelled() || interrupted()),
         );
-        self.active()?;
+        let _activity = self.active()?;
         result
     }
     fn insert_memory_document(
@@ -93,7 +92,7 @@ impl MemoryStore for ManagedMemoryStore {
         scope: MemoryScope<'_>,
         d: MemoryWrite<'_>,
     ) -> Result<(), MemoryStoreError> {
-        self.active()?;
+        let _activity = self.active()?;
         MemoryStore::insert_memory_document(&self.store, scope, d)
     }
     fn delete_memory_document_in_scope(
@@ -102,7 +101,7 @@ impl MemoryStore for ManagedMemoryStore {
         id: &str,
         at: &str,
     ) -> Result<(), MemoryStoreError> {
-        self.active()?;
+        let _activity = self.active()?;
         MemoryStore::delete_memory_document_in_scope(&self.store, scope, id, at)
     }
 }

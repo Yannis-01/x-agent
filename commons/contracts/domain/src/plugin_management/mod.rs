@@ -12,7 +12,7 @@ pub use manifest::*;
 pub use routing::*;
 
 /// 只读工件视图不授予执行权限。安装、签名信任及路由准入由管理插件核验。
-pub trait PackageView: Send + Sync {
+pub trait PackageView: std::any::Any + Send + Sync {
     fn plugin(&self) -> &VerifiedPlugin;
     fn artifact(&self) -> (&str, &[u8]);
     fn files(&self) -> Box<dyn Iterator<Item = (&str, &[u8])> + '_>;

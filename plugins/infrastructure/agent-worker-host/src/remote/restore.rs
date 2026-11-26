@@ -24,6 +24,15 @@ impl ReadOnlyRemote {
         snapshot: &WorkerStateSnapshot,
         deadline: Instant,
     ) -> Result<(), RemoteError> {
+        self.in_generation(self.restore_state_owned(snapshot, deadline))
+            .await
+    }
+
+    async fn restore_state_owned(
+        &self,
+        snapshot: &WorkerStateSnapshot,
+        deadline: Instant,
+    ) -> Result<(), RemoteError> {
         let target = self
             .migration
             .as_ref()

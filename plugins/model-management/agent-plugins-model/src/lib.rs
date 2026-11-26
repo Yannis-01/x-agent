@@ -278,8 +278,8 @@ impl KernelModelProvider for LoopbackModelProvider {
                     .bearer(turn)
                     .await?
                     .map(|value| {
-                        let mut header =
-                            HeaderValue::from_str(&value).map_err(|_| ErrorCategory::Validation)?;
+                        let mut header = HeaderValue::from_str(value.expose())
+                            .map_err(|_| ErrorCategory::Validation)?;
                         header.set_sensitive(true);
                         Ok::<_, ErrorCategory>(header)
                     })

@@ -35,7 +35,7 @@ fn helper_retains_status_and_bounds_output() {
     assert_eq!(&output.stdout[..], b"hello");
     assert!(output.stderr_present);
 
-    for script in ["printf '%0300d' 0", "printf '%05000d' 0 >&2"] {
+    for script in ["printf '%05000d' 0", "printf '%05000d' 0 >&2"] {
         let error = run(shell(script), None, Duration::from_secs(2))
             .err()
             .unwrap();

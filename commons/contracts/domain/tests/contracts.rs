@@ -323,3 +323,11 @@ fn error_categories_have_designated_status_and_retry_policy() {
         .retryable
     );
 }
+
+#[test]
+fn model_bearer_debug_is_redacted() {
+    let bearer = agent_contracts::ModelBearer::new("Bearer test-secret".into());
+    assert_eq!(bearer.expose(), "Bearer test-secret");
+    assert_eq!(format!("{bearer:?}"), "ModelBearer([REDACTED])");
+    assert!(!format!("{:?}", Some(bearer)).contains("test-secret"));
+}

@@ -455,3 +455,49 @@ fn digest(bytes: &[u8]) -> String {
 fn deadline() -> Instant {
     Instant::now() + Duration::from_secs(2)
 }
+
+#[tokio::test]
+async fn migration_authority_can_only_be_issued_once_per_connection() {
+    let activity = Arc::new(Activity::default());
+    let (client, server) = tokio::io::duplex(32 * 1024);
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let serving = tokio::spawn(async move {
+        Server::builder()
+            .add_service(WorkerServer::new(Peer(activity)))
+            .serve_with_incoming_shutdown(
+                stream::iter([Ok::<_, io::Error>(server)]).chain(stream::pending()),
+                async {
+                    let _ = stopped.await;
+                },
+            )
+            .await
+    });
+    let remote = ReadOnlyRemote::connect_for_migration(
+        LocalWorkerIo::in_process(client),
+        &config(),
+        Duration::from_secs(1),
+    )
+    .await
+    .unwrap();
+    let original = remote.clone();
+    let bound = remote
+        .with_state_migration(PACKAGE.into(), SCHEMA.into())
+        .unwrap();
+    assert!(matches!(
+        original.with_state_migration(PACKAGE.into(), SCHEMA.into()),
+        Err(RemoteError::PermissionDenied)
+    ));
+    assert!(matches!(
+        bound
+            .clone()
+            .with_state_migration(PACKAGE.into(), SCHEMA.into()),
+        Err(RemoteError::InvalidReply)
+    ));
+    drop(bound);
+    stop.send(()).unwrap();
+    timeout(Duration::from_secs(1), serving)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}

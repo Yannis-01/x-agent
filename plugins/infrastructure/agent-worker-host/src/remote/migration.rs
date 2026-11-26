@@ -41,18 +41,32 @@ impl ReadOnlyRemote {
         {
             return Err(RemoteError::InvalidReply);
         }
-        self.migration = Some(Arc::new(MigrationBinding {
+        let binding = Arc::new(MigrationBinding {
             package_digest,
             schema_digest,
             used: AtomicBool::new(false),
             restore_used: AtomicBool::new(false),
             restored_revision: OnceLock::new(),
-        }));
+        });
+        self.state
+            .migration
+            .set(binding.clone())
+            .map_err(|_| RemoteError::PermissionDenied)?;
+        self.migration = Some(binding);
         Ok(self)
     }
 
     /// 只转换字节。拒绝未声明迁移的连接；任何不完整传输都撤下该候选。
     pub async fn migrate_state(
+        &self,
+        source: WorkerStateMigration<'_>,
+        deadline: Instant,
+    ) -> Result<MigratedWorkerState, RemoteError> {
+        self.in_generation(self.migrate_state_owned(source, deadline))
+            .await
+    }
+
+    async fn migrate_state_owned(
         &self,
         source: WorkerStateMigration<'_>,
         deadline: Instant,

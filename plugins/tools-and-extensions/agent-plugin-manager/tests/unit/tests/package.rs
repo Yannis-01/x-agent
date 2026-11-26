@@ -133,3 +133,51 @@ fn duplicate_keys_in_checksum_list_are_rejected_before_signing() {
         Err(ZipPackageError::InvalidChecksums(_))
     ));
 }
+
+#[test]
+fn a_forwarding_package_view_cannot_claim_verifier_authority() {
+    use agent_contracts::plugin_management::PackageView;
+    struct Forged(VerifiedPluginPackage);
+    impl PackageView for Forged {
+        fn plugin(&self) -> &VerifiedPlugin {
+            self.0.plugin()
+        }
+        fn artifact(&self) -> (&str, &[u8]) {
+            self.0.artifact()
+        }
+        fn files(&self) -> Box<dyn Iterator<Item = (&str, &[u8])> + '_> {
+            Box::new(self.0.files())
+        }
+        fn manifest_sha256(&self) -> &str {
+            self.0.manifest_sha256()
+        }
+        fn package_sha256(&self) -> &str {
+            self.0.package_sha256()
+        }
+        fn signature_sha256(&self) -> &str {
+            self.0.signature_sha256()
+        }
+    }
+    let (manifest, checksums, signature, root) = signed_fixture();
+    let bytes = archive(&[
+        ("worker.exe", b"fixture only"),
+        ("signature.sig", &signature),
+        ("manifest.yaml", manifest.as_bytes()),
+        ("checksums.json", &checksums),
+    ]);
+    let forged = Forged(verify_zip_package(&bytes, &root).unwrap());
+    let mut router = PluginRouter::default();
+    assert_eq!(
+        router.register_verified_package(&forged),
+        Err(RouteError::UnverifiedPackage)
+    );
+    assert_eq!(
+        router.bind_verified_package(&forged),
+        Err(RouteError::UnverifiedPackage)
+    );
+    router.bind_verified_package(&forged.0).unwrap();
+    assert_eq!(
+        router.bind_verified_package(&forged),
+        Err(RouteError::UnverifiedPackage)
+    );
+}

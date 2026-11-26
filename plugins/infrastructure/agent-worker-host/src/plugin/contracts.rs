@@ -54,25 +54,45 @@ impl WorkerHostFactory for ManagedFactory {
         if !self.is_available() {
             return Err(RemoteError::Unavailable);
         }
-        let peer = match mode {
-            RemoteConnectMode::ReadOnly => TransportRemote::connect(io, &config, timeout).await,
-            RemoteConnectMode::Monitored {
-                health,
-                model_input,
-            } => {
-                TransportRemote::connect_monitored(io, &config, timeout, health, model_input).await
+        let _lease = self
+            .generation
+            .as_ref()
+            .map(|g| g.enter().ok_or(RemoteError::Unavailable))
+            .transpose()?;
+        let io = match &self.generation {
+            Some(generation) => LocalWorkerIo::new(GenerationIo::new(io, generation.clone())?),
+            None => io,
+        };
+        let connect = async {
+            match mode {
+                RemoteConnectMode::ReadOnly => TransportRemote::connect(io, &config, timeout).await,
+                RemoteConnectMode::Monitored {
+                    health,
+                    model_input,
+                } => {
+                    TransportRemote::connect_monitored(io, &config, timeout, health, model_input)
+                        .await
+                }
+                RemoteConnectMode::Stateful { health } => {
+                    TransportRemote::connect_stateful_text(io, &config, timeout, health).await
+                }
+                RemoteConnectMode::PendingState => {
+                    TransportRemote::connect_for_pending_state(io, &config, timeout).await
+                }
+                RemoteConnectMode::Migration => {
+                    TransportRemote::connect_for_migration(io, &config, timeout).await
+                }
             }
-            RemoteConnectMode::Stateful { health } => {
-                TransportRemote::connect_stateful_text(io, &config, timeout, health).await
-            }
-            RemoteConnectMode::PendingState => {
-                TransportRemote::connect_for_pending_state(io, &config, timeout).await
-            }
-            RemoteConnectMode::Migration => {
-                TransportRemote::connect_for_migration(io, &config, timeout).await
-            }
-        }?;
-        Ok(peer.into())
+        };
+        let peer = match &self.generation {
+            Some(generation) => tokio::select! {
+                biased;
+                _ = generation.cancelled() => return Err(RemoteError::Unavailable),
+                peer = connect => peer?,
+            },
+            None => connect.await?,
+        };
+        Ok(peer.with_generation(self.generation.clone()).into())
     }
 }
 
@@ -219,5 +239,71 @@ impl RemoteBackend for TransportRemote {
         deadline: Instant,
     ) -> Result<MigratedWorkerState, RemoteError> {
         TransportRemote::migrate_state(self, source, deadline).await
+    }
+}
+
+// 传输自身持有代次租约。取消会唤醒正在读写的 HTTP/2 连接，直到连接释放才完成排空。
+struct GenerationIo {
+    stream: LocalWorkerIo,
+    cancelled: BoxFuture<'static, ()>,
+    _lease: super::ActiveSession,
+}
+impl GenerationIo {
+    fn new(
+        stream: LocalWorkerIo,
+        generation: Arc<super::WorkerHostGeneration>,
+    ) -> Result<Self, RemoteError> {
+        let lease = generation.enter().ok_or(RemoteError::Unavailable)?;
+        Ok(Self {
+            stream,
+            cancelled: Box::pin(async move { generation.cancelled().await }),
+            _lease: lease,
+        })
+    }
+    fn check(&mut self, cx: &mut std::task::Context<'_>) -> std::io::Result<()> {
+        if self.cancelled.as_mut().poll(cx).is_ready() {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "worker host generation closed",
+            ))
+        } else {
+            Ok(())
+        }
+    }
+}
+impl tokio::io::AsyncRead for GenerationIo {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        this.check(cx)?;
+        std::pin::Pin::new(&mut this.stream).poll_read(cx, buf)
+    }
+}
+impl tokio::io::AsyncWrite for GenerationIo {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let this = self.get_mut();
+        this.check(cx)?;
+        std::pin::Pin::new(&mut this.stream).poll_write(cx, buf)
+    }
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        this.check(cx)?;
+        std::pin::Pin::new(&mut this.stream).poll_flush(cx)
+    }
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.get_mut().stream).poll_shutdown(cx)
     }
 }

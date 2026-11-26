@@ -1,5 +1,5 @@
 //! 健康窗口的配置、报告及调用回执契约。
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use thiserror::Error;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LatencyBaseline {
@@ -53,53 +53,6 @@ pub enum RuntimeBreakerState {
 pub enum HealthAdmissionKind {
     Regular,
     Probe,
-}
-
-/// 回执或撤销必须消费相应租约。旧轮次的结束结果不能影响新轮次决策。
-pub struct RuntimeHealthAdmission {
-    epoch: u64,
-    start: Instant,
-    kind: HealthAdmissionKind,
-    latency_baseline: Option<Duration>,
-    probe_multiplier: u8,
-}
-impl RuntimeHealthAdmission {
-    #[doc(hidden)]
-    pub fn issued(
-        epoch: u64,
-        start: Instant,
-        kind: HealthAdmissionKind,
-        latency_baseline: Option<Duration>,
-        probe_multiplier: u8,
-    ) -> Self {
-        Self {
-            epoch,
-            start,
-            kind,
-            latency_baseline,
-            probe_multiplier,
-        }
-    }
-    #[doc(hidden)]
-    pub fn epoch(&self) -> u64 {
-        self.epoch
-    }
-    #[doc(hidden)]
-    pub fn start(&self) -> Instant {
-        self.start
-    }
-    #[doc(hidden)]
-    pub fn kind(&self) -> HealthAdmissionKind {
-        self.kind
-    }
-    #[doc(hidden)]
-    pub fn latency_baseline(&self) -> Option<Duration> {
-        self.latency_baseline
-    }
-    #[doc(hidden)]
-    pub fn probe_multiplier(&self) -> u8 {
-        self.probe_multiplier
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

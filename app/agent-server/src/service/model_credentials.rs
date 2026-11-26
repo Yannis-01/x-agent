@@ -342,7 +342,7 @@ impl ModelCredentialResolver for ModelCredentials {
                     .map(|version| {
                         stored_bearer(vault.as_ref(), version)?
                             .to_str()
-                            .map(str::to_owned)
+                            .map(|value| agent_contracts::ModelBearer::new(value.to_owned()))
                             .map_err(|_| ErrorCategory::Validation)
                     })
                     .transpose()

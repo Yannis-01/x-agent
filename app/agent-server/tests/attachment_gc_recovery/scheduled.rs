@@ -366,7 +366,16 @@ fn private_entry(path: &Path, contents: Option<&[u8]>) {
         lpSecurityDescriptor: descriptor,
         bInheritHandle: 0,
     };
-    let path: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let absolute = std::path::absolute(path).unwrap();
+    let text = absolute.as_os_str().to_string_lossy();
+    let extended = if text.starts_with(r"\\?\") {
+        absolute
+    } else if let Some(unc) = text.strip_prefix(r"\\") {
+        std::path::PathBuf::from(format!(r"\\?\UNC\{unc}"))
+    } else {
+        std::path::PathBuf::from(format!(r"\\?\{text}"))
+    };
+    let path: Vec<u16> = extended.as_os_str().encode_wide().chain(Some(0)).collect();
     if let Some(contents) = contents {
         let handle = unsafe {
             CreateFileW(

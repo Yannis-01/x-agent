@@ -106,6 +106,7 @@ impl LocalWorkerHost {
         );
         Ok(Self {
             rpc: WorkerRpc(Arc::new(Inner {
+                generation: std::sync::OnceLock::new(),
                 requires_startup_probe: startup_probe.is_some(),
                 readiness: watch::Sender::new(WorkerReadiness::WaitingForHandshake),
                 config,
@@ -132,6 +133,7 @@ impl LocalWorkerHost {
     }
 
     pub(crate) fn with_generation(mut self, generation: Arc<WorkerHostGeneration>) -> Self {
+        let _ = self.rpc.0.generation.set(generation.clone());
         self.generation = Some(generation);
         self
     }
@@ -169,6 +171,7 @@ impl LocalWorkerHost {
 struct WorkerRpc(Arc<Inner>);
 
 struct Inner {
+    generation: std::sync::OnceLock<Arc<WorkerHostGeneration>>,
     config: WorkerRpcConfig,
     requires_startup_probe: bool,
     readiness: watch::Sender<WorkerReadiness>,

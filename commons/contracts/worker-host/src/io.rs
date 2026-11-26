@@ -17,7 +17,8 @@ pub struct LocalWorkerIo {
     disconnected: Option<oneshot::Sender<()>>,
 }
 impl LocalWorkerIo {
-    fn new(stream: impl LocalIo) -> Self {
+    /// 封装已建立的本机流；此容器不授予握手或执行权限。
+    pub fn new(stream: impl LocalIo) -> Self {
         Self {
             stream: Box::new(stream),
             disconnected: None,

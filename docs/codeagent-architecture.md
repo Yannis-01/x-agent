@@ -196,12 +196,12 @@ flowchart TB
 | 目录 | 模块职责 |
 |---|---|
 | `docs/` | 架构、详细设计、接口契约和决策记录 |
-| `app/` | 服务启动、公开 API、Session 与 Turn 编排、配置和恢复。授权门禁、动态插件管理、Worker 与 WASI 托管及执行适配也由应用侧组织 |
-| `plugins/` | 随服务端发布的内置能力实现，包括模型、工具、记忆、策略规则和 SQLite 持久化 |
-| `kernel/` | 最简 Agent 执行闭环、公共契约、自研 Cordis 运行时与应用适配 |
+| `app/` | 服务启动、公开 API 与组合根；负责选择、装配和消费插件服务 |
+| `plugins/` | 八个业务域的能力实现，包括 Agent Loop、会话、授权、调度、动态插件管理、Worker/WASI 托管及持久化 |
+| `kernel/` | 与 CodeAgent 业务无关的 Cordis 通用运行时 |
 | `clients/` | 消费端、客户端 SDK 和本机凭据适配。TUI 与 Web 连接同一个服务端 |
 
-策略规则实现归入 `plugins/`，生产环境的强制授权门禁归入 `app/`。动态插件的管理器与运行容器代码也归入 `app/`，第三方插件包通过运行时管理流程接入。
+策略规则与强制授权门禁统一归入 `plugins/agent-permissions-and-security/`；插件管理器归入 `plugins/tools-and-extensions/`，Worker、WASI 和执行适配归入 `plugins/infrastructure/`。公共服务接口统一放在 `commons/contracts/`，`app/` 通过这些接口装配和调用插件。
 
 #### 3.5.1.1 插件能力与物理 Crate 实例
 
@@ -420,7 +420,7 @@ CodeAgent/
 | `agent-client-tui` | `agent-client-sdk`、`agent-contracts`、`agent-local-credentials` |
 | `agent-config` | `agent-contracts`、`agent-service-contracts`、`cordis-kernel` |
 | `agent-contracts` | 无 |
-| `agent-edge` | `agent-edge-contracts`、`cordis-kernel` |
+| `agent-edge` | `agent-edge-contracts`、`agent-runtime-activity`、`cordis-kernel` |
 | `agent-edge-contracts` | `cordis-kernel` |
 | `agent-effects` | `agent-contracts`、`agent-service-contracts`、`cordis-kernel` |
 | `agent-events` | `agent-contracts`、`agent-service-contracts`、`cordis-kernel` |
@@ -443,7 +443,7 @@ CodeAgent/
 | `agent-server` | `agent-app`、`agent-approval`、`agent-background`、`agent-capability-gateway`、`agent-config`、`agent-contracts`、`agent-edge`、`agent-edge-contracts`、`agent-effects`、`agent-events`、`agent-executor`、`agent-identity`、`agent-local-credentials`、`agent-loop`、`agent-maintenance`、`agent-notifications`、`agent-observability`、`agent-plugin-manager`、`agent-plugins-memory`、`agent-plugins-model`、`agent-plugins-policy`、`agent-plugins-tool`、`agent-recovery`、`agent-runtime-activity`、`agent-scheduler`、`agent-service-contracts`、`agent-sessions`、`agent-storage-sqlite`、`agent-turn-storage`、`agent-wasm-host`、`agent-wire`、`agent-worker-host`、`agent-worker-host-contracts`、`agent-worker-protocol`、`cordis-kernel` |
 | `agent-service-contracts` | `agent-contracts`、`agent-runtime-activity`、`cordis-kernel` |
 | `agent-sessions` | `agent-contracts`、`agent-service-contracts`、`cordis-kernel` |
-| `agent-storage-sqlite` | `agent-contracts`、`agent-service-contracts`、`cordis-kernel` |
+| `agent-storage-sqlite` | `agent-contracts`、`agent-runtime-activity`、`agent-service-contracts`、`cordis-kernel` |
 | `agent-turn-storage` | `agent-contracts`、`agent-service-contracts`、`cordis-kernel` |
 | `agent-wasm-host` | `agent-contracts`、`agent-runtime-health`、`cordis-kernel` |
 | `agent-wire` | 无 |

@@ -307,7 +307,9 @@ fn conflict() -> StorageError {
 
 fn store_error(error: StorageError) -> MaintenanceStoreError {
     match error {
-        StorageError::Conflict(_) => MaintenanceStoreError::Conflict,
+        StorageError::Conflict(_) | StorageError::DuplicateIdempotency => {
+            MaintenanceStoreError::Conflict
+        }
         other => MaintenanceStoreError::Unavailable(Box::new(other)),
     }
 }

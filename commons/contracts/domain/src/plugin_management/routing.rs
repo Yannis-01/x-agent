@@ -12,6 +12,8 @@ pub enum RouteState {
 
 #[derive(Debug, Error, Eq, PartialEq)]
 pub enum RouteError {
+    #[error("package was not issued by the trusted package verifier")]
+    UnverifiedPackage,
     #[error("plugin version is already registered")]
     Duplicate,
     #[error("plugin version was not found")]

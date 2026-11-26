@@ -3,6 +3,53 @@
 pub use agent_contracts::runtime_health::*;
 use std::time::{Duration, Instant};
 
+/// 回执或撤销必须消费相应租约。旧轮次的结束结果不能影响新轮次决策。
+pub struct RuntimeHealthAdmission {
+    epoch: u64,
+    start: Instant,
+    kind: HealthAdmissionKind,
+    latency_baseline: Option<Duration>,
+    probe_multiplier: u8,
+}
+impl RuntimeHealthAdmission {
+    #[doc(hidden)]
+    fn issued(
+        epoch: u64,
+        start: Instant,
+        kind: HealthAdmissionKind,
+        latency_baseline: Option<Duration>,
+        probe_multiplier: u8,
+    ) -> Self {
+        Self {
+            epoch,
+            start,
+            kind,
+            latency_baseline,
+            probe_multiplier,
+        }
+    }
+    #[doc(hidden)]
+    fn epoch(&self) -> u64 {
+        self.epoch
+    }
+    #[doc(hidden)]
+    fn start(&self) -> Instant {
+        self.start
+    }
+    #[doc(hidden)]
+    fn kind(&self) -> HealthAdmissionKind {
+        self.kind
+    }
+    #[doc(hidden)]
+    fn latency_baseline(&self) -> Option<Duration> {
+        self.latency_baseline
+    }
+    #[doc(hidden)]
+    fn probe_multiplier(&self) -> u8 {
+        self.probe_multiplier
+    }
+}
+
 mod baseline;
 mod window;
 

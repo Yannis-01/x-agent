@@ -177,7 +177,8 @@ async fn real_dispatch_keeps_old_queue_pins_and_recovers_exact_receipts_after_re
             .bearer("rotation-turn-2".into())
             .await
             .unwrap()
-            .unwrap(),
+            .unwrap()
+            .expose(),
         format!("Bearer {OLD}")
     );
     assert_eq!(
@@ -185,7 +186,8 @@ async fn real_dispatch_keeps_old_queue_pins_and_recovers_exact_receipts_after_re
             .bearer("rotation-turn-3".into())
             .await
             .unwrap()
-            .unwrap(),
+            .unwrap()
+            .expose(),
         format!("Bearer {NEW}")
     );
     drop(restarted);

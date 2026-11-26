@@ -3,11 +3,12 @@ name = "agent-edge"
 version = "0.1.0"
 edition = "2024"
 [dependencies]
+agent-runtime-activity = { path = "../../../commons/runtime-activity" }
 agent-edge-contracts = { path = "../../../commons/contracts/edge" }
 cordis-kernel = { path = "../../../kernel/cordis-kernel" }
-axum = "0.8"
+axum = { version = "0.8", features = ["ws"] }
 futures-util = "0.3"
-tokio = { version = "1", features = ["net", "macros"] }
+tokio = { version = "1", features = ["net", "macros", "io-util", "time", "rt"] }
 
 [package.metadata.codeagent]
 domain = "interfaces-and-services"

@@ -82,6 +82,15 @@ impl WorkerRpc {
         &self,
         request: wire::InvokeRequest,
     ) -> Result<wire::InvokeResponse, Status> {
+        let generation_lease = self
+            .0
+            .generation
+            .get()
+            .map(|g| {
+                g.enter()
+                    .ok_or_else(|| Status::unavailable("worker host generation closed"))
+            })
+            .transpose()?;
         let Some(stopped) = self.admit_read(&request)? else {
             return Ok(wire::InvokeResponse {
                 request_id: request.request_id,
@@ -93,9 +102,12 @@ impl WorkerRpc {
         // 用服务端任务持有租约和读取 future。撤回单条 RPC 只丢弃响应接收者，
         // 显式取消、到期或连接关闭仍从控制器发送停止信号。
         let owner = self.clone();
-        tokio::spawn(async move { owner.run_read(request, stopped).await })
-            .await
-            .map_err(|_| Status::internal("worker invocation task ended unexpectedly"))?
+        tokio::spawn(async move {
+            let _lease = generation_lease;
+            owner.run_read(request, stopped).await
+        })
+        .await
+        .map_err(|_| Status::internal("worker invocation task ended unexpectedly"))?
     }
 
     async fn run_read(

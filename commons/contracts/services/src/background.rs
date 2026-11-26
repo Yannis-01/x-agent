@@ -101,8 +101,8 @@ impl WasiHealthService {
     pub fn new(backend: impl SupervisionBackend) -> Self {
         Self(Arc::new(backend))
     }
-    pub async fn stop_and_join(&self) {
-        let _ = self.0.stop_and_join().await;
+    pub async fn stop_and_join(&self) -> io::Result<()> {
+        self.0.stop_and_join().await
     }
 }
 impl cordis_kernel::Service for WasiHealthService {

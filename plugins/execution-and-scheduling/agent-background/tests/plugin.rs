@@ -1,5 +1,8 @@
 //! 验证关闭插件会停止维护任务，并等已经接纳的写入收束。
 
+#[path = "plugin/primary.rs"]
+mod primary;
+
 use agent_background::FileMaintenancePlugin;
 use agent_service_contracts::FileMaintenanceService;
 use cordis_kernel::{PreparedPlugin, Runtime};
@@ -65,4 +68,32 @@ async fn primary_write_stop_reaches_all_jobs_without_retiring_the_plugin() {
     .unwrap();
     assert!(ctx.try_service::<FileMaintenanceService>().is_ok());
     assert!(fiber.dispose().await.unwrap().cleanup_failures.is_empty());
+}
+
+#[tokio::test]
+async fn wasi_health_reports_job_failure_to_both_stop_and_disposal() {
+    use agent_background::WasiHealthPlugin;
+    use agent_service_contracts::{WasiHealthConfig, WasiHealthService};
+    use std::{io, sync::Arc};
+    let runtime = cordis_kernel::Runtime::new(tokio::runtime::Handle::current());
+    let ctx = runtime.context();
+    let (_primary, signal) = tokio::sync::watch::channel(false);
+    let lease = Arc::new(std::fs::File::open(std::env::current_exe().unwrap()).unwrap());
+    let config = WasiHealthConfig {
+        job: Box::new(|mut stop| {
+            Box::pin(async move {
+                let _ = stop.wait_for(|value| *value).await;
+                Err(io::Error::other("probe task failed"))
+            })
+        }),
+        primary: signal,
+        lease,
+    };
+    let fiber = ctx
+        .spawn(cordis_kernel::PreparedPlugin::prepare(WasiHealthPlugin, config).unwrap())
+        .await
+        .unwrap();
+    let service = ctx.try_service::<WasiHealthService>().unwrap();
+    assert!(service.stop_and_join().await.is_err());
+    assert!(fiber.dispose().await.is_err());
 }

@@ -1,4 +1,6 @@
+mod transport;
 use agent_edge_contracts::{EdgeBackend, EdgeService};
+use agent_runtime_activity::DetachedWrites;
 use futures_util::future::BoxFuture;
 // 对消费端公开 HTTP、WebSocket 与 SSE 的接入插件。
 
@@ -19,6 +21,7 @@ pub struct EdgePlugin;
 
 struct ManagedEdge {
     generation: GenerationCancellation,
+    activity: DetachedWrites,
 }
 
 impl Plugin for EdgePlugin {
@@ -38,8 +41,15 @@ impl Plugin for EdgePlugin {
     }
 
     async fn apply(&self, ctx: ApplyContext, _: &()) -> Result<(), ResourceError> {
+        let activity = DetachedWrites::default();
+        let retiring = activity.clone();
+        ctx.effect(move || async move {
+            retiring.close_and_drain().await;
+            Ok::<_, Infallible>(())
+        })?;
         ctx.provide(Arc::new(EdgeService::new(ManagedEdge {
             generation: ctx.cancellation(),
+            activity,
         })))?;
         Ok(())
     }
@@ -59,10 +69,21 @@ impl ManagedEdge {
         router: Router,
         stop: impl Future<Output = ()> + Send + 'static,
     ) -> io::Result<()> {
+        if self.generation.is_cancelled() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "edge generation closed",
+            ));
+        }
         let generation = self.generation.clone();
+        let listener = transport::RetiringListener {
+            listener,
+            generation: generation.clone(),
+            activity: self.activity.clone(),
+        };
         axum::serve(listener, self.protect(router))
             .with_graceful_shutdown(async move {
-                // 服务端负责正常排空，插件退役则关闭新请求入口。
+                // 插件退役同时关闭传输流，包括 SSE 与已升级的 WebSocket。
                 tokio::select! {
                     biased;
                     _ = stop => {}

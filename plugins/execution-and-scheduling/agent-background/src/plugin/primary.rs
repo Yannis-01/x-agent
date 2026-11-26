@@ -126,5 +126,9 @@ async fn watch_primary(
             }
         }
     }
-    stop_primary.send_replace(true);
+    // A watcher generation can retire while its replacement serves the same
+    // process. Only process shutdown (or the fault branch above) stops shared jobs.
+    if *stop.shutdown.borrow() || stop.shutdown.has_changed().is_err() {
+        stop_primary.send_replace(true);
+    }
 }

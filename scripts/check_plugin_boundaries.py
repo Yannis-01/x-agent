@@ -21,9 +21,11 @@ NON_CODE = re.compile(
 def dependency_tables(manifest):
     yield manifest.get("dependencies", {})
     yield manifest.get("build-dependencies", {})
+    yield manifest.get("build_dependencies", {})
     for target in manifest.get("target", {}).values():
         yield target.get("dependencies", {})
         yield target.get("build-dependencies", {})
+        yield target.get("build_dependencies", {})
 
 
 def workspace_members(root):
@@ -32,13 +34,13 @@ def workspace_members(root):
                "--no-deps", "--format-version", "1", "--offline"]
     if (root / "Cargo.lock").exists():
         command.append("--locked")
-    result = subprocess.run(command, capture_output=True, text=True, encoding="utf-8")
+    result = subprocess.run(command, capture_output=True, text=True, encoding="utf-8", cwd=root)
     if result.returncode:
         raise ValueError("Cannot enumerate Cargo workspace members: " + result.stderr.strip())
     metadata = json.loads(result.stdout)
-    packages = {package["id"]: Path(package["manifest_path"]).parent
-                for package in metadata["packages"]}
-    return sorted(packages[member] for member in metadata["workspace_members"])
+    packages = {package["id"]: package for package in metadata["packages"]}
+    return sorted(((Path(packages[member]["manifest_path"]).parent, packages[member]["targets"])
+                   for member in metadata["workspace_members"]), key=lambda item: item[0])
 
 
 def skip_comment(source, position):
@@ -94,11 +96,15 @@ def implements_plugin(source, namespaces):
                 namespaces.add(alias[2])
         if before == namespaces:
             break
-    names = {"Plugin"}
+    names = set()
     for item in imports:
         if any(re.match(r"\s*" + re.escape(name) + r"\s*::", item) for name in namespaces):
+            if re.search(r"::\s*\*", item):
+                names.add("Plugin")
             names.update(match[1] or "Plugin" for match in re.finditer(r"\bPlugin\b(?:\s+as\s+(\w+))?", item))
-    pattern = r"\bimpl\b[^;{}]*\b(?:" + "|".join(map(re.escape, names)) + r")\s+for\b"
+    paths = [re.escape(name) for name in names]
+    paths.extend(re.escape(name) + r"\s*::\s*Plugin" for name in namespaces)
+    pattern = r"\bimpl\b[^;{}]*?(?<![\w:])(?:" + "|".join(paths) + r")\s+for\b"
     return bool(re.search(pattern, code, re.DOTALL))
 
 
@@ -144,19 +150,26 @@ def dependency_problems(root, location, name, dependency, base):
     return problems
 
 
-def adapter_problems(member, location, namespaces):
+def adapter_problems(member, location, namespaces, targets):
     layer = location.parts[0]
     problems = []
     if layer == "plugins" and not (member / "src/plugin.rs").is_file():
         problems.append(f"{location}: Cordis adapters require src/plugin.rs")
     if layer in {"kernel", "examples", "codeagent-plugin-tutorial"}:
         return problems
-    for source in (member / "src").rglob("*.rs"):
+    sources = set((member / "src").rglob("*.rs"))
+    for target in targets:
+        if set(target["kind"]) & {"lib", "rlib", "proc-macro", "bin", "custom-build"}:
+            entry = Path(target["src_path"])
+            sources.add(entry)
+            sources.update(source for source in entry.parent.rglob("*.rs")
+                           if not set(source.relative_to(entry.parent).parts) & {"tests", "examples", "benches", "target"})
+    for source in sorted(sources):
         if not implements_plugin(source.read_text(encoding="utf-8-sig"), namespaces):
             continue
-        relative = source.relative_to(member / "src")
-        if layer != "plugins" or (relative != Path("plugin.rs") and relative.parts[0] != "plugin"):
-            problems.append(f"{location / 'src' / relative}: Cordis lifecycle belongs in plugins/<business-domain>/<crate>/src/plugin.rs or src/plugin/")
+        relative = source.relative_to(member)
+        if layer != "plugins" or (relative != Path("src/plugin.rs") and relative.parts[:2] != ("src", "plugin")):
+            problems.append(f"{location / relative}: Cordis lifecycle belongs in plugins/<business-domain>/<crate>/src/plugin.rs or src/plugin/")
     return problems
 
 
@@ -165,7 +178,7 @@ def check_boundaries(root):
     workspace = tomllib.loads((root / "Cargo.toml").read_text(encoding="utf-8-sig"))["workspace"]
     inherited = workspace.get("dependencies", {})
     problems = []
-    for member in workspace_members(root):
+    for member, targets in workspace_members(root):
         location = member.relative_to(root)
         manifest = tomllib.loads((member / "Cargo.toml").read_text(encoding="utf-8-sig"))
         problems.extend(ownership_problems(location, manifest))
@@ -179,7 +192,7 @@ def check_boundaries(root):
                 if package == "cordis-kernel":
                     namespaces.add(name.replace("-", "_"))
                 problems.extend(dependency_problems(root, location, name, dependency, base))
-        problems.extend(adapter_problems(member, location, namespaces))
+        problems.extend(adapter_problems(member, location, namespaces, targets))
     return sorted({problem.replace("\\", "/") for problem in problems})
 
 

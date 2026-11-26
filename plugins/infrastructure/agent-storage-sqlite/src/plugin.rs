@@ -1,6 +1,7 @@
 //! 将应用已验证的 SQLite 连接发布为持久化 Service，保持恢复和连接配置。
 
 mod credentials;
+mod maintenance;
 mod memory;
 mod recovery;
 use crate::SqliteStore;
@@ -39,9 +40,21 @@ impl Plugin for SqliteStoragePlugin {
         context: ApplyContext,
         service: &Self::Input,
     ) -> Result<(), ResourceError> {
+        let gate = Arc::new(StoreGeneration {
+            generation: context.cancellation(),
+            activity: agent_runtime_activity::DetachedWrites::default(),
+        });
+        let retiring = gate.clone();
+        context.effect(move || async move {
+            retiring.activity.close_and_drain().await;
+            Ok::<_, Infallible>(())
+        })?;
         context.provide(service.clone())?;
         context.provide(Arc::new(agent_service_contracts::MaintenanceStoreService(
-            service.clone(),
+            Arc::new(maintenance::ManagedMaintenanceStore {
+                store: service.as_ref().clone(),
+                gate: gate.clone(),
+            }),
         )))?;
         context.provide(Arc::new(agent_service_contracts::PrimaryStorageService(
             service.clone(),
@@ -50,20 +63,20 @@ impl Plugin for SqliteStoragePlugin {
             agent_service_contracts::DeviceCredentialStoreService(Arc::new(
                 credentials::ManagedCredentialStore {
                     store: service.as_ref().clone(),
-                    generation: context.cancellation(),
+                    gate: gate.clone(),
                 },
             )),
         ))?;
         context.provide(Arc::new(
             agent_service_contracts::RecoveryStoreService::new(recovery::ManagedRecoveryStore {
                 store: service.as_ref().clone(),
-                generation: context.cancellation(),
+                gate: gate.clone(),
             }),
         ))?;
         context.provide(Arc::new(MemoryStoreService::new(
             memory::ManagedMemoryStore {
                 store: service.as_ref().clone(),
-                generation: context.cancellation(),
+                gate: gate.clone(),
             },
         )))?;
         Ok(())
@@ -76,5 +89,18 @@ impl agent_service_contracts::PrimaryStorageHealth for SqliteStore {
     }
     fn probe_runtime_schema(&self) {
         let _ = self.check_runtime_schema();
+    }
+}
+
+struct StoreGeneration {
+    generation: cordis_kernel::GenerationCancellation,
+    activity: agent_runtime_activity::DetachedWrites,
+}
+impl StoreGeneration {
+    fn enter(&self) -> Option<agent_runtime_activity::DetachedWritePermit> {
+        if self.generation.is_cancelled() {
+            return None;
+        }
+        self.activity.admit()
     }
 }

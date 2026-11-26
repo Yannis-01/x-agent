@@ -30,6 +30,23 @@ struct ManagedPolicy {
 }
 
 impl ManagedPolicy {
+    fn install_rules(&self) -> io::Result<()> {
+        let Some(rules) = &self.rules else {
+            return Ok(());
+        };
+        let mut gateway = self
+            .gateway
+            .lock()
+            .map_err(|_| io::Error::other("policy gateway is poisoned"))?;
+        if !self.is_active() {
+            return Err(io::Error::other(
+                "trusted policy rules generation is closed",
+            ));
+        }
+        rules::tighten(&mut gateway, rules);
+        Ok(())
+    }
+
     pub(crate) fn lock(&self) -> Option<MutexGuard<'_, CapabilityGateway>> {
         if !self.is_active() {
             return None;
@@ -101,19 +118,11 @@ impl Plugin for PolicyPlugin {
         gateway: &Self::Input,
     ) -> Result<(), Self::ApplyError> {
         let rules = if self.require_rules {
-            let rules = context
-                .try_service::<PolicyRules>()
-                .map_err(io::Error::other)?;
-            let mut gateway = gateway
-                .lock()
-                .map_err(|_| io::Error::other("policy gateway is poisoned"))?;
-            if !rules.is_active() {
-                return Err(io::Error::other(
-                    "trusted policy rules generation is closed",
-                ));
-            }
-            rules::tighten(&mut gateway, &rules);
-            Some(rules)
+            Some(
+                context
+                    .try_service::<PolicyRules>()
+                    .map_err(io::Error::other)?,
+            )
         } else {
             None
         };
@@ -127,6 +136,14 @@ impl Plugin for PolicyPlugin {
         let _retirement = context
             .effect(move || retired.close())
             .map_err(io::Error::other)?;
+        if service.rules.is_some() {
+            // Register cleanup before the cancellable await. A retired mount
+            // rechecks its generation after acquiring the gateway lock.
+            let installing = service.clone();
+            tokio::task::spawn_blocking(move || installing.install_rules())
+                .await
+                .map_err(io::Error::other)??;
+        }
         let _publication = context
             .provide(Arc::new(PolicyService::new(ManagedBackend(service))))
             .map_err(io::Error::other)?;

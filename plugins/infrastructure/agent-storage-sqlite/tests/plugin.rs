@@ -27,3 +27,78 @@ async fn storage_plugin_publishes_the_prepared_store_and_withdraws_it_on_dispose
     fiber.dispose().await.unwrap();
     assert!(context.try_service::<SqliteStore>().is_err());
 }
+
+#[tokio::test]
+async fn cached_storage_ports_reject_new_work_after_retirement() {
+    use agent_contracts::{identity::DeviceCredentialStore, maintenance::*};
+    use agent_service_contracts::{DeviceCredentialStoreService, MaintenanceStoreService};
+    let runtime = Runtime::new(Handle::current());
+    let context = runtime.context();
+    let store = SqliteStore::open_in_memory().unwrap();
+    let original = store.clone();
+    let fiber = context
+        .spawn(PreparedPlugin::prepare(SqliteStoragePlugin, store).unwrap())
+        .await
+        .unwrap();
+    let maintenance = context.try_service::<MaintenanceStoreService>().unwrap();
+    let credentials = context
+        .try_service::<DeviceCredentialStoreService>()
+        .unwrap();
+    assert_eq!(
+        maintenance.operator_maintenance_state().unwrap().phase,
+        OperatorMaintenancePhase::Ready
+    );
+    fiber.dispose().await.unwrap();
+    assert!(matches!(
+        maintenance.begin_operator_maintenance(OperatorMaintenanceCommand {
+            request_id: "after-retire",
+            idempotency_key: "after-retire",
+            expected_revision: 0,
+            action: OperatorMaintenanceAction::Enter,
+            token_digest: "digest",
+        }),
+        Err(MaintenanceStoreError::Unavailable(_))
+    ));
+    assert!(
+        credentials
+            .register_device_identity("device", "owner", "key", 1)
+            .is_err()
+    );
+    assert_eq!(
+        original.operator_maintenance_state().unwrap().phase,
+        OperatorMaintenancePhase::Ready
+    );
+}
+
+#[tokio::test]
+async fn maintenance_port_preserves_idempotency_conflicts() {
+    use agent_contracts::maintenance::*;
+    use agent_service_contracts::MaintenanceStoreService;
+    let runtime = Runtime::new(Handle::current());
+    let ctx = runtime.context();
+    let fiber = ctx
+        .spawn(
+            PreparedPlugin::prepare(SqliteStoragePlugin, SqliteStore::open_in_memory().unwrap())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let maintenance = ctx.try_service::<MaintenanceStoreService>().unwrap();
+    let digest = "0".repeat(64);
+    let command = OperatorMaintenanceCommand {
+        request_id: "first",
+        idempotency_key: "same-key",
+        expected_revision: 0,
+        action: OperatorMaintenanceAction::Enter,
+        token_digest: &digest,
+    };
+    maintenance.begin_operator_maintenance(command).unwrap();
+    assert!(matches!(
+        maintenance.begin_operator_maintenance(OperatorMaintenanceCommand {
+            request_id: "different",
+            ..command
+        }),
+        Err(MaintenanceStoreError::Conflict)
+    ));
+    fiber.dispose().await.unwrap();
+}

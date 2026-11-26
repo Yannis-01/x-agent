@@ -18,3 +18,14 @@ fn policy_rule_escalates_risk_and_honors_deny() {
     };
     assert_eq!(denied.decide(RiskLevel::Low).unwrap(), PolicyDecision::Deny);
 }
+
+#[test]
+fn invalid_capability_is_rejected_by_both_public_rule_entries() {
+    let rule = PolicyRule {
+        capability: "".into(),
+        maximum_risk_without_approval: RiskLevel::Critical,
+        denied: false,
+    };
+    assert!(rule.decide(RiskLevel::Low).is_err());
+    assert!(PreparedRules::new([rule]).is_err());
+}

@@ -40,6 +40,7 @@ dependencies = [
 name = "agent-background"
 version = "0.1.0"
 dependencies = [
+ "agent-contracts",
  "agent-service-contracts",
  "cordis-kernel",
  "futures-util",
@@ -52,6 +53,7 @@ name = "agent-capability-gateway"
 version = "0.1.0"
 dependencies = [
  "agent-contracts",
+ "agent-plugins-policy",
  "agent-service-contracts",
  "cordis-kernel",
  "thiserror",
@@ -144,6 +146,7 @@ name = "agent-edge"
 version = "0.1.0"
 dependencies = [
  "agent-edge-contracts",
+ "agent-runtime-activity",
  "axum",
  "cordis-kernel",
  "futures-util",
@@ -520,6 +523,7 @@ version = "0.1.0"
 dependencies = [
  "agent-config",
  "agent-contracts",
+ "agent-runtime-activity",
  "agent-service-contracts",
  "cordis-kernel",
  "futures-core",

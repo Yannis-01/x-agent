@@ -669,8 +669,10 @@ impl LocalService {
                 tracing::warn!(target: "codeagent_observability", "launcher credential publisher interrupted");
             }
         }
-        if let Some(health) = wasi_health {
-            health.stop_and_join().await;
+        if let Some(health) = wasi_health
+            && health.stop_and_join().await.is_err()
+        {
+            tracing::warn!(target: "codeagent_observability", "WASI health task failed while stopping");
         }
         if let Some(watcher) = storage_watch {
             watcher.wait_for_exit().await;

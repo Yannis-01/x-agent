@@ -213,9 +213,26 @@ pub struct TextProviderIdentity {
 }
 
 pub type ModelBearerLookup<'a> =
-    Pin<Box<dyn Future<Output = Result<Option<String>, ErrorCategory>> + Send + 'a>>;
+    Pin<Box<dyn Future<Output = Result<Option<ModelBearer>, ErrorCategory>> + Send + 'a>>;
 
 /// 服务端按 Turn 的持久选版解析短期调用使用的实际凭据。
 pub trait ModelCredentialResolver: Send + Sync {
     fn bearer(&self, turn: crate::TurnId) -> ModelBearerLookup<'_>;
+}
+
+/// 仅在 HTTP 边界显式暴露；调试输出不包含凭据，释放时清除临时副本。
+#[derive(Eq, PartialEq)]
+pub struct ModelBearer(zeroize::Zeroizing<String>);
+impl ModelBearer {
+    pub fn new(value: String) -> Self {
+        Self(zeroize::Zeroizing::new(value))
+    }
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+impl std::fmt::Debug for ModelBearer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ModelBearer([REDACTED])")
+    }
 }

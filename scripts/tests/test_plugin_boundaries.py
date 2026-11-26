@@ -50,7 +50,7 @@ class PluginBoundaries(unittest.TestCase):
 
     def test_host_cannot_own_plugin_lifecycle(self):
         root = self.fixture('', owner="app/host")
-        (root / "app/host/src/lib.rs").write_text("impl Plugin for Business {}", encoding="utf-8")
+        (root / "app/host/src/lib.rs").write_text("use cordis_kernel::Plugin; impl Plugin for Business {}", encoding="utf-8")
         self.assertTrue(any("app/host/src/lib.rs" in item and "Cordis lifecycle" in item
                             for item in CHECKER.check_boundaries(root)))
 
@@ -127,3 +127,27 @@ class PluginBoundaries(unittest.TestCase):
             self.assertEqual(tasks[name]["args"][-2:], ["-s", expected])
             self.assertTrue((CHECKER.ROOT / expected).is_dir())
         self.assertIn("plugin-boundaries", config["custom"]["tasks"])
+
+    def test_custom_cargo_library_and_binary_entry_are_scanned(self):
+        for kind in ("lib", "[bin]"):
+            with self.subTest(kind=kind):
+                root = self.fixture('', owner="app/host")
+                crate = root / "app/host"
+                with (crate / "Cargo.toml").open("a", encoding="utf-8") as output:
+                    output.write(f'\n[{kind}]\nname="host"\npath="server.rs"\n')
+                (crate / "server.rs").write_text('impl cordis_kernel::Plugin for Business {}', encoding="utf-8")
+                self.assertTrue(any("app/host/server.rs" in item and "Cordis lifecycle" in item
+                                    for item in CHECKER.check_boundaries(root)))
+
+    def test_unrelated_plugin_traits_are_allowed(self):
+        root = self.fixture('', owner="app/host")
+        (root / "app/host/src/lib.rs").write_text(
+            'use other_crate::Plugin; impl Plugin for Business {} impl other_crate::Plugin for Other {}', encoding="utf-8")
+        self.assertEqual(CHECKER.check_boundaries(root), [])
+
+    def test_legacy_build_dependency_tables_are_checked(self):
+        for section in ("build_dependencies", "target.'cfg(windows)'.build_dependencies"):
+            with self.subTest(section=section):
+                root = self.fixture('provider = { path="../../model-management/provider" }', section)
+                self.assertTrue(any("production dependency provider" in item and "model-management/provider" in item
+                                    for item in CHECKER.check_boundaries(root)))
