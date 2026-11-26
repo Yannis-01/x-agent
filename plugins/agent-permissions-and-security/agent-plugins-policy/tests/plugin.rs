@@ -1,6 +1,8 @@
 //! 可选策略规则服务只提供建议。规则集在挂载前完整校验。
 
-use agent_plugins_policy::{PolicyDecision, PolicyRule, PolicyRules, PolicyRulesPlugin, RiskLevel};
+use agent_plugins_policy::{
+    PolicyDecision, PolicyRule, PolicyRuleExt, PolicyRules, PolicyRulesPlugin, RiskLevel,
+};
 use cordis_kernel::{PreparedPlugin, Runtime};
 use tokio::runtime::Handle;
 
@@ -32,4 +34,14 @@ async fn policy_plugin_publishes_validated_advice_and_rejects_duplicate_rules() 
     fiber.dispose().await.unwrap();
     assert!(!policies.is_active());
     assert!(context.try_service::<PolicyRules>().is_err());
+}
+
+#[test]
+fn public_rule_advice_uses_the_documented_extension_trait() {
+    let rule = PolicyRule {
+        capability: "workspace.read".into(),
+        maximum_risk_without_approval: RiskLevel::Low,
+        denied: false,
+    };
+    assert_eq!(rule.decide(RiskLevel::Low), Ok(PolicyDecision::Allow));
 }

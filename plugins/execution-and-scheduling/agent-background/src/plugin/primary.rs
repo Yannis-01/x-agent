@@ -103,7 +103,12 @@ async fn watch_primary(
     interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
     while !stop.requested() {
         // 写失败已在原事务锁内发布。先停后台作业，再独立发布诊断。
-        if let Some(fault) = store.runtime_fault() {
+        let fault = store.runtime_fault();
+        // 后端查询可能等待旧连接。退役后返回的结果不能再停止替代代次。
+        if stop.generation.is_cancelled() {
+            break;
+        }
+        if let Some(fault) = fault {
             stop_primary.send_replace(true);
             tracing::error!(target: "codeagent_observability", ?fault,
                 severity = "P1", scope = "primary_storage", state = "read_only_maintenance",

@@ -191,7 +191,7 @@ flowchart TB
 
 ### 3.5.1 代码模块设计
 
-代码模块按源码目录组织，现有 crate 名称保持原样。目录职责与 crate 归属见 [开发视图](#372-开发视图)。
+代码模块按源码目录组织。本次将执行循环 crate `agent-kernel` 更名为 `agent-loop`，Cargo 依赖及 Rust 导入需同步更新；稳定 Service 名称不变。策略规则的公共 DTO 由领域契约拥有，`decide` 通过插件的 `PolicyRuleExt` 提供，调用方需显式导入该 trait。目录职责与 crate 归属见 [开发视图](#372-开发视图)。
 
 | 目录 | 模块职责 |
 |---|---|

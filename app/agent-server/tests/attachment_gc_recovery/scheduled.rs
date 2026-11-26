@@ -367,15 +367,20 @@ fn private_entry(path: &Path, contents: Option<&[u8]>) {
         bInheritHandle: 0,
     };
     let absolute = std::path::absolute(path).unwrap();
-    let text = absolute.as_os_str().to_string_lossy();
-    let extended = if text.starts_with(r"\\?\") {
-        absolute
-    } else if let Some(unc) = text.strip_prefix(r"\\") {
-        std::path::PathBuf::from(format!(r"\\?\UNC\{unc}"))
+    let units: Vec<u16> = absolute.as_os_str().encode_wide().collect();
+    let extended_prefix: Vec<u16> = r"\\?\".encode_utf16().collect();
+    let unc_prefix: Vec<u16> = r"\\".encode_utf16().collect();
+    let mut path = if units.starts_with(&extended_prefix) {
+        units
+    } else if units.starts_with(&unc_prefix) {
+        r"\\?\UNC\"
+            .encode_utf16()
+            .chain(units.into_iter().skip(2))
+            .collect()
     } else {
-        std::path::PathBuf::from(format!(r"\\?\{text}"))
+        extended_prefix.into_iter().chain(units).collect()
     };
-    let path: Vec<u16> = extended.as_os_str().encode_wide().chain(Some(0)).collect();
+    path.push(0);
     if let Some(contents) = contents {
         let handle = unsafe {
             CreateFileW(

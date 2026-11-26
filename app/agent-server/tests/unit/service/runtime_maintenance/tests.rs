@@ -65,7 +65,8 @@ async fn primary_watch_requires_sqlite_and_disposal_completes_its_task() {
             .unwrap()
             .unwrap()
     );
-    assert!(*primary_signal.borrow());
+    // 观察器自身退役只结束本代次，不代表主库故障或进程停止。
+    assert!(!*primary_signal.borrow());
     assert!(!*shutdown.borrow());
     assert!(notices.current().is_none());
     // 现有句柄与正常停机共用同一个已完成的 join。

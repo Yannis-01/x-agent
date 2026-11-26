@@ -151,3 +151,18 @@ class PluginBoundaries(unittest.TestCase):
                 root = self.fixture('provider = { path="../../model-management/provider" }', section)
                 self.assertTrue(any("production dependency provider" in item and "model-management/provider" in item
                                     for item in CHECKER.check_boundaries(root)))
+
+    def test_absolute_cordis_trait_path_is_checked(self):
+        root = self.fixture('', owner="app/host")
+        (root / "app/host/src/lib.rs").write_text('impl ::cordis_kernel::Plugin for Business {}', encoding="utf-8")
+        self.assertTrue(any("app/host/src/lib.rs" in item and "Cordis lifecycle" in item for item in CHECKER.check_boundaries(root)))
+
+    def test_sibling_modules_do_not_share_trait_imports(self):
+        root = self.fixture('', owner="app/host")
+        (root / "app/host/src/lib.rs").write_text(
+            'mod framework { use cordis_kernel::Plugin; fn bound<T: Plugin>() {} } '
+            'mod business { trait Plugin {} struct Business; impl Plugin for Business {} }', encoding="utf-8")
+        self.assertEqual(CHECKER.check_boundaries(root), [])
+        (root / "app/host/src/lib.rs").write_text(
+            'mod framework { use ::cordis_kernel::Plugin as Adapter; impl Adapter for Business {} }', encoding="utf-8")
+        self.assertTrue(any("app/host/src/lib.rs" in item and "Cordis lifecycle" in item for item in CHECKER.check_boundaries(root)))

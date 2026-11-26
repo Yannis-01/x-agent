@@ -300,7 +300,11 @@ impl ReadOnlyRemote {
     pub async fn wait_until_unavailable(&self) {
         let mut changed = self.state.unavailable.subscribe();
         if !self.state.permits.is_closed() {
-            let _ = changed.changed().await;
+            tokio::select! {
+                biased;
+                () = self.cancelled() => self.state.disconnect(),
+                _ = changed.changed() => {},
+            }
         }
     }
 

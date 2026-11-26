@@ -33,3 +33,6 @@ impl EdgeService {
 impl cordis_kernel::Service for EdgeService {
     const NAME: &'static str = "codeagent.edge";
 }
+
+/// 受保护请求携带此扩展；升级处理器应监听取消并释放连接，包括等待应用事件时。
+pub use cordis_kernel::GenerationCancellation as EdgeCancellation;

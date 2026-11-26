@@ -96,12 +96,13 @@ impl ManagedEdge {
 
 async fn admit_request(
     State(generation): State<GenerationCancellation>,
-    request: Request,
+    mut request: Request,
     next: Next,
 ) -> Response {
     if generation.is_cancelled() {
         StatusCode::SERVICE_UNAVAILABLE.into_response()
     } else {
+        request.extensions_mut().insert(generation);
         next.run(request).await
     }
 }

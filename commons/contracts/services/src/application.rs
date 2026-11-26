@@ -3,8 +3,13 @@ use agent_contracts::application::{AppError, TurnSnapshot, TurnTransition};
 use agent_contracts::{CreateSession, SessionId, SubmitTurn, TurnId, TurnMachine, TurnState};
 use std::sync::{Arc, Mutex};
 
-#[derive(Clone, Default)]
-pub struct AppSourceId(Arc<()>);
+#[derive(Clone)]
+pub struct AppSourceId(Arc<dyn std::any::Any + Send + Sync>);
+impl Default for AppSourceId {
+    fn default() -> Self {
+        Self(Arc::new(()))
+    }
+}
 impl AppSourceId {
     pub fn same_source(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
@@ -13,9 +18,9 @@ impl AppSourceId {
 pub trait ApplicationSource {
     fn source_id(&self) -> Option<AppSourceId>;
 }
-impl<T: ApplicationSource> ApplicationSource for Arc<Mutex<T>> {
+impl<T: Send + 'static> ApplicationSource for Arc<Mutex<T>> {
     fn source_id(&self) -> Option<AppSourceId> {
-        self.lock().ok()?.source_id()
+        Some(AppSourceId(self.clone()))
     }
 }
 pub trait SessionAccess {
@@ -86,12 +91,12 @@ pub trait ApplicationState {
     fn submit_turn_with(
         &mut self,
         input: SubmitTurn,
-        persist: &mut dyn FnMut(&TurnId, &SubmitTurn) -> Result<(), AppError>,
+        persist: SubmitPersistence<'_>,
     ) -> Result<TurnId, AppError>;
     fn submit_turn_planned_with(
         &mut self,
         input: SubmitTurn,
-        persist: &mut AdmissionPersistence<'_>,
+        persist: AdmissionPersistence<'_>,
     ) -> Result<TurnSnapshot, AppError>;
     fn session(&self, id: &SessionId) -> Option<SessionView<'_>>;
     fn session_count(&self) -> usize;
@@ -110,14 +115,14 @@ pub trait ApplicationState {
         &mut self,
         turn_id: &TurnId,
         expected_version: i64,
-        persist: &mut TransitionPersistence<'_>,
+        persist: TransitionPersistence<'_>,
     ) -> Result<TurnSnapshot, AppError>;
     fn transition_turn_with(
         &mut self,
         turn_id: &TurnId,
         expected_version: i64,
         next: TurnState,
-        persist: &mut TransitionPersistence<'_>,
+        persist: TransitionPersistence<'_>,
     ) -> Result<TurnSnapshot, AppError>;
     fn cancel_turn(
         &mut self,
@@ -128,7 +133,7 @@ pub trait ApplicationState {
         &mut self,
         turn_id: &TurnId,
         expected_version: i64,
-        persist: &mut TransitionPersistence<'_>,
+        persist: TransitionPersistence<'_>,
     ) -> Result<TurnSnapshot, AppError>;
     fn resume_turn(
         &mut self,
@@ -139,7 +144,7 @@ pub trait ApplicationState {
         &mut self,
         turn_id: &TurnId,
         expected_version: i64,
-        persist: &mut dyn FnMut(&TurnTransition) -> Result<(), AppError>,
+        persist: ResumePersistence<'_>,
     ) -> Result<TurnSnapshot, AppError>;
 }
 pub struct AppGuard<'a>(Box<dyn ApplicationState + 'a>);
@@ -171,20 +176,15 @@ impl<'a> AppGuard<'a> {
     where
         E: From<AppError>,
     {
-        let mut persist = Some(persist);
         let mut original_error = None;
-        let mut erased = |arg0: &TurnId, arg1: &SubmitTurn| match persist
-            .take()
-            .expect("persistence callback invoked once")(
-            arg0, arg1
-        ) {
+        let erased = |arg0: &TurnId, arg1: &SubmitTurn| match persist(arg0, arg1) {
             Ok(()) => Ok(()),
             Err(error) => {
                 original_error = Some(error);
                 Err(AppError::InvalidRequest)
             }
         };
-        let result = self.0.submit_turn_with(input, &mut erased);
+        let result = self.0.submit_turn_with(input, Box::new(erased));
         match original_error {
             Some(error) => Err(error),
             None => result.map_err(E::from),
@@ -198,12 +198,9 @@ impl<'a> AppGuard<'a> {
     where
         E: From<AppError>,
     {
-        let mut persist = Some(persist);
         let mut original_error = None;
-        let mut erased =
-            |arg0: &TurnSnapshot, arg1: &SubmitTurn, arg2: Option<&TurnTransition>| match persist
-                .take()
-                .expect("persistence callback invoked once")(
+        let erased =
+            |arg0: &TurnSnapshot, arg1: &SubmitTurn, arg2: Option<&TurnTransition>| match persist(
                 arg0, arg1, arg2,
             ) {
                 Ok(()) => Ok(()),
@@ -212,7 +209,7 @@ impl<'a> AppGuard<'a> {
                     Err(AppError::InvalidRequest)
                 }
             };
-        let result = self.0.submit_turn_planned_with(input, &mut erased);
+        let result = self.0.submit_turn_planned_with(input, Box::new(erased));
         match original_error {
             Some(error) => Err(error),
             None => result.map_err(E::from),
@@ -255,22 +252,18 @@ impl<'a> AppGuard<'a> {
     where
         E: From<AppError>,
     {
-        let mut persist = Some(persist);
         let mut original_error = None;
-        let mut erased = |arg0: &TurnTransition, arg1: Option<&TurnTransition>| match persist
-            .take()
-            .expect("persistence callback invoked once")(
-            arg0, arg1
-        ) {
-            Ok(()) => Ok(()),
-            Err(error) => {
-                original_error = Some(error);
-                Err(AppError::InvalidRequest)
-            }
-        };
+        let erased =
+            |arg0: &TurnTransition, arg1: Option<&TurnTransition>| match persist(arg0, arg1) {
+                Ok(()) => Ok(()),
+                Err(error) => {
+                    original_error = Some(error);
+                    Err(AppError::InvalidRequest)
+                }
+            };
         let result = self
             .0
-            .finish_turn_with(turn_id, expected_version, &mut erased);
+            .finish_turn_with(turn_id, expected_version, Box::new(erased));
         match original_error {
             Some(error) => Err(error),
             None => result.map_err(E::from),
@@ -286,22 +279,18 @@ impl<'a> AppGuard<'a> {
     where
         E: From<AppError>,
     {
-        let mut persist = Some(persist);
         let mut original_error = None;
-        let mut erased = |arg0: &TurnTransition, arg1: Option<&TurnTransition>| match persist
-            .take()
-            .expect("persistence callback invoked once")(
-            arg0, arg1
-        ) {
-            Ok(()) => Ok(()),
-            Err(error) => {
-                original_error = Some(error);
-                Err(AppError::InvalidRequest)
-            }
-        };
+        let erased =
+            |arg0: &TurnTransition, arg1: Option<&TurnTransition>| match persist(arg0, arg1) {
+                Ok(()) => Ok(()),
+                Err(error) => {
+                    original_error = Some(error);
+                    Err(AppError::InvalidRequest)
+                }
+            };
         let result = self
             .0
-            .transition_turn_with(turn_id, expected_version, next, &mut erased);
+            .transition_turn_with(turn_id, expected_version, next, Box::new(erased));
         match original_error {
             Some(error) => Err(error),
             None => result.map_err(E::from),
@@ -323,22 +312,18 @@ impl<'a> AppGuard<'a> {
     where
         E: From<AppError>,
     {
-        let mut persist = Some(persist);
         let mut original_error = None;
-        let mut erased = |arg0: &TurnTransition, arg1: Option<&TurnTransition>| match persist
-            .take()
-            .expect("persistence callback invoked once")(
-            arg0, arg1
-        ) {
-            Ok(()) => Ok(()),
-            Err(error) => {
-                original_error = Some(error);
-                Err(AppError::InvalidRequest)
-            }
-        };
+        let erased =
+            |arg0: &TurnTransition, arg1: Option<&TurnTransition>| match persist(arg0, arg1) {
+                Ok(()) => Ok(()),
+                Err(error) => {
+                    original_error = Some(error);
+                    Err(AppError::InvalidRequest)
+                }
+            };
         let result = self
             .0
-            .cancel_turn_with(turn_id, expected_version, &mut erased);
+            .cancel_turn_with(turn_id, expected_version, Box::new(erased));
         match original_error {
             Some(error) => Err(error),
             None => result.map_err(E::from),
@@ -360,13 +345,8 @@ impl<'a> AppGuard<'a> {
     where
         E: From<AppError>,
     {
-        let mut persist = Some(persist);
         let mut original_error = None;
-        let mut erased = |arg0: &TurnTransition| match persist
-            .take()
-            .expect("persistence callback invoked once")(
-            arg0
-        ) {
+        let erased = |arg0: &TurnTransition| match persist(arg0) {
             Ok(()) => Ok(()),
             Err(error) => {
                 original_error = Some(error);
@@ -375,7 +355,7 @@ impl<'a> AppGuard<'a> {
         };
         let result = self
             .0
-            .resume_turn_with(turn_id, expected_version, &mut erased);
+            .resume_turn_with(turn_id, expected_version, Box::new(erased));
         match original_error {
             Some(error) => Err(error),
             None => result.map_err(E::from),
@@ -384,8 +364,12 @@ impl<'a> AppGuard<'a> {
 }
 
 /// Admission persistence runs at most once in the coordinator lock; replay can skip it.
-pub type AdmissionPersistence<'a> =
-    dyn FnMut(&TurnSnapshot, &SubmitTurn, Option<&TurnTransition>) -> Result<(), AppError> + 'a;
+pub type AdmissionPersistence<'a> = Box<
+    dyn FnOnce(&TurnSnapshot, &SubmitTurn, Option<&TurnTransition>) -> Result<(), AppError> + 'a,
+>;
 /// The backend commits memory only after this persistence operation succeeds.
 pub type TransitionPersistence<'a> =
-    dyn FnMut(&TurnTransition, Option<&TurnTransition>) -> Result<(), AppError> + 'a;
+    Box<dyn FnOnce(&TurnTransition, Option<&TurnTransition>) -> Result<(), AppError> + 'a>;
+
+pub type SubmitPersistence<'a> = Box<dyn FnOnce(&TurnId, &SubmitTurn) -> Result<(), AppError> + 'a>;
+pub type ResumePersistence<'a> = Box<dyn FnOnce(&TurnTransition) -> Result<(), AppError> + 'a>;

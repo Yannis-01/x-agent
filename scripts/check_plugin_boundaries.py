@@ -85,27 +85,49 @@ def rust_code(source):
 
 
 def implements_plugin(source, namespaces):
-    code = rust_code(source)
+    return scope_implements_plugin(rust_code(source), namespaces)
+
+
+def split_modules(code):
+    """Keep imports in their Rust module; sibling modules do not share use items."""
+    parts, children, position = [], [], 0
+    pattern = re.compile(r"\bmod\s+\w+\s*\{")
+    while match := pattern.search(code, position):
+        start, depth = match.end(), 1
+        end = start
+        while end < len(code) and depth:
+            depth += (code[end] == "{") - (code[end] == "}")
+            end += 1
+        parts.append(code[position:start] + "}")
+        children.append(code[start:end - 1])
+        position = end
+    parts.append(code[position:])
+    return "".join(parts), children
+
+
+def scope_implements_plugin(code, namespaces):
+    code, children = split_modules(code)
     imports = re.findall(r"\buse\s+([^;]+);", code)
     namespaces = set(namespaces)
     for _ in range(len(imports) + 1):
         before = set(namespaces)
         for item in imports:
-            alias = re.fullmatch(r"\s*(\w+)\s+as\s+(\w+)\s*", item)
+            alias = re.fullmatch(r"\s*(?:::)?(\w+)\s+as\s+(\w+)\s*", item)
             if alias and alias[1] in namespaces:
                 namespaces.add(alias[2])
         if before == namespaces:
             break
     names = set()
     for item in imports:
-        if any(re.match(r"\s*" + re.escape(name) + r"\s*::", item) for name in namespaces):
+        if any(re.match(r"\s*(?:::)?" + re.escape(name) + r"\s*::", item) for name in namespaces):
             if re.search(r"::\s*\*", item):
                 names.add("Plugin")
             names.update(match[1] or "Plugin" for match in re.finditer(r"\bPlugin\b(?:\s+as\s+(\w+))?", item))
     paths = [re.escape(name) for name in names]
-    paths.extend(re.escape(name) + r"\s*::\s*Plugin" for name in namespaces)
+    paths.extend(r"(?:::)?" + re.escape(name) + r"\s*::\s*Plugin" for name in namespaces)
     pattern = r"\bimpl\b[^;{}]*?(?<![\w:])(?:" + "|".join(paths) + r")\s+for\b"
-    return bool(re.search(pattern, code, re.DOTALL))
+    return bool(re.search(pattern, code, re.DOTALL)) or any(
+        scope_implements_plugin(child, namespaces) for child in children)
 
 
 def ownership_problems(location, manifest):

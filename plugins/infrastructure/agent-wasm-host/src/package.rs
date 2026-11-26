@@ -209,5 +209,5 @@ impl PackageBudgets {
 }
 
 #[cfg(test)]
-#[path = "../tests/unit/tests/package_health.rs"]
+#[path = "../tests/unit/package.rs"]
 mod tests;

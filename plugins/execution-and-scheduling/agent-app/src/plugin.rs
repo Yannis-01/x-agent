@@ -10,7 +10,7 @@ use std::{
     sync::{Arc, Mutex, MutexGuard, TryLockError},
 };
 
-use crate::{AppError, SessionCoordinator, TurnSnapshot, TurnTransition};
+use crate::{AppError, SessionCoordinator, TurnSnapshot};
 use agent_contracts::{CreateSession, SessionId, SubmitTurn, TurnId, TurnMachine, TurnState};
 pub use agent_service_contracts::{AppAccessError, AppService};
 use agent_service_contracts::{
@@ -85,14 +85,14 @@ impl ApplicationState for ManagedGuard<'_> {
     fn submit_turn_with(
         &mut self,
         input: SubmitTurn,
-        persist: &mut dyn FnMut(&TurnId, &SubmitTurn) -> Result<(), AppError>,
+        persist: agent_service_contracts::SubmitPersistence<'_>,
     ) -> Result<TurnId, AppError> {
         self.0.submit_turn_with(input, persist)
     }
     fn submit_turn_planned_with(
         &mut self,
         input: SubmitTurn,
-        persist: &mut agent_service_contracts::AdmissionPersistence<'_>,
+        persist: agent_service_contracts::AdmissionPersistence<'_>,
     ) -> Result<TurnSnapshot, AppError> {
         self.0.submit_turn_planned_with(input, persist)
     }
@@ -131,7 +131,7 @@ impl ApplicationState for ManagedGuard<'_> {
         &mut self,
         turn_id: &TurnId,
         expected_version: i64,
-        persist: &mut agent_service_contracts::TransitionPersistence<'_>,
+        persist: agent_service_contracts::TransitionPersistence<'_>,
     ) -> Result<TurnSnapshot, AppError> {
         self.0.finish_turn_with(turn_id, expected_version, persist)
     }
@@ -140,7 +140,7 @@ impl ApplicationState for ManagedGuard<'_> {
         turn_id: &TurnId,
         expected_version: i64,
         next: TurnState,
-        persist: &mut agent_service_contracts::TransitionPersistence<'_>,
+        persist: agent_service_contracts::TransitionPersistence<'_>,
     ) -> Result<TurnSnapshot, AppError> {
         self.0
             .transition_turn_with(turn_id, expected_version, next, persist)
@@ -156,7 +156,7 @@ impl ApplicationState for ManagedGuard<'_> {
         &mut self,
         turn_id: &TurnId,
         expected_version: i64,
-        persist: &mut agent_service_contracts::TransitionPersistence<'_>,
+        persist: agent_service_contracts::TransitionPersistence<'_>,
     ) -> Result<TurnSnapshot, AppError> {
         self.0.cancel_turn_with(turn_id, expected_version, persist)
     }
@@ -171,7 +171,7 @@ impl ApplicationState for ManagedGuard<'_> {
         &mut self,
         turn_id: &TurnId,
         expected_version: i64,
-        persist: &mut dyn FnMut(&TurnTransition) -> Result<(), AppError>,
+        persist: agent_service_contracts::ResumePersistence<'_>,
     ) -> Result<TurnSnapshot, AppError> {
         self.0.resume_turn_with(turn_id, expected_version, persist)
     }

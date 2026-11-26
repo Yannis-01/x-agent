@@ -113,7 +113,8 @@ impl ReadOnlyRemote {
         let held = state
             .capacity
             .saturating_sub(state.permits.available_permits());
-        (!state.permits.is_closed()).then(|| u32::try_from(held).unwrap_or(u32::MAX))
+        (!state.permits.is_closed() && self.generation.as_ref().is_none_or(|g| g.is_available()))
+            .then(|| u32::try_from(held).unwrap_or(u32::MAX))
     }
 
     /// 仅更新健康阈值，已准入调用与探测的时限保持原样。
@@ -140,6 +141,9 @@ impl ReadOnlyRemote {
     }
 
     pub fn health_report(&self) -> Option<RuntimeHealthReport> {
+        if self.generation.as_ref().is_some_and(|g| !g.is_available()) {
+            return None;
+        }
         Some(
             self.state
                 .health

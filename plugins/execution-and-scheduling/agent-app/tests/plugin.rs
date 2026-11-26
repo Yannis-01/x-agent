@@ -15,6 +15,23 @@ async fn serves_the_original_coordinator_and_retires_old_handles() {
     let session = SessionId::from("shared-coordinator-state");
     let service = ctx.try_service::<AppService>().unwrap();
     assert!(service.owns_state(&state));
+    let held = state.lock().unwrap();
+    let (send, receive) = std::sync::mpsc::channel();
+    let checked_service = service.clone();
+    let checked_state = state.clone();
+    let checking = std::thread::spawn(move || {
+        send.send(checked_service.owns_state(&checked_state))
+            .unwrap()
+    });
+    let result = receive.recv_timeout(std::time::Duration::from_secs(1));
+    drop(held);
+    checking.join().unwrap();
+    assert_eq!(
+        result,
+        Ok(true),
+        "source identity must remain available while the state is locked"
+    );
+
     assert!(service.lock().unwrap().create_session(session.clone()));
     assert!(state.lock().unwrap().session(&session).is_some());
 

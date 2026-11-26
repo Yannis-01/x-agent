@@ -130,6 +130,10 @@ async fn retirement_cancels_outbound_handshake_and_closes_cached_connections() {
         Err(RemoteError::Unavailable)
     ));
     assert_eq!(service.active_connections(), 0);
+    assert_eq!(remote.active_calls(), None);
+    tokio::time::timeout(Duration::from_secs(2), remote.wait_until_unavailable())
+        .await
+        .unwrap();
     assert_eq!(
         remote.manual_health_probe(Duration::from_secs(1)).await,
         Err(RemoteError::Unavailable)

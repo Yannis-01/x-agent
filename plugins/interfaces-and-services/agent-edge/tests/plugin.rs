@@ -38,11 +38,18 @@ async fn retirement_closes_sse_and_upgraded_websocket_before_drain_finishes() {
             )
             .route(
                 "/ws",
-                get(|ws: WebSocketUpgrade| async {
-                    ws.on_upgrade(
-                        |mut socket| async move { while socket.recv().await.is_some() {} },
-                    )
-                }),
+                get(
+                    |ws: WebSocketUpgrade,
+                     axum::Extension(generation): axum::Extension<
+                        agent_edge_contracts::EdgeCancellation,
+                    >| async {
+                        ws.on_upgrade(|socket| async move {
+                            let _socket = socket;
+                            // 仅等待应用事件的处理器也必须响应代次取消。
+                            generation.cancelled().await;
+                        })
+                    },
+                ),
             );
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();

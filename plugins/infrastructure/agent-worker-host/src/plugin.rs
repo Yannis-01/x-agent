@@ -64,6 +64,10 @@ pub(crate) struct WorkerHostGeneration {
 }
 
 impl WorkerHostGeneration {
+    pub(crate) fn is_available(&self) -> bool {
+        !self.cancellation.is_cancelled()
+    }
+
     fn active_count(&self) -> usize {
         *self.active.lock().unwrap_or_else(PoisonError::into_inner)
     }

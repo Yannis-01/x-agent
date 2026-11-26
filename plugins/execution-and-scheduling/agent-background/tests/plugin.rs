@@ -71,7 +71,7 @@ async fn primary_write_stop_reaches_all_jobs_without_retiring_the_plugin() {
 }
 
 #[tokio::test]
-async fn wasi_health_reports_job_failure_to_both_stop_and_disposal() {
+async fn wasi_health_reports_job_failure_in_stop_and_disposal_report() {
     use agent_background::WasiHealthPlugin;
     use agent_service_contracts::{WasiHealthConfig, WasiHealthService};
     use std::{io, sync::Arc};
@@ -95,5 +95,7 @@ async fn wasi_health_reports_job_failure_to_both_stop_and_disposal() {
         .unwrap();
     let service = ctx.try_service::<WasiHealthService>().unwrap();
     assert!(service.stop_and_join().await.is_err());
-    assert!(fiber.dispose().await.is_err());
+    let report = fiber.dispose().await.unwrap();
+    assert!(matches!(report.cleanup_failures.as_ref(), [failure]
+        if matches!(failure.kind(), cordis_kernel::CleanupFailureKind::Action(error) if error.is::<io::Error>())));
 }

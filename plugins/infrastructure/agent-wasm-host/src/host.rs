@@ -20,7 +20,7 @@ use wasmtime::{
 };
 
 #[cfg(test)]
-#[path = "../tests/unit/tests/concurrency.rs"]
+#[path = "../tests/unit/host.rs"]
 mod tests;
 
 pub(super) struct Runtime {

@@ -246,6 +246,7 @@ impl RemoteBackend for TransportRemote {
 struct GenerationIo {
     stream: LocalWorkerIo,
     cancelled: BoxFuture<'static, ()>,
+    terminated: bool,
     _lease: super::ActiveSession,
 }
 impl GenerationIo {
@@ -257,11 +258,13 @@ impl GenerationIo {
         Ok(Self {
             stream,
             cancelled: Box::pin(async move { generation.cancelled().await }),
+            terminated: false,
             _lease: lease,
         })
     }
     fn check(&mut self, cx: &mut std::task::Context<'_>) -> std::io::Result<()> {
-        if self.cancelled.as_mut().poll(cx).is_ready() {
+        if self.terminated || self.cancelled.as_mut().poll(cx).is_ready() {
+            self.terminated = true;
             Err(std::io::Error::new(
                 std::io::ErrorKind::BrokenPipe,
                 "worker host generation closed",
@@ -304,6 +307,12 @@ impl tokio::io::AsyncWrite for GenerationIo {
         self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
-        std::pin::Pin::new(&mut self.get_mut().stream).poll_shutdown(cx)
+        let this = self.get_mut();
+        this.check(cx)?;
+        std::pin::Pin::new(&mut this.stream).poll_shutdown(cx)
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/plugin/contracts.rs"]
+mod tests;

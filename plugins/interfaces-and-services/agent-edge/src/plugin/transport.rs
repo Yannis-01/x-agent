@@ -27,6 +27,7 @@ impl axum::serve::Listener for RetiringListener {
             RetiringIo {
                 stream,
                 cancelled: Box::pin(async move { generation.cancelled().await }),
+                terminated: false,
                 _lease: self.activity.admit(),
             },
             address,
@@ -39,11 +40,13 @@ impl axum::serve::Listener for RetiringListener {
 pub(super) struct RetiringIo {
     stream: TcpStream,
     cancelled: BoxFuture<'static, ()>,
+    terminated: bool,
     _lease: Option<DetachedWritePermit>,
 }
 impl RetiringIo {
     fn check(&mut self, cx: &mut Context<'_>) -> io::Result<()> {
-        if self.cancelled.as_mut().poll(cx).is_ready() || self._lease.is_none() {
+        if self.terminated || self.cancelled.as_mut().poll(cx).is_ready() || self._lease.is_none() {
+            self.terminated = true;
             Err(io::Error::new(
                 io::ErrorKind::ConnectionAborted,
                 "edge generation closed",
@@ -80,6 +83,12 @@ impl AsyncWrite for RetiringIo {
         Pin::new(&mut this.stream).poll_flush(cx)
     }
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().stream).poll_shutdown(cx)
+        let this = self.get_mut();
+        this.check(cx)?;
+        Pin::new(&mut this.stream).poll_shutdown(cx)
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/plugin/transport.rs"]
+mod tests;

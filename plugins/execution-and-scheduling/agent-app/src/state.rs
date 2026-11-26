@@ -5,7 +5,6 @@ use agent_contracts::{CreateSession, IdempotencyKey, SessionId, SubmitTurn, Turn
 use std::collections::HashMap;
 
 pub struct AppState {
-    source: agent_service_contracts::AppSourceId,
     sessions: HashMap<SessionId, SessionCoordinator>,
     session_creations: HashMap<IdempotencyKey, (SessionId, CreateSession)>,
     queue_limit: usize,
@@ -14,7 +13,6 @@ pub struct AppState {
 impl Default for AppState {
     fn default() -> Self {
         Self {
-            source: Default::default(),
             sessions: HashMap::new(),
             session_creations: HashMap::new(),
             queue_limit: SESSION_QUEUE_LIMIT,
@@ -258,11 +256,5 @@ impl AppState {
             .find(|session| session.turn(turn_id).is_some())
             .ok_or(AppError::UnknownTurn)?
             .resume_with(turn_id, expected_version, persist)
-    }
-}
-
-impl agent_service_contracts::ApplicationSource for AppState {
-    fn source_id(&self) -> Option<agent_service_contracts::AppSourceId> {
-        Some(self.source.clone())
     }
 }
