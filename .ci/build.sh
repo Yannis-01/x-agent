@@ -56,15 +56,27 @@ prepare_ci_tools() {
     bot-gate config validate bot-gate.toml
 }
 
-# 1. 阻塞性构建检查：同时产出 Linux 二进制与原生 Windows MSVC (.exe) 产物；无论成败均通过 runWithLog 留存日志
+# 1. 阻塞性构建检查：同时产出 Linux x86_64、Linux ARM64 与原生 Windows MSVC (.exe) 产物
 BINS=(codeagent-server codeagent-client codeagent-tui codeagent-plugin-pack)
+ARM64_TARGET="${LINUX_ARM64_TARGET:-aarch64-unknown-linux-gnu}"
+ARM64_ZIG_TARGET="${LINUX_ARM64_ZIG_TARGET:-aarch64-unknown-linux-gnu.2.28}"
 WIN_TARGET="${WINDOWS_TARGET:-x86_64-pc-windows-msvc}"
 
-runWithLog --name "Linux Release Build" cargo-build-linux.log \
+runWithLog --name "Linux x86_64 Release Build" cargo-build-linux-x86_64.log \
     cargo build --release --locked
 
+if command -v cargo-zigbuild >/dev/null 2>&1; then
+    runWithLog --name "Linux ARM64 Release Build" cargo-build-linux-arm64.log \
+        cargo zigbuild --release --target "${ARM64_ZIG_TARGET}" --locked
+elif [[ "${CI:-}" == "true" ]]; then
+    echo "✖ CI 环境缺少 cargo-zigbuild，无法交叉编译 Linux ARM64 产物" >&2
+    exit 1
+else
+    echo "ℹ️ 本地未安装 cargo-zigbuild，跳过 Linux ARM64 (${ARM64_TARGET}) 交叉编译"
+fi
+
 if command -v cargo-xwin >/dev/null 2>&1; then
-    XWIN_ARCH="${XWIN_ARCH:-x86_64}" runWithLog --name "Windows Release Build (.exe)" cargo-build-windows.log \
+    XWIN_ARCH="${XWIN_ARCH:-x86_64}" runWithLog --name "Windows x86_64 Release Build (.exe)" cargo-build-windows-x86_64.log \
         cargo xwin build --release --target "${WIN_TARGET}" --locked
 elif [[ "${CI:-}" == "true" ]]; then
     echo "✖ CI 环境缺少 cargo-xwin，无法交叉编译 Windows .exe 产物" >&2
@@ -74,16 +86,19 @@ else
 fi
 
 STAGE_DIST=$(mktemp -d "${TMPDIR:-/tmp}/ci-dist.XXXXXX")
-mkdir -p "${STAGE_DIST}/linux-x86_64" "${STAGE_DIST}/windows-x86_64"
+mkdir -p "${STAGE_DIST}/linux-x86_64" "${STAGE_DIST}/linux-arm64" "${STAGE_DIST}/windows-x86_64"
 for bin in "${BINS[@]}"; do
     if [[ -x "target/release/${bin}" ]]; then
         cp -f "target/release/${bin}" "${STAGE_DIST}/linux-x86_64/${bin}"
+    fi
+    if [[ -x "target/${ARM64_TARGET}/release/${bin}" ]]; then
+        cp -f "target/${ARM64_TARGET}/release/${bin}" "${STAGE_DIST}/linux-arm64/${bin}"
     fi
     if [[ -f "target/${WIN_TARGET}/release/${bin}.exe" ]]; then
         cp -f "target/${WIN_TARGET}/release/${bin}.exe" "${STAGE_DIST}/windows-x86_64/${bin}.exe"
     fi
 done
-saveDist "${STAGE_DIST}/linux-x86_64" "${STAGE_DIST}/windows-x86_64"
+saveDist "${STAGE_DIST}/linux-x86_64" "${STAGE_DIST}/linux-arm64" "${STAGE_DIST}/windows-x86_64"
 rm -rf "${STAGE_DIST}"
 
 # 2. 非阻塞质量与度量检查：仅作 PR 评论展示，绝不导致构建失败
