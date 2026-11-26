@@ -340,7 +340,7 @@ async fn with_gateway<T: Send + 'static>(
     mut request: CapabilityRequest,
     lease: Option<Arc<File>>,
     run: impl FnOnce(
-        &mut agent_capability_gateway::CapabilityGateway,
+        &mut agent_service_contracts::GatewayGuard<'_>,
         Option<&dyn RuntimeApprovalStore>,
         &CapabilityRequest,
     ) -> Result<T, ApprovalError>

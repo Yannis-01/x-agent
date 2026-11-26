@@ -107,7 +107,7 @@
 | `EventEnvelope` | `event_id`、`event_type`、`event_version`、`durability`、`session_id`、`payload` | 持久事件额外包含 `sequence` 和 `cursor`，实时信号包含 `stream_sequence` |
 | `ErrorObject` | `type`、`title`、`status`、`code`、`detail`、`request_id`、`retryable`、`retry_after`、`details` | 不得包含密钥、完整提示词或未脱敏输出 |
 
-JSON Schema Registry 为每个 DTO 分配稳定的 schema ID 和版本。首版文件布局固定为 `schemas/codeagent/v1/{common,plugin,worker,client}/`，文件名使用消息名加 `.schema.json`。Protobuf 消息复用相同语义，但保留独立的字段编号和兼容规则。发布包必须同时包含 Schema Registry、Protobuf 描述集和校验摘要。
+JSON Schema Registry 为每个 DTO 分配稳定的 schema ID 和版本。首版文件布局固定为 `commons/contracts/schemas/codeagent/v1/{common,plugin,worker,client}/`，文件名使用消息名加 `.schema.json`。Protobuf 消息复用相同语义，但保留独立的字段编号和兼容规则。发布包必须同时包含 Schema Registry、Protobuf 描述集和校验摘要。
 
 ### 契约错误分类
 
@@ -820,8 +820,8 @@ Secret 引用只记录名称和版本，不记录密钥值。配置摘要使用�
 | Crate | 责任 | 依赖边界 |
 |---|---|---|
 | `agent-contracts` | 公共 Service、Event、Turn、错误和 DTO | 不依赖具体插件实现 |
-| `agent-kernel` | 独立执行核心及目标 `KernelPlugin` | 当前编译依赖 `agent-contracts`。目标插件发布 `KernelService`，核心通过执行端口接收选定能力 |
-| `agent-app` | Session、Turn、队列、取消和应用协调 | 编译依赖 `agent-kernel` 和 `agent-contracts`，服务端负责装配存储 |
+| `agent-loop` | 独立执行核心及目标 `KernelPlugin` | 当前编译依赖 `agent-contracts`。目标插件发布 `KernelService`，核心通过执行端口接收选定能力 |
+| `agent-app` | Session、Turn、队列、取消和应用协调 | 编译依赖 `agent-loop` 和 `agent-contracts`，服务端负责装配存储 |
 | `agent-storage-sqlite` | SQLite、WAL、事件、快照、恢复扫描和 FTS5 | 独立存储边界，不依赖 app |
 | `agent-capability-gateway` | 能力鉴权、权限白名单、Policy、风险和审批门禁 | 只依赖标准库和错误模型，可被 app/server/executor 复用 |
 | `agent-plugin-manager` | ZIP 插件包、Manifest、签名、版本和蓝绿切换 | 目标提供可信 `PluginManagerPlugin` 和应用层管理及路由 Service |

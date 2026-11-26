@@ -3,9 +3,12 @@
 use super::*;
 use crate::service::builtin_runtime::BuiltinRuntime;
 use crate::{ArtifactGateway, ServerState, turn_runner::TurnRunnerError};
+use agent_capability_gateway::CapabilityGateway;
 use agent_contracts::PluginId;
 use agent_plugins_model::LoopbackModelProvider;
 use cordis_kernel::FiberState;
+use cordis_kernel::Service;
+use std::sync::{Arc, Mutex};
 use std::{collections::BTreeSet, sync::mpsc, time::Duration};
 use tokio::sync::oneshot;
 

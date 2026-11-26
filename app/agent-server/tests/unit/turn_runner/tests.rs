@@ -3,7 +3,7 @@
 use super::*;
 use crate::{ServerState, router};
 use agent_contracts::{ApprovalId, CallContext, ErrorCategory, TurnState};
-use agent_kernel::{
+use agent_loop::{
     KernelContext, KernelLimits, KernelMessage, KernelModelProvider, KernelModelRequest,
     KernelTextGateway, ModelAction, ModelReply, ModelUsage, TextOperation, TextToolCall,
     TextToolOutcome,

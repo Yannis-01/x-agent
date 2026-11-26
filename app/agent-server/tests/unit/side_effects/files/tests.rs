@@ -13,7 +13,7 @@ fn publication_permit_remains_held_until_the_final_file_exists() {
     let root = tempfile::tempdir().unwrap();
     let data = root.path().join("private");
     agent_storage_sqlite::create_private_managed_directory(&data).unwrap();
-    let files = ArtifactFiles::open(&data).unwrap();
+    let files = agent_storage_sqlite::open_artifact_files(&data).unwrap();
     let id = "d".repeat(64);
     let published = data.join("artifacts").join(format!("{id}.txt"));
     files
@@ -29,7 +29,7 @@ fn artifact_paths_and_duplicate_publishes_are_bounded() {
     let directory = tempfile::tempdir().unwrap();
     let data = directory.path().join("private-data");
     agent_storage_sqlite::create_private_managed_directory(&data).unwrap();
-    let driver = ArtifactFiles::open(&data).unwrap();
+    let driver = agent_storage_sqlite::open_artifact_files(&data).unwrap();
     let id = "a".repeat(64);
     assert!(!driver.matches(&id, &hash(b"first")).unwrap());
     assert!(driver.save("../escape", b"denied", || Ok(())).is_err());
@@ -58,7 +58,7 @@ fn matching_hardlink_is_not_accepted_as_artifact_evidence() {
     let directory = tempfile::tempdir().unwrap();
     let data = directory.path().join("private-data");
     agent_storage_sqlite::create_private_managed_directory(&data).unwrap();
-    let driver = ArtifactFiles::open(&data).unwrap();
+    let driver = agent_storage_sqlite::open_artifact_files(&data).unwrap();
     let original = data.join("external.txt");
     let id = "b".repeat(64);
     let target = data.join("artifacts").join(format!("{id}.txt"));

@@ -9,7 +9,7 @@ const TTL: Duration = Duration::from_secs(300);
 
 fn credentials() -> (SqliteStore, DeviceCredentials) {
     let store = SqliteStore::open_in_memory().unwrap();
-    let credentials = DeviceCredentials::new(store.clone()).unwrap();
+    let credentials = agent_identity::create_credentials(store.clone()).unwrap();
     credentials
         .register_device("desktop-1", "owner-1", "keychain:desktop")
         .unwrap();
@@ -121,7 +121,7 @@ fn concurrent_redemption_can_succeed_only_once_and_new_epoch_cannot_redeem() {
         .issue_browser_nonce(launcher.expose_secret(), ORIGIN, &[TokenScope::Read], TTL)
         .unwrap()
         .unwrap();
-    let replacement = DeviceCredentials::new(store).unwrap();
+    let replacement = agent_identity::create_credentials(store).unwrap();
     assert!(
         replacement
             .redeem_browser_nonce(nonce.expose_secret(), "desktop-1", ORIGIN)

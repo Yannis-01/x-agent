@@ -62,7 +62,7 @@ def check_layout(root):
         elif path.name.endswith(".test.mjs"):
             problem(path, "Node test entries belong in clients/web/tests/")
 
-    for package in ("scripts", "proto", "schemas"):
+    for package in ("scripts", "commons/contracts/proto", "commons/contracts/schemas"):
         directory = root / package
         for path in directory.rglob("*.py"):
             parts = path.relative_to(directory).parts

@@ -1,7 +1,7 @@
 //! 回环插件发布受代次保护的端口，在线快照保持这一约束。
 
 use agent_contracts::{CallContext, ErrorCategory};
-use agent_kernel::{KernelMessage, KernelModelProvider, KernelModelRequest, TextOperation};
+use agent_contracts::{KernelMessage, KernelModelProvider, KernelModelRequest, TextOperation};
 use agent_plugins_model::{LoopbackModelPlugin, LoopbackModelProvider, LoopbackModelService};
 use cordis_kernel::{PreparedPlugin, Runtime};
 use std::{

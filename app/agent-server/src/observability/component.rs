@@ -2,7 +2,7 @@
 
 use super::{TARGET, provider_metrics::StreamSample};
 use agent_contracts::{CallContext, ErrorCategory};
-use agent_kernel::{
+use agent_loop::{
     KernelModelProvider, KernelModelRequest, ModelFailure, ModelReply, TextProviderIdentity,
     TextToolOutcome,
 };

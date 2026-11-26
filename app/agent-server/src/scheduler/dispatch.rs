@@ -7,7 +7,7 @@ use crate::{
 };
 use agent_app::TurnSnapshot;
 use agent_contracts::{TurnContextReadError, TurnDispatchRequest, TurnProviderBinding};
-use agent_kernel::{KernelContext, KernelLimits, KernelModelProvider, KernelTextGateway};
+use agent_loop::{KernelContext, KernelLimits, KernelModelProvider, KernelTextGateway};
 use agent_storage_sqlite::{ApprovalRenewalReceipt, LinkedApprovalState};
 use std::future::Future;
 use tokio::{sync::watch, task::spawn_blocking};

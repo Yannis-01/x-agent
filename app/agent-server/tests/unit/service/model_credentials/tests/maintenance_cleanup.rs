@@ -1,6 +1,7 @@
 //! 维护闸门覆盖凭据退休的数据库认领与阻塞保险库操作。
 
 use super::*;
+use crate::service::credential_jobs::CredentialJobsExt;
 use crate::service::{
     access::detached_writes::DetachedWrites,
     builtin_runtime::BuiltinRuntime,

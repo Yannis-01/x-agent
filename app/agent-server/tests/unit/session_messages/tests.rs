@@ -1,9 +1,7 @@
 //! 消息 API 读取已选定的后端，退役后保持无缓存拒绝。
 
 use super::*;
-use crate::{
-    device_credentials::DeviceCredentials, router, service::builtin_runtime::BuiltinRuntime,
-};
+use crate::{router, service::builtin_runtime::BuiltinRuntime};
 use agent_contracts::{CompletedSessionMessage, SessionMessageQuery, SessionMessageReader};
 use axum::{
     body::{Body, to_bytes},
@@ -40,7 +38,7 @@ impl SessionMessageReader for Reader {
 #[tokio::test]
 async fn message_dispatch_respects_credential_and_service_generation() {
     let storage = agent_storage_sqlite::SqliteStore::open_in_memory().unwrap();
-    let devices = DeviceCredentials::new(storage.clone()).unwrap();
+    let devices = agent_identity::create_credentials(storage.clone()).unwrap();
     devices
         .register_device("test", "local-user", "keychain:test")
         .unwrap();

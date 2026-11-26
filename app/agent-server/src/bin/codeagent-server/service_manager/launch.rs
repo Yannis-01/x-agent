@@ -1,6 +1,6 @@
 //! 托管启动进程读取系统凭据并为本机服务生成管理员令牌。
 
-use agent_kernel::CheckpointSealKey;
+use agent_loop::CheckpointSealKey;
 use sha2::{Digest, Sha256};
 use std::io;
 use zeroize::Zeroizing;

@@ -69,12 +69,7 @@ impl ArtifactDirectory {
         // 同一私有目录内准备文件，路径固定在禁止删除共享的已核对句柄上。
         // 使用普通文件，避免 FILE_ATTRIBUTE_TEMPORARY 让写入长期留在缓存中。
         let mut file = tempfile::Builder::new().make_in(&self.path, |path| {
-            OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create_new(true)
-                .custom_flags(FILE_FLAG_WRITE_THROUGH)
-                .open(path)
+            acl::create_private_file(path, FILE_FLAG_WRITE_THROUGH)
         })?;
         let prepared: io::Result<T> = (|| {
             acl::require_private_owner(file.as_file())?;

@@ -40,7 +40,7 @@ async fn primary_watch_requires_sqlite_and_disposal_completes_its_task() {
     let id = PluginId::from(PrimaryWatchService::NAME);
     assert_eq!(
         runtime
-            .mount(id.clone(), PrimaryWatchPlugin, config)
+            .mount(id.clone(), PrimaryWatchPlugin, config.into())
             .await
             .unwrap(),
         FiberState::Pending
@@ -86,7 +86,7 @@ async fn schema_fault_stops_primary_jobs_but_keeps_the_global_listener_signal_op
         .await
         .unwrap();
     let watch = runtime
-        .mount_service::<_, PrimaryWatchService>(PrimaryWatchPlugin, config)
+        .mount_service::<_, PrimaryWatchService>(PrimaryWatchPlugin, config.into())
         .await
         .unwrap();
     let external = rusqlite::Connection::open(&database).unwrap();

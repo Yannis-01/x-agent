@@ -1,7 +1,7 @@
 //! 应用层将已授权的只读文本能力映射到签名 WASI 组件。
 
 use agent_contracts::{ApprovalId, CallContext, ErrorCategory};
-use agent_kernel::{
+use agent_loop::{
     ApprovalCapability, Budget, KernelTextGateway, TextOperation, TextToolCall, TextToolOutcome,
 };
 use agent_plugin_manager::{CapabilityDecl, HostCompatibility, VerifiedPluginPackage};

@@ -1,17 +1,17 @@
 //! 本机 Chat Completions 的文本和 Token 用量转换。
 
 use agent_contracts::ErrorCategory;
-use agent_kernel::{
+use agent_contracts::{
     KernelMessage, KernelModelRequest, ModelAction, ModelFailure, ModelReply, ModelUsage,
     TextOperation, TextToolFeedback,
 };
-use agent_plugins_tool::TextToolCatalog;
+use agent_service_contracts::TextToolCatalog;
 use bytes::Bytes;
 use serde::{Deserialize, Serialize, de::IgnoredAny};
 
 pub(super) mod streaming;
 mod tools;
-pub(crate) use agent_plugins_tool::{TEXT_OPERATIONS as TOOLS, text_tool_name as tool_name};
+pub(crate) use agent_service_contracts::{TEXT_OPERATIONS as TOOLS, text_tool_name as tool_name};
 use tools::WireCall;
 
 const MAX_REQUEST_BYTES: usize = 256 * 1024;

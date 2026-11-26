@@ -11,7 +11,7 @@ use std::{
     ptr,
 };
 use windows_sys::Win32::{
-    Foundation::{ERROR_SUCCESS, LocalFree},
+    Foundation::{ERROR_SUCCESS, GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE, LocalFree},
     Security::{
         ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_SIZE_INFORMATION, AclSizeInformation,
         Authorization::{
@@ -22,7 +22,10 @@ use windows_sys::Win32::{
         IsWellKnownSid, OWNER_SECURITY_INFORMATION, PSID, SECURITY_ATTRIBUTES, TOKEN_QUERY,
         TOKEN_USER, TokenUser, WinBuiltinAdministratorsSid, WinLocalSystemSid,
     },
-    Storage::FileSystem::CreateDirectoryW,
+    Storage::FileSystem::{
+        CREATE_NEW, CreateDirectoryW, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE,
+    },
     System::Threading::{GetCurrentProcess, OpenProcessToken},
 };
 
@@ -38,6 +41,50 @@ impl Drop for Descriptor {
 }
 
 pub(super) fn create_private_directory(path: &Path) -> io::Result<()> {
+    let security = private_descriptor(true)?;
+    let attributes = SECURITY_ATTRIBUTES {
+        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: security.0,
+        bInheritHandle: 0,
+    };
+    let path: Vec<_> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    if unsafe { CreateDirectoryW(path.as_ptr(), &attributes) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Set the owner at creation time. An elevated token's default owner may be the
+/// Administrators group even inside a directory owned by the current user.
+/// CREATE_NEW never changes an existing file's owner, permissions or contents.
+pub(super) fn create_private_file(path: &Path, flags: u32) -> io::Result<File> {
+    let security = private_descriptor(false)?;
+    let attributes = SECURITY_ATTRIBUTES {
+        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: security.0,
+        bInheritHandle: 0,
+    };
+    let path: Vec<_> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    // Match std OpenOptions read/write sharing, while assigning a protected DACL
+    // and explicit current-user owner before any bytes become visible.
+    let handle = unsafe {
+        CreateFileW(
+            path.as_ptr(),
+            GENERIC_READ | GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            &attributes,
+            CREATE_NEW,
+            FILE_ATTRIBUTE_NORMAL | flags,
+            ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { File::from_raw_handle(handle) })
+}
+
+fn private_descriptor(inherit: bool) -> io::Result<Descriptor> {
     let token = current_user()?;
     let user = unsafe { (*token.as_ptr().cast::<TOKEN_USER>()).User.Sid };
     let mut raw_sid = ptr::null_mut();
@@ -50,11 +97,13 @@ pub(super) fn create_private_directory(path: &Path) -> io::Result<()> {
         .find(|index| unsafe { *raw_sid.add(*index) } == 0)
         .ok_or_else(private_required)?;
     let sid = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(raw_sid, end) });
-    let descriptor: Vec<_> =
-        format!("O:{sid}D:P(A;OICI;FA;;;{sid})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)")
-            .encode_utf16()
-            .chain(Some(0))
-            .collect();
+    let inheritance = if inherit { "OICI" } else { "" };
+    let descriptor: Vec<_> = format!(
+        "O:{sid}D:P(A;{inheritance};FA;;;{sid})(A;{inheritance};FA;;;SY)(A;{inheritance};FA;;;BA)"
+    )
+    .encode_utf16()
+    .chain(Some(0))
+    .collect();
     let mut security = Descriptor(ptr::null_mut());
     if unsafe {
         ConvertStringSecurityDescriptorToSecurityDescriptorW(
@@ -67,16 +116,7 @@ pub(super) fn create_private_directory(path: &Path) -> io::Result<()> {
     {
         return Err(io::Error::last_os_error());
     }
-    let attributes = SECURITY_ATTRIBUTES {
-        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
-        lpSecurityDescriptor: security.0,
-        bInheritHandle: 0,
-    };
-    let path: Vec<_> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-    if unsafe { CreateDirectoryW(path.as_ptr(), &attributes) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
+    Ok(security)
 }
 
 pub(super) fn require_private_owner(directory: &File) -> io::Result<()> {

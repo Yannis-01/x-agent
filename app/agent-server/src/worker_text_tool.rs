@@ -7,7 +7,7 @@ use crate::{
     worker_stateful::StatefulToolContext,
 };
 use agent_contracts::{ApprovalId, CallContext, ErrorCategory};
-use agent_kernel::{
+use agent_loop::{
     ApprovalCapability, Budget, KernelTextGateway, TextOperation, TextToolCall, TextToolOutcome,
 };
 use agent_plugin_manager::CapabilityDecl;

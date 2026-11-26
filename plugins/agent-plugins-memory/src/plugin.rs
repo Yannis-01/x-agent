@@ -1,10 +1,10 @@
 //! 将可检索记忆显式绑定到当前 SQLite Service。
 
 mod retrieval_service;
-pub use retrieval_service::MemoryService;
+pub use retrieval_service::{MemoryService, publish_memory};
 
 use crate::SqliteMemory;
-use agent_storage_sqlite::SqliteStore;
+use agent_service_contracts::MemoryStoreService;
 use cordis_kernel::{ApplyContext, InjectSpec, Plugin, ResourceError, ServiceLookupError};
 use std::convert::Infallible;
 use thiserror::Error;
@@ -35,12 +35,12 @@ impl Plugin for SqliteMemoryPlugin {
     }
 
     fn inject(&self, (): &()) -> InjectSpec {
-        InjectSpec::none().require::<SqliteStore>()
+        InjectSpec::none().require::<MemoryStoreService>()
     }
 
     async fn apply(&self, context: ApplyContext, (): &()) -> Result<(), Self::ApplyError> {
-        let store = context.try_service::<SqliteStore>()?;
-        MemoryService::publish(&context, SqliteMemory::new(store.as_ref().clone()))?;
+        let store = context.try_service::<MemoryStoreService>()?;
+        publish_memory(&context, SqliteMemory::new(store.as_ref().clone()))?;
         Ok(())
     }
 }

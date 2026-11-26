@@ -145,7 +145,7 @@ pub(super) fn synchronize_startup(
     let report = recovery
         .synchronize_startup()
         .map_err(|error| match error {
-            RecoveryServiceError::Recovery(RecoveryError::Storage(error)) => error,
+            RecoveryServiceError::Recovery(RecoveryError::Storage(error)) => error.into(),
             other => StorageError::Recovery(other.to_string()),
         })?;
     crate::persistence::summarize_recovery_scan(report)

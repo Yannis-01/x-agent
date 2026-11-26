@@ -1,13 +1,13 @@
-//! 只把归档与恢复委托给已选的可信代次。
+pub(crate) use agent_service_contracts::SessionLifecycleService;
+pub(crate) use agent_sessions::SessionLifecyclePlugin;
+// 只把归档与恢复委托给已选的可信代次。
 
 use agent_contracts::{
     SessionCommand, SessionLifecycleError, SessionLifecycleStore, SessionTransition,
 };
 use agent_storage_sqlite::SqliteStore;
-use cordis_kernel::{
-    ApplyContext, GenerationCancellation, InjectSpec, Plugin, ResourceError, Service,
-};
-use std::{convert::Infallible, sync::Arc};
+
+use std::sync::Arc;
 
 pub(crate) enum Backend {
     Managed(Arc<SessionLifecycleService>),
@@ -40,56 +40,5 @@ impl Backend {
                 Ok(transition)
             }
         }
-    }
-}
-
-pub(crate) struct SessionLifecycleService {
-    writer: Arc<dyn SessionLifecycleStore>,
-    cancellation: GenerationCancellation,
-}
-
-impl Service for SessionLifecycleService {
-    const NAME: &'static str = "codeagent.sessions.lifecycle";
-}
-
-impl SessionLifecycleService {
-    fn change(
-        &self,
-        command: SessionCommand<'_>,
-    ) -> Result<SessionTransition, SessionLifecycleError> {
-        if self.cancellation.is_cancelled() {
-            return Err(SessionLifecycleError::Unavailable);
-        }
-        // 已接纳的同步事务自行提交或回滚，代次退役后拒绝新命令。
-        self.writer.change(command)
-    }
-}
-
-pub(crate) struct SessionLifecyclePlugin;
-
-impl Plugin for SessionLifecyclePlugin {
-    type Config = Arc<dyn SessionLifecycleStore>;
-    type Input = Self::Config;
-    type PrepareError = Infallible;
-    type ApplyError = ResourceError;
-
-    fn name(&self) -> &str {
-        SessionLifecycleService::NAME
-    }
-
-    fn prepare(&self, writer: Self::Config) -> Result<Self::Input, Infallible> {
-        Ok(writer)
-    }
-
-    fn inject(&self, _: &Self::Input) -> InjectSpec {
-        InjectSpec::none()
-    }
-
-    async fn apply(&self, ctx: ApplyContext, writer: &Self::Input) -> Result<(), ResourceError> {
-        ctx.provide(Arc::new(SessionLifecycleService {
-            writer: writer.clone(),
-            cancellation: ctx.cancellation(),
-        }))?;
-        Ok(())
     }
 }

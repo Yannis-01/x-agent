@@ -1,0 +1,13 @@
+[package]
+name = "agent-app"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+agent-service-contracts = { path = "../../commons/contracts/services" }
+agent-contracts = { path = "../../commons/contracts/domain" }
+cordis-kernel = { path = "../../kernel/cordis-kernel" }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt"] }
+

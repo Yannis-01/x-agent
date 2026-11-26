@@ -2,7 +2,7 @@
 
 use super::{LocalService, ReasonCode, model_credentials::ModelCredentials};
 use crate::{WasiMemoryBinding, memory_ranker::MemoryRanker, wasi_memory::WasiMemory};
-use agent_kernel::KernelTextGateway;
+use agent_loop::KernelTextGateway;
 use agent_plugins_model::{LoopbackModelPlugin, LoopbackModelProvider, LoopbackModelService};
 use agent_plugins_tool::{
     TextToolCatalog, TextToolCatalogPlugin, ToolGatewayPlugin, ToolGatewayService,
@@ -84,10 +84,10 @@ impl LocalService {
     pub(super) async fn bind_tool_gateway<G: KernelTextGateway + 'static>(
         &mut self,
         gateway: G,
-    ) -> io::Result<ToolGatewayService<G>> {
+    ) -> io::Result<ToolGatewayService> {
         let service = self
             .runtime
-            .mount_service::<_, ToolGatewayService<G>>(ToolGatewayPlugin::new(), gateway)
+            .mount_service::<_, ToolGatewayService>(ToolGatewayPlugin::new(), gateway)
             .await;
         match service {
             Ok(service) => Ok(service.as_ref().clone()),

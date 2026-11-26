@@ -1,4 +1,9 @@
-//! 在已装配的服务上启动调度、回环 HTTP 和后台任务，并协调停机。
+use super::{
+    credential_jobs::CredentialJobsExt,
+    desktop_delivery::DesktopDeliveryExt,
+    plugin_supervision::{WasiHealthConfigExt, WorkerSupervisionConfigExt},
+};
+// 在已装配的服务上启动调度、回环 HTTP 和后台任务，并协调停机。
 
 use super::{
     LocalService, ReasonCode, ShutdownSignal, access, attachment_scheduler, audit_retention,
@@ -14,7 +19,7 @@ use super::{
     worker_startup,
 };
 use crate::{ServerState, router_with_transport};
-use agent_kernel::{KernelModelProvider, KernelTextGateway};
+use agent_loop::{KernelModelProvider, KernelTextGateway};
 use axum::{Extension, middleware};
 use std::{
     future::Future,
@@ -72,7 +77,7 @@ impl LocalService {
         self.require_no_wasi_routes()?;
         let provider = match self
             .runtime
-            .mount_service::<_, agent_plugins_model::ModelProviderService<P>>(
+            .mount_service::<_, agent_plugins_model::ModelProviderService>(
                 agent_plugins_model::ModelProviderPlugin::new(),
                 provider,
             )
@@ -86,7 +91,7 @@ impl LocalService {
         };
         self.serve_with_model_inner(
             provider,
-            agent_plugins_model::ModelProviderService::<P>::is_active,
+            agent_plugins_model::ModelProviderService::is_active,
             gateway,
             stop,
         )
@@ -218,7 +223,8 @@ impl LocalService {
                             shutdown: signal.clone(),
                             stop_primary: stop_primary.clone(),
                             notices: publish_notice,
-                        },
+                        }
+                        .into(),
                     )
                     .await?,
             )
@@ -305,7 +311,7 @@ impl LocalService {
             ) + Duration::from_secs(2);
             Some(
                 self.runtime
-                    .mount_service::<_, SchedulerService>(SchedulerPlugin, (launch, budget))
+                    .mount_service::<_, SchedulerService>(SchedulerPlugin::new(), (launch, budget))
                     .await?,
             )
         } else {
@@ -424,12 +430,13 @@ impl LocalService {
                 drained.await.map_err(io::Error::other)??;
             }
         }
-        let operator_control = if operator_store.zip(snapshots.as_ref()).is_some() {
+        let operator_control = if operator_store.as_ref().zip(snapshots.as_ref()).is_some() {
             let control = self
                 .runtime
                 .mount_service::<_, operator_maintenance::Control>(
                     operator_maintenance::ControlPlugin,
                     operator_maintenance::ControlConfig {
+                        store: operator_store.clone().unwrap(),
                         business: access.business_writes(),
                         background: background.clone(),
                         dispatch: maintenance_dispatch.filter(|_| scheduler.is_some()),
@@ -437,7 +444,8 @@ impl LocalService {
                         data_dir: self.data_dir.clone(),
                         backup_status: self.backup_status.clone(),
                         startup_settlement: deferred_settlement,
-                    },
+                    }
+                    .into(),
                 )
                 .await?;
             Some(control.as_ref().clone())

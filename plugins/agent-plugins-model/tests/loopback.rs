@@ -1,7 +1,7 @@
 //! 使用真实回环连接验证本机模型协议。
 
 use agent_contracts::{CallContext, ErrorCategory};
-use agent_kernel::{
+use agent_contracts::{
     KernelMessage, KernelModelProvider, KernelModelRequest, ModelAction, ModelUsage, TextOperation,
     TextToolCall,
 };
@@ -282,7 +282,7 @@ async fn explicitly_enabled_tool_sends_a_single_call_and_receives_matching_feedb
     history.push(KernelMessage::ToolCall(call));
     history.push(KernelMessage::ToolResult {
         call_id: "tool-1".into(),
-        feedback: agent_kernel::TextToolFeedback::Completed("saved-reference".into()),
+        feedback: agent_contracts::TextToolFeedback::Completed("saved-reference".into()),
     });
     let result = provider
         .complete(request(&history), context(Duration::from_secs(5)))

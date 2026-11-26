@@ -115,7 +115,7 @@ async fn exercise(fault: Fault) {
     let profile =
         agent_config::Profile::from_yaml("test", "runtime:\n  artifact_tool_enabled: true\n")
             .unwrap();
-    let key = agent_kernel::CheckpointSealKey::new([0x42; 32]);
+    let key = agent_loop::CheckpointSealKey::new([0x42; 32]);
     let service = LocalService::open_with_profile(path, loopback(), TOKEN, &profile)
         .await
         .unwrap()

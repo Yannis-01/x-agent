@@ -1,6 +1,8 @@
 //! 验证三类可信驱动复用同一审批、意图和证明门槛。
 
 use super::*;
+use agent_contracts::ApprovalId;
+use agent_effects::artifact::hash;
 use agent_storage_sqlite::{
     ApprovalDecisionRecord, ApprovalOverview, MessageTurnAdmission, NewApprovalRequest,
     SqliteStore, TurnVersion, TurnWrite,

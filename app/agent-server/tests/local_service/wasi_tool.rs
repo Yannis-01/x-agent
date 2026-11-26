@@ -2,7 +2,7 @@
 
 use super::*;
 use agent_config::Profile;
-use agent_kernel::TextOperation;
+use agent_loop::TextOperation;
 use agent_plugin_manager::TrustedKeyRing;
 use agent_plugins_model::LoopbackModelProvider;
 use agent_server::{WasiTextBinding, WasiTextGateway, install_local_plugin};

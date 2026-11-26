@@ -5,7 +5,7 @@ use crate::{
     InstalledPluginInventory, WasiMemoryBinding, WasiTextBinding, WasiTextCatalog,
     plugin_inventory::WasiDispatchFence, wasi_memory::WasiMemory,
 };
-use agent_kernel::TextOperation;
+use agent_loop::TextOperation;
 use agent_plugin_manager::{
     ActivationError, InstallationError, PluginManagerService, PluginPackagePin, ReplacePolicy,
     StateMigration, VerifiedPluginPackage,

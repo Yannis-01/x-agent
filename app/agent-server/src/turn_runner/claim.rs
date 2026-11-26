@@ -6,7 +6,7 @@ use agent_contracts::{
     CallContext, ErrorCategory, TurnContextReadError, TurnContextRequest, TurnId, TurnState,
     WorkspaceId,
 };
-use agent_kernel::{Budget, KernelRunError, KernelUsage, TextRetryBudget, TurnMachine};
+use agent_loop::{Budget, KernelRunError, KernelUsage, TextRetryBudget, TurnMachine};
 use agent_storage_sqlite::StorageError;
 use tokio::sync::watch;
 

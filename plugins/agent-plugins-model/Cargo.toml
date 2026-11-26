@@ -4,9 +4,8 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-agent-contracts = { path = "../../kernel/agent-contracts" }
-agent-kernel = { path = "../../kernel/agent-kernel" }
-agent-plugins-tool = { path = "../agent-plugins-tool" }
+agent-service-contracts = { path = "../../commons/contracts/services" }
+agent-contracts = { path = "../../commons/contracts/domain" }
 bytes = "1"
 cordis-kernel = { path = "../../kernel/cordis-kernel" }
 http = "1"
@@ -20,5 +19,6 @@ thiserror = "2"
 tokio = { version = "1", features = ["macros", "net", "time"] }
 
 [dev-dependencies]
+agent-plugins-tool = { path = "../agent-plugins-tool" }
 axum = "0.8"
 tokio = { version = "1", features = ["io-util", "rt", "sync"] }

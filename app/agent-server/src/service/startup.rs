@@ -86,7 +86,7 @@ impl LocalService {
         package_trust: Option<TrustedKeyRing>,
         rules: Vec<agent_plugins_policy::PolicyRule>,
     ) -> io::Result<Self> {
-        agent_plugins_policy::PolicyRules::new(rules.iter().cloned())
+        agent_plugins_policy::validate_rules(rules.iter().cloned())
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
         Self::open_configured(
             data_dir,
@@ -242,7 +242,10 @@ impl LocalService {
                         plugins.write_telemetry.or_else(default_write_telemetry),
                     )
                     .await?;
-                telemetry.attach(store.with_runtime_health())
+                crate::observability::storage_metrics::write_telemetry::attach(
+                    &telemetry,
+                    store.with_runtime_health(),
+                )
             };
             let id = PluginId::from(PersistenceService::NAME);
             runtime

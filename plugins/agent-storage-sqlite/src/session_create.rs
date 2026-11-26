@@ -144,7 +144,7 @@ fn session_retention(
                 |row| row.get::<_, Option<i64>>(0),
             )?
             .and_then(|days| u32::try_from(days).ok()),
-        None => Some(agent_config::Profile::default().session.retention_days),
+        None => Some(agent_contracts::config::Profile::default().session.retention_days),
     }
     .filter(|days| *days > 0)
     .ok_or_else(|| {

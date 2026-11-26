@@ -1,120 +1,24 @@
-//! 通过 Cordis 发布可信 Turn 原子提交端口，应用负责迁移计划与快照触发。
+pub(crate) use agent_service_contracts::TurnLifecycleService;
+pub(crate) use agent_turn_storage::TurnLifecyclePlugin;
+// 通过 Cordis 发布可信 Turn 原子提交端口，应用负责迁移计划与快照触发。
 
 use super::{TurnPersistenceError, after_transition_snapshot, capture};
 use crate::{ServerState, observability::turn_metrics};
 use agent_app::TurnTransition;
 use agent_contracts::{
     DurableTurnTransition, DurableTurnVersion, TurnControlCommand, TurnControlReceipt,
-    TurnLifecycleError, TurnLifecycleErrorKind, TurnLifecycleStore,
+    TurnLifecycleError, TurnLifecycleErrorKind,
 };
 use agent_storage_sqlite::StorageError;
-use cordis_kernel::{
-    ApplyContext, GenerationCancellation, InjectSpec, Plugin, ResourceError, Service,
-};
-use std::{convert::Infallible, sync::Arc};
+
+#[cfg(test)]
+use agent_contracts::TurnLifecycleStore;
+#[cfg(test)]
+use std::sync::Arc;
 
 #[cfg(test)]
 #[path = "../../tests/unit/persistence/lifecycle/tests.rs"]
 mod tests;
-
-pub(crate) struct TurnLifecycleService {
-    backend: Arc<dyn TurnLifecycleStore>,
-    cancellation: GenerationCancellation,
-}
-
-impl Service for TurnLifecycleService {
-    const NAME: &'static str = "codeagent.turns.lifecycle";
-}
-
-impl TurnLifecycleService {
-    fn backend(&self) -> Result<&dyn TurnLifecycleStore, TurnLifecycleError> {
-        if self.cancellation.is_cancelled() {
-            return Err(TurnLifecycleError::new(TurnLifecycleErrorKind::Unavailable));
-        }
-        // 已进入事务的同步操作自行提交或回滚。代次关闭只拒绝新的调用。
-        Ok(self.backend.as_ref())
-    }
-}
-
-impl TurnLifecycleStore for TurnLifecycleService {
-    fn pending_external_invocation(
-        &self,
-        turn_id: &str,
-        version: i64,
-    ) -> Result<bool, TurnLifecycleError> {
-        self.backend()?
-            .pending_external_invocation(turn_id, version)
-    }
-
-    fn find_control(
-        &self,
-        command: TurnControlCommand<'_>,
-    ) -> Result<Option<TurnControlReceipt>, TurnLifecycleError> {
-        self.backend()?.find_control(command)
-    }
-
-    fn commit_control(
-        &self,
-        command: TurnControlCommand<'_>,
-        transition: DurableTurnTransition<'_>,
-        promotion: Option<DurableTurnTransition<'_>>,
-    ) -> Result<(), TurnLifecycleError> {
-        self.backend()?
-            .commit_control(command, transition, promotion)
-    }
-
-    fn commit_completion(
-        &self,
-        transition: DurableTurnTransition<'_>,
-        promotion: Option<DurableTurnTransition<'_>>,
-        output_json: Option<&str>,
-    ) -> Result<(), TurnLifecycleError> {
-        self.backend()?
-            .commit_completion(transition, promotion, output_json)
-    }
-
-    fn commit_runtime_transition(
-        &self,
-        transition: DurableTurnTransition<'_>,
-        promotion: Option<DurableTurnTransition<'_>>,
-    ) -> Result<(), TurnLifecycleError> {
-        self.backend()?
-            .commit_runtime_transition(transition, promotion)
-    }
-}
-
-pub(crate) struct TurnLifecyclePlugin;
-
-impl Plugin for TurnLifecyclePlugin {
-    type Config = Arc<dyn TurnLifecycleStore>;
-    type Input = Self::Config;
-    type PrepareError = Infallible;
-    type ApplyError = ResourceError;
-
-    fn name(&self) -> &str {
-        TurnLifecycleService::NAME
-    }
-
-    fn prepare(&self, backend: Self::Config) -> Result<Self::Input, Self::PrepareError> {
-        Ok(backend)
-    }
-
-    fn inject(&self, _: &Self::Input) -> InjectSpec {
-        InjectSpec::none()
-    }
-
-    async fn apply(
-        &self,
-        context: ApplyContext,
-        backend: &Self::Input,
-    ) -> Result<(), Self::ApplyError> {
-        context.provide(Arc::new(TurnLifecycleService {
-            backend: backend.clone(),
-            cancellation: context.cancellation(),
-        }))?;
-        Ok(())
-    }
-}
 
 impl From<TurnLifecycleError> for TurnPersistenceError {
     fn from(error: TurnLifecycleError) -> Self {

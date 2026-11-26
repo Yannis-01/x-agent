@@ -2,7 +2,7 @@
 
 use agent_config::Profile;
 use agent_contracts::CallContext;
-use agent_kernel::{KernelTextGateway, TextOperation, TextToolCall, TextToolOutcome};
+use agent_loop::{KernelTextGateway, TextOperation, TextToolCall, TextToolOutcome};
 use agent_plugin_manager::{
     ActivationError, HostCompatibility, InstallationError, PluginInstallationStore, PluginManifest,
     PluginPackagePin, TrustedKeyRing, zip_signing_payload,

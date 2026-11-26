@@ -8,7 +8,7 @@ use agent_contracts::{
     CallContext, ErrorCategory, ProviderConfigBinding, ProviderTurnScope, TurnContextReadError,
     TurnId, TurnProviderVerificationError,
 };
-use agent_kernel::{
+use agent_loop::{
     KernelModelProvider, KernelRunError, KernelUsage, TextProviderIdentity, TurnMachine,
 };
 

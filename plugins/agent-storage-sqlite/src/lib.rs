@@ -121,54 +121,13 @@ pub struct SnapshotRecord {
 }
 
 /// FTS5 返回的记忆检索结果，只暴露摘要和来源引用。
-#[derive(Debug, Clone, PartialEq)]
-pub struct MemorySearchResult {
-    pub document_id: String,
-    pub session_id: Option<String>,
-    pub source_type: String,
-    pub snippet: String,
-    pub rank: f64,
-}
+pub use agent_contracts::memory::MemorySearchResult;
 
 /// 恢复扫描所处的阶段。应用层根据最终状态决定继续启动、暂停 Session
 /// 或进入维护流程，存储层不自行推进 Turn 状态机。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RecoveryState {
-    SnapshotLoaded,
-    EventsReplayed,
-    InvocationChecked,
-    Ready,
-    RecoveryError,
-}
-
-/// 需要应用层决定 Resume、Retry、Reconcile 或 Suspended 的 Turn。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RecoverableTurn {
-    pub turn_id: String,
-    pub session_id: String,
-    pub state: String,
-    pub state_version: i64,
-    pub active_invocation_id: Option<String>,
-}
-
-/// 恢复扫描选中的快照标识和持久位置。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RecoverySnapshotEvidence {
-    pub snapshot_id: String,
-    pub sequence: i64,
-}
-
-/// 一次数据库恢复扫描的结果。`Ready` 只表示 SQLite 结构、快照和持久
-/// 事件通过存储层校验，不表示外部副作用已经完成对账。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RecoveryReport {
-    pub state: RecoveryState,
-    pub sessions_checked: usize,
-    pub last_sequence_by_session: Vec<(String, i64)>,
-    pub last_snapshot_by_session: Vec<(String, RecoverySnapshotEvidence)>,
-    pub recoverable_turns: Vec<RecoverableTurn>,
-    pub issues: Vec<RecoveryIssue>,
-}
+pub use agent_contracts::recovery::{
+    RecoverableTurn, RecoveryReport, RecoverySnapshotEvidence, RecoveryState,
+};
 
 // 存储 API 刻意贴近持久化设计中的表结构。写方法接收完整行字段，保证 SQL
 // 只在本模块维护。输入结构体逐步补齐前，too_many_arguments 作为稳定边界记录。
@@ -289,6 +248,8 @@ pub use status_observation::{QueueObservation, StorageObservation};
 pub use turn_restore::RestoredTurnQueue;
 pub use turn_state::{StoredTurn, StoredTurnExecution, TurnControl, TurnVersion, TurnWrite};
 
+mod artifact_port;
 #[cfg(test)]
 #[path = "../tests/unit/tests.rs"]
 mod tests;
+pub use artifact_port::{open_artifact_files, open_existing_artifact_files};

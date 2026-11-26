@@ -4,15 +4,21 @@ use super::effect::{EffectEvidence, EffectKey};
 use crate::{ServerState, observability::turn_metrics, persistence::durable_write};
 use agent_contracts::{EffectLedgerError, ReconciliationRoute, TurnId, TurnState};
 
-pub(super) fn settle_confirmed_effects<D: EffectEvidence>(state: &ServerState, driver: &D) {
+pub(super) fn settle_confirmed_effects<D: EffectEvidence + ?Sized>(
+    state: &ServerState,
+    driver: &D,
+) {
     settle(state, driver, false);
 }
 
-pub(super) fn settle_historical_effects<D: EffectEvidence>(state: &ServerState, driver: &D) {
+pub(super) fn settle_historical_effects<D: EffectEvidence + ?Sized>(
+    state: &ServerState,
+    driver: &D,
+) {
     settle(state, driver, true);
 }
 
-fn settle<D: EffectEvidence>(state: &ServerState, driver: &D, historical: bool) {
+fn settle<D: EffectEvidence + ?Sized>(state: &ServerState, driver: &D, historical: bool) {
     let Some(ledger) = state.effect_ledger() else {
         return;
     };

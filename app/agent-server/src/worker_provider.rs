@@ -5,7 +5,7 @@ use crate::{
     worker_route::{VerifiedWorkerRoute, cancelled, category},
 };
 use agent_contracts::{CallContext, ErrorCategory};
-use agent_kernel::{
+use agent_loop::{
     KernelMessage, KernelModelProvider, KernelModelRequest, ModelAction, ModelReply, ModelUsage,
     TextProviderIdentity,
 };

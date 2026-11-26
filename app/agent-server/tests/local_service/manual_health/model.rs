@@ -2,7 +2,7 @@
 
 use super::*;
 use agent_config::Profile;
-use agent_kernel::TextOperation;
+use agent_loop::TextOperation;
 use agent_plugins_model::LoopbackModelProvider;
 use axum::{
     Json, Router, http::HeaderMap, http::StatusCode, response::IntoResponse, routing::post,

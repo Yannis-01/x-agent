@@ -70,7 +70,7 @@ impl Plugin for TestMemoryPlugin {
         context: ApplyContext,
         input: &Self::Input,
     ) -> Result<(), Self::ApplyError> {
-        MemoryService::publish(
+        agent_plugins_memory::publish_memory(
             &context,
             TestRetriever {
                 reference: input.0,

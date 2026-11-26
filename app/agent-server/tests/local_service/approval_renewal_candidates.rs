@@ -2,7 +2,7 @@
 
 use super::*;
 use agent_contracts::{ApprovalId, CallContext, ErrorCategory};
-use agent_kernel::{
+use agent_loop::{
     ApprovalCapability, ApprovalRisk, CheckpointSealKey, KernelModelProvider, KernelModelRequest,
     KernelTextGateway, ModelAction, ModelReply, ModelUsage, TextOperation, TextProviderIdentity,
     TextToolCall, TextToolOutcome,

@@ -87,6 +87,6 @@ impl EffectEvidence for HistoricalArtifact<'_> {
     }
 
     fn verify_effect(&self, key: EffectKey<'_>) -> io::Result<Option<ConfirmedReference>> {
-        self.files.verify_effect(key)
+        agent_effects::artifact::artifact_evidence(self.files.clone()).verify_effect(key)
     }
 }

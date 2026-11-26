@@ -1,7 +1,7 @@
 //! 验证后台调度器通过注入密钥封存等待审批的纯文本步。
 
 use super::*;
-use agent_kernel::{CheckpointError, CheckpointSealKey, TurnCheckpoint, WaitingCheckpointBinding};
+use agent_loop::{CheckpointError, CheckpointSealKey, TurnCheckpoint, WaitingCheckpointBinding};
 
 #[derive(Clone, Default)]
 struct CountingGate(Arc<AtomicUsize>);

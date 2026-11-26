@@ -5,7 +5,7 @@ use crate::service::builtin_runtime::BuiltinRuntime;
 use crate::service::critical_policy::PolicyPlugin;
 use agent_capability_gateway::CapabilityGateway;
 use agent_contracts::{ApprovalId, CallContext, ErrorCategory, PluginId};
-use agent_kernel::{
+use agent_loop::{
     KernelModelProvider, KernelModelRequest, KernelTextGateway, ModelReply, TextToolCall,
     TextToolOutcome,
 };
@@ -57,7 +57,7 @@ async fn runner_factory_requires_both_dependencies_and_closes_each_disposed_gene
     assert!(runtime.service::<KernelService>().is_err());
     assert!(matches!(
         first.kernel(&UnusedPorts, &UnusedPorts),
-        Err(agent_kernel::KernelUnavailable)
+        Err(agent_loop::KernelUnavailable)
     ));
 
     mount_policy(&mut runtime, &policy_id).await;
@@ -69,7 +69,7 @@ async fn runner_factory_requires_both_dependencies_and_closes_each_disposed_gene
     assert!(second.kernel(&UnusedPorts, &UnusedPorts).is_ok());
     assert!(matches!(
         first.kernel(&UnusedPorts, &UnusedPorts),
-        Err(agent_kernel::KernelUnavailable)
+        Err(agent_loop::KernelUnavailable)
     ));
 
     runtime.unmount(&persistence_id).await.unwrap();
@@ -80,7 +80,7 @@ async fn runner_factory_requires_both_dependencies_and_closes_each_disposed_gene
     assert!(runtime.service::<KernelService>().is_err());
     assert!(matches!(
         second.kernel(&UnusedPorts, &UnusedPorts),
-        Err(agent_kernel::KernelUnavailable)
+        Err(agent_loop::KernelUnavailable)
     ));
     runtime.shutdown().await.unwrap();
 }

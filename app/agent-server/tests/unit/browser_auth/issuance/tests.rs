@@ -4,9 +4,10 @@ use super::*;
 fn rotating_manual_issuer_preserves_prior_code_until_its_expiry() {
     use std::time::Duration;
     let origin = "http://127.0.0.1:8765";
-    let credentials =
-        DeviceCredentials::new(agent_storage_sqlite::SqliteStore::open_in_memory().unwrap())
-            .unwrap();
+    let credentials = agent_identity::create_credentials(
+        agent_storage_sqlite::SqliteStore::open_in_memory().unwrap(),
+    )
+    .unwrap();
     credentials
         .register_device(LAUNCHER_DEVICE, "local-user", LAUNCHER_REFERENCE)
         .unwrap();

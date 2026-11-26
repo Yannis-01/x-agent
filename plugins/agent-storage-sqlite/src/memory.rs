@@ -5,13 +5,7 @@
 use super::*;
 use rusqlite::{OptionalExtension, params};
 
-/// 用于校验持久化工作区及会话归属的检索范围。
-#[derive(Clone, Copy)]
-pub struct MemoryScope<'a> {
-    pub owner_id: &'a str,
-    pub workspace_id: &'a str,
-    pub session_id: Option<&'a str>,
-}
+pub use agent_contracts::memory::MemoryScope;
 
 impl SqliteStore {
     pub fn insert_memory_document(

@@ -10,7 +10,7 @@ use crate::{
 use agent_app::TurnSnapshot;
 use agent_config::Runtime;
 use agent_contracts::{CallContext, CancellationToken, SessionId, TurnId, TurnState};
-use agent_kernel::{
+use agent_loop::{
     CheckpointSealKey, KernelContext, KernelLimits, KernelModelProvider, KernelTextGateway,
 };
 use agent_storage_sqlite::{LinkedApprovalState, StorageError};

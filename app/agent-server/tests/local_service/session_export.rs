@@ -383,7 +383,13 @@ async fn export_packages_owned_message_and_verified_attachment() {
         .add_attachment_reference("fixture", "attachment-export", None, None, "message", at)
         .unwrap();
     let file = root.join(&match_path);
-    std::fs::write(&file, b"tampered content!!").unwrap();
+    // Match real uploads: publish a private file with an explicit user owner,
+    // including when the Windows test token defaults to Administrators.
+    let artifact_files = agent_storage_sqlite::ArtifactDirectory::open(&root).unwrap();
+    artifact_files
+        .save(&digest, b"tampered content!!", || Ok(()))
+        .unwrap();
+    std::fs::rename(root.join("artifacts").join(format!("{digest}.txt")), &file).unwrap();
 
     let (stop, stopped) = oneshot::channel();
     let running = tokio::spawn(service.serve_until(async {

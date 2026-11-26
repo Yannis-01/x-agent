@@ -7,25 +7,41 @@ edition = "2024"
 container-tests = ["dep:testcontainers"]
 
 [dependencies]
-agent-app = { path = "../agent-app" }
-agent-capability-gateway = { path = "../agent-capability-gateway" }
-agent-config = { path = "../agent-config" }
+agent-maintenance = { path = "../../plugins/agent-maintenance" }
+agent-runtime-activity = { path = "../../commons/runtime-activity" }
+agent-background = { path = "../../plugins/agent-background" }
+agent-identity = { path = "../../plugins/agent-identity" }
+agent-observability = { path = "../../plugins/agent-observability" }
+agent-edge = { path = "../../plugins/agent-edge" }
+agent-edge-contracts = { path = "../../commons/contracts/edge" }
+agent-scheduler = { path = "../../plugins/agent-scheduler" }
+agent-service-contracts = { path = "../../commons/contracts/services" }
+agent-effects = { path = "../../plugins/agent-effects" }
+agent-turn-storage = { path = "../../plugins/agent-turn-storage" }
+agent-approval = { path = "../../plugins/agent-approval" }
+agent-notifications = { path = "../../plugins/agent-notifications" }
+agent-events = { path = "../../plugins/agent-events" }
+agent-sessions = { path = "../../plugins/agent-sessions" }
+agent-worker-host-contracts = { path = "../../commons/contracts/worker-host" }
+agent-app = { path = "../../plugins/agent-app" }
+agent-capability-gateway = { path = "../../plugins/agent-capability-gateway" }
+agent-config = { path = "../../plugins/agent-config" }
 cordis-kernel = { path = "../../kernel/cordis-kernel" }
-agent-contracts = { path = "../../kernel/agent-contracts" }
-agent-executor = { path = "../agent-executor" }
-agent-local-credentials = { path = "../../clients/agent-local-credentials" }
-agent-kernel = { path = "../../kernel/agent-kernel" }
-agent-plugin-manager = { path = "../agent-plugin-manager" }
-agent-recovery = { path = "../agent-recovery" }
+agent-contracts = { path = "../../commons/contracts/domain" }
+agent-executor = { path = "../../plugins/agent-executor" }
+agent-local-credentials = { path = "../../commons/agent-local-credentials" }
+agent-loop = { path = "../../plugins/agent-loop" }
+agent-plugin-manager = { path = "../../plugins/agent-plugin-manager" }
+agent-recovery = { path = "../../plugins/agent-recovery" }
 agent-plugins-memory = { path = "../../plugins/agent-plugins-memory" }
 agent-plugins-model = { path = "../../plugins/agent-plugins-model" }
 agent-plugins-policy = { path = "../../plugins/agent-plugins-policy" }
 agent-plugins-tool = { path = "../../plugins/agent-plugins-tool" }
 agent-storage-sqlite = { path = "../../plugins/agent-storage-sqlite" }
-agent-wasm-host = { path = "../agent-wasm-host" }
-agent-worker-host = { path = "../agent-worker-host" }
+agent-wasm-host = { path = "../../plugins/agent-wasm-host" }
+agent-worker-host = { path = "../../plugins/agent-worker-host" }
 testcontainers = { version = "=0.28.0", default-features = false, optional = true }
-agent-worker-protocol = { path = "../agent-worker-protocol" }
+agent-worker-protocol = { path = "../../commons/contracts/worker-protocol" }
 async-trait = "0.1"
 axum = { version = "0.8", features = ["ws"] }
 futures-util = "0.3"

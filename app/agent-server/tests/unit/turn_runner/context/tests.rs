@@ -49,7 +49,7 @@ fn retrieval_can_fall_back_while_the_blocking_pool_is_still_busy() {
 async fn managed_memory_binding_supplies_context_from_its_own_store() {
     use super::{model_messages, turn_memory};
     use crate::ServerState;
-    use agent_kernel::KernelMessage;
+    use agent_loop::KernelMessage;
     use agent_plugins_memory::{MemoryService, MemoryWrite, SqliteMemory, SqliteMemoryPlugin};
     use agent_storage_sqlite::SqliteStoragePlugin;
     use cordis_kernel::{PreparedPlugin, Runtime};

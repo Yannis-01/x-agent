@@ -1,7 +1,7 @@
 //! 用实际数据库验证审批检查点事务与重启续跑。
 
 use super::*;
-use agent_kernel::CheckpointSealKey;
+use agent_loop::CheckpointSealKey;
 
 fn requires_approval() -> ModelAction {
     ModelAction::TextTool(TextToolCall {

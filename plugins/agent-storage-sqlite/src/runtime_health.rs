@@ -2,7 +2,6 @@
 
 use crate::{SqliteStore, StorageError, StorageResult};
 use rusqlite::{Connection, Error, ErrorCode};
-use serde::Serialize;
 use std::sync::{
     Arc, OnceLock,
     atomic::{AtomicI64, Ordering},
@@ -12,13 +11,7 @@ use std::sync::{
 #[path = "../tests/unit/runtime_health/tests.rs"]
 mod tests;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RuntimeStorageFault {
-    Corrupt,
-    DiskFull,
-    CriticalSchemaMissing,
-}
+pub use agent_contracts::recovery::RuntimeStorageFault;
 
 pub(super) struct RuntimeHealth {
     fault: OnceLock<RuntimeStorageFault>,

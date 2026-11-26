@@ -1,6 +1,6 @@
 //! 使用临时数据库验证设备绑定、范围和重启失效。
 
-use agent_server::device_credentials::{CredentialError, DeviceCredentials, TokenScope};
+use agent_server::device_credentials::{CredentialError, TokenScope};
 use agent_server::{BuiltinPersistencePhase, LocalService, builtin_persistence_status};
 use agent_storage_sqlite::SqliteStore;
 use rusqlite::Connection;
@@ -69,7 +69,8 @@ async fn exported_device_credentials_keep_the_service_lock_until_the_last_clone_
 fn token_is_bound_to_device_owner_scope_and_only_the_digest_is_stored() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("devices.sqlite");
-    let credentials = DeviceCredentials::new(SqliteStore::open(&path).unwrap()).unwrap();
+    let credentials =
+        agent_identity::create_credentials(SqliteStore::open(&path).unwrap()).unwrap();
     credentials
         .register_device("browser", "owner-1", "keychain:registration")
         .unwrap();
@@ -123,7 +124,8 @@ fn token_is_bound_to_device_owner_scope_and_only_the_digest_is_stored() {
 fn revocation_is_durable_and_a_new_process_epoch_rejects_old_tokens() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("devices.sqlite");
-    let credentials = DeviceCredentials::new(SqliteStore::open(&path).unwrap()).unwrap();
+    let credentials =
+        agent_identity::create_credentials(SqliteStore::open(&path).unwrap()).unwrap();
     credentials
         .register_device("desktop", "owner-1", "keychain:desktop")
         .unwrap();
@@ -151,7 +153,7 @@ fn revocation_is_durable_and_a_new_process_epoch_rejects_old_tokens() {
     );
 
     drop(credentials);
-    let reopened = DeviceCredentials::new(SqliteStore::open(&path).unwrap()).unwrap();
+    let reopened = agent_identity::create_credentials(SqliteStore::open(&path).unwrap()).unwrap();
     assert!(
         reopened
             .authenticate(second.expose_secret(), TokenScope::Write)
@@ -188,7 +190,8 @@ fn revocation_is_durable_and_a_new_process_epoch_rejects_old_tokens() {
 fn invalid_registration_or_issuance_leaves_no_new_access_token() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("devices.sqlite");
-    let credentials = DeviceCredentials::new(SqliteStore::open(&path).unwrap()).unwrap();
+    let credentials =
+        agent_identity::create_credentials(SqliteStore::open(&path).unwrap()).unwrap();
     assert!(
         credentials
             .register_device("", "owner-1", "keychain:desktop")
@@ -248,7 +251,8 @@ fn invalid_registration_or_issuance_leaves_no_new_access_token() {
 fn failed_device_revocation_preserves_prior_identity_binding() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("devices.sqlite");
-    let credentials = DeviceCredentials::new(SqliteStore::open(&path).unwrap()).unwrap();
+    let credentials =
+        agent_identity::create_credentials(SqliteStore::open(&path).unwrap()).unwrap();
     credentials
         .register_device("desktop", "owner-1", "keychain:desktop")
         .unwrap();
@@ -291,7 +295,8 @@ fn failed_device_revocation_preserves_prior_identity_binding() {
 fn unknown_scope_from_storage_does_not_authorize_a_request() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("devices.sqlite");
-    let credentials = DeviceCredentials::new(SqliteStore::open(&path).unwrap()).unwrap();
+    let credentials =
+        agent_identity::create_credentials(SqliteStore::open(&path).unwrap()).unwrap();
     credentials
         .register_device("desktop", "owner-1", "keychain:desktop")
         .unwrap();
@@ -316,7 +321,7 @@ fn unknown_scope_from_storage_does_not_authorize_a_request() {
 #[test]
 fn invalid_revoke_timestamp_cannot_report_success() {
     let store = SqliteStore::open_in_memory().unwrap();
-    let credentials = DeviceCredentials::new(store.clone()).unwrap();
+    let credentials = agent_identity::create_credentials(store.clone()).unwrap();
     credentials
         .register_device("desktop", "owner-1", "keychain:desktop")
         .unwrap();

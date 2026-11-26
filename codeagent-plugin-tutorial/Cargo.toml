@@ -32,19 +32,19 @@ required-features = ["wasi-example"]
 wasi-example = ["dep:agent-contracts", "dep:agent-plugin-manager", "dep:agent-wasm-host", "dep:agent-worker-protocol", "dep:ed25519-dalek", "dep:hex", "dep:prost", "dep:sha2", "dep:zip", "dep:wit-component"]
 
 [dependencies.agent-contracts]
-path = "../kernel/agent-contracts"
+path = "../commons/contracts/domain"
 optional = true
 
 [dependencies.agent-plugin-manager]
-path = "../app/agent-plugin-manager"
+path = "../plugins/agent-plugin-manager"
 optional = true
 
 [dependencies.agent-wasm-host]
-path = "../app/agent-wasm-host"
+path = "../plugins/agent-wasm-host"
 optional = true
 
 [dependencies.agent-worker-protocol]
-path = "../app/agent-worker-protocol"
+path = "../commons/contracts/worker-protocol"
 optional = true
 
 [dependencies.ed25519-dalek]

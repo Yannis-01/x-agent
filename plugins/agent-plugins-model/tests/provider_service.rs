@@ -1,7 +1,7 @@
 //! 模型端口的可用性、精确身份和用量行为通过运行时公开接口验证。
 
 use agent_contracts::{CallContext, ErrorCategory};
-use agent_kernel::{
+use agent_contracts::{
     KernelMessage, KernelModelProvider, KernelModelRequest, ModelAction, ModelFailure, ModelReply,
     ModelUsage, TextProviderIdentity,
 };
@@ -97,9 +97,7 @@ async fn model_service_preserves_ports_and_usage_and_rejects_stale_dispatch() {
         )
         .await
         .unwrap();
-    let mounted = context
-        .try_service::<ModelProviderService<MeasuredProvider>>()
-        .unwrap();
+    let mounted = context.try_service::<ModelProviderService>().unwrap();
     let original = mounted.as_ref().clone();
     let invocation = CallContext::new(
         "request".into(),
@@ -161,9 +159,7 @@ async fn model_service_preserves_ports_and_usage_and_rejects_stale_dispatch() {
     );
     assert_eq!(calls.load(Ordering::Relaxed), 2);
 
-    let replacement = context
-        .try_service::<ModelProviderService<MeasuredProvider>>()
-        .unwrap();
+    let replacement = context.try_service::<ModelProviderService>().unwrap();
     assert!(replacement.complete(call(64), invocation).await.is_ok());
     assert_eq!(calls.load(Ordering::Relaxed), 3);
     fiber.dispose().await.unwrap();

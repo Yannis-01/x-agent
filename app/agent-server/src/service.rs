@@ -6,7 +6,7 @@
 use self::builtin_runtime::BuiltinRuntime;
 use crate::{InstalledPluginInventory, ServerState};
 use agent_config::{Runtime, Transport};
-use agent_kernel::CheckpointSealKey;
+use agent_loop::CheckpointSealKey;
 use agent_storage_sqlite::{SessionDeletionFence, SqliteStore};
 use std::{
     fs::{self, File, OpenOptions},
@@ -36,7 +36,6 @@ pub use builtin_persistence::{
 };
 pub(crate) mod backup_status;
 mod backup_timing;
-mod cooperative_jobs;
 mod credential_jobs;
 mod credential_revocation;
 pub(crate) mod critical_kernel;

@@ -12,7 +12,7 @@ async fn maintenance_notice_is_launcher_only_and_does_not_mutate_recovery_source
     let backup_dir = data.join("backups/daily-2026-11-22");
     fs::create_dir_all(&backup_dir).unwrap();
     let store = SqliteStore::open_in_memory().unwrap();
-    let devices = agent_server::device_credentials::DeviceCredentials::new(store.clone()).unwrap();
+    let devices = agent_server::device_credentials::create_credentials(store.clone()).unwrap();
     devices
         .register_device("old", "local-user", "test-ref")
         .unwrap();

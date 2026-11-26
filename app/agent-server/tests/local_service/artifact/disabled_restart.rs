@@ -2,7 +2,7 @@
 
 use super::*;
 use agent_contracts::CallContext;
-use agent_kernel::{Budget, KernelTextGateway, TextOperation, TextToolCall, TextToolOutcome};
+use agent_loop::{Budget, KernelTextGateway, TextOperation, TextToolCall, TextToolOutcome};
 use std::{fs, time::SystemTime};
 
 pub(super) async fn assert_reconciliation_while_disabled(

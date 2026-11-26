@@ -1,9 +1,11 @@
 //! 将显式注入的模型端口注册为运行时代次拥有的服务。
 
 use agent_contracts::{CallContext, ErrorCategory};
-use agent_kernel::{
+use agent_contracts::{
     KernelModelProvider, KernelModelRequest, ModelFailure, ModelReply, TextProviderIdentity,
 };
+pub use agent_service_contracts::ModelProviderService;
+use agent_service_contracts::{ModelBackend, ModelFuture};
 use cordis_kernel::{
     ApplyContext, GenerationCancellation, InjectSpec, Plugin, ResourceError, Service,
 };
@@ -31,7 +33,7 @@ impl<P: KernelModelProvider + 'static> Plugin for ModelProviderPlugin<P> {
     type ApplyError = ResourceError;
 
     fn name(&self) -> &str {
-        ModelProviderService::<P>::NAME
+        ModelProviderService::NAME
     }
 
     fn prepare(&self, provider: P) -> Result<Self::Input, Self::PrepareError> {
@@ -43,21 +45,21 @@ impl<P: KernelModelProvider + 'static> Plugin for ModelProviderPlugin<P> {
     }
 
     async fn apply(&self, context: ApplyContext, provider: &Arc<P>) -> Result<(), ResourceError> {
-        context.provide(Arc::new(ModelProviderService {
+        context.provide(Arc::new(ModelProviderService::new(ManagedModelProvider {
             provider: provider.clone(),
             generation: context.cancellation(),
-        }))?;
+        })))?;
         Ok(())
     }
 }
 
 /// 已初始化的模型端口。复用原有身份和核算，退役后停止接纳新调用。
-pub struct ModelProviderService<P> {
+struct ManagedModelProvider<P> {
     provider: Arc<P>,
     generation: GenerationCancellation,
 }
 
-impl<P> Clone for ModelProviderService<P> {
+impl<P> Clone for ManagedModelProvider<P> {
     fn clone(&self) -> Self {
         Self {
             provider: self.provider.clone(),
@@ -66,11 +68,7 @@ impl<P> Clone for ModelProviderService<P> {
     }
 }
 
-impl<P: KernelModelProvider + 'static> Service for ModelProviderService<P> {
-    const NAME: &'static str = "codeagent.model.provider";
-}
-
-impl<P> ModelProviderService<P> {
+impl<P> ManagedModelProvider<P> {
     pub fn is_active(&self) -> bool {
         !self.generation.is_cancelled()
     }
@@ -83,7 +81,7 @@ impl<P> ModelProviderService<P> {
     }
 }
 
-impl<P: KernelModelProvider> KernelModelProvider for ModelProviderService<P> {
+impl<P: KernelModelProvider> KernelModelProvider for ManagedModelProvider<P> {
     fn preflight(
         &self,
         request: &KernelModelRequest<'_>,
@@ -122,5 +120,43 @@ impl<P: KernelModelProvider> KernelModelProvider for ModelProviderService<P> {
         self.require_active()?;
         // 已开始的调用沿用原取消规则，并将原始用量回执交回应用核算。
         self.provider.complete_measured(request, context).await
+    }
+}
+
+impl<P: KernelModelProvider + 'static> ModelBackend for ManagedModelProvider<P> {
+    fn is_active(&self) -> bool {
+        ManagedModelProvider::is_active(self)
+    }
+    fn preflight(
+        &self,
+        request: &KernelModelRequest<'_>,
+        context: &CallContext,
+    ) -> Result<(), ErrorCategory> {
+        KernelModelProvider::preflight(self, request, context)
+    }
+    fn text_provider_identity(&self) -> Option<TextProviderIdentity> {
+        KernelModelProvider::text_provider_identity(self)
+    }
+    fn approval_provider_identity(&self) -> Option<TextProviderIdentity> {
+        KernelModelProvider::approval_provider_identity(self)
+    }
+    fn pins_dispatch_configuration(&self) -> bool {
+        KernelModelProvider::pins_dispatch_configuration(self)
+    }
+    fn complete<'a>(
+        &'a self,
+        request: KernelModelRequest<'a>,
+        context: CallContext,
+    ) -> ModelFuture<'a, ErrorCategory> {
+        Box::pin(KernelModelProvider::complete(self, request, context))
+    }
+    fn complete_measured<'a>(
+        &'a self,
+        request: KernelModelRequest<'a>,
+        context: CallContext,
+    ) -> ModelFuture<'a, ModelFailure> {
+        Box::pin(KernelModelProvider::complete_measured(
+            self, request, context,
+        ))
     }
 }

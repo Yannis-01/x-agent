@@ -1,12 +1,8 @@
 //! 在同一 SQLite 读事务中读取恢复扫描及调用账本的有限证据。
 
-use crate::{RecoveryReport, SqliteStore, StorageResult, recovery::scan_connection};
+use crate::{SqliteStore, StorageResult, recovery::scan_connection};
 
-pub struct RecoveryEvidence {
-    pub report: RecoveryReport,
-    pub unknown_side_effects: usize,
-    pub unknown_side_effects_by_session: Vec<(String, usize)>,
-}
+pub use agent_contracts::recovery::RecoveryEvidence;
 
 impl SqliteStore {
     /// 未知副作用以持久调用结果为准，终端 Turn 状态本身不证明调用结果。

@@ -339,7 +339,12 @@ impl ModelCredentialResolver for ModelCredentials {
                 )?;
                 version
                     .as_deref()
-                    .map(|version| stored_bearer(vault.as_ref(), version))
+                    .map(|version| {
+                        stored_bearer(vault.as_ref(), version)?
+                            .to_str()
+                            .map(str::to_owned)
+                            .map_err(|_| ErrorCategory::Validation)
+                    })
                     .transpose()
             })
             .await

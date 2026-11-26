@@ -171,7 +171,7 @@ flowchart TB
 
 #### 最小 Agent Kernel 与能力装配
 
-`agent-kernel` 中的执行核心可以独立实例化。提供输入和一个可用的模型接口后，即使没有工具、记忆、动态插件管理或持久化插件，也能构建基础上下文、调用模型、返回文本结果，并处理预算、取消与超时。独立测试可注入确定性的模型实现。在 Cordis 中可单独挂载 `TextKernelPlugin`。它发布只注入模型的纯文本服务，工具仍由默认空端口拒绝。服务端通过 `KernelPlugin` 发布带授权与持久化依赖的 `KernelService`，两种装配共用同一个执行核心。
+`agent-loop` 中的执行核心可以独立实例化。提供输入和一个可用的模型接口后，即使没有工具、记忆、动态插件管理或持久化插件，也能构建基础上下文、调用模型、返回文本结果，并处理预算、取消与超时。独立测试可注入确定性的模型实现。在 Cordis 中可单独挂载 `TextKernelPlugin`。它发布只注入模型的纯文本服务，工具仍由默认空端口拒绝。服务端通过 `KernelPlugin` 发布带授权与持久化依赖的 `KernelService`，两种装配共用同一个执行核心。
 
 | 能力 | 最小运行行为 | 服务端插件装配 |
 |---|---|---|
@@ -219,7 +219,7 @@ crate。目标由各模块直接实现 `cordis_kernel::Plugin`，通过类型化
 | Storage 适配 | `agent-storage-sqlite` | 已落地 | SQLite、事件、快照、备份、恢复、FTS5、消息和 Turn |
 | Storage 扩展 | `agent-plugins-storage-*` | 后续新增 | 其它后端必须实现相同 Storage Trait 和恢复语义 |
 
-各 crate 按实现需要依赖公共契约或基础设施。工具门禁和规则建议均有独立插件入口，前者用于生产，建议规则可由可信装配显式启用。运行模块通过公共契约协作。`agent-kernel` 的执行核心使用能力端口，`KernelPlugin` 负责运行时接入。
+各 crate 按实现需要依赖公共契约或基础设施。工具门禁和规则建议均有独立插件入口，前者用于生产，建议规则可由可信装配显式启用。运行模块通过公共契约协作。`agent-loop` 的执行核心使用能力端口，`KernelPlugin` 负责运行时接入。
 新增插件 Crate 时，必须同步更新 Workspace、详细设计索引、依赖图和测试矩阵。
 
 逐行 TUI 位于 `clients/tui`，通过 `agent-client-sdk` 访问公开协议。
@@ -307,53 +307,49 @@ CodeAgent
 
 #### 3.7.2 开发视图
 
-CodeAgent 以 `agent-server` 作为生产装配入口，以 `agent-app` 承担应用编排，以 `agent-kernel` 承担模型与工具调用循环。跨模块稳定类型和公共接口见 [详细设计与接口契约](detailed-design-and-contracts.md)。
+CodeAgent 以 `agent-server` 作为生产装配入口，以 `agent-app` 承担应用编排，以 `agent-loop` 承担模型与工具调用循环。跨模块稳定类型和公共接口见 [详细设计与接口契约](detailed-design-and-contracts.md)。
 
-下图列出现有源码目录和规划模块。根 `Cargo.toml` 管理已实现的 Rust crate。共享的数据库迁移、协议文件、Schema 和工具脚本分别位于根目录的 `migrations/`、`proto/`、`schemas/` 和 `scripts/`。
+下图列出现有源码目录。根 `Cargo.toml` 管理已实现的 Rust crate。共享的数据库迁移、协议文件、Schema 和工具脚本分别位于根目录的 `migrations/`、`commons/contracts/proto/`、`commons/contracts/schemas/` 和 `scripts/`。
 
 ```text
 CodeAgent/
-├─ docs/                           # 架构与详细设计文档
-├─ app/                            # 启动、服务、业务编排和插件管理
-│  ├─ agent-server/
-│  ├─ agent-app/
-│  ├─ agent-config/
-│  ├─ agent-recovery/
-│  ├─ agent-capability-gateway/
-│  ├─ agent-plugin-manager/
-│  ├─ agent-worker-protocol/
-│  ├─ agent-worker-host/
-│  ├─ agent-wasm-host/
-│  └─ agent-executor/
-├─ plugins/                        # 随服务端构建的内置能力实现
-│  ├─ agent-plugins-model/
-│  ├─ agent-plugins-tool/
-│  ├─ agent-plugins-memory/
-│  ├─ agent-plugins-policy/
-│  └─ agent-storage-sqlite/
-├─ kernel/                         # 最简 Agent 内核、公共契约与 Cordis 运行时
-│  ├─ agent-kernel/
-│  ├─ agent-contracts/
-│  └─ cordis-kernel/                # 自研进程内运行时，Cargo 包 cordis-kernel
-└─ clients/                        # SDK、凭据适配和各消费端
-   ├─ agent-client-sdk/
-   ├─ agent-local-credentials/
-   ├─ tui/                         # Workspace 成员 agent-client-tui
-   ├─ web/                         # 通过公开协议连接服务端
-   ├─ desktop/                     # 后续版本实现
-   ├─ welink/                      # 后续版本实现
-   └─ pet/                         # 后续版本实现
+├─ app/agent-server/                 # 组合根、本机资源及协议适配
+├─ plugins/                          # 所有业务插件及其具体实现
+│  ├─ agent-loop/                    # Agent Turn 执行循环
+│  ├─ agent-app/                     # Session 与 Turn 协调
+│  ├─ agent-config/                  # Profile 发布与更新
+│  ├─ agent-capability-gateway/       # 最终授权
+│  ├─ agent-recovery/                # 恢复协调
+│  ├─ agent-sessions/                # 会话服务端口的代次
+│  ├─ agent-turn-storage/            # Turn 与快照端口的代次
+│  ├─ agent-effects/                 # 副作用和产物派发
+│  ├─ agent-identity/                # 身份及浏览器凭据
+│  ├─ agent-maintenance/             # 人工维护协调
+│  ├─ agent-background/              # 后台任务生命周期
+│  └─ ...                            # 模型、工具、存储、Host 等插件
+├─ commons/
+│  ├─ contracts/                     # 业务 DTO、接口、Service 槽及线协议
+│  ├─ agent-local-credentials/        # 本机凭据适配
+│  ├─ runtime-activity/              # 通用接纳与排空
+│  └─ runtime-health/                # 通用健康窗口
+├─ kernel/cordis-kernel/              # 通用 Cordis 框架
+├─ clients/                          # SDK、TUI、Web 等消费端
+├─ codeagent-plugin-tutorial/        # Cordis 框架教程和示例
+└─ docs/                             # 架构与详细设计
 ```
+
+完整目录、契约归属和可执行依赖规则见[插件目录与依赖边界](plugin-boundaries.md)。宿主可依赖实现构造器完成装配；插件间生产依赖统一指向公共契约。
+
 
 ##### 模块详细职责
 
-以下按源码目录给出模块归属、主要职责和协作边界。实现状态以现有代码为准，规划模块单独标注。
+以下按逻辑职责说明模块，实际目录归属以插件边界文档和 Workspace 清单为准。实现状态以现有代码为准，规划模块单独标注。
 
 ###### `docs/`｜设计文档
 
 架构文档维护模块边界、依赖方向和架构决策。详细设计定义接口、数据模型、状态机和失败语义。专项文档描述插件、客户端、安全、持久化、运维与交付。详细设计的入口和对应关系见 [详细设计索引](detailed-design-index.md)。
 
-###### `app/`｜启动、服务与应用编排
+###### 服务端与业务编排插件
 
 | 模块 | 详细职责 | 协作边界与状态 |
 |---|---|---|
@@ -382,7 +378,7 @@ CodeAgent/
 
 | 模块 | 详细职责 | 协作边界与状态 |
 |---|---|---|
-| `agent-kernel` | 执行单个 Turn 的模型与工具调用循环，管理执行状态、停止条件、预算和用量，通过执行端口请求模型及工具能力。 | 本 crate 提供原生 `KernelPlugin`。执行核心支持独立文本模式，生产通过 `KernelService` 注入能力。Session 队列、审批决策与持久化由对应服务端插件处理。 |
+| `agent-loop` | 执行单个 Turn 的模型与工具调用循环，管理执行状态、停止条件、预算和用量，通过执行端口请求模型及工具能力。 | 本 crate 提供原生 `KernelPlugin`。执行核心支持独立文本模式，生产通过 `KernelService` 注入能力。Session 队列、审批决策与持久化由对应服务端插件处理。 |
 | `agent-contracts` | 定义跨 crate 共享的标识、DTO、事件、错误、调用上下文和公共 Trait，包括 Session、任务状态及事件存储接口。 | 已实现。为内核、应用、插件与消费端共享业务语义，传输适配由相应协议模块提供。 |
 | `cordis-kernel` | 自研进程内运行时，实现 Plugin 准备与 Fiber 生命周期、类型化 Service 注册与依赖收敛、Event 作用域与分发，以及运行代际资源的归属、取消和清理。 | 已实现。服务端启动入口和运行插件直接依赖本包。 |
 
@@ -404,14 +400,14 @@ CodeAgent/
 
 | 源模块 | 直接依赖 |
 |---|---|
-| `agent-app` | `agent-kernel`、`agent-contracts` |
-| `agent-kernel` | `agent-contracts` |
-| `agent-server` | `agent-app`、`agent-kernel`、`agent-capability-gateway`、`agent-storage-sqlite`、`cordis-kernel`、`agent-plugin-manager`、`agent-worker-host`、`agent-wasm-host`、`agent-executor`、`agent-plugins-model`、`agent-plugins-memory`、`agent-plugins-tool`、`agent-recovery`、`agent-local-credentials` |
+| `agent-app` | `agent-loop`、`agent-contracts` |
+| `agent-loop` | `agent-contracts` |
+| `agent-server` | `agent-app`、`agent-loop`、`agent-capability-gateway`、`agent-storage-sqlite`、`cordis-kernel`、`agent-plugin-manager`、`agent-worker-host`、`agent-wasm-host`、`agent-executor`、`agent-plugins-model`、`agent-plugins-memory`、`agent-plugins-tool`、`agent-recovery`、`agent-local-credentials` |
 | `cordis-kernel` | `tokio`、`futures-util`、`thiserror` |
 | `agent-executor` | `agent-worker-host`、`agent-worker-protocol`、`agent-plugin-manager`、`agent-config` |
 | `agent-worker-host` | `agent-worker-protocol`、`agent-plugin-manager`、`agent-config` |
 | `agent-wasm-host` | `agent-plugin-manager`、`agent-contracts` |
-| `agent-plugins-model` | `agent-kernel`、`agent-contracts` |
+| `agent-plugins-model` | `agent-loop`、`agent-contracts` |
 | `agent-plugins-memory` | `agent-storage-sqlite`、`agent-contracts` |
 | `agent-storage-sqlite` | `agent-config` |
 | `agent-recovery` | `agent-app`、`agent-storage-sqlite`、`agent-contracts` |
@@ -423,7 +419,7 @@ TUI 通过 SDK 连接服务端，Web 通过公开的 HTTP API 和 SSE / WebSocke
 
 目标依赖为 `agent-server` 启动入口和各运行插件直接依赖 `cordis-kernel`。运行时包提供 Plugin / Fiber、类型化 Service、Event 和代次资源清理接口。本包直接按自研最终态实现。运行时提供单 Fiber 生命周期和资源登记，服务端负责持有句柄、协调全局排空和按依赖关停。
 
-运行时的状态、并发和接口定义以主设计为准。`agent-kernel` 提供 `KernelPlugin`，通过类型化依赖取得授权与存储，执行核心可独立实例化。[插件运行时架构设计](plugin-runtime-architecture.md)
+运行时的状态、并发和接口定义以主设计为准。`agent-loop` 提供 `KernelPlugin`，通过类型化依赖取得授权与存储，执行核心可独立实例化。[插件运行时架构设计](plugin-runtime-architecture.md)
 
 ##### 当前生产接线
 

@@ -1,10 +1,10 @@
 //! 工具门禁通过真实运行时代次保持权限路径和撤回行为。
 
-use agent_contracts::{ApprovalId, CallContext, ErrorCategory};
-use agent_kernel::{
+use agent_contracts::{
     ApprovalCapability, ApprovalRisk, Budget, KernelTextGateway, TextOperation, TextToolCall,
     TextToolOutcome,
 };
+use agent_contracts::{ApprovalId, CallContext, ErrorCategory};
 use agent_plugins_tool::{ToolGatewayPlugin, ToolGatewayService};
 use cordis_kernel::{PreparedPlugin, Runtime};
 use std::{
@@ -73,9 +73,7 @@ async fn gateway_forwards_bound_approval_and_rejects_new_calls_after_restart() {
     let preparation =
         PreparedPlugin::prepare(ToolGatewayPlugin::new(), ApprovedOnly(calls.clone()));
     let fiber = context.spawn(preparation.unwrap()).await.unwrap();
-    let gateway = context
-        .try_service::<ToolGatewayService<ApprovedOnly>>()
-        .unwrap();
+    let gateway = context.try_service::<ToolGatewayService>().unwrap();
     let bound = gateway.as_ref().clone();
     let call = TextToolCall {
         call_id: "call".into(),
@@ -124,9 +122,7 @@ async fn gateway_forwards_bound_approval_and_rejects_new_calls_after_restart() {
         Err(ErrorCategory::Unavailable),
     ));
     assert_eq!(calls.load(Ordering::Relaxed), 2);
-    let current = context
-        .try_service::<ToolGatewayService<ApprovedOnly>>()
-        .unwrap();
+    let current = context.try_service::<ToolGatewayService>().unwrap();
     assert!(matches!(
         current
             .invoke_for_turn(&call, Some(&approved), invocation, 7, budget)

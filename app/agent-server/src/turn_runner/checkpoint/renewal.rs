@@ -7,7 +7,7 @@ use crate::{
 use agent_contracts::{
     ApprovalRenewalReceipt, CallContext, StoredApprovalCheckpoint, TurnId, TurnState,
 };
-use agent_kernel::{
+use agent_loop::{
     CheckpointSealKey, KernelContext, KernelLimits, KernelModelProvider, KernelTextGateway,
     TurnCheckpoint,
 };

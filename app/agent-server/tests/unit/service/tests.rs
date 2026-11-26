@@ -6,7 +6,7 @@ use crate::observability::tool_metrics::ToolTelemetryService;
 use agent_config::Profile;
 use agent_contracts::CallContext;
 use agent_contracts::PluginId;
-use agent_kernel::{Budget, KernelTextGateway, TextOperation, TextToolCall, TextToolOutcome};
+use agent_loop::{Budget, KernelTextGateway, TextOperation, TextToolCall, TextToolOutcome};
 use agent_storage_sqlite::StorageError;
 use agent_storage_sqlite::{SessionCreate, WriteTransactionOutcome};
 use cordis_kernel::Service;

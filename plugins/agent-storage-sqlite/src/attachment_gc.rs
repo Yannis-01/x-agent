@@ -25,20 +25,7 @@ pub use windows_files::WindowsAttachmentFiles;
 #[cfg(windows)]
 pub use windows_files::{ArtifactDirectory, create_private_managed_directory};
 
-/// 发布前已清理暂存文件时可确认未发布。发布、刷盘或暂存清理失败需对账。
-#[derive(Debug, thiserror::Error)]
-pub enum ArtifactPublicationError {
-    #[error("artifact was not published")]
-    NotPublished(#[source] std::io::Error),
-    #[error("artifact publication could not be confirmed")]
-    Uncertain(#[source] std::io::Error),
-}
-
-impl From<std::io::Error> for ArtifactPublicationError {
-    fn from(error: std::io::Error) -> Self {
-        Self::NotPublished(error)
-    }
-}
+pub use agent_contracts::artifact::ArtifactPublicationError;
 
 // 常规认领、恢复和完成共用真实引用与路径边界。历史引用可包含平台特有的别名，
 // 缺少可信的目录解析时，只在全库引用均为规范格式后才允许回收。

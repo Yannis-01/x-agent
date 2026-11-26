@@ -760,13 +760,13 @@ async fn orphaned_queue_reports_recovery_error_in_maintenance() {
 
 struct NoTools;
 
-impl agent_kernel::KernelTextGateway for NoTools {
+impl agent_loop::KernelTextGateway for NoTools {
     async fn invoke(
         &self,
-        _: &agent_kernel::TextToolCall,
+        _: &agent_loop::TextToolCall,
         _: Option<&agent_contracts::ApprovalId>,
         _: agent_contracts::CallContext,
-    ) -> Result<agent_kernel::TextToolOutcome, agent_contracts::ErrorCategory> {
+    ) -> Result<agent_loop::TextToolOutcome, agent_contracts::ErrorCategory> {
         panic!("the configured text-only provider must not request tools")
     }
 }

@@ -5,9 +5,9 @@ use crate::{
     service::critical_policy::{PolicyService, validate_worker_call_identity},
 };
 use agent_contracts::{CallContext, ErrorCategory};
-use agent_kernel::TextProviderIdentity;
+use agent_loop::TextProviderIdentity;
 use agent_plugin_manager::{PluginManagerService, PluginRouter};
-use agent_worker_host::{
+use agent_worker_host_contracts::{
     remote::{ReadOnlyRemote, RemoteError},
     rpc::WorkerReadiness,
 };

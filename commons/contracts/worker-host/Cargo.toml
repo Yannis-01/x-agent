@@ -1,0 +1,16 @@
+[package]
+name = "agent-worker-host-contracts"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[dependencies]
+agent-contracts = { path = "../domain" }
+agent-service-contracts = { path = "../services" }
+agent-worker-protocol = { path = "../worker-protocol" }
+cordis-kernel = { path = "../../../kernel/cordis-kernel" }
+futures-util = "0.3"
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
+tokio = { version = "1", features = ["io-util", "net", "sync", "time"] }
+tonic = "0.14.3"

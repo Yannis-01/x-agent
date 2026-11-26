@@ -2,7 +2,7 @@
 
 use super::LocalService;
 use crate::scheduler::{NativeDispatch, SchedulerSettings};
-use agent_kernel::KernelTextGateway;
+use agent_loop::KernelTextGateway;
 use std::{future::Future, io, sync::Arc};
 
 impl LocalService {

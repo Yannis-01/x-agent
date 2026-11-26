@@ -4,6 +4,8 @@
 
 ## 总体架构
 
+- [插件目录与依赖边界](plugin-boundaries.md)
+
 - [CodeAgent 架构设计](codeagent-architecture.md)
 - [cordis-kernel 运行时设计](plugin-runtime-architecture.md)
 - [架构与治理](architecture-and-governance.md)

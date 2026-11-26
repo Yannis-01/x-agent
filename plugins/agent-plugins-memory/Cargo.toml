@@ -5,11 +5,12 @@ edition = "2024"
 license = "MIT"
 
 [dependencies]
-agent-contracts = { path = "../../kernel/agent-contracts" }
-agent-storage-sqlite = { path = "../agent-storage-sqlite" }
+agent-contracts = { path = "../../commons/contracts/domain" }
+agent-service-contracts = { path = "../../commons/contracts/services" }
 cordis-kernel = { path = "../../kernel/cordis-kernel" }
 thiserror = "2"
 
 [dev-dependencies]
+agent-storage-sqlite = { path = "../agent-storage-sqlite" }
 tokio = { version = "1", features = ["macros", "rt", "time"] }
 tempfile = "3"

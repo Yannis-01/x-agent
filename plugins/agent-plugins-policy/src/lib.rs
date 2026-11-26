@@ -3,48 +3,18 @@
 //! 规则插件只计算建议决策，最终权限和审批由 Capability Gateway 强制执行。
 
 mod plugin;
-pub use plugin::{PolicyRules, PolicyRulesConfigError, PolicyRulesPlugin};
+pub use plugin::{
+    PolicyRules, PolicyRulesConfigError, PolicyRulesPlugin, PreparedRules, validate_rules,
+};
 
-use thiserror::Error;
-
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub enum RiskLevel {
-    Low,
-    Medium,
-    High,
-    Critical,
+pub use agent_contracts::policy_advice::*;
+pub trait PolicyRuleExt {
+    fn decide(&self, risk: RiskLevel) -> Result<PolicyDecision, PolicyError>;
+    fn recommendation(&self, risk: RiskLevel) -> PolicyDecision;
 }
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum PolicyDecision {
-    Allow,
-    RequireApproval,
-    Deny,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct PolicyRule {
-    pub capability: String,
-    pub maximum_risk_without_approval: RiskLevel,
-    pub denied: bool,
-}
-
-#[derive(Debug, Error, Eq, PartialEq)]
-pub enum PolicyError {
-    #[error("policy capability cannot be blank")]
-    BlankCapability,
-}
-
-impl PolicyRule {
-    pub fn validate(&self) -> Result<(), PolicyError> {
-        if self.capability.trim().is_empty() {
-            return Err(PolicyError::BlankCapability);
-        }
-        Ok(())
-    }
-
+impl PolicyRuleExt for PolicyRule {
     /// 规则结果仅表示建议，调用方必须继续经过 Capability Gateway。
-    pub fn decide(&self, risk: RiskLevel) -> Result<PolicyDecision, PolicyError> {
+    fn decide(&self, risk: RiskLevel) -> Result<PolicyDecision, PolicyError> {
         self.validate()?;
         Ok(self.recommendation(risk))
     }
@@ -59,7 +29,6 @@ impl PolicyRule {
         }
     }
 }
-
 #[cfg(test)]
 #[path = "../tests/unit/tests.rs"]
 mod tests;

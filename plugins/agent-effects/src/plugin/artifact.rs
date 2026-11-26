@@ -1,0 +1,102 @@
+//! 将产物入口绑定到持久化和授权的就绪代次。
+
+use crate::artifact::{
+    ArtifactContext, ArtifactRuntime, ManagedArtifactApi, ManagedArtifactGateway,
+};
+use agent_service_contracts::{
+    ArtifactFiles, ArtifactGateway, ArtifactWorker, EffectLedgerService, PolicyService,
+    ToolTelemetryService,
+};
+use cordis_kernel::{ApplyContext, InjectSpec, Plugin, Service};
+use std::{
+    collections::BTreeSet,
+    convert::Infallible,
+    fs::File,
+    io,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+pub struct ArtifactPluginConfig {
+    pub expected_policy: agent_service_contracts::GatewaySourceId,
+    pub telemetry: Option<Arc<ToolTelemetryService>>,
+    pub files: ArtifactFiles,
+    pub permissions: BTreeSet<String>,
+    pub worker: Option<Arc<dyn ArtifactWorker>>,
+    pub instance_lock: Arc<File>,
+    #[cfg(test)]
+    pub(crate) capture: Option<Arc<Mutex<Option<std::sync::Weak<ArtifactRuntime>>>>>,
+}
+
+pub struct ArtifactPlugin;
+
+impl Plugin for ArtifactPlugin {
+    type Config = ArtifactPluginConfig;
+    type Input = ArtifactPluginConfig;
+    type PrepareError = Infallible;
+    type ApplyError = io::Error;
+
+    fn name(&self) -> &str {
+        ArtifactGateway::NAME
+    }
+
+    fn prepare(&self, config: Self::Config) -> Result<Self::Input, Self::PrepareError> {
+        Ok(config)
+    }
+
+    fn inject(&self, _: &Self::Input) -> InjectSpec {
+        InjectSpec::none()
+            .require::<PolicyService>()
+            .require::<EffectLedgerService>()
+    }
+
+    async fn apply(
+        &self,
+        context: ApplyContext,
+        config: &Self::Input,
+    ) -> Result<(), Self::ApplyError> {
+        let policy = context
+            .try_service::<PolicyService>()
+            .map_err(io::Error::other)?;
+        if !policy
+            .gateway_source()
+            .is_some_and(|source| source.same_source(&config.expected_policy))
+        {
+            return Err(io::Error::other(
+                "Policy service has a different capability gateway",
+            ));
+        }
+        let ledger = context
+            .try_service::<EffectLedgerService>()
+            .map_err(io::Error::other)?;
+        let state = ArtifactContext {
+            policy,
+            ledger,
+            telemetry: config.telemetry.clone(),
+        };
+        let runtime = Arc::new(ArtifactRuntime {
+            state,
+            files: config.files.clone(),
+            permissions: config.permissions.clone(),
+            worker: config.worker.clone(),
+            activity: Arc::default(),
+            generation: context.cancellation(),
+            drain_deadline: Mutex::default(),
+            _instance_lock: config.instance_lock.clone(),
+        });
+        #[cfg(test)]
+        if let Some(capture) = &config.capture {
+            *capture.lock().unwrap() = Some(Arc::downgrade(&runtime));
+        }
+        let retiring = runtime.clone();
+        context
+            .effect(move || async move { retiring.close_and_drain(Duration::from_secs(1)).await })
+            .map_err(io::Error::other)?;
+        context
+            .provide(Arc::new(ArtifactGateway::from_backend(ManagedArtifactApi(
+                ManagedArtifactGateway(Some(runtime)),
+            ))))
+            .map_err(io::Error::other)?;
+        Ok(())
+    }
+}

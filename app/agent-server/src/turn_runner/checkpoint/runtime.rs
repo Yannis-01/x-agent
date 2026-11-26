@@ -12,7 +12,7 @@ use agent_contracts::{
     ApprovalBindingRecord, ApprovalId, ApprovalOverview, LinkedApprovalState, NewApprovalRequest,
     RuntimeApprovalBinding, StoredApprovalCheckpoint, TurnId, TurnState, WorkspaceId,
 };
-use agent_kernel::{
+use agent_loop::{
     ApprovalCapability, ApprovalRisk, CheckpointSealKey, KernelContext, TextProviderIdentity,
     TurnCheckpoint, WaitingCheckpointBinding,
 };

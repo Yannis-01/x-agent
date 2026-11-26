@@ -6,7 +6,7 @@ use crate::{
     turn_runner::selected_store,
 };
 use agent_app::TurnSnapshot;
-use agent_kernel::{
+use agent_loop::{
     CheckpointSealKey, KernelContext, KernelLimits, KernelModelProvider, KernelTextGateway,
 };
 use agent_storage_sqlite::{ApprovalRenewalReceipt, LinkedApprovalState};

@@ -221,7 +221,7 @@ cargo run --locked -p codeagent-tutorial-agent -- --token "YOUR_NEW_TOKEN" --all
 | 实现持久会话或多人使用 | 从 `session.rs` 抽出存储，隔离会话，裁剪历史时保留完整的工具调用和回执。 | 测试重启恢复、会话隔离、失败轮次不入库。 |
 | 连接真实开发环境 | 先定义宿主能力，再接入策略、审批、隔离执行和审计。 | 测试拒绝、超时和取消；不要把临时目录或提示词当成沙箱。 |
 
-本示例使用的是教程自己的 `Message`、`ToolCall` 和 Agent Loop，并没有把这些工具注册进生产 `agent-kernel`。
+本示例使用的是教程自己的 `Message`、`ToolCall` 和 Agent Loop，并没有把这些工具注册进生产 `agent-loop`。
 
 ## 8. 回归验证
 

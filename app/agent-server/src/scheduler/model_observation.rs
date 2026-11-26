@@ -1,7 +1,7 @@
 //! 内建文本模型的持久观测适配层。
 
 use agent_contracts::{CallContext, ErrorCategory};
-use agent_kernel::{
+use agent_loop::{
     KernelModelRequest, ModelCallObserver, ObservationFuture, TextBudgetSnapshot,
     TextProviderIdentity,
 };

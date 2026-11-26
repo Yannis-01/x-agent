@@ -3,7 +3,7 @@
 use crate::{ServerState, TurnPersistenceError};
 use agent_app::TurnSnapshot;
 use agent_contracts::ApprovalId;
-use agent_kernel::{
+use agent_loop::{
     CheckpointError, KernelContext, KernelRunError, KernelUsage, TurnCheckpoint, TurnMachine,
 };
 use agent_storage_sqlite::StorageError;

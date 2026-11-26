@@ -1,7 +1,7 @@
 //! 单用户回环服务的命令行启动入口。
 
 use agent_config::Profile;
-use agent_kernel::TextOperation;
+use agent_loop::TextOperation;
 use agent_plugins_model::LoopbackModelProvider;
 use agent_server::{
     LocalService, ReasonCode, WasiMemoryBinding, WasiTextBinding, WorkerBinding, WorkerTextGateway,

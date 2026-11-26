@@ -5,30 +5,28 @@ use crate::{
     retrieval::{check_active, scope_ids},
 };
 use agent_contracts::CallContext;
-use cordis_kernel::{ApplyContext, EffectHandle, GenerationCancellation, ResourceError, Service};
+use cordis_kernel::{ApplyContext, EffectHandle, GenerationCancellation, ResourceError};
 use std::sync::Arc;
 
 /// 调度器查找同一服务类型即可使用已装配的检索实现。
-pub struct MemoryService {
+struct ManagedRetrieval {
     retrieval: Box<dyn MemoryRetrieval>,
     generation: GenerationCancellation,
 }
 
-impl Service for MemoryService {
-    const NAME: &'static str = "codeagent.memory.retrieval";
+pub use agent_service_contracts::MemoryService;
+
+pub fn publish_memory(
+    context: &ApplyContext,
+    retrieval: impl MemoryRetrieval,
+) -> Result<EffectHandle, ResourceError> {
+    context.provide(Arc::new(MemoryService::new(ManagedRetrieval {
+        retrieval: Box::new(retrieval),
+        generation: context.cancellation(),
+    })))
 }
 
-impl MemoryService {
-    pub fn publish(
-        context: &ApplyContext,
-        retrieval: impl MemoryRetrieval,
-    ) -> Result<EffectHandle, ResourceError> {
-        context.provide(Arc::new(Self {
-            retrieval: Box::new(retrieval),
-            generation: context.cancellation(),
-        }))
-    }
-
+impl ManagedRetrieval {
     fn require_active(&self) -> Result<(), MemoryError> {
         if self.generation.is_cancelled() {
             return Err(MemoryError::Unavailable);
@@ -37,7 +35,7 @@ impl MemoryService {
     }
 }
 
-impl MemoryRetrieval for MemoryService {
+impl MemoryRetrieval for ManagedRetrieval {
     fn search(
         &self,
         context: &CallContext,

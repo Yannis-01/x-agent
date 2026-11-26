@@ -20,12 +20,10 @@ async fn primary_stop_only_stops_cleanup_until_global_shutdown() {
         .unwrap();
     let jobs = ctx.try_service::<CredentialJobsService>().unwrap();
     let cleanup = jobs
-        .primary_jobs
-        .start(|stop| tokio::spawn(wait_for_signal(stop)))
+        .start_primary(|stop| tokio::spawn(wait_for_signal(stop)))
         .unwrap();
     let mut refresh = jobs
-        .process_jobs
-        .start(|stop| tokio::spawn(wait_for_signal(stop)))
+        .start_process(|stop| tokio::spawn(wait_for_signal(stop)))
         .unwrap();
 
     primary_stop.send_replace(true);
@@ -153,8 +151,7 @@ async fn disposing_credential_jobs_waits_for_an_inflight_emergency_publication()
     .unwrap();
     assert!(!retiring.is_finished());
     assert!(
-        jobs.process_jobs
-            .start(|_| panic!("retired job started"))
+        jobs.start_process(|_| panic!("retired job started"))
             .is_err()
     );
     resume.send(()).unwrap();

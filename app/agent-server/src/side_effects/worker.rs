@@ -104,3 +104,20 @@ pub(super) fn artifact_descriptor<'a>(
         package_digest: Some(package_digest),
     }
 }
+
+impl agent_service_contracts::ArtifactWorker for WorkerArtifactDriver {
+    fn descriptor(&self) -> EffectDescriptor<'_> {
+        self.descriptor()
+    }
+    fn publication_permit(&self, context: &CallContext) -> Result<std::fs::File, ErrorCategory> {
+        self.publication_permit(context)
+    }
+    fn verify_digest(
+        &self,
+        context: &CallContext,
+        invocation: &str,
+        digest: &str,
+    ) -> Result<(), ErrorCategory> {
+        self.verify_digest(&Handle::current(), context, invocation, digest)
+    }
+}

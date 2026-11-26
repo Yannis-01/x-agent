@@ -57,7 +57,7 @@ fn invalid_usage_never_returns_an_action_and_valid_text_stays_opaque() {
 fn read_only_provider_rejects_tool_messages() {
     let messages = [KernelMessage::ToolResult {
         call_id: "test".into(),
-        feedback: agent_kernel::TextToolFeedback::Denied,
+        feedback: agent_loop::TextToolFeedback::Denied,
     }];
     assert!(matches!(
         encode(&KernelModelRequest {

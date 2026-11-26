@@ -7,7 +7,7 @@ use crate::{
 };
 use agent_app::TurnSnapshot;
 use agent_contracts::{StoredApprovalCheckpoint, TurnId, TurnState};
-use agent_kernel::{CheckpointSealKey, TurnCheckpoint, WaitingCheckpointBinding};
+use agent_loop::{CheckpointSealKey, TurnCheckpoint, WaitingCheckpointBinding};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,

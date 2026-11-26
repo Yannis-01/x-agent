@@ -7,62 +7,7 @@ use sha2::{Digest, Sha256};
 mod proof;
 pub use proof::OperatorMaintenanceProof;
 
-#[derive(Debug, Clone, Copy, Eq, PartialEq)]
-pub enum OperatorMaintenancePhase {
-    Ready,
-    Draining,
-    Maintenance,
-}
-
-#[derive(Debug, Clone, Copy, Eq, PartialEq)]
-pub enum OperatorMaintenanceAction {
-    Enter,
-    Exit,
-}
-
-#[derive(Debug, Clone, Copy, Eq, PartialEq)]
-pub struct OperatorMaintenanceState {
-    pub revision: u64,
-    pub phase: OperatorMaintenancePhase,
-}
-
-#[derive(Clone, Copy)]
-pub struct OperatorMaintenanceCommand<'a> {
-    pub request_id: &'a str,
-    pub idempotency_key: &'a str,
-    pub expected_revision: u64,
-    pub action: OperatorMaintenanceAction,
-    pub token_digest: &'a str,
-}
-
-#[derive(Clone, Eq, PartialEq)]
-pub struct OperatorMaintenanceReceipt {
-    pub request_id: String,
-    pub idempotency_key: String,
-    pub expected_revision: u64,
-    pub action: OperatorMaintenanceAction,
-    pub token_digest: String,
-    pub state: OperatorMaintenanceState,
-}
-
-impl OperatorMaintenancePhase {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Ready => "ready",
-            Self::Draining => "draining",
-            Self::Maintenance => "maintenance",
-        }
-    }
-}
-
-impl OperatorMaintenanceAction {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Enter => "enter",
-            Self::Exit => "exit",
-        }
-    }
-}
+pub use agent_contracts::maintenance::*;
 
 struct StoredCommand {
     key_digest: String,
@@ -358,4 +303,57 @@ fn invalid_state() -> StorageError {
 
 fn conflict() -> StorageError {
     StorageError::Conflict("operator maintenance command conflicts".into())
+}
+
+fn store_error(error: StorageError) -> MaintenanceStoreError {
+    match error {
+        StorageError::Conflict(_) => MaintenanceStoreError::Conflict,
+        other => MaintenanceStoreError::Unavailable(Box::new(other)),
+    }
+}
+impl MaintenanceStore for SqliteStore {
+    fn operator_maintenance_state(
+        &self,
+    ) -> Result<OperatorMaintenanceState, MaintenanceStoreError> {
+        self.operator_maintenance_state().map_err(store_error)
+    }
+    fn operator_maintenance_request_id_used(
+        &self,
+        request_id: &str,
+    ) -> Result<bool, MaintenanceStoreError> {
+        self.operator_maintenance_request_id_used(request_id)
+            .map_err(store_error)
+    }
+    fn operator_maintenance_receipt(
+        &self,
+        key: &str,
+    ) -> Result<Option<OperatorMaintenanceReceipt>, MaintenanceStoreError> {
+        self.operator_maintenance_receipt(key).map_err(store_error)
+    }
+    fn begin_operator_maintenance(
+        &self,
+        command: OperatorMaintenanceCommand<'_>,
+    ) -> Result<OperatorMaintenanceState, MaintenanceStoreError> {
+        self.begin_operator_maintenance(command)
+            .map_err(store_error)
+    }
+    fn complete_operator_maintenance(
+        &self,
+        revision: u64,
+    ) -> Result<OperatorMaintenanceState, MaintenanceStoreError> {
+        self.complete_operator_maintenance(revision)
+            .map_err(store_error)
+    }
+    fn runtime_fault(&self) -> Option<agent_contracts::recovery::RuntimeStorageFault> {
+        self.runtime_fault()
+    }
+    fn current_utc_timestamp(&self) -> Result<String, MaintenanceStoreError> {
+        self.current_utc_timestamp().map_err(store_error)
+    }
+    fn list_session_ids(&self) -> Result<Vec<String>, MaintenanceStoreError> {
+        self.list_session_ids().map_err(store_error)
+    }
+    fn event_head(&self, session: &str) -> Result<Option<i64>, MaintenanceStoreError> {
+        self.event_head(session).map_err(store_error)
+    }
 }

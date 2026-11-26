@@ -1,7 +1,7 @@
 //! 回环模型的流式文本、工具碎片和最终 Token 回执。
 
 use agent_contracts::{CallContext, ErrorCategory, TransientUpdate};
-use agent_kernel::{
+use agent_contracts::{
     KernelMessage, KernelModelProvider, KernelModelRequest, ModelAction, TextOperation,
 };
 use agent_plugins_model::LoopbackModelProvider;
@@ -63,7 +63,7 @@ async fn provider(
 
 async fn ask(
     provider: &LoopbackModelProvider,
-) -> Result<agent_kernel::ModelReply, agent_kernel::ModelFailure> {
+) -> Result<agent_contracts::ModelReply, agent_contracts::ModelFailure> {
     ask_with_context(provider, call_context()).await
 }
 
@@ -79,7 +79,7 @@ fn call_context() -> CallContext {
 async fn ask_with_context(
     provider: &LoopbackModelProvider,
     context: CallContext,
-) -> Result<agent_kernel::ModelReply, agent_kernel::ModelFailure> {
+) -> Result<agent_contracts::ModelReply, agent_contracts::ModelFailure> {
     provider
         .complete_measured(
             KernelModelRequest {

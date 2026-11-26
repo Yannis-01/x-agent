@@ -5,7 +5,7 @@ use crate::{
     attachment_gc::is_file_digest,
     turn_restore::{read_restored_turn_queue, restore_turn_queue},
 };
-use agent_config::{FieldChange, Profile, SCHEMA_VERSION};
+use agent_contracts::config::{FieldChange, Profile, SCHEMA_VERSION};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use sha2::{Digest, Sha256};
 

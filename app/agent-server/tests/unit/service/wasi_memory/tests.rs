@@ -15,7 +15,7 @@ fn pins_exact_memory_package_and_preserves_legacy_tool_identity() {
 
 #[tokio::test]
 async fn loopback_service_returns_mounted_provider_with_pinned_tool_identity() {
-    use agent_kernel::KernelModelProvider;
+    use agent_loop::KernelModelProvider;
 
     let mut runtime = super::super::BuiltinRuntime::new();
     let provider = LoopbackModelProvider::new("127.0.0.1:9000".parse().unwrap(), "fixture", None)
@@ -53,10 +53,7 @@ async fn static_model_admission_does_not_pin_a_retired_provider() {
         .await
         .unwrap();
     let generic = runtime
-        .mount_service::<_, ModelProviderService<LoopbackModelProvider>>(
-            ModelProviderPlugin::new(),
-            provider,
-        )
+        .mount_service::<_, ModelProviderService>(ModelProviderPlugin::new(), provider)
         .await
         .unwrap();
     let mut state = ServerState::with_auth_token("local");
@@ -69,7 +66,7 @@ async fn static_model_admission_does_not_pin_a_retired_provider() {
     bind_static_provider_admission(
         &mut state,
         generic.as_ref(),
-        ModelProviderService::<LoopbackModelProvider>::is_active,
+        ModelProviderService::is_active,
     );
     let select_generic = state.admission_provider.take().unwrap();
     assert!(select_loopback().is_some());
@@ -79,7 +76,7 @@ async fn static_model_admission_does_not_pin_a_retired_provider() {
         .await
         .unwrap();
     runtime
-        .unmount(&ModelProviderService::<LoopbackModelProvider>::NAME.into())
+        .unmount(&ModelProviderService::NAME.into())
         .await
         .unwrap();
     assert!(select_loopback().is_none());

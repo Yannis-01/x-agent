@@ -2,7 +2,7 @@
 
 use super::{ApprovalError, is_runtime_approval_id, require_native_operator};
 use crate::ServerState;
-use agent_kernel::{TurnCheckpoint, WaitingCheckpointBinding};
+use agent_loop::{TurnCheckpoint, WaitingCheckpointBinding};
 use axum::{
     Json,
     extract::{Query, State, rejection::QueryRejection},

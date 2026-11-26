@@ -9,7 +9,7 @@ use agent_contracts::{
     TurnContextReadError, TurnContextReader, TurnContextRequest, TurnDispatchRequest,
     TurnExecutionContext, TurnProviderBinding, TurnProviderVerificationError, TurnProviderVerifier,
 };
-use agent_kernel::Budget;
+use agent_loop::Budget;
 use agent_plugins_model::LoopbackModelProvider;
 use agent_storage_sqlite::SqliteStore;
 use cordis_kernel::Service;

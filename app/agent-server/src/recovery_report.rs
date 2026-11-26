@@ -6,7 +6,7 @@ use crate::{
     persistence::SNAPSHOT_SCHEMA_VERSION,
 };
 use agent_recovery::{RecoveryError, RecoveryServiceError};
-use agent_storage_sqlite::{RecoveryEvidence, RecoveryIssue, RecoveryReport, StorageError};
+use agent_storage_sqlite::{RecoveryEvidence, RecoveryIssue, RecoveryReport};
 use axum::{
     Extension, Json,
     extract::State,
@@ -164,7 +164,10 @@ pub(crate) async fn get_summary(
             return Ok(None);
         };
         if let Some(fault) = store.runtime_fault() {
-            return Err(RecoveryError::Storage(StorageError::RuntimeFault(fault)).into());
+            return Err(RecoveryError::Storage(
+                agent_contracts::recovery::RecoveryStoreError::RuntimeFault(fault),
+            )
+            .into());
         }
         Ok(Some(
             store
@@ -269,7 +272,9 @@ fn summary(report: &RecoveryReport, startup_maintenance: bool) -> RecoveryRespon
 fn scan_problem(error: RecoveryServiceError) -> Response {
     let maintenance = matches!(
         error,
-        RecoveryServiceError::Recovery(RecoveryError::Storage(StorageError::RuntimeFault(_)))
+        RecoveryServiceError::Recovery(RecoveryError::Storage(
+            agent_contracts::recovery::RecoveryStoreError::RuntimeFault(_)
+        ))
     );
     // 普通摘要和启动器证据都只暴露稳定错误，避免把数据库路径带入响应。
     let detail = if maintenance {

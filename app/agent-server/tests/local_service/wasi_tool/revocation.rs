@@ -2,7 +2,7 @@
 
 use super::*;
 use agent_contracts::{CallContext, ErrorCategory};
-use agent_kernel::{KernelTextGateway, TextToolCall, TextToolOutcome};
+use agent_loop::{KernelTextGateway, TextToolCall, TextToolOutcome};
 use agent_plugin_manager::{HostCompatibility, PluginInstallationStore, PluginPackagePin};
 use agent_server::revoke_local_plugin;
 use rusqlite::Connection;

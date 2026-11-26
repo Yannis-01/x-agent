@@ -32,7 +32,7 @@ async fn expired_approval_renewal_durably_replaces_one_checkpoint_without_replay
     let mut state = setup_in_store(SqliteStore::open(&path).unwrap(), &["count"], None).await;
     state.auth_token = Some("trusted-approval".into());
     let credentials =
-        crate::device_credentials::DeviceCredentials::new(state.storage.clone().unwrap()).unwrap();
+        crate::device_credentials::create_credentials(state.storage.clone().unwrap()).unwrap();
     credentials
         .register_device("reviewer", "local-user", "fixture-review")
         .unwrap();
@@ -55,7 +55,7 @@ async fn expired_approval_renewal_durably_replaces_one_checkpoint_without_replay
         .unwrap()
         .unwrap();
     let key = CheckpointSealKey::new([0x81; 32]);
-    let original = agent_kernel::TurnCheckpoint::decode(&key, &original.sealed_json).unwrap();
+    let original = agent_loop::TurnCheckpoint::decode(&key, &original.sealed_json).unwrap();
     let original_deadline = original.approval_expiry_limit();
     let connection = rusqlite::Connection::open(&path).unwrap();
     connection
@@ -201,7 +201,7 @@ async fn expired_approval_renewal_durably_replaces_one_checkpoint_without_replay
         .load_approval_checkpoint(FIRST, new_version)
         .unwrap()
         .unwrap();
-    let renewed = agent_kernel::TurnCheckpoint::decode(&key, &renewed.sealed_json).unwrap();
+    let renewed = agent_loop::TurnCheckpoint::decode(&key, &renewed.sealed_json).unwrap();
     assert_eq!(renewed.approval_expiry_limit(), original_deadline);
     assert_eq!(
         respond(&state, waiting_version, "trusted-approval", "approved").await,

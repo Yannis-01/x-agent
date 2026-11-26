@@ -1,7 +1,7 @@
 //! 验证重启后显式重试保留已提交的模型预算。
 
 use super::*;
-use agent_kernel::{Budget, ModelFailure, TextProviderIdentity};
+use agent_loop::{Budget, ModelFailure, TextProviderIdentity};
 use agent_storage_sqlite::ProviderCallStart;
 
 const IDENTITY: TextProviderIdentity = TextProviderIdentity {
@@ -267,7 +267,7 @@ async fn restarted_text_retry_uses_remaining_steps_and_cannot_dispatch_tools() {
             .unwrap();
         if let Some(max_steps) = max_steps {
             let budget: Budget = serde_json::from_str(&snapshot).unwrap_or_else(|_| {
-                serde_json::from_str::<agent_kernel::TextBudgetSnapshot>(&snapshot)
+                serde_json::from_str::<agent_loop::TextBudgetSnapshot>(&snapshot)
                     .unwrap()
                     .budget
             });

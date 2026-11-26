@@ -173,7 +173,7 @@ async fn dropping_runtime_joins_scheduler_before_stopping_worker() {
     let (release, drained) = oneshot::channel();
     let scheduler = runtime
         .mount_service::<_, SchedulerService>(
-            SchedulerPlugin,
+            SchedulerPlugin::new(),
             (
                 Box::new(move |_, mut stop| {
                     async move {

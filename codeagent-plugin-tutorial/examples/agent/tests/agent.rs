@@ -59,7 +59,7 @@ async fn mock_turn_loads_skill_edits_and_verifies_with_paired_results() {
         }
     ));
     assert!(matches!(result.messages[2], Message::User(_)));
-    for (i, pair) in result.messages[3..11].chunks_exact(2).enumerate() {
+    for (i, pair) in result.messages[3..11].as_chunks::<2>().0.iter().enumerate() {
         assert!(matches!(&pair[0], Message::Call { id, .. } if id == &format!("call-{}", i + 1)));
         assert!(
             matches!(&pair[1], Message::Result { id, outcome: Ok(_) } if id == &format!("call-{}", i + 1))

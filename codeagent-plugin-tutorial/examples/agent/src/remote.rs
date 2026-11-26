@@ -113,10 +113,10 @@ impl RemoteModel {
                             decoder.received
                         ))
                     })?;
-                    if let Ok(bytes) = frame.into_data() {
-                        if let Some(action) = decoder.push(&bytes, can_edit)? {
-                            return Ok(action);
-                        }
+                    if let Ok(bytes) = frame.into_data()
+                        && let Some(action) = decoder.push(&bytes, can_edit)?
+                    {
+                        return Ok(action);
                     }
                 }
                 Err(decoder.unfinished())

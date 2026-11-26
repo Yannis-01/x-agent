@@ -6,7 +6,7 @@ use agent_plugin_manager::{PluginPackagePin, VerifiedStateSchema};
 use agent_storage_sqlite::{
     PluginStateCall, PluginStateCallPlan, PluginStatePin, SqliteStore, StorageError,
 };
-use agent_worker_host::remote::StatefulTextSnapshot;
+use agent_worker_host_contracts::remote::StatefulTextSnapshot;
 use agent_worker_protocol::worker::InvokeRequest;
 use sha2::{Digest, Sha256};
 use std::sync::Arc;

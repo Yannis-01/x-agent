@@ -20,7 +20,7 @@ use agent_executor::{
     ExecutorService, RunningWorker, WorkerInvocationMode, WorkerProcessError, WorkerStateSnapshot,
     WorkerStateStartup,
 };
-use agent_kernel::{TextOperation, TextProviderIdentity};
+use agent_loop::{TextOperation, TextProviderIdentity};
 use agent_plugin_manager::{
     ActivationError, CapabilityDecl, InstallationError, PermissionSet, PluginManagerService,
     PluginManifest, PluginPackagePin, PluginRouter, ReplacePolicy, RuntimeKind, StateMigration,
@@ -978,7 +978,7 @@ impl InstalledWorkerRuntime {
             () = async { let _ = shutdown.wait_for(|stopping| *stopping).await; } => worker.stop().await,
             _ = worker.candidate().wait_for_disconnect() => {
                 let withdrew = router.lock().ok().is_some_and(|mut router|
-                    worker.candidate().recover_disconnected(&mut router, None).is_ok());
+                    worker.candidate().recover_disconnected(&mut *router, None).is_ok());
                 if !withdrew {
                     eprintln!("CodeAgent isolated Worker route was closed");
                 }

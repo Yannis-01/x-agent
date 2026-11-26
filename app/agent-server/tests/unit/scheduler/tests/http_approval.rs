@@ -1,7 +1,7 @@
 //! 通过生产 HTTP 路由验证持久审批的调度行为。
 
 use super::*;
-use agent_kernel::{ApprovalCapability, ApprovalRisk, TextProviderIdentity};
+use agent_loop::{ApprovalCapability, ApprovalRisk, TextProviderIdentity};
 use serde_json::json;
 
 #[path = "http_approval/checkpoint_generation.rs"]

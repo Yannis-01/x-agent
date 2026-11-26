@@ -200,7 +200,12 @@ fn fixture(
     let digest = format!("{:x}", Sha256::digest(contents));
     let reference = format!("attachments/{digest}");
     let target = data.join(&reference);
-    fs::write(&target, contents).unwrap();
+    write_fixture_attachment(&target, contents);
+    #[cfg(windows)]
+    agent_storage_sqlite::WindowsAttachmentFiles::open(&data)
+        .unwrap()
+        .read_verified(&digest, contents.len())
+        .expect("测试附件从创建起就必须具有当前用户所有权和私有 ACL");
     {
         let store = SqliteStore::open(&database).unwrap();
         store
@@ -260,8 +265,23 @@ fn private_directory(path: &Path) {
 
 #[cfg(windows)]
 fn private_directory(path: &Path) {
+    private_entry(path, None);
+}
+
+#[cfg(unix)]
+fn write_fixture_attachment(path: &Path, contents: &[u8]) {
+    fs::write(path, contents).unwrap();
+}
+
+#[cfg(windows)]
+fn write_fixture_attachment(path: &Path, contents: &[u8]) {
+    private_entry(path, Some(contents));
+}
+
+#[cfg(windows)]
+fn private_entry(path: &Path, contents: Option<&[u8]>) {
     use std::{
-        io,
+        io::{self, Write},
         os::windows::{
             ffi::OsStrExt,
             io::{AsRawHandle, FromRawHandle, OwnedHandle},
@@ -269,7 +289,7 @@ fn private_directory(path: &Path) {
         ptr,
     };
     use windows_sys::Win32::{
-        Foundation::LocalFree,
+        Foundation::{GENERIC_WRITE, INVALID_HANDLE_VALUE, LocalFree},
         Security::{
             Authorization::{
                 ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
@@ -277,7 +297,9 @@ fn private_directory(path: &Path) {
             },
             GetTokenInformation, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER, TokenUser,
         },
-        Storage::FileSystem::CreateDirectoryW,
+        Storage::FileSystem::{
+            CREATE_NEW, CreateDirectoryW, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ,
+        },
         System::Threading::{GetCurrentProcess, OpenProcessToken},
     };
     // 同一进程令牌的 User SID 同时用于所有者和私有 ACL。
@@ -321,12 +343,13 @@ fn private_directory(path: &Path) {
         String::from_utf16_lossy(std::slice::from_raw_parts(sid, length))
     };
     unsafe { LocalFree(sid.cast()) };
-    let sddl: Vec<u16> = format!("O:{sid_text}D:P(A;OICI;FA;;;{sid_text})")
+    let inheritance = if contents.is_none() { "OICI" } else { "" };
+    let sddl: Vec<u16> = format!("O:{sid_text}D:P(A;{inheritance};FA;;;{sid_text})")
         .encode_utf16()
         .chain(Some(0))
         .collect();
     let mut descriptor = ptr::null_mut();
-    // 创建时同时写入所有者和私有 ACL，目录从创建起就受保护。
+    // 提权令牌的默认文件所有者可能是 Administrators，创建时显式绑定当前用户。
     assert_ne!(
         unsafe {
             ConvertStringSecurityDescriptorToSecurityDescriptorW(
@@ -344,8 +367,27 @@ fn private_directory(path: &Path) {
         bInheritHandle: 0,
     };
     let path: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-    let result = unsafe { CreateDirectoryW(path.as_ptr(), &attributes) };
-    let error = io::Error::last_os_error();
-    unsafe { LocalFree(descriptor) };
-    assert_ne!(result, 0, "{error}");
+    if let Some(contents) = contents {
+        let handle = unsafe {
+            CreateFileW(
+                path.as_ptr(),
+                GENERIC_WRITE,
+                FILE_SHARE_READ,
+                &attributes,
+                CREATE_NEW,
+                FILE_ATTRIBUTE_NORMAL,
+                ptr::null_mut(),
+            )
+        };
+        let error = io::Error::last_os_error();
+        unsafe { LocalFree(descriptor) };
+        assert_ne!(handle, INVALID_HANDLE_VALUE, "{error}");
+        let mut file = unsafe { fs::File::from_raw_handle(handle) };
+        file.write_all(contents).unwrap();
+    } else {
+        let result = unsafe { CreateDirectoryW(path.as_ptr(), &attributes) };
+        let error = io::Error::last_os_error();
+        unsafe { LocalFree(descriptor) };
+        assert_ne!(result, 0, "{error}");
+    }
 }

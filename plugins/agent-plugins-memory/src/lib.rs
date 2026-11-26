@@ -1,7 +1,7 @@
 //! CodeAgent Memory/Retrieval 插件和上下文候选接口。
 
 mod plugin;
-pub use plugin::{MemoryPluginError, MemoryService, SqliteMemoryPlugin};
+pub use plugin::{MemoryPluginError, MemoryService, SqliteMemoryPlugin, publish_memory};
 
 mod retrieval;
 pub use retrieval::MemoryRetrieval;

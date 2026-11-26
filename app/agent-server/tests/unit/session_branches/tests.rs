@@ -1,9 +1,7 @@
 //! 分支 API 的选定后端、参数校验与退役边界。
 
 use super::*;
-use crate::{
-    device_credentials::DeviceCredentials, router, service::builtin_runtime::BuiltinRuntime,
-};
+use crate::{router, service::builtin_runtime::BuiltinRuntime};
 use agent_contracts::{BranchCreateError, SessionBranchCommand, SessionBranchWriter};
 use axum::{body::Body, http::Request};
 use cordis_kernel::Service;
@@ -33,7 +31,7 @@ impl SessionBranchWriter for Writer {
 #[tokio::test]
 async fn branch_dispatch_uses_selected_command_backend_and_fails_closed_after_retirement() {
     let storage = agent_storage_sqlite::SqliteStore::open_in_memory().unwrap();
-    let devices = DeviceCredentials::new(storage.clone()).unwrap();
+    let devices = agent_identity::create_credentials(storage.clone()).unwrap();
     devices
         .register_device("test", "local-user", "keychain:test")
         .unwrap();

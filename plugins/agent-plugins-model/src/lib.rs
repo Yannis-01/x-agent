@@ -6,18 +6,16 @@ pub use plugin::{
     ModelProviderService,
 };
 
-use agent_contracts::{CallContext, ErrorCategory, TurnId};
-use agent_kernel::{
+use agent_contracts::{CallContext, ErrorCategory};
+use agent_contracts::{
     KernelMessage, KernelModelProvider, KernelModelRequest, ModelFailure, ModelReply,
     TextOperation, TextProviderIdentity,
 };
-use agent_plugins_tool::TextToolCatalog;
+use agent_service_contracts::TextToolCatalog;
 use http::HeaderValue;
 use sha2::{Digest, Sha256};
 use std::{
-    future::Future,
     net::SocketAddr,
-    pin::Pin,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -50,13 +48,7 @@ pub struct LoopbackModelProvider {
     streaming: bool,
 }
 
-pub type ModelBearerLookup<'a> =
-    Pin<Box<dyn Future<Output = Result<Option<HeaderValue>, ErrorCategory>> + Send + 'a>>;
-
-/// 服务端按 Turn 的持久选版解析短期调用使用的实际凭据。
-pub trait ModelCredentialResolver: Send + Sync {
-    fn bearer(&self, turn: TurnId) -> ModelBearerLookup<'_>;
-}
+pub use agent_contracts::{ModelBearerLookup, ModelCredentialResolver};
 
 impl LoopbackModelProvider {
     pub fn new(
@@ -282,7 +274,16 @@ impl KernelModelProvider for LoopbackModelProvider {
             let live;
             let bearer = if let Some(resolver) = &self.credentials {
                 let turn = context.turn_id.clone().ok_or(ErrorCategory::Conflict)?;
-                live = resolver.bearer(turn).await?;
+                live = resolver
+                    .bearer(turn)
+                    .await?
+                    .map(|value| {
+                        let mut header =
+                            HeaderValue::from_str(&value).map_err(|_| ErrorCategory::Validation)?;
+                        header.set_sensitive(true);
+                        Ok::<_, ErrorCategory>(header)
+                    })
+                    .transpose()?;
                 live.as_ref()
             } else {
                 self.bearer.as_ref()

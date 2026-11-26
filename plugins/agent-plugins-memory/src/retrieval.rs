@@ -4,15 +4,7 @@ use crate::{MemoryCandidate, MemoryError, MemorySearchLimits, SqliteMemory};
 use agent_contracts::CallContext;
 use std::time::Instant;
 
-/// 可信内建检索实现。结果须按主体、工作区及当前会话过滤，并遵守候选数量与摘要字节限制。
-pub trait MemoryRetrieval: Send + Sync + 'static {
-    fn search(
-        &self,
-        context: &CallContext,
-        query: &str,
-        limits: MemorySearchLimits,
-    ) -> Result<Vec<MemoryCandidate>, MemoryError>;
-}
+pub use agent_contracts::memory::MemoryRetrieval;
 
 impl MemoryRetrieval for SqliteMemory {
     fn search(

@@ -2,7 +2,7 @@
 
 use super::{Usage, finalize, tools::WireCall};
 use agent_contracts::{CallContext, ErrorCategory};
-use agent_kernel::{ModelFailure, ModelReply, TextOperation};
+use agent_contracts::{ModelFailure, ModelReply, TextOperation};
 use http_body_util::{BodyExt, Limited};
 use hyper::body::Incoming;
 use serde::{Deserialize, de::IgnoredAny};

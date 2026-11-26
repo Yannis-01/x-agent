@@ -5,10 +5,8 @@ use agent_executor::{RunningWorker, WorkerProcessObservation};
 use agent_plugin_manager::{
     PluginLoad, PluginPackagePin, RuntimeBreakerState, RuntimeHealthReport, RuntimeHealthState,
 };
-use agent_worker_host::{
-    WorkerFault,
-    remote::ReadOnlyRemote,
-    rpc::{WorkerHostObservation, WorkerReadiness},
+use agent_worker_host_contracts::{
+    ReadOnlyRemote, WorkerFault, WorkerHostObservation, WorkerReadiness,
 };
 use serde::Serialize;
 use std::time::Duration;

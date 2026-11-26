@@ -10,7 +10,7 @@ use std::{
     time::Duration,
 };
 
-mod write_telemetry;
+pub(crate) mod write_telemetry;
 pub(crate) use write_telemetry::{
     StorageTelemetryPlugin, StorageTelemetryService, WriteTelemetrySink,
 };

@@ -5,7 +5,7 @@ use crate::{
     ServerState, TurnPersistenceError, turn_runner::TurnRunnerError, write_json::WriteJson,
 };
 use agent_contracts::{ApprovalRenewalCommand, ApprovalRenewalReceipt};
-use agent_kernel::CheckpointSealKey;
+use agent_loop::CheckpointSealKey;
 use axum::{
     Json,
     extract::{Path, State},

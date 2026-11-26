@@ -1,4 +1,5 @@
-//! 持有实例锁时准备启动资源，并在提交后对账。
+use crate::side_effects::artifact::ArtifactGatewayExt;
+// 持有实例锁时准备启动资源，并在提交后对账。
 
 use super::{LocalService, ReasonCode, recover_attachment_gc, report_status};
 use crate::{

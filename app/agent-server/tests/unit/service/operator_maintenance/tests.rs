@@ -24,6 +24,7 @@ async fn fixture() -> Fixture {
     let store = service.state.storage.clone().unwrap();
     let business = DetachedWrites::default();
     let config = ControlConfig {
+        store: store.clone(),
         business: business.clone(),
         background: DetachedWrites::default(),
         dispatch: None,
@@ -34,7 +35,7 @@ async fn fixture() -> Fixture {
     };
     let control = service
         .runtime
-        .mount_service::<_, Control>(ControlPlugin, config)
+        .mount_service::<_, Control>(ControlPlugin, config.into())
         .await
         .unwrap();
     Fixture {
@@ -65,7 +66,7 @@ async fn retirement_waits_for_an_accepted_transition_and_rejects_new_operations(
         control,
     } = fixture().await;
     let write = business.admit().unwrap();
-    let (unused, _) = control
+    let (_unused, _) = control
         .preview(Action::Enter, command("unused"))
         .await
         .unwrap();
@@ -94,7 +95,7 @@ async fn retirement_waits_for_an_accepted_transition_and_rejects_new_operations(
     tokio::pin!(retirement);
     tokio::select! {
         result = &mut retirement => panic!("draining operation finished early: {result:?}"),
-        () = control.generation.cancelled() => {}
+        () = async { while control.is_active() { tokio::task::yield_now().await; } } => {}
     }
     assert!(matches!(control.status().await, Err(Failure::Unavailable)));
     assert!(matches!(
@@ -114,12 +115,8 @@ async fn retirement_waits_for_an_accepted_transition_and_rejects_new_operations(
     );
     assert!(retirement.await.unwrap());
     assert!(matches!(
-        control.confirmations.verify(
-            Action::Enter,
-            &command("unused"),
-            &hex::encode(Sha256::digest(unused))
-        ),
-        Err(Failure::Conflict)
+        control.preview(Action::Enter, command("unused")).await,
+        Err(Failure::Unavailable)
     ));
     assert_eq!(store.operator_maintenance_state().unwrap().revision, 1);
 }
@@ -152,7 +149,7 @@ async fn retirement_waits_for_an_external_maintenance_write_permit() {
     tokio::pin!(retirement);
     tokio::select! {
         result = &mut retirement => panic!("privileged write was not held: {result:?}"),
-        () = control.generation.cancelled() => {}
+        () = async { while control.is_active() { tokio::task::yield_now().await; } } => {}
     }
     drop(permit);
     assert!(retirement.await.unwrap());

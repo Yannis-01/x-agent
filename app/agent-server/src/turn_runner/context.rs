@@ -5,7 +5,7 @@ use crate::{
     memory_ranker::{MemoryRanker, blocking_within},
 };
 use agent_contracts::{CallContext, CancellationToken};
-use agent_kernel::KernelMessage;
+use agent_loop::KernelMessage;
 use agent_plugins_memory::{MemoryError, MemoryRetrieval, MemorySearchLimits, SqliteMemory};
 use agent_storage_sqlite::SqliteStore;
 use serde::Serialize;

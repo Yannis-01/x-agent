@@ -9,8 +9,8 @@ path = "src/main.rs"
 
 [dependencies]
 agent-client-sdk = { path = "../agent-client-sdk" }
-agent-contracts = { path = "../../kernel/agent-contracts" }
-agent-local-credentials = { path = "../agent-local-credentials" }
+agent-contracts = { path = "../../commons/contracts/domain" }
+agent-local-credentials = { path = "../../commons/agent-local-credentials" }
 getrandom = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

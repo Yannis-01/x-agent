@@ -1,7 +1,7 @@
 //! 对照 SQLite 持久状态验证 Session 的两个公开查询入口。
 
 use super::*;
-use crate::device_credentials::{DeviceCredentials, TokenScope};
+use crate::device_credentials::TokenScope;
 use crate::session_projection::{SessionProjectionPlugin, SessionProjectionService};
 use agent_contracts::{
     SessionBranchCatalog, SessionBranchEntry, SessionProjection, SessionProjectionError,
@@ -91,7 +91,7 @@ impl SessionProjectionReader for SelectedProjection {
 async fn native_projection_enforces_identity_and_does_not_fall_back_after_disposal() {
     let store = SqliteStore::open_in_memory().unwrap();
     persist_session(&store, "s").unwrap();
-    let devices = DeviceCredentials::new(store.clone()).unwrap();
+    let devices = agent_identity::create_credentials(store.clone()).unwrap();
     devices
         .register_device("reader", "local-user", "keychain://reader")
         .unwrap();
@@ -213,7 +213,7 @@ async fn embedded_session_reads_hide_another_owners_session() {
     store
         .create_session("s", "private", "default", timestamp, timestamp)
         .unwrap();
-    let devices = DeviceCredentials::new(store.clone()).unwrap();
+    let devices = agent_identity::create_credentials(store.clone()).unwrap();
     devices
         .register_device("reader", "local-user", "keychain://reader")
         .unwrap();

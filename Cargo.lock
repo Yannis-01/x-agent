@@ -22,16 +22,40 @@ name = "agent-app"
 version = "0.1.0"
 dependencies = [
  "agent-contracts",
- "agent-kernel",
+ "agent-service-contracts",
  "cordis-kernel",
  "tokio",
+]
+
+[[package]]
+name = "agent-approval"
+version = "0.1.0"
+dependencies = [
+ "agent-contracts",
+ "agent-service-contracts",
+ "cordis-kernel",
+]
+
+[[package]]
+name = "agent-background"
+version = "0.1.0"
+dependencies = [
+ "agent-service-contracts",
+ "cordis-kernel",
+ "futures-util",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
 name = "agent-capability-gateway"
 version = "0.1.0"
 dependencies = [
+ "agent-contracts",
+ "agent-service-contracts",
+ "cordis-kernel",
  "thiserror",
+ "tokio",
 ]
 
 [[package]]
@@ -87,6 +111,8 @@ dependencies = [
 name = "agent-config"
 version = "0.1.0"
 dependencies = [
+ "agent-contracts",
+ "agent-service-contracts",
  "cordis-kernel",
  "serde",
  "serde_json",
@@ -101,7 +127,64 @@ dependencies = [
 name = "agent-contracts"
 version = "0.1.0"
 dependencies = [
+ "hex",
+ "semver",
  "serde",
+ "serde_json",
+ "serde_path_to_error",
+ "serde_yaml",
+ "sha2",
+ "thiserror",
+ "zeroize",
+]
+
+[[package]]
+name = "agent-edge"
+version = "0.1.0"
+dependencies = [
+ "agent-edge-contracts",
+ "axum",
+ "cordis-kernel",
+ "futures-util",
+ "tokio",
+]
+
+[[package]]
+name = "agent-edge-contracts"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "cordis-kernel",
+ "futures-util",
+ "tokio",
+]
+
+[[package]]
+name = "agent-effects"
+version = "0.1.0"
+dependencies = [
+ "agent-capability-gateway",
+ "agent-contracts",
+ "agent-service-contracts",
+ "agent-storage-sqlite",
+ "cordis-kernel",
+ "futures-util",
+ "getrandom 0.4.3",
+ "hex",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
+name = "agent-events"
+version = "0.1.0"
+dependencies = [
+ "agent-contracts",
+ "agent-service-contracts",
+ "cordis-kernel",
+ "tokio",
 ]
 
 [[package]]
@@ -109,8 +192,11 @@ name = "agent-executor"
 version = "0.1.0"
 dependencies = [
  "agent-config",
+ "agent-contracts",
  "agent-plugin-manager",
+ "agent-service-contracts",
  "agent-worker-host",
+ "agent-worker-host-contracts",
  "agent-worker-protocol",
  "cordis-kernel",
  "ed25519-dalek",
@@ -129,17 +215,23 @@ dependencies = [
 ]
 
 [[package]]
-name = "agent-kernel"
+name = "agent-identity"
 version = "0.1.0"
 dependencies = [
  "agent-contracts",
+ "agent-service-contracts",
+ "agent-storage-sqlite",
  "cordis-kernel",
- "ed25519-dalek",
+ "getrandom 0.4.3",
  "hex",
  "serde",
  "serde_json",
+ "sha2",
+ "subtle",
+ "tempfile",
  "thiserror",
  "tokio",
+ "zeroize",
 ]
 
 [[package]]
@@ -153,9 +245,61 @@ dependencies = [
 ]
 
 [[package]]
+name = "agent-loop"
+version = "0.1.0"
+dependencies = [
+ "agent-contracts",
+ "agent-service-contracts",
+ "cordis-kernel",
+ "ed25519-dalek",
+ "hex",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "agent-maintenance"
+version = "0.1.0"
+dependencies = [
+ "agent-contracts",
+ "agent-runtime-activity",
+ "agent-service-contracts",
+ "cordis-kernel",
+ "futures-util",
+ "getrandom 0.4.3",
+ "hex",
+ "sha2",
+ "subtle",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "agent-notifications"
+version = "0.1.0"
+dependencies = [
+ "agent-contracts",
+ "agent-service-contracts",
+ "cordis-kernel",
+]
+
+[[package]]
+name = "agent-observability"
+version = "0.1.0"
+dependencies = [
+ "agent-contracts",
+ "agent-service-contracts",
+ "cordis-kernel",
+]
+
+[[package]]
 name = "agent-plugin-manager"
 version = "0.1.0"
 dependencies = [
+ "agent-contracts",
+ "agent-runtime-health",
  "cordis-kernel",
  "ed25519-dalek",
  "hex",
@@ -177,6 +321,7 @@ name = "agent-plugins-memory"
 version = "0.1.0"
 dependencies = [
  "agent-contracts",
+ "agent-service-contracts",
  "agent-storage-sqlite",
  "cordis-kernel",
  "tempfile",
@@ -189,8 +334,8 @@ name = "agent-plugins-model"
 version = "0.1.0"
 dependencies = [
  "agent-contracts",
- "agent-kernel",
  "agent-plugins-tool",
+ "agent-service-contracts",
  "axum",
  "bytes",
  "cordis-kernel",
@@ -209,6 +354,8 @@ dependencies = [
 name = "agent-plugins-policy"
 version = "0.1.0"
 dependencies = [
+ "agent-contracts",
+ "agent-service-contracts",
  "cordis-kernel",
  "thiserror",
  "tokio",
@@ -219,7 +366,7 @@ name = "agent-plugins-tool"
 version = "0.1.0"
 dependencies = [
  "agent-contracts",
- "agent-kernel",
+ "agent-service-contracts",
  "cordis-kernel",
  "serde_json",
  "thiserror",
@@ -232,6 +379,7 @@ version = "0.1.0"
 dependencies = [
  "agent-app",
  "agent-contracts",
+ "agent-service-contracts",
  "agent-storage-sqlite",
  "cordis-kernel",
  "rusqlite",
@@ -241,25 +389,67 @@ dependencies = [
 ]
 
 [[package]]
+name = "agent-runtime-activity"
+version = "0.1.0"
+dependencies = [
+ "futures-util",
+ "tokio",
+]
+
+[[package]]
+name = "agent-runtime-health"
+version = "0.1.0"
+dependencies = [
+ "agent-contracts",
+]
+
+[[package]]
+name = "agent-scheduler"
+version = "0.1.0"
+dependencies = [
+ "agent-service-contracts",
+ "cordis-kernel",
+ "futures-util",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "agent-server"
 version = "0.1.0"
 dependencies = [
  "agent-app",
+ "agent-approval",
+ "agent-background",
  "agent-capability-gateway",
  "agent-config",
  "agent-contracts",
+ "agent-edge",
+ "agent-edge-contracts",
+ "agent-effects",
+ "agent-events",
  "agent-executor",
- "agent-kernel",
+ "agent-identity",
  "agent-local-credentials",
+ "agent-loop",
+ "agent-maintenance",
+ "agent-notifications",
+ "agent-observability",
  "agent-plugin-manager",
  "agent-plugins-memory",
  "agent-plugins-model",
  "agent-plugins-policy",
  "agent-plugins-tool",
  "agent-recovery",
+ "agent-runtime-activity",
+ "agent-scheduler",
+ "agent-service-contracts",
+ "agent-sessions",
  "agent-storage-sqlite",
+ "agent-turn-storage",
  "agent-wasm-host",
  "agent-worker-host",
+ "agent-worker-host-contracts",
  "agent-worker-protocol",
  "async-trait",
  "axum",
@@ -300,11 +490,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "agent-service-contracts"
+version = "0.1.0"
+dependencies = [
+ "agent-contracts",
+ "agent-runtime-activity",
+ "cordis-kernel",
+ "futures-util",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "agent-sessions"
+version = "0.1.0"
+dependencies = [
+ "agent-contracts",
+ "agent-service-contracts",
+ "cordis-kernel",
+]
+
+[[package]]
 name = "agent-storage-sqlite"
 version = "0.1.0"
 dependencies = [
  "agent-config",
  "agent-contracts",
+ "agent-service-contracts",
  "cordis-kernel",
  "futures-core",
  "futures-executor",
@@ -323,11 +537,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "agent-turn-storage"
+version = "0.1.0"
+dependencies = [
+ "agent-contracts",
+ "agent-service-contracts",
+ "cordis-kernel",
+]
+
+[[package]]
 name = "agent-wasm-host"
 version = "0.1.0"
 dependencies = [
  "agent-contracts",
  "agent-plugin-manager",
+ "agent-runtime-health",
  "cordis-kernel",
  "ed25519-dalek",
  "hex",
@@ -345,7 +569,11 @@ name = "agent-worker-host"
 version = "0.1.0"
 dependencies = [
  "agent-config",
+ "agent-contracts",
  "agent-plugin-manager",
+ "agent-runtime-health",
+ "agent-service-contracts",
+ "agent-worker-host-contracts",
  "agent-worker-protocol",
  "cordis-kernel",
  "futures-util",
@@ -359,6 +587,21 @@ dependencies = [
  "tokio-stream",
  "tonic",
  "tower",
+]
+
+[[package]]
+name = "agent-worker-host-contracts"
+version = "0.1.0"
+dependencies = [
+ "agent-contracts",
+ "agent-service-contracts",
+ "agent-worker-protocol",
+ "cordis-kernel",
+ "futures-util",
+ "serde",
+ "thiserror",
+ "tokio",
+ "tonic",
 ]
 
 [[package]]

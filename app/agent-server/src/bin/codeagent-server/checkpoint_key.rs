@@ -1,6 +1,6 @@
 //! 受信任启动器从系统凭据库读取持久密钥后注入服务进程。
 
-use agent_kernel::CheckpointSealKey;
+use agent_loop::CheckpointSealKey;
 use std::{env, io};
 
 const VARIABLE: &str = "CODEAGENT_CHECKPOINT_SEAL_KEY";

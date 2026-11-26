@@ -13,13 +13,13 @@ use agent_capability_gateway::CapabilityGateway;
 use agent_contracts::{
     EffectLedger, RuntimeApprovalStore, TurnContextStore, TurnLifecycleStore, VerifiedEventReader,
 };
-use agent_kernel::{KernelModelProvider, KernelTextGateway};
+use agent_loop::{KernelModelProvider, KernelTextGateway};
 use agent_storage_sqlite::{SqliteStore, StorageError};
 use axum::http::HeaderMap;
 use sha2::{Digest, Sha256};
 use std::{
     io,
-    sync::{Arc, Mutex, MutexGuard, TryLockError},
+    sync::{Arc, Mutex, TryLockError},
 };
 use subtle::ConstantTimeEq;
 
@@ -32,7 +32,7 @@ pub use http::*;
 #[path = "../tests/unit/models/tests.rs"]
 mod tests;
 pub type SharedState = Arc<Mutex<AppState>>;
-type AdmissionProvider = dyn Fn() -> Option<agent_kernel::TextProviderIdentity> + Send + Sync;
+type AdmissionProvider = dyn Fn() -> Option<agent_loop::TextProviderIdentity> + Send + Sync;
 
 /// 已校验的请求身份。启动器使用进程级授权，设备请求仍按数据所有者限制访问。
 pub(crate) enum RequestIdentity {
@@ -340,12 +340,6 @@ impl ServerState {
         self.tool_telemetry = Some(service);
     }
 
-    pub(crate) fn tool_telemetry(
-        &self,
-    ) -> Option<&crate::observability::tool_metrics::ToolTelemetryService> {
-        self.tool_telemetry.as_deref()
-    }
-
     pub(crate) fn verified_event_reader(
         &self,
         standalone: &SqliteStore,
@@ -356,20 +350,30 @@ impl ServerState {
         }
     }
 
-    pub(crate) fn lock_app(&self) -> Result<MutexGuard<'_, AppState>, AppAccessError> {
+    pub(crate) fn lock_app(&self) -> Result<agent_service_contracts::AppGuard<'_>, AppAccessError> {
         match &self.managed_app {
             Some(service) => service.lock(),
-            None => self.app.lock().map_err(|_| AppAccessError::Poisoned),
+            None => self
+                .app
+                .lock()
+                .map(agent_app::guard_state)
+                .map_err(|_| AppAccessError::Poisoned),
         }
     }
 
-    pub(crate) fn try_lock_app(&self) -> Result<MutexGuard<'_, AppState>, AppAccessError> {
+    pub(crate) fn try_lock_app(
+        &self,
+    ) -> Result<agent_service_contracts::AppGuard<'_>, AppAccessError> {
         match &self.managed_app {
             Some(service) => service.try_lock(),
-            None => self.app.try_lock().map_err(|error| match error {
-                TryLockError::WouldBlock => AppAccessError::Busy,
-                TryLockError::Poisoned(_) => AppAccessError::Poisoned,
-            }),
+            None => self
+                .app
+                .try_lock()
+                .map(agent_app::guard_state)
+                .map_err(|error| match error {
+                    TryLockError::WouldBlock => AppAccessError::Busy,
+                    TryLockError::Poisoned(_) => AppAccessError::Poisoned,
+                }),
         }
     }
 
@@ -389,9 +393,13 @@ impl ServerState {
         Ok(())
     }
 
-    pub(crate) fn lock_policy(&self) -> Option<MutexGuard<'_, CapabilityGateway>> {
+    pub(crate) fn lock_policy(&self) -> Option<agent_service_contracts::GatewayGuard<'_>> {
         match &self.policy {
-            PolicyBinding::Standalone => self.capability_gateway.lock().ok(),
+            PolicyBinding::Standalone => self
+                .capability_gateway
+                .lock()
+                .ok()
+                .map(agent_capability_gateway::guard_gateway),
             PolicyBinding::Unavailable => None,
             PolicyBinding::Managed(service) => service.lock(),
         }
@@ -548,5 +556,15 @@ impl Default for ServerState {
             admission_provider: None,
             maintenance_dispatch: None,
         }
+    }
+}
+
+impl ServerState {
+    pub(crate) fn tool_telemetry_handle(
+        &self,
+    ) -> Option<Arc<agent_service_contracts::ToolTelemetryService>> {
+        self.tool_telemetry
+            .clone()
+            .or_else(crate::observability::tool_metrics::standalone_service)
     }
 }

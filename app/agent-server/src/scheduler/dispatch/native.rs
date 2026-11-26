@@ -15,7 +15,7 @@ use crate::{
 };
 use agent_app::TurnSnapshot;
 use agent_contracts::ErrorCategory;
-use agent_kernel::{
+use agent_loop::{
     CheckpointSealKey, KernelContext, KernelLimits, KernelModelProvider, KernelTextGateway,
     TextProviderIdentity,
 };

@@ -232,10 +232,10 @@ impl FileTools {
                         }
                     }
                 }
-                if let Some(status) = child.try_wait()? {
-                    if let Some(bytes) = output.take() {
-                        return Ok(format!("{status}\n{}", String::from_utf8_lossy(&bytes)));
-                    }
+                if let Some(status) = child.try_wait()?
+                    && let Some(bytes) = output.take()
+                {
+                    return Ok(format!("{status}\n{}", String::from_utf8_lossy(&bytes)));
                 }
                 if self.1.is_cancelled() {
                     return Err(io::Error::new(
@@ -470,7 +470,7 @@ fn redirected(metadata: &Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
-        return metadata.file_attributes() & 0x400 != 0; // Reparse point (including junctions).
+        metadata.file_attributes() & 0x400 != 0 // Reparse point (including junctions).
     }
     #[cfg(not(windows))]
     metadata.file_type().is_symlink()

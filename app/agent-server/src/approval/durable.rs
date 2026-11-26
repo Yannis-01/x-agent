@@ -1,7 +1,7 @@
 //! 受信任启动器的审批记录和持久幂等回执。
 
 use super::{ApprovalError, GatewayError, RuntimeDecision, current_unix_time};
-use agent_capability_gateway::{CapabilityGateway, CapabilityRequest, PolicyDecision, RiskLevel};
+use agent_capability_gateway::{CapabilityRequest, PolicyDecision, RiskLevel};
 use agent_contracts::{
     ApprovalBindingRecord, AutomaticPolicyDecision, NewApprovalRequest, PolicyEvaluationAudit,
     RuntimeApprovalActor, RuntimeApprovalBinding, RuntimeApprovalDecision,
@@ -11,7 +11,7 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 
 pub(super) fn evaluate(
-    gateway: &mut CapabilityGateway,
+    gateway: &mut impl agent_service_contracts::GatewayAccess,
     store: &dyn RuntimeApprovalStore,
     request: &CapabilityRequest,
     trace_id: &str,
@@ -90,7 +90,7 @@ pub(super) struct Command<'a> {
 }
 
 pub(super) fn respond(
-    gateway: &mut CapabilityGateway,
+    gateway: &mut impl agent_service_contracts::GatewayAccess,
     store: &dyn RuntimeApprovalStore,
     command: Command<'_>,
 ) -> Result<(), ApprovalError> {
@@ -220,21 +220,7 @@ pub(crate) fn binding<'a>(
     }
 }
 
-pub(crate) fn binding_digest(request: &CapabilityRequest) -> String {
-    hash(json!([
-        request.subject_id,
-        request.session_id,
-        request.turn_id,
-        request.plugin_id,
-        request.plugin_version,
-        request.capability,
-        request.action,
-        request.parameter_digest,
-        request.permissions,
-        risk(request.risk),
-        request.policy_version,
-    ]))
-}
+pub(crate) use agent_contracts::capability::binding_digest;
 
 fn hash(value: serde_json::Value) -> String {
     format!("{:x}", Sha256::digest(value.to_string().as_bytes()))

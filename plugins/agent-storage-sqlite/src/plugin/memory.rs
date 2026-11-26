@@ -1,0 +1,108 @@
+//! 将同一 SQLite 后端绑定到公共存储接口。
+use crate::SqliteStore;
+use agent_contracts::memory::*;
+use cordis_kernel::GenerationCancellation;
+
+impl MemoryStore for SqliteStore {
+    fn search_memory_in_scope(
+        &self,
+        scope: MemoryScope<'_>,
+        query: &str,
+        limit: i64,
+        snippet_byte_limit: i64,
+        interrupted: Box<dyn FnMut() -> bool + Send>,
+    ) -> Result<Vec<MemorySearchResult>, MemoryStoreError> {
+        SqliteStore::search_memory_in_scope(
+            self,
+            scope,
+            query,
+            limit,
+            snippet_byte_limit,
+            interrupted,
+        )
+        .map_err(|e| MemoryStoreError(Box::new(e)))
+    }
+    fn insert_memory_document(
+        &self,
+        scope: MemoryScope<'_>,
+        d: MemoryWrite<'_>,
+    ) -> Result<(), MemoryStoreError> {
+        SqliteStore::insert_memory_document(
+            self,
+            d.document_id,
+            scope.owner_id,
+            scope.workspace_id,
+            scope.session_id,
+            d.source_type,
+            d.content,
+            d.content_digest,
+            d.schema_version,
+            d.now,
+        )
+        .map_err(|e| MemoryStoreError(Box::new(e)))
+    }
+    fn delete_memory_document_in_scope(
+        &self,
+        scope: MemoryScope<'_>,
+        id: &str,
+        at: &str,
+    ) -> Result<(), MemoryStoreError> {
+        SqliteStore::delete_memory_document_in_scope(self, scope, id, at)
+            .map_err(|e| MemoryStoreError(Box::new(e)))
+    }
+}
+
+pub(super) struct ManagedMemoryStore {
+    pub store: SqliteStore,
+    pub generation: GenerationCancellation,
+}
+impl ManagedMemoryStore {
+    fn active(&self) -> Result<(), MemoryStoreError> {
+        if self.generation.is_cancelled() {
+            return Err(MemoryStoreError(Box::new(std::io::Error::other(
+                "memory store generation unavailable",
+            ))));
+        }
+        Ok(())
+    }
+}
+impl MemoryStore for ManagedMemoryStore {
+    fn search_memory_in_scope(
+        &self,
+        scope: MemoryScope<'_>,
+        query: &str,
+        limit: i64,
+        snippet_byte_limit: i64,
+        mut interrupted: Box<dyn FnMut() -> bool + Send>,
+    ) -> Result<Vec<MemorySearchResult>, MemoryStoreError> {
+        self.active()?;
+        let generation = self.generation.clone();
+        let result = MemoryStore::search_memory_in_scope(
+            &self.store,
+            scope,
+            query,
+            limit,
+            snippet_byte_limit,
+            Box::new(move || generation.is_cancelled() || interrupted()),
+        );
+        self.active()?;
+        result
+    }
+    fn insert_memory_document(
+        &self,
+        scope: MemoryScope<'_>,
+        d: MemoryWrite<'_>,
+    ) -> Result<(), MemoryStoreError> {
+        self.active()?;
+        MemoryStore::insert_memory_document(&self.store, scope, d)
+    }
+    fn delete_memory_document_in_scope(
+        &self,
+        scope: MemoryScope<'_>,
+        id: &str,
+        at: &str,
+    ) -> Result<(), MemoryStoreError> {
+        self.active()?;
+        MemoryStore::delete_memory_document_in_scope(&self.store, scope, id, at)
+    }
+}

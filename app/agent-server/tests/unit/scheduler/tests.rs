@@ -4,7 +4,7 @@ use super::*;
 use crate::{ServerState, router};
 use agent_config::Profile;
 use agent_contracts::{ApprovalId, CallContext, CancellationToken, ErrorCategory, TurnState};
-use agent_kernel::{
+use agent_loop::{
     KernelMessage, KernelModelProvider, KernelModelRequest, KernelTextGateway, ModelAction,
     ModelReply, ModelUsage, TextOperation, TextToolCall, TextToolOutcome,
 };

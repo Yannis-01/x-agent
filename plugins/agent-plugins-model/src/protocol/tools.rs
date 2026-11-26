@@ -1,8 +1,8 @@
 //! 将已配置的固定工具转换为 Chat Completions 工具声明和调用。
 
 use agent_contracts::ErrorCategory;
-use agent_kernel::{TextOperation, TextToolCall};
-use agent_plugins_tool::{TextToolCatalog, text_tool_name as tool_name};
+use agent_contracts::{TextOperation, TextToolCall};
+use agent_service_contracts::{TextToolCatalog, text_tool_name as tool_name};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 

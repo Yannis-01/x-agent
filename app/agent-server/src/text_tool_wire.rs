@@ -1,7 +1,7 @@
 //! 将已约束的只读文本调用转换成 Worker 逻辑协议。
 
 use agent_contracts::{CallContext, ErrorCategory};
-use agent_kernel::{TextToolCall, TextToolOutcome};
+use agent_loop::{TextToolCall, TextToolOutcome};
 use agent_worker_protocol::worker::{InvokeRequest, InvokeResponse};
 use prost::Message;
 use sha2::{Digest, Sha256};

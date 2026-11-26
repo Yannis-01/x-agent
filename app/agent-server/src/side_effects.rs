@@ -1,7 +1,6 @@
 //! 应用层负责先记账后派发，并保留未知副作用的执行槽。
 
-mod activity;
-mod artifact;
+pub(crate) mod artifact;
 mod effect;
 mod files;
 mod historical_worker;
@@ -17,7 +16,7 @@ pub(crate) use worker::WorkerArtifactDriver;
 
 use crate::{ServerState, turn_runner::TurnRunnerError};
 use agent_contracts::TurnState;
-use agent_kernel::TurnMachine;
+use agent_loop::TurnMachine;
 use std::{fs::File, io, path::Path, sync::Arc};
 
 /// 在恢复和凭据准备前拒绝被普通文件或链接占用的托管目录。

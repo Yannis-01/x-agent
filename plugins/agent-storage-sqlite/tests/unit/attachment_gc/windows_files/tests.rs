@@ -106,6 +106,31 @@ fn fixture() -> (tempfile::TempDir, PathBuf) {
     (dir, data)
 }
 
+fn write_private(path: &Path, bytes: &[u8]) {
+    use std::io::Write;
+    let mut file = acl::create_private_file(path, 0).unwrap();
+    file.write_all(bytes).unwrap();
+    file.sync_all().unwrap();
+    acl::require_private_owner(&file).unwrap();
+}
+
+#[test]
+fn a_new_private_file_has_an_explicit_user_owner_and_never_replaces_an_existing_file() {
+    use std::io::Write;
+    let (_temporary, data) = fixture();
+    let path = data.join("owned.txt");
+    let mut file = acl::create_private_file(&path, 0).unwrap();
+    acl::require_private_owner(&file).unwrap();
+    file.write_all(b"original").unwrap();
+    file.sync_all().unwrap();
+    assert_eq!(
+        acl::create_private_file(&path, 0).unwrap_err().kind(),
+        io::ErrorKind::AlreadyExists
+    );
+    assert_eq!(fs::read(&path).unwrap(), b"original");
+    acl::require_private_owner(&file).unwrap();
+}
+
 #[test]
 fn blocked_artifact_staging_cleanup_is_uncertain() {
     use std::os::windows::fs::OpenOptionsExt;
@@ -218,8 +243,8 @@ fn staged_file_is_recovered_and_a_conflicting_live_file_is_preserved() {
     let attachments = data.join("attachments");
     let live = attachments.join(&digest);
     let staged = attachments.join(format!(".gc-{digest}"));
-    fs::write(&staged, bytes).unwrap();
-    fs::write(&live, bytes).unwrap();
+    write_private(&staged, bytes);
+    write_private(&live, bytes);
     let files = WindowsAttachmentFiles::open(&data).unwrap();
     assert!(files.remove_verified(&digest).is_err());
     assert!(live.exists());
@@ -239,7 +264,7 @@ fn cancellation_after_staging_leaves_the_file_for_the_next_batch() {
     let attachments = data.join("attachments");
     let source = attachments.join(&digest);
     let staged = attachments.join(format!(".gc-{digest}"));
-    fs::write(&source, bytes).unwrap();
+    write_private(&source, bytes);
     let files = WindowsAttachmentFiles::open(&data).unwrap();
     let error = files
         .remove_verified_until(&digest, || staged.exists())
@@ -290,7 +315,7 @@ fn recovery_completes_the_database_job_when_the_file_was_already_removed() {
     let bytes = b"attachment fixture bytes";
     let digest = format!("{:x}", Sha256::digest(bytes));
     let target = data.join("attachments").join(&digest);
-    fs::write(&target, bytes).unwrap();
+    write_private(&target, bytes);
     let database = data.join("gc-test.sqlite");
     let store = crate::SqliteStore::open(&database).unwrap();
     store
@@ -350,7 +375,7 @@ fn a_pinned_directory_and_an_open_file_cannot_be_replaced_during_a_batch() {
     let digest = format!("{:x}", Sha256::digest(bytes));
     let attachments = data.join("attachments");
     let target = attachments.join(&digest);
-    fs::write(&target, bytes).unwrap();
+    write_private(&target, bytes);
     let files = WindowsAttachmentFiles::open(&data).unwrap();
     assert!(fs::rename(&attachments, data.join("replaced")).is_err());
 
@@ -369,8 +394,8 @@ fn wrong_content_hardlinks_and_noncanonical_names_stay_in_place() {
     let digest = format!("{:x}", Sha256::digest(bytes));
     let target = data.join("attachments").join(&digest);
     let sibling = dir.path().join("outside");
-    fs::write(&sibling, bytes).unwrap();
-    fs::write(&target, b"different contents").unwrap();
+    write_private(&sibling, bytes);
+    write_private(&target, b"different contents");
     let files = WindowsAttachmentFiles::open(data).unwrap();
     assert!(files.remove_verified(&digest).is_err());
     assert_eq!(fs::read(&target).unwrap(), b"different contents");
@@ -450,7 +475,7 @@ fn attachment_symlink_does_not_delete_a_matching_file_outside_the_directory() {
     let digest = format!("{:x}", Sha256::digest(bytes));
     let target = data.join("attachments").join(&digest);
     let outside = data.join("outside");
-    fs::write(&outside, bytes).unwrap();
+    write_private(&outside, bytes);
     if let Err(error) = symlink_file(&outside, &target) {
         // Windows 未授予创建符号链接的权限时，其余目录和句柄防护仍由独立用例验证。
         assert_eq!(error.raw_os_error(), Some(ERROR_PRIVILEGE_NOT_HELD as i32));

@@ -22,7 +22,7 @@ use agent_app::TurnSnapshot;
 use agent_contracts::{
     ApprovalId, CallContext, ErrorCategory, TurnDispatchRequest, TurnProviderBinding,
 };
-use agent_kernel::{
+use agent_loop::{
     ApprovalCapability, Budget, CheckpointSealKey, KernelContext, KernelLimits,
     KernelModelProvider, KernelTextGateway, TextOperation, TextProviderIdentity, TextToolCall,
     TextToolOutcome,

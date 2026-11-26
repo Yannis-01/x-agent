@@ -5,7 +5,7 @@ pub use provider_service::{ModelProviderPlugin, ModelProviderService};
 
 use crate::LoopbackModelProvider;
 use agent_contracts::{CallContext, ErrorCategory};
-use agent_kernel::{
+use agent_contracts::{
     KernelModelProvider, KernelModelRequest, ModelFailure, ModelReply, TextOperation,
     TextProviderIdentity,
 };

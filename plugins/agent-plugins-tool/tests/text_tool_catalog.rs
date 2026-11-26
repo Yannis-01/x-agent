@@ -1,6 +1,6 @@
 //! 工具声明由原生运行时发布，参数形态与固定文本工具一致。
 
-use agent_kernel::TextOperation;
+use agent_contracts::TextOperation;
 use agent_plugins_tool::{TEXT_OPERATIONS, TextToolCatalog, TextToolCatalogPlugin};
 use cordis_kernel::{PreparedPlugin, Runtime};
 use tokio::runtime::Handle;

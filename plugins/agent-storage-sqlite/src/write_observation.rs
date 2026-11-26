@@ -6,12 +6,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum WriteTransactionOutcome {
-    Ok,
-    Contention,
-    Error,
-}
+pub use agent_contracts::WriteTransactionOutcome;
 
 pub(super) type WriteTransactionObserver = dyn Fn(Duration, WriteTransactionOutcome) + Send + Sync;
 

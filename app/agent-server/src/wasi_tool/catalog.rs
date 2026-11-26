@@ -76,7 +76,7 @@ impl WasiTextCatalog {
 
     pub(crate) async fn probe(&self, context: &agent_contracts::CallContext) -> WasiProbeOutcome {
         for tool in &self.tools {
-            let call = agent_kernel::TextToolCall {
+            let call = agent_loop::TextToolCall {
                 call_id: "wasi-readiness".into(),
                 operation: tool.operation,
                 text: "probe".into(),

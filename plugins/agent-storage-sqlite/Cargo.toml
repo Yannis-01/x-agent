@@ -4,8 +4,8 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-agent-config = { path = "../../app/agent-config" }
-agent-contracts = { path = "../../kernel/agent-contracts" }
+agent-service-contracts = { path = "../../commons/contracts/services" }
+agent-contracts = { path = "../../commons/contracts/domain" }
 cordis-kernel = { path = "../../kernel/cordis-kernel" }
 futures-core = "0.3"
 futures-executor = "0.3"
@@ -32,4 +32,5 @@ windows-sys = { version = "0.61", features = [
 windows-sys = { version = "0.61", features = ["Win32_System_Ioctl", "Win32_System_SystemServices"] }
 
 [dev-dependencies]
+agent-config = { path = "../agent-config" }
 tokio = { version = "1", features = ["macros", "rt"] }

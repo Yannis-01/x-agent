@@ -1,0 +1,21 @@
+[package]
+name = "agent-effects"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+agent-contracts = { path = "../../commons/contracts/domain" }
+agent-service-contracts = { path = "../../commons/contracts/services" }
+cordis-kernel = { path = "../../kernel/cordis-kernel" }
+futures-util = "0.3"
+getrandom = "0.4"
+hex = "0.4"
+serde_json = "1"
+sha2 = "0.10"
+tokio = { version = "1", features = ["rt", "time", "sync", "macros"] }
+
+[dev-dependencies]
+agent-storage-sqlite = { path = "../agent-storage-sqlite" }
+agent-capability-gateway = { path = "../agent-capability-gateway" }
+tempfile = "3"
+tokio = { version = "1", features = ["test-util", "macros", "rt-multi-thread"] }

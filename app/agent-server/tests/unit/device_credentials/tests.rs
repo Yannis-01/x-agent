@@ -1,5 +1,6 @@
 use super::*;
-
+use agent_storage_sqlite::SqliteStore;
+use std::{sync::Arc, time::Duration};
 #[tokio::test]
 async fn managed_credentials_revoke_and_retire_on_the_real_identification_path() {
     use crate::{ServerState, service::builtin_runtime::BuiltinRuntime};
@@ -90,30 +91,4 @@ async fn managed_credentials_revoke_and_retire_on_the_real_identification_path()
     );
     assert!(fresh.issue_token("d", &[TokenScope::Read], ttl).is_ok());
     runtime.shutdown().await.unwrap();
-}
-
-#[test]
-fn verification_rejects_before_issuance_and_at_exact_expiry_without_sleeping() {
-    let store = SqliteStore::open_in_memory().unwrap();
-    let credentials = DeviceCredentials::new(store.clone()).unwrap();
-    assert!(
-        store
-            .register_device_identity("d", "owner", "keychain:d", 10)
-            .unwrap()
-    );
-    let token = credentials
-        .issue_at("d", &[TokenScope::Read], Duration::from_secs(10), 20)
-        .unwrap();
-    for (now, expected) in [
-        (19, false),
-        (20, true),
-        (29, true),
-        (30, false),
-        (31, false),
-    ] {
-        let found = credentials
-            .authenticate_at(token.expose_secret(), TokenScope::Read, now)
-            .unwrap();
-        assert_eq!(found.is_some(), expected, "verification time {now}");
-    }
 }

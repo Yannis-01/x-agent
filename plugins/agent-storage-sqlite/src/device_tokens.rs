@@ -6,25 +6,7 @@ use rusqlite::{OptionalExtension, params};
 // SQLite 的 UTC 日期函数只支持到 9999 年末，越界会生成 NULL。
 const MAX_UNIX_TIME: i64 = 253_402_300_799;
 
-/// 待签发令牌的持久化字段。令牌原文不经过存储接口。
-pub struct NewDeviceToken<'a> {
-    pub token_id: &'a str,
-    pub token_hash: &'a str,
-    pub device_id: &'a str,
-    pub instance_epoch: &'a str,
-    pub scopes_json: &'a str,
-    pub issued_at: i64,
-    pub expires_at: i64,
-}
-
-/// 验证通过后的持久身份。该结果不含原文、摘要或系统凭据引用。
-pub struct StoredDevicePrincipal {
-    pub token_id: String,
-    pub device_id: String,
-    pub owner_id: String,
-    pub scopes_json: String,
-    pub expires_at: i64,
-}
+pub use agent_contracts::identity::{NewDeviceToken, StoredDevicePrincipal};
 
 impl SqliteStore {
     pub fn device_binding_revoked(
@@ -196,4 +178,58 @@ fn require_unix_time(timestamp: i64) -> StorageResult<()> {
     Err(StorageError::Conflict(
         "device credential time is out of range".into(),
     ))
+}
+
+use agent_contracts::identity::{CredentialStoreError, DeviceCredentialStore};
+impl DeviceCredentialStore for SqliteStore {
+    fn device_binding_revoked(
+        &self,
+        device_id: &str,
+        owner_id: &str,
+        keychain_reference: &str,
+    ) -> Result<bool, CredentialStoreError> {
+        self.device_binding_revoked(device_id, owner_id, keychain_reference)
+            .map_err(|error| CredentialStoreError(Box::new(error)))
+    }
+    fn register_device_identity(
+        &self,
+        device_id: &str,
+        owner_id: &str,
+        keychain_reference: &str,
+        now: i64,
+    ) -> Result<bool, CredentialStoreError> {
+        self.register_device_identity(device_id, owner_id, keychain_reference, now)
+            .map_err(|error| CredentialStoreError(Box::new(error)))
+    }
+    fn insert_device_token(&self, token: NewDeviceToken<'_>) -> Result<bool, CredentialStoreError> {
+        self.insert_device_token(token)
+            .map_err(|error| CredentialStoreError(Box::new(error)))
+    }
+    fn find_active_device_token(
+        &self,
+        token_hash: &str,
+        instance_epoch: &str,
+        now: i64,
+    ) -> Result<Option<StoredDevicePrincipal>, CredentialStoreError> {
+        self.find_active_device_token(token_hash, instance_epoch, now)
+            .map_err(|error| CredentialStoreError(Box::new(error)))
+    }
+    fn revoke_device_token(
+        &self,
+        token_id: &str,
+        instance_epoch: &str,
+        now: i64,
+    ) -> Result<bool, CredentialStoreError> {
+        self.revoke_device_token(token_id, instance_epoch, now)
+            .map_err(|error| CredentialStoreError(Box::new(error)))
+    }
+    fn revoke_owned_device_identity(
+        &self,
+        device_id: &str,
+        owner_id: Option<&str>,
+        now: i64,
+    ) -> Result<bool, CredentialStoreError> {
+        self.revoke_owned_device_identity(device_id, owner_id, now)
+            .map_err(|error| CredentialStoreError(Box::new(error)))
+    }
 }

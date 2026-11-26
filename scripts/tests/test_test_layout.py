@@ -31,8 +31,8 @@ class TestLayoutTests(unittest.TestCase):
         self.write("clients/web/tests/fixtures/private-directory.mjs")
         self.write("scripts/tests/test_delivery.py")
         self.write("scripts/tests/fixtures/pipeline.py")
-        self.write("proto/tests/test_worker_contract.py")
-        self.write("schemas/tests/test_registry.py")
+        self.write("commons/contracts/proto/tests/test_worker_contract.py")
+        self.write("commons/contracts/schemas/tests/test_registry.py")
         self.assertEqual([], check_layout(self.root))
 
     def test_rejects_unit_test_files_and_helpers_under_src(self):
@@ -80,16 +80,16 @@ class TestLayoutTests(unittest.TestCase):
         self.write("clients/web/tests/lifecycle.mjs")
         self.write("scripts/test_delivery.py")
         self.write("scripts/tests/delivery.py")
-        self.write("proto/tests/test_bad-name.py")
-        self.write("schemas/tests/test_bad-name.py")
+        self.write("commons/contracts/proto/tests/test_bad-name.py")
+        self.write("commons/contracts/schemas/tests/test_bad-name.py")
         problems = check_layout(self.root)
         for path in (
             "clients/web/lifecycle.test.mjs",
             "clients/web/tests/lifecycle.mjs",
             "scripts/test_delivery.py",
             "scripts/tests/delivery.py",
-            "proto/tests/test_bad-name.py",
-            "schemas/tests/test_bad-name.py",
+            "commons/contracts/proto/tests/test_bad-name.py",
+            "commons/contracts/schemas/tests/test_bad-name.py",
         ):
             self.assertTrue(any(line.startswith(path) for line in problems), problems)
 

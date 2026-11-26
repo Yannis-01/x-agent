@@ -1,7 +1,7 @@
 //! 固定回环地址的 HTTP 传输及请求生命周期。
 
 use agent_contracts::{CallContext, ErrorCategory};
-use agent_kernel::{ModelFailure, ModelReply, TextOperation};
+use agent_contracts::{ModelFailure, ModelReply, TextOperation};
 use bytes::Bytes;
 use http::{HeaderValue, StatusCode, header};
 use http_body_util::{BodyExt, Full, LengthLimitError, Limited};

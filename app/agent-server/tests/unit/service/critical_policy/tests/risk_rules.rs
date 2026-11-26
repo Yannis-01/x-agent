@@ -4,7 +4,7 @@ use super::*;
 use agent_capability_gateway::{CapabilityRequest, PolicyDecision, RiskLevel};
 use agent_config::Profile;
 use agent_contracts::CallContext;
-use agent_kernel::{KernelTextGateway, TextOperation, TextToolCall};
+use agent_loop::{KernelTextGateway, TextOperation, TextToolCall};
 use agent_plugins_policy::{PolicyRule, PolicyRules, PolicyRulesPlugin, RiskLevel as RuleRisk};
 
 fn request(capability: &str) -> CapabilityRequest {

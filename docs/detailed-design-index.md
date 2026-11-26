@@ -12,22 +12,24 @@
 | [插件、安全与运维详细设计](detailed-design-plugin-security-operations.md) | Manifest、签名、Plugin Manager、Worker/WASM、升级、Policy、权限、运维和测试 | 可评审 |
 | [插件运行时架构](plugin-runtime-architecture.md) | Cordis Plugin、Fiber、Service、Event、Effect、generation 和清理语义 | 自研 `cordis-kernel` 主设计，包含 Rust API、生命周期和并发约束 |
 
+当前目录与生产依赖边界见[插件目录与依赖边界](plugin-boundaries.md)。
+
 ## 代码模块与设计组件映射
 
 下表用于避免逻辑组件、Workspace Crate 和规划模块之间出现名称漂移。
 
 | 设计逻辑组件 | 当前或规划代码模块 | 状态 |
 |---|---|---|
-| 公共契约 | `agent-contracts`、[`schemas/codeagent/v1`](../schemas/README.md) | 已实现 Rust DTO、事件和错误基线，已提供公共及客户端 JSON Schema |
-| Agent Kernel | `agent-kernel`、当前 `agent-server` 的 Kernel Service | `agent-kernel` 提供 `KernelPlugin` 和可独立运行的执行核心 |
+| 公共契约 | `agent-contracts`、`agent-service-contracts`、[`commons/contracts/schemas/codeagent/v1`](../commons/contracts/schemas/README.md) | 已实现 Rust DTO、事件和错误基线，已提供公共及客户端 JSON Schema |
+| Agent Loop | `agent-loop`、当前 `agent-server` 的 Kernel Service | `agent-loop` 提供 `KernelPlugin` 和可独立运行的执行核心 |
 | 应用协调 | `agent-app` 与当前服务端装配 | Session、串行 Turn、持久接纳与恢复。目标由应用编排插件选择实现并固定 Turn 能力绑定 |
 | Capability Gateway | `agent-capability-gateway` | 已实现权限范围绑定、审批过期与权限变更失效 |
 | 持久化服务 | `agent-storage-sqlite` | 原子持久状态、有界只读连接、内嵌 SQLx 迁移、快照和连续 WAL 恢复 |
 | Plugin Manager | `agent-plugin-manager` | 内建 `PluginManagerPlugin` 发布管理服务，生产使用挂载服务校验与装配签名路由 |
 | Plugin Host | `agent-worker-host` + `agent-executor` + `agent-wasm-host` | 已验签 Worker 的本机隔离启动、握手及健康探测，Core Wasm 和受限 WASI 组件运行 |
-| Worker 协议 | `agent-worker-protocol`、[`proto/`](../proto/README.md) | `prost`/`tonic` 生成代码与版本化描述符 |
+| Worker 协议 | `agent-worker-protocol`、[`commons/contracts/proto/`](../commons/contracts/proto/README.md) | `prost`/`tonic` 生成代码与版本化描述符 |
 | Recovery Coordinator | `agent-recovery` | 可写服务挂载 `RecoveryService` 执行启动恢复。独立的 `RecoveryEvidenceService` 提供只读诊断 |
-| Server Edge | `agent-server` | `EdgePlugin` 托管回环监听、代次接纳和停机。Axum 路由、中间件和处理器负责凭据、Origin、限流、HTTP/SSE/WebSocket 及运维入口 |
+| Server Edge | `agent-edge` 与 `agent-server` 协议适配 | `EdgePlugin` 托管回环监听、代次接纳和停机。Axum 路由、中间件和处理器负责凭据、Origin、限流、HTTP/SSE/WebSocket 及运维入口 |
 | Cordis Runtime | `kernel/cordis-kernel/` | 已实现自研运行时，服务端直接接入 |
 | Profile 配置 | `agent-config` | 严格 YAML、分层覆盖、配置快照、变更分级与回滚 |
 | 本机模型 Provider | `agent-plugins-model` | 已实现回环 OpenAI-compatible 文本 Provider，默认非流式，可按端点配置启用 SSE |
@@ -35,11 +37,11 @@
 | Tool 插件 | `agent-plugins-tool` | 生产通过 `ToolGatewayPlugin` 发布受控调用契约，工具目录可作为独立 Service 组合 |
 | Memory / Retrieval 插件 | `agent-plugins-memory` | 由 `MemoryService` 接入生产，默认使用 SQLite FTS5 Unicode61 生成有预算限制的记忆候选，动态 `memory.rank` 扩展排序 |
 | Policy 规则插件 | `agent-plugins-policy` | 可信 Rust 启动器可通过 `LocalService::open_with_policy_rules` 显式装配。默认发行入口未启用规则包，最终权限门禁由 Gateway 执行 |
-| Policy / Capability Gateway | `agent-capability-gateway`、`agent-server` 的 Policy Service | 审批和托管副作用共享 Cordis 发布的权限、风险和审批门禁。Fiber 退出后旧句柄停止接纳授权 |
+| Policy / Capability Gateway | `agent-capability-gateway`、`commons/contracts/services` 的 Policy Service | 审批和托管副作用共享 Cordis 发布的权限、风险和审批门禁。Fiber 退出后旧句柄停止接纳授权 |
 | Storage 插件 | `agent-storage-sqlite` | 已实现可信 SQLite Storage，包含事件、快照、备份、恢复和 FTS5 |
 | Storage 扩展 | `agent-plugins-storage-*` | 规划 Crate，必须实现一致的 Storage Trait 和恢复语义 |
-| 分支与对话上下文 | `agent-storage-sqlite`、`agent-server`、`agent-kernel` | Session 分支创建、同分支多轮上下文和分支绑定幂等 |
-| 审批检查点与决定 | `agent-kernel`、`agent-server`、`agent-storage-sqlite` | 签名检查点、HTTP 决定持久化、绑定和过期复核、单次消费及后台自动续跑 |
+| 分支与对话上下文 | `agent-storage-sqlite`、`agent-server`、`agent-loop` | Session 分支创建、同分支多轮上下文和分支绑定幂等 |
+| 审批检查点与决定 | `agent-loop`、`agent-server`、`agent-storage-sqlite` | 签名检查点、HTTP 决定持久化、绑定和过期复核、单次消费及后台自动续跑 |
 | 浏览器引导与凭据 | `agent-server`、`agent-storage-sqlite`、`clients/web` | Web 工作台兑换一次性连接码，浏览器在认证写请求中附带 CSRF proof |
 | Client SDK 与消费端 | [`agent-client-sdk`](../clients/agent-client-sdk/README.md)、[`agent-client-tui`](../clients/tui/README.md)、`clients/web` | 已提供本机 SDK、命令行、逐行 TUI 和 Web 工作台 |
 | 本机凭据 | `agent-local-credentials` | CLI/TUI 与服务端共用本机系统凭据库适配 |
@@ -134,7 +136,7 @@ SQLite DDL、事务、事件和恢复
 
 ### 契约和协议
 
-- `schemas/codeagent/v1/{common,plugin,worker,client}/` 下的 JSON Schema。
+- `commons/contracts/schemas/codeagent/v1/{common,plugin,worker,client}/` 下的 JSON Schema。
 - `codeagent.v1.*` Protobuf 文件和 descriptor set。
 - Rust `agent-contracts` 中的 Trait、DTO、错误枚举和版本类型。
 - `/api/v1` Endpoint、请求响应、幂等和错误状态码表。

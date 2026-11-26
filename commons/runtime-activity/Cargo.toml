@@ -1,0 +1,9 @@
+[package]
+name = "agent-runtime-activity"
+version = "0.1.0"
+edition = "2024"
+[dependencies]
+tokio = { version = "1", features = ["sync", "macros"] }
+[dev-dependencies]
+tokio = { version = "1", features = ["rt", "macros", "time"] }
+futures-util = "0.3"

@@ -2,7 +2,7 @@
 
 use super::*;
 use agent_contracts::{TurnControlKind, TurnState};
-use agent_kernel::{Budget, TurnMachine};
+use agent_loop::{Budget, TurnMachine};
 use agent_storage_sqlite::SqliteStore;
 use cordis_kernel::{PreparedPlugin, Runtime};
 use std::sync::atomic::{AtomicUsize, Ordering};

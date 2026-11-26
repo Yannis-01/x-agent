@@ -1,6 +1,7 @@
-//! 将已校验的规则集发布为可选建议服务，保留 Gateway 的最终授权权威。
+pub use agent_service_contracts::PolicyRules;
+// 将已校验的规则集发布为可选建议服务，保留 Gateway 的最终授权权威。
 
-use crate::{PolicyDecision, PolicyError, PolicyRule, RiskLevel};
+use crate::{PolicyDecision, PolicyError, PolicyRule, PolicyRuleExt, RiskLevel};
 use cordis_kernel::{
     ApplyContext, GenerationCancellation, InjectSpec, Plugin, ResourceError, Service,
 };
@@ -8,12 +9,13 @@ use std::{collections::BTreeMap, sync::Arc};
 use thiserror::Error;
 
 /// 已校验的可信建议规则，按能力名称精确匹配。
-pub struct PolicyRules {
+pub struct PreparedRules {
     rules: Arc<BTreeMap<String, PolicyRule>>,
     generation: Option<GenerationCancellation>,
+    view: Arc<[PolicyRule]>,
 }
 
-impl PolicyRules {
+impl PreparedRules {
     pub fn new(
         rules: impl IntoIterator<Item = PolicyRule>,
     ) -> Result<Self, PolicyRulesConfigError> {
@@ -26,6 +28,7 @@ impl PolicyRules {
             }
         }
         Ok(Self {
+            view: validated.values().cloned().collect::<Vec<_>>().into(),
             rules: Arc::new(validated),
             generation: None,
         })
@@ -51,10 +54,6 @@ impl PolicyRules {
     }
 }
 
-impl Service for PolicyRules {
-    const NAME: &'static str = "codeagent.policy.rules";
-}
-
 #[derive(Debug, Error, Eq, PartialEq)]
 pub enum PolicyRulesConfigError {
     #[error(transparent)]
@@ -68,7 +67,7 @@ pub struct PolicyRulesPlugin;
 
 impl Plugin for PolicyRulesPlugin {
     type Config = Vec<PolicyRule>;
-    type Input = PolicyRules;
+    type Input = PreparedRules;
     type PrepareError = PolicyRulesConfigError;
     type ApplyError = ResourceError;
 
@@ -77,7 +76,7 @@ impl Plugin for PolicyRulesPlugin {
     }
 
     fn prepare(&self, config: Self::Config) -> Result<Self::Input, Self::PrepareError> {
-        PolicyRules::new(config)
+        PreparedRules::new(config)
     }
 
     fn inject(&self, _input: &Self::Input) -> InjectSpec {
@@ -85,10 +84,28 @@ impl Plugin for PolicyRulesPlugin {
     }
 
     async fn apply(&self, context: ApplyContext, rules: &Self::Input) -> Result<(), ResourceError> {
-        context.provide(Arc::new(PolicyRules {
+        context.provide(Arc::new(PolicyRules::from_backend(PreparedRules {
             rules: rules.rules.clone(),
+            view: rules.view.clone(),
             generation: Some(context.cancellation()),
-        }))?;
+        })))?;
         Ok(())
+    }
+}
+
+pub fn validate_rules(
+    rules: impl IntoIterator<Item = PolicyRule>,
+) -> Result<PreparedRules, PolicyRulesConfigError> {
+    PreparedRules::new(rules)
+}
+impl agent_service_contracts::PolicyRulesBackend for PreparedRules {
+    fn recommend(&self, capability: &str, risk: RiskLevel) -> Option<PolicyDecision> {
+        self.recommend(capability, risk)
+    }
+    fn rules(&self) -> &[PolicyRule] {
+        &self.view
+    }
+    fn is_active(&self) -> bool {
+        self.is_active()
     }
 }

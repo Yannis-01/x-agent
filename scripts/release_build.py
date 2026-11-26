@@ -97,8 +97,16 @@ def source_assets(allow_dirty):
     if allow_dirty:
         listing.extend(("--others", "--exclude-standard"))
     names = command_output(*listing, "--", "Cargo.lock", "docs/operations-and-delivery.md",
-                           "migrations", "proto/codeagent/v1", "schemas/codeagent/v1").split("\0")
-    return {name: ROOT / name for name in names if resource_name(name)}
+                           "migrations", "commons/contracts/proto/codeagent/v1", "commons/contracts/schemas/codeagent/v1").split("\0")
+    assets = {}
+    for name in names:
+        # Repository ownership changed; published archive paths stay compatible.
+        archive_name = name.removeprefix("commons/contracts/") if name.startswith(
+            ("commons/contracts/proto/", "commons/contracts/schemas/")
+        ) else name
+        if resource_name(archive_name):
+            assets[archive_name] = ROOT / name
+    return assets
 
 
 def source_state():

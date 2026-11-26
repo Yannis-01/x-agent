@@ -4,8 +4,8 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-agent-contracts = { path = "../../kernel/agent-contracts" }
-agent-local-credentials = { path = "../agent-local-credentials" }
+agent-contracts = { path = "../../commons/contracts/domain" }
+agent-local-credentials = { path = "../../commons/agent-local-credentials" }
 bytes = "1"
 futures-util = "0.3"
 getrandom = "0.4"
@@ -24,8 +24,8 @@ tokio-tungstenite = "0.28"
 zeroize = "1"
 
 [dev-dependencies]
-agent-config = { path = "../../app/agent-config" }
-agent-plugin-manager = { path = "../../app/agent-plugin-manager" }
+agent-config = { path = "../../plugins/agent-config" }
+agent-plugin-manager = { path = "../../plugins/agent-plugin-manager" }
 agent-server = { path = "../../app/agent-server" }
 agent-storage-sqlite = { path = "../../plugins/agent-storage-sqlite" }
 axum = "0.8"

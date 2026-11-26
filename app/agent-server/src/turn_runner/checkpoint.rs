@@ -7,7 +7,7 @@ use crate::{
 };
 use agent_app::TurnSnapshot;
 use agent_contracts::{ApprovalId, RuntimeApprovalStore, TurnId, TurnState, WorkspaceId};
-use agent_kernel::{CheckpointSealKey, KernelContext, TurnCheckpoint, TurnMachine};
+use agent_loop::{CheckpointSealKey, KernelContext, TurnCheckpoint, TurnMachine};
 use tokio::sync::watch;
 
 mod renewal;

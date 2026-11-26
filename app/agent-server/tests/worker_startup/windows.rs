@@ -1,6 +1,6 @@
 use agent_config::Profile;
 use agent_contracts::{CallContext, ErrorCategory};
-use agent_kernel::{KernelTextGateway, TextOperation, TextToolCall, TextToolOutcome};
+use agent_loop::{KernelTextGateway, TextOperation, TextToolCall, TextToolOutcome};
 use agent_plugin_manager::{PluginManifest, TrustedKeyRing, zip_signing_payload};
 use agent_server::{
     LocalService, ReasonCode, StatusFile, WorkerBinding, WorkerTextGateway, install_local_plugin,

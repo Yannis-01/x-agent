@@ -1,7 +1,7 @@
 //! 将可信工具门禁绑定到 Cordis 运行代次。
 
+use agent_contracts::{ApprovalCapability, Budget, KernelTextGateway, TextToolCall};
 use agent_contracts::{ApprovalId, CallContext, ErrorCategory};
-use agent_kernel::{ApprovalCapability, Budget, KernelTextGateway, TextToolCall, TextToolOutcome};
 use cordis_kernel::{
     ApplyContext, GenerationCancellation, InjectSpec, Plugin, ResourceError, Service,
 };
@@ -29,7 +29,7 @@ impl<G: KernelTextGateway + 'static> Plugin for ToolGatewayPlugin<G> {
     type ApplyError = ResourceError;
 
     fn name(&self) -> &str {
-        ToolGatewayService::<G>::NAME
+        ToolGatewayService::NAME
     }
 
     fn prepare(&self, gateway: G) -> Result<Self::Input, Self::PrepareError> {
@@ -41,68 +41,56 @@ impl<G: KernelTextGateway + 'static> Plugin for ToolGatewayPlugin<G> {
     }
 
     async fn apply(&self, context: ApplyContext, gateway: &Arc<G>) -> Result<(), ResourceError> {
-        context.provide(Arc::new(ToolGatewayService {
+        context.provide(Arc::new(ToolGatewayService::new(ManagedGateway {
             gateway: gateway.clone(),
             generation: context.cancellation(),
-        }))?;
+        })))?;
         Ok(())
     }
 }
 
-/// 类型化工具端口。旧引用仍可存在，但代次退出后不能接纳新调用。
-pub struct ToolGatewayService<G> {
+pub use agent_service_contracts::ToolGatewayService;
+use agent_service_contracts::{ToolFuture, ToolGatewayBackend};
+struct ManagedGateway<G> {
     gateway: Arc<G>,
     generation: GenerationCancellation,
 }
-
-impl<G> Clone for ToolGatewayService<G> {
-    fn clone(&self) -> Self {
-        Self {
-            gateway: self.gateway.clone(),
-            generation: self.generation.clone(),
-        }
-    }
-}
-
-impl<G: KernelTextGateway + 'static> Service for ToolGatewayService<G> {
-    const NAME: &'static str = "codeagent.tool.gateway";
-}
-
-impl<G> ToolGatewayService<G> {
+impl<G> ManagedGateway<G> {
     fn require_active(&self) -> Result<(), ErrorCategory> {
         if self.generation.is_cancelled() {
-            return Err(ErrorCategory::Unavailable);
+            Err(ErrorCategory::Unavailable)
+        } else {
+            Ok(())
         }
-        Ok(())
     }
 }
-
-impl<G: KernelTextGateway> KernelTextGateway for ToolGatewayService<G> {
-    async fn invoke(
-        &self,
-        call: &TextToolCall,
-        approval: Option<&ApprovalId>,
+impl<G: KernelTextGateway + 'static> ToolGatewayBackend for ManagedGateway<G> {
+    fn invoke<'a>(
+        &'a self,
+        call: &'a TextToolCall,
+        approval: Option<&'a ApprovalId>,
         context: CallContext,
-    ) -> Result<TextToolOutcome, ErrorCategory> {
-        self.require_active()?;
-        self.gateway.invoke(call, approval, context).await
+    ) -> ToolFuture<'a> {
+        Box::pin(async move {
+            self.require_active()?;
+            self.gateway.invoke(call, approval, context).await
+        })
     }
-
-    async fn invoke_for_turn(
-        &self,
-        call: &TextToolCall,
-        approval: Option<&ApprovalId>,
+    fn invoke_for_turn<'a>(
+        &'a self,
+        call: &'a TextToolCall,
+        approval: Option<&'a ApprovalId>,
         context: CallContext,
         turn_version: i64,
         budget: Budget,
-    ) -> Result<TextToolOutcome, ErrorCategory> {
-        self.require_active()?;
-        // 执行版本和预算必须原样交给门禁，由它登记派发意图和副作用。
-        self.gateway
-            .invoke_for_turn(call, approval, context, turn_version, budget)
-            .await
+    ) -> ToolFuture<'a> {
+        Box::pin(async move {
+            self.require_active()?;
+            self.gateway
+                .invoke_for_turn(call, approval, context, turn_version, budget)
+                .await
+        })
     }
-
     fn approval_capability(
         &self,
         call: &TextToolCall,

@@ -1,7 +1,7 @@
 //! 真实隔离 Worker 只接收批准摘要，宿主写入后按已落盘证据恢复。
 
 use super::{http::http, *};
-use agent_kernel::CheckpointSealKey;
+use agent_loop::CheckpointSealKey;
 use agent_plugins_model::LoopbackModelProvider;
 use axum::{Json, Router, routing::post};
 use rusqlite::Connection;
