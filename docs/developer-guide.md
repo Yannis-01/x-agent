@@ -47,7 +47,7 @@
 
 临时逻辑尽量收敛在适配层，代码旁标注 followup 编号、绕行原因和移除条件，补充行为与清理的回归验证。长期设计目标保留在跟进项中，避免临时方案成为后续模块的默认依赖。
 
-框架升级、修复版本发布或接口合入时，插件负责人复查关联项，验证框架行为并替换临时逻辑，核对生产接线及原有失败场景，清理临时代码、配置和文档。记录实际接入版本与验证结果后再关闭 followup；框架侧修复完成时，插件侧仍未迁移的项继续保持开放。
+框架升级、修复版本发布或接口合入时，插件负责人复查关联项，验证框架行为并替换临时逻辑，完成临时代码、配置和补偿逻辑清理及文档更新。随后在最终提交状态下重新执行原最小复现、插件生命周期和受影响的业务及应用回归，特别核对原问题与失败清理行为。以清理后的通过结果、实际接入版本和最终提交作为关闭证据；框架侧修复完成时，插件侧仍未完成迁移与最终验证的项继续保持开放。
 
 ## 2 当前代码放在哪里
 
@@ -147,10 +147,9 @@ Worker 和 WASI 使用应用约定的协议，不能直接调用进程内全部 
 
 ### 4.1 准备开发环境
 
-以下 PowerShell 命令从仓库根目录执行。准备支持 Rust 2024 Edition 的 Rust/Cargo 工具链与 Python 3.11+，Web 测试还需要 Node.js。环境准备见[教程环境说明](../codeagent-plugin-tutorial/docs/01-setup.md)。编译需要与 Rust target 匹配的本机构建工具；涉及协议编译时需要 `protoc`，浏览器和容器专项分别需要对应浏览器和 Docker 环境。
+以下 PowerShell 命令均在当前检出的仓库根目录执行；使用独立 worktree 时，在该 worktree 自己的根目录执行，保持在当前检出。准备支持 Rust 2024 Edition 的 Rust/Cargo 工具链与 Python 3.11+，Web 测试还需要 Node.js。环境准备见[教程环境说明](../codeagent-plugin-tutorial/docs/01-setup.md)。编译需要与 Rust target 匹配的本机构建工具；涉及协议编译时需要 `protoc`，浏览器和容器专项分别需要对应浏览器和 Docker 环境。
 
 ```powershell
-Set-Location D:\work\CodeAgentCore
 cargo --version
 cargo run --locked -p codeagent-plugin-tutorial --example hello
 ```
