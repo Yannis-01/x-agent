@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # 代码仓动态构建脚本（随 PR / 分支动态修改生效）
-# 仅 Release 构建失败会阻塞流水线；BotGate / BotMetric 检查结果仅作为 PR 评论输出，不阻塞合入
+# 仅 Release 构建失败会阻塞流水线；产物与日志通过平台能力 saveDist / saveLogs / saveReport 归档展示
 
 export PATH="$HOME/.cargo/bin:$PATH"
 
@@ -12,48 +12,19 @@ CI_TOOLS_CACHE="${CI_TOOLS_CACHE:-$HOME/.cache/ci-tools}"
 GATE_PROFILE="${BOT_GATE_PROFILE:-pr}"
 GATE_OUT_DIR="${BOT_GATE_OUT_DIR:-.botgate}"
 
-record_stage() {
-    local name=$1
-    local status_str=$2
-    local dur=$3
-    if [[ -n ${JENKINS_STAGE_REPORT:-} ]]; then
-        STEP_NAME="$name" STEP_STATUS="$status_str" STEP_DUR="$dur" \
-            python3 - <<'PY'
-import json, os
-path = os.environ["JENKINS_STAGE_REPORT"]
-stages = []
-if os.path.isfile(path):
-    try:
-        with open(path, "r", encoding="utf-8") as f:
-            stages = json.load(f)
-    except Exception:
-        stages = []
-stages.append({
-    "name": os.environ["STEP_NAME"],
-    "status": os.environ["STEP_STATUS"],
-    "duration_s": int(os.environ["STEP_DUR"]),
-})
-with open(path, "w", encoding="utf-8") as f:
-    json.dump(stages, f, ensure_ascii=False)
-PY
-    fi
-}
-
-ci_step() {
-    local name=$1
-    shift
-    local start_ts dur status=0
-    start_ts=$(date +%s)
-    echo "=== [${name}] ==="
-    if "$@"; then
-        status=0
-    else
-        status=$?
-    fi
-    dur=$(( $(date +%s) - start_ts ))
-    record_stage "$name" "$([[ $status -eq 0 ]] && echo PASS || echo FAIL)" "$dur"
-    return "$status"
-}
+# 本地直接运行时的轻量兜底（在 Jenkins 沙箱中由平台注入真实命令）
+if ! command -v saveLogs >/dev/null 2>&1; then
+    saveLogs() { :; }
+    saveDist() { :; }
+    saveReport() { cat >/dev/null || true; }
+    runWithLog() {
+        if [[ "${1:-}" == "--name" ]]; then
+            shift 2
+        fi
+        shift
+        "$@"
+    }
+fi
 
 ensure_cargo_tool() {
     local crate=$1
@@ -80,33 +51,27 @@ prepare_ci_tools() {
     bot-gate config validate bot-gate.toml
 }
 
-# 1. 唯一阻塞性检查：Release 构建失败直接退出报错
-ci_step "Rust Release Build" cargo build --release --locked
+# 1. 唯一阻塞性检查：Release 构建失败直接退出报错；无论成败均通过 runWithLog 留存 cargo-build.log
+runWithLog --name "Rust Release Build" cargo-build.log cargo build --release --locked
 
-if [[ -n ${CI_ARTIFACT_DIR:-} ]]; then
-    for bin in codeagent-server codeagent-client codeagent-tui codeagent-plugin-pack; do
-        if [[ -x "target/release/${bin}" ]]; then
-            cp -a "target/release/${bin}" "${CI_ARTIFACT_DIR}/"
-        fi
-    done
-fi
+for bin in codeagent-server codeagent-client codeagent-tui codeagent-plugin-pack; do
+    if [[ -x "target/release/${bin}" ]]; then
+        saveDist "target/release/${bin}"
+    fi
+done
 
 # 2. 非阻塞质量与度量检查：仅作 PR 评论展示，绝不导致构建失败
 set +e
-tools_start=$(date +%s)
 echo "=== [Prepare Gate Tools] ==="
 prepare_ci_tools
 tools_rc=$?
-tools_dur=$(( $(date +%s) - tools_start ))
 
 if [[ ${tools_rc} -ne 0 ]]; then
-    record_stage "Prepare Gate Tools" "WARN" "${tools_dur}"
-    if [[ -n ${CI_SUMMARY_FILE:-} ]]; then
-        printf '%s\n' "> ⚠️ Gate 工具准备或配置校验失败（退出码 \`${tools_rc}\`），本次仅保留构建结果。" > "${CI_SUMMARY_FILE}"
-    fi
+    saveReport <<EOF
+> ⚠️ Gate 工具准备或配置校验失败（退出码 \`${tools_rc}\`），本次仅保留构建结果。
+EOF
     exit 0
 fi
-record_stage "Prepare Gate Tools" "PASS" "${tools_dur}"
 
 echo "=== [BotGate: ${GATE_PROFILE} (non-blocking)] ==="
 rm -rf -- "${GATE_OUT_DIR}"
@@ -115,7 +80,16 @@ bot-gate run "${GATE_PROFILE}" --out-dir "${GATE_OUT_DIR}" --locked --strict-art
 gate_rc=$?
 gate_dur=$(( $(date +%s) - gate_start ))
 
-GATE_OUT_DIR="${GATE_OUT_DIR}" GATE_RC="${gate_rc}" GATE_DUR="${gate_dur}" BOT_GATE_VER="${BOT_GATE_VERSION}" BOT_METRIC_VER="${BOT_METRIC_VERSION}" PUBLIC_LOG_BASE_URL="${PUBLIC_LOG_BASE_URL:-https://47.118.31.71}" python3 - <<'PY'
+# 按需将各类检查日志与原始报告直接存入平台日志目录（纯存储，不拼接链接）
+saveLogs \
+    "${GATE_OUT_DIR}/logs" \
+    "${GATE_OUT_DIR}/report.md" \
+    "${GATE_OUT_DIR}/report.json" \
+    "${GATE_OUT_DIR}/metric.json" \
+    "${GATE_OUT_DIR}/report.sarif.json" \
+    "${GATE_OUT_DIR}/junit.xml"
+
+GATE_OUT_DIR="${GATE_OUT_DIR}" GATE_RC="${gate_rc}" GATE_DUR="${gate_dur}" BOT_GATE_VER="${BOT_GATE_VERSION}" BOT_METRIC_VER="${BOT_METRIC_VERSION}" python3 - <<'PY'
 import json
 import os
 import re
@@ -128,17 +102,7 @@ try:
     gate_ver = os.environ.get("BOT_GATE_VER", "1.4.2")
     metric_ver = os.environ.get("BOT_METRIC_VER", "1.4.0")
     report_path = os.path.join(out_dir, "report.json")
-    stage_path = os.environ.get("JENKINS_STAGE_REPORT", "")
-    summary_path = os.environ.get("CI_SUMMARY_FILE", "")
     cwd_prefix = os.getcwd().rstrip("/\\").replace("\\", "/") + "/"
-    log_base = os.environ.get("PUBLIC_LOG_BASE_URL", "").strip().rstrip("/")
-    repo_path = os.environ.get("CI_REPO_PATH", "").strip("/")
-    build_num = os.environ.get("BUILD_NUMBER", "").strip()
-    files_base = (
-        f"{log_base}/gitcode/builds/{repo_path}/{build_num}/files"
-        if log_base and repo_path and build_num.isdigit()
-        else ""
-    )
 
     def rel_path(p):
         if not p:
@@ -157,9 +121,6 @@ try:
         return f"{m}m {s}s" if m > 0 else f"{s}s"
 
     def detect_changed_files():
-        override = os.environ.get("DRY_RUN_CHANGED_FILES", "").strip()
-        if override:
-            return {p.strip().replace("\\", "/") for p in override.split(",") if p.strip()}
         changed = set()
         target = os.environ.get("CI_TARGET_BRANCH", "").strip()
         head_sha = os.environ.get("CI_HEAD_SHA", "").strip()
@@ -188,42 +149,6 @@ try:
         except Exception:
             report = None
 
-    # 导出各子步骤状态到 Jenkins 阶段表（非 PASS/SKIP 一律映射为 WARN，不标 FAIL）
-    if stage_path:
-        stages = []
-        if os.path.isfile(stage_path):
-            try:
-                with open(stage_path, "r", encoding="utf-8") as fh:
-                    stages = json.load(fh)
-            except Exception:
-                stages = []
-        if isinstance(report, dict) and isinstance(report.get("steps"), list):
-            for step in report["steps"]:
-                if not isinstance(step, dict) or step.get("phase") != "run":
-                    continue
-                raw_status = step.get("status", "")
-                if raw_status == "passed":
-                    mapped = "PASS"
-                elif raw_status == "skipped":
-                    mapped = "SKIP"
-                else:
-                    mapped = "WARN"
-                dur_s = max(0, int(round((step.get("durationMs") or 0) / 1000.0)))
-                step_name = step.get("name") or step.get("component") or "step"
-                stages.append({
-                    "name": f"Gate: {step_name}",
-                    "status": mapped,
-                    "duration_s": dur_s,
-                })
-        else:
-            stages.append({
-                "name": "Gate: bot-gate",
-                "status": "PASS" if gate_rc == 0 else "WARN",
-                "duration_s": gate_dur,
-            })
-        with open(stage_path, "w", encoding="utf-8") as fh:
-            json.dump(stages, fh, ensure_ascii=False)
-
     sections = []
     pr_hits_total = 0
     repo_hits_total = 0
@@ -244,8 +169,8 @@ try:
 
     if isinstance(report, dict) and isinstance(report.get("steps"), list):
         gate_lines.extend([
-            "| 检查工具 / 子项 | 检查内容 | 状态 | 本次改动命中 | 全仓存量 | 耗时 | 日志 |",
-            "| :--- | :--- | :---: | :---: | :---: | ---: | :---: |",
+            "| 检查工具 / 子项 | 检查内容 | 状态 | 本次改动命中 | 全仓存量 | 耗时 |",
+            "| :--- | :--- | :---: | :---: | :---: | ---: |",
         ])
         for step in report["steps"]:
             if not isinstance(step, dict) or step.get("phase") != "run":
@@ -311,35 +236,15 @@ try:
             else:
                 st_text = "⚠️ 有提示"
 
-            log_file_name = os.path.basename(step.get("rawLog") or f"{sname}.log")
-            has_step_log = os.path.isfile(os.path.join(out_dir, "logs", log_file_name))
-            log_cell = (
-                f"[预览]({files_base}/botgate/logs/{log_file_name}) / [下载]({files_base}/botgate/logs/{log_file_name}?download=1)"
-                if has_step_log and files_base
-                else "-"
-            )
             pr_cell = f"**{len(step_pr)}**" if step_pr else "0"
             gate_lines.append(
-                f"| **{sname}** | {desc_map.get(sname, sname)} | {st_text} | {pr_cell} | {len(step_repo)} | {fmt_dur(dur_s)} | {log_cell} |"
+                f"| **{sname}** | {desc_map.get(sname, sname)} | {st_text} | {pr_cell} | {len(step_repo)} | {fmt_dur(dur_s)} |"
             )
 
             for it in step_pr:
                 bg_pr_items.append((sname, it))
             if step_repo:
                 bg_repo_steps.append((sname, len(step_pr), step_repo))
-
-        if files_base:
-            bg_links = []
-            for fname, label in [
-                ("report.md", "report.md（预览）"),
-                ("report.json", "report.json"),
-                ("report.sarif.json", "SARIF"),
-                ("junit.xml", "JUnit XML"),
-            ]:
-                if os.path.isfile(os.path.join(out_dir, fname)):
-                    bg_links.append(f"[{label}]({files_base}/botgate/{fname})")
-            if bg_links:
-                gate_lines.extend(["", f"📄 **BotGate 报告附件**：{' ｜ '.join(bg_links)}"])
 
         if bg_pr_items:
             gate_lines.extend([
@@ -353,7 +258,7 @@ try:
                     f"- {icon} **{sname}** `{it['loc']}` **`[{it['code']}]`** `{it['message']}`"
                 )
             if len(bg_pr_items) > 100:
-                gate_lines.append(f"- *（另有 {len(bg_pr_items) - 100} 项请查看构建产物 `report.json`）*")
+                gate_lines.append(f"- *（另有 {len(bg_pr_items) - 100} 项请查看已保存的 `report.json` 日志文件）*")
 
         for sname, pr_cnt, repo_items in bg_repo_steps:
             total_cnt = pr_cnt + len(repo_items)
@@ -372,7 +277,7 @@ try:
                     icon = "🔴" if it["level"] == "error" else "🟡"
                     gate_lines.append(f"- {icon} `{it['loc']}` — `{it['message']}`")
                 if len(group) > 150:
-                    gate_lines.append(f"- *（该规则另有 {len(group) - 150} 项，完整列表见产物 `botgate/report.json`）*")
+                    gate_lines.append(f"- *（该规则另有 {len(group) - 150} 项，完整列表见已保存的 `report.json`）*")
                 gate_lines.append("")
             gate_lines.append("</details>")
     else:
@@ -454,12 +359,6 @@ try:
                 val_str = fmt_val(item.get("value"), unit, mid)
                 t_str, st_str = fmt_target(mid, unit)
                 metric_lines.append(f"| **{label}** | `{val_str}` | {t_str} | {st_str} |")
-
-            if files_base:
-                metric_lines.extend([
-                    "",
-                    f"📄 **BotMetric 度量报告**：[在线预览 metric.json]({files_base}/botgate/metric.json) ｜ [下载 metric.json]({files_base}/botgate/metric.json?download=1)",
-                ])
 
             def describe_finding(fitem):
                 code = str(fitem.get("code") or "METRIC")
@@ -578,7 +477,7 @@ try:
                     for f in grp[:150]:
                         metric_lines.append(f"- `{f['loc']}` — {f['desc']}")
                     if len(grp) > 150:
-                        metric_lines.append(f"- *（另有 {len(grp) - 150} 项，完整列表见产物 `botgate/metric.json`）*")
+                        metric_lines.append(f"- *（另有 {len(grp) - 150} 项，完整列表见已保存的 `metric.json`）*")
                     metric_lines.extend(["", "</details>"])
 
             sections.append("\n".join(metric_lines).strip())
@@ -590,24 +489,9 @@ try:
     if summary_text:
         full_summary = f"{header}\n\n{summary_text}"
         print(full_summary)
-        if summary_path:
-            with open(summary_path, "w", encoding="utf-8") as fh:
-                fh.write(full_summary + "\n")
+        subprocess.run(["saveReport"], input=full_summary, text=True, check=False)
 except Exception as exc:
     print(f"Warning: non-blocking BotGate summary generation failed: {exc}")
 PY
-if [[ -n ${CI_ARTIFACT_DIR:-} ]]; then
-    mkdir -p "${CI_ARTIFACT_DIR}/botgate"
-    for f in report.json report.md metric.json report.sarif.json junit.xml; do
-        if [[ -f "${GATE_OUT_DIR}/${f}" ]]; then
-            cp -a "${GATE_OUT_DIR}/${f}" "${CI_ARTIFACT_DIR}/botgate/"
-        fi
-    done
-    if [[ -d "${GATE_OUT_DIR}/logs" ]]; then
-        mkdir -p "${CI_ARTIFACT_DIR}/botgate/logs"
-        cp -a "${GATE_OUT_DIR}/logs/." "${CI_ARTIFACT_DIR}/botgate/logs/"
-    fi
-    chmod -R u+rwX,go+rX "${CI_ARTIFACT_DIR}/botgate" || true
-fi
 
 exit 0
