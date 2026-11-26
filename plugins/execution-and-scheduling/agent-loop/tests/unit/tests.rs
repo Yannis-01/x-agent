@@ -5,9 +5,6 @@ use agent_contracts::{CancellationToken, ErrorCategory, TurnId, TurnState};
 
 #[path = "tests/execution.rs"]
 mod execution;
-#[cfg(feature = "cordis")]
-#[path = "tests/plugin.rs"]
-mod plugin;
 
 #[test]
 fn transitions_increment_version_and_reject_invalid_edges() {

@@ -339,43 +339,60 @@ CodeAgent/
 
 ##### 模块详细职责
 
-以下按逻辑职责说明模块，实际目录归属以插件边界文档和 Workspace 清单为准。实现状态以现有代码为准，规划模块单独标注。
+以下按实际物理归属说明职责；业务逻辑视图、L0 契约与 Rust crate 不要求一一对应。
 
-###### `docs/`｜设计文档
-
-架构文档维护模块边界、依赖方向和架构决策。详细设计定义接口、数据模型、状态机和失败语义。专项文档描述插件、客户端、安全、持久化、运维与交付。详细设计的入口和对应关系见 [详细设计索引](detailed-design-index.md)。
-
-###### 服务端与业务编排插件
+###### `app/`｜进程装配与协议接入
 
 | 模块 | 详细职责 | 协作边界与状态 |
 |---|---|---|
 | `agent-server` | 启动和关闭本机服务，装配内核、状态存储、授权门禁和各类运行时。提供身份认证、HTTP API、SSE / WebSocket 事件传输及运维管理入口，接入 Turn 调度、恢复和副作用派发。 | 当前生产装配入口。把请求交给应用协调器和对应能力，向客户端提供快照与事件。 |
-| `agent-app` | 维护 Session 内存状态、Turn 串行队列和状态转换。处理 Turn 的入队、出队、暂停、恢复与取消，向服务端返回转换结果。 | 已实现并由服务端使用。服务端负责将协调结果接入持久化、外部请求和事件发布。 |
-| `agent-config` | 解析 YAML Profile，校验字段、插件配置和参数约束，比较配置变更，区分原地更新、重启等生效方式，并生成可发布的配置快照。 | 已实现。应用层决定何时激活或回滚配置，持久化由 SQLite 模块承担。 |
-| `agent-recovery` | 根据持久化状态生成恢复计划，识别待恢复或需要人工处理的 Session 与 Turn，并重建应用内存状态和队列。 | 服务恢复使用 `RecoveryService`。只读诊断由独立的 `RecoveryEvidenceService` 提供，故障与脱敏映射由应用侧处理。 |
-| `agent-capability-gateway` | 在能力调用前评估调用上下文、权限、风险和审批要求。处理审批与调用绑定、有效期和撤销，输出可执行、待审批或拒绝的决策。 | 生产授权门禁。规则包提供风险建议，服务端依据 Gateway 决策控制派发。 |
-| `agent-plugin-manager` | 管理插件 Manifest、签名及兼容性校验、依赖解析、安装记录和版本状态。为能力路由选择版本，协调候选版本切换、排空、回滚与撤销。 | 生产由 `PluginManagerPlugin` 直接挂载，Worker / WASI Host 承担实例与调用执行。 |
-| `agent-worker-protocol` | 维护版本化 Protobuf 定义及生成的 gRPC 接口，定义 Worker 握手、调用、取消、健康检查等交互所需的数据结构。 | 已实现。Host 和 Worker 按同一协议通信。 |
-| `agent-worker-host` | 建立 Worker 本机通信和调用会话，处理握手、健康、截止时间、取消、故障分类及 Worker 断连后的调用状态。 | 已有生产接线。底层进程创建、资源限制和终止由执行器适配。 |
-| `agent-wasm-host` | 使用 Wasmtime 加载经验证的 WASM / WASI 插件，建立宿主调用环境，约束插件可用资源，执行能力调用及健康探测。 | 已有生产接线。插件是否获准安装、启用和访问能力由应用层判定。 |
-| `agent-executor` | 提供受控执行适配，处理本机 Worker 进程的启动、隔离资源、终止与回收，并衔接调用结果和副作用校验。 | 已实现本机执行相关适配。接收已完成授权的执行请求。 |
 
-###### `plugins/`｜内置能力实现
+###### `plugins/`｜八个业务领域
+
+| 业务域 | 模块 | 详细职责 | 协作边界与状态 |
+|---|---|---|---|
+| `agent-permissions-and-security` | `agent-approval` | 持久审批端口。 | 代次与资源由插件所有，通过公共端口协作。 |
+| `agent-permissions-and-security` | `agent-capability-gateway` | 在能力调用前评估调用上下文、权限、风险和审批要求。处理审批与调用绑定、有效期和撤销，输出可执行、待审批或拒绝的决策。 | 生产授权门禁。规则包提供风险建议，服务端依据 Gateway 决策控制派发。 |
+| `agent-permissions-and-security` | `agent-plugins-policy` | 封装可独立演进的风险规则实现，将工具调用特征转换为风险评估建议。 | 可信 Rust 启动器可显式装配规则，默认发行入口使用基础授权。规则可提高审批门槛或拒绝，最终授权归 `agent-capability-gateway`。 |
+| `context-management` | `agent-plugins-memory` | 提供基于 SQLite FTS5 的记忆写入和检索，按主体、工作区和会话约束范围，按预算输出引用候选。 | 生产由 `SqliteMemoryPlugin` 通过 `MemoryService` 向 `TurnRunner` 提供能力。动态 `memory.rank` 接入候选排序。 |
+| `context-management` | `agent-sessions` | 会话创建、分支、生命周期、删除、导出及读取端口。 | 代次与资源由插件所有，通过公共端口协作。 |
+| `context-management` | `agent-turn-storage` | Turn 上下文、原子迁移和快照端口。 | 代次与资源由插件所有，通过公共端口协作。 |
+| `execution-and-scheduling` | `agent-app` | 维护 Session 内存状态、Turn 串行队列和状态转换。处理 Turn 的入队、出队、暂停、恢复与取消，向服务端返回转换结果。 | 已实现并由服务端使用。服务端负责将协调结果接入持久化、外部请求和事件发布。 |
+| `execution-and-scheduling` | `agent-background` | 后台维护、刷新、通知投递及监督的生命周期。 | 代次与资源由插件所有，通过公共端口协作。 |
+| `execution-and-scheduling` | `agent-effects` | 副作用账本、产物派发、证明和排空。 | 代次与资源由插件所有，通过公共端口协作。 |
+| `execution-and-scheduling` | `agent-loop` | 执行单个 Turn 的模型与工具调用循环，管理执行状态、停止条件、预算和用量，通过执行端口请求模型及工具能力。 | 本 crate 提供原生 `KernelPlugin`。执行核心支持独立文本模式，生产通过 `KernelService` 注入能力。Session 队列、审批决策与持久化由对应服务端插件处理。 |
+| `execution-and-scheduling` | `agent-recovery` | 根据持久化状态生成恢复计划，识别待恢复或需要人工处理的 Session 与 Turn，并重建应用内存状态和队列。 | 服务恢复使用 `RecoveryService`。只读诊断由独立的 `RecoveryEvidenceService` 提供，故障与脱敏映射由应用侧处理。 |
+| `execution-and-scheduling` | `agent-scheduler` | 调度任务的启动、停止及排空。 | 代次与资源由插件所有，通过公共端口协作。 |
+| `infrastructure` | `agent-config` | 解析 YAML Profile，校验字段、插件配置和参数约束，比较配置变更，区分原地更新、重启等生效方式，并生成可发布的配置快照。 | 已实现。应用层决定何时激活或回滚配置，持久化由 SQLite 模块承担。 |
+| `infrastructure` | `agent-executor` | 提供受控执行适配，处理本机 Worker 进程的启动、隔离资源、终止与回收，并衔接调用结果和副作用校验。 | 已实现本机执行相关适配。接收已完成授权的执行请求。 |
+| `infrastructure` | `agent-identity` | Core 本机设备、令牌、nonce 与 CSRF。 | 代次与资源由插件所有，通过公共端口协作。 |
+| `infrastructure` | `agent-maintenance` | 维护确认、停写、排空、快照及恢复接纳。 | 代次与资源由插件所有，通过公共端口协作。 |
+| `infrastructure` | `agent-storage-sqlite` | 实现 Session、消息、Turn、领域事件、审批与调用账本的持久化，维护事务和事件序列。提供迁移、快照、备份、WAL 归档、恢复扫描与附件清理所需的存储操作。 | 生产通过 `PersistenceService` 装配 `SqliteStore`。恢复计划、定时调度和副作用派发由应用侧负责。 |
+| `infrastructure` | `agent-wasm-host` | 使用 Wasmtime 加载经验证的 WASM / WASI 插件，建立宿主调用环境，约束插件可用资源，执行能力调用及健康探测。 | 已有生产接线。插件是否获准安装、启用和访问能力由应用层判定。 |
+| `infrastructure` | `agent-worker-host` | 建立 Worker 本机通信和调用会话，处理握手、健康、截止时间、取消、故障分类及 Worker 断连后的调用状态。 | 已有生产接线。底层进程创建、资源限制和终止由执行器适配。 |
+| `interfaces-and-services` | `agent-edge` | 本机传输的生命周期。 | 代次与资源由插件所有，通过公共端口协作。 |
+| `interfaces-and-services` | `agent-events` | 持久事实读取与对外事件接入。 | 代次与资源由插件所有，通过公共端口协作。 |
+| `interfaces-and-services` | `agent-notifications` | 对外通知收件箱端口。 | 代次与资源由插件所有，通过公共端口协作。 |
+| `model-management` | `agent-plugins-model` | 将内核的统一模型请求转换为 OpenAI-compatible 请求，处理流式响应，归一化文本、工具调用、用量和错误。 | 已接入生产。应用层装配模型适配器并提供调用所需配置与凭据。 |
+| `observability` | `agent-observability` | 工具及存储度量出口。 | 代次与资源由插件所有，通过公共端口协作。 |
+| `tools-and-extensions` | `agent-plugin-manager` | 管理插件 Manifest、签名及兼容性校验、依赖解析、安装记录和版本状态。为能力路由选择版本，协调候选版本切换、排空、回滚与撤销。 | 生产由 `PluginManagerPlugin` 直接挂载，Worker / WASI Host 承担实例与调用执行。 |
+| `tools-and-extensions` | `agent-plugins-tool` | 提供独立的工具描述和目录实现，维护工具名称、输入 Schema 和显式处理器绑定。 | 生产通过 `ToolGatewayPlugin` 绑定既有门禁。工具目录也可作为独立 Service 发布，调用仍经过授权及执行路径。 |
+
+###### `commons/`｜公共契约与通用基础设施
 
 | 模块 | 详细职责 | 协作边界与状态 |
 |---|---|---|
-| `agent-plugins-model` | 将内核的统一模型请求转换为 OpenAI-compatible 请求，处理流式响应，归一化文本、工具调用、用量和错误。 | 已接入生产。应用层装配模型适配器并提供调用所需配置与凭据。 |
-| `agent-plugins-tool` | 提供独立的工具描述和目录实现，维护工具名称、输入 Schema 和显式处理器绑定。 | 生产通过 `ToolGatewayPlugin` 绑定既有门禁。工具目录也可作为独立 Service 发布，调用仍经过授权及执行路径。 |
-| `agent-plugins-memory` | 提供基于 SQLite FTS5 的记忆写入和检索，按主体、工作区和会话约束范围，按预算输出引用候选。 | 生产由 `SqliteMemoryPlugin` 通过 `MemoryService` 向 `TurnRunner` 提供能力。动态 `memory.rank` 接入候选排序。 |
-| `agent-plugins-policy` | 封装可独立演进的风险规则实现，将工具调用特征转换为风险评估建议。 | 可信 Rust 启动器可显式装配规则，默认发行入口使用基础授权。规则可提高审批门槛或拒绝，最终授权归 `agent-capability-gateway`。 |
-| `agent-storage-sqlite` | 实现 Session、消息、Turn、领域事件、审批与调用账本的持久化，维护事务和事件序列。提供迁移、快照、备份、WAL 归档、恢复扫描与附件清理所需的存储操作。 | 生产通过 `PersistenceService` 装配 `SqliteStore`。恢复计划、定时调度和副作用派发由应用侧负责。 |
-
-###### `kernel/`｜Agent 内核、公共契约与进程内运行时
-
-| 模块 | 详细职责 | 协作边界与状态 |
-|---|---|---|
-| `agent-loop` | 执行单个 Turn 的模型与工具调用循环，管理执行状态、停止条件、预算和用量，通过执行端口请求模型及工具能力。 | 本 crate 提供原生 `KernelPlugin`。执行核心支持独立文本模式，生产通过 `KernelService` 注入能力。Session 队列、审批决策与持久化由对应服务端插件处理。 |
 | `agent-contracts` | 定义跨 crate 共享的标识、DTO、事件、错误、调用上下文和公共 Trait，包括 Session、任务状态及事件存储接口。 | 已实现。为内核、应用、插件与消费端共享业务语义，传输适配由相应协议模块提供。 |
+| `agent-service-contracts` | 定义不携带具体实现的进程内 Service 句柄。 | 消费者依赖 L0，实例和代次由插件持有。 |
+| `agent-wire` | 公共 HTTP 请求、错误和原始事件 DTO。 | 只依赖 serde/serde_json；宿主投影与 SDK 策略留在各自适配层。 |
+| `agent-runtime-activity` | 共享接纳租约、暂停代次和排空机制。 | 通用机制，不依赖业务实现。 |
+| `agent-runtime-health` | 共享健康窗口、基线和熔断机制。 | 通用机制，不依赖插件或服务端。 |
+| `agent-local-credentials` | 封装本机系统凭据库访问、短期设备令牌和受管服务凭据的读写，处理平台差异。 | 已实现，为客户端与服务端共用的本机适配。客户端读取凭据，服务端的启动与管理入口也使用此 crate 存取凭据。 |
+
+###### `kernel/`｜通用 Cordis 框架
+
+| 模块 | 详细职责 | 协作边界与状态 |
+|---|---|---|
 | `cordis-kernel` | 自研进程内运行时，实现 Plugin 准备与 Fiber 生命周期、类型化 Service 注册与依赖收敛、Event 作用域与分发，以及运行代际资源的归属、取消和清理。 | 已实现。服务端启动入口和运行插件直接依赖本包。 |
 
 ###### `clients/`｜消费端与接入支持
@@ -383,7 +400,6 @@ CodeAgent/
 | 模块 | 详细职责 | 协作边界与状态 |
 |---|---|---|
 | `agent-client-sdk` | 为 Rust 消费端封装公开 API、认证、会话与 Turn 操作、审批、事件订阅与续订，以及插件和维护操作。 | 已实现，TUI 使用 SDK。Web 可直接按公开协议接入。 |
-| `agent-local-credentials` | 封装本机系统凭据库访问、短期设备令牌和受管服务凭据的读写，处理平台差异。 | 已实现，为客户端与服务端共用的本机适配。客户端读取凭据，服务端的启动与管理入口也使用此 crate 存取凭据。 |
 | `tui/`（`agent-client-tui`） | 提供逐行终端交互，发送请求、展示模型输出和事件，支持会话选择、Turn 控制和审批操作。 | 已实现，通过 SDK 连接服务端。 |
 | `web/` | 提供浏览器工作台，展示会话、消息、Turn、审批和服务状态，处理浏览器连接认证、事件订阅及断线恢复。 | 已实现，通过 HTTP API 和 SSE / WebSocket 连接服务端。 |
 | `desktop/` | 规划为桌面工作台，负责窗口交互、会话展示、系统通知以及审批和状态入口。 | 后续版本实现，通过公开协议接入，可选用 SDK。 |
@@ -392,24 +408,51 @@ CodeAgent/
 
 ##### 关键编译依赖
 
-下表列出影响模块边界的 Cargo 普通依赖，从源模块指向其直接依赖。目录按职责组织，允许共享基础设施跨目录复用。当前 `agent-server` 依赖 `clients/` 下的本机凭据适配，`agent-storage-sqlite` 依赖 `app/` 下的配置模块。消费端通过公开协议接入服务端。
+下表根据当前 Cargo 清单列出工作区内的普通/构建依赖（包含可选的 Cordis 接入），不列外部库或测试夹具。插件通过 commons/contracts 协作，组合根选择具体实现。
 
-| 源模块 | 直接依赖 |
+| 源模块 | 工作区内直接依赖 |
 |---|---|
-| `agent-app` | `agent-loop`、`agent-contracts` |
-| `agent-loop` | `agent-contracts` |
-| `agent-server` | `agent-app`、`agent-loop`、`agent-capability-gateway`、`agent-storage-sqlite`、`cordis-kernel`、`agent-plugin-manager`、`agent-worker-host`、`agent-wasm-host`、`agent-executor`、`agent-plugins-model`、`agent-plugins-memory`、`agent-plugins-tool`、`agent-recovery`、`agent-local-credentials` |
-| `cordis-kernel` | `tokio`、`futures-util`、`thiserror` |
-| `agent-executor` | `agent-worker-host`、`agent-worker-protocol`、`agent-plugin-manager`、`agent-config` |
-| `agent-worker-host` | `agent-worker-protocol`、`agent-plugin-manager`、`agent-config` |
-| `agent-wasm-host` | `agent-plugin-manager`、`agent-contracts` |
-| `agent-plugins-model` | `agent-loop`、`agent-contracts` |
-| `agent-plugins-memory` | `agent-storage-sqlite`、`agent-contracts` |
-| `agent-storage-sqlite` | `agent-config` |
-| `agent-recovery` | `agent-app`、`agent-storage-sqlite`、`agent-contracts` |
+| `agent-app` | `agent-contracts`、`agent-service-contracts`、`cordis-kernel` |
+| `agent-approval` | `agent-contracts`、`agent-service-contracts`、`cordis-kernel` |
+| `agent-background` | `agent-service-contracts`、`cordis-kernel` |
+| `agent-capability-gateway` | `agent-contracts`、`agent-service-contracts`、`cordis-kernel` |
+| `agent-client-sdk` | `agent-contracts`、`agent-local-credentials`、`agent-wire` |
 | `agent-client-tui` | `agent-client-sdk`、`agent-contracts`、`agent-local-credentials` |
+| `agent-config` | `agent-contracts`、`agent-service-contracts`、`cordis-kernel` |
+| `agent-contracts` | 无 |
+| `agent-edge` | `agent-edge-contracts`、`cordis-kernel` |
+| `agent-edge-contracts` | `cordis-kernel` |
+| `agent-effects` | `agent-contracts`、`agent-service-contracts`、`cordis-kernel` |
+| `agent-events` | `agent-contracts`、`agent-service-contracts`、`cordis-kernel` |
+| `agent-executor` | `agent-contracts`、`agent-service-contracts`、`agent-worker-host-contracts`、`agent-worker-protocol`、`cordis-kernel` |
+| `agent-identity` | `agent-contracts`、`agent-service-contracts`、`cordis-kernel` |
+| `agent-local-credentials` | 无 |
+| `agent-loop` | `agent-contracts`、`agent-service-contracts`、`cordis-kernel` |
+| `agent-maintenance` | `agent-contracts`、`agent-runtime-activity`、`agent-service-contracts`、`cordis-kernel` |
+| `agent-notifications` | `agent-contracts`、`agent-service-contracts`、`cordis-kernel` |
+| `agent-observability` | `agent-contracts`、`agent-service-contracts`、`cordis-kernel` |
+| `agent-plugin-manager` | `agent-contracts`、`agent-runtime-health`、`cordis-kernel` |
+| `agent-plugins-memory` | `agent-contracts`、`agent-service-contracts`、`cordis-kernel` |
+| `agent-plugins-model` | `agent-contracts`、`agent-service-contracts`、`cordis-kernel` |
+| `agent-plugins-policy` | `agent-contracts`、`agent-service-contracts`、`cordis-kernel` |
+| `agent-plugins-tool` | `agent-contracts`、`agent-service-contracts`、`cordis-kernel` |
+| `agent-recovery` | `agent-contracts`、`agent-service-contracts`、`cordis-kernel` |
+| `agent-runtime-activity` | 无 |
+| `agent-runtime-health` | `agent-contracts` |
+| `agent-scheduler` | `agent-service-contracts`、`cordis-kernel` |
+| `agent-server` | `agent-app`、`agent-approval`、`agent-background`、`agent-capability-gateway`、`agent-config`、`agent-contracts`、`agent-edge`、`agent-edge-contracts`、`agent-effects`、`agent-events`、`agent-executor`、`agent-identity`、`agent-local-credentials`、`agent-loop`、`agent-maintenance`、`agent-notifications`、`agent-observability`、`agent-plugin-manager`、`agent-plugins-memory`、`agent-plugins-model`、`agent-plugins-policy`、`agent-plugins-tool`、`agent-recovery`、`agent-runtime-activity`、`agent-scheduler`、`agent-service-contracts`、`agent-sessions`、`agent-storage-sqlite`、`agent-turn-storage`、`agent-wasm-host`、`agent-wire`、`agent-worker-host`、`agent-worker-host-contracts`、`agent-worker-protocol`、`cordis-kernel` |
+| `agent-service-contracts` | `agent-contracts`、`agent-runtime-activity`、`cordis-kernel` |
+| `agent-sessions` | `agent-contracts`、`agent-service-contracts`、`cordis-kernel` |
+| `agent-storage-sqlite` | `agent-contracts`、`agent-service-contracts`、`cordis-kernel` |
+| `agent-turn-storage` | `agent-contracts`、`agent-service-contracts`、`cordis-kernel` |
+| `agent-wasm-host` | `agent-contracts`、`agent-runtime-health`、`cordis-kernel` |
+| `agent-wire` | 无 |
+| `agent-worker-host` | `agent-contracts`、`agent-runtime-health`、`agent-service-contracts`、`agent-worker-host-contracts`、`agent-worker-protocol`、`cordis-kernel` |
+| `agent-worker-host-contracts` | `agent-contracts`、`agent-service-contracts`、`agent-worker-protocol`、`cordis-kernel` |
+| `agent-worker-protocol` | 无 |
+| `cordis-kernel` | 无 |
 
-TUI 通过 SDK 连接服务端，Web 通过公开的 HTTP API 和 SSE / WebSocket 事件流连接同一服务端。TUI 和 SDK 对 `agent-server` 的引用属于测试依赖。
+TUI 和 SDK 对服务端、存储等实现的引用仅用于集成测试。
 
 ##### 自研 Cordis 运行时
 

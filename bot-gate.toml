@@ -36,7 +36,7 @@ supply-chain = 300
 
 [custom]
 mode = "explicit"
-tasks = ["test-layout", "schema-contracts"]
+tasks = ["test-layout", "plugin-boundaries", "schema-contracts", "proto-contracts"]
 
 [[tasks]]
 name = "test-layout"
@@ -48,6 +48,20 @@ timeout = 120
 [[tasks]]
 name = "schema-contracts"
 program = "python3"
-args = ["-B", "-m", "unittest", "discover", "-s", "schemas/tests"]
+args = ["-B", "-m", "unittest", "discover", "-s", "commons/contracts/schemas/tests"]
+blocking = true
+timeout = 180
+
+[[tasks]]
+name = "proto-contracts"
+program = "python3"
+args = ["-B", "-m", "unittest", "discover", "-s", "commons/contracts/proto/tests"]
+blocking = true
+timeout = 180
+
+[[tasks]]
+name = "plugin-boundaries"
+program = "python3"
+args = ["-B", "scripts/check_plugin_boundaries.py"]
 blocking = true
 timeout = 180

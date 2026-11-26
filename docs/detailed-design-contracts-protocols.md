@@ -616,10 +616,10 @@ Wasmtime Host 只开放 Manifest 和 Policy 允许的导入函数。每个实例
 目录固定为：
 
 ```text
-schemas/codeagent/v1/common/*.schema.json
-schemas/codeagent/v1/plugin/*.schema.json
-schemas/codeagent/v1/worker/*.schema.json
-schemas/codeagent/v1/client/*.schema.json
+commons/contracts/schemas/codeagent/v1/common/*.schema.json
+commons/contracts/schemas/codeagent/v1/plugin/*.schema.json
+commons/contracts/schemas/codeagent/v1/worker/*.schema.json
+commons/contracts/schemas/codeagent/v1/client/*.schema.json
 ```
 
 每个 Schema 必须包含 `$id`、`$schema`、`title`、`version`、`type`、`required`、`properties`、`additionalProperties` 和 `x-codeagent-compatibility`。首版 DTO 严格拒绝未知字段。新增字段必须可选，删除字段需要主版本升级。

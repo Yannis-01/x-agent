@@ -15,6 +15,9 @@ subtle = "2"
 tokio = { version = "1", features = ["rt", "sync", "macros"] }
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 
+[dev-dependencies]
+tokio = { version = "1", features = ["time"] }
+
 [package.metadata.codeagent]
 domain = "infrastructure"
 logical_plugins = ["updates_and_operations"]

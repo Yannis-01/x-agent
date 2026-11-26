@@ -21,6 +21,7 @@ class ReleaseBuild(unittest.TestCase):
             "schemas/codeagent/v1/common/EventEnvelope.schema.json": ROOT / schema,
         })
         self.assertIn("commons/contracts/proto/codeagent/v1", listing.call_args.args)
+        self.assertIn("commons/contracts/schemas/codeagent/v1", listing.call_args.args)
 
     def test_cargo_outputs_come_from_binary_artifacts_for_expected_packages(self):
         targets = {

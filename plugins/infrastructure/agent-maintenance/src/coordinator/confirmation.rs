@@ -33,6 +33,12 @@ impl Candidate {
 }
 
 impl Confirmations {
+    pub(crate) async fn retire(&self, activity: &agent_runtime_activity::DetachedWrites) {
+        activity.pause();
+        activity.wait_for_idle().await;
+        self.clear();
+    }
+
     pub(crate) fn prepare(
         &self,
         action: Action,

@@ -21,5 +21,5 @@ Schema 使用 Draft 2020-12。仓库内相对路径对应稳定的 `$id`。校�
 在工作区根目录执行注册表结构和本地引用测试。
 
 ```powershell
-python -B -m unittest discover -s schemas/tests
+python -B -m unittest discover -s commons/contracts/schemas/tests
 ```

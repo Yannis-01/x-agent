@@ -54,9 +54,7 @@ impl Plugin for ControlPlugin {
         let confirmations = control.confirmations.clone();
         ctx.effect(move || async move {
             // 不撤销已接纳的事务或特权写。停写与持久阶段仍由原命令决定。
-            activity.pause();
-            activity.wait_for_idle().await;
-            confirmations.clear();
+            confirmations.retire(&activity).await;
             Ok::<(), Infallible>(())
         })
         .map_err(io::Error::other)?;

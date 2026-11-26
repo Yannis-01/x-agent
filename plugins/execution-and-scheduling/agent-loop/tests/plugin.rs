@@ -1,5 +1,7 @@
 //! 验证 Kernel 的最小执行能力以及 Cordis 装配的代次约束。
 
+#![cfg(feature = "cordis")]
+
 use agent_contracts::{CallContext, ErrorCategory, TurnState};
 use cordis_kernel::{
     ApplyContext, FiberHandle, FiberState, InjectSpec, Plugin, PreparedPlugin, Runtime, Service,
@@ -14,7 +16,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::{
+use agent_loop::{
     Budget, EmptyToolGateway, Kernel, KernelContext, KernelLimits, KernelMessage,
     KernelModelProvider, KernelModelRequest, KernelOutcome, KernelPlugin, KernelPrerequisite,
     KernelService, KernelTextGateway, KernelTurnInput, ModelAction, ModelReply, ModelUsage,
@@ -23,7 +25,7 @@ use crate::{
 
 #[tokio::test]
 async fn standalone_text_plugin_needs_only_the_selected_model_for_a_turn() {
-    use crate::{TextKernelPlugin, TextKernelService};
+    use agent_loop::{TextKernelPlugin, TextKernelService};
 
     let runtime = Runtime::new(tokio::runtime::Handle::current());
     let context = runtime.context();

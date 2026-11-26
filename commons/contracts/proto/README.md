@@ -17,7 +17,7 @@ Worker 消息字段编号与[接口与协议详细设计 §8](../../../docs/deta
 
 ```powershell
 cargo test -p agent-worker-protocol --locked --offline
-python -B -m unittest discover -s proto/tests
+python -B -m unittest discover -s commons/contracts/proto/tests
 ```
 
 Rust 测试涵盖固定字段的 wire 字节、可选字段、描述符一致性及内存 gRPC 握手和流式调用。Python 测试检查结构兼容性，找到支持 proto3 optional 的 `protoc` 时还会编译 schema 并验证 nonce 的 wire 字节。

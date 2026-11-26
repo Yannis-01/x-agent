@@ -815,33 +815,35 @@ Secret 引用只记录名称和版本，不记录密钥值。配置摘要使用�
 
 ### Crate 划分
 
-源码目录为 `app/`、`plugins/`、`kernel/` 和 `clients/`，模块归属见 [开发视图](codeagent-architecture.md#372-开发视图)。现有 Workspace 成员在根 `Cargo.toml` 中声明。
+源码目录为 `app/`、`plugins/`、`commons/`、`kernel/` 和 `clients/`，模块归属见 [开发视图](codeagent-architecture.md#372-开发视图)。现有 Workspace 成员在根 `Cargo.toml` 中声明。
 
 | Crate | 责任 | 依赖边界 |
 |---|---|---|
-| `agent-contracts` | 公共 Service、Event、Turn、错误和 DTO | 不依赖具体插件实现 |
-| `agent-loop` | 独立执行核心及目标 `KernelPlugin` | 当前编译依赖 `agent-contracts`。目标插件发布 `KernelService`，核心通过执行端口接收选定能力 |
-| `agent-app` | Session、Turn、队列、取消和应用协调 | 编译依赖 `agent-loop` 和 `agent-contracts`，服务端负责装配存储 |
-| `agent-storage-sqlite` | SQLite、WAL、事件、快照、恢复扫描和 FTS5 | 独立存储边界，不依赖 app |
-| `agent-capability-gateway` | 能力鉴权、权限白名单、Policy、风险和审批门禁 | 只依赖标准库和错误模型，可被 app/server/executor 复用 |
-| `agent-plugin-manager` | ZIP 插件包、Manifest、签名、版本和蓝绿切换 | 目标提供可信 `PluginManagerPlugin` 和应用层管理及路由 Service |
-| `agent-worker-protocol` | Worker V1 Protobuf 消息、gRPC 代码和描述符 | 协议层，不依赖进程生命周期 |
-| `agent-worker-host` | 本机 Worker IPC、握手、调用、取消和资源状态 | 依赖 Worker 协议，不直接访问应用数据库 |
-| `agent-wasm-host` | Wasmtime 模块与组件校验、燃料、内存、并发和时限 | 支持无宿主导入的 Core Wasm 与受限 WASI P2 文本能力 |
-| `agent-executor` | 受控执行适配和本机 Worker 进程生命周期 | 复用 `agent-worker-host`，WASI 使用 `agent-wasm-host` |
-| `agent-recovery` | 启动恢复扫描、RecoveryPlan 和 AppState 重建 | 已实现独立 crate，当前生产服务端维护自己的恢复接线 |
-| `agent-server` | 本机装配、HTTP/SSE/WebSocket、持久事件、设备引导、插件清单、隔离宿主和维护 | 启动入口直接使用自研 `cordis-kernel`，运行组件发布类型化 Service |
-| `agent-config` | 严格 YAML Profile、覆盖校验、配置快照和变更策略 | 不依赖运行时或服务器 |
-| `cordis-kernel` | 自研进程内 Plugin / Fiber、Service、Event 和代际资源管理 | 已实现，位于 `kernel/cordis-kernel/`。业务插件直接依赖本包，按 [运行时主设计](plugin-runtime-architecture.md) 实现 |
-| `agent-plugins-model` | 本机回环 OpenAI-compatible Provider | 已实现，依赖 contracts、Kernel Provider Trait 和 HTTP 传输 |
+| `agent-contracts` | 领域端口、标识、事件、Turn、错误和 DTO | 无工作区内依赖 |
+| `agent-service-contracts` | 不携带实现的进程内 Service 句柄 | `agent-contracts`、`agent-runtime-activity`、`cordis-kernel` |
+| `agent-wire` | 公开 HTTP、错误和原始事件 DTO | 无工作区内依赖 |
+| `agent-loop` | 独立执行核心及目标 `KernelPlugin` | `agent-contracts`、`agent-service-contracts`、`cordis-kernel` |
+| `agent-app` | Session、Turn、队列、取消和应用协调 | `agent-contracts`、`agent-service-contracts`、`cordis-kernel` |
+| `agent-storage-sqlite` | SQLite、WAL、事件、快照、恢复扫描和 FTS5 | `agent-contracts`、`agent-service-contracts`、`cordis-kernel` |
+| `agent-capability-gateway` | 能力鉴权、权限白名单、Policy、风险和审批门禁 | `agent-contracts`、`agent-service-contracts`、`cordis-kernel` |
+| `agent-plugin-manager` | ZIP 插件包、Manifest、签名、版本和蓝绿切换 | `agent-contracts`、`agent-runtime-health`、`cordis-kernel` |
+| `agent-worker-protocol` | Worker V1 Protobuf 消息、gRPC 代码和描述符 | 无工作区内依赖 |
+| `agent-worker-host` | 本机 Worker IPC、握手、调用、取消和资源状态 | `agent-contracts`、`agent-runtime-health`、`agent-service-contracts`、`agent-worker-host-contracts`、`agent-worker-protocol`、`cordis-kernel` |
+| `agent-wasm-host` | Wasmtime 模块与组件校验、燃料、内存、并发和时限 | `agent-contracts`、`agent-runtime-health`、`cordis-kernel` |
+| `agent-executor` | 受控执行适配和本机 Worker 进程生命周期 | `agent-contracts`、`agent-service-contracts`、`agent-worker-host-contracts`、`agent-worker-protocol`、`cordis-kernel` |
+| `agent-recovery` | 启动恢复扫描、RecoveryPlan 和 AppState 重建 | `agent-contracts`、`agent-service-contracts`、`cordis-kernel` |
+| `agent-server` | 本机装配、HTTP/SSE/WebSocket、持久事件、设备引导、插件清单、隔离宿主和维护 | `agent-app`、`agent-approval`、`agent-background`、`agent-capability-gateway`、`agent-config`、`agent-contracts`、`agent-edge`、`agent-edge-contracts`、`agent-effects`、`agent-events`、`agent-executor`、`agent-identity`、`agent-local-credentials`、`agent-loop`、`agent-maintenance`、`agent-notifications`、`agent-observability`、`agent-plugin-manager`、`agent-plugins-memory`、`agent-plugins-model`、`agent-plugins-policy`、`agent-plugins-tool`、`agent-recovery`、`agent-runtime-activity`、`agent-scheduler`、`agent-service-contracts`、`agent-sessions`、`agent-storage-sqlite`、`agent-turn-storage`、`agent-wasm-host`、`agent-wire`、`agent-worker-host`、`agent-worker-host-contracts`、`agent-worker-protocol`、`cordis-kernel` |
+| `agent-config` | 严格 YAML Profile、覆盖校验、配置快照和变更策略 | `agent-contracts`、`agent-service-contracts`、`cordis-kernel` |
+| `cordis-kernel` | 自研进程内 Plugin / Fiber、Service、Event 和代际资源管理 | 无工作区内依赖 |
+| `agent-plugins-model` | 本机回环 OpenAI-compatible Provider | `agent-contracts`、`agent-service-contracts`、`cordis-kernel` |
 | `agent-plugins-provider-*` | 其它模型或服务 Provider | 规划独立 Crate，依赖 contracts，不反向依赖 Server |
-| `agent-plugins-tool` | 工具 Schema、目录及显式处理器适配 | 通过 `ToolGatewayPlugin` 发布产品门禁并接入生产 |
-| `agent-plugins-memory` | SQLite FTS5 记忆读写和检索候选 | 通过真正可替换的 `MemoryService` 接入生产，默认 SQLite FTS5，动态 `memory.rank` 扩展排序 |
-| `agent-plugins-policy` | 独立的风险规则建议 | 可信 Rust 启动器可显式装配，默认发行入口未启用规则包。最终授权由 `agent-capability-gateway` 执行 |
+| `agent-plugins-tool` | 工具 Schema、目录及显式处理器适配 | `agent-contracts`、`agent-service-contracts`、`cordis-kernel` |
+| `agent-plugins-memory` | SQLite FTS5 记忆读写和检索候选 | `agent-contracts`、`agent-service-contracts`、`cordis-kernel` |
+| `agent-plugins-policy` | 独立的风险规则建议 | `agent-contracts`、`agent-service-contracts`、`cordis-kernel` |
 | `agent-plugins-storage-*` | 其它 Storage 后端适配器 | 规划独立 Crate，必须复用 Storage Trait 和恢复约束 |
-| `agent-client-sdk` | 本机 Rust SDK、命令行、消息投影和公开协议适配 | 运行时只依赖公开协议 |
-| `agent-client-tui` | 逐行终端会话、Turn 控制、答复和事件订阅 | 位于 `clients/tui`，通过 SDK 使用 HTTP 和 SSE 或 WebSocket |
-| `agent-local-credentials` | CLI/TUI 及服务端受管入口共用的本机凭据库适配 | 位于 `clients/`，服务端也直接依赖该 crate |
+| `agent-client-sdk` | 本机 Rust SDK、命令行、消息投影和公开协议适配 | `agent-contracts`、`agent-local-credentials`、`agent-wire` |
+| `agent-client-tui` | 逐行终端会话、Turn 控制、答复和事件订阅 | `agent-client-sdk`、`agent-contracts`、`agent-local-credentials` |
+| `agent-local-credentials` | CLI/TUI 及服务端受管入口共用的本机凭据库适配 | 无工作区内依赖 |
 
 `agent-plugin-host` 是逻辑组件名称，由 `agent-worker-host`、`agent-executor` 和
 `agent-wasm-host` 承载。Web 工作台位于 `clients/web`，通过公开 HTTP API 和 SSE / WebSocket 消费事件。
