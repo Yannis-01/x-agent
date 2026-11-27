@@ -4,8 +4,8 @@ use crate::{
     Result,
     screen::{Screen, SessionLifecycleAction},
 };
-use agent_client_sdk::Client;
-use agent_contracts::{ApprovalDecisionKind, CancelTurn, CreateSession, ResumeTurn, SessionId};
+use core_contracts::{ApprovalDecisionKind, CancelTurn, CreateSession, ResumeTurn, SessionId};
+use core_sdk::Client;
 use std::{fmt::Write as _, io};
 
 pub enum Startup {

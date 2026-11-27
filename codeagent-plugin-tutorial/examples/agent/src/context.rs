@@ -1,5 +1,5 @@
 use crate::{ToolCall, Workspace};
-use cordis_kernel::Service;
+use cordis_rs::Service;
 
 #[derive(Clone, Debug)]
 pub enum Message {

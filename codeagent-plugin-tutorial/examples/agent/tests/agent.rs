@@ -2,11 +2,11 @@ use codeagent_tutorial_agent::{
     Agent, AgentPlugin, FileTools, Message, Model, Publish, SkillCatalog, ToolCall, ToolsPlugin,
     Workspace,
 };
-use cordis_kernel::{Context, FiberState, PreparedPlugin, Runtime, Service};
+use cordis_rs::{Context, FiberState, PreparedPlugin, Runtime, Service};
 use std::{fs, io};
 use tokio::runtime::Handle;
 
-async fn publish<T: Service>(ctx: &Context, value: T) -> cordis_kernel::FiberHandle {
+async fn publish<T: Service>(ctx: &Context, value: T) -> cordis_rs::FiberHandle {
     ctx.spawn(PreparedPlugin::prepare(Publish::default(), value).unwrap())
         .await
         .unwrap()

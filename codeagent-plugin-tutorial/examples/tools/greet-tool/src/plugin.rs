@@ -1,4 +1,4 @@
-use cordis_kernel::{ApplyContext, InjectSpec, Plugin, ResourceError};
+use cordis_rs::{ApplyContext, InjectSpec, Plugin, ResourceError};
 use std::sync::Arc;
 
 /// Publishes this example's own tool catalog for the active generation.
@@ -6,8 +6,8 @@ pub struct GreetToolPlugin;
 
 impl Plugin for GreetToolPlugin {
     type Config = crate::GreetToolConfig;
-    type Input = Arc<agent_plugins_tool::ToolCatalog>;
-    type PrepareError = agent_plugins_tool::ToolCatalogError;
+    type Input = Arc<codeagent_plugin_tool_execution::ToolCatalog>;
+    type PrepareError = codeagent_plugin_tool_execution::ToolCatalogError;
     type ApplyError = ResourceError;
 
     fn name(&self) -> &str {

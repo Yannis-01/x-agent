@@ -13,7 +13,7 @@
 | 单元 | 位置 | 责任 |
 |---|---|---|
 | CodeAgent Server | 本机用户服务（首版）；工作站或服务器（后续） | API、会话、Turn 和应用协调 |
-| `cordis-kernel`（目标） | 服务端进程内 | 自研运行时提供 Plugin、Fiber、Service、Event 和 Effect |
+| `cordis-rs`（目标） | 服务端进程内 | 自研运行时提供 Plugin、Fiber、Service、Event 和 Effect |
 | 可信运行插件（目标） | 服务端进程内 | 接入、编排、Kernel、授权、存储、能力插件、`PluginManagerPlugin`、Worker / WASI Host |
 | Wasmtime 沙箱 | 服务端进程内，由 WASI Host 托管 | 执行受限第三方 WASI 组件 |
 | Worker | 独立进程（首版）；容器（后续） | 第三方原生插件和高风险执行 |
@@ -37,13 +37,13 @@
 ### 启动
 
 ```text
-校验 Profile 与启动凭据 → 创建 cordis-kernel 并显式挂载可信插件
+校验 Profile 与启动凭据 → 创建 cordis-rs 并显式挂载可信插件
 → 存储与授权 Service 就绪 → 应用编排恢复 Session 和 Turn
 → 管理插件与可用宿主发布已通过校验的能力路由
 → 服务端组装 Web UI/API 路由 → Edge 按就绪或维护状态托管回环监听
 ```
 
-服务端通过自研 `cordis-kernel` 启动插件。公开协议、部署命令和服务就绪语义沿用当前契约。
+服务端通过自研 `cordis-rs` 启动插件。公开协议、部署命令和服务就绪语义沿用当前契约。
 
 ### 停止
 
@@ -70,7 +70,7 @@ Windows 的 Ctrl-C 和向服务进程组定向发送的 Ctrl-Break 均进入服�
 在可信启动器已将访问令牌注入 `CODEAGENT_BEARER_TOKEN` 的环境中，使用以下命令启动本机服务。
 
 ```powershell
-cargo run --locked -p agent-server --bin codeagent-server -- --data-dir <用户专用目录> --bind 127.0.0.1:8765
+cargo run --locked -p codeagent-core --bin codeagent-core -- --data-dir <用户专用目录> --bind 127.0.0.1:8765
 ```
 
 浏览器通过同源 `http://127.0.0.1:8765/ui` 连接，终端通过 `codeagent-client` 连接。服务端在用户目录维护 SQLite 文件、实例锁、状态文件和每日备份。
@@ -444,9 +444,9 @@ GitHub 的独立兼容性工作流接受本仓库 Actions 暂存制品的 run ID
 使用仓库的 `codeagent-plugin-pack` 生成待签字节、组装 ZIP 并调用宿主校验器。输入目录包含 `manifest.yaml`、按运行方式选定的代码资产和声明的配置、状态 Schema。以下命令中的 `plugin.sig` 为发布者使用 Ed25519 私钥对 `plugin.signing-message` 的原始 64 字节签名。
 
 ```text
-cargo run --locked -p agent-plugin-manager --bin codeagent-plugin-pack -- prepare plugin-draft plugin.signing-message
-cargo run --locked -p agent-plugin-manager --bin codeagent-plugin-pack -- assemble plugin-draft plugin.sig <插件公钥十六进制> plugin.zip
-cargo run --locked -p agent-plugin-manager --bin codeagent-plugin-pack -- verify plugin.zip <key-id> <插件公钥十六进制>
+cargo run --locked -p codeagent-plugin-extension-management --bin codeagent-plugin-pack -- prepare plugin-draft plugin.signing-message
+cargo run --locked -p codeagent-plugin-extension-management --bin codeagent-plugin-pack -- assemble plugin-draft plugin.sig <插件公钥十六进制> plugin.zip
+cargo run --locked -p codeagent-plugin-extension-management --bin codeagent-plugin-pack -- verify plugin.zip <key-id> <插件公钥十六进制>
 ```
 
 ### 插件版本认证与复认证

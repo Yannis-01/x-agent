@@ -10,8 +10,8 @@ on:
       - 'Cargo.*'
       - 'plugins/**'
       - 'commons/**'
-      - 'kernel/cordis-kernel/**'
-      - 'app/agent-server/**'
+      - 'crates/cordis/cordis-rs/**'
+      - 'crates/core/runtime/bootstrap/**'
       - 'migrations/**'
   push:
     branches: [main, master]

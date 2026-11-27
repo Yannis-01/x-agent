@@ -1,4 +1,4 @@
-use cordis_kernel::{GenerationCancellation, Service};
+use cordis_rs::{GenerationCancellation, Service};
 use std::{
     fs::{self, File, Metadata},
     io::{self, Read, Write},

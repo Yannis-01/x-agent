@@ -1,6 +1,6 @@
-use agent_plugins_tool::{ToolCatalog, ToolCatalogError};
+use codeagent_plugin_tool_execution::{ToolCatalog, ToolCatalogError};
 use codeagent_tutorial_greet_tool::{GreetToolConfig, GreetToolPlugin};
-use cordis_kernel::{PreparedPlugin, Runtime};
+use cordis_rs::{PreparedPlugin, Runtime};
 use tokio::runtime::Handle;
 
 #[tokio::test]

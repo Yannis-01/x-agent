@@ -1,0 +1,92 @@
+
+[ "package" ]
+"name" = "core-sdk"
+"version" = "0.1.0"
+"edition" = "2024"
+
+[ "dependencies" ]
+
+[ "dependencies"."core-wire" ]
+"path" = "../../wire/core-wire"
+
+[ "dependencies"."core-contracts" ]
+"path" = "../core-contracts"
+
+[ "dependencies"."agent-local-credentials" ]
+"path" = "../../../common/local-credentials"
+
+[ "dependencies"."bytes" ]
+"version" = "1"
+
+[ "dependencies"."futures-util" ]
+"version" = "0.3"
+
+[ "dependencies"."getrandom" ]
+"version" = "0.4"
+
+[ "dependencies"."http" ]
+"version" = "1"
+
+[ "dependencies"."http-body-util" ]
+"version" = "0.1"
+
+[ "dependencies"."hyper" ]
+"version" = "1"
+
+[ "dependencies"."hyper-util" ]
+"version" = "0.1"
+"features" = ["client-legacy", "http1", "tokio"]
+
+[ "dependencies"."semver" ]
+"version" = "1"
+
+[ "dependencies"."serde" ]
+"version" = "1"
+"features" = ["derive"]
+
+[ "dependencies"."serde_json" ]
+"version" = "1"
+
+[ "dependencies"."sha2" ]
+"version" = "0.10"
+
+[ "dependencies"."tempfile" ]
+"version" = "3"
+
+[ "dependencies"."thiserror" ]
+"version" = "2"
+
+[ "dependencies"."tokio" ]
+"version" = "1"
+"features" = ["macros", "net", "rt", "time"]
+
+[ "dependencies"."tokio-tungstenite" ]
+"version" = "0.28"
+
+[ "dependencies"."zeroize" ]
+"version" = "1"
+
+[ "dev-dependencies" ]
+
+[ "dev-dependencies"."codeagent-plugin-configuration-and-feature-flags" ]
+"path" = "../../plugins/infrastructure/configuration-and-feature-flags"
+
+[ "dev-dependencies"."codeagent-plugin-extension-management" ]
+"path" = "../../plugins/tools-and-extensions/extension-management"
+
+[ "dev-dependencies"."core-bootstrap" ]
+"path" = "../../runtime/bootstrap"
+
+[ "dev-dependencies"."codeagent-plugin-session-management" ]
+"path" = "../../plugins/context-management/session-management"
+
+[ "dev-dependencies"."axum" ]
+"version" = "0.8"
+
+[ "dev-dependencies"."ed25519-dalek" ]
+"version" = "2.2"
+
+[ "dev-dependencies"."zip" ]
+"version" = "9.0.5"
+"default-features" = false
+"features" = ["deflate-flate2-zlib-rs"]

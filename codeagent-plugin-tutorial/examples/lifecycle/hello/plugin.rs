@@ -1,5 +1,5 @@
 use crate::greeting::GreetingService;
-use cordis_kernel::{ApplyContext, InjectSpec, Plugin, ResourceError, Service};
+use cordis_rs::{ApplyContext, InjectSpec, Plugin, ResourceError, Service};
 use std::{convert::Infallible, sync::Arc};
 
 impl Service for GreetingService {

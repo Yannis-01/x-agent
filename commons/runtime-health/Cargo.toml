@@ -1,8 +1,0 @@
-[package]
-name = "agent-runtime-health"
-version = "0.1.0"
-edition = "2024"
-license = "MIT"
-
-[dependencies]
-agent-contracts = { path = "../contracts/domain" }

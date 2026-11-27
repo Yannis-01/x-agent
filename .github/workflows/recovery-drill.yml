@@ -12,7 +12,7 @@ on:
       - 'app/**'
       - 'plugins/**'
       - 'kernel/**'
-      - 'clients/agent-client-sdk/**'
+      - 'crates/core/contracts/core-sdk/**'
       - 'commons/**'
       - 'migrations/**'
       - 'scripts/**'

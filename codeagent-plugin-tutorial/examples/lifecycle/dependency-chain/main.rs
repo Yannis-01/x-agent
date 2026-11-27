@@ -6,7 +6,7 @@ mod greeting;
 mod hello;
 mod plugin;
 
-use cordis_kernel::{FiberState, PreparedPlugin, Runtime};
+use cordis_rs::{FiberState, PreparedPlugin, Runtime};
 use events::{EventsPlugin, TickSource};
 use hello::GreetingPlugin;
 use plugin::AnnouncementPlugin;

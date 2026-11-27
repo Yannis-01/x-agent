@@ -1,0 +1,50 @@
+
+[ "package" ]
+"version" = "0.1.0"
+"edition" = "2024"
+"name" = "codeagent-plugin-background-jobs"
+
+[ "package"."metadata" ]
+
+[ "package"."metadata"."codeagent" ]
+"domain" = "execution-and-scheduling"
+"plugin_id" = "background_jobs"
+"logical_plugins" = ["background_jobs"]
+"source_components" = ["agent-background", "agent-scheduler"]
+
+[ "dependencies" ]
+
+[ "dependencies"."core-services" ]
+"path" = "../../../contracts/core-services"
+
+[ "dependencies"."futures-util" ]
+"version" = "0.3"
+
+[ "dependencies"."tokio" ]
+"version" = "1"
+"features" = ["macros", "rt", "sync", "time"]
+
+[ "dependencies"."tracing" ]
+"version" = "0.1"
+"default-features" = false
+"features" = ["std"]
+
+[ "dependencies"."cordis-plugin-sdk" ]
+"path" = "../../../../cordis/cordis-plugin-sdk"
+
+[ "dependencies"."core-contracts" ]
+"path" = "../../../contracts/core-contracts"
+
+[ "dev-dependencies" ]
+
+[ "dev-dependencies"."core-contracts" ]
+"path" = "../../../contracts/core-contracts"
+
+[ "dev-dependencies"."tokio" ]
+"version" = "1"
+"features" = ["macros", "rt", "rt-multi-thread", "test-util"]
+
+[ "dev-dependencies"."tempfile" ]
+"version" = "3"
+
+[ "build-dependencies" ]

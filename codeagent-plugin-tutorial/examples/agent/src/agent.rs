@@ -1,5 +1,5 @@
 use crate::{FileTools, Message, Model, SkillCatalog, ToolCall, model::Action};
-use cordis_kernel::{GenerationCancellation, Service};
+use cordis_rs::{GenerationCancellation, Service};
 use std::{io, sync::Arc};
 
 pub struct Agent {

@@ -1,5 +1,5 @@
 use crate::{Agent, Message, TurnResult};
-use cordis_kernel::{GenerationCancellation, Service};
+use cordis_rs::{GenerationCancellation, Service};
 use std::{collections::VecDeque, io, sync::Arc};
 
 const HISTORY_TURNS: usize = 4;

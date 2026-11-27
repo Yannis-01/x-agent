@@ -1,5 +1,5 @@
 use crate::{Message, ToolCall};
-use cordis_kernel::Service;
+use cordis_rs::Service;
 use std::io;
 
 pub struct MockModel;

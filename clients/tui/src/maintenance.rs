@@ -5,9 +5,7 @@ use crate::{
     command::{Command, request_id},
     screen::safe_line,
 };
-use agent_client_sdk::{
-    ClientError, InboxNotification, MaintenanceClient, NotificationAcknowledgement,
-};
+use core_sdk::{ClientError, InboxNotification, MaintenanceClient, NotificationAcknowledgement};
 use std::{
     future::Future,
     io::{self, Write},

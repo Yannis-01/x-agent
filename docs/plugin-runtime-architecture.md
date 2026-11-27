@@ -1,14 +1,14 @@
-# cordis-kernel 运行时设计
+# cordis-rs 运行时设计
 
 ## 1. 文档目标
 
-本文是 CodeAgent 自研 `cordis-kernel` 的主设计与 Rust 实现依据，定义生命周期、资源所有权、并发提交规则和公共 API。运行时使用应用提供的 Tokio 执行器，服务端启动入口与运行插件直接依赖本 crate。
+本文是 CodeAgent 自研 `cordis-rs` 的主设计与 Rust 实现依据，定义生命周期、资源所有权、并发提交规则和公共 API。运行时使用应用提供的 Tokio 执行器，服务端启动入口与运行插件直接依赖本 crate。
 
 本文只描述插件运行时的核心语义。具体协议、存储、调度、配置和进程管理能力属于可选扩展，不属于核心架构。
 
 ### CodeAgent 实现归属
 
-`kernel/cordis-kernel/` 直接按本文实现自研版本。Kernel、动态插件管理器、Worker / WASI Host 和存储通过各自的内建插件接入。Cargo 包名为 `cordis-kernel`。服务端直接使用本包。模块关系见 [CodeAgent 开发视图](codeagent-architecture.md#372-开发视图)。
+`crates/cordis/cordis-rs/` 直接按本文实现自研版本。Kernel、动态插件管理器、Worker / WASI Host 和存储通过各自的内建插件接入。Cargo 包名为 `cordis-rs`。服务端直接使用本包。模块关系见 [CodeAgent 开发视图](codeagent-architecture.md#372-开发视图)。
 
 运行时包拥有单 Fiber 生命周期、资源登记和就绪观察。服务端启动入口负责注册清单、启动配置、持有跨 Fiber 的控制句柄并按依赖协调排空和关停。业务插件之间通过公开 Service 协作。应用编排选择并固定 Turn 能力，管理插件发布动态路由，宿主负责实际实例。`Fiber` 代次用于进程内资源生命周期，产品软件版本和可恢复调用绑定由应用层管理。
 
@@ -658,7 +658,7 @@ era swap request
 
 ## 19. Rust 公共接口
 
-`cordis-kernel` 在 `kernel/cordis-kernel/` 实现，运行模块直接依赖本 crate。公开接口使用本 crate 定义的 Rust 类型。内部 Registry、调度队列、锁、执行任务和类型擦除容器保持私有。下面是接口签名与行为规范，业务插件及应用装配以此为准。
+`cordis-rs` 在 `crates/cordis/cordis-rs/` 实现，运行模块直接依赖本 crate。公开接口使用本 crate 定义的 Rust 类型。内部 Registry、调度队列、锁、执行任务和类型擦除容器保持私有。下面是接口签名与行为规范，业务插件及应用装配以此为准。
 
 ### 19.1 Runtime、Plugin 与准备输入
 

@@ -4,7 +4,7 @@
 
 ## 持久化设计
 
-可信 SQLite 存储插件由 `cordis-kernel` 托管。生产通过类型化命令和查询接入会话创建、Turn 接纳与状态转换、事件读取及快照捕获。启动装配、恢复和备份仍使用具体的 `SqliteStore`。`SessionStore`、`TaskStateStore` 和 `EventStore` 保留为整库替换的契约草案。应用编排持有会话及 Turn 状态迁移，恢复组件通过持久事实与调用账本重建状态。独立 Kernel 可由调用者持有临时状态。本机服务启用生产接纳前必须确认所需的持久化能力就绪。[存储契约](detailed-design-contracts-protocols.md#43-store-traits) · [数据所有权](detailed-design-persistence-recovery.md#数据所有权)
+可信 SQLite 存储插件由 `cordis-rs` 托管。生产通过类型化命令和查询接入会话创建、Turn 接纳与状态转换、事件读取及快照捕获。启动装配、恢复和备份仍使用具体的 `SqliteStore`。`SessionStore`、`TaskStateStore` 和 `EventStore` 保留为整库替换的契约草案。应用编排持有会话及 Turn 状态迁移，恢复组件通过持久事实与调用账本重建状态。独立 Kernel 可由调用者持有临时状态。本机服务启用生产接纳前必须确认所需的持久化能力就绪。[存储契约](detailed-design-contracts-protocols.md#43-store-traits) · [数据所有权](detailed-design-persistence-recovery.md#数据所有权)
 
 ### 数据对象
 
@@ -87,7 +87,7 @@
 
 恢复报告需要包含最后快照、最后事件游标、未完成 Turn、未知副作用调用、无法加载的插件版本和需要人工处理的项目。
 
-可信启动器可用原生凭据通过 `GET /api/v1/recovery/report` 读取逐会话证据。服务在同一 SQLite 读事务中返回观测到的事件末尾、恢复扫描选中的快照标识及位置、待恢复 Turn 数、问题代码及位置，并按调用账本中的 `OutcomeUnknown` 统计全局和逐会话的未知副作用数。无法归属到会话的调用只计入全局总数。发现问题后的观测末尾供排查使用，可恢复位置以已校验的备份和快照证据为准。报告最多显示 50 个会话，优先显示有问题、待恢复 Turn 或未知副作用的会话，各组按标识排序。全局问题和每个会话的问题各最多显示 8 项，省略时标记截断。报告只输出诊断代码、位置、标识与数量。普通设备和浏览器仍读取 `/api/v1/recovery` 的聚合值。 [RecoveryReport](../commons/contracts/schemas/codeagent/v1/client/RecoveryReport.schema.json)
+可信启动器可用原生凭据通过 `GET /api/v1/recovery/report` 读取逐会话证据。服务在同一 SQLite 读事务中返回观测到的事件末尾、恢复扫描选中的快照标识及位置、待恢复 Turn 数、问题代码及位置，并按调用账本中的 `OutcomeUnknown` 统计全局和逐会话的未知副作用数。无法归属到会话的调用只计入全局总数。发现问题后的观测末尾供排查使用，可恢复位置以已校验的备份和快照证据为准。报告最多显示 50 个会话，优先显示有问题、待恢复 Turn 或未知副作用的会话，各组按标识排序。全局问题和每个会话的问题各最多显示 8 项，省略时标记截断。报告只输出诊断代码、位置、标识与数量。普通设备和浏览器仍读取 `/api/v1/recovery` 的聚合值。 [RecoveryReport](../contracts/schemas/codeagent/v1/client/RecoveryReport.schema.json)
 
 无法加载的插件版本需要运行时装配证据，仍待补充相应的恢复投影。
 

@@ -1,0 +1,70 @@
+
+[ "package" ]
+"name" = "codeagent-plugin-model-providers"
+"version" = "0.1.0"
+"edition" = "2024"
+
+[ "package"."metadata" ]
+
+[ "package"."metadata"."codeagent" ]
+"domain" = "model-management"
+"plugin_id" = "model_providers"
+"logical_plugins" = ["model_providers"]
+"source_components" = ["agent-plugins-model"]
+
+[ "dependencies" ]
+
+[ "dependencies"."core-services" ]
+"path" = "../../../contracts/core-services"
+
+[ "dependencies"."core-contracts" ]
+"path" = "../../../contracts/core-contracts"
+
+[ "dependencies"."bytes" ]
+"version" = "1"
+
+[ "dependencies"."http" ]
+"version" = "1"
+
+[ "dependencies"."http-body-util" ]
+"version" = "0.1"
+
+[ "dependencies"."hyper" ]
+"version" = "1"
+"features" = ["client", "http1"]
+
+[ "dependencies"."hyper-util" ]
+"version" = "0.1"
+"features" = ["tokio"]
+
+[ "dependencies"."serde" ]
+"version" = "1"
+"features" = ["derive"]
+
+[ "dependencies"."serde_json" ]
+"version" = "1"
+
+[ "dependencies"."sha2" ]
+"version" = "0.10"
+
+[ "dependencies"."thiserror" ]
+"version" = "2"
+
+[ "dependencies"."tokio" ]
+"version" = "1"
+"features" = ["macros", "net", "time"]
+
+[ "dependencies"."cordis-plugin-sdk" ]
+"path" = "../../../../cordis/cordis-plugin-sdk"
+
+[ "dev-dependencies" ]
+
+[ "dev-dependencies"."codeagent-plugin-tool-execution" ]
+"path" = "../../tools-and-extensions/tool-execution"
+
+[ "dev-dependencies"."axum" ]
+"version" = "0.8"
+
+[ "dev-dependencies"."tokio" ]
+"version" = "1"
+"features" = ["io-util", "rt", "sync"]

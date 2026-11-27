@@ -51,10 +51,16 @@ prepare_ci_tools() {
     bot-gate config validate bot-gate.toml
 }
 
+# SSOT and public-boundary checks must fail the build before compiling.
+python3 -B scripts/check_ssot_layout.py
+python3 -B scripts/generate_core_plugin_catalog.py --check
+python3 -B scripts/check_plugin_boundaries.py
+python3 -B scripts/check_test_layout.py
+
 # 1. 唯一阻塞性检查：Release 构建失败直接退出报错；无论成败均通过 runWithLog 留存 cargo-build.log
 runWithLog --name "Rust Release Build" cargo-build.log cargo build --release --locked
 
-for bin in codeagent-server codeagent-client codeagent-tui codeagent-plugin-pack; do
+for bin in codeagent-core codeagent-server codeagent-client codeagent-tui codeagent-plugin-pack; do
     if [[ -x "target/release/${bin}" ]]; then
         saveDist "target/release/${bin}"
     fi

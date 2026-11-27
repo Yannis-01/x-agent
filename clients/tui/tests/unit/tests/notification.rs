@@ -184,11 +184,11 @@ async fn polling_survives_a_concurrent_session_event() {
     let deadline = Duration::from_secs(2);
     timeout(deadline, pending.notified()).await.unwrap();
     send_event
-        .send(Update::Event(agent_client_sdk::Event {
+        .send(Update::Event(core_sdk::Event {
             event_id: "fixture-event".into(),
             event_type: "FixtureProjectionEvent".into(),
             event_version: 1,
-            durability: agent_contracts::Durability::Durable,
+            durability: core_contracts::Durability::Durable,
             session_id: "fixture-session".into(),
             turn_id: None,
             sequence: Some(1),

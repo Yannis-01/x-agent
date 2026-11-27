@@ -1,0 +1,252 @@
+
+[ "package" ]
+"name" = "codeagent-core"
+"version" = "0.1.0"
+"edition" = "2024"
+"default-run" = "codeagent-core"
+
+[ "dependencies" ]
+
+[ "dependencies"."core-bootstrap" ]
+"path" = "../../crates/core/runtime/bootstrap"
+
+[ "dependencies"."testcontainers" ]
+"version" = "=0.28.0"
+"default-features" = false
+"optional" = true
+
+[[ "bin" ]]
+"name" = "codeagent-core"
+"path" = "src/main.rs"
+
+[[ "bin" ]]
+"name" = "codeagent-server"
+"path" = "src/legacy_main.rs"
+
+[ "dev-dependencies" ]
+
+[ "dev-dependencies"."core-wire" ]
+"path" = "../../crates/core/wire/core-wire"
+
+[ "dev-dependencies"."codeagent-plugin-updates-and-operations" ]
+"path" = "../../crates/core/plugins/infrastructure/updates-and-operations"
+
+[ "dev-dependencies"."agent-runtime-activity" ]
+"path" = "../../crates/common/runtime-activity"
+
+[ "dev-dependencies"."codeagent-plugin-background-jobs" ]
+"path" = "../../crates/core/plugins/execution-and-scheduling/background-jobs"
+
+[ "dev-dependencies"."codeagent-plugin-identity-and-credentials" ]
+"path" = "../../crates/core/plugins/infrastructure/identity-and-credentials"
+
+[ "dev-dependencies"."codeagent-plugin-observability-service" ]
+"path" = "../../crates/core/plugins/observability/observability-service"
+
+[ "dev-dependencies"."codeagent-plugin-sdk-integration" ]
+"path" = "../../crates/core/plugins/interfaces-and-services/sdk-integration"
+
+[ "dev-dependencies"."core-services" ]
+"path" = "../../crates/core/contracts/core-services"
+
+[ "dev-dependencies"."codeagent-plugin-agent-runtime" ]
+"path" = "../../crates/core/plugins/execution-and-scheduling/agent-runtime"
+
+[ "dev-dependencies"."codeagent-plugin-session-management" ]
+"path" = "../../crates/core/plugins/context-management/session-management"
+
+[ "dev-dependencies"."codeagent-plugin-authorization-and-approval" ]
+"path" = "../../crates/core/plugins/agent-permissions-and-security/authorization-and-approval"
+
+[ "dev-dependencies"."codeagent-plugin-configuration-and-feature-flags" ]
+"path" = "../../crates/core/plugins/infrastructure/configuration-and-feature-flags"
+
+[ "dev-dependencies"."cordis-rs" ]
+"path" = "../../crates/cordis/cordis-rs"
+
+[ "dev-dependencies"."core-contracts" ]
+"path" = "../../crates/core/contracts/core-contracts"
+
+[ "dev-dependencies"."codeagent-plugin-sandbox-isolation" ]
+"path" = "../../crates/core/plugins/infrastructure/sandbox-isolation"
+
+[ "dev-dependencies"."agent-local-credentials" ]
+"path" = "../../crates/common/local-credentials"
+
+[ "dev-dependencies"."codeagent-plugin-extension-management" ]
+"path" = "../../crates/core/plugins/tools-and-extensions/extension-management"
+
+[ "dev-dependencies"."codeagent-plugin-memory-management" ]
+"path" = "../../crates/core/plugins/context-management/memory-management"
+
+[ "dev-dependencies"."codeagent-plugin-model-providers" ]
+"path" = "../../crates/core/plugins/model-management/model-providers"
+
+[ "dev-dependencies"."codeagent-plugin-security-checks" ]
+"path" = "../../crates/core/plugins/agent-permissions-and-security/security-checks"
+
+[ "dev-dependencies"."codeagent-plugin-tool-execution" ]
+"path" = "../../crates/core/plugins/tools-and-extensions/tool-execution"
+
+[ "dev-dependencies"."external-wire" ]
+"path" = "../../crates/compatibility/external-wire"
+
+[ "dev-dependencies"."async-trait" ]
+"version" = "0.1"
+
+[ "dev-dependencies"."axum" ]
+"version" = "0.8"
+"features" = ["ws"]
+
+[ "dev-dependencies"."futures-util" ]
+"version" = "0.3"
+
+[ "dev-dependencies"."getrandom" ]
+"version" = "0.4"
+
+[ "dev-dependencies"."hex" ]
+"version" = "0.4"
+
+[ "dev-dependencies"."opentelemetry" ]
+"version" = "0.31"
+"default-features" = false
+"features" = ["trace", "metrics", "logs"]
+
+[ "dev-dependencies"."opentelemetry-appender-tracing" ]
+"version" = "0.31"
+"default-features" = false
+
+[ "dev-dependencies"."opentelemetry-otlp" ]
+"version" = "0.31"
+"default-features" = false
+"features" = ["grpc-tonic", "tls-roots", "trace", "metrics", "logs"]
+
+[ "dev-dependencies"."opentelemetry_sdk" ]
+"version" = "0.31"
+"default-features" = false
+"features" = ["trace", "metrics", "logs"]
+
+[ "dev-dependencies"."prost" ]
+"version" = "0.14.3"
+
+[ "dev-dependencies"."serde" ]
+"version" = "1"
+"features" = ["derive"]
+
+[ "dev-dependencies"."serde_json" ]
+"version" = "1"
+
+[ "dev-dependencies"."sha2" ]
+"version" = "0.10"
+
+[ "dev-dependencies"."subtle" ]
+"version" = "2"
+
+[ "dev-dependencies"."tempfile" ]
+"version" = "3"
+
+[ "dev-dependencies"."thiserror" ]
+"version" = "2"
+
+[ "dev-dependencies"."time" ]
+"version" = "0.3"
+"features" = ["formatting", "parsing"]
+
+[ "dev-dependencies"."tokio" ]
+"version" = "1"
+"features" = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "test-util", "time"]
+
+[ "dev-dependencies"."tonic" ]
+"version" = "0.14"
+"default-features" = false
+"features" = ["transport", "tls-native-roots"]
+
+[ "dev-dependencies"."tracing" ]
+"version" = "0.1"
+"default-features" = false
+"features" = ["std"]
+
+[ "dev-dependencies"."tracing-opentelemetry" ]
+"version" = "0.32"
+"default-features" = false
+
+[ "dev-dependencies"."tracing-subscriber" ]
+"version" = "0.3"
+"default-features" = false
+"features" = ["fmt", "json", "registry", "std"]
+
+[ "dev-dependencies"."zeroize" ]
+"version" = "1"
+
+[ "dev-dependencies"."zip" ]
+"version" = "9.0.5"
+"default-features" = false
+
+[ "dev-dependencies"."codeagent-plugin-model-access" ]
+"path" = "../../crates/core/plugins/model-management/model-access"
+
+[ "dev-dependencies"."codeagent-plugin-runtime-diagnostics" ]
+"path" = "../../crates/core/plugins/infrastructure/runtime-diagnostics"
+
+[ "dev-dependencies"."codeagent-plugin-plugin-framework" ]
+"path" = "../../crates/core/plugins/infrastructure/plugin-framework"
+
+[ "dev-dependencies"."core-runtime" ]
+"path" = "../../crates/core/runtime/runtime"
+
+[ "dev-dependencies"."codeagent-plugin-core-primitives" ]
+"path" = "../../crates/core/plugins/infrastructure/core-primitives"
+
+[ "dev-dependencies"."codeagent-plugin-debug-sessions" ]
+"path" = "../../crates/core/plugins/infrastructure/debug-sessions"
+
+[ "dev-dependencies"."codeagent-plugin-cli-integration" ]
+"path" = "../../crates/core/plugins/interfaces-and-services/cli-integration"
+
+[ "dev-dependencies"."ed25519-dalek" ]
+"version" = "2.2"
+
+[ "dev-dependencies"."opentelemetry-proto" ]
+"version" = "0.31"
+"default-features" = false
+"features" = ["gen-tonic", "trace", "metrics", "logs"]
+
+[ "dev-dependencies"."tower" ]
+"version" = "0.5"
+
+[ "dev-dependencies"."http" ]
+"version" = "1"
+
+[ "dev-dependencies"."rusqlite" ]
+"version" = "0.32"
+
+[ "dev-dependencies"."tokio-stream" ]
+"version" = "0.1"
+"features" = ["net"]
+
+[ "dev-dependencies"."tokio-tungstenite" ]
+"version" = "0.28"
+
+[ "dev-dependencies"."wat" ]
+"version" = "1"
+
+[ "target" ]
+
+[ "target"."cfg(windows)" ]
+
+[ "target"."cfg(windows)"."dev-dependencies" ]
+
+[ "target"."cfg(windows)"."dev-dependencies"."windows-sys" ]
+"version" = "0.61"
+"features" = ["Win32_Foundation", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_Diagnostics_ToolHelp", "Win32_System_ProcessStatus", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"]
+
+[ "target"."cfg(unix)" ]
+
+[ "target"."cfg(unix)"."dev-dependencies" ]
+
+[ "target"."cfg(unix)"."dev-dependencies"."rustix" ]
+"version" = "1"
+"features" = ["fs"]
+
+[ "features" ]
+"container-tests" = ["core-bootstrap/container-tests", "dep:testcontainers"]

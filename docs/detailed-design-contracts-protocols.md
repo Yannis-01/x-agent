@@ -20,8 +20,8 @@
 
 | 层级 | 契约 | 主要使用方 | 版本方式 |
 |---|---|---|---|
-| 进程内运行时 | `cordis-kernel` 的 Plugin、Context、Service 与 Event | 服务端启动入口与各运行插件 | Rust crate 版本和运行时兼容语义 |
-| 业务 Rust | `agent-contracts` 中的 Turn、Store、调用上下文与业务 DTO | 应用编排、执行核心、能力插件 | Rust crate 版本和语义化版本 |
+| 进程内运行时 | `cordis-rs` 的 Plugin、Context、Service 与 Event | 服务端启动入口与各运行插件 | Rust crate 版本和运行时兼容语义 |
+| 业务 Rust | `core-contracts` 中的 Turn、Store、调用上下文与业务 DTO | 应用编排、执行核心、能力插件 | Rust crate 版本和语义化版本 |
 | HTTP | 请求、响应、错误、幂等和能力发现 | TUI、Web、Desktop、Welink、Pet、CLI | `/api/v1` 路径版本 |
 | Event | Snapshot、持久事实和实时信号 | WebSocket、SSE、SDK | `event_type` 加 `event_version` |
 | Worker RPC | 握手、调用、流、取消、健康、状态事务调用、迁移与恢复 | Plugin Manager、Worker Host | `codeagent.v1.*` 加握手协商 |
@@ -71,7 +71,7 @@ pub struct CallContext {
 
 ### 4.1 Plugin
 
-`Plugin` 生命周期由 `cordis-kernel` 定义。服务端内建模块直接使用该接口，声明输入、准备和应用错误、Service 依赖及 apply 行为。`prepare` 只将配置准备为输入。运行时创建 Fiber，`apply` 通过 `ApplyContext` 发布 Service、注册 Event 和登记代次资源。运行时持有销毁责任。类型语义见 [插件运行时架构设计](plugin-runtime-architecture.md)。
+`Plugin` 生命周期由 `cordis-rs` 定义。服务端内建模块直接使用该接口，声明输入、准备和应用错误、Service 依赖及 apply 行为。`prepare` 只将配置准备为输入。运行时创建 Fiber，`apply` 通过 `ApplyContext` 发布 Service、注册 Event 和登记代次资源。运行时持有销毁责任。类型语义见 [插件运行时架构设计](plugin-runtime-architecture.md)。
 
 下文 Capability Trait 表达业务调用边界。应用编排选择能力并固定 Turn 版本，执行核心只使用注入的接口。动态插件管理接口由 `PluginManagerService` 提供，Worker / WASI 调用继续使用宿主协议。
 
@@ -198,7 +198,7 @@ pub trait EventStore: Send + Sync {
 }
 ```
 
-事件订阅或分页因游标失效返回 `400 validation` 或 `409 conflict` 时，响应可附带成对的 `snapshot` 和 `cursor`。两字段使用当前凭据授权的 Session 投影。`cursor` 与 `snapshot.last_sequence` 对应，客户端可用它替换本地基线。未授权和会话隔离错误仅返回原错误。WebSocket 订阅错误沿用原控制帧，超出回执上限时省略这对扩展字段，客户端可独立读取快照。 [ErrorObject](../commons/contracts/schemas/codeagent/v1/common/ErrorObject.schema.json)
+事件订阅或分页因游标失效返回 `400 validation` 或 `409 conflict` 时，响应可附带成对的 `snapshot` 和 `cursor`。两字段使用当前凭据授权的 Session 投影。`cursor` 与 `snapshot.last_sequence` 对应，客户端可用它替换本地基线。未授权和会话隔离错误仅返回原错误。WebSocket 订阅错误沿用原控制帧，超出回执上限时省略这对扩展字段，客户端可独立读取快照。 [ErrorObject](../contracts/schemas/codeagent/v1/common/ErrorObject.schema.json)
 
 稳定错误码如下。
 
@@ -284,11 +284,11 @@ pub trait EventStore: Send + Sync {
 
 紧急撤销返回 `503` 时，可在 Problem Details 的 `details.revocation_state` 识别已观察到的进度。值 `visible_sync_unconfirmed` 表示运行时已观察到撤销证据并阻断派发，磁盘证据或持久同步仍待确认。值 `recorded_pending_confirmation` 表示独立撤销已持久化，收束或主库投影待确认。无此字段时没有可报告的撤销证据。两种状态都可用原命令复验，不重新派发未确认的调用。
 
-`200` 确认独立撤销证据持久化、精确匹配的运行时收束和主库审计投影。回执只含插件 ID、版本、包摘要、UTC Unix 秒时间及 `status: revoked`。请求数据不合法时返回 `400`，身份未验证时返回 `401`，权限不足时返回 `403`，包身份与已有命令冲突时返回 `409`。正文超限返回 `413`，缺少 JSON 内容类型返回 `415`。任何撤销步骤未确认时返回 `503`，独立账本可能已记录撤销。重试需提交相同插件身份、版本、摘要和原因。 [PluginEmergencyRevocation](../commons/contracts/schemas/codeagent/v1/client/PluginEmergencyRevocation.schema.json) · [PluginEmergencyRevocationReceipt](../commons/contracts/schemas/codeagent/v1/client/PluginEmergencyRevocationReceipt.schema.json)
+`200` 确认独立撤销证据持久化、精确匹配的运行时收束和主库审计投影。回执只含插件 ID、版本、包摘要、UTC Unix 秒时间及 `status: revoked`。请求数据不合法时返回 `400`，身份未验证时返回 `401`，权限不足时返回 `403`，包身份与已有命令冲突时返回 `409`。正文超限返回 `413`，缺少 JSON 内容类型返回 `415`。任何撤销步骤未确认时返回 `503`，独立账本可能已记录撤销。重试需提交相同插件身份、版本、摘要和原因。 [PluginEmergencyRevocation](../contracts/schemas/codeagent/v1/client/PluginEmergencyRevocation.schema.json) · [PluginEmergencyRevocationReceipt](../contracts/schemas/codeagent/v1/client/PluginEmergencyRevocationReceipt.schema.json)
 
 `ServiceStatus.can_logout` 仅在可写服务确认普通设备或浏览器令牌可主动撤销时返回。注销没有目标字段。浏览器注销使用同源 Origin 和 CSRF proof。原生可信启动器的设备撤销仅作用于当前本机用户，且重复确认不会重复生成审计。注销和设备撤销是幂等状态转换，注销重试若收到 `401`，该令牌已无权继续访问。
 
-`ServiceStatus` 的响应结构由 `commons/contracts/schemas/codeagent/v1/client/ServiceStatus.schema.json` 定义。可选的 `backup_retention_days` 是当前自动备份的正常保留期。可选的 `last_backup_recovery` 包含最近一次实际从备份进入只读维护的耗时和完成时间。各消费端对旧版本服务或缺少有效历史的响应保持兼容。
+`ServiceStatus` 的响应结构由 `contracts/schemas/codeagent/v1/client/ServiceStatus.schema.json` 定义。可选的 `backup_retention_days` 是当前自动备份的正常保留期。可选的 `last_backup_recovery` 包含最近一次实际从备份进入只读维护的耗时和完成时间。各消费端对旧版本服务或缺少有效历史的响应保持兼容。
 
 运行中确认主库故障时，`status` 变为 `maintenance`，并返回可选 `storage_fault`。故障值为 `corrupt`、`disk_full` 或 `critical_schema_missing`。新的业务写命令返回 `503`，且 `retryable: false`。可信启动器仍可请求停机，可信启动器或托管紧急撤销凭据可向独立插件账本提交紧急撤销。
 
@@ -296,11 +296,11 @@ pub trait EventStore: Send + Sync {
 
 服务公布 `manual_health_check` 时，带写权限的本机凭据可主动检查已登记组件。浏览器提交使用原有的同源和 CSRF 规则。命令只接受空 JSON 对象，客户端不提供地址、命令或插件标识。同一服务可执行一项检查，重入返回 `429`，维护或停机门禁拒绝执行。报告禁止缓存，每个组件独立反映状态，部分组件超时仍返回 `200`。检查并行使用 Profile 的 `health_probe_deadline_seconds`，上限 10 秒。
 
-`ManualHealthReport` 包含 `process`、`cordis`、`sqlite`、`external_dependencies`、`plugins` 和 `plugins_truncated`。状态取值为 `healthy`、`degraded`、`unavailable`、`timed_out`、`not_selected` 或 `not_checked`。插件列表最多 32 项，条目包含唯一的 `plugin_id`、可空的 `version`、`source` 和 `status`。`source` 取 `probe` 或 `observation`。旧字段 `external_dependencies` 继续固定为 `not_checked`。可选 `model_dependency` 取 `healthy`、`unavailable` 或 `timed_out`，只有装配了本机模型的写服务才返回。模型探测使用固定合成输入和当前凭据，无会话内容及工具，最多请求一个输出 Token。 [ManualHealthReport](../commons/contracts/schemas/codeagent/v1/client/ManualHealthReport.schema.json)
+`ManualHealthReport` 包含 `process`、`cordis`、`sqlite`、`external_dependencies`、`plugins` 和 `plugins_truncated`。状态取值为 `healthy`、`degraded`、`unavailable`、`timed_out`、`not_selected` 或 `not_checked`。插件列表最多 32 项，条目包含唯一的 `plugin_id`、可空的 `version`、`source` 和 `status`。`source` 取 `probe` 或 `observation`。旧字段 `external_dependencies` 继续固定为 `not_checked`。可选 `model_dependency` 取 `healthy`、`unavailable` 或 `timed_out`，只有装配了本机模型的写服务才返回。模型探测使用固定合成输入和当前凭据，无会话内容及工具，最多请求一个输出 Token。 [ManualHealthReport](../contracts/schemas/codeagent/v1/client/ManualHealthReport.schema.json)
 
 原生 Worker 的运行时查询可返回 `worker_health.resources`，手动检查可在对应插件条目返回同结构的 `resources`。宿主基于精确 Worker 实例的进程和受控暂存工件采样。`cpu_millis` 为进程累计 CPU 毫秒，`resident_memory_bytes` 为采样时的常驻内存字节数，`disk_used_bytes` 为同一实例暂存工件的逻辑文件长度，`active_calls` 为宿主持有的实际调用租约数。无法取证的项目省略，无项目可用时省略整个对象。
 
-被动查询仅在当前精确实例就绪时投影资源，不发送探测，原业务健康窗口照常返回。手动检查的探测结果独立于宿主采样，插件报告不可用或探测超时时，仍可返回已就绪实例的宿主读数。连接断开、实例不再就绪或插件未选用时省略资源。独立 Health 探测不计入业务在途调用，来宾自报的资源数值不进入宿主投影。 [PluginRuntime](../commons/contracts/schemas/codeagent/v1/client/PluginRuntime.schema.json)
+被动查询仅在当前精确实例就绪时投影资源，不发送探测，原业务健康窗口照常返回。手动检查的探测结果独立于宿主采样，插件报告不可用或探测超时时，仍可返回已就绪实例的宿主读数。连接断开、实例不再就绪或插件未选用时省略资源。独立 Health 探测不计入业务在途调用，来宾自报的资源数值不进入宿主投影。 [PluginRuntime](../contracts/schemas/codeagent/v1/client/PluginRuntime.schema.json)
 
 同一原生 Worker 实例可在 `worker_health.last_fault` 及手动检查对应插件的 `last_fault` 返回最近一条结构化故障。条目包含宿主分类的 `code`、`origin` 和 UTC Unix 秒 `observed_at_unix_seconds`。来宾来源只表示协议关联校验通过的失败终态或已知健康状态，取值为 `invocation_failed`、`health_degraded` 或 `health_unavailable`。宿主来源表示宿主观测，取值为 `invalid_reply`、`invocation_timeout`、`health_timeout`、`transport_unavailable` 或 `host_adapter_failed`。响应只包含上述固定字段，来宾消息、错误正文、标识和自报时间均不公开。
 
@@ -314,7 +314,7 @@ Web 在同一协议主版本中忽略 `last_fault` 和 `dependencies` 内未识�
 
 托管服务的 `ServiceStatus.desktop_notification_delivery` 可包含最近一次桌面投递的 `state` 和 UTC Unix 秒 `occurred_at`。`state` 为 `submitting`、`submitted`、`unavailable`、`interrupted` 或 `failed`。无记录或服务未启用系统投递时省略该字段。`submitted` 表示已提交给操作系统，确认情况仍以通知收件箱的回执为准。
 
-会话列表返回当前主体的活动、空闲、已归档、待恢复及恢复中会话摘要。按会话标识升序分页，默认 50 条，范围为 1 至 100。使用返回的 `next_after` 作为下一页的 `after`，值为 `null` 时结束。旧会话的标题可以为空。会话的 `retention_until` 采用 RFC 3339 UTC 格式，与列表其余字段在同一次查询中取得。缺少可解析的历史值时省略该字段。 [SessionCatalogPage](../commons/contracts/schemas/codeagent/v1/client/SessionCatalogPage.schema.json)
+会话列表返回当前主体的活动、空闲、已归档、待恢复及恢复中会话摘要。按会话标识升序分页，默认 50 条，范围为 1 至 100。使用返回的 `next_after` 作为下一页的 `after`，值为 `null` 时结束。旧会话的标题可以为空。会话的 `retention_until` 采用 RFC 3339 UTC 格式，与列表其余字段在同一次查询中取得。缺少可解析的历史值时省略该字段。 [SessionCatalogPage](../contracts/schemas/codeagent/v1/client/SessionCatalogPage.schema.json)
 
 通知收件箱按标识升序分页，默认 50 条，范围为 1 至 100。`NotificationPage` 包含 `notifications` 和可以为 `null` 的 `next_after`。通知包含 `notification_id`、`event_id`、可空的 `session_id` 和 `turn_id`、`category`、`state`、`occurred_at`、`resource_version`、`severity`、`title` 和 `suggested_action`。列表只返回当前主体待确认且仍适用的通知。同一次翻页过程中新增的通知可通过重新读取首页获取。
 
@@ -324,11 +324,11 @@ Web 在同一协议主版本中忽略 `last_fault` 和 `dependencies` 内未识�
 
 托管服务的维护凭据在 OS Keychain 的独立槽中生效 5 分钟，每 4 分钟轮换。服务器只保存限时令牌摘要，重启后旧摘要失效。维护凭据只许可 `GET /api/v1/status`、`GET /api/v1/notifications` 和精确匹配当前维护告警的确认路径。客户端使用专用 `MaintenanceClient` 时直接调用这些接口。
 
-诊断包命令和回执分别由 [DiagnosticsExportCommand](../commons/contracts/schemas/codeagent/v1/client/DiagnosticsExportCommand.schema.json) 和 [DiagnosticsExportReceipt](../commons/contracts/schemas/codeagent/v1/client/DiagnosticsExportReceipt.schema.json) 约束。正常服务接受可信启动器或具备对应操作权限的本机设备。浏览器 POST 执行同源和 CSRF 校验。确认令牌及下载句柄绑定到原操作者。客户端下载时校验回执中的相对路径与 `export_id` 相符，再核对 ZIP 长度与实际 SHA-256。
+诊断包命令和回执分别由 [DiagnosticsExportCommand](../contracts/schemas/codeagent/v1/client/DiagnosticsExportCommand.schema.json) 和 [DiagnosticsExportReceipt](../contracts/schemas/codeagent/v1/client/DiagnosticsExportReceipt.schema.json) 约束。正常服务接受可信启动器或具备对应操作权限的本机设备。浏览器 POST 执行同源和 CSRF 校验。确认令牌及下载句柄绑定到原操作者。客户端下载时校验回执中的相对路径与 `export_id` 相符，再核对 ZIP 长度与实际 SHA-256。
 
-会话快照的 `retention_until_unix_seconds` 是可选的只读 UTC 截止时间，与 Session 主记录和快照在同一读事务取得。旧版服务和无法解析的历史日期可省略。快照读取不改变到期时间，客户端保持续订游标语义。 [SessionSnapshot](../commons/contracts/schemas/codeagent/v1/client/SessionSnapshot.schema.json)
+会话快照的 `retention_until_unix_seconds` 是可选的只读 UTC 截止时间，与 Session 主记录和快照在同一读事务取得。旧版服务和无法解析的历史日期可省略。快照读取不改变到期时间，客户端保持续订游标语义。 [SessionSnapshot](../contracts/schemas/codeagent/v1/client/SessionSnapshot.schema.json)
 
-隔离 Session 的快照和目录投影使用 `RecoveryError` 或 `Recovering`。快照可包含 `recovery`，字段为 `state`、`revision`、`issue_code` 和可空的 `sequence`。恢复完成后 `recovery.state` 为 `Active`，顶层状态回到原生命周期。冻结期间快照省略分支目录和已保存快照内容。回放分页、建立订阅和新 Turn 接纳返回 `409 session_recovery_required`。已建立的订阅遇到验证失败时关闭。消费端可重新读取快照显示恢复状态。 [SessionSnapshot](../commons/contracts/schemas/codeagent/v1/client/SessionSnapshot.schema.json)
+隔离 Session 的快照和目录投影使用 `RecoveryError` 或 `Recovering`。快照可包含 `recovery`，字段为 `state`、`revision`、`issue_code` 和可空的 `sequence`。恢复完成后 `recovery.state` 为 `Active`，顶层状态回到原生命周期。冻结期间快照省略分支目录和已保存快照内容。回放分页、建立订阅和新 Turn 接纳返回 `409 session_recovery_required`。已建立的订阅遇到验证失败时关闭。消费端可重新读取快照显示恢复状态。 [SessionSnapshot](../contracts/schemas/codeagent/v1/client/SessionSnapshot.schema.json)
 
 Profile 管理限于原生回环客户端，凭据使用可信启动器或托管服务的独立 Profile 管理槽。命令包含 `request_id`、`idempotency_key` 和 `expected_revision`。更新在 `yaml` 中提交最多 64 KiB 的补丁，回滚禁止附带补丁。确认时以相同命令附带 `confirmation_token`，其摘要与操作者、修订和命令一起绑定持久回执。确认前返回变更字段清单。发布后返回已提交的 `revision` 和 `snapshot_id`。回滚以新的修订指向上一份完整快照，仍须通过当前安全约束。
 
@@ -338,9 +338,9 @@ Profile 管理限于原生回环客户端，凭据使用可信启动器或托管
 
 原生客户通过 `GET /api/v1/admin/model-credential` 查询 `active_version`。有版本时返回不透明标识，尚未轮换时返回 `null`。`POST /api/v1/admin/model-credential/rotate` 首次提交 `request_id`、`idempotency_key`、`expected_version` 及 `credential`，候选通过回环健康检查后返回 `confirmation_required` 和 60 秒内有效的 `confirmation_token`。确认时复用请求标识和期望版本，以票据替换凭据字段。首次确认还要复核预览绑定的 Provider 代次仍然活跃。成功返回 `applied` 和 `version`，相同确认可在该代次退役后重放原回执。状态和确认响应标有 `Cache-Control: no-store`。浏览器、普通设备及 Worker 无法使用此管理入口。
 
-首次轮换须显式传入 `expected_version: null`。查询及回执中的版本均为不透明标识，只有预览请求携带候选密钥。 [密钥查询 Schema](../commons/contracts/schemas/codeagent/v1/client/ModelCredentialStatus.schema.json) · [轮换请求 Schema](../commons/contracts/schemas/codeagent/v1/client/ModelCredentialRotate.schema.json) · [轮换回执 Schema](../commons/contracts/schemas/codeagent/v1/client/ModelCredentialReceipt.schema.json)
+首次轮换须显式传入 `expected_version: null`。查询及回执中的版本均为不透明标识，只有预览请求携带候选密钥。 [密钥查询 Schema](../contracts/schemas/codeagent/v1/client/ModelCredentialStatus.schema.json) · [轮换请求 Schema](../contracts/schemas/codeagent/v1/client/ModelCredentialRotate.schema.json) · [轮换回执 Schema](../contracts/schemas/codeagent/v1/client/ModelCredentialReceipt.schema.json)
 
-Profile 状态与变更分别发布版本化 Schema。预览回执包含确认票据、过期时间和字段路径，持久化完成回执包含修订号与快照标识。 [Profile 状态 Schema](../commons/contracts/schemas/codeagent/v1/client/ProfileStatus.schema.json) · [变更请求 Schema](../commons/contracts/schemas/codeagent/v1/client/ProfileChange.schema.json) · [变更回执 Schema](../commons/contracts/schemas/codeagent/v1/client/ProfileChangeReceipt.schema.json)
+Profile 状态与变更分别发布版本化 Schema。预览回执包含确认票据、过期时间和字段路径，持久化完成回执包含修订号与快照标识。 [Profile 状态 Schema](../contracts/schemas/codeagent/v1/client/ProfileStatus.schema.json) · [变更请求 Schema](../contracts/schemas/codeagent/v1/client/ProfileChange.schema.json) · [变更回执 Schema](../contracts/schemas/codeagent/v1/client/ProfileChangeReceipt.schema.json)
 
 在线插件管理先读取目标插件的持久活动版本、上一版本和 `revision`。首次 POST 提交 `request_id`、`idempotency_key`、`expected_revision`、`target_version` 和完整签名包的 `package_sha256`。升级指向已经安装的签名包，回滚绑定上一版本，停用绑定活动版本。服务返回 60 秒有效的 `confirmation_token`，由操作者确认后随原命令提交。同一操作的命令、版本、包摘要和确认均绑定启动器身份或实际设备。浏览器写请求沿用 Origin 和 CSRF 校验。专用托管插件凭据只可在无 Origin 的本机管理路由使用。
 
@@ -354,7 +354,7 @@ Profile 状态与变更分别发布版本化 Schema。预览回执包含确认�
 
 Session 导出要求本机连接、写权限及会话归属。浏览器写请求执行同源和 CSRF 校验。首次 POST 提交 `request_id`、`idempotency_key` 和当前 `state_version`，返回 `confirmation_required`、`session_id`、版本、60 秒有效的 `confirmation_token` 和 `expires_at_unix_seconds`。用户确认后，以相同标识和版本携带令牌再次 POST。发布返回 `ready`、`session_id`、版本、`export_id`、`download_path`、`size_bytes` 和有效期。相同确认请求在下载有效期内重放原句柄。会话版本、待导出投影、令牌或附件校验冲突返回 `409`。已完成的命令保留审计期内的幂等键。下载使用同一归属主体的读权限，句柄有效期为 60 秒。会话删除、服务重启或句柄失效后返回 `404`。确认、回执和 ZIP 响应禁止缓存，保存位置由客户端控制。
 
-本机可写服务通过能力集合中的 `session_artifacts` 公布单产物读取。授权主体通过 `GET /api/v1/sessions/{session_id}/artifacts?after={artifact_id}` 获取 [SessionArtifactPage](../commons/contracts/schemas/codeagent/v1/client/SessionArtifactPage.schema.json)。首屏省略 `after`，后续将 `next_after` 原样传入。每页最多 50 项，按产物标识升序排列。条目仅含产物标识与内容摘要，且均为 64 位小写十六进制字符串。服务在读事务内核对归属、审批和发布证据。
+本机可写服务通过能力集合中的 `session_artifacts` 公布单产物读取。授权主体通过 `GET /api/v1/sessions/{session_id}/artifacts?after={artifact_id}` 获取 [SessionArtifactPage](../contracts/schemas/codeagent/v1/client/SessionArtifactPage.schema.json)。首屏省略 `after`，后续将 `next_after` 原样传入。每页最多 50 项，按产物标识升序排列。条目仅含产物标识与内容摘要，且均为 64 位小写十六进制字符串。服务在读事务内核对归属、审批和发布证据。
 
 `GET /api/v1/sessions/{session_id}/artifacts/{artifact_id}` 对同一会话及主体检查发布证据，经受控文件访问验证 SHA-256 后完整返回最多 16 KiB 的 UTF-8 文本，并再次核对发布证据。认证失败返回 `401`。会话或产物不在当前主体可读范围内，以及产物尚未发布时返回 `404`。无效标识返回 `400`，证据或文件校验冲突返回 `409`。正文响应为 `text/plain; charset=utf-8`，使用 `attachment; filename="{artifact_id}.txt"` 和 `X-Content-Type-Options: nosniff`。目录与正文禁止缓存。浏览器将正文作为文本预览。
 
@@ -378,7 +378,7 @@ Session 创建、分支创建、归档和恢复在 SQLite 写锁等待超限时�
 
 首版只允许回环 HTTP、WebSocket 和 SSE。CLI 或桌面启动器使用 OS Keychain 中的设备凭据申请短期令牌。浏览器通过一次性引导 nonce 换取令牌。令牌不进入 URL，服务端只保存令牌哈希。
 
-浏览器使用设备令牌的读权限和有效 CSRF proof 向 `POST /api/v1/sessions/{session_id}/events/ws-ticket` 提交空对象。服务核对 Host、Origin 与会话归属，返回禁止缓存的 [BrowserWebSocketTicket](../commons/contracts/schemas/codeagent/v1/client/BrowserWebSocketTicket.schema.json)。票据有效期为 10 秒，每个服务实例最多保留 128 张待兑换票据。服务内只保存票据摘要、原令牌摘要和会话绑定。
+浏览器使用设备令牌的读权限和有效 CSRF proof 向 `POST /api/v1/sessions/{session_id}/events/ws-ticket` 提交空对象。服务核对 Host、Origin 与会话归属，返回禁止缓存的 [BrowserWebSocketTicket](../contracts/schemas/codeagent/v1/client/BrowserWebSocketTicket.schema.json)。票据有效期为 10 秒，每个服务实例最多保留 128 张待兑换票据。服务内只保存票据摘要、原令牌摘要和会话绑定。
 
 浏览器向 `GET /api/v1/sessions/{session_id}/events/browser-ws?cursor={cursor}` 提供 `codeagent.v1` 和 `ticket.<ticket>` 两个子协议，服务只回显 `codeagent.v1`。握手原子消费当前会话的票据并复验原设备令牌，连接继续按撤销、过期和会话归属复验。服务使用与 SSE 相同的事件 Envelope。浏览器接口只传事件，收到文本控制帧即关闭。重新连接需要新票据，并沿用快照与持久游标的续订规则。
 
@@ -616,10 +616,10 @@ Wasmtime Host 只开放 Manifest 和 Policy 允许的导入函数。每个实例
 目录固定为：
 
 ```text
-commons/contracts/schemas/codeagent/v1/common/*.schema.json
-commons/contracts/schemas/codeagent/v1/plugin/*.schema.json
-commons/contracts/schemas/codeagent/v1/worker/*.schema.json
-commons/contracts/schemas/codeagent/v1/client/*.schema.json
+contracts/schemas/codeagent/v1/common/*.schema.json
+contracts/schemas/codeagent/v1/plugin/*.schema.json
+contracts/schemas/codeagent/v1/worker/*.schema.json
+contracts/schemas/codeagent/v1/client/*.schema.json
 ```
 
 每个 Schema 必须包含 `$id`、`$schema`、`title`、`version`、`type`、`required`、`properties`、`additionalProperties` 和 `x-codeagent-compatibility`。首版 DTO 严格拒绝未知字段。新增字段必须可选，删除字段需要主版本升级。
@@ -658,7 +658,7 @@ SQLite 运行时审批入口允许原会话所有者、受信任启动器和持�
 
 审批窗口先于原 Turn 总时限到期时，受信任启动器和持专用凭据的本机审批 CLI 均可重新申请。调度器重验当前授权和 Provider 配置，使用原进度、预算及 deadline 换发签名检查点，并在同一事务中提交 `WaitingApproval`、新审批和幂等回执。已消费或因未知副作用暂停的检查点拒绝换发。托管审批凭据只授权原生运行时 `respond`、`renew` 和续期候选读取。普通设备的续期权限保持关闭。
 
-原生续期候选查询要求受信任启动器或专用 Approve 凭据，拒绝带浏览器 Origin 或 Fetch Metadata 的请求。服务在读事务中核对审批过期、暂停版本、执行槽、签名检查点归属和原 Turn 剩余时限，只返回 `approval_id`、`session_id`、`turn_id` 和 `turn_state_version`。每页按 Turn ID 顺序扫描至多 16 条，`next_after` 指向本次扫描的继续位置。过滤后的空页仍可能有后续游标。响应禁止缓存。读取不会续期、提交决定或产生持久事实。续期命令按当前 Policy、Provider 和预算复验候选。 [ApprovalRenewalPage](../commons/contracts/schemas/codeagent/v1/client/ApprovalRenewalPage.schema.json)
+原生续期候选查询要求受信任启动器或专用 Approve 凭据，拒绝带浏览器 Origin 或 Fetch Metadata 的请求。服务在读事务中核对审批过期、暂停版本、执行槽、签名检查点归属和原 Turn 剩余时限，只返回 `approval_id`、`session_id`、`turn_id` 和 `turn_state_version`。每页按 Turn ID 顺序扫描至多 16 条，`next_after` 指向本次扫描的继续位置。过滤后的空页仍可能有后续游标。响应禁止缓存。读取不会续期、提交决定或产生持久事实。续期命令按当前 Policy、Provider 和预算复验候选。 [ApprovalRenewalPage](../contracts/schemas/codeagent/v1/client/ApprovalRenewalPage.schema.json)
 
 ### 10.3 Recovery
 

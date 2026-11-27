@@ -1,159 +1,138 @@
-# 插件目录与依赖边界
+# Core 目录、插件与依赖边界
 
-业务实现统一放在 `plugins/<业务域>/<crate>/`，按八个 L1 业务领域分组；插件之间通过 `commons/contracts/` 中的 L0 接口和数据类型协作。`app/agent-server` 选择具体实现、装配运行时和本机资源，并提供 HTTP、SSE、WebSocket 接入。`kernel/` 只保留通用 Cordis 框架。
+目录 SSOT 为 [CodeAgentDesign PR !4](https://gitcode.com/rit-cac/CodeAgentDesign/pull/4)，固定修订 `196fef20c6ed2979fb65b98d3eb12fabe8ac0adf`。本次只对齐 Core；TUI、企业实现及外部生态运行时的独立仓库和发布制品另开 MR。现有 MVP 保持可运行；下表的 MVP 不代表对应 L2 的目标业务已经全部交付。
 
 ## 目录
 
 ```text
-app/
-  agent-server/                  # 组合根、本机启动及协议适配
-clients/
-  agent-client-sdk/
-  tui/
-  web/
-commons/
-  contracts/
-    domain/                      # agent-contracts：业务 DTO、错误、端口和协议不变量
-    services/                    # agent-service-contracts：共享的类型化 Service 槽
-    wire/                        # agent-wire：纯 HTTP、错误和事件传输 DTO
-    worker-protocol/              # Protobuf 生成入口和 Worker 协议
-    worker-host/                  # Worker 会话、连接和远程调用端口
-    edge/                         # 传输接纳及监听服务端口
-    proto/                        # .proto、描述符及协议检查
-    schemas/                      # JSON Schema、登记表及验证夹具
-  agent-local-credentials/        # 本机凭据基础设施
-  runtime-activity/               # 通用接纳租约、暂停代次和排空机制
-  runtime-health/                 # 通用健康窗口、基线和熔断机制
-  plugin-package/                 # 有界签名包验证及不可伪造的验签结果
-kernel/
-  cordis-kernel/                  # 通用插件运行时
-plugins/
-  context-management/
-    agent-sessions/              # 会话创建、分支、生命周期、删除、导出及读取端口
-    agent-turn-storage/          # Turn 上下文、原子迁移和快照端口
-    agent-plugins-memory/        # 检索、作用域和记忆写入
-  model-management/
-    agent-plugins-model/         # 模型后端实现及 Provider 代次
-  tools-and-extensions/
-    agent-plugins-tool/          # 工具实现、目录及门禁适配
-    agent-plugin-manager/        # 包验签、安装、选版和版本路由
-  execution-and-scheduling/
-    agent-app/                   # Session 队列、幂等缓存和应用协调
-    agent-loop/                  # 模型—工具 Turn 循环及检查点
-    agent-scheduler/             # 调度任务的启动、停止及排空
-    agent-background/            # 后台维护、刷新、通知投递及监督的生命周期
-    agent-recovery/              # 恢复扫描、计划和执行协调
-    agent-effects/               # 副作用账本、产物派发、证明和排空
-  interfaces-and-services/
-    agent-edge/                  # 本机传输的生命周期
-    agent-events/                # 持久事实读取与对外事件接入
-    agent-notifications/         # 对外通知收件箱端口
-  agent-permissions-and-security/
-    agent-capability-gateway/    # Core 最终授权和审批门禁
-    agent-approval/              # 持久审批端口
-    agent-plugins-policy/        # 可替换的策略建议
-  infrastructure/
-    agent-config/                # Profile 发布、历史及热更新
-    agent-storage-sqlite/        # SQL 事务、受控文件及存储端口实现
-    agent-worker-host/           # Worker RPC、连接和实例生命周期
-    agent-executor/              # 原生 Worker 进程及隔离
-    agent-wasm-host/             # Wasmtime / WASI 执行和隔离
-    agent-identity/              # Core 本机设备、令牌、nonce 与 CSRF
-    agent-maintenance/           # 维护确认、停写、排空、快照及恢复接纳
-  observability/
-    agent-observability/         # 工具及存储度量出口
-codeagent-plugin-tutorial/       # Cordis 框架教程和示例
+apps/codeagent-core/                 # 薄进程入口、可执行文件集成测试
+crates/
+  core/
+    runtime/
+      runtime/                       # Tokio 运行支撑；不再实现 Cordis 内核
+      bootstrap/                     # 选择实现、装配、HTTP 路由及关停
+    contracts/
+      core-contracts/                # 领域 DTO、错误、端口、逻辑 ID 与预留端口
+      core-services/                 # 进程内类型化 Service；含 edge/worker_host 端口
+      core-domain-events/            # 持久领域事件，不等于 Cordis 进程内事件
+      core-sdk/                      # 公开协议的客户端通信实现
+    wire/core-wire/                  # 纯 HTTP / 错误 / 事件传输 DTO
+    plugins/<L1>/<L2>/               # 每个已交付 L2 唯一一个 Plugin Crate
+  cordis/
+    cordis-rs/                       # 唯一通用 Cordis Runtime
+    cordis-plugin-sdk/               # 同一 Cordis 类型的插件开发门面
+    cordis-plugin-macros/            # 规划说明；当前无可抽取宏实现
+    cordis-wire/                     # 规划说明；当前无独立 Cordis 线协议
+  compatibility/
+    external-wire/                  # 当前 Worker Protobuf 编译与传输类型
+    ecosystem-registry/             # 以下为待实现技术模块的说明，非空 Cargo crate
+    sidecar-manager/
+    dsh-cordis-adapter/
+    opencode-adapter/
+    claude-code-adapter/
+    claude-mods-adapter/
+  common/
+    runtime-activity/                # 接纳许可、暂停代次与排空
+    runtime-health/                  # 健康窗口与熔断
+    plugin-package/                  # 有界验签，私有字段保护验签结果
+    local-credentials/        # 本机系统凭据基础设施
+contracts/                          # Proto、Schema、冻结的逻辑插件清单
+profiles/                           # 已有 Profile 解析器可读取的 MVP 配置
+tests/                             # 工作区验收入口说明；实际 Rust 测试随 crate
+clients/{tui,web}/                   # 暂存消费端，跨仓库拆分另开 MR
+codeagent-plugin-tutorial/           # Cordis 教程及真实示例
 ```
 
-`agent-loop` 原名 `agent-kernel`。它的职责是 Agent Turn 的执行循环，与通用框架 `cordis-kernel` 分开。已有的 Service 名称、持久标识和消息格式继续兼容现有运行数据。
+`runtime/runtime` 只负责执行器创建与退出。Context、Fiber、Registry、Service、Event 和资源生命周期仍只由 `cordis-rs` 实现，不建立 `runtime/kernel`。`agent-runtime/src/agent_loop` 是原 `agent-kernel` 的 Agent Turn 循环，与通用运行时分开。
 
-## 业务视图与实现映射
+## L2 与实现
 
-L0 表示消费者依赖的接口；L1 是上面的八个业务领域；L2 表示业务能力位置。这三个维度不要求一一对应 Rust crate。当前保留 26 个实现 crate，通过 Cargo 元数据记录其参与的逻辑职责：
+28 个逻辑位置包括 22 个平台位置与 6 个企业位置。目前 21 个位置有可运行 MVP，7 个按 SSOT 4.4 仅预留 ID/端口，不创建空实现目录。`contracts/core-plugins.json` 固定逻辑归属和交付状态，`scripts/generate_core_plugin_catalog.py` 生成 Rust 描述符，不能手改生成文件。
 
-```toml
-[package.metadata.codeagent]
-domain = "execution-and-scheduling"
-logical_plugins = ["agent_runtime"]
-```
+| L1 | plugin_id | 唯一实现 crate | 当前范围 |
+|---|---|---|---|
+| `context-management` | `session_management` | `codeagent-plugin-session-management` | MVP |
+| `context-management` | `memory_management` | `codeagent-plugin-memory-management` | MVP |
+| `context-management` | `context_assembly` | `—` | 仅预留契约 |
+| `model-management` | `model_providers` | `codeagent-plugin-model-providers` | MVP，企业仓库拆分待办 |
+| `model-management` | `model_access` | `codeagent-plugin-model-access` | MVP，企业仓库拆分待办 |
+| `tools-and-extensions` | `tool_execution` | `codeagent-plugin-tool-execution` | MVP |
+| `tools-and-extensions` | `extension_management` | `codeagent-plugin-extension-management` | MVP |
+| `tools-and-extensions` | `ecosystem_compatibility` | `—` | 仅预留契约 |
+| `execution-and-scheduling` | `task_management` | `—` | 仅预留契约 |
+| `execution-and-scheduling` | `execution_plans` | `—` | 仅预留契约 |
+| `execution-and-scheduling` | `agent_coordination` | `—` | 仅预留契约 |
+| `execution-and-scheduling` | `agent_runtime` | `codeagent-plugin-agent-runtime` | MVP |
+| `execution-and-scheduling` | `background_jobs` | `codeagent-plugin-background-jobs` | MVP |
+| `interfaces-and-services` | `sdk_integration` | `codeagent-plugin-sdk-integration` | MVP |
+| `interfaces-and-services` | `acp_integration` | `—` | 仅预留契约 |
+| `interfaces-and-services` | `cli_integration` | `codeagent-plugin-cli-integration` | MVP |
+| `agent-permissions-and-security` | `authorization_and_approval` | `codeagent-plugin-authorization-and-approval` | MVP，企业仓库拆分待办 |
+| `agent-permissions-and-security` | `security_checks` | `codeagent-plugin-security-checks` | MVP，企业仓库拆分待办 |
+| `infrastructure` | `configuration_and_feature_flags` | `codeagent-plugin-configuration-and-feature-flags` | MVP |
+| `infrastructure` | `updates_and_operations` | `codeagent-plugin-updates-and-operations` | MVP |
+| `infrastructure` | `plugin_framework` | `codeagent-plugin-plugin-framework` | MVP |
+| `infrastructure` | `core_primitives` | `codeagent-plugin-core-primitives` | MVP |
+| `infrastructure` | `sandbox_isolation` | `codeagent-plugin-sandbox-isolation` | MVP |
+| `infrastructure` | `runtime_diagnostics` | `codeagent-plugin-runtime-diagnostics` | MVP |
+| `infrastructure` | `debug_sessions` | `codeagent-plugin-debug-sessions` | MVP |
+| `infrastructure` | `identity_and_credentials` | `codeagent-plugin-identity-and-credentials` | MVP，企业仓库拆分待办 |
+| `infrastructure` | `kia_checks` | `—` | 仅预留契约 |
+| `observability` | `observability_service` | `codeagent-plugin-observability-service` | MVP |
 
-`cargo metadata --no-deps --format-version 1` 可以还原目录、package 和逻辑职责的映射。一个逻辑能力可以由多个 crate 协作，一个实现也可以参与多个职责；`logical_plugins` 是业务归属，不能替代实际 Service 或持久 plugin_id，也不表示对应的目标能力已经完整实现。
+合并到同一 L2 的组件保留职责模块：会话包含 `sessions/turn_storage/storage`；Agent Runtime 包含 `agent_loop/application/effects/recovery`；后台任务包含 `background/scheduler`；SDK 接入包含 `edge/events/notifications`；授权包含 `gateway/approval`；隔离包含 `executor/worker_host/wasm_host`。组件 Cordis 类型仍用于兼容现有装配，描述符和工厂统一归属父 L2，不再用多个 crate 冒充一个 L2。
 
-代码视图中的 28 个逻辑位置保留为业务规划目标。现有会话、模型、工具、审批及恢复实现继续运行；执行计划、Agent 协作、ACP、调试会话、KIA 规则和各外部生态适配器按业务需求另行实现。本次不会按目标计数创建空插件，也不把持久事件和通知归为通用 Cordis Event。
+`model-access` 从模型实现中抽出真实的 Provider 服务发布；`runtime-diagnostics` 承接 Primary Watch；`plugin-framework` 承接内建插件装配及反序清理；`core-primitives` 承接装配接纳与排空；`cli-integration` 承接命令分类；`debug-sessions` 当前只提供受作用域和代次约束的只读运行快照。完整调试会话业务仍需后续实现。现有五个企业 MVP 暂留 Core，发布隔离尚未完成。
 
-## 契约归属
+每个已交付 L2 导出 `PLUGIN_ID`、`DESCRIPTOR`、`Factory`、`Activation`。工厂委托 Cordis 准备/挂载，返回显式停用句柄。组件类型检查用于发现错误装配，不是授权或验签机制；Context 和实现选择由可信 bootstrap 控制。稳定 Service 名、持久 ID 和消息格式保持兼容。
 
-`commons/contracts` 是 L0 的统一位置，不是无归属的工具箱。模块仍由相应业务负责人维护；修改接口必须同时考虑生产者和消费者。
+## 契约与依赖
 
-| 内容 | 位置 | 示例 |
+| 内容 | 所有者 | 边界 |
 |---|---|---|
-| 与传输无关的请求、结果、错误和端口 | `domain/src/` | `MemoryStore`、`RecoveryTarget`、`PackageView`、`PluginRouting`、Session/Turn 存储端口 |
-| 不携带实现类型的 Cordis 服务槽 | `services/src/` | `AppService`、`ProfileService`、`ModelProviderService`、`ToolGatewayService`、`PolicyService`、Session/Event/Recovery 服务 |
-| 与进程内 Service 无关的传输 DTO | `wire/src/` | HTTP 请求、响应、Problem Details 响应、原始事件 Envelope 和分页 |
-| Worker 和传输接口 | `worker-host/`、`edge/`、`worker-protocol/` | 会话工厂、连接、远程请求、监听服务 |
-| 对外线协议与结构校验 | `proto/`、`schemas/` | Protobuf、JSON Schema、协议夹具 |
-
-契约中可以包含数据校验、规范编码及跨插件共享的不变量。模型请求算法、队列管理、数据库事务、文件发布、安装验签、进程启动和插件代次控制留在实现中。不会把所有 `pub` 类型搬进公共目录。
-
-实现 crate 的构造器和本机宿主工厂仍由组合根调用，例如安装包验签、创建 Wasmtime 宿主和启动本机进程。业务插件不能通过这些实现 API 调用其他插件；它们使用共享端口。新增跨插件能力时，应先定义公共端口及服务槽，再由生产者发布和消费者注入。
-
-`agent-wire` 只依赖 serde 和 serde_json，不依赖领域端口、Cordis、HTTP 运行库或插件实现。服务端消费公共请求、错误和事件响应 DTO；SDK 使用同一请求定义和原始事件 Envelope，在 SDK 内完成会话绑定、游标连续性及重连策略校验。服务端引用真实存储状态的投影和 SDK 的消费者视图可以保留本地适配，避免把宿主句柄或客户端错误类型带进 wire。
-
-`clients/agent-client-sdk` 提供通信实现，通过 `protocol` 重新导出公共 wire 契约。它不属于纯 L0 接口目录。客户端只能消费公开契约和 SDK，不能依赖进程内 Service 槽或业务插件的生产实现；集成测试可以使用真实服务端夹具。
-
-## 依赖
+| 跨插件 DTO、错误、Trait、数据不变量 | `core-contracts` | 由业务负责人共同演进，不包含业务算法及资源代次 |
+| 持久事件 | `core-domain-events` | 数据契约；与进程内 Event 分开 |
+| 类型化 Service 槽与内部传输端口 | `core-services` | 接口句柄，不持有生产实现类型 |
+| HTTP 请求、响应、原始事件 | `core-wire` | 仅 serde/serde_json；兼容输入在输出时转换为规范 envelope |
+| 客户端通信、游标与重连策略 | `core-sdk` | 消费公开 wire；不能依赖内部 Service 或插件 |
+| Worker 跨进程协议 | `external-wire` 与根 `contracts/proto` | 当前 Worker 协议；不代表外部生态适配器已实现 |
 
 ```mermaid
 flowchart TD
-    Host[app/agent-server：选择与装配] --> Plugins[plugins/业务域/实现]
-    Host --> Contracts[commons/contracts/*：L0]
-    Plugins --> Contracts
-    Plugins --> Cordis[kernel/cordis-kernel]
-    Plugins --> Common[commons：通用基础设施]
-    Contracts --> Cordis
-    Contracts --> Common
-    Clients[客户端与 SDK] --> Wire[commons/contracts/wire]
-    Host --> Wire
+  App[apps/codeagent-core] --> Bootstrap[core-bootstrap]
+  Bootstrap --> Plugins[plugins/L1/L2]
+  Bootstrap --> Runtime[core-runtime]
+  Bootstrap --> Services[core-services]
+  Plugins --> Services
+  Plugins --> Contracts[core-contracts / core-domain-events]
+  Plugins --> SDK[cordis-plugin-sdk]
+  SDK --> Cordis[cordis-rs]
+  Plugins --> Common[common 通用机制]
+  Services --> Contracts
+  Services --> Cordis
+  Client[消费端] --> PublicSDK[core-sdk]
+  PublicSDK --> Wire[core-wire]
 ```
 
-以下依赖不允许出现在普通依赖、构建依赖或平台专属生产依赖中：
+普通、构建和平台专属生产依赖禁止插件之间引用具体实现；同一 L2 内部通过模块协作。公共层不能反向依赖插件或 bootstrap；Cordis 不能依赖 CodeAgent；客户端不能依赖内部 Service、插件或运行实现。组合根可引用具体构造器；真实集成测试可使用实现的 dev-dependencies。
 
-- 插件 → 其他插件实现。
-- 插件 → server 或客户端。
-- commons → 业务插件或应用，包含通过中间公共 crate 间接引入实现的方式。
-- wire → 领域端口、进程内 Service、HTTP 运行库或业务实现。
-- Cordis → CodeAgent 业务层。
-- 客户端生产代码 → 插件实现、服务端或进程内 Service 槽。
+## 生命周期与测试
 
-集成测试可以把真实实现作为 `dev-dependencies`，例如用 SQLite 验证记忆、身份和恢复端口。
+业务实现按职责分模块；`src/plugin.rs` 与 `src/plugin/` 集中依赖声明、Service 发布、代次接纳和清理。`tests/plugin.rs` 验证真实生命周期，`tests/contract.rs` 验证工厂归属。单元测试位于 `tests/unit/`，通过 cfg/path 访问私有接口。
 
-## 生命周期与事务
+旧 Service 停止接纳后不会因重挂载而复活；已接纳事务返回实际提交结果。在途任务和 I/O 的许可保留至真实资源释放。维护许可必须来自当前控制器，不能用其他接纳器的许可替换。Edge 的 WebSocket 通过 `ManagedWebSocketUpgrade` 交付 handler 所有权；退役先关闭接纳并等待在途操作，再撤回空闲 handler、释放原始 I/O，不能只关闭 socket 副本后宣称排空。
 
-每个插件用 `src/plugin.rs` 作为 Cordis 适配入口；较大的适配放在 `src/plugin/`。这里负责依赖声明、服务发布、代次接纳和清理。业务算法放在职责模块中。
-
-公共 Service 是接口句柄。实际代次和资源由插件持有：卸载后旧句柄停止接纳，重新挂载不会使旧句柄复活。已经接纳的同步事务返回真实提交结果；在途后台任务继续持有实例租约，直到实际工作退出。
-
-`AppService` 的公共锁通过 `AppGuard` 操作协调器，不暴露 `AppState`。持久化回调仍在原临界区内执行，失败时保持原队列并返回原错误。文件发布端口把发布许可传入真实文件后端，许可保留到原子发布和同步结束。
-
-人工维护的存储端口允许已接纳操作收束；是否接纳新维护命令由维护插件的代次和活动租约控制。业务停写与进程停止仍使用不同信号。
-
-## 运行底座、企业扩展与发布边界
-
-Context、Fiber、Registry、Service 和通用生命周期只由 `kernel/cordis-kernel` 实现。`app/agent-server` 的进程运行支撑和 bootstrap 使用该框架完成启动、依赖装配、监督和关闭；`agent-loop` 负责业务 Turn 循环。不会再建立一套重复的 `core/runtime/kernel`。
-
-企业模型接入、SSO、审批规则和安全策略可通过版本化 Worker/WASI 协议外置；Core 继续拥有调用身份校验、最终授权、审批门禁、沙箱、资源限制和代次隔离。本机凭据与现有模型后端仍保留可运行的默认实现，企业策略不能绕过 Core 的执行边界。
-
-当前仍是同一仓库和 Workspace。TUI、Gateway、企业插件独立发布时使用版本化 SDK、wire 和外部协议，不直接依赖 Core 实现源码；独立仓库和 Workspace 拆分在公开版本及兼容测试稳定后推进。TUI 的 surface/feature/framework 分层属于消费端后续调整，不改变 Core 的 L0 或插件生命周期边界。
+bootstrap 暂时仍包含已有 HTTP 路由和宿主适配；本次把入口与实现目录归属对齐，没有宣称所有业务逻辑已按最终需求重写。
 
 ## 检查
 
 ```powershell
+python -B scripts/check_ssot_layout.py
+python -B scripts/generate_core_plugin_catalog.py --check
 python -B scripts/check_plugin_boundaries.py
 python -B scripts/check_test_layout.py
 cargo test --workspace --all-targets --locked
+cargo run -p codeagent-core --bin codeagent-core -- --help
 ```
 
-依赖检查同时检查平台专属依赖、公共层反向依赖和 Cordis 适配位置，CI 在编译前执行。测试仍保留 MVP 的真实运行路径，不以空实现替换现有能力。
-
-
-`commons/plugin-package` 是可复用验证基础设施，不拥有安装、选版或路由策略。管理器选择信任根并消费验证结果；执行插件只接受验签流程生成的包。`PackageView` 仅提供只读数据，普通状态 Schema 解析也不授予已验签身份。插件可依赖这些通用基础设施，但不能依赖其他插件实现。
+CI 在构建前强制执行目录、描述符、依赖和测试布局门禁；bot-gate 同时登记这些检查。门禁检查 Cargo 实际成员、元数据、依赖别名、平台依赖、re-export 和自定义目标入口，阻止目录回退及插件越界。

@@ -1,6 +1,6 @@
 mod plugin;
 
-use cordis_kernel::{PreparedPlugin, Routing, Runtime};
+use cordis_rs::{PreparedPlugin, Routing, Runtime};
 use plugin::{EventsPlugin, Tick, TickSource};
 use std::sync::{
     Arc,

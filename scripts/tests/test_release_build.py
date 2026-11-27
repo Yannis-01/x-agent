@@ -12,20 +12,20 @@ from release_build import ROOT, cargo_artifacts, rust_identity, source_assets  #
 
 class ReleaseBuild(unittest.TestCase):
     def test_moved_repository_contracts_keep_the_published_archive_layout(self):
-        descriptor = "commons/contracts/proto/codeagent/v1/descriptor.pb"
-        schema = "commons/contracts/schemas/codeagent/v1/common/EventEnvelope.schema.json"
+        descriptor = "contracts/proto/codeagent/v1/descriptor.pb"
+        schema = "contracts/schemas/codeagent/v1/common/EventEnvelope.schema.json"
         with patch("release_build.command_output", return_value=f"{descriptor}\0{schema}\0") as listing:
             assets = source_assets(allow_dirty=True)
         self.assertEqual(assets, {
             "proto/codeagent/v1/descriptor.pb": ROOT / descriptor,
             "schemas/codeagent/v1/common/EventEnvelope.schema.json": ROOT / schema,
         })
-        self.assertIn("commons/contracts/proto/codeagent/v1", listing.call_args.args)
-        self.assertIn("commons/contracts/schemas/codeagent/v1", listing.call_args.args)
+        self.assertIn("contracts/proto/codeagent/v1", listing.call_args.args)
+        self.assertIn("contracts/schemas/codeagent/v1", listing.call_args.args)
 
     def test_cargo_outputs_come_from_binary_artifacts_for_expected_packages(self):
         targets = {
-            'agent-server': 'codeagent-server',
+            'codeagent-core': 'codeagent-server',
             'agent-client-sdk': 'codeagent-client',
             'agent-client-tui': 'codeagent-tui',
         }

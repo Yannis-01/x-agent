@@ -10,9 +10,9 @@ cargo run --locked -p codeagent-plugin-tutorial --features wasi-example --exampl
 
 预期输出 `HELLO, 世界! STRASSE`。这验证的是组件宿主调用，不是模型 Turn 或服务端安装。
 
-**Worker 路线：**先从 [`commons/contracts/proto/codeagent/v1/worker/`](../../commons/contracts/proto/codeagent/v1/worker) 读取 RPC 定义；Rust 类型见 [`agent-worker-protocol`](../../commons/contracts/worker-protocol/src/lib.rs)。挑一种宿主已支持的能力，按契约实现相应调用和生命周期 RPC；不要只验证业务函数。用[服务端启动测试](../../app/agent-server/tests/worker_startup.rs)及其子套件对照启动、健康检查、调用、取消和退出。核对目标平台的隔离与资源约束。
+**Worker 路线：**先从 [`contracts/proto/codeagent/v1/worker/`](../../contracts/proto/codeagent/v1/worker) 读取 RPC 定义；Rust 类型见 [`agent-worker-protocol`](../../crates/compatibility/external-wire/src/lib.rs)。挑一种宿主已支持的能力，按契约实现相应调用和生命周期 RPC；不要只验证业务函数。用[服务端启动测试](../../crates/core/runtime/bootstrap/tests/worker_startup.rs)及其子套件对照启动、健康检查、调用、取消和退出。核对目标平台的隔离与资源约束。
 
-**Wasm 路线：**先核对所选能力对应的宿主 ABI。若学习 `bytes_v1`，可以从 [echo WAT 及宿主测试](../../plugins/infrastructure/agent-wasm-host/tests/bytes_v1.rs) 读起，理解线性内存、导出签名和输入输出边界；这不是任意 WASI CLI 的兼容承诺。再用[已验证包测试](../../plugins/infrastructure/agent-wasm-host/tests/verified_package.rs)核对包与宿主的装载关系。
+**Wasm 路线：**先核对所选能力对应的宿主 ABI。若学习 `bytes_v1`，可以从 [echo WAT 及宿主测试](../../crates/core/plugins/infrastructure/sandbox-isolation/_merge/wasm-host/tests/bytes_v1.rs) 读起，理解线性内存、导出签名和输入输出边界；这不是任意 WASI CLI 的兼容承诺。再用[已验证包测试](../../crates/core/plugins/infrastructure/sandbox-isolation/_merge/wasm-host/tests/verified_package.rs)核对包与宿主的装载关系。
 
 )。
 

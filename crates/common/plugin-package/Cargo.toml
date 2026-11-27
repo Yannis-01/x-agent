@@ -1,0 +1,35 @@
+
+[ "package" ]
+"name" = "agent-plugin-package"
+"version" = "0.1.0"
+"edition" = "2024"
+"license" = "MIT"
+
+[ "dependencies" ]
+
+[ "dependencies"."core-contracts" ]
+"path" = "../../core/contracts/core-contracts"
+
+[ "dependencies"."ed25519-dalek" ]
+"version" = "2.2"
+
+[ "dependencies"."hex" ]
+"version" = "0.4"
+
+[ "dependencies"."serde" ]
+"version" = "1"
+"features" = ["derive"]
+
+[ "dependencies"."serde_json" ]
+"version" = "1"
+
+[ "dependencies"."sha2" ]
+"version" = "0.10"
+
+[ "dependencies"."thiserror" ]
+"version" = "2"
+
+[ "dependencies"."zip" ]
+"version" = "9.0.5"
+"default-features" = false
+"features" = ["deflate-flate2-zlib-rs"]

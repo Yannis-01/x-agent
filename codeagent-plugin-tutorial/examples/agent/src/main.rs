@@ -2,7 +2,7 @@ use codeagent_tutorial_agent::{
     Agent, AgentPlugin, Interaction, InteractionPlugin, Message, Model, Publish, RemoteModel,
     Session, SkillCatalog, ToolsPlugin, TurnResult, Workspace,
 };
-use cordis_kernel::{FiberState, PreparedPlugin, Runtime};
+use cordis_rs::{FiberState, PreparedPlugin, Runtime};
 use std::io::{self, Write};
 use tokio::runtime::Handle;
 

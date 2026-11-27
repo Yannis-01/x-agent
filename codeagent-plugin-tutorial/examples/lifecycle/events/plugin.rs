@@ -1,4 +1,4 @@
-use cordis_kernel::{
+use cordis_rs::{
     ApplyContext, Context, DispatchError, Event, InjectSpec, Listener, ListenerOptions, Plugin,
     ResourceError, Routing, Service,
 };

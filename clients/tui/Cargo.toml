@@ -1,25 +1,56 @@
-[package]
-name = "agent-client-tui"
-version = "0.1.0"
-edition = "2024"
 
-[[bin]]
-name = "codeagent-tui"
-path = "src/main.rs"
+[ "package" ]
+"name" = "agent-client-tui"
+"version" = "0.1.0"
+"edition" = "2024"
 
-[dependencies]
-agent-client-sdk = { path = "../agent-client-sdk" }
-agent-contracts = { path = "../../commons/contracts/domain" }
-agent-local-credentials = { path = "../../commons/agent-local-credentials" }
-getrandom = "0.4"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-time = { version = "0.3", features = ["formatting"] }
-tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
+[[ "bin" ]]
+"name" = "codeagent-tui"
+"path" = "src/main.rs"
 
-[dev-dependencies]
-agent-server = { path = "../../app/agent-server" }
-agent-storage-sqlite = { path = "../../plugins/infrastructure/agent-storage-sqlite" }
-axum = "0.8"
-futures-util = "0.3"
-tokio = { version = "1", features = ["net"] }
+[ "dependencies" ]
+
+[ "dependencies"."core-sdk" ]
+"path" = "../../crates/core/contracts/core-sdk"
+
+[ "dependencies"."core-contracts" ]
+"path" = "../../crates/core/contracts/core-contracts"
+
+[ "dependencies"."agent-local-credentials" ]
+"path" = "../../crates/common/local-credentials"
+
+[ "dependencies"."getrandom" ]
+"version" = "0.4"
+
+[ "dependencies"."serde" ]
+"version" = "1"
+"features" = ["derive"]
+
+[ "dependencies"."serde_json" ]
+"version" = "1"
+
+[ "dependencies"."time" ]
+"version" = "0.3"
+"features" = ["formatting"]
+
+[ "dependencies"."tokio" ]
+"version" = "1"
+"features" = ["macros", "rt", "sync", "time"]
+
+[ "dev-dependencies" ]
+
+[ "dev-dependencies"."core-bootstrap" ]
+"path" = "../../crates/core/runtime/bootstrap"
+
+[ "dev-dependencies"."codeagent-plugin-session-management" ]
+"path" = "../../crates/core/plugins/context-management/session-management"
+
+[ "dev-dependencies"."axum" ]
+"version" = "0.8"
+
+[ "dev-dependencies"."futures-util" ]
+"version" = "0.3"
+
+[ "dev-dependencies"."tokio" ]
+"version" = "1"
+"features" = ["net"]

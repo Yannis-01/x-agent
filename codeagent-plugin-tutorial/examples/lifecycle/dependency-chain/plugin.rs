@@ -1,5 +1,5 @@
 use crate::{events::TickSource, greeting::GreetingService};
-use cordis_kernel::{ApplyContext, InjectSpec, Listener, Plugin};
+use cordis_rs::{ApplyContext, InjectSpec, Listener, Plugin};
 use std::{
     convert::Infallible,
     io,

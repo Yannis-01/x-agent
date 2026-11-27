@@ -1,0 +1,37 @@
+
+[ "package" ]
+"name" = "codeagent-plugin-tool-execution"
+"version" = "0.1.0"
+"edition" = "2024"
+"license" = "MIT"
+
+[ "package"."metadata" ]
+
+[ "package"."metadata"."codeagent" ]
+"domain" = "tools-and-extensions"
+"plugin_id" = "tool_execution"
+"logical_plugins" = ["tool_execution"]
+"source_components" = ["agent-plugins-tool"]
+
+[ "dependencies" ]
+
+[ "dependencies"."core-services" ]
+"path" = "../../../contracts/core-services"
+
+[ "dependencies"."core-contracts" ]
+"path" = "../../../contracts/core-contracts"
+
+[ "dependencies"."serde_json" ]
+"version" = "1"
+
+[ "dependencies"."thiserror" ]
+"version" = "2"
+
+[ "dependencies"."cordis-plugin-sdk" ]
+"path" = "../../../../cordis/cordis-plugin-sdk"
+
+[ "dev-dependencies" ]
+
+[ "dev-dependencies"."tokio" ]
+"version" = "1"
+"features" = ["macros", "rt"]

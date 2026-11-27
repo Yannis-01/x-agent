@@ -1,11 +1,11 @@
-use agent_contracts::CancellationToken;
-use agent_plugin_manager::{
+use codeagent_plugin_extension_management::{
     CapabilityDecl, HostCompatibility, PluginManifest, TrustedKeyRing, verify_zip_package,
     zip_signing_payload,
 };
-use agent_wasm_host::{WasiProfile, WasmHost, WasmLimits};
-use agent_worker_protocol::worker::{InvokeRequest, InvokeResponse};
+use codeagent_plugin_sandbox_isolation::wasm_host::{WasiProfile, WasmHost, WasmLimits};
+use core_contracts::CancellationToken;
 use ed25519_dalek::{Signer, SigningKey};
+use external_wire::worker::{InvokeRequest, InvokeResponse};
 use prost::Message;
 use sha2::{Digest, Sha256};
 use std::{

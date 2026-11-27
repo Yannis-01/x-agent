@@ -1,7 +1,7 @@
 mod greeting;
 mod plugin;
 
-use cordis_kernel::{PreparedPlugin, Runtime};
+use cordis_rs::{PreparedPlugin, Runtime};
 use greeting::GreetingService;
 use plugin::GreetingPlugin;
 use tokio::runtime::Handle;

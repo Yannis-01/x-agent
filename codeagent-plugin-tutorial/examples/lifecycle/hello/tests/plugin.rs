@@ -1,5 +1,5 @@
 use super::{GreetingPlugin, GreetingService};
-use cordis_kernel::{PreparedPlugin, Runtime};
+use cordis_rs::{PreparedPlugin, Runtime};
 use tokio::runtime::Handle;
 
 #[tokio::test]

@@ -1,5 +1,5 @@
 use crate::{Agent, FileTools, Interaction, Model, SkillCatalog, Workspace};
-use cordis_kernel::{ApplyContext, InjectSpec, Plugin, ResourceError, Service};
+use cordis_rs::{ApplyContext, InjectSpec, Plugin, ResourceError, Service};
 use std::{convert::Infallible, io, sync::Arc};
 
 /// Adapter for an already constructed local capability.

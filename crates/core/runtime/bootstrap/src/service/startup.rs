@@ -1,0 +1,692 @@
+//! 处理本机服务启动和恢复。准备完成后才允许接纳请求。
+
+use super::{
+    LocalService, PersistenceService, ReasonCode, StatusFile, backup_scheduler, backup_status,
+    builtin_runtime::BuiltinRuntime, critical_services, edge_plugin, hot_profile, lock_data_dir,
+    maintenance_notice, operator_maintenance, plugin_admin_recovery, rate_limit, report_status,
+    runtime_plugins,
+};
+use crate::{
+    ServerState,
+    observability::{
+        storage_metrics::{
+            StorageTelemetryPlugin, StorageTelemetryService, WriteTelemetrySink,
+            default_write_telemetry,
+        },
+        tool_metrics::{
+            ToolTelemetryPlugin, ToolTelemetryService, ToolTelemetrySink, default_tool_telemetry,
+        },
+    },
+};
+use codeagent_plugin_configuration_and_feature_flags::Profile;
+use codeagent_plugin_extension_management::TrustedKeyRing;
+use codeagent_plugin_session_management::storage::StorageError;
+use cordis_rs::{FiberState, Service};
+use core_contracts::PluginId;
+use std::{io, net::SocketAddr, path::Path, sync::Arc};
+use tokio::net::TcpListener;
+
+mod storage;
+use storage::StartupStorage;
+
+#[derive(Default)]
+/// 可信启动器提供的扩展配置，YAML Profile 只配置已由代码接受的能力。
+pub(super) struct TrustedStartupPlugins {
+    pub(super) package_trust: Option<TrustedKeyRing>,
+    pub(super) policy_rules: Vec<codeagent_plugin_security_checks::PolicyRule>,
+    pub(super) write_telemetry: Option<WriteTelemetrySink>,
+    pub(super) tool_telemetry: Option<ToolTelemetrySink>,
+}
+
+impl LocalService {
+    /// 启动器参数或凭据校验失败时发布结果，已运行的进程持锁时保留其状态。
+    pub fn record_failed_launch(data_dir: &Path, reason: ReasonCode) -> io::Result<()> {
+        if !matches!(
+            reason,
+            ReasonCode::InvalidConfiguration | ReasonCode::InvalidCredential
+        ) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "not a launch validation error",
+            ));
+        }
+        let _lock = lock_data_dir(data_dir)?;
+        StatusFile::new(data_dir).publish(reason).map(|_| ())
+    }
+
+    pub async fn open(data_dir: &Path, addr: SocketAddr, bearer: &str) -> io::Result<Self> {
+        Self::open_with_profile(data_dir, addr, bearer, &Profile::default()).await
+    }
+
+    /// 将校验后的本机 Profile 应用到传输能力与 SQLite 快照策略。
+    pub async fn open_with_profile(
+        data_dir: &Path,
+        addr: SocketAddr,
+        bearer: &str,
+        profile: &Profile,
+    ) -> io::Result<Self> {
+        Self::open_configured(
+            data_dir,
+            addr,
+            bearer,
+            profile,
+            TrustedStartupPlugins::default(),
+            async |_: &mut Self| Ok(()),
+            |_| Ok(()),
+        )
+        .await
+    }
+
+    /// 受信任启动器可为此服务实例显式启用附加能力规则。
+    pub async fn open_with_policy_rules(
+        data_dir: &Path,
+        addr: SocketAddr,
+        bearer: &str,
+        profile: &Profile,
+        package_trust: Option<TrustedKeyRing>,
+        rules: Vec<codeagent_plugin_security_checks::PolicyRule>,
+    ) -> io::Result<Self> {
+        codeagent_plugin_security_checks::validate_rules(rules.iter().cloned())
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+        Self::open_configured(
+            data_dir,
+            addr,
+            bearer,
+            profile,
+            TrustedStartupPlugins {
+                package_trust,
+                policy_rules: rules,
+                ..Default::default()
+            },
+            async |_: &mut Self| Ok(()),
+            |_| Ok(()),
+        )
+        .await
+    }
+
+    /// 在服务就绪前打开本机插件安装库，使用发行构建提供的信任根。
+    pub async fn open_with_installed_plugins(
+        data_dir: &Path,
+        addr: SocketAddr,
+        bearer: &str,
+        profile: &Profile,
+        plugin_trust: TrustedKeyRing,
+    ) -> io::Result<Self> {
+        Self::open_with_launcher(data_dir, addr, bearer, profile, plugin_trust, |_| Ok(())).await
+    }
+
+    /// 持有数据目录锁时完成可信启动器的凭据装配，随后发布服务就绪状态。
+    pub async fn open_with_launcher(
+        data_dir: &Path,
+        addr: SocketAddr,
+        bearer: &str,
+        profile: &Profile,
+        plugin_trust: TrustedKeyRing,
+        prepare_credentials: impl FnOnce(&Self) -> io::Result<()>,
+    ) -> io::Result<Self> {
+        Self::open_with_runtime(
+            data_dir,
+            addr,
+            bearer,
+            profile,
+            plugin_trust,
+            async |_: &mut Self| Ok(()),
+            prepare_credentials,
+        )
+        .await
+    }
+
+    /// 可信启动器的运行时准备在写凭据、提交队列恢复和发布就绪状态之前执行。
+    pub async fn open_with_runtime(
+        data_dir: &Path,
+        addr: SocketAddr,
+        bearer: &str,
+        profile: &Profile,
+        plugin_trust: TrustedKeyRing,
+        prepare_runtime: impl AsyncFnOnce(&mut Self) -> io::Result<()>,
+        prepare_credentials: impl FnOnce(&Self) -> io::Result<()>,
+    ) -> io::Result<Self> {
+        Self::open_configured(
+            data_dir,
+            addr,
+            bearer,
+            profile,
+            TrustedStartupPlugins {
+                package_trust: Some(plugin_trust),
+                ..Default::default()
+            },
+            prepare_runtime,
+            prepare_credentials,
+        )
+        .await
+    }
+
+    pub(super) async fn open_configured(
+        data_dir: &Path,
+        addr: SocketAddr,
+        bearer: &str,
+        profile: &Profile,
+        plugins: TrustedStartupPlugins,
+        prepare_runtime: impl AsyncFnOnce(&mut Self) -> io::Result<()>,
+        prepare_credentials: impl FnOnce(&Self) -> io::Result<()>,
+    ) -> io::Result<Self> {
+        if !addr.ip().is_loopback() || !profile.transport.bind.contains(&addr.ip()) {
+            let _ = Self::record_failed_launch(data_dir, ReasonCode::InvalidConfiguration);
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "local service requires loopback",
+            ));
+        }
+        if bearer.is_empty() || !bearer.bytes().all(|byte| byte.is_ascii_graphic()) {
+            let _ = Self::record_failed_launch(data_dir, ReasonCode::InvalidCredential);
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "missing or invalid local bearer credential",
+            ));
+        }
+
+        let data_dir = std::path::absolute(data_dir)?;
+        let database_path = data_dir.join("db").join("codeagent.sqlite");
+        let backup_directory = data_dir.join("backups");
+        let service_data_dir = data_dir.clone();
+        let backup_profile = profile.backup.clone();
+        let backup_status = backup_status::BackupStatus::default();
+        let snapshot_wake = Arc::new(tokio::sync::Notify::new());
+        let sqlite_snapshot_wake = snapshot_wake.clone();
+        let recovered_backup_status = backup_status.clone();
+        let runtime_profile = profile.runtime.clone();
+        let bearer = bearer.to_owned();
+        let transport = profile.transport.clone();
+        let bucket = rate_limit::TokenBucket::new(&profile.rate_limit)?;
+        let storage = profile.storage.clone();
+        let queue_limit = usize::from(profile.session.queue_limit);
+        let package_trust = plugins.package_trust;
+        let StartupStorage {
+            store,
+            verified_backup_recovery_started,
+            instance_lock,
+            status_file,
+            plugin_inventory,
+            listener,
+            deletion_fence,
+            builtin_reattachment,
+        } = tokio::task::spawn_blocking(move || {
+            StartupStorage::open(
+                &data_dir,
+                addr,
+                package_trust,
+                storage,
+                queue_limit,
+                sqlite_snapshot_wake,
+                recovered_backup_status,
+            )
+        })
+        .await
+        .map_err(io::Error::other)??;
+        let recovered = verified_backup_recovery_started.is_some();
+        let backup_status = backup_status.with_deletion_fence(deletion_fence.clone());
+        let listener = TcpListener::from_std(listener)
+            .inspect_err(|_| report_status(&status_file, ReasonCode::ListenerUnavailable))?;
+        let instance_lock = Arc::new(instance_lock);
+        let recovery_lock = instance_lock.clone();
+        let recovery_inventory = plugin_inventory.clone();
+        let mut runtime = BuiltinRuntime::new().with_instance_lock(instance_lock.clone());
+        // 先完成 Cordis 装配。后续任一步失败时，使用同一个 Runtime 逆序退役已挂载插件。
+        let init = async {
+            let store = if recovered {
+                store
+            } else {
+                let telemetry = runtime
+                    .mount_service::<_, StorageTelemetryService>(
+                        StorageTelemetryPlugin,
+                        plugins.write_telemetry.or_else(default_write_telemetry),
+                    )
+                    .await?;
+                crate::observability::storage_metrics::write_telemetry::attach(
+                    &telemetry,
+                    store.with_runtime_health(),
+                )
+            };
+            let id = PluginId::from(PersistenceService::NAME);
+            runtime
+                .mount(id.clone(), codeagent_plugin_session_management::storage::SqliteStoragePlugin, store)
+                .await
+                .map_err(io::Error::other)?;
+            if runtime.settled_state(&id).await.map_err(io::Error::other)?
+                != Some(FiberState::Active)
+            {
+                return Err(io::Error::other(
+                    "SQLite Cordis service did not become active",
+                ));
+            }
+            let persistence = runtime
+                .service::<PersistenceService>()
+                .map_err(io::Error::other)?;
+            let store = persistence.as_ref().clone();
+            let reader = runtime
+                .mount_service::<_, crate::events::EventReadService>(
+                    crate::events::EventReadPlugin,
+                    persistence.clone(),
+                )
+                .await?;
+            let messages = runtime
+                .mount_service::<_, crate::session_messages::SessionMessageService>(
+                    crate::session_messages::SessionMessagePlugin,
+                    persistence.clone(),
+                )
+                .await?;
+            // 诊断维护仍允许授权的只读目录查询，与持久事件使用相同的可信存储。
+            let catalog = runtime
+                .mount_service::<_, crate::session_catalog::SessionCatalogService>(
+                    crate::session_catalog::SessionCatalogPlugin,
+                    persistence.clone(),
+                )
+                .await?;
+            let projection = runtime
+                .mount_service::<_, crate::session_projection::SessionProjectionService>(
+                    crate::session_projection::SessionProjectionPlugin,
+                    persistence.clone(),
+                )
+                .await?;
+            let export = runtime
+                .mount_service::<_, crate::session_export::SessionExportService>(
+                    crate::session_export::SessionExportPlugin,
+                    persistence,
+                )
+                .await?;
+            let recovery_evidence = runtime
+                .mount_service::<_, codeagent_plugin_agent_runtime::recovery::RecoveryEvidenceService>(
+                    codeagent_plugin_agent_runtime::recovery::RecoveryEvidencePlugin,
+                    crate::persistence::SNAPSHOT_SCHEMA_VERSION.into(),
+                )
+                .await?;
+            let mut state = ServerState::with_storage(store.clone());
+            state.bind_verified_event_reader(reader);
+            state.bind_session_messages(messages);
+            state.bind_session_catalog(catalog);
+            state.bind_session_projection(projection);
+            state.bind_session_export(export);
+            state.bind_recovery_evidence(recovery_evidence);
+            let recovery = if recovered {
+                None
+            } else {
+                Some(runtime_plugins::mount_recovery(&mut runtime, &mut state).await?)
+            };
+            let (mut state, maintenance, recovery_summary) =
+                tokio::task::spawn_blocking(move || {
+                    let _instance_lock = recovery_lock;
+                    let Some(recovery) = recovery else {
+                        return Ok((state, true, None));
+                    };
+                    // 局部回放异常只隔离对应 Session。主库级损坏仍进入全局维护。
+                    let validation = runtime_plugins::synchronize_startup(&recovery);
+                    match validation {
+                        Ok(report) => {
+                            if let Some(inventory) = &recovery_inventory {
+                                inventory.project_installations(&store)?;
+                                inventory.project_revocations(&store)?;
+                                plugin_admin_recovery::run(&store, inventory)
+                                    .map_err(io::Error::other)?;
+                            }
+                            Ok((state, false, Some(report)))
+                        }
+                        Err(StorageError::Recovery(_)) => Ok((state, true, None)),
+                        Err(error) => Err(io::Error::other(error)),
+                    }
+                })
+                .await
+                .map_err(io::Error::other)??;
+            state.auth_token = Some(bearer);
+            if maintenance {
+                // 只读恢复保留存储与诊断入口，业务插件退出。
+                runtime_plugins::retire(&mut runtime).await?;
+                state.disable_policy();
+            } else {
+                let telemetry = runtime
+                    .mount_service::<_, ToolTelemetryService>(
+                        ToolTelemetryPlugin,
+                        plugins.tool_telemetry.or_else(default_tool_telemetry),
+                    )
+                    .await?;
+                state.bind_tool_telemetry(telemetry);
+                critical_services::mount_execution_services(
+                    &mut runtime,
+                    &mut state,
+                    plugins.policy_rules,
+                )
+                .await?;
+            }
+            let startup_profile = if maintenance {
+                None
+            } else {
+                let store = state.storage.clone().expect("startup mounted SQLite");
+                let startup = profile.clone();
+                let guard = instance_lock.clone();
+                Some(
+                    tokio::task::spawn_blocking(move || {
+                        hot_profile::StartupProfile::prepare(store, startup, guard)
+                    })
+                    .await
+                    .map_err(io::Error::other)??,
+                )
+            };
+            if !maintenance {
+                runtime_plugins::mount(
+                    &mut runtime,
+                    &mut state,
+                    startup_profile
+                        .as_ref()
+                        .map(hot_profile::StartupProfile::publication),
+                    &service_data_dir,
+                    deletion_fence.clone(),
+                )
+                .await?;
+                let devices = runtime
+                    .mount_service::<_, crate::device_credentials::DeviceCredentials>(
+                        crate::device_credentials::DeviceCredentialsPlugin,
+                        instance_lock.clone(),
+                    )
+                    .await?;
+                state.devices = Some(devices.as_ref().clone());
+            }
+            runtime
+                .mount_service::<_, edge_plugin::EdgeService>(edge_plugin::EdgePlugin, ())
+                .await?;
+            Ok((state, maintenance, startup_profile, recovery_summary))
+        }
+        .await;
+        match init {
+            Ok((state, maintenance, startup_profile, recovery_summary)) => {
+                let profile_publication = startup_profile
+                    .as_ref()
+                    .map(hot_profile::StartupProfile::publication);
+                let bucket_and_profile = if let Some(profile) = profile_publication.as_ref() {
+                    let effective = profile.current();
+                    (|| {
+                        let managed = runtime
+                            .service::<codeagent_plugin_configuration_and_feature_flags::ProfileService>()
+                            .map_err(io::Error::other)?;
+                        let bucket = rate_limit::TokenBucket::new(&effective.profile.rate_limit)?
+                            .with_managed_profile(managed)?;
+                        Ok((bucket, effective.profile.runtime.clone()))
+                    })()
+                } else {
+                    Ok((bucket, runtime_profile))
+                };
+                let (bucket, runtime_profile) = match bucket_and_profile {
+                    Ok(result) => result,
+                    Err(error) => {
+                        let _ = runtime.shutdown().await;
+                        report_status(&status_file, ReasonCode::RuntimeUnavailable);
+                        return Err(error);
+                    }
+                };
+                let mut service = Self {
+                    state,
+                    snapshot_wake,
+                    data_dir: service_data_dir,
+                    listener,
+                    instance_lock,
+                    runtime,
+                    transport,
+                    bucket,
+                    status_file,
+                    maintenance,
+                    builtin_reattachment,
+                    verified_backup_recovery_started,
+                    startup_recovery_summary: recovery_summary,
+                    maintenance_notice: None,
+                    managed_maintenance_credentials: false,
+                    managed_plugin_emergency_publisher: None,
+                    launcher_credential_renewals: Vec::new(),
+                    desktop_notifications: false,
+                    backup: None,
+                    backup_status,
+                    runtime_profile,
+                    hot_profile: None,
+                    manual_model_probe: None,
+                    startup_profile_publication: profile_publication,
+                    plugin_inventory,
+                    installed_worker: None,
+                    plugin_admin: None,
+                    wasi_memory: None,
+                    wasi_online: None,
+                    artifact_gateway: crate::ArtifactGateway::default(),
+                    checkpoint_key: None,
+                    deletion_fence,
+                };
+                if service.builtin_reattachment.is_some() && service.maintenance {
+                    service
+                        .abort_startup(ReasonCode::BuiltinPersistenceUnavailable)
+                        .await;
+                    return Err(io::Error::other(
+                        "built-in SQLite reattachment requires the verified writable primary",
+                    ));
+                }
+                let prepared_artifact = match service.prepare_artifacts().await {
+                    Ok(prepared) => prepared,
+                    Err(error) => {
+                        service.abort_startup(ReasonCode::StorageUnavailable).await;
+                        return Err(error);
+                    }
+                };
+                if !service.maintenance
+                    && let Err(error) = prepare_runtime(&mut service).await
+                {
+                    service.abort_startup(ReasonCode::RuntimeUnavailable).await;
+                    return Err(error);
+                }
+                if let Err(error) = prepare_credentials(&service) {
+                    // 凭据失败仍持有实例锁，发布失败时保留上次成功启动时间。
+                    service.abort_startup(ReasonCode::InvalidCredential).await;
+                    return Err(error);
+                }
+                if let Some(worker) = &service.installed_worker
+                    && let Err(error) = worker.validate_ready()
+                {
+                    service.abort_startup(ReasonCode::RuntimeUnavailable).await;
+                    return Err(error);
+                }
+                if let Some(admin) = &service.plugin_admin
+                    && let Err(error) = admin.validate_ready().await
+                {
+                    service.abort_startup(ReasonCode::RuntimeUnavailable).await;
+                    return Err(error);
+                }
+                if let Err(error) = service
+                    .verify_startup_recovery(&backup_directory, recovered)
+                    .await
+                {
+                    service.abort_startup(ReasonCode::RuntimeUnavailable).await;
+                    return Err(error);
+                }
+                if !maintenance && service.maintenance {
+                    if service.builtin_reattachment.is_some() {
+                        service
+                            .abort_startup(ReasonCode::BuiltinPersistenceUnavailable)
+                            .await;
+                        return Err(io::Error::other(
+                            "built-in SQLite reattachment requires the verified writable primary",
+                        ));
+                    }
+                    let retired = async {
+                        runtime_plugins::retire(&mut service.runtime).await?;
+                        critical_services::retire_execution_services(
+                            &mut service.runtime,
+                            &mut service.state,
+                        )
+                        .await
+                    }
+                    .await;
+                    if let Err(error) = retired {
+                        service.abort_startup(ReasonCode::RuntimeUnavailable).await;
+                        return Err(error);
+                    }
+                }
+                if let Err(error) = service.activate_prepared_runtime(prepared_artifact).await {
+                    service.abort_startup(ReasonCode::RuntimeUnavailable).await;
+                    return Err(error);
+                }
+                let snapshots = match service.snapshot_capture() {
+                    Ok(snapshots) => snapshots,
+                    Err(error) => {
+                        service.abort_startup(ReasonCode::RuntimeUnavailable).await;
+                        return Err(error);
+                    }
+                };
+                service.backup =
+                    service
+                        .state
+                        .storage
+                        .clone()
+                        .zip(snapshots)
+                        .map(|(store, snapshots)| {
+                            backup_scheduler::BackupScheduler::new(
+                                store,
+                                snapshots,
+                                database_path,
+                                backup_directory,
+                                backup_profile,
+                                service.backup_status.clone(),
+                            )
+                        });
+                service.startup_profile_publication = None;
+                if !service.maintenance
+                    && let Some(profile) = startup_profile
+                {
+                    // 装配完成后原子提交启动 Profile 和恢复队列，再替换共享协调器。
+                    let app = service.state.app.clone();
+                    let committed = tokio::task::spawn_blocking(move || {
+                        let mut shared = app
+                            .lock()
+                            .map_err(|_| io::Error::other("startup coordinator unavailable"))?;
+                        let (profile, restored) = profile.commit()?;
+                        *shared = restored;
+                        Ok(profile)
+                    })
+                    .await
+                    .map_err(io::Error::other)
+                    .and_then(|result| result);
+                    match committed {
+                        Ok(mut profile) => {
+                            let bound = service
+                                .runtime
+                                .service::<codeagent_plugin_configuration_and_feature_flags::ProfileService>()
+                                .map_err(io::Error::other)
+                                .and_then(|native| profile.bind_service(native));
+                            if let Err(error) = bound {
+                                service.abort_startup(ReasonCode::RuntimeUnavailable).await;
+                                return Err(error);
+                            }
+                            service.hot_profile = Some(profile);
+                        }
+                        Err(error) => {
+                            service.abort_startup(ReasonCode::StorageUnavailable).await;
+                            return Err(error);
+                        }
+                    }
+                }
+                // 只有成功提交启动 Profile 后才结束上一维护代次。
+                let notice_dir = service.data_dir.clone();
+                let notice_lease = service.instance_lock.clone();
+                let maintenance = service.maintenance;
+                service.maintenance_notice = match tokio::task::spawn_blocking(move || {
+                    maintenance_notice::MaintenanceNotice::open(
+                        &notice_dir,
+                        maintenance,
+                        notice_lease,
+                    )
+                })
+                .await
+                .map_err(io::Error::other)
+                .and_then(|result| result)
+                {
+                    Ok(notice) => notice,
+                    Err(error) => {
+                        // 通知文件异常时仍允许查看恢复报告，维护确认接口按不可用处理。
+                        tracing::warn!(kind = ?error.kind(), "maintenance notification ledger unavailable");
+                        None
+                    }
+                };
+                let operator_phase = match operator_maintenance::startup_state(
+                    service
+                        .state
+                        .storage
+                        .clone()
+                        .filter(|_| !service.maintenance),
+                    service.instance_lock.clone(),
+                )
+                .await
+                {
+                    Ok(state) => state,
+                    Err(error) => {
+                        service.abort_startup(ReasonCode::StorageUnavailable).await;
+                        return Err(error);
+                    }
+                };
+                let operator_paused = operator_phase.is_some_and(|state| {
+                    state.phase != codeagent_plugin_session_management::storage::OperatorMaintenancePhase::Ready
+                });
+                if !operator_paused
+                    && let Some(settlement) = service.startup_settlement()
+                    && let Err(error) = settlement.run().await
+                {
+                    tracing::warn!(%error, "startup effect reconciliation deferred");
+                }
+                let reason = if service.builtin_reattachment.is_some() {
+                    ReasonCode::BuiltinPersistenceUnavailable
+                } else if service.maintenance {
+                    ReasonCode::RecoveryRequiresAttention
+                } else if operator_paused {
+                    ReasonCode::OperatorMaintenance
+                } else {
+                    ReasonCode::Ready
+                };
+                // 恢复事务已经提交，状态文件暂不可写时继续服务并保留可查询的状态。
+                report_status(&service.status_file, reason);
+                Ok(service)
+            }
+            Err(error) => {
+                let _ = runtime.shutdown().await;
+                report_status(&status_file, ReasonCode::RuntimeUnavailable);
+                Err(error)
+            }
+        }
+    }
+
+    /// 在宿主与凭据准备完毕后复核队列，避免把已改变的持久状态当作启动时的证据。
+    async fn verify_startup_recovery(
+        &mut self,
+        backup_directory: &Path,
+        recovered: bool,
+    ) -> io::Result<()> {
+        let mut state = self.state.clone();
+        let maintenance = self.maintenance;
+        let instance_lock = self.instance_lock.clone();
+        let backup_directory = backup_directory.to_path_buf();
+        let backup_status = self.backup_status.clone();
+        let (state, maintenance) = tokio::task::spawn_blocking(move || {
+            let _guard = instance_lock;
+            if recovered {
+                return Ok((state, true));
+            }
+            let store = state.storage.as_ref().expect("startup mounted SQLite");
+            if !maintenance {
+                // 装配前再次校验现有数据。恢复事件和队首启动由最终事务发布。
+                match store.validate_turn_queue() {
+                    Ok(()) => return Ok((state, false)),
+                    Err(StorageError::Recovery(_)) => {}
+                    Err(error) => return Err(io::Error::other(error)),
+                }
+            }
+            state.devices = None;
+            backup_status.verify_previous(&backup_directory, || false);
+            Ok((state, true))
+        })
+        .await
+        .map_err(io::Error::other)??;
+        self.state = state;
+        self.maintenance = maintenance;
+        Ok(())
+    }
+}
