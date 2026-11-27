@@ -51,24 +51,27 @@
 
 ## 2 当前代码放在哪里
 
-下表是现有代码的定位入口。应用协调目前分布在 `agent-app` 和 `agent-server`，开发时先找到行为实际所属模块，避免再增加一套平行实现。
+目录归属沿用架构文档的[开发视图](codeagent-architecture.md#372-开发视图)，运行时协作对应[系统逻辑视图](codeagent-architecture.md#35-系统逻辑视图)。`agent-server` 是生产装配入口，`agent-app` 承担应用编排，`agent-kernel` 承担模型与工具调用循环。下表按同一代码分区给出现有开发入口；第 7 节的建议不改变这里的当前目录。
 
-| 开发内容 | 当前目录或入口 | 职责 |
-|---|---|---|
-| 公共领域类型与跨模块端口 | [kernel/agent-contracts/src](../kernel/agent-contracts/src) | 标识、调用上下文、状态、错误、公共 DTO 和业务端口 |
-| Agent 执行规则 | [kernel/agent-kernel/src](../kernel/agent-kernel/src) | 执行循环、预算、取消与合法状态迁移 |
-| 会话串行和协议级幂等协调 | [app/agent-app/src](../app/agent-app/src) | `AppState`、`SessionCoordinator` 及其 Cordis 服务 |
-| Turn 执行协调和运行版本选择 | [turn_runner.rs](../app/agent-server/src/turn_runner.rs)、[scheduler](../app/agent-server/src/scheduler) | 上下文准备、模型与工具调用协调、审批续跑和版本绑定 |
-| HTTP、事件传输和启动装配 | [app/agent-server/src](../app/agent-server/src) | 路由、认证、SSE、WebSocket、启动、关停和可观测性 |
-| 模型实现 | [plugins/agent-plugins-model/src](../plugins/agent-plugins-model/src) | 请求编码、响应解码、流处理和用量归一化 |
-| 工具目录与 Cordis 工具适配 | [plugins/agent-plugins-tool/src](../plugins/agent-plugins-tool/src) | 工具描述、注册与工具网关适配 |
-| 工具副作用与授权接线 | [side_effects](../app/agent-server/src/side_effects)、[agent-capability-gateway](../app/agent-capability-gateway/src) | 当前生产副作用、审批和权限门禁 |
-| 记忆和策略 | [agent-plugins-memory](../plugins/agent-plugins-memory/src)、[agent-plugins-policy](../plugins/agent-plugins-policy/src) | 检索服务和策略能力 |
-| SQLite 实现 | [plugins/agent-storage-sqlite/src](../plugins/agent-storage-sqlite/src) | 事务、迁移、持久事件、业务状态和存储端口实现 |
-| 执行器、插件管理和隔离宿主 | `app/agent-executor`、`app/agent-plugin-manager`、`app/agent-worker-host`、`app/agent-wasm-host` | 受控执行、安装与校验、进程或模块运行 |
-| Worker 协议与外部契约 | [agent-worker-protocol](../app/agent-worker-protocol)、[proto](../proto)、[schemas](../schemas) | 跨进程消息、协议定义和 Schema |
-| Web、TUI 和客户端 SDK | [clients](../clients) | 展示、交互和公开协议消费 |
-| Cordis 通用机制 | [kernel/cordis-kernel/src](../kernel/cordis-kernel/src) | 生命周期、依赖、服务、事件和资源所有权 |
+| 开发视图分区 | 开发内容 | 当前目录或入口 | 职责 |
+|---|---|---|---|
+| `kernel/` | 公共领域类型与跨模块端口 | [agent-contracts/src](../kernel/agent-contracts/src) | 标识、调用上下文、状态、错误、公共 DTO 和业务端口 |
+| `kernel/` | Agent 执行规则 | [agent-kernel/src](../kernel/agent-kernel/src) | 执行循环、预算、取消与合法状态迁移 |
+| `kernel/` | Cordis 通用机制 | [cordis-kernel/src](../kernel/cordis-kernel/src) | 生命周期、依赖、服务、事件和资源所有权 |
+| `app/` | 会话串行和协议级幂等协调 | [agent-app/src](../app/agent-app/src) | `AppState`、`SessionCoordinator` 及其 Cordis 服务 |
+| `app/` | Turn 执行协调和运行版本选择 | [turn_runner.rs](../app/agent-server/src/turn_runner.rs)、[scheduler](../app/agent-server/src/scheduler) | 上下文准备、模型与工具调用协调、审批续跑和版本绑定 |
+| `app/` | HTTP、事件传输和启动装配 | [agent-server/src](../app/agent-server/src) | 路由、认证、SSE、WebSocket、启动、关停和可观测性 |
+| `app/` | 工具副作用与授权接线 | [side_effects](../app/agent-server/src/side_effects)、[agent-capability-gateway](../app/agent-capability-gateway/src) | 当前生产副作用、审批和权限门禁 |
+| `app/` | 执行器、插件管理和隔离宿主 | `app/agent-executor`、`app/agent-plugin-manager`、`app/agent-worker-host`、`app/agent-wasm-host` | 受控执行、安装与校验、进程或模块运行 |
+| `app/` | Worker 协议 | [agent-worker-protocol](../app/agent-worker-protocol) | 跨进程消息与生成的通信接口 |
+| `plugins/` | 模型实现 | [agent-plugins-model/src](../plugins/agent-plugins-model/src) | 请求编码、响应解码、流处理和用量归一化 |
+| `plugins/` | 工具目录与 Cordis 工具适配 | [agent-plugins-tool/src](../plugins/agent-plugins-tool/src) | 工具描述、注册与工具网关适配 |
+| `plugins/` | 记忆和策略 | [agent-plugins-memory](../plugins/agent-plugins-memory/src)、[agent-plugins-policy](../plugins/agent-plugins-policy/src) | 检索服务和策略能力 |
+| `plugins/` | SQLite 实现 | [agent-storage-sqlite/src](../plugins/agent-storage-sqlite/src) | 事务、迁移、持久事件、业务状态和存储端口实现 |
+| `clients/` | Web、TUI 和客户端 SDK | [clients](../clients) | 展示、交互和公开协议消费 |
+| `docs/` | 设计与开发约定 | [架构文档](codeagent-architecture.md)、[开发 SOP](development-sop.md) | 职责、接口、决策和交付流程 |
+
+共享的线协议、Schema、数据库迁移和工具脚本仍分别位于根目录的 [proto](../proto)、[schemas](../schemas)、`migrations/` 和 `scripts/`。目录归属与运行时托管分别判断：`app/` 下的编排、管理器和宿主也可以作为 Cordis 插件运行；实现 `Plugin` 不意味着都应移到当前的 `plugins/` 分区。
 
 修改工具或模型业务时，优先在对应能力模块完成；涉及审批、持久化或实际执行的行为，还需要沿当前生产调用链修改。修改客户端时，通过公开协议连接服务端。
 
@@ -179,6 +182,8 @@ cargo test --locked -p agent-plugins-tool --test plugin --no-run --message-forma
 
 ### 4.3 运行完整服务
 
+这里启动的是 `codeagent-server` 本机 Agent 后端：它提供会话、Turn、模型与工具执行入口、HTTP API 和事件传输，同时在 `/ui` 提供 Web 工作台。Web、CLI 和 TUI 是连接同一后端的消费端，模型 Provider 则是后端调用的另一项服务。
+
 服务需要本地启动环境提供 `CODEAGENT_BEARER_TOKEN`。手动调试新实例时，可以在当前 PowerShell 会话中生成临时开发令牌；客户端使用相同令牌，真实凭据不写入代码和日志。
 
 ```powershell
@@ -188,6 +193,16 @@ cargo run --locked -p agent-server --bin codeagent-server -- `
   --bind 127.0.0.1:18765
 ```
 
+| 参数或环境变量 | 含义 |
+|---|---|
+| `CODEAGENT_BEARER_TOKEN` | 传给本次服务进程的开发认证令牌；客户端连接时需要匹配的认证凭据 |
+| `--locked` | Cargo 使用已提交的 `Cargo.lock`，需要改动锁文件时直接失败 |
+| `-p agent-server` | 选择要构建和运行的 Rust package |
+| `--bin codeagent-server` | 选择该 package 中的服务端可执行程序 |
+| Cargo 参数后的 `--` | 后续参数传给 `codeagent-server`，不再由 Cargo 解析 |
+| `--data-dir ./tmp/dev-instance` | 本次服务实例的数据目录，保存持久状态等本机数据；此相对路径基于启动命令所在的仓库根目录，与仓库代码目录、模型数据目录分别配置 |
+| `--bind 127.0.0.1:18765` | CodeAgent 后端监听的回环 IP 与端口；本例显式选择开发端口，客户端地址必须与之匹配 |
+
 Web 入口为 `http://127.0.0.1:18765/ui`，API 仍需认证。使用单独的数据目录和回环端口；不同并发调试实例分别配置目录和端口。同一实例的数据不要与正式运行目录混用。
 
 上述命令启动本机服务；模型执行还需要已启动的本机 OpenAI-compatible 端点。在启动参数中追加下列选项，并替换为实际地址和模型标识：
@@ -196,15 +211,44 @@ Web 入口为 `http://127.0.0.1:18765/ui`，API 仍需认证。使用单独的�
 --model-address <回环地址:端口> --model <模型标识>
 ```
 
+| 参数或环境变量 | 含义 |
+|---|---|
+| `--model-address` | 后端访问的本机 OpenAI-compatible 模型端点，填写 IP 和端口，如 `127.0.0.1:18080`；与 CodeAgent 自己的 `--bind` 地址分别配置 |
+| `--model` | 传给该模型端点的模型标识；与 `--model-address` 成对提供，值由实际模型服务决定 |
+| `CODEAGENT_MODEL_TOKEN` | 手动启动时向模型端点提供的 Bearer 凭据，与客户端访问 CodeAgent 的令牌用途不同 |
+| `--model-streaming true` | 让后端按约定的 SSE 协议读取模型正文增量及用量；仅在模型端点支持该协议时启用 |
+
 模型端需要 Bearer 时，使用现有模型凭据配置流程；手动启动兼容 `CODEAGENT_MODEL_TOKEN`。端点支持约定的 SSE 和用量回执时，才追加 `--model-streaming true`。当前 `--model-address` 接受回环地址，不能直接填远端 HTTPS URL。
 
-Windows 可在服务启动参数中追加 `--windows-client-credentials`。它会为本次地址在当前登录会话的系统凭据库中写入并续签短期设备令牌。第二个同一登录会话的终端未设置 `CODEAGENT_BEARER_TOKEN` 时，CLI 或 TUI 可读取该令牌；地址必须一致。例如：
+Windows 下要在第二个终端使用系统凭据，先在服务启动参数中追加 `--windows-client-credentials`。这是无需取值的开关，会为本次地址在当前登录会话的系统凭据库中写入并续签短期设备令牌。例如，先正常停止前面的调试实例，再在已设置服务令牌的终端运行：
+
+```powershell
+cargo run --locked -p agent-server --bin codeagent-server -- `
+  --data-dir ./tmp/dev-instance `
+  --bind 127.0.0.1:18765 `
+  --windows-client-credentials
+```
+
+需要模型执行时，仍在此命令中追加前述模型地址、模型标识及必要的流式参数；`--windows-client-credentials` 只配置本机客户端设备凭据。
+
+然后在同一 Windows 登录会话的第二个终端运行以下客户端命令；未设置 `CODEAGENT_BEARER_TOKEN` 时，CLI 或 TUI 会读取与地址匹配的设备令牌。下面两条 Cargo 命令分别查询服务状态、创建会话并进入终端交互，不会启动另一个服务端：
 
 ```powershell
 $env:CODEAGENT_ADDRESS = '127.0.0.1:18765'
 cargo run --locked -p agent-client-sdk --bin codeagent-client -- server status
 cargo run --locked -p agent-client-tui -- new workspace-local config-default '开发会话'
 ```
+
+| 参数或环境变量 | 含义 |
+|---|---|
+| `CODEAGENT_ADDRESS=127.0.0.1:18765` | CLI / TUI 连接的 CodeAgent 后端地址，对应上面的 `--bind`；填写 IP 和端口，不带 `http://`、`/ui`，也不填模型 Provider 地址 |
+| `server status` | `codeagent-client` 的命令，查询目标后端状态并退出 |
+| `new` | TUI 子命令，向后端创建新会话，然后进入交互 |
+| `workspace-local` | 新会话的 `workspace_id` 示例，是业务工作区标识，不是本机目录路径 |
+| `config-default` | 新会话的 `config_profile` 示例，是配置标识，不是 YAML 文件路径；与工作区标识一起按当前服务配置和授权范围选择 |
+| `'开发会话'` | 新会话标题，作为一个位置参数传入；标题含空格时保留引号 |
+
+TUI 的位置参数顺序为 `new <工作区标识> <配置标识> <会话标题>`，解析入口见 [command.rs](../clients/tui/src/command.rs)。要打开已有会话，使用 `open <会话ID>`。
 
 其他启动环境由可信启动器向客户端传入匹配的令牌。客户端命令见 [SDK 说明](../clients/agent-client-sdk/README.md)和 [TUI 说明](../clients/tui/README.md)。
 
