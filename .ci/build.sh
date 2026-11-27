@@ -1,8 +1,30 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# 代码仓动态构建脚本（随 PR / 分支动态修改生效）
-# 仅 Release 构建失败会阻塞流水线；产物与日志通过平台能力 saveDist / saveLogs / saveReport 归档展示
+# ==============================================================================
+# 【CI 流水线专用脚本 · 请勿在本地直接执行】
+#
+# 本脚本仅供 Jenkins CI 沙箱环境调用，强依赖平台注入的 CI SDK 命令
+#（runWithLog / saveDist / saveLogs / saveReport）及预置的跨平台交叉编译工具链。
+#
+# 开发者本地日常构建与检查，请直接使用以下命令（无需运行本脚本）：
+#   1. 本机常规构建：
+#        cargo build                          # Debug 构建
+#        cargo build --release --locked       # Release 构建
+#   2. 本地测试与静态门禁：
+#        cargo fmt --check
+#        cargo clippy --all-targets --locked
+#        cargo test --locked
+#        bot-gate run pr                      # 若已安装 bot-gate，可执行完整本地门禁
+#   3. 本地按需交叉编译（仅在需要产出其他平台二进制时按需执行）：
+#      - Linux x86_64（兼容 glibc >= 2.28，需安装 zig 与 cargo-zigbuild）：
+#          cargo zigbuild --release --target x86_64-unknown-linux-gnu.2.28 --locked
+#      - Linux ARM64（兼容 glibc >= 2.28，需 rustup target add aarch64-unknown-linux-gnu 与 zig / cargo-zigbuild）：
+#          cargo zigbuild --release --target aarch64-unknown-linux-gnu.2.28 --locked
+#      - Windows x86_64 .exe（原生 MSVC，需 rustup target add x86_64-pc-windows-msvc 与 clang / lld / cargo-xwin）：
+#          XWIN_ARCH=x86_64 cargo xwin build --release --target x86_64-pc-windows-msvc --locked
+#      - Windows 上编 Linux 产物：推荐在 WSL2 中执行上述 cargo zigbuild 命令，或在 Windows 安装 zig + cargo-zigbuild
+# ==============================================================================
 
 export PATH="$HOME/.cargo/bin:$PATH"
 
@@ -12,24 +34,26 @@ CI_TOOLS_CACHE="${CI_TOOLS_CACHE:-$HOME/.cache/ci-tools}"
 GATE_PROFILE="${BOT_GATE_PROFILE:-pr}"
 GATE_OUT_DIR="${BOT_GATE_OUT_DIR:-.botgate}"
 
-# 本地直接运行时的轻量兜底（在 Jenkins 沙箱中由平台注入真实命令）
-if ! command -v saveLogs >/dev/null 2>&1; then
-    saveLogs() { :; }
-    saveDist() { :; }
-    saveReport() { cat >/dev/null || true; }
-    runWithLog() {
-        local label="${1:-}"
-        if [[ "${1:-}" == "--name" ]]; then
-            label="${2:-}"
-            shift 2
+# 校验 CI 流水线专用环境与必需工具链，防止在本地被误跑或工具缺失时静默降级
+require_ci_env() {
+    local missing=()
+    if [[ "${CI:-}" != "true" ]]; then
+        echo "✖ .ci/build.sh 仅限 CI 流水线沙箱环境使用（未检测到 CI=true）。本地开发请参考脚本顶部注释中的 cargo / bot-gate 命令。" >&2
+        exit 1
+    fi
+    for cmd in runWithLog saveDist saveLogs saveReport cargo rustc cargo-zigbuild cargo-xwin python3; do
+        if ! command -v "${cmd}" >/dev/null 2>&1; then
+            missing+=("${cmd}")
         fi
-        local log_file="${1:-}"
-        shift || true
-        [[ -z "${label}" ]] && label="${log_file}"
-        echo "▶ [${label}] $ $*"
-        "$@"
-    }
-fi
+    done
+    if (( ${#missing[@]} > 0 )); then
+        echo "✖ CI 沙箱环境缺少必需命令: ${missing[*]}" >&2
+        echo "  （若在本地手动验证，请直接使用脚本顶部注释中的 cargo / cargo zigbuild / cargo xwin 命令）" >&2
+        exit 1
+    fi
+}
+
+require_ci_env
 
 ensure_cargo_tool() {
     local crate=$1
@@ -58,48 +82,84 @@ prepare_ci_tools() {
 
 # 1. 阻塞性构建检查：同时产出 Linux x86_64、Linux ARM64 与原生 Windows MSVC (.exe) 产物
 BINS=(codeagent-server codeagent-client codeagent-tui codeagent-plugin-pack)
+TARGET_ROOT="${CARGO_TARGET_DIR:-target}"
+TARGET_ROOT="${TARGET_ROOT%/}"
+X64_TARGET="${LINUX_X86_64_TARGET:-x86_64-unknown-linux-gnu}"
+X64_ZIG_TARGET="${LINUX_X86_64_ZIG_TARGET:-x86_64-unknown-linux-gnu.2.28}"
 ARM64_TARGET="${LINUX_ARM64_TARGET:-aarch64-unknown-linux-gnu}"
 ARM64_ZIG_TARGET="${LINUX_ARM64_ZIG_TARGET:-aarch64-unknown-linux-gnu.2.28}"
 WIN_TARGET="${WINDOWS_TARGET:-x86_64-pc-windows-msvc}"
 
-runWithLog --name "Linux x86_64 Release Build" cargo-build-linux-x86_64.log \
-    cargo build --release --locked
-
-if command -v cargo-zigbuild >/dev/null 2>&1; then
-    runWithLog --name "Linux ARM64 Release Build" cargo-build-linux-arm64.log \
-        cargo zigbuild --release --target "${ARM64_ZIG_TARGET}" --locked
-elif [[ "${CI:-}" == "true" ]]; then
-    echo "✖ CI 环境缺少 cargo-zigbuild，无法交叉编译 Linux ARM64 产物" >&2
+# 按执行机实际 host 决定走原生构建还是交叉编译，避免未来异构集群节点将产物错标为 x86_64
+HOST_TRIPLE=$(rustc -vV | sed -n 's/^host: //p' | tr -d '\r')
+if [[ -z "${HOST_TRIPLE}" ]]; then
+    echo "✖ 无法识别当前执行机的 rustc host 架构" >&2
     exit 1
-else
-    echo "ℹ️ 本地未安装 cargo-zigbuild，跳过 Linux ARM64 (${ARM64_TARGET}) 交叉编译"
 fi
 
-if command -v cargo-xwin >/dev/null 2>&1; then
-    XWIN_ARCH="${XWIN_ARCH:-x86_64}" runWithLog --name "Windows x86_64 Release Build (.exe)" cargo-build-windows-x86_64.log \
-        cargo xwin build --release --target "${WIN_TARGET}" --locked
-elif [[ "${CI:-}" == "true" ]]; then
-    echo "✖ CI 环境缺少 cargo-xwin，无法交叉编译 Windows .exe 产物" >&2
-    exit 1
+if [[ "${HOST_TRIPLE}" == "${X64_TARGET}" ]]; then
+    runWithLog --name "Linux x86_64 Release Build" cargo-build-linux-x86_64.log \
+        cargo build --release --locked
+    X64_OUT_DIR="${TARGET_ROOT}/release"
 else
-    echo "ℹ️ 本地未安装 cargo-xwin，跳过 Windows (${WIN_TARGET}) 交叉编译"
+    runWithLog --name "Linux x86_64 Release Build" cargo-build-linux-x86_64.log \
+        cargo zigbuild --release --target "${X64_ZIG_TARGET}" --locked
+    X64_OUT_DIR="${TARGET_ROOT}/${X64_TARGET}/release"
 fi
+
+runWithLog --name "Linux ARM64 Release Build" cargo-build-linux-arm64.log \
+    cargo zigbuild --release --target "${ARM64_ZIG_TARGET}" --locked
+ARM64_OUT_DIR="${TARGET_ROOT}/${ARM64_TARGET}/release"
+
+XWIN_ARCH="${XWIN_ARCH:-x86_64}" runWithLog --name "Windows x86_64 Release Build (.exe)" cargo-build-windows-x86_64.log \
+    cargo xwin build --release --target "${WIN_TARGET}" --locked
+WIN_OUT_DIR="${TARGET_ROOT}/${WIN_TARGET}/release"
+
+STAGE_DIST=""
+cleanup_stage_dist() {
+    if [[ -n "${STAGE_DIST:-}" && -d "${STAGE_DIST}" ]]; then
+        rm -rf -- "${STAGE_DIST}"
+    fi
+    STAGE_DIST=""
+}
+trap cleanup_stage_dist EXIT
+trap 'cleanup_stage_dist; exit 130' INT
+trap 'cleanup_stage_dist; exit 143' TERM
 
 STAGE_DIST=$(mktemp -d "${TMPDIR:-/tmp}/ci-dist.XXXXXX")
 mkdir -p "${STAGE_DIST}/linux-x86_64" "${STAGE_DIST}/linux-arm64" "${STAGE_DIST}/windows-x86_64"
+
+missing_bins=()
 for bin in "${BINS[@]}"; do
-    if [[ -x "target/release/${bin}" ]]; then
-        cp -f "target/release/${bin}" "${STAGE_DIST}/linux-x86_64/${bin}"
+    if [[ -f "${X64_OUT_DIR}/${bin}" && -x "${X64_OUT_DIR}/${bin}" ]]; then
+        cp -f "${X64_OUT_DIR}/${bin}" "${STAGE_DIST}/linux-x86_64/${bin}"
+    else
+        missing_bins+=("linux-x86_64: ${X64_OUT_DIR}/${bin}")
     fi
-    if [[ -x "target/${ARM64_TARGET}/release/${bin}" ]]; then
-        cp -f "target/${ARM64_TARGET}/release/${bin}" "${STAGE_DIST}/linux-arm64/${bin}"
+
+    if [[ -f "${ARM64_OUT_DIR}/${bin}" && -x "${ARM64_OUT_DIR}/${bin}" ]]; then
+        cp -f "${ARM64_OUT_DIR}/${bin}" "${STAGE_DIST}/linux-arm64/${bin}"
+    else
+        missing_bins+=("linux-arm64: ${ARM64_OUT_DIR}/${bin}")
     fi
-    if [[ -f "target/${WIN_TARGET}/release/${bin}.exe" ]]; then
-        cp -f "target/${WIN_TARGET}/release/${bin}.exe" "${STAGE_DIST}/windows-x86_64/${bin}.exe"
+
+    if [[ -f "${WIN_OUT_DIR}/${bin}.exe" && -s "${WIN_OUT_DIR}/${bin}.exe" ]]; then
+        cp -f "${WIN_OUT_DIR}/${bin}.exe" "${STAGE_DIST}/windows-x86_64/${bin}.exe"
+    else
+        missing_bins+=("windows-x86_64: ${WIN_OUT_DIR}/${bin}.exe")
     fi
 done
+
+if (( ${#missing_bins[@]} > 0 )); then
+    echo "✖ 构建产物完整性校验失败，以下预期产物缺失或无效：" >&2
+    for item in "${missing_bins[@]}"; do
+        echo "  - ${item}" >&2
+    done
+    exit 1
+fi
+
 saveDist "${STAGE_DIST}/linux-x86_64" "${STAGE_DIST}/linux-arm64" "${STAGE_DIST}/windows-x86_64"
-rm -rf "${STAGE_DIST}"
+cleanup_stage_dist
 
 # 2. 非阻塞质量与度量检查：仅作 PR 评论展示，绝不导致构建失败
 set +e
@@ -134,6 +194,7 @@ GATE_OUT_DIR="${GATE_OUT_DIR}" GATE_RC="${gate_rc}" GATE_DUR="${gate_dur}" BOT_G
 import json
 import os
 import re
+import shutil
 import subprocess
 
 try:
@@ -529,8 +590,20 @@ try:
     summary_text = "\n\n".join(s for s in sections if s).strip()
     if summary_text:
         full_summary = f"{header}\n\n{summary_text}"
-        print(f"[saveReport] 已生成 PR 质量门禁报告 (本次改动命中 {pr_hits_total} 项, 仓库存量 {repo_hits_total} 项, 耗时 {fmt_dur(gate_dur)})")
-        subprocess.run(["saveReport"], input=full_summary, text=True, check=False)
+        save_report_bin = shutil.which("saveReport")
+        published = False
+        if save_report_bin:
+            res = subprocess.run([save_report_bin], input=full_summary, text=True, check=False)
+            if res.returncode == 0:
+                published = True
+                print(
+                    f"[saveReport] 已生成 PR 质量门禁报告 "
+                    f"(本次改动命中 {pr_hits_total} 项, 仓库存量 {repo_hits_total} 项, 耗时 {fmt_dur(gate_dur)})"
+                )
+            else:
+                print(f"Warning: saveReport exited with code {res.returncode}; printing full summary to stdout:")
+        if not published:
+            print(full_summary)
 except Exception as exc:
     print(f"Warning: non-blocking BotGate summary generation failed: {exc}")
 PY
