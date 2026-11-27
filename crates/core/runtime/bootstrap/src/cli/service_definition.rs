@@ -231,5 +231,5 @@ fn xml(value: &str) -> String {
 }
 
 #[cfg(test)]
-#[path = "../../tests/unit/bin/codeagent-server/service_definition/tests.rs"]
+#[path = "../../tests/unit/cli/service_definition/tests.rs"]
 mod tests;

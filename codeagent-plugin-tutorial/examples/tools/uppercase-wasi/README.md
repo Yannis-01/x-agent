@@ -35,7 +35,7 @@ cargo run --locked -p codeagent-plugin-tutorial --features wasi-example --exampl
 
 ```sh
 cargo run --locked -p codeagent-plugin-tutorial --features wasi-example --example uppercase-wasi -- target/tutorial-wasi/wasm32-unknown-unknown/release/tutorial_uppercase_wasi.wasm --draft target/uppercase-draft YOUR_KEY_ID
-cargo run --locked -p agent-plugin-manager --bin codeagent-plugin-pack -- prepare target/uppercase-draft target/uppercase.signing-message
+cargo run --locked -p codeagent-plugin-extension-management --bin codeagent-plugin-pack -- prepare target/uppercase-draft target/uppercase.signing-message
 ```
 
 将 `YOUR_KEY_ID` 替换为正式发布者密钥 ID。`prepare` 产出待签字节，不会签名；后续用正式签名执行 `assemble` 与 `verify`。签名安装后为目标服务设置 `uppercase=tutorial.uppercase@1.0.0` 的选路绑定。服务端还会检查策略、路由与健康状态。本示例验证的是宿主调用边界，不等同于生产安装或模型 Turn 验收。

@@ -267,5 +267,5 @@ fn install_definition(path: &Path, definition: &str) -> io::Result<bool> {
 }
 
 #[cfg(test)]
-#[path = "../../tests/unit/bin/codeagent-server/service_manager/tests.rs"]
+#[path = "../../tests/unit/cli/service_manager/tests.rs"]
 mod tests;

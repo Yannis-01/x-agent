@@ -32,7 +32,7 @@ impl GreetingService {
 
 ```rust
 use crate::greeting::GreetingService;
-use cordis_kernel::{ApplyContext, InjectSpec, Plugin, ResourceError, Service};
+use cordis_rs::{ApplyContext, InjectSpec, Plugin, ResourceError, Service};
 use std::{convert::Infallible, sync::Arc};
 
 impl Service for GreetingService {
@@ -74,7 +74,7 @@ impl Plugin for GreetingPlugin {
 mod greeting;
 mod plugin;
 
-use cordis_kernel::{PreparedPlugin, Runtime};
+use cordis_rs::{PreparedPlugin, Runtime};
 use greeting::GreetingService;
 use plugin::GreetingPlugin;
 use tokio::runtime::Handle;

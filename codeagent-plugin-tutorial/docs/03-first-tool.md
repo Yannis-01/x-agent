@@ -45,7 +45,7 @@ cargo run --locked -p codeagent-plugin-tutorial --features wasi-example --exampl
 
 ### 2. 在生命周期中发布工具：`src/plugin.rs`
 
-下面的实现使用 `Arc` 和 `cordis_kernel::{ApplyContext, InjectSpec, Plugin, ResourceError}`。从 crate 根导出 `GreetToolConfig` 和 `GreetToolPlugin`。DSH 依赖共享的 `tools` 服务；本例的 CodeAgent 目录在 `prepare` 中组装，再在 `apply` 中按代次发布，所以无需声明外部依赖。
+下面的实现使用 `Arc` 和 `cordis_rs::{ApplyContext, InjectSpec, Plugin, ResourceError}`。从 crate 根导出 `GreetToolConfig` 和 `GreetToolPlugin`。DSH 依赖共享的 `tools` 服务；本例的 CodeAgent 目录在 `prepare` 中组装，再在 `apply` 中按代次发布，所以无需声明外部依赖。
 
 ```rust
 @' + "`n" + $plugin + "`n" + @'

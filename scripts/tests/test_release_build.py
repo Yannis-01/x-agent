@@ -1,13 +1,14 @@
 import io
 import json
 import sys
+import tomllib
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from release_assets import ReleaseError  # noqa: E402
-from release_build import ROOT, cargo_artifacts, rust_identity, source_assets  # noqa: E402
+from release_build import ROOT, TARGET_PACKAGES, cargo_artifacts, rust_identity, source_assets  # noqa: E402
 
 
 class ReleaseBuild(unittest.TestCase):
@@ -26,7 +27,7 @@ class ReleaseBuild(unittest.TestCase):
     def test_cargo_outputs_come_from_binary_artifacts_for_expected_packages(self):
         targets = {
             'codeagent-core': 'codeagent-server',
-            'agent-client-sdk': 'codeagent-client',
+            'core-sdk': 'codeagent-client',
             'agent-client-tui': 'codeagent-tui',
         }
         root = Path.cwd()
@@ -48,3 +49,18 @@ class ReleaseBuild(unittest.TestCase):
                          ('rustc 1.100.0', 'aarch64-apple-darwin'))
         with self.assertRaises(ReleaseError):
             rust_identity('rustc 1.100.0\nhost: wasm32-wasip1\n')
+
+    def test_release_packages_match_the_real_workspace_binary_owners(self):
+        owners = {}
+        for relative in ("apps/codeagent-core", "crates/core/contracts/core-sdk", "clients/tui"):
+            crate = ROOT / relative
+            manifest = tomllib.loads((crate / "Cargo.toml").read_text(encoding="utf-8"))
+            package = manifest["package"]["name"]
+            for binary in manifest.get("bin", []):
+                owners[binary["name"]] = package
+            if (crate / "src/main.rs").exists() and not manifest.get("bin"):
+                owners[package] = package
+            for source in (crate / "src/bin").glob("*.rs"):
+                owners[source.stem] = package
+        for binary, package in TARGET_PACKAGES.items():
+            self.assertEqual(package, owners[binary])

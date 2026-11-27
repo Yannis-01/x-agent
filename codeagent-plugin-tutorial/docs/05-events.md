@@ -9,7 +9,7 @@
 `plugin.rs`?
 
 ```rust
-use cordis_kernel::{
+use cordis_rs::{
     ApplyContext, Context, DispatchError, Event, InjectSpec, Listener, ListenerOptions, Plugin,
     ResourceError, Routing, Service,
 };
@@ -91,7 +91,7 @@ impl Plugin for EventsPlugin {
 ```rust
 mod plugin;
 
-use cordis_kernel::{PreparedPlugin, Routing, Runtime};
+use cordis_rs::{PreparedPlugin, Routing, Runtime};
 use plugin::{EventsPlugin, Tick, TickSource};
 use std::sync::{
     Arc,

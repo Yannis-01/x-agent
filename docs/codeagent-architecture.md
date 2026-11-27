@@ -196,18 +196,18 @@ flowchart TB
 #### 3.5.1.1 插件能力与物理 Crate 实例
 
 `agent-plugins-*` 不再作为一个待实现的总括模块。每类可替换能力对应独立
-crate。目标由各模块直接实现 `cordis_kernel::Plugin`，通过类型化 Service 发布能力。第三方能力由 `PluginManagerPlugin` 与宿主桥接。
+crate。目标由各模块直接实现 `cordis_plugin_sdk::Plugin`，通过类型化 Service 发布能力。第三方能力由 `PluginManagerPlugin` 与宿主桥接。
 
 | 能力类别 | 物理 Crate | 当前状态 | 责任边界 |
 |---|---|---|---|
 | Provider | `codeagent-plugin-model-providers` | 已落地 | 回环 OpenAI-compatible 文本模型、用量和错误规范化 |
-| Provider 扩展 | `agent-plugins-provider-*` | 后续新增 | 各供应商独立 Crate，不能把供应商 SDK 写入 Kernel |
+| Provider 扩展 | `model-providers` 内部组件或企业制品 | 后续实现 | 复用同一 L2 契约；供应商 SDK 留在模型实现中 |
 | Tool | `codeagent-plugin-tool-execution` | 原生工具门禁已接入生产 | Tool Schema 描述、目录注册和显式处理器适配，副作用必须经过 Gateway 和 Executor |
 | Memory / Retrieval | `codeagent-plugin-memory-management` | 已接入生产 | SQLite FTS5 Unicode61 记忆读写，按主体、工作区和会话检索，返回有预算限制的引用候选 |
 | Policy 规则包 | `codeagent-plugin-security-checks` | 支持可信代码配置，默认未启用 | 风险规则建议实现，最终权限门禁仍由 `codeagent-plugin-authorization-and-approval` 强制 |
 | Policy / Capability Gateway | `codeagent-plugin-authorization-and-approval` | 已落地 | 权限白名单、风险判断、审批绑定、过期和撤销 |
 | Storage 适配 | `codeagent-plugin-session-management` | 已落地 | SQLite、事件、快照、备份、恢复、FTS5、消息和 Turn |
-| Storage 扩展 | `agent-plugins-storage-*` | 后续新增 | 其它后端必须实现相同 Storage Trait 和恢复语义 |
+| Storage 扩展 | `session-management` 的存储适配组件 | 后续实现 | 其它后端必须实现相同存储端口与恢复语义；增加 L2 须先修订 SSOT |
 
 各 crate 按实现需要依赖公共契约或基础设施。工具门禁和规则建议均有独立插件入口，前者用于生产，建议规则可由可信装配显式启用。运行模块通过公共契约协作。`codeagent-plugin-agent-runtime` 的执行核心使用能力端口，`KernelPlugin` 负责运行时接入。
 新增插件 Crate 时，必须同步更新 Workspace、详细设计索引、依赖图和测试矩阵。
@@ -905,7 +905,7 @@ flowchart TB
 
 插件作用域至少区分全局、工作区和会话。作用域决定实例复用、配置覆盖、凭据可见性和卸载时机。插件应尽量无状态；需要持久状态时使用带插件 ID 与 schema 版本的独立命名空间，并提供迁移/清理策略。
 
-内建运行模块直接实现 `cordis_kernel::Plugin` 并发布类型化 Service。第三方插件包由 `PluginManagerPlugin` 和 Worker / WASI Host 协作装配。能力调用通过 Invocation Gateway 统一执行：授权 → 配额/超时检查 → 插件调用 → 输出/错误校验 → 轨迹和审计记录。插件声明的权限是上限申请，不等于自动授权；实际授权由部署策略和请求主体共同决定。
+内建运行模块直接实现 `cordis_plugin_sdk::Plugin` 并发布类型化 Service。第三方插件包由 `PluginManagerPlugin` 和 Worker / WASI Host 协作装配。能力调用通过 Invocation Gateway 统一执行：授权 → 配额/超时检查 → 插件调用 → 输出/错误校验 → 轨迹和审计记录。插件声明的权限是上限申请，不等于自动授权；实际授权由部署策略和请求主体共同决定。
 
 ### Plugin API 最小契约
 

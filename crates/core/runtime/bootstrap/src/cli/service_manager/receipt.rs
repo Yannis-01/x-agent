@@ -72,5 +72,5 @@ impl Receipt {
 }
 
 #[cfg(test)]
-#[path = "../../../tests/unit/bin/codeagent-server/service_manager/receipt/tests.rs"]
+#[path = "../../../tests/unit/cli/service_manager/receipt/tests.rs"]
 mod tests;

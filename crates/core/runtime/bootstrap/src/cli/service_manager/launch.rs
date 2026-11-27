@@ -64,5 +64,5 @@ fn random_key() -> io::Result<Zeroizing<[u8; 32]>> {
 }
 
 #[cfg(test)]
-#[path = "../../../tests/unit/bin/codeagent-server/service_manager/launch/tests.rs"]
+#[path = "../../../tests/unit/cli/service_manager/launch/tests.rs"]
 mod tests;

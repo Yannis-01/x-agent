@@ -13,7 +13,7 @@ from release_assets import MAX_METADATA, ReleaseError, executable_names, package
 ROOT = Path(__file__).resolve().parents[1]
 TARGET_PACKAGES = {
     "codeagent-server": "codeagent-core",
-    "codeagent-client": "agent-client-sdk",
+    "codeagent-client": "core-sdk",
     "codeagent-tui": "agent-client-tui",
 }
 

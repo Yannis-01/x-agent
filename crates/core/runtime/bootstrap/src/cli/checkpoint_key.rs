@@ -31,5 +31,5 @@ fn invalid_key() -> io::Error {
 }
 
 #[cfg(test)]
-#[path = "../../tests/unit/bin/codeagent-server/checkpoint_key/tests.rs"]
+#[path = "../../tests/unit/cli/checkpoint_key/tests.rs"]
 mod tests;

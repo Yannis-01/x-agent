@@ -6,15 +6,15 @@
 2. 从仓库根目录运行以下命令。`PLUGIN_PUBLIC_KEY_HEX` 和 `KEY_ID` 是需要替换的占位符。执行 `prepare` 后，由发布者使用 Ed25519 私钥对生成的原始消息签名，保存原始 64 字节到 `plugin.sig`，再执行 `assemble` 和 `verify`。
 
 ```sh
-cargo run --locked -p agent-plugin-manager --bin codeagent-plugin-pack -- prepare plugin-draft plugin.signing-message
-cargo run --locked -p agent-plugin-manager --bin codeagent-plugin-pack -- assemble plugin-draft plugin.sig PLUGIN_PUBLIC_KEY_HEX plugin.zip
-cargo run --locked -p agent-plugin-manager --bin codeagent-plugin-pack -- verify plugin.zip KEY_ID PLUGIN_PUBLIC_KEY_HEX
+cargo run --locked -p codeagent-plugin-extension-management --bin codeagent-plugin-pack -- prepare plugin-draft plugin.signing-message
+cargo run --locked -p codeagent-plugin-extension-management --bin codeagent-plugin-pack -- assemble plugin-draft plugin.sig PLUGIN_PUBLIC_KEY_HEX plugin.zip
+cargo run --locked -p codeagent-plugin-extension-management --bin codeagent-plugin-pack -- verify plugin.zip KEY_ID PLUGIN_PUBLIC_KEY_HEX
 ```
 
 3. 使用已受目标服务端发行信任的发布密钥。源码构建通过编译时 `CODEAGENT_PLUGIN_TRUSTED_KEYS` 注入信任列表（`[{"key_id":"...","public_key_hex":"..."}]`）；未配置的构建不会信任任何包。停止目标实例后，从仓库根目录在专用测试数据目录演练安装（`TEST_DATA_DIR` 替换成实际路径）：
 
 ```sh
-cargo run --locked -p agent-server --bin codeagent-server -- install-plugin --data-dir TEST_DATA_DIR --package plugin.zip
+cargo run --locked -p codeagent-core --bin codeagent-core -- install-plugin --data-dir TEST_DATA_DIR --package plugin.zip
 ```
 
 4. 安装成功不等于路由已启用：按目标实例配置选择插件、启动并从真实客户端验证健康状态和端到端调用。正式发行还要按[运维与交付](../../docs/operations-and-delivery.md)检查版本认证、信任与回退要求。

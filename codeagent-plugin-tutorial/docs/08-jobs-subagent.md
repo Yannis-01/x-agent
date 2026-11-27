@@ -18,7 +18,7 @@
 
 ```sh
 cargo run --locked -p codeagent-plugin-tutorial --example events
-cargo test --locked -p cordis-kernel --test lifecycle --test event_lifecycle
+cargo test --locked -p cordis-rs --test lifecycle --test event_lifecycle
 ```
 
 事件例子验证卸载前触发、卸载后不再触发。实现自己的后台任务时，还应验证卸载能够结束等待、重新启动不会留下两个任务、清理错误能够被观察。不要从任务里等待它所属 Fiber 完成卸载，这会让清理与任务彼此等待。

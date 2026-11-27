@@ -4,7 +4,7 @@
 | --- | --- |
 | 发布后仍找不到 Service | 核对类型、Realm、依赖和 Fiber 状态；见 [Cordis 生命周期测试](../../crates/cordis/cordis-rs/tests/lifecycle.rs)。 |
 | 本地工具能调用，模型却看不到 | 检查当前路由和模型启用的工具，而不是重复注册目录项；见[工具插件实现](../../crates/core/plugins/tools-and-extensions/tool-execution/src/plugin.rs)。 |
-| 包能校验，服务端安装仍失败 | 检查发行信任、目标平台、宿主兼容范围和本地安装前置条件；见[安装入口](../../crates/core/runtime/bootstrap/src/bin/codeagent-server/install_plugin.rs)。 |
+| 包能校验，服务端安装仍失败 | 检查发行信任、目标平台、宿主兼容范围和本地安装前置条件；见[安装入口](../../crates/core/runtime/bootstrap/src/cli/install_plugin.rs)。 |
 | 已安装但未生效 | 查候选实例健康、依赖、能力授权及应用选路；见[插件架构](../../docs/plugin-system.md)。 |
 | 测试应该放在哪里 | 生产 Rust crate 的用例放在 `tests/`；见[工程质量约定](../../docs/engineering-quality.md)。 |
 

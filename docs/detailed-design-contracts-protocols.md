@@ -112,9 +112,9 @@ Policy、生产持久化能力和核心 Kernel 在首版由可信内建 Rust 插
 
 ### 4.3 Store Traits
 
-当前 HTTP、SSE 和 WebSocket 的持久事件读取使用 `agent_contracts::VerifiedEventReader`。启动入口通过可信 `EventReadPlugin` 为服务端装配读取实现。读取器提供提交高水、持久位置检查和有界校验页面，保留内容引用、摘要、发生时间与恢复证据。传输层在线程池执行读操作。事件授权沿用服务端接入门禁。遇到隔离证据，由权威存储在独立写事务内复核同一 Session 的证据后再尝试隔离。
+当前 HTTP、SSE 和 WebSocket 的持久事件读取使用 `core_contracts::VerifiedEventReader`。启动入口通过可信 `EventReadPlugin` 为服务端装配读取实现。读取器提供提交高水、持久位置检查和有界校验页面，保留内容引用、摘要、发生时间与恢复证据。传输层在线程池执行读操作。事件授权沿用服务端接入门禁。遇到隔离证据，由权威存储在独立写事务内复核同一 Session 的证据后再尝试隔离。
 
-本机 Session 创建使用 `agent_contracts::SessionCreator`。应用经身份认证后选定 Session 标识，校验请求并持有应用协调锁，检查已删除标识。随后通过可信 `SessionCreateService` 执行 `SessionCreateCommand`。SQLite 实现在同一事务检查工作区归属、写入 Session 和初始分支，并保存完整请求的幂等回执。旧客户端只提供 Session 标识时使用默认工作区，并保留重复标识冲突。服务端仅在持久事务成功后更新应用状态。
+本机 Session 创建使用 `core_contracts::SessionCreator`。应用经身份认证后选定 Session 标识，校验请求并持有应用协调锁，检查已删除标识。随后通过可信 `SessionCreateService` 执行 `SessionCreateCommand`。SQLite 实现在同一事务检查工作区归属、写入 Session 和初始分支，并保存完整请求的幂等回执。旧客户端只提供 Session 标识时使用默认工作区，并保留重复标识冲突。服务端仅在持久事务成功后更新应用状态。
 
 分支创建使用 `SessionBranchWriter`。写事务先核对设备所属主体，再检查分支标识、父分支及切点是否匹配已有命令。重放原命令返回原结果。创建新分支需通过会话恢复闸门和切点验证，分支记录与 `BranchCreated` 事实同时提交。读取助手正文使用 `SessionMessageReader`，同一读视图核对主体、分支、Turn 和当前版本的完成事实引用。只读维护保留消息读取服务。两类操作都由服务端预先认证，服务退役后拒绝新请求。
 
