@@ -15,7 +15,7 @@ fn fixture(reference: &str) -> (tempfile::TempDir, SqliteStore, Connection) {
     let path = directory.path().join("storage.sqlite");
     let store = SqliteStore::open(&path).unwrap();
     store
-        .create_workspace("w", "owner", "resources/storage", "p", CREATED)
+        .create_workspace("w", "owner", ".", "p", CREATED)
         .unwrap();
     store
         .create_session("s", "w", "p", CREATED, CREATED)
@@ -348,7 +348,7 @@ fn cancellation_after_claim_puts_the_job_back_without_running_the_handler() {
 fn each_sweep_processes_at_most_one_bounded_batch() {
     let store = SqliteStore::open_in_memory().unwrap();
     store
-        .create_workspace("w", "owner", "resources/storage", "p", CREATED)
+        .create_workspace("w", "owner", ".", "p", CREATED)
         .unwrap();
     store
         .create_session("s", "w", "p", CREATED, CREATED)

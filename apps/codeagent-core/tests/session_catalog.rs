@@ -16,13 +16,7 @@ async fn lists_visible_sessions_with_a_strictly_advancing_cursor() {
     let store = SqliteStore::open(data.path().join("db/codeagent.sqlite")).unwrap();
     for (workspace, owner) in [("owner", "local-user"), ("foreign", "other-user")] {
         store
-            .create_workspace(
-                workspace,
-                owner,
-                "../../crates/core/runtime/bootstrap",
-                "p",
-                "now",
-            )
+            .create_workspace(workspace, owner, ".", "p", "now")
             .unwrap();
     }
     for (workspace, session, deadline) in [

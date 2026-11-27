@@ -124,14 +124,17 @@ async fn streaming_tokens_precede_durable_completion_and_reconnect_only_replays_
     )
     .await;
     let snapshot_sequence = snap["last_sequence"].as_u64().unwrap();
-    assert!(snapshot_sequence < prelude_head);
+    assert!(snapshot_sequence <= prelude_head);
     assert!(!snap.to_string().contains("第一段"));
-    // 浏览器仍使用快照中的 URL 游标，请求头携带上一次实际读完的持久事件。
+    // 周期快照可以追平提交头。这里显式使用较旧的 URL 游标，验证
+    // Last-Event-ID 仍以客户端实际读完的位置续订，避免依赖后台调度时序。
+    let stale_sequence = snapshot_sequence.min(sse_cursor.sequence.saturating_sub(1));
+    assert!(stale_sequence < sse_cursor.sequence);
     let mut sse = Sse::open(
         addr,
         SESSION,
         reader,
-        snapshot_sequence,
+        stale_sequence,
         Some(sse_cursor.sequence),
     )
     .await;
@@ -306,13 +309,7 @@ fn seed_foreign_session(data: &Path) {
     )
     .unwrap();
     database
-        .create_workspace(
-            "foreign-space",
-            "foreign-user",
-            "../../crates/core/runtime/bootstrap",
-            "policy",
-            AT,
-        )
+        .create_workspace("foreign-space", "foreign-user", ".", "policy", AT)
         .unwrap();
     database
         .create_session(

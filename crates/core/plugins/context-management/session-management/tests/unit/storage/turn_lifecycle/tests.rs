@@ -153,7 +153,7 @@ fn pending_invocation_is_version_bound_and_rechecked_inside_reconcile_transactio
 fn fixture() -> SqliteStore {
     let store = SqliteStore::open_in_memory().unwrap();
     store
-        .create_workspace("workspace", "owner", "resources/storage", "profile", NOW)
+        .create_workspace("workspace", "owner", ".", "profile", NOW)
         .unwrap();
     store
         .create_session("session", "workspace", "config", NOW, NOW)

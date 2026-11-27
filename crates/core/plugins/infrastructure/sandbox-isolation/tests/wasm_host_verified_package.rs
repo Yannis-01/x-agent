@@ -190,7 +190,7 @@ fn rejects_worker_artifacts_incompatible_hosts_and_all_imports() {
         host.load_verified_package(&wasm, &wrong_host, &capability()),
         Err(HostError::PackageIncompatible(_))
     ));
-    let wasm = signed_package("wasm", r#"(import "wasi"."open" (func))"#, 65_536, 1_000);
+    let wasm = signed_package("wasm", r#"(import "wasi" "open" (func))"#, 65_536, 1_000);
     assert!(matches!(
         host.load_verified_package(&wasm, &compatibility(), &capability()),
         Err(HostError::ImportsDenied)

@@ -19,13 +19,7 @@ fn negative_attachment_size_is_rejected_without_reserving_its_digest() {
 fn attachment_reference_cannot_move_to_a_different_owner() {
     let (_directory, store, database) = fixture(&format!("attachments/{DIGEST}"));
     store
-        .create_workspace(
-            "other-workspace",
-            "different-owner",
-            "resources/storage",
-            "p",
-            CREATED,
-        )
+        .create_workspace("other-workspace", "different-owner", ".", "p", CREATED)
         .unwrap();
     store
         .create_session("other-session", "other-workspace", "p", CREATED, CREATED)

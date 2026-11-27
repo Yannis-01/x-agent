@@ -407,13 +407,7 @@ fn fixture() -> tempfile::TempDir {
     std::fs::create_dir(&db).unwrap();
     let store = SqliteStore::open(db.join("codeagent.sqlite")).unwrap();
     store
-        .create_workspace(
-            "w",
-            "local-user",
-            "../../crates/core/runtime/bootstrap",
-            "policy",
-            NOW,
-        )
+        .create_workspace("w", "local-user", ".", "policy", NOW)
         .unwrap();
     for session in ["alpha", "beta"] {
         store

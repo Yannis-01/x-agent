@@ -333,7 +333,7 @@ fn copy_pages(
 fn parent_directory(path: &Path) -> &Path {
     path.parent()
         .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("resources/storage"))
+        .unwrap_or_else(|| Path::new("."))
 }
 
 fn sidecars(path: &Path) -> impl Iterator<Item = PathBuf> + '_ {

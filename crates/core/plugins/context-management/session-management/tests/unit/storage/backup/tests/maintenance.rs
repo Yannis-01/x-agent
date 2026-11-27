@@ -7,7 +7,7 @@ const NOW: &str = "2026-11-22T00:00:00Z";
 fn backup_with_session(path: &Path, schema: &str) -> BackupManifest {
     let store = SqliteStore::open_in_memory().unwrap();
     store
-        .create_workspace("w", "u", "resources/storage", "policy", NOW)
+        .create_workspace("w", "u", ".", "policy", NOW)
         .unwrap();
     store
         .create_session("s", "w", "c", "2027-02-20T00:00:00Z", NOW)

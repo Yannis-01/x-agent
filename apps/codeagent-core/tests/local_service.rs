@@ -142,15 +142,7 @@ async fn shutdown_closes_an_idle_event_stream_and_captures_a_snapshot() {
     std::fs::create_dir_all(database.parent().unwrap()).unwrap();
     let store = codeagent_plugin_session_management::storage::SqliteStore::open(&database).unwrap();
     let now = "2026-11-22T00:00:00Z";
-    store
-        .create_workspace(
-            "w",
-            "u",
-            "../../crates/core/runtime/bootstrap",
-            "local",
-            now,
-        )
-        .unwrap();
+    store.create_workspace("w", "u", ".", "local", now).unwrap();
     store
         .create_session("open", "w", "cfg", "2027-02-20T00:00:00Z", now)
         .unwrap();
@@ -196,15 +188,7 @@ async fn cancelling_the_service_future_closes_accepted_streams() {
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     let store = codeagent_plugin_session_management::storage::SqliteStore::open(path).unwrap();
     let now = "2026-11-22T00:00:00Z";
-    store
-        .create_workspace(
-            "w",
-            "u",
-            "../../crates/core/runtime/bootstrap",
-            "local",
-            now,
-        )
-        .unwrap();
+    store.create_workspace("w", "u", ".", "local", now).unwrap();
     store
         .create_session("open", "w", "cfg", "2027-02-20T00:00:00Z", now)
         .unwrap();
@@ -468,13 +452,7 @@ fn queued_turn_store(
     let store = codeagent_plugin_session_management::storage::SqliteStore::open(&path).unwrap();
     let timestamp = "2026-11-22T00:00:00Z";
     store
-        .create_workspace(
-            "w",
-            "u",
-            "../../crates/core/runtime/bootstrap",
-            "local",
-            timestamp,
-        )
+        .create_workspace("w", "u", ".", "local", timestamp)
         .unwrap();
     store
         .create_session("queued", "w", "cfg", "2027-02-20T00:00:00Z", timestamp)
@@ -578,15 +556,7 @@ async fn invalid_snapshot_enters_diagnostic_maintenance_without_accepting_writes
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     let store = codeagent_plugin_session_management::storage::SqliteStore::open(path).unwrap();
     let now = "2026-11-22T00:00:00Z";
-    store
-        .create_workspace(
-            "w",
-            "u",
-            "../../crates/core/runtime/bootstrap",
-            "local",
-            now,
-        )
-        .unwrap();
+    store.create_workspace("w", "u", ".", "local", now).unwrap();
     store
         .create_session("broken", "w", "cfg", "2027-02-20T00:00:00Z", now)
         .unwrap();
@@ -677,14 +647,8 @@ async fn corrupt_database_recovers_to_read_only_maintenance_without_overwriting_
     let source = directory.path().join("fixture.sqlite");
     let db = SqliteStore::open(&source).unwrap();
     let now = "2026-11-20T03:00:00Z";
-    db.create_workspace(
-        "w",
-        "local-user",
-        "../../crates/core/runtime/bootstrap",
-        "local",
-        now,
-    )
-    .unwrap();
+    db.create_workspace("w", "local-user", ".", "local", now)
+        .unwrap();
     db.create_session("recoverable", "w", "cfg", "2027-02-20T00:00:00Z", now)
         .unwrap();
     db.append_event(
@@ -757,15 +721,7 @@ async fn orphaned_queue_reports_recovery_error_in_maintenance() {
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     let store = codeagent_plugin_session_management::storage::SqliteStore::open(path).unwrap();
     let now = "2026-11-22T00:00:00Z";
-    store
-        .create_workspace(
-            "w",
-            "u",
-            "../../crates/core/runtime/bootstrap",
-            "local",
-            now,
-        )
-        .unwrap();
+    store.create_workspace("w", "u", ".", "local", now).unwrap();
     store
         .create_session("orphan", "w", "cfg", "2027-02-20T00:00:00Z", now)
         .unwrap();

@@ -19,7 +19,7 @@ fn staged_deletion_writes_fence_only_on_valid_confirmation_and_preserves_replay(
         16 * 1024,
     );
     store
-        .create_workspace("workspace", "owner", "resources/storage", "policy", NOW)
+        .create_workspace("workspace", "owner", ".", "policy", NOW)
         .unwrap();
     store
         .create_session(

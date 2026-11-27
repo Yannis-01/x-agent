@@ -253,13 +253,7 @@ fn inconsistent_primary(data: &std::path::Path) -> std::path::PathBuf {
     fs::create_dir_all(database.parent().unwrap()).unwrap();
     let store = SqliteStore::open(&database).unwrap();
     store
-        .create_workspace(
-            "w",
-            "local-user",
-            "../../crates/core/runtime/bootstrap",
-            "p",
-            NOW,
-        )
+        .create_workspace("w", "local-user", ".", "p", NOW)
         .unwrap();
     store.create_session("s", "w", "p", NOW, NOW).unwrap();
     inconsistent_snapshot(&store);

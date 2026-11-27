@@ -17,7 +17,7 @@ async fn containerized_provider_preserves_completed_output_and_drops_interrupted
         .expect("set CODEAGENT_MODEL_CONTAINER_CONTEXT to the prepared fixture build context");
     let context = std::fs::canonicalize(context).unwrap();
     let image = GenericBuildableImage::new("codeagent/model-stream-fixture", "local")
-        .with_file(context, "../../crates/core/runtime/bootstrap")
+        .with_file(context, ".")
         .build_image_with(BuildImageOptions::new())
         .await
         .unwrap()

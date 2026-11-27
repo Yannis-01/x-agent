@@ -84,13 +84,7 @@ fn published_archive(data: &Path) -> (PathBuf, PathBuf, WalCaptureRecord, Vec<Ev
     let primary = db.join("codeagent.sqlite");
     let store = SqliteStore::open(&primary).unwrap();
     store
-        .create_workspace(
-            "w",
-            "local-user",
-            "../../crates/core/runtime/bootstrap",
-            "policy",
-            NOW,
-        )
+        .create_workspace("w", "local-user", ".", "policy", NOW)
         .unwrap();
     store
         .create_session(SESSION, "w", "default", "2099-01-01T00:00:00Z", NOW)

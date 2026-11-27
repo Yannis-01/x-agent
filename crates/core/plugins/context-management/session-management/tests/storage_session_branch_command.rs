@@ -10,7 +10,7 @@ fn branch_creation_binds_receipt_to_session_owner_and_preserves_recovery_gate() 
     let database = directory.path().join("data.sqlite");
     let store = SqliteStore::open(&database).unwrap();
     store
-        .create_workspace("workspace", "owner", "resources/storage", "local", NOW)
+        .create_workspace("workspace", "owner", ".", "local", NOW)
         .unwrap();
     store
         .create_session(

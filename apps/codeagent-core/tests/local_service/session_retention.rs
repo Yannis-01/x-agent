@@ -12,13 +12,7 @@ async fn snapshot_projects_the_recorded_deadline_and_tolerates_unknown_legacy_va
     let sqlite = SqliteStore::open(directory.join("codeagent.sqlite")).unwrap();
     let created = "2027-01-01T00:00:00Z";
     sqlite
-        .create_workspace(
-            "test-retention",
-            "local-user",
-            "../../crates/core/runtime/bootstrap",
-            "fixture",
-            created,
-        )
+        .create_workspace("test-retention", "local-user", ".", "fixture", created)
         .unwrap();
     for (session, retention) in [("dated", "2027-04-01T00:00:00Z"), ("legacy", "unknown")] {
         sqlite

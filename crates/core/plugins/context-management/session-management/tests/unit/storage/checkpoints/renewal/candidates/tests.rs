@@ -9,7 +9,7 @@ const NOW: &str = "2026-11-22T00:00:00Z";
 fn empty_filtered_page_still_advances_past_the_scanned_turns() {
     let store = SqliteStore::open_in_memory().unwrap();
     store
-        .create_workspace("w", "local-user", "resources/storage", "policy", NOW)
+        .create_workspace("w", "local-user", ".", "policy", NOW)
         .unwrap();
     for index in 0..=CANDIDATE_WINDOW {
         create_expired(&store, index);

@@ -49,13 +49,7 @@ async fn damaged_primary_and_legacy_archive_leave_the_full_image_recoverable() {
     fs::create_dir_all(&directory).unwrap();
     let store = SqliteStore::open_in_memory().unwrap();
     store
-        .create_workspace(
-            "w",
-            "u",
-            "../../crates/core/runtime/bootstrap",
-            "policy",
-            NOW,
-        )
+        .create_workspace("w", "u", ".", "policy", NOW)
         .unwrap();
     store
         .create_session("rescue", "w", "c", "2027-02-20T00:00:00Z", NOW)
@@ -173,13 +167,7 @@ async fn backup_status_uses_a_verified_image_and_scopes_cursors_to_owned_session
         ("other-w", "other-owner", "private-session"),
     ] {
         store
-            .create_workspace(
-                workspace,
-                owner,
-                "../../crates/core/runtime/bootstrap",
-                "policy",
-                NOW,
-            )
+            .create_workspace(workspace, owner, ".", "policy", NOW)
             .unwrap();
         store
             .create_session(session, workspace, "c", "2027-02-20T00:00:00Z", NOW)

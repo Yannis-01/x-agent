@@ -14,7 +14,7 @@ fn store() -> SqliteStore {
     let store = SqliteStore::open_in_memory().unwrap();
     let timestamp = "2026-11-22T00:00:00Z";
     store
-        .create_workspace("w", "owner", "resources/storage", "p", timestamp)
+        .create_workspace("w", "owner", ".", "p", timestamp)
         .unwrap();
     store
         .create_session("s", "w", "c", timestamp, timestamp)

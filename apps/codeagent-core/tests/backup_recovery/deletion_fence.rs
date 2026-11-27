@@ -8,14 +8,8 @@ async fn confirmed_deletion_skips_an_older_image_containing_the_session() {
     let data = temp.path();
     let addr = || "127.0.0.1:0".parse().unwrap();
     let seed = SqliteStore::open_in_memory().unwrap();
-    seed.create_workspace(
-        "w",
-        "local-user",
-        "../../crates/core/runtime/bootstrap",
-        "p",
-        NOW,
-    )
-    .unwrap();
+    seed.create_workspace("w", "local-user", ".", "p", NOW)
+        .unwrap();
     seed.create_session("survives", "w", "c", NOW, NOW).unwrap();
     seed.save_snapshot(
         "surviving-snapshot",
@@ -149,13 +143,7 @@ async fn healthy_upgrade_backfills_an_expired_receipt_before_a_later_primary_fai
     fs::create_dir(&historical).unwrap();
     let store = SqliteStore::open(&database).unwrap();
     store
-        .create_workspace(
-            "w",
-            "local-user",
-            "../../crates/core/runtime/bootstrap",
-            "p",
-            NOW,
-        )
+        .create_workspace("w", "local-user", ".", "p", NOW)
         .unwrap();
     store.create_session("reused", "w", "c", NOW, NOW).unwrap();
     store

@@ -244,13 +244,7 @@ fn publish_backup(data: &Path, day: &str, session: &str) -> BackupManifest {
 
 fn seed_session(store: &SqliteStore, session: &str) {
     store
-        .create_workspace(
-            "w",
-            "local-user",
-            "../../crates/core/runtime/bootstrap",
-            "policy",
-            NOW,
-        )
+        .create_workspace("w", "local-user", ".", "policy", NOW)
         .unwrap();
     store
         .create_session(session, "w", "profile", "2027-02-20T00:00:00Z", NOW)

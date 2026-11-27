@@ -144,13 +144,7 @@ async fn device_scopes_and_session_owner_are_checked_before_http_dispatch() {
     .unwrap();
     let now = "2026-11-22T00:00:00Z";
     store
-        .create_workspace(
-            "other-space",
-            "other-owner",
-            "../../crates/core/runtime/bootstrap",
-            "local",
-            now,
-        )
+        .create_workspace("other-space", "other-owner", ".", "local", now)
         .unwrap();
     store
         .create_session("foreign", "other-space", "cfg", "2027-02-20T00:00:00Z", now)

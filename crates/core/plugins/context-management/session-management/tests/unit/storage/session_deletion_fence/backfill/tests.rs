@@ -6,9 +6,7 @@ fn scans_multiple_pages_of_even_expired_receipts_without_fencing_a_live_session(
     let path = root.path().join("fence.sqlite");
     let store = SqliteStore::open_in_memory().unwrap();
     let now = "2026-11-22T00:00:00Z";
-    store
-        .create_workspace("w", "owner", "resources/storage", "p", now)
-        .unwrap();
+    store.create_workspace("w", "owner", ".", "p", now).unwrap();
     store.create_session("reused", "w", "c", now, now).unwrap();
     store.with_connection(|db| {
             db.execute_batch(

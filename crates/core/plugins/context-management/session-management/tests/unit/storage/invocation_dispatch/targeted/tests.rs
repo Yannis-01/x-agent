@@ -28,9 +28,7 @@ const INTENT: ExternalInvocationIntent<'static> = ExternalInvocationIntent {
 };
 
 fn seed(store: &SqliteStore) {
-    store
-        .create_workspace("w", "user", "resources/storage", "p", NOW)
-        .unwrap();
+    store.create_workspace("w", "user", ".", "p", NOW).unwrap();
     store.create_session("s", "w", "c", NOW, NOW).unwrap();
     store
         .create_branch("b", "s", None, "genesis", "c", "{}", NOW)

@@ -19,13 +19,7 @@ fn setup() -> SqliteStore {
 fn seed(store: &SqliteStore) {
     let now = "2026-11-22T00:00:00Z";
     store
-        .create_workspace(
-            "w",
-            "local-user",
-            "../../crates/core/runtime/bootstrap",
-            "p",
-            now,
-        )
+        .create_workspace("w", "local-user", ".", "p", now)
         .unwrap();
     store.create_session("s", "w", "p", now, now).unwrap();
     store

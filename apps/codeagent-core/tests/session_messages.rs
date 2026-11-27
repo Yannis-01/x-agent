@@ -23,13 +23,7 @@ async fn fixture() -> (SqliteStore, Router, String, TurnId) {
 
 async fn fixture_with_store(store: SqliteStore) -> (SqliteStore, Router, String, TurnId) {
     store
-        .create_workspace(
-            "workspace",
-            "owner",
-            "../../crates/core/runtime/bootstrap",
-            "local",
-            NOW,
-        )
+        .create_workspace("workspace", "owner", ".", "local", NOW)
         .unwrap();
     for session in ["source", "other"] {
         store
@@ -181,13 +175,7 @@ async fn production_message_and_branch_ports_enforce_device_session_scope() {
         fixture_with_store(SqliteStore::open(db.join("codeagent.sqlite")).unwrap()).await;
     // 已完成消息属于另外一个主体。设备只可以在自己的 Session 创建分支。
     store
-        .create_workspace(
-            "device",
-            "local-user",
-            "../../crates/core/runtime/bootstrap",
-            "local",
-            NOW,
-        )
+        .create_workspace("device", "local-user", ".", "local", NOW)
         .unwrap();
     store
         .create_session(

@@ -30,9 +30,7 @@ fn prunes_fixed_batches_without_guessing_at_legacy_dates() {
 #[test]
 fn preserves_live_approval_and_operational_receipts_without_holding_terminal_audit() {
     let (_dir, store, raw) = fixture();
-    store
-        .create_workspace("w", "u", "resources/storage", "p", OLD)
-        .unwrap();
+    store.create_workspace("w", "u", ".", "p", OLD).unwrap();
     store.create_session("s", "w", "p", OLD, OLD).unwrap();
     store
         .create_branch("b", "s", None, "genesis", "p", "{}", OLD)
@@ -116,9 +114,7 @@ fn preserves_live_approval_and_operational_receipts_without_holding_terminal_aud
 #[test]
 fn preserves_only_an_expired_audit_still_needed_by_a_settled_artifact() {
     let (_dir, store, raw) = fixture();
-    store
-        .create_workspace("w", "u", "resources/storage", "p", OLD)
-        .unwrap();
+    store.create_workspace("w", "u", ".", "p", OLD).unwrap();
     store.create_session("s", "w", "p", OLD, OLD).unwrap();
     store
         .create_branch("b", "s", None, "genesis", "p", "{}", OLD)

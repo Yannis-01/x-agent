@@ -104,7 +104,7 @@ fn create_legacy_database(path: &Path) {
         }
         let sql = fs::read_to_string(&path).unwrap();
         let checksum = Sha384::digest(sql.as_bytes());
-        let description = description.replace('_', "../../crates/core/runtime/bootstrap");
+        let description = description.replace('_', " ");
         let tx = db.transaction().unwrap();
         tx.execute_batch(&sql).unwrap();
         tx.execute("INSERT INTO _sqlx_migrations(version,description,success,checksum,execution_time) VALUES(?1,?2,1,?3,0)", params![number, description, &checksum[..]]).unwrap();

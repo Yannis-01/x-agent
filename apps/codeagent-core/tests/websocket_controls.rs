@@ -64,13 +64,7 @@ impl RunningService {
         std::fs::create_dir(&db).unwrap();
         let store = SqliteStore::open(db.join("codeagent.sqlite")).unwrap();
         store
-            .create_workspace(
-                "w",
-                "local-user",
-                "../../crates/core/runtime/bootstrap",
-                "policy",
-                NOW,
-            )
+            .create_workspace("w", "local-user", ".", "policy", NOW)
             .unwrap();
         for session_id in ["alpha", "beta"] {
             store
@@ -395,13 +389,7 @@ async fn websocket_and_http_consume_the_same_write_budget() {
 async fn embedded_router_without_production_gate_stays_read_only() {
     let store = SqliteStore::open_in_memory().unwrap();
     store
-        .create_workspace(
-            "w",
-            "local-user",
-            "../../crates/core/runtime/bootstrap",
-            "policy",
-            NOW,
-        )
+        .create_workspace("w", "local-user", ".", "policy", NOW)
         .unwrap();
     store
         .create_session("alpha", "w", "c", "2027-02-20T00:00:00Z", NOW)

@@ -8,7 +8,7 @@ fn file_backed_event_query_reads_committed_data_while_writer_is_held() {
     let temporary = tempfile::tempdir().unwrap();
     let store = SqliteStore::open(temporary.path().join("primary.sqlite")).unwrap();
     store
-        .create_workspace("w", "owner", "resources/storage", "p", "now")
+        .create_workspace("w", "owner", ".", "p", "now")
         .unwrap();
     store.create_session("s", "w", "p", "now", "now").unwrap();
 
@@ -34,7 +34,7 @@ fn read_transaction_keeps_one_snapshot_across_a_concurrent_write() {
     let temporary = tempfile::tempdir().unwrap();
     let store = SqliteStore::open(temporary.path().join("primary.sqlite")).unwrap();
     store
-        .create_workspace("w", "owner", "resources/storage", "p", "now")
+        .create_workspace("w", "owner", ".", "p", "now")
         .unwrap();
     store.create_session("s", "w", "p", "now", "now").unwrap();
     let find_sequence = |connection: &Connection| {
@@ -59,7 +59,7 @@ fn read_transaction_keeps_one_snapshot_across_a_concurrent_write() {
 fn event_head_batch_preserves_order_missing_sessions_and_committed_watermarks() {
     let store = SqliteStore::open_in_memory().unwrap();
     store
-        .create_workspace("w", "owner", "resources/storage", "p", "now")
+        .create_workspace("w", "owner", ".", "p", "now")
         .unwrap();
     for id in ["empty", "damaged"] {
         store.create_session(id, "w", "p", "now", "now").unwrap();

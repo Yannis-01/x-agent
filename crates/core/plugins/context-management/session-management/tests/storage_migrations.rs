@@ -134,9 +134,7 @@ fn session_event_high_water_is_backfilled_on_upgrade_and_survives_tail_loss() {
     let time = "2026-11-20T00:00:00Z";
     {
         let store = SqliteStore::open(&path).unwrap();
-        store
-            .create_workspace("w", "u", "resources/storage", "p", time)
-            .unwrap();
+        store.create_workspace("w", "u", ".", "p", time).unwrap();
         for id in ["with-events", "empty"] {
             store.create_session(id, "w", "c", time, time).unwrap();
         }

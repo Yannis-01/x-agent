@@ -66,7 +66,7 @@ async fn status_observes_live_fibers_and_persisted_global_work_without_private_f
     assert_eq!(
         observation["cordis"],
         serde_json::json!({
-            "active_fibers": 36, "pending_fibers": 0, "transitioning_fibers": 0, "unavailable_fibers": 0
+            "active_fibers": 40, "pending_fibers": 0, "transitioning_fibers": 0, "unavailable_fibers": 0
         })
     );
     assert_eq!(
@@ -215,13 +215,7 @@ async fn launcher_can_stop_diagnostic_maintenance() {
     let store = codeagent_plugin_session_management::storage::SqliteStore::open(database).unwrap();
     let now = "2026-11-22T00:00:00Z";
     store
-        .create_workspace(
-            "w",
-            "local-user",
-            "../../crates/core/runtime/bootstrap",
-            "local",
-            now,
-        )
+        .create_workspace("w", "local-user", ".", "local", now)
         .unwrap();
     store
         .create_session("s", "w", "cfg", "2027-02-20T00:00:00Z", now)
@@ -245,7 +239,7 @@ async fn launcher_can_stop_diagnostic_maintenance() {
     assert_eq!(code, 200);
     let status_view: serde_json::Value = serde_json::from_str(&payload).unwrap();
     assert_eq!(status_view["status"], "maintenance");
-    assert_eq!(status_view["observations"]["cordis"]["active_fibers"], 8);
+    assert_eq!(status_view["observations"]["cordis"]["active_fibers"], 12);
     assert!(
         status_view["observations"]["sqlite"]["allocated_bytes"]
             .as_u64()

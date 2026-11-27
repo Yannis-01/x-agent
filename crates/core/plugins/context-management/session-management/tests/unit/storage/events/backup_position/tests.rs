@@ -7,7 +7,7 @@ const NOW: &str = "2026-11-22T00:00:00Z";
 fn store() -> SqliteStore {
     let store = SqliteStore::open_in_memory().unwrap();
     store
-        .create_workspace("w", "owner", "resources/storage", "policy", NOW)
+        .create_workspace("w", "owner", ".", "policy", NOW)
         .unwrap();
     store
         .create_session("s", "w", "config", "2027-02-01T00:00:00Z", NOW)

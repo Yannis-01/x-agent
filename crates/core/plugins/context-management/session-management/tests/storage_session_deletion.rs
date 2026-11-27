@@ -21,9 +21,7 @@ fn fixture() -> (tempfile::TempDir, SqliteStore, Connection) {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("delete.sqlite");
     let store = SqliteStore::open(&path).unwrap();
-    store
-        .create_workspace("w", "owner", "resources/storage", "p", AT)
-        .unwrap();
+    store.create_workspace("w", "owner", ".", "p", AT).unwrap();
     for id in ["s", "sibling"] {
         store.create_session(id, "w", "p", AT, AT).unwrap();
     }

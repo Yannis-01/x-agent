@@ -7,9 +7,7 @@ const TIME: &str = "2026-11-22T00:00:00Z";
 
 fn fixture() -> SqliteStore {
     let store = SqliteStore::open_in_memory().unwrap();
-    store
-        .create_workspace("w", "u", "resources/storage", "p", TIME)
-        .unwrap();
+    store.create_workspace("w", "u", ".", "p", TIME).unwrap();
     for session in ["damaged", "healthy"] {
         store
             .create_session(session, "w", "c", "2027-02-20T00:00:00Z", TIME)

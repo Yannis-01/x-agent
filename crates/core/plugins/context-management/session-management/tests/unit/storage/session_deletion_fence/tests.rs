@@ -7,9 +7,7 @@ fn retention_checks_and_removal_are_atomic_with_respect_to_a_new_fence() {
     let fence = SessionDeletionFence::open(&root.path().join("fences.sqlite")).unwrap();
     let store = SqliteStore::open_in_memory().unwrap();
     let now = "2026-11-22T00:00:00Z";
-    store
-        .create_workspace("w", "owner", "resources/storage", "p", now)
-        .unwrap();
+    store.create_workspace("w", "owner", ".", "p", now).unwrap();
     store.create_session("session", "w", "c", now, now).unwrap();
     let manifest = store
         .create_backup(root.path().join("active.sqlite"))
@@ -44,9 +42,7 @@ fn restart_keeps_the_fence_if_confirmed_primary_commit_fails() {
     let fence = SessionDeletionFence::open(&fence_path).unwrap();
     let store = SqliteStore::open_in_memory().unwrap();
     let now = "2026-11-22T00:00:00Z";
-    store
-        .create_workspace("w", "owner", "resources/storage", "p", now)
-        .unwrap();
+    store.create_workspace("w", "owner", ".", "p", now).unwrap();
     store.create_session("session", "w", "c", now, now).unwrap();
     // 延迟外键使删除 SQL 成功，但在护栏提交后的主库 COMMIT 处失败。
     store
@@ -126,9 +122,7 @@ fn a_valid_receipt_can_backfill_only_an_absent_session() {
     let fence = SessionDeletionFence::open(&root.path().join("fences.sqlite")).unwrap();
     let store = SqliteStore::open_in_memory().unwrap();
     let now = "2026-11-22T00:00:00Z";
-    store
-        .create_workspace("w", "owner", "resources/storage", "p", now)
-        .unwrap();
+    store.create_workspace("w", "owner", ".", "p", now).unwrap();
     let token = [1; 32];
     for id in ["absent", "reused"] {
         let command = SessionDeletion {

@@ -19,13 +19,7 @@ async fn export_requires_authentication_and_confirmation_and_replays_the_handle(
     .unwrap();
     let now = "2026-11-22T00:00:00Z";
     store
-        .create_workspace(
-            "private",
-            "foreign-owner",
-            "../../crates/core/runtime/bootstrap",
-            "p",
-            now,
-        )
+        .create_workspace("private", "foreign-owner", ".", "p", now)
         .unwrap();
     store
         .create_session("foreign", "private", "p", now, now)
@@ -259,13 +253,7 @@ async fn export_rejects_a_dangling_attachment_reference() {
     let store = codeagent_plugin_session_management::storage::SqliteStore::open(&database).unwrap();
     let at = "2026-11-22T00:00:00Z";
     store
-        .create_workspace(
-            "workspace-export",
-            "local-user",
-            "../../crates/core/runtime/bootstrap",
-            "p",
-            at,
-        )
+        .create_workspace("workspace-export", "local-user", ".", "p", at)
         .unwrap();
     store
         .create_session("broken-export", "workspace-export", "p", at, at)

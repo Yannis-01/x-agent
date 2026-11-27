@@ -10,7 +10,7 @@ fn rate_limit_audit_omits_foreign_session_and_unverified_plugin() {
     store.create_legacy_local_session("own").unwrap();
     let now = "2026-11-24T00:00:00Z";
     store
-        .create_workspace("other-w", "other-user", "resources/storage", "p", now)
+        .create_workspace("other-w", "other-user", ".", "p", now)
         .unwrap();
     store
         .create_session("other", "other-w", "c", "2027-02-24T00:00:00Z", now)

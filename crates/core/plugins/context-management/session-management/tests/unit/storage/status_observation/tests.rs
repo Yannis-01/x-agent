@@ -5,7 +5,7 @@ fn counts_only_occupied_and_waiting_queue_states_and_reads_pages_in_maintenance(
     let store = SqliteStore::open_in_memory().unwrap();
     let now = "2026-11-22T00:00:00Z";
     store
-        .create_workspace("w", "local-user", "resources/storage", "c", now)
+        .create_workspace("w", "local-user", ".", "c", now)
         .unwrap();
     store
         .create_session("s", "w", "c", "2027-02-20T00:00:00Z", now)

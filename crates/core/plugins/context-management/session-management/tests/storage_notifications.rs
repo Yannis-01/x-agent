@@ -263,9 +263,7 @@ fn fixture() -> (tempfile::TempDir, SqliteStore, Connection) {
     let temporary = tempfile::tempdir().unwrap();
     let path = temporary.path().join("notices.db");
     let store = SqliteStore::open(&path).unwrap();
-    store
-        .create_workspace("w", OWNER, "resources/storage", "p", AT)
-        .unwrap();
+    store.create_workspace("w", OWNER, ".", "p", AT).unwrap();
     store.create_session("s", "w", "p", AT, AT).unwrap();
     store
         .create_branch("b", "s", None, "genesis", "p", "{}", AT)

@@ -23,15 +23,7 @@ async fn startup_requeues_interrupted_gc_and_preserves_the_attachment_file() {
     fs::write(&file, "local test fixture").unwrap();
     {
         let store = SqliteStore::open(&database).unwrap();
-        store
-            .create_workspace(
-                "w",
-                "owner",
-                "../../crates/core/runtime/bootstrap",
-                "p",
-                NOW,
-            )
-            .unwrap();
+        store.create_workspace("w", "owner", ".", "p", NOW).unwrap();
         store.create_session("s", "w", "p", NOW, NOW).unwrap();
         store
             .create_attachment("a", "owner", &reference, DIGEST, 18, "text/plain", NOW)

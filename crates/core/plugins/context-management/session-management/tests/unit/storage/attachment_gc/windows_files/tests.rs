@@ -342,7 +342,7 @@ fn recovery_completes_the_database_job_when_the_file_was_already_removed() {
     let database = data.join("gc-test.sqlite");
     let store = crate::storage::SqliteStore::open(&database).unwrap();
     store
-        .create_workspace("w", "user", "resources/storage", "p", CREATED)
+        .create_workspace("w", "user", ".", "p", CREATED)
         .unwrap();
     store
         .create_session("s", "w", "p", CREATED, CREATED)
@@ -412,11 +412,13 @@ fn a_pinned_directory_and_an_open_file_cannot_be_replaced_during_a_batch() {
 
 #[test]
 fn wrong_content_hardlinks_and_noncanonical_names_stay_in_place() {
-    let (dir, data) = fixture();
+    let (_dir, data) = fixture();
     let bytes = b"attachment fixture bytes";
     let digest = format!("{:x}", Sha256::digest(bytes));
     let target = data.join("attachments").join(&digest);
-    let sibling = dir.path().join("outside");
+    // Use the fixture's private parent ACL. The sibling remains outside the
+    // attachment directory, and ../outside now names an existing escape target.
+    let sibling = data.join("outside");
     write_private(&sibling, bytes);
     write_private(&target, b"different contents");
     let files = WindowsAttachmentFiles::open(data).unwrap();

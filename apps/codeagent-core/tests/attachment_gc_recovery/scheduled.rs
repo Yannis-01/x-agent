@@ -213,13 +213,7 @@ fn fixture(
     {
         let store = SqliteStore::open(&database).unwrap();
         store
-            .create_workspace(
-                "w",
-                "owner",
-                "../../crates/core/runtime/bootstrap",
-                "p",
-                CREATED,
-            )
+            .create_workspace("w", "owner", ".", "p", CREATED)
             .unwrap();
         store
             .create_session("s", "w", "p", CREATED, CREATED)

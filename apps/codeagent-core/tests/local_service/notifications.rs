@@ -32,14 +32,8 @@ async fn notifications_are_owner_scoped_and_browser_acknowledgement_is_idempoten
         ),
     ] {
         if session != "s2" {
-            seed.create_workspace(
-                project,
-                owner,
-                "../../crates/core/runtime/bootstrap",
-                "p",
-                NOW,
-            )
-            .unwrap();
+            seed.create_workspace(project, owner, ".", "p", NOW)
+                .unwrap();
         }
         seed.create_session(session, project, "p", NOW, NOW)
             .unwrap();

@@ -38,7 +38,7 @@ fn typed_load_checks_exports_and_preserves_import_isolation() {
         ("wasi:sockets/tcp", "connect"),
         ("codeagent", "spawn_process"),
     ] {
-        let source = format!(r#"(import "{namespace}"."{name}" (func)) {ECHO}"#);
+        let source = format!(r#"(import "{namespace}" "{name}" (func)) {ECHO}"#);
         assert!(matches!(
             host.load_bytes_v1(&module(&source)),
             Err(HostError::ImportsDenied)

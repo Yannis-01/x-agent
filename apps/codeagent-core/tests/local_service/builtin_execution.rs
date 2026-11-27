@@ -137,7 +137,7 @@ async fn assert_active_fibers(address: std::net::SocketAddr) {
     assert_eq!(
         body(&response)["observations"]["cordis"],
         json!({
-            "active_fibers": 36,
+            "active_fibers": 40,
             "pending_fibers": 0,
             "transitioning_fibers": 0,
             "unavailable_fibers": 0

@@ -35,9 +35,7 @@ fn dispatch_transaction_flushes_intent_without_changing_other_writes() {
 fn only_a_new_intent_allows_dispatch_and_only_a_bound_result_releases_it() {
     let store = SqliteStore::open_in_memory().unwrap();
     let now = "2026-11-22T00:00:00Z";
-    store
-        .create_workspace("w", "user", "resources/storage", "p", now)
-        .unwrap();
+    store.create_workspace("w", "user", ".", "p", now).unwrap();
     store.create_session("s", "w", "c", now, now).unwrap();
     store
         .create_branch("b", "s", None, "genesis", "c", "{}", now)
@@ -201,9 +199,7 @@ fn only_a_new_intent_allows_dispatch_and_only_a_bound_result_releases_it() {
 fn live_ambiguous_dispatch_records_reconcile_without_releasing_the_slot() {
     let store = SqliteStore::open_in_memory().unwrap();
     let now = "2026-11-22T00:00:00Z";
-    store
-        .create_workspace("w", "user", "resources/storage", "p", now)
-        .unwrap();
+    store.create_workspace("w", "user", ".", "p", now).unwrap();
     store.create_session("s", "w", "c", now, now).unwrap();
     store
         .create_branch("b", "s", None, "genesis", "c", "{}", now)

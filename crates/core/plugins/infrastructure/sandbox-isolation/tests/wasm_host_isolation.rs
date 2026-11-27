@@ -56,7 +56,7 @@ fn denies_every_import_before_instantiating_the_module() {
         ("codeagent", "spawn_process"),
     ] {
         let bytes = module(&format!(
-            r#"(module (import "{module_name}"."{import_name}" (func)))"#
+            r#"(module (import "{module_name}" "{import_name}" (func)))"#
         ));
         assert!(matches!(host.load(&bytes), Err(HostError::ImportsDenied)));
     }

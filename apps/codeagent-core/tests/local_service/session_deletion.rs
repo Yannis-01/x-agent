@@ -22,13 +22,7 @@ async fn a_browser_delete_checks_csrf_and_owner_on_both_steps() {
     .unwrap();
     let now = "2026-11-22T00:00:00Z";
     database
-        .create_workspace(
-            "private",
-            "other-owner",
-            "../../crates/core/runtime/bootstrap",
-            "p",
-            now,
-        )
+        .create_workspace("private", "other-owner", ".", "p", now)
         .unwrap();
     database
         .create_session("foreign", "private", "p", now, now)

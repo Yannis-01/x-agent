@@ -37,7 +37,7 @@ fn add_turn(store: &SqliteStore, turn: &str, branch: &str, input: &str, state: T
 fn conversation_store() -> SqliteStore {
     let store = SqliteStore::open_in_memory().unwrap();
     store
-        .create_workspace("workspace", "user", "resources/storage", "local", NOW)
+        .create_workspace("workspace", "user", ".", "local", NOW)
         .unwrap();
     store
         .create_session(
@@ -125,7 +125,7 @@ fn completed_reply_uses_versioned_event_output_and_legacy_queue_position() {
         .load_turn_conversation("current", 100)
         .unwrap()
         .unwrap();
-    assert_eq!(blank.execution.input, "resources/storage");
+    assert_eq!(blank.execution.input, " ");
     assert!(blank.history.is_empty(), "历史不能使空白的当前输入通过内核");
 }
 

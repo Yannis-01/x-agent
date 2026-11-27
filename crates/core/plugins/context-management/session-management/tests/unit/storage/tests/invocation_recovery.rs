@@ -10,7 +10,7 @@ fn fixture() -> SqliteStore {
     let store = SqliteStore::open_in_memory().unwrap();
     let now = "2026-11-22T00:00:00Z";
     store
-        .create_workspace("w", "local-user", "resources/storage", "p", now)
+        .create_workspace("w", "local-user", ".", "p", now)
         .unwrap();
     store.create_session("s", "w", "c", now, now).unwrap();
     store

@@ -227,24 +227,17 @@ fn maintenance_primary(directory: &Path) -> std::path::PathBuf {
 
 fn command(data_dir: &Path, operation: &str) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_codeagent-server"));
-    command.current_dir(data_dir).args([
-        "builtin-persistence",
-        operation,
-        "--data-dir",
-        "../../crates/core/runtime/bootstrap",
-    ]);
+    command
+        .current_dir(data_dir)
+        .args(["builtin-persistence", operation, "--data-dir", "."]);
     command
 }
 
 fn plugin_command(data_dir: &Path, target: &str, operation: &str) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_codeagent-server"));
-    command.current_dir(data_dir).args([
-        "builtin-plugin",
-        target,
-        operation,
-        "--data-dir",
-        "../../crates/core/runtime/bootstrap",
-    ]);
+    command
+        .current_dir(data_dir)
+        .args(["builtin-plugin", target, operation, "--data-dir", "."]);
     command
 }
 

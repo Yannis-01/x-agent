@@ -71,11 +71,7 @@ async fn a_signed_offline_package_is_audited_once_across_install_replay_and_rest
     assert_eq!(audit[3], installed.receipt.package_sha256);
     assert_eq!(audit[4], "installed");
     assert_eq!(audit[5].len(), 64);
-    assert!(
-        !audit
-            .join("../../crates/core/runtime/bootstrap")
-            .contains("private")
-    );
+    assert!(!audit.join(" ").contains("private"));
 
     boot(data, &trust).await.unwrap();
     assert_eq!(audit_count(&db), 1);

@@ -21,7 +21,7 @@ fn main() {
             .trim_end_matches(".sql")
             .trim_end_matches(".up")
             .trim_end_matches(".down")
-            .replace('_', "resources/storage");
+            .replace('_', " ");
         let path = path.canonicalize().expect("resolve migration path");
         let sql = fs::read(&path).expect("read migration SQL");
         assert!(
