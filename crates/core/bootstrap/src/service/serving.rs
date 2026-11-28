@@ -571,6 +571,7 @@ impl LocalService {
             )
             .await?;
         // Axum 从外向内执行后挂载的中间件。观测包住访问检查，访问检查先于业务处理器。
+        let plugin_http = self.plugin_http.clone();
         let mut app = router_with_transport(self.state, self.transport)
             .merge(local_routes)
             .merge(diagnostics::routes())
@@ -581,6 +582,10 @@ impl LocalService {
             .merge(ui::router())
             .merge(hot_profile::routes())
             .merge(model_credential_routes)
+            .fallback(move |request: axum::extract::Request| {
+                let routes = plugin_http.clone();
+                async move { routes.dispatch(request).await }
+            })
             .layer(Extension(self.runtime.health_observer()))
             .layer(Extension(
                 crate::observability::event_connections::EventBacklog::default(),

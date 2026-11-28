@@ -25,6 +25,9 @@
 
 [ "dev-dependencies" ]
 
+[ "dev-dependencies"."agent-plugin-http" ]
+"path" = "../../crates/common/plugin-http"
+
 [ "dev-dependencies"."core-wire" ]
 "path" = "../../crates/core/wire/core-wire"
 

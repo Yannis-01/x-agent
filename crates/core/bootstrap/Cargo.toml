@@ -9,6 +9,9 @@
 
 [ "dependencies" ]
 
+[ "dependencies"."agent-plugin-http" ]
+"path" = "../../common/plugin-http"
+
 [ "dependencies"."core-wire" ]
 "path" = "../wire/core-wire"
 

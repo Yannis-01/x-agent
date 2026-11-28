@@ -101,6 +101,7 @@ pub struct LocalService {
     // 外部持久化任务可克隆此租约，避免服务 Future 结束后与下一实例并发写入。
     instance_lock: Arc<File>,
     runtime: BuiltinRuntime,
+    plugin_http: agent_plugin_http::PluginHttpRoutes,
     transport: Transport,
     bucket: rate_limit::TokenBucket,
     status_file: StatusFile,
@@ -145,6 +146,23 @@ impl LocalService {
     /// 获取在服务发布就绪前装配的写入入口。维护模式保留默认拒绝网关。
     pub fn artifact_gateway(&self) -> crate::ArtifactGateway {
         self.artifact_gateway.clone()
+    }
+
+    /// Mounts a trusted in-process HTTP plugin before serving.
+    /// The returned fiber can be restarted or disposed while serving.
+    pub async fn mount_http_plugin<P: cordis_rs::Plugin>(
+        &mut self,
+        id: core_contracts::PluginId,
+        plugin: P,
+        config: impl FnOnce(agent_plugin_http::HttpRegistrar) -> P::Config,
+    ) -> io::Result<Arc<cordis_rs::FiberHandle>> {
+        let (registrar, mount) = self.plugin_http.registrar();
+        let fiber = self
+            .runtime
+            .mount_handle(id, plugin, config(registrar))
+            .await?;
+        mount.bind(&fiber);
+        Ok(fiber)
     }
 
     pub fn local_addr(&self) -> io::Result<SocketAddr> {

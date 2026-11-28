@@ -1,0 +1,10 @@
+[package]
+name = "agent-plugin-http"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+axum = "0.8"
+cordis-rs.workspace = true
+matchit = "=0.8.4"
+tower = { version = "0.5", features = ["util"] }

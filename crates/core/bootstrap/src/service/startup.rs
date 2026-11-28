@@ -428,6 +428,7 @@ impl LocalService {
                     listener,
                     instance_lock,
                     runtime,
+                    plugin_http: Default::default(),
                     transport,
                     bucket,
                     status_file,

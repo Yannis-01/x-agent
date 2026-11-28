@@ -10,7 +10,7 @@ pub struct BuiltinRuntime {
     runtime: Runtime,
     executor: tokio::runtime::Handle,
     instance_lock: Option<Arc<std::fs::File>>,
-    mounted: Vec<(PluginId, FiberHandle)>,
+    mounted: Vec<(PluginId, Arc<FiberHandle>)>,
     primitives: Option<Arc<core_services::CorePrimitivesService>>,
 }
 
@@ -46,6 +46,17 @@ impl BuiltinRuntime {
         plugin: P,
         config: P::Config,
     ) -> io::Result<FiberState> {
+        self.mount_handle(id, plugin, config)
+            .await
+            .map(|handle| handle.state().state)
+    }
+
+    pub async fn mount_handle<P: Plugin>(
+        &mut self,
+        id: PluginId,
+        plugin: P,
+        config: P::Config,
+    ) -> io::Result<Arc<FiberHandle>> {
         if id.as_str().trim().is_empty() || self.mounted.iter().any(|(key, _)| key == &id) {
             return Err(io::Error::other(format!(
                 "invalid or duplicate built-in plugin {}",
@@ -68,9 +79,9 @@ impl BuiltinRuntime {
             .spawn(prepared)
             .await
             .map_err(io::Error::other)?;
-        let state = handle.state().state;
-        self.mounted.push((id, handle));
-        Ok(state)
+        let handle = Arc::new(handle);
+        self.mounted.push((id, handle.clone()));
+        Ok(handle)
     }
 
     pub async fn settled_state(&self, id: &PluginId) -> io::Result<Option<FiberState>> {
@@ -174,7 +185,7 @@ impl Drop for BuiltinRuntime {
 }
 
 #[derive(Clone)]
-pub struct BuiltinRuntimeObserver(Arc<[FiberHandle]>);
+pub struct BuiltinRuntimeObserver(Arc<[Arc<FiberHandle>]>);
 
 pub use core_contracts::runtime_diagnostics::CoreFiberHealth as BuiltinRuntimeHealth;
 
