@@ -13,14 +13,14 @@ async fn main() {
     let prepared = PreparedPlugin::prepare(GreetingPlugin, "Hello".into()).unwrap();
     let fiber = context.spawn(prepared).await.unwrap();
 
-    let greeting = context.try_service::<GreetingService>().unwrap();
+    let greeting = context.lookup_service::<GreetingService>().unwrap();
     let name = std::env::args()
         .nth(1)
         .unwrap_or_else(|| "CodeAgent".into());
     println!("{}", greeting.greet(&name));
 
     fiber.dispose().await.unwrap();
-    assert!(context.try_service::<GreetingService>().is_err());
+    assert!(context.lookup_service::<GreetingService>().is_err());
 }
 
 #[cfg(test)]

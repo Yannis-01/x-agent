@@ -1,5 +1,5 @@
 use super::shutdown::{ShutdownSignal, wait_for_shutdown};
-use cordis_plugin_sdk::{ApplyContext, InjectSpec, Plugin, Service};
+use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, Service};
 use core_services::base::{
     SupervisedLaunch, SupervisionBackend, WasiHealthConfig, WasiHealthService,
     WorkerSupervisionConfig, WorkerSupervisionService,
@@ -89,7 +89,7 @@ impl Plugin for WorkerSupervisionPlugin {
         InjectSpec::none()
     }
 
-    async fn apply(&self, ctx: ApplyContext, input: &Self::Input) -> io::Result<()> {
+    async fn apply(&self, ctx: PluginRunContext, input: &Self::Input) -> io::Result<()> {
         let config = input
             .lock()
             .unwrap_or_else(|error| error.into_inner())
@@ -99,8 +99,11 @@ impl Plugin for WorkerSupervisionPlugin {
         let stop = work.stop.clone();
         let service = Arc::new(ManagedWorkerSupervisionService(work));
         let retired = service.clone();
-        ctx.effect(move || async move { retired.stop_and_join().await })
-            .map_err(io::Error::other)?;
+        ctx.defer(
+            "effect",
+            move || async move { retired.stop_and_join().await },
+        )
+        .map_err(io::Error::other)?;
         ctx.provide(Arc::new(WorkerSupervisionService::new(
             ManagedSupervisionBackend(service),
         )))
@@ -162,7 +165,7 @@ impl Plugin for WasiHealthPlugin {
         InjectSpec::none()
     }
 
-    async fn apply(&self, ctx: ApplyContext, input: &Self::Input) -> io::Result<()> {
+    async fn apply(&self, ctx: PluginRunContext, input: &Self::Input) -> io::Result<()> {
         let WasiHealthConfig {
             job,
             primary,
@@ -176,8 +179,11 @@ impl Plugin for WasiHealthPlugin {
         let stop = work.stop.clone();
         let service = Arc::new(ManagedWasiHealthService(work));
         let retired = service.clone();
-        ctx.effect(move || async move { retired.stop_and_join().await })
-            .map_err(io::Error::other)?;
+        ctx.defer(
+            "effect",
+            move || async move { retired.stop_and_join().await },
+        )
+        .map_err(io::Error::other)?;
         ctx.provide(Arc::new(WasiHealthService::new(ManagedSupervisionBackend(
             service,
         ))))

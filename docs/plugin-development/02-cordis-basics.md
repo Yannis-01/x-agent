@@ -5,12 +5,12 @@
 ```text
 String 配置 → prepare → Arc<GreetingService>
                             ↓ apply + provide
-Context → try_service → greet("Ada") → Hello, Ada!
+Context → lookup_service → greet("Ada") → Hello, Ada!
                             ↓ dispose
-Context → try_service → 查找失败
+Context → lookup_service → 查找失败
 ```
 
-本例的源码和测试都在 `examples/lifecycle/hello/`，没有单独的 crate。
+本例的源码和测试都在 `examples/plugins/lifecycle/hello/`，没有单独的 crate。
 
 ## 1. 定义业务类型：`greeting.rs`
 
@@ -32,7 +32,7 @@ impl GreetingService {
 
 ```rust
 use crate::greeting::GreetingService;
-use cordis_rs::{ApplyContext, InjectSpec, Plugin, ResourceError, Service};
+use cordis_rs::{PluginRunContext, InjectSpec, Plugin, ResourceError, Service};
 use std::{convert::Infallible, sync::Arc};
 
 impl Service for GreetingService {
@@ -59,7 +59,7 @@ impl Plugin for GreetingPlugin {
         InjectSpec::none()
     }
 
-    async fn apply(&self, context: ApplyContext, input: &Self::Input) -> Result<(), ResourceError> {
+    async fn apply(&self, context: PluginRunContext, input: &Self::Input) -> Result<(), ResourceError> {
         context.provide(input.clone())?;
         Ok(())
     }
@@ -68,7 +68,7 @@ impl Plugin for GreetingPlugin {
 
 在 `main.rs` 声明两个模块，从模块导入插件和服务。
 
-## 3. 启动、调用、卸载（实际开发过程中不需要，供调试理解概念）：`examples/lifecycle/hello/main.rs`
+## 3. 启动、调用、卸载（实际开发过程中不需要，供调试理解概念）：`examples/plugins/lifecycle/hello/main.rs`
 
 ```rust
 mod greeting;
@@ -86,14 +86,14 @@ async fn main() {
     let prepared = PreparedPlugin::prepare(GreetingPlugin, "Hello".into()).unwrap();
     let fiber = context.spawn(prepared).await.unwrap();
 
-    let greeting = context.try_service::<GreetingService>().unwrap();
+    let greeting = context.lookup_service::<GreetingService>().unwrap();
     let name = std::env::args()
         .nth(1)
         .unwrap_or_else(|| "CodeAgent".into());
     println!("{}", greeting.greet(&name));
 
     fiber.dispose().await.unwrap();
-    assert!(context.try_service::<GreetingService>().is_err());
+    assert!(context.lookup_service::<GreetingService>().is_err());
 }
 
 #[cfg(test)]

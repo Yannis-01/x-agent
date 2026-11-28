@@ -1,6 +1,6 @@
 use cordis_rs::{
-    ApplyContext, FiberState, InjectSpec, LifecycleError, Plugin, PreparationError, PreparedPlugin,
-    Runtime, Service, UpdatePreparationError,
+    FiberState, InjectSpec, LifecycleError, Plugin, PluginRunContext, PreparationError,
+    PreparedPlugin, Runtime, Service, UpdatePreparationError,
 };
 use std::{convert::Infallible, io, panic::panic_any};
 use tokio::runtime::Handle;
@@ -78,7 +78,7 @@ impl Plugin for PreparationFixture {
         }
     }
 
-    async fn apply(&self, context: ApplyContext, input: &Stage) -> Result<(), io::Error> {
+    async fn apply(&self, context: PluginRunContext, input: &Stage) -> Result<(), io::Error> {
         match input {
             Stage::Apply => panic_with_bad_payload(),
             Stage::UpdateControl => {
@@ -119,7 +119,7 @@ async fn invalid_dependency_declarations_are_rejected_before_admission_or_update
     for invalid in [Stage::EmptyDependency, Stage::ConflictingDependencies] {
         assert!(fiber.prepare_update::<PreparationFixture>(invalid).is_err());
     }
-    let unchanged = fiber.ready().await.unwrap();
+    let unchanged = fiber.settle().await.unwrap();
     assert_eq!(unchanged.config_revision, old.config_revision);
     assert_eq!(unchanged.generation_id, old.generation_id);
     fiber.dispose().await.unwrap();
@@ -158,7 +158,7 @@ async fn panicking_payload_destructors_cannot_escape_preparation_boundaries() {
         ));
     }
     assert_eq!(
-        fiber.ready().await.unwrap().generation_id,
+        fiber.settle().await.unwrap().generation_id,
         old.generation_id
     );
     fiber.dispose().await.unwrap();
@@ -172,7 +172,7 @@ async fn panicking_payload_destructors_preserve_apply_and_update_failure_semanti
         .spawn(PreparedPlugin::prepare(fixture(), Stage::Apply).unwrap())
         .await
         .unwrap();
-    let state = failed.ready().await.unwrap();
+    let state = failed.settle().await.unwrap();
     assert_eq!(state.state, FiberState::Failed);
     assert!(state.failure.is_some());
     failed.dispose().await.unwrap();
@@ -187,10 +187,12 @@ async fn panicking_payload_destructors_preserve_apply_and_update_failure_semanti
         .unwrap();
     assert!(matches!(
         controlled.update(replacement).await,
-        Err(LifecycleError::UpdatePanicked)
+        Err(cordis_rs::UpdateError::NotCommitted(
+            LifecycleError::UpdatePanicked
+        ))
     ));
     assert_eq!(
-        controlled.ready().await.unwrap().generation_id,
+        controlled.settle().await.unwrap().generation_id,
         old.generation_id
     );
     controlled.dispose().await.unwrap();

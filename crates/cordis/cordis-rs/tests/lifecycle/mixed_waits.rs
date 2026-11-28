@@ -1,6 +1,6 @@
 use cordis_rs::{
-    ApplyContext, EffectHandle, FiberHandle, FiberState, GenerationClosed, InjectSpec,
-    LifecycleError, Plugin, PreparedPlugin, Runtime,
+    EffectHandle, FiberHandle, FiberState, GenerationClosed, InjectSpec, LifecycleError, Plugin,
+    PluginRunContext, PreparedPlugin, Runtime,
 };
 use std::{
     convert::Infallible,
@@ -37,9 +37,9 @@ where
         InjectSpec::none()
     }
 
-    async fn apply(&self, context: ApplyContext, (): &()) -> Result<(), GenerationClosed> {
+    async fn apply(&self, context: PluginRunContext, (): &()) -> Result<(), GenerationClosed> {
         self.effect
-            .set(context.effect(self.action.clone())?)
+            .set(context.defer("effect", self.action.clone())?)
             .unwrap();
         Ok(())
     }
@@ -73,7 +73,7 @@ async fn disposing_a_fiber_rejects_cycles_through_another_fibers_effect() {
             let first = first_handle.get().unwrap().clone();
             async move {
                 assert!(matches!(
-                    first.ready().await,
+                    first.settle().await,
                     Err(LifecycleError::RecursiveWait)
                 ));
                 Ok(())

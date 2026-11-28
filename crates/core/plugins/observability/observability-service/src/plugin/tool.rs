@@ -2,7 +2,7 @@ use core_services::base::{ToolTelemetryBackend, ToolTelemetryService, ToolTeleme
 // 应用选择的工具度量出口只接收固定类别和耗时。
 
 use cordis_plugin_sdk::{
-    ApplyContext, GenerationCancellation, InjectSpec, Plugin, ResourceError, Service,
+    GenerationCancellation, InjectSpec, Plugin, PluginRunContext, ResourceError, Service,
 };
 use std::{
     convert::Infallible,
@@ -53,7 +53,7 @@ impl Plugin for ToolTelemetryPlugin {
 
     async fn apply(
         &self,
-        context: ApplyContext,
+        context: PluginRunContext,
         sink: &Self::Input,
     ) -> Result<(), Self::ApplyError> {
         context.provide(Arc::new(ToolTelemetryService::new(ManagedToolTelemetry {

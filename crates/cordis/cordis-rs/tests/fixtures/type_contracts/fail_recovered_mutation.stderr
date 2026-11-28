@@ -1,0 +1,11 @@
+error[E0599]: no method named `set_service` found for struct `PluginRunContext` in the current scope
+ --> tests/fixtures/type_contracts/fail_recovered_mutation.rs:5:53
+  |
+5 | fn invalid(scope: PluginRunContext) { let _ = scope.set_service(Some(Arc::new(Store))); }
+  |                                                     ^^^^^^^^^^^
+  |
+help: there is a method `service` with a similar name, but with different arguments
+ --> src/resources.rs
+  |
+  |     pub fn service<S: Service>(&self) -> Result<Arc<S>, crate::ServiceLookupError> {
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

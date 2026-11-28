@@ -1,32 +1,61 @@
-//! 根 Context 与派生视图独立选择 Event Scope 和 Service Realm。
+//! 根 Context 与派生视图独立选择 EventScope 和 ServiceRealm。
 
 use crate::effect::Generation;
 use crate::event::{DispatchError, EventDispatch};
 use crate::lifecycle::{FiberId, UpdateControls};
 use crate::observation::ObservationKind;
-use crate::resources::ApplyContext;
+use crate::resources::PluginRunContext;
 use crate::runtime::RuntimeInner;
 use crate::service::{BoundDependency, DependencyTarget, DependencyWatch, ServiceView};
 use crate::{
-    Event, InjectSpec, Routing, Scope, Service, ServiceLookupError, ServiceRealm, ServiceRealmError,
+    Event, EventRouting, EventScope, InjectSpec, Service, ServiceLookupError, ServiceRealm,
+    ServiceRealmError,
 };
-use std::sync::Arc;
+use std::{
+    any::{Any, TypeId},
+    collections::HashMap,
+    sync::Arc,
+};
+
+type Extensions = HashMap<TypeId, Arc<dyn Any + Send + Sync>>;
+mod events;
+mod view;
+mod weak;
+pub use view::{ContextView, ContextViewId};
+pub(crate) use weak::WeakContext;
 
 #[derive(Clone)]
 pub struct Context {
+    pub(crate) view: ContextView,
     pub(crate) inner: Arc<RuntimeInner>,
     pub(crate) service_view: ServiceView,
-    pub(crate) scope: Scope,
+    pub(crate) scope: EventScope,
+    pub(crate) event_namespace: u64,
+    extensions: Arc<Extensions>,
+    base_url: Option<Arc<str>>,
+    fiber_id: Option<FiberId>,
+    pub(crate) access: Option<Arc<crate::resources::RunAccess>>,
 }
 
 impl Context {
-    pub(crate) fn root(inner: Arc<RuntimeInner>) -> Self {
-        let scope = inner.catalog().events.root_scope();
+    /// Published listener and check metadata in the selected event namespace.
+    /// This takes no callback claims and excludes private startup candidates.
+    pub fn event_listeners(&self) -> Vec<crate::ListenerInfo> {
+        self.inner.catalog().events.inventory(self.event_namespace)
+    }
+    pub(crate) fn from_runtime(inner: Arc<RuntimeInner>) -> Self {
+        let scope = inner.catalog().events.root_event_scope();
         let service_view = ServiceView::root(inner.id);
         Self {
+            view: inner.root_view.clone(),
             inner,
             service_view,
             scope,
+            event_namespace: 0,
+            extensions: Arc::default(),
+            base_url: None,
+            fiber_id: None,
+            access: None,
         }
     }
 
@@ -34,29 +63,78 @@ impl Context {
         &self.inner
     }
 
-    pub fn scope(&self) -> &Scope {
+    pub fn event_scope(&self) -> &EventScope {
         &self.scope
     }
 
-    pub(crate) fn fresh_scope(&self) -> Result<Self, DispatchError> {
-        let scope = self.inner.catalog().events.child_scope(&self.scope)?;
-        Ok(Self {
-            scope,
+    /// Return the runtime's root view, without the caller's local overrides.
+    pub fn root(&self) -> Self {
+        Self::from_runtime(self.inner.clone())
+    }
+
+    pub fn with_extension<T: Any + Send + Sync>(&self, value: T) -> Self {
+        let mut child = self.clone();
+        Arc::make_mut(&mut child.extensions).insert(TypeId::of::<T>(), Arc::new(value));
+        child.refresh_view();
+        child
+    }
+
+    pub fn extension<T: Any + Send + Sync>(&self) -> Option<Arc<T>> {
+        self.extensions
+            .get(&TypeId::of::<T>())?
+            .clone()
+            .downcast()
+            .ok()
+    }
+
+    pub fn with_base_url(&self, value: impl Into<Arc<str>>) -> Self {
+        self.derived(Self {
+            base_url: Some(value.into()),
             ..self.clone()
         })
     }
 
-    pub fn child_scope(&self) -> Self {
-        self.fresh_scope()
-            .expect("current Context stores a valid Scope")
+    pub fn base_url(&self) -> Option<&str> {
+        self.base_url.as_deref()
     }
 
-    pub fn with_scope(&self, scope: Scope) -> Result<Self, DispatchError> {
-        self.inner.catalog().events.validate_scope(&scope)?;
-        Ok(Self {
-            scope,
+    pub fn fiber(&self) -> Option<crate::FiberHandle> {
+        self.inner
+            .registry
+            .get(self.fiber_id?)
+            .map(crate::FiberHandle::from_fiber)
+    }
+
+    pub(crate) fn for_fiber(&self, id: FiberId) -> Self {
+        self.derived(Self {
+            fiber_id: Some(id),
             ..self.clone()
         })
+    }
+
+    pub(crate) fn try_with_child_event_scope(&self) -> Result<Self, DispatchError> {
+        let scope = self
+            .inner
+            .catalog()
+            .events
+            .new_child_event_scope(&self.scope)?;
+        Ok(self.derived(Self {
+            scope,
+            ..self.clone()
+        }))
+    }
+
+    pub fn with_child_event_scope(&self) -> Self {
+        self.try_with_child_event_scope()
+            .expect("current Context stores a valid EventScope")
+    }
+
+    pub fn with_event_scope(&self, scope: EventScope) -> Result<Self, DispatchError> {
+        self.inner.catalog().events.validate_event_scope(&scope)?;
+        Ok(self.derived(Self {
+            scope,
+            ..self.clone()
+        }))
     }
 
     pub fn new_realm<S: Service>(&self) -> ServiceRealm {
@@ -64,27 +142,93 @@ impl Context {
             .new_realm::<S>(self.inner.allocate_realm_id())
     }
 
-    pub fn with_realm<S: Service>(&self, realm: ServiceRealm) -> Result<Self, ServiceRealmError> {
-        let service_view = self.service_view.with_realm::<S>(realm)?;
-        Ok(Self {
-            service_view,
-            ..self.clone()
-        })
+    pub fn new_event_namespace(&self) -> crate::EventNamespace {
+        crate::EventNamespace {
+            runtime_id: self.inner.id,
+            identity: self.inner.allocate_realm_id(),
+        }
     }
 
-    pub fn try_service<S: Service>(&self) -> Result<Arc<S>, ServiceLookupError> {
+    pub fn with_event_namespace(
+        &self,
+        namespace: crate::EventNamespace,
+    ) -> Result<Self, DispatchError> {
+        if namespace.runtime_id != self.inner.id {
+            return Err(DispatchError::ForeignRuntime);
+        }
+        Ok(self.derived(Self {
+            event_namespace: namespace.identity,
+            ..self.clone()
+        }))
+    }
+
+    pub fn with_realm<S: Service>(&self, realm: ServiceRealm) -> Result<Self, ServiceRealmError> {
+        let service_view = self.service_view.with_realm::<S>(realm)?;
+        Ok(self.derived(Self {
+            service_view,
+            ..self.clone()
+        }))
+    }
+
+    pub fn lookup_service<S: Service>(&self) -> Result<Arc<S>, ServiceLookupError> {
         self.inner
             .catalog()
             .services
             .lookup::<S>(self.service_view.key::<S>())
     }
 
+    pub(crate) fn bound_service<S: Service>(&self) -> Result<Arc<S>, ServiceLookupError> {
+        match &self.access {
+            Some(access) => access.lookup::<S>(self.service_view.key::<S>()),
+            None => self.lookup_service::<S>(),
+        }
+    }
+
+    /// Inspect the directory without checking the caller's declared dependencies.
+    /// Including staged publications never makes them available for injection.
+    pub fn peek_service<S: Service>(
+        &self,
+        visibility: crate::ServiceVisibility,
+    ) -> Result<Option<Arc<S>>, ServiceLookupError> {
+        match self.inner.catalog().services.peek::<S>(
+            self.service_view.key::<S>(),
+            visibility == crate::ServiceVisibility::Published,
+        ) {
+            Ok(value) => Ok(Some(value)),
+            Err(ServiceLookupError::Missing { .. }) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
     pub(crate) fn bind(&self, spec: &InjectSpec) -> Vec<BoundDependency> {
         self.service_view.bind(spec)
     }
 
-    pub(crate) fn resolve(&self, dependencies: &[BoundDependency]) -> Vec<DependencyTarget> {
-        self.inner.catalog().services.resolve(dependencies)
+    pub(crate) fn resolve(
+        &self,
+        consumer: FiberId,
+        dependencies: &[BoundDependency],
+    ) -> Vec<DependencyTarget> {
+        let (mut targets, checks) = {
+            let catalog = self.inner.catalog();
+            let targets = catalog.services.resolve(dependencies);
+            let checks = catalog.services.consumer_checks(&targets);
+            (targets, checks)
+        };
+        if !checks.is_empty() {
+            let mut caller = self.for_fiber(consumer);
+            // This is a pre-apply view: it cannot borrow a parent's dependency bindings.
+            caller.access = None;
+            caller.service_view = caller.service_view.with_dependency_config(dependencies);
+            crate::lifecycle::in_fiber_sync(consumer, || {
+                for (index, publication) in checks {
+                    let (accepted, revision) = publication.check_consumer(&caller);
+                    targets[index].accepted = accepted;
+                    targets[index].check_revision = Some(revision);
+                }
+            });
+        }
+        targets
     }
 
     pub(crate) fn watch(&self, dependencies: &[BoundDependency]) -> ServiceWatch {
@@ -95,13 +239,38 @@ impl Context {
         }
     }
 
-    pub(crate) fn new_apply(
+    #[cfg(feature = "loader")]
+    pub(crate) fn watch_service_changes(
+        &self,
+        dependencies: &[BoundDependency],
+    ) -> ServiceChangeWatch {
+        let watch = self
+            .inner
+            .catalog()
+            .services
+            .subscribe_changes(dependencies);
+        ServiceChangeWatch {
+            inner: Arc::clone(&self.inner),
+            watch,
+        }
+    }
+
+    pub(crate) fn new_scope(
         &self,
         id: FiberId,
         generation: Arc<Generation>,
         controls: Arc<UpdateControls>,
-    ) -> ApplyContext {
-        ApplyContext::new(self.clone(), id, generation, controls)
+        dependencies: &[BoundDependency],
+        expected: &[DependencyTarget],
+    ) -> PluginRunContext {
+        let bindings = self
+            .inner
+            .catalog()
+            .services
+            .capture(id, dependencies, expected);
+        let mut context = self.clone();
+        context.service_view = context.service_view.with_dependency_config(dependencies);
+        PluginRunContext::new(context, id, generation, controls, Arc::new(bindings))
     }
 }
 
@@ -122,63 +291,196 @@ impl Drop for ServiceWatch {
     }
 }
 
+// Value notifications must not wake the native dependency driver: set() updates
+// a service cell while refresh() controls its dependency availability lifecycle.
+#[cfg(feature = "loader")]
+pub(crate) struct ServiceChangeWatch {
+    inner: Arc<RuntimeInner>,
+    watch: DependencyWatch,
+}
+
+#[cfg(feature = "loader")]
+impl ServiceChangeWatch {
+    pub(crate) async fn changed(&mut self) -> bool {
+        self.watch.changed().await
+    }
+}
+
+#[cfg(feature = "loader")]
+impl Drop for ServiceChangeWatch {
+    fn drop(&mut self) {
+        self.inner
+            .catalog()
+            .services
+            .unsubscribe_changes(&self.watch);
+    }
+}
+
 impl Context {
+    /// Synchronous dispatch front. Async listener prefixes run now; suspended
+    /// work continues on the runtime and failures are reported as observations.
+    #[doc(hidden)]
+    pub fn emit_now<E: Event>(
+        &self,
+        routing: EventRouting,
+        args: E::Args,
+    ) -> Result<(), DispatchError> {
+        self.emit::<E>(routing, args)
+    }
+
     pub fn with_intercept<S: Service>(&self, config: impl std::any::Any + Send + Sync) -> Self {
         let service_view = self.service_view.with_intercept::<S>(config);
-        Self {
+        self.derived(Self {
             service_view,
             ..self.clone()
-        }
+        })
     }
 
     pub fn intercepts<S: Service, T: std::any::Any + Send + Sync>(&self) -> Vec<Arc<T>> {
         self.service_view.intercepts::<S, T>()
     }
 
-    pub async fn emit<E: Event>(
+    pub async fn notify_serial<E: Event>(
         &self,
-        routing: Routing,
+        routing: EventRouting,
         args: E::Args,
     ) -> Result<(), DispatchError> {
-        let dispatch = self.dispatch::<E>(routing)?;
-        self.observe_dispatch::<E, _>(dispatch.emit(args).await)
+        let (dispatch, args) =
+            self.prepare_dispatch::<E>(routing, args, crate::DispatchMode::NotifySerial)?;
+        self.observe_dispatch::<E, _>(dispatch.notify_serial(args).await)
     }
 
+    /// Concurrent notification: await every observer and aggregate all failures,
+    /// including synchronous errors and panics. This is the typed counterpart
+    /// of Context.parallel; it does not launch CPU work on additional threads.
+    #[doc(hidden)]
     pub async fn emit_parallel<E: Event>(
         &self,
-        routing: Routing,
+        routing: EventRouting,
         args: E::Args,
     ) -> Result<(), DispatchError> {
-        let dispatch = self.dispatch::<E>(routing)?;
-        self.observe_dispatch::<E, _>(dispatch.emit_parallel(args).await)
+        self.parallel::<E>(routing, args).await
     }
 
     pub async fn query<E: Event>(
         &self,
-        routing: Routing,
+        routing: EventRouting,
         args: E::Args,
     ) -> Result<Option<E::Output>, DispatchError> {
-        let dispatch = self.dispatch::<E>(routing)?;
+        let (dispatch, args) =
+            self.prepare_dispatch::<E>(routing, args, crate::DispatchMode::Serial)?;
         self.observe_dispatch::<E, _>(dispatch.query(args).await)
     }
 
-    pub async fn waterfall<E, F, Fut>(
+    pub async fn query_with<E: Event>(
         &self,
-        routing: Routing,
+        routing: EventRouting,
         args: E::Args,
-        terminal: F,
-    ) -> Result<E::Output, DispatchError>
-    where
-        E: Event,
-        F: FnOnce(E::Args) -> Fut + Send + 'static,
-        Fut: std::future::Future<Output = Result<E::Output, crate::CallbackError>> + Send + 'static,
-    {
-        let dispatch = self.dispatch::<E>(routing)?;
-        self.observe_dispatch::<E, _>(dispatch.waterfall(args, terminal).await)
+        predicate: impl Fn(&E::Output) -> bool,
+    ) -> Result<Option<E::Output>, DispatchError> {
+        let (dispatch, args) =
+            self.prepare_dispatch::<E>(routing, args, crate::DispatchMode::Serial)?;
+        self.observe_dispatch::<E, _>(dispatch.query_with(args, predicate).await)
+    }
+    pub fn query_sync_with<E: Event>(
+        &self,
+        routing: EventRouting,
+        args: E::Args,
+        predicate: impl Fn(&E::Output) -> bool,
+    ) -> Result<Option<E::Output>, DispatchError> {
+        let (dispatch, args) =
+            self.prepare_dispatch::<E>(routing, args, crate::DispatchMode::Bail)?;
+        self.observe_dispatch::<E, _>(dispatch.query_sync_with(args, predicate))
     }
 
-    fn dispatch<E: Event>(&self, routing: Routing) -> Result<EventDispatch<E>, DispatchError> {
-        let result = self.inner.catalog().events.dispatch::<E>(routing);
+    pub fn waterfall<E, F, Fut>(
+        &self,
+        routing: EventRouting,
+        args: E::Args,
+        terminal: F,
+    ) -> impl std::future::Future<Output = Result<E::Output, DispatchError>>
+    + Send
+    + 'static
+    + use<E, F, Fut>
+    where
+        E: Event,
+        F: Fn(E::Args) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = Result<E::Output, crate::CallbackError>> + Send + 'static,
+    {
+        let call = self
+            .dispatch::<E>(routing, args, crate::DispatchMode::Waterfall)
+            .map(|dispatch| dispatch.waterfall(terminal));
+        let context = self.clone();
+        async move { context.observe_dispatch::<E, _>(call?.await) }
+    }
+
+    pub fn select<E: Event>(
+        &self,
+        routing: EventRouting,
+    ) -> Result<EventDispatch<E>, DispatchError> {
+        let result = (|| {
+            let local = self.staged_listeners();
+            let catalog = self.inner.catalog();
+            let policies =
+                catalog
+                    .events
+                    .dispatch_policies::<E>(self.event_namespace, &routing, &local)?;
+            let mut dispatch = catalog.events.dispatch_with_local::<E>(
+                self.event_namespace,
+                routing.clone(),
+                &local,
+            )?;
+            dispatch.1 = Some(crate::event::DispatchChecks::new(
+                self.clone(),
+                routing,
+                policies,
+            ));
+            Ok(dispatch)
+        })();
+        if result.is_err() {
+            self.inner
+                .observations
+                .publish(ObservationKind::DispatchCompleted {
+                    event: E::NAME.into(),
+                    succeeded: false,
+                });
+        }
+        result
+    }
+
+    /// Run dispatch checks now, then select listeners, returning the snapshot
+    /// and checked arguments separately so a caller can commit state before
+    /// invoking callbacks. Checks are not repeated when this snapshot is used.
+    /// `mode` describes the intended invocation, as reported to the checks.
+    /// Selecting a snapshot does not claim listeners or extend their lifetime.
+    pub fn prepare_dispatch<E: Event>(
+        &self,
+        routing: EventRouting,
+        args: E::Args,
+        mode: crate::DispatchMode,
+    ) -> Result<(EventDispatch<E>, E::Args), DispatchError> {
+        let result = (|| {
+            let policies = {
+                let local = self.staged_listeners();
+                let catalog = self.inner.catalog();
+                catalog
+                    .events
+                    .dispatch_policies::<E>(self.event_namespace, &routing, &local)?
+            };
+            let mut checks =
+                crate::event::DispatchChecks::<E>::new(self.clone(), routing.clone(), policies);
+            let args = checks.run(mode, args)?;
+            checks.clear();
+            // A check may register a listener. Select after the check, as TS does.
+            let local = self.staged_listeners();
+            let mut dispatch = self.inner.catalog().events.dispatch_with_local::<E>(
+                self.event_namespace,
+                routing,
+                &local,
+            )?;
+            dispatch.1 = Some(checks);
+            Ok((dispatch, args))
+        })();
         if result.is_err() {
             self.inner
                 .observations
@@ -201,5 +503,11 @@ impl Context {
                 succeeded: result.is_ok(),
             });
         result
+    }
+
+    pub(crate) fn staged_listeners(&self) -> Vec<crate::event::StagedListener> {
+        self.access
+            .as_ref()
+            .map_or_else(Vec::new, |access| access.staged_listeners())
     }
 }

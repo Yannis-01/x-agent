@@ -1,5 +1,11 @@
 # CodeAgent 代码规则
 
+## Rust Cordis API 文档
+
+- 公开 API 的统一阅读入口为 `docs/rust-cordis-api/index.html`，由源码 AST、既有逐 API 行为审查和 `scripts/cordis_api_audit/api_reference_content.py` 生成；不要手改 HTML 或另建并行接口清单。
+- Rust 接口或行为变化时，按原有审查流程检查实现与回归，更新行为说明和受影响模块导读，然后运行 `python -B scripts/cordis_api_audit/build_api_reference.py` 及 `--check`。新增 API 必须有模块归属；TS 对应项只链接已确认的固定版本接口。
+- AST 清单、审计快照、运行证据及性能结果只写入忽略的 `tmp/`、`target/` 或 CI 制品；不作为文档生成的入库输入。教程、生成的 API HTML、人工维护的说明与正常测试夹具保留在仓库。
+
 ## Cordis 插件模块
 
 - 业务插件放在 `crates/core/plugins/<业务域>/<L2>/`，业务域使用 `docs/plugin-boundaries.md` 中的八个领域。`package.metadata.codeagent` 声明相同的领域及逻辑职责；每个已交付 L2 唯一一个 crate；L0 公共端口和 Service 契约统一放在 `crates/core/contracts/`，传输 DTO 放在 `crates/core/wire/core-wire/`。

@@ -32,7 +32,7 @@ impl Plugin for WaitingListener {
         InjectSpec::default()
     }
 
-    async fn apply(&self, ctx: ApplyContext, _: &Self::Input) -> Result<(), Self::ApplyError> {
+    async fn apply(&self, ctx: PluginRunContext, _: &Self::Input) -> Result<(), Self::ApplyError> {
         let state = self.0.clone();
         let listener = ctx.listen(
             ListenerOptions::global(),
@@ -89,10 +89,10 @@ impl Plugin for DisposingOnClose {
         InjectSpec::default()
     }
 
-    async fn apply(&self, ctx: ApplyContext, _: &Self::Input) -> Result<(), Self::ApplyError> {
+    async fn apply(&self, ctx: PluginRunContext, _: &Self::Input) -> Result<(), Self::ApplyError> {
         let state = self.0.clone();
         let listener = state.listener.lock().unwrap().clone().unwrap();
-        ctx.effect(move || async move {
+        ctx.defer("effect", move || async move {
             if let Err(error) = listener.dispose().await {
                 assert!(matches!(error.kind(), CleanupFailureKind::RecursiveWait));
                 state.cleanup_rejected.store(true, Ordering::Release);
@@ -130,7 +130,10 @@ async fn assert_listener_wait_cycle(wait_after_withdrawal: bool) {
         .unwrap();
     *state.target.lock().unwrap() = Some(target.clone());
 
-    let emit = tokio::spawn(async move { root.emit::<Signal>(Routing::Global, 0).await });
+    let emit = tokio::spawn(async move {
+        root.notify_serial::<Signal>(EventRouting::GlobalOnly, 0)
+            .await
+    });
     timeout(Duration::from_secs(1), state.observer_waiting.notified())
         .await
         .unwrap();
@@ -177,7 +180,7 @@ impl Plugin for RecursiveListener {
         InjectSpec::default()
     }
 
-    async fn apply(&self, ctx: ApplyContext, _: &Self::Input) -> Result<(), Self::ApplyError> {
+    async fn apply(&self, ctx: PluginRunContext, _: &Self::Input) -> Result<(), Self::ApplyError> {
         let emitter = self.emitter.clone();
         let observed = self.observed.clone();
         ctx.listen(
@@ -189,7 +192,7 @@ impl Plugin for RecursiveListener {
                     observed.fetch_add(1, Ordering::AcqRel);
                     if remaining != 0 {
                         emitter
-                            .emit::<Signal>(Routing::Global, remaining - 1)
+                            .notify_serial::<Signal>(EventRouting::GlobalOnly, remaining - 1)
                             .await
                             .map_err(CallbackError::with_source)?;
                     }
@@ -221,7 +224,7 @@ async fn recursive_dispatch_to_same_occurrence_still_runs_distinct_callbacks() {
         .unwrap();
     timeout(
         Duration::from_secs(1),
-        root.emit::<Signal>(Routing::Global, 3),
+        root.notify_serial::<Signal>(EventRouting::GlobalOnly, 3),
     )
     .await
     .unwrap()

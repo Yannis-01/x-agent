@@ -9,7 +9,7 @@ pub use text_catalog::{
 };
 
 use crate::ToolCatalog;
-use cordis_plugin_sdk::{ApplyContext, InjectSpec, Plugin, ResourceError, Service};
+use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, ResourceError, Service};
 use std::{convert::Infallible, sync::Arc};
 
 impl Service for ToolCatalog {
@@ -39,7 +39,7 @@ impl Plugin for ToolCatalogPlugin {
 
     async fn apply(
         &self,
-        context: ApplyContext,
+        context: PluginRunContext,
         service: &Self::Input,
     ) -> Result<(), ResourceError> {
         context.provide(service.clone())?;

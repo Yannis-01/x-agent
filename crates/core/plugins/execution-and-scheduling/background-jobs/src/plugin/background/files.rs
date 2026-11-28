@@ -2,7 +2,7 @@ use core_services::base::{BackgroundLaunch, Completion, FileMaintenanceService, 
 // 备份、快照检查、附件和审计清理归属同一文件维护代次。
 
 use super::jobs::CooperativeJobs;
-use cordis_plugin_sdk::{ApplyContext, InjectSpec, Plugin, ResourceError, Service};
+use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, ResourceError, Service};
 use std::{convert::Infallible, io, sync::Arc};
 use tokio::sync::watch;
 
@@ -34,13 +34,17 @@ impl Plugin for FileMaintenancePlugin {
         InjectSpec::none()
     }
 
-    async fn apply(&self, ctx: ApplyContext, primary: &Self::Input) -> Result<(), ResourceError> {
+    async fn apply(
+        &self,
+        ctx: PluginRunContext,
+        primary: &Self::Input,
+    ) -> Result<(), ResourceError> {
         let service = Arc::new(ManagedFileMaintenance(CooperativeJobs::new(
             ctx.cancellation(),
             primary.clone(),
         )));
         let retired = service.clone();
-        ctx.effect(move || async move { retired.0.close().await })?;
+        ctx.defer("effect", move || async move { retired.0.close().await })?;
         ctx.provide(Arc::new(FileMaintenanceService::new(ManagedFileBackend(
             service,
         ))))?;

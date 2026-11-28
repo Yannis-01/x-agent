@@ -3,7 +3,7 @@ use core_contracts::{BranchCreateError, SessionBranchCommand, SessionBranchWrite
 use core_services::base::SessionBranchService;
 
 use cordis_plugin_sdk::{
-    ApplyContext, GenerationCancellation, InjectSpec, Plugin, ResourceError, Service,
+    GenerationCancellation, InjectSpec, Plugin, PluginRunContext, ResourceError, Service,
 };
 
 use std::{convert::Infallible, sync::Arc};
@@ -46,7 +46,11 @@ impl Plugin for SessionBranchPlugin {
         InjectSpec::none()
     }
 
-    async fn apply(&self, ctx: ApplyContext, writer: &Self::Input) -> Result<(), Self::ApplyError> {
+    async fn apply(
+        &self,
+        ctx: PluginRunContext,
+        writer: &Self::Input,
+    ) -> Result<(), Self::ApplyError> {
         ctx.provide(Arc::new(SessionBranchService::new(Arc::new(
             ManagedSessionBranch {
                 writer: writer.clone(),

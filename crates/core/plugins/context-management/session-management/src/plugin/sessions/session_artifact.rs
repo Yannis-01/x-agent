@@ -5,7 +5,7 @@ use core_contracts::{
 use core_services::base::SessionArtifactService;
 
 use cordis_plugin_sdk::{
-    ApplyContext, GenerationCancellation, InjectSpec, Plugin, ResourceError, Service,
+    GenerationCancellation, InjectSpec, Plugin, PluginRunContext, ResourceError, Service,
 };
 
 use std::{convert::Infallible, sync::Arc};
@@ -81,7 +81,11 @@ impl Plugin for SessionArtifactPlugin {
         InjectSpec::none()
     }
 
-    async fn apply(&self, ctx: ApplyContext, reader: &Self::Input) -> Result<(), Self::ApplyError> {
+    async fn apply(
+        &self,
+        ctx: PluginRunContext,
+        reader: &Self::Input,
+    ) -> Result<(), Self::ApplyError> {
         ctx.provide(Arc::new(SessionArtifactService::new(Arc::new(
             ManagedSessionArtifact {
                 reader: reader.clone(),

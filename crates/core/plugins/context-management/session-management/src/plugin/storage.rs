@@ -5,7 +5,7 @@ mod maintenance;
 mod memory;
 mod recovery;
 use crate::storage::SqliteStore;
-use cordis_plugin_sdk::{ApplyContext, InjectSpec, Plugin, ResourceError, Service};
+use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, ResourceError, Service};
 use core_services::base::MemoryStoreService;
 use std::{convert::Infallible, sync::Arc};
 
@@ -37,7 +37,7 @@ impl Plugin for SqliteStoragePlugin {
 
     async fn apply(
         &self,
-        context: ApplyContext,
+        context: PluginRunContext,
         service: &Self::Input,
     ) -> Result<(), ResourceError> {
         let gate = Arc::new(StoreGeneration {
@@ -45,7 +45,7 @@ impl Plugin for SqliteStoragePlugin {
             activity: agent_runtime_activity::DetachedWrites::default(),
         });
         let retiring = gate.clone();
-        context.effect(move || async move {
+        context.defer("effect", move || async move {
             retiring.activity.close_and_drain().await;
             Ok::<_, Infallible>(())
         })?;

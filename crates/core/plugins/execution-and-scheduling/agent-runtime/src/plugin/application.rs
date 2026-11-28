@@ -3,7 +3,7 @@
 mod recovery;
 use crate::application::AppState;
 use cordis_plugin_sdk::{
-    ApplyContext, GenerationCancellation, InjectSpec, Plugin, ResourceError, Service,
+    GenerationCancellation, InjectSpec, Plugin, PluginRunContext, ResourceError, Service,
 };
 use std::{
     convert::Infallible,
@@ -203,7 +203,11 @@ impl Plugin for AppPlugin {
         InjectSpec::none()
     }
 
-    async fn apply(&self, ctx: ApplyContext, state: &Self::Input) -> Result<(), Self::ApplyError> {
+    async fn apply(
+        &self,
+        ctx: PluginRunContext,
+        state: &Self::Input,
+    ) -> Result<(), Self::ApplyError> {
         ctx.provide(Arc::new(core_services::base::AppRecoveryService::new(
             recovery::ManagedApplicationRecovery {
                 state: state.clone(),

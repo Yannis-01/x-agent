@@ -3,7 +3,7 @@ use core_contracts::{SessionCatalogEntry, SessionCatalogError, SessionCatalogRea
 use core_services::base::SessionCatalogService;
 
 use cordis_plugin_sdk::{
-    ApplyContext, GenerationCancellation, InjectSpec, Plugin, ResourceError, Service,
+    GenerationCancellation, InjectSpec, Plugin, PluginRunContext, ResourceError, Service,
 };
 
 use std::{convert::Infallible, sync::Arc};
@@ -49,7 +49,7 @@ impl Plugin for SessionCatalogPlugin {
 
     async fn apply(
         &self,
-        context: ApplyContext,
+        context: PluginRunContext,
         backend: &Self::Input,
     ) -> Result<(), Self::ApplyError> {
         context.provide(Arc::new(SessionCatalogService::new(Arc::new(

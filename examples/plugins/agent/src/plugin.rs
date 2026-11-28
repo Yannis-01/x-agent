@@ -1,5 +1,5 @@
 use crate::{Agent, FileTools, Interaction, Model, SkillCatalog, Workspace};
-use cordis_rs::{ApplyContext, InjectSpec, Plugin, ResourceError, Service};
+use cordis_rs::{InjectSpec, Plugin, PluginRunContext, ResourceError, Service};
 use std::{convert::Infallible, io, sync::Arc};
 
 /// Adapter for an already constructed local capability.
@@ -25,7 +25,7 @@ impl<T: Service> Plugin for Publish<T> {
     fn inject(&self, _: &Self::Input) -> InjectSpec {
         InjectSpec::none()
     }
-    async fn apply(&self, ctx: ApplyContext, value: &Self::Input) -> Result<(), ResourceError> {
+    async fn apply(&self, ctx: PluginRunContext, value: &Self::Input) -> Result<(), ResourceError> {
         ctx.provide(value.clone())?;
         Ok(())
     }
@@ -47,8 +47,8 @@ impl Plugin for ToolsPlugin {
     fn inject(&self, _: &()) -> InjectSpec {
         InjectSpec::none().require::<Workspace>()
     }
-    async fn apply(&self, ctx: ApplyContext, _: &()) -> io::Result<()> {
-        let workspace = ctx.try_service::<Workspace>().map_err(io::Error::other)?;
+    async fn apply(&self, ctx: PluginRunContext, _: &()) -> io::Result<()> {
+        let workspace = ctx.service::<Workspace>().map_err(io::Error::other)?;
         ctx.provide(Arc::new(FileTools::new(workspace, ctx.cancellation())))
             .map_err(io::Error::other)?;
         Ok(())
@@ -74,12 +74,12 @@ impl Plugin for AgentPlugin {
             .require::<SkillCatalog>()
             .require::<Model>()
     }
-    async fn apply(&self, ctx: ApplyContext, _: &()) -> io::Result<()> {
+    async fn apply(&self, ctx: PluginRunContext, _: &()) -> io::Result<()> {
         let agent = Agent {
             generation: ctx.cancellation(),
-            tools: ctx.try_service().map_err(io::Error::other)?,
-            skills: ctx.try_service().map_err(io::Error::other)?,
-            model: ctx.try_service().map_err(io::Error::other)?,
+            tools: ctx.service().map_err(io::Error::other)?,
+            skills: ctx.service().map_err(io::Error::other)?,
+            model: ctx.service().map_err(io::Error::other)?,
         };
         ctx.provide(Arc::new(agent)).map_err(io::Error::other)?;
         Ok(())
@@ -103,9 +103,9 @@ impl Plugin for InteractionPlugin {
     fn inject(&self, _: &()) -> InjectSpec {
         InjectSpec::none().require::<Agent>()
     }
-    async fn apply(&self, ctx: ApplyContext, _: &()) -> io::Result<()> {
+    async fn apply(&self, ctx: PluginRunContext, _: &()) -> io::Result<()> {
         let interaction = Interaction {
-            agent: ctx.try_service().map_err(io::Error::other)?,
+            agent: ctx.service().map_err(io::Error::other)?,
             generation: ctx.cancellation(),
         };
         ctx.provide(Arc::new(interaction))

@@ -1,5 +1,5 @@
 use crate::greeting::GreetingService;
-use cordis_rs::{ApplyContext, InjectSpec, Plugin, ResourceError, Service};
+use cordis_rs::{InjectSpec, Plugin, PluginRunContext, ResourceError, Service};
 use std::{convert::Infallible, sync::Arc};
 
 impl Service for GreetingService {
@@ -26,7 +26,11 @@ impl Plugin for GreetingPlugin {
         InjectSpec::none()
     }
 
-    async fn apply(&self, context: ApplyContext, input: &Self::Input) -> Result<(), ResourceError> {
+    async fn apply(
+        &self,
+        context: PluginRunContext,
+        input: &Self::Input,
+    ) -> Result<(), ResourceError> {
         context.provide(input.clone())?;
         Ok(())
     }

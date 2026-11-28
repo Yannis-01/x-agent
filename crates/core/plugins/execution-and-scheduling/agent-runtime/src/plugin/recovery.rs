@@ -7,7 +7,7 @@ pub use evidence::{RecoveryEvidencePlugin, RecoveryEvidenceService};
 
 use crate::recovery::{RecoveryCoordinator, RecoveryError, RecoveryPlan};
 use cordis_plugin_sdk::{
-    ApplyContext, GenerationCancellation, InjectSpec, Plugin, ResourceError, Service,
+    GenerationCancellation, InjectSpec, Plugin, PluginRunContext, ResourceError, Service,
     ServiceLookupError,
 };
 use core_contracts::recovery::RecoveryReport;
@@ -90,9 +90,13 @@ impl Plugin for RecoveryPlugin {
             .require::<StoreService>()
     }
 
-    async fn apply(&self, ctx: ApplyContext, schema: &Self::Input) -> Result<(), Self::ApplyError> {
-        let app = ctx.try_service::<AppService>()?;
-        let storage = ctx.try_service::<StoreService>()?;
+    async fn apply(
+        &self,
+        ctx: PluginRunContext,
+        schema: &Self::Input,
+    ) -> Result<(), Self::ApplyError> {
+        let app = ctx.service::<AppService>()?;
+        let storage = ctx.service::<StoreService>()?;
         ctx.provide(Arc::new(RecoveryService::new(ManagedRecoveryService {
             coordinator: Mutex::new(RecoveryCoordinator::new(schema.clone())),
             app: Arc::downgrade(&app),

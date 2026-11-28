@@ -4,7 +4,7 @@ mod retrieval_service;
 pub use retrieval_service::{MemoryService, publish_memory};
 
 use crate::SqliteMemory;
-use cordis_plugin_sdk::{ApplyContext, InjectSpec, Plugin, ResourceError, ServiceLookupError};
+use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, ResourceError, ServiceLookupError};
 use core_services::base::MemoryStoreService;
 use std::convert::Infallible;
 use thiserror::Error;
@@ -38,8 +38,8 @@ impl Plugin for SqliteMemoryPlugin {
         InjectSpec::none().require::<MemoryStoreService>()
     }
 
-    async fn apply(&self, context: ApplyContext, (): &()) -> Result<(), Self::ApplyError> {
-        let store = context.try_service::<MemoryStoreService>()?;
+    async fn apply(&self, context: PluginRunContext, (): &()) -> Result<(), Self::ApplyError> {
+        let store = context.service::<MemoryStoreService>()?;
         publish_memory(&context, SqliteMemory::new(store.as_ref().clone()))?;
         Ok(())
     }

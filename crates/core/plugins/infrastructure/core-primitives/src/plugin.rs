@@ -1,7 +1,7 @@
 //! Own admission to Core plugin mounts and drain accepted mounts at retirement.
 use agent_runtime_activity::DetachedWrites;
 use cordis_plugin_sdk::{
-    ApplyContext, GenerationCancellation, InjectSpec, Plugin, ResourceError, Service,
+    GenerationCancellation, InjectSpec, Plugin, PluginRunContext, ResourceError, Service,
 };
 use core_services::{CorePrimitivesBackend, CorePrimitivesService};
 use std::{convert::Infallible, sync::Arc};
@@ -36,9 +36,13 @@ impl Plugin for CorePrimitivesPlugin {
     fn inject(&self, _: &Self::Input) -> InjectSpec {
         InjectSpec::none()
     }
-    async fn apply(&self, ctx: ApplyContext, activity: &Self::Input) -> Result<(), ResourceError> {
+    async fn apply(
+        &self,
+        ctx: PluginRunContext,
+        activity: &Self::Input,
+    ) -> Result<(), ResourceError> {
         let retiring = activity.clone();
-        ctx.effect(move || async move {
+        ctx.defer("effect", move || async move {
             retiring.close_and_drain().await;
             Ok::<_, Infallible>(())
         })?;

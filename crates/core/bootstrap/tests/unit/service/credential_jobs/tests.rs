@@ -18,7 +18,7 @@ async fn primary_stop_only_stops_cleanup_until_global_shutdown() {
         .spawn(PreparedPlugin::prepare(CredentialJobsPlugin, (primary, global)).unwrap())
         .await
         .unwrap();
-    let jobs = ctx.try_service::<CredentialJobsService>().unwrap();
+    let jobs = ctx.lookup_service::<CredentialJobsService>().unwrap();
     let cleanup = jobs
         .start_primary(|stop| tokio::spawn(wait_for_signal(stop)))
         .unwrap();
@@ -58,7 +58,7 @@ async fn launcher_renewal_survives_primary_stop_and_joins_publication_on_shutdow
         .spawn(PreparedPlugin::prepare(CredentialJobsPlugin, (primary, global)).unwrap())
         .await
         .unwrap();
-    let jobs = ctx.try_service::<CredentialJobsService>().unwrap();
+    let jobs = ctx.lookup_service::<CredentialJobsService>().unwrap();
     primary_stop.send_replace(true);
     let (entered, wait_entered) = oneshot::channel();
     let (resume, wait_resume) = mpsc::channel();
@@ -115,7 +115,7 @@ async fn disposing_credential_jobs_waits_for_an_inflight_emergency_publication()
         .spawn(PreparedPlugin::prepare(CredentialJobsPlugin, (primary, global)).unwrap())
         .await
         .unwrap();
-    let jobs = ctx.try_service::<CredentialJobsService>().unwrap();
+    let jobs = ctx.lookup_service::<CredentialJobsService>().unwrap();
     let (entered, wait_entered) = oneshot::channel();
     let (resume, wait_resume) = mpsc::channel();
     let entered = Mutex::new(Some(entered));

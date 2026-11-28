@@ -1,7 +1,7 @@
 use super::Counter;
 use cordis_rs::{
-    ApplyContext, CleanupFailureKind, FiberState, GenerationClosed, InjectSpec, LogLevel,
-    ObservationFilter, ObservationKind, ObservationTopic, Plugin, PreparedPlugin, Runtime,
+    CleanupFailureKind, FiberState, GenerationClosed, InjectSpec, LogLevel, ObservationFilter,
+    ObservationKind, ObservationTopic, Plugin, PluginRunContext, PreparedPlugin, Runtime,
 };
 use std::{
     convert::Infallible,
@@ -47,8 +47,8 @@ impl Plugin for FailedCleanup {
         InjectSpec::none()
     }
 
-    async fn apply(&self, ctx: ApplyContext, (): &()) -> Result<(), GenerationClosed> {
-        ctx.effect(|| ready(Err(UnformattableCleanupError)))?;
+    async fn apply(&self, ctx: PluginRunContext, (): &()) -> Result<(), GenerationClosed> {
+        ctx.defer("effect", || ready(Err(UnformattableCleanupError)))?;
         Ok(())
     }
 }
@@ -117,10 +117,10 @@ impl Plugin for BlockingCleanup {
         InjectSpec::default()
     }
 
-    async fn apply(&self, ctx: ApplyContext, (): &()) -> Result<(), io::Error> {
+    async fn apply(&self, ctx: PluginRunContext, (): &()) -> Result<(), io::Error> {
         let entered = self.entered.clone();
         let release = self.release.clone();
-        ctx.effect(move || async move {
+        ctx.defer("effect", move || async move {
             entered.notify_one();
             release.notified().await;
             Ok::<(), io::Error>(())
@@ -131,7 +131,7 @@ impl Plugin for BlockingCleanup {
 }
 
 #[tokio::test(start_paused = true)]
-async fn era_swap_admits_successor_only_after_old_cleanup_and_unlink() {
+async fn replace_instance_admits_successor_only_after_old_cleanup_and_unlink() {
     let runtime = Runtime::new(Handle::current());
     let entered = Arc::new(Notify::new());
     let release = Arc::new(Notify::new());
@@ -153,7 +153,7 @@ async fn era_swap_admits_successor_only_after_old_cleanup_and_unlink() {
     let candidate = PreparedPlugin::prepare(Counter(applications.clone()), ()).unwrap();
     let replacing = tokio::spawn({
         let first = first.clone();
-        async move { first.era_swap(candidate).await }
+        async move { first.replace_instance(candidate).await }
     });
     timeout(Duration::from_secs(1), entered.notified())
         .await

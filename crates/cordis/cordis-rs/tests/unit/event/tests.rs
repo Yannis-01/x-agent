@@ -23,12 +23,12 @@ impl Event for WrongValue {
 
 fn stage<E: Event>(
     store: &mut EventStore,
-    scope: &Scope,
+    scope: &EventScope,
     options: ListenerOptions,
     listener: Listener<E>,
 ) -> StagedListener {
     store
-        .prepare(scope, None, None, options, &listener)
+        .prepare(0, scope, None, None, options, &listener)
         .unwrap()
 }
 
@@ -42,7 +42,7 @@ fn publish(store: &mut EventStore, entries: Vec<StagedListener>) {
 #[tokio::test]
 async fn staged_listener_is_invisible_and_foreign_scope_is_rejected() {
     let mut store = EventStore::default();
-    let root = store.root_scope();
+    let root = store.root_event_scope();
     let count = Arc::new(AtomicUsize::new(0));
     let staged = stage(
         &mut store,
@@ -60,34 +60,36 @@ async fn staged_listener_is_invisible_and_foreign_scope_is_rejected() {
         }),
     );
     store
-        .dispatch::<Value>(Routing::Global)
+        .dispatch::<Value>(EventRouting::GlobalOnly)
         .unwrap()
-        .emit(2)
+        .notify_serial(2)
         .await
         .unwrap();
     assert_eq!(count.load(Ordering::SeqCst), 0);
 
     publish(&mut store, vec![staged]);
     store
-        .dispatch::<Value>(Routing::Global)
+        .dispatch::<Value>(EventRouting::GlobalOnly)
         .unwrap()
-        .emit(5)
+        .notify_serial(5)
         .await
         .unwrap();
     assert_eq!(count.load(Ordering::SeqCst), 5);
     assert!(matches!(
-        store.dispatch::<Value>(Routing::Scoped(EventStore::default().root_scope())),
-        Err(DispatchError::ForeignScope)
+        store.dispatch::<Value>(EventRouting::TargetAndAncestors(
+            EventStore::default().root_event_scope()
+        )),
+        Err(DispatchError::ForeignRuntime)
     ));
 }
 
 #[tokio::test]
 async fn dispatch_orders_reachable_scopes_and_ignores_other_roles() {
     let mut store = EventStore::default();
-    let root = store.root_scope();
-    let target = store.child_scope(&root).unwrap();
-    let sibling = store.child_scope(&root).unwrap();
-    let descendant = store.child_scope(&target).unwrap();
+    let root = store.root_event_scope();
+    let target = store.new_child_event_scope(&root).unwrap();
+    let sibling = store.new_child_event_scope(&root).unwrap();
+    let descendant = store.new_child_event_scope(&target).unwrap();
     let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
     let mut entries = Vec::new();
     for (scope, options, label) in [
@@ -126,17 +128,17 @@ async fn dispatch_orders_reachable_scopes_and_ignores_other_roles() {
     ));
     publish(&mut store, entries);
     store
-        .dispatch::<Value>(Routing::Scoped(target))
+        .dispatch::<Value>(EventRouting::TargetAndAncestors(target))
         .unwrap()
-        .emit(0)
+        .notify_serial(0)
         .await
         .unwrap();
     assert_eq!(*seen.lock().unwrap(), ["target", "later", "root", "global"]);
     seen.lock().unwrap().clear();
     store
-        .dispatch::<Value>(Routing::Global)
+        .dispatch::<Value>(EventRouting::GlobalOnly)
         .unwrap()
-        .emit(0)
+        .notify_serial(0)
         .await
         .unwrap();
     assert_eq!(*seen.lock().unwrap(), ["global"]);
@@ -145,7 +147,7 @@ async fn dispatch_orders_reachable_scopes_and_ignores_other_roles() {
 #[tokio::test]
 async fn parallel_once_and_withdrawal_share_exact_claim() {
     let mut store = EventStore::default();
-    let scope = store.root_scope();
+    let scope = store.root_event_scope();
     let started = Arc::new(Notify::new());
     let count = Arc::new(AtomicUsize::new(0));
     let entry = stage(
@@ -169,16 +171,16 @@ async fn parallel_once_and_withdrawal_share_exact_claim() {
     );
     let occurrence = entry.occurrence();
     publish(&mut store, vec![entry]);
-    let dispatch = store.dispatch::<Value>(Routing::Global).unwrap();
-    let competing = store.dispatch::<Value>(Routing::Global).unwrap();
-    let stale = store.dispatch::<Value>(Routing::Global).unwrap();
+    let dispatch = store.dispatch::<Value>(EventRouting::GlobalOnly).unwrap();
+    let competing = store.dispatch::<Value>(EventRouting::GlobalOnly).unwrap();
+    let stale = store.dispatch::<Value>(EventRouting::GlobalOnly).unwrap();
     let live = tokio::spawn(dispatch.emit_parallel(1));
     started.notified().await;
     competing.emit_parallel(2).await.unwrap();
     assert_eq!(count.load(Ordering::SeqCst), 1);
     let retired = store.withdraw(&occurrence).unwrap();
     assert!(store.withdraw(&occurrence).is_none());
-    stale.emit(3).await.unwrap();
+    stale.notify_serial(3).await.unwrap();
     retired.drain().await;
     live.await.unwrap().unwrap();
     assert_eq!(count.load(Ordering::SeqCst), 1);
@@ -187,7 +189,7 @@ async fn parallel_once_and_withdrawal_share_exact_claim() {
 #[tokio::test]
 async fn parallel_dispatch_polls_every_callback_and_drains_failures() {
     let mut store = EventStore::default();
-    let scope = store.root_scope();
+    let scope = store.root_event_scope();
     let barrier = Arc::new(Barrier::new(2));
     let mut entries = Vec::new();
     for message in ["first", "second"] {
@@ -209,7 +211,7 @@ async fn parallel_dispatch_polls_every_callback_and_drains_failures() {
     }
     publish(&mut store, entries);
     let result = store
-        .dispatch::<Value>(Routing::Global)
+        .dispatch::<Value>(EventRouting::GlobalOnly)
         .unwrap()
         .emit_parallel(0)
         .await;
@@ -223,7 +225,7 @@ async fn parallel_dispatch_polls_every_callback_and_drains_failures() {
 #[tokio::test]
 async fn query_finds_first_response_and_waterfall_wraps_required_tail() {
     let mut store = EventStore::default();
-    let scope = store.root_scope();
+    let scope = store.root_event_scope();
     let mut entries = vec![
         stage(
             &mut store,
@@ -261,7 +263,7 @@ async fn query_finds_first_response_and_waterfall_wraps_required_tail() {
     publish(&mut store, std::mem::take(&mut entries));
     assert_eq!(
         store
-            .dispatch::<Value>(Routing::Global)
+            .dispatch::<Value>(EventRouting::GlobalOnly)
             .unwrap()
             .query(10)
             .await
@@ -270,7 +272,7 @@ async fn query_finds_first_response_and_waterfall_wraps_required_tail() {
     );
     assert_eq!(
         store
-            .dispatch::<Value>(Routing::Global)
+            .dispatch::<Value>(EventRouting::GlobalOnly)
             .unwrap()
             .waterfall(10, |n| async move { Ok(n * 4) })
             .await
@@ -282,7 +284,7 @@ async fn query_finds_first_response_and_waterfall_wraps_required_tail() {
 #[test]
 fn batch_preflight_rejects_conflicting_name_without_publication() {
     let mut store = EventStore::default();
-    let scope = store.root_scope();
+    let scope = store.root_event_scope();
     let first = stage(
         &mut store,
         &scope,
@@ -301,7 +303,7 @@ fn batch_preflight_rejects_conflicting_name_without_publication() {
     ));
     publish(&mut store, vec![first]);
     assert!(matches!(
-        store.dispatch::<WrongValue>(Routing::Global),
+        store.dispatch::<WrongValue>(EventRouting::GlobalOnly),
         Err(DispatchError::EventTypeConflict("value"))
     ));
 }
@@ -309,7 +311,7 @@ fn batch_preflight_rejects_conflicting_name_without_publication() {
 #[tokio::test]
 async fn withdrawing_a_staged_listener_cannot_remove_a_later_registration() {
     let mut store = EventStore::default();
-    let scope = store.root_scope();
+    let scope = store.root_event_scope();
     let closed = stage(
         &mut store,
         &scope,
@@ -339,9 +341,9 @@ async fn withdrawing_a_staged_listener_cannot_remove_a_later_registration() {
     publish(&mut store, vec![current]);
     assert!(store.withdraw(&previous).is_none());
     store
-        .dispatch::<Value>(Routing::Global)
+        .dispatch::<Value>(EventRouting::GlobalOnly)
         .unwrap()
-        .emit(3)
+        .notify_serial(3)
         .await
         .unwrap();
     assert_eq!(count.load(Ordering::SeqCst), 3);
@@ -350,7 +352,7 @@ async fn withdrawing_a_staged_listener_cannot_remove_a_later_registration() {
 #[tokio::test]
 async fn panicking_observer_releases_claim_and_preserves_notification_order() {
     let mut store = EventStore::default();
-    let scope = store.root_scope();
+    let scope = store.root_event_scope();
     let fault = stage(
         &mut store,
         &scope,
@@ -376,9 +378,9 @@ async fn panicking_observer_releases_claim_and_preserves_notification_order() {
     );
     publish(&mut store, vec![fault, after]);
     let result = store
-        .dispatch::<Value>(Routing::Global)
+        .dispatch::<Value>(EventRouting::GlobalOnly)
         .unwrap()
-        .emit(4)
+        .notify_serial(4)
         .await;
     assert!(matches!(result, Err(DispatchError::Callbacks(failures))
             if failures.len() == 1 && failures[0].error.to_string() == "event callback panicked"));
@@ -389,7 +391,7 @@ async fn panicking_observer_releases_claim_and_preserves_notification_order() {
 #[tokio::test]
 async fn nested_callbacks_identify_the_precise_inflight_registrations() {
     let mut store = EventStore::default();
-    let scope = store.root_scope();
+    let scope = store.root_event_scope();
     let listener = || Listener::<Value>::observer(|_, _| async { Ok(()) });
     let first_entry = stage(&mut store, &scope, ListenerOptions::scoped(), listener());
     let second_entry = stage(&mut store, &scope, ListenerOptions::scoped(), listener());

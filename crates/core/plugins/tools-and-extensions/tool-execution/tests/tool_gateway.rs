@@ -73,7 +73,7 @@ async fn gateway_forwards_bound_approval_and_rejects_new_calls_after_restart() {
     let preparation =
         PreparedPlugin::prepare(ToolGatewayPlugin::new(), ApprovedOnly(calls.clone()));
     let fiber = context.spawn(preparation.unwrap()).await.unwrap();
-    let gateway = context.try_service::<ToolGatewayService>().unwrap();
+    let gateway = context.lookup_service::<ToolGatewayService>().unwrap();
     let bound = gateway.as_ref().clone();
     let call = TextToolCall {
         call_id: "call".into(),
@@ -122,7 +122,7 @@ async fn gateway_forwards_bound_approval_and_rejects_new_calls_after_restart() {
         Err(ErrorCategory::Unavailable),
     ));
     assert_eq!(calls.load(Ordering::Relaxed), 2);
-    let current = context.try_service::<ToolGatewayService>().unwrap();
+    let current = context.lookup_service::<ToolGatewayService>().unwrap();
     assert!(matches!(
         current
             .invoke_for_turn(&call, Some(&approved), invocation, 7, budget)

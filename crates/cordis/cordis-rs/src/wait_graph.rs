@@ -1,8 +1,6 @@
 //! 跟踪框架可观察的 Fiber、资源清理与事件回调等待。
 
-use crate::effect::invoking_cleanup;
-use crate::event::invoking_callback;
-use crate::lifecycle::{FiberId, invoking_fiber};
+use crate::lifecycle::FiberId;
 use std::{
     collections::{BTreeMap, BTreeSet},
     future::Future,
@@ -14,14 +12,27 @@ use tokio::sync::oneshot;
 pub(crate) enum WaitNode {
     Fiber(FiberId),
     Effect(usize),
-    Callback(usize),
+    Generation(usize),
+    Callback(u64),
+    Dispatch(u64),
+    Lease(usize),
+    Task(usize),
 }
 
 impl WaitNode {
+    pub(crate) fn dispatch() -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        Self::Dispatch(
+            NEXT.try_update(
+                std::sync::atomic::Ordering::Relaxed,
+                std::sync::atomic::Ordering::Relaxed,
+                |id| id.checked_add(1),
+            )
+            .expect("dispatch wait identity exhausted"),
+        )
+    }
     pub(crate) fn current() -> Option<Self> {
-        invoking_callback()
-            .or_else(invoking_cleanup)
-            .or_else(|| invoking_fiber().map(Self::Fiber))
+        crate::execution::current_node()
     }
 }
 
@@ -31,11 +42,14 @@ pub(crate) struct RecursiveWait;
 static WAITS: Mutex<Graph> = Mutex::new(Graph {
     next_id: 0,
     links: BTreeMap::new(),
+    outgoing: BTreeMap::new(),
 });
 
+#[derive(Default)]
 struct Graph {
     next_id: u64,
     links: BTreeMap<u64, Link>,
+    outgoing: BTreeMap<WaitNode, BTreeSet<u64>>,
 }
 
 struct Link {
@@ -50,14 +64,27 @@ struct Cycle {
 
 impl Graph {
     fn cycle(&self, from: WaitNode, to: WaitNode) -> Option<Cycle> {
+        if from == to {
+            return Some(Cycle {
+                interruptible_link: None,
+            });
+        }
+        // A newly entered callback normally has no outgoing waits. Avoid a
+        // graph traversal and allocation for this common, provably acyclic case.
+        if !self.outgoing.contains_key(&to) {
+            return None;
+        }
         let mut visited = BTreeSet::new();
         let mut frontier = vec![(to, None)];
         while let Some((node, interruptible_link)) = frontier.pop() {
             if node == from {
                 return Some(Cycle { interruptible_link });
             }
-            if visited.insert(node) {
-                for (&id, link) in self.links.iter().filter(|(_, link)| link.from == node) {
+            if visited.insert(node)
+                && let Some(edges) = self.outgoing.get(&node)
+            {
+                for &id in edges {
+                    let link = self.links.get(&id).expect("indexed wait exists");
                     let candidate = link.interrupt.is_some().then_some(id);
                     frontier.push((link.to, candidate.or(interruptible_link)));
                 }
@@ -69,8 +96,22 @@ impl Graph {
     fn insert(&mut self, link: Link) -> u64 {
         let id = self.next_id;
         self.next_id = id.checked_add(1).expect("运行时等待编号已耗尽");
+        self.outgoing.entry(link.from).or_default().insert(id);
         self.links.insert(id, link);
         id
+    }
+
+    fn remove(&mut self, id: u64) -> Option<Link> {
+        let link = self.links.remove(&id)?;
+        let outgoing = self
+            .outgoing
+            .get_mut(&link.from)
+            .expect("wait source is indexed");
+        outgoing.remove(&id);
+        if outgoing.is_empty() {
+            self.outgoing.remove(&link.from);
+        }
+        Some(link)
     }
 }
 
@@ -103,10 +144,6 @@ impl WaitEdge {
         })
     }
 
-    pub(crate) fn closing(owner: FiberId, effect: usize) -> Self {
-        Self::mandatory(Some(WaitNode::Fiber(owner)), WaitNode::Effect(effect))
-    }
-
     pub(crate) fn mandatory(from: Option<WaitNode>, to: WaitNode) -> Self {
         let Some(from) = from else {
             return Self {
@@ -122,7 +159,7 @@ impl WaitEdge {
                 let id = cycle
                     .interruptible_link
                     .expect("框架等待环至少包含一个可解除的调用方等待");
-                interrupted.push(graph.links.remove(&id).unwrap().interrupt.unwrap());
+                interrupted.push(graph.remove(id).unwrap().interrupt.unwrap());
             }
             let id = graph.insert(Link {
                 from,
@@ -158,8 +195,12 @@ impl WaitEdge {
 impl Drop for WaitEdge {
     fn drop(&mut self) {
         if let Some(id) = self.id {
-            let removed = WAITS.lock().unwrap().links.remove(&id);
+            let removed = WAITS.lock().unwrap().remove(id);
             drop(removed);
         }
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/wait_graph.rs"]
+mod tests;

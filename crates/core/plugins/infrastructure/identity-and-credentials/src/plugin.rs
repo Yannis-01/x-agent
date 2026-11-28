@@ -2,7 +2,7 @@ use core_contracts::identity::{CredentialStoreError, NewDeviceToken, StoredDevic
 // 可信设备身份及浏览器引导以同一个 Cordis 代次发布。
 
 use super::{CredentialManager, DeviceCredentials};
-use cordis_plugin_sdk::{ApplyContext, InjectSpec, Plugin, Service};
+use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, Service};
 use core_services::base::DeviceCredentialStoreService;
 use std::{convert::Infallible, fs::File, io, sync::Arc};
 
@@ -26,16 +26,20 @@ impl Plugin for DeviceCredentialsPlugin {
         InjectSpec::none().require::<DeviceCredentialStoreService>()
     }
 
-    async fn apply(&self, ctx: ApplyContext, lock: &Self::Input) -> Result<(), Self::ApplyError> {
+    async fn apply(
+        &self,
+        ctx: PluginRunContext,
+        lock: &Self::Input,
+    ) -> Result<(), Self::ApplyError> {
         let storage = ctx
-            .try_service::<DeviceCredentialStoreService>()
+            .service::<DeviceCredentialStoreService>()
             .map_err(io::Error::other)?;
         let mut credentials =
             CredentialManager::new(ArcStore(storage.clone())).map_err(io::Error::other)?;
         credentials.generation = Some(ctx.cancellation());
         credentials._instance_lock = Some(lock.clone());
         let notices = credentials.revocations.clone();
-        ctx.effect(move || async move {
+        ctx.defer("effect", move || async move {
             // 已连接的客户端立即复验授权，退出旧代次时不等待定期检查。
             notices.send_replace(());
             Ok::<(), Infallible>(())

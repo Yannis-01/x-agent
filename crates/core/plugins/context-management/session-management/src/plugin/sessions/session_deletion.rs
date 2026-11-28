@@ -6,7 +6,7 @@ use core_contracts::{
 use core_services::base::SessionDeletionService;
 
 use cordis_plugin_sdk::{
-    ApplyContext, GenerationCancellation, InjectSpec, Plugin, ResourceError, Service,
+    GenerationCancellation, InjectSpec, Plugin, PluginRunContext, ResourceError, Service,
 };
 
 use std::{convert::Infallible, sync::Arc};
@@ -73,7 +73,11 @@ impl Plugin for SessionDeletionPlugin {
         InjectSpec::none()
     }
 
-    async fn apply(&self, ctx: ApplyContext, store: &Self::Input) -> Result<(), Self::ApplyError> {
+    async fn apply(
+        &self,
+        ctx: PluginRunContext,
+        store: &Self::Input,
+    ) -> Result<(), Self::ApplyError> {
         ctx.provide(Arc::new(SessionDeletionService::new(Arc::new(
             ManagedSessionDeletion {
                 store: store.clone(),

@@ -10,8 +10,8 @@
 
 ```rust
 use cordis_rs::{
-    ApplyContext, Context, DispatchError, Event, InjectSpec, Listener, ListenerOptions, Plugin,
-    ResourceError, Routing, Service,
+    Context, DispatchError, Event, EventRouting, InjectSpec, Listener, ListenerOptions, Plugin,
+    PluginRunContext, ResourceError, Service,
 };
 use std::{
     convert::Infallible,
@@ -36,13 +36,13 @@ impl Service for TickSource {
 
 impl TickSource {
     pub async fn emit(&self, context: &Context, value: usize) -> Result<(), DispatchError> {
-        context.emit::<Tick>(Routing::Global, value).await?;
+        context.emit::<Tick>(EventRouting::Broadcast, value)?;
         Ok(())
     }
 
     pub fn listen(
         &self,
-        context: &ApplyContext,
+        context: &PluginRunContext,
         listener: Listener<Tick>,
     ) -> Result<(), ResourceError> {
         context.listen(ListenerOptions::global(), listener)?;
@@ -67,7 +67,11 @@ impl Plugin for EventsPlugin {
         InjectSpec::none()
     }
 
-    async fn apply(&self, ctx: ApplyContext, counter: &Self::Input) -> Result<(), ResourceError> {
+    async fn apply(
+        &self,
+        ctx: PluginRunContext,
+        counter: &Self::Input,
+    ) -> Result<(), ResourceError> {
         let counter = counter.clone();
         let source = Arc::new(TickSource);
         source.listen(
@@ -91,7 +95,7 @@ impl Plugin for EventsPlugin {
 ```rust
 mod plugin;
 
-use cordis_rs::{PreparedPlugin, Routing, Runtime};
+use cordis_rs::{EventRouting, PreparedPlugin, Runtime};
 use plugin::{EventsPlugin, Tick, TickSource};
 use std::sync::{
     Arc,
@@ -105,7 +109,7 @@ async fn main() {
     let counter = Arc::new(AtomicUsize::new(0));
     let plugin = PreparedPlugin::prepare(EventsPlugin, counter.clone()).unwrap();
     let fiber = ctx.spawn(plugin).await.unwrap();
-    ctx.try_service::<TickSource>()
+    ctx.lookup_service::<TickSource>()
         .unwrap()
         .emit(&ctx, 2)
         .await
@@ -114,8 +118,8 @@ async fn main() {
     println!("active: 2");
 
     fiber.dispose().await.unwrap();
-    assert!(ctx.try_service::<TickSource>().is_err());
-    ctx.emit::<Tick>(Routing::Global, 3).await.unwrap();
+    assert!(ctx.lookup_service::<TickSource>().is_err());
+    ctx.emit::<Tick>(EventRouting::Broadcast, 3).unwrap();
     assert_eq!(counter.load(Ordering::SeqCst), 2);
     println!("disposed: 2");
 }

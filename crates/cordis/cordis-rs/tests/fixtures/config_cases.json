@@ -1,0 +1,12 @@
+[
+  {"name":"config_without_schema", "kind":"identity", "input":{"enabled":true,"nested":[1,null,"x"]}},
+  {"name":"config_transformed_port", "kind":"port", "input":"4100"},
+  {"name":"config_trimmed_port", "kind":"port", "input":" 00042 "},
+  {"name":"config_largest_port", "kind":"port", "input":"65535"},
+  {"name":"config_zero_rejected", "kind":"port", "input":"0"},
+  {"name":"config_large_port_rejected", "kind":"port", "input":"65536"},
+  {"name":"config_text_port_rejected", "kind":"port", "input":"abc"},
+  {"name":"config_multiple_field_errors", "kind":"reject", "input":{}, "issues":[{"message":"root error"},{"message":"too high","path":["models",0,"温度"]},{"message":"missing","path":["a.b"]}]},
+  {"name":"config_empty_issue_list", "kind":"reject", "input":null, "issues":[]},
+  {"name":"config_duplicate_and_multiline_issues", "kind":"reject", "input":null, "issues":[{"message":"first\nsecond","path":["value"]},{"message":"first\nsecond","path":["value"]}]}
+]

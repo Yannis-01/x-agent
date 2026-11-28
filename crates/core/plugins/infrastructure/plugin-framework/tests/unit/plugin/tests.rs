@@ -1,7 +1,7 @@
 use super::{BuiltinRuntime, BuiltinRuntimeHealth};
 use cordis_plugin_sdk::{
-    ApplyContext, Event, FiberState, InjectSpec, Listener, ListenerOptions, Plugin, Routing,
-    Service,
+    Event, EventRouting, FiberState, InjectSpec, Listener, ListenerOptions, Plugin,
+    PluginRunContext, Service,
 };
 use core_contracts::PluginId;
 use std::{
@@ -56,7 +56,11 @@ impl Plugin for PublishCounter {
         InjectSpec::none()
     }
 
-    async fn apply(&self, ctx: ApplyContext, input: &Self::Input) -> Result<(), Self::ApplyError> {
+    async fn apply(
+        &self,
+        ctx: PluginRunContext,
+        input: &Self::Input,
+    ) -> Result<(), Self::ApplyError> {
         ctx.provide(input.0.clone()).map_err(io::Error::other)?;
         if input.1 {
             return Err(io::Error::other("测试发布后 apply 失败"));
@@ -85,8 +89,8 @@ impl Plugin for RequireCounter {
         InjectSpec::none().require::<Counter>()
     }
 
-    async fn apply(&self, ctx: ApplyContext, _: &()) -> Result<(), Self::ApplyError> {
-        let counter = ctx.try_service::<Counter>().map_err(io::Error::other)?;
+    async fn apply(&self, ctx: PluginRunContext, _: &()) -> Result<(), Self::ApplyError> {
+        let counter = ctx.service::<Counter>().map_err(io::Error::other)?;
         ctx.listen(
             ListenerOptions::global(),
             Listener::<Increment>::observer(move |_, step| {
@@ -122,9 +126,13 @@ impl Plugin for CleanupProbe {
         InjectSpec::none()
     }
 
-    async fn apply(&self, ctx: ApplyContext, input: &Self::Input) -> Result<(), Self::ApplyError> {
+    async fn apply(
+        &self,
+        ctx: PluginRunContext,
+        input: &Self::Input,
+    ) -> Result<(), Self::ApplyError> {
         let (log, name) = input.clone();
-        ctx.effect(move || async move {
+        ctx.defer("effect", move || async move {
             log.lock().unwrap().push(name);
             Ok::<(), Infallible>(())
         })
@@ -170,7 +178,10 @@ async fn health_observer_tracks_pending_active_and_retired_fibers_by_mount() {
     );
     let counter = runtime.service::<Counter>().unwrap();
     let context = runtime.runtime.context();
-    context.emit::<Increment>(Routing::Global, 3).await.unwrap();
+    context
+        .notify_serial::<Increment>(EventRouting::GlobalOnly, 3)
+        .await
+        .unwrap();
     assert_eq!(counter.value(), 3);
 
     assert!(runtime.unmount(&provider).await.unwrap());
@@ -188,7 +199,10 @@ async fn health_observer_tracks_pending_active_and_retired_fibers_by_mount() {
         }
     );
     assert!(runtime.service::<Counter>().is_err());
-    context.emit::<Increment>(Routing::Global, 5).await.unwrap();
+    context
+        .notify_serial::<Increment>(EventRouting::GlobalOnly, 5)
+        .await
+        .unwrap();
     assert_eq!(counter.value(), 3);
     runtime.shutdown().await.unwrap();
 }

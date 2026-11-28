@@ -1,7 +1,7 @@
 //! 人工维护控制器随原生代次发布和退役。
 
 use crate::coordinator::ManagedControl;
-use cordis_plugin_sdk::{ApplyContext, InjectSpec, Plugin, Service};
+use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, Service};
 use core_contracts::maintenance::{
     OperatorMaintenanceAction as Action, OperatorMaintenanceState as State,
 };
@@ -36,10 +36,10 @@ impl Plugin for ControlPlugin {
             .require::<SnapshotCaptureService>()
     }
 
-    async fn apply(&self, ctx: ApplyContext, config: &Self::Input) -> Result<(), io::Error> {
-        let store = ctx.try_service::<SqliteStore>().map_err(io::Error::other)?;
+    async fn apply(&self, ctx: PluginRunContext, config: &Self::Input) -> Result<(), io::Error> {
+        let store = ctx.service::<SqliteStore>().map_err(io::Error::other)?;
         let snapshots = ctx
-            .try_service::<SnapshotCaptureService>()
+            .service::<SnapshotCaptureService>()
             .map_err(io::Error::other)?;
         let control = Arc::new(ManagedControl {
             store: store.clone(),
@@ -52,7 +52,7 @@ impl Plugin for ControlPlugin {
         });
         let activity = control.activity.clone();
         let confirmations = control.confirmations.clone();
-        ctx.effect(move || async move {
+        ctx.defer("effect", move || async move {
             // 不撤销已接纳的事务或特权写。停写与持久阶段仍由原命令决定。
             confirmations.retire(&activity).await;
             Ok::<(), Infallible>(())

@@ -5,7 +5,9 @@ use codeagent_plugin_memory_management::{
     SqliteMemory, SqliteMemoryPlugin,
 };
 use codeagent_plugin_session_management::storage::{SqliteStoragePlugin, SqliteStore};
-use cordis_plugin_sdk::{ApplyContext, InjectSpec, Plugin, PreparedPlugin, ResourceError, Runtime};
+use cordis_plugin_sdk::{
+    InjectSpec, Plugin, PluginRunContext, PreparedPlugin, ResourceError, Runtime,
+};
 use core_contracts::CallContext;
 use std::{
     convert::Infallible,
@@ -67,7 +69,7 @@ impl Plugin for TestMemoryPlugin {
 
     async fn apply(
         &self,
-        context: ApplyContext,
+        context: PluginRunContext,
         input: &Self::Input,
     ) -> Result<(), Self::ApplyError> {
         codeagent_plugin_memory_management::publish_memory(
@@ -102,7 +104,7 @@ async fn retrieval_slot_accepts_replacement_and_withdrawal_rejects_old_calls() {
         .spawn(PreparedPlugin::prepare(TestMemoryPlugin, ("first", calls.clone())).unwrap())
         .await
         .unwrap();
-    let retired = context.try_service::<MemoryService>().unwrap();
+    let retired = context.lookup_service::<MemoryService>().unwrap();
     let mut no_workspace = call.clone();
     no_workspace.workspace_id = None;
     assert!(matches!(
@@ -114,7 +116,7 @@ async fn retrieval_slot_accepts_replacement_and_withdrawal_rejects_old_calls() {
         "first"
     );
     first.dispose().await.unwrap();
-    assert!(context.try_service::<MemoryService>().is_err());
+    assert!(context.lookup_service::<MemoryService>().is_err());
     assert!(matches!(
         retired.search(&call, "match", limits),
         Err(MemoryError::Unavailable)
@@ -147,7 +149,7 @@ async fn retrieval_slot_accepts_replacement_and_withdrawal_rejects_old_calls() {
         .spawn(PreparedPlugin::prepare(SqliteMemoryPlugin, ()).unwrap())
         .await
         .unwrap();
-    let replacement = context.try_service::<MemoryService>().unwrap();
+    let replacement = context.lookup_service::<MemoryService>().unwrap();
     assert_eq!(
         replacement.search(&call, "match", limits).unwrap()[0].reference_id,
         "replacement"

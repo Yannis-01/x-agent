@@ -103,11 +103,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .spawn(PreparedPlugin::prepare(InteractionPlugin, ())?)
             .await?;
         assert_eq!(plugin.ready().await?.state, FiberState::Active);
-        let mut session = ctx.try_service::<Interaction>()?.session();
+        let mut session = ctx.lookup_service::<Interaction>()?.session();
         (chat(&mut session, prompt.as_deref()).await, Some(plugin))
     } else {
         (
-            ctx.try_service::<Agent>()?
+            ctx.lookup_service::<Agent>()?
                 .run(task, 8)
                 .await
                 .map(print_turn),

@@ -7,7 +7,7 @@ use tokio::runtime::Handle;
 async fn greet_plugin_publishes_configured_tool_and_withdraws_it_on_dispose() {
     let runtime = Runtime::new(Handle::current());
     let context = runtime.context();
-    assert!(context.try_service::<ToolCatalog>().is_err());
+    assert!(context.lookup_service::<ToolCatalog>().is_err());
 
     let config = GreetToolConfig {
         greeting: "Welcome".into(),
@@ -17,7 +17,7 @@ async fn greet_plugin_publishes_configured_tool_and_withdraws_it_on_dispose() {
         .spawn(PreparedPlugin::prepare(GreetToolPlugin, config).unwrap())
         .await
         .unwrap();
-    let catalog = context.try_service::<ToolCatalog>().unwrap();
+    let catalog = context.lookup_service::<ToolCatalog>().unwrap();
     assert_eq!(catalog.descriptors()[0].name, "greet");
     assert_eq!(
         catalog
@@ -40,5 +40,5 @@ async fn greet_plugin_publishes_configured_tool_and_withdraws_it_on_dispose() {
         ));
     }
     fiber.dispose().await.unwrap();
-    assert!(context.try_service::<ToolCatalog>().is_err());
+    assert!(context.lookup_service::<ToolCatalog>().is_err());
 }

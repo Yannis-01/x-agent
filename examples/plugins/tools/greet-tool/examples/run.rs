@@ -21,7 +21,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let fiber = context
         .spawn(PreparedPlugin::prepare(GreetToolPlugin, config)?)
         .await?;
-    let catalog = context.try_service::<ToolCatalog>()?;
+    let catalog = context.lookup_service::<ToolCatalog>()?;
     let input = serde_json::json!({"name": name}).to_string();
     let result = catalog.invoke("greet", input);
     fiber.dispose().await?;

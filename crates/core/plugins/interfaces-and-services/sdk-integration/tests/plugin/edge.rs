@@ -32,7 +32,7 @@ async fn retirement_closes_sse_and_upgraded_websocket_before_drain_finishes() {
             .spawn(PreparedPlugin::prepare(EdgePlugin, ()).unwrap())
             .await
             .unwrap();
-        let service = ctx.try_service::<EdgeService>().unwrap();
+        let service = ctx.lookup_service::<EdgeService>().unwrap();
         let router = Router::new()
             .route(
                 "/sse",
@@ -130,7 +130,7 @@ async fn retirement_closes_the_socket_but_drains_an_already_admitted_operation()
         .spawn(PreparedPlugin::prepare(EdgePlugin, ()).unwrap())
         .await
         .unwrap();
-    let service = ctx.try_service::<EdgeService>().unwrap();
+    let service = ctx.lookup_service::<EdgeService>().unwrap();
     let entered = Arc::new(Notify::new());
     let release = Arc::new(Notify::new());
     let started = entered.clone();

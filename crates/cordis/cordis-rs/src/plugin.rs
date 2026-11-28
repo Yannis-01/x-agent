@@ -1,23 +1,61 @@
-use crate::{ApplyContext, InjectSpec, lifecycle::FiberId, panic_boundary};
+use crate::{InjectSpec, PluginRunContext, lifecycle::FiberId, panic_boundary};
 use futures_util::future::BoxFuture;
-use std::{any::Any, error::Error, future::Future, marker::PhantomData, sync::Arc};
+use std::{
+    any::{Any, TypeId},
+    error::Error,
+    future::Future,
+    marker::PhantomData,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+};
+
+static NEXT_PLUGIN_IDENTITY: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct PluginIdentity {
+    family: TypeId,
+    instance: u64,
+}
+
+impl PluginIdentity {
+    pub fn of<P: ?Sized + 'static>() -> Self {
+        Self {
+            family: TypeId::of::<P>(),
+            instance: 0,
+        }
+    }
+
+    pub fn unique<P: ?Sized + 'static>() -> Self {
+        Self {
+            family: TypeId::of::<P>(),
+            instance: NEXT_PLUGIN_IDENTITY
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+                .expect("plugin identity exhausted"),
+        }
+    }
+}
 
 pub(crate) type BoxError = Box<dyn Error + Send + Sync + 'static>;
 type ErasedInput = Arc<dyn Any + Send + Sync>;
 
-/// 插件准备过程在同步环境执行，运行代次的资源由 ApplyContext 管理。
+/// 插件准备过程在同步环境执行，运行代次的资源由 PluginRunContext 管理。
 pub trait Plugin: Send + Sync + 'static {
-    type Config: Send + Sync + 'static;
+    type Config;
     type Input: Send + Sync + 'static;
     type PrepareError: Error + Send + Sync + 'static;
     type ApplyError: Error + Send + Sync + 'static;
 
     fn name(&self) -> &str;
+    fn identity(&self) -> PluginIdentity {
+        PluginIdentity::of::<Self>()
+    }
     fn prepare(&self, config: Self::Config) -> Result<Self::Input, Self::PrepareError>;
     fn inject(&self, input: &Self::Input) -> InjectSpec;
     fn apply(
         &self,
-        ctx: ApplyContext,
+        ctx: PluginRunContext,
         input: &Self::Input,
     ) -> impl Future<Output = Result<(), Self::ApplyError>> + Send;
 }
@@ -50,21 +88,29 @@ pub type PrepareUpdateError<P> = UpdatePreparationError<<P as Plugin>::PrepareEr
 
 trait ErasedPlugin: Send + Sync {
     fn as_any(&self) -> &dyn Any;
+    fn dependencies(&self, input: &(dyn Any + Send + Sync)) -> InjectSpec;
     fn apply<'a>(
         &'a self,
-        ctx: ApplyContext,
+        ctx: PluginRunContext,
         input: &'a (dyn Any + Send + Sync),
     ) -> BoxFuture<'a, Result<(), BoxError>>;
 }
 
 impl<P: Plugin> ErasedPlugin for P {
+    fn dependencies(&self, input: &(dyn Any + Send + Sync)) -> InjectSpec {
+        self.inject(
+            input
+                .downcast_ref::<P::Input>()
+                .expect("checked configuration input"),
+        )
+    }
     fn as_any(&self) -> &dyn Any {
         self
     }
 
     fn apply<'a>(
         &'a self,
-        ctx: ApplyContext,
+        ctx: PluginRunContext,
         input: &'a (dyn Any + Send + Sync),
     ) -> BoxFuture<'a, Result<(), BoxError>> {
         let input = input
@@ -82,11 +128,101 @@ impl<P: Plugin> ErasedPlugin for P {
 pub(crate) struct PluginPayload {
     plugin: Arc<dyn ErasedPlugin>,
     input: ErasedInput,
+    base_input: ErasedInput,
+    input_name: &'static str,
+    codec: Option<Arc<ConfigCodec>>,
+    pub(crate) config_metadata: Option<crate::ConfigValue>,
     dependencies: InjectSpec,
     name: Arc<str>,
+    identity: PluginIdentity,
+}
+
+type ResolveConfig =
+    dyn Fn(&dyn Any, crate::ConfigValue) -> Result<ErasedInput, crate::ConfigError> + Send + Sync;
+type InspectConfig =
+    dyn Fn(ErasedInput) -> Result<crate::ConfigValue, crate::ConfigError> + Send + Sync;
+struct ConfigCodec {
+    resolve: Box<ResolveConfig>,
+    inspect: Box<InspectConfig>,
 }
 
 impl PluginPayload {
+    pub(crate) fn inspect_value(
+        &self,
+        input: ErasedInput,
+    ) -> Result<crate::ConfigValue, crate::ConfigError> {
+        if input.as_ref().type_id() != self.base_input.as_ref().type_id() {
+            return Err(crate::ConfigError::WrongInput {
+                expected: self.input_name,
+                actual: "different erased input",
+            });
+        }
+        let expected = input.clone();
+        let value = match &self.codec {
+            Some(codec) => panic_boundary::run(|| (codec.inspect)(input))
+                .map_err(|_| crate::ConfigError::Panicked)??,
+            None => crate::ConfigValue::erased(input, self.input_name),
+        };
+        if !Arc::ptr_eq(&value.value, &expected) {
+            return Err(crate::ConfigError::InvalidProjection);
+        }
+        Ok(value)
+    }
+    pub(crate) fn current_value(&self) -> Result<crate::ConfigValue, crate::ConfigError> {
+        self.inspect_value(self.input.clone())
+    }
+    pub(crate) fn base_value(&self) -> Result<crate::ConfigValue, crate::ConfigError> {
+        self.inspect_value(self.base_input.clone())
+    }
+    pub(crate) fn resolve_raw(
+        &self,
+        raw: crate::ConfigValue,
+    ) -> Result<crate::ConfigValue, crate::ConfigError> {
+        let codec = self.codec.as_ref().ok_or(crate::ConfigError::Unsupported)?;
+        let input = panic_boundary::run(|| (codec.resolve)(self.plugin.as_any(), raw))
+            .map_err(|_| crate::ConfigError::Panicked)??;
+        self.inspect_value(input)
+    }
+    pub(crate) fn with_value(
+        &self,
+        value: &crate::ConfigValue,
+    ) -> Result<Self, crate::ConfigError> {
+        if Arc::ptr_eq(&self.input, &value.value) {
+            return Ok(self.clone());
+        }
+        if value.value.as_ref().type_id() != self.base_input.as_ref().type_id() {
+            return Err(crate::ConfigError::WrongInput {
+                expected: self.input_name,
+                actual: value.rust_type(),
+            });
+        }
+        let dependencies = panic_boundary::run(|| self.plugin.dependencies(value.value.as_ref()))
+            .map_err(|_| crate::ConfigError::Panicked)?;
+        if !dependencies.valid() {
+            return Err(crate::ConfigError::Message(
+                "invalid dependencies after configuration resolution".into(),
+            ));
+        }
+        let mut payload = self.clone();
+        payload.input = value.value.clone();
+        payload.dependencies = dependencies;
+        Ok(payload)
+    }
+    pub(crate) fn input<T: Any + Send + Sync>(&self) -> Option<Arc<T>> {
+        self.input.clone().downcast().ok()
+    }
+    pub(crate) fn erased_input(&self) -> ErasedInput {
+        self.input.clone()
+    }
+    pub(crate) fn plugin_type(&self) -> TypeId {
+        self.plugin.as_any().type_id()
+    }
+    pub(crate) fn identity(&self) -> PluginIdentity {
+        self.identity
+    }
+    pub(crate) fn is<P: Plugin>(&self) -> bool {
+        self.plugin.as_any().is::<P>()
+    }
     pub(crate) fn name(&self) -> &Arc<str> {
         &self.name
     }
@@ -95,7 +231,7 @@ impl PluginPayload {
         &self.dependencies
     }
 
-    pub(crate) fn apply(&self, ctx: ApplyContext) -> BoxFuture<'_, Result<(), BoxError>> {
+    pub(crate) fn apply(&self, ctx: PluginRunContext) -> BoxFuture<'_, Result<(), BoxError>> {
         self.plugin.apply(ctx, self.input.as_ref())
     }
 
@@ -105,6 +241,18 @@ impl PluginPayload {
         config_revision: u64,
         config: P::Config,
     ) -> Result<PreparedChange<P>, PrepareUpdateError<P>> {
+        Ok(PreparedChange {
+            fiber_id,
+            config_revision,
+            payload: self.prepare_config::<P>(config)?,
+            marker: PhantomData,
+        })
+    }
+
+    pub(crate) fn prepare_config<P: Plugin>(
+        &self,
+        config: P::Config,
+    ) -> Result<Self, PrepareUpdateError<P>> {
         let plugin = self
             .plugin
             .as_any()
@@ -112,16 +260,17 @@ impl PluginPayload {
             .ok_or(UpdatePreparationError::WrongPluginType)?;
         let (input, dependencies) =
             prepare_input(plugin, config).map_err(UpdatePreparationError::Preparation)?;
-        Ok(PreparedChange {
-            fiber_id,
-            config_revision,
-            payload: Self {
-                plugin: self.plugin.clone(),
-                input: Arc::new(input),
-                dependencies,
-                name: self.name.clone(),
-            },
-            marker: PhantomData,
+        let input: ErasedInput = Arc::new(input);
+        Ok(Self {
+            plugin: self.plugin.clone(),
+            input: input.clone(),
+            base_input: input,
+            input_name: self.input_name,
+            codec: self.codec.clone(),
+            config_metadata: self.config_metadata.clone(),
+            dependencies,
+            name: self.name.clone(),
+            identity: self.identity,
         })
     }
 }
@@ -150,19 +299,39 @@ pub struct PreparedPlugin<P: Plugin> {
 }
 
 impl<P: Plugin> PreparedPlugin<P> {
+    #[cfg(feature = "loader")]
+    pub(crate) fn from_payload(payload: PluginPayload) -> Self {
+        assert!(
+            payload.is::<P>(),
+            "prepared payload retains its plugin type"
+        );
+        Self {
+            payload,
+            marker: PhantomData,
+        }
+    }
+
     pub fn prepare(plugin: P, config: P::Config) -> Result<Self, PrepareError<P>> {
+        let identity =
+            panic_boundary::run(|| plugin.identity()).map_err(|_| PreparationError::Panicked)?;
         let name: Arc<str> = panic_boundary::run(|| Arc::from(plugin.name()))
             .map_err(|_| PreparationError::Panicked)?;
         if name.trim().is_empty() {
             return Err(PreparationError::InvalidName);
         }
         let (input, dependencies) = prepare_input(&plugin, config)?;
+        let input: ErasedInput = Arc::new(input);
         Ok(Self {
             payload: PluginPayload {
                 plugin: Arc::new(plugin),
-                input: Arc::new(input),
+                input: input.clone(),
+                base_input: input,
+                input_name: std::any::type_name::<P::Input>(),
+                codec: None,
+                config_metadata: None,
                 dependencies,
                 name,
+                identity,
             },
             marker: PhantomData,
         })
@@ -172,8 +341,52 @@ impl<P: Plugin> PreparedPlugin<P> {
         &self.payload.name
     }
 
+    /// Attach an author-supplied schema/definition without Rust type reflection.
+    pub fn with_config_metadata(mut self, metadata: crate::ConfigValue) -> Self {
+        self.payload.config_metadata = Some(metadata);
+        self
+    }
+    /// Opt into erased raw resolution and a public projection without requiring
+    /// Config: Clone/Send or Input: Serialize on ordinary Plugin implementations.
+    /// The inspector must wrap the supplied Arc, preserving its identity.
+    pub fn with_config_protocol<R, I>(mut self, resolve: R, inspect: I) -> Self
+    where
+        R: Fn(&P, crate::ConfigValue) -> Result<P::Input, crate::ConfigError>
+            + Send
+            + Sync
+            + 'static,
+        I: Fn(Arc<P::Input>) -> Result<crate::ConfigValue, crate::ConfigError>
+            + Send
+            + Sync
+            + 'static,
+    {
+        self.payload.codec = Some(Arc::new(ConfigCodec {
+            resolve: Box::new(move |plugin, raw| {
+                resolve(
+                    plugin
+                        .downcast_ref::<P>()
+                        .expect("configuration protocol plugin"),
+                    raw,
+                )
+                .map(|input| Arc::new(input) as ErasedInput)
+            }),
+            inspect: Box::new(move |input| {
+                inspect(
+                    input
+                        .downcast::<P::Input>()
+                        .expect("configuration protocol input"),
+                )
+            }),
+        }));
+        self
+    }
+
     pub fn dependencies(&self) -> &InjectSpec {
         self.payload.dependencies()
+    }
+
+    pub fn identity(&self) -> PluginIdentity {
+        self.payload.identity
     }
 }
 

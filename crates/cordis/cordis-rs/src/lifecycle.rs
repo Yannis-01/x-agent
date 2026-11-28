@@ -2,7 +2,11 @@
 
 mod controls;
 mod driver;
+mod effects;
 mod handle;
+#[cfg(feature = "loader")]
+pub(crate) use handle::AdmissionCallback;
+pub(crate) use handle::wait_for_fiber;
 
 use crate::{Context, effect::Generation, plugin::PluginPayload};
 use std::{
@@ -15,9 +19,63 @@ use std::{
 };
 use tokio::sync::{mpsc, oneshot, watch};
 
-pub use controls::UpdatePreview;
+pub use controls::{ConfigReadError, ConfigRef, ConfigSnapshot, UpdateDecision, UpdatePreview};
 pub(crate) use controls::{UpdateControl, UpdateControls};
+pub use effects::FiberEffectScope;
 pub use handle::FiberHandle;
+
+#[derive(Clone, Debug)]
+pub struct UpdateVeto {
+    snapshot: Box<FiberSnapshot>,
+    reason: Arc<dyn Error + Send + Sync>,
+}
+impl UpdateVeto {
+    pub fn snapshot(&self) -> &FiberSnapshot {
+        &self.snapshot
+    }
+    pub fn reason(&self) -> &(dyn Error + Send + Sync) {
+        self.reason.as_ref()
+    }
+}
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub enum UpdateOutcome {
+    Committed(FiberSnapshot),
+    Vetoed(UpdateVeto),
+}
+impl UpdateOutcome {
+    pub fn snapshot(&self) -> &FiberSnapshot {
+        match self {
+            Self::Committed(snapshot) => snapshot,
+            Self::Vetoed(veto) => &veto.snapshot,
+        }
+    }
+    pub fn into_committed(self) -> Result<FiberSnapshot, UpdateVeto> {
+        match self {
+            Self::Committed(snapshot) => Ok(snapshot),
+            Self::Vetoed(veto) => Err(veto),
+        }
+    }
+}
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum UpdateError {
+    #[error("update did not commit: {0}")]
+    NotCommitted(#[source] LifecycleError),
+    #[error("configuration revision {revision} committed, but activation did not settle: {cause}")]
+    AfterCommit {
+        revision: u64,
+        #[source]
+        cause: LifecycleError,
+    },
+    #[error("update completion was not observed: {0}")]
+    OutcomeUnknown(#[source] LifecycleError),
+}
+impl From<LifecycleError> for UpdateError {
+    fn from(error: LifecycleError) -> Self {
+        Self::NotCommitted(error)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct FiberId(u64);
@@ -71,6 +129,8 @@ pub struct DisposeReport {
 
 #[derive(Debug, thiserror::Error)]
 pub enum LifecycleError {
+    #[error("plugin activation failed: {0:?}")]
+    ActivationFailed(Arc<FiberFailure>),
     #[error("Fiber 已开始终止")]
     Closing,
     #[error("Fiber 操作将形成递归等待")]
@@ -84,7 +144,7 @@ pub enum LifecycleError {
     #[error("执行器停止了 Fiber 生命周期任务")]
     DriverStopped,
     #[error("无法创建新代次的事件作用域")]
-    Scope(#[source] crate::event::DispatchError),
+    EventScope(#[source] crate::event::DispatchError),
 }
 
 impl From<crate::wait_graph::RecursiveWait> for LifecycleError {
@@ -93,25 +153,20 @@ impl From<crate::wait_graph::RecursiveWait> for LifecycleError {
     }
 }
 
-tokio::task_local! {
-    static OWNERS: Arc<[FiberId]>;
-}
-
 pub(crate) fn invoking_fibers() -> Arc<[FiberId]> {
-    OWNERS.try_with(Arc::clone).unwrap_or_default()
+    crate::execution::owners()
 }
 
 pub(crate) fn invoking_fiber() -> Option<FiberId> {
-    OWNERS
-        .try_with(|owners| owners.last().copied())
-        .ok()
-        .flatten()
+    crate::execution::current_owner()
 }
 
 pub(crate) async fn in_fiber<F: Future>(id: FiberId, future: F) -> F::Output {
-    let mut owners = invoking_fibers().to_vec();
-    owners.push(id);
-    OWNERS.scope(owners.into(), future).await
+    crate::execution::in_owner(id, future).await
+}
+
+pub(crate) fn in_fiber_sync<T>(id: FiberId, callback: impl FnOnce() -> T) -> T {
+    crate::execution::in_owner_sync(id, callback)
 }
 
 type Reply = oneshot::Sender<Result<FiberSnapshot, LifecycleError>>;
@@ -122,7 +177,7 @@ enum Command {
     Update {
         base_revision: u64,
         payload: PluginPayload,
-        reply: Reply,
+        reply: oneshot::Sender<Result<UpdateOutcome, UpdateError>>,
     },
 }
 
@@ -130,11 +185,15 @@ struct Control {
     config_revision: u64,
     payload: Option<PluginPayload>,
     generation: Option<Arc<Generation>>,
+    fiber_effects: Arc<Generation>,
+    live_context: Option<Context>,
     terminal: bool,
+    cancel_on_stop: bool,
 }
 
 pub(crate) struct Fiber {
     id: FiberId,
+    plugin_identity: crate::PluginIdentity,
     parent: Context,
     context: Context,
     control: Mutex<Control>,
@@ -152,6 +211,25 @@ enum TerminalOutcome {
 }
 
 impl Fiber {
+    pub(crate) fn plugin_identity(&self) -> crate::PluginIdentity {
+        self.plugin_identity
+    }
+    pub(crate) fn has_plugin_identity(&self, identity: crate::PluginIdentity) -> bool {
+        self.control
+            .lock()
+            .unwrap()
+            .payload
+            .as_ref()
+            .is_some_and(|payload| payload.identity() == identity)
+    }
+    pub(crate) fn is_plugin<P: crate::Plugin>(&self) -> bool {
+        self.control
+            .lock()
+            .unwrap()
+            .payload
+            .as_ref()
+            .is_some_and(|payload| payload.is::<P>())
+    }
     pub(crate) fn id(&self) -> FiberId {
         self.id
     }
@@ -195,24 +273,70 @@ impl Fiber {
         }
     }
 
-    fn request_stop(&self) -> bool {
-        let generation = {
+    fn request_stop(self: &Arc<Self>) -> bool {
+        self.request_end(true)
+    }
+    fn request_retire(self: &Arc<Self>) -> bool {
+        self.request_end(false)
+    }
+    fn request_end(self: &Arc<Self>, cancel: bool) -> bool {
+        let (generation, fiber_effects, admitted) = {
             let mut control = self.control.lock().unwrap();
-            if control.terminal {
+            if control.terminal && (!cancel || control.cancel_on_stop) {
                 return false;
             }
+            let admitted = !control.terminal;
             control.terminal = true;
+            control.cancel_on_stop |= cancel;
             if let Some(generation) = &control.generation {
+                generation.set_graceful(!control.cancel_on_stop);
                 generation.seal_gate();
             }
-            control.generation.clone()
+            control.fiber_effects.set_graceful(!control.cancel_on_stop);
+            control.fiber_effects.seal_gate();
+            (
+                control.generation.clone(),
+                control.fiber_effects.clone(),
+                admitted,
+            )
         };
-        // 闸门先关闭，锁外再唤醒仲裁器及监听代次取消的调用。
-        self.stop.send_replace(true);
-        if let Some(generation) = generation {
+        // Gates close first. Cancellation is readable before stop observers;
+        // the driver's cleanup barrier opens only after their synchronous front.
+        if cancel && let Some(generation) = generation {
             generation.signal_cancelled();
         }
-        true
+        if cancel {
+            fiber_effects.signal_cancelled();
+        }
+        if admitted {
+            self.notify_plugin(crate::PluginChangeKind::Stopping);
+            self.stop.send_replace(true);
+        }
+        admitted
+    }
+
+    fn notify_plugin(self: &Arc<Self>, kind: crate::PluginChangeKind) {
+        // No framework lock is held across user callbacks. Announcements cannot
+        // veto registry/stop decisions; per-generation cancellation is separate.
+        if let Ok(dispatch) = self
+            .context
+            .select::<crate::InternalPlugin>(crate::EventRouting::Broadcast)
+        {
+            let observations = self.context.inner().observations.clone();
+            let _ = dispatch.emit_now_contained(
+                crate::PluginChange {
+                    fiber: FiberHandle::from_fiber(self.clone()),
+                    kind,
+                },
+                move |_| {
+                    observations.log(
+                        crate::LogLevel::Error,
+                        "internal/plugin",
+                        "plugin listener failed",
+                    )
+                },
+            );
+        }
     }
 
     fn is_stopping(&self) -> bool {

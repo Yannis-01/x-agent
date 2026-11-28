@@ -3,7 +3,7 @@ use core_contracts::{VerifiedEventPage, VerifiedEventReadError, VerifiedEventRea
 use core_services::base::EventReadService;
 
 use cordis_plugin_sdk::{
-    ApplyContext, GenerationCancellation, InjectSpec, Plugin, ResourceError, Service,
+    GenerationCancellation, InjectSpec, Plugin, PluginRunContext, ResourceError, Service,
 };
 
 use std::{convert::Infallible, sync::Arc};
@@ -68,7 +68,7 @@ impl Plugin for EventReadPlugin {
 
     async fn apply(
         &self,
-        ctx: ApplyContext,
+        ctx: PluginRunContext,
         backend: &Self::Input,
     ) -> Result<(), Self::ApplyError> {
         ctx.provide(Arc::new(EventReadService::new(Arc::new(
