@@ -1,11 +1,11 @@
 [workspace]
 resolver = "3"
 members = [
-    "apps/codeagent-core",
+    "apps/server",
     "clients/tui",
-    "codeagent-plugin-tutorial",
-    "codeagent-plugin-tutorial/examples/agent",
-    "codeagent-plugin-tutorial/examples/tools/greet-tool",
+    "examples/plugins",
+    "examples/plugins/agent",
+    "examples/plugins/tools/greet-tool",
     "crates/common/local-credentials",
     "crates/common/plugin-package",
     "crates/common/runtime-activity",
@@ -38,7 +38,6 @@ members = [
     "crates/core/plugins/observability/observability-service",
     "crates/core/plugins/tools-and-extensions/extension-management",
     "crates/core/plugins/tools-and-extensions/tool-execution",
-    "crates/core/runtime/bootstrap",
-    "crates/core/runtime/runtime",
+    "crates/core/bootstrap",
     "crates/core/wire/core-wire",
 ]

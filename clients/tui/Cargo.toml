@@ -40,7 +40,7 @@
 [ "dev-dependencies" ]
 
 [ "dev-dependencies"."core-bootstrap" ]
-"path" = "../../crates/core/runtime/bootstrap"
+"path" = "../../crates/core/bootstrap"
 
 [ "dev-dependencies"."codeagent-plugin-session-management" ]
 "path" = "../../crates/core/plugins/context-management/session-management"

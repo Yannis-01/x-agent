@@ -176,7 +176,7 @@ def layer_of(location):
         return "sdk" if location == Path("crates/core/contracts/core-sdk") else "contract"
     if parts[:3] == ("crates", "core", "wire"):
         return "wire"
-    if parts[:3] == ("crates", "core", "runtime"):
+    if parts[:3] == ("crates", "core", "bootstrap"):
         return "runtime"
     if parts[:2] == ("crates", "cordis"):
         return "cordis"
@@ -188,7 +188,7 @@ def layer_of(location):
         return "app"
     if parts[0] == "clients":
         return "client"
-    if parts[0] == "codeagent-plugin-tutorial":
+    if parts[:2] == ("examples", "plugins"):
         return "tutorial"
     return "unknown"
 

@@ -292,7 +292,7 @@ CodeAgent
 
 #### 3.7.2 开发视图
 
-薄进程入口为 `apps/codeagent-core`，启动与选择实现由 `crates/core/runtime/bootstrap` 完成。Agent 执行业务归 `agent-runtime`，通用 Cordis Runtime 只在 `crates/cordis/cordis-rs`。完整目录、28 个位置的交付状态、合并组件和跨仓库待办见 [Core 目录与依赖边界](plugin-boundaries.md)。
+薄进程入口为 `apps/server`，启动与选择实现由 `crates/core/bootstrap` 完成。Agent 执行业务归 `agent-runtime`，通用 Cordis Runtime 只在 `crates/cordis/cordis-rs`。完整目录、28 个位置的交付状态、合并组件和跨仓库待办见 [Core 目录与依赖边界](plugin-boundaries.md)。
 
 当前 21 个 MVP L2 各有唯一 crate；SSOT 4.4 的 7 个位置仅预留契约。企业 MVP 和 TUI 暂留当前 Workspace，不能据此声称已完成独立发布。各 crate 的职责模块、插件适配、生命周期/契约测试随实际源码一起维护。
 
@@ -334,8 +334,7 @@ CodeAgent
 | `codeagent-plugin-observability-service` | `cordis-plugin-sdk`、`core-contracts`、`core-services` |
 | `codeagent-plugin-extension-management` | `agent-plugin-package`、`agent-runtime-health`、`cordis-plugin-sdk`、`core-contracts` |
 | `codeagent-plugin-tool-execution` | `cordis-plugin-sdk`、`core-contracts`、`core-services` |
-| `core-bootstrap` | `agent-local-credentials`、`agent-runtime-activity`、`codeagent-plugin-agent-runtime`、`codeagent-plugin-authorization-and-approval`、`codeagent-plugin-background-jobs`、`codeagent-plugin-cli-integration`、`codeagent-plugin-configuration-and-feature-flags`、`codeagent-plugin-core-primitives`、`codeagent-plugin-debug-sessions`、`codeagent-plugin-extension-management`、`codeagent-plugin-identity-and-credentials`、`codeagent-plugin-memory-management`、`codeagent-plugin-model-access`、`codeagent-plugin-model-providers`、`codeagent-plugin-observability-service`、`codeagent-plugin-plugin-framework`、`codeagent-plugin-runtime-diagnostics`、`codeagent-plugin-sandbox-isolation`、`codeagent-plugin-sdk-integration`、`codeagent-plugin-security-checks`、`codeagent-plugin-session-management`、`codeagent-plugin-tool-execution`、`codeagent-plugin-updates-and-operations`、`cordis-rs`、`core-contracts`、`core-runtime`、`core-services`、`core-wire`、`external-wire` |
-| `core-runtime` | 无 |
+| `core-bootstrap` | `agent-local-credentials`、`agent-runtime-activity`、`codeagent-plugin-agent-runtime`、`codeagent-plugin-authorization-and-approval`、`codeagent-plugin-background-jobs`、`codeagent-plugin-cli-integration`、`codeagent-plugin-configuration-and-feature-flags`、`codeagent-plugin-core-primitives`、`codeagent-plugin-debug-sessions`、`codeagent-plugin-extension-management`、`codeagent-plugin-identity-and-credentials`、`codeagent-plugin-memory-management`、`codeagent-plugin-model-access`、`codeagent-plugin-model-providers`、`codeagent-plugin-observability-service`、`codeagent-plugin-plugin-framework`、`codeagent-plugin-runtime-diagnostics`、`codeagent-plugin-sandbox-isolation`、`codeagent-plugin-sdk-integration`、`codeagent-plugin-security-checks`、`codeagent-plugin-session-management`、`codeagent-plugin-tool-execution`、`codeagent-plugin-updates-and-operations`、`cordis-rs`、`core-contracts`、`core-services`、`core-wire`、`external-wire` |
 | `core-wire` | 无 |
 | `codeagent-core` | `core-bootstrap` |
 

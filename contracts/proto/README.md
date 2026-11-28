@@ -7,7 +7,7 @@
 | `codeagent.v1.worker` | Worker 的 8 个 gRPC 方法与消息定义 |
 | `codeagent.v1.client` | Session、Turn、审批命令及事件续订 |
 
-Worker 消息字段编号与[接口与协议详细设计 §8](../../../docs/detailed-design-contracts-protocols.md#8-worker-protobuf) 一致。新增请求关联字段、主体与工作区上下文、停止 deadline 和 force 使用新编号并保留字段缺失语义。二进制 nonce 和调用载荷使用 `bytes`。InvokeStream 是服务端流，分片序号仅在当前调用内使用。
+Worker 消息字段编号与[接口与协议详细设计 §8](../../docs/detailed-design-contracts-protocols.md#8-worker-protobuf) 一致。新增请求关联字段、主体与工作区上下文、停止 deadline 和 force 使用新编号并保留字段缺失语义。二进制 nonce 和调用载荷使用 `bytes`。InvokeStream 是服务端流，分片序号仅在当前调用内使用。
 
 候选 Worker 的 `MigrateState` 使用新增可选字段传输原始 JSON 字节和固定的签名包、Schema 摘要。宿主拒绝缺少这些字段的迁移回执，既有字段编号保持兼容。
 

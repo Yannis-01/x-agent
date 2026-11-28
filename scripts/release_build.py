@@ -120,7 +120,7 @@ def build(output, roots_path, offline=False, allow_dirty=False):
     if status and not allow_dirty:
         raise ReleaseError("release build requires a clean Git worktree; use --allow-dirty for a local fixture")
     rustc, target = native_identity()
-    with (ROOT / "crates/core/runtime/bootstrap/Cargo.toml").open("rb") as source:
+    with (ROOT / "crates/core/bootstrap/Cargo.toml").open("rb") as source:
         version = tomllib.load(source)["package"]["version"]
     with reader(roots_path) as source:
         roots = public_roots(source.read(MAX_METADATA + 1))

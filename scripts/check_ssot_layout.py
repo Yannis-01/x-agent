@@ -32,7 +32,7 @@ def check_layout(root, members=None):
         if directory not in expected:problems.append(directory.relative_to(root).as_posix()+": undeclared or reserved implementation member")
     for entry in reserved:
         if (root/entry["directory"]/"Cargo.toml").exists():problems.append(entry["directory"]+": reserved capability must not be represented by an empty implementation")
-    for legacy in ["plugins","commons","kernel","app"]:
+    for legacy in ["plugins","commons","kernel","app","apps/codeagent-core","crates/core/runtime","codeagent-plugin-tutorial"]:
         if (root/legacy).exists():problems.append(legacy+": obsolete Core implementation root")
     return sorted(set(problems))
 if __name__=="__main__":

@@ -75,7 +75,7 @@
 "path" = "../../plugins/tools-and-extensions/extension-management"
 
 [ "dev-dependencies"."core-bootstrap" ]
-"path" = "../../runtime/bootstrap"
+"path" = "../../bootstrap"
 
 [ "dev-dependencies"."codeagent-plugin-session-management" ]
 "path" = "../../plugins/context-management/session-management"

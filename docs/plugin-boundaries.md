@@ -1,16 +1,15 @@
 # Core 目录、插件与依赖边界
 
-目录 SSOT 为 [CodeAgentDesign PR !4](https://gitcode.com/rit-cac/CodeAgentDesign/pull/4)，固定修订 `196fef20c6ed2979fb65b98d3eb12fabe8ac0adf`。本次只对齐 Core；TUI、企业实现及外部生态运行时的独立仓库和发布制品另开 MR。现有 MVP 保持可运行；下表的 MVP 不代表对应 L2 的目标业务已经全部交付。
+目录基于 [CodeAgentDesign PR !4](https://gitcode.com/rit-cac/CodeAgentDesign/pull/4)，本轮入口、bootstrap 和教程简化对应 [Design MR !6](https://gitcode.com/rit-cac/CodeAgentDesign/merge_requests/6)，固定修订 `1cc2d3a1ff90bab9c6cfa06e8d2a37202a4b2992`（待设计 MR 合入）。本次只对齐 Core；TUI、企业实现及外部生态运行时的独立仓库和发布制品另开 MR。现有 MVP 保持可运行；下表的 MVP 不代表对应 L2 的目标业务已经全部交付。
 
 ## 目录
 
 ```text
-apps/codeagent-core/                 # 薄进程入口、可执行文件集成测试
+apps/server/                 # 薄进程入口、可执行文件集成测试
 crates/
   core/
-    runtime/
-      runtime/                       # Tokio 运行支撑；不再实现 Cordis 内核
-      bootstrap/                     # 选择实现、装配、HTTP 路由及关停
+    bootstrap/                       # 选择实现、装配、HTTP 路由及关停
+      src/runtime.rs                 # 私有 Tokio 初始化、执行与退出支撑
     contracts/
       core-contracts/                # 领域 DTO、错误、端口、逻辑 ID 与预留端口
       core-services/                 # 进程内类型化 Service；含 edge/worker_host 端口
@@ -40,10 +39,15 @@ contracts/                          # Proto、Schema、冻结的逻辑插件清�
 profiles/                           # 已有 Profile 解析器可读取的 MVP 配置
 tests/                             # 工作区验收入口说明；实际 Rust 测试随 crate
 clients/{tui,web}/                   # 暂存消费端，跨仓库拆分另开 MR
-codeagent-plugin-tutorial/           # Cordis 教程及真实示例
+docs/plugin-development/             # 插件开发教程文字
+examples/plugins/                    # 可运行插件示例、Cargo 项目和测试
 ```
 
-`runtime/runtime` 只负责执行器创建与退出。Context、Fiber、Registry、Service、Event 和资源生命周期仍只由 `cordis-rs` 实现，不建立 `runtime/kernel`。`agent-runtime/src/agent_loop` 是原 `agent-kernel` 的 Agent Turn 循环，与通用运行时分开。
+`bootstrap/src/runtime.rs` 只负责执行器创建、执行入口与退出，不单独形成 crate。Context、Fiber、Registry、Service、Event 和资源生命周期仍只由 `cordis-rs` 实现。`agent-runtime/src/agent_loop` 是原 `agent-kernel` 的 Agent Turn 循环，与通用运行时分开。
+
+根目录 `contracts/` 保存跨语言 Proto、JSON Schema 和逻辑插件清单；`crates/core/contracts/` 保存 Rust 领域端口、Service 及 SDK。例如，`contracts/schemas/codeagent/v1/client/CreateSession.schema.json` 规定客户端 JSON 请求字段，`core-contracts::SessionCreator` 规定进程内创建会话的 Rust 接口，`core-services::SessionCreateService` 提供 Cordis 服务槽。传输边界负责解析、鉴权并转换为内部命令。
+
+[插件开发教程](plugin-development/index.md)链接到 `examples/plugins/` 中的真实代码；示例继续参与 Workspace 构建与测试。`apps/server` 只是目录名，Cargo package 与发布的二进制名保持兼容。
 
 ## L2 与实现
 
@@ -99,9 +103,8 @@ codeagent-plugin-tutorial/           # Cordis 教程及真实示例
 
 ```mermaid
 flowchart TD
-  App[apps/codeagent-core] --> Bootstrap[core-bootstrap]
+  App[apps/server] --> Bootstrap[core-bootstrap]
   Bootstrap --> Plugins[plugins/L1/L2]
-  Bootstrap --> Runtime[core-runtime]
   Bootstrap --> Services[core-services]
   Plugins --> Services
   Plugins --> Contracts[core-contracts / core-domain-events]

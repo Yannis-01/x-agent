@@ -52,7 +52,7 @@ class ReleaseBuild(unittest.TestCase):
 
     def test_release_packages_match_the_real_workspace_binary_owners(self):
         owners = {}
-        for relative in ("apps/codeagent-core", "crates/core/contracts/core-sdk", "clients/tui"):
+        for relative in ("apps/server", "crates/core/contracts/core-sdk", "clients/tui"):
             crate = ROOT / relative
             manifest = tomllib.loads((crate / "Cargo.toml").read_text(encoding="utf-8"))
             package = manifest["package"]["name"]

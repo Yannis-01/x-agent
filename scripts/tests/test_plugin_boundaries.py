@@ -69,8 +69,8 @@ class PluginBoundaries(unittest.TestCase):
                             for item in CHECKER.check_boundaries(root)))
 
     def test_published_tutorial_can_demonstrate_plugin_lifecycle(self):
-        root = self.fixture('', owner="codeagent-plugin-tutorial/example")
-        (root / "codeagent-plugin-tutorial/example/src/lib.rs").write_text("impl Plugin for Example {}", encoding="utf-8")
+        root = self.fixture('', owner="examples/plugins/example")
+        (root / "examples/plugins/example/src/lib.rs").write_text("impl Plugin for Example {}", encoding="utf-8")
         self.assertEqual(CHECKER.check_boundaries(root), [])
 
     def test_rejects_flat_plugin_directory(self):

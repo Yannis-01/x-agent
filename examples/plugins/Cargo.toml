@@ -1,0 +1,81 @@
+
+[ "package" ]
+"name" = "codeagent-plugin-tutorial"
+"version" = "0.1.0"
+"edition" = "2024"
+"publish" = false
+
+[[ "example" ]]
+"name" = "hello"
+"path" = "lifecycle/hello/main.rs"
+"test" = true
+
+[[ "example" ]]
+"name" = "events"
+"path" = "lifecycle/events/main.rs"
+
+[[ "example" ]]
+"name" = "dependency-chain"
+"path" = "lifecycle/dependency-chain/main.rs"
+"test" = true
+
+[[ "example" ]]
+"name" = "uppercase-wasi"
+"path" = "tools/uppercase-wasi/main.rs"
+"required-features" = ["wasi-example"]
+
+[ "dependencies" ]
+
+[ "dependencies"."serde_json" ]
+"version" = "1"
+
+[ "dependencies"."cordis-rs" ]
+"path" = "../../crates/cordis/cordis-rs"
+
+[ "dependencies"."tokio" ]
+"version" = "1"
+"features" = ["macros", "rt"]
+
+[ "dependencies"."core-contracts" ]
+"path" = "../../crates/core/contracts/core-contracts"
+"optional" = true
+
+[ "dependencies"."codeagent-plugin-extension-management" ]
+"path" = "../../crates/core/plugins/tools-and-extensions/extension-management"
+"optional" = true
+
+[ "dependencies"."codeagent-plugin-sandbox-isolation" ]
+"path" = "../../crates/core/plugins/infrastructure/sandbox-isolation"
+"optional" = true
+
+[ "dependencies"."external-wire" ]
+"path" = "../../crates/compatibility/external-wire"
+"optional" = true
+
+[ "dependencies"."ed25519-dalek" ]
+"version" = "2.2"
+"optional" = true
+
+[ "dependencies"."hex" ]
+"version" = "0.4"
+"optional" = true
+
+[ "dependencies"."prost" ]
+"version" = "0.14.3"
+"optional" = true
+
+[ "dependencies"."sha2" ]
+"version" = "0.10"
+"optional" = true
+
+[ "dependencies"."zip" ]
+"version" = "9.0.5"
+"default-features" = false
+"optional" = true
+
+[ "dependencies"."wit-component" ]
+"version" = "0.261"
+"optional" = true
+
+[ "features" ]
+"wasi-example" = ["dep:core-contracts", "dep:codeagent-plugin-extension-management", "dep:codeagent-plugin-sandbox-isolation", "dep:external-wire", "dep:ed25519-dalek", "dep:hex", "dep:prost", "dep:sha2", "dep:zip", "dep:wit-component"]
