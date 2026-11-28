@@ -2,7 +2,7 @@
 
 ## 客户端 API 与事件协议
 
-目标由 `cordis-kernel` 托管服务接入与事件分发插件。TUI、Web、Desktop、Welink 和 Pet 继续通过同一个服务端的公开契约接入，SDK 可选。Turn 能力选择、审批复核和插件路由由服务端处理。状态面板使用公开的就绪、降级与维护状态，服务端运行时实现沿用现有协议兼容规则。[系统逻辑视图](codeagent-architecture.md#35-系统逻辑视图)
+目标由 `cordis-rs` 托管服务接入与事件分发插件。TUI、Web、Desktop、Welink 和 Pet 继续通过同一个服务端的公开契约接入，SDK 可选。Turn 能力选择、审批复核和插件路由由服务端处理。状态面板使用公开的就绪、降级与维护状态，服务端运行时实现沿用现有协议兼容规则。[系统逻辑视图](codeagent-architecture.md#35-系统逻辑视图)
 
 ### HTTP API
 

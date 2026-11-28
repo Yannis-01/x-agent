@@ -18,127 +18,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
-name = "agent-app"
-version = "0.1.0"
-dependencies = [
- "agent-contracts",
- "agent-kernel",
- "cordis-kernel",
- "tokio",
-]
-
-[[package]]
-name = "agent-capability-gateway"
-version = "0.1.0"
-dependencies = [
- "thiserror",
-]
-
-[[package]]
-name = "agent-client-sdk"
-version = "0.1.0"
-dependencies = [
- "agent-config",
- "agent-contracts",
- "agent-local-credentials",
- "agent-plugin-manager",
- "agent-server",
- "agent-storage-sqlite",
- "axum",
- "bytes",
- "ed25519-dalek",
- "futures-util",
- "getrandom 0.4.3",
- "http",
- "http-body-util",
- "hyper",
- "hyper-util",
- "semver",
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
- "thiserror",
- "tokio",
- "tokio-tungstenite",
- "zeroize",
- "zip",
-]
-
-[[package]]
 name = "agent-client-tui"
 version = "0.1.0"
 dependencies = [
- "agent-client-sdk",
- "agent-contracts",
  "agent-local-credentials",
- "agent-server",
- "agent-storage-sqlite",
  "axum",
+ "codeagent-plugin-session-management",
+ "core-bootstrap",
+ "core-contracts",
+ "core-sdk",
  "futures-util",
  "getrandom 0.4.3",
  "serde",
  "serde_json",
  "time",
- "tokio",
-]
-
-[[package]]
-name = "agent-config"
-version = "0.1.0"
-dependencies = [
- "cordis-kernel",
- "serde",
- "serde_json",
- "serde_path_to_error",
- "serde_yaml",
- "sha2",
- "thiserror",
- "tokio",
-]
-
-[[package]]
-name = "agent-contracts"
-version = "0.1.0"
-dependencies = [
- "serde",
-]
-
-[[package]]
-name = "agent-executor"
-version = "0.1.0"
-dependencies = [
- "agent-config",
- "agent-plugin-manager",
- "agent-worker-host",
- "agent-worker-protocol",
- "cordis-kernel",
- "ed25519-dalek",
- "getrandom 0.3.4",
- "hex",
- "hyper-util",
- "libc",
- "sha2",
- "tempfile",
- "thiserror",
- "tokio",
- "tonic",
- "tower",
- "windows-sys 0.61.2",
- "zip",
-]
-
-[[package]]
-name = "agent-kernel"
-version = "0.1.0"
-dependencies = [
- "agent-contracts",
- "cordis-kernel",
- "ed25519-dalek",
- "hex",
- "serde",
- "serde_json",
- "thiserror",
  "tokio",
 ]
 
@@ -153,229 +46,32 @@ dependencies = [
 ]
 
 [[package]]
-name = "agent-plugin-manager"
+name = "agent-plugin-package"
 version = "0.1.0"
 dependencies = [
- "cordis-kernel",
+ "core-contracts",
  "ed25519-dalek",
  "hex",
- "rustix",
- "semver",
  "serde",
  "serde_json",
- "serde_yaml",
  "sha2",
- "tempfile",
  "thiserror",
- "tokio",
- "windows-sys 0.61.2",
  "zip",
 ]
 
 [[package]]
-name = "agent-plugins-memory"
+name = "agent-runtime-activity"
 version = "0.1.0"
 dependencies = [
- "agent-contracts",
- "agent-storage-sqlite",
- "cordis-kernel",
- "tempfile",
- "thiserror",
- "tokio",
-]
-
-[[package]]
-name = "agent-plugins-model"
-version = "0.1.0"
-dependencies = [
- "agent-contracts",
- "agent-kernel",
- "agent-plugins-tool",
- "axum",
- "bytes",
- "cordis-kernel",
- "http",
- "http-body-util",
- "hyper",
- "hyper-util",
- "serde",
- "serde_json",
- "sha2",
- "thiserror",
- "tokio",
-]
-
-[[package]]
-name = "agent-plugins-policy"
-version = "0.1.0"
-dependencies = [
- "cordis-kernel",
- "thiserror",
- "tokio",
-]
-
-[[package]]
-name = "agent-plugins-tool"
-version = "0.1.0"
-dependencies = [
- "agent-contracts",
- "agent-kernel",
- "cordis-kernel",
- "serde_json",
- "thiserror",
- "tokio",
-]
-
-[[package]]
-name = "agent-recovery"
-version = "0.1.0"
-dependencies = [
- "agent-app",
- "agent-contracts",
- "agent-storage-sqlite",
- "cordis-kernel",
- "rusqlite",
- "tempfile",
- "thiserror",
- "tokio",
-]
-
-[[package]]
-name = "agent-server"
-version = "0.1.0"
-dependencies = [
- "agent-app",
- "agent-capability-gateway",
- "agent-config",
- "agent-contracts",
- "agent-executor",
- "agent-kernel",
- "agent-local-credentials",
- "agent-plugin-manager",
- "agent-plugins-memory",
- "agent-plugins-model",
- "agent-plugins-policy",
- "agent-plugins-tool",
- "agent-recovery",
- "agent-storage-sqlite",
- "agent-wasm-host",
- "agent-worker-host",
- "agent-worker-protocol",
- "async-trait",
- "axum",
- "cordis-kernel",
- "ed25519-dalek",
  "futures-util",
- "getrandom 0.4.3",
- "hex",
- "http",
- "opentelemetry",
- "opentelemetry-appender-tracing",
- "opentelemetry-otlp",
- "opentelemetry-proto",
- "opentelemetry_sdk",
- "prost",
- "rusqlite",
- "rustix",
- "serde",
- "serde_json",
- "sha2",
- "subtle",
- "tempfile",
- "testcontainers",
- "thiserror",
- "time",
  "tokio",
- "tokio-stream",
- "tokio-tungstenite",
- "tonic",
- "tower",
- "tracing",
- "tracing-opentelemetry",
- "tracing-subscriber",
- "wat",
- "windows-sys 0.61.2",
- "zeroize",
- "zip",
 ]
 
 [[package]]
-name = "agent-storage-sqlite"
+name = "agent-runtime-health"
 version = "0.1.0"
 dependencies = [
- "agent-config",
- "agent-contracts",
- "cordis-kernel",
- "futures-core",
- "futures-executor",
- "rusqlite",
- "rustix",
- "same-file",
- "serde",
- "serde_json",
- "sha2",
- "sqlx-core",
- "sqlx-sqlite",
- "tempfile",
- "thiserror",
- "tokio",
- "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "agent-wasm-host"
-version = "0.1.0"
-dependencies = [
- "agent-contracts",
- "agent-plugin-manager",
- "cordis-kernel",
- "ed25519-dalek",
- "hex",
- "sha2",
- "thiserror",
- "tokio",
- "wasmtime",
- "wasmtime-wasi",
- "wat",
- "zip",
-]
-
-[[package]]
-name = "agent-worker-host"
-version = "0.1.0"
-dependencies = [
- "agent-config",
- "agent-plugin-manager",
- "agent-worker-protocol",
- "cordis-kernel",
- "futures-util",
- "hex",
- "hyper-util",
- "serde",
- "serde_json",
- "sha2",
- "thiserror",
- "tokio",
- "tokio-stream",
- "tonic",
- "tower",
-]
-
-[[package]]
-name = "agent-worker-protocol"
-version = "0.1.0"
-dependencies = [
- "hyper-util",
- "prost",
- "prost-build",
- "protoc-bin-vendored",
- "protoc-bin-vendored-win32",
- "tokio",
- "tokio-stream",
- "tonic",
- "tonic-prost",
- "tonic-prost-build",
- "tower",
+ "core-contracts",
 ]
 
 [[package]]
@@ -736,15 +432,395 @@ dependencies = [
 ]
 
 [[package]]
+name = "codeagent-core"
+version = "0.1.0"
+dependencies = [
+ "agent-local-credentials",
+ "agent-runtime-activity",
+ "async-trait",
+ "axum",
+ "codeagent-plugin-agent-runtime",
+ "codeagent-plugin-authorization-and-approval",
+ "codeagent-plugin-background-jobs",
+ "codeagent-plugin-cli-integration",
+ "codeagent-plugin-configuration-and-feature-flags",
+ "codeagent-plugin-core-primitives",
+ "codeagent-plugin-debug-sessions",
+ "codeagent-plugin-extension-management",
+ "codeagent-plugin-identity-and-credentials",
+ "codeagent-plugin-memory-management",
+ "codeagent-plugin-model-access",
+ "codeagent-plugin-model-providers",
+ "codeagent-plugin-observability-service",
+ "codeagent-plugin-plugin-framework",
+ "codeagent-plugin-runtime-diagnostics",
+ "codeagent-plugin-sandbox-isolation",
+ "codeagent-plugin-sdk-integration",
+ "codeagent-plugin-security-checks",
+ "codeagent-plugin-session-management",
+ "codeagent-plugin-tool-execution",
+ "codeagent-plugin-updates-and-operations",
+ "cordis-rs",
+ "core-bootstrap",
+ "core-contracts",
+ "core-services",
+ "core-wire",
+ "ed25519-dalek",
+ "external-wire",
+ "futures-util",
+ "getrandom 0.4.3",
+ "hex",
+ "http",
+ "opentelemetry",
+ "opentelemetry-appender-tracing",
+ "opentelemetry-otlp",
+ "opentelemetry-proto",
+ "opentelemetry_sdk",
+ "prost",
+ "rusqlite",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2",
+ "subtle",
+ "tempfile",
+ "testcontainers",
+ "thiserror",
+ "time",
+ "tokio",
+ "tokio-stream",
+ "tokio-tungstenite",
+ "tonic",
+ "tower",
+ "tracing",
+ "tracing-opentelemetry",
+ "tracing-subscriber",
+ "wat",
+ "windows-sys 0.61.2",
+ "zeroize",
+ "zip",
+]
+
+[[package]]
+name = "codeagent-plugin-agent-runtime"
+version = "0.1.0"
+dependencies = [
+ "codeagent-plugin-authorization-and-approval",
+ "codeagent-plugin-session-management",
+ "cordis-plugin-sdk",
+ "core-contracts",
+ "core-services",
+ "ed25519-dalek",
+ "futures-util",
+ "getrandom 0.4.3",
+ "hex",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "codeagent-plugin-authorization-and-approval"
+version = "0.1.0"
+dependencies = [
+ "codeagent-plugin-security-checks",
+ "cordis-plugin-sdk",
+ "core-contracts",
+ "core-services",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "codeagent-plugin-background-jobs"
+version = "0.1.0"
+dependencies = [
+ "cordis-plugin-sdk",
+ "core-contracts",
+ "core-services",
+ "futures-util",
+ "tempfile",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "codeagent-plugin-cli-integration"
+version = "0.1.0"
+dependencies = [
+ "cordis-plugin-sdk",
+ "core-contracts",
+ "core-services",
+ "tokio",
+]
+
+[[package]]
+name = "codeagent-plugin-configuration-and-feature-flags"
+version = "0.1.0"
+dependencies = [
+ "cordis-plugin-sdk",
+ "core-contracts",
+ "core-services",
+ "serde",
+ "serde_json",
+ "serde_path_to_error",
+ "serde_yaml",
+ "sha2",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "codeagent-plugin-core-primitives"
+version = "0.1.0"
+dependencies = [
+ "agent-runtime-activity",
+ "cordis-plugin-sdk",
+ "core-contracts",
+ "core-services",
+ "tokio",
+]
+
+[[package]]
+name = "codeagent-plugin-debug-sessions"
+version = "0.1.0"
+dependencies = [
+ "codeagent-plugin-plugin-framework",
+ "cordis-plugin-sdk",
+ "core-contracts",
+ "core-services",
+ "tokio",
+]
+
+[[package]]
+name = "codeagent-plugin-extension-management"
+version = "0.1.0"
+dependencies = [
+ "agent-plugin-package",
+ "agent-runtime-health",
+ "cordis-plugin-sdk",
+ "core-contracts",
+ "ed25519-dalek",
+ "hex",
+ "rustix",
+ "semver",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "sha2",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "windows-sys 0.61.2",
+ "zip",
+]
+
+[[package]]
+name = "codeagent-plugin-identity-and-credentials"
+version = "0.1.0"
+dependencies = [
+ "codeagent-plugin-session-management",
+ "cordis-plugin-sdk",
+ "core-contracts",
+ "core-services",
+ "getrandom 0.4.3",
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2",
+ "subtle",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "zeroize",
+]
+
+[[package]]
+name = "codeagent-plugin-memory-management"
+version = "0.1.0"
+dependencies = [
+ "codeagent-plugin-session-management",
+ "cordis-plugin-sdk",
+ "core-contracts",
+ "core-services",
+ "tempfile",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "codeagent-plugin-model-access"
+version = "0.1.0"
+dependencies = [
+ "cordis-plugin-sdk",
+ "core-contracts",
+ "core-services",
+ "tokio",
+]
+
+[[package]]
+name = "codeagent-plugin-model-providers"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "bytes",
+ "codeagent-plugin-tool-execution",
+ "cordis-plugin-sdk",
+ "core-contracts",
+ "core-services",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "codeagent-plugin-observability-service"
+version = "0.1.0"
+dependencies = [
+ "cordis-plugin-sdk",
+ "core-contracts",
+ "core-services",
+ "tokio",
+]
+
+[[package]]
+name = "codeagent-plugin-plugin-framework"
+version = "0.1.0"
+dependencies = [
+ "cordis-plugin-sdk",
+ "core-contracts",
+ "core-services",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "codeagent-plugin-runtime-diagnostics"
+version = "0.1.0"
+dependencies = [
+ "cordis-plugin-sdk",
+ "core-contracts",
+ "core-services",
+ "futures-util",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "codeagent-plugin-sandbox-isolation"
+version = "0.1.0"
+dependencies = [
+ "agent-plugin-package",
+ "agent-runtime-health",
+ "codeagent-plugin-configuration-and-feature-flags",
+ "codeagent-plugin-extension-management",
+ "cordis-plugin-sdk",
+ "core-contracts",
+ "core-services",
+ "ed25519-dalek",
+ "external-wire",
+ "futures-util",
+ "getrandom 0.3.4",
+ "hex",
+ "hyper-util",
+ "libc",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-stream",
+ "tonic",
+ "tower",
+ "wasmtime",
+ "wasmtime-wasi",
+ "wat",
+ "windows-sys 0.61.2",
+ "zip",
+]
+
+[[package]]
+name = "codeagent-plugin-sdk-integration"
+version = "0.1.0"
+dependencies = [
+ "agent-runtime-activity",
+ "axum",
+ "cordis-plugin-sdk",
+ "core-contracts",
+ "core-services",
+ "futures-util",
+ "tokio",
+]
+
+[[package]]
+name = "codeagent-plugin-security-checks"
+version = "0.1.0"
+dependencies = [
+ "cordis-plugin-sdk",
+ "core-contracts",
+ "core-services",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "codeagent-plugin-session-management"
+version = "0.1.0"
+dependencies = [
+ "agent-runtime-activity",
+ "codeagent-plugin-configuration-and-feature-flags",
+ "cordis-plugin-sdk",
+ "core-contracts",
+ "core-services",
+ "futures-core",
+ "futures-executor",
+ "rusqlite",
+ "rustix",
+ "same-file",
+ "serde",
+ "serde_json",
+ "sha2",
+ "sqlx-core",
+ "sqlx-sqlite",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "codeagent-plugin-tool-execution"
+version = "0.1.0"
+dependencies = [
+ "cordis-plugin-sdk",
+ "core-contracts",
+ "core-services",
+ "serde_json",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "codeagent-plugin-tutorial"
 version = "0.1.0"
 dependencies = [
- "agent-contracts",
- "agent-plugin-manager",
- "agent-wasm-host",
- "agent-worker-protocol",
- "cordis-kernel",
+ "codeagent-plugin-extension-management",
+ "codeagent-plugin-sandbox-isolation",
+ "cordis-rs",
+ "core-contracts",
  "ed25519-dalek",
+ "external-wire",
  "hex",
  "prost",
  "serde_json",
@@ -755,11 +831,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "codeagent-plugin-updates-and-operations"
+version = "0.1.0"
+dependencies = [
+ "agent-runtime-activity",
+ "codeagent-plugin-session-management",
+ "cordis-plugin-sdk",
+ "core-contracts",
+ "core-services",
+ "futures-util",
+ "getrandom 0.4.3",
+ "hex",
+ "sha2",
+ "subtle",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "codeagent-tutorial-agent"
 version = "0.1.0"
 dependencies = [
  "chrono",
- "cordis-kernel",
+ "cordis-rs",
  "http",
  "http-body-util",
  "hyper",
@@ -774,8 +868,8 @@ dependencies = [
 name = "codeagent-tutorial-greet-tool"
 version = "0.1.0"
 dependencies = [
- "agent-plugins-tool",
- "cordis-kernel",
+ "codeagent-plugin-tool-execution",
+ "cordis-rs",
  "serde",
  "serde_json",
  "tokio",
@@ -797,13 +891,109 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2459377285ad874054d797f3ccebf984978aa39129f6eafde5cdc8315b612f8"
 
 [[package]]
-name = "cordis-kernel"
+name = "cordis-plugin-sdk"
+version = "0.1.0"
+dependencies = [
+ "cordis-rs",
+]
+
+[[package]]
+name = "cordis-rs"
 version = "0.1.0"
 dependencies = [
  "futures-util",
  "thiserror",
  "tokio",
 ]
+
+[[package]]
+name = "core-bootstrap"
+version = "0.1.0"
+dependencies = [
+ "agent-local-credentials",
+ "agent-runtime-activity",
+ "async-trait",
+ "axum",
+ "codeagent-plugin-agent-runtime",
+ "codeagent-plugin-authorization-and-approval",
+ "codeagent-plugin-background-jobs",
+ "codeagent-plugin-cli-integration",
+ "codeagent-plugin-configuration-and-feature-flags",
+ "codeagent-plugin-core-primitives",
+ "codeagent-plugin-debug-sessions",
+ "codeagent-plugin-extension-management",
+ "codeagent-plugin-identity-and-credentials",
+ "codeagent-plugin-memory-management",
+ "codeagent-plugin-model-access",
+ "codeagent-plugin-model-providers",
+ "codeagent-plugin-observability-service",
+ "codeagent-plugin-plugin-framework",
+ "codeagent-plugin-runtime-diagnostics",
+ "codeagent-plugin-sandbox-isolation",
+ "codeagent-plugin-sdk-integration",
+ "codeagent-plugin-security-checks",
+ "codeagent-plugin-session-management",
+ "codeagent-plugin-tool-execution",
+ "codeagent-plugin-updates-and-operations",
+ "cordis-rs",
+ "core-contracts",
+ "core-services",
+ "core-wire",
+ "ed25519-dalek",
+ "external-wire",
+ "futures-util",
+ "getrandom 0.4.3",
+ "hex",
+ "http",
+ "opentelemetry",
+ "opentelemetry-appender-tracing",
+ "opentelemetry-otlp",
+ "opentelemetry-proto",
+ "opentelemetry_sdk",
+ "prost",
+ "rusqlite",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2",
+ "subtle",
+ "tempfile",
+ "testcontainers",
+ "thiserror",
+ "time",
+ "tokio",
+ "tokio-stream",
+ "tokio-tungstenite",
+ "tonic",
+ "tower",
+ "tracing",
+ "tracing-opentelemetry",
+ "tracing-subscriber",
+ "wat",
+ "windows-sys 0.61.2",
+ "zeroize",
+ "zip",
+]
+
+[[package]]
+name = "core-contracts"
+version = "0.1.0"
+dependencies = [
+ "core-domain-events",
+ "hex",
+ "semver",
+ "serde",
+ "serde_json",
+ "serde_path_to_error",
+ "serde_yaml",
+ "sha2",
+ "thiserror",
+ "zeroize",
+]
+
+[[package]]
+name = "core-domain-events"
+version = "0.1.0"
 
 [[package]]
 name = "core-foundation"
@@ -820,6 +1010,63 @@ name = "core-foundation-sys"
 version = "0.8.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "773648b94d0e5d620f64f280777445740e61fe701025087ec8b57f45c791888b"
+
+[[package]]
+name = "core-sdk"
+version = "0.1.0"
+dependencies = [
+ "agent-local-credentials",
+ "axum",
+ "bytes",
+ "codeagent-plugin-configuration-and-feature-flags",
+ "codeagent-plugin-extension-management",
+ "codeagent-plugin-session-management",
+ "core-bootstrap",
+ "core-contracts",
+ "core-wire",
+ "ed25519-dalek",
+ "futures-util",
+ "getrandom 0.4.3",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "semver",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-tungstenite",
+ "zeroize",
+ "zip",
+]
+
+[[package]]
+name = "core-services"
+version = "0.1.0"
+dependencies = [
+ "agent-runtime-activity",
+ "axum",
+ "cordis-rs",
+ "core-contracts",
+ "external-wire",
+ "futures-util",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tonic",
+]
+
+[[package]]
+name = "core-wire"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "core_detect"
@@ -1265,6 +1512,23 @@ dependencies = [
  "concurrent-queue",
  "parking",
  "pin-project-lite",
+]
+
+[[package]]
+name = "external-wire"
+version = "0.1.0"
+dependencies = [
+ "hyper-util",
+ "prost",
+ "prost-build",
+ "protoc-bin-vendored",
+ "protoc-bin-vendored-win32",
+ "tokio",
+ "tokio-stream",
+ "tonic",
+ "tonic-prost",
+ "tonic-prost-build",
+ "tower",
 ]
 
 [[package]]

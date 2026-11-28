@@ -1,0 +1,20 @@
+
+[ "package" ]
+"name" = "agent-runtime-activity"
+"version" = "0.1.0"
+"edition" = "2024"
+
+[ "dependencies" ]
+
+[ "dependencies"."tokio" ]
+"version" = "1"
+"features" = ["sync", "macros"]
+
+[ "dev-dependencies" ]
+
+[ "dev-dependencies"."tokio" ]
+"version" = "1"
+"features" = ["rt", "macros", "time"]
+
+[ "dev-dependencies"."futures-util" ]
+"version" = "0.3"

@@ -1,11 +1,11 @@
 use super::*;
-use agent_client_sdk::SessionLifecycleCommand;
 use axum::{
     Json,
     body::{Bytes, to_bytes},
     http::StatusCode,
     response::IntoResponse,
 };
+use core_sdk::SessionLifecycleCommand;
 use serde_json::{Value, json};
 use std::{
     io,
@@ -40,7 +40,7 @@ async fn setup(
 fn server() -> axum::Router {
     let mut server = ServerState::with_storage(SqliteStore::open_in_memory().unwrap());
     server.auth_token = Some("terminal-token".into());
-    agent_server::router(server)
+    core_bootstrap::router(server)
 }
 
 #[tokio::test]

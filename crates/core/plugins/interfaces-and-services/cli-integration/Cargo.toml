@@ -1,0 +1,29 @@
+
+[ "package" ]
+"name" = "codeagent-plugin-cli-integration"
+"version" = "0.1.0"
+"edition" = "2024"
+
+[ "package"."metadata" ]
+
+[ "package"."metadata"."codeagent" ]
+"domain" = "interfaces-and-services"
+"plugin_id" = "cli_integration"
+"logical_plugins" = ["cli_integration"]
+
+[ "dependencies" ]
+
+[ "dependencies"."core-contracts" ]
+"path" = "../../../contracts/core-contracts"
+
+[ "dependencies"."core-services" ]
+"path" = "../../../contracts/core-services"
+
+[ "dependencies"."cordis-plugin-sdk" ]
+"path" = "../../../../cordis/cordis-plugin-sdk"
+
+[ "dev-dependencies" ]
+
+[ "dev-dependencies"."tokio" ]
+"version" = "1"
+"features" = ["macros", "rt"]

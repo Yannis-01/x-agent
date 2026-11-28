@@ -46,7 +46,7 @@
 
 ### 安全边界
 
-`cordis-kernel` 托管的进程内插件共享服务端进程权限，适用于可信内建实现。`PluginManagerPlugin` 作为可信插件校验和发布路由，Worker Host 与 WASI Host 隔离第三方代码。所有副作用通过 Capability Gateway 和 Policy 授权，在派发前复核当前权限和审批绑定。缺少授权能力时拒绝副作用，能力替换或增强沿用这一约束。
+`cordis-rs` 托管的进程内插件共享服务端进程权限，适用于可信内建实现。`PluginManagerPlugin` 作为可信插件校验和发布路由，Worker Host 与 WASI Host 隔离第三方代码。所有副作用通过 Capability Gateway 和 Policy 授权，在派发前复核当前权限和审批绑定。缺少授权能力时拒绝副作用，能力替换或增强沿用这一约束。
 
 ### 安全事件
 

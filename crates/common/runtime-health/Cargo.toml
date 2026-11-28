@@ -1,0 +1,11 @@
+
+[ "package" ]
+"name" = "agent-runtime-health"
+"version" = "0.1.0"
+"edition" = "2024"
+"license" = "MIT"
+
+[ "dependencies" ]
+
+[ "dependencies"."core-contracts" ]
+"path" = "../../core/contracts/core-contracts"

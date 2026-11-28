@@ -1,0 +1,85 @@
+
+[ "package" ]
+"name" = "codeagent-plugin-extension-management"
+"version" = "0.1.0"
+"edition" = "2024"
+"license" = "MIT"
+
+[ "package"."metadata" ]
+
+[ "package"."metadata"."codeagent" ]
+"domain" = "tools-and-extensions"
+"plugin_id" = "extension_management"
+"logical_plugins" = ["extension_management"]
+"source_components" = ["agent-plugin-manager"]
+
+[ "dependencies" ]
+
+[ "dependencies"."agent-plugin-package" ]
+"path" = "../../../../common/plugin-package"
+
+[ "dependencies"."agent-runtime-health" ]
+"path" = "../../../../common/runtime-health"
+
+[ "dependencies"."core-contracts" ]
+"path" = "../../../contracts/core-contracts"
+
+[ "dependencies"."ed25519-dalek" ]
+"version" = "2.2"
+
+[ "dependencies"."hex" ]
+"version" = "0.4"
+
+[ "dependencies"."semver" ]
+"version" = "1"
+
+[ "dependencies"."serde" ]
+"version" = "1"
+"features" = ["derive"]
+
+[ "dependencies"."serde_json" ]
+"version" = "1"
+
+[ "dependencies"."serde_yaml" ]
+"version" = "0.9"
+
+[ "dependencies"."sha2" ]
+"version" = "0.10"
+
+[ "dependencies"."tempfile" ]
+"version" = "3"
+
+[ "dependencies"."thiserror" ]
+"version" = "2"
+
+[ "dependencies"."zip" ]
+"version" = "9.0.5"
+"default-features" = false
+"features" = ["deflate-flate2-zlib-rs"]
+
+[ "dependencies"."cordis-plugin-sdk" ]
+"path" = "../../../../cordis/cordis-plugin-sdk"
+
+[ "target" ]
+
+[ "target"."cfg(any(target_os = \"linux\", target_os = \"macos\"))" ]
+
+[ "target"."cfg(any(target_os = \"linux\", target_os = \"macos\"))"."dependencies" ]
+
+[ "target"."cfg(any(target_os = \"linux\", target_os = \"macos\"))"."dependencies"."rustix" ]
+"version" = "1"
+"features" = ["fs"]
+
+[ "target"."cfg(windows)" ]
+
+[ "target"."cfg(windows)"."dependencies" ]
+
+[ "target"."cfg(windows)"."dependencies"."windows-sys" ]
+"version" = "0.61"
+"features" = ["Win32_Storage_FileSystem"]
+
+[ "dev-dependencies" ]
+
+[ "dev-dependencies"."tokio" ]
+"version" = "1"
+"features" = ["macros", "rt"]

@@ -1,0 +1,10 @@
+mod credentials;
+mod desktop;
+mod files;
+mod jobs;
+mod shutdown;
+mod supervision;
+pub use credentials::CredentialJobsPlugin;
+pub use desktop::DesktopDeliveryPlugin;
+pub use files::FileMaintenancePlugin;
+pub use supervision::{WasiHealthPlugin, WorkerSupervisionPlugin};

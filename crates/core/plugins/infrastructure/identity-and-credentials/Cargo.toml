@@ -1,0 +1,65 @@
+
+[ "package" ]
+"name" = "codeagent-plugin-identity-and-credentials"
+"version" = "0.1.0"
+"edition" = "2024"
+
+[ "package"."metadata" ]
+
+[ "package"."metadata"."codeagent" ]
+"domain" = "infrastructure"
+"plugin_id" = "identity_and_credentials"
+"logical_plugins" = ["identity_and_credentials"]
+"source_components" = ["agent-identity"]
+
+[ "dependencies" ]
+
+[ "dependencies"."core-contracts" ]
+"path" = "../../../contracts/core-contracts"
+
+[ "dependencies"."core-services" ]
+"path" = "../../../contracts/core-services"
+
+[ "dependencies"."getrandom" ]
+"version" = "0.4"
+
+[ "dependencies"."hex" ]
+"version" = "0.4"
+
+[ "dependencies"."serde" ]
+"version" = "1"
+"features" = ["derive"]
+
+[ "dependencies"."serde_json" ]
+"version" = "1"
+
+[ "dependencies"."sha2" ]
+"version" = "0.10"
+
+[ "dependencies"."subtle" ]
+"version" = "2"
+
+[ "dependencies"."thiserror" ]
+"version" = "2"
+
+[ "dependencies"."tokio" ]
+"version" = "1"
+"features" = ["sync"]
+
+[ "dependencies"."zeroize" ]
+"version" = "1"
+
+[ "dependencies"."cordis-plugin-sdk" ]
+"path" = "../../../../cordis/cordis-plugin-sdk"
+
+[ "dev-dependencies" ]
+
+[ "dev-dependencies"."codeagent-plugin-session-management" ]
+"path" = "../../context-management/session-management"
+
+[ "dev-dependencies"."tempfile" ]
+"version" = "3"
+
+[ "dev-dependencies"."tokio" ]
+"version" = "1"
+"features" = ["macros", "rt", "time"]

@@ -2,8 +2,8 @@
 
 use super::{Screen, safe_line};
 use crate::{Result, command::request_id};
-use agent_client_sdk::{Client, ClientError};
-use agent_contracts::SubmitTurn;
+use core_contracts::SubmitTurn;
+use core_sdk::{Client, ClientError};
 use std::io::Write;
 
 const MAX_PENDING_SUBMISSIONS: usize = 64;

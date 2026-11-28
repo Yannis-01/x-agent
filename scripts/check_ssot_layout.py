@@ -1,0 +1,42 @@
+"""Validate the scoped Core layout against the reviewed CodeAgent Design SSOT."""
+import json
+from pathlib import Path
+import tomllib
+from check_plugin_boundaries import workspace_members
+ROOT=Path(__file__).resolve().parents[1]
+def check_layout(root, members=None):
+    root=root.resolve();data=json.loads((root/"contracts/core-plugins.json").read_text(encoding="utf-8"));problems=[]
+    entries=data["plugins"];ids=[entry["plugin_id"] for entry in entries]
+    if len(entries)!=28 or len(set(ids))!=28:problems.append("SSOT requires 28 unique logical plugin identities")
+    if len({entry["domain"] for entry in entries})!=8:problems.append("SSOT requires eight L1 domains")
+    expected={root/entry["directory"]:entry for entry in entries if entry["delivery"]!="reserved"}
+    reserved=[entry for entry in entries if entry["delivery"]=="reserved"]
+    if len(reserved)!=7:problems.append("Update the reviewed undelivered-capability baseline before changing the reserved set")
+    for directory in data["required_directories"]:
+        if not (root/directory).is_dir():problems.append(directory+": missing SSOT directory")
+    for domain in {entry["domain"] for entry in entries}:
+        if not (root/"crates/core/plugins"/domain).is_dir():problems.append(domain+": missing L1 directory")
+    actual={member.resolve():targets for member,targets in (workspace_members(root) if members is None else members)
+            if member.resolve().is_relative_to(root/"crates/core/plugins")}
+    for directory,entry in expected.items():
+        if directory not in actual:problems.append(entry["directory"]+": delivered L2 is not a Cargo workspace member");continue
+        manifest=tomllib.loads((directory/"Cargo.toml").read_text(encoding="utf-8"))
+        if manifest["package"]["name"]!=entry["package"]:problems.append(entry["directory"]+": package disagrees with the SSOT inventory")
+        metadata=manifest["package"].get("metadata",{}).get("codeagent",{})
+        if metadata.get("plugin_id")!=entry["plugin_id"] or metadata.get("logical_plugins")!=[entry["plugin_id"]]:problems.append(entry["directory"]+": one logical ID must own this L2 crate")
+        for file in ["src/plugin.rs","src/descriptor.rs","src/plugin/factory.rs","tests/plugin.rs","tests/contract.rs"]:
+            if not (directory/file).is_file():problems.append(entry["directory"]+"/"+file+": missing L2 entry")
+        for nested in directory.rglob("Cargo.toml"):
+            if nested.parent!=directory:problems.append(nested.relative_to(root).as_posix()+": nested implementation crate violates one L2 / one crate")
+    for directory in actual:
+        if directory not in expected:problems.append(directory.relative_to(root).as_posix()+": undeclared or reserved implementation member")
+    for entry in reserved:
+        if (root/entry["directory"]/"Cargo.toml").exists():problems.append(entry["directory"]+": reserved capability must not be represented by an empty implementation")
+    for legacy in ["plugins","commons","kernel","app","apps/codeagent-core","crates/core/runtime","codeagent-plugin-tutorial"]:
+        if (root/legacy).exists():problems.append(legacy+": obsolete Core implementation root")
+    return sorted(set(problems))
+if __name__=="__main__":
+    violations=check_layout(ROOT)
+    for violation in violations:print(violation)
+    if violations:raise SystemExit(1)
+    print("Core SSOT layout is valid: 28 logical IDs, 21 MVP crates, 7 explicitly reserved capabilities; cross-repository extraction remains separate.")

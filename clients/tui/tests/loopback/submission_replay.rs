@@ -24,7 +24,7 @@ async fn terminal_reuses_the_original_submission_after_reconnection_and_commits_
     let disconnect = Arc::new(Notify::new());
     let drop_first_stream = Arc::clone(&disconnect);
     let streams = Arc::new(AtomicUsize::new(0));
-    let router = agent_server::router(server).layer(middleware::from_fn(
+    let router = core_bootstrap::router(server).layer(middleware::from_fn(
         move |request: Request, next: middleware::Next| {
             let captured = Arc::clone(&captured);
             let committed = Arc::clone(&committed);
@@ -190,7 +190,7 @@ async fn terminal_releases_only_the_key_that_the_server_confirms_belongs_to_anot
     let captured = Arc::clone(&commands);
     let third = Arc::new(Notify::new());
     let third_arrival = Arc::clone(&third);
-    let router = agent_server::router(server).layer(middleware::from_fn(
+    let router = core_bootstrap::router(server).layer(middleware::from_fn(
         move |request: Request, next: middleware::Next| {
             let captured = Arc::clone(&captured);
             let third = Arc::clone(&third_arrival);

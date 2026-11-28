@@ -1,10 +1,10 @@
 //! 启动真实公开 HTTP 服务，通过标准输入驱动终端客户端。
 
-use agent_client_sdk::Client;
-use agent_contracts::{CreateSession, SessionId};
-use agent_server::ServerState;
-use agent_storage_sqlite::SqliteStore;
 use axum::{body::Body, extract::Request, middleware, response::Response};
+use codeagent_plugin_session_management::storage::SqliteStore;
+use core_bootstrap::ServerState;
+use core_contracts::{CreateSession, SessionId};
+use core_sdk::Client;
 use futures_util::StreamExt;
 use std::{
     io::{BufRead, BufReader, Write},
@@ -93,7 +93,7 @@ async fn terminal_submits_and_reads_committed_response_through_public_api() {
     let address = listener.local_addr().unwrap();
     let subscriptions = Arc::new(Mutex::new(Vec::new()));
     let stream_requests = subscriptions.clone();
-    let router = agent_server::router(server.clone()).layer(middleware::from_fn(
+    let router = core_bootstrap::router(server.clone()).layer(middleware::from_fn(
         move |request: Request, next: middleware::Next| {
             let first_stream = if request.uri().path().ends_with("/events/stream") {
                 let mut received = stream_requests.lock().unwrap();

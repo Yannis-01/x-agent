@@ -1,0 +1,42 @@
+
+[ "package" ]
+"name" = "core-contracts"
+"version" = "0.1.0"
+"edition" = "2024"
+"license" = "MIT"
+
+[ "lib" ]
+"path" = "src/lib.rs"
+
+[ "dependencies" ]
+
+[ "dependencies"."zeroize" ]
+"version" = "1"
+
+[ "dependencies"."thiserror" ]
+"version" = "2"
+
+[ "dependencies"."serde_json" ]
+"version" = "1"
+
+[ "dependencies"."serde_yaml" ]
+"version" = "0.9"
+
+[ "dependencies"."serde_path_to_error" ]
+"version" = "0.1"
+
+[ "dependencies"."sha2" ]
+"version" = "0.10"
+
+[ "dependencies"."semver" ]
+"version" = "1"
+
+[ "dependencies"."hex" ]
+"version" = "0.4"
+
+[ "dependencies"."serde" ]
+"version" = "1"
+"features" = ["derive"]
+
+[ "dependencies"."core-domain-events" ]
+"path" = "../core-domain-events"

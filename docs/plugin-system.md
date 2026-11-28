@@ -2,13 +2,13 @@
 
 ## 进程内插件与动态插件
 
-目标中 `KernelPlugin`、应用编排、可信能力、`PluginManagerPlugin` 及 Worker / WASI Host 都直接运行在 `cordis-kernel` 上。应用层通过 Service 组装本轮能力。最小 Kernel 可用模型接口独立执行纯文本 Turn，工具、记忆和模型后端可通过契约替换或增强。管理插件由启动入口挂载并随服务端发布，第三方代码通过 Worker / WASI 宿主接入。[系统逻辑视图](codeagent-architecture.md#35-系统逻辑视图)
+目标中 `KernelPlugin`、应用编排、可信能力、`PluginManagerPlugin` 及 Worker / WASI Host 都直接运行在 `cordis-rs` 上。应用层通过 Service 组装本轮能力。最小 Kernel 可用模型接口独立执行纯文本 Turn，工具、记忆和模型后端可通过契约替换或增强。管理插件由启动入口挂载并随服务端发布，第三方代码通过 Worker / WASI 宿主接入。[系统逻辑视图](codeagent-architecture.md#35-系统逻辑视图)
 
 ## 插件开发指南
 
 ### 内建插件接口
 
-服务端运行模块直接实现 `cordis-kernel` 的插件接口，声明必需和可选 Service，并将资源归属到自己的运行代次。应用编排从就绪 Service 选择实现，将能力绑定注入 `KernelPlugin`。Provider 可单选替换，工具和检索能力可按顺序组合。授权门禁和生产存储仍满足可信策略及恢复契约。
+服务端运行模块直接实现 `cordis-rs` 的插件接口，声明必需和可选 Service，并将资源归属到自己的运行代次。应用编排从就绪 Service 选择实现，将能力绑定注入 `KernelPlugin`。Provider 可单选替换，工具和检索能力可按顺序组合。授权门禁和生产存储仍满足可信策略及恢复契约。
 
 ### 动态插件包契约
 
@@ -315,7 +315,7 @@ Provider 只能切换到代码配置允许的备用实现。状态存储和 Poli
 
 SessionStore、TaskStateStore、EventStore、Policy 和核心 Kernel 不能通过普通状态面板停用。必须进入维护流程，完成依赖检查、活动 Turn 处理和二次确认后才能停用。
 
-**当前生产实现。** 可写服务通过自研 `cordis-kernel` 装配 SQLite、Policy、Kernel、应用编排、配置、恢复、接入、动态管理和宿主插件。Policy 发布应用层共享的 Capability Gateway，审批和托管副作用使用该实例。Kernel 依赖 SQLite 和 Policy，常规、在线换版及原生 Worker 调度均通过其工厂取得 Turn 执行器。服务退出时先排空调度，再按依赖逆序关闭 Fiber。
+**当前生产实现。** 可写服务通过自研 `cordis-rs` 装配 SQLite、Policy、Kernel、应用编排、配置、恢复、接入、动态管理和宿主插件。Policy 发布应用层共享的 Capability Gateway，审批和托管副作用使用该实例。Kernel 依赖 SQLite 和 Policy，常规、在线换版及原生 Worker 调度均通过其工厂取得 Turn 执行器。服务退出时先排空调度，再按依赖逆序关闭 Fiber。
 
 只读恢复保留 SQLite、校验后的事件读取和对外诊断接入。启动复核转入只读恢复时，服务卸载运行能力和授权插件，之后开放诊断。如果此时还存在待重新装配记录，服务保留该记录并拒绝本次启动。状态接口的 `observations.cordis` 返回 Fiber 计数，手动健康检查返回 Cordis 聚合结果。
 
