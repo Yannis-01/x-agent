@@ -1,7 +1,20 @@
-//! Raw event envelopes; session binding and replay policy are validated by consumers.
-
 use serde::{Deserialize, Deserializer, Serialize, Serializer, ser::SerializeMap};
 use serde_json::Value;
+
+#[derive(Serialize)]
+pub struct EventView {
+    pub event_id: String,
+    pub event_type: String,
+    pub event_version: i64,
+    pub session_id: String,
+    pub turn_id: Option<String>,
+    pub sequence: i64,
+    pub cursor: String,
+    pub durability: &'static str,
+    pub payload_json: Option<String>,
+    pub payload_digest: String,
+    pub occurred_at: String,
+}
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct EventEnvelope {

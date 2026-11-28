@@ -1,0 +1,11 @@
+[package]
+name = "core-openapi"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Versioned CodeAgent HTTP contracts and OpenAPI export"
+
+[dependencies]
+core-wire = { path = "../../wire/core-wire" }
+serde_json = "1"
+schemars = "1.2.3"
