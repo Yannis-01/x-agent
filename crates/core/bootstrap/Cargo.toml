@@ -99,6 +99,15 @@
 [ "dependencies"."hex" ]
 "version" = "0.4"
 
+[ "dependencies"."mime" ]
+"version" = "0.3"
+
+[ "dependencies"."form_urlencoded" ]
+"version" = "1"
+
+[ "dependencies"."percent-encoding" ]
+"version" = "2"
+
 [ "dependencies"."opentelemetry" ]
 "version" = "0.31"
 "default-features" = false

@@ -152,6 +152,7 @@ impl LocalService {
         stop: impl Future<Output = ()> + Send + 'static,
         start_scheduler: Option<LaunchScheduler>,
     ) -> io::Result<()> {
+        let startup_directory = std::env::current_dir().ok().map(Arc::from);
         let launcher_renewal_started = Instant::now();
         let edge = self
             .runtime
@@ -606,8 +607,13 @@ impl LocalService {
             .layer(Extension(manual_backup))
             .layer(Extension(session_exports))
             .layer(Extension(diagnostics))
+            .layer(middleware::from_fn_with_state(
+                startup_directory,
+                crate::http_request_directory::resolve,
+            ))
             .layer(middleware::from_fn_with_state(access, access::check))
             .layer(middleware::from_fn(crate::http_errors::catch_panic))
+            .layer(middleware::from_fn(crate::http_charset::ensure_utf8))
             .layer(middleware::from_fn_with_state(
                 diagnostic_metrics,
                 diagnostics::metrics::observe,

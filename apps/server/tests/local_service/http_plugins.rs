@@ -1,5 +1,5 @@
 use super::{TOKEN, get, loopback, request};
-use agent_plugin_http::{ApiError, ApiErrorCode, HttpRegistrar};
+use agent_plugin_http::{ApiError, ApiErrorCode, HttpRegistrar, RequestDirectory};
 use axum::{
     extract::{OriginalUri, Path},
     http::{Method, StatusCode},
@@ -77,6 +77,22 @@ impl Plugin for WebhookPlugin {
                 Err::<StatusCode, _>(error)
             },
         )?;
+        http.register(
+            &ctx,
+            Method::GET,
+            "/plugin-directory",
+            |directory: RequestDirectory| async move {
+                directory.as_path().to_string_lossy().into_owned()
+            },
+        )?;
+        http.register(
+            &ctx,
+            Method::GET,
+            "/plugin-directory/{session}",
+            |directory: RequestDirectory| async move {
+                directory.as_path().to_string_lossy().into_owned()
+            },
+        )?;
         if *fail {
             return Err(io::Error::other("test initialization failed"));
         }
@@ -89,6 +105,7 @@ impl Plugin for WebhookPlugin {
 #[tokio::test]
 async fn http_routes_follow_a_cordis_plugin_on_the_running_listener() {
     let directory = tempfile::tempdir().unwrap();
+    const SESSION: &str = "01234567-89ab-cdef-0123-456789abcdef";
     let mut service = LocalService::open(directory.path(), loopback(), TOKEN)
         .await
         .unwrap();
@@ -178,6 +195,57 @@ async fn http_routes_follow_a_cordis_plugin_on_the_running_listener() {
     let wrong_method = request(addr, "POST", "/health", &authorized, "").await;
     assert!(wrong_method.contains(r#""code":"invalid_request""#));
     assert!(wrong_method.to_ascii_lowercase().contains("allow:"));
+
+    let expected = std::env::current_dir().unwrap().join("explicit");
+    let query = get(
+        addr,
+        "/plugin-directory?directory=explicit&workspace=ignored",
+        &authorized,
+    )
+    .await;
+    assert!(query.starts_with("HTTP/1.1 200"));
+    assert!(query.ends_with(expected.to_str().unwrap()));
+    let headers = format!("{authorized}x-codeagent-directory: some%20directory\r\n");
+    let header = get(addr, "/plugin-directory?workspace=ignored", &headers).await;
+    assert!(header.starts_with("HTTP/1.1 200"));
+    assert!(
+        header.ends_with(
+            std::env::current_dir()
+                .unwrap()
+                .join("some directory")
+                .to_str()
+                .unwrap()
+        )
+    );
+    let workspace = get(
+        addr,
+        "/plugin-directory?workspace=directory-test",
+        &authorized,
+    )
+    .await;
+    assert!(workspace.starts_with("HTTP/1.1 200"));
+    let startup_directory = std::env::current_dir().unwrap();
+    assert!(workspace.ends_with(startup_directory.to_str().unwrap()));
+    let session = get(addr, &format!("/plugin-directory/{SESSION}"), &authorized).await;
+    assert!(session.starts_with("HTTP/1.1 200"));
+    assert!(session.ends_with(startup_directory.to_str().unwrap()));
+    let invalid = get(
+        addr,
+        "/plugin-directory?directory=%2e%2e%2foutside",
+        &authorized,
+    )
+    .await;
+    assert!(invalid.starts_with("HTTP/1.1 400"));
+    assert!(invalid.contains(r#""code":"invalid_request""#));
+    let unrelated = request(
+        addr,
+        "POST",
+        "/webhook/github?directory=..",
+        &authorized,
+        "",
+    )
+    .await;
+    assert!(unrelated.starts_with("HTTP/1.1 400"));
 
     let restart = {
         let fiber = fiber.clone();
