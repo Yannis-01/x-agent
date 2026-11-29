@@ -1,7 +1,7 @@
 use super::{TOKEN, get, loopback, request};
-use agent_plugin_http::HttpRegistrar;
+use agent_plugin_http::{ApiError, ApiErrorCode, HttpRegistrar};
 use axum::{
-    extract::Path,
+    extract::{OriginalUri, Path},
     http::{Method, StatusCode},
 };
 use cordis_rs::{ApplyContext, FiberState, InjectSpec, Plugin};
@@ -56,6 +56,27 @@ impl Plugin for WebhookPlugin {
         http.register(&ctx, Method::GET, "/webhook-missing-text", || async {
             (StatusCode::NOT_FOUND, "plugin resource missing")
         })?;
+        http.register(&ctx, Method::GET, "/webhook-missing-api", || async {
+            Err::<StatusCode, _>(ApiError::not_found(
+                "webhook.record_not_found",
+                "Webhook record not found",
+            ))
+        })?;
+        http.register(
+            &ctx,
+            Method::GET,
+            "/api/v2/workspaces/{id}",
+            |OriginalUri(uri): OriginalUri| async move {
+                let error = ApiError::new(
+                    StatusCode::NOT_FOUND,
+                    ApiErrorCode::NotFound,
+                    "Workspace not found",
+                )
+                .unwrap()
+                .with_request_path(uri.path());
+                Err::<StatusCode, _>(error)
+            },
+        )?;
         if *fail {
             return Err(io::Error::other("test initialization failed"));
         }
@@ -132,6 +153,28 @@ async fn http_routes_follow_a_cordis_plugin_on_the_running_listener() {
     let missing_text = get(addr, "/webhook-missing-text", &authorized).await;
     assert!(missing_text.starts_with("HTTP/1.1 404"));
     assert!(missing_text.ends_with("plugin resource missing"));
+    let api_error = get(addr, "/webhook-missing-api", &authorized).await;
+    assert!(api_error.starts_with("HTTP/1.1 404"));
+    let (_, body) = api_error.split_once("\r\n\r\n").unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(body).unwrap(),
+        serde_json::json!({"error": {
+            "code": "not_found",
+            "error_code": "webhook.record_not_found",
+            "message": "Webhook record not found"
+        }})
+    );
+    let missing_workspace = get(addr, "/api/v2/workspaces/missing", &authorized).await;
+    assert!(missing_workspace.starts_with("HTTP/1.1 404"));
+    let (_, body) = missing_workspace.split_once("\r\n\r\n").unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(body).unwrap(),
+        serde_json::json!({"error": {
+            "code": "not_found",
+            "error_code": "workspace.not_found",
+            "message": "Workspace not found"
+        }})
+    );
     let wrong_method = request(addr, "POST", "/health", &authorized, "").await;
     assert!(wrong_method.contains(r#""code":"invalid_request""#));
     assert!(wrong_method.to_ascii_lowercase().contains("allow:"));

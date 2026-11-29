@@ -52,6 +52,9 @@ dependencies = [
  "axum",
  "cordis-rs",
  "matchit",
+ "serde",
+ "serde_json",
+ "tokio",
  "tower",
 ]
 

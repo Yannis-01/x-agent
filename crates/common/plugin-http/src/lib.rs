@@ -1,5 +1,8 @@
 //! HTTP routes contributed by trusted, in-process Cordis plugins.
 
+mod api_error;
+pub use api_error::{ApiError, ApiErrorCode, InvalidApiError};
+
 use axum::{
     Router,
     extract::Request,
