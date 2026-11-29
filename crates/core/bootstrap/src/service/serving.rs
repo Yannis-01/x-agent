@@ -582,9 +582,15 @@ impl LocalService {
             .merge(ui::router())
             .merge(hot_profile::routes())
             .merge(model_credential_routes)
+            .method_not_allowed_fallback(crate::http_errors::method_not_allowed)
             .fallback(move |request: axum::extract::Request| {
                 let routes = plugin_http.clone();
-                async move { routes.dispatch(request).await }
+                async move {
+                    routes
+                        .dispatch_if_matched(request)
+                        .await
+                        .unwrap_or_else(crate::http_errors::route_not_found)
+                }
             })
             .layer(Extension(self.runtime.health_observer()))
             .layer(Extension(
@@ -601,6 +607,7 @@ impl LocalService {
             .layer(Extension(session_exports))
             .layer(Extension(diagnostics))
             .layer(middleware::from_fn_with_state(access, access::check))
+            .layer(middleware::from_fn(crate::http_errors::catch_panic))
             .layer(middleware::from_fn_with_state(
                 diagnostic_metrics,
                 diagnostics::metrics::observe,

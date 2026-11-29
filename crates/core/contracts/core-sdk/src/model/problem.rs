@@ -7,12 +7,13 @@ use serde_json::Value;
 use std::fmt;
 
 #[derive(Clone, Debug, Deserialize)]
-#[serde(from = "WireProblem")]
+#[serde(from = "WireErrorResponse")]
 pub struct ProblemDetails {
     pub error_type: String,
     pub title: String,
     pub status: u16,
     pub code: String,
+    pub error_code: Option<String>,
     pub detail: String,
     pub instance: Option<String>,
     pub request_id: Option<String>,
@@ -93,6 +94,22 @@ impl fmt::Debug for CursorReset {
 }
 
 #[derive(Deserialize)]
+#[serde(untagged)]
+enum WireErrorResponse {
+    Problem(WireProblem),
+    Envelope { error: WireProblem },
+}
+
+impl From<WireErrorResponse> for ProblemDetails {
+    fn from(wire: WireErrorResponse) -> Self {
+        match wire {
+            WireErrorResponse::Problem(problem)
+            | WireErrorResponse::Envelope { error: problem } => problem.into(),
+        }
+    }
+}
+
+#[derive(Deserialize)]
 struct WireProblem {
     #[serde(rename = "type", default)]
     error_type: String,
@@ -101,7 +118,8 @@ struct WireProblem {
     #[serde(default)]
     status: u16,
     code: String,
-    #[serde(default)]
+    error_code: Option<String>,
+    #[serde(default, alias = "message")]
     detail: String,
     instance: Option<String>,
     request_id: Option<String>,
@@ -135,6 +153,7 @@ impl From<WireProblem> for ProblemDetails {
             title: wire.title,
             status: wire.status,
             code: wire.code,
+            error_code: wire.error_code,
             detail: wire.detail,
             instance: wire.instance,
             request_id: wire.request_id,

@@ -1,12 +1,12 @@
 use super::{TOKEN, get, loopback, request};
-use core_contracts::PluginId;
 use agent_plugin_http::HttpRegistrar;
-use core_bootstrap::LocalService;
 use axum::{
     extract::Path,
     http::{Method, StatusCode},
 };
 use cordis_rs::{ApplyContext, FiberState, InjectSpec, Plugin};
+use core_bootstrap::LocalService;
+use core_contracts::PluginId;
 use std::{convert::Infallible, io, sync::Arc, time::Duration};
 use tokio::{
     sync::{Notify, Semaphore, oneshot},
@@ -46,6 +46,15 @@ impl Plugin for WebhookPlugin {
         )?;
         http.register(&ctx, Method::POST, "/health", || async {
             StatusCode::NO_CONTENT
+        })?;
+        http.register(&ctx, Method::GET, "/webhook-missing", || async {
+            (
+                StatusCode::NOT_FOUND,
+                axum::Json(serde_json::json!({"plugin": "missing"})),
+            )
+        })?;
+        http.register(&ctx, Method::GET, "/webhook-missing-text", || async {
+            (StatusCode::NOT_FOUND, "plugin resource missing")
         })?;
         if *fail {
             return Err(io::Error::other("test initialization failed"));
@@ -117,6 +126,16 @@ async fn http_routes_follow_a_cordis_plugin_on_the_running_listener() {
     );
     assert!(get(addr, "/health", "").await.starts_with("HTTP/1.1 200"));
 
+    let missing = get(addr, "/webhook-missing", &authorized).await;
+    assert!(missing.starts_with("HTTP/1.1 404"));
+    assert!(missing.ends_with(r#"{"plugin":"missing"}"#));
+    let missing_text = get(addr, "/webhook-missing-text", &authorized).await;
+    assert!(missing_text.starts_with("HTTP/1.1 404"));
+    assert!(missing_text.ends_with("plugin resource missing"));
+    let wrong_method = request(addr, "POST", "/health", &authorized, "").await;
+    assert!(wrong_method.contains(r#""code":"invalid_request""#));
+    assert!(wrong_method.to_ascii_lowercase().contains("allow:"));
+
     let restart = {
         let fiber = fiber.clone();
         tokio::spawn(async move { fiber.restart().await })
@@ -137,11 +156,10 @@ async fn http_routes_follow_a_cordis_plugin_on_the_running_listener() {
             .starts_with("HTTP/1.1 200")
     );
     assert!(fiber.dispose().await.unwrap().cleanup_failures.is_empty());
-    assert!(
-        request(addr, "POST", path, &authorized, "")
-            .await
-            .starts_with("HTTP/1.1 404")
-    );
+    let response = request(addr, "POST", path, &authorized, "").await;
+    assert!(response.starts_with("HTTP/1.1 404"));
+    assert!(response.contains("application/json; charset=utf-8"));
+    assert!(response.contains(r#""error_code":"server.route_not_found""#));
 
     stop.send(()).unwrap();
     timeout(Duration::from_secs(5), serve)

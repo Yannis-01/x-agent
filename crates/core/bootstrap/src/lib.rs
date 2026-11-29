@@ -25,6 +25,7 @@ mod browser_socket;
 pub mod desktop_notifications;
 pub mod device_credentials;
 mod events;
+mod http_errors;
 mod memory_ranker;
 mod models;
 mod notifications;

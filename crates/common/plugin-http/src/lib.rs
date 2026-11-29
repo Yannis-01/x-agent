@@ -69,6 +69,13 @@ impl PluginHttpRoutes {
     }
 
     pub async fn dispatch(&self, request: Request) -> Response {
+        self.dispatch_if_matched(request)
+            .await
+            .unwrap_or_else(|| StatusCode::NOT_FOUND.into_response())
+    }
+
+    /// Distinguishes a missing route from an HTTP response returned by a plugin.
+    pub async fn dispatch_if_matched(&self, request: Request) -> Option<Response> {
         let router = self
             .0
             .lock()
@@ -76,12 +83,9 @@ impl PluginHttpRoutes {
             .get(request.method())
             .and_then(|routes| active_router(routes, request.uri().path()));
 
-        match router {
-            Some(router) => match router.oneshot(request).await {
-                Ok(response) => response,
-                Err(never) => match never {},
-            },
-            None => StatusCode::NOT_FOUND.into_response(),
+        match router?.oneshot(request).await {
+            Ok(response) => Some(response),
+            Err(never) => match never {},
         }
     }
 }
