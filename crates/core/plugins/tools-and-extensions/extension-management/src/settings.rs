@@ -1,28 +1,22 @@
 //! Workspace settings owned by this plugin.
 use core_contracts::settings::*;
 
-fn fields() -> Vec<FieldSpec> {
-    vec![
-        FieldSpec::object("hooks").open(),
-        FieldSpec::boolean("disableAllHooks"),
-        FieldSpec::array("allowedHttpHookUrls"),
-        FieldSpec::array("allowedChannelPlugins"),
-        FieldSpec::boolean("channelsEnabled"),
-    ]
+fn fields() -> &'static [FieldSpec] {
+    static FIELDS: std::sync::LazyLock<Vec<FieldSpec>> = std::sync::LazyLock::new(|| {
+        let mut fields = declared_fields(include_str!("settings_fields.json"));
+        // The marketplace allowlist and denylist use exactly the same source variants.
+        let mut blocked = fields
+            .iter()
+            .find(|f| f.path == "strictKnownMarketplaces")
+            .expect("marketplace declaration")
+            .clone();
+        blocked.path = "blockedMarketplaces".into();
+        fields.push(blocked);
+        fields
+    });
+    &FIELDS
 }
 
 pub fn registration() -> Registration {
-    Registration::new(crate::PLUGIN_ID, fields()).with_validator("extension/1", |source, values| {
-        let mut errors = validate_registered_fields(&fields(), source, values);
-        if let Some(events) = values.get("hooks").and_then(|v| v.as_object()) {
-            if events.values().any(|v| !v.is_null() && !v.is_array()) {
-                errors.push(FieldDiagnostic {
-                    source,
-                    path: "hooks".into(),
-                    message: "hook events must contain arrays".into(),
-                });
-            }
-        }
-        errors
-    })
+    Registration::new(crate::PLUGIN_ID, fields().iter().cloned())
 }

@@ -78,7 +78,12 @@ impl FieldCatalog {
                     "A private setting cannot be edited through this endpoint".into(),
                 ));
             }
-            if r.public_projection.is_some() {
+            if r.public_projection.is_some()
+                || self
+                    .entries
+                    .values()
+                    .any(|e| e.owner == owner && e.field.shape.is_some())
+            {
                 let hidden = |doc: &Document| {
                     hidden_fields(
                         &Value::Object(self.owner_view(r, doc, true)),
@@ -122,6 +127,17 @@ fn hidden_fields(raw: &Value, visible: Option<&Value>) -> Option<Value> {
                 .iter()
                 .filter_map(|(key, value)| {
                     hidden_fields(value, b.get(key)).map(|h| (key.clone(), h))
+                })
+                .collect();
+            (!hidden.is_empty()).then_some(Value::Object(hidden))
+        }
+        (Value::Array(a), Some(Value::Array(b))) if a.len() == b.len() => {
+            let hidden: Document = a
+                .iter()
+                .zip(b)
+                .enumerate()
+                .filter_map(|(i, (item, visible))| {
+                    hidden_fields(item, Some(visible)).map(|v| (i.to_string(), v))
                 })
                 .collect();
             (!hidden.is_empty()).then_some(Value::Object(hidden))
@@ -181,12 +197,19 @@ impl Change<'_> {
             .entries
             .values()
             .any(|e| !below(ancestor, &e.path) && e.path != ancestor && overlaps(&e.storage))
-            || self
-                .catalog
-                .registrations
-                .values()
-                .filter_map(|r| r.compat.as_ref())
-                .any(|rule| rule.path_pairs.iter().any(|(old, _)| overlaps(old)))
+            || self.catalog.registrations.values().any(|r| {
+                r.compat.as_ref().is_some_and(|rule| {
+                    rule.path_pairs.iter().any(|(old, _)| {
+                        let current_object = r.legacy_kinds.contains_key(old)
+                            && self
+                                .catalog
+                                .entries
+                                .get(ancestor)
+                                .is_some_and(|e| e.storage == *old);
+                        !current_object && overlaps(old)
+                    })
+                })
+            })
     }
 
     fn patch(&mut self, parent: &str, patch: &Document) -> Result<(), SettingsError> {
@@ -348,7 +371,15 @@ impl Change<'_> {
             .compat
             .iter()
             .flat_map(|c| &c.path_pairs)
-            .filter(|(_, new)| storages.contains(new))
+            .filter(|(old, new)| {
+                storages.contains(new)
+                    && (!self.catalog.registrations[&owner]
+                        .legacy_kinds
+                        .contains_key(old)
+                        || self.catalog.registrations[&owner]
+                            .legacy_value(old, get(&self.candidate, old))
+                            .is_some())
+            })
             .map(|(old, _)| old.clone())
             .collect();
         for physical in storages.iter().chain(old.iter()) {

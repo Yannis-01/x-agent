@@ -1,0 +1,128 @@
+{
+  "$schema": {"type": "string", "enum": ["https://json.schemastore.org/codeagent-settings.json", ""]},
+  "fileSuggestion": {
+    "type": "object",
+    "properties": {"type": {"type": "string", "enum": ["command"]}, "command": {"type": "string"}},
+    "required": ["type", "command"]
+  },
+  "fileSuggestionSearch": {
+    "type": "object",
+    "properties": {
+      "exclude": {"type": "array", "items": {"type": "string"}},
+      "allow": {"type": "array", "items": {"type": "string"}},
+      "followSymlinks": {"type": "boolean"}
+    }
+  },
+  "respectGitignore": {"type": "boolean", "default": true},
+  "winpet": {
+    "type": "object",
+    "properties": {
+      "enabled": {"type": "boolean"},
+      "endpoint": {
+        "type": "object",
+        "properties": {"port": {"type": "integer"}, "token": {"type": "string", "writeOnly": true}},
+        "required": ["port", "token"]
+      }
+    }
+  },
+  "defaultShell": {"type": "string", "enum": ["bash", "powershell"]},
+  "statusLine": {
+    "type": "object",
+    "properties": {
+      "type": {"type": "string", "enum": ["command"]},
+      "command": {"type": "string"},
+      "padding": {"type": "number"}
+    },
+    "required": ["type", "command"]
+  },
+  "outputStyle": {"type": "string"},
+  "language": {"type": "string"},
+  "spinnerTipsEnabled": {"type": "boolean"},
+  "spinnerVerbs": {
+    "type": "object",
+    "properties": {
+      "mode": {"type": "string", "enum": ["append", "replace"]},
+      "verbs": {"type": "array", "items": {"type": "string"}}
+    },
+    "required": ["mode", "verbs"]
+  },
+  "spinnerTipsOverride": {
+    "type": "object",
+    "properties": {"excludeDefault": {"type": "boolean"}, "tips": {"type": "array", "items": {"type": "string"}}},
+    "required": ["tips"]
+  },
+  "syntaxHighlightingDisabled": {"type": "boolean"},
+  "terminalTitleFromRename": {"type": "boolean"},
+  "promptSuggestionEnabled": {"type": "boolean"},
+  "showClearContextOnPlanAccept": {"type": "boolean"},
+  "companyAnnouncements": {"type": "array", "items": {"type": "string"}},
+  "autoUpdatesChannel": {"type": "string", "enum": ["latest", "stable"]},
+  "disableDeepLinkRegistration": {"type": "string", "enum": ["disable"]},
+  "minimumVersion": {"type": "string"},
+  "prefersReducedMotion": {"type": "boolean"},
+  "componentCheck": {
+    "anyOf": [
+      {"type": "boolean"},
+      {
+        "type": "object",
+        "properties": {
+          "enabled": {"type": "boolean"},
+          "skills": {"type": "boolean"},
+          "commands": {"type": "boolean"},
+          "mcpServers": {"type": "boolean"},
+          "agents": {"type": "boolean"},
+          "plugins": {"type": "boolean"}
+        },
+        "required": ["enabled"]
+      }
+    ]
+  },
+  "showThinkingSummaries": {"type": "boolean"},
+  "sshConfigs": {
+    "type": "array",
+    "items": {
+      "type": "object",
+      "properties": {
+        "id": {"type": "string"},
+        "name": {"type": "string"},
+        "sshHost": {"type": "string"},
+        "sshPort": {"type": "integer"},
+        "sshIdentityFile": {"type": "string"},
+        "startDirectory": {"type": "string"}
+      },
+      "required": ["id", "name", "sshHost"]
+    }
+  },
+  "promptOptimizer": {
+    "type": "object",
+    "properties": {
+      "enabled": {"type": "boolean"},
+      "timeoutMs": {"type": "integer"},
+      "maxOutputChars": {"type": "integer"},
+      "telemetryEnabled": {"type": "boolean"},
+      "includeRecentConversation": {"type": "boolean"},
+      "recentConversationTurns": {"type": "integer"},
+      "shortcut": {"type": "string"}
+    }
+  },
+  "desktopNotificationsEnabled": {"type": "boolean"},
+  "opencodeCompat": {"type": "boolean"},
+  "claudeCompat": {"type": "boolean"},
+  "agentsCompat": {"type": "boolean"},
+  "scrollSpeed": {"type": "number"},
+  "scrollAccelMultiplier": {"type": "number"},
+  "timezone": {"type": "string"},
+  "autoupdate": {"anyOf": [{"type": "boolean"}, {"type": "string", "enum": ["notify"]}]},
+  "username": {"type": "string"},
+  "experimental": {
+    "type": "object",
+    "properties": {
+      "disable_paste_summary": {"type": "boolean"},
+      "batch_tool": {"type": "boolean"},
+      "openTelemetry": {"type": "boolean"},
+      "primary_tools": {"type": "array", "items": {"type": "string"}},
+      "continue_loop_on_deny": {"type": "boolean"},
+      "mcp_timeout": {"type": "integer"}
+    }
+  }
+}

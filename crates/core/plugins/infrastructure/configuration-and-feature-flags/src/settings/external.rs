@@ -8,6 +8,7 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
+use tokio::task::JoinSet;
 
 pub type ChangeFuture<'a> = Pin<Box<dyn Future<Output = Result<i32, String>> + Send + 'a>>;
 pub trait ChangeHook: Send + Sync {
@@ -20,7 +21,7 @@ pub(super) struct Observation {
     rejected: bool,
 }
 
-fn same_disk(a: &Disk, b: &Disk) -> bool {
+pub(super) fn same_disk(a: &Disk, b: &Disk) -> bool {
     match (a, b) {
         (Disk::Present(_, a), Disk::Present(_, b)) => a == b,
         _ => a == b,
@@ -39,12 +40,28 @@ impl SettingsEngine {
     }
     /// Force a disk verification; content still passes the normal hook before publication.
     pub async fn refresh_external(&self) -> Result<(), SettingsError> {
-        self.scan(true).await
+        let (global, layers) = tokio::join!(self.poll_global(), async {
+            let mut reviews = JoinSet::new();
+            self.schedule_reviews(true, &mut reviews).await?;
+            let mut result = Ok(());
+            while let Some(next) = reviews.join_next().await {
+                let next = next
+                    .map_err(|e| SettingsError::Unavailable(e.to_string()))
+                    .and_then(|r| r);
+                if result.is_ok() {
+                    result = next;
+                }
+            }
+            result
+        });
+        layers.and(global)
     }
 
-    pub(crate) async fn scan(&self, force: bool) -> Result<(), SettingsError> {
-        let _scan = self.inner.scan_gate.lock().await;
-        let mut first_error = None;
+    pub(crate) async fn schedule_reviews(
+        &self,
+        force: bool,
+        reviews: &mut JoinSet<Result<(), SettingsError>>,
+    ) -> Result<(), SettingsError> {
         let engine = self.clone();
         let batch = blocking(move || Ok(engine.watch_batch(force))).await?;
         for file in self.workspace_files() {
@@ -57,16 +74,25 @@ impl SettingsEngine {
                 None if self.state().observed.get(path).is_some_and(|o| !o.rejected) => false,
                 None => continue,
             };
-            if let Err(e) = self.inspect(file, stable).await {
-                first_error.get_or_insert(e);
+            let gate = self.review_gate(path);
+            let engine = self.clone();
+            if force {
+                reviews.spawn(async move {
+                    let _review = gate.lock_owned().await;
+                    engine.inspect(file, stable).await
+                });
+            } else if let Ok(permit) = gate.try_lock_owned() {
+                reviews.spawn(async move {
+                    let _review = permit;
+                    engine.inspect(file, stable).await
+                });
+            } else {
+                // A native notification may already have been drained. Retain it
+                // for the next tick while this path alone is waiting for its hook.
+                self.retry_review(path, stable);
             }
         }
-        if batch.poll_global
-            && let Err(e) = self.poll_global().await
-        {
-            first_error.get_or_insert(e);
-        }
-        first_error.map_or(Ok(()), Err)
+        Ok(())
     }
 
     async fn inspect(&self, file: FileLayer, force: bool) -> Result<(), SettingsError> {
@@ -80,6 +106,9 @@ impl SettingsEngine {
         let disk = blocking(move || Ok(read_disk(&reader))).await?;
         {
             let mut state = self.state();
+            if !state.records.contains_key(&path) {
+                return Ok(());
+            }
             if state
                 .records
                 .get(&path)

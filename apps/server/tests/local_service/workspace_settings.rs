@@ -280,8 +280,17 @@ async fn one_service_scopes_workspace_notifications_and_managed_children() {
             )
             .unwrap();
     }
+    store
+        .create_workspace(
+            "B-alias",
+            "local-user",
+            temp.path().join("B").join(".").to_str().unwrap(),
+            "policy",
+            "2026-11-01T00:00:00Z",
+        )
+        .unwrap();
     drop(store);
-    let service = LocalService::open(&temp.path().join("state"), loopback(), TOKEN)
+    let mut service = LocalService::open(&temp.path().join("state"), loopback(), TOKEN)
         .await
         .unwrap();
     let input = |doc: Option<Value>| WorkspaceSettingsInput {
@@ -289,6 +298,7 @@ async fn one_service_scopes_workspace_notifications_and_managed_children() {
         flag_document: doc.map(|v| v.as_object().unwrap().clone()),
         ..Default::default()
     };
+    service.configure_workspace_settings(input(None)).unwrap();
     let a = service
         .bind_workspace_settings(
             "A",
@@ -298,6 +308,33 @@ async fn one_service_scopes_workspace_notifications_and_managed_children() {
         )
         .unwrap();
     let b = service.bind_workspace_settings("B", input(None)).unwrap();
+    let previous_b = b;
+    let mut without_flags = Command::new("codeagent-server");
+    assert!(
+        service
+            .prepare_settings_child(&previous_b, &mut without_flags)
+            .await
+            .unwrap()
+            .path()
+            .is_none()
+    );
+    assert!(
+        without_flags
+            .get_envs()
+            .any(|(k, v)| k == "CODEAGENT3_FLAG_SETTINGS_PATH" && v == Some(OsStr::new("")))
+    );
+    let closed = service.watch_workspace_settings(&previous_b).unwrap();
+    let b = service
+        .bind_workspace_settings("B", input(Some(json!({"topP":0.75}))))
+        .unwrap();
+    assert_ne!(b, previous_b);
+    service.close_workspace_settings(&previous_b);
+    assert!(closed.has_changed().is_err());
+    assert!(service.watch_workspace_settings(&previous_b).is_err());
+    let alias = service
+        .bind_workspace_settings("B-alias", input(Some(json!({"model":"discarded"}))))
+        .unwrap();
+    service.close_workspace_settings(&alias);
     let mut watch_a = service.watch_workspace_settings(&a).unwrap();
     let mut watch_b = service.watch_workspace_settings(&b).unwrap();
     let mut child_a = Command::new("codeagent-server");
@@ -319,21 +356,26 @@ async fn one_service_scopes_workspace_notifications_and_managed_children() {
         asset.path().unwrap().as_os_str()
     );
     let mut child_b = Command::new("codeagent-server");
-    assert!(
-        service
-            .prepare_settings_child(&b, &mut child_b)
-            .await
-            .unwrap()
-            .path()
-            .is_none()
-    );
-    assert_eq!(env(&child_b, "CODEAGENT3_FLAG_SETTINGS_PATH").unwrap(), "");
+    let child_b_file = service
+        .prepare_settings_child(&b, &mut child_b)
+        .await
+        .unwrap();
+    assert!(child_b_file.path().unwrap().is_file());
     let addr = service.local_addr().unwrap();
     let (stop, end) = oneshot::channel::<()>();
     let serving = tokio::spawn(service.serve_until(async {
         let _ = end.await;
     }));
     let client = core_sdk::Client::connect(addr, Some(TOKEN)).await.unwrap();
+    let alias_view = client
+        .update_config(
+            core_sdk::ConfigTarget::Workspace("B-alias"),
+            &Default::default(),
+        )
+        .await
+        .unwrap();
+    assert_ne!(alias_view.get("model"), Some(&json!("discarded")));
+    assert_ne!(alias_view.get("topP"), Some(&json!(0.75)));
     let r = client
         .update_config(
             core_sdk::ConfigTarget::Workspace("B"),
@@ -342,6 +384,7 @@ async fn one_service_scopes_workspace_notifications_and_managed_children() {
         .await
         .unwrap();
     assert_eq!(r["model"], "B-model");
+    assert_eq!(r["topP"], 0.75);
     tokio::time::timeout(Duration::from_secs(3), watch_b.changed())
         .await
         .unwrap()
@@ -450,11 +493,65 @@ async fn configuration_scope_is_distinct_and_validation_needs_launcher() {
             .await
             .starts_with("HTTP/1.1 200")
     );
-    assert!(
-        get(addr, "/api/v1/global/config", "")
-            .await
-            .starts_with("HTTP/1.1 401")
-    );
+    for path in ["/api/v1/global/config", "/api/v2/config/validation"] {
+        assert_eq!(
+            body(&get(addr, path, "").await, 401)["error"]["error_code"],
+            "auth.invalid_request"
+        );
+    }
     stop.send(()).unwrap();
     serving.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn default_workspace_respects_existing_foreign_root() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    fs::create_dir_all(root.join("state/db")).unwrap();
+    let store = codeagent_plugin_session_management::storage::SqliteStore::open(
+        &root.join("state/db/codeagent.sqlite"),
+    )
+    .unwrap();
+    store
+        .create_workspace("private", "other", ".", "policy", "2026-11-01T00:00:00Z")
+        .unwrap();
+    drop(store);
+    let (_server, addr) = start(root, "{}", "project");
+    let headers = format!("Authorization: Bearer {TOKEN}\r\nContent-Type: application/json\r\n");
+    for path in ["/api/v1/config", "/api/v2/config?directory=."] {
+        assert_eq!(
+            body(
+                &request(addr, "PATCH", path, &headers, r#"{"model":"changed"}"#).await,
+                404
+            )["error"]["error_code"],
+            "config.workspace_not_found"
+        );
+    }
+    assert!(!root.join(".cac").exists());
+}
+
+#[tokio::test]
+async fn diagnostics_identifies_each_file_with_the_same_field_error() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    for dir in ["user", ".cac"] {
+        fs::create_dir(root.join(dir)).unwrap();
+        fs::write(root.join(dir).join("settings.json"), r#"{"temperature":3}"#).unwrap();
+    }
+    let (_server, addr) = start(root, "{}", "user,project");
+    let headers = format!("Authorization: Bearer {TOKEN}\r\n");
+    let validation = body(&get(addr, "/api/v2/config/validation", &headers).await, 200);
+    let files: std::collections::BTreeSet<_> = validation["errors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|issue| issue["path"] == "temperature")
+        .filter_map(|issue| issue["file"].as_str().map(std::path::PathBuf::from))
+        .collect();
+    for dir in ["user", ".cac"] {
+        assert!(
+            files.contains(&root.join(dir).join("settings.json").canonicalize().unwrap()),
+            "{validation}"
+        );
+    }
 }

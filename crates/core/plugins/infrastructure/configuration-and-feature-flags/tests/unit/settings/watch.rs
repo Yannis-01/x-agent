@@ -74,7 +74,7 @@ fn missing_parent_replacement_updates_native_subscriptions() {
 }
 
 #[test]
-fn fallback_polling_global_interval_and_delete_grace() {
+fn fallback_polling_interval_and_delete_grace() {
     let temp = tempdir().unwrap();
     let root = fs::canonicalize(temp.path()).unwrap();
     let file = root.join("absent");
@@ -83,16 +83,15 @@ fn fallback_polling_global_interval_and_delete_grace() {
     let now = Instant::now();
     let first = watch.batch(false, now);
     assert_eq!(first.files.get(&file), Some(&false)); // fallback uses content review
-    assert!(first.poll_global);
     assert!(
-        !watch
+        watch
             .batch(false, now + Duration::from_millis(400))
-            .poll_global
+            .files
+            .is_empty()
     );
     watch.event(now, &file);
     let before = watch.batch(false, now + STABLE);
     assert!(before.files.is_empty());
-    assert!(before.poll_global);
     assert_eq!(
         watch.batch(false, now + DELETE_GRACE).files.get(&file),
         Some(&true)

@@ -1,0 +1,246 @@
+//! Serializable value shapes used by the built-in owners and the schema exporter.
+//! Fixed object properties become ordinary catalog paths. Keyed maps, item types
+//! and union branches remain attached to their field so dynamic keys stay literal.
+use super::{FieldSpec, FieldType, validation::is_integer};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{collections::BTreeMap, sync::Arc};
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ValueShape {
+    #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
+    kind: Option<FieldType>,
+    #[serde(rename = "enum", default, skip_serializing_if = "Vec::is_empty")]
+    choices: Vec<Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    any_of: Vec<Self>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    properties: BTreeMap<String, Self>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    required: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    additional_properties: Option<Box<Self>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    items: Option<Box<Self>>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    write_only: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    default: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    minimum: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    maximum: Option<f64>,
+}
+
+pub fn declared_fields(json: &str) -> Vec<FieldSpec> {
+    let fields: BTreeMap<String, ValueShape> =
+        serde_json::from_str(json).expect("the bundled owner's field declarations must be valid");
+    fields
+        .into_iter()
+        .map(|(name, shape)| shape.field(name))
+        .collect()
+}
+
+impl ValueShape {
+    fn field(mut self, name: String) -> FieldSpec {
+        let mut field = FieldSpec::new(name, self.kind.unwrap_or(FieldType::Any));
+        field.private = self.write_only;
+        field.default = self.default.take();
+        field.minimum = self.minimum;
+        field.maximum = self.maximum;
+        if self.kind == Some(FieldType::Object) {
+            field.open = self.additional_properties.is_some();
+            for (name, shape) in std::mem::take(&mut self.properties) {
+                let required = self.required.contains(&name);
+                let mut child = shape.field(name);
+                child.required = required;
+                field.properties.push(child);
+            }
+            self.required.clear();
+        }
+        if field.open
+            || !self.choices.is_empty()
+            || !self.any_of.is_empty()
+            || self.items.is_some()
+            || field.kind == FieldType::Any
+        {
+            field.shape = Some(Arc::new(self));
+        }
+        field
+    }
+
+    pub(super) fn accepts(&self, value: &Value, masks: bool) -> bool {
+        if masks && value.is_null() {
+            return true;
+        }
+        if !self.choices.is_empty() && !self.choices.contains(value) {
+            return false;
+        }
+        if !self.any_of.is_empty() {
+            return self.any_of.iter().any(|s| s.accepts(value, masks));
+        }
+        match self.kind {
+            None | Some(FieldType::Any) => true,
+            Some(FieldType::String) => value.is_string(),
+            Some(FieldType::Boolean) => value.is_boolean(),
+            Some(FieldType::Integer) => value
+                .as_number()
+                .is_some_and(|n| is_integer(n.as_str()) && self.in_range(n)),
+            Some(FieldType::Number) => value.as_number().is_some_and(|n| self.in_range(n)),
+            Some(FieldType::Array) => value.as_array().is_some_and(|a| {
+                self.items
+                    .as_ref()
+                    .is_none_or(|item| a.iter().all(|v| item.accepts(v, false)))
+            }),
+            Some(FieldType::Object) => value.as_object().is_some_and(|map| {
+                (masks
+                    || self.required.iter().all(|k| {
+                        map.contains_key(k) || self.properties.get(k).is_some_and(|s| s.write_only)
+                    }))
+                    && map.iter().all(|(key, value)| {
+                        self.properties
+                            .get(key)
+                            .or(self.additional_properties.as_deref())
+                            .is_none_or(|s| s.accepts(value, masks))
+                    })
+            }),
+        }
+    }
+
+    fn in_range(&self, n: &serde_json::Number) -> bool {
+        super::validation::in_range(n, self.minimum, self.maximum)
+    }
+
+    /// A closed record only publishes declared properties. Opaque extensions
+    /// have no declared credential-bearing children so structured values are
+    /// projected recursively before they can enter an SDK response.
+    pub fn public_value(&self, value: &Value) -> Option<Value> {
+        if self.write_only {
+            return None;
+        }
+        if value.is_null() {
+            return Some(Value::Null);
+        }
+        if !self.any_of.is_empty() {
+            return self
+                .any_of
+                .iter()
+                .filter(|s| s.accepts(value, true))
+                .max_by_key(|s| {
+                    value.as_object().map_or(0, |map| {
+                        map.keys()
+                            .filter(|key| s.properties.contains_key(*key))
+                            .count()
+                    })
+                })?
+                .public_value(value);
+        }
+        match value {
+            Value::Object(map) if self.kind == Some(FieldType::Object) => {
+                let visible = map
+                    .iter()
+                    .filter_map(|(key, value)| {
+                        let declared = self.properties.get(key);
+                        let child = declared.or(self.additional_properties.as_deref())?;
+                        if declared.is_none()
+                            && child.kind.is_none()
+                            && sensitive_extension_key(key)
+                        {
+                            return None;
+                        }
+                        child.public_value(value).map(|v| (key.clone(), v))
+                    })
+                    .collect();
+                Some(Value::Object(visible))
+            }
+            Value::Array(items) if self.kind == Some(FieldType::Array) => {
+                let item = self.items.as_deref()?;
+                Some(Value::Array(
+                    items
+                        .iter()
+                        .map(|v| item.public_value(v).unwrap_or(Value::Null))
+                        .collect(),
+                ))
+            }
+            v if (self.kind.is_none() || self.kind == Some(FieldType::Any))
+                && self.choices.is_empty() =>
+            {
+                Some(public_extension(v))
+            }
+            Value::Object(_) | Value::Array(_) => None,
+            v => Some(v.clone()),
+        }
+    }
+
+    pub fn public_schema(&self, layer: bool) -> Value {
+        let mut schema = serde_json::to_value(self).expect("value shapes serialize");
+        let map = schema.as_object_mut().expect("value shape is an object");
+        map.remove("writeOnly");
+        if self.kind == Some(FieldType::Object) {
+            let properties = self
+                .properties
+                .iter()
+                .filter(|(_, v)| !v.write_only)
+                .map(|(k, v)| (k.clone(), v.public_schema(layer)))
+                .collect();
+            map.insert("properties".into(), Value::Object(properties));
+            map.insert(
+                "additionalProperties".into(),
+                self.additional_properties
+                    .as_deref()
+                    .map(|s| s.public_schema(layer))
+                    .unwrap_or(json!(layer)),
+            );
+            let required: Vec<_> = self
+                .required
+                .iter()
+                .filter(|k| self.properties.get(*k).is_some_and(|v| !v.write_only))
+                .collect();
+            if layer || required.is_empty() {
+                map.remove("required");
+            } else {
+                map.insert("required".into(), json!(required));
+            }
+        }
+        if let Some(item) = &self.items {
+            map.insert("items".into(), item.public_schema(false));
+        }
+        if !self.any_of.is_empty() {
+            map.insert(
+                "anyOf".into(),
+                Value::Array(self.any_of.iter().map(|s| s.public_schema(false)).collect()),
+            );
+        }
+        if layer && !map.is_empty() {
+            json!({"anyOf":[schema,{"type":"null"}]})
+        } else {
+            schema
+        }
+    }
+}
+
+// Unknown records within explicitly open extension payloads can carry private
+// authentication material. Named members of closed records have their own visibility.
+fn public_extension(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .filter(|(name, _)| !sensitive_extension_key(name))
+                .map(|(key, value)| (key.clone(), public_extension(value)))
+                .collect(),
+        ),
+        Value::Array(items) => Value::Array(items.iter().map(public_extension).collect()),
+        other => other.clone(),
+    }
+}
+
+fn sensitive_extension_key(name: &str) -> bool {
+    let key = name.to_ascii_lowercase().replace(['_', '-'], "");
+    matches!(
+        key.as_str(),
+        "env" | "environment" | "headers" | "authorization" | "cookie" | "credentials"
+    ) || ["token", "secret", "password", "apikey", "privatekey"]
+        .iter()
+        .any(|suffix| key.ends_with(suffix))
+}

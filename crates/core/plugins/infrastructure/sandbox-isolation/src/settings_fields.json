@@ -1,0 +1,46 @@
+{
+  "sandbox": {
+    "type": "object",
+    "properties": {
+      "ripgrep": {
+        "type": "object",
+        "properties": {"command": {"type": "string"}, "args": {"type": "array", "items": {"type": "string"}}},
+        "required": ["command"]
+      },
+      "excludedCommands": {"type": "array", "items": {"type": "string"}},
+      "enableWeakerNetworkIsolation": {"type": "boolean"},
+      "enableWeakerNestedSandbox": {"type": "boolean"},
+      "ignoreViolations": {"type": "object", "additionalProperties": {"type": "array", "items": {"type": "string"}}},
+      "windows": {
+        "type": "object",
+        "properties": {"mode": {"type": "string", "enum": ["elevated", "unelevated", "disabled"]}}
+      },
+      "filesystem": {
+        "type": "object",
+        "properties": {
+          "allowManagedReadPathsOnly": {"type": "boolean"},
+          "allowRead": {"type": "array", "items": {"type": "string"}},
+          "denyRead": {"type": "array", "items": {"type": "string"}},
+          "denyWrite": {"type": "array", "items": {"type": "string"}},
+          "allowWrite": {"type": "array", "items": {"type": "string"}}
+        }
+      },
+      "network": {
+        "type": "object",
+        "properties": {
+          "httpProxyPort": {"type": "number"},
+          "socksProxyPort": {"type": "number"},
+          "allowLocalBinding": {"type": "boolean"},
+          "allowAllUnixSockets": {"type": "boolean"},
+          "allowUnixSockets": {"type": "array", "items": {"type": "string"}},
+          "allowManagedDomainsOnly": {"type": "boolean"},
+          "allowedDomains": {"type": "array", "items": {"type": "string"}}
+        }
+      },
+      "allowUnsandboxedCommands": {"type": "boolean"},
+      "autoAllowBashIfSandboxed": {"type": "boolean"},
+      "failIfUnavailable": {"type": "boolean"},
+      "enabled": {"type": "boolean"}
+    }
+  }
+}

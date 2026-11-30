@@ -18,6 +18,9 @@ async fn late_recovery_keeps_sqlite_and_diagnostics_active_and_rejects_business_
     }));
 
     let authorization = format!("Authorization: Bearer {TOKEN}\r\n");
+    // Reading global settings can migrate files, so it must retire with the settings plugin.
+    let settings = get(address, "/api/v1/global/config", &authorization).await;
+    assert!(settings.starts_with("HTTP/1.1 503"), "{settings}");
     let status = get(address, "/api/v1/status", &authorization).await;
     assert!(status.starts_with("HTTP/1.1 200"), "{status}");
     let status: serde_json::Value =

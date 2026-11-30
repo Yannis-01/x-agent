@@ -559,6 +559,9 @@ pub(super) async fn check(
         .ok()
         .flatten();
         let Some((identity, authenticated_scope)) = identity else {
+            if config_scope.is_some() {
+                return crate::settings_http::unauthorized();
+            }
             let status = StatusCode::UNAUTHORIZED;
             return (
                 status,

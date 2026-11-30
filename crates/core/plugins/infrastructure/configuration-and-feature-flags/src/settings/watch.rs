@@ -1,6 +1,6 @@
 //! Directory notifications identify candidates. Only stable candidates are read. A lost
 //! event, unsupported filesystem or replaced directory is reconciled from disk.
-use super::{Inner, Input, SettingsEngine};
+use super::{Inner, SettingsEngine};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -78,6 +78,7 @@ pub(super) struct DirectoryWatch {
     files: BTreeSet<PathBuf>,
     native: Option<Native>,
     pending: BTreeMap<PathBuf, Instant>,
+    retry: BTreeMap<PathBuf, bool>,
     last_poll: Option<Instant>,
     last_reconcile: Option<Instant>,
 }
@@ -85,7 +86,6 @@ pub(super) struct DirectoryWatch {
 pub(super) struct Batch {
     /// true when a native event's stability window has already elapsed.
     pub files: BTreeMap<PathBuf, bool>,
-    pub poll_global: bool,
     pub deferred: BTreeSet<PathBuf>,
 }
 
@@ -96,6 +96,7 @@ fn due(last: Option<Instant>, period: Duration, now: Instant) -> bool {
 impl DirectoryWatch {
     fn configure(&mut self, files: BTreeSet<PathBuf>) {
         self.pending.retain(|p, _| files.contains(p));
+        self.retry.retain(|p, _| files.contains(p));
         self.files = files;
         self.subscribe();
     }
@@ -187,15 +188,18 @@ impl DirectoryWatch {
                 .is_some_and(|n| file.parent().is_some_and(|p| n.directories.contains(p)));
             if force || self.pending.get(file).is_some_and(|d| *d <= now) {
                 files.insert(file.clone(), true);
-            } else if !self.pending.contains_key(file) && (rescan || (poll && !covered)) {
-                files.insert(file.clone(), false);
+            } else if !self.pending.contains_key(file) {
+                if let Some(stable) = self.retry.remove(file) {
+                    files.insert(file.clone(), stable);
+                } else if rescan || (poll && !covered) {
+                    files.insert(file.clone(), false);
+                }
             }
         }
         self.pending
             .retain(|p, _| !files.get(p).copied().unwrap_or(false));
         Batch {
             files,
-            poll_global: poll,
             deferred: self.pending.keys().cloned().collect(),
         }
     }
@@ -212,6 +216,7 @@ impl Drop for WatchLease {
             if watch.leases == 0 {
                 watch.native = None;
                 watch.pending.clear();
+                watch.retry.clear();
                 watch.last_poll = None;
                 watch.last_reconcile = None;
             }
@@ -233,13 +238,8 @@ impl SettingsEngine {
         let mut watch = self.inner.watch.lock().unwrap_or_else(|p| p.into_inner());
         let files = self
             .state()
-            .workspaces
-            .values()
-            .flat_map(|ws| &ws.layers)
-            .filter_map(|(_, input)| match input {
-                Input::File(file) => Some(file.target.path().to_owned()),
-                _ => None,
-            })
+            .files()
+            .map(|file| file.target.path().to_owned())
             .collect();
         if watch.files != files {
             watch.configure(files);
@@ -252,6 +252,16 @@ impl SettingsEngine {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .batch(force, Instant::now())
+    }
+    pub(super) fn retry_review(&self, path: &Path, stable: bool) {
+        let mut watch = self.inner.watch.lock().unwrap_or_else(|p| p.into_inner());
+        if watch.files.contains(path) {
+            watch
+                .retry
+                .entry(path.to_owned())
+                .and_modify(|s| *s |= stable)
+                .or_insert(stable);
+        }
     }
 }
 

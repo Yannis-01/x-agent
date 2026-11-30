@@ -20,7 +20,7 @@ impl FieldCatalog {
                 .map(|(old, new)| PathValues {
                     old_path: old,
                     new_path: new,
-                    old_value: get(original, old),
+                    old_value: r.legacy_value(old, get(original, old)),
                     new_value: get(original, new),
                 })
                 .collect();

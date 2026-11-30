@@ -5,7 +5,6 @@ mod migration;
 mod projection;
 mod schema;
 pub use document::merge_layer;
-pub(crate) use document::merge_value;
 pub use projection::LayerProjection;
 pub use schema::SchemaKind;
 
@@ -52,6 +51,7 @@ impl FieldCatalog {
             };
             if old.fields == registration.fields
                 && compat(old) == compat(&registration)
+                && old.legacy_kinds == registration.legacy_kinds
                 && old.public_projection.as_ref().map(|v| &v.0)
                     == registration.public_projection.as_ref().map(|v| &v.0)
                 && same_validator
@@ -157,14 +157,31 @@ impl FieldCatalog {
                             "Ambiguous old path {from}"
                         )));
                     }
-                    if let Some(other) = disk.insert(from, dest) {
-                        return Err(conflict(from, &r.owner, &other.owner));
+                    if let Some(other) = disk.get(from.as_str()) {
+                        if other.owner != r.owner
+                            || !r
+                                .legacy_kinds
+                                .get(from)
+                                .is_some_and(|kind| !kind.overlaps(other.field.kind))
+                        {
+                            return Err(conflict(from, &r.owner, &other.owner));
+                        }
+                    } else {
+                        disk.insert(from, dest);
                     }
                 }
             }
         }
         for r in self.registrations.values() {
             if let Some(rule) = &r.compat {
+                if r.legacy_kinds
+                    .keys()
+                    .any(|p| !rule.path_pairs.iter().any(|(old, _)| p == old))
+                {
+                    return Err(SettingsError::InvalidRequest(
+                        "Undeclared legacy type discriminator".into(),
+                    ));
+                }
                 for (old, _) in &rule.path_pairs {
                     if disk.keys().any(|p| below(p, old)) {
                         return Err(SettingsError::InvalidRequest(format!(

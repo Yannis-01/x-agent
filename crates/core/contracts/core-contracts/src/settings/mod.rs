@@ -2,10 +2,12 @@
 mod field;
 mod hash;
 mod mutation;
+mod shape;
 mod validation;
 pub use field::*;
 pub use hash::*;
 pub use mutation::*;
+pub use shape::{ValueShape, declared_fields};
 pub use validation::validate_registered_fields;
 
 use serde::{Deserialize, Serialize};

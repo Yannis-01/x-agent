@@ -1,0 +1,534 @@
+{
+  "mcpServers": {
+    "type": "object",
+    "additionalProperties": {
+      "anyOf": [
+        {
+          "type": "object",
+          "properties": {
+            "env": {"type": "object", "additionalProperties": {"type": "string"}, "writeOnly": true},
+            "args": {"type": "array", "items": {"type": "string"}},
+            "command": {"type": "string"},
+            "type": {"type": "string", "enum": ["stdio"]}
+          },
+          "required": ["command"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "headers": {"type": "object", "additionalProperties": {"type": "string"}, "writeOnly": true},
+            "url": {"type": "string"},
+            "type": {"type": "string", "enum": ["sse"]}
+          },
+          "required": ["url", "type"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "headers": {"type": "object", "additionalProperties": {"type": "string"}, "writeOnly": true},
+            "url": {"type": "string"},
+            "type": {"type": "string", "enum": ["http"]}
+          },
+          "required": ["url", "type"]
+        },
+        {
+          "type": "object",
+          "properties": {"name": {"type": "string"}, "type": {"type": "string", "enum": ["sdk"]}},
+          "required": ["name", "type"]
+        }
+      ]
+    }
+  },
+  "enableAllProjectMcpServers": {"type": "boolean"},
+  "mcpToolNameMaxLength": {},
+  "enabledMcpjsonServers": {"type": "array", "items": {"type": "string"}},
+  "disabledMcpjsonServers": {"type": "array", "items": {"type": "string"}},
+  "allowedMcpServers": {
+    "type": "array",
+    "items": {
+      "type": "object",
+      "properties": {
+        "serverName": {"type": "string"},
+        "serverCommand": {"type": "array", "items": {"type": "string"}},
+        "serverUrl": {"type": "string"}
+      }
+    }
+  },
+  "deniedMcpServers": {
+    "type": "array",
+    "items": {
+      "type": "object",
+      "properties": {
+        "serverName": {"type": "string"},
+        "serverCommand": {"type": "array", "items": {"type": "string"}},
+        "serverUrl": {"type": "string"}
+      }
+    }
+  },
+  "hooks": {
+    "type": "object",
+    "additionalProperties": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "matcher": {"type": "string"},
+          "hooks": {
+            "type": "array",
+            "items": {
+              "anyOf": [
+                {
+                  "type": "object",
+                  "properties": {
+                    "type": {"type": "string", "enum": ["command"]},
+                    "if": {"type": "string"},
+                    "timeout": {"type": "number"},
+                    "statusMessage": {"type": "string"},
+                    "once": {"type": "boolean"},
+                    "command": {"type": "string"},
+                    "shell": {"type": "string", "enum": ["bash", "powershell"]},
+                    "async": {"type": "boolean"},
+                    "asyncRewake": {"type": "boolean"}
+                  },
+                  "required": ["type", "command"]
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "type": {"type": "string", "enum": ["prompt"]},
+                    "if": {"type": "string"},
+                    "timeout": {"type": "number"},
+                    "statusMessage": {"type": "string"},
+                    "once": {"type": "boolean"},
+                    "prompt": {"type": "string"},
+                    "model": {"type": "string"}
+                  },
+                  "required": ["type", "prompt"]
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "type": {"type": "string", "enum": ["agent"]},
+                    "if": {"type": "string"},
+                    "timeout": {"type": "number"},
+                    "statusMessage": {"type": "string"},
+                    "once": {"type": "boolean"},
+                    "prompt": {"type": "string"},
+                    "model": {"type": "string"}
+                  },
+                  "required": ["type", "prompt"]
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "type": {"type": "string", "enum": ["http"]},
+                    "if": {"type": "string"},
+                    "timeout": {"type": "number"},
+                    "statusMessage": {"type": "string"},
+                    "once": {"type": "boolean"},
+                    "url": {"type": "string"},
+                    "headers": {"type": "object", "additionalProperties": {"type": "string"}, "writeOnly": true},
+                    "allowedEnvVars": {"type": "array", "items": {"type": "string"}}
+                  },
+                  "required": ["type", "url"]
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "type": {"type": "string", "enum": ["mcp_tool"]},
+                    "if": {"type": "string"},
+                    "timeout": {"type": "number"},
+                    "statusMessage": {"type": "string"},
+                    "once": {"type": "boolean"},
+                    "server": {"type": "string"},
+                    "tool": {"type": "string"},
+                    "input": {"type": "object", "additionalProperties": {}}
+                  },
+                  "required": ["type", "server", "tool"]
+                }
+              ]
+            }
+          }
+        },
+        "required": ["hooks"]
+      }
+    }
+  },
+  "disableAllHooks": {"type": "boolean"},
+  "allowManagedHooksOnly": {"type": "boolean"},
+  "allowInlineShellCommandsInSkills": {"type": "boolean"},
+  "allowedHttpHookUrls": {"type": "array", "items": {"type": "string"}},
+  "httpHookAllowedEnvVars": {"type": "array", "items": {"type": "string"}},
+  "allowManagedMcpServersOnly": {"type": "boolean"},
+  "strictPluginOnlyCustomization": {
+    "anyOf": [
+      {"type": "boolean"},
+      {"type": "array", "items": {"type": "string", "enum": ["skills", "agents", "hooks", "mcp"]}}
+    ]
+  },
+  "enabledPlugins": {
+    "type": "object",
+    "additionalProperties": {"anyOf": [{"type": "array", "items": {"type": "string"}}, {"type": "boolean"}, {}]}
+  },
+  "extraKnownMarketplaces": {
+    "type": "object",
+    "additionalProperties": {
+      "type": "object",
+      "properties": {
+        "source": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "source": {"type": "string", "enum": ["settings"]},
+                "name": {"type": "string"},
+                "plugins": {"type": "array", "items": {"type": "object"}},
+                "owner": {"type": "object"}
+              },
+              "required": ["source", "name", "plugins"]
+            },
+            {
+              "type": "object",
+              "properties": {
+                "source": {"type": "string", "enum": ["url"]},
+                "url": {"type": "string"},
+                "headers": {"type": "object", "additionalProperties": {"type": "string"}, "writeOnly": true}
+              },
+              "required": ["source", "url"]
+            },
+            {
+              "type": "object",
+              "properties": {"source": {"type": "string", "enum": ["pathPattern"]}, "pathPattern": {"type": "string"}},
+              "required": ["source", "pathPattern"]
+            },
+            {
+              "type": "object",
+              "properties": {"source": {"type": "string", "enum": ["hostPattern"]}, "hostPattern": {"type": "string"}},
+              "required": ["source", "hostPattern"]
+            },
+            {
+              "type": "object",
+              "properties": {
+                "source": {"type": "string", "enum": ["git"]},
+                "url": {"type": "string"},
+                "ref": {"type": "string"},
+                "path": {"type": "string"},
+                "sparsePaths": {"type": "array", "items": {"type": "string"}}
+              },
+              "required": ["source", "url"]
+            },
+            {
+              "type": "object",
+              "properties": {
+                "source": {"type": "string", "enum": ["github"]},
+                "repo": {"type": "string"},
+                "ref": {"type": "string"},
+                "path": {"type": "string"},
+                "sparsePaths": {"type": "array", "items": {"type": "string"}}
+              },
+              "required": ["source", "repo"]
+            },
+            {
+              "type": "object",
+              "properties": {"source": {"type": "string", "enum": ["directory"]}, "path": {"type": "string"}},
+              "required": ["source", "path"]
+            },
+            {
+              "type": "object",
+              "properties": {"source": {"type": "string", "enum": ["file"]}, "path": {"type": "string"}},
+              "required": ["source", "path"]
+            },
+            {
+              "type": "object",
+              "properties": {"source": {"type": "string", "enum": ["npm"]}, "package": {"type": "string"}},
+              "required": ["source", "package"]
+            }
+          ]
+        },
+        "installLocation": {"type": "string"},
+        "autoUpdate": {"type": "boolean"}
+      },
+      "required": ["source"]
+    }
+  },
+  "strictKnownMarketplaces": {
+    "type": "array",
+    "items": {
+      "anyOf": [
+        {
+          "type": "object",
+          "properties": {
+            "source": {"type": "string", "enum": ["settings"]},
+            "name": {"type": "string"},
+            "plugins": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "strict": {"type": "boolean"},
+                  "version": {"type": "string"},
+                  "source": {
+                    "anyOf": [
+                      {
+                        "type": "object",
+                        "properties": {
+                          "source": {"type": "string", "enum": ["git-subdir"]},
+                          "url": {"type": "string"},
+                          "path": {"type": "string"},
+                          "ref": {"type": "string"},
+                          "sha": {"type": "string"}
+                        },
+                        "required": ["source", "url", "path"]
+                      },
+                      {
+                        "type": "object",
+                        "properties": {
+                          "source": {"type": "string", "enum": ["github"]},
+                          "repo": {"type": "string"},
+                          "ref": {"type": "string"},
+                          "sha": {"type": "string"}
+                        },
+                        "required": ["source", "repo"]
+                      },
+                      {
+                        "type": "object",
+                        "properties": {
+                          "source": {"type": "string", "enum": ["url"]},
+                          "url": {"type": "string"},
+                          "ref": {"type": "string"},
+                          "sha": {"type": "string"}
+                        },
+                        "required": ["source", "url"]
+                      },
+                      {
+                        "type": "object",
+                        "properties": {
+                          "source": {"type": "string", "enum": ["pip"]},
+                          "package": {"type": "string"},
+                          "version": {"type": "string"},
+                          "registry": {"type": "string"}
+                        },
+                        "required": ["source", "package"]
+                      },
+                      {
+                        "type": "object",
+                        "properties": {
+                          "source": {"type": "string", "enum": ["npm"]},
+                          "package": {"type": "string"},
+                          "version": {"type": "string"},
+                          "registry": {"type": "string"}
+                        },
+                        "required": ["source", "package"]
+                      },
+                      {"type": "string"}
+                    ]
+                  },
+                  "name": {"type": "string"},
+                  "description": {"type": "string"}
+                },
+                "required": ["source", "name"]
+              }
+            },
+            "owner": {
+              "type": "object",
+              "properties": {"name": {"type": "string"}, "url": {"type": "string"}, "email": {"type": "string"}},
+              "required": ["name"]
+            }
+          },
+          "required": ["source", "name", "plugins"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "source": {"type": "string", "enum": ["url"]},
+            "url": {"type": "string"},
+            "headers": {"type": "object", "additionalProperties": {"type": "string"}, "writeOnly": true}
+          },
+          "required": ["source", "url"]
+        },
+        {
+          "type": "object",
+          "properties": {"source": {"type": "string", "enum": ["pathPattern"]}, "pathPattern": {"type": "string"}},
+          "required": ["source", "pathPattern"]
+        },
+        {
+          "type": "object",
+          "properties": {"source": {"type": "string", "enum": ["hostPattern"]}, "hostPattern": {"type": "string"}},
+          "required": ["source", "hostPattern"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "source": {"type": "string", "enum": ["git"]},
+            "url": {"type": "string"},
+            "ref": {"type": "string"},
+            "path": {"type": "string"},
+            "sparsePaths": {"type": "array", "items": {"type": "string"}}
+          },
+          "required": ["source", "url"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "source": {"type": "string", "enum": ["github"]},
+            "repo": {"type": "string"},
+            "ref": {"type": "string"},
+            "path": {"type": "string"},
+            "sparsePaths": {"type": "array", "items": {"type": "string"}}
+          },
+          "required": ["source", "repo"]
+        },
+        {
+          "type": "object",
+          "properties": {"source": {"type": "string", "enum": ["directory"]}, "path": {"type": "string"}},
+          "required": ["source", "path"]
+        },
+        {
+          "type": "object",
+          "properties": {"source": {"type": "string", "enum": ["file"]}, "path": {"type": "string"}},
+          "required": ["source", "path"]
+        },
+        {
+          "type": "object",
+          "properties": {"source": {"type": "string", "enum": ["npm"]}, "package": {"type": "string"}},
+          "required": ["source", "package"]
+        }
+      ]
+    }
+  },
+  "skillResidentCacheEnabled": {"type": "boolean"},
+  "skillSearchEnabled": {"type": "boolean"},
+  "alwaysResidentSkills": {"type": "array", "items": {"type": "string"}},
+  "pluginConfigs": {
+    "type": "object",
+    "additionalProperties": {
+      "type": "object",
+      "properties": {
+        "mcpServers": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": {
+              "anyOf": [
+                {"type": "string"},
+                {"type": "number"},
+                {"type": "boolean"},
+                {"type": "array", "items": {"type": "string"}}
+              ]
+            }
+          }
+        },
+        "options": {
+          "type": "object",
+          "additionalProperties": {
+            "anyOf": [
+              {"type": "string"},
+              {"type": "number"},
+              {"type": "boolean"},
+              {"type": "array", "items": {"type": "string"}}
+            ]
+          }
+        }
+      }
+    }
+  },
+  "channelsEnabled": {"type": "boolean"},
+  "allowedChannelPlugins": {
+    "type": "array",
+    "items": {
+      "type": "object",
+      "properties": {"marketplace": {"type": "string"}, "plugin": {"type": "string"}},
+      "required": ["marketplace", "plugin"]
+    }
+  },
+  "marketExtensionUpdateMode": {"type": "string", "enum": ["auto", "manual"]},
+  "pluginTrustMessage": {"type": "string"},
+  "skillOverrides": {
+    "type": "object",
+    "additionalProperties": {"type": "string", "enum": ["on", "name-only", "user-only", "off"]}
+  },
+  "customBuiltInLspConfig": {"type": "object", "additionalProperties": {"type": "object", "additionalProperties": {}}},
+  "passToken": {"type": "boolean"},
+  "command": {
+    "type": "object",
+    "additionalProperties": {
+      "type": "object",
+      "properties": {
+        "template": {"type": "string"},
+        "description": {"type": "string"},
+        "agent": {"type": "string"},
+        "model": {"type": "string"},
+        "subtask": {"type": "boolean"}
+      },
+      "required": ["template"]
+    }
+  },
+  "tools": {"type": "object", "additionalProperties": {"type": "boolean"}},
+  "mcp": {"type": "object", "additionalProperties": {}},
+  "plugin": {"type": "array", "items": {"anyOf": [{"type": "string"}, {"type": "array", "items": {}}]}},
+  "plugin_origins": {
+    "type": "array",
+    "items": {
+      "type": "object",
+      "properties": {
+        "spec": {"anyOf": [{"type": "string"}, {"type": "array", "items": {}}]},
+        "source": {"type": "string"},
+        "scope": {"type": "string", "enum": ["global", "local"]}
+      },
+      "required": ["spec", "source", "scope"]
+    }
+  },
+  "skills": {
+    "type": "object",
+    "properties": {
+      "paths": {"type": "array", "items": {"type": "string"}},
+      "urls": {"type": "array", "items": {"type": "string"}}
+    }
+  },
+  "formatter": {
+    "anyOf": [
+      {"type": "boolean", "enum": [false]},
+      {
+        "type": "object",
+        "additionalProperties": {
+          "type": "object",
+          "properties": {
+            "disabled": {"type": "boolean"},
+            "command": {"type": "array", "items": {"type": "string"}},
+            "environment": {"type": "object", "additionalProperties": {"type": "string"}, "writeOnly": true},
+            "extensions": {"type": "array", "items": {"type": "string"}}
+          }
+        }
+      }
+    ]
+  },
+  "lsp": {
+    "anyOf": [
+      {"type": "boolean", "enum": [false]},
+      {
+        "type": "object",
+        "additionalProperties": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {"disabled": {"type": "boolean", "enum": [true]}},
+              "required": ["disabled"]
+            },
+            {
+              "type": "object",
+              "properties": {
+                "command": {"type": "array", "items": {"type": "string"}},
+                "extensions": {"type": "array", "items": {"type": "string"}},
+                "disabled": {"type": "boolean"},
+                "env": {"type": "object", "additionalProperties": {"type": "string"}, "writeOnly": true},
+                "initialization": {"type": "object", "additionalProperties": {}}
+              },
+              "required": ["command"]
+            }
+          ]
+        }
+      }
+    ]
+  },
+  "skillBudgetPercent": {"type": "number"}
+}

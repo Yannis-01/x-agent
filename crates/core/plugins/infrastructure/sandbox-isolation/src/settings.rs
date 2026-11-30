@@ -1,28 +1,33 @@
 //! Workspace settings owned by this plugin.
 use core_contracts::settings::*;
 
-fn fields() -> Vec<FieldSpec> {
-    vec![
-        FieldSpec::object("sandbox")
-            .properties([FieldSpec::boolean("enabled").stored_at("sandboxEnabled")]),
-    ]
+fn fields() -> &'static [FieldSpec] {
+    static FIELDS: std::sync::LazyLock<Vec<FieldSpec>> = std::sync::LazyLock::new(|| {
+        let mut fields = declared_fields(include_str!("settings_fields.json"));
+        let sandbox = fields
+            .iter_mut()
+            .find(|f| f.path == "sandbox")
+            .expect("sandbox declaration");
+        let enabled = sandbox
+            .properties
+            .iter_mut()
+            .find(|f| f.path == "enabled")
+            .expect("sandbox.enabled declaration");
+        enabled.stored_at = Some("sandboxEnabled".into());
+        fields
+    });
+    &FIELDS
 }
 
 pub fn registration() -> Registration {
-    Registration::new(crate::PLUGIN_ID, fields())
-        .with_validator("sandbox/1", |source, values| {
-            let errors = validate_registered_fields(&fields(), source, values);
-
-            errors
-        })
-        .with_compat(ReadCompat {
-            rule_id: "sandbox/1".into(),
-            path_pairs: vec![
-                ("sandbox.active".into(), "sandboxEnabled".into()),
-                ("sandbox.enabled".into(), "sandboxEnabled".into()),
-            ],
-            convert,
-        })
+    Registration::new(crate::PLUGIN_ID, fields().iter().cloned()).with_compat(ReadCompat {
+        rule_id: "sandbox/1".into(),
+        path_pairs: vec![
+            ("sandbox.active".into(), "sandboxEnabled".into()),
+            ("sandbox.enabled".into(), "sandboxEnabled".into()),
+        ],
+        convert,
+    })
 }
 
 fn convert(

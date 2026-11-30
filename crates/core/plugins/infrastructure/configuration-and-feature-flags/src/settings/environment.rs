@@ -1,6 +1,8 @@
 //! Environment passed only to a managed CodeAgent child. Public API views have separate redaction.
-use super::{Disk, Input, SettingsEngine, catalog::merge_layer};
-use core_contracts::settings::{ConfigSource, Document, SettingsError, WorkspaceHandle};
+use super::{SettingsEngine, catalog::merge_layer};
+use core_contracts::settings::{
+    ConfigSource, Document, FieldDiagnostic, SettingsError, WorkspaceHandle,
+};
 use std::collections::BTreeMap;
 
 fn safe_key(key: &str) -> bool {
@@ -124,45 +126,45 @@ pub fn session_env(settings: &Document) -> BTreeMap<String, String> {
         .collect()
 }
 
+pub(super) fn merge_environment(
+    target: &mut Document,
+    logical: &Document,
+    source: ConfigSource,
+    diagnostics: &mut Vec<FieldDiagnostic>,
+) {
+    let Some(env) = logical.get("env") else {
+        return;
+    };
+    if let Some(vars) = env.as_object() {
+        for (key, value) in vars {
+            if !safe_key(key) || value.as_str().is_some_and(|v| v.contains('\0')) {
+                let path = if key.len() <= 128
+                    && key.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+                {
+                    format!("env.{key}")
+                } else {
+                    "env".into()
+                };
+                diagnostics.push(FieldDiagnostic {
+                    source: Some(source),
+                    path,
+                    message: "environment variable excluded from child processes".into(),
+                });
+            }
+        }
+    }
+    merge_layer(
+        target,
+        &Document::from_iter([("env".to_owned(), env.clone())]),
+    );
+}
+
 impl SettingsEngine {
-    /// Use accepted settings and the same migration/validation rules as the public snapshot.
-    /// Private environment values are never inserted into the public view or its hash.
     pub async fn runtime_env(
         &self,
         handle: &WorkspaceHandle,
     ) -> Result<BTreeMap<String, String>, SettingsError> {
         let entry = self.entry(handle, self.workspace(handle)?).await?;
-        let mut settings = Document::new();
-        for (source, input) in &entry.workspace.layers {
-            let raw = match input {
-                Input::Defaults => Some(entry.catalog.defaults()),
-                Input::Flag => entry.workspace.binding.flag_document.clone(),
-                Input::File(f) => match &entry.records[f.target.path()].disk {
-                    Disk::Present(d, _) => Some(d.as_ref().clone()),
-                    _ => None,
-                },
-                _ => None,
-            };
-            let Some(raw) = raw else { continue };
-            let doc = match entry.catalog.migrate(*source, &raw) {
-                Ok(doc) => doc,
-                Err(_) if *source == ConfigSource::Flag => continue,
-                Err(_) => raw,
-            };
-            let projection = entry.catalog.project(*source, &doc);
-            if projection.invalid
-                || projection
-                    .diagnostics
-                    .iter()
-                    .any(|d| d.path.is_empty() || d.path == "env" || d.path.starts_with("env."))
-            {
-                continue;
-            }
-            if let Some(env) = doc.get("env") {
-                let layer = Document::from_iter([("env".to_owned(), env.clone())]);
-                merge_layer(&mut settings, &layer);
-            }
-        }
-        Ok(session_env(&settings))
+        Ok(entry.built().await?.environment.clone())
     }
 }

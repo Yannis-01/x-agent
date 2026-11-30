@@ -41,7 +41,7 @@ fn decode_utf16(input: &[u8], convert: fn([u8; 2]) -> u16) -> Result<String, Set
     if !input.len().is_multiple_of(2) {
         return Err(syntax("truncated UTF-16 code unit"));
     }
-    char::decode_utf16(input.chunks_exact(2).map(|v| convert([v[0], v[1]])))
+    char::decode_utf16(input.as_chunks::<2>().0.iter().copied().map(convert))
         .collect::<Result<String, _>>()
         .map_err(syntax)
 }

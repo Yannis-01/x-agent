@@ -78,7 +78,15 @@ impl FieldCatalog {
             .values()
             .filter(|e| e.owner == r.owner && (private || !e.private))
         {
-            let value = get(raw, &e.storage).or_else(|| {
+            let direct = get(raw, &e.storage);
+            if !private
+                && r.legacy_kinds
+                    .get(&e.storage)
+                    .is_some_and(|kind| direct.is_some_and(|v| kind.accepts(v)))
+            {
+                continue;
+            }
+            let value = direct.or_else(|| {
                 r.compat
                     .as_ref()?
                     .path_pairs
@@ -86,7 +94,7 @@ impl FieldCatalog {
                     .rev()
                     .find_map(|(old, new)| {
                         if new == &e.storage {
-                            get(raw, old)
+                            r.legacy_value(old, get(raw, old))
                         } else {
                             None
                         }
@@ -134,6 +142,7 @@ impl FieldCatalog {
                 // diagnostics without exposing unknown descendants in a public response.
                 Some(v)
                     if !private
+                        && e.field.shape.is_none()
                         && !v.is_null()
                         && ((v.is_object() && e.field.kind != FieldType::Object)
                             || (v.is_array() && e.field.kind != FieldType::Array)
@@ -148,6 +157,12 @@ impl FieldCatalog {
             if masked && value.is_null() && e.field.kind == FieldType::Object {
                 collapsed.push(e.path.as_str());
                 value = Value::Object(Document::new());
+            }
+            if !private && let Some(shape) = &e.field.shape {
+                let Some(visible) = shape.public_value(&value) else {
+                    continue;
+                };
+                value = visible;
             }
             let _ = put(&mut out, &e.path, value);
         }

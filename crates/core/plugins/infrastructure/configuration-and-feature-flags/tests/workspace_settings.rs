@@ -65,6 +65,28 @@ async fn full(e: &SettingsEngine, w: &WorkspaceHandle) -> WorkspaceConfigView {
     };
     r
 }
+
+#[test]
+fn directory_selectors_share_one_handle_per_resolved_project() {
+    let f = Fixture::new();
+    let root = f.tmp.path().join("a");
+    fs::create_dir_all(root.join("src/nested")).unwrap();
+    fs::create_dir_all(root.join("other/.cac")).unwrap();
+    let bind = |directory: &str| {
+        f.engine
+            .bind_workspace(WorkspaceBinding {
+                root: root.clone(),
+                directory: root.join(directory),
+                enabled_sources: None,
+                flag_document: None,
+            })
+            .unwrap()
+    };
+    assert_eq!(bind("src"), f.a);
+    assert_eq!(bind("src/nested"), f.a);
+    assert_ne!(bind("other"), f.a);
+}
+
 #[tokio::test]
 async fn shared_user_change_invalidates_both_workspaces_and_simultaneous_readers_merge_a_once() {
     static BUILDS: AtomicUsize = AtomicUsize::new(0);
@@ -151,6 +173,61 @@ async fn shared_user_change_invalidates_both_workspaces_and_simultaneous_readers
     );
 }
 struct Veto(Arc<AtomicUsize>);
+
+#[test]
+fn child_inline_array_replaces_the_inherited_flag_array_and_preserves_siblings() {
+    let fixture = Fixture::new();
+    let inherited = doc(json!({"permissions":{"allow":["Read"],"deny":["Write"]}}));
+    let child = doc(json!({"permissions":{"allow":[]}}));
+    let combined = fixture
+        .engine
+        .merge_flag_inputs(&inherited, &child)
+        .unwrap();
+    assert_eq!(
+        combined,
+        doc(json!({"permissions":{"allow":[],"deny":["Write"]}}))
+    );
+}
+
+#[tokio::test]
+async fn retry_after_an_initial_lock_timeout_migrates_the_original_file() {
+    use codeagent_plugin_configuration_and_feature_flags::settings::storage::FileTarget;
+    let f = Fixture::new();
+    let root = f.tmp.path().join("user");
+    write(
+        f.tmp.path(),
+        "user/settings.json",
+        r#"{"oldModel":"saved"}"#,
+    );
+    f.engine
+        .register_fields(
+            Registration::new("model", [FieldSpec::string("model")]).with_compat(ReadCompat {
+                rule_id: "move".into(),
+                path_pairs: vec![("oldModel".into(), "model".into())],
+                convert: |_, pairs| {
+                    let p = &pairs[0];
+                    Ok(vec![CompatEdit {
+                        from: p.old_path.into(),
+                        to: p.new_path.into(),
+                        value: p.old_value.unwrap().clone(),
+                    }])
+                },
+            }),
+        )
+        .unwrap();
+    let target = FileTarget::resolve(&root, &root.join("settings.json")).unwrap();
+    let locked = target
+        .lock(WritableSource::User, std::time::Duration::from_secs(1))
+        .unwrap();
+    assert!(matches!(
+        f.engine.read_config(&f.a, None).await,
+        Err(SettingsError::LockTimeout { .. })
+    ));
+    drop(locked);
+    assert_eq!(full(&f.engine, &f.a).await.effective["model"], "saved");
+    let disk: Value = serde_json::from_slice(&fs::read(target.path()).unwrap()).unwrap();
+    assert_eq!(disk, json!({"model":"saved"}));
+}
 
 #[tokio::test]
 async fn two_owners_migrate_each_file_once_and_keep_other_fields_and_flag_inputs() {

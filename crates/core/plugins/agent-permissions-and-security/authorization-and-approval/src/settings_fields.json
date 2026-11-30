@@ -1,0 +1,70 @@
+{
+  "apiKeyHelper": {"type": "string"},
+  "awsCredentialExport": {"type": "string"},
+  "awsAuthRefresh": {"type": "string"},
+  "gcpAuthRefresh": {"type": "string"},
+  "permissions": {
+    "type": "object",
+    "properties": {
+      "allow": {"type": "array", "items": {"type": "string"}},
+      "deny": {"type": "array", "items": {"type": "string"}},
+      "ask": {"type": "array", "items": {"type": "string"}},
+      "defaultMode": {
+        "type": "string",
+        "enum": ["acceptEdits", "bypassPermissions", "default", "dontAsk", "plan", "auto"]
+      },
+      "disableBypassPermissionsMode": {"type": "string", "enum": ["disable"]},
+      "additionalDirectories": {"type": "array", "items": {"type": "string"}}
+    }
+  },
+  "permissionWaitTimeoutMs": {"type": "number"},
+  "allowManagedPermissionRulesOnly": {"type": "boolean"},
+  "forceLoginMethod": {"type": "string", "enum": ["codeagentai", "console"]},
+  "forceLoginOrgUUID": {"type": "string"},
+  "skipWebFetchPreflight": {"type": "boolean"},
+  "securityConfigured": {"type": "boolean"},
+  "sensitiveFilePatterns": {
+    "type": "object",
+    "properties": {
+      "envFiles": {"type": "array", "items": {"type": "string"}},
+      "envDirs": {"type": "array", "items": {"type": "string"}},
+      "keys": {"type": "array", "items": {"type": "string"}},
+      "system": {"type": "array", "items": {"type": "string"}},
+      "credentials": {"type": "array", "items": {"type": "string"}, "writeOnly": true},
+      "network": {"type": "array", "items": {"type": "string"}},
+      "ssh": {"type": "array", "items": {"type": "string"}}
+    }
+  },
+  "sensitiveFileOutsideCwdBehavior": {"type": "string", "enum": ["deny", "ask", "allow"]},
+  "skipDangerousModePermissionPrompt": {"type": "boolean"},
+  "autoMode": {
+    "type": "object",
+    "properties": {
+      "allow": {"type": "array", "items": {"type": "string"}},
+      "soft_deny": {"type": "array", "items": {"type": "string"}},
+      "hard_deny": {"type": "array", "items": {"type": "string"}},
+      "environment": {"type": "array", "items": {"type": "string"}, "writeOnly": true},
+      "classifyAllShell": {"type": "boolean"}
+    }
+  },
+  "permission": {
+    "type": "object",
+    "properties": {
+      "read": {"anyOf": [{"type": "string"}, {"type": "object", "additionalProperties": {"type": "string"}}]},
+      "edit": {"anyOf": [{"type": "string"}, {"type": "object", "additionalProperties": {"type": "string"}}]},
+      "glob": {"anyOf": [{"type": "string"}, {"type": "object", "additionalProperties": {"type": "string"}}]},
+      "grep": {"anyOf": [{"type": "string"}, {"type": "object", "additionalProperties": {"type": "string"}}]},
+      "list": {"anyOf": [{"type": "string"}, {"type": "object", "additionalProperties": {"type": "string"}}]},
+      "bash": {"anyOf": [{"type": "string"}, {"type": "object", "additionalProperties": {"type": "string"}}]},
+      "task": {"anyOf": [{"type": "string"}, {"type": "object", "additionalProperties": {"type": "string"}}]},
+      "todowrite": {"type": "string"},
+      "question": {"type": "string"},
+      "webfetch": {"type": "string"},
+      "websearch": {"type": "string"},
+      "codesearch": {"type": "string"},
+      "lsp": {"anyOf": [{"type": "string"}, {"type": "object", "additionalProperties": {"type": "string"}}]},
+      "doom_loop": {"type": "string"},
+      "skill": {"anyOf": [{"type": "string"}, {"type": "object", "additionalProperties": {"type": "string"}}]}
+    }
+  }
+}

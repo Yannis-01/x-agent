@@ -54,6 +54,7 @@ pub(crate) enum Input {
 
 #[derive(Debug)]
 pub(crate) struct Workspace {
+    pub scope: Option<String>,
     pub binding: WorkspaceBinding,
     pub layers: Vec<(ConfigSource, Input)>,
 }
@@ -155,7 +156,13 @@ impl Workspace {
             };
             layers.push((source, input));
         }
-        Ok(Self { binding, layers })
+        // Requests in different directories share a handle when they resolve to the same project.
+        binding.directory = project;
+        Ok(Self {
+            scope: None,
+            binding,
+            layers,
+        })
     }
     pub fn input(&self, source: ConfigSource) -> &Input {
         &self

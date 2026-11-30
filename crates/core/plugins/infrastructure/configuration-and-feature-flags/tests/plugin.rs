@@ -4,6 +4,9 @@ use codeagent_plugin_configuration_and_feature_flags::{
 use cordis_plugin_sdk::{FiberState, PreparedPlugin, Runtime};
 use std::sync::Arc;
 
+#[path = "plugin/settings_review.rs"]
+mod settings_review;
+
 #[tokio::test]
 async fn one_settings_plugin_serves_two_workspaces_and_retires_all_published_ports() {
     use codeagent_plugin_configuration_and_feature_flags::{

@@ -1,4 +1,4 @@
-use super::{Disk, FileLayer, Input, Record, SettingsEngine, blocking};
+use super::{Disk, FileLayer, Record, SettingsEngine, blocking};
 use core_contracts::settings::*;
 use core_services::base::settings_events::{ChangeOrigin, ChangeTarget, SettingsChange};
 use std::{sync::Arc, time::Duration};
@@ -26,13 +26,20 @@ impl SettingsEngine {
         let key = (file.target.path().to_owned(), file.source);
         {
             let state = self.state();
-            if state.prepared.get(&key) == Some(&state.catalog_epoch) {
+            if !state.reload.contains(&key.0)
+                && state.prepared.get(&key) == Some(&state.catalog_epoch)
+            {
                 return Ok(());
             }
         }
         let permit = self.gate(&key.0).lock_owned().await;
         let (catalog, epoch, accepted) = {
-            let state = self.state();
+            let mut state = self.state();
+            if state.reload.remove(&key.0) {
+                state.records.remove(&key.0);
+                state.prepared.retain(|(p, _), _| p != &key.0);
+                state.observed.remove(&key.0);
+            }
             if state.prepared.get(&key) == Some(&state.catalog_epoch) {
                 return Ok(());
             }
@@ -74,7 +81,7 @@ impl SettingsEngine {
                                                 committed = Some(ChangeOrigin::InternalWrite);
                                             }
                                         }
-                                        Err(error) => migration = Some(error.to_string()),
+                                        Err(error) => return Err(error),
                                     }
                                 }
                                 Ok(_) => (),
@@ -105,6 +112,7 @@ impl SettingsEngine {
                         .as_ref()
                         .map(|r| r.disk.clone())
                         .unwrap_or(Disk::Invalid(message)),
+                    Err(error @ SettingsError::LockTimeout { .. }) => return Err(error),
                     Err(err) => {
                         migration = Some(err.to_string());
                         accepted
@@ -206,23 +214,22 @@ impl SettingsEngine {
                 engine.publish(
                     &file,
                     Record {
-                        disk: Disk::Present(raw, updated.hash.clone()),
+                        disk: Disk::Present(raw, updated.hash),
                         diagnostic: None,
                     },
                     Some(ChangeOrigin::InternalWrite),
                 );
             }
             drop(lock);
-            if change.source == WritableSource::Local && file.target.path().is_file() {
-                if let Some(root) = &file.project_root {
-                    super::storage::ensure_gitignore(root).map_err(|_| {
-                        SettingsError::PostCommit {
-                            source: change.source,
-                            stage: "gitignore".into(),
-                            hash: updated.hash.clone(),
-                        }
-                    })?;
-                }
+            if change.source == WritableSource::Local
+                && file.target.path().is_file()
+                && let Some(root) = &file.project_root
+            {
+                super::storage::ensure_gitignore(root).map_err(|_| SettingsError::PostCommit {
+                    source: change.source,
+                    stage: "gitignore".into(),
+                    hash: updated.hash,
+                })?;
             }
             Ok(updated)
         })
@@ -232,14 +239,10 @@ impl SettingsEngine {
     pub(super) fn workspace_files(&self) -> Vec<FileLayer> {
         let s = self.state();
         let mut files = std::collections::BTreeMap::new();
-        for w in s.workspaces.values() {
-            for (_, source) in &w.layers {
-                if let Input::File(file) = source {
-                    files
-                        .entry(file.target.path().to_owned())
-                        .or_insert_with(|| file.clone());
-                }
-            }
+        for file in s.files() {
+            files
+                .entry(file.target.path().to_owned())
+                .or_insert_with(|| file.clone());
         }
         files.into_values().collect()
     }

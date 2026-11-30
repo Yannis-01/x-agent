@@ -2,22 +2,26 @@
 use core_contracts::settings::*;
 use serde_json::Value;
 
-fn fields() -> Vec<FieldSpec> {
-    vec![
-        FieldSpec::object("env").open(),
-        FieldSpec::object("projects").open(),
-        FieldSpec::integer("cleanupPeriodDays").range(0., i64::MAX as f64),
-    ]
+fn fields() -> &'static [FieldSpec] {
+    static FIELDS: std::sync::LazyLock<Vec<FieldSpec>> = std::sync::LazyLock::new(|| {
+        let mut fields = declared_fields(include_str!("settings_fields.json"));
+        fields.extend([
+            FieldSpec::object("env").open(),
+            FieldSpec::object("projects").open(),
+        ]);
+        fields
+    });
+    &FIELDS
 }
 
 pub fn registration() -> Registration {
-    Registration::new(crate::PLUGIN_ID, fields())
+    Registration::new(crate::PLUGIN_ID, fields().iter().cloned())
         .with_validator("session/1", validate)
         .with_public_projection("session/public/1", project_public)
 }
 
 fn validate(source: Option<ConfigSource>, values: &Document) -> Vec<FieldDiagnostic> {
-    let mut errors = validate_registered_fields(&fields(), source, values);
+    let mut errors = validate_registered_fields(fields(), source, values);
     if values
         .get("env")
         .and_then(Value::as_object)

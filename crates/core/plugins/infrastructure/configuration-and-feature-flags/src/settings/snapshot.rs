@@ -1,12 +1,26 @@
 use super::catalog::{FieldCatalog, merge_layer};
+use super::environment::{merge_environment, session_env};
 use super::workspace::Input;
 use super::{Disk, SnapshotEntry, canonical};
 use core_contracts::settings::*;
+use std::collections::BTreeMap;
 
-pub(super) fn build(entry: &SnapshotEntry) -> Result<WorkspaceConfigView, SettingsError> {
-    let mut effective = Document::new();
+/// Host-only fields share the snapshot lifetime but never enter the serialized configuration.
+pub(super) struct Snapshot {
+    pub view: WorkspaceConfigView,
+    pub environment: BTreeMap<String, String>,
+}
+
+#[derive(Default)]
+struct Accumulator {
+    effective: Document,
+    environment: Document,
+    diagnostics: Vec<FieldDiagnostic>,
+}
+
+pub(super) fn build(entry: &SnapshotEntry) -> Result<Snapshot, SettingsError> {
+    let mut combined = Accumulator::default();
     let mut layers = Vec::with_capacity(entry.workspace.layers.len());
-    let mut diagnostics = Vec::new();
     for (source, input) in &entry.workspace.layers {
         let source = *source;
         let mut layer = ConfigLayer {
@@ -18,29 +32,16 @@ pub(super) fn build(entry: &SnapshotEntry) -> Result<WorkspaceConfigView, Settin
         match input {
             Input::Defaults => {
                 let defaults = entry.catalog.defaults();
-                project(
+                combined.project(
                     &entry.catalog,
-                    source,
+                    &mut layer,
                     &defaults,
                     canonical::layer_hash(&defaults)?,
-                    &mut layer,
-                    &mut effective,
-                    &mut diagnostics,
-                    false,
-                )?;
+                );
             }
             Input::Flag => {
-                if let Some(raw) = entry.workspace.binding.flag_document.as_ref() {
-                    project(
-                        &entry.catalog,
-                        source,
-                        raw,
-                        canonical::layer_hash(raw)?,
-                        &mut layer,
-                        &mut effective,
-                        &mut diagnostics,
-                        true,
-                    )?;
+                if let Some(raw) = &entry.workspace.binding.flag_document {
+                    combined.project(&entry.catalog, &mut layer, raw, canonical::layer_hash(raw)?);
                 }
             }
             Input::Disabled => layer.status = LayerStatus::Disabled,
@@ -48,20 +49,11 @@ pub(super) fn build(entry: &SnapshotEntry) -> Result<WorkspaceConfigView, Settin
             Input::File(file) => {
                 let record = &entry.records[file.target.path()];
                 if let Some(message) = &record.diagnostic {
-                    diagnostics.push(issue(source, message));
+                    combined.issue(source, message);
                 }
                 match &record.disk {
                     Disk::Present(raw, hash) => {
-                        project(
-                            &entry.catalog,
-                            source,
-                            raw,
-                            hash.clone(),
-                            &mut layer,
-                            &mut effective,
-                            &mut diagnostics,
-                            true,
-                        )?;
+                        combined.project(&entry.catalog, &mut layer, raw, *hash)
                     }
                     Disk::Missing if file.can_write() => {
                         layer.hash = Some(canonical::missing_hash())
@@ -69,69 +61,88 @@ pub(super) fn build(entry: &SnapshotEntry) -> Result<WorkspaceConfigView, Settin
                     Disk::Missing => (),
                     Disk::Invalid(message) => {
                         layer.status = LayerStatus::Invalid;
-                        diagnostics.push(issue(source, message));
+                        combined.issue(source, message);
                     }
                 }
             }
         }
         layers.push(layer);
     }
+    let Accumulator {
+        effective,
+        environment,
+        mut diagnostics,
+    } = combined;
     diagnostics.extend(entry.catalog.effective_diagnostics(&effective));
     let effective_hash = canonical::effective_hash(&effective)?;
-    Ok(WorkspaceConfigView {
-        effective,
-        effective_hash,
-        layers,
-        diagnostics,
+    Ok(Snapshot {
+        view: WorkspaceConfigView {
+            effective,
+            effective_hash,
+            layers,
+            diagnostics,
+        },
+        environment: session_env(&environment),
     })
 }
 
-fn issue(source: ConfigSource, message: &str) -> FieldDiagnostic {
-    FieldDiagnostic {
-        source: Some(source),
-        path: String::new(),
-        message: message.to_owned(),
+impl Accumulator {
+    fn issue(&mut self, source: ConfigSource, message: &str) {
+        self.diagnostics.push(FieldDiagnostic {
+            source: Some(source),
+            path: String::new(),
+            message: message.to_owned(),
+        });
     }
-}
 
-#[allow(clippy::too_many_arguments)]
-fn project(
-    catalog: &FieldCatalog,
-    source: ConfigSource,
-    raw: &Document,
-    hash: LayerHash,
-    layer: &mut ConfigLayer,
-    effective: &mut Document,
-    diagnostics: &mut Vec<FieldDiagnostic>,
-    migrate: bool,
-) -> Result<(), SettingsError> {
-    layer.hash = Some(hash);
-    let logical = if migrate {
-        match catalog.migrate(source, raw) {
-            Ok(value) => value,
-            Err(err) => {
-                diagnostics.push(issue(source, &err.to_string()));
-                if source == ConfigSource::Flag {
-                    layer.status = LayerStatus::Invalid;
-                    layer.values = Some(catalog.project(source, raw).values);
-                    return Ok(());
+    fn project(
+        &mut self,
+        catalog: &FieldCatalog,
+        layer: &mut ConfigLayer,
+        raw: &Document,
+        hash: LayerHash,
+    ) {
+        let source = layer.source;
+        layer.hash = Some(hash);
+        let logical = if source == ConfigSource::Plugin {
+            raw.clone()
+        } else {
+            match catalog.migrate(source, raw) {
+                Ok(value) => value,
+                Err(error) => {
+                    self.issue(source, &error.to_string());
+                    if source == ConfigSource::Flag {
+                        layer.status = LayerStatus::Invalid;
+                        layer.values = Some(catalog.project(source, raw).values);
+                        return;
+                    }
+                    raw.clone()
                 }
-                raw.clone()
+            }
+        };
+        let projection = catalog.project(source, &logical);
+        layer.values = Some(projection.values);
+        layer.status = if projection.invalid {
+            LayerStatus::Invalid
+        } else {
+            LayerStatus::Included
+        };
+        if !projection.invalid {
+            merge_layer(&mut self.effective, &projection.accepted);
+            if catalog.owner_of("env").is_some()
+                && !projection
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.path.is_empty() || d.path == "env" || d.path.starts_with("env."))
+            {
+                merge_environment(
+                    &mut self.environment,
+                    &logical,
+                    source,
+                    &mut self.diagnostics,
+                );
             }
         }
-    } else {
-        raw.clone()
-    };
-    let projection = catalog.project(source, &logical);
-    layer.values = Some(projection.values);
-    layer.status = if projection.invalid {
-        LayerStatus::Invalid
-    } else {
-        LayerStatus::Included
-    };
-    diagnostics.extend(projection.diagnostics);
-    if !projection.invalid {
-        merge_layer(effective, &projection.accepted);
+        self.diagnostics.extend(projection.diagnostics);
     }
-    Ok(())
 }

@@ -5,6 +5,7 @@ pub mod document;
 pub mod environment;
 mod external;
 mod global;
+mod hooks;
 mod io;
 mod snapshot;
 pub mod storage;
@@ -16,9 +17,9 @@ use core_contracts::settings::*;
 use core_services::base::settings_events::SettingsChange;
 use core_services::base::{SettingsBackend, SettingsFuture};
 pub use external::{ChangeFuture, ChangeHook};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use tokio::sync::{Mutex as AsyncMutex, OnceCell, mpsc};
 use workspace::{FileLayer, Input, Workspace};
 pub use workspace::{SettingsPaths, WorkspaceBinding};
@@ -30,7 +31,7 @@ pub struct SettingsEngine {
 struct Inner {
     paths: SettingsPaths,
     state: Mutex<State>,
-    scan_gate: AsyncMutex<()>,
+    global_target: OnceLock<storage::FileTarget>,
     watch: Mutex<watch::DirectoryWatch>,
     hook: Mutex<Option<Arc<dyn ChangeHook>>>,
 }
@@ -41,6 +42,10 @@ struct State {
     catalog_epoch: u64,
     workspaces: HashMap<WorkspaceHandle, Arc<Workspace>>,
     slots: HashMap<PathBuf, Arc<AsyncMutex<()>>>,
+    reviews: HashMap<PathBuf, Arc<AsyncMutex<()>>>,
+    reload: HashSet<PathBuf>,
+    global_record: Option<Arc<Record>>,
+    global_user: Option<FileLayer>,
     records: HashMap<PathBuf, Arc<Record>>,
     prepared: HashMap<(PathBuf, ConfigSource), u64>,
     snapshots: HashMap<WorkspaceHandle, Arc<SnapshotEntry>>,
@@ -68,7 +73,7 @@ impl Disk {
     fn writable_hash(&self) -> Option<LayerHash> {
         match self {
             Self::Missing => Some(canonical::missing_hash()),
-            Self::Present(_, hash) => Some(hash.clone()),
+            Self::Present(_, hash) => Some(*hash),
             Self::Invalid(_) => None,
         }
     }
@@ -83,7 +88,68 @@ struct SnapshotEntry {
     catalog: Arc<FieldCatalog>,
     workspace: Arc<Workspace>,
     records: HashMap<PathBuf, Arc<Record>>,
-    snapshot: OnceCell<Arc<WorkspaceConfigView>>,
+    snapshot: OnceCell<Arc<snapshot::Snapshot>>,
+}
+
+impl State {
+    fn files(&self) -> impl Iterator<Item = &FileLayer> {
+        self.workspaces
+            .values()
+            .flat_map(|w| &w.layers)
+            .filter_map(|(_, input)| match input {
+                Input::File(f) => Some(f),
+                _ => None,
+            })
+            .chain(self.global_user.iter())
+    }
+    fn references(&self, path: &Path) -> bool {
+        self.files().any(|f| f.target.path() == path)
+    }
+
+    fn retire_layer(&mut self, path: &Path) {
+        self.records.remove(path);
+        self.prepared.retain(|(p, _), _| p != path);
+        self.observed.remove(path);
+        if self
+            .slots
+            .get(path)
+            .is_some_and(|lock| Arc::strong_count(lock) > 1)
+        {
+            // An already admitted writer can finish publishing. Recheck its baseline
+            // under the same gate on the next load.
+            self.reload.insert(path.to_owned());
+        } else {
+            self.slots.remove(path);
+            self.reload.remove(path);
+        }
+        if self
+            .reviews
+            .get(path)
+            .is_none_or(|lock| Arc::strong_count(lock) == 1)
+        {
+            self.reviews.remove(path);
+        }
+    }
+}
+
+impl SnapshotEntry {
+    async fn built(self: Arc<Self>) -> Result<Arc<snapshot::Snapshot>, SettingsError> {
+        if let Some(view) = self.snapshot.get() {
+            return Ok(view.clone());
+        }
+        // The build belongs to this immutable entry, even if its first reader disconnects.
+        tokio::spawn(async move {
+            self.snapshot
+                .get_or_try_init(|| {
+                    let entry = self.clone();
+                    async move { blocking(move || snapshot::build(&entry).map(Arc::new)).await }
+                })
+                .await
+                .cloned()
+        })
+        .await
+        .map_err(|e| SettingsError::Unavailable(e.to_string()))?
+    }
 }
 
 impl SettingsEngine {
@@ -92,7 +158,7 @@ impl SettingsEngine {
             inner: Arc::new(Inner {
                 paths,
                 state: Mutex::new(State::default()),
-                scan_gate: AsyncMutex::new(()),
+                global_target: OnceLock::new(),
                 watch: Mutex::default(),
                 hook: Mutex::new(None),
             }),
@@ -115,9 +181,32 @@ impl SettingsEngine {
         &self,
         binding: WorkspaceBinding,
     ) -> Result<WorkspaceHandle, SettingsError> {
-        let ws = Workspace::resolve(&self.inner.paths, binding)?;
+        self.bind_workspace_in(None, binding, |_| true)
+    }
+    /// Isolate independently opened host workspaces while sharing their physical source records.
+    pub fn bind_workspace_in(
+        &self,
+        scope: Option<String>,
+        binding: WorkspaceBinding,
+        project_path_allowed: impl Fn(&Path) -> bool,
+    ) -> Result<WorkspaceHandle, SettingsError> {
+        let mut ws = Workspace::resolve(&self.inner.paths, binding)?;
+        if ws.layers.iter().any(|(_, input)| {
+            matches!(input, Input::File(f)
+            if f.project_root.is_some() && !project_path_allowed(f.target.path()))
+        }) {
+            return Err(SettingsError::UnknownWorkspace);
+        }
+        ws.scope = scope;
+        // Reserve the global file when it is available. A broken unrelated global
+        // path does not prevent opening a project.
+        let _ = self.global_target();
         let mut s = self.state();
-        if let Some((id, _)) = s.workspaces.iter().find(|(_, v)| v.binding == ws.binding) {
+        if let Some((id, _)) = s
+            .workspaces
+            .iter()
+            .find(|(_, v)| v.scope == ws.scope && v.binding == ws.binding)
+        {
             let handle = id.clone();
             drop(s);
             self.sync_watches();
@@ -125,6 +214,9 @@ impl SettingsEngine {
         }
         // One physical file has one trust level and one change-event identity.
         let mut roles = HashMap::new();
+        if let Some(user) = &s.global_user {
+            roles.insert(user.target.path(), ConfigSource::User);
+        }
         for workspace in s
             .workspaces
             .values()
@@ -132,6 +224,17 @@ impl SettingsEngine {
             .chain(std::iter::once(&ws))
         {
             for (source, input) in &workspace.layers {
+                if let Input::File(file) = input
+                    && self
+                        .inner
+                        .global_target
+                        .get()
+                        .is_some_and(|g| g.path() == file.target.path())
+                {
+                    return Err(SettingsError::InvalidTarget(
+                        "global preferences and a settings layer resolve to the same file".into(),
+                    ));
+                }
                 if let Input::File(file) = input
                     && roles
                         .insert(file.target.path(), *source)
@@ -141,6 +244,15 @@ impl SettingsEngine {
                         "distinct enabled layers resolve to the same settings file".into(),
                     ));
                 }
+            }
+        }
+        for (_, input) in &ws.layers {
+            if let Input::File(file) = input
+                && !s.references(file.target.path())
+            {
+                // A reader admitted before the final close may have finished loading
+                // this path while its directory had no watch.
+                s.retire_layer(file.target.path());
             }
         }
         static NEXT_HANDLE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -159,27 +271,10 @@ impl SettingsEngine {
         state.snapshots.remove(handle);
         for (_, input) in &closed.layers {
             let Input::File(file) = input else { continue };
-            if !matches!(file.source, ConfigSource::Project | ConfigSource::Local) {
-                continue;
-            }
             let path = file.target.path();
-            let referenced = state.workspaces.values().any(|w| {
-                w.layers
-                    .iter()
-                    .any(|(_, i)| matches!(i,Input::File(f) if f.target.path()==path))
-            });
-            if referenced
-                || state
-                    .slots
-                    .get(path)
-                    .is_some_and(|lock| Arc::strong_count(lock) > 1)
-            {
-                continue;
+            if !state.references(path) {
+                state.retire_layer(path);
             }
-            state.records.remove(path);
-            state.prepared.retain(|(p, _), _| p != path);
-            state.observed.remove(path);
-            state.slots.remove(path);
         }
         drop(state);
         self.sync_watches();
@@ -209,9 +304,26 @@ impl SettingsEngine {
             })
             .collect())
     }
+    pub fn source_path(
+        &self,
+        handle: &WorkspaceHandle,
+        source: ConfigSource,
+    ) -> Result<Option<PathBuf>, SettingsError> {
+        Ok(match self.workspace(handle)?.input(source) {
+            Input::File(file) => Some(file.target.path().to_owned()),
+            _ => None,
+        })
+    }
     fn gate(&self, path: &Path) -> Arc<AsyncMutex<()>> {
         self.state()
             .slots
+            .entry(path.to_owned())
+            .or_default()
+            .clone()
+    }
+    fn review_gate(&self, path: &Path) -> Arc<AsyncMutex<()>> {
+        self.state()
+            .reviews
             .entry(path.to_owned())
             .or_default()
             .clone()
@@ -248,20 +360,8 @@ impl SettingsEngine {
             return Err(SettingsError::SourceDisabled { source });
         }
         let entry = self.entry(handle, ws).await?;
-        let snapshot =
-            if let Some(view) = entry.snapshot.get() {
-                view.clone()
-            } else {
-                // Once initialization has started, losing one request cannot cancel the shared merge.
-                tokio::spawn(async move {
-                    entry.snapshot.get_or_try_init(||{
-                    let entry=entry.clone();
-                    async move{blocking(move||snapshot::build(&entry).map(Arc::new)).await}
-                }).await.cloned()
-                })
-                .await
-                .map_err(|e| SettingsError::Unavailable(e.to_string()))??
-            };
+        let snapshot = entry.built().await?;
+        let snapshot = &snapshot.view;
         match source {
             None => Ok(ConfigRead::Workspace((*snapshot).clone())),
             Some(source) => Ok(ConfigRead::Layer(LayerConfigView {
@@ -271,7 +371,7 @@ impl SettingsEngine {
                     .find(|l| l.source == source)
                     .expect("complete snapshot")
                     .clone(),
-                effective_hash: snapshot.effective_hash.clone(),
+                effective_hash: snapshot.effective_hash,
                 diagnostics: snapshot
                     .diagnostics
                     .iter()
@@ -364,7 +464,7 @@ impl SettingsEngine {
         if current != change.hash {
             return Err(SettingsError::LayerHashConflict {
                 source: change.source,
-                expected_hash: change.hash.clone(),
+                expected_hash: change.hash,
                 current_hash: current,
             });
         }

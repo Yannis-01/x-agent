@@ -56,24 +56,52 @@ struct Selector {
     directory: Option<String>,
 }
 
-fn principal(caller: Option<Extension<ConfigPrincipal>>) -> Result<ConfigPrincipal, Response> {
-    caller.map(|e| e.0).ok_or_else(|| {
-        problem(
-            StatusCode::UNAUTHORIZED,
-            "unauthorized",
-            "auth.required",
-            "Bearer token required",
-            json!({}),
-        )
-    })
+enum RequestError {
+    Unauthorized,
+    RootRequired,
+    Settings(SettingsError),
 }
 
-fn configured(state: &ServerState) -> Result<Arc<HostSettings>, Response> {
-    state.settings.clone().ok_or_else(|| {
-        error(SettingsError::Unavailable(
-            "workspace settings unavailable".into(),
-        ))
-    })
+impl From<SettingsError> for RequestError {
+    fn from(error: SettingsError) -> Self {
+        Self::Settings(error)
+    }
+}
+
+impl IntoResponse for RequestError {
+    fn into_response(self) -> Response {
+        match self {
+            Self::Unauthorized => unauthorized(),
+            Self::RootRequired => forbidden("root"),
+            Self::Settings(err) => settings_error_response(err),
+        }
+    }
+}
+
+fn principal(caller: Option<Extension<ConfigPrincipal>>) -> Result<ConfigPrincipal, RequestError> {
+    caller.map(|e| e.0).ok_or(RequestError::Unauthorized)
+}
+
+pub(crate) fn unauthorized() -> Response {
+    let mut response = problem(
+        StatusCode::UNAUTHORIZED,
+        "unauthorized",
+        "auth.invalid_request",
+        "Missing or invalid authentication token",
+        json!({}),
+    );
+    response.headers_mut().insert(
+        axum::http::header::WWW_AUTHENTICATE,
+        axum::http::HeaderValue::from_static("Bearer"),
+    );
+    response
+}
+
+fn configured(state: &ServerState) -> Result<Arc<HostSettings>, SettingsError> {
+    state
+        .settings
+        .clone()
+        .ok_or_else(|| SettingsError::Unavailable("workspace settings unavailable".into()))
 }
 
 async fn resolve(
@@ -81,18 +109,13 @@ async fn resolve(
     host: Arc<HostSettings>,
     owner: String,
     query: Selector,
-) -> Result<WorkspaceHandle, Response> {
+) -> Result<WorkspaceHandle, SettingsError> {
     tokio::task::spawn_blocking(move || host.locate(&state, &owner, query))
         .await
-        .map_err(|_| {
-            error(SettingsError::Unavailable(
-                "workspace discovery unavailable".into(),
-            ))
-        })?
-        .map_err(error)
+        .map_err(|_| SettingsError::Unavailable("workspace discovery unavailable".into()))?
 }
 
-type Reply = Result<Json<Value>, Response>;
+type Reply = Result<Json<Value>, RequestError>;
 
 async fn update_project(
     State(state): State<ServerState>,
@@ -103,56 +126,34 @@ async fn update_project(
     let owner = principal(caller)?.owner;
     let host = configured(&state)?;
     let query = query
-        .map_err(|_| {
-            error(SettingsError::InvalidRequest(
-                "expected workspace or directory".into(),
-            ))
-        })?
+        .map_err(|_| SettingsError::InvalidRequest("expected workspace or directory".into()))?
         .0;
     let body = patch_document(input)?;
     let workspace = resolve(state, host.clone(), owner, query).await?;
     let ConfigRead::Layer(view) = host
         .reader
         .read_config(&workspace, Some(ConfigSource::Project))
-        .await
-        .map_err(error)?
+        .await?
     else {
         return Err(invalid_response());
     };
-    let hash = view.layer.hash.ok_or_else(|| {
-        error(SettingsError::InvalidTarget(
-            "project layer is unavailable".into(),
-        ))
-    })?;
+    let hash = view
+        .layer
+        .hash
+        .ok_or_else(|| SettingsError::InvalidTarget("project layer is unavailable".into()))?;
     let change = WriteFields::patch(WritableSource::Project, hash, body);
-    host.engine
-        .validate_change(&workspace, &change)
-        .await
-        .map_err(error)?;
-    host.writer
-        .write_fields(&workspace, change)
-        .await
-        .map_err(error)?;
-    let ConfigRead::Workspace(view) = host
-        .reader
-        .read_config(&workspace, None)
-        .await
-        .map_err(error)?
-    else {
+    host.engine.validate_change(&workspace, &change).await?;
+    host.writer.write_fields(&workspace, change).await?;
+    let ConfigRead::Workspace(view) = host.reader.read_config(&workspace, None).await? else {
         return Err(invalid_response());
     };
     Ok(Json(Value::Object(view.effective)))
 }
 
-fn patch_document(input: Result<Json<Document>, JsonRejection>) -> Result<Document, Response> {
-    let body = input
-        .map_err(|_| {
-            error(SettingsError::InvalidRequest(
-                "expected a JSON object".into(),
-            ))
-        })?
-        .0;
-    Ok(body)
+fn patch_document(input: Result<Json<Document>, JsonRejection>) -> Result<Document, SettingsError> {
+    input
+        .map(|Json(document)| document)
+        .map_err(|_| SettingsError::InvalidRequest("expected a JSON object".into()))
 }
 
 async fn global(
@@ -161,10 +162,8 @@ async fn global(
 ) -> Reply {
     principal(caller)?;
     let host = configured(&state)?;
-    let handle = host.global_handle().map_err(error)?;
-    Ok(Json(Value::Object(
-        host.engine.read_global(&handle).await.map_err(error)?,
-    )))
+    let handle = host.global_handle()?;
+    Ok(Json(Value::Object(host.engine.read_global(&handle).await?)))
 }
 
 async fn update_global(
@@ -175,12 +174,9 @@ async fn update_global(
     principal(caller)?;
     let host = configured(&state)?;
     let body = patch_document(input)?;
-    let handle = host.global_handle().map_err(error)?;
+    let handle = host.global_handle()?;
     Ok(Json(Value::Object(
-        host.engine
-            .update_global(&handle, body)
-            .await
-            .map_err(error)?,
+        host.engine.update_global(&handle, body).await?,
     )))
 }
 
@@ -190,43 +186,58 @@ async fn diagnostics(
 ) -> Reply {
     let principal = principal(caller)?;
     if !principal.root {
-        return Err(forbidden("root"));
+        return Err(RequestError::RootRequired);
     }
     let host = configured(&state)?;
-    resolve(
-        state,
-        host.clone(),
-        principal.owner.clone(),
-        Selector::default(),
-    )
-    .await?;
+    let mut handles = host.handles(&principal.owner)?;
+    if handles.is_empty() {
+        handles.push(
+            resolve(
+                state,
+                host.clone(),
+                principal.owner.clone(),
+                Selector::default(),
+            )
+            .await?,
+        );
+    }
     let mut issues = std::collections::BTreeSet::new();
-    for workspace in host.handles(&principal.owner).map_err(error)? {
-        let ConfigRead::Workspace(view) = host
-            .reader
-            .read_config(&workspace, None)
-            .await
-            .map_err(error)?
-        else {
+    for workspace in handles {
+        let ConfigRead::Workspace(view) = host.reader.read_config(&workspace, None).await? else {
             return Err(invalid_response());
         };
         for issue in view.diagnostics {
-            issues.insert((issue.path, issue.message));
+            let file = issue
+                .source
+                .map(|source| host.engine.source_path(&workspace, source))
+                .transpose()?
+                .flatten()
+                .map(|p| p.display().to_string());
+            let path = if issue.path.is_empty() {
+                file.clone().unwrap_or_else(|| "$".to_owned())
+            } else {
+                issue.path
+            };
+            issues.insert((path, issue.message, file));
         }
     }
     let errors: Vec<_> = issues
         .into_iter()
-        .map(|(path, message)| json!({"path":path,"message":message}))
+        .map(|(path, message, file)| {
+            let mut issue = json!({"path":path,"message":message});
+            if let Some(file) = file {
+                issue["file"] = json!(file);
+            }
+            issue
+        })
         .collect();
     Ok(Json(
         json!({"hasErrors":!errors.is_empty(),"errors":errors}),
     ))
 }
 
-fn invalid_response() -> Response {
-    error(SettingsError::Unavailable(
-        "unexpected settings response".into(),
-    ))
+fn invalid_response() -> RequestError {
+    SettingsError::Unavailable("unexpected settings response".into()).into()
 }
 
 pub(crate) fn forbidden(scope: &str) -> Response {
@@ -254,7 +265,7 @@ fn problem(status: StatusCode, code: &str, id: &str, message: &str, details: Val
         .into_response()
 }
 
-fn error(err: SettingsError) -> Response {
+fn settings_error_response(err: SettingsError) -> Response {
     match err {
         SettingsError::LayerHashConflict {
             source,

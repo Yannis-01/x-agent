@@ -41,7 +41,7 @@ fn check(
         message: message.into(),
     };
     let Some(value) = find(doc, &field.path) else {
-        if source.is_none() && field.required {
+        if source.is_none() && field.required && !field.private {
             issues.push(issue("Required setting is missing"));
         }
         return;
@@ -49,18 +49,9 @@ fn check(
     if value.is_null() && source.is_some() {
         return;
     }
-    let valid = match field.kind {
-        FieldType::String => value.is_string(),
-        FieldType::Boolean => value.is_boolean(),
-        FieldType::Number => value.is_number(),
-        FieldType::Integer => value
-            .as_number()
-            .is_some_and(|n| is_integer(&n.to_string())),
-        FieldType::Object => value.is_object(),
-        FieldType::Array => value.is_array(),
-    };
-    if !valid {
+    if !field.kind.accepts(value) {
         issues.push(issue(match field.kind {
+            FieldType::Any => unreachable!(),
             FieldType::String => "Expected string",
             FieldType::Number => "Expected number",
             FieldType::Integer => "Expected integer",
@@ -70,25 +61,34 @@ fn check(
         }));
         return;
     }
+    if let Some(shape) = &field.shape
+        && !shape.accepts(value, source.is_some())
+    {
+        issues.push(issue("Value does not match the declared setting shape"));
+    }
     if let Some(number) = value.as_number()
         && (field.minimum.is_some() || field.maximum.is_some())
+        && !in_range(number, field.minimum, field.maximum)
     {
-        let n = decimal_order(number.as_str());
-        let in_range = field
-            .minimum
-            .is_none_or(|min| n >= decimal_order(&min.to_string()))
-            && field
-                .maximum
-                .is_none_or(|max| n <= decimal_order(&max.to_string()));
-        if !in_range {
-            issues.push(issue("Number is outside the allowed range"));
-        }
+        issues.push(issue("Number is outside the allowed range"));
     }
     if let Some(obj) = value.as_object() {
         for sub in &field.properties {
             check(sub, &path, source, obj, issues);
         }
     }
+}
+pub(super) fn in_range(
+    number: &serde_json::Number,
+    minimum: Option<f64>,
+    maximum: Option<f64>,
+) -> bool {
+    if minimum.is_none() && maximum.is_none() {
+        return true;
+    }
+    let n = decimal_order(number.as_str());
+    minimum.is_none_or(|min| n >= decimal_order(&min.to_string()))
+        && maximum.is_none_or(|max| n <= decimal_order(&max.to_string()))
 }
 /// Compare a JSON decimal to the finite schema bounds without rounding its significant digits.
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
@@ -124,7 +124,7 @@ fn decimal_order(number: &str) -> DecimalOrder {
     }
 }
 
-fn is_integer(number: &str) -> bool {
+pub(super) fn is_integer(number: &str) -> bool {
     let (mantissa, exponent) = number.split_once(['e', 'E']).unwrap_or((number, "0"));
     let frac = mantissa.split_once('.').map_or(0, |(_, f)| f.len());
     let exp = exponent.parse::<i64>().unwrap_or_else(|_| {

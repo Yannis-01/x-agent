@@ -1,7 +1,9 @@
 use super::{ConfigSource, Document, FieldDiagnostic, SettingsError, WritableSource};
 use serde_json::Value;
+use std::{collections::BTreeMap, sync::Arc};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum FieldType {
     String,
     Number,
@@ -9,6 +11,34 @@ pub enum FieldType {
     Boolean,
     Object,
     Array,
+    Any,
+}
+
+impl FieldType {
+    pub fn accepts(self, value: &Value) -> bool {
+        match self {
+            Self::Any => true,
+            Self::String => value.is_string(),
+            Self::Boolean => value.is_boolean(),
+            Self::Number => value.is_number(),
+            Self::Integer => value
+                .as_number()
+                .is_some_and(|n| super::validation::is_integer(n.as_str())),
+            Self::Object => value.is_object(),
+            Self::Array => value.is_array(),
+        }
+    }
+
+    pub fn overlaps(self, other: Self) -> bool {
+        self == other
+            || matches!(
+                (self, other),
+                (Self::Any, _)
+                    | (_, Self::Any)
+                    | (Self::Integer, Self::Number)
+                    | (Self::Number, Self::Integer)
+            )
+    }
 }
 
 /// A field's public logical name may differ from its absolute storage path.
@@ -25,6 +55,8 @@ pub struct FieldSpec {
     pub minimum: Option<f64>,
     pub maximum: Option<f64>,
     pub writable: Option<Vec<WritableSource>>,
+    /// Shape of a map value, array item, enum or union supplied by the owner.
+    pub shape: Option<Arc<super::ValueShape>>,
 }
 impl FieldSpec {
     pub fn new(path: impl Into<String>, kind: FieldType) -> Self {
@@ -40,6 +72,7 @@ impl FieldSpec {
             minimum: None,
             maximum: None,
             writable: None,
+            shape: None,
         }
     }
     pub fn string(path: impl Into<String>) -> Self {
@@ -137,6 +170,8 @@ pub struct Registration {
     pub owner: String,
     pub fields: Vec<FieldSpec>,
     pub compat: Option<ReadCompat>,
+    /// A reused disk name is historical only when its input has this distinguishable type.
+    pub legacy_kinds: BTreeMap<String, FieldType>,
     pub validator: FieldValidator,
     pub public_projection: Option<(String, ProjectSettings)>,
 }
@@ -146,6 +181,7 @@ impl Registration {
             owner: owner.into(),
             fields: fields.into_iter().collect(),
             compat: None,
+            legacy_kinds: BTreeMap::new(),
             validator: FieldValidator::DeclaredFields,
             public_projection: None,
         }
@@ -173,6 +209,18 @@ impl Registration {
                 self.owner
             ))),
         }
+    }
+
+    pub fn with_legacy_kind(mut self, path: impl Into<String>, kind: FieldType) -> Self {
+        self.legacy_kinds.insert(path.into(), kind);
+        self
+    }
+    pub fn legacy_value<'a>(&self, path: &str, value: Option<&'a Value>) -> Option<&'a Value> {
+        value.filter(|v| {
+            self.legacy_kinds
+                .get(path)
+                .is_none_or(|kind| kind.accepts(v))
+        })
     }
 
     pub fn with_compat(mut self, compat: ReadCompat) -> Self {

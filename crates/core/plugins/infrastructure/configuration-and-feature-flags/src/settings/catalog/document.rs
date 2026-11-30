@@ -75,7 +75,7 @@ pub fn merge_layer(effective: &mut Document, layer: &Document) {
     }
 }
 
-pub(crate) fn merge_value(target: &mut Value, value: &Value) {
+pub(super) fn merge_value(target: &mut Value, value: &Value) {
     match value {
         Value::Object(map) => {
             if !target.is_object() {

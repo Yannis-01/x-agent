@@ -23,24 +23,29 @@ impl FieldCatalog {
             while let Some(segment) = parts.next() {
                 if parts.peek().is_none() {
                     let s = &mut parent["properties"][segment];
-                    let kind_name = match e.field.kind {
-                        FieldType::String => "string",
-                        FieldType::Integer => "integer",
-                        FieldType::Number => "number",
-                        FieldType::Object => "object",
-                        FieldType::Array => "array",
-                        FieldType::Boolean => "boolean",
-                    };
-                    s["type"] = if kind == SchemaKind::Layer {
-                        json!([kind_name, "null"])
+                    if let Some(shape) = &e.field.shape {
+                        *s = shape.public_schema(kind == SchemaKind::Layer);
                     } else {
-                        json!(kind_name)
-                    };
-                    if e.field.kind == FieldType::Object {
-                        s["additionalProperties"] =
-                            json!(kind == SchemaKind::Layer || e.field.open);
-                        if s.get("properties").is_none() {
-                            s["properties"] = json!({});
+                        let kind_name = match e.field.kind {
+                            FieldType::Any => unreachable!("a union has a value shape"),
+                            FieldType::String => "string",
+                            FieldType::Integer => "integer",
+                            FieldType::Number => "number",
+                            FieldType::Object => "object",
+                            FieldType::Array => "array",
+                            FieldType::Boolean => "boolean",
+                        };
+                        s["type"] = if kind == SchemaKind::Layer {
+                            json!([kind_name, "null"])
+                        } else {
+                            json!(kind_name)
+                        };
+                        if e.field.kind == FieldType::Object {
+                            s["additionalProperties"] =
+                                json!(kind == SchemaKind::Layer || e.field.open);
+                            if s.get("properties").is_none() {
+                                s["properties"] = json!({});
+                            }
                         }
                     }
                     if e.field.kind != FieldType::Object

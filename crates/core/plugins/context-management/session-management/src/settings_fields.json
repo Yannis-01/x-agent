@@ -1,0 +1,86 @@
+{
+  "cleanupPeriodDays": {"type": "integer", "default": 30, "minimum": 0},
+  "attribution": {"type": "object", "properties": {"commit": {"type": "string"}, "pr": {"type": "string"}}},
+  "includeCoAuthoredBy": {"type": "boolean"},
+  "includeGitInstructions": {"type": "boolean"},
+  "worktree": {
+    "type": "object",
+    "properties": {
+      "symlinkDirectories": {"type": "array", "items": {"type": "string"}},
+      "sparsePaths": {"type": "array", "items": {"type": "string"}},
+      "baseBranch": {"type": "string"}
+    }
+  },
+  "remote": {"type": "object", "properties": {"defaultEnvironmentId": {"type": "string"}}},
+  "plansDirectory": {"type": "string"},
+  "autoMemoryEnabled": {"type": "boolean"},
+  "memoryExtractInterval": {"type": "integer"},
+  "autoMemoryDirectory": {"type": "string"},
+  "experienceEnabled": {"type": "boolean"},
+  "autoMemoryEviction": {
+    "type": "object",
+    "properties": {
+      "maxFiles": {"type": "integer"},
+      "maxAgeDays": {"type": "integer"},
+      "minRecallCount": {"type": "integer"},
+      "protectionDays": {"type": "integer"}
+    }
+  },
+  "autoMemoryGate": {
+    "type": "object",
+    "properties": {
+      "adaptiveGateEnabled": {"type": "boolean"},
+      "ordinaryTurnExtractionEnabled": {"type": "boolean"},
+      "compactHardAttemptEnabled": {"type": "boolean"},
+      "cooldownMs": {"type": "integer"},
+      "contextPressureRatio": {"type": "number"},
+      "toolCallsBetweenExtractions": {"type": "integer"},
+      "compactBarrierTimeoutMs": {"type": "integer"},
+      "normalDeltaRatio": {"type": "number"},
+      "highDeltaRatio": {"type": "number"},
+      "normalDeltaTokensCap": {"type": "integer"},
+      "highDeltaTokensCap": {"type": "integer"}
+    },
+    "required": [
+      "adaptiveGateEnabled",
+      "ordinaryTurnExtractionEnabled",
+      "compactHardAttemptEnabled",
+      "cooldownMs",
+      "contextPressureRatio",
+      "toolCallsBetweenExtractions",
+      "compactBarrierTimeoutMs",
+      "normalDeltaRatio",
+      "highDeltaRatio",
+      "normalDeltaTokensCap",
+      "highDeltaTokensCap"
+    ]
+  },
+  "autoDreamEnabled": {"type": "boolean"},
+  "agentsMdExcludes": {"type": "array", "items": {"type": "string"}},
+  "postCompactRestore": {"type": "object", "properties": {"ratio": {"type": "number"}, "cap": {"type": "integer"}}},
+  "autoRecapEnabled": {"type": "boolean"},
+  "instructions": {"type": "array", "items": {"type": "string"}},
+  "watcher": {"type": "object", "properties": {"ignore": {"type": "array", "items": {"type": "string"}}}},
+  "snapshot": {"type": "boolean"},
+  "share": {"type": "string", "enum": ["manual", "auto", "disabled"]},
+  "autoshare": {"type": "boolean"},
+  "compaction": {
+    "type": "object",
+    "properties": {"auto": {"type": "boolean"}, "prune": {"type": "boolean"}, "reserved": {"type": "integer"}}
+  },
+  "server": {
+    "type": "object",
+    "properties": {
+      "port": {"type": "integer"},
+      "hostname": {"type": "string"},
+      "mdns": {"type": "boolean"},
+      "mdnsDomain": {"type": "string"},
+      "cors": {"type": "array", "items": {"type": "string"}},
+      "maxActivePrompts": {"type": "integer"},
+      "maxActivePromptsPerWorkspace": {"type": "integer"}
+    }
+  },
+  "sessionID": {"type": "string"},
+  "memoryExtractEnabled": {"type": "boolean"},
+  "nonInteractiveMemoryExtractEnabled": {"type": "boolean"}
+}

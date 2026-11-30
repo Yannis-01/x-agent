@@ -10,15 +10,28 @@ use core_services::base::{
 };
 use std::{convert::Infallible, sync::Arc, time::Duration};
 
-struct CordisHook(ApplyContext);
+struct CordisHook(ApplyContext, std::sync::Weak<SettingsEngine>);
 impl ChangeHook for CordisHook {
     fn review(&self, change: SettingsChange) -> ChangeFuture<'_> {
         Box::pin(async move {
-            self.0
+            let path = change.path.clone();
+            let decision = self
+                .0
                 .query::<ReviewSettingsChange>(Routing::Global, change)
                 .await
-                .map(|code| code.unwrap_or(0))
-                .map_err(|e| e.to_string())
+                .map_err(|e| e.to_string())?;
+            if let Some(code) = decision {
+                return Ok(code);
+            }
+            if let Some(engine) = self.1.upgrade()
+                && engine
+                    .expects_change_hook(&path)
+                    .await
+                    .map_err(|e| e.to_string())?
+            {
+                return Err("configured ConfigChange handler unavailable".into());
+            }
+            Ok(0)
         })
     }
 }
@@ -117,22 +130,42 @@ impl Plugin for SettingsPlugin {
         ctx.provide(Arc::new(SettingsProvider::new(services.clone())))?;
         ctx.provide(Arc::new(SettingsWriter::new(services.clone())))?;
         let mut notices = engine.subscribe();
-        let hook: Arc<dyn ChangeHook> = Arc::new(CordisHook(ctx.clone()));
+        let hook: Arc<dyn ChangeHook> = Arc::new(CordisHook(ctx.clone(), Arc::downgrade(engine)));
         engine.set_change_hook(Some(hook.clone()));
         let watcher = engine.clone();
         let lease = engine.watch_lease();
         let stop = ctx.cancellation();
+        // Establish the global baseline before apply returns, even when the SDK never reads it.
+        let _ = engine.poll_global().await;
+        let preferences = engine.clone();
+        let stop_preferences = ctx.cancellation();
+        let global_watch = tokio::spawn(async move {
+            let period = Duration::from_secs(1);
+            let mut interval =
+                tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = stop_preferences.cancelled() => break,
+                    _ = interval.tick() => { let _ = preferences.poll_global().await; }
+                }
+            }
+        });
         let watch = tokio::spawn(async move {
             let _lease = lease;
+            let mut reviews = tokio::task::JoinSet::new();
             let mut interval = tokio::time::interval(Duration::from_millis(500));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 tokio::select! {
                     biased;
                     _=stop.cancelled()=>break,
-                    _=interval.tick()=>{let _=watcher.scan(false).await;}
+                    _=reviews.join_next(), if !reviews.is_empty()=>{},
+                    _=interval.tick()=>{let _=watcher.schedule_reviews(false, &mut reviews).await;}
                 }
             }
+            reviews.shutdown().await;
         });
         let events = ctx.clone();
         let notify = tokio::spawn(async move {
@@ -149,6 +182,7 @@ impl Plugin for SettingsPlugin {
         let registered = ctx.effect(move || async move {
             services.activity.close_and_drain().await;
             let _ = watch.await;
+            let _ = global_watch.await;
             notify.abort();
             let _ = notify.await;
             retiring_engine.remove_change_hook(&retiring_hook);

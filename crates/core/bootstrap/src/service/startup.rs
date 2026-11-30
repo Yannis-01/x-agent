@@ -511,6 +511,7 @@ impl LocalService {
                     }
                     let retired = async {
                         runtime_plugins::retire(&mut service.runtime).await?;
+                        service.state.settings = None;
                         critical_services::retire_execution_services(
                             &mut service.runtime,
                             &mut service.state,
