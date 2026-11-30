@@ -429,6 +429,7 @@ impl LocalService {
                     instance_lock,
                     runtime,
                     plugin_http: Default::default(),
+                    sdk_ready: false,
                     transport,
                     bucket,
                     status_file,

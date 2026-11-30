@@ -25,6 +25,9 @@
 
 [ "dev-dependencies" ]
 
+[ "dev-dependencies"."codeagent-sdk" ]
+"path" = "../../clients/agent-client-sdk/rust"
+
 [ "dev-dependencies"."agent-plugin-http" ]
 "path" = "../../crates/common/plugin-http"
 

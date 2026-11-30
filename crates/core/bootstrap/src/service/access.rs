@@ -29,6 +29,9 @@ mod rate_audit;
 mod resources;
 use detached_writes::{DetachedWritePermit, DetachedWrites};
 
+#[derive(Clone)]
+pub(super) struct SdkHealthRoutes;
+
 type WriteRejection = (StatusCode, Box<ErrorResponse>);
 
 #[derive(Clone)]
@@ -390,6 +393,10 @@ pub(super) async fn check(
         parts.extensions.insert(access);
         return next.run(Request::from_parts(parts, body)).await;
     }
+    let public_health = path == "/health"
+        || (parts.method == Method::GET
+            && parts.extensions.get::<SdkHealthRoutes>().is_some()
+            && (matched("/api/v1/global/health") || matched("/api/v2/global/health")));
     let is_ws_ticket = parts.method == Method::POST && matched(crate::browser_socket::TICKET_PATH);
     let is_exchange = parts.method == Method::POST && path == browser_auth::REDEEM_PATH;
     let is_browser_issue = parts.method == Method::POST && path == browser_auth::ISSUE_PATH;
@@ -477,7 +484,7 @@ pub(super) async fn check(
             .is_some_and(|credentials| credentials.authorizes(&parts.method, path, headers))
     {
         parts.extensions.insert(MaintenanceOperator);
-    } else if is_write || (path != "/health" && !ui::is_public_asset(path)) {
+    } else if is_write || (!public_health && !ui::is_public_asset(path)) {
         let scope = if is_browser_issue {
             TokenScope::Bootstrap
         } else if is_write && !is_credential_revocation && !is_ws_ticket {

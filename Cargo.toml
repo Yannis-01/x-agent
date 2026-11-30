@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "apps/server",
     "clients/tui",
+    "clients/agent-client-sdk/rust",
     "examples/plugins",
     "examples/plugins/agent",
     "examples/plugins/tools/greet-tool",

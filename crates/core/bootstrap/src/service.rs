@@ -102,6 +102,7 @@ pub struct LocalService {
     instance_lock: Arc<File>,
     runtime: BuiltinRuntime,
     plugin_http: agent_plugin_http::PluginHttpRoutes,
+    sdk_ready: bool,
     transport: Transport,
     bucket: rate_limit::TokenBucket,
     status_file: StatusFile,
@@ -163,6 +164,10 @@ impl LocalService {
             .await?;
         mount.bind(&fiber);
         Ok(fiber)
+    }
+
+    pub(crate) fn enable_sdk_ready(&mut self) {
+        self.sdk_ready = true;
     }
 
     pub fn local_addr(&self) -> io::Result<SocketAddr> {

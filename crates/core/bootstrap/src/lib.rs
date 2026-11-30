@@ -230,6 +230,25 @@ async fn health(
     })
 }
 
+async fn sdk_health(
+    State(state): State<ServerState>,
+    mode: Option<Extension<ServiceState>>,
+) -> (StatusCode, Json<serde_json::Value>) {
+    let healthy = readiness(
+        mode,
+        state.storage.as_ref().and_then(SqliteStore::runtime_fault),
+    ) == "ready";
+    let status = if healthy {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    (
+        status,
+        Json(serde_json::json!({ "healthy": healthy, "version": env!("CARGO_PKG_VERSION") })),
+    )
+}
+
 fn validation_response(detail: &str, request_id: Option<&str>) -> axum::response::Response {
     let mut error = ErrorResponse::new("validation", detail, false);
     if let Some(request_id) = request_id {

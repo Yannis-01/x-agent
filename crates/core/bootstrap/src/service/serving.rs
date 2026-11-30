@@ -573,7 +573,29 @@ impl LocalService {
             .await?;
         // Axum 从外向内执行后挂载的中间件。观测包住访问检查，访问检查先于业务处理器。
         let plugin_http = self.plugin_http.clone();
+        let sdk_ready_token = self.sdk_ready.then(|| {
+            self.state
+                .auth_token
+                .clone()
+                .map(zeroize::Zeroizing::new)
+                .ok_or_else(|| io::Error::other("SDK server requires a launcher credential"))
+        });
+        let sdk_health = if self.sdk_ready {
+            axum::Router::new()
+                .route(
+                    "/api/v1/global/health",
+                    axum::routing::get(crate::sdk_health),
+                )
+                .route(
+                    "/api/v2/global/health",
+                    axum::routing::get(crate::sdk_health),
+                )
+                .with_state(self.state.clone())
+        } else {
+            axum::Router::new()
+        };
         let mut app = router_with_transport(self.state, self.transport)
+            .merge(sdk_health)
             .merge(local_routes)
             .merge(diagnostics::routes())
             .merge(manual_health::routes())
@@ -619,6 +641,9 @@ impl LocalService {
                 diagnostics::metrics::observe,
             ))
             .layer(middleware::from_fn(crate::observability::observe_request));
+        if self.sdk_ready {
+            app = app.layer(Extension(access::SdkHealthRoutes));
+        }
         if let Some(operator_control) = operator_control {
             app = app.layer(Extension(operator_control));
         }
@@ -699,16 +724,22 @@ impl LocalService {
                 .map(|((issuer, publish), jobs)| jobs.start_emergency(issuer, publish))
                 .transpose()?;
             let stop_primary_on_shutdown = stop_primary.clone();
-            edge.serve(listener, app, async move {
-                serving_stop.await;
-                stop_primary_on_shutdown.send_replace(true);
-                // 等待已进入系统凭据库的发布。监听还未释放，旧实例不能覆盖新实例的地址凭据。
-                if let Some(publisher) = emergency_credential_task
-                    && publisher.await.is_err()
-                {
-                    tracing::warn!("plugin emergency credential publisher interrupted");
+            async {
+                if let Some(token) = sdk_ready_token {
+                    crate::cli::sdk_serve::write_ready(address, &token?)?;
                 }
-            })
+                edge.serve(listener, app, async move {
+                    serving_stop.await;
+                    stop_primary_on_shutdown.send_replace(true);
+                    // 等待已进入系统凭据库的发布。监听还未释放，旧实例不能覆盖新实例的地址凭据。
+                    if let Some(publisher) = emergency_credential_task
+                        && publisher.await.is_err()
+                    {
+                        tracing::warn!("plugin emergency credential publisher interrupted");
+                    }
+                })
+                .await
+            }
             .await
         };
         drop(primary_stop_on_drop);

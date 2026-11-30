@@ -26,6 +26,8 @@ mod plugin_state_init;
 mod plugin_trust;
 #[path = "cli/revoke_plugin.rs"]
 mod revoke_plugin;
+#[path = "cli/sdk_serve.rs"]
+pub(crate) mod sdk_serve;
 #[path = "cli/service_definition.rs"]
 mod service_definition;
 #[path = "cli/service_manager.rs"]
@@ -322,6 +324,13 @@ async fn run() -> io::Result<()> {
         args.next();
         return service_manager::run(action, args);
     }
+    let sdk_mode = args.peek().is_some_and(|arg| arg == "serve");
+    let parsed = if sdk_mode {
+        args.next();
+        sdk_serve::options(args)?
+    } else {
+        options(args)?
+    };
     let Some(Options {
         data_dir,
         bind,
@@ -333,9 +342,15 @@ async fn run() -> io::Result<()> {
         worker,
         windows_client_credentials,
         managed_service,
-    }) = options(args)?
+    }) = parsed
     else {
-        println!("{USAGE}");
+        if !sdk_mode {
+            println!("{USAGE}");
+        }
+        println!("{}", sdk_serve::USAGE);
+        if sdk_mode {
+            return Ok(());
+        }
         println!("{}", builtin_persistence::USAGE);
         println!("{}", builtin_persistence::PLUGIN_USAGE);
         println!("{}", install_plugin::USAGE);
@@ -364,7 +379,7 @@ async fn run() -> io::Result<()> {
             let _ = LocalService::record_failed_launch(&data_dir, ReasonCode::InvalidCredential);
         })?;
     // 托管服务自行读取系统凭据，命令行手动启动仍支持受信任启动器传入。
-    let bearer = if managed.is_some() {
+    let bearer = if managed.is_some() || sdk_mode {
         service_manager::launch::bearer()
     } else {
         env::var("CODEAGENT_BEARER_TOKEN")
@@ -588,7 +603,11 @@ async fn run() -> io::Result<()> {
         service.worker_executor_fingerprint(),
     );
     let gateway = WorkerTextGateway::new(gateway, native_worker);
-    println!("CodeAgent listening on http://{}", service.local_addr()?);
+    if sdk_mode {
+        service.enable_sdk_ready();
+    } else {
+        println!("CodeAgent listening on http://{}", service.local_addr()?);
+    }
     observability.ready();
     let serve = async {
         // 各模式均持有完整的服务状态，只将实际选中的服务循环放入堆中。
