@@ -54,7 +54,6 @@ pub enum Event {
     EventTaskProgress(crate::events::task::EventTaskProgress),
     EventTaskNotification(crate::events::task::EventTaskNotification),
     EventTaskSubagentIdle(crate::events::task::EventTaskSubagentIdle),
-    EventTaskSubagentIdle2(crate::events::task::EventTaskSubagentIdle),
     EventTeamMemberModeChanged(crate::events::team::EventTeamMemberModeChanged),
     EventTeamSandboxPermissionRequest(crate::events::team::EventTeamSandboxPermissionRequest),
     EventTeamSandboxPermissionResponse(crate::events::team::EventTeamSandboxPermissionResponse),

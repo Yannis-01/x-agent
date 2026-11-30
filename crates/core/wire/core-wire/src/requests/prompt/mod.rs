@@ -439,7 +439,10 @@ pub struct PromptAsyncRequest {
 #[serde(deny_unknown_fields)]
 pub struct PreemptCancelRequest {
     #[doc = "待撤销的队列条目 uuid 数组（非空）——多条一次撤销，兼容单个"]
-    #[serde(rename = "commandUuids")]
+    #[serde(
+        rename = "commandUuids",
+        with = "crate::openapi_support::command_uuids"
+    )]
     pub command_uuids: Vec<String>,
 }
 

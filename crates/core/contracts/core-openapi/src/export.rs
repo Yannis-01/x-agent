@@ -86,6 +86,10 @@ fn export_operation(contract: &Contract, catalog: &mut Catalog) -> serde_json::R
             "action": contract.capability.action,
         },
     });
+    if contract.id == "server.reload" && contract.response.status == 200 {
+        value["responses"]["207"] = value["responses"]["200"].clone();
+        value["responses"]["207"]["description"] = json!("部分扩展重新加载失败");
+    }
     if let Some(description) = contract.description {
         value["description"] = json!(description);
     }

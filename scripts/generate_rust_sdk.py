@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
 """Generate the public Rust SDK from a pair of OpenAPI documents."""
 import argparse
-import json
 from pathlib import Path
 import re
 
-from generate_openapi_wire import CATEGORIES, METHODS, Generator, identifier, merge_components, publish_rust_files, ref_name, string
+from generate_openapi_wire import CATEGORIES, METHODS, Generator, load_document, identifier, merge_components, publish_rust_files, ref_name, string
 
 ROOT = Path(__file__).resolve().parents[1]
 OUTPUT = ROOT / "clients/agent-client-sdk/rust/src/gen"
@@ -86,8 +85,11 @@ def render_client(generator, version, document, mapping):
                 body = "Some(body)" if required else "body"
 
             success = [status for status in op["responses"] if re.fullmatch(r"2[0-9]{2}", status)]
-            if len(success) != 1:
-                raise ValueError(f"{operation}: expected one successful status, got {success}")
+            if not success or any(
+                op["responses"][status].get("content") != op["responses"][success[0]].get("content")
+                for status in success[1:]
+            ):
+                raise ValueError(f"{operation}: expected a shared successful response schema, got {success}")
             status = success[0]
             kind = op["x-codeagent-response-kind"]
             if kind == "sse":
@@ -179,7 +181,7 @@ def main():
     parser.add_argument("v1", nargs="?", type=Path, default=ROOT / "contracts/openapi/openapi-v1.json")
     parser.add_argument("v2", nargs="?", type=Path, default=ROOT / "contracts/openapi/openapi-v2.json")
     args = parser.parse_args()
-    documents = [public_document(json.loads(path.read_text(encoding="utf-8"))) for path in (args.v1, args.v2)]
+    documents = [public_document(load_document(path)) for path in (args.v1, args.v2)]
     generator = Generator(documents)
     _, _, mappings = merge_components(documents)
     blocks = dict(generator.files())

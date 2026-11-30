@@ -19,6 +19,70 @@ RUST_KEYWORDS = set("""
 """.split())
 
 
+def load_document(path):
+    document = json.loads(path.read_text(encoding="utf-8"))
+    schemas = document["components"]["schemas"]
+    for name, schema in schemas.items():
+        if isinstance(schema, dict) and schema.get("$id") == f"#/components/schemas/{name}":
+            del schema["$id"]
+    event = schemas.get("Event", {})
+    if "oneOf" in event:
+        seen = set()
+        branches = []
+        for branch in event["oneOf"]:
+            if isinstance(branch, dict) and set(branch) == {"$ref"}:
+                ref = branch["$ref"]
+                if ref in seen:
+                    continue
+                seen.add(ref)
+            branches.append(branch)
+        event["oneOf"] = branches
+    for name in ("ConfigPatch", "ConfigInfo"):
+        config = schemas.get(name, {}).get("properties", {})
+        if "$schema" in config:
+            config["$schema"].pop("const", None)
+        port = config.get("server", {}).get("properties", {}).get("port")
+        if port:
+            port["maximum"] = min(port.get("maximum", 65535), 65535)
+        enterprise = config.get("enterprise", {}).get("properties", {})
+        providers = enterprise.get("providers", {}).get("additionalProperties", {}).get("properties", {})
+        for provider in (enterprise, providers):
+            routes = provider.get("autoModels", {}).get("items", {}).get("properties", {})
+            language_routes = routes.get("languageRoutes", {}).get("additionalProperties", {})
+            language_routes.pop("required", None)
+        marketplaces = (
+            config.get("extraKnownMarketplaces", {}).get("additionalProperties", {})
+            .get("properties", {}).get("source", {}),
+            config.get("strictKnownMarketplaces", {}).get("items", {}),
+        )
+        for marketplace in marketplaces:
+            for branch in marketplace.get("oneOf", []):
+                fields = branch.get("properties", {})
+                if fields.get("source", {}).get("const") == "settings":
+                    source = fields["plugins"]["items"]["properties"]["source"]
+                    source["anyOf"] = [choice for choice in source["anyOf"] if choice.get("type") != "string"]
+        handling = config.get("modelErrorHandling", {}).get("properties", {})
+        retry = handling.get("retry", {})
+        switch = handling.get("modelSwitch", {})
+        for section in (retry, switch, switch.get("properties", {}).get("switchBack", {})):
+            if "required" in section:
+                required = [
+                    field for field in section["required"]
+                    if "default" not in section.get("properties", {}).get(field, {})
+                ]
+                if required:
+                    section["required"] = required
+                else:
+                    del section["required"]
+    queued = schemas.get("AcceptedPromptResponse")
+    if queued and "commandUuid" in queued.get("properties", {}):
+        queued["properties"]["commandUuid"]["minLength"] = 1
+        queued["if"] = {"properties": {"status": {"const": "queued"}}, "required": ["status"]}
+        queued["then"] = {"required": ["commandUuid"]}
+        queued["else"] = {"not": {"required": ["commandUuid"]}}
+    return document
+
+
 def identifier(value, pascal=False):
     value = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1_\2", value)
     value = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", value)
@@ -357,7 +421,11 @@ class Generator:
                                           if isinstance(f, dict) and isinstance(f.get("const"), str)), None)
                     hint = identifier(discriminator or f"Variant{i}", pascal=True)
                 rust_name = unique_name(hint, used)
-                rust = self.rust_type(variant, f"{name}{rust_name}", home, owner)
+                # A JSON number in a mixed-value union may be an exact integer.
+                if variant == {"type": "number"}:
+                    rust = "::serde_json::Number"
+                else:
+                    rust = self.rust_type(variant, f"{name}{rust_name}", home, owner)
                 lines.append(f"    {rust_name}({rust}),")
             lines.append("}")
         elif not nullable and props is not None:
@@ -389,6 +457,8 @@ class Generator:
                     rust = f"Option<{rust}>"
                 elif not rust.startswith("Box<") and (rust.startswith("Option<") or self.nullable_reference(prop)):
                     attrs += ['deserialize_with = "crate::openapi_support::nullable"']
+                if name == "PreemptCancelRequest" and wire == "commandUuids":
+                    attrs.append('with = "crate::openapi_support::command_uuids"')
                 if attrs:
                     lines.append(f"    #[serde({', '.join(attrs)})]")
                 lines.append(f"    pub {field}: {rust},")
@@ -486,7 +556,7 @@ def main():
     parser.add_argument("v1", type=Path)
     parser.add_argument("v2", type=Path)
     args = parser.parse_args()
-    documents = [json.loads(path.read_text(encoding="utf-8")) for path in (args.v1, args.v2)]
+    documents = [load_document(path) for path in (args.v1, args.v2)]
     files = generate_documents(documents)
     stale = [
         existing

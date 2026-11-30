@@ -375,3 +375,52 @@ async fn sse_reports_expired_cursors_and_oversized_frames() {
     assert!(stream.next().await.is_none());
     server.abort();
 }
+
+#[test]
+fn plugin_configuration_preserves_large_integer_values() {
+    use codeagent_sdk::types::responses::config::{
+        ConfigInfoPluginConfigsValueMcpServersValueValue, ConfigInfoPluginConfigsValueOptionsValue,
+    };
+
+    let input = "9007199254740993";
+    let option: ConfigInfoPluginConfigsValueOptionsValue = serde_json::from_str(input).unwrap();
+    let mcp: ConfigInfoPluginConfigsValueMcpServersValueValue =
+        serde_json::from_str(input).unwrap();
+    assert_eq!(serde_json::to_string(&option).unwrap(), input);
+    assert_eq!(serde_json::to_string(&mcp).unwrap(), input);
+}
+
+#[tokio::test]
+async fn find_files_encodes_directories_as_repeated_query_keys() {
+    use codeagent_sdk::types::requests::find::{FindFilesQuery, FindFilesQueryDirs};
+
+    let app = Router::new().route(
+        "/api/v2/find/file",
+        get(|OriginalUri(uri): OriginalUri| async move {
+            let dirs: Vec<_> = form_urlencoded::parse(uri.query().unwrap().as_bytes())
+                .filter_map(|(key, value)| (key == "dirs").then_some(value.into_owned()))
+                .collect();
+            Json(dirs)
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let options = ClientOptions::new(format!("http://{address}"), "fixture", "key");
+    let client = v2::create_code_agent_client_data(options).await.unwrap();
+    let mut query = FindFilesQuery {
+        directory: None,
+        workspace: None,
+        query: "file".into(),
+        dirs: Some(FindFilesQueryDirs::Variant1(vec![
+            "a b".into(),
+            "c+d".into(),
+        ])),
+        field_type: None,
+        limit: None,
+    };
+    assert_eq!(client.find_files(&query).await.unwrap(), ["a b", "c+d"]);
+    query.dirs = Some(FindFilesQueryDirs::Variant2("single".into()));
+    assert_eq!(client.find_files(&query).await.unwrap(), ["single"]);
+    server.abort();
+}

@@ -4,7 +4,6 @@ pub(super) const DOCUMENT_V2: &str = r#"{"openapi":"3.1.0","info":{"title":"Code
 pub(super) const SHARED: &str = r##"{
   "PermissionMode": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/PermissionMode",
     "type": "string",
     "enum": [
       "default",
@@ -16,7 +15,6 @@ pub(super) const SHARED: &str = r##"{
   },
   "PermissionReplyRequest": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/PermissionReplyRequest",
     "type": "object",
     "properties": {
       "reply": {
@@ -36,7 +34,6 @@ pub(super) const SHARED: &str = r##"{
   },
   "FileNodeType": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/FileNodeType",
     "type": "string",
     "enum": [
       "file",
@@ -45,7 +42,6 @@ pub(super) const SHARED: &str = r##"{
   },
   "FileStatusValue": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/FileStatusValue",
     "type": "string",
     "enum": [
       "added",
@@ -55,7 +51,6 @@ pub(super) const SHARED: &str = r##"{
   },
   "WorkspaceCreateRequest": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/WorkspaceCreateRequest",
     "type": "object",
     "properties": {
       "cwd": {
@@ -95,7 +90,6 @@ pub(super) const SHARED: &str = r##"{
   },
   "ValidateRequest": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/ValidateRequest",
     "type": "object",
     "properties": {
       "appId": {
@@ -119,7 +113,6 @@ pub(super) const SHARED: &str = r##"{
   },
   "McpConfig": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/McpConfig",
     "oneOf": [
       {
         "type": "object",
@@ -293,7 +286,6 @@ pub(super) const SHARED: &str = r##"{
   },
   "McpAddRequest": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/McpAddRequest",
     "oneOf": [
       {
         "type": "object",
@@ -393,7 +385,6 @@ pub(super) const SHARED: &str = r##"{
   },
   "SkillAddRequest": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/SkillAddRequest",
     "type": "object",
     "properties": {
       "id": {
@@ -425,7 +416,6 @@ pub(super) const SHARED: &str = r##"{
   },
   "SkillRemoveRequest": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/SkillRemoveRequest",
     "type": "object",
     "properties": {
       "id": {
@@ -452,7 +442,6 @@ pub(super) const SHARED: &str = r##"{
   },
   "SkillDisableRequest": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/SkillDisableRequest",
     "type": "object",
     "properties": {
       "id": {
@@ -471,7 +460,6 @@ pub(super) const SHARED: &str = r##"{
   },
   "SkillEnableRequest": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/SkillEnableRequest",
     "type": "object",
     "properties": {
       "id": {
@@ -497,7 +485,6 @@ pub(super) const SHARED: &str = r##"{
   },
   "SkillValidateRequest": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/SkillValidateRequest",
     "type": "object",
     "properties": {
       "filePath": {
@@ -511,13 +498,11 @@ pub(super) const SHARED: &str = r##"{
   },
   "ConfigPatch": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/ConfigPatch",
     "type": "object",
     "properties": {
       "$schema": {
         "description": "JSON Schema reference for CodeAgent settings",
-        "type": "string",
-        "const": ""
+        "type": "string"
       },
       "apiKeyHelper": {
         "description": "Path to a script that outputs authentication values",
@@ -909,11 +894,7 @@ pub(super) const SHARED: &str = r##"{
                         "minLength": 1,
                         "description": "Small/fast model used for smallModel-equivalent calls."
                       }
-                    },
-                    "required": [
-                      "large",
-                      "small"
-                    ]
+                    }
                   }
                 }
               },
@@ -1156,11 +1137,7 @@ pub(super) const SHARED: &str = r##"{
                               "minLength": 1,
                               "description": "Small/fast model used for smallModel-equivalent calls."
                             }
-                          },
-                          "required": [
-                            "large",
-                            "small"
-                          ]
+                          }
                         }
                       }
                     },
@@ -2076,12 +2053,6 @@ pub(super) const SHARED: &str = r##"{
                                   "package"
                                 ],
                                 "description": "NPM package as plugin source"
-                              },
-                              {
-                                "type": "string",
-                                "format": "starts_with",
-                                "pattern": "^\\.\\/.*",
-                                "description": "Path to the plugin root, relative to the marketplace root (the directory containing .cac-plugin/, not .cac-plugin/ itself)"
                               }
                             ],
                             "description": "Where to fetch the plugin from. Must be a remote source — relative paths have no marketplace repository to resolve against."
@@ -2496,12 +2467,6 @@ pub(super) const SHARED: &str = r##"{
                               "package"
                             ],
                             "description": "NPM package as plugin source"
-                          },
-                          {
-                            "type": "string",
-                            "format": "starts_with",
-                            "pattern": "^\\.\\/.*",
-                            "description": "Path to the plugin root, relative to the marketplace root (the directory containing .cac-plugin/, not .cac-plugin/ itself)"
                           }
                         ],
                         "description": "Where to fetch the plugin from. Must be a remote source — relative paths have no marketplace repository to resolve against."
@@ -4868,7 +4833,7 @@ pub(super) const SHARED: &str = r##"{
             "description": "Server listen port",
             "type": "integer",
             "exclusiveMinimum": 0,
-            "maximum": 9007199254740991
+            "maximum": 65535
           },
           "hostname": {
             "description": "Server listen hostname",
@@ -4927,7 +4892,6 @@ pub(super) const SHARED: &str = r##"{
   },
   "PermissionModeInput": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/PermissionModeInput",
     "type": "string",
     "enum": [
       "default",
@@ -4940,7 +4904,6 @@ pub(super) const SHARED: &str = r##"{
   },
   "SessionChangedFileStatus": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/SessionChangedFileStatus",
     "type": "string",
     "enum": [
       "added",
@@ -4952,7 +4915,6 @@ pub(super) const SHARED: &str = r##"{
   },
   "ThinkingConfig": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/ThinkingConfig",
     "anyOf": [
       {
         "type": "object",
@@ -4989,7 +4951,6 @@ pub(super) const SHARED: &str = r##"{
   },
   "PromptAsyncRequest": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/PromptAsyncRequest",
     "type": "object",
     "properties": {
       "messageID": {
@@ -5218,7 +5179,6 @@ pub(super) const SHARED: &str = r##"{
   },
   "SessionCreateRequest": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/SessionCreateRequest",
     "description": "SessionCreateRequestSchema",
     "type": "object",
     "properties": {
@@ -5307,7 +5267,6 @@ pub(super) const SHARED: &str = r##"{
   },
   "SessionUpdateRequest": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/SessionUpdateRequest",
     "type": "object",
     "properties": {
       "title": {
@@ -5374,7 +5333,6 @@ pub(super) const SHARED: &str = r##"{
   },
   "SessionForkRequest": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/SessionForkRequest",
     "description": "SessionForkRequestSchema",
     "type": "object",
     "properties": {
@@ -5392,7 +5350,6 @@ pub(super) const SHARED: &str = r##"{
   },
   "SessionSummarizeRequest": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/SessionSummarizeRequest",
     "type": "object",
     "properties": {
       "providerID": {
@@ -5427,7 +5384,6 @@ pub(super) const SHARED: &str = r##"{
   },
   "SessionCommandRequest": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/SessionCommandRequest",
     "type": "object",
     "properties": {
       "messageID": {
@@ -5499,7 +5455,6 @@ pub(super) const SHARED: &str = r##"{
   },
   "SessionCommandResponse": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/SessionCommandResponse",
     "type": "object",
     "properties": {
       "info": {
@@ -5649,7 +5604,6 @@ pub(super) const SHARED: &str = r##"{
   },
   "SessionRevertRequest": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/SessionRevertRequest",
     "type": "object",
     "properties": {
       "messageID": {
@@ -5682,7 +5636,6 @@ pub(super) const SHARED: &str = r##"{
   },
   "QuestionReplyRequest": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/QuestionReplyRequest",
     "type": "object",
     "properties": {
       "answers": {
@@ -5703,7 +5656,6 @@ pub(super) const SHARED: &str = r##"{
   },
   "ReloadScope": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/ReloadScope",
     "type": "string",
     "enum": [
       "user",
@@ -5713,7 +5665,6 @@ pub(super) const SHARED: &str = r##"{
   },
   "ReloadExtensionType": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/ReloadExtensionType",
     "type": "string",
     "enum": [
       "skills",
@@ -5726,7 +5677,6 @@ pub(super) const SHARED: &str = r##"{
   },
   "ReloadRequest": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/ReloadRequest",
     "type": "object",
     "properties": {
       "scope": {
@@ -5745,7 +5695,6 @@ pub(super) const SHARED: &str = r##"{
   },
   "DeleteResponse": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/DeleteResponse",
     "type": "object",
     "properties": {
       "deleted": {
@@ -5761,13 +5710,11 @@ pub(super) const SHARED: &str = r##"{
   },
   "BooleanResponse": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/BooleanResponse",
     "type": "boolean",
     "description": "BooleanResponseSchema"
   },
   "PermissionRequest": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/PermissionRequest",
     "type": "object",
     "properties": {
       "id": {
@@ -5831,7 +5778,6 @@ pub(super) const SHARED: &str = r##"{
   },
   "PermissionRequestArray": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/PermissionRequestArray",
     "type": "array",
     "items": {
       "$ref": "#/components/schemas/PermissionRequest"
@@ -5840,7 +5786,6 @@ pub(super) const SHARED: &str = r##"{
   },
   "PermissionRule": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/PermissionRule",
     "type": "object",
     "properties": {
       "permission": {
@@ -5868,7 +5813,6 @@ pub(super) const SHARED: &str = r##"{
   },
   "PermissionRuleset": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/PermissionRuleset",
     "type": "array",
     "items": {
       "$ref": "#/components/schemas/PermissionRule"
@@ -5877,7 +5821,6 @@ pub(super) const SHARED: &str = r##"{
   },
   "Workspace": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/Workspace",
     "type": "object",
     "properties": {
       "id": {
@@ -5937,7 +5880,6 @@ pub(super) const SHARED: &str = r##"{
   },
   "WorkspacePage": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/WorkspacePage",
     "type": "object",
     "properties": {
       "data": {
@@ -5962,7 +5904,6 @@ pub(super) const SHARED: &str = r##"{
   },
   "FileNode": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/FileNode",
     "type": "object",
     "properties": {
       "name": {
@@ -5993,7 +5934,6 @@ pub(super) const SHARED: &str = r##"{
   },
   "FileContent": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/FileContent",
     "oneOf": [
       {
         "type": "object",
@@ -6051,7 +5991,6 @@ pub(super) const SHARED: &str = r##"{
   },
   "FileStatus": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/FileStatus",
     "type": "object",
     "properties": {
       "path": {
@@ -6078,7 +6017,6 @@ pub(super) const SHARED: &str = r##"{
   },
   "SearchFilePathArray": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/SearchFilePathArray",
     "type": "array",
     "items": {
       "type": "string"
@@ -6087,7 +6025,6 @@ pub(super) const SHARED: &str = r##"{
   },
   "AgentInfo": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/AgentInfo",
     "type": "object",
     "properties": {
       "name": {
@@ -6208,7 +6145,6 @@ pub(super) const SHARED: &str = r##"{
   },
   "CommandInfo": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/CommandInfo",
     "type": "object",
     "properties": {
       "name": {
@@ -6287,7 +6223,6 @@ pub(super) const SHARED: &str = r##"{
   },
   "SkillInfo": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/SkillInfo",
     "type": "object",
     "properties": {
       "name": {
@@ -6344,7 +6279,6 @@ pub(super) const SHARED: &str = r##"{
   },
   "AgentInfoArray": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/AgentInfoArray",
     "type": "array",
     "items": {
       "$ref": "#/components/schemas/AgentInfo"
@@ -6353,7 +6287,6 @@ pub(super) const SHARED: &str = r##"{
   },
   "CommandInfoArray": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/CommandInfoArray",
     "type": "array",
     "items": {
       "$ref": "#/components/schemas/CommandInfo"
@@ -6362,7 +6295,6 @@ pub(super) const SHARED: &str = r##"{
   },
   "SkillInfoArray": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/SkillInfoArray",
     "type": "array",
     "items": {
       "$ref": "#/components/schemas/SkillInfo"
@@ -6371,7 +6303,6 @@ pub(super) const SHARED: &str = r##"{
   },
   "ValidateResponse": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/ValidateResponse",
     "type": "object",
     "properties": {
       "success": {
@@ -6396,7 +6327,6 @@ pub(super) const SHARED: &str = r##"{
   },
   "Provider": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/Provider",
     "type": "object",
     "properties": {
       "id": {
@@ -6459,7 +6389,6 @@ pub(super) const SHARED: &str = r##"{
   },
   "McpConnectedStatus": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/McpConnectedStatus",
     "type": "object",
     "properties": {
       "status": {
@@ -6488,7 +6417,6 @@ pub(super) const SHARED: &str = r##"{
   },
   "McpDisabledStatus": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/McpDisabledStatus",
     "type": "object",
     "properties": {
       "status": {
@@ -6517,7 +6445,6 @@ pub(super) const SHARED: &str = r##"{
   },
   "McpFailedStatus": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/McpFailedStatus",
     "type": "object",
     "properties": {
       "status": {
@@ -6550,7 +6477,6 @@ pub(super) const SHARED: &str = r##"{
   },
   "McpNeedsAuthStatus": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/McpNeedsAuthStatus",
     "type": "object",
     "properties": {
       "status": {
@@ -6579,7 +6505,6 @@ pub(super) const SHARED: &str = r##"{
   },
   "McpNeedsClientRegistrationStatus": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/McpNeedsClientRegistrationStatus",
     "type": "object",
     "properties": {
       "status": {
@@ -6612,7 +6537,6 @@ pub(super) const SHARED: &str = r##"{
   },
   "McpStatus": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/McpStatus",
     "oneOf": [
       {
         "$ref": "#/components/schemas/McpConnectedStatus"
@@ -6634,7 +6558,6 @@ pub(super) const SHARED: &str = r##"{
   },
   "McpOAuthAuthorizeResponse": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/McpOAuthAuthorizeResponse",
     "type": "object",
     "properties": {
       "authorizationUrl": {
@@ -6653,7 +6576,6 @@ pub(super) const SHARED: &str = r##"{
   },
   "McpAddResponse": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/McpAddResponse",
     "type": "object",
     "properties": {
       "success": {
@@ -6695,7 +6617,6 @@ pub(super) const SHARED: &str = r##"{
   },
   "McpStatusDetail": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/McpStatusDetail",
     "type": "object",
     "properties": {
       "status": {
@@ -6786,7 +6707,6 @@ pub(super) const SHARED: &str = r##"{
   },
   "McpStatusDetailMap": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/McpStatusDetailMap",
     "type": "object",
     "propertyNames": {
       "type": "string"
@@ -6798,7 +6718,6 @@ pub(super) const SHARED: &str = r##"{
   },
   "SkillAddResponse": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/SkillAddResponse",
     "type": "object",
     "properties": {
       "success": {
@@ -6818,7 +6737,6 @@ pub(super) const SHARED: &str = r##"{
   },
   "SkillExistsResponse": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/SkillExistsResponse",
     "type": "object",
     "properties": {
       "success": {
@@ -6848,7 +6766,6 @@ pub(super) const SHARED: &str = r##"{
   },
   "SkillRemoveResponse": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/SkillRemoveResponse",
     "type": "object",
     "properties": {
       "success": {
@@ -6866,7 +6783,6 @@ pub(super) const SHARED: &str = r##"{
   },
   "SkillDisableResponse": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/SkillDisableResponse",
     "type": "object",
     "properties": {
       "success": {
@@ -6884,7 +6800,6 @@ pub(super) const SHARED: &str = r##"{
   },
   "SkillEnableResponse": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/SkillEnableResponse",
     "type": "object",
     "properties": {
       "success": {
@@ -6902,7 +6817,6 @@ pub(super) const SHARED: &str = r##"{
   },
   "SkillValidationError": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/SkillValidationError",
     "type": "object",
     "properties": {
       "field": {
@@ -6934,7 +6848,6 @@ pub(super) const SHARED: &str = r##"{
   },
   "SkillValidateResponse": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/SkillValidateResponse",
     "type": "object",
     "properties": {
       "valid": {
@@ -6957,13 +6870,11 @@ pub(super) const SHARED: &str = r##"{
   },
   "ConfigInfo": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/ConfigInfo",
     "type": "object",
     "properties": {
       "$schema": {
         "description": "JSON Schema reference for CodeAgent settings",
-        "type": "string",
-        "const": ""
+        "type": "string"
       },
       "apiKeyHelper": {
         "description": "Path to a script that outputs authentication values",
@@ -7364,10 +7275,6 @@ pub(super) const SHARED: &str = r##"{
                         "description": "Small/fast model used for smallModel-equivalent calls."
                       }
                     },
-                    "required": [
-                      "large",
-                      "small"
-                    ],
                     "additionalProperties": false
                   }
                 }
@@ -7615,10 +7522,6 @@ pub(super) const SHARED: &str = r##"{
                               "description": "Small/fast model used for smallModel-equivalent calls."
                             }
                           },
-                          "required": [
-                            "large",
-                            "small"
-                          ],
                           "additionalProperties": false
                         }
                       }
@@ -8555,12 +8458,6 @@ pub(super) const SHARED: &str = r##"{
                                 ],
                                 "additionalProperties": false,
                                 "description": "NPM package as plugin source"
-                              },
-                              {
-                                "type": "string",
-                                "format": "starts_with",
-                                "pattern": "^\\.\\/.*",
-                                "description": "Path to the plugin root, relative to the marketplace root (the directory containing .cac-plugin/, not .cac-plugin/ itself)"
                               }
                             ],
                             "description": "Where to fetch the plugin from. Must be a remote source — relative paths have no marketplace repository to resolve against."
@@ -8992,12 +8889,6 @@ pub(super) const SHARED: &str = r##"{
                             ],
                             "additionalProperties": false,
                             "description": "NPM package as plugin source"
-                          },
-                          {
-                            "type": "string",
-                            "format": "starts_with",
-                            "pattern": "^\\.\\/.*",
-                            "description": "Path to the plugin root, relative to the marketplace root (the directory containing .cac-plugin/, not .cac-plugin/ itself)"
                           }
                         ],
                         "description": "Where to fetch the plugin from. Must be a remote source — relative paths have no marketplace repository to resolve against."
@@ -10687,11 +10578,6 @@ pub(super) const SHARED: &str = r##"{
                 "maximum": 9007199254740991
               }
             },
-            "required": [
-              "retryMaxAttempts",
-              "retryWhenQuotaRecovery",
-              "quotaRecoveryMaxWaitSeconds"
-            ],
             "additionalProperties": false
           },
           "modelSwitch": {
@@ -10733,18 +10619,9 @@ pub(super) const SHARED: &str = r##"{
                     "maximum": 9007199254740991
                   }
                 },
-                "required": [
-                  "enabled",
-                  "delayMs",
-                  "maxAttempts"
-                ],
                 "additionalProperties": false
               }
             },
-            "required": [
-              "enabled",
-              "switchChain"
-            ],
             "additionalProperties": false
           }
         },
@@ -11448,7 +11325,7 @@ pub(super) const SHARED: &str = r##"{
             "description": "Server listen port",
             "type": "integer",
             "exclusiveMinimum": 0,
-            "maximum": 9007199254740991
+            "maximum": 65535
           },
           "hostname": {
             "description": "Server listen hostname",
@@ -11508,7 +11385,6 @@ pub(super) const SHARED: &str = r##"{
   },
   "ProviderInfo": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/ProviderInfo",
     "type": "object",
     "properties": {
       "id": {
@@ -11586,7 +11462,6 @@ pub(super) const SHARED: &str = r##"{
   },
   "ProviderConfigProvidersResult": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/ProviderConfigProvidersResult",
     "type": "object",
     "properties": {
       "providers": {
@@ -11614,7 +11489,6 @@ pub(super) const SHARED: &str = r##"{
   },
   "GlobalHealthResponse": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/GlobalHealthResponse",
     "type": "object",
     "properties": {
       "healthy": {
@@ -11633,7 +11507,6 @@ pub(super) const SHARED: &str = r##"{
   },
   "SessionStatusMap": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/SessionStatusMap",
     "type": "object",
     "propertyNames": {
       "type": "string"
@@ -11716,7 +11589,6 @@ pub(super) const SHARED: &str = r##"{
   },
   "PromptStatusResponse": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/PromptStatusResponse",
     "type": "object",
     "properties": {
       "status": {
@@ -11747,7 +11619,6 @@ pub(super) const SHARED: &str = r##"{
   },
   "Session": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/Session",
     "type": "object",
     "properties": {
       "id": {
@@ -12058,7 +11929,6 @@ pub(super) const SHARED: &str = r##"{
   },
   "UserMessage": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/UserMessage",
     "type": "object",
     "properties": {
       "id": {
@@ -12116,7 +11986,6 @@ pub(super) const SHARED: &str = r##"{
   },
   "AssistantMessage": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/AssistantMessage",
     "type": "object",
     "properties": {
       "id": {
@@ -12234,7 +12103,6 @@ pub(super) const SHARED: &str = r##"{
   },
   "MessageWithParts": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/MessageWithParts",
     "type": "object",
     "properties": {
       "info": {
@@ -12263,7 +12131,6 @@ pub(super) const SHARED: &str = r##"{
   },
   "SnapshotFileDiff": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/SnapshotFileDiff",
     "type": "object",
     "properties": {
       "file": {
@@ -12316,7 +12183,6 @@ pub(super) const SHARED: &str = r##"{
   },
   "SnapshotFileDiffArray": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/SnapshotFileDiffArray",
     "type": "array",
     "items": {
       "$ref": "#/components/schemas/SnapshotFileDiff"
@@ -12325,7 +12191,6 @@ pub(super) const SHARED: &str = r##"{
   },
   "SessionArray": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/SessionArray",
     "type": "array",
     "items": {
       "$ref": "#/components/schemas/Session"
@@ -12334,7 +12199,6 @@ pub(super) const SHARED: &str = r##"{
   },
   "MessageCursor": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/MessageCursor",
     "type": "object",
     "properties": {
       "previous": {
@@ -12361,7 +12225,6 @@ pub(super) const SHARED: &str = r##"{
   },
   "MessageWithPartsArrayWithCursor": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/MessageWithPartsArrayWithCursor",
     "type": "object",
     "properties": {
       "data": {
@@ -12385,7 +12248,6 @@ pub(super) const SHARED: &str = r##"{
   },
   "SessionContextTokenBudget": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/SessionContextTokenBudget",
     "type": "object",
     "properties": {
       "used": {
@@ -12406,7 +12268,6 @@ pub(super) const SHARED: &str = r##"{
   },
   "SessionContextCompact": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/SessionContextCompact",
     "type": "object",
     "properties": {
       "available": {
@@ -12424,7 +12285,6 @@ pub(super) const SHARED: &str = r##"{
   },
   "SessionContextAttachment": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/SessionContextAttachment",
     "type": "object",
     "properties": {
       "type": {
@@ -12445,7 +12305,6 @@ pub(super) const SHARED: &str = r##"{
   },
   "SessionContextResponse": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/SessionContextResponse",
     "type": "object",
     "properties": {
       "session_id": {
@@ -12710,7 +12569,6 @@ pub(super) const SHARED: &str = r##"{
   },
   "SessionFile": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/SessionFile",
     "type": "object",
     "properties": {
       "filePath": {
@@ -12741,7 +12599,6 @@ pub(super) const SHARED: &str = r##"{
   },
   "SessionFilesResponse": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/SessionFilesResponse",
     "type": "object",
     "properties": {
       "files": {
@@ -12760,7 +12617,6 @@ pub(super) const SHARED: &str = r##"{
   },
   "QuestionOption": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/QuestionOption",
     "type": "object",
     "properties": {
       "label": {
@@ -12782,7 +12638,6 @@ pub(super) const SHARED: &str = r##"{
   },
   "QuestionInfo": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/QuestionInfo",
     "type": "object",
     "properties": {
       "question": {
@@ -12811,7 +12666,6 @@ pub(super) const SHARED: &str = r##"{
   },
   "QuestionTool": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/QuestionTool",
     "type": "object",
     "properties": {
       "messageID": {
@@ -12830,7 +12684,6 @@ pub(super) const SHARED: &str = r##"{
   },
   "QuestionRequest": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/QuestionRequest",
     "type": "object",
     "properties": {
       "id": {
@@ -12868,7 +12721,6 @@ pub(super) const SHARED: &str = r##"{
   },
   "QuestionRequestArray": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/QuestionRequestArray",
     "type": "array",
     "items": {
       "$ref": "#/components/schemas/QuestionRequest"
@@ -12877,7 +12729,6 @@ pub(super) const SHARED: &str = r##"{
   },
   "ReloadResult": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/ReloadResult",
     "type": "object",
     "properties": {
       "results": {
@@ -13054,9 +12905,6 @@ pub(super) const SHARED: &str = r##"{
       },
       {
         "$ref": "#/components/schemas/EventTaskNotification"
-      },
-      {
-        "$ref": "#/components/schemas/EventTaskSubagentIdle"
       },
       {
         "$ref": "#/components/schemas/EventTaskSubagentIdle"
@@ -19669,7 +19517,6 @@ pub(super) const V1: &str = r#"{}"#;
 pub(super) const V2: &str = r##"{
   "PermissionRuleAddRequest": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/PermissionRuleAddRequest",
     "type": "object",
     "properties": {
       "source": {
@@ -19722,7 +19569,6 @@ pub(super) const V2: &str = r##"{
   },
   "PermissionRuleDeleteRequest": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/PermissionRuleDeleteRequest",
     "type": "object",
     "properties": {
       "source": {
@@ -19764,7 +19610,6 @@ pub(super) const V2: &str = r##"{
   },
   "AuthProviderType": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/AuthProviderType",
     "type": "string",
     "enum": [
       "idaas",
@@ -19774,7 +19619,6 @@ pub(super) const V2: &str = r##"{
   },
   "LoginProvider": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/LoginProvider",
     "type": "string",
     "enum": [
       "devuc",
@@ -19784,7 +19628,6 @@ pub(super) const V2: &str = r##"{
   },
   "LoginCredentials": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/LoginCredentials",
     "type": "object",
     "properties": {
       "username": {
@@ -19808,7 +19651,6 @@ pub(super) const V2: &str = r##"{
   },
   "LoginRequest": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/LoginRequest",
     "type": "object",
     "properties": {
       "provider": {
@@ -19831,7 +19673,6 @@ pub(super) const V2: &str = r##"{
   },
   "MfaLoginRequest": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/MfaLoginRequest",
     "type": "object",
     "properties": {
       "challengeId": {
@@ -19854,7 +19695,6 @@ pub(super) const V2: &str = r##"{
   },
   "SetXAuthTokenRequest": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/SetXAuthTokenRequest",
     "type": "object",
     "properties": {
       "xAuthToken": {
@@ -19880,7 +19720,6 @@ pub(super) const V2: &str = r##"{
   },
   "PluginAddRequest": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/PluginAddRequest",
     "type": "object",
     "properties": {
       "pluginId": {
@@ -19919,7 +19758,6 @@ pub(super) const V2: &str = r##"{
   },
   "PreemptCancelRequest": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/PreemptCancelRequest",
     "type": "object",
     "properties": {
       "commandUuids": {
@@ -19940,7 +19778,6 @@ pub(super) const V2: &str = r##"{
   },
   "ProviderAddRequest": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/ProviderAddRequest",
     "type": "object",
     "properties": {
       "providerID": {
@@ -19992,7 +19829,6 @@ pub(super) const V2: &str = r##"{
   },
   "ProviderEditRequest": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/ProviderEditRequest",
     "type": "object",
     "properties": {
       "providerID": {
@@ -20036,7 +19872,6 @@ pub(super) const V2: &str = r##"{
   },
   "ProviderDeleteRequest": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/ProviderDeleteRequest",
     "type": "object",
     "properties": {
       "providerID": {
@@ -20053,7 +19888,6 @@ pub(super) const V2: &str = r##"{
   },
   "ModelAddRequest": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/ModelAddRequest",
     "type": "object",
     "properties": {
       "providerID": {
@@ -20118,7 +19952,6 @@ pub(super) const V2: &str = r##"{
   },
   "ModelEditRequest": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/ModelEditRequest",
     "type": "object",
     "properties": {
       "providerID": {
@@ -20181,7 +20014,6 @@ pub(super) const V2: &str = r##"{
   },
   "ModelDeleteRequest": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/ModelDeleteRequest",
     "type": "object",
     "properties": {
       "providerID": {
@@ -20204,7 +20036,6 @@ pub(super) const V2: &str = r##"{
   },
   "ProviderAuthSetRequest": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/ProviderAuthSetRequest",
     "type": "object",
     "properties": {
       "providerID": {
@@ -20245,7 +20076,6 @@ pub(super) const V2: &str = r##"{
   },
   "ProviderAuthRemoveRequest": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/ProviderAuthRemoveRequest",
     "type": "object",
     "properties": {
       "providerID": {
@@ -20262,7 +20092,6 @@ pub(super) const V2: &str = r##"{
   },
   "ProviderAuthGetRequest": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/ProviderAuthGetRequest",
     "type": "object",
     "properties": {
       "providerID": {
@@ -20279,7 +20108,6 @@ pub(super) const V2: &str = r##"{
   },
   "ProviderTestRequest": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/ProviderTestRequest",
     "type": "object",
     "properties": {
       "provider": {
@@ -20306,7 +20134,6 @@ pub(super) const V2: &str = r##"{
   },
   "ProviderDisableRequest": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/ProviderDisableRequest",
     "type": "object",
     "properties": {
       "providerID": {
@@ -20323,7 +20150,6 @@ pub(super) const V2: &str = r##"{
   },
   "ProviderEnableRequest": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/ProviderEnableRequest",
     "type": "object",
     "properties": {
       "providerID": {
@@ -20340,7 +20166,6 @@ pub(super) const V2: &str = r##"{
   },
   "PermissionRuleItem": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/PermissionRuleItem",
     "type": "object",
     "properties": {
       "source": {
@@ -20392,7 +20217,6 @@ pub(super) const V2: &str = r##"{
   },
   "PermissionRulesListResponse": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/PermissionRulesListResponse",
     "type": "object",
     "properties": {
       "rules": {
@@ -20410,7 +20234,6 @@ pub(super) const V2: &str = r##"{
   },
   "PermissionRuleAddResponse": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/PermissionRuleAddResponse",
     "type": "object",
     "properties": {
       "success": {
@@ -20429,7 +20252,6 @@ pub(super) const V2: &str = r##"{
   },
   "LoginResult": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/LoginResult",
     "type": "object",
     "properties": {
       "status": {
@@ -20465,7 +20287,6 @@ pub(super) const V2: &str = r##"{
   },
   "DiagnosticIssue": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/DiagnosticIssue",
     "type": "object",
     "properties": {
       "level": {
@@ -20497,7 +20318,6 @@ pub(super) const V2: &str = r##"{
   },
   "AuthStatusResult": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/AuthStatusResult",
     "type": "object",
     "properties": {
       "authenticated": {
@@ -20574,7 +20394,6 @@ pub(super) const V2: &str = r##"{
   },
   "SetXAuthTokenResult": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/SetXAuthTokenResult",
     "type": "object",
     "properties": {
       "success": {
@@ -20605,7 +20424,6 @@ pub(super) const V2: &str = r##"{
   },
   "PluginAddResponse": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/PluginAddResponse",
     "type": "object",
     "properties": {
       "success": {
@@ -20628,7 +20446,6 @@ pub(super) const V2: &str = r##"{
   },
   "PluginRemoveResponse": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/PluginRemoveResponse",
     "type": "object",
     "properties": {
       "success": {
@@ -20648,7 +20465,6 @@ pub(super) const V2: &str = r##"{
   },
   "PluginListItem": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/PluginListItem",
     "type": "object",
     "properties": {
       "id": {
@@ -20721,7 +20537,6 @@ pub(super) const V2: &str = r##"{
   },
   "PluginListResponse": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/PluginListResponse",
     "type": "array",
     "items": {
       "$ref": "#/components/schemas/PluginListItem"
@@ -20729,7 +20544,6 @@ pub(super) const V2: &str = r##"{
   },
   "PluginComponents": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/PluginComponents",
     "type": "object",
     "properties": {
       "skills": {
@@ -20795,7 +20609,6 @@ pub(super) const V2: &str = r##"{
   },
   "PluginDetailResponse": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/PluginDetailResponse",
     "type": "object",
     "properties": {
       "id": {
@@ -20903,7 +20716,6 @@ pub(super) const V2: &str = r##"{
   },
   "McpConnectResponse": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/McpConnectResponse",
     "type": "object",
     "properties": {
       "name": {
@@ -20938,7 +20750,6 @@ pub(super) const V2: &str = r##"{
   },
   "McpDisconnectResponse": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/McpDisconnectResponse",
     "type": "object",
     "properties": {
       "name": {
@@ -20970,7 +20781,6 @@ pub(super) const V2: &str = r##"{
   },
   "McpKillResponse": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/McpKillResponse",
     "type": "object",
     "properties": {
       "success": {
@@ -20989,7 +20799,6 @@ pub(super) const V2: &str = r##"{
   },
   "AcceptedPromptResponse": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/AcceptedPromptResponse",
     "type": "object",
     "properties": {
       "session_id": {
@@ -21018,7 +20827,8 @@ pub(super) const V2: &str = r##"{
       },
       "commandUuid": {
         "description": "队列条目唯一凭据，仅 status=queued 返回；撤销（preempt_cancel）与消费通知事件均以此键对账",
-        "type": "string"
+        "type": "string",
+        "minLength": 1
       }
     },
     "required": [
@@ -21029,11 +20839,32 @@ pub(super) const V2: &str = r##"{
       "workspace_id"
     ],
     "additionalProperties": false,
-    "description": "AcceptedPromptResponseSchema"
+    "description": "AcceptedPromptResponseSchema",
+    "if": {
+      "properties": {
+        "status": {
+          "const": "queued"
+        }
+      },
+      "required": [
+        "status"
+      ]
+    },
+    "then": {
+      "required": [
+        "commandUuid"
+      ]
+    },
+    "else": {
+      "not": {
+        "required": [
+          "commandUuid"
+        ]
+      }
+    }
   },
   "PreemptCancelResult": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/PreemptCancelResult",
     "type": "object",
     "properties": {
       "commandUuid": {
@@ -21062,7 +20893,6 @@ pub(super) const V2: &str = r##"{
   },
   "PreemptCancelResponse": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/PreemptCancelResponse",
     "type": "object",
     "properties": {
       "results": {
@@ -21081,7 +20911,6 @@ pub(super) const V2: &str = r##"{
   },
   "SessionSummarizeResponse": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/SessionSummarizeResponse",
     "type": "object",
     "properties": {
       "result": {
@@ -21176,7 +21005,6 @@ pub(super) const V2: &str = r##"{
   },
   "TurnDiffArray": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/TurnDiffArray",
     "type": "array",
     "items": {
       "type": "object",
@@ -21289,7 +21117,6 @@ pub(super) const V2: &str = r##"{
   },
   "ProviderAuthStatusResponse": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/ProviderAuthStatusResponse",
     "type": "object",
     "properties": {
       "providerID": {
@@ -21310,7 +21137,6 @@ pub(super) const V2: &str = r##"{
   },
   "ProviderCrudResponse": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/ProviderCrudResponse",
     "type": "object",
     "properties": {
       "success": {
@@ -21347,7 +21173,6 @@ pub(super) const V2: &str = r##"{
   },
   "ProviderTestResponse": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/ProviderTestResponse",
     "type": "object",
     "properties": {
       "success": {
@@ -21375,7 +21200,6 @@ pub(super) const V2: &str = r##"{
   },
   "CronTask": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/CronTask",
     "type": "object",
     "properties": {
       "id": {
@@ -21420,7 +21244,6 @@ pub(super) const V2: &str = r##"{
   },
   "CronTaskArray": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/CronTaskArray",
     "type": "array",
     "items": {
       "$ref": "#/components/schemas/CronTask"
@@ -21429,7 +21252,6 @@ pub(super) const V2: &str = r##"{
   },
   "CronTaskDeleteResult": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "#/components/schemas/CronTaskDeleteResult",
     "type": "object",
     "properties": {
       "id": {

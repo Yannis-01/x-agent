@@ -51,3 +51,27 @@ pub(crate) fn serialize_additional_properties<S: serde::Serializer, T: Serialize
     }
     fields.serialize(serializer)
 }
+
+pub(crate) mod command_uuids {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    fn validate<E: serde::de::Error>(values: &[String]) -> Result<(), E> {
+        if values.is_empty() || values.iter().any(String::is_empty) {
+            return Err(E::custom(
+                "commandUuids must contain at least one non-empty entry",
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(input: D) -> Result<Vec<String>, D::Error> {
+        let values = Vec::<String>::deserialize(input)?;
+        validate(&values)?;
+        Ok(values)
+    }
+
+    pub fn serialize<S: Serializer>(values: &[String], output: S) -> Result<S::Ok, S::Error> {
+        validate::<serde::de::value::Error>(values).map_err(serde::ser::Error::custom)?;
+        values.serialize(output)
+    }
+}

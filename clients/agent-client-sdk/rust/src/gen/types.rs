@@ -240,13 +240,6 @@ pub mod requests {
         }
     }
     pub mod config {
-        #[doc = "JSON Schema reference for CodeAgent settings"]
-        #[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
-        pub enum ConfigPatchSchema {
-            #[serde(rename = "")]
-            Empty,
-        }
-
         #[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
         pub enum ConfigPatchAgentValueColorVariant2 {
             #[serde(rename = "primary")]
@@ -2000,7 +1993,12 @@ pub mod requests {
         #[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
         pub struct ConfigPatchEnterpriseAutoModelsItemLanguageRoutesValue {
             #[doc = "Large/capable model used for main, deepModel, best, and fallback calls."]
-            pub large: String,
+            #[serde(
+                default,
+                skip_serializing_if = "Option::is_none",
+                deserialize_with = "crate::openapi_support::present"
+            )]
+            pub large: Option<String>,
             #[doc = "Optional medium model used for mainModel-equivalent calls."]
             #[serde(
                 default,
@@ -2009,7 +2007,12 @@ pub mod requests {
             )]
             pub medium: Option<String>,
             #[doc = "Small/fast model used for smallModel-equivalent calls."]
-            pub small: String,
+            #[serde(
+                default,
+                skip_serializing_if = "Option::is_none",
+                deserialize_with = "crate::openapi_support::present"
+            )]
+            pub small: Option<String>,
             #[serde(
                 flatten,
                 serialize_with = "ConfigPatchEnterpriseAutoModelsItemLanguageRoutesValue::serialize_additional_properties"
@@ -2289,7 +2292,12 @@ pub mod requests {
         #[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
         pub struct ConfigPatchEnterpriseProvidersValueAutoModelsItemLanguageRoutesValue {
             #[doc = "Large/capable model used for main, deepModel, best, and fallback calls."]
-            pub large: String,
+            #[serde(
+                default,
+                skip_serializing_if = "Option::is_none",
+                deserialize_with = "crate::openapi_support::present"
+            )]
+            pub large: Option<String>,
             #[doc = "Optional medium model used for mainModel-equivalent calls."]
             #[serde(
                 default,
@@ -2298,7 +2306,12 @@ pub mod requests {
             )]
             pub medium: Option<String>,
             #[doc = "Small/fast model used for smallModel-equivalent calls."]
-            pub small: String,
+            #[serde(
+                default,
+                skip_serializing_if = "Option::is_none",
+                deserialize_with = "crate::openapi_support::present"
+            )]
+            pub small: Option<String>,
             #[serde(
                 flatten,
                 serialize_with = "ConfigPatchEnterpriseProvidersValueAutoModelsItemLanguageRoutesValue::serialize_additional_properties"
@@ -3541,7 +3554,6 @@ pub mod requests {
             Url(ConfigPatchExtraKnownMarketplacesValueSourceSettingsPluginsItemSourceUrl),
             Pip(ConfigPatchExtraKnownMarketplacesValueSourceSettingsPluginsItemSourcePip),
             Npm(ConfigPatchExtraKnownMarketplacesValueSourceSettingsPluginsItemSourceNpm),
-            Variant6(String),
         }
 
         #[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
@@ -5715,7 +5727,7 @@ pub mod requests {
         #[serde(untagged)]
         pub enum ConfigPatchPluginConfigsValueMcpServersValueValue {
             Variant1(String),
-            Variant2(f64),
+            Variant2(::serde_json::Number),
             Variant3(bool),
             Variant4(Vec<String>),
         }
@@ -5724,7 +5736,7 @@ pub mod requests {
         #[serde(untagged)]
         pub enum ConfigPatchPluginConfigsValueOptionsValue {
             Variant1(String),
-            Variant2(f64),
+            Variant2(::serde_json::Number),
             Variant3(bool),
             Variant4(Vec<String>),
         }
@@ -7471,7 +7483,6 @@ pub mod requests {
             Url(ConfigPatchStrictKnownMarketplacesItemSettingsPluginsItemSourceUrl),
             Pip(ConfigPatchStrictKnownMarketplacesItemSettingsPluginsItemSourcePip),
             Npm(ConfigPatchStrictKnownMarketplacesItemSettingsPluginsItemSourceNpm),
-            Variant6(String),
         }
 
         #[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
@@ -8165,7 +8176,7 @@ pub mod requests {
                 skip_serializing_if = "Option::is_none",
                 deserialize_with = "crate::openapi_support::present"
             )]
-            pub schema: Option<ConfigPatchSchema>,
+            pub schema: Option<String>,
             #[doc = "Advisor model for the server-side advisor tool."]
             #[serde(
                 rename = "advisorModel",
@@ -11486,7 +11497,10 @@ pub mod requests {
         #[serde(deny_unknown_fields)]
         pub struct PreemptCancelRequest {
             #[doc = "待撤销的队列条目 uuid 数组（非空）——多条一次撤销，兼容单个"]
-            #[serde(rename = "commandUuids")]
+            #[serde(
+                rename = "commandUuids",
+                with = "crate::openapi_support::command_uuids"
+            )]
             pub command_uuids: Vec<String>,
         }
 
@@ -14220,13 +14234,6 @@ pub mod responses {
             crate::generated::types::responses::command::CommandInfoArray;
     }
     pub mod config {
-        #[doc = "JSON Schema reference for CodeAgent settings"]
-        #[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
-        pub enum ConfigInfoSchema {
-            #[serde(rename = "")]
-            Empty,
-        }
-
         #[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
         pub enum ConfigInfoAgentValueColorVariant2 {
             #[serde(rename = "primary")]
@@ -15192,7 +15199,12 @@ pub mod responses {
         #[serde(deny_unknown_fields)]
         pub struct ConfigInfoEnterpriseAutoModelsItemLanguageRoutesValue {
             #[doc = "Large/capable model used for main, deepModel, best, and fallback calls."]
-            pub large: String,
+            #[serde(
+                default,
+                skip_serializing_if = "Option::is_none",
+                deserialize_with = "crate::openapi_support::present"
+            )]
+            pub large: Option<String>,
             #[doc = "Optional medium model used for mainModel-equivalent calls."]
             #[serde(
                 default,
@@ -15201,7 +15213,12 @@ pub mod responses {
             )]
             pub medium: Option<String>,
             #[doc = "Small/fast model used for smallModel-equivalent calls."]
-            pub small: String,
+            #[serde(
+                default,
+                skip_serializing_if = "Option::is_none",
+                deserialize_with = "crate::openapi_support::present"
+            )]
+            pub small: Option<String>,
         }
 
         #[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
@@ -15377,7 +15394,12 @@ pub mod responses {
         #[serde(deny_unknown_fields)]
         pub struct ConfigInfoEnterpriseProvidersValueAutoModelsItemLanguageRoutesValue {
             #[doc = "Large/capable model used for main, deepModel, best, and fallback calls."]
-            pub large: String,
+            #[serde(
+                default,
+                skip_serializing_if = "Option::is_none",
+                deserialize_with = "crate::openapi_support::present"
+            )]
+            pub large: Option<String>,
             #[doc = "Optional medium model used for mainModel-equivalent calls."]
             #[serde(
                 default,
@@ -15386,7 +15408,12 @@ pub mod responses {
             )]
             pub medium: Option<String>,
             #[doc = "Small/fast model used for smallModel-equivalent calls."]
-            pub small: String,
+            #[serde(
+                default,
+                skip_serializing_if = "Option::is_none",
+                deserialize_with = "crate::openapi_support::present"
+            )]
+            pub small: Option<String>,
         }
 
         #[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
@@ -16281,7 +16308,6 @@ pub mod responses {
             Url(ConfigInfoExtraKnownMarketplacesValueSourceSettingsPluginsItemSourceUrl),
             Pip(ConfigInfoExtraKnownMarketplacesValueSourceSettingsPluginsItemSourcePip),
             Npm(ConfigInfoExtraKnownMarketplacesValueSourceSettingsPluginsItemSourceNpm),
-            Variant6(String),
         }
 
         #[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
@@ -17270,20 +17296,40 @@ pub mod responses {
         #[serde(deny_unknown_fields)]
         pub struct ConfigInfoModelErrorHandlingModelSwitchSwitchBack {
             #[doc = "Delay in ms before attempting switch-back (default 3600000ms = 1h)"]
-            #[serde(rename = "delayMs")]
-            pub delay_ms: i64,
+            #[serde(
+                rename = "delayMs",
+                default,
+                skip_serializing_if = "Option::is_none",
+                deserialize_with = "crate::openapi_support::present"
+            )]
+            pub delay_ms: Option<i64>,
             #[doc = "Enable switch-back to original model"]
-            pub enabled: bool,
+            #[serde(
+                default,
+                skip_serializing_if = "Option::is_none",
+                deserialize_with = "crate::openapi_support::present"
+            )]
+            pub enabled: Option<bool>,
             #[doc = "Maximum switch-back attempts before giving up (default 3)"]
-            #[serde(rename = "maxAttempts")]
-            pub max_attempts: i64,
+            #[serde(
+                rename = "maxAttempts",
+                default,
+                skip_serializing_if = "Option::is_none",
+                deserialize_with = "crate::openapi_support::present"
+            )]
+            pub max_attempts: Option<i64>,
         }
 
         #[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
         #[serde(deny_unknown_fields)]
         pub struct ConfigInfoModelErrorHandlingModelSwitch {
             #[doc = "Enable config-driven model switch (non-Auto models only)"]
-            pub enabled: bool,
+            #[serde(
+                default,
+                skip_serializing_if = "Option::is_none",
+                deserialize_with = "crate::openapi_support::present"
+            )]
+            pub enabled: Option<bool>,
             #[serde(
                 rename = "switchBack",
                 default,
@@ -17292,22 +17338,42 @@ pub mod responses {
             )]
             pub switch_back: Option<ConfigInfoModelErrorHandlingModelSwitchSwitchBack>,
             #[doc = "Custom model ID list to switch through in order. Empty array falls back to ENTERPRISE_TIER_ORDER upgrade."]
-            #[serde(rename = "switchChain")]
-            pub switch_chain: Vec<String>,
+            #[serde(
+                rename = "switchChain",
+                default,
+                skip_serializing_if = "Option::is_none",
+                deserialize_with = "crate::openapi_support::present"
+            )]
+            pub switch_chain: Option<Vec<String>>,
         }
 
         #[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
         #[serde(deny_unknown_fields)]
         pub struct ConfigInfoModelErrorHandlingRetry {
             #[doc = "Maximum wait time in seconds for quota recovery (default 86400 = 24h)"]
-            #[serde(rename = "quotaRecoveryMaxWaitSeconds")]
-            pub quota_recovery_max_wait_seconds: i64,
+            #[serde(
+                rename = "quotaRecoveryMaxWaitSeconds",
+                default,
+                skip_serializing_if = "Option::is_none",
+                deserialize_with = "crate::openapi_support::present"
+            )]
+            pub quota_recovery_max_wait_seconds: Option<i64>,
             #[doc = "Maximum retry attempts (0-100)"]
-            #[serde(rename = "retryMaxAttempts")]
-            pub retry_max_attempts: i64,
+            #[serde(
+                rename = "retryMaxAttempts",
+                default,
+                skip_serializing_if = "Option::is_none",
+                deserialize_with = "crate::openapi_support::present"
+            )]
+            pub retry_max_attempts: Option<i64>,
             #[doc = "Wait for quota reset on TPH/TPD token rate limits. Default true."]
-            #[serde(rename = "retryWhenQuotaRecovery")]
-            pub retry_when_quota_recovery: bool,
+            #[serde(
+                rename = "retryWhenQuotaRecovery",
+                default,
+                skip_serializing_if = "Option::is_none",
+                deserialize_with = "crate::openapi_support::present"
+            )]
+            pub retry_when_quota_recovery: Option<bool>,
         }
 
         #[doc = "Model error handling configuration: retry strategy, model switch, switchBack. All fields optional; defaults align with existing hardcoded behavior for zero behavior change."]
@@ -17684,7 +17750,7 @@ pub mod responses {
         #[serde(untagged)]
         pub enum ConfigInfoPluginConfigsValueMcpServersValueValue {
             Variant1(String),
-            Variant2(f64),
+            Variant2(::serde_json::Number),
             Variant3(bool),
             Variant4(Vec<String>),
         }
@@ -17693,7 +17759,7 @@ pub mod responses {
         #[serde(untagged)]
         pub enum ConfigInfoPluginConfigsValueOptionsValue {
             Variant1(String),
-            Variant2(f64),
+            Variant2(::serde_json::Number),
             Variant3(bool),
             Variant4(Vec<String>),
         }
@@ -18782,7 +18848,6 @@ pub mod responses {
             Url(ConfigInfoStrictKnownMarketplacesItemSettingsPluginsItemSourceUrl),
             Pip(ConfigInfoStrictKnownMarketplacesItemSettingsPluginsItemSourcePip),
             Npm(ConfigInfoStrictKnownMarketplacesItemSettingsPluginsItemSourceNpm),
-            Variant6(String),
         }
 
         #[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
@@ -19133,7 +19198,7 @@ pub mod responses {
                 skip_serializing_if = "Option::is_none",
                 deserialize_with = "crate::openapi_support::present"
             )]
-            pub schema: Option<ConfigInfoSchema>,
+            pub schema: Option<String>,
             #[doc = "Advisor model for the server-side advisor tool."]
             #[serde(
                 rename = "advisorModel",
@@ -22285,6 +22350,9 @@ pub mod responses {
 
         #[doc = "POST /server/reload (`server.reload`). 200 application/json. 按类型的重新加载结果状态"]
         pub type ServerReloadResponse200 = crate::generated::types::responses::server::ReloadResult;
+
+        #[doc = "POST /server/reload (`server.reload`). 207 application/json. 部分扩展重新加载失败"]
+        pub type ServerReloadResponse207 = crate::generated::types::responses::server::ReloadResult;
     }
     pub mod session {
         #[doc = "MessageCursorSchema"]
@@ -24730,7 +24798,6 @@ pub mod events {
     EventTaskProgress(crate::generated::types::events::task::EventTaskProgress),
     EventTaskNotification(crate::generated::types::events::task::EventTaskNotification),
     EventTaskSubagentIdle(crate::generated::types::events::task::EventTaskSubagentIdle),
-    EventTaskSubagentIdle2(crate::generated::types::events::task::EventTaskSubagentIdle),
     EventTeamMemberModeChanged(crate::generated::types::events::team::EventTeamMemberModeChanged),
     EventTeamSandboxPermissionRequest(crate::generated::types::events::team::EventTeamSandboxPermissionRequest),
     EventTeamSandboxPermissionResponse(crate::generated::types::events::team::EventTeamSandboxPermissionResponse),
