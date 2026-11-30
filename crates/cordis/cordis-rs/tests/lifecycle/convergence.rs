@@ -376,7 +376,7 @@ async fn dependency_drift_restarts_precommit_review_in_the_new_generation() {
     let approval = consumer.prepare_update::<RequiresFreshReview>(()).unwrap();
     let pending = tokio::spawn({
         let consumer = consumer.clone();
-        async move { consumer.update(approval).await }
+        async move { consumer.update_prepared(approval).await }
     });
     timeout(Duration::from_secs(2), reviewing.notified())
         .await

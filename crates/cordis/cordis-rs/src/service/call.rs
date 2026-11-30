@@ -221,9 +221,6 @@ impl Context {
     pub fn get<S: Service>(&self) -> Result<ServiceRef<S>, ServiceLookupError> {
         super::control::get::<S>(self)
     }
-    pub fn with_service_intercept<S: InterceptedService>(&self, value: S::Intercept) -> Self {
-        self.with_intercept::<S>(value)
-    }
     pub fn resolve_intercept<S: InterceptedService>(
         &self,
         mut base: S::Config,
@@ -236,11 +233,5 @@ impl Context {
             S::merge(&mut base, &layer);
         }
         Ok(base)
-    }
-}
-
-impl crate::PluginRunContext {
-    pub fn with_service_intercept<S: InterceptedService>(&self, value: S::Intercept) -> Self {
-        self.with_intercept::<S>(value)
     }
 }

@@ -6,7 +6,7 @@ mod greeting;
 mod hello;
 mod plugin;
 
-use cordis_rs::{FiberState, PreparedPlugin, Runtime};
+use cordis_rs::{FiberState, Runtime};
 use events::{EventsPlugin, TickSource};
 use hello::greeting_plugin;
 use plugin::AnnouncementPlugin;
@@ -17,7 +17,7 @@ async fn exercise() -> Vec<String> {
     let ctx = runtime.context();
     let messages = Arc::new(Mutex::new(Vec::new()));
     let announcement = ctx
-        .spawn(PreparedPlugin::prepare(AnnouncementPlugin, messages.clone()).unwrap())
+        .plugin(AnnouncementPlugin, messages.clone())
         .await
         .unwrap();
     assert_eq!(
@@ -26,7 +26,7 @@ async fn exercise() -> Vec<String> {
     );
 
     let events = ctx
-        .spawn(PreparedPlugin::prepare(EventsPlugin, Arc::new(AtomicUsize::new(0))).unwrap())
+        .plugin(EventsPlugin, Arc::new(AtomicUsize::new(0)))
         .await
         .unwrap();
     let source = ctx.lookup_service::<TickSource>().unwrap();

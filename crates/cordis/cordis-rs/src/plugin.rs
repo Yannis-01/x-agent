@@ -55,6 +55,14 @@ pub trait Plugin: Send + Sync + 'static {
     fn inject(&self, _input: &Self::Input) -> InjectSpec {
         InjectSpec::none()
     }
+    /// Optional raw configuration resolution, projection and schema metadata.
+    /// Ordinary installation through `ctx.plugin` retains this declaration.
+    fn config_protocol(&self) -> Option<ConfigProtocol<Self>>
+    where
+        Self: Sized,
+    {
+        None
+    }
     fn apply(
         &self,
         ctx: PluginRunContext,
@@ -95,6 +103,7 @@ trait ErasedPlugin: Send + Sync {
         &'a self,
         ctx: PluginRunContext,
         input: &'a (dyn Any + Send + Sync),
+        live_events: bool,
     ) -> BoxFuture<'a, Result<(), BoxError>>;
 }
 
@@ -114,11 +123,15 @@ impl<P: Plugin> ErasedPlugin for P {
         &'a self,
         ctx: PluginRunContext,
         input: &'a (dyn Any + Send + Sync),
+        live_events: bool,
     ) -> BoxFuture<'a, Result<(), BoxError>> {
         let input = input
             .downcast_ref::<P::Input>()
             .expect("准备值始终与插件类型同时封装");
         Box::pin(async move {
+            if live_events {
+                ctx.publish_events()?;
+            }
             Plugin::apply(self, ctx, input)
                 .await
                 .map_err(BoxError::from)
@@ -133,6 +146,7 @@ pub(crate) struct PluginPayload {
     base_input: ErasedInput,
     input_name: &'static str,
     codec: Option<Arc<ConfigCodec>>,
+    pub(crate) live_events: bool,
     pub(crate) config_metadata: Option<crate::ConfigValue>,
     dependencies: InjectSpec,
     name: Arc<str>,
@@ -146,6 +160,53 @@ type InspectConfig =
 struct ConfigCodec {
     resolve: Box<ResolveConfig>,
     inspect: Box<InspectConfig>,
+}
+
+/// Configuration capabilities declared by a plugin, independent of installation.
+pub struct ConfigProtocol<P: Plugin> {
+    codec: Arc<ConfigCodec>,
+    metadata: Option<crate::ConfigValue>,
+    marker: PhantomData<fn() -> P>,
+}
+impl<P: Plugin> ConfigProtocol<P> {
+    pub fn new<R, I>(resolve: R, inspect: I) -> Self
+    where
+        R: Fn(&P, crate::ConfigValue) -> Result<P::Input, crate::ConfigError>
+            + Send
+            + Sync
+            + 'static,
+        I: Fn(Arc<P::Input>) -> Result<crate::ConfigValue, crate::ConfigError>
+            + Send
+            + Sync
+            + 'static,
+    {
+        Self {
+            codec: Arc::new(ConfigCodec {
+                resolve: Box::new(move |plugin, raw| {
+                    resolve(
+                        plugin
+                            .downcast_ref::<P>()
+                            .expect("configuration protocol plugin"),
+                        raw,
+                    )
+                    .map(|input| Arc::new(input) as ErasedInput)
+                }),
+                inspect: Box::new(move |input| {
+                    inspect(
+                        input
+                            .downcast::<P::Input>()
+                            .expect("configuration protocol input"),
+                    )
+                }),
+            }),
+            metadata: None,
+            marker: PhantomData,
+        }
+    }
+    pub fn with_metadata(mut self, metadata: crate::ConfigValue) -> Self {
+        self.metadata = Some(metadata);
+        self
+    }
 }
 
 impl PluginPayload {
@@ -234,7 +295,8 @@ impl PluginPayload {
     }
 
     pub(crate) fn apply(&self, ctx: PluginRunContext) -> BoxFuture<'_, Result<(), BoxError>> {
-        self.plugin.apply(ctx, self.input.as_ref())
+        self.plugin
+            .apply(ctx, self.input.as_ref(), self.live_events)
     }
 
     pub(crate) fn prepare_change<P: Plugin>(
@@ -269,6 +331,7 @@ impl PluginPayload {
             base_input: input,
             input_name: self.input_name,
             codec: self.codec.clone(),
+            live_events: self.live_events,
             config_metadata: self.config_metadata.clone(),
             dependencies,
             name: self.name.clone(),
@@ -322,6 +385,8 @@ impl<P: Plugin> PreparedPlugin<P> {
             return Err(PreparationError::InvalidName);
         }
         let (input, dependencies) = prepare_input(&plugin, config)?;
+        let protocol = panic_boundary::run(|| plugin.config_protocol())
+            .map_err(|_| PreparationError::Panicked)?;
         let input: ErasedInput = Arc::new(input);
         Ok(Self {
             payload: PluginPayload {
@@ -329,8 +394,9 @@ impl<P: Plugin> PreparedPlugin<P> {
                 input: input.clone(),
                 base_input: input,
                 input_name: std::any::type_name::<P::Input>(),
-                codec: None,
-                config_metadata: None,
+                codec: protocol.as_ref().map(|protocol| protocol.codec.clone()),
+                live_events: false,
+                config_metadata: protocol.and_then(|protocol| protocol.metadata),
                 dependencies,
                 name,
                 identity,
@@ -362,24 +428,7 @@ impl<P: Plugin> PreparedPlugin<P> {
             + Sync
             + 'static,
     {
-        self.payload.codec = Some(Arc::new(ConfigCodec {
-            resolve: Box::new(move |plugin, raw| {
-                resolve(
-                    plugin
-                        .downcast_ref::<P>()
-                        .expect("configuration protocol plugin"),
-                    raw,
-                )
-                .map(|input| Arc::new(input) as ErasedInput)
-            }),
-            inspect: Box::new(move |input| {
-                inspect(
-                    input
-                        .downcast::<P::Input>()
-                        .expect("configuration protocol input"),
-                )
-            }),
-        }));
+        self.payload.codec = Some(ConfigProtocol::<P>::new(resolve, inspect).codec);
         self
     }
 

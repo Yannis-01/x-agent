@@ -26,7 +26,10 @@ fn install<P: Plugin>(
     config: P::Config,
 ) -> impl Future<Output = Result<FiberHandle, PluginError<P::PrepareError>>> + Send + 'static + use<P>
 {
-    let prepared = PreparedPlugin::prepare(plugin, config);
+    let prepared = PreparedPlugin::prepare(plugin, config).map(|mut prepared| {
+        prepared.payload.live_events = true;
+        prepared
+    });
     let executor = match &owner {
         PluginOwner::Root(ctx) => ctx.inner().microtasks.clone(),
         PluginOwner::Child(ctx) => ctx.context().inner().microtasks.clone(),
@@ -79,7 +82,7 @@ impl Context {
             .expect("new realm belongs to this context")
     }
     pub fn intercept<S: crate::InterceptedService>(&self, config: S::Intercept) -> Self {
-        self.with_service_intercept::<S>(config)
+        self.with_intercept::<S>(config)
     }
 }
 
@@ -116,7 +119,7 @@ impl PluginRunContext {
             .expect("new realm belongs to this context")
     }
     pub fn intercept<S: crate::InterceptedService>(&self, config: S::Intercept) -> Self {
-        self.with_service_intercept::<S>(config)
+        self.with_intercept::<S>(config)
     }
 
     /// Execute setup immediately; collect only returned or yielded disposers.

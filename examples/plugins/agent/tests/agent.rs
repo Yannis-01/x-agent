@@ -2,28 +2,20 @@ use codeagent_tutorial_agent::{
     Agent, AgentPlugin, FileTools, Message, Model, Publish, SkillCatalog, ToolCall, ToolsPlugin,
     Workspace,
 };
-use cordis_rs::{Context, FiberState, PreparedPlugin, Runtime, Service};
+use cordis_rs::{Context, FiberState, Runtime, Service};
 use std::{fs, io};
 use tokio::runtime::Handle;
 
 async fn publish<T: Service>(ctx: &Context, value: T) -> cordis_rs::FiberHandle {
-    ctx.spawn(PreparedPlugin::prepare(Publish::default(), value).unwrap())
-        .await
-        .unwrap()
+    ctx.plugin(Publish::default(), value).await.unwrap()
 }
 
 #[tokio::test]
 async fn mock_turn_loads_skill_edits_and_verifies_with_paired_results() {
     let runtime = Runtime::new(Handle::current());
     let ctx = runtime.context();
-    let agent = ctx
-        .spawn(PreparedPlugin::prepare(AgentPlugin, ()).unwrap())
-        .await
-        .unwrap();
-    let tools = ctx
-        .spawn(PreparedPlugin::prepare(ToolsPlugin, ()).unwrap())
-        .await
-        .unwrap();
+    let agent = ctx.plugin(AgentPlugin, ()).await.unwrap();
+    let tools = ctx.plugin(ToolsPlugin, ()).await.unwrap();
     assert_eq!(agent.ready().await.unwrap().state, FiberState::Pending);
     assert_eq!(tools.ready().await.unwrap().state, FiberState::Pending);
     let workspace = publish(&ctx, Workspace::demo().unwrap()).await;
@@ -86,10 +78,7 @@ async fn mock_turn_loads_skill_edits_and_verifies_with_paired_results() {
 async fn rejects_escaping_paths_missing_matches_and_writes_outside_the_demo() {
     let runtime = Runtime::new(Handle::current());
     let ctx = runtime.context();
-    let tools = ctx
-        .spawn(PreparedPlugin::prepare(ToolsPlugin, ()).unwrap())
-        .await
-        .unwrap();
+    let tools = ctx.plugin(ToolsPlugin, ()).await.unwrap();
     let demo = publish(&ctx, Workspace::demo().unwrap()).await;
     assert_eq!(tools.ready().await.unwrap().state, FiberState::Active);
     let service = ctx.lookup_service::<FileTools>().unwrap();
@@ -165,10 +154,7 @@ async fn interaction_waits_for_agent_and_keeps_workspace_across_turns() {
     use codeagent_tutorial_agent::{Interaction, InteractionPlugin};
     let runtime = Runtime::new(Handle::current());
     let ctx = runtime.context();
-    let interaction = ctx
-        .spawn(PreparedPlugin::prepare(InteractionPlugin, ()).unwrap())
-        .await
-        .unwrap();
+    let interaction = ctx.plugin(InteractionPlugin, ()).await.unwrap();
     assert_eq!(
         interaction.ready().await.unwrap().state,
         FiberState::Pending
@@ -176,14 +162,8 @@ async fn interaction_waits_for_agent_and_keeps_workspace_across_turns() {
     let workspace = publish(&ctx, Workspace::demo().unwrap()).await;
     let skills = publish(&ctx, SkillCatalog::demo()).await;
     let model = publish(&ctx, Model::mock()).await;
-    let tools = ctx
-        .spawn(PreparedPlugin::prepare(ToolsPlugin, ()).unwrap())
-        .await
-        .unwrap();
-    let agent = ctx
-        .spawn(PreparedPlugin::prepare(AgentPlugin, ()).unwrap())
-        .await
-        .unwrap();
+    let tools = ctx.plugin(ToolsPlugin, ()).await.unwrap();
+    let agent = ctx.plugin(AgentPlugin, ()).await.unwrap();
     assert_eq!(interaction.ready().await.unwrap().state, FiberState::Active);
     let mut session = ctx.lookup_service::<Interaction>().unwrap().session();
     let first = session.send("edit the note").await.unwrap();
@@ -219,10 +199,7 @@ async fn interaction_waits_for_agent_and_keeps_workspace_across_turns() {
 async fn host_bash_executes_argv_only_after_opt_in() {
     let runtime = Runtime::new(Handle::current());
     let ctx = runtime.context();
-    let tools = ctx
-        .spawn(PreparedPlugin::prepare(ToolsPlugin, ()).unwrap())
-        .await
-        .unwrap();
+    let tools = ctx.plugin(ToolsPlugin, ()).await.unwrap();
     let call = ToolCall::BashExec {
         command: "printf".into(),
         args: vec!["%s".into(), "literal; echo no".into()],

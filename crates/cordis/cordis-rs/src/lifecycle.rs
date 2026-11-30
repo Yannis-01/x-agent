@@ -78,6 +78,15 @@ impl From<LifecycleError> for UpdateError {
     }
 }
 
+/// A raw configuration update preserves both preparation and commit errors.
+#[derive(Debug, thiserror::Error)]
+pub enum ConfigUpdateError<E: Error + Send + Sync + 'static> {
+    #[error(transparent)]
+    Preparation(#[from] crate::UpdatePreparationError<E>),
+    #[error(transparent)]
+    Commit(#[from] UpdateError),
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct FiberId(u64);
 

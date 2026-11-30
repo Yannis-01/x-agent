@@ -82,7 +82,7 @@ async fn keep_commits_input_through_stable_reference_without_reapplying() {
     let stale = fiber.prepare_update::<Live>(9).unwrap();
     let update = fiber.prepare_update::<Live>(2).unwrap();
     let after = fiber
-        .update(update)
+        .update_prepared(update)
         .await
         .unwrap()
         .into_committed()
@@ -95,7 +95,7 @@ async fn keep_commits_input_through_stable_reference_without_reapplying() {
     assert_eq!(*old.input, 1);
     assert_eq!(attempts.load(Ordering::SeqCst), 1);
     assert!(matches!(
-        fiber.update(stale).await,
+        fiber.update_prepared(stale).await,
         Err(cordis_rs::UpdateError::NotCommitted(
             LifecycleError::StaleChange
         ))
@@ -103,7 +103,7 @@ async fn keep_commits_input_through_stable_reference_without_reapplying() {
     reject.store(true, Ordering::SeqCst);
     let denied = fiber.prepare_update::<Live>(3).unwrap();
     assert!(matches!(
-        fiber.update(denied).await,
+        fiber.update_prepared(denied).await,
         Ok(cordis_rs::UpdateOutcome::Vetoed(_))
     ));
     assert_eq!(*stable.snapshot().unwrap().input, 2);
@@ -178,7 +178,7 @@ async fn keep_preserves_generation_when_only_dependency_order_changes_and_still_
     let update = fiber.prepare_update::<Reorder>(true).unwrap();
     assert_eq!(
         fiber
-            .update(update)
+            .update_prepared(update)
             .await
             .unwrap()
             .into_committed()

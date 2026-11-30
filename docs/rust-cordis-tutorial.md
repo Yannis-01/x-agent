@@ -4,6 +4,8 @@
 
 章节推进参考 [DSH Cordis Tutorial](https://deepseek-harness.github.io/deepseek-harness/develop/cordis-tutorial/)。下面的代码使用本仓库的 Rust API；TS 的写法和运行行为只在相关步骤中对照说明。查某个方法时，可以切回顶部的 Overview。
 
+前六章按 TS Cordis 的原语和作者模型组织 Rust 用法。第七章展示一个宿主的适配例子；宿主的现有结构不决定框架 API。完整签名与主动语义差异继续从统一 API 页面查阅。
+
 ## 准备工作
 
 在 CodeAgentCore 仓库根目录打开终端，先按仓库的 [工具链配置](../rust-toolchain.toml)准备 Rust 工具链。Windows PowerShell 中执行：
@@ -60,20 +62,20 @@ chapter 1: passed
 
 Agent 打开会话监听后，配置更新或插件退出时也要关闭它。如果只写“启动监听”，下一次加载就可能又多出一份。资源建立时登记清理动作，Cordis 才知道插件停止时该做什么。
 
-### 2.1 把清理动作交给 ctx
+### 2.1 用 effect 一起建立资源和清理
 
 `SessionWatch` 用一个共享的 `AtomicBool` 表示会话监听是否打开，先观察最小的打开、关闭过程。换成真实连接时，关闭连接的代码就放在同一个清理回调里。
 
 <!-- tutorial:snippet core:cleanup -->
 
-`ctx.defer_sync` 登记一个同步清理动作，返回的句柄可以用于提前清理。这里把它留给 Cordis，在插件结束时执行。丢弃这个句柄不会撤销已登记的清理责任。
+`ctx.effect` 立即执行初始化，并收集返回的关闭动作。插件结束时，框架调用关闭动作并等待完成；需要提前结束时，可以关闭返回的资源组。丢弃控制值不会撤销清理责任。
 
 `Arc` 让插件和清理回调持有同一份状态；`AtomicBool` 让它们可以安全地读写这个布尔值。它们是 Rust 的共享状态工具，具体清理时机仍由 Cordis 管理。
 
 常用操作：
 
-- 用 `ctx.defer_sync(label, cleanup)` 登记同步关闭动作。
-- 关闭需要等待时，用 `ctx.defer(label, async_cleanup)`。
+- 用 `ctx.effect(setup)` 初始化资源并返回关闭动作；异步初始化使用 `ctx.effect_async(setup).await`。
+- 对已经取得的资源补充关闭动作时，使用 `defer` 或 `defer_sync`，并处理登记失败时的资源释放。
 - 用 `fiber.dispose().await` 主动结束整次挂载，并检查 `cleanup_failures`。
 - 服务发布、事件监听和 `ctx.plugin` 创建的子插件已经登记到本轮运行中，跟随所属插件清理。
 
@@ -96,7 +98,7 @@ chapter 2: passed
 
 可以试一试：删掉清理回调里的 `open.store(false, ...)`，命令会在卸载后的断言处失败。这个检查能够发现“插件停了，资源还活着”的问题。
 
-继续查阅：[Effect](rust-cordis-api/index.html#api-effecthandle)、[defer_sync](rust-cordis-api/index.html#api-pluginruncontext-defer-sync)、[defer](rust-cordis-api/index.html#api-pluginruncontext-defer)。需要立即初始化并登记返回清理时，使用 `ctx.effect`；异步初始化使用 `effect_async`。本章先展示只登记结束动作的 `defer`，两者不会混用。
+继续查阅：[effect](rust-cordis-api/index.html#api-pluginruncontext-effect)、[effect_async](rust-cordis-api/index.html#api-pluginruncontext-effect-async)。只登记结束动作的 `defer` 与初始化并收集清理的 `effect` 有不同的资源归属和取消规则。
 
 迭代式资源初始化也可以使用同一个 `ctx.effect`：用 `sdk::Effect::iter` 或 `try_iter` 返回同步清理序列，异步产出用 `stream` 或 `try_stream`。框架逐项收集并逆序清理；异步流关闭时等待已经开始的产出，再停止推进。完整的可运行用法见 [作者示例](../crates/cordis/cordis-rs/examples/plugin_author.rs)，包括监听登记接管和 `InternalGet/InternalSet` 控制钩子。
 
@@ -169,6 +171,8 @@ chapter 3: passed
 
 ### 4.2 on 与 parallel：通知工具已结束
 
+普通 `plugin()` 安装的监听在 `on` 调用时公开，异步初始化仍在等待时也能接收事件；初始化失败或插件退出会撤销。普通插件无需调用额外的公开时机控制方法。
+
 <!-- tutorial:snippet core:notification -->
 
 `ctx.on` 登记并自动移除监听，`Listener::sync/new` 分别表达同步与异步回调。普通监听只传回调，不必填写默认选项；需要头插等设置时，在监听上调用 `.options(...)`。`parallel(args).await` 默认广播并等待所有选中的监听完成；增加第二个监听，就会有两个插件收到同一条通知。
@@ -232,7 +236,7 @@ Agent 每轮最多执行多少步，应该由配置决定。`max_steps = 0` 是�
 
 <!-- tutorial:snippet core:config-run -->
 
-无效配置在 `PreparedPlugin::prepare` 时被拒绝，还没有创建这一项插件挂载。通过准备后仍需检查 `apply` 是否成功；配置有效与资源初始化成功是两个阶段。
+`plugin(StepBudget, config)` 内部先调用插件的 `prepare`。无效配置会返回准备错误，不创建实例；准备成功后执行 `apply`，初始化失败通过同一次等待返回启动错误。普通挂载始终使用 `plugin`。
 
 ```powershell
 cargo run --locked -p cordis-rs --example cordis_tutorial -- 5
@@ -249,8 +253,12 @@ chapter 5: passed
 常用操作：
 
 - 在 `prepare` 完成输入校验和转换，在 `apply` 中使用准备后的值。
-- 要修改已加载插件的配置，用 Fiber 的 `prepare_update` 与 `update`，并处理返回的更新结果。
+- 修改已加载插件的配置，用 `fiber.update::<MyPlugin>(config).await`，处理准备错误、提交错误和否决结果。
 - 插件想保留当前运行、在每次操作读取新值时，阅读 `ConfigRef` 与 `on_update_decision`；这需要插件明确实现更新策略。
+
+普通更新在调用时开始，丢弃等待不撤销已经开始的操作。Loader 需要先审查候选、保存基准修订或保留失败实例时，才使用显式的 `prepare_update + update_prepared` 或 `PreparedPlugin + mount/spawn`。这类候选仍可能在提交时因修订变化被拒绝。
+
+插件需要配置中间件、投影或 schema 元数据时，在 `Plugin::config_protocol` 返回相应声明，随后继续通过 `plugin(plugin, config)` 安装。
 
 继续查阅：[Plugin::prepare](rust-cordis-api/index.html#api-plugin-prepare)、[ConfigRef](rust-cordis-api/index.html#api-configref)、[on_update_decision](rust-cordis-api/index.html#api-pluginruncontext-on-update-decision)。TS 教程中的 schema 和 volatile 字段属于它的配置方案，Rust 在这里通过 `prepare` 和显式更新策略表达。
 
@@ -398,7 +406,7 @@ agent ready: new prompt rules
 `ToolCatalogPlugin` 发布启动时装配好的目录。调用方结束后，再卸载提供方，最后确认发布目录中已经找不到该服务。
 
 ```powershell
-cargo run --locked -p codeagent-plugin-tool-execution --example codeagent_cordis_tutorial
+cargo run --locked -p codeagent-plugin-tool-execution --example cordis_tutorial
 ```
 
 ```text

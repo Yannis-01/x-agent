@@ -1,4 +1,4 @@
-//! TS host event publication is explicit; native transactions retain their default.
+//! Ordinary plugin installation publishes listeners during asynchronous apply.
 use cordis_rs::{Event, Listener, PluginRunContext, Runtime, sdk::FunctionPlugin};
 use std::sync::{
     Arc, Mutex,
@@ -21,7 +21,6 @@ async fn scenario(fail: bool) {
     let called = count.clone();
     let installing = root.plugin(
         FunctionPlugin::new("live-apply", move |ctx: PluginRunContext, _: Arc<()>| {
-            ctx.publish_events().unwrap();
             let called = called.clone();
             ctx.on(Listener::<Notice>::observer_sync(move |_, ()| {
                 called.fetch_add(1, Ordering::SeqCst);

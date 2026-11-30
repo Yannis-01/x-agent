@@ -186,7 +186,7 @@ async fn panicking_payload_destructors_preserve_apply_and_update_failure_semanti
         .prepare_update::<PreparationFixture>(Stage::Normal)
         .unwrap();
     assert!(matches!(
-        controlled.update(replacement).await,
+        controlled.update_prepared(replacement).await,
         Err(cordis_rs::UpdateError::NotCommitted(
             LifecycleError::UpdatePanicked
         ))

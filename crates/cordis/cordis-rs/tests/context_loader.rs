@@ -63,7 +63,7 @@ async fn context_discovers_the_same_controller_and_manages_real_owned_entries() 
     let update = loader
         .prepare_update::<FunctionPlugin<u32>>("child", settled[0].revision, 2)
         .unwrap();
-    let entry = loader.update(update).await.unwrap().entry;
+    let entry = loader.update_prepared(update).await.unwrap().entry;
     let disabled = loader.disable("child", entry.revision).await.unwrap().entry;
     assert_eq!(disabled.plugin_name.as_ref(), "loader-child");
     assert_eq!(**loader.config::<FunctionPlugin<u32>>("child").unwrap(), 2);

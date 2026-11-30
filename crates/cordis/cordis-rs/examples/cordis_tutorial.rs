@@ -1,7 +1,7 @@
 //! Runnable checkpoints for the HTML Tutorial. Named regions are embedded verbatim.
 use cordis_rs::{
-    Event, FiberHandle, FiberState, InjectSpec, Listener, Plugin, PluginRunContext, PreparedPlugin,
-    Runtime, Service,
+    Event, FiberHandle, FiberState, InjectSpec, Listener, Plugin, PluginRunContext, Runtime,
+    Service,
 };
 use std::{
     collections::BTreeMap,
@@ -62,15 +62,17 @@ impl Plugin for SessionWatch {
     }
     // tutorial:start cleanup
     async fn apply(&self, ctx: PluginRunContext, _: &()) -> io::Result<()> {
-        self.open.store(true, Ordering::SeqCst); // 记录会话监听已打开
-        println!("session watch opened");
         let open = self.open.clone();
-        ctx.defer_sync("session watch", move || {
-            open.store(false, Ordering::SeqCst); // 清理回调中关闭监听
-            println!("session watch closed");
-            Ok::<(), io::Error>(())
+        ctx.effect(move |_| {
+            open.store(true, Ordering::SeqCst); // 初始化监听，与返回的清理一起登记
+            println!("session watch opened");
+            Ok::<_, io::Error>(move || async move {
+                open.store(false, Ordering::SeqCst); // 插件结束时关闭监听
+                println!("session watch closed");
+                Ok::<(), io::Error>(())
+            })
         })
-        .map_err(io::Error::other)?; // 登记插件结束时的关闭动作
+        .map_err(io::Error::other)?; // 框架接管返回的清理动作
         Ok(())
     }
     // tutorial:end cleanup
@@ -316,11 +318,16 @@ impl Plugin for StepBudget {
 async fn chapter_5() -> DemoResult {
     let runtime = Runtime::new(tokio::runtime::Handle::current());
     // tutorial:start config-run
-    let invalid = PreparedPlugin::prepare(StepBudget, AgentConfig { max_steps: 0 });
+    let invalid = runtime
+        .context()
+        .plugin(StepBudget, AgentConfig { max_steps: 0 })
+        .await;
     assert!(invalid.is_err()); // 无效配置还未进入 apply
     println!("invalid config: rejected before apply");
-    let valid = PreparedPlugin::prepare(StepBudget, AgentConfig { max_steps: 4 })?;
-    let fiber = runtime.context().spawn(valid).await?; // 只挂载已经通过准备的插件
+    let fiber = runtime
+        .context()
+        .plugin(StepBudget, AgentConfig { max_steps: 4 })
+        .await?; // 内部校验配置，通过后启动插件
     active(&fiber).await?;
     // tutorial:end config-run
     clean(&fiber).await

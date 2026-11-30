@@ -167,7 +167,7 @@ async fn snapshot_reads_committed_inject_without_rerunning_business_code_or_expo
     assert_eq!(fiber.inject().unwrap(), original);
     assert!(
         fiber
-            .update(candidate)
+            .update_prepared(candidate)
             .await
             .unwrap()
             .into_committed()
@@ -177,7 +177,7 @@ async fn snapshot_reads_committed_inject_without_rerunning_business_code_or_expo
     reject.store(false, Ordering::SeqCst);
     let candidate = fiber.prepare_update::<Changing>(1).unwrap();
     fiber
-        .update(candidate)
+        .update_prepared(candidate)
         .await
         .unwrap()
         .into_committed()

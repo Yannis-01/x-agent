@@ -127,7 +127,7 @@ async fn middleware_wraps_other_fibers_preserves_identity_and_rolls_back_vetoed_
     veto.store(true, Ordering::SeqCst);
     let update = fiber.prepare_update::<Target>(2).unwrap();
     assert!(matches!(
-        fiber.update(update).await.unwrap(),
+        fiber.update_prepared(update).await.unwrap(),
         cordis_rs::UpdateOutcome::Vetoed(_)
     ));
     assert_eq!(cleaned.load(Ordering::SeqCst), 1);
@@ -304,7 +304,7 @@ async fn bad_values_and_panics_do_not_commit_or_leak_target_effects() {
         .unwrap();
     assert!(
         fiber
-            .update(fiber.prepare_update::<Target>(2).unwrap())
+            .update_prepared(fiber.prepare_update::<Target>(2).unwrap())
             .await
             .is_err()
     );

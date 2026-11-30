@@ -1,6 +1,6 @@
 mod plugin;
 
-use cordis_rs::{PreparedPlugin, Runtime};
+use cordis_rs::Runtime;
 use plugin::{EventsPlugin, Tick, TickSource};
 use std::sync::{
     Arc,
@@ -12,8 +12,7 @@ async fn main() {
     let runtime = Runtime::new(tokio::runtime::Handle::current());
     let ctx = runtime.context();
     let counter = Arc::new(AtomicUsize::new(0));
-    let plugin = PreparedPlugin::prepare(EventsPlugin, counter.clone()).unwrap();
-    let fiber = ctx.spawn(plugin).await.unwrap();
+    let fiber = ctx.plugin(EventsPlugin, counter.clone()).await.unwrap();
     ctx.lookup_service::<TickSource>()
         .unwrap()
         .emit(&ctx, 2)

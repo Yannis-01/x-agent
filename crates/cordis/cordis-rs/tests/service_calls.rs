@@ -73,7 +73,7 @@ async fn bound_calls_carry_caller_metadata_and_merge_typed_intercepts_in_order()
         async move {
             let child = ctx
                 .extend(String::from("tenant-17"))
-                .with_service_intercept::<Model>(Layer {
+                .intercept::<Model>(Layer {
                     name: Some("child".into()),
                     limit: None,
                 });
@@ -110,7 +110,7 @@ async fn bound_calls_carry_caller_metadata_and_merge_typed_intercepts_in_order()
         }
     })
     .inject(InjectSpec::none().require::<Model>());
-    let context = runtime.context().with_service_intercept::<Model>(Layer {
+    let context = runtime.context().intercept::<Model>(Layer {
         name: Some("parent".into()),
         limit: Some(3),
     });

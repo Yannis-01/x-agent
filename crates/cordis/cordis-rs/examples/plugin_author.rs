@@ -388,8 +388,7 @@ async fn service_lease(ctx: &PluginRunContext) -> GuideResult {
 
 fn realm(ctx: &PluginRunContext) -> GuideResult {
     // guide:start realm
-    let realm = ctx.new_realm::<Tools>(); // 为 Tools 创建独立的服务位置
-    let session = ctx.with_realm::<Tools>(realm)?; // 后续发布和查询都使用这个位置
+    let session = ctx.isolate::<Tools>(); // 为派生视图创建并选择独立的 Tools 位置
     session.provide(Arc::new(Tools))?; // 在该位置发布独立的 Tools 实例
     let tools = session.get::<Tools>()?;
     assert_eq!(tools.call(|tools, _| tools.run("grep"))?, "grep: completed");

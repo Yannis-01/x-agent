@@ -1,6 +1,6 @@
 //! Small interactive host for the Tutorial's source-editing exercise.
 use cordis_loader::{LoaderConfig, LoaderPlugin, PluginLoader};
-use cordis_rs::{FiberState, PreparedPlugin, Runtime};
+use cordis_rs::{FiberState, Runtime};
 use std::{io, path::PathBuf};
 
 #[tokio::main]
@@ -12,15 +12,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let runtime = Runtime::new(tokio::runtime::Handle::current());
     let root = runtime.context();
     let owner = root
-        .spawn(PreparedPlugin::prepare(
-            LoaderPlugin,
-            LoaderConfig::new(directory),
-        )?)
+        .plugin(LoaderPlugin, LoaderConfig::new(directory))
         .await?;
-    let snapshot = owner.ready().await?;
+    let snapshot = owner.state();
     assert_eq!(snapshot.state, FiberState::Active, "{:?}", snapshot.failure);
-    let loader = root.lookup_service::<PluginLoader>()?;
-    let mut watcher = loader.watch_directory()?;
+    let loader = root.get::<PluginLoader>()?;
+    let mut watcher = loader.call(|loader, _| loader.watch_directory())??;
     println!(
         "tutorial host pid={}; press Enter to stop",
         std::process::id()

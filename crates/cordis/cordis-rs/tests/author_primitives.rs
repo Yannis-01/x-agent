@@ -191,3 +191,123 @@ async fn root_inject_keeps_the_retired_facades_independent_dependency_scope() {
     waiting.dispose().await.unwrap();
     provider.dispose().await.unwrap();
 }
+
+struct Configurable {
+    inputs: Arc<Mutex<Vec<u32>>>,
+}
+impl cordis_rs::Plugin for Configurable {
+    type Config = u32;
+    type Input = u32;
+    type PrepareError = std::io::Error;
+    type ApplyError = Infallible;
+    fn name(&self) -> &str {
+        "author.configurable"
+    }
+    fn prepare(&self, value: u32) -> Result<u32, Self::PrepareError> {
+        if value == 0 {
+            Err(std::io::Error::other("zero is invalid"))
+        } else {
+            Ok(value)
+        }
+    }
+    fn config_protocol(&self) -> Option<cordis_rs::ConfigProtocol<Self>> {
+        Some(
+            cordis_rs::ConfigProtocol::new(
+                |plugin: &Self, raw| {
+                    plugin
+                        .prepare(
+                            *raw.get::<u32>()
+                                .ok_or(cordis_rs::ConfigError::Unsupported)?,
+                        )
+                        .map_err(|error| cordis_rs::ConfigError::Message(error.to_string()))
+                },
+                |input| {
+                    Ok(cordis_rs::ConfigValue::from_shared(input.clone()).with_projection(*input))
+                },
+            )
+            .with_metadata(cordis_rs::ConfigValue::new("positive integer")),
+        )
+    }
+    async fn apply(&self, ctx: PluginRunContext, input: &u32) -> Result<(), Infallible> {
+        self.inputs.lock().unwrap().push(*input);
+        ctx.on_update_decision(|_| async { Ok::<_, Infallible>(cordis_rs::UpdateDecision::Keep) })
+            .unwrap();
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn plugin_keeps_declared_configuration_protocol_and_rejects_invalid_input_before_admission() {
+    let runtime = Runtime::new(tokio::runtime::Handle::current());
+    let root = runtime.context();
+    let inputs = Arc::new(Mutex::new(Vec::new()));
+    assert!(
+        root.plugin(
+            Configurable {
+                inputs: inputs.clone()
+            },
+            0
+        )
+        .await
+        .is_err()
+    );
+    assert!(root.registry().is_empty());
+    let fiber = root
+        .plugin(
+            Configurable {
+                inputs: inputs.clone(),
+            },
+            1,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        *fiber.config_metadata().unwrap().get::<&str>().unwrap(),
+        "positive integer"
+    );
+    let original = fiber.effective_config().unwrap();
+    assert_eq!(*original.get::<u32>().unwrap(), 1);
+    assert_eq!(
+        *fiber
+            .resolve_config(cordis_rs::ConfigValue::new(7u32))
+            .unwrap()
+            .get::<u32>()
+            .unwrap(),
+        7
+    );
+    assert!(original.same_object(&fiber.effective_config().unwrap()));
+    assert_eq!(*inputs.lock().unwrap(), [1]);
+    fiber.dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn raw_update_starts_without_await_and_preserves_keep_and_preparation_errors() {
+    let runtime = Runtime::new(tokio::runtime::Handle::current());
+    let root = runtime.context();
+    let inputs = Arc::new(Mutex::new(Vec::new()));
+    let fiber = root
+        .plugin(
+            Configurable {
+                inputs: inputs.clone(),
+            },
+            1,
+        )
+        .await
+        .unwrap();
+    let before = fiber.state();
+    drop(fiber.update::<Configurable>(2));
+    let after = fiber.ready().await.unwrap();
+    assert_eq!(after.config_revision, before.config_revision + 1);
+    assert_eq!(after.generation_id, before.generation_id);
+    assert_eq!(*fiber.effective_config().unwrap().get::<u32>().unwrap(), 2);
+    assert_eq!(*inputs.lock().unwrap(), [1]);
+    let invalid = fiber.update::<Configurable>(0).await.unwrap_err();
+    assert!(matches!(
+        invalid,
+        cordis_rs::ConfigUpdateError::Preparation(cordis_rs::UpdatePreparationError::Preparation(
+            cordis_rs::PreparationError::Configuration(_)
+        ))
+    ));
+    assert_eq!(fiber.state().config_revision, after.config_revision);
+    fiber.dispose().await.unwrap();
+}

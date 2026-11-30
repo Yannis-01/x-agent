@@ -346,6 +346,26 @@ impl Plugin for LimitPlugin {
         }
         Ok(limit)
     }
+    // design:start config-protocol
+    fn config_protocol(&self) -> Option<cordis_rs::ConfigProtocol<Self>> {
+        Some(
+            cordis_rs::ConfigProtocol::new(
+                |plugin: &Self, raw| {
+                    let value = raw
+                        .get::<usize>()
+                        .ok_or(cordis_rs::ConfigError::Unsupported)?;
+                    plugin
+                        .prepare(*value)
+                        .map_err(|error| cordis_rs::ConfigError::Message(error.to_string()))
+                },
+                |input| {
+                    Ok(cordis_rs::ConfigValue::from_shared(input.clone()).with_projection(*input))
+                },
+            )
+            .with_metadata(cordis_rs::ConfigValue::new("positive tool limit")),
+        )
+    }
+    // design:end config-protocol
     fn inject(&self, _: &usize) -> InjectSpec {
         InjectSpec::none()
     }
@@ -362,8 +382,7 @@ async fn configuration() -> DemoResult {
     // design:start update
     let limit = root.plugin(LimitPlugin, 4).await?;
     let before = limit.id();
-    let change = limit.prepare_update::<LimitPlugin>(8)?;
-    let outcome = limit.update(change).await?;
+    let outcome = limit.update::<LimitPlugin>(8).await?; // 校验并提交原始配置，保留实例身份
     assert_eq!(outcome.snapshot().state, FiberState::Active);
     assert_eq!(limit.id(), before);
     limit.restart().await?;

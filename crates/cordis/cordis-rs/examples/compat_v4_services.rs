@@ -1,6 +1,6 @@
 //! Shared service/configuration scenarios; the JS spelling is intentionally different.
 use cordis_rs::{
-    FiberState, InjectSpec, InterceptedService, PluginRunContext, PreparedPlugin, Runtime, Service,
+    FiberState, InjectSpec, InterceptedService, PluginRunContext, Runtime, Service,
     sdk::FunctionPlugin,
 };
 use serde_json::{Map, Value, json};
@@ -31,18 +31,15 @@ fn map(value: Value) -> Map<String, Value> {
 
 async fn provider(context: &cordis_rs::Context, label: &'static str) -> cordis_rs::FiberHandle {
     context
-        .spawn(
-            PreparedPlugin::prepare(
-                FunctionPlugin::new(
-                    "oracle-model",
-                    move |scope: PluginRunContext, _: Arc<()>| async move {
-                        scope.provide(Arc::new(Model { label })).unwrap();
-                        Ok::<_, Infallible>(())
-                    },
-                ),
-                (),
-            )
-            .unwrap(),
+        .plugin(
+            FunctionPlugin::new(
+                "oracle-model",
+                move |scope: PluginRunContext, _: Arc<()>| async move {
+                    scope.provide(Arc::new(Model { label })).unwrap();
+                    Ok::<_, Infallible>(())
+                },
+            ),
+            (),
         )
         .await
         .unwrap()
@@ -53,7 +50,7 @@ async fn main() {
     let runtime = Runtime::new(tokio::runtime::Handle::current());
     let root = runtime.context();
     let global = provider(&root, "global").await;
-    let host = root.with_service_intercept::<Model>(map(json!({"prefix":"parent","limit":3})));
+    let host = root.intercept::<Model>(map(json!({"prefix":"parent","limit":3})));
     let result = Arc::new(Mutex::new(Map::new()));
     let output = result.clone();
     let first = FunctionPlugin::new(
@@ -73,7 +70,7 @@ async fn main() {
                     .lock()
                     .unwrap()
                     .insert("config_declared_merge".into(), json!(settings));
-                let local = scope.with_service_intercept::<Model>(map(json!({"prefix":"local"})));
+                let local = scope.intercept::<Model>(map(json!({"prefix":"local"})));
                 let settings = local
                     .get::<Model>()
                     .unwrap()
@@ -91,10 +88,7 @@ async fn main() {
         InjectSpec::none()
             .require_configured::<Model>(map(json!({"prefix":"first","declared":true}))),
     );
-    let first = host
-        .spawn(PreparedPlugin::prepare(first, ()).unwrap())
-        .await
-        .unwrap();
+    let first = host.plugin(first, ()).await.unwrap();
     let output = result.clone();
     let second = FunctionPlugin::new(
         "oracle-second",
@@ -117,10 +111,7 @@ async fn main() {
     .inject(
         InjectSpec::none().require_configured::<Model>(map(json!({"prefix":"second","limit":5}))),
     );
-    let second = host
-        .spawn(PreparedPlugin::prepare(second, ()).unwrap())
-        .await
-        .unwrap();
+    let second = host.plugin(second, ()).await.unwrap();
     result.lock().unwrap().insert(
         "config_host_unchanged".into(),
         json!(host.resolve_intercept::<Model>(Map::new(), []).unwrap()),
@@ -159,34 +150,31 @@ async fn main() {
     let publication = Arc::new(Mutex::new(None));
     let (flag, output) = (enabled.clone(), publication.clone());
     let checked_provider = root
-        .spawn(
-            PreparedPlugin::prepare(
-                FunctionPlugin::new(
-                    "checked-model",
-                    move |scope: PluginRunContext, _: Arc<()>| {
-                        let (flag, output) = (flag.clone(), output.clone());
-                        async move {
-                            let publication = scope
-                                .provide_for(
-                                    Some(Arc::new(Model { label: "checked" })),
-                                    move |_, caller| {
-                                        flag.load(Ordering::Acquire)
-                                            && caller
-                                                .resolve_intercept::<Model>(Map::new(), [])
-                                                .unwrap()
-                                                .get("allow")
-                                                == Some(&Value::Bool(true))
-                                    },
-                                )
-                                .unwrap();
-                            *output.lock().unwrap() = Some(publication);
-                            Ok::<_, Infallible>(())
-                        }
-                    },
-                ),
-                (),
-            )
-            .unwrap(),
+        .plugin(
+            FunctionPlugin::new(
+                "checked-model",
+                move |scope: PluginRunContext, _: Arc<()>| {
+                    let (flag, output) = (flag.clone(), output.clone());
+                    async move {
+                        let publication = scope
+                            .provide_for(
+                                Some(Arc::new(Model { label: "checked" })),
+                                move |_, caller| {
+                                    flag.load(Ordering::Acquire)
+                                        && caller
+                                            .resolve_intercept::<Model>(Map::new(), [])
+                                            .unwrap()
+                                            .get("allow")
+                                            == Some(&Value::Bool(true))
+                                },
+                            )
+                            .unwrap();
+                        *output.lock().unwrap() = Some(publication);
+                        Ok::<_, Infallible>(())
+                    }
+                },
+            ),
+            (),
         )
         .await
         .unwrap();
@@ -202,11 +190,7 @@ async fn main() {
             },
         )
         .inject(InjectSpec::none().require_configured::<Model>(map(json!({"allow":allow}))));
-        consumers.push(
-            root.spawn(PreparedPlugin::prepare(plugin, ()).unwrap())
-                .await
-                .unwrap(),
-        );
+        consumers.push(root.plugin(plugin, ()).await.unwrap());
     }
     result
         .lock()

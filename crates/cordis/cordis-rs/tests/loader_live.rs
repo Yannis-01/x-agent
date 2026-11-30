@@ -145,7 +145,7 @@ impl Plugin for UpdatingListener {
                                     .prepare_update::<UpdatingListener>("self", entry.revision, 2)
                                     .unwrap();
                                 assert!(matches!(
-                                    loader.update(update).await,
+                                    loader.update_prepared(update).await,
                                     Err(LiveLoaderError::Update(
                                         cordis_rs::UpdateError::OutcomeUnknown(
                                             LifecycleError::RecursiveWait
@@ -341,10 +341,10 @@ async fn live_entries_keep_configuration_and_identity_across_update_disable_and_
         .get(first)
         .unwrap()
         .plugin_identity();
-    let change = loader
-        .prepare_update::<Fixture>("tool", entry.revision, 2)
+    let updated = loader
+        .update::<Fixture>("tool", entry.revision, 2)
+        .await
         .unwrap();
-    let updated = loader.update(change).await.unwrap();
     assert!(matches!(updated.update, Some(UpdateOutcome::Committed(_))));
     assert_eq!(updated.entry.fiber.as_ref().unwrap().fiber_id, first);
     let disabled = loader
@@ -353,10 +353,10 @@ async fn live_entries_keep_configuration_and_identity_across_update_disable_and_
         .unwrap();
     assert!(!disabled.entry.enabled);
     assert!(disabled.cleanup.unwrap().cleanup_failures.is_empty());
-    let change = loader
-        .prepare_update::<Fixture>("tool", disabled.entry.revision, 3)
+    let updated = loader
+        .update::<Fixture>("tool", disabled.entry.revision, 3)
+        .await
         .unwrap();
-    let updated = loader.update(change).await.unwrap();
     assert!(updated.update.is_none());
     let enabled = loader.enable("tool", updated.entry.revision).await.unwrap();
     let second = enabled.fiber.as_ref().unwrap().fiber_id;
@@ -405,7 +405,7 @@ async fn stale_requests_cannot_target_a_recreated_disabled_entry_with_the_same_k
         .unwrap();
     assert!(new.revision > old.revision);
     assert!(matches!(
-        loader.update(candidate).await,
+        loader.update_prepared(candidate).await,
         Err(LiveLoaderError::Conflict { .. })
     ));
     assert!(matches!(
@@ -437,7 +437,7 @@ async fn preparation_failure_and_native_veto_preserve_saved_configuration() {
         Err(LivePrepareError::Configuration(_))
     ));
     let result = loader
-        .update(
+        .update_prepared(
             loader
                 .prepare_update::<Fixture>("key", entry.revision, 2)
                 .unwrap(),
@@ -467,7 +467,7 @@ async fn failed_apply_is_visible_and_can_be_reconfigured_without_changing_defini
     let update = loader
         .prepare_update::<Fixture>("key", failed.revision, 7)
         .unwrap();
-    let active = loader.update(update).await.unwrap().entry;
+    let active = loader.update_prepared(update).await.unwrap().entry;
     assert_eq!(active.fiber.unwrap().state, FiberState::Active);
     parent.dispose().await.unwrap();
     assert_eq!(cleaned.load(Ordering::SeqCst), 2);
@@ -488,7 +488,7 @@ async fn competing_candidates_commit_once_and_cannot_cross_loaders() {
         .prepare_update::<Fixture>("key", entry.revision, 4)
         .unwrap();
     assert!(matches!(
-        other.update(wrong).await,
+        other.update_prepared(wrong).await,
         Err(LiveLoaderError::WrongLoader)
     ));
     let first = loader
@@ -497,7 +497,10 @@ async fn competing_candidates_commit_once_and_cannot_cross_loaders() {
     let second = loader
         .prepare_update::<Fixture>("key", entry.revision, 3)
         .unwrap();
-    let (a, b) = tokio::join!(loader.update(first), loader.update(second));
+    let (a, b) = tokio::join!(
+        loader.update_prepared(first),
+        loader.update_prepared(second)
+    );
     assert!(a.is_ok());
     assert!(matches!(b, Err(LiveLoaderError::Conflict { .. })));
     assert_eq!(*applied.lock().unwrap(), [1, 2]);
@@ -629,7 +632,7 @@ async fn non_send_raw_configuration_is_prepared_before_crossing_the_worker_bound
     fn require_send<T: Send>(_: &T) {}
     require_send(&change);
     let control = loader.clone();
-    let outcome = tokio::spawn(async move { control.update(change).await })
+    let outcome = tokio::spawn(async move { control.update_prepared(change).await })
         .await
         .unwrap()
         .unwrap();
@@ -796,7 +799,7 @@ async fn cancelling_update_wait_does_not_lose_the_committed_configuration() {
         .prepare_update::<FunctionPlugin<u32>>("key", entry.revision, 2)
         .unwrap();
     let control = loader.clone();
-    let updating = tokio::spawn(async move { control.update(change).await });
+    let updating = tokio::spawn(async move { control.update_prepared(change).await });
     tokio::time::timeout(LIMIT, entered.notified())
         .await
         .unwrap();
@@ -984,7 +987,7 @@ async fn pending_entries_resume_when_the_dependency_returns_and_keep_their_updat
         .unwrap();
     assert_eq!(pending.fiber.as_ref().unwrap().state, FiberState::Pending);
     let changed = loader
-        .update(
+        .update_prepared(
             loader
                 .prepare_update::<Dependent>("dependent", pending.revision, 2)
                 .unwrap(),
@@ -1066,7 +1069,7 @@ async fn a_vetoed_configuration_with_a_panicking_destructor_does_not_kill_the_wo
     let change = loader
         .prepare_update::<Definition>("first", entry.revision, true)
         .unwrap();
-    let outcome = loader.update(change).await.unwrap();
+    let outcome = loader.update_prepared(change).await.unwrap();
     assert!(matches!(outcome.update, Some(UpdateOutcome::Vetoed(_))));
     assert_eq!(dropped.load(Ordering::SeqCst), 1);
     loader

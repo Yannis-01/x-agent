@@ -153,19 +153,10 @@ impl PluginRunContext {
         if self.is_closing() {
             return Err(GenerationClosed.into());
         }
-        let delivered = Arc::new(Mutex::new(None));
-        let output = delivered.clone();
-        self.context
-            .spawn_child(prepared, |child| {
-                *output.lock().expect("child handoff") = Some(self.register_owned_child(child)?);
-                Ok(())
-            })
-            .await?;
-        Ok(delivered
-            .lock()
-            .expect("child handoff")
-            .take()
-            .expect("ownership registered before delivery"))
+        Ok(self
+            .context
+            .spawn_child(prepared, |child| self.register_owned_child(child))
+            .await?)
     }
     pub fn adopt_plugin(&self, plugin: DetachedPlugin) -> Result<OwnedPlugin, AdoptPluginError> {
         let DetachedPlugin {

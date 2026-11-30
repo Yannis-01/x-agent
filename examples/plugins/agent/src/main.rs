@@ -2,7 +2,7 @@ use codeagent_tutorial_agent::{
     Agent, AgentPlugin, Interaction, InteractionPlugin, Message, Model, Publish, RemoteModel,
     Session, SkillCatalog, ToolsPlugin, TurnResult, Workspace,
 };
-use cordis_rs::{FiberState, PreparedPlugin, Runtime};
+use cordis_rs::{FiberState, Runtime};
 use std::io::{self, Write};
 use tokio::runtime::Handle;
 
@@ -73,7 +73,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     let runtime = Runtime::new(Handle::current());
     let ctx = runtime.context();
-    let agent = ctx.spawn(PreparedPlugin::prepare(AgentPlugin, ())?).await?;
+    let agent = ctx.plugin(AgentPlugin, ()).await?;
     assert_eq!(agent.ready().await?.state, FiberState::Pending);
 
     let demo = Workspace::demo()?;
@@ -83,25 +83,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         demo
     };
-    let workspace = ctx
-        .spawn(PreparedPlugin::prepare(Publish::default(), demo)?)
-        .await?;
-    let skills = ctx
-        .spawn(PreparedPlugin::prepare(
-            Publish::default(),
-            SkillCatalog::demo(),
-        )?)
-        .await?;
-    let model = ctx
-        .spawn(PreparedPlugin::prepare(Publish::default(), model)?)
-        .await?;
-    let tools = ctx.spawn(PreparedPlugin::prepare(ToolsPlugin, ())?).await?;
+    let workspace = ctx.plugin(Publish::default(), demo).await?;
+    let skills = ctx.plugin(Publish::default(), SkillCatalog::demo()).await?;
+    let model = ctx.plugin(Publish::default(), model).await?;
+    let tools = ctx.plugin(ToolsPlugin, ()).await?;
     assert_eq!(agent.ready().await?.state, FiberState::Active);
 
     let (outcome, interaction) = if interactive {
-        let plugin = ctx
-            .spawn(PreparedPlugin::prepare(InteractionPlugin, ())?)
-            .await?;
+        let plugin = ctx.plugin(InteractionPlugin, ()).await?;
         assert_eq!(plugin.ready().await?.state, FiberState::Active);
         let mut session = ctx.lookup_service::<Interaction>()?.session();
         (chat(&mut session, prompt.as_deref()).await, Some(plugin))

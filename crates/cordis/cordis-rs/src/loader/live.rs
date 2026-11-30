@@ -534,8 +534,9 @@ impl LiveLoader {
                 let prepared = fiber.prepare_update::<P>(config)?;
                 let payload = prepared.payload.clone();
                 let native_revision = prepared.config_revision;
-                let change: Change =
-                    Box::new(move |fiber| Box::pin(async move { fiber.update(prepared).await }));
+                let change: Change = Box::new(move |fiber| {
+                    Box::pin(async move { fiber.update_prepared(prepared).await })
+                });
                 (payload, Some(change), Some(native_revision))
             }
             None => (access.payload.prepare_config::<P>(config)?, None, None),
@@ -551,7 +552,24 @@ impl LiveLoader {
         })
     }
 
-    pub async fn update<P: Plugin>(
+    /// Update raw configuration; explicit candidate review uses update_prepared.
+    pub fn update<P: Plugin>(
+        &self,
+        key: &str,
+        revision: u64,
+        config: P::Config,
+    ) -> impl std::future::Future<
+        Output = Result<LiveUpdateOutcome, LivePrepareError<P::PrepareError>>,
+    >
+    + Send
+    + 'static
+    + use<P> {
+        let prepared = self.prepare_update::<P>(key, revision, config);
+        let loader = self.clone();
+        async move { loader.update_prepared(prepared?).await.map_err(Into::into) }
+    }
+
+    pub async fn update_prepared<P: Plugin>(
         &self,
         prepared: LiveEntryUpdate<P>,
     ) -> Result<LiveUpdateOutcome, LiveLoaderError> {

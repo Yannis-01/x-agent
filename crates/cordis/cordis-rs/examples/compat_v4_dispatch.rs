@@ -1,7 +1,7 @@
 //! Pre-dispatch behavior shared with TS 4.0.5's internal/dispatch hook.
 use cordis_rs::{
     AnyDispatchRequest, CallbackError, DispatchMode, Event, EventRouting, Listener,
-    ListenerOptions, PluginRunContext, PreparedPlugin, Runtime, sdk::FunctionPlugin,
+    ListenerOptions, PluginRunContext, Runtime, sdk::FunctionPlugin,
 };
 use std::{
     convert::Infallible,
@@ -55,116 +55,113 @@ async fn snapshot_scenarios(root: &cordis_rs::Context) -> serde_json::Value {
         saved.clone(),
     );
     let owner = root
-        .spawn(
-            PreparedPlugin::prepare(
-                FunctionPlugin::new("snapshot", move |scope: PluginRunContext, _: Arc<()>| {
-                    let (log, state, checked, release, stop, flush) = (
-                        log.clone(),
-                        state.clone(),
-                        checked.clone(),
-                        release.clone(),
-                        stop.clone(),
-                        flush.clone(),
-                    );
-                    *output.lock().unwrap() = Some(scope.clone());
-                    async move {
-                        let (target, log_check, state_check) =
-                            (scope.clone(), log.clone(), state.clone());
-                        scope
-                            .on_dispatch::<Snapshot, _>(ListenerOptions::global(), move |request| {
-                                assert!(!state_check.load(Ordering::SeqCst));
-                                checked.fetch_add(1, Ordering::SeqCst);
-                                let (log, state) = (log_check.clone(), state_check.clone());
-                                target
-                                    .on::<Snapshot>(
-                                        Listener::observer_sync(move |_, value| {
-                                            log.lock().unwrap().push(serde_json::json!([
-                                                "added",
-                                                value,
-                                                state.load(Ordering::SeqCst)
-                                            ]));
-                                            Ok(())
-                                        })
-                                        .options(ListenerOptions::global()),
-                                    )
-                                    .unwrap();
-                                let value = request.args() * 2;
-                                Ok(request.with_args(value))
+        .plugin(
+            FunctionPlugin::new("snapshot", move |scope: PluginRunContext, _: Arc<()>| {
+                let (log, state, checked, release, stop, flush) = (
+                    log.clone(),
+                    state.clone(),
+                    checked.clone(),
+                    release.clone(),
+                    stop.clone(),
+                    flush.clone(),
+                );
+                *output.lock().unwrap() = Some(scope.clone());
+                async move {
+                    let (target, log_check, state_check) =
+                        (scope.clone(), log.clone(), state.clone());
+                    scope
+                        .on_dispatch::<Snapshot, _>(ListenerOptions::global(), move |request| {
+                            assert!(!state_check.load(Ordering::SeqCst));
+                            checked.fetch_add(1, Ordering::SeqCst);
+                            let (log, state) = (log_check.clone(), state_check.clone());
+                            target
+                                .on::<Snapshot>(
+                                    Listener::observer_sync(move |_, value| {
+                                        log.lock().unwrap().push(serde_json::json!([
+                                            "added",
+                                            value,
+                                            state.load(Ordering::SeqCst)
+                                        ]));
+                                        Ok(())
+                                    })
+                                    .options(ListenerOptions::global()),
+                                )
+                                .unwrap();
+                            let value = request.args() * 2;
+                            Ok(request.with_args(value))
+                        })
+                        .unwrap();
+                    let (log_sync, state_sync) = (log.clone(), state.clone());
+                    scope
+                        .on::<Snapshot>(
+                            Listener::observer_sync(move |_, value| {
+                                log_sync.lock().unwrap().push(serde_json::json!([
+                                    "sync",
+                                    value,
+                                    state_sync.load(Ordering::SeqCst)
+                                ]));
+                                Err(CallbackError::new("sync"))
                             })
-                            .unwrap();
-                        let (log_sync, state_sync) = (log.clone(), state.clone());
-                        scope
-                            .on::<Snapshot>(
-                                Listener::observer_sync(move |_, value| {
-                                    log_sync.lock().unwrap().push(serde_json::json!([
-                                        "sync",
+                            .options(ListenerOptions::global()),
+                        )
+                        .unwrap();
+                    scope
+                        .on::<Snapshot>(
+                            Listener::observer(move |_, value| {
+                                let (log, state, release) =
+                                    (log.clone(), state.clone(), release.clone());
+                                async move {
+                                    log.lock().unwrap().push(serde_json::json!([
+                                        "prefix",
                                         value,
-                                        state_sync.load(Ordering::SeqCst)
+                                        state.load(Ordering::SeqCst)
                                     ]));
-                                    Err(CallbackError::new("sync"))
-                                })
-                                .options(ListenerOptions::global()),
-                            )
-                            .unwrap();
+                                    release.notified().await;
+                                    log.lock().unwrap().push(serde_json::json!([
+                                        "resumed",
+                                        value,
+                                        state.load(Ordering::SeqCst)
+                                    ]));
+                                    Err(CallbackError::new("async"))
+                                }
+                            })
+                            .options(ListenerOptions::global()),
+                        )
+                        .unwrap();
+                    for label in ["first", "last"] {
+                        let stop = stop.clone();
                         scope
-                            .on::<Snapshot>(
-                                Listener::observer(move |_, value| {
-                                    let (log, state, release) =
-                                        (log.clone(), state.clone(), release.clone());
-                                    async move {
-                                        log.lock().unwrap().push(serde_json::json!([
-                                            "prefix",
-                                            value,
-                                            state.load(Ordering::SeqCst)
-                                        ]));
-                                        release.notified().await;
-                                        log.lock().unwrap().push(serde_json::json!([
-                                            "resumed",
-                                            value,
-                                            state.load(Ordering::SeqCst)
-                                        ]));
-                                        Err(CallbackError::new("async"))
+                            .on::<Veto>(
+                                Listener::observer_sync(move |_, ()| {
+                                    stop.lock().unwrap().push(label.to_owned());
+                                    if label == "first" {
+                                        Err(CallbackError::new("veto"))
+                                    } else {
+                                        Ok(())
                                     }
                                 })
                                 .options(ListenerOptions::global()),
                             )
                             .unwrap();
-                        for label in ["first", "last"] {
-                            let stop = stop.clone();
-                            scope
-                                .on::<Veto>(
-                                    Listener::observer_sync(move |_, ()| {
-                                        stop.lock().unwrap().push(label.to_owned());
-                                        if label == "first" {
-                                            Err(CallbackError::new("veto"))
-                                        } else {
-                                            Ok(())
-                                        }
-                                    })
-                                    .options(ListenerOptions::global()),
-                                )
-                                .unwrap();
-                            let flush = flush.clone();
-                            scope
-                                .on::<Flush>(
-                                    Listener::observer_sync(move |_, ()| {
-                                        flush.lock().unwrap().push(label.to_owned());
-                                        if label == "first" {
-                                            Err(CallbackError::new("flush"))
-                                        } else {
-                                            Ok(())
-                                        }
-                                    })
-                                    .options(ListenerOptions::global()),
-                                )
-                                .unwrap();
-                        }
-                        Ok::<_, Infallible>(())
+                        let flush = flush.clone();
+                        scope
+                            .on::<Flush>(
+                                Listener::observer_sync(move |_, ()| {
+                                    flush.lock().unwrap().push(label.to_owned());
+                                    if label == "first" {
+                                        Err(CallbackError::new("flush"))
+                                    } else {
+                                        Ok(())
+                                    }
+                                })
+                                .options(ListenerOptions::global()),
+                            )
+                            .unwrap();
                     }
-                }),
-                (),
-            )
-            .unwrap(),
+                    Ok::<_, Infallible>(())
+                }
+            }),
+            (),
         )
         .await
         .unwrap();
@@ -302,10 +299,7 @@ async fn main() {
             }
         },
     );
-    let owner = root
-        .spawn(PreparedPlugin::prepare(plugin, ()).unwrap())
-        .await
-        .unwrap();
+    let owner = root.plugin(plugin, ()).await.unwrap();
     root.emit::<Notice>(3).unwrap();
     root.parallel::<Notice>(4).await.unwrap();
     let query = [

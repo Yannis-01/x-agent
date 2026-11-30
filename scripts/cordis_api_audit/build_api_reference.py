@@ -134,7 +134,7 @@ def signature(value: str) -> str:
     return "".join(parts).replace(" where ", "\nwhere\n    ").strip()
 
 
-def render_api(row: dict, counterparts: dict) -> str:
+def render_api(row: dict, counterparts: dict, guide: str | None = None) -> str:
     identity = row["id"]
     body = [f'<article class="api-card" id="{anchor(identity)}" data-api="{escape(identity)}">',
             f'<div class="api-heading"><h3><a href="#{anchor(identity)}"><code>{escape(identity)}</code></a></h3>',
@@ -149,9 +149,35 @@ def render_api(row: dict, counterparts: dict) -> str:
     if row["layer"] in {"loader", "timer", "sdk::environment"}:
         feature = {"sdk::environment": "environment"}.get(row["layer"], row["layer"])
         body.append(f'<span class="feature">feature: {feature}</span>')
+    if guide:
+        body.append(f'<p class="examples"><a href="#{escape(guide)}">相关用法与示例 ↗</a></p>')
     body.append('</article>')
     return "\n".join(body)
 
+
+def render_api_index(records: list[dict]) -> str:
+    kinds = {
+        "method": "方法", "fn": "函数", "trait-fn": "trait 关联函数",
+        "trait-method": "trait 方法", "struct": "结构体", "enum": "枚举",
+        "trait": "trait", "type": "类型别名", "field": "字段",
+        "variant": "枚举值", "variant-field": "枚举值字段",
+        "associated-const": "关联常量", "associated-type": "关联类型", "const": "常量",
+    }
+    parts = ['<div class="table-wrap"><table class="api-index">',
+             '<thead><tr><th>API</th><th>类别</th><th>用途或声明</th></tr></thead><tbody>']
+    for row in sorted(records, key=lambda item: item["id"].casefold()):
+        description = (row["notes"] if row["kind"] in BEHAVIOR
+                       else TYPE_GUIDES.get(row["id"], signature(row["signature"])))
+        summary = description.split("。", 1)[0].split("\n", 1)[0]
+        if len(summary) > 160:
+            summary = summary[:157] + "…"
+        parts.append(
+            f'<tr data-api-index="{escape(row["id"])}"><td><a href="#{anchor(row["id"])}">'
+            f'<code>{escape(row["id"])}</code></a></td><td>{kinds[row["kind"]]}</td>'
+            f'<td>{escape(summary)}</td></tr>'
+        )
+    parts.append('</tbody></table></div>')
+    return "\n".join(parts)
 
 def render_guide_block(block: str | dict) -> str:
     if isinstance(block, str):
@@ -212,7 +238,15 @@ def render(inventory: dict, counterparts: dict, root: Path = ROOT) -> str:
                     if classify(identity) == module_id:
                         api_guides.setdefault(identity, target)
                 groups.setdefault(lesson["group"], []).append((module_id, target, lesson))
-        links, tiles = [], []
+        reference_links = []
+        for module_id, _ in primitive["modules"]:
+            if not modules[module_id]:
+                continue
+            reference_links.append(
+                f'<a class="nav-item nav-reference" href="#reference-{module_id}" data-module="{module_id}">'
+                f'{escape(module_info[module_id]["title"])}<small>{len(modules[module_id])}</small></a>'
+            )
+        links = []
         if set(groups) != set(TOPIC_ORDER[primitive["id"]]):
             raise ValueError(f'Stale topic navigation: {primitive["id"]}')
         for group in TOPIC_ORDER[primitive["id"]]:
@@ -226,16 +260,19 @@ def render(inventory: dict, counterparts: dict, root: Path = ROOT) -> str:
             else:
                 links.append('<details class="topic-nav"><summary>' + escape(group) +
                              '</summary><div class="lesson-nav">' + leaves + '</div></details>')
-            label = lessons[0][2]["title"] if direct else group
-            tiles.append(f'<li><a href="#{lessons[0][1]}">{escape(label)}</a>'
-                         f'<small>{escape(" · ".join(lesson["title"] for _, _, lesson in lessons))}</small></li>')
         nav.append(f'<details class="primitive-nav" data-primitive="{primitive["id"]}" open>'
                    f'<summary>{escape(primitive["title"])}</summary><div class="module-nav">' +
-                   "".join(links) + '</div></details>')
+                   "".join(reference_links) + '<details class="topic-nav usage-nav"><summary>按用法查找</summary>' +
+                   "".join(links) + '</details></div></details>')
+        module_tiles = ''.join(
+            f'<li><a href="#reference-{module_id}">{escape(module_info[module_id]["title"])}</a>'
+            f'<small>{len(modules[module_id])} 个 API 条目</small></li>'
+            for module_id, _ in primitive["modules"] if modules[module_id]
+        )
         overview.append('<article class="module-tile">'
                         f'<span class="tile-number">{index:02d}</span>'
                         f'<h3>{escape(primitive["title"])}</h3><p>{escape(primitive["summary"])}</p>'
-                        '<ul class="module-links">' + "".join(tiles) + '</ul></article>')
+                        '<ul class="module-links">' + module_tiles + '</ul></article>')
     if set(homes) != {identity for identity, records in modules.items() if records}:
         raise ValueError("Every topic module needs a primitive navigation home")
     if len({primitive["id"] for primitive in PRIMITIVES}) != len(PRIMITIVES):
@@ -253,17 +290,17 @@ def render(inventory: dict, counterparts: dict, root: Path = ROOT) -> str:
                    f'<h1>{escape(module["title"])}</h1>',
                    f'<p class="module-kind">{escape(kind)}</p>',
                    f'<p class="lead">{escape(module["summary"])}</p>']
+        guides = []
         for index, lesson in enumerate(module["sections"], 1):
             target = f"guide-{module_id}-{index}"
-            content += [f'<section class="lesson" id="{target}" data-lesson="{target}">',
+            guides += [f'<section class="lesson" id="{target}" data-lesson="{target}">',
                         f'<div class="eyebrow">{escape(lesson["group"])}</div>',
                         f'<h2>{escape(lesson["title"])}</h2>']
             badges = dict.fromkeys(ts_badge(identity, counterparts) for identity in lesson["apis"])
-            content += [badge for badge in badges if badge]
-            content += [render_guide_block(paragraph) for paragraph in lesson["paragraphs"]]
-            content += [render_guide_block(dict(kind="operations", items=lesson["operations"])),
+            guides += [badge for badge in badges if badge]
+            guides += [render_guide_block(paragraph) for paragraph in lesson["paragraphs"]]
+            guides += [render_guide_block(dict(kind="operations", items=lesson["operations"])),
                         '<h3>Example</h3>',
-                        '<p class="muted">片段中的 ctx 来自 apply；所需 import、辅助类型和错误转换见完整示例。</p>',
                         f'<pre class="example-code"><code>{escape(example_region(lesson["example"], root))}</code></pre>',
                         '<p class="examples"><a href="../../' + escape(EXAMPLE_SOURCE) + '">完整可运行示例 ↗</a></p>',
                         '<p class="guide-refs">API Reference：' + ' · '.join(
@@ -274,11 +311,13 @@ def render(inventory: dict, counterparts: dict, root: Path = ROOT) -> str:
                                aliases=lesson["aliases"], text=" ".join(lesson["paragraphs"])))
         examples = module.get("examples", [])
         if examples:
-            content += ['<p class="examples">继续阅读：' + " · ".join(
+            guides += ['<p class="examples">继续阅读：' + " · ".join(
                 f'<a href="../../{escape(path)}">{escape(label)}</a>' for label, path in examples) + '</p>']
-        content += [f'<details class="reference-group" id="reference-{module_id}"><summary>API Reference</summary>',
-                    '<p class="muted">签名取自 Rust AST；说明复用逐接口行为审查。有明确 TS 用途对应时才显示链接。</p>']
-        content += [render_api(row, counterparts) for row in apis]
+        content += [f'<section class="reference-group" id="reference-{module_id}" data-reference="{module_id}">',
+                    '<h2>API 列表</h2>',
+                    '<p class="muted">点击名称查看该项签名、用途与行为边界。签名包含参数、返回类型和泛型约束；有明确 TS 用途对应时显示链接。</p>',
+                    render_api_index(records), '<h2>逐项介绍</h2>']
+        content += [render_api(row, counterparts, api_guides.get(row["id"])) for row in apis]
         if members:
             content += ['<h2>字段、枚举值与关联项</h2>', '<div class="table-wrap"><table>',
                         '<thead><tr><th>公开项</th><th>声明</th></tr></thead><tbody>']
@@ -287,7 +326,8 @@ def render(inventory: dict, counterparts: dict, root: Path = ROOT) -> str:
                             f'<td><code>{escape(row["id"])}</code>{ts_badge(row["id"], counterparts)}</td>'
                             f'<td><code>{escape(signature(row["signature"]))}</code><br>{source_link(row)}</td></tr>']
             content += ['</tbody></table></div>']
-        content += ['</details></section>']
+        content += ['</section>', '<details class="module-guides" id="usage-' + module_id + '">',
+                    '<summary>用法说明与完整示例</summary>', *guides, '</details></section>']
         sections.append("\n".join(content))
         for row in records:
             search.append(dict(id=row["id"], anchor=anchor(row["id"]), module=module_id, kind="api",
@@ -380,28 +420,29 @@ body{overflow-wrap:anywhere}.top-nav{display:flex;gap:6px;align-items:center;whi
 
 TEMPLATE = '''<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<meta name="description" content="Rust Cordis API 参考：按原语解释上下文、插件、资源、服务、事件及扩展；签名与行为说明来自同一份审查数据。">
+<meta name="description" content="Rust Cordis API 参考：按模块枚举 API，逐项查看签名、用途和行为边界；用法与教程作为辅助阅读。">
 <title>Rust Cordis · API 参考</title><style>{{STYLE}}</style></head><body>
 <header class="topbar"><button class="menu-button" id="menu" aria-label="切换导航" aria-expanded="false">☰</button>
 <a class="brand" href="#overview"><span class="brand-mark">rc</span>Rust Cordis<span class="version">{{VERSION}}</span></a>
-<nav class="top-nav" id="top-nav" aria-label="Documentation"><a href="#overview" data-view="overview">Overview</a><a href="#tutorial" data-view="tutorial">Tutorial</a></nav><div class="search-box"><label for="search" class="visually-hidden" hidden>搜索 API</label>
+<nav class="top-nav" id="top-nav" aria-label="Documentation"><a href="#overview" data-view="overview">API 参考</a><a href="#tutorial" data-view="tutorial">教程</a></nav><div class="search-box"><label for="search" class="visually-hidden" hidden>搜索 API</label>
 <input id="search" type="search" aria-label="搜索 API 名称或用途" placeholder="搜索原语、API 或用途…" aria-controls="search-results" autocomplete="off"><kbd>/</kbd></div></header>
 <aside class="sidebar closed" id="sidebar"><div class="nav-label" id="nav-label">Primitives</div>
 <nav id="api-nav" aria-label="Primitives">{{NAV}}</nav><nav id="tutorial-nav" class="tutorial-nav" aria-label="Tutorial" hidden>{{TUTORIAL_NAV}}</nav></aside>
 <div class="search-results" id="search-results" role="region" aria-label="搜索结果" hidden></div>
 <main id="main"><section id="overview" data-page="overview"><div class="hero"><div class="eyebrow">RUST CORDIS / API REFERENCE</div>
-<h1>编写和组合插件</h1><p class="lead">给插件提供工具和模型能力，接收运行消息，处理配置，并在结束时清理资源。从具体用法开始，再按需查看签名和行为边界。</p>
-<div class="stats"><span><strong>{{PRIMITIVE_COUNT}}</strong> 核心入口</span><span><strong>{{GUIDE_COUNT}}</strong> 用法主题</span><span><strong>{{METHOD_COUNT}}</strong> 作者方法</span></div></div>
-<div class="intro-note">正文面向实现 Plugin 的开发者。片段里的 ctx 是 apply 收到的 PluginRunContext。先实现 prepare、inject 和 apply，再按需要增加服务、事件和受管理资源。</div>
-<h2>怎样阅读</h2><p>第一次写插件，从 <a href="#guide-plugins-2">Plugin 入口</a>开始。工具插件要让别人调用自己的能力，阅读 Service；需要接收或发送工具运行消息，阅读 Event；创建连接或后台任务时，阅读 Effect 中的清理与任务管理。</p>
-<p>左侧按核心语义、用途分组、具体操作逐层展开。例如 <code>Event → Notifications → emit</code>。每项先解释使用场景，再列操作和最小代码；API Reference 可以按需展开。搜索支持 Rust 名称、用途和已确认的 TS 名称。点击顶部 Rust Cordis 可返回 Overview。</p>
+<h1>Rust Cordis API 参考</h1><p class="lead">按模块枚举插件作者使用的类型、方法、字段和枚举值。先找到具体 API，再查看完整签名、用途和行为边界。</p>
+<div class="stats"><span><strong>{{PRIMITIVE_COUNT}}</strong> 模块组</span><span><strong>{{COUNT}}</strong> API 条目</span><span><strong>{{METHOD_COUNT}}</strong> 方法与函数</span></div></div>
+<div class="intro-note">API 参考面向编写插件的开发者，逐项说明接口怎样使用。LLD 解释框架架构与实现机制；两份文档各自对照源码维护。</div>
+<h2>查找 API</h2><p>从下面或左侧选择模块，先查看 API 列表，再点击名称跳到逐项介绍。签名给出参数、返回类型和泛型约束；条目说明接口行为、错误和资源寿命。字段、枚举值与关联项同时列出各自声明。</p>
+<p>搜索支持 Rust 名称、用途和已确认的 TS 名称，结果优先显示 API。组合用法与最小例子位于各模块的「用法说明与完整示例」，首次学习可以打开顶部教程。</p>
 <p>接口旁的「对应 ctx.on()」等链接指向固定版本 <code>@deepseek-ai/cordis 4.0.5</code> 的源码，只说明功能用途的对应关系；时序、返回值及清理差异会在行为边界中解释。没有明确对应项的 Rust API 不显示 TS 标签。</p>
 <div class="module-grid">{{OVERVIEW}}</div>
-<details class="maintenance" id="maintenance"><summary>Documentation Maintenance</summary><p><a href="../cordis-followups.md">已知边界与跟进 ↗</a> · <a href="README.md">文档维护说明 ↗</a></p><p>Rust 源码定义签名；逐 API 审查规则定义方法行为和差异；<code>api_reference_content.py</code> 维护作者导读、受众归属和已确认的固定版本 TS 源码链接。AST 和审查 JSON 在生成时临时构建，不作为仓库输入或提交产物。</p>
-<p>源码变化后，先检查实现与受影响回归，再更新行为说明和手工审查检查点。生成器不会自动批准新实现；未知方法、源码变更、遗漏模块、无效 TS 对应及过期 HTML 都会使检查失败。</p>
-<pre><code>python -B scripts/cordis_api_audit/build_api_reference.py
+<details class="maintenance" id="maintenance"><summary>Documentation Maintenance</summary><p><a href="../cordis-followups.md">已知边界 ↗</a> · <a href="../cordis-native-contract.md">设计与契约 ↗</a></p><p>Rust 源码定义签名；已有逐 API 审查规则定义方法行为和差异；<code>api_reference_content.py</code> 维护作者导读、受众归属和明确的 TS 链接。宿主启动、Loader 内部接线及底层目录反射不进入作者正文和搜索；完整 AST 和审查记录继续保留。本 HTML 是生成结果，不手工修改。</p>
+<p>源码变化后，先检查实现与受影响测试，再更新既有源码审查记录、提取 AST 并更新行为说明。新增或删除接口、过期源码快照、遗漏模块、无效 TS 对应、版本变化或 HTML 未重新生成都会使检查失败。自然语言导读仍需维护者审阅，生成器不会自动认定新实现正确。</p>
+<pre><code>cargo run --locked --manifest-path scripts/rust_api_inventory/Cargo.toml -- .
+python -B scripts/cordis_api_audit/build_native_review.py
+python -B scripts/cordis_api_audit/build_api_reference.py
 python -B scripts/cordis_api_audit/build_api_reference.py --check</code></pre>
-<p>默认中间文件使用忽略目录并自动清理。需要诊断资料时使用 <code>--work-dir tmp/cordis-api</code>；CI 可将该目录作为制品保存。源码审查规则和模块导读保留在生成器代码中，HTML 不手工修改。</p>
 <p class="muted">在仓库根目录运行；Windows 先执行开发环境脚本。最小代码来自 <code>crates/cordis/cordis-rs/examples/plugin_author.rs</code> 的具名片段，CI 编译并运行完整示例。普通网页无需网络、服务器或前端构建即可阅读。</p></details></section>
 {{SECTIONS}}{{TUTORIAL}}</main><script id="search-data" type="application/json">{{SEARCH_DATA}}</script><script>{{SCRIPT}}</script></body></html>
 '''
@@ -428,7 +469,8 @@ SCRIPT = r'''
       var active=link.dataset.view===(tutorial?'tutorial':'overview');link.classList.toggle('active',active);
       if(active)link.setAttribute('aria-current','page');else link.removeAttribute('aria-current');
     });
-    var lesson=row?row.guide:(target&&target.closest('.lesson')?target.closest('.lesson').id:'guide-'+module+'-1');
+    var lesson=row&&row.kind==='guide'?row.guide:
+      (target&&target.closest('.lesson')?target.closest('.lesson').id:'reference-'+module);
     document.querySelectorAll('.module-nav .nav-item').forEach(function(link){
       var active=link.getAttribute('href')==='#'+lesson;
       link.classList.toggle('active',active);
@@ -457,7 +499,7 @@ SCRIPT = r'''
     if(!query){results.hidden=true;return;}
     var terms=query.split(/\s+/), found=rows.filter(function(row){
       var value=(row.id+' '+row.title+' '+row.text+' '+row.aliases).toLowerCase();return terms.every(function(term){return value.includes(term);});
-    }).sort(function(a,b){return Number(b.id.toLowerCase().includes(query))-Number(a.id.toLowerCase().includes(query))||Number(b.kind==='guide')-Number(a.kind==='guide');});
+    }).sort(function(a,b){return Number(b.id.toLowerCase()===query)-Number(a.id.toLowerCase()===query)||Number(b.id.toLowerCase().includes(query))-Number(a.id.toLowerCase().includes(query))||Number(b.kind==='api')-Number(a.kind==='api')||a.id.localeCompare(b.id);});
     var note=document.createElement('div');note.className='result-note';note.textContent=found.length?'找到 '+found.length+' 项，显示前 '+Math.min(40,found.length)+' 项':'没有找到匹配的 API';results.append(note);
     found.slice(0,40).forEach(function(row){
       var link=document.createElement('a');link.className='search-result';link.href='#'+row.anchor;

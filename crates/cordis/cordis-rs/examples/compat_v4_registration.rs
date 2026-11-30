@@ -1,6 +1,6 @@
 use cordis_rs::{
-    CallbackError, Event, EventRouting, Listener, ListenerOptions, PluginRunContext,
-    PreparedPlugin, Runtime, sdk::FunctionPlugin,
+    CallbackError, Event, EventRouting, Listener, ListenerOptions, PluginRunContext, Runtime,
+    sdk::FunctionPlugin,
 };
 use std::{
     convert::Infallible,
@@ -25,32 +25,29 @@ async fn main() {
     let names = Arc::new(Mutex::new(Vec::new()));
     let recorded = names.clone();
     let guard = root
-        .spawn(
-            PreparedPlugin::prepare(
-                FunctionPlugin::new(
-                    "registration-guard",
-                    move |scope: PluginRunContext, _: Arc<()>| {
-                        let recorded = recorded.clone();
-                        async move {
-                            scope
-                                .on_any_listen(ListenerOptions::global(), move |request| {
-                                    recorded.lock().unwrap().push(request.event_name());
-                                    if request.is_event::<Rejected>() {
-                                        return Err(CallbackError::new(
-                                            "fixture registration rejected",
-                                        ));
-                                    }
-                                    let options = request.options().prepend();
-                                    Ok(request.with_options(options))
-                                })
-                                .unwrap();
-                            Ok::<_, Infallible>(())
-                        }
-                    },
-                ),
-                (),
-            )
-            .unwrap(),
+        .plugin(
+            FunctionPlugin::new(
+                "registration-guard",
+                move |scope: PluginRunContext, _: Arc<()>| {
+                    let recorded = recorded.clone();
+                    async move {
+                        scope
+                            .on_any_listen(ListenerOptions::global(), move |request| {
+                                recorded.lock().unwrap().push(request.event_name());
+                                if request.is_event::<Rejected>() {
+                                    return Err(CallbackError::new(
+                                        "fixture registration rejected",
+                                    ));
+                                }
+                                let options = request.options().prepend();
+                                Ok(request.with_options(options))
+                            })
+                            .unwrap();
+                        Ok::<_, Infallible>(())
+                    }
+                },
+            ),
+            (),
         )
         .await
         .unwrap();
@@ -59,38 +56,35 @@ async fn main() {
     let rejected = Arc::new(Mutex::new(false));
     let denied = rejected.clone();
     let target = root
-        .spawn(
-            PreparedPlugin::prepare(
-                FunctionPlugin::new(
-                    "registration-target",
-                    move |scope: PluginRunContext, _: Arc<()>| {
-                        let (ordered, denied) = (ordered.clone(), denied.clone());
-                        async move {
-                            for value in [1, 2] {
-                                let ordered = ordered.clone();
-                                scope
-                                    .on::<Notice>(
-                                        Listener::observer_sync(move |_, ()| {
-                                            ordered.lock().unwrap().push(value);
-                                            Ok(())
-                                        })
-                                        .options(ListenerOptions::global()),
-                                    )
-                                    .unwrap();
-                            }
-                            *denied.lock().unwrap() = scope
-                                .on::<Rejected>(
-                                    Listener::observer_sync(|_, ()| Ok(()))
-                                        .options(ListenerOptions::global()),
+        .plugin(
+            FunctionPlugin::new(
+                "registration-target",
+                move |scope: PluginRunContext, _: Arc<()>| {
+                    let (ordered, denied) = (ordered.clone(), denied.clone());
+                    async move {
+                        for value in [1, 2] {
+                            let ordered = ordered.clone();
+                            scope
+                                .on::<Notice>(
+                                    Listener::observer_sync(move |_, ()| {
+                                        ordered.lock().unwrap().push(value);
+                                        Ok(())
+                                    })
+                                    .options(ListenerOptions::global()),
                                 )
-                                .is_err();
-                            Ok::<_, Infallible>(())
+                                .unwrap();
                         }
-                    },
-                ),
-                (),
-            )
-            .unwrap(),
+                        *denied.lock().unwrap() = scope
+                            .on::<Rejected>(
+                                Listener::observer_sync(|_, ()| Ok(()))
+                                    .options(ListenerOptions::global()),
+                            )
+                            .is_err();
+                        Ok::<_, Infallible>(())
+                    }
+                },
+            ),
+            (),
         )
         .await
         .unwrap();

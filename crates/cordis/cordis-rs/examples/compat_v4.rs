@@ -1,7 +1,7 @@
 //! Normalized scenarios shared with the pinned TypeScript oracle.
 use cordis_rs::{
-    BailValue, Event, EventRouting, Listener, ListenerOptions, PluginRunContext, PreparedPlugin,
-    Runtime, sdk::FunctionPlugin,
+    BailValue, Event, EventRouting, Listener, ListenerOptions, PluginRunContext, Runtime,
+    sdk::FunctionPlugin,
 };
 use std::{
     convert::Infallible,
@@ -69,10 +69,7 @@ async fn main() {
         }
     });
     let host = runtime.context();
-    let handle = host
-        .spawn(PreparedPlugin::prepare(plugin, ()).unwrap())
-        .await
-        .unwrap();
+    let handle = host.plugin(plugin, ()).await.unwrap();
     let adapter = host.clone();
     adapter
         .with_event_routing(EventRouting::GlobalOnly)

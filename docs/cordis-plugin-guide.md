@@ -4,7 +4,7 @@
 
 一方和三方插件都实现 `cordis-rs::Plugin`。插件入口接收 `PluginRunContext`，通过它声明清理、发布服务、监听事件和启动附属插件。HMR 不增加第二个 Plugin trait，也不要求作者调用 Worker 的 `run()`、手写通信协议或改用 JSON 服务调用。
 
-普通作者从 `FunctionPlugin::new` 与 `context.plugin(plugin, config)` 开始；需要分阶段准备时再实现完整 Plugin trait，高级宿主可显式使用 `PreparedPlugin::prepare`。需要独立编译和在线换版时，将同一份插件作为普通 Rust library crate，并导出创建插件的函数，例如 `pub fn plugin() -> Greeting`。默认配置由 Serde 转换为插件原有的 `Config`，随后调用原来的 `Plugin::prepare`；高级宿主也可配置一个返回原 `PreparedPlugin<P>` 的工厂，不改变 Plugin 接口。示例在 [cordis-plugin](../examples/plugins/cordis-plugin/src/plugin.rs)，服务和事件类型在独立的 [contracts crate](../examples/plugins/cordis-plugin/contracts/src/lib.rs)。
+插件可以通过 `FunctionPlugin::new` 或完整 `Plugin` trait 定义，普通挂载统一使用 `context.plugin(plugin, config)`。配置校验由框架调用插件的 `prepare` 完成；需要单独审查候选的高级宿主才显式使用 `PreparedPlugin::prepare`。需要独立编译和在线换版时，将同一份插件作为普通 Rust library crate，并导出创建插件的函数，例如 `pub fn plugin() -> Greeting`。默认配置由 Serde 转换为插件原有的 `Config`，随后调用原来的 `Plugin::prepare`；高级宿主也可配置一个返回原 `PreparedPlugin<P>` 的工厂，不改变 Plugin 接口。示例在 [cordis-plugin](../examples/plugins/cordis-plugin/src/plugin.rs)，服务和事件类型在独立的 [contracts crate](../examples/plugins/cordis-plugin/contracts/src/lib.rs)。
 
 `crates/cordis/cordis-loader` 提供 `LoaderPlugin` 和 `PluginLoader`。它生成内部模块入口、编译普通插件、复用宿主的 Core 和共享类型，再交给内核 `LiveLoader` 管理。作者不编写动态库入口。HMR 监听源文件和清单，调用这个 Loader。现有应用中的工具/模型 Worker 仍是应用内部的运行方式，不是另一套 Cordis 插件作者接口。原 `cordis-worker-sdk` 已撤除。
 
@@ -54,20 +54,20 @@ python -B scripts/run_cordis_dev.py --package cordis-loader --example tutorial_h
 
 ## 从最小插件开始
 
-完整可编译入口见 [hello/main.rs](../crates/cordis/cordis-rs/examples/hello/main.rs)，插件函数见 [hello/plugin.rs](../crates/cordis/cordis-rs/examples/hello/plugin.rs)。在仓库根目录运行：
+完整可编译入口见 [hello/main.rs](../examples/plugins/lifecycle/hello/main.rs)，插件工厂见 [hello/plugin.rs](../examples/plugins/lifecycle/hello/plugin.rs)。它使用现有 FunctionPlugin，无需先编写完整 trait 模板。在仓库根目录运行：
 
 ```powershell
 . ./scripts/enter-dev-env.ps1
-cargo run --locked -p cordis-rs --example hello
+cargo run --locked -p codeagent-plugin-tutorial --example hello
 ```
 
-宿主创建 `Runtime`，准备插件配置，再通过 Context 启动插件。插件的 `apply` 接收 `PluginRunContext`。资源登记都通过这个 scope 完成，结束时显式等待 `fiber.dispose()`。
+宿主创建 `Runtime`，通过 `context.plugin(plugin, config)` 启动插件并由框架准备配置。普通作者可用 `FunctionPlugin::new` 编写初始化函数；需要分阶段准备时才实现完整 `Plugin` trait，入口都接收同一 `PluginRunContext`。资源登记都通过这个 scope 完成，结束时显式等待 `fiber.dispose()`。
 
 有两个名字很像，但作用不同：`PluginRunContext` 负责这一次插件运行的资源；`EventScope` 用来选择事件的作用范围。`with_child_event_scope()` 不会自动创建另一份服务，也不会替你建立父子清理关系。
 
 同一种服务需要多份独立实例时，用 `ServiceRealm` 选择位置。例如两个会话都使用相同的数据库服务类型，但各自选择不同位置。调用方和提供方必须选择相同位置才能找到彼此；这些位置是组织服务的方式，不是进程内安全边界。
 
-Core 业务插件放在 `crates/core/plugins/<L1>/<L2>/` 下时，Cordis 入口统一写在 `src/plugin.rs`，较大的适配拆进 `src/plugin/`。模型、工具和存储的业务代码保留自己的模块，公共类型由 crate 根导出。生命周期测试放在 `tests/plugin.rs`，不要把测试写进 `src/`。
+业务插件放在 `crates/core/plugins/<业务域>/<L2>/` 下时，Cordis 入口统一写在 `src/plugin.rs`，较大的适配拆进 `src/plugin/`。模型、工具和存储的业务代码保留自己的模块，公共类型由 crate 根导出。生命周期测试放在 `tests/plugin.rs`，不要把测试写进 `src/`。
 
 需要一次加载多项插件时，启用 loader，用 `plan.execute_owned(&scope, resolver)` 明确让当前插件负责清理。已有分组、服务位置和配置转换仍然生效。普通 `plan.execute` 创建独立插件，调用方需要保存句柄并明确结束它们。
 
@@ -88,21 +88,20 @@ cargo run --locked -p cordis-rs --features loader --example typed_loader
 ```rust
 let live = LiveLoader::owned(&scope)?;
 let entry = live.insert("tool", PreparedPlugin::prepare(MyPlugin, config)?, true).await?;
-let change = live.prepare_update::<MyPlugin>("tool", entry.revision, next_config)?;
-let updated = live.update(change).await?;
+let updated = live.update::<MyPlugin>("tool", entry.revision, next_config).await?;
 let stopped = live.disable("tool", updated.entry.revision).await?;
 let enabled = live.enable("tool", stopped.entry.revision).await?;
 ```
 
 配置准备仍调用原插件的校验，准备失败和插件拒绝更新都不会覆盖原配置。禁用项也能修改保存的配置，重新启用时使用最后提交的值，并保留同一个插件定义身份。修订号必须取自实际结果；不同加载项共用编号来源，不能假定它每次恰好加一。删除再同名创建后，旧请求也会被拒绝。
 
-`get/entries` 返回当前状态，`enabled` 表示加载项自己的启用设置，`blocked_by_group` 表示祖先分组停用，`parent` 是直接父组的 key。具体是否已启动要看 `fiber.state`。等待依赖或启动失败仍可能保留为一个启用项。`prepare_update` 同步完成配置转换，再把准备值交给后台任务，因此原始配置可以包含 Rc 等不能跨线程传递的值。
+`get/entries` 返回当前状态，`enabled` 表示加载项自己的启用设置，`blocked_by_group` 表示祖先分组停用，`parent` 是直接父组的 key。具体是否已启动要看 `fiber.state`。等待依赖或启动失败仍可能保留为一个启用项。`update` 在提交前同步完成配置转换，因此原始配置可以包含 Rc 等不能跨线程传递的值。需要审查候选时使用 `prepare_update` 与 `update_prepared`；候选仍绑定准备时的修订。
 
 修改按接收顺序执行。取消调用者的等待不会撤销已接收的操作，之后应重新读取状态。`RequestRejected` 表示递归等待在请求入队前已被拒绝；`OutcomeUnknown` 表示请求已经接收，但等待被中断或回复丢失，不能认为操作没有执行。原生配置更新还有 `UpdateError::NotCommitted/AfterCommit/OutcomeUnknown`，分别说明未提交、已提交后失败、结果未知。
 
 结果未知时，先 `refresh` 等待并确认，再准备新的更新。重启或停用过程中等待中断，会推进加载项修订并设置 `needs_refresh`，防止旧候选继续修改。`refresh` 仍然报错时，不要直接重试可能有副作用的操作；先检查插件状态和错误原因。插件回调中递归等待同一个加载器会返回错误。`disable/remove/close` 请求立即停止；需要先准备新版、切换新调用并等待旧调用结束时，使用后文的 `ServiceSlot`。
 
-实际调用和失败处理见 [运行中加载测试](../crates/cordis/cordis-rs/tests/loader_live.rs)。配置文件热更新和持久化仍需补齐。TS 加载器还能在服务变化后重新判断是否启用并计算配置；Rust 分组转换目前只在装配时执行，具体边界见通用 Loader 的说明。
+实际调用和失败处理见 [运行中加载测试](../crates/cordis/cordis-rs/tests/loader_live.rs)。配置文件热更新和持久化仍需补齐。TS 加载器还能在服务变化后重新判断是否启用并计算配置；Rust 分组转换目前只在装配时执行，这部分仍记在 CK14。
 
 ## 在运行中管理分组
 
@@ -148,7 +147,7 @@ let result = live.set_group_enabled("tools", current.revision, false).await?;
 
 ## 检查配置并告诉用户哪里有错
 
-插件可以继续在 prepare 中校验，也可以使用 `sdk::validation::ConfigSchema`，把原始输入转换成插件 Config。用 `schema.prepare(plugin, raw)` 准备插件；更新时用 `schema.prepare_update::<P>(&fiber, raw)`。失败不会进入后续准备，原运行配置保持不变。
+插件在 `prepare` 中校验原始配置，也可调用 `sdk::validation::ConfigSchema::validate` 复用结构化校验。调用方统一使用 `ctx.plugin(plugin, config)` 和 `fiber.update::<P>(config)`。宿主需要独立审查候选时再使用 schema 的准备方法；准备失败不改变原运行配置。
 
 多个错误放进 ValidationError，每项 ValidationIssue 保存说明和字段/数组下标路径。面板可以逐项标出错误位置；不要再解析错误显示文本来寻找字段。不同校验库可以转换自己的错误后接入，不必改核心或增加统一的 Schema 依赖。示例和失败更新检查见 [配置测试](../crates/cordis/cordis-rs/tests/config_validation.rs)。
 

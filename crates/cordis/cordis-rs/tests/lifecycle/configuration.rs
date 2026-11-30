@@ -83,7 +83,7 @@ async fn config_veto_preserves_state_and_committed_failed_input_is_not_retried_i
 
     let denied = handle.prepare_update::<Configurable>(false).unwrap();
     assert!(matches!(
-        handle.update(denied).await,
+        handle.update_prepared(denied).await,
         Ok(cordis_rs::UpdateOutcome::Vetoed(_))
     ));
     assert_eq!(handle.state().generation_id, initial.generation_id);
@@ -93,7 +93,7 @@ async fn config_veto_preserves_state_and_committed_failed_input_is_not_retried_i
     let stale = handle.prepare_update::<Configurable>(true).unwrap();
     let failing = handle.prepare_update::<Configurable>(false).unwrap();
     let failed = handle
-        .update(failing)
+        .update_prepared(failing)
         .await
         .unwrap()
         .into_committed()
@@ -102,7 +102,7 @@ async fn config_veto_preserves_state_and_committed_failed_input_is_not_retried_i
     assert_eq!(failed.state, FiberState::Failed);
     assert_eq!(failed.config_revision, initial.config_revision + 1);
     assert!(matches!(
-        handle.update(stale).await,
+        handle.update_prepared(stale).await,
         Err(cordis_rs::UpdateError::NotCommitted(
             LifecycleError::StaleChange
         ))
@@ -244,7 +244,7 @@ async fn dropping_a_veto_waiter_before_commit_preserves_the_configuration() {
     let original = handle.state();
     let prepared = handle.prepare_update::<WaitForVeto>(()).unwrap();
     let operation = handle.clone();
-    let update = tokio::spawn(async move { operation.update(prepared).await });
+    let update = tokio::spawn(async move { operation.update_prepared(prepared).await });
 
     timeout(Duration::from_secs(2), entered.notified())
         .await
@@ -407,7 +407,7 @@ async fn an_aborted_lifecycle_driver_hands_active_generation_cleanup_to_the_exec
     let replacement = fiber.prepare_update::<AbortDuringUpdate>(false).unwrap();
 
     assert!(matches!(
-        fiber.update(replacement).await,
+        fiber.update_prepared(replacement).await,
         Err(cordis_rs::UpdateError::OutcomeUnknown(
             LifecycleError::DriverStopped
         ))

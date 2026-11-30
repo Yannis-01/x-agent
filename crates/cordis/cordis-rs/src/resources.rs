@@ -168,8 +168,9 @@ impl Deref for PluginRunContext {
 impl PluginRunContext {
     /// Publish subsequent listener registrations at their call boundary, as in
     /// TS Cordis. Services still commit atomically after apply. Hosts selecting
-    /// this mode do so before invoking plugin code; default native publication
-    /// remains transactional. Cancellation and effect ownership are unchanged.
+    /// Ordinary `plugin()` installation selects this before invoking plugin code.
+    /// Explicit prepared installation remains transactional unless selected by
+    /// its host. Cancellation and effect ownership are unchanged.
     pub fn publish_events(&self) -> Result<(), ResourceError> {
         if self.generation.is_cancelled() {
             return Err(crate::GenerationClosed.into());

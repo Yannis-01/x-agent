@@ -1,8 +1,6 @@
 //! The Tutorial's CodeAgent checkpoint uses the actual ToolCatalog contract.
 use codeagent_plugin_tool_execution::{ToolCatalog, ToolCatalogPlugin, ToolDescriptor};
-use cordis_plugin_sdk::{
-    FiberState, InjectSpec, Plugin, PluginRunContext, PreparedPlugin, Runtime,
-};
+use cordis_plugin_sdk::{FiberState, InjectSpec, Plugin, PluginRunContext, Runtime};
 use std::{convert::Infallible, io};
 
 type DemoResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -51,18 +49,14 @@ impl Plugin for ToolClient {
     }
     async fn apply(&self, ctx: PluginRunContext, _: &()) -> io::Result<()> {
         let tools = ctx
-            .get::<ToolCatalog>() // 获取绑定到本轮调用方的服务引用
+            .service_snapshot::<ToolCatalog>() // 读取启动时发布的目录快照
             .map_err(io::Error::other)?;
+        assert_eq!(tools.descriptors()[0].name, "plan_file_review");
         let result = tools
-            .call(|catalog, _caller| {
-                assert_eq!(catalog.descriptors()[0].name, "plan_file_review");
-                let result = catalog.invoke("plan_file_review", r#"{"path":"src/main.rs"}"#.into());
-                assert!(catalog.invoke("plan_file_review", "{}".into()).is_err()); // 验证必填参数
-                result
-            }) // 调用期间保留提供方资源，结束后自动释放
-            .map_err(io::Error::other)?
+            .invoke("plan_file_review", r#"{"path":"src/main.rs"}"#.into()) // 按名称传入工具参数并调用
             .map_err(io::Error::other)?;
         assert_eq!(result, "review plan: inspect src/main.rs");
+        assert!(tools.invoke("plan_file_review", "{}".into()).is_err()); // 验证缺少 path 的输入被拒绝
         println!("tool result: {result}");
         println!("invalid arguments: rejected");
         Ok(())
@@ -76,10 +70,10 @@ async fn main() -> DemoResult {
     let root = runtime.context();
     // tutorial:start tool-run
     let provider = root
-        .spawn(PreparedPlugin::prepare(ToolCatalogPlugin, tool_catalog()?)?) // 把装配好的工具目录交给提供方发布
+        .plugin(ToolCatalogPlugin, tool_catalog()?) // 把装配好的工具目录交给提供方发布
         .await?;
     assert_eq!(provider.ready().await?.state, FiberState::Active);
-    let client = root.spawn(PreparedPlugin::prepare(ToolClient, ())?).await?; // 启动依赖目录的调用方
+    let client = root.plugin(ToolClient, ()).await?; // 启动依赖目录的调用方
     assert_eq!(client.ready().await?.state, FiberState::Active);
     assert!(client.dispose().await?.cleanup_failures.is_empty());
     assert!(provider.dispose().await?.cleanup_failures.is_empty()); // 提供方退出时撤回服务

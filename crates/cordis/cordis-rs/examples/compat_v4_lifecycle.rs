@@ -39,9 +39,7 @@ async fn launch<C: Send + Sync + 'static>(
     plugin: FunctionPlugin<C>,
     config: C,
 ) -> FiberHandle {
-    root.spawn(PreparedPlugin::prepare(plugin, config).unwrap())
-        .await
-        .unwrap()
+    root.plugin(plugin, config).await.unwrap()
 }
 
 async fn owned_cleanup() -> Value {
@@ -95,10 +93,7 @@ async fn owned_cleanup() -> Value {
                             }
                         },
                     );
-                    let mounted = scope
-                        .mount(PreparedPlugin::prepare(plugin, ()).unwrap())
-                        .await
-                        .unwrap();
+                    let mounted = scope.plugin(plugin, ()).await.unwrap();
                     *child.lock().unwrap() = Some(mounted);
                     Ok::<_, Infallible>(())
                 }
@@ -126,35 +121,40 @@ async fn owned_cleanup() -> Value {
 async fn failed_apply() -> Value {
     let root = host();
     let (cleaned, calls) = (count(), count());
-    let fiber = launch(
-        &root,
-        FunctionPlugin::new("lifecycle-failure", {
-            let (cleaned, calls) = (cleaned.clone(), calls.clone());
-            move |scope: PluginRunContext, _: Arc<()>| {
-                let (cleaned, calls) = (cleaned.clone(), calls.clone());
-                async move {
-                    scope
-                        .defer_sync("failed startup", move || {
-                            cleaned.fetch_add(1, Ordering::SeqCst);
-                            Ok::<_, Infallible>(())
-                        })
-                        .unwrap();
-                    scope
-                        .on::<Signal>(
-                            Listener::observer_sync(move |_, ()| {
-                                calls.fetch_add(1, Ordering::SeqCst);
-                                Ok(())
-                            })
-                            .options(ListenerOptions::global()),
-                        )
-                        .unwrap();
-                    Err::<(), _>(io::Error::other("expected startup failure"))
-                }
-            }
-        }),
-        (),
-    )
-    .await;
+    // Retain a Failed handle deliberately to inspect rollback and dispose it.
+    let fiber = root
+        .spawn(
+            PreparedPlugin::prepare(
+                FunctionPlugin::new("lifecycle-failure", {
+                    let (cleaned, calls) = (cleaned.clone(), calls.clone());
+                    move |scope: PluginRunContext, _: Arc<()>| {
+                        let (cleaned, calls) = (cleaned.clone(), calls.clone());
+                        async move {
+                            scope
+                                .defer_sync("failed startup", move || {
+                                    cleaned.fetch_add(1, Ordering::SeqCst);
+                                    Ok::<_, Infallible>(())
+                                })
+                                .unwrap();
+                            scope
+                                .on::<Signal>(
+                                    Listener::observer_sync(move |_, ()| {
+                                        calls.fetch_add(1, Ordering::SeqCst);
+                                        Ok(())
+                                    })
+                                    .options(ListenerOptions::global()),
+                                )
+                                .unwrap();
+                            Err::<(), _>(io::Error::other("expected startup failure"))
+                        }
+                    }
+                }),
+                (),
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
     root.with_event_routing(EventRouting::GlobalOnly)
         .emit::<Signal>(())
         .unwrap();
@@ -350,9 +350,8 @@ async fn config_restart() -> Value {
     )
     .await;
     let identity = fiber.id();
-    let update = fiber.prepare_update::<FunctionPlugin<u64>>(2).unwrap();
     fiber
-        .update(update)
+        .update::<FunctionPlugin<u64>>(2)
         .await
         .unwrap()
         .into_committed()

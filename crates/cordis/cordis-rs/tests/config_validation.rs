@@ -195,7 +195,7 @@ async fn failed_validation_preserves_the_running_configuration_and_valid_updates
     assert_eq!(handle.state().generation_id, before.generation_id);
     assert_eq!(runtime.context().lookup_service::<Value>().unwrap().0, 7);
     let change = schema.prepare_update::<Configured>(&handle, 9).unwrap();
-    handle.update(change).await.unwrap();
+    handle.update_prepared(change).await.unwrap();
     assert_eq!(handle.settle().await.unwrap().state, FiberState::Active);
     assert_eq!(runtime.context().lookup_service::<Value>().unwrap().0, 9);
     assert_eq!(*applied.lock().unwrap(), [7, 9]);

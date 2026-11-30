@@ -79,6 +79,26 @@ struct State {
     retiring: Vec<FiberHandle>,
     closing: bool,
 }
+impl State {
+    fn commit(&mut self, active: Option<Active>) -> (SlotChange, Option<Active>) {
+        let previous = std::mem::replace(&mut self.active, active);
+        self.revision = self
+            .revision
+            .checked_add(1)
+            .expect("slot revision exhausted");
+        if let Some(previous) = &previous {
+            self.retiring.push(previous.fiber.clone());
+        }
+        (
+            SlotChange {
+                revision: self.revision,
+                active: self.active.as_ref().map(|active| active.fiber.id()),
+                retiring: previous.as_ref().map(|previous| previous.fiber.id()),
+            },
+            previous,
+        )
+    }
+}
 struct Inner {
     root: Context,
     owner: Option<PluginRunContext>,
@@ -269,23 +289,7 @@ impl<S: Service> ServiceSlot<S> {
             }
             Self::check(&state, expected)?;
             let fiber = candidate.0.take().unwrap();
-            let active = fiber.id();
-            let previous = state.active.replace(Active { view, fiber });
-            state.revision = state
-                .revision
-                .checked_add(1)
-                .expect("slot revision exhausted");
-            if let Some(previous) = &previous {
-                state.retiring.push(previous.fiber.clone());
-            }
-            (
-                SlotChange {
-                    revision: state.revision,
-                    active: Some(active),
-                    retiring: previous.as_ref().map(|previous| previous.fiber.id()),
-                },
-                previous,
-            )
+            state.commit(Some(Active { view, fiber }))
         };
         if let Some(previous) = previous {
             previous.fiber.request_retire();
@@ -296,22 +300,7 @@ impl<S: Service> ServiceSlot<S> {
         let (change, previous) = {
             let mut state = self.inner.state.lock().unwrap();
             Self::check(&state, expected)?;
-            let previous = state.active.take();
-            state.revision = state
-                .revision
-                .checked_add(1)
-                .expect("slot revision exhausted");
-            if let Some(previous) = &previous {
-                state.retiring.push(previous.fiber.clone());
-            }
-            (
-                SlotChange {
-                    revision: state.revision,
-                    active: None,
-                    retiring: previous.as_ref().map(|previous| previous.fiber.id()),
-                },
-                previous,
-            )
+            state.commit(None)
         };
         if let Some(previous) = previous {
             previous.fiber.request_retire();

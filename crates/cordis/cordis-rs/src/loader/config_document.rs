@@ -218,6 +218,12 @@ impl ConfigDocument {
         tree.validate()?;
         Ok((tree, origins))
     }
+    fn origin(&self, id: &str) -> Result<Origin, ConfigTreeError> {
+        self.expand()?
+            .1
+            .remove(id)
+            .ok_or_else(|| ConfigTreeError::Invalid(format!("missing entry {id}")))
+    }
     pub fn tree(&self) -> Result<ConfigTree, ConfigTreeError> {
         Ok(self.expand()?.0)
     }
@@ -292,11 +298,7 @@ impl ConfigDocument {
         Ok(id)
     }
     pub fn replace(&mut self, id: &str, mut node: ConfigNode) -> Result<(), ConfigTreeError> {
-        let origin = self
-            .expand()?
-            .1
-            .remove(id)
-            .ok_or_else(|| ConfigTreeError::Invalid(format!("missing entry {id}")))?;
+        let origin = self.origin(id)?;
         if origin.include {
             return Err(ConfigTreeError::Invalid(
                 "replace the included document instead of its include group".into(),
@@ -335,11 +337,7 @@ impl ConfigDocument {
         Ok(())
     }
     pub fn remove(&mut self, id: &str) -> Result<ConfigNode, ConfigTreeError> {
-        let origin = self
-            .expand()?
-            .1
-            .remove(id)
-            .ok_or_else(|| ConfigTreeError::Invalid(format!("missing entry {id}")))?;
+        let origin = self.origin(id)?;
         if origin.include {
             let removed = self.tree()?.store(id).unwrap().clone();
             let (owner, include) = origin.include_owner.unwrap();
@@ -366,11 +364,7 @@ impl ConfigDocument {
             .remove(&origin.id)
     }
     pub fn set_enabled(&mut self, id: &str, enabled: bool) -> Result<(), ConfigTreeError> {
-        let origin = self
-            .expand()?
-            .1
-            .remove(id)
-            .ok_or_else(|| ConfigTreeError::Invalid(format!("missing entry {id}")))?;
+        let origin = self.origin(id)?;
         if let Some((owner, include)) = origin.include_owner {
             self.sources
                 .get_mut(&owner)

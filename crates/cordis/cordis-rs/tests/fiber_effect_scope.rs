@@ -390,7 +390,7 @@ async fn driver_drop_hands_stable_effect_cleanup_to_the_executor() {
     let scope = fiber.effect_scope();
     let change = fiber.prepare_update::<DriverDrop>(false).unwrap();
     assert!(matches!(
-        fiber.update(change).await,
+        fiber.update_prepared(change).await,
         Err(core::UpdateError::OutcomeUnknown(
             core::LifecycleError::DriverStopped
         ))

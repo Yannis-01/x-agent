@@ -133,7 +133,7 @@ async fn nested_disable_preserves_each_entry_configuration_and_definition_identi
     let update = loader
         .prepare_update::<Probe>("tool", entry.revision, 3)
         .unwrap();
-    loader.update(update).await.unwrap();
+    loader.update_prepared(update).await.unwrap();
     let outcome = loader
         .set_group_enabled("outer", loader.get_group("outer").unwrap().revision, true)
         .await

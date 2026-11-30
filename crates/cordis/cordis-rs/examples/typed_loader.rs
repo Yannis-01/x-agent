@@ -55,7 +55,7 @@ fn resolve(
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     use cordis_rs::{
-        FiberState, PluginRunContext, PreparedPlugin, Runtime,
+        FiberState, PluginRunContext, Runtime,
         loader::{EntrySpec, LoadOutcome, LoadPlanBuilder},
         sdk::FunctionPlugin,
     };
@@ -89,7 +89,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         },
     );
-    let parent = root.spawn(PreparedPlugin::prepare(parent, ())?).await?;
+    let parent = root.plugin(parent, ()).await?;
     assert_eq!(parent.state().state, FiberState::Active);
     let greeting = root
         .get::<services::Greeting>()?

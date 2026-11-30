@@ -1,6 +1,6 @@
 use codeagent_plugin_tool_execution::{ToolCatalog, ToolCatalogError};
 use codeagent_tutorial_greet_tool::{GreetToolConfig, GreetToolPlugin};
-use cordis_rs::{PreparedPlugin, Runtime};
+use cordis_rs::Runtime;
 use tokio::runtime::Handle;
 
 #[tokio::test]
@@ -13,10 +13,7 @@ async fn greet_plugin_publishes_configured_tool_and_withdraws_it_on_dispose() {
         greeting: "Welcome".into(),
         uppercase: true,
     };
-    let fiber = context
-        .spawn(PreparedPlugin::prepare(GreetToolPlugin, config).unwrap())
-        .await
-        .unwrap();
+    let fiber = context.plugin(GreetToolPlugin, config).await.unwrap();
     let catalog = context.lookup_service::<ToolCatalog>().unwrap();
     assert_eq!(catalog.descriptors()[0].name, "greet");
     assert_eq!(

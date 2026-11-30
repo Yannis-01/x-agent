@@ -244,7 +244,29 @@ impl FiberHandle {
         payload.prepare_change::<P>(self.id(), revision, config)
     }
 
-    pub async fn update<P: Plugin>(
+    /// Prepare and start an update now; dropping the wait does not cancel it.
+    pub fn update<P: Plugin>(
+        &self,
+        config: P::Config,
+    ) -> impl std::future::Future<
+        Output = Result<super::UpdateOutcome, super::ConfigUpdateError<P::PrepareError>>,
+    >
+    + Send
+    + 'static
+    + use<P> {
+        let change = self.prepare_update::<P>(config);
+        let fiber = self.clone();
+        let call = crate::execution::start(&self.0.parent.inner().microtasks, async move {
+            fiber.update_prepared(change?).await.map_err(Into::into)
+        });
+        async move {
+            call.await
+                .map_err(|_| super::UpdateError::OutcomeUnknown(LifecycleError::DriverStopped))?
+        }
+    }
+
+    /// Commit an explicitly reviewed candidate, retaining its base revision.
+    pub async fn update_prepared<P: Plugin>(
         &self,
         change: PreparedChange<P>,
     ) -> Result<super::UpdateOutcome, super::UpdateError> {
@@ -350,13 +372,14 @@ impl Context {
         Ok(pending.adopt())
     }
 
-    pub(crate) async fn spawn_child<P: Plugin>(
+    pub(crate) async fn spawn_child<P: Plugin, T: Send>(
         &self,
         prepared: PreparedPlugin<P>,
-        on_admit: impl FnOnce(FiberHandle) -> Result<(), crate::GenerationClosed> + Send,
-    ) -> Result<FiberHandle, LifecycleError> {
-        let pending = wait_for_adoption_with(self, prepared.payload, on_admit).await?;
-        Ok(pending.adopt())
+        on_admit: impl FnOnce(FiberHandle) -> Result<T, crate::GenerationClosed> + Send,
+    ) -> Result<T, LifecycleError> {
+        let (pending, result) = wait_for_adoption_with(self, prepared.payload, on_admit).await?;
+        pending.adopt();
+        Ok(result)
     }
 }
 
@@ -380,14 +403,16 @@ async fn wait_for_adoption(
     parent: &Context,
     payload: PluginPayload,
 ) -> Result<PendingAdoption, LifecycleError> {
-    wait_for_adoption_with(parent, payload, |_| Ok(())).await
+    wait_for_adoption_with(parent, payload, |_| Ok(()))
+        .await
+        .map(|(pending, ())| pending)
 }
 
-async fn wait_for_adoption_with(
+async fn wait_for_adoption_with<T: Send>(
     parent: &Context,
     payload: PluginPayload,
-    on_admit: impl FnOnce(FiberHandle) -> Result<(), crate::GenerationClosed> + Send,
-) -> Result<PendingAdoption, LifecycleError> {
+    on_admit: impl FnOnce(FiberHandle) -> Result<T, crate::GenerationClosed> + Send,
+) -> Result<(PendingAdoption, T), LifecycleError> {
     let id = FiberId(allocate(&NEXT_FIBER));
     let context = parent
         .try_with_child_event_scope()
@@ -449,9 +474,7 @@ async fn wait_for_adoption_with(
         fiber.request_stop();
     }
     runtime.executor.spawn(driver::run(fiber.clone(), receive));
-    if admitted.is_err() {
-        return Err(LifecycleError::Closing);
-    }
+    let admitted = admitted.map_err(|_| LifecycleError::Closing)?;
 
     // 交付入口始终持有 PendingAdoption。等待被取消时，终止仍由仲裁器推进。
     let state = wait
@@ -468,5 +491,5 @@ async fn wait_for_adoption_with(
     if state.state == FiberState::Disposed {
         return Err(LifecycleError::Closing);
     }
-    Ok(pending)
+    Ok((pending, admitted))
 }

@@ -81,7 +81,7 @@ async fn configuration_fence_rechecks_live_registrations_after_prepare_and_veto_
     let before = owner.state();
     let candidate = owner.prepare_update::<Manager>(vec!["new".into()]).unwrap();
     registrations.lock().unwrap().insert("new".into()); // Conflict arises after preparation.
-    let result = owner.update(candidate).await.unwrap();
+    let result = owner.update_prepared(candidate).await.unwrap();
     assert!(result.into_committed().is_err());
     assert_eq!(owner.state().generation_id, before.generation_id);
     assert_eq!(owner.state().config_revision, before.config_revision);
@@ -97,7 +97,7 @@ async fn configuration_fence_rechecks_live_registrations_after_prepare_and_veto_
     assert_eq!(checks.load(Ordering::SeqCst), 1);
     registrations.lock().unwrap().clear();
     owner
-        .update(owner.prepare_update::<Manager>(vec!["new".into()]).unwrap())
+        .update_prepared(owner.prepare_update::<Manager>(vec!["new".into()]).unwrap())
         .await
         .unwrap()
         .into_committed()
@@ -115,7 +115,7 @@ async fn configuration_fence_rechecks_live_registrations_after_prepare_and_veto_
     owner.restart().await.unwrap();
     assert!(reference.snapshot().is_err());
     owner
-        .update(
+        .update_prepared(
             owner
                 .prepare_update::<Manager>(vec!["again".into()])
                 .unwrap(),

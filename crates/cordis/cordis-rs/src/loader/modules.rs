@@ -140,7 +140,7 @@ impl PluginModule {
                     let prepared = live
                         .prepare_update::<P>(&id, revision, config)
                         .map_err(|e| ModuleError::Configuration(e.to_string()))?;
-                    Ok(live.update(prepared).await?)
+                    Ok(live.update_prepared(prepared).await?)
                 })
             }),
         }
@@ -188,7 +188,7 @@ impl PluginModule {
                     let prepared = live
                         .prepare_update::<P>(&id, revision, config)
                         .map_err(|e| ModuleError::Configuration(e.to_string()))?;
-                    Ok(live.update(prepared).await?)
+                    Ok(live.update_prepared(prepared).await?)
                 })
             }),
         }

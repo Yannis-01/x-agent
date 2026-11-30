@@ -104,7 +104,7 @@ async fn provider(context: &Context) -> cordis_rs::FiberHandle {
 #[tokio::test]
 async fn declared_config_is_per_consumer_and_merges_between_parent_and_local_layers() {
     let runtime = Runtime::new(tokio::runtime::Handle::current());
-    let context = runtime.context().with_service_intercept::<Model>(Layer {
+    let context = runtime.context().intercept::<Model>(Layer {
         name: "parent",
         limit: Some(3),
     });
@@ -155,7 +155,7 @@ async fn declared_config_is_per_consumer_and_merges_between_parent_and_local_lay
             limit: 9
         }
     );
-    let caller = first_contexts.lock().unwrap()[0].with_service_intercept::<Model>(Layer {
+    let caller = first_contexts.lock().unwrap()[0].intercept::<Model>(Layer {
         name: "local",
         limit: None,
     });
@@ -222,7 +222,7 @@ async fn changed_dependency_configuration_restarts_even_when_update_control_requ
         })
         .unwrap();
     consumer
-        .update(change)
+        .update_prepared(change)
         .await
         .unwrap()
         .into_committed()

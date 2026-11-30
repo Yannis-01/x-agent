@@ -17,7 +17,7 @@ ROOT = DEFAULT_ROOT
 
 # Manual review input, not a generated report. No command auto-updates this value.
 # Inspect the implementation and affected regressions before changing it.
-REVIEWED_NATIVE_SOURCE_TREE = "0bb14e887918dc0810b2c515610847818d97227ef8c3abf34a1561aa34281961"
+REVIEWED_NATIVE_SOURCE_TREE = "e2fcc9a1bf38182bf8353f1619a65cccc75fc7366cc34aebd8f421b14d6a3b01"
 
 
 def native_source_tree(root: pathlib.Path) -> str:
@@ -48,8 +48,8 @@ def review(ids, notes, tests='', gap=''):
 
 # One explicit review per current behavior API.
 review('PluginRunContext::publish_events',
-       '宿主在业务 apply 前选用后，后续普通监听和 typed/any 检查在注册调用时公开；服务仍待 apply 成功提交。默认 native 模式仍事务发布。公开监听保留同一 generation、once、scope、取消与清理责任；apply 失败或 owner 卸载撤销，不创建旁路 Runtime。',
-       'live_events.rs|prepared_dispatch.rs|staged_events.rs', '这是 Rust 宿主选择 TS ctx.on 发布时机的适配入口，TS 没有同名方法。DSH Host 自动选用，普通插件不需要调用。')
+       '普通 plugin 在业务 apply 前自动选用，普通监听和 typed/any 检查在注册调用时公开；服务仍待 apply 成功提交。显式 PreparedPlugin 装配默认保留事务发布，高级宿主可主动选用此规则。公开监听保留同一 generation、once、scope、取消与清理责任；apply 失败或 owner 卸载撤销，不创建旁路 Runtime。',
+       'live_events.rs|prepared_dispatch.rs|staged_events.rs', '这是框架内部的发布协调入口，TS 没有同名方法。普通 plugin 由 Core 自动选用；显式候选宿主按需选择，普通插件作者无需调用。')
 
 review('FiberHandle::effect_scope|PluginRunContext::effect_scope',
        '保留稳定 Fiber 的自定义 effect 所有权，不固定到旧一次运行。Pending 可登记清理，依赖恢复重应用时保留；下一次卸载或最终停止时清理。旧运行 Context 的服务、发布和任务权限不会复活。',
@@ -144,7 +144,7 @@ review('Context::with_intercept|Context::intercepts|PluginRunContext::with_inter
        'unit/service/tests.rs', '原始类型读取会过滤不匹配的 T；需要类型检查和合并时使用 InterceptedService 与 resolve_intercept。')
 
 review('Context::query',
-       '按顺序查询；None 继续，Some 立即返回，错误立即结束。 发送前检查见 on_dispatch；Context 正常调用先检查再选择监听，显式快照保留创建时选择的监听和检查。 默认事务模式下，本次运行自己的 Context 可使用尚未公开的监听和检查，其他运行看不到；宿主选用 publish_events 后，后续注册立即公开。提交时按注册编号去重，已消费 once 不会恢复，移除候选也会释放旧快照捕获的回调。',
+       '按顺序查询；None 继续，Some 立即返回，错误立即结束。 发送前检查见 on_dispatch；Context 正常调用先检查再选择监听，显式快照保留创建时选择的监听和检查。 普通 plugin 的监听和检查在注册时公开。显式候选的事务模式下，本次运行自己的 Context 可使用尚未公开的项，其他运行看不到；高级宿主可选用 publish_events 改为即时公开。提交时按注册编号去重，已消费 once 不会恢复，移除候选也会释放旧快照捕获的回调。',
        'unit/event/tests.rs|events_compatibility.rs|dispatch_policy.rs|staged_events.rs|unit/event/local_publication.rs', 'Some(false) 也是有效回答。TS 的返回值判断规则由 serial/bail 适配；Rust 按回调角色选择调用方式。')
 
 review('Listener::responder',
@@ -233,15 +233,27 @@ review('FiberHandle::restart',
 
 review('FiberHandle::prepare_update|PreparedPlugin::prepare|Plugin::prepare|Plugin::name',
        '接收插件前读取名称和身份，准备配置并检查依赖；panic 转为错误，拒绝空名称、无效声明和错误配置。prepare_update 保存配置修订号。',
-       'lifecycle/preparation_boundaries.rs|lifecycle/configuration.rs', 'prepare 同步执行，早于等待服务依赖。结构化配置错误和转换可使用 SDK 的 ConfigSchema；不执行 JS StandardSchema 对象，也没有依赖就绪后再调用的 TS config hook。')
+       'lifecycle/preparation_boundaries.rs|lifecycle/configuration.rs', 'prepare 同步执行，早于等待服务依赖。结构化配置错误和转换可使用 SDK 的 ConfigSchema；不执行 JS StandardSchema 对象，依赖就绪后的通用解析由 InternalConfig 与声明的配置协议处理。')
 
 review('Plugin::inject',
        '接收插件前读取名称和身份，准备配置并检查依赖；panic 转为错误，拒绝空名称、无效声明和错误配置。prepare_update 保存配置修订号。 默认返回 InjectSpec::none()，没有依赖时可以省略实现；FunctionPlugin 通过既有 builder 声明依赖。',
-       'lifecycle/preparation_boundaries.rs|lifecycle/configuration.rs|author_primitives.rs', 'prepare 同步执行，早于等待服务依赖。结构化配置错误和转换可使用 SDK 的 ConfigSchema；不执行 JS StandardSchema 对象，也没有依赖就绪后再调用的 TS config hook。')
+       'lifecycle/preparation_boundaries.rs|lifecycle/configuration.rs|author_primitives.rs', 'prepare 同步执行，早于等待服务依赖。结构化配置错误和转换可使用 SDK 的 ConfigSchema；不执行 JS StandardSchema 对象，依赖就绪后的通用解析由 InternalConfig 与声明的配置协议处理。')
 
-review('FiberHandle::update|PluginRunContext::on_update|UpdatePreview::previous|UpdatePreview::candidate',
+review('FiberHandle::update_prepared|PluginRunContext::on_update|UpdatePreview::previous|UpdatePreview::candidate',
        '修订检查、释放锁后控制审查、目标漂移重审；否决不提交；Keep 更新权威输入，依赖声明变化强制 Restart。',
        'configuration_live.rs|lifecycle/configuration.rs|lifecycle/convergence.rs', '不是 TS next/noSave middleware；typed preview 同时校验 Plugin TypeId 与 Input。')
+
+review('FiberHandle::update',
+       '普通更新接收插件类型与原始配置，同步准备并捕获本实例当前配置修订，再立即开始同一更新命令。返回等待拥有句柄，丢弃等待不取消已开始的提交；准备错误与提交错误分别保留，提交结果仍区分 Committed/Vetoed、提交后启动失败与结果未知。需要先审查候选时使用 update_prepared。',
+       'author_primitives.rs|configuration_live.rs|lifecycle/configuration.rs', 'Rust 用插件泛型确定配置类型；当前更新控制仍是 typed preview/Keep/Restart，不执行 TS next/noSave middleware。')
+
+review('loader::LiveLoader::update',
+       '接收加载项 key、预期修订及原始配置，调用同一个候选校验和提交实现。原始非 Send 配置同步准备，不进入工作任务；运行中、禁用项与 Pending 项继续保留原定义、修订检查和失败结果。未进入命令队列的等待被丢弃不会提交，入队后沿用加载器结果未知与 refresh 规则。',
+       'loader_live.rs', 'Loader 管理操作需要显式 key 和预期修订；预审候选使用 prepare_update/update_prepared。')
+
+review('Plugin::config_protocol|ConfigProtocol::new|ConfigProtocol::with_metadata',
+       '插件在定义上声明可选的原始配置解析、输入投影及 schema 元数据。普通 plugin 安装通过同一个 PreparedPlugin 构造保留声明，准备声明发生 panic 时作为 PreparationError 返回且不登记实例。解析器仍接收真实插件定义，投影必须保留输入 Arc 身份；不增加全体 Config 的 Clone/Send/Serialize 约束。Loader 可以显式覆盖候选协议。',
+       'author_primitives.rs|config_protocol.rs', 'Rust schema 元数据是作者显式提供的值，不推测类型字段或执行 JS schema 对象。')
 
 review('PluginRunContext::on_update_decision',
        '修订检查、释放锁后控制审查、目标漂移重审；否决不提交；Keep 更新权威输入，依赖声明变化强制 Restart。 固定 DSH 的 internal/config 校验可在此读取准备后候选，重查运行时登记名称；冲突否决保留旧输入、修订和一次运行，重启撤回旧预审。',
@@ -305,7 +317,7 @@ review('ServicePublication::set|ServicePublication::refresh',
        '不提供任意筛选后跨多个提供方通知，或 TS internal/set/get 的通用中间件。')
 
 review('PluginRunContext::on_listen',
-       '四类检查共用回调存储、登记准入和资源撤销；指定事件和通用检查共用筛选实现，保留各自请求类型及索引。先判断旧检查能否取得调用资格，再判断递归；已撤销和 once 已消费的检查不阻止重入，仍有效的递归检查拒绝。为指定事件登记同步检查，可拒绝注册或替换回调和选项。按范围、优先级和 prepend 排序；提交前仅本次运行可见。停止后拒绝新检查，等待已开始的检查完成；panic 和递归注册返回错误。 默认事务模式下，本次运行自己的 Context 可使用尚未公开的监听和检查，其他运行看不到；宿主选用 publish_events 后，后续注册立即公开。提交时按注册编号去重，已消费 once 不会恢复，移除候选也会释放旧快照捕获的回调。 检查现在可 wrap/wrap_async 包装回调并保留返回值、错误及 next；显式异步包装会提升同步回调的执行形态。takeover 返回替代 disposer 后短路后续检查和默认登记；通过 request.owner 保持原调用方的资源归属。允许不同事件的有界转注册，同事件递归仍拒绝。',
+       '四类检查共用回调存储、登记准入和资源撤销；指定事件和通用检查共用筛选实现，保留各自请求类型及索引。先判断旧检查能否取得调用资格，再判断递归；已撤销和 once 已消费的检查不阻止重入，仍有效的递归检查拒绝。为指定事件登记同步检查，可拒绝注册或替换回调和选项。按范围、优先级和 prepend 排序；显式候选的事务模式在提交前仅本次运行可见。停止后拒绝新检查，等待已开始的检查完成；panic 和递归注册返回错误。 普通 plugin 的监听和检查在注册时公开。显式候选的事务模式下，本次运行自己的 Context 可使用尚未公开的项，其他运行看不到；高级宿主可选用 publish_events 改为即时公开。提交时按注册编号去重，已消费 once 不会恢复，移除候选也会释放旧快照捕获的回调。 检查现在可 wrap/wrap_async 包装回调并保留返回值、错误及 next；显式异步包装会提升同步回调的执行形态。takeover 返回替代 disposer 后短路后续检查和默认登记；通过 request.owner 保持原调用方的资源归属。允许不同事件的有界转注册，同事件递归仍拒绝。',
        'listener_policy.rs|revoked_checks.rs|staged_events.rs|unit/event/local_publication.rs|control_primitives.rs',
        '接管者负责用原 owner 管理替代资源，并按原 options 实现定制注册的 once/scope 规则；框架不另行执行被替换的默认注册。')
 
@@ -413,7 +425,7 @@ review('ServiceRef::caller|ServiceRef::provider|ServiceRef::call|ServiceRef::cal
        '显式绑定获取时的服务值、调用方 Context 与提供服务的插件身份；插件引用在 generation 结束后拒绝新调用，服务不隐式重绑定全局 Context。',
        'service_calls.rs', '替换为新 Arc 后已取得的 ServiceRef 仍指向旧值；已开始的 async call 需要调用方任务/取消协议管理，不自动复刻 JS Proxy。')
 
-review('Context::with_service_intercept|PluginRunContext::with_service_intercept|Context::resolve_intercept|ServiceRef::resolve_config|InterceptedService::merge',
+review('Context::resolve_intercept|ServiceRef::resolve_config|InterceptedService::merge',
        '关联 Intercept 类型保证写入类型；解析检查全部层并按 base→父→子→head 合并，错误类型含实际/期望类型诊断，merge 在释放锁后执行。',
        'service_calls.rs', '合并由 Service 实现明确策略；动态 JS 属性 shallow merge、Inject metadata、自动 callable/prototype 仍需原生协议。')
 
@@ -499,7 +511,7 @@ review('FiberHandle::dispose_report',
        'graceful_retirement.rs|hot_swap.rs', '无界或不配合的原生工作不会被安全抢占；宿主预算/Worker 隔离负责强制终止。')
 
 review('Context::query_with|Context::query_sync_with',
-       '原生 query 先取得 responder claim，再释放锁后调用接受谓词，Some(false) 可作为回答；同步入口不轮询异步 responder。适配器用谓词表达 TS bail 值域。 发送前检查见 on_dispatch；Context 正常调用先检查再选择监听，显式快照保留创建时选择的监听和检查。 默认事务模式下，本次运行自己的 Context 可使用尚未公开的监听和检查，其他运行看不到；宿主选用 publish_events 后，后续注册立即公开。提交时按注册编号去重，已消费 once 不会恢复，移除候选也会释放旧快照捕获的回调。',
+       '原生 query 先取得 responder claim，再释放锁后调用接受谓词，Some(false) 可作为回答；同步入口不轮询异步 responder。适配器用谓词表达 TS bail 值域。 发送前检查见 on_dispatch；Context 正常调用先检查再选择监听，显式快照保留创建时选择的监听和检查。 普通 plugin 的监听和检查在注册时公开。显式候选的事务模式下，本次运行自己的 Context 可使用尚未公开的项，其他运行看不到；高级宿主可选用 publish_events 改为即时公开。提交时按注册编号去重，已消费 once 不会恢复，移除候选也会释放旧快照捕获的回调。',
        'events_compatibility.rs|dispatch_policy.rs|staged_events.rs|unit/event/local_publication.rs', '')
 
 review('EventDispatch::query_with|EventDispatch::query_sync_with',
@@ -578,12 +590,12 @@ review('loader::LiveLoader::insert|loader::LiveLoader::enable|loader::LiveLoader
        '请求的命令与回执在同一入口创建；递归判定仍先于关闭检查，错误优先级不变。父插件拥有实际子插件。工作任务按接收顺序修改，跨 await 不持锁；取消调用者等待不撤销已接收的操作。入队前的递归拒绝和入队后结果未知分别返回。重启或停止等待中断会推进修订并要求确认；删除再同名创建也不能接收旧请求。禁用保存已准备配置，重新启用保留定义身份；close 先请求全部停止再等待，并逐项报告清理失败。',
        'loader_live.rs', 'disable/remove/close 请求立即停止，运行中配置更新沿用 Fiber 规则；需要旧调用完成后退出或先准备新版再切路由时使用 ServiceSlot。实例快照可能是 Pending/Failed，不能把返回句柄当作启动健康。')
 
-review('loader::LiveLoader::prepare_update|loader::LiveLoader::update|loader::LiveLoader::refresh',
+review('loader::LiveLoader::prepare_update|loader::LiveLoader::update_prepared|loader::LiveLoader::refresh',
        '准备过程同步调用原插件校验，原始 Rc 等非 Send 配置不进入工作任务。候选绑定加载器、key、修订及原生 Fiber 配置修订；拒绝跨加载器、类型错误和旧候选。拒绝更新不修改保存配置；已提交后错误与结果未知分开处理，未知结果要求 refresh 后再准备新候选。',
        'loader_live.rs', '已验证校验失败、否决、竞争、禁用配置、依赖等待和取消等待；从自身事件回调请求更新、重启和停用，分别复现结果未知后确认与恢复。入队前拒绝、入队后中断及丢失回复另有 5 个单元测试。目录反射直接修改同一 Fiber 不属于此控制器的配置管理约定；执行器已经停止时，refresh 仍可报错，不能自动推断已提交。')
 
 review('PluginRunContext::on_dispatch',
-       '四类检查共用回调存储、登记准入和资源撤销；指定事件和通用检查共用筛选实现，保留各自请求类型及索引。先判断旧检查能否取得调用资格，再判断递归；已撤销和 once 已消费的检查不阻止重入，仍有效的递归检查拒绝。按事件类型登记发送前的同步检查，可读取调用方、发送方式和参数，并明确替换参数。先释放内部锁；错误、panic 和递归分别返回。检查遵守作用范围、优先级、once、原子发布和卸载等待。正常 Context 调用在检查后选择监听，旧 EventDispatch 保留原来的监听和检查快照。 默认事务模式下，本次运行自己的 Context 可使用尚未公开的监听和检查，其他运行看不到；宿主选用 publish_events 后，后续注册立即公开。提交时按注册编号去重，已消费 once 不会恢复，移除候选也会释放旧快照捕获的回调。',
+       '四类检查共用回调存储、登记准入和资源撤销；指定事件和通用检查共用筛选实现，保留各自请求类型及索引。先判断旧检查能否取得调用资格，再判断递归；已撤销和 once 已消费的检查不阻止重入，仍有效的递归检查拒绝。按事件类型登记发送前的同步检查，可读取调用方、发送方式和参数，并明确替换参数。先释放内部锁；错误、panic 和递归分别返回。检查遵守作用范围、优先级、once、原子发布和卸载等待。正常 Context 调用在检查后选择监听，旧 EventDispatch 保留原来的监听和检查快照。 普通 plugin 的监听和检查在注册时公开。显式候选的事务模式下，本次运行自己的 Context 可使用尚未公开的项，其他运行看不到；高级宿主可选用 publish_events 改为即时公开。提交时按注册编号去重，已消费 once 不会恢复，移除候选也会释放旧快照捕获的回调。',
        'dispatch_policy.rs|request_identity.rs|revoked_checks.rs|staged_events.rs|unit/event/local_publication.rs', '调用方和路由只读；返回其他调用保存的请求会被拒绝。不复制 JS 任意 this 或可变参数数组。')
 
 review('DispatchRequest::context|DispatchRequest::routing|DispatchRequest::mode|DispatchRequest::args|DispatchRequest::with_args',
@@ -591,7 +603,7 @@ review('DispatchRequest::context|DispatchRequest::routing|DispatchRequest::mode|
        'dispatch_policy.rs|request_identity.rs|revoked_checks.rs', '调用方和路由只读；返回其他调用保存的请求会被拒绝。不复制 JS 任意 this 或可变参数数组。')
 
 review('PluginRunContext::on_any_dispatch',
-       '四类检查共用回调存储、登记准入和资源撤销；指定事件和通用检查共用筛选实现，保留各自请求类型及索引。先判断旧检查能否取得调用资格，再判断递归；已撤销和 once 已消费的检查不阻止重入，仍有效的递归检查拒绝。单个检查可以接收所有事件。按 Rust 类型读取和替换参数，替换时保持原事件、参数类型和调用身份。与指定事件的检查一起排序，遵守一次执行、作用范围、发布和退出等待；不会占用用户事件名称。 默认事务模式下，本次运行自己的 Context 可使用尚未公开的监听和检查，其他运行看不到；宿主选用 publish_events 后，后续注册立即公开。提交时按注册编号去重，已消费 once 不会恢复，移除候选也会释放旧快照捕获的回调。',
+       '四类检查共用回调存储、登记准入和资源撤销；指定事件和通用检查共用筛选实现，保留各自请求类型及索引。先判断旧检查能否取得调用资格，再判断递归；已撤销和 once 已消费的检查不阻止重入，仍有效的递归检查拒绝。单个检查可以接收所有事件。按 Rust 类型读取和替换参数，替换时保持原事件、参数类型和调用身份。与指定事件的检查一起排序，遵守一次执行、作用范围、发布和退出等待；不会占用用户事件名称。 普通 plugin 的监听和检查在注册时公开。显式候选的事务模式下，本次运行自己的 Context 可使用尚未公开的项，其他运行看不到；高级宿主可选用 publish_events 改为即时公开。提交时按注册编号去重，已消费 once 不会恢复，移除候选也会释放旧快照捕获的回调。',
        'any_dispatch_policy.rs|revoked_checks.rs|internal_dispatch.rs|staged_events.rs|unit/event/local_publication.rs', '只有主动使用这个通用检查时才封装参数；仍需要明确写出要处理的 Rust 参数类型。固定 DSH 的沙箱切换否决通过 on_any_dispatch 结合 prepare_dispatch 在业务提交前执行，按实际会话身份过滤；这不是同名 JS 元事件协议。')
 
 review('AnyDispatchRequest::event_name|AnyDispatchRequest::is_event|AnyDispatchRequest::context|AnyDispatchRequest::routing|AnyDispatchRequest::mode|AnyDispatchRequest::args|AnyDispatchRequest::with_args',
@@ -599,7 +611,7 @@ review('AnyDispatchRequest::event_name|AnyDispatchRequest::is_event|AnyDispatchR
        'any_dispatch_policy.rs|revoked_checks.rs|internal_dispatch.rs', '只有主动使用这个通用检查时才封装参数；仍需要明确写出要处理的 Rust 参数类型。固定 DSH 的沙箱切换否决通过 on_any_dispatch 结合 prepare_dispatch 在业务提交前执行，按实际会话身份过滤；这不是同名 JS 元事件协议。')
 
 review('PluginRunContext::on_any_listen',
-       '四类检查共用回调存储、登记准入和资源撤销；指定事件和通用检查共用筛选实现，保留各自请求类型及索引。先判断旧检查能否取得调用资格，再判断递归；已撤销和 once 已消费的检查不阻止重入，仍有效的递归检查拒绝。统一检查普通监听的注册，可以拒绝注册、修改选项，或替换类型正确的回调。不能替换注册者、事件类型和请求身份；单独存储通用检查，不占用用户事件名称。 默认事务模式下，本次运行自己的 Context 可使用尚未公开的监听和检查，其他运行看不到；宿主选用 publish_events 后，后续注册立即公开。提交时按注册编号去重，已消费 once 不会恢复，移除候选也会释放旧快照捕获的回调。 检查现在可 wrap/wrap_async 包装回调并保留返回值、错误及 next；显式异步包装会提升同步回调的执行形态。takeover 返回替代 disposer 后短路后续检查和默认登记；通过 request.owner 保持原调用方的资源归属。允许不同事件的有界转注册，同事件递归仍拒绝。',
+       '四类检查共用回调存储、登记准入和资源撤销；指定事件和通用检查共用筛选实现，保留各自请求类型及索引。先判断旧检查能否取得调用资格，再判断递归；已撤销和 once 已消费的检查不阻止重入，仍有效的递归检查拒绝。统一检查普通监听的注册，可以拒绝注册、修改选项，或替换类型正确的回调。不能替换注册者、事件类型和请求身份；单独存储通用检查，不占用用户事件名称。 普通 plugin 的监听和检查在注册时公开。显式候选的事务模式下，本次运行自己的 Context 可使用尚未公开的项，其他运行看不到；高级宿主可选用 publish_events 改为即时公开。提交时按注册编号去重，已消费 once 不会恢复，移除候选也会释放旧快照捕获的回调。 检查现在可 wrap/wrap_async 包装回调并保留返回值、错误及 next；显式异步包装会提升同步回调的执行形态。takeover 返回替代 disposer 后短路后续检查和默认登记；通过 request.owner 保持原调用方的资源归属。允许不同事件的有界转注册，同事件递归仍拒绝。',
        'any_listener_policy.rs|revoked_checks.rs|staged_events.rs|unit/event/local_publication.rs|control_primitives.rs',
        '接管者负责用原 owner 管理替代资源，并按原 options 实现定制注册的 once/scope 规则；框架不另行执行被替换的默认注册。')
 
@@ -778,11 +790,11 @@ review('loader::ConfigTreePlugin::new',
        'loader_configuration.rs|loader_review_regressions.rs', '以类型化回调表达条件，不执行 JS 表达式字符串；此处 Rust 回归不等于全部 TS Loader 语义证明。')
 
 review('Context::notify_serial',
-       '选择监听后释放内部锁，按顺序等待通知回调完成。回调创建、轮询、参数复制和析构发生 panic 时转为错误，并汇总失败。 发送前检查见 on_dispatch；Context 正常调用先检查再选择监听，显式快照保留创建时选择的监听和检查。 默认事务模式下，本次运行自己的 Context 可使用尚未公开的监听和检查，其他运行看不到；宿主选用 publish_events 后，后续注册立即公开。提交时按注册编号去重，已消费 once 不会恢复，移除候选也会释放旧快照捕获的回调。',
+       '选择监听后释放内部锁，按顺序等待通知回调完成。回调创建、轮询、参数复制和析构发生 panic 时转为错误，并汇总失败。 发送前检查见 on_dispatch；Context 正常调用先检查再选择监听，显式快照保留创建时选择的监听和检查。 普通 plugin 的监听和检查在注册时公开。显式候选的事务模式下，本次运行自己的 Context 可使用尚未公开的项，其他运行看不到；高级宿主可选用 publish_events 改为即时公开。提交时按注册编号去重，已消费 once 不会恢复，移除候选也会释放旧快照捕获的回调。',
        'unit/event/tests.rs|unit/event/tests/dispatch_isolation.rs|dispatch_policy.rs|staged_events.rs|unit/event/local_publication.rs', 'TS emit 不等待 Promise 完成；需要相近的立即通知行为时看 emit_now。当前入口的完成和报错时点不同。')
 
 review('Context::select',
-       '检查事件类型和范围后取得监听快照；释放内部锁后排序并执行。TargetAndAncestors 向目标和父级选择，Subtree 向目标和后代选择，两者都包含全局监听并检查范围来源。已失效或已执行过的 once 不会再次执行。 发送前检查见 on_dispatch；Context 正常调用先检查再选择监听，显式快照保留创建时选择的监听和检查。 默认事务模式下，本次运行自己的 Context 可使用尚未公开的监听和检查，其他运行看不到；宿主选用 publish_events 后，后续注册立即公开。提交时按注册编号去重，已消费 once 不会恢复，移除候选也会释放旧快照捕获的回调。',
+       '检查事件类型和范围后取得监听快照；释放内部锁后排序并执行。TargetAndAncestors 向目标和父级选择，Subtree 向目标和后代选择，两者都包含全局监听并检查范围来源。已失效或已执行过的 once 不会再次执行。 发送前检查见 on_dispatch；Context 正常调用先检查再选择监听，显式快照保留创建时选择的监听和检查。 普通 plugin 的监听和检查在注册时公开。显式候选的事务模式下，本次运行自己的 Context 可使用尚未公开的项，其他运行看不到；高级宿主可选用 publish_events 改为即时公开。提交时按注册编号去重，已消费 once 不会恢复，移除候选也会释放旧快照捕获的回调。',
        'events_compatibility.rs|unit/event/tests.rs|event_subtree.rs|dispatch_policy.rs|staged_events.rs|unit/event/local_publication.rs', '快照长度不随退出自动变化，可以用 filter 筛选注册信息。发送检查由 on_dispatch/on_any_dispatch 提供；不接收外部 JS 回调数组，各调用方式只处理对应角色。')
 
 review('FiberHandle::settle',
@@ -798,7 +810,7 @@ review('Dispatch::args|Dispatch::listeners|Dispatch::len|Dispatch::is_empty|Disp
        'ts_primitives.rs|admitted_notifications.rs|event_invocation.rs', '快照为单次消费的类型化对象，不是任意 JS 回调数组。短时持有；等待捕获 owner 退出会等待自身。模式在准备时固定，错误调用返回 WrongMode。')
 
 review('PluginRunContext::on|PluginRunContext::once',
-       '同一个 on 入口注册普通同步、异步或带 next 的监听，once 复用相同登记/撤销责任。普通监听参与 emit/parallel/serial/bail；通知忽略返回值，waterfall 的普通返回值可短路。 默认在 apply 提交后公开，宿主选用 publish_events 时注册即公开；两种方式均绑定原 owner 清理。只传 Listener；默认选项由框架补齐，定制设置写在 listener.options(options)，once 保留其余设置并强制单次。',
+       '同一个 on 入口注册普通同步、异步或带 next 的监听，once 复用相同登记/撤销责任。普通监听参与 emit/parallel/serial/bail；通知忽略返回值，waterfall 的普通返回值可短路。 普通 plugin 注册即公开；显式候选装配默认在 apply 提交后公开，也可由高级宿主选用即时公开；两种方式均绑定原 owner 清理。只传 Listener；默认选项由框架补齐，定制设置写在 listener.options(options)，once 保留其余设置并强制单次。',
        'ts_primitives.rs|author_primitives.rs', '回调类型显式区分同步、异步和 middleware。bail 用 BailResult 区分同步值与已经启动的 Promise；middleware 使用 waterfall。')
 
 review('Listener::new|Listener::sync',
@@ -842,8 +854,8 @@ review('Dispatch::waterfall',
        'ts_primitives.rs|async_primitives.rs|event_invocation.rs', '老 observer 没有类型化输出，明确报错；可用 Listener::new/sync 和 Option 输出表达 undefined。terminal 使用 Fn + Sync 支持重复调用；DSH Host 的 FnOnce terminal 由适配层保留单次策略。保存续链仍会保留未调用监听的 owner；不要持有它等待这些 owner 退出。')
 
 review('Context::plugin|PluginRunContext::plugin|Context::inject|PluginRunContext::inject',
-       '普通挂载接收 Plugin 与原始配置，内部 prepare 并立即开始安装；返回 Future 拥有等待，不借用发起 Context 或 inject 的名字，放弃等待不取消已开始的安装。Context 创建独立实例，PluginRunContext 创建附属实例。inject 组合相同函数插件和类型化依赖，依赖失效后重应用。等待启动会抛出 ActivationFailed，Pending 保留可检查句柄。',
-       'ts_primitives.rs|async_primitives.rs', 'PreparedPlugin/mount/spawn 仍作为高级装配入口保留；不执行 JS 插件。')
+       '普通挂载接收 Plugin 与原始配置，内部 prepare、保留 Plugin::config_protocol 声明并立即开始安装，监听在 apply 登记时即公开；返回 Future 拥有等待，不借用发起 Context 或 inject 的名字，放弃等待不取消已开始的安装。Context 创建独立实例，PluginRunContext 创建附属实例。inject 组合相同函数插件和类型化依赖，依赖失效后重应用。等待启动会抛出 ActivationFailed，Pending 保留可检查句柄。',
+       'ts_primitives.rs|async_primitives.rs|live_events.rs', 'PreparedPlugin/mount/spawn 仍作为高级装配入口保留；不执行 JS 插件。')
 
 review('FiberHandle::ready',
        '等待当前启动或生命周期操作完成；失败返回 ActivationFailed 并保留原始 FiberFailure，Pending 返回快照。管理端需要检查失败快照时使用 settle。',
@@ -876,7 +888,7 @@ review('ConfigValue::with_projection|ConfigValue::projection',
 
 review('ConfigNext::call',
        '同步且仅一次的配置解析 continuation，在框架释放锁后执行并保留已绑定回调资格。跨线程拒绝；中间件返回后失效。弱引用防止保存未调用 next 时钉住后续 owner。',
-       'config_protocol.rs', '')
+       'config_protocol.rs', '当前同线程、单次和回调结束失效是实现选择；与 TS 普通 waterfall 的共享游标及重复 terminal 有差异，见 CORDIS-FU-017。')
 
 review('ConfigRequest::target|ConfigRequest::phase|ConfigRequest::raw|ConfigRequest::current|ConfigRequest::next',
        '提供目标 Fiber、Apply/Update/Preview 阶段、可选原始输入与已提交输入。next 仅在回调期间有效。Apply 不复用旧的已释放 activation；不授予类型之外的动态修改权。',

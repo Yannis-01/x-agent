@@ -27,7 +27,7 @@
 框架捕获 panic 的处理依赖 Rust 的 unwind（展开）模式。本项目使用该模式；若宿主编译时选择 `panic=abort`，Rust 会直接结束进程，无法继续执行框架清理。
 
 - `scope.plugin(plugin, config)` 启动附属插件并内部完成配置准备。父插件结束时会等待它停止和清理。
-- `context.spawn()` 启动独立插件。调用者负责决定它什么时候停止。
+- 根 `Context::plugin(plugin, config)` 启动独立插件；运行上下文的同名入口启动附属插件。显式候选宿主保留 `spawn/mount`。
 - 丢弃 `FiberHandle` 不等于卸载插件；需要显式请求停止并等待完成。
 
 业务插件放在 `crates/core/plugins/<业务域>/<L2>/` 时，Cordis 适配代码统一写在 `src/plugin.rs`。工具、模型、存储的业务代码继续放在自己的模块。
@@ -151,7 +151,7 @@ waterfall 的 EventNext 拥有续链，run 调用即启动，返回 Future 不�
 
 配置先 prepare，再交给运行中的插件。配置输入不必强行满足 Send/Sync；真正跨任务传递的值才需要这些约束。
 
-`sdk::validation::ConfigSchema` 为配置校验提供明确的适配入口。`new(check)` 接收 Rust 校验和转换函数，`prepare(plugin, raw)` 把成功结果交给原插件准备，`prepare_update::<P>(&fiber, raw)` 沿用原更新流程。它不包装成另一个插件，也不改变原插件身份。
+`sdk::validation::ConfigSchema` 为配置校验提供明确的适配入口。`new(check)` 接收 Rust 校验和转换函数，通常在 `Plugin::prepare` 中调用 `validate(raw)`；外部继续使用 `plugin(plugin, config)` 与 `fiber.update::<P>(config)`。需要审查独立候选的宿主可使用 `schema.prepare`、`schema.prepare_update`，并通过 `update_prepared` 提交。它不包装成另一个插件，也不改变原插件身份。
 
 `ValidationError` 保存有顺序的 `ValidationIssue`；每项有说明文字和由字段、数组下标组成的路径。可用于面板展示多个错误，也可以通过 Error 来源读取。校验失败或 panic 不会进入后续准备；失败的配置更新不改动当前配置。不同 Rust 校验库可把自己的错误转换到这里，不需要成为核心依赖。
 

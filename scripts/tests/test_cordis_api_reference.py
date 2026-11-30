@@ -232,6 +232,10 @@ class ApiReferenceTests(unittest.TestCase):
         self.assertEqual(links["PluginRunContext::effect_named"][0][0], "ctx.effect 的可选 label")
         self.assertNotIn("Context::with_event_routing", links)
 
+    def test_ts_badge_must_name_a_real_fixed_release_api(self):
+            with self.assertRaisesRegex(ValueError, "Unknown pinned TS API"):
+                self.validate(ts_links=[dict(rust=["Sample"], ts=[("Context.imaginary", "ctx.imaginary()")])])
+
 
 if __name__ == "__main__":
     unittest.main()

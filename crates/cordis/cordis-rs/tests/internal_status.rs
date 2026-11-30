@@ -78,7 +78,7 @@ async fn committed_transitions_include_old_state_and_terminal_handle_without_dup
         .count();
     let change = fiber.prepare_update::<FunctionPlugin<u32>>(2).unwrap();
     fiber
-        .update(change)
+        .update_prepared(change)
         .await
         .unwrap()
         .into_committed()

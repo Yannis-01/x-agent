@@ -1,7 +1,7 @@
 //! Paired benchmark worker. The parent measures both implementations the same way.
 use cordis_rs::{
     Context, Event, EventRouting, FiberHandle, Listener, ListenerOptions, PluginRunContext,
-    PreparedPlugin, Runtime, Service, sdk::FunctionPlugin,
+    Runtime, Service, sdk::FunctionPlugin,
 };
 use serde_json::{Value, json};
 use std::{
@@ -76,18 +76,15 @@ impl Fixture {
             let saved = Arc::new(std::sync::Mutex::new(None));
             let output = saved.clone();
             let parent = context
-                .spawn(
-                    PreparedPlugin::prepare(
-                        FunctionPlugin::new(
-                            "comparison-owner",
-                            move |scope: PluginRunContext, _: Arc<()>| {
-                                *output.lock().unwrap() = Some(scope);
-                                async { Ok::<_, Infallible>(()) }
-                            },
-                        ),
-                        (),
-                    )
-                    .unwrap(),
+                .plugin(
+                    FunctionPlugin::new(
+                        "comparison-owner",
+                        move |scope: PluginRunContext, _: Arc<()>| {
+                            *output.lock().unwrap() = Some(scope);
+                            async { Ok::<_, Infallible>(()) }
+                        },
+                    ),
+                    (),
                 )
                 .await
                 .unwrap();
@@ -103,18 +100,15 @@ impl Fixture {
         } else if case.starts_with("service_") {
             fibers.push(
                 context
-                    .spawn(
-                        PreparedPlugin::prepare(
-                            FunctionPlugin::new(
-                                "comparison-service",
-                                |scope: PluginRunContext, _: Arc<()>| async move {
-                                    scope.provide(Arc::new(Store { value: 7 })).unwrap();
-                                    Ok::<_, Infallible>(())
-                                },
-                            ),
-                            (),
-                        )
-                        .unwrap(),
+                    .plugin(
+                        FunctionPlugin::new(
+                            "comparison-service",
+                            |scope: PluginRunContext, _: Arc<()>| async move {
+                                scope.provide(Arc::new(Store { value: 7 })).unwrap();
+                                Ok::<_, Infallible>(())
+                            },
+                        ),
+                        (),
                     )
                     .await
                     .unwrap(),
@@ -126,101 +120,90 @@ impl Fixture {
             let export = registration.clone();
             fibers.push(
                 context
-                    .spawn(
-                        PreparedPlugin::prepare(
-                            FunctionPlugin::new(
-                                "comparison-listeners",
-                                move |scope: PluginRunContext, _: Arc<()>| {
-                                    let (count, kind) = (count.clone(), kind.clone());
-                                    let (checked, export) = (checked.clone(), export.clone());
-                                    async move {
-                                        if kind == "event_checked" {
-                                            scope
-                                                .on_any_dispatch(
-                                                    ListenerOptions::global(),
-                                                    move |request| {
-                                                        if request.is_event::<Ping>() {
-                                                            checked.fetch_add(1, Ordering::Relaxed);
-                                                        }
-                                                        Ok(request)
-                                                    },
-                                                )
-                                                .unwrap();
-                                        } else if kind == "registration_checked" {
-                                            *export.lock().unwrap() = Some(scope.clone());
-                                            scope
-                                                .on_any_listen(
-                                                    ListenerOptions::global(),
-                                                    move |request| {
-                                                        if request.is_event::<Ping>() {
-                                                            checked.fetch_add(1, Ordering::Relaxed);
-                                                        }
-                                                        Ok(request)
-                                                    },
-                                                )
-                                                .unwrap();
-                                        }
-                                        for index in 0..listeners {
-                                            let count = count.clone();
-                                            let callback = match kind.as_str() {
-                                                "event_sync" | "event_checked" => {
-                                                    Listener::observer_sync(move |_, value| {
-                                                        count.fetch_add(
-                                                            black_box(value),
-                                                            Ordering::Relaxed,
-                                                        );
-                                                        Ok(())
-                                                    })
-                                                }
-                                                "event_async" => {
-                                                    Listener::observer(move |_, value| {
-                                                        let count = count.clone();
-                                                        async move {
-                                                            count.fetch_add(
-                                                                black_box(value),
-                                                                Ordering::Relaxed,
-                                                            );
-                                                            Ok(())
-                                                        }
-                                                    })
-                                                }
-                                                "query_last" => {
-                                                    Listener::responder(move |_, value| {
-                                                        count.fetch_add(
-                                                            black_box(value),
-                                                            Ordering::Relaxed,
-                                                        );
-                                                        std::future::ready(Ok((index + 1
-                                                            == listeners)
-                                                            .then_some(7)))
-                                                    })
-                                                }
-                                                "waterfall" => {
-                                                    Listener::around(move |_, value, next| {
-                                                        count.fetch_add(
-                                                            black_box(value),
-                                                            Ordering::Relaxed,
-                                                        );
-                                                        Box::pin(async move {
-                                                            Ok(next.run(value).await? + 1)
-                                                        })
-                                                    })
-                                                }
-                                                _ => panic!("unknown case {kind}"),
-                                            };
-                                            scope
-                                                .on::<Ping>(
-                                                    callback.options(ListenerOptions::global()),
-                                                )
-                                                .unwrap();
-                                        }
-                                        Ok::<_, Infallible>(())
+                    .plugin(
+                        FunctionPlugin::new(
+                            "comparison-listeners",
+                            move |scope: PluginRunContext, _: Arc<()>| {
+                                let (count, kind) = (count.clone(), kind.clone());
+                                let (checked, export) = (checked.clone(), export.clone());
+                                async move {
+                                    if kind == "event_checked" {
+                                        scope
+                                            .on_any_dispatch(
+                                                ListenerOptions::global(),
+                                                move |request| {
+                                                    if request.is_event::<Ping>() {
+                                                        checked.fetch_add(1, Ordering::Relaxed);
+                                                    }
+                                                    Ok(request)
+                                                },
+                                            )
+                                            .unwrap();
+                                    } else if kind == "registration_checked" {
+                                        *export.lock().unwrap() = Some(scope.clone());
+                                        scope
+                                            .on_any_listen(
+                                                ListenerOptions::global(),
+                                                move |request| {
+                                                    if request.is_event::<Ping>() {
+                                                        checked.fetch_add(1, Ordering::Relaxed);
+                                                    }
+                                                    Ok(request)
+                                                },
+                                            )
+                                            .unwrap();
                                     }
-                                },
-                            ),
-                            (),
-                        )
-                        .unwrap(),
+                                    for index in 0..listeners {
+                                        let count = count.clone();
+                                        let callback = match kind.as_str() {
+                                            "event_sync" | "event_checked" => {
+                                                Listener::observer_sync(move |_, value| {
+                                                    count.fetch_add(
+                                                        black_box(value),
+                                                        Ordering::Relaxed,
+                                                    );
+                                                    Ok(())
+                                                })
+                                            }
+                                            "event_async" => Listener::observer(move |_, value| {
+                                                let count = count.clone();
+                                                async move {
+                                                    count.fetch_add(
+                                                        black_box(value),
+                                                        Ordering::Relaxed,
+                                                    );
+                                                    Ok(())
+                                                }
+                                            }),
+                                            "query_last" => Listener::responder(move |_, value| {
+                                                count
+                                                    .fetch_add(black_box(value), Ordering::Relaxed);
+                                                std::future::ready(Ok(
+                                                    (index + 1 == listeners).then_some(7)
+                                                ))
+                                            }),
+                                            "waterfall" => {
+                                                Listener::around(move |_, value, next| {
+                                                    count.fetch_add(
+                                                        black_box(value),
+                                                        Ordering::Relaxed,
+                                                    );
+                                                    Box::pin(async move {
+                                                        Ok(next.run(value).await? + 1)
+                                                    })
+                                                })
+                                            }
+                                            _ => panic!("unknown case {kind}"),
+                                        };
+                                        scope
+                                            .on::<Ping>(callback.options(ListenerOptions::global()))
+                                            .unwrap();
+                                    }
+                                    Ok::<_, Infallible>(())
+                                }
+                            },
+                        ),
+                        (),
                     )
                     .await
                     .unwrap(),
@@ -380,19 +363,13 @@ fn empty_definition(cleaned: Arc<AtomicU64>) -> FunctionPlugin<()> {
     )
 }
 async fn empty_plugin(context: &Context, definition: &FunctionPlugin<()>) -> FiberHandle {
-    context
-        .spawn(PreparedPlugin::prepare(definition.clone(), ()).unwrap())
-        .await
-        .unwrap()
+    context.plugin(definition.clone(), ()).await.unwrap()
 }
 async fn empty_owned_plugin(
     scope: &PluginRunContext,
     definition: &FunctionPlugin<()>,
 ) -> FiberHandle {
-    scope
-        .mount(PreparedPlugin::prepare(definition.clone(), ()).unwrap())
-        .await
-        .unwrap()
+    scope.plugin(definition.clone(), ()).await.unwrap()
 }
 
 fn main() {
