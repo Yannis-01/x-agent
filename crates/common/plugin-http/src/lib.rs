@@ -12,7 +12,7 @@ use axum::{
     http::{Method, StatusCode},
     response::{IntoResponse, Response},
 };
-use cordis_rs::{ApplyContext, FiberHandle, FiberState, GenerationCancellation};
+use cordis_rs::{FiberHandle, FiberState, GenerationCancellation, PluginRunContext};
 use std::{
     collections::HashMap,
     convert::Infallible,
@@ -125,7 +125,7 @@ impl HttpRegistrar {
     /// Plugins enforce any resource-specific authorization in their handlers.
     pub fn register<H, T>(
         &self,
-        ctx: &ApplyContext,
+        ctx: &PluginRunContext,
         method: Method,
         path: &str,
         handler: H,
