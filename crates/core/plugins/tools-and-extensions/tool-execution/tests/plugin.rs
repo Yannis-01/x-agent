@@ -21,10 +21,10 @@ async fn tool_plugin_publishes_registered_descriptors_and_handlers() {
         .await
         .unwrap();
 
-    let service = context.try_service::<ToolCatalog>().unwrap();
+    let service = context.lookup_service::<ToolCatalog>().unwrap();
     assert_eq!(service.descriptors(), [echo]);
     assert_eq!(service.invoke("echo", "fixture".into()).unwrap(), "fixture");
 
     fiber.dispose().await.unwrap();
-    assert!(context.try_service::<ToolCatalog>().is_err());
+    assert!(context.lookup_service::<ToolCatalog>().is_err());
 }

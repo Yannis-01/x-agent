@@ -31,3 +31,9 @@
 [插件运行时架构](plugin-runtime-architecture.md) 定义生命周期和 Service 语义，[开发视图](codeagent-architecture.md#372-开发视图) 记录当前生产接线。服务端当前使用自研 `cordis-rs`。专题文档中标注「当前实现」的内容可用于核对现有行为，标注「目标」的内容用于迁移和验收。
 
 方案对比和历史备选保留在架构与治理文档中，最终决策以架构决策记录为准。
+
+## Rust Cordis
+
+公开接口与教程统一从 [API 与 Tutorial](rust-cordis-api/index.html) 阅读；插件设计与加载方式见 [框架指南](cordis-plugin-guide.md)。
+
+- [Cordis 底座详细设计](rust-cordis-detailed-design.md)（Plugin、Context、Service、Event、Effect 的内部数据结构、调用与清理流程）

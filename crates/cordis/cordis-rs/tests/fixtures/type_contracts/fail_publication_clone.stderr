@@ -1,0 +1,5 @@
+error[E0599]: no method named `clone` found for struct `ServicePublication<S>` in the current scope
+ --> tests/fixtures/type_contracts/fail_publication_clone.rs:4:66
+  |
+4 | fn invalid(control: ServicePublication<Store>) { let _ = control.clone(); }
+  |                                                                  ^^^^^ method not found in `ServicePublication<Store>`

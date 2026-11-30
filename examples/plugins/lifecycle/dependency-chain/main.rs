@@ -6,9 +6,9 @@ mod greeting;
 mod hello;
 mod plugin;
 
-use cordis_rs::{FiberState, PreparedPlugin, Runtime};
+use cordis_rs::{FiberState, Runtime};
 use events::{EventsPlugin, TickSource};
-use hello::GreetingPlugin;
+use hello::greeting_plugin;
 use plugin::AnnouncementPlugin;
 use std::sync::{Arc, Mutex, atomic::AtomicUsize};
 
@@ -17,7 +17,7 @@ async fn exercise() -> Vec<String> {
     let ctx = runtime.context();
     let messages = Arc::new(Mutex::new(Vec::new()));
     let announcement = ctx
-        .spawn(PreparedPlugin::prepare(AnnouncementPlugin, messages.clone()).unwrap())
+        .plugin(AnnouncementPlugin, messages.clone())
         .await
         .unwrap();
     assert_eq!(
@@ -26,10 +26,10 @@ async fn exercise() -> Vec<String> {
     );
 
     let events = ctx
-        .spawn(PreparedPlugin::prepare(EventsPlugin, Arc::new(AtomicUsize::new(0))).unwrap())
+        .plugin(EventsPlugin, Arc::new(AtomicUsize::new(0)))
         .await
         .unwrap();
-    let source = ctx.try_service::<TickSource>().unwrap();
+    let source = ctx.lookup_service::<TickSource>().unwrap();
     assert_eq!(
         announcement.ready().await.unwrap().state,
         FiberState::Pending
@@ -37,10 +37,7 @@ async fn exercise() -> Vec<String> {
     source.emit(&ctx, 1).await.unwrap();
     assert!(messages.lock().unwrap().is_empty());
 
-    let hello = ctx
-        .spawn(PreparedPlugin::prepare(GreetingPlugin, "Hello".into()).unwrap())
-        .await
-        .unwrap();
+    let hello = ctx.plugin(greeting_plugin(), "Hello".into()).await.unwrap();
     let first = announcement.ready().await.unwrap();
     assert_eq!(first.state, FiberState::Active);
     source.emit(&ctx, 2).await.unwrap();
@@ -55,7 +52,7 @@ async fn exercise() -> Vec<String> {
     assert_eq!(*messages.lock().unwrap(), ["Hello, tick 2!"]);
 
     let hello = ctx
-        .spawn(PreparedPlugin::prepare(GreetingPlugin, "Welcome".into()).unwrap())
+        .plugin(greeting_plugin(), "Welcome".into())
         .await
         .unwrap();
     let second = announcement.ready().await.unwrap();
@@ -68,7 +65,7 @@ async fn exercise() -> Vec<String> {
         announcement.ready().await.unwrap().state,
         FiberState::Pending
     );
-    assert!(ctx.try_service::<TickSource>().is_err());
+    assert!(ctx.lookup_service::<TickSource>().is_err());
     announcement.dispose().await.unwrap();
     hello.dispose().await.unwrap();
     let result = messages.lock().unwrap().clone();

@@ -121,7 +121,7 @@ impl crate::Plugin for ScopedObserver {
         crate::InjectSpec::none()
     }
 
-    async fn apply(&self, ctx: crate::ApplyContext, _: &()) -> Result<(), Self::ApplyError> {
+    async fn apply(&self, ctx: crate::PluginRunContext, _: &()) -> Result<(), Self::ApplyError> {
         ctx.observe(super::ObservationFilter::All, |_| async { Ok(()) })?;
         Ok(())
     }

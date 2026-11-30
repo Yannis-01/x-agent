@@ -4,7 +4,7 @@ pub use core_services::ModelProviderService;
 
 use crate::LoopbackModelProvider;
 use cordis_plugin_sdk::{
-    ApplyContext, GenerationCancellation, InjectSpec, Plugin, ResourceError, Service,
+    GenerationCancellation, InjectSpec, Plugin, PluginRunContext, ResourceError, Service,
 };
 use core_contracts::{CallContext, ErrorCategory};
 use core_contracts::{
@@ -36,7 +36,7 @@ impl Plugin for LoopbackModelPlugin {
 
     async fn apply(
         &self,
-        context: ApplyContext,
+        context: PluginRunContext,
         provider: &Self::Input,
     ) -> Result<(), ResourceError> {
         context.provide(Arc::new(LoopbackModelService {

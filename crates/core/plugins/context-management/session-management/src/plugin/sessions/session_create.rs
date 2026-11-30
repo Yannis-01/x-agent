@@ -3,7 +3,7 @@ use core_contracts::{SessionCreateCommand, SessionCreateError, SessionCreator};
 use core_services::base::SessionCreateService;
 
 use cordis_plugin_sdk::{
-    ApplyContext, GenerationCancellation, InjectSpec, Plugin, ResourceError, Service,
+    GenerationCancellation, InjectSpec, Plugin, PluginRunContext, ResourceError, Service,
 };
 
 use std::{convert::Infallible, sync::Arc};
@@ -45,7 +45,7 @@ impl Plugin for SessionCreatePlugin {
 
     async fn apply(
         &self,
-        ctx: ApplyContext,
+        ctx: PluginRunContext,
         creator: &Self::Input,
     ) -> Result<(), Self::ApplyError> {
         ctx.provide(Arc::new(SessionCreateService::new(Arc::new(

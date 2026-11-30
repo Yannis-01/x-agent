@@ -484,7 +484,7 @@ async fn host_retirement_sends_cancel_and_receives_ack_before_closing_outbound_i
         .spawn(PreparedPlugin::prepare(WorkerHostPlugin, ()).unwrap())
         .await
         .unwrap();
-    let service = ctx.try_service::<WorkerHostService>().unwrap();
+    let service = ctx.lookup_service::<WorkerHostService>().unwrap();
     let activity = Arc::new(Activity::default());
     let (caller, callee) = tokio::io::duplex(32 * 1024);
     let worker = WorkerServer::new(Peer(activity.clone()));

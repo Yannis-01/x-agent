@@ -12,7 +12,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use cordis_plugin_sdk::{
-    ApplyContext, GenerationCancellation, InjectSpec, Plugin, ResourceError, Service,
+    GenerationCancellation, InjectSpec, Plugin, PluginRunContext, ResourceError, Service,
 };
 use std::{convert::Infallible, future::Future, io, sync::Arc};
 use tokio::net::TcpListener;
@@ -42,12 +42,12 @@ impl Plugin for EdgePlugin {
         InjectSpec::none()
     }
 
-    async fn apply(&self, ctx: ApplyContext, _: &()) -> Result<(), ResourceError> {
+    async fn apply(&self, ctx: PluginRunContext, _: &()) -> Result<(), ResourceError> {
         let activity = DetachedWrites::default();
         let retiring = activity.clone();
         let connections = DetachedWrites::default();
         let closing = connections.clone();
-        ctx.effect(move || async move {
+        ctx.defer("effect", move || async move {
             retiring.close_and_drain().await;
             closing.close_and_drain().await;
             Ok::<_, Infallible>(())

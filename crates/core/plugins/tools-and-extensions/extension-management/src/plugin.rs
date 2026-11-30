@@ -4,7 +4,7 @@ use crate::{
     HostCompatibility, HostCompatibilityError, InstallationError, PluginInstallationStore,
     PluginRouter, TrustedKeyRing, VerifiedPluginPackage, ZipPackageError, verify_zip_package,
 };
-use cordis_plugin_sdk::{ApplyContext, GenerationCancellation, InjectSpec, Plugin, Service};
+use cordis_plugin_sdk::{GenerationCancellation, InjectSpec, Plugin, PluginRunContext, Service};
 use std::{convert::Infallible, io, path::Path, sync::Arc};
 use thiserror::Error;
 
@@ -111,7 +111,11 @@ impl Plugin for PluginManagerPlugin {
         InjectSpec::none()
     }
 
-    async fn apply(&self, ctx: ApplyContext, input: &Self::Input) -> Result<(), Self::ApplyError> {
+    async fn apply(
+        &self,
+        ctx: PluginRunContext,
+        input: &Self::Input,
+    ) -> Result<(), Self::ApplyError> {
         ctx.provide(Arc::new(PluginManagerService {
             compatibility: input.clone(),
             cancellation: ctx.cancellation(),

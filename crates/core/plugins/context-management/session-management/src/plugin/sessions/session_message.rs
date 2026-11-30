@@ -3,7 +3,7 @@ use core_contracts::{CompletedSessionMessage, SessionMessageQuery, SessionMessag
 use core_services::base::SessionMessageService;
 
 use cordis_plugin_sdk::{
-    ApplyContext, GenerationCancellation, InjectSpec, Plugin, ResourceError, Service,
+    GenerationCancellation, InjectSpec, Plugin, PluginRunContext, ResourceError, Service,
 };
 
 use std::{convert::Infallible, io, sync::Arc};
@@ -55,7 +55,11 @@ impl Plugin for SessionMessagePlugin {
         InjectSpec::none()
     }
 
-    async fn apply(&self, ctx: ApplyContext, reader: &Self::Input) -> Result<(), Self::ApplyError> {
+    async fn apply(
+        &self,
+        ctx: PluginRunContext,
+        reader: &Self::Input,
+    ) -> Result<(), Self::ApplyError> {
         ctx.provide(Arc::new(SessionMessageService::new(Arc::new(
             ManagedSessionMessage {
                 reader: reader.clone(),

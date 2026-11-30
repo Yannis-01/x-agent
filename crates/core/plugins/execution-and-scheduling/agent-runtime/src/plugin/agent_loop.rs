@@ -6,7 +6,7 @@ pub use text::{TextKernelPlugin, TextKernelService};
 use crate::codeagent_plugin_agent_runtime::agent_loop::{
     Kernel, KernelModelProvider, KernelTextGateway,
 };
-use cordis_plugin_sdk::{ApplyContext, GenerationCancellation, InjectSpec, Plugin, Service};
+use cordis_plugin_sdk::{GenerationCancellation, InjectSpec, Plugin, PluginRunContext, Service};
 use std::{
     any::Any,
     convert::Infallible,
@@ -100,9 +100,9 @@ where
         InjectSpec::none().require::<P>().require::<S>()
     }
 
-    async fn apply(&self, context: ApplyContext, (): &()) -> Result<(), io::Error> {
-        let policy = context.try_service::<P>().map_err(io::Error::other)?;
-        let persistence = context.try_service::<S>().map_err(io::Error::other)?;
+    async fn apply(&self, context: PluginRunContext, (): &()) -> Result<(), io::Error> {
+        let policy = context.service_snapshot::<P>().map_err(io::Error::other)?;
+        let persistence = context.service_snapshot::<S>().map_err(io::Error::other)?;
         let policy: Arc<dyn KernelPrerequisite> = policy;
         let storage: Arc<dyn Any + Send + Sync> = persistence;
         let service = KernelService {

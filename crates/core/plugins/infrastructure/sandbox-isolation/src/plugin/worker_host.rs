@@ -1,6 +1,6 @@
 //! 发布代次绑定的 Worker Host 工厂，连接实现由本插件拥有。
 mod contracts;
-use cordis_plugin_sdk::{ApplyContext, GenerationCancellation, InjectSpec, Plugin, Service};
+use cordis_plugin_sdk::{GenerationCancellation, InjectSpec, Plugin, PluginRunContext, Service};
 pub use core_services::worker_host::WorkerHostService;
 use std::{
     convert::Infallible,
@@ -34,7 +34,7 @@ impl Plugin for WorkerHostPlugin {
         InjectSpec::none()
     }
 
-    async fn apply(&self, ctx: ApplyContext, _: &()) -> Result<(), io::Error> {
+    async fn apply(&self, ctx: PluginRunContext, _: &()) -> Result<(), io::Error> {
         let generation = Arc::new(WorkerHostGeneration {
             cancellation: ctx.cancellation(),
             active: Mutex::new(0),
@@ -42,7 +42,7 @@ impl Plugin for WorkerHostPlugin {
         });
         // 先登记排空责任，再发布入口，保证任何可用实例都拥有对应的清理动作。
         let owned = Arc::clone(&generation);
-        ctx.effect(move || async move {
+        ctx.defer("effect", move || async move {
             owned.drain().await;
             Ok::<_, Infallible>(())
         })

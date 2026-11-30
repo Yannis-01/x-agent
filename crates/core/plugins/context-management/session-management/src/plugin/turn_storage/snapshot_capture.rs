@@ -5,7 +5,7 @@ use core_contracts::{
 use core_services::base::SnapshotCaptureService;
 
 use cordis_plugin_sdk::{
-    ApplyContext, GenerationCancellation, InjectSpec, Plugin, ResourceError, Service,
+    GenerationCancellation, InjectSpec, Plugin, PluginRunContext, ResourceError, Service,
 };
 
 use std::{convert::Infallible, sync::Arc};
@@ -68,7 +68,7 @@ impl Plugin for SnapshotCapturePlugin {
 
     async fn apply(
         &self,
-        context: ApplyContext,
+        context: PluginRunContext,
         backend: &Self::Input,
     ) -> Result<(), Self::ApplyError> {
         context.provide(Arc::new(SnapshotCaptureService::new(Arc::new(

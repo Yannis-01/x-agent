@@ -1,5 +1,7 @@
 use codeagent_plugin_runtime_diagnostics::PrimaryWatchPlugin;
-use cordis_plugin_sdk::{ApplyContext, FiberState, InjectSpec, Plugin, PreparedPlugin, Runtime};
+use cordis_plugin_sdk::{
+    FiberState, InjectSpec, Plugin, PluginRunContext, PreparedPlugin, Runtime,
+};
 use core_contracts::recovery::RuntimeStorageFault;
 use core_services::base::{PrimaryStorageHealth, PrimaryStorageService, PrimaryWatchSettings};
 use futures_util::FutureExt;
@@ -29,7 +31,7 @@ impl Plugin for PublishPrimary {
     fn inject(&self, _: &Self::Input) -> InjectSpec {
         InjectSpec::none()
     }
-    async fn apply(&self, ctx: ApplyContext, backend: &Self::Input) -> io::Result<()> {
+    async fn apply(&self, ctx: PluginRunContext, backend: &Self::Input) -> io::Result<()> {
         ctx.provide(Arc::new(PrimaryStorageService(backend.clone())))
             .map_err(io::Error::other)?;
         Ok(())

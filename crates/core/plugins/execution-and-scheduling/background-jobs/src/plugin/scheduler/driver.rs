@@ -2,7 +2,7 @@ use core_services::base::{DrainError, LaunchScheduler, SchedulerBackend, Schedul
 // 调度器由 Cordis 代次收束，持久化尾部继续由实际任务持有实例锁。
 
 use super::shutdown::{ShutdownSignal, wait_for_shutdown};
-use cordis_plugin_sdk::{ApplyContext, GenerationCancellation, InjectSpec, Plugin, Service};
+use cordis_plugin_sdk::{GenerationCancellation, InjectSpec, Plugin, PluginRunContext, Service};
 use futures_util::{
     FutureExt,
     future::{BoxFuture, Shared},
@@ -129,7 +129,7 @@ impl<S: Send + Sync + 'static> Plugin for SchedulerPlugin<S> {
 
     async fn apply(
         &self,
-        ctx: ApplyContext,
+        ctx: PluginRunContext,
         (launch, budget): &Self::Input,
     ) -> Result<(), io::Error> {
         let launch = launch
@@ -146,7 +146,7 @@ impl<S: Send + Sync + 'static> Plugin for SchedulerPlugin<S> {
             }),
         });
         let retired = scheduler.clone();
-        ctx.effect(move || async move { retired.drain().await })
+        ctx.defer("effect", move || async move { retired.drain().await })
             .map_err(io::Error::other)?;
         ctx.provide(Arc::new(SchedulerService::new(ManagedBackend(scheduler))))
             .map_err(io::Error::other)?;

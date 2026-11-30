@@ -5,7 +5,7 @@ use core_contracts::{
 use core_services::base::SessionLifecycleService;
 
 use cordis_plugin_sdk::{
-    ApplyContext, GenerationCancellation, InjectSpec, Plugin, ResourceError, Service,
+    GenerationCancellation, InjectSpec, Plugin, PluginRunContext, ResourceError, Service,
 };
 
 use std::{convert::Infallible, sync::Arc};
@@ -48,7 +48,11 @@ impl Plugin for SessionLifecyclePlugin {
         InjectSpec::none()
     }
 
-    async fn apply(&self, ctx: ApplyContext, writer: &Self::Input) -> Result<(), ResourceError> {
+    async fn apply(
+        &self,
+        ctx: PluginRunContext,
+        writer: &Self::Input,
+    ) -> Result<(), ResourceError> {
         ctx.provide(Arc::new(SessionLifecycleService::new(Arc::new(
             ManagedSessionLifecycle {
                 writer: writer.clone(),

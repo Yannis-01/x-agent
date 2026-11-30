@@ -1,6 +1,6 @@
 use super::*;
 use cordis_plugin_sdk::{
-    ApplyContext, GenerationCancellation, InjectSpec, Plugin, PreparedPlugin, Runtime,
+    GenerationCancellation, InjectSpec, Plugin, PluginRunContext, PreparedPlugin, Runtime,
 };
 use std::{
     convert::Infallible,
@@ -30,7 +30,7 @@ impl Plugin for CaptureCancellation {
     fn inject(&self, _: &Self::Input) -> InjectSpec {
         InjectSpec::none()
     }
-    async fn apply(&self, ctx: ApplyContext, input: &Self::Input) -> Result<(), Infallible> {
+    async fn apply(&self, ctx: PluginRunContext, input: &Self::Input) -> Result<(), Infallible> {
         input
             .lock()
             .unwrap()

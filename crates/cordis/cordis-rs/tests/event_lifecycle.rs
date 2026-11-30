@@ -1,6 +1,6 @@
 use cordis_rs::{
-    ApplyContext, CleanupFailureKind, EffectHandle, Event, FiberState, InjectSpec, Listener,
-    ListenerOptions, Plugin, PreparedPlugin, ResourceError, Routing, Runtime,
+    CleanupFailureKind, EffectHandle, Event, EventRouting, FiberState, InjectSpec, Listener,
+    ListenerOptions, Plugin, PluginRunContext, PreparedPlugin, ResourceError, Runtime,
 };
 use std::convert::Infallible;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -64,26 +64,24 @@ impl Plugin for Probe {
         InjectSpec::default()
     }
 
-    async fn apply(&self, ctx: ApplyContext, _: &Self::Input) -> Result<(), Self::ApplyError> {
+    async fn apply(&self, ctx: PluginRunContext, _: &Self::Input) -> Result<(), Self::ApplyError> {
         let fixture = self.0.clone();
-        let listener = ctx.listen(
-            ListenerOptions::global(),
-            Listener::<Signal>::observer(move |_, value| {
-                let fixture = fixture.clone();
-                async move {
-                    fixture.observed.fetch_add(value, Ordering::SeqCst);
-                    if value == 2 {
-                        let handle = fixture.handle.lock().unwrap().clone().unwrap();
-                        let error = handle.dispose().await.unwrap_err();
-                        fixture.self_remove_guarded.store(
-                            matches!(error.kind(), CleanupFailureKind::RecursiveWait),
-                            Ordering::SeqCst,
-                        );
-                    }
-                    Ok(())
+        let listener = ctx.on(Listener::<Signal>::observer(move |_, value| {
+            let fixture = fixture.clone();
+            async move {
+                fixture.observed.fetch_add(value, Ordering::SeqCst);
+                if value == 2 {
+                    let handle = fixture.handle.lock().unwrap().clone().unwrap();
+                    let error = handle.dispose().await.unwrap_err();
+                    fixture.self_remove_guarded.store(
+                        matches!(error.kind(), CleanupFailureKind::RecursiveWait),
+                        Ordering::SeqCst,
+                    );
                 }
-            }),
-        )?;
+                Ok(())
+            }
+        })
+        .options(ListenerOptions::global()))?;
         *self.0.handle.lock().unwrap() = Some(listener);
         self.0.registered.notify_one();
         self.0.commit.notified().await;
@@ -107,7 +105,9 @@ async fn event_publication_waits_for_apply_and_withdrawal_rejects_self_wait() {
     timeout(Duration::from_secs(1), fixture.registered.notified())
         .await
         .unwrap();
-    root.emit::<Signal>(Routing::Global, 1).await.unwrap();
+    root.notify_serial::<Signal>(EventRouting::GlobalOnly, 1)
+        .await
+        .unwrap();
     assert_eq!(fixture.observed.load(Ordering::SeqCst), 0);
 
     fixture.commit.notify_one();
@@ -118,7 +118,7 @@ async fn event_publication_waits_for_apply_and_withdrawal_rejects_self_wait() {
     assert_eq!(fiber.state().state, FiberState::Active);
     timeout(
         Duration::from_secs(1),
-        root.emit::<Signal>(Routing::Global, 2),
+        root.notify_serial::<Signal>(EventRouting::GlobalOnly, 2),
     )
     .await
     .unwrap()
@@ -127,7 +127,9 @@ async fn event_publication_waits_for_apply_and_withdrawal_rejects_self_wait() {
 
     let effect = fixture.handle.lock().unwrap().take().unwrap();
     effect.dispose().await.unwrap();
-    root.emit::<Signal>(Routing::Global, 4).await.unwrap();
+    root.notify_serial::<Signal>(EventRouting::GlobalOnly, 4)
+        .await
+        .unwrap();
     assert_eq!(fixture.observed.load(Ordering::SeqCst), 2);
     fiber.dispose().await.unwrap();
 }
@@ -158,20 +160,18 @@ impl Plugin for CooperativeListener {
         InjectSpec::default()
     }
 
-    async fn apply(&self, ctx: ApplyContext, _: &Self::Input) -> Result<(), Self::ApplyError> {
+    async fn apply(&self, ctx: PluginRunContext, _: &Self::Input) -> Result<(), Self::ApplyError> {
         let probe = self.0.clone();
-        ctx.listen(
-            ListenerOptions::global(),
-            Listener::<Signal>::observer(move |listener, _| {
-                let probe = probe.clone();
-                async move {
-                    probe.entered.notify_one();
-                    listener.cancelled().await;
-                    probe.exited.store(true, Ordering::SeqCst);
-                    Ok(())
-                }
-            }),
-        )?;
+        ctx.on(Listener::<Signal>::observer(move |listener, _| {
+            let probe = probe.clone();
+            async move {
+                probe.entered.notify_one();
+                listener.cancelled().await;
+                probe.exited.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+        })
+        .options(ListenerOptions::global()))?;
         Ok(())
     }
 }
@@ -185,7 +185,10 @@ async fn disposing_a_fiber_signals_and_drains_started_event_callbacks() {
         .spawn(PreparedPlugin::prepare(CooperativeListener(probe.clone()), ()).unwrap())
         .await
         .unwrap();
-    let emitting = tokio::spawn(async move { root.emit::<Signal>(Routing::Global, 1).await });
+    let emitting = tokio::spawn(async move {
+        root.notify_serial::<Signal>(EventRouting::GlobalOnly, 1)
+            .await
+    });
     timeout(Duration::from_secs(1), probe.entered.notified())
         .await
         .unwrap();
@@ -236,30 +239,26 @@ impl Plugin for SnapshotListener {
         InjectSpec::default()
     }
 
-    async fn apply(&self, ctx: ApplyContext, _: &Self::Input) -> Result<(), Self::ApplyError> {
+    async fn apply(&self, ctx: PluginRunContext, _: &Self::Input) -> Result<(), Self::ApplyError> {
         let probe = self.probe.clone();
         if self.first {
-            ctx.listen(
-                ListenerOptions::global().priority(1),
-                Listener::<Signal>::observer(move |_, _| {
-                    let probe = probe.clone();
-                    async move {
-                        probe.first_entered.notify_one();
-                        probe.release_first.notified().await;
-                        Ok(())
-                    }
-                }),
-            )?;
+            ctx.on(Listener::<Signal>::observer(move |_, _| {
+                let probe = probe.clone();
+                async move {
+                    probe.first_entered.notify_one();
+                    probe.release_first.notified().await;
+                    Ok(())
+                }
+            })
+            .options(ListenerOptions::global().priority(1)))?;
         } else {
             let marker = MarkSecondDrop(probe);
-            ctx.listen(
-                ListenerOptions::global(),
-                Listener::<Signal>::observer(move |_, _| {
-                    let captured = &marker;
-                    captured.0.second_calls.fetch_add(1, Ordering::SeqCst);
-                    async { Ok(()) }
-                }),
-            )?;
+            ctx.on(Listener::<Signal>::observer(move |_, _| {
+                let captured = &marker;
+                captured.0.second_calls.fetch_add(1, Ordering::SeqCst);
+                async { Ok(()) }
+            })
+            .options(ListenerOptions::global()))?;
         }
         Ok(())
     }
@@ -282,7 +281,10 @@ async fn disposing_unclaimed_listener_releases_captures_while_another_observer_b
         .unwrap();
         fibers.push(root.spawn(prepared).await.unwrap());
     }
-    let dispatch = tokio::spawn(async move { root.emit::<Signal>(Routing::Global, 0).await });
+    let dispatch = tokio::spawn(async move {
+        root.notify_serial::<Signal>(EventRouting::GlobalOnly, 0)
+            .await
+    });
     timeout(Duration::from_secs(1), probe.first_entered.notified())
         .await
         .unwrap();

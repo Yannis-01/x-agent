@@ -1,6 +1,6 @@
 use cordis_rs::{
-    ApplyContext, Context, DispatchError, Event, InjectSpec, Listener, ListenerOptions, Plugin,
-    ResourceError, Routing, Service,
+    Context, DispatchError, Event, InjectSpec, Listener, ListenerOptions, Plugin, PluginRunContext,
+    ResourceError, Service,
 };
 use std::{
     convert::Infallible,
@@ -25,16 +25,18 @@ impl Service for TickSource {
 
 impl TickSource {
     pub async fn emit(&self, context: &Context, value: usize) -> Result<(), DispatchError> {
-        context.emit::<Tick>(Routing::Global, value).await?;
-        Ok(())
+        context
+            .with_event_routing(cordis_rs::EventRouting::GlobalOnly)
+            .parallel::<Tick>(value)
+            .await
     }
 
     pub fn listen(
         &self,
-        context: &ApplyContext,
+        context: &PluginRunContext,
         listener: Listener<Tick>,
     ) -> Result<(), ResourceError> {
-        context.listen(ListenerOptions::global(), listener)?;
+        context.on(listener.options(ListenerOptions::global()))?;
         Ok(())
     }
 }
@@ -56,7 +58,11 @@ impl Plugin for EventsPlugin {
         InjectSpec::none()
     }
 
-    async fn apply(&self, ctx: ApplyContext, counter: &Self::Input) -> Result<(), ResourceError> {
+    async fn apply(
+        &self,
+        ctx: PluginRunContext,
+        counter: &Self::Input,
+    ) -> Result<(), ResourceError> {
         let counter = counter.clone();
         let source = Arc::new(TickSource);
         source.listen(

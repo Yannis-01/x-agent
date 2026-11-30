@@ -1,7 +1,7 @@
 use super::{Probe, Signal, TestPlugin};
 use cordis_rs::{
-    ApplyContext, DispatchError, Event, FiberState, InjectSpec, Listener, ListenerOptions, Plugin,
-    PreparedPlugin, ResourceError, Routing, Runtime, Service, ServiceLookupError,
+    DispatchError, Event, EventRouting, FiberState, InjectSpec, Listener, ListenerOptions, Plugin,
+    PluginRunContext, PreparedPlugin, ResourceError, Runtime, Service, ServiceLookupError,
 };
 use std::{
     convert::Infallible,
@@ -72,22 +72,20 @@ impl Plugin for ConflictingBatch {
         InjectSpec::none()
     }
 
-    async fn apply(&self, ctx: ApplyContext, (): &()) -> Result<(), ResourceError> {
+    async fn apply(&self, ctx: PluginRunContext, (): &()) -> Result<(), ResourceError> {
         let cleaned = self.cleaned.clone();
-        ctx.effect(move || async move {
+        ctx.defer("effect", move || async move {
             cleaned.fetch_add(1, Ordering::SeqCst);
             Ok::<(), Infallible>(())
         })?;
         ctx.provide(Arc::new(CandidateService))?;
-        ctx.listen(
-            ListenerOptions::global(),
-            Listener::<CandidateSignal>::observer(|_, ()| async {
-                panic!("失败候选不得被调用")
-            }),
-        )?;
-        ctx.listen(
-            ListenerOptions::global(),
-            Listener::<ConflictingSignal>::observer(|_, _| ready(Ok(()))),
+        ctx.on(Listener::<CandidateSignal>::observer(|_, ()| async {
+            panic!("失败候选不得被调用")
+        })
+        .options(ListenerOptions::global()))?;
+        ctx.on(
+            Listener::<ConflictingSignal>::observer(|_, _| ready(Ok(())))
+                .options(ListenerOptions::global()),
         )?;
         self.staged.fetch_add(1, Ordering::SeqCst);
         Ok(())
@@ -132,16 +130,18 @@ async fn event_type_conflict_rolls_back_service_and_listener_candidates_together
 
     // 同名其他类型仍可查询或派发，证明回滚没有留下任何候选类型绑定。
     assert!(matches!(
-        root.try_service::<AlternativeService>(),
+        root.lookup_service::<AlternativeService>(),
         Err(ServiceLookupError::Missing { .. })
     ));
-    root.emit::<AlternativeSignal>(Routing::Global, false)
+    root.notify_serial::<AlternativeSignal>(EventRouting::GlobalOnly, false)
         .await
         .unwrap();
-    root.emit::<CandidateSignal>(Routing::Global, ())
+    root.notify_serial::<CandidateSignal>(EventRouting::GlobalOnly, ())
         .await
         .unwrap();
-    root.emit::<Signal>(Routing::Global, 1).await.unwrap();
+    root.notify_serial::<Signal>(EventRouting::GlobalOnly, 1)
+        .await
+        .unwrap();
     assert_eq!(existing.observed.load(Ordering::SeqCst), 1);
     assert_eq!(retained.state().state, FiberState::Active);
     failed.dispose().await.unwrap();

@@ -2,7 +2,7 @@
 
 use crate::{ConfigSnapshot, PublishedProfile, PublishedRateLimits};
 use cordis_plugin_sdk::{
-    ApplyContext, GenerationCancellation, InjectSpec, Plugin, ResourceError, Service,
+    GenerationCancellation, InjectSpec, Plugin, PluginRunContext, ResourceError, Service,
 };
 use std::{convert::Infallible, sync::Arc};
 
@@ -81,7 +81,7 @@ impl Plugin for ProfilePlugin {
 
     async fn apply(
         &self,
-        ctx: ApplyContext,
+        ctx: PluginRunContext,
         publication: &Self::Input,
     ) -> Result<(), Self::ApplyError> {
         ctx.provide(Arc::new(ProfileService::new(ManagedProfile {

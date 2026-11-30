@@ -1,6 +1,6 @@
 //! 发布标准化工具描述；实现保持在工具插件。
 
-use cordis_plugin_sdk::{ApplyContext, InjectSpec, Plugin, ResourceError, Service};
+use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, ResourceError, Service};
 pub use core_services::base::{
     TEXT_OPERATIONS, TextToolCatalog, TextToolDefinition, text_tool_name,
 };
@@ -29,7 +29,7 @@ impl Plugin for TextToolCatalogPlugin {
 
     async fn apply(
         &self,
-        context: ApplyContext,
+        context: PluginRunContext,
         catalog: &Self::Input,
     ) -> Result<(), ResourceError> {
         context.provide(catalog.clone())?;

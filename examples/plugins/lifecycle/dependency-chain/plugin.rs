@@ -1,5 +1,5 @@
 use crate::{events::TickSource, greeting::GreetingService};
-use cordis_rs::{ApplyContext, InjectSpec, Listener, Plugin};
+use cordis_rs::{InjectSpec, Listener, Plugin, PluginRunContext};
 use std::{
     convert::Infallible,
     io,
@@ -28,11 +28,13 @@ impl Plugin for AnnouncementPlugin {
             .require::<TickSource>()
     }
 
-    async fn apply(&self, ctx: ApplyContext, output: &Self::Input) -> Result<(), io::Error> {
+    async fn apply(&self, ctx: PluginRunContext, output: &Self::Input) -> Result<(), io::Error> {
         let greeting = ctx
-            .try_service::<GreetingService>()
+            .service_snapshot::<GreetingService>()
             .map_err(io::Error::other)?;
-        let source = ctx.try_service::<TickSource>().map_err(io::Error::other)?;
+        let source = ctx
+            .service_snapshot::<TickSource>()
+            .map_err(io::Error::other)?;
         let output = output.clone();
         source
             .listen(

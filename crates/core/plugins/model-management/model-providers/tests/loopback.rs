@@ -394,7 +394,7 @@ async fn model_advertises_only_selected_definitions_from_the_native_catalog() {
         .spawn(PreparedPlugin::prepare(TextToolCatalogPlugin, ()).unwrap())
         .await
         .unwrap();
-    let catalog = runtime_context.try_service::<TextToolCatalog>().unwrap();
+    let catalog = runtime_context.lookup_service::<TextToolCatalog>().unwrap();
     let expected = [TextOperation::Uppercase, TextOperation::SaveArtifact].map(|operation| {
         let definition = catalog.definition(operation);
         json!({

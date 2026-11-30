@@ -16,14 +16,14 @@ async fn policy_plugin_publishes_validated_advice_and_rejects_duplicate_rules() 
         denied: false,
     };
     assert!(PreparedPlugin::prepare(PolicyRulesPlugin, vec![rule.clone(), rule.clone()]).is_err());
-    assert!(context.try_service::<PolicyRules>().is_err());
+    assert!(context.lookup_service::<PolicyRules>().is_err());
 
     let fiber = context
         .spawn(PreparedPlugin::prepare(PolicyRulesPlugin, vec![rule]).unwrap())
         .await
         .unwrap();
 
-    let policies = context.try_service::<PolicyRules>().unwrap();
+    let policies = context.lookup_service::<PolicyRules>().unwrap();
     assert!(policies.is_active());
     assert_eq!(
         policies.recommend("workspace.write", RiskLevel::High),
@@ -33,7 +33,7 @@ async fn policy_plugin_publishes_validated_advice_and_rejects_duplicate_rules() 
 
     fiber.dispose().await.unwrap();
     assert!(!policies.is_active());
-    assert!(context.try_service::<PolicyRules>().is_err());
+    assert!(context.lookup_service::<PolicyRules>().is_err());
 }
 
 #[test]

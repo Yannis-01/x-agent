@@ -1,5 +1,5 @@
 use super::jobs::CooperativeJobs;
-use cordis_plugin_sdk::{ApplyContext, InjectSpec, Plugin, ResourceError, Service};
+use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, ResourceError, Service};
 use core_services::base::{BackgroundLaunch, Completion, DesktopDeliveryService, JobSpawner};
 use std::{
     convert::Infallible,
@@ -48,13 +48,17 @@ impl Plugin for DesktopDeliveryPlugin {
         InjectSpec::none()
     }
 
-    async fn apply(&self, ctx: ApplyContext, shutdown: &Self::Input) -> Result<(), ResourceError> {
+    async fn apply(
+        &self,
+        ctx: PluginRunContext,
+        shutdown: &Self::Input,
+    ) -> Result<(), ResourceError> {
         let service = Arc::new(ManagedDesktop {
             jobs: CooperativeJobs::new(ctx.cancellation(), shutdown.clone()),
             started: AtomicBool::new(false),
         });
         let retired = service.clone();
-        ctx.effect(move || async move { retired.jobs.close().await })?;
+        ctx.defer("effect", move || async move { retired.jobs.close().await })?;
         ctx.provide(Arc::new(DesktopDeliveryService::new(
             ManagedDesktopBackend(service),
         )))?;

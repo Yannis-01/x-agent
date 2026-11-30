@@ -6,7 +6,7 @@ use core_contracts::{
 use core_services::base::NotificationService;
 
 use cordis_plugin_sdk::{
-    ApplyContext, GenerationCancellation, InjectSpec, Plugin, ResourceError, Service,
+    GenerationCancellation, InjectSpec, Plugin, PluginRunContext, ResourceError, Service,
 };
 
 use std::{convert::Infallible, sync::Arc};
@@ -74,7 +74,11 @@ impl Plugin for NotificationPlugin {
         InjectSpec::none()
     }
 
-    async fn apply(&self, ctx: ApplyContext, backend: &Self::Input) -> Result<(), ResourceError> {
+    async fn apply(
+        &self,
+        ctx: PluginRunContext,
+        backend: &Self::Input,
+    ) -> Result<(), ResourceError> {
         ctx.provide(Arc::new(NotificationService::new(Arc::new(
             ManagedNotification {
                 backend: backend.clone(),

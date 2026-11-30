@@ -1,6 +1,6 @@
 //! 进程内插件的观察订阅跟随所属代次。
 
-use super::ApplyContext;
+use super::PluginRunContext;
 use crate::{
     EffectHandle, GenerationClosed, ObservationCallbackError, ObservationFilter, ObservationRecord,
     effect::{Cleanup, RegistrationError},
@@ -11,7 +11,7 @@ use std::{
     sync::{Arc, OnceLock},
 };
 
-impl ApplyContext {
+impl PluginRunContext {
     pub fn observe<F, Fut>(
         &self,
         filter: ObservationFilter,

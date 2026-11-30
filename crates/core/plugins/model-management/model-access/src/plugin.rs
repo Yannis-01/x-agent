@@ -1,7 +1,7 @@
 //! 将显式注入的模型端口注册为运行时代次拥有的服务。
 
 use cordis_plugin_sdk::{
-    ApplyContext, GenerationCancellation, InjectSpec, Plugin, ResourceError, Service,
+    GenerationCancellation, InjectSpec, Plugin, PluginRunContext, ResourceError, Service,
 };
 use core_contracts::{CallContext, ErrorCategory};
 use core_contracts::{
@@ -44,7 +44,11 @@ impl<P: KernelModelProvider + 'static> Plugin for ModelProviderPlugin<P> {
         InjectSpec::none()
     }
 
-    async fn apply(&self, context: ApplyContext, provider: &Arc<P>) -> Result<(), ResourceError> {
+    async fn apply(
+        &self,
+        context: PluginRunContext,
+        provider: &Arc<P>,
+    ) -> Result<(), ResourceError> {
         context.provide(Arc::new(ModelProviderService::new(ManagedModelProvider {
             provider: provider.clone(),
             generation: context.cancellation(),

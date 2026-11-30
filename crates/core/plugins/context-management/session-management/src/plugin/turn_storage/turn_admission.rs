@@ -6,7 +6,7 @@ use core_contracts::{
 use core_services::base::TurnAdmissionService;
 
 use cordis_plugin_sdk::{
-    ApplyContext, GenerationCancellation, InjectSpec, Plugin, ResourceError, Service,
+    GenerationCancellation, InjectSpec, Plugin, PluginRunContext, ResourceError, Service,
 };
 
 use std::{convert::Infallible, sync::Arc};
@@ -71,7 +71,7 @@ impl Plugin for TurnAdmissionPlugin {
 
     async fn apply(
         &self,
-        ctx: ApplyContext,
+        ctx: PluginRunContext,
         backend: &Self::Input,
     ) -> Result<(), Self::ApplyError> {
         ctx.provide(Arc::new(TurnAdmissionService::new(Arc::new(

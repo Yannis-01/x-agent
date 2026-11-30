@@ -12,7 +12,7 @@ async fn retiring_managed_app_keeps_business_operations_closed() {
         .spawn(PreparedPlugin::prepare(AppPlugin::new(), other).unwrap())
         .await
         .unwrap();
-    let service = ctx.try_service::<AppService>().unwrap();
+    let service = ctx.lookup_service::<AppService>().unwrap();
     assert!(state.bind_app(service).is_err());
     wrong.dispose().await.unwrap();
 
@@ -20,7 +20,7 @@ async fn retiring_managed_app_keeps_business_operations_closed() {
         .spawn(PreparedPlugin::prepare(AppPlugin::new(), state.app.clone()).unwrap())
         .await
         .unwrap();
-    state.bind_app(ctx.try_service().unwrap()).unwrap();
+    state.bind_app(ctx.lookup_service().unwrap()).unwrap();
     assert_eq!(state.lock_app().unwrap().session_count(), 0);
     let held = state.lock_app().unwrap();
     assert!(matches!(state.try_lock_app(), Err(AppAccessError::Busy)));

@@ -2,7 +2,7 @@ use core_services::base::{StorageTelemetryBackend, StorageTelemetryService, Writ
 // 可信应用出口只接收已完成写事务的耗时和固定结果类别。
 
 use cordis_plugin_sdk::{
-    ApplyContext, GenerationCancellation, InjectSpec, Plugin, ResourceError, Service,
+    GenerationCancellation, InjectSpec, Plugin, PluginRunContext, ResourceError, Service,
 };
 use core_contracts::WriteTransactionOutcome;
 use std::{
@@ -54,7 +54,7 @@ impl Plugin for StorageTelemetryPlugin {
 
     async fn apply(
         &self,
-        context: ApplyContext,
+        context: PluginRunContext,
         sink: &Self::Input,
     ) -> Result<(), Self::ApplyError> {
         context.provide(Arc::new(StorageTelemetryService::new(

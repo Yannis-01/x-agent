@@ -1,6 +1,6 @@
 mod plugin;
 
-use cordis_rs::{PreparedPlugin, Routing, Runtime};
+use cordis_rs::Runtime;
 use plugin::{EventsPlugin, Tick, TickSource};
 use std::sync::{
     Arc,
@@ -12,9 +12,8 @@ async fn main() {
     let runtime = Runtime::new(tokio::runtime::Handle::current());
     let ctx = runtime.context();
     let counter = Arc::new(AtomicUsize::new(0));
-    let plugin = PreparedPlugin::prepare(EventsPlugin, counter.clone()).unwrap();
-    let fiber = ctx.spawn(plugin).await.unwrap();
-    ctx.try_service::<TickSource>()
+    let fiber = ctx.plugin(EventsPlugin, counter.clone()).await.unwrap();
+    ctx.lookup_service::<TickSource>()
         .unwrap()
         .emit(&ctx, 2)
         .await
@@ -23,8 +22,12 @@ async fn main() {
     println!("active: 2");
 
     fiber.dispose().await.unwrap();
-    assert!(ctx.try_service::<TickSource>().is_err());
-    ctx.emit::<Tick>(Routing::Global, 3).await.unwrap();
+    assert!(ctx.lookup_service::<TickSource>().is_err());
+    ctx.parallel::<Tick>(3).await.unwrap();
     assert_eq!(counter.load(Ordering::SeqCst), 2);
     println!("disposed: 2");
 }
+
+#[cfg(test)]
+#[path = "tests/plugin.rs"]
+mod tests;

@@ -1,0 +1,5 @@
+error[E0599]: no method named `apply_context` found for struct `cordis_rs::Context` in the current scope
+ --> tests/fixtures/type_contracts/fail_context_authority.rs:2:42
+  |
+2 | fn invalid(view: Context) { let _ = view.apply_context(); }
+  |                                          ^^^^^^^^^^^^^ method not found in `cordis_rs::Context`

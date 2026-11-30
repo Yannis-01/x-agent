@@ -7,7 +7,7 @@ use core_contracts::{
 use core_services::base::EffectLedgerService;
 
 use cordis_plugin_sdk::{
-    ApplyContext, GenerationCancellation, InjectSpec, Plugin, ResourceError, Service,
+    GenerationCancellation, InjectSpec, Plugin, PluginRunContext, ResourceError, Service,
 };
 
 use std::{convert::Infallible, sync::Arc};
@@ -122,7 +122,7 @@ impl Plugin for EffectLedgerPlugin {
 
     async fn apply(
         &self,
-        context: ApplyContext,
+        context: PluginRunContext,
         backend: &Self::Input,
     ) -> Result<(), Self::ApplyError> {
         context.provide(Arc::new(EffectLedgerService::new(Arc::new(

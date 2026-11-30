@@ -241,3 +241,41 @@ async fn accepted_publication_is_paired_with_one_cleanup() {
     assert!(disposed.is_ok());
     assert!(!visible.load(Ordering::SeqCst));
 }
+
+use crate::test_subprocess as subprocess;
+#[test]
+fn deeply_nested_groups_admit_work_without_rechecking_ancestor_trees() {
+    const MARKER: &str = "CORDIS_DEEP_GROUP_CHILD";
+    if std::env::var_os(MARKER).is_none() {
+        subprocess::run(
+            "effect::tests::deeply_nested_groups_admit_work_without_rechecking_ancestor_trees",
+            MARKER,
+        );
+        return;
+    }
+    println!("CORDIS_SUBPROCESS_EXECUTED");
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let mut groups = vec![Generation::new(runtime.handle().clone(), None)];
+    for _ in 0..80 {
+        groups.push(groups.last().unwrap().descendant());
+    }
+    assert!(!groups.last().unwrap().is_cancelled());
+    assert!(
+        groups
+            .last()
+            .unwrap()
+            .register("leaf", || async { Ok::<_, std::io::Error>(()) })
+            .is_ok()
+    );
+    groups[0].seal();
+    assert!(groups.last().unwrap().is_cancelled());
+    assert!(
+        groups
+            .last()
+            .unwrap()
+            .register("revoked", || async { Ok::<_, std::io::Error>(()) })
+            .is_err()
+    );
+}
