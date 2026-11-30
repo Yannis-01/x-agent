@@ -7,7 +7,7 @@ use codeagent_sdk::{
     ClientCredentials, EventData, SdkError, ServerOptions, SseOptions, create_code_agent,
     types::events::{event::Event as SdkEvent, global::GlobalEvent as SdkGlobalEvent},
 };
-use cordis_rs::{ApplyContext, FiberState, InjectSpec, Plugin};
+use cordis_rs::{FiberState, InjectSpec, Plugin, PluginRunContext};
 use core_bootstrap::LocalService;
 use core_contracts::PluginId;
 use futures_util::StreamExt;
@@ -46,7 +46,7 @@ impl Plugin for FixturePlugin {
         InjectSpec::none()
     }
 
-    async fn apply(&self, ctx: ApplyContext, http: &HttpRegistrar) -> io::Result<()> {
+    async fn apply(&self, ctx: PluginRunContext, http: &HttpRegistrar) -> io::Result<()> {
         for version in ["v1", "v2"] {
             http.register(&ctx, Method::POST, &format!("/api/{version}/auth/validate"),
                 |Json(credentials): Json<Credentials>| async move {

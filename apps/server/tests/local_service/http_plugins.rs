@@ -4,7 +4,7 @@ use axum::{
     extract::{OriginalUri, Path},
     http::{Method, StatusCode},
 };
-use cordis_rs::{ApplyContext, FiberState, InjectSpec, Plugin};
+use cordis_rs::{FiberState, InjectSpec, Plugin, PluginRunContext};
 use core_bootstrap::LocalService;
 use core_contracts::PluginId;
 use std::{convert::Infallible, io, sync::Arc, time::Duration};
@@ -37,7 +37,7 @@ impl Plugin for WebhookPlugin {
         InjectSpec::none()
     }
 
-    async fn apply(&self, ctx: ApplyContext, (http, fail): &Self::Input) -> io::Result<()> {
+    async fn apply(&self, ctx: PluginRunContext, (http, fail): &Self::Input) -> io::Result<()> {
         http.register(
             &ctx,
             Method::POST,
@@ -119,7 +119,10 @@ async fn http_routes_follow_a_cordis_plugin_on_the_running_listener() {
         })
         .await
         .unwrap();
-    assert_eq!(failed.ready().await.unwrap().state, FiberState::Failed);
+    assert!(matches!(
+        failed.ready().await,
+        Err(cordis_rs::LifecycleError::ActivationFailed(_))
+    ));
 
     let fiber = service
         .mount_http_plugin(PluginId::from("webhook"), plugin.clone(), |http| {
@@ -139,7 +142,10 @@ async fn http_routes_follow_a_cordis_plugin_on_the_running_listener() {
         )
         .await
         .unwrap();
-    assert_eq!(duplicate.ready().await.unwrap().state, FiberState::Failed);
+    assert!(matches!(
+        duplicate.ready().await,
+        Err(cordis_rs::LifecycleError::ActivationFailed(_))
+    ));
 
     let addr = service.local_addr().unwrap();
     let (stop, stopped) = oneshot::channel();

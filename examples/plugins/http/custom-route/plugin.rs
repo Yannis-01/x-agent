@@ -1,6 +1,6 @@
 use agent_plugin_http::{ApiError, HttpRegistrar};
 use axum::http::{Method, StatusCode};
-use cordis_rs::{ApplyContext, InjectSpec, Plugin};
+use cordis_rs::{InjectSpec, Plugin, PluginRunContext};
 use std::{convert::Infallible, io};
 
 const PATH: &str = "/api/v2/plugin-demo/missing";
@@ -25,7 +25,7 @@ impl Plugin for HttpExample {
         InjectSpec::none()
     }
 
-    async fn apply(&self, ctx: ApplyContext, registrar: &HttpRegistrar) -> io::Result<()> {
+    async fn apply(&self, ctx: PluginRunContext, registrar: &HttpRegistrar) -> io::Result<()> {
         // The context ties this registration to the current plugin activation.
         registrar.register(&ctx, Method::GET, PATH, missing_record)?;
         Ok(())

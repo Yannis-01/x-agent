@@ -178,7 +178,7 @@ impl HttpRegistrar {
                 },
             )
             .map_err(io::Error::other)?;
-        let effect = ctx.effect(move || async move {
+        let effect = ctx.defer("HTTP route", move || async move {
             let (routes, method, path) = cleanup;
             if let Some(routes) = routes.upgrade() {
                 let removed = routes
