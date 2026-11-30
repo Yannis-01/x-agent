@@ -115,6 +115,28 @@ impl SettingsEngine {
         self.publish_global(target, disk, None);
         existing().ok_or_else(|| SettingsError::Unavailable("global source was retired".into()))
     }
+    /// Establish the accepted baseline without running a writable migration. An invalid
+    /// PATCH must leave both files untouched, even when this Core has never read them.
+    async fn global_user_baseline(&self, user: &FileLayer) -> Result<Arc<Record>, SettingsError> {
+        let path = user.target.path();
+        let existing = || self.state().records.get(path).cloned();
+        if let Some(record) = existing() {
+            return Ok(record);
+        }
+        let _permit = self.gate(path).lock_owned().await;
+        if let Some(record) = existing() {
+            return Ok(record);
+        }
+        let target = user.target.clone();
+        let disk = blocking(move || target.read().and_then(Disk::from_document)).await?;
+        let record = Arc::new(Record {
+            disk,
+            diagnostic: None,
+            migration_retry: None,
+        });
+        self.state().records.insert(path.to_owned(), record.clone());
+        Ok(record)
+    }
     pub async fn read_global(
         &self,
         workspace: &WorkspaceHandle,
@@ -172,40 +194,68 @@ impl SettingsEngine {
         let user = self.global_user()?;
         let global = self.global_target()?;
         let grec = self.global_record(&global).await?;
-        // Both files contribute to the successful response, including an untouched file.
-        // Check global syntax before first-load migration can change the user file.
-        let global_raw = raw_document(&grec)?;
-        self.ensure_loaded(&user).await?;
-        let (urec, catalog) = {
-            let s = self.state();
-            (
-                s.records
-                    .get(user.target.path())
-                    .cloned()
-                    .ok_or(SettingsError::UnknownWorkspace)?,
-                s.catalog.clone(),
-            )
-        };
-        let user_raw = raw_document(&urec)?;
+        let catalog = self.state().catalog.clone();
         let plan = |patch: Document,
-                    rec: &Record,
+                    hash: LayerHash,
                     raw: &Document|
          -> Result<Option<WriteFields>, SettingsError> {
             if patch.is_empty() {
                 return Ok(None);
             }
-            let hash = rec
-                .disk
-                .writable_hash()
-                .ok_or_else(|| SettingsError::SourceSyntax("unreadable target".into()))?;
             let change = WriteFields::patch(WritableSource::User, hash, patch);
             catalog.validate_change(WritableSource::User, raw, &change.mutation)?;
             Ok(Some(change))
         };
-        let user_change = plan(u, &urec, &user_raw)?;
-        let global_change = plan(g, &grec, &global_raw)?;
+        let global_raw = raw_document(&grec)?;
+        let global_change = plan(
+            g,
+            grec.disk.writable_hash().expect("readable source"),
+            &global_raw,
+        )?;
+
+        let before = self.global_user_baseline(&user).await?;
+        let user_raw = raw_document(&before)?;
+        let before_hash = before.disk.writable_hash().expect("readable source");
+        let user_change = if u.is_empty() {
+            None
+        } else {
+            let logical = catalog
+                .migrate(ConfigSource::User, &user_raw)
+                .unwrap_or_else(|_| user_raw.clone());
+            let hash = if logical == user_raw {
+                before_hash
+            } else {
+                super::canonical::layer_hash(&logical)?
+            };
+            plan(u, hash, &logical)?
+        };
+        // Only a fully validated request may trigger the first-load migration.
+        self.ensure_loaded(&user).await?;
         let mut committed = false;
-        if let Some(change) = user_change {
+        if let Some(mut change) = user_change {
+            let accepted = self
+                .state()
+                .records
+                .get(user.target.path())
+                .cloned()
+                .ok_or(SettingsError::UnknownWorkspace)?;
+            let current = accepted
+                .disk
+                .writable_hash()
+                .ok_or_else(|| SettingsError::SourceSyntax("unreadable user settings".into()))?;
+            if current != change.hash {
+                if current != before_hash {
+                    return Err(SettingsError::LayerHashConflict {
+                        source: WritableSource::User,
+                        expected_hash: change.hash,
+                        current_hash: current,
+                    });
+                }
+                // The disk migration was deferred. Revalidate against the original layout
+                // only in this case; ordinary cold and warm saves use their validated plan.
+                catalog.validate_change(WritableSource::User, &user_raw, &change.mutation)?;
+                change.hash = before_hash;
+            }
             let result = self.commit_file(user, None, change).await?;
             committed = result.changed;
         }

@@ -205,6 +205,30 @@ fn legacy_model_registration() -> Registration {
 }
 
 #[tokio::test]
+async fn a_current_document_needs_no_migration_lock() {
+    let f = Fixture::new();
+    f.engine
+        .register_fields(legacy_model_registration())
+        .unwrap();
+    let user = "user/settings.json";
+    write(f.tmp.path(), user, r#"{"model":"current"}"#);
+    // A directory at the lock path prevents opening a writable lock on both platforms.
+    fs::create_dir(f.tmp.path().join("user/settings.json.lock")).unwrap();
+    let view = full(&f.engine, &f.a).await;
+    assert_eq!(view.effective["model"], "current");
+    assert!(view.diagnostics.is_empty());
+
+    // Rebuilding the catalog must still use the accepted content until external review.
+    write(f.tmp.path(), user, r#"{"oldModel":"external"}"#);
+    f.engine
+        .register_fields(Registration::new("extra", [FieldSpec::boolean("extra")]))
+        .unwrap();
+    let view = full(&f.engine, &f.b).await;
+    assert_eq!(view.effective["model"], "current");
+    assert!(view.diagnostics.is_empty());
+}
+
+#[tokio::test]
 async fn lock_contention_preserves_readable_layers_until_migration_can_retry() {
     use codeagent_plugin_configuration_and_feature_flags::settings::storage::FileTarget;
     let f = Fixture::new();
@@ -246,6 +270,28 @@ async fn lock_contention_preserves_readable_layers_until_migration_can_retry() {
     );
     assert!(changes.try_recv().is_err());
     drop(locked);
+    let user_hash = fallback
+        .layers
+        .iter()
+        .find(|l| l.source == ConfigSource::User)
+        .unwrap()
+        .hash
+        .unwrap();
+    f.engine
+        .write_fields(
+            &f.a,
+            WriteFields::patch(
+                WritableSource::User,
+                user_hash,
+                doc(json!({"feature":false})),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        changes.try_recv().unwrap().origin,
+        ChangeOrigin::InternalWrite
+    );
     tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
     let restored = full(&f.engine, &f.a).await;
     assert_eq!(restored.effective, fallback.effective);
@@ -255,43 +301,50 @@ async fn lock_contention_preserves_readable_layers_until_migration_can_retry() {
         ChangeOrigin::InternalWrite
     );
     let disk: Value = serde_json::from_slice(&fs::read(target.path()).unwrap()).unwrap();
-    assert_eq!(disk, json!({"model":"saved"}));
+    assert_eq!(disk, json!({"model":"saved","feature":false}));
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn readable_legacy_file_migrates_after_write_permission_is_restored() {
     use std::os::unix::fs::PermissionsExt;
-    let f = Fixture::new();
-    f.engine
-        .register_fields(legacy_model_registration())
-        .unwrap();
-    write(
-        f.tmp.path(),
-        "a/.cac/settings.json",
-        r#"{"oldModel":"saved"}"#,
-    );
-    let path = f.tmp.path().join("a/.cac/settings.json");
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).unwrap();
-    let fallback = full(&f.engine, &f.a).await;
-    assert_eq!(fallback.effective["model"], "saved");
-    assert!(
-        fallback
-            .diagnostics
-            .iter()
-            .any(|d| d.source == Some(ConfigSource::Project))
-    );
-    assert_eq!(
-        fs::read_to_string(&path).unwrap(),
-        r#"{"oldModel":"saved"}"#
-    );
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
-    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
-    assert!(full(&f.engine, &f.a).await.diagnostics.is_empty());
-    assert_eq!(
-        serde_json::from_slice::<Value>(&fs::read(path).unwrap()).unwrap(),
-        json!({"model":"saved"})
-    );
+    // 0460 has a writable group bit, but the owner only has read permission.
+    // Privileged test processes can bypass that denial.
+    for mode in [0o444, 0o460] {
+        let f = Fixture::new();
+        f.engine
+            .register_fields(legacy_model_registration())
+            .unwrap();
+        write(
+            f.tmp.path(),
+            "a/.cac/settings.json",
+            r#"{"oldModel":"saved"}"#,
+        );
+        let path = f.tmp.path().join("a/.cac/settings.json");
+        fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+        if mode == 0o460 && fs::OpenOptions::new().write(true).open(&path).is_ok() {
+            continue;
+        }
+        let fallback = full(&f.engine, &f.a).await;
+        assert_eq!(fallback.effective["model"], "saved");
+        assert!(
+            fallback
+                .diagnostics
+                .iter()
+                .any(|d| d.source == Some(ConfigSource::Project))
+        );
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            r#"{"oldModel":"saved"}"#
+        );
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        assert!(full(&f.engine, &f.a).await.diagnostics.is_empty());
+        assert_eq!(
+            serde_json::from_slice::<Value>(&fs::read(path).unwrap()).unwrap(),
+            json!({"model":"saved"})
+        );
+    }
 }
 
 #[tokio::test]

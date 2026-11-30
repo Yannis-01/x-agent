@@ -126,14 +126,6 @@ impl SettingsEngine {
         blocking(move || {
             let _permit = permit;
             let previous = accepted.as_deref();
-            let baseline = || {
-                Record::layer_baseline(
-                    previous
-                        .map(|r| r.disk.clone())
-                        .unwrap_or_else(|| read_disk(&file)),
-                    previous,
-                )
-            };
             // Retrying a deferred migration must not make an already readable layer wait
             // for another writer. The first load still waits for an in-progress commit.
             let timeout = if previous.is_some_and(|r| r.migration_retry.is_some()) {
@@ -155,22 +147,22 @@ impl SettingsEngine {
                         });
                     (record, None)
                 }
-                Some(Err(error)) => {
-                    let mut record = baseline();
-                    record.defer_migration(error.to_string());
-                    (record, None)
-                }
-                None => {
-                    let mut record = baseline();
+                unavailable => {
+                    let disk = previous
+                        .map(|r| r.disk.clone())
+                        .unwrap_or_else(|| read_disk(&file));
+                    let mut record = Record::layer_baseline(disk, previous);
                     if file.writable.is_some()
                         && let Disk::Present(raw, _) = &record.disk
                         && catalog
                             .migrate(file.source, raw)
                             .is_ok_and(|draft| &draft != raw.as_ref())
                     {
-                        record.defer_migration(
-                            "settings migration deferred because the file is read-only".into(),
-                        );
+                        let reason = match unavailable {
+                            Some(Err(error)) => error.to_string(),
+                            _ => "settings migration deferred because the file is read-only".into(),
+                        };
+                        record.defer_migration(reason);
                     }
                     (record, None)
                 }
@@ -248,13 +240,10 @@ impl SettingsEngine {
                 let state = engine.state();
                 (
                     state.catalog.clone(),
-                    state
-                        .records
-                        .get(file.target.path())
-                        .and_then(|r| r.disk.writable_hash()),
+                    state.records.get(file.target.path()).cloned(),
                 )
             };
-            if accepted.as_ref() != Some(&change.hash) {
+            if accepted.as_ref().and_then(|r| r.disk.writable_hash()) != Some(change.hash) {
                 return Err(SettingsError::SourceBusy(
                     "external settings change is awaiting review".into(),
                 ));
@@ -269,12 +258,13 @@ impl SettingsEngine {
             let raw = Arc::new(draft.clone());
             let updated = lock.commit(draft)?;
             if updated.changed {
+                let deferred = accepted.as_deref().filter(|r| r.migration_retry.is_some());
                 engine.publish(
                     &file,
                     Record {
                         disk: Disk::Present(raw, updated.hash),
-                        diagnostic: None,
-                        migration_retry: None,
+                        diagnostic: deferred.and_then(|r| r.diagnostic.clone()),
+                        migration_retry: deferred.and_then(|r| r.migration_retry),
                     },
                     Some(ChangeOrigin::InternalWrite),
                 );
