@@ -8,6 +8,9 @@ set -euo pipefail
 #（runWithLog / saveDist / saveLogs / saveReport）及预置的跨平台交叉编译工具链。
 #
 # 开发者本地日常构建与检查，请直接使用以下命令（无需运行本脚本）：
+#   首次检出后，以及 OpenAPI 契约变更后，先生成 Rust SDK：
+#        python3 -B scripts/export_openapi.py
+#        python3 -B scripts/generate_rust_sdk.py
 #   1. 本机常规构建：
 #        cargo build                          # Debug 构建
 #        cargo build --release --locked       # Release 构建
@@ -105,6 +108,15 @@ python3 -B scripts/check_ssot_layout.py
 python3 -B scripts/generate_core_plugin_catalog.py --check
 python3 -B scripts/check_plugin_boundaries.py
 python3 -B scripts/check_test_layout.py
+
+# Rust SDK 源码由仓库内的 OpenAPI 契约生成，所有目标共用同一份源码。
+if ! command -v rustfmt >/dev/null 2>&1; then
+    rustup component add rustfmt
+fi
+runWithLog --name "Export OpenAPI contracts" export-openapi.log \
+    python3 -B scripts/export_openapi.py
+runWithLog --name "Generate Rust SDK" generate-rust-sdk.log \
+    python3 -B scripts/generate_rust_sdk.py
 
 # 1. 阻塞性构建检查：同时产出 Linux x86_64、Linux ARM64 与原生 Windows MSVC (.exe) 产物
 BINS=(codeagent-core codeagent-server codeagent-client codeagent-tui codeagent-plugin-pack)
