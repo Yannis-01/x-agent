@@ -46,6 +46,9 @@
 [ "dev-dependencies"."codeagent-plugin-sdk-integration" ]
 "path" = "../../crates/core/plugins/interfaces-and-services/sdk-integration"
 
+[ "dev-dependencies"."core-sdk" ]
+"path" = "../../crates/core/contracts/core-sdk"
+
 [ "dev-dependencies"."core-services" ]
 "path" = "../../crates/core/contracts/core-services"
 

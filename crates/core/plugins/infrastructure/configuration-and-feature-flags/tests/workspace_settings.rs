@@ -1,0 +1,444 @@
+use codeagent_plugin_configuration_and_feature_flags::settings::{
+    ChangeFuture, ChangeHook, SettingsEngine, SettingsPaths, WorkspaceBinding,
+};
+use core_contracts::settings::*;
+use core_services::base::settings_events::{ChangeOrigin, SettingsChange};
+use serde_json::{Value, json};
+use std::{
+    fs,
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
+use tempfile::TempDir;
+
+fn doc(v: Value) -> Document {
+    v.as_object().unwrap().clone()
+}
+fn write(root: &Path, file: &str, text: &str) {
+    let path = root.join(file);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, text).unwrap();
+}
+struct Fixture {
+    tmp: TempDir,
+    engine: SettingsEngine,
+    a: WorkspaceHandle,
+    b: WorkspaceHandle,
+}
+impl Fixture {
+    fn new() -> Self {
+        let tmp = TempDir::new().unwrap();
+        let engine = SettingsEngine::new(SettingsPaths {
+            user_dir: tmp.path().join("user"),
+            additional_dir: None,
+            home_dir: tmp.path().to_owned(),
+        });
+        for dir in ["a", "b"] {
+            fs::create_dir(tmp.path().join(dir)).unwrap();
+        }
+        let bind = |dir| {
+            engine
+                .bind_workspace(WorkspaceBinding {
+                    root: tmp.path().join(dir),
+                    directory: tmp.path().join(dir),
+                    enabled_sources: None,
+                    flag_document: None,
+                })
+                .unwrap()
+        };
+        let (a, b) = (bind("a"), bind("b"));
+        Self { tmp, engine, a, b }
+    }
+}
+async fn layer(e: &SettingsEngine, w: &WorkspaceHandle, s: ConfigSource) -> LayerConfigView {
+    let ConfigRead::Layer(r) = e.read_config(w, Some(s)).await.unwrap() else {
+        panic!()
+    };
+    r
+}
+async fn full(e: &SettingsEngine, w: &WorkspaceHandle) -> WorkspaceConfigView {
+    let ConfigRead::Workspace(r) = e.read_config(w, None).await.unwrap() else {
+        panic!()
+    };
+    r
+}
+#[tokio::test]
+async fn shared_user_change_invalidates_both_workspaces_and_simultaneous_readers_merge_a_once() {
+    static BUILDS: AtomicUsize = AtomicUsize::new(0);
+    let f = Fixture::new();
+    f.engine
+        .register_fields(
+            Registration::new("model", [FieldSpec::string("model")]).with_validator(
+                "v1",
+                |s, _| {
+                    if s.is_none() {
+                        BUILDS.fetch_add(1, Ordering::SeqCst);
+                    }
+                    vec![]
+                },
+            ),
+        )
+        .unwrap();
+    write(
+        f.tmp.path(),
+        "user/settings.json",
+        r#"{"model":"base","hidden":123}"#,
+    );
+    write(
+        f.tmp.path(),
+        "a/.cac/settings.json",
+        r#"{"model":"pinned"}"#,
+    );
+    let (before_a, before_b) = tokio::join!(full(&f.engine, &f.a), full(&f.engine, &f.b));
+    assert_eq!(before_a.layers.len(), 7);
+    assert_eq!(before_b.effective, doc(json!({"model":"base"})));
+    let user = layer(&f.engine, &f.a, ConfigSource::User).await;
+    let project = layer(&f.engine, &f.a, ConfigSource::Project).await;
+    let token = user.layer.hash.unwrap();
+    let mut events = f.engine.subscribe();
+    let saved = f
+        .engine
+        .write_fields(
+            &f.a,
+            WriteFields::patch(WritableSource::User, token, doc(json!({"model":"updated"}))),
+        )
+        .await
+        .unwrap();
+    assert_ne!(token, saved.hash);
+    assert_eq!(
+        events.recv().await.unwrap().origin,
+        ChangeOrigin::InternalWrite
+    );
+    let previous = BUILDS.load(Ordering::SeqCst);
+    let (a1, a2, b) = tokio::join!(
+        full(&f.engine, &f.a),
+        layer(&f.engine, &f.a, ConfigSource::User),
+        full(&f.engine, &f.b)
+    );
+    assert_eq!(BUILDS.load(Ordering::SeqCst) - previous, 2);
+    assert_eq!(a1.effective_hash, before_a.effective_hash);
+    assert_eq!(a2.effective_hash, a1.effective_hash);
+    assert_eq!(a2.layer.hash, Some(saved.hash));
+    assert_eq!(a2.layer.values, Some(doc(json!({"model":"updated"}))));
+    assert_eq!(b.effective, doc(json!({"model":"updated"})));
+    assert_ne!(b.effective_hash, before_b.effective_hash);
+    assert!(
+        matches!(f.engine.write_fields(&f.b,WriteFields::patch(WritableSource::User,token,doc(json!({"model":"stale"})))).await,Err(SettingsError::LayerHashConflict{current_hash,..}) if current_hash==saved.hash)
+    );
+    assert!(
+        f.engine
+            .write_fields(
+                &f.a,
+                WriteFields::patch(
+                    WritableSource::Project,
+                    project.layer.hash.unwrap(),
+                    doc(json!({"model":"new-project"}))
+                )
+            )
+            .await
+            .unwrap()
+            .changed
+    );
+    assert_eq!(
+        fs::read_to_string(f.tmp.path().join("user/settings.json"))
+            .unwrap()
+            .parse::<Value>()
+            .unwrap()["hidden"],
+        123
+    );
+}
+struct Veto(Arc<AtomicUsize>);
+
+#[tokio::test]
+async fn two_owners_migrate_each_file_once_and_keep_other_fields_and_flag_inputs() {
+    static CONVERSIONS: AtomicUsize = AtomicUsize::new(0);
+    let f = Fixture::new();
+    for (owner, old, new) in [
+        ("sandbox", "sandbox.enabled", "sandboxEnabled"),
+        ("model", "modelAccess.defaultModel", "model"),
+    ] {
+        let field = if owner == "model" {
+            FieldSpec::string("model")
+        } else {
+            FieldSpec::object("sandbox")
+                .properties([FieldSpec::boolean("enabled").stored_at("sandboxEnabled")])
+        };
+        f.engine
+            .register_fields(Registration::new(owner, [field]).with_compat(ReadCompat {
+                rule_id: "upgrade".into(),
+                path_pairs: vec![(old.into(), new.into())],
+                convert: |_, pairs| {
+                    CONVERSIONS.fetch_add(1, Ordering::SeqCst);
+                    let pair = &pairs[0];
+                    Ok(vec![CompatEdit {
+                        from: pair.old_path.into(),
+                        to: pair.new_path.into(),
+                        value: pair.new_value.or(pair.old_value).unwrap().clone(),
+                    }])
+                },
+            }))
+            .unwrap();
+    }
+    let original = r#"{"sandbox":{"enabled":false,"future":81},"modelAccess":{"defaultModel":"older"},"model":"custom"}"#;
+    let files = [
+        "user/settings.json",
+        "a/.cac/settings.json",
+        "a/.cac/settings.local.json",
+    ];
+    for file in files {
+        write(f.tmp.path(), file, original);
+    }
+    let root = f.tmp.path().join("a");
+    let scoped = f
+        .engine
+        .bind_workspace(WorkspaceBinding {
+            root: root.clone(),
+            directory: root,
+            enabled_sources: None,
+            flag_document: Some(serde_json::from_str(original).unwrap()),
+        })
+        .unwrap();
+    let mut events = f.engine.subscribe();
+    let view = full(&f.engine, &scoped).await;
+    assert_eq!(view.effective["model"], "custom");
+    assert_eq!(view.effective["sandbox"]["enabled"], false);
+    for file in files {
+        let raw: Value =
+            serde_json::from_slice(&fs::read(f.tmp.path().join(file)).unwrap()).unwrap();
+        assert_eq!(
+            raw,
+            json!({"sandbox":{"future":81},"sandboxEnabled":false,"model":"custom"})
+        );
+        assert_eq!(
+            events.try_recv().unwrap().origin,
+            ChangeOrigin::InternalWrite
+        );
+    }
+    assert!(events.try_recv().is_err());
+    assert_eq!(CONVERSIONS.load(Ordering::SeqCst), 8);
+    assert!(
+        f.engine
+            .flag_document(&scoped)
+            .unwrap()
+            .unwrap()
+            .contains_key("modelAccess")
+    );
+    full(&f.engine, &scoped).await;
+    full(&f.engine, &f.b).await;
+    assert_eq!(CONVERSIONS.load(Ordering::SeqCst), 8);
+}
+impl ChangeHook for Veto {
+    fn review(&self, _: SettingsChange) -> ChangeFuture<'_> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async { Ok(2) })
+    }
+}
+#[tokio::test]
+async fn external_veto_keeps_accepted_state_and_prevents_overwrite_then_next_edit_is_published() {
+    let f = Fixture::new();
+    f.engine
+        .register_fields(Registration::new("model", [FieldSpec::string("model")]))
+        .unwrap();
+    write(f.tmp.path(), "user/settings.json", r#"{"model":"before"}"#);
+    let old = layer(&f.engine, &f.a, ConfigSource::User).await;
+    let mut events = f.engine.subscribe();
+    let calls = Arc::new(AtomicUsize::new(0));
+    f.engine
+        .set_change_hook(Some(Arc::new(Veto(calls.clone()))));
+    write(f.tmp.path(), "user/settings.json", r#"{"model":"vetoed"}"#);
+    f.engine.refresh_external().await.unwrap();
+    f.engine.refresh_external().await.unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        old.layer.hash,
+        layer(&f.engine, &f.a, ConfigSource::User).await.layer.hash
+    );
+    assert!(matches!(
+        f.engine
+            .write_fields(
+                &f.a,
+                WriteFields::patch(
+                    WritableSource::User,
+                    old.layer.hash.unwrap(),
+                    doc(json!({"model":"lost"}))
+                )
+            )
+            .await,
+        Err(SettingsError::LayerHashConflict { .. })
+    ));
+    assert!(events.try_recv().is_err());
+    f.engine.set_change_hook(None);
+    write(
+        f.tmp.path(),
+        "user/settings.json",
+        r#"{"model":"accepted"}"#,
+    );
+    f.engine.refresh_external().await.unwrap();
+    assert_eq!(
+        events.recv().await.unwrap().origin,
+        ChangeOrigin::ExternalChange
+    );
+    assert_eq!(full(&f.engine, &f.a).await.effective["model"], "accepted");
+    f.engine.refresh_external().await.unwrap();
+    assert!(events.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn damaged_and_disabled_files_and_memory_only_flags_are_isolated_by_binding() {
+    let f = Fixture::new();
+    f.engine
+        .register_fields(Registration::new("model", [FieldSpec::string("model")]))
+        .unwrap();
+    write(f.tmp.path(), "a/.cac/settings.json", "[");
+    let broken = layer(&f.engine, &f.a, ConfigSource::Project).await;
+    assert_eq!(broken.layer.status, LayerStatus::Invalid);
+    assert!(broken.layer.hash.is_none());
+    assert!(!broken.diagnostics.is_empty());
+    let root = f.tmp.path().join("a");
+    let scoped = f
+        .engine
+        .bind_workspace(WorkspaceBinding {
+            root: root.clone(),
+            directory: root,
+            enabled_sources: Some(vec![]),
+            flag_document: Some(doc(json!({"model":"flag"}))),
+        })
+        .unwrap();
+    let view = full(&f.engine, &scoped).await;
+    assert_eq!(view.effective["model"], "flag");
+    assert!(view.diagnostics.is_empty());
+    assert!(matches!(
+        f.engine
+            .read_config(&scoped, Some(ConfigSource::Project))
+            .await,
+        Err(SettingsError::SourceDisabled { .. })
+    ));
+    assert_eq!(
+        fs::read_to_string(f.tmp.path().join("a/.cac/settings.json")).unwrap(),
+        "["
+    );
+    f.engine.close_workspace(&scoped);
+    assert!(matches!(
+        f.engine.read_config(&scoped, None).await,
+        Err(SettingsError::UnknownWorkspace)
+    ));
+}
+
+#[tokio::test]
+async fn owner_controls_write_validation_and_only_managed_children_get_runtime_env() {
+    let f = Fixture::new();
+    f.engine
+        .register_fields(
+            Registration::new(
+                "owner",
+                [
+                    FieldSpec::number("temperature").range(0., 2.),
+                    FieldSpec::object("env").open(),
+                ],
+            )
+            .with_validator("limits", |s, d| {
+                validate_registered_fields(&[FieldSpec::number("temperature").range(0., 2.)], s, d)
+            })
+            .with_public_projection("env", |d| {
+                d.remove("env");
+            }),
+        )
+        .unwrap();
+    write(
+        f.tmp.path(),
+        "user/settings.json",
+        r#"{"temperature":1,"env":{"LANG":"C","MY_VARIABLE":"ok","ld_preload":"deny","CODEAGENT3_AUTH_TOKEN":"deny"}}"#,
+    );
+    let view = full(&f.engine, &f.a).await;
+    assert!(view.effective.get("env").is_none());
+    let env = f.engine.runtime_env(&f.a).await.unwrap();
+    assert_eq!(
+        env.into_iter().collect::<Vec<_>>(),
+        vec![
+            ("LANG".into(), "C".into()),
+            ("MY_VARIABLE".into(), "ok".into())
+        ]
+    );
+    let target = layer(&f.engine, &f.a, ConfigSource::Project).await;
+    let change = WriteFields::patch(
+        WritableSource::Project,
+        target.layer.hash.unwrap(),
+        doc(json!({"temperature":8})),
+    );
+    assert!(matches!(
+        f.engine.validate_change(&f.a, &change).await,
+        Err(SettingsError::Validation(_))
+    ));
+    f.engine.write_fields(&f.a, change).await.unwrap();
+    let view = full(&f.engine, &f.a).await;
+    assert_eq!(view.effective["temperature"], 1);
+    assert_eq!(
+        view.layers
+            .into_iter()
+            .find(|l| l.source == ConfigSource::Project)
+            .unwrap()
+            .values
+            .unwrap()["temperature"],
+        8
+    );
+}
+
+#[tokio::test]
+async fn split_global_update_reports_second_file_conflict_and_preserves_private_state() {
+    use codeagent_plugin_configuration_and_feature_flags::settings::storage::FileTarget;
+    let f = Fixture::new();
+    f.engine
+        .register_fields(
+            Registration::new(
+                "ui",
+                [FieldSpec::string("theme"), FieldSpec::string("model")],
+            )
+            .with_validator("ui", |_, _| vec![]),
+        )
+        .unwrap();
+    write(
+        f.tmp.path(),
+        "user/settings.json",
+        r#"{"model":"one","privateUser":22}"#,
+    );
+    write(
+        f.tmp.path(),
+        ".cac.json",
+        r#"{"theme":"dark","token":"private"}"#,
+    );
+    let public = f.engine.read_global(&f.a).await.unwrap();
+    assert_eq!(public, doc(json!({"model":"one","theme":"dark"})));
+    let global = FileTarget::resolve(f.tmp.path(), &f.tmp.path().join(".cac.json")).unwrap();
+    let mut held = global
+        .lock(WritableSource::User, std::time::Duration::from_secs(1))
+        .unwrap();
+    let mut events = f.engine.subscribe();
+    let e = f.engine.clone();
+    let a = f.a.clone();
+    let saving = tokio::spawn(async move {
+        e.update_global(&a, doc(json!({"model":"two","theme":"light"})))
+            .await
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(3), events.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut concurrent = held.document().unwrap().clone();
+    concurrent.insert("theme".into(), "other".into());
+    held.commit(concurrent).unwrap();
+    drop(held);
+    assert!(
+        matches!(saving.await.unwrap(),Err(SettingsError::PartialGlobal{user_status,global_status,..}) if user_status=="committed" && global_status=="not_committed")
+    );
+    f.engine.refresh_external().await.unwrap();
+    assert_eq!(
+        f.engine.read_global(&f.a).await.unwrap(),
+        doc(json!({"model":"two","theme":"other"}))
+    );
+    let disk: Value =
+        serde_json::from_slice(&fs::read(f.tmp.path().join(".cac.json")).unwrap()).unwrap();
+    assert_eq!(disk["token"], "private");
+}

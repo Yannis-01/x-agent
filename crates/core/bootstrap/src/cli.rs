@@ -43,12 +43,13 @@ mod worker_memory_cli_tests;
 mod worker_provider_cli_tests;
 
 const DEFAULT_BIND: &str = "127.0.0.1:8765";
-const USAGE: &str = "codeagent-server --data-dir <path> [--bind <loopback:port>] [--profile <yaml>] [--model-address <loopback:port> --model <id> [--model-streaming true]] [--wasm-memory <plugin@version>] [--wasm-text-tool <operation=plugin@version>] [--worker <plugin@version#sha256> | --worker-stateful <plugin@version#sha256> | --worker-stateful-text-tool <operation=plugin@version#sha256> | --worker-text-tool <operation=plugin@version#sha256> | --worker-stream-text-tool <operation=plugin@version#sha256> | --worker-provider <plugin@version#sha256> | --worker-memory <plugin@version#sha256> | --worker-executor <plugin@version#sha256>] [--windows-client-credentials]";
+const USAGE: &str = "codeagent-server --data-dir <path> [--bind <loopback:port>] [--profile <yaml>] [--settings <object-or-path>] [--setting-sources <sources>] [--model-address <loopback:port> --model <id> [--model-streaming true]] [--wasm-memory <plugin@version>] [--wasm-text-tool <operation=plugin@version>] [--worker <plugin@version#sha256> | --worker-stateful <plugin@version#sha256> | --worker-stateful-text-tool <operation=plugin@version#sha256> | --worker-text-tool <operation=plugin@version#sha256> | --worker-stream-text-tool <operation=plugin@version#sha256> | --worker-provider <plugin@version#sha256> | --worker-memory <plugin@version#sha256> | --worker-executor <plugin@version#sha256>] [--windows-client-credentials]";
 
 struct Options {
     data_dir: PathBuf,
     bind: SocketAddr,
     profile: Option<PathBuf>,
+    workspace_settings: core_bootstrap::WorkspaceSettingsInput,
     model_provider: Option<(SocketAddr, String)>,
     model_streaming: bool,
     wasm_tools: Vec<WasiTextBinding>,
@@ -62,6 +63,9 @@ fn options(mut args: impl Iterator<Item = OsString>) -> io::Result<Option<Option
     let mut data_dir = None;
     let mut bind = DEFAULT_BIND.parse().expect("valid default address");
     let mut profile = None;
+    let mut settings = None;
+    let mut inherit_settings = false;
+    let mut sources = None;
     let mut model_address: Option<SocketAddr> = None;
     let mut model_name = None;
     let mut model_streaming = None;
@@ -74,6 +78,20 @@ fn options(mut args: impl Iterator<Item = OsString>) -> io::Result<Option<Option
         match flag.to_str() {
             Some("-h" | "--help") => return Ok(None),
             Some("--data-dir") => data_dir = args.next().map(PathBuf::from),
+            Some("--inherit-settings") if !inherit_settings => inherit_settings = true,
+            Some("--settings") if settings.is_none() => {
+                settings = Some(
+                    args.next()
+                        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, USAGE))?,
+                );
+            }
+            Some("--setting-sources") if sources.is_none() => {
+                sources = Some(
+                    args.next()
+                        .and_then(|s| s.into_string().ok())
+                        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, USAGE))?,
+                );
+            }
             Some("--profile") => {
                 let path = args
                     .next()
@@ -223,7 +241,14 @@ fn options(mut args: impl Iterator<Item = OsString>) -> io::Result<Option<Option
             "Worker Memory requires a configured loopback model and exclusive memory ranking",
         ));
     }
+    let mut workspace_settings =
+        core_bootstrap::WorkspaceSettingsInput::parse(settings.as_deref(), sources.as_deref())?;
+    if inherit_settings {
+        workspace_settings = workspace_settings
+            .inherit_child(env::var_os("CODEAGENT3_FLAG_SETTINGS_PATH").as_deref())?;
+    }
     Ok(Some(Options {
+        workspace_settings,
         data_dir,
         bind,
         profile,
@@ -322,7 +347,11 @@ async fn run() -> io::Result<()> {
         args.next();
         return service_manager::run(action, args);
     }
+    if args.peek().is_some_and(|arg| arg == "serve") {
+        args.next();
+    }
     let Some(Options {
+        workspace_settings,
         data_dir,
         bind,
         profile,
@@ -498,6 +527,7 @@ async fn run() -> io::Result<()> {
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     let has_plugin_config = worker.is_some() || !wasm_tools.is_empty() || wasm_memory.is_some();
     let prepare_runtime = async |service: &mut LocalService| {
+        service.configure_workspace_settings(workspace_settings)?;
         service
             .configure_wasi(&wasm_tools, wasm_memory.as_ref())
             .await?;

@@ -1,0 +1,180 @@
+use super::document::remove;
+use super::*;
+use core_contracts::settings::FieldDiagnostic;
+use serde_json::Value;
+
+#[derive(Debug, Clone, Default)]
+pub struct LayerProjection {
+    pub values: Document,
+    pub accepted: Document,
+    pub diagnostics: Vec<FieldDiagnostic>,
+    pub invalid: bool,
+}
+
+impl FieldCatalog {
+    pub fn project(&self, source: ConfigSource, raw: &Document) -> LayerProjection {
+        let mut result = LayerProjection::default();
+        for r in self.registrations.values() {
+            let all = self.owner_view(r, raw, true);
+            let visible = self.owner_view(r, raw, false);
+            let mut usable = visible.clone();
+            if let Ok(issues) = r.validate(Some(source), &all) {
+                for mut issue in issues {
+                    issue.source = Some(source);
+                    if self.owner_of(&issue.path) == Some(&r.owner) {
+                        remove(&mut usable, &issue.path);
+                    } else {
+                        usable.clear();
+                    }
+                    result.diagnostics.push(issue);
+                }
+            } else if !all.is_empty() {
+                usable.clear();
+                for path in all.keys() {
+                    result.diagnostics.push(FieldDiagnostic {
+                        source: Some(source),
+                        path: path.clone(),
+                        message: format!("{} has no validator for this setting", r.owner),
+                    });
+                }
+            }
+            overlay_projection(&mut result.values, visible);
+            overlay_projection(&mut result.accepted, usable);
+        }
+        if source == ConfigSource::Flag && !result.diagnostics.is_empty() {
+            result.invalid = true;
+            result.accepted.clear();
+        }
+        result
+    }
+
+    pub fn effective_diagnostics(&self, effective: &Document) -> Vec<FieldDiagnostic> {
+        let mut diagnostics = Vec::new();
+        for r in self.registrations.values() {
+            let mut owned = Document::new();
+            for e in self.entries.values().filter(|e| e.owner == r.owner) {
+                if let Some(v) = get(effective, &e.path) {
+                    let _ = put(&mut owned, &e.path, v.clone());
+                }
+            }
+            diagnostics.extend(
+                r.validate(None, &owned)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|mut d| {
+                        d.source = None;
+                        d
+                    }),
+            );
+        }
+        diagnostics
+    }
+
+    pub(super) fn owner_view(&self, r: &Registration, raw: &Document, private: bool) -> Document {
+        let mut out = Document::new();
+        let mut collapsed = Vec::new();
+        for e in self
+            .entries
+            .values()
+            .filter(|e| e.owner == r.owner && (private || !e.private))
+        {
+            let value = get(raw, &e.storage).or_else(|| {
+                r.compat
+                    .as_ref()?
+                    .path_pairs
+                    .iter()
+                    .rev()
+                    .find_map(|(old, new)| {
+                        if new == &e.storage {
+                            get(raw, old)
+                        } else {
+                            None
+                        }
+                    })
+            });
+            let masked = e.path.match_indices('.').any(|(i, _)| {
+                let p = &e.path[..i];
+                let physical = self.entries.get(p).map(|a| a.storage.as_str()).unwrap_or(p);
+                get(raw, physical).is_some_and(Value::is_null)
+            }) || e
+                .storage
+                .match_indices('.')
+                .any(|(i, _)| get(raw, &e.storage[..i]).is_some_and(Value::is_null));
+            let mut value = match value {
+                Some(Value::Null) if e.field.kind == FieldType::Object => {
+                    collapsed.push(e.path.as_str());
+                    Value::Object(Document::new())
+                }
+                Some(Value::Object(data)) if e.field.kind == FieldType::Object => {
+                    let mut extras = if e.field.open {
+                        data.clone()
+                    } else {
+                        Document::new()
+                    };
+                    if e.field.open {
+                        for descendant in self
+                            .entries
+                            .values()
+                            .filter(|child| below(&child.storage, &e.storage))
+                        {
+                            remove(&mut extras, &descendant.storage[e.storage.len() + 1..]);
+                        }
+                        // Old storage aliases are also consumed rather than exposed as extensions.
+                        if let Some(c) = &r.compat {
+                            for (old, _) in &c.path_pairs {
+                                if below(old, &e.storage) {
+                                    remove(&mut extras, &old[e.storage.len() + 1..]);
+                                }
+                            }
+                        }
+                    }
+                    Value::Object(extras)
+                }
+                // Invalid containers have no declared public shape. Keep them for the owner's
+                // diagnostics without exposing unknown descendants in a public response.
+                Some(v)
+                    if !private
+                        && !v.is_null()
+                        && ((v.is_object() && e.field.kind != FieldType::Object)
+                            || (v.is_array() && e.field.kind != FieldType::Array)
+                            || (e.field.kind == FieldType::Object && !v.is_object())) =>
+                {
+                    continue;
+                }
+                Some(v) => v.clone(),
+                None if masked => Value::Null,
+                None => continue,
+            };
+            if masked && value.is_null() && e.field.kind == FieldType::Object {
+                collapsed.push(e.path.as_str());
+                value = Value::Object(Document::new());
+            }
+            let _ = put(&mut out, &e.path, value);
+        }
+        for path in collapsed.into_iter().rev() {
+            if get(&out, path)
+                .and_then(Value::as_object)
+                .is_some_and(|m| m.values().all(Value::is_null))
+            {
+                let _ = put(&mut out, path, Value::Null);
+            }
+        }
+        if !private && let Some((_, project)) = &r.public_projection {
+            project(&mut out);
+        }
+        out
+    }
+}
+
+/// Projections from different owners may share an implicit object prefix.
+/// Unlike the effective configuration, explicit nulls remain present in a layer.
+fn overlay_projection(target: &mut Document, source: Document) {
+    for (k, v) in source {
+        match (target.get_mut(&k), v) {
+            (Some(Value::Object(a)), Value::Object(b)) => overlay_projection(a, b),
+            (_, v) => {
+                target.insert(k, v);
+            }
+        }
+    }
+}

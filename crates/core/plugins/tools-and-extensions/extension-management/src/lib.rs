@@ -30,6 +30,8 @@ pub use state_schema::{StateSchemaError, VerifiedStateSchema};
 #[path = "../tests/unit/tests.rs"]
 mod tests;
 
+pub mod settings;
+
 mod descriptor;
 pub use descriptor::{DESCRIPTOR, PLUGIN_ID};
 pub use plugin::{Activation, Factory};

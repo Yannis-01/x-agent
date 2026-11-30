@@ -66,6 +66,7 @@ enum PolicyBinding {
 pub struct ServerState {
     pub app: SharedState,
     managed_app: Option<Arc<AppService>>,
+    pub(crate) settings: Option<Arc<crate::settings_http::HostSettings>>,
     turn_admission: Option<Arc<crate::turns::TurnAdmissionService>>,
     turn_context: Option<Arc<crate::turn_runner::TurnContextService>>,
     pub auth_token: Option<String>,
@@ -106,6 +107,7 @@ impl ServerState {
         Self {
             app: Arc::new(Mutex::new(AppState::default())),
             managed_app: None,
+            settings: None,
             turn_admission: None,
             turn_context: None,
             auth_token: Some(token.into()),
@@ -146,6 +148,7 @@ impl ServerState {
         Self {
             app: Arc::new(Mutex::new(app)),
             managed_app: None,
+            settings: None,
             turn_admission: None,
             turn_context: None,
             auth_token: None,
@@ -505,8 +508,18 @@ impl ServerState {
         headers: &HeaderMap,
         scope: TokenScope,
     ) -> Option<RequestIdentity> {
+        self.identify_any(headers, &[scope])
+            .map(|(identity, _)| identity)
+    }
+
+    pub(crate) fn identify_any(
+        &self,
+        headers: &HeaderMap,
+        scopes: &[TokenScope],
+    ) -> Option<(RequestIdentity, TokenScope)> {
+        let first = *scopes.first()?;
         if self.auth_token.is_none() && self.devices.is_none() {
-            return Some(RequestIdentity::Launcher);
+            return Some((RequestIdentity::Launcher, first));
         }
         let mut authorization = headers.get_all(axum::http::header::AUTHORIZATION).iter();
         let token = authorization
@@ -520,18 +533,26 @@ impl ServerState {
         if self.auth_token.as_ref().is_some_and(|expected| {
             bool::from(Sha256::digest(token).ct_eq(&Sha256::digest(expected)))
         }) {
-            return Some(RequestIdentity::Launcher);
+            return Some((RequestIdentity::Launcher, first));
         }
-        let principal = self.devices.as_ref()?.authenticate(token, scope).ok()??;
-        // Bootstrap 令牌持有 Read/Write 仅用于委托校验，绝不直接访问任何普通传输。
-        if scope != TokenScope::Bootstrap && principal.scopes.contains(&TokenScope::Bootstrap) {
-            return None;
-        }
+        let principal = self
+            .devices
+            .as_ref()?
+            .authenticate_any(token, scopes)
+            .ok()??;
+        let scope = scopes.iter().copied().find(|s| {
+            principal.scopes.contains(s)
+                && (!principal.scopes.contains(&TokenScope::Bootstrap)
+                    || *s == TokenScope::Bootstrap)
+        })?;
         // 单用户服务只接纳所属用户的设备；其它主体不能通过传输层切换身份。
-        (principal.owner_id == "local-user").then_some(RequestIdentity::Device {
-            owner_id: principal.owner_id,
-            device_id: principal.device_id,
-        })
+        (principal.owner_id == "local-user").then_some((
+            RequestIdentity::Device {
+                owner_id: principal.owner_id,
+                device_id: principal.device_id,
+            },
+            scope,
+        ))
     }
 }
 
@@ -540,6 +561,7 @@ impl Default for ServerState {
         Self {
             app: Arc::new(Mutex::new(AppState::default())),
             managed_app: None,
+            settings: None,
             turn_admission: None,
             turn_context: None,
             auth_token: None,

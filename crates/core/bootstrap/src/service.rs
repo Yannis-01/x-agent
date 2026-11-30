@@ -133,6 +133,69 @@ pub struct LocalService {
 type PersistenceService = SqliteStore;
 
 impl LocalService {
+    /// Runs during host startup before the listener accepts workspace requests.
+    pub fn configure_workspace_settings(
+        &mut self,
+        input: crate::WorkspaceSettingsInput,
+    ) -> io::Result<()> {
+        let host = self
+            .state
+            .settings
+            .as_ref()
+            .ok_or_else(|| io::Error::other("workspace settings unavailable"))?;
+        host.configure(input)
+    }
+
+    /// Bind explicit startup options to an already registered workspace in this serve instance.
+    pub fn bind_workspace_settings(
+        &self,
+        workspace: &str,
+        input: crate::WorkspaceSettingsInput,
+    ) -> io::Result<core_contracts::settings::WorkspaceHandle> {
+        let host = self
+            .state
+            .settings
+            .as_ref()
+            .ok_or_else(|| io::Error::other("workspace settings unavailable"))?;
+        host.bind_registered(&self.state, workspace, input)
+            .map_err(io::Error::other)
+    }
+
+    /// A receiver observes accepted changes only for files in its workspace's enabled sources.
+    pub fn watch_workspace_settings(
+        &self,
+        workspace: &core_contracts::settings::WorkspaceHandle,
+    ) -> io::Result<
+        tokio::sync::watch::Receiver<Option<core_services::base::settings_events::SettingsChange>>,
+    > {
+        self.state
+            .settings
+            .as_ref()
+            .ok_or_else(|| io::Error::other("workspace settings unavailable"))?
+            .subscribe(workspace)
+            .map_err(io::Error::other)
+    }
+
+    pub fn close_workspace_settings(&self, workspace: &core_contracts::settings::WorkspaceHandle) {
+        if let Some(host) = &self.state.settings {
+            host.close(workspace);
+        }
+    }
+
+    /// Prepare a trusted CodeAgent child process with the workspace's filtered environment.
+    pub async fn prepare_settings_child(
+        &self,
+        workspace: &core_contracts::settings::WorkspaceHandle,
+        command: &mut std::process::Command,
+    ) -> io::Result<crate::ChildSettingsFile> {
+        let host = self
+            .state
+            .settings
+            .as_ref()
+            .ok_or_else(|| io::Error::other("workspace settings unavailable"))?;
+        host.prepare_child(workspace, command).await
+    }
+
     pub(super) fn published_profile(
         &self,
     ) -> Option<codeagent_plugin_configuration_and_feature_flags::PublishedProfile> {

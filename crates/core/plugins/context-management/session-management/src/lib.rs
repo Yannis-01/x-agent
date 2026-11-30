@@ -5,6 +5,8 @@ pub mod sessions;
 pub mod storage;
 pub mod turn_storage;
 
+pub mod settings;
+
 mod descriptor;
 pub use descriptor::{DESCRIPTOR, PLUGIN_ID};
 pub use plugin::{Activation, Factory};

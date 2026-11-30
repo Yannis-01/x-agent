@@ -25,6 +25,7 @@ mod session_deletion;
 mod session_export;
 mod session_lifecycle;
 mod session_projection;
+pub mod settings;
 mod snapshot_capture;
 pub mod turn_runtime;
 pub use model::*;

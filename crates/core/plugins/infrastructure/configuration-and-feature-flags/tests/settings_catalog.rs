@@ -1,0 +1,422 @@
+use codeagent_plugin_configuration_and_feature_flags::settings::catalog::{
+    FieldCatalog, SchemaKind, merge_layer,
+};
+use core_contracts::settings::*;
+use serde_json::{Value, json};
+
+fn doc(value: Value) -> Document {
+    value.as_object().unwrap().clone()
+}
+fn mutation(value: Value) -> SettingsMutation {
+    SettingsMutation::Patch(doc(value))
+}
+fn allow(_: Option<ConfigSource>, _: &Document) -> Vec<FieldDiagnostic> {
+    vec![]
+}
+fn catalog() -> FieldCatalog {
+    let mut c = FieldCatalog::default();
+    c.register(
+        Registration::new(
+            "model",
+            [
+                FieldSpec::string("model"),
+                FieldSpec::number("temperature").range(0., 2.),
+            ],
+        )
+        .with_validator("model/1", |s, d| {
+            validate_registered_fields(
+                &[
+                    FieldSpec::string("model"),
+                    FieldSpec::number("temperature").range(0., 2.),
+                ],
+                s,
+                d,
+            )
+        }),
+    )
+    .unwrap();
+    let compat = ReadCompat {
+        rule_id: "sandbox/v3".into(),
+        path_pairs: vec![
+            ("sandbox.active".into(), "sandboxEnabled".into()),
+            ("sandbox.enabled".into(), "sandboxEnabled".into()),
+        ],
+        convert: |_, pairs| {
+            let value = pairs[0]
+                .new_value
+                .or_else(|| pairs.iter().rev().find_map(|p| p.old_value))
+                .unwrap();
+            Ok(pairs
+                .iter()
+                .filter(|p| p.old_value.is_some())
+                .map(|p| CompatEdit {
+                    from: p.old_path.into(),
+                    to: p.new_path.into(),
+                    value: value.clone(),
+                })
+                .collect())
+        },
+    };
+    c.register(
+        Registration::new(
+            "sandbox",
+            [FieldSpec::object("sandbox").properties([
+                FieldSpec::boolean("enabled").stored_at("sandboxEnabled"),
+                FieldSpec::array("allow"),
+            ])],
+        )
+        .with_compat(compat)
+        .with_validator("sandbox/1", allow),
+    )
+    .unwrap();
+    c
+}
+#[test]
+fn registration_is_atomic_idempotent_and_checks_physical_and_historical_paths() {
+    let mut c = catalog();
+    let r = Registration::new("display", [FieldSpec::string("display")]);
+    assert!(c.register(r.clone()).unwrap());
+    assert!(!c.register(r).unwrap());
+    for field in [
+        FieldSpec::string("model"),
+        FieldSpec::string("renamed").stored_at("sandboxEnabled"),
+        FieldSpec::string("old").stored_at("sandbox.active"),
+        FieldSpec::string("sandbox.child"),
+    ] {
+        let result = c.register(Registration::new(
+            "other",
+            [FieldSpec::string("newKey"), field],
+        ));
+        assert!(matches!(
+            result,
+            Err(SettingsError::FieldOwnershipConflict { .. })
+        ));
+        assert_eq!(c.owner_of("newKey"), None);
+    }
+}
+#[test]
+fn multiple_legacy_paths_preserve_explicit_new_values_and_unknown_siblings() {
+    let c = catalog();
+    let raw = doc(
+        json!({"sandbox":{"enabled":true,"active":true,"future":9},"sandboxEnabled":false,"alien":4}),
+    );
+    let updated = c.migrate(ConfigSource::User, &raw).unwrap();
+    assert_eq!(
+        updated,
+        doc(json!({"sandbox":{"future":9},"sandboxEnabled":false,"alien":4}))
+    );
+    assert_eq!(updated, c.migrate(ConfigSource::User, &updated).unwrap());
+    let vis = c.project(ConfigSource::User, &updated);
+    assert_eq!(vis.values, doc(json!({"sandbox":{"enabled":false}})));
+    let bad = c.apply(
+        WritableSource::User,
+        &updated,
+        &SettingsMutation::Edits(vec![SettingsEdit::Set {
+            path: "sandbox".into(),
+            value: json!({"enabled":true}),
+        }]),
+        Some("sandbox"),
+    );
+    assert!(matches!(bad, Err(SettingsError::InvalidRequest(_))));
+}
+#[test]
+fn patch_merge_set_remove_and_scope_preserve_the_other_storage_fields() {
+    let c = catalog();
+    let mut raw = doc(json!({"sandbox":{"allow":["a"],"future":7},"model":"x","alien":4}));
+    raw = c
+        .apply(
+            WritableSource::Project,
+            &raw,
+            &mutation(json!({"sandbox":{"enabled":false,"allow":["a","b"]}})),
+            Some("sandbox"),
+        )
+        .unwrap();
+    assert_eq!(
+        raw,
+        doc(
+            json!({"sandbox":{"allow":["a","b"],"future":7},"sandboxEnabled":false,"model":"x","alien":4})
+        )
+    );
+    assert!(
+        c.apply(
+            WritableSource::User,
+            &raw,
+            &mutation(json!({"temperature":1})),
+            Some("sandbox")
+        )
+        .is_err()
+    );
+    let edits = SettingsMutation::Edits(vec![
+        SettingsEdit::Set {
+            path: "sandbox.allow".into(),
+            value: json!(["b"]),
+        },
+        SettingsEdit::Remove {
+            path: "sandbox.enabled".into(),
+        },
+    ]);
+    raw = c
+        .apply(WritableSource::User, &raw, &edits, Some("sandbox"))
+        .unwrap();
+    assert_eq!(
+        raw,
+        doc(json!({"sandbox":{"allow":["b"],"future":7},"model":"x","alien":4}))
+    );
+    assert!(
+        c.apply(
+            WritableSource::User,
+            &raw,
+            &mutation(json!({"sandbox":{"alien":1}})),
+            None
+        )
+        .is_err()
+    );
+}
+#[test]
+fn projections_keep_invalid_direct_values_and_only_merge_accepted_fields() {
+    let c = catalog();
+    let raw = doc(json!({"model":"x","temperature":3,"alien":"private"}));
+    let p = c.project(ConfigSource::Project, &raw);
+    assert!(!p.invalid);
+    assert_eq!(p.values, doc(json!({"model":"x","temperature":3})));
+    assert_eq!(p.accepted, doc(json!({"model":"x"})));
+    assert_eq!(p.diagnostics[0].source, Some(ConfigSource::Project));
+    let f = c.project(ConfigSource::Flag, &raw);
+    assert!(f.invalid);
+    assert!(f.accepted.is_empty());
+    assert!(
+        c.validate_change(
+            WritableSource::Project,
+            &raw,
+            &mutation(json!({"model":"y"}))
+        )
+        .is_ok()
+    );
+    assert!(matches!(
+        c.validate_change(
+            WritableSource::Project,
+            &raw,
+            &mutation(json!({"temperature":3}))
+        ),
+        Err(SettingsError::Validation(_))
+    ));
+    // The writer accepts structurally valid values without duplicating a business validator.
+    assert!(
+        c.apply(
+            WritableSource::Project,
+            &Document::new(),
+            &mutation(json!({"temperature":3})),
+            Some("model")
+        )
+        .is_ok()
+    );
+}
+#[test]
+fn mask_and_source_merge_preserve_distinct_missing_and_explicit_null() {
+    let c = catalog();
+    let raw = doc(json!({"sandbox":null}));
+    assert!(c.migrate(ConfigSource::Project, &raw).is_err());
+    assert_eq!(c.project(ConfigSource::Project, &raw).values, raw);
+    let mut effective = doc(json!({"sandbox":{"enabled":true},"list":[1,2],"a":{"x":1}}));
+    merge_layer(
+        &mut effective,
+        &doc(json!({"sandbox":null,"list":[2,3],"a":{"y":0}})),
+    );
+    assert_eq!(effective, doc(json!({"list":[1,2,3],"a":{"x":1,"y":0}})));
+}
+#[test]
+fn private_values_and_redacted_extension_keys_are_not_sdk_editable() {
+    let mut c = FieldCatalog::default();
+    c.register(
+        Registration::new(
+            "env",
+            [
+                FieldSpec::object("env").open(),
+                FieldSpec::string("token").private(),
+            ],
+        )
+        .with_validator("env/1", allow)
+        .with_public_projection("safe/1", |d| {
+            if let Some(e) = d.get_mut("env").and_then(Value::as_object_mut) {
+                e.remove("SECRET");
+            }
+        }),
+    )
+    .unwrap();
+    let original = doc(json!({"token":"s","env":{"LANG":"en","SECRET":"s"}}));
+    assert_eq!(
+        c.project(ConfigSource::User, &original).values,
+        doc(json!({"env":{"LANG":"en"}}))
+    );
+    assert!(
+        c.validate_change(
+            WritableSource::User,
+            &original,
+            &mutation(json!({"env":{"LANG":"fr"}}))
+        )
+        .is_ok()
+    );
+    for patch in [json!({"env":{"SECRET":null}}), json!({"token":null})] {
+        assert!(
+            c.validate_change(WritableSource::User, &original, &mutation(patch))
+                .is_err()
+        );
+    }
+}
+#[test]
+fn schemas_use_logical_and_physical_paths() {
+    let c = catalog();
+    let file = c.schema(SchemaKind::Layer);
+    let effective = c.schema(SchemaKind::Effective);
+    assert!(file["properties"]["sandboxEnabled"].is_object());
+    assert_eq!(
+        effective["properties"]["sandbox"]["properties"]["enabled"]["type"],
+        "boolean"
+    );
+}
+#[test]
+fn replacements_keep_private_siblings_and_do_not_address_a_field_by_legacy_alias() {
+    let c = catalog();
+    let raw = doc(json!({"sandbox":{"future":7}}));
+    assert!(
+        c.apply(
+            WritableSource::Project,
+            &raw,
+            &mutation(json!({"sandbox":42})),
+            None
+        )
+        .is_err()
+    );
+    let mut c = FieldCatalog::default();
+    c.register(
+        Registration::new(
+            "plug",
+            [FieldSpec::object("flags")
+                .open()
+                .properties([FieldSpec::boolean("visible").stored_at("flatVisible")])],
+        )
+        .with_compat(ReadCompat {
+            path_pairs: vec![("flags.legacy".into(), "flatVisible".into())],
+            rule_id: "1".into(),
+            convert: |_, _| Ok(vec![]),
+        }),
+    )
+    .unwrap();
+    for change in [
+        SettingsMutation::Edits(vec![SettingsEdit::Set {
+            path: "flags.legacy".into(),
+            value: json!(true),
+        }]),
+        SettingsMutation::Edits(vec![SettingsEdit::Set {
+            path: "flags".into(),
+            value: json!({"legacy":true}),
+        }]),
+        SettingsMutation::Edits(vec![SettingsEdit::Remove {
+            path: "flags.legacy".into(),
+        }]),
+        mutation(json!({"flags":{"legacy":true}})),
+    ] {
+        assert!(
+            c.apply(WritableSource::Project, &Document::new(), &change, None)
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn defaults_and_whole_object_replacement_translate_nested_logical_names() {
+    let mut c = FieldCatalog::default();
+    c.register(Registration::new(
+        "plug",
+        [FieldSpec::object("flags")
+            .properties([FieldSpec::boolean("sub.group.visible").stored_at("flatVisible")])
+            .default_value(json!({"sub":{"group":{"visible":true}}}))],
+    ))
+    .unwrap();
+    assert_eq!(c.defaults(), doc(json!({"flatVisible":true})));
+    let change = SettingsMutation::Edits(vec![SettingsEdit::Set {
+        path: "flags".into(),
+        value: json!({"sub":{"group":{"visible":false}}}),
+    }]);
+    assert_eq!(
+        c.apply(WritableSource::Project, &c.defaults(), &change, None)
+            .unwrap(),
+        doc(json!({"flatVisible":false}))
+    );
+}
+
+#[test]
+fn numeric_array_deduplication_uses_the_same_identity_as_the_hash() {
+    let mut current: Document = serde_json::from_str(r#"{"items":[1.0,{"k":1e0}]}"#).unwrap();
+    let incoming: Document = serde_json::from_str(r#"{"items":[1,{"k":1.00},2]}"#).unwrap();
+    merge_layer(&mut current, &incoming);
+    assert_eq!(current["items"].as_array().unwrap().len(), 3);
+}
+#[test]
+fn sdk_public_project_patch_preserves_hidden_fields_at_all_depths() {
+    let mut c = FieldCatalog::default();
+    c.register(
+        Registration::new("session", [FieldSpec::object("projects").open()])
+            .with_validator("session/1", allow)
+            .with_public_projection("session/public", |d| {
+                if let Some(projects) = d.get_mut("projects").and_then(Value::as_object_mut) {
+                    for info in projects.values_mut().filter_map(Value::as_object_mut) {
+                        info.retain(|k, _| k == "allowed");
+                    }
+                }
+            }),
+    )
+    .unwrap();
+    let raw = doc(json!({"projects":{"/work/a.b":{"allowed":["a"],"lastPrivateSession":"id"}}}));
+    let patch = mutation(json!({"projects":{"/work/a.b":{"allowed":["b"]}}}));
+    c.validate_change(WritableSource::User, &raw, &patch)
+        .unwrap();
+    let saved = c.apply(WritableSource::User, &raw, &patch, None).unwrap();
+    assert_eq!(saved["projects"]["/work/a.b"]["lastPrivateSession"], "id");
+    for patch in [
+        json!({"projects":null}),
+        json!({"projects":{"/work/a.b":null}}),
+        json!({"projects":{"/work/a.b":{"lastPrivateSession":"rewrite"}}}),
+    ] {
+        assert!(
+            c.validate_change(WritableSource::User, &raw, &mutation(patch))
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn missing_validators_and_undeclared_composite_data_fail_closed() {
+    let mut c = catalog();
+    c.register(Registration::new("display", [FieldSpec::string("display")]).without_validator())
+        .unwrap();
+    let raw = doc(json!({"display":"blue","model":{"unknownPrivateProperty":"sensitive"}}));
+    let view = c.project(ConfigSource::User, &raw);
+    assert_eq!(view.values, doc(json!({"display":"blue"})));
+    assert!(view.accepted.is_empty());
+    assert_eq!(view.diagnostics.len(), 2);
+    assert!(
+        c.validate_change(
+            WritableSource::User,
+            &raw,
+            &mutation(json!({"display":"red"}))
+        )
+        .is_err()
+    );
+}
+#[test]
+fn simple_declarations_supply_the_default_owner_validator() {
+    let mut c = FieldCatalog::default();
+    c.register(Registration::new("display", [FieldSpec::string("display")]))
+        .unwrap();
+    let valid = doc(json!({"display":"blue"}));
+    assert_eq!(c.project(ConfigSource::User, &valid).accepted, valid);
+    assert!(
+        c.validate_change(
+            WritableSource::User,
+            &valid,
+            &mutation(json!({"display":42}))
+        )
+        .is_err()
+    );
+}

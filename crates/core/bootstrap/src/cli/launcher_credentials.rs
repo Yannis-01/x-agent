@@ -93,7 +93,12 @@ impl LauncherCredentials {
         publish: impl FnOnce(SocketAddr, &str, i64) -> io::Result<()>,
     ) -> io::Result<()> {
         let scopes: &[TokenScope] = match self.purpose {
-            Purpose::Device => &[TokenScope::Read, TokenScope::Write],
+            Purpose::Device => &[
+                TokenScope::Read,
+                TokenScope::Write,
+                TokenScope::ConfigRead,
+                TokenScope::ConfigWrite,
+            ],
             Purpose::Approval => &[TokenScope::Approve],
             Purpose::Plugin => &[TokenScope::PluginManage],
             Purpose::Profile => &[TokenScope::ProfileManage],

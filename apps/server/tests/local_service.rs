@@ -45,6 +45,8 @@ mod session_recovery;
 mod session_retention;
 #[path = "local_service/wasi_tool.rs"]
 mod wasi_tool;
+#[path = "local_service/workspace_settings.rs"]
+mod workspace_settings;
 
 fn loopback() -> SocketAddr {
     "127.0.0.1:0".parse().unwrap()
