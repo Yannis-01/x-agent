@@ -3,7 +3,7 @@ use axum::{
     extract::{Request, State},
     http::{HeaderMap, StatusCode, Uri},
     middleware::Next,
-    response::{IntoResponse, Response},
+    response::Response,
 };
 use std::{
     path::{Component, Path, PathBuf},
@@ -21,21 +21,24 @@ pub(crate) async fn resolve(
     if request.extensions().get::<SkipRequestDirectory>().is_some() {
         return next.run(request).await;
     }
-    match resolve_directory(
-        startup_directory.as_deref(),
-        request.uri(),
-        request.headers(),
-    )
-    .await
-    {
-        Ok(directory) => {
-            RequestDirectory::insert(request.extensions_mut(), directory, startup_directory);
-            next.run(request).await
-        }
-        Err(error) => error
-            .with_request_path(request.uri().path())
-            .into_response(),
-    }
+    RequestDirectory::insert_resolver(request.extensions_mut(), move |parts| {
+        let base = startup_directory.clone();
+        let uri = parts.uri.clone();
+        let headers = parts.headers.clone();
+        Box::pin(async move {
+            resolve_directory(base.as_deref(), &uri, &headers)
+                .await
+                .and_then(|resolved| {
+                    resolved
+                        .or_else(|| base.as_deref().map(Path::to_path_buf))
+                        .ok_or_else(|| {
+                            ApiError::internal("Request working directory is unavailable")
+                        })
+                })
+                .map_err(|error| error.with_request_path(uri.path()))
+        })
+    });
+    next.run(request).await
 }
 
 async fn resolve_directory(

@@ -21,6 +21,8 @@ pub struct SseOptions {
     pub max_retry_delay: Duration,
     /// Maximum reconnects after the first connection. None retries indefinitely.
     pub max_retries: Option<u32>,
+    /// Maximum byte size of a line and of an entire event frame.
+    pub max_frame_bytes: usize,
     pub cancellation: Option<CancellationToken>,
 }
 
@@ -30,6 +32,7 @@ impl Default for SseOptions {
             initial_retry: Duration::from_secs(3),
             max_retry_delay: Duration::from_secs(30),
             max_retries: None,
+            max_frame_bytes: 1024 * 1024,
             cancellation: None,
         }
     }
@@ -55,47 +58,68 @@ impl Client {
                     _ = cancellation.cancelled() => return,
                     response = client.send(&request, last_id.as_deref()) => response,
                 };
-                if let Ok(response) = response {
-                    let mut body = response.into_data_stream();
-                    let mut parser = Frames::default();
-                    loop {
-                        let frame = tokio::select! {
-                            biased;
-                            _ = cancellation.cancelled() => return,
-                            frame = body.next() => frame,
-                        };
-                        let Some(Ok(chunk)) = frame else { break };
-                        for byte in chunk {
-                            if parser.after_cr {
-                                parser.after_cr = false;
-                                if byte == b'\n' {
-                                    continue;
-                                }
-                            }
-                            match byte {
-                                b'\r' | b'\n' => {
-                                    parser.after_cr = byte == b'\r';
-                                    if let Some(data) = parser.end_line(&mut last_id, &mut initial_retry) {
-                                        if cancellation.is_cancelled() {
-                                            return;
-                                        }
-                                        let event = match serde_json::from_str(&data) {
-                                            Ok(event) => EventData::Known(event),
-                                            Err(_) => match serde_json::from_str(&data) {
-                                                Ok(value) => EventData::Json(value),
-                                                Err(_) => EventData::Raw(data),
-                                            },
-                                        };
-                                        yield Ok(event);
+                let failure = match response {
+                    Err(SdkError::SseCursorExpired) => {
+                        yield Err(SdkError::SseCursorExpired);
+                        return;
+                    }
+                    Err(error) => Some(error),
+                    Ok(response) => {
+                        let mut body = response.into_data_stream();
+                        let mut parser = Frames::default();
+                        loop {
+                            let frame = tokio::select! {
+                                biased;
+                                _ = cancellation.cancelled() => return,
+                                frame = body.next() => frame,
+                            };
+                            let chunk = match frame {
+                                Some(Ok(chunk)) => chunk,
+                                Some(Err(error)) => break Some(SdkError::Body(error)),
+                                None => break None,
+                            };
+                            for byte in chunk {
+                                if parser.after_cr {
+                                    parser.after_cr = false;
+                                    if byte == b'\n' {
+                                        continue;
                                     }
                                 }
-                                _ => parser.line.push(byte),
+                                if parser.frame_bytes >= options.max_frame_bytes
+                                    && !(matches!(byte, b'\r' | b'\n') && parser.line.is_empty())
+                                {
+                                    yield Err(SdkError::SseFrameTooLarge(options.max_frame_bytes));
+                                    return;
+                                }
+                                parser.frame_bytes = parser.frame_bytes.saturating_add(1);
+                                match byte {
+                                    b'\r' | b'\n' => {
+                                        parser.after_cr = byte == b'\r';
+                                        if let Some(data) = parser.end_line(&mut last_id, &mut initial_retry) {
+                                            if cancellation.is_cancelled() {
+                                                return;
+                                            }
+                                            let event = match serde_json::from_str(&data) {
+                                                Ok(event) => EventData::Known(event),
+                                                Err(_) => match serde_json::from_str(&data) {
+                                                    Ok(value) => EventData::Json(value),
+                                                    Err(_) => EventData::Raw(data),
+                                                },
+                                            };
+                                            yield Ok(event);
+                                        }
+                                    }
+                                    _ => parser.line.push(byte),
+                                }
                             }
                         }
                     }
-                }
+                };
 
                 if options.max_retries.is_some_and(|max| attempts >= max) {
+                    if let Some(error) = failure {
+                        yield Err(error);
+                    }
                     return;
                 }
                 let factor = 2_u32.saturating_pow(attempts.min(32));
@@ -113,6 +137,7 @@ impl Client {
 
 #[derive(Default)]
 struct Frames {
+    frame_bytes: usize,
     line: Vec<u8>,
     data: Vec<String>,
     after_cr: bool,
@@ -122,6 +147,7 @@ struct Frames {
 impl Frames {
     fn end_line(&mut self, last_id: &mut Option<String>, retry: &mut Duration) -> Option<String> {
         if self.line.is_empty() {
+            self.frame_bytes = 0;
             if let Some(id) = self.pending_id.take() {
                 *last_id = Some(id);
             }

@@ -573,6 +573,7 @@ impl LocalService {
             .await?;
         // Axum 从外向内执行后挂载的中间件。观测包住访问检查，访问检查先于业务处理器。
         let plugin_http = self.plugin_http.clone();
+        let plugin_methods = plugin_http.clone();
         let sdk_ready_token = self.sdk_ready.then(|| {
             self.state
                 .auth_token
@@ -605,7 +606,15 @@ impl LocalService {
             .merge(ui::router())
             .merge(hot_profile::routes())
             .merge(model_credential_routes)
-            .method_not_allowed_fallback(crate::http_errors::method_not_allowed)
+            .method_not_allowed_fallback(move |request: axum::extract::Request| {
+                let routes = plugin_methods.clone();
+                async move {
+                    match routes.dispatch_if_matched(request).await {
+                        Some(response) => response,
+                        None => crate::http_errors::method_not_allowed().await,
+                    }
+                }
+            })
             .fallback(move |request: axum::extract::Request| {
                 let routes = plugin_http.clone();
                 async move {

@@ -160,7 +160,7 @@ async fn http_routes_follow_a_cordis_plugin_on_the_running_listener() {
     assert!(
         request(addr, "POST", "/health", &authorized, "")
             .await
-            .starts_with("HTTP/1.1 405")
+            .starts_with("HTTP/1.1 204")
     );
     assert!(get(addr, "/health", "").await.starts_with("HTTP/1.1 200"));
 
@@ -192,7 +192,7 @@ async fn http_routes_follow_a_cordis_plugin_on_the_running_listener() {
             "message": "Workspace not found"
         }})
     );
-    let wrong_method = request(addr, "POST", "/health", &authorized, "").await;
+    let wrong_method = request(addr, "PUT", "/health", &authorized, "").await;
     assert!(wrong_method.contains(r#""code":"invalid_request""#));
     assert!(wrong_method.to_ascii_lowercase().contains("allow:"));
 
@@ -245,7 +245,7 @@ async fn http_routes_follow_a_cordis_plugin_on_the_running_listener() {
         "",
     )
     .await;
-    assert!(unrelated.starts_with("HTTP/1.1 400"));
+    assert!(unrelated.starts_with("HTTP/1.1 200"));
 
     let restart = {
         let fiber = fiber.clone();

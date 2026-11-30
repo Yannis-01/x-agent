@@ -57,6 +57,8 @@ impl BuiltinRuntime {
         plugin: P,
         config: P::Config,
     ) -> io::Result<Arc<FiberHandle>> {
+        self.mounted
+            .retain(|(_, handle)| handle.state().state != FiberState::Disposed);
         if id.as_str().trim().is_empty() || self.mounted.iter().any(|(key, _)| key == &id) {
             return Err(io::Error::other(format!(
                 "invalid or duplicate built-in plugin {}",

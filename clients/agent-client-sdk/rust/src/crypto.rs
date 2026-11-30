@@ -50,8 +50,7 @@ pub enum CryptoError {
     Task(#[from] tokio::task::JoinError),
 }
 
-/// Encrypts a credential. On Windows, if DPAPI and common storage both fail,
-/// this returns the original credential in plaintext, matching the TS SDK.
+/// Encrypts a credential, returning an error if protection fails.
 pub async fn encrypt(text: impl Into<String>) -> Result<String, CryptoError> {
     let text = text.into();
     if text.is_empty() {
@@ -63,7 +62,7 @@ pub async fn encrypt(text: impl Into<String>) -> Result<String, CryptoError> {
             if let Ok(encrypted) = windows::protect(&text) {
                 return Ok(encrypted);
             }
-            Ok(common_encrypt(&text).unwrap_or(text))
+            common_encrypt(&text)
         }
         #[cfg(not(windows))]
         common_encrypt(&text)
@@ -71,7 +70,7 @@ pub async fn encrypt(text: impl Into<String>) -> Result<String, CryptoError> {
     .await?
 }
 
-/// On Windows, failed DPAPI and common decryption return the original input.
+/// Decrypts a credential protected by DPAPI or the fallback store.
 pub async fn decrypt(encrypted_id: impl Into<String>) -> Result<String, CryptoError> {
     let id = encrypted_id.into();
     if id.is_empty() {
@@ -83,7 +82,7 @@ pub async fn decrypt(encrypted_id: impl Into<String>) -> Result<String, CryptoEr
             if let Ok(decrypted) = windows::unprotect(&id) {
                 return Ok(decrypted);
             }
-            Ok(common_decrypt(&id).unwrap_or(id))
+            common_decrypt(&id)
         }
         #[cfg(not(windows))]
         common_decrypt(&id)
@@ -96,10 +95,6 @@ pub async fn clean(encrypted_id: impl Into<String>) -> Result<(), CryptoError> {
     if id.is_empty() {
         return Err(CryptoError::Empty);
     }
-    #[cfg(windows)]
-    return Ok(());
-
-    #[cfg(not(windows))]
     tokio::task::spawn_blocking(move || with_store(false, |root| remove_entries(root, &id))).await?
 }
 
@@ -108,13 +103,23 @@ pub async fn exists(encrypted_id: impl Into<String>) -> Result<bool, CryptoError
     if id.is_empty() {
         return Ok(false);
     }
-    #[cfg(windows)]
-    return Ok(decrypt(id).await.is_ok());
-
-    #[cfg(not(windows))]
     tokio::task::spawn_blocking(move || {
+        #[cfg(windows)]
+        if windows::unprotect(&id).is_ok() {
+            return Ok(true);
+        }
         with_store(false, |root| {
-            Ok(read_entries(root, CIPHERTEXT)?.contains_key(&id))
+            #[cfg(not(windows))]
+            return Ok(read_entries(root, CIPHERTEXT)?.contains_key(&id));
+
+            #[cfg(windows)]
+            Ok(match decrypt_entries(root, &id) {
+                Ok(_) => true,
+                Err(CryptoError::Missing | CryptoError::Format | CryptoError::DecryptFailed) => {
+                    false
+                }
+                Err(error) => return Err(error),
+            })
         })
     })
     .await?
@@ -288,28 +293,30 @@ fn common_encrypt(text: &str) -> Result<String, CryptoError> {
 }
 
 fn common_decrypt(id: &str) -> Result<String, CryptoError> {
-    with_store(false, |root| {
-        let shard = |file| {
-            let entry = read_entries(root, file)?
-                .remove(id)
-                .ok_or(CryptoError::Missing)?;
-            STANDARD.decode(entry).map_err(|_| CryptoError::Format)
-        };
-        let mut entries = read_entries(root, CIPHERTEXT)?;
-        let encrypted = entries.get(id).ok_or(CryptoError::Missing)?;
-        let salt = shard(SALT)?;
-        let a = shard(COMPONENT_A)?;
-        let b = shard(COMPONENT_B)?;
-        match decrypt_data(&cipher(&salt, &a, &b)?, encrypted) {
-            // The legacy TS retry uses the same parameters as the primary attempt.
-            Err(CryptoError::DecryptFailed) => {
-                let legacy = cipher(&salt, &a, &b)?;
-                let value = decrypt_data(&legacy, encrypted)?;
-                entries.insert(id.to_owned(), encrypt_data(&legacy, &value)?);
-                write_entries(root, CIPHERTEXT, &entries)?;
-                Ok(value)
-            }
-            result => result,
+    with_store(false, |root| decrypt_entries(root, id))
+}
+
+fn decrypt_entries(root: &Path, id: &str) -> Result<String, CryptoError> {
+    let shard = |file| {
+        let entry = read_entries(root, file)?
+            .remove(id)
+            .ok_or(CryptoError::Missing)?;
+        STANDARD.decode(entry).map_err(|_| CryptoError::Format)
+    };
+    let mut entries = read_entries(root, CIPHERTEXT)?;
+    let encrypted = entries.get(id).ok_or(CryptoError::Missing)?;
+    let salt = shard(SALT)?;
+    let a = shard(COMPONENT_A)?;
+    let b = shard(COMPONENT_B)?;
+    match decrypt_data(&cipher(&salt, &a, &b)?, encrypted) {
+        // The legacy TS retry uses the same parameters as the primary attempt.
+        Err(CryptoError::DecryptFailed) => {
+            let legacy = cipher(&salt, &a, &b)?;
+            let value = decrypt_data(&legacy, encrypted)?;
+            entries.insert(id.to_owned(), encrypt_data(&legacy, &value)?);
+            write_entries(root, CIPHERTEXT, &entries)?;
+            Ok(value)
         }
-    })
+        result => result,
+    }
 }

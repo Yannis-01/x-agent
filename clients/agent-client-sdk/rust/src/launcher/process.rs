@@ -24,6 +24,8 @@ use tokio::{
 };
 
 const READY_TIMEOUT_MS: u64 = 120_000;
+// The host allows up to 60 seconds to drain. Leave time for final persistence.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(75);
 const SHUTDOWN_REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 const STDERR_TAIL_BYTES: usize = 16_000;
 const STDERR_TAIL_CHARS: usize = 4_000;
@@ -75,14 +77,6 @@ impl ManagedChild {
         self.child.wait().await
     }
 
-    fn signal_shutdown(&mut self) -> io::Result<()> {
-        #[cfg(unix)]
-        return self.exit.terminate();
-
-        #[cfg(not(unix))]
-        self.child.start_kill()
-    }
-
     async fn kill(&mut self) -> io::Result<()> {
         #[cfg(unix)]
         {
@@ -131,12 +125,17 @@ impl Running {
             let child = self.child.clone();
             let mut guard = child.lock().await;
             if guard.try_wait()?.is_none() {
-                guard.signal_shutdown()?;
+                #[cfg(unix)]
+                guard.exit.terminate()?;
                 drop(guard);
                 return Ok(Some(tokio::spawn(async move {
                     // Keep the pipes and platform handles alive while the child drains.
                     let running = self;
-                    running.child.lock().await.wait().await.map(|_| ())
+                    let mut child = running.child.lock().await;
+                    match timeout(SHUTDOWN_GRACE, child.wait()).await {
+                        Ok(result) => result.map(|_| ()),
+                        Err(_) => child.kill().await,
+                    }
                 })));
             }
         }

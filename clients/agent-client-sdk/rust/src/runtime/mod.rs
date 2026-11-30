@@ -81,7 +81,7 @@ pub(crate) fn resolve_v2_credentials(options: &mut ClientOptions) {
     }
     if options.api_key.is_empty() {
         options.api_key = credential_default(
-            option_env!("SDK_API_KEY"),
+            None,
             global.as_ref().map(|value| value.api_key.as_str()),
             "SDK_API_KEY",
             "fake-api-key",
@@ -141,6 +141,10 @@ pub enum SdkError {
     },
     #[error("Unexpected HTTP status {0}")]
     HttpStatus(StatusCode),
+    #[error("SSE replay cursor expired. Refresh the snapshot before resubscribing")]
+    SseCursorExpired,
+    #[error("SSE frame exceeds the configured limit of {0} bytes")]
+    SseFrameTooLarge(usize),
     /// An HTTP error whose body uses a format other than the shared error envelope.
     #[error("HTTP {status}")]
     HttpResponse { status: StatusCode, body: Bytes },
@@ -292,6 +296,9 @@ impl Client {
         let response = self.send_http(request, last_id).await?;
         let status = response.status();
         if !status.is_success() {
+            if status == StatusCode::CONFLICT && last_id.is_some() {
+                return Err(SdkError::SseCursorExpired);
+            }
             return Err(SdkError::HttpStatus(status));
         }
         if request.stream
@@ -374,15 +381,15 @@ impl Client {
     }
 
     pub(crate) async fn shutdown(&self) -> Result<(), SdkError> {
-        let request = self.request(
-            Method::POST,
-            "/server/shutdown",
-            None::<()>,
-            None::<()>,
-            None::<()>,
-            false,
-        )?;
-        self.send_http(&request, None).await?;
+        #[cfg(windows)]
+        let (path, body) = ("/status/stop", Some(serde_json::json!({"confirm": true})));
+        #[cfg(not(windows))]
+        let (path, body) = ("/server/shutdown", None::<Value>);
+        let request = self.request(Method::POST, path, None::<()>, None::<()>, body, false)?;
+        let status = self.send_http(&request, None).await?.status();
+        if !status.is_success() {
+            return Err(SdkError::HttpStatus(status));
+        }
         Ok(())
     }
 

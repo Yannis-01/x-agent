@@ -65,18 +65,15 @@ impl ExitRegistration {
     }
 
     pub(super) fn terminate(&mut self) -> io::Result<()> {
-        let mut registry = REGISTRY.lock().unwrap_or_else(|error| error.into_inner());
+        let registry = REGISTRY.lock().unwrap_or_else(|error| error.into_inner());
         if self.active && registry.children.contains(&self.pid) {
-            // Stop takes ownership of shutdown. Dropping the runtime must not
-            // turn a successfully delivered SIGTERM into a SIGKILL.
+            // Keep the child registered until wait confirms exit.
             if unsafe { libc::kill(self.pid, libc::SIGTERM) } != 0 {
                 let error = io::Error::last_os_error();
                 if error.raw_os_error() != Some(libc::ESRCH) {
                     return Err(error);
                 }
             }
-            registry.children.remove(&self.pid);
-            self.active = false;
         }
         Ok(())
     }

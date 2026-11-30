@@ -2,8 +2,8 @@
 
 mod api_error;
 mod request_directory;
-pub use request_directory::RequestDirectory;
 pub use api_error::{ApiError, ApiErrorCode, InvalidApiError};
+pub use request_directory::RequestDirectory;
 
 use axum::{
     Router,
@@ -81,31 +81,37 @@ impl PluginHttpRoutes {
 
     /// Distinguishes a missing route from an HTTP response returned by a plugin.
     pub async fn dispatch_if_matched(&self, request: Request) -> Option<Response> {
-        let router = self
+        let route = self
             .0
             .lock()
             .unwrap()
             .get(request.method())
             .and_then(|routes| active_router(routes, request.uri().path()));
 
-        match router?.oneshot(request).await {
+        let route = route?;
+        let result = tokio::select! {
+            biased;
+            _ = route.generation.cancelled() => return None,
+            result = route.router.oneshot(request) => result,
+        };
+        match result {
             Ok(response) => Some(response),
             Err(never) => match never {},
         }
     }
 }
 
-fn active_router(routes: &matchit::Router<Route>, path: &str) -> Option<Router> {
+fn active_router(routes: &matchit::Router<Route>, path: &str) -> Option<Route> {
     let first = routes.at(path).ok()?.value;
     if first.is_active() {
-        return Some(first.router.clone());
+        return Some(first.clone());
     }
 
     // A staged or retiring route must not hide an active, less specific match.
     let mut candidates = routes.clone();
     while let Ok(matched) = candidates.at(path) {
         if matched.value.is_active() {
-            return Some(matched.value.router.clone());
+            return Some(matched.value.clone());
         }
         let path = matched.value.path.to_string();
         candidates.remove(path)?;
@@ -115,7 +121,7 @@ fn active_router(routes: &matchit::Router<Route>, path: &str) -> Option<Router> 
 
 impl HttpRegistrar {
     /// Registers a route for this apply generation. Axum-style path captures are supported.
-    /// The host's built-in router has priority over the fallback by path.
+    /// The host's built-in router has priority for methods it implements.
     /// Plugins enforce any resource-specific authorization in their handlers.
     pub fn register<H, T>(
         &self,

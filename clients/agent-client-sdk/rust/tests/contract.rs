@@ -318,3 +318,60 @@ fn credential_debug_is_redacted_and_duplicate_wire_keys_are_rejected() {
         .insert("apiKey".into(), json!("duplicate"));
     assert!(serde_json::to_string(&request).is_err());
 }
+
+#[tokio::test]
+async fn sse_reports_expired_cursors_and_oversized_frames() {
+    let app = Router::new()
+        .route(
+            "/api/v2/event",
+            get(|headers: HeaderMap| async move {
+                if headers.contains_key("last-event-id") {
+                    return StatusCode::CONFLICT.into_response();
+                }
+                (
+                    [(header::CONTENT_TYPE, "text/event-stream")],
+                    "id: first\ndata: true\n\n",
+                )
+                    .into_response()
+            }),
+        )
+        .route(
+            "/api/v2/global/event",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/event-stream")],
+                    "data: 1\ndata: 2\ndata: 3\n\n",
+                )
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let options = ClientOptions::new(
+        format!("http://{}", listener.local_addr().unwrap()),
+        "fixture",
+        "key",
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let client = v2::create_code_agent_client_fetch(options).await.unwrap();
+    let options = SseOptions {
+        initial_retry: Duration::from_millis(1),
+        max_frame_bytes: 23,
+        ..Default::default()
+    };
+    let mut stream = client.sse("/event", None, options.clone()).await.unwrap();
+    assert!(matches!(
+        stream.next().await,
+        Some(Ok(EventData::Known(Value::Bool(true))))
+    ));
+    assert!(matches!(
+        stream.next().await,
+        Some(Err(SdkError::SseCursorExpired))
+    ));
+    assert!(stream.next().await.is_none());
+    let mut stream = client.sse("/global/event", None, options).await.unwrap();
+    assert!(matches!(
+        stream.next().await,
+        Some(Err(SdkError::SseFrameTooLarge(23)))
+    ));
+    assert!(stream.next().await.is_none());
+    server.abort();
+}
