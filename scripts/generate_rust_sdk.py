@@ -122,9 +122,26 @@ def render_client(generator, version, document, mapping):
                 f"        self.0.{call}.await\n    }}"
             )
             registry.append(f"    ({string(operation)}, {string(verb.upper())}, {string(f'/api/v{version}{path}')}),")
-    options_binding = "mut options" if version == 2 else "options"
-    defaults = ("    crate::runtime::resolve_v2_credentials(&mut options);\n" if version == 2 else "")
+    entry = """pub use crate::{
+    ClientOptions, LaunchError, LifecycleEvent, LifecycleEventKind, ServerHandle, ServerOptions,
+    create_code_agent_server, register_event_cb, unregister_event_cb,
+};"""
+    if version == 1:
+        entry += """
+pub use crate::{
+    AssistantMessage, Message, MessageError, UserMessage,
+    create_code_agent_v1 as create_code_agent, decrypt, is_assistant_message, is_user_message,
+};"""
+    else:
+        entry += """
+pub use crate::{
+    BugLogMetadata, BugLogPhase, BugLogUploadError, BugLogUploadResult, BugLogUploader,
+    KnownBugType, VersionMismatch, bundled_runtime_name, check_runtime_version, create_code_agent,
+    has_bug_log_uploader, resolve_bundled_runtime, sdk_app_id, sdk_api_key,
+    set_bug_log_uploader, upload_bug_log,
+};"""
     return HEADER + f"""
+{entry}
 /// (operation ID, HTTP method, versioned path template) for each public operation.
 pub const OPERATIONS: &[(&str, &str, &str)] = &[
 {chr(10).join(registry)}
@@ -140,7 +157,8 @@ pub async fn create_code_agent_client(options: crate::ClientOptions) -> Result<C
     Ok(Client(admit(options).await?, std::marker::PhantomData))
 }}
 
-pub async fn create_code_agent_client_data(options: crate::ClientOptions) -> Result<DataClient, crate::SdkError> {{
+pub async fn create_code_agent_client_data(mut options: crate::ClientOptions) -> Result<DataClient, crate::SdkError> {{
+    options.throw_on_error = true;
     Ok(Client(admit(options).await?, std::marker::PhantomData))
 }}
 
@@ -149,8 +167,8 @@ pub async fn create_code_agent_client_fetch(options: crate::ClientOptions) -> Re
 }}
 
 /// Attempts admission once. Only an explicit rejection prevents client creation.
-async fn admit({options_binding}: crate::ClientOptions) -> Result<crate::runtime::Client, crate::SdkError> {{
-{defaults}    if options.app_id.is_empty() || options.api_key.is_empty() {{
+async fn admit(options: crate::ClientOptions) -> Result<crate::runtime::Client, crate::SdkError> {{
+    if options.app_id.is_empty() || options.api_key.is_empty() {{
         return Err(crate::SdkError::InvalidInput("appId and apiKey are required"));
     }}
     let credentials = crate::generated::types::requests::auth::AuthValidateBody {{

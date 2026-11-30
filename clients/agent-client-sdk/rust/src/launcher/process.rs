@@ -20,7 +20,7 @@ use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     process::{Child, ChildStderr, ChildStdout, Command},
     task::JoinHandle,
-    time::timeout,
+    time::{Instant, timeout, timeout_at},
 };
 
 const READY_TIMEOUT_MS: u64 = 120_000;
@@ -186,9 +186,8 @@ struct WireAuth {
     token: String,
 }
 
-pub(super) async fn start(options: &ServerOptions) -> Result<(ReadyServer, Running), LaunchError> {
-    let binary = resolve_binary(options)?;
-    let timeout_ms = options
+pub(super) fn ready_timeout_ms(options: &ServerOptions) -> u64 {
+    options
         .timeout_ms
         .filter(|value| *value > 0)
         .or_else(|| {
@@ -198,7 +197,27 @@ pub(super) async fn start(options: &ServerOptions) -> Result<(ReadyServer, Runni
                 .ok()
                 .filter(|value| *value > 0)
         })
-        .unwrap_or(READY_TIMEOUT_MS);
+        .unwrap_or(READY_TIMEOUT_MS)
+}
+
+pub(super) async fn start(options: &ServerOptions) -> Result<(ReadyServer, Running), LaunchError> {
+    let timeout_ms = ready_timeout_ms(options);
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    start_until(options, timeout_ms, deadline).await
+}
+
+pub(super) async fn start_until(
+    options: &ServerOptions,
+    timeout_ms: u64,
+    deadline: Instant,
+) -> Result<(ReadyServer, Running), LaunchError> {
+    if Instant::now() >= deadline {
+        return Err(LaunchError::Timeout {
+            timeout_ms,
+            stderr: String::new(),
+        });
+    }
+    let binary = resolve_bundled_runtime(options)?;
     let mut command = command(&binary, options);
     let spawn_error = |source| LaunchError::Spawn {
         path: binary,
@@ -215,6 +234,7 @@ pub(super) async fn start(options: &ServerOptions) -> Result<(ReadyServer, Runni
         exit,
     };
     #[cfg(windows)]
+    // A batch wrapper's descendants also belong to the job.
     let job = match super::job_object::bind(&managed.child) {
         Ok(job) => Some(job),
         Err(_) => {
@@ -252,12 +272,7 @@ pub(super) async fn start(options: &ServerOptions) -> Result<(ReadyServer, Runni
         stdout_task: None,
     };
     let mut stdout = BufReader::new(stdout);
-    let ready = match timeout(
-        Duration::from_millis(timeout_ms),
-        read_ready(&mut stdout, pid, options),
-    )
-    .await
-    {
+    let ready = match timeout_at(deadline, read_ready(&mut stdout, pid, options)).await {
         Ok(Ok(Some(ready))) => ready,
         outcome => {
             let exit = running
@@ -362,6 +377,7 @@ fn compatible_ready_address(address: &str, options: &ServerOptions) -> bool {
 }
 
 fn command(binary: &Path, options: &ServerOptions) -> Command {
+    // On Windows, std::process dispatches batch files through cmd.exe with argument escaping.
     let mut command = Command::new(binary);
     command
         .args(&options.binary_args)
@@ -377,18 +393,23 @@ fn command(binary: &Path, options: &ServerOptions) -> Command {
         .env("CODEAGENT3_CONFIG_DIR", &options.config_dir)
         .env("CODEAGENT3_SERVER_CONFIG_ISOLATION", "1")
         .env("CODEAGENT3_LAUNCHER_PID", std::process::id().to_string())
-        .env(
-            "NODE_OPTIONS",
-            if matches!(options.host.as_str(), "127.0.0.1" | "::1" | "localhost") {
-                "--max-old-space-size=4096"
-            } else {
-                "--max-old-space-size=8192"
-            },
-        )
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(!cfg!(unix));
+    if !options
+        .env
+        .contains_key(std::ffi::OsStr::new("CODEAGENT3_DEFAULT_DEBUG"))
+        && env::var_os("CODEAGENT3_DEFAULT_DEBUG").is_none()
+        && env::args_os().any(|arg| {
+            let arg = arg.to_string_lossy();
+            matches!(arg.as_ref(), "--debug" | "-d" | "--debug-to-stderr" | "-D")
+                || arg.starts_with("--debug=")
+                || arg.starts_with("--debug-file")
+        })
+    {
+        command.env("CODEAGENT3_DEFAULT_DEBUG", "1");
+    }
     if let Some(certificate) = extra_ca(binary, options) {
         command.env("NODE_EXTRA_CA_CERTS", certificate);
     }
@@ -421,7 +442,7 @@ fn extra_ca(binary: &Path, options: &ServerOptions) -> Option<PathBuf> {
     })
 }
 
-fn resolve_binary(options: &ServerOptions) -> Result<PathBuf, LaunchError> {
+pub fn resolve_bundled_runtime(options: &ServerOptions) -> Result<PathBuf, LaunchError> {
     if let Some(path) = &options.binary_path {
         return absolute_binary(path.clone());
     }
@@ -430,11 +451,7 @@ fn resolve_binary(options: &ServerOptions) -> Result<PathBuf, LaunchError> {
     {
         return absolute_binary(path);
     }
-    let name = if cfg!(windows) {
-        "codeagentcli.exe"
-    } else {
-        "codeagentcli"
-    };
+    let name = bundled_runtime_name();
     let platform_path = env::var_os("CODEAGENT_RUNTIME_ALL_DIR")
         .zip(platform_key())
         .map(|(path, key)| PathBuf::from(path).join(key));
@@ -454,6 +471,32 @@ fn resolve_binary(options: &ServerOptions) -> Result<PathBuf, LaunchError> {
     Err(LaunchError::BinaryNotFound)
 }
 
+pub fn bundled_runtime_name() -> &'static str {
+    if cfg!(windows) {
+        "codeagentcli.exe"
+    } else {
+        "codeagentcli"
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VersionMismatch {
+    pub sdk: String,
+    pub runtime: String,
+    pub platform: &'static str,
+}
+
+pub fn check_runtime_version() -> Option<VersionMismatch> {
+    let platform = platform_key()?;
+    let runtime = env::var("CODEAGENT_RUNTIME_VERSION").ok()?;
+    let sdk = env!("CARGO_PKG_VERSION");
+    (!runtime.is_empty() && sdk != runtime).then(|| VersionMismatch {
+        sdk: sdk.into(),
+        runtime,
+        platform,
+    })
+}
+
 fn platform_key() -> Option<&'static str> {
     match (env::consts::OS, env::consts::ARCH) {
         ("windows", "x86_64") => Some("win32-x64"),
@@ -464,14 +507,12 @@ fn platform_key() -> Option<&'static str> {
 }
 
 fn report_version_mismatch(logger: Option<&Logger>) {
-    let Some(platform) = platform_key() else {
-        return;
-    };
-    let Ok(runtime) = env::var("CODEAGENT_RUNTIME_VERSION") else {
-        return;
-    };
-    let sdk = env!("CARGO_PKG_VERSION");
-    if !runtime.is_empty() && sdk != runtime {
+    if let Some(VersionMismatch {
+        sdk,
+        runtime,
+        platform,
+    }) = check_runtime_version()
+    {
         log_instance(
             logger,
             LogLevel::Warn,

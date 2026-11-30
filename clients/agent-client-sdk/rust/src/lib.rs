@@ -2,24 +2,33 @@
 mod bug_log;
 pub mod crypto;
 mod launcher;
+mod message;
+pub use crypto::{CryptoError, CryptoErrorType, clean, decrypt, encrypt, exists};
+pub use message::{
+    AssistantMessage, AssistantMessageError, Message, MessageError, UserMessage,
+    is_assistant_message, is_user_message,
+};
 mod openapi_support;
 mod runtime;
 
 pub use bug_log::{
     BugLogMetadata, BugLogPhase, BugLogUploadError, BugLogUploadResult, BugLogUploader,
-    set_bug_log_uploader, upload_bug_log,
+    KnownBugType, has_bug_log_uploader, set_bug_log_uploader, upload_bug_log,
 };
 pub use launcher::{
-    ClientCredentials, ClientOverrides, CodeAgent, EventCallback, KillPayload, LaunchError,
-    LifecycleEvent, LifecycleEventKind, LogLevel, Logger, ReadyServer, ServerHandle, ServerOptions,
-    ServerSnapshot, create_code_agent, create_code_agent_server, kill_early_spawn,
-    register_event_cb, set_logger, start_early_spawn, unregister_event_cb,
+    ClientCredentials, ClientOverrides, CodeAgent, EventCallback, KillPayload, KillReason,
+    LaunchError, LifecycleEvent, LifecycleEventKind, LogLevel, Logger, ReadyServer, ServerHandle,
+    ServerOptions, ServerSnapshot, VersionMismatch, build_kill_payload, bundled_runtime_name,
+    check_runtime_version, create_code_agent, create_code_agent_server, create_code_agent_v1,
+    kill_early_spawn, register_event_cb, resolve_bundled_runtime, set_logger, start_early_spawn,
+    unregister_event_cb,
 };
 pub use openapi_support::LiteralBool;
 pub use runtime::{
     CancellationToken, ClientOptions, Data, Directory, ErrorBody, ErrorEnvelope, EventData,
     EventStream, FetchClient, Fields, FieldsResponse, ResponseStyle, SdkError, SseOptions,
-    Transport, TransportBody, TransportError, set_client_credential_defaults,
+    Transport, TransportBody, TransportError, sdk_api_key, sdk_app_id,
+    set_client_credential_defaults,
 };
 
 #[path = "gen/mod.rs"]

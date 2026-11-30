@@ -91,7 +91,9 @@ async fn generated_clients_use_versioned_paths_and_shared_error_envelope() {
         "/api/v2/session/a%2Fb/prompt_async"
     );
     assert_eq!(receipt.data.unwrap().prompt_id, "p");
-    let SdkError::Api { status, envelope } = current.session_list(None).await.unwrap_err() else {
+    let SdkError::Api { status, envelope } =
+        current.session_list(None).await.unwrap().error.unwrap()
+    else {
         panic!("expected a structured API error");
     };
     assert_eq!(status, StatusCode::NOT_FOUND);
@@ -114,7 +116,6 @@ async fn generated_clients_use_versioned_paths_and_shared_error_envelope() {
     ));
     assert_eq!(admissions.load(Ordering::Relaxed), 5);
     options.api_key = "fixture-key".into();
-    options.throw_on_error = false;
     let fields = v2::create_code_agent_client(options.clone()).await.unwrap();
     let failure = fields.session_list(None).await.unwrap();
     assert!(failure.data.is_none());
@@ -138,6 +139,18 @@ async fn generated_clients_use_versioned_paths_and_shared_error_envelope() {
         StatusCode::NOT_FOUND
     );
     assert_eq!(admissions.load(Ordering::Relaxed), 8);
+    let mut options = ClientOptions::new(format!("http://{addr}"), "fixture", "fixture-key");
+    options.directory = Some(Directory::Fixed("/demo project".into()));
+    options.throw_on_error = true;
+    let throwing = v2::create_code_agent_client(options).await.unwrap();
+    assert!(matches!(
+        throwing.session_list(None).await,
+        Err(SdkError::Api { .. })
+    ));
+    assert!(matches!(
+        v2::create_code_agent_client(ClientOptions::new(format!("http://{addr}"), "", "")).await,
+        Err(SdkError::InvalidInput(_)),
+    ));
     server.abort();
 }
 

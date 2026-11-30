@@ -1,6 +1,9 @@
 use super::{
     Logger, ReadyServer,
-    events::{KillPayload, LifecycleEvent, LogLevel, ServerSnapshot, emit, log_instance},
+    events::{
+        KillReason, LifecycleEvent, LogLevel, ServerSnapshot, build_kill_payload, emit,
+        log_instance,
+    },
     process::ManagedChild,
 };
 use crate::{ClientOptions, SdkError, runtime::Client};
@@ -37,53 +40,42 @@ pub(super) async fn monitor(
                 let signal = std::os::unix::process::ExitStatusExt::signal(&status);
                 #[cfg(not(unix))]
                 let signal: Option<i32> = None;
-                format!(
-                    "reason=process_exit; exit code={}; signal={}; pid={}",
-                    status
-                        .code()
-                        .map_or_else(|| "null".into(), |value| value.to_string()),
-                    signal.map_or_else(|| "null".into(), |value| value.to_string()),
-                    ready.pid
-                )
+                KillReason::ProcessExit {
+                    code: status.code(),
+                    signal,
+                }
             }
-            Err(error) => format!(
-                "reason=process_error; error: {error}; code={}; pid={}",
-                error
-                    .raw_os_error()
-                    .map_or_else(|| "null".into(), |value| value.to_string()),
-                ready.pid
-            ),
+            Err(error) => KillReason::ProcessError {
+                message: error.to_string(),
+                code: error.raw_os_error(),
+            },
         }
     };
-    let detail = tokio::select! {
+    let reason = tokio::select! {
         biased;
-        detail = process_exit => detail,
-        detail = probe(&ready, logger.as_ref()) => detail,
+        reason = process_exit => reason,
+        error_type = probe(&ready, logger.as_ref()) => KillReason::Health { error_type },
     };
+    let payload = build_kill_payload(&reason, &ServerSnapshot::new(&ready, config_dir));
     log_instance(
         logger.as_ref(),
         LogLevel::Error,
-        &format!("CodeAgent health DEAD: {detail}"),
+        &format!("CodeAgent health DEAD: {}", payload.detail),
     );
     emit(match scenario {
-        Scenario::Local => LifecycleEvent::Kill(KillPayload {
-            server: ServerSnapshot::new(&ready, config_dir),
-            error_code: "server.kill",
-            message: "Server进程异常终止",
-            detail,
-        }),
+        Scenario::Local => LifecycleEvent::Kill(payload),
         Scenario::Remote => LifecycleEvent::Lost {
             base_url: ready.base_url,
         },
     });
 }
 
-async fn probe(ready: &ReadyServer, logger: Option<&Logger>) -> String {
+async fn probe(ready: &ReadyServer, logger: Option<&Logger>) -> &'static str {
     let mut options = ClientOptions::new(&ready.base_url, "", "");
     options.auth_token = Some(ready.token.clone());
 
     let client = Client::new(2, options);
-    probe_until_dead(ready, logger, || async {
+    probe_until_dead(logger, || async {
         match &client {
             Ok(client) => client.health_status().await,
             Err(_) => Err(SdkError::InvalidInput("health transport")),
@@ -93,14 +85,13 @@ async fn probe(ready: &ReadyServer, logger: Option<&Logger>) -> String {
 }
 
 async fn probe_until_dead<F: Future<Output = Result<http::StatusCode, SdkError>>>(
-    ready: &ReadyServer,
     logger: Option<&Logger>,
     mut probe: impl FnMut() -> F,
-) -> String {
+) -> &'static str {
     let mut delay = NORMAL;
     let mut failures = 0_u32;
     let mut healthy_since = Instant::now();
-    log_instance(logger, LogLevel::Debug, "CodeAgent health NORMAL");
+    log_instance(logger, LogLevel::Info, "CodeAgent health NORMAL");
     loop {
         let remaining = UNREACHABLE.saturating_sub(healthy_since.elapsed());
         sleep(if failures >= 3 {
@@ -120,7 +111,7 @@ async fn probe_until_dead<F: Future<Output = Result<http::StatusCode, SdkError>>
                 if failures != 0 {
                     log_instance(
                         logger,
-                        LogLevel::Debug,
+                        LogLevel::Info,
                         &format!(
                             "CodeAgent health ACCELERATE -> NORMAL; probe_ms={}",
                             started.elapsed().as_millis()
@@ -146,10 +137,7 @@ async fn probe_until_dead<F: Future<Output = Result<http::StatusCode, SdkError>>
             ),
         );
         if failures >= 3 && healthy_since.elapsed() >= UNREACHABLE {
-            return format!(
-                "reason=health; errorType={failure}; failures=3; baseUrl={}; pid={}",
-                ready.base_url, ready.pid
-            );
+            return failure;
         }
         delay = if failures == 1 {
             FIRST_RETRY

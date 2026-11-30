@@ -9,8 +9,8 @@ mod process;
 
 pub use early::{kill_early_spawn, start_early_spawn};
 pub use events::{
-    EventCallback, KillPayload, LifecycleEvent, LifecycleEventKind, LogLevel, Logger,
-    ServerSnapshot, register_event_cb, set_logger, unregister_event_cb,
+    EventCallback, KillPayload, KillReason, LifecycleEvent, LifecycleEventKind, LogLevel, Logger,
+    ServerSnapshot, build_kill_payload, register_event_cb, set_logger, unregister_event_cb,
 };
 use events::{emit, log_instance};
 
@@ -71,6 +71,18 @@ pub struct ServerOptions {
 }
 
 impl ServerOptions {
+    pub fn with_credentials(
+        mut self,
+        app_id: impl Into<String>,
+        api_key: impl Into<String>,
+    ) -> Self {
+        self.credentials = Some(ClientCredentials {
+            app_id: app_id.into(),
+            api_key: api_key.into(),
+        });
+        self
+    }
+
     pub fn new(cwd: impl Into<PathBuf>, config_dir: impl Into<PathBuf>) -> Self {
         Self {
             cwd: cwd.into(),
@@ -131,6 +143,25 @@ pub enum LaunchError {
     Client(#[from] SdkError),
 }
 
+impl LaunchError {
+    pub fn code(&self) -> Option<&'static str> {
+        match self {
+            Self::Timeout { .. } => Some("timeout"),
+            Self::EarlyExit { .. } => Some("server_error"),
+            _ => None,
+        }
+    }
+
+    pub fn details(&self) -> Option<&str> {
+        match self {
+            Self::Timeout { stderr, .. } | Self::EarlyExit { stderr, .. } if !stderr.is_empty() => {
+                Some(stderr)
+            }
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct ServerHandle {
     ready: ReadyServer,
@@ -159,9 +190,9 @@ impl Drop for RestartGuard<'_> {
     }
 }
 
-pub struct CodeAgent {
+pub struct CodeAgent<C = v2::Client> {
     pub server: ServerHandle,
-    pub client: v2::Client,
+    pub client: C,
 }
 
 /// Starts a server using the SDK launch protocol and waits for its ready message.
@@ -181,7 +212,7 @@ pub async fn create_code_agent_server(options: ServerOptions) -> Result<ServerHa
     });
     log_instance(
         launcher.options.on_log.as_ref(),
-        LogLevel::Debug,
+        LogLevel::Info,
         "CodeAgent server ready",
     );
     Ok(ServerHandle { ready, launcher })
@@ -214,10 +245,50 @@ pub async fn create_code_agent(options: ServerOptions) -> Result<CodeAgent, Laun
     }
 }
 
+pub async fn create_code_agent_v1(
+    options: ServerOptions,
+) -> Result<CodeAgent<v1::Client>, LaunchError> {
+    let server = create_code_agent_server(options).await?;
+    match server.client_v1(None).await {
+        Ok(client) => Ok(CodeAgent { server, client }),
+        Err(error) => {
+            let _ = server.close().await;
+            Err(error)
+        }
+    }
+}
+
+pub use process::{
+    VersionMismatch, bundled_runtime_name, check_runtime_version, resolve_bundled_runtime,
+};
+
 impl ServerHandle {
     /// Ready information from the launch that produced this handle.
     pub fn ready(&self) -> &ReadyServer {
         &self.ready
+    }
+
+    pub fn url(&self) -> &str {
+        self.base_url()
+    }
+    pub fn base_url(&self) -> &str {
+        &self.ready.base_url
+    }
+    pub fn token(&self) -> &str {
+        &self.ready.token
+    }
+    pub fn pid(&self) -> u32 {
+        self.ready.pid
+    }
+    pub fn cwd(&self) -> &std::path::Path {
+        &self.launcher.options.cwd
+    }
+
+    pub async fn data_client_v1(
+        &self,
+        credentials: Option<ClientOverrides>,
+    ) -> Result<v1::DataClient, LaunchError> {
+        Ok(v1::create_code_agent_client_data(self.client_options(credentials)?).await?)
     }
 
     pub fn config_dir(&self) -> &std::path::Path {
@@ -310,7 +381,7 @@ impl ServerHandle {
                     for retry in failures..MAX_RESTART_FAILURES {
                         tokio::select! {
                             _ = stopped.cancelled() => return,
-                            _ = tokio::time::sleep(Duration::from_secs(2_u64.pow(u32::from(retry)))) => {}
+                            _ = tokio::time::sleep(Duration::from_millis(1_000u64.saturating_mul(2u64.saturating_pow(u32::from(retry.saturating_sub(1)))).min(30_000))) => {}
                         }
                         let Some(launcher) = launcher.upgrade() else {
                             return;

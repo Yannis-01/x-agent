@@ -203,7 +203,7 @@ async fn rust_sdk_launches_host_calls_plugins_and_receives_plugin_sse() {
         panic!("expected JSON from the raw SSE client");
     };
     assert_eq!(raw_event["payload"]["type"], "sdk.message");
-    let error = v2.global_config_get().await.unwrap_err();
+    let error = v2.global_config_get().await.unwrap().error.unwrap();
     assert!(matches!(error, SdkError::Api { status, envelope }
         if status == 404 && envelope.error.error_code.as_deref() == Some("server.route_not_found")));
     agent.server.close().await.unwrap();
@@ -259,10 +259,12 @@ async fn shipped_binary_creates_sdk_clients_and_restarts_without_admission_route
         api_key: "fixture-key".into(),
         additional_properties: Default::default(),
     };
-    assert!(matches!(agent.client.auth_validate(&credentials).await,
-        Err(SdkError::Api {status, envelope})
-        if status == 404 && envelope.error.error_code.as_deref() == Some("server.route_not_found")
-    ));
+    assert!(
+        matches!(agent.client.auth_validate(&credentials).await.unwrap().error,
+            Some(SdkError::Api {status, envelope})
+            if status == 404 && envelope.error.error_code.as_deref() == Some("server.route_not_found")
+        )
+    );
     let ready = agent.server.ready().clone();
     assert_eq!(ready.version.as_deref(), Some(env!("CARGO_PKG_VERSION")));
     let authority = ready.base_url.strip_prefix("http://").unwrap();

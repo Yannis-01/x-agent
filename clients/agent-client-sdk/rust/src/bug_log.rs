@@ -94,3 +94,26 @@ pub async fn upload_bug_log(
         }),
     }
 }
+
+pub fn has_bug_log_uploader() -> bool {
+    UPLOADER.lock().is_ok_and(|uploader| uploader.is_some())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KnownBugType {
+    Garble,
+    Stall,
+    Crash,
+    Error,
+}
+
+impl KnownBugType {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Garble => "\u{4e71}\u{7801}",
+            Self::Stall => "\u{5361}\u{6b7b}",
+            Self::Crash => "\u{5d29}\u{6e83}",
+            Self::Error => "\u{9519}\u{8bef}",
+        }
+    }
+}

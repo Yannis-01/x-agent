@@ -3,8 +3,12 @@ use super::{
     events::{LogLevel, log_instance},
     process,
 };
-use std::sync::Mutex;
-use tokio::{runtime::Handle, task::JoinHandle};
+use std::{sync::Mutex, time::Duration};
+use tokio::{
+    runtime::Handle,
+    task::JoinHandle,
+    time::{Instant, timeout_at},
+};
 
 type Started = Result<(ReadyServer, process::Running), LaunchError>;
 static EARLY: Mutex<Option<EarlySpawn>> = Mutex::new(None);
@@ -43,7 +47,7 @@ pub fn start_early_spawn(options: ServerOptions) {
         let result = process::start(&captured).await;
         log_instance(
             captured.on_log.as_ref(),
-            LogLevel::Debug,
+            LogLevel::Info,
             if result.is_ok() {
                 "CodeAgent early spawn ready"
             } else {
@@ -66,6 +70,8 @@ fn take() -> Option<EarlySpawn> {
 }
 
 pub(super) async fn start(options: &ServerOptions) -> Started {
+    let timeout_ms = process::ready_timeout_ms(options);
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
     if let Some(mut early) = take() {
         if compatible(&early.options, options) {
             // An aborted consumer still cancels its unclaimed startup.
@@ -76,14 +82,22 @@ pub(super) async fn start(options: &ServerOptions) -> Started {
                 }
             }
             let _cancel = AbortOnDrop(early.task.abort_handle());
-            if let Ok(Ok(ready)) = (&mut early.task).await {
-                return Ok(ready);
+            match timeout_at(deadline, &mut early.task).await {
+                Ok(Ok(Ok(ready))) => return Ok(ready),
+                Err(_) => {
+                    early.kill().await;
+                    return Err(LaunchError::Timeout {
+                        timeout_ms,
+                        stderr: String::new(),
+                    });
+                }
+                Ok(_) => {}
             }
         } else {
             early.kill().await;
         }
     }
-    process::start(options).await
+    process::start_until(options, timeout_ms, deadline).await
 }
 
 fn compatible(left: &ServerOptions, right: &ServerOptions) -> bool {
@@ -93,8 +107,4 @@ fn compatible(left: &ServerOptions, right: &ServerOptions) -> bool {
         && left.binary_args == right.binary_args
         && left.skip_safe_check == right.skip_safe_check
         && left.settings_path == right.settings_path
-        && left.host == right.host
-        && left.port == right.port
-        && left.timeout_ms == right.timeout_ms
-        && left.env == right.env
 }

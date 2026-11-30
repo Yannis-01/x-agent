@@ -48,7 +48,7 @@ impl ClientOptions {
             directory: None,
             app_id: app_id.into(),
             api_key: api_key.into(),
-            throw_on_error: true,
+            throw_on_error: false,
             fetch: None,
         }
     }
@@ -56,37 +56,32 @@ impl ClientOptions {
 
 static CREDENTIAL_DEFAULTS: Mutex<Option<crate::ClientCredentials>> = Mutex::new(None);
 
-/// Sets or clears process-wide defaults used by the v2 factory.
+/// Sets or clears process-wide defaults used by the credential helpers.
 pub fn set_client_credential_defaults(defaults: Option<crate::ClientCredentials>) {
     if let Ok(mut current) = CREDENTIAL_DEFAULTS.lock() {
         *current = defaults;
     }
 }
 
-pub(crate) fn resolve_v2_credentials(options: &mut ClientOptions) {
-    if !options.app_id.is_empty() && !options.api_key.is_empty() {
-        return;
-    }
+pub fn sdk_app_id() -> String {
     let global = CREDENTIAL_DEFAULTS
         .lock()
         .ok()
-        .and_then(|defaults| defaults.clone());
-    if options.app_id.is_empty() {
-        options.app_id = credential_default(
-            option_env!("SDK_APP_ID"),
-            global.as_ref().map(|value| value.app_id.as_str()),
-            "SDK_APP_ID",
-            "com.huawei.devmind.codebot.apibot",
-        );
-    }
-    if options.api_key.is_empty() {
-        options.api_key = credential_default(
-            None,
-            global.as_ref().map(|value| value.api_key.as_str()),
-            "SDK_API_KEY",
-            "fake-api-key",
-        );
-    }
+        .and_then(|value| value.as_ref().map(|c| c.app_id.clone()));
+    credential_default(
+        option_env!("SDK_APP_ID"),
+        global.as_deref(),
+        "SDK_APP_ID",
+        "com.huawei.devmind.codebot.apibot",
+    )
+}
+
+pub fn sdk_api_key() -> String {
+    let global = CREDENTIAL_DEFAULTS
+        .lock()
+        .ok()
+        .and_then(|value| value.as_ref().map(|c| c.api_key.clone()));
+    credential_default(None, global.as_deref(), "SDK_API_KEY", "fake-api-key")
 }
 
 fn credential_default(
@@ -469,7 +464,9 @@ fn parameter(value: &Value) -> Result<String, SdkError> {
 fn directory_route(version: u8, template: &str) -> bool {
     let parts: Vec<_> = template.trim_start_matches('/').split('/').collect();
     match parts.as_slice() {
-        ["file" | "find" | "provider" | "config" | "mcp" | "agent" | "command" | "skill"] => true,
+        [
+            "file" | "find" | "vcs" | "provider" | "config" | "mcp" | "agent" | "command" | "skill",
+        ] => true,
         ["file", "content" | "status"]
         | ["find", "file" | "symbol"]
         | ["vcs", "status" | "diff" | "apply"]
@@ -480,9 +477,8 @@ fn directory_route(version: u8, template: &str) -> bool {
         | ["mcp", _]
         | ["mcp", _, "auth" | "connect" | "disconnect"]
         | ["mcp", _, "auth", "callback" | "authenticate"]
-        | ["agent" | "command", _]
-        | ["agent" | "command", _, _]
-        | ["skill", _] => true,
+        | ["command", _] => true,
+        ["agent" | "skill", _] | ["agent" | "command", _, _] => version == 2,
         ["hooks" | "plugin" | "session"] | ["plugin" | "session", _] => version == 2,
         _ => false,
     }

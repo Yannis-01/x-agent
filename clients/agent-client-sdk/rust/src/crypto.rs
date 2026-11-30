@@ -32,10 +32,36 @@ const FILES: &[&str] = &[
 type Cipher = AesGcm<Aes256, U16>;
 type Entries = BTreeMap<String, String>;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CryptoErrorType {
+    EncryptFailed,
+    DecryptFailed,
+    InvalidFormat,
+    KeyMissing,
+    StorageError,
+    PlatformUnsupported,
+}
+impl CryptoErrorType {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::EncryptFailed => "ENCRYPT_FAILED",
+            Self::DecryptFailed => "DECRYPT_FAILED",
+            Self::InvalidFormat => "INVALID_FORMAT",
+            Self::KeyMissing => "KEY_MISSING",
+            Self::StorageError => "STORAGE_ERROR",
+            Self::PlatformUnsupported => "PLATFORM_UNSUPPORTED",
+        }
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum CryptoError {
     #[error("Credential is empty")]
-    Empty,
+    EncryptEmpty,
+    #[error("Encrypted ID cannot be empty")]
+    DecryptEmpty,
+    #[error("Encrypted ID cannot be empty")]
+    StorageEmpty,
     #[error("Credential ID or key material is missing")]
     Missing,
     #[error("Invalid credential data")]
@@ -50,11 +76,23 @@ pub enum CryptoError {
     Task(#[from] tokio::task::JoinError),
 }
 
+impl CryptoError {
+    pub fn error_type(&self) -> CryptoErrorType {
+        match self {
+            Self::EncryptEmpty | Self::EncryptFailed => CryptoErrorType::EncryptFailed,
+            Self::DecryptEmpty | Self::DecryptFailed => CryptoErrorType::DecryptFailed,
+            Self::StorageEmpty | Self::Io(_) | Self::Task(_) => CryptoErrorType::StorageError,
+            Self::Format => CryptoErrorType::InvalidFormat,
+            Self::Missing => CryptoErrorType::KeyMissing,
+        }
+    }
+}
+
 /// Encrypts a credential, returning an error if protection fails.
 pub async fn encrypt(text: impl Into<String>) -> Result<String, CryptoError> {
     let text = text.into();
     if text.is_empty() {
-        return Err(CryptoError::Empty);
+        return Err(CryptoError::EncryptEmpty);
     }
     tokio::task::spawn_blocking(move || {
         #[cfg(windows)]
@@ -74,7 +112,7 @@ pub async fn encrypt(text: impl Into<String>) -> Result<String, CryptoError> {
 pub async fn decrypt(encrypted_id: impl Into<String>) -> Result<String, CryptoError> {
     let id = encrypted_id.into();
     if id.is_empty() {
-        return Err(CryptoError::Empty);
+        return Err(CryptoError::DecryptEmpty);
     }
     tokio::task::spawn_blocking(move || {
         #[cfg(windows)]
@@ -93,7 +131,7 @@ pub async fn decrypt(encrypted_id: impl Into<String>) -> Result<String, CryptoEr
 pub async fn clean(encrypted_id: impl Into<String>) -> Result<(), CryptoError> {
     let id = encrypted_id.into();
     if id.is_empty() {
-        return Err(CryptoError::Empty);
+        return Err(CryptoError::StorageEmpty);
     }
     tokio::task::spawn_blocking(move || with_store(false, |root| remove_entries(root, &id))).await?
 }

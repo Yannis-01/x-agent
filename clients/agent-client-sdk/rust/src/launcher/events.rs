@@ -45,6 +45,48 @@ pub struct KillPayload {
     pub detail: String,
 }
 
+#[derive(Clone, Debug)]
+pub enum KillReason {
+    Health {
+        error_type: &'static str,
+    }, // "network" | "http" | "unknown"
+    ProcessExit {
+        code: Option<i32>,
+        signal: Option<i32>,
+    },
+    ProcessError {
+        message: String,
+        code: Option<i32>,
+    },
+}
+
+/// 与 TS `buildKillPayload` 对齐：统一构造 KILL payload（含 errorCode/message/detail）。
+pub fn build_kill_payload(reason: &KillReason, ctx: &ServerSnapshot) -> KillPayload {
+    let detail = match reason {
+        KillReason::Health { error_type } => format!(
+            "reason=health; errorType={error_type}; failures=3; baseUrl={}; pid={}",
+            ctx.base_url, ctx.pid
+        ),
+        KillReason::ProcessExit { code, signal } => format!(
+            "reason=process_exit; exit code={}; signal={}; pid={}",
+            code.map_or_else(|| "null".into(), |v| v.to_string()),
+            signal.map_or_else(|| "null".into(), |v| v.to_string()),
+            ctx.pid
+        ),
+        KillReason::ProcessError { message, code } => format!(
+            "reason=process_error; error: {message}; code={}; pid={}",
+            code.map_or_else(|| "null".into(), |v| v.to_string()),
+            ctx.pid
+        ),
+    };
+    KillPayload {
+        server: ctx.clone(),
+        error_code: "server.kill",
+        message: "Server\u{8fdb}\u{7a0b}\u{5f02}\u{5e38}\u{7ec8}\u{6b62}",
+        detail,
+    }
+}
+
 #[derive(Clone)]
 pub enum LifecycleEvent {
     Kill(KillPayload),
@@ -98,7 +140,7 @@ pub(super) fn emit(event: LifecycleEvent) {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LogLevel {
-    Debug,
+    Info,
     Warn,
     Error,
 }

@@ -100,6 +100,7 @@ impl FetchClient {
     verb!(get, GET);
     verb!(post, POST);
     verb!(put, PUT);
+    verb!(patch, PATCH);
     verb!(delete, DELETE);
 
     pub async fn sse(
