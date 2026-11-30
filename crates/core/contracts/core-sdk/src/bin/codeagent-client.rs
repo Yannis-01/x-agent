@@ -177,19 +177,30 @@ async fn run(args: &[&str]) -> CliResult<()> {
         };
     }
     let client = connection?;
+    execute(command, &client, allow_maintenance, address).await?;
+    client.close();
+    Ok(())
+}
+
+async fn execute(
+    command: CliCommand,
+    client: &Client,
+    allow_maintenance: bool,
+    address: SocketAddr,
+) -> CliResult<()> {
     match command {
         CliCommand::ServerStatus => print_json(&client.service_status().await?)?,
-        CliCommand::HealthCheck(check) => check.execute(&client).await?,
+        CliCommand::HealthCheck(check) => check.execute(client).await?,
         CliCommand::RecoveryStatus => print_json(&client.recovery_status().await?)?,
         CliCommand::RecoveryReport => print_json(&client.recovery_report().await?)?,
-        CliCommand::ExportDiagnostics(path) => diagnostics::save(&client, &path).await?,
+        CliCommand::ExportDiagnostics(path) => diagnostics::save(client, &path).await?,
         CliCommand::Notification(action) => {
             action
-                .execute(&client, allow_maintenance, || maintenance_client(address))
+                .execute(client, allow_maintenance, || maintenance_client(address))
                 .await?
         }
         CliCommand::ListPlugins => print_json(&client.list_plugins().await?)?,
-        CliCommand::CreateBackup(input) => backup::create(&client, &input).await?,
+        CliCommand::CreateBackup(input) => backup::create(client, &input).await?,
         CliCommand::Create(input) => print_json(&client.create_session(&input).await?)?,
         CliCommand::ListSessions(after) => {
             print_json(&client.list_sessions(after.as_deref(), 50).await?)?
@@ -199,7 +210,7 @@ async fn run(args: &[&str]) -> CliResult<()> {
         }
         CliCommand::Snapshot(session) => print_json(&client.get_snapshot(&session).await?)?,
         CliCommand::Backup(session) => print_json(&client.session_backup_status(&session).await?)?,
-        CliCommand::Export(session, path) => session_export::save(&client, &session, &path).await?,
+        CliCommand::Export(session, path) => session_export::save(client, &session, &path).await?,
         CliCommand::Archive(session, input) => {
             print_json(&client.archive_session(&session, &input).await?)?
         }
@@ -209,7 +220,7 @@ async fn run(args: &[&str]) -> CliResult<()> {
         CliCommand::Message(session, message) => {
             print_json(&client.get_message(&session, &message).await?)?
         }
-        CliCommand::Events(session) => print_history(&client, &session).await?,
+        CliCommand::Events(session) => print_history(client, &session).await?,
         CliCommand::Watch(session, mode) => {
             let mut resumed = client.resume_events(&session, mode, None).await?;
             print_json(&resumed.snapshot)?;
@@ -227,7 +238,6 @@ async fn run(args: &[&str]) -> CliResult<()> {
         CliCommand::Cancel(input) => print_json(&client.cancel_turn(&input).await?)?,
         CliCommand::Resume(input) => print_json(&client.resume_turn(&input).await?)?,
     }
-    client.close();
     Ok(())
 }
 

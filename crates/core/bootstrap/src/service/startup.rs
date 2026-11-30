@@ -170,20 +170,7 @@ impl LocalService {
         prepare_runtime: impl AsyncFnOnce(&mut Self) -> io::Result<()>,
         prepare_credentials: impl FnOnce(&Self) -> io::Result<()>,
     ) -> io::Result<Self> {
-        if !addr.ip().is_loopback() || !profile.transport.bind.contains(&addr.ip()) {
-            let _ = Self::record_failed_launch(data_dir, ReasonCode::InvalidConfiguration);
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "local service requires loopback",
-            ));
-        }
-        if bearer.is_empty() || !bearer.bytes().all(|byte| byte.is_ascii_graphic()) {
-            let _ = Self::record_failed_launch(data_dir, ReasonCode::InvalidCredential);
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "missing or invalid local bearer credential",
-            ));
-        }
+        Self::validate_startup_access(data_dir, addr, bearer, profile)?;
 
         let data_dir = std::path::absolute(data_dir)?;
         let database_path = data_dir.join("db").join("codeagent.sqlite");
@@ -421,7 +408,7 @@ impl LocalService {
                         return Err(error);
                     }
                 };
-                let mut service = Self {
+                let service = Self {
                     state,
                     snapshot_wake,
                     data_dir: service_data_dir,
@@ -457,196 +444,17 @@ impl LocalService {
                     checkpoint_key: None,
                     deletion_fence,
                 };
-                if service.builtin_reattachment.is_some() && service.maintenance {
-                    service
-                        .abort_startup(ReasonCode::BuiltinPersistenceUnavailable)
-                        .await;
-                    return Err(io::Error::other(
-                        "built-in SQLite reattachment requires the verified writable primary",
-                    ));
-                }
-                let prepared_artifact = match service.prepare_artifacts().await {
-                    Ok(prepared) => prepared,
-                    Err(error) => {
-                        service.abort_startup(ReasonCode::StorageUnavailable).await;
-                        return Err(error);
-                    }
-                };
-                if !service.maintenance
-                    && let Err(error) = prepare_runtime(&mut service).await
-                {
-                    service.abort_startup(ReasonCode::RuntimeUnavailable).await;
-                    return Err(error);
-                }
-                if let Err(error) = prepare_credentials(&service) {
-                    // 凭据失败仍持有实例锁，发布失败时保留上次成功启动时间。
-                    service.abort_startup(ReasonCode::InvalidCredential).await;
-                    return Err(error);
-                }
-                if let Some(worker) = &service.installed_worker
-                    && let Err(error) = worker.validate_ready()
-                {
-                    service.abort_startup(ReasonCode::RuntimeUnavailable).await;
-                    return Err(error);
-                }
-                if let Some(admin) = &service.plugin_admin
-                    && let Err(error) = admin.validate_ready().await
-                {
-                    service.abort_startup(ReasonCode::RuntimeUnavailable).await;
-                    return Err(error);
-                }
-                if let Err(error) = service
-                    .verify_startup_recovery(&backup_directory, recovered)
-                    .await
-                {
-                    service.abort_startup(ReasonCode::RuntimeUnavailable).await;
-                    return Err(error);
-                }
-                if !maintenance && service.maintenance {
-                    if service.builtin_reattachment.is_some() {
-                        service
-                            .abort_startup(ReasonCode::BuiltinPersistenceUnavailable)
-                            .await;
-                        return Err(io::Error::other(
-                            "built-in SQLite reattachment requires the verified writable primary",
-                        ));
-                    }
-                    let retired = async {
-                        runtime_plugins::retire(&mut service.runtime).await?;
-                        critical_services::retire_execution_services(
-                            &mut service.runtime,
-                            &mut service.state,
-                        )
-                        .await
-                    }
-                    .await;
-                    if let Err(error) = retired {
-                        service.abort_startup(ReasonCode::RuntimeUnavailable).await;
-                        return Err(error);
-                    }
-                }
-                if let Err(error) = service.activate_prepared_runtime(prepared_artifact).await {
-                    service.abort_startup(ReasonCode::RuntimeUnavailable).await;
-                    return Err(error);
-                }
-                let snapshots = match service.snapshot_capture() {
-                    Ok(snapshots) => snapshots,
-                    Err(error) => {
-                        service.abort_startup(ReasonCode::RuntimeUnavailable).await;
-                        return Err(error);
-                    }
-                };
-                service.backup =
-                    service
-                        .state
-                        .storage
-                        .clone()
-                        .zip(snapshots)
-                        .map(|(store, snapshots)| {
-                            backup_scheduler::BackupScheduler::new(
-                                store,
-                                snapshots,
-                                database_path,
-                                backup_directory,
-                                backup_profile,
-                                service.backup_status.clone(),
-                            )
-                        });
-                service.startup_profile_publication = None;
-                if !service.maintenance
-                    && let Some(profile) = startup_profile
-                {
-                    // 装配完成后原子提交启动 Profile 和恢复队列，再替换共享协调器。
-                    let app = service.state.app.clone();
-                    let committed = tokio::task::spawn_blocking(move || {
-                        let mut shared = app
-                            .lock()
-                            .map_err(|_| io::Error::other("startup coordinator unavailable"))?;
-                        let (profile, restored) = profile.commit()?;
-                        *shared = restored;
-                        Ok(profile)
-                    })
-                    .await
-                    .map_err(io::Error::other)
-                    .and_then(|result| result);
-                    match committed {
-                        Ok(mut profile) => {
-                            let bound = service
-                                .runtime
-                                .service::<codeagent_plugin_configuration_and_feature_flags::ProfileService>()
-                                .map_err(io::Error::other)
-                                .and_then(|native| profile.bind_service(native));
-                            if let Err(error) = bound {
-                                service.abort_startup(ReasonCode::RuntimeUnavailable).await;
-                                return Err(error);
-                            }
-                            service.hot_profile = Some(profile);
-                        }
-                        Err(error) => {
-                            service.abort_startup(ReasonCode::StorageUnavailable).await;
-                            return Err(error);
-                        }
-                    }
-                }
-                // 只有成功提交启动 Profile 后才结束上一维护代次。
-                let notice_dir = service.data_dir.clone();
-                let notice_lease = service.instance_lock.clone();
-                let maintenance = service.maintenance;
-                service.maintenance_notice = match tokio::task::spawn_blocking(move || {
-                    maintenance_notice::MaintenanceNotice::open(
-                        &notice_dir,
-                        maintenance,
-                        notice_lease,
+                service
+                    .finish_startup(
+                        prepare_runtime,
+                        prepare_credentials,
+                        recovered,
+                        startup_profile,
+                        database_path,
+                        backup_directory,
+                        backup_profile,
                     )
-                })
-                .await
-                .map_err(io::Error::other)
-                .and_then(|result| result)
-                {
-                    Ok(notice) => notice,
-                    Err(error) => {
-                        // 通知文件异常时仍允许查看恢复报告，维护确认接口按不可用处理。
-                        tracing::warn!(kind = ?error.kind(), "maintenance notification ledger unavailable");
-                        None
-                    }
-                };
-                let operator_phase = match operator_maintenance::startup_state(
-                    service
-                        .state
-                        .storage
-                        .clone()
-                        .filter(|_| !service.maintenance),
-                    service.instance_lock.clone(),
-                )
-                .await
-                {
-                    Ok(state) => state,
-                    Err(error) => {
-                        service.abort_startup(ReasonCode::StorageUnavailable).await;
-                        return Err(error);
-                    }
-                };
-                let operator_paused = operator_phase.is_some_and(|state| {
-                    state.phase != codeagent_plugin_session_management::storage::OperatorMaintenancePhase::Ready
-                });
-                if !operator_paused
-                    && let Some(settlement) = service.startup_settlement()
-                    && let Err(error) = settlement.run().await
-                {
-                    tracing::warn!(%error, "startup effect reconciliation deferred");
-                }
-                let reason = if service.builtin_reattachment.is_some() {
-                    ReasonCode::BuiltinPersistenceUnavailable
-                } else if service.maintenance {
-                    ReasonCode::RecoveryRequiresAttention
-                } else if operator_paused {
-                    ReasonCode::OperatorMaintenance
-                } else {
-                    ReasonCode::Ready
-                };
-                // 恢复事务已经提交，状态文件暂不可写时继续服务并保留可查询的状态。
-                report_status(&service.status_file, reason);
-                Ok(service)
+                    .await
             }
             Err(error) => {
                 let _ = runtime.shutdown().await;
@@ -654,6 +462,230 @@ impl LocalService {
                 Err(error)
             }
         }
+    }
+
+    fn validate_startup_access(
+        data_dir: &Path,
+        addr: SocketAddr,
+        bearer: &str,
+        profile: &Profile,
+    ) -> io::Result<()> {
+        if !addr.ip().is_loopback() || !profile.transport.bind.contains(&addr.ip()) {
+            let _ = Self::record_failed_launch(data_dir, ReasonCode::InvalidConfiguration);
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "local service requires loopback",
+            ));
+        }
+        if bearer.is_empty() || !bearer.bytes().all(|byte| byte.is_ascii_graphic()) {
+            let _ = Self::record_failed_launch(data_dir, ReasonCode::InvalidCredential);
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "missing or invalid local bearer credential",
+            ));
+        }
+
+        Ok(())
+    }
+
+    async fn finish_startup(
+        self,
+        prepare_runtime: impl AsyncFnOnce(&mut Self) -> io::Result<()>,
+        prepare_credentials: impl FnOnce(&Self) -> io::Result<()>,
+        recovered: bool,
+        startup_profile: Option<hot_profile::StartupProfile>,
+        database_path: std::path::PathBuf,
+        backup_directory: std::path::PathBuf,
+        backup_profile: codeagent_plugin_configuration_and_feature_flags::Backup,
+    ) -> io::Result<Self> {
+        let mut service = self;
+        let maintenance = service.maintenance;
+        if service.builtin_reattachment.is_some() && service.maintenance {
+            service
+                .abort_startup(ReasonCode::BuiltinPersistenceUnavailable)
+                .await;
+            return Err(io::Error::other(
+                "built-in SQLite reattachment requires the verified writable primary",
+            ));
+        }
+        let prepared_artifact = match service.prepare_artifacts().await {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                service.abort_startup(ReasonCode::StorageUnavailable).await;
+                return Err(error);
+            }
+        };
+        if !service.maintenance
+            && let Err(error) = prepare_runtime(&mut service).await
+        {
+            service.abort_startup(ReasonCode::RuntimeUnavailable).await;
+            return Err(error);
+        }
+        if let Err(error) = prepare_credentials(&service) {
+            // 凭据失败仍持有实例锁，发布失败时保留上次成功启动时间。
+            service.abort_startup(ReasonCode::InvalidCredential).await;
+            return Err(error);
+        }
+        if let Some(worker) = &service.installed_worker
+            && let Err(error) = worker.validate_ready()
+        {
+            service.abort_startup(ReasonCode::RuntimeUnavailable).await;
+            return Err(error);
+        }
+        if let Some(admin) = &service.plugin_admin
+            && let Err(error) = admin.validate_ready().await
+        {
+            service.abort_startup(ReasonCode::RuntimeUnavailable).await;
+            return Err(error);
+        }
+        if let Err(error) = service
+            .verify_startup_recovery(&backup_directory, recovered)
+            .await
+        {
+            service.abort_startup(ReasonCode::RuntimeUnavailable).await;
+            return Err(error);
+        }
+        if !maintenance && service.maintenance {
+            if service.builtin_reattachment.is_some() {
+                service
+                    .abort_startup(ReasonCode::BuiltinPersistenceUnavailable)
+                    .await;
+                return Err(io::Error::other(
+                    "built-in SQLite reattachment requires the verified writable primary",
+                ));
+            }
+            let retired = async {
+                runtime_plugins::retire(&mut service.runtime).await?;
+                critical_services::retire_execution_services(
+                    &mut service.runtime,
+                    &mut service.state,
+                )
+                .await
+            }
+            .await;
+            if let Err(error) = retired {
+                service.abort_startup(ReasonCode::RuntimeUnavailable).await;
+                return Err(error);
+            }
+        }
+        if let Err(error) = service.activate_prepared_runtime(prepared_artifact).await {
+            service.abort_startup(ReasonCode::RuntimeUnavailable).await;
+            return Err(error);
+        }
+        let snapshots = match service.snapshot_capture() {
+            Ok(snapshots) => snapshots,
+            Err(error) => {
+                service.abort_startup(ReasonCode::RuntimeUnavailable).await;
+                return Err(error);
+            }
+        };
+        service.backup = service
+            .state
+            .storage
+            .clone()
+            .zip(snapshots)
+            .map(|(store, snapshots)| {
+                backup_scheduler::BackupScheduler::new(
+                    store,
+                    snapshots,
+                    database_path,
+                    backup_directory,
+                    backup_profile,
+                    service.backup_status.clone(),
+                )
+            });
+        service.startup_profile_publication = None;
+        if !service.maintenance
+            && let Some(profile) = startup_profile
+        {
+            // 装配完成后原子提交启动 Profile 和恢复队列，再替换共享协调器。
+            let app = service.state.app.clone();
+            let committed = tokio::task::spawn_blocking(move || {
+                let mut shared = app
+                    .lock()
+                    .map_err(|_| io::Error::other("startup coordinator unavailable"))?;
+                let (profile, restored) = profile.commit()?;
+                *shared = restored;
+                Ok(profile)
+            })
+            .await
+            .map_err(io::Error::other)
+            .and_then(|result| result);
+            match committed {
+                Ok(mut profile) => {
+                    let bound = service
+                        .runtime
+                        .service::<codeagent_plugin_configuration_and_feature_flags::ProfileService>()
+                        .map_err(io::Error::other)
+                        .and_then(|native| profile.bind_service(native));
+                    if let Err(error) = bound {
+                        service.abort_startup(ReasonCode::RuntimeUnavailable).await;
+                        return Err(error);
+                    }
+                    service.hot_profile = Some(profile);
+                }
+                Err(error) => {
+                    service.abort_startup(ReasonCode::StorageUnavailable).await;
+                    return Err(error);
+                }
+            }
+        }
+        // 只有成功提交启动 Profile 后才结束上一维护代次。
+        let notice_dir = service.data_dir.clone();
+        let notice_lease = service.instance_lock.clone();
+        let maintenance = service.maintenance;
+        service.maintenance_notice = match tokio::task::spawn_blocking(move || {
+            maintenance_notice::MaintenanceNotice::open(&notice_dir, maintenance, notice_lease)
+        })
+        .await
+        .map_err(io::Error::other)
+        .and_then(|result| result)
+        {
+            Ok(notice) => notice,
+            Err(error) => {
+                // 通知文件异常时仍允许查看恢复报告，维护确认接口按不可用处理。
+                tracing::warn!(kind = ?error.kind(), "maintenance notification ledger unavailable");
+                None
+            }
+        };
+        let operator_phase = match operator_maintenance::startup_state(
+            service
+                .state
+                .storage
+                .clone()
+                .filter(|_| !service.maintenance),
+            service.instance_lock.clone(),
+        )
+        .await
+        {
+            Ok(state) => state,
+            Err(error) => {
+                service.abort_startup(ReasonCode::StorageUnavailable).await;
+                return Err(error);
+            }
+        };
+        let operator_paused = operator_phase.is_some_and(|state| {
+            state.phase
+                != codeagent_plugin_session_management::storage::OperatorMaintenancePhase::Ready
+        });
+        if !operator_paused
+            && let Some(settlement) = service.startup_settlement()
+            && let Err(error) = settlement.run().await
+        {
+            tracing::warn!(%error, "startup effect reconciliation deferred");
+        }
+        let reason = if service.builtin_reattachment.is_some() {
+            ReasonCode::BuiltinPersistenceUnavailable
+        } else if service.maintenance {
+            ReasonCode::RecoveryRequiresAttention
+        } else if operator_paused {
+            ReasonCode::OperatorMaintenance
+        } else {
+            ReasonCode::Ready
+        };
+        // 恢复事务已经提交，状态文件暂不可写时继续服务并保留可查询的状态。
+        report_status(&service.status_file, reason);
+        Ok(service)
     }
 
     /// 在宿主与凭据准备完毕后复核队列，避免把已改变的持久状态当作启动时的证据。

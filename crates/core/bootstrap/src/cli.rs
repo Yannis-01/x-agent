@@ -150,18 +150,7 @@ fn options(mut args: impl Iterator<Item = OsString>) -> io::Result<Option<Option
                     .next()
                     .and_then(|value| value.into_string().ok())
                     .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, USAGE))?;
-                worker = Some(match flag {
-                    "--worker" => WorkerBinding::parse(&value)?,
-                    "--worker-stateful" => WorkerBinding::parse_stateful_control(&value)?,
-                    "--worker-stateful-text-tool" => {
-                        WorkerBinding::parse_stateful_text_tool(&value)?
-                    }
-                    "--worker-text-tool" => WorkerBinding::parse_text_tool(&value)?,
-                    "--worker-stream-text-tool" => WorkerBinding::parse_stream_text_tool(&value)?,
-                    "--worker-memory" => WorkerBinding::parse_memory(&value)?,
-                    "--worker-executor" => WorkerBinding::parse_executor(&value)?,
-                    _ => WorkerBinding::parse_provider(&value)?,
-                });
+                worker = Some(parse_worker_binding(flag, &value)?);
             }
             Some("--managed-service") if !managed_service => managed_service = true,
             _ => return Err(io::Error::new(io::ErrorKind::InvalidInput, USAGE)),
@@ -237,6 +226,19 @@ fn options(mut args: impl Iterator<Item = OsString>) -> io::Result<Option<Option
         windows_client_credentials,
         managed_service,
     }))
+}
+
+fn parse_worker_binding(flag: &str, value: &str) -> io::Result<WorkerBinding> {
+    Ok(match flag {
+        "--worker" => WorkerBinding::parse(value)?,
+        "--worker-stateful" => WorkerBinding::parse_stateful_control(value)?,
+        "--worker-stateful-text-tool" => WorkerBinding::parse_stateful_text_tool(value)?,
+        "--worker-text-tool" => WorkerBinding::parse_text_tool(value)?,
+        "--worker-stream-text-tool" => WorkerBinding::parse_stream_text_tool(value)?,
+        "--worker-memory" => WorkerBinding::parse_memory(value)?,
+        "--worker-executor" => WorkerBinding::parse_executor(value)?,
+        _ => WorkerBinding::parse_provider(value)?,
+    })
 }
 
 fn validate_memory_profile(
@@ -331,7 +333,32 @@ async fn run() -> io::Result<()> {
     } else {
         options(args)?
     };
-    let Some(Options {
+    let Some(options) = parsed else {
+        print_usage(sdk_mode);
+        return Ok(());
+    };
+    run_service(options, sdk_mode).await
+}
+
+fn print_usage(sdk_mode: bool) {
+    if !sdk_mode {
+        println!("{USAGE}");
+    }
+    println!("{}", sdk_serve::USAGE);
+    if sdk_mode {
+        return;
+    }
+    println!("{}", builtin_persistence::USAGE);
+    println!("{}", builtin_persistence::PLUGIN_USAGE);
+    println!("{}", install_plugin::USAGE);
+    println!("{}", revoke_plugin::USAGE);
+    println!("{}", session_recovery::USAGE);
+    println!("{}", service_definition::USAGE);
+    println!("{}", service_manager::USAGE);
+}
+
+async fn run_service(options: Options, sdk_mode: bool) -> io::Result<()> {
+    let Options {
         data_dir,
         bind,
         profile,
@@ -342,24 +369,7 @@ async fn run() -> io::Result<()> {
         worker,
         windows_client_credentials,
         managed_service,
-    }) = parsed
-    else {
-        if !sdk_mode {
-            println!("{USAGE}");
-        }
-        println!("{}", sdk_serve::USAGE);
-        if sdk_mode {
-            return Ok(());
-        }
-        println!("{}", builtin_persistence::USAGE);
-        println!("{}", builtin_persistence::PLUGIN_USAGE);
-        println!("{}", install_plugin::USAGE);
-        println!("{}", revoke_plugin::USAGE);
-        println!("{}", session_recovery::USAGE);
-        println!("{}", service_definition::USAGE);
-        println!("{}", service_manager::USAGE);
-        return Ok(());
-    };
+    } = options;
     let observability = core_bootstrap::observability::Observability::initialize();
     #[cfg(not(windows))]
     if windows_client_credentials {
