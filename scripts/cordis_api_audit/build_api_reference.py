@@ -456,7 +456,8 @@ SCRIPT = r'''
   var pages=Array.from(document.querySelectorAll('[data-page]'));
   var byId=new Map(rows.map(function(row){return [row.anchor,row];}));
   function route(){
-    var hash=decodeURIComponent(location.hash.slice(1)), row=byId.get(hash);
+    var hash='';try{hash=decodeURIComponent(location.hash.slice(1));}catch(_){}
+    var row=byId.get(hash);
     var target=document.getElementById(hash), page=target&&target.closest('[data-page]');
     var module=row?row.module:(page?page.dataset.page:'overview');
     if(!pages.some(function(page){return page.dataset.page===module;})) module='overview';

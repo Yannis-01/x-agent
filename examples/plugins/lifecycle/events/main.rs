@@ -23,7 +23,11 @@ async fn main() {
 
     fiber.dispose().await.unwrap();
     assert!(ctx.lookup_service::<TickSource>().is_err());
-    ctx.emit::<Tick>(3).unwrap();
+    ctx.parallel::<Tick>(3).await.unwrap();
     assert_eq!(counter.load(Ordering::SeqCst), 2);
     println!("disposed: 2");
 }
+
+#[cfg(test)]
+#[path = "tests/plugin.rs"]
+mod tests;

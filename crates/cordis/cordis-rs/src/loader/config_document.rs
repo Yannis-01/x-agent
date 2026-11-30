@@ -429,41 +429,58 @@ impl ConfigDocument {
         *self = candidate;
         Ok(id)
     }
+    fn check_sources(&self) -> Result<(), ConfigTreeError> {
+        for (path, source) in &self.sources {
+            if self.memory && path == &self.root {
+                continue;
+            }
+            if std::fs::read(path)? != source.bytes {
+                return Err(ConfigTreeError::Conflict(path.display().to_string()));
+            }
+        }
+        Ok(())
+    }
+    fn pending_writes(&self, include_root: bool) -> Result<Vec<Write>, ConfigTreeError> {
+        self.sources
+            .iter()
+            .filter(|(path, source)| {
+                (include_root || *path != &self.root) && source.tree != source.saved
+            })
+            .map(|(path, source)| {
+                source.tree.validate()?;
+                Ok((
+                    path.clone(),
+                    serde_json::to_vec_pretty(&source.tree)?,
+                    Some(source.bytes.clone()),
+                ))
+            })
+            .collect()
+    }
     pub fn save(&mut self) -> Result<(), ConfigTreeError> {
         if self.memory {
             return Err(ConfigTreeError::Invalid(
                 "an in-memory root has no persistence target; use save_as".into(),
             ));
         }
-        for (path, source) in &self.sources {
-            if std::fs::read(path)? != source.bytes {
-                return Err(ConfigTreeError::Conflict(path.display().to_string()));
-            }
-        }
-        let changed: Vec<_> = self
-            .sources
-            .iter()
-            .filter(|(_, source)| source.tree != source.saved)
-            .map(|(path, source)| (path.clone(), source.tree.clone(), source.bytes.clone()))
-            .collect();
-        let mut written: Vec<(PathBuf, Vec<u8>)> = Vec::new();
-        for (path, tree, bytes) in &changed {
-            if let Err(error) = tree.save(path) {
-                for (path, bytes) in written.into_iter().rev() {
-                    super::config_tree::write_atomic(&path, &bytes)?;
-                }
-                return Err(error);
-            }
-            written.push((path.clone(), bytes.clone()));
-        }
-        for (path, _, _) in changed {
+        let _locks = super::config_tree::lock_sources(self.sources.keys().map(PathBuf::as_path))?;
+        self.check_sources()?;
+        let changed = self.pending_writes(true)?;
+        persist(&changed)?;
+        for (path, bytes, _) in changed {
             let source = self.sources.get_mut(&path).unwrap();
-            source.bytes = std::fs::read(path)?;
+            source.bytes = bytes;
             source.saved = source.tree.clone();
         }
         Ok(())
     }
+    /// Save a new root and all pending include edits. Participating Cordis
+    /// writers serialize validation and replacement; arbitrary external editors
+    /// still require conflict handling on the next save.
     pub fn save_as(&self, path: &Path) -> Result<Self, ConfigTreeError> {
+        let _locks = super::config_tree::lock_sources(
+            self.sources.keys().map(PathBuf::as_path).chain([path]),
+        )?;
+        self.check_sources()?;
         if path.exists() {
             return Err(ConfigTreeError::Conflict(path.display().to_string()));
         }
@@ -471,7 +488,35 @@ impl ConfigDocument {
         for include in &mut tree.includes {
             include.file = Self::include_path(&self.root, include)?;
         }
-        tree.save(path)?;
-        Self::load(path)
+        tree.validate()?;
+        let mut changed = self.pending_writes(false)?;
+        changed.push((path.to_owned(), serde_json::to_vec_pretty(&tree)?, None));
+        persist(&changed)?;
+        match Self::load(path) {
+            Ok(document) => Ok(document),
+            Err(error) => {
+                rollback(&changed)?;
+                Err(error)
+            }
+        }
     }
+}
+type Write = (PathBuf, Vec<u8>, Option<Vec<u8>>);
+fn rollback(writes: &[Write]) -> Result<(), ConfigTreeError> {
+    for (path, _, original) in writes.iter().rev() {
+        match original {
+            Some(bytes) => super::config_tree::write_atomic(path, bytes)?,
+            None => std::fs::remove_file(path)?,
+        }
+    }
+    Ok(())
+}
+fn persist(writes: &[Write]) -> Result<(), ConfigTreeError> {
+    for (position, (path, bytes, _)) in writes.iter().enumerate() {
+        if let Err(error) = super::config_tree::write_atomic(path, bytes) {
+            rollback(&writes[..position])?;
+            return Err(error);
+        }
+    }
+    Ok(())
 }

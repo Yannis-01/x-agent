@@ -10,6 +10,8 @@ pub struct Metrics {
     pub resources: AtomicUsize,
     pub retired: AtomicUsize,
     pub calls: AtomicUsize,
+    #[cfg(test)]
+    pub call_gate: std::sync::Mutex<Option<Arc<tokio::sync::Notify>>>,
 }
 struct Resource(Arc<Metrics>);
 impl Drop for Resource {
@@ -27,6 +29,12 @@ impl Service for Tool {
 }
 impl Tool {
     pub async fn execute(&self, text: String, delay_ms: u64) -> String {
+        #[cfg(test)]
+        let gate = self._resource.0.call_gate.lock().unwrap().take();
+        #[cfg(test)]
+        if let Some(gate) = gate {
+            gate.notified().await;
+        }
         tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
         match self.version {
             1 => text.to_uppercase(),

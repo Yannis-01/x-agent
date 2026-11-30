@@ -145,9 +145,17 @@ async fn provider_cleanup_waits_for_a_getter_already_running_on_another_thread()
             let resume = resume.clone();
             let cleanup = cleanup.clone();
             async move {
+                let calls = AtomicUsize::new(0);
                 ctx.accessor(Accessor::<Counter>::readonly(move |_| {
+                    if calls.fetch_add(1, Ordering::SeqCst) != 0 {
+                        return Ok(Arc::new(42));
+                    }
                     entered.send(()).unwrap();
-                    resume.lock().unwrap().recv().unwrap();
+                    resume
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(std::time::Duration::from_secs(3))
+                        .unwrap();
                     Ok(Arc::new(41))
                 }))
                 .unwrap();

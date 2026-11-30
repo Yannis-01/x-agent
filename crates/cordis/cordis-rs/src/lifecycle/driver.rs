@@ -689,7 +689,12 @@ impl Driver {
             self.retire_candidate(true).await;
         } else {
             let effects = self.fiber.control.lock().unwrap().fiber_effects.clone();
-            self.terminal_failures = effects.close().await;
+            let failures = effects.close().await;
+            // retire_candidate may already have stored the combined running
+            // generation + stable-effect report while a stop raced cleanup.
+            if self.terminal_failures.is_empty() {
+                self.terminal_failures = failures;
+            }
         }
         if self.fiber.snapshot().state != FiberState::Unloading {
             self.publish(FiberState::Unloading, None, Vec::new(), None);

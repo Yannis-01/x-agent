@@ -420,7 +420,10 @@ impl<E: Event> EventDispatch<E> {
         let args = Arc::new(args);
         for index in 0..this.0.len() {
             let entry = &this.0[index];
-            if entry.raw.kind == ListenerKind::SyncObserver {
+            if matches!(
+                entry.raw.kind,
+                ListenerKind::SyncObserver | ListenerKind::SyncCallback
+            ) {
                 let Some(mut invocation) = entry.admit(
                     this.caller(),
                     Eligibility::Notification,
@@ -437,7 +440,10 @@ impl<E: Event> EventDispatch<E> {
                         return Err(DispatchError::Callbacks(vec![failure]));
                     }
                 }
-            } else if entry.raw.kind == ListenerKind::Observer {
+            } else if matches!(
+                entry.raw.kind,
+                ListenerKind::Observer | ListenerKind::Callback
+            ) {
                 let entries = this.0.clone();
                 let args = args.clone();
                 let caller = this.caller().cloned();

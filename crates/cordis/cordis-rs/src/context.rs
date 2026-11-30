@@ -327,7 +327,7 @@ impl Context {
         args: E::Args,
     ) -> Result<(), DispatchError> {
         let (dispatch, args) =
-            self.prepare_dispatch::<E>(routing, args, crate::DispatchMode::NotifySerial)?;
+            self.prepare_checked_dispatch::<E>(routing, args, crate::DispatchMode::NotifySerial)?;
         self.observe_dispatch::<E, _>(dispatch.notify_serial(args).await)
     }
 
@@ -337,7 +337,7 @@ impl Context {
         args: E::Args,
     ) -> Result<Option<E::Output>, DispatchError> {
         let (dispatch, args) =
-            self.prepare_dispatch::<E>(routing, args, crate::DispatchMode::Serial)?;
+            self.prepare_checked_dispatch::<E>(routing, args, crate::DispatchMode::Serial)?;
         self.observe_dispatch::<E, _>(dispatch.query(args).await)
     }
 
@@ -348,7 +348,7 @@ impl Context {
         predicate: impl Fn(&E::Output) -> bool,
     ) -> Result<Option<E::Output>, DispatchError> {
         let (dispatch, args) =
-            self.prepare_dispatch::<E>(routing, args, crate::DispatchMode::Serial)?;
+            self.prepare_checked_dispatch::<E>(routing, args, crate::DispatchMode::Serial)?;
         self.observe_dispatch::<E, _>(dispatch.query_with(args, predicate).await)
     }
     pub fn query_sync_with<E: Event>(
@@ -358,7 +358,7 @@ impl Context {
         predicate: impl Fn(&E::Output) -> bool,
     ) -> Result<Option<E::Output>, DispatchError> {
         let (dispatch, args) =
-            self.prepare_dispatch::<E>(routing, args, crate::DispatchMode::Bail)?;
+            self.prepare_checked_dispatch::<E>(routing, args, crate::DispatchMode::Bail)?;
         self.observe_dispatch::<E, _>(dispatch.query_sync_with(args, predicate))
     }
 
@@ -417,9 +417,10 @@ impl Context {
     }
 
     /// Run dispatch checks now, then select listeners, returning the snapshot
-    /// and checked arguments separately so a caller can commit state before
-    /// invoking callbacks. Checks are not repeated when this snapshot is used.
-    /// `mode` describes the intended invocation, as reported to the checks.
+    /// and checked arguments separately. The native snapshot accepts new arguments
+    /// and modes, so invocation checks them again. For one checked commit followed
+    /// by notification, use dispatch(), which binds both arguments and mode.
+    /// `mode` describes only this precheck, as reported to the checks.
     /// Selecting a snapshot does not claim listeners or extend their lifetime.
     pub fn prepare_dispatch<E: Event>(
         &self,
@@ -435,10 +436,9 @@ impl Context {
                     .events
                     .dispatch_policies::<E>(self.event_namespace, &routing, &local)?
             };
-            let mut checks =
+            let checks =
                 crate::event::DispatchChecks::<E>::new(self.clone(), routing.clone(), policies);
             let args = checks.run(mode, args)?;
-            checks.clear();
             // A check may register a listener. Select after the check, as TS does.
             let local = self.staged_listeners();
             let mut dispatch = self.inner.catalog().events.dispatch_with_local::<E>(
@@ -458,6 +458,21 @@ impl Context {
                 });
         }
         result
+    }
+
+    // Used only while immediately binding checked arguments and mode to a
+    // Dispatch, or invoking a native operation with those exact arguments.
+    pub(crate) fn prepare_checked_dispatch<E: Event>(
+        &self,
+        routing: EventRouting,
+        args: E::Args,
+        mode: crate::DispatchMode,
+    ) -> Result<(EventDispatch<E>, E::Args), DispatchError> {
+        let (mut dispatch, args) = self.prepare_dispatch::<E>(routing, args, mode)?;
+        if let Some(checks) = &mut dispatch.1 {
+            checks.clear();
+        }
+        Ok((dispatch, args))
     }
 
     fn observe_dispatch<E: Event, T>(

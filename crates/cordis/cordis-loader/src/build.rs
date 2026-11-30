@@ -4,10 +4,25 @@ use sha2::{Digest, Sha256};
 use std::{
     path::{Path, PathBuf},
     process::Stdio,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
     time::Duration,
 };
 static BUILD: AtomicU64 = AtomicU64::new(1);
+
+struct BuildDirectory {
+    path: PathBuf,
+    delivered: AtomicBool,
+}
+impl Drop for BuildDirectory {
+    fn drop(&mut self) {
+        if !self.delivered.load(Ordering::Acquire) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+}
 fn cargo_path(path: &Path) -> String {
     let text = path.to_string_lossy();
     if let Some(unc) = text.strip_prefix("\\\\?\\UNC\\") {
@@ -42,32 +57,42 @@ pub(crate) fn host_lock(manifest: Option<&Path>) -> Option<PathBuf> {
     .filter(|path| path.is_file())
 }
 async fn compiler_adapter(root: &Path) -> Result<PathBuf> {
-    let source = include_str!("../assets/compiler_shim.rs");
-    let hash = format!("{:x}", Sha256::digest(source));
-    let directory = root.join(".cordis-build/tooling").join(&hash[..16]);
-    tokio::fs::create_dir_all(&directory)
-        .await
-        .map_err(Error::new)?;
-    let executable = directory.join(format!("cordis-rustc{}", std::env::consts::EXE_SUFFIX));
-    if executable.is_file() {
-        return Ok(executable);
-    }
-    let input = directory.join("main.rs");
-    tokio::fs::write(&input, source).await.map_err(Error::new)?;
-    let output = tokio::process::Command::new("rustc")
-        .arg("--edition=2024")
-        .arg(&input)
-        .arg("-o")
-        .arg(&executable)
-        .kill_on_drop(true)
-        .output()
-        .await
-        .map_err(Error::new)?;
-    if !output.status.success() {
-        return Err(Error::new(String::from_utf8_lossy(&output.stderr)));
-    }
-    Ok(executable)
+    let root = root.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let source = include_str!("../assets/compiler_shim.rs");
+        let hash = format!("{:x}", Sha256::digest(source));
+        let directory = root.join(".cordis-build/tooling").join(&hash[..16]);
+        std::fs::create_dir_all(&directory).map_err(Error::new)?;
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(directory.join("compile.lock"))
+            .map_err(Error::new)?;
+        lock.lock().map_err(Error::new)?;
+        let executable = directory.join(format!("cordis-rustc{}", std::env::consts::EXE_SUFFIX));
+        if executable.is_file() {
+            return Ok(executable);
+        }
+        let input = directory.join("main.rs");
+        std::fs::write(&input, source).map_err(Error::new)?;
+        let output = std::process::Command::new("rustc")
+            .arg("--edition=2024")
+            .arg(input)
+            .arg("-o")
+            .arg(&executable)
+            .output()
+            .map_err(Error::new)?;
+        if !output.status.success() {
+            return Err(Error::new(String::from_utf8_lossy(&output.stderr)));
+        }
+        Ok(executable)
+    })
+    .await
+    .map_err(Error::new)?
 }
+
 fn inherit_dependencies(
     table: &mut toml::Value,
     defaults: &toml::Value,
@@ -189,6 +214,42 @@ pub(crate) struct BuiltModule {
     pub artifact: PathBuf,
     pub sources: Vec<PathBuf>,
 }
+fn input_state(roots: &[PathBuf]) -> Result<std::collections::BTreeMap<PathBuf, String>> {
+    fn collect(path: &Path, files: &mut std::collections::BTreeMap<PathBuf, String>) -> Result<()> {
+        if path.is_dir() {
+            if matches!(
+                path.file_name().and_then(|name| name.to_str()),
+                Some("target" | ".git" | ".cordis-artifacts" | ".cordis-build" | ".cordis-host")
+            ) {
+                return Ok(());
+            }
+            for child in std::fs::read_dir(path).map_err(Error::new)? {
+                let child = child.map_err(Error::new)?;
+                if child.file_type().map_err(Error::new)?.is_symlink() {
+                    return Err(Error::new("module dependency sources cannot be symlinks"));
+                }
+                collect(&child.path(), files)?;
+            }
+        } else if path
+            .file_name()
+            .is_none_or(|name| name != ".cordis-config.lock")
+        {
+            files.insert(
+                path.canonicalize().map_err(Error::new)?,
+                format!(
+                    "{:x}",
+                    Sha256::digest(std::fs::read(path).map_err(Error::new)?)
+                ),
+            );
+        }
+        Ok(())
+    }
+    let mut files = std::collections::BTreeMap::new();
+    for root in roots {
+        collect(root, &mut files)?;
+    }
+    Ok(files)
+}
 impl Builder {
     pub(crate) fn new(
         root: PathBuf,
@@ -234,7 +295,22 @@ impl Builder {
                 .as_nanos(),
             BUILD.fetch_add(1, Ordering::Relaxed)
         );
-        let directory = self.root.join(".cordis-artifacts").join(&revision);
+        let artifacts = self.root.join(".cordis-artifacts");
+        std::fs::create_dir_all(&artifacts).map_err(Error::new)?;
+        let artifacts = artifacts.canonicalize().map_err(Error::new)?;
+        if !artifacts.starts_with(&self.root) {
+            return Err(Error::new("artifact directory escaped the trusted root"));
+        }
+        let directory = artifacts.join(&revision);
+        std::fs::create_dir(&directory).map_err(Error::new)?;
+        let staging = Arc::new(BuildDirectory {
+            path: directory.clone(),
+            delivered: AtomicBool::new(false),
+        });
+        // Keep the unique crate name short: MSVC also repeats it in object
+        // paths, where a full timestamp can exceed Windows path limits.
+        let wrapper_id = format!("{:x}", Sha256::digest(revision.as_bytes()));
+        let generated_name = format!("cordis_{}", &wrapper_id[..20]);
         let snapshot = directory.join("implementation");
         let mut package: toml::Value =
             toml::from_str(&std::fs::read_to_string(&manifest).map_err(Error::new)?)
@@ -275,10 +351,15 @@ impl Builder {
                     .ok_or_else(|| Error::new("workspace lints are missing"))?;
             }
         }
+        let original_inputs = input_state(std::slice::from_ref(&base))?;
         tokio::task::spawn_blocking({
             let base = base.clone();
             let snapshot = snapshot.clone();
-            move || tree(&base, &snapshot)
+            let staging = staging.clone();
+            move || {
+                let _staging = staging;
+                tree(&base, &snapshot)
+            }
         })
         .await
         .map_err(Error::new)??;
@@ -297,9 +378,7 @@ impl Builder {
         )
         .map_err(Error::new)?;
         let wrapper = directory.join("entry");
-        tokio::fs::create_dir_all(wrapper.join("src"))
-            .await
-            .map_err(Error::new)?;
+        std::fs::create_dir_all(wrapper.join("src")).map_err(Error::new)?;
         let loader = Path::new(env!("CARGO_MANIFEST_DIR"));
         let mut dependencies = toml::map::Map::new();
         let path_dep = |path: &Path| {
@@ -323,10 +402,7 @@ impl Builder {
                     "package".into(),
                     toml::Value::Table(
                         [
-                            (
-                                "name".into(),
-                                toml::Value::String("cordis-generated-entry".into()),
-                            ),
+                            ("name".into(), toml::Value::String(generated_name.clone())),
                             ("version".into(), toml::Value::String("0.1.0".into())),
                             ("edition".into(), toml::Value::String("2024".into())),
                         ]
@@ -350,11 +426,10 @@ impl Builder {
             .into_iter()
             .collect(),
         );
-        tokio::fs::write(
+        std::fs::write(
             wrapper.join("Cargo.toml"),
             toml::to_string(&wrapper_manifest).map_err(Error::new)?,
         )
-        .await
         .map_err(Error::new)?;
         let host_base = self
             .host_manifest
@@ -364,8 +439,7 @@ impl Builder {
         if let Some((host_root, _)) = workspace(host_base)
             && host_root.join("Cargo.lock").is_file()
         {
-            tokio::fs::copy(host_root.join("Cargo.lock"), wrapper.join("Cargo.lock"))
-                .await
+            std::fs::copy(host_root.join("Cargo.lock"), wrapper.join("Cargo.lock"))
                 .map_err(Error::new)?;
         }
         let factory = if spec.prepared_factory {
@@ -384,9 +458,7 @@ impl Builder {
 #[unsafe(no_mangle)] pub extern "C" fn cordis_plugin_module_v1()->cordis_loader::__private::Header{{cordis_loader::__private::header(prepare)}}
 "#
         );
-        tokio::fs::write(wrapper.join("src/lib.rs"), source)
-            .await
-            .map_err(Error::new)?;
+        std::fs::write(wrapper.join("src/lib.rs"), source).map_err(Error::new)?;
         let mut metadata = tokio::process::Command::new("cargo");
         metadata
             .arg("metadata")
@@ -405,6 +477,19 @@ impl Builder {
             return Err(Error::new(String::from_utf8_lossy(&resolved.stderr)));
         }
         let metadata: Value = serde_json::from_slice(&resolved.stdout).map_err(Error::new)?;
+        let dependency_roots: Vec<_> = metadata["packages"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|package| package["source"].is_null())
+            .filter_map(|package| package["manifest_path"].as_str())
+            .filter_map(|path| Path::new(path).parent())
+            .map(|path| path.canonicalize().map_err(Error::new))
+            .collect::<Result<Vec<_>>>()?
+            .into_iter()
+            .filter(|path| !path.starts_with(&directory))
+            .collect();
+        let dependency_inputs = input_state(&dependency_roots)?;
         let bindings = directory.join("bindings.tsv");
         self.artifacts
             .bindings(&wrapper.join("Cargo.lock"), &bindings)?;
@@ -453,14 +538,12 @@ impl Builder {
                 diagnostics.chars().take(16000).collect::<String>(),
             ));
         }
-        self.artifacts
-            .add_contracts(&String::from_utf8_lossy(&output.stdout), &metadata)?;
         let artifact = String::from_utf8_lossy(&output.stdout)
             .lines()
             .filter_map(|line| serde_json::from_str::<Value>(line).ok())
             .filter(|message| {
                 message["reason"] == "compiler-artifact"
-                    && message["target"]["name"] == "cordis_generated_entry"
+                    && message["target"]["name"] == generated_name
             })
             .find_map(|message| {
                 message["filenames"].as_array().and_then(|files| {
@@ -478,55 +561,36 @@ impl Builder {
             })
             .ok_or_else(|| Error::new("cargo did not report the generated module"))?;
         let copied = directory.join(artifact.file_name().unwrap());
-        tokio::fs::copy(artifact, &copied)
-            .await
-            .map_err(Error::new)?;
+        tokio::task::spawn_blocking({
+            let staging = staging.clone();
+            let copied = copied.clone();
+            move || {
+                let _staging = staging;
+                std::fs::copy(artifact, copied).map_err(Error::new)
+            }
+        })
+        .await
+        .map_err(Error::new)?
+        .map_err(Error::new)?;
         let mut digest = Sha256::new();
         digest.update(toml::to_string(&saved).map_err(Error::new)?);
-        tokio::fs::write(directory.join("build.json"),serde_json::to_vec_pretty(&serde_json::json!({"implementation":manifest,"revision":revision,"artifact":copied,"input_manifest_sha256":format!("{:x}",digest.finalize())})).map_err(Error::new)?).await.map_err(Error::new)?;
-        fn collect(path: &Path, output: &mut std::collections::BTreeSet<PathBuf>) -> Result<()> {
-            if path.is_dir() {
-                if matches!(
-                    path.file_name().and_then(|name| name.to_str()),
-                    Some("target" | ".git" | ".cordis-artifacts" | ".cordis-build")
-                ) {
-                    return Ok(());
-                }
-                for child in std::fs::read_dir(path).map_err(Error::new)? {
-                    let child = child.map_err(Error::new)?;
-                    if child.file_type().map_err(Error::new)?.is_symlink() {
-                        return Err(Error::new("module dependency sources cannot be symlinks"));
-                    }
-                    collect(&child.path(), output)?;
-                }
-            } else if path.extension().is_some_and(|extension| extension == "rs")
-                || matches!(
-                    path.file_name().and_then(|name| name.to_str()),
-                    Some("Cargo.toml" | "Cargo.lock")
-                )
-            {
-                output.insert(path.canonicalize().map_err(Error::new)?);
-            }
-            Ok(())
+        std::fs::write(directory.join("build.json"),serde_json::to_vec_pretty(&serde_json::json!({"implementation":manifest,"revision":revision,"artifact":copied,"input_manifest_sha256":format!("{:x}",digest.finalize())})).map_err(Error::new)?).map_err(Error::new)?;
+        if input_state(std::slice::from_ref(&base))? != original_inputs
+            || input_state(&dependency_roots)? != dependency_inputs
+        {
+            return Err(Error::new(
+                "source changed during the native build; retry against current inputs",
+            ));
         }
-        let mut sources = std::collections::BTreeSet::new();
-        collect(&base, &mut sources)?;
-        for package in metadata["packages"].as_array().into_iter().flatten() {
-            let Some(path) = package["manifest_path"].as_str().map(PathBuf::from) else {
-                continue;
-            };
-            let Some(parent) = path.parent() else {
-                continue;
-            };
-            let parent = parent.canonicalize().map_err(Error::new)?;
-            if parent.starts_with(&self.root)
-                && !parent
-                    .components()
-                    .any(|part| part.as_os_str() == ".cordis-artifacts")
-            {
-                collect(&parent, &mut sources)?;
-            }
-        }
+        let sources = original_inputs
+            .keys()
+            .chain(dependency_inputs.keys())
+            .filter(|path| path.starts_with(&self.root))
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>();
+        self.artifacts
+            .add_contracts(&String::from_utf8_lossy(&output.stdout), &metadata)?;
+        staging.delivered.store(true, Ordering::Release);
         Ok(BuiltModule {
             artifact: copied,
             sources: sources.into_iter().collect(),

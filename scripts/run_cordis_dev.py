@@ -64,7 +64,8 @@ def main():
     if options.target_dir:
         directories.add(str(options.target_dir.resolve() / "debug"))
     for variable in ("PATH", "LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH"):
-        environment[variable] = os.pathsep.join(sorted(directories) + [environment.get(variable, "")])
+        inherited = [part for part in environment.get(variable, "").split(os.pathsep) if part]
+        environment[variable] = os.pathsep.join(sorted(directories) + inherited)
     if options.receipt:
         import hashlib
         options.receipt.parent.mkdir(parents=True, exist_ok=True)

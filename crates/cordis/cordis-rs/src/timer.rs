@@ -1,6 +1,7 @@
 //! Disposable timer operations in the caller's apply generation.
 use crate::{GenerationClosed, PluginRunContext, TaskError, TaskHandle};
 use std::{
+    collections::VecDeque,
     future::Future,
     sync::{Arc, Mutex},
     time::Duration,
@@ -23,6 +24,8 @@ pub enum TimerError {
     Task(#[from] TaskError),
     #[error("interval duration must be positive")]
     InvalidInterval,
+    #[error("timer deadline cannot be represented")]
+    InvalidDuration,
 }
 
 impl PluginRunContext {
@@ -38,16 +41,18 @@ impl Timer {
         &self,
         delay: Duration,
         callback: F,
-    ) -> Result<TaskHandle<()>, GenerationClosed>
+    ) -> Result<TaskHandle<()>, TimerError>
     where
         F: FnOnce() -> Fut + Send + 'static,
         Fut: Future<Output = ()> + Send + 'static,
     {
-        let deadline = Instant::now() + delay;
-        self.context.spawn_task(async move {
+        let deadline = Instant::now()
+            .checked_add(delay)
+            .ok_or(TimerError::InvalidDuration)?;
+        Ok(self.context.spawn_task(async move {
             tokio::time::sleep_until(deadline).await;
             callback().await;
-        })
+        })?)
     }
 
     pub async fn sleep(&self, delay: Duration) -> Result<(), TimerError> {
@@ -71,7 +76,9 @@ impl Timer {
         if delay.is_zero() {
             return Err(TimerError::InvalidInterval);
         }
-        let first = Instant::now() + delay;
+        let first = Instant::now()
+            .checked_add(delay)
+            .ok_or(TimerError::InvalidDuration)?;
         Ok(self.context.spawn_task(async move {
             let mut interval = tokio::time::interval_at(first, delay);
             interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -95,7 +102,7 @@ impl Timer {
         &self,
         delay: Duration,
         callback: F,
-    ) -> Result<Scheduled<T>, GenerationClosed>
+    ) -> Result<Scheduled<T>, TimerError>
     where
         T: Clone + Send + Sync + 'static,
         F: Fn(T) -> Fut + Send + 'static,
@@ -109,7 +116,7 @@ impl Timer {
         delay: Duration,
         no_trailing: bool,
         callback: F,
-    ) -> Result<Scheduled<T>, GenerationClosed>
+    ) -> Result<Scheduled<T>, TimerError>
     where
         T: Clone + Send + Sync + 'static,
         F: Fn(T) -> Fut + Send + 'static,
@@ -124,15 +131,18 @@ impl Timer {
         callback: F,
         throttle: bool,
         no_trailing: bool,
-    ) -> Result<Scheduled<T>, GenerationClosed>
+    ) -> Result<Scheduled<T>, TimerError>
     where
         T: Clone + Send + Sync + 'static,
         F: Fn(T) -> Fut + Send + 'static,
         Fut: Future<Output = ()> + Send + 'static,
     {
+        Instant::now()
+            .checked_add(delay)
+            .ok_or(TimerError::InvalidDuration)?;
         let state = Arc::new(ScheduleState::<T> {
             pending: Mutex::new(Pending {
-                leading: None,
+                leading: VecDeque::new(),
                 trailing: None,
                 deadline: None,
                 next_leading: None,
@@ -150,14 +160,14 @@ impl Timer {
                 changed.as_mut().enable();
                 let (args, deadline) = {
                     let mut pending = worker.pending.lock().expect("timer state");
-                    let args = pending.leading.take().or_else(|| {
+                    let args = pending.leading.pop_front().or_else(|| {
                         if pending
                             .deadline
                             .is_some_and(|deadline| deadline <= Instant::now())
                         {
                             pending.deadline = None;
                             if throttle {
-                                pending.next_leading = Some(Instant::now() + delay);
+                                pending.next_leading = Instant::now().checked_add(delay);
                             }
                             pending.trailing.take()
                         } else {
@@ -217,7 +227,7 @@ pub struct Scheduled<T> {
 }
 
 struct Pending<T> {
-    leading: Option<Arc<T>>,
+    leading: VecDeque<Arc<T>>,
     trailing: Option<Arc<T>>,
     deadline: Option<Instant>,
     next_leading: Option<Instant>,
@@ -235,7 +245,10 @@ impl<T> Drop for ScheduleGuard<T> {
         let discarded = {
             let mut pending = self.0.pending.lock().expect("timer state");
             pending.closed = true;
-            (pending.leading.take(), pending.trailing.take())
+            (
+                std::mem::take(&mut pending.leading),
+                pending.trailing.take(),
+            )
         };
         drop(discarded);
     }
@@ -246,28 +259,33 @@ impl<T> Scheduled<T> {
         if self.task.is_finished() || self.cancellation.is_sealed() {
             return false;
         }
+        let now = Instant::now();
+        let Some(next_deadline) = now.checked_add(self.delay) else {
+            return false;
+        };
         let args = Arc::new(args);
         let discarded = {
             let mut pending = self.state.pending.lock().expect("timer state");
             if pending.closed {
                 return false;
             }
-            let now = Instant::now();
-            if self.throttle
-                && pending.next_leading.is_none_or(|deadline| deadline <= now)
-                && pending.leading.is_none()
-            {
-                pending.leading = Some(args);
-                pending.next_leading = Some(now + self.delay);
+            if self.throttle && pending.next_leading.is_none_or(|deadline| deadline <= now) {
+                // A slow callback must not erase the previous window's
+                // already-due trailing call when a new window starts.
+                if let Some(trailing) = pending.trailing.take() {
+                    pending.leading.push_back(trailing);
+                }
+                pending.leading.push_back(args);
+                pending.next_leading = Some(next_deadline);
                 pending.deadline = None;
-                pending.trailing.take()
+                None
             } else if self.throttle && self.no_trailing {
                 Some(args)
             } else {
                 pending.deadline = Some(if self.throttle {
                     pending.next_leading.expect("leading call")
                 } else {
-                    now + self.delay
+                    next_deadline
                 });
                 pending.trailing.replace(args)
             }

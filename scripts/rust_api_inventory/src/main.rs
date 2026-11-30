@@ -1,5 +1,6 @@
 use quote::{ToTokens, quote};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeSet, HashSet},
     fs,
@@ -87,12 +88,14 @@ fn main() {
     let parsed: Vec<_> = paths
         .into_iter()
         .map(|path| {
-            let file = syn::parse_file(&fs::read_to_string(&path).unwrap()).unwrap();
-            (path, file)
+            let source = fs::read_to_string(&path).unwrap().replace("\r\n", "\n");
+            let hash = format!("{:x}", Sha256::digest(source.as_bytes()));
+            let file = syn::parse_file(&source).unwrap();
+            (path, file, hash)
         })
         .collect();
     let mut types = HashSet::new();
-    for (_, file) in &parsed {
+    for (_, file, _) in &parsed {
         for item in &file.items {
             let name = match item {
                 Item::Struct(item) if public(&item.vis) => Some(item.ident.to_string()),
@@ -107,12 +110,14 @@ fn main() {
         }
     }
     let mut rows = Vec::new();
-    for (path, file) in parsed {
+    let mut hashes = std::collections::BTreeMap::new();
+    for (path, file, hash) in parsed {
         let relative = path
             .strip_prefix(&root)
             .unwrap()
             .to_string_lossy()
             .replace('\\', "/");
+        hashes.insert(relative.clone(), hash);
         for item in file.items {
             match item {
                 Item::Struct(item) if public(&item.vis) => {
@@ -276,7 +281,9 @@ fn main() {
                 Item::Impl(item)
                     if item.trait_.as_ref().is_some_and(|(path, _)| {
                         path.segments.last().is_some_and(|segment| {
-                            segment.ident == "Iterator" || segment.ident == "IntoIterator"
+                            segment.ident == "Iterator"
+                                || segment.ident == "IntoIterator"
+                                || segment.ident == "IntoFuture"
                         })
                     }) =>
                 {
@@ -300,6 +307,10 @@ fn main() {
                 _ => (),
             }
         }
+    }
+    for row in &mut rows {
+        let file = row["file"].as_str().unwrap();
+        row["source_sha256"] = json!(hashes[file]);
     }
     let ids: BTreeSet<_> = rows.iter().map(|row| row["id"].as_str().unwrap()).collect();
     assert_eq!(ids.len(), rows.len(), "duplicate public API identity");

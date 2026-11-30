@@ -29,17 +29,22 @@ pub(super) fn unescape(value: &str) -> String {
 }
 fn template(value: &str) -> Option<(std::ops::Range<usize>, &str)> {
     let bytes = value.as_bytes();
+    let mut braces = value.match_indices(['{', '}']).peekable();
     for (at, byte) in bytes.iter().enumerate() {
         if *byte != b'$' || (at > 0 && bytes[at - 1] == b'\\') {
             continue;
         }
         if bytes.get(at + 1) == Some(&b'{') {
-            let rest = &value[at + 2..];
-            if let Some(end) = rest.find('}')
-                && end > 0
-                && !rest[..end].contains('{')
+            while braces
+                .peek()
+                .is_some_and(|(position, _)| *position < at + 2)
             {
-                return Some((at..at + end + 3, &rest[..end]));
+                braces.next();
+            }
+            if let Some((end, "}")) = braces.peek().copied()
+                && end > at + 2
+            {
+                return Some((at..end + 1, &value[at + 2..end]));
             }
         } else if bytes
             .get(at + 1)

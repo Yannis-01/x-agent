@@ -261,3 +261,152 @@ async fn an_owned_slot_stops_children_before_their_parent_dependency_is_retired(
     assert!(slot.lease().is_err());
     assert!(runtime.context().registry().is_empty());
 }
+
+#[tokio::test]
+async fn close_cancels_and_drains_a_candidate_still_waiting_in_apply() {
+    let runtime = Runtime::new(tokio::runtime::Handle::current());
+    let slot = ServiceSlot::<Tool>::new(runtime.context());
+    let starting = slot.clone();
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let signal = entered.clone();
+    let cleaned = Arc::new(AtomicUsize::new(0));
+    let count = cleaned.clone();
+    let replacement = tokio::spawn(async move {
+        starting
+            .replace(
+                0,
+                PreparedPlugin::prepare(
+                    FunctionPlugin::new(
+                        "blocked-slot",
+                        move |ctx: PluginRunContext, _: Arc<()>| {
+                            let count = count.clone();
+                            let signal = signal.clone();
+                            async move {
+                                ctx.defer("candidate tail", move || async move {
+                                    tokio::task::yield_now().await;
+                                    count.fetch_add(1, Ordering::SeqCst);
+                                    Ok::<_, Infallible>(())
+                                })
+                                .unwrap();
+                                signal.notify_one();
+                                std::future::pending::<()>().await;
+                                Ok::<_, Infallible>(())
+                            }
+                        },
+                    ),
+                    (),
+                )
+                .unwrap(),
+            )
+            .await
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(3), entered.notified())
+        .await
+        .unwrap();
+    let reports = tokio::time::timeout(std::time::Duration::from_secs(3), slot.close())
+        .await
+        .unwrap();
+    assert!(reports.iter().all(Result::is_ok));
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_secs(3), replacement)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_err()
+    );
+    assert_eq!(cleaned.load(Ordering::SeqCst), 1);
+    assert!(runtime.snapshot().fibers.is_empty());
+}
+
+#[tokio::test]
+async fn close_also_drains_a_rejected_candidate_whose_cleanup_is_still_running() {
+    let runtime = Runtime::new(tokio::runtime::Handle::current());
+    let slot = ServiceSlot::<Tool>::new(runtime.context());
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let started = entered.clone();
+    let release = Arc::new(tokio::sync::Notify::new());
+    let gate = release.clone();
+    let result = slot
+        .replace(
+            0,
+            PreparedPlugin::prepare(
+                FunctionPlugin::new(
+                    "missing-slot-service",
+                    move |ctx: PluginRunContext, _: Arc<()>| {
+                        let started = started.clone();
+                        let gate = gate.clone();
+                        ctx.defer("rejected cleanup", move || async move {
+                            started.notify_one();
+                            gate.notified().await;
+                            Ok::<_, Infallible>(())
+                        })
+                        .unwrap();
+                        async { Ok::<_, Infallible>(()) }
+                    },
+                ),
+                (),
+            )
+            .unwrap(),
+        )
+        .await;
+    assert!(matches!(result, Err(SwapError::MissingService(_))));
+    tokio::time::timeout(std::time::Duration::from_secs(2), entered.notified())
+        .await
+        .unwrap();
+    let closing = slot.clone();
+    let mut closed = tokio::spawn(async move { closing.close().await });
+    let premature = tokio::time::timeout(std::time::Duration::from_millis(25), &mut closed).await;
+    release.notify_one();
+    assert!(
+        premature.is_err(),
+        "close lost the rejected candidate's cleanup"
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(2), closed)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(runtime.snapshot().fibers.is_empty());
+}
+
+#[tokio::test]
+async fn a_starting_candidate_closing_its_own_slot_reports_recursion_instead_of_deadlocking() {
+    let runtime = Runtime::new(tokio::runtime::Handle::current());
+    let slot = ServiceSlot::<Tool>::new(runtime.context());
+    let inside = slot.clone();
+    let recursive = Arc::new(AtomicUsize::new(0));
+    let seen = recursive.clone();
+    let candidate = PreparedPlugin::prepare(
+        FunctionPlugin::new(
+            "self-closing-slot",
+            move |_: PluginRunContext, _: Arc<()>| {
+                let inside = inside.clone();
+                let seen = seen.clone();
+                async move {
+                    let reports = inside.close().await;
+                    if reports.iter().any(|report| {
+                        matches!(report, Err(cordis_rs::LifecycleError::RecursiveWait))
+                    }) {
+                        seen.fetch_add(1, Ordering::SeqCst);
+                    }
+                    Ok::<_, Infallible>(())
+                }
+            },
+        ),
+        (),
+    )
+    .unwrap();
+    assert!(
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            slot.replace(0, candidate)
+        )
+        .await
+        .unwrap()
+        .is_err()
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(2), slot.close())
+        .await
+        .unwrap();
+    assert_eq!(recursive.load(Ordering::SeqCst), 1);
+    assert!(runtime.snapshot().fibers.is_empty());
+}

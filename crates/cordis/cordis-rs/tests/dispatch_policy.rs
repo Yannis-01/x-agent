@@ -210,6 +210,8 @@ async fn checks_reject_panics_and_recursion_without_running_regular_listeners() 
         })
     ));
     panicking.dispose().await.unwrap();
+    let verified = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let recursive_verified = verified.clone();
     let recursive_root = root.clone();
     let recursive = target
         .on_dispatch::<Ping, _>(ListenerOptions::global(), move |request| {
@@ -220,17 +222,21 @@ async fn checks_reject_panics_and_recursion_without_running_regular_listeners() 
                     ..
                 })
             ));
+            recursive_verified.store(true, Ordering::SeqCst);
             Err(CallbackError::new(format!(
                 "recursion rejected in {:?}",
                 request.mode()
             )))
         })
         .unwrap();
-    assert!(
-        root.notify_serial::<Ping>(EventRouting::Broadcast, 0)
-            .await
-            .is_err()
-    );
+    assert!(matches!(
+        root.notify_serial::<Ping>(EventRouting::Broadcast, 0).await,
+        Err(DispatchError::Check {
+            reason: DispatchCheckError::Rejected(_),
+            ..
+        })
+    ));
+    assert!(verified.load(Ordering::SeqCst));
     assert_eq!(calls.load(Ordering::Relaxed), 0);
     recursive.dispose().await.unwrap();
     root.notify_serial::<Ping>(EventRouting::Broadcast, 0)

@@ -172,3 +172,66 @@ async fn timer_deadlines_start_at_registration_and_no_trailing_discards_burst() 
     assert_eq!(*values.lock().unwrap(), vec![1, 3]);
     fiber.dispose().await.unwrap();
 }
+
+#[tokio::test]
+async fn unrepresentable_deadlines_are_errors_and_do_not_poison_scheduling() {
+    use cordis_rs::timer::TimerError;
+    let (fiber, timer, _) = mount_timer().await;
+    assert!(matches!(
+        timer.timeout(Duration::MAX, || async {}),
+        Err(TimerError::InvalidDuration)
+    ));
+    assert!(matches!(
+        timer.interval(Duration::MAX, || async {}),
+        Err(TimerError::InvalidDuration)
+    ));
+    assert!(matches!(
+        timer.debounce::<usize, _, _>(Duration::MAX, |_| async {}),
+        Err(TimerError::InvalidDuration)
+    ));
+    assert!(matches!(
+        timer.throttle::<usize, _, _>(Duration::MAX, false, |_| async {}),
+        Err(TimerError::InvalidDuration)
+    ));
+    timer
+        .timeout(Duration::ZERO, || async {})
+        .unwrap()
+        .join()
+        .await
+        .unwrap();
+    fiber.dispose().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn slow_throttle_callback_preserves_an_expired_trailing_call_before_the_next_window() {
+    let (fiber, timer, _) = mount_timer().await;
+    let (send, mut receive) = tokio::sync::mpsc::unbounded_channel();
+    let release = Arc::new(tokio::sync::Notify::new());
+    let gate = release.clone();
+    let throttle = timer
+        .throttle(Duration::from_millis(10), false, move |value| {
+            let gate = gate.clone();
+            let send = send.clone();
+            async move {
+                send.send(value).unwrap();
+                if value == 1 {
+                    gate.notified().await;
+                }
+            }
+        })
+        .unwrap();
+    assert!(throttle.call(1));
+    assert_eq!(receive.recv().await, Some(1));
+    assert!(throttle.call(2));
+    tokio::time::advance(Duration::from_millis(11)).await;
+    assert!(throttle.call(3));
+    release.notify_one();
+    let rest = tokio::time::timeout(Duration::from_secs(2), async {
+        [receive.recv().await.unwrap(), receive.recv().await.unwrap()]
+    })
+    .await
+    .unwrap();
+    assert_eq!(rest, [2, 3]);
+    throttle.dispose().await.unwrap();
+    fiber.dispose().await.unwrap();
+}

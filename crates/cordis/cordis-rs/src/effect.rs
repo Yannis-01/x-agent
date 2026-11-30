@@ -233,7 +233,13 @@ impl Generation {
             || self
                 .admission_parents
                 .iter()
-                .any(|parent| parent.upgrade().is_none_or(|parent| parent.is_cancelled()))
+                // descendant() already contains every ancestor. Re-entering
+                // their lists would make admission exponential in group depth.
+                .any(|parent| {
+                    parent
+                        .upgrade()
+                        .is_none_or(|parent| parent.sealed.load(Ordering::Acquire))
+                })
     }
     pub(crate) fn set_graceful(&self, graceful: bool) {
         self.graceful.store(graceful, Ordering::Release);

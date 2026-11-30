@@ -299,27 +299,26 @@ async fn failed_async_effect_cleans_partial_resources_and_plugin_ready_rejects_s
     let runtime = Runtime::new(tokio::runtime::Handle::current());
     let root = runtime.context();
     let (fiber, ctx) = owner(&root).await;
-    let clean = Arc::new(Notify::new());
+    let clean = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let out = clean.clone();
     let result = ctx
-        .effect_async_named("failed", move |nested| async move {
-            let partial = nested
-                .defer_sync("partial", move || {
-                    out.notify_one();
-                    Ok::<_, Infallible>(())
-                })
-                .map_err(CallbackError::with_source)?;
-            partial.request_dispose();
-            if true {
-                return Err(CallbackError::new("setup"));
-            }
-            Ok::<_, CallbackError>(|| async { Ok::<_, Infallible>(()) })
+        .effect_async_named("failed", move |_| async move {
+            let cleanup = move || async move {
+                out.fetch_add(1, Ordering::SeqCst);
+                Ok::<_, Infallible>(())
+            };
+            Ok::<_, CallbackError>(cordis_rs::sdk::Effect::try_stream(
+                futures_util::stream::iter([
+                    Ok(cleanup),
+                    Err(CallbackError::new(
+                        "stream failed after yielding a disposer",
+                    )),
+                ]),
+            ))
         })
         .await;
     assert!(result.is_err());
-    tokio::time::timeout(std::time::Duration::from_secs(2), clean.notified())
-        .await
-        .unwrap();
+    assert_eq!(clean.load(Ordering::SeqCst), 1);
     let failed = ctx
         .plugin(
             FunctionPlugin::new("failed-child", |_, _: Arc<()>| async {
@@ -345,6 +344,7 @@ async fn failed_async_effect_cleans_partial_resources_and_plugin_ready_rejects_s
     assert_eq!(pending.state().state, FiberState::Pending);
     fiber.dispose().await.unwrap();
     assert_eq!(pending.state().state, FiberState::Disposed);
+    assert_eq!(clean.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]

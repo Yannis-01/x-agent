@@ -55,16 +55,17 @@ fn session() -> Arc<Session> {
     })
 }
 fn append(root: &Context, session: Arc<Session>, change: Change) -> Result<(), DispatchError> {
-    let (dispatch, (session, change)) = root.prepare_dispatch::<SessionEvent>(
+    let dispatch = root.dispatch::<SessionEvent>(
         EventRouting::Broadcast,
         (session, change),
         DispatchMode::Emit,
     )?;
+    let (session, change) = dispatch.args();
     session.appended.fetch_add(1, Ordering::SeqCst);
     if let Change::Sandbox(mode) = change {
-        session.mode.store(mode, Ordering::SeqCst);
+        session.mode.store(*mode, Ordering::SeqCst);
     }
-    dispatch.emit_now((session, change), |_| {})
+    dispatch.emit()
 }
 
 #[tokio::test]

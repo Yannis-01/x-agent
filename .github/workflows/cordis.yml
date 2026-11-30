@@ -32,10 +32,11 @@ jobs:
       - name: Run the compiled plugin-author examples
         run: cargo run --locked -p cordis-rs --example plugin_author --features timer,environment
       - name: Run the Tutorial checkpoints
-        run: |
-          cargo run --locked -p cordis-rs --example cordis_tutorial -- all
-          cargo run --locked -p codeagent-plugin-tool-execution --example codeagent_cordis_tutorial
-          cargo check --locked -p cordis-loader --example tutorial_host
+        run: cargo run --locked -p cordis-rs --example cordis_tutorial -- all
+      - name: Run the Core Tutorial checkpoint
+        run: cargo run --locked -p codeagent-plugin-tool-execution --example codeagent_cordis_tutorial
+      - name: Check the native Tutorial host
+        run: cargo check --locked -p cordis-loader --example tutorial_host
       - name: Verify real native plugin loading and HMR
         run: python -B scripts/run_cordis_dev.py --package cordis-loader --example native_plugin_host --target-dir target/cordis-native -- tmp/cordis-native-check
       - run: cargo clippy --locked -p cordis-rs -p cordis-plugin-sdk -p cordis-loader -p cordis-hotplug --all-targets --all-features -- -D warnings

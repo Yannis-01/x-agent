@@ -115,6 +115,8 @@ pub struct LoggerConfig {
 struct Exporter {
     options: LogExporterOptions,
     export: Arc<Export>,
+    readers: Arc<crate::service::PublicationReaders>,
+    owner: Option<(Weak<crate::effect::Generation>, crate::FiberId)>,
 }
 struct Buffer {
     capacity: usize,
@@ -239,7 +241,16 @@ impl LoggerService {
     where
         F: Fn(&LogRecord) + Send + Sync + 'static,
     {
+        self.exporter_owned(options, Arc::new(export), None)
+    }
+    fn exporter_owned(
+        &self,
+        options: LogExporterOptions,
+        export: Arc<Export>,
+        owner: Option<(Weak<crate::effect::Generation>, crate::FiberId)>,
+    ) -> LogSubscription {
         let state = &self.state;
+        let readers = Arc::new(crate::service::PublicationReaders::default());
         let id = state
             .next_exporter
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
@@ -248,12 +259,15 @@ impl LoggerService {
             id,
             Arc::new(Exporter {
                 options,
-                export: Arc::new(export),
+                export,
+                readers: readers.clone(),
+                owner,
             }),
         );
         LogSubscription {
             state: Arc::downgrade(state),
             id,
+            readers,
         }
     }
 }
@@ -269,9 +283,11 @@ impl crate::InvocableService for LoggerService {
 pub struct LogSubscription {
     state: Weak<LoggerState>,
     id: u64,
+    readers: Arc<crate::service::PublicationReaders>,
 }
 impl LogSubscription {
     pub fn unsubscribe(&self) -> bool {
+        self.readers.close();
         let removed = self.state.upgrade().and_then(|state| {
             state
                 .exporters
@@ -365,7 +381,26 @@ impl Logger {
             if level > target {
                 continue;
             }
-            if crate::panic_boundary::run(|| (exporter.export)(&record)).is_err() {
+            let admitted = match &exporter.owner {
+                Some((generation, _)) => generation
+                    .upgrade()
+                    .and_then(|generation| generation.with_open(|| exporter.readers.pin()).ok())
+                    .and_then(Result::ok),
+                None => exporter.readers.pin().ok(),
+            };
+            let Some(pin) = admitted else {
+                continue;
+            };
+            if crate::panic_boundary::run(|| {
+                pin.invoke(|| match &exporter.owner {
+                    Some((_, owner)) => {
+                        crate::lifecycle::in_fiber_sync(*owner, || (exporter.export)(&record))
+                    }
+                    None => (exporter.export)(&record),
+                })
+            })
+            .is_err()
+            {
                 self.state.failed_exports.fetch_add(1, Ordering::Relaxed);
             }
         }
@@ -505,6 +540,7 @@ impl crate::PluginRunContext {
     {
         let holder = Arc::new(Mutex::new(None::<LogSubscription>));
         let cleanup = holder.clone();
+        let resources = Arc::downgrade(&self.resources);
         let effect = self.generation.register_with(
             "logger exporter",
             Box::new(move || {
@@ -512,13 +548,33 @@ impl crate::PluginRunContext {
                     let subscription = cleanup.lock().expect("exporter registration").take();
                     if let Some(subscription) = subscription {
                         subscription.unsubscribe();
+                        if let Some(resources) = resources.upgrade() {
+                            resources
+                                .lock()
+                                .expect("generation resources")
+                                .exporters
+                                .retain(|readers| !Arc::ptr_eq(readers, &subscription.readers));
+                        }
+                        subscription.readers.drain_leases(None).await;
                     }
                     Ok(())
                 })
             }),
             || {
-                *holder.lock().expect("exporter registration") =
-                    Some(self.logger_service().exporter(options, export));
+                let subscription = self.logger_service().exporter_owned(
+                    options,
+                    Arc::new(export),
+                    Some((
+                        Arc::downgrade(&self.generation),
+                        self.fiber().expect("plugin owner").id(),
+                    )),
+                );
+                self.resources
+                    .lock()
+                    .expect("generation resources")
+                    .exporters
+                    .push(subscription.readers.clone());
+                *holder.lock().expect("exporter registration") = Some(subscription);
                 Ok::<_, std::convert::Infallible>(())
             },
         );

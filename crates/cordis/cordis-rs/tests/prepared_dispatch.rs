@@ -81,24 +81,31 @@ async fn preparation_checks_before_commit_and_freezes_the_post_check_selection()
             Ok(request.with_args(value))
         })
         .unwrap();
-    let (snapshot, args) = root
+    let snapshot = root
         .extend(7_u32)
-        .prepare_dispatch::<Notice>(EventRouting::GlobalOnly, 3, DispatchMode::Emit)
+        .with_event_routing(EventRouting::GlobalOnly)
+        .dispatch::<Notice>(EventRouting::GlobalOnly, 3, DispatchMode::Emit)
         .unwrap();
     assert_eq!(snapshot.len(), 1);
-    assert_eq!(args, 6);
+    assert_eq!(*snapshot.args(), 6);
     assert!(calls.lock().unwrap().is_empty());
+    let late = Arc::new(AtomicUsize::new(0));
+    let late_calls = late.clone();
     scope
         .on::<Notice>(
-            Listener::observer_sync(|_, _| panic!("late listener"))
-                .options(ListenerOptions::global()),
+            Listener::observer_sync(move |_, _| {
+                late_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            })
+            .options(ListenerOptions::global()),
         )
         .unwrap();
     committed.store(true, Ordering::SeqCst);
     snapshot
-        .emit_now_contained(args, |_| panic!("no failure expected"))
+        .emit_contained(|_| panic!("no failure expected"))
         .unwrap();
     assert_eq!(*calls.lock().unwrap(), [6]);
+    assert_eq!(late.load(Ordering::SeqCst), 0);
     assert_eq!(checks.load(Ordering::SeqCst), 1);
     owner.dispose().await.unwrap();
 }

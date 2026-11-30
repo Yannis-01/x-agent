@@ -66,7 +66,20 @@ pub struct ImportedModule {
 type ImportResult = Result<Arc<ImportedModule>, Arc<str>>;
 type ImportFuture = Shared<BoxFuture<'static, ImportResult>>;
 type Loading = (ImportFuture, Arc<()>);
+type SourceFiles = Vec<(PathBuf, Vec<u8>)>;
+fn source_files(location: &ModuleLocation) -> Result<SourceFiles, ModuleError> {
+    [location.source.as_ref(), location.manifest.as_ref()]
+        .into_iter()
+        .flatten()
+        .map(|path| {
+            std::fs::read(path)
+                .map(|bytes| (path.clone(), bytes))
+                .map_err(|error| ModuleError::Import(error.to_string().into()))
+        })
+        .collect()
+}
 struct Slot {
+    sources: SourceFiles,
     revision: u64,
     ready: Option<Arc<ImportedModule>>,
     loading: Option<Loading>,
@@ -147,6 +160,7 @@ impl ModuleCatalog {
         definition: ModuleDefinition,
         builtin: bool,
     ) -> Result<(), ModuleError> {
+        let sources = source_files(&location)?;
         let mut state = self.0.write().unwrap();
         if location.key.id.trim().is_empty()
             || state.slots.contains_key(&location.key)
@@ -158,6 +172,7 @@ impl ModuleCatalog {
         state.slots.insert(
             location.key.clone(),
             Slot {
+                sources,
                 revision,
                 ready: Some(Arc::new(ImportedModule {
                     snapshot: ModuleSnapshot {
@@ -230,7 +245,7 @@ impl ModuleCatalog {
         names
     }
     pub fn resolve_sync(&self, request: &ModuleRequest) -> Result<ModuleLocation, ModuleError> {
-        let provider = {
+        let (provider, key) = {
             let state = self.0.read().unwrap();
             let key = state.canonical(&ModuleId {
                 namespace: request.namespace.clone(),
@@ -239,12 +254,18 @@ impl ModuleCatalog {
             if let Some(module) = state.slots.get(&key).and_then(|slot| slot.ready.as_ref()) {
                 return Ok(module.snapshot.location.clone());
             }
-            state
+            let provider = state
                 .provider
                 .clone()
-                .ok_or_else(|| ModuleError::NotFound(request.specifier.clone()))?
+                .ok_or_else(|| ModuleError::NotFound(request.specifier.clone()))?;
+            (provider, key)
         };
-        let location = crate::panic_boundary::run(|| provider.resolve(request))
+        let resolved = ModuleRequest {
+            namespace: key.namespace,
+            specifier: key.id,
+            base: request.base.clone(),
+        };
+        let location = crate::panic_boundary::run(|| provider.resolve(&resolved))
             .map_err(|_| ModuleError::Import("resolver panicked".into()))??;
         if location.key.id.is_empty() || location.key.namespace != request.namespace {
             return Err(ModuleError::Import(
@@ -324,6 +345,8 @@ impl ModuleCatalog {
                 let token = Arc::new(());
                 let executing = token.clone();
                 let future = async move {
+                    let sources = source_files(&location)
+                        .map_err(|error| Arc::<str>::from(error.to_string()))?;
                     let loaded = std::panic::AssertUnwindSafe(async {
                         crate::execution::in_node(
                             crate::wait_graph::WaitNode::Task(Arc::as_ptr(&executing) as usize),
@@ -338,6 +361,14 @@ impl ModuleCatalog {
                         Arc::<str>::from("module provider panicked")
                     })?;
                     let definition = loaded.map_err(|error| Arc::<str>::from(error.to_string()))?;
+                    if source_files(&location)
+                        .map_err(|error| Arc::<str>::from(error.to_string()))?
+                        != sources
+                    {
+                        return Err(Arc::<str>::from(
+                            "module source changed while loading; retry the import",
+                        ));
+                    }
                     let module = Arc::new(ImportedModule {
                         snapshot: ModuleSnapshot {
                             location,
@@ -355,6 +386,7 @@ impl ModuleCatalog {
                         .get_mut(&key)
                         .filter(|slot| slot.revision == revision)
                         .ok_or_else(|| Arc::<str>::from("module invalidated while importing"))?;
+                    slot.sources = sources;
                     slot.ready = Some(module.clone());
                     // The future must not retain itself through its captured state.
                     slot.loading = None;
@@ -365,6 +397,7 @@ impl ModuleCatalog {
                 state.slots.insert(
                     slot_key,
                     Slot {
+                        sources: Vec::new(),
                         revision,
                         ready: None,
                         loading: Some((future.clone(), token.clone())),
@@ -401,6 +434,37 @@ impl ModuleCatalog {
             drop(removed);
         }
         result
+    }
+    pub(super) fn sources(
+        &self,
+        roots: impl IntoIterator<Item = ModuleId>,
+    ) -> Result<Vec<(ModuleId, SourceFiles)>, ModuleError> {
+        let state = self.0.read().unwrap();
+        let mut pending: Vec<_> = roots.into_iter().collect();
+        let mut seen = BTreeSet::new();
+        let mut files = Vec::new();
+        while let Some(key) = pending.pop() {
+            let key = state.canonical(&key);
+            if !seen.insert(key.clone()) {
+                continue;
+            }
+            let slot = state
+                .slots
+                .get(&key)
+                .filter(|slot| slot.ready.is_some())
+                .ok_or_else(|| ModuleError::NotFound(key.id.clone()))?;
+            pending.extend(
+                slot.ready
+                    .as_ref()
+                    .unwrap()
+                    .snapshot
+                    .dependencies
+                    .iter()
+                    .cloned(),
+            );
+            files.push((key, slot.sources.clone()));
+        }
+        Ok(files)
     }
     pub fn graph(&self) -> Vec<ModuleSnapshot> {
         self.0

@@ -75,6 +75,7 @@ pub(crate) struct Resources {
     services: Vec<Publication>,
     listeners: Vec<ListenerResource>,
     children: std::collections::BTreeMap<FiberId, crate::FiberHandle>,
+    pub(crate) exporters: Vec<Arc<crate::service::PublicationReaders>>,
 }
 
 /// A context's definition-side service view; resources and generation stay weak.
@@ -226,6 +227,11 @@ impl PluginRunContext {
         let cancellation = generation.cancellation();
         generation.set_close_barrier(async move {
             let graceful = || closing.upgrade().is_some_and(|generation| generation.is_graceful());
+            let exporters = retiring.lock().expect("generation resources").exporters.clone();
+            for exporter in exporters {
+                exporter.close();
+                exporter.drain_leases(Some(id)).await;
+            }
             if graceful() {
                 let services = retiring.lock().expect("generation resources").services.clone();
                 for service in services { service.readers.drain_leases(Some(id)).await; }
@@ -644,16 +650,16 @@ impl PluginRunContext {
             let notifications = catalog
                 .services
                 .notifications(keys.iter().map(|entry| entry.key));
+            let mut events = Vec::new();
             let listeners: Vec<_> = resources
                 .listeners
                 .iter_mut()
-                .filter_map(|entry| entry.staged.take())
+                .filter_map(|entry| {
+                    let staged = entry.staged.take()?;
+                    events.push(entry.registration.name);
+                    Some(staged)
+                })
                 .collect();
-            let events = resources
-                .listeners
-                .iter()
-                .map(|entry| entry.registration.name)
-                .collect::<Vec<_>>();
             let discarded = catalog.events.publish(listeners);
             resources.published = true;
             self.context

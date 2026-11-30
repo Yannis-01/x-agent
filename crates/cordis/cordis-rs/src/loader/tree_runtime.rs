@@ -430,22 +430,50 @@ impl Worker {
         snapshot.last_error = error;
         Ok(snapshot.clone())
     }
+    async fn reorder(&self, ids: &[String]) -> Result<(), ConfigTreeError> {
+        for (position, id) in ids.iter().enumerate() {
+            let location = LiveLocation::root().at(position);
+            if let Some(group) = self.owner.live.get_group(id) {
+                let outcome = self
+                    .owner
+                    .live
+                    .move_group(id, group.revision, location)
+                    .await?;
+                if let Some(error) = outcome.entries.into_iter().find_map(|entry| entry.error) {
+                    return Err(ConfigTreeError::Control(error));
+                }
+            } else if let Some(entry) = self.owner.live.get(id) {
+                let outcome = self
+                    .owner
+                    .live
+                    .move_entry(id, entry.revision, location)
+                    .await?;
+                if let Some(error) = outcome.error {
+                    return Err(ConfigTreeError::Control(error));
+                }
+            }
+        }
+        Ok(())
+    }
     async fn reconcile(
         &mut self,
         document: ConfigDocument,
     ) -> Result<TreeSnapshot, ConfigTreeError> {
         let next = self.resolve(&document).await?;
-        let mut sources = Vec::new();
-        for module in self.modules.graph() {
-            let mut files = Vec::new();
-            for path in [module.location.source, module.location.manifest]
-                .into_iter()
-                .flatten()
-            {
-                files.push((path.clone(), std::fs::read(path)?));
-            }
-            sources.push((module.location.key, files));
-        }
+        let sources = self.modules.sources(next.iter().flat_map(|unit| {
+            unit.modules
+                .values()
+                .map(|module| module.snapshot.location.key.clone())
+        }))?;
+        let original_order: Vec<_> = self
+            .owner
+            .live
+            .root_children()
+            .into_iter()
+            .map(|node| match node {
+                super::LiveNode::Group(key) | super::LiveNode::Entry(key) => key.to_string(),
+            })
+            .collect();
         let mut changes = BTreeMap::new();
         for unit in &next {
             if self
@@ -473,28 +501,13 @@ impl Worker {
                     install_nodes(&self.owner.live, prepared, ApplyFailure::Reject).await?;
                 }
             }
-            for (position, unit) in next.iter().enumerate() {
-                let location = LiveLocation::root().at(position);
-                if let Some(group) = self.owner.live.get_group(unit.node.id()) {
-                    let outcome = self
-                        .owner
-                        .live
-                        .move_group(unit.node.id(), group.revision, location)
-                        .await?;
-                    if let Some(error) = outcome.entries.into_iter().find_map(|entry| entry.error) {
-                        return Err(ConfigTreeError::Control(error));
-                    }
-                } else if let Some(entry) = self.owner.live.get(unit.node.id()) {
-                    let outcome = self
-                        .owner
-                        .live
-                        .move_entry(unit.node.id(), entry.revision, location)
-                        .await?;
-                    if let Some(error) = outcome.error {
-                        return Err(ConfigTreeError::Control(error));
-                    }
-                }
-            }
+            self.reorder(
+                &next
+                    .iter()
+                    .map(|unit| unit.node.id().to_owned())
+                    .collect::<Vec<_>>(),
+            )
+            .await?;
             Ok::<_, ConfigTreeError>(())
         }
         .await;
@@ -517,6 +530,9 @@ impl Worker {
                         Err(error) => rollback_errors.push(error.to_string()),
                     }
                 }
+            }
+            if let Err(error) = self.reorder(&original_order).await {
+                rollback_errors.push(error.to_string());
             }
             return Err(ConfigTreeError::Invalid(format!(
                 "{error}; rollback errors: {rollback_errors:?}"

@@ -147,8 +147,9 @@ async fn parallel_keeps_inflight_callbacks_until_cleanup_and_never_replays_once_
     tokio::task::yield_now().await;
     assert!(!cleaned.load(Ordering::SeqCst));
     assert!(!retiring.is_finished());
-    stale.emit_parallel(()).await.unwrap();
-    gate.notify_one();
+    let stale_result = tokio::time::timeout(Duration::from_secs(2), stale.emit_parallel(())).await;
+    gate.notify_waiters(); // Release every waiting callback even when once regresses.
+    stale_result.expect("once callback was replayed").unwrap();
     dispatch.await.unwrap().unwrap();
     retiring.await.unwrap().unwrap();
     assert!(cleaned.load(Ordering::SeqCst));

@@ -23,6 +23,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import uuid
 
 ROOT = Path(__file__).resolve().parents[2]
 CASES = [('clock_only', 0), ('service_read', 0), ('service_call', 0),
@@ -293,7 +294,7 @@ def main(resources):
         assert sha(staged) == sha(args.rust_exe), 'Staged executable hash differs'
         args.rust_exe = staged
     timestamp = datetime.datetime.now(datetime.timezone.utc)
-    raw_path = ROOT/'tmp/cordis-benchmark/raw'/f'cordis-comparison-{timestamp:%Y%m%dT%H%M%SZ}.jsonl.gz'
+    raw_path = ROOT/'tmp/cordis-benchmark/raw'/f'cordis-comparison-{timestamp:%Y%m%dT%H%M%SZ}-{uuid.uuid4().hex}.jsonl.gz'
     raw_path.parent.mkdir(parents=True, exist_ok=True)
     metadata = dict(started_at=timestamp.isoformat(), source_sha256=before, rust_binary_sha256=sha(args.rust_exe),
                     built_executable=str(built_executable), normal_host_workers=args.normal_host_workers,
@@ -321,7 +322,7 @@ def main(resources):
     integrity_levels = set()
     memory_rereads = 0
     args.output.parent.mkdir(parents=True, exist_ok=True)
-    with gzip.open(raw_path, 'wt', encoding='utf-8') as raw:
+    with gzip.open(raw_path, 'xt', encoding='utf-8') as raw:
         for round_index in range(args.rounds):
             # Alternate both implementation order and workload order to reduce drift.
             for case, count in cases if round_index % 2 == 0 else reversed(cases):

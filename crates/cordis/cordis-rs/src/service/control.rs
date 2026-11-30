@@ -143,7 +143,14 @@ impl ServiceSet {
         if !self.is_service::<S>() {
             return Err(ServiceControlError::WrongType);
         }
-        *self.value.lock().unwrap() = value.map(|value| value as Arc<dyn Any + Send + Sync>);
+        let previous = {
+            let mut current = self.value.lock().unwrap();
+            std::mem::replace(
+                &mut *current,
+                value.map(|value| value as Arc<dyn Any + Send + Sync>),
+            )
+        };
+        drop(previous);
         Ok(())
     }
     pub fn next(&self) -> Result<bool> {
@@ -321,3 +328,7 @@ pub(crate) fn set<S: Service>(
         error => super::ServiceUpdateError::Control(error),
     })
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/service/control.rs"]
+mod tests;

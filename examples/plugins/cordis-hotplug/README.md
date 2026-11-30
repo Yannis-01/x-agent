@@ -36,6 +36,6 @@ node --test examples/plugins/cordis-hotplug/tests/browser.test.mjs
 
 检查使用单独的服务进程和浏览器配置，完成后关闭。没有指定这两个环境变量时，测试会跳过，不能据此说浏览器检查通过。Windows 工作区文件的权限标签可能与普通宿主不同；本轮在正常宿主中运行，测试复制程序后会核对 SHA-256。
 
-本轮实际检查通过：旧 v1 调用和新 v2 调用同时存在；失败升级保留 v2；停用后拒绝新调用，已有调用仍返回结果，资源归零。页面操作通过真实鼠标点击进入 HTTP 接口，没有模拟后端。结果见[浏览器记录](../../../docs/cordis-audit/hotplug-browser-evidence.json)、[切换时的页面](../../../output/cordis-hotplug/during-cutover.png)和[停用后的页面](../../../output/cordis-hotplug/after-disable.png)。这是原生示例的完整流程，应用中的 Worker/WASI 插件管理使用另一条测试链。
+浏览器用例检查旧 v1 调用和新 v2 调用同时存在、失败升级保留 v2、停用后拒绝新调用，以及已有调用完成后资源归零。页面操作通过真实鼠标点击进入 HTTP 接口。运行后生成[浏览器记录](../../../output/cordis-hotplug/hotplug-browser-evidence.json)、[切换时的页面](../../../output/cordis-hotplug/during-cutover.png)和[停用后的页面](../../../output/cordis-hotplug/after-disable.png)。这些是忽略目录中的本地或 CI 验收产物，不随 MR 提交。应用中的 Worker/WASI 插件管理使用另一条测试链。
 
 示例只监听本机地址，版本实现已经编入宿主。它展示已知 Rust 实现的在线切换；签名 Worker/WASI 包的安装、启用和换版由应用层处理，新 ID 的首次在线绑定仍未完成。完整范围见[设计和用法](../../../docs/cordis-native-contract.md)及[实际测试结果](../../../docs/cordis-audit/validation.md)。

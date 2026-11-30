@@ -207,3 +207,55 @@ async fn logger_is_a_builtin_service_with_optional_inject_and_caller_bound_invoc
     }
     assert_eq!(runtime.context().logger_service().buffer().len(), 2);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retiring_an_exporter_rejects_its_callback_even_from_an_earlier_logger_snapshot() {
+    let runtime = Runtime::new(tokio::runtime::Handle::current());
+    let root = runtime.context();
+    let (send, entered) = tokio::sync::oneshot::channel();
+    let send = Mutex::new(Some(send));
+    let (release, receive) = std::sync::mpsc::channel();
+    let receive = Mutex::new(receive);
+    let blocker = root
+        .logger_service()
+        .exporter(LogExporterOptions::default(), move |_| {
+            if let Some(send) = send.lock().unwrap().take() {
+                send.send(()).unwrap();
+            }
+            let _ = receive
+                .lock()
+                .unwrap()
+                .recv_timeout(std::time::Duration::from_secs(3));
+        });
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    let owner = root
+        .plugin(
+            FunctionPlugin::new(
+                "owned-exporter",
+                move |ctx: PluginRunContext, _: Arc<()>| {
+                    let count = count.clone();
+                    ctx.log_exporter(LogExporterOptions::default(), move |_| {
+                        count.fetch_add(1, Ordering::SeqCst);
+                    })
+                    .unwrap();
+                    async { Ok::<_, Infallible>(()) }
+                },
+            ),
+            (),
+        )
+        .await
+        .unwrap();
+    let logger = root.logger();
+    let logging = tokio::task::spawn_blocking(move || logger.info("snapshot"));
+    tokio::time::timeout(std::time::Duration::from_secs(2), entered)
+        .await
+        .unwrap()
+        .unwrap();
+    let disposed = tokio::time::timeout(std::time::Duration::from_secs(2), owner.dispose()).await;
+    release.send(()).unwrap();
+    disposed.unwrap().unwrap();
+    logging.await.unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    blocker.unsubscribe();
+}

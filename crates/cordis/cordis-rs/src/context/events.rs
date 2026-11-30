@@ -13,7 +13,7 @@ impl Context {
         mode: DispatchMode,
     ) -> Result<Dispatch<E>, DispatchError> {
         let _turn = self.inner().microtasks.enter();
-        let (selection, args) = self.prepare_dispatch::<E>(routing, args, mode)?;
+        let (selection, args) = self.prepare_checked_dispatch::<E>(routing, args, mode)?;
         Ok(Dispatch::bind(selection, args, mode, self.clone()))
     }
 

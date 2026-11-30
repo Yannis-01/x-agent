@@ -17,7 +17,7 @@ ROOT = DEFAULT_ROOT
 
 # Manual review input, not a generated report. No command auto-updates this value.
 # Inspect the implementation and affected regressions before changing it.
-REVIEWED_NATIVE_SOURCE_TREE = "e2fcc9a1bf38182bf8353f1619a65cccc75fc7366cc34aebd8f421b14d6a3b01"
+REVIEWED_NATIVE_SOURCE_TREE = "8546bace07f9a63f52188ec26211f9f3f0360cfa1045ddd500fbd2dcdb9f815d"
 
 
 def native_source_tree(root: pathlib.Path) -> str:
@@ -201,7 +201,7 @@ review('OwnedCleanup::detach|PluginRunContext::adopt_cleanup',
 
 review('OwnedCleanup::dispose|OwnedCleanup::is_disposed|DetachedCleanup::dispose|DetachedCleanup::is_disposed',
        '显式等待清理或查询结果；取消等待不停止框架任务。丢弃 DetachedCleanup 会请求清理并报告未观察到的错误，日志不格式化用户错误对象。',
-       'cleanup_ownership.rs', '丢弃句柄不代表清理已完成；宿主关闭执行器前仍需显式等待。')
+       'cleanup_ownership.rs|unit/effect/ownership.rs', '丢弃句柄不代表清理已完成；宿主关闭执行器前仍需显式等待。')
 
 review('EffectHandle::meta|EffectHandle::is_disposed',
        '读取具名存活清理记录、递归 scope 子树及已完成标记；手动释放后从 generation 集合移除。',
@@ -285,11 +285,11 @@ review('ListenerInfo::event_name',
 
 review('PluginRunContext::config_ref|ConfigRef::snapshot',
        '通过弱引用读取当前已提交的配置和修订号；更新不会替换已取得的 Arc，插件本次运行结束后引用失效。',
-       'configuration_live.rs', '不是 JS 配置树的递归只读 Proxy。Arc 中的 Mutex、Atomic 等仍可修改内容；配置宜使用不可变值，运行状态放进 Service。旧 Input 不会自动变成新配置。')
+       'configuration_live.rs|unit/lifecycle/controls.rs', '不是 JS 配置树的递归只读 Proxy。Arc 中的 Mutex、Atomic 等仍可修改内容；配置宜使用不可变值，运行状态放进 Service。旧 Input 不会自动变成新配置。')
 
 review('FiberHandle::replace_instance',
-       '先停止并清理旧实例，移出注册表后创建替代实例；新实例未能交付时会请求回收。',
-       'lifecycle.rs|lifecycle/convergence.rs|lifecycle/shutdown.rs', '只替换一个实例，不加载新的 Rust 机器码或批量转发别名。需要旧调用继续完成的在线换版应看 ServiceSlot。')
+       '先停止并清理旧实例，移出注册表后创建替代实例；附属插件沿用替换开始时的实际清理 owner，并在新准入时检查其代次仍开放。原定义 Context 不因清理责任移交而改写；新实例未能交付时会请求回收。',
+       'lifecycle.rs|lifecycle/convergence.rs|lifecycle/shutdown.rs|plugin_ownership.rs', '只替换一个实例，不加载新的 Rust 机器码或批量转发别名。需要旧调用继续完成的在线换版应看 ServiceSlot。')
 
 review('FiberHandle::dispose',
        '先检查循环等待，再拒绝新操作、撤回服务和监听，等待清理完成，返回最终状态和清理失败列表。 InternalPlugin 在登记后、首次接受停止和移除后同步派发通知前沿；不能否决生命周期。直接 dispose 先使取消信号可读，再执行 Stopping 监听，正常 Driver 在该同步前沿完成后才进入清理，多线程也遵守该屏障。自身未提交的启动使用 cancellation，不依赖候选监听公开。 使用统一的实际等待顺序；emit_now 的异步回调从首次轮询起建立独立调用链，已经返回的发送方不再算等待祖先。',
@@ -377,7 +377,7 @@ review('loader::LoadPlan::execute_owned',
        '按相同的分组、配置和依赖规则，把加载项交给父插件的本次运行负责清理。父插件结束、启动失败或加载中取消时会回收子插件；已关闭父插件不再解析后续启用项，禁用项仍保持禁用。',
        'loader_owned.rs', '单项失败不撤销其他已交付子插件；返回的 Mounted 仍需检查状态。分组不改变依赖声明，也不是运行中可修改的配置文件树。')
 
-review('ObservationKind::topic|ObservationHub::new|ObservationHub::subscribe|ObservationHub::log|ObservationSubscription::unsubscribe',
+review('ObservationHub::new|ObservationHub::subscribe|ObservationHub::log|ObservationSubscription::unsubscribe',
        '按主题、频道和最低级别筛选。释放内部锁后独立调度，阻止不同 Runtime 间递归导出。取消订阅只移除这次登记，已经选中的回调可以完成。',
        'unit/observation/tests.rs', '默认每条消息为每个观察者创建任务，没有队列上限、可靠顺序或重放。统一日志另有独立入口。')
 
@@ -395,7 +395,7 @@ review('LoggerService::buffer|LoggerService::set_buffer_size',
 
 review('LoggerService::failed_exports|LoggerService::exporter|LogSubscription::unsubscribe|PluginRunContext::log_exporter',
        '同步 exporter 快照在释放锁后运行，按命名阈值过滤；panic 隔离计数并阻止递归，插件注册随本次运行结束而移除。',
-       'logger.rs', '已取得的 exporter 可在撤销后完成；未提供同步 drain。panic 行为不同于 TS。')
+       'logger.rs', '已准入的 exporter 可以完成；仅在快照中被选中但尚未准入的项在撤销后跳过。插件卸载等待已准入导出完成；宿主 unsubscribe 只同步撤销，不等待。panic 行为不同于 TS。')
 
 review('Logger::error|Logger::info|Logger::warn|Logger::debug|Logger::log',
        '按 TS LoggerLevel 阈值创建消息序号/时间/Fiber ID/参数；缓冲和 exporter 独立过滤，并转发 Observation。',
@@ -414,11 +414,11 @@ review('TaskHandle::join|TaskHandle::dispose',
        'tasks.rs|task_waits.rs|graceful_retirement.rs|event_detach.rs', '任务 join 已接入同一等待图；恶意 Future 析构 panic 与执行器强停仍是明确边界。')
 
 review('PluginRunContext::timer|timer::Timer::timeout|timer::Timer::sleep|timer::Timer::interval|timer::Timer::interval_stream|timer::Interval::tick|timer::Interval::dispose',
-       '调用时确定到期时间。周期错过时跳过，不积压无人等待的通知。定时任务属于插件，本次运行结束时停止。',
+       'timeout 和 interval 在调用时确定到期时间，async sleep 在首次轮询时开始计时。无法表示的截止时间返回 TimerError::InvalidDuration。周期错过时跳过，不积压无人等待的通知。定时任务属于插件，本次运行结束时停止。',
        'tasks_timers.rs', '时间使用 Duration，周期不能为零。不提供 JS 迭代器 return/throw、多个并发 next 或零和负数延时的自动转换。')
 
 review('timer::Timer::debounce|timer::Timer::throttle|timer::Scheduled::call|timer::Scheduled::dispose',
-       '最多保留首次和最新一次参数；按调用时间确定到期时间，支持省略末次回调和取消，释放内部锁后销毁用户值。',
+       '每个调度窗口保留首次和最新一次参数，已到期但被慢回调阻塞的尾调用按序保留；按调用时间确定到期时间，支持省略末次回调和取消，释放内部锁后销毁用户值。',
        'tasks_timers.rs', '回调在所属后台任务中执行，不保证首次回调在 call 返回前完成。重入和长时间异步回调与 TS 的完整时序仍需补充对照。')
 
 review('ServiceRef::caller|ServiceRef::provider|ServiceRef::call|ServiceRef::call_async',
@@ -458,12 +458,12 @@ review('EventDispatch::emit_parallel|EventDispatch::query|EventDispatch::waterfa
        'events_compatibility.rs|unit/event/tests.rs|event_subtree.rs|dispatch_policy.rs|event_invocation.rs', '快照长度不随退出自动变化，可以用 filter 筛选注册信息。发送检查由 on_dispatch/on_any_dispatch 提供；不接收外部 JS 回调数组，各调用方式只处理对应角色。')
 
 review('Context::prepare_dispatch',
-       '先在释放锁后同步执行发送检查，再选择包含检查中新登记监听的快照，返回快照及检查后的参数。业务可在提交前完成准备，提交后调用；快照后续调用不再重复检查，也不纳入后来登记的监听。',
-       'prepared_dispatch.rs', 'mode 用于向检查报告计划的发送方式，调用方应使用对应派发操作和返回参数。准备不占用回调执行权；退休或已消费 once 的监听仍跳过。不是 JS 可变回调数组。')
+       '先在释放锁后同步执行发送检查，再选择包含检查中新登记监听的快照，返回快照及检查后的参数。业务可在提交前完成准备，提交后调用；原生快照仍允许更换参数或执行模式，因此实际调用会用该次参数和模式重新检查；监听选择保持捕获时的集合。需要检查一次再提交通知时使用绑定参数与模式的 Context::dispatch。',
+       'prepared_dispatch.rs|review_regressions.rs', 'mode 向预检查报告计划方式；原生调用仍重新检查实际方式和参数，不能用预检查绕过策略。准备不占用回调执行权；退休或已消费 once 的监听仍跳过。不是 JS 可变回调数组。')
 
 review('EventDispatch::emit_now',
-       '按快照顺序立即执行同步 observer 并首次轮询异步 observer，挂起后交给来源 Runtime。同步错误返回并停止后续，异步错误逐条传给 failed；报告回调的 panic 被隔离。',
-       'prepared_dispatch.rs|events_compatibility.rs|event_detach.rs|event_invocation.rs', '仅 observer 角色；同步返回不等待后台完成。发送检查失败拒绝整次派发。')
+       '按快照顺序立即执行同步 observer/callback 并首次轮询异步 observer/callback，挂起后交给来源 Runtime。同步错误返回并停止后续，异步错误逐条传给 failed；报告回调的 panic 被隔离。',
+       'prepared_dispatch.rs|review_regressions.rs|events_compatibility.rs|event_detach.rs|event_invocation.rs', '不执行 responder、mapper 或 middleware；同步返回不等待后台完成。发送检查失败拒绝整次派发。')
 
 review('EventDispatch::emit_now_contained',
        '在返回前执行每个 observer 的同步回调或异步首次轮询；逐监听隔离参数复制、构造、轮询及销毁失败，将同步和异步错误连同注册编号交给 failed 后继续。挂起回调保留 claim，退出仍等待排空；旧快照不能复活 once 或退休监听。',
@@ -527,7 +527,7 @@ review('sdk::SlotChange::revision|sdk::SlotChange::active|sdk::SlotChange::retir
        'hot_swap.rs', '')
 
 review('sdk::ServiceSlot::new|sdk::ServiceSlot::owned|sdk::ServiceSlot::status|sdk::ServiceSlot::lease|sdk::ServiceSlot::replace|sdk::ServiceSlot::disable|sdk::ServiceSlot::close',
-       '候选在私有 service realm 准备；Active/可用性检查后 revision CAS 切路由。失败或候选 Future 取消请求回滚；新调用取得新 lease，旧调用随原来的这次运行排空；owned 登记父子屏障，close 为终止请求并等待。',
+       '候选在私有 service realm 准备；Active/可用性检查后 revision CAS 切路由。失败或候选 Future 取消请求回滚；新调用取得新 lease，旧调用随原来的这次运行排空；owned 登记父子屏障；close 同时取消并排空已发布、正在启动及已拒绝但尚未完成清理的候选。',
        'hot_swap.rs|graceful_retirement.rs', '只原子切换一个 Service；不负责代码包信任、任意多个服务事务、下载或 Rust 动态库 ABI。')
 
 review('ListenerInfo::registration|ListenerInfo::owner|ListenerInfo::event_scope|ListenerInfo::kind|ListenerInfo::priority|ListenerInfo::is_once|ListenerInfo::is_prepend',
@@ -604,11 +604,11 @@ review('DispatchRequest::context|DispatchRequest::routing|DispatchRequest::mode|
 
 review('PluginRunContext::on_any_dispatch',
        '四类检查共用回调存储、登记准入和资源撤销；指定事件和通用检查共用筛选实现，保留各自请求类型及索引。先判断旧检查能否取得调用资格，再判断递归；已撤销和 once 已消费的检查不阻止重入，仍有效的递归检查拒绝。单个检查可以接收所有事件。按 Rust 类型读取和替换参数，替换时保持原事件、参数类型和调用身份。与指定事件的检查一起排序，遵守一次执行、作用范围、发布和退出等待；不会占用用户事件名称。 普通 plugin 的监听和检查在注册时公开。显式候选的事务模式下，本次运行自己的 Context 可使用尚未公开的项，其他运行看不到；高级宿主可选用 publish_events 改为即时公开。提交时按注册编号去重，已消费 once 不会恢复，移除候选也会释放旧快照捕获的回调。',
-       'any_dispatch_policy.rs|revoked_checks.rs|internal_dispatch.rs|staged_events.rs|unit/event/local_publication.rs', '只有主动使用这个通用检查时才封装参数；仍需要明确写出要处理的 Rust 参数类型。固定 DSH 的沙箱切换否决通过 on_any_dispatch 结合 prepare_dispatch 在业务提交前执行，按实际会话身份过滤；这不是同名 JS 元事件协议。')
+       'any_dispatch_policy.rs|revoked_checks.rs|internal_dispatch.rs|staged_events.rs|unit/event/local_publication.rs', '只有主动使用这个通用检查时才封装参数；仍需要明确写出要处理的 Rust 参数类型。固定 DSH 的沙箱切换否决通过 on_any_dispatch 结合绑定的 dispatch 在业务提交前执行，按实际会话身份过滤；这不是同名 JS 元事件协议。')
 
 review('AnyDispatchRequest::event_name|AnyDispatchRequest::is_event|AnyDispatchRequest::context|AnyDispatchRequest::routing|AnyDispatchRequest::mode|AnyDispatchRequest::args|AnyDispatchRequest::with_args',
        '先判断旧检查能否取得调用资格，再判断递归；已撤销和 once 已消费的检查不阻止重入，仍有效的递归检查拒绝。单个检查可以接收所有事件。按 Rust 类型读取和替换参数，替换时保持原事件、参数类型和调用身份。与指定事件的检查一起排序，遵守一次执行、作用范围、发布和退出等待；不会占用用户事件名称。',
-       'any_dispatch_policy.rs|revoked_checks.rs|internal_dispatch.rs', '只有主动使用这个通用检查时才封装参数；仍需要明确写出要处理的 Rust 参数类型。固定 DSH 的沙箱切换否决通过 on_any_dispatch 结合 prepare_dispatch 在业务提交前执行，按实际会话身份过滤；这不是同名 JS 元事件协议。')
+       'any_dispatch_policy.rs|revoked_checks.rs|internal_dispatch.rs', '只有主动使用这个通用检查时才封装参数；仍需要明确写出要处理的 Rust 参数类型。固定 DSH 的沙箱切换否决通过 on_any_dispatch 结合绑定的 dispatch 在业务提交前执行，按实际会话身份过滤；这不是同名 JS 元事件协议。')
 
 review('PluginRunContext::on_any_listen',
        '四类检查共用回调存储、登记准入和资源撤销；指定事件和通用检查共用筛选实现，保留各自请求类型及索引。先判断旧检查能否取得调用资格，再判断递归；已撤销和 once 已消费的检查不阻止重入，仍有效的递归检查拒绝。统一检查普通监听的注册，可以拒绝注册、修改选项，或替换类型正确的回调。不能替换注册者、事件类型和请求身份；单独存储通用检查，不占用用户事件名称。 普通 plugin 的监听和检查在注册时公开。显式候选的事务模式下，本次运行自己的 Context 可使用尚未公开的项，其他运行看不到；高级宿主可选用 publish_events 改为即时公开。提交时按注册编号去重，已消费 once 不会恢复，移除候选也会释放旧快照捕获的回调。 检查现在可 wrap/wrap_async 包装回调并保留返回值、错误及 next；显式异步包装会提升同步回调的执行形态。takeover 返回替代 disposer 后短路后续检查和默认登记；通过 request.owner 保持原调用方的资源归属。允许不同事件的有界转注册，同事件递归仍拒绝。',
@@ -643,7 +643,7 @@ review('sdk::environment::EnvironmentBuilder::load_dotenv_files',
        '按 .env、.env.local、.env.mode、.env.mode.local 顺序读取，缺失文件跳过；模式不能构造其他路径。编码、权限和读取错误返回原错误来源，整次读取失败时保留原 builder。读取有大小限制。',
        'environment.rs', '这是同步文件读取，适合启动阶段或 spawn_blocking。文件改变后需要显式重建快照并更新服务，不自动监视文件。')
 
-review('PluginRunContext::mount_transferable|OwnedPlugin::child|DetachedPlugin::child',
+review('PluginRunContext::mount_transferable',
        '新建附属插件并返回不能复制的移交句柄。服务、监听和后台任务仍在同一插件实例内，查看控制句柄不会改变清理责任。普通 mount 复用相同的父子登记，未交付时的取消仍有保护。',
        'plugin_ownership.rs|owned_children.rs|type_contracts.rs', '返回控制句柄不保证插件已经 Active，需要查看 state；Pending 和 Failed 状态不会因移交而重启。')
 
@@ -762,8 +762,8 @@ review('loader::ConfigDocument::create|loader::ConfigDocument::replace|loader::C
        'loader_configuration.rs|loader_review_regressions.rs', '跨源移动会保留命名空间并锚定相对模块；由显式宿主元数据表达身份，不提供 ESM live binding。')
 
 review('loader::ConfigDocument::save|loader::ConfigDocument::save_as',
-       '保存前检查已读文件内容，拒绝外部修改和已有 save_as 目标；只改写变化的源文件，未改文件保留原字节。逐文件临时写入/同步/替换，后续写失败尝试恢复前面文件。',
-       'loader_configuration.rs', '这是 JSON 文档的乐观冲突检查与补偿；不是文件系统级跨文件原子事务，不支持 YAML 语法或保留其注释。')
+       '在共同的目录锁内检查已读文件内容，拒绝已发生的外部修改和已有 save_as 目标；save_as 同时保存 include 的未提交编辑。只改写变化的源文件，未改文件保留原字节；替换保留原文件权限，Windows 写入前复制原 DACL。逐文件临时写入/同步/替换，后续写失败尝试恢复前面文件。',
+       'loader_configuration.rs', '目录锁只协调参与协议的 Cordis 写入方；任意外部编辑器仍可能并发改写。这是 JSON 文档的乐观冲突检查与补偿，不是文件系统级跨文件原子事务，不支持 YAML 语法或保留其注释。')
 
 review('loader::TreeLoader::owned|loader::TreeLoader::snapshot|loader::TreeLoader::root|loader::TreeLoader::store|loader::TreeLoader::live',
        '父插件的本次运行拥有专用树 owner 和命令任务；公开原始期望树、修订、脏状态、错误及真实实例。加载项编号与 Fiber 生命周期分离；只读快照不恢复关闭后的控制权。',
@@ -833,16 +833,28 @@ review('Dispatch::parallel',
        '调用即推进同一批已绑定监听，挂起尾部由框架继续；放弃等待不取消已开始的工作。等待全部完成后按注册顺序聚合错误，早期失败不跳过其余监听。返回值忽略，绑定对象保持真实 owner 直至回调完成。',
        'ts_primitives.rs|event_invocation.rs', '并发 Future 不保证多 CPU 并行；middleware 使用 waterfall。')
 
-review('Context::serial|Context::bail',
-       'serial 调用即执行第一回调，后续经 FIFO 反应队列等待，包括同步回调的 await；bail 同步扫描，遇到第一个异步监听即返回已启动 Promise，后续监听不执行，Promise 最终解析为 false/None 也不恢复扫描。同步 false、None 和 unit 继续，0、空字符串、NaN 终止。尚未开始的 once 在短路或 Drop 后不消费。 常用调用只传事件参数，默认 Broadcast；需要定向时从 with_event_routing 派生视图。',
+review('Context::bail',
+       'serial 调用即执行第一回调，后续经 FIFO 反应队列等待，包括同步回调的 await；bail 同步扫描，遇到第一个异步监听即返回已启动 Promise，后续监听不执行，Promise 最终解析为 false/None 也不恢复扫描。同步 false、None 和 unit 继续，0、空字符串、NaN 终止。短路时未调用的 once 不消费；丢弃等待不会取消后台续链，后续 once 仍可能执行。 常用调用只传事件参数，默认 Broadcast；需要定向时从 with_event_routing 派生视图。',
        'ts_primitives.rs|events_compatibility.rs|async_primitives.rs|event_invocation.rs', 'BailResult 表达值/Promise，调用时同步错误在外层 Result，异步拒绝在 await 结果；丢弃等待不取消工作。对象结果用 Bail::Return；query 的 Some(false) 规则作为高级扩展保留。任意用户 Future 内部 Ready await 需要源码位置显式 yield。')
 
-review('Dispatch::serial|Dispatch::bail',
-       'serial 调用即执行第一回调，后续经 FIFO 反应队列等待，包括同步回调的 await；bail 同步扫描，遇到第一个异步监听即返回已启动 Promise，后续监听不执行，Promise 最终解析为 false/None 也不恢复扫描。同步 false、None 和 unit 继续，0、空字符串、NaN 终止。尚未开始的 once 在短路或 Drop 后不消费。',
+review('Dispatch::bail',
+       'serial 调用即执行第一回调，后续经 FIFO 反应队列等待，包括同步回调的 await；bail 同步扫描，遇到第一个异步监听即返回已启动 Promise，后续监听不执行，Promise 最终解析为 false/None 也不恢复扫描。同步 false、None 和 unit 继续，0、空字符串、NaN 终止。短路时未调用的 once 不消费；丢弃等待不会取消后台续链，后续 once 仍可能执行。',
        'ts_primitives.rs|events_compatibility.rs|async_primitives.rs|event_invocation.rs', 'BailResult 表达值/Promise，调用时同步错误在外层 Result，异步拒绝在 await 结果；丢弃等待不取消工作。对象结果用 Bail::Return；query 的 Some(false) 规则作为高级扩展保留。任意用户 Future 内部 Ready await 需要源码位置显式 yield。')
 
+review('Context::serial|Dispatch::serial',
+       '调用即启动顺序派发，包括同步回调的 await 也经 FIFO 反应队列推进；遇到明确回答或错误结束。错误通过 await 的 Result 取得。丢弃等待不取消后台续链，后续 once 仍可能执行。',
+       'ts_primitives.rs|async_primitives.rs|event_invocation.rs', '同步 false、None 和 unit 继续，0、空字符串和 NaN 终止。')
+review('PluginRunContext::provide',
+       '在本代次暂存类型化服务，apply 成功后公开；返回唯一的 ServicePublication 修改和移除凭据。初次登记不执行 InternalSet 写入钩子，后续 publication.set 才经同步写入控制链。',
+       'ts_primitives.rs|service_bindings.rs|control_primitives.rs', '')
+review('OwnedPlugin::child|DetachedPlugin::child',
+       '借用既有子插件的 FiberHandle，不创建插件，不移交清理责任，也不恢复唯一移交权。',
+       'plugin_ownership.rs|owned_children.rs', '创建并保留移交权使用 mount_transferable；移交使用 detach/adopt_plugin。')
+review('ObservationKind::topic',
+       '返回这条观察记录所属的 ObservationTopic，不创建订阅、不筛选也不调度回调。',
+       'unit/observation/tests.rs', '筛选和订阅使用 ObservationFilter 与 ObservationHub::subscribe。')
 review('BailValue::is_bailed',
-       'serial 调用即执行第一回调，后续经 FIFO 反应队列等待，包括同步回调的 await；bail 同步扫描，遇到第一个异步监听即返回已启动 Promise，后续监听不执行，Promise 最终解析为 false/None 也不恢复扫描。同步 false、None 和 unit 继续，0、空字符串、NaN 终止。尚未开始的 once 在短路或 Drop 后不消费。',
+       'serial 调用即执行第一回调，后续经 FIFO 反应队列等待，包括同步回调的 await；bail 同步扫描，遇到第一个异步监听即返回已启动 Promise，后续监听不执行，Promise 最终解析为 false/None 也不恢复扫描。同步 false、None 和 unit 继续，0、空字符串、NaN 终止。短路时未调用的 once 不消费；丢弃等待不会取消后台续链，后续 once 仍可能执行。',
        'ts_primitives.rs|events_compatibility.rs|async_primitives.rs', 'BailResult 表达值/Promise，调用时同步错误在外层 Result，异步拒绝在 await 结果；丢弃等待不取消工作。对象结果用 Bail::Return；query 的 Some(false) 规则作为高级扩展保留。任意用户 Future 内部 Ready await 需要源码位置显式 yield。')
 
 review('Dispatch::emit_contained',
@@ -861,7 +873,7 @@ review('FiberHandle::ready',
        '等待当前启动或生命周期操作完成；失败返回 ActivationFailed 并保留原始 FiberFailure，Pending 返回快照。管理端需要检查失败快照时使用 settle。',
        'ts_primitives.rs', '')
 
-review('Context::get|PluginRunContext::get|PluginRunContext::provide',
+review('Context::get|PluginRunContext::get',
        '插件 get/lease/service_snapshot 经 InternalGet 同步控制链取得 ServiceRef，根宿主读取不经过钩子。保留调用方与精确发布身份，call/invoke 自动保留提供方资源；provide 返回相同的唯一修改/移除凭据。没有另造服务目录或独立资源 owner。',
        'ts_primitives.rs|service_calls.rs|author_primitives.rs', 'Rust 不能代理任意方法调用语法；通过 call/call_async/invoke 调用。set/refresh/remove 位于 ServicePublication，防止按名称恢复修改权。')
 
@@ -967,7 +979,14 @@ review('ListenerResult::empty|ListenerResult::value|ListenerResult::promise|List
 review('ServiceRef::with_value', '替换本次读取可见值，继续保留原发布 occurrence、提供者、调用方及调用期间资源保护。旧提供者撤销后拒绝新调用；不能凭此取得发布修改权限。', 'control_primitives.rs', '')
 review('ServiceRead::new|ServiceRead::downcast', '控制链中的类型擦除 ServiceRef；保持精确提供者保护，读取结果交付时重新绑定原请求调用方。错误类型的替代结果被拒绝，不能把任意裸 Arc 当作服务授权。', 'control_primitives.rs', '')
 review('ServiceGet::context|ServiceGet::name|ServiceGet::is_service|ServiceGet::next|ServiceNext::call', '读取请求调用方和服务类型，next 共享剩余同步控制链，可多次到达 terminal。next 可保存并跨任务调用；每次终端读取仍核对原调用方代次，同服务递归入口拒绝。普通 on 注册 InternalGet，返回结果可短路或包装真实读取。', 'control_primitives.rs', '控制钩子同步执行；异步服务工作通过服务方法表达。')
-review('ServiceSet::context|ServiceSet::name|ServiceSet::is_service|ServiceSet::value|ServiceSet::replace|ServiceSet::next', '读取和类型正确地改写候选写入，next 执行后续钩子及精确发布的真实提交；false 否决。回调在锁外执行，next 返回时可读取提交值。错误、失效凭据和递归不会授予其他 owner 写权限。', 'control_primitives.rs', '')
+review('ServiceSet::context|ServiceSet::name|ServiceSet::is_service|ServiceSet::value|ServiceSet::replace|ServiceSet::next', '读取和类型正确地改写候选写入，next 执行后续钩子及精确发布的真实提交；需在 next 前返回 false 才能否决本次调用，next 已提交的值不会因后来返回 false 回滚。保存的 next 在原权限有效时仍可稍后提交。回调在锁外执行，next 返回时可读取提交值。错误、失效凭据和递归不会授予其他 owner 写权限。', 'control_primitives.rs', '')
+
+review('ListenerResult::into_future',
+       '把同步返回值或已启动的监听 Promise 转为可等待 Future；等待不重复执行监听，错误原样返回。', 'control_primitives.rs|event_invocation.rs', '')
+review('BailResult::into_future',
+       '把 bail 的同步值或已启动 Promise 转为统一 Future；同步值先经微任务检查点再完成，异步拒绝在 await 结果中取得。', 'async_primitives.rs|event_invocation.rs', '')
+review('ResourceGroup::into_future',
+       '等待 effect setup/迭代收集完成后交付同一资源组，不在等待完成时关闭资源；收集失败返回 Arc<CallbackError>。', 'control_primitives.rs|ts_primitives.rs', '')
 
 def review_inventory(root: pathlib.Path, inventory: dict) -> dict:
     check_reviewed_sources(root)
@@ -981,7 +1000,9 @@ def review_inventory(root: pathlib.Path, inventory: dict) -> dict:
         raise ValueError(f'Stale review rules: {set(rules)-known}')
 
     for row in data['apis']:
-        row['source_sha256'] = hashlib.sha256((root/row['file']).read_text(encoding='utf-8').encode('utf-8')).hexdigest()
+        actual = hashlib.sha256((root/row['file']).read_text(encoding='utf-8').encode('utf-8')).hexdigest()
+        if row.get('source_sha256') != actual:
+            raise ValueError(f"AST source changed or lacks its extraction hash: {row['file']}; regenerate the inventory")
         if row['id'] in rules:
             row.update(rules[row['id']])
             for path in row['verification']:

@@ -40,7 +40,10 @@ async fn scenario(fail: bool) {
         }),
         (),
     );
-    wait.await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(3), wait)
+        .await
+        .expect("plugin did not start on call")
+        .unwrap();
     root.parallel::<Notice>(()).await.unwrap();
     assert_eq!(count.load(Ordering::SeqCst), 1);
     release.send(()).unwrap();

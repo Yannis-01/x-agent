@@ -4,6 +4,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
+import { dirname, join, parse } from 'node:path';
 import { serviceScenarios } from './scenarios/services.mjs';
 import { dispatchScenarios } from './scenarios/dispatch.mjs';
 import { registrationScenarios } from './scenarios/registration.mjs';
@@ -32,6 +33,25 @@ function sourceSnapshot() {
     readFileSync(new URL('../../../'+path, import.meta.url)).toString('latin1').replace(/\r\n?/g, '\n'), 'latin1'
   ).digest('hex')}));
 }
+function installedVersion(name, expected) {
+  let directory=dirname(fileURLToPath(import.meta.resolve(name)));
+  for (;;) {
+    const file=join(directory,'package.json');
+    if (existsSync(file)) {
+      const actual=JSON.parse(readFileSync(file,'utf8'));
+      if (actual.name===name) {
+        const lock=JSON.parse(readFileSync(new URL('./package-lock.json',import.meta.url),'utf8'));
+        const pinned=lock.packages['node_modules/'+name];
+        if(actual.version!==expected || pinned?.version!==expected || !pinned.integrity)
+          throw new Error(`Expected ${name}@${expected}; installed=${actual.version}, lock=${pinned?.version}`);
+        return `${name}@${actual.version}`;
+      }
+    }
+    if(directory===parse(directory).root)throw new Error(`Cannot locate ${name} package metadata`);
+    directory=dirname(directory);
+  }
+}
+const baseline=installedVersion('@deepseek-ai/cordis','4.0.5');
 const before = sourceSnapshot();
 const rustc = execFileSync('rustc', ['--version', '--verbose'], {encoding:'utf8'}).trim();
 const ctx = new Context();
@@ -81,7 +101,7 @@ if (!isDeepStrictEqual(Object.keys(reference).sort(), Object.keys(actual).sort()
 const cases = Object.keys(reference).map(name => ({ name, ts: reference[name], rust: actual[name], passed: isDeepStrictEqual(reference[name], actual[name]) }));
 const sources = sourceSnapshot();
 if (!isDeepStrictEqual(before, sources)) throw new Error('Sources or dependencies changed during verification; discard these results');
-console.log(JSON.stringify({ baseline: '@deepseek-ai/cordis@4.0.5', node:process.version, rustc,
+console.log(JSON.stringify({ baseline, node:process.version, rustc,
   extensions: { env: { reference: '@cordisjs/env@1.0.2', dotenv: '17.4.2', dotenv_expand: '13.0.0', scope: 'Parser and expansion fixtures; not an end-to-end env plugin test' } },
   validation_scope:'10 synchronous transformation and issue-display cases; not a third-party schema-library or full plugin integration test',
   lifecycle_scope:'8 lifecycle and registry outcome cases, including owned cleanup, failure cleanup, dependency restoration, config restart and definition/member counts. Startup error delivery, cleanup error reporting and live JS Map iteration are different interfaces; only the named observable outcomes are compared.',

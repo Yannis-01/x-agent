@@ -19,7 +19,7 @@ struct Library {
 }
 pub(crate) struct ArtifactCatalog {
     root: PathBuf,
-    libraries: Mutex<BTreeMap<String, Library>>,
+    libraries: Mutex<BTreeMap<(String, Option<String>), Library>>,
     directories: Mutex<BTreeSet<PathBuf>>,
 }
 struct Fingerprint {
@@ -27,6 +27,7 @@ struct Fingerprint {
     hash: u64,
     metadata: Value,
     out: PathBuf,
+    artifact_id: String,
 }
 fn digest(path: &Path) -> Result<String> {
     let mut file = std::fs::File::open(path).map_err(Error::new)?;
@@ -89,6 +90,20 @@ fn fingerprints(profile: &Path) -> Result<Vec<Fingerprint>> {
         let metadata = serde_json::from_slice(&std::fs::read(&path).map_err(Error::new)?)
             .map_err(Error::new)?;
         let parent = path.parent().unwrap();
+        let artifact_id = if parent.file_name().and_then(|x| x.to_str()) == Some("fingerprint") {
+            parent
+                .parent()
+                .and_then(Path::file_name)
+                .and_then(|x| x.to_str())
+                .unwrap_or("")
+        } else {
+            parent
+                .file_name()
+                .and_then(|x| x.to_str())
+                .and_then(|name| name.rsplit_once('-').map(|(_, hash)| hash))
+                .unwrap_or("")
+        }
+        .to_owned();
         let out = if parent.file_name().and_then(|x| x.to_str()) == Some("fingerprint") {
             parent.parent().unwrap().join("out")
         } else {
@@ -99,6 +114,7 @@ fn fingerprints(profile: &Path) -> Result<Vec<Fingerprint>> {
             hash: bytes.swap_bytes(),
             metadata,
             out,
+            artifact_id,
         });
     }
     Ok(result)
@@ -126,7 +142,7 @@ fn versions(lock: &Path) -> BTreeMap<String, BTreeSet<String>> {
     }
     result
 }
-fn crate_artifact(out: &Path, name: &str) -> Option<PathBuf> {
+fn crate_artifact(out: &Path, name: &str, artifact_id: &str) -> Option<PathBuf> {
     let mut files = std::fs::read_dir(out)
         .ok()?
         .filter_map(std::result::Result::ok)
@@ -142,10 +158,8 @@ fn crate_artifact(out: &Path, name: &str) -> Option<PathBuf> {
         if let Some(path) = files.iter().find(|path| {
             let stem = path.file_stem().unwrap().to_string_lossy();
             path.extension().and_then(|x| x.to_str()) == Some(extension)
-                && (stem == name
-                    || stem == format!("lib{name}")
-                    || stem.starts_with(&format!("{name}-"))
-                    || stem.starts_with(&format!("lib{name}-")))
+                && (stem == format!("{name}-{artifact_id}")
+                    || stem == format!("lib{name}-{artifact_id}"))
         }) {
             return Some(path.clone());
         }
@@ -209,7 +223,11 @@ impl ArtifactCatalog {
                         .find(|item| item.name == format!("lib-{name}") && item.hash == hash)
                     {
                         pending.push(found);
-                        if let Some(path) = crate_artifact(&found.out, name) {
+                        if let Some(path) = if name == "cordis_rs" {
+                            Some(runtime.clone())
+                        } else {
+                            crate_artifact(&found.out, name, &found.artifact_id)
+                        } {
                             selected.insert((name.to_owned(), found.hash), path);
                         }
                     }
@@ -233,7 +251,7 @@ impl ArtifactCatalog {
                 .and_then(|values| values.first())
                 .cloned();
             libraries.insert(
-                name.clone(),
+                (name.clone(), version.clone()),
                 Library {
                     name,
                     version,
@@ -254,6 +272,14 @@ impl ArtifactCatalog {
         // carry crate metadata; reject any conflicting filename explicitly.
         let directory = root.join("lib");
         std::fs::create_dir_all(&directory).map_err(Error::new)?;
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(directory.join("freeze.lock"))
+            .map_err(Error::new)?;
+        lock.lock().map_err(Error::new)?;
         let stem = path.file_stem().unwrap().to_string_lossy();
         let stem = stem.strip_prefix("lib").unwrap_or(&stem);
         let family = format!("{stem}.");
@@ -289,14 +315,6 @@ impl ArtifactCatalog {
         let libraries = self.libraries.lock().unwrap();
         let mut text = String::new();
         for library in libraries.values() {
-            if let Some((source, expected)) = &library.source
-                && source_hash(source)? != *expected
-            {
-                return Err(Error::new(format!(
-                    "shared contract {} changed without rebuilding its consumers; publish a new contract version",
-                    library.name
-                )));
-            }
             if library.name != "cordis_rs"
                 && library.name != "cordis_loader"
                 && !library.version.as_ref().is_some_and(|version| {
@@ -306,6 +324,14 @@ impl ArtifactCatalog {
                 })
             {
                 continue;
+            }
+            if let Some((source, expected)) = &library.source
+                && source_hash(source)? != *expected
+            {
+                return Err(Error::new(format!(
+                    "shared contract {} changed without rebuilding its consumers; publish a new contract version",
+                    library.name
+                )));
             }
             let name = &library.name;
             let file = library.path.to_string_lossy();
@@ -351,7 +377,9 @@ impl ArtifactCatalog {
                     .parent()
                     .and_then(Path::file_name)
                     .is_some_and(|name| name == "contracts");
-            if !shared || self.libraries.lock().unwrap().contains_key(name) {
+            let version = package["version"].as_str().map(str::to_owned);
+            let key = (name.to_owned(), version.clone());
+            if !shared || self.libraries.lock().unwrap().contains_key(&key) {
                 continue;
             }
             let Some(path) = message["filenames"]
@@ -374,10 +402,10 @@ impl ArtifactCatalog {
                 .unwrap()
                 .insert(copied.parent().unwrap().to_owned());
             self.libraries.lock().unwrap().insert(
-                name.into(),
+                key,
                 Library {
                     name: name.into(),
-                    version: package["version"].as_str().map(str::to_owned),
+                    version,
                     path: copied,
                     source: Some((source, source_hash)),
                 },
@@ -386,3 +414,7 @@ impl ArtifactCatalog {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/artifacts.rs"]
+mod tests;

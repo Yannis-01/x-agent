@@ -57,6 +57,10 @@ serde={{version="1",features=["derive"]}}
         ),
     )
     .unwrap();
+    let plugin = source.join("plugin.rs");
+    let text = std::fs::read_to_string(&plugin).unwrap();
+    let marker = serde_json::to_string(&root.join("reject-old-apply").to_string_lossy()).unwrap();
+    std::fs::write(&plugin, text.replace("        let _logger = ctx", &format!("        if std::path::Path::new({marker}).exists() {{ return Err(io::Error::other(\"rollback sentinel\")); }}\n        let _logger = ctx"))).unwrap();
     root.join("greeting/Cargo.toml")
 }
 
@@ -253,6 +257,11 @@ async fn main() {
             .contains("restored")
     );
     current(&root, "v2: hello world").await;
+    let artifacts_before: std::collections::BTreeSet<_> =
+        std::fs::read_dir(directory.join(".cordis-artifacts"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
     let watch = loader.watch(spec.clone()).unwrap();
     std::fs::write(directory.join("greeting/src/plugin.rs"), "not Rust").unwrap();
     tokio::time::timeout(Duration::from_secs(60), async {
@@ -266,6 +275,15 @@ async fn main() {
     .await
     .unwrap();
     current(&root, "v2: hello world").await;
+    let artifacts_after: std::collections::BTreeSet<_> =
+        std::fs::read_dir(directory.join(".cordis-artifacts"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+    assert_eq!(
+        artifacts_before, artifacts_after,
+        "failed build retained its private snapshot"
+    );
     let failed_attempt = watch.status().attempts;
     std::fs::write(
         directory.join("greeting/src/plugin.rs"),
@@ -289,6 +307,68 @@ async fn main() {
     .await
     .unwrap();
     current(&root, "v3: hello world").await;
+    let watch_source = directory.join("greeting/src/plugin.rs");
+    std::fs::write(directory.join("greeting/src/version.txt"), "v3").unwrap();
+    std::fs::write(
+        &watch_source,
+        code.replace(
+            "const VERSION: &str = \"v1\";",
+            "const VERSION: &str = include_str!(\"version.txt\");",
+        ),
+    )
+    .unwrap();
+    let previous_attempt = watch.status().attempts;
+    tokio::time::timeout(Duration::from_secs(240), async {
+        while watch.status().attempts <= previous_attempt || watch.status().building {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(watch.status().error.is_none(), "{:?}", watch.status());
+    std::fs::write(directory.join("greeting/src/version.txt"), "v6").unwrap();
+    current(&root, "v6: hello world").await;
+    let helper = directory.join("watch-data");
+    std::fs::create_dir_all(helper.join("src")).unwrap();
+    std::fs::write(
+        helper.join("Cargo.toml"),
+        "[workspace]\n[package]\nname='watch-data'\nversion='0.1.0'\nedition='2024'\n",
+    )
+    .unwrap();
+    std::fs::write(
+        helper.join("src/lib.rs"),
+        "pub const VERSION: &str = \"v6\";",
+    )
+    .unwrap();
+    let manifest_text = std::fs::read_to_string(&manifest).unwrap();
+    std::fs::write(
+        &manifest,
+        format!("{manifest_text}\nwatch-data={{path=\"../watch-data\"}}\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        &watch_source,
+        code.replace(
+            "const VERSION: &str = \"v1\";",
+            "const VERSION: &str = watch_data::VERSION;",
+        ),
+    )
+    .unwrap();
+    let previous_attempt = watch.status().attempts;
+    tokio::time::timeout(Duration::from_secs(240), async {
+        while watch.status().attempts <= previous_attempt || watch.status().building {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(watch.status().error.is_none(), "{:?}", watch.status());
+    std::fs::write(
+        helper.join("src/lib.rs"),
+        "pub const VERSION: &str = \"v7\";",
+    )
+    .unwrap();
+    current(&root, "v7: hello world").await;
     watch.stop();
     watch.stopped().await;
     loader.unload("greeting").await.unwrap();
@@ -299,7 +379,9 @@ async fn main() {
             .unwrap()
             .is_none()
     );
-    assert_eq!(std::fs::read_to_string(cleanup).unwrap(), "v3");
+    assert_eq!(std::fs::read_to_string(cleanup).unwrap(), "v7");
+    std::fs::write(&manifest, manifest_text).unwrap();
+    std::fs::write(&watch_source, code.replace("\"v1\"", "\"v3\"")).unwrap();
     eprintln!("ordinary Plugin HMR, rollback and cleanup passed");
     // Exercise the same executable through named imports and the configuration
     // worker, including disabled installation (no transient service publication).
@@ -429,6 +511,111 @@ async fn main() {
     loader.unload(&consumer.id).await.unwrap();
     loader.unload(&provider.id).await.unwrap();
     eprintln!("new typed contract shared by two independently compiled plugins passed");
+    loader.load(&spec).await.unwrap();
+    std::fs::write(directory.join("reject-old-apply"), "reject").unwrap();
+    let error = loader.replace(&failed).await.unwrap_err();
+    assert!(error.message.contains("rollback failed"), "{error:?}");
+    assert!(tree.live().get("greeting").is_none());
+    std::fs::remove_file(directory.join("reject-old-apply")).unwrap();
+    loader.load(&spec).await.unwrap();
+    loader.unload("greeting").await.unwrap();
+    // Two independent requests share the Cargo target, but never a wrapper DLL.
+    let mut parallel = Vec::new();
+    for label in ["parallel-a", "parallel-b"] {
+        let package = directory.join(label);
+        std::fs::create_dir_all(package.join("src")).unwrap();
+        std::fs::write(
+            package.join("Cargo.toml"),
+            std::fs::read_to_string(&manifest).unwrap(),
+        )
+        .unwrap();
+        std::fs::copy(
+            directory.join("greeting/src/lib.rs"),
+            package.join("src/lib.rs"),
+        )
+        .unwrap();
+        std::fs::write(
+            package.join("src/plugin.rs"),
+            code.replace("\"v1\"", &format!("\"{label}\"")),
+        )
+        .unwrap();
+        let mut recipe = spec.clone();
+        recipe.id = label.into();
+        recipe.manifest = package.join("Cargo.toml");
+        parallel.push(recipe);
+    }
+    let (a, b) = tokio::join!(loader.build(&parallel[0]), loader.build(&parallel[1]));
+    for (recipe, artifact) in parallel.iter().zip([a.unwrap(), b.unwrap()]) {
+        loader
+            .register_module(
+                recipe.id.clone(),
+                cordis_loader::NativeModuleSpec {
+                    artifact,
+                    manifest: recipe.manifest.clone(),
+                    dependencies: vec![],
+                },
+            )
+            .unwrap();
+        tree.create(
+            tree.snapshot().revision,
+            None,
+            0,
+            cordis_rs::loader::ConfigNode::Plugin {
+                id: recipe.id.clone(),
+                module: recipe.id.clone(),
+                config: json!({"prefix":"checked"}),
+                disabled: false,
+            },
+        )
+        .await
+        .unwrap();
+        current(&root, &format!("{}: checked world", recipe.id)).await;
+        tree.remove(tree.snapshot().revision, recipe.id.clone())
+            .await
+            .unwrap();
+    }
+    let before_cancel: std::collections::BTreeSet<_> =
+        std::fs::read_dir(directory.join(".cordis-artifacts"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+    let cancelled_loader = loader.clone();
+    let recipe = parallel[0].clone();
+    let building = tokio::spawn(async move { cancelled_loader.build(&recipe).await });
+    tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            if std::fs::read_dir(directory.join(".cordis-artifacts"))
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .any(|path| !before_cancel.contains(&path) && path.join("bindings.tsv").exists())
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    building.abort();
+    assert!(building.await.unwrap_err().is_cancelled());
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let after: std::collections::BTreeSet<_> =
+                std::fs::read_dir(directory.join(".cordis-artifacts"))
+                    .unwrap()
+                    .map(|entry| entry.unwrap().path())
+                    .collect();
+            if after == before_cancel {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("cancelled build retained its private snapshot");
+    eprintln!(
+        "REVIEW_NATIVE_OK include/path watches, failed rollback recovery and concurrent artifact identity"
+    );
     let config_file = directory.join("cordis-plugins.json");
     std::fs::write(&config_file, "[]").unwrap();
     let directory_watch = loader.watch_directory().unwrap();
@@ -442,8 +629,48 @@ async fn main() {
     })
     .await
     .unwrap();
+    let foreign = tree
+        .live()
+        .insert(
+            "foreign-directory",
+            cordis_rs::PreparedPlugin::prepare(
+                cordis_rs::sdk::FunctionPlugin::new("foreign", |_, _: std::sync::Arc<()>| async {
+                    Ok::<_, std::convert::Infallible>(())
+                }),
+                (),
+            )
+            .unwrap(),
+            false,
+        )
+        .await
+        .unwrap();
+    std::fs::write(&config_file, serde_json::to_vec(&json!([{"id":"foreign-directory","manifest":"greeting/Cargo.toml","config":{"prefix":"foreign"},"offline":true}])).unwrap()).unwrap();
+    tokio::time::timeout(Duration::from_secs(240), async {
+        while directory_watch.status().error.is_none() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let attempt = directory_watch.status().attempts;
+    std::fs::write(&config_file, "[]").unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while directory_watch.status().attempts == attempt {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        tree.live().get("foreign-directory").unwrap().revision,
+        foreign.revision
+    );
     directory_watch.stop();
     directory_watch.stopped().await;
+    tree.live()
+        .remove("foreign-directory", foreign.revision)
+        .await
+        .unwrap();
     assert_eq!(pid, std::process::id());
     let report = owner.dispose().await.unwrap();
     assert!(report.cleanup_failures.is_empty(), "{report:?}");

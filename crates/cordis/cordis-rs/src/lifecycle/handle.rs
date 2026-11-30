@@ -297,6 +297,19 @@ impl FiberHandle {
         prepared: PreparedPlugin<P>,
     ) -> Result<FiberHandle, LifecycleError> {
         let wait = wait_for_fiber(self.id())?;
+        let owner = {
+            self.0
+                .context
+                .inner()
+                .owned_plugins
+                .lock()
+                .expect("plugin ownership")
+                .owner(self.id())
+        };
+        let owner = owner
+            .map(|owner| owner.scope())
+            .transpose()
+            .map_err(|_| LifecycleError::Closing)?;
         let old = self.0.clone();
         let (mut reply, response) = oneshot::channel();
         if !old.request_stop() {
@@ -314,7 +327,17 @@ impl FiberHandle {
                     tokio::select! {
                         biased;
                         _ = reply.closed() => Err(LifecycleError::Closing),
-                        result = wait_for_adoption(&old.parent, prepared.payload) => result,
+                        result = async {
+                            match owner {
+                                Some(owner) => {
+                                    let (pending, _) = wait_for_adoption_with(&old.parent, prepared.payload, move |child| {
+                                        owner.register_owned_child(child).map(drop)
+                                    }).await?;
+                                    Ok(pending)
+                                }
+                                None => wait_for_adoption(&old.parent, prepared.payload).await,
+                            }
+                        } => result,
                     }
                 }
                 .await;

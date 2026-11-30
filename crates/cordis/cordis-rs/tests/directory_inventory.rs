@@ -230,6 +230,12 @@ async fn metadata_does_not_add_dependency_permissions() {
         )
         .await
         .unwrap();
+    assert_eq!(
+        checked.state().state,
+        cordis_rs::FiberState::Active,
+        "{:?}",
+        checked.state()
+    );
     checked.dispose().await.unwrap();
     owner.dispose().await.unwrap();
 }

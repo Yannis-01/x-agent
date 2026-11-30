@@ -50,3 +50,7 @@ pub use service::{
     ServiceNext, ServicePublishError, ServiceRead, ServiceRealm, ServiceRealmError, ServiceRef,
     ServiceSet, ServiceUpdateError, ServiceVisibility, TraceContext, Traceable, get_traceable,
 };
+
+#[cfg(test)]
+#[path = "../tests/support/subprocess.rs"]
+pub(crate) mod test_subprocess;

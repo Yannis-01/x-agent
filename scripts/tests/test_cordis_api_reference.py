@@ -120,6 +120,13 @@ class ApiReferenceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "inventory is stale"):
             self.validate()
 
+    def test_review_join_rejects_an_old_ast_even_if_the_manual_tree_digest_is_current(self):
+        old = {"id": "Sample", "kind": "struct", "file": str(self.source.relative_to(self.root)), "source_sha256": self.row["source_sha256"]}
+        self.source.write_text("pub struct Sample { pub changed: bool }\n", encoding="utf8")
+        with patch.object(review, 'check_reviewed_sources'), patch.object(review, 'rules', {}):
+            with self.assertRaisesRegex(ValueError, "AST source changed"):
+                review.review_inventory(self.root, {"count": 1, "apis": [old]})
+
     def test_new_public_primitive_requires_an_explicit_module(self):
         row = {**self.row, "id": "AnotherPrimitive"}
         with self.assertRaisesRegex(ValueError, "no primitive module"):

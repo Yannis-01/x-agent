@@ -127,7 +127,9 @@ impl DetachedCleanup {
             .expect("detached cleanup is owned")
             .dispose()
             .await;
-        self.observed.store(true, Ordering::Release);
+        if self.is_disposed() {
+            self.observed.store(true, Ordering::Release);
+        }
         result
     }
 }
@@ -272,3 +274,7 @@ impl PluginRunContext {
         })
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/effect/ownership.rs"]
+mod tests;

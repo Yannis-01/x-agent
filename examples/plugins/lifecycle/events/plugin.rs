@@ -25,8 +25,10 @@ impl Service for TickSource {
 
 impl TickSource {
     pub async fn emit(&self, context: &Context, value: usize) -> Result<(), DispatchError> {
-        context.emit::<Tick>(value)?;
-        Ok(())
+        context
+            .with_event_routing(cordis_rs::EventRouting::GlobalOnly)
+            .parallel::<Tick>(value)
+            .await
     }
 
     pub fn listen(

@@ -328,7 +328,27 @@ async fn added_notification_has_the_same_loader_entry_identity_used_by_module_wa
     let runtime = Runtime::new(tokio::runtime::Handle::current());
     let root = runtime.context();
     let seen = Arc::new(Mutex::new(Vec::new()));
-    let observer = recorder(&root, seen.clone()).await;
+    let observed = seen.clone();
+    let observer = root
+        .plugin(
+            FunctionPlugin::new(
+                "entry-observer",
+                move |ctx: PluginRunContext, _: Arc<()>| {
+                    let observed = observed.clone();
+                    ctx.on(Listener::<InternalPlugin>::observer_sync(move |_, change| {
+                        let entry = change.fiber.entry(); // Sample inside the synchronous Added callback.
+                        observed.lock().unwrap().push((change, entry));
+                        Ok(())
+                    })
+                    .options(ListenerOptions::global()))
+                        .unwrap();
+                    async { Ok::<_, Infallible>(()) }
+                },
+            ),
+            (),
+        )
+        .await
+        .unwrap();
     let saved = Arc::new(Mutex::new(None));
     let out = saved.clone();
     let owner = root
@@ -364,10 +384,10 @@ async fn added_notification_has_the_same_loader_entry_identity_used_by_module_wa
         .lock()
         .unwrap()
         .iter()
-        .find(|c| c.fiber.id() == fiber.id() && c.kind == PluginChangeKind::Added)
+        .find(|(c, _)| c.fiber.id() == fiber.id() && c.kind == PluginChangeKind::Added)
         .cloned()
         .unwrap();
-    assert_eq!(notified.fiber.entry(), Some(entry));
+    assert_eq!(notified.1, Some(entry));
     owner.dispose().await.unwrap();
     observer.dispose().await.unwrap();
 }

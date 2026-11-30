@@ -428,3 +428,24 @@ async fn cleanup_failures_belong_to_the_new_parent_and_do_not_format_the_plugin_
         1
     );
 }
+
+#[tokio::test]
+async fn replacing_a_transferred_child_keeps_its_current_owner_and_original_definition_context() {
+    let runtime = Runtime::new(tokio::runtime::Handle::current());
+    let (first, a) = scope(runtime.context()).await;
+    let (second, b) = scope(runtime.context()).await;
+    let child = a.mount_transferable(empty()).await.unwrap();
+    let transferred = b.adopt_plugin(child.detach().unwrap()).unwrap();
+    let replacement = tokio::time::timeout(
+        Duration::from_secs(3),
+        transferred.child().replace_instance(empty()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(replacement.state().state, FiberState::Active);
+    first.dispose().await.unwrap();
+    assert_eq!(replacement.state().state, FiberState::Active);
+    second.dispose().await.unwrap();
+    assert_eq!(replacement.state().state, FiberState::Disposed);
+}

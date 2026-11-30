@@ -165,8 +165,8 @@ async fn snapshot_scenarios(root: &cordis_rs::Context) -> serde_json::Value {
         )
         .await
         .unwrap();
-    let (snapshot, args) = root
-        .prepare_dispatch::<Snapshot>(EventRouting::Broadcast, 3, DispatchMode::Emit)
+    let snapshot = root
+        .dispatch::<Snapshot>(EventRouting::Broadcast, 3, DispatchMode::Emit)
         .unwrap();
     saved
         .lock()
@@ -181,7 +181,7 @@ async fn snapshot_scenarios(root: &cordis_rs::Context) -> serde_json::Value {
     committed.store(true, Ordering::SeqCst);
     let (errors, finished) = (failures.clone(), done.clone());
     snapshot
-        .emit_now_contained(args, move |failure| {
+        .emit_contained(move |failure| {
             errors.lock().unwrap().push(failure.error.to_string());
             finished.notify_one();
         })
@@ -191,18 +191,16 @@ async fn snapshot_scenarios(root: &cordis_rs::Context) -> serde_json::Value {
     while failures.lock().unwrap().len() < 2 {
         done.notified().await;
     }
-    let (snapshot, args) = root
-        .prepare_dispatch::<Veto>(EventRouting::Broadcast, (), DispatchMode::Emit)
+    let snapshot = root
+        .dispatch::<Veto>(EventRouting::Broadcast, (), DispatchMode::Emit)
         .unwrap();
-    if let Err(cordis_rs::DispatchError::Callbacks(errors)) =
-        snapshot.emit_now(args, |_| panic!("async veto"))
-    {
+    if let Err(cordis_rs::DispatchError::Callbacks(errors)) = snapshot.emit() {
         veto.lock().unwrap().push(errors[0].error.to_string());
     }
-    let (snapshot, args) = root
-        .prepare_dispatch::<Flush>(EventRouting::Broadcast, (), DispatchMode::Parallel)
+    let snapshot = root
+        .dispatch::<Flush>(EventRouting::Broadcast, (), DispatchMode::Parallel)
         .unwrap();
-    let rejected = match snapshot.emit_parallel(args).await {
+    let rejected = match snapshot.parallel().await {
         Err(cordis_rs::DispatchError::Callbacks(errors)) => errors.len(),
         _ => 0,
     };

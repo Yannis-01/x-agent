@@ -47,6 +47,18 @@ async fn own_staged_service_is_readable_but_undeclared_external_service_is_rejec
         .spawn(PreparedPlugin::prepare(consumer, ()).unwrap())
         .await
         .unwrap();
+    assert_eq!(
+        consumer.state().state,
+        cordis_rs::FiberState::Active,
+        "{:?}",
+        consumer.state()
+    );
+    assert_eq!(
+        provider.state().state,
+        cordis_rs::FiberState::Active,
+        "{:?}",
+        provider.state()
+    );
     consumer.dispose().await.unwrap();
     provider.dispose().await.unwrap();
 }

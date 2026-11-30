@@ -134,11 +134,18 @@ impl Job {
 }
 struct Driver {
     jobs: BTreeMap<u64, Arc<Job>>,
+    receive: mpsc::UnboundedReceiver<Command>,
 }
 impl Drop for Driver {
     fn drop(&mut self) {
+        self.receive.close();
         for job in self.jobs.values() {
             job.cancel();
+        }
+        while let Ok(command) = self.receive.try_recv() {
+            if let Command::Register(job) | Command::Poll(job) = command {
+                job.cancel();
+            }
         }
     }
 }
@@ -148,19 +155,22 @@ pub(crate) struct Stopped;
 
 impl Microtasks {
     pub(crate) fn new(executor: tokio::runtime::Handle) -> Self {
-        let (send, mut receive) = mpsc::unbounded_channel();
+        let (send, receive) = mpsc::unbounded_channel();
         let queue = Arc::new(Queue {
             commands: send,
             polling: AtomicUsize::new(0),
         });
         let weak = Arc::downgrade(&queue);
+        // Construct the owner before spawning: the executor may drop its
+        // future without ever polling it, with Register commands still queued.
+        let mut driver = Driver {
+            jobs: BTreeMap::new(),
+            receive,
+        };
         executor.spawn(async move {
-            let mut driver = Driver {
-                jobs: BTreeMap::new(),
-            };
             let mut ready = std::collections::VecDeque::new();
             loop {
-                let Some(command) = receive.recv().await else {
+                let Some(command) = driver.receive.recv().await else {
                     break;
                 };
                 match command {

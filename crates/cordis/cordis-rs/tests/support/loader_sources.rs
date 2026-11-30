@@ -15,12 +15,18 @@ pub struct Directory(pub PathBuf);
 impl Directory {
     pub fn new() -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(1);
-        let path = std::env::temp_dir().join(format!(
-            "cordis-loader-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::create_dir_all(&path).unwrap();
+        let path = loop {
+            let path = std::env::temp_dir().join(format!(
+                "cordis-loader-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            match std::fs::create_dir(&path) {
+                Ok(()) => break path,
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => panic!("create private loader fixture: {error}"),
+            }
+        };
         std::fs::write(
             path.join("Cargo.toml"),
             "[package]\nname='fixture'\nversion='0.1.0'\n",

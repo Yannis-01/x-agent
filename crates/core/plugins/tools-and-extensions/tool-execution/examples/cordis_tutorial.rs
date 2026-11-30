@@ -48,15 +48,19 @@ impl Plugin for ToolClient {
         InjectSpec::none().require::<ToolCatalog>() // 等待工具目录发布后再启动
     }
     async fn apply(&self, ctx: PluginRunContext, _: &()) -> io::Result<()> {
-        let tools = ctx
-            .service_snapshot::<ToolCatalog>() // 读取启动时发布的目录快照
-            .map_err(io::Error::other)?;
-        assert_eq!(tools.descriptors()[0].name, "plan_file_review");
+        let tools = ctx.get::<ToolCatalog>().map_err(io::Error::other)?;
+        // 每次调用在闭包内保留提供方；空闲 ServiceRef 不阻止卸载。
         let result = tools
-            .invoke("plan_file_review", r#"{"path":"src/main.rs"}"#.into()) // 按名称传入工具参数并调用
-            .map_err(io::Error::other)?;
+            .call(|tools, _| {
+                assert_eq!(tools.descriptors()[0].name, "plan_file_review");
+                let result = tools
+                    .invoke("plan_file_review", r#"{"path":"src/main.rs"}"#.into())
+                    .map_err(io::Error::other)?;
+                assert!(tools.invoke("plan_file_review", "{}".into()).is_err());
+                Ok::<_, io::Error>(result)
+            })
+            .map_err(io::Error::other)??;
         assert_eq!(result, "review plan: inspect src/main.rs");
-        assert!(tools.invoke("plan_file_review", "{}".into()).is_err()); // 验证缺少 path 的输入被拒绝
         println!("tool result: {result}");
         println!("invalid arguments: rejected");
         Ok(())

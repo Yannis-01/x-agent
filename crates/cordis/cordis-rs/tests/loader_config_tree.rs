@@ -214,6 +214,12 @@ async fn invalid_module_or_configuration_prevents_any_partial_tree_install() {
         )
         .await
         .unwrap();
+    assert_eq!(
+        owner.state().state,
+        cordis_rs::FiberState::Active,
+        "{:?}",
+        owner.state()
+    );
     assert!(seen.lock().unwrap().is_empty());
     owner.dispose().await.unwrap();
 }

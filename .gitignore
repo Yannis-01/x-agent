@@ -5,5 +5,4 @@ __pycache__/
 /crates/cordis/cordis-rs/.tools/
 /tmp/
 **/node_modules/
-
-
+/output/cordis-hotplug/

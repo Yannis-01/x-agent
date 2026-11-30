@@ -78,7 +78,35 @@ struct State {
     active: Option<Active>,
     retiring: Vec<FiberHandle>,
     closing: bool,
+    starting: Vec<Arc<Starting>>,
 }
+struct Starting {
+    stop: tokio::sync::watch::Sender<bool>,
+    done: tokio::sync::watch::Sender<bool>,
+    fiber: Mutex<Option<FiberHandle>>,
+}
+impl Starting {
+    fn pending(&self) -> bool {
+        !*self.done.borrow()
+            || self
+                .fiber
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|fiber| fiber.dispose_report().is_none())
+    }
+}
+struct StartingGuard(Arc<Starting>);
+impl Drop for StartingGuard {
+    fn drop(&mut self) {
+        let fiber = self.0.fiber.lock().unwrap().clone();
+        self.0.done.send_replace(true);
+        if let Some(fiber) = fiber {
+            fiber.request_dispose();
+        }
+    }
+}
+
 impl State {
     fn commit(&mut self, active: Option<Active>) -> (SlotChange, Option<Active>) {
         let previous = std::mem::replace(&mut self.active, active);
@@ -195,6 +223,7 @@ impl<S: Service> ServiceSlot<S> {
                 .into_iter()
                 .partition(|fiber| complete.contains(&fiber.id()));
             state.retiring = retained;
+            state.starting.retain(|pending| pending.pending());
             discarded
         };
         drop(discarded);
@@ -250,22 +279,50 @@ impl<S: Service> ServiceSlot<S> {
         {
             return Err(SwapError::Closing);
         }
-        Self::check(&self.inner.state.lock().unwrap(), expected)?;
+        let starting = Arc::new(Starting {
+            stop: tokio::sync::watch::Sender::new(false),
+            done: tokio::sync::watch::Sender::new(false),
+            fiber: Mutex::new(None),
+        });
+        {
+            let mut state = self.inner.state.lock().unwrap();
+            Self::check(&state, expected)?;
+            state.starting.retain(|pending| pending.pending());
+            state.starting.push(starting.clone());
+        }
+        let startup = StartingGuard(starting.clone());
+        let mut cancelled = starting.stop.subscribe();
         let realm = self.inner.root.new_realm::<S>();
         let view = self
             .inner
             .root
             .with_realm::<S>(realm)
             .expect("own service realm");
-        let fiber = match &self.inner.owner {
-            Some(owner) => {
-                owner
-                    .with_realm::<S>(realm)
-                    .expect("own service realm")
-                    .mount(prepared)
-                    .await?
+        let admitted = starting.clone();
+        let owner = self
+            .inner
+            .owner
+            .as_ref()
+            .map(|owner| owner.with_realm::<S>(realm).expect("own service realm"));
+        let mut admission = view.clone();
+        if self.inner.owner.is_none() {
+            admission.access = None;
+        }
+        let install = admission.spawn_child(prepared, move |fiber| {
+            *admitted.fiber.lock().unwrap() = Some(fiber.clone());
+            admitted.done.send_modify(|_| {});
+            if let Some(owner) = &owner {
+                drop(owner.register_owned_child(fiber.clone())?);
             }
-            None => view.spawn(prepared).await?,
+            if *admitted.stop.borrow() {
+                fiber.request_dispose();
+            }
+            Ok(fiber)
+        });
+        let fiber = tokio::select! {
+            biased;
+            _ = cancelled.wait_for(|cancelled| *cancelled) => return Err(SwapError::Closing),
+            result = install => result?,
         };
         let mut candidate = crate::lifecycle::PendingAdoption(Some(fiber));
         let snapshot = candidate.0.as_ref().unwrap().state();
@@ -289,8 +346,10 @@ impl<S: Service> ServiceSlot<S> {
             }
             Self::check(&state, expected)?;
             let fiber = candidate.0.take().unwrap();
+            starting.fiber.lock().unwrap().take();
             state.commit(Some(Active { view, fiber }))
         };
+        drop(startup);
         if let Some(previous) = previous {
             previous.fiber.request_retire();
         }
@@ -318,6 +377,10 @@ impl<S: Service> ServiceSlot<S> {
             previous
         };
         drop(previous);
+        let starting = self.inner.state.lock().unwrap().starting.clone();
+        for pending in &starting {
+            pending.stop.send_replace(true);
+        }
         let fibers = self.inner.state.lock().unwrap().retiring.clone();
         for fiber in &fibers {
             fiber.request_dispose();
@@ -325,6 +388,22 @@ impl<S: Service> ServiceSlot<S> {
         let mut reports = Vec::new();
         for fiber in fibers {
             reports.push(fiber.dispose().await);
+        }
+        for pending in starting {
+            let mut changed = pending.done.subscribe();
+            loop {
+                let finished = *changed.borrow_and_update();
+                let fiber = pending.fiber.lock().unwrap().clone();
+                if let Some(fiber) = fiber {
+                    // Preserve the native wait graph, including a candidate
+                    // trying to close its own slot from apply or a callback.
+                    reports.push(fiber.dispose().await);
+                    break;
+                }
+                if finished || changed.changed().await.is_err() {
+                    break;
+                }
+            }
         }
         self.reap();
         reports

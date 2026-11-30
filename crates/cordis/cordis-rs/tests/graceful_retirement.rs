@@ -144,10 +144,18 @@ async fn callback_retirement(escalate: bool) {
     handle.request_retire();
     assert!(!cancellation.is_cancelled());
     // A retained selection cannot start another callback after admission closes.
-    runtime
-        .context()
-        .notify_serial::<Signal>(cordis_rs::EventRouting::GlobalOnly, ())
-        .await
+    let rejected = tokio::time::timeout(
+        Duration::from_secs(2),
+        runtime
+            .context()
+            .notify_serial::<Signal>(cordis_rs::EventRouting::GlobalOnly, ()),
+    )
+    .await;
+    if rejected.is_err() {
+        release.add_permits(2);
+    }
+    rejected
+        .expect("retirement admitted another callback")
         .unwrap();
     assert_eq!(entered.available_permits(), 0);
     if escalate {

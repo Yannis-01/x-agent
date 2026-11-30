@@ -205,7 +205,11 @@ async fn retirement_waits_for_an_inflight_check_and_stops_admitting_new_checks()
         .on_listen::<Ping, _>(ListenerOptions::global(), move |request| {
             count.fetch_add(1, Ordering::Relaxed);
             entered.lock().unwrap().take().unwrap().send(()).unwrap();
-            release.lock().unwrap().recv().unwrap();
+            release
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(3))
+                .unwrap();
             Ok(request)
         })
         .unwrap();
@@ -227,7 +231,17 @@ async fn retirement_waits_for_an_inflight_check_and_stops_admitting_new_checks()
         .on::<Ping>(Listener::observer_sync(|_, _| Ok(())).options(ListenerOptions::global()))
         .unwrap();
     assert_eq!(checks.load(Ordering::Relaxed), 1);
+    let mut retiring = Box::pin(guardian.retire());
+    let premature = tokio::time::timeout(Duration::from_millis(25), &mut retiring).await;
     released.send(()).unwrap();
+    assert!(
+        premature.is_err(),
+        "retire returned before the admitted check completed"
+    );
+    tokio::time::timeout(Duration::from_secs(2), retiring)
+        .await
+        .unwrap()
+        .unwrap();
     registration.await.unwrap().unwrap();
     tokio::time::timeout(Duration::from_secs(2), guardian.retire())
         .await

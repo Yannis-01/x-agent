@@ -548,3 +548,150 @@ async fn declared_service_changes_recompute_configuration_without_losing_the_raw
     configured.dispose().await.unwrap();
     provider.dispose().await.unwrap();
 }
+
+#[test]
+fn save_as_persists_pending_include_edits_and_keeps_the_loaded_document_clean() {
+    let directory = Directory::new();
+    let child = directory.0.join("child.json");
+    let root = directory.0.join("root.json");
+    write_tree(&child, vec![node("a", "entry.json", 1)]);
+    let mut source = tree(vec![]);
+    source
+        .include(ConfigInclude {
+            id: "include".into(),
+            file: "child.json".into(),
+            disabled: false,
+        })
+        .unwrap();
+    source.save(&root).unwrap();
+    let mut document = ConfigDocument::load(&root).unwrap();
+    document
+        .replace("include:a", node("a", "entry.json", 9))
+        .unwrap();
+    let saved = document.save_as(&directory.0.join("copy.json")).unwrap();
+    assert!(!saved.dirty());
+    assert!(
+        matches!(saved.tree().unwrap().store("include:a"), Some(ConfigNode::Plugin { config, .. }) if config == &json!(9))
+    );
+    assert!(
+        matches!(ConfigTree::load(&child).unwrap().store("a"), Some(ConfigNode::Plugin { config, .. }) if config == &json!(9))
+    );
+}
+#[test]
+fn concurrent_config_writers_cannot_both_overwrite_the_same_saved_revision() {
+    let directory = Directory::new();
+    let root = directory.0.join("root.json");
+    write_tree(&root, vec![node("a", "entry.json", 1)]);
+    let mut first = ConfigDocument::load(&root).unwrap();
+    let mut second = first.clone();
+    first.replace("a", node("a", "entry.json", 2)).unwrap();
+    second.replace("a", node("a", "entry.json", 3)).unwrap();
+    let barrier = Arc::new(std::sync::Barrier::new(3));
+    let a = barrier.clone();
+    let b = barrier.clone();
+    let first = std::thread::spawn(move || {
+        a.wait();
+        first.save()
+    });
+    let second = std::thread::spawn(move || {
+        b.wait();
+        second.save()
+    });
+    barrier.wait();
+    let outcomes = [first.join().unwrap(), second.join().unwrap()];
+    assert_eq!(outcomes.iter().filter(|outcome| outcome.is_ok()).count(), 1);
+    assert_eq!(
+        outcomes
+            .iter()
+            .filter(|outcome| matches!(outcome, Err(ConfigTreeError::Conflict(_))))
+            .count(),
+        1
+    );
+}
+#[cfg(unix)]
+#[test]
+fn saving_an_existing_private_configuration_preserves_its_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+    let directory = Directory::new();
+    let path = directory.0.join("private.json");
+    tree(vec![]).save(&path).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    tree(vec![node("a", "entry.json", 1)]).save(&path).unwrap();
+    assert_eq!(
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+}
+#[tokio::test]
+async fn failed_reconciliation_restores_root_order_and_removed_missing_sources_do_not_block() {
+    let directory = Directory::new();
+    directory.module("good.json", 1);
+    directory.write("bad.json", json!({"value":2,"apply_fail":true}));
+    let runtime = Runtime::new(tokio::runtime::Handle::current());
+    let (owner, loader) = owner(
+        &runtime,
+        ModuleCatalog::with_provider(Arc::new(Sources::new(&directory))),
+    )
+    .await;
+    let before = loader
+        .apply(
+            0,
+            tree(vec![node("a", "good.json", 1), node("b", "good.json", 1)]),
+            directory.0.clone(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        loader
+            .apply(
+                before.revision,
+                tree(vec![node("a", "bad.json", 2), node("b", "good.json", 1)]),
+                directory.0.clone()
+            )
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        loader.live().root_children(),
+        vec![LiveNode::Entry("a".into()), LiveNode::Entry("b".into())]
+    );
+    std::fs::remove_file(directory.0.join("good.json")).unwrap();
+    loader
+        .apply(before.revision, tree(vec![]), directory.0.clone())
+        .await
+        .unwrap();
+    assert!(loader.live().root_children().is_empty());
+    owner.dispose().await.unwrap();
+}
+
+#[cfg(windows)]
+#[test]
+fn saving_a_windows_private_configuration_preserves_its_restricted_dacl() {
+    fn acl(path: &std::path::Path, restrict: bool) -> String {
+        let setup = if restrict {
+            "$f=[System.IO.FileInfo]::new($env:CORDIS_ACL_FILE); $a=$f.GetAccessControl(); $a.SetAccessRuleProtection($true,$false); $r=[System.Security.AccessControl.FileSystemAccessRule]::new([System.Security.Principal.WindowsIdentity]::GetCurrent().Name,'FullControl','Allow'); $a.AddAccessRule($r); $f.SetAccessControl($a);"
+        } else {
+            ""
+        };
+        let script = format!(
+            "$ErrorActionPreference='Stop'; {setup} ([System.IO.FileInfo]::new($env:CORDIS_ACL_FILE)).GetAccessControl().GetSecurityDescriptorSddlForm([System.Security.AccessControl.AccessControlSections]::Access)"
+        );
+        let output = std::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .env("CORDIS_ACL_FILE", path)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).trim().to_owned()
+    }
+    let directory = Directory::new();
+    let path = directory.0.join("private.json");
+    tree(vec![]).save(&path).unwrap();
+    let expected = acl(&path, true);
+    tree(vec![node("a", "entry.json", 1)]).save(&path).unwrap();
+    assert_eq!(acl(&path, false), expected);
+}

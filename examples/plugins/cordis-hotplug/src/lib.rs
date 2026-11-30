@@ -43,8 +43,18 @@ impl App {
         Ok(())
     }
     pub fn snapshot(&self) -> Value {
-        let status = self.slot.status();
-        let version = self.slot.lease().ok().map(|tool| tool.version);
+        let (status, version) = loop {
+            let status = self.slot.status();
+            let lease = self.slot.lease().ok();
+            let after = self.slot.status();
+            let provider = status.active().map(|fiber| fiber.fiber_id);
+            if status.revision() == after.revision()
+                && provider == after.active().map(|fiber| fiber.fiber_id)
+                && provider == lease.as_ref().and_then(|lease| lease.provider())
+            {
+                break (status, lease.map(|tool| tool.version));
+            }
+        };
         json!({"pid":std::process::id(), "revision":status.revision(), "version":version,
             "active": status.active().map(|fiber|format!("{:?}",fiber.fiber_id)),
             "retiring":status.retiring().len(), "resources":self.metrics.resources.load(Ordering::SeqCst),
@@ -159,3 +169,7 @@ async fn invoke(
         json!({"version":version,"fiber":fiber,"result":result,"pid":std::process::id()}),
     ))
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/hotplug.rs"]
+mod tests;

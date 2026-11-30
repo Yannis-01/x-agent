@@ -38,6 +38,7 @@ pub struct WatchHandle {
     stop: watch::Sender<bool>,
     status: watch::Receiver<WatchStatus>,
     done: watch::Receiver<bool>,
+    revision: std::sync::Arc<std::sync::Mutex<Option<u64>>>,
 }
 impl WatchHandle {
     pub fn status(&self) -> WatchStatus {
@@ -77,25 +78,49 @@ fn fingerprint(root: &Path, hasher: &mut DefaultHasher) -> std::io::Result<()> {
             ) {
                 fingerprint(&path, hasher)?;
             }
-        } else if matches!(
-            path.extension().and_then(|s| s.to_str()),
-            Some("rs" | "toml" | "lock")
-        ) {
+        } else if kind.is_file() && entry.file_name() != ".cordis-config.lock" {
             path.hash(hasher);
             std::fs::read(path)?.hash(hasher);
         }
     }
     Ok(())
 }
-async fn source_hash(root: PathBuf) -> Result<u64> {
+async fn source_hash(roots: Vec<PathBuf>) -> Result<u64> {
     tokio::task::spawn_blocking(move || {
         let mut hasher = DefaultHasher::new();
-        fingerprint(&root, &mut hasher)?;
+        for root in roots {
+            root.hash(&mut hasher);
+            fingerprint(&root, &mut hasher)?;
+        }
         Ok::<_, std::io::Error>(hasher.finish())
     })
     .await
     .map_err(Error::new)?
     .map_err(Error::new)
+}
+async fn source_roots(manifest: &Path, offline: bool) -> Result<Vec<PathBuf>> {
+    let mut command = tokio::process::Command::new("cargo");
+    command
+        .args(["metadata", "--format-version", "1", "--manifest-path"])
+        .arg(manifest)
+        .kill_on_drop(true);
+    if offline {
+        command.arg("--offline");
+    }
+    let output = command.output().await.map_err(Error::new)?;
+    if !output.status.success() {
+        return Err(Error::new(String::from_utf8_lossy(&output.stderr)));
+    }
+    let metadata: Value = serde_json::from_slice(&output.stdout).map_err(Error::new)?;
+    let roots: std::collections::BTreeSet<_> = metadata["packages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|package| package["source"].is_null())
+        .filter_map(|package| package["manifest_path"].as_str())
+        .filter_map(|manifest| Path::new(manifest).parent().map(Path::to_owned))
+        .collect();
+    Ok(roots.into_iter().collect())
 }
 impl PluginLoader {
     pub fn watch_directory_owned(&self) -> Result<()> {
@@ -142,27 +167,31 @@ impl PluginLoader {
         let (status, receiver) = watch::channel(WatchStatus::default());
         let (done, completed) = watch::channel(false);
         let loader = self.clone();
-        let loaded = self.contains(&spec.id).then(|| spec.id.clone());
+        let revision = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let owned_revision = revision.clone();
         self.scope.spawn_task(async move {
             let _finished = Finished(done);
-            let mut hash = None; let mut last = None; let mut loaded: Option<String> = loaded;
+            let mut hash = None; let mut last = None; let mut loaded: Option<String> = loader.contains(&spec.id).then(|| spec.id.clone());
+            let mut roots = source_roots(&manifest, spec.offline).await.unwrap_or_else(|_| vec![source.clone()]);
             let mut interval = tokio::time::interval(Duration::from_millis(250));
             loop {
                 tokio::select! { biased; _ = stopped.changed() => break, _ = interval.tick() => {} }
-                let current = match source_hash(source.clone()).await { Ok(hash) => hash, Err(error) => { status.send_modify(|s| s.error = Some(error.message)); continue; } };
+                let current = match source_hash(roots.clone()).await { Ok(hash) => hash, Err(error) => { status.send_modify(|s| s.error = Some(error.message)); continue; } };
                 if hash == Some(current) || last != Some(current) { last = Some(current); continue; }
                 hash = Some(current);
                 status.send_modify(|s| { s.attempts += 1; s.building = true; });
-                let built = tokio::select! { biased; _ = stopped.changed() => break, result = loader.build(&spec) => result };
+                let builder = loader.builder();
+                let built = tokio::select! { biased; _ = stopped.changed() => break, result = builder.build(&spec) => result };
                 let result = match built {
                     Err(error) => Err(error),
-                    Ok(path) => match &loaded {
-                        Some(id) => loader.replace_built(id, &path, spec.config.clone()).await,
-                        None => loader.load_built(&spec.id, &path, spec.config.clone()).await,
+                    Ok(built) => match &loaded {
+                        Some(id) => loader.replace_built(id, &built.artifact, spec.config.clone()).await,
+                        None => loader.load_built(&spec.id, &built.artifact, spec.config.clone()).await,
                     }
                 };
+                if let Ok(next) = source_roots(&manifest, spec.offline).await { roots = next; }
                 match result {
-                    Ok(entry) => { loaded = Some(entry.key.to_string()); status.send_modify(|s| { s.loaded = loaded.clone(); s.error = None; s.building = false; }); }
+                    Ok(entry) => { *owned_revision.lock().unwrap() = Some(entry.revision); loaded = Some(entry.key.to_string()); status.send_modify(|s| { s.loaded = loaded.clone(); s.error = None; s.building = false; }); }
                     Err(error) => { status.send_modify(|s| { s.error = Some(error.message); s.building = false; }); }
                 }
             }
@@ -171,6 +200,7 @@ impl PluginLoader {
             stop,
             status: receiver,
             done: completed,
+            revision,
         })
     }
 
@@ -216,8 +246,10 @@ impl PluginLoader {
                     let (old, handle) = entries.get(&id).unwrap();
                     if next.get(&id) == Some(old) { continue; }
                     handle.stop(); handle.stopped().await;
+                    let revision = *handle.revision.lock().unwrap();
                     entries.remove(&id);
-                    if !next.contains_key(&id) && loader.contains(&id) && let Err(error) = loader.unload(&id).await { failure = Some(error.message); }
+                    if !next.contains_key(&id) && let Some(revision) = revision
+                        && let Err(error) = loader.unload_revision(&id, revision).await { failure = Some(error.message); }
                 }
                 for (id, spec) in next {
                     if entries.contains_key(&id) { continue; }
@@ -235,6 +267,7 @@ impl PluginLoader {
             stop,
             status: receiver,
             done: completed,
+            revision: Default::default(),
         })
     }
 }

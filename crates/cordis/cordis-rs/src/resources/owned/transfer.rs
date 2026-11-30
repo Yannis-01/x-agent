@@ -7,11 +7,26 @@ use crate::{
 };
 use std::sync::{Arc, Mutex, Weak};
 
-struct Owner {
+#[derive(Clone)]
+pub(crate) struct Owner {
     id: FiberId,
     resources: Weak<Mutex<Resources>>,
+    context: crate::Context,
+    generation: Weak<crate::effect::Generation>,
+    controls: Weak<crate::lifecycle::UpdateControls>,
 }
-type Link = Arc<Mutex<Option<Owner>>>;
+impl Owner {
+    pub(crate) fn scope(self) -> Result<PluginRunContext, GenerationClosed> {
+        Ok(PluginRunContext {
+            id: self.id,
+            context: self.context,
+            resources: self.resources.upgrade().ok_or(GenerationClosed)?,
+            generation: self.generation.upgrade().ok_or(GenerationClosed)?,
+            controls: self.controls.upgrade().ok_or(GenerationClosed)?,
+        })
+    }
+}
+pub(super) type Link = Arc<Mutex<Option<Owner>>>;
 /// Unique right to transfer this child's cleanup responsibility.
 /// Dropping this handle leaves responsibility with the current parent.
 #[must_use]
@@ -113,7 +128,7 @@ fn attach_child(
     if attachment.is_some() {
         return Err(CleanupOwnershipError::AlreadyAttached);
     }
-    tree.attach(child.id(), scope.id)?;
+    tree.attach(child.id(), scope.id, Arc::downgrade(link))?;
     let previous = scope
         .resources
         .lock()
@@ -124,6 +139,9 @@ fn attach_child(
     *attachment = Some(Owner {
         id: scope.id,
         resources: Arc::downgrade(&scope.resources),
+        context: scope.context.clone(),
+        generation: Arc::downgrade(&scope.generation),
+        controls: Arc::downgrade(&scope.controls),
     });
     Ok(())
 }
@@ -180,7 +198,10 @@ impl PluginRunContext {
             }),
         }
     }
-    fn register_owned_child(&self, child: FiberHandle) -> Result<OwnedPlugin, GenerationClosed> {
+    pub(crate) fn register_owned_child(
+        &self,
+        child: FiberHandle,
+    ) -> Result<OwnedPlugin, GenerationClosed> {
         let link: Link = Arc::new(Mutex::new(None));
         let (held, stop) = (link.clone(), child.clone());
         let runtime = Arc::downgrade(&self.context.inner);

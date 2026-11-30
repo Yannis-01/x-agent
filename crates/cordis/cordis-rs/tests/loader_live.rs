@@ -1088,9 +1088,19 @@ async fn a_vetoed_configuration_with_a_panicking_destructor_does_not_kill_the_wo
 fn clearing_multiple_saved_inputs_with_panicking_destructors_does_not_abort_the_process() {
     const CHILD: &str = "CORDIS_LIVE_LOADER_MULTI_DROP_CHILD";
     if std::env::var_os(CHILD).is_none() {
-        let output=std::process::Command::new(std::env::current_exe().unwrap())
+        let mut child=std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact","clearing_multiple_saved_inputs_with_panicking_destructors_does_not_abort_the_process","--nocapture"])
-            .env(CHILD,"1").output().unwrap();
+            .env(CHILD,"1").stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
+        let limit = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while child.try_wait().unwrap().is_none() {
+            if std::time::Instant::now() >= limit {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                panic!("loader child timed out");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let output = child.wait_with_output().unwrap();
         assert!(
             output.status.success(),
             "isolated process failed: {}\n{}",

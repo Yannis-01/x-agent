@@ -84,11 +84,16 @@ impl<P: crate::Plugin> ConfigRef<P> {
     }
     pub fn snapshot(&self) -> Result<ConfigSnapshot<P::Input>, ConfigReadError> {
         let generation = self.generation.upgrade().ok_or(ConfigReadError::Inactive)?;
-        if generation.is_closed() {
-            return Err(ConfigReadError::Inactive);
-        }
         let fiber = self.fiber.upgrade().ok_or(ConfigReadError::Inactive)?;
         let control = fiber.control.lock().unwrap();
+        if generation.is_closed()
+            || !control
+                .generation
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, &generation))
+        {
+            return Err(ConfigReadError::Inactive);
+        }
         let payload = control.payload.as_ref().ok_or(ConfigReadError::Inactive)?;
         if !payload.is::<P>() {
             return Err(ConfigReadError::WrongPlugin);
@@ -148,3 +153,7 @@ impl UpdateControls {
         Ok(decision)
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/lifecycle/controls.rs"]
+mod tests;

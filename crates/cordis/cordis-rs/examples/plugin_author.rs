@@ -259,7 +259,7 @@ async fn waterfall(ctx: &PluginRunContext) -> GuideResult {
     let prompt = ctx
         .waterfall::<BuildPrompt, _, _>(" question ".into(), |text| async move { Ok(text) })
         .await?;
-    assert_eq!(prompt, "rules\nquestion\ntrace");
+    assert_eq!(prompt, "rules\nquestion\ntrace"); // 前面登记的 mapper 已清理输入首尾空白
     // guide:end waterfall
     Ok(())
 }
@@ -294,7 +294,7 @@ async fn routing(ctx: &PluginRunContext) -> GuideResult {
         observed.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }))?;
-    ctx.with_event_routing(EventRouting::Subtree(session.event_scope().clone())) // 只选中该范围及其后代的监听
+    ctx.with_event_routing(EventRouting::Subtree(session.event_scope().clone())) // 选择该范围及后代，也包含全局监听
         .parallel::<ToolFinished>("grep".into())
         .await?;
     // guide:end routing
@@ -466,7 +466,7 @@ async fn control_primitives(ctx: &PluginRunContext) -> GuideResult {
     let write = ctx.on::<cordis_rs::InternalSet>(Listener::<cordis_rs::InternalSet>::sync(
         |_, request| {
             // Return false to veto; next() performs the exact owned publication's set.
-            request.next().map_err(Into::into) // 允许本次写入；返回 false 可否决
+            request.next().map_err(Into::into) // next 同步提交；需要否决时在调用 next 前返回 false
         },
     ))?;
     read.dispose().await?;

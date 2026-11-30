@@ -209,6 +209,7 @@ fn child_environment_probe() {
             std::env::var("CORDIS_ENV_CHILD_VALUE").unwrap(),
             "only-in-child"
         );
+        println!("CORDIS_ENV_CHILD_ASSERTION_EXECUTED");
     }
 }
 #[test]
@@ -229,5 +230,25 @@ fn a_snapshot_can_configure_a_child_without_changing_the_host() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("CORDIS_ENV_CHILD_ASSERTION_EXECUTED")
+    );
     assert_eq!(std::env::var_os("CORDIS_ENV_CHILD_VALUE"), previous);
+}
+
+#[path = "support/subprocess.rs"]
+mod subprocess;
+#[test]
+fn malformed_braced_templates_are_scanned_once_within_the_input_budget() {
+    const MARKER: &str = "CORDIS_TEMPLATE_SCAN_CHILD";
+    if std::env::var_os(MARKER).is_none() {
+        subprocess::run(
+            "malformed_braced_templates_are_scanned_once_within_the_input_budget",
+            MARKER,
+        );
+        return;
+    }
+    println!("CORDIS_SUBPROCESS_EXECUTED");
+    let input = "${".repeat(200_000);
+    assert_eq!(Environment::default().expand(&input).unwrap(), input);
 }

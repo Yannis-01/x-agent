@@ -230,9 +230,10 @@ impl PluginLoader {
                 if self.contains(id) {
                     self.stop(id).await?;
                 }
-                let restored = self
-                    .install_built(id, old.image.prepare(&old.config)?)
-                    .await;
+                let restored = match old.image.prepare(&old.config) {
+                    Ok(prepared) => self.install_built(id, prepared).await,
+                    Err(error) => Err(error),
+                };
                 match restored {
                     Ok(entry)
                         if entry
@@ -243,8 +244,15 @@ impl PluginLoader {
                         Err(Error::new(format!("{cause}; previous plugin restored")))
                     }
                     other => {
+                        let cleanup = if self.contains(id) {
+                            self.stop(id).await
+                        } else {
+                            Ok(())
+                        };
                         state.definitions.remove(id);
-                        Err(Error::new(format!("{cause}; rollback failed: {other:?}")))
+                        Err(Error::new(format!(
+                            "{cause}; rollback failed: {other:?}; rollback cleanup: {cleanup:?}"
+                        )))
                     }
                 }
             }
@@ -262,6 +270,22 @@ impl PluginLoader {
             .map_err(Error::new)?;
         if report.is_some_and(|report| !report.cleanup_failures.is_empty()) {
             return Err(Error::new("plugin cleanup failed; plugin was withdrawn"));
+        }
+        Ok(())
+    }
+    pub(crate) async fn unload_revision(&self, id: &str, revision: u64) -> Result<()> {
+        let mut state = self.state.lock().await;
+        if self
+            .live
+            .get(id)
+            .is_none_or(|entry| entry.revision != revision)
+        {
+            return Ok(());
+        }
+        // LiveLoader checks the expected revision again at its serialized commit.
+        self.live.remove(id, revision).await.map_err(Error::new)?;
+        if !self.contains(id) {
+            state.definitions.remove(id);
         }
         Ok(())
     }

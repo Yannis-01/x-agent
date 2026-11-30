@@ -8,16 +8,16 @@ import { tmpdir } from 'node:os';
 import { basename, dirname, join, relative, resolve } from 'node:path';
 import { setTimeout as pause } from 'node:timers/promises';
 import { test } from 'node:test';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
-const root = fileURLToPath(new URL('../../../', import.meta.url));
+const root = fileURLToPath(new URL('../../../../', import.meta.url));
 const browser = process.env.CODEAGENT_TEST_CHROME;
 const executable = process.env.CORDIS_HOTPLUG_BINARY;
 const output = join(root, 'output/cordis-hotplug');
 const sha = bytes => createHash('sha256').update(bytes).digest('hex');
 
 async function sources() {
-  const files = ['Cargo.toml','Cargo.lock','crates/cordis/cordis-rs/Cargo.toml',
+  const files = ['docs/rust-cordis-api/index.html','Cargo.toml','Cargo.lock','crates/cordis/cordis-rs/Cargo.toml',
     'examples/plugins/cordis-hotplug/Cargo.toml','examples/plugins/cordis-hotplug/ui/index.html',
     'examples/plugins/cordis-hotplug/tests/browser.test.mjs'];
   for (const directory of ['crates/cordis/cordis-rs/src','examples/plugins/cordis-hotplug/src']) {
@@ -122,6 +122,16 @@ test('真实页面完成换版、失败保留和禁用，并等待旧调用结�
   cdp=await connect(chrome);
   const browserVersion=await cdp.send('Browser.getVersion');
   await cdp.send('Emulation.setDeviceMetricsOverride',{width:1280,height:1080,deviceScaleFactor:1,mobile:false});
+  await cdp.send('Page.navigate',{url:pathToFileURL(join(root,'docs/rust-cordis-api/index.html')).href+'#%'});
+  await waitFor('invalid API fragment opens overview',()=>cdp.evaluate(`document.querySelector('#search-data') && document.querySelector('[data-page="overview"]')?.hidden===false`));
+  await cdp.evaluate(`location.hash='tutorial'`);
+  await waitFor('API tutorial navigation',()=>cdp.evaluate(`document.querySelector('[data-page="tutorial"]')?.hidden===false`));
+  for (const fragment of ['%E0%A4%A','unknown-review-fragment']) {
+    await cdp.evaluate(`location.hash='tutorial'`);
+    await waitFor('API tutorial before fallback',()=>cdp.evaluate(`document.querySelector('[data-page="tutorial"]')?.hidden===false`));
+    await cdp.evaluate(`location.hash=${JSON.stringify(fragment)}`);
+    await waitFor('API fragment fallback '+fragment,()=>cdp.evaluate(`document.querySelector('[data-page="overview"]')?.hidden===false`));
+  }
   await cdp.send('Page.navigate',{url:origin});
   await waitFor('initial page',()=>cdp.evaluate(`document.readyState==='complete' && document.querySelector('#process')?.textContent.includes('PID ${server.pid}')`));
   const state=()=>cdp.evaluate(`fetch('/api/state').then(response=>response.json())`);
@@ -172,9 +182,9 @@ test('真实页面完成换版、失败保留和禁用，并等待旧调用结�
   assert.deepEqual(await sources(),before);assert.equal(sha(await readFile(executable)),binarySha);
   const evidence={complete:true,measured_at:new Date().toISOString(),node:process.version,
     server_binary:resolve(executable),server_sha256:binarySha,browser:browserVersion,
-    checks:['real mouse clicks','old v1 and new v2 calls overlap','failed upgrade preserves v2',
+    checks:['invalid/unknown API fragments recover navigation','real mouse clicks','old v1 and new v2 calls overlap','failed upgrade preserves v2',
       'disabled route rejects a new call','inflight call finishes','owned resources reach zero','same server process'],
     cutover,failed_upgrade:failedUpgrade,draining,final,results,screenshots,source_sha256:before};
-  await writeFile(join(root,'docs/cordis-audit/hotplug-browser-evidence.json'),JSON.stringify(evidence,null,2)+'\n');
+  await writeFile(join(output,'hotplug-browser-evidence.json'),JSON.stringify(evidence,null,2)+'\n');
   console.log('Native demo browser flow passed; evidence and screenshots saved.');
 });

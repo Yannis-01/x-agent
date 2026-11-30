@@ -12,6 +12,9 @@ use std::{
 };
 
 pub(super) mod installation;
+#[cfg(windows)]
+#[path = "config_tree/security.rs"]
+mod security;
 use installation::{ApplyFailure, prepare_nodes};
 
 struct TreeOwner(std::sync::Mutex<Option<tokio::sync::oneshot::Sender<LiveLoader>>>);
@@ -272,6 +275,7 @@ impl ConfigTree {
     /// previous file intact; callers choose when to save desired changes.
     pub fn save(&self, path: &Path) -> Result<(), ConfigTreeError> {
         self.validate()?;
+        let _locks = lock_sources([path])?;
         write_atomic(path, &serde_json::to_vec_pretty(self)?)
     }
     pub async fn apply(
@@ -316,6 +320,34 @@ impl ConfigTree {
     }
 }
 
+// Writers lock directories in a common order across conflict checks and renames.
+// External editors need not participate: this does not promise filesystem CAS.
+pub(super) fn lock_sources<'a>(
+    paths: impl IntoIterator<Item = &'a Path>,
+) -> Result<Vec<fs::File>, ConfigTreeError> {
+    let directories: std::collections::BTreeSet<_> = paths
+        .into_iter()
+        .map(|path| {
+            path.parent()
+                .unwrap_or_else(|| Path::new("."))
+                .canonicalize()
+        })
+        .collect::<Result<_, _>>()?;
+    directories
+        .into_iter()
+        .map(|directory| {
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(directory.join(".cordis-config.lock"))?;
+            file.lock()?;
+            Ok(file)
+        })
+        .collect()
+}
+
 pub(super) fn write_atomic(path: &Path, data: &[u8]) -> Result<(), ConfigTreeError> {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     let temporary = path
@@ -326,15 +358,31 @@ pub(super) fn write_atomic(path: &Path, data: &[u8]) -> Result<(), ConfigTreeErr
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temporary)?;
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&temporary)?;
     let result = (|| -> Result<(), std::io::Error> {
+        if path.exists() {
+            #[cfg(windows)]
+            security::copy_permissions(path, &temporary)?;
+            fs::set_permissions(&temporary, fs::metadata(path)?.permissions())?;
+        }
         file.write_all(data)?;
         file.sync_all()?;
         drop(file);
-        fs::rename(&temporary, path)
+        #[cfg(windows)]
+        {
+            security::replace(&temporary, path)
+        }
+        #[cfg(not(windows))]
+        {
+            fs::rename(&temporary, path)
+        }
     })();
     if result.is_err() {
         let _ = fs::remove_file(temporary);
