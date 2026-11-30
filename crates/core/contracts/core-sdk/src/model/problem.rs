@@ -119,8 +119,8 @@ struct WireProblem {
     status: u16,
     code: String,
     error_code: Option<String>,
-    #[serde(default, alias = "message")]
-    detail: String,
+    detail: Option<String>,
+    message: Option<String>,
     instance: Option<String>,
     request_id: Option<String>,
     #[serde(default, deserialize_with = "present_retryable")]
@@ -154,7 +154,7 @@ impl From<WireProblem> for ProblemDetails {
             status: wire.status,
             code: wire.code,
             error_code: wire.error_code,
-            detail: wire.detail,
+            detail: wire.detail.or(wire.message).unwrap_or_default(),
             instance: wire.instance,
             request_id: wire.request_id,
             retryable: wire.retryable.unwrap_or_default(),

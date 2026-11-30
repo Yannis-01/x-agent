@@ -13,17 +13,41 @@ pub enum ConfigPatchFileSuggestionType {
 }
 
 #[doc = "Custom file suggestion configuration for @ mentions"]
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigPatchFileSuggestion {
     #[serde(rename = "type")]
     pub field_type: ConfigPatchFileSuggestionType,
     pub command: String,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigPatchFileSuggestion::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
+}
+impl ConfigPatchFileSuggestion {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &["type", "command"],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for ConfigPatchFileSuggestion {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigPatchFileSuggestion")
+            .field("field_type", &self.field_type)
+            .field("command", &self.command)
+            .finish_non_exhaustive()
+    }
 }
 
 #[doc = "Built-in file suggestion search configuration"]
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigPatchFileSuggestionSearch {
     #[doc = "Additional ripgrep glob patterns to exclude from built-in file suggestions."]
     #[serde(
@@ -47,8 +71,33 @@ pub struct ConfigPatchFileSuggestionSearch {
         deserialize_with = "crate::openapi_support::present"
     )]
     pub follow_symlinks: Option<bool>,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigPatchFileSuggestionSearch::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
+}
+impl ConfigPatchFileSuggestionSearch {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &["exclude", "allow", "followSymlinks"],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for ConfigPatchFileSuggestionSearch {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigPatchFileSuggestionSearch")
+            .field("exclude", &self.exclude)
+            .field("allow", &self.allow)
+            .field("follow_symlinks", &self.follow_symlinks)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
@@ -57,7 +106,7 @@ pub enum ConfigPatchMcpServersValueStdioType {
     Stdio,
 }
 
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigPatchMcpServersValueStdio {
     #[serde(
         default,
@@ -79,8 +128,33 @@ pub struct ConfigPatchMcpServersValueStdio {
         deserialize_with = "crate::openapi_support::present"
     )]
     pub field_type: Option<ConfigPatchMcpServersValueStdioType>,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigPatchMcpServersValueStdio::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
+}
+impl ConfigPatchMcpServersValueStdio {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &["env", "args", "command", "type"],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for ConfigPatchMcpServersValueStdio {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigPatchMcpServersValueStdio")
+            .field("args", &self.args)
+            .field("command", &self.command)
+            .field("field_type", &self.field_type)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
@@ -89,7 +163,7 @@ pub enum ConfigPatchMcpServersValueSseType {
     Sse,
 }
 
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigPatchMcpServersValueSse {
     #[serde(
         default,
@@ -100,8 +174,32 @@ pub struct ConfigPatchMcpServersValueSse {
     pub url: String,
     #[serde(rename = "type")]
     pub field_type: ConfigPatchMcpServersValueSseType,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigPatchMcpServersValueSse::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
+}
+impl ConfigPatchMcpServersValueSse {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &["headers", "url", "type"],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for ConfigPatchMcpServersValueSse {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigPatchMcpServersValueSse")
+            .field("url", &self.url)
+            .field("field_type", &self.field_type)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
@@ -110,7 +208,7 @@ pub enum ConfigPatchMcpServersValueHttpType {
     Http,
 }
 
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigPatchMcpServersValueHttp {
     #[serde(
         default,
@@ -121,8 +219,32 @@ pub struct ConfigPatchMcpServersValueHttp {
     pub url: String,
     #[serde(rename = "type")]
     pub field_type: ConfigPatchMcpServersValueHttpType,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigPatchMcpServersValueHttp::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
+}
+impl ConfigPatchMcpServersValueHttp {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &["headers", "url", "type"],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for ConfigPatchMcpServersValueHttp {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigPatchMcpServersValueHttp")
+            .field("url", &self.url)
+            .field("field_type", &self.field_type)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
@@ -131,13 +253,37 @@ pub enum ConfigPatchMcpServersValueSdkType {
     Sdk,
 }
 
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigPatchMcpServersValueSdk {
     pub name: String,
     #[serde(rename = "type")]
     pub field_type: ConfigPatchMcpServersValueSdkType,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigPatchMcpServersValueSdk::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
+}
+impl ConfigPatchMcpServersValueSdk {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &["name", "type"],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for ConfigPatchMcpServersValueSdk {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigPatchMcpServersValueSdk")
+            .field("name", &self.name)
+            .field("field_type", &self.field_type)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
@@ -150,7 +296,7 @@ pub enum ConfigPatchMcpServersValue {
 }
 
 #[doc = "Customize attribution text for commits and PRs. Each field defaults to the standard CodeAgent attribution if not set."]
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigPatchAttribution {
     #[doc = "Attribution text for git commits, including any trailers. Empty string hides attribution."]
     #[serde(
@@ -166,8 +312,32 @@ pub struct ConfigPatchAttribution {
         deserialize_with = "crate::openapi_support::present"
     )]
     pub pr: Option<String>,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigPatchAttribution::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
+}
+impl ConfigPatchAttribution {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &["commit", "pr"],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for ConfigPatchAttribution {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigPatchAttribution")
+            .field("commit", &self.commit)
+            .field("pr", &self.pr)
+            .finish_non_exhaustive()
+    }
 }
 
 #[doc = "Default permission mode when CodeAgent needs access"]
@@ -195,7 +365,7 @@ pub enum ConfigPatchPermissionsDisableBypassPermissionsMode {
 }
 
 #[doc = "Tool usage permissions configuration"]
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigPatchPermissions {
     #[doc = "List of permission rules for allowed operations"]
     #[serde(
@@ -242,8 +412,46 @@ pub struct ConfigPatchPermissions {
         deserialize_with = "crate::openapi_support::present"
     )]
     pub additional_directories: Option<Vec<String>>,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigPatchPermissions::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
+}
+impl ConfigPatchPermissions {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &[
+                "allow",
+                "deny",
+                "ask",
+                "defaultMode",
+                "disableBypassPermissionsMode",
+                "additionalDirectories",
+            ],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for ConfigPatchPermissions {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigPatchPermissions")
+            .field("allow", &self.allow)
+            .field("deny", &self.deny)
+            .field("ask", &self.ask)
+            .field("default_mode", &self.default_mode)
+            .field(
+                "disable_bypass_permissions_mode",
+                &self.disable_bypass_permissions_mode,
+            )
+            .field("additional_directories", &self.additional_directories)
+            .finish_non_exhaustive()
+    }
 }
 
 #[doc = "Enterprise API protocol. Use \"openai\" for OpenAI-compatible gateways and \"ant\" for Ant-compatible gateways."]
@@ -255,7 +463,7 @@ pub enum ConfigPatchEnterpriseProtocol {
     Anthropic,
 }
 
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigPatchEnterpriseAutoModelsItemRoutes {
     #[doc = "Large/capable model used for main, deepModel, best, and fallback calls."]
     pub large: String,
@@ -268,11 +476,36 @@ pub struct ConfigPatchEnterpriseAutoModelsItemRoutes {
     pub medium: Option<String>,
     #[doc = "Small/fast model used for smallModel-equivalent calls."]
     pub small: String,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigPatchEnterpriseAutoModelsItemRoutes::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
 }
+impl ConfigPatchEnterpriseAutoModelsItemRoutes {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &["large", "medium", "small"],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for ConfigPatchEnterpriseAutoModelsItemRoutes {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigPatchEnterpriseAutoModelsItemRoutes")
+            .field("large", &self.large)
+            .field("medium", &self.medium)
+            .field("small", &self.small)
+            .finish_non_exhaustive()
+    }
+}
 
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigPatchEnterpriseAutoModelsItemLanguageRoutesValue {
     #[doc = "Large/capable model used for main, deepModel, best, and fallback calls."]
     pub large: String,
@@ -285,11 +518,36 @@ pub struct ConfigPatchEnterpriseAutoModelsItemLanguageRoutesValue {
     pub medium: Option<String>,
     #[doc = "Small/fast model used for smallModel-equivalent calls."]
     pub small: String,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigPatchEnterpriseAutoModelsItemLanguageRoutesValue::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
 }
+impl ConfigPatchEnterpriseAutoModelsItemLanguageRoutesValue {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &["large", "medium", "small"],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for ConfigPatchEnterpriseAutoModelsItemLanguageRoutesValue {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigPatchEnterpriseAutoModelsItemLanguageRoutesValue")
+            .field("large", &self.large)
+            .field("medium", &self.medium)
+            .field("small", &self.small)
+            .finish_non_exhaustive()
+    }
+}
 
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigPatchEnterpriseAutoModelsItem {
     #[doc = "Logical auto model identifier shown in model pickers."]
     pub id: String,
@@ -314,8 +572,34 @@ pub struct ConfigPatchEnterpriseAutoModelsItem {
             ConfigPatchEnterpriseAutoModelsItemLanguageRoutesValue,
         >,
     >,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigPatchEnterpriseAutoModelsItem::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
+}
+impl ConfigPatchEnterpriseAutoModelsItem {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &["id", "label", "routes", "languageRoutes"],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for ConfigPatchEnterpriseAutoModelsItem {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigPatchEnterpriseAutoModelsItem")
+            .field("id", &self.id)
+            .field("label", &self.label)
+            .field("routes", &self.routes)
+            .field("language_routes", &self.language_routes)
+            .finish_non_exhaustive()
+    }
 }
 
 #[doc = "Persisted effort level for supported models."]
@@ -331,7 +615,7 @@ pub enum ConfigPatchEnterpriseEffortLevel {
     Max,
 }
 
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigPatchEnterpriseModelCapabilitiesValue {
     #[doc = "Context window size (input tokens) for this model."]
     #[serde(
@@ -349,8 +633,32 @@ pub struct ConfigPatchEnterpriseModelCapabilitiesValue {
         deserialize_with = "crate::openapi_support::present"
     )]
     pub max_output_tokens: Option<i64>,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigPatchEnterpriseModelCapabilitiesValue::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
+}
+impl ConfigPatchEnterpriseModelCapabilitiesValue {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &["contextWindow", "maxOutputTokens"],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for ConfigPatchEnterpriseModelCapabilitiesValue {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigPatchEnterpriseModelCapabilitiesValue")
+            .field("context_window", &self.context_window)
+            .field("max_output_tokens", &self.max_output_tokens)
+            .finish_non_exhaustive()
+    }
 }
 
 #[doc = "Enterprise API protocol. Use \"openai\" for OpenAI-compatible gateways and \"ant\" for Ant-compatible gateways."]
@@ -362,7 +670,7 @@ pub enum ConfigPatchEnterpriseProvidersValueProtocol {
     Anthropic,
 }
 
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigPatchEnterpriseProvidersValueAutoModelsItemRoutes {
     #[doc = "Large/capable model used for main, deepModel, best, and fallback calls."]
     pub large: String,
@@ -375,11 +683,36 @@ pub struct ConfigPatchEnterpriseProvidersValueAutoModelsItemRoutes {
     pub medium: Option<String>,
     #[doc = "Small/fast model used for smallModel-equivalent calls."]
     pub small: String,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigPatchEnterpriseProvidersValueAutoModelsItemRoutes::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
 }
+impl ConfigPatchEnterpriseProvidersValueAutoModelsItemRoutes {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &["large", "medium", "small"],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for ConfigPatchEnterpriseProvidersValueAutoModelsItemRoutes {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigPatchEnterpriseProvidersValueAutoModelsItemRoutes")
+            .field("large", &self.large)
+            .field("medium", &self.medium)
+            .field("small", &self.small)
+            .finish_non_exhaustive()
+    }
+}
 
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigPatchEnterpriseProvidersValueAutoModelsItemLanguageRoutesValue {
     #[doc = "Large/capable model used for main, deepModel, best, and fallback calls."]
     pub large: String,
@@ -392,11 +725,36 @@ pub struct ConfigPatchEnterpriseProvidersValueAutoModelsItemLanguageRoutesValue 
     pub medium: Option<String>,
     #[doc = "Small/fast model used for smallModel-equivalent calls."]
     pub small: String,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigPatchEnterpriseProvidersValueAutoModelsItemLanguageRoutesValue::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
 }
+impl ConfigPatchEnterpriseProvidersValueAutoModelsItemLanguageRoutesValue {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &["large", "medium", "small"],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for ConfigPatchEnterpriseProvidersValueAutoModelsItemLanguageRoutesValue {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigPatchEnterpriseProvidersValueAutoModelsItemLanguageRoutesValue")
+            .field("large", &self.large)
+            .field("medium", &self.medium)
+            .field("small", &self.small)
+            .finish_non_exhaustive()
+    }
+}
 
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigPatchEnterpriseProvidersValueAutoModelsItem {
     #[doc = "Logical auto model identifier shown in model pickers."]
     pub id: String,
@@ -421,8 +779,34 @@ pub struct ConfigPatchEnterpriseProvidersValueAutoModelsItem {
             ConfigPatchEnterpriseProvidersValueAutoModelsItemLanguageRoutesValue,
         >,
     >,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigPatchEnterpriseProvidersValueAutoModelsItem::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
+}
+impl ConfigPatchEnterpriseProvidersValueAutoModelsItem {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &["id", "label", "routes", "languageRoutes"],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for ConfigPatchEnterpriseProvidersValueAutoModelsItem {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigPatchEnterpriseProvidersValueAutoModelsItem")
+            .field("id", &self.id)
+            .field("label", &self.label)
+            .field("routes", &self.routes)
+            .field("language_routes", &self.language_routes)
+            .finish_non_exhaustive()
+    }
 }
 
 #[doc = "Persisted effort level for supported models."]
@@ -438,7 +822,7 @@ pub enum ConfigPatchEnterpriseProvidersValueEffortLevel {
     Max,
 }
 
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigPatchEnterpriseProvidersValueModelCapabilitiesValue {
     #[doc = "Context window size (input tokens) for this model."]
     #[serde(
@@ -456,11 +840,35 @@ pub struct ConfigPatchEnterpriseProvidersValueModelCapabilitiesValue {
         deserialize_with = "crate::openapi_support::present"
     )]
     pub max_output_tokens: Option<i64>,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigPatchEnterpriseProvidersValueModelCapabilitiesValue::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
 }
+impl ConfigPatchEnterpriseProvidersValueModelCapabilitiesValue {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &["contextWindow", "maxOutputTokens"],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for ConfigPatchEnterpriseProvidersValueModelCapabilitiesValue {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigPatchEnterpriseProvidersValueModelCapabilitiesValue")
+            .field("context_window", &self.context_window)
+            .field("max_output_tokens", &self.max_output_tokens)
+            .finish_non_exhaustive()
+    }
+}
 
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigPatchEnterpriseProvidersValue {
     #[doc = "Enterprise provider identity. Use \"deepseek\", \"gpt\", or \"minimax\" to enable provider-specific OpenAI-compatible behavior."]
     #[serde(
@@ -662,8 +1070,88 @@ pub struct ConfigPatchEnterpriseProvidersValue {
         deserialize_with = "crate::openapi_support::present"
     )]
     pub strip_enable_thinking_for_custom_model: Option<bool>,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigPatchEnterpriseProvidersValue::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
+}
+impl ConfigPatchEnterpriseProvidersValue {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &[
+                "provider",
+                "protocol",
+                "disabled",
+                "apiBaseUrl",
+                "anthropicBaseUrl",
+                "apiKey",
+                "encryptedApiKey",
+                "mainModel",
+                "smallModel",
+                "deepModel",
+                "vlModel",
+                "autoModels",
+                "temperature",
+                "topP",
+                "frequencyPenalty",
+                "presencePenalty",
+                "alwaysThinkingEnabled",
+                "disableSubagentThinking",
+                "preserveOpenAICompatibleCacheControl",
+                "preserveOpenAICompatibleCacheControlModels",
+                "effortLevel",
+                "modelCapabilities",
+                "headers",
+                "passthroughMetadata",
+                "stripEnableThinkingForCustomModel",
+            ],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for ConfigPatchEnterpriseProvidersValue {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigPatchEnterpriseProvidersValue")
+            .field("provider", &self.provider)
+            .field("protocol", &self.protocol)
+            .field("disabled", &self.disabled)
+            .field("api_base_url", &self.api_base_url)
+            .field("anthropic_base_url", &self.anthropic_base_url)
+            .field("encrypted_api_key", &self.encrypted_api_key)
+            .field("main_model", &self.main_model)
+            .field("small_model", &self.small_model)
+            .field("deep_model", &self.deep_model)
+            .field("vl_model", &self.vl_model)
+            .field("auto_models", &self.auto_models)
+            .field("temperature", &self.temperature)
+            .field("top_p", &self.top_p)
+            .field("frequency_penalty", &self.frequency_penalty)
+            .field("presence_penalty", &self.presence_penalty)
+            .field("always_thinking_enabled", &self.always_thinking_enabled)
+            .field("disable_subagent_thinking", &self.disable_subagent_thinking)
+            .field(
+                "preserve_open_ai_compatible_cache_control",
+                &self.preserve_open_ai_compatible_cache_control,
+            )
+            .field(
+                "preserve_open_ai_compatible_cache_control_models",
+                &self.preserve_open_ai_compatible_cache_control_models,
+            )
+            .field("effort_level", &self.effort_level)
+            .field("model_capabilities", &self.model_capabilities)
+            .field("passthrough_metadata", &self.passthrough_metadata)
+            .field(
+                "strip_enable_thinking_for_custom_model",
+                &self.strip_enable_thinking_for_custom_model,
+            )
+            .finish_non_exhaustive()
+    }
 }
 
 #[doc = "Enterprise plugin network policy mode. Defaults to closed."]
@@ -678,7 +1166,7 @@ pub enum ConfigPatchEnterprisePluginNetworkPolicyMode {
 }
 
 #[doc = "Plugin-specific enterprise network policy."]
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigPatchEnterprisePluginNetworkPolicy {
     #[doc = "Enterprise plugin network policy mode. Defaults to closed."]
     #[serde(
@@ -695,19 +1183,61 @@ pub struct ConfigPatchEnterprisePluginNetworkPolicy {
         deserialize_with = "crate::openapi_support::present"
     )]
     pub allowed_hosts: Option<Vec<String>>,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigPatchEnterprisePluginNetworkPolicy::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
+}
+impl ConfigPatchEnterprisePluginNetworkPolicy {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &["mode", "allowedHosts"],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for ConfigPatchEnterprisePluginNetworkPolicy {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigPatchEnterprisePluginNetworkPolicy")
+            .field("mode", &self.mode)
+            .field("allowed_hosts", &self.allowed_hosts)
+            .finish_non_exhaustive()
+    }
 }
 
 #[doc = "IDaaS authentication configuration overrides. QR code login API endpoints default to production values; use env vars IDAAS_QR_CODE_API_HOST/IDAAS_QR_CODE_API_BASE_PATH for emergency override."]
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigPatchEnterpriseIdaas {
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigPatchEnterpriseIdaas::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
+}
+impl ConfigPatchEnterpriseIdaas {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(fields, &[], serializer)
+    }
+}
+impl ::std::fmt::Debug for ConfigPatchEnterpriseIdaas {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigPatchEnterpriseIdaas")
+            .finish_non_exhaustive()
+    }
 }
 
 #[doc = "Enterprise runtime configuration overrides."]
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigPatchEnterprise {
     #[doc = "Enterprise provider identity. Use \"deepseek\", \"gpt\", or \"minimax\" to enable provider-specific OpenAI-compatible behavior."]
     #[serde(
@@ -944,11 +1474,101 @@ pub struct ConfigPatchEnterprise {
         deserialize_with = "crate::openapi_support::present"
     )]
     pub idaas: Option<ConfigPatchEnterpriseIdaas>,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigPatchEnterprise::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
 }
+impl ConfigPatchEnterprise {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &[
+                "provider",
+                "protocol",
+                "disabled",
+                "apiBaseUrl",
+                "anthropicBaseUrl",
+                "apiKey",
+                "encryptedApiKey",
+                "mainModel",
+                "smallModel",
+                "deepModel",
+                "vlModel",
+                "autoModels",
+                "temperature",
+                "topP",
+                "frequencyPenalty",
+                "presencePenalty",
+                "alwaysThinkingEnabled",
+                "disableSubagentThinking",
+                "preserveOpenAICompatibleCacheControl",
+                "preserveOpenAICompatibleCacheControlModels",
+                "effortLevel",
+                "modelCapabilities",
+                "headers",
+                "passthroughMetadata",
+                "stripEnableThinkingForCustomModel",
+                "activeProvider",
+                "activeProviders",
+                "providers",
+                "pluginNetworkPolicy",
+                "idaas",
+            ],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for ConfigPatchEnterprise {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigPatchEnterprise")
+            .field("provider", &self.provider)
+            .field("protocol", &self.protocol)
+            .field("disabled", &self.disabled)
+            .field("api_base_url", &self.api_base_url)
+            .field("anthropic_base_url", &self.anthropic_base_url)
+            .field("encrypted_api_key", &self.encrypted_api_key)
+            .field("main_model", &self.main_model)
+            .field("small_model", &self.small_model)
+            .field("deep_model", &self.deep_model)
+            .field("vl_model", &self.vl_model)
+            .field("auto_models", &self.auto_models)
+            .field("temperature", &self.temperature)
+            .field("top_p", &self.top_p)
+            .field("frequency_penalty", &self.frequency_penalty)
+            .field("presence_penalty", &self.presence_penalty)
+            .field("always_thinking_enabled", &self.always_thinking_enabled)
+            .field("disable_subagent_thinking", &self.disable_subagent_thinking)
+            .field(
+                "preserve_open_ai_compatible_cache_control",
+                &self.preserve_open_ai_compatible_cache_control,
+            )
+            .field(
+                "preserve_open_ai_compatible_cache_control_models",
+                &self.preserve_open_ai_compatible_cache_control_models,
+            )
+            .field("effort_level", &self.effort_level)
+            .field("model_capabilities", &self.model_capabilities)
+            .field("passthrough_metadata", &self.passthrough_metadata)
+            .field(
+                "strip_enable_thinking_for_custom_model",
+                &self.strip_enable_thinking_for_custom_model,
+            )
+            .field("active_provider", &self.active_provider)
+            .field("active_providers", &self.active_providers)
+            .field("providers", &self.providers)
+            .field("plugin_network_policy", &self.plugin_network_policy)
+            .field("idaas", &self.idaas)
+            .finish_non_exhaustive()
+    }
+}
 
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigPatchAllowedMcpServersItem {
     #[doc = "Name of the MCP server that is users are allowed to configure"]
     #[serde(
@@ -974,11 +1594,36 @@ pub struct ConfigPatchAllowedMcpServersItem {
         deserialize_with = "crate::openapi_support::present"
     )]
     pub server_url: Option<String>,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigPatchAllowedMcpServersItem::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
 }
+impl ConfigPatchAllowedMcpServersItem {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &["serverName", "serverCommand", "serverUrl"],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for ConfigPatchAllowedMcpServersItem {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigPatchAllowedMcpServersItem")
+            .field("server_name", &self.server_name)
+            .field("server_command", &self.server_command)
+            .field("server_url", &self.server_url)
+            .finish_non_exhaustive()
+    }
+}
 
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigPatchDeniedMcpServersItem {
     #[doc = "Name of the MCP server that is explicitly blocked"]
     #[serde(
@@ -1004,8 +1649,33 @@ pub struct ConfigPatchDeniedMcpServersItem {
         deserialize_with = "crate::openapi_support::present"
     )]
     pub server_url: Option<String>,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigPatchDeniedMcpServersItem::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
+}
+impl ConfigPatchDeniedMcpServersItem {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &["serverName", "serverCommand", "serverUrl"],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for ConfigPatchDeniedMcpServersItem {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigPatchDeniedMcpServersItem")
+            .field("server_name", &self.server_name)
+            .field("server_command", &self.server_command)
+            .field("server_url", &self.server_url)
+            .finish_non_exhaustive()
+    }
 }
 
 #[doc = "Shell interpreter. 'bash' uses your $SHELL (bash/zsh/sh); 'powershell' uses pwsh. Defaults to bash."]
@@ -1024,7 +1694,7 @@ pub enum ConfigPatchHooksValueItemHooksItemCommandType {
     Command,
 }
 
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigPatchHooksValueItemHooksItemCommand {
     #[doc = "If true, hook runs in background and wakes the model on exit code 2 (blocking error). Implies async."]
     #[serde(
@@ -1099,8 +1769,53 @@ pub struct ConfigPatchHooksValueItemHooksItemCommand {
     #[doc = "Shell command hook type"]
     #[serde(rename = "type")]
     pub field_type: ConfigPatchHooksValueItemHooksItemCommandType,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigPatchHooksValueItemHooksItemCommand::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
+}
+impl ConfigPatchHooksValueItemHooksItemCommand {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &[
+                "asyncRewake",
+                "async",
+                "once",
+                "statusMessage",
+                "timeout",
+                "shell",
+                "commandPowershell",
+                "if",
+                "id",
+                "command",
+                "type",
+            ],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for ConfigPatchHooksValueItemHooksItemCommand {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigPatchHooksValueItemHooksItemCommand")
+            .field("async_rewake", &self.async_rewake)
+            .field("field_async", &self.field_async)
+            .field("once", &self.once)
+            .field("status_message", &self.status_message)
+            .field("timeout", &self.timeout)
+            .field("shell", &self.shell)
+            .field("command_powershell", &self.command_powershell)
+            .field("field_if", &self.field_if)
+            .field("id", &self.id)
+            .field("command", &self.command)
+            .field("field_type", &self.field_type)
+            .finish_non_exhaustive()
+    }
 }
 
 #[doc = "LLM prompt hook type"]
@@ -1110,7 +1825,7 @@ pub enum ConfigPatchHooksValueItemHooksItemPromptType {
     Prompt,
 }
 
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigPatchHooksValueItemHooksItemPrompt {
     #[doc = "If true, hook runs once and is removed after execution"]
     #[serde(
@@ -1161,8 +1876,47 @@ pub struct ConfigPatchHooksValueItemHooksItemPrompt {
     #[doc = "LLM prompt hook type"]
     #[serde(rename = "type")]
     pub field_type: ConfigPatchHooksValueItemHooksItemPromptType,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigPatchHooksValueItemHooksItemPrompt::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
+}
+impl ConfigPatchHooksValueItemHooksItemPrompt {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &[
+                "once",
+                "statusMessage",
+                "model",
+                "timeout",
+                "if",
+                "id",
+                "prompt",
+                "type",
+            ],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for ConfigPatchHooksValueItemHooksItemPrompt {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigPatchHooksValueItemHooksItemPrompt")
+            .field("once", &self.once)
+            .field("status_message", &self.status_message)
+            .field("model", &self.model)
+            .field("timeout", &self.timeout)
+            .field("field_if", &self.field_if)
+            .field("id", &self.id)
+            .field("prompt", &self.prompt)
+            .field("field_type", &self.field_type)
+            .finish_non_exhaustive()
+    }
 }
 
 #[doc = "Agentic verifier hook type"]
@@ -1172,7 +1926,7 @@ pub enum ConfigPatchHooksValueItemHooksItemAgentType {
     Agent,
 }
 
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigPatchHooksValueItemHooksItemAgent {
     #[doc = "If true, hook runs once and is removed after execution"]
     #[serde(
@@ -1223,8 +1977,47 @@ pub struct ConfigPatchHooksValueItemHooksItemAgent {
     #[doc = "Agentic verifier hook type"]
     #[serde(rename = "type")]
     pub field_type: ConfigPatchHooksValueItemHooksItemAgentType,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigPatchHooksValueItemHooksItemAgent::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
+}
+impl ConfigPatchHooksValueItemHooksItemAgent {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &[
+                "once",
+                "statusMessage",
+                "model",
+                "timeout",
+                "if",
+                "id",
+                "prompt",
+                "type",
+            ],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for ConfigPatchHooksValueItemHooksItemAgent {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigPatchHooksValueItemHooksItemAgent")
+            .field("once", &self.once)
+            .field("status_message", &self.status_message)
+            .field("model", &self.model)
+            .field("timeout", &self.timeout)
+            .field("field_if", &self.field_if)
+            .field("id", &self.id)
+            .field("prompt", &self.prompt)
+            .field("field_type", &self.field_type)
+            .finish_non_exhaustive()
+    }
 }
 
 #[doc = "HTTP hook type"]
@@ -1234,7 +2027,7 @@ pub enum ConfigPatchHooksValueItemHooksItemHttpType {
     Http,
 }
 
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigPatchHooksValueItemHooksItemHttp {
     #[doc = "If true, hook runs once and is removed after execution"]
     #[serde(
@@ -1293,8 +2086,48 @@ pub struct ConfigPatchHooksValueItemHooksItemHttp {
     #[doc = "HTTP hook type"]
     #[serde(rename = "type")]
     pub field_type: ConfigPatchHooksValueItemHooksItemHttpType,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigPatchHooksValueItemHooksItemHttp::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
+}
+impl ConfigPatchHooksValueItemHooksItemHttp {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &[
+                "once",
+                "statusMessage",
+                "allowedEnvVars",
+                "headers",
+                "timeout",
+                "if",
+                "id",
+                "url",
+                "type",
+            ],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for ConfigPatchHooksValueItemHooksItemHttp {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigPatchHooksValueItemHooksItemHttp")
+            .field("once", &self.once)
+            .field("status_message", &self.status_message)
+            .field("allowed_env_vars", &self.allowed_env_vars)
+            .field("timeout", &self.timeout)
+            .field("field_if", &self.field_if)
+            .field("id", &self.id)
+            .field("url", &self.url)
+            .field("field_type", &self.field_type)
+            .finish_non_exhaustive()
+    }
 }
 
 #[doc = "MCP tool hook type - calls a connected MCP server tool"]
@@ -1304,7 +2137,7 @@ pub enum ConfigPatchHooksValueItemHooksItemMcpToolType {
     McpTool,
 }
 
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigPatchHooksValueItemHooksItemMcpTool {
     #[doc = "If true, hook runs once and is removed after execution"]
     #[serde(
@@ -1357,8 +2190,49 @@ pub struct ConfigPatchHooksValueItemHooksItemMcpTool {
     #[doc = "MCP tool hook type - calls a connected MCP server tool"]
     #[serde(rename = "type")]
     pub field_type: ConfigPatchHooksValueItemHooksItemMcpToolType,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigPatchHooksValueItemHooksItemMcpTool::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
+}
+impl ConfigPatchHooksValueItemHooksItemMcpTool {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &[
+                "once",
+                "statusMessage",
+                "timeout",
+                "if",
+                "id",
+                "input",
+                "tool",
+                "server",
+                "type",
+            ],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for ConfigPatchHooksValueItemHooksItemMcpTool {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigPatchHooksValueItemHooksItemMcpTool")
+            .field("once", &self.once)
+            .field("status_message", &self.status_message)
+            .field("timeout", &self.timeout)
+            .field("field_if", &self.field_if)
+            .field("id", &self.id)
+            .field("input", &self.input)
+            .field("tool", &self.tool)
+            .field("server", &self.server)
+            .field("field_type", &self.field_type)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
@@ -1371,7 +2245,7 @@ pub enum ConfigPatchHooksValueItemHooksItem {
     McpTool(ConfigPatchHooksValueItemHooksItemMcpTool),
 }
 
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigPatchHooksValueItem {
     #[doc = "List of hooks to execute when the matcher matches"]
     pub hooks: Vec<ConfigPatchHooksValueItemHooksItem>,
@@ -1382,12 +2256,36 @@ pub struct ConfigPatchHooksValueItem {
         deserialize_with = "crate::openapi_support::present"
     )]
     pub matcher: Option<String>,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigPatchHooksValueItem::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
+}
+impl ConfigPatchHooksValueItem {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &["hooks", "matcher"],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for ConfigPatchHooksValueItem {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigPatchHooksValueItem")
+            .field("hooks", &self.hooks)
+            .field("matcher", &self.matcher)
+            .finish_non_exhaustive()
+    }
 }
 
 #[doc = "Git worktree configuration for --worktree flag."]
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigPatchWorktree {
     #[doc = "Directories to symlink from main repository to worktrees to avoid disk bloat. Must be explicitly configured - no directories are symlinked by default. Common examples: \"node_modules\", \".cache\", \".bin\""]
     #[serde(
@@ -1413,21 +2311,69 @@ pub struct ConfigPatchWorktree {
         deserialize_with = "crate::openapi_support::present"
     )]
     pub base_branch: Option<String>,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigPatchWorktree::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
+}
+impl ConfigPatchWorktree {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &["symlinkDirectories", "sparsePaths", "baseBranch"],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for ConfigPatchWorktree {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigPatchWorktree")
+            .field("symlink_directories", &self.symlink_directories)
+            .field("sparse_paths", &self.sparse_paths)
+            .field("base_branch", &self.base_branch)
+            .finish_non_exhaustive()
+    }
 }
 
 #[doc = "Override WinPet hook endpoint discovery."]
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigPatchWinpetEndpoint {
     pub port: i64,
     pub token: String,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigPatchWinpetEndpoint::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
+}
+impl ConfigPatchWinpetEndpoint {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &["port", "token"],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for ConfigPatchWinpetEndpoint {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigPatchWinpetEndpoint")
+            .field("port", &self.port)
+            .finish_non_exhaustive()
+    }
 }
 
 #[doc = "WinPet desktop companion integration."]
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigPatchWinpet {
     #[doc = "Enable WinPet desktop companion integration. Default: true when installed."]
     #[serde(
@@ -1443,8 +2389,32 @@ pub struct ConfigPatchWinpet {
         deserialize_with = "crate::openapi_support::present"
     )]
     pub endpoint: Option<ConfigPatchWinpetEndpoint>,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigPatchWinpet::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
+}
+impl ConfigPatchWinpet {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &["enabled", "endpoint"],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for ConfigPatchWinpet {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigPatchWinpet")
+            .field("enabled", &self.enabled)
+            .field("endpoint", &self.endpoint)
+            .finish_non_exhaustive()
+    }
 }
 
 #[doc = "Default shell for input-box ! commands. Defaults to 'bash' on all platforms (no Windows auto-flip)."]
@@ -1483,7 +2453,7 @@ pub enum ConfigPatchStatusLineType {
 }
 
 #[doc = "Custom status line display configuration"]
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigPatchStatusLine {
     #[serde(rename = "type")]
     pub field_type: ConfigPatchStatusLineType,
@@ -1494,8 +2464,33 @@ pub struct ConfigPatchStatusLine {
         deserialize_with = "crate::openapi_support::present"
     )]
     pub padding: Option<f64>,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigPatchStatusLine::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
+}
+impl ConfigPatchStatusLine {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &["type", "command", "padding"],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for ConfigPatchStatusLine {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigPatchStatusLine")
+            .field("field_type", &self.field_type)
+            .field("command", &self.command)
+            .field("padding", &self.padding)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
@@ -1519,7 +2514,7 @@ pub enum ConfigPatchExtraKnownMarketplacesValueSourceSettingsPluginsItemSourceGi
 }
 
 #[doc = "Plugin located in a subdirectory of a larger repository (monorepo). Only the specified subdirectory is materialized; the rest of the repo is not downloaded."]
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigPatchExtraKnownMarketplacesValueSourceSettingsPluginsItemSourceGitSubdir {
     pub source:
         ConfigPatchExtraKnownMarketplacesValueSourceSettingsPluginsItemSourceGitSubdirSource,
@@ -1542,8 +2537,39 @@ pub struct ConfigPatchExtraKnownMarketplacesValueSourceSettingsPluginsItemSource
         deserialize_with = "crate::openapi_support::present"
     )]
     pub sha: Option<String>,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigPatchExtraKnownMarketplacesValueSourceSettingsPluginsItemSourceGitSubdir::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
+}
+impl ConfigPatchExtraKnownMarketplacesValueSourceSettingsPluginsItemSourceGitSubdir {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &["source", "url", "path", "ref", "sha"],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug
+    for ConfigPatchExtraKnownMarketplacesValueSourceSettingsPluginsItemSourceGitSubdir
+{
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct(
+                "ConfigPatchExtraKnownMarketplacesValueSourceSettingsPluginsItemSourceGitSubdir",
+            )
+            .field("source", &self.source)
+            .field("url", &self.url)
+            .field("path", &self.path)
+            .field("field_ref", &self.field_ref)
+            .field("sha", &self.sha)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
@@ -1552,7 +2578,7 @@ pub enum ConfigPatchExtraKnownMarketplacesValueSourceSettingsPluginsItemSourceGi
     Github,
 }
 
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigPatchExtraKnownMarketplacesValueSourceSettingsPluginsItemSourceGithub {
     pub source: ConfigPatchExtraKnownMarketplacesValueSourceSettingsPluginsItemSourceGithubSource,
     #[doc = "GitHub repository in owner/repo format"]
@@ -1572,8 +2598,38 @@ pub struct ConfigPatchExtraKnownMarketplacesValueSourceSettingsPluginsItemSource
         deserialize_with = "crate::openapi_support::present"
     )]
     pub sha: Option<String>,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigPatchExtraKnownMarketplacesValueSourceSettingsPluginsItemSourceGithub::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
+}
+impl ConfigPatchExtraKnownMarketplacesValueSourceSettingsPluginsItemSourceGithub {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &["source", "repo", "ref", "sha"],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug
+    for ConfigPatchExtraKnownMarketplacesValueSourceSettingsPluginsItemSourceGithub
+{
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct(
+                "ConfigPatchExtraKnownMarketplacesValueSourceSettingsPluginsItemSourceGithub",
+            )
+            .field("source", &self.source)
+            .field("repo", &self.repo)
+            .field("field_ref", &self.field_ref)
+            .field("sha", &self.sha)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
@@ -1582,7 +2638,7 @@ pub enum ConfigPatchExtraKnownMarketplacesValueSourceSettingsPluginsItemSourceUr
     Url,
 }
 
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigPatchExtraKnownMarketplacesValueSourceSettingsPluginsItemSourceUrl {
     pub source: ConfigPatchExtraKnownMarketplacesValueSourceSettingsPluginsItemSourceUrlSource,
     #[doc = "Full git repository URL (https:// or git@)"]
@@ -1602,8 +2658,38 @@ pub struct ConfigPatchExtraKnownMarketplacesValueSourceSettingsPluginsItemSource
         deserialize_with = "crate::openapi_support::present"
     )]
     pub sha: Option<String>,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigPatchExtraKnownMarketplacesValueSourceSettingsPluginsItemSourceUrl::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
+}
+impl ConfigPatchExtraKnownMarketplacesValueSourceSettingsPluginsItemSourceUrl {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &["source", "url", "ref", "sha"],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug
+    for ConfigPatchExtraKnownMarketplacesValueSourceSettingsPluginsItemSourceUrl
+{
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct(
+                "ConfigPatchExtraKnownMarketplacesValueSourceSettingsPluginsItemSourceUrl",
+            )
+            .field("source", &self.source)
+            .field("url", &self.url)
+            .field("field_ref", &self.field_ref)
+            .field("sha", &self.sha)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
@@ -1613,7 +2699,7 @@ pub enum ConfigPatchExtraKnownMarketplacesValueSourceSettingsPluginsItemSourcePi
 }
 
 #[doc = "Python package as plugin source"]
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigPatchExtraKnownMarketplacesValueSourceSettingsPluginsItemSourcePip {
     pub source: ConfigPatchExtraKnownMarketplacesValueSourceSettingsPluginsItemSourcePipSource,
     #[doc = "Python package name as it appears on PyPI"]
@@ -1632,8 +2718,38 @@ pub struct ConfigPatchExtraKnownMarketplacesValueSourceSettingsPluginsItemSource
         deserialize_with = "crate::openapi_support::present"
     )]
     pub registry: Option<String>,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigPatchExtraKnownMarketplacesValueSourceSettingsPluginsItemSourcePip::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
+}
+impl ConfigPatchExtraKnownMarketplacesValueSourceSettingsPluginsItemSourcePip {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &["source", "package", "version", "registry"],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug
+    for ConfigPatchExtraKnownMarketplacesValueSourceSettingsPluginsItemSourcePip
+{
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct(
+                "ConfigPatchExtraKnownMarketplacesValueSourceSettingsPluginsItemSourcePip",
+            )
+            .field("source", &self.source)
+            .field("package", &self.package)
+            .field("version", &self.version)
+            .field("registry", &self.registry)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
@@ -1643,7 +2759,7 @@ pub enum ConfigPatchExtraKnownMarketplacesValueSourceSettingsPluginsItemSourceNp
 }
 
 #[doc = "NPM package as plugin source"]
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigPatchExtraKnownMarketplacesValueSourceSettingsPluginsItemSourceNpm {
     pub source: ConfigPatchExtraKnownMarketplacesValueSourceSettingsPluginsItemSourceNpmSource,
     #[doc = "Package name (or url, or local path, or anything else that can be passed to `npm` as a package)"]
@@ -1662,8 +2778,38 @@ pub struct ConfigPatchExtraKnownMarketplacesValueSourceSettingsPluginsItemSource
         deserialize_with = "crate::openapi_support::present"
     )]
     pub registry: Option<String>,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigPatchExtraKnownMarketplacesValueSourceSettingsPluginsItemSourceNpm::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
+}
+impl ConfigPatchExtraKnownMarketplacesValueSourceSettingsPluginsItemSourceNpm {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &["source", "package", "version", "registry"],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug
+    for ConfigPatchExtraKnownMarketplacesValueSourceSettingsPluginsItemSourceNpm
+{
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct(
+                "ConfigPatchExtraKnownMarketplacesValueSourceSettingsPluginsItemSourceNpm",
+            )
+            .field("source", &self.source)
+            .field("package", &self.package)
+            .field("version", &self.version)
+            .field("registry", &self.registry)
+            .finish_non_exhaustive()
+    }
 }
 
 #[doc = "Where to fetch the plugin from. Must be a remote source — relative paths have no marketplace repository to resolve against."]
@@ -1678,7 +2824,7 @@ pub enum ConfigPatchExtraKnownMarketplacesValueSourceSettingsPluginsItemSource {
     Variant6(String),
 }
 
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigPatchExtraKnownMarketplacesValueSourceSettingsPluginsItem {
     #[serde(
         default,
@@ -1702,11 +2848,38 @@ pub struct ConfigPatchExtraKnownMarketplacesValueSourceSettingsPluginsItem {
         deserialize_with = "crate::openapi_support::present"
     )]
     pub description: Option<String>,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigPatchExtraKnownMarketplacesValueSourceSettingsPluginsItem::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
 }
+impl ConfigPatchExtraKnownMarketplacesValueSourceSettingsPluginsItem {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &["strict", "version", "source", "name", "description"],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for ConfigPatchExtraKnownMarketplacesValueSourceSettingsPluginsItem {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigPatchExtraKnownMarketplacesValueSourceSettingsPluginsItem")
+            .field("strict", &self.strict)
+            .field("version", &self.version)
+            .field("source", &self.source)
+            .field("name", &self.name)
+            .field("description", &self.description)
+            .finish_non_exhaustive()
+    }
+}
 
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigPatchExtraKnownMarketplacesValueSourceSettingsOwner {
     #[doc = "Display name of the plugin author or organization"]
     pub name: String,
@@ -1724,12 +2897,37 @@ pub struct ConfigPatchExtraKnownMarketplacesValueSourceSettingsOwner {
         deserialize_with = "crate::openapi_support::present"
     )]
     pub email: Option<String>,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigPatchExtraKnownMarketplacesValueSourceSettingsOwner::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
+}
+impl ConfigPatchExtraKnownMarketplacesValueSourceSettingsOwner {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &["name", "url", "email"],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for ConfigPatchExtraKnownMarketplacesValueSourceSettingsOwner {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigPatchExtraKnownMarketplacesValueSourceSettingsOwner")
+            .field("name", &self.name)
+            .field("url", &self.url)
+            .field("email", &self.email)
+            .finish_non_exhaustive()
+    }
 }
 
 #[doc = "Inline marketplace manifest defined directly in settings.json. The reconciler writes a synthetic marketplace.json to the cache; diffMarketplaces detects edits via isEqual on the stored source (the plugins array is inside this object, so edits surface as sourceChanged)."]
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigPatchExtraKnownMarketplacesValueSourceSettings {
     pub source: ConfigPatchExtraKnownMarketplacesValueSourceSettingsSource,
     #[doc = "Marketplace name. Must match the extraKnownMarketplaces key (enforced); the synthetic manifest is written under this name. Same validation as PluginMarketplaceSchema plus reserved-name rejection — validateOfficialNameSource runs after the disk write, too late to clean up."]
@@ -1742,8 +2940,34 @@ pub struct ConfigPatchExtraKnownMarketplacesValueSourceSettings {
         deserialize_with = "crate::openapi_support::present"
     )]
     pub owner: Option<ConfigPatchExtraKnownMarketplacesValueSourceSettingsOwner>,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigPatchExtraKnownMarketplacesValueSourceSettings::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
+}
+impl ConfigPatchExtraKnownMarketplacesValueSourceSettings {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &["source", "name", "plugins", "owner"],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for ConfigPatchExtraKnownMarketplacesValueSourceSettings {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigPatchExtraKnownMarketplacesValueSourceSettings")
+            .field("source", &self.source)
+            .field("name", &self.name)
+            .field("plugins", &self.plugins)
+            .field("owner", &self.owner)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
@@ -1752,7 +2976,7 @@ pub enum ConfigPatchExtraKnownMarketplacesValueSourceUrlSource {
     Url,
 }
 
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigPatchExtraKnownMarketplacesValueSourceUrl {
     pub source: ConfigPatchExtraKnownMarketplacesValueSourceUrlSource,
     #[doc = "Direct URL to marketplace.json file"]
@@ -1764,8 +2988,32 @@ pub struct ConfigPatchExtraKnownMarketplacesValueSourceUrl {
         deserialize_with = "crate::openapi_support::present"
     )]
     pub headers: Option<::std::collections::BTreeMap<String, String>>,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigPatchExtraKnownMarketplacesValueSourceUrl::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
+}
+impl ConfigPatchExtraKnownMarketplacesValueSourceUrl {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &["source", "url", "headers"],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for ConfigPatchExtraKnownMarketplacesValueSourceUrl {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigPatchExtraKnownMarketplacesValueSourceUrl")
+            .field("source", &self.source)
+            .field("url", &self.url)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
@@ -1774,14 +3022,38 @@ pub enum ConfigPatchExtraKnownMarketplacesValueSourcePathPatternSource {
     PathPattern,
 }
 
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigPatchExtraKnownMarketplacesValueSourcePathPattern {
     pub source: ConfigPatchExtraKnownMarketplacesValueSourcePathPatternSource,
     #[doc = "Regex pattern matched against the .path field of file and directory sources. Use in strictKnownMarketplaces to allow filesystem-based marketplaces alongside hostPattern restrictions for network sources. Use \".*\" to allow all filesystem paths, or a narrower pattern (e.g., \"^/opt/approved/\") to restrict to specific directories."]
     #[serde(rename = "pathPattern")]
     pub path_pattern: String,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigPatchExtraKnownMarketplacesValueSourcePathPattern::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
+}
+impl ConfigPatchExtraKnownMarketplacesValueSourcePathPattern {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &["source", "pathPattern"],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for ConfigPatchExtraKnownMarketplacesValueSourcePathPattern {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigPatchExtraKnownMarketplacesValueSourcePathPattern")
+            .field("source", &self.source)
+            .field("path_pattern", &self.path_pattern)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
@@ -1790,14 +3062,38 @@ pub enum ConfigPatchExtraKnownMarketplacesValueSourceHostPatternSource {
     HostPattern,
 }
 
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigPatchExtraKnownMarketplacesValueSourceHostPattern {
     pub source: ConfigPatchExtraKnownMarketplacesValueSourceHostPatternSource,
     #[doc = "Regex pattern to match the host/domain extracted from any marketplace source type. For github sources, matches against \"github.com\". For git sources (SSH or HTTPS), extracts the hostname from the URL. Use in strictKnownMarketplaces to allow all marketplaces from a specific host (e.g., \"^github\\.mycompany\\.com$\")."]
     #[serde(rename = "hostPattern")]
     pub host_pattern: String,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigPatchExtraKnownMarketplacesValueSourceHostPattern::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
+}
+impl ConfigPatchExtraKnownMarketplacesValueSourceHostPattern {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &["source", "hostPattern"],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for ConfigPatchExtraKnownMarketplacesValueSourceHostPattern {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigPatchExtraKnownMarketplacesValueSourceHostPattern")
+            .field("source", &self.source)
+            .field("host_pattern", &self.host_pattern)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
@@ -1806,7 +3102,7 @@ pub enum ConfigPatchExtraKnownMarketplacesValueSourceGitSource {
     Git,
 }
 
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigPatchExtraKnownMarketplacesValueSourceGit {
     pub source: ConfigPatchExtraKnownMarketplacesValueSourceGitSource,
     #[doc = "Full git repository URL"]
@@ -1834,8 +3130,35 @@ pub struct ConfigPatchExtraKnownMarketplacesValueSourceGit {
         deserialize_with = "crate::openapi_support::present"
     )]
     pub sparse_paths: Option<Vec<String>>,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigPatchExtraKnownMarketplacesValueSourceGit::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
+}
+impl ConfigPatchExtraKnownMarketplacesValueSourceGit {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &["source", "url", "ref", "path", "sparsePaths"],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for ConfigPatchExtraKnownMarketplacesValueSourceGit {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigPatchExtraKnownMarketplacesValueSourceGit")
+            .field("source", &self.source)
+            .field("url", &self.url)
+            .field("field_ref", &self.field_ref)
+            .field("path", &self.path)
+            .field("sparse_paths", &self.sparse_paths)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
@@ -1844,7 +3167,7 @@ pub enum ConfigPatchExtraKnownMarketplacesValueSourceGithubSource {
     Github,
 }
 
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigPatchExtraKnownMarketplacesValueSourceGithub {
     pub source: ConfigPatchExtraKnownMarketplacesValueSourceGithubSource,
     #[doc = "GitHub repository in owner/repo format"]
@@ -1872,8 +3195,35 @@ pub struct ConfigPatchExtraKnownMarketplacesValueSourceGithub {
         deserialize_with = "crate::openapi_support::present"
     )]
     pub sparse_paths: Option<Vec<String>>,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigPatchExtraKnownMarketplacesValueSourceGithub::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
+}
+impl ConfigPatchExtraKnownMarketplacesValueSourceGithub {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &["source", "repo", "ref", "path", "sparsePaths"],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for ConfigPatchExtraKnownMarketplacesValueSourceGithub {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigPatchExtraKnownMarketplacesValueSourceGithub")
+            .field("source", &self.source)
+            .field("repo", &self.repo)
+            .field("field_ref", &self.field_ref)
+            .field("path", &self.path)
+            .field("sparse_paths", &self.sparse_paths)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
@@ -1882,13 +3232,37 @@ pub enum ConfigPatchExtraKnownMarketplacesValueSourceDirectorySource {
     Directory,
 }
 
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigPatchExtraKnownMarketplacesValueSourceDirectory {
     pub source: ConfigPatchExtraKnownMarketplacesValueSourceDirectorySource,
     #[doc = "Local directory containing .cac-plugin/marketplace.json"]
     pub path: String,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigPatchExtraKnownMarketplacesValueSourceDirectory::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
+}
+impl ConfigPatchExtraKnownMarketplacesValueSourceDirectory {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &["source", "path"],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for ConfigPatchExtraKnownMarketplacesValueSourceDirectory {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigPatchExtraKnownMarketplacesValueSourceDirectory")
+            .field("source", &self.source)
+            .field("path", &self.path)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
@@ -1897,13 +3271,37 @@ pub enum ConfigPatchExtraKnownMarketplacesValueSourceFileSource {
     File,
 }
 
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigPatchExtraKnownMarketplacesValueSourceFile {
     pub source: ConfigPatchExtraKnownMarketplacesValueSourceFileSource,
     #[doc = "Local file path to marketplace.json"]
     pub path: String,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigPatchExtraKnownMarketplacesValueSourceFile::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
+}
+impl ConfigPatchExtraKnownMarketplacesValueSourceFile {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &["source", "path"],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for ConfigPatchExtraKnownMarketplacesValueSourceFile {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigPatchExtraKnownMarketplacesValueSourceFile")
+            .field("source", &self.source)
+            .field("path", &self.path)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
@@ -1912,13 +3310,37 @@ pub enum ConfigPatchExtraKnownMarketplacesValueSourceNpmSource {
     Npm,
 }
 
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigPatchExtraKnownMarketplacesValueSourceNpm {
     pub source: ConfigPatchExtraKnownMarketplacesValueSourceNpmSource,
     #[doc = "NPM package containing marketplace.json"]
     pub package: String,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigPatchExtraKnownMarketplacesValueSourceNpm::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
+}
+impl ConfigPatchExtraKnownMarketplacesValueSourceNpm {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &["source", "package"],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for ConfigPatchExtraKnownMarketplacesValueSourceNpm {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigPatchExtraKnownMarketplacesValueSourceNpm")
+            .field("source", &self.source)
+            .field("package", &self.package)
+            .finish_non_exhaustive()
+    }
 }
 
 #[doc = "Where to fetch the marketplace from"]
@@ -1936,7 +3358,7 @@ pub enum ConfigPatchExtraKnownMarketplacesValueSource {
     Npm(ConfigPatchExtraKnownMarketplacesValueSourceNpm),
 }
 
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigPatchExtraKnownMarketplacesValue {
     #[doc = "Where to fetch the marketplace from"]
     pub source: ConfigPatchExtraKnownMarketplacesValueSource,
@@ -1956,8 +3378,33 @@ pub struct ConfigPatchExtraKnownMarketplacesValue {
         deserialize_with = "crate::openapi_support::present"
     )]
     pub auto_update: Option<bool>,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigPatchExtraKnownMarketplacesValue::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
+}
+impl ConfigPatchExtraKnownMarketplacesValue {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &["source", "installLocation", "autoUpdate"],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for ConfigPatchExtraKnownMarketplacesValue {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigPatchExtraKnownMarketplacesValue")
+            .field("source", &self.source)
+            .field("install_location", &self.install_location)
+            .field("auto_update", &self.auto_update)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
@@ -1973,7 +3420,7 @@ pub enum ConfigPatchStrictKnownMarketplacesItemSettingsPluginsItemSourceGitSubdi
 }
 
 #[doc = "Plugin located in a subdirectory of a larger repository (monorepo). Only the specified subdirectory is materialized; the rest of the repo is not downloaded."]
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigPatchStrictKnownMarketplacesItemSettingsPluginsItemSourceGitSubdir {
     pub source: ConfigPatchStrictKnownMarketplacesItemSettingsPluginsItemSourceGitSubdirSource,
     #[doc = "Git repository: GitHub owner/repo shorthand, https://, or git@ URL"]
@@ -1995,8 +3442,39 @@ pub struct ConfigPatchStrictKnownMarketplacesItemSettingsPluginsItemSourceGitSub
         deserialize_with = "crate::openapi_support::present"
     )]
     pub sha: Option<String>,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigPatchStrictKnownMarketplacesItemSettingsPluginsItemSourceGitSubdir::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
+}
+impl ConfigPatchStrictKnownMarketplacesItemSettingsPluginsItemSourceGitSubdir {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &["source", "url", "path", "ref", "sha"],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug
+    for ConfigPatchStrictKnownMarketplacesItemSettingsPluginsItemSourceGitSubdir
+{
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct(
+                "ConfigPatchStrictKnownMarketplacesItemSettingsPluginsItemSourceGitSubdir",
+            )
+            .field("source", &self.source)
+            .field("url", &self.url)
+            .field("path", &self.path)
+            .field("field_ref", &self.field_ref)
+            .field("sha", &self.sha)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
@@ -2005,7 +3483,7 @@ pub enum ConfigPatchStrictKnownMarketplacesItemSettingsPluginsItemSourceGithubSo
     Github,
 }
 
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigPatchStrictKnownMarketplacesItemSettingsPluginsItemSourceGithub {
     pub source: ConfigPatchStrictKnownMarketplacesItemSettingsPluginsItemSourceGithubSource,
     #[doc = "GitHub repository in owner/repo format"]
@@ -2025,8 +3503,34 @@ pub struct ConfigPatchStrictKnownMarketplacesItemSettingsPluginsItemSourceGithub
         deserialize_with = "crate::openapi_support::present"
     )]
     pub sha: Option<String>,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigPatchStrictKnownMarketplacesItemSettingsPluginsItemSourceGithub::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
+}
+impl ConfigPatchStrictKnownMarketplacesItemSettingsPluginsItemSourceGithub {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &["source", "repo", "ref", "sha"],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for ConfigPatchStrictKnownMarketplacesItemSettingsPluginsItemSourceGithub {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigPatchStrictKnownMarketplacesItemSettingsPluginsItemSourceGithub")
+            .field("source", &self.source)
+            .field("repo", &self.repo)
+            .field("field_ref", &self.field_ref)
+            .field("sha", &self.sha)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
@@ -2035,7 +3539,7 @@ pub enum ConfigPatchStrictKnownMarketplacesItemSettingsPluginsItemSourceUrlSourc
     Url,
 }
 
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigPatchStrictKnownMarketplacesItemSettingsPluginsItemSourceUrl {
     pub source: ConfigPatchStrictKnownMarketplacesItemSettingsPluginsItemSourceUrlSource,
     #[doc = "Full git repository URL (https:// or git@)"]
@@ -2055,8 +3559,34 @@ pub struct ConfigPatchStrictKnownMarketplacesItemSettingsPluginsItemSourceUrl {
         deserialize_with = "crate::openapi_support::present"
     )]
     pub sha: Option<String>,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigPatchStrictKnownMarketplacesItemSettingsPluginsItemSourceUrl::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
+}
+impl ConfigPatchStrictKnownMarketplacesItemSettingsPluginsItemSourceUrl {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &["source", "url", "ref", "sha"],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for ConfigPatchStrictKnownMarketplacesItemSettingsPluginsItemSourceUrl {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigPatchStrictKnownMarketplacesItemSettingsPluginsItemSourceUrl")
+            .field("source", &self.source)
+            .field("url", &self.url)
+            .field("field_ref", &self.field_ref)
+            .field("sha", &self.sha)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
@@ -2066,7 +3596,7 @@ pub enum ConfigPatchStrictKnownMarketplacesItemSettingsPluginsItemSourcePipSourc
 }
 
 #[doc = "Python package as plugin source"]
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigPatchStrictKnownMarketplacesItemSettingsPluginsItemSourcePip {
     pub source: ConfigPatchStrictKnownMarketplacesItemSettingsPluginsItemSourcePipSource,
     #[doc = "Python package name as it appears on PyPI"]
@@ -2085,8 +3615,34 @@ pub struct ConfigPatchStrictKnownMarketplacesItemSettingsPluginsItemSourcePip {
         deserialize_with = "crate::openapi_support::present"
     )]
     pub registry: Option<String>,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigPatchStrictKnownMarketplacesItemSettingsPluginsItemSourcePip::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
+}
+impl ConfigPatchStrictKnownMarketplacesItemSettingsPluginsItemSourcePip {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &["source", "package", "version", "registry"],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for ConfigPatchStrictKnownMarketplacesItemSettingsPluginsItemSourcePip {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigPatchStrictKnownMarketplacesItemSettingsPluginsItemSourcePip")
+            .field("source", &self.source)
+            .field("package", &self.package)
+            .field("version", &self.version)
+            .field("registry", &self.registry)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
@@ -2096,7 +3652,7 @@ pub enum ConfigPatchStrictKnownMarketplacesItemSettingsPluginsItemSourceNpmSourc
 }
 
 #[doc = "NPM package as plugin source"]
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigPatchStrictKnownMarketplacesItemSettingsPluginsItemSourceNpm {
     pub source: ConfigPatchStrictKnownMarketplacesItemSettingsPluginsItemSourceNpmSource,
     #[doc = "Package name (or url, or local path, or anything else that can be passed to `npm` as a package)"]
@@ -2115,8 +3671,34 @@ pub struct ConfigPatchStrictKnownMarketplacesItemSettingsPluginsItemSourceNpm {
         deserialize_with = "crate::openapi_support::present"
     )]
     pub registry: Option<String>,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigPatchStrictKnownMarketplacesItemSettingsPluginsItemSourceNpm::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
+}
+impl ConfigPatchStrictKnownMarketplacesItemSettingsPluginsItemSourceNpm {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &["source", "package", "version", "registry"],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for ConfigPatchStrictKnownMarketplacesItemSettingsPluginsItemSourceNpm {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigPatchStrictKnownMarketplacesItemSettingsPluginsItemSourceNpm")
+            .field("source", &self.source)
+            .field("package", &self.package)
+            .field("version", &self.version)
+            .field("registry", &self.registry)
+            .finish_non_exhaustive()
+    }
 }
 
 #[doc = "Where to fetch the plugin from. Must be a remote source — relative paths have no marketplace repository to resolve against."]
@@ -2131,7 +3713,7 @@ pub enum ConfigPatchStrictKnownMarketplacesItemSettingsPluginsItemSource {
     Variant6(String),
 }
 
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigPatchStrictKnownMarketplacesItemSettingsPluginsItem {
     #[serde(
         default,
@@ -2155,11 +3737,38 @@ pub struct ConfigPatchStrictKnownMarketplacesItemSettingsPluginsItem {
         deserialize_with = "crate::openapi_support::present"
     )]
     pub description: Option<String>,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigPatchStrictKnownMarketplacesItemSettingsPluginsItem::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
 }
+impl ConfigPatchStrictKnownMarketplacesItemSettingsPluginsItem {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &["strict", "version", "source", "name", "description"],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for ConfigPatchStrictKnownMarketplacesItemSettingsPluginsItem {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigPatchStrictKnownMarketplacesItemSettingsPluginsItem")
+            .field("strict", &self.strict)
+            .field("version", &self.version)
+            .field("source", &self.source)
+            .field("name", &self.name)
+            .field("description", &self.description)
+            .finish_non_exhaustive()
+    }
+}
 
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigPatchStrictKnownMarketplacesItemSettingsOwner {
     #[doc = "Display name of the plugin author or organization"]
     pub name: String,
@@ -2177,12 +3786,37 @@ pub struct ConfigPatchStrictKnownMarketplacesItemSettingsOwner {
         deserialize_with = "crate::openapi_support::present"
     )]
     pub email: Option<String>,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigPatchStrictKnownMarketplacesItemSettingsOwner::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
+}
+impl ConfigPatchStrictKnownMarketplacesItemSettingsOwner {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &["name", "url", "email"],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for ConfigPatchStrictKnownMarketplacesItemSettingsOwner {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigPatchStrictKnownMarketplacesItemSettingsOwner")
+            .field("name", &self.name)
+            .field("url", &self.url)
+            .field("email", &self.email)
+            .finish_non_exhaustive()
+    }
 }
 
 #[doc = "Inline marketplace manifest defined directly in settings.json. The reconciler writes a synthetic marketplace.json to the cache; diffMarketplaces detects edits via isEqual on the stored source (the plugins array is inside this object, so edits surface as sourceChanged)."]
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigPatchStrictKnownMarketplacesItemSettings {
     pub source: ConfigPatchStrictKnownMarketplacesItemSettingsSource,
     #[doc = "Marketplace name. Must match the extraKnownMarketplaces key (enforced); the synthetic manifest is written under this name. Same validation as PluginMarketplaceSchema plus reserved-name rejection — validateOfficialNameSource runs after the disk write, too late to clean up."]
@@ -2195,8 +3829,34 @@ pub struct ConfigPatchStrictKnownMarketplacesItemSettings {
         deserialize_with = "crate::openapi_support::present"
     )]
     pub owner: Option<ConfigPatchStrictKnownMarketplacesItemSettingsOwner>,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigPatchStrictKnownMarketplacesItemSettings::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
+}
+impl ConfigPatchStrictKnownMarketplacesItemSettings {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &["source", "name", "plugins", "owner"],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for ConfigPatchStrictKnownMarketplacesItemSettings {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigPatchStrictKnownMarketplacesItemSettings")
+            .field("source", &self.source)
+            .field("name", &self.name)
+            .field("plugins", &self.plugins)
+            .field("owner", &self.owner)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
@@ -2205,7 +3865,7 @@ pub enum ConfigPatchStrictKnownMarketplacesItemUrlSource {
     Url,
 }
 
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigPatchStrictKnownMarketplacesItemUrl {
     pub source: ConfigPatchStrictKnownMarketplacesItemUrlSource,
     #[doc = "Direct URL to marketplace.json file"]
@@ -2217,8 +3877,32 @@ pub struct ConfigPatchStrictKnownMarketplacesItemUrl {
         deserialize_with = "crate::openapi_support::present"
     )]
     pub headers: Option<::std::collections::BTreeMap<String, String>>,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigPatchStrictKnownMarketplacesItemUrl::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
+}
+impl ConfigPatchStrictKnownMarketplacesItemUrl {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &["source", "url", "headers"],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for ConfigPatchStrictKnownMarketplacesItemUrl {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigPatchStrictKnownMarketplacesItemUrl")
+            .field("source", &self.source)
+            .field("url", &self.url)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
@@ -2227,14 +3911,38 @@ pub enum ConfigPatchStrictKnownMarketplacesItemPathPatternSource {
     PathPattern,
 }
 
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigPatchStrictKnownMarketplacesItemPathPattern {
     pub source: ConfigPatchStrictKnownMarketplacesItemPathPatternSource,
     #[doc = "Regex pattern matched against the .path field of file and directory sources. Use in strictKnownMarketplaces to allow filesystem-based marketplaces alongside hostPattern restrictions for network sources. Use \".*\" to allow all filesystem paths, or a narrower pattern (e.g., \"^/opt/approved/\") to restrict to specific directories."]
     #[serde(rename = "pathPattern")]
     pub path_pattern: String,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigPatchStrictKnownMarketplacesItemPathPattern::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
+}
+impl ConfigPatchStrictKnownMarketplacesItemPathPattern {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &["source", "pathPattern"],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for ConfigPatchStrictKnownMarketplacesItemPathPattern {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigPatchStrictKnownMarketplacesItemPathPattern")
+            .field("source", &self.source)
+            .field("path_pattern", &self.path_pattern)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
@@ -2243,14 +3951,38 @@ pub enum ConfigPatchStrictKnownMarketplacesItemHostPatternSource {
     HostPattern,
 }
 
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigPatchStrictKnownMarketplacesItemHostPattern {
     pub source: ConfigPatchStrictKnownMarketplacesItemHostPatternSource,
     #[doc = "Regex pattern to match the host/domain extracted from any marketplace source type. For github sources, matches against \"github.com\". For git sources (SSH or HTTPS), extracts the hostname from the URL. Use in strictKnownMarketplaces to allow all marketplaces from a specific host (e.g., \"^github\\.mycompany\\.com$\")."]
     #[serde(rename = "hostPattern")]
     pub host_pattern: String,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigPatchStrictKnownMarketplacesItemHostPattern::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
+}
+impl ConfigPatchStrictKnownMarketplacesItemHostPattern {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &["source", "hostPattern"],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for ConfigPatchStrictKnownMarketplacesItemHostPattern {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigPatchStrictKnownMarketplacesItemHostPattern")
+            .field("source", &self.source)
+            .field("host_pattern", &self.host_pattern)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
@@ -2259,7 +3991,7 @@ pub enum ConfigPatchStrictKnownMarketplacesItemGitSource {
     Git,
 }
 
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigPatchStrictKnownMarketplacesItemGit {
     pub source: ConfigPatchStrictKnownMarketplacesItemGitSource,
     #[doc = "Full git repository URL"]
@@ -2287,8 +4019,35 @@ pub struct ConfigPatchStrictKnownMarketplacesItemGit {
         deserialize_with = "crate::openapi_support::present"
     )]
     pub sparse_paths: Option<Vec<String>>,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigPatchStrictKnownMarketplacesItemGit::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
+}
+impl ConfigPatchStrictKnownMarketplacesItemGit {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &["source", "url", "ref", "path", "sparsePaths"],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for ConfigPatchStrictKnownMarketplacesItemGit {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigPatchStrictKnownMarketplacesItemGit")
+            .field("source", &self.source)
+            .field("url", &self.url)
+            .field("field_ref", &self.field_ref)
+            .field("path", &self.path)
+            .field("sparse_paths", &self.sparse_paths)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
@@ -2297,7 +4056,7 @@ pub enum ConfigPatchStrictKnownMarketplacesItemGithubSource {
     Github,
 }
 
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigPatchStrictKnownMarketplacesItemGithub {
     pub source: ConfigPatchStrictKnownMarketplacesItemGithubSource,
     #[doc = "GitHub repository in owner/repo format"]
@@ -2325,8 +4084,35 @@ pub struct ConfigPatchStrictKnownMarketplacesItemGithub {
         deserialize_with = "crate::openapi_support::present"
     )]
     pub sparse_paths: Option<Vec<String>>,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigPatchStrictKnownMarketplacesItemGithub::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
+}
+impl ConfigPatchStrictKnownMarketplacesItemGithub {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &["source", "repo", "ref", "path", "sparsePaths"],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for ConfigPatchStrictKnownMarketplacesItemGithub {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigPatchStrictKnownMarketplacesItemGithub")
+            .field("source", &self.source)
+            .field("repo", &self.repo)
+            .field("field_ref", &self.field_ref)
+            .field("path", &self.path)
+            .field("sparse_paths", &self.sparse_paths)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
@@ -2335,13 +4121,37 @@ pub enum ConfigPatchStrictKnownMarketplacesItemDirectorySource {
     Directory,
 }
 
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigPatchStrictKnownMarketplacesItemDirectory {
     pub source: ConfigPatchStrictKnownMarketplacesItemDirectorySource,
     #[doc = "Local directory containing .cac-plugin/marketplace.json"]
     pub path: String,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigPatchStrictKnownMarketplacesItemDirectory::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
+}
+impl ConfigPatchStrictKnownMarketplacesItemDirectory {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &["source", "path"],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for ConfigPatchStrictKnownMarketplacesItemDirectory {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigPatchStrictKnownMarketplacesItemDirectory")
+            .field("source", &self.source)
+            .field("path", &self.path)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
@@ -2350,13 +4160,37 @@ pub enum ConfigPatchStrictKnownMarketplacesItemFileSource {
     File,
 }
 
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigPatchStrictKnownMarketplacesItemFile {
     pub source: ConfigPatchStrictKnownMarketplacesItemFileSource,
     #[doc = "Local file path to marketplace.json"]
     pub path: String,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigPatchStrictKnownMarketplacesItemFile::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
+}
+impl ConfigPatchStrictKnownMarketplacesItemFile {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &["source", "path"],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for ConfigPatchStrictKnownMarketplacesItemFile {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigPatchStrictKnownMarketplacesItemFile")
+            .field("source", &self.source)
+            .field("path", &self.path)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
@@ -2365,13 +4199,37 @@ pub enum ConfigPatchStrictKnownMarketplacesItemNpmSource {
     Npm,
 }
 
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigPatchStrictKnownMarketplacesItemNpm {
     pub source: ConfigPatchStrictKnownMarketplacesItemNpmSource,
     #[doc = "NPM package containing marketplace.json"]
     pub package: String,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigPatchStrictKnownMarketplacesItemNpm::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
+}
+impl ConfigPatchStrictKnownMarketplacesItemNpm {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &["source", "package"],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for ConfigPatchStrictKnownMarketplacesItemNpm {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigPatchStrictKnownMarketplacesItemNpm")
+            .field("source", &self.source)
+            .field("package", &self.package)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
@@ -2401,7 +4259,7 @@ pub enum ConfigPatchBlockedMarketplacesItemSettingsPluginsItemSourceGitSubdirSou
 }
 
 #[doc = "Plugin located in a subdirectory of a larger repository (monorepo). Only the specified subdirectory is materialized; the rest of the repo is not downloaded."]
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigPatchBlockedMarketplacesItemSettingsPluginsItemSourceGitSubdir {
     pub source: ConfigPatchBlockedMarketplacesItemSettingsPluginsItemSourceGitSubdirSource,
     #[doc = "Git repository: GitHub owner/repo shorthand, https://, or git@ URL"]
@@ -2423,8 +4281,35 @@ pub struct ConfigPatchBlockedMarketplacesItemSettingsPluginsItemSourceGitSubdir 
         deserialize_with = "crate::openapi_support::present"
     )]
     pub sha: Option<String>,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigPatchBlockedMarketplacesItemSettingsPluginsItemSourceGitSubdir::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
+}
+impl ConfigPatchBlockedMarketplacesItemSettingsPluginsItemSourceGitSubdir {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &["source", "url", "path", "ref", "sha"],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for ConfigPatchBlockedMarketplacesItemSettingsPluginsItemSourceGitSubdir {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigPatchBlockedMarketplacesItemSettingsPluginsItemSourceGitSubdir")
+            .field("source", &self.source)
+            .field("url", &self.url)
+            .field("path", &self.path)
+            .field("field_ref", &self.field_ref)
+            .field("sha", &self.sha)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
@@ -2433,7 +4318,7 @@ pub enum ConfigPatchBlockedMarketplacesItemSettingsPluginsItemSourceGithubSource
     Github,
 }
 
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigPatchBlockedMarketplacesItemSettingsPluginsItemSourceGithub {
     pub source: ConfigPatchBlockedMarketplacesItemSettingsPluginsItemSourceGithubSource,
     #[doc = "GitHub repository in owner/repo format"]
@@ -2453,8 +4338,34 @@ pub struct ConfigPatchBlockedMarketplacesItemSettingsPluginsItemSourceGithub {
         deserialize_with = "crate::openapi_support::present"
     )]
     pub sha: Option<String>,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigPatchBlockedMarketplacesItemSettingsPluginsItemSourceGithub::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
+}
+impl ConfigPatchBlockedMarketplacesItemSettingsPluginsItemSourceGithub {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &["source", "repo", "ref", "sha"],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for ConfigPatchBlockedMarketplacesItemSettingsPluginsItemSourceGithub {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigPatchBlockedMarketplacesItemSettingsPluginsItemSourceGithub")
+            .field("source", &self.source)
+            .field("repo", &self.repo)
+            .field("field_ref", &self.field_ref)
+            .field("sha", &self.sha)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
@@ -2463,7 +4374,7 @@ pub enum ConfigPatchBlockedMarketplacesItemSettingsPluginsItemSourceUrlSource {
     Url,
 }
 
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigPatchBlockedMarketplacesItemSettingsPluginsItemSourceUrl {
     pub source: ConfigPatchBlockedMarketplacesItemSettingsPluginsItemSourceUrlSource,
     #[doc = "Full git repository URL (https:// or git@)"]
@@ -2483,8 +4394,34 @@ pub struct ConfigPatchBlockedMarketplacesItemSettingsPluginsItemSourceUrl {
         deserialize_with = "crate::openapi_support::present"
     )]
     pub sha: Option<String>,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigPatchBlockedMarketplacesItemSettingsPluginsItemSourceUrl::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
+}
+impl ConfigPatchBlockedMarketplacesItemSettingsPluginsItemSourceUrl {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &["source", "url", "ref", "sha"],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for ConfigPatchBlockedMarketplacesItemSettingsPluginsItemSourceUrl {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigPatchBlockedMarketplacesItemSettingsPluginsItemSourceUrl")
+            .field("source", &self.source)
+            .field("url", &self.url)
+            .field("field_ref", &self.field_ref)
+            .field("sha", &self.sha)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
@@ -2494,7 +4431,7 @@ pub enum ConfigPatchBlockedMarketplacesItemSettingsPluginsItemSourcePipSource {
 }
 
 #[doc = "Python package as plugin source"]
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigPatchBlockedMarketplacesItemSettingsPluginsItemSourcePip {
     pub source: ConfigPatchBlockedMarketplacesItemSettingsPluginsItemSourcePipSource,
     #[doc = "Python package name as it appears on PyPI"]
@@ -2513,8 +4450,34 @@ pub struct ConfigPatchBlockedMarketplacesItemSettingsPluginsItemSourcePip {
         deserialize_with = "crate::openapi_support::present"
     )]
     pub registry: Option<String>,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigPatchBlockedMarketplacesItemSettingsPluginsItemSourcePip::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
+}
+impl ConfigPatchBlockedMarketplacesItemSettingsPluginsItemSourcePip {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &["source", "package", "version", "registry"],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for ConfigPatchBlockedMarketplacesItemSettingsPluginsItemSourcePip {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigPatchBlockedMarketplacesItemSettingsPluginsItemSourcePip")
+            .field("source", &self.source)
+            .field("package", &self.package)
+            .field("version", &self.version)
+            .field("registry", &self.registry)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
@@ -2524,7 +4487,7 @@ pub enum ConfigPatchBlockedMarketplacesItemSettingsPluginsItemSourceNpmSource {
 }
 
 #[doc = "NPM package as plugin source"]
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigPatchBlockedMarketplacesItemSettingsPluginsItemSourceNpm {
     pub source: ConfigPatchBlockedMarketplacesItemSettingsPluginsItemSourceNpmSource,
     #[doc = "Package name (or url, or local path, or anything else that can be passed to `npm` as a package)"]
@@ -2543,8 +4506,34 @@ pub struct ConfigPatchBlockedMarketplacesItemSettingsPluginsItemSourceNpm {
         deserialize_with = "crate::openapi_support::present"
     )]
     pub registry: Option<String>,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigPatchBlockedMarketplacesItemSettingsPluginsItemSourceNpm::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
+}
+impl ConfigPatchBlockedMarketplacesItemSettingsPluginsItemSourceNpm {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &["source", "package", "version", "registry"],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for ConfigPatchBlockedMarketplacesItemSettingsPluginsItemSourceNpm {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigPatchBlockedMarketplacesItemSettingsPluginsItemSourceNpm")
+            .field("source", &self.source)
+            .field("package", &self.package)
+            .field("version", &self.version)
+            .field("registry", &self.registry)
+            .finish_non_exhaustive()
+    }
 }
 
 #[doc = "Where to fetch the plugin from. Must be a remote source — relative paths have no marketplace repository to resolve against."]
@@ -2559,7 +4548,7 @@ pub enum ConfigPatchBlockedMarketplacesItemSettingsPluginsItemSource {
     Variant6(String),
 }
 
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigPatchBlockedMarketplacesItemSettingsPluginsItem {
     #[serde(
         default,
@@ -2583,11 +4572,38 @@ pub struct ConfigPatchBlockedMarketplacesItemSettingsPluginsItem {
         deserialize_with = "crate::openapi_support::present"
     )]
     pub description: Option<String>,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigPatchBlockedMarketplacesItemSettingsPluginsItem::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
 }
+impl ConfigPatchBlockedMarketplacesItemSettingsPluginsItem {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &["strict", "version", "source", "name", "description"],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for ConfigPatchBlockedMarketplacesItemSettingsPluginsItem {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigPatchBlockedMarketplacesItemSettingsPluginsItem")
+            .field("strict", &self.strict)
+            .field("version", &self.version)
+            .field("source", &self.source)
+            .field("name", &self.name)
+            .field("description", &self.description)
+            .finish_non_exhaustive()
+    }
+}
 
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigPatchBlockedMarketplacesItemSettingsOwner {
     #[doc = "Display name of the plugin author or organization"]
     pub name: String,
@@ -2605,12 +4621,37 @@ pub struct ConfigPatchBlockedMarketplacesItemSettingsOwner {
         deserialize_with = "crate::openapi_support::present"
     )]
     pub email: Option<String>,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigPatchBlockedMarketplacesItemSettingsOwner::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
+}
+impl ConfigPatchBlockedMarketplacesItemSettingsOwner {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &["name", "url", "email"],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for ConfigPatchBlockedMarketplacesItemSettingsOwner {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigPatchBlockedMarketplacesItemSettingsOwner")
+            .field("name", &self.name)
+            .field("url", &self.url)
+            .field("email", &self.email)
+            .finish_non_exhaustive()
+    }
 }
 
 #[doc = "Inline marketplace manifest defined directly in settings.json. The reconciler writes a synthetic marketplace.json to the cache; diffMarketplaces detects edits via isEqual on the stored source (the plugins array is inside this object, so edits surface as sourceChanged)."]
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigPatchBlockedMarketplacesItemSettings {
     pub source: ConfigPatchBlockedMarketplacesItemSettingsSource,
     #[doc = "Marketplace name. Must match the extraKnownMarketplaces key (enforced); the synthetic manifest is written under this name. Same validation as PluginMarketplaceSchema plus reserved-name rejection — validateOfficialNameSource runs after the disk write, too late to clean up."]
@@ -2623,8 +4664,34 @@ pub struct ConfigPatchBlockedMarketplacesItemSettings {
         deserialize_with = "crate::openapi_support::present"
     )]
     pub owner: Option<ConfigPatchBlockedMarketplacesItemSettingsOwner>,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigPatchBlockedMarketplacesItemSettings::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
+}
+impl ConfigPatchBlockedMarketplacesItemSettings {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &["source", "name", "plugins", "owner"],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for ConfigPatchBlockedMarketplacesItemSettings {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigPatchBlockedMarketplacesItemSettings")
+            .field("source", &self.source)
+            .field("name", &self.name)
+            .field("plugins", &self.plugins)
+            .field("owner", &self.owner)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
@@ -2633,7 +4700,7 @@ pub enum ConfigPatchBlockedMarketplacesItemUrlSource {
     Url,
 }
 
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigPatchBlockedMarketplacesItemUrl {
     pub source: ConfigPatchBlockedMarketplacesItemUrlSource,
     #[doc = "Direct URL to marketplace.json file"]
@@ -2645,8 +4712,32 @@ pub struct ConfigPatchBlockedMarketplacesItemUrl {
         deserialize_with = "crate::openapi_support::present"
     )]
     pub headers: Option<::std::collections::BTreeMap<String, String>>,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigPatchBlockedMarketplacesItemUrl::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
+}
+impl ConfigPatchBlockedMarketplacesItemUrl {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &["source", "url", "headers"],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for ConfigPatchBlockedMarketplacesItemUrl {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigPatchBlockedMarketplacesItemUrl")
+            .field("source", &self.source)
+            .field("url", &self.url)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
@@ -2655,14 +4746,38 @@ pub enum ConfigPatchBlockedMarketplacesItemPathPatternSource {
     PathPattern,
 }
 
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigPatchBlockedMarketplacesItemPathPattern {
     pub source: ConfigPatchBlockedMarketplacesItemPathPatternSource,
     #[doc = "Regex pattern matched against the .path field of file and directory sources. Use in strictKnownMarketplaces to allow filesystem-based marketplaces alongside hostPattern restrictions for network sources. Use \".*\" to allow all filesystem paths, or a narrower pattern (e.g., \"^/opt/approved/\") to restrict to specific directories."]
     #[serde(rename = "pathPattern")]
     pub path_pattern: String,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigPatchBlockedMarketplacesItemPathPattern::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
+}
+impl ConfigPatchBlockedMarketplacesItemPathPattern {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &["source", "pathPattern"],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for ConfigPatchBlockedMarketplacesItemPathPattern {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigPatchBlockedMarketplacesItemPathPattern")
+            .field("source", &self.source)
+            .field("path_pattern", &self.path_pattern)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
@@ -2671,14 +4786,38 @@ pub enum ConfigPatchBlockedMarketplacesItemHostPatternSource {
     HostPattern,
 }
 
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigPatchBlockedMarketplacesItemHostPattern {
     pub source: ConfigPatchBlockedMarketplacesItemHostPatternSource,
     #[doc = "Regex pattern to match the host/domain extracted from any marketplace source type. For github sources, matches against \"github.com\". For git sources (SSH or HTTPS), extracts the hostname from the URL. Use in strictKnownMarketplaces to allow all marketplaces from a specific host (e.g., \"^github\\.mycompany\\.com$\")."]
     #[serde(rename = "hostPattern")]
     pub host_pattern: String,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigPatchBlockedMarketplacesItemHostPattern::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
+}
+impl ConfigPatchBlockedMarketplacesItemHostPattern {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &["source", "hostPattern"],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for ConfigPatchBlockedMarketplacesItemHostPattern {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigPatchBlockedMarketplacesItemHostPattern")
+            .field("source", &self.source)
+            .field("host_pattern", &self.host_pattern)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
@@ -2687,7 +4826,7 @@ pub enum ConfigPatchBlockedMarketplacesItemGitSource {
     Git,
 }
 
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigPatchBlockedMarketplacesItemGit {
     pub source: ConfigPatchBlockedMarketplacesItemGitSource,
     #[doc = "Full git repository URL"]
@@ -2715,8 +4854,35 @@ pub struct ConfigPatchBlockedMarketplacesItemGit {
         deserialize_with = "crate::openapi_support::present"
     )]
     pub sparse_paths: Option<Vec<String>>,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigPatchBlockedMarketplacesItemGit::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
+}
+impl ConfigPatchBlockedMarketplacesItemGit {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &["source", "url", "ref", "path", "sparsePaths"],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for ConfigPatchBlockedMarketplacesItemGit {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigPatchBlockedMarketplacesItemGit")
+            .field("source", &self.source)
+            .field("url", &self.url)
+            .field("field_ref", &self.field_ref)
+            .field("path", &self.path)
+            .field("sparse_paths", &self.sparse_paths)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
@@ -2725,7 +4891,7 @@ pub enum ConfigPatchBlockedMarketplacesItemGithubSource {
     Github,
 }
 
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigPatchBlockedMarketplacesItemGithub {
     pub source: ConfigPatchBlockedMarketplacesItemGithubSource,
     #[doc = "GitHub repository in owner/repo format"]
@@ -2753,8 +4919,35 @@ pub struct ConfigPatchBlockedMarketplacesItemGithub {
         deserialize_with = "crate::openapi_support::present"
     )]
     pub sparse_paths: Option<Vec<String>>,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigPatchBlockedMarketplacesItemGithub::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
+}
+impl ConfigPatchBlockedMarketplacesItemGithub {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &["source", "repo", "ref", "path", "sparsePaths"],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for ConfigPatchBlockedMarketplacesItemGithub {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigPatchBlockedMarketplacesItemGithub")
+            .field("source", &self.source)
+            .field("repo", &self.repo)
+            .field("field_ref", &self.field_ref)
+            .field("path", &self.path)
+            .field("sparse_paths", &self.sparse_paths)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
@@ -2763,13 +4956,37 @@ pub enum ConfigPatchBlockedMarketplacesItemDirectorySource {
     Directory,
 }
 
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigPatchBlockedMarketplacesItemDirectory {
     pub source: ConfigPatchBlockedMarketplacesItemDirectorySource,
     #[doc = "Local directory containing .cac-plugin/marketplace.json"]
     pub path: String,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigPatchBlockedMarketplacesItemDirectory::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
+}
+impl ConfigPatchBlockedMarketplacesItemDirectory {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &["source", "path"],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for ConfigPatchBlockedMarketplacesItemDirectory {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigPatchBlockedMarketplacesItemDirectory")
+            .field("source", &self.source)
+            .field("path", &self.path)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
@@ -2778,13 +4995,37 @@ pub enum ConfigPatchBlockedMarketplacesItemFileSource {
     File,
 }
 
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigPatchBlockedMarketplacesItemFile {
     pub source: ConfigPatchBlockedMarketplacesItemFileSource,
     #[doc = "Local file path to marketplace.json"]
     pub path: String,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigPatchBlockedMarketplacesItemFile::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
+}
+impl ConfigPatchBlockedMarketplacesItemFile {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &["source", "path"],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for ConfigPatchBlockedMarketplacesItemFile {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigPatchBlockedMarketplacesItemFile")
+            .field("source", &self.source)
+            .field("path", &self.path)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
@@ -2793,13 +5034,37 @@ pub enum ConfigPatchBlockedMarketplacesItemNpmSource {
     Npm,
 }
 
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigPatchBlockedMarketplacesItemNpm {
     pub source: ConfigPatchBlockedMarketplacesItemNpmSource,
     #[doc = "NPM package containing marketplace.json"]
     pub package: String,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigPatchBlockedMarketplacesItemNpm::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
+}
+impl ConfigPatchBlockedMarketplacesItemNpm {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &["source", "package"],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for ConfigPatchBlockedMarketplacesItemNpm {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigPatchBlockedMarketplacesItemNpm")
+            .field("source", &self.source)
+            .field("package", &self.package)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
@@ -2826,7 +5091,7 @@ pub enum ConfigPatchForceLoginMethod {
 }
 
 #[doc = "Custom ripgrep configuration for bundled ripgrep support"]
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigPatchSandboxRipgrep {
     pub command: String,
     #[serde(
@@ -2835,8 +5100,32 @@ pub struct ConfigPatchSandboxRipgrep {
         deserialize_with = "crate::openapi_support::present"
     )]
     pub args: Option<Vec<String>>,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigPatchSandboxRipgrep::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
+}
+impl ConfigPatchSandboxRipgrep {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &["command", "args"],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for ConfigPatchSandboxRipgrep {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigPatchSandboxRipgrep")
+            .field("command", &self.command)
+            .field("args", &self.args)
+            .finish_non_exhaustive()
+    }
 }
 
 #[doc = "Windows only: Select the sandbox backend. \"elevated\" uses the full helper/runner path, \"unelevated\" uses the restricted backend, and \"disabled\" turns off the Windows sandbox backend. When unset, the Windows backend defaults to \"disabled\"."]
@@ -2850,7 +5139,7 @@ pub enum ConfigPatchSandboxWindowsMode {
     Disabled,
 }
 
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigPatchSandboxWindows {
     #[doc = "Windows only: Select the sandbox backend. \"elevated\" uses the full helper/runner path, \"unelevated\" uses the restricted backend, and \"disabled\" turns off the Windows sandbox backend. When unset, the Windows backend defaults to \"disabled\"."]
     #[serde(
@@ -2859,11 +5148,30 @@ pub struct ConfigPatchSandboxWindows {
         deserialize_with = "crate::openapi_support::present"
     )]
     pub mode: Option<ConfigPatchSandboxWindowsMode>,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigPatchSandboxWindows::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
 }
+impl ConfigPatchSandboxWindows {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(fields, &["mode"], serializer)
+    }
+}
+impl ::std::fmt::Debug for ConfigPatchSandboxWindows {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigPatchSandboxWindows")
+            .field("mode", &self.mode)
+            .finish_non_exhaustive()
+    }
+}
 
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigPatchSandboxFilesystem {
     #[doc = "When true, only allowRead paths from managed settings are used."]
     #[serde(
@@ -2905,11 +5213,47 @@ pub struct ConfigPatchSandboxFilesystem {
         deserialize_with = "crate::openapi_support::present"
     )]
     pub allow_write: Option<Vec<String>>,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigPatchSandboxFilesystem::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
 }
+impl ConfigPatchSandboxFilesystem {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &[
+                "allowManagedReadPathsOnly",
+                "allowRead",
+                "denyRead",
+                "denyWrite",
+                "allowWrite",
+            ],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for ConfigPatchSandboxFilesystem {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigPatchSandboxFilesystem")
+            .field(
+                "allow_managed_read_paths_only",
+                &self.allow_managed_read_paths_only,
+            )
+            .field("allow_read", &self.allow_read)
+            .field("deny_read", &self.deny_read)
+            .field("deny_write", &self.deny_write)
+            .field("allow_write", &self.allow_write)
+            .finish_non_exhaustive()
+    }
+}
 
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigPatchSandboxNetwork {
     #[serde(
         rename = "httpProxyPort",
@@ -2963,11 +5307,51 @@ pub struct ConfigPatchSandboxNetwork {
         deserialize_with = "crate::openapi_support::present"
     )]
     pub allowed_domains: Option<Vec<String>>,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigPatchSandboxNetwork::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
 }
+impl ConfigPatchSandboxNetwork {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &[
+                "httpProxyPort",
+                "socksProxyPort",
+                "allowLocalBinding",
+                "allowAllUnixSockets",
+                "allowUnixSockets",
+                "allowManagedDomainsOnly",
+                "allowedDomains",
+            ],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for ConfigPatchSandboxNetwork {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigPatchSandboxNetwork")
+            .field("http_proxy_port", &self.http_proxy_port)
+            .field("socks_proxy_port", &self.socks_proxy_port)
+            .field("allow_local_binding", &self.allow_local_binding)
+            .field("allow_all_unix_sockets", &self.allow_all_unix_sockets)
+            .field("allow_unix_sockets", &self.allow_unix_sockets)
+            .field(
+                "allow_managed_domains_only",
+                &self.allow_managed_domains_only,
+            )
+            .field("allowed_domains", &self.allowed_domains)
+            .finish_non_exhaustive()
+    }
+}
 
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigPatchSandbox {
     #[doc = "Custom ripgrep configuration for bundled ripgrep support"]
     #[serde(
@@ -3052,12 +5436,71 @@ pub struct ConfigPatchSandbox {
         deserialize_with = "crate::openapi_support::present"
     )]
     pub enabled: Option<bool>,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigPatchSandbox::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
+}
+impl ConfigPatchSandbox {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &[
+                "ripgrep",
+                "excludedCommands",
+                "enableWeakerNetworkIsolation",
+                "enableWeakerNestedSandbox",
+                "ignoreViolations",
+                "windows",
+                "filesystem",
+                "network",
+                "allowUnsandboxedCommands",
+                "autoAllowBashIfSandboxed",
+                "failIfUnavailable",
+                "enabled",
+            ],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for ConfigPatchSandbox {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigPatchSandbox")
+            .field("ripgrep", &self.ripgrep)
+            .field("excluded_commands", &self.excluded_commands)
+            .field(
+                "enable_weaker_network_isolation",
+                &self.enable_weaker_network_isolation,
+            )
+            .field(
+                "enable_weaker_nested_sandbox",
+                &self.enable_weaker_nested_sandbox,
+            )
+            .field("ignore_violations", &self.ignore_violations)
+            .field("windows", &self.windows)
+            .field("filesystem", &self.filesystem)
+            .field("network", &self.network)
+            .field(
+                "allow_unsandboxed_commands",
+                &self.allow_unsandboxed_commands,
+            )
+            .field(
+                "auto_allow_bash_if_sandboxed",
+                &self.auto_allow_bash_if_sandboxed,
+            )
+            .field("fail_if_unavailable", &self.fail_if_unavailable)
+            .field("enabled", &self.enabled)
+            .finish_non_exhaustive()
+    }
 }
 
 #[doc = "Sensitive file patterns to protect. Files matching these patterns outside the working directory are restricted."]
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigPatchSensitiveFilePatterns {
     #[serde(
         rename = "envFiles",
@@ -3103,8 +5546,45 @@ pub struct ConfigPatchSensitiveFilePatterns {
         deserialize_with = "crate::openapi_support::present"
     )]
     pub ssh: Option<Vec<String>>,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigPatchSensitiveFilePatterns::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
+}
+impl ConfigPatchSensitiveFilePatterns {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &[
+                "envFiles",
+                "envDirs",
+                "keys",
+                "system",
+                "credentials",
+                "network",
+                "ssh",
+            ],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for ConfigPatchSensitiveFilePatterns {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigPatchSensitiveFilePatterns")
+            .field("env_files", &self.env_files)
+            .field("env_dirs", &self.env_dirs)
+            .field("keys", &self.keys)
+            .field("system", &self.system)
+            .field("credentials", &self.credentials)
+            .field("network", &self.network)
+            .field("ssh", &self.ssh)
+            .finish_non_exhaustive()
+    }
 }
 
 #[doc = "Behavior when reading sensitive files outside the working directory. \"deny\" blocks access, \"ask\" prompts the user, \"allow\" permits access. Defaults to \"deny\"."]
@@ -3127,16 +5607,40 @@ pub enum ConfigPatchSpinnerVerbsMode {
 }
 
 #[doc = "Customize spinner verbs. mode: \"append\" adds verbs to defaults, \"replace\" uses only your verbs."]
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigPatchSpinnerVerbs {
     pub mode: ConfigPatchSpinnerVerbsMode,
     pub verbs: Vec<String>,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigPatchSpinnerVerbs::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
+}
+impl ConfigPatchSpinnerVerbs {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &["mode", "verbs"],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for ConfigPatchSpinnerVerbs {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigPatchSpinnerVerbs")
+            .field("mode", &self.mode)
+            .field("verbs", &self.verbs)
+            .finish_non_exhaustive()
+    }
 }
 
 #[doc = "Override spinner tips. tips: array of tip strings. excludeDefault: if true, only show custom tips (default: false)."]
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigPatchSpinnerTipsOverride {
     #[serde(
         rename = "excludeDefault",
@@ -3146,8 +5650,32 @@ pub struct ConfigPatchSpinnerTipsOverride {
     )]
     pub exclude_default: Option<bool>,
     pub tips: Vec<String>,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigPatchSpinnerTipsOverride::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
+}
+impl ConfigPatchSpinnerTipsOverride {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &["excludeDefault", "tips"],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for ConfigPatchSpinnerTipsOverride {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigPatchSpinnerTipsOverride")
+            .field("exclude_default", &self.exclude_default)
+            .field("tips", &self.tips)
+            .finish_non_exhaustive()
+    }
 }
 
 #[doc = "Persisted effort level for supported models."]
@@ -3194,11 +5722,11 @@ pub enum ConfigPatchAgentValueColorVariant2 {
 #[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 #[serde(untagged)]
 pub enum ConfigPatchAgentValueColor {
-    Variant1(String),
     Variant2(ConfigPatchAgentValueColorVariant2),
+    Variant1(String),
 }
 
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigPatchAgentValue {
     #[serde(
         default,
@@ -3285,8 +5813,59 @@ pub struct ConfigPatchAgentValue {
         deserialize_with = "crate::openapi_support::present"
     )]
     pub max_steps: Option<i64>,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigPatchAgentValue::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
+}
+impl ConfigPatchAgentValue {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &[
+                "model",
+                "variant",
+                "temperature",
+                "top_p",
+                "prompt",
+                "tools",
+                "disable",
+                "description",
+                "mode",
+                "hidden",
+                "options",
+                "color",
+                "steps",
+                "maxSteps",
+            ],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for ConfigPatchAgentValue {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigPatchAgentValue")
+            .field("model", &self.model)
+            .field("variant", &self.variant)
+            .field("temperature", &self.temperature)
+            .field("top_p", &self.top_p)
+            .field("prompt", &self.prompt)
+            .field("tools", &self.tools)
+            .field("disable", &self.disable)
+            .field("description", &self.description)
+            .field("mode", &self.mode)
+            .field("hidden", &self.hidden)
+            .field("options", &self.options)
+            .field("color", &self.color)
+            .field("steps", &self.steps)
+            .field("max_steps", &self.max_steps)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
@@ -3307,7 +5886,7 @@ pub enum ConfigPatchPluginConfigsValueOptionsValue {
     Variant4(Vec<String>),
 }
 
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigPatchPluginConfigsValue {
     #[doc = "User configuration values for MCP servers keyed by server name"]
     #[serde(
@@ -3330,12 +5909,36 @@ pub struct ConfigPatchPluginConfigsValue {
     )]
     pub options:
         Option<::std::collections::BTreeMap<String, ConfigPatchPluginConfigsValueOptionsValue>>,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigPatchPluginConfigsValue::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
+}
+impl ConfigPatchPluginConfigsValue {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &["mcpServers", "options"],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for ConfigPatchPluginConfigsValue {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigPatchPluginConfigsValue")
+            .field("mcp_servers", &self.mcp_servers)
+            .field("options", &self.options)
+            .finish_non_exhaustive()
+    }
 }
 
 #[doc = "Remote session configuration"]
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigPatchRemote {
     #[doc = "Default environment ID to use for remote sessions"]
     #[serde(
@@ -3345,8 +5948,31 @@ pub struct ConfigPatchRemote {
         deserialize_with = "crate::openapi_support::present"
     )]
     pub default_environment_id: Option<String>,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigPatchRemote::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
+}
+impl ConfigPatchRemote {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &["defaultEnvironmentId"],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for ConfigPatchRemote {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigPatchRemote")
+            .field("default_environment_id", &self.default_environment_id)
+            .finish_non_exhaustive()
+    }
 }
 
 #[doc = "Release channel for auto-updates (latest or stable)"]
@@ -3365,16 +5991,40 @@ pub enum ConfigPatchDisableDeepLinkRegistration {
     Disable,
 }
 
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigPatchAllowedChannelPluginsItem {
     pub marketplace: String,
     pub plugin: String,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigPatchAllowedChannelPluginsItem::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
+}
+impl ConfigPatchAllowedChannelPluginsItem {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &["marketplace", "plugin"],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for ConfigPatchAllowedChannelPluginsItem {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigPatchAllowedChannelPluginsItem")
+            .field("marketplace", &self.marketplace)
+            .field("plugin", &self.plugin)
+            .finish_non_exhaustive()
+    }
 }
 
 #[doc = "Memory eviction configuration for auto-memory."]
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigPatchAutoMemoryEviction {
     #[doc = "Maximum number of memory files per project directory before auto-eviction triggers (default: 100)."]
     #[serde(
@@ -3408,12 +6058,38 @@ pub struct ConfigPatchAutoMemoryEviction {
         deserialize_with = "crate::openapi_support::present"
     )]
     pub protection_days: Option<i64>,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigPatchAutoMemoryEviction::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
+}
+impl ConfigPatchAutoMemoryEviction {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &["maxFiles", "maxAgeDays", "minRecallCount", "protectionDays"],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for ConfigPatchAutoMemoryEviction {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigPatchAutoMemoryEviction")
+            .field("max_files", &self.max_files)
+            .field("max_age_days", &self.max_age_days)
+            .field("min_recall_count", &self.min_recall_count)
+            .field("protection_days", &self.protection_days)
+            .finish_non_exhaustive()
+    }
 }
 
 #[doc = "Adaptive memory extraction gate configuration."]
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigPatchAutoMemoryGate {
     #[doc = "Master switch for the adaptive memory extraction gate."]
     #[serde(
@@ -3503,11 +6179,68 @@ pub struct ConfigPatchAutoMemoryGate {
         deserialize_with = "crate::openapi_support::present"
     )]
     pub high_delta_tokens_cap: Option<i64>,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigPatchAutoMemoryGate::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
 }
+impl ConfigPatchAutoMemoryGate {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &[
+                "adaptiveGateEnabled",
+                "ordinaryTurnExtractionEnabled",
+                "compactHardAttemptEnabled",
+                "cooldownMs",
+                "contextPressureRatio",
+                "toolCallsBetweenExtractions",
+                "compactBarrierTimeoutMs",
+                "normalDeltaRatio",
+                "highDeltaRatio",
+                "normalDeltaTokensCap",
+                "highDeltaTokensCap",
+            ],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for ConfigPatchAutoMemoryGate {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigPatchAutoMemoryGate")
+            .field("adaptive_gate_enabled", &self.adaptive_gate_enabled)
+            .field(
+                "ordinary_turn_extraction_enabled",
+                &self.ordinary_turn_extraction_enabled,
+            )
+            .field(
+                "compact_hard_attempt_enabled",
+                &self.compact_hard_attempt_enabled,
+            )
+            .field("cooldown_ms", &self.cooldown_ms)
+            .field("context_pressure_ratio", &self.context_pressure_ratio)
+            .field(
+                "tool_calls_between_extractions",
+                &self.tool_calls_between_extractions,
+            )
+            .field(
+                "compact_barrier_timeout_ms",
+                &self.compact_barrier_timeout_ms,
+            )
+            .field("normal_delta_ratio", &self.normal_delta_ratio)
+            .field("high_delta_ratio", &self.high_delta_ratio)
+            .field("normal_delta_tokens_cap", &self.normal_delta_tokens_cap)
+            .field("high_delta_tokens_cap", &self.high_delta_tokens_cap)
+            .finish_non_exhaustive()
+    }
+}
 
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigPatchComponentCheckVariant2 {
     #[serde(
         default,
@@ -3546,8 +6279,43 @@ pub struct ConfigPatchComponentCheckVariant2 {
         deserialize_with = "crate::openapi_support::present"
     )]
     pub plugins: Option<bool>,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigPatchComponentCheckVariant2::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
+}
+impl ConfigPatchComponentCheckVariant2 {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &[
+                "enabled",
+                "skills",
+                "commands",
+                "mcpServers",
+                "agents",
+                "plugins",
+            ],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for ConfigPatchComponentCheckVariant2 {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigPatchComponentCheckVariant2")
+            .field("enabled", &self.enabled)
+            .field("skills", &self.skills)
+            .field("commands", &self.commands)
+            .field("mcp_servers", &self.mcp_servers)
+            .field("agents", &self.agents)
+            .field("plugins", &self.plugins)
+            .finish_non_exhaustive()
+    }
 }
 
 #[doc = "Control automatic component checking and installation. true=check all, false=skip all, or specify per-type overrides."]
@@ -3559,7 +6327,7 @@ pub enum ConfigPatchComponentCheck {
 }
 
 #[doc = "Auto mode classifier prompt customization"]
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigPatchAutoMode {
     #[doc = "Rules for the auto mode classifier allow section"]
     #[serde(
@@ -3597,11 +6365,44 @@ pub struct ConfigPatchAutoMode {
         deserialize_with = "crate::openapi_support::present"
     )]
     pub classify_all_shell: Option<bool>,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigPatchAutoMode::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
 }
+impl ConfigPatchAutoMode {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &[
+                "allow",
+                "soft_deny",
+                "hard_deny",
+                "environment",
+                "classifyAllShell",
+            ],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for ConfigPatchAutoMode {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigPatchAutoMode")
+            .field("allow", &self.allow)
+            .field("soft_deny", &self.soft_deny)
+            .field("hard_deny", &self.hard_deny)
+            .field("environment", &self.environment)
+            .field("classify_all_shell", &self.classify_all_shell)
+            .finish_non_exhaustive()
+    }
+}
 
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigPatchSshConfigsItem {
     #[doc = "Unique identifier for this SSH config. Used to match configs across settings sources."]
     pub id: String,
@@ -3634,8 +6435,43 @@ pub struct ConfigPatchSshConfigsItem {
         deserialize_with = "crate::openapi_support::present"
     )]
     pub start_directory: Option<String>,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigPatchSshConfigsItem::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
+}
+impl ConfigPatchSshConfigsItem {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &[
+                "id",
+                "name",
+                "sshHost",
+                "sshPort",
+                "sshIdentityFile",
+                "startDirectory",
+            ],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for ConfigPatchSshConfigsItem {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigPatchSshConfigsItem")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("ssh_host", &self.ssh_host)
+            .field("ssh_port", &self.ssh_port)
+            .field("ssh_identity_file", &self.ssh_identity_file)
+            .field("start_directory", &self.start_directory)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
@@ -3651,7 +6487,7 @@ pub enum ConfigPatchSkillOverridesValue {
 }
 
 #[doc = "Prompt Optimizer configuration for /optimize command"]
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigPatchPromptOptimizer {
     #[doc = "Whether /optimize command is enabled"]
     #[serde(
@@ -3707,12 +6543,52 @@ pub struct ConfigPatchPromptOptimizer {
         deserialize_with = "crate::openapi_support::present"
     )]
     pub shortcut: Option<String>,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigPatchPromptOptimizer::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
+}
+impl ConfigPatchPromptOptimizer {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &[
+                "enabled",
+                "timeoutMs",
+                "maxOutputChars",
+                "telemetryEnabled",
+                "includeRecentConversation",
+                "recentConversationTurns",
+                "shortcut",
+            ],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for ConfigPatchPromptOptimizer {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigPatchPromptOptimizer")
+            .field("enabled", &self.enabled)
+            .field("timeout_ms", &self.timeout_ms)
+            .field("max_output_chars", &self.max_output_chars)
+            .field("telemetry_enabled", &self.telemetry_enabled)
+            .field(
+                "include_recent_conversation",
+                &self.include_recent_conversation,
+            )
+            .field("recent_conversation_turns", &self.recent_conversation_turns)
+            .field("shortcut", &self.shortcut)
+            .finish_non_exhaustive()
+    }
 }
 
 #[doc = "Post-compact context restore configuration. Controls how much token budget is used to restore read files and invoked skills after conversation compaction. Example: { \"ratio\": 0.15, \"cap\": 40000 }"]
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigPatchPostCompactRestore {
     #[doc = "Restore budget as a fraction of effective input budget (default: 0.10). E.g., 0.15 = 15% of the model context window is used for post-compact restore."]
     #[serde(
@@ -3728,11 +6604,35 @@ pub struct ConfigPatchPostCompactRestore {
         deserialize_with = "crate::openapi_support::present"
     )]
     pub cap: Option<i64>,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigPatchPostCompactRestore::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
 }
+impl ConfigPatchPostCompactRestore {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &["ratio", "cap"],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for ConfigPatchPostCompactRestore {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigPatchPostCompactRestore")
+            .field("ratio", &self.ratio)
+            .field("cap", &self.cap)
+            .finish_non_exhaustive()
+    }
+}
 
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigPatchModelErrorHandlingRetry {
     #[doc = "Maximum retry attempts (0-100)"]
     #[serde(
@@ -3758,11 +6658,43 @@ pub struct ConfigPatchModelErrorHandlingRetry {
         deserialize_with = "crate::openapi_support::present"
     )]
     pub quota_recovery_max_wait_seconds: Option<i64>,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigPatchModelErrorHandlingRetry::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
 }
+impl ConfigPatchModelErrorHandlingRetry {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &[
+                "retryMaxAttempts",
+                "retryWhenQuotaRecovery",
+                "quotaRecoveryMaxWaitSeconds",
+            ],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for ConfigPatchModelErrorHandlingRetry {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigPatchModelErrorHandlingRetry")
+            .field("retry_max_attempts", &self.retry_max_attempts)
+            .field("retry_when_quota_recovery", &self.retry_when_quota_recovery)
+            .field(
+                "quota_recovery_max_wait_seconds",
+                &self.quota_recovery_max_wait_seconds,
+            )
+            .finish_non_exhaustive()
+    }
+}
 
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigPatchModelErrorHandlingModelSwitchSwitchBack {
     #[doc = "Enable switch-back to original model"]
     #[serde(
@@ -3787,11 +6719,36 @@ pub struct ConfigPatchModelErrorHandlingModelSwitchSwitchBack {
         deserialize_with = "crate::openapi_support::present"
     )]
     pub max_attempts: Option<i64>,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigPatchModelErrorHandlingModelSwitchSwitchBack::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
 }
+impl ConfigPatchModelErrorHandlingModelSwitchSwitchBack {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &["enabled", "delayMs", "maxAttempts"],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for ConfigPatchModelErrorHandlingModelSwitchSwitchBack {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigPatchModelErrorHandlingModelSwitchSwitchBack")
+            .field("enabled", &self.enabled)
+            .field("delay_ms", &self.delay_ms)
+            .field("max_attempts", &self.max_attempts)
+            .finish_non_exhaustive()
+    }
+}
 
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigPatchModelErrorHandlingModelSwitch {
     #[doc = "Enable config-driven model switch (non-Auto models only)"]
     #[serde(
@@ -3815,12 +6772,37 @@ pub struct ConfigPatchModelErrorHandlingModelSwitch {
         deserialize_with = "crate::openapi_support::present"
     )]
     pub switch_back: Option<ConfigPatchModelErrorHandlingModelSwitchSwitchBack>,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigPatchModelErrorHandlingModelSwitch::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
+}
+impl ConfigPatchModelErrorHandlingModelSwitch {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &["enabled", "switchChain", "switchBack"],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for ConfigPatchModelErrorHandlingModelSwitch {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigPatchModelErrorHandlingModelSwitch")
+            .field("enabled", &self.enabled)
+            .field("switch_chain", &self.switch_chain)
+            .field("switch_back", &self.switch_back)
+            .finish_non_exhaustive()
+    }
 }
 
 #[doc = "Model error handling configuration: retry strategy, model switch, switchBack. All fields optional; defaults align with existing hardcoded behavior for zero behavior change."]
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigPatchModelErrorHandling {
     #[serde(
         default,
@@ -3835,11 +6817,35 @@ pub struct ConfigPatchModelErrorHandling {
         deserialize_with = "crate::openapi_support::present"
     )]
     pub model_switch: Option<ConfigPatchModelErrorHandlingModelSwitch>,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigPatchModelErrorHandling::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
 }
+impl ConfigPatchModelErrorHandling {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &["retry", "modelSwitch"],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for ConfigPatchModelErrorHandling {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigPatchModelErrorHandling")
+            .field("retry", &self.retry)
+            .field("model_switch", &self.model_switch)
+            .finish_non_exhaustive()
+    }
+}
 
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigPatchProvidersValueModelsValueVariantsValue {
     #[serde(
         default,
@@ -3847,11 +6853,30 @@ pub struct ConfigPatchProvidersValueModelsValueVariantsValue {
         deserialize_with = "crate::openapi_support::present"
     )]
     pub disabled: Option<bool>,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigPatchProvidersValueModelsValueVariantsValue::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
 }
+impl ConfigPatchProvidersValueModelsValueVariantsValue {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(fields, &["disabled"], serializer)
+    }
+}
+impl ::std::fmt::Debug for ConfigPatchProvidersValueModelsValueVariantsValue {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigPatchProvidersValueModelsValueVariantsValue")
+            .field("disabled", &self.disabled)
+            .finish_non_exhaustive()
+    }
+}
 
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigPatchProvidersValueModelsValue {
     #[serde(
         default,
@@ -3861,8 +6886,27 @@ pub struct ConfigPatchProvidersValueModelsValue {
     pub variants: Option<
         ::std::collections::BTreeMap<String, ConfigPatchProvidersValueModelsValueVariantsValue>,
     >,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigPatchProvidersValueModelsValue::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
+}
+impl ConfigPatchProvidersValueModelsValue {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(fields, &["variants"], serializer)
+    }
+}
+impl ::std::fmt::Debug for ConfigPatchProvidersValueModelsValue {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigPatchProvidersValueModelsValue")
+            .field("variants", &self.variants)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
@@ -3872,7 +6916,7 @@ pub enum ConfigPatchProvidersValueOptionsTimeout {
     Variant2(crate::LiteralBool<false>),
 }
 
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigPatchProvidersValueOptions {
     #[serde(
         rename = "apiKey",
@@ -3915,11 +6959,45 @@ pub struct ConfigPatchProvidersValueOptions {
         deserialize_with = "crate::openapi_support::present"
     )]
     pub chunk_timeout: Option<i64>,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigPatchProvidersValueOptions::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
 }
+impl ConfigPatchProvidersValueOptions {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &[
+                "apiKey",
+                "baseURL",
+                "enterpriseUrl",
+                "setCacheKey",
+                "timeout",
+                "chunkTimeout",
+            ],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for ConfigPatchProvidersValueOptions {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigPatchProvidersValueOptions")
+            .field("base_url", &self.base_url)
+            .field("enterprise_url", &self.enterprise_url)
+            .field("set_cache_key", &self.set_cache_key)
+            .field("timeout", &self.timeout)
+            .field("chunk_timeout", &self.chunk_timeout)
+            .finish_non_exhaustive()
+    }
+}
 
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigPatchProvidersValue {
     #[serde(
         default,
@@ -3945,11 +7023,37 @@ pub struct ConfigPatchProvidersValue {
         deserialize_with = "crate::openapi_support::present"
     )]
     pub options: Option<ConfigPatchProvidersValueOptions>,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigPatchProvidersValue::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
 }
+impl ConfigPatchProvidersValue {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &["whitelist", "blacklist", "models", "options"],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for ConfigPatchProvidersValue {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigPatchProvidersValue")
+            .field("whitelist", &self.whitelist)
+            .field("blacklist", &self.blacklist)
+            .field("models", &self.models)
+            .field("options", &self.options)
+            .finish_non_exhaustive()
+    }
+}
 
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigPatchCommandValue {
     pub template: String,
     #[serde(
@@ -3976,8 +7080,35 @@ pub struct ConfigPatchCommandValue {
         deserialize_with = "crate::openapi_support::present"
     )]
     pub subtask: Option<bool>,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigPatchCommandValue::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
+}
+impl ConfigPatchCommandValue {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &["template", "description", "agent", "model", "subtask"],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for ConfigPatchCommandValue {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigPatchCommandValue")
+            .field("template", &self.template)
+            .field("description", &self.description)
+            .field("agent", &self.agent)
+            .field("model", &self.model)
+            .field("subtask", &self.subtask)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
@@ -4051,7 +7182,7 @@ pub enum ConfigPatchPermissionAdditionalProperty {
 }
 
 #[doc = "Permission sub-schema (opencode compatibility, singular form)"]
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigPatchPermission {
     #[serde(
         default,
@@ -4143,9 +7274,62 @@ pub struct ConfigPatchPermission {
         deserialize_with = "crate::openapi_support::present"
     )]
     pub skill: Option<ConfigPatchPermissionSkill>,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigPatchPermission::serialize_additional_properties"
+    )]
     pub additional_properties:
         ::std::collections::BTreeMap<String, ConfigPatchPermissionAdditionalProperty>,
+}
+impl ConfigPatchPermission {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ConfigPatchPermissionAdditionalProperty>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &[
+                "read",
+                "edit",
+                "glob",
+                "grep",
+                "list",
+                "bash",
+                "task",
+                "todowrite",
+                "question",
+                "webfetch",
+                "websearch",
+                "codesearch",
+                "lsp",
+                "doom_loop",
+                "skill",
+            ],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for ConfigPatchPermission {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigPatchPermission")
+            .field("read", &self.read)
+            .field("edit", &self.edit)
+            .field("glob", &self.glob)
+            .field("grep", &self.grep)
+            .field("list", &self.list)
+            .field("bash", &self.bash)
+            .field("task", &self.task)
+            .field("todowrite", &self.todowrite)
+            .field("question", &self.question)
+            .field("webfetch", &self.webfetch)
+            .field("websearch", &self.websearch)
+            .field("codesearch", &self.codesearch)
+            .field("lsp", &self.lsp)
+            .field("doom_loop", &self.doom_loop)
+            .field("skill", &self.skill)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
@@ -4180,13 +7364,38 @@ pub enum ConfigPatchPluginOriginsItemScope {
     Local,
 }
 
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigPatchPluginOriginsItem {
     pub spec: ConfigPatchPluginOriginsItemSpec,
     pub source: String,
     pub scope: ConfigPatchPluginOriginsItemScope,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigPatchPluginOriginsItem::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
+}
+impl ConfigPatchPluginOriginsItem {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &["spec", "source", "scope"],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for ConfigPatchPluginOriginsItem {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigPatchPluginOriginsItem")
+            .field("spec", &self.spec)
+            .field("source", &self.source)
+            .field("scope", &self.scope)
+            .finish_non_exhaustive()
+    }
 }
 
 #[doc = "Log level"]
@@ -4205,7 +7414,7 @@ pub enum ConfigPatchLogLevel {
 }
 
 #[doc = "Skills paths and URLs"]
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigPatchSkills {
     #[serde(
         default,
@@ -4219,12 +7428,36 @@ pub struct ConfigPatchSkills {
         deserialize_with = "crate::openapi_support::present"
     )]
     pub urls: Option<Vec<String>>,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigPatchSkills::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
+}
+impl ConfigPatchSkills {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &["paths", "urls"],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for ConfigPatchSkills {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigPatchSkills")
+            .field("paths", &self.paths)
+            .field("urls", &self.urls)
+            .finish_non_exhaustive()
+    }
 }
 
 #[doc = "File watcher configuration"]
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigPatchWatcher {
     #[serde(
         default,
@@ -4232,8 +7465,27 @@ pub struct ConfigPatchWatcher {
         deserialize_with = "crate::openapi_support::present"
     )]
     pub ignore: Option<Vec<String>>,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigPatchWatcher::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
+}
+impl ConfigPatchWatcher {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(fields, &["ignore"], serializer)
+    }
+}
+impl ::std::fmt::Debug for ConfigPatchWatcher {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigPatchWatcher")
+            .field("ignore", &self.ignore)
+            .finish_non_exhaustive()
+    }
 }
 
 #[doc = "Share mode"]
@@ -4261,7 +7513,7 @@ pub enum ConfigPatchAutoupdate {
     Variant2(ConfigPatchAutoupdateVariant2),
 }
 
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigPatchFormatterVariant2Value {
     #[serde(
         default,
@@ -4287,8 +7539,34 @@ pub struct ConfigPatchFormatterVariant2Value {
         deserialize_with = "crate::openapi_support::present"
     )]
     pub extensions: Option<Vec<String>>,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigPatchFormatterVariant2Value::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
+}
+impl ConfigPatchFormatterVariant2Value {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &["disabled", "command", "environment", "extensions"],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for ConfigPatchFormatterVariant2Value {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigPatchFormatterVariant2Value")
+            .field("disabled", &self.disabled)
+            .field("command", &self.command)
+            .field("environment", &self.environment)
+            .field("extensions", &self.extensions)
+            .finish_non_exhaustive()
+    }
 }
 
 #[doc = "Formatter configuration"]
@@ -4305,7 +7583,7 @@ pub struct ConfigPatchLspVariant2ValueVariant1 {
     pub disabled: crate::LiteralBool<true>,
 }
 
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigPatchLspVariant2ValueVariant2 {
     pub command: Vec<String>,
     #[serde(
@@ -4332,8 +7610,34 @@ pub struct ConfigPatchLspVariant2ValueVariant2 {
         deserialize_with = "crate::openapi_support::present"
     )]
     pub initialization: Option<::std::collections::BTreeMap<String, ::serde_json::Value>>,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigPatchLspVariant2ValueVariant2::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
+}
+impl ConfigPatchLspVariant2ValueVariant2 {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &["command", "extensions", "disabled", "env", "initialization"],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for ConfigPatchLspVariant2ValueVariant2 {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigPatchLspVariant2ValueVariant2")
+            .field("command", &self.command)
+            .field("extensions", &self.extensions)
+            .field("disabled", &self.disabled)
+            .field("initialization", &self.initialization)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
@@ -4352,7 +7656,7 @@ pub enum ConfigPatchLsp {
 }
 
 #[doc = "Compaction settings"]
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigPatchCompaction {
     #[serde(
         default,
@@ -4372,12 +7676,37 @@ pub struct ConfigPatchCompaction {
         deserialize_with = "crate::openapi_support::present"
     )]
     pub reserved: Option<i64>,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigPatchCompaction::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
+}
+impl ConfigPatchCompaction {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &["auto", "prune", "reserved"],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for ConfigPatchCompaction {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigPatchCompaction")
+            .field("auto", &self.auto)
+            .field("prune", &self.prune)
+            .field("reserved", &self.reserved)
+            .finish_non_exhaustive()
+    }
 }
 
 #[doc = "Experimental features"]
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigPatchExperimental {
     #[serde(
         default,
@@ -4416,12 +7745,47 @@ pub struct ConfigPatchExperimental {
         deserialize_with = "crate::openapi_support::present"
     )]
     pub mcp_timeout: Option<i64>,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigPatchExperimental::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
+}
+impl ConfigPatchExperimental {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &[
+                "disable_paste_summary",
+                "batch_tool",
+                "openTelemetry",
+                "primary_tools",
+                "continue_loop_on_deny",
+                "mcp_timeout",
+            ],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for ConfigPatchExperimental {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigPatchExperimental")
+            .field("disable_paste_summary", &self.disable_paste_summary)
+            .field("batch_tool", &self.batch_tool)
+            .field("open_telemetry", &self.open_telemetry)
+            .field("primary_tools", &self.primary_tools)
+            .field("continue_loop_on_deny", &self.continue_loop_on_deny)
+            .field("mcp_timeout", &self.mcp_timeout)
+            .finish_non_exhaustive()
+    }
 }
 
 #[doc = "Server runtime configuration"]
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigPatchServer {
     #[doc = "Server listen port"]
     #[serde(
@@ -4475,12 +7839,52 @@ pub struct ConfigPatchServer {
         deserialize_with = "crate::openapi_support::present"
     )]
     pub max_active_prompts_per_workspace: Option<i64>,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigPatchServer::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
+}
+impl ConfigPatchServer {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &[
+                "port",
+                "hostname",
+                "mdns",
+                "mdnsDomain",
+                "cors",
+                "maxActivePrompts",
+                "maxActivePromptsPerWorkspace",
+            ],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for ConfigPatchServer {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigPatchServer")
+            .field("port", &self.port)
+            .field("hostname", &self.hostname)
+            .field("mdns", &self.mdns)
+            .field("mdns_domain", &self.mdns_domain)
+            .field("cors", &self.cors)
+            .field("max_active_prompts", &self.max_active_prompts)
+            .field(
+                "max_active_prompts_per_workspace",
+                &self.max_active_prompts_per_workspace,
+            )
+            .finish_non_exhaustive()
+    }
 }
 
 #[doc = "ConfigPatchSchema"]
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigPatch {
     #[doc = "JSON Schema reference for CodeAgent settings"]
     #[serde(
@@ -5632,8 +9036,383 @@ pub struct ConfigPatch {
         deserialize_with = "crate::openapi_support::present"
     )]
     pub skill_budget_percent: Option<f64>,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigPatch::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
+}
+impl ConfigPatch {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &[
+                "$schema",
+                "apiKeyHelper",
+                "awsCredentialExport",
+                "awsAuthRefresh",
+                "gcpAuthRefresh",
+                "fileSuggestion",
+                "fileSuggestionSearch",
+                "respectGitignore",
+                "cleanupPeriodDays",
+                "env",
+                "mcpServers",
+                "attribution",
+                "includeCoAuthoredBy",
+                "includeGitInstructions",
+                "permissions",
+                "permissionWaitTimeoutMs",
+                "model",
+                "provider",
+                "enterprise",
+                "temperature",
+                "topP",
+                "frequencyPenalty",
+                "presencePenalty",
+                "availableModels",
+                "modelOverrides",
+                "enableAllProjectMcpServers",
+                "mcpToolNameMaxLength",
+                "enabledMcpjsonServers",
+                "disabledMcpjsonServers",
+                "allowedMcpServers",
+                "deniedMcpServers",
+                "hooks",
+                "worktree",
+                "disableAllHooks",
+                "winpet",
+                "defaultShell",
+                "allowManagedHooksOnly",
+                "allowInlineShellCommandsInSkills",
+                "allowedHttpHookUrls",
+                "httpHookAllowedEnvVars",
+                "allowManagedPermissionRulesOnly",
+                "allowManagedMcpServersOnly",
+                "strictPluginOnlyCustomization",
+                "statusLine",
+                "enabledPlugins",
+                "extraKnownMarketplaces",
+                "strictKnownMarketplaces",
+                "blockedMarketplaces",
+                "forceLoginMethod",
+                "forceLoginOrgUUID",
+                "otelHeadersHelper",
+                "outputStyle",
+                "language",
+                "skipWebFetchPreflight",
+                "emitSdkMessage",
+                "sandbox",
+                "securityConfigured",
+                "sensitiveFilePatterns",
+                "sensitiveFileOutsideCwdBehavior",
+                "feedbackSurveyRate",
+                "skillResidentCacheEnabled",
+                "skillSearchEnabled",
+                "alwaysResidentSkills",
+                "spinnerTipsEnabled",
+                "spinnerVerbs",
+                "spinnerTipsOverride",
+                "syntaxHighlightingDisabled",
+                "terminalTitleFromRename",
+                "alwaysThinkingEnabled",
+                "disableSubagentThinking",
+                "effortLevel",
+                "passthroughMetadata",
+                "stripEnableThinkingForCustomModel",
+                "advisorModel",
+                "fastMode",
+                "fastModePerSessionOptIn",
+                "promptSuggestionEnabled",
+                "showClearContextOnPlanAccept",
+                "agent",
+                "companyAnnouncements",
+                "pluginConfigs",
+                "remote",
+                "autoUpdatesChannel",
+                "disableDeepLinkRegistration",
+                "minimumVersion",
+                "plansDirectory",
+                "channelsEnabled",
+                "allowedChannelPlugins",
+                "prefersReducedMotion",
+                "autoMemoryEnabled",
+                "memoryExtractInterval",
+                "autoMemoryDirectory",
+                "experienceEnabled",
+                "autoMemoryEviction",
+                "autoMemoryGate",
+                "componentCheck",
+                "autoDreamEnabled",
+                "showThinkingSummaries",
+                "skipDangerousModePermissionPrompt",
+                "autoMode",
+                "sshConfigs",
+                "agentsMdExcludes",
+                "pluginTrustMessage",
+                "skillOverrides",
+                "customBuiltInLspConfig",
+                "promptOptimizer",
+                "passToken",
+                "desktopNotificationsEnabled",
+                "opencodeCompat",
+                "claudeCompat",
+                "agentsCompat",
+                "scrollSpeed",
+                "scrollAccelMultiplier",
+                "timezone",
+                "postCompactRestore",
+                "modelErrorHandling",
+                "small_model",
+                "default_agent",
+                "providers",
+                "command",
+                "tools",
+                "autoRecapEnabled",
+                "verbose",
+                "permission",
+                "mcp",
+                "instructions",
+                "plugin",
+                "plugin_origins",
+                "disabled_providers",
+                "enabled_providers",
+                "logLevel",
+                "skills",
+                "watcher",
+                "snapshot",
+                "share",
+                "autoshare",
+                "autoupdate",
+                "username",
+                "mode",
+                "formatter",
+                "lsp",
+                "compaction",
+                "experimental",
+                "server",
+                "sessionID",
+                "memoryExtractEnabled",
+                "nonInteractiveMemoryExtractEnabled",
+                "skillBudgetPercent",
+            ],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for ConfigPatch {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigPatch")
+            .field("schema", &self.schema)
+            .field("api_key_helper", &self.api_key_helper)
+            .field("aws_credential_export", &self.aws_credential_export)
+            .field("aws_auth_refresh", &self.aws_auth_refresh)
+            .field("gcp_auth_refresh", &self.gcp_auth_refresh)
+            .field("file_suggestion", &self.file_suggestion)
+            .field("file_suggestion_search", &self.file_suggestion_search)
+            .field("respect_gitignore", &self.respect_gitignore)
+            .field("cleanup_period_days", &self.cleanup_period_days)
+            .field("mcp_servers", &self.mcp_servers)
+            .field("attribution", &self.attribution)
+            .field("include_co_authored_by", &self.include_co_authored_by)
+            .field("include_git_instructions", &self.include_git_instructions)
+            .field("permissions", &self.permissions)
+            .field(
+                "permission_wait_timeout_ms",
+                &self.permission_wait_timeout_ms,
+            )
+            .field("model", &self.model)
+            .field("provider", &self.provider)
+            .field("enterprise", &self.enterprise)
+            .field("temperature", &self.temperature)
+            .field("top_p", &self.top_p)
+            .field("frequency_penalty", &self.frequency_penalty)
+            .field("presence_penalty", &self.presence_penalty)
+            .field("available_models", &self.available_models)
+            .field("model_overrides", &self.model_overrides)
+            .field(
+                "enable_all_project_mcp_servers",
+                &self.enable_all_project_mcp_servers,
+            )
+            .field("mcp_tool_name_max_length", &self.mcp_tool_name_max_length)
+            .field("enabled_mcpjson_servers", &self.enabled_mcpjson_servers)
+            .field("disabled_mcpjson_servers", &self.disabled_mcpjson_servers)
+            .field("allowed_mcp_servers", &self.allowed_mcp_servers)
+            .field("denied_mcp_servers", &self.denied_mcp_servers)
+            .field("hooks", &self.hooks)
+            .field("worktree", &self.worktree)
+            .field("disable_all_hooks", &self.disable_all_hooks)
+            .field("winpet", &self.winpet)
+            .field("default_shell", &self.default_shell)
+            .field("allow_managed_hooks_only", &self.allow_managed_hooks_only)
+            .field(
+                "allow_inline_shell_commands_in_skills",
+                &self.allow_inline_shell_commands_in_skills,
+            )
+            .field("allowed_http_hook_urls", &self.allowed_http_hook_urls)
+            .field(
+                "http_hook_allowed_env_vars",
+                &self.http_hook_allowed_env_vars,
+            )
+            .field(
+                "allow_managed_permission_rules_only",
+                &self.allow_managed_permission_rules_only,
+            )
+            .field(
+                "allow_managed_mcp_servers_only",
+                &self.allow_managed_mcp_servers_only,
+            )
+            .field(
+                "strict_plugin_only_customization",
+                &self.strict_plugin_only_customization,
+            )
+            .field("status_line", &self.status_line)
+            .field("enabled_plugins", &self.enabled_plugins)
+            .field("extra_known_marketplaces", &self.extra_known_marketplaces)
+            .field("strict_known_marketplaces", &self.strict_known_marketplaces)
+            .field("blocked_marketplaces", &self.blocked_marketplaces)
+            .field("force_login_method", &self.force_login_method)
+            .field("force_login_org_uuid", &self.force_login_org_uuid)
+            .field("otel_headers_helper", &self.otel_headers_helper)
+            .field("output_style", &self.output_style)
+            .field("language", &self.language)
+            .field("skip_web_fetch_preflight", &self.skip_web_fetch_preflight)
+            .field("emit_sdk_message", &self.emit_sdk_message)
+            .field("sandbox", &self.sandbox)
+            .field("security_configured", &self.security_configured)
+            .field("sensitive_file_patterns", &self.sensitive_file_patterns)
+            .field(
+                "sensitive_file_outside_cwd_behavior",
+                &self.sensitive_file_outside_cwd_behavior,
+            )
+            .field("feedback_survey_rate", &self.feedback_survey_rate)
+            .field(
+                "skill_resident_cache_enabled",
+                &self.skill_resident_cache_enabled,
+            )
+            .field("skill_search_enabled", &self.skill_search_enabled)
+            .field("always_resident_skills", &self.always_resident_skills)
+            .field("spinner_tips_enabled", &self.spinner_tips_enabled)
+            .field("spinner_verbs", &self.spinner_verbs)
+            .field("spinner_tips_override", &self.spinner_tips_override)
+            .field(
+                "syntax_highlighting_disabled",
+                &self.syntax_highlighting_disabled,
+            )
+            .field(
+                "terminal_title_from_rename",
+                &self.terminal_title_from_rename,
+            )
+            .field("always_thinking_enabled", &self.always_thinking_enabled)
+            .field("disable_subagent_thinking", &self.disable_subagent_thinking)
+            .field("effort_level", &self.effort_level)
+            .field("passthrough_metadata", &self.passthrough_metadata)
+            .field(
+                "strip_enable_thinking_for_custom_model",
+                &self.strip_enable_thinking_for_custom_model,
+            )
+            .field("advisor_model", &self.advisor_model)
+            .field("fast_mode", &self.fast_mode)
+            .field(
+                "fast_mode_per_session_opt_in",
+                &self.fast_mode_per_session_opt_in,
+            )
+            .field("prompt_suggestion_enabled", &self.prompt_suggestion_enabled)
+            .field(
+                "show_clear_context_on_plan_accept",
+                &self.show_clear_context_on_plan_accept,
+            )
+            .field("agent", &self.agent)
+            .field("company_announcements", &self.company_announcements)
+            .field("plugin_configs", &self.plugin_configs)
+            .field("remote", &self.remote)
+            .field("auto_updates_channel", &self.auto_updates_channel)
+            .field(
+                "disable_deep_link_registration",
+                &self.disable_deep_link_registration,
+            )
+            .field("minimum_version", &self.minimum_version)
+            .field("plans_directory", &self.plans_directory)
+            .field("channels_enabled", &self.channels_enabled)
+            .field("allowed_channel_plugins", &self.allowed_channel_plugins)
+            .field("prefers_reduced_motion", &self.prefers_reduced_motion)
+            .field("auto_memory_enabled", &self.auto_memory_enabled)
+            .field("memory_extract_interval", &self.memory_extract_interval)
+            .field("auto_memory_directory", &self.auto_memory_directory)
+            .field("experience_enabled", &self.experience_enabled)
+            .field("auto_memory_eviction", &self.auto_memory_eviction)
+            .field("auto_memory_gate", &self.auto_memory_gate)
+            .field("component_check", &self.component_check)
+            .field("auto_dream_enabled", &self.auto_dream_enabled)
+            .field("show_thinking_summaries", &self.show_thinking_summaries)
+            .field(
+                "skip_dangerous_mode_permission_prompt",
+                &self.skip_dangerous_mode_permission_prompt,
+            )
+            .field("auto_mode", &self.auto_mode)
+            .field("ssh_configs", &self.ssh_configs)
+            .field("agents_md_excludes", &self.agents_md_excludes)
+            .field("plugin_trust_message", &self.plugin_trust_message)
+            .field("skill_overrides", &self.skill_overrides)
+            .field(
+                "custom_built_in_lsp_config",
+                &self.custom_built_in_lsp_config,
+            )
+            .field("prompt_optimizer", &self.prompt_optimizer)
+            .field("pass_token", &self.pass_token)
+            .field(
+                "desktop_notifications_enabled",
+                &self.desktop_notifications_enabled,
+            )
+            .field("opencode_compat", &self.opencode_compat)
+            .field("claude_compat", &self.claude_compat)
+            .field("agents_compat", &self.agents_compat)
+            .field("scroll_speed", &self.scroll_speed)
+            .field("scroll_accel_multiplier", &self.scroll_accel_multiplier)
+            .field("timezone", &self.timezone)
+            .field("post_compact_restore", &self.post_compact_restore)
+            .field("model_error_handling", &self.model_error_handling)
+            .field("small_model", &self.small_model)
+            .field("default_agent", &self.default_agent)
+            .field("providers", &self.providers)
+            .field("command", &self.command)
+            .field("tools", &self.tools)
+            .field("auto_recap_enabled", &self.auto_recap_enabled)
+            .field("verbose", &self.verbose)
+            .field("permission", &self.permission)
+            .field("mcp", &self.mcp)
+            .field("instructions", &self.instructions)
+            .field("plugin", &self.plugin)
+            .field("plugin_origins", &self.plugin_origins)
+            .field("disabled_providers", &self.disabled_providers)
+            .field("enabled_providers", &self.enabled_providers)
+            .field("log_level", &self.log_level)
+            .field("skills", &self.skills)
+            .field("watcher", &self.watcher)
+            .field("snapshot", &self.snapshot)
+            .field("share", &self.share)
+            .field("autoshare", &self.autoshare)
+            .field("autoupdate", &self.autoupdate)
+            .field("username", &self.username)
+            .field("mode", &self.mode)
+            .field("formatter", &self.formatter)
+            .field("lsp", &self.lsp)
+            .field("compaction", &self.compaction)
+            .field("experimental", &self.experimental)
+            .field("server", &self.server)
+            .field("session_id", &self.session_id)
+            .field("memory_extract_enabled", &self.memory_extract_enabled)
+            .field(
+                "non_interactive_memory_extract_enabled",
+                &self.non_interactive_memory_extract_enabled,
+            )
+            .field("skill_budget_percent", &self.skill_budget_percent)
+            .finish_non_exhaustive()
+    }
 }
 
 #[doc = "GET /config/providers (`config.providers`)."]

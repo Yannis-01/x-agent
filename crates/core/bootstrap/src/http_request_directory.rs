@@ -10,11 +10,17 @@ use std::{
     sync::Arc,
 };
 
+#[derive(Clone)]
+pub(super) struct SkipRequestDirectory;
+
 pub(crate) async fn resolve(
     State(startup_directory): State<Option<Arc<Path>>>,
     mut request: Request,
     next: Next,
 ) -> Response {
+    if request.extensions().get::<SkipRequestDirectory>().is_some() {
+        return next.run(request).await;
+    }
     match resolve_directory(
         startup_directory.as_deref(),
         request.uri(),
@@ -37,11 +43,22 @@ async fn resolve_directory(
     uri: &Uri,
     headers: &HeaderMap,
 ) -> Result<Option<PathBuf>, ApiError> {
-    if let Some(query) = uri.query()
-        && let Some((_, directory)) =
-            form_urlencoded::parse(query.as_bytes()).find(|(key, _)| key == "directory")
-    {
-        return normalize(&directory, base).await.map(Some);
+    if let Some(query) = uri.query() {
+        for pair in query.split('&') {
+            let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
+            let name = name.replace('+', " ");
+            if percent_encoding::percent_decode_str(&name)
+                .decode_utf8()
+                .as_deref()
+                == Ok("directory")
+            {
+                let value = value.replace('+', " ");
+                let directory = percent_encoding::percent_decode_str(&value)
+                    .decode_utf8()
+                    .map_err(|_| invalid_directory())?;
+                return normalize(&directory, base).await.map(Some);
+            }
+        }
     }
 
     // Resolve ?workspace= through WorkspaceService once that service is available.
@@ -94,8 +111,18 @@ async fn normalize(directory: &str, base: Option<&Path>) -> Result<PathBuf, ApiE
     };
     let normalized: PathBuf = absolute.components().collect();
     #[cfg(windows)]
-    if let Ok(actual) = tokio::fs::canonicalize(&normalized).await {
-        return Ok(actual);
+    {
+        use std::path::Prefix;
+        if !matches!(
+            normalized.components().next(),
+            Some(Component::Prefix(prefix))
+                if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
+        ) {
+            return Err(invalid_directory());
+        }
+        if let Ok(actual) = tokio::fs::canonicalize(&normalized).await {
+            return Ok(actual);
+        }
     }
     Ok(normalized)
 }

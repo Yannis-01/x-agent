@@ -5,7 +5,7 @@ pub enum EventTuiPromptInjectRequestType {
     TuiPromptInjectRequest,
 }
 
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct EventTuiPromptInjectRequestPropertiesOptions {
     #[serde(
         default,
@@ -34,11 +34,37 @@ pub struct EventTuiPromptInjectRequestPropertiesOptions {
         deserialize_with = "crate::openapi_support::present"
     )]
     pub no_reply: Option<bool>,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "EventTuiPromptInjectRequestPropertiesOptions::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
 }
+impl EventTuiPromptInjectRequestPropertiesOptions {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &["priority", "isMeta", "agentId", "noReply"],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for EventTuiPromptInjectRequestPropertiesOptions {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("EventTuiPromptInjectRequestPropertiesOptions")
+            .field("priority", &self.priority)
+            .field("is_meta", &self.is_meta)
+            .field("agent_id", &self.agent_id)
+            .field("no_reply", &self.no_reply)
+            .finish_non_exhaustive()
+    }
+}
 
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct EventTuiPromptInjectRequestPropertiesEventSource {
     #[serde(rename = "type")]
     pub field_type: String,
@@ -49,8 +75,33 @@ pub struct EventTuiPromptInjectRequestPropertiesEventSource {
         deserialize_with = "crate::openapi_support::present"
     )]
     pub source: Option<String>,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "EventTuiPromptInjectRequestPropertiesEventSource::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
+}
+impl EventTuiPromptInjectRequestPropertiesEventSource {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &["type", "name", "source"],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for EventTuiPromptInjectRequestPropertiesEventSource {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("EventTuiPromptInjectRequestPropertiesEventSource")
+            .field("field_type", &self.field_type)
+            .field("name", &self.name)
+            .field("source", &self.source)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
@@ -76,7 +127,7 @@ pub enum EventTuiPromptAppendRequestType {
     TuiPromptAppendRequest,
 }
 
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct EventTuiPromptAppendRequestPropertiesEventSource {
     #[serde(rename = "type")]
     pub field_type: String,
@@ -87,8 +138,33 @@ pub struct EventTuiPromptAppendRequestPropertiesEventSource {
         deserialize_with = "crate::openapi_support::present"
     )]
     pub source: Option<String>,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "EventTuiPromptAppendRequestPropertiesEventSource::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
+}
+impl EventTuiPromptAppendRequestPropertiesEventSource {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &["type", "name", "source"],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for EventTuiPromptAppendRequestPropertiesEventSource {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("EventTuiPromptAppendRequestPropertiesEventSource")
+            .field("field_type", &self.field_type)
+            .field("name", &self.name)
+            .field("source", &self.source)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]

@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import re
 import subprocess
+import tempfile
 
 ROOT = Path(__file__).resolve().parents[1] / "crates/core/wire/core-wire/src"
 CATEGORIES = ("requests", "responses", "events")
@@ -70,6 +71,8 @@ def unique_name(base, reserved):
 
 
 def split_null(schema):
+    if isinstance(schema, bool):
+        return schema, False
     if schema.get("type") == "null":
         return None, True
     kinds = schema.get("type")
@@ -214,7 +217,8 @@ class Generator:
         # Tagged SSE variants stay with the event's namespace. Other components
         # belong to the nearest operation that references them.
         for name, schema in self.schemas.items():
-            tag = schema.get("properties", {}).get("type", {}).get("const")
+            field = schema.get("properties", {}).get("type") if isinstance(schema, dict) else None
+            tag = field.get("const") if isinstance(field, dict) else None
             original = self.original_names[name]
             if original in {"Event", "GlobalEvent"}:
                 self.homes[name] = ("events", "event" if original == "Event" else "global")
@@ -305,7 +309,22 @@ class Generator:
             return "::serde_json::Value"
         raise ValueError(f"Unsupported schema for {suggested}: {schema}")
 
+    def nullable_reference(self, schema):
+        visited = set()
+        while isinstance(schema, dict) and "$ref" in schema:
+            name = ref_name(schema)
+            if name in visited:
+                return False
+            visited.add(name)
+            schema = self.schemas[name]
+        inner, nullable = split_null(schema)
+        return nullable and inner is not None
+
     def define(self, name, schema, home, owner=None, description=None):
+        if isinstance(schema, bool):
+            rust = self.rust_type(schema, name, home, owner)
+            self.emitted[home].append("\n".join(doc_lines(description) + [f"pub type {name} = {rust};"]))
+            return
         lines = doc_lines(description or schema.get("description"))
         _, nullable = split_null(schema)
         kind = schema.get("type")
@@ -324,11 +343,17 @@ class Generator:
         elif not nullable and (variants is not None or isinstance(kind, list)):
             lines += [derive, "#[serde(untagged)]", f"pub enum {name} {{"]
             used = set()
-            for i, variant in enumerate(variants if variants is not None else [{"type": k} for k in kind], 1):
-                if "$ref" in variant:
+            options = variants if variants is not None else [{"type": k} for k in kind]
+            entries = list(enumerate(options, 1))
+            if len(options) == 2 and all(isinstance(option, dict) for option in options):
+                free_string, restricted_string = options
+                if free_string == {"type": "string"} and restricted_string.get("type") == "string" and "enum" in restricted_string:
+                    entries.reverse()
+            for i, variant in entries:
+                if isinstance(variant, dict) and "$ref" in variant:
                     hint = self.names[ref_name(variant)]
                 else:
-                    discriminator = next((f.get("const") for f in variant.get("properties", {}).values()
+                    discriminator = next((f.get("const") for f in (variant.get("properties", {}) if isinstance(variant, dict) else {}).values()
                                           if isinstance(f, dict) and isinstance(f.get("const"), str)), None)
                     hint = identifier(discriminator or f"Variant{i}", pascal=True)
                 rust_name = unique_name(hint, used)
@@ -336,8 +361,16 @@ class Generator:
                 lines.append(f"    {rust_name}({rust}),")
             lines.append("}")
         elif not nullable and props is not None:
-            lines.append(derive)
+            redacted = {"api_key", "key", "password", "token", "x_auth_token", "refresh_token",
+                        "access_token", "secret", "client_secret", "env", "authorization", "headers"}
+            if name.startswith("MfaLoginRequest"):
+                redacted.add("code")
+            debug_fields = []
             additional = schema.get("additionalProperties", True)
+            redact_debug = additional is not False or any(
+                identifier(wire) in redacted for wire in props
+            )
+            lines.append(derive.replace("Debug, ", "") if redact_debug else derive)
             if additional is False:
                 lines.append("#[serde(deny_unknown_fields)]")
             lines.append(f"pub struct {name} {{")
@@ -345,14 +378,16 @@ class Generator:
             required = set(schema.get("required", []))
             for wire, prop in props.items():
                 field = unique_name(identifier(wire), used)
+                if identifier(wire) not in redacted:
+                    debug_fields.append(field)
                 rust = self.rust_type(prop, f"{name}{identifier(wire, pascal=True)}", home, owner)
-                lines += doc_lines(prop.get("description"), "    ")
+                lines += doc_lines(prop.get("description") if isinstance(prop, dict) else None, "    ")
                 attrs = [f"rename = {string(wire)}"] if field != wire else []
                 if wire not in required:
                     attrs += ['default', 'skip_serializing_if = "Option::is_none"',
                               'deserialize_with = "crate::openapi_support::present"']
                     rust = f"Option<{rust}>"
-                elif rust.startswith("Option<"):
+                elif not rust.startswith("Box<") and (rust.startswith("Option<") or self.nullable_reference(prop)):
                     attrs += ['deserialize_with = "crate::openapi_support::nullable"']
                 if attrs:
                     lines.append(f"    #[serde({', '.join(attrs)})]")
@@ -360,9 +395,29 @@ class Generator:
             if additional is not False:
                 field = unique_name("additional_properties", used)
                 value = self.rust_type(additional, f"{name}AdditionalProperty", home, owner)
-                lines += ["    #[serde(flatten)]",
-                          f"    pub {field}: ::std::collections::BTreeMap<String, {value}>,"]
+                map_type = f"::std::collections::BTreeMap<String, {value}>"
+                lines += [f'    #[serde(flatten, serialize_with = "{name}::serialize_additional_properties")]',
+                          f"    pub {field}: {map_type},"]
             lines.append("}")
+            if additional is not False:
+                keys = ", ".join(string(wire) for wire in props)
+                lines += [
+                    f"impl {name} {{",
+                    f"    fn serialize_additional_properties<S: ::serde::Serializer>(fields: &{map_type}, serializer: S) -> Result<S::Ok, S::Error> {{",
+                    f"        crate::openapi_support::serialize_additional_properties(fields, &[{keys}], serializer)",
+                    "    }",
+                    "}",
+                ]
+            if redact_debug:
+                lines += [
+                    f"impl ::std::fmt::Debug for {name} {{",
+                    "    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {",
+                    f"        formatter.debug_struct({string(name)})",
+                    *(f"            .field({string(field)}, &self.{field})" for field in debug_fields),
+                    "            .finish_non_exhaustive()",
+                    "    }",
+                    "}",
+                ]
         else:
             rust = self.rust_type(schema, f"{name}Value", home, owner)
             lines.append(f"pub type {name} = {rust};")
@@ -405,6 +460,27 @@ def generate_documents(documents):
     return files
 
 
+def publish_rust_files(root, files, stale=()):
+    """Format all generated files before changing any destination."""
+    with tempfile.TemporaryDirectory(dir=root.parent) as temporary:
+        staging = Path(temporary)
+        for relative, content in sorted(files.items()):
+            target = staging / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content, encoding="utf-8")
+        subprocess.run(
+            ["rustfmt", "--edition", "2024", "--config", "skip_children=true",
+             *(str(staging / relative) for relative in sorted(files))],
+            check=True,
+        )
+        for relative in sorted(files):
+            target = root / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            (staging / relative).replace(target)
+        for path in stale:
+            path.unlink()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("v1", type=Path)
@@ -412,19 +488,13 @@ def main():
     args = parser.parse_args()
     documents = [json.loads(path.read_text(encoding="utf-8")) for path in (args.v1, args.v2)]
     files = generate_documents(documents)
-    for category in CATEGORIES:
-        for existing in (ROOT / category).rglob("*.rs"):
-            if existing.relative_to(ROOT) not in files and existing.read_text().startswith(HEADER):
-                existing.unlink()
-    for relative, content in sorted(files.items()):
-        target = ROOT / relative
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(content, encoding="utf-8")
-    subprocess.run(
-        ["rustfmt", "--edition", "2024", "--config", "skip_children=true",
-         *(str(ROOT / relative) for relative in sorted(files))],
-        check=True,
-    )
+    stale = [
+        existing
+        for category in CATEGORIES
+        for existing in (ROOT / category).rglob("*.rs")
+        if existing.relative_to(ROOT) not in files and existing.read_bytes().startswith(HEADER.encode("ascii"))
+    ]
+    publish_rust_files(ROOT, files, stale)
     print(f"Generated {len(files)} Rust files from {len(documents)} OpenAPI documents.")
 
 

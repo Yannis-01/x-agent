@@ -261,22 +261,27 @@ fn common_encrypt(text: &str) -> Result<String, CryptoError> {
     let b = random::<16>();
     let encrypted = encrypt_data(&cipher(&salt, &a, &b)?, text)?;
     with_store(true, |root| {
-        let write = || {
-            for (file, value) in [
-                (SALT, STANDARD.encode(salt)),
-                (COMPONENT_A, STANDARD.encode(a)),
-                (COMPONENT_B, STANDARD.encode(b)),
-                (CIPHERTEXT, encrypted),
-            ] {
-                let mut entries = read_entries(root, file)?;
+        let mut written = Vec::new();
+        for (file, value) in [
+            (SALT, STANDARD.encode(salt)),
+            (COMPONENT_A, STANDARD.encode(a)),
+            (COMPONENT_B, STANDARD.encode(b)),
+            (CIPHERTEXT, encrypted),
+        ] {
+            let result = read_entries(root, file).and_then(|mut entries| {
                 entries.insert(id.clone(), value);
-                write_entries(root, file, &entries)?;
+                write_entries(root, file, &entries)
+            });
+            if let Err(error) = result {
+                for file in written {
+                    let _ = read_entries(root, file).and_then(|mut entries| {
+                        entries.remove(&id);
+                        write_entries(root, file, &entries)
+                    });
+                }
+                return Err(error);
             }
-            Ok(())
-        };
-        if let Err(error) = write() {
-            let _ = remove_entries(root, &id);
-            return Err(error);
+            written.push(file);
         }
         Ok(id)
     })

@@ -67,7 +67,7 @@ async fn encodes_default_reasons_and_filters_response_header_details() {
         response.headers()["content-type"],
         "application/json; charset=utf-8"
     );
-    assert!(!response.headers().contains_key("www-authenticate"));
+    assert_eq!(response.headers()["www-authenticate"], "Bearer");
     let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
     assert_eq!(
         serde_json::from_slice::<Value>(&bytes).unwrap(),

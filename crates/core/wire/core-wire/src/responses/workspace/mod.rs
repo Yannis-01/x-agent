@@ -6,7 +6,7 @@ pub struct WorkspacePermissionPolicy {
 }
 
 #[doc = "WorkspaceResponseSchema"]
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Workspace {
     pub id: String,
@@ -22,6 +22,20 @@ pub struct Workspace {
     pub permission_policy: Option<WorkspacePermissionPolicy>,
     pub created_at: String,
     pub updated_at: String,
+}
+impl ::std::fmt::Debug for Workspace {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("Workspace")
+            .field("id", &self.id)
+            .field("cwd", &self.cwd)
+            .field("directory", &self.directory)
+            .field("additional_roots", &self.additional_roots)
+            .field("permission_policy", &self.permission_policy)
+            .field("created_at", &self.created_at)
+            .field("updated_at", &self.updated_at)
+            .finish_non_exhaustive()
+    }
 }
 
 #[doc = "WorkspacePageSchema"]

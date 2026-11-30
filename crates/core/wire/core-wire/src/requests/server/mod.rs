@@ -26,7 +26,7 @@ pub enum ReloadExtensionType {
 }
 
 #[doc = "ReloadRequestSchema"]
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ReloadRequest {
     #[serde(
         default,
@@ -40,8 +40,32 @@ pub struct ReloadRequest {
         deserialize_with = "crate::openapi_support::present"
     )]
     pub types: Option<Vec<crate::requests::server::ReloadExtensionType>>,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ReloadRequest::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
+}
+impl ReloadRequest {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &["scope", "types"],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for ReloadRequest {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ReloadRequest")
+            .field("scope", &self.scope)
+            .field("types", &self.types)
+            .finish_non_exhaustive()
+    }
 }
 
 #[doc = "POST /server/reload (`server.reload`)."]

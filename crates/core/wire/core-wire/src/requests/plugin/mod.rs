@@ -10,7 +10,7 @@ pub enum PluginAddRequestScope {
     Local,
 }
 
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct PluginAddRequest {
     #[doc = "插件 ID（纯名称，不含 @version）"]
     #[serde(rename = "pluginId")]
@@ -51,8 +51,43 @@ pub struct PluginAddRequest {
         deserialize_with = "crate::openapi_support::present"
     )]
     pub workspace: Option<String>,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "PluginAddRequest::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
+}
+impl PluginAddRequest {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &[
+                "pluginId",
+                "marketplaceId",
+                "version",
+                "scope",
+                "directory",
+                "workspace",
+            ],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for PluginAddRequest {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("PluginAddRequest")
+            .field("plugin_id", &self.plugin_id)
+            .field("marketplace_id", &self.marketplace_id)
+            .field("version", &self.version)
+            .field("scope", &self.scope)
+            .field("directory", &self.directory)
+            .field("workspace", &self.workspace)
+            .finish_non_exhaustive()
+    }
 }
 
 #[doc = "按安装作用域筛选"]

@@ -52,7 +52,7 @@ pub enum PermissionRuleAddRequestRuleBehavior {
     Ask,
 }
 
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct PermissionRuleAddRequestRuleValue {
     #[serde(rename = "toolName")]
     pub tool_name: String,
@@ -63,8 +63,32 @@ pub struct PermissionRuleAddRequestRuleValue {
         deserialize_with = "crate::openapi_support::present"
     )]
     pub rule_content: Option<String>,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "PermissionRuleAddRequestRuleValue::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
+}
+impl PermissionRuleAddRequestRuleValue {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &["toolName", "ruleContent"],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for PermissionRuleAddRequestRuleValue {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("PermissionRuleAddRequestRuleValue")
+            .field("tool_name", &self.tool_name)
+            .field("rule_content", &self.rule_content)
+            .finish_non_exhaustive()
+    }
 }
 
 #[doc = "PermissionRuleAddRequestSchema"]

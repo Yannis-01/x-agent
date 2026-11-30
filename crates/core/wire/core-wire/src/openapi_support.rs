@@ -38,3 +38,16 @@ where
 {
     Option::deserialize(deserializer)
 }
+
+pub(crate) fn serialize_additional_properties<S: serde::Serializer, T: Serialize>(
+    fields: &std::collections::BTreeMap<String, T>,
+    declared: &[&str],
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    if let Some(key) = declared.iter().find(|key| fields.contains_key(**key)) {
+        return Err(serde::ser::Error::custom(format_args!(
+            "additional property duplicates declared field {key}"
+        )));
+    }
+    fields.serialize(serializer)
+}

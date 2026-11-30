@@ -3,7 +3,7 @@ use crate::{
     schemas::{self, Catalog, invalid},
 };
 use serde_json::{Map, Value, json};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// Builds a complete OpenAPI document for the selected built-in contract version.
 pub fn export_openapi(version: Version) -> serde_json::Result<Value> {
@@ -18,10 +18,33 @@ pub fn export_openapi_with_contracts<'a>(
     let mut catalog = Catalog::new(version)?;
     let mut paths = Map::new();
     let mut operations = HashSet::new();
+    let mut path_templates = HashMap::new();
     let builtins = version
         .contracts()
         .map(|contract| -> &'a Contract { contract });
     for contract in builtins.chain(additional) {
+        let mut template = String::new();
+        let mut remaining = contract.path;
+        while let Some((prefix, placeholder)) = remaining.split_once('{') {
+            let Some((_, suffix)) = placeholder.split_once('}') else {
+                return Err(invalid(format!(
+                    "unclosed OpenAPI path parameter in {}",
+                    contract.path
+                )));
+            };
+            template.push_str(prefix);
+            template.push_str("{}");
+            remaining = suffix;
+        }
+        template.push_str(remaining);
+        if let Some(previous) = path_templates.insert(template, contract.path)
+            && previous != contract.path
+        {
+            return Err(invalid(format!(
+                "equivalent OpenAPI paths {previous} and {}",
+                contract.path
+            )));
+        }
         let method = contract.method.to_ascii_lowercase();
         let path = paths.entry(contract.path).or_insert_with(|| json!({}));
         if path.get(&method).is_some() || !operations.insert(contract.id) {

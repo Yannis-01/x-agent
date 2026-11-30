@@ -5,7 +5,7 @@ pub enum McpConfigStdioType {
     Stdio,
 }
 
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct McpConfigStdioToolsItem {
     pub name: String,
     #[serde(
@@ -16,11 +16,37 @@ pub struct McpConfigStdioToolsItem {
     pub description: Option<String>,
     pub input_schema: ::serde_json::Value,
     pub enabled: bool,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "McpConfigStdioToolsItem::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
 }
+impl McpConfigStdioToolsItem {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &["name", "description", "input_schema", "enabled"],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for McpConfigStdioToolsItem {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("McpConfigStdioToolsItem")
+            .field("name", &self.name)
+            .field("description", &self.description)
+            .field("input_schema", &self.input_schema)
+            .field("enabled", &self.enabled)
+            .finish_non_exhaustive()
+    }
+}
 
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct McpConfigStdio {
     #[serde(rename = "type")]
@@ -45,6 +71,17 @@ pub struct McpConfigStdio {
     )]
     pub tools: Option<Vec<McpConfigStdioToolsItem>>,
 }
+impl ::std::fmt::Debug for McpConfigStdio {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("McpConfigStdio")
+            .field("field_type", &self.field_type)
+            .field("command", &self.command)
+            .field("args", &self.args)
+            .field("tools", &self.tools)
+            .finish_non_exhaustive()
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub enum McpConfigHttpType {
@@ -52,7 +89,7 @@ pub enum McpConfigHttpType {
     Http,
 }
 
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct McpConfigHttpToolsItem {
     pub name: String,
     #[serde(
@@ -63,11 +100,37 @@ pub struct McpConfigHttpToolsItem {
     pub description: Option<String>,
     pub input_schema: ::serde_json::Value,
     pub enabled: bool,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "McpConfigHttpToolsItem::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
 }
+impl McpConfigHttpToolsItem {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &["name", "description", "input_schema", "enabled"],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for McpConfigHttpToolsItem {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("McpConfigHttpToolsItem")
+            .field("name", &self.name)
+            .field("description", &self.description)
+            .field("input_schema", &self.input_schema)
+            .field("enabled", &self.enabled)
+            .finish_non_exhaustive()
+    }
+}
 
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct McpConfigHttp {
     #[serde(rename = "type")]
@@ -92,6 +155,17 @@ pub struct McpConfigHttp {
     )]
     pub tools: Option<Vec<McpConfigHttpToolsItem>>,
 }
+impl ::std::fmt::Debug for McpConfigHttp {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("McpConfigHttp")
+            .field("field_type", &self.field_type)
+            .field("url", &self.url)
+            .field("oauth", &self.oauth)
+            .field("tools", &self.tools)
+            .finish_non_exhaustive()
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub enum McpConfigSseType {
@@ -99,7 +173,7 @@ pub enum McpConfigSseType {
     Sse,
 }
 
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct McpConfigSseToolsItem {
     pub name: String,
     #[serde(
@@ -110,11 +184,37 @@ pub struct McpConfigSseToolsItem {
     pub description: Option<String>,
     pub input_schema: ::serde_json::Value,
     pub enabled: bool,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "McpConfigSseToolsItem::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
 }
+impl McpConfigSseToolsItem {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &["name", "description", "input_schema", "enabled"],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for McpConfigSseToolsItem {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("McpConfigSseToolsItem")
+            .field("name", &self.name)
+            .field("description", &self.description)
+            .field("input_schema", &self.input_schema)
+            .field("enabled", &self.enabled)
+            .finish_non_exhaustive()
+    }
+}
 
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct McpConfigSse {
     #[serde(rename = "type")]
@@ -138,6 +238,17 @@ pub struct McpConfigSse {
         deserialize_with = "crate::openapi_support::present"
     )]
     pub tools: Option<Vec<McpConfigSseToolsItem>>,
+}
+impl ::std::fmt::Debug for McpConfigSse {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("McpConfigSse")
+            .field("field_type", &self.field_type)
+            .field("url", &self.url)
+            .field("oauth", &self.oauth)
+            .field("tools", &self.tools)
+            .finish_non_exhaustive()
+    }
 }
 
 #[doc = "McpConfigSchema"]

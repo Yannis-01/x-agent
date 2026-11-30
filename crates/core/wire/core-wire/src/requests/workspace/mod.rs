@@ -13,15 +13,34 @@ pub enum PermissionMode {
     Plan,
 }
 
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct WorkspaceCreateRequestPermissionPolicy {
     pub mode: crate::requests::workspace::PermissionMode,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "WorkspaceCreateRequestPermissionPolicy::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
+}
+impl WorkspaceCreateRequestPermissionPolicy {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(fields, &["mode"], serializer)
+    }
+}
+impl ::std::fmt::Debug for WorkspaceCreateRequestPermissionPolicy {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("WorkspaceCreateRequestPermissionPolicy")
+            .field("mode", &self.mode)
+            .finish_non_exhaustive()
+    }
 }
 
 #[doc = "WorkspaceCreateRequestSchema"]
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct WorkspaceCreateRequest {
     pub cwd: String,
     #[serde(
@@ -42,8 +61,33 @@ pub struct WorkspaceCreateRequest {
         deserialize_with = "crate::openapi_support::present"
     )]
     pub permission_policy: Option<WorkspaceCreateRequestPermissionPolicy>,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "WorkspaceCreateRequest::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
+}
+impl WorkspaceCreateRequest {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &["cwd", "additional_roots", "env", "permission_policy"],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for WorkspaceCreateRequest {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("WorkspaceCreateRequest")
+            .field("cwd", &self.cwd)
+            .field("additional_roots", &self.additional_roots)
+            .field("permission_policy", &self.permission_policy)
+            .finish_non_exhaustive()
+    }
 }
 
 #[doc = "POST /workspaces (`workspaces.create`)."]

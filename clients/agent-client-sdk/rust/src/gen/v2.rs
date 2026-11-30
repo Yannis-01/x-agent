@@ -201,7 +201,11 @@ async fn admit(
         crate::runtime::Client::new(2, options)?,
         std::marker::PhantomData,
     );
-    if let Ok(result) = client.auth_validate(&credentials).await
+    if let Ok(Ok(result)) = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        client.auth_validate(&credentials),
+    )
+    .await
         && !result.success
     {
         return Err(crate::SdkError::Admission {

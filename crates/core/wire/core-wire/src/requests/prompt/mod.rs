@@ -21,7 +21,7 @@ pub enum ThinkingConfigEnabledType {
     Enabled,
 }
 
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ThinkingConfigEnabled {
     #[serde(rename = "type")]
     pub field_type: ThinkingConfigEnabledType,
@@ -32,8 +32,32 @@ pub struct ThinkingConfigEnabled {
         deserialize_with = "crate::openapi_support::present"
     )]
     pub budget_tokens: Option<i64>,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ThinkingConfigEnabled::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
+}
+impl ThinkingConfigEnabled {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &["type", "budget_tokens"],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for ThinkingConfigEnabled {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ThinkingConfigEnabled")
+            .field("field_type", &self.field_type)
+            .field("budget_tokens", &self.budget_tokens)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
@@ -42,12 +66,31 @@ pub enum ThinkingConfigDisabledType {
     Disabled,
 }
 
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ThinkingConfigDisabled {
     #[serde(rename = "type")]
     pub field_type: ThinkingConfigDisabledType,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ThinkingConfigDisabled::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
+}
+impl ThinkingConfigDisabled {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(fields, &["type"], serializer)
+    }
+}
+impl ::std::fmt::Debug for ThinkingConfigDisabled {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ThinkingConfigDisabled")
+            .field("field_type", &self.field_type)
+            .finish_non_exhaustive()
+    }
 }
 
 #[doc = "Controls extended thinking ( Chain-of-Thought / reasoning ) behavior during the prompt. When omitted, the system defaults to { type: \"adaptive\" } to align with the CLI REPL default (adaptive mode uses no-budget thinking when the model supports it, falling back to enabled + model default budget otherwise). Pass { type: \"disabled\" } to explicitly disable thinking."]
@@ -169,7 +212,7 @@ pub enum PromptAsyncRequestPartsItemAgentType {
     Agent,
 }
 
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct PromptAsyncRequestPartsItemAgent {
     #[serde(rename = "type")]
     pub field_type: PromptAsyncRequestPartsItemAgentType,
@@ -180,8 +223,33 @@ pub struct PromptAsyncRequestPartsItemAgent {
         deserialize_with = "crate::openapi_support::present"
     )]
     pub prompt: Option<String>,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "PromptAsyncRequestPartsItemAgent::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
+}
+impl PromptAsyncRequestPartsItemAgent {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &["type", "name", "prompt"],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for PromptAsyncRequestPartsItemAgent {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("PromptAsyncRequestPartsItemAgent")
+            .field("field_type", &self.field_type)
+            .field("name", &self.name)
+            .field("prompt", &self.prompt)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
@@ -190,7 +258,7 @@ pub enum PromptAsyncRequestPartsItemSubtaskType {
     Subtask,
 }
 
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct PromptAsyncRequestPartsItemSubtask {
     #[serde(rename = "type")]
     pub field_type: PromptAsyncRequestPartsItemSubtaskType,
@@ -200,8 +268,32 @@ pub struct PromptAsyncRequestPartsItemSubtask {
         deserialize_with = "crate::openapi_support::present"
     )]
     pub description: Option<String>,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "PromptAsyncRequestPartsItemSubtask::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
+}
+impl PromptAsyncRequestPartsItemSubtask {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &["type", "description"],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for PromptAsyncRequestPartsItemSubtask {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("PromptAsyncRequestPartsItemSubtask")
+            .field("field_type", &self.field_type)
+            .field("description", &self.description)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]

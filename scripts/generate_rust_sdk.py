@@ -4,9 +4,8 @@ import argparse
 import json
 from pathlib import Path
 import re
-import subprocess
 
-from generate_openapi_wire import CATEGORIES, METHODS, Generator, identifier, merge_components, ref_name, string
+from generate_openapi_wire import CATEGORIES, METHODS, Generator, identifier, merge_components, publish_rust_files, ref_name, string
 
 ROOT = Path(__file__).resolve().parents[1]
 OUTPUT = ROOT / "clients/agent-client-sdk/rust/src/gen"
@@ -158,7 +157,10 @@ async fn admit({options_binding}: crate::ClientOptions) -> Result<crate::runtime
         additional_properties: Default::default(),
     }};
     let client = Client::<crate::Data>(crate::runtime::Client::new({version}, options)?, std::marker::PhantomData);
-    if let Ok(result) = client.auth_validate(&credentials).await
+    if let Ok(Ok(result)) = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        client.auth_validate(&credentials),
+    ).await
         && !result.success
     {{
         return Err(crate::SdkError::Admission {{ message: result.message, error_code: result.error_code }});
@@ -193,11 +195,7 @@ def main():
     files = {"mod.rs": HEADER + "pub mod types;\npub mod v1;\npub mod v2;\n", "types.rs": "\n".join(types) + "\n"}
     for version, document in enumerate(documents, 1):
         files[f"v{version}.rs"] = render_client(generator, version, document, mappings[version - 1])
-    OUTPUT.mkdir(parents=True, exist_ok=True)
-    for name, content in files.items():
-        (OUTPUT / name).write_text(content, encoding="utf-8")
-    subprocess.run(["rustfmt", "--edition", "2024", "--config", "skip_children=true",
-                    *(str(OUTPUT / name) for name in files)], check=True)
+    publish_rust_files(OUTPUT, {Path(name): content for name, content in files.items()})
 
 
 if __name__ == "__main__":

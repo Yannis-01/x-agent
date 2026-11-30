@@ -34,7 +34,7 @@ pub struct SessionCommandResponseInfoTime {
     pub completed: Option<f64>,
 }
 
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct SessionCommandResponseInfoError {
     pub message: String,
     #[serde(
@@ -49,16 +49,65 @@ pub struct SessionCommandResponseInfoError {
         deserialize_with = "crate::openapi_support::present"
     )]
     pub details: Option<::serde_json::Value>,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "SessionCommandResponseInfoError::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
 }
+impl SessionCommandResponseInfoError {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &["message", "code", "details"],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for SessionCommandResponseInfoError {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("SessionCommandResponseInfoError")
+            .field("message", &self.message)
+            .field("code", &self.code)
+            .field("details", &self.details)
+            .finish_non_exhaustive()
+    }
+}
 
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct SessionCommandResponseInfoPath {
     pub cwd: String,
     pub root: String,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "SessionCommandResponseInfoPath::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
+}
+impl SessionCommandResponseInfoPath {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &["cwd", "root"],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for SessionCommandResponseInfoPath {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("SessionCommandResponseInfoPath")
+            .field("cwd", &self.cwd)
+            .field("root", &self.root)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
@@ -77,7 +126,7 @@ pub enum SessionCommandResponseInfoFinish {
     ToolCallsFinish,
 }
 
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct SessionCommandResponseInfo {
     pub id: String,
     #[serde(rename = "sessionID")]
@@ -172,11 +221,70 @@ pub struct SessionCommandResponseInfo {
         deserialize_with = "crate::openapi_support::present"
     )]
     pub background_query: Option<bool>,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "SessionCommandResponseInfo::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
 }
+impl SessionCommandResponseInfo {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &[
+                "id",
+                "sessionID",
+                "role",
+                "time",
+                "error",
+                "parentID",
+                "modelID",
+                "providerID",
+                "mode",
+                "agent",
+                "path",
+                "summary",
+                "cost",
+                "tokens",
+                "structured",
+                "variant",
+                "finish",
+                "backgroundQuery",
+            ],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for SessionCommandResponseInfo {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("SessionCommandResponseInfo")
+            .field("id", &self.id)
+            .field("session_id", &self.session_id)
+            .field("role", &self.role)
+            .field("time", &self.time)
+            .field("error", &self.error)
+            .field("parent_id", &self.parent_id)
+            .field("model_id", &self.model_id)
+            .field("provider_id", &self.provider_id)
+            .field("mode", &self.mode)
+            .field("agent", &self.agent)
+            .field("path", &self.path)
+            .field("summary", &self.summary)
+            .field("cost", &self.cost)
+            .field("tokens", &self.tokens)
+            .field("structured", &self.structured)
+            .field("variant", &self.variant)
+            .field("finish", &self.finish)
+            .field("background_query", &self.background_query)
+            .finish_non_exhaustive()
+    }
+}
 
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct SessionCommandResponsePartsItem {
     pub id: String,
     #[serde(
@@ -195,8 +303,34 @@ pub struct SessionCommandResponsePartsItem {
     pub message_id: Option<String>,
     #[serde(rename = "type")]
     pub field_type: String,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "SessionCommandResponsePartsItem::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
+}
+impl SessionCommandResponsePartsItem {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &["id", "sessionID", "messageID", "type"],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for SessionCommandResponsePartsItem {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("SessionCommandResponsePartsItem")
+            .field("id", &self.id)
+            .field("session_id", &self.session_id)
+            .field("message_id", &self.message_id)
+            .field("field_type", &self.field_type)
+            .finish_non_exhaustive()
+    }
 }
 
 #[doc = "SessionCommandResponseSchema"]

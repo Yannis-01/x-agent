@@ -7,7 +7,7 @@ pub enum SkillAddRequestScope {
     Project,
 }
 
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct SkillAddRequest {
     pub id: String,
     #[serde(
@@ -41,8 +41,43 @@ pub struct SkillAddRequest {
         deserialize_with = "crate::openapi_support::present"
     )]
     pub workspace: Option<String>,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "SkillAddRequest::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
+}
+impl SkillAddRequest {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &[
+                "id",
+                "version",
+                "scope",
+                "isOverWrite",
+                "directory",
+                "workspace",
+            ],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for SkillAddRequest {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("SkillAddRequest")
+            .field("id", &self.id)
+            .field("version", &self.version)
+            .field("scope", &self.scope)
+            .field("is_over_write", &self.is_over_write)
+            .field("directory", &self.directory)
+            .field("workspace", &self.workspace)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
@@ -55,7 +90,7 @@ pub enum SkillRemoveRequestScope {
     Additional,
 }
 
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct SkillRemoveRequest {
     pub id: String,
     #[serde(
@@ -76,11 +111,37 @@ pub struct SkillRemoveRequest {
         deserialize_with = "crate::openapi_support::present"
     )]
     pub workspace: Option<String>,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "SkillRemoveRequest::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
 }
+impl SkillRemoveRequest {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &["id", "scope", "directory", "workspace"],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for SkillRemoveRequest {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("SkillRemoveRequest")
+            .field("id", &self.id)
+            .field("scope", &self.scope)
+            .field("directory", &self.directory)
+            .field("workspace", &self.workspace)
+            .finish_non_exhaustive()
+    }
+}
 
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct SkillDisableRequest {
     pub id: String,
     #[serde(
@@ -95,8 +156,33 @@ pub struct SkillDisableRequest {
         deserialize_with = "crate::openapi_support::present"
     )]
     pub workspace: Option<String>,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "SkillDisableRequest::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
+}
+impl SkillDisableRequest {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &["id", "directory", "workspace"],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for SkillDisableRequest {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("SkillDisableRequest")
+            .field("id", &self.id)
+            .field("directory", &self.directory)
+            .field("workspace", &self.workspace)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
@@ -107,7 +193,7 @@ pub enum SkillEnableRequestState {
     UserOnly,
 }
 
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct SkillEnableRequest {
     pub id: String,
     #[serde(
@@ -128,17 +214,62 @@ pub struct SkillEnableRequest {
         deserialize_with = "crate::openapi_support::present"
     )]
     pub workspace: Option<String>,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "SkillEnableRequest::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
 }
+impl SkillEnableRequest {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &["id", "state", "directory", "workspace"],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for SkillEnableRequest {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("SkillEnableRequest")
+            .field("id", &self.id)
+            .field("state", &self.state)
+            .field("directory", &self.directory)
+            .field("workspace", &self.workspace)
+            .finish_non_exhaustive()
+    }
+}
 
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct SkillValidateRequest {
     #[doc = "SKILL.md 文件绝对路径"]
     #[serde(rename = "filePath")]
     pub file_path: String,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "SkillValidateRequest::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
+}
+impl SkillValidateRequest {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(fields, &["filePath"], serializer)
+    }
+}
+impl ::std::fmt::Debug for SkillValidateRequest {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("SkillValidateRequest")
+            .field("file_path", &self.file_path)
+            .finish_non_exhaustive()
+    }
 }
 
 #[doc = "GET /skill (`skill.list`)."]

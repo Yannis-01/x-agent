@@ -698,6 +698,11 @@ pub(super) async fn check(
     {
         return business::run(access, Request::from_parts(parts, body), next).await;
     }
+    if public_health {
+        parts
+            .extensions
+            .insert(crate::http_request_directory::SkipRequestDirectory);
+    }
     parts.extensions.insert(access);
     next.run(Request::from_parts(parts, body)).await
 }

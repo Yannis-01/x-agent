@@ -395,7 +395,12 @@ impl Launcher {
         if self.stopped.is_cancelled() {
             return Ok(None);
         }
-        let (ready, mut process) = match process::start(&self.options).await {
+        let started = tokio::select! {
+            biased;
+            _ = self.stopped.cancelled() => return Ok(None),
+            started = process::start(&self.options) => started,
+        };
+        let (ready, mut process) = match started {
             Ok(started) => started,
             Err(_) if self.stopped.is_cancelled() => {
                 return Ok(None);

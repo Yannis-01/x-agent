@@ -95,5 +95,6 @@ fn compatible(left: &ServerOptions, right: &ServerOptions) -> bool {
         && left.settings_path == right.settings_path
         && left.host == right.host
         && left.port == right.port
+        && left.timeout_ms == right.timeout_ms
         && left.env == right.env
 }

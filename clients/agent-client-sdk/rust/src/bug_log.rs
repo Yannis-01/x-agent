@@ -67,9 +67,11 @@ pub type BugLogUploader =
 static UPLOADER: Mutex<Option<BugLogUploader>> = Mutex::new(None);
 
 pub fn set_bug_log_uploader(uploader: Option<BugLogUploader>) {
-    if let Ok(mut current) = UPLOADER.lock() {
-        *current = uploader;
-    }
+    let previous = UPLOADER
+        .lock()
+        .ok()
+        .and_then(|mut current| std::mem::replace(&mut *current, uploader));
+    drop(previous);
 }
 
 pub async fn upload_bug_log(

@@ -296,3 +296,25 @@ async fn bug_log_returns_a_structured_error_or_delegates_to_the_uploader() {
     assert!(result.ok);
     assert_eq!(result.part_count, 1);
 }
+
+#[test]
+fn credential_debug_is_redacted_and_duplicate_wire_keys_are_rejected() {
+    use codeagent_sdk::types::requests::auth::ValidateRequest;
+
+    let mut request = ValidateRequest {
+        app_id: "fixture-app".into(),
+        api_key: "fixture-private-key".into(),
+        additional_properties: Default::default(),
+    };
+    let debug = format!("{request:?}");
+    assert!(debug.contains("fixture-app"));
+    assert!(!debug.contains("fixture-private-key"));
+    assert_eq!(
+        serde_json::to_value(&request).unwrap()["apiKey"],
+        "fixture-private-key"
+    );
+    request
+        .additional_properties
+        .insert("apiKey".into(), json!("duplicate"));
+    assert!(serde_json::to_string(&request).is_err());
+}

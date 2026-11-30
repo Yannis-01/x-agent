@@ -248,7 +248,7 @@ async fn shipped_binary_creates_sdk_clients_and_restarts_without_admission_route
     .unwrap();
     assert_eq!(
         public
-            .get("/global/health", None, None)
+            .get("/global/health", Some(&json!({"directory": ".."})), None)
             .await
             .unwrap()
             .status(),

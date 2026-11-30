@@ -55,7 +55,7 @@ pub enum ConfigInfoMcpServersValueStdioType {
     Stdio,
 }
 
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConfigInfoMcpServersValueStdio {
     #[serde(
@@ -79,6 +79,16 @@ pub struct ConfigInfoMcpServersValueStdio {
     )]
     pub field_type: Option<ConfigInfoMcpServersValueStdioType>,
 }
+impl ::std::fmt::Debug for ConfigInfoMcpServersValueStdio {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigInfoMcpServersValueStdio")
+            .field("args", &self.args)
+            .field("command", &self.command)
+            .field("field_type", &self.field_type)
+            .finish_non_exhaustive()
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub enum ConfigInfoMcpServersValueSseType {
@@ -86,7 +96,7 @@ pub enum ConfigInfoMcpServersValueSseType {
     Sse,
 }
 
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConfigInfoMcpServersValueSse {
     #[serde(
@@ -99,6 +109,15 @@ pub struct ConfigInfoMcpServersValueSse {
     #[serde(rename = "type")]
     pub field_type: ConfigInfoMcpServersValueSseType,
 }
+impl ::std::fmt::Debug for ConfigInfoMcpServersValueSse {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigInfoMcpServersValueSse")
+            .field("url", &self.url)
+            .field("field_type", &self.field_type)
+            .finish_non_exhaustive()
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub enum ConfigInfoMcpServersValueHttpType {
@@ -106,7 +125,7 @@ pub enum ConfigInfoMcpServersValueHttpType {
     Http,
 }
 
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConfigInfoMcpServersValueHttp {
     #[serde(
@@ -118,6 +137,15 @@ pub struct ConfigInfoMcpServersValueHttp {
     pub url: String,
     #[serde(rename = "type")]
     pub field_type: ConfigInfoMcpServersValueHttpType,
+}
+impl ::std::fmt::Debug for ConfigInfoMcpServersValueHttp {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigInfoMcpServersValueHttp")
+            .field("url", &self.url)
+            .field("field_type", &self.field_type)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
@@ -188,7 +216,7 @@ pub enum ConfigInfoPermissionsDisableBypassPermissionsMode {
 }
 
 #[doc = "Tool usage permissions configuration"]
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigInfoPermissions {
     #[doc = "List of permission rules for allowed operations"]
     #[serde(
@@ -235,8 +263,46 @@ pub struct ConfigInfoPermissions {
         deserialize_with = "crate::openapi_support::present"
     )]
     pub additional_directories: Option<Vec<String>>,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigInfoPermissions::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
+}
+impl ConfigInfoPermissions {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &[
+                "allow",
+                "deny",
+                "ask",
+                "defaultMode",
+                "disableBypassPermissionsMode",
+                "additionalDirectories",
+            ],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for ConfigInfoPermissions {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigInfoPermissions")
+            .field("allow", &self.allow)
+            .field("deny", &self.deny)
+            .field("ask", &self.ask)
+            .field("default_mode", &self.default_mode)
+            .field(
+                "disable_bypass_permissions_mode",
+                &self.disable_bypass_permissions_mode,
+            )
+            .field("additional_directories", &self.additional_directories)
+            .finish_non_exhaustive()
+    }
 }
 
 #[doc = "Enterprise API protocol. Use \"openai\" for OpenAI-compatible gateways and \"ant\" for Ant-compatible gateways."]
@@ -442,7 +508,7 @@ pub struct ConfigInfoEnterpriseProvidersValueModelCapabilitiesValue {
     pub max_output_tokens: Option<i64>,
 }
 
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConfigInfoEnterpriseProvidersValue {
     #[doc = "Enterprise provider identity. Use \"deepseek\", \"gpt\", or \"minimax\" to enable provider-specific OpenAI-compatible behavior."]
@@ -646,6 +712,45 @@ pub struct ConfigInfoEnterpriseProvidersValue {
     )]
     pub strip_enable_thinking_for_custom_model: Option<bool>,
 }
+impl ::std::fmt::Debug for ConfigInfoEnterpriseProvidersValue {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigInfoEnterpriseProvidersValue")
+            .field("provider", &self.provider)
+            .field("protocol", &self.protocol)
+            .field("disabled", &self.disabled)
+            .field("api_base_url", &self.api_base_url)
+            .field("anthropic_base_url", &self.anthropic_base_url)
+            .field("encrypted_api_key", &self.encrypted_api_key)
+            .field("main_model", &self.main_model)
+            .field("small_model", &self.small_model)
+            .field("deep_model", &self.deep_model)
+            .field("vl_model", &self.vl_model)
+            .field("auto_models", &self.auto_models)
+            .field("temperature", &self.temperature)
+            .field("top_p", &self.top_p)
+            .field("frequency_penalty", &self.frequency_penalty)
+            .field("presence_penalty", &self.presence_penalty)
+            .field("always_thinking_enabled", &self.always_thinking_enabled)
+            .field("disable_subagent_thinking", &self.disable_subagent_thinking)
+            .field(
+                "preserve_open_ai_compatible_cache_control",
+                &self.preserve_open_ai_compatible_cache_control,
+            )
+            .field(
+                "preserve_open_ai_compatible_cache_control_models",
+                &self.preserve_open_ai_compatible_cache_control_models,
+            )
+            .field("effort_level", &self.effort_level)
+            .field("model_capabilities", &self.model_capabilities)
+            .field("passthrough_metadata", &self.passthrough_metadata)
+            .field(
+                "strip_enable_thinking_for_custom_model",
+                &self.strip_enable_thinking_for_custom_model,
+            )
+            .finish_non_exhaustive()
+    }
+}
 
 #[doc = "Enterprise plugin network policy mode. Defaults to closed."]
 #[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
@@ -659,7 +764,7 @@ pub enum ConfigInfoEnterprisePluginNetworkPolicyMode {
 }
 
 #[doc = "Plugin-specific enterprise network policy."]
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigInfoEnterprisePluginNetworkPolicy {
     #[doc = "Enterprise plugin network policy mode. Defaults to closed."]
     #[serde(
@@ -676,19 +781,61 @@ pub struct ConfigInfoEnterprisePluginNetworkPolicy {
         deserialize_with = "crate::openapi_support::present"
     )]
     pub allowed_hosts: Option<Vec<String>>,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigInfoEnterprisePluginNetworkPolicy::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
+}
+impl ConfigInfoEnterprisePluginNetworkPolicy {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &["mode", "allowedHosts"],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for ConfigInfoEnterprisePluginNetworkPolicy {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigInfoEnterprisePluginNetworkPolicy")
+            .field("mode", &self.mode)
+            .field("allowed_hosts", &self.allowed_hosts)
+            .finish_non_exhaustive()
+    }
 }
 
 #[doc = "IDaaS authentication configuration overrides. QR code login API endpoints default to production values; use env vars IDAAS_QR_CODE_API_HOST/IDAAS_QR_CODE_API_BASE_PATH for emergency override."]
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigInfoEnterpriseIdaas {
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigInfoEnterpriseIdaas::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
+}
+impl ConfigInfoEnterpriseIdaas {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(fields, &[], serializer)
+    }
+}
+impl ::std::fmt::Debug for ConfigInfoEnterpriseIdaas {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigInfoEnterpriseIdaas")
+            .finish_non_exhaustive()
+    }
 }
 
 #[doc = "Enterprise runtime configuration overrides."]
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigInfoEnterprise {
     #[doc = "Enterprise provider identity. Use \"deepseek\", \"gpt\", or \"minimax\" to enable provider-specific OpenAI-compatible behavior."]
     #[serde(
@@ -924,8 +1071,98 @@ pub struct ConfigInfoEnterprise {
         deserialize_with = "crate::openapi_support::present"
     )]
     pub idaas: Option<ConfigInfoEnterpriseIdaas>,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigInfoEnterprise::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
+}
+impl ConfigInfoEnterprise {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &[
+                "provider",
+                "protocol",
+                "disabled",
+                "apiBaseUrl",
+                "anthropicBaseUrl",
+                "apiKey",
+                "encryptedApiKey",
+                "mainModel",
+                "smallModel",
+                "deepModel",
+                "vlModel",
+                "autoModels",
+                "temperature",
+                "topP",
+                "frequencyPenalty",
+                "presencePenalty",
+                "alwaysThinkingEnabled",
+                "disableSubagentThinking",
+                "preserveOpenAICompatibleCacheControl",
+                "preserveOpenAICompatibleCacheControlModels",
+                "effortLevel",
+                "modelCapabilities",
+                "headers",
+                "passthroughMetadata",
+                "stripEnableThinkingForCustomModel",
+                "activeProvider",
+                "activeProviders",
+                "providers",
+                "pluginNetworkPolicy",
+                "idaas",
+            ],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for ConfigInfoEnterprise {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigInfoEnterprise")
+            .field("provider", &self.provider)
+            .field("protocol", &self.protocol)
+            .field("disabled", &self.disabled)
+            .field("api_base_url", &self.api_base_url)
+            .field("anthropic_base_url", &self.anthropic_base_url)
+            .field("encrypted_api_key", &self.encrypted_api_key)
+            .field("main_model", &self.main_model)
+            .field("small_model", &self.small_model)
+            .field("deep_model", &self.deep_model)
+            .field("vl_model", &self.vl_model)
+            .field("auto_models", &self.auto_models)
+            .field("temperature", &self.temperature)
+            .field("top_p", &self.top_p)
+            .field("frequency_penalty", &self.frequency_penalty)
+            .field("presence_penalty", &self.presence_penalty)
+            .field("always_thinking_enabled", &self.always_thinking_enabled)
+            .field("disable_subagent_thinking", &self.disable_subagent_thinking)
+            .field(
+                "preserve_open_ai_compatible_cache_control",
+                &self.preserve_open_ai_compatible_cache_control,
+            )
+            .field(
+                "preserve_open_ai_compatible_cache_control_models",
+                &self.preserve_open_ai_compatible_cache_control_models,
+            )
+            .field("effort_level", &self.effort_level)
+            .field("model_capabilities", &self.model_capabilities)
+            .field("passthrough_metadata", &self.passthrough_metadata)
+            .field(
+                "strip_enable_thinking_for_custom_model",
+                &self.strip_enable_thinking_for_custom_model,
+            )
+            .field("active_provider", &self.active_provider)
+            .field("active_providers", &self.active_providers)
+            .field("providers", &self.providers)
+            .field("plugin_network_policy", &self.plugin_network_policy)
+            .field("idaas", &self.idaas)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
@@ -1209,7 +1446,7 @@ pub enum ConfigInfoHooksValueItemHooksItemHttpType {
     Http,
 }
 
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConfigInfoHooksValueItemHooksItemHttp {
     #[doc = "If true, hook runs once and is removed after execution"]
@@ -1269,6 +1506,21 @@ pub struct ConfigInfoHooksValueItemHooksItemHttp {
     #[doc = "HTTP hook type"]
     #[serde(rename = "type")]
     pub field_type: ConfigInfoHooksValueItemHooksItemHttpType,
+}
+impl ::std::fmt::Debug for ConfigInfoHooksValueItemHooksItemHttp {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigInfoHooksValueItemHooksItemHttp")
+            .field("once", &self.once)
+            .field("status_message", &self.status_message)
+            .field("allowed_env_vars", &self.allowed_env_vars)
+            .field("timeout", &self.timeout)
+            .field("field_if", &self.field_if)
+            .field("id", &self.id)
+            .field("url", &self.url)
+            .field("field_type", &self.field_type)
+            .finish_non_exhaustive()
+    }
 }
 
 #[doc = "MCP tool hook type - calls a connected MCP server tool"]
@@ -1389,11 +1641,19 @@ pub struct ConfigInfoWorktree {
 }
 
 #[doc = "Override WinPet hook endpoint discovery."]
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConfigInfoWinpetEndpoint {
     pub port: i64,
     pub token: String,
+}
+impl ::std::fmt::Debug for ConfigInfoWinpetEndpoint {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigInfoWinpetEndpoint")
+            .field("port", &self.port)
+            .finish_non_exhaustive()
+    }
 }
 
 #[doc = "WinPet desktop companion integration."]
@@ -1711,7 +1971,7 @@ pub enum ConfigInfoExtraKnownMarketplacesValueSourceUrlSource {
     Url,
 }
 
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConfigInfoExtraKnownMarketplacesValueSourceUrl {
     pub source: ConfigInfoExtraKnownMarketplacesValueSourceUrlSource,
@@ -1724,6 +1984,15 @@ pub struct ConfigInfoExtraKnownMarketplacesValueSourceUrl {
         deserialize_with = "crate::openapi_support::present"
     )]
     pub headers: Option<::std::collections::BTreeMap<String, String>>,
+}
+impl ::std::fmt::Debug for ConfigInfoExtraKnownMarketplacesValueSourceUrl {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigInfoExtraKnownMarketplacesValueSourceUrl")
+            .field("source", &self.source)
+            .field("url", &self.url)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
@@ -2147,7 +2416,7 @@ pub enum ConfigInfoStrictKnownMarketplacesItemUrlSource {
     Url,
 }
 
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConfigInfoStrictKnownMarketplacesItemUrl {
     pub source: ConfigInfoStrictKnownMarketplacesItemUrlSource,
@@ -2160,6 +2429,15 @@ pub struct ConfigInfoStrictKnownMarketplacesItemUrl {
         deserialize_with = "crate::openapi_support::present"
     )]
     pub headers: Option<::std::collections::BTreeMap<String, String>>,
+}
+impl ::std::fmt::Debug for ConfigInfoStrictKnownMarketplacesItemUrl {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigInfoStrictKnownMarketplacesItemUrl")
+            .field("source", &self.source)
+            .field("url", &self.url)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
@@ -2559,7 +2837,7 @@ pub enum ConfigInfoBlockedMarketplacesItemUrlSource {
     Url,
 }
 
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConfigInfoBlockedMarketplacesItemUrl {
     pub source: ConfigInfoBlockedMarketplacesItemUrlSource,
@@ -2572,6 +2850,15 @@ pub struct ConfigInfoBlockedMarketplacesItemUrl {
         deserialize_with = "crate::openapi_support::present"
     )]
     pub headers: Option<::std::collections::BTreeMap<String, String>>,
+}
+impl ::std::fmt::Debug for ConfigInfoBlockedMarketplacesItemUrl {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigInfoBlockedMarketplacesItemUrl")
+            .field("source", &self.source)
+            .field("url", &self.url)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
@@ -2881,7 +3168,7 @@ pub struct ConfigInfoSandboxNetwork {
     pub allowed_domains: Option<Vec<String>>,
 }
 
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigInfoSandbox {
     #[doc = "Custom ripgrep configuration for bundled ripgrep support"]
     #[serde(
@@ -2966,8 +3253,67 @@ pub struct ConfigInfoSandbox {
         deserialize_with = "crate::openapi_support::present"
     )]
     pub enabled: Option<bool>,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigInfoSandbox::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
+}
+impl ConfigInfoSandbox {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &[
+                "ripgrep",
+                "excludedCommands",
+                "enableWeakerNetworkIsolation",
+                "enableWeakerNestedSandbox",
+                "ignoreViolations",
+                "windows",
+                "filesystem",
+                "network",
+                "allowUnsandboxedCommands",
+                "autoAllowBashIfSandboxed",
+                "failIfUnavailable",
+                "enabled",
+            ],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for ConfigInfoSandbox {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigInfoSandbox")
+            .field("ripgrep", &self.ripgrep)
+            .field("excluded_commands", &self.excluded_commands)
+            .field(
+                "enable_weaker_network_isolation",
+                &self.enable_weaker_network_isolation,
+            )
+            .field(
+                "enable_weaker_nested_sandbox",
+                &self.enable_weaker_nested_sandbox,
+            )
+            .field("ignore_violations", &self.ignore_violations)
+            .field("windows", &self.windows)
+            .field("filesystem", &self.filesystem)
+            .field("network", &self.network)
+            .field(
+                "allow_unsandboxed_commands",
+                &self.allow_unsandboxed_commands,
+            )
+            .field(
+                "auto_allow_bash_if_sandboxed",
+                &self.auto_allow_bash_if_sandboxed,
+            )
+            .field("fail_if_unavailable", &self.fail_if_unavailable)
+            .field("enabled", &self.enabled)
+            .finish_non_exhaustive()
+    }
 }
 
 #[doc = "Sensitive file patterns to protect. Files matching these patterns outside the working directory are restricted."]
@@ -3105,11 +3451,11 @@ pub enum ConfigInfoAgentValueColorVariant2 {
 #[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 #[serde(untagged)]
 pub enum ConfigInfoAgentValueColor {
-    Variant1(String),
     Variant2(ConfigInfoAgentValueColorVariant2),
+    Variant1(String),
 }
 
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigInfoAgentValue {
     #[serde(
         default,
@@ -3196,8 +3542,59 @@ pub struct ConfigInfoAgentValue {
         deserialize_with = "crate::openapi_support::present"
     )]
     pub max_steps: Option<i64>,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigInfoAgentValue::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
+}
+impl ConfigInfoAgentValue {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &[
+                "model",
+                "variant",
+                "temperature",
+                "top_p",
+                "prompt",
+                "tools",
+                "disable",
+                "description",
+                "mode",
+                "hidden",
+                "options",
+                "color",
+                "steps",
+                "maxSteps",
+            ],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for ConfigInfoAgentValue {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigInfoAgentValue")
+            .field("model", &self.model)
+            .field("variant", &self.variant)
+            .field("temperature", &self.temperature)
+            .field("top_p", &self.top_p)
+            .field("prompt", &self.prompt)
+            .field("tools", &self.tools)
+            .field("disable", &self.disable)
+            .field("description", &self.description)
+            .field("mode", &self.mode)
+            .field("hidden", &self.hidden)
+            .field("options", &self.options)
+            .field("color", &self.color)
+            .field("steps", &self.steps)
+            .field("max_steps", &self.max_steps)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
@@ -3636,7 +4033,7 @@ pub struct ConfigInfoModelErrorHandling {
     pub model_switch: Option<ConfigInfoModelErrorHandlingModelSwitch>,
 }
 
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigInfoProvidersValueModelsValueVariantsValue {
     #[serde(
         default,
@@ -3644,11 +4041,30 @@ pub struct ConfigInfoProvidersValueModelsValueVariantsValue {
         deserialize_with = "crate::openapi_support::present"
     )]
     pub disabled: Option<bool>,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigInfoProvidersValueModelsValueVariantsValue::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
 }
+impl ConfigInfoProvidersValueModelsValueVariantsValue {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(fields, &["disabled"], serializer)
+    }
+}
+impl ::std::fmt::Debug for ConfigInfoProvidersValueModelsValueVariantsValue {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigInfoProvidersValueModelsValueVariantsValue")
+            .field("disabled", &self.disabled)
+            .finish_non_exhaustive()
+    }
+}
 
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigInfoProvidersValueModelsValue {
     #[serde(
         default,
@@ -3658,8 +4074,27 @@ pub struct ConfigInfoProvidersValueModelsValue {
     pub variants: Option<
         ::std::collections::BTreeMap<String, ConfigInfoProvidersValueModelsValueVariantsValue>,
     >,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigInfoProvidersValueModelsValue::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
+}
+impl ConfigInfoProvidersValueModelsValue {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(fields, &["variants"], serializer)
+    }
+}
+impl ::std::fmt::Debug for ConfigInfoProvidersValueModelsValue {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigInfoProvidersValueModelsValue")
+            .field("variants", &self.variants)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
@@ -3669,7 +4104,7 @@ pub enum ConfigInfoProvidersValueOptionsTimeout {
     Variant2(crate::LiteralBool<false>),
 }
 
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigInfoProvidersValueOptions {
     #[serde(
         rename = "apiKey",
@@ -3712,11 +4147,45 @@ pub struct ConfigInfoProvidersValueOptions {
         deserialize_with = "crate::openapi_support::present"
     )]
     pub chunk_timeout: Option<i64>,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigInfoProvidersValueOptions::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
 }
+impl ConfigInfoProvidersValueOptions {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &[
+                "apiKey",
+                "baseURL",
+                "enterpriseUrl",
+                "setCacheKey",
+                "timeout",
+                "chunkTimeout",
+            ],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for ConfigInfoProvidersValueOptions {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigInfoProvidersValueOptions")
+            .field("base_url", &self.base_url)
+            .field("enterprise_url", &self.enterprise_url)
+            .field("set_cache_key", &self.set_cache_key)
+            .field("timeout", &self.timeout)
+            .field("chunk_timeout", &self.chunk_timeout)
+            .finish_non_exhaustive()
+    }
+}
 
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigInfoProvidersValue {
     #[serde(
         default,
@@ -3742,8 +4211,34 @@ pub struct ConfigInfoProvidersValue {
         deserialize_with = "crate::openapi_support::present"
     )]
     pub options: Option<ConfigInfoProvidersValueOptions>,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigInfoProvidersValue::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
+}
+impl ConfigInfoProvidersValue {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &["whitelist", "blacklist", "models", "options"],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for ConfigInfoProvidersValue {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigInfoProvidersValue")
+            .field("whitelist", &self.whitelist)
+            .field("blacklist", &self.blacklist)
+            .field("models", &self.models)
+            .field("options", &self.options)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
@@ -3847,7 +4342,7 @@ pub enum ConfigInfoPermissionAdditionalProperty {
 }
 
 #[doc = "Permission sub-schema (opencode compatibility, singular form)"]
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigInfoPermission {
     #[serde(
         default,
@@ -3939,9 +4434,62 @@ pub struct ConfigInfoPermission {
         deserialize_with = "crate::openapi_support::present"
     )]
     pub skill: Option<ConfigInfoPermissionSkill>,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigInfoPermission::serialize_additional_properties"
+    )]
     pub additional_properties:
         ::std::collections::BTreeMap<String, ConfigInfoPermissionAdditionalProperty>,
+}
+impl ConfigInfoPermission {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ConfigInfoPermissionAdditionalProperty>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &[
+                "read",
+                "edit",
+                "glob",
+                "grep",
+                "list",
+                "bash",
+                "task",
+                "todowrite",
+                "question",
+                "webfetch",
+                "websearch",
+                "codesearch",
+                "lsp",
+                "doom_loop",
+                "skill",
+            ],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for ConfigInfoPermission {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigInfoPermission")
+            .field("read", &self.read)
+            .field("edit", &self.edit)
+            .field("glob", &self.glob)
+            .field("grep", &self.grep)
+            .field("list", &self.list)
+            .field("bash", &self.bash)
+            .field("task", &self.task)
+            .field("todowrite", &self.todowrite)
+            .field("question", &self.question)
+            .field("webfetch", &self.webfetch)
+            .field("websearch", &self.websearch)
+            .field("codesearch", &self.codesearch)
+            .field("lsp", &self.lsp)
+            .field("doom_loop", &self.doom_loop)
+            .field("skill", &self.skill)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
@@ -4054,7 +4602,7 @@ pub enum ConfigInfoAutoupdate {
     Variant2(ConfigInfoAutoupdateVariant2),
 }
 
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigInfoFormatterVariant2Value {
     #[serde(
         default,
@@ -4080,8 +4628,34 @@ pub struct ConfigInfoFormatterVariant2Value {
         deserialize_with = "crate::openapi_support::present"
     )]
     pub extensions: Option<Vec<String>>,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigInfoFormatterVariant2Value::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
+}
+impl ConfigInfoFormatterVariant2Value {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &["disabled", "command", "environment", "extensions"],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for ConfigInfoFormatterVariant2Value {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigInfoFormatterVariant2Value")
+            .field("disabled", &self.disabled)
+            .field("command", &self.command)
+            .field("environment", &self.environment)
+            .field("extensions", &self.extensions)
+            .finish_non_exhaustive()
+    }
 }
 
 #[doc = "Formatter configuration"]
@@ -4098,7 +4672,7 @@ pub struct ConfigInfoLspVariant2ValueVariant1 {
     pub disabled: crate::LiteralBool<true>,
 }
 
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigInfoLspVariant2ValueVariant2 {
     pub command: Vec<String>,
     #[serde(
@@ -4125,8 +4699,34 @@ pub struct ConfigInfoLspVariant2ValueVariant2 {
         deserialize_with = "crate::openapi_support::present"
     )]
     pub initialization: Option<::std::collections::BTreeMap<String, ::serde_json::Value>>,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigInfoLspVariant2ValueVariant2::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
+}
+impl ConfigInfoLspVariant2ValueVariant2 {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &["command", "extensions", "disabled", "env", "initialization"],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for ConfigInfoLspVariant2ValueVariant2 {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigInfoLspVariant2ValueVariant2")
+            .field("command", &self.command)
+            .field("extensions", &self.extensions)
+            .field("disabled", &self.disabled)
+            .field("initialization", &self.initialization)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
@@ -4270,7 +4870,7 @@ pub struct ConfigInfoServer {
 }
 
 #[doc = "ConfigInfoSchema"]
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ConfigInfo {
     #[doc = "JSON Schema reference for CodeAgent settings"]
     #[serde(
@@ -5422,8 +6022,383 @@ pub struct ConfigInfo {
         deserialize_with = "crate::openapi_support::present"
     )]
     pub skill_budget_percent: Option<f64>,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ConfigInfo::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
+}
+impl ConfigInfo {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &[
+                "$schema",
+                "apiKeyHelper",
+                "awsCredentialExport",
+                "awsAuthRefresh",
+                "gcpAuthRefresh",
+                "fileSuggestion",
+                "fileSuggestionSearch",
+                "respectGitignore",
+                "cleanupPeriodDays",
+                "env",
+                "mcpServers",
+                "attribution",
+                "includeCoAuthoredBy",
+                "includeGitInstructions",
+                "permissions",
+                "permissionWaitTimeoutMs",
+                "model",
+                "provider",
+                "enterprise",
+                "temperature",
+                "topP",
+                "frequencyPenalty",
+                "presencePenalty",
+                "availableModels",
+                "modelOverrides",
+                "enableAllProjectMcpServers",
+                "mcpToolNameMaxLength",
+                "enabledMcpjsonServers",
+                "disabledMcpjsonServers",
+                "allowedMcpServers",
+                "deniedMcpServers",
+                "hooks",
+                "worktree",
+                "disableAllHooks",
+                "winpet",
+                "defaultShell",
+                "allowManagedHooksOnly",
+                "allowInlineShellCommandsInSkills",
+                "allowedHttpHookUrls",
+                "httpHookAllowedEnvVars",
+                "allowManagedPermissionRulesOnly",
+                "allowManagedMcpServersOnly",
+                "strictPluginOnlyCustomization",
+                "statusLine",
+                "enabledPlugins",
+                "extraKnownMarketplaces",
+                "strictKnownMarketplaces",
+                "blockedMarketplaces",
+                "forceLoginMethod",
+                "forceLoginOrgUUID",
+                "otelHeadersHelper",
+                "outputStyle",
+                "language",
+                "skipWebFetchPreflight",
+                "emitSdkMessage",
+                "sandbox",
+                "securityConfigured",
+                "sensitiveFilePatterns",
+                "sensitiveFileOutsideCwdBehavior",
+                "feedbackSurveyRate",
+                "skillResidentCacheEnabled",
+                "skillSearchEnabled",
+                "alwaysResidentSkills",
+                "spinnerTipsEnabled",
+                "spinnerVerbs",
+                "spinnerTipsOverride",
+                "syntaxHighlightingDisabled",
+                "terminalTitleFromRename",
+                "alwaysThinkingEnabled",
+                "disableSubagentThinking",
+                "effortLevel",
+                "passthroughMetadata",
+                "stripEnableThinkingForCustomModel",
+                "advisorModel",
+                "fastMode",
+                "fastModePerSessionOptIn",
+                "promptSuggestionEnabled",
+                "showClearContextOnPlanAccept",
+                "agent",
+                "companyAnnouncements",
+                "pluginConfigs",
+                "remote",
+                "autoUpdatesChannel",
+                "disableDeepLinkRegistration",
+                "minimumVersion",
+                "plansDirectory",
+                "channelsEnabled",
+                "allowedChannelPlugins",
+                "prefersReducedMotion",
+                "autoMemoryEnabled",
+                "memoryExtractInterval",
+                "autoMemoryDirectory",
+                "experienceEnabled",
+                "autoMemoryEviction",
+                "autoMemoryGate",
+                "componentCheck",
+                "autoDreamEnabled",
+                "showThinkingSummaries",
+                "skipDangerousModePermissionPrompt",
+                "autoMode",
+                "sshConfigs",
+                "agentsMdExcludes",
+                "pluginTrustMessage",
+                "skillOverrides",
+                "customBuiltInLspConfig",
+                "promptOptimizer",
+                "passToken",
+                "desktopNotificationsEnabled",
+                "opencodeCompat",
+                "claudeCompat",
+                "agentsCompat",
+                "scrollSpeed",
+                "scrollAccelMultiplier",
+                "timezone",
+                "postCompactRestore",
+                "modelErrorHandling",
+                "small_model",
+                "default_agent",
+                "providers",
+                "command",
+                "tools",
+                "autoRecapEnabled",
+                "verbose",
+                "permission",
+                "mcp",
+                "instructions",
+                "plugin",
+                "plugin_origins",
+                "disabled_providers",
+                "enabled_providers",
+                "logLevel",
+                "skills",
+                "watcher",
+                "snapshot",
+                "share",
+                "autoshare",
+                "autoupdate",
+                "username",
+                "mode",
+                "formatter",
+                "lsp",
+                "compaction",
+                "experimental",
+                "server",
+                "sessionID",
+                "memoryExtractEnabled",
+                "nonInteractiveMemoryExtractEnabled",
+                "skillBudgetPercent",
+            ],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for ConfigInfo {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ConfigInfo")
+            .field("schema", &self.schema)
+            .field("api_key_helper", &self.api_key_helper)
+            .field("aws_credential_export", &self.aws_credential_export)
+            .field("aws_auth_refresh", &self.aws_auth_refresh)
+            .field("gcp_auth_refresh", &self.gcp_auth_refresh)
+            .field("file_suggestion", &self.file_suggestion)
+            .field("file_suggestion_search", &self.file_suggestion_search)
+            .field("respect_gitignore", &self.respect_gitignore)
+            .field("cleanup_period_days", &self.cleanup_period_days)
+            .field("mcp_servers", &self.mcp_servers)
+            .field("attribution", &self.attribution)
+            .field("include_co_authored_by", &self.include_co_authored_by)
+            .field("include_git_instructions", &self.include_git_instructions)
+            .field("permissions", &self.permissions)
+            .field(
+                "permission_wait_timeout_ms",
+                &self.permission_wait_timeout_ms,
+            )
+            .field("model", &self.model)
+            .field("provider", &self.provider)
+            .field("enterprise", &self.enterprise)
+            .field("temperature", &self.temperature)
+            .field("top_p", &self.top_p)
+            .field("frequency_penalty", &self.frequency_penalty)
+            .field("presence_penalty", &self.presence_penalty)
+            .field("available_models", &self.available_models)
+            .field("model_overrides", &self.model_overrides)
+            .field(
+                "enable_all_project_mcp_servers",
+                &self.enable_all_project_mcp_servers,
+            )
+            .field("mcp_tool_name_max_length", &self.mcp_tool_name_max_length)
+            .field("enabled_mcpjson_servers", &self.enabled_mcpjson_servers)
+            .field("disabled_mcpjson_servers", &self.disabled_mcpjson_servers)
+            .field("allowed_mcp_servers", &self.allowed_mcp_servers)
+            .field("denied_mcp_servers", &self.denied_mcp_servers)
+            .field("hooks", &self.hooks)
+            .field("worktree", &self.worktree)
+            .field("disable_all_hooks", &self.disable_all_hooks)
+            .field("winpet", &self.winpet)
+            .field("default_shell", &self.default_shell)
+            .field("allow_managed_hooks_only", &self.allow_managed_hooks_only)
+            .field(
+                "allow_inline_shell_commands_in_skills",
+                &self.allow_inline_shell_commands_in_skills,
+            )
+            .field("allowed_http_hook_urls", &self.allowed_http_hook_urls)
+            .field(
+                "http_hook_allowed_env_vars",
+                &self.http_hook_allowed_env_vars,
+            )
+            .field(
+                "allow_managed_permission_rules_only",
+                &self.allow_managed_permission_rules_only,
+            )
+            .field(
+                "allow_managed_mcp_servers_only",
+                &self.allow_managed_mcp_servers_only,
+            )
+            .field(
+                "strict_plugin_only_customization",
+                &self.strict_plugin_only_customization,
+            )
+            .field("status_line", &self.status_line)
+            .field("enabled_plugins", &self.enabled_plugins)
+            .field("extra_known_marketplaces", &self.extra_known_marketplaces)
+            .field("strict_known_marketplaces", &self.strict_known_marketplaces)
+            .field("blocked_marketplaces", &self.blocked_marketplaces)
+            .field("force_login_method", &self.force_login_method)
+            .field("force_login_org_uuid", &self.force_login_org_uuid)
+            .field("otel_headers_helper", &self.otel_headers_helper)
+            .field("output_style", &self.output_style)
+            .field("language", &self.language)
+            .field("skip_web_fetch_preflight", &self.skip_web_fetch_preflight)
+            .field("emit_sdk_message", &self.emit_sdk_message)
+            .field("sandbox", &self.sandbox)
+            .field("security_configured", &self.security_configured)
+            .field("sensitive_file_patterns", &self.sensitive_file_patterns)
+            .field(
+                "sensitive_file_outside_cwd_behavior",
+                &self.sensitive_file_outside_cwd_behavior,
+            )
+            .field("feedback_survey_rate", &self.feedback_survey_rate)
+            .field(
+                "skill_resident_cache_enabled",
+                &self.skill_resident_cache_enabled,
+            )
+            .field("skill_search_enabled", &self.skill_search_enabled)
+            .field("always_resident_skills", &self.always_resident_skills)
+            .field("spinner_tips_enabled", &self.spinner_tips_enabled)
+            .field("spinner_verbs", &self.spinner_verbs)
+            .field("spinner_tips_override", &self.spinner_tips_override)
+            .field(
+                "syntax_highlighting_disabled",
+                &self.syntax_highlighting_disabled,
+            )
+            .field(
+                "terminal_title_from_rename",
+                &self.terminal_title_from_rename,
+            )
+            .field("always_thinking_enabled", &self.always_thinking_enabled)
+            .field("disable_subagent_thinking", &self.disable_subagent_thinking)
+            .field("effort_level", &self.effort_level)
+            .field("passthrough_metadata", &self.passthrough_metadata)
+            .field(
+                "strip_enable_thinking_for_custom_model",
+                &self.strip_enable_thinking_for_custom_model,
+            )
+            .field("advisor_model", &self.advisor_model)
+            .field("fast_mode", &self.fast_mode)
+            .field(
+                "fast_mode_per_session_opt_in",
+                &self.fast_mode_per_session_opt_in,
+            )
+            .field("prompt_suggestion_enabled", &self.prompt_suggestion_enabled)
+            .field(
+                "show_clear_context_on_plan_accept",
+                &self.show_clear_context_on_plan_accept,
+            )
+            .field("agent", &self.agent)
+            .field("company_announcements", &self.company_announcements)
+            .field("plugin_configs", &self.plugin_configs)
+            .field("remote", &self.remote)
+            .field("auto_updates_channel", &self.auto_updates_channel)
+            .field(
+                "disable_deep_link_registration",
+                &self.disable_deep_link_registration,
+            )
+            .field("minimum_version", &self.minimum_version)
+            .field("plans_directory", &self.plans_directory)
+            .field("channels_enabled", &self.channels_enabled)
+            .field("allowed_channel_plugins", &self.allowed_channel_plugins)
+            .field("prefers_reduced_motion", &self.prefers_reduced_motion)
+            .field("auto_memory_enabled", &self.auto_memory_enabled)
+            .field("memory_extract_interval", &self.memory_extract_interval)
+            .field("auto_memory_directory", &self.auto_memory_directory)
+            .field("experience_enabled", &self.experience_enabled)
+            .field("auto_memory_eviction", &self.auto_memory_eviction)
+            .field("auto_memory_gate", &self.auto_memory_gate)
+            .field("component_check", &self.component_check)
+            .field("auto_dream_enabled", &self.auto_dream_enabled)
+            .field("show_thinking_summaries", &self.show_thinking_summaries)
+            .field(
+                "skip_dangerous_mode_permission_prompt",
+                &self.skip_dangerous_mode_permission_prompt,
+            )
+            .field("auto_mode", &self.auto_mode)
+            .field("ssh_configs", &self.ssh_configs)
+            .field("agents_md_excludes", &self.agents_md_excludes)
+            .field("plugin_trust_message", &self.plugin_trust_message)
+            .field("skill_overrides", &self.skill_overrides)
+            .field(
+                "custom_built_in_lsp_config",
+                &self.custom_built_in_lsp_config,
+            )
+            .field("prompt_optimizer", &self.prompt_optimizer)
+            .field("pass_token", &self.pass_token)
+            .field(
+                "desktop_notifications_enabled",
+                &self.desktop_notifications_enabled,
+            )
+            .field("opencode_compat", &self.opencode_compat)
+            .field("claude_compat", &self.claude_compat)
+            .field("agents_compat", &self.agents_compat)
+            .field("scroll_speed", &self.scroll_speed)
+            .field("scroll_accel_multiplier", &self.scroll_accel_multiplier)
+            .field("timezone", &self.timezone)
+            .field("post_compact_restore", &self.post_compact_restore)
+            .field("model_error_handling", &self.model_error_handling)
+            .field("small_model", &self.small_model)
+            .field("default_agent", &self.default_agent)
+            .field("providers", &self.providers)
+            .field("command", &self.command)
+            .field("tools", &self.tools)
+            .field("auto_recap_enabled", &self.auto_recap_enabled)
+            .field("verbose", &self.verbose)
+            .field("permission", &self.permission)
+            .field("mcp", &self.mcp)
+            .field("instructions", &self.instructions)
+            .field("plugin", &self.plugin)
+            .field("plugin_origins", &self.plugin_origins)
+            .field("disabled_providers", &self.disabled_providers)
+            .field("enabled_providers", &self.enabled_providers)
+            .field("log_level", &self.log_level)
+            .field("skills", &self.skills)
+            .field("watcher", &self.watcher)
+            .field("snapshot", &self.snapshot)
+            .field("share", &self.share)
+            .field("autoshare", &self.autoshare)
+            .field("autoupdate", &self.autoupdate)
+            .field("username", &self.username)
+            .field("mode", &self.mode)
+            .field("formatter", &self.formatter)
+            .field("lsp", &self.lsp)
+            .field("compaction", &self.compaction)
+            .field("experimental", &self.experimental)
+            .field("server", &self.server)
+            .field("session_id", &self.session_id)
+            .field("memory_extract_enabled", &self.memory_extract_enabled)
+            .field(
+                "non_interactive_memory_extract_enabled",
+                &self.non_interactive_memory_extract_enabled,
+            )
+            .field("skill_budget_percent", &self.skill_budget_percent)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
@@ -5440,7 +6415,7 @@ pub enum ProviderInfoSource {
     Codeagent,
 }
 
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 pub struct ProviderInfoModelsValue {
     #[serde(
         default,
@@ -5454,8 +6429,32 @@ pub struct ProviderInfoModelsValue {
         deserialize_with = "crate::openapi_support::present"
     )]
     pub max_input_tokens: Option<f64>,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        serialize_with = "ProviderInfoModelsValue::serialize_additional_properties"
+    )]
     pub additional_properties: ::std::collections::BTreeMap<String, ::serde_json::Value>,
+}
+impl ProviderInfoModelsValue {
+    fn serialize_additional_properties<S: ::serde::Serializer>(
+        fields: &::std::collections::BTreeMap<String, ::serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        crate::openapi_support::serialize_additional_properties(
+            fields,
+            &["max_context_tokens", "max_input_tokens"],
+            serializer,
+        )
+    }
+}
+impl ::std::fmt::Debug for ProviderInfoModelsValue {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ProviderInfoModelsValue")
+            .field("max_context_tokens", &self.max_context_tokens)
+            .field("max_input_tokens", &self.max_input_tokens)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
@@ -5471,7 +6470,7 @@ pub enum ProviderInfoStatus {
 }
 
 #[doc = "ProviderInfoSchema"]
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProviderInfo {
     pub id: String,
@@ -5504,6 +6503,20 @@ pub struct ProviderInfo {
         deserialize_with = "crate::openapi_support::present"
     )]
     pub read_only: Option<bool>,
+}
+impl ::std::fmt::Debug for ProviderInfo {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("ProviderInfo")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("source", &self.source)
+            .field("options", &self.options)
+            .field("models", &self.models)
+            .field("status", &self.status)
+            .field("read_only", &self.read_only)
+            .finish_non_exhaustive()
+    }
 }
 
 #[doc = "ProviderConfigProvidersResultSchema"]

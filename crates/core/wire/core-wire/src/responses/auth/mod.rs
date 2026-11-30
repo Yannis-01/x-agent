@@ -96,7 +96,7 @@ pub struct DiagnosticIssue {
 }
 
 #[doc = "AuthStatusResultSchema"]
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct AuthStatusResult {
     pub authenticated: bool,
@@ -120,9 +120,23 @@ pub struct AuthStatusResult {
     #[serde(deserialize_with = "crate::openapi_support::nullable")]
     pub diagnostic: Option<Vec<crate::responses::auth::DiagnosticIssue>>,
 }
+impl ::std::fmt::Debug for AuthStatusResult {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("AuthStatusResult")
+            .field("authenticated", &self.authenticated)
+            .field("provider", &self.provider)
+            .field("account_id", &self.account_id)
+            .field("auth_version", &self.auth_version)
+            .field("expires_at", &self.expires_at)
+            .field("expired", &self.expired)
+            .field("diagnostic", &self.diagnostic)
+            .finish_non_exhaustive()
+    }
+}
 
 #[doc = "SetXAuthToken result schema"]
-#[derive(Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
+#[derive(Clone, PartialEq, ::serde::Deserialize, ::serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SetXAuthTokenResult {
     #[doc = "Whether the token was set successfully"]
@@ -135,6 +149,16 @@ pub struct SetXAuthTokenResult {
     #[doc = "Token expiry timestamp in milliseconds"]
     #[serde(rename = "expiresAt")]
     pub expires_at: f64,
+}
+impl ::std::fmt::Debug for SetXAuthTokenResult {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("SetXAuthTokenResult")
+            .field("success", &self.success)
+            .field("account_id", &self.account_id)
+            .field("expires_at", &self.expires_at)
+            .finish_non_exhaustive()
+    }
 }
 
 #[doc = "POST /auth/validate (`auth.validate`). 200 application/json. Validation result"]
