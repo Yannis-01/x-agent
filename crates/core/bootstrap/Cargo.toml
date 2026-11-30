@@ -155,7 +155,7 @@
 
 [ "dependencies"."tokio" ]
 "version" = "1"
-"features" = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"]
+"features" = ["fs", "macros", "net", "rt-multi-thread", "signal", "sync", "time"]
 
 [ "dependencies"."tonic" ]
 "version" = "0.14"
