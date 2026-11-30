@@ -232,6 +232,24 @@ fn chain(
         None => next.call(),
     }
 }
+pub(crate) async fn prepare_payload(
+    target: &FiberHandle,
+    payload: &PluginPayload,
+    phase: ConfigPhase,
+) -> Result<(PluginPayload, ConfigResolution), ConfigError> {
+    let mut resolution = resolve(target, payload, phase, None)?;
+    match resolution
+        .take_value()
+        .and_then(|value| payload.with_value(&value))
+    {
+        Ok(payload) => Ok((payload, resolution)),
+        Err(error) => {
+            resolution.discard().await;
+            Err(error)
+        }
+    }
+}
+
 pub(crate) fn resolve(
     target: &FiberHandle,
     payload: &PluginPayload,

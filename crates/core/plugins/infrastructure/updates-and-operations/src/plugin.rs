@@ -37,9 +37,11 @@ impl Plugin for ControlPlugin {
     }
 
     async fn apply(&self, ctx: PluginRunContext, config: &Self::Input) -> Result<(), io::Error> {
-        let store = ctx.service::<SqliteStore>().map_err(io::Error::other)?;
+        let store = ctx
+            .service_snapshot::<SqliteStore>()
+            .map_err(io::Error::other)?;
         let snapshots = ctx
-            .service::<SnapshotCaptureService>()
+            .service_snapshot::<SnapshotCaptureService>()
             .map_err(io::Error::other)?;
         let control = Arc::new(ManagedControl {
             store: store.clone(),

@@ -108,7 +108,7 @@ impl Fixture {
                             FunctionPlugin::new(
                                 "comparison-service",
                                 |scope: PluginRunContext, _: Arc<()>| async move {
-                                    scope.publish(Arc::new(Store { value: 7 })).unwrap();
+                                    scope.provide(Arc::new(Store { value: 7 })).unwrap();
                                     Ok::<_, Infallible>(())
                                 },
                             ),
@@ -209,7 +209,9 @@ impl Fixture {
                                                 _ => panic!("unknown case {kind}"),
                                             };
                                             scope
-                                                .listen::<Ping>(ListenerOptions::global(), callback)
+                                                .on::<Ping>(
+                                                    callback.options(ListenerOptions::global()),
+                                                )
                                                 .unwrap();
                                         }
                                         Ok::<_, Infallible>(())
@@ -273,14 +275,12 @@ impl Fixture {
             "service_lease" => black_box(self.context.lease::<Store>().unwrap()).value,
             "service_guarded_call" => self
                 .context
-                .service_ref::<Store>()
+                .get::<Store>()
                 .unwrap()
                 .call(|service, _| service.call(black_box(2)))
                 .unwrap(),
             "event_sync" | "event_checked" => {
-                self.context
-                    .emit_now::<Ping>(EventRouting::Broadcast, 1)
-                    .unwrap();
+                self.context.emit::<Ping>(1).unwrap();
                 1
             }
             _ => unreachable!(),
@@ -290,7 +290,7 @@ impl Fixture {
         match self.case.as_str() {
             "service_guarded_async_call" => self
                 .context
-                .service_ref::<Store>()
+                .get::<Store>()
                 .unwrap()
                 .call_async(|service, _| async move { Store::call(&service, black_box(2)) })
                 .await
@@ -308,9 +308,8 @@ impl Fixture {
                 self.registration_scope
                     .as_ref()
                     .unwrap()
-                    .listen::<Ping>(
-                        ListenerOptions::global(),
-                        Listener::observer_sync(|_, _| Ok(())),
+                    .on::<Ping>(
+                        Listener::observer_sync(|_, _| Ok(())).options(ListenerOptions::global()),
                     )
                     .unwrap()
                     .dispose()
@@ -319,10 +318,7 @@ impl Fixture {
                 1
             }
             "event_async" => {
-                self.context
-                    .emit_parallel::<Ping>(EventRouting::Broadcast, 1)
-                    .await
-                    .unwrap();
+                self.context.parallel::<Ping>(1).await.unwrap();
                 1
             }
             "query_last" => self
@@ -331,14 +327,11 @@ impl Fixture {
                 .await
                 .unwrap()
                 .unwrap(),
-            "waterfall" => {
-                self.context
-                    .waterfall::<Ping, _, _>(EventRouting::Broadcast, 1, |value| async move {
-                        Ok(value)
-                    })
-                    .await
-                    .unwrap()
-            }
+            "waterfall" => self
+                .context
+                .waterfall::<Ping, _, _>(1, |value| async move { Ok(value) })
+                .await
+                .unwrap(),
             "plugin_cycle" => {
                 let fiber =
                     empty_plugin(&self.context, self.empty_definition.as_ref().unwrap()).await;

@@ -51,8 +51,8 @@ async fn props_select_positions_store_includes_all_realms_without_invoking_acces
     let local = root.with_realm::<Catalog>(realm).unwrap();
     let (a, ca) = scope(&root).await;
     let (b, cb) = scope(&local).await;
-    let mut pa = ca.publish(Arc::new(Catalog(1))).unwrap();
-    cb.publish(Arc::new(Catalog(2))).unwrap();
+    let mut pa = ca.provide(Arc::new(Catalog(1))).unwrap();
+    cb.provide(Arc::new(Catalog(2))).unwrap();
     let calls = Arc::new(AtomicUsize::new(0));
     let hits = calls.clone();
     ca.accessor(Accessor::<Caption>::readonly(move |_| {
@@ -135,7 +135,7 @@ async fn staged_snapshots_are_explicit_and_failed_startup_never_becomes_publishe
                     FunctionPlugin::new(
                         "staged-directory",
                         move |ctx: PluginRunContext, _: Arc<()>| {
-                            ctx.publish(Arc::new(Catalog(8))).unwrap();
+                            ctx.provide(Arc::new(Catalog(8))).unwrap();
                             sender
                                 .lock()
                                 .unwrap()
@@ -180,7 +180,7 @@ async fn staged_snapshots_are_explicit_and_failed_startup_never_becomes_publishe
                 FunctionPlugin::new(
                     "failed-directory",
                     |ctx: PluginRunContext, _: Arc<()>| async move {
-                        ctx.publish(Arc::new(Catalog(9))).unwrap();
+                        ctx.provide(Arc::new(Catalog(9))).unwrap();
                         Err::<(), _>(std::io::Error::other("fail"))
                     },
                 ),
@@ -203,7 +203,7 @@ async fn metadata_does_not_add_dependency_permissions() {
     let runtime = Runtime::new(tokio::runtime::Handle::current());
     let root = runtime.context();
     let (owner, provider) = scope(&root).await;
-    provider.publish(Arc::new(Catalog(1))).unwrap();
+    provider.provide(Arc::new(Catalog(1))).unwrap();
     let checked = root
         .spawn(
             PreparedPlugin::prepare(
@@ -217,7 +217,7 @@ async fn metadata_does_not_add_dependency_permissions() {
                                 .any(|r| r.name == Catalog::NAME)
                         );
                         assert!(matches!(
-                            ctx.service::<Catalog>(),
+                            ctx.service_snapshot::<Catalog>(),
                             Err(cordis_rs::ServiceLookupError::Undeclared { .. })
                         ));
                         Ok::<_, Infallible>(())

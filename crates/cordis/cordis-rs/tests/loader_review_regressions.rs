@@ -79,7 +79,7 @@ async fn initial_tree_apply_observes_service_change(refresh: bool) {
                 FunctionPlugin::new("review-policy", move |ctx: PluginRunContext, _: Arc<()>| {
                     let export = export.clone();
                     async move {
-                        *export.lock().unwrap() = Some(ctx.publish(Arc::new(Policy(2))).unwrap());
+                        *export.lock().unwrap() = Some(ctx.provide(Arc::new(Policy(2))).unwrap());
                         Ok::<_, std::io::Error>(())
                     }
                 }),
@@ -130,7 +130,7 @@ async fn initial_tree_apply_observes_service_change(refresh: bool) {
     let configured = tokio::spawn(async move {
         context.spawn(PreparedPlugin::prepare(ConfigTreePlugin::new(catalog, InjectSpec::none().require::<Policy>(), |ctx, input| {
             assert!(matches!(input.store("a"), Some(ConfigNode::Plugin { config, .. }) if config == &json!(1)));
-            let value = ctx.service_ref::<Policy>()
+            let value = ctx.get::<Policy>()
                 .map_err(|error| ConfigTreeError::Invalid(error.to_string()))?
                 .call(|policy, _| policy.0)
                 .map_err(|error| ConfigTreeError::Invalid(error.to_string()))?;

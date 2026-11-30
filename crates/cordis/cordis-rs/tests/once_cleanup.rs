@@ -30,7 +30,7 @@ where
         let sent = sent.lock().unwrap().take().unwrap();
         async move {
             scope
-                .listen(ListenerOptions::scoped().once(), callback)
+                .on(callback.options(ListenerOptions::scoped().once()))
                 .unwrap();
             sent.send((scope, weak)).ok().unwrap();
             Ok::<_, Infallible>(())

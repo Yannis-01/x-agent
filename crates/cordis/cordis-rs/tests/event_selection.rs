@@ -29,12 +29,12 @@ async fn metadata_filter_is_reentrant_and_preserves_once_and_retirement() {
             ] {
                 let output = output.clone();
                 scope
-                    .listen::<Signal>(
-                        options,
+                    .on::<Signal>(
                         Listener::observer_sync(move |_, ()| {
                             output.fetch_add(1, Ordering::SeqCst);
                             Ok(())
-                        }),
+                        })
+                        .options(options),
                     )
                     .unwrap();
             }
@@ -84,9 +84,9 @@ async fn a_panicking_selector_cannot_poison_the_runtime() {
                     "filter-panic",
                     |scope: PluginRunContext, _: Arc<()>| async move {
                         scope
-                            .listen::<Signal>(
-                                ListenerOptions::global(),
-                                Listener::observer_sync(|_, ()| Ok(())),
+                            .on::<Signal>(
+                                Listener::observer_sync(|_, ()| Ok(()))
+                                    .options(ListenerOptions::global()),
                             )
                             .unwrap();
                         Ok::<_, Infallible>(())

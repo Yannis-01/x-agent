@@ -44,14 +44,7 @@ impl FiberEffectScope {
         E: Into<CleanupError> + 'static,
     {
         let label = label.into();
-        let fiber = self.fiber.upgrade().ok_or(GenerationClosed)?;
-        let generation = {
-            let control = fiber.control.lock().unwrap();
-            if control.terminal || fiber.snapshot().state == super::FiberState::Unloading {
-                return Err(GenerationClosed);
-            }
-            control.fiber_effects.clone()
-        };
+        let (fiber, generation) = self.admission()?;
         let id = fiber.id;
         generation.register(label, move || {
             crate::lifecycle::in_fiber(id, async move { cleanup().await })
@@ -64,6 +57,10 @@ impl FiberEffectScope {
         label: impl Into<Arc<str>>,
     ) -> Result<ResourceGroup, GenerationClosed> {
         let label = label.into();
+        let (_fiber, generation) = self.admission()?;
+        ResourceGroup::create(&generation, label)
+    }
+    fn admission(&self) -> Result<(Arc<Fiber>, Arc<Generation>), GenerationClosed> {
         let fiber = self.fiber.upgrade().ok_or(GenerationClosed)?;
         let generation = {
             let control = fiber.control.lock().unwrap();
@@ -72,14 +69,7 @@ impl FiberEffectScope {
             }
             control.fiber_effects.clone()
         };
-        ResourceGroup::create(
-            &generation,
-            Arc::downgrade(&generation),
-            Arc::from([Arc::downgrade(&generation)]),
-            fiber.context.inner().executor.clone(),
-            fiber.id,
-            label,
-        )
+        Ok((fiber, generation))
     }
     /// Snapshot only this stable owner's effects, including nested metadata.
     pub fn get_effects(&self) -> Vec<EffectMeta> {

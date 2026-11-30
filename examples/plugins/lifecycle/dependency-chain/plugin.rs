@@ -29,8 +29,12 @@ impl Plugin for AnnouncementPlugin {
     }
 
     async fn apply(&self, ctx: PluginRunContext, output: &Self::Input) -> Result<(), io::Error> {
-        let greeting = ctx.service::<GreetingService>().map_err(io::Error::other)?;
-        let source = ctx.service::<TickSource>().map_err(io::Error::other)?;
+        let greeting = ctx
+            .service_snapshot::<GreetingService>()
+            .map_err(io::Error::other)?;
+        let source = ctx
+            .service_snapshot::<TickSource>()
+            .map_err(io::Error::other)?;
         let output = output.clone();
         source
             .listen(

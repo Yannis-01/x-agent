@@ -23,6 +23,7 @@ pub use controls::{ConfigReadError, ConfigRef, ConfigSnapshot, UpdateDecision, U
 pub(crate) use controls::{UpdateControl, UpdateControls};
 pub use effects::FiberEffectScope;
 pub use handle::FiberHandle;
+pub(crate) use handle::PendingAdoption;
 
 #[derive(Clone, Debug)]
 pub struct UpdateVeto {
@@ -318,25 +319,22 @@ impl Fiber {
     fn notify_plugin(self: &Arc<Self>, kind: crate::PluginChangeKind) {
         // No framework lock is held across user callbacks. Announcements cannot
         // veto registry/stop decisions; per-generation cancellation is separate.
-        if let Ok(dispatch) = self
-            .context
-            .select::<crate::InternalPlugin>(crate::EventRouting::Broadcast)
-        {
-            let observations = self.context.inner().observations.clone();
-            let _ = dispatch.emit_now_contained(
-                crate::PluginChange {
-                    fiber: FiberHandle::from_fiber(self.clone()),
-                    kind,
-                },
-                move |_| {
-                    observations.log(
-                        crate::LogLevel::Error,
-                        "internal/plugin",
-                        "plugin listener failed",
-                    )
-                },
-            );
-        }
+        self.context.notify_internal::<crate::InternalPlugin>(
+            crate::PluginChange {
+                fiber: FiberHandle::from_fiber(self.clone()),
+                kind,
+            },
+            Ok,
+            "plugin listener failed",
+        );
+    }
+
+    fn announce_removed(self: &Arc<Self>) {
+        self.notify_plugin(crate::PluginChangeKind::Removed);
+        self.context
+            .inner()
+            .observations
+            .publish(crate::ObservationKind::FiberRemoved { fiber_id: self.id });
     }
 
     fn is_stopping(&self) -> bool {

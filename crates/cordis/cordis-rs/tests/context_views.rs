@@ -23,7 +23,7 @@ async fn views_preserve_exact_derivation_listener_identity_and_generation_proven
     let extension = Arc::new(7_u32);
     let weak = Arc::downgrade(&extension);
     let derived = root
-        .with_extension(extension.clone())
+        .extend(extension.clone())
         .with_base_url("file:///plugins/");
     let metadata = derived.view();
     assert_eq!(metadata.depth(), 2);
@@ -42,11 +42,11 @@ async fn views_preserve_exact_derivation_listener_identity_and_generation_proven
         .spawn(
             PreparedPlugin::prepare(
                 FunctionPlugin::new("view-owner", move |ctx: PluginRunContext, _: Arc<()>| {
-                    let registration = ctx.with_extension(17_u64);
+                    let registration = ctx.extend(17_u64);
                     registration
-                        .listen::<Message>(
-                            ListenerOptions::global(),
-                            Listener::observer_sync(|_, _| Ok(())),
+                        .on::<Message>(
+                            Listener::observer_sync(|_, _| Ok(()))
+                                .options(ListenerOptions::global()),
                         )
                         .unwrap();
                     out.lock().unwrap().push((*ctx).clone());

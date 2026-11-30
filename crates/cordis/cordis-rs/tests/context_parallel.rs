@@ -48,16 +48,15 @@ async fn parallel_starts_all_branches_and_waits_for_every_result_before_reportin
     let (owner, ctx) = scope(&runtime).await;
     let gate = Arc::new(Notify::new());
     let (started, mut receive) = mpsc::unbounded_channel();
-    ctx.listen::<Changed>(
-        ListenerOptions::global(),
-        Listener::observer_sync(|_, ()| Err(CallbackError::new("sync failure"))),
+    ctx.on::<Changed>(
+        Listener::observer_sync(|_, ()| Err(CallbackError::new("sync failure")))
+            .options(ListenerOptions::global()),
     )
     .unwrap();
     for (id, fail) in [(1, true), (2, false)] {
         let gate = gate.clone();
         let started = started.clone();
-        ctx.listen::<Changed>(
-            ListenerOptions::global(),
+        ctx.on::<Changed>(
             Listener::observer(move |_, ()| {
                 let gate = gate.clone();
                 let started = started.clone();
@@ -70,20 +69,18 @@ async fn parallel_starts_all_branches_and_waits_for_every_result_before_reportin
                         Ok(())
                     }
                 }
-            }),
+            })
+            .options(ListenerOptions::global()),
         )
         .unwrap();
     }
-    ctx.listen::<Changed>(
-        ListenerOptions::global(),
-        Listener::observer_sync(|_, ()| panic!("contained panic")),
+    ctx.on::<Changed>(
+        Listener::observer_sync(|_, ()| panic!("contained panic"))
+            .options(ListenerOptions::global()),
     )
     .unwrap();
     let root = runtime.context();
-    let dispatch = tokio::spawn(async move {
-        root.emit_parallel::<Changed>(EventRouting::Broadcast, ())
-            .await
-    });
+    let dispatch = tokio::spawn(async move { root.parallel::<Changed>(()).await });
     assert_eq!(
         tokio::time::timeout(Duration::from_secs(3), receive.recv())
             .await
@@ -126,8 +123,7 @@ async fn parallel_keeps_inflight_callbacks_until_cleanup_and_never_replays_once_
     .unwrap();
     let signal = started.clone();
     let release = gate.clone();
-    ctx.listen::<Changed>(
-        ListenerOptions::global().once(),
+    ctx.on::<Changed>(
         Listener::observer(move |_, ()| {
             let signal = signal.clone();
             let release = release.clone();
@@ -136,7 +132,8 @@ async fn parallel_keeps_inflight_callbacks_until_cleanup_and_never_replays_once_
                 release.notified().await;
                 Ok(())
             }
-        }),
+        })
+        .options(ListenerOptions::global().once()),
     )
     .unwrap();
     let stale = runtime
@@ -144,10 +141,7 @@ async fn parallel_keeps_inflight_callbacks_until_cleanup_and_never_replays_once_
         .select::<Changed>(EventRouting::Broadcast)
         .unwrap();
     let root = runtime.context();
-    let dispatch = tokio::spawn(async move {
-        root.emit_parallel::<Changed>(EventRouting::Broadcast, ())
-            .await
-    });
+    let dispatch = tokio::spawn(async move { root.parallel::<Changed>(()).await });
     started.notified().await;
     let retiring = tokio::spawn(async move { owner.dispose().await });
     tokio::task::yield_now().await;
@@ -158,9 +152,5 @@ async fn parallel_keeps_inflight_callbacks_until_cleanup_and_never_replays_once_
     dispatch.await.unwrap().unwrap();
     retiring.await.unwrap().unwrap();
     assert!(cleaned.load(Ordering::SeqCst));
-    runtime
-        .context()
-        .emit_parallel::<Changed>(EventRouting::Broadcast, ())
-        .await
-        .unwrap();
+    runtime.context().parallel::<Changed>(()).await.unwrap();
 }

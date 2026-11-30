@@ -39,7 +39,7 @@ impl Plugin for Provider {
     }
 
     async fn apply(&self, ctx: PluginRunContext, input: &Self::Input) -> Result<(), io::Error> {
-        ctx.publish(Arc::new(Model(input)))
+        ctx.provide(Arc::new(Model(input)))
             .map_err(io::Error::other)?;
         Ok(())
     }
@@ -140,7 +140,7 @@ impl Plugin for BlockedCandidate {
     }
 
     async fn apply(&self, ctx: PluginRunContext, (): &()) -> Result<(), io::Error> {
-        ctx.publish(Arc::new(Model("candidate")))
+        ctx.provide(Arc::new(Model("candidate")))
             .map_err(io::Error::other)?;
         let cleaned = self.cleaned.clone();
         ctx.defer("effect", move || async move {
@@ -269,7 +269,7 @@ impl Plugin for OptionalModel {
 
     async fn apply(&self, ctx: PluginRunContext, (): &()) -> Result<(), io::Error> {
         let attempt = self.applications.fetch_add(1, Ordering::SeqCst);
-        if attempt == 0 && ctx.service::<Model>().is_err() {
+        if attempt == 0 && ctx.service_snapshot::<Model>().is_err() {
             let cleaned = self.cleaned_without_model.clone();
             ctx.defer("effect", move || async move {
                 cleaned.notify_one();
@@ -346,7 +346,7 @@ impl Plugin for RequiresFreshReview {
     }
 
     async fn apply(&self, ctx: PluginRunContext, (): &()) -> Result<(), io::Error> {
-        let has_model = ctx.service::<Model>().is_ok();
+        let has_model = ctx.service_snapshot::<Model>().is_ok();
         let reviewing = self.0.clone();
         ctx.on_update(move |_| {
             let reviewing = reviewing.clone();

@@ -50,8 +50,7 @@ async fn admitted_members_keep_once_and_disposed_callbacks_but_later_dispatch_do
     let calls = Arc::new(Mutex::new(Vec::new()));
     let late = Arc::new(Mutex::new(None::<cordis_rs::EffectHandle>));
     let (out, slot, target) = (calls.clone(), late.clone(), ctx.clone());
-    ctx.listen::<Notice>(
-        ListenerOptions::global(),
+    ctx.on::<Notice>(
         Listener::observer_sync(move |context, n| {
             out.lock().unwrap().push((
                 "early",
@@ -65,23 +64,23 @@ async fn admitted_members_keep_once_and_disposed_callbacks_but_later_dispatch_do
                 slot.lock().unwrap().as_ref().unwrap().request_dispose();
                 let out = out.clone();
                 target
-                    .listen::<Notice>(
-                        ListenerOptions::global(),
+                    .on::<Notice>(
                         Listener::observer_sync(move |_, n| {
                             out.lock().unwrap().push(("new", n, false));
                             Ok(())
-                        }),
+                        })
+                        .options(ListenerOptions::global()),
                     )
                     .unwrap();
             }
             Ok(())
-        }),
+        })
+        .options(ListenerOptions::global()),
     )
     .unwrap();
     let out = calls.clone();
     *late.lock().unwrap() = Some(
-        ctx.listen::<Notice>(
-            ListenerOptions::global().once(),
+        ctx.on::<Notice>(
             Listener::observer_sync(move |context, n| {
                 out.lock().unwrap().push((
                     "late",
@@ -92,7 +91,8 @@ async fn admitted_members_keep_once_and_disposed_callbacks_but_later_dispatch_do
                         .is_some_and(|flag| *flag),
                 ));
                 Ok(())
-            }),
+            })
+            .options(ListenerOptions::global().once()),
         )
         .unwrap(),
     );
@@ -123,12 +123,12 @@ async fn abandoned_prepare_and_rejected_second_member_do_not_consume_once() {
     let (owner, ctx) = scope(&root).await;
     let calls = Arc::new(Mutex::new(Vec::new()));
     let out = calls.clone();
-    ctx.listen::<Notice>(
-        ListenerOptions::global().once(),
+    ctx.on::<Notice>(
         Listener::observer_sync(move |_, n| {
             out.lock().unwrap().push(n);
             Ok(())
-        }),
+        })
+        .options(ListenerOptions::global().once()),
     )
     .unwrap();
     ctx.on_dispatch::<Notice, _>(ListenerOptions::global(), |r| {
@@ -163,12 +163,12 @@ async fn reserved_claim_pins_retirement_until_drop_without_invoking_callback() {
     let (owner, ctx) = scope(&root).await;
     let capture = Arc::new(());
     let weak = Arc::downgrade(&capture);
-    ctx.listen::<Notice>(
-        ListenerOptions::global(),
+    ctx.on::<Notice>(
         Listener::observer_sync(move |_, _| {
             std::hint::black_box(&capture);
             panic!("abandoned")
-        }),
+        })
+        .options(ListenerOptions::global()),
     )
     .unwrap();
     let prepared = prepare(&root, 0);
@@ -196,8 +196,7 @@ async fn admitted_publish_survives_owner_close_and_real_async_tail_drains() {
     let release = Arc::new(Notify::new());
     let done = Arc::new(Notify::new());
     let (out, gate) = (count.clone(), release.clone());
-    ctx.listen::<Notice>(
-        ListenerOptions::global(),
+    ctx.on::<Notice>(
         Listener::observer(move |context, _| {
             let (out, gate) = (out.clone(), gate.clone());
             async move {
@@ -212,7 +211,8 @@ async fn admitted_publish_survives_owner_close_and_real_async_tail_drains() {
                 out.fetch_add(1, Ordering::SeqCst);
                 Err(CallbackError::new("tail"))
             }
-        }),
+        })
+        .options(ListenerOptions::global()),
     )
     .unwrap();
     let prepared = prepare(&root, 0);
@@ -250,8 +250,7 @@ async fn ordinary_snapshots_still_skip_once_and_disposed_listeners() {
     let calls = Arc::new(AtomicUsize::new(0));
     let out = calls.clone();
     let effect = ctx
-        .listen::<Notice>(
-            ListenerOptions::global().once(),
+        .on::<Notice>(
             Listener::observer_sync(move |context, _| {
                 assert!(
                     !context
@@ -261,7 +260,8 @@ async fn ordinary_snapshots_still_skip_once_and_disposed_listeners() {
                 );
                 out.fetch_add(1, Ordering::SeqCst);
                 Ok(())
-            }),
+            })
+            .options(ListenerOptions::global().once()),
         )
         .unwrap();
     let snapshot = root.select::<Notice>(EventRouting::Broadcast).unwrap();
@@ -270,12 +270,12 @@ async fn ordinary_snapshots_still_skip_once_and_disposed_listeners() {
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     let out = calls.clone();
     let second = ctx
-        .listen::<Notice>(
-            ListenerOptions::global(),
+        .on::<Notice>(
             Listener::observer_sync(move |_, _| {
                 out.fetch_add(1, Ordering::SeqCst);
                 Ok(())
-            }),
+            })
+            .options(ListenerOptions::global()),
         )
         .unwrap();
     let snapshot = root.select::<Notice>(EventRouting::Broadcast).unwrap();
@@ -300,8 +300,7 @@ async fn nested_preflight_reservations_do_not_execute_or_lock_each_other() {
     let saved = Arc::new(Mutex::new(Vec::<Dispatch<Nested>>::new()));
     let calls = Arc::new(Mutex::new(Vec::new()));
     let out = calls.clone();
-    ctx.listen::<Nested>(
-        ListenerOptions::global().once(),
+    ctx.on::<Nested>(
         Listener::observer_sync(move |context, n| {
             assert!(
                 context
@@ -311,10 +310,11 @@ async fn nested_preflight_reservations_do_not_execute_or_lock_each_other() {
             );
             out.lock().unwrap().push(n);
             Ok(())
-        }),
+        })
+        .options(ListenerOptions::global().once()),
     )
     .unwrap();
-    let (nested, prepared) = (root.with_extension(17_u32), saved.clone());
+    let (nested, prepared) = (root.extend(17_u32), saved.clone());
     ctx.on_dispatch::<Notice, _>(ListenerOptions::global(), move |request| {
         let dispatch = nested
             .extend(true)
@@ -348,12 +348,12 @@ async fn explicit_revoke_blocks_new_reservations_before_async_cleanup_is_polled(
     let calls = Arc::new(Mutex::new(Vec::new()));
     let out = calls.clone();
     let effect = ctx
-        .listen::<Notice>(
-            ListenerOptions::global(),
+        .on::<Notice>(
             Listener::observer_sync(move |_, n| {
                 out.lock().unwrap().push(n);
                 Ok(())
-            }),
+            })
+            .options(ListenerOptions::global()),
         )
         .unwrap();
     let before = prepare(&root, 0);
@@ -362,7 +362,7 @@ async fn explicit_revoke_blocks_new_reservations_before_async_cleanup_is_polled(
     ordinary
         .emit_now(2, |_| panic!("revoked observer"))
         .unwrap();
-    root.emit_now::<Notice>(EventRouting::Broadcast, 3).unwrap();
+    root.emit::<Notice>(3).unwrap();
     let after = prepare(&root, 1);
     before.emit_contained(|_| {}).unwrap();
     after.emit_contained(|_| {}).unwrap();

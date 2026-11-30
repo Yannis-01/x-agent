@@ -1,7 +1,7 @@
 //! Explicit native setup and nested effect collection.
 use super::PluginRunContext;
 use crate::{
-    CleanupFailure, EffectHandle, EffectMeta, FiberId, GenerationCancellation, GenerationClosed,
+    CleanupFailure, EffectHandle, EffectMeta, GenerationCancellation, GenerationClosed,
     effect::{CleanupError, Generation},
 };
 use std::{
@@ -10,7 +10,6 @@ use std::{
     future::Future,
     sync::{Arc, Weak},
 };
-use tokio::runtime::Handle;
 
 #[derive(Debug)]
 pub struct EffectGroupFailure {
@@ -27,11 +26,11 @@ impl Error for EffectGroupFailure {}
 pub struct ResourceGroup {
     generation: Arc<Generation>,
     handle: EffectHandle,
-    executor: Handle,
-    owner: FiberId,
-    root: Weak<Generation>,
-    ancestors: Arc<[Weak<Generation>]>,
+    initialization: Option<Initialization>,
 }
+pub(crate) type Initialization = futures_util::future::Shared<
+    futures_util::future::BoxFuture<'static, Result<(), Arc<crate::CallbackError>>>,
+>;
 impl fmt::Debug for ResourceGroup {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ResourceGroup")
@@ -40,17 +39,28 @@ impl fmt::Debug for ResourceGroup {
     }
 }
 impl ResourceGroup {
+    pub(crate) fn set_initialization(
+        &mut self,
+        setup: futures_util::future::Shared<
+            futures_util::future::BoxFuture<'static, Result<(), Arc<crate::CallbackError>>>,
+        >,
+    ) {
+        self.initialization = Some(setup);
+    }
+    /// Wait for the effect body to finish producing disposers. Does not dispose it.
+    pub async fn ready(&self) -> Result<(), Arc<crate::CallbackError>> {
+        match &self.initialization {
+            Some(setup) => setup.clone().await,
+            None => Ok(()),
+        }
+    }
     pub(crate) fn create(
         parent: &Arc<Generation>,
-        root: Weak<Generation>,
-        ancestors: Arc<[Weak<Generation>]>,
-        executor: Handle,
-        owner: FiberId,
         label: impl Into<Arc<str>>,
     ) -> Result<Self, GenerationClosed> {
-        let generation = Generation::new_child(executor.clone(), Some(owner), ancestors.clone());
+        let generation = parent.descendant();
         let child = generation.clone();
-        let sponsor = root.clone();
+        let sponsor = generation.admission_parents[0].clone();
         let handle = parent
             .register(label, move || async move {
                 if let Some(root) = sponsor.upgrade() {
@@ -68,32 +78,32 @@ impl ResourceGroup {
         Ok(Self {
             generation,
             handle,
-            executor,
-            owner,
-            root,
-            ancestors,
+            initialization: None,
         })
     }
     pub fn new_child_group(&self, label: impl Into<Arc<str>>) -> Result<Self, GenerationClosed> {
-        self.root.upgrade().ok_or(GenerationClosed)?.with_open(|| {
-            if self.ancestors.iter().any(|generation| {
-                generation
-                    .upgrade()
-                    .is_none_or(|generation| generation.is_cancelled())
-            }) {
-                return Err(GenerationClosed);
-            }
-            let mut ancestors = self.ancestors.to_vec();
-            ancestors.push(Arc::downgrade(&self.generation));
-            Self::create(
-                &self.generation,
-                self.root.clone(),
-                ancestors.into(),
-                self.executor.clone(),
-                self.owner,
-                label,
-            )
-        })?
+        self.with_open(|| Self::create(&self.generation, label))
+    }
+    fn root(&self) -> &Weak<Generation> {
+        &self.generation.admission_parents[0]
+    }
+    fn with_open<T>(
+        &self,
+        action: impl FnOnce() -> Result<T, GenerationClosed>,
+    ) -> Result<T, GenerationClosed> {
+        self.root()
+            .upgrade()
+            .ok_or(GenerationClosed)?
+            .with_open(|| {
+                if self.generation.admission_parents.iter().any(|generation| {
+                    generation
+                        .upgrade()
+                        .is_none_or(|generation| generation.is_cancelled())
+                }) {
+                    return Err(GenerationClosed);
+                }
+                action()
+            })?
     }
     pub fn defer<F, Fut, E>(
         &self,
@@ -105,25 +115,19 @@ impl ResourceGroup {
         Fut: Future<Output = Result<(), E>> + Send + 'static,
         E: Into<CleanupError> + 'static,
     {
-        let owner = self.owner;
-        self.root.upgrade().ok_or(GenerationClosed)?.with_open(|| {
-            if self.ancestors.iter().any(|generation| {
-                generation
-                    .upgrade()
-                    .is_none_or(|generation| generation.is_cancelled())
-            }) {
-                return Err(GenerationClosed);
-            }
+        let owner = self.generation.owner.expect("resource group owner");
+        self.with_open(|| {
             self.generation.register(label, move || {
                 crate::lifecycle::in_fiber(owner, async { cleanup().await })
             })
-        })?
+        })
     }
     pub fn get_effects(&self) -> Vec<EffectMeta> {
         self.generation.effects()
     }
     pub fn cancellation(&self) -> GenerationCancellation {
-        self.ancestors
+        self.generation
+            .admission_parents
             .iter()
             .filter_map(Weak::upgrade)
             .fold(self.generation.cancellation(), |signal, parent| {
@@ -131,7 +135,7 @@ impl ResourceGroup {
             })
     }
     pub fn request_close(&self) {
-        if let Some(root) = self.root.upgrade() {
+        if let Some(root) = self.root().upgrade() {
             let _ = root.with_alive(|| self.generation.seal_gate());
         } else {
             self.generation.seal_gate();
@@ -145,18 +149,22 @@ impl ResourceGroup {
     }
 }
 
+impl std::future::IntoFuture for ResourceGroup {
+    type Output = Result<Self, Arc<crate::CallbackError>>;
+    type IntoFuture = futures_util::future::BoxFuture<'static, Self::Output>;
+    fn into_future(self) -> Self::IntoFuture {
+        Box::pin(async move {
+            self.ready().await?;
+            Ok(self)
+        })
+    }
+}
+
 impl PluginRunContext {
     pub fn new_resource_group(
         &self,
         label: impl Into<Arc<str>>,
     ) -> Result<ResourceGroup, GenerationClosed> {
-        ResourceGroup::create(
-            &self.generation,
-            Arc::downgrade(&self.generation),
-            Arc::from([Arc::downgrade(&self.generation)]),
-            self.context.inner.executor.clone(),
-            self.id,
-            label,
-        )
+        ResourceGroup::create(&self.generation, label)
     }
 }

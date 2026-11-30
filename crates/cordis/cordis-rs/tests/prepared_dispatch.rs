@@ -60,8 +60,7 @@ async fn preparation_checks_before_commit_and_freezes_the_post_check_selection()
             checked.fetch_add(1, Ordering::SeqCst);
             let (state, values) = (state.clone(), values.clone());
             target
-                .listen::<Notice>(
-                    ListenerOptions::global(),
+                .on::<Notice>(
                     Listener::observer_sync(move |context, value| {
                         assert!(state.load(Ordering::SeqCst));
                         assert_eq!(
@@ -74,7 +73,8 @@ async fn preparation_checks_before_commit_and_freezes_the_post_check_selection()
                         );
                         values.lock().unwrap().push(value);
                         Ok(())
-                    }),
+                    })
+                    .options(ListenerOptions::global()),
                 )
                 .unwrap();
             let value = request.args() * 2;
@@ -82,16 +82,16 @@ async fn preparation_checks_before_commit_and_freezes_the_post_check_selection()
         })
         .unwrap();
     let (snapshot, args) = root
-        .with_extension(7_u32)
+        .extend(7_u32)
         .prepare_dispatch::<Notice>(EventRouting::GlobalOnly, 3, DispatchMode::Emit)
         .unwrap();
     assert_eq!(snapshot.len(), 1);
     assert_eq!(args, 6);
     assert!(calls.lock().unwrap().is_empty());
     scope
-        .listen::<Notice>(
-            ListenerOptions::global(),
-            Listener::observer_sync(|_, _| panic!("late listener")),
+        .on::<Notice>(
+            Listener::observer_sync(|_, _| panic!("late listener"))
+                .options(ListenerOptions::global()),
         )
         .unwrap();
     committed.store(true, Ordering::SeqCst);
@@ -114,9 +114,9 @@ async fn rejected_preparation_cannot_publish_or_invoke_a_listener() {
         })
         .unwrap();
     scope
-        .listen::<Notice>(
-            ListenerOptions::global(),
-            Listener::observer_sync(|_, _| panic!("must not run")),
+        .on::<Notice>(
+            Listener::observer_sync(|_, _| panic!("must not run"))
+                .options(ListenerOptions::global()),
         )
         .unwrap();
     assert!(matches!(
@@ -137,18 +137,17 @@ async fn contained_front_runs_all_prefixes_and_reports_sync_and_late_async_failu
     let reported = Arc::new(Notify::new());
     let out = trace.clone();
     scope
-        .listen::<Notice>(
-            ListenerOptions::global(),
+        .on::<Notice>(
             Listener::observer_sync(move |_, _| {
                 out.lock().unwrap().push("sync");
                 Err(CallbackError::new("sync failure"))
-            }),
+            })
+            .options(ListenerOptions::global()),
         )
         .unwrap();
     let (out, gate) = (trace.clone(), release.clone());
     scope
-        .listen::<Notice>(
-            ListenerOptions::global(),
+        .on::<Notice>(
             Listener::observer(move |_, _| {
                 let (out, gate) = (out.clone(), gate.clone());
                 async move {
@@ -157,17 +156,18 @@ async fn contained_front_runs_all_prefixes_and_reports_sync_and_late_async_failu
                     out.lock().unwrap().push("resumed");
                     Err(CallbackError::new("async failure"))
                 }
-            }),
+            })
+            .options(ListenerOptions::global()),
         )
         .unwrap();
     let out = trace.clone();
     scope
-        .listen::<Notice>(
-            ListenerOptions::global(),
+        .on::<Notice>(
             Listener::observer_sync(move |_, _| {
                 out.lock().unwrap().push("last");
                 Ok(())
-            }),
+            })
+            .options(ListenerOptions::global()),
         )
         .unwrap();
     let snapshot = root.select::<Notice>(EventRouting::Broadcast).unwrap();
@@ -211,32 +211,32 @@ async fn reporter_panics_and_callback_creation_panics_do_not_starve_later_observ
     let root = runtime.context();
     let (owner, scope) = scope(&root).await;
     scope
-        .listen::<Notice>(
-            ListenerOptions::global(),
+        .on::<Notice>(
             Listener::observer(|_, _| {
                 panic!("construct future");
                 #[allow(unreachable_code)]
                 async {
                     Ok(())
                 }
-            }),
+            })
+            .options(ListenerOptions::global()),
         )
         .unwrap();
     scope
-        .listen::<Notice>(
-            ListenerOptions::global(),
-            Listener::observer(|_, _| async { panic!("poll future") }),
+        .on::<Notice>(
+            Listener::observer(|_, _| async { panic!("poll future") })
+                .options(ListenerOptions::global()),
         )
         .unwrap();
     let calls = Arc::new(AtomicUsize::new(0));
     let out = calls.clone();
     scope
-        .listen::<Notice>(
-            ListenerOptions::global(),
+        .on::<Notice>(
             Listener::observer_sync(move |_, _| {
                 out.fetch_add(1, Ordering::SeqCst);
                 Ok(())
-            }),
+            })
+            .options(ListenerOptions::global()),
         )
         .unwrap();
     root.select::<Notice>(EventRouting::Broadcast)
@@ -253,23 +253,23 @@ async fn prepared_veto_front_returns_sync_error_and_all_settled_mode_attempts_th
     let root = runtime.context();
     let (owner, scope) = scope(&root).await;
     scope
-        .listen::<Notice>(
-            ListenerOptions::global(),
-            Listener::observer_sync(|_, _| Err(CallbackError::new("veto"))),
+        .on::<Notice>(
+            Listener::observer_sync(|_, _| Err(CallbackError::new("veto")))
+                .options(ListenerOptions::global()),
         )
         .unwrap();
     let calls = Arc::new(AtomicUsize::new(0));
     let out = calls.clone();
     scope
-        .listen::<Notice>(
-            ListenerOptions::global(),
+        .on::<Notice>(
             Listener::observer(move |_, _| {
                 let out = out.clone();
                 async move {
                     out.fetch_add(1, Ordering::SeqCst);
                     Ok(())
                 }
-            }),
+            })
+            .options(ListenerOptions::global()),
         )
         .unwrap();
     let (snapshot, args) = root
@@ -300,8 +300,7 @@ async fn prepared_once_claims_survive_suspension_and_retirement_waits_for_them()
     let release = Arc::new(Notify::new());
     let (out, gate) = (calls.clone(), release.clone());
     scope
-        .listen::<Notice>(
-            ListenerOptions::global().once(),
+        .on::<Notice>(
             Listener::observer(move |_, _| {
                 let (out, gate) = (out.clone(), gate.clone());
                 async move {
@@ -309,18 +308,19 @@ async fn prepared_once_claims_survive_suspension_and_retirement_waits_for_them()
                     gate.notified().await;
                     Ok(())
                 }
-            }),
+            })
+            .options(ListenerOptions::global().once()),
         )
         .unwrap();
     let regular = Arc::new(AtomicUsize::new(0));
     let out = regular.clone();
     scope
-        .listen::<Notice>(
-            ListenerOptions::global(),
+        .on::<Notice>(
             Listener::observer_sync(move |_, _| {
                 out.fetch_add(1, Ordering::SeqCst);
                 Ok(())
-            }),
+            })
+            .options(ListenerOptions::global()),
         )
         .unwrap();
     let (snapshot, args) = root
@@ -375,12 +375,12 @@ async fn prepared_startup_listeners_and_checks_share_the_published_once_state() 
                             })
                             .unwrap();
                         scope
-                            .listen::<Notice>(
-                                ListenerOptions::global().once(),
+                            .on::<Notice>(
                                 Listener::observer_sync(move |_, value| {
                                     out.lock().unwrap().push(value);
                                     Ok(())
-                                }),
+                                })
+                                .options(ListenerOptions::global().once()),
                             )
                             .unwrap();
                         assert!(

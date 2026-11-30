@@ -90,18 +90,18 @@ impl Plugin for RequireCounter {
     }
 
     async fn apply(&self, ctx: PluginRunContext, _: &()) -> Result<(), Self::ApplyError> {
-        let counter = ctx.service::<Counter>().map_err(io::Error::other)?;
-        ctx.listen(
-            ListenerOptions::global(),
-            Listener::<Increment>::observer(move |_, step| {
-                let counter = counter.clone();
-                async move {
-                    counter.0.fetch_add(step, Ordering::Relaxed);
-                    Ok(())
-                }
-            }),
-        )
-        .map_err(io::Error::other)?;
+        let counter = ctx
+            .service_snapshot::<Counter>()
+            .map_err(io::Error::other)?;
+        ctx.on(Listener::<Increment>::observer(move |_, step| {
+            let counter = counter.clone();
+            async move {
+                counter.0.fetch_add(step, Ordering::Relaxed);
+                Ok(())
+            }
+        })
+        .options(ListenerOptions::global()))
+            .map_err(io::Error::other)?;
         Ok(())
     }
 }

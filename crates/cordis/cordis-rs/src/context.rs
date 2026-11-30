@@ -31,6 +31,7 @@ pub struct Context {
     pub(crate) service_view: ServiceView,
     pub(crate) scope: EventScope,
     pub(crate) event_namespace: u64,
+    pub(crate) routing: EventRouting,
     extensions: Arc<Extensions>,
     base_url: Option<Arc<str>>,
     fiber_id: Option<FiberId>,
@@ -52,6 +53,7 @@ impl Context {
             service_view,
             scope,
             event_namespace: 0,
+            routing: EventRouting::Broadcast,
             extensions: Arc::default(),
             base_url: None,
             fiber_id: None,
@@ -72,7 +74,7 @@ impl Context {
         Self::from_runtime(self.inner.clone())
     }
 
-    pub fn with_extension<T: Any + Send + Sync>(&self, value: T) -> Self {
+    pub fn extend<T: Any + Send + Sync>(&self, value: T) -> Self {
         let mut child = self.clone();
         Arc::make_mut(&mut child.extensions).insert(TypeId::of::<T>(), Arc::new(value));
         child.refresh_view();
@@ -137,6 +139,16 @@ impl Context {
         }))
     }
 
+    /// Derive a dispatch view without changing listener scope or resource ownership.
+    /// Ordinary dispatch defaults to TS's unfiltered broadcast; explicit routing
+    /// is checked when the event is dispatched, before any callback runs.
+    pub fn with_event_routing(&self, routing: EventRouting) -> Self {
+        self.derived(Self {
+            routing,
+            ..self.clone()
+        })
+    }
+
     pub fn new_realm<S: Service>(&self) -> ServiceRealm {
         self.service_view
             .new_realm::<S>(self.inner.allocate_realm_id())
@@ -178,10 +190,7 @@ impl Context {
     }
 
     pub(crate) fn bound_service<S: Service>(&self) -> Result<Arc<S>, ServiceLookupError> {
-        match &self.access {
-            Some(access) => access.lookup::<S>(self.service_view.key::<S>()),
-            None => self.lookup_service::<S>(),
-        }
+        self.get::<S>().map(|service| service.value_snapshot())
     }
 
     /// Inspect the directory without checking the caller's declared dependencies.
@@ -236,6 +245,7 @@ impl Context {
         ServiceWatch {
             inner: Arc::clone(&self.inner),
             watch,
+            unsubscribe: crate::service::ServiceStore::unsubscribe,
         }
     }
 
@@ -252,6 +262,7 @@ impl Context {
         ServiceChangeWatch {
             inner: Arc::clone(&self.inner),
             watch,
+            unsubscribe: crate::service::ServiceStore::unsubscribe_changes,
         }
     }
 
@@ -277,6 +288,7 @@ impl Context {
 pub(crate) struct ServiceWatch {
     inner: Arc<RuntimeInner>,
     watch: DependencyWatch,
+    unsubscribe: fn(&mut crate::service::ServiceStore, &DependencyWatch),
 }
 
 impl ServiceWatch {
@@ -287,47 +299,16 @@ impl ServiceWatch {
 
 impl Drop for ServiceWatch {
     fn drop(&mut self) {
-        self.inner.catalog().services.unsubscribe(&self.watch);
+        (self.unsubscribe)(&mut self.inner.catalog().services, &self.watch);
     }
 }
 
-// Value notifications must not wake the native dependency driver: set() updates
-// a service cell while refresh() controls its dependency availability lifecycle.
+// The same guard unsubscribes from the index it was admitted to. Value changes
+// remain separate from dependency availability and never restart native apply.
 #[cfg(feature = "loader")]
-pub(crate) struct ServiceChangeWatch {
-    inner: Arc<RuntimeInner>,
-    watch: DependencyWatch,
-}
-
-#[cfg(feature = "loader")]
-impl ServiceChangeWatch {
-    pub(crate) async fn changed(&mut self) -> bool {
-        self.watch.changed().await
-    }
-}
-
-#[cfg(feature = "loader")]
-impl Drop for ServiceChangeWatch {
-    fn drop(&mut self) {
-        self.inner
-            .catalog()
-            .services
-            .unsubscribe_changes(&self.watch);
-    }
-}
+pub(crate) type ServiceChangeWatch = ServiceWatch;
 
 impl Context {
-    /// Synchronous dispatch front. Async listener prefixes run now; suspended
-    /// work continues on the runtime and failures are reported as observations.
-    #[doc(hidden)]
-    pub fn emit_now<E: Event>(
-        &self,
-        routing: EventRouting,
-        args: E::Args,
-    ) -> Result<(), DispatchError> {
-        self.emit::<E>(routing, args)
-    }
-
     pub fn with_intercept<S: Service>(&self, config: impl std::any::Any + Send + Sync) -> Self {
         let service_view = self.service_view.with_intercept::<S>(config);
         self.derived(Self {
@@ -348,18 +329,6 @@ impl Context {
         let (dispatch, args) =
             self.prepare_dispatch::<E>(routing, args, crate::DispatchMode::NotifySerial)?;
         self.observe_dispatch::<E, _>(dispatch.notify_serial(args).await)
-    }
-
-    /// Concurrent notification: await every observer and aggregate all failures,
-    /// including synchronous errors and panics. This is the typed counterpart
-    /// of Context.parallel; it does not launch CPU work on additional threads.
-    #[doc(hidden)]
-    pub async fn emit_parallel<E: Event>(
-        &self,
-        routing: EventRouting,
-        args: E::Args,
-    ) -> Result<(), DispatchError> {
-        self.parallel::<E>(routing, args).await
     }
 
     pub async fn query<E: Event>(
@@ -395,7 +364,6 @@ impl Context {
 
     pub fn waterfall<E, F, Fut>(
         &self,
-        routing: EventRouting,
         args: E::Args,
         terminal: F,
     ) -> impl std::future::Future<Output = Result<E::Output, DispatchError>>
@@ -408,7 +376,7 @@ impl Context {
         Fut: std::future::Future<Output = Result<E::Output, crate::CallbackError>> + Send + 'static,
     {
         let call = self
-            .dispatch::<E>(routing, args, crate::DispatchMode::Waterfall)
+            .dispatch::<E>(self.routing.clone(), args, crate::DispatchMode::Waterfall)
             .map(|dispatch| dispatch.waterfall(terminal));
         let context = self.clone();
         async move { context.observe_dispatch::<E, _>(call?.await) }

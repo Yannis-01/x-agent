@@ -124,7 +124,11 @@ impl Plugin for PolicyPlugin {
         gateway: &Self::Input,
     ) -> Result<(), Self::ApplyError> {
         let rules = if self.require_rules {
-            Some(context.service::<PolicyRules>().map_err(io::Error::other)?)
+            Some(
+                context
+                    .service_snapshot::<PolicyRules>()
+                    .map_err(io::Error::other)?,
+            )
         } else {
             None
         };

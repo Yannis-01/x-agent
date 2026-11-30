@@ -1,9 +1,11 @@
 //! Bound callbacks: selection and owner retention happen before publication.
 use super::SyncInvocation;
-use super::dispatch::{ClaimedListener, DispatchEntry, contain_panic, filter_response};
+use super::dispatch::{
+    Invocation, contain_panic, filter_entries, filter_response, is_sync, report,
+};
 use super::{
     CallbackError, CallbackFailure, DispatchError, DispatchMode, Event, EventDispatch, EventNext,
-    ListenerInfo, ListenerKind, Role,
+    ListenerInfo, ListenerKind,
 };
 use crate::{BailResult, BailValue};
 use futures_util::future::join_all;
@@ -13,17 +15,11 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-struct Bound<E: Event> {
-    pending_wait: Option<crate::wait_graph::WaitEdge>,
-    entry: DispatchEntry<E>,
-    claimed: ClaimedListener<E>,
-}
-
 /// A checked, bound callback snapshot, the typed counterpart of events.dispatch.
 /// Dropping it abandons uncalled callbacks without consuming once. Keep snapshots
 /// short-lived: waiting for a captured owner's retirement would wait on yourself.
 pub struct Dispatch<E: Event> {
-    entries: Vec<Bound<E>>,
+    entries: Vec<Invocation<E>>,
     args: E::Args,
     mode: DispatchMode,
     context: crate::Context,
@@ -51,15 +47,7 @@ impl<E: Event> Dispatch<E> {
         let entries = selection
             .0
             .iter()
-            .filter_map(|entry| {
-                entry
-                    .claim_with(selection.caller(), |_| true, true)
-                    .map(|claimed| Bound {
-                        pending_wait: None,
-                        entry: DispatchEntry::new(entry.raw.clone()),
-                        claimed,
-                    })
-            })
+            .filter_map(|entry| entry.retain(selection.caller()))
             .collect();
         Self {
             entries,
@@ -89,15 +77,12 @@ impl<E: Event> Dispatch<E> {
         mut self,
         mut predicate: impl FnMut(&ListenerInfo) -> bool,
     ) -> Result<Self, super::SelectionError> {
-        let mut selected = Vec::new();
-        for bound in self.entries {
-            if contain_panic(|| predicate(&bound.entry.raw.info()))
-                .map_err(|_| super::SelectionError::PredicatePanicked)?
-            {
-                selected.push(bound);
-            }
-        }
-        self.entries = selected;
+        self.entries = filter_entries(
+            self.entries,
+            |bound| bound.entry.raw.info(),
+            &mut predicate,
+            std::convert::identity,
+        )?;
         Ok(self)
     }
 
@@ -148,12 +133,7 @@ impl<E: Event> Dispatch<E> {
         let args = Arc::new(self.args);
         for bound in self.entries {
             let registration = bound.entry.raw.sequence();
-            if matches!(
-                bound.entry.raw.kind,
-                ListenerKind::SyncCallback
-                    | ListenerKind::SyncObserver
-                    | ListenerKind::SyncResponder
-            ) {
+            if is_sync(bound.entry.raw.kind) {
                 let result = bound
                     .sync_call(&args, DispatchMode::Emit)
                     .and_then(|value| discard(value, registration));
@@ -205,12 +185,7 @@ impl<E: Event> Dispatch<E> {
         }))
         .await;
         crate::microtask::checkpoint().await;
-        let failures: Vec<_> = results.into_iter().filter_map(Result::err).collect();
-        if failures.is_empty() {
-            Ok(())
-        } else {
-            Err(DispatchError::Callbacks(failures))
-        }
+        report(results.into_iter().filter_map(Result::err).collect())
     }
 
     pub fn serial(
@@ -347,91 +322,10 @@ fn discard<T>(value: Option<T>, registration: u64) -> Result<(), CallbackFailure
     })
 }
 
-impl<E: Event> Bound<E> {
-    fn retain_until(&mut self, node: crate::wait_graph::WaitNode) {
-        self.pending_wait = Some(crate::wait_graph::WaitEdge::mandatory(
-            Some(self.claimed.claim.node()),
-            node,
-        ));
-    }
-    fn unsupported(&self, mode: DispatchMode) -> DispatchError {
-        DispatchError::UnsupportedListener {
-            registration: self.entry.raw.sequence(),
-            kind: self.entry.raw.kind,
-            mode,
-        }
-    }
-    fn sync_call(
-        mut self,
-        args: &E::Args,
-        mode: DispatchMode,
-    ) -> Result<Option<E::Output>, CallbackFailure> {
-        drop(self.pending_wait.take());
-        if self.entry.raw.options.is_once() {
-            self.claimed.claim.consume_once();
-        }
-        let result = self.entry.invoke_sync(&self.claimed.claim, || {
-            match self.claimed.listener.0.as_ref() {
-                Role::SyncCallback(callback) => {
-                    callback(self.claimed.context.clone(), args.clone()).map(Some)
-                }
-                Role::SyncObserver(callback) => {
-                    callback(self.claimed.context.clone(), args.clone()).map(|()| None)
-                }
-                Role::SyncResponder(callback) => {
-                    callback(self.claimed.context.clone(), args.clone())
-                }
-                _ => Err(CallbackError::with_source(self.unsupported(mode))),
-            }
-        });
-        result.map_err(|error| self.entry.failure(error))
-    }
-    async fn call(
-        mut self,
-        args: &E::Args,
-        mode: DispatchMode,
-    ) -> Result<Option<E::Output>, CallbackFailure> {
-        drop(self.pending_wait.take());
-        if matches!(
-            self.entry.raw.kind,
-            ListenerKind::SyncCallback | ListenerKind::SyncObserver | ListenerKind::SyncResponder
-        ) {
-            return self.sync_call(args, mode);
-        }
-        if self.entry.raw.options.is_once() {
-            self.claimed.claim.consume_once();
-        }
-        let result = self
-            .entry
-            .invoke(&self.claimed.claim, || {
-                Box::pin(async {
-                    match self.claimed.listener.0.as_ref() {
-                        Role::Callback(callback) => {
-                            callback(self.claimed.context.clone(), args.clone())
-                                .await
-                                .map(Some)
-                        }
-                        Role::Observer(callback) => {
-                            callback(self.claimed.context.clone(), args.clone())
-                                .await
-                                .map(|()| None)
-                        }
-                        Role::Responder(callback) => {
-                            callback(self.claimed.context.clone(), args.clone()).await
-                        }
-                        _ => Err(CallbackError::with_source(self.unsupported(mode))),
-                    }
-                })
-            })
-            .await;
-        result.map_err(|error| self.entry.failure(error))
-    }
-}
-
 type Terminal<E> =
     Box<dyn Fn(<E as Event>::Args) -> super::EventFuture<<E as Event>::Output> + Send + Sync>;
 struct Chain<E: Event> {
-    entries: Mutex<VecDeque<Bound<E>>>,
+    entries: Mutex<VecDeque<Invocation<E>>>,
     terminal: Terminal<E>,
     executor: crate::microtask::Microtasks,
     _parent: crate::wait_graph::WaitEdge,
@@ -443,20 +337,26 @@ fn waterfall<E: Event>(chain: Arc<Chain<E>>, mut args: E::Args) -> super::EventF
             let Some(mut bound) = bound else {
                 break;
             };
-            drop(bound.pending_wait.take());
-            match bound.claimed.listener.0.as_ref() {
-                Role::Around(callback) => {
-                    if bound.entry.raw.options.is_once() { bound.claimed.claim.consume_once(); }
+            match bound.entry.raw.kind {
+                ListenerKind::Around => {
                     let downstream = chain.clone();
-                    let next = EventNext::new(chain.executor.clone(), move |args| waterfall(downstream.clone(), args));
-                    return bound.entry.invoke(&bound.claimed.claim, || callback(bound.claimed.context.clone(), args, next)).await;
+                    let next = EventNext::new(chain.executor.clone(), move |args| {
+                        waterfall(downstream.clone(), args)
+                    });
+                    return bound.around(args, next).await;
                 }
-                Role::Mapper(callback) => {
-                    if bound.entry.raw.options.is_once() { bound.claimed.claim.consume_once(); }
-                    args = bound.entry.invoke(&bound.claimed.claim, || callback(bound.claimed.context.clone(), args)).await?;
+                ListenerKind::Mapper => {
+                    args = bound.map_args(args).await?;
                 }
-                _ => return bound.call(&args, DispatchMode::Waterfall).await
-                    .map_err(|failure| failure.error)?.ok_or_else(|| CallbackError::new("waterfall listener returned no typed value; use Listener::new/sync with an Option output")),
+                _ => {
+                    return bound
+                        .call(&args, DispatchMode::Waterfall)
+                        .await
+                        .map_err(|failure| failure.error)?
+                        .ok_or_else(|| {
+                            CallbackError::new("waterfall listener returned no typed value; use Listener::new/sync with an Option output")
+                        });
+                }
             }
         }
         super::dispatch::in_callback(None, || (chain.terminal)(args)).await

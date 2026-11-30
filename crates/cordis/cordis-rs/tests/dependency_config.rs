@@ -76,7 +76,7 @@ impl Plugin for Consumer {
         );
         // Taking the service through an explicit Context must retain the same
         // consumer lifetime checks as taking it through PluginRunContext.
-        if let Ok(reference) = scope.context().service_ref::<Model>() {
+        if let Ok(reference) = scope.context().get::<Model>() {
             self.references.lock().unwrap().push(reference);
         }
         self.contexts.lock().unwrap().push(scope.context().clone());
@@ -90,7 +90,7 @@ async fn provider(context: &Context) -> cordis_rs::FiberHandle {
         .spawn(
             PreparedPlugin::prepare(
                 FunctionPlugin::new("model", |scope: PluginRunContext, _: Arc<()>| async move {
-                    scope.publish(Arc::new(Model))?;
+                    scope.provide(Arc::new(Model))?;
                     Ok::<_, ResourceError>(())
                 }),
                 (),

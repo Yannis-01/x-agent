@@ -83,12 +83,12 @@ async fn owned_cleanup() -> Value {
                                     })
                                     .unwrap();
                                 inner
-                                    .listen::<Signal>(
-                                        ListenerOptions::global(),
+                                    .on::<Signal>(
                                         Listener::observer_sync(move |_, ()| {
                                             calls.fetch_add(1, Ordering::SeqCst);
                                             Ok(())
-                                        }),
+                                        })
+                                        .options(ListenerOptions::global()),
                                     )
                                     .unwrap();
                                 Ok::<_, Infallible>(())
@@ -107,10 +107,12 @@ async fn owned_cleanup() -> Value {
         (),
     )
     .await;
-    root.emit_now::<Signal>(EventRouting::GlobalOnly, ())
+    root.with_event_routing(EventRouting::GlobalOnly)
+        .emit::<Signal>(())
         .unwrap();
     parent.dispose().await.unwrap();
-    root.emit_now::<Signal>(EventRouting::GlobalOnly, ())
+    root.with_event_routing(EventRouting::GlobalOnly)
+        .emit::<Signal>(())
         .unwrap();
     assert!(root.registry().is_empty());
     json!([
@@ -138,12 +140,12 @@ async fn failed_apply() -> Value {
                         })
                         .unwrap();
                     scope
-                        .listen::<Signal>(
-                            ListenerOptions::global(),
+                        .on::<Signal>(
                             Listener::observer_sync(move |_, ()| {
                                 calls.fetch_add(1, Ordering::SeqCst);
                                 Ok(())
-                            }),
+                            })
+                            .options(ListenerOptions::global()),
                         )
                         .unwrap();
                     Err::<(), _>(io::Error::other("expected startup failure"))
@@ -153,7 +155,8 @@ async fn failed_apply() -> Value {
         (),
     )
     .await;
-    root.emit_now::<Signal>(EventRouting::GlobalOnly, ())
+    root.with_event_routing(EventRouting::GlobalOnly)
+        .emit::<Signal>(())
         .unwrap();
     let output = json!([
         fiber.state().state == FiberState::Failed,
@@ -282,7 +285,7 @@ async fn dependency_resume() -> Value {
                     values
                         .lock()
                         .unwrap()
-                        .push(scope.service::<Store>().unwrap().0);
+                        .push(scope.service_snapshot::<Store>().unwrap().0);
                     scope
                         .defer_sync("consumer", move || {
                             cleaned.fetch_add(1, Ordering::SeqCst);
@@ -301,7 +304,7 @@ async fn dependency_resume() -> Value {
     let provider = FunctionPlugin::new(
         "lifecycle-store",
         |scope: PluginRunContext, input: Arc<u64>| async move {
-            scope.publish(Arc::new(Store(*input))).unwrap();
+            scope.provide(Arc::new(Store(*input))).unwrap();
             Ok::<_, Infallible>(())
         },
     );

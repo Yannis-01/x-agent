@@ -1,6 +1,10 @@
 //! Serialized source-document edits and reconciliation with live native fibers.
 use super::{
-    config_tree::{OwnedLoader, owned_loader},
+    config_tree::{
+        OwnedLoader,
+        installation::{ApplyFailure, PreparedNode, install_nodes, prepare_nodes},
+        owned_loader,
+    },
     *,
 };
 use crate::{
@@ -303,16 +307,6 @@ struct Unit {
     node: ConfigNode,
     modules: BTreeMap<String, Arc<ImportedModule>>,
 }
-enum PreparedNode {
-    Group(String, LiveLocation, bool),
-    Plugin(
-        String,
-        LiveLocation,
-        bool,
-        PreparedModule,
-        Box<super::EntryMetadata>,
-    ),
-}
 impl Unit {
     fn same(&self, other: &Self) -> bool {
         self.node == other.node
@@ -326,63 +320,22 @@ impl Unit {
             })
     }
     fn prepare(&self) -> Result<Vec<PreparedNode>, ConfigTreeError> {
-        fn walk(
-            node: &ConfigNode,
-            location: LiveLocation,
-            modules: &BTreeMap<String, Arc<ImportedModule>>,
-            metadata: &BTreeMap<String, super::EntryMetadata>,
-            out: &mut Vec<PreparedNode>,
-        ) -> Result<(), ConfigTreeError> {
-            match node {
-                ConfigNode::Plugin {
-                    id,
-                    config,
-                    disabled,
-                    ..
-                } => {
-                    let prepared = modules[id]
-                        .exports
-                        .unwrap_exports()?
-                        .prepare(config.clone())
-                        .map_err(|error| {
-                            ConfigTreeError::Invalid(format!("entry {id}: {error}"))
-                        })?;
-                    out.push(PreparedNode::Plugin(
-                        id.clone(),
-                        location,
-                        !disabled,
-                        prepared,
-                        Box::new(metadata[id].clone()),
-                    ));
-                }
-                ConfigNode::Group {
-                    id,
-                    disabled,
-                    children,
-                } => {
-                    out.push(PreparedNode::Group(id.clone(), location, *disabled));
-                    for (position, node) in children.iter().enumerate() {
-                        walk(
-                            node,
-                            LiveLocation::in_group(id.clone()).at(position),
-                            modules,
-                            metadata,
-                            out,
-                        )?;
-                    }
-                }
-            }
-            Ok(())
-        }
-        let mut output = Vec::new();
-        walk(
-            &self.node,
+        prepare_nodes(
+            std::slice::from_ref(&self.node),
             LiveLocation::root(),
-            &self.modules,
-            &self.metadata,
-            &mut output,
-        )?;
-        Ok(output)
+            true,
+            &mut |node| {
+                let ConfigNode::Plugin { id, config, .. } = node else {
+                    unreachable!("only plugins require preparation")
+                };
+                let prepared = self.modules[id]
+                    .exports
+                    .unwrap_exports()?
+                    .prepare(config.clone())
+                    .map_err(|error| ConfigTreeError::Invalid(format!("entry {id}: {error}")))?;
+                Ok((prepared, self.metadata[id].clone()))
+            },
+        )
     }
 }
 type ModuleFiles = Vec<(PathBuf, Vec<u8>)>;
@@ -470,37 +423,6 @@ impl Worker {
         }
         Ok(())
     }
-    async fn install(&self, prepared: Vec<PreparedNode>) -> Result<(), ConfigTreeError> {
-        for node in prepared {
-            match node {
-                PreparedNode::Group(id, location, disabled) => {
-                    self.owner
-                        .live
-                        .insert_group(location, id, LiveGroupSpec::new().disabled(disabled))
-                        .await?;
-                }
-                PreparedNode::Plugin(id, location, enabled, prepared, metadata) => {
-                    let entry = prepared
-                        .install(
-                            &self.owner.live.with_entry_metadata(*metadata),
-                            location,
-                            id.clone(),
-                            enabled,
-                        )
-                        .await?;
-                    if entry
-                        .fiber
-                        .is_some_and(|fiber| fiber.state == crate::FiberState::Failed)
-                    {
-                        return Err(ConfigTreeError::Invalid(format!(
-                            "entry {id} failed to start"
-                        )));
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
     fn publish(&self, error: Option<String>) -> Result<TreeSnapshot, ConfigTreeError> {
         let mut snapshot = self.shared.snapshot.write().unwrap();
         snapshot.tree = self.document.tree()?;
@@ -548,7 +470,7 @@ impl Worker {
             }
             for unit in &next {
                 if let Some(prepared) = changes.remove(unit.node.id()) {
-                    self.install(prepared).await?;
+                    install_nodes(&self.owner.live, prepared, ApplyFailure::Reject).await?;
                 }
             }
             for (position, unit) in next.iter().enumerate() {
@@ -585,7 +507,10 @@ impl Worker {
                 if let Some(old) = self.units.get(id) {
                     match old.prepare() {
                         Ok(prepared) => {
-                            if let Err(error) = self.install(prepared).await {
+                            if let Err(error) =
+                                install_nodes(&self.owner.live, prepared, ApplyFailure::Reject)
+                                    .await
+                            {
                                 rollback_errors.push(error.to_string());
                             }
                         }
@@ -856,10 +781,10 @@ impl crate::Plugin for ConfigTreePlugin {
             }
         })?;
         scope
-            .publish(Arc::new(loader.live()))
+            .provide(Arc::new(loader.live()))
             .map_err(|error| ConfigTreeError::Invalid(error.to_string()))?;
         scope
-            .publish(Arc::new(loader))
+            .provide(Arc::new(loader))
             .map_err(|error| ConfigTreeError::Invalid(error.to_string()))?;
         Ok(())
     }

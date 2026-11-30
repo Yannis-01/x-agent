@@ -36,7 +36,7 @@ where
         async move {
             *export.lock().unwrap() = Some(
                 scope
-                    .publish_for(Some(Arc::new(Model(7))), move |value, caller| {
+                    .provide_for(Some(Arc::new(Model(7))), move |value, caller| {
                         check(value, caller)
                     })
                     .unwrap(),
@@ -58,7 +58,9 @@ async fn consumer(
     seen: Arc<Mutex<Vec<bool>>>,
 ) -> FiberHandle {
     let plugin = FunctionPlugin::new("consumer", move |scope: PluginRunContext, _: Arc<()>| {
-        seen.lock().unwrap().push(scope.service::<Model>().is_ok());
+        seen.lock()
+            .unwrap()
+            .push(scope.service_snapshot::<Model>().is_ok());
         async { Ok::<_, Infallible>(()) }
     })
     .inject(dependencies);

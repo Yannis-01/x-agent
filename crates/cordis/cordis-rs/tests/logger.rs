@@ -179,9 +179,9 @@ async fn logger_is_a_builtin_service_with_optional_inject_and_caller_bound_invoc
         let plugin = FunctionPlugin::new(
             "LoggerOwner",
             |ctx: PluginRunContext, _: Arc<()>| async move {
-                assert!(ctx.service::<LoggerService>().is_ok());
+                assert!(ctx.service_snapshot::<LoggerService>().is_ok());
                 let logger = ctx
-                    .service_ref::<LoggerService>()
+                    .get::<LoggerService>()
                     .unwrap()
                     .invoke(None)
                     .await

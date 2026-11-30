@@ -4,7 +4,7 @@
 
 一方和三方插件都实现 `cordis-rs::Plugin`。插件入口接收 `PluginRunContext`，通过它声明清理、发布服务、监听事件和启动附属插件。HMR 不增加第二个 Plugin trait，也不要求作者调用 Worker 的 `run()`、手写通信协议或改用 JSON 服务调用。
 
-普通插件仍可直接由宿主用 `PreparedPlugin::prepare` 挂载。需要独立编译和在线换版时，将同一份插件作为普通 Rust library crate，并导出创建插件的函数，例如 `pub fn plugin() -> Greeting`。默认配置由 Serde 转换为插件原有的 `Config`，随后调用原来的 `Plugin::prepare`；高级宿主也可配置一个返回原 `PreparedPlugin<P>` 的工厂，不改变 Plugin 接口。示例在 [cordis-plugin](../examples/plugins/cordis-plugin/src/plugin.rs)，服务和事件类型在独立的 [contracts crate](../examples/plugins/cordis-plugin/contracts/src/lib.rs)。
+普通作者从 `FunctionPlugin::new` 与 `context.plugin(plugin, config)` 开始；需要分阶段准备时再实现完整 Plugin trait，高级宿主可显式使用 `PreparedPlugin::prepare`。需要独立编译和在线换版时，将同一份插件作为普通 Rust library crate，并导出创建插件的函数，例如 `pub fn plugin() -> Greeting`。默认配置由 Serde 转换为插件原有的 `Config`，随后调用原来的 `Plugin::prepare`；高级宿主也可配置一个返回原 `PreparedPlugin<P>` 的工厂，不改变 Plugin 接口。示例在 [cordis-plugin](../examples/plugins/cordis-plugin/src/plugin.rs)，服务和事件类型在独立的 [contracts crate](../examples/plugins/cordis-plugin/contracts/src/lib.rs)。
 
 `crates/cordis/cordis-loader` 提供 `LoaderPlugin` 和 `PluginLoader`。它生成内部模块入口、编译普通插件、复用宿主的 Core 和共享类型，再交给内核 `LiveLoader` 管理。作者不编写动态库入口。HMR 监听源文件和清单，调用这个 Loader。现有应用中的工具/模型 Worker 仍是应用内部的运行方式，不是另一套 Cordis 插件作者接口。原 `cordis-worker-sdk` 已撤除。
 
@@ -134,7 +134,7 @@ let result = live.set_group_enabled("tools", current.revision, false).await?;
 
 插件用 `InjectSpec` 声明必需或可选服务。附属插件不会因为有父插件，就自动获得父插件声明过的服务。服务位置、事件范围和清理责任也分别设置。
 
-服务实现 `Service`，通过 `scope.publish(Arc<S>)` 发布。返回的 `ServicePublication<S>` 是修改这次发布的凭据：保存它，才能更新、通知变化或移除服务。句柄不能 Clone；旧句柄不能修改另一次发布。
+服务实现 `Service`，通过 `scope.provide(Arc<S>)` 发布。返回的 `ServicePublication<S>` 是修改这次发布的凭据：保存它，才能更新、通知变化或移除服务。句柄不能 Clone；旧句柄不能修改另一次发布。
 
 只需要发布、不再修改时，可以丢弃返回的修改句柄。服务会继续运行，随本次插件运行结束而清理。
 

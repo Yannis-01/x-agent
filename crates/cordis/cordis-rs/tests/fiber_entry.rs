@@ -233,7 +233,7 @@ async fn nested_controllers_override_inherited_entry_without_owning_the_runtime(
     let expected = entry.clone();
     let planted = root
         .context()
-        .with_extension(live.entry("outer").unwrap())
+        .extend(live.entry("outer").unwrap())
         .spawn(
             PreparedPlugin::prepare(
                 FunctionPlugin::new(

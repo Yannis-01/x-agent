@@ -48,7 +48,7 @@ pub fn prepare(version: u8, metrics: Arc<Metrics>) -> PreparedPlugin<FunctionPlu
                     }
                     metrics.resources.fetch_add(1, Ordering::SeqCst);
                     scope
-                        .publish(Arc::new(Tool {
+                        .provide(Arc::new(Tool {
                             version,
                             _resource: Resource(metrics),
                         }))

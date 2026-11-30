@@ -18,7 +18,7 @@ async fn owner(context: &cordis_rs::Context) -> (cordis_rs::FiberHandle, Arc<Liv
                     "loader-owner",
                     |ctx: PluginRunContext, _: Arc<()>| async move {
                         let loader = LiveLoader::owned(&ctx).unwrap();
-                        ctx.publish(Arc::new(loader)).unwrap();
+                        ctx.provide(Arc::new(loader)).unwrap();
                         Ok::<_, Infallible>(())
                     },
                 ),

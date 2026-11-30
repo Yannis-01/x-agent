@@ -159,9 +159,9 @@ struct Gate {
 }
 
 pub(crate) struct Generation {
-    executor: Handle,
-    owner: Option<FiberId>,
-    admission_parents: Arc<[Weak<Generation>]>,
+    pub(crate) executor: Handle,
+    pub(crate) owner: Option<FiberId>,
+    pub(crate) admission_parents: Arc<[Weak<Generation>]>,
     sealed: Arc<AtomicBool>,
     cancel_requested: Arc<AtomicBool>,
     graceful: AtomicBool,
@@ -211,6 +211,12 @@ impl Generation {
             result: watch::channel(None).0,
             barrier: Mutex::new(None),
         })
+    }
+
+    pub(crate) fn descendant(self: &Arc<Self>) -> Arc<Self> {
+        let mut ancestors = self.admission_parents.to_vec();
+        ancestors.push(Arc::downgrade(self));
+        Self::new_child(self.executor.clone(), self.owner, ancestors.into())
     }
 
     pub(crate) fn cancellation(&self) -> GenerationCancellation {

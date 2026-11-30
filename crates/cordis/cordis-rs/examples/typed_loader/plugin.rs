@@ -18,7 +18,7 @@ impl Plugin for GreetingPlugin {
         InjectSpec::none()
     }
     async fn apply(&self, scope: PluginRunContext, config: &String) -> Result<(), ResourceError> {
-        scope.publish(Arc::new(Greeting::new(config.clone())))?;
+        scope.provide(Arc::new(Greeting::new(config.clone())))?;
         Ok(())
     }
 }
@@ -39,7 +39,7 @@ impl Plugin for SequencePlugin {
         InjectSpec::none()
     }
     async fn apply(&self, scope: PluginRunContext, config: &u64) -> Result<(), ResourceError> {
-        scope.publish(Arc::new(Sequence::new(*config)))?;
+        scope.provide(Arc::new(Sequence::new(*config)))?;
         Ok(())
     }
 }

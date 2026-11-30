@@ -14,11 +14,11 @@ use std::{
 async fn context_extensions_and_base_url_inherit_without_mutating_parent() {
     let runtime = Runtime::new(tokio::runtime::Handle::current());
     let root = runtime.context();
-    let parent = root.with_extension(17_u32).with_base_url("file:///parent/");
+    let parent = root.extend(17_u32).with_base_url("file:///parent/");
     let child = parent
         .with_child_event_scope()
-        .with_extension(23_u32)
-        .with_extension(String::from("session"));
+        .extend(23_u32)
+        .extend(String::from("session"));
     assert_eq!(*parent.extension::<u32>().unwrap(), 17);
     assert_eq!(*child.extension::<u32>().unwrap(), 23);
     assert_eq!(&*child.extension::<String>().unwrap(), "session");
@@ -37,7 +37,7 @@ async fn context_extensions_and_base_url_inherit_without_mutating_parent() {
 #[tokio::test]
 async fn registry_and_current_fiber_resolve_the_same_runtime_identity() {
     let runtime = Runtime::new(tokio::runtime::Handle::current());
-    let root = runtime.context().with_extension(42_u32);
+    let root = runtime.context().extend(42_u32);
     let identities = Arc::new(Mutex::new(Vec::new()));
     let seen = identities.clone();
     let plugin = FunctionPlugin::new("identity", move |ctx: PluginRunContext, _: Arc<()>| {

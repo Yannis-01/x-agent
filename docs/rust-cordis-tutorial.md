@@ -1,12 +1,12 @@
 # Rust Cordis Tutorial
 
-从一个打印启动消息的 Plugin 开始，逐步给它加入会话资源、共享服务、事件和配置，最后接到 CodeAgent 的工具目录。每一章都给出代码、命令和预期输出，可以先运行，再修改代码观察变化。
+从一个打印启动消息的函数插件开始，逐步给它加入会话资源、共享服务、事件和配置，最后接到 CodeAgent 的工具目录。每一章都给出代码、命令和预期输出，可以先运行，再修改代码观察变化。
 
 章节推进参考 [DSH Cordis Tutorial](https://deepseek-harness.github.io/deepseek-harness/develop/cordis-tutorial/)。下面的代码使用本仓库的 Rust API；TS 的写法和运行行为只在相关步骤中对照说明。查某个方法时，可以切回顶部的 Overview。
 
 ## 准备工作
 
-在 CodeAgentCore 仓库根目录打开终端，先按 [工具链配置](../rust-toolchain.toml)准备 Rust 1.100 或更新工具链。Windows PowerShell 中执行：
+在 CodeAgentCore 仓库根目录打开终端，先按仓库的 [工具链配置](../rust-toolchain.toml)准备 Rust 工具链。Windows PowerShell 中执行：
 
 ```powershell
 . ./scripts/enter-dev-env.ps1
@@ -21,28 +21,21 @@ cargo run --locked -p cordis-rs --example cordis_tutorial -- 1
 
 ## 1. 第一个 Plugin
 
-先让 Agent 启动时打印一行消息。这一小段能力由 `AgentBanner` 提供。Cordis 加载它时调用 `apply`，以后要增加服务、监听或后台任务，也从这里开始。
+先让 Agent 启动时打印一行消息。`agent_banner()` 返回一个 `FunctionPlugin`，Cordis 加载它时执行传入的函数。以后要增加服务、监听或后台任务，也从这个函数开始。
 
 ### 1.1 写下插件入口
 
 <!-- tutorial:snippet core:first-plugin -->
 
-先看 `apply`：它拿到本次运行的 `ctx`，完成初始化后返回 `Ok(())`。函数返回表示初始化结束；插件仍然处于运行状态，直到被停用、重启或卸载。
+函数拿到本次运行的 `ctx` 和共享的配置，完成初始化后返回 `Ok(())`。函数返回表示初始化结束；插件仍然处于运行状态，直到被停用、重启或卸载。这里的配置类型是 `()`，表示没有配置项；`Arc<()>` 是框架传来的共享配置值。
 
-其余声明把加载前后两个阶段接起来：
-
-| 声明 | 这里表示什么 |
-|---|---|
-| `Config` | 外面交给插件的原始配置。`()` 表示这个插件没有配置项。 |
-| `prepare` 与 `Input` | 先检查或转换配置，再把得到的 `Input` 交给 `apply`。这里直接传过来。 |
-| `PrepareError` 与 `ApplyError` | 分别说明配置准备、运行初始化可能返回什么错误。`Infallible` 表示这一阶段不会返回错误。 |
-| `inject` | 声明启动需要哪些服务。目前没有依赖，所以返回 `InjectSpec::none()`。 |
+`FunctionPlugin::new` 接收名字和初始化函数，默认没有服务依赖。需要服务时用 `.inject(spec)` 声明，需要检查配置时用 `.validate(check)`。这些操作复用同一个插件运行模型；不需要先编写四个关联类型和空的准备、依赖方法。第五章再介绍需要分别处理原始配置和准备后输入时使用的 `Plugin` trait。
 
 Rust 中 `Result<T, E>` 表示成功时得到 `T`、失败时得到 `E`；后面代码里的 `?` 会把当前错误交给调用方处理。`async fn` 内可以用 `.await` 等待异步操作完成。
 
 ### 1.2 交给运行时加载
 
-启动器创建 `Runtime`，通过 `plugin` 传入插件与原始配置；配置准备由框架完成。下面这段是示例启动器做的事。业务插件自身只需要实现上面的 `Plugin`。
+启动器创建 `Runtime`，通过 `plugin` 传入插件与原始配置；配置准备由框架完成。下面这段是示例启动器做的事。业务插件只需要提供上面的插件工厂。
 
 <!-- tutorial:snippet core:first-run -->
 
@@ -59,9 +52,9 @@ agent ready
 chapter 1: passed
 ```
 
-可以试一试：修改 `AgentBanner::apply` 打印的文字，再执行同一命令。修改返回值为 `Err(io::Error::other("startup failed"))` 时，示例的 `Active` 断言会失败，提醒你插件没有启动成功。
+可以试一试：修改 `agent_banner` 中初始化函数打印的文字，再执行同一命令。修改返回值为 `Err(io::Error::other("startup failed"))` 时，启动会返回错误，提醒你插件没有启动成功。
 
-继续查阅：[Plugin](rust-cordis-api/index.html#api-plugin)、[PluginRunContext](rust-cordis-api/index.html#api-pluginruncontext)、[FiberHandle](rust-cordis-api/index.html#api-fiberhandle)。TS 中对应的是插件的 `apply(ctx)` 和挂载返回的 fiber；Rust 使用 `Plugin` trait 表达入口。
+继续查阅：[FunctionPlugin](rust-cordis-api/index.html#api-sdk-functionplugin)、[PluginRunContext](rust-cordis-api/index.html#api-pluginruncontext)、[FiberHandle](rust-cordis-api/index.html#api-fiberhandle)。TS 中对应的是函数插件与挂载返回的 fiber；Rust 在函数签名中显式声明配置和返回错误的类型。
 
 ## 2. Lifecycle & Effect
 
@@ -105,6 +98,9 @@ chapter 2: passed
 
 继续查阅：[Effect](rust-cordis-api/index.html#api-effecthandle)、[defer_sync](rust-cordis-api/index.html#api-pluginruncontext-defer-sync)、[defer](rust-cordis-api/index.html#api-pluginruncontext-defer)。需要立即初始化并登记返回清理时，使用 `ctx.effect`；异步初始化使用 `effect_async`。本章先展示只登记结束动作的 `defer`，两者不会混用。
 
+迭代式资源初始化也可以使用同一个 `ctx.effect`：用 `sdk::Effect::iter` 或 `try_iter` 返回同步清理序列，异步产出用 `stream` 或 `try_stream`。框架逐项收集并逆序清理；异步流关闭时等待已经开始的产出，再停止推进。完整的可运行用法见 [作者示例](../crates/cordis/cordis-rs/examples/plugin_author.rs)，包括监听登记接管和 `InternalGet/InternalSet` 控制钩子。
+
+
 ## 3. Service & inject
 
 现在让两个插件协作：一个保存会话笔记，另一个在 Agent 读取文件前记录待办。调用方需要“保存笔记”这项能力，不需要知道提供方以后会改用内存还是数据库。
@@ -129,14 +125,14 @@ chapter 2: passed
 
 <!-- tutorial:snippet core:inject -->
 
-`ctx.service::<SessionNotes>()` 得到绑定到本轮运行的服务租约，可以调用上面的 Rust 方法。`inject` 告诉 Cordis：只有这项服务就绪，才启动这个调用方。依赖消失时，调用方也会退出；依赖恢复后，框架可以再次启动它。
+`ctx.get::<SessionNotes>()` 得到绑定到本轮运行的服务引用；通过 `call` 调用业务方法，框架在调用期间保留提供方资源。`inject` 告诉 Cordis：只有这项服务就绪，才启动这个调用方。依赖消失时，调用方也会退出；依赖恢复后，框架可以再次启动它。
 
 常用操作：
 
-- 提供方用 `ctx.publish(Arc::new(service))` 发布本轮拥有的服务。
+- 提供方用 `ctx.provide(Arc::new(service))` 发布本轮拥有的服务。
 - 调用方用 `InjectSpec::none().require::<S>()` 声明必需服务。
-- 在 `apply` 中用 `ctx.service::<S>()` 获取已绑定的服务并调用。
-- 需要每次操作重新解析当前提供方时，继续阅读 API 参考中的 `ServiceRef`。
+- 在初始化函数或 `apply` 中用 `ctx.get::<S>()` 获取已绑定的服务，通过 `call` 或 `call_async` 调用。
+- 只想保留数据快照而不保留提供方运行资源时，阅读高级接口 `service_snapshot`；它不代替受生命周期保护的服务调用。
 
 ### 3.3 先加载调用方会怎样
 
@@ -159,7 +155,7 @@ chapter 3: passed
 
 可以试一试：把调用方中的 `session-a` 改成 `session-b`，同时调整数量断言，就能观察另一份会话状态。这里的笔记保存在内存中，`NotesProvider` 每次 `apply` 都创建新表；要在重启后保留笔记，需要接入持久化实现。
 
-继续查阅：[publish](rust-cordis-api/index.html#api-pluginruncontext-publish)、[service](rust-cordis-api/index.html#api-pluginruncontext-service)、[InjectSpec](rust-cordis-api/index.html#api-injectspec)。TS 对应的是发布服务、`inject` 声明和 `ctx` 上的服务访问。
+继续查阅：[provide](rust-cordis-api/index.html#api-pluginruncontext-provide)、[get](rust-cordis-api/index.html#api-pluginruncontext-get)、[InjectSpec](rust-cordis-api/index.html#api-injectspec)。TS 对应的是发布服务、`inject` 声明和 `ctx` 上的服务访问。
 
 ## 4. Event
 
@@ -175,7 +171,7 @@ chapter 3: passed
 
 <!-- tutorial:snippet core:notification -->
 
-`ctx.on` 登记并自动移除监听，`Listener::sync/new` 分别表达同步与异步回调。`parallel(...).await` 等待所有选中的监听完成；增加第二个监听，就会有两个插件收到同一条通知。
+`ctx.on` 登记并自动移除监听，`Listener::sync/new` 分别表达同步与异步回调。普通监听只传回调，不必填写默认选项；需要头插等设置时，在监听上调用 `.options(...)`。`parallel(args).await` 默认广播并等待所有选中的监听完成；增加第二个监听，就会有两个插件收到同一条通知。
 
 监听和派发沿用 TS 的原语名。`emit()` 立即执行同步前沿，并由框架继续推进挂起的异步回调；`parallel().await` 等待全部结束后聚合错误。普通插件无需另选 observe/around 注册入口。
 
@@ -264,7 +260,7 @@ chapter 5: passed
 
 ### 6.1 用 plugin 建立父子关系
 
-`AgentApp::apply` 调用下面的函数，挂载第一章的 `AgentBanner` 和第二章的 `SessionWatch`：
+`AgentApp::apply` 调用下面的函数，挂载第一章 `agent_banner()` 返回的函数插件和第二章的 `SessionWatch`：
 
 <!-- tutorial:snippet core:composition -->
 
@@ -294,7 +290,7 @@ chapter 6: passed
 
 ### 6.2 把同一个 Plugin 放进可编辑目录
 
-上面的 `restart()` 再次执行当前已编译的实现。现在让 Loader 监听源文件，编译你保存的新实现。插件仍实现原来的 `Plugin`。
+上面的 `restart()` 再次执行当前已编译的实现。现在让 Loader 监听源文件，编译你保存的新实现。插件继续使用第一章的函数工厂。
 
 在仓库根目录创建练习目录：
 
@@ -321,8 +317,8 @@ cordis-rs = { path = "../../../crates/cordis/cordis-rs" }
 ```rust
 mod plugin;
 
-pub fn plugin() -> plugin::AgentBanner {
-    plugin::AgentBanner
+pub fn plugin() -> cordis_rs::sdk::FunctionPlugin<()> {
+    plugin::agent_banner() // 工厂返回同一个普通插件入口
 }
 ```
 

@@ -86,15 +86,15 @@ spawn 消耗准备值并创建 Fiber。返回的句柄可以表示 Active、Pend
 
 服务实现 Service，用 Rust 类型和名称识别。每个“服务名称 + ServiceRealm”位置只允许一次有效发布。同名不同 Rust 类型会被拒绝；服务和事件分别保存自己的名称记录。
 
-scope.publish 返回不能 Clone 的 ServicePublication。只有该句柄可以修改、通知或撤销这次发布；旧句柄不能操作后来发布的服务。
+scope.provide 返回不能 Clone 的 ServicePublication。只有该句柄可以修改、通知或撤销这次发布；旧句柄不能操作后来发布的服务。
 
 InjectSpec 声明插件所需服务及局部配置。插件一般只能读取自己发布或已经声明的服务；宿主可读取已发布目录。服务可用性检查可以读取使用方 Context，返回 false 或发生 panic 时拒绝对应依赖。检查释放内部锁后执行，提交前再次核对服务版本。
 
-Arc 只保证值的内存还在。ServiceLease 保证对应资源在引用释放前不会清理；ServiceRef 在每次 call/call_async 时取得这项保证，并明确传入调用方 Context。空闲 ServiceRef 不会持续阻止退出。
+Arc 只保证值的内存还在。ServiceLease 保证对应资源在引用释放前不会清理；ServiceRef 保存调用方，在每次 call/call_async 时取得这项保证，并将服务与调用方 Context 交给回调。空闲 ServiceRef 不会持续阻止退出。
 
 ## 9. Event 与 EventScope
 
-事件声明 Args 和 Output 类型，监听按 Observer、Responder、Mapper、Around 区分用途。Rust 查询把 Some(false) 当作回答；TS 4.0.5 的 false/nullish 继续规则由 compat::v4 单独提供。
+事件声明 Args 和 Output 类型，普通监听统一通过 on/once 注册同步、异步或带 next 的回调；内部共享调用核心。serial/bail 直接采用固定 TS 4.0.5 的 false/nullish 继续规则。高级 query 保留第一 Some 即回答的独立规则，不应混作 serial。
 
 初始化期间，本次运行自己的 Context 可以选择自己的候选监听和检查；其他实例只能选择已经公开的记录。提交可能发生在取得私有快照和读取公共目录之间，因此合并后按同一个注册编号去重。once 的消费状态保留，不能在提交后恢复。
 

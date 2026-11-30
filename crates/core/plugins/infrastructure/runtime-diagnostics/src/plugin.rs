@@ -30,7 +30,7 @@ impl Plugin for PrimaryWatchPlugin {
 
     async fn apply(&self, ctx: PluginRunContext, config: &Self::Input) -> Result<(), io::Error> {
         let store = ctx
-            .service::<PrimaryStorageService>()
+            .service_snapshot::<PrimaryStorageService>()
             .map_err(io::Error::other)?;
         let (register_task, task) = oneshot::channel::<JoinHandle<()>>();
         let completion = async move {

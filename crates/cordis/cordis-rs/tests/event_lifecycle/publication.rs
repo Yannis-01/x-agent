@@ -78,16 +78,14 @@ impl Plugin for ConflictingBatch {
             cleaned.fetch_add(1, Ordering::SeqCst);
             Ok::<(), Infallible>(())
         })?;
-        ctx.publish(Arc::new(CandidateService))?;
-        ctx.listen(
-            ListenerOptions::global(),
-            Listener::<CandidateSignal>::observer(|_, ()| async {
-                panic!("失败候选不得被调用")
-            }),
-        )?;
-        ctx.listen(
-            ListenerOptions::global(),
-            Listener::<ConflictingSignal>::observer(|_, _| ready(Ok(()))),
+        ctx.provide(Arc::new(CandidateService))?;
+        ctx.on(Listener::<CandidateSignal>::observer(|_, ()| async {
+            panic!("失败候选不得被调用")
+        })
+        .options(ListenerOptions::global()))?;
+        ctx.on(
+            Listener::<ConflictingSignal>::observer(|_, _| ready(Ok(())))
+                .options(ListenerOptions::global()),
         )?;
         self.staged.fetch_add(1, Ordering::SeqCst);
         Ok(())

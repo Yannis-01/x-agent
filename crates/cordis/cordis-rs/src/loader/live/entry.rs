@@ -45,8 +45,8 @@ impl LoaderEntry {
     pub(super) fn context(&self, context: &crate::Context) -> crate::Context {
         let entry = self.clone();
         context
-            .with_extension(EntryBinding(self.clone()))
-            .with_extension(crate::lifecycle::AdmissionCallback(Arc::new(
+            .extend(EntryBinding(self.clone()))
+            .extend(crate::lifecycle::AdmissionCallback(Arc::new(
                 move |fiber| {
                     if fiber
                         .parent_context()

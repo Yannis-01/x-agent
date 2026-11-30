@@ -51,15 +51,8 @@ impl FiberHandle {
             }
             control.fiber_effects.clone()
         };
-        crate::ResourceGroup::create(
-            &epoch,
-            Arc::downgrade(&epoch),
-            Arc::from([Arc::downgrade(&epoch)]),
-            self.0.context.inner().executor.clone(),
-            self.id(),
-            "configuration resolution",
-        )
-        .map_err(|_| crate::ConfigError::Closing)
+        crate::ResourceGroup::create(&epoch, "configuration resolution")
+            .map_err(|_| crate::ConfigError::Closing)
     }
     /// Optional schema/definition supplied by the plugin author, never inferred
     /// from Rust's erased input. Metadata is read-only and grants no authority.
@@ -367,18 +360,18 @@ impl Context {
     }
 }
 
-struct PendingAdoption(Option<Arc<Fiber>>);
+pub(crate) struct PendingAdoption(pub(crate) Option<FiberHandle>);
 
 impl PendingAdoption {
-    fn adopt(mut self) -> FiberHandle {
-        FiberHandle(self.0.take().expect("句柄交付只能执行一次"))
+    pub(crate) fn adopt(mut self) -> FiberHandle {
+        self.0.take().expect("句柄交付只能执行一次")
     }
 }
 
 impl Drop for PendingAdoption {
     fn drop(&mut self) {
         if let Some(fiber) = &self.0 {
-            fiber.request_stop();
+            fiber.request_dispose();
         }
     }
 }
@@ -437,7 +430,7 @@ async fn wait_for_adoption_with(
         commands: send,
     });
 
-    let pending = PendingAdoption(Some(fiber.clone()));
+    let pending = PendingAdoption(Some(FiberHandle(fiber.clone())));
     #[cfg(feature = "loader")]
     if let Some(callback) = fiber.context.extension::<AdmissionCallback>() {
         (callback.0)(&FiberHandle::from_fiber(fiber.clone()));

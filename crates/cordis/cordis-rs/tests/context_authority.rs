@@ -17,7 +17,6 @@ impl Service for Store {
 
 #[tokio::test]
 async fn only_an_explicit_scope_registers_resources_and_old_scopes_expire() {
-    use cordis_rs::compat::v4::Context as TsContext;
     let runtime = Runtime::new(tokio::runtime::Handle::current());
     let saved = Arc::new(Mutex::new(None::<PluginRunContext>));
     let sink = saved.clone();
@@ -48,7 +47,8 @@ async fn only_an_explicit_scope_registers_resources_and_old_scopes_expire() {
         Ok::<_, Infallible>(())
     })
     .unwrap();
-    let child = TsContext::in_scope(old.clone())
+    let child = old
+        .clone()
         .inject(
             "waiting",
             InjectSpec::none().require::<Store>(),
@@ -80,12 +80,11 @@ async fn only_an_explicit_scope_registers_resources_and_old_scopes_expire() {
             .is_err()
     );
     assert!(
-        TsContext::in_scope(old)
-            .inject("stale", InjectSpec::none(), |_| async {
-                Ok::<_, Infallible>(())
-            })
-            .await
-            .is_err()
+        old.inject("stale", InjectSpec::none(), |_| async {
+            Ok::<_, Infallible>(())
+        })
+        .await
+        .is_err()
     );
     parent.dispose().await.unwrap();
     independent.dispose().await.unwrap();

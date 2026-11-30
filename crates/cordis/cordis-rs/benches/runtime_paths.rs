@@ -28,7 +28,7 @@ fn paths(c: &mut Criterion) {
                     FunctionPlugin::new(
                         "bench-provider",
                         |scope: PluginRunContext, _: Arc<()>| async move {
-                            scope.publish(Arc::new(Store)).unwrap();
+                            scope.provide(Arc::new(Store)).unwrap();
                             Ok::<_, Infallible>(())
                         },
                     ),
@@ -60,9 +60,9 @@ fn paths(c: &mut Criterion) {
                         |scope: PluginRunContext, _: Arc<()>| async move {
                             for _ in 0..8 {
                                 scope
-                                    .listen::<Ping>(
-                                        ListenerOptions::scoped(),
-                                        Listener::observer_sync(|_, _| Ok(())),
+                                    .on::<Ping>(
+                                        Listener::observer_sync(|_, _| Ok(()))
+                                            .options(ListenerOptions::scoped()),
                                     )
                                     .unwrap();
                             }

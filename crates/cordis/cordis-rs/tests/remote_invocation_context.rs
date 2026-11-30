@@ -88,7 +88,7 @@ fn request(
     bytes: Vec<u8>,
 ) -> (Context, ResourceGroup) {
     let resources = ctx.new_resource_group(method).unwrap();
-    let caller = ctx.with_extension(Invocation {
+    let caller = ctx.extend(Invocation {
         request: Request {
             namespace: "remoteConnection",
             method,
@@ -147,10 +147,10 @@ async fn service_rebinding_keeps_owner_checks_and_async_callers_isolated() {
     let runtime = Runtime::new(tokio::runtime::Handle::current());
     let root = runtime.context();
     let (owner, ctx) = scope(&root).await;
-    ctx.publish(Arc::new(RemoteMethods)).unwrap();
-    let definition = ctx.with_extension(String::from("host-definition"));
+    ctx.provide(Arc::new(RemoteMethods)).unwrap();
+    let definition = ctx.extend(String::from("host-definition"));
     let target = root
-        .service_ref::<RemoteMethods>()
+        .get::<RemoteMethods>()
         .unwrap()
         .trace(definition.context().clone());
     assert_eq!(
@@ -169,7 +169,7 @@ async fn service_rebinding_keeps_owner_checks_and_async_callers_isolated() {
             &**trace.definition().extension::<String>().unwrap(),
             "host-definition"
         );
-        let nested = trace.caller().with_extension(7_u32);
+        let nested = trace.caller().extend(7_u32);
         assert!(Arc::ptr_eq(
             &trace.caller().extension::<Invocation>().unwrap(),
             &nested.extension::<Invocation>().unwrap()

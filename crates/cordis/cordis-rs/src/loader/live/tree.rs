@@ -2,7 +2,6 @@
 use super::super::ServicePlacement;
 use super::*;
 use crate::Context;
-use std::collections::HashSet;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum LiveNode {
@@ -75,21 +74,13 @@ impl LiveGroupSpec {
         self
     }
     fn view(&self, parent: &Context) -> Result<Context, LiveLoaderError> {
-        let mut names = HashSet::new();
-        for placement in &self.placements {
-            if !names.insert(placement.service_name) {
-                return Err(LiveLoaderError::DuplicatePlacement(placement.service_name));
-            }
-        }
-        let mut context = if self.scoped {
-            parent.with_child_event_scope()
-        } else {
-            parent.clone()
-        };
-        for placement in &self.placements {
-            context = (placement.apply)(context)?;
-        }
-        Ok(context)
+        ServicePlacement::validate(&self.placements)
+            .map_err(LiveLoaderError::DuplicatePlacement)?;
+        Ok(ServicePlacement::view(
+            parent.clone(),
+            self.scoped,
+            &self.placements,
+        )?)
     }
 }
 

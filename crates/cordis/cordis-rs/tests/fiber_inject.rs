@@ -73,11 +73,11 @@ async fn metadata_preserves_positions_flags_and_layers_without_granting_service_
     assert_eq!(fiber.inject().unwrap()[0].name, A::NAME);
     let scope = saved.lock().unwrap().take().unwrap();
     assert!(matches!(
-        scope.service::<B>(),
+        scope.service_snapshot::<B>(),
         Err(ServiceLookupError::Undeclared { .. })
     ));
     assert!(matches!(
-        scope.service::<A>(),
+        scope.service_snapshot::<A>(),
         Err(ServiceLookupError::Missing { .. })
     ));
     fiber.dispose().await.unwrap();

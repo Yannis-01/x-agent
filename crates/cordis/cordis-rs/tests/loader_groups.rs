@@ -164,9 +164,9 @@ async fn a_group_shares_its_realm_and_event_scope_while_a_nested_override_is_sep
                 "realm-fixture",
                 move |scope: PluginRunContext, _: Arc<()>| async move {
                     if provider {
-                        scope.publish(Arc::new(Model)).unwrap();
+                        scope.provide(Arc::new(Model)).unwrap();
                     } else {
-                        scope.service::<Model>().unwrap();
+                        scope.service_snapshot::<Model>().unwrap();
                     }
                     Ok::<_, Infallible>(())
                 },
@@ -410,7 +410,7 @@ async fn planned_dependency_checks_compare_service_declarations_and_preserve_res
                 FunctionPlugin::new(
                     "provider",
                     |scope: PluginRunContext, _: Arc<()>| async move {
-                        scope.publish(Arc::new(Model)).unwrap();
+                        scope.provide(Arc::new(Model)).unwrap();
                         Ok::<_, Infallible>(())
                     },
                 ),

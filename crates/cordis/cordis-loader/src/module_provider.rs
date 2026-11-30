@@ -53,11 +53,7 @@ impl NativeModuleProvider {
         })
     }
     fn trusted(&self, path: &Path) -> Result<PathBuf> {
-        let path = path.canonicalize().map_err(Error::new)?;
-        if !path.starts_with(&self.root) {
-            return Err(Error::new("module is outside the trusted directory"));
-        }
-        Ok(path)
+        crate::trusted_path(&self.root, path, "module is outside the trusted directory")
     }
     /// A replacement uses a new immutable artifact path. Old code remains
     /// mapped according to the existing native-image lifetime contract.

@@ -66,24 +66,22 @@ impl Plugin for Probe {
 
     async fn apply(&self, ctx: PluginRunContext, _: &Self::Input) -> Result<(), Self::ApplyError> {
         let fixture = self.0.clone();
-        let listener = ctx.listen(
-            ListenerOptions::global(),
-            Listener::<Signal>::observer(move |_, value| {
-                let fixture = fixture.clone();
-                async move {
-                    fixture.observed.fetch_add(value, Ordering::SeqCst);
-                    if value == 2 {
-                        let handle = fixture.handle.lock().unwrap().clone().unwrap();
-                        let error = handle.dispose().await.unwrap_err();
-                        fixture.self_remove_guarded.store(
-                            matches!(error.kind(), CleanupFailureKind::RecursiveWait),
-                            Ordering::SeqCst,
-                        );
-                    }
-                    Ok(())
+        let listener = ctx.on(Listener::<Signal>::observer(move |_, value| {
+            let fixture = fixture.clone();
+            async move {
+                fixture.observed.fetch_add(value, Ordering::SeqCst);
+                if value == 2 {
+                    let handle = fixture.handle.lock().unwrap().clone().unwrap();
+                    let error = handle.dispose().await.unwrap_err();
+                    fixture.self_remove_guarded.store(
+                        matches!(error.kind(), CleanupFailureKind::RecursiveWait),
+                        Ordering::SeqCst,
+                    );
                 }
-            }),
-        )?;
+                Ok(())
+            }
+        })
+        .options(ListenerOptions::global()))?;
         *self.0.handle.lock().unwrap() = Some(listener);
         self.0.registered.notify_one();
         self.0.commit.notified().await;
@@ -164,18 +162,16 @@ impl Plugin for CooperativeListener {
 
     async fn apply(&self, ctx: PluginRunContext, _: &Self::Input) -> Result<(), Self::ApplyError> {
         let probe = self.0.clone();
-        ctx.listen(
-            ListenerOptions::global(),
-            Listener::<Signal>::observer(move |listener, _| {
-                let probe = probe.clone();
-                async move {
-                    probe.entered.notify_one();
-                    listener.cancelled().await;
-                    probe.exited.store(true, Ordering::SeqCst);
-                    Ok(())
-                }
-            }),
-        )?;
+        ctx.on(Listener::<Signal>::observer(move |listener, _| {
+            let probe = probe.clone();
+            async move {
+                probe.entered.notify_one();
+                listener.cancelled().await;
+                probe.exited.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+        })
+        .options(ListenerOptions::global()))?;
         Ok(())
     }
 }
@@ -246,27 +242,23 @@ impl Plugin for SnapshotListener {
     async fn apply(&self, ctx: PluginRunContext, _: &Self::Input) -> Result<(), Self::ApplyError> {
         let probe = self.probe.clone();
         if self.first {
-            ctx.listen(
-                ListenerOptions::global().priority(1),
-                Listener::<Signal>::observer(move |_, _| {
-                    let probe = probe.clone();
-                    async move {
-                        probe.first_entered.notify_one();
-                        probe.release_first.notified().await;
-                        Ok(())
-                    }
-                }),
-            )?;
+            ctx.on(Listener::<Signal>::observer(move |_, _| {
+                let probe = probe.clone();
+                async move {
+                    probe.first_entered.notify_one();
+                    probe.release_first.notified().await;
+                    Ok(())
+                }
+            })
+            .options(ListenerOptions::global().priority(1)))?;
         } else {
             let marker = MarkSecondDrop(probe);
-            ctx.listen(
-                ListenerOptions::global(),
-                Listener::<Signal>::observer(move |_, _| {
-                    let captured = &marker;
-                    captured.0.second_calls.fetch_add(1, Ordering::SeqCst);
-                    async { Ok(()) }
-                }),
-            )?;
+            ctx.on(Listener::<Signal>::observer(move |_, _| {
+                let captured = &marker;
+                captured.0.second_calls.fetch_add(1, Ordering::SeqCst);
+                async { Ok(()) }
+            })
+            .options(ListenerOptions::global()))?;
         }
         Ok(())
     }

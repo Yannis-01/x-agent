@@ -70,7 +70,7 @@ fn append(root: &Context, session: Arc<Session>, change: Change) -> Result<(), D
 #[tokio::test]
 async fn sandbox_fence_rejects_before_state_commit_and_can_filter_by_session_identity() {
     let runtime = Runtime::new(tokio::runtime::Handle::current());
-    let root = runtime.context().with_extension(Caller("session-writer"));
+    let root = runtime.context().extend(Caller("session-writer"));
     let (owner, guard) = scope(&root).await;
     let owned = session();
     let busy = Arc::new(AtomicBool::new(true));
@@ -104,15 +104,15 @@ async fn sandbox_fence_rejects_before_state_commit_and_can_filter_by_session_ide
     let notifications = Arc::new(AtomicUsize::new(0));
     let observed = notifications.clone();
     guard
-        .listen::<SessionEvent>(
-            ListenerOptions::global(),
+        .on::<SessionEvent>(
             Listener::<SessionEvent>::observer_sync(move |_, (session, change)| {
                 if let Change::Sandbox(mode) = change {
                     assert_eq!(session.mode.load(Ordering::SeqCst), mode);
                 }
                 observed.fetch_add(1, Ordering::SeqCst);
                 Ok(())
-            }),
+            })
+            .options(ListenerOptions::global()),
         )
         .unwrap();
     assert!(append(&root, owned.clone(), Change::Sandbox(1)).is_err());
@@ -153,20 +153,13 @@ async fn synchronous_rejection_covers_all_dispatch_entry_points_and_is_runtime_l
         .unwrap();
     let s = session();
     let args = || (s.clone(), Change::Sandbox(1));
-    assert!(
-        root.emit_now::<SessionEvent>(EventRouting::Broadcast, args())
-            .is_err()
-    );
+    assert!(root.emit::<SessionEvent>(args()).is_err());
     assert!(
         root.notify_serial::<SessionEvent>(EventRouting::Broadcast, args())
             .await
             .is_err()
     );
-    assert!(
-        root.emit_parallel::<SessionEvent>(EventRouting::Broadcast, args())
-            .await
-            .is_err()
-    );
+    assert!(root.parallel::<SessionEvent>(args()).await.is_err());
     assert!(
         root.query::<SessionEvent>(EventRouting::Broadcast, args())
             .await
@@ -179,7 +172,7 @@ async fn synchronous_rejection_covers_all_dispatch_entry_points_and_is_runtime_l
     let terminal = Arc::new(AtomicBool::new(false));
     let ran = terminal.clone();
     assert!(
-        root.waterfall::<SessionEvent, _, _>(EventRouting::Broadcast, args(), move |_| {
+        root.waterfall::<SessionEvent, _, _>(args(), move |_| {
             let ran = ran.clone();
             async move {
                 ran.store(true, Ordering::SeqCst);

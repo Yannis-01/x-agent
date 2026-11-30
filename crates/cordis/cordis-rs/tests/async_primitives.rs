@@ -1,6 +1,6 @@
 use cordis_rs::{
-    BailResult, Context, Event, EventNext, EventRouting, Listener, ListenerOptions,
-    PluginRunContext, Runtime, sdk::FunctionPlugin,
+    BailResult, Context, Event, EventNext, Listener, ListenerOptions, PluginRunContext, Runtime,
+    sdk::FunctionPlugin,
 };
 use std::{
     convert::Infallible,
@@ -60,36 +60,33 @@ async fn asynchronous_bail_stops_on_the_promise_even_when_it_resolves_false() {
     let root = runtime.context();
     let (fiber, ctx) = owner(&root).await;
     let hits = Arc::new(AtomicUsize::new(0));
-    ctx.on::<Flag>(ListenerOptions::global(), Listener::sync(|_, _| Ok(false)))
+    ctx.on::<Flag>(Listener::sync(|_, _| Ok(false)).options(ListenerOptions::global()))
         .unwrap();
     let out = hits.clone();
     ctx.once::<Flag>(
-        ListenerOptions::global(),
         Listener::new(move |_, _| {
             out.fetch_add(1, Ordering::SeqCst);
             async { Ok(false) }
-        }),
+        })
+        .options(ListenerOptions::global()),
     )
     .unwrap();
     let out = hits.clone();
     ctx.on::<Flag>(
-        ListenerOptions::global(),
         Listener::sync(move |_, _| {
             out.fetch_add(10, Ordering::SeqCst);
             Ok(true)
-        }),
+        })
+        .options(ListenerOptions::global()),
     )
     .unwrap();
-    let result = root.bail::<Flag>(EventRouting::Broadcast, ()).unwrap();
+    let result = root.bail::<Flag>(()).unwrap();
     assert!(result.is_promise());
     assert_eq!(hits.load(Ordering::SeqCst), 1);
     assert_eq!(result.await.unwrap(), Some(false));
     assert_eq!(hits.load(Ordering::SeqCst), 1);
     assert_eq!(
-        root.bail::<Flag>(EventRouting::Broadcast, ())
-            .unwrap()
-            .into_value()
-            .unwrap(),
+        root.bail::<Flag>(()).unwrap().into_value().unwrap(),
         Some(true)
     );
     fiber.dispose().await.unwrap();
@@ -104,7 +101,6 @@ async fn bail_rejection_stays_asynchronous_and_an_abandoned_wait_still_drains() 
     let ended = Arc::new(Notify::new());
     let (wait, done) = (gate.clone(), ended.clone());
     ctx.once::<Flag>(
-        ListenerOptions::global(),
         Listener::new(move |_, _| {
             let (wait, done) = (wait.clone(), done.clone());
             async move {
@@ -112,10 +108,11 @@ async fn bail_rejection_stays_asynchronous_and_an_abandoned_wait_still_drains() 
                 done.notify_one();
                 Err(cordis_rs::CallbackError::new("rejected"))
             }
-        }),
+        })
+        .options(ListenerOptions::global()),
     )
     .unwrap();
-    let result = root.bail::<Flag>(EventRouting::Broadcast, ()).unwrap();
+    let result = root.bail::<Flag>(()).unwrap();
     assert!(matches!(result, BailResult::Promise(_)));
     drop(result);
     fiber.request_retire();
@@ -127,11 +124,11 @@ async fn bail_rejection_stays_asynchronous_and_an_abandoned_wait_still_drains() 
     closing.await.unwrap();
     let (fiber, ctx) = owner(&root).await;
     ctx.on::<Flag>(
-        ListenerOptions::global(),
-        Listener::new(|_, _| async { Err(cordis_rs::CallbackError::new("reject now")) }),
+        Listener::new(|_, _| async { Err(cordis_rs::CallbackError::new("reject now")) })
+            .options(ListenerOptions::global()),
     )
     .unwrap();
-    let result = root.bail::<Flag>(EventRouting::Broadcast, ()).unwrap();
+    let result = root.bail::<Flag>(()).unwrap();
     assert!(result.is_promise());
     assert!(result.await.unwrap_err().to_string().contains("callbacks"));
     fiber.dispose().await.unwrap();
@@ -146,19 +143,19 @@ async fn next_can_escape_its_callback_and_repeated_calls_share_the_remaining_cur
     let saved = Arc::new(Mutex::new(None::<EventNext<Chain>>));
     let out = saved.clone();
     a.on::<Chain>(
-        ListenerOptions::global(),
         Listener::around(move |_, _, next| {
             *out.lock().unwrap() = Some(next);
             Box::pin(async { Ok(7) })
-        }),
+        })
+        .options(ListenerOptions::global()),
     )
     .unwrap();
-    b.once::<Chain>(ListenerOptions::global(), Listener::sync(|_, n| Ok(n + 1)))
+    b.once::<Chain>(Listener::sync(|_, n| Ok(n + 1)).options(ListenerOptions::global()))
         .unwrap();
     let tails = Arc::new(AtomicUsize::new(0));
     let out = tails.clone();
     assert_eq!(
-        root.waterfall::<Chain, _, _>(EventRouting::Broadcast, 1, move |n| {
+        root.waterfall::<Chain, _, _>(1, move |n| {
             out.fetch_add(1, Ordering::SeqCst);
             async move { Ok(n * 10) }
         })
@@ -193,7 +190,6 @@ async fn unawaited_next_runs_its_prefix_now_and_tail_after_the_outer_owner_has_r
     let done = Arc::new(Notify::new());
     let out = trace.clone();
     a.on::<Chain>(
-        ListenerOptions::global(),
         Listener::around(move |_, n, next| {
             let out = out.clone();
             Box::pin(async move {
@@ -201,12 +197,12 @@ async fn unawaited_next_runs_its_prefix_now_and_tail_after_the_outer_owner_has_r
                 out.lock().unwrap().push("outer");
                 Ok(7)
             })
-        }),
+        })
+        .options(ListenerOptions::global()),
     )
     .unwrap();
     let (out, wait, ended, parent) = (trace.clone(), gate.clone(), done.clone(), outer.clone());
     b.on::<Chain>(
-        ListenerOptions::global(),
         Listener::new(move |_, n| {
             let (out, wait, ended, parent) =
                 (out.clone(), wait.clone(), ended.clone(), parent.clone());
@@ -221,11 +217,12 @@ async fn unawaited_next_runs_its_prefix_now_and_tail_after_the_outer_owner_has_r
                 ended.notify_one();
                 Ok(n)
             }
-        }),
+        })
+        .options(ListenerOptions::global()),
     )
     .unwrap();
     assert_eq!(
-        root.waterfall::<Chain, _, _>(EventRouting::Broadcast, 2, |_| async { Ok(0) })
+        root.waterfall::<Chain, _, _>(2, |_| async { Ok(0) })
             .await
             .unwrap(),
         7
@@ -250,23 +247,23 @@ async fn framework_ready_awaits_have_fifo_reaction_order_on_a_multithread_execut
         for suffix in ['1', '2'] {
             let out = trace.clone();
             ctx.on::<Step>(
-                ListenerOptions::global(),
                 Listener::sync(move |_, n| {
                     out.lock().unwrap().push(format!("{n}{suffix}"));
                     Ok(())
-                }),
+                })
+                .options(ListenerOptions::global()),
             )
             .unwrap();
         }
         let out = trace.clone();
         runtime
             .run(async move {
-                let a = root.serial::<Step>(EventRouting::Broadcast, "a");
-                let b = root.serial::<Step>(EventRouting::Broadcast, "b");
+                let a = root.serial::<Step>("a");
+                let b = root.serial::<Step>("b");
                 out.lock().unwrap().push("caller".into());
                 cordis_rs::sdk::await_future(a).await.unwrap();
                 out.lock().unwrap().push("a done".into());
-                let c = root.serial::<Step>(EventRouting::Broadcast, "c");
+                let c = root.serial::<Step>("c");
                 b.await.unwrap();
                 out.lock().unwrap().push("b done".into());
                 c.await.unwrap();
@@ -294,7 +291,6 @@ async fn ready_await_inside_an_opaque_user_future_needs_a_source_level_yield() {
         let done = Arc::new(Notify::new());
         let (out, ended) = (trace.clone(), done.clone());
         ctx.on::<Notice>(
-            ListenerOptions::global(),
             Listener::new(move |_, _| {
                 let (out, ended) = (out.clone(), ended.clone());
                 async move {
@@ -307,13 +303,14 @@ async fn ready_await_inside_an_opaque_user_future_needs_a_source_level_yield() {
                     ended.notify_one();
                     Ok(())
                 }
-            }),
+            })
+            .options(ListenerOptions::global()),
         )
         .unwrap();
         let out = trace.clone();
         runtime
             .run(async move {
-                root.emit::<Notice>(EventRouting::Broadcast, ()).unwrap();
+                root.emit::<Notice>(()).unwrap();
                 out.lock().unwrap().push("caller");
                 done.notified().await;
             })
@@ -370,7 +367,7 @@ async fn started_api_futures_outlive_the_context_and_labels_that_created_them() 
     let effect = {
         let view = ctx.clone();
         let label = String::from("owned setup");
-        view.effect_async(label.as_str(), move |_| async move {
+        view.effect_async_named(label.as_str(), move |_| async move {
             Ok::<_, Infallible>(move || async move {
                 out.fetch_add(1, Ordering::SeqCst);
                 Ok::<_, Infallible>(())
@@ -533,7 +530,6 @@ async fn ready_await_adapter_preserves_fifo_with_competing_serial_work() {
     let trace = Arc::new(Mutex::new(Vec::new()));
     let out = trace.clone();
     ctx.on::<Notice>(
-        ListenerOptions::global(),
         Listener::new(move |_, _| {
             let out = out.clone();
             async move {
@@ -542,25 +538,26 @@ async fn ready_await_adapter_preserves_fifo_with_competing_serial_work() {
                 out.lock().unwrap().push("after");
                 Ok(())
             }
-        }),
+        })
+        .options(ListenerOptions::global()),
     )
     .unwrap();
     for text in ["s1", "s2"] {
         let out = trace.clone();
         ctx.on::<Step>(
-            ListenerOptions::global(),
             Listener::sync(move |_, _| {
                 out.lock().unwrap().push(text);
                 Ok(())
-            }),
+            })
+            .options(ListenerOptions::global()),
         )
         .unwrap();
     }
     let out = trace.clone();
     runtime
         .run(async move {
-            root.emit::<Notice>(EventRouting::Broadcast, ()).unwrap();
-            let serial = root.serial::<Step>(EventRouting::Broadcast, "s");
+            root.emit::<Notice>(()).unwrap();
+            let serial = root.serial::<Step>("s");
             out.lock().unwrap().push("caller");
             serial.await.unwrap();
             out.lock().unwrap().push("serial done");

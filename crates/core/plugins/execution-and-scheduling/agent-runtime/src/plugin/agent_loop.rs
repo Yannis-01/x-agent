@@ -101,8 +101,8 @@ where
     }
 
     async fn apply(&self, context: PluginRunContext, (): &()) -> Result<(), io::Error> {
-        let policy = context.service::<P>().map_err(io::Error::other)?;
-        let persistence = context.service::<S>().map_err(io::Error::other)?;
+        let policy = context.service_snapshot::<P>().map_err(io::Error::other)?;
+        let persistence = context.service_snapshot::<S>().map_err(io::Error::other)?;
         let policy: Arc<dyn KernelPrerequisite> = policy;
         let storage: Arc<dyn Any + Send + Sync> = persistence;
         let service = KernelService {

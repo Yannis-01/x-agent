@@ -29,7 +29,7 @@ fn backend(
                         }
                     })
                     .unwrap();
-                scope.publish(Arc::new(Backend(send))).unwrap();
+                scope.provide(Arc::new(Backend(send))).unwrap();
                 Ok::<_, Infallible>(())
             }
         }),
@@ -103,22 +103,20 @@ async fn callback_retirement(escalate: bool) {
                     let (start, resume, send) = (start.clone(), resume.clone(), send.clone());
                     async move {
                         scope
-                            .listen(
-                                ListenerOptions::global(),
-                                Listener::<Signal>::observer(move |ctx, ()| {
-                                    let (start, resume) = (start.clone(), resume.clone());
-                                    async move {
-                                        start.add_permits(1);
-                                        if escalate {
-                                            ctx.cancelled().await;
-                                        } else {
-                                            resume.acquire().await.unwrap().forget();
-                                            assert!(!ctx.is_cancelled());
-                                        }
-                                        Ok(())
+                            .on(Listener::<Signal>::observer(move |ctx, ()| {
+                                let (start, resume) = (start.clone(), resume.clone());
+                                async move {
+                                    start.add_permits(1);
+                                    if escalate {
+                                        ctx.cancelled().await;
+                                    } else {
+                                        resume.acquire().await.unwrap().forget();
+                                        assert!(!ctx.is_cancelled());
                                     }
-                                }),
-                            )
+                                    Ok(())
+                                }
+                            })
+                            .options(ListenerOptions::global()))
                             .unwrap();
                         send.lock()
                             .unwrap()

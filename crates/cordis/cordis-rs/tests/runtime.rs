@@ -41,7 +41,7 @@ impl Plugin for ModelPlugin {
         model: &Self::Input,
     ) -> Result<(), Self::ApplyError> {
         context
-            .publish(model.clone())
+            .provide(model.clone())
             .map_err(std::io::Error::other)?;
         Ok(())
     }
@@ -160,19 +160,17 @@ impl Plugin for DerivedResources {
             .with_intercept::<Model>("derived");
         assert!(context.intercepts::<Model, &str>().is_empty());
         assert_eq!(*view.intercepts::<Model, &str>()[0], "derived");
-        view.publish(Arc::new(Model("isolated")))
+        view.provide(Arc::new(Model("isolated")))
             .map_err(std::io::Error::other)?;
-        view.listen(
-            ListenerOptions::scoped(),
-            Listener::<Signal>::observer({
-                let notices = self.notices.clone();
-                move |_, ()| {
-                    notices.fetch_add(1, Ordering::SeqCst);
-                    std::future::ready(Ok(()))
-                }
-            }),
-        )
-        .map_err(std::io::Error::other)?;
+        view.on(Listener::<Signal>::observer({
+            let notices = self.notices.clone();
+            move |_, ()| {
+                notices.fetch_add(1, Ordering::SeqCst);
+                std::future::ready(Ok(()))
+            }
+        })
+        .options(ListenerOptions::scoped()))
+            .map_err(std::io::Error::other)?;
         assert!(self.view.set(view).is_ok());
         Ok(())
     }
@@ -224,14 +222,15 @@ async fn derived_apply_context_keeps_resource_ownership_and_exact_isolation() {
     assert!(view.is_cancelled());
     assert!(isolated_root.lookup_service::<Model>().is_err());
     assert!(matches!(
-        view.publish(Arc::new(Model("retired"))),
+        view.provide(Arc::new(Model("retired"))),
         Err(ResourceError::Closed(_))
     ));
     assert!(matches!(
-        view.with_child_event_scope().listen(
-            ListenerOptions::scoped(),
-            Listener::<Signal>::observer(|_, ()| std::future::ready(Ok(())))
-        ),
+        view.with_child_event_scope()
+            .on(
+                Listener::<Signal>::observer(|_, ()| std::future::ready(Ok(())))
+                    .options(ListenerOptions::scoped())
+            ),
         Err(ResourceError::Closed(_))
     ));
     root.notify_serial::<Signal>(private_route, ())

@@ -58,7 +58,7 @@ async fn bound_calls_carry_caller_metadata_and_merge_typed_intercepts_in_order()
     let runtime = Runtime::new(tokio::runtime::Handle::current());
     let provider =
         FunctionPlugin::new("provider", |ctx: PluginRunContext, _: Arc<()>| async move {
-            ctx.publish(Arc::new(Model)).unwrap();
+            ctx.provide(Arc::new(Model)).unwrap();
             Ok::<_, Infallible>(())
         });
     let provider = runtime
@@ -72,12 +72,12 @@ async fn bound_calls_carry_caller_metadata_and_merge_typed_intercepts_in_order()
         let export = export.clone();
         async move {
             let child = ctx
-                .with_extension(String::from("tenant-17"))
+                .extend(String::from("tenant-17"))
                 .with_service_intercept::<Model>(Layer {
                     name: Some("child".into()),
                     limit: None,
                 });
-            let reference = child.service_ref::<Model>().unwrap();
+            let reference = child.get::<Model>().unwrap();
             assert_eq!(
                 reference.caller().fiber().unwrap().id(),
                 ctx.fiber().unwrap().id()
@@ -169,8 +169,8 @@ async fn staged_reference_can_nest_synchronous_and_asynchronous_lease_calls() {
     let plugin = FunctionPlugin::new(
         "nested-own-service",
         |ctx: PluginRunContext, _: Arc<()>| async move {
-            ctx.publish(Arc::new(Model)).unwrap();
-            let reference = ctx.service_ref::<Model>().unwrap();
+            ctx.provide(Arc::new(Model)).unwrap();
+            let reference = ctx.get::<Model>().unwrap();
             let value = reference
                 .call_async(|lease, _| async move { lease.call(|_| 17) })
                 .await
@@ -205,7 +205,7 @@ async fn leased_model_provider() -> (Runtime, cordis_rs::FiberHandle) {
     let provider = FunctionPlugin::new(
         "lease-provider",
         |ctx: PluginRunContext, _: Arc<()>| async move {
-            ctx.publish(Arc::new(Model)).unwrap();
+            ctx.provide(Arc::new(Model)).unwrap();
             Ok::<_, Infallible>(())
         },
     );

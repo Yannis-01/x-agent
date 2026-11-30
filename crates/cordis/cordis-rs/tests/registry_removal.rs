@@ -33,10 +33,10 @@ impl Plugin for Family {
     async fn apply(&self, scope: PluginRunContext, role: &Role) -> Result<(), ResourceError> {
         match role {
             Role::Provider => {
-                scope.publish(Arc::new(Shared))?;
+                scope.provide(Arc::new(Shared))?;
             }
             Role::Consumer => {
-                scope.service::<Shared>().unwrap();
+                scope.service_snapshot::<Shared>().unwrap();
             }
         }
         Ok(())
@@ -111,22 +111,20 @@ impl Plugin for Recursive {
     }
     async fn apply(&self, scope: PluginRunContext, _: &()) -> Result<(), ResourceError> {
         let registry = scope.registry();
-        scope.listen(
-            ListenerOptions::global(),
-            Listener::<Request>::observer(move |_, ()| {
-                let registry = registry.clone();
-                async move {
-                    let outcomes = registry.remove_plugins::<Recursive>().await;
-                    assert_eq!(outcomes.len(), 2);
-                    assert!(
-                        outcomes
-                            .iter()
-                            .all(|r| matches!(r.outcome, Err(LifecycleError::RecursiveWait)))
-                    );
-                    Ok(())
-                }
-            }),
-        )?;
+        scope.on(Listener::<Request>::observer(move |_, ()| {
+            let registry = registry.clone();
+            async move {
+                let outcomes = registry.remove_plugins::<Recursive>().await;
+                assert_eq!(outcomes.len(), 2);
+                assert!(
+                    outcomes
+                        .iter()
+                        .all(|r| matches!(r.outcome, Err(LifecycleError::RecursiveWait)))
+                );
+                Ok(())
+            }
+        })
+        .options(ListenerOptions::global()))?;
         Ok(())
     }
 }

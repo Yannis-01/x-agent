@@ -62,7 +62,7 @@ impl Plugin for RecoveryEvidencePlugin {
         context: PluginRunContext,
         schema: &Self::Input,
     ) -> Result<(), Self::ApplyError> {
-        let storage = context.service::<StoreService>()?;
+        let storage = context.service_snapshot::<StoreService>()?;
         context.provide(Arc::new(RecoveryEvidenceService::new(
             ManagedRecoveryEvidenceService {
                 schema: schema.clone(),

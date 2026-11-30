@@ -68,6 +68,29 @@ pub struct ServicePlacement {
 }
 
 impl ServicePlacement {
+    fn validate(placements: &[Self]) -> Result<(), &'static str> {
+        let mut names = HashSet::new();
+        for placement in placements {
+            if !names.insert(placement.service_name) {
+                return Err(placement.service_name);
+            }
+        }
+        Ok(())
+    }
+    fn view(
+        mut context: Context,
+        scoped: bool,
+        placements: &[Self],
+    ) -> Result<Context, ServiceRealmError> {
+        if scoped {
+            context = context.with_child_event_scope();
+        }
+        for placement in placements {
+            context = (placement.apply)(context)?;
+        }
+        Ok(context)
+    }
+
     pub fn isolated<S: Service>() -> Self {
         Self {
             service_name: S::NAME,
@@ -338,10 +361,7 @@ impl<C> LoadPlan<C> {
         parent: Option<&PluginRunContext>,
         resolve: &mut impl FnMut(&LoadEntry<C>) -> Result<PreparedLoad, ResolveError>,
     ) -> Result<FiberHandle, LoadError> {
-        let mut context = context.clone();
-        for placement in &entry.spec.placements {
-            context = (placement.apply)(context)?;
-        }
+        let context = ServicePlacement::view(context.clone(), false, &entry.spec.placements)?;
         let prepared = panic_boundary::run(|| resolve(entry))
             .map_err(|_| LoadError::ResolverPanicked)?
             .map_err(LoadError::Resolve)?;

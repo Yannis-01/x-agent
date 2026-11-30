@@ -18,14 +18,10 @@ impl Context {
     }
 
     /// Run synchronous callbacks and async prefixes now; do not wait for tails.
-    pub fn emit<E: Event>(
-        &self,
-        routing: EventRouting,
-        args: E::Args,
-    ) -> Result<(), DispatchError> {
+    pub fn emit<E: Event>(&self, args: E::Args) -> Result<(), DispatchError> {
         let _turn = self.inner().microtasks.enter();
         self.observe_dispatch::<E, _>(
-            self.dispatch::<E>(routing, args, DispatchMode::Emit)?
+            self.dispatch::<E>(self.routing.clone(), args, DispatchMode::Emit)?
                 .emit(),
         )
     }
@@ -33,13 +29,12 @@ impl Context {
     /// Start every callback now and aggregate errors after all have settled.
     pub fn parallel<E: Event>(
         &self,
-        routing: EventRouting,
         args: E::Args,
     ) -> impl std::future::Future<Output = Result<(), DispatchError>> + Send + 'static + use<E>
     {
         let _turn = self.inner().microtasks.enter();
         let call = self
-            .dispatch::<E>(routing, args, DispatchMode::Parallel)
+            .dispatch::<E>(self.routing.clone(), args, DispatchMode::Parallel)
             .map(Dispatch::parallel);
         let context = self.clone();
         async move { context.observe_dispatch::<E, _>(call?.await) }
@@ -47,7 +42,6 @@ impl Context {
 
     pub fn serial<E: Event>(
         &self,
-        routing: EventRouting,
         args: E::Args,
     ) -> impl std::future::Future<Output = Result<Option<E::Output>, DispatchError>>
     + Send
@@ -58,23 +52,19 @@ impl Context {
     {
         let _turn = self.inner().microtasks.enter();
         let call = self
-            .dispatch::<E>(routing, args, DispatchMode::Serial)
+            .dispatch::<E>(self.routing.clone(), args, DispatchMode::Serial)
             .map(Dispatch::serial);
         let context = self.clone();
         async move { context.observe_dispatch::<E, _>(call?.await) }
     }
 
-    pub fn bail<E: Event>(
-        &self,
-        routing: EventRouting,
-        args: E::Args,
-    ) -> Result<BailResult<E::Output>, DispatchError>
+    pub fn bail<E: Event>(&self, args: E::Args) -> Result<BailResult<E::Output>, DispatchError>
     where
         E::Output: BailValue,
     {
         let _turn = self.inner().microtasks.enter();
         self.observe_dispatch::<E, _>(
-            self.dispatch::<E>(routing, args, DispatchMode::Bail)?
+            self.dispatch::<E>(self.routing.clone(), args, DispatchMode::Bail)?
                 .bail(),
         )
     }

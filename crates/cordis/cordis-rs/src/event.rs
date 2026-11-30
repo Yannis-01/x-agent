@@ -8,9 +8,11 @@ use thiserror::Error;
 
 mod bail;
 mod dispatch;
+mod interceptor;
 mod internal;
 mod policy;
 mod result;
+pub use interceptor::{ListenerCall, ListenerResult};
 mod snapshot;
 pub(crate) type SyncInvocation<E> = Box<
     dyn FnOnce(<E as Event>::Args) -> Result<Option<<E as Event>::Output>, DispatchError> + Send,
@@ -23,16 +25,13 @@ pub use internal::{
     InternalPlugin, InternalService, InternalStatus, PluginChange, PluginChangeKind, ServiceChange,
     StatusChange,
 };
-pub(crate) use policy::ListenerPolicy;
-pub(crate) use policy::{
-    AnyDispatchEvent, AnyDispatchPolicy, AnyListenerEvent, AnyListenerPolicy, DispatchChecks,
-    DispatchPolicy,
-};
+pub(crate) use policy::DispatchChecks;
 pub use policy::{
     AnyDispatchRequest, AnyListenerRegistration, DispatchArgumentError, DispatchCheckError,
     DispatchMode, DispatchRequest, ListenerRegistration, ListenerRegistrationError,
     ListenerReplacementError,
 };
+pub(crate) use policy::{ListenerPolicy, Policy, PolicyRequest};
 pub use result::BailResult;
 pub use snapshot::Dispatch;
 pub(crate) use store::{EventStore, ListenerOccurrence, RetiredListener, StagedListener};
@@ -222,6 +221,12 @@ impl ListenerOptions {
 pub struct CallbackError(#[source] Box<dyn std::error::Error + Send + Sync>);
 
 impl CallbackError {
+    pub(crate) fn into_box(self) -> Box<dyn std::error::Error + Send + Sync> {
+        self.0
+    }
+    pub(crate) fn from_box(error: Box<dyn std::error::Error + Send + Sync>) -> Self {
+        Self(error)
+    }
     pub fn new(message: impl Into<String>) -> Self {
         Self(Box::new(std::io::Error::other(message.into())))
     }
@@ -282,13 +287,12 @@ type AroundHandler<E> = dyn Fn(ListenerContext, <E as Event>::Args, EventNext<E>
     + Sync
     + 'static;
 
+// Callback/observer/responder are authoring shapes, not execution strategies.
+// Normalize their optional value here and retain their public classification
+// on Listener for routing eligibility and registration diagnostics.
 enum Role<E: Event> {
-    Callback(Box<Handler<E, E::Output>>),
-    SyncCallback(Box<SyncHandler<E, E::Output>>),
-    Observer(Box<Handler<E, ()>>),
-    SyncObserver(Box<SyncHandler<E, ()>>),
-    Responder(Box<Handler<E, Option<E::Output>>>),
-    SyncResponder(Box<SyncHandler<E, Option<E::Output>>>),
+    Async(Box<Handler<E, Option<E::Output>>>),
+    Sync(Box<SyncHandler<E, Option<E::Output>>>),
     Mapper(Box<Handler<E, E::Args>>),
     Around(Box<AroundHandler<E>>),
 }
@@ -310,26 +314,31 @@ pub enum ListenerKind {
     RegistrationPolicy,
 }
 
-pub struct Listener<E: Event>(Arc<Role<E>>);
+pub struct Listener<E: Event>(Arc<Role<E>>, ListenerOptions, ListenerKind);
 
 impl<E: Event> Clone for Listener<E> {
     fn clone(&self) -> Self {
-        Self(self.0.clone())
+        Self(self.0.clone(), self.1, self.2)
     }
 }
 
 impl<E: Event> Listener<E> {
+    fn from_role(role: Role<E>, kind: ListenerKind) -> Self {
+        Self(Arc::new(role), ListenerOptions::default(), kind)
+    }
+
+    /// Configure registration without adding another on/once entry point.
+    pub fn options(mut self, options: ListenerOptions) -> Self {
+        self.1 = options;
+        self
+    }
+
+    pub(crate) fn registration_options(&self) -> ListenerOptions {
+        self.1
+    }
+
     fn kind(&self) -> ListenerKind {
-        match self.0.as_ref() {
-            Role::Callback(_) => ListenerKind::Callback,
-            Role::SyncCallback(_) => ListenerKind::SyncCallback,
-            Role::Observer(_) => ListenerKind::Observer,
-            Role::SyncObserver(_) => ListenerKind::SyncObserver,
-            Role::Responder(_) => ListenerKind::Responder,
-            Role::SyncResponder(_) => ListenerKind::SyncResponder,
-            Role::Mapper(_) => ListenerKind::Mapper,
-            Role::Around(_) => ListenerKind::Around,
-        }
+        self.2
     }
 
     /// A normal asynchronous listener. The same callback participates in emit,
@@ -339,9 +348,13 @@ impl<E: Event> Listener<E> {
         F: Fn(ListenerContext, E::Args) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<E::Output, CallbackError>> + Send + 'static,
     {
-        Self(Arc::new(Role::Callback(Box::new(move |ctx, args| {
-            Box::pin(callback(ctx, args))
-        }))))
+        Self::from_role(
+            Role::Async(Box::new(move |ctx, args| {
+                let future = callback(ctx, args);
+                Box::pin(async move { future.await.map(Some) })
+            })),
+            ListenerKind::Callback,
+        )
     }
 
     /// A normal synchronous listener, also usable with synchronous bail.
@@ -349,7 +362,10 @@ impl<E: Event> Listener<E> {
     where
         F: Fn(ListenerContext, E::Args) -> Result<E::Output, CallbackError> + Send + Sync + 'static,
     {
-        Self(Arc::new(Role::SyncCallback(Box::new(callback))))
+        Self::from_role(
+            Role::Sync(Box::new(move |ctx, args| callback(ctx, args).map(Some))),
+            ListenerKind::SyncCallback,
+        )
     }
 
     pub fn observer<F, Fut>(callback: F) -> Self
@@ -357,16 +373,25 @@ impl<E: Event> Listener<E> {
         F: Fn(ListenerContext, E::Args) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<(), CallbackError>> + Send + 'static,
     {
-        Self(Arc::new(Role::Observer(Box::new(move |ctx, args| {
-            Box::pin(callback(ctx, args))
-        }))))
+        Self::from_role(
+            Role::Async(Box::new(move |ctx, args| {
+                let future = callback(ctx, args);
+                Box::pin(async move { future.await.map(|()| None) })
+            })),
+            ListenerKind::Observer,
+        )
     }
 
     pub fn observer_sync<F>(callback: F) -> Self
     where
         F: Fn(ListenerContext, E::Args) -> Result<(), CallbackError> + Send + Sync + 'static,
     {
-        Self(Arc::new(Role::SyncObserver(Box::new(callback))))
+        Self::from_role(
+            Role::Sync(Box::new(move |ctx, args| {
+                callback(ctx, args).map(|()| None)
+            })),
+            ListenerKind::SyncObserver,
+        )
     }
 
     pub fn responder_sync<F>(callback: F) -> Self
@@ -376,7 +401,7 @@ impl<E: Event> Listener<E> {
             + Sync
             + 'static,
     {
-        Self(Arc::new(Role::SyncResponder(Box::new(callback))))
+        Self::from_role(Role::Sync(Box::new(callback)), ListenerKind::SyncResponder)
     }
 
     pub fn responder<F, Fut>(callback: F) -> Self
@@ -384,9 +409,10 @@ impl<E: Event> Listener<E> {
         F: Fn(ListenerContext, E::Args) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<Option<E::Output>, CallbackError>> + Send + 'static,
     {
-        Self(Arc::new(Role::Responder(Box::new(move |ctx, args| {
-            Box::pin(callback(ctx, args))
-        }))))
+        Self::from_role(
+            Role::Async(Box::new(move |ctx, args| Box::pin(callback(ctx, args)))),
+            ListenerKind::Responder,
+        )
     }
 
     pub fn mapper<F, Fut>(callback: F) -> Self
@@ -394,9 +420,10 @@ impl<E: Event> Listener<E> {
         F: Fn(ListenerContext, E::Args) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<E::Args, CallbackError>> + Send + 'static,
     {
-        Self(Arc::new(Role::Mapper(Box::new(move |ctx, args| {
-            Box::pin(callback(ctx, args))
-        }))))
+        Self::from_role(
+            Role::Mapper(Box::new(move |ctx, args| Box::pin(callback(ctx, args)))),
+            ListenerKind::Mapper,
+        )
     }
 
     pub fn around<F>(callback: F) -> Self
@@ -406,7 +433,7 @@ impl<E: Event> Listener<E> {
             + Sync
             + 'static,
     {
-        Self(Arc::new(Role::Around(Box::new(callback))))
+        Self::from_role(Role::Around(Box::new(callback)), ListenerKind::Around)
     }
 }
 

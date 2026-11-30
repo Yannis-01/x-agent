@@ -32,16 +32,12 @@ impl LiveLoader {
         key: impl Into<Arc<str>>,
         spec: LiveGroupSpec,
     ) -> Result<LiveGroupSnapshot, LiveLoaderError> {
-        let (reply, response) = oneshot::channel();
-        self.request(
-            Command::CreateGroup {
-                key: key.into(),
-                location,
-                spec,
-                reply,
-            },
-            response,
-        )
+        self.request(|reply| Command::CreateGroup {
+            key: key.into(),
+            location,
+            spec,
+            reply,
+        })
         .await
     }
     async fn group_change(
@@ -50,16 +46,12 @@ impl LiveLoader {
         revision: u64,
         action: GroupAction,
     ) -> Result<LiveGroupOutcome, LiveLoaderError> {
-        let (reply, response) = oneshot::channel();
-        self.request(
-            Command::Group {
-                key: key.into(),
-                revision,
-                action,
-                reply,
-            },
-            response,
-        )
+        self.request(|reply| Command::Group {
+            key: key.into(),
+            revision,
+            action,
+            reply,
+        })
         .await
     }
     pub async fn set_group_enabled(
@@ -102,16 +94,12 @@ impl LiveLoader {
         revision: u64,
         location: LiveLocation,
     ) -> Result<LiveEntryResult, LiveLoaderError> {
-        let (reply, response) = oneshot::channel();
-        self.request(
-            Command::MoveEntry {
-                key: key.into(),
-                revision,
-                location,
-                reply,
-            },
-            response,
-        )
+        self.request(|reply| Command::MoveEntry {
+            key: key.into(),
+            revision,
+            location,
+            reply,
+        })
         .await
     }
 }

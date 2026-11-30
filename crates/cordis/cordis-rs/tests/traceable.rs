@@ -19,7 +19,7 @@ async fn service_tracking_keeps_inflight_resources_and_rejects_retired_publicati
         .spawn(
             PreparedPlugin::prepare(
                 FunctionPlugin::new("factory", |ctx: PluginRunContext, _: Arc<()>| async move {
-                    ctx.publish(Arc::new(Factory)).unwrap();
+                    ctx.provide(Arc::new(Factory)).unwrap();
                     Ok::<_, Infallible>(())
                 }),
                 (),
@@ -39,11 +39,8 @@ async fn service_tracking_keeps_inflight_resources_and_rejects_retired_publicati
                     move |ctx: PluginRunContext, _: Arc<()>| {
                         let export = export.clone();
                         async move {
-                            *export.lock().unwrap() = Some(
-                                ctx.service_ref::<Factory>()
-                                    .unwrap()
-                                    .trace(ctx.context().clone()),
-                            );
+                            *export.lock().unwrap() =
+                                Some(ctx.get::<Factory>().unwrap().trace(ctx.context().clone()));
                             Ok::<_, Infallible>(())
                         }
                     },
@@ -64,7 +61,7 @@ async fn service_tracking_keeps_inflight_resources_and_rejects_retired_publicati
     ));
     let tracked = runtime
         .context()
-        .service_ref::<Factory>()
+        .get::<Factory>()
         .unwrap()
         .trace(provider.context());
     let saved = tracked.clone();
@@ -92,13 +89,11 @@ async fn service_tracking_keeps_inflight_resources_and_rejects_retired_publicati
 #[tokio::test]
 async fn nested_calls_and_async_results_keep_caller_and_definition_separate() {
     let runtime = Runtime::new(tokio::runtime::Handle::current());
-    let definition = runtime
-        .context()
-        .with_extension(String::from("factory-origin"));
+    let definition = runtime.context().extend(String::from("factory-origin"));
     let original = Arc::new(Arc::new(Mutex::new(3)));
     let object = Traceable::new(original.clone(), definition);
-    let a = runtime.context().with_extension(String::from("owner-a"));
-    let b = runtime.context().with_extension(String::from("owner-b"));
+    let a = runtime.context().extend(String::from("owner-a"));
+    let b = runtime.context().extend(String::from("owner-b"));
     let first = get_traceable(&a, &object);
     let second = get_traceable(&b, &first);
     assert!(Arc::ptr_eq(first.original(), second.original()));

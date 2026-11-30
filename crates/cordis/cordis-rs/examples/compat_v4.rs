@@ -1,8 +1,7 @@
 //! Normalized scenarios shared with the pinned TypeScript oracle.
 use cordis_rs::{
-    Event, EventRouting, Listener, ListenerOptions, PluginRunContext, PreparedPlugin, Runtime,
-    compat::{BailValue, v4::Context as TsContext},
-    sdk::FunctionPlugin,
+    BailValue, Event, EventRouting, Listener, ListenerOptions, PluginRunContext, PreparedPlugin,
+    Runtime, sdk::FunctionPlugin,
 };
 use std::{
     convert::Infallible,
@@ -41,28 +40,28 @@ async fn main() {
             ] {
                 let output = output.clone();
                 scope
-                    .listen::<Notice>(
-                        options,
+                    .on::<Notice>(
                         Listener::observer_sync(move |_, ()| {
                             output.lock().unwrap().push(value);
                             Ok(())
-                        }),
+                        })
+                        .options(options),
                     )
                     .unwrap();
             }
             for value in [false, true] {
                 scope
-                    .listen::<Bool>(
-                        ListenerOptions::global(),
-                        Listener::responder_sync(move |_, ()| Ok(Some(value))),
+                    .on::<Bool>(
+                        Listener::responder_sync(move |_, ()| Ok(Some(value)))
+                            .options(ListenerOptions::global()),
                     )
                     .unwrap();
             }
             for value in [0, 1] {
                 scope
-                    .listen::<Number>(
-                        ListenerOptions::global(),
-                        Listener::responder_sync(move |_, ()| Ok(Some(value))),
+                    .on::<Number>(
+                        Listener::responder_sync(move |_, ()| Ok(Some(value)))
+                            .options(ListenerOptions::global()),
                     )
                     .unwrap();
             }
@@ -74,23 +73,25 @@ async fn main() {
         .spawn(PreparedPlugin::prepare(plugin, ()).unwrap())
         .await
         .unwrap();
-    let adapter = TsContext::root(host.clone());
+    let adapter = host.clone();
     adapter
-        .emit::<Notice>(EventRouting::GlobalOnly, ())
+        .with_event_routing(EventRouting::GlobalOnly)
+        .emit::<Notice>(())
         .unwrap();
     let first = order.lock().unwrap().clone();
     order.lock().unwrap().clear();
     adapter
-        .emit::<Notice>(EventRouting::GlobalOnly, ())
+        .with_event_routing(EventRouting::GlobalOnly)
+        .emit::<Notice>(())
         .unwrap();
     let second = order.lock().unwrap().clone();
     let result = serde_json::json!({
         "false_continues":!false.is_bailed(), "null_continues":!Option::<bool>::None.is_bailed(),
         "zero_bails":0_i64.is_bailed(),"empty_bails":"".is_bailed(),"nan_bails":f64::NAN.is_bailed(),
         "prepend_once_first":first,"prepend_once_second":second,
-        "serial_bool":adapter.serial::<Bool>(EventRouting::GlobalOnly,()).await.unwrap(),
-        "serial_zero":adapter.serial::<Number>(EventRouting::GlobalOnly,()).await.unwrap(),
-        "sync_bail_zero":adapter.bail::<Number>(EventRouting::GlobalOnly,()).unwrap().into_value().unwrap()
+        "serial_bool":adapter.with_event_routing(EventRouting::GlobalOnly).serial::<Bool>(()).await.unwrap(),
+        "serial_zero":adapter.with_event_routing(EventRouting::GlobalOnly).serial::<Number>(()).await.unwrap(),
+        "sync_bail_zero":adapter.with_event_routing(EventRouting::GlobalOnly).bail::<Number>(()).unwrap().into_value().unwrap()
     });
     handle.dispose().await.unwrap();
     println!("{result}");

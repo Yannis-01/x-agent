@@ -6,12 +6,12 @@
 
 ## 完整示例
 
-`plugin.rs`?
+`plugin.rs`：
 
 ```rust
 use cordis_rs::{
-    Context, DispatchError, Event, EventRouting, InjectSpec, Listener, ListenerOptions, Plugin,
-    PluginRunContext, ResourceError, Service,
+    Context, DispatchError, Event, InjectSpec, Listener, ListenerOptions, Plugin, PluginRunContext,
+    ResourceError, Service,
 };
 use std::{
     convert::Infallible,
@@ -36,7 +36,7 @@ impl Service for TickSource {
 
 impl TickSource {
     pub async fn emit(&self, context: &Context, value: usize) -> Result<(), DispatchError> {
-        context.emit::<Tick>(EventRouting::Broadcast, value)?;
+        context.emit::<Tick>(value)?;
         Ok(())
     }
 
@@ -45,7 +45,7 @@ impl TickSource {
         context: &PluginRunContext,
         listener: Listener<Tick>,
     ) -> Result<(), ResourceError> {
-        context.listen(ListenerOptions::global(), listener)?;
+        context.on(listener.options(ListenerOptions::global()))?;
         Ok(())
     }
 }
@@ -90,12 +90,12 @@ impl Plugin for EventsPlugin {
 }
 ```
 
-`main.rs`?
+`main.rs`：
 
 ```rust
 mod plugin;
 
-use cordis_rs::{EventRouting, PreparedPlugin, Runtime};
+use cordis_rs::{PreparedPlugin, Runtime};
 use plugin::{EventsPlugin, Tick, TickSource};
 use std::sync::{
     Arc,
@@ -119,7 +119,7 @@ async fn main() {
 
     fiber.dispose().await.unwrap();
     assert!(ctx.lookup_service::<TickSource>().is_err());
-    ctx.emit::<Tick>(EventRouting::Broadcast, 3).unwrap();
+    ctx.emit::<Tick>(3).unwrap();
     assert_eq!(counter.load(Ordering::SeqCst), 2);
     println!("disposed: 2");
 }
@@ -127,6 +127,6 @@ async fn main() {
 
 ## 运行与验收
 
-在仓库根目录执行 `cargo run --locked -p codeagent-plugin-tutorial --example events`。预期依次输出 `active: 2` 和 `disposed: 2`。插件在 `apply` 用 `ctx.listen` 注册观察者，调用方用 `emit` 发送 `2`；卸载后再发送 `3`，计数不变，证明监听已撤回。
+在仓库根目录执行 `cargo run --locked -p codeagent-plugin-tutorial --example events`。预期依次输出 `active: 2` 和 `disposed: 2`。插件在 `apply` 用 `ctx.on(listener.options(...))` 注册监听，调用方用 `emit` 发送 `2`；卸载后再发送 `3`，计数不变，证明监听已撤回。
 
 全局监听仅方便示例。生产中应根据事件作用域选择路由，不能用监听器替代工具审批。自行启动的任务也不会自动随监听器清理。

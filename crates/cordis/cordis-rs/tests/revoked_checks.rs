@@ -115,9 +115,9 @@ async fn listen_case(any: bool, once: bool) {
                         slot.get().unwrap().request_dispose();
                     }
                     nested
-                        .listen::<Probe>(
-                            ListenerOptions::global(),
-                            Listener::observer_sync(|_, _| Ok(())),
+                        .on::<Probe>(
+                            Listener::observer_sync(|_, _| Ok(()))
+                                .options(ListenerOptions::global()),
                         )
                         .map_err(CallbackError::with_source)?;
                 }
@@ -138,9 +138,8 @@ async fn listen_case(any: bool, once: bool) {
                     slot.get().unwrap().request_dispose();
                 }
                 nested
-                    .listen::<Probe>(
-                        ListenerOptions::global(),
-                        Listener::observer_sync(|_, _| Ok(())),
+                    .on::<Probe>(
+                        Listener::observer_sync(|_, _| Ok(())).options(ListenerOptions::global()),
                     )
                     .map_err(CallbackError::with_source)?;
                 Ok(request)
@@ -149,11 +148,8 @@ async fn listen_case(any: bool, once: bool) {
         .unwrap()
     };
     handle.set(effect.clone()).unwrap();
-    ctx.listen::<Probe>(
-        ListenerOptions::global(),
-        Listener::observer_sync(|_, _| Ok(())),
-    )
-    .unwrap();
+    ctx.on::<Probe>(Listener::observer_sync(|_, _| Ok(())).options(ListenerOptions::global()))
+        .unwrap();
     assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 1);
     tokio::time::timeout(Duration::from_secs(2), effect.dispose())
         .await

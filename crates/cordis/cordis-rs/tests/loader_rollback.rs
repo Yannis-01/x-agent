@@ -59,7 +59,7 @@ impl Plugin for Fixture {
                         Ok::<_, Infallible>(())
                     })
                     .unwrap();
-                scope.publish(Arc::new(Store)).unwrap();
+                scope.provide(Arc::new(Store)).unwrap();
             }
             "blocking" => {
                 self.entered.notify_one();

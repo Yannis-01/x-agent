@@ -17,7 +17,7 @@ async fn provider(runtime: &core::Runtime) -> core::FiberHandle {
     let p = FunctionPlugin::new(
         "source",
         |ctx: core::PluginRunContext, _: Arc<()>| async move {
-            ctx.publish(Arc::new(Gate)).unwrap();
+            ctx.provide(Arc::new(Gate)).unwrap();
             Ok::<_, Infallible>(())
         },
     );
@@ -117,7 +117,7 @@ async fn pending_effects_and_nested_groups_survive_reapply_until_next_unload() {
         old.defer("old", || async { Ok::<_, Infallible>(()) })
             .is_err()
     );
-    assert!(old.publish(Arc::new(Gate)).is_err());
+    assert!(old.provide(Arc::new(Gate)).is_err());
     assert!(old.spawn_task(async {}).is_err());
     let again = provider(&runtime).await;
     reapplied(&fiber, &contexts).await;

@@ -47,7 +47,7 @@ async fn scope(context: Context) -> (FiberHandle, PluginRunContext) {
 async fn a_common_check_reads_event_metadata_and_replaces_only_a_matching_callback_type() {
     let runtime = Runtime::new(tokio::runtime::Handle::current());
     let root = runtime.context();
-    let (owner, target) = scope(root.clone().with_extension(9u32)).await;
+    let (owner, target) = scope(root.clone().extend(9u32)).await;
     let seen = Arc::new(Mutex::new(Vec::new()));
     let recorded = seen.clone();
     let expected = owner.id();
@@ -75,15 +75,14 @@ async fn a_common_check_reads_event_metadata_and_replaces_only_a_matching_callba
         })
         .unwrap();
     target
-        .listen::<Ping>(
-            ListenerOptions::global(),
-            Listener::observer_sync(|_, _| panic!("replaced callback")),
+        .on::<Ping>(
+            Listener::observer_sync(|_, _| panic!("replaced callback"))
+                .options(ListenerOptions::global()),
         )
         .unwrap();
     target
-        .listen::<Text>(
-            ListenerOptions::global(),
-            Listener::responder_sync(|_, value| Ok(Some(value))),
+        .on::<Text>(
+            Listener::responder_sync(|_, value| Ok(Some(value))).options(ListenerOptions::global()),
         )
         .unwrap();
     assert_eq!(
@@ -139,10 +138,7 @@ async fn common_and_typed_registration_checks_share_priority_and_updated_options
         })
         .unwrap();
     target
-        .listen::<Ping>(
-            ListenerOptions::global(),
-            Listener::observer_sync(|_, _| Ok(())),
-        )
+        .on::<Ping>(Listener::observer_sync(|_, _| Ok(())).options(ListenerOptions::global()))
         .unwrap();
     assert_eq!(*order.lock().unwrap(), [1, 2, 3]);
     owner.dispose().await.unwrap();
@@ -158,10 +154,7 @@ async fn replacing_a_listener_with_another_event_type_preserves_the_type_error()
         })
         .unwrap();
     let error = target
-        .listen::<Ping>(
-            ListenerOptions::global(),
-            Listener::observer_sync(|_, _| Ok(())),
-        )
+        .on::<Ping>(Listener::observer_sync(|_, _| Ok(())).options(ListenerOptions::global()))
         .unwrap_err();
     let ResourceError::ListenerPolicy(ListenerRegistrationError::Rejected(error)) = error else {
         panic!("wrong error")
@@ -198,17 +191,12 @@ async fn a_common_check_cannot_replay_a_registration_from_another_event() {
         .unwrap();
     assert!(
         target
-            .listen::<Ping>(
-                ListenerOptions::global(),
-                Listener::observer_sync(|_, _| Ok(()))
-            )
+            .on::<Ping>(Listener::observer_sync(|_, _| Ok(())).options(ListenerOptions::global()))
             .is_err()
     );
     assert!(matches!(
-        target.listen::<Text>(
-            ListenerOptions::global(),
-            Listener::observer_sync(|_, _| Ok(()))
-        ),
+        target
+            .on::<Text>(Listener::observer_sync(|_, _| Ok(())).options(ListenerOptions::global())),
         Err(ResourceError::ListenerPolicy(
             ListenerRegistrationError::WrongRequest
         ))
@@ -243,16 +231,10 @@ async fn scoped_registration_checks_skip_sibling_plugins() {
         })
         .unwrap();
     child
-        .listen::<Ping>(
-            ListenerOptions::global(),
-            Listener::observer_sync(|_, _| Ok(())),
-        )
+        .on::<Ping>(Listener::observer_sync(|_, _| Ok(())).options(ListenerOptions::global()))
         .unwrap();
     sibling
-        .listen::<Text>(
-            ListenerOptions::global(),
-            Listener::observer_sync(|_, _| Ok(())),
-        )
+        .on::<Text>(Listener::observer_sync(|_, _| Ok(())).options(ListenerOptions::global()))
         .unwrap();
     assert_eq!(calls.load(Ordering::Relaxed), 1);
     inside.dispose().await.unwrap();
@@ -273,16 +255,10 @@ async fn once_is_consumed_by_the_first_registration_of_any_event_type() {
         })
         .unwrap();
     target
-        .listen::<Ping>(
-            ListenerOptions::global(),
-            Listener::observer_sync(|_, _| Ok(())),
-        )
+        .on::<Ping>(Listener::observer_sync(|_, _| Ok(())).options(ListenerOptions::global()))
         .unwrap();
     target
-        .listen::<Text>(
-            ListenerOptions::global(),
-            Listener::observer_sync(|_, _| Ok(())),
-        )
+        .on::<Text>(Listener::observer_sync(|_, _| Ok(())).options(ListenerOptions::global()))
         .unwrap();
     assert_eq!(calls.load(Ordering::Relaxed), 1);
     tokio::time::timeout(Duration::from_secs(2), async {
@@ -313,10 +289,8 @@ async fn retirement_removes_the_common_registration_check_and_waits_for_a_runnin
         .unwrap();
     let issuing = target.clone();
     let active = tokio::task::spawn_blocking(move || {
-        issuing.listen::<Ping>(
-            ListenerOptions::global(),
-            Listener::observer_sync(|_, _| Ok(())),
-        )
+        issuing
+            .on::<Ping>(Listener::observer_sync(|_, _| Ok(())).options(ListenerOptions::global()))
     });
     entered.await.unwrap();
     guardian.request_retire();
@@ -329,10 +303,7 @@ async fn retirement_removes_the_common_registration_check_and_waits_for_a_runnin
     .unwrap();
     assert!(guardian.dispose_report().is_none());
     target
-        .listen::<Text>(
-            ListenerOptions::global(),
-            Listener::observer_sync(|_, _| Ok(())),
-        )
+        .on::<Text>(Listener::observer_sync(|_, _| Ok(())).options(ListenerOptions::global()))
         .unwrap();
     released.send(()).unwrap();
     active.await.unwrap().unwrap();
@@ -370,19 +341,13 @@ async fn loading_and_failed_plugins_do_not_publish_common_registration_checks() 
     });
     entered.notified().await;
     target
-        .listen::<Ping>(
-            ListenerOptions::global(),
-            Listener::observer_sync(|_, _| Ok(())),
-        )
+        .on::<Ping>(Listener::observer_sync(|_, _| Ok(())).options(ListenerOptions::global()))
         .unwrap();
     resume.notify_one();
     let failed = mounting.await.unwrap();
     assert_eq!(failed.state().state, FiberState::Failed);
     target
-        .listen::<Text>(
-            ListenerOptions::global(),
-            Listener::observer_sync(|_, _| Ok(())),
-        )
+        .on::<Text>(Listener::observer_sync(|_, _| Ok(())).options(ListenerOptions::global()))
         .unwrap();
     failed.dispose().await.unwrap();
     owner.dispose().await.unwrap();

@@ -1,6 +1,6 @@
 use cordis_rs::{
-    Context, Event, EventRouting, Listener, ListenerOptions, PluginRunContext, PreparedPlugin,
-    Runtime, sdk::FunctionPlugin,
+    Context, Event, Listener, ListenerOptions, PluginRunContext, PreparedPlugin, Runtime,
+    sdk::FunctionPlugin,
 };
 use std::{
     convert::Infallible,
@@ -41,16 +41,16 @@ async fn scope(root: &Context) -> (cordis_rs::FiberHandle, PluginRunContext) {
 async fn inventory_preserves_registration_context_and_never_claims_once_callbacks() {
     let runtime = Runtime::new(tokio::runtime::Handle::current());
     let root = runtime.context();
-    let (owner, ctx) = scope(&root.with_extension(String::from("inspector-view"))).await;
+    let (owner, ctx) = scope(&root.extend(String::from("inspector-view"))).await;
     let hits = Arc::new(AtomicUsize::new(0));
     let calls = hits.clone();
     let once = ctx
-        .listen::<Message>(
-            ListenerOptions::global().once(),
+        .on::<Message>(
             Listener::observer_sync(move |_, _| {
                 calls.fetch_add(1, Ordering::SeqCst);
                 Ok(())
-            }),
+            })
+            .options(ListenerOptions::global().once()),
         )
         .unwrap();
     ctx.on_dispatch::<Message, _>(ListenerOptions::global(), Ok)
@@ -77,8 +77,7 @@ async fn inventory_preserves_registration_context_and_never_claims_once_callback
     assert_eq!(hits.load(Ordering::SeqCst), 0);
     assert_eq!(root.event_listeners().len(), 4);
     assert_eq!(hits.load(Ordering::SeqCst), 0);
-    root.emit_now::<Message>(EventRouting::Broadcast, ())
-        .unwrap();
+    root.emit::<Message>(()).unwrap();
     assert_eq!(hits.load(Ordering::SeqCst), 1);
     assert_eq!(root.event_listeners().len(), 3);
     assert_eq!(old.len(), 4);
@@ -93,11 +92,8 @@ async fn namespace_and_private_startup_metadata_remain_isolated() {
     let ns = root.new_event_namespace();
     let local = root.with_event_namespace(ns).unwrap();
     let (owner, ctx) = scope(&local).await;
-    ctx.listen::<Message>(
-        ListenerOptions::global(),
-        Listener::observer_sync(|_, _| Ok(())),
-    )
-    .unwrap();
+    ctx.on::<Message>(Listener::observer_sync(|_, _| Ok(())).options(ListenerOptions::global()))
+        .unwrap();
     assert!(root.event_listeners().is_empty());
     assert_eq!(local.event_listeners().len(), 1);
     let (send, receive) = tokio::sync::oneshot::channel();
@@ -110,9 +106,9 @@ async fn namespace_and_private_startup_metadata_remain_isolated() {
                     FunctionPlugin::new(
                         "private-listener",
                         move |ctx: PluginRunContext, _: Arc<()>| {
-                            ctx.listen::<Message>(
-                                ListenerOptions::global(),
-                                Listener::observer_sync(|_, _| Ok(())),
+                            ctx.on::<Message>(
+                                Listener::observer_sync(|_, _| Ok(()))
+                                    .options(ListenerOptions::global()),
                             )
                             .unwrap();
                             sender

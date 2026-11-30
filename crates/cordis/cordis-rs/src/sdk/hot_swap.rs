@@ -95,15 +95,6 @@ impl Drop for Inner {
         }
     }
 }
-struct Candidate(Option<FiberHandle>);
-impl Drop for Candidate {
-    fn drop(&mut self) {
-        if let Some(fiber) = &self.0 {
-            fiber.request_dispose();
-        }
-    }
-}
-
 /// A hot-swappable *single service* route. Each candidate gets a private realm
 /// for S, and must settle Active and publish S before the route can change.
 /// A change commits routing, then retires the old provider asynchronously.
@@ -256,7 +247,7 @@ impl<S: Service> ServiceSlot<S> {
             }
             None => view.spawn(prepared).await?,
         };
-        let mut candidate = Candidate(Some(fiber));
+        let mut candidate = crate::lifecycle::PendingAdoption(Some(fiber));
         let snapshot = candidate.0.as_ref().unwrap().state();
         if snapshot.state != FiberState::Active {
             return Err(SwapError::Candidate {

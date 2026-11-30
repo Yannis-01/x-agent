@@ -101,6 +101,12 @@ impl From<DispatchArgumentError> for CallbackError {
 
 /// Common registration checks retain the actual event and callback types.
 pub struct AnyListenerRegistration {
+    owner: crate::PluginRunContext,
+    wrap: fn(
+        Box<dyn Any + Send + Sync>,
+        crate::event::interceptor::Interceptor,
+        bool,
+    ) -> Box<dyn Any + Send + Sync>,
     seal: Arc<()>,
     context: Context,
     name: &'static str,
@@ -109,8 +115,47 @@ pub struct AnyListenerRegistration {
     listener: Box<dyn Any + Send + Sync>,
     kind: ListenerKind,
     options: ListenerOptions,
+    takeover: Option<crate::EffectHandle>,
 }
 impl AnyListenerRegistration {
+    pub fn owner(&self) -> &crate::PluginRunContext {
+        &self.owner
+    }
+    pub(crate) fn event_type_id(&self) -> TypeId {
+        self.event_type
+    }
+    pub fn wrap_async<F, Fut>(mut self, interceptor: F) -> Self
+    where
+        F: Fn(crate::ListenerCall) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = Result<crate::ListenerResult, CallbackError>>
+            + Send
+            + 'static,
+    {
+        self.listener = (self.wrap)(
+            self.listener,
+            Arc::new(move |call| Ok(crate::ListenerResult::Pending(Box::pin(interceptor(call))))),
+            true,
+        );
+        self.kind = match self.kind {
+            ListenerKind::SyncCallback => ListenerKind::Callback,
+            ListenerKind::SyncObserver => ListenerKind::Observer,
+            ListenerKind::SyncResponder => ListenerKind::Responder,
+            kind => kind,
+        };
+        self
+    }
+    /// Wrap a callback without knowing its event type. Keep sync listeners sync;
+    /// use ListenerResult::Pending when wrapping an async result.
+    pub fn wrap(
+        mut self,
+        interceptor: impl Fn(crate::ListenerCall) -> Result<crate::ListenerResult, CallbackError>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        self.listener = (self.wrap)(self.listener, Arc::new(interceptor), false);
+        self
+    }
     pub fn event_name(&self) -> &'static str {
         self.name
     }
@@ -133,6 +178,10 @@ impl AnyListenerRegistration {
         self.options = options;
         self
     }
+    pub fn takeover(mut self, disposer: crate::EffectHandle) -> Self {
+        self.takeover = Some(disposer);
+        self
+    }
     pub fn with_listener<E: Event>(
         mut self,
         listener: Listener<E>,
@@ -151,15 +200,32 @@ impl AnyListenerRegistration {
         self.seal.clone()
     }
     pub(crate) fn from_typed<E: Event>(request: ListenerRegistration<E>) -> Self {
+        fn wrap<E: Event>(
+            listener: Box<dyn Any + Send + Sync>,
+            interceptor: crate::event::interceptor::Interceptor,
+            asynchronous: bool,
+        ) -> Box<dyn Any + Send + Sync> {
+            let listener = listener
+                .downcast::<Listener<E>>()
+                .expect("registration event type");
+            Box::new(if asynchronous {
+                listener.intercepted_async(interceptor)
+            } else {
+                listener.intercepted(interceptor)
+            })
+        }
         Self {
+            wrap: wrap::<E>,
             seal: request.seal,
             context: request.context,
+            owner: request.owner,
             name: E::NAME,
             event_type: TypeId::of::<E>(),
             event_type_name: type_name::<E>(),
             kind: request.listener.kind(),
             listener: Box::new(request.listener),
             options: request.options,
+            takeover: request.takeover,
         }
     }
     pub(crate) fn into_typed<E: Event>(
@@ -175,8 +241,10 @@ impl AnyListenerRegistration {
         Ok(ListenerRegistration {
             seal: self.seal,
             context: self.context,
+            owner: self.owner,
             listener: *listener,
             options: self.options,
+            takeover: self.takeover,
         })
     }
 }
@@ -199,26 +267,6 @@ impl From<ListenerReplacementError> for CallbackError {
         Self::with_source(error)
     }
 }
-type RegistrationCheck =
-    dyn Fn(AnyListenerRegistration) -> Result<AnyListenerRegistration, CallbackError> + Send + Sync;
-#[derive(Clone)]
-pub(crate) struct AnyListenerPolicy(Arc<RegistrationCheck>);
-impl AnyListenerPolicy {
-    pub(crate) fn new(
-        check: impl Fn(AnyListenerRegistration) -> Result<AnyListenerRegistration, CallbackError>
-        + Send
-        + Sync
-        + 'static,
-    ) -> Self {
-        Self(Arc::new(check))
-    }
-    pub(crate) fn run(
-        &self,
-        request: AnyListenerRegistration,
-    ) -> Result<AnyListenerRegistration, CallbackError> {
-        (self.0)(request)
-    }
-}
 pub(crate) struct AnyListenerEvent;
 impl Event for AnyListenerEvent {
     const NAME: &'static str = "<all listener registrations>";
@@ -226,25 +274,6 @@ impl Event for AnyListenerEvent {
     type Output = ();
 }
 
-type Check = dyn Fn(AnyDispatchRequest) -> Result<AnyDispatchRequest, CallbackError> + Send + Sync;
-#[derive(Clone)]
-pub(crate) struct AnyDispatchPolicy(Arc<Check>);
-impl AnyDispatchPolicy {
-    pub(crate) fn new(
-        check: impl Fn(AnyDispatchRequest) -> Result<AnyDispatchRequest, CallbackError>
-        + Send
-        + Sync
-        + 'static,
-    ) -> Self {
-        Self(Arc::new(check))
-    }
-    pub(crate) fn run(
-        &self,
-        request: AnyDispatchRequest,
-    ) -> Result<AnyDispatchRequest, CallbackError> {
-        (self.0)(request)
-    }
-}
 pub(crate) struct AnyDispatchEvent;
 impl Event for AnyDispatchEvent {
     const NAME: &'static str = "<all event dispatches>";

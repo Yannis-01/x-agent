@@ -1,7 +1,7 @@
 //! Demonstrates the same ordinary Plugin through direct mounting and Loader HMR.
 use cordis_loader::{BuildSpec, LoaderConfig, LoaderPlugin, PluginLoader};
 use cordis_plugin_example_contracts::{GreetingRequested, GreetingService};
-use cordis_rs::{EventRouting, PreparedPlugin, Runtime};
+use cordis_rs::{EventRouting, Runtime};
 use serde_json::json;
 use std::{
     path::{Path, PathBuf},
@@ -130,7 +130,7 @@ fn name(&self)->&str{"novel-provider"}
 fn inject(&self,_:&())->cordis_rs::InjectSpec{cordis_rs::InjectSpec::none()}
 fn prepare(&self,_:())->Result<(),std::io::Error>{Ok(())}
 async fn apply(&self,ctx:PluginRunContext,_:&())->Result<(),std::io::Error>{
-ctx.publish(std::sync::Arc::new(never_seen_contracts::Novel(std::sync::Arc::new(||"novel-v1".into())))).map_err(std::io::Error::other)?;Ok(())}
+ctx.provide(std::sync::Arc::new(never_seen_contracts::Novel(std::sync::Arc::new(||"novel-v1".into())))).map_err(std::io::Error::other)?;Ok(())}
 }
 "#).unwrap();
     std::fs::write(
@@ -146,8 +146,8 @@ fn name(&self)->&str{"novel-consumer"}
 fn prepare(&self,_:())->Result<(),std::io::Error>{Ok(())}
 fn inject(&self,_:&())->InjectSpec{InjectSpec::none().require::<never_seen_contracts::Novel>()}
 async fn apply(&self,ctx:PluginRunContext,_:&())->Result<(),std::io::Error>{
-let novel=ctx.service::<never_seen_contracts::Novel>().map_err(std::io::Error::other)?;
-ctx.publish(std::sync::Arc::new(cordis_plugin_example_contracts::GreetingService(std::sync::Arc::new(move |_|Ok((novel.0)()))))).map_err(std::io::Error::other)?;Ok(())}
+let novel=ctx.get::<never_seen_contracts::Novel>().map_err(std::io::Error::other)?;
+ctx.provide(std::sync::Arc::new(cordis_plugin_example_contracts::GreetingService(std::sync::Arc::new(move |_|novel.call(|value,_|(value.0)()).map_err(|error|error.to_string()))))).map_err(std::io::Error::other)?;Ok(())}
 }
 "#).unwrap();
     let spec = |name: &str| BuildSpec {
@@ -172,23 +172,20 @@ async fn main() {
     let root = runtime.context();
     let pid = std::process::id();
     let ordinary = root
-        .spawn(
-            PreparedPlugin::prepare(
-                cordis_plugin_example::plugin(),
-                cordis_plugin_example::GreetingConfig {
-                    prefix: "direct".into(),
-                    cleanup: None,
-                    fail_apply: false,
-                },
-            )
-            .unwrap(),
+        .plugin(
+            cordis_plugin_example::plugin(),
+            cordis_plugin_example::GreetingConfig {
+                prefix: "direct".into(),
+                cleanup: None,
+                fail_apply: false,
+            },
         )
         .await
         .unwrap();
     current(&root, "v1: direct world").await;
     ordinary.dispose().await.unwrap();
     let owner = root
-        .spawn(PreparedPlugin::prepare(LoaderPlugin, LoaderConfig::new(directory.clone())).unwrap())
+        .plugin(LoaderPlugin, LoaderConfig::new(directory.clone()))
         .await
         .unwrap();
     let loader = root.lookup_service::<PluginLoader>().unwrap();
@@ -228,8 +225,17 @@ async fn main() {
     };
     // Building is allowed while the old lease is retained. Waiting for the
     // replacement is done only after releasing that lease.
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    assert_eq!((lease.0)("world").unwrap(), "v1: hello world");
+    tokio::time::timeout(Duration::from_secs(240), async {
+        while root.lookup_service::<GreetingService>().is_ok() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("old provider entered retirement");
+    assert_eq!(
+        lease.call(|service| (service.0)("world")).unwrap(),
+        "v1: hello world"
+    );
     drop(lease);
     replacement.await.unwrap().unwrap();
     current(&root, "v2: hello world").await;

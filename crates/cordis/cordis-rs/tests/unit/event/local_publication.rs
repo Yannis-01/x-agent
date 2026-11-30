@@ -1,7 +1,7 @@
 use super::EventStore;
 use crate::{
     Event, EventRouting, Listener, ListenerOptions, PluginRunContext, PreparedPlugin, Runtime,
-    event::{AnyDispatchPolicy, AnyListenerPolicy},
+    event::policy::{AnyDispatchPolicy, AnyListenerPolicy},
     sdk::FunctionPlugin,
 };
 use std::{
@@ -60,7 +60,7 @@ async fn committing_between_private_and_public_snapshots_never_duplicates_callba
         )
         .unwrap();
     let dispatch = store
-        .prepare_any_dispatch_policy(
+        .prepare_policy(
             0,
             &root,
             owner.id(),
@@ -70,7 +70,7 @@ async fn committing_between_private_and_public_snapshots_never_duplicates_callba
         )
         .unwrap();
     let registration = store
-        .prepare_any_listener_policy(
+        .prepare_policy(
             0,
             &root,
             owner.id(),

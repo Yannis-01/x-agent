@@ -20,8 +20,7 @@ async fn recorder(
                     move |ctx: PluginRunContext, _: Arc<()>| {
                         let seen = seen.clone();
                         async move {
-                            ctx.listen::<InternalStatus>(
-                                ListenerOptions::global(),
+                            ctx.on::<InternalStatus>(
                                 Listener::observer_sync(move |_, change: StatusChange| {
                                     // Re-enter the runtime while notified: the state/catalog locks must be free.
                                     assert_eq!(
@@ -30,7 +29,8 @@ async fn recorder(
                                     );
                                     seen.lock().unwrap().push(change);
                                     Ok(())
-                                }),
+                                })
+                                .options(ListenerOptions::global()),
                             )
                             .unwrap();
                             Ok::<_, Infallible>(())
@@ -158,7 +158,7 @@ async fn pending_activation_dependency_loss_and_apply_failure_are_notified() {
                 FunctionPlugin::new(
                     "dependency",
                     |ctx: PluginRunContext, _: Arc<()>| async move {
-                        ctx.publish(Arc::new(Dependency)).unwrap();
+                        ctx.provide(Arc::new(Dependency)).unwrap();
                         Ok::<_, Infallible>(())
                     },
                 ),
@@ -214,16 +214,16 @@ async fn listener_errors_and_panics_do_not_break_lifecycle_or_later_listeners() 
                 FunctionPlugin::new(
                     "bad-status-listener",
                     |ctx: PluginRunContext, _: Arc<()>| async move {
-                        ctx.listen::<InternalStatus>(
-                            ListenerOptions::global(),
+                        ctx.on::<InternalStatus>(
                             Listener::observer_sync(|_, _| {
                                 Err(cordis_rs::CallbackError::new("listener failed"))
-                            }),
+                            })
+                            .options(ListenerOptions::global()),
                         )
                         .unwrap();
-                        ctx.listen::<InternalStatus>(
-                            ListenerOptions::global(),
-                            Listener::observer_sync(|_, _| panic!("listener panic")),
+                        ctx.on::<InternalStatus>(
+                            Listener::observer_sync(|_, _| panic!("listener panic"))
+                                .options(ListenerOptions::global()),
                         )
                         .unwrap();
                         Ok::<_, Infallible>(())
@@ -278,8 +278,7 @@ async fn async_listeners_keep_the_notified_snapshot_after_the_instance_moves_on(
                         let (release, complete, output) =
                             (release.clone(), complete.clone(), output.clone());
                         async move {
-                            ctx.listen::<InternalStatus>(
-                                ListenerOptions::global(),
+                            ctx.on::<InternalStatus>(
                                 Listener::observer(move |_, change: StatusChange| {
                                     let (release, complete, output) =
                                         (release.clone(), complete.clone(), output.clone());
@@ -296,7 +295,8 @@ async fn async_listeners_keep_the_notified_snapshot_after_the_instance_moves_on(
                                         }
                                         Ok(())
                                     }
-                                }),
+                                })
+                                .options(ListenerOptions::global()),
                             )
                             .unwrap();
                             Ok::<_, Infallible>(())

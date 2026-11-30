@@ -162,9 +162,9 @@ class ApiReferenceTests(unittest.TestCase):
                 self.assertTrue((root / "docs/rust-cordis-api" / link.split("#")[0]).resolve().is_file(), link)
 
     def test_author_view_keeps_managed_calls_and_omits_host_directory_access(self):
-        for identity in ["Plugin::apply", "PluginRunContext::service", "PluginRunContext::on", "PluginRunContext::once", "PluginRunContext::plugin", "PluginRunContext::effect", "Context::serial", "Context::dispatch", "Context::emit", "Context::waterfall"]:
+        for identity in ["Plugin::apply", "PluginRunContext::get", "PluginRunContext::on", "PluginRunContext::once", "PluginRunContext::plugin", "PluginRunContext::effect", "PluginRunContext::effect_named", "Listener::options", "Context::with_event_routing", "Context::serial", "Context::dispatch", "Context::emit", "Context::waterfall"]:
             self.assertTrue(reference.is_author_api(identity), identity)
-        for identity in ["Runtime::new", "Context::lookup_service", "Context::peek_service", "Context::spawn", "loader::__runtime_identity", "PluginRunContext::listen", "PluginRunContext::mount", "Context::select", "Context::emit_now"]:
+        for identity in ["Runtime::new", "Context::lookup_service", "Context::peek_service", "Context::spawn", "loader::__runtime_identity", "PluginRunContext::service_snapshot", "PluginRunContext::mount", "Context::select", "EventDispatch::emit_now"]:
             self.assertFalse(reference.is_author_api(identity), identity)
 
     def test_example_regions_distinguish_immediate_emit_and_awaited_parallel(self):
@@ -215,6 +215,22 @@ class ApiReferenceTests(unittest.TestCase):
             (native / 'new.rs').write_bytes(b'pub struct Added;\n')
             with self.assertRaisesRegex(ValueError, 'Native source changed'):
                 review.check_reviewed_sources(self.root)
+
+    def test_author_guide_uses_optional_defaults_without_retired_aliases(self):
+        sections = [section for module in reference.MODULES for section in module["sections"]]
+        operations = [code for section in sections for _, code, _ in section.get("operations", [])]
+        self.assertIn("ctx.on::<E>(Listener::sync(callback))", operations)
+        self.assertIn("ctx.effect(|ctx| Ok(disposer))", operations)
+        self.assertIn("ctx.with_event_routing(routing).parallel::<E>(args).await", operations)
+        for retired in ["ctx.listen", "ctx.publish", "ctx.service_ref", "ctx.with_extension"]:
+            self.assertFalse(any(retired in code for code in operations), retired)
+        self.assertNotIn("compat", {module["id"] for module in reference.MODULES})
+
+    def test_language_adapters_only_link_confirmed_ts_purposes(self):
+        links = {identity: entry["ts"] for entry in reference.TS_LINKS for identity in entry["rust"]}
+        self.assertEqual(links["Listener::options"][0][0], "ctx.on 的 options")
+        self.assertEqual(links["PluginRunContext::effect_named"][0][0], "ctx.effect 的可选 label")
+        self.assertNotIn("Context::with_event_routing", links)
 
 
 if __name__ == "__main__":

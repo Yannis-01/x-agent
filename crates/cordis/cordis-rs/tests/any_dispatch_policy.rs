@@ -76,15 +76,13 @@ async fn a_shared_check_reads_different_argument_types_and_interleaves_with_type
         })
         .unwrap();
     scope
-        .listen::<Ping>(
-            ListenerOptions::global(),
-            Listener::responder_sync(|_, value| Ok(Some(value))),
+        .on::<Ping>(
+            Listener::responder_sync(|_, value| Ok(Some(value))).options(ListenerOptions::global()),
         )
         .unwrap();
     scope
-        .listen::<Text>(
-            ListenerOptions::global(),
-            Listener::responder_sync(|_, value| Ok(Some(value))),
+        .on::<Text>(
+            Listener::responder_sync(|_, value| Ok(Some(value))).options(ListenerOptions::global()),
         )
         .unwrap();
     assert_eq!(
@@ -194,9 +192,8 @@ async fn the_internal_all_event_registration_never_reserves_a_user_event_name() 
         })
         .unwrap();
     scope
-        .listen::<PolicyLikeName>(
-            ListenerOptions::global(),
-            Listener::responder_sync(|_, value| Ok(Some(value))),
+        .on::<PolicyLikeName>(
+            Listener::responder_sync(|_, value| Ok(Some(value))).options(ListenerOptions::global()),
         )
         .unwrap();
     assert_eq!(
@@ -303,7 +300,7 @@ async fn recursion_across_different_events_is_rejected_and_the_check_keeps_its_o
                 Err(LifecycleError::RecursiveWait)
             ));
             assert!(matches!(
-                nested.emit_now::<Text>(EventRouting::Broadcast, "recursive".into()),
+                nested.emit::<Text>("recursive".into()),
                 Err(DispatchError::Check {
                     reason: DispatchCheckError::Recursive,
                     ..
@@ -346,8 +343,7 @@ async fn retirement_withdraws_the_all_event_index_and_waits_for_inflight_checks(
         })
         .unwrap();
     let issuing = root.clone();
-    let active =
-        tokio::task::spawn_blocking(move || issuing.emit_now::<Ping>(EventRouting::Broadcast, 1));
+    let active = tokio::task::spawn_blocking(move || issuing.emit::<Ping>(1));
     entered.await.unwrap();
     owner.request_retire();
     tokio::time::timeout(Duration::from_secs(2), async {

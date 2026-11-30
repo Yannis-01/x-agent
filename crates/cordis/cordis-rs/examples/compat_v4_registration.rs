@@ -69,19 +69,19 @@ async fn main() {
                             for value in [1, 2] {
                                 let ordered = ordered.clone();
                                 scope
-                                    .listen::<Notice>(
-                                        ListenerOptions::global(),
+                                    .on::<Notice>(
                                         Listener::observer_sync(move |_, ()| {
                                             ordered.lock().unwrap().push(value);
                                             Ok(())
-                                        }),
+                                        })
+                                        .options(ListenerOptions::global()),
                                     )
                                     .unwrap();
                             }
                             *denied.lock().unwrap() = scope
-                                .listen::<Rejected>(
-                                    ListenerOptions::global(),
-                                    Listener::observer_sync(|_, ()| Ok(())),
+                                .on::<Rejected>(
+                                    Listener::observer_sync(|_, ()| Ok(()))
+                                        .options(ListenerOptions::global()),
                                 )
                                 .is_err();
                             Ok::<_, Infallible>(())
@@ -94,8 +94,7 @@ async fn main() {
         )
         .await
         .unwrap();
-    root.emit_now::<Notice>(EventRouting::Broadcast, ())
-        .unwrap();
+    root.emit::<Notice>(()).unwrap();
     let absent = root
         .select::<Rejected>(EventRouting::Broadcast)
         .unwrap()

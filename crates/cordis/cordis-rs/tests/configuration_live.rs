@@ -158,8 +158,8 @@ async fn keep_preserves_generation_when_only_dependency_order_changes_and_still_
     let provider = cordis_rs::sdk::FunctionPlugin::new(
         "services",
         |ctx: PluginRunContext, _: Arc<()>| async move {
-            ctx.publish(Arc::new(First)).unwrap();
-            ctx.publish(Arc::new(Second)).unwrap();
+            ctx.provide(Arc::new(First)).unwrap();
+            ctx.provide(Arc::new(Second)).unwrap();
             Ok::<_, Infallible>(())
         },
     );

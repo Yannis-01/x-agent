@@ -93,7 +93,7 @@ async fn named_modules_config_groups_updates_and_parent_cleanup_work_together() 
                             .apply(&ctx, &modules)
                             .await
                             .map_err(std::io::Error::other)?;
-                        ctx.publish(Arc::new(live)).map_err(std::io::Error::other)?;
+                        ctx.provide(Arc::new(live)).map_err(std::io::Error::other)?;
                         Ok::<_, std::io::Error>(())
                     }
                 }),

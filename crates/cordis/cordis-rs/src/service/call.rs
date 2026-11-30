@@ -67,6 +67,27 @@ impl<S: Service> Clone for ServiceRef<S> {
     }
 }
 impl<S: Service> ServiceRef<S> {
+    /// Replace the visible value while retaining its exact provider and caller.
+    pub fn with_value(mut self, value: Arc<S>) -> Self {
+        self.value = value;
+        self
+    }
+    pub(crate) fn value_snapshot(&self) -> Arc<S> {
+        self.value.clone()
+    }
+    pub(crate) fn for_caller(mut self, caller: Context) -> Self {
+        self.generation = caller.access.as_ref().map(|access| access.generation());
+        self.caller = caller;
+        self
+    }
+    pub(crate) fn into_lease(self) -> Result<super::ServiceLease<S>, ServiceLookupError> {
+        self.check()?;
+        Ok(super::ServiceLease::snapshot(
+            self.value,
+            self.publication.pin()?,
+            self.provider,
+        ))
+    }
     pub(crate) fn new(
         publication: super::Publication,
         caller: Context,
@@ -197,12 +218,8 @@ impl<S: InterceptedService> ServiceRef<S> {
 }
 
 impl Context {
-    pub fn service_ref<S: Service>(&self) -> Result<ServiceRef<S>, ServiceLookupError> {
-        ServiceRef::new(
-            self.service_publication::<S>()?,
-            self.clone(),
-            self.access.as_ref().map(|access| access.generation()),
-        )
+    pub fn get<S: Service>(&self) -> Result<ServiceRef<S>, ServiceLookupError> {
+        super::control::get::<S>(self)
     }
     pub fn with_service_intercept<S: InterceptedService>(&self, value: S::Intercept) -> Self {
         self.with_intercept::<S>(value)

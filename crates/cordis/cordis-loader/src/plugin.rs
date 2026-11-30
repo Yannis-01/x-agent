@@ -1,7 +1,7 @@
 use crate::{BuildSpec, Error, Result, native::NativeImage};
 use cordis_rs::{
     FiberState, InjectSpec, Plugin, PluginRunContext, Service,
-    loader::{LiveEntrySnapshot, LiveLoader, ModuleCatalog, TreeLoader},
+    loader::{LiveEntrySnapshot, LiveLoader, ModuleCatalog, PreparedModule, TreeLoader},
 };
 use serde_json::Value;
 use std::{
@@ -75,10 +75,10 @@ impl Plugin for LoaderPlugin {
             .map_err(Error::new)?;
         loader.live = tree.live();
         loader.tree = Some(tree.clone());
-        ctx.publish(Arc::new(loader.live.clone()))
+        ctx.provide(Arc::new(loader.live.clone()))
             .map_err(Error::new)?;
-        ctx.publish(Arc::new(loader)).map_err(Error::new)?;
-        ctx.publish(Arc::new(tree)).map_err(Error::new)?;
+        ctx.provide(Arc::new(loader)).map_err(Error::new)?;
+        ctx.provide(Arc::new(tree)).map_err(Error::new)?;
         Ok(())
     }
 }
@@ -132,18 +132,27 @@ impl PluginLoader {
         self.live.get(id).is_some()
     }
     pub(crate) fn trusted_path(&self, path: &Path) -> Result<PathBuf> {
-        let path = path.canonicalize().map_err(Error::new)?;
-        if !path.starts_with(&self.root) {
-            return Err(Error::new(
-                "plugin source is outside the trusted development directory",
-            ));
-        }
-        Ok(path)
+        crate::trusted_path(
+            &self.root,
+            path,
+            "plugin source is outside the trusted development directory",
+        )
     }
     pub async fn load(&self, spec: &BuildSpec) -> Result<LiveEntrySnapshot> {
         let artifact = self.build(spec).await?;
         self.load_built(&spec.id, &artifact, spec.config.clone())
             .await
+    }
+    async fn install_built(&self, id: &str, prepared: PreparedModule) -> Result<LiveEntrySnapshot> {
+        prepared
+            .install(
+                &self.live,
+                cordis_rs::loader::LiveLocation::root(),
+                id.into(),
+                true,
+            )
+            .await
+            .map_err(Error::new)
     }
     pub(crate) async fn load_built(
         &self,
@@ -160,15 +169,7 @@ impl PluginLoader {
         }
         let image = NativeImage::open(&self.trusted_path(path)?)?;
         let prepared = image.prepare(&config)?;
-        let entry = prepared
-            .install(
-                &self.live,
-                cordis_rs::loader::LiveLocation::root(),
-                id.into(),
-                true,
-            )
-            .await
-            .map_err(Error::new)?;
+        let entry = self.install_built(id, prepared).await?;
         if entry
             .fiber
             .as_ref()
@@ -208,15 +209,7 @@ impl PluginLoader {
         // exactly the original Plugin::prepare and its original input type.
         let prepared = image.prepare(&config)?;
         self.stop(id).await?;
-        let mounted = prepared
-            .install(
-                &self.live,
-                cordis_rs::loader::LiveLocation::root(),
-                id.into(),
-                true,
-            )
-            .await
-            .map_err(Error::new);
+        let mounted = self.install_built(id, prepared).await;
         match mounted {
             Ok(entry)
                 if entry
@@ -237,17 +230,9 @@ impl PluginLoader {
                 if self.contains(id) {
                     self.stop(id).await?;
                 }
-                let restored = old
-                    .image
-                    .prepare(&old.config)?
-                    .install(
-                        &self.live,
-                        cordis_rs::loader::LiveLocation::root(),
-                        id.into(),
-                        true,
-                    )
-                    .await
-                    .map_err(Error::new);
+                let restored = self
+                    .install_built(id, old.image.prepare(&old.config)?)
+                    .await;
                 match restored {
                     Ok(entry)
                         if entry

@@ -27,7 +27,7 @@ async fn non_strict_get_can_inspect_loading_provision_without_enabling_inject() 
     let provider = FunctionPlugin::new("loading", move |ctx: PluginRunContext, _: Arc<()>| {
         let (signal, proceed) = (signal.clone(), proceed.clone());
         async move {
-            ctx.publish(Arc::new(Model(42))).unwrap();
+            ctx.provide(Arc::new(Model(42))).unwrap();
             signal.notify_one();
             proceed.notified().await;
             Ok::<_, Infallible>(())
@@ -62,7 +62,7 @@ async fn non_strict_get_can_inspect_loading_provision_without_enabling_inject() 
     ));
     let consumer =
         FunctionPlugin::new("consumer", |ctx: PluginRunContext, _: Arc<()>| async move {
-            assert_eq!(ctx.service::<Model>().unwrap().0, 42);
+            assert_eq!(ctx.service_snapshot::<Model>().unwrap().0, 42);
             Ok::<_, Infallible>(())
         })
         .inject(InjectSpec::none().require::<Model>());
@@ -101,7 +101,7 @@ async fn cancelled_application_withdraws_non_strict_provision_and_allows_success
         let (signal, export) = (signal.clone(), export.clone());
         async move {
             *export.lock().unwrap() = ctx.fiber();
-            ctx.publish(Arc::new(Model(7))).unwrap();
+            ctx.provide(Arc::new(Model(7))).unwrap();
             signal.notify_one();
             std::future::pending::<()>().await;
             Ok::<_, Infallible>(())
@@ -136,7 +136,7 @@ async fn cancelled_application_withdraws_non_strict_provision_and_allows_success
     let successor = FunctionPlugin::new(
         "successor",
         |ctx: PluginRunContext, _: Arc<()>| async move {
-            ctx.publish(Arc::new(Model(9))).unwrap();
+            ctx.provide(Arc::new(Model(9))).unwrap();
             Ok::<_, Infallible>(())
         },
     );
@@ -168,7 +168,7 @@ async fn reflection_is_separate_from_declared_and_expired_plugin_access() {
                 FunctionPlugin::new(
                     "visible-provider",
                     |scope: PluginRunContext, _: Arc<()>| async move {
-                        scope.publish(Arc::new(Model(12))).unwrap();
+                        scope.provide(Arc::new(Model(12))).unwrap();
                         Ok::<_, Infallible>(())
                     },
                 ),
@@ -185,11 +185,11 @@ async fn reflection_is_separate_from_declared_and_expired_plugin_access() {
                     "no-dependency",
                     |scope: PluginRunContext, _: Arc<()>| async move {
                         assert!(matches!(
-                            scope.service::<Model>(),
+                            scope.service_snapshot::<Model>(),
                             Err(ServiceLookupError::Undeclared { .. })
                         ));
                         assert!(matches!(
-                            scope.context().service_ref::<Model>(),
+                            scope.context().get::<Model>(),
                             Err(ServiceLookupError::Undeclared { .. })
                         ));
                         // Reflection deliberately reads the catalog. It grants no
@@ -213,7 +213,7 @@ async fn reflection_is_separate_from_declared_and_expired_plugin_access() {
                     move |scope: PluginRunContext, _: Arc<()>| {
                         let saved = saved.clone();
                         async move {
-                            let reference = scope.service_ref::<Model>().unwrap();
+                            let reference = scope.get::<Model>().unwrap();
                             assert_eq!(reference.call(|value, _| value.0).unwrap(), 12);
                             *saved.lock().unwrap() = Some((scope.context().clone(), reference));
                             Ok::<_, Infallible>(())
@@ -234,7 +234,7 @@ async fn reflection_is_separate_from_declared_and_expired_plugin_access() {
         Err(ServiceLookupError::InactiveContext)
     ));
     assert!(matches!(
-        expired.service_ref::<Model>(),
+        expired.get::<Model>(),
         Err(ServiceLookupError::InactiveContext)
     ));
     assert!(matches!(

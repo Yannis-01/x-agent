@@ -4,8 +4,8 @@ error[E0599]: no method named `set_service` found for struct `PluginRunContext` 
 5 | fn invalid(scope: PluginRunContext) { let _ = scope.set_service(Some(Arc::new(Store))); }
   |                                                     ^^^^^^^^^^^
   |
-help: there is a method `service` with a similar name, but with different arguments
- --> src/resources.rs
+help: there is a method `peek_service` with a similar name
   |
-  |     pub fn service<S: Service>(&self) -> Result<Arc<S>, crate::ServiceLookupError> {
-  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+5 - fn invalid(scope: PluginRunContext) { let _ = scope.set_service(Some(Arc::new(Store))); }
+5 + fn invalid(scope: PluginRunContext) { let _ = scope.peek_service(Some(Arc::new(Store))); }
+  |

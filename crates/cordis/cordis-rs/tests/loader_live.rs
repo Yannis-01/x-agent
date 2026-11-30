@@ -134,8 +134,7 @@ impl Plugin for UpdatingListener {
         self.applied.lock().unwrap().push(*value);
         let loader = self.loader.clone();
         scope
-            .listen::<ReloadFromCallback>(
-                cordis_rs::ListenerOptions::global(),
+            .on::<ReloadFromCallback>(
                 cordis_rs::Listener::observer(move |_, action| {
                     let loader = loader.clone();
                     async move {
@@ -169,7 +168,8 @@ impl Plugin for UpdatingListener {
                         }
                         Ok(())
                     }
-                }),
+                })
+                .options(cordis_rs::ListenerOptions::global()),
             )
             .unwrap();
         Ok(())
@@ -654,7 +654,7 @@ async fn close_requests_every_entry_before_waiting_for_a_provider() {
     let provider = FunctionPlugin::new("provider", move |scope: PluginRunContext, _: Arc<()>| {
         let count = provider_count.clone();
         async move {
-            scope.publish(Arc::new(Store)).unwrap();
+            scope.provide(Arc::new(Store)).unwrap();
             scope
                 .defer_sync("provider", move || {
                     count.fetch_add(1, Ordering::SeqCst);
@@ -993,7 +993,7 @@ async fn pending_entries_resume_when_the_dependency_returns_and_keep_their_updat
         .unwrap();
     assert_eq!(changed.entry.fiber.unwrap().state, FiberState::Pending);
     let provider = FunctionPlugin::new("store", |scope: PluginRunContext, _: Arc<()>| async move {
-        scope.publish(Arc::new(Store)).unwrap();
+        scope.provide(Arc::new(Store)).unwrap();
         Ok::<_, Infallible>(())
     });
     let provider = runtime

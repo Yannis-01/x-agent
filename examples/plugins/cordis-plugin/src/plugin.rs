@@ -1,6 +1,13 @@
 use cordis_plugin_example_contracts::{GreetingRequested, GreetingService};
 use cordis_rs::{InjectSpec, Listener, ListenerOptions, LoggerService, Plugin, PluginRunContext};
-use std::{io, path::PathBuf, sync::Arc};
+use std::{
+    io,
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 const VERSION: &str = "v1";
 #[derive(serde::Deserialize)]
 pub struct GreetingConfig {
@@ -29,16 +36,26 @@ impl Plugin for Greeting {
         InjectSpec::none().require::<LoggerService>()
     }
     async fn apply(&self, ctx: PluginRunContext, config: &GreetingConfig) -> io::Result<()> {
-        let _logger = ctx.service::<LoggerService>().map_err(io::Error::other)?;
+        let _logger = ctx
+            .service_snapshot::<LoggerService>()
+            .map_err(io::Error::other)?;
         let _own_configuration = ctx.config_ref::<Greeting>().map_err(io::Error::other)?;
-        if let Some(path) = config.cleanup.clone() {
-            ctx.defer_sync("greeting resource", move || std::fs::write(path, VERSION))
-                .map_err(io::Error::other)?;
-        }
-        let cancelled = ctx.cancellation();
+        let closed = Arc::new(AtomicBool::new(false));
+        let closing = closed.clone();
+        let cleanup = config.cleanup.clone();
+        // Cancellation stops new work; admitted leases keep this resource usable
+        // until its actual cleanup, after provider reader drain.
+        ctx.defer_sync("greeting resource", move || {
+            closing.store(true, Ordering::Release);
+            if let Some(path) = cleanup {
+                std::fs::write(path, VERSION)?;
+            }
+            Ok::<_, io::Error>(())
+        })
+        .map_err(io::Error::other)?;
         let prefix = config.prefix.clone();
-        ctx.publish(Arc::new(GreetingService(Arc::new(move |name| {
-            if cancelled.is_cancelled() {
+        ctx.provide(Arc::new(GreetingService(Arc::new(move |name| {
+            if closed.load(Ordering::Acquire) {
                 return Err("plugin stopped".into());
             }
             Ok(format!("{VERSION}: {prefix} {name}"))
@@ -46,11 +63,11 @@ impl Plugin for Greeting {
         .map_err(io::Error::other)?;
         let prefix = config.prefix.clone();
         ctx.on::<GreetingRequested>(
-            ListenerOptions::global(),
             Listener::responder(move |_, name| {
                 let prefix = prefix.clone();
                 async move { Ok(Some(format!("{VERSION}: {prefix} {name}"))) }
-            }),
+            })
+            .options(ListenerOptions::global()),
         )
         .map_err(io::Error::other)?;
         if config.fail_apply {

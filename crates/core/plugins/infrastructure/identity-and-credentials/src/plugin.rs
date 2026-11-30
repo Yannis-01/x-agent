@@ -32,7 +32,7 @@ impl Plugin for DeviceCredentialsPlugin {
         lock: &Self::Input,
     ) -> Result<(), Self::ApplyError> {
         let storage = ctx
-            .service::<DeviceCredentialStoreService>()
+            .service_snapshot::<DeviceCredentialStoreService>()
             .map_err(io::Error::other)?;
         let mut credentials =
             CredentialManager::new(ArcStore(storage.clone())).map_err(io::Error::other)?;

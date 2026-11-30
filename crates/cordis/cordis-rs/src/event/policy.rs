@@ -4,28 +4,39 @@ use crate::{Context, EventRouting};
 use std::sync::Arc;
 
 mod any;
-pub(crate) use any::{AnyDispatchEvent, AnyDispatchPolicy, AnyListenerEvent, AnyListenerPolicy};
+pub(crate) use any::{AnyDispatchEvent, AnyListenerEvent};
 pub use any::{
     AnyDispatchRequest, AnyListenerRegistration, DispatchArgumentError, ListenerReplacementError,
 };
 
 pub struct ListenerRegistration<E: Event> {
+    owner: crate::PluginRunContext,
     seal: Arc<()>,
     context: Context,
     listener: Listener<E>,
     options: ListenerOptions,
+    takeover: Option<crate::EffectHandle>,
 }
 impl<E: Event> ListenerRegistration<E> {
-    pub(crate) fn new(context: Context, listener: Listener<E>, options: ListenerOptions) -> Self {
+    pub(crate) fn new(
+        owner: crate::PluginRunContext,
+        listener: Listener<E>,
+        options: ListenerOptions,
+    ) -> Self {
         Self {
+            context: owner.context().clone(),
+            owner,
             seal: Arc::new(()),
-            context,
             listener,
             options,
+            takeover: None,
         }
     }
     pub fn context(&self) -> &Context {
         &self.context
+    }
+    pub fn owner(&self) -> &crate::PluginRunContext {
+        &self.owner
     }
     pub(crate) fn seal(&self) -> Arc<()> {
         self.seal.clone()
@@ -47,6 +58,37 @@ impl<E: Event> ListenerRegistration<E> {
         self.options = options;
         self
     }
+    /// Stop registration checks and return this disposer instead of registering
+    /// the original listener, matching TS internal/listener's bail contract.
+    pub fn takeover(mut self, disposer: crate::EffectHandle) -> Self {
+        self.takeover = Some(disposer);
+        self
+    }
+    pub fn wrap(
+        mut self,
+        interceptor: impl Fn(crate::ListenerCall) -> Result<crate::ListenerResult, CallbackError>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        self.listener = self.listener.intercepted(Arc::new(interceptor));
+        self
+    }
+    pub fn wrap_async<F, Fut>(mut self, interceptor: F) -> Self
+    where
+        F: Fn(crate::ListenerCall) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = Result<crate::ListenerResult, CallbackError>>
+            + Send
+            + 'static,
+    {
+        self.listener = self.listener.intercepted_async(Arc::new(move |call| {
+            Ok(crate::ListenerResult::Pending(Box::pin(interceptor(call))))
+        }));
+        self
+    }
+    pub(crate) fn take_disposer(&mut self) -> Option<crate::EffectHandle> {
+        self.takeover.take()
+    }
     pub(crate) fn into_parts(self) -> (Listener<E>, ListenerOptions) {
         (self.listener, self.options)
     }
@@ -65,30 +107,49 @@ pub enum ListenerRegistrationError {
     Recursive,
 }
 
-type Check<E> =
-    dyn Fn(ListenerRegistration<E>) -> Result<ListenerRegistration<E>, CallbackError> + Send + Sync;
-pub(crate) struct ListenerPolicy<E: Event>(Arc<Check<E>>);
-impl<E: Event> Clone for ListenerPolicy<E> {
+// All checks use one callback representation; request types keep routing metadata
+// and result validation distinct without repeating registration machinery.
+type Check<R> = dyn Fn(R) -> Result<R, CallbackError> + Send + Sync;
+pub(crate) struct Policy<R>(Arc<Check<R>>);
+impl<R> Clone for Policy<R> {
     fn clone(&self) -> Self {
         Self(self.0.clone())
     }
 }
-impl<E: Event> ListenerPolicy<E> {
+impl<R> Policy<R> {
     pub(crate) fn new(
-        check: impl Fn(ListenerRegistration<E>) -> Result<ListenerRegistration<E>, CallbackError>
-        + Send
-        + Sync
-        + 'static,
+        check: impl Fn(R) -> Result<R, CallbackError> + Send + Sync + 'static,
     ) -> Self {
         Self(Arc::new(check))
     }
-    pub(crate) fn run(
-        &self,
-        registration: ListenerRegistration<E>,
-    ) -> Result<ListenerRegistration<E>, CallbackError> {
-        (self.0)(registration)
+    pub(crate) fn run(&self, request: R) -> Result<R, CallbackError> {
+        (self.0)(request)
     }
 }
+pub(crate) trait PolicyRequest: Send + Sync + 'static {
+    type Event: Event;
+    const KIND: ListenerKind;
+}
+impl<E: Event> PolicyRequest for ListenerRegistration<E> {
+    type Event = E;
+    const KIND: ListenerKind = ListenerKind::RegistrationPolicy;
+}
+impl<E: Event> PolicyRequest for DispatchRequest<E> {
+    type Event = E;
+    const KIND: ListenerKind = ListenerKind::DispatchPolicy;
+}
+impl PolicyRequest for AnyListenerRegistration {
+    type Event = AnyListenerEvent;
+    const KIND: ListenerKind = ListenerKind::AnyListenerPolicy;
+}
+impl PolicyRequest for AnyDispatchRequest {
+    type Event = AnyDispatchEvent;
+    const KIND: ListenerKind = ListenerKind::AnyDispatchPolicy;
+}
+pub(crate) type ListenerPolicy<E> = Policy<ListenerRegistration<E>>;
+pub(crate) type DispatchPolicy<E> = Policy<DispatchRequest<E>>;
+pub(crate) type AnyListenerPolicy = Policy<AnyListenerRegistration>;
+pub(crate) type AnyDispatchPolicy = Policy<AnyDispatchRequest>;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
@@ -99,20 +160,6 @@ pub enum DispatchMode {
     Bail,
     NotifySerial,
     Waterfall,
-}
-
-// Temporary source compatibility for adapters awaiting migration. The canonical
-// public vocabulary remains Emit/Parallel/Serial/Bail/Waterfall.
-#[allow(non_upper_case_globals)]
-impl DispatchMode {
-    #[doc(hidden)]
-    pub const EmitNow: Self = Self::Emit;
-    #[doc(hidden)]
-    pub const EmitParallel: Self = Self::Parallel;
-    #[doc(hidden)]
-    pub const Query: Self = Self::Serial;
-    #[doc(hidden)]
-    pub const QuerySync: Self = Self::Bail;
 }
 
 /// A check can replace arguments, but cannot change caller identity or routing.
@@ -173,31 +220,6 @@ pub enum DispatchCheckError {
     Panicked,
     #[error("event dispatch check recursively invoked itself")]
     Recursive,
-}
-
-type DispatchCheck<E> =
-    dyn Fn(DispatchRequest<E>) -> Result<DispatchRequest<E>, CallbackError> + Send + Sync;
-pub(crate) struct DispatchPolicy<E: Event>(Arc<DispatchCheck<E>>);
-impl<E: Event> Clone for DispatchPolicy<E> {
-    fn clone(&self) -> Self {
-        Self(self.0.clone())
-    }
-}
-impl<E: Event> DispatchPolicy<E> {
-    pub(crate) fn new(
-        check: impl Fn(DispatchRequest<E>) -> Result<DispatchRequest<E>, CallbackError>
-        + Send
-        + Sync
-        + 'static,
-    ) -> Self {
-        Self(Arc::new(check))
-    }
-    pub(crate) fn run(
-        &self,
-        request: DispatchRequest<E>,
-    ) -> Result<DispatchRequest<E>, CallbackError> {
-        (self.0)(request)
-    }
 }
 
 pub(crate) struct DispatchChecks<E: Event> {

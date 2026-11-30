@@ -1,4 +1,3 @@
-use cordis_rs::compat::v4::Context as TsContext;
 use cordis_rs::{
     Event, EventRouting, Listener, ListenerOptions, PluginRunContext, PreparedPlugin, Runtime,
     sdk::FunctionPlugin,
@@ -25,14 +24,15 @@ async fn broadcast_scoped_global_and_retained_selection_have_explicit_boundaries
         "listener",
         move |ctx: PluginRunContext, config: Arc<(u32, ListenerOptions)>| {
             let (output, views) = (output.clone(), views.clone());
+            let options = config.1;
             async move {
                 views.lock().unwrap().push(ctx.clone());
-                ctx.listen::<Ping>(
-                    config.1,
+                ctx.on::<Ping>(
                     Listener::observer(move |_, value| {
                         output.lock().unwrap().push((config.0, value));
                         std::future::ready(Ok(()))
-                    }),
+                    })
+                    .options(options),
                 )
                 .unwrap();
                 Ok::<_, Infallible>(())
@@ -106,12 +106,12 @@ async fn prepend_reverses_head_insertions_and_once_disappears_from_new_selection
                 (4, ListenerOptions::scoped()),
             ] {
                 let output = output.clone();
-                ctx.listen::<Ping>(
-                    options,
+                ctx.on::<Ping>(
                     Listener::observer(move |_, _| {
                         output.lock().unwrap().push(value);
                         std::future::ready(Ok(()))
-                    }),
+                    })
+                    .options(options),
                 )
                 .unwrap();
             }
@@ -164,53 +164,52 @@ async fn typed_bail_and_serial_continue_false_but_return_zero_and_empty_strings(
         let output = output.clone();
         async move {
             let log = output.clone();
-            ctx.listen::<BoolSignal>(
-                ListenerOptions::scoped(),
+            ctx.on::<BoolSignal>(
                 Listener::responder_sync(move |_, _| {
                     log.lock().unwrap().push(0);
                     Ok(Some(false))
-                }),
+                })
+                .options(ListenerOptions::scoped()),
             )
             .unwrap();
             let log = output.clone();
-            ctx.listen::<BoolSignal>(
-                ListenerOptions::scoped(),
+            ctx.on::<BoolSignal>(
                 Listener::responder(move |_, _| {
                     let log = log.clone();
                     async move {
                         log.lock().unwrap().push(1);
                         Ok(Some(false))
                     }
-                }),
+                })
+                .options(ListenerOptions::scoped()),
             )
             .unwrap();
             let log = output.clone();
-            ctx.listen::<BoolSignal>(
-                ListenerOptions::scoped(),
+            ctx.on::<BoolSignal>(
                 Listener::responder_sync(move |_, _| {
                     log.lock().unwrap().push(2);
                     Ok(Some(true))
-                }),
+                })
+                .options(ListenerOptions::scoped()),
             )
             .unwrap();
-            ctx.listen::<IntegerSignal>(
-                ListenerOptions::scoped(),
-                Listener::responder_sync(|_, _| Ok(Some(0))),
+            ctx.on::<IntegerSignal>(
+                Listener::responder_sync(|_, _| Ok(Some(0))).options(ListenerOptions::scoped()),
             )
             .unwrap();
-            ctx.listen::<IntegerSignal>(
-                ListenerOptions::scoped(),
-                Listener::responder_sync(|_, _| panic!("zero must bail before this callback")),
+            ctx.on::<IntegerSignal>(
+                Listener::responder_sync(|_, _| panic!("zero must bail before this callback"))
+                    .options(ListenerOptions::scoped()),
             )
             .unwrap();
-            ctx.listen::<TextSignal>(
-                ListenerOptions::scoped(),
-                Listener::responder_sync(|_, _| Ok(Some(String::new()))),
+            ctx.on::<TextSignal>(
+                Listener::responder_sync(|_, _| Ok(Some(String::new())))
+                    .options(ListenerOptions::scoped()),
             )
             .unwrap();
-            ctx.listen::<TextSignal>(
-                ListenerOptions::scoped(),
-                Listener::responder_sync(|_, _| panic!("empty string must bail")),
+            ctx.on::<TextSignal>(
+                Listener::responder_sync(|_, _| panic!("empty string must bail"))
+                    .options(ListenerOptions::scoped()),
             )
             .unwrap();
             Ok::<_, Infallible>(())
@@ -222,17 +221,12 @@ async fn typed_bail_and_serial_continue_false_but_return_zero_and_empty_strings(
         .await
         .unwrap();
     assert_eq!(
-        TsContext::root(root.clone())
-            .serial::<BoolSignal>(EventRouting::Broadcast, ())
-            .await
-            .unwrap(),
+        root.clone().serial::<BoolSignal>(()).await.unwrap(),
         Some(true)
     );
     assert_eq!(*calls.lock().unwrap(), vec![0, 1, 2]);
     calls.lock().unwrap().clear();
-    let promise = TsContext::root(root.clone())
-        .bail::<BoolSignal>(EventRouting::Broadcast, ())
-        .unwrap();
+    let promise = root.clone().bail::<BoolSignal>(()).unwrap();
     assert!(promise.is_promise());
     assert_eq!(promise.await.unwrap(), Some(false));
     assert_eq!(*calls.lock().unwrap(), vec![0, 1]);
@@ -253,18 +247,15 @@ async fn typed_bail_and_serial_continue_false_but_return_zero_and_empty_strings(
         Some(false)
     );
     assert_eq!(
-        TsContext::root(root.clone())
-            .bail::<IntegerSignal>(EventRouting::Broadcast, ())
+        root.clone()
+            .bail::<IntegerSignal>(())
             .unwrap()
             .into_value()
             .unwrap(),
         Some(0)
     );
     assert_eq!(
-        TsContext::root(root.clone())
-            .serial::<TextSignal>(EventRouting::Broadcast, ())
-            .await
-            .unwrap(),
+        root.clone().serial::<TextSignal>(()).await.unwrap(),
         Some(String::new())
     );
     fiber.dispose().await.unwrap();
@@ -278,27 +269,26 @@ async fn synchronous_callback_panics_are_isolated_and_release_the_invocation_cla
     let plugin = FunctionPlugin::new("sync-errors", move |ctx: PluginRunContext, _: Arc<()>| {
         let output = output.clone();
         async move {
-            ctx.listen::<Ping>(
-                ListenerOptions::scoped(),
-                Listener::observer_sync(|_, _| panic!("observer panic")),
+            ctx.on::<Ping>(
+                Listener::observer_sync(|_, _| panic!("observer panic"))
+                    .options(ListenerOptions::scoped()),
             )
             .unwrap();
-            ctx.listen::<Ping>(
-                ListenerOptions::scoped(),
+            ctx.on::<Ping>(
                 Listener::observer_sync(move |_, value| {
                     output.lock().unwrap().push(value);
                     Ok(())
-                }),
+                })
+                .options(ListenerOptions::scoped()),
             )
             .unwrap();
-            ctx.listen::<IntegerSignal>(
-                ListenerOptions::scoped(),
-                Listener::responder_sync(|_, _| panic!("responder panic")),
+            ctx.on::<IntegerSignal>(
+                Listener::responder_sync(|_, _| panic!("responder panic"))
+                    .options(ListenerOptions::scoped()),
             )
             .unwrap();
-            ctx.listen::<IntegerSignal>(
-                ListenerOptions::scoped(),
-                Listener::responder_sync(|_, _| Ok(Some(2))),
+            ctx.on::<IntegerSignal>(
+                Listener::responder_sync(|_, _| Ok(Some(2))).options(ListenerOptions::scoped()),
             )
             .unwrap();
             Ok::<_, Infallible>(())
@@ -315,17 +305,13 @@ async fn synchronous_callback_panics_are_isolated_and_release_the_invocation_cla
             .is_err()
     );
     assert_eq!(*calls.lock().unwrap(), vec![7]);
-    assert!(
-        TsContext::root(root.clone())
-            .bail::<IntegerSignal>(EventRouting::Broadcast, ())
-            .is_err()
-    );
+    assert!(root.clone().bail::<IntegerSignal>(()).is_err());
     assert!(fiber.dispose().await.unwrap().cleanup_failures.is_empty());
 }
 #[tokio::test]
 async fn emit_now_runs_async_prefixes_synchronously_and_does_not_await_suspension() {
     use cordis_rs::{
-        Event, EventRouting, Listener, ListenerOptions, PluginRunContext, PreparedPlugin, Runtime,
+        Event, Listener, ListenerOptions, PluginRunContext, PreparedPlugin, Runtime,
         sdk::FunctionPlugin,
     };
     use std::convert::Infallible;
@@ -346,28 +332,24 @@ async fn emit_now_runs_async_prefixes_synchronously_and_does_not_await_suspensio
         let gate = gate.clone();
         async move {
             let log = history.clone();
-            ctx.listen(
-                ListenerOptions::scoped(),
-                Listener::<Tick>::observer(move |_, _| {
-                    let log = log.clone();
-                    let gate = gate.clone();
-                    async move {
-                        log.lock().unwrap().push(1);
-                        gate.acquire().await.unwrap().forget();
-                        log.lock().unwrap().push(3);
-                        Ok(())
-                    }
-                }),
-            )
-            .unwrap();
-            ctx.listen(
-                ListenerOptions::scoped(),
-                Listener::<Tick>::observer_sync(move |_, _| {
-                    history.lock().unwrap().push(2);
+            ctx.on(Listener::<Tick>::observer(move |_, _| {
+                let log = log.clone();
+                let gate = gate.clone();
+                async move {
+                    log.lock().unwrap().push(1);
+                    gate.acquire().await.unwrap().forget();
+                    log.lock().unwrap().push(3);
                     Ok(())
-                }),
-            )
-            .unwrap();
+                }
+            })
+            .options(ListenerOptions::scoped()))
+                .unwrap();
+            ctx.on(Listener::<Tick>::observer_sync(move |_, _| {
+                history.lock().unwrap().push(2);
+                Ok(())
+            })
+            .options(ListenerOptions::scoped()))
+                .unwrap();
             Ok::<_, Infallible>(())
         }
     });
@@ -376,10 +358,7 @@ async fn emit_now_runs_async_prefixes_synchronously_and_does_not_await_suspensio
         .spawn(PreparedPlugin::prepare(plugin, ()).unwrap())
         .await
         .unwrap();
-    runtime
-        .context()
-        .emit_now::<Tick>(EventRouting::Broadcast, ())
-        .unwrap();
+    runtime.context().emit::<Tick>(()).unwrap();
     assert_eq!(*history.lock().unwrap(), [1, 2]);
     release.add_permits(1);
     for _ in 0..20 {

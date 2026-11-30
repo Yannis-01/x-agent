@@ -2,10 +2,10 @@
 
 use super::dispatch::{DispatchEntry, EventDispatch};
 use super::policy::{
-    AnyDispatchEvent, AnyDispatchPolicy, AnyDispatchRequest, DispatchCheckError, DispatchPolicy,
-    DispatchRequest,
+    AnyDispatchPolicy, AnyDispatchRequest, DispatchCheckError, DispatchPolicy, DispatchRequest,
+    Policy, PolicyRequest,
 };
-use super::policy::{AnyListenerEvent, AnyListenerPolicy, AnyListenerRegistration};
+use super::policy::{AnyListenerPolicy, AnyListenerRegistration};
 use super::{
     DispatchError, Event, EventRouting, EventScope, Listener, ListenerKind, ListenerOptions,
     ListenerPolicy, ListenerRegistration, ListenerRegistrationError,
@@ -108,87 +108,29 @@ impl EventStore {
         )
     }
 
-    pub(crate) fn prepare_policy<E: Event>(
+    pub(crate) fn prepare_policy<R: PolicyRequest>(
         &mut self,
         namespace: u64,
         scope: &EventScope,
         owner: FiberId,
         generation: GenerationCancellation,
         options: ListenerOptions,
-        policy: &ListenerPolicy<E>,
+        policy: &Policy<R>,
     ) -> Result<StagedListener, DispatchError> {
-        self.prepare_registration::<E>(
+        let index = match R::KIND {
+            ListenerKind::AnyListenerPolicy => ListenerIndex::AnyRegistration,
+            ListenerKind::AnyDispatchPolicy => ListenerIndex::AnyDispatch,
+            _ => ListenerIndex::Policies,
+        };
+        self.prepare_registration::<R::Event>(
             namespace,
             scope,
             Some(owner),
             Some(generation),
             options,
-            ListenerKind::RegistrationPolicy,
+            R::KIND,
             Arc::new(policy.clone()),
-            ListenerIndex::Policies,
-        )
-    }
-
-    pub(crate) fn prepare_dispatch_policy<E: Event>(
-        &mut self,
-        namespace: u64,
-        scope: &EventScope,
-        owner: FiberId,
-        generation: GenerationCancellation,
-        options: ListenerOptions,
-        policy: &DispatchPolicy<E>,
-    ) -> Result<StagedListener, DispatchError> {
-        self.prepare_registration::<E>(
-            namespace,
-            scope,
-            Some(owner),
-            Some(generation),
-            options,
-            ListenerKind::DispatchPolicy,
-            Arc::new(policy.clone()),
-            ListenerIndex::Policies,
-        )
-    }
-
-    pub(crate) fn prepare_any_dispatch_policy(
-        &mut self,
-        namespace: u64,
-        scope: &EventScope,
-        owner: FiberId,
-        generation: GenerationCancellation,
-        options: ListenerOptions,
-        policy: &AnyDispatchPolicy,
-    ) -> Result<StagedListener, DispatchError> {
-        self.prepare_registration::<AnyDispatchEvent>(
-            namespace,
-            scope,
-            Some(owner),
-            Some(generation),
-            options,
-            ListenerKind::AnyDispatchPolicy,
-            Arc::new(policy.clone()),
-            ListenerIndex::AnyDispatch,
-        )
-    }
-
-    pub(crate) fn prepare_any_listener_policy(
-        &mut self,
-        namespace: u64,
-        scope: &EventScope,
-        owner: FiberId,
-        generation: GenerationCancellation,
-        options: ListenerOptions,
-        policy: &AnyListenerPolicy,
-    ) -> Result<StagedListener, DispatchError> {
-        self.prepare_registration::<AnyListenerEvent>(
-            namespace,
-            scope,
-            Some(owner),
-            Some(generation),
-            options,
-            ListenerKind::AnyListenerPolicy,
-            Arc::new(policy.clone()),
-            ListenerIndex::AnyRegistration,
+            index,
         )
     }
 
@@ -398,48 +340,12 @@ impl EventStore {
     ) -> Result<Vec<Arc<RawListener>>, DispatchError> {
         self.validate_event_scope(scope)?;
         self.validate_type(E::NAME, TypeId::of::<E>())?;
-        let routing = EventRouting::TargetAndAncestors(scope.clone());
-        let mut policies: Vec<_> = self
-            .policies
-            .get(&(E::NAME, namespace))
-            .into_iter()
-            .flat_map(BTreeMap::values)
-            .chain(
-                self.any_listener
-                    .values()
-                    .filter(|entry| entry.occurrence.0.namespace == namespace),
-            )
-            .filter(|entry| {
-                matches!(
-                    entry.kind,
-                    ListenerKind::RegistrationPolicy | ListenerKind::AnyListenerPolicy
-                ) && entry.reachable(&routing)
-                    && entry.available()
-            })
-            .cloned()
-            .collect();
-        for entry in local {
-            let raw = &entry.0;
-            let any = raw.occurrence.0.index == ListenerIndex::AnyRegistration
-                && raw.occurrence.0.namespace == namespace;
-            if (any
-                || (raw.kind == ListenerKind::RegistrationPolicy
-                    && (raw.occurrence.0.name == E::NAME
-                        && raw.occurrence.0.namespace == namespace)))
-                && raw.available()
-                && raw.reachable(&routing)
-            {
-                if !any && raw.event_type != TypeId::of::<E>() {
-                    return Err(DispatchError::EventTypeConflict(E::NAME));
-                }
-                policies.push(raw.clone());
-            }
-        }
-        policies.sort_by(|left, right| left.order(right));
-        if !local.is_empty() {
-            policies.dedup_by_key(|entry| entry.sequence());
-        }
-        Ok(policies)
+        self.select_policies::<E>(
+            namespace,
+            &EventRouting::TargetAndAncestors(scope.clone()),
+            local,
+            false,
+        )
     }
 
     pub(crate) fn dispatch_policies<E: Event>(
@@ -452,31 +358,53 @@ impl EventStore {
         if let EventRouting::TargetAndAncestors(scope) | EventRouting::Subtree(scope) = routing {
             self.validate_event_scope(scope)?;
         }
+        self.select_policies::<E>(namespace, routing, local, true)
+    }
+
+    fn select_policies<E: Event>(
+        &self,
+        namespace: u64,
+        routing: &EventRouting,
+        local: &[StagedListener],
+        dispatch: bool,
+    ) -> Result<Vec<Arc<RawListener>>, DispatchError> {
+        let (kind, any_kind, index, any_policies) = if dispatch {
+            (
+                ListenerKind::DispatchPolicy,
+                ListenerKind::AnyDispatchPolicy,
+                ListenerIndex::AnyDispatch,
+                &self.any_dispatch,
+            )
+        } else {
+            (
+                ListenerKind::RegistrationPolicy,
+                ListenerKind::AnyListenerPolicy,
+                ListenerIndex::AnyRegistration,
+                &self.any_listener,
+            )
+        };
         let mut policies: Vec<_> = self
             .policies
             .get(&(E::NAME, namespace))
             .into_iter()
             .flat_map(BTreeMap::values)
             .chain(
-                self.any_dispatch
+                any_policies
                     .values()
                     .filter(|entry| entry.occurrence.0.namespace == namespace),
             )
             .filter(|entry| {
-                matches!(
-                    entry.kind,
-                    ListenerKind::DispatchPolicy | ListenerKind::AnyDispatchPolicy
-                ) && entry.reachable(routing)
+                (entry.kind == kind || entry.kind == any_kind)
+                    && entry.reachable(routing)
                     && entry.available()
             })
             .cloned()
             .collect();
         for entry in local {
             let raw = &entry.0;
-            let any = raw.occurrence.0.index == ListenerIndex::AnyDispatch
-                && raw.occurrence.0.namespace == namespace;
+            let any = raw.occurrence.0.index == index && raw.occurrence.0.namespace == namespace;
             if (any
-                || (raw.kind == ListenerKind::DispatchPolicy
+                || (raw.kind == kind
                     && (raw.occurrence.0.name == E::NAME
                         && raw.occurrence.0.namespace == namespace)))
                 && raw.available()
@@ -561,13 +489,28 @@ impl CheckFailure {
     }
 }
 
+thread_local! { static REGISTRATION_CHECKS: std::cell::RefCell<Vec<(usize, std::any::TypeId)>> = const { std::cell::RefCell::new(Vec::new()) }; }
+struct RegistrationCheckGuard;
+impl Drop for RegistrationCheckGuard {
+    fn drop(&mut self) {
+        REGISTRATION_CHECKS.with(|stack| {
+            stack.borrow_mut().pop();
+        });
+    }
+}
+
 impl RawListener {
     pub(crate) fn check_any_dispatch(
         &self,
         request: AnyDispatchRequest,
     ) -> Result<AnyDispatchRequest, DispatchCheckError> {
-        self.check_policy(request, AnyDispatchRequest::seal, AnyDispatchPolicy::run)
-            .map_err(CheckFailure::dispatch)
+        self.check_policy(
+            request,
+            AnyDispatchRequest::seal,
+            AnyDispatchPolicy::run,
+            None,
+        )
+        .map_err(CheckFailure::dispatch)
     }
     pub(crate) fn check_dispatch<E: Event>(
         &self,
@@ -577,6 +520,7 @@ impl RawListener {
             request,
             DispatchRequest::<E>::seal,
             DispatchPolicy::<E>::run,
+            None,
         )
         .map_err(CheckFailure::dispatch)
     }
@@ -586,15 +530,26 @@ impl RawListener {
         request: R,
         seal: impl Fn(&R) -> Arc<()>,
         run: impl FnOnce(&P, R) -> Result<R, super::CallbackError>,
+        registration_type: Option<std::any::TypeId>,
     ) -> Result<R, CheckFailure> {
         let Some(claim) = self.claim() else {
             return Ok(request);
         };
         // Retired/consumed checks are absent from this invocation. Test
         // recursion only after admission; a stale snapshot is not a live hook.
-        if self.occurrence.is_invoking() {
-            return Err(CheckFailure::Recursive);
-        }
+        let _registration = if let Some(event) = registration_type {
+            let key = (Arc::as_ptr(&self.occurrence.0) as usize, event);
+            if REGISTRATION_CHECKS.with(|stack| stack.borrow().contains(&key)) {
+                return Err(CheckFailure::Recursive);
+            }
+            REGISTRATION_CHECKS.with(|stack| stack.borrow_mut().push(key));
+            Some(RegistrationCheckGuard)
+        } else {
+            if self.occurrence.is_invoking() {
+                return Err(CheckFailure::Recursive);
+            }
+            None
+        };
         let policy = self.value::<P>();
         let original = seal(&request);
         crate::panic_boundary::run(|| {
@@ -662,6 +617,7 @@ impl RawListener {
             registration,
             ListenerRegistration::<E>::seal,
             ListenerPolicy::<E>::run,
+            Some(std::any::TypeId::of::<E>()),
         )
         .map_err(CheckFailure::registration)
     }
@@ -670,10 +626,12 @@ impl RawListener {
         &self,
         request: AnyListenerRegistration,
     ) -> Result<AnyListenerRegistration, ListenerRegistrationError> {
+        let event = request.event_type_id();
         self.check_policy(
             request,
             AnyListenerRegistration::seal,
             AnyListenerPolicy::run,
+            Some(event),
         )
         .map_err(CheckFailure::registration)
     }

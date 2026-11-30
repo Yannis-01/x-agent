@@ -92,8 +92,7 @@ impl Context {
     }
     /// Resolve from the declared generation view, or the host's visible catalog.
     pub fn lease<S: Service>(&self) -> Result<ServiceLease<S>, ServiceLookupError> {
-        let publication = self.service_publication::<S>()?;
-        ServiceLease::new(&publication)
+        self.get::<S>()?.into_lease()
     }
     pub(crate) fn service_publication<S: Service>(
         &self,

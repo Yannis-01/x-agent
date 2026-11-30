@@ -67,9 +67,9 @@ async fn policy_can_inspect_the_caller_and_replace_callback_options_before_regis
         })
         .unwrap();
     target_scope
-        .listen::<Ping>(
-            ListenerOptions::scoped(),
-            Listener::observer_sync(|_, _| panic!("original callback was replaced")),
+        .on::<Ping>(
+            Listener::observer_sync(|_, _| panic!("original callback was replaced"))
+                .options(ListenerOptions::scoped()),
         )
         .unwrap();
     let selected = root.select::<Ping>(EventRouting::GlobalOnly).unwrap();
@@ -110,20 +110,18 @@ async fn rejection_and_panic_leave_no_registration_and_closed_scopes_do_not_run_
             }
         })
         .unwrap();
-    let rejected = target_scope.with_extension(Mode::Reject).listen::<Ping>(
-        ListenerOptions::global(),
-        Listener::observer_sync(|_, _| Ok(())),
-    );
+    let rejected = target_scope
+        .extend(Mode::Reject)
+        .on::<Ping>(Listener::observer_sync(|_, _| Ok(())).options(ListenerOptions::global()));
     assert!(matches!(
         rejected,
         Err(ResourceError::ListenerPolicy(
             ListenerRegistrationError::Rejected(_)
         ))
     ));
-    let panicked = target_scope.with_extension(Mode::Panic).listen::<Ping>(
-        ListenerOptions::global(),
-        Listener::observer_sync(|_, _| Ok(())),
-    );
+    let panicked = target_scope
+        .extend(Mode::Panic)
+        .on::<Ping>(Listener::observer_sync(|_, _| Ok(())).options(ListenerOptions::global()));
     assert!(matches!(
         panicked,
         Err(ResourceError::ListenerPolicy(
@@ -132,11 +130,8 @@ async fn rejection_and_panic_leave_no_registration_and_closed_scopes_do_not_run_
     ));
     assert!(target_scope.get_effects().is_empty());
     target_scope
-        .with_extension(Mode::Allow)
-        .listen::<Ping>(
-            ListenerOptions::global(),
-            Listener::observer_sync(|_, _| Ok(())),
-        )
+        .extend(Mode::Allow)
+        .on::<Ping>(Listener::observer_sync(|_, _| Ok(())).options(ListenerOptions::global()))
         .unwrap();
     assert_eq!(
         root.select::<Ping>(EventRouting::GlobalOnly).unwrap().len(),
@@ -144,10 +139,9 @@ async fn rejection_and_panic_leave_no_registration_and_closed_scopes_do_not_run_
     );
     target.dispose().await.unwrap();
     assert!(matches!(
-        target_scope.with_extension(Mode::Panic).listen::<Ping>(
-            ListenerOptions::global(),
-            Listener::observer_sync(|_, _| Ok(()))
-        ),
+        target_scope
+            .extend(Mode::Panic)
+            .on::<Ping>(Listener::observer_sync(|_, _| Ok(())).options(ListenerOptions::global())),
         Err(ResourceError::Closed(_))
     ));
     assert_eq!(checked.load(Ordering::Relaxed), 3);
@@ -171,25 +165,16 @@ async fn scoped_policy_does_not_affect_siblings_and_once_policy_removes_itself()
         })
         .unwrap();
     sibling_scope
-        .listen::<Ping>(
-            ListenerOptions::scoped(),
-            Listener::observer_sync(|_, _| Ok(())),
-        )
+        .on::<Ping>(Listener::observer_sync(|_, _| Ok(())).options(ListenerOptions::scoped()))
         .unwrap();
     assert_eq!(checks.load(Ordering::Relaxed), 0);
     assert!(
         first_scope
-            .listen::<Ping>(
-                ListenerOptions::scoped(),
-                Listener::observer_sync(|_, _| Ok(()))
-            )
+            .on::<Ping>(Listener::observer_sync(|_, _| Ok(())).options(ListenerOptions::scoped()))
             .is_err()
     );
     first_scope
-        .listen::<Ping>(
-            ListenerOptions::scoped(),
-            Listener::observer_sync(|_, _| Ok(())),
-        )
+        .on::<Ping>(Listener::observer_sync(|_, _| Ok(())).options(ListenerOptions::scoped()))
         .unwrap();
     assert_eq!(checks.load(Ordering::Relaxed), 1);
     tokio::time::timeout(Duration::from_secs(1), async {
@@ -226,10 +211,8 @@ async fn retirement_waits_for_an_inflight_check_and_stops_admitting_new_checks()
         .unwrap();
     let first_scope = target_scope.clone();
     let registration = tokio::task::spawn_blocking(move || {
-        first_scope.listen::<Ping>(
-            ListenerOptions::global(),
-            Listener::observer_sync(|_, _| Ok(())),
-        )
+        first_scope
+            .on::<Ping>(Listener::observer_sync(|_, _| Ok(())).options(ListenerOptions::global()))
     });
     entering.await.unwrap();
     guardian.request_retire();
@@ -241,10 +224,7 @@ async fn retirement_waits_for_an_inflight_check_and_stops_admitting_new_checks()
     .await
     .unwrap();
     target_scope
-        .listen::<Ping>(
-            ListenerOptions::global(),
-            Listener::observer_sync(|_, _| Ok(())),
-        )
+        .on::<Ping>(Listener::observer_sync(|_, _| Ok(())).options(ListenerOptions::global()))
         .unwrap();
     assert_eq!(checks.load(Ordering::Relaxed), 1);
     released.send(()).unwrap();
@@ -266,9 +246,8 @@ async fn recursive_registration_check_reports_an_error_instead_of_recursing_fore
     guard_scope
         .on_listen::<Ping, _>(ListenerOptions::global(), move |request| {
             let error = recursive
-                .listen::<Ping>(
-                    ListenerOptions::global(),
-                    Listener::observer_sync(|_, _| Ok(())),
+                .on::<Ping>(
+                    Listener::observer_sync(|_, _| Ok(())).options(ListenerOptions::global()),
                 )
                 .unwrap_err();
             assert!(matches!(
@@ -279,10 +258,7 @@ async fn recursive_registration_check_reports_an_error_instead_of_recursing_fore
         })
         .unwrap();
     target_scope
-        .listen::<Ping>(
-            ListenerOptions::global(),
-            Listener::observer_sync(|_, _| Ok(())),
-        )
+        .on::<Ping>(Listener::observer_sync(|_, _| Ok(())).options(ListenerOptions::global()))
         .unwrap();
     target.dispose().await.unwrap();
     guardian.dispose().await.unwrap();
@@ -320,19 +296,13 @@ async fn a_policy_from_a_loading_or_failed_plugin_is_never_published() {
     });
     entered.notified().await;
     target_scope
-        .listen::<Ping>(
-            ListenerOptions::global(),
-            Listener::observer_sync(|_, _| Ok(())),
-        )
+        .on::<Ping>(Listener::observer_sync(|_, _| Ok(())).options(ListenerOptions::global()))
         .unwrap();
     fail.notify_one();
     let failed = loading.await.unwrap().unwrap();
     assert_eq!(failed.state().state, FiberState::Failed);
     target_scope
-        .listen::<Ping>(
-            ListenerOptions::global(),
-            Listener::observer_sync(|_, _| Ok(())),
-        )
+        .on::<Ping>(Listener::observer_sync(|_, _| Ok(())).options(ListenerOptions::global()))
         .unwrap();
     assert_eq!(checks.load(Ordering::Relaxed), 0);
     failed.dispose().await.unwrap();
@@ -410,10 +380,7 @@ async fn policies_follow_priority_and_prepend_order_before_storing_the_listener(
             .unwrap();
     }
     target_scope
-        .listen::<Ping>(
-            ListenerOptions::global(),
-            Listener::observer_sync(|_, _| Ok(())),
-        )
+        .on::<Ping>(Listener::observer_sync(|_, _| Ok(())).options(ListenerOptions::global()))
         .unwrap();
     assert_eq!(*order.lock().unwrap(), [4, 3, 2, 1]);
     target.dispose().await.unwrap();

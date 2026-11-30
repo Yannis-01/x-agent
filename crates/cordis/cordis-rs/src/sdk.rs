@@ -1,5 +1,6 @@
 //! Rust authoring conveniences, composed over the native runtime contract.
 mod disposable;
+mod effect_body;
 mod effects;
 #[cfg(feature = "environment")]
 pub mod environment;
@@ -9,7 +10,13 @@ mod primitives;
 mod reflection;
 pub mod validation;
 pub use disposable::{DisposableIter, DisposableList, ListDisposer};
+pub use effect_body::Effect;
 pub use effects::{AcquireError, PluginRunContextExt, ResourceGroupExt};
+
+/// Normalize a cleanup closure or an explicit iterable effect body.
+pub trait IntoEffect: Send + 'static {
+    fn into_effect(self) -> Effect;
+}
 pub use hot_swap::{ServiceSlot, SlotChange, SlotStatus, SwapError};
 pub use plugin::FunctionPlugin;
 pub use primitives::PluginError;

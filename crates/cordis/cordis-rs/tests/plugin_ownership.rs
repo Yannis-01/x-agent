@@ -72,21 +72,21 @@ async fn transferring_a_running_child_preserves_services_listeners_tasks_and_its
     let task = Arc::new(Mutex::new(None));
     let (flag, observed, exported) = (cleaned.clone(), count.clone(), task.clone());
     let child = source
-        .with_extension(String::from("defined-at-origin"))
+        .extend(String::from("defined-at-origin"))
         .mount_transferable(
             PreparedPlugin::prepare(
                 FunctionPlugin::new("backend", move |scope: PluginRunContext, _: Arc<()>| {
                     let (flag, observed, exported) =
                         (flag.clone(), observed.clone(), exported.clone());
                     async move {
-                        scope.publish(Arc::new(Backend)).unwrap();
+                        scope.provide(Arc::new(Backend)).unwrap();
                         scope
-                            .listen::<Ping>(
-                                ListenerOptions::global(),
+                            .on::<Ping>(
                                 Listener::observer_sync(move |_, ()| {
                                     observed.fetch_add(1, Ordering::SeqCst);
                                     Ok(())
-                                }),
+                                })
+                                .options(ListenerOptions::global()),
                             )
                             .unwrap();
                         let task = scope.spawn_task(std::future::pending::<()>()).unwrap();
@@ -108,12 +108,12 @@ async fn transferring_a_running_child_preserves_services_listeners_tasks_and_its
         .unwrap();
     let generation = child.child().state().generation_id;
     let id = child.child().id();
-    let reference = root.service_ref::<Backend>().unwrap();
+    let reference = root.get::<Backend>().unwrap();
     root.notify_serial::<Ping>(EventRouting::Broadcast, ())
         .await
         .unwrap();
     let child = target
-        .with_extension(String::from("destination"))
+        .extend(String::from("destination"))
         .adopt_plugin(child.detach().unwrap())
         .unwrap();
     origin.dispose().await.unwrap();
@@ -238,7 +238,7 @@ async fn the_new_parent_stops_its_adopted_child_before_waiting_for_a_lease_held_
     let root = runtime.context();
     let (origin, source) = scope(root.clone()).await;
     let (destination, target) = scope(root.clone()).await;
-    target.publish(Arc::new(Backend)).unwrap();
+    target.provide(Arc::new(Backend)).unwrap();
     let lease = Arc::new(Mutex::new(Some(root.lease::<Backend>().unwrap())));
     let child = source
         .mount_transferable(

@@ -35,3 +35,5 @@
 ## Rust Cordis
 
 公开接口与教程统一从 [API 与 Tutorial](rust-cordis-api/index.html) 阅读；插件设计与加载方式见 [框架指南](cordis-plugin-guide.md)。
+
+- [Cordis 底座详细设计](rust-cordis-detailed-design.md)（Plugin、Context、Service、Event、Effect 的内部数据结构、调用与清理流程）

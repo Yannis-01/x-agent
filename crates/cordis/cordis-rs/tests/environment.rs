@@ -165,7 +165,7 @@ async fn environment_services_are_isolated_and_old_references_expire_after_unloa
                         "environment",
                         move |scope: PluginRunContext, _: Arc<()>| async move {
                             scope
-                                .publish(Arc::new(
+                                .provide(Arc::new(
                                     Environment::from_pairs([("TEAM", value)]).unwrap(),
                                 ))
                                 .unwrap();
@@ -181,7 +181,7 @@ async fn environment_services_are_isolated_and_old_references_expire_after_unloa
     }
     let first = publish(&root, "first").await;
     let second = publish(&other, "second").await;
-    let reference = root.service_ref::<Environment>().unwrap();
+    let reference = root.get::<Environment>().unwrap();
     assert_eq!(
         reference
             .call(|env, _| env.get("TEAM").unwrap().to_owned())
@@ -190,7 +190,7 @@ async fn environment_services_are_isolated_and_old_references_expire_after_unloa
     );
     assert_eq!(
         other
-            .service_ref::<Environment>()
+            .get::<Environment>()
             .unwrap()
             .call(|env, _| env.get("TEAM").unwrap().to_owned())
             .unwrap(),
@@ -198,13 +198,7 @@ async fn environment_services_are_isolated_and_old_references_expire_after_unloa
     );
     first.dispose().await.unwrap();
     assert!(reference.call(|_, _| ()).is_err());
-    assert!(
-        other
-            .service_ref::<Environment>()
-            .unwrap()
-            .call(|_, _| ())
-            .is_ok()
-    );
+    assert!(other.get::<Environment>().unwrap().call(|_, _| ()).is_ok());
     second.dispose().await.unwrap();
 }
 

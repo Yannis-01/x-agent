@@ -340,7 +340,7 @@ async fn moving_rebinds_service_dependencies_and_invalid_placement_is_rejected_b
             .unwrap();
     }
     let provider = FunctionPlugin::new("model", |scope: PluginRunContext, _: Arc<()>| async move {
-        scope.publish(Arc::new(Model(7))).unwrap();
+        scope.provide(Arc::new(Model(7))).unwrap();
         Ok::<_, Infallible>(())
     });
     loader
@@ -360,7 +360,7 @@ async fn moving_rebinds_service_dependencies_and_invalid_placement_is_rejected_b
             output
                 .lock()
                 .unwrap()
-                .push(scope.service::<Model>().unwrap().0);
+                .push(scope.service_snapshot::<Model>().unwrap().0);
             Ok::<_, Infallible>(())
         }
     })
@@ -447,7 +447,7 @@ async fn group_disable_notifies_all_members_before_waiting_for_a_service_provide
     let provider = FunctionPlugin::new("provider", move |scope: PluginRunContext, _: Arc<()>| {
         let count = count.clone();
         async move {
-            scope.publish(Arc::new(Model(9))).unwrap();
+            scope.provide(Arc::new(Model(9))).unwrap();
             scope
                 .defer_sync("provider", move || {
                     count.fetch_add(1, Ordering::SeqCst);
@@ -781,8 +781,7 @@ async fn callback_fixture(
                 .unwrap()
                 .push(scope.context().event_scope().clone());
             scope
-                .listen::<TreeSignal>(
-                    cordis_rs::ListenerOptions::global(),
+                .on::<TreeSignal>(
                     cordis_rs::Listener::observer(move |_, action| {
                         let loader = loader.clone();
                         async move {
@@ -821,7 +820,8 @@ async fn callback_fixture(
                             ));
                             Ok(())
                         }
-                    }),
+                    })
+                    .options(cordis_rs::ListenerOptions::global()),
                 )
                 .unwrap();
             Ok::<_, Infallible>(())
@@ -1097,17 +1097,17 @@ async fn a_group_context_reads_its_services_and_routes_events_only_to_its_subtre
             move |scope: PluginRunContext, _: Arc<()>| {
                 let count = count.clone();
                 async move {
-                    scope.publish(Arc::new(Model(value))).unwrap();
+                    scope.provide(Arc::new(Model(value))).unwrap();
                     scope
-                        .listen::<GroupPing>(
-                            cordis_rs::ListenerOptions::scoped(),
+                        .on::<GroupPing>(
                             cordis_rs::Listener::observer(move |_, ()| {
                                 let count = count.clone();
                                 async move {
                                     count.fetch_add(1, Ordering::SeqCst);
                                     Ok(())
                                 }
-                            }),
+                            })
+                            .options(cordis_rs::ListenerOptions::scoped()),
                         )
                         .unwrap();
                     Ok::<_, Infallible>(())

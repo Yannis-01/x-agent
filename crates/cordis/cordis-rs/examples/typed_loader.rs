@@ -92,10 +92,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let parent = root.spawn(PreparedPlugin::prepare(parent, ())?).await?;
     assert_eq!(parent.state().state, FiberState::Active);
     let greeting = root
-        .service_ref::<services::Greeting>()?
+        .get::<services::Greeting>()?
         .call(|value, _| value.greet("CodeAgent"))?;
     let number = root
-        .service_ref::<services::Sequence>()?
+        .get::<services::Sequence>()?
         .call(|value, _| value.next())?;
     println!("{greeting}；编号 {number}");
     assert_eq!(number, 10);

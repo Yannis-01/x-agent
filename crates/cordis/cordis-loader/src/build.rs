@@ -202,13 +202,11 @@ impl Builder {
         }
     }
     fn trusted_path(&self, path: &Path) -> Result<PathBuf> {
-        let path = path.canonicalize().map_err(Error::new)?;
-        if !path.starts_with(&self.root) {
-            return Err(Error::new(
-                "plugin source is outside the trusted development directory",
-            ));
-        }
-        Ok(path)
+        crate::trusted_path(
+            &self.root,
+            path,
+            "plugin source is outside the trusted development directory",
+        )
     }
     /// Build a normal library plugin. The host generates every module ABI detail.
     pub(crate) async fn build(&self, spec: &BuildSpec) -> Result<BuiltModule> {

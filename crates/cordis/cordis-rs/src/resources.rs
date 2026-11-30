@@ -71,6 +71,7 @@ pub struct PluginRunContext {
 #[derive(Default)]
 pub(crate) struct Resources {
     published: bool,
+    live_events: bool,
     services: Vec<Publication>,
     listeners: Vec<ListenerResource>,
     children: std::collections::BTreeMap<FiberId, crate::FiberHandle>,
@@ -109,12 +110,6 @@ impl RunAccess {
     }
     pub(crate) fn generation(&self) -> std::sync::Weak<Generation> {
         self.generation.clone()
-    }
-    pub(crate) fn lookup<S: Service>(
-        &self,
-        key: crate::service::ServiceKey,
-    ) -> Result<Arc<S>, crate::ServiceLookupError> {
-        self.publication::<S>(key)?.value::<S>()
     }
     pub(crate) fn publication<S: Service>(
         &self,
@@ -171,6 +166,20 @@ impl Deref for PluginRunContext {
 }
 
 impl PluginRunContext {
+    /// Publish subsequent listener registrations at their call boundary, as in
+    /// TS Cordis. Services still commit atomically after apply. Hosts selecting
+    /// this mode do so before invoking plugin code; default native publication
+    /// remains transactional. Cancellation and effect ownership are unchanged.
+    pub fn publish_events(&self) -> Result<(), ResourceError> {
+        if self.generation.is_cancelled() {
+            return Err(crate::GenerationClosed.into());
+        }
+        self.resources
+            .lock()
+            .expect("generation resources")
+            .live_events = true;
+        Ok(())
+    }
     /// Synchronous configuration middleware, including other Fibers in the
     /// selected namespace. Registration uses ordinary listener ownership.
     pub fn on_config<F>(
@@ -187,12 +196,12 @@ impl PluginRunContext {
             + Sync
             + 'static,
     {
-        self.listen::<crate::InternalConfig>(
-            options,
+        self.on::<crate::InternalConfig>(
             crate::Listener::sync(move |_, request: crate::ConfigRequest| {
                 let next = request.next().map_err(crate::CallbackError::with_source)?;
                 callback(request, next).map_err(crate::CallbackError::with_source)
-            }),
+            })
+            .options(options),
         )
     }
     pub(crate) fn new(
@@ -290,6 +299,11 @@ impl PluginRunContext {
         Ok(self.with_context(self.context.with_event_scope(scope)?))
     }
 
+    /// Keep this generation's ownership while choosing explicit dispatch routing.
+    pub fn with_event_routing(&self, routing: crate::EventRouting) -> Self {
+        self.with_context(self.context.with_event_routing(routing))
+    }
+
     pub fn with_realm<S: Service>(&self, realm: ServiceRealm) -> Result<Self, ServiceRealmError> {
         Ok(self.with_context(self.context.with_realm::<S>(realm)?))
     }
@@ -305,8 +319,8 @@ impl PluginRunContext {
         self.with_context(self.context.with_intercept::<S>(config))
     }
 
-    pub fn with_extension<T: Any + Send + Sync>(&self, value: T) -> Self {
-        self.with_context(self.context.with_extension(value))
+    pub fn extend<T: Any + Send + Sync>(&self, value: T) -> Self {
+        self.with_context(self.context.extend(value))
     }
 
     pub fn with_base_url(&self, value: impl Into<Arc<str>>) -> Self {
@@ -327,18 +341,12 @@ impl PluginRunContext {
 
     /// Resolve a declared dependency from this generation's committed view.
     /// Own staged provisions are readable before publication, as in TS Cordis.
-    pub fn service<S: Service>(&self) -> Result<Arc<S>, crate::ServiceLookupError> {
+    pub fn service_snapshot<S: Service>(&self) -> Result<Arc<S>, crate::ServiceLookupError> {
         self.context.bound_service::<S>()
     }
 
-    pub fn service_ref<S: Service>(
-        &self,
-    ) -> Result<crate::ServiceRef<S>, crate::ServiceLookupError> {
-        crate::ServiceRef::new(
-            self.context.service_publication::<S>()?,
-            self.context.clone(),
-            Some(Arc::downgrade(&self.generation)),
-        )
+    pub fn get<S: Service>(&self) -> Result<crate::ServiceRef<S>, crate::ServiceLookupError> {
+        self.context.get::<S>()
     }
 
     pub fn is_cancelled(&self) -> bool {
@@ -452,7 +460,7 @@ impl PluginRunContext {
         }
     }
 
-    pub fn publish<S: Service>(
+    pub fn provide<S: Service>(
         &self,
         value: Arc<S>,
     ) -> Result<ServicePublication<S>, ResourceError> {
@@ -461,14 +469,14 @@ impl PluginRunContext {
 
     /// Reserve a service slot even when its value is currently absent.
     /// As in TS, an empty slot still satisfies inject unless its check rejects it.
-    pub fn publish_optional<S: Service>(
+    pub fn provide_optional<S: Service>(
         &self,
         value: Option<Arc<S>>,
     ) -> Result<ServicePublication<S>, ResourceError> {
         self.provide_service(value, None, None)
     }
 
-    pub fn publish_checked<S, F>(
+    pub fn provide_checked<S, F>(
         &self,
         value: Option<Arc<S>>,
         check: F,
@@ -488,7 +496,7 @@ impl PluginRunContext {
     /// and dependency configuration), and runs without framework locks. A panic
     /// rejects that consumer. Call `refresh` after external check state changes.
     /// Reflective host lookups are independent of inject availability.
-    pub fn publish_for<S, F>(
+    pub fn provide_for<S, F>(
         &self,
         value: Option<Arc<S>>,
         check: F,
@@ -570,14 +578,7 @@ impl PluginRunContext {
                     notifications.notify();
                     readers.drain(owner).await;
                     if let Some(publication) = &removed {
-                        crate::Context::from_runtime(inner.clone())
-                            .notify_service(publication.change(false));
-                        inner
-                            .observations
-                            .publish(ObservationKind::ServiceVisibility {
-                                name: key.name.into(),
-                                visible: false,
-                            });
+                        inner.announce_service(publication.change(false));
                     }
                     drop((removed, held));
                 }
@@ -607,13 +608,7 @@ impl PluginRunContext {
         })?;
         if let Some(notifications) = publication {
             notifications.notify();
-            crate::Context::from_runtime(inner.clone()).notify_service(candidate.change(true));
-            inner
-                .observations
-                .publish(ObservationKind::ServiceVisibility {
-                    name: S::NAME.into(),
-                    visible: true,
-                });
+            inner.announce_service(candidate.change(true));
         }
         Ok(ServicePublication::new(self, candidate, effect))
     }
@@ -676,21 +671,10 @@ impl PluginRunContext {
         drop(discarded);
         notifications.notify();
         for key in keys {
-            crate::Context::from_runtime(inner.clone()).notify_service(key.clone());
-            inner
-                .observations
-                .publish(ObservationKind::ServiceVisibility {
-                    name: key.name.into(),
-                    visible: true,
-                });
+            inner.announce_service(key.clone());
         }
         for event in events {
-            inner
-                .observations
-                .publish(ObservationKind::ListenerRegistration {
-                    event: event.into(),
-                    registered: true,
-                });
+            inner.announce_listener(event, true);
         }
         Ok(Some(previous))
     }
@@ -731,21 +715,10 @@ impl PluginRunContext {
         };
         notifications.notify();
         for publication in removed {
-            crate::Context::from_runtime(inner.clone()).notify_service(publication.change(false));
-            inner
-                .observations
-                .publish(ObservationKind::ServiceVisibility {
-                    name: publication.key.name.into(),
-                    visible: false,
-                });
+            inner.announce_service(publication.change(false));
         }
         for event in events {
-            inner
-                .observations
-                .publish(ObservationKind::ListenerRegistration {
-                    event: event.into(),
-                    registered: false,
-                });
+            inner.announce_listener(event, false);
         }
     }
 }
@@ -782,14 +755,28 @@ async fn remove_listener(
     };
     drop(staged);
     if visible {
-        inner
-            .observations
-            .publish(ObservationKind::ListenerRegistration {
-                event: registration.name.into(),
-                registered: false,
-            });
+        inner.announce_listener(registration.name, false);
     }
     if let Some(retired) = retired {
         retired.drain().await;
+    }
+}
+
+impl RuntimeInner {
+    fn announce_service(self: &Arc<Self>, change: crate::ServiceChange) {
+        let (name, visible) = (change.name, change.visible);
+        Context::from_runtime(self.clone()).notify_service(change);
+        self.observations
+            .publish(ObservationKind::ServiceVisibility {
+                name: name.into(),
+                visible,
+            });
+    }
+    fn announce_listener(&self, event: &'static str, registered: bool) {
+        self.observations
+            .publish(ObservationKind::ListenerRegistration {
+                event: event.into(),
+                registered,
+            });
     }
 }

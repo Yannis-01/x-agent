@@ -171,7 +171,7 @@ impl Plugin for ExecutorPlugin {
     async fn apply(&self, ctx: PluginRunContext, _: &()) -> Result<(), io::Error> {
         let service = Arc::new(ExecutorService {
             worker_host: ctx
-                .service::<WorkerHostService>()
+                .service_snapshot::<WorkerHostService>()
                 .map_err(io::Error::other)?,
             cancellation: ctx.cancellation(),
             launches: Mutex::default(),

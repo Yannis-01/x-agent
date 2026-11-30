@@ -36,7 +36,7 @@ async fn provider(context: &cordis_rs::Context, label: &'static str) -> cordis_r
                 FunctionPlugin::new(
                     "oracle-model",
                     move |scope: PluginRunContext, _: Arc<()>| async move {
-                        scope.publish(Arc::new(Model { label })).unwrap();
+                        scope.provide(Arc::new(Model { label })).unwrap();
                         Ok::<_, Infallible>(())
                     },
                 ),
@@ -62,7 +62,7 @@ async fn main() {
             let output = output.clone();
             async move {
                 let settings = scope
-                    .service_ref::<Model>()
+                    .get::<Model>()
                     .unwrap()
                     .resolve_config(
                         map(json!({"base":true,"prefix":"base","limit":1})),
@@ -75,7 +75,7 @@ async fn main() {
                     .insert("config_declared_merge".into(), json!(settings));
                 let local = scope.with_service_intercept::<Model>(map(json!({"prefix":"local"})));
                 let settings = local
-                    .service_ref::<Model>()
+                    .get::<Model>()
                     .unwrap()
                     .resolve_config(Map::new(), [])
                     .unwrap();
@@ -102,7 +102,7 @@ async fn main() {
             let output = output.clone();
             async move {
                 let settings = scope
-                    .service_ref::<Model>()
+                    .get::<Model>()
                     .unwrap()
                     .resolve_config(Map::new(), [])
                     .unwrap();
@@ -167,7 +167,7 @@ async fn main() {
                         let (flag, output) = (flag.clone(), output.clone());
                         async move {
                             let publication = scope
-                                .publish_for(
+                                .provide_for(
                                     Some(Arc::new(Model { label: "checked" })),
                                     move |_, caller| {
                                         flag.load(Ordering::Acquire)

@@ -21,11 +21,172 @@ pub(crate) struct DispatchEntry<E: Event> {
     event: PhantomData<fn() -> E>,
 }
 
-pub(super) struct ClaimedListener<E: Event> {
-    pub(super) listener: Arc<Listener<E>>,
-    pub(super) context: ListenerContext,
+struct ClaimedListener<E: Event> {
+    listener: Arc<Listener<E>>,
+    context: ListenerContext,
     // 先释放回调，再允许注销清理捕捉到的资源。
-    pub(super) claim: CallbackClaim,
+    claim: CallbackClaim,
+}
+
+/// Both admission policies share callback execution. Retained captures defer
+/// consuming once until their callback actually begins.
+#[derive(Clone, Copy)]
+enum Admission {
+    OnInvoke,
+    Retained,
+}
+
+#[derive(Clone, Copy)]
+enum Eligibility {
+    Notification,
+    Query,
+    SyncQuery,
+    Pipeline,
+    Any,
+}
+impl Eligibility {
+    fn accepts(self, kind: ListenerKind) -> bool {
+        use ListenerKind::*;
+        match self {
+            Self::Notification => matches!(kind, Observer | SyncObserver | Callback | SyncCallback),
+            Self::Query => matches!(kind, Responder | SyncResponder | Callback | SyncCallback),
+            Self::SyncQuery => matches!(kind, SyncResponder | SyncCallback),
+            Self::Pipeline => matches!(kind, Mapper | Around),
+            Self::Any => true,
+        }
+    }
+}
+
+pub(super) struct Invocation<E: Event> {
+    pending_wait: Option<crate::wait_graph::WaitEdge>,
+    pub(super) entry: DispatchEntry<E>,
+    claimed: ClaimedListener<E>,
+    admission: Admission,
+}
+impl<E: Event> Invocation<E> {
+    pub(super) fn retain_until(&mut self, node: crate::wait_graph::WaitNode) {
+        self.pending_wait = Some(crate::wait_graph::WaitEdge::mandatory(
+            Some(self.claimed.claim.node()),
+            node,
+        ));
+    }
+    fn begin(&mut self) {
+        drop(self.pending_wait.take());
+        if matches!(self.admission, Admission::Retained) {
+            self.admission = Admission::OnInvoke;
+            if self.entry.raw.options.is_once() {
+                self.claimed.claim.consume_once();
+            }
+        }
+    }
+    pub(super) fn unsupported(&self, mode: super::DispatchMode) -> DispatchError {
+        DispatchError::UnsupportedListener {
+            registration: self.entry.raw.sequence(),
+            kind: self.entry.raw.kind,
+            mode,
+        }
+    }
+    pub(super) fn sync_call(
+        mut self,
+        args: &E::Args,
+        mode: super::DispatchMode,
+    ) -> Result<Option<E::Output>, CallbackFailure> {
+        self.sync_call_with(args, mode, |value| value)
+    }
+    fn sync_call_with<T>(
+        &mut self,
+        args: &E::Args,
+        mode: super::DispatchMode,
+        complete: impl FnOnce(Option<E::Output>) -> T,
+    ) -> Result<T, CallbackFailure> {
+        self.begin();
+        self.entry
+            .invoke_sync(&self.claimed.claim, || {
+                let result = match self.claimed.listener.0.as_ref() {
+                    Role::Sync(callback) => callback(self.claimed.context.clone(), args.clone()),
+                    _ => Err(CallbackError::with_source(self.unsupported(mode))),
+                };
+                result.map(complete)
+            })
+            .map_err(|error| self.entry.failure(error))
+    }
+    pub(super) async fn call(
+        mut self,
+        args: &E::Args,
+        mode: super::DispatchMode,
+    ) -> Result<Option<E::Output>, CallbackFailure> {
+        self.call_with(args, mode, |value| value).await
+    }
+    async fn call_with<T: Send>(
+        &mut self,
+        args: &E::Args,
+        mode: super::DispatchMode,
+        complete: impl FnOnce(Option<E::Output>) -> T + Send,
+    ) -> Result<T, CallbackFailure> {
+        if is_sync(self.entry.raw.kind) {
+            return self.sync_call_with(args, mode, complete);
+        }
+        self.begin();
+        let invocation = &*self;
+        self.entry
+            .invoke(&self.claimed.claim, || {
+                Box::pin(async move {
+                    let result = match invocation.claimed.listener.0.as_ref() {
+                        Role::Async(callback) => {
+                            callback(invocation.claimed.context.clone(), args.clone()).await
+                        }
+                        _ => Err(CallbackError::with_source(invocation.unsupported(mode))),
+                    };
+                    result.map(complete)
+                })
+            })
+            .await
+            .map_err(|error| self.entry.failure(error))
+    }
+    async fn observe(
+        mut self,
+        args: &E::Args,
+        mode: super::DispatchMode,
+    ) -> Option<CallbackFailure> {
+        self.call_with(args, mode, drop).await.err()
+    }
+    pub(super) async fn map_args(&mut self, args: E::Args) -> Result<E::Args, CallbackError> {
+        self.begin();
+        let Role::Mapper(callback) = self.claimed.listener.0.as_ref() else {
+            return Err(CallbackError::with_source(
+                self.unsupported(super::DispatchMode::Waterfall),
+            ));
+        };
+        self.entry
+            .invoke(&self.claimed.claim, || {
+                callback(self.claimed.context.clone(), args)
+            })
+            .await
+    }
+    pub(super) async fn around(
+        &mut self,
+        args: E::Args,
+        next: EventNext<E>,
+    ) -> Result<E::Output, CallbackError> {
+        self.begin();
+        let Role::Around(callback) = self.claimed.listener.0.as_ref() else {
+            return Err(CallbackError::with_source(
+                self.unsupported(super::DispatchMode::Waterfall),
+            ));
+        };
+        self.entry
+            .invoke(&self.claimed.claim, || {
+                callback(self.claimed.context.clone(), args, next)
+            })
+            .await
+    }
+}
+
+pub(super) fn is_sync(kind: ListenerKind) -> bool {
+    matches!(
+        kind,
+        ListenerKind::SyncCallback | ListenerKind::SyncObserver | ListenerKind::SyncResponder
+    )
 }
 
 impl<E: Event> DispatchEntry<E> {
@@ -36,15 +197,30 @@ impl<E: Event> DispatchEntry<E> {
         }
     }
 
-    fn claim(
-        &self,
-        caller: Option<&Arc<crate::Context>>,
-        eligible: impl FnOnce(ListenerKind) -> bool,
-    ) -> Option<ClaimedListener<E>> {
-        self.claim_with(caller, eligible, false)
+    pub(super) fn retain(&self, caller: Option<&Arc<crate::Context>>) -> Option<Invocation<E>> {
+        self.admit(caller, Eligibility::Any, Admission::Retained)
     }
 
-    pub(super) fn claim_with(
+    fn admit(
+        &self,
+        caller: Option<&Arc<crate::Context>>,
+        eligibility: Eligibility,
+        admission: Admission,
+    ) -> Option<Invocation<E>> {
+        self.claim_with(
+            caller,
+            |kind| eligibility.accepts(kind),
+            matches!(admission, Admission::Retained),
+        )
+        .map(|claimed| Invocation {
+            pending_wait: None,
+            entry: Self::new(self.raw.clone()),
+            claimed,
+            admission,
+        })
+    }
+
+    fn claim_with(
         &self,
         caller: Option<&Arc<crate::Context>>,
         eligible: impl FnOnce(ListenerKind) -> bool,
@@ -134,46 +310,9 @@ impl<E: Event> DispatchEntry<E> {
         args: &E::Args,
         caller: Option<&Arc<crate::Context>>,
     ) -> Option<CallbackFailure> {
-        let claimed = self.claim(caller, |kind| {
-            matches!(
-                kind,
-                ListenerKind::Observer
-                    | ListenerKind::SyncObserver
-                    | ListenerKind::Callback
-                    | ListenerKind::SyncCallback
-            )
-        })?;
-        self.observe_claimed(args, claimed).await
-    }
-
-    async fn observe_claimed(
-        &self,
-        args: &E::Args,
-        claimed: ClaimedListener<E>,
-    ) -> Option<CallbackFailure> {
-        let result = match claimed.listener.0.as_ref() {
-            Role::Callback(callback) => {
-                self.invoke(&claimed.claim, || {
-                    let future = callback(claimed.context.clone(), args.clone());
-                    Box::pin(async move { future.await.map(drop) })
-                })
-                .await
-            }
-            Role::SyncCallback(callback) => self.invoke_sync(&claimed.claim, || {
-                callback(claimed.context.clone(), args.clone()).map(drop)
-            }),
-            Role::Observer(callback) => {
-                self.invoke(&claimed.claim, || {
-                    callback(claimed.context.clone(), args.clone())
-                })
-                .await
-            }
-            Role::SyncObserver(callback) => self.invoke_sync(&claimed.claim, || {
-                callback(claimed.context.clone(), args.clone())
-            }),
-            _ => unreachable!("observer role fixed at registration"),
-        };
-        result.err().map(|error| self.failure(error))
+        self.admit(caller, Eligibility::Notification, Admission::OnInvoke)?
+            .observe(args, super::DispatchMode::NotifySerial)
+            .await
     }
 }
 
@@ -222,14 +361,12 @@ impl<E: Event> EventDispatch<E> {
         &self,
         mut predicate: impl FnMut(&super::ListenerInfo) -> bool,
     ) -> Result<Self, super::SelectionError> {
-        let mut selected = Vec::new();
-        for entry in self.0.iter() {
-            if panic_boundary::run(|| predicate(&entry.raw.info()))
-                .map_err(|_| super::SelectionError::PredicatePanicked)?
-            {
-                selected.push(DispatchEntry::new(entry.raw.clone()));
-            }
-        }
+        let selected = filter_entries(
+            self.0.iter(),
+            |entry| entry.raw.info(),
+            &mut predicate,
+            |entry| DispatchEntry::new(entry.raw.clone()),
+        )?;
         Ok(Self(selected.into(), self.1.clone()))
     }
     pub fn len(&self) -> usize {
@@ -284,18 +421,16 @@ impl<E: Event> EventDispatch<E> {
         for index in 0..this.0.len() {
             let entry = &this.0[index];
             if entry.raw.kind == ListenerKind::SyncObserver {
-                let Some(claimed) = entry.claim(this.caller(), |_| true) else {
+                let Some(mut invocation) = entry.admit(
+                    this.caller(),
+                    Eligibility::Notification,
+                    Admission::OnInvoke,
+                ) else {
                     continue;
                 };
-                let Role::SyncObserver(callback) = claimed.listener.0.as_ref() else {
-                    unreachable!()
-                };
-                let result = entry.invoke_sync(&claimed.claim, || {
-                    callback(claimed.context.clone(), (*args).clone())
-                });
-                drop(claimed);
-                if let Err(error) = result {
-                    let failure = entry.failure(error);
+                let result = invocation.sync_call_with(&args, super::DispatchMode::Emit, drop);
+                drop(invocation);
+                if let Err(failure) = result {
                     if contained {
                         failed(failure);
                     } else {
@@ -361,21 +496,12 @@ impl<E: Event> EventDispatch<E> {
     ) -> Result<Option<E::Output>, DispatchError> {
         let (this, args) = self.checked(super::DispatchMode::Bail, args)?;
         for entry in this.0.iter() {
-            let Some(claimed) = entry.claim(this.caller(), |kind| {
-                matches!(
-                    kind,
-                    ListenerKind::SyncResponder | ListenerKind::SyncCallback
-                )
-            }) else {
+            let Some(mut invocation) =
+                entry.admit(this.caller(), Eligibility::SyncQuery, Admission::OnInvoke)
+            else {
                 continue;
             };
-            let result = entry.invoke_sync(&claimed.claim, || match claimed.listener.0.as_ref() {
-                Role::SyncResponder(callback) => callback(claimed.context.clone(), args.clone()),
-                Role::SyncCallback(callback) => {
-                    callback(claimed.context.clone(), args.clone()).map(Some)
-                }
-                _ => unreachable!(),
-            });
+            let result = invocation.sync_call_with(&args, super::DispatchMode::Bail, |value| value);
             match result {
                 Ok(Some(output)) => {
                     if let Some(output) = filter_response(output, &predicate)
@@ -385,7 +511,7 @@ impl<E: Event> EventDispatch<E> {
                     }
                 }
                 Ok(None) => {}
-                Err(error) => return Err(DispatchError::Callbacks(vec![entry.failure(error)])),
+                Err(failure) => return Err(DispatchError::Callbacks(vec![failure])),
             }
         }
         Ok(None)
@@ -398,41 +524,14 @@ impl<E: Event> EventDispatch<E> {
     ) -> Result<Option<E::Output>, DispatchError> {
         let (this, args) = self.checked(super::DispatchMode::Serial, args)?;
         for entry in this.0.iter() {
-            let Some(claimed) = entry.claim(this.caller(), |kind| {
-                matches!(
-                    kind,
-                    ListenerKind::Responder
-                        | ListenerKind::SyncResponder
-                        | ListenerKind::Callback
-                        | ListenerKind::SyncCallback
-                )
-            }) else {
+            let Some(mut invocation) =
+                entry.admit(this.caller(), Eligibility::Query, Admission::OnInvoke)
+            else {
                 continue;
             };
-            let result = match claimed.listener.0.as_ref() {
-                Role::Callback(callback) => {
-                    entry
-                        .invoke(&claimed.claim, || {
-                            let future = callback(claimed.context.clone(), args.clone());
-                            Box::pin(async move { future.await.map(Some) })
-                        })
-                        .await
-                }
-                Role::SyncCallback(callback) => entry.invoke_sync(&claimed.claim, || {
-                    callback(claimed.context.clone(), args.clone()).map(Some)
-                }),
-                Role::Responder(callback) => {
-                    entry
-                        .invoke(&claimed.claim, || {
-                            callback(claimed.context.clone(), args.clone())
-                        })
-                        .await
-                }
-                Role::SyncResponder(callback) => entry.invoke_sync(&claimed.claim, || {
-                    callback(claimed.context.clone(), args.clone())
-                }),
-                _ => unreachable!("responder role fixed at registration"),
-            };
+            let result = invocation
+                .call_with(&args, super::DispatchMode::Serial, |value| value)
+                .await;
             match result {
                 Ok(Some(output)) => {
                     if let Some(output) = filter_response(output, &predicate)
@@ -442,7 +541,7 @@ impl<E: Event> EventDispatch<E> {
                     }
                 }
                 Ok(None) => continue,
-                Err(error) => return Err(DispatchError::Callbacks(vec![entry.failure(error)])),
+                Err(failure) => return Err(DispatchError::Callbacks(vec![failure])),
             }
         }
         Ok(None)
@@ -502,19 +601,19 @@ fn waterfall_step<E: Event>(
     Box::pin(async move {
         while let Some(entry) = entries.get(cursor) {
             cursor += 1;
-            let Some(claimed) = entry.claim(caller.as_ref(), |kind| {
-                matches!(kind, ListenerKind::Mapper | ListenerKind::Around)
-            }) else {
+            let Some(mut invocation) =
+                entry.admit(caller.as_ref(), Eligibility::Pipeline, Admission::OnInvoke)
+            else {
                 continue;
             };
-            match claimed.listener.0.as_ref() {
-                Role::Mapper(callback) => {
-                    args = entry
-                        .invoke(&claimed.claim, || callback(claimed.context.clone(), args))
+            match invocation.entry.raw.kind {
+                ListenerKind::Mapper => {
+                    args = invocation
+                        .map_args(args)
                         .await
                         .map_err(|error| DispatchError::Callbacks(vec![entry.failure(error)]))?;
                 }
-                Role::Around(callback) => {
+                ListenerKind::Around => {
                     let downstream = entries.clone();
                     let caller = caller.clone();
                     let executor = caller
@@ -530,21 +629,12 @@ fn waterfall_step<E: Event>(
                                 .map_err(CallbackError::with_source)
                         })
                     });
-                    return entry
-                        .invoke(&claimed.claim, || {
-                            callback(claimed.context.clone(), args, next)
-                        })
+                    return invocation
+                        .around(args, next)
                         .await
                         .map_err(|error| DispatchError::Callbacks(vec![entry.failure(error)]));
                 }
-                Role::Callback(_)
-                | Role::SyncCallback(_)
-                | Role::Observer(_)
-                | Role::Responder(_)
-                | Role::SyncObserver(_)
-                | Role::SyncResponder(_) => {
-                    unreachable!("listener role fixed at registration")
-                }
+                _ => unreachable!("listener role fixed at registration"),
             }
         }
         in_callback(None, || terminal(args))
@@ -610,7 +700,24 @@ pub(super) fn contain_panic<T>(operation: impl FnOnce() -> T) -> Result<T, Callb
     panic_boundary::run(operation).map_err(|_| CallbackError::new("event callback panicked"))
 }
 
-fn report(failures: Vec<CallbackFailure>) -> Result<(), DispatchError> {
+pub(super) fn filter_entries<T, U>(
+    entries: impl IntoIterator<Item = T>,
+    info: impl Fn(&T) -> super::ListenerInfo,
+    mut predicate: impl FnMut(&super::ListenerInfo) -> bool,
+    selected: impl Fn(T) -> U,
+) -> Result<Vec<U>, super::SelectionError> {
+    let mut result = Vec::new();
+    for entry in entries {
+        if panic_boundary::run(|| predicate(&info(&entry)))
+            .map_err(|_| super::SelectionError::PredicatePanicked)?
+        {
+            result.push(selected(entry));
+        }
+    }
+    Ok(result)
+}
+
+pub(super) fn report(failures: Vec<CallbackFailure>) -> Result<(), DispatchError> {
     if failures.is_empty() {
         Ok(())
     } else {

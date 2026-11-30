@@ -49,7 +49,12 @@ impl<P: Property> Accessor<P> {
 }
 
 fn resolve<P: Property>(context: &Context) -> Result<ServiceLease<Accessor<P>>, ReflectionError> {
-    match context.lease::<Accessor<P>>() {
+    // Resolve the accessor definition directly. TS invokes its getter/setter
+    // before internal/get/set; this implementation lookup is not a service read.
+    match context
+        .service_publication::<Accessor<P>>()
+        .and_then(|publication| ServiceLease::new(&publication))
+    {
         Ok(lease) => Ok(lease),
         Err(ServiceLookupError::Undeclared { .. }) => Ok(context.lease_visible::<Accessor<P>>()?),
         Err(error) => Err(error.into()),
@@ -132,7 +137,7 @@ impl ReflectionExt for PluginRunContext {
         &self,
         accessor: Accessor<P>,
     ) -> Result<ServicePublication<Accessor<P>>, ResourceError> {
-        self.publish(Arc::new(accessor))
+        self.provide(Arc::new(accessor))
     }
     fn mixin_service<P: Property, S: Service>(
         &self,

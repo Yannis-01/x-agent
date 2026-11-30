@@ -50,13 +50,7 @@ impl<C> GroupSpec<C> {
         self
     }
     fn validate(&self) -> Result<(), PlanError> {
-        let mut names = HashSet::new();
-        for placement in &self.placements {
-            if !names.insert(placement.service_name) {
-                return Err(PlanError::DuplicatePlacement(placement.service_name));
-            }
-        }
-        Ok(())
+        ServicePlacement::validate(&self.placements).map_err(PlanError::DuplicatePlacement)
     }
 }
 
@@ -204,25 +198,18 @@ impl<C> LoadPlan<C> {
                 views.push(GroupView::Disabled);
                 continue;
             }
-            let mut context = if group.spec.scoped {
-                base.with_child_event_scope()
-            } else {
-                base.clone()
-            };
-            let mut failed = None;
-            for placement in &group.spec.placements {
-                match (placement.apply)(context.clone()) {
-                    Ok(next) => context = next,
+            views.push(
+                match ServicePlacement::view(
+                    base.clone(),
+                    group.spec.scoped,
+                    &group.spec.placements,
+                ) {
                     Err(error) => {
-                        failed = Some(error);
-                        break;
+                        GroupView::Failed(EntryGroup(self.identity, index), Arc::new(error))
                     }
-                }
-            }
-            views.push(match failed {
-                Some(error) => GroupView::Failed(EntryGroup(self.identity, index), Arc::new(error)),
-                None => GroupView::Ready(context),
-            });
+                    Ok(context) => GroupView::Ready(context),
+                },
+            );
         }
         views
     }

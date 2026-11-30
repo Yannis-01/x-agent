@@ -379,15 +379,15 @@ impl LiveLoader {
     /// entries' lifecycle/configuration outcomes. Pending and Failed are valid
     /// settled states; callers must inspect the returned snapshots.
     pub async fn settle(&self) -> Result<Vec<LiveEntrySnapshot>, LiveLoaderError> {
-        let (reply, response) = oneshot::channel();
-        self.request(Command::Settle { reply }, response).await
+        self.request(|reply| Command::Settle { reply }).await
     }
 
     async fn request<T>(
         &self,
-        command: Command,
-        response: oneshot::Receiver<Result<T, LiveLoaderError>>,
+        build: impl FnOnce(Reply<T>) -> Command,
     ) -> Result<T, LiveLoaderError> {
+        let (reply, response) = oneshot::channel();
+        let command = build(reply);
         let wait = match WaitEdge::enter(WaitNode::current(), self.shared.node()) {
             Ok(wait) => wait,
             Err(_) => {
@@ -439,19 +439,15 @@ impl LiveLoader {
                     .await
             })
         }
-        let (reply, response) = oneshot::channel();
-        self.request(
-            Command::Insert {
-                metadata: self.metadata.clone(),
-                location,
-                key: key.into(),
-                payload: prepared.payload,
-                start: start::<P>,
-                enabled,
-                reply,
-            },
-            response,
-        )
+        self.request(|reply| Command::Insert {
+            metadata: self.metadata.clone(),
+            location,
+            key: key.into(),
+            payload: prepared.payload,
+            start: start::<P>,
+            enabled,
+            reply,
+        })
         .await
     }
 
@@ -460,15 +456,11 @@ impl LiveLoader {
         key: &str,
         revision: u64,
     ) -> Result<LiveEntrySnapshot, LiveLoaderError> {
-        let (reply, response) = oneshot::channel();
-        self.request(
-            Command::Enable {
-                key: key.into(),
-                revision,
-                reply,
-            },
-            response,
-        )
+        self.request(|reply| Command::Enable {
+            key: key.into(),
+            revision,
+            reply,
+        })
         .await
     }
     pub async fn disable(
@@ -476,15 +468,11 @@ impl LiveLoader {
         key: &str,
         revision: u64,
     ) -> Result<LiveStopOutcome, LiveLoaderError> {
-        let (reply, response) = oneshot::channel();
-        self.request(
-            Command::Disable {
-                key: key.into(),
-                revision,
-                reply,
-            },
-            response,
-        )
+        self.request(|reply| Command::Disable {
+            key: key.into(),
+            revision,
+            reply,
+        })
         .await
     }
     pub async fn remove(
@@ -492,15 +480,11 @@ impl LiveLoader {
         key: &str,
         revision: u64,
     ) -> Result<Option<DisposeReport>, LiveLoaderError> {
-        let (reply, response) = oneshot::channel();
-        self.request(
-            Command::Remove {
-                key: key.into(),
-                revision,
-                reply,
-            },
-            response,
-        )
+        self.request(|reply| Command::Remove {
+            key: key.into(),
+            revision,
+            reply,
+        })
         .await
     }
     pub async fn restart(
@@ -508,26 +492,18 @@ impl LiveLoader {
         key: &str,
         revision: u64,
     ) -> Result<LiveEntrySnapshot, LiveLoaderError> {
-        let (reply, response) = oneshot::channel();
-        self.request(
-            Command::Restart {
-                key: key.into(),
-                revision,
-                reply,
-            },
-            response,
-        )
+        self.request(|reply| Command::Restart {
+            key: key.into(),
+            revision,
+            reply,
+        })
         .await
     }
     pub async fn refresh(&self, key: &str) -> Result<LiveEntrySnapshot, LiveLoaderError> {
-        let (reply, response) = oneshot::channel();
-        self.request(
-            Command::Refresh {
-                key: key.into(),
-                reply,
-            },
-            response,
-        )
+        self.request(|reply| Command::Refresh {
+            key: key.into(),
+            reply,
+        })
         .await
     }
 
@@ -582,18 +558,14 @@ impl LiveLoader {
         if !Arc::ptr_eq(&prepared.owner, &self.shared.owner) {
             return Err(LiveLoaderError::WrongLoader);
         }
-        let (reply, response) = oneshot::channel();
-        self.request(
-            Command::Update {
-                key: prepared.key,
-                revision: prepared.revision,
-                payload: prepared.payload,
-                change: prepared.change,
-                native_revision: prepared.native_revision,
-                reply,
-            },
-            response,
-        )
+        self.request(|reply| Command::Update {
+            key: prepared.key,
+            revision: prepared.revision,
+            payload: prepared.payload,
+            change: prepared.change,
+            native_revision: prepared.native_revision,
+            reply,
+        })
         .await
     }
 
@@ -603,8 +575,7 @@ impl LiveLoader {
         if self.shared.terminated.load(Ordering::Acquire) {
             return Ok(Vec::new());
         }
-        let (reply, response) = oneshot::channel();
-        self.request(Command::Close { reply }, response).await
+        self.request(|reply| Command::Close { reply }).await
     }
 }
 

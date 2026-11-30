@@ -34,14 +34,14 @@ async fn notifications_are_committed_reentrant_realm_filtered_value_snapshots() 
                                 let seen = seen.clone();
                                 async move {
                                     let inspection = ctx.root();
-                                    ctx.listen::<InternalService>(
-                                        ListenerOptions::global(),
+                                    ctx.on::<InternalService>(
                                         Listener::observer_sync(move |_, change: ServiceChange| {
                                             // Runtime lookup re-enters the catalog: notification must be outside locks.
                                             let _ = inspection.lookup_service::<Counter>();
                                             seen.lock().unwrap().push(change);
                                             Ok(())
-                                        }),
+                                        })
+                                        .options(ListenerOptions::global()),
                                     )
                                     .unwrap();
                                     Ok::<_, Infallible>(())
@@ -64,7 +64,7 @@ async fn notifications_are_committed_reentrant_realm_filtered_value_snapshots() 
                 FunctionPlugin::new("counter", move |ctx: PluginRunContext, _: Arc<()>| {
                     let exported = exported.clone();
                     async move {
-                        let publication = ctx.publish(Arc::new(Counter(1))).unwrap();
+                        let publication = ctx.provide(Arc::new(Counter(1))).unwrap();
                         // Staged values never escape in InternalService.
                         *exported.lock().unwrap() = Some(publication);
                         Ok::<_, Infallible>(())
@@ -126,12 +126,12 @@ async fn failed_startup_does_not_publish_service_notifications() {
                 FunctionPlugin::new("recorder", move |ctx: PluginRunContext, _: Arc<()>| {
                     let export = export.clone();
                     async move {
-                        ctx.listen::<InternalService>(
-                            ListenerOptions::global(),
+                        ctx.on::<InternalService>(
                             Listener::observer_sync(move |_, _: ServiceChange| {
                                 *export.lock().unwrap() += 1;
                                 Ok(())
-                            }),
+                            })
+                            .options(ListenerOptions::global()),
                         )
                         .unwrap();
                         Ok::<_, Infallible>(())
@@ -148,7 +148,7 @@ async fn failed_startup_does_not_publish_service_notifications() {
         .spawn(
             PreparedPlugin::prepare(
                 FunctionPlugin::new("failed", |ctx: PluginRunContext, _: Arc<()>| async move {
-                    ctx.publish(Arc::new(Counter(7))).unwrap();
+                    ctx.provide(Arc::new(Counter(7))).unwrap();
                     Err::<(), _>(std::io::Error::other("startup rejected"))
                 }),
                 (),

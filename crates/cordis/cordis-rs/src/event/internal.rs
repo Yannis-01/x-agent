@@ -33,6 +33,23 @@ impl Event for InternalService {
 }
 
 impl Context {
+    pub(crate) fn notify_internal<E: Event>(
+        &self,
+        args: E::Args,
+        select: impl FnOnce(
+            super::EventDispatch<E>,
+        ) -> Result<super::EventDispatch<E>, super::SelectionError>,
+        failure: &'static str,
+    ) {
+        if let Ok(dispatch) = self.select::<E>(crate::EventRouting::Broadcast)
+            && let Ok(dispatch) = select(dispatch)
+        {
+            let observations = self.inner.observations.clone();
+            let _ = dispatch.emit_now_contained(args, move |_| {
+                observations.log(crate::LogLevel::Error, E::NAME, failure)
+            });
+        }
+    }
     pub(crate) fn notify_service(&self, change: ServiceChange) {
         #[cfg(feature = "loader")]
         {
@@ -45,22 +62,16 @@ impl Context {
         }
         let key = change.key;
         let declaration = change.declaration;
-        if let Ok(dispatch) = self.select::<InternalService>(crate::EventRouting::Broadcast) {
-            let observations = self.inner.observations.clone();
-            let Ok(dispatch) = dispatch.filter(move |info| {
-                info.context()
-                    .is_some_and(|context| context.service_view.position(declaration) == key)
-            }) else {
-                return;
-            };
-            let _ = dispatch.emit_now_contained(change, move |_| {
-                observations.log(
-                    crate::LogLevel::Error,
-                    "internal/service",
-                    "service listener failed",
-                )
-            });
-        }
+        self.notify_internal::<InternalService>(
+            change,
+            move |dispatch| {
+                dispatch.filter(move |info| {
+                    info.context()
+                        .is_some_and(|context| context.service_view.position(declaration) == key)
+                })
+            },
+            "service listener failed",
+        );
     }
 }
 

@@ -1,6 +1,6 @@
 mod plugin;
 
-use cordis_rs::{EventRouting, PreparedPlugin, Runtime};
+use cordis_rs::{PreparedPlugin, Runtime};
 use plugin::{EventsPlugin, Tick, TickSource};
 use std::sync::{
     Arc,
@@ -24,7 +24,7 @@ async fn main() {
 
     fiber.dispose().await.unwrap();
     assert!(ctx.lookup_service::<TickSource>().is_err());
-    ctx.emit::<Tick>(EventRouting::Broadcast, 3).unwrap();
+    ctx.emit::<Tick>(3).unwrap();
     assert_eq!(counter.load(Ordering::SeqCst), 2);
     println!("disposed: 2");
 }

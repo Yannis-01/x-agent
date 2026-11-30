@@ -76,19 +76,27 @@
 
 ### CORDIS-FU-007 DSH 插件接口复刻中的派发快照、动态反射与调用方追踪
 
+
+
+
+
 - 2026-11-28 六项固定用途补齐：`Service.tracker` 的 ctx 归属由 `TraceContext::new_resource_group` 与 SDK acquire 承接，贡献按调用方精确代次独立清理。`ReflectView::props/store` 提供属性分类、全部 Realm 的服务数据/owner/位置诊断，`Context::event_listeners` 提供不取得执行权的登记元数据。新增 `InternalPlugin` 的加入、接受停止和移除通知；自身异步启动取消继续使用代次 cancellation，正常 Driver 在 Stopping 的同步前沿完成后才清理。固定 MCP 的 `internal/config` 名称冲突校验由既有类型化更新预审表达。实现和回归分别见 `service_tracker.rs`、`directory_inventory.rs`、`listener_inventory.rs`、`internal_plugin.rs`、`internal_config.rs`。框架负责人维护这些接口，插件负责人按明确的 Rust 类型、候选可见性和代次所有权迁移实际业务；任意 JS Proxy/next/可变内部表协议及实际插件端到端验收仍不因此关闭，FU-007 保持开放。
 - 2026-11-28 低成本缺口补齐：新增 `FiberHandle::inject` / `InjectSpec::entries`，提供已提交依赖声明的独立元数据快照；已验证 Pending/Failed、更新准备与否决、提交后切换、最终退休及不授予服务访问权。固定 DSH 的 `internal/dispatch` 用于持久终端活动时拒绝所属会话的沙箱切换，已有 `on_any_dispatch` 与 `prepare_dispatch` 的同步检查完成该用途，本轮补充提交前状态不变、会话身份、全部派发入口及代次撤销回归。两项按固定源码用途计可用，不宣称可变 JS 字典或同名元事件协议已移植；反射目录、Tracker、其他内部控制事件和实际插件迁移仍分别跟进。
 - 2026-11-28 固定用途确认：DSH 的 `Context.parallel` 是等待全部通知完成并聚合失败，现有 `emit_parallel` 已提供，新增回归覆盖同步/异步失败、panic、once、旧快照和卸载排空。`symbols.original` 的三个使用点用于保持原对象身份和去重，已有 `Traceable::original`/`Arc::ptr_eq` 对应；`Context.isolate` 的服务槽位用途已有类型化 Realm。客户端动态 Context 使用有限动词白名单，可显式映射到已有资源、监听、发布和 Timer 操作；当时尚缺的反射目录、Tracker、内部控制事件及 `Fiber.inject` 分别计缺口；后续补齐见本项顶部记录。具体业务插件移植尚未验收，内核负责人维护原语，插件负责人迁移调用并重跑业务回归；不关闭本项。
+
+
 
 - 2026-11-27 追踪与服务通知补齐：`get_traceable`/`Traceable` 分开保存调用位置和定义位置，嵌套视图继续传播；`ServiceRef::trace` 在同步及异步调用期间保留精确发布的资源。`InternalService` 提供提交后 Realm 筛选和值快照，候选失败不发通知。原生回归见 `traceable.rs`、`internal_service.rs`；固定 DSH Agent 工厂 create/resume 的 Rust 迁移尚未执行，动态反射、associate/noShadow 协议保持开放。插件负责人负责迁移与临时逻辑清理，服务/事件内核负责人负责正式接口，具体人员仍待团队确认。
 
 - 状态：派发快照的类型化准备、立即执行和失败隔离入口已补齐；动态反射及调用方追踪仍需逐用途定位，DSH 插件迁移尚未验收。
 
+
+
 - 插件负责人：Session、Agent、Typert/Gateway 及相关业务插件维护负责人，具体人员待团队确认。
 
 - rust-cordis 负责人及其他责任方：事件、服务与反射 SDK 维护负责人；跨语言协议由 Agent/宿主负责人共同确认，具体人员待团队确认。
 
-- 问题环境：当前 Cordis 0.2.0 工作区，源码审查约束由 `build_native_review.py` 的手工检查点维护；DSH 的宿主与客户端按各自 TypeScript 项目边界解析。
+- 问题环境：当前 Cordis 0.2.0 工作区，源码审查检查点见 `scripts/cordis_api_audit/build_native_review.py`；DSH 的宿主与客户端按各自 TypeScript 项目边界解析。
 
 - 应有设计与期望行为：业务能在提交前选定监听快照，按所需同步前沿执行通知并分别隔离失败；远程接口能发现应暴露的服务描述；服务调用方及作用域身份能在调用和清理期间正确传递。
 
@@ -104,7 +112,11 @@
 
 - 复查触发条件与下一步：派发子项已有最小场景及 Rust 回归，需求判定和接口覆盖已重算；插件负责人继续验收真实 DSH 路径。动态反射和调用方追踪由相关插件及框架负责人确认归因、取得独立替代和回归证据后再更新判定。
 
-- 实际修复与迁移：2026-11-27 补齐 `prepare_dispatch`、快照 `emit_now` 与 `emit_now_contained`，并扩展 Rust 回归和固定 4.0.5 的双端最小场景。更新 相关框架需求、逐 API 行为说明和 DSH 需求判定；没有声称实际 DSH 插件端到端通过。
+- 实际修复与迁移：2026-11-27 补齐 `prepare_dispatch`、快照 `emit_now` 与 `emit_now_contained`，并扩展 Rust 回归和固定 4.0.5 的双端最小场景。更新 CK08、逐 API 行为说明和 DSH 需求判定；没有声称实际 DSH 插件端到端通过。
+
+
+
+
 
 ### CORDIS-FU-006 原生热加载的构建兼容与代码保留限制
 
@@ -265,7 +277,7 @@
 ### CORDIS-FU-008 Pending Fiber 的稳定 effect 所有权与注册活性
 
 - 状态：已修复并关闭；2026-11-27 最终合成源码及 DSH 受影响同例已复验。
-- 发现日期与关联需求：2026-11-27；LSP、browser、computer 注册表的 TS caller-owned effect 语义，关联 相关框架需求。
+- 发现日期与关联需求：2026-11-27；LSP、browser、computer 注册表的 TS caller-owned effect 语义，关联 CK03。
 - 归因：Core 只有运行代次绑定的 defer/group/adopt；旧 RunContext 在 Pending 或重应用后不能表达稳定 Fiber 的新 effect 所有权，不是 Rust 语言限制。
 - 插件负责人：本次 DSH Rust 注册表维护方；框架负责人：本次 Cordis Core 维护方。
 - 原复现：source 失去发布后 consumer 进入 Pending；固定 TS 允许旧缓存 registry 新增 caller-owned effect，该 effect 跨恢复 apply 存活，下次卸载或最终 dispose 才清。Native defer/group/adopt 原先均拒绝。
@@ -274,10 +286,11 @@
 - 临时方案清理：LSP 取消强 Binding 策略及旧 generation 拒绝注册的补丁，改用真实 Core scope；不在 host 监听状态后另造生命周期驱动。
 - 验证：crates/cordis/cordis-rs/tests/fiber_effect_scope.rs 六项 Native 覆盖 Pending/恢复/再失依赖、嵌套、并发 stop、异步清理与取消等待、错误/panic 报告、DriverDrop、同步失活及清理重入拒绝。DSH 固定 TS 真实同例、blocked-cleanup 路由复用和四项嵌套 effect 转换矩阵已通过；最终广回归结果见本次交付记录。
 
+
 ### CORDIS-FU-009 会话批次通知的显式预准入
 
 - 状态：已修复并关闭；2026-11-27 当前合成源码通过 Core 全特性 377 项 Rust 测试、7 个 trybuild 夹具、严格 Clippy、API 生成页 --check 和格式/布局检查，DSH Actor 38 个真实 TS 可比较项无差异。证据见本批 core-summary；该关闭只对应本条通知预准入缺口。
-- 发现日期与关联需求：2026-11-27；DSH Session.append 的通知批次快照与 once 行为，关联 相关框架需求。
+- 发现日期与关联需求：2026-11-27；DSH Session.append 的通知批次快照与 once 行为，关联 CK08。
 - 插件负责人：本次 DSH Session/Host 维护方；框架负责人：本次 Cordis Core 维护方。
 - 原复现：真实固定 TS 在提交前收集整个批次的 bound callbacks。第一成员撤销 late listener，已收集的后续成员仍调用；同批两个成员捕获同一个 once wrapper，均调用。第二成员发送检查拒绝时，整批无状态修改和通知，下次 append 仍可调用 once。
 - 归因：prepare_dispatch 只选快照，不取得回调执行权；发布时重新 claim 会跳过被撤销项。Host 后置 enabled 标志亦会错误跳过已捕获项。这是 Core 原语与 Host 适配缺口，不是 Rust 语言无法表达。
@@ -288,9 +301,13 @@
 
 - CORDIS-FU-009 关闭补充：显式 Lease.dispose 同步发出 native request_dispose；每个监听绑定 WeakEffectHandle，原生 claim 统一按 Effect.cleanup→occurrence admission 锁序登记。清理尚未轮询时，新普通调用和新预准入立即拒绝；此前已准入项仍执行并维持 owner 排空。Native 7 项与其余受影响准备/once/policy 28 项全部通过，Host 4 项通过，真实 Actor 38 个可比较项无差异。初轮全特性失败是旧 all-event-policy 夹具误阻塞 owner 的 Active internal/status 通知；修正为仅阻塞 Ping，仍计数 Text 验证退休后不调用，未增大 timeout。最终全特性 Rust 计数与 7 个 trybuild 夹具、当前源指纹、严格 Clippy/API/layout/format 日志以相邻 dsh-rust-cordis/evidence/batch2/core-summary.json 为准；旧失败日志原样保留。
 
+
+
 ### CORDIS-FU-010 插件原语入口与内部生命周期机制的边界收敛
 
-- 状态：首轮收敛及迁移验证完成；常用作者原语、内部准入封装及 Core/DSH Host/Session 合成源码回归已通过。剩余所列差异继续跟踪，未以本轮验收宣称完整 TS 对等。本条只记录仍需处理的接口差异。
+- 2026-11-29 控制契约继续对齐：effect 的单个 disposer、同步迭代和异步流统一进入收集/失败回滚/逆序清理执行器；异步迭代关闭等待在途 next 并收回其最后产出，组可 ready 或直接 await。登记检查新增未知事件 wrap/wrap_async 与 takeover，支持按原 owner 转注册其他事件，短路默认登记和后续检查；同事件递归仍拒绝。服务 InternalGet/InternalSet 使用普通 on 登记同步 next 控制链，支持替代受保护的读取结果、候选值改写和写入否决；既有 get/lease/service_snapshot/set 已接入。属性 Accessor 和根宿主/反射目录读取保持独立。最终 Core 469 项与 7 个编译夹具、固定 TS 91 项、17 个新原复现、严格 Clippy、作者/教程和原生 HMR 通过；42 项文档/证据回归及生成检查通过，143 个检查点未漂移，详情见 validation.md；不宣称任意 JS Proxy 或全部 DSH 控制事件已兼容。DSH 存储层未在本轮修改。
+
+- 状态：首轮收敛及迁移验证完成；常用作者原语、内部准入封装及 Core/DSH Host/Session 合成源码回归已通过。剩余所列差异继续跟踪，未以本轮验收宣称完整 TS 对等。公开接口与行为边界见统一 API 文档，本条不重计兼容率。
 - 受影响插件与代码位置：Core 的 lib.rs、event.rs、event/dispatch.rs、context.rs、resources/listeners.rs、sdk/effects.rs、compat/v4.rs；官方 cordis-loader；相邻 dsh-rust-cordis 的 rust-dsh-host/pipeline.rs、events.rs 和 lib.rs，以及其 Session/Agent 调用方。
 - 插件负责人：DSH Host/Session 与官方插件示例维护方；具体人员待团队确认。
 - rust-cordis 负责人及其他责任方：Core 事件、资源与 SDK 维护方共同负责公共契约；Loader 维护方负责高级管理入口和迁移；具体人员待团队确认。
@@ -310,10 +327,13 @@
 - 后续能力补齐：异步 bail 已用 BailResult 的值/Promise 联合返回实现，遇到 Promise 即停止扫描；EventNext 改为 owned，run 调用即开始、丢弃等待不取消，共享剩余游标并可重复执行 terminal。框架 await 的反应时序由每 Runtime FIFO 队列补齐，插件 apply 自动纳入；DSH Host Next.run_checked 同步转发启动并保留结构化错误。最终 Core 438 项、7 个编译夹具、严格 Clippy 和固定 TS 83 项双端及源码守卫通过；作者示例、教程 6 章、官方 Loader 全目标与 API/能力文档 40 项回归通过，见 validation.md。SDK await_future/yield_now 作为源码级语言适配，普通 Rust await 的语义不被暗中改变。apply 的原生取消规则仍是主动语义选择，已单列，未当作 JS Promise 可取消的等价证明。
 - 尚需保留的 workaround：Iterator/Stream 通过明确组合清理；任意用户 Future 内部 Ready await 依赖的 JS 时序需在源码位置改用 SDK await_future，空边界使用 yield_now；Tokio yield 不保证严格交错顺序，完全透明模拟则需源码转换。外部 Tokio 任务不自动纳入框架队列。短时单次快照和保存的 next 保留未调用 owner，不能同时等待该 owner 退出。DSH 单次 terminal 策略留在适配层，Core 默认按 TS 4.0.5 共享游标。差异分别归因，不用 Rust 语言原因统称。
 
+- 2026-11-29 二次收敛：真实移除旧同义入口和 compat Context，统一默认参数及入门 FunctionPlugin；独立 Root inject 保留在原生 Context。双 Dispatch 共用调用核心，内部 callback 执行形态八种归一为四种；Loader 共用准备/安装，原高级能力及策略不变。现有调用、例子与断言同步迁移。Core 450 项与 7 个编译夹具、固定 TS 83 项、DSH 88 项、文档 44 项通过，详情与最终场景状态见 validation.md。源码仍未提交，本条不冒记为已完成最终提交验收；所列语言适配与真实差异继续保留。
+
+
 ### CORDIS-FU-011 撤销后的检查仍被旧快照误判为递归
 
 - 状态：已关闭。最终源码状态已通过全特性、原复现和受影响 DSH 回归。
-- 发现日期：2026-11-28；关联 相关框架需求，来自 DSH scoped dispatch 一次性检查的真实 TS 复现。
+- 发现日期：2026-11-28；关联 CK08，来自 DSH scoped dispatch 一次性检查的真实 TS 复现。
 - 插件负责人：本次 DSH Host 维护方；框架负责人：本次 Core 事件维护方。
 - 原复现：检查先注销自己，再同步发送同一事件。实际 Cordis4.0.5 的显式目标过滤加 disposer 组合正常完成；Rust 旧 RawListener 在检查活性前先检查 is_invoking，因尚未物理移除的旧条目错误拒绝嵌套发送。发送和监听注册的 typed/any 检查共用此错误顺序。
 - 修复：先 claim；已撤销、已退休或 once 已消费时直接跳过，再对仍有资格执行的检查判断递归。无新增公开 API，不改变有效递归检查的保护、原子注册或 owner 清理。
@@ -322,6 +342,7 @@
 - API 边界：原 TS internal/dispatch 本身广播，不自动按业务 carrier 过滤。Rust on_dispatch<E> 的目标过滤属于显式组合辅助接口；不能把原生 meta 广播记成 TS 缺陷。FU-010 的完整插件作者 API 收敛仍独立待处理。
 
 - 最终验收：Core 381 项 Rust 测试及 7 个 trybuild 用例通过，严格 Clippy、格式、API/能力生成检查和测试布局通过；DSH 78 项测试及具名事件33组、目标检查3组真实TS组合通过，旧287项保留原2项Prompt差异。第二/三批回归同时通过；源码与日志指纹见 当前 Core 回执（外部应用工作记录，不随本框架 MR 提交） 和 DSH 第四批回执（外部应用工作记录，不随本框架 MR 提交）。本批没有新增 Core 公开 API，FU010仍独立待处理。
+
 
 ### CORDIS-FU-012 受管资源计量的稳定元数据与准入释放契约
 
@@ -337,3 +358,48 @@
 - short-term workaround：在可信 Tool/Model/Storage/Edge、Wasm 和 Worker 入口绑定精确身份并同步预留 RAII 租约，租约随实际工作对象释放；仅声明覆盖这些接入点。Observation 用作变更提示与快照对账，不作准入或释放事实来源。
 - long-term solution：优先复用既有运行代次与 Effect/Service 所有权；评估最小只读资源类型、ID、owner、scope kind 和绑定代次契约，必要时再增加 opt-in 的注册提交/转移/清理准入票据。规则与资源计费单位留在 Resource Manager，不将 MB、Token、包权限和 OS 配额写入 Cordis 内核。
 - 复查触发与替换条件：MVP 证明需要通用覆盖，或 Core 资源/Service/作者契约收敛时，由双方复核；正式契约接入后移除对应宿主临时映射或包装，在最终实现状态重跑原场景、插件生命周期及受影响回归，并更新 API 审查与生成页。
+
+### CORDIS-FU-013 DSH 异步初始化期间的事件可见性
+
+- 状态：生产修复和内核/宿主回归已完成；DSH 第十批应用验收独立记录。
+- 需求与归因：time-context 在注册 timeContext 投影后立即安装 prepended pre-step，再等待注册 Promise。真实 TS ready/cancelled/disposed/failed 同例证明等待期间监听必须可见；旧 native 事务发布会使外部请求绕过该监听。属于框架缺少 TS 发布时机选择，不是插件 scope 问题。
+- 插件负责人：本批 Rust DSH time-context / Host 维护方；框架负责人：本批 Cordis 事件资源维护方。已本地记录，无远端消息或 issue。
+- 修复：Core publish_events 只选择后续事件注册的公开时机；DSH Host 自动选择。保留 native 默认事务发布、服务提交、原 owner/generation/effect、once 与清理屏障。Host 同步请求加载中 fiber 的取消，再等待实际清理；只读目录反射保持缓存服务读取，资源登记仍受生命周期控制。
+- 临时方案清理：没有通过把监听放到额外 Runtime、父级 scope 或提前宣布插件初始化成功绕过问题。
+- 证据：Core live_events 两例、原 prepared_dispatch/staged_events、整个 Core79目标/452项及7编译夹具、严格Clippy、固定4.0.5原语83例；DSH time-context/shell-env133例及4.0.5可直接运行的126例，原DSH vendor4.2缓存源码不兼容4.0.5的7例单列。最终应用指纹、浏览器和会话保留见 ../../dsh-rust-cordis/evidence/batch10/summary.json；该文件完成前不代表应用验收完成。
+
+### CORDIS-FU-014 插件启动依赖图预检与 Pending 根因诊断
+
+- 状态：设计待实现；已核对当前内核保护并执行双方必需依赖的最小验证。新增诊断能力尚未交付。
+- 发现日期与需求：2026-11-29；Plugin 依赖解析（外部应用工作记录，不随本框架 MR 提交）的静态依赖检测、运行诊断与治理评审。
+- 受影响插件与位置：宿主装配/插件管理、Loader、诊断工具；`cordis-rs/src/plugin.rs`、`service/store.rs`、`service/index.rs`、`lifecycle/handle.rs` 和 `wait_graph.rs`。
+- 插件负责人：CodeAgent 装配与插件管理维护方，具体人员待认领；框架负责人：Cordis Service/生命周期与官方 Loader 维护方，具体人员待认领。
+- 归因：增量设计覆盖跨内核和宿主的诊断缺口。现有服务发布预检会拒绝已公开/候选提供方形成的依赖环，包含可选依赖；执行等待图保护实际调用与退出等待。它们没有完整计划的提供项元数据，也不能单独解释未执行 apply 的 Pending 闭环。当前 Plugin 声明 inject，无统一 provides；现有公开快照尚未给出同一修订下完整的绑定图。
+- short-term workaround：受控宿主按装配配置记录预期提供项，结合 state、inject、service_inventory 与错误报告人工诊断；等待带产品明确的窗口。未知/动态提供项保持不确定，不全局拒绝。修复业务依赖方向；禁止自动删除必需依赖或用裸对象绕过租约。
+- long-term solution：冻结计划的提供项/依赖元数据，按精确类型和 realm 构建启动图与寿命图；先求可推进集合，再对剩余图求强连通分量；未知条件单列。评估最小只读绑定图与修订契约，诊断器在锁外分析并重查修订；宿主管理方承担超时、回滚和降级策略，可观测负责呈现。
+- 反馈状态：已记入本地设计与本台账；未发送外部消息或创建远端 issue。
+- 复查与关闭：实现方案通过评审、图事实接口或 Loader 计划变更时由双方复查。最终提交状态下重跑两/三节点环、自环、可选环、缺提供方、外部可行提供方、条件声明、realm 错配、重载、取消、治理回滚及修订竞争；移除被正式元数据替代的宿主临时映射。完成前保持未关闭。
+
+### CORDIS-FU-015 受管子插件 replace_instance 的后继所有权
+
+- 状态：当前行为已最小复现；框架契约和修复待评审、待实现，未关闭。
+- 发现日期与需求：2026-11-29；Plugin 子插件归属（外部应用工作记录，不随本框架 MR 提交）要求替换后的子实例继续由父插件清理。
+- 受影响插件与位置：需要切换子模块实现的装配插件；`cordis-rs/src/lifecycle/handle.rs::replace_instance`、`resources/owned/transfer.rs::register_owned_child` 及官方 Loader。
+- 插件负责人：采用子模块替换的装配插件维护方，具体人员待认领；框架负责人：Cordis owned child/生命周期维护方，具体人员待认领。
+- 归因：受管替换的框架组合契约缺口。父级清理闭包持有原子实例句柄，replace_instance 通过旧 Context 创建后继，未转交父级 owned child 登记。Context 来源不能单独证明后继所有权。当前只能承诺独立实例后继语义，不能把它描述成完整受管子插件替换。
+- short-term workaround：同实例用 update/restart；集合由父级 owned LiveLoader 管理；单 Service 连续切换用 owned ServiceSlot。普通先停后换先准备配置，等待旧实例退出并检查清理结果，再用仍有效的父 PluginRunContext mount 新实例；由控制器串行处理并检查启动结果，允许不可用窗口，新启动失败无自动恢复承诺。
+- long-term solution：优先在已有 owned child/Loader 上收敛父级受管替换操作。确保新旧候选始终可由父级关闭收回；明确准备失败、启动失败、不可用窗口、修订竞争、取消与已接收操作的结果；不扩展为自动内存迁移或多服务事务。
+- 反馈状态：已记录本地复现、设计和台账；未创建远端 issue 或发送消息。
+- 复查与关闭：正式契约接入后，由插件负责人替换对应组合方案，清理临时补偿；最终提交状态重跑父级替换后退出、替换失败、父级并发关闭、调用方取消、在途调用和连续替换，确认后继归属与最终资源清理。同步 API 行为审查、模块导读及生成检查后关闭。
+
+### CORDIS-FU-016 共享事件契约的名称治理与生成登记
+
+- 状态：工程治理需求待实现；运行时名称冲突检查已有，本项不将其记为缺陷。
+- 发现日期与需求：2026-11-29；Event 登记实现（外部应用工作记录，不随本框架 MR 提交）的名称规则、归属和项目级事件目录。
+- 受影响插件与位置：共享事件的业务插件和第三方接入；`cordis-rs/src/event/store.rs`、`event.rs`、`crates/core/contracts/` 与 `scripts/cordis_api_audit/`。
+- 插件负责人：各领域契约维护方及第三方接入维护方，具体人员待认领；框架负责人：Cordis 事件维护方；工具负责人：API/契约生成与 CI 维护方，具体人员待认领。
+- 归因：共享契约治理属于工程/领域责任；当前内核已有空名称与类型冲突兜底。项目格式、前缀归属、完整定义目录及静态 CI 查重尚无本节设计要求的统一交付。
+- short-term workaround：跨插件从同一契约 crate 导入 Event，评审检查名称与 Args/Output，运行时保留现有校验；现有名称渐进评估，不做无依据批量改名。跨 Runtime 名称一致性由共享契约保证。
+- long-term solution：复用 AST/API 审查生成链路提取实际定义及显式外部/宏元数据，关联领域、负责人角色、模式、路由、版本和源码；CI 检查同名多类型、前缀、缺失归属和生成漂移。统一 API 入口继续为 docs/rust-cordis-api/index.html，避免新增手工维护的平行接口清单。是否新增内核独立事件声明 API 需按实际用例另行评审，当前方案不依赖它。
+- 反馈状态：已记录本地设计和台账，无外部消息或远端 issue。
+- 复查与关闭：工具方案落地后，领域负责人迁移共享定义并清理临时清单；最终提交状态验证静态重名/非法名、同类型多监听、同批次冲突、跨 Namespace 冲突、未加载事件、宏/外部输入、既有 internal 前缀及热加载契约版本，同时重跑受影响运行时回归；记录证据后关闭。

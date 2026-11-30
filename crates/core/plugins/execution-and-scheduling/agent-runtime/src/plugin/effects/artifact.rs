@@ -56,7 +56,7 @@ impl Plugin for ArtifactPlugin {
         config: &Self::Input,
     ) -> Result<(), Self::ApplyError> {
         let policy = context
-            .service::<PolicyService>()
+            .service_snapshot::<PolicyService>()
             .map_err(io::Error::other)?;
         if !policy
             .gateway_source()
@@ -67,7 +67,7 @@ impl Plugin for ArtifactPlugin {
             ));
         }
         let ledger = context
-            .service::<EffectLedgerService>()
+            .service_snapshot::<EffectLedgerService>()
             .map_err(io::Error::other)?;
         let state = ArtifactContext {
             policy,

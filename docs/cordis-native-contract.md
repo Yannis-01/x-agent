@@ -1,6 +1,6 @@
 # Rust Cordis：设计、用法和热插拔
 
-一方和三方使用同一个 `cordis-rs::Plugin`，Loader/HMR 负责独立编译和热更新。原单独 Worker 作者接口已撤除。用法与限制见 [插件开发指南](cordis-plugin-guide.md#同一套插件写法与源码热更新)。WASI 暂缓。
+一方和三方使用同一个 `cordis-rs::Plugin` 契约；普通函数用已有 `FunctionPlugin` 表达，Loader/HMR 负责独立编译和热更新。原单独 Worker 作者接口已撤除。用法与限制见 [插件开发指南](cordis-plugin-guide.md#同一套插件写法与源码热更新)。WASI 暂缓。
 
 普通 Rust 插件通过通用 Loader 独立编译和加载，开发入口及限制见 [Loader README](../crates/cordis/cordis-loader/README.md)。受信任开发入口尚未连接正式签名包与沙箱流程。
 
@@ -20,6 +20,8 @@
 
 `Runtime` 管理插件，由宿主传入 Tokio 执行器。`Plugin` 描述配置准备和启动过程。一次插件可以因为配置变化或依赖变化而多次启动；每次启动都有自己的资源，不能让上一次的句柄改动下一次的资源。
 
+普通函数插件使用 `FunctionPlugin::new(name, callback)`，按需追加 inject/validate。完整 trait 的 inject 默认无依赖；分阶段准备和按输入声明依赖仍可显式实现。
+
 `Context` 用来读服务、发送事件、选择隔离范围和装配插件。`PluginRunContext` 管理本次运行创建的资源。普通 `Context` 不能重新取得 `PluginRunContext`，避免不清楚资源应该由谁清理。它们不是安全沙箱；进程内 Rust 插件仍然是受信代码。
 
 框架捕获 panic 的处理依赖 Rust 的 unwind（展开）模式。本项目使用该模式；若宿主编译时选择 `panic=abort`，Rust 会直接结束进程，无法继续执行框架清理。
@@ -28,7 +30,7 @@
 - `context.spawn()` 启动独立插件。调用者负责决定它什么时候停止。
 - 丢弃 `FiberHandle` 不等于卸载插件；需要显式请求停止并等待完成。
 
-插件放在 `plugins/` 时，Cordis 适配代码统一写在 `src/plugin.rs`。工具、模型、存储的业务代码继续放在自己的模块。
+业务插件放在 `crates/core/plugins/<业务域>/<L2>/` 时，Cordis 适配代码统一写在 `src/plugin.rs`。工具、模型、存储的业务代码继续放在自己的模块。
 
 ## 查找插件和按定义分组
 
@@ -44,7 +46,7 @@
 
 ## 服务怎么发布，谁可以修改
 
-`scope.publish(Arc<S>)` 发布一个服务，返回 `ServicePublication<S>`。这个句柄不能 Clone，只有持有它的代码可以修改、刷新或移除这次发布的服务。以后再次发布同类型服务，旧句柄也不能改动新服务。
+`scope.provide(Arc<S>)` 发布一个服务，返回 `ServicePublication<S>`。这个句柄不能 Clone，只有持有它的代码可以修改、刷新或移除这次发布的服务。以后再次发布同类型服务，旧句柄也不能改动新服务。
 
 丢弃这个修改句柄不会停止服务；服务仍由本次插件运行负责清理。以后需要修改或提前移除时，应保存句柄。
 
@@ -54,9 +56,9 @@
 
 本次运行自己的 Context 可以使用刚登记的候选监听和发送、注册检查，供初始化时内部协作；其他插件及根 Context 在提交前仍看不到。派生 Context 保留本次运行的身份。启动失败会关闭这些候选，保存的旧快照不能重新执行；启动期间已经执行过的 once 也不会在提交后再次生效。
 
-`lookup_service/service/peek_service` 返回的 `Arc<S>` 只能保证值的内存还在，不能保证数据库连接、后台进程等外部资源还可用。跨异步调用使用 `ServiceLease<S>`，它保证这次调用结束前不会清理对应服务。多个 clone 共享同一次保留，最后一个释放后才能继续清理。
+`service_snapshot` 和宿主目录查询 `lookup_service/peek_service` 返回的 `Arc<S>` 只能保证值的内存还在，不能保证数据库连接、后台进程等外部资源还可用。跨异步调用使用 `ServiceLease<S>`，它保证这次调用结束前不会清理对应服务。多个 clone 共享同一次保留，最后一个释放后才能继续清理。
 
-`ServiceRef` 每次调用时临时取得这个保证，空闲的引用不会一直阻止插件退出。`call/call_async` 明确传入调用方 Context，并记录调用关系，方便发现循环等待。
+`get::<S>()` 返回的 `ServiceRef` 保存本次调用方，每次调用时临时取得这个保证，空闲的引用不会一直阻止插件退出。`call/call_async` 的回调同时取得服务与调用方 Context，并记录调用关系，方便发现循环等待。
 
 插件应通过 PluginRunContext 读取本次运行声明的依赖。`Context::lookup_service/peek_service` 是按服务位置读取目录的反射查询，不检查插件的依赖声明，也不是权限隔离。保存的旧 Context 不会恢复已结束的依赖绑定和 ServiceRef 调用权限，但反射入口仍然独立存在。
 
@@ -100,7 +102,7 @@ Core 的签名包在线安装、首次角色绑定和管理界面属于应用工
 
 ## 事件、依赖和后台任务
 
-事件使用类型声明参数和输出。公共入口沿用 on/once/emit/parallel/serial/bail/waterfall；普通回调参与不同派发方式，middleware 也通过 on 注册。serial 及 bail 的同步扫描跳过 false、None 和 unit，0、空字符串终止。bail 遇到异步监听立即返回已启动的 BailResult::Promise，即使它最终解析为 false/None 也不再扫描后续监听；同步值由 Value 表达，两种分支均可 await。原生 query 的 Some(false) 规则仅作为高级扩展保留。
+事件使用类型声明参数和输出。`on(listener)` 与 `once(listener)` 默认登记普通监听；定制选项写在 `listener.options(options)`。`emit/parallel/serial/bail(args)` 和 `waterfall(args, terminal)` 默认 Broadcast，定向发送使用 `ctx.with_event_routing(routing)`，派生保留当前 owner。公共入口沿用 on/once/emit/parallel/serial/bail/waterfall；普通回调参与不同派发方式，middleware 也通过 on 注册。serial 及 bail 的同步扫描跳过 false、None 和 unit，0、空字符串终止。bail 遇到异步监听立即返回已启动的 BailResult::Promise，即使它最终解析为 false/None 也不再扫描后续监听；同步值由 Value 表达，两种分支均可 await。原生 query 的 Some(false) 规则仅作为高级扩展保留。
 
 waterfall 的 EventNext 拥有续链，run 调用即启动，返回 Future 不借用 next；保存、clone 与放弃等待都可继续。重复 run 共享剩余游标，监听用尽后可再次运行 terminal，因此默认 terminal 为 Fn + Sync。保存续链也保留未调用监听的 owner，不能同时等待这些 owner 退出；用完后释放续链。
 
@@ -131,7 +133,7 @@ waterfall 的 EventNext 拥有续链，run 调用即启动，返回 Future 不�
 
 插件用 `InjectSpec` 声明服务依赖。服务隔离、事件范围和父子插件关系分别设置，不会因父子关系而自动继承服务权限。
 
-`publish_for(value, check)` 可以为每个使用服务的插件分别检查。检查函数收到服务值和该插件启动前的 Context，可以读取插件身份、扩展值及依赖配置。检查在释放框架锁后运行；返回 false 或发生 panic 时，该插件不能获得这项依赖。可选依赖被拒绝时，插件仍可启动，但不会获得服务。
+`provide_for(value, check)` 可以为每个使用服务的插件分别检查。检查函数收到服务值和该插件启动前的 Context，可以读取插件身份、扩展值及依赖配置。检查在释放框架锁后运行；返回 false 或发生 panic 时，该插件不能获得这项依赖。可选依赖被拒绝时，插件仍可启动，但不会获得服务。
 
 用 `ServicePublication::refresh()` 通知框架重新检查外部条件。检查结果未变时，不会因此重启原有插件；检查期间服务值或通知版本变化时，原检查结果不能用来提交插件启动。检查函数应及时返回。宿主的反射查询不受此条件限制，因此它不能替代 Worker 等安全隔离。
 
@@ -169,7 +171,7 @@ waterfall 的 EventNext 拥有续链，run 调用即启动，返回 Future 不�
 
 TS 的语法机制不原样复制到 Rust：用明确的类型、参数和组合实现同样的功能。每一项都要说明替代写法，并用场景测试检查结果。需要跟随上游时，先固定源码版本、写出新旧行为，再决定改核心、SDK 还是适配模块。
 
-`compat::v4` 目前只覆盖明确列出的 TS 4.0.5 场景，不执行 TS 插件，也不能称为完整 TS 兼容。双端测试覆盖明确列出的核心场景，以及环境解析展开、配置转换和错误显示，不能据此声称整个扩展或第三方 Schema 库都已兼容。实际数量和通过情况见验证记录。Rust 测试、双端行为测试、并发模型测试和性能测试分别报告，不能用 API 行数代替功能通过率。
+固定 TS 4.0.5 的规则由统一的 on/emit/serial/bail 等原语直接提供；旧 compat::v4 包装层已删除。Rust 不执行 TS 插件，也不能称为完整 TS 兼容。双端测试覆盖明确列出的核心场景，以及环境解析展开、配置转换和错误显示，不能据此声称整个扩展或第三方 Schema 库都已兼容。实际数量和通过情况见验证记录。Rust 测试、双端行为测试、并发模型测试和性能测试分别报告，不能用 API 行数代替功能通过率。
 
 ## 可以运行的热插拔示例
 
@@ -180,4 +182,4 @@ cargo run --locked -p cordis-hotplug -- 18888
 
 打开 `http://127.0.0.1:18888`，依次启用 v1、开始慢调用、切换 v2、发起新调用、尝试失败升级、禁用。页面显示同一进程中的新旧调用和资源数量。这个示例只运行编译进宿主的插件，不上传外部包。详细步骤见 [示例说明](../examples/plugins/cordis-hotplug/README.md)。
 
-普通作者的 setup/cleanup 使用 `ctx.effect` 或 `ctx.effect_async`，框架内部选择稳定 Fiber 所有权。固定 TS 只采集返回或产出的 disposer；setup 内其他登记保持独立。迭代/异步流通过资源组显式组合返回清理，具体映射与 workaround 见 [API 行为说明](rust-cordis-api/index.html)。
+普通作者的 setup/cleanup 使用 `ctx.effect(setup)` 或 `ctx.effect_async(setup)`；标签默认 anonymous，具名诊断使用 effect_named/effect_async_named，框架内部选择稳定 Fiber 所有权。固定 TS 只采集返回或产出的 disposer；setup 内其他登记保持独立。迭代/异步流使用 `sdk::Effect::iter/try_iter/stream/try_stream` 接入同一个收集和回滚执行器，具体映射与 workaround 见 [API 行为说明](rust-cordis-api/index.html)。

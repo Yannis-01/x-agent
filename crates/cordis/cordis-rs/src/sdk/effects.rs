@@ -12,6 +12,8 @@ pub enum AcquireError<E: Error + Send + Sync + 'static> {
     Setup(#[source] E),
     #[error("effect setup panicked")]
     Panicked,
+    #[error("effect body failed: {0}")]
+    Body(#[source] Arc<crate::CallbackError>),
 }
 
 pub trait ResourceGroupExt {

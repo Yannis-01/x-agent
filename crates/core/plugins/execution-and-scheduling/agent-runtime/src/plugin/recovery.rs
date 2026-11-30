@@ -95,8 +95,8 @@ impl Plugin for RecoveryPlugin {
         ctx: PluginRunContext,
         schema: &Self::Input,
     ) -> Result<(), Self::ApplyError> {
-        let app = ctx.service::<AppService>()?;
-        let storage = ctx.service::<StoreService>()?;
+        let app = ctx.service_snapshot::<AppService>()?;
+        let storage = ctx.service_snapshot::<StoreService>()?;
         ctx.provide(Arc::new(RecoveryService::new(ManagedRecoveryService {
             coordinator: Mutex::new(RecoveryCoordinator::new(schema.clone())),
             app: Arc::downgrade(&app),

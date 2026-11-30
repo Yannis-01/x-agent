@@ -63,12 +63,12 @@ fn child(cleaned: Arc<AtomicUsize>, calls: Arc<AtomicUsize>) -> PreparedLoad {
                     })
                     .unwrap();
                 scope
-                    .listen::<Notice>(
-                        ListenerOptions::default(),
+                    .on::<Notice>(
                         Listener::observer_sync(move |_, ()| {
                             calls.fetch_add(1, Ordering::SeqCst);
                             Ok(())
-                        }),
+                        })
+                        .options(ListenerOptions::default()),
                     )
                     .unwrap();
                 Ok::<_, Infallible>(())
@@ -174,11 +174,11 @@ async fn group_configuration_and_service_placement_apply_to_owned_children() {
                     let seen = seen.clone();
                     async move {
                         if provider {
-                            child.publish(Arc::new(Store(config))).unwrap();
+                            child.provide(Arc::new(Store(config))).unwrap();
                         } else {
                             seen.lock()
                                 .unwrap()
-                                .push((config, child.service::<Store>().unwrap().0));
+                                .push((config, child.service_snapshot::<Store>().unwrap().0));
                         }
                         Ok::<_, Infallible>(())
                     }

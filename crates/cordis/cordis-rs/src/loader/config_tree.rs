@@ -1,5 +1,5 @@
 //! Serializable desired configuration, separate from live execution snapshots.
-use super::{LiveGroupSpec, LiveLoader, LiveLocation, ModuleCatalog, ModuleError, PreparedModule};
+use super::{LiveLoader, LiveLocation, ModuleCatalog, ModuleError};
 use crate::{GenerationClosed, PluginRunContext};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -10,6 +10,9 @@ use std::{
     path::Path,
     sync::atomic::{AtomicU64, Ordering},
 };
+
+pub(super) mod installation;
+use installation::{ApplyFailure, prepare_nodes};
 
 struct TreeOwner(std::sync::Mutex<Option<tokio::sync::oneshot::Sender<LiveLoader>>>);
 impl crate::Plugin for TreeOwner {
@@ -284,72 +287,26 @@ impl ConfigTree {
             let tree = super::ConfigDocument::from_tree(self.clone(), base)?.tree()?;
             return Box::pin(tree.apply(parent, modules)).await;
         }
-        enum PreparedNode {
-            Group(String, bool, LiveLocation),
-            Plugin(String, bool, LiveLocation, PreparedModule),
-        }
-        fn prepare(
-            nodes: &[ConfigNode],
-            location: LiveLocation,
-            modules: &ModuleCatalog,
-            out: &mut Vec<PreparedNode>,
-        ) -> Result<(), ConfigTreeError> {
-            for node in nodes {
-                match node {
-                    ConfigNode::Plugin {
-                        id,
-                        module,
-                        config,
-                        disabled,
-                    } => {
-                        let prepared = modules
-                            .import(module)?
-                            .unwrap_exports()?
-                            .prepare(config.clone())?;
-                        out.push(PreparedNode::Plugin(
-                            id.clone(),
-                            !disabled,
-                            location.clone(),
-                            prepared,
-                        ));
-                    }
-                    ConfigNode::Group {
-                        id,
-                        disabled,
-                        children,
-                    } => {
-                        out.push(PreparedNode::Group(id.clone(), *disabled, location.clone()));
-                        prepare(children, LiveLocation::in_group(id.clone()), modules, out)?;
-                    }
-                }
-            }
-            Ok(())
-        }
         self.validate()?;
-        let mut prepared = Vec::new();
-        prepare(&self.root, LiveLocation::root(), modules, &mut prepared)?;
+        let prepared = prepare_nodes(&self.root, LiveLocation::root(), false, &mut |node| {
+            let ConfigNode::Plugin { module, config, .. } = node else {
+                unreachable!("only plugins require preparation")
+            };
+            Ok((
+                modules
+                    .import(module)?
+                    .unwrap_exports()?
+                    .prepare(config.clone())?,
+                super::EntryMetadata {
+                    options: node.clone(),
+                    source: None,
+                    module: None,
+                },
+            ))
+        })?;
         let mut ownership = owned_loader(parent).await?;
         let live = ownership.live.clone();
-        let result = async {
-            for node in prepared {
-                match node {
-                    PreparedNode::Group(id, disabled, location) => {
-                        live.insert_group(location, id, LiveGroupSpec::new().disabled(disabled))
-                            .await?;
-                    }
-                    PreparedNode::Plugin(id, enabled, location, module) => {
-                        let loader = live.with_entry_metadata(super::EntryMetadata {
-                            options: self.store(&id).expect("prepared entry").clone(),
-                            source: None,
-                            module: None,
-                        });
-                        module.install(&loader, location, id, enabled).await?;
-                    }
-                }
-            }
-            Ok::<_, ConfigTreeError>(())
-        }
-        .await;
+        let result = installation::install_nodes(&live, prepared, ApplyFailure::Keep).await;
         if let Err(error) = result {
             let _ = ownership.fiber.as_ref().unwrap().dispose().await;
             return Err(error);
@@ -411,15 +368,7 @@ pub(super) async fn owned_loader(
                 .map_err(|error| ConfigTreeError::Invalid(error.to_string()))?,
         )
         .await?;
-    struct Guard(Option<crate::FiberHandle>);
-    impl Drop for Guard {
-        fn drop(&mut self) {
-            if let Some(owner) = &self.0 {
-                owner.request_dispose();
-            }
-        }
-    }
-    let mut guard = Guard(Some(owner.clone()));
+    let mut guard = crate::lifecycle::PendingAdoption(Some(owner.clone()));
     let state = owner.state();
     if state.state != crate::FiberState::Active {
         return Err(ConfigTreeError::Invalid(format!(

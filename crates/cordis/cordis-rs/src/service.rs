@@ -8,6 +8,10 @@ use std::{
 
 mod bindings;
 mod call;
+pub(crate) mod control;
+pub use control::{
+    InternalGet, InternalSet, ServiceControlError, ServiceGet, ServiceNext, ServiceRead, ServiceSet,
+};
 mod directory;
 mod index;
 mod lease;
@@ -69,6 +73,8 @@ pub(crate) type ConsumerCheck = dyn Fn(Option<ServiceValue>, &crate::Context) ->
 #[derive(Debug, thiserror::Error)]
 pub enum ServiceUpdateError {
     #[error(transparent)]
+    Control(#[from] control::ServiceControlError),
+    #[error(transparent)]
     Closed(#[from] crate::GenerationClosed),
     #[error("service {name} was not provided by this generation")]
     NotProvided { name: &'static str },
@@ -95,6 +101,8 @@ pub(crate) type ServiceOccurrence = u64;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ServiceLookupError {
+    #[error(transparent)]
+    Control(#[from] control::ServiceControlError),
     #[error("service {name} was not declared in this generation's inject specification")]
     Undeclared { name: &'static str },
     #[error("the service access context has finished cleanup")]

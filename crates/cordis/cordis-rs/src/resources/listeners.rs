@@ -5,28 +5,18 @@ use super::{
 use crate::{
     CallbackError, EffectHandle, Listener, ListenerOptions,
     effect::Cleanup,
-    event::{ListenerPolicy, ListenerRegistration as Registration, StagedListener},
-    observation::ObservationKind,
+    event::{ListenerRegistration as Registration, Policy, PolicyRequest, StagedListener},
 };
 use std::sync::{Arc, Mutex};
 
 impl PluginRunContext {
-    /// Register a listener owned by this plugin. Middleware uses the same on
-    /// entry point with Listener::around, rather than a second registration API.
-    pub fn on<E: crate::Event>(
-        &self,
-        options: ListenerOptions,
-        listener: Listener<E>,
-    ) -> Result<EffectHandle, ResourceError> {
-        self.listen(options, listener)
-    }
-
+    /// Register a normal callback or middleware using the same TS on primitive.
     pub fn once<E: crate::Event>(
         &self,
-        options: ListenerOptions,
         listener: Listener<E>,
     ) -> Result<EffectHandle, ResourceError> {
-        self.on(options.once(), listener)
+        let options = listener.registration_options().once();
+        self.on(listener.options(options))
     }
     /// Check ordinary listener registration across event types. Installing
     /// another check is a separate control operation and does not run this hook.
@@ -43,22 +33,7 @@ impl PluginRunContext {
             + Sync
             + 'static,
     {
-        if self.generation.is_cancelled() {
-            return Err(crate::GenerationClosed.into());
-        }
-        let policy = crate::event::AnyListenerPolicy::new(check);
-        let prepared = {
-            let mut catalog = self.context.inner.catalog();
-            catalog.events.prepare_any_listener_policy(
-                self.context.event_namespace,
-                &self.scope,
-                self.id,
-                self.cancellation(),
-                options,
-                &policy,
-            )
-        };
-        self.register_listener::<crate::event::AnyListenerEvent>(prepared?, options)
+        self.register_policy::<crate::AnyListenerRegistration>(options, Policy::new(check))
     }
     /// Opt into observing/checking every event. Argument access is an explicit
     /// Any downcast; replacements must keep the original Rust argument type.
@@ -76,22 +51,7 @@ impl PluginRunContext {
             + Sync
             + 'static,
     {
-        if self.generation.is_cancelled() {
-            return Err(crate::GenerationClosed.into());
-        }
-        let policy = crate::event::AnyDispatchPolicy::new(check);
-        let prepared = {
-            let mut catalog = self.context.inner.catalog();
-            catalog.events.prepare_any_dispatch_policy(
-                self.context.event_namespace,
-                &self.scope,
-                self.id,
-                self.cancellation(),
-                options,
-                &policy,
-            )
-        };
-        self.register_listener::<crate::event::AnyDispatchEvent>(prepared?, options)
+        self.register_policy::<crate::AnyDispatchRequest>(options, Policy::new(check))
     }
     /// Run a typed synchronous argument check before dispatch. It follows the
     /// same publication, routing, once and retirement rules as other listeners.
@@ -107,28 +67,13 @@ impl PluginRunContext {
             + Sync
             + 'static,
     {
-        if self.generation.is_cancelled() {
-            return Err(crate::GenerationClosed.into());
-        }
-        let policy = crate::event::DispatchPolicy::new(check);
-        let prepared = {
-            let mut catalog = self.context.inner.catalog();
-            catalog.events.prepare_dispatch_policy::<E>(
-                self.context.event_namespace,
-                &self.scope,
-                self.id,
-                self.cancellation(),
-                options,
-                &policy,
-            )
-        };
-        self.register_listener::<E>(prepared?, options)
+        self.register_policy::<crate::DispatchRequest<E>>(options, Policy::new(check))
     }
-    pub fn listen<E: crate::Event>(
+    pub fn on<E: crate::Event>(
         &self,
-        options: ListenerOptions,
         listener: Listener<E>,
     ) -> Result<EffectHandle, ResourceError> {
+        let options = listener.registration_options();
         if self.generation.is_cancelled() {
             return Err(crate::GenerationClosed.into());
         }
@@ -138,9 +83,12 @@ impl PluginRunContext {
             &self.scope,
             &local,
         )?;
-        let mut registration = Registration::new(self.context.clone(), listener, options);
+        let mut registration = Registration::new(self.clone(), listener, options);
         for policy in policies {
             registration = policy.apply_policy(registration)?;
+            if let Some(disposer) = registration.take_disposer() {
+                return Ok(disposer);
+            }
         }
         let (listener, options) = registration.into_parts();
         let staged = self
@@ -169,23 +117,27 @@ impl PluginRunContext {
         E: crate::Event,
         F: Fn(Registration<E>) -> Result<Registration<E>, CallbackError> + Send + Sync + 'static,
     {
+        self.register_policy::<Registration<E>>(options, Policy::new(check))
+    }
+
+    fn register_policy<R: PolicyRequest>(
+        &self,
+        options: ListenerOptions,
+        policy: Policy<R>,
+    ) -> Result<EffectHandle, ResourceError> {
         if self.generation.is_cancelled() {
             return Err(crate::GenerationClosed.into());
         }
-        let policy = ListenerPolicy::new(check);
-        let prepared = {
-            let mut catalog = self.context.inner.catalog();
-            catalog.events.prepare_policy::<E>(
-                self.context.event_namespace,
-                &self.scope,
-                self.id,
-                self.cancellation(),
-                options,
-                &policy,
-            )
-        };
-        let staged = prepared?;
-        self.register_listener::<E>(staged, options)
+        // Retain the callback outside the catalog lock, including failed staging.
+        let prepared = self.context.inner.catalog().events.prepare_policy(
+            self.context.event_namespace,
+            &self.scope,
+            self.id,
+            self.cancellation(),
+            options,
+            &policy,
+        );
+        self.register_listener::<R::Event>(prepared?, options)
     }
 
     fn register_listener<E: crate::Event>(
@@ -213,7 +165,7 @@ impl PluginRunContext {
         let (outcome, effect) = self.generation.register_with(E::NAME, cleanup, || {
             let mut catalog = inner.catalog();
             let mut resources = self.resources.lock().expect("generation resources");
-            let outcome = if resources.published {
+            let outcome = if resources.published || resources.live_events {
                 catalog
                     .events
                     .preflight(&[&staged])
@@ -236,12 +188,7 @@ impl PluginRunContext {
         registration.occurrence.bind_admission(effect.downgrade());
         if let Some(discarded) = outcome {
             drop(discarded);
-            inner
-                .observations
-                .publish(ObservationKind::ListenerRegistration {
-                    event: E::NAME.into(),
-                    registered: true,
-                });
+            inner.announce_listener(E::NAME, true);
         }
         if options.is_once() {
             registration

@@ -29,15 +29,8 @@ impl TraceContext {
             .as_ref()
             .and_then(|access| access.generation().upgrade())
             .ok_or(crate::GenerationClosed)?;
-        let owner = self.caller.fiber().ok_or(crate::GenerationClosed)?.id();
-        crate::ResourceGroup::create(
-            &generation,
-            Arc::downgrade(&generation),
-            Arc::from([Arc::downgrade(&generation)]),
-            self.caller.inner.executor.clone(),
-            owner,
-            label,
-        )
+        self.caller.fiber().ok_or(crate::GenerationClosed)?;
+        crate::ResourceGroup::create(&generation, label)
     }
     fn check(&self) -> Result<(), ServiceLookupError> {
         if self.caller.access.as_ref().is_some_and(|access| {

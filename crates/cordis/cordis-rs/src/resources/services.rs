@@ -9,9 +9,11 @@ use std::{
     sync::{Arc, Mutex, Weak},
 };
 
-/// Move-only control over the exact occurrence created by `PluginRunContext::publish`.
+/// Move-only control over the exact occurrence created by `PluginRunContext::provide`.
 /// This is not reconstructed by name or recovered from a Context.
 pub struct ServicePublication<S: Service> {
+    context: crate::context::WeakContext,
+    access: Option<Arc<super::RunAccess>>,
     runtime: Weak<RuntimeInner>,
     generation: Weak<Generation>,
     resources: Weak<Mutex<Resources>>,
@@ -26,6 +28,8 @@ impl<S: Service> ServicePublication<S> {
         cleanup: EffectHandle,
     ) -> Self {
         Self {
+            context: crate::context::WeakContext::new(&scope.context),
+            access: scope.context.access.clone(),
             runtime: Arc::downgrade(&scope.context.inner),
             generation: Arc::downgrade(&scope.generation),
             resources: Arc::downgrade(&scope.resources),
@@ -49,7 +53,24 @@ impl<S: Service> ServicePublication<S> {
     }
     /// Replace the value of this occurrence. Existing value snapshots stay fixed;
     /// generation-bound reads see the new cell value. Refresh availability explicitly.
-    pub fn set(&mut self, value: Option<Arc<S>>) -> Result<(), ServiceUpdateError> {
+    /// Runs internal/set middleware; false means that the write was vetoed.
+    pub fn set(&mut self, value: Option<Arc<S>>) -> Result<bool, ServiceUpdateError> {
+        let context = self.context.upgrade().ok_or(GenerationClosed)?;
+        let control = Self {
+            context: self.context.clone(),
+            access: self.access.clone(),
+            runtime: self.runtime.clone(),
+            generation: self.generation.clone(),
+            resources: self.resources.clone(),
+            publication: self.publication.clone(),
+            cleanup: self.cleanup.clone(),
+            service: PhantomData,
+        };
+        crate::service::control::set::<S>(&context, value, move |value| {
+            control.set_uncontrolled(value)
+        })
+    }
+    fn set_uncontrolled(&self, value: Option<Arc<S>>) -> Result<(), ServiceUpdateError> {
         let generation = self.generation.upgrade().ok_or(GenerationClosed)?;
         let (old, change) = generation.with_alive(|| {
             // Keep consumer-check evidence stable until a concurrent apply commits.

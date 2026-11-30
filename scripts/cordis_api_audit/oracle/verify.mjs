@@ -12,13 +12,14 @@ import { validationScenarios } from './scenarios/validation.mjs';
 import { stagingScenarios } from './scenarios/staging.mjs';
 import { lifecycleScenarios } from './scenarios/lifecycle.mjs';
 import { asyncScenarios } from './scenarios/async.mjs';
+import { controlScenarios } from './scenarios/controls.mjs';
 import { primitiveScenarios } from './scenarios/primitives.mjs';
 const root = fileURLToPath(new URL('../../../', import.meta.url));
 function sourceSnapshot() {
   const native = readdirSync(new URL('../../../crates/cordis/cordis-rs/src', import.meta.url), {recursive:true})
     .filter(path=>path.endsWith('.rs')).map(path=>'crates/cordis/cordis-rs/src/'+path.replaceAll('\\','/'));
-  const examples = ['async_primitives', 'ts_primitives', 'compat_v4', 'compat_v4_services', 'compat_v4_dispatch', 'compat_v4_registration', 'compat_v4_environment', 'compat_v4_validation', 'compat_v4_staging', 'compat_v4_lifecycle'].map(name=>'crates/cordis/cordis-rs/examples/'+name+'.rs');
-  const scenarios = ['async', 'services', 'dispatch', 'registration', 'environment', 'validation', 'staging', 'lifecycle', 'primitives'].map(name=>'scripts/cordis_api_audit/oracle/scenarios/'+name+'.mjs');
+  const examples = ['control_primitives', 'async_primitives', 'ts_primitives', 'compat_v4', 'compat_v4_services', 'compat_v4_dispatch', 'compat_v4_registration', 'compat_v4_environment', 'compat_v4_validation', 'compat_v4_staging', 'compat_v4_lifecycle'].map(name=>'crates/cordis/cordis-rs/examples/'+name+'.rs');
+  const scenarios = ['async', 'services', 'dispatch', 'registration', 'environment', 'validation', 'staging', 'lifecycle', 'primitives', 'controls'].map(name=>'scripts/cordis_api_audit/oracle/scenarios/'+name+'.mjs');
   const modules = readdirSync(new URL('./node_modules/', import.meta.url), {recursive:true})
     .filter(path=>/\.(?:[cm]?js|json)$/.test(path)).map(path=>'scripts/cordis_api_audit/oracle/node_modules/'+path.replaceAll('\\','/'));
   const toolchain = existsSync(new URL('../../../rust-toolchain.toml', import.meta.url)) ? ['rust-toolchain.toml'] : [];
@@ -72,14 +73,15 @@ const primitives = await primitiveScenarios();
 const rustPrimitives = JSON.parse(execFileSync('cargo', ['run', '--quiet', '--locked', '-p', 'cordis-rs', '--example', 'ts_primitives'], { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'] }));
 const asynchronous = await asyncScenarios();
 const rustAsync = JSON.parse(execFileSync('cargo', ['run', '--quiet', '--locked', '-p', 'cordis-rs', '--example', 'async_primitives'], { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'] }));
-const reference = {...ts, ...services, ...dispatch, ...registration, ...environment, ...validation, ...staging, ...lifecycle, ...primitives, ...asynchronous};
-const actual = {...rust, ...rustServices, ...rustDispatch, ...rustRegistration, ...rustEnvironment, ...rustValidation, ...rustStaging, ...rustLifecycle, ...rustPrimitives, ...rustAsync};
+const controls = await controlScenarios();
+const rustControls = JSON.parse(execFileSync('cargo', ['run', '--quiet', '--locked', '-p', 'cordis-rs', '--example', 'control_primitives'], { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'] }));
+const reference = {...ts, ...services, ...dispatch, ...registration, ...environment, ...validation, ...staging, ...lifecycle, ...primitives, ...asynchronous, ...controls};
+const actual = {...rust, ...rustServices, ...rustDispatch, ...rustRegistration, ...rustEnvironment, ...rustValidation, ...rustStaging, ...rustLifecycle, ...rustPrimitives, ...rustAsync, ...rustControls};
 if (!isDeepStrictEqual(Object.keys(reference).sort(), Object.keys(actual).sort())) throw new Error('TS and Rust scenario names differ');
 const cases = Object.keys(reference).map(name => ({ name, ts: reference[name], rust: actual[name], passed: isDeepStrictEqual(reference[name], actual[name]) }));
 const sources = sourceSnapshot();
 if (!isDeepStrictEqual(before, sources)) throw new Error('Sources or dependencies changed during verification; discard these results');
 console.log(JSON.stringify({ baseline: '@deepseek-ai/cordis@4.0.5', node:process.version, rustc,
-  source_hash_policy: 'lf-newlines-v1',
   extensions: { env: { reference: '@cordisjs/env@1.0.2', dotenv: '17.4.2', dotenv_expand: '13.0.0', scope: 'Parser and expansion fixtures; not an end-to-end env plugin test' } },
   validation_scope:'10 synchronous transformation and issue-display cases; not a third-party schema-library or full plugin integration test',
   lifecycle_scope:'8 lifecycle and registry outcome cases, including owned cleanup, failure cleanup, dependency restoration, config restart and definition/member counts. Startup error delivery, cleanup error reporting and live JS Map iteration are different interfaces; only the named observable outcomes are compared.',

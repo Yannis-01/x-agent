@@ -1,6 +1,5 @@
 //! CodeAgent 进程内插件运行时。
 
-pub mod compat;
 mod configuration;
 mod context;
 pub use configuration::{
@@ -46,7 +45,8 @@ pub use resources::{
 pub use runtime::{Runtime, RuntimeSnapshot};
 pub use service::{
     DependencyInfo, ExtendedServiceRef, InjectSpec, InterceptError, InterceptedService,
-    InvocableService, Service, ServiceCallError, ServiceExtension, ServiceInfo, ServiceKind,
-    ServiceLease, ServiceLookupError, ServicePublishError, ServiceRealm, ServiceRealmError,
-    ServiceRef, ServiceUpdateError, ServiceVisibility, TraceContext, Traceable, get_traceable,
+    InternalGet, InternalSet, InvocableService, Service, ServiceCallError, ServiceControlError,
+    ServiceExtension, ServiceGet, ServiceInfo, ServiceKind, ServiceLease, ServiceLookupError,
+    ServiceNext, ServicePublishError, ServiceRead, ServiceRealm, ServiceRealmError, ServiceRef,
+    ServiceSet, ServiceUpdateError, ServiceVisibility, TraceContext, Traceable, get_traceable,
 };

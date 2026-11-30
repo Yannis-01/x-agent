@@ -57,24 +57,23 @@ async fn every_dispatch_mode_checks_arguments_once_before_running_the_right_list
     let values = Arc::new(Mutex::new(Vec::new()));
     let observed = values.clone();
     target
-        .listen::<Ping>(
-            ListenerOptions::global(),
+        .on::<Ping>(
             Listener::observer_sync(move |_, value| {
                 observed.lock().unwrap().push(value);
                 Ok(())
-            }),
+            })
+            .options(ListenerOptions::global()),
         )
         .unwrap();
     target
-        .listen::<Ping>(
-            ListenerOptions::global(),
-            Listener::responder_sync(|_, value| Ok(Some(value))),
+        .on::<Ping>(
+            Listener::responder_sync(|_, value| Ok(Some(value))).options(ListenerOptions::global()),
         )
         .unwrap();
     target
-        .listen::<Ping>(
-            ListenerOptions::global(),
-            Listener::mapper(|_, value| async move { Ok(value * 2) }),
+        .on::<Ping>(
+            Listener::mapper(|_, value| async move { Ok(value * 2) })
+                .options(ListenerOptions::global()),
         )
         .unwrap();
     // Role-partitioned dispatch is a retained low-level extension. The ordinary
@@ -139,12 +138,12 @@ async fn context_selects_after_checks_while_an_explicit_snapshot_keeps_its_origi
             if first.swap(false, Ordering::AcqRel) {
                 let count = captured.clone();
                 registering
-                    .listen::<Ping>(
-                        ListenerOptions::global(),
+                    .on::<Ping>(
                         Listener::observer_sync(move |_, _| {
                             count.fetch_add(1, Ordering::Relaxed);
                             Ok(())
-                        }),
+                        })
+                        .options(ListenerOptions::global()),
                     )
                     .unwrap();
             }
@@ -179,12 +178,12 @@ async fn checks_reject_panics_and_recursion_without_running_regular_listeners() 
     let calls = Arc::new(AtomicUsize::new(0));
     let count = calls.clone();
     target
-        .listen::<Ping>(
-            ListenerOptions::global(),
+        .on::<Ping>(
             Listener::observer_sync(move |_, _| {
                 count.fetch_add(1, Ordering::Relaxed);
                 Ok(())
-            }),
+            })
+            .options(ListenerOptions::global()),
         )
         .unwrap();
     let reject = target
@@ -204,7 +203,7 @@ async fn checks_reject_panics_and_recursion_without_running_regular_listeners() 
         .on_dispatch::<Ping, _>(ListenerOptions::global(), |_| panic!("fixture panic"))
         .unwrap();
     assert!(matches!(
-        root.emit_now::<Ping>(EventRouting::Broadcast, 0),
+        root.emit::<Ping>(0),
         Err(DispatchError::Check {
             reason: DispatchCheckError::Panicked,
             ..
@@ -215,7 +214,7 @@ async fn checks_reject_panics_and_recursion_without_running_regular_listeners() 
     let recursive = target
         .on_dispatch::<Ping, _>(ListenerOptions::global(), move |request| {
             assert!(matches!(
-                recursive_root.emit_now::<Ping>(EventRouting::Broadcast, 0),
+                recursive_root.emit::<Ping>(0),
                 Err(DispatchError::Check {
                     reason: DispatchCheckError::Recursive,
                     ..
@@ -258,12 +257,12 @@ async fn a_retained_snapshot_preserves_checks_but_cannot_restart_a_retired_check
     let values = Arc::new(Mutex::new(Vec::new()));
     let observed = values.clone();
     target
-        .listen::<Ping>(
-            ListenerOptions::global(),
+        .on::<Ping>(
             Listener::observer_sync(move |_, value| {
                 observed.lock().unwrap().push(value);
                 Ok(())
-            }),
+            })
+            .options(ListenerOptions::global()),
         )
         .unwrap();
     let snapshot = root
@@ -341,9 +340,7 @@ async fn retiring_a_check_waits_for_an_inflight_call_and_rejects_new_admission()
         })
         .unwrap();
     let dispatching = root.clone();
-    let active = tokio::task::spawn_blocking(move || {
-        dispatching.emit_now::<Ping>(EventRouting::Broadcast, 0)
-    });
+    let active = tokio::task::spawn_blocking(move || dispatching.emit::<Ping>(0));
     entering.await.unwrap();
     guardian.request_retire();
     tokio::time::timeout(Duration::from_secs(2), async {

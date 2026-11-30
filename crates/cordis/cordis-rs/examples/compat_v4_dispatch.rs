@@ -76,8 +76,7 @@ async fn snapshot_scenarios(root: &cordis_rs::Context) -> serde_json::Value {
                                 checked.fetch_add(1, Ordering::SeqCst);
                                 let (log, state) = (log_check.clone(), state_check.clone());
                                 target
-                                    .listen::<Snapshot>(
-                                        ListenerOptions::global(),
+                                    .on::<Snapshot>(
                                         Listener::observer_sync(move |_, value| {
                                             log.lock().unwrap().push(serde_json::json!([
                                                 "added",
@@ -85,7 +84,8 @@ async fn snapshot_scenarios(root: &cordis_rs::Context) -> serde_json::Value {
                                                 state.load(Ordering::SeqCst)
                                             ]));
                                             Ok(())
-                                        }),
+                                        })
+                                        .options(ListenerOptions::global()),
                                     )
                                     .unwrap();
                                 let value = request.args() * 2;
@@ -94,8 +94,7 @@ async fn snapshot_scenarios(root: &cordis_rs::Context) -> serde_json::Value {
                             .unwrap();
                         let (log_sync, state_sync) = (log.clone(), state.clone());
                         scope
-                            .listen::<Snapshot>(
-                                ListenerOptions::global(),
+                            .on::<Snapshot>(
                                 Listener::observer_sync(move |_, value| {
                                     log_sync.lock().unwrap().push(serde_json::json!([
                                         "sync",
@@ -103,12 +102,12 @@ async fn snapshot_scenarios(root: &cordis_rs::Context) -> serde_json::Value {
                                         state_sync.load(Ordering::SeqCst)
                                     ]));
                                     Err(CallbackError::new("sync"))
-                                }),
+                                })
+                                .options(ListenerOptions::global()),
                             )
                             .unwrap();
                         scope
-                            .listen::<Snapshot>(
-                                ListenerOptions::global(),
+                            .on::<Snapshot>(
                                 Listener::observer(move |_, value| {
                                     let (log, state, release) =
                                         (log.clone(), state.clone(), release.clone());
@@ -126,14 +125,14 @@ async fn snapshot_scenarios(root: &cordis_rs::Context) -> serde_json::Value {
                                         ]));
                                         Err(CallbackError::new("async"))
                                     }
-                                }),
+                                })
+                                .options(ListenerOptions::global()),
                             )
                             .unwrap();
                         for label in ["first", "last"] {
                             let stop = stop.clone();
                             scope
-                                .listen::<Veto>(
-                                    ListenerOptions::global(),
+                                .on::<Veto>(
                                     Listener::observer_sync(move |_, ()| {
                                         stop.lock().unwrap().push(label.to_owned());
                                         if label == "first" {
@@ -141,13 +140,13 @@ async fn snapshot_scenarios(root: &cordis_rs::Context) -> serde_json::Value {
                                         } else {
                                             Ok(())
                                         }
-                                    }),
+                                    })
+                                    .options(ListenerOptions::global()),
                                 )
                                 .unwrap();
                             let flush = flush.clone();
                             scope
-                                .listen::<Flush>(
-                                    ListenerOptions::global(),
+                                .on::<Flush>(
                                     Listener::observer_sync(move |_, ()| {
                                         flush.lock().unwrap().push(label.to_owned());
                                         if label == "first" {
@@ -155,7 +154,8 @@ async fn snapshot_scenarios(root: &cordis_rs::Context) -> serde_json::Value {
                                         } else {
                                             Ok(())
                                         }
-                                    }),
+                                    })
+                                    .options(ListenerOptions::global()),
                                 )
                                 .unwrap();
                         }
@@ -176,9 +176,9 @@ async fn snapshot_scenarios(root: &cordis_rs::Context) -> serde_json::Value {
         .unwrap()
         .take()
         .unwrap()
-        .listen::<Snapshot>(
-            ListenerOptions::global(),
-            Listener::observer_sync(|_, _| panic!("late listener")),
+        .on::<Snapshot>(
+            Listener::observer_sync(|_, _| panic!("late listener"))
+                .options(ListenerOptions::global()),
         )
         .unwrap();
     committed.store(true, Ordering::SeqCst);
@@ -272,12 +272,12 @@ async fn main() {
                         if notice && first.swap(false, Ordering::AcqRel) {
                             let output = output.clone();
                             target
-                                .listen::<Notice>(
-                                    ListenerOptions::global(),
+                                .on::<Notice>(
                                     Listener::observer_sync(move |_, value| {
                                         output.lock().unwrap().push(value);
                                         Ok(())
-                                    }),
+                                    })
+                                    .options(ListenerOptions::global()),
                                 )
                                 .unwrap();
                         }
@@ -285,17 +285,17 @@ async fn main() {
                     })
                     .unwrap();
                 scope
-                    .listen::<Query>(
-                        ListenerOptions::global(),
-                        Listener::responder_sync(|_, value| Ok(Some(value))),
+                    .on::<Query>(
+                        Listener::responder_sync(|_, value| Ok(Some(value)))
+                            .options(ListenerOptions::global()),
                     )
                     .unwrap();
                 scope
-                    .listen::<Waterfall>(
-                        ListenerOptions::global(),
+                    .on::<Waterfall>(
                         Listener::around(|_, value, next| {
                             Box::pin(async move { Ok(value + next.run(value).await?) })
-                        }),
+                        })
+                        .options(ListenerOptions::global()),
                     )
                     .unwrap();
                 Ok::<_, Infallible>(())
@@ -306,10 +306,8 @@ async fn main() {
         .spawn(PreparedPlugin::prepare(plugin, ()).unwrap())
         .await
         .unwrap();
-    root.emit_now::<Notice>(EventRouting::Broadcast, 3).unwrap();
-    root.emit_parallel::<Notice>(EventRouting::Broadcast, 4)
-        .await
-        .unwrap();
+    root.emit::<Notice>(3).unwrap();
+    root.parallel::<Notice>(4).await.unwrap();
     let query = [
         root.query::<Query>(EventRouting::Broadcast, 5)
             .await
@@ -320,7 +318,7 @@ async fn main() {
             .unwrap(),
     ];
     let waterfall = root
-        .waterfall::<Waterfall, _, _>(EventRouting::Broadcast, 3, |_| async { Ok(1) })
+        .waterfall::<Waterfall, _, _>(3, |_| async { Ok(1) })
         .await
         .unwrap();
     owner.dispose().await.unwrap();

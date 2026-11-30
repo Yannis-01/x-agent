@@ -35,3 +35,15 @@ impl std::fmt::Display for Error {
     }
 }
 impl std::error::Error for Error {}
+
+fn trusted_path(
+    root: &std::path::Path,
+    path: &std::path::Path,
+    outside: &'static str,
+) -> Result<std::path::PathBuf> {
+    let path = path.canonicalize().map_err(Error::new)?;
+    if !path.starts_with(root) {
+        return Err(Error::new(outside));
+    }
+    Ok(path)
+}

@@ -59,7 +59,7 @@ impl Plugin for Configured {
         InjectSpec::none()
     }
     async fn apply(&self, scope: PluginRunContext, input: &u32) -> Result<(), Infallible> {
-        scope.publish(Arc::new(Value(*input))).unwrap();
+        scope.provide(Arc::new(Value(*input))).unwrap();
         self.applied.lock().unwrap().push(*input);
         Ok(())
     }

@@ -432,7 +432,7 @@ async fn rewritten_configuration_rebinds_dependencies_and_pending_wakes_on_the_n
         }
         async fn apply(&self, ctx: PluginRunContext, enabled: &bool) -> Result<(), Infallible> {
             assert!(*enabled);
-            assert!(ctx.service::<Needed>().is_ok());
+            assert!(ctx.service_snapshot::<Needed>().is_ok());
             Ok(())
         }
     }
@@ -462,7 +462,7 @@ async fn rewritten_configuration_rebinds_dependencies_and_pending_wakes_on_the_n
                 FunctionPlugin::new(
                     "needed-provider",
                     |ctx: PluginRunContext, _: Arc<()>| async move {
-                        ctx.publish(Arc::new(Needed)).unwrap();
+                        ctx.provide(Arc::new(Needed)).unwrap();
                         Ok::<_, Infallible>(())
                     },
                 ),

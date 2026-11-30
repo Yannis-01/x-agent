@@ -22,8 +22,8 @@ async fn own_staged_service_is_readable_but_undeclared_external_service_is_rejec
     let runtime = Runtime::new(tokio::runtime::Handle::current());
     let provider =
         FunctionPlugin::new("provider", |ctx: PluginRunContext, _: Arc<()>| async move {
-            ctx.publish(Arc::new(Model(42))).map_err(io::Error::other)?;
-            assert_eq!(ctx.service::<Model>().unwrap().0, 42);
+            ctx.provide(Arc::new(Model(42))).map_err(io::Error::other)?;
+            assert_eq!(ctx.service_snapshot::<Model>().unwrap().0, 42);
             assert!(ctx.root().lookup_service::<Model>().is_err());
             Ok::<_, io::Error>(())
         });
@@ -36,7 +36,7 @@ async fn own_staged_service_is_readable_but_undeclared_external_service_is_rejec
         "undeclared",
         |ctx: PluginRunContext, _: Arc<()>| async move {
             assert!(matches!(
-                ctx.service::<Model>(),
+                ctx.service_snapshot::<Model>(),
                 Err(ServiceLookupError::Undeclared { .. })
             ));
             Ok::<_, Infallible>(())
@@ -59,7 +59,7 @@ async fn provider_retirement_waits_for_consumer_cleanup_and_preserves_committed_
     let provider = FunctionPlugin::new("provider", move |ctx: PluginRunContext, _: Arc<()>| {
         let closed = closed.clone();
         async move {
-            ctx.publish(Arc::new(Model(7))).map_err(io::Error::other)?;
+            ctx.provide(Arc::new(Model(7))).map_err(io::Error::other)?;
             ctx.defer("effect", move || async move {
                 closed.store(true, Ordering::SeqCst);
                 Ok::<_, Infallible>(())
@@ -85,14 +85,14 @@ async fn provider_retirement_waits_for_consumer_cleanup_and_preserves_committed_
             provider_closed.clone(),
         );
         async move {
-            assert_eq!(ctx.service::<Model>().unwrap().0, 7);
+            assert_eq!(ctx.service_snapshot::<Model>().unwrap().0, 7);
             *keep.lock().unwrap() = Some(ctx.clone());
             let cleanup_context = ctx.clone();
             ctx.defer("effect", move || async move {
                 enter.notify_one();
                 allow.notified().await;
                 assert!(!closed.load(Ordering::SeqCst));
-                assert_eq!(cleanup_context.service::<Model>().unwrap().0, 7);
+                assert_eq!(cleanup_context.service_snapshot::<Model>().unwrap().0, 7);
                 Ok::<_, Infallible>(())
             })
             .unwrap();
@@ -113,7 +113,7 @@ async fn provider_retirement_waits_for_consumer_cleanup_and_preserves_committed_
     stopping.await.unwrap().unwrap();
     let retired = retained.lock().unwrap().take().unwrap();
     assert!(matches!(
-        retired.service::<Model>(),
+        retired.service_snapshot::<Model>(),
         Err(ServiceLookupError::InactiveContext)
     ));
     consumer.dispose().await.unwrap();
@@ -124,7 +124,7 @@ async fn ownership_does_not_grant_parent_dependency_access() {
     let runtime = Runtime::new(tokio::runtime::Handle::current());
     let provider =
         FunctionPlugin::new("provider", |ctx: PluginRunContext, _: Arc<()>| async move {
-            ctx.publish(Arc::new(Model(81))).unwrap();
+            ctx.provide(Arc::new(Model(81))).unwrap();
             Ok::<_, Infallible>(())
         });
     let provider = runtime
@@ -135,7 +135,7 @@ async fn ownership_does_not_grant_parent_dependency_access() {
     let parent = FunctionPlugin::new("parent", |ctx: PluginRunContext, _: Arc<()>| async move {
         let child = FunctionPlugin::new("child", |ctx: PluginRunContext, _: Arc<()>| async move {
             assert!(matches!(
-                ctx.service::<Model>(),
+                ctx.service_snapshot::<Model>(),
                 Err(ServiceLookupError::Undeclared { .. })
             ));
             Ok::<_, Infallible>(())
@@ -169,7 +169,7 @@ async fn owner_sets_values_and_notifies_checked_availability_without_changing_id
         let (export, check) = (export.clone(), check.clone());
         async move {
             let publication = ctx
-                .publish_checked::<Model, _>(None, move |value| {
+                .provide_checked::<Model, _>(None, move |value| {
                     check.load(Ordering::SeqCst) && value.is_some()
                 })
                 .unwrap();
@@ -212,13 +212,13 @@ async fn owner_sets_values_and_notifies_checked_availability_without_changing_id
     );
     let consuming = consumer_context.lock().unwrap().take().unwrap();
     let generation = consumer.state().generation_id;
-    assert_eq!(consuming.service::<Model>().unwrap().0, 1);
+    assert_eq!(consuming.service_snapshot::<Model>().unwrap().0, 1);
     publication.set(Some(Arc::new(Model(2)))).unwrap();
     publication.refresh().unwrap();
     assert_eq!(consumer.settle().await.unwrap().generation_id, generation);
-    assert_eq!(consuming.service::<Model>().unwrap().0, 2);
+    assert_eq!(consuming.service_snapshot::<Model>().unwrap().0, 2);
     // Consumers receive read access, never publication mutation authority.
-    assert_eq!(ctx.service::<Model>().unwrap().0, 2);
+    assert_eq!(ctx.service_snapshot::<Model>().unwrap().0, 2);
     ready.store(false, Ordering::SeqCst);
     publication.refresh().unwrap();
     assert_eq!(
@@ -234,7 +234,7 @@ async fn owner_sets_values_and_notifies_checked_availability_without_changing_id
 async fn empty_slot_satisfies_inject_and_panicking_check_never_admits_consumer() {
     let runtime = Runtime::new(tokio::runtime::Handle::current());
     let provider = FunctionPlugin::new("empty", |ctx: PluginRunContext, _: Arc<()>| async move {
-        ctx.publish_optional::<Model>(None).unwrap();
+        ctx.provide_optional::<Model>(None).unwrap();
         Ok::<_, Infallible>(())
     });
     let provider = runtime
@@ -246,7 +246,7 @@ async fn empty_slot_satisfies_inject_and_panicking_check_never_admits_consumer()
         "empty-consumer",
         |ctx: PluginRunContext, _: Arc<()>| async move {
             assert!(matches!(
-                ctx.service::<Model>(),
+                ctx.service_snapshot::<Model>(),
                 Err(ServiceLookupError::Missing { .. })
             ));
             Ok::<_, Infallible>(())
@@ -264,7 +264,7 @@ async fn empty_slot_satisfies_inject_and_panicking_check_never_admits_consumer()
     let provider = FunctionPlugin::new(
         "panicking",
         |ctx: PluginRunContext, _: Arc<()>| async move {
-            ctx.publish_checked(Some(Arc::new(Model(5))), |_| panic!("availability"))
+            ctx.provide_checked(Some(Arc::new(Model(5))), |_| panic!("availability"))
                 .unwrap();
             Ok::<_, Infallible>(())
         },
@@ -298,7 +298,7 @@ impl Service for Peer {
 async fn publishing_a_dependency_cycle_fails_before_it_can_deadlock_retirement() {
     let runtime = Runtime::new(tokio::runtime::Handle::current());
     let first = FunctionPlugin::new("first", |ctx: PluginRunContext, _: Arc<()>| async move {
-        ctx.publish(Arc::new(Model(1))).map_err(io::Error::other)?;
+        ctx.provide(Arc::new(Model(1))).map_err(io::Error::other)?;
         Ok::<_, io::Error>(())
     })
     .inject(InjectSpec::none().optional::<Peer>());
@@ -308,7 +308,7 @@ async fn publishing_a_dependency_cycle_fails_before_it_can_deadlock_retirement()
         .await
         .unwrap();
     let second = FunctionPlugin::new("second", |ctx: PluginRunContext, _: Arc<()>| async move {
-        ctx.publish(Arc::new(Peer)).map_err(io::Error::other)?;
+        ctx.provide(Arc::new(Peer)).map_err(io::Error::other)?;
         Ok::<_, io::Error>(())
     })
     .inject(InjectSpec::none().require::<Model>());
@@ -349,12 +349,12 @@ async fn owner_may_update_its_existing_value_during_cleanup_before_provision_dis
         FunctionPlugin::new("cleanup-write", move |ctx: PluginRunContext, _: Arc<()>| {
             let observed = observed.clone();
             async move {
-                let mut publication = ctx.publish(Arc::new(Model(1))).unwrap();
+                let mut publication = ctx.provide(Arc::new(Model(1))).unwrap();
                 let owned = ctx.clone();
                 ctx.defer("effect", move || async move {
                     assert!(owned.is_cancelled());
                     publication.set(Some(Arc::new(Model(2)))).unwrap();
-                    assert_eq!(owned.service::<Model>().unwrap().0, 2);
+                    assert_eq!(owned.service_snapshot::<Model>().unwrap().0, 2);
                     observed.store(true, Ordering::SeqCst);
                     Ok::<_, Infallible>(())
                 })

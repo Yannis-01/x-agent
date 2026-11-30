@@ -57,23 +57,23 @@ async fn subtree_and_ancestor_routing_are_distinct_and_keep_global_listeners() {
         scope
             .with_event_scope(context.event_scope().clone())
             .unwrap()
-            .listen::<Signal>(
-                ListenerOptions::scoped(),
+            .on::<Signal>(
                 Listener::observer_sync(move |_, ()| {
                     seen.lock().unwrap().push(label);
                     Ok(())
-                }),
+                })
+                .options(ListenerOptions::scoped()),
             )
             .unwrap();
     }
     let output = seen.clone();
     scope
-        .listen::<Signal>(
-            ListenerOptions::global(),
+        .on::<Signal>(
             Listener::observer_sync(move |_, ()| {
                 output.lock().unwrap().push("global");
                 Ok(())
-            }),
+            })
+            .options(ListenerOptions::global()),
         )
         .unwrap();
     root.notify_serial::<Signal>(EventRouting::Subtree(branch.event_scope().clone()), ())
@@ -193,12 +193,12 @@ async fn a_private_once_listener_is_consumed_only_once_by_subtree_dispatch() {
                 scope
                     .with_event_scope(leaf.event_scope().clone())
                     .unwrap()
-                    .listen::<Signal>(
-                        ListenerOptions::scoped().once(),
+                    .on::<Signal>(
                         Listener::observer_sync(move |_, ()| {
                             count.fetch_add(1, Ordering::SeqCst);
                             Ok(())
-                        }),
+                        })
+                        .options(ListenerOptions::scoped().once()),
                     )
                     .unwrap();
                 assert!(

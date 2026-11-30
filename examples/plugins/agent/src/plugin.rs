@@ -48,7 +48,9 @@ impl Plugin for ToolsPlugin {
         InjectSpec::none().require::<Workspace>()
     }
     async fn apply(&self, ctx: PluginRunContext, _: &()) -> io::Result<()> {
-        let workspace = ctx.service::<Workspace>().map_err(io::Error::other)?;
+        let workspace = ctx
+            .service_snapshot::<Workspace>()
+            .map_err(io::Error::other)?;
         ctx.provide(Arc::new(FileTools::new(workspace, ctx.cancellation())))
             .map_err(io::Error::other)?;
         Ok(())
@@ -77,9 +79,9 @@ impl Plugin for AgentPlugin {
     async fn apply(&self, ctx: PluginRunContext, _: &()) -> io::Result<()> {
         let agent = Agent {
             generation: ctx.cancellation(),
-            tools: ctx.service().map_err(io::Error::other)?,
-            skills: ctx.service().map_err(io::Error::other)?,
-            model: ctx.service().map_err(io::Error::other)?,
+            tools: ctx.service_snapshot().map_err(io::Error::other)?,
+            skills: ctx.service_snapshot().map_err(io::Error::other)?,
+            model: ctx.service_snapshot().map_err(io::Error::other)?,
         };
         ctx.provide(Arc::new(agent)).map_err(io::Error::other)?;
         Ok(())
@@ -105,7 +107,7 @@ impl Plugin for InteractionPlugin {
     }
     async fn apply(&self, ctx: PluginRunContext, _: &()) -> io::Result<()> {
         let interaction = Interaction {
-            agent: ctx.service().map_err(io::Error::other)?,
+            agent: ctx.service_snapshot().map_err(io::Error::other)?,
             generation: ctx.cancellation(),
         };
         ctx.provide(Arc::new(interaction))

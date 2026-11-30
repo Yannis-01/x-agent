@@ -16,8 +16,7 @@ async fn recorder(root: &Context, seen: Arc<Mutex<Vec<PluginChange>>>) -> FiberH
                 move |ctx: PluginRunContext, _: Arc<()>| {
                     let seen = seen.clone();
                     let root = root2.clone();
-                    ctx.listen::<InternalPlugin>(
-                        ListenerOptions::global(),
+                    ctx.on::<InternalPlugin>(
                         Listener::observer_sync(move |_, change: PluginChange| {
                             let _ = root.event_listeners();
                             let _ = change.fiber.state(); // Must be outside framework locks.
@@ -34,7 +33,8 @@ async fn recorder(root: &Context, seen: Arc<Mutex<Vec<PluginChange>>>) -> FiberH
                             }
                             seen.lock().unwrap().push(change);
                             Ok(())
-                        }),
+                        })
+                        .options(ListenerOptions::global()),
                     )
                     .unwrap();
                     async { Ok::<_, Infallible>(()) }
@@ -198,11 +198,11 @@ async fn namespace_and_listener_failures_cannot_leak_or_veto_membership() {
                 FunctionPlugin::new(
                     "failing-observer",
                     move |ctx: PluginRunContext, _: Arc<()>| {
-                        ctx.listen::<InternalPlugin>(
-                            ListenerOptions::global().priority(100),
+                        ctx.on::<InternalPlugin>(
                             Listener::observer_sync(|_, _| {
                                 Err(cordis_rs::CallbackError::new("observer failed"))
-                            }),
+                            })
+                            .options(ListenerOptions::global().priority(100)),
                         )
                         .unwrap();
                         *out.lock().unwrap() = Some(ctx);
@@ -259,8 +259,7 @@ async fn cleanup_waits_for_the_stop_notifications_synchronous_front_on_another_w
                         let target = target.clone();
                         let start = start.clone();
                         let receive = receive.clone();
-                        ctx.listen::<InternalPlugin>(
-                            ListenerOptions::global(),
+                        ctx.on::<InternalPlugin>(
                             Listener::observer_sync(move |_, change: PluginChange| {
                                 if change.kind == PluginChangeKind::Stopping
                                     && Some(change.fiber.id()) == *target.lock().unwrap()
@@ -269,7 +268,8 @@ async fn cleanup_waits_for_the_stop_notifications_synchronous_front_on_another_w
                                     receive.lock().unwrap().recv().unwrap();
                                 }
                                 Ok(())
-                            }),
+                            })
+                            .options(ListenerOptions::global()),
                         )
                         .unwrap();
                         async { Ok::<_, Infallible>(()) }

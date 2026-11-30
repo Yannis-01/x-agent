@@ -20,7 +20,7 @@ fn version(number: u32, cleaned: Arc<AtomicUsize>) -> PreparedPlugin<FunctionPlu
             move |scope: PluginRunContext, _: Arc<()>| {
                 let cleaned = cleaned.clone();
                 async move {
-                    scope.publish(Arc::new(Tool(number))).unwrap();
+                    scope.provide(Arc::new(Tool(number))).unwrap();
                     scope
                         .defer("tool cleanup", move || async move {
                             cleaned.fetch_add(1, Ordering::SeqCst);
@@ -128,7 +128,7 @@ async fn concurrent_candidates_commit_once_and_reclaim_the_loser() {
             FunctionPlugin::new("racing", move |scope: PluginRunContext, _: Arc<()>| {
                 let (gate, cleaned) = (gate.clone(), cleaned.clone());
                 async move {
-                    scope.publish(Arc::new(Tool(number))).unwrap();
+                    scope.provide(Arc::new(Tool(number))).unwrap();
                     scope
                         .defer("candidate", move || async move {
                             cleaned.fetch_add(1, Ordering::SeqCst);
@@ -180,7 +180,7 @@ async fn cancelling_a_candidate_reclaims_its_resources_without_publishing_a_rout
     let plugin = FunctionPlugin::new("abandoned", move |scope: PluginRunContext, _: Arc<()>| {
         let (started, closed) = (started.clone(), closed.clone());
         async move {
-            scope.publish(Arc::new(Tool(1))).unwrap();
+            scope.provide(Arc::new(Tool(1))).unwrap();
             scope
                 .defer("candidate", move || async move {
                     closed.fetch_add(1, Ordering::SeqCst);
@@ -229,7 +229,7 @@ async fn an_owned_slot_stops_children_before_their_parent_dependency_is_retired(
                 FunctionPlugin::new("parent", move |scope: PluginRunContext, _: Arc<()>| {
                     let output = output.clone();
                     async move {
-                        scope.publish(Arc::new(Host)).unwrap();
+                        scope.provide(Arc::new(Host)).unwrap();
                         *output.lock().unwrap() = Some(ServiceSlot::<Tool>::owned(&scope).unwrap());
                         Ok::<_, Infallible>(())
                     }
@@ -244,8 +244,8 @@ async fn an_owned_slot_stops_children_before_their_parent_dependency_is_retired(
     let plugin = FunctionPlugin::new(
         "dependent",
         |scope: PluginRunContext, _: Arc<()>| async move {
-            scope.service::<Host>().unwrap();
-            scope.publish(Arc::new(Tool(5))).unwrap();
+            scope.service_snapshot::<Host>().unwrap();
+            scope.provide(Arc::new(Tool(5))).unwrap();
             Ok::<_, Infallible>(())
         },
     )

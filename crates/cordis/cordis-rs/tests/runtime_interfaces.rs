@@ -36,12 +36,12 @@ async fn one_rust_type_can_bind_multiple_exact_positions_without_cross_runtime_a
                         scope
                             .with_realm::<Endpoint>(a)
                             .unwrap()
-                            .publish(Arc::new(Endpoint(3)))
+                            .provide(Arc::new(Endpoint(3)))
                             .unwrap();
                         scope
                             .with_realm::<Endpoint>(b)
                             .unwrap()
-                            .publish(Arc::new(Endpoint(7)))
+                            .provide(Arc::new(Endpoint(7)))
                             .unwrap();
                         Ok::<_, Infallible>(())
                     },
@@ -70,12 +70,12 @@ async fn one_rust_type_can_bind_multiple_exact_positions_without_cross_runtime_a
                             let a = scope
                                 .with_realm::<Endpoint>(a)
                                 .unwrap()
-                                .service::<Endpoint>()
+                                .service_snapshot::<Endpoint>()
                                 .unwrap();
                             let b = scope
                                 .with_realm::<Endpoint>(b)
                                 .unwrap()
-                                .service::<Endpoint>()
+                                .service_snapshot::<Endpoint>()
                                 .unwrap();
                             total.store((a.0 + b.0) as usize, Ordering::SeqCst);
                             Ok::<_, Infallible>(())
@@ -130,15 +130,15 @@ async fn event_namespaces_isolate_once_broadcast_and_registration_context() {
                             scope
                                 .with_event_namespace(a)
                                 .unwrap()
-                                .listen::<Message>(
-                                    ListenerOptions::global().once(),
+                                .on::<Message>(
                                     Listener::observer(move |_, ()| {
                                         let seen = seen.clone();
                                         async move {
                                             seen.fetch_add(1, Ordering::SeqCst);
                                             Ok(())
                                         }
-                                    }),
+                                    })
+                                    .options(ListenerOptions::global().once()),
                                 )
                                 .unwrap();
                             Ok::<_, Infallible>(())

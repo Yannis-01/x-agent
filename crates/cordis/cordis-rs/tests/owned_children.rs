@@ -27,7 +27,7 @@ async fn owned_child_declares_its_dependency_and_finishes_cleanup_first() {
                 FunctionPlugin::new(
                     "provider",
                     |scope: PluginRunContext, _: Arc<()>| async move {
-                        scope.publish(Arc::new(Model(81))).unwrap();
+                        scope.provide(Arc::new(Model(81))).unwrap();
                         Ok::<_, Infallible>(())
                     },
                 ),
@@ -60,11 +60,11 @@ async fn owned_child_declares_its_dependency_and_finishes_cleanup_first() {
                 let (parent_flag, child_flag, parent) =
                     (parent_flag.clone(), child_flag.clone(), parent.clone());
                 async move {
-                    assert_eq!(ctx.service::<Model>().unwrap().0, 81);
+                    assert_eq!(ctx.service_snapshot::<Model>().unwrap().0, 81);
                     assert_eq!(ctx.root().lookup_service::<Model>().unwrap().0, 81);
                     let view = ctx.with_realm::<Model>(ctx.new_realm::<Model>()).unwrap();
                     assert!(matches!(
-                        view.service::<Model>(),
+                        view.service_snapshot::<Model>(),
                         Err(ServiceLookupError::Undeclared { .. })
                     ));
                     let owned = ctx.clone();
@@ -74,7 +74,7 @@ async fn owned_child_declares_its_dependency_and_finishes_cleanup_first() {
                             Err(LifecycleError::RecursiveWait)
                         ));
                         assert!(!parent_flag.load(Ordering::SeqCst));
-                        assert_eq!(owned.service::<Model>().unwrap().0, 81);
+                        assert_eq!(owned.service_snapshot::<Model>().unwrap().0, 81);
                         child_flag.store(true, Ordering::SeqCst);
                         Ok::<_, Infallible>(())
                     })
@@ -92,7 +92,7 @@ async fn owned_child_declares_its_dependency_and_finishes_cleanup_first() {
                 "independent",
                 |ctx: PluginRunContext, _: Arc<()>| async move {
                     assert!(matches!(
-                        ctx.service::<Model>(),
+                        ctx.service_snapshot::<Model>(),
                         Err(ServiceLookupError::Undeclared { .. })
                     ));
                     Ok::<_, Infallible>(())
@@ -164,13 +164,13 @@ async fn cancelling_parent_during_child_apply_waits_for_unhanded_child_cleanup()
                             closed.clone(),
                         );
                         async move {
-                            ctx.publish(Arc::new(Model(7))).unwrap();
+                            ctx.provide(Arc::new(Model(7))).unwrap();
                             let owned = ctx.clone();
                             ctx.defer("effect", move || async move {
                                 cleanup.notify_one();
                                 resume.notified().await;
                                 assert!(!closed.load(Ordering::SeqCst));
-                                assert_eq!(owned.service::<Model>().unwrap().0, 7);
+                                assert_eq!(owned.service_snapshot::<Model>().unwrap().0, 7);
                                 Ok::<_, Infallible>(())
                             })
                             .unwrap();

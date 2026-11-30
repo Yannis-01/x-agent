@@ -65,69 +65,69 @@ async fn every_role_receives_caller_and_exact_registration_view_without_pinning_
     let runtime = Runtime::new(tokio::runtime::Handle::current());
     let root = runtime.context();
     let (owner, scope) = scope(root.clone(), InjectSpec::none()).await;
-    let scope = scope.with_extension(String::from("registered"));
+    let scope = scope.extend(String::from("registered"));
     let seen = Arc::new(Mutex::new(Vec::new()));
     let log = seen.clone();
     scope
-        .listen::<Ping>(
-            ListenerOptions::global(),
+        .on::<Ping>(
             Listener::observer_sync(move |context, _| {
                 inspect(context, &log);
                 Ok(())
-            }),
+            })
+            .options(ListenerOptions::global()),
         )
         .unwrap();
     let log = seen.clone();
     scope
-        .listen::<Ping>(
-            ListenerOptions::global(),
+        .on::<Ping>(
             Listener::observer(move |context, _| {
                 inspect(context, &log);
                 async { Ok(()) }
-            }),
+            })
+            .options(ListenerOptions::global()),
         )
         .unwrap();
     let log = seen.clone();
     scope
-        .listen::<Ping>(
-            ListenerOptions::global(),
+        .on::<Ping>(
             Listener::responder_sync(move |context, _| {
                 inspect(context, &log);
                 Ok(None)
-            }),
+            })
+            .options(ListenerOptions::global()),
         )
         .unwrap();
     let log = seen.clone();
     scope
-        .listen::<Ping>(
-            ListenerOptions::global(),
+        .on::<Ping>(
             Listener::responder(move |context, value| {
                 inspect(context, &log);
                 async move { Ok(Some(value)) }
-            }),
+            })
+            .options(ListenerOptions::global()),
         )
         .unwrap();
     let log = seen.clone();
     scope
-        .listen::<Ping>(
-            ListenerOptions::global(),
+        .on::<Ping>(
             Listener::mapper(move |context, value| {
                 inspect(context, &log);
                 async move { Ok(value + 1) }
-            }),
+            })
+            .options(ListenerOptions::global()),
         )
         .unwrap();
     let log = seen.clone();
     scope
-        .listen::<Ping>(
-            ListenerOptions::global(),
+        .on::<Ping>(
             Listener::around(move |context, value, next| {
                 inspect(context, &log);
                 Box::pin(async move { next.run(value).await })
-            }),
+            })
+            .options(ListenerOptions::global()),
         )
         .unwrap();
-    let caller = root.with_extension(String::from("caller"));
+    let caller = root.extend(String::from("caller"));
     caller
         .select::<Ping>(EventRouting::Broadcast)
         .unwrap()
@@ -184,9 +184,8 @@ async fn filtering_uses_derived_extensions_and_preserves_the_snapshot_caller() {
     for tenant in [1_u32, 2] {
         let output = seen.clone();
         target
-            .with_extension(tenant)
-            .listen::<Ping>(
-                ListenerOptions::global(),
+            .extend(tenant)
+            .on::<Ping>(
                 Listener::observer_sync(move |context, _| {
                     output.lock().unwrap().push((
                         tenant,
@@ -197,12 +196,13 @@ async fn filtering_uses_derived_extensions_and_preserves_the_snapshot_caller() {
                             .unwrap(),
                     ));
                     Ok(())
-                }),
+                })
+                .options(ListenerOptions::global()),
             )
             .unwrap();
     }
     let snapshot = root
-        .with_extension(17_u32)
+        .extend(17_u32)
         .select::<Ping>(EventRouting::Broadcast)
         .unwrap();
     let selected = snapshot
@@ -220,7 +220,7 @@ async fn filtering_uses_derived_extensions_and_preserves_the_snapshot_caller() {
         })
         .unwrap();
     selected.notify_serial(0).await.unwrap();
-    root.with_extension(99_u32)
+    root.extend(99_u32)
         .notify_serial::<Ping>(EventRouting::Broadcast, 0)
         .await
         .unwrap();
@@ -233,18 +233,18 @@ async fn saved_caller_context_cannot_reopen_a_stopped_consumers_service_access()
     let runtime = Runtime::new(tokio::runtime::Handle::current());
     let root = runtime.context();
     let (provider, provider_scope) = scope(root.clone(), InjectSpec::none()).await;
-    provider_scope.publish(Arc::new(Store)).unwrap();
+    provider_scope.provide(Arc::new(Store)).unwrap();
     let (consumer, consumer_scope) =
         scope(root.clone(), InjectSpec::none().require::<Store>()).await;
     let saved = Arc::new(Mutex::new(None));
     let output = saved.clone();
     provider_scope
-        .listen::<Ping>(
-            ListenerOptions::global(),
+        .on::<Ping>(
             Listener::observer_sync(move |context, _| {
                 *output.lock().unwrap() = Some(context.caller_context().unwrap().clone());
                 Ok(())
-            }),
+            })
+            .options(ListenerOptions::global()),
         )
         .unwrap();
     consumer_scope
@@ -253,12 +253,12 @@ async fn saved_caller_context_cannot_reopen_a_stopped_consumers_service_access()
         .await
         .unwrap();
     let caller = saved.lock().unwrap().take().unwrap();
-    let reference = caller.service_ref::<Store>().unwrap();
+    let reference = caller.get::<Store>().unwrap();
     reference.call(|_, _| ()).unwrap();
     consumer.dispose().await.unwrap();
     assert!(reference.call(|_, _| ()).is_err());
-    assert!(caller.service_ref::<Store>().is_err());
-    assert!(root.service_ref::<Store>().unwrap().call(|_, _| ()).is_ok());
+    assert!(caller.get::<Store>().is_err());
+    assert!(root.get::<Store>().unwrap().call(|_, _| ()).is_ok());
     provider.dispose().await.unwrap();
 }
 
@@ -268,10 +268,7 @@ async fn listener_metadata_does_not_hold_the_runtime_or_restore_expired_access()
     let root = runtime.context();
     let (owner, target) = scope(root.clone(), InjectSpec::none()).await;
     target
-        .listen::<Ping>(
-            ListenerOptions::global(),
-            Listener::observer_sync(|_, _| Ok(())),
-        )
+        .on::<Ping>(Listener::observer_sync(|_, _| Ok(())).options(ListenerOptions::global()))
         .unwrap();
     let info = root
         .select::<Ping>(EventRouting::Broadcast)

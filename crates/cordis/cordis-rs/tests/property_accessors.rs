@@ -68,7 +68,7 @@ async fn computed_properties_bind_the_caller_reject_writes_and_retire_exactly() 
         .spawn(PreparedPlugin::prepare(plugin, ()).unwrap())
         .await
         .unwrap();
-    let caller = runtime.context().with_extension(String::from("caller-a"));
+    let caller = runtime.context().extend(String::from("caller-a"));
     assert_eq!(
         &*caller.reflect().get_property::<Tenant>().unwrap(),
         "caller-a"
@@ -97,7 +97,7 @@ async fn mixins_resolve_the_callers_inject_view_and_panics_do_not_poison_the_cat
         .spawn(
             PreparedPlugin::prepare(
                 FunctionPlugin::new("source", |ctx: PluginRunContext, _: Arc<()>| async move {
-                    ctx.publish(Arc::new(Store(23))).unwrap();
+                    ctx.provide(Arc::new(Store(23))).unwrap();
                     ctx.mixin_service::<Forwarded, Store>(|store, _| Ok(Arc::new(store.0)))
                         .unwrap();
                     ctx.accessor(Accessor::<Counter>::readonly(|_| panic!("getter")))

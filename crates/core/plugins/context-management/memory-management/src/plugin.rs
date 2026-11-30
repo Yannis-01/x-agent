@@ -39,7 +39,7 @@ impl Plugin for SqliteMemoryPlugin {
     }
 
     async fn apply(&self, context: PluginRunContext, (): &()) -> Result<(), Self::ApplyError> {
-        let store = context.service::<MemoryStoreService>()?;
+        let store = context.service_snapshot::<MemoryStoreService>()?;
         publish_memory(&context, SqliteMemory::new(store.as_ref().clone()))?;
         Ok(())
     }

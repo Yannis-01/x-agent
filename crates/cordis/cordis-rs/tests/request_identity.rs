@@ -52,21 +52,15 @@ async fn a_listener_check_cannot_return_a_registration_from_an_earlier_call() {
             Err(CallbackError::new("hold first registration"))
         })
         .unwrap();
-    let first = scope.with_extension(1u32);
-    let second = scope.with_extension(2u32);
+    let first = scope.extend(1u32);
+    let second = scope.extend(2u32);
     assert!(
         first
-            .listen::<Ping>(
-                ListenerOptions::global(),
-                Listener::observer_sync(|_, _| Ok(()))
-            )
+            .on::<Ping>(Listener::observer_sync(|_, _| Ok(())).options(ListenerOptions::global()))
             .is_err()
     );
     let error = second
-        .listen::<Ping>(
-            ListenerOptions::global(),
-            Listener::observer_sync(|_, _| Ok(())),
-        )
+        .on::<Ping>(Listener::observer_sync(|_, _| Ok(())).options(ListenerOptions::global()))
         .unwrap_err();
     assert!(matches!(
         error,

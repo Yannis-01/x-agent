@@ -26,7 +26,7 @@ async fn provider(
                 FunctionPlugin::new("model", move |scope: PluginRunContext, _: Arc<()>| {
                     let cleaned = cleaned.clone();
                     async move {
-                        scope.publish(Arc::new(Model(value))).unwrap();
+                        scope.provide(Arc::new(Model(value))).unwrap();
                         scope
                             .defer("close model", move || async move {
                                 cleaned.store(true, Ordering::SeqCst);
@@ -77,7 +77,7 @@ async fn an_inflight_bound_call_is_drained_without_idle_references_pinning_forev
     let runtime = Runtime::new(tokio::runtime::Handle::current());
     let cleaned = Arc::new(AtomicBool::new(false));
     let old = provider(&runtime, 7, cleaned.clone()).await;
-    let reference = runtime.context().service_ref::<Model>().unwrap();
+    let reference = runtime.context().get::<Model>().unwrap();
     let (entered, started) = tokio::sync::oneshot::channel();
     let (finish, resume) = tokio::sync::oneshot::channel();
     let call = reference.clone();
@@ -106,7 +106,7 @@ async fn an_inflight_bound_call_is_drained_without_idle_references_pinning_forev
 async fn a_service_call_cannot_wait_for_its_own_provider_retirement() {
     let runtime = Runtime::new(tokio::runtime::Handle::current());
     let old = provider(&runtime, 3, Arc::new(AtomicBool::new(false))).await;
-    let reference = runtime.context().service_ref::<Model>().unwrap();
+    let reference = runtime.context().get::<Model>().unwrap();
     let stop = old.clone();
     let result = tokio::time::timeout(
         std::time::Duration::from_secs(2),
@@ -134,7 +134,7 @@ async fn stale_publication_control_cannot_change_or_remove_a_successor() {
                 FunctionPlugin::new("controlled", move |scope: PluginRunContext, _: Arc<()>| {
                     let output = output.clone();
                     async move {
-                        *output.lock().unwrap() = Some(scope.publish(Arc::new(Model(1))).unwrap());
+                        *output.lock().unwrap() = Some(scope.provide(Arc::new(Model(1))).unwrap());
                         Ok::<_, Infallible>(())
                     }
                 }),

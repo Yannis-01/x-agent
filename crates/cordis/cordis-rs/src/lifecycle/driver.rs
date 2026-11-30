@@ -149,19 +149,13 @@ impl Driver {
                 continue;
             }
             let handle = crate::FiberHandle::from_fiber(self.fiber.clone());
-            let mut resolution =
-                crate::configuration::resolve(&handle, &template, crate::ConfigPhase::Update, None)
-                    .map_err(|e| LifecycleError::UpdateDenied(Box::new(e)))?;
-            let prepared = resolution
-                .take_value()
-                .and_then(|value| template.with_value(&value));
-            let payload = match prepared {
-                Ok(payload) => payload,
-                Err(error) => {
-                    resolution.discard().await;
-                    return Err(LifecycleError::UpdateDenied(Box::new(error)).into());
-                }
-            };
+            let (payload, resolution) = crate::configuration::prepare_payload(
+                &handle,
+                &template,
+                crate::ConfigPhase::Update,
+            )
+            .await
+            .map_err(|e| LifecycleError::UpdateDenied(Box::new(e)))?;
             let preview = UpdatePreview {
                 fiber_id: self.fiber.id,
                 config_revision: revision,
@@ -322,24 +316,12 @@ impl Driver {
                     .clone()
                     .expect("live payload");
                 let handle = crate::FiberHandle::from_fiber(self.fiber.clone());
-                let prepared = match crate::configuration::resolve(
+                let prepared = crate::configuration::prepare_payload(
                     &handle,
                     &base,
                     crate::ConfigPhase::Apply,
-                    None,
-                ) {
-                    Ok(mut resolution) => match resolution
-                        .take_value()
-                        .and_then(|value| base.with_value(&value))
-                    {
-                        Ok(payload) => Ok((payload, resolution)),
-                        Err(error) => {
-                            resolution.discard().await;
-                            Err(error)
-                        }
-                    },
-                    Err(error) => Err(error),
-                };
+                )
+                .await;
                 match prepared {
                     Ok((payload, resolution)) => {
                         let old = {
@@ -688,22 +670,15 @@ impl Driver {
         }
         // No catalog, control or snapshot lock may be held across plugin code.
         // This also works for Disposed, after the registry entry is removed.
-        let context = &self.fiber.context;
-        if let Ok(dispatch) =
-            context.select::<crate::InternalStatus>(crate::EventRouting::Broadcast)
-        {
-            let observations = context.inner().observations.clone();
-            let _ = dispatch.emit_now_contained(
-                crate::StatusChange {
-                    fiber: crate::FiberHandle::from_fiber(self.fiber.clone()),
-                    previous,
-                    current: snapshot,
-                },
-                move |_| {
-                    observations.log(LogLevel::Error, "internal/status", "status listener failed")
-                },
-            );
-        }
+        self.fiber.context.notify_internal::<crate::InternalStatus>(
+            crate::StatusChange {
+                fiber: crate::FiberHandle::from_fiber(self.fiber.clone()),
+                previous,
+                current: snapshot,
+            },
+            Ok,
+            "status listener failed",
+        );
     }
 
     async fn finish(&mut self) {
@@ -724,10 +699,7 @@ impl Driver {
         let runtime = self.fiber.context.inner();
         runtime.registry.remove(self.fiber.id);
         let final_snapshot = self.publish(FiberState::Disposed, None, Vec::new(), None);
-        self.fiber.notify_plugin(crate::PluginChangeKind::Removed);
-        runtime.observations.publish(ObservationKind::FiberRemoved {
-            fiber_id: self.fiber.id,
-        });
+        self.fiber.announce_removed();
         self.fiber
             .disposed
             .send_replace(Some(TerminalOutcome::Disposed(DisposeReport {
@@ -769,10 +741,7 @@ impl Drop for Driver {
         let _ = panic_boundary::run(|| drop(context));
         let runtime = self.fiber.context.inner();
         runtime.registry.remove(self.fiber.id);
-        self.fiber.notify_plugin(crate::PluginChangeKind::Removed);
-        runtime.observations.publish(ObservationKind::FiberRemoved {
-            fiber_id: self.fiber.id,
-        });
+        self.fiber.announce_removed();
         self.fiber
             .disposed
             .send_replace(Some(TerminalOutcome::DriverStopped));

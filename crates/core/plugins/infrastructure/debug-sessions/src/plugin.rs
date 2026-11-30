@@ -33,7 +33,7 @@ impl Plugin for DebugSessionsPlugin {
     }
     async fn apply(&self, ctx: PluginRunContext, _: &()) -> Result<(), std::io::Error> {
         let source = ctx
-            .service::<PluginFrameworkService>()
+            .service_snapshot::<PluginFrameworkService>()
             .map_err(std::io::Error::other)?;
         ctx.provide(Arc::new(DebugSessionsService::new(DebugView {
             source,

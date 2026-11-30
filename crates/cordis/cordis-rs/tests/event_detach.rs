@@ -55,8 +55,7 @@ async fn an_async_emit_continuation_does_not_keep_the_emitters_wait_chain() {
     let wait_origin = origin.clone();
     let wait_self = worker.clone();
     worker_scope
-        .listen::<Work>(
-            ListenerOptions::global(),
+        .on::<Work>(
             Listener::observer(move |_, ()| {
                 let release = signal.clone();
                 let origin = wait_origin.clone();
@@ -74,19 +73,18 @@ async fn an_async_emit_continuation_does_not_keep_the_emitters_wait_chain() {
                         .unwrap();
                     Ok(())
                 }
-            }),
+            })
+            .options(ListenerOptions::global()),
         )
         .unwrap();
     let emitter = origin_scope.context().clone();
     origin_scope
-        .listen::<Start>(
-            ListenerOptions::global(),
+        .on::<Start>(
             Listener::observer_sync(move |_, ()| {
-                emitter
-                    .emit_now::<Work>(EventRouting::Broadcast, ())
-                    .unwrap();
+                emitter.emit::<Work>(()).unwrap();
                 Ok(())
-            }),
+            })
+            .options(ListenerOptions::global()),
         )
         .unwrap();
     root.notify_serial::<Start>(EventRouting::Broadcast, ())
@@ -116,8 +114,7 @@ async fn a_detached_callback_can_join_the_emitting_task_even_during_its_first_po
     let (done, completed) = oneshot::channel();
     let done = Arc::new(Mutex::new(Some(done)));
     target
-        .listen::<Work>(
-            ListenerOptions::global(),
+        .on::<Work>(
             Listener::observer(move |_, ()| {
                 let task = saved.lock().unwrap().clone().unwrap();
                 let done = done.clone();
@@ -126,7 +123,8 @@ async fn a_detached_callback_can_join_the_emitting_task_even_during_its_first_po
                     done.lock().unwrap().take().unwrap().send(result).unwrap();
                     Ok(())
                 }
-            }),
+            })
+            .options(ListenerOptions::global()),
         )
         .unwrap();
     let start = Arc::new(Notify::new());
@@ -135,9 +133,7 @@ async fn a_detached_callback_can_join_the_emitting_task_even_during_its_first_po
     let origin = target
         .spawn_task(async move {
             gate.notified().await;
-            emitter
-                .emit_now::<Work>(EventRouting::Broadcast, ())
-                .unwrap();
+            emitter.emit::<Work>(()).unwrap();
         })
         .unwrap();
     *task.lock().unwrap() = Some(origin.clone());
@@ -165,8 +161,7 @@ async fn detached_work_does_not_keep_a_finished_callback_in_the_registration_wai
     let (done, completed) = oneshot::channel();
     let done = Arc::new(Mutex::new(Some(done)));
     target
-        .listen::<Work>(
-            ListenerOptions::global(),
+        .on::<Work>(
             Listener::observer(move |_, ()| {
                 let target = saved.lock().unwrap().clone().unwrap();
                 let gate = gate.clone();
@@ -177,20 +172,19 @@ async fn detached_work_does_not_keep_a_finished_callback_in_the_registration_wai
                     done.lock().unwrap().take().unwrap().send(result).unwrap();
                     Ok(())
                 }
-            }),
+            })
+            .options(ListenerOptions::global()),
         )
         .unwrap();
     let emitter = root.clone();
     *origin.lock().unwrap() = Some(
         target
-            .listen::<Start>(
-                ListenerOptions::global(),
+            .on::<Start>(
                 Listener::observer_sync(move |_, ()| {
-                    emitter
-                        .emit_now::<Work>(EventRouting::Broadcast, ())
-                        .unwrap();
+                    emitter.emit::<Work>(()).unwrap();
                     Ok(())
-                }),
+                })
+                .options(ListenerOptions::global()),
             )
             .unwrap(),
     );

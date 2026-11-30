@@ -52,7 +52,9 @@ pub trait Plugin: Send + Sync + 'static {
         PluginIdentity::of::<Self>()
     }
     fn prepare(&self, config: Self::Config) -> Result<Self::Input, Self::PrepareError>;
-    fn inject(&self, input: &Self::Input) -> InjectSpec;
+    fn inject(&self, _input: &Self::Input) -> InjectSpec {
+        InjectSpec::none()
+    }
     fn apply(
         &self,
         ctx: PluginRunContext,

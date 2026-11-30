@@ -1,5 +1,5 @@
 use cordis_rs::{
-    Event, EventRouting, Listener, ListenerOptions, PluginRunContext, PreparedPlugin, Runtime,
+    Event, Listener, ListenerOptions, PluginRunContext, PreparedPlugin, Runtime,
     sdk::FunctionPlugin,
 };
 use serde_json::json;
@@ -69,29 +69,27 @@ async fn main() {
                     .unwrap();
                 let called = calls.clone();
                 scope
-                    .listen::<Signal>(
-                        ListenerOptions::global(),
+                    .on::<Signal>(
                         Listener::observer_sync(move |_, ()| {
                             called.fetch_add(1, Ordering::SeqCst);
                             Ok(())
-                        }),
+                        })
+                        .options(ListenerOptions::global()),
                     )
                     .unwrap();
                 let called = once.clone();
                 scope
-                    .listen::<Once>(
-                        ListenerOptions::global().once(),
+                    .on::<Once>(
                         Listener::observer_sync(move |_, ()| {
                             called.fetch_add(1, Ordering::SeqCst);
                             Ok(())
-                        }),
+                        })
+                        .options(ListenerOptions::global().once()),
                     )
                     .unwrap();
-                scope
-                    .emit_now::<Signal>(EventRouting::Broadcast, ())
-                    .unwrap();
-                scope.emit_now::<Once>(EventRouting::Broadcast, ()).unwrap();
-                scope.emit_now::<Once>(EventRouting::Broadcast, ()).unwrap();
+                scope.emit::<Signal>(()).unwrap();
+                scope.emit::<Once>(()).unwrap();
+                scope.emit::<Once>(()).unwrap();
                 *during.lock().unwrap() = Some([
                     calls.load(Ordering::SeqCst),
                     dispatch.load(Ordering::SeqCst),
@@ -108,12 +106,8 @@ async fn main() {
         .await
         .unwrap();
     assert_eq!(fiber.state().state, cordis_rs::FiberState::Active);
-    context
-        .emit_now::<Signal>(EventRouting::Broadcast, ())
-        .unwrap();
-    context
-        .emit_now::<Once>(EventRouting::Broadcast, ())
-        .unwrap();
+    context.emit::<Signal>(()).unwrap();
+    context.emit::<Once>(()).unwrap();
     let before = during.lock().unwrap().unwrap();
     let output = json!({
         "startup_own_listener":[before[0],calls.load(Ordering::SeqCst)],

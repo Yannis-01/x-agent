@@ -43,22 +43,18 @@ async fn a_once_candidate_is_consumed_and_released_before_commit_without_resurre
             async move {
                 let flag = DropFlag(dropped);
                 scope
-                    .listen::<Signal>(
-                        ListenerOptions::global().once(),
+                    .on::<Signal>(
                         Listener::observer_sync(move |_, ()| {
                             let _ = &flag;
                             calls.fetch_add(1, Ordering::SeqCst);
                             Ok(())
-                        }),
+                        })
+                        .options(ListenerOptions::global().once()),
                     )
                     .unwrap();
                 let snapshot = scope.select::<Signal>(EventRouting::Broadcast).unwrap();
-                scope
-                    .emit_now::<Signal>(EventRouting::Broadcast, ())
-                    .unwrap();
-                scope
-                    .emit_now::<Signal>(EventRouting::Broadcast, ())
-                    .unwrap();
+                scope.emit::<Signal>(()).unwrap();
+                scope.emit::<Signal>(()).unwrap();
                 send.send(snapshot).ok();
                 release.notified().await;
                 Ok::<_, Infallible>(())
@@ -85,8 +81,7 @@ async fn a_once_candidate_is_consumed_and_released_before_commit_without_resurre
     release.notify_one();
     let handle = task.await.unwrap();
     snapshot.notify_serial(()).await.unwrap();
-    root.emit_now::<Signal>(EventRouting::Broadcast, ())
-        .unwrap();
+    root.emit::<Signal>(()).unwrap();
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     handle.dispose().await.unwrap();
 }
@@ -104,12 +99,12 @@ async fn removing_a_candidate_releases_its_capture_even_with_a_retained_snapshot
             let send = send.lock().unwrap().take().unwrap();
             async move {
                 let effect = scope
-                    .listen::<Signal>(
-                        ListenerOptions::global(),
+                    .on::<Signal>(
                         Listener::observer_sync(move |_, ()| {
                             let _ = &flag;
                             panic!("removed candidate must not run")
-                        }),
+                        })
+                        .options(ListenerOptions::global()),
                     )
                     .unwrap();
                 let snapshot = scope.select::<Signal>(EventRouting::Broadcast).unwrap();
@@ -144,8 +139,7 @@ async fn failed_apply_cancels_a_private_async_callback_and_invalidates_its_snaps
             let send = send.lock().unwrap().take().unwrap();
             async move {
                 scope
-                    .listen::<Signal>(
-                        ListenerOptions::global(),
+                    .on::<Signal>(
                         Listener::observer(move |context, ()| {
                             let flag = DropFlag(dropped.clone());
                             let started = started.clone();
@@ -155,13 +149,12 @@ async fn failed_apply_cancels_a_private_async_callback_and_invalidates_its_snaps
                                 context.cancelled().await;
                                 Ok(())
                             }
-                        }),
+                        })
+                        .options(ListenerOptions::global()),
                     )
                     .unwrap();
                 let snapshot = scope.select::<Signal>(EventRouting::Broadcast).unwrap();
-                scope
-                    .emit_now::<Signal>(EventRouting::Broadcast, ())
-                    .unwrap();
+                scope.emit::<Signal>(()).unwrap();
                 send.send(snapshot).ok();
                 Err::<(), _>(io::Error::other("apply fails after private dispatch"))
             }
@@ -197,23 +190,23 @@ async fn a_candidate_query_mapper_and_next_chain_work_before_and_after_commit() 
         "candidate-roles",
         |scope: PluginRunContext, _: Arc<()>| async move {
             scope
-                .listen::<Compute>(
-                    ListenerOptions::global(),
-                    Listener::responder(|_, _| std::future::ready(Ok(Some(5)))),
+                .on::<Compute>(
+                    Listener::responder(|_, _| std::future::ready(Ok(Some(5))))
+                        .options(ListenerOptions::global()),
                 )
                 .unwrap();
             scope
-                .listen::<Compute>(
-                    ListenerOptions::global(),
-                    Listener::mapper(|_, value| std::future::ready(Ok(value + 2))),
+                .on::<Compute>(
+                    Listener::mapper(|_, value| std::future::ready(Ok(value + 2)))
+                        .options(ListenerOptions::global()),
                 )
                 .unwrap();
             scope
-                .listen::<Compute>(
-                    ListenerOptions::global(),
+                .on::<Compute>(
                     Listener::around(|_, value, next| {
                         Box::pin(async move { Ok(next.run(value * 3).await? + 1) })
-                    }),
+                    })
+                    .options(ListenerOptions::global()),
                 )
                 .unwrap();
             assert_eq!(
@@ -270,10 +263,9 @@ async fn private_candidates_keep_scope_routing_and_registration_metadata() {
             async move {
                 let child = scope
                     .with_child_event_scope()
-                    .with_extension(String::from("registration"));
+                    .extend(String::from("registration"));
                 child
-                    .listen::<Signal>(
-                        ListenerOptions::default(),
+                    .on::<Signal>(
                         Listener::observer_sync(move |context, ()| {
                             assert_eq!(
                                 context
@@ -294,36 +286,34 @@ async fn private_candidates_keep_scope_routing_and_registration_metadata() {
                             );
                             calls.fetch_add(1, Ordering::SeqCst);
                             Ok(())
-                        }),
+                        })
+                        .options(ListenerOptions::default()),
                     )
                     .unwrap();
-                let sender = scope.with_extension(7_u32);
+                let sender = scope.extend(7_u32);
                 sender
-                    .emit_now::<Signal>(EventRouting::GlobalOnly, ())
+                    .with_event_routing(EventRouting::GlobalOnly)
+                    .emit::<Signal>(())
                     .unwrap();
                 sender
-                    .emit_now::<Signal>(
-                        EventRouting::TargetAndAncestors(scope.event_scope().clone()),
-                        (),
-                    )
+                    .with_event_routing(EventRouting::TargetAndAncestors(
+                        scope.event_scope().clone(),
+                    ))
+                    .emit::<Signal>(())
                     .unwrap();
                 sender
-                    .emit_now::<Signal>(
-                        EventRouting::TargetAndAncestors(
-                            scope.with_child_event_scope().event_scope().clone(),
-                        ),
-                        (),
-                    )
+                    .with_event_routing(EventRouting::TargetAndAncestors(
+                        scope.with_child_event_scope().event_scope().clone(),
+                    ))
+                    .emit::<Signal>(())
                     .unwrap();
                 sender
-                    .emit_now::<Signal>(
-                        EventRouting::TargetAndAncestors(child.event_scope().clone()),
-                        (),
-                    )
+                    .with_event_routing(EventRouting::TargetAndAncestors(
+                        child.event_scope().clone(),
+                    ))
+                    .emit::<Signal>(())
                     .unwrap();
-                sender
-                    .emit_now::<Signal>(EventRouting::Broadcast, ())
-                    .unwrap();
+                sender.emit::<Signal>(()).unwrap();
                 Ok::<_, Infallible>(())
             }
         },
@@ -354,12 +344,8 @@ async fn typed_once_dispatch_checks_do_not_restart_when_candidates_are_published
                         Ok(request)
                     })
                     .unwrap();
-                scope
-                    .emit_now::<Signal>(EventRouting::Broadcast, ())
-                    .unwrap();
-                scope
-                    .emit_now::<Signal>(EventRouting::Broadcast, ())
-                    .unwrap();
+                scope.emit::<Signal>(()).unwrap();
+                scope.emit::<Signal>(()).unwrap();
                 Ok::<_, Infallible>(())
             }
         },
@@ -369,10 +355,7 @@ async fn typed_once_dispatch_checks_do_not_restart_when_candidates_are_published
         .spawn(PreparedPlugin::prepare(plugin, ()).unwrap())
         .await
         .unwrap();
-    runtime
-        .context()
-        .emit_now::<Signal>(EventRouting::Broadcast, ())
-        .unwrap();
+    runtime.context().emit::<Signal>(()).unwrap();
     assert_eq!(checks.load(Ordering::SeqCst), 1);
     handle.dispose().await.unwrap();
 }
@@ -419,17 +402,15 @@ async fn a_plugin_uses_its_own_candidate_listeners_and_checks_without_publishing
                     })
                     .unwrap();
                 scope
-                    .listen::<Signal>(
-                        ListenerOptions::global(),
+                    .on::<Signal>(
                         Listener::observer_sync(move |_, ()| {
                             calls.fetch_add(1, Ordering::SeqCst);
                             Ok(())
-                        }),
+                        })
+                        .options(ListenerOptions::global()),
                     )
                     .unwrap();
-                scope
-                    .emit_now::<Signal>(EventRouting::Broadcast, ())
-                    .unwrap();
+                scope.emit::<Signal>(()).unwrap();
                 during.notify_one();
                 release.notified().await;
                 Ok::<_, Infallible>(())
@@ -452,14 +433,12 @@ async fn a_plugin_uses_its_own_candidate_listeners_and_checks_without_publishing
         ],
         [1, 1, 1]
     );
-    root.emit_now::<Signal>(EventRouting::Broadcast, ())
-        .unwrap();
+    root.emit::<Signal>(()).unwrap();
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     assert_eq!(dispatches.load(Ordering::SeqCst), 1);
     release.notify_one();
     let handle = task.await.unwrap();
-    root.emit_now::<Signal>(EventRouting::Broadcast, ())
-        .unwrap();
+    root.emit::<Signal>(()).unwrap();
     assert_eq!(calls.load(Ordering::SeqCst), 2);
     assert_eq!(dispatches.load(Ordering::SeqCst), 2);
     assert_eq!(registrations.load(Ordering::SeqCst), 1);

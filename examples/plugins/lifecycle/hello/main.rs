@@ -1,26 +1,31 @@
 mod greeting;
 mod plugin;
 
-use cordis_rs::{PreparedPlugin, Runtime};
+use cordis_rs::Runtime;
 use greeting::GreetingService;
-use plugin::GreetingPlugin;
+use plugin::greeting_plugin;
 use tokio::runtime::Handle;
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
     let runtime = Runtime::new(Handle::current());
     let context = runtime.context();
-    let prepared = PreparedPlugin::prepare(GreetingPlugin, "Hello".into()).unwrap();
-    let fiber = context.spawn(prepared).await.unwrap();
+    let fiber = context
+        .plugin(greeting_plugin(), "Hello".into())
+        .await
+        .unwrap();
 
-    let greeting = context.lookup_service::<GreetingService>().unwrap();
+    let greeting = context.get::<GreetingService>().unwrap();
     let name = std::env::args()
         .nth(1)
         .unwrap_or_else(|| "CodeAgent".into());
-    println!("{}", greeting.greet(&name));
+    println!(
+        "{}",
+        greeting.call(|greeting, _| greeting.greet(&name)).unwrap()
+    );
 
     fiber.dispose().await.unwrap();
-    assert!(context.lookup_service::<GreetingService>().is_err());
+    assert!(context.get::<GreetingService>().is_err());
 }
 
 #[cfg(test)]

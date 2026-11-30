@@ -22,7 +22,7 @@ async fn owner(runtime: &Runtime, modules: ModuleCatalog) -> (cordis_rs::FiberHa
                         let loader = TreeLoader::owned(&ctx, modules)
                             .await
                             .map_err(std::io::Error::other)?;
-                        ctx.publish(Arc::new(loader))
+                        ctx.provide(Arc::new(loader))
                             .map_err(std::io::Error::other)?;
                         Ok::<_, std::io::Error>(())
                     }
@@ -482,7 +482,7 @@ async fn declared_service_changes_recompute_configuration_without_losing_the_raw
                 FunctionPlugin::new("policy", move |ctx: PluginRunContext, _: Arc<()>| {
                     let export = export.clone();
                     async move {
-                        *export.lock().unwrap() = Some(ctx.publish(Arc::new(Policy(2))).unwrap());
+                        *export.lock().unwrap() = Some(ctx.provide(Arc::new(Policy(2))).unwrap());
                         Ok::<_, std::io::Error>(())
                     }
                 }),
@@ -507,7 +507,7 @@ async fn declared_service_changes_recompute_configuration_without_losing_the_raw
                     |context, input| {
                 assert!(matches!(input.store("a").unwrap(), ConfigNode::Plugin { config, .. } if config == &json!(1)));
                         let value = context
-                            .service_ref::<Policy>()
+                            .get::<Policy>()
                             .map_err(|error| ConfigTreeError::Invalid(error.to_string()))?
                             .call(|policy, _| policy.0)
                             .unwrap();
