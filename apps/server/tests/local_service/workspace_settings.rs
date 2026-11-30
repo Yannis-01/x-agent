@@ -509,7 +509,7 @@ async fn default_workspace_respects_existing_foreign_root() {
     let root = temp.path();
     fs::create_dir_all(root.join("state/db")).unwrap();
     let store = codeagent_plugin_session_management::storage::SqliteStore::open(
-        &root.join("state/db/codeagent.sqlite"),
+        root.join("state/db/codeagent.sqlite"),
     )
     .unwrap();
     store

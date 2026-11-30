@@ -12,6 +12,49 @@ fn catalog() -> FieldCatalog {
     catalog
 }
 
+#[test]
+fn removing_an_absent_map_member_keeps_an_empty_target_absent() {
+    let catalog = catalog();
+    let change = SettingsMutation::Patch(document(json!({"modelOverrides":{"gone":null}})));
+    assert_eq!(
+        catalog
+            .apply(WritableSource::Project, &Document::new(), &change, None)
+            .unwrap(),
+        Document::new()
+    );
+}
+
+#[test]
+fn removing_an_absent_union_object_member_preserves_the_inherited_boolean() {
+    let catalog = catalog();
+    let change = SettingsMutation::Patch(document(json!({"formatter":{"ghost":null}})));
+    for original in [Document::new(), document(json!({"formatter":false}))] {
+        let updated = catalog
+            .apply(WritableSource::Project, &original, &change, None)
+            .unwrap();
+        assert_eq!(original, updated);
+    }
+}
+
+#[test]
+fn moved_model_leaf_still_obeys_a_mask_on_its_historical_parent() {
+    let catalog = catalog();
+    for (project, expected) in [
+        (json!({"modelAccess":null}), None),
+        (json!({"modelAccess":null,"model":"custom"}), Some("custom")),
+    ] {
+        let raw = document(project);
+        assert!(catalog.migrate(ConfigSource::Project, &raw).is_err());
+        let layer = catalog.project(ConfigSource::Project, &raw);
+        let mut merged = document(json!({"model":"inherited"}));
+        codeagent_plugin_configuration_and_feature_flags::settings::catalog::merge_layer(
+            &mut merged,
+            &layer.accepted,
+        );
+        assert_eq!(merged.get("model").and_then(Value::as_str), expected);
+    }
+}
+
 fn document(value: Value) -> Document {
     value.as_object().unwrap().clone()
 }

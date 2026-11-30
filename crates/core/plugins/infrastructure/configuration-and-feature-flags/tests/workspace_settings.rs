@@ -189,8 +189,23 @@ fn child_inline_array_replaces_the_inherited_flag_array_and_preserves_siblings()
     );
 }
 
+fn legacy_model_registration() -> Registration {
+    Registration::new("model", [FieldSpec::string("model")]).with_compat(ReadCompat {
+        rule_id: "move".into(),
+        path_pairs: vec![("oldModel".into(), "model".into())],
+        convert: |_, pairs| {
+            let p = &pairs[0];
+            Ok(vec![CompatEdit {
+                from: p.old_path.into(),
+                to: p.new_path.into(),
+                value: p.old_value.unwrap().clone(),
+            }])
+        },
+    })
+}
+
 #[tokio::test]
-async fn retry_after_an_initial_lock_timeout_migrates_the_original_file() {
+async fn lock_contention_preserves_readable_layers_until_migration_can_retry() {
     use codeagent_plugin_configuration_and_feature_flags::settings::storage::FileTarget;
     let f = Fixture::new();
     let root = f.tmp.path().join("user");
@@ -199,34 +214,84 @@ async fn retry_after_an_initial_lock_timeout_migrates_the_original_file() {
         "user/settings.json",
         r#"{"oldModel":"saved"}"#,
     );
+    write(f.tmp.path(), "a/.cac/settings.json", r#"{"feature":true}"#);
     f.engine
-        .register_fields(
-            Registration::new("model", [FieldSpec::string("model")]).with_compat(ReadCompat {
-                rule_id: "move".into(),
-                path_pairs: vec![("oldModel".into(), "model".into())],
-                convert: |_, pairs| {
-                    let p = &pairs[0];
-                    Ok(vec![CompatEdit {
-                        from: p.old_path.into(),
-                        to: p.new_path.into(),
-                        value: p.old_value.unwrap().clone(),
-                    }])
-                },
-            }),
-        )
+        .register_fields(legacy_model_registration())
+        .unwrap();
+    f.engine
+        .register_fields(Registration::new(
+            "features",
+            [FieldSpec::boolean("feature")],
+        ))
         .unwrap();
     let target = FileTarget::resolve(&root, &root.join("settings.json")).unwrap();
     let locked = target
         .lock(WritableSource::User, std::time::Duration::from_secs(1))
         .unwrap();
-    assert!(matches!(
-        f.engine.read_config(&f.a, None).await,
-        Err(SettingsError::LockTimeout { .. })
-    ));
+    let mut changes = f.engine.subscribe();
+    let fallback = full(&f.engine, &f.a).await;
+    assert_eq!(
+        fallback.effective,
+        doc(json!({"model":"saved","feature":true}))
+    );
+    assert!(
+        fallback
+            .diagnostics
+            .iter()
+            .any(|d| d.source == Some(ConfigSource::User))
+    );
+    assert_eq!(
+        f.engine.read_global(&f.a).await.unwrap(),
+        doc(json!({"model":"saved"}))
+    );
+    assert!(changes.try_recv().is_err());
     drop(locked);
-    assert_eq!(full(&f.engine, &f.a).await.effective["model"], "saved");
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    let restored = full(&f.engine, &f.a).await;
+    assert_eq!(restored.effective, fallback.effective);
+    assert!(restored.diagnostics.is_empty());
+    assert_eq!(
+        changes.try_recv().unwrap().origin,
+        ChangeOrigin::InternalWrite
+    );
     let disk: Value = serde_json::from_slice(&fs::read(target.path()).unwrap()).unwrap();
     assert_eq!(disk, json!({"model":"saved"}));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn readable_legacy_file_migrates_after_write_permission_is_restored() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new();
+    f.engine
+        .register_fields(legacy_model_registration())
+        .unwrap();
+    write(
+        f.tmp.path(),
+        "a/.cac/settings.json",
+        r#"{"oldModel":"saved"}"#,
+    );
+    let path = f.tmp.path().join("a/.cac/settings.json");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).unwrap();
+    let fallback = full(&f.engine, &f.a).await;
+    assert_eq!(fallback.effective["model"], "saved");
+    assert!(
+        fallback
+            .diagnostics
+            .iter()
+            .any(|d| d.source == Some(ConfigSource::Project))
+    );
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        r#"{"oldModel":"saved"}"#
+    );
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    assert!(full(&f.engine, &f.a).await.diagnostics.is_empty());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(path).unwrap()).unwrap(),
+        json!({"model":"saved"})
+    );
 }
 
 #[tokio::test]
@@ -461,6 +526,39 @@ async fn owner_controls_write_validation_and_only_managed_children_get_runtime_e
             .unwrap()["temperature"],
         8
     );
+}
+
+#[tokio::test]
+async fn global_update_rejects_an_unreadable_response_source_before_writing_either_file() {
+    for (user, global, patch) in [
+        (r#"{"oldModel":"one"}"#, "{", json!({"model":"two"})),
+        ("{", r#"{"theme":"dark"}"#, json!({"theme":"light"})),
+    ] {
+        let f = Fixture::new();
+        f.engine
+            .register_fields(legacy_model_registration())
+            .unwrap();
+        f.engine
+            .register_fields(Registration::new("ui", [FieldSpec::string("theme")]))
+            .unwrap();
+        write(f.tmp.path(), "user/settings.json", user);
+        write(f.tmp.path(), ".cac.json", global);
+        f.engine.refresh_external().await.unwrap();
+        let mut events = f.engine.subscribe();
+        assert!(matches!(
+            f.engine.update_global(&f.a, doc(patch)).await,
+            Err(SettingsError::SourceSyntax(_))
+        ));
+        assert_eq!(
+            fs::read_to_string(f.tmp.path().join("user/settings.json")).unwrap(),
+            user
+        );
+        assert_eq!(
+            fs::read_to_string(f.tmp.path().join(".cac.json")).unwrap(),
+            global
+        );
+        assert!(events.try_recv().is_err());
+    }
 }
 
 #[tokio::test]

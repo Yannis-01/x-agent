@@ -241,6 +241,13 @@ impl Change<'_> {
                 continue;
             }
             let physical = self.physical(&path)?;
+            if let Some(children) = value.as_object() {
+                if let Some(updated) = patched_object(get(&self.candidate, &physical), children) {
+                    put(&mut self.candidate, &physical, updated)?;
+                }
+                self.touched.insert(path);
+                continue;
+            }
             let mut result = get(&self.candidate, &physical)
                 .cloned()
                 .unwrap_or(Value::Null);
@@ -277,16 +284,15 @@ impl Change<'_> {
             }
         }
         if !extras.is_empty() {
-            let mut value = get(&self.candidate, &storage)
-                .cloned()
-                .unwrap_or_else(|| Value::Object(Document::new()));
-            if !value.is_object() {
+            let existing = get(&self.candidate, &storage);
+            if existing.is_some_and(|v| !v.is_object()) {
                 return Err(SettingsError::InvalidRequest(format!(
                     "Cannot split a non-object at {path}"
                 )));
             }
-            merge_value(&mut value, &Value::Object(extras));
-            put(&mut self.candidate, &storage, value)?;
+            if let Some(updated) = patched_object(existing, &extras) {
+                put(&mut self.candidate, &storage, updated)?;
+            }
             self.touched.insert(path.into());
         }
         self.patch(path, &registered)
@@ -444,4 +450,27 @@ impl Change<'_> {
                 .all(|(k, v)| !k.contains('.') && self.removable(&child(physical, k), v, owner))
         })
     }
+}
+
+// Deleting a missing child must not materialize its ancestors in the source document.
+fn patched_object(previous: Option<&Value>, patch: &Document) -> Option<Value> {
+    let mut updated = previous
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    for (key, value) in patch {
+        match value {
+            Value::Null => {
+                updated.remove(key);
+            }
+            Value::Object(children) => {
+                if let Some(child) = patched_object(updated.get(key), children) {
+                    updated.insert(key.clone(), child);
+                }
+            }
+            value => merge_value(updated.entry(key).or_insert(Value::Null), value),
+        }
+    }
+    (previous.is_some_and(Value::is_object) || patch.is_empty() || !updated.is_empty())
+        .then_some(Value::Object(updated))
 }

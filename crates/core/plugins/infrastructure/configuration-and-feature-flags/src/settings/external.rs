@@ -189,7 +189,11 @@ impl SettingsEngine {
         self.state().prepared.retain(|(p, _), _| p != &path);
         self.publish(
             &file,
-            Record { disk, diagnostic },
+            Record {
+                disk,
+                diagnostic,
+                migration_retry: None,
+            },
             Some(ChangeOrigin::ExternalChange),
         );
         Ok(())

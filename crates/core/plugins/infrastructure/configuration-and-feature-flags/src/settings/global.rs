@@ -75,6 +75,7 @@ impl SettingsEngine {
         let previous = s.global_record.replace(Arc::new(Record {
             disk,
             diagnostic: None,
+            migration_retry: None,
         }));
         if let Some(origin) = origin
             && (previous.is_some() || origin == ChangeOrigin::InternalWrite)
@@ -136,7 +137,11 @@ impl SettingsEngine {
                 s.catalog.clone(),
             )
         };
-        let mut public = project(&catalog, &user_doc)?;
+        let user_raw = raw_document(&user_doc)?;
+        let logical = catalog
+            .migrate(ConfigSource::User, &user_raw)
+            .unwrap_or(user_raw);
+        let mut public = catalog.project(ConfigSource::User, &logical).values;
         public.extend(
             project(&catalog, &global_doc)?
                 .into_iter()
@@ -166,8 +171,11 @@ impl SettingsEngine {
         let (g, u): (Document, Document) = patch.into_iter().partition(|(k, _)| global_key(k));
         let user = self.global_user()?;
         let global = self.global_target()?;
-        self.ensure_loaded(&user).await?;
         let grec = self.global_record(&global).await?;
+        // Both files contribute to the successful response, including an untouched file.
+        // Check global syntax before first-load migration can change the user file.
+        let global_raw = raw_document(&grec)?;
+        self.ensure_loaded(&user).await?;
         let (urec, catalog) = {
             let s = self.state();
             (
@@ -178,21 +186,24 @@ impl SettingsEngine {
                 s.catalog.clone(),
             )
         };
-        let plan = |patch: Document, rec: &Record| -> Result<Option<WriteFields>, SettingsError> {
+        let user_raw = raw_document(&urec)?;
+        let plan = |patch: Document,
+                    rec: &Record,
+                    raw: &Document|
+         -> Result<Option<WriteFields>, SettingsError> {
             if patch.is_empty() {
                 return Ok(None);
             }
-            let raw = raw_document(rec)?;
             let hash = rec
                 .disk
                 .writable_hash()
                 .ok_or_else(|| SettingsError::SourceSyntax("unreadable target".into()))?;
             let change = WriteFields::patch(WritableSource::User, hash, patch);
-            catalog.validate_change(WritableSource::User, &raw, &change.mutation)?;
+            catalog.validate_change(WritableSource::User, raw, &change.mutation)?;
             Ok(Some(change))
         };
-        let user_change = plan(u, &urec)?;
-        let global_change = plan(g, &grec)?;
+        let user_change = plan(u, &urec, &user_raw)?;
+        let global_change = plan(g, &grec, &global_raw)?;
         let mut committed = false;
         if let Some(change) = user_change {
             let result = self.commit_file(user, None, change).await?;

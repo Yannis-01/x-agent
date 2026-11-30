@@ -107,7 +107,15 @@ impl FieldCatalog {
             }) || e
                 .storage
                 .match_indices('.')
-                .any(|(i, _)| get(raw, &e.storage[..i]).is_some_and(Value::is_null));
+                .any(|(i, _)| get(raw, &e.storage[..i]).is_some_and(Value::is_null))
+                || r.compat.as_ref().is_some_and(|rule| {
+                    rule.path_pairs.iter().any(|(old, new)| {
+                        new == &e.storage
+                            && old
+                                .match_indices('.')
+                                .any(|(i, _)| get(raw, &old[..i]).is_some_and(Value::is_null))
+                    })
+                });
             let mut value = match value {
                 Some(Value::Null) if e.field.kind == FieldType::Object => {
                     collapsed.push(e.path.as_str());

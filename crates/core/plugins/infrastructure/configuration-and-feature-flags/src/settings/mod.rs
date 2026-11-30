@@ -20,6 +20,7 @@ pub use external::{ChangeFuture, ChangeHook};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::time::Instant;
 use tokio::sync::{Mutex as AsyncMutex, OnceCell, mpsc};
 use workspace::{FileLayer, Input, Workspace};
 pub use workspace::{SettingsPaths, WorkspaceBinding};
@@ -83,15 +84,25 @@ impl Disk {
 struct Record {
     disk: Disk,
     diagnostic: Option<String>,
+    migration_retry: Option<Instant>,
 }
 struct SnapshotEntry {
     catalog: Arc<FieldCatalog>,
     workspace: Arc<Workspace>,
     records: HashMap<PathBuf, Arc<Record>>,
+    migration_retry: Option<Instant>,
     snapshot: OnceCell<Arc<snapshot::Snapshot>>,
 }
 
 impl State {
+    fn prepared_layer(&self, key: &(PathBuf, ConfigSource)) -> bool {
+        self.prepared.get(key) == Some(&self.catalog_epoch)
+            && self
+                .records
+                .get(&key.0)
+                .is_some_and(|record| record.migration_retry.is_none_or(|at| Instant::now() < at))
+    }
+
     fn files(&self) -> impl Iterator<Item = &FileLayer> {
         self.workspaces
             .values()
@@ -133,6 +144,10 @@ impl State {
 }
 
 impl SnapshotEntry {
+    fn current(&self) -> bool {
+        self.migration_retry.is_none_or(|at| Instant::now() < at)
+    }
+
     async fn built(self: Arc<Self>) -> Result<Arc<snapshot::Snapshot>, SettingsError> {
         if let Some(view) = self.snapshot.get() {
             return Ok(view.clone());
@@ -389,7 +404,7 @@ impl SettingsEngine {
         loop {
             let epoch = {
                 let s = self.state();
-                if let Some(entry) = s.snapshots.get(handle) {
+                if let Some(entry) = s.snapshots.get(handle).filter(|entry| entry.current()) {
                     return Ok(entry.clone());
                 }
                 s.catalog_epoch
@@ -406,7 +421,7 @@ impl SettingsEngine {
             if s.catalog_epoch != epoch {
                 continue;
             }
-            if let Some(entry) = s.snapshots.get(handle) {
+            if let Some(entry) = s.snapshots.get(handle).filter(|entry| entry.current()) {
                 return Ok(entry.clone());
             }
             if ws.layers.iter().any(|(_, input)| {
@@ -428,10 +443,15 @@ impl SettingsEngine {
                     );
                 }
             }
+            let migration_retry = records
+                .values()
+                .filter_map(|record| record.migration_retry)
+                .min();
             let entry = Arc::new(SnapshotEntry {
                 workspace: ws.clone(),
                 catalog: s.catalog.clone(),
                 records,
+                migration_retry,
                 snapshot: OnceCell::new(),
             });
             s.snapshots.insert(handle.clone(), entry.clone());

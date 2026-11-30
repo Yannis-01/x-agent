@@ -113,7 +113,13 @@ impl FieldCatalog {
                 owner: owner.into(),
                 path: path.clone(),
                 storage: storage.clone(),
-                field: field.clone(),
+                field: {
+                    let mut spec = field.clone();
+                    if spec.kind == FieldType::Any {
+                        spec.shape.get_or_insert_with(Default::default);
+                    }
+                    spec
+                },
                 private,
             },
         );

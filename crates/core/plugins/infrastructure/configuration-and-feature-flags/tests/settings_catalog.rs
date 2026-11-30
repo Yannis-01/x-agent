@@ -7,6 +7,22 @@ use serde_json::{Value, json};
 fn doc(value: Value) -> Document {
     value.as_object().unwrap().clone()
 }
+
+#[test]
+fn explicitly_registered_any_supports_containers_and_schema_export() {
+    let mut catalog = FieldCatalog::default();
+    catalog
+        .register(Registration::new(
+            "owner",
+            [FieldSpec::new("value", FieldType::Any)],
+        ))
+        .unwrap();
+    let raw = doc(json!({"value":{"nested":[3,true],"apiKey":"private"}}));
+    let layer = catalog.project(ConfigSource::Project, &raw);
+    assert_eq!(layer.accepted, doc(json!({"value":{"nested":[3,true]}})));
+    assert!(catalog.schema(SchemaKind::Effective)["properties"]["value"].is_object());
+    assert!(catalog.schema(SchemaKind::Layer)["properties"]["value"].is_object());
+}
 fn mutation(value: Value) -> SettingsMutation {
     SettingsMutation::Patch(doc(value))
 }
