@@ -9,8 +9,8 @@
 ## Cordis 依赖
 
 - Cordis 框架（`cordis-rs`、`cordis-plugin-sdk`、`cordis-loader`）及其文档、API 生成链路和分层门禁在独立工程 CodeAgent-Cordis 维护；不在本仓修改、复制其实现或接口清单。
-- 本仓通过根 `Cargo.toml` 的 `[workspace.dependencies]` 以路径依赖引入 `../CodeAgent-Cordis/crates/cordis/cordis-rs` 和 `cordis-plugin-sdk`，各 crate 写 `workspace = true`。本地和 CI 都必须把两个仓库按此相对位置检出；改为 git 依赖时只改根 `Cargo.toml` 并重新生成 `Cargo.lock`。
-- 插件只使用 `cordis-plugin-sdk`；`bootstrap`、`core-services` 和 `apps/server` 的测试可直接使用 `cordis-rs`；客户端（`clients/`、`core-sdk`）不得依赖 Cordis。`python -B scripts/check_plugin_boundaries.py` 校验这些边界，路径依赖只允许离开工作区进入 `../CodeAgent-Cordis/crates/cordis/<同名 crate>`。
+- 本仓通过根 `Cargo.toml` 的 `[workspace.dependencies]` 以 git 依赖引入：`git = "ssh://git@atomgit.com/rit-cac/CodeAgent-Cordis.git", tag = "v0.2.0"`，各 crate 写 `workspace = true`。标签与 `cordis-rs` 的版本号一致；升级时改标签并用 `cargo update` 重新解析，`Cargo.lock` 记录标签解析到的提交。开发者和 CI 需要对该仓库的 SSH 读权限；本机联调可在根 `Cargo.toml` 用 `[patch."ssh://git@atomgit.com/rit-cac/CodeAgent-Cordis.git"]` 指向本地检出，但补丁不提交。
+- 插件只使用 `cordis-plugin-sdk`；`bootstrap`、`core-services` 和 `apps/server` 的测试可直接使用 `cordis-rs`；客户端（`clients/`、`core-sdk`）不得依赖 Cordis。`python -B scripts/check_plugin_boundaries.py` 校验这些边界：工作区之外唯一的依赖来源是 CodeAgent-Cordis 仓库的 git 依赖，路径依赖不得离开工作区。
 - 运行证据、审计快照及性能结果只写入忽略的 `tmp/`、`target/` 或 CI 制品。
 
 ## Cordis 插件模块
