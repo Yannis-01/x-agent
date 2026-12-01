@@ -3,7 +3,7 @@
 use super::*;
 use crate::{router, service::builtin_runtime::BuiltinRuntime};
 use axum::{body::Body, http::Request};
-use codeagent_plugin_core_primitives::FsObservationPolicyPlugin;
+use codeagent_plugin_fs::FsObservationPolicyPlugin;
 use codeagent_plugin_tool_execution::FileSystemClient;
 use cordis_rs::Service;
 use core_contracts::{

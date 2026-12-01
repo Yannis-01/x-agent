@@ -582,18 +582,10 @@ name = "codeagent-plugin-core-primitives"
 version = "0.1.0"
 dependencies = [
  "agent-runtime-activity",
- "codeagent-plugin-authorization-and-approval",
- "codeagent-plugin-tool-execution",
  "cordis-plugin-sdk",
  "core-contracts",
  "core-services",
- "futures-util",
- "opentelemetry",
- "rustix",
- "tempfile",
  "tokio",
- "tracing",
- "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -628,6 +620,24 @@ dependencies = [
  "tokio",
  "windows-sys 0.61.2",
  "zip",
+]
+
+[[package]]
+name = "codeagent-plugin-fs"
+version = "0.1.0"
+dependencies = [
+ "agent-runtime-activity",
+ "codeagent-plugin-tool-execution",
+ "cordis-plugin-sdk",
+ "core-contracts",
+ "core-services",
+ "futures-util",
+ "opentelemetry",
+ "rustix",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -959,6 +969,7 @@ dependencies = [
  "codeagent-plugin-core-primitives",
  "codeagent-plugin-debug-sessions",
  "codeagent-plugin-extension-management",
+ "codeagent-plugin-fs",
  "codeagent-plugin-identity-and-credentials",
  "codeagent-plugin-memory-management",
  "codeagent-plugin-model-access",

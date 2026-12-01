@@ -44,4 +44,4 @@ security:
           - /workspace/project
 ```
 
-[服务契约](../crates/core/contracts/core-services/src/base/file_system.rs) · [后端与策略实现](../crates/core/plugins/infrastructure/core-primitives/src/file_system.rs) · [启动装配](../crates/core/bootstrap/src/service/runtime_plugins/file_system.rs) · [启动与会话测试](../crates/core/bootstrap/tests/file_system.rs) · [Cordis 组件测试](../crates/core/plugins/infrastructure/core-primitives/tests/plugin.rs)
+[服务契约](../crates/core/contracts/core-services/src/base/file_system.rs) · [fs 插件实现](../crates/core/plugins/infrastructure/fs/src/file_system.rs) · [启动装配](../crates/core/bootstrap/src/service/runtime_plugins/file_system.rs) · [启动与会话测试](../crates/core/bootstrap/tests/file_system.rs) · [Cordis 组件测试](../crates/core/plugins/infrastructure/fs/tests/plugin.rs)

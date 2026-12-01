@@ -1,7 +1,7 @@
 use super::BuiltinRuntime;
-use codeagent_plugin_authorization_and_approval::{FileAccessPolicyConfig, FileAccessPolicyPlugin};
-use codeagent_plugin_core_primitives::{
-    FileSystemConfig, FileSystemPlugin, FsObservationPolicyConfig, FsObservationPolicyPlugin,
+use codeagent_plugin_fs::{
+    FileAccessPolicyConfig, FileAccessPolicyPlugin, FileSystemConfig, FileSystemPlugin,
+    FsObservationPolicyConfig, FsObservationPolicyPlugin,
 };
 use codeagent_plugin_tool_execution::FileSystemClient;
 use cordis_rs::{FiberState, Service};
