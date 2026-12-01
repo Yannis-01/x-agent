@@ -1,4 +1,4 @@
-﻿[workspace]
+[workspace]
 resolver = "3"
 members = [
     "apps/server",
@@ -47,8 +47,3 @@ members = [
 [workspace.dependencies]
 cordis-plugin-sdk = { git = "ssh://git@atomgit.com/rit-cac/CodeAgent-Cordis.git", tag = "v0.2.0" }
 cordis-rs = { git = "ssh://git@atomgit.com/rit-cac/CodeAgent-Cordis.git", tag = "v0.2.0" }
-
-[patch."ssh://git@atomgit.com/rit-cac/CodeAgent-Cordis.git"]
-cordis-plugin-sdk = { path = "../../../CodeAgent-Cordis/crates/cordis/cordis-plugin-sdk" }
-cordis-rs = { path = "../../../CodeAgent-Cordis/crates/cordis/cordis-rs" }
-
