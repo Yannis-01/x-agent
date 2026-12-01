@@ -1,0 +1,24 @@
+name: Set up SSH access to CodeAgent-Cordis
+description: >-
+  Configures an SSH key so Cargo can fetch the Cordis framework git dependency
+  pinned in Cargo.toml. Cargo fetches git dependencies through the git CLI, so
+  the host key is accepted on first use by OpenSSH instead of a pinned
+  known_hosts entry.
+inputs:
+  ssh-key:
+    description: Private deploy key with read access to CodeAgent-Cordis
+    required: true
+runs:
+  using: composite
+  steps:
+    - uses: webfactory/ssh-agent@v0.9.0
+      with:
+        ssh-private-key: ${{ inputs.ssh-key }}
+    - shell: bash
+      run: |
+        set -euo pipefail
+        repository="$(sed -n 's/^cordis-rs = { git = "\([^"]*\)".*/\1/p' Cargo.toml)"
+        test -n "${repository}"
+        echo "CARGO_NET_GIT_FETCH_WITH_CLI=true" >> "$GITHUB_ENV"
+        echo "GIT_SSH_COMMAND=ssh -o StrictHostKeyChecking=accept-new" >> "$GITHUB_ENV"
+        git ls-remote --exit-code "${repository}" HEAD >/dev/null

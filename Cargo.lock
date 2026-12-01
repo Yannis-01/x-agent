@@ -893,6 +893,7 @@ checksum = "c2459377285ad874054d797f3ccebf984978aa39129f6eafde5cdc8315b612f8"
 [[package]]
 name = "cordis-plugin-sdk"
 version = "0.1.0"
+source = "git+ssh://git@atomgit.com/rit-cac/CodeAgent-Cordis.git?tag=v0.2.0#e61807dc4b529aef2866f85907daa555dc4638d7"
 dependencies = [
  "cordis-rs",
 ]
@@ -900,6 +901,7 @@ dependencies = [
 [[package]]
 name = "cordis-rs"
 version = "0.2.0"
+source = "git+ssh://git@atomgit.com/rit-cac/CodeAgent-Cordis.git?tag=v0.2.0#e61807dc4b529aef2866f85907daa555dc4638d7"
 dependencies = [
  "futures-util",
  "sha2",
