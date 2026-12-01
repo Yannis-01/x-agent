@@ -106,6 +106,14 @@ pub const BUILTIN_PLUGINS: &[LogicalPluginDescriptor] = &[
         enterprise: false,
     },
     LogicalPluginDescriptor {
+        plugin_id: "agent_runtime_v2",
+        domain: "execution-and-scheduling",
+        directory: "crates/core/plugins/execution-and-scheduling/agent-runtime-v2",
+        crate_name: Some("codeagent_plugin_agent_runtime_v2"),
+        delivered: true,
+        enterprise: false,
+    },
+    LogicalPluginDescriptor {
         plugin_id: "background_jobs",
         domain: "execution-and-scheduling",
         directory: "crates/core/plugins/execution-and-scheduling/background-jobs",

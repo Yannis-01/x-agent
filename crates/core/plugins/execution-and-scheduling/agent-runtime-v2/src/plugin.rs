@@ -2,6 +2,8 @@
 use cordis_plugin_sdk::{Context, DisposeReport, FiberHandle, Plugin};
 use std::io;
 
+pub mod factory;
+
 pub struct Activation {
     plugin_id: &'static str,
     handle: Option<FiberHandle>,

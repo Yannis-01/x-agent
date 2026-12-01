@@ -104,6 +104,14 @@
       "implementation_owner": "platform"
     },
     {
+      "plugin_id": "agent_runtime_v2",
+      "domain": "execution-and-scheduling",
+      "directory": "crates/core/plugins/execution-and-scheduling/agent-runtime-v2",
+      "package": "codeagent-plugin-agent-runtime-v2",
+      "delivery": "mvp",
+      "implementation_owner": "platform"
+    },
+    {
       "plugin_id": "background_jobs",
       "domain": "execution-and-scheduling",
       "directory": "crates/core/plugins/execution-and-scheduling/background-jobs",
