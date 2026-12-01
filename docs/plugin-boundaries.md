@@ -17,11 +17,6 @@ crates/
       core-sdk/                      # 公开协议的客户端通信实现
     wire/core-wire/                  # 纯 HTTP / 错误 / 事件传输 DTO
     plugins/<L1>/<L2>/               # 每个已交付 L2 唯一一个 Plugin Crate
-  cordis/
-    cordis-rs/                       # 唯一通用 Cordis Runtime
-    cordis-plugin-sdk/               # 同一 Cordis 类型的插件开发门面
-    cordis-plugin-macros/            # 规划说明；当前无可抽取宏实现
-    cordis-wire/                     # 规划说明；当前无独立 Cordis 线协议
   compatibility/
     external-wire/                  # 当前 Worker Protobuf 编译与传输类型
     ecosystem-registry/             # 以下为待实现技术模块的说明，非空 Cargo crate
@@ -42,6 +37,8 @@ clients/{tui,web}/                   # 暂存消费端，跨仓库拆分另开 M
 docs/plugin-development/             # 插件开发教程文字
 examples/plugins/                    # 可运行插件示例、Cargo 项目和测试
 ```
+
+Cordis 运行时不在本仓：`cordis-rs`、`cordis-plugin-sdk`、`cordis-loader` 及其文档、API 生成链路和分层门禁在独立工程 [CodeAgent-Cordis](https://atomgit.com/rit-cac/CodeAgent-Cordis)。本仓通过根 `Cargo.toml` 的 `[workspace.dependencies]` 以路径依赖引入 `../CodeAgent-Cordis/crates/cordis/` 下的前两者，各 crate 写 `workspace = true`；两个仓库必须按此相对位置检出。
 
 `bootstrap/src/runtime.rs` 只负责执行器创建、执行入口与退出，不单独形成 crate。Context、Fiber、Registry、Service、Event 和资源生命周期仍只由 `cordis-rs` 实现。`agent-runtime/src/agent_loop` 是原 `agent-kernel` 的 Agent Turn 循环，与通用运行时分开。
 
@@ -100,6 +97,7 @@ examples/plugins/                    # 可运行插件示例、Cargo 项目和�
 | HTTP 请求、响应、原始事件 | `core-wire` | 仅 serde/serde_json；兼容输入在输出时转换为规范 envelope |
 | 客户端通信、游标与重连策略 | `core-sdk` | 消费公开 wire；不能依赖内部 Service 或插件 |
 | Worker 跨进程协议 | `external-wire` 与根 `contracts/proto` | 当前 Worker 协议；不代表外部生态适配器已实现 |
+| Cordis 运行时与插件开发门面 | `CodeAgent-Cordis` | 独立工程；本仓只依赖 `cordis-rs` 与 `cordis-plugin-sdk`，不修改其源码，也不复制实现 |
 
 ```mermaid
 flowchart TD
@@ -117,7 +115,7 @@ flowchart TD
   PublicSDK --> Wire[core-wire]
 ```
 
-普通、构建和平台专属生产依赖禁止插件之间引用具体实现；同一 L2 内部通过模块协作。公共层不能反向依赖插件或 bootstrap；Cordis 不能依赖 CodeAgent；客户端不能依赖内部 Service、插件或运行实现。组合根可引用具体构造器；真实集成测试可使用实现的 dev-dependencies。
+普通、构建和平台专属生产依赖禁止插件之间引用具体实现；同一 L2 内部通过模块协作。公共层不能反向依赖插件或 bootstrap；Cordis（独立工程）不能依赖 CodeAgent，本仓插件只经 `cordis-plugin-sdk` 使用框架，`bootstrap`、`core-services` 和 `apps/server` 的测试可直接使用 `cordis-rs`；客户端不能依赖内部 Service、插件、运行实现或 Cordis。组合根可引用具体构造器；真实集成测试可使用实现的 dev-dependencies。`check_plugin_boundaries.py` 只允许路径依赖离开工作区进入 `../CodeAgent-Cordis/crates/cordis/<同名 crate>`。
 
 ## 生命周期与测试
 

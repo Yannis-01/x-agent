@@ -6,17 +6,11 @@ members = [
     "examples/plugins",
     "examples/plugins/agent",
     "examples/plugins/tools/greet-tool",
-    "examples/plugins/cordis-plugin",
-    "examples/plugins/cordis-plugin/contracts",
-    "examples/plugins/cordis-hotplug",
     "crates/common/local-credentials",
     "crates/common/plugin-package",
     "crates/common/runtime-activity",
     "crates/common/runtime-health",
     "crates/compatibility/external-wire",
-    "crates/cordis/cordis-plugin-sdk",
-    "crates/cordis/cordis-loader",
-    "crates/cordis/cordis-rs",
     "crates/core/contracts/core-contracts",
     "crates/core/contracts/core-domain-events",
     "crates/core/contracts/core-sdk",
@@ -45,3 +39,11 @@ members = [
     "crates/core/bootstrap",
     "crates/core/wire/core-wire",
 ]
+
+# The Cordis framework lives in the sibling checkout CodeAgent-Cordis. Path
+# dependencies record no source in Cargo.lock, so --locked stays portable as
+# long as both repositories sit next to each other. Switch these two entries
+# to a git source once the framework repository is published.
+[workspace.dependencies]
+cordis-plugin-sdk = { path = "../CodeAgent-Cordis/crates/cordis/cordis-plugin-sdk" }
+cordis-rs = { path = "../CodeAgent-Cordis/crates/cordis/cordis-rs" }

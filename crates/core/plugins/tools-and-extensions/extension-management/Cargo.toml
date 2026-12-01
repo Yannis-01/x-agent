@@ -58,7 +58,7 @@
 "features" = ["deflate-flate2-zlib-rs"]
 
 [ "dependencies"."cordis-plugin-sdk" ]
-"path" = "../../../../cordis/cordis-plugin-sdk"
+"workspace" = true
 
 [ "target" ]
 
