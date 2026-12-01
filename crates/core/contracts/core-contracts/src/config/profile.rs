@@ -1,6 +1,9 @@
 //! YAML Profile 结构与详细设计中的默认值。
 
-use super::{ConfigError, PluginCatalog, PluginProfile, plugins::validate_plugins};
+use super::{
+    ConfigError, CorePrimitives, FileAccessProfile, PluginCatalog, PluginProfile,
+    plugins::validate_plugins,
+};
 use serde::{Deserialize, Serialize, de::IntoDeserializer};
 use serde_yaml::Value;
 use std::{
@@ -18,6 +21,9 @@ pub struct Profile {
     pub rate_limit: RateLimit,
     pub backup: Backup,
     pub security: Security,
+    // Preserve the serialized identity of existing Profiles with default FS settings.
+    #[serde(skip_serializing_if = "CorePrimitives::is_default")]
+    pub core_primitives: CorePrimitives,
     pub plugins: BTreeMap<String, PluginProfile>,
 }
 
@@ -226,6 +232,8 @@ pub struct Security {
     pub require_signed_plugins: bool,
     pub enforce_policy: bool,
     pub reject_outside_workspace_links: bool,
+    #[serde(skip_serializing_if = "FileAccessProfile::is_default")]
+    pub file_access: FileAccessProfile,
 }
 
 impl Default for Security {
@@ -234,6 +242,7 @@ impl Default for Security {
             require_signed_plugins: true,
             enforce_policy: true,
             reject_outside_workspace_links: true,
+            file_access: FileAccessProfile::default(),
         }
     }
 }

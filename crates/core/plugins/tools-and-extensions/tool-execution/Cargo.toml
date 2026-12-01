@@ -27,6 +27,9 @@
 [ "dependencies"."thiserror" ]
 "version" = "2"
 
+[ "dependencies"."tracing" ]
+"version" = "0.1"
+
 [ "dependencies"."cordis-plugin-sdk" ]
 "workspace" = true
 

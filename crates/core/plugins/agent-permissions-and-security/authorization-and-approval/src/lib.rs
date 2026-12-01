@@ -6,4 +6,4 @@ pub mod plugin;
 
 mod descriptor;
 pub use descriptor::{DESCRIPTOR, PLUGIN_ID};
-pub use plugin::{Activation, Factory};
+pub use plugin::{Activation, Factory, FileAccessPolicyConfig, FileAccessPolicyPlugin};

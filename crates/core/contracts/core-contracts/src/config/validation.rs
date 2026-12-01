@@ -23,6 +23,56 @@ impl Profile {
         if self.transport.api_prefix != "/api/v1" {
             return Err(invalid("transport.api_prefix", "必须使用 /api/v1"));
         }
+        let fs = &self.core_primitives.fs;
+        if fs.cwd.as_ref().is_some_and(|path| !path.is_absolute()) {
+            return Err(invalid("core_primitives.fs.cwd", "必须使用绝对路径"));
+        }
+        for (field, size) in [
+            ("core_primitives.fs.max_text_bytes", fs.max_text_bytes),
+            (
+                "core_primitives.fs.diff_basis_max_bytes",
+                fs.diff_basis_max_bytes,
+            ),
+        ] {
+            if !(1..isize::MAX as usize).contains(&size) {
+                return Err(invalid(field, "文件大小上限无效"));
+            }
+        }
+        if !(1..=65_536).contains(&fs.max_dir_entries) {
+            return Err(invalid(
+                "core_primitives.fs.max_dir_entries",
+                "目录条目上限无效",
+            ));
+        }
+        let observation = &fs.observation_policy;
+        if !(16..=65_536).contains(&observation.max_observed_targets_per_session)
+            || !(1..=4096).contains(&observation.max_sessions)
+        {
+            return Err(invalid(
+                "core_primitives.fs.observation_policy",
+                "观测容量无效",
+            ));
+        }
+        let access = &self.security.file_access;
+        if access
+            .workspaces
+            .keys()
+            .any(|workspace| workspace.trim().is_empty())
+            || std::iter::once(&access.default)
+                .chain(access.workspaces.values())
+                .any(|policy| {
+                    policy
+                        .writable_roots
+                        .iter()
+                        .chain(&policy.denied_write_roots)
+                        .any(|root| !root.is_absolute())
+                })
+        {
+            return Err(invalid(
+                "security.file_access",
+                "工作区标识必须非空，授权位置必须使用绝对路径",
+            ));
+        }
         if !(1..=8).contains(&self.storage.sqlite_read_connections) {
             return Err(invalid(
                 "storage.sqlite_read_connections",

@@ -25,7 +25,39 @@
 [ "dependencies"."core-contracts" ]
 "path" = "../../../contracts/core-contracts"
 
+[ "dependencies"."tempfile" ]
+"version" = "3"
+
+[ "dependencies"."futures-util" ]
+"version" = "0.3"
+
+[ "dependencies"."tokio" ]
+"version" = "1"
+"features" = ["rt", "sync"]
+
+[ "dependencies"."tracing" ]
+"version" = "0.1"
+
+[ "dependencies"."opentelemetry" ]
+"version" = "0.31"
+"default-features" = false
+"features" = ["metrics"]
+
+[ "target"."cfg(unix)"."dependencies"."rustix" ]
+"version" = "1"
+"features" = ["fs"]
+
+[ "target"."cfg(windows)"."dependencies"."windows-sys" ]
+"version" = "0.61"
+"features" = ["Win32_Storage_FileSystem"]
+
 [ "dev-dependencies" ]
+
+[ "dev-dependencies"."codeagent-plugin-authorization-and-approval" ]
+"path" = "../../agent-permissions-and-security/authorization-and-approval"
+
+[ "dev-dependencies"."codeagent-plugin-tool-execution" ]
+"path" = "../../tools-and-extensions/tool-execution"
 
 [ "dev-dependencies"."tokio" ]
 "version" = "1"

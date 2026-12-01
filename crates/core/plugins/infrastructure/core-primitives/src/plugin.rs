@@ -56,3 +56,9 @@ impl Plugin for CorePrimitivesPlugin {
 
 mod factory;
 pub use factory::{Activation, Factory};
+
+mod file_system;
+pub use file_system::{FileSystemConfig, FileSystemPlugin};
+
+mod fs_observation_policy;
+pub use fs_observation_policy::{FsObservationPolicyConfig, FsObservationPolicyPlugin};

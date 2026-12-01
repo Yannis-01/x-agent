@@ -5,6 +5,14 @@ use core_contracts::{SessionBranchWriter, SessionCreator, SessionMessageReader};
 use std::sync::Arc;
 
 impl ServerState {
+    pub(crate) fn clear_file_observations(&self, session: core_contracts::SessionId) {
+        if let Some(files) = &self.file_system
+            && files.session_ended(session).is_err()
+        {
+            tracing::warn!("could not clear ended session file observations");
+        }
+    }
+
     pub(crate) fn bind_session_creator(
         &mut self,
         service: Arc<crate::sessions::SessionCreateService>,

@@ -10,7 +10,7 @@ use axum::{
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
-use core_contracts::{SessionChange, SessionCommand, SessionLifecycleError};
+use core_contracts::{SessionChange, SessionCommand, SessionId, SessionLifecycleError};
 use serde::Deserialize;
 
 mod backend;
@@ -87,12 +87,17 @@ async fn change(
     })
     .await;
     match result {
-        Ok(Ok(transition)) => Json(serde_json::json!({
-            "session_id": response_id,
-            "state": transition.state,
-            "state_version": transition.state_version,
-        }))
-        .into_response(),
+        Ok(Ok(transition)) => {
+            if matches!(change, SessionChange::Archive) {
+                state.clear_file_observations(SessionId::from(response_id.as_str()));
+            }
+            Json(serde_json::json!({
+                "session_id": response_id,
+                "state": transition.state,
+                "state_version": transition.state_version,
+            }))
+            .into_response()
+        }
         Ok(Err(SessionLifecycleError::NotFound)) => problem(
             StatusCode::NOT_FOUND,
             "not_found",

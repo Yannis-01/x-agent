@@ -156,6 +156,11 @@ impl LocalService {
         self
     }
 
+    /// Obtain the filesystem caller for a trusted, already authorized tool invocation.
+    pub fn file_system(&self) -> Option<codeagent_plugin_tool_execution::FileSystemClient> {
+        self.state.file_system.clone()
+    }
+
     pub(super) fn published_profile(
         &self,
     ) -> Option<codeagent_plugin_configuration_and_feature_flags::PublishedProfile> {

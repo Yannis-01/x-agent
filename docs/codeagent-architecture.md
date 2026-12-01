@@ -17,3 +17,29 @@
 Rust 领域端口、进程内 Service 与传输 DTO 分别由对应 crate 定义。版本化 Worker Protobuf 描述握手、能力、调用标识、deadline、取消、健康及结构化错误。签名插件通过宿主的制品、兼容性与能力核验后进入选路，候选版本就绪后切换新调用，已接纳调用按原代次收尾。
 
 [Core 契约](../crates/core/contracts/) · [传输 DTO](../crates/core/wire/core-wire/) · [Worker Protobuf](../contracts/proto/README.md) · [JSON Schema](../contracts/schemas/README.md) · [动态插件发布](operations-and-delivery.md#动态插件发布) · [Cordis 框架（独立工程 CodeAgent-Cordis）](https://atomgit.com/rit-cac/CodeAgent-Cordis)
+
+## 内置文件系统
+
+`codeagent.fs` 是可信进程内的类型化服务。Core 启动时挂载本地或受限后端，并按 Profile 决定是否挂载 `fs-observation-policy`。受限后端通过 `codeagent.fs.access-policy` 读取工作区写入策略。路径变更检查基于调用时的规范化身份，进程内同目标写入共用锁。需要进程隔离的调用由执行器承接。
+
+工具通过已授权的 `CallContext` 和 `FileSystemClient` 调用。观测要求关闭时使用无条件写入意图。观测要求开启时，先读、写、编辑记录对应版本，现有文件的覆盖和编辑使用该版本。归档、删除或观测组件退役会清理记录。`CreateIfAbsent` 使用原子不覆盖发布，在无法提供该原语的卷上返回错误。成功发布的结果可携带空版本，调用方重读后再编辑。
+
+默认使用 `sandboxed` 后端和只读访问策略。下例为 `project` 工作区授予 `/workspace/project` 的写入权限，额外的工作区目录或临时目录可加入同一策略的 `writable_roots`。`cwd` 用于相对路径解析。Profile 的这些设置在启动时应用。
+
+```yaml
+core_primitives:
+  fs:
+    backend: sandboxed
+    cwd: /workspace/project
+    observation_policy:
+      enabled: true
+security:
+  file_access:
+    workspaces:
+      project:
+        mode: workspace_write
+        writable_roots:
+          - /workspace/project
+```
+
+[服务契约](../crates/core/contracts/core-services/src/base/file_system.rs) · [后端与策略实现](../crates/core/plugins/infrastructure/core-primitives/src/file_system.rs) · [启动装配](../crates/core/bootstrap/src/service/runtime_plugins/file_system.rs) · [启动与会话测试](../crates/core/bootstrap/tests/file_system.rs) · [Cordis 组件测试](../crates/core/plugins/infrastructure/core-primitives/tests/plugin.rs)
