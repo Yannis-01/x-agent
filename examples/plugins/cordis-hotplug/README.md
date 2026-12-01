@@ -38,4 +38,4 @@ node --test examples/plugins/cordis-hotplug/tests/browser.test.mjs
 
 浏览器用例检查旧 v1 调用和新 v2 调用同时存在、失败升级保留 v2、停用后拒绝新调用，以及已有调用完成后资源归零。页面操作通过真实鼠标点击进入 HTTP 接口。运行后生成[浏览器记录](../../../output/cordis-hotplug/hotplug-browser-evidence.json)、[切换时的页面](../../../output/cordis-hotplug/during-cutover.png)和[停用后的页面](../../../output/cordis-hotplug/after-disable.png)。这些是忽略目录中的本地或 CI 验收产物，不随 MR 提交。应用中的 Worker/WASI 插件管理使用另一条测试链。
 
-示例只监听本机地址，版本实现已经编入宿主。它展示已知 Rust 实现的在线切换；签名 Worker/WASI 包的安装、启用和换版由应用层处理，新 ID 的首次在线绑定仍未完成。完整范围见[设计和用法](../../../docs/cordis-native-contract.md)及[实际测试结果](../../../docs/cordis-audit/validation.md)。
+示例只监听本机地址，版本实现已经编入宿主。它展示已知 Rust 实现的在线切换；签名 Worker/WASI 包的安装、启用和换版由应用层处理，新 ID 的首次在线绑定仍未完成。插件切换方法和验证见[插件指南](../../../docs/cordis-plugin-guide.md#让用户体验到在线换版)及[浏览器回归用例](tests/browser.test.mjs)。

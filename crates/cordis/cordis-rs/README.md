@@ -5,7 +5,7 @@
 目标是在 Rust 中提供 TS Cordis 的功能，并保证在线启用、禁用和换版时，旧调用有明确结果、资源会被清理。接口采用 Rust 类型和显式参数；写法不同的地方需要给出替代方式和测试。
 
 - [Rust Cordis API 参考（HTML）](../../../docs/rust-cordis-api/index.html)：公开 API 的统一阅读入口，按原语解释用途、生命周期和 TS 对应；由源码与既有行为审查生成。
-- [设计和使用方法](../../../docs/cordis-native-contract.md)
+- [设计与契约](../../../docs/cordis-plugin-guide.md#设计与契约)
 - [从最小插件开始](../../../docs/cordis-plugin-guide.md)，以及[多种配置的加载示例](examples/typed_loader.rs)
 
 宿主提供 Tokio 执行器。默认构建只有核心功能，定时器、加载器和环境配置分别通过 `timer`、`loader`、`environment` feature 启用。`environment` 为 SDK 增加可选的 regex 依赖。`sdk` 组合核心接口提供便捷操作。普通挂载使用 `ctx.plugin(plugin, config).await`，普通配置更新使用 `fiber.update::<MyPlugin>(config).await`。作者使用 FunctionPlugin、get/provide、effect、on/once 和五种事件派发原语；固定版本规则直接进入这套契约，不再建立 compat::v4 包装 Context。高级宿主、资源快照和移交能力按需使用。

@@ -2,7 +2,7 @@
 
 本章只适用于第三方动态包。`hello` 和 `greet-tool` 是进程内示例，不能按本章直接安装。
 
-1. 建立 `plugin-draft`，放置真实目标平台的 Worker 二进制或 Wasm 制品，以及 `manifest.yaml` 和清单引用的 Schema 文件。核对能力、权限、Host API、协议版本与制品摘要。字段以[清单设计](../plugin-system.md)和宿主校验为准。
+1. 建立 `plugin-draft`，放置真实目标平台的 Worker 二进制或 Wasm 制品，以及 `manifest.yaml` 和清单引用的 Schema 文件。核对能力、权限、Host API、协议版本与制品摘要。字段以[制品与清单要求](../operations-and-delivery.md#动态插件发布)和宿主校验为准。
 2. 从仓库根目录运行以下命令。`PLUGIN_PUBLIC_KEY_HEX` 和 `KEY_ID` 是需要替换的占位符。执行 `prepare` 后，由发布者使用 Ed25519 私钥对生成的原始消息签名，保存原始 64 字节到 `plugin.sig`，再执行 `assemble` 和 `verify`。
 
 ```sh

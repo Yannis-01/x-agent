@@ -1,4 +1,4 @@
-//! Executable examples embedded in docs/rust-cordis-detailed-design.md.
+//! Executable examples of Cordis plugin primitives described in the detailed design.
 use cordis_rs::{
     Context, Event, FiberState, InjectSpec, Listener, ListenerOptions, Plugin, PluginRunContext,
     PreparedPlugin, Runtime,
