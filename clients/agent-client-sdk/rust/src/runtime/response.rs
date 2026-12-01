@@ -2,6 +2,7 @@ use super::{Client, EventStream, SdkError, SseOptions, TransportBody};
 use bytes::Bytes;
 use http::{Method, Request, Response};
 use serde_json::Value;
+use url::Url;
 
 /// An HTTP result with the original request and buffered response.
 pub struct FieldsResponse<T> {
@@ -91,33 +92,134 @@ macro_rules! verb {
                 body,
                 false,
             )?;
-            self.0.send_http(&request, None).await
+            self.0.raw_response(&request).await
         }
     };
 }
 
 impl FetchClient {
+    /// Sends a request with per-request options merged over the client defaults.
+    pub async fn request(
+        &self,
+        method: Method,
+        path: &str,
+        query: Option<&Value>,
+        body: Option<&Value>,
+        options: Option<&crate::RequestOptions>,
+    ) -> Result<Response<TransportBody>, SdkError> {
+        let mut request =
+            self.0
+                .request(method, checked_path(path)?, None::<()>, query, body, false)?;
+        if let Some(options) = options {
+            request.apply(options);
+        }
+        self.0.raw_response(&request).await
+    }
+
     verb!(get, GET);
     verb!(post, POST);
     verb!(put, PUT);
     verb!(patch, PATCH);
     verb!(delete, DELETE);
+    verb!(head, HEAD);
+    verb!(options, OPTIONS);
+    verb!(connect, CONNECT);
+    verb!(trace, TRACE);
 
+    /// Subscribes to a server-sent event stream with a GET request.
     pub async fn sse(
         &self,
         path: &str,
         query: Option<&Value>,
         options: SseOptions,
     ) -> Result<EventStream<Value>, SdkError> {
-        let request = self.0.request(
-            Method::GET,
-            checked_path(path)?,
-            None::<()>,
-            query,
-            None::<()>,
-            true,
-        )?;
+        self.sse_method(Method::GET, path, query, None, options)
+            .await
+    }
+
+    pub async fn sse_get(
+        &self,
+        path: &str,
+        query: Option<&Value>,
+        options: SseOptions,
+    ) -> Result<EventStream<Value>, SdkError> {
+        self.sse_method(Method::GET, path, query, None, options)
+            .await
+    }
+
+    pub async fn sse_post(
+        &self,
+        path: &str,
+        query: Option<&Value>,
+        body: Option<&Value>,
+        options: SseOptions,
+    ) -> Result<EventStream<Value>, SdkError> {
+        self.sse_method(Method::POST, path, query, body, options)
+            .await
+    }
+
+    pub async fn sse_put(
+        &self,
+        path: &str,
+        query: Option<&Value>,
+        body: Option<&Value>,
+        options: SseOptions,
+    ) -> Result<EventStream<Value>, SdkError> {
+        self.sse_method(Method::PUT, path, query, body, options)
+            .await
+    }
+
+    pub async fn sse_patch(
+        &self,
+        path: &str,
+        query: Option<&Value>,
+        body: Option<&Value>,
+        options: SseOptions,
+    ) -> Result<EventStream<Value>, SdkError> {
+        self.sse_method(Method::PATCH, path, query, body, options)
+            .await
+    }
+
+    pub async fn sse_delete(
+        &self,
+        path: &str,
+        query: Option<&Value>,
+        body: Option<&Value>,
+        options: SseOptions,
+    ) -> Result<EventStream<Value>, SdkError> {
+        self.sse_method(Method::DELETE, path, query, body, options)
+            .await
+    }
+
+    /// Subscribes to a server-sent event stream with any HTTP method.
+    pub async fn sse_method(
+        &self,
+        method: Method,
+        path: &str,
+        query: Option<&Value>,
+        body: Option<&Value>,
+        options: SseOptions,
+    ) -> Result<EventStream<Value>, SdkError> {
+        let request = self
+            .0
+            .request(method, checked_path(path)?, None::<()>, query, body, true)?;
         self.0.sse(request, options).await
+    }
+
+    /// Interceptor hooks shared by every clone of this client.
+    pub fn interceptors(&self) -> &crate::runtime::Interceptors {
+        self.0.interceptors()
+    }
+
+    /// The resolved base URL, including the `/api/vN` prefix.
+    pub fn base_url(&self) -> &Url {
+        self.0.base_url()
+    }
+
+    /// Builds the full request URL for `path` and `query` without sending it.
+    /// Unlike real requests this does not inject the `directory` parameter.
+    pub fn build_url(&self, path: &str, query: Option<&Value>) -> Result<String, SdkError> {
+        self.0.build_url(checked_path(path)?, query)
     }
 }
 

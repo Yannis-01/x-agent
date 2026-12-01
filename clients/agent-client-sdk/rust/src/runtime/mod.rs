@@ -7,7 +7,7 @@ pub use sse::{CancellationToken, EventData, EventStream, SseOptions};
 pub use transport::{Transport, TransportBody, TransportError};
 
 use bytes::Bytes;
-use http::{HeaderValue, Method, Request, StatusCode, Uri, header};
+use http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode, Uri, header};
 use http_body_util::BodyExt;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::{Deserialize, Serialize};
@@ -17,6 +17,119 @@ use std::{
     sync::{Arc, Mutex},
 };
 use url::Url;
+
+/// Rewrites the outbound request after the client headers have been applied.
+pub type RequestInterceptor =
+    Arc<dyn Fn(Request<Bytes>) -> Result<Request<Bytes>, SdkError> + Send + Sync>;
+/// Receives status, headers and the unconsumed body as soon as headers arrive.
+pub type ResponseInterceptor = Arc<
+    dyn Fn(Response<TransportBody>, &Request<Bytes>) -> Result<Response<TransportBody>, SdkError>
+        + Send
+        + Sync,
+>;
+/// Observes or replaces an error together with the best available response and request context.
+pub type ErrorInterceptor = Arc<
+    dyn Fn(SdkError, Option<&Response<Bytes>>, Option<&Request<Bytes>>) -> SdkError + Send + Sync,
+>;
+/// Validates the final outbound request after request interceptors have run.
+pub type RequestValidator = Arc<dyn Fn(&Request<Bytes>) -> Result<(), SdkError> + Send + Sync>;
+/// Validates the parsed JSON payload before transformation.
+pub type ResponseValidator = Arc<dyn Fn(&Value) -> Result<(), SdkError> + Send + Sync>;
+/// Transforms validated JSON before typed deserialization.
+pub type ResponseTransformer = Arc<dyn Fn(Value) -> Result<Value, SdkError> + Send + Sync>;
+
+/// An ordered, ejectable interceptor list, mirroring the TypeScript
+/// `createInterceptors()` container. Ids stay stable across `eject` calls and
+/// restart at zero after `clear`.
+#[derive(Clone)]
+pub struct InterceptorSet<T> {
+    slots: Arc<Mutex<Vec<Option<T>>>>,
+}
+
+impl<T> Default for InterceptorSet<T> {
+    fn default() -> Self {
+        Self {
+            slots: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+}
+
+impl<T> InterceptorSet<T> {
+    /// Removes every registered interceptor.
+    pub fn clear(&self) {
+        self.slots.lock().expect("interceptor lock").clear();
+    }
+
+    /// Number of currently registered interceptors.
+    pub fn len(&self) -> usize {
+        self.slots
+            .lock()
+            .expect("interceptor lock")
+            .iter()
+            .flatten()
+            .count()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+impl<T: Clone> InterceptorSet<T> {
+    /// Registers an interceptor and returns its stable id.
+    pub fn r#use(&self, interceptor: T) -> usize {
+        let mut slots = self.slots.lock().expect("interceptor lock");
+        slots.push(Some(interceptor));
+        slots.len() - 1
+    }
+
+    /// Removes the interceptor registered under `id`, if any.
+    pub fn eject(&self, id: usize) {
+        if let Some(slot) = self.slots.lock().expect("interceptor lock").get_mut(id) {
+            *slot = None;
+        }
+    }
+
+    /// Returns whether `id` refers to a currently registered interceptor.
+    pub fn exists(&self, id: usize) -> bool {
+        self.slots
+            .lock()
+            .expect("interceptor lock")
+            .get(id)
+            .is_some_and(Option::is_some)
+    }
+
+    /// Replaces the interceptor registered under `id` when it is still present.
+    pub fn update(&self, id: usize, interceptor: T) {
+        let mut slots = self.slots.lock().expect("interceptor lock");
+        if slots.get(id).is_some_and(Option::is_some) {
+            slots[id] = Some(interceptor);
+        }
+    }
+
+    fn snapshot(&self) -> Vec<T> {
+        self.slots
+            .lock()
+            .expect("interceptor lock")
+            .iter()
+            .flatten()
+            .cloned()
+            .collect()
+    }
+}
+
+/// Interceptor hooks shared by every client built from the same options.
+/// Registering on a live client affects all clones of that client.
+#[derive(Clone, Default)]
+pub struct Interceptors {
+    /// Runs after the client headers are applied and before the request is sent.
+    pub request: InterceptorSet<RequestInterceptor>,
+    /// Runs when response headers arrive, including SSE handshakes.
+    pub response: InterceptorSet<ResponseInterceptor>,
+    /// Runs whenever the client produces an error, before it is thrown or
+    /// wrapped in a `FieldsResponse` envelope.
+    pub error: InterceptorSet<ErrorInterceptor>,
+}
 
 #[derive(Clone)]
 pub enum Directory {
@@ -34,6 +147,24 @@ pub struct ClientOptions {
     pub api_key: String,
     pub throw_on_error: bool,
     pub fetch: Option<Arc<dyn Transport>>,
+    pub interceptors: Interceptors,
+    /// Optional hook validating the final outbound request before it is sent.
+    pub request_validator: Option<RequestValidator>,
+    /// Validates a successful JSON payload before transformation.
+    pub response_validator: Option<ResponseValidator>,
+    /// Transforms a validated JSON payload before typed deserialization.
+    pub response_transformer: Option<ResponseTransformer>,
+}
+
+/// Per-request overrides merged over the client defaults.
+#[derive(Clone, Default)]
+pub struct RequestOptions {
+    /// Headers applied over the client defaults; same-named headers are replaced.
+    pub headers: HeaderMap,
+    /// Aborts the request while it is in flight or while its body is collected.
+    pub cancellation: Option<CancellationToken>,
+    /// Overrides `ClientOptions.throw_on_error` for this single request.
+    pub throw_on_error: Option<bool>,
 }
 
 impl ClientOptions {
@@ -50,6 +181,10 @@ impl ClientOptions {
             api_key: api_key.into(),
             throw_on_error: false,
             fetch: None,
+            interceptors: Interceptors::default(),
+            request_validator: None,
+            response_validator: None,
+            response_transformer: None,
         }
     }
 }
@@ -114,6 +249,8 @@ pub struct ErrorBody {
 
 #[derive(Debug, thiserror::Error)]
 pub enum SdkError {
+    #[error("Request cancelled")]
+    Cancelled,
     #[error("Invalid SDK configuration or request: {0}")]
     InvalidInput(&'static str),
     #[error("Could not initialize HTTP transport")]
@@ -156,6 +293,10 @@ pub(crate) struct Client {
     token: Option<HeaderValue>,
     app_id: HeaderValue,
     directory: Option<Directory>,
+    interceptors: Interceptors,
+    request_validator: Option<RequestValidator>,
+    response_validator: Option<ResponseValidator>,
+    response_transformer: Option<ResponseTransformer>,
 }
 
 #[derive(Clone)]
@@ -165,9 +306,46 @@ pub(crate) struct PreparedRequest {
     body: Option<Bytes>,
     stream: bool,
     close: bool,
+    headers: HeaderMap,
+    cancellation: Option<CancellationToken>,
+    throw_on_error: Option<bool>,
+}
+
+impl PreparedRequest {
+    /// Merges per-request options over the prepared defaults.
+    pub(crate) fn apply(&mut self, options: &RequestOptions) {
+        self.headers.extend(options.headers.clone());
+        if options.cancellation.is_some() {
+            self.cancellation = options.cancellation.clone();
+        }
+        if options.throw_on_error.is_some() {
+            self.throw_on_error = options.throw_on_error;
+        }
+    }
 }
 
 impl Client {
+    pub(crate) fn interceptors(&self) -> &Interceptors {
+        &self.interceptors
+    }
+
+    pub(crate) fn base_url(&self) -> &Url {
+        &self.base_url
+    }
+
+    /// Builds the full request URL without sending anything. This is a pure
+    /// join of base URL, path and query: the `directory` query parameter is
+    /// not injected here.
+    pub(crate) fn build_url(&self, path: &str, query: Option<&Value>) -> Result<String, SdkError> {
+        let query = serialize_query(query)?;
+        let mut url = format!("{}{path}", self.base_url.as_str().trim_end_matches('/'));
+        if !query.is_empty() {
+            url.push('?');
+            url.push_str(&query);
+        }
+        Ok(url)
+    }
+
     pub(crate) fn new(version: u8, options: ClientOptions) -> Result<Self, SdkError> {
         let mut base_url =
             Url::parse(&options.base_url).map_err(|_| SdkError::InvalidInput("base URL"))?;
@@ -215,6 +393,10 @@ impl Client {
             token,
             app_id,
             directory: options.directory,
+            interceptors: options.interceptors,
+            request_validator: options.request_validator,
+            response_validator: options.response_validator,
+            response_transformer: options.response_transformer,
         })
     }
 
@@ -247,30 +429,24 @@ impl Client {
                 .map(Bytes::from),
             stream,
             close: self.version == 2 && !stream && !is_long_request(template),
+            headers: HeaderMap::new(),
+            cancellation: None,
+            throw_on_error: None,
         })
     }
 
     fn render_query(&self, template: &str, query: Option<&Value>) -> Result<String, SdkError> {
-        let mut encoded = form_urlencoded::Serializer::new(String::new());
-        let mut explicit_directory = false;
-        if let Some(query) = query {
-            let query = query
-                .as_object()
-                .ok_or(SdkError::InvalidInput("query parameters"))?;
-            for (name, value) in query {
-                if value.is_null() {
-                    continue;
-                }
-                explicit_directory |= name == "directory";
-                if let Value::Array(items) = value {
-                    for value in items {
-                        encoded.append_pair(name, &parameter(value)?);
-                    }
-                } else {
-                    encoded.append_pair(name, &parameter(value)?);
-                }
-            }
-        }
+        let fields = query
+            .map(|value| {
+                value
+                    .as_object()
+                    .ok_or(SdkError::InvalidInput("query parameters"))
+            })
+            .transpose()?;
+        let explicit_directory = fields
+            .and_then(|fields| fields.get("directory"))
+            .is_some_and(|directory| !directory.is_null());
+        let mut encoded = serialize_query_pairs(fields)?;
         if !explicit_directory
             && directory_route(self.version, template)
             && let Some(directory) = &self.directory
@@ -283,43 +459,144 @@ impl Client {
         Ok(encoded.finish())
     }
 
-    async fn send(
-        &self,
-        request: &PreparedRequest,
-        last_id: Option<&str>,
-    ) -> Result<TransportBody, SdkError> {
-        let response = self.send_http(request, last_id).await?;
-        let status = response.status();
-        if !status.is_success() {
-            if status == StatusCode::CONFLICT && last_id.is_some() {
-                return Err(SdkError::SseCursorExpired);
-            }
-            return Err(SdkError::HttpStatus(status));
-        }
-        if request.stream
-            && !response
-                .headers()
-                .get(header::CONTENT_TYPE)
-                .and_then(|value| value.to_str().ok())
-                .is_some_and(|value| {
-                    value
-                        .split(';')
-                        .next()
-                        .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("text/event-stream"))
-                })
-        {
-            return Err(SdkError::UnexpectedStream);
-        }
-        Ok(response.into_body())
-    }
-
+    /// Builds the wire request, applies request interceptors, then the
+    /// optional request validator.
     async fn send_http(
         &self,
         request: &PreparedRequest,
         last_id: Option<&str>,
-    ) -> Result<http::Response<TransportBody>, SdkError> {
-        let outbound = self.build_request(request, last_id)?;
-        self.http.send(outbound).await.map_err(SdkError::Transport)
+    ) -> Result<(Request<Bytes>, Response<TransportBody>), SdkError> {
+        let outbound = self.finalize_request(request, last_id)?;
+        let mut response = self
+            .dispatch(outbound.clone(), request.cancellation.as_ref())
+            .await
+            .map_err(|error| self.apply_error(error, None, Some(&outbound)))?;
+        for interceptor in self.interceptors.response.snapshot() {
+            let (parts, body) = response.into_parts();
+            let head = Response::from_parts(parts, Bytes::new());
+            response = interceptor(head.clone().map(|_| body), &outbound)
+                .map_err(|error| self.apply_error(error, Some(&head), Some(&outbound)))?;
+        }
+        Ok((outbound, response))
+    }
+
+    async fn raw_response(
+        &self,
+        prepared: &PreparedRequest,
+    ) -> Result<Response<TransportBody>, SdkError> {
+        let (request, response) = self.send_http(prepared, None).await?;
+        if prepared.cancellation.is_none() && self.interceptors.error.is_empty() {
+            return Ok(response);
+        }
+        let token = prepared.cancellation.clone().unwrap_or_default();
+        let (parts, mut body) = response.into_parts();
+        let context = Response::from_parts(parts.clone(), Bytes::new());
+        let client = self.clone();
+        let frames = async_stream::try_stream! {
+            loop {
+                let frame = tokio::select! {
+                    biased;
+                    _ = token.cancelled() => Err(SdkError::Cancelled),
+                    frame = body.frame() => frame.transpose().map_err(SdkError::Body),
+                }.map_err(|error| -> TransportError {
+                    Box::new(client.apply_error(error, Some(&context), Some(&request)))
+                })?;
+                match frame {
+                    Some(frame) => yield frame,
+                    None => break,
+                }
+            }
+        };
+        let guarded: TransportBody = http_body_util::StreamBody::new(frames).boxed_unsync();
+        Ok(Response::from_parts(parts, guarded))
+    }
+
+    fn finalize_request(
+        &self,
+        request: &PreparedRequest,
+        last_id: Option<&str>,
+    ) -> Result<Request<Bytes>, SdkError> {
+        let outbound = self
+            .build_request(request, last_id)
+            .map_err(|error| self.apply_error(error, None, None))?;
+        if let Some(validator) = &self.request_validator {
+            validator(&outbound).map_err(|error| self.apply_error(error, None, Some(&outbound)))?;
+        }
+        Ok(outbound)
+    }
+
+    async fn dispatch(
+        &self,
+        outbound: Request<Bytes>,
+        cancellation: Option<&CancellationToken>,
+    ) -> Result<Response<TransportBody>, SdkError> {
+        let response = match cancellation {
+            Some(token) => tokio::select! {
+                biased;
+                _ = token.cancelled() => return Err(SdkError::Cancelled),
+                response = self.http.send(outbound) => response,
+            },
+            None => self.http.send(outbound).await,
+        };
+        response.map_err(SdkError::Transport)
+    }
+
+    async fn collect(
+        &self,
+        body: TransportBody,
+        cancellation: Option<&CancellationToken>,
+        request: &Request<Bytes>,
+        response: &Response<Bytes>,
+    ) -> Result<Bytes, SdkError> {
+        let collect = async {
+            body.collect()
+                .await
+                .map_err(SdkError::Body)
+                .map(|collected| collected.to_bytes())
+        };
+        match cancellation {
+            Some(token) => tokio::select! {
+                biased;
+                _ = token.cancelled() => Err(SdkError::Cancelled),
+                bytes = collect => bytes,
+            },
+            None => collect.await,
+        }
+        .map_err(|error| self.apply_error(error, Some(response), Some(request)))
+    }
+
+    async fn send(
+        &self,
+        request: &PreparedRequest,
+        last_id: Option<&str>,
+    ) -> Result<http_body_util::combinators::UnsyncBoxBody<Bytes, SdkError>, SdkError> {
+        let (outbound, response) = self.send_http(request, last_id).await?;
+        let status = response.status();
+        if !status.is_success() {
+            let error = if status == StatusCode::CONFLICT && last_id.is_some() {
+                SdkError::SseCursorExpired
+            } else {
+                SdkError::HttpStatus(status)
+            };
+            let context = head_context(response);
+            return Err(self.apply_error(error, Some(&context), Some(&outbound)));
+        }
+        if request.stream && !is_event_stream(&response) {
+            let context = head_context(response);
+            return Err(self.apply_error(
+                SdkError::UnexpectedStream,
+                Some(&context),
+                Some(&outbound),
+            ));
+        }
+        let (parts, body) = response.into_parts();
+        let context = Response::from_parts(parts, Bytes::new());
+        let client = self.clone();
+        Ok(body
+            .map_err(move |error| {
+                client.apply_error(SdkError::Body(error), Some(&context), Some(&outbound))
+            })
+            .boxed_unsync())
     }
 
     fn build_request(
@@ -358,9 +635,15 @@ impl Client {
             builder = builder.header("Last-Event-ID", last_id);
         }
         let request_body = request.body.clone().unwrap_or_default();
-        builder
+        let mut outbound = builder
             .body(request_body)
-            .map_err(|_| SdkError::InvalidInput("HTTP headers"))
+            .map_err(|_| SdkError::InvalidInput("HTTP headers"))?;
+        // Per-request headers are applied last so they replace client defaults.
+        outbound.headers_mut().extend(request.headers.clone());
+        for interceptor in self.interceptors.request.snapshot() {
+            outbound = interceptor(outbound)?;
+        }
+        Ok(outbound)
     }
 
     pub(crate) async fn health_status(&self) -> Result<StatusCode, SdkError> {
@@ -372,7 +655,7 @@ impl Client {
             None::<()>,
             false,
         )?;
-        Ok(self.send_http(&request, None).await?.status())
+        Ok(self.send_http(&request, None).await?.1.status())
     }
 
     pub(crate) async fn shutdown(&self) -> Result<(), SdkError> {
@@ -381,7 +664,7 @@ impl Client {
         #[cfg(not(windows))]
         let (path, body) = ("/server/shutdown", None::<Value>);
         let request = self.request(Method::POST, path, None::<()>, None::<()>, body, false)?;
-        let status = self.send_http(&request, None).await?.status();
+        let status = self.send_http(&request, None).await?.1.status();
         if !status.is_success() {
             return Err(SdkError::HttpStatus(status));
         }
@@ -390,39 +673,148 @@ impl Client {
 
     pub(crate) async fn operation<T, S: ResponseStyle>(
         &self,
-        request: PreparedRequest,
+        prepared: PreparedRequest,
         decode: impl FnOnce(&[u8]) -> Result<T, SdkError>,
     ) -> Result<S::Output<T>, SdkError> {
-        let request = self.build_request(&request, None)?;
-        let response = self
-            .http
-            .send(request.clone())
-            .await
-            .map_err(SdkError::Transport)?;
+        let (request, response) = self.send_http(&prepared, None).await?;
         let (parts, body) = response.into_parts();
-        let body = body.collect().await.map_err(SdkError::Body)?.to_bytes();
-        let response = http::Response::from_parts(parts, body);
-        let status = response.status();
-        let result = if status.is_success() {
-            Ok(decode(response.body())?)
+        let mut response = Response::from_parts(parts, Bytes::new());
+        *response.body_mut() = self
+            .collect(body, prepared.cancellation.as_ref(), &request, &response)
+            .await?;
+        let result = if response.status().is_success() {
+            decode(response.body())
         } else {
-            let error = match serde_json::from_slice(response.body()) {
-                Ok(envelope) => SdkError::Api {
-                    status,
-                    envelope: Box::new(envelope),
-                },
-                Err(_) => SdkError::HttpResponse {
-                    status,
-                    body: response.body().clone(),
-                },
-            };
-            if self.throw_on_error {
-                return Err(error);
-            }
-            Err(error)
+            Err(error_envelope(&response))
         };
-        S::output(result, request, response)
+        let outcome = match result {
+            Ok(data) => Ok(data),
+            Err(error) => {
+                let error = self.apply_error(error, Some(&response), Some(&request));
+                if prepared.throw_on_error.unwrap_or(self.throw_on_error) {
+                    return Err(error);
+                }
+                Err(error)
+            }
+        };
+        S::output(outcome, request, response)
     }
+
+    pub(crate) fn decode_json<T: serde::de::DeserializeOwned>(
+        &self,
+        bytes: &[u8],
+    ) -> Result<T, SdkError> {
+        if self.response_validator.is_none() && self.response_transformer.is_none() {
+            return Ok(serde_json::from_slice(bytes)?);
+        }
+        let mut value = serde_json::from_slice(bytes)?;
+        if let Some(validate) = &self.response_validator {
+            validate(&value)?;
+        }
+        if let Some(transform) = &self.response_transformer {
+            value = transform(value)?;
+        }
+        Ok(serde_json::from_value(value)?)
+    }
+
+    fn apply_error(
+        &self,
+        error: SdkError,
+        response: Option<&Response<Bytes>>,
+        request: Option<&Request<Bytes>>,
+    ) -> SdkError {
+        let mut error = error;
+        for interceptor in self.interceptors.error.snapshot() {
+            error = interceptor(error, response, request);
+        }
+        error
+    }
+}
+
+fn error_envelope(response: &Response<Bytes>) -> SdkError {
+    let status = response.status();
+    match serde_json::from_slice(response.body()) {
+        Ok(envelope) => SdkError::Api {
+            status,
+            envelope: Box::new(envelope),
+        },
+        Err(_) => SdkError::HttpResponse {
+            status,
+            body: response.body().clone(),
+        },
+    }
+}
+
+fn head_context(response: Response<TransportBody>) -> Response<Bytes> {
+    let (parts, _) = response.into_parts();
+    Response::from_parts(parts, Bytes::new())
+}
+
+fn is_event_stream(response: &Response<TransportBody>) -> bool {
+    response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| {
+            value
+                .split(';')
+                .next()
+                .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("text/event-stream"))
+        })
+}
+
+/// Serializes query values: scalars directly, arrays as repeated keys and
+/// objects in `deepObject` form (`a[b]=v`, one level deep). Directory
+/// injection is handled separately by `Client::render_query`.
+fn serialize_query(query: Option<&Value>) -> Result<String, SdkError> {
+    let fields = query
+        .map(|value| {
+            value
+                .as_object()
+                .ok_or(SdkError::InvalidInput("query parameters"))
+        })
+        .transpose()?;
+    Ok(serialize_query_pairs(fields)?.finish())
+}
+
+fn serialize_query_pairs(
+    fields: Option<&serde_json::Map<String, Value>>,
+) -> Result<form_urlencoded::Serializer<'_, String>, SdkError> {
+    let mut encoded = form_urlencoded::Serializer::new(String::new());
+    if let Some(fields) = fields {
+        for (name, value) in fields {
+            if value.is_null() {
+                continue;
+            }
+            append_query(&mut encoded, name, value)?;
+        }
+    }
+    Ok(encoded)
+}
+
+fn append_query(
+    encoded: &mut form_urlencoded::Serializer<String>,
+    name: &str,
+    value: &Value,
+) -> Result<(), SdkError> {
+    match value {
+        Value::Array(items) => {
+            for value in items {
+                encoded.append_pair(name, &parameter(value)?);
+            }
+        }
+        Value::Object(fields) => {
+            for (field, item) in fields {
+                if !item.is_null() {
+                    encoded.append_pair(&format!("{name}[{field}]"), &parameter(item)?);
+                }
+            }
+        }
+        _ => {
+            encoded.append_pair(name, &parameter(value)?);
+        }
+    }
+    Ok(())
 }
 
 const PATH_SEGMENT: &AsciiSet = &NON_ALPHANUMERIC

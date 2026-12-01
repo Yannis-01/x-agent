@@ -36,6 +36,12 @@ def schema_type(generator, mapping, schema, fallback):
     return path.replace("crate::", "crate::generated::types::", 1)
 
 
+def check_path_parameter(operation, parameter, schema):
+    """Public operations only support plain string path parameters."""
+    if schema != {"type": "string"}:
+        raise ValueError(f"{operation}: unsupported path parameter {parameter}")
+
+
 def render_client(generator, version, document, mapping):
     methods = []
     registry = []
@@ -61,8 +67,7 @@ def render_client(generator, version, document, mapping):
             fields = []
             for parameter in re.findall(r"\{([^}]+)\}", path):
                 schema = params["path", parameter]["schema"]
-                if schema != {"type": "string"}:
-                    raise ValueError(f"{operation}: unsupported path parameter {parameter}")
+                check_path_parameter(operation, parameter, schema)
                 arg = identifier(parameter)
                 args.append(f"{arg}: &str")
                 fields.append(f"{string(parameter)}: {arg}")
@@ -107,18 +112,36 @@ def render_client(generator, version, document, mapping):
                     generator, mapping, op["responses"][status]["content"]["application/json"]["schema"],
                     type_path(generator, version, "responses", f"{prefix}Response{status}"),
                 )
-                call = "operation::<_, S>(request, |body| Ok(serde_json::from_slice(body)?))"
+                call = "operation::<_, S>(request, |body| self.0.decode_json(body))"
             else:
                 raise ValueError(f"{operation}: unsupported response {kind}")
 
             if kind != "sse":
                 result = f"S::Output<{result}>"
+                forward = [arg.split(":")[0] for arg in args[1:]] + ["None"]
+                methods.append(
+                    f"    #[doc = {string(op.get('summary') or operation)}]\n"
+                    f"    pub async fn {rust_name}({', '.join(args)}) -> Result<{result}, crate::ApiOpError> {{\n"
+                    f"        self.{rust_name}_with_options({', '.join(forward)}).await\n    }}"
+                )
+                rust_name += "_with_options"
+                args.append("options: Option<&crate::RequestOptions>")
+                apply = (
+                    "        if let Some(options) = options {\n"
+                    "            request.apply(options);\n"
+                    "        }\n"
+                )
+                let_request = "let mut request"
+            else:
+                apply = ""
+                let_request = "let request"
 
             methods.append(
                 f"    #[doc = {string(op.get('summary') or operation)}]\n"
                 f"    pub async fn {rust_name}({', '.join(args)}) -> Result<{result}, crate::ApiOpError> {{\n"
-                f"        let request = self.0.request(http::Method::{verb.upper()}, {string(path)}, "
+                f"        {let_request} = self.0.request(http::Method::{verb.upper()}, {string(path)}, "
                 f"{path_params}, {query}, {body}, {str(kind == 'sse').lower()})?;\n"
+                f"{apply}"
                 f"        self.0.{call}.await\n    }}"
             )
             registry.append(f"    ({string(operation)}, {string(verb.upper())}, {string(f'/api/v{version}{path}')}),")
@@ -152,6 +175,12 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
 pub struct Client<S = crate::Fields>(crate::runtime::Client, std::marker::PhantomData<S>);
 
 pub type DataClient = Client<crate::Data>;
+
+impl<S> Client<S> {{
+    pub fn interceptors(&self) -> &crate::Interceptors {{
+        self.0.interceptors()
+    }}
+}}
 
 pub async fn create_code_agent_client(options: crate::ClientOptions) -> Result<Client, crate::SdkError> {{
     Ok(Client(admit(options).await?, std::marker::PhantomData))

@@ -218,6 +218,12 @@ pub(super) async fn start_until(
         });
     }
     let binary = resolve_bundled_runtime(options)?;
+    #[cfg(windows)]
+    // std wraps .bat launchers in cmd.exe, so the Job Object below tracks the
+    // wrapper process rather than the server itself.
+    let batch_wrapper = binary
+        .extension()
+        .is_some_and(|extension| extension.to_ascii_lowercase() == "bat");
     let mut command = command(&binary, options);
     let spawn_error = |source| LaunchError::Spawn {
         path: binary,
@@ -234,7 +240,8 @@ pub(super) async fn start_until(
         exit,
     };
     #[cfg(windows)]
-    // A batch wrapper's descendants also belong to the job.
+    // A batch wrapper's descendants also belong to the job, so the binding is
+    // kept: killing the job tears down the whole cmd.exe subtree.
     let job = match super::job_object::bind(&managed.child) {
         Ok(job) => Some(job),
         Err(_) => {
@@ -246,6 +253,18 @@ pub(super) async fn start_until(
             None
         }
     };
+    #[cfg(windows)]
+    if batch_wrapper {
+        log_instance(
+            options.on_log.as_ref(),
+            LogLevel::Warn,
+            if job.is_some() {
+                "Batch launcher: the Windows Job Object tracks cmd.exe (the .bat wrapper)"
+            } else {
+                "Batch launcher: cmd.exe (the .bat wrapper) is running without a bound Job Object"
+            },
+        );
+    }
     let pid = managed
         .child
         .id()

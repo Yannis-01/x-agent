@@ -75,7 +75,7 @@ impl Client {
                             };
                             let chunk = match frame {
                                 Some(Ok(chunk)) => chunk,
-                                Some(Err(error)) => break Some(SdkError::Body(error)),
+                                Some(Err(error)) => break Some(error),
                                 None => break None,
                             };
                             for byte in chunk {
