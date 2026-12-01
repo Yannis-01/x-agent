@@ -24,6 +24,10 @@ use tokio::{
     sync::{Mutex, watch},
 };
 
+#[cfg(test)]
+#[path = "../../tests/unit/releases/online/tests.rs"]
+mod tests;
+
 const PREPARE_TIMEOUT: Duration = Duration::from_secs(600);
 const DOWNLOAD_TTL: Duration = Duration::from_secs(600);
 
@@ -179,6 +183,7 @@ impl OnlineUpdates {
         &self,
         forced: Option<&ReleasePackage>,
         revoked: bool,
+        held: Option<&Arc<ReleaseLock>>,
     ) -> Result<(), UpdateError> {
         let forced = forced.filter(|package| valid_forced_identity(package));
         let mut authority = self.authority.lock().await;
@@ -189,19 +194,18 @@ impl OnlineUpdates {
         authority.forced = forced.cloned();
         if revoked && forced.is_none() {
             authority.withdrawn = authority.last_forced.clone();
-            if let Some(active) = authority.active.take_if(|active| active.forced) {
-                active.superseded.send_replace(true);
-                let operation = match active.operation.upgrade() {
-                    Some(operation) => operation,
-                    None => self.admit()?,
-                };
-                self.withdraw(&operation, active.generation).await?;
+            if let Some(active) = authority.active.take_if(|active| active.forced)
+                && let Err(error) = self.withdraw_active(held, &active).await
+            {
+                // 磁盘代次尚未撤回。保留记录和代次，下一次查新可以重试。
+                authority.active = Some(active);
+                return Err(error);
             }
             return Ok(());
         }
         if let Some(active) = &authority.active
             && !authority.permits(&active.selected)
-            && let Some(operation) = active.operation.upgrade()
+            && let Some(operation) = held.map(Arc::clone).or_else(|| active.operation.upgrade())
         {
             // Keep the operation admitted until the child releases its update lock and
             // the journal is fenced. An independent launcher cannot activate in between.
@@ -215,26 +219,46 @@ impl OnlineUpdates {
         self.authority.lock().await.forced.clone()
     }
 
-    pub(super) async fn retire_profile(&self, profile_revision: u64) -> Result<(), UpdateError> {
+    pub(super) async fn retire_profile(
+        &self,
+        profile_revision: u64,
+        held: Option<&Arc<ReleaseLock>>,
+    ) -> Result<(), UpdateError> {
         let mut authority = self.authority.lock().await;
         if authority.profile_revision != Some(profile_revision) {
             return Ok(());
         }
-        authority.forced = None;
-        authority.profile_revision = None;
         let active = authority
             .active
-            .take()
-            .filter(|active| active.profile_revision == profile_revision);
-        if let Some(active) = active {
-            active.superseded.send_replace(true);
-            let operation = match active.operation.upgrade() {
+            .take_if(|active| active.profile_revision == profile_revision);
+        if let Some(active) = active
+            && let Err(error) = self.withdraw_active(held, &active).await
+        {
+            // 磁盘代次尚未撤回。保留记录和账号归属，下一次查新可以重试。
+            authority.active = Some(active);
+            return Err(error);
+        }
+        authority.forced = None;
+        authority.profile_revision = None;
+        Ok(())
+    }
+
+    /// 撤回已登记的准备代次。优先复用调用方本轮已持有的操作锁，其次是准备登记的锁；
+    /// 两者都没有时才重新加锁，此时若有其他操作正在运行则返回冲突。
+    async fn withdraw_active(
+        &self,
+        held: Option<&Arc<ReleaseLock>>,
+        active: &ActivePreparation,
+    ) -> Result<(), UpdateError> {
+        let operation = match held {
+            Some(operation) => Arc::clone(operation),
+            None => match active.operation.upgrade() {
                 Some(operation) => operation,
                 None => self.admit()?,
-            };
-            self.withdraw(&operation, active.generation).await?;
-        }
-        Ok(())
+            },
+        };
+        active.superseded.send_replace(true);
+        self.withdraw(&operation, active.generation).await
     }
 
     pub(super) async fn observe_profile(&self, profile_revision: u64) {

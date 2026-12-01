@@ -185,7 +185,13 @@ impl StatusFile {
         if !metadata.is_file() || metadata.file_type().is_symlink() {
             return Err(invalid_data());
         }
-        let file = File::open(&self.path)?;
+        // 挂载更新路由前会清除首次启动提前发布的记录。读取方在取得元数据之后
+        // 遇到删除，应把这次读取视为无记录，而不是向调用方传播 NotFound。
+        let file = match File::open(&self.path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

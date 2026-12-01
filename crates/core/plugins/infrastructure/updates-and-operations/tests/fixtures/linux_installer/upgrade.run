@@ -9,11 +9,18 @@ mode=$(cat "$CLI_INSTALL_DIR/codeagent-linux-installer-fixture")
 
 candidate="$CLI_INSTALL_DIR/versions/4.0.0/ccccccc"
 mkdir -p "$candidate/bin"
-cat > "$candidate/bin/codeagent-core" <<'PROGRAM'
+# The managed launcher only starts the native layout. The old installer layout is kept
+# for the rollback scenario.
+if [ "$mode" = legacy-layout ]; then
+    program="$candidate/bin/codeagent-core"
+else
+    program="$candidate/bin/codeagent-server"
+fi
+cat > "$program" <<'PROGRAM'
 #!/bin/sh
 [ ! -f "$(dirname "$0")/reject-health" ]
 PROGRAM
-chmod 755 "$candidate/bin/codeagent-core"
+chmod 755 "$program"
 if [ "$mode" = unhealthy ]; then
     : > "$candidate/bin/reject-health"
 fi

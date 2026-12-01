@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import BinaryIO
 
 from release_assets import (
-    DIGEST, MAX_METADATA, ReleaseError, archive_snapshot, canonical,
+    DIGEST, MAX_ARCHIVE, MAX_METADATA, MAX_VERIFY_ARCHIVE, ReleaseError, archive_snapshot, canonical,
     executable_names, inspect_archive, parse_json, publish, reader, require_release_validity,
     stable_version_key, verify_message,
 )
@@ -44,9 +44,11 @@ class ReleaseArtifact:
 
 
 @contextmanager
-def release_artifact(source):
+def release_artifact(source, *, delivery=False):
     # 验签、清单和实际执行文件都从同一私有快照读取。
-    with pin_signing_key(source.public_key) as signing_key, archive_snapshot(source.archive) as (snapshot, payload):
+    # 候选包将在线交付，沿用下载端预算；前一版可能早于该预算，按离线核验预算读取。
+    budget = MAX_ARCHIVE if delivery else MAX_VERIFY_ARCHIVE
+    with pin_signing_key(source.public_key) as signing_key, archive_snapshot(source.archive, budget) as (snapshot, payload):
         verify_message(payload, source.signature, signing_key.path)
         manifest = inspect_archive(snapshot)
         if manifest["source_dirty"] or stable_version_key(manifest["version"]) is None:
@@ -132,7 +134,7 @@ def verify_previous_anchor(previous, expected):
 def verify(candidate_source, previous_source, lineage, lineage_signature, output, *,
            transition=None, first_release_sha256=None, expected_previous_sha256=None):
     previous_context = release_artifact(previous_source) if previous_source else nullcontext(None)
-    with release_artifact(candidate_source) as candidate, previous_context as previous:
+    with release_artifact(candidate_source, delivery=True) as candidate, previous_context as previous:
         require_release_validity(candidate.manifest, require_expiry=True)
         mode = validate_lineage(lineage, lineage_signature, candidate.signing_key.path, candidate, previous)
         anchor_evidence = verify_previous_anchor(previous, expected_previous_sha256)

@@ -87,6 +87,21 @@ def proof_identity(release):
 
 
 class ReleaseCompatibility(unittest.TestCase):
+    def test_candidate_delivery_budget_does_not_apply_to_offline_reads(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            private, public = fixture_keys(root)
+            current = signed_archive(root, "candidate", "2.0.0", "a" * 40, private, public)
+            size = current.archive.stat().st_size
+            with patch("release_compatibility.MAX_ARCHIVE", size - 1):
+                # 候选包按在线交付预算读取，超限在验签前拒绝。
+                with self.assertRaisesRegex(ReleaseError, "exceeds its byte budget"):
+                    with release_artifact(current, delivery=True):
+                        pass
+                # 前一版可能早于在线预算，离线核验仍按原有预算读取。
+                with release_artifact(current) as release:
+                    self.assertEqual(release.manifest["version"], "2.0.0")
+
     def test_candidate_expiring_during_runtime_checks_does_not_get_a_passed_report(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

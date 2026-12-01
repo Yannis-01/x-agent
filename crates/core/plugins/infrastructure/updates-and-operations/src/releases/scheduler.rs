@@ -80,7 +80,7 @@ impl ReleaseQueryRuntime {
                     return Ok(Some(offer));
                 }
                 let profile = self.profile_snapshot();
-                let mut offers = self.offers_for(&profile).await?;
+                let mut offers = self.offers_for(&profile, Some(&operation)).await?;
                 offers.startup_rule = None;
                 let force = self.read_force(&profile).await?;
                 Ok(self
@@ -100,16 +100,11 @@ impl ReleaseQueryRuntime {
             return;
         };
         let mut package = offer.package;
+        // 目标被强更替换时登记类型也随之变化，否则明确撤回时会跳过它。
+        let mut forced = offer.kind == UpdateKind::Forced;
         while !suppressed && !self.stopping() && supports_silent(&package) {
             let result = self
-                .prepare_with_fallback(
-                    online,
-                    &operation,
-                    &package,
-                    &profile,
-                    |_, _| {},
-                    offer.kind == UpdateKind::Forced,
-                )
+                .prepare_with_fallback(online, &operation, &package, &profile, |_, _| {}, forced)
                 .await;
             let mut offers = self.offers.lock().await;
             if self.ensure_profile(&profile).is_err() {
@@ -135,6 +130,7 @@ impl ReleaseQueryRuntime {
                         return;
                     }
                     package = replacement;
+                    forced = true;
                     continue;
                 }
                 Ok(receipt) if !receipt.activated => {

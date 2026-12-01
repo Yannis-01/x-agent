@@ -214,19 +214,20 @@ impl ReleaseQueryRuntime {
     async fn offers_for(
         &self,
         profile: &AuthenticatedUserProfileSnapshot,
+        held: Option<&Arc<ReleaseLock>>,
     ) -> Result<MutexGuard<'_, OfferState>, UpdateError> {
         let mut offers = self.offers.lock().await;
         self.ensure_profile(profile)?;
         if offers.profile_revision != profile.revision {
             if let Some(online) = &self.online {
-                online.retire_profile(offers.profile_revision).await?;
+                online.retire_profile(offers.profile_revision, held).await?;
             }
             *offers = OfferState {
                 profile_revision: profile.revision,
                 ..OfferState::default()
             };
             if let Some(online) = &self.online {
-                online.observe_force(None, false).await?;
+                online.observe_force(None, false, held).await?;
             }
             self.ensure_profile(profile)?;
         }
@@ -239,6 +240,7 @@ impl ReleaseQueryRuntime {
     async fn while_profile_current<T>(
         &self,
         profile: &AuthenticatedUserProfileSnapshot,
+        held: Option<&Arc<ReleaseLock>>,
         action: impl Future<Output = T>,
     ) -> Result<T, UpdateError> {
         let Some(source) = &self.profile_source else {
@@ -254,7 +256,7 @@ impl ReleaseQueryRuntime {
             }
         };
         if let Some(online) = &self.online {
-            online.retire_profile(profile.revision).await?;
+            online.retire_profile(profile.revision, held).await?;
         }
         Err(UpdateError::OfferChanged)
     }
@@ -262,7 +264,7 @@ impl ReleaseQueryRuntime {
     async fn query_offer(
         &self,
         mode: Option<OfferMode>,
-        operation: Option<&ReleaseLock>,
+        operation: Option<&Arc<ReleaseLock>>,
         cached: &mut Option<CachedOffer>,
         force: Result<Option<ForceRule>, UpdateError>,
         profile: &AuthenticatedUserProfileSnapshot,
@@ -289,7 +291,7 @@ impl ReleaseQueryRuntime {
         if let Some(online) = &self.online {
             if force.is_ok() {
                 online
-                    .observe_force(directed.as_ref(), check.force_update_cleared)
+                    .observe_force(directed.as_ref(), check.force_update_cleared, operation)
                     .await?;
                 self.ensure_profile(profile)?;
             }
@@ -298,7 +300,11 @@ impl ReleaseQueryRuntime {
                 check.staged_commit_id = state.staged_commit_id().map(str::to_owned);
                 check.staged_sha256 = state.staged_sha256();
                 check.staged_version = match &directed {
-                    Some(package) => online.reconcile_forced_stage(package, &state, operation)?,
+                    Some(package) => online.reconcile_forced_stage(
+                        package,
+                        &state,
+                        operation.map(Arc::as_ref),
+                    )?,
                     None => Some(version.to_owned()),
                 };
                 if check.staged_version.is_some() {
@@ -337,6 +343,7 @@ impl ReleaseQueryRuntime {
         let latest = self
             .while_profile_current(
                 profile,
+                None,
                 self.transport
                     .latest(&self.config, profile.profile.as_deref()),
             )
@@ -388,6 +395,7 @@ impl ReleaseQueryRuntime {
     ) -> Result<Result<Option<ForceRule>, UpdateError>, UpdateError> {
         self.while_profile_current(
             profile,
+            None,
             self.transport
                 .force(&self.config, profile.profile.as_deref()),
         )
@@ -396,7 +404,7 @@ impl ReleaseQueryRuntime {
 
     async fn check_startup_force(&self) -> Result<Option<SelectedOffer>, UpdateError> {
         let profile = self.profile_snapshot();
-        let mut offers = self.offers_for(&profile).await?;
+        let mut offers = self.offers_for(&profile, None).await?;
         if offers.force_checked {
             return Ok(offers
                 .selected
@@ -424,11 +432,11 @@ impl ReleaseQueryRuntime {
 
     async fn user_offer(
         &self,
-        operation: Option<&ReleaseLock>,
+        operation: Option<&Arc<ReleaseLock>>,
         force_only: bool,
         profile: &AuthenticatedUserProfileSnapshot,
     ) -> Result<UpdateInfo, UpdateError> {
-        let mut offers = self.offers_for(profile).await?;
+        let mut offers = self.offers_for(profile, operation).await?;
         let startup = offers
             .startup_rule
             .take()
@@ -500,10 +508,13 @@ impl ReleaseQueryRuntime {
         Ok(check)
     }
 
-    async fn selected_offer(&self, operation: &ReleaseLock) -> Result<SelectedOffer, UpdateError> {
+    async fn selected_offer(
+        &self,
+        operation: &Arc<ReleaseLock>,
+    ) -> Result<SelectedOffer, UpdateError> {
         let profile = self.profile_snapshot();
         let cached = self
-            .offers_for(&profile)
+            .offers_for(&profile, Some(operation))
             .await?
             .selected
             .as_ref()
@@ -555,6 +566,7 @@ impl ReleaseQueryRuntime {
         let download = self
             .while_profile_current(
                 profile,
+                Some(operation),
                 self.while_running(async {
                     tokio::select! {
                         biased;
@@ -566,7 +578,11 @@ impl ReleaseQueryRuntime {
             .await?;
         let result = match download {
             Ok(artifact) => self
-                .while_profile_current(profile, online.stage(artifact, &mut attempt))
+                .while_profile_current(
+                    profile,
+                    Some(operation),
+                    online.stage(artifact, &mut attempt),
+                )
                 .await
                 .and_then(|result| result),
             Err(error) => Err(error),
@@ -624,6 +640,7 @@ impl ReleaseQueryRuntime {
         let latest = self
             .while_profile_current(
                 profile,
+                Some(operation),
                 self.while_running(
                     self.transport
                         .latest(&self.config, profile.profile.as_deref()),
@@ -787,7 +804,7 @@ impl UpdateFacade for ReleaseQueryRuntime {
                 let profile = self.profile_snapshot();
                 let query =
                     version_access(&self.transport, &self.config, profile.profile.as_deref());
-                if let Ok(result) = self.while_profile_current(&profile, query).await {
+                if let Ok(result) = self.while_profile_current(&profile, None, query).await {
                     return Ok(result);
                 }
             }
@@ -885,6 +902,7 @@ impl UpdateFacade for ReleaseQueryRuntime {
             let receipt = runtime
                 .while_profile_current(
                     &profile,
+                    Some(&operation),
                     online.request_restart(
                         &operation,
                         &offer.package,
@@ -933,7 +951,11 @@ impl UpdateFacade for ReleaseQueryRuntime {
                     .begin(&operation, &package, profile.revision, forced)
                     .await?;
                 let result = runtime
-                    .while_profile_current(&profile, online.stage(artifact, &mut attempt))
+                    .while_profile_current(
+                        &profile,
+                        Some(&operation),
+                        online.stage(artifact, &mut attempt),
+                    )
                     .await
                     .and_then(|result| result);
                 let result = online.finish(&operation, attempt, result).await;
@@ -952,6 +974,7 @@ impl UpdateFacade for ReleaseQueryRuntime {
                 let receipt = runtime
                     .while_profile_current(
                         &profile,
+                        Some(&operation),
                         online.request_restart(
                             &operation,
                             &package,

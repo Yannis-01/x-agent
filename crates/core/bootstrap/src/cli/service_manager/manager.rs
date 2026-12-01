@@ -55,7 +55,9 @@ impl Manager {
                 if !receipt::digest(ownership::definition_contents(file)?.as_bytes())
                     .eq_ignore_ascii_case(expected)
                 {
-                    return Err(ownership::mismatch());
+                    // 平台上的定义属于另一次安装，本次请求确定未被接管：保留旧定义，
+                    // 由调用方撤回本次预写的绑定和收据。
+                    return Ok(false);
                 }
                 let output = query(
                     Path::new("/usr/bin/systemctl"),
@@ -88,7 +90,8 @@ impl Manager {
                 if !receipt::digest(ownership::definition_contents(file)?.as_bytes())
                     .eq_ignore_ascii_case(expected)
                 {
-                    return Err(ownership::mismatch());
+                    // 同上：定义摘要不符表示本次请求未被接管，旧定义保持不变。
+                    return Ok(false);
                 }
                 match query(
                     Path::new("/bin/launchctl"),

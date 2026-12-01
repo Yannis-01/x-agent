@@ -242,6 +242,36 @@ async fn readonly_recheck_closes_the_dialog_after_the_target_is_staged() {
 }
 
 #[tokio::test]
+async fn cancelling_an_optional_update_during_a_recheck_returns_to_the_session() {
+    let (address, catalog, server) = serve(Offer::Optional, 0, 0).await;
+    let mut terminal = Terminal::start(address, "fixture");
+    terminal.read("已订阅").await;
+    terminal.send("/update");
+    terminal.read("请选择").await;
+    catalog.hold_check.store(true, Ordering::SeqCst);
+    terminal.send("/update check");
+    terminal.send("2");
+    terminal.read("已取消更新").await;
+    terminal.send("/help");
+    terminal.read("输入文字以提交").await;
+    terminal.send("/quit");
+    assert_eq!(exit_code(&mut terminal).await, 0);
+    server.abort();
+}
+
+#[tokio::test]
+async fn declining_a_forced_update_during_a_recheck_still_exits() {
+    let (address, catalog, server) = serve(Offer::Forced, 0, 0).await;
+    let mut terminal = Terminal::start(address, "fixture");
+    terminal.read("请选择").await;
+    catalog.hold_check.store(true, Ordering::SeqCst);
+    terminal.send("/update check");
+    terminal.send("2");
+    assert_eq!(exit_code(&mut terminal).await, 1);
+    server.abort();
+}
+
+#[tokio::test]
 async fn confirming_another_optional_target_installs_despite_an_existing_stage() {
     let (address, catalog, server) = serve(Offer::Optional, 0, 0).await;
     *catalog.staged_version.lock().unwrap() = Some("2.0.0".into());

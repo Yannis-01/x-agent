@@ -204,6 +204,16 @@ fn linux_upgrade_promotes_the_verified_script_and_rolls_back_unhealthy_or_change
     );
     assert!(!changed.root.join("installer-started").exists());
     changed.assert_restored();
+
+    // 托管启动器无法启动只含 codeagent-core 的旧布局，安装器运行后仍需回滚。
+    let legacy = InstallerFixture::new("legacy-layout");
+    legacy.stage();
+    assert_eq!(
+        legacy.install.activate_pending().unwrap(),
+        ActivationOutcome::RolledBack
+    );
+    assert!(legacy.root.join("installer-started").exists());
+    legacy.assert_restored();
 }
 
 #[test]

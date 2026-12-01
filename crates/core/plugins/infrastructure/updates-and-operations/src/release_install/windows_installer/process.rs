@@ -29,6 +29,8 @@ use windows_sys::Win32::{
 };
 
 pub(super) const INSTALL_TIMEOUT_MS: u32 = 600_000;
+/// The installer itself failed or was terminated. Its children only get a short grace period.
+const JOB_EXIT_GRACE: Duration = Duration::from_secs(5);
 
 pub(super) struct JobProcess {
     job: OwnedHandle,
@@ -92,6 +94,7 @@ pub(super) fn spawn(executable: &Path, root: &Path, destination: &OsStr) -> io::
 
 impl JobProcess {
     pub(super) fn wait(self) -> io::Result<()> {
+        let started = Instant::now();
         let process = self.process.as_raw_handle();
         match unsafe { WaitForSingleObject(process, INSTALL_TIMEOUT_MS) } {
             WAIT_OBJECT_0 => {
@@ -100,18 +103,21 @@ impl JobProcess {
                     return Err(io::Error::last_os_error());
                 }
                 if exit != 0 {
-                    let failure = self.wait_for_job_exit(Duration::from_secs(5));
+                    let failure = self.wait_for_job_exit(JOB_EXIT_GRACE);
                     return Err(failure.err().unwrap_or_else(|| {
                         io::Error::other(format!("Windows installer exited with {exit}"))
                     }));
                 }
-                self.wait_for_job_exit(Duration::from_secs(5))
+                // 子进程可以比安装器主进程活得更久。成功后用安装总时限的剩余部分等待
+                // 整个 Job，避免主进程刚退出就关闭 Job 并终止仍在收尾的子进程。
+                let budget = Duration::from_millis(INSTALL_TIMEOUT_MS as u64);
+                self.wait_for_job_exit(budget.saturating_sub(started.elapsed()).max(JOB_EXIT_GRACE))
             }
             WAIT_TIMEOUT => {
                 unsafe {
                     TerminateJobObject(self.job.as_raw_handle(), 1);
                 }
-                self.wait_for_job_exit(Duration::from_secs(5))?;
+                self.wait_for_job_exit(JOB_EXIT_GRACE)?;
                 Err(io::Error::new(
                     io::ErrorKind::TimedOut,
                     "Windows installer timed out",

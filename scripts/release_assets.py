@@ -46,8 +46,10 @@ U64_MAX = (1 << 64) - 1
 SAFE_NAME = re.compile(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*")
 DIGEST = re.compile(r"[a-f0-9]{64}")
 MAX_ASSET = 512 * 1024 * 1024
-# Match the online updater's download budget so every verified ZIP can be delivered.
+# Match the online updater's download budget so every newly built ZIP can be delivered.
 MAX_ARCHIVE = 500 * 1024 * 1024
+# Offline verification also reads historical archives that predate the online budget.
+MAX_VERIFY_ARCHIVE = 1024 * 1024 * 1024
 MAX_METADATA = 1024 * 1024
 MAX_ENTRIES = 512
 SIGN_DOMAIN = b"codeagent.release-zip.v1\0"
@@ -420,12 +422,12 @@ class TarBundle:
 
 
 @contextmanager
-def release_bundle(path):
+def release_bundle(path, maximum=None):
     source = nullcontext(path) if hasattr(path, "read") else reader(path)
     with source as stream:
         is_tar = signature_domain(stream) == TAR_SIGN_DOMAIN
-        maximum = MAX_TAR_PAYLOAD if is_tar else MAX_ARCHIVE
-        if os.fstat(stream.fileno()).st_size > maximum:
+        budget = MAX_TAR_PAYLOAD if is_tar else (maximum or MAX_VERIFY_ARCHIVE)
+        if os.fstat(stream.fileno()).st_size > budget:
             raise ReleaseError("release archive exceeds budget")
         if is_tar:
             with expanded_tar(stream) as raw:
@@ -522,7 +524,7 @@ def check_public_key(path):
 
 def signing_message(path):
     with reader(Path(path)) as archive:
-        return signature_domain(archive) + bytes.fromhex(hash_stream(archive, MAX_ARCHIVE))
+        return signature_domain(archive) + bytes.fromhex(hash_stream(archive, MAX_VERIFY_ARCHIVE))
 
 
 def signature_request(archive, output):
@@ -583,16 +585,17 @@ def verify_message(payload, signature, public_key):
 
 
 @contextmanager
-def archive_snapshot(archive):
+def archive_snapshot(archive, maximum=MAX_VERIFY_ARCHIVE):
     with reader(archive) as source, tempfile.TemporaryFile() as snapshot:
         # 摘要与归档结构使用同一份私有快照，避免本机并发替换输入。
-        digest = hash_stream(source, MAX_ARCHIVE, snapshot)
+        digest = hash_stream(source, maximum, snapshot)
         yield snapshot, signature_domain(snapshot) + bytes.fromhex(digest)
 
 
 def verify_archive(archive, signature, public_key, smoke=None):
     # 公钥必须来自发布信任渠道，包内的插件公钥不能认证发行归档本身。
-    with archive_snapshot(archive) as (snapshot, payload):
+    # 发行验证入口面向在线交付的新制品，沿用下载端的预算。
+    with archive_snapshot(archive, MAX_ARCHIVE) as (snapshot, payload):
         verify_message(payload, signature, public_key)
         manifest = inspect_archive(snapshot)
         require_release_validity(manifest)

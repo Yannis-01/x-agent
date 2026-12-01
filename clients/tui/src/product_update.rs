@@ -470,7 +470,14 @@ impl Updates {
                                 return Ok(Some(dialog.exit_code()));
                             };
                             let line = line?;
-                            if matches!(line.trim(), "/quit" | "2" | "n" | "N" | "\u{1b}") {
+                            let line = line.trim();
+                            if matches!(line, "2" | "n" | "N" | "\u{1b}") && !dialog.required {
+                                // 与对话内的取消一致：关闭普通更新对话并返回会话。
+                                writeln!(output, "已取消更新。")?;
+                                output.flush()?;
+                                return Ok(None);
+                            }
+                            if matches!(line, "/quit" | "2" | "n" | "N" | "\u{1b}") {
                                 return Ok(Some(dialog.exit_code()));
                             }
                         }

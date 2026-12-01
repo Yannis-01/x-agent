@@ -63,6 +63,12 @@ fn registration_adoption_distinguishes_disabled_units_from_query_failures() {
             .then(|| b"disabled\n".to_vec()))
     };
     assert!(!backend.registration_adopted(&expected, &disabled).unwrap());
+    // 平台定义属于另一次安装时，本次请求确定未被接管，调用方据此撤回新收据。
+    assert!(
+        !backend
+            .registration_adopted(&"0".repeat(64), &disabled)
+            .unwrap()
+    );
     let unavailable = |_: &Path, _: &[&OsStr]| Ok(None);
     assert!(
         backend

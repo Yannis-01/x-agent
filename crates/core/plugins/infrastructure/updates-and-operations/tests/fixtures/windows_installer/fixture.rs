@@ -28,7 +28,10 @@ fn main() {
     let version = "4.0.0";
     let commit = "ccccccc";
     let candidate = root.join("versions").join(version).join(commit);
-    let program = candidate.join("bin/codeagent-core.exe");
+    // The managed launcher only starts the native layout. The old installer layout is kept
+    // for the rollback scenario.
+    let executable = if mode == "legacy-layout" { "codeagent-core.exe" } else { "codeagent-server.exe" };
+    let program = candidate.join("bin").join(executable);
     fs::create_dir_all(program.parent().unwrap()).unwrap();
     let health_program = root.join("fixture-health.exe");
     let fixture = if health_program.is_file() {

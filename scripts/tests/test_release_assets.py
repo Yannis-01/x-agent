@@ -1,3 +1,4 @@
+import os
 import shutil
 import sys
 import tempfile
@@ -10,7 +11,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from release_assets import (  # noqa: E402
-    SIGN_DOMAIN, TAR_SIGN_DOMAIN, ReleaseError, installer_signature_request, package,
+    SIGN_DOMAIN, TAR_SIGN_DOMAIN, ReleaseError, archive_snapshot, installer_signature_request, package,
     public_roots, release_bundle, sign_archive, signature_request, verify_archive,
     write_tar_zst,
 )
@@ -30,6 +31,29 @@ def fixture_keys(root):
 
 
 class ReleaseAssets(unittest.TestCase):
+    def test_online_delivery_budget_does_not_shrink_offline_verification(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            private, public = fixture_keys(root)
+            archive = root / "candidate.zip"
+            package(archive, self.assets(), self.metadata())
+            signature = root / "candidate.sig"
+            sign_archive(archive, private, public, signature)
+            size = archive.stat().st_size
+            # 新制品的在线交付沿用下载端预算，超限在验签前拒绝。
+            with patch("release_assets.MAX_ARCHIVE", size - 1):
+                with self.assertRaisesRegex(ReleaseError, "exceeds its byte budget"):
+                    verify_archive(archive, signature, public)
+                # 历史制品的离线核验沿用原有预算，同一归档仍可读取。
+                with archive_snapshot(archive) as (snapshot, _):
+                    self.assertEqual(os.fstat(snapshot.fileno()).st_size, size)
+                with release_bundle(archive) as bundle:
+                    self.assertIn("release.json", bundle.namelist())
+                with self.assertRaisesRegex(ReleaseError, "exceeds budget"):
+                    with release_bundle(archive, maximum=size - 1):
+                        pass
+            self.assertIn("files", verify_archive(archive, signature, public))
+
     def test_verify_archive_rechecks_expiration_after_smoke(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

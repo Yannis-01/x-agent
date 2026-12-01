@@ -379,6 +379,16 @@ fn signed_windows_installer_commits_or_restores_the_previous_release() {
     );
     assert!(!tampered.root.join("installer-started").exists());
     tampered.assert_rollback();
+
+    // 托管启动器无法启动只含 codeagent-core.exe 的旧布局，安装器运行后仍需回滚。
+    let legacy = InstallerFixture::new(&binary, "legacy-layout");
+    legacy.stage(&binary);
+    assert_eq!(
+        legacy.install.activate_pending().unwrap(),
+        ActivationOutcome::RolledBack
+    );
+    assert!(legacy.root.join("installer-started").exists());
+    legacy.assert_rollback();
 }
 
 #[test]
