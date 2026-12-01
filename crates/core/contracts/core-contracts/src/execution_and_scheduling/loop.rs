@@ -101,7 +101,9 @@ pub trait ModelRequestDelegate: Send + Sync { async fn execute_model_request(&se
 #[allow(async_fn_in_trait)]
 pub trait ToolExecutionDelegate: Send + Sync { async fn execute_tool_execution(&self, input: ToolExecutionInput, cancellation: crate::CancellationToken) -> Result<ToolExecutionOutput, ToolExecutionError>; }
 
+#[allow(async_fn_in_trait)]
 pub trait LoopHandle: Send {
+    async fn run(&mut self) -> LoopReport;
     fn run_id(&self) -> &RunId;
     fn status(&self) -> LoopStatus;
     fn abort(&mut self) -> AbortResult;
