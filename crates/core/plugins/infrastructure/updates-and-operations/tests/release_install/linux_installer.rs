@@ -19,6 +19,21 @@ const FIXTURE: &[u8] = include_bytes!("../fixtures/linux_installer/upgrade.run")
 const X64_DOMAIN: &[u8] = b"codeagent.release-linux-x64-installer.v1\0";
 const ARM_DOMAIN: &[u8] = b"codeagent.release-linux-arm64-installer.v1\0";
 
+/// 夹具的后台子进程只等待显式释放；测试失败或超时时也要回收它。
+struct ReleaseInstaller(PathBuf);
+
+impl ReleaseInstaller {
+    fn release(&self) {
+        fs::write(&self.0, b"exit").unwrap();
+    }
+}
+
+impl Drop for ReleaseInstaller {
+    fn drop(&mut self) {
+        let _ = fs::write(&self.0, b"exit");
+    }
+}
+
 struct InstallerFixture {
     _temporary: tempfile::TempDir,
     root: PathBuf,
@@ -210,6 +225,7 @@ fn linux_upgrade_rejects_an_installer_signed_for_the_other_architecture() {
 fn linux_launcher_waits_for_the_installer_group_to_release_the_operation_lock_after_a_crash() {
     let fixture = InstallerFixture::new("interrupted");
     fixture.stage();
+    let release = ReleaseInstaller(fixture.root.join("installer-exit"));
     let mut child = Command::new(env!("CARGO_BIN_EXE_codeagent-launcher"))
         .arg("--root")
         .arg(&fixture.root)
@@ -236,7 +252,7 @@ fn linux_launcher_waits_for_the_installer_group_to_release_the_operation_lock_af
         io::ErrorKind::WouldBlock
     );
     assert_eq!(fixture.install.current().unwrap().unwrap().version, "4.0.0");
-    fs::write(fixture.root.join("installer-exit"), b"exit").unwrap();
+    release.release();
     let until = Instant::now() + Duration::from_secs(8);
     loop {
         match fixture.install.activate_pending() {

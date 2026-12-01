@@ -15,10 +15,13 @@ class ReleaseTLSServer(ThreadingHTTPServer):
     def __init__(self, address, handler, context):
         super().__init__(address, handler)
         self.ssl_context = context
+        self.handshake_started = None
 
     def process_request_thread(self, request, client_address):
         try:
             request.settimeout(5)
+            if self.handshake_started is not None:
+                self.handshake_started.set()
             with self.ssl_context.wrap_socket(request, server_side=True) as secured:
                 super().process_request_thread(secured, client_address)
         except (ssl.SSLError, TimeoutError, ConnectionError):
@@ -28,7 +31,7 @@ class ReleaseTLSServer(ThreadingHTTPServer):
 
 
 @contextmanager
-def release_tls_server(root, handler):
+def release_tls_server(root, handler, handshake_started=None):
     root.mkdir()
     config = root / "openssl.cnf"
     config.write_text("""[ca_req]
@@ -66,6 +69,7 @@ subjectAltName = IP:127.0.0.1
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain(cert, cert_key)
     with ReleaseTLSServer(("127.0.0.1", 0), handler, context) as server:
+        server.handshake_started = handshake_started
         worker = threading.Thread(target=server.serve_forever, daemon=True)
         worker.start()
         try:
