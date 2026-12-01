@@ -166,7 +166,7 @@ let result = live.set_group_enabled("tools", current.revision, false).await?;
 
 `defer` 只登记结束时执行的动作。需要现在初始化资源、成功后自动登记清理时，使用 `effect/effect_async`。SDK 的 acquire 系列保留为高级资源组组合工具。不要把后台任务、子进程或连接藏在没有清理责任的全局变量中。
 
-如果一整组服务、监听和任务要交给另一个插件清理，应从 `mount_transferable` 创建附属插件，再通过 `detach` 和 `adopt_plugin` 移交。移交不重启插件，也不改变它的配置、定义位置或服务权限。只转交自定义清理时，用 `owned_cleanup`。详细失败处理见 [设计和用法](cordis-native-contract.md#自定义资源可以换一个插件负责清理)。
+如果一整组服务、监听和任务要交给另一个插件清理，应从 `mount_transferable` 创建附属插件，再通过 `detach` 和 `adopt_plugin` 移交。移交不重启插件，也不改变它的配置、定义位置或服务权限。只转交自定义清理时，用 `owned_cleanup`。详细失败处理见 [设计和用法](https://atomgit.com/rit-cac/CodeAgentDesign/blob/main/function_spec/%E5%86%85%E6%A0%B8/Core-Infra/%E8%AF%A6%E7%BB%86%E8%AE%BE%E8%AE%A1-%E5%86%85%E6%A0%B8-Cordis-RS%E5%8E%9F%E7%94%9F%E5%A5%91%E7%BA%A6.md#自定义资源可以换一个插件负责清理)。
 
 ## 区分发送方、注册方和清理所有者
 
@@ -179,7 +179,7 @@ let result = live.set_group_enabled("tools", current.revision, false).await?;
 | 插件在哪个位置定义 | 插件创建时的 Context | 决定服务位置、事件范围等设置 |
 | 谁负责结束附属插件 | 创建时的父 scope，或移交后的接收 scope | 决定清理顺序；移交不会改写服务依赖 |
 
-保存旧 Context 不会恢复已结束插件的依赖绑定和受保护调用权限；目录反射查询仍是独立入口。保存事件快照也不会重新启用已经注销的监听。事件 API 的分工、TS 查询规则和全局检查见 [事件说明](cordis-native-contract.md)。
+保存旧 Context 不会恢复已结束插件的依赖绑定和受保护调用权限；目录反射查询仍是独立入口。保存事件快照也不会重新启用已经注销的监听。事件 API 的分工、TS 查询规则和全局检查见 [原生契约](https://atomgit.com/rit-cac/CodeAgentDesign/blob/main/function_spec/%E5%86%85%E6%A0%B8/Core-Infra/%E8%AF%A6%E7%BB%86%E8%AE%BE%E8%AE%A1-%E5%86%85%E6%A0%B8-Cordis-RS%E5%8E%9F%E7%94%9F%E5%A5%91%E7%BA%A6.md#事件依赖和后台任务)。
 
 ## 让用户体验到在线换版
 
@@ -189,10 +189,16 @@ let result = live.set_group_enabled("tools", current.revision, false).await?;
 
 可运行的 HTTP 示例在 [cordis-hotplug](../examples/plugins/cordis-hotplug/README.md)。它演示慢调用仍在使用旧版本时，新调用已经进入新版本，以及失败升级和禁用后的资源回收。这个示例展示的是已知原生实现的在线替换，不是从磁盘加载任意新 Rust 代码。
 
-Core 签名业务包的在线安装、角色绑定及管理接口另行交付。本 MR 提供通用 Loader 与独立示例；加载成功不代表业务已绑定或启用。
+通用 Loader 负责装配 Rust 插件。Core 业务包经过签名、清单、兼容性和权限核验，由 Worker 或 WASI 宿主管理。业务能力的启用还需要宿主完成对应的角色绑定。 [动态插件发布](operations-and-delivery.md#动态插件发布) · [在线治理](operations-and-delivery.md#动态插件在线治理)
 
 ## 提交前检查什么
 
 至少用公开接口验证启动成功、启动失败后的清理、禁用、换版时的旧调用，以及结束后不再接受新资源。需要取消和并发操作的插件，应验证取消后没有遗留任务，并发升级不会覆盖较新的修订。
 
 运行相关 crate 的测试，再运行 `python -B scripts/check_test_layout.py`。如果修改了 `cordis-rs`，还要重新阅读实现、运行相关核心和双端测试，更新源码检查记录。更新人工维护的行为规则和工程跟进，再运行 API 生成与检查命令；中间 AST、对照结果和运行记录保存在忽略目录或 CI 制品。
+
+## 设计与契约
+
+Fiber 管理插件实例及运行代次。显式准备的候选在 apply 成功后公布暂存入口。退役先撤回入口，再收尾在途调用和代次资源。
+
+[运行时架构](https://atomgit.com/rit-cac/CodeAgentDesign/blob/main/arch_spec/Cordis-RS%E5%8E%9F%E7%94%9F%E6%89%A9%E5%B1%95%E6%A1%86%E6%9E%B6%E6%9E%B6%E6%9E%84%E8%AE%BE%E8%AE%A1%E8%AF%B4%E6%98%8E%E4%B9%A6.md) · [原生契约](https://atomgit.com/rit-cac/CodeAgentDesign/blob/main/function_spec/%E5%86%85%E6%A0%B8/Core-Infra/%E8%AF%A6%E7%BB%86%E8%AE%BE%E8%AE%A1-%E5%86%85%E6%A0%B8-Cordis-RS%E5%8E%9F%E7%94%9F%E5%A5%91%E7%BA%A6.md) · [底座详细设计](https://atomgit.com/rit-cac/CodeAgentDesign/blob/main/function_spec/%E5%86%85%E6%A0%B8/Core-Infra/%E8%AF%A6%E7%BB%86%E8%AE%BE%E8%AE%A1-%E5%86%85%E6%A0%B8-Cordis-RS%E5%BA%95%E5%BA%A7.md) · [接口演进原则](https://atomgit.com/rit-cac/CodeAgentDesign/blob/main/arch_spec/Cordis-RS%E6%8E%A5%E5%8F%A3%E6%BC%94%E8%BF%9B%E5%8E%9F%E5%88%99.md)
