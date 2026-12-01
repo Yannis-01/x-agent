@@ -1,0 +1,50 @@
+use codeagent_plugin_agent_runtime_v2::{AgentRuntime, DefaultLoopFactory, InMemorySession};
+use core_contracts::execution_and_scheduling::*;
+
+#[tokio::test]
+async fn already_waiting_observer_receives_queued_report_even_after_eviction() {
+    let config = RuntimeConfig {
+        outcome_capacity: 1,
+        ..Default::default()
+    };
+    let runtime = AgentRuntime::new(
+        config,
+        DefaultLoopFactory::default(),
+        InMemorySession::default(),
+    )
+    .unwrap();
+    let request = RunAgentRequest::new(
+        "session".into(),
+        Prompt::text("hello"),
+        AgentOptions::new("agent".into(), "assistant"),
+    );
+    let session = request.session_id.clone();
+    runtime.run_agent(request.clone()).await.unwrap();
+    let first_queued = runtime.run_agent(request.clone()).await.unwrap();
+    let last_queued = runtime.run_agent(request).await.unwrap();
+    assert!(matches!(
+        first_queued.disposition,
+        RunDisposition::Queued { position: 1 }
+    ));
+    assert!(matches!(
+        last_queued.disposition,
+        RunDisposition::Queued { position: 2 }
+    ));
+
+    let handle = runtime.get(&session).unwrap();
+    let wait = handle.wait(first_queued.submission_id.clone());
+    tokio::pin!(wait);
+    assert!(futures_util::poll!(&mut wait).is_pending());
+
+    handle.dispose().await.unwrap();
+    let delivered = wait.await.unwrap();
+    assert_eq!(delivered.submission_id, first_queued.submission_id);
+    assert_eq!(
+        delivered.outcome,
+        SubmissionOutcome::NotProcessed(NotProcessedReason::Closing)
+    );
+    assert_eq!(
+        handle.wait(first_queued.submission_id).await.unwrap_err(),
+        AgentError::ReportExpired
+    );
+}
