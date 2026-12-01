@@ -60,8 +60,21 @@ require_cordis_sibling() {
     script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
     local sibling="${script_dir}/../../CodeAgent-Cordis"
     if [[ ! -f "${sibling}/crates/cordis/cordis-rs/Cargo.toml" ]]; then
-        echo "✖ 未找到 CodeAgent-Cordis 兄弟检出：${sibling}" >&2
-        echo "  CodeAgent 以路径依赖引入 Cordis（见根 Cargo.toml 的 [workspace.dependencies]），流水线需要把两个仓库按相邻目录检出。" >&2
+        local origin repository
+        origin="$(git remote get-url origin)"
+        repository="${CORDIS_REPOSITORY:-}"
+        if [[ -z "${repository}" ]]; then
+            case "${origin}" in
+                *CodeAgentCore.git) repository="${origin%CodeAgentCore.git}CodeAgent-Cordis.git" ;;
+                *CodeAgentCore) repository="${origin%CodeAgentCore}CodeAgent-Cordis" ;;
+                *) echo "✖ 无法从当前远端推导 CodeAgent-Cordis 仓库地址" >&2; exit 1 ;;
+            esac
+        fi
+        git clone --depth 1 --branch "${CORDIS_REF:-master}" "${repository}" "${sibling}"
+    fi
+    if [[ ! -f "${sibling}/crates/cordis/cordis-rs/Cargo.toml" ]]; then
+        echo "✖ CodeAgent-Cordis 兄弟检出不完整：${sibling}" >&2
+        echo "  请检查仓库访问权限和目标分支。" >&2
         exit 1
     fi
 }
