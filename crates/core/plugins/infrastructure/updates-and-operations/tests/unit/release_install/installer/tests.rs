@@ -58,7 +58,7 @@ fn install_fixture(
         target: ReleaseSelection::new("4.0.0".into(), None).unwrap(),
         sha256: "11".repeat(32),
         kind: InstallerKind::Windows,
-        signature: None,
+        signature: Some("00".repeat(64)),
         build_time: None,
     });
     install.advance(&mut state, Phase::Staged).unwrap();

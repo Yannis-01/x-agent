@@ -12,6 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from release_assets import (  # noqa: E402
     SIGN_DOMAIN, TAR_SIGN_DOMAIN, ReleaseError, installer_signature_request, package,
     public_roots, release_bundle, sign_archive, signature_request, verify_archive,
+    write_tar_zst,
 )
 
 # RFC 8032 已公开的向量，不用于发行。夹具只写临时目录。
@@ -48,6 +49,12 @@ class ReleaseAssets(unittest.TestCase):
                 with self.assertRaises(ReleaseError):
                     installer_signature_request(installer, target, output)
             self.assertNotEqual(*messages)
+            installer.write_bytes(b"MZ\x90\x00windows-fixture")
+            for target in ("x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc"):
+                output = root / (target + ".msg")
+                installer_signature_request(installer, target, output)
+                self.assertEqual(output.read_bytes(), b"codeagent.release-windows-installer.v1\0"
+                                 + sha256(installer.read_bytes()).digest())
             installer.write_bytes(b"PK\x03\x04 is an archive")
             with self.assertRaises(ReleaseError):
                 installer_signature_request(installer, "aarch64-unknown-linux-gnu", root / "bad")
@@ -194,6 +201,14 @@ class ReleaseAssets(unittest.TestCase):
                 verify_archive(left, zip_signature, public)
             with self.assertRaises(ReleaseError):
                 package(root / "windows.tar.zst", self.assets(), self.metadata())
+
+    def test_tar_manifest_is_included_in_the_payload_budget(self):
+        with tempfile.TemporaryDirectory() as temporary, patch("release_assets.MAX_TAR_PAYLOAD", 100):
+            output = Path(temporary) / "over-budget.tar.zst"
+            with self.assertRaises(ReleaseError):
+                write_tar_zst(output, {"bin/codeagent-server": b"x" * 90},
+                              {"version": "1.0.0"}, None)
+            self.assertFalse(output.exists())
 
     def test_bootstrap_variant_requires_both_update_tools(self):
         with tempfile.TemporaryDirectory() as directory:

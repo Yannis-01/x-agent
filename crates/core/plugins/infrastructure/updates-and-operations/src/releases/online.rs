@@ -61,6 +61,7 @@ struct PendingDownload {
 #[derive(Default)]
 struct PreparationAuthority {
     forced: Option<ReleasePackage>,
+    profile_revision: Option<u64>,
     active: Option<ActivePreparation>,
 }
 
@@ -91,6 +92,7 @@ impl PreparationAuthority {
 struct ActivePreparation {
     operation: Weak<ReleaseLock>,
     selected: ReleasePackage,
+    profile_revision: u64,
     generation: u64,
     superseded: watch::Sender<bool>,
 }
@@ -193,6 +195,29 @@ impl OnlineUpdates {
         self.authority.lock().await.forced.clone()
     }
 
+    pub(super) async fn retire_profile(&self, profile_revision: u64) -> Result<(), UpdateError> {
+        let mut authority = self.authority.lock().await;
+        authority.forced = None;
+        authority.profile_revision = None;
+        let active = authority
+            .active
+            .take()
+            .filter(|active| active.profile_revision == profile_revision);
+        if let Some(active) = active {
+            active.superseded.send_replace(true);
+            let operation = active
+                .operation
+                .upgrade()
+                .ok_or(UpdateError::OfferChanged)?;
+            self.withdraw(&operation, active.generation).await?;
+        }
+        Ok(())
+    }
+
+    pub(super) async fn observe_profile(&self, profile_revision: u64) {
+        self.authority.lock().await.profile_revision = Some(profile_revision);
+    }
+
     pub(super) async fn ensure_current(
         &self,
         operation: &Arc<ReleaseLock>,
@@ -257,6 +282,14 @@ impl OnlineUpdates {
         progress: impl Fn(u64, Option<u64>),
     ) -> Result<DownloadedRelease, UpdateError> {
         let destination = destination_path(&self.directory, destination)?;
+        let mut pending = self.pending.lock().await;
+        if pending
+            .as_ref()
+            .is_some_and(|value| value.expires <= Instant::now())
+        {
+            pending.take();
+        }
+        drop(pending);
         RemoteRelease::new(package, sha256)?
             .fetch(
                 backend,
@@ -299,7 +332,7 @@ impl OnlineUpdates {
             .as_ref()
             .is_some_and(|value| value.expires <= Instant::now())
         {
-            *pending = None;
+            return Err(UpdateError::InvalidRequest);
         }
         let download = pending.as_ref().ok_or(UpdateError::InvalidRequest)?;
         if download.profile_revision != profile_revision {
@@ -472,10 +505,22 @@ impl OnlineUpdates {
         &self,
         operation: &Arc<ReleaseLock>,
         selected: &ReleasePackage,
+        profile_revision: u64,
         mut receipt: InstallResult,
     ) -> Result<InstallResult, UpdateError> {
         let authority = self.authority.lock().await;
         authority.check(operation, selected)?;
+        if authority.profile_revision != Some(profile_revision) {
+            return Err(UpdateError::OfferChanged);
+        }
+        if receipt.activated {
+            return Ok(receipt);
+        }
+        if let Some(active) = &authority.active
+            && (active.profile_revision != profile_revision || *active.superseded.borrow())
+        {
+            return Err(UpdateError::OfferChanged);
+        }
         if !receipt.activated && self.launcher_managed {
             receipt.should_exit = self.install.request_restart().map_err(stage_error)?;
         }
@@ -486,6 +531,7 @@ impl OnlineUpdates {
         &self,
         operation: &Arc<ReleaseLock>,
         selected: &ReleasePackage,
+        profile_revision: u64,
     ) -> Result<PrepareAttempt, UpdateError> {
         let mut authority = self.authority.lock().await;
         authority.check(operation, selected)?;
@@ -502,6 +548,7 @@ impl OnlineUpdates {
         authority.active = Some(ActivePreparation {
             operation: Arc::downgrade(operation),
             selected: selected.clone(),
+            profile_revision,
             generation,
             superseded,
         });

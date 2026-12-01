@@ -1,6 +1,6 @@
 //! Windows trust and process handling for NSIS compatibility.
 
-use super::{MAX_ARCHIVE, ReleaseInstall, invalid};
+use super::{MAX_ARCHIVE, ReleaseInstall, archive::verify_digest_signature, invalid};
 use sha2::{Digest, Sha256};
 use std::{
     ffi::OsString,
@@ -35,11 +35,31 @@ use windows_sys::Win32::{
 mod elevation;
 mod process;
 
-pub(crate) fn verify(path: &Path, expected: Option<&[u8; 32]>) -> io::Result<[u8; 32]> {
-    open_verified(path, expected).map(|(_, digest)| digest)
+pub(crate) fn verify(
+    path: &Path,
+    expected: &[u8; 32],
+    signature: &[u8; 64],
+    public_key: &[u8; 32],
+) -> io::Result<[u8; 32]> {
+    let (file, digest) = open_verified(path, expected)?;
+    verify_signature(&digest, signature, public_key)?;
+    Ok(digest)
 }
 
-fn open_verified(path: &Path, expected: Option<&[u8; 32]>) -> io::Result<(File, [u8; 32])> {
+pub(crate) fn verify_signature(
+    digest: &[u8; 32],
+    signature: &[u8; 64],
+    public_key: &[u8; 32],
+) -> io::Result<()> {
+    verify_digest_signature(
+        b"codeagent.release-windows-installer.v1\0",
+        digest,
+        signature,
+        public_key,
+    )
+}
+
+fn open_verified(path: &Path, expected: &[u8; 32]) -> io::Result<(File, [u8; 32])> {
     let mut file = open_installer(path)?;
     let metadata = file.metadata()?;
     if !metadata.is_file() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
@@ -66,7 +86,7 @@ fn open_verified(path: &Path, expected: Option<&[u8; 32]>) -> io::Result<(File, 
     let mut hash = Sha256::new();
     io::copy(&mut file, &mut hash)?;
     let digest = hash.finalize().into();
-    if expected.is_some_and(|expected| expected != &digest) {
+    if expected != &digest {
         return Err(invalid("Windows installer SHA-256 does not match"));
     }
 
@@ -133,9 +153,16 @@ fn verify_authenticode(path: &Path, file: &File) -> io::Result<()> {
     Ok(())
 }
 
-pub(super) fn run(install: &ReleaseInstall, path: &Path, digest: &[u8; 32]) -> io::Result<()> {
+pub(super) fn run(
+    install: &ReleaseInstall,
+    path: &Path,
+    digest: &[u8; 32],
+    signature: &[u8; 64],
+    public_key: &[u8; 32],
+) -> io::Result<()> {
     // Retain the same read handle through process exit, denying writes and replacements.
-    let (_verified, _) = open_verified(path, Some(digest))?;
+    let (_verified, _) = open_verified(path, digest)?;
+    verify_signature(digest, signature, public_key)?;
     let destination = destination_arg(&install.root)?;
     match process::spawn(path, &install.root, &destination) {
         Ok(process) => process.wait(),

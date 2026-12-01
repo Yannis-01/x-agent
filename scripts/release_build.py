@@ -137,6 +137,7 @@ def build_timestamp():
 
 def build(output, roots_path, offline=False, allow_dirty=False, with_update_tools=False, *,
           product_version=None, expires_at=None):
+    revision, status = source_state()
     version = product_version if product_version is not None else os.environ.get("CODEAGENT3_VERSION")
     if version is None:
         with (ROOT / "crates/core/bootstrap/Cargo.toml").open("rb") as source:
@@ -146,7 +147,6 @@ def build(output, roots_path, offline=False, allow_dirty=False, with_update_tool
     build_time = build_timestamp()
     if expires_at is not None:
         validate_expiration(expires_at, release_timestamp(build_time, "build time"))
-    revision, status = source_state()
     if status and not allow_dirty:
         raise ReleaseError("release build requires a clean Git worktree; use --allow-dirty for a local fixture")
     rustc, target = native_identity()

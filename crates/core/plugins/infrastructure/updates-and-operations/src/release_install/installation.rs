@@ -200,7 +200,7 @@ impl ReleaseInstall {
                 .open(installed)?
                 .sync_all()?;
         }
-        if super::archive::check_staged_manifest(&staged.version_dir(&build), &build)? {
+        if super::archive::check_staged_manifest(&staged.version_dir(&build), &build, true)? {
             for tool in update_tool_names() {
                 staged.require_expiration_tool(&stable_bin.join(tool), &build)?;
             }

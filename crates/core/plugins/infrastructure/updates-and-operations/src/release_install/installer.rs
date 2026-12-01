@@ -91,7 +91,7 @@ impl InstallerCandidate {
     pub(super) fn validate(&self) -> io::Result<()> {
         self.target.validate()?;
         decode_hex::<32>(&self.sha256)?;
-        if self.kind.is_windows() == self.signature.is_some() {
+        if self.signature.is_none() {
             return Err(invalid("invalid legacy installer authentication"));
         }
         if let Some(signature) = &self.signature {
@@ -127,12 +127,23 @@ impl ReleaseInstall {
         use super::{MAX_ARCHIVE, PrepareOutcome, sync_dir};
 
         input.target.validate()?;
-        if !input.kind.supported() || input.kind.is_windows() == input.signature.is_some() {
+        if !input.kind.supported() || input.signature.is_none() {
             return Err(invalid("unsupported legacy installer for this platform"));
         }
         let destination = self.installer_path(input.kind);
         #[cfg(windows)]
-        let verify = |path: &Path| super::windows_installer::verify(path, input.expected.as_ref());
+        let verify = {
+            let key = self.legacy_release_key()?;
+            let expected = input
+                .expected
+                .as_ref()
+                .ok_or_else(|| invalid("Windows installer digest is missing"))?;
+            let signature = input
+                .signature
+                .as_ref()
+                .ok_or_else(|| invalid("Windows installer signature is missing"))?;
+            move |path: &Path| super::windows_installer::verify(path, expected, signature, &key)
+        };
         #[cfg(target_os = "linux")]
         let verify = {
             let key = self.legacy_release_key()?;
@@ -203,6 +214,8 @@ impl ReleaseInstall {
                 .build_time
                 .filter(|time| super::valid_build_time(time)),
         });
+        state.candidate_sha256 = None;
+        state.manifest_required = false;
         self.advance(state, Phase::Staged)?;
         Ok(PrepareOutcome::Staged)
     }
@@ -220,7 +233,17 @@ impl ReleaseInstall {
         }
         #[cfg(windows)]
         let outcome = self.activate_installer_with(state, |path, _, digest| {
-            super::windows_installer::run(self, path, digest)
+            let signature = installer
+                .signature
+                .as_deref()
+                .ok_or_else(|| invalid("staged Windows installer signature is missing"))?;
+            super::windows_installer::run(
+                self,
+                path,
+                digest,
+                &decode_hex(signature)?,
+                &self.legacy_release_key()?,
+            )
         })?;
         #[cfg(target_os = "linux")]
         let outcome = self.activate_installer_with(state, |path, root, digest| {

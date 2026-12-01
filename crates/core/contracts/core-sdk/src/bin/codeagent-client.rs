@@ -178,6 +178,10 @@ async fn run(args: &[&str]) -> CliResult<()> {
             .with_launcher(address, model_credential::run(address, rest))
             .await;
     }
+    if let ["plugin", "emergency-revoke", ..] = args {
+        // 紧急撤销属于恢复操作，不得被版本准入或查新结果拦截。
+        return plugins::run(address, &args[1..]).await;
+    }
     if let ["plugin", rest @ ..] = args
         && rest != ["list"]
         && rest.first() != Some(&"health")

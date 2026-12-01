@@ -123,6 +123,8 @@ impl FlatStatus {
         Status {
             state: self.state,
             candidate: candidate.map(build),
+            candidate_sha256: None,
+            manifest_required: false,
             installer: None,
             confirmed: confirmed.map(build),
             previous: previous.map(build),

@@ -212,6 +212,21 @@ impl LocalService {
         let (shutdown, signal) = watch::channel(false);
         let stop_on_drop = shutdown::StopOnDrop(shutdown.clone());
         let primary_stop_on_drop = shutdown::StopOnDrop(stop_primary.clone());
+        let release_available = self.release_query.is_some();
+        let release_routes = match super::releases::routes(
+            &mut self.runtime,
+            self.release_query.take(),
+            self.authenticated_user_profile.take(),
+            shutdown.clone(),
+        )
+        .await
+        {
+            Ok(routes) => routes,
+            Err(error) => {
+                self.abort_startup(ReasonCode::RuntimeUnavailable).await;
+                return Err(error);
+            }
+        };
         let (publish_notice, notices) =
             maintenance_notice::MaintenanceNotices::channel(self.maintenance_notice.take());
         let storage_watch = if !self.maintenance && self.state.storage.is_some() {
@@ -570,14 +585,6 @@ impl LocalService {
                 (),
             )
             .await?;
-        let release_available = self.release_query.is_some();
-        let release_routes = super::releases::routes(
-            &mut self.runtime,
-            self.release_query.take(),
-            self.authenticated_user_profile.take(),
-            shutdown.clone(),
-        )
-        .await?;
         // Axum 从外向内执行后挂载的中间件。观测包住访问检查，访问检查先于业务处理器。
         let mut app = router_with_transport(self.state, self.transport)
             .merge(local_routes)

@@ -11,6 +11,22 @@ from urllib.parse import parse_qs, urlsplit
 from release_assets import openssl_path
 
 
+class ReleaseTLSServer(ThreadingHTTPServer):
+    def __init__(self, address, handler, context):
+        super().__init__(address, handler)
+        self.ssl_context = context
+
+    def process_request_thread(self, request, client_address):
+        try:
+            request.settimeout(5)
+            with self.ssl_context.wrap_socket(request, server_side=True) as secured:
+                super().process_request_thread(secured, client_address)
+        except (ssl.SSLError, TimeoutError, ConnectionError):
+            pass
+        finally:
+            self.shutdown_request(request)
+
+
 @contextmanager
 def release_tls_server(root, handler):
     root.mkdir()
@@ -49,8 +65,7 @@ subjectAltName = IP:127.0.0.1
             raise RuntimeError(result.stderr.decode(errors="replace"))
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain(cert, cert_key)
-    with ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
-        server.socket = context.wrap_socket(server.socket, server_side=True)
+    with ReleaseTLSServer(("127.0.0.1", 0), handler, context) as server:
         worker = threading.Thread(target=server.serve_forever, daemon=True)
         worker.start()
         try:

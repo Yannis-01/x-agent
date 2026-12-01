@@ -148,6 +148,14 @@ pub(crate) fn background_check(
     client: &Client,
     check_access: bool,
 ) -> Option<impl Future<Output = BackgroundCheck> + use<>> {
+    background_check_with_admission(client, check_access, None)
+}
+
+pub(crate) fn background_check_with_admission(
+    client: &Client,
+    check_access: bool,
+    admitted: Option<std::sync::Arc<tokio::sync::Notify>>,
+) -> Option<impl Future<Output = BackgroundCheck> + use<>> {
     let advertised = client
         .capabilities()
         .features
@@ -156,8 +164,14 @@ pub(crate) fn background_check(
     advertised.then(|| {
         let client = client.clone();
         async move {
-            if check_access && let Some(denial) = check_denial(&client).await {
-                return BackgroundCheck::Denied(Box::new(denial));
+            if check_access {
+                let denial = check_denial(&client).await;
+                if let Some(denial) = denial {
+                    return BackgroundCheck::Denied(Box::new(denial));
+                }
+                if let Some(admitted) = admitted {
+                    admitted.notify_one();
+                }
             }
             BackgroundCheck::Update(client.check_update().await.ok().map(Box::new))
         }
@@ -291,6 +305,9 @@ impl Updates {
                 report_progress(client.prepare_update().await?, output).await
             })
             .await?;
+            if let Some(receipt) = &complete.receipt {
+                self.observe_receipt(receipt);
+            }
             return Ok(complete.should_exit.then_some(ExitCode::SUCCESS));
         }
         writeln!(output, "正在检查更新。")?;
@@ -305,7 +322,7 @@ impl Updates {
             self.open(dialog, output)?;
         } else if let Some(target) = dialog.target.as_ref() {
             if matches!(action, Action::Apply) {
-                match install(client, output, target, input).await {
+                match self.install(client, output, target, input).await {
                     Ok(exit) => return Ok(exit.then_some(ExitCode::SUCCESS)),
                     Err(error) if !offer_changed(error.as_ref()) => return Err(error),
                     Err(_) => {}
@@ -390,6 +407,12 @@ impl Updates {
             if self.dismiss_obsolete_dialog(dialog, &refreshed, &check, output)? {
                 return Ok(None);
             }
+            let confirmed_target_staged = dialog.target.as_ref().is_some_and(|target| {
+                check.staged_version.as_deref() == Some(target.update.version.as_str())
+            });
+            if dialog.required && !refreshed.required && !confirmed_target_staged {
+                return Err("无法确认强制更新状态，请重新检查。".into());
+            }
             if check.staged_version.is_some() && !refreshed.required {
                 if check_only && dialog.required {
                     dialog.choices(output)?;
@@ -397,9 +420,6 @@ impl Updates {
                 }
                 output.flush()?;
                 return Ok((dialog.required && !check_only).then_some(ExitCode::SUCCESS));
-            }
-            if dialog.required && !refreshed.required {
-                return Err("无法确认强制更新状态，请重新检查。".into());
             }
             if refreshed.required && !dialog.required {
                 self.show_changed(refreshed, output)?;
@@ -414,7 +434,7 @@ impl Updates {
                 self.open(refreshed, output)?;
                 return Ok(None);
             }
-            match install(client, output, target, input).await {
+            match self.install(client, output, target, input).await {
                 Ok(exit) => return Ok((dialog.required || exit).then_some(ExitCode::SUCCESS)),
                 Err(error) if offer_changed(error.as_ref()) => {
                     writeln!(output, "正在重新检查更新。")?;
@@ -471,6 +491,10 @@ impl Updates {
             |version| format!("可更新至 {version}。输入 /update 查看。"),
         )?;
         Ok(())
+    }
+
+    fn observe_receipt(&mut self, receipt: &InstallResult) {
+        self.staged = (!receipt.activated).then(|| receipt.installed_version.clone());
     }
 
     fn report_status(
@@ -568,54 +592,58 @@ fn staged_message(version: &str) -> String {
     format!("版本 {version} 已暂存，重启后生效。")
 }
 
-async fn install(
-    client: &Client,
-    output: &mut impl Write,
-    target: &Target,
-    input: &mut mpsc::Receiver<io::Result<String>>,
-) -> Result<bool> {
-    let version = target.update.version.as_str();
-    let result = wait_for_update(input, async {
-        if client.supports_apply_update() {
-            let offer_id = target.offer_id.clone().ok_or("服务未返回更新目标标识。")?;
-            writeln!(output, "正在准备版本 {}。", safe_line(version))?;
+impl Updates {
+    async fn install(
+        &mut self,
+        client: &Client,
+        output: &mut impl Write,
+        target: &Target,
+        input: &mut mpsc::Receiver<io::Result<String>>,
+    ) -> Result<bool> {
+        let version = target.update.version.as_str();
+        let result = wait_for_update(input, async {
+            if client.supports_apply_update() {
+                let offer_id = target.offer_id.clone().ok_or("服务未返回更新目标标识。")?;
+                writeln!(output, "正在准备版本 {}。", safe_line(version))?;
+                output.flush()?;
+                let stream = client.apply_update(&ApplyRequest { offer_id }).await?;
+                return report_progress(stream, output)
+                    .await?
+                    .receipt
+                    .ok_or_else(|| "服务未返回安装回执。".into());
+            }
+            writeln!(output, "正在下载版本 {}。", safe_line(version))?;
             output.flush()?;
-            let stream = client.apply_update(&ApplyRequest { offer_id }).await?;
-            return report_progress(stream, output)
+            let stream = client
+                .download_update(&DownloadRequest {
+                    url: target.update.download_url.clone(),
+                    sha256: target.update.sha256.clone(),
+                    dest_path: None,
+                })
+                .await?;
+            let path = report_progress(stream, output)
                 .await?
-                .receipt
-                .ok_or_else(|| "服务未返回安装回执。".into());
+                .local_path
+                .filter(|path| !path.is_empty())
+                .ok_or("服务未返回下载凭据。")?;
+            writeln!(output, "正在安装版本 {}。", safe_line(version))?;
+            output.flush()?;
+            Ok(client
+                .install_update(&InstallRequest { local_path: path })
+                .await?)
+        })
+        .await?;
+        if !result.success {
+            return Err(result.message.into());
         }
-        writeln!(output, "正在下载版本 {}。", safe_line(version))?;
+        if result.installed_version != version {
+            return Err("安装回执与已确认版本不一致。".into());
+        }
+        writeln!(output, "{}", safe_line(&result.message))?;
         output.flush()?;
-        let stream = client
-            .download_update(&DownloadRequest {
-                url: target.update.download_url.clone(),
-                sha256: target.update.sha256.clone(),
-                dest_path: None,
-            })
-            .await?;
-        let path = report_progress(stream, output)
-            .await?
-            .local_path
-            .filter(|path| !path.is_empty())
-            .ok_or("服务未返回下载凭据。")?;
-        writeln!(output, "正在安装版本 {}。", safe_line(version))?;
-        output.flush()?;
-        Ok(client
-            .install_update(&InstallRequest { local_path: path })
-            .await?)
-    })
-    .await?;
-    if !result.success {
-        return Err(result.message.into());
+        self.observe_receipt(&result);
+        Ok(result.should_exit)
     }
-    if result.installed_version != version {
-        return Err("安装回执与已确认版本不一致。".into());
-    }
-    writeln!(output, "{}", safe_line(&result.message))?;
-    output.flush()?;
-    Ok(result.should_exit)
 }
 
 #[derive(Debug)]

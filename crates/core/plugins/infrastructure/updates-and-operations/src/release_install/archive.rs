@@ -122,12 +122,19 @@ pub(super) fn is_expired(error: &io::Error) -> bool {
         .is_some_and(|cause| cause.is::<ExpiredArchive>())
 }
 
-pub(super) fn check_staged_manifest(directory: &Path, build: &Build) -> io::Result<bool> {
+pub(super) fn check_staged_manifest(
+    directory: &Path,
+    build: &Build,
+    required: bool,
+) -> io::Result<bool> {
     let path = directory.join(MANIFEST);
     match fs::symlink_metadata(&path) {
         Ok(metadata) if metadata.is_file() => {}
         Ok(_) => return Err(invalid("staged release manifest is not a regular file")),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) if error.kind() == io::ErrorKind::NotFound && !required => return Ok(false),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Err(invalid("staged release manifest is missing"));
+        }
         Err(error) => return Err(error),
     }
     let manifest: Manifest = serde_json::from_slice(&strict_read(&path, MAX_METADATA)?)?;

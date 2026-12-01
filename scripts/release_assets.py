@@ -55,6 +55,10 @@ LINUX_INSTALLER_DOMAINS = {
     "x86_64-unknown-linux-gnu": b"codeagent.release-linux-x64-installer.v1\0",
     "aarch64-unknown-linux-gnu": b"codeagent.release-linux-arm64-installer.v1\0",
 }
+WINDOWS_INSTALLER_DOMAINS = {
+    "x86_64-pc-windows-msvc": b"codeagent.release-windows-installer.v1\0",
+    "aarch64-pc-windows-msvc": b"codeagent.release-windows-installer.v1\0",
+}
 MAX_INSTALLER = 500 * 1024 * 1024
 ZSTD_MAGIC = bytes.fromhex("28b52ffd")
 MAX_TAR_PAYLOAD = 500 * 1024 * 1024
@@ -306,6 +310,9 @@ def write_tar_zst(staged, assets, meta, build_time):
                     archive.addfile(tar_entry(name, size), hashed)
                     hashes[name] = hashed.digest.hexdigest()
             manifest = canonical({"format_version": 1, **meta, "files": hashes})
+            if len(manifest) > member_limit(MANIFEST) or total + len(manifest) > MAX_TAR_PAYLOAD:
+                raise ReleaseError("tar.zst release payload exceeds its byte budget")
+            total += len(manifest)
             archive.addfile(tar_entry(MANIFEST, len(manifest), stamp), io.BytesIO(manifest))
         raw.seek(0)
         with staged.open("xb") as destination:
@@ -528,13 +535,16 @@ def signature_request(archive, output):
 
 
 def installer_signature_request(installer, target, output):
-    domain = LINUX_INSTALLER_DOMAINS.get(target)
+    windows = target in WINDOWS_INSTALLER_DOMAINS
+    domain = (WINDOWS_INSTALLER_DOMAINS if windows else LINUX_INSTALLER_DOMAINS).get(target)
     if domain is None:
-        raise ReleaseError("legacy installer signing requires a supported Linux target")
+        raise ReleaseError("legacy installer signing requires a supported target")
     with reader(Path(installer)) as stream:
         magic = stream.read(4)
-        if len(magic) < 4 or not (magic.startswith(b"#!") or magic == b"\x7fELF"):
-            raise ReleaseError("Linux installer must be an executable script or ELF file")
+        valid = magic.startswith(b"MZ") if windows else (
+            len(magic) >= 4 and (magic.startswith(b"#!") or magic == b"\x7fELF"))
+        if not valid:
+            raise ReleaseError("installer does not match the selected executable format")
         stream.seek(0)
         payload = domain + bytes.fromhex(hash_stream(stream, MAX_INSTALLER))
     output = Path(output)

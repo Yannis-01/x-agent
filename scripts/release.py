@@ -33,7 +33,7 @@ def arguments(argv):
 
     installer_request = commands.add_parser(
         "installer-signature-request",
-        help="write the target-bound Ed25519 signing message for a legacy Linux installer",
+        help="write the target-bound Ed25519 signing message for a legacy installer",
     )
     installer_request.add_argument("--installer", required=True, type=Path)
     installer_request.add_argument("--target", required=True, choices=LINUX_INSTALLER_DOMAINS)

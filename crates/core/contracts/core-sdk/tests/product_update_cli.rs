@@ -11,19 +11,20 @@ use core_wire::updates::{CHECK_PATH, CHECK_VERSION_ACCESS_PATH, FEATURE, INSTALL
 use serde_json::{Value, json};
 use std::{
     net::SocketAddr,
-    process::{Command, Output},
+    process::Output,
     sync::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
     time::Duration,
 };
-use tokio::{net::TcpListener, task::JoinHandle};
+use tokio::{net::TcpListener, process::Command, task::JoinHandle};
 
 const TOKEN: &str = "product-update-cli-fixture";
 const STATUS: &str = "/api/v1/status";
 const MAINTENANCE: &str = "/api/v1/admin/maintenance";
 const LOGOUT: &str = "/api/v1/auth/logout";
+const EMERGENCY_REVOKE: &str = "/api/v1/plugins/fixture/emergency-revoke";
 
 #[tokio::test]
 async fn ordinary_command_checks_before_dispatch_and_keeps_stdout_as_json() {
@@ -238,6 +239,35 @@ async fn update_recovery_bypasses_admission_while_explicit_install_only_checks_a
 }
 
 #[tokio::test]
+async fn emergency_revocation_bypasses_admission_and_update_checks() {
+    let fixture = Fixture::start_with_access(
+        Check::Reply(offer("4.0.0", false)),
+        Check::Reply(denial(true)),
+        true,
+    )
+    .await;
+    let output = fixture
+        .cli(
+            None,
+            &[
+                "plugin",
+                "emergency-revoke",
+                "fixture",
+                "1.0.0",
+                &"a".repeat(64),
+                "--reason",
+                "compromised fixture",
+                "--confirm",
+            ],
+        )
+        .await;
+    assert!(output.status.success(), "{output:?}");
+    let receipt: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(receipt["status"], "revoked");
+    assert_eq!(fixture.calls(), [EMERGENCY_REVOKE]);
+}
+
+#[tokio::test]
 async fn launcher_authenticated_operator_command_also_gets_the_notice() {
     let fixture = Fixture::start(Check::Reply(offer("1.0.0", true)), true).await;
     let output = fixture.cli(None, &["maintenance", "status"]).await;
@@ -369,6 +399,19 @@ impl Fixture {
                 ),
             )
             .route(
+                EMERGENCY_REVOKE,
+                post(
+                    |State(state): State<Arc<StateData>>, headers: HeaderMap| async move {
+                        state.record(&headers, EMERGENCY_REVOKE);
+                        Json(json!({
+                            "plugin_id":"fixture", "version":"1.0.0",
+                            "package_sha256":"a".repeat(64),
+                            "revoked_at_unix_seconds":1, "status":"revoked"
+                        }))
+                    },
+                ),
+            )
+            .route(
                 STATUS,
                 get(
                     |State(state): State<Arc<StateData>>, headers: HeaderMap| async move {
@@ -426,9 +469,7 @@ impl Fixture {
         if let Some(entrypoint) = entrypoint {
             command.env("CODEAGENT3_ENTRYPOINT", entrypoint);
         }
-        tokio::task::spawn_blocking(move || command.output().unwrap())
-            .await
-            .unwrap()
+        command.kill_on_drop(true).output().await.unwrap()
     }
 }
 

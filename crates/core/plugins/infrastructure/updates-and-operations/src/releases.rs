@@ -213,6 +213,9 @@ impl ReleaseQueryRuntime {
         let mut offers = self.offers.lock().await;
         self.ensure_profile(profile)?;
         if offers.profile_revision != profile.revision {
+            if let Some(online) = &self.online {
+                online.retire_profile(offers.profile_revision).await?;
+            }
             *offers = OfferState {
                 profile_revision: profile.revision,
                 ..OfferState::default()
@@ -221,6 +224,9 @@ impl ReleaseQueryRuntime {
                 online.observe_force(None).await?;
             }
             self.ensure_profile(profile)?;
+        }
+        if let Some(online) = &self.online {
+            online.observe_profile(profile.revision).await;
         }
         Ok(offers)
     }
@@ -236,14 +242,16 @@ impl ReleaseQueryRuntime {
         let mut changes = source.subscribe();
         tokio::select! {
             biased;
-            _ = changes.wait_for(|current| current.revision != profile.revision) => {
-                Err(UpdateError::OfferChanged)
-            }
+            _ = changes.wait_for(|current| current.revision != profile.revision) => true,
             result = action => {
                 self.ensure_profile(profile)?;
-                Ok(result)
+                return Ok(result);
             }
+        };
+        if let Some(online) = &self.online {
+            online.retire_profile(profile.revision).await?;
         }
+        Err(UpdateError::OfferChanged)
     }
 
     async fn query_offer(
@@ -262,6 +270,16 @@ impl ReleaseQueryRuntime {
             .map(|rule| rule.selection(&self.config))
             .unwrap_or_default();
         check.force_update_cleared = decision.cleared;
+        if check.force_update_cleared
+            && cached.as_ref().is_some_and(|cached| {
+                cached
+                    .offer
+                    .as_ref()
+                    .is_some_and(|offer| offer.kind == UpdateKind::Forced)
+            })
+        {
+            *cached = None;
+        }
         let directed = decision.target;
         if let Some(online) = &self.online {
             if force.is_ok() {
@@ -290,7 +308,12 @@ impl ReleaseQueryRuntime {
             *cached = Some(CachedOffer::new(check.offer.clone()));
             return Ok(check);
         }
-        let Some(mode) = mode else { return Ok(check) };
+        let Some(mode) = mode else {
+            return match force {
+                Err(error) => Err(error),
+                Ok(_) => Ok(check),
+            };
+        };
         if matches!(mode, OfferMode::Silent)
             && rule.is_some_and(|rule| rule.disable_deadline().is_some())
         {
@@ -515,21 +538,30 @@ impl ReleaseQueryRuntime {
         if let Some(receipt) = online.accepted_build(package)? {
             return Ok(receipt);
         }
-        let mut attempt = online.begin(operation, selected).await?;
+        let mut attempt = online.begin(operation, selected, profile.revision).await?;
         let download = self
-            .while_running(async {
-                tokio::select! {
-                    biased;
-                    () = attempt.superseded() => Err(UpdateError::OfferChanged),
-                    result = online.fetch(&self.transport, package.clone(), None, None, progress) => result,
-                }
-            })
-            .await;
+            .while_profile_current(
+                profile,
+                self.while_running(async {
+                    tokio::select! {
+                        biased;
+                        () = attempt.superseded() => Err(UpdateError::OfferChanged),
+                        result = online.fetch(&self.transport, package.clone(), None, None, progress) => result,
+                    }
+                }),
+            )
+            .await?;
         let result = match download {
-            Ok(artifact) => online.stage(artifact, &mut attempt).await,
+            Ok(artifact) => self
+                .while_profile_current(profile, online.stage(artifact, &mut attempt))
+                .await
+                .and_then(|result| result),
             Err(error) => Err(error),
         };
-        online.finish(operation, attempt, result).await
+        let result = online.finish(operation, attempt, result).await;
+        self.ensure_profile(profile)?;
+        online.ensure_current(operation, selected).await?;
+        result
     }
 
     async fn prepare_with_fallback(
@@ -826,9 +858,12 @@ impl UpdateFacade for ReleaseQueryRuntime {
                     |done, total| emit_progress(&sender, done, total),
                 )
                 .await?;
-            online
-                .request_restart(&operation, &offer.package, receipt)
-                .await
+            runtime
+                .while_profile_current(
+                    &profile,
+                    online.request_restart(&operation, &offer.package, profile.revision, receipt),
+                )
+                .await?
         })
     }
 
@@ -859,9 +894,13 @@ impl UpdateFacade for ReleaseQueryRuntime {
                     })
                     .await?;
                 runtime.ensure_profile(&profile)?;
-                let mut attempt = online.begin(&operation, &package).await?;
-                let result = online.stage(artifact, &mut attempt).await;
+                let mut attempt = online.begin(&operation, &package, profile.revision).await?;
+                let result = runtime
+                    .while_profile_current(&profile, online.stage(artifact, &mut attempt))
+                    .await
+                    .and_then(|result| result);
                 let result = online.finish(&operation, attempt, result).await;
+                runtime.ensure_profile(&profile)?;
                 let receipt = runtime
                     .prepare_legacy_fallback(
                         online,
@@ -872,7 +911,12 @@ impl UpdateFacade for ReleaseQueryRuntime {
                         |_, _| {},
                     )
                     .await?;
-                online.request_restart(&operation, &package, receipt).await
+                runtime
+                    .while_profile_current(
+                        &profile,
+                        online.request_restart(&operation, &package, profile.revision, receipt),
+                    )
+                    .await?
             })
             .await
             .map_err(|_| UpdateError::StageFailed)?

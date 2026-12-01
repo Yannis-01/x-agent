@@ -17,7 +17,7 @@ mod stream;
 use command::{Command, Startup};
 use core_contracts::SessionId;
 use core_sdk::{Client, ClientError};
-use product_update::{POLL_INTERVAL, Updates, background_check};
+use product_update::{POLL_INTERVAL, Updates, background_check_with_admission};
 use screen::Screen;
 use std::{
     env,
@@ -28,7 +28,7 @@ use std::{
 };
 use stream::{Follower, Update};
 use tokio::{
-    sync::mpsc,
+    sync::{Notify, mpsc},
     time::{Instant, MissedTickBehavior, interval_at},
 };
 
@@ -143,13 +143,15 @@ async fn interact(
 ) -> Result<ExitCode> {
     let mut notifications = start_inbox(&client);
     let mut update_check = None::<std::pin::Pin<Box<_>>>;
+    let mut admission_pending = false;
+    let mut admission_ready = None::<std::sync::Arc<Notify>>;
     let mut version_poll = interval_at(Instant::now() + POLL_INTERVAL, POLL_INTERVAL);
     version_poll.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut client = Some(client);
     loop {
         tokio::select! {
             _ = version_poll.tick(), if update_check.is_none() && !product_updates.has_dialog() && client.is_some() => {
-                update_check = client.as_ref().and_then(|client| background_check(client, false)).map(Box::pin);
+                update_check = client.as_ref().and_then(|client| background_check_with_admission(client, false, None)).map(Box::pin);
             }
             check = async {
                 match &mut update_check {
@@ -161,6 +163,15 @@ async fn interact(
                 if let Some(exit) = product_updates.observe(check, screen.output_mut())? {
                     return Ok(exit);
                 }
+            }
+            _ = async {
+                match &mut admission_ready {
+                    Some(ready) => ready.notified().await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                admission_pending = false;
+                admission_ready = None;
             }
             update = async {
                 match &mut notifications {
@@ -180,7 +191,14 @@ async fn interact(
                     observe_inbox_update(screen, update)?;
                 }
                 if !screen.in_maintenance() {
-                    let line = line?;
+                    let line: String = line?;
+                    if admission_pending
+                        && !matches!(line.trim(), "/quit" | "2" | "n" | "N" | "\u{1b}")
+                    {
+                        screen.line("正在检查版本准入，请稍后重试。")?;
+                        screen.flush()?;
+                        continue;
+                    }
                     if product_updates.has_dialog() {
                         if let Some(code) = product_updates.respond(client.as_ref(), screen.output_mut(), &line, input).await? {
                             return Ok(code);
@@ -196,6 +214,11 @@ async fn interact(
                                 screen.flush()?;
                                 continue;
                             };
+                            if admission_pending {
+                                screen.line("正在检查版本准入，请稍后重试。")?;
+                                screen.flush()?;
+                                continue;
+                            }
                             let show_staged = matches!(&command, Command::Status);
                             let result = match command {
                                 Command::Update(action) => {
@@ -236,6 +259,8 @@ async fn interact(
                     client = None;
                     notifications = None;
                     update_check = None;
+                    admission_pending = false;
+                    admission_ready = None;
                     product_updates.disconnected();
                     screen.clear_connection_pins();
                     screen.clear_live()?;
@@ -246,11 +271,6 @@ async fn interact(
                     return Ok(ExitCode::SUCCESS);
                 },
                 Some(Update::Reconnected { client: refreshed, snapshot, reset_projection }) => {
-                    if let Some(check) = background_check(&refreshed, true)
-                        && let Some(exit) = product_updates.observe(check.await, screen.output_mut())?
-                    {
-                        return Ok(exit);
-                    }
                     version_poll.reset();
                     if reset_projection {
                         screen.restore(&refreshed, &snapshot).await?;
@@ -259,8 +279,16 @@ async fn interact(
                         screen.observe_session_snapshot(&snapshot);
                     }
                     notifications = start_inbox(&refreshed);
+                    let ready = std::sync::Arc::new(Notify::new());
+                    let reconnect_check =
+                        background_check_with_admission(&refreshed, true, Some(ready.clone()));
                     client = Some(*refreshed);
                     screen.line("已重新订阅。")?;
+                    if let Some(check) = reconnect_check {
+                        admission_pending = true;
+                        admission_ready = Some(ready);
+                        update_check = Some(Box::pin(check));
+                    }
                 }
                 Some(Update::Failed(error)) => {
                     screen.clear_live()?;

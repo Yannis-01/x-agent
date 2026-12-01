@@ -111,9 +111,21 @@ impl RemoteRelease {
             return Err(UpdateError::UnsupportedPackage);
         }
         let mut release = if kind == InstallerKind::Windows {
+            let signature = match signature {
+                Some(url) => Url::parse(url),
+                None if archive.query().is_none() => Url::parse(&format!("{archive}.sig")),
+                None => return Err(UpdateError::UnsupportedPackage),
+            }
+            .map_err(|_| UpdateError::UnsupportedPackage)?;
+            if !valid_url(&archive)
+                || !valid_url(&signature)
+                || (archive.scheme() == "https" && signature.scheme() != "https")
+            {
+                return Err(UpdateError::UnsupportedPackage);
+            }
             Self {
                 archive,
-                signature: None,
+                signature: Some(signature),
                 expected_digest,
                 selection,
                 installer: None,
@@ -183,8 +195,13 @@ impl RemoteRelease {
         #[cfg(windows)]
         let path = if self.installer == Some(InstallerKind::Windows) {
             tokio::task::spawn_blocking(move || {
-                crate::release_install::windows_installer::verify(&path, Some(&digest))
-                    .map_err(|_| UpdateError::VerifyFailed)?;
+                crate::release_install::windows_installer::verify(
+                    &path,
+                    &digest,
+                    &signature.ok_or(UpdateError::UnsupportedPackage)?,
+                    public_key,
+                )
+                .map_err(|_| UpdateError::VerifyFailed)?;
                 Ok(path)
             })
             .await
@@ -209,11 +226,19 @@ impl RemoteRelease {
         public_key: &[u8; 32],
     ) -> Result<DownloadedFormat, UpdateError> {
         #[cfg(windows)]
-        if self.installer == Some(InstallerKind::Windows) && signature.is_none() {
+        if self.installer == Some(InstallerKind::Windows) {
+            let signature = signature.ok_or(UpdateError::UnsupportedPackage)?;
+            crate::release_install::archive::verify_digest_signature(
+                b"codeagent.release-windows-installer.v1\0",
+                digest,
+                &signature,
+                public_key,
+            )
+            .map_err(|_| UpdateError::VerifyFailed)?;
             return Ok(DownloadedFormat::Installer {
                 kind: InstallerKind::Windows,
                 build_time: self.build_time.clone(),
-                signature: None,
+                signature: Some(signature),
             });
         }
         let signature = signature.ok_or(UpdateError::UnsupportedPackage)?;

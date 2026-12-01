@@ -21,8 +21,11 @@ from release_tls import fixture_release_tls  # noqa: E402
 FIXTURE_VERSION = "1.2605.04.01"
 
 
-def run(*command):
-    subprocess.run(command, check=True, cwd=ROOT)
+def run(*command, timeout=60, stage="release fixture"):
+    try:
+        subprocess.run(command, check=True, cwd=ROOT, timeout=timeout)
+    except subprocess.TimeoutExpired as error:
+        raise RuntimeError(f"{stage} timed out after {timeout} seconds") from error
 
 
 def fixture_plugin(root, private_key, offline):
@@ -75,7 +78,7 @@ def fixture_first_install(root, archive, signature, expected_version):
     updater.chmod(0o700)
     release_root = root / "Installed CodeAgent"
     run(updater, "install", "--root", release_root, "--archive", archive, "--signature", signature,
-        "--public-key", PUBLIC)
+        "--public-key", PUBLIC, timeout=60, stage="first product installation")
     installed = release_root / "bin"
     root_variables = {"CODEAGENT_RELEASE_ROOT", "CODEAGENTCLI_INSTALL_DIR", "CLI_INSTALL_DIR"}
     environment = {name: value for name, value in os.environ.items() if name.upper() not in root_variables}

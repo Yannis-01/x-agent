@@ -392,7 +392,7 @@ SQLite 基准使用真实临时文件库和业务写入入口。分别记录单 
 在干净的 Git 工作区使用 Python 3.11 或更高版本、Rust stable 与 OpenSSL 3 构建和签名。可通过 `CODEAGENT_OPENSSL` 指定 OpenSSL 3 的可执行文件。`plugin-public-keys.json` 是数组，每项包含 `key_id` 和 `public_key_hex`。发行签名的私钥由发布者保管，验证者通过受信任渠道单独获取对应公钥。命令中的输出目录为示例，现有同名制品需要先移走。
 
 ```text
-python -B scripts/release.py build --plugin-public-keys ../release-keys/plugin-public-keys.json --output ../release-dist/codeagent.zip
+python -B scripts/release.py build --plugin-public-keys ../release-keys/plugin-public-keys.json --expires-at 2027-06-30T00:00:00Z --output ../release-dist/codeagent.zip
 python -B scripts/release.py signature-request --archive ../release-dist/codeagent.zip --output ../release-dist/codeagent.signing-message
 python -B scripts/release.py sign --archive ../release-dist/codeagent.zip --private-key ../release-keys/release-private.pem --public-key ../release-keys/release-public.pem --signature ../release-dist/codeagent.zip.sig
 python -B scripts/release.py verify --archive ../release-dist/codeagent.zip --public-key ../release-keys/release-public.pem --signature ../release-dist/codeagent.zip.sig --smoke
@@ -437,6 +437,8 @@ codeagent-launcher --root <安装目录> -- --data-dir <服务数据目录>
 
 新安装的 `updates/update-state.json` 使用扁平的 `snake_case` 字段，例如 `candidate_version`、`confirmed_version` 和 `generation`。`status` 与 `diagnose` 按安装的状态文件格式输出状态。`updates/update-state-witness.json` 保存执行器写入记录的摘要和回滚信息。执行器保留已经发布的状态摘要，写入下一条状态时被中断也能接着读取原状态。外部协调器可以把 `FAILED` 或 `ROLLED_BACK` 重置为 `IDLE` 并保留 `generation` 与 `failure_count`。已有 Rust 安装继续使用其已写入的嵌套格式，兼容安装目录里的旧版启动器与更新器。
 
+新归档暂存记录同时保存已验证的 SHA-256 和清单要求，强制规则提供摘要时必须与暂存摘要一致。激活前要求对应清单存在且未过期；缺少这类持久化证据的历史状态仍按旧版兼容流程处理。
+
 `updates/update-checkpoint.json` 在切换前记录代次与回滚指针。损坏的状态文件可在诊断中以 `IDLE` 查看。下一次启动依据检查点完成回滚，保留代次并恢复可启动版本。没有检查点的历史安装遇到状态损坏时会先探测当前版本，探测失败时回退到已完成的上一版。
 
 可读取旧版指针的短 Git 提交和旧状态文件的代次、失败次数。版本目录始终从本机安装根推导。缺少执行器记录的旧版暂存文件保留，候选需要从签名包重新准备。
@@ -457,7 +459,7 @@ codeagent-launcher --root <安装目录> -- --data-dir <服务数据目录>
 
 配置目录和安装根分开时，配置目录的 `updates/update-state.json` 接收扁平状态，供旧编排器轮询。安装根的状态和检查点控制下载、切换与回滚。启动器根据已登记的关联补发状态，因此配置目录临时不可用时，启动器仍可完成激活。旧编排器可以提交同代次、同失败计数的 `IDLE` 确认，清除已处理的 `FAILED` 或 `ROLLED_BACK` 状态。一个状态路径同时只归属一个安装根。配置目录可用时，卸载会清理它写入的状态，保留配置目录中的用户数据。
 
-Windows 旧版 `Windows` 安装器和 `NSIS` 类型可经历史任务或在线更新暂存。准备阶段核对 PE 文件头及 Authenticode 证书链，记录整个文件的 SHA-256。完整包准备失败时，手动更新和静默调度都可从发布目录匹配同版本、同渠道且提交一致的旧安装器。完整包返回无需更新时直接结束。静默调度首先选择完整包，暂存的旧安装器在启动器重启时执行。
+Windows 旧版 `Windows` 安装器和 `NSIS` 类型可经历史任务或在线更新暂存。发布目录必须提供分离的 Ed25519 签名，签名域为 `codeagent.release-windows-installer.v1`，签名载荷绑定整个安装器的 SHA-256。准备和执行阶段都验证产品签名、PE 文件头及 Authenticode 证书链，旧任务缺少摘要或产品签名时拒绝暂存。完整包准备失败时，手动更新和静默调度都可从发布目录匹配同版本、同渠道且提交一致的旧安装器。完整包返回无需更新时直接结束。静默调度首先选择完整包，暂存的旧安装器在启动器重启时执行。
 
 Windows 启动器复验已暂存文件，保存当前与回滚指针，再以 `/S` 和本地安装根启动 NSIS。若 Windows 要求提权，交互会话会显示系统 UAC 提示。用户取消时记录 `windows_installer_elevation_cancelled`，会话 0 中需要额外提权时记录 `windows_installer_elevation_requires_interactive_session`。两种情况都会恢复原有两份指针。 [Microsoft Authenticode 文件验证](https://learn.microsoft.com/en-us/windows/win32/seccrypto/example-c-program--verifying-the-signature-of-a-pe-file) [Windows Shell 启动方式](https://learn.microsoft.com/en-us/windows/win32/shell/launch) [NSIS 命令行参数](https://nsis.sourceforge.io/Docs/Chapter3.html)
 
@@ -469,6 +471,7 @@ Linux 的 `Linux_x64` 和 `Linux_arm64` 旧安装器可经历史任务或在线�
 
 ```text
 python -B scripts/release.py installer-signature-request --installer setup.run --target aarch64-unknown-linux-gnu --output setup.signing-message
+python -B scripts/release.py installer-signature-request --installer setup.exe --target x86_64-pc-windows-msvc --output setup.signing-message
 openssl pkeyutl -sign -rawin -inkey release-private.pem -in setup.signing-message -out setup.run.sig
 ```
 
@@ -480,7 +483,7 @@ openssl pkeyutl -sign -rawin -inkey release-private.pem -in setup.signing-messag
 
 `codeagent-client update check` 查看可用版本，`update prepare` 下载并暂存，`update --force` 直接应用。TUI 登录后检查更新，随后每 5 分钟查新。使用 `/update` 打开普通更新确认，`/update check` 只查新，`/update --force` 或 `/update apply` 直接安装可选更新，`/update prepare` 下载并暂存。
 
-标准入口的 `codeagent-client` 在执行普通子命令前复查版本准入，再查新。两项检查总共最多等待一秒，准入查询最多占用 500 毫秒。明确拒绝时直接把回退提示写到 stderr 并返回。查询故障时继续查新和执行命令。更新、停用与暂存提示写到 stderr，stdout 输出业务命令结果。前置 `--disable-update` 使用 `GET /api/v2/update/check?forceOnly=true`，Core 只检查强制规则并保留已有的普通更新目标。旧版 Core 仍按自身策略查询，客户端按开关过滤普通提示。
+标准入口的 `codeagent-client` 在执行普通子命令前复查版本准入，再查新。两项检查总共最多等待一秒，准入查询最多占用 500 毫秒。明确拒绝时直接把回退提示写到 stderr 并返回。查询故障时继续查新和执行命令。更新、停用与暂存提示写到 stderr，stdout 输出业务命令结果。`plugin emergency-revoke` 属于恢复命令，不经过版本准入或查新。前置 `--disable-update` 使用 `GET /api/v2/update/check?forceOnly=true`，Core 只检查强制规则并保留已有的普通更新目标。旧版 Core 仍按自身策略查询，客户端按开关过滤普通提示。
 
 `update` 与 `upgrade` 保留自助恢复入口，跳过启动准入。显式 `install` 只做准入检查。浏览器引导和凭据命令可以通过认证入口继续恢复访问。帮助、版本输出和自定义 `CODEAGENT3_ENTRYPOINT` 跳过启动检查。使用显式启动器凭据的运维命令也执行启动检查。
 

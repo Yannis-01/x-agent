@@ -319,6 +319,8 @@ impl ReleaseInstall {
             &target_build,
             expected.legacy_build_time,
         )?;
+        state.candidate_sha256 = expected.sha256.map(str::to_owned);
+        state.manifest_required = true;
         self.advance(state, Phase::Staged)?;
         Ok(PrepareOutcome::Staged)
     }
@@ -421,9 +423,11 @@ impl ReleaseInstall {
             self.save(&state)?;
             return Ok(ActivationOutcome::RolledBack);
         };
-        if let Err(error) =
-            archive::check_staged_manifest(&self.version_dir(&candidate), &candidate)
-        {
+        if let Err(error) = archive::check_staged_manifest(
+            &self.version_dir(&candidate),
+            &candidate,
+            state.manifest_required,
+        ) {
             state.fail(if archive::is_expired(&error) {
                 "release_archive_expired"
             } else {

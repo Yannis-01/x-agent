@@ -160,12 +160,8 @@ impl ReleaseInstall {
         let archive = parse_asset_url(&task.download_url)?;
         let digest = task.sha256.as_deref().map(decode_hex::<32>).transpose()?;
         let installer = legacy_installer_kind(archive.path(), &task.package_type);
+        #[cfg(not(windows))]
         if installer == Some(InstallerKind::Windows) {
-            #[cfg(windows)]
-            return task
-                .prepare_windows_installer(self, state, archive, digest, selection)
-                .await;
-            #[cfg(not(windows))]
             return Err(invalid("the legacy task requires a Windows installer"));
         }
         if staged
@@ -181,7 +177,7 @@ impl ReleaseInstall {
             ));
         }
 
-        if archive.path().to_ascii_lowercase().ends_with(".exe") {
+        if installer.is_none() && archive.path().to_ascii_lowercase().ends_with(".exe") {
             return Err(invalid(
                 "the legacy task does not identify a supported installer",
             ));
@@ -194,8 +190,21 @@ impl ReleaseInstall {
         let mut artifact = task
             .artifact(self, archive, digest, &selection, &public_key, installer)
             .await?;
-        #[cfg(target_os = "linux")]
+        #[cfg(any(windows, target_os = "linux"))]
         if let Some(kind) = installer {
+            #[cfg(windows)]
+            return self.stage_installer(
+                state,
+                InstallerInput {
+                    kind,
+                    target: selection,
+                    build_time: task.candidate_build_time,
+                    expected: digest,
+                    signature: Some(artifact.signature),
+                },
+                artifact.file,
+            );
+            #[cfg(target_os = "linux")]
             use std::io::Seek;
             let executable = super::linux_installer::has_installer_header(&mut artifact.file)?;
             artifact.file.rewind()?;
@@ -312,65 +321,6 @@ impl LegacyTask {
             signature,
             _download: Some(downloaded.path),
         })
-    }
-
-    #[cfg(windows)]
-    async fn prepare_windows_installer(
-        self,
-        install: &ReleaseInstall,
-        state: &mut Status,
-        url: Url,
-        digest: Option<[u8; 32]>,
-        selection: ReleaseSelection,
-    ) -> io::Result<PrepareOutcome> {
-        if state.state != Phase::Staged {
-            install.advance(state, Phase::Downloading)?;
-        }
-        let build_time = self.candidate_build_time;
-        if let Some(path) = self.local_path {
-            if !path.is_absolute() {
-                return Err(invalid("predownloaded installer path must be absolute"));
-            }
-            let source = open_regular(&path)?;
-            return install.stage_installer(
-                state,
-                InstallerInput {
-                    kind: InstallerKind::Windows,
-                    target: selection,
-                    build_time,
-                    expected: digest,
-                    signature: None,
-                },
-                source,
-            );
-        }
-
-        let backend = ReleaseBackend::new()?;
-        let directory = install.download_directory()?;
-        let artifact = RemoteRelease::from_installer(
-            url,
-            InstallerKind::Windows,
-            None,
-            digest,
-            selection,
-            None,
-        )
-        .map_err(transfer_error)?
-        .fetch(&backend, &directory, None, &[0; 32], |_, _| {})
-        .await
-        .map_err(transfer_error)?;
-        let source = open_regular(&artifact.path)?;
-        install.stage_installer(
-            state,
-            InstallerInput {
-                kind: InstallerKind::Windows,
-                target: artifact.selection,
-                build_time,
-                expected: Some(artifact.digest),
-                signature: None,
-            },
-            source,
-        )
     }
 
     async fn remote(

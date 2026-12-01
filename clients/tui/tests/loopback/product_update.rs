@@ -7,6 +7,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
+use futures_util::StreamExt;
 use serde_json::{Value, json};
 use std::{
     net::SocketAddr,
@@ -51,7 +52,10 @@ struct Catalog {
     confirmed_apply: bool,
     offer_id: Mutex<String>,
     version: Mutex<String>,
+    staged_version: Mutex<Option<String>>,
     snapshots: AtomicUsize,
+    stream_requests: AtomicUsize,
+    close_first_stream: AtomicBool,
     downloads: Mutex<Vec<Value>>,
     installs: AtomicUsize,
     applications: Mutex<Vec<Value>>,
@@ -61,6 +65,9 @@ struct Catalog {
     hold_apply: AtomicBool,
     held_download: Notify,
     release_download: Notify,
+    hold_access: AtomicBool,
+    access_waiting: Notify,
+    release_access: Notify,
 }
 
 #[tokio::test]
@@ -142,6 +149,32 @@ async fn confirmed_withdrawal_releases_a_modal_that_ambiguous_checks_preserve() 
     terminal.send("/quit");
     assert_eq!(exit_code(&mut terminal).await, 0);
     server.abort();
+}
+
+#[tokio::test]
+async fn unrelated_or_matching_staged_build_resolves_the_forced_dialog_correctly() {
+    for (staged, expected, exit) in [
+        ("4.0.0", "无法确认强制更新状态", 1),
+        (TARGET, "fixture subscribed", 0),
+    ] {
+        let (address, catalog, server) = serve(Offer::Forced, 0, 0).await;
+        let mut terminal = Terminal::start(address, "fixture");
+        terminal.read("请选择").await;
+        *catalog.offer.lock().unwrap() = Offer::Undetermined;
+        *catalog.staged_version.lock().unwrap() = Some(staged.into());
+        terminal.send("1");
+        if exit == 0 {
+            assert_eq!(exit_code(&mut terminal).await, exit);
+        } else {
+            terminal.read(expected).await;
+            assert!(terminal.read("请选择").await.contains("退出应用"));
+            terminal.send("/quit");
+            assert_eq!(exit_code(&mut terminal).await, exit);
+        }
+        assert!(catalog.downloads.lock().unwrap().is_empty());
+        assert!(catalog.applications.lock().unwrap().is_empty());
+        server.abort();
+    }
 }
 
 #[tokio::test]
@@ -293,6 +326,38 @@ async fn direct_apply_passes_the_offer_id_and_uses_the_streamed_restart_receipt(
 }
 
 #[tokio::test]
+async fn direct_apply_updates_the_staged_status_without_another_catalog_check() {
+    let (address, catalog, server) = serve_with_apply(Offer::Optional, 0, 0, true).await;
+    let mut terminal = Terminal::start(address, "fixture");
+    terminal.read("已订阅").await;
+    terminal.send("/update apply");
+    terminal.read("fixture application complete").await;
+    terminal.send("/status");
+    assert!(terminal.read("版本 2.0.0 已暂存").await.contains("2.0.0"));
+    assert_eq!(catalog.applications.lock().unwrap().len(), 1);
+    terminal.send("/quit");
+    assert_eq!(exit_code(&mut terminal).await, 0);
+    server.abort();
+}
+
+#[tokio::test]
+async fn reconnect_admission_check_does_not_block_quit() {
+    let (address, catalog, server) = serve(Offer::Optional, 0, 0).await;
+    catalog.close_first_stream.store(true, Ordering::SeqCst);
+    let mut terminal = Terminal::start(address, "fixture");
+    terminal.read("已订阅").await;
+    catalog.hold_access.store(true, Ordering::SeqCst);
+    timeout(Duration::from_secs(5), catalog.access_waiting.notified())
+        .await
+        .unwrap();
+    terminal.read("已重新订阅").await;
+    terminal.send("/quit");
+    assert_eq!(exit_code(&mut terminal).await, 0);
+    assert!(catalog.snapshots.load(Ordering::SeqCst) >= 2);
+    server.abort();
+}
+
+#[tokio::test]
 async fn direct_apply_requires_confirmation_when_the_offer_changes() {
     let (address, catalog, server) = serve_with_apply(Offer::Optional, 0, 0, true).await;
     catalog.hold_apply.store(true, Ordering::SeqCst);
@@ -375,7 +440,10 @@ async fn serve_with_apply(
         confirmed_apply,
         offer_id: Mutex::new("f".repeat(64)),
         version: Mutex::new(TARGET.into()),
+        staged_version: Mutex::new(None),
         snapshots: AtomicUsize::new(0),
+        stream_requests: AtomicUsize::new(0),
+        close_first_stream: AtomicBool::new(false),
         downloads: Mutex::new(Vec::new()),
         installs: AtomicUsize::new(0),
         applications: Mutex::new(Vec::new()),
@@ -385,6 +453,9 @@ async fn serve_with_apply(
         hold_apply: AtomicBool::new(false),
         held_download: Notify::new(),
         release_download: Notify::new(),
+        hold_access: AtomicBool::new(false),
+        access_waiting: Notify::new(),
+        release_access: Notify::new(),
     });
     let router = Router::new()
         .route(
@@ -402,6 +473,15 @@ async fn serve_with_apply(
             }),
         )
         .route("/api/v1/sessions/fixture/snapshot", get(snapshot))
+        .route(
+            "/api/v1/status",
+            get(|| async {
+                Json(json!({
+                    "status":"ready", "active_sessions":0,
+                    "last_successful_full_backup_unix_seconds":null
+                }))
+            }),
+        )
         .route("/api/v1/sessions/fixture/events/stream", get(events))
         .route("/api/v2/update/check", get(check))
         .route("/api/v2/update/check-version-access", get(version_access))
@@ -416,6 +496,10 @@ async fn serve_with_apply(
 }
 
 async fn version_access(State(catalog): State<Arc<Catalog>>) -> Response {
+    if catalog.hold_access.load(Ordering::SeqCst) {
+        catalog.access_waiting.notify_one();
+        catalog.release_access.notified().await;
+    }
     match *catalog.access.lock().unwrap() {
         Access::Allowed => Json(json!({"code": 200, "data": {"allowed": true}})).into_response(),
         Access::Denied => Json(json!({
@@ -441,12 +525,17 @@ async fn snapshot(State(catalog): State<Arc<Catalog>>) -> Json<Value> {
     Json(json!({"session_id":"fixture","state":"Active","state_version":0,"last_sequence":0}))
 }
 
-async fn events() -> Response {
+async fn events(State(catalog): State<Arc<Catalog>>) -> Response {
+    let first = catalog.stream_requests.fetch_add(1, Ordering::SeqCst) == 0;
     Response::builder()
         .header(header::CONTENT_TYPE, "text/event-stream")
-        .body(Body::from_stream(futures_util::stream::pending::<
-            Result<&'static str, std::io::Error>,
-        >()))
+        .body(Body::from_stream(
+            if first && catalog.close_first_stream.load(Ordering::SeqCst) {
+                futures_util::stream::empty::<Result<&'static str, std::io::Error>>().boxed()
+            } else {
+                futures_util::stream::pending::<Result<&'static str, std::io::Error>>().boxed()
+            },
+        ))
         .unwrap()
 }
 
@@ -457,17 +546,20 @@ async fn check(State(catalog): State<Arc<Catalog>>) -> Json<Value> {
     }
     if matches!(offer, Offer::Withdrawn | Offer::Undetermined) {
         let mut response = json!({"offer":null, "currentVersion":"1.0.0"});
+        response["stagedVersion"] = json!(*catalog.staged_version.lock().unwrap());
         if matches!(offer, Offer::Withdrawn) {
             response["forceUpdateCleared"] = json!(true);
         }
         return Json(response);
     }
     let version = catalog.version.lock().unwrap().clone();
+    let staged_version = catalog.staged_version.lock().unwrap().clone();
     Json(json!({
         "offer": null,
         "offerId": catalog.confirmed_apply.then(|| catalog.offer_id.lock().unwrap().clone()),
         "disabledAt": null,
         "currentVersion": "1.0.0",
+        "stagedVersion": staged_version,
         "version": version,
         "download_url": CANDIDATE_URL,
         "sha256": "a".repeat(64),

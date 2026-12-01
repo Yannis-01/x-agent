@@ -150,8 +150,7 @@ pub(super) fn run(action: Action, mut args: impl Iterator<Item = OsString>) -> i
     })?;
     if let Some(expected_root) = release_root
         && (!expected_root.is_absolute()
-            || registration.release_root.as_deref()
-                != Some(Path::new(&normalized_path(&expected_root)?)))
+            || !release_root_matches(&expected_root, registration.release_root.as_deref())?)
     {
         return Err(ownership::mismatch());
     }
@@ -283,18 +282,60 @@ fn install(
         binding.verify(data)?;
     }
     launch::provision(id)?;
-    if let Some(binding) = &binding {
-        // A retry can locate both receipts before the manager starts any process.
-        receipt.publish(&registration)?;
-        binding.bind(data)?;
+    let receipt_existed = receipt.load()?.is_some();
+    let binding_existed = binding
+        .as_ref()
+        .map(|binding| binding.data_directory())
+        .transpose()?
+        .flatten()
+        .is_some();
+    let mut receipt_published = receipt_existed;
+    let staged = (|| {
+        if let Some(binding) = &binding {
+            // A retry can locate both receipts before the manager starts any process.
+            receipt.publish(&registration)?;
+            receipt_published = true;
+            binding.bind(data)?;
+        }
+        manager.install(
+            &definition,
+            &registration.digest,
+            &native_command,
+            &native_query,
+        )
+    })();
+    if let Err(error) = staged {
+        // 平台已经采用本次定义时保留收据，供重试或卸载恢复；否则只撤销本次新建记录。
+        if manager
+            .verify_execution(&registration.digest, &native_query)
+            .is_ok()
+        {
+            receipt.publish(&registration)?;
+        } else {
+            if !binding_existed
+                && let Some(binding) = &binding
+                && let Err(cleanup) = binding.unbind(data)
+            {
+                eprintln!("failed to release new service binding: {cleanup}");
+            }
+            if !receipt_existed
+                && receipt_published
+                && let Err(cleanup) = receipt.remove(&registration)
+            {
+                eprintln!("failed to remove new service receipt: {cleanup}");
+            }
+        }
+        return Err(error);
     }
-    manager.install(
-        &definition,
-        &registration.digest,
-        &native_command,
-        &native_query,
-    )?;
     receipt.publish(&registration)
+}
+
+fn release_root_matches(expected: &Path, registered: Option<&Path>) -> io::Result<bool> {
+    match normalized_path(expected) {
+        Ok(actual) => Ok(registered == Some(Path::new(&actual))),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(registered == Some(expected)),
+        Err(error) => Err(error),
+    }
 }
 
 fn require_separate_directories(left: &str, right: &str) -> io::Result<()> {

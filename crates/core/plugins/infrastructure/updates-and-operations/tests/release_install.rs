@@ -103,6 +103,35 @@ fn only_the_signed_native_build_is_published_and_prepare_is_idempotent() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn staged_archive_missing_its_manifest_cannot_activate() {
+    let root = tempfile::tempdir().unwrap();
+    let install = ReleaseInstall::open(root.path()).unwrap();
+    let candidate = build("4.0.0", 'b');
+    stage(&install, &candidate, b"#!/bin/sh\nexit 0\n");
+    fs::remove_file(
+        root.path()
+            .join("versions")
+            .join(&candidate.version)
+            .join(&candidate.commit_id)
+            .join("release.json"),
+    )
+    .unwrap();
+
+    assert_eq!(
+        install.activate_pending().unwrap(),
+        ActivationOutcome::RolledBack
+    );
+    let status = install.status().unwrap();
+    assert_eq!(status.state, Phase::Failed);
+    assert_eq!(
+        status.last_failure_reason.as_deref(),
+        Some("invalid_staged_release_manifest")
+    );
+    assert!(install.current().unwrap().is_none());
+}
+
 #[test]
 fn signed_traversal_and_signed_wrong_platform_do_not_publish_any_files() {
     let root = tempfile::tempdir().unwrap();

@@ -3,6 +3,10 @@ use super::{Build, invalid, now};
 use serde::{Deserialize, Serialize};
 use std::io;
 
+#[cfg(test)]
+#[path = "../../tests/unit/release_install/journal/tests.rs"]
+mod tests;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum Phase {
@@ -29,6 +33,10 @@ pub enum Phase {
 pub struct Status {
     pub state: Phase,
     pub candidate: Option<Build>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) candidate_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) manifest_required: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) installer: Option<InstallerCandidate>,
     pub confirmed: Option<Build>,
@@ -103,6 +111,14 @@ impl Status {
         if self.staged_version() != Some(target.candidate_version.as_str()) {
             return false;
         }
+        if let Some(expected) = sha256
+            && !self
+                .candidate_sha256
+                .as_deref()
+                .is_some_and(|actual| actual.eq_ignore_ascii_case(expected))
+        {
+            return false;
+        }
         let commit = target.candidate_commit_id.as_deref();
         if let Some(build) = &self.candidate {
             return commit.is_some_and(|commit| same_commit(commit, &build.commit_id));
@@ -130,6 +146,8 @@ impl Status {
         self.advance_generation()?;
         self.confirmed = current;
         self.candidate = None;
+        self.candidate_sha256 = None;
+        self.manifest_required = false;
         self.installer = None;
         self.previous = None;
         self.prior_rollback = None;
@@ -159,6 +177,8 @@ impl Status {
         self.state = Phase::Idle;
         self.updated_at = now();
         self.ready_at = None;
+        self.candidate_sha256 = None;
+        self.manifest_required = false;
         Ok((self.candidate.take(), self.installer.take()))
     }
 

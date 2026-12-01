@@ -27,8 +27,8 @@ use windows_sys::Win32::{
         RemoteDesktop::ProcessIdToSessionId,
         SystemInformation::GetTickCount64,
         Threading::{
-            GetProcessId, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
-            PROCESS_SYNCHRONIZE, WaitForSingleObject,
+            GetExitCodeProcess, GetProcessId, GetProcessTimes, OpenProcess,
+            PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, WaitForSingleObject,
         },
     },
     UI::{
@@ -46,6 +46,8 @@ const HANDOFF_DELAY: Duration = Duration::from_secs(1);
 #[serde(deny_unknown_fields)]
 struct Elevation {
     uptime_ms: u64,
+    #[serde(default)]
+    boot_time: u64,
     process: Option<ProcessIdentity>,
 }
 
@@ -96,6 +98,7 @@ pub(super) fn run(
 
     let mut elevation = Elevation {
         uptime_ms: unsafe { GetTickCount64() },
+        boot_time: boot_session()?,
         process: None,
     };
     // Consent can outlive this launcher. Establish the recovery guard before asking the shell.
@@ -108,6 +111,7 @@ pub(super) fn run(
         return Err(error);
     }
     if launch.hProcess.is_null() {
+        fs::remove_file(&path)?;
         return Err(io::Error::other(
             "Windows did not return an elevated installer process",
         ));
@@ -130,7 +134,18 @@ pub(super) fn run(
         WAIT_OBJECT_0 => {
             // NSIS can still be settling after handoff. Activation checks its installed build.
             thread::sleep(HANDOFF_DELAY);
-            fs::remove_file(&path)
+            let mut exit_code = 0;
+            if unsafe { GetExitCodeProcess(handle, &mut exit_code) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let cleanup = fs::remove_file(&path);
+            if exit_code != 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("elevated Windows installer failed with exit code {exit_code}"),
+                ));
+            }
+            cleanup
         }
         WAIT_TIMEOUT => Err(io::Error::new(
             io::ErrorKind::TimedOut,
@@ -162,8 +177,12 @@ impl ReleaseInstall {
             }
             Record::Valid(elevation) => elevation,
         };
-        // Uptime decreasing proves that any installer from the previous boot has stopped.
-        if (unsafe { GetTickCount64() }) < elevation.uptime_ms {
+        let restarted = if elevation.boot_time == 0 {
+            (unsafe { GetTickCount64() }) < elevation.uptime_ms
+        } else {
+            elevation.boot_time != boot_session()?
+        };
+        if restarted {
             return fs::remove_file(path);
         }
         if let Some(process) = elevation.process
@@ -177,6 +196,16 @@ impl ReleaseInstall {
             "Windows installer elevation is pending; wait for the installer or restart Windows if the handoff was interrupted",
         ))
     }
+}
+
+fn boot_session() -> io::Result<u64> {
+    // The System process starts once per boot. Its creation time remains queryable after reboot.
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, 4) };
+    if process.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    let process = unsafe { OwnedHandle::from_raw_handle(process) };
+    process_creation_time(process.as_raw_handle())
 }
 
 impl ProcessIdentity {

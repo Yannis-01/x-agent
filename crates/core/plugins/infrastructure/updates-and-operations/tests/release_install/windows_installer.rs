@@ -1,7 +1,9 @@
 use codeagent_plugin_updates_and_operations::release_install::{
     ActivationOutcome, Build, Phase, ReleaseInstall,
 };
+use ed25519_dalek::{Signer, SigningKey};
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use std::{
     env,
     fs::{self, OpenOptions},
@@ -27,6 +29,7 @@ struct InstallerFixture {
     _temporary: tempfile::TempDir,
     root: PathBuf,
     install: ReleaseInstall,
+    public_key: String,
     old: Build,
     prior: Build,
 }
@@ -49,10 +52,12 @@ impl InstallerFixture {
             fs::write(root.join(name), serde_json::to_vec(build).unwrap()).unwrap();
         }
         fs::write(root.join("codeagent-windows-installer-fixture"), mode).unwrap();
+        let public_key = hex::encode(SigningKey::from_bytes(&[7; 32]).verifying_key().to_bytes());
         Self {
             _temporary: temporary,
             root,
             install,
+            public_key,
             old,
             prior,
         }
@@ -60,6 +65,13 @@ impl InstallerFixture {
 
     fn prepare(&self, installer: &Path) -> Output {
         let task = self.root.join("updates/update-task.json");
+        let digest: [u8; 32] = Sha256::digest(fs::read(installer).unwrap()).into();
+        let mut message = b"codeagent.release-windows-installer.v1\0".to_vec();
+        message.extend_from_slice(&digest);
+        let signature = SigningKey::from_bytes(&[7; 32]).sign(&message).to_bytes();
+        let mut signature_path = installer.as_os_str().to_owned();
+        signature_path.push(".sig");
+        fs::write(PathBuf::from(signature_path), signature).unwrap();
         fs::write(
             &task,
             serde_json::to_vec(&json!({
@@ -70,6 +82,7 @@ impl InstallerFixture {
                 "packageType": "Windows_NSIS",
                 "downloadUrl": "https://releases.invalid/legacy.exe",
                 "localPath": installer,
+                "sha256": hex::encode(digest),
             }))
             .unwrap(),
         )
@@ -78,6 +91,7 @@ impl InstallerFixture {
             .args(["prepare", "--root"])
             .arg(&self.root)
             .env("CODEAGENT3_CONFIG_DIR", &self.root)
+            .env("CODEAGENT_RELEASE_PUBLIC_KEY", &self.public_key)
             .env_remove("CODEAGENT_UPDATE_PACKAGE_TYPE")
             .output()
             .unwrap();
