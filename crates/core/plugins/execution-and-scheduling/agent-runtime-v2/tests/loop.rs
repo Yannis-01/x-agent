@@ -38,7 +38,7 @@ impl LoopExtension for Extension {
 async fn turns_finalize_once_and_continue_after_turn_end() {
     let ext = Arc::new(Extension::default());
     let factory = DefaultLoopFactory::default().with_extension(ext.clone());
-    let report = factory.create(input()).run().await;
+    let report = factory.create(input()).unwrap().run().await;
     assert_eq!(report.outcome, LoopOutcome::Completed);
     assert_eq!(report.turns.len(), 2);
     assert_ne!(report.turns[0].turn_id, report.turns[1].turn_id);
@@ -66,7 +66,8 @@ async fn max_turns_blocks_requested_continuation() {
             ..Default::default()
         })
         .with_extension(Arc::new(Extension::default()))
-        .create(input());
+        .create(input())
+        .unwrap();
     let r = handle.run().await;
     assert_eq!(r.stop_reason, Some(StopReason::MaxTurns));
     assert_eq!(r.turns.len(), 1);
@@ -93,6 +94,7 @@ async fn failed_model_runs_after_finalize_and_turn_end() {
     let r = EngineFactory::new(EmptyDelegates, Failure, EmptyDelegates)
         .with_extension(ext.clone())
         .create(input())
+        .unwrap()
         .run()
         .await;
     assert_eq!(r.outcome, LoopOutcome::Failed);
@@ -158,7 +160,8 @@ async fn abort_keeps_interrupting_until_every_cleanup_and_seals_once() {
             EmptyDelegates,
         )
         .with_extension(Arc::new(RegisterCleanup(cleanup.clone())))
-        .create(input()),
+        .create(input())
+        .unwrap(),
     );
     let running = handle.clone();
     let task = tokio::spawn(async move { running.run().await });
@@ -232,6 +235,7 @@ async fn tool_token_and_continuation_limits_retain_work_already_submitted() {
             .with_limits(limits)
             .with_extension(Arc::new(Extension::default()))
             .create(input())
+            .unwrap()
             .run()
             .await;
         assert_eq!(r.outcome, LoopOutcome::Stopped);
@@ -252,9 +256,12 @@ async fn deadline_cancels_an_inflight_delegate_before_reporting() {
         max_duration: Some(std::time::Duration::from_millis(10)),
         ..Default::default()
     });
-    let r = tokio::time::timeout(std::time::Duration::from_secs(3), f.create(input()).run())
-        .await
-        .unwrap();
+    let r = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        f.create(input()).unwrap().run(),
+    )
+    .await
+    .unwrap();
     assert_eq!(r.outcome, LoopOutcome::Stopped);
     assert_eq!(r.stop_reason, Some(StopReason::MaxDuration));
     assert!(r.turns[0].finalize_complete);
@@ -316,6 +323,7 @@ async fn context_limit_before_submission_can_recover_and_history_is_preserved() 
     .with_extension(Arc::new(Extension::default()))
     .with_extension(last.clone())
     .create(input())
+    .unwrap()
     .run()
     .await;
     assert_eq!(r.outcome, LoopOutcome::Completed);
@@ -350,6 +358,7 @@ async fn unknown_usage_and_exact_tool_limit_stop_after_finalize() {
     let r = EngineFactory::new(EmptyDelegates, UnknownUsage, EmptyDelegates)
         .with_extension(Arc::new(Extension::default()))
         .create(input())
+        .unwrap()
         .run()
         .await;
     assert_eq!(r.stop_reason, Some(StopReason::UnknownUsage));
@@ -361,6 +370,7 @@ async fn unknown_usage_and_exact_tool_limit_stop_after_finalize() {
             ..Default::default()
         })
         .create(input())
+        .unwrap()
         .run()
         .await;
     assert_eq!(r.stop_reason, Some(StopReason::MaxToolCalls));
@@ -392,6 +402,7 @@ async fn handler_after_and_finalize_errors_are_retained_in_order() {
         .with_extension(Arc::new(BrokenHooks))
         .with_extension(Arc::new(BrokenHooks))
         .create(input())
+        .unwrap()
         .run()
         .await;
     assert_eq!(r.outcome, LoopOutcome::Failed);
@@ -435,7 +446,8 @@ async fn accepted_abort_blocks_continuation_that_is_already_pending() {
     let handle = Arc::new(
         DefaultLoopFactory::default()
             .with_extension(extension.clone())
-            .create(input()),
+            .create(input())
+            .unwrap(),
     );
     let run = handle.clone();
     let task = tokio::spawn(async move { run.run().await });
@@ -450,4 +462,122 @@ async fn accepted_abort_blocks_continuation_that_is_already_pending() {
             .iter()
             .all(|decision| !decision.started_next_turn)
     );
+}
+#[derive(Default)]
+struct EndCleanup {
+    calls: std::sync::atomic::AtomicUsize,
+    completed: tokio::sync::Notify,
+}
+impl CleanupListener for EndCleanup {
+    fn cleanup<'a>(&'a self, _: &'a RunId) -> HookFuture<'a, ()> {
+        Box::pin(async move {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.completed.notify_one();
+            Err("end resource still in use".into())
+        })
+    }
+}
+#[derive(Default)]
+struct WaitingEnd {
+    started: tokio::sync::Notify,
+    cleanup: Arc<EndCleanup>,
+}
+impl LoopExtension for WaitingEnd {
+    fn turn_start<'a>(&'a self, ctx: &'a mut LoopContext) -> HookFuture<'a, ()> {
+        ctx.register_cleanup(self.cleanup.clone());
+        Box::pin(async { Ok(()) })
+    }
+    fn event<'a>(&'a self, event: LoopEvent, ctx: &'a LoopContext) -> HookFuture<'a, ()> {
+        Box::pin(async move {
+            if event == LoopEvent::LoopEnd {
+                self.started.notify_one();
+                ctx.cancelled().await;
+                self.cleanup.completed.notified().await;
+            }
+            Ok(())
+        })
+    }
+}
+async fn cancellation_in_loop_end(deadline: bool) {
+    let listener = Arc::new(WaitingEnd::default());
+    let limits = LoopLimits {
+        max_duration: deadline.then(|| std::time::Duration::from_millis(30)),
+        ..Default::default()
+    };
+    let handle = Arc::new(
+        DefaultLoopFactory::default()
+            .with_limits(limits)
+            .with_extension(listener.clone())
+            .create(input())
+            .unwrap(),
+    );
+    let run = handle.clone();
+    let task = tokio::spawn(async move { run.run().await });
+    listener.started.notified().await;
+    if !deadline {
+        assert_eq!(handle.abort(), AbortResult::Accepted);
+    }
+    let report = tokio::time::timeout(std::time::Duration::from_secs(2), task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        report.outcome,
+        if deadline {
+            LoopOutcome::Stopped
+        } else {
+            LoopOutcome::Interrupted
+        }
+    );
+    if deadline {
+        assert_eq!(report.stop_reason, Some(StopReason::MaxDuration));
+    }
+    assert!(report.cleanup.completed && !report.cleanup.safe_to_release);
+    assert_eq!(report.cleanup.errors.len(), 1);
+    assert_eq!(
+        listener
+            .cleanup
+            .calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+    assert_eq!(handle.status(), LoopStatus::Idle);
+}
+#[tokio::test]
+async fn late_abort_in_loop_end_waits_for_registered_cleanup() {
+    cancellation_in_loop_end(false).await;
+}
+#[tokio::test]
+async fn late_deadline_in_loop_end_waits_for_registered_cleanup() {
+    cancellation_in_loop_end(true).await;
+}
+
+struct ObserveSettled;
+impl LoopExtension for ObserveSettled {
+    fn turn_end<'a>(&'a self, ctx: &'a mut LoopContext) -> HookFuture<'a, ()> {
+        assert!(ctx.current_turn().succeeded && ctx.current_turn().finalize_complete);
+        Box::pin(async { Ok(()) })
+    }
+    fn event<'a>(&'a self, event: LoopEvent, ctx: &'a LoopContext) -> HookFuture<'a, ()> {
+        Box::pin(async move {
+            if event == LoopEvent::TurnEnd {
+                assert!(ctx.current_turn().succeeded && ctx.current_turn().finalize_complete);
+                Err("observer failed".into())
+            } else {
+                Ok(())
+            }
+        })
+    }
+}
+#[tokio::test]
+async fn turn_end_observes_settled_success_before_observer_error_is_recorded() {
+    let r = DefaultLoopFactory::default()
+        .with_extension(Arc::new(ObserveSettled))
+        .create(input())
+        .unwrap()
+        .run()
+        .await;
+    assert_eq!(r.outcome, LoopOutcome::Failed);
+    assert_eq!(r.turns[0].errors[0].phase, ErrorPhase::TurnEnd);
+    assert!(!r.turns[0].succeeded);
 }

@@ -101,6 +101,10 @@ impl LoopContext {
     pub fn request_stop(&mut self, reason: impl Into<String>) {
         self.stop(StopReason::Requested(reason.into()))
     }
+    pub(super) fn record_cleanup(&mut self, report: CleanupReport) {
+        self.report.errors.extend(report.errors.iter().cloned());
+        self.report.cleanup = report;
+    }
     pub(super) fn stop(&mut self, reason: StopReason) {
         self.report.stop_reason.get_or_insert(reason);
     }
@@ -119,11 +123,10 @@ impl LoopContext {
             .is_some_and(|limit| n >= limit as usize)
         {
             Some(StopReason::MaxTurns)
-        } else if n > 0
-            && self
-                .limits
-                .max_continuations
-                .is_some_and(|limit| n - 1 >= limit as usize)
+        } else if self
+            .limits
+            .max_continuations
+            .is_some_and(|limit| n > limit as usize)
         {
             Some(StopReason::MaxContinuations)
         } else {

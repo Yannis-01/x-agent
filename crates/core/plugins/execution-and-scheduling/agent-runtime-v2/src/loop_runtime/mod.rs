@@ -62,21 +62,23 @@ impl<C: ContextAssemblyDelegate, M: ModelRequestDelegate, T: ToolExecutionDelega
     for EngineFactory<C, M, T>
 {
     type Handle = EngineHandle<C, M, T>;
-    fn create(&self, input: LoopInput) -> Self::Handle {
-        EngineHandle {
+    fn create(&self, input: LoopInput) -> Result<Self::Handle, LoopCreateError> {
+        Ok(EngineHandle {
             input,
             engine: self.clone(),
             control: Mutex::new(Control {
                 status: LoopStatus::Idle,
                 sealed: false,
+                abort_requested: false,
                 turn_count: 0,
             }),
-        }
+        })
     }
 }
 struct Control {
     status: LoopStatus,
     sealed: bool,
+    abort_requested: bool,
     turn_count: u32,
 }
 pub struct EngineHandle<C, M, T> {
@@ -109,6 +111,7 @@ impl<C: ContextAssemblyDelegate, M: ModelRequestDelegate, T: ToolExecutionDelega
             LoopStatus::Idle if !c.sealed => AbortResult::Rejected,
             LoopStatus::Running if !c.sealed => {
                 c.status = LoopStatus::Interrupting;
+                c.abort_requested = true;
                 self.input.cancellation.cancel();
                 AbortResult::Accepted
             }
@@ -135,53 +138,78 @@ impl<C: ContextAssemblyDelegate, M: ModelRequestDelegate, T: ToolExecutionDelega
         }
         let mut ctx = LoopContext::new(self.input.clone(), self.engine.limits.clone());
         let token = self.input.cancellation.clone();
-        if let Some(deadline) = ctx.deadline {
-            let turns = self.engine.run_turns(&mut ctx, &self.control);
-            tokio::pin!(turns);
+        let deadline = ctx.deadline;
+        let execution = self.execute(&mut ctx);
+        if let Some(deadline) = deadline {
+            tokio::pin!(execution);
             tokio::select! {
-                () = &mut turns => {},
+                () = &mut execution => {},
                 () = tokio::time::sleep_until(deadline) => {
                     token.cancel();
-                    turns.await;
+                    execution.await;
                 }
             }
         } else {
-            self.engine.run_turns(&mut ctx, &self.control).await;
+            execution.await;
         }
+        ctx.report
+    }
+}
+
+impl<C: ContextAssemblyDelegate, M: ModelRequestDelegate, T: ToolExecutionDelegate>
+    EngineHandle<C, M, T>
+{
+    async fn execute(&self, ctx: &mut LoopContext) {
+        self.engine.run_turns(ctx, &self.control).await;
         ctx.stopped();
-        let (cleanup, interrupted) = {
-            let mut c = self.control.lock().unwrap();
-            c.sealed = true;
-            let interrupted = c.status == LoopStatus::Interrupting
-                || (token.is_cancelled()
-                    && ctx.report.stop_reason != Some(StopReason::MaxDuration));
-            if token.is_cancelled() {
-                c.status = LoopStatus::Interrupting;
-            }
-            (token.is_cancelled(), interrupted)
-        };
-        if cleanup {
-            ctx.report.cleanup = engine::run_cleanup(&ctx).await;
-            ctx.report
-                .errors
-                .extend(ctx.report.cleanup.errors.iter().cloned());
+        let listeners = std::mem::take(&mut ctx.cleanup);
+        let token = &self.input.cancellation;
+        let run_id = &self.input.run_id;
+        let mut cleaned = token.is_cancelled();
+        if cleaned {
+            self.control.lock().unwrap().status = LoopStatus::Interrupting;
+            ctx.record_cleanup(engine::run_cleanup(&listeners, run_id).await);
         }
-        let deadline = ctx.deadline;
-        let end = self.engine.event(LoopEvent::LoopEnd, &mut ctx);
-        let end_ok = if let Some(deadline) = deadline {
+
+        // A Loop End observer may await cancellation or resource cleanup. Keep
+        // polling it and the cleanup listeners when cancellation arrives here.
+        let (end_ok, late_report) = {
+            let end = self.engine.event(LoopEvent::LoopEnd, ctx);
             tokio::pin!(end);
             tokio::select! {
-                ok=&mut end=>ok,
-                ()=tokio::time::sleep_until(deadline)=>{token.cancel();end.await}
+                ok=&mut end => (ok,None),
+                ()=token.cancelled(), if !cleaned => {
+                    self.control.lock().unwrap().status=LoopStatus::Interrupting;
+                    let (ok,report)=tokio::join!(end,engine::run_cleanup(&listeners,run_id));
+                    (ok,Some(report))
+                }
             }
-        } else {
-            end.await
         };
-        ctx.stopped();
+        if let Some(report) = late_report {
+            ctx.record_cleanup(report);
+            cleaned = true;
+        }
         if !end_ok {
             ctx.fatal = true;
         }
-        ctx.report.outcome = if interrupted {
+        // Atomically close admission for abort and claim cleanup if the
+        // observer and a final abort became ready on the same poll.
+        let (cancelled, explicit_abort) = {
+            let mut control = self.control.lock().unwrap();
+            ctx.stopped();
+            control.sealed = true;
+            let cancelled = token.is_cancelled();
+            if cancelled {
+                control.status = LoopStatus::Interrupting;
+            }
+            (cancelled, control.abort_requested)
+        };
+        if cancelled && !cleaned {
+            ctx.record_cleanup(engine::run_cleanup(&listeners, run_id).await);
+        }
+        ctx.report.outcome = if explicit_abort
+            || (cancelled && ctx.report.stop_reason != Some(StopReason::MaxDuration))
+        {
             LoopOutcome::Interrupted
         } else if ctx.fatal {
             LoopOutcome::Failed
@@ -191,6 +219,5 @@ impl<C: ContextAssemblyDelegate, M: ModelRequestDelegate, T: ToolExecutionDelega
             LoopOutcome::Completed
         };
         self.control.lock().unwrap().status = LoopStatus::Idle;
-        ctx.report
     }
 }

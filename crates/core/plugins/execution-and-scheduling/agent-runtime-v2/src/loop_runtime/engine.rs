@@ -2,9 +2,12 @@ use super::*;
 use futures_util::{FutureExt, future::join_all};
 use std::panic::AssertUnwindSafe;
 
-pub(super) async fn run_cleanup(ctx: &LoopContext) -> CleanupReport {
-    let futures = ctx.cleanup.iter().map(|listener| async {
-        match AssertUnwindSafe(async { listener.cleanup(&ctx.input.run_id).await })
+pub(super) async fn run_cleanup(
+    listeners: &[Arc<dyn CleanupListener>],
+    run_id: &RunId,
+) -> CleanupReport {
+    let futures = listeners.iter().map(|listener| async {
+        match AssertUnwindSafe(async { listener.cleanup(run_id).await })
             .catch_unwind()
             .await
         {
@@ -144,6 +147,7 @@ impl<C: ContextAssemblyDelegate, M: ModelRequestDelegate, T: ToolExecutionDelega
         ctx.current.finalize_complete = complete;
         ctx.check_final_budget();
         ctx.current.stop_reason = ctx.report.stop_reason.clone();
+        ctx.current.succeeded = ctx.current.errors.is_empty() && !ctx.stopped();
         for ext in &self.extensions {
             if let Err(e) = ext.turn_end(ctx).await {
                 ctx.record_error(ErrorPhase::TurnEnd, LoopErrorReason::AfterHook, e);
