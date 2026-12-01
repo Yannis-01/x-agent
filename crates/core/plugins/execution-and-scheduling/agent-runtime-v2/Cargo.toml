@@ -1,0 +1,17 @@
+﻿[package]
+name = "codeagent-plugin-agent-runtime-v2"
+version = "0.1.0"
+edition = "2024"
+
+[package.metadata.codeagent]
+domain = "execution-and-scheduling"
+plugin_id = "agent_runtime_v2"
+logical_plugins = ["agent_runtime_v2"]
+source_components = ["agent-runtime-v2"]
+
+[dependencies]
+core-contracts = { path = "../../../contracts/core-contracts" }
+cordis-plugin-sdk = { workspace = true }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }

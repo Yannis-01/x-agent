@@ -1,4 +1,4 @@
-[workspace]
+﻿[workspace]
 resolver = "3"
 members = [
     "apps/server",
@@ -20,6 +20,7 @@ members = [
     "crates/core/plugins/context-management/memory-management",
     "crates/core/plugins/context-management/session-management",
     "crates/core/plugins/execution-and-scheduling/agent-runtime",
+    "crates/core/plugins/execution-and-scheduling/agent-runtime-v2",
     "crates/core/plugins/execution-and-scheduling/background-jobs",
     "crates/core/plugins/infrastructure/configuration-and-feature-flags",
     "crates/core/plugins/infrastructure/core-primitives",
@@ -46,3 +47,8 @@ members = [
 [workspace.dependencies]
 cordis-plugin-sdk = { git = "ssh://git@atomgit.com/rit-cac/CodeAgent-Cordis.git", tag = "v0.2.0" }
 cordis-rs = { git = "ssh://git@atomgit.com/rit-cac/CodeAgent-Cordis.git", tag = "v0.2.0" }
+
+[patch."ssh://git@atomgit.com/rit-cac/CodeAgent-Cordis.git"]
+cordis-plugin-sdk = { path = "../../../CodeAgent-Cordis/crates/cordis/cordis-plugin-sdk" }
+cordis-rs = { path = "../../../CodeAgent-Cordis/crates/cordis/cordis-rs" }
+
