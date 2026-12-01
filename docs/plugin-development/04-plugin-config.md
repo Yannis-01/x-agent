@@ -4,7 +4,7 @@
 
 动态包使用 manifest 声明配置和状态 Schema；部署值的解析、路由绑定及凭据由宿主管理。不要把访问令牌私自写进 manifest、制品或日志，也不要把运行时业务状态混作配置。发布前检查升级是否需要状态迁移。
 
-参考：[签名包与配置契约](../plugin-system.md)、[服务配置实现](../../crates/core/plugins/infrastructure/configuration-and-feature-flags)。
+参考：[动态插件包要求](../operations-and-delivery.md#动态插件发布)、[服务配置实现](../../crates/core/plugins/infrastructure/configuration-and-feature-flags)。
 
 ## 动手：验证配置确实改变行为
 

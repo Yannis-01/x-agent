@@ -13,7 +13,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[3]
 PROTO_ROOT = ROOT / "contracts/proto"
 V1 = PROTO_ROOT / "codeagent" / "v1"
-BASELINE = ROOT / "docs" / "detailed-design-contracts-protocols.md"
+BASELINE = Path(__file__).with_name("fixtures") / "worker_v1_baseline.proto"
 WORKER = V1 / "worker" / "worker.proto"
 PROTOC = os.environ.get("PROTOC") or shutil.which("protoc")
 FIELDS = re.compile(
@@ -50,11 +50,9 @@ class WorkerContractTests(unittest.TestCase):
         expected = hashlib.sha256(binary.read_bytes()).hexdigest()
         self.assertEqual(f"{expected}  {binary.name}\n", checksum)
 
-    def test_worker_v1_keeps_the_documented_wire_fields(self):
-        design = BASELINE.read_text(encoding="utf-8")
-        snippet = next(block for block in re.findall(r"```proto\s*([\s\S]*?)```", design)
-                       if "package codeagent.v1.worker;" in block)
-        baseline_messages = message_fields(snippet)
+    def test_worker_v1_keeps_the_baseline_wire_fields(self):
+        baseline = without_comments(BASELINE.read_text(encoding="utf-8"))
+        baseline_messages = message_fields(baseline)
         self.assertGreaterEqual(len(baseline_messages), 12)
         actual_messages = message_fields(without_comments(WORKER.read_text(encoding="utf-8")))
         for message, expected_fields in baseline_messages.items():

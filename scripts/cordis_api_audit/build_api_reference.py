@@ -437,7 +437,7 @@ TEMPLATE = '''<!doctype html>
 <p>搜索支持 Rust 名称、用途和已确认的 TS 名称，结果优先显示 API。组合用法与最小例子位于各模块的「用法说明与完整示例」，首次学习可以打开顶部教程。</p>
 <p>接口旁的「对应 ctx.on()」等链接指向固定版本 <code>@deepseek-ai/cordis 4.0.5</code> 的源码，只说明功能用途的对应关系；时序、返回值及清理差异会在行为边界中解释。没有明确对应项的 Rust API 不显示 TS 标签。</p>
 <div class="module-grid">{{OVERVIEW}}</div>
-<details class="maintenance" id="maintenance"><summary>Documentation Maintenance</summary><p><a href="../cordis-followups.md">已知边界 ↗</a> · <a href="../cordis-native-contract.md">设计与契约 ↗</a></p><p>Rust 源码定义签名；已有逐 API 审查规则定义方法行为和差异；<code>api_reference_content.py</code> 维护作者导读、受众归属和明确的 TS 链接。宿主启动、Loader 内部接线及底层目录反射不进入作者正文和搜索；完整 AST 和审查记录继续保留。本 HTML 是生成结果，不手工修改。</p>
+<details class="maintenance" id="maintenance"><summary>Documentation Maintenance</summary><p><a href="../cordis-followups.md">已知边界 ↗</a> · <a href="../cordis-plugin-guide.md#设计与契约">设计与契约 ↗</a></p><p>Rust 源码定义签名；已有逐 API 审查规则定义方法行为和差异；<code>api_reference_content.py</code> 维护作者导读、受众归属和明确的 TS 链接。宿主启动、Loader 内部接线及底层目录反射不进入作者正文和搜索；完整 AST 和审查记录继续保留。本 HTML 是生成结果，不手工修改。</p>
 <p>源码变化后，先检查实现与受影响测试，再更新既有源码审查记录、提取 AST 并更新行为说明。新增或删除接口、过期源码快照、遗漏模块、无效 TS 对应、版本变化或 HTML 未重新生成都会使检查失败。自然语言导读仍需维护者审阅，生成器不会自动认定新实现正确。</p>
 <pre><code>cargo run --locked --manifest-path scripts/rust_api_inventory/Cargo.toml -- .
 python -B scripts/cordis_api_audit/build_native_review.py
