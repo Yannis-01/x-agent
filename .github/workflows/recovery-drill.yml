@@ -29,9 +29,9 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
-      - uses: ./.github/actions/checkout-cordis
+      - uses: ./.github/actions/setup-cordis-ssh
         with:
-          token: ${{ secrets.CORDIS_READ_TOKEN }}
+          ssh-key: ${{ secrets.CORDIS_SSH_KEY }}
       - run: rustup update stable --no-self-update
       - name: Restore the service and validate attachment cleanup
         env:
@@ -65,9 +65,9 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
-      - uses: ./.github/actions/checkout-cordis
+      - uses: ./.github/actions/setup-cordis-ssh
         with:
-          token: ${{ secrets.CORDIS_READ_TOKEN }}
+          ssh-key: ${{ secrets.CORDIS_SSH_KEY }}
       - run: rustup update stable --no-self-update
       - name: Exercise the signed Worker, lost commit and reconciliation
         run: cargo +stable test --locked -p codeagent-core --test worker_startup

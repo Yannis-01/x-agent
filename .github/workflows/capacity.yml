@@ -29,9 +29,9 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
-      - uses: ./.github/actions/checkout-cordis
+      - uses: ./.github/actions/setup-cordis-ssh
         with:
-          token: ${{ secrets.CORDIS_READ_TOKEN }}
+          ssh-key: ${{ secrets.CORDIS_SSH_KEY }}
       - run: rustup update stable --no-self-update
       - name: Measure cold readiness and 32 simultaneous event connections
         env:
@@ -67,9 +67,9 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
-      - uses: ./.github/actions/checkout-cordis
+      - uses: ./.github/actions/setup-cordis-ssh
         with:
-          token: ${{ secrets.CORDIS_READ_TOKEN }}
+          ssh-key: ${{ secrets.CORDIS_SSH_KEY }}
       - run: rustup update stable --no-self-update
       - name: Measure signed Worker startup, blue-green switch and drain
         env:

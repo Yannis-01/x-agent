@@ -13,9 +13,9 @@ jobs:
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
-      - uses: ./.github/actions/checkout-cordis
+      - uses: ./.github/actions/setup-cordis-ssh
         with:
-          token: ${{ secrets.CORDIS_READ_TOKEN }}
+          ssh-key: ${{ secrets.CORDIS_SSH_KEY }}
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -43,9 +43,9 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - uses: ./.github/actions/checkout-cordis
+      - uses: ./.github/actions/setup-cordis-ssh
         with:
-          token: ${{ secrets.CORDIS_READ_TOKEN }}
+          ssh-key: ${{ secrets.CORDIS_SSH_KEY }}
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'

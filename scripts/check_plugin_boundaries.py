@@ -164,9 +164,10 @@ def scope_implements_plugin(code, namespaces, inherited_names=(), trait_paths=()
 PLUGIN_ROOT = ("crates", "core", "plugins")
 PUBLIC_CONTRACTS = Path("crates/core/contracts")
 PRIVATE_SERVICES = Path("crates/core/contracts/core-services")
-# The Cordis framework is consumed from the sibling checkout; only its own
-# crates under that root may be reached by a path dependency.
-CORDIS_SIBLING = Path("../CodeAgent-Cordis/crates/cordis")
+# The Cordis framework is consumed as a tagged git dependency; it is the only
+# source a dependency may reach outside the workspace.
+CORDIS_REPOSITORY = "ssh://git@atomgit.com/rit-cac/CodeAgent-Cordis.git"
+CORDIS_PACKAGES = {"cordis-rs", "cordis-plugin-sdk", "cordis-loader"}
 
 
 def layer_of(location):
@@ -219,17 +220,22 @@ def dependency_problems(root, location, name, dependency, base):
         or (isinstance(dependency, dict) and ("path" in dependency or "git" in dependency))
     ):
         problems.append(f"{location}: wire DTOs only depend on serde and serde_json (found {package})")
-    if not isinstance(dependency, dict) or "path" not in dependency:
+    if not isinstance(dependency, dict):
         return problems
-    target = (base / dependency["path"]).resolve()
     layer = layer_of(location)
-    if target.is_relative_to(root):
+    if "git" in dependency:
+        if dependency["git"].rstrip("/") == CORDIS_REPOSITORY and package in CORDIS_PACKAGES:
+            destination, target_layer = Path("CodeAgent-Cordis") / package, "cordis"
+        else:
+            return problems + [f"{location}: git dependency {name} must come from the Cordis framework repository"]
+    elif "path" in dependency:
+        target = (base / dependency["path"]).resolve()
+        if not target.is_relative_to(root):
+            return problems + [f"{location}: local production dependency {name} leaves the workspace"]
         destination = target.relative_to(root)
         target_layer = layer_of(destination)
-    elif target.is_relative_to((root / CORDIS_SIBLING).resolve()) and target.name == package:
-        destination, target_layer = target.relative_to(root.parent), "cordis"
     else:
-        return problems + [f"{location}: local production dependency {name} leaves the workspace"]
+        return problems
     if layer == "plugin" and target_layer in {"plugin", "runtime", "app", "client", "sdk"}:
         problems.append(f"{location}: production dependency {name} must use shared contracts instead of {destination}")
     shared = {"contract", "wire", "common", "external-contract"}

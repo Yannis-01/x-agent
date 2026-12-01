@@ -40,10 +40,9 @@ members = [
     "crates/core/wire/core-wire",
 ]
 
-# The Cordis framework lives in the sibling checkout CodeAgent-Cordis. Path
-# dependencies record no source in Cargo.lock, so --locked stays portable as
-# long as both repositories sit next to each other. Switch these two entries
-# to a git source once the framework repository is published.
+# The Cordis framework lives in its own repository and is pinned to a release
+# tag. Cargo.lock records the commit the tag resolves to, so --locked is
+# reproducible on every machine with read access to that repository.
 [workspace.dependencies]
-cordis-plugin-sdk = { path = "../CodeAgent-Cordis/crates/cordis/cordis-plugin-sdk" }
-cordis-rs = { path = "../CodeAgent-Cordis/crates/cordis/cordis-rs" }
+cordis-plugin-sdk = { git = "ssh://git@atomgit.com/rit-cac/CodeAgent-Cordis.git", tag = "v0.2.0" }
+cordis-rs = { git = "ssh://git@atomgit.com/rit-cac/CodeAgent-Cordis.git", tag = "v0.2.0" }
