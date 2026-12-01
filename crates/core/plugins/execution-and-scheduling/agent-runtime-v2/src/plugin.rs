@@ -1,86 +1,42 @@
-﻿//! Lifecycle entry point for Agent Runtime V2.
-use cordis_plugin_sdk::{Context, DisposeReport, FiberHandle, Plugin};
-use std::io;
+//! A Cordis generation owns one runtime and joins its workers on withdrawal.
+mod factory;
+pub use factory::{Activation, Factory};
 
-pub mod factory;
+use crate::runtime::AgentRuntime;
+use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, Service};
+use core_contracts::execution_and_scheduling::ShutdownMode;
+use std::{convert::Infallible, io, sync::Arc};
 
-pub struct Activation {
-    plugin_id: &'static str,
-    handle: Option<FiberHandle>,
+impl Service for AgentRuntime {
+    const NAME: &'static str = crate::PLUGIN_ID;
 }
 
-impl Activation {
-    fn from_handle(handle: FiberHandle) -> Self {
-        Self { plugin_id: crate::PLUGIN_ID, handle: Some(handle) }
+impl Plugin for Factory {
+    type Config = ();
+    type Input = ();
+    type PrepareError = Infallible;
+    type ApplyError = io::Error;
+
+    fn name(&self) -> &str {
+        crate::PLUGIN_ID
     }
 
-    pub const fn metadata() -> Self {
-        Self { plugin_id: crate::PLUGIN_ID, handle: None }
+    fn prepare(&self, (): ()) -> Result<(), Infallible> {
+        Ok(())
     }
 
-    pub const fn plugin_id(&self) -> &'static str {
-        self.plugin_id
+    fn inject(&self, (): &()) -> InjectSpec {
+        InjectSpec::none()
     }
 
-    pub fn fiber(&self) -> Option<&FiberHandle> {
-        self.handle.as_ref()
-    }
-
-    pub async fn deactivate(self) -> io::Result<DisposeReport> {
-        match self.handle {
-            Some(handle) => handle.dispose().await.map_err(io::Error::other),
-            None => Err(io::Error::new(
-                io::ErrorKind::NotConnected,
-                "activation has no Cordis fiber",
-            )),
-        }
-    }
-}
-
-pub struct Factory;
-
-impl Factory {
-    pub const fn new() -> Self {
-        Self
-    }
-
-    pub const fn activation(&self) -> Activation {
-        Activation::metadata()
-    }
-
-    pub const fn descriptor(
-        &self,
-    ) -> &'static core_contracts::plugin_descriptor::LogicalPluginDescriptor {
-        crate::DESCRIPTOR
-    }
-
-    /// Activate a Cordis component owned by this logical plugin.
-    pub async fn activate<P: Plugin>(
-        &self,
-        context: &Context,
-        component: P,
-        config: P::Config,
-    ) -> io::Result<Activation> {
-        let source = std::any::type_name::<P>()
-            .split("::")
-            .next()
-            .unwrap_or_default();
-        if crate::DESCRIPTOR.crate_name != Some(source) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "component belongs to another logical plugin",
-            ));
-        }
-        let handle = context
-            .plugin(component, config)
-            .await
-            .map_err(io::Error::other)?;
-        Ok(Activation::from_handle(handle))
-    }
-}
-
-impl Default for Factory {
-    fn default() -> Self {
-        Self::new()
+    async fn apply(&self, ctx: PluginRunContext, (): &()) -> io::Result<()> {
+        let runtime = Arc::new(AgentRuntime::default());
+        let retiring = Arc::clone(&runtime);
+        ctx.defer("join agent runtime workers", move || async move {
+            retiring.shutdown(ShutdownMode::AbortActive).await
+        })
+        .map_err(io::Error::other)?;
+        ctx.provide(runtime).map_err(io::Error::other)?;
+        Ok(())
     }
 }

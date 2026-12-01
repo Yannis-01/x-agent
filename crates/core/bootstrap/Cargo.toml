@@ -33,6 +33,9 @@
 [ "dependencies"."core-services" ]
 "path" = "../contracts/core-services"
 
+[ "dependencies"."codeagent-plugin-agent-runtime-v2" ]
+"path" = "../plugins/execution-and-scheduling/agent-runtime-v2"
+
 [ "dependencies"."codeagent-plugin-agent-runtime" ]
 "path" = "../plugins/execution-and-scheduling/agent-runtime"
 

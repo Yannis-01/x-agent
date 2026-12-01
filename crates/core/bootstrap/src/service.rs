@@ -147,6 +147,13 @@ impl LocalService {
         self.artifact_gateway.clone()
     }
 
+    /// Access the in-process runtime published by writable server startup.
+    pub fn agent_runtime(
+        &self,
+    ) -> io::Result<Arc<codeagent_plugin_agent_runtime_v2::runtime::AgentRuntime>> {
+        self.runtime.service().map_err(io::Error::other)
+    }
+
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         self.listener.local_addr()
     }

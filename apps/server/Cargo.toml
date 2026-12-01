@@ -49,6 +49,9 @@
 [ "dev-dependencies"."core-services" ]
 "path" = "../../crates/core/contracts/core-services"
 
+[ "dev-dependencies"."codeagent-plugin-agent-runtime-v2" ]
+"path" = "../../crates/core/plugins/execution-and-scheduling/agent-runtime-v2"
+
 [ "dev-dependencies"."codeagent-plugin-agent-runtime" ]
 "path" = "../../crates/core/plugins/execution-and-scheduling/agent-runtime"
 

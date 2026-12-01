@@ -126,6 +126,16 @@ pub(super) async fn mount(
     Ok(())
 }
 
+pub(super) async fn mount_v2(runtime: &mut BuiltinRuntime) -> io::Result<()> {
+    runtime
+        .mount_service::<_, codeagent_plugin_agent_runtime_v2::runtime::AgentRuntime>(
+            codeagent_plugin_agent_runtime_v2::Factory,
+            (),
+        )
+        .await?;
+    Ok(())
+}
+
 pub(super) async fn mount_recovery(
     runtime: &mut BuiltinRuntime,
     state: &mut ServerState,
@@ -163,6 +173,7 @@ pub(super) fn synchronize_startup(
 pub(super) async fn retire(runtime: &mut BuiltinRuntime) -> io::Result<()> {
     for name in [
         crate::device_credentials::DeviceCredentials::NAME,
+        codeagent_plugin_agent_runtime_v2::runtime::AgentRuntime::NAME,
         MemoryService::NAME,
         WasiHostService::NAME,
         ExecutorService::NAME,

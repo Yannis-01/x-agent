@@ -381,6 +381,7 @@ impl LocalService {
                     deletion_fence.clone(),
                 )
                 .await?;
+                runtime_plugins::mount_v2(&mut runtime).await?;
                 let devices = runtime
                     .mount_service::<_, crate::device_credentials::DeviceCredentials>(
                         crate::device_credentials::DeviceCredentialsPlugin,
