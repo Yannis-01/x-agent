@@ -1,134 +1,257 @@
-﻿# Agent Runtime V2 设计规格
+﻿# Agent Runtime V2 与 Agent Loop V5 设计规格
 
 日期：2026-12-01
 
 ## 1. 范围与目标
 
-在 `crates/core/plugins/execution-and-scheduling/agent-runtime-v2` 新增 Agent Runtime V2 插件，按 `D:\Projects\tmp\design\agent-runtime\agent-runtime-design-v1.3.md` 的四步主线实现最小可运行骨架。
+本任务同时实现以下两份设计：
 
-V2 负责 Agent 实例生命周期、Session 委托、Run 排队、Loop 创建与报告消费。上下文组装、模型请求和工具执行暂时没有接入服务，因此通过空 delegate 保留稳定调用边界。
+- `D:\Projects\tmp\design\agent-runtime\agent-runtime-design-v1.3.md`
+- `D:\Projects\tmp\design\agent-loop\agent-loop-design-v5.md`
 
-旧 `agent-runtime` crate 暂时保留，继续为现有 bootstrap、server 和测试提供兼容 API。workspace 默认注册和新增的 V2 集成入口切换到 `agent-runtime-v2`，不在本次任务中删除或重写旧 crate 的所有公开 API。
+实现目标是在 `crates/core/plugins/execution-and-scheduling/agent-runtime-v2` 建立一个完整的 Agent Runtime V2 插件，并在同一插件内实现以 `RunId` 为边界的 Agent Loop V5。Runtime 管理 Agent 实例、Session、输入队列和 Run 生命周期。Loop 管理单个 Run 内的多 Turn 执行、Phase 协议、Continuation、Abort 和 Cleanup。
 
-## 2. 设计边界
+`execute_context_assembly`、`execute_model_request`、`execute_tool_execution` 目前没有接入服务。它们先以空 delegate 实现，但必须使用最终设计的调用边界、取消语义和错误模型。
 
-### 2.1 V2 负责
+旧 `agent-runtime` crate 暂时保留，保证现有 bootstrap、server 和旧测试继续编译。V2 是新增实现，后续可以逐步迁移旧调用方。
 
-- 接收 `runAgent` 请求。
-- 维护 `SessionId -> AgentInstance` 的运行时映射。
-- 在同一实例内串行消费输入，并允许不同实例并行运行。
-- 通过 Session delegate 查询、创建或恢复会话。
-- 为每次输入分配 `SubmissionId` 和 `RunId`。
-- 创建并运行一个绑定到当前 Run 的 Loop。
-- 消费 `LoopReport`，在安全释放时回收 Run slot。
-- 暴露插件 descriptor、Activation 和 Factory。
+## 2. 总体架构
 
-### 2.2 V2 不负责
+Runtime 和 Loop 属于同一插件的两个内部模块，依赖方向单向指向 Loop 公共边界。
 
-- Session 历史的加载、持久化或复制。
-- Loop 内部 Turn 状态机和持久化。
-- AgentScope、命令总线或独立 TaskSupervisor。
-- Steering、跨进程恢复、模型供应商实现和工具执行实现。
-- 对旧 `agent-runtime` 公开 API 做兼容重命名。
+```text
+runAgent
+  -> AgentRegistry: SessionId -> AgentInstance
+  -> Session delegate: query / resume / create
+  -> AgentInstance: FIFO AcceptedInput
+  -> RunWorker: 分配 SubmissionId / RunId
+  -> LoopFactory::create(LoopInput)
+  -> LoopHandle::run()
+  -> LoopReport
+  -> RunReport / follow-up 决策
+```
+
+每个 AgentInstance 只有一个 RunWorker，因此同一实例的输入严格 FIFO 串行执行。不同实例可以并行执行。一个 Loop 只绑定一个 RunId，但一个 Loop 可以执行多个 Turn。
+
+Runtime 不创建或读取 LoopContext，不重新解释 LoopOutcome，也不持有 Session 历史。Loop 不知道 Runtime 的 Follow-up FIFO、实例映射或 Session 编排。
 
 ## 3. Contracts 变更
 
-在 `crates/core/contracts/core-contracts/src/execution_and_scheduling/` 增加公开契约模块，并在根 `lib.rs` 中导出。
+在 `crates/core/contracts/core-contracts/src/execution_and_scheduling/` 增加模块，并在 `core-contracts/src/lib.rs` 导出。契约覆盖 Runtime、Loop 和三类 delegate。
 
-核心类型包括：
+### 3.1 Runtime 类型
 
-- `RunAgentRequest`，包含 `session_id`、`prompt` 和 `agent_options`。
-- `Prompt` 与 `Attachment`。
-- `AgentOptions`，包含 agent 身份、系统提示、扩展 JSON、工具策略和可选模型引用。
-- `AgentContext`，保存实例级只读配置和运行时身份。
-- `LoopInput`，绑定 Runtime、Session、AgentInstance、Submission、Run 和取消令牌。
-- `LoopFactory`，根据 `LoopInput` 创建 `LoopHandle`。
-- `LoopHandle`，提供 `run_id`、`status`、`run` 和 `abort`。
-- `LoopReport`、`LoopOutcome`、`CleanupReport` 与运行摘要类型。
-- Runtime、Loop 和 delegate 错误类型。
+- `RunAgentRequest`，包含 `session_id`、`prompt`、`agent_options`。
+- `Prompt`、`Attachment`。
+- `AgentOptions`、`ToolPolicy`、`ModelRef`、`AgentExtras`。
+- `AgentContext`，保存实例代次、Agent 身份、系统提示、工具策略和模型配置。
+- `AgentInstanceId`、`SubmissionId`、`RunId`、`RuntimeId` 的使用约定。
+- `AcceptedInput`、`RunInput`、`RunReport`、`RunExit`。
+- `RunAgentReceipt`、`RunDisposition`、`SubmissionReport`、`SubmissionOutcome`、`NotProcessedReason`。
+- `AgentSnapshot`、`AgentStatus`、`AbortReceipt`、`AbortDisposition`、`RuntimeLifecycle`、`ShutdownMode`。
+- `AgentError` 及 Session、Loop、队列、代次和 worker 错误。
 
-契约类型应使用仓库现有 ID、错误和 serde 约定。`LoopFactory` 与 `LoopHandle` 的异步方法使用现有 Rust edition 和依赖中的 async trait 方案，避免客户端依赖 Cordis。
+### 3.2 Loop 类型
+
+- `LoopInput`，绑定 Runtime、Session、AgentInstance、Submission、Run、AgentContext 和取消令牌。
+- `LoopFactory::create(LoopInput) -> LoopHandle`。
+- `LoopHandle::run() -> LoopReport`、`abort()`、`status()`、`run_id()`。
+- `LoopStatus`、`LoopSnapshot`、`AbortResult`。
+- `LoopContext`，包含 Run 标识、Turn 计数、限制、usage、历史摘要、停止原因、错误、Continuation 记录和已注册 Cleanup 监听器。
+- `Turn`、`TurnId`、`TurnState`、`Phase`、`PhaseResult`、`FinalizeResult`。
+- `LoopError`、`PhaseError`、`TurnError`、`CleanupReport`、`LoopReport`、`LoopOutcome`。
+- `TurnSummary`、`UsageSummary`、`ContinuationRecord`。
+
+### 3.3 Delegate 类型
+
+定义可替换的异步 delegate 边界：
+
+- Session delegate：`query_session`、`resume_session`、`create_session`。
+- `execute_context_assembly`。
+- `execute_model_request`。
+- `execute_tool_execution`。
+- Finalize 使用 Loop 内部的独立结算协议。
+
+delegate 不依赖旧 `agent-runtime` crate，不暴露 LoopContext 的可变所有权，也不把 Session 历史复制到 Runtime。
 
 ## 4. V2 crate 结构
 
-`agent-runtime-v2` crate 使用 `src/plugin.rs` 作为 Cordis 适配入口，并由 crate 根重新导出公共类型。
+`agent-runtime-v2` 使用 `src/plugin.rs` 作为 Cordis 适配入口，crate 根重新导出公共类型。
 
-建议模块：
+```text
+src/
+  lib.rs
+  descriptor.rs
+  plugin.rs
+  runtime.rs
+  runtime/
+    registry.rs
+    instance.rs
+    worker.rs
+    lifecycle.rs
+  loop_runtime.rs
+  loop_runtime/
+    context.rs
+    engine.rs
+    phases.rs
+    continuation.rs
+    cleanup.rs
+    report.rs
+  delegates.rs
+  delegates/
+    session.rs
+    context_assembly.rs
+    model_request.rs
+    tool_execution.rs
 
-- `src/lib.rs`，模块声明和公共导出。
-- `src/descriptor.rs`，插件 descriptor 与插件 ID。
-- `src/plugin.rs`，Activation、Factory 和服务挂载。
-- `src/runtime.rs`，Runtime、实例映射和 `run_agent` 主线。
-- `src/instance.rs`，AgentInstance、实例状态和输入队列。
-- `src/loop_runtime.rs`，最小 LoopFactory、LoopHandle 和报告生成。
-- `src/delegates.rs`，Session、Context Assembly、Model Request、Tool Execution delegate 契约及空实现。
-- `tests/plugin.rs`，插件生命周期和公开入口测试。
-- `tests/unit/`，实例排队、报告消费和 delegate 行为测试。
+tests/
+  plugin.rs
+  runtime.rs
+  loop.rs
+  delegates.rs
+  unit/
+    runtime/
+    loop_runtime/
+```
 
-模块之间只通过明确的公开/内部接口通信。Runtime 不读取 LoopContext，也不重新解释 LoopOutcome。
+测试只放在 crate 的 `tests/` 下，遵循仓库的集成测试和 `tests/unit/` 约定。
 
-## 5. 执行流程
+## 5. Runtime V2 行为
 
-一次 `run_agent` 按以下顺序执行：
+### 5.1 `runAgent` 四步主线
 
-1. 校验请求并从注册表取出实例。
-2. 若实例不存在，使用 `AgentFactory` 从 `AgentOptions` 构造 `AgentContext` 并登记实例。新旧实例按先移除旧映射、再发布新映射的顺序替换。
-3. 调用 Session delegate 的 `query_session`。
-4. 存在会话时调用 `resume_session`，不存在时调用 `create_session`。会话数据只进入 Session delegate 的内存。
-5. 在实例输入队列中分配 `SubmissionId` 和 `RunId`，同一实例由唯一 worker 串行消费。
-6. 创建绑定本次 Run 的 `LoopInput` 和 `LoopHandle`。
-7. Loop 执行 `Context Assembly -> Model Request -> Tool Execution -> Finalize`。三个业务 delegate 先返回空结果，保证流程可完成。
-8. Runtime 等待 `LoopReport`，校验 `run_id` 与实例代次，消费报告并按 `cleanup.safe_to_release` 回收 Run slot。
-9. 空队列时实例回到 Idle，有后续输入时启动下一个 Run。
+1. 校验请求，通过 `SessionId` 查询实例。
+2. 没有实例时由 `AgentFactory` 构造 `AgentContext` 和 AgentInstance。已有实例必须验证 `AgentOptions` 一致。新旧代次替换遵循先移除旧映射、再发布新映射。
+3. 调用 Session delegate。存在会话调用 `resume_session`，不存在调用 `create_session`。Session 数据只由 Session delegate 管理。
+4. 将输入提交给实例唯一 RunWorker。worker 分配 SubmissionId、RunId，创建 LoopInput，调用 LoopFactory 和 LoopHandle，等待 LoopReport，再生成 RunReport 和 SubmissionReport。
 
-尚未进入执行的排队输入可通过取消令牌标记为取消，已进入执行的 Run 通过 `abort` 触发 Loop 中断。Runtime 不把 `abort` 的接受结果当作 Run 完成证据，完成证据始终是 `LoopReport`。
+Runtime 只在收到完整 LoopReport 后认定 Run 结束。`abort()` 的接受结果不等同于 Run 完成。
 
-## 6. 空 delegate 行为
+### 5.2 实例状态和调度
 
-- `execute_context_assembly` 接收实例上下文、Session 引用和 Run 输入，返回空的组装结果。
-- `execute_model_request` 接收组装结果，返回无文本、无 tool call 的模型结果。
-- `execute_tool_execution` 接收空或未来的 tool call 列表，返回空工具结果。
+AgentInstance 至少支持 `Idle`、`Running`、`Interrupting`、`Closing`、`Closed`、`Faulted`。状态迁移在短临界区完成，Loop 执行不持有实例状态锁。
 
-delegate 的签名和错误类型放在 contracts 或 V2 的 delegate 模块中，调用方不依赖具体服务实现。空实现不伪造模型或工具结果，也不写入 Session 历史。
+Follow-up 输入进入同一实例 FIFO。Loop 内的 Continuation 是 Turn 级行为，由 Loop 自己决定是否开启下一 Turn。Runtime Follow-up 是 Run 级行为，由 Runtime 根据 RunReport 和输入队列决定是否创建新的 Run。
 
-## 7. 状态与错误处理
+实例关闭时停止接收新输入，取消未启动输入，等待当前 Loop 报告和 worker join 后移除映射。Session 不因实例关闭而删除。
 
-AgentInstance 状态至少包含 `Idle`、`Running`、`Interrupting`、`Closing`、`Closed` 和 `Faulted`。状态变更在短临界区完成，Loop 执行不持有实例状态锁。
+## 6. Agent Loop V5 行为
 
-Runtime 将以下错误保留在边界内：请求校验失败、AgentOptions 不一致、实例已关闭、队列容量不足、Session delegate 失败、Loop 创建失败、Loop 报告代次不匹配和 Loop 执行失败。worker panic 转换为实例故障与失败 Run 报告，不能覆盖已经完成的 Run。
+### 6.1 Loop 状态
 
-`LoopReport` 必须包含本次 Runtime、Session、AgentInstance、Submission 和 Run 标识，以及 outcome、usage、errors、continuation history 和 cleanup。空 delegate 路径生成 `Completed` 报告，`cleanup.complete` 与 `cleanup.safe_to_release` 均为真。
+Loop 状态至少包含 `Idle`、`Running`、`Interrupting`、`Completed`、`Stopped`、`Failed`。一个 LoopHandle 只允许一次 `run()`。重复运行属于句柄使用错误。
+
+Loop 创建只绑定 RunId 和输入，不初始化执行中的 LoopContext。`run()` 才创建 LoopContext、执行 Loop Start，并在 Loop End 后生成唯一 LoopReport。
+
+### 6.2 Turn 生命周期
+
+每个 Turn 依次执行：
+
+```text
+Turn Start Waterfall
+Turn Start Event
+Context Assembly
+Model Request
+Tool Execution
+Finalize
+Turn End Waterfall
+Turn End Event
+Continuation Waterfall
+```
+
+Model Response Parsing 属于 Model Request 内部步骤。Finalize 始终执行一次。Model Request 失败、上下文超限或 Tool Execution 失败仍需进入 Finalize。Finalize 失败会禁止继续下一 Turn，并保留错误。
+
+Turn End 完成后，Loop Engine 根据 ContinuationResult、停止原因、Abort、限制和错误决定是否开始下一 Turn。Continuation Waterfall 返回 `is_continue`、reason、source 和错误，结果写入 `LoopContext.continuation_history`。
+
+### 6.3 通用 Phase 协议
+
+Context Assembly、Model Request 和 Tool Execution 使用统一协议：
+
+1. 检查 Loop 停止和取消状态。
+2. 执行 Before Waterfall，按注册顺序逐项处理。某模块请求停止时，后续模块跳过。
+3. 执行 Before Event。
+4. 再次执行控制检查。
+5. 调用 Phase Handler。
+6. 执行 After Waterfall，按设计的反向/顺序规则汇总结果。
+7. 执行 After Event。
+8. 执行 Stop Check，登记停止原因或继续执行。
+
+Waterfall 模块只能通过定义的 Phase 输入输出和控制结果影响 Loop，不能直接修改 LoopContext 的非授权字段。Phase handler 的外部服务调用必须可取消并将错误归入对应 Phase。
+
+### 6.4 三个空 delegate
+
+- `execute_context_assembly` 返回空消息/上下文和零 usage。
+- `execute_model_request` 返回空模型响应、无 tool call 和完成状态。
+- `execute_tool_execution` 对空列表返回空结果，对未来的 tool call 保持原序并返回空执行结果。
+
+空 delegate 仍检查取消令牌，并返回明确的空结果。它们不写 Session 历史、不伪造模型内容、不改变 Loop 状态。
+
+### 6.5 Continuation 与限制
+
+Loop 支持 `max_turns`、`max_tokens`、`max_tool_calls`、`max_duration`、`max_continuations`。限制在 Turn 开始、Phase 开始、模型提交前、Finalize 后和 Continuation Waterfall 后检查。
+
+达到限制时记录 StopReason，禁止提交下一次模型请求。Context 超限等业务原因必须通过 Continuation Waterfall 返回，不由 Runtime 重新判断。
+
+### 6.6 Abort 与 Cleanup
+
+Abort 触发 `Running -> Interrupting`，向当前 Run 发布取消令牌，并调用已创建 LoopHandle 的 `abort()`。当前 Turn 完成必要的 Finalize 和 Turn End 后不再开始新 Turn。
+
+进入 Run 收尾后，已注册 Cleanup 监听器并行运行。单个监听器失败不能阻止其他监听器。所有监听器返回后汇总 `CleanupReport`，再执行 Loop End 并生成 `Interrupted` LoopOutcome。只有 `cleanup.complete` 且 `cleanup.safe_to_release` 为真时 Runtime 才回收 Run slot。
+
+Abort 与 Continuation 竞争时 Abort 优先，不启动后续 Turn。已提交的模型请求和工具请求必须记录提交事实，即使底层操作返回错误。
+
+## 7. LoopReport
+
+`LoopReport` 至少包含：
+
+- RuntimeId、SessionId、AgentInstanceId、SubmissionId、RunId。
+- `LoopOutcome`，包括 Completed、Stopped、Interrupted、Failed。
+- 按 TurnId 排序的 `TurnSummary`。
+- `UsageSummary`。
+- Phase、Turn、Cleanup 错误。
+- `continuation_history`。
+- `CleanupReport`。
+
+Runtime 只消费报告中的 Run 标识、Outcome、Cleanup 和汇总信息，不重新读取已释放的 LoopContext。迟到报告必须按 AgentInstanceId 和 RunId 校验，过期报告丢弃并记录诊断信息。
 
 ## 8. 插件与迁移
 
-- workspace 增加 `agent-runtime-v2` 成员。
-- V2 crate 的 Rust 包名为 `codeagent-plugin-agent-runtime-v2`。
-- V2 descriptor 使用 `agent_runtime_v2`，避免与旧插件 ID 冲突。
-- 默认 bootstrap 装配点新增 V2 入口。旧 crate 的现有依赖在本次任务中保留，直到后续迁移任务完成。
-- 不复制或修改 Cordis 实现。V2 只使用 `cordis-plugin-sdk`，符合插件边界检查。
-- 旧 crate 的测试只在其行为仍由旧入口承担时保留。V2 新增测试放在 V2 crate 的 `tests/` 目录。
+- workspace 增加 `crates/core/plugins/execution-and-scheduling/agent-runtime-v2`。
+- 包名为 `codeagent-plugin-agent-runtime-v2`。
+- descriptor 使用 `agent_runtime_v2`，避免和旧插件 ID 冲突。
+- V2 的插件入口实现 Activation、Factory 和生命周期挂载。
+- 旧 crate 保留并继续支持现有调用方。V2 的新测试直接使用 V2 公开接口。
+- 不复制或修改 Cordis 实现。V2 只使用 `cordis-plugin-sdk`。
+
+后续调用方迁移可以让旧业务 API 逐步改用 V2 的 Runtime 和 Loop，但不作为本次规格的隐含前置条件。
 
 ## 9. 测试与验证
 
-验证范围包括：
+必须覆盖以下场景：
+
+1. Runtime 创建实例、查询并创建 Session、启动 Loop、消费报告。
+2. 已有 Session 走 resume 路径。
+3. 同一实例输入 FIFO 串行，不同实例可并行。
+4. AgentOptions 不一致拒绝复用实例。
+5. Loop 四阶段按顺序执行，Model Request 失败仍执行 Finalize。
+6. Waterfall 的短路、跳过和错误汇总。
+7. 多 Turn Continuation，Continuation 次数耗尽后停止。
+8. max_turns、max_tokens、max_tool_calls、max_duration 生效。
+9. Tool call 原顺序聚合和空 Tool Execution 结果。
+10. Abort 与 Continuation 竞争时不启动下一 Turn。
+11. Abort 并行 Cleanup，监听器失败不阻止其他清理。
+12. LoopReport run ID 不匹配时拒绝回收并记录故障。
+13. worker panic、Loop 失败和 cleanup 不安全时保持实例故障状态。
+14. 插件 Activation、descriptor 和 shutdown 生命周期。
+
+验证命令包括：
 
 - `python -B scripts/check_plugin_boundaries.py`
 - `python -B scripts/check_test_layout.py`
-- V2 crate 的 `cargo test -p codeagent-plugin-agent-runtime-v2`
-- 受影响的 contracts、bootstrap 和插件生命周期测试。
+- `cargo test -p codeagent-plugin-agent-runtime-v2`
+- 受影响的 `core-contracts`、bootstrap 和插件生命周期测试。
 - `cargo check --workspace` 或等价的受影响 workspace 检查。
-
-验收场景：
-
-1. 正常 `runAgent` 经过实例构造、Session 创建和 Loop 报告消费。
-2. 已有 Session 使用 resume delegate。
-3. 同一 Session 的输入按 FIFO 串行执行。
-4. 不同 Session 可以并行执行。
-5. 空 delegate 不产生 tool call 或持久化副作用。
-6. Loop 报告 run ID 不匹配时实例进入故障路径。
-7. Abort 后不启动后续 Run，且最终以报告完成回收。
-8. 新旧 AgentInstance 按代次先后替换。
 
 ## 10. 持久化内容审查
 
-本设计阶段没有生成测试输出、快照、临时脚本、备份或缓存。旧 `agent-runtime` crate 及其测试暂时保留，因为 bootstrap 和 server 仍依赖其公开 API。它们将在后续完成调用方迁移并验证回归覆盖后再评估删除。
+本次规格更新只修改设计文档，没有生成测试输出、快照、临时脚本、备份或缓存。旧 `agent-runtime` crate 及其测试保留，因为现有 bootstrap、server 和其他测试仍依赖其公开 API。完成调用方迁移并验证回归覆盖后，再单独评估删除旧内容。
