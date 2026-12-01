@@ -1,4 +1,4 @@
-//! Serializable value shapes used by the built-in owners and the schema exporter.
+//! Serializable value shapes used by plugin field declarations and the schema exporter.
 //! Fixed object properties become ordinary catalog paths. Keyed maps, item types
 //! and union branches remain attached to their field so dynamic keys stay literal.
 use super::{FieldSpec, FieldType, validation::is_integer};
@@ -70,15 +70,24 @@ impl ValueShape {
         field
     }
 
-    pub(super) fn accepts(&self, value: &Value, masks: bool) -> bool {
+    fn accepts(&self, value: &Value, masks: bool) -> bool {
+        self.accepts_field(value, masks, |_| false)
+    }
+
+    pub(super) fn accepts_field(
+        &self,
+        value: &Value,
+        masks: bool,
+        fixed: impl Fn(&str) -> bool,
+    ) -> bool {
         if masks && value.is_null() {
             return true;
         }
         if !self.choices.is_empty() && !self.choices.contains(value) {
             return false;
         }
-        if !self.any_of.is_empty() {
-            return self.any_of.iter().any(|s| s.accepts(value, masks));
+        if !self.any_of.is_empty() && !self.any_of.iter().any(|s| s.accepts(value, masks)) {
+            return false;
         }
         match self.kind {
             None | Some(FieldType::Any) => true,
@@ -99,10 +108,13 @@ impl ValueShape {
                         map.contains_key(k) || self.properties.get(k).is_some_and(|s| s.write_only)
                     }))
                     && map.iter().all(|(key, value)| {
-                        self.properties
-                            .get(key)
-                            .or(self.additional_properties.as_deref())
-                            .is_none_or(|s| s.accepts(value, masks))
+                        // Named properties promoted to FieldSpec are validated at their own paths.
+                        fixed(key)
+                            || self
+                                .properties
+                                .get(key)
+                                .or(self.additional_properties.as_deref())
+                                .is_none_or(|s| s.accepts(value, masks))
                     })
             }),
         }
@@ -116,6 +128,16 @@ impl ValueShape {
     /// have no declared credential-bearing children so structured values are
     /// projected recursively before they can enter an SDK response.
     pub fn public_value(&self, value: &Value) -> Option<Value> {
+        self.project(value, false)
+    }
+
+    /// Used only to compare protected data across a public edit. A malformed value at a
+    /// declared public path can be repaired even when no union branch accepts it on reads.
+    pub fn editable_value(&self, value: &Value) -> Option<Value> {
+        self.project(value, true)
+    }
+
+    fn project(&self, value: &Value, edit: bool) -> Option<Value> {
         if self.write_only {
             return None;
         }
@@ -123,7 +145,7 @@ impl ValueShape {
             return Some(Value::Null);
         }
         if !self.any_of.is_empty() {
-            return self
+            let matched = self
                 .any_of
                 .iter()
                 .filter(|s| s.accepts(value, true))
@@ -133,9 +155,26 @@ impl ValueShape {
                             .filter(|key| s.properties.contains_key(*key))
                             .count()
                     })
-                })?
-                .public_value(value);
+                });
+            let mut visible = match matched {
+                Some(branch) => branch.project(value, edit),
+                None if edit => self.invalid_union_edit_view(value),
+                None => None,
+            }?;
+            // A union may also declare its own record members or array item shape.
+            if !self.properties.is_empty()
+                || self.additional_properties.is_some()
+                || self.items.is_some()
+            {
+                let own = self.project_members(value, edit)?;
+                intersect_visible(&mut visible, &own, value, edit);
+            }
+            return Some(visible);
         }
+        self.project_members(value, edit)
+    }
+
+    fn project_members(&self, value: &Value, edit: bool) -> Option<Value> {
         match value {
             Value::Object(map) if self.kind == Some(FieldType::Object) => {
                 let visible = map
@@ -149,7 +188,7 @@ impl ValueShape {
                         {
                             return None;
                         }
-                        child.public_value(value).map(|v| (key.clone(), v))
+                        child.project(value, edit).map(|v| (key.clone(), v))
                     })
                     .collect();
                 Some(Value::Object(visible))
@@ -159,7 +198,10 @@ impl ValueShape {
                 Some(Value::Array(
                     items
                         .iter()
-                        .map(|v| item.public_value(v).unwrap_or(Value::Null))
+                        .map(|v| {
+                            item.project(v, edit)
+                                .unwrap_or_else(|| redacted_slot(v, edit))
+                        })
                         .collect(),
                 ))
             }
@@ -173,7 +215,47 @@ impl ValueShape {
         }
     }
 
+    fn invalid_union_edit_view(&self, value: &Value) -> Option<Value> {
+        let mut compatible = self
+            .any_of
+            .iter()
+            .filter(|branch| branch.matches_kind(value));
+        let Some(first) = compatible.next() else {
+            // A scalar at the public field has no undeclared descendants. An object or an
+            // array without a declaration may contain opaque data and must stay untouched.
+            return (!value.is_object() && !value.is_array() && !self.has_private_variant())
+                .then(|| value.clone());
+        };
+        let mut visible = first.project(value, true)?;
+        for branch in compatible {
+            // Invalid data cannot select an unambiguous branch. Protect everything hidden
+            // by any compatible declaration until a valid branch can be selected.
+            intersect_visible(&mut visible, &branch.project(value, true)?, value, true);
+        }
+        Some(visible)
+    }
+
+    fn matches_kind(&self, value: &Value) -> bool {
+        self.kind.is_none_or(|kind| match kind {
+            FieldType::Integer => value.is_number(),
+            _ => kind.accepts(value),
+        }) && (self.any_of.is_empty() || self.any_of.iter().any(|b| b.matches_kind(value)))
+    }
+
+    fn has_private_variant(&self) -> bool {
+        self.write_only || self.any_of.iter().any(Self::has_private_variant)
+    }
+
     pub fn public_schema(&self, layer: bool) -> Value {
+        let schema = self.schema_body(layer);
+        if layer && schema.as_object().is_some_and(|map| !map.is_empty()) {
+            json!({"anyOf":[schema,{"type":"null"}]})
+        } else {
+            schema
+        }
+    }
+
+    fn schema_body(&self, layer: bool) -> Value {
         let mut schema = serde_json::to_value(self).expect("value shapes serialize");
         let map = schema.as_object_mut().expect("value shape is an object");
         map.remove("writeOnly");
@@ -209,14 +291,39 @@ impl ValueShape {
         if !self.any_of.is_empty() {
             map.insert(
                 "anyOf".into(),
-                Value::Array(self.any_of.iter().map(|s| s.public_schema(false)).collect()),
+                Value::Array(self.any_of.iter().map(|s| s.schema_body(layer)).collect()),
             );
         }
-        if layer && !map.is_empty() {
-            json!({"anyOf":[schema,{"type":"null"}]})
-        } else {
-            schema
+        schema
+    }
+}
+
+// Read views use null placeholders at concealed array positions. Write checks compare
+// the slot against its original value, including when that protected value is itself null.
+fn redacted_slot(raw: &Value, edit: bool) -> Value {
+    if edit && raw.is_null() {
+        Value::Bool(false)
+    } else {
+        Value::Null
+    }
+}
+
+fn intersect_visible(left: &mut Value, right: &Value, raw: &Value, edit: bool) {
+    match (left, right) {
+        (Value::Object(left), Value::Object(right)) => left.retain(|key, value| {
+            let Some(other) = right.get(key) else {
+                return false;
+            };
+            intersect_visible(value, other, &raw[key], edit);
+            true
+        }),
+        (Value::Array(left), Value::Array(right)) => {
+            for (index, (value, other)) in left.iter_mut().zip(right).enumerate() {
+                intersect_visible(value, other, &raw[index], edit);
+            }
         }
+        (left, right) if left != right => *left = redacted_slot(raw, edit),
+        _ => {}
     }
 }
 

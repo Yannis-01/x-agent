@@ -507,61 +507,59 @@ pub(super) async fn check(
                     && path == crate::approval::renewal::CANDIDATES_PATH
                     && native_request)
         });
-        let identity = tokio::task::spawn_blocking(move || {
-            if capabilities {
-                return state.identify_any(
-                    &headers,
-                    &[
-                        TokenScope::Read,
-                        TokenScope::ConfigRead,
-                        TokenScope::ConfigWrite,
-                    ],
-                );
+        let identity = if let Some(required) = config_scope {
+            match crate::settings_http::authenticate(
+                state,
+                headers,
+                required,
+                path == crate::settings_http::DIAGNOSTICS,
+            )
+            .await
+            {
+                Ok((identity, principal)) => {
+                    parts.extensions.insert(principal);
+                    Some((identity, required))
+                }
+                Err(error) => return error.into_response(),
             }
-            if config_scope.is_some() {
-                return state.identify_any(
-                    &headers,
-                    &[
-                        scope,
-                        TokenScope::Read,
-                        TokenScope::Write,
-                        TokenScope::ConfigRead,
-                        TokenScope::ConfigWrite,
-                        TokenScope::Approve,
-                        TokenScope::PluginManage,
-                        TokenScope::ProfileManage,
-                        TokenScope::Bootstrap,
-                    ],
-                );
-            }
-            if let Some(identity) = state.identify(&headers, scope) {
-                return Some((identity, scope));
-            }
-            if is_credential_revocation {
-                return state
-                    .identify(&headers, TokenScope::Write)
-                    .map(|identity| (identity, scope));
-            }
-            let operator_scope = if can_approve {
-                TokenScope::Approve
-            } else if can_manage_plugin {
-                TokenScope::PluginManage
-            } else if can_manage_profile {
-                TokenScope::ProfileManage
-            } else {
-                return None;
-            };
-            state
-                .identify(&headers, operator_scope)
-                .map(|identity| (identity, operator_scope))
-        })
-        .await
-        .ok()
-        .flatten();
+        } else {
+            tokio::task::spawn_blocking(move || {
+                if capabilities {
+                    return state.identify_any(
+                        &headers,
+                        &[
+                            TokenScope::Read,
+                            TokenScope::ConfigRead,
+                            TokenScope::ConfigWrite,
+                        ],
+                    );
+                }
+                if let Some(identity) = state.identify(&headers, scope) {
+                    return Some((identity, scope));
+                }
+                if is_credential_revocation {
+                    return state
+                        .identify(&headers, TokenScope::Write)
+                        .map(|identity| (identity, scope));
+                }
+                let operator_scope = if can_approve {
+                    TokenScope::Approve
+                } else if can_manage_plugin {
+                    TokenScope::PluginManage
+                } else if can_manage_profile {
+                    TokenScope::ProfileManage
+                } else {
+                    return None;
+                };
+                state
+                    .identify(&headers, operator_scope)
+                    .map(|identity| (identity, operator_scope))
+            })
+            .await
+            .ok()
+            .flatten()
+        };
         let Some((identity, authenticated_scope)) = identity else {
-            if config_scope.is_some() {
-                return crate::settings_http::unauthorized();
-            }
             let status = StatusCode::UNAUTHORIZED;
             return (
                 status,
@@ -573,26 +571,6 @@ pub(super) async fn check(
             )
                 .into_response();
         };
-        if let Some(required) = config_scope {
-            let launcher =
-                matches!(&identity, RequestIdentity::Launcher) && access.state.auth_token.is_some();
-            if path == crate::settings_http::DIAGNOSTICS && !launcher {
-                return crate::settings_http::forbidden("root");
-            }
-            if authenticated_scope != required {
-                return crate::settings_http::forbidden(if required == TokenScope::ConfigRead {
-                    "config:read"
-                } else {
-                    "config:write"
-                });
-            }
-            parts
-                .extensions
-                .insert(crate::settings_http::ConfigPrincipal {
-                    owner: identity.session_owner().unwrap_or("local-user").to_owned(),
-                    root: launcher,
-                });
-        }
         let is_launcher =
             matches!(identity, RequestIdentity::Launcher) && access.state.auth_token.is_some();
         if (is_revoke_device && !is_launcher)

@@ -7,74 +7,115 @@ pub fn validate_registered_fields(
     source: Option<ConfigSource>,
     values: &Document,
 ) -> Vec<FieldDiagnostic> {
-    let mut issues = Vec::new();
+    let mut root = FieldNode::default();
     for field in fields {
-        check(field, "", source, values, &mut issues);
+        root.insert(field);
     }
+    let mut issues = Vec::new();
+    root.check_children("", source, values, &mut issues);
     issues
 }
 
-fn find<'a>(doc: &'a Document, path: &str) -> Option<&'a Value> {
-    let mut parts = path.split('.');
-    let mut v = doc.get(parts.next()?)?;
-    for key in parts {
-        v = v.as_object()?.get(key)?;
-    }
-    Some(v)
+// Both a dotted field and a nested declaration describe the same logical object.
+// Include implicit parents so the object shape and its fixed children agree.
+#[derive(Default)]
+struct FieldNode<'a> {
+    field: Option<&'a FieldSpec>,
+    children: std::collections::BTreeMap<&'a str, FieldNode<'a>>,
+    order: Vec<&'a str>,
 }
 
-fn check(
-    field: &FieldSpec,
-    parent: &str,
-    source: Option<ConfigSource>,
-    doc: &Document,
-    issues: &mut Vec<FieldDiagnostic>,
-) {
-    let path = if parent.is_empty() {
-        field.path.clone()
-    } else {
-        format!("{parent}.{}", field.path)
-    };
-    let issue = |message: &str| FieldDiagnostic {
-        source,
-        path: path.clone(),
-        message: message.into(),
-    };
-    let Some(value) = find(doc, &field.path) else {
-        if source.is_none() && field.required && !field.private {
-            issues.push(issue("Required setting is missing"));
+impl<'a> FieldNode<'a> {
+    fn insert(&mut self, spec: &'a FieldSpec) {
+        let mut node = self;
+        for key in spec.path.split('.') {
+            node = node.children.entry(key).or_insert_with(|| {
+                node.order.push(key);
+                Self::default()
+            });
         }
-        return;
-    };
-    if value.is_null() && source.is_some() {
-        return;
+        node.field = Some(spec);
+        for child in &spec.properties {
+            node.insert(child);
+        }
     }
-    if !field.kind.accepts(value) {
-        issues.push(issue(match field.kind {
-            FieldType::Any => unreachable!(),
-            FieldType::String => "Expected string",
-            FieldType::Number => "Expected number",
-            FieldType::Integer => "Expected integer",
-            FieldType::Boolean => "Expected boolean",
-            FieldType::Object => "Expected object",
-            FieldType::Array => "Expected array",
-        }));
-        return;
+
+    fn check_children(
+        &self,
+        parent: &str,
+        source: Option<ConfigSource>,
+        doc: &Document,
+        issues: &mut Vec<FieldDiagnostic>,
+    ) {
+        for &key in &self.order {
+            let node = &self.children[key];
+            let path = if parent.is_empty() {
+                key.to_owned()
+            } else {
+                format!("{parent}.{key}")
+            };
+            node.check(&path, source, doc.get(key), issues);
+        }
     }
-    if let Some(shape) = &field.shape
-        && !shape.accepts(value, source.is_some())
-    {
-        issues.push(issue("Value does not match the declared setting shape"));
-    }
-    if let Some(number) = value.as_number()
-        && (field.minimum.is_some() || field.maximum.is_some())
-        && !in_range(number, field.minimum, field.maximum)
-    {
-        issues.push(issue("Number is outside the allowed range"));
-    }
-    if let Some(obj) = value.as_object() {
-        for sub in &field.properties {
-            check(sub, &path, source, obj, issues);
+
+    fn check(
+        &self,
+        path: &str,
+        source: Option<ConfigSource>,
+        value: Option<&Value>,
+        issues: &mut Vec<FieldDiagnostic>,
+    ) {
+        let issue = |message: &str| FieldDiagnostic {
+            source,
+            path: path.to_owned(),
+            message: message.into(),
+        };
+        let Some(value) = value else {
+            if source.is_none()
+                && self
+                    .field
+                    .is_some_and(|field| field.required && !field.private)
+            {
+                issues.push(issue("Required setting is missing"));
+            }
+            if source.is_none() && self.field.is_none() {
+                self.check_children(path, source, &Document::new(), issues);
+            }
+            return;
+        };
+        if value.is_null() && source.is_some() {
+            return;
+        }
+        let kind = self.field.map_or(FieldType::Object, |field| field.kind);
+        if !kind.accepts(value) {
+            issues.push(issue(match kind {
+                FieldType::Any => unreachable!(),
+                FieldType::String => "Expected string",
+                FieldType::Number => "Expected number",
+                FieldType::Integer => "Expected integer",
+                FieldType::Object => "Expected object",
+                FieldType::Boolean => "Expected boolean",
+                FieldType::Array => "Expected array",
+            }));
+            return;
+        }
+        if let Some(field) = self.field {
+            if let Some(shape) = &field.shape
+                && !shape.accepts_field(value, source.is_some(), |key| {
+                    self.children.contains_key(key)
+                })
+            {
+                issues.push(issue("Value does not match the declared setting shape"));
+            }
+            if let Some(number) = value.as_number()
+                && (field.minimum.is_some() || field.maximum.is_some())
+                && !in_range(number, field.minimum, field.maximum)
+            {
+                issues.push(issue("Number is outside the allowed range"));
+            }
+        }
+        if let Some(obj) = value.as_object() {
+            self.check_children(path, source, obj, issues);
         }
     }
 }

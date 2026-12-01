@@ -11,6 +11,8 @@ pub enum ConfigTarget<'a> {
 }
 
 impl Client {
+    /// Patch the project layer and return the merged public workspace settings.
+    /// Device tokens require both `config:write` and `config:read`.
     pub async fn update_config(
         &self,
         target: ConfigTarget<'_>,
@@ -28,12 +30,15 @@ impl Client {
             .await
     }
 
+    /// Read public global settings with the `config:read` scope.
     pub async fn global_config(&self) -> Result<ConfigInfo, ClientError> {
         self.transport
             .json(Method::GET, "/api/v1/global/config", None)
             .await
     }
 
+    /// Patch global settings and return their public view.
+    /// Device tokens require both `config:write` and `config:read`.
     pub async fn update_global_config(
         &self,
         patch: &ConfigPatch,

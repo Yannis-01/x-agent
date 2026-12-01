@@ -117,6 +117,21 @@ impl State {
         self.files().any(|f| f.target.path() == path)
     }
 
+    /// A close can race a reader, writer or reviewer that still owns its per-file lock.
+    /// Reclaim those last references after the work drains, including on idle servers.
+    fn reclaim_closed_layers(&mut self) {
+        let active: HashSet<_> = self.files().map(|f| f.target.path().to_owned()).collect();
+        self.slots
+            .retain(|p, lock| active.contains(p) || Arc::strong_count(lock) > 1);
+        self.reviews
+            .retain(|p, lock| active.contains(p) || Arc::strong_count(lock) > 1);
+        self.records.retain(|p, _| active.contains(p));
+        self.prepared.retain(|(p, _), _| active.contains(p));
+        self.observed.retain(|p, _| active.contains(p));
+        self.reload
+            .retain(|p| active.contains(p) || self.slots.contains_key(p));
+    }
+
     fn retire_layer(&mut self, path: &Path) {
         self.records.remove(path);
         self.prepared.retain(|(p, _), _| p != path);

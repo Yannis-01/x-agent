@@ -3,6 +3,13 @@ use super::*;
 use core_contracts::settings::FieldDiagnostic;
 use serde_json::Value;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum OwnerView {
+    All,
+    Read,
+    Edit,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct LayerProjection {
     pub values: Document,
@@ -15,8 +22,8 @@ impl FieldCatalog {
     pub fn project(&self, source: ConfigSource, raw: &Document) -> LayerProjection {
         let mut result = LayerProjection::default();
         for r in self.registrations.values() {
-            let all = self.owner_view(r, raw, true);
-            let visible = self.owner_view(r, raw, false);
+            let all = self.owner_view(r, raw, OwnerView::All);
+            let visible = self.owner_view(r, raw, OwnerView::Read);
             let mut usable = visible.clone();
             if let Ok(issues) = r.validate(Some(source), &all) {
                 for mut issue in issues {
@@ -70,7 +77,18 @@ impl FieldCatalog {
         diagnostics
     }
 
-    pub(super) fn owner_view(&self, r: &Registration, raw: &Document, private: bool) -> Document {
+    pub(super) fn owner_view(&self, r: &Registration, raw: &Document, view: OwnerView) -> Document {
+        self.owner_view_except(r, raw, view, &BTreeSet::new())
+    }
+
+    pub(super) fn owner_view_except(
+        &self,
+        r: &Registration,
+        raw: &Document,
+        view: OwnerView,
+        omit: &BTreeSet<&str>,
+    ) -> Document {
+        let private = view == OwnerView::All;
         let mut out = Document::new();
         let mut collapsed = Vec::new();
         for e in self
@@ -78,6 +96,10 @@ impl FieldCatalog {
             .values()
             .filter(|e| e.owner == r.owner && (private || !e.private))
         {
+            if omit.contains(e.path.as_str()) {
+                let _ = put(&mut out, &e.path, Value::Object(Document::new()));
+                continue;
+            }
             let direct = get(raw, &e.storage);
             if !private
                 && r.legacy_kinds
@@ -86,20 +108,7 @@ impl FieldCatalog {
             {
                 continue;
             }
-            let value = direct.or_else(|| {
-                r.compat
-                    .as_ref()?
-                    .path_pairs
-                    .iter()
-                    .rev()
-                    .find_map(|(old, new)| {
-                        if new == &e.storage {
-                            r.legacy_value(old, get(raw, old))
-                        } else {
-                            None
-                        }
-                    })
-            });
+            let value = Self::stored_value(r, e, raw);
             let masked = e.path.match_indices('.').any(|(i, _)| {
                 let p = &e.path[..i];
                 let physical = self.entries.get(p).map(|a| a.storage.as_str()).unwrap_or(p);
@@ -135,6 +144,15 @@ impl FieldCatalog {
                         {
                             remove(&mut extras, &descendant.storage[e.storage.len() + 1..]);
                         }
+                        // A child's logical name belongs to that child even when its actual
+                        // storage path is elsewhere. A coincidental old member is opaque data.
+                        for child in self
+                            .entries
+                            .values()
+                            .filter(|child| below(&child.path, &e.path))
+                        {
+                            remove(&mut extras, &child.path[e.path.len() + 1..]);
+                        }
                         // Old storage aliases are also consumed rather than exposed as extensions.
                         if let Some(c) = &r.compat {
                             for (old, _) in &c.path_pairs {
@@ -154,7 +172,9 @@ impl FieldCatalog {
                         && !v.is_null()
                         && ((v.is_object() && e.field.kind != FieldType::Object)
                             || (v.is_array() && e.field.kind != FieldType::Array)
-                            || (e.field.kind == FieldType::Object && !v.is_object())) =>
+                            || (view == OwnerView::Read
+                                && e.field.kind == FieldType::Object
+                                && !v.is_object())) =>
                 {
                     continue;
                 }
@@ -167,7 +187,12 @@ impl FieldCatalog {
                 value = Value::Object(Document::new());
             }
             if !private && let Some(shape) = &e.field.shape {
-                let Some(visible) = shape.public_value(&value) else {
+                let visible = if view == OwnerView::Edit {
+                    shape.editable_value(&value)
+                } else {
+                    shape.public_value(&value)
+                };
+                let Some(visible) = visible else {
                     continue;
                 };
                 value = visible;
@@ -186,6 +211,22 @@ impl FieldCatalog {
             project(&mut out);
         }
         out
+    }
+
+    pub(super) fn stored_value<'a>(
+        r: &Registration,
+        e: &Entry,
+        raw: &'a Document,
+    ) -> Option<&'a Value> {
+        get(raw, &e.storage).or_else(|| {
+            r.compat
+                .as_ref()?
+                .path_pairs
+                .iter()
+                .rev()
+                .filter(|(_, new)| new == &e.storage)
+                .find_map(|(old, _)| r.legacy_value(old, get(raw, old)))
+        })
     }
 }
 

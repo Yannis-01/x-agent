@@ -2,6 +2,69 @@ use super::*;
 use crate::settings::{SettingsPaths, WorkspaceBinding};
 use std::fs;
 
+#[tokio::test]
+async fn accepted_global_update_returns_its_saved_values_after_workspace_close() {
+    use serde_json::json;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let user = root.join("user");
+    fs::create_dir(&user).unwrap();
+    let engine = SettingsEngine::new(SettingsPaths {
+        user_dir: user.clone(),
+        home_dir: root.to_owned(),
+        additional_dir: None,
+    });
+    let handle = engine
+        .bind_workspace(WorkspaceBinding {
+            root: root.into(),
+            directory: root.into(),
+            enabled_sources: Some(vec![ConfigSource::User]),
+            flag_document: None,
+        })
+        .unwrap();
+    engine
+        .register_fields(Registration::new(
+            "example",
+            [FieldSpec::string("theme"), FieldSpec::string("displayName")],
+        ))
+        .unwrap();
+    engine.read_global(&handle).await.unwrap();
+    let global = engine.global_target().unwrap();
+    let gate = engine.gate(global.path()).lock_owned().await;
+    let patch = json!({"theme":"dark","displayName":"Ada"})
+        .as_object()
+        .unwrap()
+        .clone();
+    let mut update = std::pin::pin!(engine.update_global(&handle, patch.clone()));
+    // Poll through admission, and keep the global file unavailable for commit.
+    tokio::select! {
+        biased;
+        done = &mut update => panic!("update finished while its file was locked: {done:?}"),
+        () = std::future::ready(()) => {}
+    }
+    engine.close_workspace(&handle);
+    drop(gate);
+    assert_eq!(update.await.unwrap(), patch);
+    assert!(matches!(
+        engine
+            .update_global(
+                &handle,
+                json!({"theme":"light"}).as_object().unwrap().clone()
+            )
+            .await,
+        Err(SettingsError::UnknownWorkspace)
+    ));
+    for (path, expected) in [
+        (global.path().to_owned(), json!({"theme":"dark"})),
+        (user.join("settings.json"), json!({"displayName":"Ada"})),
+    ] {
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&fs::read(path).unwrap()).unwrap(),
+            expected
+        );
+    }
+}
+
 #[test]
 fn a_reserved_global_identity_is_rejected_by_workspace_and_global_user_bindings() {
     let tmp = tempfile::tempdir().unwrap();

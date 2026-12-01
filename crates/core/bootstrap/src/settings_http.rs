@@ -2,14 +2,14 @@
 mod host;
 pub(crate) use host::HostSettings;
 
-use crate::{ServerState, device_credentials::TokenScope};
+use crate::{RequestIdentity, ServerState, device_credentials::TokenScope};
 use axum::{
     Extension, Json, Router,
     extract::{
         Query, State,
         rejection::{JsonRejection, QueryRejection},
     },
-    http::{Method, StatusCode},
+    http::{HeaderMap, Method, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, patch},
 };
@@ -28,15 +28,61 @@ pub(crate) struct ConfigPrincipal {
 
 pub(crate) fn route_scope(method: &Method, path: &str) -> Option<TokenScope> {
     match (method, path) {
-        (&Method::GET, "/api/v1/global/config" | "/api/v2/global/config" | DIAGNOSTICS) => {
-            Some(TokenScope::ConfigRead)
-        }
+        (
+            &Method::GET | &Method::HEAD,
+            "/api/v1/global/config" | "/api/v2/global/config" | DIAGNOSTICS,
+        ) => Some(TokenScope::ConfigRead),
         (
             &Method::PATCH,
             "/api/v1/config" | "/api/v2/config" | "/api/v1/global/config" | "/api/v2/global/config",
         ) => Some(TokenScope::ConfigWrite),
         _ => None,
     }
+}
+
+pub(crate) async fn authenticate(
+    state: ServerState,
+    headers: HeaderMap,
+    required: TokenScope,
+    diagnostics: bool,
+) -> Result<(RequestIdentity, ConfigPrincipal), RequestError> {
+    use TokenScope::*;
+    let authenticated = tokio::task::spawn_blocking(move || {
+        let (identity, granted) = state.authenticated_scopes(
+            &headers,
+            &[
+                ConfigRead,
+                ConfigWrite,
+                Read,
+                Write,
+                Approve,
+                PluginManage,
+                ProfileManage,
+                Bootstrap,
+            ],
+        )?;
+        let root = matches!(identity, RequestIdentity::Launcher) && state.auth_token.is_some();
+        let missing = if diagnostics && !root {
+            Some("root")
+        } else if required == ConfigWrite && !granted.contains(&ConfigWrite) {
+            Some("config:write")
+        } else if !granted.contains(&ConfigRead) {
+            // Both SDK PATCH responses contain a public configuration view.
+            Some("config:read")
+        } else {
+            None
+        };
+        Some((identity, root, missing))
+    })
+    .await
+    .ok()
+    .flatten();
+    let (identity, root, missing) = authenticated.ok_or(RequestError::Unauthorized)?;
+    if let Some(scope) = missing {
+        return Err(RequestError::ScopeRequired(scope));
+    }
+    let owner = identity.session_owner().unwrap_or("local-user").to_owned();
+    Ok((identity, ConfigPrincipal { owner, root }))
 }
 
 pub(crate) fn routes() -> Router<ServerState> {
@@ -55,9 +101,9 @@ struct Selector {
     directory: Option<String>,
 }
 
-enum RequestError {
+pub(crate) enum RequestError {
     Unauthorized,
-    RootRequired,
+    ScopeRequired(&'static str),
     Settings(SettingsError),
 }
 
@@ -71,7 +117,7 @@ impl IntoResponse for RequestError {
     fn into_response(self) -> Response {
         match self {
             Self::Unauthorized => unauthorized(),
-            Self::RootRequired => forbidden("root"),
+            Self::ScopeRequired(scope) => forbidden(scope),
             Self::Settings(err) => settings_error_response(err),
         }
     }
@@ -108,7 +154,7 @@ async fn resolve(
     host: Arc<HostSettings>,
     owner: String,
     query: Selector,
-) -> Result<WorkspaceHandle, SettingsError> {
+) -> Result<host::WorkspaceLease, SettingsError> {
     tokio::task::spawn_blocking(move || host.locate(&state, &owner, query))
         .await
         .map_err(|_| SettingsError::Unavailable("workspace discovery unavailable".into()))?
@@ -161,7 +207,7 @@ async fn global(
 ) -> Reply {
     principal(caller)?;
     let host = configured(&state)?;
-    let handle = host.global_handle()?;
+    let handle = host.global_handle().await?;
     Ok(Json(Value::Object(host.engine.read_global(&handle).await?)))
 }
 
@@ -173,7 +219,7 @@ async fn update_global(
     principal(caller)?;
     let host = configured(&state)?;
     let body = patch_document(input)?;
-    let handle = host.global_handle()?;
+    let handle = host.global_handle().await?;
     Ok(Json(Value::Object(
         host.engine.update_global(&handle, body).await?,
     )))
@@ -185,7 +231,7 @@ async fn diagnostics(
 ) -> Reply {
     let principal = principal(caller)?;
     if !principal.root {
-        return Err(RequestError::RootRequired);
+        return Err(RequestError::ScopeRequired("root"));
     }
     let host = configured(&state)?;
     let mut handles = host.handles(&principal.owner)?;

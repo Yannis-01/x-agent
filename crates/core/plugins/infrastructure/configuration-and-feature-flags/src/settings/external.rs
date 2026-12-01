@@ -171,23 +171,23 @@ impl SettingsEngine {
         let _permit = gate.lock().await;
         let reader = file.clone();
         let current = blocking(move || Ok(read_disk(&reader))).await?;
-        let same_candidate = self
-            .state()
-            .observed
-            .get(&path)
-            .is_some_and(|o| same_disk(&o.candidate, &disk));
-        if !same_disk(&current, &disk) || !same_candidate {
+        let mut state = self.state();
+        if !same_disk(&current, &disk) || !state.references(&path) {
+            return Ok(());
+        }
+        let Some(observation) = state.observed.get_mut(&path) else {
+            return Ok(());
+        };
+        if !same_disk(&observation.candidate, &disk) {
             return Ok(());
         }
         if blocked {
-            if let Some(o) = self.state().observed.get_mut(&path) {
-                o.rejected = true;
-            }
+            observation.rejected = true;
             return Ok(());
         }
         // A newly accepted file may contain historical keys; process them at the next load.
-        self.state().prepared.retain(|(p, _), _| p != &path);
-        self.publish(
+        state.prepared.retain(|(p, _), _| p != &path);
+        state.publish_layer(
             &file,
             Record {
                 disk,
@@ -199,3 +199,7 @@ impl SettingsEngine {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/settings/external.rs"]
+mod tests;

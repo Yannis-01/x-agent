@@ -247,11 +247,12 @@ impl SettingsEngine {
     }
 
     pub(super) fn watch_batch(&self, force: bool) -> Batch {
-        self.inner
-            .watch
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .batch(force, Instant::now())
+        let mut watch = self.inner.watch.lock().unwrap_or_else(|p| p.into_inner());
+        let now = Instant::now();
+        if force || due(watch.last_reconcile, RECONCILE, now) {
+            self.state().reclaim_closed_layers();
+        }
+        watch.batch(force, now)
     }
     pub(super) fn retry_review(&self, path: &Path, stable: bool) {
         let mut watch = self.inner.watch.lock().unwrap_or_else(|p| p.into_inner());

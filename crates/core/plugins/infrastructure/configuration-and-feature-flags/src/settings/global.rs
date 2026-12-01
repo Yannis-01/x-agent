@@ -160,36 +160,24 @@ impl SettingsEngine {
             )
         };
         let user_raw = raw_document(&user_doc)?;
-        let logical = catalog
-            .migrate(ConfigSource::User, &user_raw)
-            .unwrap_or(user_raw);
-        let mut public = catalog.project(ConfigSource::User, &logical).values;
-        public.extend(
-            project(&catalog, &global_doc)?
-                .into_iter()
-                .filter(|(k, _)| global_key(k)),
-        );
-        Ok(public)
+        let global_raw = raw_document(&global_doc)?;
+        Ok(public_global_view(&catalog, &user_raw, &global_raw))
     }
     pub async fn update_global(
         &self,
         workspace: &WorkspaceHandle,
         patch: Document,
     ) -> Result<Document, SettingsError> {
+        // Admission and close are ordered by the workspace table lock. After admission the
+        // two service-wide files belong to this operation even if the handle is closed.
         self.workspace(workspace)?;
-        // Keep an accepted two-file update running when the HTTP caller disconnects.
         let engine = self.clone();
-        let workspace = workspace.clone();
-        tokio::spawn(async move { engine.commit_global(&workspace, patch).await })
+        tokio::spawn(async move { engine.commit_global(patch).await })
             .await
             .map_err(|e| SettingsError::Unavailable(e.to_string()))?
     }
 
-    async fn commit_global(
-        &self,
-        workspace: &WorkspaceHandle,
-        patch: Document,
-    ) -> Result<Document, SettingsError> {
+    async fn commit_global(&self, patch: Document) -> Result<Document, SettingsError> {
         let (g, u): (Document, Document) = patch.into_iter().partition(|(k, _)| global_key(k));
         let user = self.global_user()?;
         let global = self.global_target()?;
@@ -206,7 +194,7 @@ impl SettingsEngine {
             catalog.validate_change(WritableSource::User, raw, &change.mutation)?;
             Ok(Some(change))
         };
-        let global_raw = raw_document(&grec)?;
+        let mut global_raw = raw_document(&grec)?;
         let global_change = plan(
             g,
             grec.disk.writable_hash().expect("readable source"),
@@ -221,8 +209,8 @@ impl SettingsEngine {
         } else {
             let logical = catalog
                 .migrate(ConfigSource::User, &user_raw)
-                .unwrap_or_else(|_| user_raw.clone());
-            let hash = if logical == user_raw {
+                .unwrap_or_else(|_| user_raw.as_ref().clone());
+            let hash = if logical == *user_raw {
                 before_hash
             } else {
                 super::canonical::layer_hash(&logical)?
@@ -231,14 +219,17 @@ impl SettingsEngine {
         };
         // Only a fully validated request may trigger the first-load migration.
         self.ensure_loaded(&user).await?;
+        let accepted = self
+            .state()
+            .records
+            .get(user.target.path())
+            .cloned()
+            .ok_or_else(|| {
+                SettingsError::Unavailable("user settings baseline unavailable".into())
+            })?;
+        let mut saved_user = raw_document(&accepted)?;
         let mut committed = false;
         if let Some(mut change) = user_change {
-            let accepted = self
-                .state()
-                .records
-                .get(user.target.path())
-                .cloned()
-                .ok_or(SettingsError::UnknownWorkspace)?;
             let current = accepted
                 .disk
                 .writable_hash()
@@ -256,48 +247,54 @@ impl SettingsEngine {
                 catalog.validate_change(WritableSource::User, &user_raw, &change.mutation)?;
                 change.hash = before_hash;
             }
-            let result = self.commit_file(user, None, change).await?;
+            let (result, document) = self.commit_file(user, None, change).await?;
             committed = result.changed;
+            saved_user = document;
         }
         if let Some(change) = global_change {
             let permit = self.gate(global.path()).lock_owned().await;
             let engine = self.clone();
+            let write_catalog = catalog.clone();
             let result = blocking(move || {
                 let _permit = permit;
                 let mut lock = global.lock(WritableSource::User, LOCK_TIMEOUT)?;
                 lock.compare(&change.hash)?;
                 let empty = Document::new();
-                let draft = catalog.apply(
+                let draft = write_catalog.apply(
                     WritableSource::User,
                     lock.document().unwrap_or(&empty),
                     &change.mutation,
                     None,
                 )?;
-                let disk = Disk::from_document(Some(draft.clone()))?;
+                let saved = Arc::new(draft.clone());
                 let result = lock.commit(draft)?;
                 if result.changed {
-                    engine.publish_global(&global, disk, Some(ChangeOrigin::InternalWrite));
+                    engine.publish_global(
+                        &global,
+                        Disk::Present(saved.clone(), result.hash),
+                        Some(ChangeOrigin::InternalWrite),
+                    );
                 }
-                Ok(())
+                Ok(saved)
             })
             .await;
-            if let Err(e) = result {
+            global_raw = result.map_err(|e| {
                 if !committed {
-                    return Err(e);
+                    return e;
                 }
-                let status = if matches!(e, SettingsError::CommitUnconfirmed { .. }) {
-                    "unconfirmed"
-                } else {
-                    "not_committed"
-                };
-                return Err(SettingsError::PartialGlobal {
+                SettingsError::PartialGlobal {
                     user_status: "committed".into(),
-                    global_status: status.into(),
+                    global_status: if matches!(e, SettingsError::CommitUnconfirmed { .. }) {
+                        "unconfirmed"
+                    } else {
+                        "not_committed"
+                    }
+                    .into(),
                     message: e.to_string(),
-                });
-            }
+                }
+            })?;
         }
-        self.read_global(workspace).await
+        Ok(public_global_view(&catalog, &saved_user, &global_raw))
     }
     pub fn merge_flag_inputs(
         &self,
@@ -322,16 +319,26 @@ impl SettingsEngine {
     }
 }
 
-fn raw_document(record: &Record) -> Result<Document, SettingsError> {
+fn raw_document(record: &Record) -> Result<Arc<Document>, SettingsError> {
     match &record.disk {
-        Disk::Missing => Ok(Document::new()),
-        Disk::Present(d, _) => Ok(d.as_ref().clone()),
+        Disk::Missing => Ok(Arc::default()),
+        Disk::Present(d, _) => Ok(d.clone()),
         Disk::Invalid(e) => Err(SettingsError::SourceSyntax(e.clone())),
     }
 }
-fn project(catalog: &FieldCatalog, record: &Record) -> Result<Document, SettingsError> {
-    let raw = raw_document(record)?;
-    Ok(catalog.project(ConfigSource::User, &raw).values)
+fn public_global_view(catalog: &FieldCatalog, user: &Document, global: &Document) -> Document {
+    let logical = catalog.migrate(ConfigSource::User, user);
+    let mut public = catalog
+        .project(ConfigSource::User, logical.as_ref().unwrap_or(user))
+        .values;
+    public.extend(
+        catalog
+            .project(ConfigSource::User, global)
+            .values
+            .into_iter()
+            .filter(|(k, _)| global_key(k)),
+    );
+    public
 }
 
 #[cfg(test)]

@@ -89,14 +89,11 @@ fn parse_sources(value: &str) -> io::Result<Vec<ConfigSource>> {
 pub struct ChildSettingsFile(Option<NamedTempFile>);
 impl ChildSettingsFile {
     pub(crate) fn attach(command: &mut Command, input: Option<&Document>) -> io::Result<Self> {
-        use sha2::{Digest, Sha256};
         let file = if let Some(document) = input {
-            let bytes = serde_json::to_vec(document)?;
-            let prefix = format!("codeagent-settings-{:x}-", Sha256::digest(&bytes));
             let mut builder = tempfile::Builder::new();
-            builder.prefix(&prefix);
+            builder.prefix("codeagent-settings-").rand_bytes(24);
             let mut file = builder.make(codeagent_plugin_configuration_and_feature_flags::settings::storage::create_private_file)?;
-            file.write_all(&bytes)?;
+            serde_json::to_writer(&mut file, document)?;
             file.flush()?;
             Some(file)
         } else {
@@ -116,3 +113,7 @@ impl ChildSettingsFile {
         self.0.as_ref().map(|file| file.path())
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/settings_startup.rs"]
+mod tests;

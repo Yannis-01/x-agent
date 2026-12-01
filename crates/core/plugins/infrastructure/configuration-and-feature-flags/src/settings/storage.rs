@@ -11,6 +11,7 @@ mod platform;
 mod publish;
 
 pub use gitignore::ensure_gitignore;
+pub(super) use gitignore::ensure_local_gitignored;
 pub use path::FileTarget;
 
 use super::{
@@ -79,6 +80,38 @@ fn load(directory: &Directory, name: &OsStr) -> io::Result<Option<RawFile>> {
     };
     let (bytes, stamp) = read_stable(&file)?;
     Ok(Some(RawFile { file, bytes, stamp }))
+}
+
+fn entry_stamp(directory: &Directory, name: &OsStr) -> io::Result<Option<platform::FileStamp>> {
+    open_optional(directory.open_file(name))?
+        .as_ref()
+        .map(platform::stamp)
+        .transpose()
+}
+
+// Read through the live path. Recheck its directory and entry after the caller's
+// potentially expensive parsing or hashing, including when confirming a completed rename.
+fn checked_entry<T>(
+    bound: &Directory,
+    target: &FileTarget,
+    inspect: impl FnOnce(Option<&RawFile>) -> Result<T, SettingsError>,
+) -> Result<T, SettingsError> {
+    let reopen = || {
+        target.recheck()?;
+        bound
+            .reopen(target.parent())
+            .map_err(|e| io_error(target.path(), e))
+    };
+    let live = reopen()?;
+    let raw = load(&live, target.name()).map_err(|e| io_error(target.path(), e))?;
+    let result = inspect(raw.as_ref())?;
+    let stamp = entry_stamp(&reopen()?, target.name()).map_err(|e| io_error(target.path(), e))?;
+    if stamp.as_ref() != raw.as_ref().map(|r| &r.stamp) {
+        return Err(SettingsError::SourceBusy(
+            "settings entry changed during verification".into(),
+        ));
+    }
+    Ok(result)
 }
 
 fn read_stable(mut file: &File) -> io::Result<(Vec<u8>, platform::FileStamp)> {
@@ -216,6 +249,9 @@ impl LockedFile {
         }
         let hash = layer_hash(&draft)?;
         if hash == self.hash || (self.original.is_none() && draft.is_empty()) {
+            checked_entry(&self.directory, &self.target, |current| {
+                self.check_hash(current)
+            })?;
             return Ok(WriteResult {
                 changed: false,
                 hash: self.hash,
@@ -244,27 +280,22 @@ impl LockedFile {
                 .open_edit(self.target.name())
                 .map_err(|e| io_error(path, e))?;
         }
-        publish::replace(
-            &self.directory,
-            self.target.name(),
-            candidate.as_ref(),
-            &bytes,
-        )
-        .map_err(|failure| match failure {
-            publish::Failure::Before(e) => io_error(path, e),
-            publish::Failure::Atomic(e) => self.atomic_error(e),
-            publish::Failure::After(stage) => SettingsError::CommitUnconfirmed {
-                source: self.source,
-                stage: stage.into(),
-            },
-        })?;
-        let read_back = (|| {
-            self.target.recheck()?;
-            let raw = load(&self.directory, self.target.name()).map_err(|e| io_error(path, e))?;
-            let (_, actual) = decode(raw.as_ref())?;
-            let stamp = raw.map(|r| r.stamp);
-            Ok::<_, SettingsError>((actual, stamp))
-        })();
+        let staged = publish::stage(&self.directory, candidate.as_ref(), &bytes)
+            .map_err(|e| io_error(path, e))?;
+        self.publish_staged(staged, stamp.as_ref())?;
+        self.confirm_published(hash)?;
+        self.original = Some(draft);
+        self.hash = hash;
+        Ok(WriteResult {
+            changed: true,
+            hash,
+        })
+    }
+
+    fn confirm_published(&mut self, hash: LayerHash) -> Result<(), SettingsError> {
+        let read_back = checked_entry(&self.directory, &self.target, |raw| {
+            Ok((decode(raw)?.1, raw.map(|r| r.stamp.clone())))
+        });
         match read_back {
             Ok((actual, stamp)) if actual == hash && stamp.is_some() => self.stamp = stamp,
             _ => {
@@ -274,13 +305,47 @@ impl LockedFile {
                 });
             }
         }
-        self.original = Some(draft);
-        self.hash = hash;
-        Ok(WriteResult {
-            changed: true,
-            hash,
-        })
+        Ok(())
     }
+
+    fn publish_staged(
+        &self,
+        staged: publish::Draft<'_>,
+        expected_stamp: Option<&platform::FileStamp>,
+    ) -> Result<(), SettingsError> {
+        let name = self.target.name();
+        checked_entry(&self.directory, &self.target, |current| {
+            self.check_hash(current)?;
+            if current.map(|r| &r.stamp) != expected_stamp {
+                return Err(SettingsError::SourceBusy(
+                    "settings file changed while preparing to publish; retry the write".into(),
+                ));
+            }
+            Ok(())
+        })?;
+        staged
+            .publish(name, expected_stamp.is_some())
+            .map_err(|failure| match failure {
+                publish::Failure::Atomic(e) => self.atomic_error(e),
+                publish::Failure::After(stage) => SettingsError::CommitUnconfirmed {
+                    source: self.source,
+                    stage: stage.into(),
+                },
+            })
+    }
+
+    fn check_hash(&self, raw: Option<&RawFile>) -> Result<(), SettingsError> {
+        let (_, current_hash) = decode(raw)?;
+        if current_hash != self.hash {
+            return Err(SettingsError::LayerHashConflict {
+                source: self.source,
+                expected_hash: self.hash,
+                current_hash,
+            });
+        }
+        Ok(())
+    }
+
     fn atomic_error(&self, err: io::Error) -> SettingsError {
         let current = load(&self.directory, self.target.name())
             .ok()

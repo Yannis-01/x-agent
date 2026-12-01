@@ -19,8 +19,27 @@ impl FieldCatalog {
                 &e.path
             };
             let mut parent = &mut root;
+            let required_below = (kind == SchemaKind::Effective && e.field.required).then(|| {
+                path.rmatch_indices('.')
+                    .find(|(i, _)| self.entries.contains_key(&path[..*i]))
+                    .map_or(0, |(i, _)| i)
+            });
+            let mut prefix_len = 0;
             let mut parts = path.split('.').peekable();
             while let Some(segment) = parts.next() {
+                prefix_len += usize::from(prefix_len > 0) + segment.len();
+                if required_below.is_some_and(|boundary| prefix_len > boundary) {
+                    let required = parent
+                        .as_object_mut()
+                        .expect("object schema")
+                        .entry("required")
+                        .or_insert_with(|| json!([]))
+                        .as_array_mut()
+                        .expect("required array");
+                    if !required.iter().any(|name| name == segment) {
+                        required.push(json!(segment));
+                    }
+                }
                 if parts.peek().is_none() {
                     let s = &mut parent["properties"][segment];
                     if let Some(shape) = &e.field.shape {
@@ -59,18 +78,20 @@ impl FieldCatalog {
                     if let Some(max) = e.field.maximum {
                         s["maximum"] = json!(max);
                     }
-                    if e.field.required && kind == SchemaKind::Effective {
-                        if parent.get("required").is_none() {
-                            parent["required"] = json!([]);
-                        }
-                        if let Some(required) = parent["required"].as_array_mut() {
-                            required.push(json!(segment));
-                        }
-                    }
                 } else {
                     let node = &mut parent["properties"][segment];
-                    if node.get("type").is_none() {
-                        *node = json!({"type":"object","properties":{}});
+                    // A layer shape wraps the object in anyOf to also accept null masks.
+                    // Its fixed children belong beside its additionalProperties rule.
+                    if kind == SchemaKind::Layer && node["anyOf"][0]["type"] == "object" {
+                        parent = &mut node["anyOf"][0];
+                        continue;
+                    }
+                    if node.is_null() {
+                        *node = if kind == SchemaKind::Layer {
+                            json!({"type":["object","null"],"properties":{}})
+                        } else {
+                            json!({"type":"object","properties":{}})
+                        };
                     }
                     parent = node;
                 }

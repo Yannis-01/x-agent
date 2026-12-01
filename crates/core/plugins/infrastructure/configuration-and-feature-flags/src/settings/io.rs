@@ -35,33 +35,76 @@ impl Record {
         self.diagnostic = Some(message);
         self.migration_retry = Some(Instant::now() + MIGRATION_RETRY_DELAY);
     }
+
+    fn migration_draft(
+        &mut self,
+        catalog: &FieldCatalog,
+        source: ConfigSource,
+    ) -> Option<Document> {
+        let Disk::Present(original, _) = &self.disk else {
+            return None;
+        };
+        match catalog.migrate(source, original) {
+            Ok(draft) => (&draft != original.as_ref()).then_some(draft),
+            Err(error) => {
+                self.diagnostic = Some(error.to_string());
+                None
+            }
+        }
+    }
 }
 
-fn migrate_locked(
+fn load_layer(
+    file: &FileLayer,
     catalog: &FieldCatalog,
-    source: ConfigSource,
-    lock: &mut LockedFile,
     previous: Option<&Record>,
-) -> Result<(Record, Option<ChangeOrigin>), SettingsError> {
-    let disk = Disk::from_document(lock.document().cloned())?;
-    if let Some(old) = previous
-        && !same_disk(&old.disk, &disk)
-    {
-        // A migration retry must not accept a concurrent editor's change before hook review.
-        return Ok((old.awaiting_external_review(), None));
-    }
+) -> Result<(Record, Option<LockedFile>), SettingsError> {
+    // Rebuilding the catalog may reinterpret an accepted layer. An external edit
+    // must pass review before it can replace that baseline.
+    let disk = previous
+        .map(|r| r.disk.clone())
+        .unwrap_or_else(|| read_disk(file));
     let mut record = Record::layer_baseline(disk, previous);
-    let Some(original) = lock.document() else {
+    let Some(source) = file.writable else {
         return Ok((record, None));
     };
-    let draft = match catalog.migrate(source, original) {
-        Ok(draft) if &draft != original => draft,
-        Ok(_) => return Ok((record, None)),
+    let Some(mut draft) = record.migration_draft(catalog, file.source) else {
+        return Ok((record, None));
+    };
+    if !file.can_write() {
+        record.defer_migration("settings migration deferred because the file is read-only".into());
+        return Ok((record, None));
+    }
+    let timeout = if previous.is_some_and(|r| r.migration_retry.is_some()) {
+        Duration::ZERO
+    } else {
+        LOCK_TIMEOUT
+    };
+    let mut lock = match file.target.lock(source, timeout) {
+        Ok(lock) => lock,
+        Err(SettingsError::SourceSyntax(message)) => {
+            let record = previous
+                .map(Record::awaiting_external_review)
+                .unwrap_or_else(|| Record::layer_baseline(Disk::Invalid(message), None));
+            return Ok((record, None));
+        }
         Err(error) => {
-            record.diagnostic = Some(error.to_string());
+            record.defer_migration(error.to_string());
             return Ok((record, None));
         }
     };
+    // Another process may have saved the file after our read-only preview. On the
+    // first load replan its migration; an already accepted layer needs hook review.
+    if Some(*lock.hash()) != record.disk.writable_hash() {
+        if let Some(old) = previous {
+            return Ok((old.awaiting_external_review(), None));
+        }
+        record = Record::layer_baseline(Disk::from_document(lock.document().cloned())?, None);
+        let Some(updated) = record.migration_draft(catalog, file.source) else {
+            return Ok((record, None));
+        };
+        draft = updated;
+    }
     let result = match lock.commit(draft) {
         Ok(result) => result,
         Err(error) => {
@@ -73,10 +116,7 @@ fn migrate_locked(
         Arc::new(lock.document().expect("committed draft").clone()),
         result.hash,
     );
-    Ok((
-        record,
-        result.changed.then_some(ChangeOrigin::InternalWrite),
-    ))
+    Ok((record, result.changed.then_some(lock)))
 }
 
 impl FileLayer {
@@ -125,81 +165,56 @@ impl SettingsEngine {
         let file = file.clone();
         blocking(move || {
             let _permit = permit;
-            let previous = accepted.as_deref();
-            // Retrying a deferred migration must not make an already readable layer wait
-            // for another writer. The first load still waits for an in-progress commit.
-            let timeout = if previous.is_some_and(|r| r.migration_retry.is_some()) {
-                Duration::ZERO
-            } else {
-                LOCK_TIMEOUT
-            };
-            let mut lock = file
-                .writable
-                .filter(|_| file.can_write() && file.target.path().exists())
-                .map(|writable| file.target.lock(writable, timeout));
-            let (mut record, origin) = match &mut lock {
-                Some(Ok(locked)) => migrate_locked(&catalog, file.source, locked, previous)?,
-                Some(Err(SettingsError::SourceSyntax(message))) => {
-                    let record = previous
-                        .map(Record::awaiting_external_review)
-                        .unwrap_or_else(|| {
-                            Record::layer_baseline(Disk::Invalid(message.clone()), None)
-                        });
-                    (record, None)
-                }
-                unavailable => {
-                    let disk = previous
-                        .map(|r| r.disk.clone())
-                        .unwrap_or_else(|| read_disk(&file));
-                    let mut record = Record::layer_baseline(disk, previous);
-                    if file.writable.is_some()
-                        && let Disk::Present(raw, _) = &record.disk
-                        && catalog
-                            .migrate(file.source, raw)
-                            .is_ok_and(|draft| &draft != raw.as_ref())
-                    {
-                        let reason = match unavailable {
-                            Some(Err(error)) => error.to_string(),
-                            _ => "settings migration deferred because the file is read-only".into(),
-                        };
-                        record.defer_migration(reason);
-                    }
-                    (record, None)
-                }
-            };
-            if origin.is_some()
+            let (mut record, migration_lock) = load_layer(&file, &catalog, accepted.as_deref())?;
+            if migration_lock.is_some()
                 && file.writable == Some(WritableSource::Local)
                 && let Some(root) = &file.project_root
-                && super::storage::ensure_gitignore(root).is_err()
+                && super::storage::ensure_local_gitignored(root, &file.target).is_err()
             {
                 record.diagnostic =
                     Some("settings were migrated but .gitignore could not be updated".into());
             }
-            engine.publish(&file, record, origin);
-            engine.state().prepared.insert(key, epoch);
+            let origin = migration_lock.as_ref().map(|_| ChangeOrigin::InternalWrite);
+            {
+                let mut state = engine.state();
+                if state.references(file.target.path()) {
+                    state.publish_layer(&file, record, origin);
+                    state.prepared.insert(key, epoch);
+                }
+            }
+            drop(migration_lock);
             Ok(())
         })
         .await
     }
 
     pub(super) fn publish(&self, file: &FileLayer, record: Record, origin: Option<ChangeOrigin>) {
+        self.state().publish_layer(file, record, origin);
+    }
+}
+
+impl super::State {
+    pub(super) fn publish_layer(
+        &mut self,
+        file: &FileLayer,
+        record: Record,
+        origin: Option<ChangeOrigin>,
+    ) {
         let path = file.target.path();
-        let mut state = self.state();
-        if state.records.get(path).is_some_and(|old| **old == record) {
+        if self.records.get(path).is_some_and(|old| **old == record) {
             return;
         }
-        if state
+        if self
             .records
             .get(path)
             .is_none_or(|old| !same_disk(&old.disk, &record.disk))
         {
             // A diagnostic or migration retry deadline can change while an editor's
             // candidate is being reviewed. Keep that observation alive.
-            state.observed.remove(path);
+            self.observed.remove(path);
         }
-        state.records.insert(path.to_owned(), Arc::new(record));
-        state
-            .snapshots
+        self.records.insert(path.to_owned(), Arc::new(record));
+        self.snapshots
             .retain(|_, entry| !entry.records.contains_key(path));
         if let Some(origin) = origin {
             let change = SettingsChange {
@@ -208,12 +223,13 @@ impl SettingsEngine {
                 project_root: file.project_root.clone(),
                 origin,
             };
-            state
-                .listeners
+            self.listeners
                 .retain(|listener| listener.send(change.clone()).is_ok());
         }
     }
+}
 
+impl SettingsEngine {
     pub(super) async fn write_scoped(
         &self,
         owner: Option<String>,
@@ -222,14 +238,16 @@ impl SettingsEngine {
     ) -> Result<WriteResult, SettingsError> {
         let file = self.target(workspace, change.source)?;
         self.ensure_loaded(&file).await?;
-        self.commit_file(file, owner, change).await
+        self.commit_file(file, owner, change)
+            .await
+            .map(|(result, _)| result)
     }
     pub(super) async fn commit_file(
         &self,
         file: FileLayer,
         owner: Option<String>,
         change: WriteFields,
-    ) -> Result<WriteResult, SettingsError> {
+    ) -> Result<(WriteResult, Arc<Document>), SettingsError> {
         let permit = self.gate(file.target.path()).lock_owned().await;
         let engine = self.clone();
         blocking(move || {
@@ -262,7 +280,7 @@ impl SettingsEngine {
                 engine.publish(
                     &file,
                     Record {
-                        disk: Disk::Present(raw, updated.hash),
+                        disk: Disk::Present(raw.clone(), updated.hash),
                         diagnostic: deferred.and_then(|r| r.diagnostic.clone()),
                         migration_retry: deferred.and_then(|r| r.migration_retry),
                     },
@@ -274,13 +292,15 @@ impl SettingsEngine {
                 && file.target.path().is_file()
                 && let Some(root) = &file.project_root
             {
-                super::storage::ensure_gitignore(root).map_err(|_| SettingsError::PostCommit {
-                    source: change.source,
-                    stage: "gitignore".into(),
-                    hash: updated.hash,
+                super::storage::ensure_local_gitignored(root, &file.target).map_err(|_| {
+                    SettingsError::PostCommit {
+                        source: change.source,
+                        stage: "gitignore".into(),
+                        hash: updated.hash,
+                    }
                 })?;
             }
-            Ok(updated)
+            Ok((updated, raw))
         })
         .await
     }

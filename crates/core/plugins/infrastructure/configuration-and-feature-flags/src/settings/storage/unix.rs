@@ -71,6 +71,18 @@ impl Directory {
         Ok(fd)
     }
 
+    pub(super) fn reopen(&self, path: &Path) -> io::Result<Self> {
+        let live = Self::open(path, false)?;
+        let actual = live.0.metadata()?;
+        let bound = self.0.metadata()?;
+        if (actual.dev(), actual.ino()) != (bound.dev(), bound.ino()) {
+            return Err(io::Error::other(
+                "settings directory changed during the write",
+            ));
+        }
+        Ok(live)
+    }
+
     pub(super) fn open_file(&self, name: &OsStr) -> io::Result<File> {
         self.open_regular(name, OFlags::RDONLY)
     }

@@ -156,6 +156,40 @@ async fn serve_preserves_unregistered_fields_and_rejects_edits_to_them() {
 }
 
 #[test]
+fn invalid_workspace_settings_publish_a_failed_launch() {
+    for flags in [
+        vec!["--settings", "{invalid"],
+        vec!["--settings", "missing-settings.json"],
+        vec!["--setting-sources", "unknown"],
+        vec!["--inherit-settings"],
+        vec!["--settings"],
+        vec!["--setting-sources"],
+        vec!["--settings", "--bind", "127.0.0.1:0"],
+        vec!["--setting-sources", "--profile", "unused.yaml"],
+        vec!["--settings", "{}", "--settings", "{}"],
+        vec!["--setting-sources", "user", "--setting-sources", "project"],
+        vec!["--inherit-settings", "--inherit-settings"],
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let result = Command::new(env!("CARGO_BIN_EXE_codeagent-server"))
+            .current_dir(dir.path())
+            .arg("serve")
+            .args(&flags)
+            .arg("--data-dir")
+            .arg(dir.path())
+            .env_remove("CODEAGENT3_FLAG_SETTINGS_PATH")
+            .output()
+            .unwrap();
+        assert!(!result.status.success(), "{flags:?}");
+        let status: Value =
+            serde_json::from_slice(&fs::read(dir.path().join("service-status.json")).unwrap())
+                .unwrap();
+        assert_eq!(status["state"], "StartupFailed", "{flags:?}");
+        assert_eq!(status["reason_code"], "invalid_configuration", "{flags:?}");
+    }
+}
+
+#[test]
 fn cli_input_keeps_file_and_inline_independent_and_checks_inheritance() {
     let temp = tempfile::NamedTempFile::new().unwrap();
     fs::write(temp.path(), br#"{"label":"file"}"#).unwrap();
@@ -192,27 +226,52 @@ fn cli_input_keeps_file_and_inline_independent_and_checks_inheritance() {
 #[tokio::test]
 async fn configuration_scope_is_distinct_and_validation_needs_launcher() {
     let dir = tempfile::tempdir().unwrap();
-    let service = LocalService::open(dir.path(), loopback(), TOKEN)
+    // Token issuance and requests must share one service epoch. Isolate its real HOME and cwd.
+    if std::env::var_os("CODEAGENT_TEST_SETTINGS_SCOPES").is_none() {
+        let name = format!(
+            "{}::configuration_scope_is_distinct_and_validation_needs_launcher",
+            module_path!().split_once("::").unwrap().1
+        );
+        let root = dir.path();
+        fs::create_dir(root.join(".cac")).unwrap();
+        fs::create_dir(root.join("user")).unwrap();
+        let child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &name])
+            .current_dir(root)
+            .env("CODEAGENT_TEST_SETTINGS_SCOPES", "1")
+            .env("CODEAGENT3_CONFIG_DIR", root.join("user"))
+            .env("HOME", root)
+            .env("USERPROFILE", root)
+            .env_remove("CODEAGENT3_ADDITIONAL_ASSETS_DIR")
+            .output()
+            .unwrap();
+        let output = String::from_utf8_lossy(&child.stdout);
+        assert!(
+            child.status.success() && output.contains("1 passed"),
+            "{output}\n{}",
+            String::from_utf8_lossy(&child.stderr)
+        );
+        return;
+    }
+    let mut service = LocalService::open(dir.path(), loopback(), TOKEN)
         .await
+        .unwrap();
+    service
+        .configure_workspace_settings(WorkspaceSettingsInput::parse(None, Some("project")).unwrap())
         .unwrap();
     let devices = service.device_credentials().unwrap();
     devices
         .register_device("settings-test", "local-user", "keychain://settings-test")
         .unwrap();
-    let read = devices
-        .issue_token(
-            "settings-test",
-            &[TokenScope::ConfigRead],
-            Duration::from_secs(60),
-        )
-        .unwrap();
-    let write = devices
-        .issue_token(
-            "settings-test",
-            &[TokenScope::Write],
-            Duration::from_secs(60),
-        )
-        .unwrap();
+    let token = |scopes: &[TokenScope]| {
+        devices
+            .issue_token("settings-test", scopes, Duration::from_secs(60))
+            .unwrap()
+    };
+    let read = token(&[TokenScope::ConfigRead]);
+    let write = token(&[TokenScope::Write]);
+    let config_write = token(&[TokenScope::ConfigWrite]);
+    let config_both = token(&[TokenScope::ConfigWrite, TokenScope::ConfigRead]);
     let addr = service.local_addr().unwrap();
     let (stop, end) = oneshot::channel::<()>();
     let serving = tokio::spawn(service.serve_until(async {
@@ -223,6 +282,41 @@ async fn configuration_scope_is_distinct_and_validation_needs_launcher() {
     };
     let config_reader = headers(read.expose_secret());
     let ordinary = headers(write.expose_secret());
+    let config_writer = headers(config_write.expose_secret());
+    let config_editor = headers(config_both.expose_secret());
+    for path in [
+        "/api/v1/config",
+        "/api/v2/config",
+        "/api/v1/global/config",
+        "/api/v2/global/config",
+    ] {
+        let denied = body(
+            &request(addr, "PATCH", path, &config_writer, "{}").await,
+            403,
+        );
+        assert_eq!(denied["error"]["details"]["scope"], "config:read");
+        assert_eq!(
+            body(
+                &request(addr, "PATCH", path, &config_editor, "{}").await,
+                200
+            ),
+            json!({})
+        );
+    }
+    for (path, credentials, status) in [
+        ("/api/v1/global/config", &config_reader, 200),
+        ("/api/v2/global/config", &config_reader, 200),
+        ("/api/v2/global/config", &config_writer, 403),
+        ("/api/v2/config/validation", &config_reader, 403),
+        ("/api/v2/config/validation", &headers(TOKEN), 200),
+    ] {
+        let response = request(addr, "HEAD", path, credentials, "").await;
+        assert!(
+            response.starts_with(&format!("HTTP/1.1 {status}")),
+            "{response}"
+        );
+        assert_eq!(response.split_once("\r\n\r\n").unwrap().1, "");
+    }
     assert_eq!(
         body(
             &request(addr, "PATCH", "/api/v1/config", &config_reader, "{}").await,

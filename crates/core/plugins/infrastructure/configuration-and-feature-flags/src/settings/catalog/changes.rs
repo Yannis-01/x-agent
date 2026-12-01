@@ -1,4 +1,5 @@
 use super::document::{merge_value, remove};
+use super::projection::OwnerView;
 use super::*;
 use core_contracts::settings::{SettingsEdit, SettingsMutation, WritableSource};
 use serde_json::Value;
@@ -72,34 +73,23 @@ impl FieldCatalog {
                     && change
                         .touched
                         .iter()
-                        .any(|p| p == &e.path || below(p, &e.path) || below(&e.path, p))
+                        .any(|p| p == &e.path || below(p, &e.path))
             }) {
                 return Err(SettingsError::InvalidRequest(
                     "A private setting cannot be edited through this endpoint".into(),
                 ));
             }
-            if r.public_projection.is_some()
-                || self
-                    .entries
-                    .values()
-                    .any(|e| e.owner == owner && e.field.shape.is_some())
-            {
-                let hidden = |doc: &Document| {
-                    hidden_fields(
-                        &Value::Object(self.owner_view(r, doc, true)),
-                        Some(&Value::Object(self.owner_view(r, doc, false))),
-                    )
-                };
-                if hidden(original) != hidden(&change.candidate) {
-                    return Err(SettingsError::InvalidRequest(
-                        "The edit would change private settings".into(),
-                    ));
-                }
+            let before = self.owner_view(r, original, OwnerView::All);
+            let after = self.owner_view(r, &change.candidate, OwnerView::All);
+            if self.changes_protected_data(r, original, &change.candidate, &before, &after) {
+                return Err(SettingsError::InvalidRequest(
+                    "The edit would change private settings".into(),
+                ));
             }
             let kind = Some(source.into());
-            let before = r.validate(kind, &self.owner_view(r, original, true))?;
-            for mut issue in r.validate(kind, &self.owner_view(r, &change.candidate, true))? {
-                if !before.contains(&issue)
+            let before_issues = r.validate(kind, &before)?;
+            for mut issue in r.validate(kind, &after)? {
+                if !before_issues.contains(&issue)
                     || issue.path.is_empty()
                     || change
                         .touched
@@ -116,34 +106,6 @@ impl FieldCatalog {
         } else {
             Err(SettingsError::Validation(diagnostics))
         }
-    }
-}
-
-fn hidden_fields(raw: &Value, visible: Option<&Value>) -> Option<Value> {
-    match (raw, visible) {
-        (_, None) => Some(raw.clone()),
-        (Value::Object(a), Some(Value::Object(b))) => {
-            let hidden: Document = a
-                .iter()
-                .filter_map(|(key, value)| {
-                    hidden_fields(value, b.get(key)).map(|h| (key.clone(), h))
-                })
-                .collect();
-            (!hidden.is_empty()).then_some(Value::Object(hidden))
-        }
-        (Value::Array(a), Some(Value::Array(b))) if a.len() == b.len() => {
-            let hidden: Document = a
-                .iter()
-                .zip(b)
-                .enumerate()
-                .filter_map(|(i, (item, visible))| {
-                    hidden_fields(item, Some(visible)).map(|v| (i.to_string(), v))
-                })
-                .collect();
-            (!hidden.is_empty()).then_some(Value::Object(hidden))
-        }
-        (_, Some(public)) if raw != public => Some(raw.clone()),
-        _ => None,
     }
 }
 
@@ -260,10 +222,28 @@ impl Change<'_> {
 
     fn patch_object(&mut self, path: &str, patch: &Document) -> Result<(), SettingsError> {
         let e = self.check(path)?;
-        if !e.field.open {
+        let open = e.field.open;
+        let storage = e.storage.clone();
+        let original = get(&self.candidate, &storage);
+        if original.is_some_and(|v| v.is_boolean() || v.is_number() || v.is_string())
+            && !self.catalog.registrations[&e.owner]
+                .legacy_kinds
+                .get(&storage)
+                .is_some_and(|kind| original.is_some_and(|v| kind.accepts(v)))
+            && patched_object(original, patch).is_some()
+        {
+            // The current object declaration owns a malformed scalar at this exact path.
+            // Keep separately stored child fields and replace only that scalar.
+            put(
+                &mut self.candidate,
+                &storage,
+                Value::Object(Document::new()),
+            )?;
+            self.touched.insert(path.into());
+        }
+        if !open {
             return self.patch(path, patch);
         }
-        let storage = e.storage.clone();
         let mut registered = Document::new();
         let mut extras = Document::new();
         for (key, value) in patch {

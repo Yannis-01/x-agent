@@ -66,6 +66,9 @@ version = "0.4"
 [dependencies.getrandom]
 version = "0.4"
 
+[dependencies.gix-ignore]
+version = "0.25"
+
 [target.'cfg(unix)'.dependencies.rustix]
 version = "1"
 features = ["fs", "process"]

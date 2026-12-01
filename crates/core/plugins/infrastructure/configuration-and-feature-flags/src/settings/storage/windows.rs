@@ -125,6 +125,11 @@ impl Directory {
             .open(self.path.join(name))?;
         single_file(file)
     }
+
+    pub(super) fn reopen(&self, path: &Path) -> io::Result<Self> {
+        // Our ancestor handles deny delete sharing, keeping this directory at its bound path.
+        Self::open(path, false)
+    }
     pub(super) fn open_edit(&self, name: &OsStr) -> io::Result<File> {
         let file = OpenOptions::new()
             .read(true)

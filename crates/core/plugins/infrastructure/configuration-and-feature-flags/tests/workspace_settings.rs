@@ -206,15 +206,25 @@ fn legacy_model_registration() -> Registration {
 
 #[tokio::test]
 async fn a_current_document_needs_no_migration_lock() {
+    use codeagent_plugin_configuration_and_feature_flags::settings::storage::FileTarget;
+    use std::time::Duration;
     let f = Fixture::new();
     f.engine
         .register_fields(legacy_model_registration())
         .unwrap();
     let user = "user/settings.json";
     write(f.tmp.path(), user, r#"{"model":"current"}"#);
-    // A directory at the lock path prevents opening a writable lock on both platforms.
-    fs::create_dir(f.tmp.path().join("user/settings.json.lock")).unwrap();
-    let view = full(&f.engine, &f.a).await;
+    write(f.tmp.path(), "a/.cac/settings.json", "{}");
+    let project =
+        FileTarget::resolve(&f.tmp.path().join("a"), Path::new(".cac/settings.json")).unwrap();
+    let outstanding = project
+        .lock(WritableSource::Project, Duration::ZERO)
+        .unwrap();
+    let view = tokio::time::timeout(Duration::from_secs(2), full(&f.engine, &f.a))
+        .await
+        .expect("a read of a current file must not wait for its writer");
+    assert!(!f.tmp.path().join("user/settings.json.lock").exists());
+    drop(outstanding);
     assert_eq!(view.effective["model"], "current");
     assert!(view.diagnostics.is_empty());
 
@@ -226,6 +236,47 @@ async fn a_current_document_needs_no_migration_lock() {
     let view = full(&f.engine, &f.b).await;
     assert_eq!(view.effective["model"], "current");
     assert!(view.diagnostics.is_empty());
+}
+
+#[tokio::test]
+async fn first_migration_replans_if_the_file_changes_while_waiting_for_the_lock() {
+    use codeagent_plugin_configuration_and_feature_flags::settings::storage::FileTarget;
+    use std::time::Duration;
+    static PREVIEWED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+    let f = Fixture::new();
+    let mut registration = legacy_model_registration();
+    registration.compat.as_mut().unwrap().convert = |_, pairs| {
+        PREVIEWED.notify_one();
+        let p = &pairs[0];
+        Ok(vec![CompatEdit {
+            from: p.old_path.into(),
+            to: p.new_path.into(),
+            value: p.old_value.unwrap().clone(),
+        }])
+    };
+    f.engine.register_fields(registration).unwrap();
+    write(
+        f.tmp.path(),
+        "user/settings.json",
+        r#"{"oldModel":"baseline"}"#,
+    );
+    let user = FileTarget::resolve(&f.tmp.path().join("user"), Path::new("settings.json")).unwrap();
+    let mut lock = user.lock(WritableSource::User, Duration::ZERO).unwrap();
+    let engine = f.engine.clone();
+    let handle = f.a.clone();
+    let reading = tokio::spawn(async move { full(&engine, &handle).await });
+    tokio::time::timeout(Duration::from_secs(3), PREVIEWED.notified())
+        .await
+        .unwrap();
+    lock.commit(doc(json!({"oldModel":"updated","unknown":17})))
+        .unwrap();
+    drop(lock);
+    let view = reading.await.unwrap();
+    assert_eq!(view.effective, doc(json!({"model":"updated"})));
+    assert_eq!(
+        user.read().unwrap().unwrap(),
+        doc(json!({"model":"updated","unknown":17}))
+    );
 }
 
 #[tokio::test]
@@ -302,6 +353,70 @@ async fn lock_contention_preserves_readable_layers_until_migration_can_retry() {
     );
     let disk: Value = serde_json::from_slice(&fs::read(target.path()).unwrap()).unwrap();
     assert_eq!(disk, json!({"model":"saved","feature":false}));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn local_save_checks_the_physical_file_behind_a_project_symlink() {
+    use std::os::unix::fs::symlink;
+    let f = Fixture::new();
+    let root = f.tmp.path().join("a");
+    f.engine.close_workspace(&f.a);
+    write(&root, "shared/actual.json", "{}");
+    fs::create_dir(root.join(".cac")).unwrap();
+    symlink(
+        "../shared/actual.json",
+        root.join(".cac/settings.local.json"),
+    )
+    .unwrap();
+    let workspace = f
+        .engine
+        .bind_workspace(WorkspaceBinding {
+            root: root.clone(),
+            directory: root.clone(),
+            enabled_sources: None,
+            flag_document: None,
+        })
+        .unwrap();
+    f.engine
+        .register_fields(Registration::new("example", [FieldSpec::string("name")]))
+        .unwrap();
+    let hash = layer(&f.engine, &workspace, ConfigSource::Local)
+        .await
+        .layer
+        .hash
+        .unwrap();
+    let patch = |hash, name: &str| {
+        WriteFields::patch(WritableSource::Local, hash, doc(json!({"name":name})))
+    };
+    let result = f
+        .engine
+        .write_fields(&workspace, patch(hash, "saved"))
+        .await;
+    let Err(SettingsError::PostCommit {
+        source: WritableSource::Local,
+        hash,
+        stage,
+    }) = result
+    else {
+        panic!("the public write must report that the saved target is still visible to Git");
+    };
+    assert_eq!(stage, "gitignore");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(root.join("shared/actual.json")).unwrap())
+            .unwrap(),
+        json!({"name":"saved"})
+    );
+    assert!(!root.join("shared/.gitignore").exists());
+    write(&root, "shared/.gitignore", "actual.json\n");
+    f.engine
+        .write_fields(&workspace, patch(hash, "protected"))
+        .await
+        .unwrap();
+    assert_eq!(
+        fs::read_to_string(root.join("shared/.gitignore")).unwrap(),
+        "actual.json\n"
+    );
 }
 
 #[cfg(unix)]

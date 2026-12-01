@@ -177,6 +177,54 @@ fn external_change_between_comparison_and_commit_is_preserved() {
 }
 
 #[test]
+fn staged_settings_never_replace_an_editor_change_detected_after_sync() {
+    for (initial, editor) in [
+        (None, r#"{"new":"editor"}"#),
+        (Some(r#"{"n":1}"#), r#"{"n":2}"#),
+        // An atomic editor save can replace the file and its ACL without changing its hash.
+        (Some(r#"{"n":1}"#), r#"{ "n": 1 }"#),
+    ] {
+        let root = tempdir().unwrap();
+        let target = target(root.path());
+        fs::create_dir(target.parent()).unwrap();
+        if let Some(bytes) = initial {
+            fs::write(target.path(), bytes).unwrap();
+        }
+        let writer = target.lock(WritableSource::Project, WAIT).unwrap();
+        let original = super::load(&writer.directory, target.name()).unwrap();
+        let staged = super::publish::stage(
+            &writer.directory,
+            original.as_ref().map(|r| &r.file),
+            br#"{"mine":1}"#,
+        )
+        .unwrap();
+        let replacement = target.parent().join("editor.tmp");
+        fs::write(&replacement, editor).unwrap();
+        if initial.is_some() {
+            fs::remove_file(target.path()).unwrap();
+        }
+        fs::rename(replacement, target.path()).unwrap();
+        let result = writer.publish_staged(staged, original.as_ref().map(|r| &r.stamp));
+        let editor_hash = layer_hash(&parse_flag(editor).unwrap()).unwrap();
+        if editor_hash == *writer.hash() {
+            assert!(matches!(result, Err(SettingsError::SourceBusy(_))));
+        } else {
+            assert!(
+                matches!(result, Err(SettingsError::LayerHashConflict { current_hash, .. }) if current_hash == editor_hash)
+            );
+        }
+        assert_eq!(fs::read_to_string(target.path()).unwrap(), editor);
+        assert!(!fs::read_dir(target.parent()).unwrap().any(|entry| {
+            entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".cac-write-")
+        }));
+    }
+}
+
+#[test]
 fn migrated_legacy_file_is_readable_utf8_without_bom() {
     let root = tempdir().unwrap();
     let target = target(root.path());
@@ -285,6 +333,180 @@ fn gitignore_uses_a_separate_locked_append_and_keeps_existing_content() {
     );
 }
 
+fn test_git(root: &Path, args: &[&str]) -> std::io::Result<std::process::ExitStatus> {
+    Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", root.join("empty-git-config"))
+        .args(args)
+        .status()
+}
+
+fn init_test_repo(root: &Path) -> bool {
+    match test_git(root, &["init", "--quiet"]) {
+        Ok(status) => {
+            assert!(status.success());
+            true
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => panic!("git init: {e}"),
+    }
+}
+
+fn git_ignores_local(root: &Path) -> bool {
+    match test_git(
+        root,
+        &[
+            "check-ignore",
+            "--no-index",
+            "--quiet",
+            ".cac/settings.local.json",
+        ],
+    )
+    .unwrap()
+    .code()
+    {
+        Some(0) => true,
+        Some(1) => false,
+        code => panic!("git check-ignore exited with {code:?}"),
+    }
+}
+
+#[test]
+fn gitignore_repairs_last_matching_negation_and_preserves_unrelated_rules() {
+    let root = tempdir().unwrap();
+    let file = root.path().join(".gitignore");
+    let git_available = init_test_repo(root.path());
+    fs::create_dir(root.path().join(".cac")).unwrap();
+    fs::write(root.path().join(".cac/settings.local.json"), "{}").unwrap();
+    for exception in [
+        b"!.cac/settings.local.json".as_slice(),
+        b"!**/settings.*.json",
+        // Git treats braces literally and this positive rule cannot cancel the negation.
+        b"!*.json\r\n.cac/{settings.local.json,other}",
+    ] {
+        let original = [
+            b"\xef\xbb\xbf/.cac/settings.local.json\r\n".as_slice(),
+            exception,
+            b"\r\n# keep",
+        ]
+        .concat();
+        fs::write(&file, original).unwrap();
+        if git_available {
+            assert!(!git_ignores_local(root.path()));
+        }
+        ensure_gitignore(root.path()).unwrap();
+        ensure_gitignore(root.path()).unwrap();
+        if git_available {
+            assert!(git_ignores_local(root.path()));
+        }
+        assert_eq!(
+            fs::read(&file).unwrap(),
+            [
+                b"\xef\xbb\xbf".as_slice(),
+                exception,
+                b"\r\n# keep\r\n.cac/settings.local.json\r\n"
+            ]
+            .concat()
+        );
+    }
+    let unaffected = b".cac/settings.local.json\n!README.md\n";
+    fs::write(&file, unaffected).unwrap();
+    ensure_gitignore(root.path()).unwrap();
+    assert_eq!(fs::read(&file).unwrap(), unaffected);
+}
+
+#[test]
+fn case_dependent_rules_follow_the_worktrees_git_configuration() {
+    let root = tempdir().unwrap();
+    if !init_test_repo(root.path()) {
+        return;
+    }
+    let dir = root.path().join(".cac");
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("settings.local.json"), "{}").unwrap();
+    let nested = dir.join(".gitignore");
+    let rules = root.path().join(".gitignore");
+    for (setting, fold) in [("false", false), ("true", true)] {
+        assert!(
+            test_git(
+                root.path(),
+                &["config", "--local", "core.ignoreCase", setting]
+            )
+            .unwrap()
+            .success()
+        );
+        let before = ".cac/settings.local.json\n!**/SETTINGS.LOCAL.JSON\n";
+        fs::write(&rules, before).unwrap();
+        fs::write(&nested, "").unwrap();
+        assert_eq!(git_ignores_local(root.path()), !fold);
+        ensure_gitignore(root.path()).unwrap();
+        assert!(git_ignores_local(root.path()));
+        assert_eq!(
+            fs::read_to_string(&rules).unwrap(),
+            if fold {
+                "!**/SETTINGS.LOCAL.JSON\n.cac/settings.local.json\n"
+            } else {
+                before
+            }
+        );
+
+        fs::write(&rules, "# project\n").unwrap();
+        fs::write(&nested, "!SETTINGS.LOCAL.JSON\n").unwrap();
+        assert_eq!(ensure_gitignore(root.path()).is_ok(), !fold);
+        assert_eq!(git_ignores_local(root.path()), !fold);
+        assert_eq!(
+            fs::read_to_string(&rules).unwrap(),
+            if fold {
+                "# project\n"
+            } else {
+                "# project\n.cac/settings.local.json\n"
+            }
+        );
+        assert_eq!(
+            fs::read_to_string(&nested).unwrap(),
+            "!SETTINGS.LOCAL.JSON\n"
+        );
+    }
+}
+
+#[test]
+fn ambiguous_rules_without_a_worktree_leave_existing_rules_untouched() {
+    let root = tempdir().unwrap();
+    let dir = root.path().join(".cac");
+    fs::create_dir(&dir).unwrap();
+    let rules = root.path().join(".gitignore");
+    fs::write(&rules, "# project\n").unwrap();
+    fs::write(dir.join(".gitignore"), "!SETTINGS.LOCAL.JSON\n").unwrap();
+    assert!(matches!(
+        ensure_gitignore(root.path()),
+        Err(SettingsError::InvalidTarget(_))
+    ));
+    assert_eq!(fs::read_to_string(&rules).unwrap(), "# project\n");
+    // The two modes traverse different parents but ultimately both exclude the file.
+    fs::write(&rules, ".CAC/\n.cac/settings.local.json\n").unwrap();
+    fs::write(dir.join(".gitignore"), "").unwrap();
+    ensure_gitignore(root.path()).unwrap();
+}
+
+#[test]
+fn nested_gitignore_override_is_reported_without_rewriting_the_users_file() {
+    let root = tempdir().unwrap();
+    let dir = root.path().join(".cac");
+    fs::create_dir(&dir).unwrap();
+    let nested = dir.join(".gitignore");
+    let user_rules = "!settings*.json\n{settings.local.json,other}\n";
+    fs::write(&nested, user_rules).unwrap();
+    assert!(matches!(
+        ensure_gitignore(root.path()),
+        Err(SettingsError::InvalidTarget(_))
+    ));
+    assert_eq!(fs::read_to_string(&nested).unwrap(), user_rules);
+    fs::write(root.path().join(".gitignore"), ".cac/\n").unwrap();
+    ensure_gitignore(root.path()).unwrap();
+}
+
 #[test]
 fn hardlinks_and_parent_traversal_are_refused() {
     let root = tempdir().unwrap();
@@ -297,6 +519,43 @@ fn hardlinks_and_parent_traversal_are_refused() {
     assert!(alias.read().is_err());
     assert!(alias.lock(WritableSource::Project, WAIT).is_err());
     assert_eq!(fs::read(a).unwrap(), b"{}");
+}
+
+#[cfg(unix)]
+#[test]
+fn readback_rejects_a_detached_directory_even_with_an_identical_live_document() {
+    let root = tempdir().unwrap();
+    let target = target(root.path());
+    let mut locked = target.lock(WritableSource::Project, WAIT).unwrap();
+    let hash = locked
+        .commit(parse_flag(r#"{"n":7}"#).unwrap())
+        .unwrap()
+        .hash;
+    fs::rename(target.parent(), root.path().join("original")).unwrap();
+    fs::create_dir(target.parent()).unwrap();
+    fs::write(target.path(), br#"{"n":7}"#).unwrap();
+    assert!(matches!(
+        locked.confirm_published(hash),
+        Err(SettingsError::CommitUnconfirmed { .. })
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn gitignore_verification_detects_a_directory_move_during_readback() {
+    let root = tempdir().unwrap();
+    let project = root.path().join("project");
+    fs::create_dir(&project).unwrap();
+    ensure_gitignore(&project).unwrap();
+    let bound = super::Directory::open(&project, false).unwrap();
+    let target = FileTarget::resolve(&project, Path::new(".gitignore")).unwrap();
+    let outcome = super::checked_entry(&bound, &target, |raw| {
+        fs::rename(&project, root.path().join("detached")).unwrap();
+        fs::create_dir(&project).unwrap();
+        fs::write(project.join(".gitignore"), &raw.unwrap().bytes).unwrap();
+        Ok(())
+    });
+    assert!(outcome.is_err());
 }
 
 #[cfg(unix)]

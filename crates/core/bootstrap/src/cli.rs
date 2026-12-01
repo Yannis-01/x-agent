@@ -49,7 +49,7 @@ struct Options {
     data_dir: PathBuf,
     bind: SocketAddr,
     profile: Option<PathBuf>,
-    workspace_settings: core_bootstrap::WorkspaceSettingsInput,
+    workspace_settings: SettingsArgs,
     model_provider: Option<(SocketAddr, String)>,
     model_streaming: bool,
     wasm_tools: Vec<WasiTextBinding>,
@@ -59,13 +59,43 @@ struct Options {
     managed_service: bool,
 }
 
-fn options(mut args: impl Iterator<Item = OsString>) -> io::Result<Option<Options>> {
+#[derive(Default)]
+struct SettingsArgs {
+    document: Option<OsString>,
+    sources: Option<OsString>,
+    inherit: bool,
+    invalid_usage: bool,
+}
+
+impl SettingsArgs {
+    fn resolve(self) -> io::Result<core_bootstrap::WorkspaceSettingsInput> {
+        if self.invalid_usage {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, USAGE));
+        }
+        let sources = self
+            .sources
+            .as_deref()
+            .map(|raw| {
+                raw.to_str()
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, USAGE))
+            })
+            .transpose()?;
+        let input =
+            core_bootstrap::WorkspaceSettingsInput::parse(self.document.as_deref(), sources)?;
+        if self.inherit {
+            input.inherit_child(env::var_os("CODEAGENT3_FLAG_SETTINGS_PATH").as_deref())
+        } else {
+            Ok(input)
+        }
+    }
+}
+
+fn options(args: impl Iterator<Item = OsString>) -> io::Result<Option<Options>> {
+    let mut args = args.peekable();
     let mut data_dir = None;
     let mut bind = DEFAULT_BIND.parse().expect("valid default address");
     let mut profile = None;
-    let mut settings = None;
-    let mut inherit_settings = false;
-    let mut sources = None;
+    let mut workspace_settings = SettingsArgs::default();
     let mut model_address: Option<SocketAddr> = None;
     let mut model_name = None;
     let mut model_streaming = None;
@@ -78,19 +108,23 @@ fn options(mut args: impl Iterator<Item = OsString>) -> io::Result<Option<Option
         match flag.to_str() {
             Some("-h" | "--help") => return Ok(None),
             Some("--data-dir") => data_dir = args.next().map(PathBuf::from),
-            Some("--inherit-settings") if !inherit_settings => inherit_settings = true,
-            Some("--settings") if settings.is_none() => {
-                settings = Some(
-                    args.next()
-                        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, USAGE))?,
-                );
+            Some("--inherit-settings") => {
+                workspace_settings.invalid_usage |= workspace_settings.inherit;
+                workspace_settings.inherit = true;
             }
-            Some("--setting-sources") if sources.is_none() => {
-                sources = Some(
-                    args.next()
-                        .and_then(|s| s.into_string().ok())
-                        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, USAGE))?,
-                );
+            Some(flag @ ("--settings" | "--setting-sources")) => {
+                let slot = if flag == "--settings" {
+                    &mut workspace_settings.document
+                } else {
+                    &mut workspace_settings.sources
+                };
+                match args.next_if(|arg| !arg.as_encoded_bytes().starts_with(b"--") && arg != "-h")
+                {
+                    Some(value) => {
+                        workspace_settings.invalid_usage |= slot.replace(value).is_some()
+                    }
+                    None => workspace_settings.invalid_usage = true,
+                }
             }
             Some("--profile") => {
                 let path = args
@@ -241,12 +275,6 @@ fn options(mut args: impl Iterator<Item = OsString>) -> io::Result<Option<Option
             "Worker Memory requires a configured loopback model and exclusive memory ranking",
         ));
     }
-    let mut workspace_settings =
-        core_bootstrap::WorkspaceSettingsInput::parse(settings.as_deref(), sources.as_deref())?;
-    if inherit_settings {
-        workspace_settings = workspace_settings
-            .inherit_child(env::var_os("CODEAGENT3_FLAG_SETTINGS_PATH").as_deref())?;
-    }
     Ok(Some(Options {
         workspace_settings,
         data_dir,
@@ -374,6 +402,9 @@ async fn run() -> io::Result<()> {
         println!("{}", service_manager::USAGE);
         return Ok(());
     };
+    let workspace_settings = workspace_settings.resolve().inspect_err(|_| {
+        let _ = LocalService::record_failed_launch(&data_dir, ReasonCode::InvalidConfiguration);
+    })?;
     let observability = core_bootstrap::observability::Observability::initialize();
     #[cfg(not(windows))]
     if windows_client_credentials {

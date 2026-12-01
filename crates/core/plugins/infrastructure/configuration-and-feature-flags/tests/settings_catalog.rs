@@ -436,3 +436,112 @@ fn simple_declarations_supply_the_default_owner_validator() {
         .is_err()
     );
 }
+
+#[test]
+fn repairing_a_malformed_parent_preserves_independently_stored_and_legacy_children() {
+    let mut catalog = FieldCatalog::default();
+    let mut details = declared_fields(
+        r#"{"details":{"type":"object","additionalProperties":{
+        "type":"object","properties":{"label":{"type":"string"},"note":{"writeOnly":true}}
+    }}}"#,
+    )
+    .remove(0);
+    details.stored_at = Some("separateDetails".into());
+    catalog
+        .register(
+            Registration::new(
+                "test.detached",
+                [FieldSpec::object("options").properties([
+                    FieldSpec::boolean("enabled"),
+                    FieldSpec::string("note").private().stored_at("savedNote"),
+                    details,
+                ])],
+            )
+            .with_compat(ReadCompat {
+                rule_id: "v2".into(),
+                path_pairs: vec![
+                    ("oldNote".into(), "savedNote".into()),
+                    ("oldDetails".into(), "separateDetails".into()),
+                ],
+                convert: |_, _| Ok(vec![]),
+            }),
+        )
+        .unwrap();
+    for original in [
+        json!({"savedNote":"keep"}),
+        json!({"options":42,"savedNote":"keep"}),
+        json!({"options":42,"oldNote":"keep"}),
+        json!({"options":42,"oldNote":"older","savedNote":"keep"}),
+        json!({"options":42,"separateDetails":{"item":{"label":"x","note":"keep","future":"keep"}}}),
+        json!({"options":42,"separateDetails":{"item":{"label":"current"}},"oldDetails":{"item":{"note":"hidden","label":"old"}}}),
+    ] {
+        let original = doc(original);
+        let fix = mutation(json!({"options":{"enabled":true}}));
+        catalog
+            .validate_change(WritableSource::User, &original, &fix)
+            .unwrap();
+        let saved = catalog
+            .apply(WritableSource::User, &original, &fix, None)
+            .unwrap();
+        let mut expected = original.clone();
+        expected.insert("options".into(), json!({"enabled":true}));
+        assert_eq!(saved, expected);
+        assert!(
+            catalog
+                .validate_change(
+                    WritableSource::User,
+                    &original,
+                    &mutation(json!({"options":null}))
+                )
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn shadowed_members_of_open_objects_and_explicit_null_private_slots_are_preserved() {
+    let mut catalog = FieldCatalog::default();
+    let mut fields = declared_fields(r#"{"slots":{"type":"array","items":{"writeOnly":true}}}"#);
+    fields.push(FieldSpec::object("options").open().properties([
+        FieldSpec::boolean("enabled").stored_at("flatEnabled"),
+        FieldSpec::string("label").stored_at("options.enabled.label"),
+    ]));
+    catalog
+        .register(Registration::new("test.shadow", fields))
+        .unwrap();
+    let original = doc(json!({"options":{"enabled":"future"},"slots":[null]}));
+    let public = catalog.project(ConfigSource::User, &original).values;
+    assert_eq!(public["options"], json!({}));
+    assert_eq!(public["slots"], json!([null]));
+    let fix = mutation(json!({"options":{"enabled":true}}));
+    catalog
+        .validate_change(WritableSource::User, &original, &fix)
+        .unwrap();
+    let saved = catalog
+        .apply(WritableSource::User, &original, &fix, None)
+        .unwrap();
+    assert_eq!(saved["options"]["enabled"], "future");
+    assert_eq!(saved["flatEnabled"], true);
+    let shared_parent = doc(json!({"options":{"enabled":{"label":"old","future":"keep"}}}));
+    let change = mutation(json!({"options":{"label":"updated"}}));
+    catalog
+        .validate_change(WritableSource::User, &shared_parent, &change)
+        .unwrap();
+    let saved = catalog
+        .apply(WritableSource::User, &shared_parent, &change, None)
+        .unwrap();
+    assert_eq!(
+        saved["options"]["enabled"],
+        json!({"label":"updated","future":"keep"})
+    );
+    for change in [
+        mutation(json!({"options":null})),
+        mutation(json!({"slots":null})),
+    ] {
+        assert!(
+            catalog
+                .validate_change(WritableSource::User, &original, &change)
+                .is_err()
+        );
+    }
+}

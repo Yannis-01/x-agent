@@ -246,11 +246,68 @@ async fn one_service_scopes_workspace_notifications_and_managed_children() {
     );
     assert!(!watch_a.has_changed().unwrap());
     drop(routes);
-    service.serve_until(async {}).await.unwrap();
+    use crate::device_credentials::TokenScope::{ConfigRead, ConfigWrite};
+    let devices = service.device_credentials().unwrap();
+    devices
+        .register_device("settings-editor", "local-user", "keychain:settings-editor")
+        .unwrap();
+    let issue = |scopes: &[crate::device_credentials::TokenScope]| {
+        devices
+            .issue_token("settings-editor", scopes, Duration::from_secs(60))
+            .unwrap()
+    };
+    let writer = issue(&[ConfigWrite]);
+    let editor = issue(&[ConfigRead, ConfigWrite]);
+    let addr = service.local_addr().unwrap();
+    let (stop, until) = tokio::sync::oneshot::channel();
+    let served = tokio::spawn(service.serve_until(async {
+        let _ = until.await;
+    }));
+    let file = temp.path().join("B/.cac/settings.json");
+    let before = fs::read(&file).unwrap();
+    let (status, denied) = device_patch(addr, writer.expose_secret()).await;
+    assert_eq!(status, 403);
+    assert_eq!(denied["error"]["details"]["scope"], "config:read");
+    assert_eq!(fs::read(&file).unwrap(), before);
+    let (status, accepted) = device_patch(addr, editor.expose_secret()).await;
+    assert_eq!(status, 200);
+    assert_eq!(accepted["weight"], 0.75);
+    assert_eq!(accepted["label"], "device-edit");
+    let saved: Value = serde_json::from_slice(&fs::read(file).unwrap()).unwrap();
+    assert_eq!(
+        saved,
+        json!({"label":"device-edit","weight":0.25,"unknown":"preserved"})
+    );
+    stop.send(()).unwrap();
+    served.await.unwrap().unwrap();
     assert!(watch_a.changed().await.is_err());
     let path = asset.path().unwrap().to_owned();
     drop(asset);
     assert!(!path.exists());
+}
+
+async fn device_patch(addr: std::net::SocketAddr, token: &str) -> (u16, Value) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut connection = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let body = r#"{"label":"device-edit"}"#;
+    let request = format!(
+        "PATCH /api/v1/config?workspace=B HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len(),
+    );
+    connection.write_all(request.as_bytes()).await.unwrap();
+    let mut response = String::new();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        connection.read_to_string(&mut response),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let (headers, body) = response.split_once("\r\n\r\n").unwrap();
+    (
+        headers.split_whitespace().nth(1).unwrap().parse().unwrap(),
+        serde_json::from_str(body).unwrap(),
+    )
 }
 
 async fn json_response(routes: Router, request: Request<Body>, status: StatusCode) -> Value {

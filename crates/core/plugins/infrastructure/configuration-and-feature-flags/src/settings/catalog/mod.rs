@@ -3,6 +3,7 @@ mod changes;
 mod document;
 mod migration;
 mod projection;
+mod protection;
 mod schema;
 pub use document::merge_layer;
 pub use projection::LayerProjection;
@@ -67,6 +68,22 @@ impl FieldCatalog {
         let mut candidate = self.clone();
         for field in &registration.fields {
             candidate.insert_field(&registration.owner, field, "", "", false)?;
+        }
+        let private_paths: BTreeSet<_> = candidate
+            .entries
+            .values()
+            .filter(|e| e.owner == registration.owner && e.private)
+            .map(|e| e.path.clone())
+            .collect();
+        for entry in candidate
+            .entries
+            .values_mut()
+            .filter(|e| e.owner == registration.owner)
+        {
+            entry.private |= entry
+                .path
+                .match_indices('.')
+                .any(|(i, _)| private_paths.contains(&entry.path[..i]));
         }
         let owner = registration.owner.clone();
         candidate.registrations.insert(owner, registration);
