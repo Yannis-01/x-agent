@@ -77,8 +77,15 @@ where
                 let mut closed = slot.creation.result.subscribe();
                 let result = tokio::select! {
                     biased;
-                    _=closed.changed()=>Err(closed.borrow().as_ref().and_then(|r|r.as_ref().err()).copied().unwrap_or(AgentError::CreationInterrupted)),
-                    result=timeout(self.config.creation_timeout, session::prepare(&self.sessions,&request,true))=>result.unwrap_or(Err(AgentError::CreationTimeout)),
+                    retired = closed.wait_for(Option::is_some) => {
+                        let reason = retired.ok().and_then(|value| {
+                            value.as_ref().and_then(|result| result.as_ref().err()).copied()
+                        });
+                        Err(reason.unwrap_or(AgentError::CreationInterrupted))
+                    },
+                    result = timeout(self.config.creation_timeout, session::prepare(&self.sessions, &request, true)) => {
+                        result.unwrap_or(Err(AgentError::CreationTimeout))
+                    },
                 };
                 let mut registry = self.registry.lock().unwrap();
                 if !matches!(registry.entries.get(&slot.session),Some(Entry::Preparing(c)) if Arc::ptr_eq(c,&slot.creation))
