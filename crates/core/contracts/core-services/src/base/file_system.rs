@@ -15,6 +15,7 @@ use std::{
     path::{Path, PathBuf},
     pin::Pin,
     sync::Arc,
+    time::Instant,
 };
 
 pub type FsFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, FsError>> + Send + 'a>>;
@@ -245,6 +246,10 @@ pub struct FsObservedArgs {
     pub owner: Option<FsMutationOwner>,
     /// None invalidates an observation when a committed version cannot be attributed.
     pub observation: Option<FsObservation>,
+    /// When the operation began. A result started before its session ended is dropped.
+    pub started_at: Instant,
+    /// When the operation produced this result. An older result never replaces a newer one.
+    pub completed_at: Instant,
 }
 
 pub struct FsWriteIntentEvent;

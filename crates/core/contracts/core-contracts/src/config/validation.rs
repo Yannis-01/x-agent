@@ -199,6 +199,12 @@ impl Profile {
                     && !self.security.reject_outside_workspace_links,
             ),
             (
+                "security.file_access",
+                self.security
+                    .file_access
+                    .widens(&prior.security.file_access),
+            ),
+            (
                 "runtime.turn_deadline_seconds",
                 self.runtime.turn_deadline_seconds > prior.runtime.turn_deadline_seconds,
             ),

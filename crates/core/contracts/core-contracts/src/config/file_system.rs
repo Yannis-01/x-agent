@@ -77,4 +77,30 @@ impl FileAccessProfile {
     pub(super) fn is_default(&self) -> bool {
         self == &Self::default()
     }
+
+    /// Whether the default policy or any workspace grants more than in `prior`. The
+    /// code default states no authorization, so the first layer that states one
+    /// establishes the policy and later layers can only narrow it. A workspace
+    /// dropped from this layer falls back to its default policy here.
+    pub fn widens(&self, prior: &Self) -> bool {
+        if *prior == Self::default() {
+            return false;
+        }
+        self.default.widens(&prior.default)
+            || self
+                .workspaces
+                .iter()
+                .any(|(workspace, policy)| policy.widens(effective(prior, workspace)))
+            || prior
+                .workspaces
+                .iter()
+                .any(|(workspace, policy)| effective(self, workspace).widens(policy))
+    }
+}
+
+fn effective<'a>(profile: &'a FileAccessProfile, workspace: &str) -> &'a FileAccessPolicy {
+    profile
+        .workspaces
+        .get(workspace)
+        .unwrap_or(&profile.default)
 }

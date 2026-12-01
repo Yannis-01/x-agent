@@ -4,75 +4,47 @@ use core_contracts::{
     fs::{FsError, FsTarget, FsVersion},
 };
 use std::{
+    collections::hash_map::RandomState,
+    ffi::OsString,
     fs::{self, File},
+    hash::{BuildHasher, Hash, Hasher},
     io::{self, Write},
-    path::Path,
+    sync::atomic::{AtomicU64, Ordering},
 };
 
+/// Write through a staging entry inside the verified parent directory, then publish
+/// it under the destination name through the same directory handle.
 pub(super) fn publish(
     target: &FsTarget,
     content: &[u8],
     permissions: Option<&fs::Permissions>,
     create_if_absent: bool,
     signal: &CancellationToken,
-    validate: impl FnOnce() -> Result<(), FsError>,
+    validate: impl FnOnce(&path::ParentDir) -> Result<(), FsError>,
 ) -> Result<Option<FsVersion>, FsError> {
     check_cancelled(signal)?;
-    let destination = target.key().as_path();
-    let parent = destination
-        .parent()
-        .ok_or_else(|| text::not_regular(target))?;
-    let error = |error| io_error("write", target.display_path(), error);
-    fs::create_dir_all(parent).map_err(error)?;
-
-    let mut builder = tempfile::Builder::new();
-    builder.prefix(".codeagent-fs-");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        builder.permissions(fs::Permissions::from_mode(0o700));
-    }
-    let staging = builder.tempdir_in(parent).map_err(error)?;
-    let staged_path = staging.path().join("content");
-    let mut options = fs::OpenOptions::new();
-    options.read(true).write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options.open(&staged_path).map_err(error)?;
-    for chunk in content.chunks(64 * 1024) {
-        check_cancelled(signal)?;
-        file.write_all(chunk).map_err(error)?;
-    }
-    if let Some(permissions) = permissions {
-        set_permissions(&file, permissions).map_err(error)?;
-    }
-    file.sync_all().map_err(error)?;
-    let staged_metadata = file.metadata().map_err(error)?;
+    let parent = path::ParentDir::open(target)?;
+    let mut staged = StagedFile::create(&parent, target, content, permissions, signal)?;
     path::check_identity(target)?;
-    validate()?;
+    validate(&parent)?;
     check_cancelled(signal)?;
 
     if create_if_absent {
-        publish_new(&staged_path, destination).map_err(|source| {
+        staged.publish(false).map_err(|source| {
             if source.kind() != io::ErrorKind::AlreadyExists {
-                return error(source);
+                return io_error("write", target.display_path(), source);
             }
-            match fs::symlink_metadata(destination) {
+            match fs::symlink_metadata(target.key().as_path()) {
                 Ok(info) if !info.is_file() => text::not_regular(target),
                 _ => already_present(),
             }
         })?;
     } else {
-        fs::rename(&staged_path, destination).map_err(error)?;
+        staged
+            .publish(true)
+            .map_err(|error| io_error("write", target.display_path(), error))?;
     }
-
-    if let Err(error) = staging.close() {
-        tracing::warn!(target: "codeagent_observability", kind = ?error.kind(), "could not remove committed file staging directory");
-    }
-    Ok(published_version(&file, &staged_metadata, target))
+    Ok(published_version(staged.file(), staged.metadata(), target))
 }
 
 /// Associate a version only with the handle that supplied the published bytes.
@@ -86,6 +58,118 @@ fn published_version(file: &File, staged: &fs::Metadata, target: &FsTarget) -> O
     .then_some(current.version)
 }
 
+struct StagedFile<'a> {
+    parent: &'a path::ParentDir,
+    file: File,
+    name: OsString,
+    metadata: fs::Metadata,
+    committed: bool,
+}
+
+impl<'a> StagedFile<'a> {
+    fn create(
+        parent: &'a path::ParentDir,
+        target: &FsTarget,
+        content: &[u8],
+        permissions: Option<&fs::Permissions>,
+        signal: &CancellationToken,
+    ) -> Result<Self, FsError> {
+        let error = |error| io_error("write", target.display_path(), error);
+        let mut created = None;
+        for _ in 0..8 {
+            let name = staging_name();
+            match parent.create(&name) {
+                Ok(file) => {
+                    created = Some((file, name));
+                    break;
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(error(e)),
+            }
+        }
+        let (mut file, name) = created.ok_or_else(|| {
+            error(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "could not create a staging entry",
+            ))
+        })?;
+        parent.verify().map_err(error)?;
+        let result = (|| {
+            for chunk in content.chunks(64 * 1024) {
+                check_cancelled(signal)?;
+                file.write_all(chunk).map_err(error)?;
+            }
+            if let Some(permissions) = permissions {
+                set_permissions(&file, permissions).map_err(error)?;
+            }
+            file.sync_all().map_err(error)?;
+            file.metadata().map_err(error)
+        })();
+        match result {
+            Ok(metadata) => Ok(Self {
+                parent,
+                file,
+                name,
+                metadata,
+                committed: false,
+            }),
+            Err(error) => {
+                let _ = parent.remove(&name);
+                Err(error)
+            }
+        }
+    }
+
+    fn file(&self) -> &File {
+        &self.file
+    }
+
+    fn metadata(&self) -> &fs::Metadata {
+        &self.metadata
+    }
+
+    /// Publish through the verified directory. The staging entry is removed afterwards
+    /// when a no-clobber publication leaves its link behind.
+    fn publish(&mut self, replace: bool) -> io::Result<()> {
+        #[cfg(unix)]
+        let result = self.parent.publish(&self.name, replace);
+        #[cfg(windows)]
+        let result = self.parent.publish(&self.file, replace);
+        result?;
+        self.committed = true;
+        match self.parent.remove(&self.name) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => {
+                tracing::warn!(target: "codeagent_observability", kind = ?error.kind(), "could not remove published filesystem staging entry");
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for StagedFile<'_> {
+    fn drop(&mut self) {
+        if !self.committed
+            && let Err(error) = self.parent.remove(&self.name)
+            && error.kind() != io::ErrorKind::NotFound
+        {
+            tracing::warn!(target: "codeagent_observability", kind = ?error.kind(), "could not remove filesystem staging entry");
+        }
+    }
+}
+
+/// Random name for the staging entry. Creation is exclusive, so a guess only
+/// causes a retry.
+fn staging_name() -> OsString {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let mut hasher = RandomState::new().build_hasher();
+    hasher.write_u64(COUNTER.fetch_add(1, Ordering::Relaxed));
+    std::process::id().hash(&mut hasher);
+    std::thread::current().id().hash(&mut hasher);
+    format!(".codeagent-fs-{:016x}", hasher.finish()).into()
+}
+
 #[cfg(unix)]
 fn set_permissions(file: &File, permissions: &fs::Permissions) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
@@ -96,31 +180,4 @@ fn set_permissions(file: &File, permissions: &fs::Permissions) -> io::Result<()>
 #[cfg(windows)]
 fn set_permissions(file: &File, permissions: &fs::Permissions) -> io::Result<()> {
     file.set_permissions(permissions.clone())
-}
-
-#[cfg(unix)]
-fn publish_new(staged: &Path, destination: &Path) -> io::Result<()> {
-    fs::hard_link(staged, destination)
-}
-
-#[cfg(windows)]
-fn publish_new(staged: &Path, destination: &Path) -> io::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_WRITE_THROUGH, MoveFileExW};
-
-    let staged: Vec<_> = staged.as_os_str().encode_wide().chain([0]).collect();
-    let destination: Vec<_> = destination.as_os_str().encode_wide().chain([0]).collect();
-    // Both paths are NUL-terminated and remain valid for the call.
-    if unsafe {
-        MoveFileExW(
-            staged.as_ptr(),
-            destination.as_ptr(),
-            MOVEFILE_WRITE_THROUGH,
-        )
-    } == 0
-    {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(())
-    }
 }

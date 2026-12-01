@@ -1,6 +1,62 @@
 use codeagent_plugin_configuration_and_feature_flags::{
     ConfigError, ConfigManager, Profile, UpdatePolicy,
 };
+use core_contracts::fs::FsAccessMode;
+
+#[test]
+fn later_layers_cannot_widen_file_access_but_the_first_grant_is_accepted() {
+    let mut manager = ConfigManager::new();
+    manager
+        .apply(
+            "install.yaml",
+            "security:\n  file_access:\n    workspaces:\n      project:\n        mode: workspace_write\n        writable_roots: [/workspace/project]\n",
+            UpdatePolicy::EraReplace,
+        )
+        .unwrap();
+    let revision = manager.current().revision;
+
+    for (origin, yaml) in [
+        (
+            "mode.yaml",
+            "security:\n  file_access:\n    workspaces:\n      project:\n        mode: unrestricted\n",
+        ),
+        (
+            "roots.yaml",
+            "security:\n  file_access:\n    workspaces:\n      project:\n        writable_roots: [/workspace/project, /workspace/other]\n",
+        ),
+        (
+            "default.yaml",
+            "security:\n  file_access:\n    default:\n      mode: unrestricted\n",
+        ),
+    ] {
+        let error = manager
+            .apply(origin, yaml, UpdatePolicy::EraReplace)
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                ConfigError::WeakerSecurity {
+                    field: "security.file_access",
+                    ..
+                }
+            ),
+            "{origin}: {error:?}"
+        );
+        assert_eq!(manager.current().revision, revision);
+    }
+
+    manager
+        .apply(
+            "local.yaml",
+            "security:\n  file_access:\n    workspaces:\n      project:\n        mode: read_only\n",
+            UpdatePolicy::EraReplace,
+        )
+        .unwrap();
+    assert_eq!(
+        manager.current().profile.security.file_access.workspaces["project"].mode,
+        FsAccessMode::ReadOnly
+    );
+}
 
 #[test]
 fn defaults_follow_the_detailed_design() {

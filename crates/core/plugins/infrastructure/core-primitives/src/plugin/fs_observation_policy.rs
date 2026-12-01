@@ -18,6 +18,7 @@ use std::{
     collections::HashMap,
     io,
     sync::{Arc, Mutex},
+    time::Instant,
 };
 
 pub struct FsObservationPolicyPlugin;
@@ -73,6 +74,7 @@ impl Plugin for FsObservationPolicyPlugin {
         let state = Arc::new(Mutex::new(Observations {
             config: config.clone(),
             sessions: HashMap::new(),
+            ended: HashMap::new(),
             sequence: 0,
             entries: 0,
             metrics: metrics.clone(),
@@ -170,6 +172,9 @@ fn lookup(
 struct Observations {
     config: FsObservationPolicyConfig,
     sessions: HashMap<FsMutationOwner, SessionObservations>,
+    /// Sessions that ended, with the time of their latest end. Results that started
+    /// before it are dropped even when the session had no recorded observation.
+    ended: HashMap<SessionId, Instant>,
     sequence: u64,
     entries: usize,
     metrics: Arc<ObservationMetrics>,
@@ -184,6 +189,7 @@ struct SessionObservations {
 struct ObservedTarget {
     last_used: u64,
     observation: FsObservation,
+    completed_at: Instant,
 }
 
 impl Observations {
@@ -196,6 +202,13 @@ impl Observations {
         let Some(owner) = args.owner else {
             return;
         };
+        if self
+            .ended
+            .get(&owner.session_id)
+            .is_some_and(|ended| args.started_at <= *ended)
+        {
+            return;
+        }
         let Some(observation) = args.observation else {
             if let Some(session) = self.sessions.get_mut(&owner) {
                 let removed = session.targets.remove(args.target.key()).is_some();
@@ -222,6 +235,15 @@ impl Observations {
             self.update_entries(-(count as i64));
         }
         let sequence = self.next_sequence();
+        if self
+            .sessions
+            .get(&owner)
+            .and_then(|session| session.targets.get(args.target.key()))
+            .is_some_and(|entry| args.completed_at < entry.completed_at)
+        {
+            // A slower operation finished after a newer result was already recorded.
+            return;
+        }
         let session = self.sessions.entry(owner).or_default();
         let mut delta = 0;
         if session.targets.len() == self.config.max_observed_targets_per_session
@@ -244,6 +266,7 @@ impl Observations {
                 ObservedTarget {
                     last_used: sequence,
                     observation,
+                    completed_at: args.completed_at,
                 },
             )
             .is_none()
@@ -263,6 +286,18 @@ impl Observations {
             true
         });
         self.update_entries(-(removed as i64));
+        // The fence is bounded: the oldest end is forgotten first.
+        if self.ended.len() == self.config.max_sessions
+            && !self.ended.contains_key(session)
+            && let Some(oldest) = self
+                .ended
+                .iter()
+                .min_by_key(|(_, ended)| **ended)
+                .map(|(session, _)| session.clone())
+        {
+            self.ended.remove(&oldest);
+        }
+        self.ended.insert(session.clone(), Instant::now());
     }
 
     fn update_entries(&mut self, delta: i64) {

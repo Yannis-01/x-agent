@@ -337,7 +337,7 @@ impl FsBackend for ManagedFileSystem {
                 return Err(file_system::too_large(self.config.max_text_bytes));
             }
             let waiting = Instant::now();
-            let lock = self.locks.acquire(target.key()).await;
+            let lock = self.locks.acquire(target.key(), signal).await?;
             self.io.metrics.lock_wait("write_text", waiting.elapsed());
             let target = target.clone();
             let content = content.to_owned();
@@ -371,7 +371,7 @@ impl FsBackend for ManagedFileSystem {
                 return Err(file_system::too_large(limit));
             }
             let waiting = Instant::now();
-            let lock = self.locks.acquire(target.key()).await;
+            let lock = self.locks.acquire(target.key(), signal).await?;
             self.io.metrics.lock_wait("edit_text", waiting.elapsed());
             let target = target.clone();
             let edit = edit.clone();

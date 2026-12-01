@@ -1,4 +1,4 @@
-use super::{check_cancelled, io_error, path::stat_file};
+use super::{check_cancelled, io_error, path, path::stat_file};
 use core_contracts::{
     CancellationToken,
     fs::{FsByteRange, FsEntryType, FsError, FsErrorCode, FsStat, FsTarget, FsTextRead, FsVersion},
@@ -23,6 +23,10 @@ pub(crate) fn read_text(
     }
     let text = String::from_utf8(raw).map_err(|_| not_text(target))?;
     confirm_version(&file, target, &before.version)?;
+    // The handle may still hold the replaced inode if the path was renamed over during the read.
+    if path::stat(target)?.as_ref().map(|info| &info.version) != Some(&before.version) {
+        return Err(changed_while_reading());
+    }
     Ok(FsTextRead {
         text,
         version: before.version,
@@ -134,12 +138,16 @@ impl TextReader {
 fn confirm_version(file: &File, target: &FsTarget, prior: &FsVersion) -> Result<(), FsError> {
     let after = stat_file(file).map_err(|error| io_error("stat", target.display_path(), error))?;
     if &after.version != prior {
-        return Err(FsError::new(
-            FsErrorCode::StaleVersion,
-            "file changed while it was being read",
-        ));
+        return Err(changed_while_reading());
     }
     Ok(())
+}
+
+fn changed_while_reading() -> FsError {
+    FsError::new(
+        FsErrorCode::StaleVersion,
+        "file changed while it was being read",
+    )
 }
 
 pub(super) fn open_regular(target: &FsTarget) -> Result<(File, FsStat), FsError> {

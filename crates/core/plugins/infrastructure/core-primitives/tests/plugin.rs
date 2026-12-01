@@ -190,6 +190,80 @@ async fn literal_edit_preserves_crlf_and_reports_an_ambiguous_match() {
 }
 
 #[tokio::test]
+async fn literal_edit_keeps_bytes_outside_the_match() {
+    use codeagent_plugin_core_primitives::{FileSystemConfig, FileSystemPlugin};
+    use core_contracts::{
+        CancellationToken,
+        fs::{FsEditIntent, FsLiteralEdit},
+    };
+    use core_services::base::FileSystemService;
+    use std::path::Path;
+
+    let workspace = tempfile::tempdir().unwrap();
+    let note = workspace.path().join("note.txt");
+    std::fs::write(&note, "a\r\nb\r\nc\n").unwrap();
+    let runtime = Runtime::new(tokio::runtime::Handle::current());
+    let ctx = runtime.context();
+    let mount = Factory
+        .activate(
+            &ctx,
+            FileSystemPlugin,
+            FileSystemConfig::local(workspace.path()),
+        )
+        .await
+        .unwrap();
+    let fs = ctx.lookup_service::<FileSystemService>().unwrap();
+    let signal = CancellationToken::new();
+    let target = fs
+        .resolve(Path::new("note.txt"), None, &signal)
+        .await
+        .unwrap();
+    let edit = |old_string: &str, new_string: &str| FsLiteralEdit {
+        old_string: old_string.into(),
+        new_string: new_string.into(),
+        replace_all: false,
+    };
+
+    // The CRLF majority styles the inserted text; the untouched LF line stays LF.
+    let original = fs.read_text(&target, &signal).await.unwrap();
+    let result = fs
+        .edit_text(
+            &target,
+            &edit("b\n", "B\n"),
+            FsEditIntent::ReplaceIfVersion {
+                version: original.version,
+            },
+            None,
+            &signal,
+        )
+        .await
+        .unwrap();
+    assert_eq!(result.before, "a\nb\nc\n");
+    assert_eq!(result.after, "a\nB\nc\n");
+    assert_eq!(std::fs::read_to_string(&note).unwrap(), "a\r\nB\r\nc\n");
+
+    // An LF majority keeps the single CRLF line and styles the inserted text as LF.
+    std::fs::write(&note, "one\ntwo\r\nthree\nfour\n").unwrap();
+    let original = fs.read_text(&target, &signal).await.unwrap();
+    fs.edit_text(
+        &target,
+        &edit("three\n", "THREE\nmore\n"),
+        FsEditIntent::ReplaceIfVersion {
+            version: original.version,
+        },
+        None,
+        &signal,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&note).unwrap(),
+        "one\ntwo\r\nTHREE\nmore\nfour\n"
+    );
+    mount.deactivate().await.unwrap();
+}
+
+#[tokio::test]
 async fn a_sandboxed_provider_waits_for_policy_and_applies_the_callers_workspace_scope() {
     use codeagent_plugin_authorization_and_approval::{
         FileAccessPolicyConfig, FileAccessPolicyPlugin,
@@ -436,6 +510,126 @@ async fn a_session_must_observe_the_file_before_edit_and_reread_after_session_en
     );
     provider.deactivate().await.unwrap();
     authority.dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn late_results_neither_resurrect_an_ended_session_nor_replace_newer_observations() {
+    use codeagent_plugin_core_primitives::{
+        FileSystemConfig, FileSystemPlugin, FsObservationPolicyPlugin,
+    };
+    use codeagent_plugin_tool_execution::FileSystemClient;
+    use core_contracts::{
+        CallContext,
+        fs::{
+            FsError, FsErrorCode, FsLiteralEdit, FsMutationOwner, FsObservation, FsVersion,
+            FsWriteIntent,
+        },
+    };
+    use core_services::base::{
+        FileSystemService, FsIntentArgs, FsObservedArgs, FsObservedEvent, FsWriteIntentEvent,
+    };
+    use std::{path::Path, time::Instant};
+
+    let workspace = tempfile::tempdir().unwrap();
+    std::fs::write(workspace.path().join("note.txt"), "content").unwrap();
+    let runtime = Runtime::new(tokio::runtime::Handle::current());
+    let ctx = runtime.context();
+    let provider = Factory
+        .activate(
+            &ctx,
+            FileSystemPlugin,
+            FileSystemConfig::local(workspace.path()),
+        )
+        .await
+        .unwrap();
+    let observations = Factory
+        .activate(&ctx, FsObservationPolicyPlugin, Default::default())
+        .await
+        .unwrap();
+    let client = FileSystemClient::new(ctx.clone(), true);
+    let mut context = CallContext::new(
+        "request".into(),
+        "trace".into(),
+        Instant::now() + Duration::from_secs(10),
+        "user".into(),
+    );
+    context.session_id = Some("session".into());
+    let signal = context.cancellation_token.clone();
+    let fs = ctx.lookup_service::<FileSystemService>().unwrap();
+    let target = fs
+        .resolve(Path::new("note.txt"), None, &signal)
+        .await
+        .unwrap();
+    let owner = FsMutationOwner::from_call(&context);
+    let record = |started_at: Instant, completed_at: Instant, version: &str| {
+        ctx.emit::<FsObservedEvent>(FsObservedArgs {
+            target: target.clone(),
+            owner: owner.clone(),
+            observation: Some(FsObservation::Present {
+                version: FsVersion::new(version),
+            }),
+            started_at,
+            completed_at,
+        })
+        .unwrap();
+    };
+    let intent = || async {
+        ctx.waterfall::<FsWriteIntentEvent, _, _>(
+            FsIntentArgs {
+                target: target.clone(),
+                owner: owner.clone(),
+            },
+            |_| std::future::ready(Ok(Err(FsError::new(FsErrorCode::Unavailable, "no policy")))),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+    };
+    let path = Path::new("note.txt");
+    let edit = FsLiteralEdit {
+        old_string: "content".into(),
+        new_string: "changed".into(),
+        replace_all: false,
+    };
+
+    // A result that started before the session ended arrives after the cleanup.
+    let started = Instant::now();
+    client
+        .session_ended(context.session_id.clone().unwrap())
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(2)).await;
+    record(started, Instant::now(), "v1");
+    assert_eq!(
+        client
+            .edit(path, None, &edit, &context)
+            .await
+            .unwrap_err()
+            .code,
+        FsErrorCode::NotObserved
+    );
+
+    // A result that started after the end is accepted.
+    record(Instant::now(), Instant::now(), "v1");
+    assert_eq!(
+        intent().await,
+        FsWriteIntent::ReplaceIfVersion {
+            version: FsVersion::new("v1")
+        }
+    );
+
+    // A newer result is recorded, then an older one arrives late.
+    let older = Instant::now();
+    tokio::time::sleep(Duration::from_millis(2)).await;
+    record(Instant::now(), Instant::now(), "v2");
+    record(Instant::now(), older, "v1");
+    assert_eq!(
+        intent().await,
+        FsWriteIntent::ReplaceIfVersion {
+            version: FsVersion::new("v2")
+        }
+    );
+    observations.deactivate().await.unwrap();
+    provider.deactivate().await.unwrap();
 }
 
 #[tokio::test]

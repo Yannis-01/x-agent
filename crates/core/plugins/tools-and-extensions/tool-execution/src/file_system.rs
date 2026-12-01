@@ -12,7 +12,7 @@ use core_services::base::{
     FileSystemService, FsEditIntentEvent, FsIntentArgs, FsObservedArgs, FsObservedEvent,
     FsSessionEndedEvent, FsWriteIntentEvent,
 };
-use std::{path::Path, sync::Arc};
+use std::{path::Path, sync::Arc, time::Instant};
 
 /// Resolve paths and apply the configured observation policy to authorized calls.
 #[derive(Clone)]
@@ -35,8 +35,10 @@ impl FileSystemClient {
         cwd: Option<&Path>,
         context: &CallContext,
     ) -> Result<FsTextRead, FsError> {
+        let started_at = Instant::now();
         let (fs, target) = self.resolve(path, cwd, context).await?;
         let result = fs.read_text(&target, &context.cancellation_token).await;
+        let completed_at = Instant::now();
         match &result {
             Ok(read) => self.observe(
                 target,
@@ -44,10 +46,16 @@ impl FileSystemClient {
                 Some(FsObservation::Present {
                     version: read.version.clone(),
                 }),
+                started_at,
+                completed_at,
             ),
-            Err(error) if error.code == FsErrorCode::NotFound => {
-                self.observe(target, context, Some(FsObservation::Absent))
-            }
+            Err(error) if error.code == FsErrorCode::NotFound => self.observe(
+                target,
+                context,
+                Some(FsObservation::Absent),
+                started_at,
+                completed_at,
+            ),
             _ => {}
         }
         result
@@ -60,6 +68,7 @@ impl FileSystemClient {
         content: &str,
         context: &CallContext,
     ) -> Result<FsWriteOutcome, FsError> {
+        let started_at = Instant::now();
         let (fs, target) = self.resolve(path, cwd, context).await?;
         let intent = if self.require_observation {
             self.context
@@ -80,7 +89,7 @@ impl FileSystemClient {
                 &context.cancellation_token,
             )
             .await?;
-        self.observe_write(target, context, result.version.as_ref());
+        self.observe_write(target, context, result.version.as_ref(), started_at);
         Ok(result)
     }
 
@@ -91,6 +100,7 @@ impl FileSystemClient {
         edit: &FsLiteralEdit,
         context: &CallContext,
     ) -> Result<FsEditOutcome, FsError> {
+        let started_at = Instant::now();
         let (fs, target) = self.resolve(path, cwd, context).await?;
         let intent = if self.require_observation {
             self.context
@@ -111,7 +121,7 @@ impl FileSystemClient {
                 &context.cancellation_token,
             )
             .await?;
-        self.observe_write(target, context, result.version.as_ref());
+        self.observe_write(target, context, result.version.as_ref(), started_at);
         Ok(result)
     }
 
@@ -141,17 +151,32 @@ impl FileSystemClient {
         Ok((fs, target))
     }
 
-    fn observe_write(&self, target: FsTarget, context: &CallContext, version: Option<&FsVersion>) {
+    fn observe_write(
+        &self,
+        target: FsTarget,
+        context: &CallContext,
+        version: Option<&FsVersion>,
+        started_at: Instant,
+    ) {
         self.observe(
             target,
             context,
             version
                 .cloned()
                 .map(|version| FsObservation::Present { version }),
+            started_at,
+            Instant::now(),
         );
     }
 
-    fn observe(&self, target: FsTarget, context: &CallContext, observation: Option<FsObservation>) {
+    fn observe(
+        &self,
+        target: FsTarget,
+        context: &CallContext,
+        observation: Option<FsObservation>,
+        started_at: Instant,
+        completed_at: Instant,
+    ) {
         if self.require_observation
             && self
                 .context
@@ -159,6 +184,8 @@ impl FileSystemClient {
                     target,
                     owner: FsMutationOwner::from_call(context),
                     observation,
+                    started_at,
+                    completed_at,
                 })
                 .is_err()
         {

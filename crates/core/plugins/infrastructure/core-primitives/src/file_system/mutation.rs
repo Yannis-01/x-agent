@@ -29,10 +29,10 @@ fn inspect(target: &FsTarget) -> Result<Option<Existing>, FsError> {
     }))
 }
 
-fn check_intent(intent: &FsWriteIntent, current: Option<&Existing>) -> Result<(), FsError> {
+fn check_intent(intent: &FsWriteIntent, current: Option<&FsStat>) -> Result<(), FsError> {
     match intent {
         FsWriteIntent::ReplaceIfVersion { version }
-            if !current.is_some_and(|file| &file.info.version == version) =>
+            if !current.is_some_and(|file| &file.version == version) =>
         {
             Err(stale())
         }
@@ -51,7 +51,7 @@ pub(crate) fn write_text(
     require_text(content, target)?;
     path::check_identity(target)?;
     let existing = inspect(target)?;
-    check_intent(intent, existing.as_ref())?;
+    check_intent(intent, existing.as_ref().map(|file| &file.info))?;
     let before = if existing.is_some() && content.len() <= diff_limit {
         match text::read_text(target, diff_limit, signal) {
             Ok(read) => Some(normalize_lines(&read.text)),
@@ -74,7 +74,7 @@ pub(crate) fn write_text(
         existing.as_ref().map(|file| &file.permissions),
         matches!(intent, FsWriteIntent::CreateIfAbsent),
         signal,
-        || check_intent(intent, inspect(target)?.as_ref()),
+        |parent| check_intent(intent, parent.stat(target)?.as_ref()),
     )?;
     Ok(FsWriteOutcome {
         operation: if existing.is_some() {
@@ -112,27 +112,16 @@ pub(crate) fn edit_text(
         return Err(stale());
     }
     require_text(&read.text, target)?;
-    let crlf = prefer_crlf(&read.text);
-    let before = normalize_lines(&read.text);
-    let after = literal_edit(&before, edit, limit)?;
-    let restored = if crlf {
-        let newlines = after.bytes().filter(|byte| *byte == b'\n').count();
-        if newlines > limit - after.len() {
-            return Err(text::too_large(limit));
-        }
-        after.replace('\n', "\r\n")
-    } else {
-        after.clone()
-    };
+    let restored = literal_edit(&read.text, edit, limit)?;
     let version = atomic::publish(
         target,
         restored.as_bytes(),
         Some(&existing.permissions),
         false,
         signal,
-        || {
-            let current = inspect(target)?.ok_or_else(stale)?;
-            if current.info.version != read.version {
+        |parent| {
+            let current = parent.stat(target)?.ok_or_else(stale)?;
+            if current.version != read.version {
                 return Err(stale());
             }
             Ok(())
@@ -140,12 +129,15 @@ pub(crate) fn edit_text(
     )?;
     Ok(FsEditOutcome {
         version,
-        before,
-        after,
+        before: normalize_lines(&read.text),
+        after: normalize_lines(&restored),
     })
 }
 
-fn literal_edit(before: &str, edit: &FsLiteralEdit, limit: usize) -> Result<String, FsError> {
+/// Replace every matched region in the original text so the bytes outside the
+/// matches, including their line endings, are kept as they were.
+fn literal_edit(original: &str, edit: &FsLiteralEdit, limit: usize) -> Result<String, FsError> {
+    let normalized = normalize_lines(original);
     let old = normalize_lines(&edit.old_string);
     if old.is_empty() {
         return Err(FsError::new(
@@ -153,25 +145,75 @@ fn literal_edit(before: &str, edit: &FsLiteralEdit, limit: usize) -> Result<Stri
             "old_string must be nonempty",
         ));
     }
-    let matches = before.match_indices(&old).count();
-    if matches == 0 {
+    let matches: Vec<(usize, usize)> = normalized
+        .match_indices(&old)
+        .map(|(start, matched)| (start, start + matched.len()))
+        .collect();
+    if matches.is_empty() {
         return Err(FsError::new(
             FsErrorCode::EditNotFound,
             "old_string was not found",
         ));
     }
-    if matches > 1 && !edit.replace_all {
+    if matches.len() > 1 && !edit.replace_all {
         return Err(FsError::new(
             FsErrorCode::AmbiguousEdit,
-            format!("old_string matched {matches} times"),
+            format!("old_string matched {} times", matches.len()),
         ));
     }
     let new = normalize_lines(&edit.new_string);
-    let remaining = before.len() - old.len() * matches;
-    if new.len() > (limit - remaining) / matches {
+    // Inserted text follows the file's dominant style instead of the caller's.
+    let inserted = if prefer_crlf(original) {
+        new.replace('\n', "\r\n")
+    } else {
+        new
+    };
+    let spans: Vec<[usize; 2]> = original_offsets(
+        original,
+        matches
+            .iter()
+            .flat_map(|(start, end)| [*start, *end])
+            .collect(),
+    )
+    .as_chunks::<2>()
+    .0
+    .to_vec();
+    let removed: usize = spans.iter().map(|[start, end]| end - start).sum();
+    if original.len() - removed + inserted.len() * spans.len() > limit {
         return Err(text::too_large(limit));
     }
-    Ok(before.replace(&old, &new))
+
+    let mut bytes = original.as_bytes().to_vec();
+    for [start, end] in spans.iter().rev() {
+        bytes.splice(*start..*end, inserted.bytes());
+    }
+    Ok(String::from_utf8(bytes).expect("match boundaries fall on UTF-8 character boundaries"))
+}
+
+/// Translate byte offsets in the normalized text into byte offsets in the original.
+fn original_offsets(original: &str, mut boundaries: Vec<usize>) -> Vec<usize> {
+    boundaries.sort_unstable();
+    let mut result = Vec::with_capacity(boundaries.len());
+    let (mut original_index, mut normalized_index) = (0, 0);
+    for boundary in boundaries {
+        while normalized_index < boundary {
+            let piece = &original[original_index..];
+            if piece.starts_with("\r\n") {
+                original_index += 2;
+                normalized_index += 1;
+            } else {
+                let width = piece
+                    .chars()
+                    .next()
+                    .expect("index is on a boundary")
+                    .len_utf8();
+                original_index += width;
+                normalized_index += width;
+            }
+        }
+        result.push(original_index);
+    }
+    result
 }
 
 fn prefer_crlf(text: &str) -> bool {

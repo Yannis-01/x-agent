@@ -33,7 +33,7 @@
 
 [ "dependencies"."tokio" ]
 "version" = "1"
-"features" = ["rt", "sync"]
+"features" = ["rt", "sync", "macros", "time"]
 
 [ "dependencies"."tracing" ]
 "version" = "0.1"

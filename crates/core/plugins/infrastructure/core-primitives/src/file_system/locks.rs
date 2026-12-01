@@ -1,11 +1,18 @@
-use core_contracts::fs::FsTargetKey;
+use super::check_cancelled;
+use core_contracts::{
+    CancellationToken,
+    fs::{FsError, FsTargetKey},
+};
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex, Weak},
+    time::Duration,
 };
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 
 type LockTable = Mutex<HashMap<FsTargetKey, Weak<AsyncMutex<()>>>>;
+
+const CANCEL_POLL: Duration = Duration::from_millis(10);
 
 #[derive(Default)]
 pub(crate) struct TargetLocks(Arc<LockTable>);
@@ -23,13 +30,26 @@ pub(crate) struct TargetGuard {
 }
 
 impl TargetLocks {
-    pub(crate) async fn acquire(&self, key: &FsTargetKey) -> TargetGuard {
+    pub(crate) async fn acquire(
+        &self,
+        key: &FsTargetKey,
+        signal: &CancellationToken,
+    ) -> Result<TargetGuard, FsError> {
         let reservation = self.reserve(key);
-        let guard = reservation.lock.clone().lock_owned().await;
-        TargetGuard {
+        let wait = Arc::clone(&reservation.lock).lock_owned();
+        tokio::pin!(wait);
+        let guard = loop {
+            check_cancelled(signal)?;
+            tokio::select! {
+                biased;
+                guard = &mut wait => break guard,
+                () = tokio::time::sleep(CANCEL_POLL) => {}
+            }
+        };
+        Ok(TargetGuard {
             _guard: guard,
             _reservation: reservation,
-        }
+        })
     }
 
     fn reserve(&self, key: &FsTargetKey) -> Reservation {
@@ -56,3 +76,7 @@ impl Drop for Reservation {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/file_system/locks.rs"]
+mod tests;

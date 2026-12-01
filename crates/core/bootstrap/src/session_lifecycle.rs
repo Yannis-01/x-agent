@@ -76,28 +76,29 @@ async fn change(
             RequestIdentity::Launcher => None,
             RequestIdentity::Device { owner_id, .. } => Some(owner_id.as_str()),
         };
-        backend.change(SessionCommand {
+        let transition = backend.change(SessionCommand {
             session_id: &session_id,
             owner_id: owner,
             request_id: &input.request_id,
             idempotency_key: &input.idempotency_key,
             expected_version: input.state_version,
             change,
-        })
+        });
+        // The cleanup belongs to the committed archive: it must still run when the
+        // request future is dropped after the blocking task has started.
+        if matches!(change, SessionChange::Archive) && transition.is_ok() {
+            state.clear_file_observations(SessionId::from(session_id.as_str()));
+        }
+        transition
     })
     .await;
     match result {
-        Ok(Ok(transition)) => {
-            if matches!(change, SessionChange::Archive) {
-                state.clear_file_observations(SessionId::from(response_id.as_str()));
-            }
-            Json(serde_json::json!({
-                "session_id": response_id,
-                "state": transition.state,
-                "state_version": transition.state_version,
-            }))
-            .into_response()
-        }
+        Ok(Ok(transition)) => Json(serde_json::json!({
+            "session_id": response_id,
+            "state": transition.state,
+            "state_version": transition.state_version,
+        }))
+        .into_response(),
         Ok(Err(SessionLifecycleError::NotFound)) => problem(
             StatusCode::NOT_FOUND,
             "not_found",

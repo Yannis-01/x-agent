@@ -85,6 +85,11 @@ pub struct FsTextRead {
     pub version: FsVersion,
 }
 
+/// Conditional intents are serialized by the provider's per-target lock, so writers
+/// that go through the same provider cannot interleave. A writer outside the
+/// provider is detected by a version check immediately before publication; a change
+/// that lands between that check and the atomic replacement can still be overwritten.
+/// Callers that must cover such writers coordinate them separately.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum FsWriteIntent {
     Unconditional,
@@ -107,6 +112,7 @@ pub struct FsWriteOutcome {
     pub after: String,
 }
 
+/// Conditional edits have the same concurrency scope as [`FsWriteIntent`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum FsEditIntent {
     Unconditional,
@@ -155,7 +161,19 @@ impl FsMutationOwner {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+/// Variant order is the widening order used by [`FileAccessPolicy::widens`].
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    Eq,
+    Ord,
+    PartialEq,
+    PartialOrd,
+    serde::Deserialize,
+    serde::Serialize,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum FsAccessMode {
     #[default]
@@ -189,6 +207,21 @@ impl FileAccessPolicy {
             writable_roots: roots.into_iter().collect(),
             denied_write_roots: Vec::new(),
         }
+    }
+
+    /// Whether this policy grants more than `prior`: a wider mode, an added
+    /// writable root or a dropped denied root.
+    pub fn widens(&self, prior: &Self) -> bool {
+        self.mode > prior.mode
+            || (self.mode == prior.mode
+                && (!self
+                    .writable_roots
+                    .iter()
+                    .all(|root| prior.writable_roots.contains(root))
+                    || !prior
+                        .denied_write_roots
+                        .iter()
+                        .all(|root| self.denied_write_roots.contains(root))))
     }
 }
 
