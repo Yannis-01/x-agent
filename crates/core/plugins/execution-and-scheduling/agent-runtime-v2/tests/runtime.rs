@@ -1,0 +1,403 @@
+use codeagent_plugin_agent_runtime_v2::AgentRuntime;
+use core_contracts::{SessionId, execution_and_scheduling::*};
+
+fn request(session: &str, text: &str) -> RunAgentRequest {
+    RunAgentRequest::new(
+        session.into(),
+        Prompt::text(text),
+        AgentOptions::new("agent".into(), "assistant"),
+    )
+}
+
+#[tokio::test]
+async fn run_is_waitable_after_disposal_and_new_generation_is_distinct() {
+    let runtime = AgentRuntime::default();
+    let session = SessionId::from("session");
+    let receipt = runtime.run_agent(request("session", "one")).await.unwrap();
+    let handle = runtime.get(&session).unwrap();
+    let completed = handle.wait(receipt.submission_id.clone()).await.unwrap();
+    assert!(matches!(&completed.outcome, SubmissionOutcome::Executed(run) if run.safe_exit));
+    handle.dispose().await.unwrap();
+    assert_eq!(completed, handle.wait(receipt.submission_id).await.unwrap());
+    let next = runtime.run_agent(request("session", "two")).await.unwrap();
+    assert_ne!(next.instance_id, receipt.instance_id);
+    assert_eq!(handle.abort().await.unwrap_err(), AgentError::StaleInstance);
+    runtime.shutdown(ShutdownMode::Graceful).await.unwrap();
+    assert_eq!(
+        runtime
+            .run_agent(request("session", "three"))
+            .await
+            .unwrap_err(),
+        AgentError::RuntimeClosed
+    );
+}
+use codeagent_plugin_agent_runtime_v2::InMemorySession;
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
+use tokio::sync::{mpsc, oneshot};
+
+struct Driver {
+    input: LoopInput,
+    aborts: Arc<AtomicUsize>,
+    reply: oneshot::Sender<LoopReport>,
+}
+impl Driver {
+    fn report(&self) -> LoopReport {
+        let i = &self.input;
+        LoopReport::completed(
+            i.runtime_id.clone(),
+            i.session_id.clone(),
+            i.agent_instance_id.clone(),
+            i.submission_id.clone(),
+            i.run_id.clone(),
+        )
+    }
+    fn complete(self) {
+        let report = self.report();
+        self.reply.send(report).unwrap();
+    }
+}
+struct Factory(mpsc::UnboundedSender<Driver>);
+struct Controlled {
+    input: LoopInput,
+    tx: mpsc::UnboundedSender<Driver>,
+    aborts: Arc<AtomicUsize>,
+}
+impl LoopFactory for Factory {
+    type Handle = Controlled;
+    fn create(&self, input: LoopInput) -> Result<Self::Handle, LoopCreateError> {
+        if input.prompt.text == "create-fails" {
+            return Err(LoopCreateError {
+                reason: "factory failure".into(),
+            });
+        }
+        Ok(Controlled {
+            input,
+            tx: self.0.clone(),
+            aborts: Arc::default(),
+        })
+    }
+}
+impl LoopHandle for Controlled {
+    fn run_id(&self) -> &RunId {
+        &self.input.run_id
+    }
+    fn status(&self) -> LoopStatus {
+        if self.input.cancellation.is_cancelled() {
+            LoopStatus::Interrupting
+        } else {
+            LoopStatus::Running
+        }
+    }
+    fn abort(&self) -> AbortResult {
+        assert!(self.input.cancellation.is_cancelled());
+        self.aborts.fetch_add(1, Ordering::SeqCst);
+        AbortResult::Accepted
+    }
+    async fn run(&self) -> LoopReport {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(Driver {
+                input: self.input.clone(),
+                aborts: self.aborts.clone(),
+                reply,
+            })
+            .ok()
+            .unwrap();
+        rx.await
+            .expect("deliberately dropped reply simulates a panicking loop")
+    }
+}
+fn controlled(
+    config: RuntimeConfig,
+) -> (
+    AgentRuntime<Factory, InMemorySession>,
+    mpsc::UnboundedReceiver<Driver>,
+) {
+    let (tx, rx) = mpsc::unbounded_channel();
+    (
+        AgentRuntime::new(config, Factory(tx), InMemorySession::default()).unwrap(),
+        rx,
+    )
+}
+
+#[tokio::test]
+async fn fifo_isolated_by_session_and_abort_only_affects_target_run() {
+    let (runtime, mut calls) = controlled(RuntimeConfig {
+        max_pending_inputs: 1,
+        ..RuntimeConfig::default()
+    });
+    let first = runtime.run_agent(request("a", "first")).await.unwrap();
+    let control = calls.recv().await.unwrap();
+    let handle = runtime.get(&"a".into()).unwrap();
+    let next = runtime.run_agent(request("a", "next")).await.unwrap();
+    assert_eq!(next.disposition, RunDisposition::Queued { position: 1 });
+    assert_eq!(
+        runtime.run_agent(request("a", "excess")).await.unwrap_err(),
+        AgentError::QueueFull
+    );
+    let parallel = runtime.run_agent(request("b", "other")).await.unwrap();
+    let other = calls.recv().await.unwrap();
+    assert_ne!(first.instance_id, parallel.instance_id);
+    assert!(!Arc::ptr_eq(
+        &control.input.agent_context,
+        &other.input.agent_context
+    ));
+    assert_eq!(
+        handle
+            .abort_run(other.input.run_id.clone())
+            .await
+            .unwrap()
+            .disposition,
+        AbortDisposition::StaleRun
+    );
+    assert_eq!(
+        handle.abort().await.unwrap().disposition,
+        AbortDisposition::Accepted
+    );
+    assert_eq!(
+        handle.abort().await.unwrap().disposition,
+        AbortDisposition::AlreadyInterrupting
+    );
+    assert_eq!(control.aborts.load(Ordering::SeqCst), 1);
+    assert!(!other.input.cancellation.is_cancelled());
+    assert!(calls.try_recv().is_err());
+    let context = control.input.agent_context.clone();
+    let first_run = control.input.run_id.clone();
+    control.complete();
+    let result = handle.wait(first.submission_id).await.unwrap();
+    assert!(result.abort_requested);
+    assert!(
+        matches!(result.outcome,SubmissionOutcome::Executed(run) if run.outcome==LoopOutcome::Completed)
+    );
+    let second = calls.recv().await.unwrap();
+    assert!(Arc::ptr_eq(&context, &second.input.agent_context));
+    assert_ne!(first_run, second.input.run_id);
+    assert!(!second.input.cancellation.is_cancelled());
+    assert_eq!(second.input.submission_id, next.submission_id);
+    assert_eq!(
+        handle.abort_run(first_run).await.unwrap().disposition,
+        AbortDisposition::StaleRun
+    );
+    second.complete();
+    other.complete();
+    runtime.shutdown(ShutdownMode::Graceful).await.unwrap();
+}
+
+#[tokio::test]
+async fn pending_abort_and_creation_failure_release_the_next_input() {
+    let (runtime, mut calls) = controlled(RuntimeConfig::default());
+    let pending = runtime.run_agent(request("s", "skip")).await.unwrap();
+    let handle = runtime.get(&"s".into()).unwrap();
+    handle.abort().await.unwrap();
+    let failed = runtime
+        .run_agent(request("s", "create-fails"))
+        .await
+        .unwrap();
+    let next = runtime.run_agent(request("s", "next")).await.unwrap();
+    let result = handle.wait(pending.submission_id).await.unwrap();
+    assert_eq!(result.outcome, SubmissionOutcome::CancelledBeforeStart);
+    let failure = handle.wait(failed.submission_id).await.unwrap();
+    assert_eq!(
+        failure.outcome,
+        SubmissionOutcome::NotProcessed(NotProcessedReason::StartFailed)
+    );
+    assert_eq!(
+        handle.wait_run(failure.run_id.unwrap()).await.unwrap_err(),
+        AgentError::LoopCreateFailed
+    );
+    let only = calls.recv().await.unwrap();
+    assert_eq!(only.input.submission_id, next.submission_id);
+    only.complete();
+    runtime.shutdown(ShutdownMode::Graceful).await.unwrap();
+}
+
+#[tokio::test]
+async fn malformed_report_cleanup_failure_and_panics_quarantine_the_instance() {
+    for mode in ["mismatch", "unsafe", "panic"] {
+        let (runtime, mut calls) = controlled(RuntimeConfig::default());
+        let first = runtime.run_agent(request("s", "one")).await.unwrap();
+        let queued = runtime.run_agent(request("s", "two")).await.unwrap();
+        let handle = runtime.get(&"s".into()).unwrap();
+        let control = calls.recv().await.unwrap();
+        let mut report = control.report();
+        match mode {
+            "mismatch" => {
+                report.submission_id = "wrong".into();
+                control.reply.send(report).unwrap();
+            }
+            "unsafe" => {
+                report.cleanup.errors.push(failure());
+                control.reply.send(report).unwrap();
+            }
+            _ => drop(control.reply),
+        }
+        let result = handle.wait(first.submission_id).await.unwrap();
+        if mode == "unsafe" {
+            assert!(matches!(result.outcome,SubmissionOutcome::Executed(run) if !run.safe_exit))
+        } else {
+            assert_eq!(
+                result.outcome,
+                SubmissionOutcome::NotProcessed(NotProcessedReason::Faulted)
+            );
+            assert_eq!(
+                handle.wait_run(result.run_id.unwrap()).await.unwrap_err(),
+                if mode == "mismatch" {
+                    AgentError::StaleReport
+                } else {
+                    AgentError::WorkerFaulted
+                }
+            );
+        }
+        assert_eq!(
+            handle.wait(queued.submission_id).await.unwrap().outcome,
+            SubmissionOutcome::NotProcessed(NotProcessedReason::Faulted)
+        );
+        assert_eq!(handle.status().status, AgentStatus::Faulted);
+        assert_eq!(
+            handle.abort().await.unwrap().disposition,
+            AbortDisposition::NotRunning
+        );
+        assert_eq!(
+            runtime.run_agent(request("s", "three")).await.unwrap_err(),
+            AgentError::InstanceFaulted
+        );
+        handle.dispose().await.unwrap();
+    }
+}
+fn failure() -> LoopError {
+    LoopError {
+        turn_id: None,
+        phase: ErrorPhase::ModelRequest,
+        reason: LoopErrorReason::HandlerFailed,
+        message: "fixture".into(),
+        retryable: false,
+    }
+}
+
+#[tokio::test]
+async fn failed_run_preserves_errors_and_settles_queued_followups() {
+    let (runtime, mut calls) = controlled(RuntimeConfig::default());
+    let first = runtime.run_agent(request("s", "one")).await.unwrap();
+    let queued = runtime.run_agent(request("s", "two")).await.unwrap();
+    let handle = runtime.get(&"s".into()).unwrap();
+    let control = calls.recv().await.unwrap();
+    let mut report = control.report();
+    let run_id = report.run_id.clone();
+    report.outcome = LoopOutcome::Failed;
+    report.errors.push(failure());
+    control.reply.send(report).unwrap();
+    let outcome = handle.wait(first.submission_id).await.unwrap().outcome;
+    assert!(
+        matches!(outcome,SubmissionOutcome::Executed(run) if run.safe_exit && run.errors==vec![failure()])
+    );
+    assert_eq!(
+        handle.wait(queued.submission_id).await.unwrap().outcome,
+        SubmissionOutcome::NotProcessed(NotProcessedReason::Failed {
+            run_id,
+            errors: vec![failure()]
+        })
+    );
+    handle.wait_idle().await.unwrap();
+    assert!(calls.try_recv().is_err());
+    runtime.shutdown(ShutdownMode::Graceful).await.unwrap();
+}
+
+#[tokio::test]
+async fn shutdown_timeout_closes_admission_retry_joins_original_run() {
+    let (runtime, mut calls) = controlled(RuntimeConfig {
+        drain_timeout: std::time::Duration::from_millis(5),
+        ..Default::default()
+    });
+    let first = runtime.run_agent(request("s", "one")).await.unwrap();
+    let control = calls.recv().await.unwrap();
+    let handle = runtime.get(&"s".into()).unwrap();
+    let queued = runtime.run_agent(request("s", "two")).await.unwrap();
+    assert_eq!(
+        runtime
+            .shutdown(ShutdownMode::AbortActive)
+            .await
+            .unwrap_err(),
+        AgentError::CleanupTimeout
+    );
+    assert_eq!(runtime.lifecycle(), RuntimeLifecycle::Closing);
+    assert_eq!(handle.status().status, AgentStatus::Disposing);
+    assert!(!handle.status().abort_requested);
+    assert!(control.input.cancellation.is_cancelled());
+    assert_eq!(
+        runtime
+            .run_agent(request("other", "three"))
+            .await
+            .unwrap_err(),
+        AgentError::RuntimeClosed
+    );
+    assert_eq!(
+        handle.wait(queued.submission_id).await.unwrap().outcome,
+        SubmissionOutcome::NotProcessed(NotProcessedReason::Closing)
+    );
+    control.complete();
+    runtime.shutdown(ShutdownMode::Graceful).await.unwrap();
+    assert!(
+        !handle
+            .wait(first.submission_id)
+            .await
+            .unwrap()
+            .abort_requested
+    );
+    assert_eq!(runtime.lifecycle(), RuntimeLifecycle::Closed);
+}
+#[tokio::test]
+async fn admission_normalizes_tool_policy_and_distinguishes_expired_from_unknown() {
+    let (runtime, mut calls) = controlled(RuntimeConfig {
+        max_instances: 1,
+        outcome_capacity: 1,
+        ..Default::default()
+    });
+    let mut first_request = request("s", "same prompt");
+    first_request.agent_options.tool_policy = Some(ToolPolicy {
+        allow: Some(vec![" tool ".into(), "tool".into(), " ".into()]),
+        deny: vec!["blocked".into()],
+    });
+    let first = runtime.run_agent(first_request.clone()).await.unwrap();
+    let handle = runtime.get(&"s".into()).unwrap();
+    let first_call = calls.recv().await.unwrap();
+    let first_run = first_call.input.run_id.clone();
+    assert_eq!(
+        first_call.input.agent_context.tool_policy.allow,
+        Some(vec!["tool".into()])
+    );
+    assert_eq!(
+        runtime
+            .run_agent(request("another", "busy"))
+            .await
+            .unwrap_err(),
+        AgentError::InstanceLimit
+    );
+    first_call.complete();
+    handle.wait(first.submission_id.clone()).await.unwrap();
+    first_request
+        .agent_options
+        .tool_policy
+        .as_mut()
+        .unwrap()
+        .allow = Some(vec!["tool".into()]);
+    let next = runtime.run_agent(first_request).await.unwrap();
+    assert_ne!(first.submission_id, next.submission_id);
+    calls.recv().await.unwrap().complete();
+    handle.wait(next.submission_id).await.unwrap();
+    assert_eq!(
+        handle.wait(first.submission_id).await.unwrap_err(),
+        AgentError::ReportExpired
+    );
+    assert_eq!(
+        handle.wait_run(first_run).await.unwrap_err(),
+        AgentError::ReportExpired
+    );
+    assert_eq!(
+        handle.wait("other".into()).await.unwrap_err(),
+        AgentError::UnknownId
+    );
+    runtime.shutdown(ShutdownMode::Graceful).await.unwrap();
+}
