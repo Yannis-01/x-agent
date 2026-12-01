@@ -3,14 +3,11 @@ use crate::{
     service::builtin_runtime::BuiltinRuntime,
 };
 use codeagent_plugin_configuration_and_feature_flags::{
-    SettingsPlugin,
+    SettingsPlugin, WorkspaceChanges, WorkspaceChangesPlugin,
     settings::{SettingsEngine, SettingsPaths, WorkspaceBinding},
 };
-use codeagent_plugin_session_management::plugin::workspace_settings::{
-    WorkspaceChanges, WorkspaceChangesPlugin,
-};
 use core_contracts::settings::*;
-use core_services::base::{ConfigSchemaRegistry, SettingsProvider, SettingsWriter};
+use core_services::base::{SettingsProvider, SettingsWriter};
 use std::{
     collections::HashMap,
     io,
@@ -48,20 +45,14 @@ struct OpenedHandle {
     primary: Option<WorkspaceHandle>,
 }
 
-/// The serve runtime and offline schema export use declarations supplied by the same built-in owners.
-pub fn builtin_settings_registrations() -> Vec<Registration> {
-    vec![
-        codeagent_plugin_model_access::settings::registration(),
-        codeagent_plugin_sandbox_isolation::settings::registration(),
-        codeagent_plugin_authorization_and_approval::settings::registration(),
-        codeagent_plugin_extension_management::settings::registration(),
-        codeagent_plugin_session_management::settings::registration(),
-        codeagent_plugin_cli_integration::settings::registration(),
-        codeagent_plugin_observability_service::settings::registration(),
-    ]
-}
-
 impl HostSettings {
+    pub(crate) fn schema(
+        &self,
+        kind: codeagent_plugin_configuration_and_feature_flags::settings::catalog::SchemaKind,
+    ) -> serde_json::Value {
+        self.engine.schema(kind)
+    }
+
     pub(crate) async fn mount(runtime: &mut BuiltinRuntime) -> io::Result<Self> {
         let paths = SettingsPaths::from_env().map_err(io::Error::other)?;
         let engine = Arc::new(SettingsEngine::new(paths));
@@ -71,17 +62,9 @@ impl HostSettings {
         let changes = runtime
             .mount_service::<_, WorkspaceChanges>(WorkspaceChangesPlugin, ())
             .await?;
-        let registry = runtime
-            .service::<ConfigSchemaRegistry>()
-            .map_err(io::Error::other)?;
         let writer = runtime
             .service::<SettingsWriter>()
             .map_err(io::Error::other)?;
-        for registration in builtin_settings_registrations() {
-            registry
-                .register_fields(registration)
-                .map_err(io::Error::other)?;
-        }
         Ok(Self {
             engine,
             reader,

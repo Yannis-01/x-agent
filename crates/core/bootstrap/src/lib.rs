@@ -32,7 +32,6 @@ pub mod observability;
 pub(crate) mod plugin_admin;
 mod settings_http;
 mod settings_startup;
-pub use settings_http::builtin_settings_registrations;
 pub use settings_startup::{ChildSettingsFile, WorkspaceSettingsInput};
 mod plugin_installation;
 pub use plugin_installation::{install_local_plugin, revoke_local_plugin};

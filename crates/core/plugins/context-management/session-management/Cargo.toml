@@ -62,10 +62,6 @@
 [ "dependencies"."cordis-plugin-sdk" ]
 "path" = "../../../../cordis/cordis-plugin-sdk"
 
-[ "dependencies"."tokio" ]
-"version" = "1"
-"features" = ["sync"]
-
 [ "dev-dependencies" ]
 
 [ "dev-dependencies"."codeagent-plugin-configuration-and-feature-flags" ]

@@ -133,6 +133,19 @@ pub struct LocalService {
 type PersistenceService = SqliteStore;
 
 impl LocalService {
+    /// Export the public schema of the plugins registered in this running Core.
+    pub fn workspace_settings_schema(
+        &self,
+        kind: codeagent_plugin_configuration_and_feature_flags::settings::catalog::SchemaKind,
+    ) -> io::Result<serde_json::Value> {
+        let settings = self
+            .state
+            .settings
+            .as_ref()
+            .ok_or_else(|| io::Error::other("workspace settings unavailable"))?;
+        Ok(settings.schema(kind))
+    }
+
     /// Runs during host startup before the listener accepts workspace requests.
     pub fn configure_workspace_settings(
         &mut self,

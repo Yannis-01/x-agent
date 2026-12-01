@@ -11,7 +11,7 @@ mod settings_review;
 async fn one_settings_plugin_serves_two_workspaces_and_retires_all_published_ports() {
     use codeagent_plugin_configuration_and_feature_flags::{
         SettingsPlugin,
-        settings::{SettingsEngine, SettingsPaths, WorkspaceBinding},
+        settings::{SettingsEngine, SettingsPaths, WorkspaceBinding, catalog::SchemaKind},
     };
     use core_contracts::settings::*;
     use core_services::base::{ConfigSchemaRegistry, SettingsProvider, SettingsWriter};
@@ -34,20 +34,37 @@ async fn one_settings_plugin_serves_two_workspaces_and_retires_all_published_por
             root: tmp.path().into(),
             directory: tmp.path().into(),
             enabled_sources: Some(vec![]),
-            flag_document: Some(serde_json::from_str(r#"{"model":"override"}"#).unwrap()),
+            flag_document: Some(serde_json::from_str(r#"{"storedSample":"override"}"#).unwrap()),
         })
         .unwrap();
     let runtime = Runtime::new(tokio::runtime::Handle::current());
     let ctx = runtime.context();
     let fiber = ctx
-        .spawn(PreparedPlugin::prepare(SettingsPlugin, engine).unwrap())
+        .spawn(PreparedPlugin::prepare(SettingsPlugin, engine.clone()).unwrap())
         .await
         .unwrap();
     let registry = ctx.lookup_service::<ConfigSchemaRegistry>().unwrap();
     let reader = ctx.lookup_service::<SettingsProvider>().unwrap();
     let writer = ctx.lookup_service::<SettingsWriter>().unwrap();
-    let registration = Registration::new("model", [FieldSpec::string("model")]);
+    for kind in [SchemaKind::Layer, SchemaKind::Effective] {
+        let schema = engine.schema(kind);
+        assert_eq!(schema["properties"], serde_json::json!({}));
+        assert_eq!(schema["additionalProperties"], kind == SchemaKind::Layer);
+    }
+    let registration = Registration::new(
+        "example",
+        [FieldSpec::string("sample").stored_at("storedSample")],
+    );
     registry.register_fields(registration.clone()).unwrap();
+    let layer = engine.schema(SchemaKind::Layer);
+    assert_eq!(
+        layer["properties"]["storedSample"]["type"],
+        serde_json::json!(["string", "null"])
+    );
+    assert!(layer["properties"].get("sample").is_none());
+    let effective = engine.schema(SchemaKind::Effective);
+    assert_eq!(effective["properties"]["sample"]["type"], "string");
+    assert!(effective["properties"].get("storedSample").is_none());
     let ConfigRead::Workspace(a_view) = reader.read_config(&a, None).await.unwrap() else {
         panic!()
     };
@@ -55,7 +72,7 @@ async fn one_settings_plugin_serves_two_workspaces_and_retires_all_published_por
         panic!()
     };
     assert!(a_view.effective.is_empty());
-    assert_eq!(b_view.effective["model"], "override");
+    assert_eq!(b_view.effective["sample"], "override");
     fiber.dispose().await.unwrap();
     assert!(ctx.lookup_service::<SettingsProvider>().is_err());
     assert!(registry.register_fields(registration).is_err());

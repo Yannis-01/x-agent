@@ -192,6 +192,13 @@ impl SettingsEngine {
         }
         Ok(())
     }
+
+    /// Generate the public schema from the current plugin registrations.
+    pub fn schema(&self, kind: catalog::SchemaKind) -> serde_json::Value {
+        let catalog = self.state().catalog.clone();
+        catalog.schema(kind)
+    }
+
     pub fn bind_workspace(
         &self,
         binding: WorkspaceBinding,

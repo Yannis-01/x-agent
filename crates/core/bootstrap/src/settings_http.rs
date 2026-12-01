@@ -1,7 +1,6 @@
 //! Compatibility endpoints translate SDK patches into a conditional write on exactly one layer.
 mod host;
 pub(crate) use host::HostSettings;
-pub use host::builtin_settings_registrations;
 
 use crate::{ServerState, device_credentials::TokenScope};
 use axum::{

@@ -57,10 +57,16 @@ impl WorkspaceChanges {
     }
 
     fn changed(&self, change: &SettingsChange) {
-        for binding in self.0.lock().unwrap_or_else(|e| e.into_inner()).values() {
-            if binding.files.contains(&change.path) {
-                binding.updates.send_replace(Some(change.clone()));
-            }
+        let senders: Vec<_> = self
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .filter(|binding| binding.files.contains(&change.path))
+            .map(|binding| binding.updates.clone())
+            .collect();
+        for sender in senders {
+            sender.send_replace(Some(change.clone()));
         }
     }
 }

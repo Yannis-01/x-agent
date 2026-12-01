@@ -233,6 +233,13 @@ impl LocalService {
         let mut runtime = BuiltinRuntime::new().with_instance_lock(instance_lock.clone());
         // 先完成 Cordis 装配。后续任一步失败时，使用同一个 Runtime 逆序退役已挂载插件。
         let init = async {
+            // Publish the registry before its consumers. Recovery can still select maintenance
+            // when normal workspace settings could not be initialized.
+            let settings = if recovered {
+                Ok(None)
+            } else {
+                crate::settings_http::HostSettings::mount(&mut runtime).await.map(|host| Some(Arc::new(host)))
+            };
             let store = if recovered {
                 store
             } else {
@@ -339,9 +346,9 @@ impl LocalService {
             state.auth_token = Some(bearer);
             if maintenance {
                 // 只读恢复保留存储与诊断入口，业务插件退出。
-                runtime_plugins::retire(&mut runtime).await?;
-                state.disable_policy();
+                runtime_plugins::retire(&mut runtime, &mut state).await?;
             } else {
+                state.settings = settings?;
                 let telemetry = runtime
                     .mount_service::<_, ToolTelemetryService>(
                         ToolTelemetryPlugin,
@@ -509,16 +516,8 @@ impl LocalService {
                             "built-in SQLite reattachment requires the verified writable primary",
                         ));
                     }
-                    let retired = async {
-                        runtime_plugins::retire(&mut service.runtime).await?;
-                        service.state.settings = None;
-                        critical_services::retire_execution_services(
-                            &mut service.runtime,
-                            &mut service.state,
-                        )
-                        .await
-                    }
-                    .await;
+                    let retired =
+                        runtime_plugins::retire(&mut service.runtime, &mut service.state).await;
                     if let Err(error) = retired {
                         service.abort_startup(ReasonCode::RuntimeUnavailable).await;
                         return Err(error);

@@ -1,7 +1,0 @@
-{
-  "otelHeadersHelper": {"type": "string"},
-  "emitSdkMessage": {"type": "boolean"},
-  "feedbackSurveyRate": {"type": "number", "minimum": 0, "maximum": 1},
-  "verbose": {"type": "boolean"},
-  "logLevel": {"type": "string", "enum": ["trace", "debug", "info", "warn", "error"]}
-}

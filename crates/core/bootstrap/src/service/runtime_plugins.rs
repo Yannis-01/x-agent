@@ -43,9 +43,6 @@ pub(super) async fn mount(
     data_dir: &Path,
     deletion_fence: SessionDeletionFence,
 ) -> io::Result<()> {
-    state.settings = Some(Arc::new(
-        crate::settings_http::HostSettings::mount(runtime).await?,
-    ));
     if let Some(profile) = profile {
         runtime
             .mount_service::<_, ProfileService>(ProfilePlugin::new(), profile)
@@ -163,7 +160,10 @@ pub(super) fn synchronize_startup(
     crate::persistence::summarize_recovery_scan(report)
 }
 
-pub(super) async fn retire(runtime: &mut BuiltinRuntime) -> io::Result<()> {
+pub(super) async fn retire(
+    runtime: &mut BuiltinRuntime,
+    state: &mut ServerState,
+) -> io::Result<()> {
     for name in [
         crate::device_credentials::DeviceCredentials::NAME,
         MemoryService::NAME,
@@ -184,12 +184,18 @@ pub(super) async fn retire(runtime: &mut BuiltinRuntime) -> io::Result<()> {
         SessionCreateService::NAME,
         SessionArtifactService::NAME,
         ProfileService::NAME,
-        codeagent_plugin_session_management::plugin::workspace_settings::WorkspaceChanges::NAME,
-        core_services::base::SettingsProvider::NAME,
         RecoveryService::NAME,
         AppService::NAME,
         ToolTelemetryService::NAME,
         StorageTelemetryService::NAME,
+    ] {
+        runtime.unmount(&PluginId::from(name)).await?;
+    }
+    super::critical_services::retire_execution_services(runtime, state).await?;
+    state.settings = None;
+    for name in [
+        codeagent_plugin_configuration_and_feature_flags::WorkspaceChanges::NAME,
+        core_services::base::SettingsProvider::NAME,
     ] {
         runtime.unmount(&PluginId::from(name)).await?;
     }

@@ -4,8 +4,6 @@ pub mod approval;
 pub mod gateway;
 pub mod plugin;
 
-pub mod settings;
-
 mod descriptor;
 pub use descriptor::{DESCRIPTOR, PLUGIN_ID};
 pub use plugin::{Activation, Factory};
