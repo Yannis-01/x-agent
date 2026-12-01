@@ -8,4 +8,4 @@ description = "Versioned CodeAgent HTTP contracts and OpenAPI export"
 [dependencies]
 core-wire = { path = "../../wire/core-wire" }
 serde_json = "1"
-schemars = "1.2.3"
+schemars = { version = "1.2.3", features = ["preserve_order"] }

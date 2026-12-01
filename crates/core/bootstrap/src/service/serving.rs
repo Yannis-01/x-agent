@@ -379,6 +379,21 @@ impl LocalService {
         Ok((plugin_admins, fixed_worker_health))
     }
 
+    async fn mount_file_jobs(
+        &mut self,
+        enabled: bool,
+        stop: &watch::Receiver<bool>,
+    ) -> io::Result<Option<Arc<FileMaintenanceService>>> {
+        if enabled {
+            self.runtime
+                .mount_service::<_, FileMaintenanceService>(FileMaintenancePlugin, stop.clone())
+                .await
+                .map(Some)
+        } else {
+            Ok(None)
+        }
+    }
+
     async fn serve_inner(
         mut self,
         stop: impl Future<Output = ()> + Send + 'static,
@@ -400,18 +415,9 @@ impl LocalService {
         } = self.prepare_maintenance_startup().await?;
         let (plugin_admins, fixed_worker_health) = self.serving_plugin_admins()?;
         let (stop_primary, primary_signal) = watch::channel(false);
-        let file_jobs = if operator_store.is_some() {
-            Some(
-                self.runtime
-                    .mount_service::<_, FileMaintenanceService>(
-                        FileMaintenancePlugin,
-                        primary_signal.clone(),
-                    )
-                    .await?,
-            )
-        } else {
-            None
-        };
+        let file_jobs = self
+            .mount_file_jobs(operator_store.is_some(), &primary_signal)
+            .await?;
         let (shutdown, signal) = watch::channel(false);
         let stop_on_drop = shutdown::StopOnDrop(shutdown.clone());
         let primary_stop_on_drop = shutdown::StopOnDrop(stop_primary.clone());

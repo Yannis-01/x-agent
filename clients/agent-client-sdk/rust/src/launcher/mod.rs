@@ -353,7 +353,11 @@ impl ServerHandle {
             (state.process.take(), state.ready.clone())
         };
         if let Some(process) = process {
-            drop(process.stop(&ready).await?);
+            drop(
+                process
+                    .stop(&ready, self.launcher.options.on_log.as_ref())
+                    .await?,
+            );
         }
         Ok(())
     }
@@ -403,7 +407,7 @@ impl Launcher {
         process: process::Running,
         ready: &ReadyServer,
     ) -> Result<(), LaunchError> {
-        if let Some(reaping) = process.stop(ready).await? {
+        if let Some(reaping) = process.stop(ready, self.options.on_log.as_ref()).await? {
             // A replacement CodeAgentCore needs the same data-directory lock.
             tokio::select! {
                 biased;

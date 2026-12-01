@@ -114,12 +114,18 @@ impl Running {
     pub(super) async fn stop(
         mut self,
         ready: &ReadyServer,
+        logger: Option<&Logger>,
     ) -> Result<Option<JoinHandle<io::Result<()>>>, LaunchError> {
         self.stop_monitor().await;
         if self.child.lock().await.try_wait()?.is_none() {
             let mut options = ClientOptions::new(&ready.base_url, "", "");
             options.auth_token = Some(ready.token.clone());
             if let Ok(client) = Client::new(1, options) {
+                log_instance(
+                    logger,
+                    LogLevel::Info,
+                    "Requesting CodeAgent shutdown: POST /api/v1/server/shutdown",
+                );
                 let _ = timeout(SHUTDOWN_REQUEST_TIMEOUT, client.shutdown()).await;
             }
             let child = self.child.clone();
@@ -184,6 +190,8 @@ struct WireReady {
 #[derive(Deserialize)]
 struct WireAuth {
     token: String,
+    #[serde(default)]
+    scheme: Option<String>,
 }
 
 pub(super) fn ready_timeout_ms(options: &ServerOptions) -> u64 {
@@ -334,6 +342,16 @@ async fn read_ready(
             && compatible_ready_address(&frame.base_url, options)
             && !frame.auth.token.is_empty()
         {
+            if let Some(scheme) = frame.auth.scheme.as_deref()
+                && !scheme.is_empty()
+                && scheme != "bearer"
+            {
+                log_instance(
+                    options.on_log.as_ref(),
+                    LogLevel::Warn,
+                    &format!("CodeAgent server ready auth scheme is {scheme:?}, expected bearer"),
+                );
+            }
             return Ok(Some(ReadyServer {
                 base_url: frame.base_url,
                 token: frame.auth.token,

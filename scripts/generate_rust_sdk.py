@@ -4,7 +4,7 @@ import argparse
 from pathlib import Path
 import re
 
-from generate_openapi_wire import CATEGORIES, METHODS, Generator, load_document, identifier, merge_components, publish_rust_files, ref_name, string
+from openapi_sdk_types import CATEGORIES, METHODS, Generator, load_document, identifier, merge_components, publish_rust_files, ref_name, string
 
 ROOT = Path(__file__).resolve().parents[1]
 OUTPUT = ROOT / "clients/agent-client-sdk/rust/src/gen"

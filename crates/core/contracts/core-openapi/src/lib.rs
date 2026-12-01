@@ -1,7 +1,10 @@
 //! Versioned HTTP contracts and OpenAPI 3.1 export.
 //!
-//! Regenerate declarations from the source documents with
-//! `python3 scripts/generate_core_openapi.py <openapi-v1.json> <openapi-v2.json>`.
+//! Define wire fields and their `JsonSchema` annotations in `core-wire`. Add
+//! the operation's `Contract` to its version/domain module and register it in
+//! that module's `CONTRACTS` slice. Referenced components are collected from
+//! the Rust types when exporting. Both versions may reuse the same contract.
+//!
 //! Export with `cargo run -p core-openapi -- v1` or `-- v2`.
 
 mod export;
@@ -34,27 +37,32 @@ impl Version {
     }
 }
 
-/// A reference to a DTO and, when derived, its schema provider.
+/// A reference to a DTO and its schema provider.
 #[derive(Clone, Copy, Debug)]
 pub struct Schema {
     type_name: fn() -> &'static str,
-    derive: Option<fn(bool) -> schemas::DerivedSchema>,
+    derive: fn(bool) -> schemas::DerivedSchema,
 }
 
 impl Schema {
-    /// References a DTO from the generated core-wire catalog.
-    pub const fn of<T: 'static>() -> Self {
+    /// References the schema derived from a wire DTO.
+    pub const fn of<T: JsonSchema + 'static>() -> Self {
         Self {
             type_name: std::any::type_name::<T>,
-            derive: None,
+            derive: schemas::derive::<T>,
         }
     }
 
     /// References a DTO that derives `JsonSchema`.
     pub const fn derived<T: JsonSchema + 'static>() -> Self {
+        Self::of::<T>()
+    }
+
+    /// Keeps a wire type alias while giving it a named OpenAPI component.
+    pub const fn for_alias<T: 'static, S: JsonSchema>(_: fn(T) -> S) -> Self {
         Self {
             type_name: std::any::type_name::<T>,
-            derive: Some(schemas::derive::<T>),
+            derive: schemas::derive::<S>,
         }
     }
 
@@ -73,7 +81,7 @@ pub enum RequestType {
 }
 
 impl RequestType {
-    pub const fn json<T: 'static>(name: &'static str, required: bool) -> Self {
+    pub const fn json<T: JsonSchema + 'static>(name: &'static str, required: bool) -> Self {
         Self::with_schema(name, required, Schema::of::<T>())
     }
 

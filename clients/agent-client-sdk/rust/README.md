@@ -36,3 +36,12 @@ options.interceptors.request.r#use(Arc::new(|mut request| {
 ## Windows .bat 启动口径
 
 `std` 会用 `cmd.exe /c` 包裹 `.bat` 启动器。SDK 尝试将包装进程绑定到 Job Object。成功时 Warn 说明跟踪对象为 cmd.exe；失败时 Warn 说明包装进程未绑定。
+
+## base_url 格式
+
+`ClientOptions.base_url` 接受 HTTP 和 HTTPS。CodeAgentCLI 的 ready 消息给出
+`http://host:port`，客户端会追加所选版本的 `/api/v1` 或 `/api/v2`。
+已经带有同版本前缀的地址会直接使用，例如 v2 客户端接受 `http://host:port/api/v2/`。
+
+带查询串（`?x=1`）、fragment（`#x`）、用户凭据（`http://user:pass@host`）
+或错配版本（例如 v2 客户端收到 `/api/v1`）的地址会返回 `SdkError::InvalidInput`。

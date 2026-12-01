@@ -75,3 +75,172 @@ pub(crate) mod command_uuids {
         values.serialize(output)
     }
 }
+
+impl<const VALUE: bool> schemars::JsonSchema for LiteralBool<VALUE> {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        format!("LiteralBool_{VALUE}").into()
+    }
+
+    fn inline_schema() -> bool {
+        true
+    }
+
+    fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({"type": "boolean", "const": VALUE})
+    }
+}
+
+pub(crate) fn singleton_const(schema: &mut schemars::Schema) {
+    if let Some([value]) = schema
+        .get("enum")
+        .and_then(serde_json::Value::as_array)
+        .map(Vec::as_slice)
+    {
+        let value = value.clone();
+        schema.remove("enum");
+        schema.insert("const".into(), value);
+    }
+}
+
+pub(crate) fn exclusive_union(schema: &mut schemars::Schema) {
+    if let Some(variants) = schema.remove("anyOf") {
+        schema.insert("oneOf".into(), variants);
+    }
+}
+
+pub(crate) fn implicit_additional_properties(schema: &mut schemars::Schema) {
+    if schema
+        .get("additionalProperties")
+        .is_some_and(|value| value == true)
+    {
+        schema.remove("additionalProperties");
+    }
+}
+
+/// Required nullable field; serde's custom deserializer distinguishes null from absence.
+pub(crate) struct Nullable<T>(std::marker::PhantomData<T>);
+
+impl<T: schemars::JsonSchema> schemars::JsonSchema for Nullable<T> {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        Option::<T>::schema_name()
+    }
+    fn inline_schema() -> bool {
+        true
+    }
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        generator.subschema_for::<Option<T>>()
+    }
+}
+
+/// Keeps a nullable union's non-null branch intact, including named references.
+pub(crate) struct NullableUnion<T>(std::marker::PhantomData<T>);
+
+impl<T: schemars::JsonSchema> schemars::JsonSchema for NullableUnion<T> {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        Option::<T>::schema_name()
+    }
+    fn inline_schema() -> bool {
+        true
+    }
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({"anyOf":[generator.subschema_for::<T>(), {"type":"null"}]})
+    }
+}
+
+pub(crate) fn implicit_type(schema: &mut schemars::Schema) {
+    schema.remove("type");
+}
+
+pub(crate) fn without_number_format(schema: &mut schemars::Schema) {
+    schema.remove("format");
+}
+
+pub(crate) fn nonempty_strings(schema: &mut schemars::Schema) {
+    if let Some(items) = schema.get_mut("items") {
+        items["minLength"] = 1.into();
+    }
+}
+
+pub(crate) fn object_schema(schema: &mut schemars::Schema) {
+    schema.ensure_object();
+}
+
+pub(crate) fn string_map_values(schema: &mut schemars::Schema) {
+    if let Some(values) = schema.get_mut("additionalProperties") {
+        values["propertyNames"] = serde_json::json!({"type":"string"});
+        if values["additionalProperties"] == true {
+            values["additionalProperties"] = serde_json::json!({});
+        }
+    }
+}
+
+pub(crate) fn empty_properties(schema: &mut schemars::Schema) {
+    schema
+        .ensure_object()
+        .entry("properties")
+        .or_insert_with(|| serde_json::json!({}));
+}
+
+pub(crate) fn empty_required(schema: &mut schemars::Schema) {
+    schema
+        .ensure_object()
+        .entry("required")
+        .or_insert_with(|| serde_json::json!([]));
+}
+
+pub(crate) fn nullable_safe_integer(schema: &mut schemars::Schema) {
+    if let Some(branch) = schema
+        .get_mut("anyOf")
+        .and_then(|branches| branches.get_mut(0))
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        branch.remove("format");
+        branch.insert("minimum".into(), (-9_007_199_254_740_991_i64).into());
+        branch.insert("maximum".into(), 9_007_199_254_740_991_i64.into());
+    }
+}
+
+pub(crate) fn plugin_options_tuple(schema: &mut schemars::Schema) {
+    if let Some(options) = schema
+        .get_mut("prefixItems")
+        .and_then(|items| items.get_mut(1))
+    {
+        options["propertyNames"] = serde_json::json!({"type":"string"});
+        if options["additionalProperties"] == true {
+            options["additionalProperties"] = serde_json::json!({});
+        }
+    }
+}
+
+pub(crate) fn unrestricted_string_first(schema: &mut schemars::Schema) {
+    if let Some(branches) = schema
+        .get_mut("anyOf")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        branches.sort_by_key(|branch| branch.get("enum").is_some());
+    }
+}
+
+pub(crate) fn unformatted_items(schema: &mut schemars::Schema) {
+    if let Some(items) = schema
+        .get_mut("items")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        items.remove("format");
+    }
+}
+
+pub(crate) fn unconstrained_items(schema: &mut schemars::Schema) {
+    if schema.get("items").is_some_and(|items| items == true) {
+        schema.insert("items".into(), serde_json::json!({}));
+    }
+}
+
+pub(crate) fn open_properties(schema: &mut schemars::Schema) {
+    if schema
+        .get("additionalProperties")
+        .is_some_and(|value| value == true)
+    {
+        schema.insert("additionalProperties".into(), serde_json::json!({}));
+    }
+}

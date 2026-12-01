@@ -42,12 +42,13 @@ async fn starts_attaches_restarts_and_reaps_a_server_process() {
         )
         .route(
             "/api/v1/server/shutdown",
-            post(move |headers: HeaderMap| {
+            post(move |headers: HeaderMap, body: axum::body::Bytes| {
                 let stop_count = stop_count.clone();
                 async move {
                     assert_eq!(headers["authorization"], "Bearer fixture-token");
+                    assert!(body.is_empty());
                     stop_count.fetch_add(1, Ordering::Relaxed);
-                    Json(true)
+                    axum::http::StatusCode::NOT_FOUND
                 }
             }),
         );
@@ -80,6 +81,15 @@ async fn starts_attaches_restarts_and_reaps_a_server_process() {
         api_key: "key".into(),
     });
 
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let logged = attempts.clone();
+    options.on_log = Some(Arc::new(move |level, message| {
+        if level == codeagent_sdk::LogLevel::Info
+            && message.contains("POST /api/v1/server/shutdown")
+        {
+            logged.fetch_add(1, Ordering::Relaxed);
+        }
+    }));
     let agent = create_code_agent(options).await.unwrap();
     let server = agent.server;
     let first_pid = server.ready().pid;
@@ -110,6 +120,7 @@ async fn starts_attaches_restarts_and_reaps_a_server_process() {
     replacement.client(None).await.unwrap();
     replacement.close().await.unwrap();
     replacement.close().await.unwrap();
+    assert_eq!(attempts.load(Ordering::Relaxed), 2);
     assert_eq!(shutdowns.load(Ordering::Relaxed), 2);
     http.abort();
 }
@@ -401,4 +412,39 @@ async fn ignores_ready_frames_from_a_different_host_or_port() {
     assert_eq!(server.ready().base_url, "http://127.0.0.1:31415");
     assert_eq!(server.ready().token, "fixture");
     drop(server);
+}
+
+#[tokio::test]
+async fn ready_accepts_legacy_and_unknown_auth_schemes() {
+    let _serial = SERIAL.lock().await;
+    for scheme in [None, Some(""), Some("bearer"), Some("oauth")] {
+        let mut options = shell_options(r#"printf '%s\n' "$FIXTURE_READY"; exec /bin/sleep 20"#);
+        let mut auth = json!({"token": "test-token"});
+        if let Some(scheme) = scheme {
+            auth["scheme"] = json!(scheme);
+        }
+        options.env.insert(
+            "FIXTURE_READY".into(),
+            json!({
+                "type": "codeagent.server.ready", "base_url": "http://127.0.0.1:1", "auth": auth
+            })
+            .to_string()
+            .into(),
+        );
+        let warnings = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let logged = warnings.clone();
+        options.on_log = Some(Arc::new(move |level, message| {
+            if level == codeagent_sdk::LogLevel::Warn && message.contains("auth scheme") {
+                logged.lock().unwrap().push(message.to_owned());
+            }
+        }));
+        let server = create_code_agent_server(options).await.unwrap();
+        assert_eq!(server.ready().token, "test-token");
+        server.close().await.unwrap();
+        let warnings = warnings.lock().unwrap();
+        assert_eq!(warnings.len(), usize::from(scheme == Some("oauth")));
+        if let Some(message) = warnings.first() {
+            assert!(message.contains("oauth"));
+        }
+    }
 }

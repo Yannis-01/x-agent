@@ -659,11 +659,16 @@ impl Client {
     }
 
     pub(crate) async fn shutdown(&self) -> Result<(), SdkError> {
-        #[cfg(windows)]
-        let (path, body) = ("/status/stop", Some(serde_json::json!({"confirm": true})));
-        #[cfg(not(windows))]
-        let (path, body) = ("/server/shutdown", None::<Value>);
-        let request = self.request(Method::POST, path, None::<()>, None::<()>, body, false)?;
+        // CodeAgentCLI may omit this route. Running::stop still reaps the child
+        // after a 404 or timeout, using the platform's process fallback.
+        let request = self.request(
+            Method::POST,
+            "/server/shutdown",
+            None::<()>,
+            None::<()>,
+            None::<()>,
+            false,
+        )?;
         let status = self.send_http(&request, None).await?.1.status();
         if !status.is_success() {
             return Err(SdkError::HttpStatus(status));

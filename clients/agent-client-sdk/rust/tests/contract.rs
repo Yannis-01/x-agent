@@ -76,6 +76,11 @@ async fn generated_clients_use_versioned_paths_and_shared_error_envelope() {
     options.auth_token = Some("fixture-token".into());
     options.directory = Some(Directory::Fixed("/demo project".into()));
     let old = v1::create_code_agent_client(options.clone()).await.unwrap();
+    options.base_url = format!("http://{addr}/api/v1");
+    assert!(matches!(
+        v2::create_code_agent_client(options.clone()).await,
+        Err(SdkError::InvalidInput("base URL API version"))
+    ));
     options.base_url = format!("http://{addr}/api/v2/");
     let current = v2::create_code_agent_client(options.clone()).await.unwrap();
     assert!(old.global_health().await.unwrap().data.unwrap().healthy);

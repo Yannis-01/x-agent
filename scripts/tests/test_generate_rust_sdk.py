@@ -1,20 +1,11 @@
-"""Guards for the Rust SDK generator's supported OpenAPI surface.
-
-Covers the parity decisions recorded in docs/sdk/rust-sdk-ts-parity-gap.md:
-
-- GAP-4: the public operation set carries no object-valued query parameters,
-  so the deepObject serializer stays a defensive one-level implementation.
-- GAP-5: path parameters must be plain strings; the generator fails loudly.
-- GAP-6: responses are only `application/json`, `text/event-stream` or empty,
-  so no text/blob/stream parseAs branch is needed in the runtime.
-"""
+"""Check the OpenAPI parameter and response shapes supported by the Rust SDK generator."""
 import json
 from pathlib import Path
 import sys
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from generate_openapi_wire import METHODS
+from openapi_sdk_types import METHODS
 from generate_rust_sdk import ROOT, check_path_parameter
 
 SCALAR_QUERY_TYPES = {"string", "boolean", "integer", "number"}

@@ -165,3 +165,53 @@ fn additional_declarations_export_derived_schemas_offline() {
         "string"
     );
 }
+
+#[test]
+fn wire_contract_preserves_nullability_and_nested_constraints() {
+    let document = export_openapi(Version::V2).unwrap();
+    let components = &document["components"]["schemas"];
+    let auth = &components["AuthStatusResult"];
+    assert!(
+        auth["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|name| name == "provider")
+    );
+    assert_eq!(
+        auth["properties"]["provider"]["anyOf"],
+        serde_json::json!([
+            {"$ref": "#/components/schemas/AuthProviderType"}, {"type": "null"}
+        ])
+    );
+    let commands = &components["PreemptCancelRequest"]["properties"]["commandUuids"];
+    assert_eq!(commands["minItems"], 1);
+    assert_eq!(commands["items"]["minLength"], 1);
+    let parameters = document["paths"]["/config/providers"]["get"]["parameters"]
+        .as_array()
+        .unwrap();
+    let refresh = parameters.iter().find(|p| p["name"] == "refresh").unwrap();
+    assert_eq!(refresh["schema"]["type"], "boolean");
+    assert_eq!(refresh["required"], false);
+}
+
+#[test]
+fn published_contract_preserves_parameter_order_and_component_ids() {
+    for version in [Version::V1, Version::V2] {
+        let document = export_openapi(version).unwrap();
+        let parameters = document["paths"]["/config/providers"]["get"]["parameters"]
+            .as_array()
+            .unwrap();
+        let names: Vec<_> = parameters
+            .iter()
+            .map(|p| p["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["directory", "workspace", "refresh"]);
+        let config = &document["components"]["schemas"]["ConfigInfo"];
+        assert_eq!(config["$id"], "#/components/schemas/ConfigInfo");
+        assert_eq!(
+            config["properties"]["server"]["properties"]["port"]["maximum"],
+            9_007_199_254_740_991_i64
+        );
+    }
+}

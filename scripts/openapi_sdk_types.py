@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
-"""Generate core-wire DTOs from the two OpenAPI 3.1 documents."""
-import argparse
+"""Render the standalone SDK types from exported OpenAPI documents."""
 from collections import defaultdict, deque
 import json
 from pathlib import Path
@@ -8,7 +7,6 @@ import re
 import subprocess
 import tempfile
 
-ROOT = Path(__file__).resolve().parents[1] / "crates/core/wire/core-wire/src"
 CATEGORIES = ("requests", "responses", "events")
 METHODS = {"get", "post", "put", "patch", "delete", "head", "options", "trace"}
 RUST_KEYWORDS = set("""
@@ -20,67 +18,7 @@ RUST_KEYWORDS = set("""
 
 
 def load_document(path):
-    document = json.loads(path.read_text(encoding="utf-8"))
-    schemas = document["components"]["schemas"]
-    for name, schema in schemas.items():
-        if isinstance(schema, dict) and schema.get("$id") == f"#/components/schemas/{name}":
-            del schema["$id"]
-    event = schemas.get("Event", {})
-    if "oneOf" in event:
-        seen = set()
-        branches = []
-        for branch in event["oneOf"]:
-            if isinstance(branch, dict) and set(branch) == {"$ref"}:
-                ref = branch["$ref"]
-                if ref in seen:
-                    continue
-                seen.add(ref)
-            branches.append(branch)
-        event["oneOf"] = branches
-    for name in ("ConfigPatch", "ConfigInfo"):
-        config = schemas.get(name, {}).get("properties", {})
-        if "$schema" in config:
-            config["$schema"].pop("const", None)
-        port = config.get("server", {}).get("properties", {}).get("port")
-        if port:
-            port["maximum"] = min(port.get("maximum", 65535), 65535)
-        enterprise = config.get("enterprise", {}).get("properties", {})
-        providers = enterprise.get("providers", {}).get("additionalProperties", {}).get("properties", {})
-        for provider in (enterprise, providers):
-            routes = provider.get("autoModels", {}).get("items", {}).get("properties", {})
-            language_routes = routes.get("languageRoutes", {}).get("additionalProperties", {})
-            language_routes.pop("required", None)
-        marketplaces = (
-            config.get("extraKnownMarketplaces", {}).get("additionalProperties", {})
-            .get("properties", {}).get("source", {}),
-            config.get("strictKnownMarketplaces", {}).get("items", {}),
-        )
-        for marketplace in marketplaces:
-            for branch in marketplace.get("oneOf", []):
-                fields = branch.get("properties", {})
-                if fields.get("source", {}).get("const") == "settings":
-                    source = fields["plugins"]["items"]["properties"]["source"]
-                    source["anyOf"] = [choice for choice in source["anyOf"] if choice.get("type") != "string"]
-        handling = config.get("modelErrorHandling", {}).get("properties", {})
-        retry = handling.get("retry", {})
-        switch = handling.get("modelSwitch", {})
-        for section in (retry, switch, switch.get("properties", {}).get("switchBack", {})):
-            if "required" in section:
-                required = [
-                    field for field in section["required"]
-                    if "default" not in section.get("properties", {}).get(field, {})
-                ]
-                if required:
-                    section["required"] = required
-                else:
-                    del section["required"]
-    queued = schemas.get("AcceptedPromptResponse")
-    if queued and "commandUuid" in queued.get("properties", {}):
-        queued["properties"]["commandUuid"]["minLength"] = 1
-        queued["if"] = {"properties": {"status": {"const": "queued"}}, "required": ["status"]}
-        queued["then"] = {"required": ["commandUuid"]}
-        queued["else"] = {"not": {"required": ["commandUuid"]}}
-    return document
+    return json.loads(path.read_text(encoding="utf-8"))
 
 
 def identifier(value, pascal=False):
@@ -387,7 +325,7 @@ class Generator:
     def define(self, name, schema, home, owner=None, description=None):
         if isinstance(schema, bool):
             rust = self.rust_type(schema, name, home, owner)
-            self.emitted[home].append("\n".join(doc_lines(description) + [f"pub type {name} = {rust};"]))
+            self.emitted[home].append((name, "\n".join(doc_lines(description) + [f"pub type {name} = {rust};"])))
             return
         lines = doc_lines(description or schema.get("description"))
         _, nullable = split_null(schema)
@@ -413,7 +351,12 @@ class Generator:
                 free_string, restricted_string = options
                 if free_string == {"type": "string"} and restricted_string.get("type") == "string" and "enum" in restricted_string:
                     entries.reverse()
+            seen_refs = set()
             for i, variant in entries:
+                if isinstance(variant, dict) and set(variant) == {"$ref"}:
+                    if variant["$ref"] in seen_refs:
+                        continue
+                    seen_refs.add(variant["$ref"])
                 if isinstance(variant, dict) and "$ref" in variant:
                     hint = self.names[ref_name(variant)]
                 else:
@@ -491,7 +434,7 @@ class Generator:
         else:
             rust = self.rust_type(schema, f"{name}Value", home, owner)
             lines.append(f"pub type {name} = {rust};")
-        self.emitted[home].append("\n".join(lines))
+        self.emitted[home].append((name, "\n".join(lines)))
 
     def files(self):
         for name, schema in self.schemas.items():
@@ -503,31 +446,7 @@ class Generator:
                 category, domain = home
                 self.operation_paths[home, name] = f"core_wire::{category}::{domain}::{rust_name}"
         for (category, domain), blocks in self.emitted.items():
-            yield Path(category) / domain, "\n\n".join(blocks)
-
-
-HEADER = "// @generated by scripts/generate_openapi_wire.py.\n"
-
-
-def generate_documents(documents):
-    bodies = dict(Generator(documents).files())
-    files = {}
-    for category in CATEGORIES:
-        root = Path(category)
-        domains = {relative.name for relative in bodies if relative.parent == root}
-        natives = {native.parent.name for native in (ROOT / root).glob("*/native.rs")}
-        for domain in sorted(domains | natives):
-            directory = root / domain
-            sections = []
-            if domain in natives:
-                sections.append("mod native;\npub use native::*;")
-            if directory in bodies:
-                sections.append(bodies[directory])
-            files[directory / "mod.rs"] = HEADER + "\n\n".join(sections) + "\n"
-        files[root / "mod.rs"] = HEADER + "".join(
-            f"pub mod {domain};\n" for domain in sorted(domains | natives)
-        )
-    return files
+            yield Path(category) / domain, "\n\n".join(block for _, block in blocks)
 
 
 def publish_rust_files(root, files, stale=()):
@@ -549,24 +468,3 @@ def publish_rust_files(root, files, stale=()):
             (staging / relative).replace(target)
         for path in stale:
             path.unlink()
-
-
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("v1", type=Path)
-    parser.add_argument("v2", type=Path)
-    args = parser.parse_args()
-    documents = [load_document(path) for path in (args.v1, args.v2)]
-    files = generate_documents(documents)
-    stale = [
-        existing
-        for category in CATEGORIES
-        for existing in (ROOT / category).rglob("*.rs")
-        if existing.relative_to(ROOT) not in files and existing.read_bytes().startswith(HEADER.encode("ascii"))
-    ]
-    publish_rust_files(ROOT, files, stale)
-    print(f"Generated {len(files)} Rust files from {len(documents)} OpenAPI documents.")
-
-
-if __name__ == "__main__":
-    main()

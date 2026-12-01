@@ -342,14 +342,7 @@ fn writes_paused() -> WriteRejection {
     )
 }
 
-pub(super) async fn check(
-    State(access): State<LocalAccess>,
-    request: Request,
-    next: Next,
-) -> Response {
-    // 使用实际监听地址验证 Host 和浏览器 Origin，避免其他站点借用回环服务。
-    let (mut parts, body) = request.into_parts();
-    let headers = &parts.headers;
+fn request_source(access: &LocalAccess, headers: &HeaderMap) -> Result<(bool, bool), Response> {
     let mut hosts = headers.get_all(header::HOST).iter();
     let expected_host = hosts
         .next()
@@ -368,46 +361,28 @@ pub(super) async fn check(
             .any(|name| name.as_str().starts_with("sec-fetch-"));
     if !expected_host || !expected_origin {
         let status = StatusCode::FORBIDDEN;
-        return (
+        return Err((
             status,
             Json(
                 ErrorResponse::new("permission_denied", "local origin or host rejected", false)
                     .with_status(status),
             ),
         )
-            .into_response();
+            .into_response());
     }
-    let is_write = matches!(
-        parts.method,
-        Method::POST | Method::PUT | Method::PATCH | Method::DELETE
-    );
-    let path = parts.uri.path();
-    let matched = |route| {
-        parts
-            .extensions
-            .get::<axum::extract::MatchedPath>()
-            .is_some_and(|pattern| pattern.as_str() == route)
-    };
-    // 这个精确入口仅允许票据鉴权，由升级处理器核对会话及原设备。
-    if parts.method == Method::GET && matched(crate::browser_socket::SOCKET_PATH) {
-        parts.extensions.insert(access);
-        return next.run(Request::from_parts(parts, body)).await;
-    }
-    let public_health = path == "/health"
-        || (parts.method == Method::GET
-            && parts.extensions.get::<SdkHealthRoutes>().is_some()
-            && (matched("/api/v1/global/health") || matched("/api/v2/global/health")));
-    let is_ws_ticket = parts.method == Method::POST && matched(crate::browser_socket::TICKET_PATH);
-    let is_exchange = parts.method == Method::POST && path == browser_auth::REDEEM_PATH;
-    let is_browser_issue = parts.method == Method::POST && path == browser_auth::ISSUE_PATH;
-    let is_stop = parts.method == Method::POST && path == stop_control::PATH;
-    let is_maintenance_control = super::operator_maintenance::is_route(&parts.method, path);
-    let maintenance_write = access
+    Ok((native_request, browser_origin.is_some()))
+}
+
+fn maintenance_write(
+    access: &LocalAccess,
+    parts: &axum::http::request::Parts,
+) -> Option<super::operator_maintenance::MaintenanceWrite> {
+    access
         .business_writes
         .paused_epoch()
         .filter(|_| {
             parts.method == Method::POST
-                && (path == super::manual_backup::PATH
+                && (parts.uri.path() == super::manual_backup::PATH
                     || parts
                         .extensions
                         .get::<axum::extract::MatchedPath>()
@@ -415,46 +390,47 @@ pub(super) async fn check(
                             crate::plugin_admin::is_operator_route(&parts.method, pattern.as_str())
                         }))
         })
-        .map(super::operator_maintenance::MaintenanceWrite);
-    if (is_maintenance_control || maintenance_write.is_some())
-        && (!native_request
-            || headers.contains_key(header::COOKIE)
-            || headers.contains_key("x-codeagent-csrf"))
-    {
-        return stop_control::launcher_required();
+        .map(super::operator_maintenance::MaintenanceWrite)
+}
+
+fn matched_route(parts: &axum::http::request::Parts, route: &str) -> bool {
+    parts
+        .extensions
+        .get::<axum::extract::MatchedPath>()
+        .is_some_and(|pattern| pattern.as_str() == route)
+}
+
+pub(super) async fn check(
+    State(access): State<LocalAccess>,
+    request: Request,
+    next: Next,
+) -> Response {
+    // 使用实际监听地址验证 Host 和浏览器 Origin，避免其他站点借用回环服务。
+    let (mut parts, body) = request.into_parts();
+    let headers = &parts.headers;
+    let (native_request, has_origin) = match request_source(&access, headers) {
+        Ok(source) => source,
+        Err(response) => return response,
+    };
+    let path = parts.uri.path();
+    // 这个精确入口仅允许票据鉴权，由升级处理器核对会话及原设备。
+    if parts.method == Method::GET && matched_route(&parts, crate::browser_socket::SOCKET_PATH) {
+        parts.extensions.insert(access);
+        return next.run(Request::from_parts(parts, body)).await;
     }
-    let is_plugin_emergency =
-        parts.method == Method::POST && matched(super::plugin_emergency::PATH);
-    if is_plugin_emergency
-        && (!native_request
-            || headers.contains_key(header::COOKIE)
-            || headers.contains_key("x-codeagent-csrf"))
-    {
-        return super::plugin_emergency::forbidden();
-    }
-    let is_status = parts.method == Method::GET && path == "/api/v1/status";
-    let is_logout = parts.method == Method::POST && path == super::credential_revocation::LOGOUT;
-    let is_revoke_device = parts.method == Method::POST
-        && parts
-            .extensions
-            .get::<axum::extract::MatchedPath>()
-            .is_some_and(|path| path.as_str() == super::credential_revocation::REVOKE_DEVICE);
-    let is_credential_revocation = is_logout || is_revoke_device;
-    if (is_revoke_device && !native_request)
-        || (is_logout && !native_request && browser_origin.is_none())
-    {
-        return super::credential_revocation::forbidden();
-    }
-    let is_maintenance_ack = access.is_maintenance()
-        && parts.method == Method::POST
-        && matched(crate::notifications::ACKNOWLEDGE_PATH);
-    if is_browser_issue && browser_origin.is_some() {
-        return browser_auth::native_required();
-    }
-    let has_origin = browser_origin.is_some();
+    let public_health = path == "/health"
+        || (parts.method == Method::GET
+            && parts.extensions.get::<SdkHealthRoutes>().is_some()
+            && (matched_route(&parts, "/api/v1/global/health")
+                || matched_route(&parts, "/api/v2/global/health")));
+    let route = match BearerRoute::classify(&access, &parts, native_request, has_origin) {
+        Ok(route) => route,
+        Err(response) => return response,
+    };
+    let is_exchange = parts.method == Method::POST && path == browser_auth::REDEEM_PATH;
     let mut audit_actor = None;
     if is_exchange {
-        if browser_origin.is_none() {
+        if !has_origin {
             return (
                 StatusCode::FORBIDDEN,
                 Json(ErrorResponse::new(
@@ -473,7 +449,7 @@ pub(super) async fn check(
         {
             return write_rejection(rejection);
         }
-    } else if is_plugin_emergency && access.authorizes_managed_emergency(headers) {
+    } else if route.is_plugin_emergency && access.authorizes_managed_emergency(headers) {
         // 专用摘要只匹配应急路由，完全独立于主库和通用设备身份。
         parts
             .extensions
@@ -485,41 +461,21 @@ pub(super) async fn check(
             .is_some_and(|credentials| credentials.authorizes(&parts.method, path, headers))
     {
         parts.extensions.insert(MaintenanceOperator);
-    } else if is_write || (!public_health && !ui::is_public_asset(path)) {
-        audit_actor = match authorize_bearer(
-            &access,
-            &mut parts,
-            BearerRoute {
-                is_browser_issue,
-                is_write,
-                is_credential_revocation,
-                is_ws_ticket,
-                native_request,
-                is_revoke_device,
-                is_logout,
-                is_stop,
-                is_maintenance_control,
-                is_plugin_emergency,
-                is_maintenance_ack,
-                is_status,
-                has_origin,
-                maintenance_write,
-            },
-        )
-        .await
-        {
+    } else if route.is_write || (!public_health && !ui::is_public_asset(path)) {
+        audit_actor = match authorize_bearer(&access, &mut parts, route).await {
             Ok(identity) => Some(identity),
             Err(response) => return response,
         };
     }
     // 状态面板是维护期间的退出入口。可信停机使用独立权限，不占普通写入限额。
     let mut exhaustion = None;
-    let maintenance_allowed =
-        is_maintenance_ack || is_maintenance_control || maintenance_write.is_some();
-    if is_write
+    let maintenance_allowed = route.is_maintenance_ack
+        || route.is_maintenance_control
+        || route.maintenance_write.is_some();
+    if route.is_write
         && !is_exchange
-        && !is_stop
-        && !is_plugin_emergency
+        && !route.is_stop
+        && !route.is_plugin_emergency
         && let Err(rejection) =
             access.authorize_mutation(&access.writes, maintenance_allowed, |sample| {
                 exhaustion = Some(sample)
@@ -539,12 +495,12 @@ pub(super) async fn check(
     } else {
         super::ServiceState::Ready
     });
-    if is_write
-        && !is_stop
-        && !is_plugin_emergency
-        && !is_maintenance_control
-        && maintenance_write.is_none()
-        && !is_maintenance_ack
+    if route.is_write
+        && !route.is_stop
+        && !route.is_plugin_emergency
+        && !route.is_maintenance_control
+        && route.maintenance_write.is_none()
+        && !route.is_maintenance_ack
     {
         return business::run(access, Request::from_parts(parts, body), next).await;
     }
@@ -557,6 +513,7 @@ pub(super) async fn check(
     next.run(Request::from_parts(parts, body)).await
 }
 
+#[derive(Clone, Copy)]
 struct BearerRoute {
     is_browser_issue: bool,
     is_write: bool,
@@ -572,6 +529,73 @@ struct BearerRoute {
     is_status: bool,
     has_origin: bool,
     maintenance_write: Option<super::operator_maintenance::MaintenanceWrite>,
+}
+
+impl BearerRoute {
+    fn classify(
+        access: &LocalAccess,
+        parts: &axum::http::request::Parts,
+        native_request: bool,
+        has_origin: bool,
+    ) -> Result<Self, Response> {
+        let path = parts.uri.path();
+        let headers = &parts.headers;
+        let is_write = matches!(
+            parts.method,
+            Method::POST | Method::PUT | Method::PATCH | Method::DELETE
+        );
+        let is_ws_ticket = parts.method == Method::POST
+            && matched_route(parts, crate::browser_socket::TICKET_PATH);
+        let is_browser_issue = parts.method == Method::POST && path == browser_auth::ISSUE_PATH;
+        let is_stop = parts.method == Method::POST && path == stop_control::PATH;
+        let is_maintenance_control = super::operator_maintenance::is_route(&parts.method, path);
+        let maintenance_write = maintenance_write(access, parts);
+        let native_operator = native_request
+            && !headers.contains_key(header::COOKIE)
+            && !headers.contains_key("x-codeagent-csrf");
+        if (is_maintenance_control || maintenance_write.is_some()) && !native_operator {
+            return Err(stop_control::launcher_required());
+        }
+        let is_plugin_emergency =
+            parts.method == Method::POST && matched_route(parts, super::plugin_emergency::PATH);
+        if is_plugin_emergency && !native_operator {
+            return Err(super::plugin_emergency::forbidden());
+        }
+        let is_status = parts.method == Method::GET && path == "/api/v1/status";
+        let is_logout =
+            parts.method == Method::POST && path == super::credential_revocation::LOGOUT;
+        let is_revoke_device = parts.method == Method::POST
+            && parts
+                .extensions
+                .get::<axum::extract::MatchedPath>()
+                .is_some_and(|path| path.as_str() == super::credential_revocation::REVOKE_DEVICE);
+        let is_credential_revocation = is_logout || is_revoke_device;
+        if (is_revoke_device && !native_request) || (is_logout && !native_request && !has_origin) {
+            return Err(super::credential_revocation::forbidden());
+        }
+        let is_maintenance_ack = access.is_maintenance()
+            && parts.method == Method::POST
+            && matched_route(parts, crate::notifications::ACKNOWLEDGE_PATH);
+        if is_browser_issue && has_origin {
+            return Err(browser_auth::native_required());
+        }
+        Ok(Self {
+            is_browser_issue,
+            is_write,
+            is_credential_revocation,
+            is_ws_ticket,
+            native_request,
+            is_revoke_device,
+            is_logout,
+            is_stop,
+            is_maintenance_control,
+            is_plugin_emergency,
+            is_maintenance_ack,
+            is_status,
+            has_origin,
+            maintenance_write,
+        })
+    }
 }
 
 async fn authorize_bearer(

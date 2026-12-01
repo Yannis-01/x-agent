@@ -1,8 +1,8 @@
 //! Public transport DTOs shared by the server and clients.
 //! OpenAPI DTOs live under `requests`, `responses` and `events`, grouped by domain.
-//! Types shared by both inputs have one name. Conflicting shapes use `V1` and
-//! `V2` suffixes. Regenerate them with
-//! `python3 scripts/generate_openapi_wire.py <openapi-v1.json> <openapi-v2.json>`.
+//! Their Rust fields and schema annotations define the exported HTTP payloads.
+//! On optional non-null fields, `serde(default, skip_serializing_if = "Option::is_none")`
+//! makes the key optional and `schemars(required)` describes its value when present.
 //! Existing service DTOs are also available at the crate root.
 
 pub mod events;
