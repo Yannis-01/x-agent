@@ -315,7 +315,7 @@ cargo clippy --locked -p cordis-rs --all-targets -- -D warnings
 cargo run --locked -p codeagent-plugin-tutorial --example dependency-chain
 ```
 
-核心测试命令和可运行示例以对应 `Cargo.toml` 为准；新增 feature 或测试入口后同步更新此处的命令。公共 API 变化需要更新行为说明、模块导读、教程和相关契约测试，再运行 `python -B scripts/cordis_api_audit/build_api_reference.py` 及其 `--check`；统一入口仍为 [API 与 Tutorial](rust-cordis-api/index.html)。参考[核心测试](../crates/cordis/cordis-rs/tests)与 [CI 配置](../.github/workflows/ci.yml)。
+核心测试命令和可运行示例以对应 `Cargo.toml` 为准；新增 feature 或测试入口后同步更新此处的命令。Rust Cordis 接口或行为发生变化时，即使公开签名未变，也需要更新行为说明、受影响模块导读、教程和相关契约测试，再运行 `python -B scripts/cordis_api_audit/build_api_reference.py` 及其 `--check`；统一入口仍为 [API 与 Tutorial](rust-cordis-api/index.html)。参考[核心测试](../crates/cordis/cordis-rs/tests)与 [CI 配置](../.github/workflows/ci.yml)。
 
 修改 Web 或公共契约时，按影响范围运行：
 
