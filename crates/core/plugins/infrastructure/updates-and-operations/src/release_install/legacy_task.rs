@@ -193,22 +193,7 @@ impl ReleaseInstall {
         #[cfg(any(windows, target_os = "linux"))]
         if let Some(kind) = installer {
             #[cfg(windows)]
-            return self.stage_installer(
-                state,
-                InstallerInput {
-                    kind,
-                    target: selection,
-                    build_time: task.candidate_build_time,
-                    expected: digest,
-                    signature: Some(artifact.signature),
-                },
-                artifact.file,
-            );
-            #[cfg(target_os = "linux")]
-            use std::io::Seek;
-            let executable = super::linux_installer::has_installer_header(&mut artifact.file)?;
-            artifact.file.rewind()?;
-            if executable {
+            {
                 return self.stage_installer(
                     state,
                     InstallerInput {
@@ -220,6 +205,25 @@ impl ReleaseInstall {
                     },
                     artifact.file,
                 );
+            }
+            #[cfg(target_os = "linux")]
+            {
+                use std::io::Seek;
+                let executable = super::linux_installer::has_installer_header(&mut artifact.file)?;
+                artifact.file.rewind()?;
+                if executable {
+                    return self.stage_installer(
+                        state,
+                        InstallerInput {
+                            kind,
+                            target: selection,
+                            build_time: task.candidate_build_time,
+                            expected: digest,
+                            signature: Some(artifact.signature),
+                        },
+                        artifact.file,
+                    );
+                }
             }
         }
         if staged {

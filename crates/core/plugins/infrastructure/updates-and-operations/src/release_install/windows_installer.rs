@@ -41,7 +41,7 @@ pub(crate) fn verify(
     signature: &[u8; 64],
     public_key: &[u8; 32],
 ) -> io::Result<[u8; 32]> {
-    let (file, digest) = open_verified(path, expected)?;
+    let (_file, digest) = open_verified(path, expected)?;
     verify_signature(&digest, signature, public_key)?;
     Ok(digest)
 }

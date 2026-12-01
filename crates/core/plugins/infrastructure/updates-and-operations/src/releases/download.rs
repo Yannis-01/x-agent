@@ -194,12 +194,13 @@ impl RemoteRelease {
         let path = TempPath::try_from_path(destination).map_err(|_| UpdateError::StageFailed)?;
         #[cfg(windows)]
         let path = if self.installer == Some(InstallerKind::Windows) {
+            let public_key = *public_key;
             tokio::task::spawn_blocking(move || {
                 crate::release_install::windows_installer::verify(
                     &path,
                     &digest,
                     &signature.ok_or(UpdateError::UnsupportedPackage)?,
-                    public_key,
+                    &public_key,
                 )
                 .map_err(|_| UpdateError::VerifyFailed)?;
                 Ok(path)
@@ -228,11 +229,8 @@ impl RemoteRelease {
         #[cfg(windows)]
         if self.installer == Some(InstallerKind::Windows) {
             let signature = signature.ok_or(UpdateError::UnsupportedPackage)?;
-            crate::release_install::archive::verify_digest_signature(
-                b"codeagent.release-windows-installer.v1\0",
-                digest,
-                &signature,
-                public_key,
+            crate::release_install::windows_installer::verify_signature(
+                digest, &signature, public_key,
             )
             .map_err(|_| UpdateError::VerifyFailed)?;
             return Ok(DownloadedFormat::Installer {
