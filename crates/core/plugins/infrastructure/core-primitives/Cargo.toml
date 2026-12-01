@@ -20,7 +20,7 @@
 "path" = "../../../../common/runtime-activity"
 
 [ "dependencies"."cordis-plugin-sdk" ]
-"path" = "../../../../cordis/cordis-plugin-sdk"
+"workspace" = true
 
 [ "dependencies"."core-contracts" ]
 "path" = "../../../contracts/core-contracts"

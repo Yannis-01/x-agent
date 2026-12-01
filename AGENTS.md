@@ -6,11 +6,12 @@
 - 对确认已无用途的内容执行清理；删除测试前确认相关行为已移除或仍有有效回归覆盖，删除备份和证据前确认已无恢复、验收或未关闭跟进项的需要。不得仅凭文件年龄、名称或未被 Git 跟踪就判定可删；用途不明或涉及其他未完成工作的内容保留并说明原因。
 - 在任务完成说明中简要报告本次清理审查结果：删除了什么、仍需保留的候选项及原因；没有可删内容时也明确说明。清理后运行与受影响内容相称的检查。
 
-## Rust Cordis API 文档
+## Cordis 依赖
 
-- 公开 API 的统一阅读入口为 `docs/rust-cordis-api/index.html`，由源码 AST、既有逐 API 行为审查和 `scripts/cordis_api_audit/api_reference_content.py` 生成；不要手改 HTML 或另建并行接口清单。
-- Rust 接口或行为变化时，按原有审查流程检查实现与回归，更新行为说明和受影响模块导读，然后运行 `python -B scripts/cordis_api_audit/build_api_reference.py` 及 `--check`。新增 API 必须有模块归属；TS 对应项只链接已确认的固定版本接口。
-- AST 清单、审计快照、运行证据及性能结果只写入忽略的 `tmp/`、`target/` 或 CI 制品；不作为文档生成的入库输入。教程、生成的 API HTML、人工维护的说明与正常测试夹具保留在仓库。
+- Cordis 框架（`cordis-rs`、`cordis-plugin-sdk`、`cordis-loader`）及其文档、API 生成链路和分层门禁在独立工程 CodeAgent-Cordis 维护；不在本仓修改、复制其实现或接口清单。
+- 本仓通过根 `Cargo.toml` 的 `[workspace.dependencies]` 以路径依赖引入 `../CodeAgent-Cordis/crates/cordis/cordis-rs` 和 `cordis-plugin-sdk`，各 crate 写 `workspace = true`。本地和 CI 都必须把两个仓库按此相对位置检出；改为 git 依赖时只改根 `Cargo.toml` 并重新生成 `Cargo.lock`。
+- 插件只使用 `cordis-plugin-sdk`；`bootstrap`、`core-services` 和 `apps/server` 的测试可直接使用 `cordis-rs`；客户端（`clients/`、`core-sdk`）不得依赖 Cordis。`python -B scripts/check_plugin_boundaries.py` 校验这些边界，路径依赖只允许离开工作区进入 `../CodeAgent-Cordis/crates/cordis/<同名 crate>`。
+- 运行证据、审计快照及性能结果只写入忽略的 `tmp/`、`target/` 或 CI 制品。
 
 ## Cordis 插件模块
 

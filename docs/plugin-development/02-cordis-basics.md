@@ -102,4 +102,4 @@ cargo test --locked -p codeagent-plugin-tutorial --example hello
 
 需要检查配置时，可以在函数插件上追加 `.validate(check)`。需要把原始配置转换为不同的准备后输入，或按输入动态声明依赖时，再实现完整的 `Plugin` trait；没有依赖的实现可以省略 `inject`，默认返回 `InjectSpec::none()`。
 
-继续运行 `cargo run --locked -p codeagent-plugin-tutorial --example dependency-chain`，观察 `GreetingService` 与 `TickSource` 的依赖缺失、恢复和重新应用，说明见[依赖链示例](../../examples/plugins/lifecycle/dependency-chain/README.md)。完整公开接口继续以[统一 API 文档](../rust-cordis-api/index.html)为准。
+继续运行 `cargo run --locked -p codeagent-plugin-tutorial --example dependency-chain`，观察 `GreetingService` 与 `TickSource` 的依赖缺失、恢复和重新应用，说明见[依赖链示例](../../examples/plugins/lifecycle/dependency-chain/README.md)。完整公开接口继续以框架仓库的[统一 API 文档](https://atomgit.com/rit-cac/CodeAgent-Cordis/blob/master/docs/rust-cordis-api/index.html)为准。

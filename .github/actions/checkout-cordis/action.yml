@@ -1,0 +1,35 @@
+name: Check out CodeAgent-Cordis
+description: >-
+  Clones the Cordis framework repository next to this checkout so the Cargo
+  path dependencies declared in the root Cargo.toml resolve. Pass a read token
+  when the framework repository is private.
+inputs:
+  token:
+    description: Optional token with read access to the CodeAgent-Cordis repository
+    required: false
+    default: ''
+  repository:
+    description: Slug of the Cordis framework repository
+    required: false
+    default: ${{ github.repository_owner }}/CodeAgent-Cordis
+  ref:
+    description: Git ref of the framework repository to check out
+    required: false
+    default: master
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        CORDIS_TOKEN: ${{ inputs.token }}
+        CORDIS_REPOSITORY: ${{ inputs.repository }}
+        CORDIS_REF: ${{ inputs.ref }}
+      run: |
+        set -euo pipefail
+        destination="${{ github.workspace }}/../CodeAgent-Cordis"
+        credentials=""
+        if [ -n "$CORDIS_TOKEN" ]; then
+          credentials="x-access-token:${CORDIS_TOKEN}@"
+        fi
+        git clone --depth 1 --branch "$CORDIS_REF" "https://${credentials}github.com/${CORDIS_REPOSITORY}.git" "$destination"
+        echo "CodeAgent-Cordis $(git -C "$destination" rev-parse --short HEAD) checked out at $destination"

@@ -62,7 +62,7 @@
 "path" = "../../crates/core/plugins/infrastructure/configuration-and-feature-flags"
 
 [ "dev-dependencies"."cordis-rs" ]
-"path" = "../../crates/cordis/cordis-rs"
+"workspace" = true
 
 [ "dev-dependencies"."core-contracts" ]
 "path" = "../../crates/core/contracts/core-contracts"

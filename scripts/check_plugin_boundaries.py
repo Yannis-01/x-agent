@@ -164,6 +164,9 @@ def scope_implements_plugin(code, namespaces, inherited_names=(), trait_paths=()
 PLUGIN_ROOT = ("crates", "core", "plugins")
 PUBLIC_CONTRACTS = Path("crates/core/contracts")
 PRIVATE_SERVICES = Path("crates/core/contracts/core-services")
+# The Cordis framework is consumed from the sibling checkout; only its own
+# crates under that root may be reached by a path dependency.
+CORDIS_SIBLING = Path("../CodeAgent-Cordis/crates/cordis")
 
 
 def layer_of(location):
@@ -178,8 +181,6 @@ def layer_of(location):
         return "wire"
     if parts[:3] == ("crates", "core", "bootstrap"):
         return "runtime"
-    if parts[:2] == ("crates", "cordis"):
-        return "cordis"
     if parts[:2] == ("crates", "common"):
         return "common"
     if parts[:2] == ("crates", "compatibility"):
@@ -221,19 +222,19 @@ def dependency_problems(root, location, name, dependency, base):
     if not isinstance(dependency, dict) or "path" not in dependency:
         return problems
     target = (base / dependency["path"]).resolve()
-    if not target.is_relative_to(root):
+    layer = layer_of(location)
+    if target.is_relative_to(root):
+        destination = target.relative_to(root)
+        target_layer = layer_of(destination)
+    elif target.is_relative_to((root / CORDIS_SIBLING).resolve()) and target.name == package:
+        destination, target_layer = target.relative_to(root.parent), "cordis"
+    else:
         return problems + [f"{location}: local production dependency {name} leaves the workspace"]
-    destination = target.relative_to(root)
-    layer, target_layer = layer_of(location), layer_of(destination)
     if layer == "plugin" and target_layer in {"plugin", "runtime", "app", "client", "sdk"}:
         problems.append(f"{location}: production dependency {name} must use shared contracts instead of {destination}")
     shared = {"contract", "wire", "common", "external-contract"}
     if layer in shared and target_layer in {"plugin", "runtime", "app", "client", "sdk", "adapter"}:
         problems.append(f"{location}: shared code must not depend on {destination}")
-    if location == Path("crates/cordis/cordis-rs"):
-        problems.append(f"{location}: the Cordis framework must not depend on CodeAgent layers or another workspace crate")
-    elif layer == "cordis" and target_layer != "cordis":
-        problems.append(f"{location}: the Cordis framework must not depend on CodeAgent layers")
     if layer in {"client", "sdk"} and (target_layer in {"plugin", "runtime", "app", "cordis", "adapter"}
                                        or destination.is_relative_to(PRIVATE_SERVICES)):
         problems.append(f"{location}: clients must use public contracts instead of runtime implementations or Service slots")
@@ -292,7 +293,7 @@ def adapter_problems(member, location, namespaces, targets):
     problems = []
     if layer == "plugin" and not (member / "src/plugin.rs").is_file():
         problems.append(f"{location}: Cordis adapters require src/plugin.rs")
-    if layer in {"cordis", "tutorial"}:
+    if layer == "tutorial":
         return problems
     sources = set((member / "src").rglob("*.rs"))
     for target in targets:
