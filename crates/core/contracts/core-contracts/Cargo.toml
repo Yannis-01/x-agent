@@ -1,4 +1,3 @@
-
 [ "package" ]
 "name" = "core-contracts"
 "version" = "0.1.0"
@@ -40,3 +39,7 @@
 
 [ "dependencies"."core-domain-events" ]
 "path" = "../core-domain-events"
+
+[dependencies.tokio]
+version = "1"
+features = ["sync"]

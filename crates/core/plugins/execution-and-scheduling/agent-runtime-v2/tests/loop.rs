@@ -1,0 +1,453 @@
+use codeagent_plugin_agent_runtime_v2::{delegates::EmptyDelegates, loop_runtime::*};
+use core_contracts::{CancellationToken, execution_and_scheduling::*};
+use std::sync::{Arc, Mutex};
+
+fn input() -> LoopInput {
+    LoopInput {
+        runtime_id: "rt".into(),
+        session_id: "s".into(),
+        agent_instance_id: "a".into(),
+        submission_id: "sub".into(),
+        run_id: "r".into(),
+        agent_context: Default::default(),
+        prompt: Prompt::text("hello"),
+        cancellation: CancellationToken::new(),
+    }
+}
+#[derive(Default)]
+struct Extension {
+    events: Mutex<Vec<LoopEvent>>,
+}
+impl LoopExtension for Extension {
+    fn event<'a>(&'a self, event: LoopEvent, _: &'a LoopContext) -> HookFuture<'a, ()> {
+        self.events.lock().unwrap().push(event);
+        Box::pin(async { Ok(()) })
+    }
+    fn continuation<'a>(&'a self, ctx: &'a mut LoopContext) -> HookFuture<'a, Continuation> {
+        let again = ctx.turns().len() == 1;
+        Box::pin(async move {
+            Ok(Continuation {
+                is_continue: again,
+                source: "test".into(),
+                reason: "retry".into(),
+            })
+        })
+    }
+}
+#[tokio::test]
+async fn turns_finalize_once_and_continue_after_turn_end() {
+    let ext = Arc::new(Extension::default());
+    let factory = DefaultLoopFactory::default().with_extension(ext.clone());
+    let report = factory.create(input()).run().await;
+    assert_eq!(report.outcome, LoopOutcome::Completed);
+    assert_eq!(report.turns.len(), 2);
+    assert_ne!(report.turns[0].turn_id, report.turns[1].turn_id);
+    assert!(
+        report
+            .turns
+            .iter()
+            .all(|t| t.finalize_complete && t.succeeded)
+    );
+    assert!(report.continuation_history[0].started_next_turn);
+    let events = ext.events.lock().unwrap();
+    assert_eq!(events.first(), Some(&LoopEvent::LoopStart));
+    assert_eq!(events.last(), Some(&LoopEvent::LoopEnd));
+    assert_eq!(
+        events.iter().filter(|e| **e == LoopEvent::TurnEnd).count(),
+        2
+    );
+}
+
+#[tokio::test]
+async fn max_turns_blocks_requested_continuation() {
+    let handle = DefaultLoopFactory::default()
+        .with_limits(LoopLimits {
+            max_turns: Some(1),
+            ..Default::default()
+        })
+        .with_extension(Arc::new(Extension::default()))
+        .create(input());
+    let r = handle.run().await;
+    assert_eq!(r.stop_reason, Some(StopReason::MaxTurns));
+    assert_eq!(r.turns.len(), 1);
+    assert!(!r.continuation_history[0].started_next_turn);
+}
+
+struct Failure;
+impl ModelRequestDelegate for Failure {
+    async fn execute_model_request(
+        &self,
+        _: ModelRequestInput,
+        _: CancellationToken,
+    ) -> Result<ModelRequestOutput, ModelRequestFailure> {
+        Err(ModelRequestFailure {
+            error: ModelRequestError::Failed("model down".into()),
+            submitted: true,
+            usage: None,
+        })
+    }
+}
+#[tokio::test]
+async fn failed_model_runs_after_finalize_and_turn_end() {
+    let ext = Arc::new(Extension::default());
+    let r = EngineFactory::new(EmptyDelegates, Failure, EmptyDelegates)
+        .with_extension(ext.clone())
+        .create(input())
+        .run()
+        .await;
+    assert_eq!(r.outcome, LoopOutcome::Failed);
+    assert!(r.turns[0].model_submitted && r.turns[0].finalize_complete);
+    let events = ext.events.lock().unwrap();
+    assert!(events.contains(&LoopEvent::After(Phase::ModelRequest)));
+    assert!(events.contains(&LoopEvent::TurnEnd));
+    assert!(!events.contains(&LoopEvent::Before(Phase::ToolExecution)));
+}
+struct WaitingModel(Arc<tokio::sync::Notify>);
+impl ModelRequestDelegate for WaitingModel {
+    async fn execute_model_request(
+        &self,
+        _: ModelRequestInput,
+        cancel: CancellationToken,
+    ) -> Result<ModelRequestOutput, ModelRequestFailure> {
+        self.0.notify_one();
+        cancel.cancelled().await;
+        Err(ModelRequestFailure {
+            error: ModelRequestError::Cancelled,
+            submitted: true,
+            usage: None,
+        })
+    }
+}
+struct WaitingCleanup {
+    rendezvous: Arc<tokio::sync::Barrier>,
+    fail: bool,
+}
+impl CleanupListener for WaitingCleanup {
+    fn cleanup<'a>(&'a self, id: &'a RunId) -> HookFuture<'a, ()> {
+        Box::pin(async move {
+            assert_eq!(id.as_str(), "r");
+            self.rendezvous.wait().await;
+            if self.fail {
+                Err("broken cleanup".into())
+            } else {
+                Ok(())
+            }
+        })
+    }
+}
+struct RegisterCleanup(Arc<tokio::sync::Barrier>);
+impl LoopExtension for RegisterCleanup {
+    fn turn_start<'a>(&'a self, ctx: &'a mut LoopContext) -> HookFuture<'a, ()> {
+        for fail in [false, true] {
+            ctx.register_cleanup(Arc::new(WaitingCleanup {
+                rendezvous: self.0.clone(),
+                fail,
+            }));
+        }
+        Box::pin(async { Ok(()) })
+    }
+}
+#[tokio::test]
+async fn abort_keeps_interrupting_until_every_cleanup_and_seals_once() {
+    let started = Arc::new(tokio::sync::Notify::new());
+    let cleanup = Arc::new(tokio::sync::Barrier::new(3));
+    let handle = Arc::new(
+        EngineFactory::new(
+            EmptyDelegates,
+            WaitingModel(started.clone()),
+            EmptyDelegates,
+        )
+        .with_extension(Arc::new(RegisterCleanup(cleanup.clone())))
+        .create(input()),
+    );
+    let running = handle.clone();
+    let task = tokio::spawn(async move { running.run().await });
+    started.notified().await;
+    assert_eq!(handle.snapshot().turn_count, 1);
+    assert_eq!(handle.abort(), AbortResult::Accepted);
+    assert_eq!(handle.abort(), AbortResult::AlreadyStopping);
+    assert_eq!(handle.status(), LoopStatus::Interrupting);
+    tokio::time::timeout(std::time::Duration::from_secs(3), cleanup.wait())
+        .await
+        .unwrap();
+    let report = task.await.unwrap();
+    assert_eq!(report.outcome, LoopOutcome::Interrupted);
+    assert!(report.turns[0].finalize_complete);
+    assert!(report.continuation_history.is_empty());
+    assert!(report.cleanup.completed && !report.cleanup.safe_to_release);
+    assert_eq!(report.cleanup.errors.len(), 1);
+    assert_eq!(handle.snapshot().status, LoopStatus::Idle);
+    assert_eq!(handle.abort(), AbortResult::AlreadyCompleted);
+    assert!(!handle.run().await.cleanup.safe_to_release);
+}
+
+struct MeasuredModel;
+impl ModelRequestDelegate for MeasuredModel {
+    async fn execute_model_request(
+        &self,
+        _: ModelRequestInput,
+        _: CancellationToken,
+    ) -> Result<ModelRequestOutput, ModelRequestFailure> {
+        Ok(ModelRequestOutput {
+            submitted: true,
+            tool_calls: vec!["first".into(), "second".into()],
+            usage: UsageSummary {
+                prompt_tokens: 3,
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+    }
+}
+
+#[tokio::test]
+async fn tool_token_and_continuation_limits_retain_work_already_submitted() {
+    for (limits, reason, tools) in [
+        (
+            LoopLimits {
+                max_tool_calls: Some(1),
+                ..Default::default()
+            },
+            StopReason::MaxToolCalls,
+            0,
+        ),
+        (
+            LoopLimits {
+                max_tokens: Some(3),
+                ..Default::default()
+            },
+            StopReason::MaxTokens,
+            2,
+        ),
+        (
+            LoopLimits {
+                max_continuations: Some(0),
+                ..Default::default()
+            },
+            StopReason::MaxContinuations,
+            2,
+        ),
+    ] {
+        let r = EngineFactory::new(EmptyDelegates, MeasuredModel, EmptyDelegates)
+            .with_limits(limits)
+            .with_extension(Arc::new(Extension::default()))
+            .create(input())
+            .run()
+            .await;
+        assert_eq!(r.outcome, LoopOutcome::Stopped);
+        assert_eq!(r.stop_reason, Some(reason));
+        assert_eq!(r.turns.len(), 1);
+        assert_eq!(r.usage.tool_calls, tools);
+        assert_eq!(r.usage.prompt_tokens, 3);
+    }
+}
+#[tokio::test]
+async fn deadline_cancels_an_inflight_delegate_before_reporting() {
+    let f = EngineFactory::new(
+        EmptyDelegates,
+        WaitingModel(Default::default()),
+        EmptyDelegates,
+    )
+    .with_limits(LoopLimits {
+        max_duration: Some(std::time::Duration::from_millis(10)),
+        ..Default::default()
+    });
+    let r = tokio::time::timeout(std::time::Duration::from_secs(3), f.create(input()).run())
+        .await
+        .unwrap();
+    assert_eq!(r.outcome, LoopOutcome::Stopped);
+    assert_eq!(r.stop_reason, Some(StopReason::MaxDuration));
+    assert!(r.turns[0].finalize_complete);
+}
+struct RetryModel(std::sync::atomic::AtomicBool);
+impl ModelRequestDelegate for RetryModel {
+    async fn execute_model_request(
+        &self,
+        _: ModelRequestInput,
+        _: CancellationToken,
+    ) -> Result<ModelRequestOutput, ModelRequestFailure> {
+        if !self.0.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            Err(ModelRequestFailure::before_submit(
+                ModelRequestError::ContextLimitExceeded("context window".into()),
+            ))
+        } else {
+            Ok(ModelRequestOutput {
+                submitted: true,
+                ..Default::default()
+            })
+        }
+    }
+}
+
+struct HistoryAssembly;
+impl ContextAssemblyDelegate for HistoryAssembly {
+    async fn execute_context_assembly(
+        &self,
+        input: ContextAssemblyInput,
+        _: CancellationToken,
+    ) -> Result<ContextAssemblyOutput, ContextAssemblyError> {
+        if !input.history.is_empty() {
+            assert_eq!(input.history[0].messages, ["prior messages"]);
+        }
+        Ok(ContextAssemblyOutput {
+            messages: vec!["prior messages".into()],
+            ..Default::default()
+        })
+    }
+}
+
+#[derive(Default)]
+struct LastContinuation(std::sync::atomic::AtomicUsize);
+impl LoopExtension for LastContinuation {
+    fn continuation<'a>(&'a self, _: &'a mut LoopContext) -> HookFuture<'a, Continuation> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async { Ok(Default::default()) })
+    }
+}
+
+#[tokio::test]
+async fn context_limit_before_submission_can_recover_and_history_is_preserved() {
+    let last = Arc::new(LastContinuation::default());
+    let r = EngineFactory::new(
+        HistoryAssembly,
+        RetryModel(Default::default()),
+        EmptyDelegates,
+    )
+    .with_extension(Arc::new(Extension::default()))
+    .with_extension(last.clone())
+    .create(input())
+    .run()
+    .await;
+    assert_eq!(r.outcome, LoopOutcome::Completed);
+    assert_eq!(r.usage.model_requests, 1);
+    assert!(!r.turns[0].model_submitted);
+    assert_eq!(
+        r.turns[0].phases[2].skipped,
+        Some(SkipReason::PriorError(
+            LoopErrorReason::ContextLimitExceeded
+        ))
+    );
+    assert!(r.turns[0].errors[0].retryable && r.turns[0].finalize_complete);
+    assert_eq!(last.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+struct UnknownUsage;
+impl ModelRequestDelegate for UnknownUsage {
+    async fn execute_model_request(
+        &self,
+        _: ModelRequestInput,
+        _: CancellationToken,
+    ) -> Result<ModelRequestOutput, ModelRequestFailure> {
+        Ok(ModelRequestOutput {
+            submitted: true,
+            usage_unknown: true,
+            ..Default::default()
+        })
+    }
+}
+#[tokio::test]
+async fn unknown_usage_and_exact_tool_limit_stop_after_finalize() {
+    let r = EngineFactory::new(EmptyDelegates, UnknownUsage, EmptyDelegates)
+        .with_extension(Arc::new(Extension::default()))
+        .create(input())
+        .run()
+        .await;
+    assert_eq!(r.stop_reason, Some(StopReason::UnknownUsage));
+    assert_eq!(r.usage.model_requests, 1);
+    assert!(r.turns[0].finalize_complete);
+    let r = EngineFactory::new(EmptyDelegates, MeasuredModel, EmptyDelegates)
+        .with_limits(LoopLimits {
+            max_tool_calls: Some(2),
+            ..Default::default()
+        })
+        .create(input())
+        .run()
+        .await;
+    assert_eq!(r.stop_reason, Some(StopReason::MaxToolCalls));
+    assert_eq!(r.usage.tool_calls, 2);
+}
+struct BrokenHooks;
+impl LoopExtension for BrokenHooks {
+    fn after<'a>(
+        &'a self,
+        phase: Phase,
+        _: PhaseResult,
+        _: &'a mut LoopContext,
+    ) -> HookFuture<'a, ()> {
+        Box::pin(async move {
+            if phase == Phase::ModelRequest {
+                Err("after error".into())
+            } else {
+                Ok(())
+            }
+        })
+    }
+    fn finalize<'a>(&'a self, _: &'a mut LoopContext) -> HookFuture<'a, ()> {
+        Box::pin(async { Err("finalize error".into()) })
+    }
+}
+#[tokio::test]
+async fn handler_after_and_finalize_errors_are_retained_in_order() {
+    let r = EngineFactory::new(EmptyDelegates, Failure, EmptyDelegates)
+        .with_extension(Arc::new(BrokenHooks))
+        .with_extension(Arc::new(BrokenHooks))
+        .create(input())
+        .run()
+        .await;
+    assert_eq!(r.outcome, LoopOutcome::Failed);
+    assert!(!r.turns[0].finalize_complete);
+    assert_eq!(
+        r.errors.iter().map(|e| e.reason).collect::<Vec<_>>(),
+        [
+            LoopErrorReason::HandlerFailed,
+            LoopErrorReason::AfterHook,
+            LoopErrorReason::AfterHook,
+            LoopErrorReason::FinalizeIncomplete,
+            LoopErrorReason::FinalizeIncomplete
+        ]
+    );
+    assert!(r.continuation_history.is_empty());
+}
+
+struct PendingContinuation {
+    started: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+impl LoopExtension for PendingContinuation {
+    fn continuation<'a>(&'a self, _: &'a mut LoopContext) -> HookFuture<'a, Continuation> {
+        Box::pin(async move {
+            self.started.notify_one();
+            self.release.notified().await;
+            Ok(Continuation {
+                is_continue: true,
+                source: "test".into(),
+                reason: "resume".into(),
+            })
+        })
+    }
+}
+#[tokio::test]
+async fn accepted_abort_blocks_continuation_that_is_already_pending() {
+    let extension = Arc::new(PendingContinuation {
+        started: Default::default(),
+        release: Default::default(),
+    });
+    let handle = Arc::new(
+        DefaultLoopFactory::default()
+            .with_extension(extension.clone())
+            .create(input()),
+    );
+    let run = handle.clone();
+    let task = tokio::spawn(async move { run.run().await });
+    extension.started.notified().await;
+    assert_eq!(handle.abort(), AbortResult::Accepted);
+    extension.release.notify_one();
+    let r = task.await.unwrap();
+    assert_eq!(r.outcome, LoopOutcome::Interrupted);
+    assert_eq!(r.turns.len(), 1);
+    assert!(
+        r.continuation_history
+            .iter()
+            .all(|decision| !decision.started_next_turn)
+    );
+}

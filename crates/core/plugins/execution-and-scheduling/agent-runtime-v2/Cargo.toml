@@ -13,5 +13,8 @@ source_components = ["agent-runtime-v2"]
 core-contracts = { path = "../../../contracts/core-contracts" }
 cordis-plugin-sdk = { workspace = true }
 
+futures-util = "0.3"
+tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
+
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }

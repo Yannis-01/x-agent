@@ -1,9 +1,6 @@
 //! 标识类型和跨模块取消标记。
 
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
+use tokio::sync::watch;
 
 macro_rules! id_type {
     ($name:ident) => {
@@ -72,8 +69,14 @@ id_type!(ApprovalId);
 id_type!(SnapshotId);
 id_type!(CheckpointId);
 
-#[derive(Clone, Debug, Default)]
-pub struct CancellationToken(Arc<AtomicBool>);
+#[derive(Clone, Debug)]
+pub struct CancellationToken(watch::Sender<bool>);
+
+impl Default for CancellationToken {
+    fn default() -> Self {
+        Self(watch::channel(false).0)
+    }
+}
 
 impl CancellationToken {
     /// 创建可克隆到子操作中的取消标记。
@@ -81,9 +84,14 @@ impl CancellationToken {
         Self::default()
     }
     pub fn cancel(&self) {
-        self.0.store(true, Ordering::Release);
+        self.0.send_replace(true);
     }
     pub fn is_cancelled(&self) -> bool {
-        self.0.load(Ordering::Acquire)
+        *self.0.borrow()
+    }
+    /// Waits for cancellation, including cancellation before this call.
+    pub async fn cancelled(&self) {
+        let mut receiver = self.0.subscribe();
+        let _ = receiver.wait_for(|cancelled| *cancelled).await;
     }
 }
