@@ -3,7 +3,10 @@ use core_contracts::identity::{CredentialStoreError, NewDeviceToken, StoredDevic
 
 use super::{CredentialManager, DeviceCredentials};
 use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, Service};
-use core_services::{AuthenticatedUserProfileService, base::DeviceCredentialStoreService};
+use core_services::{
+    AuthenticatedUserProfilePublisher, AuthenticatedUserProfileService,
+    base::DeviceCredentialStoreService,
+};
 use std::{convert::Infallible, fs::File, io, sync::Arc};
 
 pub struct DeviceCredentialsPlugin;
@@ -110,7 +113,7 @@ pub use factory::{Activation, Factory};
 pub struct PublishAuthenticatedUserProfilePlugin;
 
 impl Plugin for PublishAuthenticatedUserProfilePlugin {
-    type Config = Arc<AuthenticatedUserProfileService>;
+    type Config = Arc<AuthenticatedUserProfilePublisher>;
     type Input = Self::Config;
     type PrepareError = Infallible;
     type ApplyError = io::Error;
@@ -132,7 +135,7 @@ impl Plugin for PublishAuthenticatedUserProfilePlugin {
         ctx: PluginRunContext,
         profile: &Self::Input,
     ) -> Result<(), Self::ApplyError> {
-        ctx.provide(profile.clone()).map_err(io::Error::other)?;
+        ctx.provide(profile.service()).map_err(io::Error::other)?;
         Ok(())
     }
 }

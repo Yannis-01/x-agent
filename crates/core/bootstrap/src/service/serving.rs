@@ -213,6 +213,11 @@ impl LocalService {
         let stop_on_drop = shutdown::StopOnDrop(shutdown.clone());
         let primary_stop_on_drop = shutdown::StopOnDrop(stop_primary.clone());
         let release_available = self.release_query.is_some();
+        if release_available && let Some(previous) = self.pre_ready_status.take() {
+            let _ = self
+                .status_file
+                .publish_at(ReasonCode::Ready, previous.occurred_at)?;
+        }
         let release_routes = match super::releases::routes(
             &mut self.runtime,
             self.release_query.take(),
@@ -227,6 +232,9 @@ impl LocalService {
                 return Err(error);
             }
         };
+        if release_available {
+            report_status(&self.status_file, ReasonCode::Ready);
+        }
         let (publish_notice, notices) =
             maintenance_notice::MaintenanceNotices::channel(self.maintenance_notice.take());
         let storage_watch = if !self.maintenance && self.state.storage.is_some() {

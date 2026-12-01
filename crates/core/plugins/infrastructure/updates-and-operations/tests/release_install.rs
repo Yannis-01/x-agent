@@ -133,6 +133,27 @@ fn staged_archive_missing_its_manifest_cannot_activate() {
 }
 
 #[test]
+fn offline_prepare_rejects_a_different_installed_release_key() {
+    let root = tempfile::tempdir().unwrap();
+    let install = ReleaseInstall::open(root.path()).unwrap();
+    let build = build("4.0.0", 'b');
+    let (zip, signature) = signed_archive(&build, b"fixture", None);
+    fs::write(root.path().join("release-public-key.hex"), "bb".repeat(32)).unwrap();
+
+    let error = install
+        .prepare(
+            zip.as_slice(),
+            &signature,
+            &signing_key().verifying_key().to_bytes(),
+            None,
+            Some(&build),
+        )
+        .unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+    assert_ne!(install.status().unwrap().state, Phase::Staged);
+}
+
+#[test]
 fn signed_traversal_and_signed_wrong_platform_do_not_publish_any_files() {
     let root = tempfile::tempdir().unwrap();
     let install = ReleaseInstall::open(root.path()).unwrap();

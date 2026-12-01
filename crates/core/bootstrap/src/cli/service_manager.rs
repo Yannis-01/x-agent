@@ -289,14 +289,14 @@ fn install(
         .transpose()?
         .flatten()
         .is_some();
-    let mut receipt_published = receipt_existed;
+    let mut platform_attempted = false;
     let staged = (|| {
         if let Some(binding) = &binding {
+            binding.bind(data)?;
             // A retry can locate both receipts before the manager starts any process.
             receipt.publish(&registration)?;
-            receipt_published = true;
-            binding.bind(data)?;
         }
+        platform_attempted = true;
         manager.install(
             &definition,
             &registration.digest,
@@ -305,11 +305,12 @@ fn install(
         )
     })();
     if let Err(error) = staged {
-        // 平台已经采用本次定义时保留收据，供重试或卸载恢复；否则只撤销本次新建记录。
-        if manager
-            .verify_execution(&registration.digest, &native_query)
-            .is_ok()
-        {
+        let adopted = if platform_attempted {
+            manager.registration_adopted(&registration.digest, &native_query)?
+        } else {
+            false
+        };
+        if adopted {
             receipt.publish(&registration)?;
         } else {
             if !binding_existed
@@ -319,7 +320,7 @@ fn install(
                 eprintln!("failed to release new service binding: {cleanup}");
             }
             if !receipt_existed
-                && receipt_published
+                && receipt.load().is_ok_and(|receipt| receipt.is_some())
                 && let Err(cleanup) = receipt.remove(&registration)
             {
                 eprintln!("failed to remove new service receipt: {cleanup}");
@@ -356,6 +357,16 @@ fn prospective_path(path: &Path) -> io::Result<PathBuf> {
     let mut resolved = PathBuf::new();
     for part in path.components() {
         if part == Component::ParentDir {
+            match fs::metadata(&resolved) {
+                Ok(metadata) if metadata.is_dir() => {}
+                Ok(_) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::NotADirectory,
+                        "a parent component of the service data path is not a directory",
+                    ));
+                }
+                Err(error) => return Err(error),
+            }
             resolved.pop();
             continue;
         }

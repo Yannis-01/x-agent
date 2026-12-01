@@ -8,7 +8,7 @@ from functools import partial
 from pathlib import Path
 
 from release_assets import (
-    LINUX_INSTALLER_DOMAINS, ReleaseError, installer_signature_request, sign_archive,
+    LINUX_INSTALLER_DOMAINS, WINDOWS_INSTALLER_DOMAINS, ReleaseError, installer_signature_request, sign_archive,
     signature_request, verify_archive,
 )
 from release_build import build
@@ -36,7 +36,7 @@ def arguments(argv):
         help="write the target-bound Ed25519 signing message for a legacy installer",
     )
     installer_request.add_argument("--installer", required=True, type=Path)
-    installer_request.add_argument("--target", required=True, choices=LINUX_INSTALLER_DOMAINS)
+    installer_request.add_argument("--target", required=True, choices=[*LINUX_INSTALLER_DOMAINS, *WINDOWS_INSTALLER_DOMAINS])
     installer_request.add_argument("--output", required=True, type=Path)
 
     sign = commands.add_parser("sign", help="sign using an existing local Ed25519 private key")

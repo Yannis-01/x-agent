@@ -65,6 +65,9 @@ impl InstallerFixture {
 
     fn prepare(&self, installer: &Path) -> Output {
         let task = self.root.join("updates/update-task.json");
+        let private_installer = self.root.join("fixture-installer.exe");
+        fs::copy(installer, &private_installer).unwrap();
+        let installer = private_installer.as_path();
         let digest: [u8; 32] = Sha256::digest(fs::read(installer).unwrap()).into();
         let mut message = b"codeagent.release-windows-installer.v1\0".to_vec();
         message.extend_from_slice(&digest);

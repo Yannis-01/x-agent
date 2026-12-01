@@ -118,6 +118,8 @@ async fn check(
         offer_id: result.offer_id,
         disabled_at: result.disabled_at,
         staged_version: result.staged_version,
+        staged_commit_id: result.staged_commit_id,
+        staged_sha256: result.staged_sha256,
         force_update_cleared: result.force_update_cleared,
         background_preparation: result.background_preparation,
         silent_update_failed: result.silent_update_failed,

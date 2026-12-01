@@ -213,11 +213,13 @@ pub(super) async fn install(address: SocketAddr, args: &[&str]) -> CliResult<()>
 }
 
 async fn install_path(client: &Client, local_path: String) -> CliResult<()> {
-    print_json(
-        &client
-            .install_update(&InstallRequest { local_path })
-            .await?,
-    )
+    let receipt = client
+        .install_update(&InstallRequest { local_path })
+        .await?;
+    if !receipt.success {
+        return Err(receipt.message.into());
+    }
+    print_json(&receipt)
 }
 
 async fn report(

@@ -64,6 +64,10 @@ pub struct UpdateCheck {
     pub disabled_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub staged_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub staged_commit_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub staged_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub force_update_cleared: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

@@ -14,6 +14,7 @@ from release_assets import (  # noqa: E402
     public_roots, release_bundle, sign_archive, signature_request, verify_archive,
     write_tar_zst,
 )
+from release import arguments as release_arguments  # noqa: E402
 
 # RFC 8032 已公开的向量，不用于发行。夹具只写临时目录。
 SEED = bytes.fromhex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
@@ -29,6 +30,14 @@ def fixture_keys(root):
 
 
 class ReleaseAssets(unittest.TestCase):
+    def test_installer_signature_cli_accepts_windows_targets(self):
+        options = release_arguments([
+            "installer-signature-request", "--installer", "setup.exe",
+            "--target", "x86_64-pc-windows-msvc", "--output", "setup.message",
+        ])
+        self.assertEqual(options.command, "installer-signature-request")
+        self.assertEqual(options.target, "x86_64-pc-windows-msvc")
+
     def test_legacy_installer_signature_request_binds_exact_bytes_and_platform(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)

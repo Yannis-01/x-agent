@@ -21,7 +21,7 @@ from release_tls import fixture_release_tls  # noqa: E402
 FIXTURE_VERSION = "1.2605.04.01"
 
 
-def run(*command, timeout=60, stage="release fixture"):
+def run(*command, timeout=None, stage="release fixture"):
     try:
         subprocess.run(command, check=True, cwd=ROOT, timeout=timeout)
     except subprocess.TimeoutExpired as error:

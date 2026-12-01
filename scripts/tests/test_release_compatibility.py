@@ -87,6 +87,27 @@ def proof_identity(release):
 
 
 class ReleaseCompatibility(unittest.TestCase):
+    def test_candidate_expiring_during_runtime_checks_does_not_get_a_passed_report(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            private, public = fixture_keys(root)
+            archive = signed_archive(root, "candidate", "1.0.0", "a" * 40, private, public)
+            statement, signature = signed_lineage(root, {
+                "format_version": 1,
+                "candidate_sha256": sha256(archive.archive.read_bytes()).hexdigest(),
+                "previous_sha256": None,
+            }, private)
+            report = root / "report.json"
+            validity = [None, ReleaseError("candidate expired during runtime checks")]
+            with (patch("release_compatibility.native_identity", return_value=("Windows", TARGET)),
+                  patch("release_compatibility.check_protobuf", return_value={}),
+                  patch("release_compatibility.exercise_runtime", return_value=["native"]),
+                  patch("release_compatibility.require_release_validity", side_effect=validity)):
+                with self.assertRaisesRegex(ReleaseError, "expired during runtime"):
+                    verify(archive, None, statement, signature, report,
+                           first_release_sha256=sha256(archive.archive.read_bytes()).hexdigest())
+            self.assertFalse(report.exists())
+
     def test_publication_requires_a_signed_candidate_expiration(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

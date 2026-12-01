@@ -47,7 +47,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           set -eu
-          cargo +stable build --locked -p agent-server
+          cargo +stable build --locked -p codeagent-core
           CODEAGENT_TEST_CHROME="$(command -v google-chrome)"
           test -x "$CODEAGENT_TEST_CHROME"
           export CODEAGENT_TEST_CHROME
@@ -86,7 +86,7 @@ jobs:
           CODEAGENT_TEST_NATIVE_WORKER: '1'
         run: cargo +stable test --locked -p agent-executor --lib native_worker_cannot_read_host_data_open_tcp_or_create_a_process
       - name: Verify signed Worker startup, invocation and shutdown
-        run: cargo +stable test --locked -p agent-server --test worker_startup native::signed_native_worker_round_trips_and_reaps -- --ignored --exact
+        run: cargo +stable test --locked -p codeagent-core --test worker_startup native::signed_native_worker_round_trips_and_reaps -- --ignored --exact
 
   container-integration:
     needs: format
@@ -106,7 +106,7 @@ jobs:
           rustc +stable --edition=2024 --target=x86_64-unknown-linux-musl \
             -C linker=rust-lld -C link-self-contained=yes "$fixture/fixture.rs" \
             -o "$CODEAGENT_MODEL_CONTAINER_CONTEXT/fixture"
-          cargo +stable test --locked -p agent-server --features container-tests \
+          cargo +stable test --locked -p codeagent-core --features container-tests \
             --test model_stream_signals container::containerized_provider_preserves_completed_output_and_drops_interrupted_output \
             -- --ignored --exact
 
@@ -116,4 +116,4 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: rustup update stable --no-self-update
-      - run: cargo +stable build --release --locked -p agent-server -p agent-client-sdk
+      - run: cargo +stable build --release --locked -p codeagent-core -p agent-client-sdk

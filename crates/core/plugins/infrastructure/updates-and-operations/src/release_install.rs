@@ -195,6 +195,14 @@ impl ReleaseInstall {
         generation: Option<u64>,
         matches_selection: impl FnOnce(&Build) -> bool,
     ) -> io::Result<PrepareOutcome> {
+        if let Some(installed) = installation::read_public_key(&self.root)?
+            && !installed.eq_ignore_ascii_case(&hex::encode(public_key))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "update public key does not match the installed release key",
+            ));
+        }
         let mut state;
         if let Some(generation) = generation {
             state = self.online_download_state(generation)?;

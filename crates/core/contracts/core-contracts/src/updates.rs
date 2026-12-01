@@ -35,6 +35,8 @@ pub struct UpdateInfo {
     pub offer_id: Option<String>,
     pub disabled_at: Option<String>,
     pub staged_version: Option<String>,
+    pub staged_commit_id: Option<String>,
+    pub staged_sha256: Option<String>,
     /// The force source confirmed that no applicable forced update remains.
     pub force_update_cleared: bool,
     /// Core will prepare the forced offer through its silent updater.

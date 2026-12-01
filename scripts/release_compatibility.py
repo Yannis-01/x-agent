@@ -144,6 +144,7 @@ def verify(candidate_source, previous_source, lineage, lineage_signature, output
         protocol = check_protobuf(candidate, previous)
         with tempfile.TemporaryDirectory(prefix="codeagent-compatibility-") as temporary:
             checks = exercise_runtime(Path(temporary).resolve(), candidate, previous)
+        require_release_validity(candidate.manifest, require_expiry=True)
         result = {
             "format_version": 1, "mode": mode,
             "candidate": release_identity(candidate), "previous": release_identity(previous),

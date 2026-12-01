@@ -12,6 +12,18 @@ from release_build import ROOT, TARGET_PACKAGES, build_timestamp, cargo_artifact
 
 
 class ReleaseBuild(unittest.TestCase):
+    def test_release_build_uses_a_private_cargo_target_directory(self):
+        from release_build import build_executables
+
+        with patch("release_build.subprocess.Popen") as popen, patch("release_build.cargo_artifacts", return_value={}):
+            popen.return_value.__enter__.return_value.wait.return_value = 0
+            build_executables(
+                "aarch64-apple-darwin", b"roots", "a" * 40, "2026-01-01T00:00:00Z",
+                True, False, version="1.0.0", target_root=Path("/private/release"),
+            )
+        environment = popen.call_args.kwargs["environment"] if "environment" in popen.call_args.kwargs else popen.call_args.kwargs["env"]
+        self.assertEqual(environment["CARGO_TARGET_DIR"], "/private/release/cargo")
+
     def test_build_time_can_be_fixed_for_reproducible_builds(self):
         with patch.dict("os.environ", {"SOURCE_DATE_EPOCH": "946684800"}):
             self.assertEqual(build_timestamp(), "2000-01-01T00:00:00Z")

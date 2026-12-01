@@ -3,7 +3,8 @@ use axum::Router;
 use codeagent_plugin_sdk_integration::plugin::updates::UpdateRoutesPlugin;
 use codeagent_plugin_updates_and_operations::{ReleaseQueryConfig, ReleaseQueryPlugin};
 use core_services::{
-    AuthenticatedUserProfileService, UpdateFacadeService, edge::UpdateRoutesService,
+    AuthenticatedUserProfilePublisher, AuthenticatedUserProfileService, UpdateFacadeService,
+    edge::UpdateRoutesService,
 };
 use std::{io, sync::Arc};
 use tokio::sync::watch;
@@ -14,7 +15,7 @@ pub(crate) struct Available;
 pub(super) async fn routes(
     runtime: &mut BuiltinRuntime,
     config: Option<ReleaseQueryConfig>,
-    profile: Option<Arc<AuthenticatedUserProfileService>>,
+    profile: Option<Arc<AuthenticatedUserProfilePublisher>>,
     shutdown: watch::Sender<bool>,
 ) -> io::Result<Router> {
     if let Some(config) = config {

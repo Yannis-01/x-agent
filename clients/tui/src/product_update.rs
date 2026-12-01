@@ -108,6 +108,38 @@ struct Target {
 }
 
 impl Target {
+    fn staged_matches(&self, check: &UpdateCheck) -> bool {
+        if check.staged_version.as_deref() != Some(self.update.version.as_str()) {
+            return false;
+        }
+        let commit_matches = |expected: &str, actual: &str| {
+            expected.len() >= 7
+                && actual.len() >= 7
+                && (expected == actual
+                    || (expected.len() > actual.len() && expected.starts_with(actual))
+                    || (actual.len() > expected.len() && actual.starts_with(expected)))
+        };
+        if let Some(expected) = &self.commit_id {
+            let mut matches = check
+                .staged_commit_id
+                .as_deref()
+                .is_some_and(|actual| commit_matches(expected, actual));
+            if let Some(expected) = &self.update.sha256 {
+                matches &= check
+                    .staged_sha256
+                    .as_deref()
+                    .is_some_and(|actual| actual.eq_ignore_ascii_case(expected));
+            }
+            return matches;
+        }
+        self.update.sha256.as_ref().is_some_and(|expected| {
+            check
+                .staged_sha256
+                .as_deref()
+                .is_some_and(|actual| actual.eq_ignore_ascii_case(expected))
+        })
+    }
+
     fn from_check(check: &UpdateCheck) -> Option<Self> {
         let update = check.available_update()?;
         if update.version.is_empty() || update.download_url.is_empty() {
@@ -307,6 +339,9 @@ impl Updates {
             .await?;
             if let Some(receipt) = &complete.receipt {
                 self.observe_receipt(receipt);
+            } else {
+                let check = client.check_update().await?;
+                self.report_status(&check, output, true)?;
             }
             return Ok(complete.should_exit.then_some(ExitCode::SUCCESS));
         }
@@ -407,13 +442,23 @@ impl Updates {
             if self.dismiss_obsolete_dialog(dialog, &refreshed, &check, output)? {
                 return Ok(None);
             }
-            let confirmed_target_staged = dialog.target.as_ref().is_some_and(|target| {
-                check.staged_version.as_deref() == Some(target.update.version.as_str())
-            });
+            let confirmed_target_staged = dialog
+                .target
+                .as_ref()
+                .is_some_and(|target| target.staged_matches(&check));
+            let refreshed_target_staged = refreshed
+                .target
+                .as_ref()
+                .is_some_and(|target| target.staged_matches(&check));
+            let staged_for_exit = if dialog.required {
+                confirmed_target_staged
+            } else {
+                refreshed_target_staged
+            };
             if dialog.required && !refreshed.required && !confirmed_target_staged {
                 return Err("无法确认强制更新状态，请重新检查。".into());
             }
-            if check.staged_version.is_some() && !refreshed.required {
+            if staged_for_exit && check.staged_version.is_some() && !refreshed.required {
                 if check_only && dialog.required {
                     dialog.choices(output)?;
                     self.dialog = Some(dialog.clone());
@@ -454,6 +499,9 @@ impl Updates {
         output: &mut impl Write,
     ) -> io::Result<bool> {
         if report_background(check, refreshed, output)? {
+            if shown.required && !check.force_update_cleared {
+                return Ok(false);
+            }
             self.available = None;
             return Ok(true);
         }

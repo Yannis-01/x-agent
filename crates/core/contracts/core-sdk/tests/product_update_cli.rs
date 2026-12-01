@@ -14,7 +14,7 @@ use std::{
     process::Output,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -239,6 +239,20 @@ async fn update_recovery_bypasses_admission_while_explicit_install_only_checks_a
 }
 
 #[tokio::test]
+async fn an_unsuccessful_install_receipt_returns_nonzero() {
+    let fixture = Fixture::start(Check::Reply(offer("4.0.0", false)), true).await;
+    fixture.state.install_success.store(false, Ordering::SeqCst);
+    let output = fixture.cli(None, &["install", "fixture-download"]).await;
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(output.stdout.is_empty());
+    assert!(
+        String::from_utf8(output.stderr)
+            .unwrap()
+            .contains("fixture installation failed")
+    );
+}
+
+#[tokio::test]
 async fn emergency_revocation_bypasses_admission_and_update_checks() {
     let fixture = Fixture::start_with_access(
         Check::Reply(offer("4.0.0", false)),
@@ -330,6 +344,7 @@ struct StateData {
     check: Check,
     access: Check,
     product_updates: bool,
+    install_success: AtomicBool,
     calls: Mutex<Vec<String>>,
     connections: AtomicUsize,
 }
@@ -355,6 +370,7 @@ impl Fixture {
             check,
             access,
             product_updates,
+            install_success: AtomicBool::new(true),
             calls: Mutex::default(),
             connections: AtomicUsize::new(0),
         });
@@ -438,8 +454,14 @@ impl Fixture {
                         state.record(&headers, INSTALL_PATH);
                         assert_eq!(body, json!({"localPath":"fixture-download"}));
                         Json(json!({
-                            "installed_version":"4.0.0", "success":true,"staged":true,
-                            "activated":false,"should_exit":false,"message":"staged",
+                            "installed_version":"4.0.0",
+                            "success":state.install_success.load(Ordering::SeqCst),"staged":true,
+                            "activated":false,"should_exit":false,
+                            "message":if state.install_success.load(Ordering::SeqCst) {
+                                "staged"
+                            } else {
+                                "fixture installation failed"
+                            },
                         }))
                     },
                 ),

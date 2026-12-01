@@ -113,7 +113,8 @@ impl FlatStatus {
         }
     }
 
-    fn into_status(self, prior_rollback: Option<Build>) -> Status {
+    fn into_status(self, witness: Option<&Witness>) -> Status {
+        let prior_rollback = witness.and_then(|witness| witness.prior_rollback.clone());
         let candidate = self.candidate_version.zip(self.candidate_commit_id);
         let confirmed = self
             .confirmed_commit_id
@@ -123,8 +124,8 @@ impl FlatStatus {
         Status {
             state: self.state,
             candidate: candidate.map(build),
-            candidate_sha256: None,
-            manifest_required: false,
+            candidate_sha256: witness.and_then(|witness| witness.candidate_sha256.clone()),
+            manifest_required: witness.is_some_and(|witness| witness.manifest_required),
             installer: None,
             confirmed: confirmed.map(build),
             previous: previous.map(build),
@@ -181,6 +182,10 @@ struct Witnesses {
 struct Witness {
     sha256: String,
     prior_rollback: Option<Build>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    candidate_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    manifest_required: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     installer: Option<InstallerCandidate>,
 }
@@ -240,7 +245,7 @@ impl ReleaseInstall {
                 Record::Damaged => return Ok(Record::Damaged),
             };
             if let Some(witness) = self.find_witness(&flat)? {
-                let mut status = flat.into_status(witness.prior_rollback);
+                let mut status = flat.into_status(Some(&witness));
                 status.installer = witness.installer;
                 if status.installer.is_some()
                     && !matches!(status.state, Phase::HealthChecking | Phase::Committed)
@@ -300,6 +305,8 @@ impl ReleaseInstall {
             current: Witness {
                 sha256: hex::encode(Sha256::digest(&bytes)),
                 prior_rollback: status.prior_rollback.clone(),
+                candidate_sha256: status.candidate_sha256.clone(),
+                manifest_required: status.manifest_required,
                 installer: status.installer.clone(),
             },
             previous,

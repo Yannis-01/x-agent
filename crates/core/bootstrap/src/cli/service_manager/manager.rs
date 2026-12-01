@@ -27,6 +27,62 @@ pub(super) enum Manager {
 }
 
 impl Manager {
+    #[cfg(any(windows, target_os = "linux", target_os = "macos", test))]
+    pub(super) fn registration_adopted(
+        &self,
+        expected: &str,
+        query: &impl Fn(&Path, &[&OsStr]) -> io::Result<Option<Vec<u8>>>,
+    ) -> io::Result<bool> {
+        let _ = expected;
+        match self {
+            #[cfg(any(windows, test))]
+            Self::Windows { .. } => self.verify_execution(expected, query).map(|_| true),
+            #[cfg(any(target_os = "linux", test))]
+            Self::Systemd { file, unit, .. } => {
+                let line = format!(
+                    "# {}",
+                    ownership::marker(
+                        unit.strip_prefix("codeagent-")
+                            .and_then(|id| id.strip_suffix(".service"))
+                            .ok_or_else(ownership::mismatch)?
+                    )
+                );
+                ownership::require_definition(file, &line)?;
+                let output = query(
+                    Path::new("/usr/bin/systemctl"),
+                    &["--user".as_ref(), "is-enabled".as_ref(), unit.as_ref()],
+                )?;
+                Ok(output.is_some_and(|output| {
+                    std::str::from_utf8(&output).is_ok_and(|value| value.trim() == "enabled")
+                }))
+            }
+            #[cfg(any(target_os = "macos", test))]
+            Self::Macos { file, service, .. } => {
+                let line = format!(
+                    "<!-- {} -->",
+                    ownership::marker(
+                        service
+                            .rsplit_once('/')
+                            .and_then(|(_, label)| label.strip_prefix("local.codeagent."))
+                            .ok_or_else(ownership::mismatch)?
+                    )
+                );
+                ownership::require_definition(file, &line)?;
+                match query(
+                    Path::new("/bin/launchctl"),
+                    &["print".as_ref(), service.as_ref()],
+                )? {
+                    Some(output) => {
+                        ownership::require_loaded_path(&output, file, true).map(|_| true)
+                    }
+                    None => Ok(false),
+                }
+            }
+            #[cfg(not(any(windows, target_os = "linux", target_os = "macos", test)))]
+            _ => Err(super::invalid()),
+        }
+    }
+
     pub(super) fn definition_digest(&self, definition: &str) -> io::Result<String> {
         match self {
             #[cfg(any(windows, test))]

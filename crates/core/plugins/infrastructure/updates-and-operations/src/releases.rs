@@ -184,6 +184,8 @@ impl ReleaseQueryRuntime {
             offer_id: None,
             disabled_at: None,
             staged_version: None,
+            staged_commit_id: None,
+            staged_sha256: None,
             force_update_cleared: false,
             background_preparation: false,
             silent_update_failed: false,
@@ -221,7 +223,7 @@ impl ReleaseQueryRuntime {
                 ..OfferState::default()
             };
             if let Some(online) = &self.online {
-                online.observe_force(None).await?;
+                online.observe_force(None, false).await?;
             }
             self.ensure_profile(profile)?;
         }
@@ -283,11 +285,15 @@ impl ReleaseQueryRuntime {
         let directed = decision.target;
         if let Some(online) = &self.online {
             if force.is_ok() {
-                online.observe_force(directed.as_ref()).await?;
+                online
+                    .observe_force(directed.as_ref(), check.force_update_cleared)
+                    .await?;
                 self.ensure_profile(profile)?;
             }
             let state = online.status()?;
             if let Some(version) = state.staged_version() {
+                check.staged_commit_id = state.staged_commit_id().map(str::to_owned);
+                check.staged_sha256 = state.staged_sha256();
                 check.staged_version = match &directed {
                     Some(package) => online.reconcile_forced_stage(package, &state, operation)?,
                     None => Some(version.to_owned()),
@@ -861,7 +867,13 @@ impl UpdateFacade for ReleaseQueryRuntime {
             runtime
                 .while_profile_current(
                     &profile,
-                    online.request_restart(&operation, &offer.package, profile.revision, receipt),
+                    online.request_restart(
+                        &operation,
+                        &offer.package,
+                        profile.revision,
+                        offer.kind == UpdateKind::Forced,
+                        receipt,
+                    ),
                 )
                 .await?
         })
@@ -882,7 +894,7 @@ impl UpdateFacade for ReleaseQueryRuntime {
                 let _permit = permit;
                 let online = runtime.update_operations()?;
                 let operation = online.admit()?;
-                let (package, profile, artifact) = runtime
+                let (package, profile, artifact, forced) = runtime
                     .while_running(async {
                         let SelectedOffer { offer, profile } =
                             runtime.selected_offer(&operation).await?;
@@ -890,7 +902,8 @@ impl UpdateFacade for ReleaseQueryRuntime {
                         let artifact = online
                             .take(&input.local_path, &package, profile.revision)
                             .await?;
-                        Ok((package, profile, artifact))
+                        let forced = offer.kind == UpdateKind::Forced;
+                        Ok((package, profile, artifact, forced))
                     })
                     .await?;
                 runtime.ensure_profile(&profile)?;
@@ -914,7 +927,13 @@ impl UpdateFacade for ReleaseQueryRuntime {
                 runtime
                     .while_profile_current(
                         &profile,
-                        online.request_restart(&operation, &package, profile.revision, receipt),
+                        online.request_restart(
+                            &operation,
+                            &package,
+                            profile.revision,
+                            forced,
+                            receipt,
+                        ),
                     )
                     .await?
             })

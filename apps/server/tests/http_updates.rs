@@ -9,7 +9,7 @@ use axum::{
 };
 use codeagent_plugin_updates_and_operations::ReleaseQueryConfig;
 use core_bootstrap::LocalService;
-use core_services::{AuthenticatedUserProfile, AuthenticatedUserProfileService};
+use core_services::{AuthenticatedUserProfile, AuthenticatedUserProfilePublisher};
 use core_wire::updates::{
     CHECK_PATH, CHECK_VERSION_ACCESS_PATH, UpdateCheck, UpdateKind, VersionAccessResponse,
 };
@@ -82,7 +82,7 @@ async fn release_metadata_uses_only_the_current_complete_authenticated_profile()
         }),
     );
     let backend = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let profile = Arc::new(AuthenticatedUserProfileService::default());
+    let profile = Arc::new(AuthenticatedUserProfilePublisher::default());
     let dir = tempfile::tempdir().unwrap();
     let service = LocalService::open(
         &dir.path().canonicalize().unwrap(),

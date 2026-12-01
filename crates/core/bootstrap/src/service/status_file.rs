@@ -136,7 +136,11 @@ impl StatusFile {
         self.publish_at(reason, timestamp)
     }
 
-    fn publish_at(&self, reason: ReasonCode, occurred_at: u64) -> io::Result<ServiceStatus> {
+    pub(crate) fn publish_at(
+        &self,
+        reason: ReasonCode,
+        occurred_at: u64,
+    ) -> io::Result<ServiceStatus> {
         let last_successful_start = if reason == ReasonCode::Ready {
             Some(occurred_at)
         } else {

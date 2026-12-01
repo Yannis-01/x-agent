@@ -101,6 +101,25 @@ impl Status {
             })
     }
 
+    pub(crate) fn staged_commit_id(&self) -> Option<&str> {
+        self.candidate
+            .as_ref()
+            .map(|build| build.commit_id.as_str())
+            .or_else(|| {
+                self.installer
+                    .as_ref()
+                    .and_then(|installer| installer.target.candidate_commit_id.as_deref())
+            })
+    }
+
+    pub(crate) fn staged_sha256(&self) -> Option<String> {
+        self.candidate_sha256.clone().or_else(|| {
+            self.installer
+                .as_ref()
+                .map(|installer| installer.sha256.clone())
+        })
+    }
+
     pub(crate) fn staged_matches(
         &self,
         target: &super::ReleaseSelection,
@@ -111,16 +130,16 @@ impl Status {
         if self.staged_version() != Some(target.candidate_version.as_str()) {
             return false;
         }
-        if let Some(expected) = sha256
-            && !self
-                .candidate_sha256
-                .as_deref()
-                .is_some_and(|actual| actual.eq_ignore_ascii_case(expected))
-        {
-            return false;
-        }
         let commit = target.candidate_commit_id.as_deref();
         if let Some(build) = &self.candidate {
+            if let Some(expected) = sha256
+                && !self
+                    .candidate_sha256
+                    .as_deref()
+                    .is_some_and(|actual| actual.eq_ignore_ascii_case(expected))
+            {
+                return false;
+            }
             return commit.is_some_and(|commit| same_commit(commit, &build.commit_id));
         }
         let Some(installer) = &self.installer else {

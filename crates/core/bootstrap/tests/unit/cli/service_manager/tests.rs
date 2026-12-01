@@ -33,6 +33,18 @@ fn managed_service_rejects_overlapping_data_without_creating_a_directory() {
         check(&link);
     }
 }
+
+#[test]
+fn prospective_path_does_not_traverse_through_a_regular_file() {
+    let work = tempfile::tempdir().unwrap();
+    let file = work.path().join("config.json");
+    fs::write(&file, "not a directory").unwrap();
+    let path = file.join("..").join("agent-data");
+    assert_eq!(
+        prospective_path(&path).unwrap_err().kind(),
+        io::ErrorKind::NotADirectory
+    );
+}
 use std::cell::{Cell, RefCell};
 
 #[test]

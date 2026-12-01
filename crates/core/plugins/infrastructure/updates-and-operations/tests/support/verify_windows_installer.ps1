@@ -42,9 +42,8 @@ finally {
     Remove-Item Env:\CODEAGENT_TEST_ELEVATED_INSTALLER -ErrorAction SilentlyContinue
     Remove-Item Env:\CODEAGENT_TEST_WINDOWS_CONSENT -ErrorAction SilentlyContinue
     if ($null -ne $cert) {
-        foreach ($store in @("My", "Root")) {
-            Remove-Item "Cert:\CurrentUser\$store\$($cert.Thumbprint)" -ErrorAction SilentlyContinue
-        }
+        Remove-Item "Cert:\CurrentUser\My\$($cert.Thumbprint)" -DeleteKey -ErrorAction SilentlyContinue
+        Remove-Item "Cert:\CurrentUser\Root\$($cert.Thumbprint)" -ErrorAction SilentlyContinue
     }
     Remove-Item $temporary -Recurse -Force
 }

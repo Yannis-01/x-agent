@@ -1,7 +1,7 @@
 use super::Terminal;
 use axum::{
     Json, Router,
-    body::Body,
+    body::{Body, Bytes},
     extract::State,
     http::{StatusCode, header},
     response::{IntoResponse, Response},
@@ -53,6 +53,8 @@ struct Catalog {
     offer_id: Mutex<String>,
     version: Mutex<String>,
     staged_version: Mutex<Option<String>>,
+    staged_commit_id: Mutex<Option<String>>,
+    staged_sha256: Mutex<Option<String>>,
     snapshots: AtomicUsize,
     stream_requests: AtomicUsize,
     close_first_stream: AtomicBool,
@@ -63,6 +65,7 @@ struct Catalog {
     fail_installs: usize,
     restart_after_install: AtomicBool,
     hold_apply: AtomicBool,
+    prepare_without_receipt: AtomicBool,
     held_download: Notify,
     release_download: Notify,
     hold_access: AtomicBool,
@@ -153,15 +156,18 @@ async fn confirmed_withdrawal_releases_a_modal_that_ambiguous_checks_preserve() 
 
 #[tokio::test]
 async fn unrelated_or_matching_staged_build_resolves_the_forced_dialog_correctly() {
-    for (staged, expected, exit) in [
-        ("4.0.0", "无法确认强制更新状态", 1),
-        (TARGET, "fixture subscribed", 0),
+    let matching_sha = "a".repeat(64);
+    for (staged, staged_sha256, expected, exit) in [
+        ("4.0.0", "unrelated", "无法确认强制更新状态", 1),
+        (TARGET, "wrong", "无法确认强制更新状态", 1),
+        (TARGET, matching_sha.as_str(), "fixture subscribed", 0),
     ] {
         let (address, catalog, server) = serve(Offer::Forced, 0, 0).await;
         let mut terminal = Terminal::start(address, "fixture");
         terminal.read("请选择").await;
         *catalog.offer.lock().unwrap() = Offer::Undetermined;
         *catalog.staged_version.lock().unwrap() = Some(staged.into());
+        *catalog.staged_sha256.lock().unwrap() = Some(staged_sha256.into());
         terminal.send("1");
         if exit == 0 {
             assert_eq!(exit_code(&mut terminal).await, exit);
@@ -175,6 +181,39 @@ async fn unrelated_or_matching_staged_build_resolves_the_forced_dialog_correctly
         assert!(catalog.applications.lock().unwrap().is_empty());
         server.abort();
     }
+}
+
+#[tokio::test]
+async fn background_preparation_does_not_dismiss_an_open_forced_dialog() {
+    let (address, catalog, server) = serve(Offer::Forced, 1, 0).await;
+    let mut terminal = Terminal::start(address, "fixture");
+    terminal.read("请选择").await;
+    *catalog.offer.lock().unwrap() = Offer::Background;
+    terminal.send("1");
+    catalog.release_download.notify_one();
+    terminal.read("fixture download failed").await;
+    assert!(terminal.read("请选择").await.contains("退出应用"));
+    assert_eq!(catalog.downloads.lock().unwrap().len(), 1);
+    terminal.send("/quit");
+    assert_eq!(exit_code(&mut terminal).await, 1);
+    server.abort();
+}
+
+#[tokio::test]
+async fn confirming_another_optional_target_installs_despite_an_existing_stage() {
+    let (address, catalog, server) = serve(Offer::Optional, 0, 0).await;
+    *catalog.staged_version.lock().unwrap() = Some("2.0.0".into());
+    *catalog.version.lock().unwrap() = "3.0.0".into();
+    let mut terminal = Terminal::start(address, "fixture");
+    terminal.read("已订阅").await;
+    terminal.send("/update");
+    assert!(terminal.read("可更新至").await.contains("3.0.0"));
+    terminal.send("1");
+    terminal.read("fixture installation complete").await;
+    assert_eq!(catalog.installs.load(Ordering::SeqCst), 1);
+    terminal.send("/quit");
+    assert_eq!(exit_code(&mut terminal).await, 0);
+    server.abort();
 }
 
 #[tokio::test]
@@ -341,6 +380,26 @@ async fn direct_apply_updates_the_staged_status_without_another_catalog_check() 
 }
 
 #[tokio::test]
+async fn prepare_without_a_receipt_refreshes_staged_status_from_the_service() {
+    let (address, catalog, server) = serve_with_apply(Offer::Optional, 0, 0, true).await;
+    catalog
+        .prepare_without_receipt
+        .store(true, Ordering::SeqCst);
+    *catalog.version.lock().unwrap() = "3.0.0".into();
+    *catalog.staged_version.lock().unwrap() = Some("3.0.0".into());
+    *catalog.staged_sha256.lock().unwrap() = Some("a".repeat(64));
+    let mut terminal = Terminal::start(address, "fixture");
+    terminal.read("已订阅").await;
+    terminal.send("/update prepare");
+    terminal.read("fixture prepare complete").await;
+    terminal.send("/status");
+    assert!(terminal.read("版本 3.0.0 已暂存").await.contains("3.0.0"));
+    terminal.send("/quit");
+    assert_eq!(exit_code(&mut terminal).await, 0);
+    server.abort();
+}
+
+#[tokio::test]
 async fn reconnect_admission_check_does_not_block_quit() {
     let (address, catalog, server) = serve(Offer::Optional, 0, 0).await;
     catalog.close_first_stream.store(true, Ordering::SeqCst);
@@ -441,6 +500,8 @@ async fn serve_with_apply(
         offer_id: Mutex::new("f".repeat(64)),
         version: Mutex::new(TARGET.into()),
         staged_version: Mutex::new(None),
+        staged_commit_id: Mutex::new(None),
+        staged_sha256: Mutex::new(None),
         snapshots: AtomicUsize::new(0),
         stream_requests: AtomicUsize::new(0),
         close_first_stream: AtomicBool::new(false),
@@ -451,6 +512,7 @@ async fn serve_with_apply(
         fail_installs,
         restart_after_install: AtomicBool::new(false),
         hold_apply: AtomicBool::new(false),
+        prepare_without_receipt: AtomicBool::new(false),
         held_download: Notify::new(),
         release_download: Notify::new(),
         hold_access: AtomicBool::new(false),
@@ -547,6 +609,8 @@ async fn check(State(catalog): State<Arc<Catalog>>) -> Json<Value> {
     if matches!(offer, Offer::Withdrawn | Offer::Undetermined) {
         let mut response = json!({"offer":null, "currentVersion":"1.0.0"});
         response["stagedVersion"] = json!(*catalog.staged_version.lock().unwrap());
+        response["stagedCommitId"] = json!(*catalog.staged_commit_id.lock().unwrap());
+        response["stagedSha256"] = json!(*catalog.staged_sha256.lock().unwrap());
         if matches!(offer, Offer::Withdrawn) {
             response["forceUpdateCleared"] = json!(true);
         }
@@ -554,12 +618,16 @@ async fn check(State(catalog): State<Arc<Catalog>>) -> Json<Value> {
     }
     let version = catalog.version.lock().unwrap().clone();
     let staged_version = catalog.staged_version.lock().unwrap().clone();
+    let staged_commit_id = catalog.staged_commit_id.lock().unwrap().clone();
+    let staged_sha256 = catalog.staged_sha256.lock().unwrap().clone();
     Json(json!({
         "offer": null,
         "offerId": catalog.confirmed_apply.then(|| catalog.offer_id.lock().unwrap().clone()),
         "disabledAt": null,
         "currentVersion": "1.0.0",
         "stagedVersion": staged_version,
+        "stagedCommitId": staged_commit_id,
+        "stagedSha256": staged_sha256,
         "version": version,
         "download_url": CANDIDATE_URL,
         "sha256": "a".repeat(64),
@@ -569,8 +637,20 @@ async fn check(State(catalog): State<Arc<Catalog>>) -> Json<Value> {
     }))
 }
 
-async fn apply(State(catalog): State<Arc<Catalog>>, Json(request): Json<Value>) -> Response {
+async fn apply(State(catalog): State<Arc<Catalog>>, body: Bytes) -> Response {
+    let request = if body.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&body).expect("valid update request")
+    };
     catalog.applications.lock().unwrap().push(request);
+    if catalog.prepare_without_receipt.load(Ordering::SeqCst) {
+        return (
+            [(header::CONTENT_TYPE, "text/event-stream")],
+            "data: {\"type\":\"complete\",\"success\":true,\"message\":\"fixture prepare complete\",\"should_exit\":false}\n\n",
+        )
+            .into_response();
+    }
     if catalog.hold_apply.load(Ordering::SeqCst) {
         catalog.held_download.notify_one();
         catalog.release_download.notified().await;

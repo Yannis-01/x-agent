@@ -9,10 +9,13 @@ pub struct AuthenticatedUserProfileSnapshot {
     pub profile: Option<Arc<AuthenticatedUserProfile>>,
 }
 
-/// In-memory profile cache owned by the trusted authentication provider.
-pub struct AuthenticatedUserProfileService(watch::Sender<AuthenticatedUserProfileSnapshot>);
+/// Read-only profile view published to plugins and release consumers.
+pub struct AuthenticatedUserProfileService(watch::Receiver<AuthenticatedUserProfileSnapshot>);
 
-impl Default for AuthenticatedUserProfileService {
+/// Write handle retained by the trusted authentication provider.
+pub struct AuthenticatedUserProfilePublisher(watch::Sender<AuthenticatedUserProfileSnapshot>);
+
+impl Default for AuthenticatedUserProfilePublisher {
     fn default() -> Self {
         Self(watch::Sender::new(
             AuthenticatedUserProfileSnapshot::default(),
@@ -20,7 +23,7 @@ impl Default for AuthenticatedUserProfileService {
     }
 }
 
-impl AuthenticatedUserProfileService {
+impl AuthenticatedUserProfilePublisher {
     /// Publish a verified profile or clear it on logout or session replacement.
     pub fn publish(&self, profile: Option<AuthenticatedUserProfile>) {
         self.0.send_modify(|snapshot| {
@@ -29,12 +32,18 @@ impl AuthenticatedUserProfileService {
         });
     }
 
+    pub fn service(&self) -> Arc<AuthenticatedUserProfileService> {
+        Arc::new(AuthenticatedUserProfileService(self.0.subscribe()))
+    }
+}
+
+impl AuthenticatedUserProfileService {
     pub fn snapshot(&self) -> AuthenticatedUserProfileSnapshot {
         self.0.borrow().clone()
     }
 
     pub fn subscribe(&self) -> watch::Receiver<AuthenticatedUserProfileSnapshot> {
-        self.0.subscribe()
+        self.0.clone()
     }
 }
 

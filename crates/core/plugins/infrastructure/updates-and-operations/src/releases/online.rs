@@ -61,6 +61,8 @@ struct PendingDownload {
 #[derive(Default)]
 struct PreparationAuthority {
     forced: Option<ReleasePackage>,
+    last_forced: Option<ReleasePackage>,
+    withdrawn: Option<ReleasePackage>,
     profile_revision: Option<u64>,
     active: Option<ActivePreparation>,
 }
@@ -175,10 +177,29 @@ impl OnlineUpdates {
     pub(super) async fn observe_force(
         &self,
         forced: Option<&ReleasePackage>,
+        revoked: bool,
     ) -> Result<(), UpdateError> {
         let forced = forced.filter(|package| valid_forced_identity(package));
         let mut authority = self.authority.lock().await;
+        if let Some(package) = forced {
+            authority.last_forced = Some(package.clone());
+            authority.withdrawn = None;
+        }
         authority.forced = forced.cloned();
+        if revoked && forced.is_none() {
+            authority.withdrawn = authority
+                .active
+                .as_ref()
+                .map(|active| active.selected.clone())
+                .or_else(|| authority.last_forced.clone());
+            if let Some(active) = authority.active.take() {
+                active.superseded.send_replace(true);
+                if let Some(operation) = active.operation.upgrade() {
+                    self.withdraw(&operation, active.generation).await?;
+                }
+            }
+            return Ok(());
+        }
         if let Some(active) = &authority.active
             && !authority.permits(&active.selected)
             && let Some(operation) = active.operation.upgrade()
@@ -197,6 +218,9 @@ impl OnlineUpdates {
 
     pub(super) async fn retire_profile(&self, profile_revision: u64) -> Result<(), UpdateError> {
         let mut authority = self.authority.lock().await;
+        if authority.profile_revision != Some(profile_revision) {
+            return Ok(());
+        }
         authority.forced = None;
         authority.profile_revision = None;
         let active = authority
@@ -506,11 +530,24 @@ impl OnlineUpdates {
         operation: &Arc<ReleaseLock>,
         selected: &ReleasePackage,
         profile_revision: u64,
+        forced: bool,
         mut receipt: InstallResult,
     ) -> Result<InstallResult, UpdateError> {
         let authority = self.authority.lock().await;
         authority.check(operation, selected)?;
         if authority.profile_revision != Some(profile_revision) {
+            return Err(UpdateError::OfferChanged);
+        }
+        if forced
+            && authority.withdrawn.as_ref().is_some_and(|withdrawn| {
+                withdrawn.version == selected.version
+                    && withdrawn
+                        .commit_id
+                        .as_deref()
+                        .zip(selected.commit_id.as_deref())
+                        .is_none_or(|(expected, actual)| same_commit(expected, actual))
+            })
+        {
             return Err(UpdateError::OfferChanged);
         }
         if receipt.activated {

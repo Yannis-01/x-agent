@@ -8,7 +8,7 @@ use crate::{InstalledPluginInventory, ServerState};
 use codeagent_plugin_agent_runtime::agent_loop::CheckpointSealKey;
 use codeagent_plugin_configuration_and_feature_flags::{Runtime, Transport};
 use codeagent_plugin_session_management::storage::{SessionDeletionFence, SqliteStore};
-use core_services::AuthenticatedUserProfileService;
+use core_services::AuthenticatedUserProfilePublisher;
 use std::{
     fs::{self, File, OpenOptions},
     io,
@@ -120,7 +120,8 @@ pub struct LocalService {
     runtime_profile: Runtime,
     hot_profile: Option<hot_profile::HotProfile>,
     release_query: Option<codeagent_plugin_updates_and_operations::ReleaseQueryConfig>,
-    authenticated_user_profile: Option<Arc<AuthenticatedUserProfileService>>,
+    authenticated_user_profile: Option<Arc<AuthenticatedUserProfilePublisher>>,
+    pre_ready_status: Option<ServiceStatus>,
     manual_model_probe: Option<codeagent_plugin_model_providers::LoopbackModelProbe>,
     startup_profile_publication:
         Option<codeagent_plugin_configuration_and_feature_flags::PublishedProfile>,
@@ -148,7 +149,7 @@ impl LocalService {
     /// Share the trusted authentication provider's in-memory profile with release queries.
     pub fn with_authenticated_user_profile(
         mut self,
-        profile: Arc<AuthenticatedUserProfileService>,
+        profile: Arc<AuthenticatedUserProfilePublisher>,
     ) -> Self {
         self.authenticated_user_profile = Some(profile);
         self

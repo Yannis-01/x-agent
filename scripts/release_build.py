@@ -5,6 +5,7 @@ import os
 import subprocess
 import sys
 import tomllib
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
@@ -78,7 +79,7 @@ def cargo_artifacts(messages, targets=TARGET_PACKAGES):
     return binaries
 
 
-def build_executables(target, roots, revision, build_time, offline, with_update_tools, *, version):
+def build_executables(target, roots, revision, build_time, offline, with_update_tools, *, version, target_root=None):
     targets = TARGET_PACKAGES | UPDATE_TOOL_PACKAGES if with_update_tools else TARGET_PACKAGES
     command = ["cargo", "+stable", "build", "--release", "--locked", "--bins", "--target", target,
                "--message-format=json-render-diagnostics"]
@@ -90,6 +91,8 @@ def build_executables(target, roots, revision, build_time, offline, with_update_
     environment = {**os.environ, "CODEAGENT_PLUGIN_TRUSTED_KEYS": roots.decode().strip(),
                    "CODEAGENT3_VERSION": version, "CODEAGENT_BUILD_COMMIT": revision,
                    "CODEAGENT_BUILD_TIME": build_time}
+    if target_root is not None:
+        environment["CARGO_TARGET_DIR"] = str(target_root / "cargo")
     with subprocess.Popen(command, cwd=ROOT, env=environment, stdout=subprocess.PIPE, encoding="utf-8") as process:
         try:
             binaries = cargo_artifacts(process.stdout, targets)
@@ -152,12 +155,17 @@ def build(output, roots_path, offline=False, allow_dirty=False, with_update_tool
     rustc, target = native_identity()
     with reader(roots_path) as source:
         roots = public_roots(source.read(MAX_METADATA + 1))
-    binaries = build_executables(target, roots, revision, build_time, offline, with_update_tools, version=version)
-    assets = {**source_assets(allow_dirty), **binaries,
-              "config/plugin-trust-roots.json": roots, "config/default.yaml": b"{}\n"}
-    current_revision, current_status = source_state()
-    if current_revision != revision or (current_status and not allow_dirty):
-        raise ReleaseError("Git status changed during native compilation")
-    package(output, assets, {"version": version, "target": target, "revision": revision,
-                              "source_dirty": bool(status or current_status), "rustc": rustc},
-            build_time=build_time, expires_at=expires_at)
+    private = tempfile.TemporaryDirectory(prefix="codeagent-release-build-")
+    try:
+        binaries = build_executables(target, roots, revision, build_time, offline, with_update_tools,
+                                     version=version, target_root=Path(private.name))
+        assets = {**source_assets(allow_dirty), **binaries,
+                  "config/plugin-trust-roots.json": roots, "config/default.yaml": b"{}\n"}
+        current_revision, current_status = source_state()
+        if current_revision != revision or (current_status and not allow_dirty):
+            raise ReleaseError("Git status changed during native compilation")
+        package(output, assets, {"version": version, "target": target, "revision": revision,
+                                  "source_dirty": bool(status or current_status), "rustc": rustc},
+                build_time=build_time, expires_at=expires_at)
+    finally:
+        private.cleanup()

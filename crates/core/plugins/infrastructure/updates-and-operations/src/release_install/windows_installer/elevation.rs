@@ -17,6 +17,7 @@ use std::{
     thread,
     time::Duration,
 };
+use windows_sys::Wdk::System::SystemInformation::NtQuerySystemInformation;
 use windows_sys::Win32::{
     Foundation::{
         ERROR_INVALID_PARAMETER, ERROR_REQUIRES_INTERACTIVE_WINDOWSTATION, FILETIME, HANDLE,
@@ -40,6 +41,13 @@ use windows_sys::Win32::{
     },
 };
 
+#[repr(C)]
+struct SystemBootEnvironmentInformation {
+    identifier: windows_sys::core::GUID,
+    firmware_type: u32,
+    flags: u64,
+}
+
 const HANDOFF_DELAY: Duration = Duration::from_secs(1);
 
 #[derive(Deserialize, Serialize)]
@@ -47,7 +55,7 @@ const HANDOFF_DELAY: Duration = Duration::from_secs(1);
 struct Elevation {
     uptime_ms: u64,
     #[serde(default)]
-    boot_time: u64,
+    boot_identifier: String,
     process: Option<ProcessIdentity>,
 }
 
@@ -98,7 +106,7 @@ pub(super) fn run(
 
     let mut elevation = Elevation {
         uptime_ms: unsafe { GetTickCount64() },
-        boot_time: boot_session()?,
+        boot_identifier: boot_session()?,
         process: None,
     };
     // Consent can outlive this launcher. Establish the recovery guard before asking the shell.
@@ -177,10 +185,10 @@ impl ReleaseInstall {
             }
             Record::Valid(elevation) => elevation,
         };
-        let restarted = if elevation.boot_time == 0 {
+        let restarted = if elevation.boot_identifier.is_empty() {
             (unsafe { GetTickCount64() }) < elevation.uptime_ms
         } else {
-            elevation.boot_time != boot_session()?
+            elevation.boot_identifier != boot_session()?
         };
         if restarted {
             return fs::remove_file(path);
@@ -198,14 +206,41 @@ impl ReleaseInstall {
     }
 }
 
-fn boot_session() -> io::Result<u64> {
-    // The System process starts once per boot. Its creation time remains queryable after reboot.
-    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, 4) };
-    if process.is_null() {
-        return Err(io::Error::last_os_error());
+fn boot_session() -> io::Result<String> {
+    let mut information = SystemBootEnvironmentInformation {
+        identifier: windows_sys::core::GUID::from_u128(0),
+        firmware_type: 0,
+        flags: 0,
+    };
+    let mut returned = 0;
+    let status = unsafe {
+        NtQuerySystemInformation(
+            90,
+            (&mut information as *mut SystemBootEnvironmentInformation).cast(),
+            size_of::<SystemBootEnvironmentInformation>() as u32,
+            &mut returned,
+        )
+    };
+    if status < 0 {
+        return Err(io::Error::other(format!(
+            "could not read the Windows boot identifier ({status:#010x})"
+        )));
     }
-    let process = unsafe { OwnedHandle::from_raw_handle(process) };
-    process_creation_time(process.as_raw_handle())
+    let identifier = information.identifier;
+    Ok(format!(
+        "{:08x}-{:04x}-{:04x}-{}-{}",
+        identifier.data1,
+        identifier.data2,
+        identifier.data3,
+        identifier.data4[..2]
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>(),
+        identifier.data4[2..]
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>(),
+    ))
 }
 
 impl ProcessIdentity {
