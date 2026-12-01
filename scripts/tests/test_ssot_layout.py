@@ -1,0 +1,35 @@
+import importlib.util
+import json
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+ROOT=Path(__file__).resolve().parents[2]
+sys.path.insert(0,str(ROOT/"scripts"))
+SPEC=importlib.util.spec_from_file_location("ssot_layout",ROOT/"scripts/check_ssot_layout.py")
+CHECKER=importlib.util.module_from_spec(SPEC);SPEC.loader.exec_module(CHECKER)
+class SsotLayout(unittest.TestCase):
+    def fixture(self):
+        temporary=tempfile.TemporaryDirectory();self.addCleanup(temporary.cleanup);root=Path(temporary.name)
+        data=json.loads((ROOT/"contracts/core-plugins.json").read_text(encoding="utf-8"));members=[]
+        (root/"contracts").mkdir();(root/"contracts/core-plugins.json").write_text(json.dumps(data),encoding="utf-8")
+        for directory in data["required_directories"]:(root/directory).mkdir(parents=True,exist_ok=True)
+        for item in data["plugins"]:
+            (root/"crates/core/plugins"/item["domain"]).mkdir(parents=True,exist_ok=True)
+            if item["delivery"]=="reserved":continue
+            directory=root/item["directory"];directory.mkdir(parents=True)
+            (directory/"Cargo.toml").write_text('[package]\nname="'+item["package"]+'"\nversion="0.1.0"\n[package.metadata.codeagent]\nplugin_id="'+item["plugin_id"]+'"\nlogical_plugins=["'+item["plugin_id"]+'"]\n',encoding="utf-8")
+            for file in ["src/plugin.rs","src/descriptor.rs","src/plugin/factory.rs","tests/plugin.rs","tests/contract.rs"]:
+                path=directory/file;path.parent.mkdir(parents=True,exist_ok=True);path.write_text("",encoding="utf-8")
+            members.append((directory,[]))
+        return root,data,members
+    def test_each_delivered_owner_has_one_real_member_and_reserved_owners_have_none(self):
+        root,_,members=self.fixture();self.assertEqual(CHECKER.check_layout(root,members),[])
+    def test_missing_lifecycle_suite_is_reported(self):
+        root,_,members=self.fixture();(members[0][0]/"tests/plugin.rs").unlink();self.assertTrue(any("tests/plugin.rs" in p for p in CHECKER.check_layout(root,members)))
+    def test_nested_implementation_cannot_hide_under_one_l2(self):
+        root,_,members=self.fixture();path=members[0][0]/"helper/Cargo.toml";path.parent.mkdir();path.write_text("",encoding="utf-8");self.assertTrue(any("nested implementation" in p for p in CHECKER.check_layout(root,members)))
+    def test_reserved_capability_cannot_be_counted_as_an_empty_crate(self):
+        root,data,members=self.fixture();item=next(item for item in data["plugins"] if item["delivery"]=="reserved");path=root/item["directory"]/"Cargo.toml";path.parent.mkdir(parents=True);path.write_text("",encoding="utf-8");self.assertTrue(any("reserved capability" in p for p in CHECKER.check_layout(root,members)))
+    def test_duplicate_logical_id_is_rejected(self):
+        root,data,members=self.fixture();data["plugins"][1]["plugin_id"]=data["plugins"][0]["plugin_id"];(root/"contracts/core-plugins.json").write_text(json.dumps(data),encoding="utf-8");self.assertTrue(any("28 unique" in p for p in CHECKER.check_layout(root,members)))

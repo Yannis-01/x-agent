@@ -1,0 +1,81 @@
+profile = "pr"
+profile-components-exclude = ["supply-chain", "test", "doc-test"]
+features = "default"
+all-targets = true
+locked = true
+
+# 匹配 4C / 7.3GiB 编译机资源预算，限制重型 Cargo 并发防止 OOM
+jobs = 2
+cpu-budget = 4
+memory-budget-mb = 4096
+io-budget = 4
+network-slots = 2
+cargo-slots = 1
+fail-fast = false
+
+# 平滑准入策略（稳定后可收紧为 clippy-profile = "max" 与 missing-docs = "deny"）
+clippy-profile = "minimal"
+
+junit = true
+sarif = true
+strict-artifacts = true
+relative-paths = true
+stream-logs = "failures"
+redact-github-token = true
+redact-url-credentials = true
+
+[doc-check]
+missing-docs = "warn"
+
+[timeouts]
+fmt = 120
+check = 900
+clippy = 900
+test = 1200
+supply-chain = 300
+
+[custom]
+mode = "explicit"
+tasks = ["test-layout", "ssot-layout", "plugin-catalog", "plugin-boundaries", "schema-contracts", "proto-contracts"]
+
+[[tasks]]
+name = "ssot-layout"
+program = "python3"
+args = ["-B", "scripts/check_ssot_layout.py"]
+blocking = true
+timeout = 180
+
+[[tasks]]
+name = "plugin-catalog"
+program = "python3"
+args = ["-B", "scripts/generate_core_plugin_catalog.py", "--check"]
+blocking = true
+timeout = 120
+
+[[tasks]]
+name = "test-layout"
+program = "python3"
+args = ["-B", "scripts/check_test_layout.py"]
+blocking = true
+timeout = 120
+
+[[tasks]]
+name = "schema-contracts"
+program = "python3"
+args = ["-B", "-m", "unittest", "discover", "-s", "contracts/schemas/tests"]
+blocking = true
+timeout = 180
+
+[[tasks]]
+name = "proto-contracts"
+program = "python3"
+args = ["-B", "-m", "unittest", "discover", "-s", "contracts/proto/tests"]
+blocking = true
+timeout = 180
+
+[[tasks]]
+name = "plugin-boundaries"
+program = "python3"
+args = ["-B", "scripts/check_plugin_boundaries.py"]
+blocking = true
+timeout = 180

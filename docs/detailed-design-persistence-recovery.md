@@ -52,7 +52,7 @@
 | AuditRecord | `EventStore` / Audit Service | 授权、审批、插件和运维入口 | 追加写入，按 90 天保留 |
 | FTS5 索引 | `MemoryStore` | 记忆写入事务 | 与源记录同步删除 |
 
-表中的 Service 列表示目标存储契约。目标由 `cordis-kernel` 托管可信存储插件，应用编排和恢复插件通过契约访问数据。当前生产服务端从 Cordis `PersistenceService` 取得具体 `SqliteStore` 后注入部分应用路径。应用层负责推进状态、协调恢复和安排副作用，存储层负责持久化。
+表中的 Service 列表示目标存储契约。目标由 `cordis-rs` 托管可信存储插件，应用编排和恢复插件通过契约访问数据。当前生产服务端从 Cordis `PersistenceService` 取得具体 `SqliteStore` 后注入部分应用路径。应用层负责推进状态、协调恢复和安排副作用，存储层负责持久化。
 
 ## SQLite 初始化
 
@@ -524,7 +524,7 @@ CREATE TABLE schema_migrations (
 
 ```text
 读取 service-status.json
-→ 锁定服务端实例并创建 cordis-kernel
+→ 锁定服务端实例并创建 cordis-rs
 → 挂载可信存储插件，校验 SQLite Schema 与存储 Service 就绪
 → 加载最近完整 Snapshot
 → 回放增量 Domain Fact

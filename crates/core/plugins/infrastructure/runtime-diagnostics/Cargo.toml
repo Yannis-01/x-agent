@@ -1,0 +1,35 @@
+
+[ "package" ]
+"name" = "codeagent-plugin-runtime-diagnostics"
+"version" = "0.1.0"
+"edition" = "2024"
+
+[ "package"."metadata" ]
+
+[ "package"."metadata"."codeagent" ]
+"domain" = "infrastructure"
+"plugin_id" = "runtime_diagnostics"
+"logical_plugins" = ["runtime_diagnostics"]
+
+[ "dependencies" ]
+"futures-util" = "0.3"
+"tracing" = "0.1"
+
+[ "dependencies"."core-services" ]
+"path" = "../../../contracts/core-services"
+
+[ "dependencies"."core-contracts" ]
+"path" = "../../../contracts/core-contracts"
+
+[ "dependencies"."tokio" ]
+"version" = "1"
+"features" = ["rt", "sync", "time"]
+
+[ "dependencies"."cordis-plugin-sdk" ]
+"path" = "../../../../cordis/cordis-plugin-sdk"
+
+[ "dev-dependencies" ]
+
+[ "dev-dependencies"."tokio" ]
+"version" = "1"
+"features" = ["macros", "rt-multi-thread", "time"]

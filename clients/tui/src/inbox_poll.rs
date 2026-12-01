@@ -1,6 +1,6 @@
 //! 通知与服务状态使用独立轮询，前台事件不会取消已发出的读取。
 
-use agent_client_sdk::{Client, NotificationPage, ServiceStatus};
+use core_sdk::{Client, NotificationPage, ServiceStatus};
 use std::time::Duration;
 use tokio::{sync::mpsc, time::MissedTickBehavior};
 

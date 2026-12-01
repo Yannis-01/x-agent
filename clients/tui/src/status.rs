@@ -1,7 +1,7 @@
 //! 显式状态命令从服务读取已核验的备份和恢复数据。
 
 use crate::{Result, screen::Screen, stream::is_session_recovery_required};
-use agent_client_sdk::{BackupRecoveryReadiness, Client, ServiceStatus, SessionBackupStatus};
+use core_sdk::{BackupRecoveryReadiness, Client, ServiceStatus, SessionBackupStatus};
 use std::io::{self, Write};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
@@ -60,7 +60,7 @@ fn show_session_backup(
     backup: &SessionBackupStatus,
     mut line: impl FnMut(&str) -> io::Result<()>,
 ) -> io::Result<()> {
-    let position = |label, cursor: Option<&agent_contracts::EventCursor>| {
+    let position = |label, cursor: Option<&core_contracts::EventCursor>| {
         cursor.map_or_else(
             || format!("{label}未知"),
             |value| format!("{label} {}", value.sequence()),

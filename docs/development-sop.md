@@ -12,13 +12,13 @@
 
 先从第一性原理描述插件应有的职责、状态与资源所有权、依赖和生命周期，再核对当前 rust-cordis API 能否表达这些要求。保留长期设计目标，接口限制和临时方案分别记录。
 
-例如搜索工具应明确搜索根目录、忽略规则、结果上限和取消行为。返回搜索结果只是其中一项，模型调用参数、搜索范围和结果所属 Turn 也需要核对。
+例如，搜索工具应明确搜索根目录、忽略规则、结果上限和取消行为。返回搜索结果只是其中一项，模型调用参数、搜索范围和结果所属 Turn 也需要核对。
 
 完成条件：能够从场景判断功能是否正确，验收不依赖开发者口头解释。
 
 ## 2 确认代码归属和影响范围
 
-按[当前代码位置](developer-guide.md#2-当前代码放在哪里)定位已有行为，列出需要修改的能力实现、应用用例、契约、存储和客户端。先区分业务模块、crate、Plugin 和隔离进程，再决定是否增加新的边界。
+按[当前代码位置](developer-guide.md#2-当前代码放在哪里)定位已有行为，列出需要修改的能力实现、应用用例、契约、存储和客户端。先区分业务模块、crate、Plugin 和隔离进程，再决定是否增加新的边界。业务域按[八个领域](plugin-boundaries.md)选择，每个已交付 L2 唯一一个 crate；核对 `package.metadata.codeagent` 的 `domain`、`plugin_id` 和 `logical_plugins` 与目录及逻辑清单一致。公共端口和 Service 归 `crates/core/contracts/`，传输 DTO 归 `crates/core/wire/core-wire/`。
 
 新增工具时先检查当前固定 `TextOperation` 是否能表达需求。仅在普通工具目录注册不能完成生产接入；需要新增参数结构或操作类型时，把相关协议和接线变化纳入同一计划。
 
@@ -38,7 +38,9 @@
 
 ## 4 接入 Cordis 并验证生命周期
 
-`plugins/` 下的 Rust crate 在 `src/plugin.rs` 接入，较大适配拆进 `src/plugin/`，公共类型从 crate 根导出。按[原生接入步骤](developer-guide.md#32-原生插件接入步骤)实现配置准备、依赖声明、服务发布和资源清理。
+`crates/core/plugins/<业务域>/<L2>/` 下的 Rust crate 在 `src/plugin.rs` 接入，较大适配拆进 `src/plugin/`，公共类型从 crate 根导出。按[原生接入步骤](developer-guide.md#32-原生插件接入步骤)实现配置准备、依赖声明、服务发布和资源清理。
+
+按实际职责在 `src/descriptor.rs`、`src/plugin/factory.rs` 与 `tests/contract.rs` 维护 L2 描述符、工厂和归属验证；已有 L2 内的新模块沿用原有入口。
 
 采用 workaround 时，在相关适配代码旁标注跟进编号、原因和移除条件，验证其业务行为及资源清理。测试覆盖应有行为和已知失败场景，便于后续用框架正式能力替换实现。
 
@@ -65,13 +67,13 @@
 
 ## 6 执行提交检查和受影响专项
 
-先运行相关 crate 或测试套件。下面是工具插件生命周期套件的现有可执行示例，其他能力选择对应套件：
+先运行相关 crate 或测试套件。例如，工具插件的生命周期使用以下现有套件验证；其他能力选择对应套件：
 
 ```powershell
-cargo test --locked -p agent-plugins-tool --test plugin
+cargo test --locked -p codeagent-plugin-tool-execution --test plugin
 ```
 
-Rust 变更提交前，从仓库根目录逐条执行并检查退出码：
+Rust 变更提交前，先执行[目录、描述符、依赖边界和测试布局门禁](developer-guide.md#51-rust-提交基础门禁)，再从仓库根目录逐条执行并检查退出码：
 
 ```powershell
 python -B scripts/check_test_layout.py

@@ -1,0 +1,32 @@
+
+[ "package" ]
+"name" = "codeagent-plugin-core-primitives"
+"version" = "0.1.0"
+"edition" = "2024"
+
+[ "package"."metadata" ]
+
+[ "package"."metadata"."codeagent" ]
+"domain" = "infrastructure"
+"plugin_id" = "core_primitives"
+"logical_plugins" = ["core_primitives"]
+
+[ "dependencies" ]
+
+[ "dependencies"."core-services" ]
+"path" = "../../../contracts/core-services"
+
+[ "dependencies"."agent-runtime-activity" ]
+"path" = "../../../../common/runtime-activity"
+
+[ "dependencies"."cordis-plugin-sdk" ]
+"path" = "../../../../cordis/cordis-plugin-sdk"
+
+[ "dependencies"."core-contracts" ]
+"path" = "../../../contracts/core-contracts"
+
+[ "dev-dependencies" ]
+
+[ "dev-dependencies"."tokio" ]
+"version" = "1"
+"features" = ["macros", "rt", "time"]

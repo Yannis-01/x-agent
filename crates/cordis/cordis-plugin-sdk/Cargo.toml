@@ -1,0 +1,10 @@
+
+[ "package" ]
+"name" = "cordis-plugin-sdk"
+"version" = "0.1.0"
+"edition" = "2024"
+
+[ "dependencies" ]
+
+[ "dependencies"."cordis-rs" ]
+"path" = "../cordis-rs"

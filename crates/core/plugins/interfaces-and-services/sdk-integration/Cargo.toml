@@ -1,0 +1,46 @@
+
+[ "package" ]
+"version" = "0.1.0"
+"edition" = "2024"
+"name" = "codeagent-plugin-sdk-integration"
+
+[ "package"."metadata" ]
+
+[ "package"."metadata"."codeagent" ]
+"domain" = "interfaces-and-services"
+"plugin_id" = "sdk_integration"
+"logical_plugins" = ["sdk_integration"]
+"source_components" = ["agent-edge", "agent-notifications", "agent-events"]
+
+[ "dependencies" ]
+
+[ "dependencies"."agent-runtime-activity" ]
+"path" = "../../../../common/runtime-activity"
+
+[ "dependencies"."core-services" ]
+"path" = "../../../contracts/core-services"
+
+[ "dependencies"."axum" ]
+"version" = "0.8"
+"features" = ["ws"]
+
+[ "dependencies"."futures-util" ]
+"version" = "0.3"
+
+[ "dependencies"."tokio" ]
+"version" = "1"
+"features" = ["net", "macros", "io-util", "time", "rt"]
+
+[ "dependencies"."core-contracts" ]
+"path" = "../../../contracts/core-contracts"
+
+[ "dependencies"."cordis-plugin-sdk" ]
+"path" = "../../../../cordis/cordis-plugin-sdk"
+
+[ "dev-dependencies" ]
+
+[ "dev-dependencies"."tokio" ]
+"version" = "1"
+"features" = ["rt", "macros"]
+
+[ "build-dependencies" ]

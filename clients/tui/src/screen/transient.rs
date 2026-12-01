@@ -1,8 +1,8 @@
 //! 只投影当前连接的受限实时信号。助手正文仍从持久消息接口读取。
 
 use super::{Screen, TurnState, safe_line};
-use agent_client_sdk::Event;
-use agent_contracts::Durability;
+use core_contracts::Durability;
+use core_sdk::Event;
 use serde::Deserialize;
 use std::{
     collections::VecDeque,

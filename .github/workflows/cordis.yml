@@ -1,0 +1,69 @@
+name: Cordis native contracts
+on:
+  pull_request:
+  push:
+permissions:
+  contents: read
+jobs:
+  native:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - run: rustup update stable --no-self-update
+      - run: rustup component add clippy rustfmt
+      - run: cargo fmt --manifest-path scripts/rust_api_inventory/Cargo.toml -- --check
+      - run: cargo clippy --locked --manifest-path scripts/rust_api_inventory/Cargo.toml --all-targets -- -D warnings
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target/cordis-api-inventory
+      - run: python -B scripts/check_test_layout.py
+      - run: python -B scripts/check_cordis_layers.py
+      - run: python -B -m unittest discover -s scripts/tests -p 'test_cordis_*.py'
+      - name: Check the canonical HTML API reference
+        run: python -B scripts/cordis_api_audit/build_api_reference.py --check --work-dir tmp/cordis-api
+      - run: cargo test --locked -p cordis-rs --no-default-features
+      - run: cargo test --locked -p cordis-rs --all-features
+      - run: cargo test --locked -p cordis-loader -p cordis-hotplug -p cordis-plugin-example -p cordis-plugin-example-contracts --all-features
+      - name: Run the compiled plugin-author examples
+        run: cargo run --locked -p cordis-rs --example plugin_author --features timer,environment
+      - name: Run the Tutorial checkpoints
+        run: cargo run --locked -p cordis-rs --example cordis_tutorial -- all
+      - name: Run the Core Tutorial checkpoint
+        run: cargo run --locked -p codeagent-plugin-tool-execution --example codeagent_cordis_tutorial
+      - name: Check the native Tutorial host
+        run: cargo check --locked -p cordis-loader --example tutorial_host
+      - name: Verify real native plugin loading and HMR
+        run: python -B scripts/run_cordis_dev.py --package cordis-loader --example native_plugin_host --target-dir target/cordis-native -- tmp/cordis-native-check
+      - run: cargo clippy --locked -p cordis-rs -p cordis-plugin-sdk -p cordis-loader -p cordis-hotplug --all-targets --all-features -- -D warnings
+      - name: Upload temporary API diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cordis-api-${{ matrix.os }}
+          path: tmp/cordis-api/
+          if-no-files-found: ignore
+  pinned-ts-adapter:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: rustup update stable --no-self-update
+      - run: npm ci --prefix scripts/cordis_api_audit/oracle --ignore-scripts --no-audit --no-fund
+      - name: Verify the fixed TS adapter scenarios
+        run: |
+          mkdir -p tmp/cordis-checks
+          node scripts/cordis_api_audit/oracle/verify.mjs > tmp/cordis-checks/compat-v4.json
+      - name: Upload temporary comparison results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cordis-ts-comparison
+          path: tmp/cordis-checks/
+          if-no-files-found: ignore

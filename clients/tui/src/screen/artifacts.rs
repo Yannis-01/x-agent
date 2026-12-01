@@ -2,7 +2,7 @@
 
 use super::{Screen, safe_line};
 use crate::Result;
-use agent_client_sdk::Client;
+use core_sdk::Client;
 use std::io::Write;
 
 #[cfg(test)]

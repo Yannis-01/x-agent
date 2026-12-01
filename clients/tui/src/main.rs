@@ -10,9 +10,9 @@ mod screen;
 mod status;
 mod stream;
 
-use agent_client_sdk::{Client, ClientError};
-use agent_contracts::SessionId;
 use command::{Command, Startup};
+use core_contracts::SessionId;
+use core_sdk::{Client, ClientError};
 use screen::Screen;
 use std::{
     env,

@@ -8,8 +8,8 @@
 
 | 编号 | 决策 | 结论 | 依据 |
 |---|---|---|---|
-| ADR-001 | Runtime | 服务端启动入口与各运行插件直接依赖 `kernel/cordis-kernel/`。该包按自研最终态直接实现。当前生产依赖自研 `cordis-kernel` | 以独立公共接口约束生命周期、Service 收敛、Event 作用域和代次清理，由服务端组织全局关停 |
-| ADR-002 | 内建插件 | 可信内建 Rust 插件静态编译进服务端并直接由 `cordis-kernel` 托管。最小 Agent Kernel 可独立执行，`KernelPlugin` 接入运行时，可选插件通过接口替换或增强能力 | 保持可独立验证的执行循环、类型安全和部署控制 |
+| ADR-001 | Runtime | 服务端启动入口与各运行插件直接依赖 `crates/cordis/cordis-rs/`。该包按自研最终态直接实现。当前生产依赖自研 `cordis-rs` | 以独立公共接口约束生命周期、Service 收敛、Event 作用域和代次清理，由服务端组织全局关停 |
+| ADR-002 | 内建插件 | 可信内建 Rust 插件静态编译进服务端并直接由 `cordis-rs` 托管。最小 Agent Kernel 可独立执行，`KernelPlugin` 接入运行时，可选插件通过接口替换或增强能力 | 保持可独立验证的执行循环、类型安全和部署控制 |
 | ADR-003 | 第三方插件 | 优先使用独立 Worker 或 WASM | 支持独立发布和隔离 |
 | ADR-004 | 动态插件 | 可信内建 `PluginManagerPlugin` 由启动入口挂载，提供包校验、选版、路由、升级和回滚。Worker / WASI Host 同为 Cordis 插件 | 管理器随服务端发布，由运行时管理其生命周期。应用层为 Turn 固定能力版本，宿主隔离第三方代码 |
 | ADR-005 | 状态存储 | SessionStore、TaskStateStore、EventStore 由可信内建 Rust 插件提供 | 应用层负责状态机和恢复协调 |
@@ -17,7 +17,7 @@
 | ADR-007 | 消费端 | TUI、Web、Desktop、Welink、Pet 通过公开协议连接同一服务端 | 保持服务端执行事实唯一 |
 | ADR-008 | 事件 | Cordis Event 用于进程内通信，持久事实通过 EventStore 保存 | 区分运行时通信和恢复数据 |
 
-自研 Runtime 的职责与公共接口见 [cordis-kernel 运行时设计](plugin-runtime-architecture.md)。
+自研 Runtime 的职责与公共接口见 [cordis-rs 运行时设计](plugin-runtime-architecture.md)。
 
 ### 已确认决策
 
@@ -160,7 +160,7 @@
 
 ### 模块边界
 
-- 服务端运行模块是否直接使用 `cordis-kernel`，并明确其插件入口、公开 Service 和依赖就绪条件？
+- 服务端运行模块是否直接使用 `cordis-rs`，并明确其插件入口、公开 Service 和依赖就绪条件？
 - Kernel 执行核心能否独立完成纯文本 Turn？应用编排是否在 Turn 开始时选定并固定能力实现？
 - 是否通过 Service、Event 或公开协议接入？
 - 是否绕过 Policy、SessionStore/TaskStateStore/EventStore、Invocation Gateway 或插件管理器？
@@ -189,7 +189,7 @@
 ### 架构边界
 
 - 4+1 视图之间的组件、依赖和部署关系一致。
-- `cordis-kernel` 托管所有服务端运行插件。`PluginManagerPlugin` 管理包、版本和路由，Worker / WASI Host 管理第三方实例。依据运行时主设计检查生命周期、依赖和资源所有权。
+- `cordis-rs` 托管所有服务端运行插件。`PluginManagerPlugin` 管理包、版本和路由，Worker / WASI Host 管理第三方实例。依据运行时主设计检查生命周期、依赖和资源所有权。
 - 可信内建插件、WASM 和 Worker 的信任边界清晰。
 
 ### 数据和恢复
@@ -240,7 +240,7 @@
 
 #### 2. Rust 类型和错误映射
 
-需要对 `agent-contracts` 的具体类型、错误枚举、异步 Trait 边界、Protobuf 转换层和 JSON 错误映射完成编译级评审。
+需要对 `core-contracts` 的具体类型、错误枚举、异步 Trait 边界、Protobuf 转换层和 JSON 错误映射完成编译级评审。
 
 #### 3. SQLite 具体 DDL
 

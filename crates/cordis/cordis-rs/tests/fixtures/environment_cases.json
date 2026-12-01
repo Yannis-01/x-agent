@@ -1,0 +1,14 @@
+[
+  {"name":"quotes", "base":{}, "files":["EMPTY=\nSINGLE='hello # world'\nDOUBLE=\"one\\ntwo\\rthree\"\nTICK=`multi\nline`\nexport URL=https://example.test/a#comment\nCOLON: value\n"]},
+  {"name":"file_order", "base":{}, "files":["A=one\nB=$A\n", "A=two\nC=$B\n", "A=three\n", "A=four\nD=$A\n"]},
+  {"name":"process_precedence", "base":{"A":"host", "EMPTY":"", "KEEP":"kept"}, "files":["A=file\nEMPTY=file\nB=$A\nC=${EMPTY:-fallback}\n"]},
+  {"name":"progressive", "base":{}, "files":["FORWARD=$LATER\nLATER=late\nBACK=$LATER\nSELF=${SELF:-fallback}\nCYCLE=$CYCLE\n"]},
+  {"name":"operators", "base":{"SET":"value", "EMPTY":""}, "files":["A=${SET:-default}\nB=${MISSING:-default}\nC=${EMPTY-default}\nD=${SET:+yes}\nE=${EMPTY+yes}\nF=${MISSING:+yes}\nG=${SET+ok}\nH=${MISSING-no}\n"]},
+  {"name":"escapes", "base":{"BASE":"expanded"}, "files":["LITERAL=\\$BASE\nBRACED=\\${BASE}\nEXPANDED=$BASE\nDOLLARS=$$BASE\n"]},
+  {"name":"nested", "base":{"BASE":"yes"}, "files":["A=${MISSING:-${BASE}}\nB=${MISSING:-${OTHER:-fallback}}\nC=${BASE:+${BASE}}\n"]},
+  {"name":"numeric_order", "base":{}, "files":["2=$1\n1=one\nVALUE=${2}\n"]},
+  {"name":"unicode", "base":{}, "files":["\ufeffNAME=中文\r\n\u00a0VALUE = '  保留空格  '\r\nLINE=值\rNEXT=下一行\n"]},
+  {"name":"duplicates", "base":{}, "files":["A=one\nA=two\nB=$A\n", "A=three\nC=$B\n"]},
+  {"name":"invalid_lines", "base":{}, "files":["not an assignment\n# comment\nVALID=ok\nSECOND = yes # comment\n"]},
+  {"name":"host_literal", "base":{"A":"$LITERAL", "LITERAL":"should-not-replace"}, "files":["A=file\nB=$A\n"]}
+]

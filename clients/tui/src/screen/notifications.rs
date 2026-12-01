@@ -2,7 +2,7 @@
 
 use super::{Screen, safe_line};
 use crate::{Result, command::request_id};
-use agent_client_sdk::{
+use core_sdk::{
     Client, ClientError, InboxNotification, NotificationAcknowledgement, NotificationPage,
     ServiceStatus,
 };

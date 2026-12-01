@@ -6,7 +6,7 @@ use crate::{
     command::request_id,
     stream::{is_session_recovery_required, requires_recovery},
 };
-use agent_client_sdk::{Client, ClientError, Event, SessionLifecycleCommand, SessionSnapshot};
+use core_sdk::{Client, ClientError, Event, SessionLifecycleCommand, SessionSnapshot};
 use std::io::{self, Write};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 

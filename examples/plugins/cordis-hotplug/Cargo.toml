@@ -1,0 +1,27 @@
+
+[ "package" ]
+"name" = "cordis-hotplug"
+"version" = "0.1.0"
+"edition" = "2024"
+"publish" = false
+
+[ "dependencies" ]
+"axum" = "0.8"
+"serde_json" = "1"
+
+[ "dependencies"."cordis-rs" ]
+"path" = "../../../crates/cordis/cordis-rs"
+
+[ "dependencies"."serde" ]
+"version" = "1"
+"features" = ["derive"]
+
+[ "dependencies"."tokio" ]
+"version" = "1"
+"features" = ["macros", "rt-multi-thread", "net", "sync", "time", "signal"]
+
+[ "dev-dependencies" ]
+
+[ "dev-dependencies"."tower" ]
+"version" = "0.5"
+"features" = ["util"]

@@ -6,7 +6,7 @@
 
 本文依赖以下稳定契约。
 
-- Cordis 管理进程内 Plugin、Fiber、Service、Event 和 generation 资源。运行模块直接使用自研 `cordis-kernel`。
+- Cordis 管理进程内 Plugin、Fiber、Service、Event 和 generation 资源。运行模块直接使用自研 `cordis-rs`。
 - 应用层拥有 Turn、Session、恢复、审批和插件版本路由。
 - `PluginManagerPlugin` 负责包、Manifest、签名、版本、路由和回滚。Worker / WASI Host 负责实例、隔离、健康与清理。
 - Policy、SessionStore、TaskStateStore、EventStore、核心 Kernel 和签名校验首版只使用可信内建 Rust 插件。
@@ -16,17 +16,17 @@
 
 | 组件 | 责任 | 权威状态 |
 |---|---|---|
-| `agent-plugin-manager` | 发现、安装、验证、依赖解析、路由、排空、撤销、升级和回滚。目标 `PluginManagerPlugin` 随服务端启动并发布管理和路由 Service | Plugin Catalog、Route Table、Health Window |
-| `agent-worker-host` | 本机 Worker IPC、协议握手、调用、取消、健康和故障观测 | Worker 会话、调用状态 |
-| `agent-wasm-host` | Wasmtime 模块与组件装配、调用、资源限制和健康探测 | WASM / WASI 实例、资源状态 |
-| `agent-executor` | 衔接受控执行调用，处理本机 Worker 进程创建、隔离资源、终止与回收 | 进程句柄、执行租约 |
-| `cordis-kernel` | 目标运行时直接托管可信内建插件，包括管理器和宿主 | Plugin / Fiber、Service、Event、代次资源 |
+| `codeagent-plugin-extension-management` | 发现、安装、验证、依赖解析、路由、排空、撤销、升级和回滚。目标 `PluginManagerPlugin` 随服务端启动并发布管理和路由 Service | Plugin Catalog、Route Table、Health Window |
+| `codeagent-plugin-sandbox-isolation` | 本机 Worker IPC、协议握手、调用、取消、健康和故障观测 | Worker 会话、调用状态 |
+| `codeagent-plugin-sandbox-isolation` | Wasmtime 模块与组件装配、调用、资源限制和健康探测 | WASM / WASI 实例、资源状态 |
+| `codeagent-plugin-sandbox-isolation` | 衔接受控执行调用，处理本机 Worker 进程创建、隔离资源、终止与回收 | 进程句柄、执行租约 |
+| `cordis-rs` | 目标运行时直接托管可信内建插件，包括管理器和宿主 | Plugin / Fiber、Service、Event、代次资源 |
 | Application Coordinator | Turn 固定插件版本、调用账本、恢复、审批和多端控制 | Session、Turn、Invocation Ledger |
 | Capability Gateway | 统一执行鉴权、Schema 校验、Policy、预算、deadline、取消和审计 | Invocation Decision |
 | Security Service | Secret 引用、令牌、签名信任根、审计脱敏 | Secret Reference、Audit Record |
 | Operations Controller | 维护模式、备份、恢复、健康、告警和状态面板 | Maintenance State、Backup Report |
 
-设计中的 `agent-plugin-host` 是逻辑职责名称，由 `agent-worker-host`、`agent-executor` 和 `agent-wasm-host` 共同承担。当前 Worker 本机 IPC 使用版本化协议交互，WASM 和 WASI 能力由独立的 Wasmtime 宿主装配。
+设计中的 `agent-plugin-host` 是逻辑职责名称，由 `codeagent-plugin-sandbox-isolation`、`codeagent-plugin-sandbox-isolation` 和 `codeagent-plugin-sandbox-isolation` 共同承担。当前 Worker 本机 IPC 使用版本化协议交互，WASM 和 WASI 能力由独立的 Wasmtime 宿主装配。
 
 应用层不得直接修改 Cordis Registry。插件不得直接访问 SQLite、路由表或其他插件的私有状态。
 

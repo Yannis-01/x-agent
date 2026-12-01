@@ -1,0 +1,27 @@
+
+[ "package" ]
+"name" = "codeagent-tutorial-greet-tool"
+"version" = "0.1.0"
+"edition" = "2024"
+"publish" = false
+
+[ "dependencies" ]
+
+[ "dependencies"."codeagent-plugin-tool-execution" ]
+"path" = "../../../../crates/core/plugins/tools-and-extensions/tool-execution"
+
+[ "dependencies"."cordis-rs" ]
+"path" = "../../../../crates/cordis/cordis-rs"
+
+[ "dependencies"."serde" ]
+"version" = "1"
+"features" = ["derive"]
+
+[ "dependencies"."serde_json" ]
+"version" = "1"
+
+[ "dev-dependencies" ]
+
+[ "dev-dependencies"."tokio" ]
+"version" = "1"
+"features" = ["macros", "rt"]

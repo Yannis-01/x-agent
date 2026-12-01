@@ -1,0 +1,27 @@
+[analysis]
+source_scope = "auto"
+aggregation = "physical"
+
+[thresholds]
+huge_file_lines = 2500
+huge_function_lines = 300
+huge_complexity = 50
+duplication_min_lines = 10
+duplication_max_findings = 20
+
+[rules]
+duplication_findings = "top"
+unsafe_usage = false
+unknown_policy = "fail"
+blocking_severities = ["error"]
+blocking_rules = []
+
+[quality_targets]
+item_target = "none"
+max_average_file_lines = 550
+max_average_function_lines = 30
+max_average_cyclomatic = 5
+max_code_duplication_ratio = 0.15
+max_file_duplication_ratio = 0.04
+max_unsafe_density = 0.10
+disabled_targets = []

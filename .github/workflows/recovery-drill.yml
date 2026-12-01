@@ -12,11 +12,9 @@ on:
       - 'app/**'
       - 'plugins/**'
       - 'kernel/**'
-      - 'clients/agent-client-sdk/**'
-      - 'clients/agent-local-credentials/**'
+      - 'crates/core/contracts/core-sdk/**'
+      - 'commons/**'
       - 'migrations/**'
-      - 'proto/**'
-      - 'schemas/**'
       - 'scripts/**'
   push:
     branches: [main, master]

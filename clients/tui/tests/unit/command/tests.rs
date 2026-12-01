@@ -1,5 +1,5 @@
 use super::{Command, Startup};
-use agent_contracts::ApprovalDecisionKind;
+use core_contracts::ApprovalDecisionKind;
 
 #[test]
 fn maintenance_is_a_separate_sessionless_entry_point() {

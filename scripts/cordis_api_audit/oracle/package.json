@@ -1,0 +1,10 @@
+{
+  "name": "codeagent-cordis-v4-oracle",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@deepseek-ai/cordis": "4.0.5",
+    "dotenv": "17.4.2",
+    "dotenv-expand": "13.0.0"
+  }
+}

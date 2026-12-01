@@ -1,0 +1,40 @@
+
+[ "package" ]
+"name" = "codeagent-plugin-memory-management"
+"version" = "0.1.0"
+"edition" = "2024"
+"license" = "MIT"
+
+[ "package"."metadata" ]
+
+[ "package"."metadata"."codeagent" ]
+"domain" = "context-management"
+"plugin_id" = "memory_management"
+"logical_plugins" = ["memory_management"]
+"source_components" = ["agent-plugins-memory"]
+
+[ "dependencies" ]
+
+[ "dependencies"."core-contracts" ]
+"path" = "../../../contracts/core-contracts"
+
+[ "dependencies"."core-services" ]
+"path" = "../../../contracts/core-services"
+
+[ "dependencies"."thiserror" ]
+"version" = "2"
+
+[ "dependencies"."cordis-plugin-sdk" ]
+"path" = "../../../../cordis/cordis-plugin-sdk"
+
+[ "dev-dependencies" ]
+
+[ "dev-dependencies"."codeagent-plugin-session-management" ]
+"path" = "../session-management"
+
+[ "dev-dependencies"."tokio" ]
+"version" = "1"
+"features" = ["macros", "rt", "time"]
+
+[ "dev-dependencies"."tempfile" ]
+"version" = "3"

@@ -1,0 +1,77 @@
+
+[ "package" ]
+"version" = "0.1.0"
+"edition" = "2024"
+"name" = "codeagent-plugin-agent-runtime"
+
+[ "package"."metadata" ]
+
+[ "package"."metadata"."codeagent" ]
+"domain" = "execution-and-scheduling"
+"plugin_id" = "agent_runtime"
+"logical_plugins" = ["agent_runtime"]
+"source_components" = ["agent-effects", "agent-loop", "agent-app", "agent-recovery"]
+
+[ "dependencies" ]
+
+[ "dependencies"."core-contracts" ]
+"path" = "../../../contracts/core-contracts"
+
+[ "dependencies"."core-services" ]
+"path" = "../../../contracts/core-services"
+
+[ "dependencies"."futures-util" ]
+"version" = "0.3"
+
+[ "dependencies"."getrandom" ]
+"version" = "0.4"
+
+[ "dependencies"."hex" ]
+"version" = "0.4"
+
+[ "dependencies"."serde_json" ]
+"version" = "1"
+
+[ "dependencies"."sha2" ]
+"version" = "0.10"
+
+[ "dependencies"."tokio" ]
+"version" = "1"
+"features" = ["macros", "rt", "sync", "time"]
+
+[ "dependencies"."ed25519-dalek" ]
+"version" = "2.2"
+
+[ "dependencies"."serde" ]
+"version" = "1"
+"features" = ["derive"]
+
+[ "dependencies"."thiserror" ]
+"version" = "2"
+
+[ "dependencies"."cordis-plugin-sdk" ]
+"path" = "../../../../cordis/cordis-plugin-sdk"
+
+[ "dev-dependencies" ]
+
+[ "dev-dependencies"."codeagent-plugin-session-management" ]
+"path" = "../../context-management/session-management"
+
+[ "dev-dependencies"."codeagent-plugin-authorization-and-approval" ]
+"path" = "../../agent-permissions-and-security/authorization-and-approval"
+
+[ "dev-dependencies"."tempfile" ]
+"version" = "3"
+
+[ "dev-dependencies"."tokio" ]
+"version" = "1"
+"features" = ["macros", "rt", "rt-multi-thread", "sync", "test-util"]
+
+[ "dev-dependencies"."rusqlite" ]
+"version" = "0.32"
+
+[ "build-dependencies" ]
+
+[ "features" ]
+"default" = ["cordis"]
+"cordis" = []

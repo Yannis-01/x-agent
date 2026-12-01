@@ -12,8 +12,8 @@ from release_assets import MAX_METADATA, ReleaseError, executable_names, package
 
 ROOT = Path(__file__).resolve().parents[1]
 TARGET_PACKAGES = {
-    "codeagent-server": "agent-server",
-    "codeagent-client": "agent-client-sdk",
+    "codeagent-server": "codeagent-core",
+    "codeagent-client": "core-sdk",
     "codeagent-tui": "agent-client-tui",
 }
 
@@ -97,8 +97,16 @@ def source_assets(allow_dirty):
     if allow_dirty:
         listing.extend(("--others", "--exclude-standard"))
     names = command_output(*listing, "--", "Cargo.lock", "docs/operations-and-delivery.md",
-                           "migrations", "proto/codeagent/v1", "schemas/codeagent/v1").split("\0")
-    return {name: ROOT / name for name in names if resource_name(name)}
+                           "migrations", "contracts/proto/codeagent/v1", "contracts/schemas/codeagent/v1").split("\0")
+    assets = {}
+    for name in names:
+        # Repository ownership changed; published archive paths stay compatible.
+        archive_name = name.removeprefix("contracts/") if name.startswith(
+            ("contracts/proto/", "contracts/schemas/")
+        ) else name
+        if resource_name(archive_name):
+            assets[archive_name] = ROOT / name
+    return assets
 
 
 def source_state():
@@ -112,7 +120,7 @@ def build(output, roots_path, offline=False, allow_dirty=False):
     if status and not allow_dirty:
         raise ReleaseError("release build requires a clean Git worktree; use --allow-dirty for a local fixture")
     rustc, target = native_identity()
-    with (ROOT / "app/agent-server/Cargo.toml").open("rb") as source:
+    with (ROOT / "crates/core/bootstrap/Cargo.toml").open("rb") as source:
         version = tomllib.load(source)["package"]["version"]
     with reader(roots_path) as source:
         roots = public_roots(source.read(MAX_METADATA + 1))

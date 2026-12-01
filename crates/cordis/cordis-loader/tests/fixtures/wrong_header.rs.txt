@@ -1,0 +1,6 @@
+#[repr(C)]
+pub struct Header {version:u32,bytes:u32,build:[u8;32],runtime:usize,types:u64,factory:usize}
+#[unsafe(no_mangle)]
+pub extern "C" fn cordis_plugin_module_v1()->Header {
+    Header {version:1,bytes:std::mem::size_of::<Header>() as u32,build:[0;32],runtime:0,types:0,factory:1}
+}

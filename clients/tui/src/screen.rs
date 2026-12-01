@@ -7,8 +7,8 @@ mod notifications;
 mod submission;
 mod transient;
 
-use agent_client_sdk::{Client, Event, SessionSnapshot};
-use agent_contracts::{Durability, SessionId, SubmitTurn};
+use core_contracts::{Durability, SessionId, SubmitTurn};
+use core_sdk::{Client, Event, SessionSnapshot};
 pub(crate) use lifecycle::Action as SessionLifecycleAction;
 use serde::Deserialize;
 use std::{

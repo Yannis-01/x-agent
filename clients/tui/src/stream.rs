@@ -1,10 +1,10 @@
 //! 从认证的公开事件流读取并续订会话事件。
 
-use agent_client_sdk::{
+use core_contracts::{EventCursor, SessionId};
+use core_sdk::{
     Client, ClientError, Event, EventSubscription, ResumedSubscription, SessionRecoveryState,
     SessionSnapshot, SubscriptionTransport,
 };
-use agent_contracts::{EventCursor, SessionId};
 use std::{future::Future, net::SocketAddr, time::Duration};
 use tokio::{sync::mpsc, time::sleep};
 

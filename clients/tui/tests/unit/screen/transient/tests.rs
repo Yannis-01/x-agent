@@ -1,5 +1,5 @@
 use super::*;
-use agent_contracts::SessionId;
+use core_contracts::SessionId;
 use serde_json::{Value, json};
 
 fn frame(kind: &str, sequence: i64, payload: Value) -> Event {
