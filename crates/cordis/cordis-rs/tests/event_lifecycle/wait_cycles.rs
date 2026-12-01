@@ -32,38 +32,36 @@ impl Plugin for WaitingListener {
         InjectSpec::default()
     }
 
-    async fn apply(&self, ctx: ApplyContext, _: &Self::Input) -> Result<(), Self::ApplyError> {
+    async fn apply(&self, ctx: PluginRunContext, _: &Self::Input) -> Result<(), Self::ApplyError> {
         let state = self.0.clone();
-        let listener = ctx.listen(
-            ListenerOptions::global(),
-            Listener::<Signal>::observer(move |listener, _| {
-                let state = state.clone();
-                async move {
-                    if state.wait_after_withdrawal {
-                        state.observer_waiting.notify_one();
-                        listener.cancelled().await;
-                    }
-                    let target = state.target.lock().unwrap().clone().unwrap();
-                    let mut wait = std::pin::pin!(target.wait_state(u64::MAX));
-                    let result = poll_fn(|cx| {
-                        let result = wait.as_mut().poll(cx);
-                        if result.is_pending() {
-                            state.observer_waiting.notify_one();
-                        }
-                        result
-                    })
-                    .await;
-                    match result {
-                        Err(LifecycleError::RecursiveWait) => {
-                            state.observer_rejected.store(true, Ordering::Release);
-                        }
-                        Ok(snapshot) => assert_eq!(snapshot.state, FiberState::Disposed),
-                        Err(error) => panic!("{error:?}"),
-                    }
-                    Ok(())
+        let listener = ctx.on(Listener::<Signal>::observer(move |listener, _| {
+            let state = state.clone();
+            async move {
+                if state.wait_after_withdrawal {
+                    state.observer_waiting.notify_one();
+                    listener.cancelled().await;
                 }
-            }),
-        )?;
+                let target = state.target.lock().unwrap().clone().unwrap();
+                let mut wait = std::pin::pin!(target.wait_state(u64::MAX));
+                let result = poll_fn(|cx| {
+                    let result = wait.as_mut().poll(cx);
+                    if result.is_pending() {
+                        state.observer_waiting.notify_one();
+                    }
+                    result
+                })
+                .await;
+                match result {
+                    Err(LifecycleError::RecursiveWait) => {
+                        state.observer_rejected.store(true, Ordering::Release);
+                    }
+                    Ok(snapshot) => assert_eq!(snapshot.state, FiberState::Disposed),
+                    Err(error) => panic!("{error:?}"),
+                }
+                Ok(())
+            }
+        })
+        .options(ListenerOptions::global()))?;
         *self.0.listener.lock().unwrap() = Some(listener);
         Ok(())
     }
@@ -89,10 +87,10 @@ impl Plugin for DisposingOnClose {
         InjectSpec::default()
     }
 
-    async fn apply(&self, ctx: ApplyContext, _: &Self::Input) -> Result<(), Self::ApplyError> {
+    async fn apply(&self, ctx: PluginRunContext, _: &Self::Input) -> Result<(), Self::ApplyError> {
         let state = self.0.clone();
         let listener = state.listener.lock().unwrap().clone().unwrap();
-        ctx.effect(move || async move {
+        ctx.defer("effect", move || async move {
             if let Err(error) = listener.dispose().await {
                 assert!(matches!(error.kind(), CleanupFailureKind::RecursiveWait));
                 state.cleanup_rejected.store(true, Ordering::Release);
@@ -130,7 +128,10 @@ async fn assert_listener_wait_cycle(wait_after_withdrawal: bool) {
         .unwrap();
     *state.target.lock().unwrap() = Some(target.clone());
 
-    let emit = tokio::spawn(async move { root.emit::<Signal>(Routing::Global, 0).await });
+    let emit = tokio::spawn(async move {
+        root.notify_serial::<Signal>(EventRouting::GlobalOnly, 0)
+            .await
+    });
     timeout(Duration::from_secs(1), state.observer_waiting.notified())
         .await
         .unwrap();
@@ -177,26 +178,24 @@ impl Plugin for RecursiveListener {
         InjectSpec::default()
     }
 
-    async fn apply(&self, ctx: ApplyContext, _: &Self::Input) -> Result<(), Self::ApplyError> {
+    async fn apply(&self, ctx: PluginRunContext, _: &Self::Input) -> Result<(), Self::ApplyError> {
         let emitter = self.emitter.clone();
         let observed = self.observed.clone();
-        ctx.listen(
-            ListenerOptions::global(),
-            Listener::<Signal>::observer(move |_, remaining| {
-                let emitter = emitter.clone();
-                let observed = observed.clone();
-                async move {
-                    observed.fetch_add(1, Ordering::AcqRel);
-                    if remaining != 0 {
-                        emitter
-                            .emit::<Signal>(Routing::Global, remaining - 1)
-                            .await
-                            .map_err(CallbackError::with_source)?;
-                    }
-                    Ok(())
+        ctx.on(Listener::<Signal>::observer(move |_, remaining| {
+            let emitter = emitter.clone();
+            let observed = observed.clone();
+            async move {
+                observed.fetch_add(1, Ordering::AcqRel);
+                if remaining != 0 {
+                    emitter
+                        .notify_serial::<Signal>(EventRouting::GlobalOnly, remaining - 1)
+                        .await
+                        .map_err(CallbackError::with_source)?;
                 }
-            }),
-        )?;
+                Ok(())
+            }
+        })
+        .options(ListenerOptions::global()))?;
         Ok(())
     }
 }
@@ -221,7 +220,7 @@ async fn recursive_dispatch_to_same_occurrence_still_runs_distinct_callbacks() {
         .unwrap();
     timeout(
         Duration::from_secs(1),
-        root.emit::<Signal>(Routing::Global, 3),
+        root.notify_serial::<Signal>(EventRouting::GlobalOnly, 3),
     )
     .await
     .unwrap()

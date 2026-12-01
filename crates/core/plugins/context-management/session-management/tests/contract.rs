@@ -1,5 +1,5 @@
 //! Wrong-owner construction is rejected before prepare can perform any work.
-use cordis_plugin_sdk::{ApplyContext, InjectSpec, Plugin, Runtime};
+use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, Runtime};
 use std::{convert::Infallible, io};
 struct Foreign;
 impl Plugin for Foreign {
@@ -16,7 +16,7 @@ impl Plugin for Foreign {
     fn inject(&self, _: &()) -> InjectSpec {
         InjectSpec::none()
     }
-    async fn apply(&self, _: ApplyContext, _: &()) -> Result<(), io::Error> {
+    async fn apply(&self, _: PluginRunContext, _: &()) -> Result<(), io::Error> {
         panic!("foreign component must not be applied")
     }
 }

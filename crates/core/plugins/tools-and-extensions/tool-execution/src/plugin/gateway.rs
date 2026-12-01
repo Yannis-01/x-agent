@@ -1,7 +1,7 @@
 //! 将可信工具门禁绑定到 Cordis 运行代次。
 
 use cordis_plugin_sdk::{
-    ApplyContext, GenerationCancellation, InjectSpec, Plugin, ResourceError, Service,
+    GenerationCancellation, InjectSpec, Plugin, PluginRunContext, ResourceError, Service,
 };
 use core_contracts::{ApprovalCapability, Budget, KernelTextGateway, TextToolCall};
 use core_contracts::{ApprovalId, CallContext, ErrorCategory};
@@ -40,7 +40,11 @@ impl<G: KernelTextGateway + 'static> Plugin for ToolGatewayPlugin<G> {
         InjectSpec::none()
     }
 
-    async fn apply(&self, context: ApplyContext, gateway: &Arc<G>) -> Result<(), ResourceError> {
+    async fn apply(
+        &self,
+        context: PluginRunContext,
+        gateway: &Arc<G>,
+    ) -> Result<(), ResourceError> {
         context.provide(Arc::new(ToolGatewayService::new(ManagedGateway {
             gateway: gateway.clone(),
             generation: context.cancellation(),

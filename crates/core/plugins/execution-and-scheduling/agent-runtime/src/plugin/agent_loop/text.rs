@@ -4,7 +4,7 @@ use crate::codeagent_plugin_agent_runtime::agent_loop::{
     EmptyToolGateway, Kernel, KernelModelProvider, KernelUnavailable,
 };
 use cordis_plugin_sdk::{
-    ApplyContext, GenerationCancellation, InjectSpec, Plugin, ResourceError, Service,
+    GenerationCancellation, InjectSpec, Plugin, PluginRunContext, ResourceError, Service,
 };
 use std::{convert::Infallible, sync::Arc};
 
@@ -48,7 +48,7 @@ impl Plugin for TextKernelPlugin {
         InjectSpec::none()
     }
 
-    async fn apply(&self, context: ApplyContext, (): &()) -> Result<(), ResourceError> {
+    async fn apply(&self, context: PluginRunContext, (): &()) -> Result<(), ResourceError> {
         context.provide(Arc::new(TextKernelService {
             generation: context.cancellation(),
         }))?;

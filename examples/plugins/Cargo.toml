@@ -13,6 +13,7 @@
 [[ "example" ]]
 "name" = "events"
 "path" = "lifecycle/events/main.rs"
+"test" = true
 
 [[ "example" ]]
 "name" = "dependency-chain"

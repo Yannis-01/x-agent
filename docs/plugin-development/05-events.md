@@ -6,12 +6,12 @@
 
 ## 完整示例
 
-`plugin.rs`?
+`plugin.rs`：
 
 ```rust
 use cordis_rs::{
-    ApplyContext, Context, DispatchError, Event, InjectSpec, Listener, ListenerOptions, Plugin,
-    ResourceError, Routing, Service,
+    Context, DispatchError, Event, InjectSpec, Listener, ListenerOptions, Plugin, PluginRunContext,
+    ResourceError, Service,
 };
 use std::{
     convert::Infallible,
@@ -36,16 +36,16 @@ impl Service for TickSource {
 
 impl TickSource {
     pub async fn emit(&self, context: &Context, value: usize) -> Result<(), DispatchError> {
-        context.emit::<Tick>(Routing::Global, value).await?;
+        context.emit::<Tick>(value)?;
         Ok(())
     }
 
     pub fn listen(
         &self,
-        context: &ApplyContext,
+        context: &PluginRunContext,
         listener: Listener<Tick>,
     ) -> Result<(), ResourceError> {
-        context.listen(ListenerOptions::global(), listener)?;
+        context.on(listener.options(ListenerOptions::global()))?;
         Ok(())
     }
 }
@@ -67,7 +67,11 @@ impl Plugin for EventsPlugin {
         InjectSpec::none()
     }
 
-    async fn apply(&self, ctx: ApplyContext, counter: &Self::Input) -> Result<(), ResourceError> {
+    async fn apply(
+        &self,
+        ctx: PluginRunContext,
+        counter: &Self::Input,
+    ) -> Result<(), ResourceError> {
         let counter = counter.clone();
         let source = Arc::new(TickSource);
         source.listen(
@@ -86,12 +90,12 @@ impl Plugin for EventsPlugin {
 }
 ```
 
-`main.rs`?
+`main.rs`：
 
 ```rust
 mod plugin;
 
-use cordis_rs::{PreparedPlugin, Routing, Runtime};
+use cordis_rs::{Runtime};
 use plugin::{EventsPlugin, Tick, TickSource};
 use std::sync::{
     Arc,
@@ -103,9 +107,8 @@ async fn main() {
     let runtime = Runtime::new(tokio::runtime::Handle::current());
     let ctx = runtime.context();
     let counter = Arc::new(AtomicUsize::new(0));
-    let plugin = PreparedPlugin::prepare(EventsPlugin, counter.clone()).unwrap();
-    let fiber = ctx.spawn(plugin).await.unwrap();
-    ctx.try_service::<TickSource>()
+    let fiber = ctx.plugin(EventsPlugin, counter.clone()).await.unwrap();
+    ctx.lookup_service::<TickSource>()
         .unwrap()
         .emit(&ctx, 2)
         .await
@@ -114,8 +117,8 @@ async fn main() {
     println!("active: 2");
 
     fiber.dispose().await.unwrap();
-    assert!(ctx.try_service::<TickSource>().is_err());
-    ctx.emit::<Tick>(Routing::Global, 3).await.unwrap();
+    assert!(ctx.lookup_service::<TickSource>().is_err());
+    ctx.parallel::<Tick>(3).await.unwrap();
     assert_eq!(counter.load(Ordering::SeqCst), 2);
     println!("disposed: 2");
 }
@@ -123,6 +126,6 @@ async fn main() {
 
 ## 运行与验收
 
-在仓库根目录执行 `cargo run --locked -p codeagent-plugin-tutorial --example events`。预期依次输出 `active: 2` 和 `disposed: 2`。插件在 `apply` 用 `ctx.listen` 注册观察者，调用方用 `emit` 发送 `2`；卸载后再发送 `3`，计数不变，证明监听已撤回。
+在仓库根目录执行 `cargo run --locked -p codeagent-plugin-tutorial --example events`。预期依次输出 `active: 2` 和 `disposed: 2`。插件在 `apply` 用 `ctx.on(listener.options(...))` 注册监听，调用方用 `emit` 发送 `2`；卸载后再发送 `3`，计数不变，证明监听已撤回。
 
 全局监听仅方便示例。生产中应根据事件作用域选择路由，不能用监听器替代工具审批。自行启动的任务也不会自动随监听器清理。

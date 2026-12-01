@@ -1,6 +1,6 @@
 //! One command table for direct startup and injected CLI consumers.
 use cordis_plugin_sdk::{
-    ApplyContext, GenerationCancellation, InjectSpec, Plugin, ResourceError, Service,
+    GenerationCancellation, InjectSpec, Plugin, PluginRunContext, ResourceError, Service,
 };
 use core_contracts::runtime_diagnostics::CoreCliCommand;
 use core_services::{CliCommandsBackend, CliCommandsService};
@@ -42,7 +42,7 @@ impl Plugin for CliIntegrationPlugin {
     fn inject(&self, _: &()) -> InjectSpec {
         InjectSpec::none()
     }
-    async fn apply(&self, ctx: ApplyContext, _: &()) -> Result<(), ResourceError> {
+    async fn apply(&self, ctx: PluginRunContext, _: &()) -> Result<(), ResourceError> {
         ctx.provide(Arc::new(CliCommandsService::new(Commands(
             ctx.cancellation(),
         ))))?;

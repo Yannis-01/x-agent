@@ -1,6 +1,6 @@
 //! Translate accepted file changes into notifications for active workspace bindings.
 use cordis_plugin_sdk::{
-    ApplyContext, InjectSpec, Listener, ListenerOptions, Plugin, ResourceError, Service,
+    InjectSpec, Listener, ListenerOptions, Plugin, PluginRunContext, ResourceError, Service,
 };
 use core_contracts::settings::WorkspaceHandle;
 use core_services::base::{
@@ -80,24 +80,25 @@ impl Plugin for WorkspaceChangesPlugin {
     fn inject(&self, _: &()) -> InjectSpec {
         InjectSpec::none().require::<SettingsProvider>()
     }
-    async fn apply(&self, ctx: ApplyContext, _: &()) -> Result<(), Self::ApplyError> {
+    async fn apply(&self, ctx: PluginRunContext, _: &()) -> Result<(), Self::ApplyError> {
         let state = Arc::new(WorkspaceChanges::default());
         ctx.provide(state.clone())?;
         let listener = state.clone();
-        ctx.listen(
-            ListenerOptions::global(),
-            Listener::<ConfigChanged>::observer(move |_, change| {
-                let listener = listener.clone();
-                async move {
-                    listener.changed(&change);
-                    Ok(())
-                }
-            }),
+        ctx.on(Listener::<ConfigChanged>::observer(move |_, change| {
+            let listener = listener.clone();
+            async move {
+                listener.changed(&change);
+                Ok(())
+            }
+        })
+        .options(ListenerOptions::global()))?;
+        ctx.defer(
+            "close workspace settings subscriptions",
+            move || async move {
+                state.0.lock().unwrap_or_else(|e| e.into_inner()).clear();
+                Ok::<_, Infallible>(())
+            },
         )?;
-        ctx.effect(move || async move {
-            state.0.lock().unwrap_or_else(|e| e.into_inner()).clear();
-            Ok::<_, Infallible>(())
-        })?;
         Ok(())
     }
 }

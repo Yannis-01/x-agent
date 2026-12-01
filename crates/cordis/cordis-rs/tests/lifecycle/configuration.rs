@@ -1,5 +1,5 @@
 use cordis_rs::{
-    ApplyContext, FiberHandle, FiberState, InjectSpec, LifecycleError, Plugin, PreparedPlugin,
+    FiberHandle, FiberState, InjectSpec, LifecycleError, Plugin, PluginRunContext, PreparedPlugin,
     Runtime,
 };
 use std::{
@@ -40,7 +40,7 @@ impl Plugin for Configurable {
         InjectSpec::default()
     }
 
-    async fn apply(&self, ctx: ApplyContext, valid: &bool) -> Result<(), io::Error> {
+    async fn apply(&self, ctx: PluginRunContext, valid: &bool) -> Result<(), io::Error> {
         self.attempts.fetch_add(1, Ordering::SeqCst);
         if !valid {
             return Err(io::Error::other("测试配置的 apply 失败"));
@@ -83,8 +83,8 @@ async fn config_veto_preserves_state_and_committed_failed_input_is_not_retried_i
 
     let denied = handle.prepare_update::<Configurable>(false).unwrap();
     assert!(matches!(
-        handle.update(denied).await,
-        Err(LifecycleError::UpdateDenied(_))
+        handle.update_prepared(denied).await,
+        Ok(cordis_rs::UpdateOutcome::Vetoed(_))
     ));
     assert_eq!(handle.state().generation_id, initial.generation_id);
     assert_eq!(handle.state().config_revision, initial.config_revision);
@@ -92,15 +92,22 @@ async fn config_veto_preserves_state_and_committed_failed_input_is_not_retried_i
     rejected.store(false, Ordering::SeqCst);
     let stale = handle.prepare_update::<Configurable>(true).unwrap();
     let failing = handle.prepare_update::<Configurable>(false).unwrap();
-    let failed = handle.update(failing).await.unwrap();
+    let failed = handle
+        .update_prepared(failing)
+        .await
+        .unwrap()
+        .into_committed()
+        .unwrap();
     assert_eq!(failed.fiber_id, initial.fiber_id);
     assert_eq!(failed.state, FiberState::Failed);
     assert_eq!(failed.config_revision, initial.config_revision + 1);
     assert!(matches!(
-        handle.update(stale).await,
-        Err(LifecycleError::StaleChange)
+        handle.update_prepared(stale).await,
+        Err(cordis_rs::UpdateError::NotCommitted(
+            LifecycleError::StaleChange
+        ))
     ));
-    assert_eq!(handle.ready().await.unwrap().state, FiberState::Failed);
+    assert_eq!(handle.settle().await.unwrap().state, FiberState::Failed);
     assert_eq!(attempts.load(Ordering::SeqCst), 2);
     assert_eq!(handle.restart().await.unwrap().state, FiberState::Failed);
     assert_eq!(attempts.load(Ordering::SeqCst), 3);
@@ -129,11 +136,11 @@ impl Plugin for AwaitPeer {
         InjectSpec::default()
     }
 
-    async fn apply(&self, _ctx: ApplyContext, (): &()) -> Result<(), Infallible> {
+    async fn apply(&self, _ctx: PluginRunContext, (): &()) -> Result<(), Infallible> {
         let peer = self.peer.lock().unwrap().clone();
         if let Some(peer) = peer {
             self.barrier.wait().await;
-            if matches!(peer.ready().await, Err(LifecycleError::RecursiveWait)) {
+            if matches!(peer.settle().await, Err(LifecycleError::RecursiveWait)) {
                 self.rejected.fetch_add(1, Ordering::SeqCst);
             }
         }
@@ -211,7 +218,7 @@ impl Plugin for WaitForVeto {
         InjectSpec::default()
     }
 
-    async fn apply(&self, ctx: ApplyContext, (): &()) -> Result<(), io::Error> {
+    async fn apply(&self, ctx: PluginRunContext, (): &()) -> Result<(), io::Error> {
         let entered = self.0.clone();
         ctx.on_update(move |_| {
             let entered = entered.clone();
@@ -237,7 +244,7 @@ async fn dropping_a_veto_waiter_before_commit_preserves_the_configuration() {
     let original = handle.state();
     let prepared = handle.prepare_update::<WaitForVeto>(()).unwrap();
     let operation = handle.clone();
-    let update = tokio::spawn(async move { operation.update(prepared).await });
+    let update = tokio::spawn(async move { operation.update_prepared(prepared).await });
 
     timeout(Duration::from_secs(2), entered.notified())
         .await
@@ -245,7 +252,7 @@ async fn dropping_a_veto_waiter_before_commit_preserves_the_configuration() {
     update.abort();
     assert!(update.await.unwrap_err().is_cancelled());
 
-    let state = timeout(Duration::from_secs(2), handle.ready())
+    let state = timeout(Duration::from_secs(2), handle.settle())
         .await
         .unwrap()
         .unwrap();
@@ -292,7 +299,7 @@ impl Plugin for PanicInPreparation {
         InjectSpec::default()
     }
 
-    async fn apply(&self, _ctx: ApplyContext, _: &PreparationAction) -> Result<(), Infallible> {
+    async fn apply(&self, _ctx: PluginRunContext, _: &PreparationAction) -> Result<(), Infallible> {
         Ok(())
     }
 }
@@ -345,7 +352,7 @@ async fn preparation_panics_never_admit_a_fiber_or_change_a_committed_configurat
             )),
         ));
     }
-    let kept = fiber.ready().await.unwrap();
+    let kept = fiber.settle().await.unwrap();
     assert_eq!(kept.config_revision, original.config_revision);
     assert_eq!(kept.generation_id, original.generation_id);
     fiber.dispose().await.unwrap();
@@ -377,9 +384,9 @@ impl Plugin for AbortDuringUpdate {
         InjectSpec::default()
     }
 
-    async fn apply(&self, ctx: ApplyContext, _: &DropBomb) -> Result<(), io::Error> {
+    async fn apply(&self, ctx: PluginRunContext, _: &DropBomb) -> Result<(), io::Error> {
         let cleaned = self.0.clone();
-        ctx.effect(move || async move {
+        ctx.defer("effect", move || async move {
             cleaned.notify_one();
             Ok::<(), io::Error>(())
         })
@@ -400,8 +407,10 @@ async fn an_aborted_lifecycle_driver_hands_active_generation_cleanup_to_the_exec
     let replacement = fiber.prepare_update::<AbortDuringUpdate>(false).unwrap();
 
     assert!(matches!(
-        fiber.update(replacement).await,
-        Err(LifecycleError::DriverStopped)
+        fiber.update_prepared(replacement).await,
+        Err(cordis_rs::UpdateError::OutcomeUnknown(
+            LifecycleError::DriverStopped
+        ))
     ));
     timeout(Duration::from_secs(2), cleaned.notified())
         .await

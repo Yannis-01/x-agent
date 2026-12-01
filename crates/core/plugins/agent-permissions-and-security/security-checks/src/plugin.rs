@@ -3,7 +3,7 @@ pub use core_services::base::PolicyRules;
 
 use crate::{PolicyDecision, PolicyError, PolicyRule, RiskLevel};
 use cordis_plugin_sdk::{
-    ApplyContext, GenerationCancellation, InjectSpec, Plugin, ResourceError, Service,
+    GenerationCancellation, InjectSpec, Plugin, PluginRunContext, ResourceError, Service,
 };
 use std::{collections::BTreeMap, sync::Arc};
 use thiserror::Error;
@@ -83,7 +83,11 @@ impl Plugin for PolicyRulesPlugin {
         InjectSpec::none()
     }
 
-    async fn apply(&self, context: ApplyContext, rules: &Self::Input) -> Result<(), ResourceError> {
+    async fn apply(
+        &self,
+        context: PluginRunContext,
+        rules: &Self::Input,
+    ) -> Result<(), ResourceError> {
         context.provide(Arc::new(PolicyRules::from_backend(PreparedRules {
             rules: rules.rules.clone(),
             view: rules.view.clone(),

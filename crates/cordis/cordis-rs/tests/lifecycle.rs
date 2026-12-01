@@ -1,4 +1,4 @@
-use cordis_rs::{ApplyContext, FiberState, InjectSpec, Plugin, PreparedPlugin, Runtime};
+use cordis_rs::{FiberState, InjectSpec, Plugin, PluginRunContext, PreparedPlugin, Runtime};
 use std::{
     convert::Infallible,
     sync::{
@@ -29,7 +29,7 @@ impl Plugin for Counter {
         InjectSpec::default()
     }
 
-    async fn apply(&self, _ctx: ApplyContext, (): &()) -> Result<(), Infallible> {
+    async fn apply(&self, _ctx: PluginRunContext, (): &()) -> Result<(), Infallible> {
         self.0.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
@@ -52,7 +52,7 @@ async fn dropping_a_handle_keeps_the_fiber_resident_and_disposal_shares_terminal
     assert_ne!(first.id(), second.id());
 
     drop(first.clone());
-    assert_eq!(first.ready().await.unwrap().state, FiberState::Active);
+    assert_eq!(first.settle().await.unwrap().state, FiberState::Active);
     assert_eq!(applications.load(Ordering::SeqCst), 2);
 
     let (one, two) = timeout(Duration::from_secs(2), async {
@@ -81,7 +81,7 @@ async fn restart_keeps_fiber_id_and_swap_creates_a_successor() {
     assert_ne!(initial.generation_id, restarted.generation_id);
 
     let successor = first
-        .era_swap(PreparedPlugin::prepare(Counter(applications.clone()), ()).unwrap())
+        .replace_instance(PreparedPlugin::prepare(Counter(applications.clone()), ()).unwrap())
         .await
         .unwrap();
     assert_ne!(first.id(), successor.id());

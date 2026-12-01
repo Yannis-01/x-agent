@@ -3,7 +3,7 @@ use codeagent_plugin_configuration_and_feature_flags::{
     settings::{SettingsEngine, SettingsPaths, WorkspaceBinding},
 };
 use cordis_plugin_sdk::{
-    ApplyContext, InjectSpec, Listener, ListenerOptions, Plugin, PreparedPlugin, ResourceError,
+    InjectSpec, Listener, ListenerOptions, Plugin, PluginRunContext, PreparedPlugin, ResourceError,
     Runtime,
 };
 use core_contracts::settings::*;
@@ -25,10 +25,10 @@ impl Plugin for ReviewPlugin {
     fn inject(&self, _: &()) -> InjectSpec {
         InjectSpec::none()
     }
-    async fn apply(&self, ctx: ApplyContext, _: &()) -> Result<(), ResourceError> {
-        ctx.listen(
-            ListenerOptions::global(),
-            Listener::<ReviewSettingsChange>::responder(|_, _| async { Ok(Some(2)) }),
+    async fn apply(&self, ctx: PluginRunContext, _: &()) -> Result<(), ResourceError> {
+        ctx.on(
+            Listener::<ReviewSettingsChange>::responder(|_, _| async { Ok(Some(2)) })
+                .options(ListenerOptions::global()),
         )?;
         Ok(())
     }

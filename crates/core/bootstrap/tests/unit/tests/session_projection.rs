@@ -109,7 +109,11 @@ async fn native_projection_enforces_identity_and_does_not_fall_back_after_dispos
         .spawn(PreparedPlugin::prepare(SessionProjectionPlugin, selected.clone()).unwrap())
         .await
         .unwrap();
-    state.bind_session_projection(context.try_service::<SessionProjectionService>().unwrap());
+    state.bind_session_projection(
+        context
+            .lookup_service::<SessionProjectionService>()
+            .unwrap(),
+    );
     let app = router(state);
     let request = |path: &str| {
         Request::builder()

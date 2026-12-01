@@ -48,7 +48,7 @@ async fn maintenance_control_uses_real_ports_and_closes_old_write_admission_on_r
         snapshot_schema: "codeagent.snapshot.v1".into(),
     };
     let activation = Factory.activate(&ctx, ControlPlugin, config).await.unwrap();
-    let control = ctx.try_service::<MaintenanceControl>().unwrap();
+    let control = ctx.lookup_service::<MaintenanceControl>().unwrap();
     assert!(control.is_active());
     drop(control.admit().unwrap());
     let foreign = agent_runtime_activity::DetachedWrites::default();
@@ -72,7 +72,7 @@ async fn maintenance_control_uses_real_ports_and_closes_old_write_admission_on_r
     activation.deactivate().await.unwrap();
     assert!(!control.is_active());
     assert!(control.admit().is_err());
-    assert!(ctx.try_service::<MaintenanceControl>().is_err());
+    assert!(ctx.lookup_service::<MaintenanceControl>().is_err());
     snapshots.dispose().await.unwrap();
     database.dispose().await.unwrap();
 }

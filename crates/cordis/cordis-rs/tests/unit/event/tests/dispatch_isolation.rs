@@ -30,7 +30,7 @@ impl Event for CountingEvent {
 #[tokio::test]
 async fn notification_does_not_clone_payload_for_ineligible_or_consumed_occurrences() {
     let mut store = EventStore::default();
-    let scope = store.root_scope();
+    let scope = store.root_event_scope();
     let responder = stage(
         &mut store,
         &scope,
@@ -50,13 +50,13 @@ async fn notification_does_not_clone_payload_for_ineligible_or_consumed_occurren
         panic_on_first: false,
     };
     store
-        .dispatch::<CountingEvent>(Routing::Global)
+        .dispatch::<CountingEvent>(EventRouting::GlobalOnly)
         .unwrap()
-        .emit(payload())
+        .notify_serial(payload())
         .await
         .unwrap();
     store
-        .dispatch::<CountingEvent>(Routing::Global)
+        .dispatch::<CountingEvent>(EventRouting::GlobalOnly)
         .unwrap()
         .emit_parallel(payload())
         .await
@@ -67,7 +67,7 @@ async fn notification_does_not_clone_payload_for_ineligible_or_consumed_occurren
 #[tokio::test]
 async fn notification_isolates_payload_clone_panic_in_ordered_and_parallel_dispatch() {
     let mut store = EventStore::default();
-    let scope = store.root_scope();
+    let scope = store.root_event_scope();
     let seen = Arc::new(AtomicUsize::new(0));
     for priority in [1, 2] {
         let listener = stage(
@@ -85,7 +85,9 @@ async fn notification_isolates_payload_clone_panic_in_ordered_and_parallel_dispa
         publish(&mut store, vec![listener]);
     }
     for parallel in [false, true] {
-        let dispatch = store.dispatch::<CountingEvent>(Routing::Global).unwrap();
+        let dispatch = store
+            .dispatch::<CountingEvent>(EventRouting::GlobalOnly)
+            .unwrap();
         let payload = CloneProbe {
             clones: Arc::new(AtomicUsize::new(0)),
             panic_on_first: true,
@@ -93,7 +95,7 @@ async fn notification_isolates_payload_clone_panic_in_ordered_and_parallel_dispa
         let error = if parallel {
             dispatch.emit_parallel(payload).await
         } else {
-            dispatch.emit(payload).await
+            dispatch.notify_serial(payload).await
         }
         .unwrap_err();
         assert!(matches!(error, DispatchError::Callbacks(failures) if failures.len() == 1));
@@ -112,7 +114,7 @@ impl Drop for PanicOnDrop {
 #[tokio::test]
 async fn destructor_of_caught_panic_payload_cannot_abort_other_observers() {
     let mut store = EventStore::default();
-    let scope = store.root_scope();
+    let scope = store.root_event_scope();
     let first = stage(
         &mut store,
         &scope,
@@ -134,9 +136,9 @@ async fn destructor_of_caught_panic_payload_cannot_abort_other_observers() {
     );
     publish(&mut store, vec![first, second]);
     let result = store
-        .dispatch::<Value>(Routing::Global)
+        .dispatch::<Value>(EventRouting::GlobalOnly)
         .unwrap()
-        .emit(0)
+        .notify_serial(0)
         .await;
     assert!(matches!(result, Err(DispatchError::Callbacks(failures)) if failures.len() == 1));
     assert_eq!(seen.load(Ordering::SeqCst), 1);
@@ -159,7 +161,7 @@ impl Future for DropPanickingFuture {
 #[tokio::test]
 async fn cancelling_notification_releases_callback_claim_if_callback_destructor_panics() {
     let mut store = EventStore::default();
-    let scope = store.root_scope();
+    let scope = store.root_event_scope();
     let entered = Arc::new(Notify::new());
     let listener = stage(
         &mut store,
@@ -175,8 +177,8 @@ async fn cancelling_notification_releases_callback_claim_if_callback_destructor_
     );
     let occurrence = listener.occurrence();
     publish(&mut store, vec![listener]);
-    let dispatch = store.dispatch::<Value>(Routing::Global).unwrap();
-    let pending = tokio::spawn(dispatch.emit(0));
+    let dispatch = store.dispatch::<Value>(EventRouting::GlobalOnly).unwrap();
+    let pending = tokio::spawn(dispatch.notify_serial(0));
     entered.notified().await;
     pending.abort();
     assert!(pending.await.unwrap_err().is_cancelled());
@@ -194,7 +196,7 @@ impl Drop for DropMarker {
 #[tokio::test]
 async fn stale_dispatch_snapshot_does_not_extend_retired_callback_capture_lifetime() {
     let mut store = EventStore::default();
-    let scope = store.root_scope();
+    let scope = store.root_event_scope();
     let drops = Arc::new(AtomicUsize::new(0));
     let capture = DropMarker(drops.clone());
     let listener = stage(
@@ -209,8 +211,8 @@ async fn stale_dispatch_snapshot_does_not_extend_retired_callback_capture_lifeti
     let occurrence = listener.occurrence();
     publish(&mut store, vec![listener]);
 
-    let dispatch = store.dispatch::<Value>(Routing::Global).unwrap();
+    let dispatch = store.dispatch::<Value>(EventRouting::GlobalOnly).unwrap();
     store.withdraw(&occurrence).unwrap().drain().await;
     assert_eq!(drops.load(Ordering::SeqCst), 1);
-    dispatch.emit(0).await.unwrap();
+    dispatch.notify_serial(0).await.unwrap();
 }

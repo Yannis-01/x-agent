@@ -1,7 +1,7 @@
 //! WASI Host 发布带代次取消与排空约束的真实 Wasmtime 实例。
 
 use crate::wasm_host::{HostError, WasmHost, WasmLimits, clock::EpochClock};
-use cordis_plugin_sdk::{ApplyContext, GenerationCancellation, InjectSpec, Plugin, Service};
+use cordis_plugin_sdk::{GenerationCancellation, InjectSpec, Plugin, PluginRunContext, Service};
 use std::{
     convert::Infallible,
     io,
@@ -51,7 +51,7 @@ impl Plugin for WasiHostPlugin {
         InjectSpec::none()
     }
 
-    async fn apply(&self, ctx: ApplyContext, limits: &WasmLimits) -> Result<(), io::Error> {
+    async fn apply(&self, ctx: PluginRunContext, limits: &WasmLimits) -> Result<(), io::Error> {
         let generation = Arc::new(WasiGeneration {
             cancellation: ctx.cancellation(),
             active: Mutex::new(0),
@@ -59,7 +59,7 @@ impl Plugin for WasiHostPlugin {
             idle: Notify::new(),
         });
         let owned = Arc::clone(&generation);
-        ctx.effect(move || async move {
+        ctx.defer("effect", move || async move {
             owned.drain().await;
             Ok::<_, Infallible>(())
         })

@@ -7,7 +7,7 @@ use core_contracts::{
 use core_services::base::TurnContextService;
 
 use cordis_plugin_sdk::{
-    ApplyContext, GenerationCancellation, InjectSpec, Plugin, ResourceError, Service,
+    GenerationCancellation, InjectSpec, Plugin, PluginRunContext, ResourceError, Service,
 };
 
 use std::{convert::Infallible, sync::Arc};
@@ -116,7 +116,11 @@ impl Plugin for TurnContextPlugin {
         InjectSpec::none()
     }
 
-    async fn apply(&self, ctx: ApplyContext, store: &Self::Input) -> Result<(), Self::ApplyError> {
+    async fn apply(
+        &self,
+        ctx: PluginRunContext,
+        store: &Self::Input,
+    ) -> Result<(), Self::ApplyError> {
         ctx.provide(Arc::new(TurnContextService::new(Arc::new(
             ManagedTurnContext {
                 store: store.clone(),

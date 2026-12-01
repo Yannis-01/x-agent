@@ -1,4 +1,4 @@
-use cordis_rs::{ApplyContext, InjectSpec, Plugin, ResourceError};
+use cordis_rs::{InjectSpec, Plugin, PluginRunContext, ResourceError};
 use std::sync::Arc;
 
 /// Publishes this example's own tool catalog for the active generation.
@@ -22,7 +22,11 @@ impl Plugin for GreetToolPlugin {
         InjectSpec::none()
     }
 
-    async fn apply(&self, context: ApplyContext, input: &Self::Input) -> Result<(), ResourceError> {
+    async fn apply(
+        &self,
+        context: PluginRunContext,
+        input: &Self::Input,
+    ) -> Result<(), ResourceError> {
         context.provide(input.clone())?;
         Ok(())
     }

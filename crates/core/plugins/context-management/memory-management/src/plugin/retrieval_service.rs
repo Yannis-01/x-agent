@@ -4,7 +4,9 @@ use crate::{
     MemoryCandidate, MemoryError, MemoryRetrieval, MemorySearchLimits,
     retrieval::{check_active, scope_ids},
 };
-use cordis_plugin_sdk::{ApplyContext, EffectHandle, GenerationCancellation, ResourceError};
+use cordis_plugin_sdk::{
+    GenerationCancellation, PluginRunContext, ResourceError, ServicePublication,
+};
 use core_contracts::CallContext;
 use std::sync::Arc;
 
@@ -17,9 +19,9 @@ struct ManagedRetrieval {
 pub use core_services::base::MemoryService;
 
 pub fn publish_memory(
-    context: &ApplyContext,
+    context: &PluginRunContext,
     retrieval: impl MemoryRetrieval,
-) -> Result<EffectHandle, ResourceError> {
+) -> Result<ServicePublication<MemoryService>, ResourceError> {
     context.provide(Arc::new(MemoryService::new(ManagedRetrieval {
         retrieval: Box::new(retrieval),
         generation: context.cancellation(),

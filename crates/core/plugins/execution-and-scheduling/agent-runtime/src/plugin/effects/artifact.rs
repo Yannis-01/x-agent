@@ -3,7 +3,7 @@
 use crate::effects::artifact::{
     ArtifactContext, ArtifactRuntime, ManagedArtifactApi, ManagedArtifactGateway,
 };
-use cordis_plugin_sdk::{ApplyContext, InjectSpec, Plugin, Service};
+use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, Service};
 use core_services::base::{
     ArtifactFiles, ArtifactGateway, ArtifactWorker, EffectLedgerService, PolicyService,
     ToolTelemetryService,
@@ -52,11 +52,11 @@ impl Plugin for ArtifactPlugin {
 
     async fn apply(
         &self,
-        context: ApplyContext,
+        context: PluginRunContext,
         config: &Self::Input,
     ) -> Result<(), Self::ApplyError> {
         let policy = context
-            .try_service::<PolicyService>()
+            .service_snapshot::<PolicyService>()
             .map_err(io::Error::other)?;
         if !policy
             .gateway_source()
@@ -67,7 +67,7 @@ impl Plugin for ArtifactPlugin {
             ));
         }
         let ledger = context
-            .try_service::<EffectLedgerService>()
+            .service_snapshot::<EffectLedgerService>()
             .map_err(io::Error::other)?;
         let state = ArtifactContext {
             policy,
@@ -90,7 +90,9 @@ impl Plugin for ArtifactPlugin {
         }
         let retiring = runtime.clone();
         context
-            .effect(move || async move { retiring.close_and_drain(Duration::from_secs(1)).await })
+            .defer("effect", move || async move {
+                retiring.close_and_drain(Duration::from_secs(1)).await
+            })
             .map_err(io::Error::other)?;
         context
             .provide(Arc::new(ArtifactGateway::from_backend(ManagedArtifactApi(

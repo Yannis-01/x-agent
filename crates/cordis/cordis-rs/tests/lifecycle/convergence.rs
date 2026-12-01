@@ -1,4 +1,6 @@
-use cordis_rs::{ApplyContext, FiberState, InjectSpec, Plugin, PreparedPlugin, Runtime, Service};
+use cordis_rs::{
+    FiberState, InjectSpec, Plugin, PluginRunContext, PreparedPlugin, Runtime, Service,
+};
 use std::{
     convert::Infallible,
     io,
@@ -36,7 +38,7 @@ impl Plugin for Provider {
         InjectSpec::default()
     }
 
-    async fn apply(&self, ctx: ApplyContext, input: &Self::Input) -> Result<(), io::Error> {
+    async fn apply(&self, ctx: PluginRunContext, input: &Self::Input) -> Result<(), io::Error> {
         ctx.provide(Arc::new(Model(input)))
             .map_err(io::Error::other)?;
         Ok(())
@@ -63,7 +65,7 @@ impl Plugin for Consumer {
         InjectSpec::default().require::<Model>()
     }
 
-    async fn apply(&self, _ctx: ApplyContext, (): &()) -> Result<(), Infallible> {
+    async fn apply(&self, _ctx: PluginRunContext, (): &()) -> Result<(), Infallible> {
         self.0.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
@@ -86,26 +88,26 @@ async fn service_realm_occurrence_reconciles_only_the_matching_consumer() {
         .spawn(PreparedPlugin::prepare(Provider, "unrelated").unwrap())
         .await
         .unwrap();
-    assert_eq!(consumer.ready().await.unwrap().state, FiberState::Pending);
+    assert_eq!(consumer.settle().await.unwrap().state, FiberState::Pending);
     assert_eq!(applications.load(Ordering::SeqCst), 0);
 
     let matched = isolated
         .spawn(PreparedPlugin::prepare(Provider, "first").unwrap())
         .await
         .unwrap();
-    let active = consumer.ready().await.unwrap();
+    let active = consumer.settle().await.unwrap();
     assert_eq!(active.state, FiberState::Active);
     assert_eq!(applications.load(Ordering::SeqCst), 1);
-    assert_eq!(isolated.try_service::<Model>().unwrap().0, "first");
+    assert_eq!(isolated.lookup_service::<Model>().unwrap().0, "first");
 
     matched.dispose().await.unwrap();
-    assert_eq!(consumer.ready().await.unwrap().state, FiberState::Pending);
+    assert_eq!(consumer.settle().await.unwrap().state, FiberState::Pending);
 
     let next = isolated
         .spawn(PreparedPlugin::prepare(Provider, "next").unwrap())
         .await
         .unwrap();
-    let new_active = consumer.ready().await.unwrap();
+    let new_active = consumer.settle().await.unwrap();
     assert_eq!(new_active.state, FiberState::Active);
     assert_ne!(new_active.generation_id, active.generation_id);
     assert_eq!(applications.load(Ordering::SeqCst), 2);
@@ -137,11 +139,11 @@ impl Plugin for BlockedCandidate {
         InjectSpec::default()
     }
 
-    async fn apply(&self, ctx: ApplyContext, (): &()) -> Result<(), io::Error> {
+    async fn apply(&self, ctx: PluginRunContext, (): &()) -> Result<(), io::Error> {
         ctx.provide(Arc::new(Model("candidate")))
             .map_err(io::Error::other)?;
         let cleaned = self.cleaned.clone();
-        ctx.effect(move || async move {
+        ctx.defer("effect", move || async move {
             cleaned.notify_one();
             Ok::<(), io::Error>(())
         })
@@ -167,7 +169,7 @@ async fn cancelled_spawn_reclaims_hidden_published_candidates() {
     timeout(Duration::from_secs(2), entered.notified())
         .await
         .unwrap();
-    assert!(runtime.context().try_service::<Model>().is_err());
+    assert!(runtime.context().lookup_service::<Model>().is_err());
     startup.abort();
     assert!(startup.await.unwrap_err().is_cancelled());
     timeout(Duration::from_secs(2), cleaned.notified())
@@ -176,7 +178,7 @@ async fn cancelled_spawn_reclaims_hidden_published_candidates() {
 }
 
 #[tokio::test]
-async fn cancelled_era_swap_reclaims_unadopted_successor_even_while_apply_is_blocked() {
+async fn cancelled_replace_instance_reclaims_unadopted_successor_even_while_apply_is_blocked() {
     let runtime = Runtime::new(Handle::current());
     let old = runtime
         .context()
@@ -191,12 +193,12 @@ async fn cancelled_era_swap_reclaims_unadopted_successor_even_while_apply_is_blo
     };
     let replacement = PreparedPlugin::prepare(plugin, ()).unwrap();
     let operation = old.clone();
-    let swap = tokio::spawn(async move { operation.era_swap(replacement).await });
+    let swap = tokio::spawn(async move { operation.replace_instance(replacement).await });
     timeout(Duration::from_secs(2), entered.notified())
         .await
         .unwrap();
     assert_eq!(old.state().state, FiberState::Disposed);
-    assert!(runtime.context().try_service::<Model>().is_err());
+    assert!(runtime.context().lookup_service::<Model>().is_err());
     swap.abort();
     assert!(swap.await.unwrap_err().is_cancelled());
     timeout(Duration::from_secs(2), cleaned.notified())
@@ -238,7 +240,7 @@ async fn an_executor_that_stops_reports_lifecycle_failure_without_stranding_wait
         Err(cordis_rs::LifecycleError::DriverStopped)
     ));
     assert!(runtime.snapshot().fibers.is_empty());
-    assert!(runtime.context().try_service::<Model>().is_err());
+    assert!(runtime.context().lookup_service::<Model>().is_err());
 }
 
 struct OptionalModel {
@@ -265,11 +267,11 @@ impl Plugin for OptionalModel {
         InjectSpec::default().optional::<Model>()
     }
 
-    async fn apply(&self, ctx: ApplyContext, (): &()) -> Result<(), io::Error> {
+    async fn apply(&self, ctx: PluginRunContext, (): &()) -> Result<(), io::Error> {
         let attempt = self.applications.fetch_add(1, Ordering::SeqCst);
-        if attempt == 0 && ctx.try_service::<Model>().is_err() {
+        if attempt == 0 && ctx.service_snapshot::<Model>().is_err() {
             let cleaned = self.cleaned_without_model.clone();
-            ctx.effect(move || async move {
+            ctx.defer("effect", move || async move {
                 cleaned.notify_one();
                 Ok::<(), io::Error>(())
             })
@@ -320,7 +322,7 @@ async fn optional_service_drift_replaces_an_incomplete_generation() {
     assert_eq!(applications.load(Ordering::SeqCst), 2);
 
     provider.dispose().await.unwrap();
-    assert_eq!(consumer.ready().await.unwrap().state, FiberState::Active);
+    assert_eq!(consumer.settle().await.unwrap().state, FiberState::Active);
     assert_eq!(applications.load(Ordering::SeqCst), 3);
     consumer.dispose().await.unwrap();
 }
@@ -343,8 +345,8 @@ impl Plugin for RequiresFreshReview {
         InjectSpec::default().optional::<Model>()
     }
 
-    async fn apply(&self, ctx: ApplyContext, (): &()) -> Result<(), io::Error> {
-        let has_model = ctx.try_service::<Model>().is_ok();
+    async fn apply(&self, ctx: PluginRunContext, (): &()) -> Result<(), io::Error> {
+        let has_model = ctx.service_snapshot::<Model>().is_ok();
         let reviewing = self.0.clone();
         ctx.on_update(move |_| {
             let reviewing = reviewing.clone();
@@ -374,7 +376,7 @@ async fn dependency_drift_restarts_precommit_review_in_the_new_generation() {
     let approval = consumer.prepare_update::<RequiresFreshReview>(()).unwrap();
     let pending = tokio::spawn({
         let consumer = consumer.clone();
-        async move { consumer.update(approval).await }
+        async move { consumer.update_prepared(approval).await }
     });
     timeout(Duration::from_secs(2), reviewing.notified())
         .await
@@ -388,11 +390,8 @@ async fn dependency_drift_restarts_precommit_review_in_the_new_generation() {
         .await
         .unwrap()
         .unwrap();
-    assert!(matches!(
-        resolved,
-        Err(cordis_rs::LifecycleError::UpdateDenied(_))
-    ));
-    let current = consumer.ready().await.unwrap();
+    assert!(matches!(resolved, Ok(cordis_rs::UpdateOutcome::Vetoed(_))));
+    let current = consumer.settle().await.unwrap();
     assert_eq!(current.config_revision, old.config_revision);
     assert_ne!(current.generation_id, old.generation_id);
     consumer.dispose().await.unwrap();

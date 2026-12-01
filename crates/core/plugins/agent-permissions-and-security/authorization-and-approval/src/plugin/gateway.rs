@@ -7,7 +7,7 @@ use std::collections::BTreeSet;
 // 可信 Policy 的 Cordis generation 与共享审批状态。
 
 use crate::gateway::CapabilityGateway;
-use cordis_plugin_sdk::{ApplyContext, GenerationCancellation, InjectSpec, Plugin, Service};
+use cordis_plugin_sdk::{GenerationCancellation, InjectSpec, Plugin, PluginRunContext, Service};
 use core_services::base::PolicyRules;
 use std::{
     convert::Infallible,
@@ -30,7 +30,7 @@ struct ManagedPolicy {
 }
 
 impl ManagedPolicy {
-    fn try_install_and_publish(self: &Arc<Self>, context: &ApplyContext) -> io::Result<bool> {
+    fn try_install_and_publish(self: &Arc<Self>, context: &PluginRunContext) -> io::Result<bool> {
         let mut gateway = match self.gateway.try_lock() {
             Ok(gateway) => gateway,
             Err(std::sync::TryLockError::WouldBlock) => return Ok(false),
@@ -120,13 +120,13 @@ impl Plugin for PolicyPlugin {
 
     async fn apply(
         &self,
-        context: ApplyContext,
+        context: PluginRunContext,
         gateway: &Self::Input,
     ) -> Result<(), Self::ApplyError> {
         let rules = if self.require_rules {
             Some(
                 context
-                    .try_service::<PolicyRules>()
+                    .service_snapshot::<PolicyRules>()
                     .map_err(io::Error::other)?,
             )
         } else {
@@ -140,7 +140,7 @@ impl Plugin for PolicyPlugin {
         });
         let retired = service.clone();
         let _retirement = context
-            .effect(move || retired.close())
+            .defer("effect", move || retired.close())
             .map_err(io::Error::other)?;
         loop {
             // The final apply poll publishes and commits without yielding. A

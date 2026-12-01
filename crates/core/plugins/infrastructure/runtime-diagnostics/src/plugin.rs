@@ -1,4 +1,4 @@
-use cordis_plugin_sdk::{ApplyContext, GenerationCancellation, InjectSpec, Plugin, Service};
+use cordis_plugin_sdk::{GenerationCancellation, InjectSpec, Plugin, PluginRunContext, Service};
 use core_services::base::{PrimaryStorageService, PrimaryWatchService, PrimaryWatchSettings};
 use futures_util::FutureExt;
 use std::{convert::Infallible, io, sync::Arc, time::Duration};
@@ -28,9 +28,9 @@ impl Plugin for PrimaryWatchPlugin {
         InjectSpec::none().require::<PrimaryStorageService>()
     }
 
-    async fn apply(&self, ctx: ApplyContext, config: &Self::Input) -> Result<(), io::Error> {
+    async fn apply(&self, ctx: PluginRunContext, config: &Self::Input) -> Result<(), io::Error> {
         let store = ctx
-            .try_service::<PrimaryStorageService>()
+            .service_snapshot::<PrimaryStorageService>()
             .map_err(io::Error::other)?;
         let (register_task, task) = oneshot::channel::<JoinHandle<()>>();
         let completion = async move {
@@ -48,7 +48,7 @@ impl Plugin for PrimaryWatchPlugin {
         let service = Arc::new(PrimaryWatchService::new(completion));
         let retired = service.clone();
         // 协作停止后等待同一个任务，已进入的 SQLite 探测或文件发布继续持有实例锁。
-        ctx.effect(move || async move {
+        ctx.defer("effect", move || async move {
             retired.wait_for_exit().await;
             Ok::<_, Infallible>(())
         })

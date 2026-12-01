@@ -78,14 +78,14 @@ impl BuiltinRuntime {
             return Ok(None);
         };
         handle
-            .ready()
+            .settle()
             .await
             .map(|snapshot| Some(snapshot.state))
             .map_err(io::Error::other)
     }
 
     pub fn service<S: Service>(&self) -> Result<Arc<S>, ServiceLookupError> {
-        self.runtime.context().try_service::<S>()
+        self.runtime.context().lookup_service::<S>()
     }
 
     pub async fn mount_service<P: Plugin, S: Service>(
@@ -224,7 +224,7 @@ impl Plugin for PluginFrameworkPlugin {
     }
     async fn apply(
         &self,
-        ctx: cordis_plugin_sdk::ApplyContext,
+        ctx: cordis_plugin_sdk::PluginRunContext,
         observer: &Self::Input,
     ) -> Result<(), Self::ApplyError> {
         ctx.provide(Arc::new(core_services::PluginFrameworkService::new(

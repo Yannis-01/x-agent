@@ -1,7 +1,8 @@
 use crate::settings::{ChangeFuture, ChangeHook, SettingsEngine};
 use agent_runtime_activity::{DetachedWritePermit, DetachedWrites};
 use cordis_plugin_sdk::{
-    ApplyContext, GenerationCancellation, InjectSpec, Plugin, ResourceError, Routing, Service,
+    EventRouting, GenerationCancellation, InjectSpec, Plugin, PluginRunContext, ResourceError,
+    Service,
 };
 use core_contracts::settings::*;
 use core_services::base::{
@@ -10,14 +11,14 @@ use core_services::base::{
 };
 use std::{convert::Infallible, sync::Arc, time::Duration};
 
-struct CordisHook(ApplyContext, std::sync::Weak<SettingsEngine>);
+struct CordisHook(PluginRunContext, std::sync::Weak<SettingsEngine>);
 impl ChangeHook for CordisHook {
     fn review(&self, change: SettingsChange) -> ChangeFuture<'_> {
         Box::pin(async move {
             let path = change.path.clone();
             let decision = self
                 .0
-                .query::<ReviewSettingsChange>(Routing::Global, change)
+                .query::<ReviewSettingsChange>(EventRouting::GlobalOnly, change)
                 .await
                 .map_err(|e| e.to_string())?;
             if let Some(code) = decision {
@@ -120,7 +121,11 @@ impl Plugin for SettingsPlugin {
     fn inject(&self, _: &Self::Input) -> InjectSpec {
         InjectSpec::none()
     }
-    async fn apply(&self, ctx: ApplyContext, engine: &Self::Input) -> Result<(), Self::ApplyError> {
+    async fn apply(
+        &self,
+        ctx: PluginRunContext,
+        engine: &Self::Input,
+    ) -> Result<(), Self::ApplyError> {
         let services = Arc::new(Services {
             engine: engine.clone(),
             active: ctx.cancellation(),
@@ -173,21 +178,26 @@ impl Plugin for SettingsPlugin {
                 tokio::select! {
                     biased;
                     _=events.cancelled()=>break,
-                    Some(change)=notices.recv()=>{let _=events.emit::<ConfigChanged>(Routing::Global,change).await;}
+                    Some(change) = notices.recv() => {
+                        let _ = events.notify_serial::<ConfigChanged>(EventRouting::GlobalOnly, change).await;
+                    }
                 }
             }
         });
         let retiring_engine = engine.clone();
         let retiring_hook = hook.clone();
-        let registered = ctx.effect(move || async move {
-            services.activity.close_and_drain().await;
-            let _ = watch.await;
-            let _ = global_watch.await;
-            notify.abort();
-            let _ = notify.await;
-            retiring_engine.remove_change_hook(&retiring_hook);
-            Ok::<_, Infallible>(())
-        });
+        let registered = ctx.defer(
+            "stop settings watchers and drain writes",
+            move || async move {
+                services.activity.close_and_drain().await;
+                let _ = watch.await;
+                let _ = global_watch.await;
+                notify.abort();
+                let _ = notify.await;
+                retiring_engine.remove_change_hook(&retiring_hook);
+                Ok::<_, Infallible>(())
+            },
+        );
         if let Err(closed) = registered {
             engine.remove_change_hook(&hook);
             return Err(closed.into());

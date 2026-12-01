@@ -3,7 +3,7 @@ use core_contracts::{SessionProjection, SessionProjectionError, SessionProjectio
 use core_services::base::SessionProjectionService;
 
 use cordis_plugin_sdk::{
-    ApplyContext, GenerationCancellation, InjectSpec, Plugin, ResourceError, Service,
+    GenerationCancellation, InjectSpec, Plugin, PluginRunContext, ResourceError, Service,
 };
 
 use std::{convert::Infallible, sync::Arc};
@@ -77,7 +77,7 @@ impl Plugin for SessionProjectionPlugin {
 
     async fn apply(
         &self,
-        context: ApplyContext,
+        context: PluginRunContext,
         backend: &Self::Input,
     ) -> Result<(), Self::ApplyError> {
         context.provide(Arc::new(SessionProjectionService::new(Arc::new(

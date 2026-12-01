@@ -1,5 +1,5 @@
 use super::jobs::CooperativeJobs;
-use cordis_plugin_sdk::{ApplyContext, InjectSpec, Plugin, ResourceError, Service};
+use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, ResourceError, Service};
 use core_services::base::{
     BackgroundLaunch, Completion, CredentialJobsBackend, CredentialJobsService,
 };
@@ -61,7 +61,7 @@ impl Plugin for CredentialJobsPlugin {
 
     async fn apply(
         &self,
-        ctx: ApplyContext,
+        ctx: PluginRunContext,
         (primary, shutdown): &Self::Input,
     ) -> Result<(), ResourceError> {
         let service = Arc::new(ManagedCredentials {
@@ -70,7 +70,7 @@ impl Plugin for CredentialJobsPlugin {
             process_jobs: CooperativeJobs::new(ctx.cancellation(), shutdown.clone()),
         });
         let retired = service.clone();
-        ctx.effect(move || async move {
+        ctx.defer("effect", move || async move {
             retired.close().await;
             Ok::<_, Infallible>(())
         })?;

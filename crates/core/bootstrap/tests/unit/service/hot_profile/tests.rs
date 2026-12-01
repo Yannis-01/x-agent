@@ -29,7 +29,7 @@ async fn retired_profile_service_rejects_reads_and_new_durable_updates() {
     )
     .unwrap();
     let fiber = ctx.spawn(prepared).await.unwrap();
-    profile.bind_service(ctx.try_service().unwrap()).unwrap();
+    profile.bind_service(ctx.lookup_service().unwrap()).unwrap();
     assert_eq!(profile.read().unwrap()["revision"], 1);
     let preview = profile.change(command(None)).unwrap();
     let confirm = command(Some(

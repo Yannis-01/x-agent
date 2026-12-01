@@ -43,9 +43,9 @@ async fn one_settings_plugin_serves_two_workspaces_and_retires_all_published_por
         .spawn(PreparedPlugin::prepare(SettingsPlugin, engine).unwrap())
         .await
         .unwrap();
-    let registry = ctx.try_service::<ConfigSchemaRegistry>().unwrap();
-    let reader = ctx.try_service::<SettingsProvider>().unwrap();
-    let writer = ctx.try_service::<SettingsWriter>().unwrap();
+    let registry = ctx.lookup_service::<ConfigSchemaRegistry>().unwrap();
+    let reader = ctx.lookup_service::<SettingsProvider>().unwrap();
+    let writer = ctx.lookup_service::<SettingsWriter>().unwrap();
     let registration = Registration::new("model", [FieldSpec::string("model")]);
     registry.register_fields(registration.clone()).unwrap();
     let ConfigRead::Workspace(a_view) = reader.read_config(&a, None).await.unwrap() else {
@@ -57,7 +57,7 @@ async fn one_settings_plugin_serves_two_workspaces_and_retires_all_published_por
     assert!(a_view.effective.is_empty());
     assert_eq!(b_view.effective["model"], "override");
     fiber.dispose().await.unwrap();
-    assert!(ctx.try_service::<SettingsProvider>().is_err());
+    assert!(ctx.lookup_service::<SettingsProvider>().is_err());
     assert!(registry.register_fields(registration).is_err());
     assert!(reader.read_config(&a, None).await.is_err());
     assert!(matches!(
@@ -85,7 +85,7 @@ async fn observes_the_original_profile_publication_until_retirement() {
     let plugin = PreparedPlugin::prepare(ProfilePlugin::new(), publication.clone()).unwrap();
     let fiber = ctx.spawn(plugin).await.unwrap();
     assert_eq!(fiber.state().state, FiberState::Active);
-    let service = ctx.try_service::<ProfileService>().unwrap();
+    let service = ctx.lookup_service::<ProfileService>().unwrap();
     assert!(Arc::ptr_eq(&service.current().unwrap(), &before));
 
     let later = manager
@@ -103,7 +103,7 @@ async fn observes_the_original_profile_publication_until_retirement() {
     assert_eq!(rates.changes.unwrap().len(), 1);
 
     fiber.dispose().await.unwrap();
-    assert!(ctx.try_service::<ProfileService>().is_err());
+    assert!(ctx.lookup_service::<ProfileService>().is_err());
     assert!(service.current().is_none());
     assert!(service.rate_limits_since(before.revision).is_none());
 }
@@ -123,7 +123,7 @@ async fn publication_identity_is_bound_to_the_actual_channel_not_its_snapshot() 
         .spawn(PreparedPlugin::prepare(ProfilePlugin, publication.clone()).unwrap())
         .await
         .unwrap();
-    let service = ctx.try_service::<ProfileService>().unwrap();
+    let service = ctx.lookup_service::<ProfileService>().unwrap();
     assert!(Arc::ptr_eq(&genuine.current(), &unrelated.current()));
     assert!(service.owns_publication(genuine.clone()));
     assert!(!service.owns_publication(unrelated.clone()));

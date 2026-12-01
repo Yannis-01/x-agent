@@ -17,12 +17,23 @@ use std::{
 };
 use tokio::{runtime::Handle, sync::watch};
 
+mod ownership;
+pub use ownership::{
+    AdoptCleanupError, CleanupOwnershipError, DetachCleanupError, DetachedCleanup, OwnedCleanup,
+};
+
 pub(crate) type CleanupError = Box<dyn Error + Send + Sync>;
 type CleanupFuture = Pin<Box<dyn Future<Output = Result<(), CleanupError>> + Send>>;
 pub(crate) type Cleanup = Box<dyn FnOnce() -> CleanupFuture + Send>;
 
 type CleanupResult = Result<(), CleanupFailure>;
 type CloseResult = Arc<[CleanupFailure]>;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EffectMeta {
+    pub label: Arc<str>,
+    pub children: Vec<EffectMeta>,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GenerationClosed;
@@ -99,18 +110,43 @@ impl Error for CleanupFailure {
 #[derive(Clone, Debug)]
 pub struct GenerationCancellation {
     sealed: Arc<AtomicBool>,
+    cancelled: Arc<AtomicBool>,
     signal: watch::Receiver<bool>,
+    parents: Arc<[(Arc<AtomicBool>, watch::Receiver<bool>)]>,
 }
 
 impl GenerationCancellation {
+    pub(crate) fn with_parent(mut self, parent: &Self) -> Self {
+        let mut parents = self.parents.to_vec();
+        parents.push((parent.cancelled.clone(), parent.signal.clone()));
+        parents.extend(parent.parents.iter().cloned());
+        self.parents = parents.into();
+        self
+    }
     pub fn is_cancelled(&self) -> bool {
-        self.sealed.load(Ordering::Acquire) || self.signal.has_changed().is_err()
+        self.cancelled.load(Ordering::Acquire)
+            || self.signal.has_changed().is_err()
+            || self.parents.iter().any(|(sealed, signal)| {
+                sealed.load(Ordering::Acquire) || signal.has_changed().is_err()
+            })
+    }
+    pub(crate) fn is_sealed(&self) -> bool {
+        self.sealed.load(Ordering::Acquire)
     }
 
     pub async fn cancelled(&self) {
-        let mut signal = self.signal.clone();
+        let signal = self.signal.clone();
         if !self.is_cancelled() {
-            let _ = signal.wait_for(|&sealed| sealed).await;
+            let receivers = std::iter::once(signal)
+                .chain(self.parents.iter().map(|(_, signal)| signal.clone()));
+            let waits: Vec<_> = receivers
+                .map(|mut signal| {
+                    Box::pin(async move {
+                        let _ = signal.wait_for(|&sealed| sealed).await;
+                    })
+                })
+                .collect();
+            futures_util::future::select_all(waits).await;
         }
     }
 }
@@ -123,35 +159,93 @@ struct Gate {
 }
 
 pub(crate) struct Generation {
-    executor: Handle,
-    owner: Option<FiberId>,
+    pub(crate) executor: Handle,
+    pub(crate) owner: Option<FiberId>,
+    pub(crate) admission_parents: Arc<[Weak<Generation>]>,
     sealed: Arc<AtomicBool>,
+    cancel_requested: Arc<AtomicBool>,
+    graceful: AtomicBool,
     cancellation: watch::Sender<bool>,
     gate: Mutex<Gate>,
     result: watch::Sender<Option<CloseResult>>,
+    barrier: Mutex<Option<Pin<Box<dyn Future<Output = ()> + Send>>>>,
 }
 
 impl Generation {
+    pub(crate) fn is_closed(&self) -> bool {
+        self.result.borrow().is_some()
+    }
+
+    pub(crate) fn set_close_barrier(&self, barrier: impl Future<Output = ()> + Send + 'static) {
+        *self.barrier.lock().unwrap() = Some(Box::pin(barrier));
+    }
+    pub(crate) fn effects(&self) -> Vec<EffectMeta> {
+        let entries: Vec<_> = self
+            .gate
+            .lock()
+            .expect("generation gate")
+            .entries
+            .values()
+            .filter(|entry| entry.visible.load(Ordering::Acquire))
+            .cloned()
+            .collect();
+        entries.iter().map(|entry| entry.meta()).collect()
+    }
     pub(crate) fn new(executor: Handle, owner: Option<FiberId>) -> Arc<Self> {
+        Self::new_child(executor, owner, Arc::from([]))
+    }
+    pub(crate) fn new_child(
+        executor: Handle,
+        owner: Option<FiberId>,
+        admission_parents: Arc<[Weak<Generation>]>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             executor,
             owner,
+            admission_parents,
             sealed: Arc::new(AtomicBool::new(false)),
+            cancel_requested: Arc::new(AtomicBool::new(false)),
+            graceful: AtomicBool::new(false),
             cancellation: watch::channel(false).0,
             gate: Mutex::new(Gate::default()),
             result: watch::channel(None).0,
+            barrier: Mutex::new(None),
         })
+    }
+
+    pub(crate) fn descendant(self: &Arc<Self>) -> Arc<Self> {
+        let mut ancestors = self.admission_parents.to_vec();
+        ancestors.push(Arc::downgrade(self));
+        Self::new_child(self.executor.clone(), self.owner, ancestors.into())
     }
 
     pub(crate) fn cancellation(&self) -> GenerationCancellation {
         GenerationCancellation {
             sealed: self.sealed.clone(),
+            cancelled: self.cancel_requested.clone(),
             signal: self.cancellation.subscribe(),
+            parents: Arc::from([]),
         }
     }
 
     pub(crate) fn is_cancelled(&self) -> bool {
         self.sealed.load(Ordering::Acquire)
+            || self
+                .admission_parents
+                .iter()
+                // descendant() already contains every ancestor. Re-entering
+                // their lists would make admission exponential in group depth.
+                .any(|parent| {
+                    parent
+                        .upgrade()
+                        .is_none_or(|parent| parent.sealed.load(Ordering::Acquire))
+                })
+    }
+    pub(crate) fn set_graceful(&self, graceful: bool) {
+        self.graceful.store(graceful, Ordering::Release);
+    }
+    pub(crate) fn is_graceful(&self) -> bool {
+        self.graceful.load(Ordering::Acquire)
     }
 
     pub(crate) async fn cancelled(&self) {
@@ -170,6 +264,7 @@ impl Generation {
     }
 
     pub(crate) fn signal_cancelled(&self) {
+        self.cancel_requested.store(true, Ordering::Release);
         self.cancellation.send_if_modified(|state| {
             let changed = !*state;
             *state = true;
@@ -183,6 +278,16 @@ impl Generation {
             return Err(GenerationClosed);
         }
         // 仅允许运行时内部的短提交。回调、析构和唤醒由调用方放在锁外。
+        Ok(action())
+    }
+
+    /// Existing service values remain writable during cleanup until their own
+    /// provision is removed. This never admits a new resource/publication.
+    pub(crate) fn with_alive<T>(&self, action: impl FnOnce() -> T) -> Result<T, GenerationClosed> {
+        let _gate = self.gate.lock().expect("generation gate");
+        if self.is_closed() {
+            return Err(GenerationClosed);
+        }
         Ok(action())
     }
 
@@ -220,10 +325,14 @@ impl Generation {
         // 只有登记成功才接收 cleanup。同步区间不运行用户清理动作。
         let publication = publish().map_err(RegistrationError::Publish)?;
         let effect = Arc::new(Effect {
-            id,
+            children: Mutex::new(None),
+            visible: AtomicBool::new(true),
             label,
             executor: self.executor.clone(),
-            owner: Arc::downgrade(self),
+            location: Mutex::new(Some(Attachment {
+                owner: Arc::downgrade(self),
+                id,
+            })),
             cleanup: Mutex::new(Some(cleanup)),
             result: watch::channel(None).0,
         });
@@ -233,7 +342,10 @@ impl Generation {
     }
 
     pub(crate) fn start_close(self: &Arc<Self>) {
-        self.seal();
+        self.seal_gate();
+        if !self.is_graceful() {
+            self.signal_cancelled();
+        }
         let entries = {
             let mut gate = self.gate.lock().expect("代次登记闸门已损坏");
             if gate.closing {
@@ -245,11 +357,19 @@ impl Generation {
         };
         if let Some(entries) = entries {
             let owner = self.clone();
+            let caller = WaitNode::current().or(self.owner.map(WaitNode::Fiber));
+            let barrier = self.barrier.lock().unwrap().take();
             self.executor.spawn(async move {
+                let generation = WaitNode::Generation(Arc::as_ptr(&owner) as usize);
+                let _generation_wait = WaitEdge::mandatory(caller, generation);
+                if let Some(barrier) = barrier {
+                    barrier.await;
+                }
+                owner.signal_cancelled();
                 let mut failures = Vec::new();
                 for effect in entries.into_values().rev() {
                     let id = Arc::as_ptr(&effect) as usize;
-                    let _wait = owner.owner.map(|fiber| WaitEdge::closing(fiber, id));
+                    let _wait = WaitEdge::mandatory(Some(generation), WaitNode::Effect(id));
                     if let Err(error) = effect.wait_cleanup().await {
                         failures.push(error);
                     }
@@ -276,25 +396,31 @@ impl Generation {
 }
 
 struct Effect {
-    id: u64,
+    children: Mutex<Option<Weak<Generation>>>,
+    visible: AtomicBool,
     label: Arc<str>,
     executor: Handle,
-    owner: Weak<Generation>,
+    location: Mutex<Option<Attachment>>,
     cleanup: Mutex<Option<Cleanup>>,
     result: watch::Sender<Option<CleanupResult>>,
 }
 
-tokio::task_local! {
-    static ACTIVE_CLEANUP: Arc<Effect>;
-}
-
-pub(crate) fn invoking_cleanup() -> Option<WaitNode> {
-    ACTIVE_CLEANUP
-        .try_with(|effect| WaitNode::Effect(Arc::as_ptr(effect) as usize))
-        .ok()
+#[derive(Clone)]
+struct Attachment {
+    owner: Weak<Generation>,
+    id: u64,
 }
 
 impl Effect {
+    fn meta(&self) -> EffectMeta {
+        let children = self.children.lock().expect("effect diagnostics").clone();
+        EffectMeta {
+            label: self.label.clone(),
+            children: children
+                .and_then(|children| children.upgrade())
+                .map_or_else(Vec::new, |children| children.effects()),
+        }
+    }
     async fn wait_cleanup(self: &Arc<Self>) -> CleanupResult {
         self.start();
         completed(&self.result).await
@@ -313,9 +439,10 @@ impl Effect {
 
         let effect = self.clone();
         // 清理任务由运行时持有。等待者取消后仍执行，且用户 panic 不会中断其他清理。
-        let action = self
-            .executor
-            .spawn(ACTIVE_CLEANUP.scope(effect.clone(), async move { cleanup().await }));
+        let action = self.executor.spawn(crate::execution::in_node(
+            WaitNode::Effect(Arc::as_ptr(&effect) as usize),
+            async move { cleanup().await },
+        ));
         self.executor.spawn(async move {
             let result = match action.await {
                 Ok(Ok(())) => Ok(()),
@@ -327,8 +454,11 @@ impl Effect {
                 Err(_) => Err(effect.failure(CleanupFailureKind::Cancelled)),
             };
             effect.result.send_replace(Some(result));
-            if let Some(owner) = effect.owner.upgrade() {
-                owner.forget_finished(effect.id);
+            let location = effect.location.lock().expect("cleanup owner").clone();
+            if let Some(location) = location
+                && let Some(owner) = location.owner.upgrade()
+            {
+                owner.forget_finished(location.id);
             }
         });
     }
@@ -341,6 +471,25 @@ pub struct EffectHandle {
     wait_guard: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
 }
 
+pub(crate) struct WeakEffectHandle(Weak<Effect>);
+
+impl WeakEffectHandle {
+    // Resource admission and explicit cleanup use the same gate. The closure
+    // only records framework ownership; it must never invoke plugin code.
+    pub(crate) fn while_active<R>(&self, admit: impl FnOnce() -> R) -> Option<R> {
+        let effect = self.0.upgrade()?;
+        let cleanup = effect.cleanup.lock().expect("resource admission");
+        cleanup.as_ref()?;
+        Some(admit())
+    }
+
+    pub(crate) fn request_dispose(&self) {
+        if let Some(effect) = self.0.upgrade() {
+            effect.start();
+        }
+    }
+}
+
 impl fmt::Debug for EffectHandle {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("EffectHandle")
@@ -350,6 +499,43 @@ impl fmt::Debug for EffectHandle {
 }
 
 impl EffectHandle {
+    pub(crate) fn downgrade(&self) -> WeakEffectHandle {
+        WeakEffectHandle(Arc::downgrade(&self.effect))
+    }
+    pub(crate) fn with_children(self, children: &Arc<Generation>) -> Self {
+        *self.effect.children.lock().expect("effect diagnostics") = Some(Arc::downgrade(children));
+        self
+    }
+    pub(crate) fn hidden(self) -> Self {
+        self.effect.visible.store(false, Ordering::Release);
+        self
+    }
+    pub fn meta(&self) -> EffectMeta {
+        self.effect.meta()
+    }
+
+    pub fn is_disposed(&self) -> bool {
+        self.effect.result.borrow().is_some()
+    }
+    /// Logical resource liveness, distinct from cleanup completion. Revoked as
+    /// soon as cleanup is claimed or any owner/group admission epoch is sealed.
+    pub fn is_active(&self) -> bool {
+        let cleanup = self.effect.cleanup.lock().expect("cleanup liveness");
+        if cleanup.is_none() {
+            return false;
+        }
+        let location = self.effect.location.lock().expect("cleanup owner");
+        location.as_ref().is_none_or(|location| {
+            location
+                .owner
+                .upgrade()
+                .is_some_and(|owner| !owner.is_cancelled())
+        })
+    }
+    /// Request framework-owned cleanup without waiting for its completion.
+    pub fn request_dispose(&self) {
+        self.effect.start();
+    }
     fn new(effect: Arc<Effect>) -> Self {
         Self {
             effect,

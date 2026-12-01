@@ -1,10 +1,21 @@
 //! 代次资源的登记、原子可见和撤回。
 
+mod effects;
+mod listeners;
 mod observers;
+mod owned;
+mod services;
+pub use effects::{EffectGroupFailure, ResourceGroup};
+mod tasks;
+pub use owned::MountError;
+pub(crate) use owned::OwnershipTree;
+pub use owned::{AdoptPluginError, DetachPluginError, DetachedPlugin, OwnedPlugin};
+pub use services::ServicePublication;
+pub use tasks::{TaskError, TaskHandle};
 
 use crate::{
-    Context, EffectHandle, FiberId, GenerationCancellation, GenerationClosed, Listener,
-    ListenerOptions, Scope, Service, ServicePublishError, ServiceRealm, ServiceRealmError,
+    Context, EffectHandle, EventScope, FiberId, GenerationCancellation, GenerationClosed, Service,
+    ServicePublishError, ServiceRealm, ServiceRealmError,
     effect::{Cleanup, CleanupError, Generation, RegistrationError},
     event::{DispatchError, ListenerOccurrence, RetiredListener, StagedListener},
     lifecycle::{UpdateControl, UpdateControls, UpdatePreview, in_fiber},
@@ -16,7 +27,10 @@ use std::{
     any::Any,
     future::Future,
     ops::Deref,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 use thiserror::Error;
 
@@ -27,7 +41,11 @@ pub enum ResourceError {
     #[error(transparent)]
     Service(#[from] ServicePublishError),
     #[error(transparent)]
+    ServiceUpdate(#[from] crate::ServiceUpdateError),
+    #[error(transparent)]
     Event(#[from] DispatchError),
+    #[error(transparent)]
+    ListenerPolicy(#[from] crate::ListenerRegistrationError),
 }
 
 impl From<RegistrationError<ResourceError>> for ResourceError {
@@ -42,19 +60,92 @@ impl From<RegistrationError<ResourceError>> for ResourceError {
 pub(crate) type ApplyCommitError = ResourceError;
 
 #[derive(Clone)]
-pub struct ApplyContext {
+pub struct PluginRunContext {
     context: Context,
     id: FiberId,
-    generation: Arc<Generation>,
-    resources: Arc<Mutex<Resources>>,
+    pub(crate) generation: Arc<Generation>,
+    pub(crate) resources: Arc<Mutex<Resources>>,
     controls: Arc<UpdateControls>,
 }
 
 #[derive(Default)]
-struct Resources {
+pub(crate) struct Resources {
     published: bool,
+    live_events: bool,
     services: Vec<Publication>,
     listeners: Vec<ListenerResource>,
+    children: std::collections::BTreeMap<FiberId, crate::FiberHandle>,
+    pub(crate) exporters: Vec<Arc<crate::service::PublicationReaders>>,
+}
+
+/// A context's definition-side service view; resources and generation stay weak.
+pub(crate) struct RunAccess {
+    runtime: std::sync::Weak<RuntimeInner>,
+    generation: std::sync::Weak<Generation>,
+    resources: std::sync::Weak<Mutex<Resources>>,
+    bindings: Arc<crate::service::ServiceBindings>,
+    private_events: AtomicBool,
+}
+impl RunAccess {
+    pub(crate) fn staged_listeners(&self) -> Vec<StagedListener> {
+        if !self.private_events.load(Ordering::Acquire)
+            || self
+                .generation
+                .upgrade()
+                .is_none_or(|generation| generation.is_cancelled())
+        {
+            return Vec::new();
+        }
+        self.resources
+            .upgrade()
+            .map(|resources| {
+                resources
+                    .lock()
+                    .expect("generation resources")
+                    .listeners
+                    .iter()
+                    .filter_map(|entry| entry.staged.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+    pub(crate) fn generation(&self) -> std::sync::Weak<Generation> {
+        self.generation.clone()
+    }
+    pub(crate) fn publication<S: Service>(
+        &self,
+        key: crate::service::ServiceKey,
+    ) -> Result<Publication, crate::ServiceLookupError> {
+        if self
+            .generation
+            .upgrade()
+            .is_none_or(|generation| generation.is_closed())
+        {
+            return Err(crate::ServiceLookupError::InactiveContext);
+        }
+        let own = self.resources.upgrade().and_then(|resources| {
+            resources
+                .lock()
+                .expect("generation resources")
+                .services
+                .iter()
+                .rev()
+                .find(|entry| entry.key == key)
+                .cloned()
+        });
+        if let Some(own) = own {
+            return Ok(own);
+        }
+        if self.bindings.declares(key) {
+            return self.bindings.publication::<S>(key);
+        }
+        if std::any::TypeId::of::<S>() == std::any::TypeId::of::<crate::LoggerService>()
+            && let Some(runtime) = self.runtime.upgrade()
+        {
+            return runtime.catalog().services.publication::<S>(key, true);
+        }
+        Err(crate::ServiceLookupError::Undeclared { name: S::NAME })
+    }
 }
 
 struct ListenerResource {
@@ -68,46 +159,182 @@ struct ListenerRegistration {
     retired: Mutex<Option<RetiredListener>>,
 }
 
-impl Deref for ApplyContext {
+impl Deref for PluginRunContext {
     type Target = Context;
     fn deref(&self) -> &Context {
         &self.context
     }
 }
 
-impl ApplyContext {
+impl PluginRunContext {
+    /// Publish subsequent listener registrations at their call boundary, as in
+    /// TS Cordis. Services still commit atomically after apply. Hosts selecting
+    /// Ordinary `plugin()` installation selects this before invoking plugin code.
+    /// Explicit prepared installation remains transactional unless selected by
+    /// its host. Cancellation and effect ownership are unchanged.
+    pub fn publish_events(&self) -> Result<(), ResourceError> {
+        if self.generation.is_cancelled() {
+            return Err(crate::GenerationClosed.into());
+        }
+        self.resources
+            .lock()
+            .expect("generation resources")
+            .live_events = true;
+        Ok(())
+    }
+    /// Synchronous configuration middleware, including other Fibers in the
+    /// selected namespace. Registration uses ordinary listener ownership.
+    pub fn on_config<F>(
+        &self,
+        options: crate::ListenerOptions,
+        callback: F,
+    ) -> Result<EffectHandle, ResourceError>
+    where
+        F: Fn(
+                crate::ConfigRequest,
+                crate::ConfigNext,
+            ) -> Result<crate::ConfigValue, crate::ConfigError>
+            + Send
+            + Sync
+            + 'static,
+    {
+        self.on::<crate::InternalConfig>(
+            crate::Listener::sync(move |_, request: crate::ConfigRequest| {
+                let next = request.next().map_err(crate::CallbackError::with_source)?;
+                callback(request, next).map_err(crate::CallbackError::with_source)
+            })
+            .options(options),
+        )
+    }
     pub(crate) fn new(
-        context: Context,
+        mut context: Context,
         id: FiberId,
         generation: Arc<Generation>,
         controls: Arc<UpdateControls>,
+        bindings: Arc<crate::service::ServiceBindings>,
     ) -> Self {
+        let resources = Arc::new(Mutex::new(Resources::default()));
+        context.access = Some(Arc::new(RunAccess {
+            runtime: Arc::downgrade(&context.inner),
+            generation: Arc::downgrade(&generation),
+            resources: Arc::downgrade(&resources),
+            bindings: bindings.clone(),
+            private_events: AtomicBool::new(true),
+        }));
+        context.refresh_view();
+        let retiring = resources.clone();
+        let closing = Arc::downgrade(&generation);
+        let cancellation = generation.cancellation();
+        generation.set_close_barrier(async move {
+            let graceful = || closing.upgrade().is_some_and(|generation| generation.is_graceful());
+            let exporters = retiring.lock().expect("generation resources").exporters.clone();
+            for exporter in exporters {
+                exporter.close();
+                exporter.drain_leases(Some(id)).await;
+            }
+            if graceful() {
+                let services = retiring.lock().expect("generation resources").services.clone();
+                for service in services { service.readers.drain_leases(Some(id)).await; }
+                let listeners: Vec<_> = retiring.lock().expect("generation resources").listeners.iter().map(|listener| listener.registration.occurrence.clone()).collect();
+                for listener in listeners { in_fiber(id, listener.drain_gracefully()).await; }
+            }
+            let children: Vec<_> = retiring
+                .lock()
+                .expect("generation resources")
+                .children
+                .values()
+                .cloned()
+                .collect();
+            for child in &children {
+                if graceful() { child.request_retire(); } else { child.request_stop(); }
+            }
+            for child in children {
+                let _wait = crate::wait_graph::WaitEdge::mandatory(
+                    Some(crate::wait_graph::WaitNode::Fiber(id)),
+                    crate::wait_graph::WaitNode::Fiber(child.id()),
+                );
+                if graceful() {
+                    let retire = in_fiber(id, child.retire());
+                    tokio::pin!(retire);
+                    tokio::select! { biased;
+                        _ = cancellation.cancelled() => { child.request_dispose(); let _ = retire.await; },
+                        _ = &mut retire => {},
+                    }
+                } else { let _ = in_fiber(id, child.dispose()).await; }
+            }
+            let services = retiring
+                .lock()
+                .expect("generation resources")
+                .services
+                .clone();
+            for service in services {
+                service.readers.drain(Some(id)).await;
+            }
+        });
+        let retained = resources.clone();
+        generation
+            .register("generation resources", move || async move {
+                drop(retained);
+                Ok::<_, std::convert::Infallible>(())
+            })
+            .expect("new generation is open")
+            .hidden();
+        {
+            let release = bindings.clone();
+            generation
+                .register("dependency bindings", move || async move {
+                    release.release();
+                    Ok::<_, std::convert::Infallible>(())
+                })
+                .expect("new generation is open")
+                .hidden();
+        }
         Self {
             context,
             id,
             generation,
-            resources: Arc::default(),
+            resources,
             controls,
         }
     }
 
-    pub fn child_scope(&self) -> Self {
-        self.with_context(self.context.child_scope())
+    pub fn with_child_event_scope(&self) -> Self {
+        self.with_context(self.context.with_child_event_scope())
     }
 
-    pub fn with_scope(&self, scope: Scope) -> Result<Self, DispatchError> {
-        Ok(self.with_context(self.context.with_scope(scope)?))
+    pub fn with_event_scope(&self, scope: EventScope) -> Result<Self, DispatchError> {
+        Ok(self.with_context(self.context.with_event_scope(scope)?))
+    }
+
+    /// Keep this generation's ownership while choosing explicit dispatch routing.
+    pub fn with_event_routing(&self, routing: crate::EventRouting) -> Self {
+        self.with_context(self.context.with_event_routing(routing))
     }
 
     pub fn with_realm<S: Service>(&self, realm: ServiceRealm) -> Result<Self, ServiceRealmError> {
         Ok(self.with_context(self.context.with_realm::<S>(realm)?))
     }
 
+    pub fn with_event_namespace(
+        &self,
+        namespace: crate::EventNamespace,
+    ) -> Result<Self, DispatchError> {
+        Ok(self.with_context(self.context.with_event_namespace(namespace)?))
+    }
+
     pub fn with_intercept<S: Service>(&self, config: impl Any + Send + Sync) -> Self {
         self.with_context(self.context.with_intercept::<S>(config))
     }
 
-    fn with_context(&self, context: Context) -> Self {
+    pub fn extend<T: Any + Send + Sync>(&self, value: T) -> Self {
+        self.with_context(self.context.extend(value))
+    }
+
+    pub fn with_base_url(&self, value: impl Into<Arc<str>>) -> Self {
+        self.with_context(self.context.with_base_url(value))
+    }
+
+    pub(crate) fn with_context(&self, context: Context) -> Self {
         // 派生视图沿用所属 Fiber 和同一代次的登记、发布、清理责任。
         Self {
             context,
@@ -119,7 +346,20 @@ impl ApplyContext {
         self.generation.cancellation()
     }
 
+    /// Resolve a declared dependency from this generation's committed view.
+    /// Own staged provisions are readable before publication, as in TS Cordis.
+    pub fn service_snapshot<S: Service>(&self) -> Result<Arc<S>, crate::ServiceLookupError> {
+        self.context.bound_service::<S>()
+    }
+
+    pub fn get<S: Service>(&self) -> Result<crate::ServiceRef<S>, crate::ServiceLookupError> {
+        self.context.get::<S>()
+    }
+
     pub fn is_cancelled(&self) -> bool {
+        self.generation.cancellation().is_cancelled()
+    }
+    pub fn is_closing(&self) -> bool {
         self.generation.is_cancelled()
     }
 
@@ -127,7 +367,11 @@ impl ApplyContext {
         self.generation.cancelled().await;
     }
 
-    pub fn effect<F, Fut, E>(&self, cleanup: F) -> Result<EffectHandle, GenerationClosed>
+    pub fn defer<F, Fut, E>(
+        &self,
+        label: impl Into<Arc<str>>,
+        cleanup: F,
+    ) -> Result<EffectHandle, GenerationClosed>
     where
         F: FnOnce() -> Fut + Send + 'static,
         Fut: Future<Output = Result<(), E>> + Send + 'static,
@@ -135,13 +379,64 @@ impl ApplyContext {
     {
         let id = self.id;
         self.generation
-            .register("effect", move || in_fiber(id, async { cleanup().await }))
+            .register(label, move || in_fiber(id, async { cleanup().await }))
+    }
+
+    pub fn defer_sync<F, E>(
+        &self,
+        label: impl Into<Arc<str>>,
+        cleanup: F,
+    ) -> Result<EffectHandle, GenerationClosed>
+    where
+        F: FnOnce() -> Result<(), E> + Send + 'static,
+        E: Into<CleanupError> + 'static,
+    {
+        self.defer(label, move || async move { cleanup().map_err(Into::into) })
+    }
+
+    pub fn context(&self) -> &Context {
+        &self.context
+    }
+
+    pub fn get_effects(&self) -> Vec<crate::EffectMeta> {
+        let mut effects = self.generation.effects();
+        effects.extend(self.effect_scope().get_effects());
+        effects
     }
 
     pub fn on_update<F, Fut, E>(&self, control: F) -> Result<EffectHandle, GenerationClosed>
     where
         F: Fn(UpdatePreview) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<(), E>> + Send + 'static,
+        E: Into<CleanupError> + 'static,
+    {
+        self.on_update_decision(move |preview| {
+            let future = control(preview);
+            async move { future.await.map(|()| crate::UpdateDecision::Restart) }
+        })
+    }
+
+    pub fn config_ref<P: crate::Plugin>(
+        &self,
+    ) -> Result<crate::ConfigRef<P>, crate::ConfigReadError> {
+        let fiber = self
+            .context
+            .inner
+            .registry
+            .get(self.id)
+            .ok_or(crate::ConfigReadError::Inactive)?;
+        let reference = crate::ConfigRef::new(&fiber, &self.generation);
+        reference.snapshot()?;
+        Ok(reference)
+    }
+
+    pub fn on_update_decision<F, Fut, E>(
+        &self,
+        control: F,
+    ) -> Result<EffectHandle, GenerationClosed>
+    where
+        F: Fn(UpdatePreview) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<crate::UpdateDecision, E>> + Send + 'static,
         E: Into<CleanupError> + 'static,
     {
         let control: Arc<UpdateControl> = Arc::new(move |preview| {
@@ -172,16 +467,100 @@ impl ApplyContext {
         }
     }
 
-    pub fn provide<S: Service>(&self, value: Arc<S>) -> Result<EffectHandle, ResourceError> {
+    pub fn provide<S: Service>(
+        &self,
+        value: Arc<S>,
+    ) -> Result<ServicePublication<S>, ResourceError> {
+        self.provide_service(Some(value), None, None)
+    }
+
+    /// Reserve a service slot even when its value is currently absent.
+    /// As in TS, an empty slot still satisfies inject unless its check rejects it.
+    pub fn provide_optional<S: Service>(
+        &self,
+        value: Option<Arc<S>>,
+    ) -> Result<ServicePublication<S>, ResourceError> {
+        self.provide_service(value, None, None)
+    }
+
+    pub fn provide_checked<S, F>(
+        &self,
+        value: Option<Arc<S>>,
+        check: F,
+    ) -> Result<ServicePublication<S>, ResourceError>
+    where
+        S: Service,
+        F: Fn(Option<&S>) -> bool + Send + Sync + 'static,
+    {
+        let check: Arc<crate::service::AvailabilityCheck> = Arc::new(move |value| {
+            check(value.as_ref().and_then(|value| value.downcast_ref::<S>()))
+        });
+        self.provide_service(value, Some(check), None)
+    }
+
+    /// Decide inject availability separately for each consuming plugin.
+    /// The synchronous check receives its pre-apply Context (identity, extensions
+    /// and dependency configuration), and runs without framework locks. A panic
+    /// rejects that consumer. Call `refresh` after external check state changes.
+    /// Reflective host lookups are independent of inject availability.
+    pub fn provide_for<S, F>(
+        &self,
+        value: Option<Arc<S>>,
+        check: F,
+    ) -> Result<ServicePublication<S>, ResourceError>
+    where
+        S: Service,
+        F: Fn(Option<&S>, &Context) -> bool + Send + Sync + 'static,
+    {
+        let check: Arc<crate::service::ConsumerCheck> = Arc::new(move |value, context| {
+            check(
+                value.as_ref().and_then(|value| value.downcast_ref::<S>()),
+                context,
+            )
+        });
+        self.provide_service(value, None, Some(check))
+    }
+
+    fn provide_service<S: Service>(
+        &self,
+        value: Option<Arc<S>>,
+        check: Option<Arc<crate::service::AvailabilityCheck>>,
+        consumer_check: Option<Arc<crate::service::ConsumerCheck>>,
+    ) -> Result<ServicePublication<S>, ResourceError> {
         let inner = &self.context.inner;
-        let candidate = inner
-            .catalog()
-            .services
-            .candidate(self.service_view.key::<S>(), value);
+        let candidate = {
+            let mut catalog = inner.catalog();
+            match value {
+                Some(value) => catalog
+                    .services
+                    .candidate(self.service_view.key::<S>(), value),
+                None => catalog
+                    .services
+                    .candidate_optional::<S>(self.service_view.key::<S>(), None),
+            }
+            .for_owner(self.id)
+            .with_check(check)
+            .with_consumer_check(consumer_check)
+        };
+        let (revision, available) = match candidate.evaluate() {
+            Ok(evaluation) => evaluation,
+            Err(crate::ServiceUpdateError::CheckPanicked) => {
+                inner.observations.log(
+                    crate::LogLevel::Error,
+                    "cordis.service",
+                    format!("availability check for {} panicked", S::NAME),
+                );
+                candidate.unavailable_snapshot()
+            }
+            Err(error) => return Err(error.into()),
+        };
+        candidate.commit_availability(revision, available)?;
         let key = candidate.key;
         let occurrence = candidate.occurrence;
         let runtime = Arc::downgrade(inner);
         let resources = Arc::downgrade(&self.resources);
+        let readers = candidate.readers.clone();
+        let owner = candidate.owner;
         let cleanup: Cleanup = Box::new(move || {
             Box::pin(async move {
                 if let Some(inner) = runtime.upgrade() {
@@ -189,6 +568,7 @@ impl ApplyContext {
                     let (removed, notifications, held) = {
                         let mut catalog = inner.catalog();
                         let removed = catalog.services.withdraw(key, occurrence);
+                        let staged = catalog.services.unstage(key, occurrence);
                         let notifications = catalog
                             .services
                             .notifications(removed.iter().map(|entry| entry.key));
@@ -200,16 +580,12 @@ impl ApplyContext {
                                 .position(|entry| entry.occurrence == occurrence)?;
                             Some(resources.services.swap_remove(index))
                         });
-                        (removed, notifications, held)
+                        (removed, notifications, (held, staged))
                     };
                     notifications.notify();
-                    if removed.is_some() {
-                        inner
-                            .observations
-                            .publish(ObservationKind::ServiceVisibility {
-                                name: key.name.into(),
-                                visible: false,
-                            });
+                    readers.drain(owner).await;
+                    if let Some(publication) = &removed {
+                        inner.announce_service(publication.change(false));
                     }
                     drop((removed, held));
                 }
@@ -228,6 +604,10 @@ impl ApplyContext {
                 catalog.services.publish_batch(batch);
                 Some(catalog.services.notifications([key]))
             } else {
+                catalog
+                    .services
+                    .stage(&candidate)
+                    .map_err(ResourceError::from)?;
                 None
             };
             resources.services.push(candidate.clone());
@@ -235,77 +615,9 @@ impl ApplyContext {
         })?;
         if let Some(notifications) = publication {
             notifications.notify();
-            inner
-                .observations
-                .publish(ObservationKind::ServiceVisibility {
-                    name: S::NAME.into(),
-                    visible: true,
-                });
+            inner.announce_service(candidate.change(true));
         }
-        Ok(effect)
-    }
-
-    pub fn listen<E: crate::Event>(
-        &self,
-        options: ListenerOptions,
-        listener: Listener<E>,
-    ) -> Result<EffectHandle, ResourceError> {
-        let inner = &self.context.inner;
-        let staged = inner.catalog().events.prepare(
-            &self.scope,
-            Some(self.id),
-            Some(self.cancellation()),
-            options,
-            &listener,
-        )?;
-        let registration = Arc::new(ListenerRegistration {
-            name: E::NAME,
-            occurrence: staged.occurrence(),
-            retired: Mutex::new(None),
-        });
-        let runtime = Arc::downgrade(inner);
-        let held = Arc::downgrade(&self.resources);
-        let owned = registration.clone();
-        let cleanup: Cleanup = Box::new(move || {
-            Box::pin(async move {
-                if let Some(inner) = runtime.upgrade() {
-                    remove_listener(&inner, held.upgrade(), &owned).await;
-                }
-                Ok(())
-            })
-        });
-        let (outcome, effect) = self.generation.register_with(E::NAME, cleanup, || {
-            let mut catalog = inner.catalog();
-            let mut resources = self.resources.lock().expect("generation resources");
-            let outcome = if resources.published {
-                catalog
-                    .events
-                    .preflight(&[&staged])
-                    .map_err(ResourceError::from)?;
-                Some(catalog.events.publish(vec![staged]))
-            } else {
-                resources.listeners.push(ListenerResource {
-                    staged: Some(staged),
-                    registration: registration.clone(),
-                });
-                return Ok(None);
-            };
-            resources.listeners.push(ListenerResource {
-                staged: None,
-                registration: registration.clone(),
-            });
-            Ok::<_, ResourceError>(outcome)
-        })?;
-        if let Some(discarded) = outcome {
-            drop(discarded);
-            inner
-                .observations
-                .publish(ObservationKind::ListenerRegistration {
-                    event: E::NAME.into(),
-                    registered: true,
-                });
-        }
-        Ok(effect.reject_wait(move || registration.occurrence.is_invoking()))
+        Ok(ServicePublication::new(self, candidate, effect))
     }
 
     pub(crate) fn commit<T>(
@@ -317,7 +629,7 @@ impl ApplyContext {
         let inner = &self.context.inner;
         let changes = self.generation.with_open(|| {
             let mut catalog = inner.catalog();
-            if catalog.services.resolve(dependencies) != expected {
+            if !catalog.services.matches(dependencies, expected) {
                 return Ok(None);
             }
             let mut resources = self.resources.lock().expect("generation resources");
@@ -330,20 +642,32 @@ impl ApplyContext {
                     .collect::<Vec<_>>(),
             )?;
             catalog.services.publish_batch(&resources.services);
-            let keys: Vec<_> = resources.services.iter().map(|entry| entry.key).collect();
-            let notifications = catalog.services.notifications(keys.iter().copied());
+            let keys: Vec<_> = resources
+                .services
+                .iter()
+                .map(|entry| entry.change(true))
+                .collect();
+            let notifications = catalog
+                .services
+                .notifications(keys.iter().map(|entry| entry.key));
+            let mut events = Vec::new();
             let listeners: Vec<_> = resources
                 .listeners
                 .iter_mut()
-                .filter_map(|entry| entry.staged.take())
+                .filter_map(|entry| {
+                    let staged = entry.staged.take()?;
+                    events.push(entry.registration.name);
+                    Some(staged)
+                })
                 .collect();
-            let events = resources
-                .listeners
-                .iter()
-                .map(|entry| entry.registration.name)
-                .collect::<Vec<_>>();
             let discarded = catalog.events.publish(listeners);
             resources.published = true;
+            self.context
+                .access
+                .as_ref()
+                .expect("plugin access")
+                .private_events
+                .store(false, Ordering::Release);
             // 目录和 Active 状态使用同一提交边界，状态通知由锁外调用方发出。
             let previous = mark_active();
             Ok::<_, ResourceError>(Some((notifications, keys, events, discarded, previous)))
@@ -354,26 +678,20 @@ impl ApplyContext {
         drop(discarded);
         notifications.notify();
         for key in keys {
-            inner
-                .observations
-                .publish(ObservationKind::ServiceVisibility {
-                    name: key.name.into(),
-                    visible: true,
-                });
+            inner.announce_service(key.clone());
         }
         for event in events {
-            inner
-                .observations
-                .publish(ObservationKind::ListenerRegistration {
-                    event: event.into(),
-                    registered: true,
-                });
+            inner.announce_listener(event, true);
         }
         Ok(Some(previous))
     }
 
     pub(crate) fn retire(&self) {
-        self.generation.seal();
+        if self.generation.is_graceful() {
+            self.generation.seal_gate();
+        } else {
+            self.generation.seal();
+        }
         let inner = &self.context.inner;
         let (removed, notifications, events) = {
             let mut catalog = inner.catalog();
@@ -383,6 +701,9 @@ impl ApplyContext {
                 .iter()
                 .filter_map(|entry| catalog.services.withdraw(entry.key, entry.occurrence))
                 .collect();
+            for entry in &resources.services {
+                catalog.services.unstage(entry.key, entry.occurrence);
+            }
             let notifications = catalog
                 .services
                 .notifications(removed.iter().map(|entry| entry.key));
@@ -390,7 +711,8 @@ impl ApplyContext {
             for listener in &resources.listeners {
                 let registration = &listener.registration;
                 if let Some(retired) = catalog.events.withdraw(&registration.occurrence) {
-                    *registration.retired.lock().expect("retired listener") = Some(retired);
+                    *registration.retired.lock().expect("retired listener") =
+                        Some(retired.with_staged(listener.staged.as_ref()));
                     if listener.staged.is_none() {
                         events.push(registration.name);
                     }
@@ -400,20 +722,10 @@ impl ApplyContext {
         };
         notifications.notify();
         for publication in removed {
-            inner
-                .observations
-                .publish(ObservationKind::ServiceVisibility {
-                    name: publication.key.name.into(),
-                    visible: false,
-                });
+            inner.announce_service(publication.change(false));
         }
         for event in events {
-            inner
-                .observations
-                .publish(ObservationKind::ListenerRegistration {
-                    event: event.into(),
-                    registered: false,
-                });
+            inner.announce_listener(event, false);
         }
     }
 }
@@ -443,18 +755,35 @@ async fn remove_listener(
                 .expect("retired listener")
                 .take()
         });
+        let retired = retired.map(|retired| {
+            retired.with_staged(held.as_ref().and_then(|held| held.staged.as_ref()))
+        });
         (retired, held, publish)
     };
     drop(staged);
     if visible {
-        inner
-            .observations
-            .publish(ObservationKind::ListenerRegistration {
-                event: registration.name.into(),
-                registered: false,
-            });
+        inner.announce_listener(registration.name, false);
     }
     if let Some(retired) = retired {
         retired.drain().await;
+    }
+}
+
+impl RuntimeInner {
+    fn announce_service(self: &Arc<Self>, change: crate::ServiceChange) {
+        let (name, visible) = (change.name, change.visible);
+        Context::from_runtime(self.clone()).notify_service(change);
+        self.observations
+            .publish(ObservationKind::ServiceVisibility {
+                name: name.into(),
+                visible,
+            });
+    }
+    fn announce_listener(&self, event: &'static str, registered: bool) {
+        self.observations
+            .publish(ObservationKind::ListenerRegistration {
+                event: event.into(),
+                registered,
+            });
     }
 }

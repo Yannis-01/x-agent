@@ -1,0 +1,5 @@
+error[E0599]: no method named `clone` found for struct `OwnedPlugin` in the current scope
+ --> tests/fixtures/type_contracts/fail_owned_plugin_clone.rs:2:47
+  |
+2 | fn copy(plugin: OwnedPlugin) { let _ = plugin.clone(); }
+  |                                               ^^^^^ method not found in `OwnedPlugin`

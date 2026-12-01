@@ -35,3 +35,7 @@
 [ "dev-dependencies"."tokio" ]
 "version" = "1"
 "features" = ["macros", "rt"]
+
+[[ "example" ]]
+"name" = "codeagent_cordis_tutorial"
+"path" = "examples/cordis_tutorial.rs"

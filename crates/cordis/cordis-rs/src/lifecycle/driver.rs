@@ -2,11 +2,11 @@
 
 use super::{
     Command, DisposeReport, Fiber, FiberFailure, FiberSnapshot, FiberState, GenerationId,
-    LifecycleError, NEXT_GENERATION, TerminalOutcome, UpdateControls, UpdatePreview, allocate,
-    in_fiber,
+    LifecycleError, NEXT_GENERATION, TerminalOutcome, UpdateControls, UpdateError, UpdateOutcome,
+    UpdatePreview, UpdateVeto, allocate, in_fiber,
 };
 use crate::{
-    ApplyContext, CleanupFailure,
+    CleanupFailure, PluginRunContext,
     effect::Generation,
     observation::{LogLevel, ObservationKind},
     panic_boundary,
@@ -20,7 +20,7 @@ use tokio::sync::mpsc;
 struct Candidate {
     id: GenerationId,
     generation: Arc<Generation>,
-    context: ApplyContext,
+    context: PluginRunContext,
     controls: Arc<UpdateControls>,
 }
 
@@ -30,6 +30,8 @@ struct Driver {
     target: Option<Vec<DependencyTarget>>,
     candidate: Option<Candidate>,
     terminal_failures: Arc<[CleanupFailure]>,
+    config_ready: bool,
+    config_groups: Vec<crate::ResourceGroup>,
 }
 
 pub(super) fn run(
@@ -52,6 +54,8 @@ pub(super) fn run(
         target: None,
         candidate: None,
         terminal_failures: Arc::from([]),
+        config_ready: false,
+        config_groups: Vec::new(),
     };
 
     // 所有权在创建 Future 时交付，覆盖执行器从未 poll 此任务的情况。
@@ -62,10 +66,14 @@ impl Driver {
     async fn drive(&mut self, mut commands: mpsc::UnboundedReceiver<Command>) {
         while !self.fiber.is_stopping() {
             // 先订阅再解析，覆盖解析到等待期间发生的发布变更。
-            let mut dependencies = self.fiber.context.watch(&self.dependencies);
+            let watched = self.dependencies.clone();
+            let mut dependencies = self.fiber.context.watch(&watched);
             self.reconcile(false).await;
             if self.fiber.is_stopping() {
                 break;
+            }
+            if self.dependencies != watched {
+                continue;
             }
             tokio::select! {
                 biased;
@@ -111,74 +119,160 @@ impl Driver {
     async fn update(
         &mut self,
         base_revision: u64,
-        payload: PluginPayload,
-        reply: &mut super::Reply,
-    ) -> Result<FiberSnapshot, LifecycleError> {
+        template: PluginPayload,
+        reply: &mut tokio::sync::oneshot::Sender<Result<UpdateOutcome, UpdateError>>,
+    ) -> Result<UpdateOutcome, UpdateError> {
         let revision = self.fiber.control.lock().unwrap().config_revision;
         if revision != base_revision {
-            return Err(LifecycleError::StaleChange);
+            return Err(LifecycleError::StaleChange.into());
         }
-        let next_revision = revision.checked_add(1).expect("配置修订耗尽");
-
-        let preview = UpdatePreview {
-            fiber_id: self.fiber.id,
-            config_revision: revision,
-            candidate_config_revision: next_revision,
-        };
-        let old_payload = 'approval: loop {
+        let next_revision = revision
+            .checked_add(1)
+            .expect("configuration revision exhausted");
+        enum Approval {
+            Drift,
+            Fail(LifecycleError),
+            Veto(UpdateVeto),
+            Commit(Option<PluginPayload>, crate::UpdateDecision),
+        }
+        let (old_payload, decision, payload, resolution) = 'approval: loop {
             self.reconcile(false).await;
-            if self.fiber.is_stopping() {
-                return Err(LifecycleError::Closing);
+            if self.fiber.is_stopping() || reply.is_closed() {
+                return Err(LifecycleError::Closing.into());
             }
-            if reply.is_closed() {
-                return Ok(self.fiber.snapshot());
-            }
-
             let mut changes = self.fiber.context.watch(&self.dependencies);
-            let target = self.fiber.context.resolve(&self.dependencies);
+            let target = self
+                .fiber
+                .context
+                .resolve(self.fiber.id, &self.dependencies);
             if self.target.as_ref() != Some(&target) {
                 continue;
             }
+            let handle = crate::FiberHandle::from_fiber(self.fiber.clone());
+            let (payload, resolution) = crate::configuration::prepare_payload(
+                &handle,
+                &template,
+                crate::ConfigPhase::Update,
+            )
+            .await
+            .map_err(|e| LifecycleError::UpdateDenied(Box::new(e)))?;
+            let preview = UpdatePreview {
+                fiber_id: self.fiber.id,
+                config_revision: revision,
+                candidate_config_revision: next_revision,
+                previous_input: self
+                    .fiber
+                    .control
+                    .lock()
+                    .unwrap()
+                    .payload
+                    .as_ref()
+                    .expect("live payload")
+                    .erased_input(),
+                candidate_input: payload.erased_input(),
+                plugin_type: payload.plugin_type(),
+            };
             let verdict = if let Some(candidate) = &self.candidate {
                 let review = candidate.controls.review(preview);
                 tokio::pin!(review);
                 loop {
                     tokio::select! {
                         biased;
-                        _ = self.fiber.wait_stop() => return Err(LifecycleError::Closing),
-                        _ = reply.closed() => return Ok(self.fiber.snapshot()),
+                        _ = self.fiber.wait_stop() => { resolution.discard().await; return Err(LifecycleError::Closing.into()); },
+                        _ = reply.closed() => { resolution.discard().await; return Err(LifecycleError::Closing.into()); },
                         _ = changes.changed() => {
-                            if self.fiber.context.resolve(&self.dependencies) != target {
-                                continue 'approval;
+                            if self.fiber.context.resolve(self.fiber.id, &self.dependencies) != target {
+                                resolution.discard().await; continue 'approval;
                             }
                         }
                         result = &mut review => break result,
                     }
                 }
             } else {
-                Ok(())
+                Ok(crate::UpdateDecision::Restart)
             };
-
-            let mut control = self.fiber.control.lock().unwrap();
-            if control.terminal {
-                return Err(LifecycleError::Closing);
+            let approval = {
+                let mut control = self.fiber.control.lock().unwrap();
+                if control.terminal || reply.is_closed() {
+                    Approval::Fail(LifecycleError::Closing)
+                } else {
+                    let catalog = self.fiber.context.inner().catalog();
+                    if !catalog.services.matches(&self.dependencies, &target) {
+                        Approval::Drift
+                    } else {
+                        match verdict {
+                            Err(LifecycleError::UpdateDenied(reason)) => {
+                                Approval::Veto(UpdateVeto {
+                                    snapshot: Box::new(self.fiber.snapshot()),
+                                    reason: reason.into(),
+                                })
+                            }
+                            Err(error) => Approval::Fail(error),
+                            Ok(decision) => {
+                                let decision = if control
+                                    .payload
+                                    .as_ref()
+                                    .expect("live payload")
+                                    .dependencies()
+                                    .same_requirements(payload.dependencies())
+                                {
+                                    decision
+                                } else {
+                                    crate::UpdateDecision::Restart
+                                };
+                                control.config_revision = next_revision;
+                                Approval::Commit(control.payload.replace(payload.clone()), decision)
+                            }
+                        }
+                    }
+                }
+            };
+            match approval {
+                Approval::Drift => {
+                    resolution.discard().await;
+                    continue;
+                }
+                Approval::Fail(error) => {
+                    resolution.discard().await;
+                    return Err(error.into());
+                }
+                Approval::Veto(veto) => {
+                    resolution.discard().await;
+                    return Ok(UpdateOutcome::Vetoed(veto));
+                }
+                Approval::Commit(old, decision) => break (old, decision, payload, resolution),
             }
-            if reply.is_closed() {
-                return Ok(self.fiber.snapshot());
-            }
-            let catalog = self.fiber.context.inner().catalog();
-            if catalog.services.resolve(&self.dependencies) != target {
-                continue;
-            }
-            // 只有对应当前目标的控制结果才可决定提交。旧输入在锁外析构。
-            verdict?;
-            control.config_revision = next_revision;
-            break control.payload.replace(payload.clone());
         };
         drop(old_payload);
         self.dependencies = self.fiber.context.bind(payload.dependencies());
-        self.reconcile(true).await;
+        if decision == crate::UpdateDecision::Keep && self.candidate.is_some() {
+            if let Some(group) = resolution.commit() {
+                self.config_groups.push(group);
+            }
+            self.target = self.target.take().map(|targets| {
+                self.dependencies
+                    .iter()
+                    .map(|dependency| {
+                        targets
+                            .iter()
+                            .find(|t| &t.dependency == dependency)
+                            .expect("Keep preserves dependency requirements")
+                            .clone()
+                    })
+                    .collect()
+            });
+            let generation = self.candidate.as_ref().map(|c| c.id);
+            self.publish(FiberState::Active, generation, Vec::new(), None);
+        } else {
+            resolution.discard().await;
+            self.reconcile(true).await;
+        }
         self.stable_snapshot()
+            .map(UpdateOutcome::Committed)
+            .map_err(|cause| UpdateError::AfterCommit {
+                revision: next_revision,
+                cause,
+            })
     }
 
     fn stable_snapshot(&self) -> Result<FiberSnapshot, LifecycleError> {
@@ -190,9 +284,18 @@ impl Driver {
     }
 
     async fn reconcile(&mut self, mut force: bool) {
+        if force && self.candidate.is_none() {
+            for group in self.config_groups.drain(..) {
+                let _ = group.close().await;
+            }
+            self.config_ready = false;
+        }
         while !self.fiber.is_stopping() {
             let mut watch = self.fiber.context.watch(&self.dependencies);
-            let target = self.fiber.context.resolve(&self.dependencies);
+            let target = self
+                .fiber
+                .context
+                .resolve(self.fiber.id, &self.dependencies);
             if !force && self.target.as_ref() == Some(&target) {
                 return;
             }
@@ -203,7 +306,63 @@ impl Driver {
             if self.fiber.is_stopping() {
                 return;
             }
-            if self.fiber.context.resolve(&self.dependencies) != target {
+            if !self.config_ready {
+                let base = self
+                    .fiber
+                    .control
+                    .lock()
+                    .unwrap()
+                    .payload
+                    .clone()
+                    .expect("live payload");
+                let handle = crate::FiberHandle::from_fiber(self.fiber.clone());
+                let prepared = crate::configuration::prepare_payload(
+                    &handle,
+                    &base,
+                    crate::ConfigPhase::Apply,
+                )
+                .await;
+                match prepared {
+                    Ok((payload, resolution)) => {
+                        let old = {
+                            let mut control = self.fiber.control.lock().unwrap();
+                            if control.terminal {
+                                return;
+                            }
+                            control.payload.replace(payload.clone())
+                        };
+                        drop(old);
+                        self.dependencies = self.fiber.context.bind(payload.dependencies());
+                        if let Some(group) = resolution.commit() {
+                            self.config_groups.push(group);
+                        }
+                        self.config_ready = true;
+                        self.target = None;
+                        continue;
+                    }
+                    Err(error) => {
+                        let failure = Arc::new(FiberFailure {
+                            generation_id: GenerationId(allocate(&NEXT_GENERATION)),
+                            cause: Arc::new(error),
+                            cleanup_failures: Arc::from([]),
+                        });
+                        self.publish_live(
+                            FiberState::Failed,
+                            None,
+                            Vec::new(),
+                            Some(failure),
+                            &target,
+                        );
+                        return;
+                    }
+                }
+            }
+            if self
+                .fiber
+                .context
+                .resolve(self.fiber.id, &self.dependencies)
+                != target
+            {
                 self.target = None;
                 continue;
             }
@@ -219,7 +378,7 @@ impl Driver {
                 continue;
             }
 
-            let Some((payload, candidate)) = self.begin_candidate() else {
+            let Some((payload, candidate)) = self.begin_candidate(&target) else {
                 return;
             };
             let generation_id = candidate.id;
@@ -237,25 +396,74 @@ impl Driver {
             }
 
             let result = {
-                let application = in_fiber(
+                let application_ctx = ctx.clone();
+                let application_payload = payload.clone();
+                let application_fiber = self.fiber.clone();
+                let application_dependencies = self.dependencies.clone();
+                let mut application_target = target.clone();
+                let mut body = Box::pin(in_fiber(
                     self.fiber.id,
-                    AssertUnwindSafe(payload.apply(ctx.clone())).catch_unwind(),
-                );
+                    AssertUnwindSafe(
+                        async move { application_payload.apply(application_ctx).await },
+                    )
+                    .catch_unwind(),
+                ));
+                let guarded = std::future::poll_fn(move |cx| {
+                    if application_fiber.is_stopping() {
+                        return std::task::Poll::Ready(None);
+                    }
+                    let unchanged = application_fiber
+                        .context
+                        .inner()
+                        .catalog()
+                        .services
+                        .matches(&application_dependencies, &application_target);
+                    if !unchanged {
+                        // Recheck only changed evidence, outside framework locks.
+                        // An unchanged consumer verdict must not restart apply.
+                        let current = application_fiber
+                            .context
+                            .resolve(application_fiber.id, &application_dependencies);
+                        if current != application_target {
+                            return std::task::Poll::Ready(None);
+                        }
+                        application_target = current;
+                    }
+                    if application_fiber.is_stopping() {
+                        std::task::Poll::Ready(None)
+                    } else {
+                        body.as_mut().poll(cx).map(Some)
+                    }
+                });
+                let (application, abort) = self.fiber.context.inner().microtasks.start(guarded);
+                let cancel = abort.clone();
+                let application = crate::microtask::scoped(application, abort);
                 tokio::pin!(application);
                 loop {
                     tokio::select! {
                         biased;
-                        _ = self.fiber.wait_stop() => return,
+                        _ = self.fiber.wait_stop() => {
+                            cancel.cancel();
+                            cancel.wait().await;
+                            return;
+                        },
                         _ = watch.changed() => {
-                            if self.fiber.context.resolve(&self.dependencies) != target {
+                            if self.fiber.context.resolve(self.fiber.id, &self.dependencies) != target {
+                                cancel.cancel();
+                                cancel.wait().await;
                                 break None;
                             }
                         }
                         result = &mut application => {
-                            break Some(result.unwrap_or_else(|payload| {
-                                panic_boundary::discard(payload);
-                                Err(Box::new(ApplyPanicked))
-                            }));
+                            let result = match result {
+                                Ok(Some(result)) => result.unwrap_or_else(|payload| {
+                                    panic_boundary::discard(payload);
+                                    Err(Box::new(ApplyPanicked))
+                                }),
+                                Ok(None) => break None,
+                                Err(error) => Err(Box::new(error) as BoxError),
+                            };
+                            break Some(result);
                         }
                     }
                 }
@@ -272,8 +480,9 @@ impl Driver {
                 });
                 match publication {
                     Ok(Some(previous)) => {
+                        let previous_state = previous.state;
                         drop(previous);
-                        self.notify(next);
+                        self.notify(next, previous_state);
                         return;
                     }
                     Ok(None) => {}
@@ -303,21 +512,32 @@ impl Driver {
         }
     }
 
-    fn begin_candidate(&self) -> Option<(PluginPayload, Candidate)> {
+    fn begin_candidate(&self, expected: &[DependencyTarget]) -> Option<(PluginPayload, Candidate)> {
         let fiber = &self.fiber;
         let generation = Generation::new(fiber.context.inner().executor.clone(), Some(fiber.id));
-        let payload = {
+        let controls = Arc::new(UpdateControls::default());
+        let (payload, context) = {
             let mut control = fiber.control.lock().unwrap();
             if control.terminal {
                 return None;
             }
+            // Do not expose a sealable generation before its framework-owned
+            // resources and release hooks have been installed. No plugin callback
+            // runs during this construction; request_stop uses this same gate.
+            let context = fiber.context.new_scope(
+                fiber.id,
+                generation.clone(),
+                controls.clone(),
+                &self.dependencies,
+                expected,
+            );
             control.generation = Some(generation.clone());
-            control.payload.clone().expect("非终止 Fiber 保留准备值")
+            control.live_context = Some((*context).clone());
+            (
+                control.payload.clone().expect("非终止 Fiber 保留准备值"),
+                context,
+            )
         };
-        let controls = Arc::new(UpdateControls::default());
-        let context = fiber
-            .context
-            .new_apply(fiber.id, generation.clone(), controls.clone());
         Some((
             payload,
             Candidate {
@@ -334,11 +554,26 @@ impl Driver {
             return Arc::from([]);
         };
         candidate.context.retire();
+        let fiber_effects = {
+            let control = self.fiber.control.lock().unwrap();
+            control.fiber_effects.seal_gate();
+            control.fiber_effects.clone()
+        };
         if publish_unloading {
             self.publish(FiberState::Unloading, Some(candidate.id), Vec::new(), None);
         }
-        let failures = candidate.generation.close().await;
-        let old = self.fiber.control.lock().unwrap().generation.take();
+        let mut combined = candidate.generation.close().await.to_vec();
+        combined.extend(fiber_effects.close().await.iter().cloned());
+        let failures: Arc<[CleanupFailure]> = combined.into();
+        self.config_ready = false;
+        self.config_groups.clear();
+        let old = {
+            let mut control = self.fiber.control.lock().unwrap();
+            if !control.terminal {
+                control.fiber_effects = self.fiber.fresh_effects();
+            }
+            (control.generation.take(), control.live_context.take())
+        };
         drop(old);
         for failure in failures.iter() {
             // 日志仅格式化框架元数据。插件提供的原始错误留在清理报告中。
@@ -389,8 +624,10 @@ impl Driver {
         failure: Option<Arc<FiberFailure>>,
     ) -> FiberSnapshot {
         let next = self.next_snapshot(state, generation_id, missing_dependencies, failure);
-        drop(self.fiber.replace_snapshot(next.clone()));
-        self.notify(next.clone());
+        let previous = self.fiber.replace_snapshot(next.clone());
+        let previous_state = previous.state;
+        drop(previous);
+        self.notify(next.clone(), previous_state);
         next
     }
 
@@ -410,27 +647,55 @@ impl Driver {
                 return false;
             }
             let catalog = self.fiber.context.inner().catalog();
-            if catalog.services.resolve(&self.dependencies) != target {
+            if !catalog.services.matches(&self.dependencies, target) {
                 return false;
             }
             self.fiber.replace_snapshot(next.clone())
         };
+        let previous_state = previous.state;
         drop(previous);
-        self.notify(next);
+        self.notify(next, previous_state);
         true
     }
 
-    fn notify(&self, snapshot: FiberSnapshot) {
+    fn notify(&self, snapshot: FiberSnapshot, previous: FiberState) {
         self.fiber.notify_revision(snapshot.revision);
         self.fiber
             .context
             .inner()
             .observations
-            .publish(ObservationKind::FiberStateChanged(snapshot));
+            .publish(ObservationKind::FiberStateChanged(snapshot.clone()));
+        if previous == snapshot.state {
+            return;
+        }
+        // No catalog, control or snapshot lock may be held across plugin code.
+        // This also works for Disposed, after the registry entry is removed.
+        self.fiber.context.notify_internal::<crate::InternalStatus>(
+            crate::StatusChange {
+                fiber: crate::FiberHandle::from_fiber(self.fiber.clone()),
+                previous,
+                current: snapshot,
+            },
+            Ok,
+            "status listener failed",
+        );
     }
 
     async fn finish(&mut self) {
-        self.retire_candidate(true).await;
+        // Another worker can see terminal before the stop notification returns.
+        // Never begin cleanup while that synchronous notification is in flight.
+        self.fiber.wait_stop().await;
+        if self.candidate.is_some() {
+            self.retire_candidate(true).await;
+        } else {
+            let effects = self.fiber.control.lock().unwrap().fiber_effects.clone();
+            let failures = effects.close().await;
+            // retire_candidate may already have stored the combined running
+            // generation + stable-effect report while a stop raced cleanup.
+            if self.terminal_failures.is_empty() {
+                self.terminal_failures = failures;
+            }
+        }
         if self.fiber.snapshot().state != FiberState::Unloading {
             self.publish(FiberState::Unloading, None, Vec::new(), None);
         }
@@ -439,9 +704,7 @@ impl Driver {
         let runtime = self.fiber.context.inner();
         runtime.registry.remove(self.fiber.id);
         let final_snapshot = self.publish(FiberState::Disposed, None, Vec::new(), None);
-        runtime.observations.publish(ObservationKind::FiberRemoved {
-            fiber_id: self.fiber.id,
-        });
+        self.fiber.announce_removed();
         self.fiber
             .disposed
             .send_replace(Some(TerminalOutcome::Disposed(DisposeReport {
@@ -463,19 +726,27 @@ impl Drop for Driver {
             let _ = panic_boundary::run(|| candidate.context.retire());
             let _ = panic_boundary::run(|| drop(candidate));
         }
-        let (payload, generation) = {
+        let (payload, generation, context, fiber_effects) = {
             let mut control = self.fiber.control.lock().unwrap();
-            (control.payload.take(), control.generation.take())
+            (
+                control.payload.take(),
+                control.generation.take(),
+                control.live_context.take(),
+                control.fiber_effects.clone(),
+            )
         };
         if let Some(generation) = generation {
             generation.start_close();
+            fiber_effects.set_close_barrier(async move {
+                let _ = generation.close().await;
+            });
         }
+        fiber_effects.start_close();
         let _ = panic_boundary::run(|| drop(payload));
+        let _ = panic_boundary::run(|| drop(context));
         let runtime = self.fiber.context.inner();
         runtime.registry.remove(self.fiber.id);
-        runtime.observations.publish(ObservationKind::FiberRemoved {
-            fiber_id: self.fiber.id,
-        });
+        self.fiber.announce_removed();
         self.fiber
             .disposed
             .send_replace(Some(TerminalOutcome::DriverStopped));

@@ -1,5 +1,5 @@
 //! Debug handles follow their provider dependency and their own generation.
-use cordis_plugin_sdk::{ApplyContext, GenerationCancellation, InjectSpec, Plugin, Service};
+use cordis_plugin_sdk::{GenerationCancellation, InjectSpec, Plugin, PluginRunContext, Service};
 use core_contracts::runtime_diagnostics::CoreFiberHealth;
 use core_services::{DebugSessionsService, PluginFrameworkService, RuntimeSnapshotBackend};
 use std::{convert::Infallible, sync::Arc};
@@ -31,9 +31,9 @@ impl Plugin for DebugSessionsPlugin {
     fn inject(&self, _: &()) -> InjectSpec {
         InjectSpec::none().require::<PluginFrameworkService>()
     }
-    async fn apply(&self, ctx: ApplyContext, _: &()) -> Result<(), std::io::Error> {
+    async fn apply(&self, ctx: PluginRunContext, _: &()) -> Result<(), std::io::Error> {
         let source = ctx
-            .try_service::<PluginFrameworkService>()
+            .service_snapshot::<PluginFrameworkService>()
             .map_err(std::io::Error::other)?;
         ctx.provide(Arc::new(DebugSessionsService::new(DebugView {
             source,

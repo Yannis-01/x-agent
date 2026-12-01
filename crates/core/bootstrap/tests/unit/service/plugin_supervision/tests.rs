@@ -38,7 +38,9 @@ async fn primary_fault_stops_wasi_probes_but_only_explicit_shutdown_stops_worker
         .spawn(PreparedPlugin::prepare(WorkerSupervisionPlugin, worker_config).unwrap())
         .await
         .unwrap();
-    let worker = context.try_service::<WorkerSupervisionService>().unwrap();
+    let worker = context
+        .lookup_service::<WorkerSupervisionService>()
+        .unwrap();
     let (wasi_stopping, wasi_stop) = oneshot::channel();
     let (release_probe, probe_release) = oneshot::channel();
     let wasi_config = WasiHealthConfig {
@@ -58,7 +60,7 @@ async fn primary_fault_stops_wasi_probes_but_only_explicit_shutdown_stops_worker
         .spawn(PreparedPlugin::prepare(WasiHealthPlugin, wasi_config).unwrap())
         .await
         .unwrap();
-    let health = context.try_service::<WasiHealthService>().unwrap();
+    let health = context.lookup_service::<WasiHealthService>().unwrap();
 
     primary.send_replace(true);
     timeout(Duration::from_secs(2), wasi_stop)
@@ -117,7 +119,9 @@ async fn retiring_worker_supervision_waits_for_both_jobs_even_if_one_fails() {
         .spawn(PreparedPlugin::prepare(WorkerSupervisionPlugin, config).unwrap())
         .await
         .unwrap();
-    let service = context.try_service::<WorkerSupervisionService>().unwrap();
+    let service = context
+        .lookup_service::<WorkerSupervisionService>()
+        .unwrap();
     let retiring = tokio::spawn(async move { fiber.dispose().await.unwrap() });
     timeout(Duration::from_secs(2), waiting)
         .await

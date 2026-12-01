@@ -3,7 +3,7 @@
 use crate::executor::{
     RunningWorker, WorkerInvocationMode, WorkerProcessError, WorkerStateStartup, WorkerTermination,
 };
-use cordis_plugin_sdk::{ApplyContext, GenerationCancellation, InjectSpec, Plugin, Service};
+use cordis_plugin_sdk::{GenerationCancellation, InjectSpec, Plugin, PluginRunContext, Service};
 use core_contracts::plugin_management::{PackageView, PluginRouting};
 use core_services::base::ProfileView;
 use core_services::worker_host::{
@@ -168,17 +168,17 @@ impl Plugin for ExecutorPlugin {
         InjectSpec::none().require::<WorkerHostService>()
     }
 
-    async fn apply(&self, ctx: ApplyContext, _: &()) -> Result<(), io::Error> {
+    async fn apply(&self, ctx: PluginRunContext, _: &()) -> Result<(), io::Error> {
         let service = Arc::new(ExecutorService {
             worker_host: ctx
-                .try_service::<WorkerHostService>()
+                .service_snapshot::<WorkerHostService>()
                 .map_err(io::Error::other)?,
             cancellation: ctx.cancellation(),
             launches: Mutex::default(),
             idle: Notify::new(),
         });
         let owned = Arc::clone(&service);
-        ctx.effect(move || async move { owned.stop_workers().await })
+        ctx.defer("effect", move || async move { owned.stop_workers().await })
             .map_err(io::Error::other)?;
         ctx.provide(service).map_err(io::Error::other)?;
         Ok(())

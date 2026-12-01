@@ -1,6 +1,7 @@
 use cordis_rs::{
-    ApplyContext, EntrySpec, InjectSpec, LoadOutcome, LoadPlanBuilder, PlanError, Plugin,
-    PreparedLoad, PreparedPlugin, Runtime, Service, ServicePlacement,
+    InjectSpec, Plugin, PluginRunContext, PreparedPlugin, Runtime, Service, loader::EntrySpec,
+    loader::LoadOutcome, loader::LoadPlanBuilder, loader::PlanError, loader::PreparedLoad,
+    loader::ServicePlacement,
 };
 use std::{convert::Infallible, io, sync::Arc, time::Duration};
 use tokio::{
@@ -49,7 +50,7 @@ impl Plugin for FixturePlugin {
         }
     }
 
-    async fn apply(&self, _: ApplyContext, _: &()) -> Result<(), Self::ApplyError> {
+    async fn apply(&self, _: PluginRunContext, _: &()) -> Result<(), Self::ApplyError> {
         Ok(())
     }
 }
@@ -107,7 +108,7 @@ async fn loads_entries_in_tree_order_and_reports_failures_without_rolling_back_o
 
     let mut attempted = Vec::new();
     let report = plan
-        .execute(&context, |entry| {
+        .execute(&context, Handle::current(), |entry| {
             attempted.push(entry.id());
             if entry.plugin_key() == "failing" {
                 Err(io::Error::other("测试 Resolver 失败").into())
@@ -166,7 +167,7 @@ async fn applies_only_declared_explicit_placements_and_validates_required_depend
     let mut resolver_calls = 0;
     let report = builder
         .build()
-        .execute(&context, |_| {
+        .execute(&context, Handle::current(), |_| {
             resolver_calls += 1;
             Ok(prepared(true))
         })
@@ -198,7 +199,7 @@ async fn a_rejected_candidate_with_a_panicking_destructor_does_not_abort_the_pla
 
     let report = builder
         .build()
-        .execute(&runtime.context(), |entry| {
+        .execute(&runtime.context(), Handle::current(), |entry| {
             if entry.plugin_key() == "mismatch" {
                 Ok(PreparedLoad::new(
                     PreparedPlugin::prepare(
@@ -218,7 +219,7 @@ async fn a_rejected_candidate_with_a_panicking_destructor_does_not_abort_the_pla
 
     assert!(matches!(
         &report[0].outcome,
-        LoadOutcome::Failed(cordis_rs::LoadError::DependencyMismatch)
+        LoadOutcome::Failed(cordis_rs::loader::LoadError::DependencyMismatch)
     ));
     assert_eq!(runtime.snapshot().fibers.len(), 1);
     let LoadOutcome::Mounted(fiber) = &report[1].outcome else {
@@ -251,7 +252,7 @@ impl Plugin for RollbackFixture {
         InjectSpec::none()
     }
 
-    async fn apply(&self, context: ApplyContext, _: &()) -> Result<(), Self::ApplyError> {
+    async fn apply(&self, context: PluginRunContext, _: &()) -> Result<(), Self::ApplyError> {
         if self.name == "blocking" {
             self.stopping.notify_one();
             context.cancelled().await;
@@ -259,7 +260,7 @@ impl Plugin for RollbackFixture {
             let name = self.name;
             let disposed = self.disposed.clone();
             context
-                .effect(move || async move {
+                .defer("effect", move || async move {
                     let _ = disposed.send(name);
                     Ok::<(), Infallible>(())
                 })
@@ -286,7 +287,7 @@ async fn cancellation_disposes_unhanded_entries_in_reverse_order() {
     let task = tokio::spawn({
         let stopping = stopping.clone();
         async move {
-            plan.execute(&context, |entry| {
+            plan.execute(&context, Handle::current(), |entry| {
                 let plugin = RollbackFixture {
                     name: entry.config(),
                     stopping: stopping.clone(),
@@ -352,7 +353,7 @@ async fn cancel_plan_with_failed_entry(
     let loading = tokio::spawn({
         let entered = entered.clone();
         async move {
-            plan.execute(&context, |entry| {
+            plan.execute(&context, Handle::current(), |entry| {
                 let name = *entry.config();
                 if name == "failing" {
                     return Err(Box::new(ResolverErrorOnDrop));
@@ -403,7 +404,7 @@ async fn abandoned_errors_are_isolated_even_before_any_handle_is_acquired() {
 
 #[tokio::test]
 async fn a_resolver_panic_with_a_panicking_payload_drops_only_the_failing_entry() {
-    use cordis_rs::LoadError;
+    use cordis_rs::loader::LoadError;
 
     struct PanicPayload;
     impl Drop for PanicPayload {
@@ -424,7 +425,7 @@ async fn a_resolver_panic_with_a_panicking_payload_drops_only_the_failing_entry(
     builder.add_entry(root, EntrySpec::new("last", ())).unwrap();
     let plan = builder.build();
     let outcomes = plan
-        .execute(&runtime.context(), |entry| {
+        .execute(&runtime.context(), Handle::current(), |entry| {
             if entry.plugin_key() == "failing" {
                 std::panic::panic_any(PanicPayload);
             }

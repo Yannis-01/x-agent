@@ -1,5 +1,5 @@
 //! The logical owner is stable while its Cordis components retain their service names.
-use cordis_plugin_sdk::{Context, DisposeReport, FiberHandle, Plugin, PreparedPlugin};
+use cordis_plugin_sdk::{Context, DisposeReport, FiberHandle, Plugin};
 use std::io;
 
 pub struct Factory;
@@ -29,8 +29,10 @@ impl Factory {
                 "component belongs to another logical plugin",
             ));
         }
-        let prepared = PreparedPlugin::prepare(component, config).map_err(io::Error::other)?;
-        let handle = context.spawn(prepared).await.map_err(io::Error::other)?;
+        let handle = context
+            .plugin(component, config)
+            .await
+            .map_err(io::Error::other)?;
         Ok(Activation { handle })
     }
 }

@@ -3,7 +3,7 @@ pub use core_services::base::{RecoveryEvidenceService, RecoveryServiceError};
 // 为维护模式和正常运行提供同一套只读恢复扫描。
 
 use crate::recovery::{RecoveryError, RecoveryPluginError};
-use cordis_plugin_sdk::{ApplyContext, GenerationCancellation, InjectSpec, Plugin, Service};
+use cordis_plugin_sdk::{GenerationCancellation, InjectSpec, Plugin, PluginRunContext, Service};
 use core_contracts::recovery::{
     RecoveryEvidence, RecoveryReport, RecoveryStore, RecoveryStoreError,
 };
@@ -59,10 +59,10 @@ impl Plugin for RecoveryEvidencePlugin {
 
     async fn apply(
         &self,
-        context: ApplyContext,
+        context: PluginRunContext,
         schema: &Self::Input,
     ) -> Result<(), Self::ApplyError> {
-        let storage = context.try_service::<StoreService>()?;
+        let storage = context.service_snapshot::<StoreService>()?;
         context.provide(Arc::new(RecoveryEvidenceService::new(
             ManagedRecoveryEvidenceService {
                 schema: schema.clone(),
