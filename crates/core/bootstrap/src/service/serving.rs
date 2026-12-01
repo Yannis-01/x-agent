@@ -570,9 +570,18 @@ impl LocalService {
                 (),
             )
             .await?;
+        let release_available = self.release_query.is_some();
+        let release_routes = super::releases::routes(
+            &mut self.runtime,
+            self.release_query.take(),
+            self.authenticated_user_profile.take(),
+            shutdown.clone(),
+        )
+        .await?;
         // Axum 从外向内执行后挂载的中间件。观测包住访问检查，访问检查先于业务处理器。
         let mut app = router_with_transport(self.state, self.transport)
             .merge(local_routes)
+            .merge(release_routes)
             .merge(diagnostics::routes())
             .merge(manual_health::routes())
             .merge(operator_maintenance::routes())
@@ -601,6 +610,9 @@ impl LocalService {
                 diagnostics::metrics::observe,
             ))
             .layer(middleware::from_fn(crate::observability::observe_request));
+        if release_available {
+            app = app.layer(Extension(super::releases::Available));
+        }
         if let Some(operator_control) = operator_control {
             app = app.layer(Extension(operator_control));
         }

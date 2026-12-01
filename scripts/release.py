@@ -7,7 +7,10 @@ import sys
 from functools import partial
 from pathlib import Path
 
-from release_assets import ReleaseError, sign_archive, signature_request, verify_archive
+from release_assets import (
+    LINUX_INSTALLER_DOMAINS, ReleaseError, installer_signature_request, sign_archive,
+    signature_request, verify_archive,
+)
 from release_build import build
 from release_smoke import native_smoke
 
@@ -15,15 +18,26 @@ from release_smoke import native_smoke
 def arguments(argv):
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
-    build_parser = commands.add_parser("build", help="build the native binaries and stage a deterministic ZIP")
+    build_parser = commands.add_parser("build", help="build native binaries and stage a ZIP or Unix tar.zst")
     build_parser.add_argument("--plugin-public-keys", required=True, type=Path)
     build_parser.add_argument("--output", required=True, type=Path)
+    build_parser.add_argument("--product-version", help="product version to embed and package (defaults to CODEAGENT3_VERSION or the Core crate version)")
+    build_parser.add_argument("--expires-at", help="signed release deadline in UTC RFC 3339 seconds")
     build_parser.add_argument("--offline", action="store_true")
+    build_parser.add_argument("--with-update-tools", action="store_true", help="include updater and launcher for first installation")
     build_parser.add_argument("--allow-dirty", action="store_true", help="allow a local fixture build from a dirty worktree")
 
     request = commands.add_parser("signature-request", help="write the message for an offline Ed25519 signing tool")
     request.add_argument("--archive", required=True, type=Path)
     request.add_argument("--output", required=True, type=Path)
+
+    installer_request = commands.add_parser(
+        "installer-signature-request",
+        help="write the target-bound Ed25519 signing message for a legacy Linux installer",
+    )
+    installer_request.add_argument("--installer", required=True, type=Path)
+    installer_request.add_argument("--target", required=True, choices=LINUX_INSTALLER_DOMAINS)
+    installer_request.add_argument("--output", required=True, type=Path)
 
     sign = commands.add_parser("sign", help="sign using an existing local Ed25519 private key")
     sign.add_argument("--archive", required=True, type=Path)
@@ -31,7 +45,7 @@ def arguments(argv):
     sign.add_argument("--public-key", required=True, type=Path)
     sign.add_argument("--signature", required=True, type=Path)
 
-    verify = commands.add_parser("verify", help="verify a ZIP with an independently trusted Ed25519 public key")
+    verify = commands.add_parser("verify", help="verify a release archive with an independently trusted Ed25519 public key")
     verify.add_argument("--archive", required=True, type=Path)
     verify.add_argument("--public-key", required=True, type=Path)
     verify.add_argument("--signature", required=True, type=Path)
@@ -47,9 +61,12 @@ def main(argv=None):
     options = arguments(argv)
     try:
         if options.command == "build":
-            build(options.output, options.plugin_public_keys, options.offline, options.allow_dirty)
+            build(options.output, options.plugin_public_keys, options.offline, options.allow_dirty,
+                  options.with_update_tools, product_version=options.product_version, expires_at=options.expires_at)
         elif options.command == "signature-request":
             signature_request(options.archive, options.output)
+        elif options.command == "installer-signature-request":
+            installer_signature_request(options.installer, options.target, options.output)
         elif options.command == "sign":
             sign_archive(options.archive, options.private_key, options.public_key, options.signature)
         else:

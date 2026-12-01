@@ -6,6 +6,10 @@ mod maintenance;
 #[cfg(test)]
 #[path = "../tests/unit/tests/notification.rs"]
 mod notification_tests;
+mod product_update;
+#[cfg(test)]
+#[path = "../tests/unit/tests/product_update.rs"]
+mod product_update_tests;
 mod screen;
 mod status;
 mod stream;
@@ -13,6 +17,7 @@ mod stream;
 use command::{Command, Startup};
 use core_contracts::SessionId;
 use core_sdk::{Client, ClientError};
+use product_update::{POLL_INTERVAL, Updates, background_check};
 use screen::Screen;
 use std::{
     env,
@@ -22,7 +27,10 @@ use std::{
     process::ExitCode,
 };
 use stream::{Follower, Update};
-use tokio::sync::mpsc;
+use tokio::{
+    sync::mpsc,
+    time::{Instant, MissedTickBehavior, interval_at},
+};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
@@ -31,6 +39,8 @@ const INPUT_HELP: &str = "输入文字以提交。/status 查看状态，/cancel
 /archive 归档当前会话，/restore 恢复已归档会话。\n\
 /approval 查看审批详情，/approval yes|deny|cancel 提交所显示审批的决定。\n\
 /notifications [next] 查看通知，/notification-read <通知 ID> 确认已读。\n\
+/update 确认更新，/update check 查新，/update prepare 暂存更新，\n\
+/update --force 或 /update apply 直接安装可选更新。\n\
 /artifacts [next] 查看当前会话产物标识和摘要。\n\
 以 // 开头可提交以 / 开头的文字。";
 
@@ -38,7 +48,7 @@ const INPUT_HELP: &str = "输入文字以提交。/status 查看状态，/cancel
 async fn main() -> ExitCode {
     let args: Vec<_> = env::args().skip(1).collect();
     match run(&args).await {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => code,
         Err(error) => {
             eprintln!("{}", screen::safe_line(&error.to_string()));
             ExitCode::FAILURE
@@ -46,7 +56,7 @@ async fn main() -> ExitCode {
     }
 }
 
-async fn run(args: &[String]) -> Result<()> {
+async fn run(args: &[String]) -> Result<ExitCode> {
     let startup = Startup::parse(args)?;
     if matches!(startup, Startup::Help) {
         println!(
@@ -57,31 +67,45 @@ async fn run(args: &[String]) -> Result<()> {
              普通令牌由启动器传入 CODEAGENT_BEARER_TOKEN，或从系统凭据库读取。\n\
              维护入口使用系统凭据库中的短期维护凭据。"
         );
-        return Ok(());
+        return Ok(ExitCode::SUCCESS);
     }
     let address: SocketAddr = env::var("CODEAGENT_ADDRESS")
         .unwrap_or_else(|_| "127.0.0.1:8765".into())
         .parse()?;
     if matches!(startup, Startup::Maintenance) {
-        return maintenance::interact(&mut read_input(), &mut io::stdout(), || {
+        maintenance::interact(&mut read_input(), &mut io::stdout(), || {
             maintenance::connect(address)
         })
-        .await;
+        .await?;
+        return Ok(ExitCode::SUCCESS);
     }
     let client = stream::connect_ordinary(address).await?;
+    let mut input = read_input();
+    let mut terminal = io::stdout();
+    let mut product_updates = Updates::default();
+    if let Some(code) = product_updates
+        .enter(&client, &mut terminal, &mut input)
+        .await?
+    {
+        return Ok(code);
+    }
     let follower = Follower::new(client.clone())?;
     let session: SessionId = match startup {
         Startup::New(input) => client.create_session(&input).await?.session_id.into(),
         Startup::Open(session) => session,
         Startup::Help | Startup::Maintenance => unreachable!(),
     };
-    let mut screen = Screen::new(session.clone(), io::stdout());
+    let mut screen = Screen::new(session.clone(), terminal);
     screen.line(&format!("会话 {}", screen::safe_line(session.as_str())))?;
     let resumed = match follower.open(&session).await {
         Ok(Some(resumed)) => resumed,
-        Ok(None) => return Ok(screen.session_recovery_required()?),
+        Ok(None) => {
+            screen.session_recovery_required()?;
+            return Ok(ExitCode::SUCCESS);
+        }
         Err(error) if stream::is_session_recovery_required(&error) => {
-            return Ok(screen.session_recovery_required()?);
+            screen.session_recovery_required()?;
+            return Ok(ExitCode::SUCCESS);
         }
         Err(error) => return Err(error.into()),
     };
@@ -91,7 +115,6 @@ async fn run(args: &[String]) -> Result<()> {
     screen.line("已订阅。")?;
     screen.flush()?;
 
-    let mut input = read_input();
     let (updates, mut events) = mpsc::channel(32);
     let watcher = tokio::spawn(follower.follow(
         session,
@@ -99,7 +122,14 @@ async fn run(args: &[String]) -> Result<()> {
         updates,
         move || stream::connect_ordinary(address),
     ));
-    let result = interact(client, &mut screen, &mut input, &mut events).await;
+    let result = interact(
+        client,
+        &mut screen,
+        &mut input,
+        &mut events,
+        product_updates,
+    )
+    .await;
     watcher.abort();
     result
 }
@@ -109,11 +139,29 @@ async fn interact(
     screen: &mut Screen<impl Write>,
     input: &mut mpsc::Receiver<io::Result<String>>,
     events: &mut mpsc::Receiver<Update>,
-) -> Result<()> {
+    mut product_updates: Updates,
+) -> Result<ExitCode> {
     let mut notifications = start_inbox(&client);
+    let mut update_check = None::<std::pin::Pin<Box<_>>>;
+    let mut version_poll = interval_at(Instant::now() + POLL_INTERVAL, POLL_INTERVAL);
+    version_poll.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut client = Some(client);
     loop {
         tokio::select! {
+            _ = version_poll.tick(), if update_check.is_none() && !product_updates.has_dialog() && client.is_some() => {
+                update_check = client.as_ref().and_then(|client| background_check(client, false)).map(Box::pin);
+            }
+            check = async {
+                match &mut update_check {
+                    Some(check) => check.await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                update_check = None;
+                if let Some(exit) = product_updates.observe(check, screen.output_mut())? {
+                    return Ok(exit);
+                }
+            }
             update = async {
                 match &mut notifications {
                     Some(receiver) => receiver.recv().await,
@@ -126,14 +174,21 @@ async fn interact(
                 }
             },
             line = input.recv() => {
-                let Some(line) = line else { return Ok(()) };
+                let Some(line) = line else { return Ok(product_updates.exit_code()) };
                 // 状态和输入同时可读时，先处理已经到达的状态，避免派发缓存命令。
                 if let Some(update) = notifications.as_mut().and_then(|inbox| inbox.try_recv().ok()) {
                     observe_inbox_update(screen, update)?;
                 }
                 if !screen.in_maintenance() {
-                    match Command::parse(&line?) {
-                        Ok(Command::Quit) => return Ok(()),
+                    let line = line?;
+                    if product_updates.has_dialog() {
+                        if let Some(code) = product_updates.respond(client.as_ref(), screen.output_mut(), &line, input).await? {
+                            return Ok(code);
+                        }
+                        continue;
+                    }
+                    match Command::parse(&line) {
+                        Ok(Command::Quit) => return Ok(ExitCode::SUCCESS),
                         Ok(Command::Help) => screen.line(INPUT_HELP)?,
                         Ok(command) => {
                             let Some(client) = client.as_ref() else {
@@ -141,11 +196,29 @@ async fn interact(
                                 screen.flush()?;
                                 continue;
                             };
-                            if let Err(error) = command.execute(client, screen).await {
-                                if error.downcast_ref::<ClientError>().is_some_and(stream::is_session_recovery_required) {
-                                    return Ok(screen.session_recovery_required()?);
+                            let show_staged = matches!(&command, Command::Status);
+                            let result = match command {
+                                Command::Update(action) => {
+                                    update_check = None;
+                                    version_poll.reset();
+                                    product_updates.execute(action, client, screen.output_mut(), input).await
                                 }
-                                screen.line(&format!("命令失败。{}", screen::safe_line(&error.to_string())))?;
+                                command => command.execute(client, screen).await.map(|()| None),
+                            };
+                            match result {
+                                Ok(Some(code)) => {
+                                    screen.flush()?;
+                                    return Ok(code);
+                                }
+                                Ok(None) if show_staged => product_updates.show_staged(screen.output_mut())?,
+                                Ok(None) => {}
+                                Err(error) => {
+                                    if error.downcast_ref::<ClientError>().is_some_and(stream::is_session_recovery_required) {
+                                        screen.session_recovery_required()?;
+                                        return Ok(ExitCode::SUCCESS);
+                                    }
+                                    screen.line(&format!("命令失败。{}", screen::safe_line(&error.to_string())))?;
+                                }
                             }
                         }
                         Err(error) => screen.line(error)?,
@@ -162,12 +235,23 @@ async fn interact(
                     // 命令与通知停止使用旧凭据。用户重新查看后才可确认缓存相关操作。
                     client = None;
                     notifications = None;
+                    update_check = None;
+                    product_updates.disconnected();
                     screen.clear_connection_pins();
                     screen.clear_live()?;
                     screen.line("事件连接中断，正在重连。")?;
                 }
-                Some(Update::RecoveryRequired) => return Ok(screen.session_recovery_required()?),
+                Some(Update::RecoveryRequired) => {
+                    screen.session_recovery_required()?;
+                    return Ok(ExitCode::SUCCESS);
+                },
                 Some(Update::Reconnected { client: refreshed, snapshot, reset_projection }) => {
+                    if let Some(check) = background_check(&refreshed, true)
+                        && let Some(exit) = product_updates.observe(check.await, screen.output_mut())?
+                    {
+                        return Ok(exit);
+                    }
+                    version_poll.reset();
                     if reset_projection {
                         screen.restore(&refreshed, &snapshot).await?;
                     } else {
@@ -195,7 +279,7 @@ async fn interact(
             screen.clear_live()?;
             screen.line("会话连接已结束。使用 codeagent-tui maintenance 查看维护告警。")?;
             screen.flush()?;
-            return Ok(());
+            return Ok(ExitCode::SUCCESS);
         }
         screen.flush()?;
     }

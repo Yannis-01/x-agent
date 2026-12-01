@@ -1,10 +1,12 @@
 //! 本机用户服务的声明式部署定义。
 
+use codeagent_plugin_updates_and_operations::release_install::ReleaseInstall;
 use std::{
     env,
     ffi::OsString,
     io::{self, Write},
     net::SocketAddr,
+    path::Path,
 };
 
 #[cfg(any(target_os = "macos", test))]
@@ -38,6 +40,7 @@ struct LaunchSpec<'a> {
     bind: SocketAddr,
     installation: Option<&'a str>,
     extra_arguments: &'a [String],
+    release_root: Option<&'a str>,
 }
 
 impl<'a> LaunchSpec<'a> {
@@ -84,7 +87,22 @@ impl<'a> LaunchSpec<'a> {
             bind,
             installation: None,
             extra_arguments: &[],
+            release_root: None,
         })
+    }
+
+    fn with_release_root(mut self, platform: Platform, root: Option<&'a str>) -> io::Result<Self> {
+        if root.is_some_and(|path| !valid_path(platform, path)) {
+            return Err(invalid(
+                "service definition requires a fully qualified release root",
+            ));
+        }
+        self.release_root = root;
+        Ok(self)
+    }
+
+    fn launcher_registration(&self) -> Option<&'static str> {
+        self.installation.map(|_| "--registered-service")
     }
 }
 
@@ -95,6 +113,7 @@ pub(super) fn render_managed(
     installation: &str,
     arguments: &[String],
     transport: &codeagent_plugin_configuration_and_feature_flags::Transport,
+    release_root: Option<&str>,
 ) -> io::Result<String> {
     #[cfg(windows)]
     let platform = Platform::Windows;
@@ -105,7 +124,8 @@ pub(super) fn render_managed(
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     {
         let mut spec =
-            LaunchSpec::with_transport(platform, executable, directory, bind, transport)?;
+            LaunchSpec::with_transport(platform, executable, directory, bind, transport)?
+                .with_release_root(platform, release_root)?;
         spec.installation = Some(installation);
         spec.extra_arguments = arguments;
         #[cfg(windows)]
@@ -116,7 +136,7 @@ pub(super) fn render_managed(
         return Ok(macos::render(&spec));
     }
     #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
-    render_native(executable, directory, bind)
+    render_native(executable, directory, bind, release_root)
 }
 
 fn valid_path(platform: Platform, path: &str) -> bool {
@@ -154,12 +174,12 @@ fn valid_path(platform: Platform, path: &str) -> bool {
             .all(|part| !part.is_empty() && part != "." && part != "..")
 }
 
-pub(super) const USAGE: &str =
-    "codeagent-server service-definition --data-dir <absolute-path> [--bind <loopback:port>]";
+pub(super) const USAGE: &str = "codeagent-server service-definition --data-dir <absolute-path> [--bind <loopback:port>] [--release-root <absolute-path>]";
 
 pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> io::Result<()> {
     let mut data_dir = None;
     let mut bind = None;
+    let mut release_root = None;
     while let Some(flag) = args.next() {
         match flag.to_str() {
             Some("-h" | "--help") => {
@@ -172,16 +192,29 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> io::Result<()> {
             Some("--bind") if bind.is_none() => {
                 bind = Some(next_value(&mut args)?.parse().map_err(|_| invalid(USAGE))?);
             }
+            Some("--release-root") if release_root.is_none() => {
+                release_root = Some(next_value(&mut args)?);
+            }
             _ => return Err(invalid(USAGE)),
         }
     }
     let data_dir = data_dir.ok_or_else(|| invalid(USAGE))?;
-    let executable = env::current_exe()?;
-    let executable = executable
-        .to_str()
-        .ok_or_else(|| invalid("service executable path is not representable as UTF-8"))?;
+    let (executable, release_root) = if let Some(root) = &release_root {
+        let root = Path::new(root);
+        let install = ReleaseInstall::open_managed(root)?;
+        (
+            super::service_manager::normalized_path(&install.stable_launcher()?)?,
+            Some(super::service_manager::normalized_path(root)?),
+        )
+    } else {
+        let executable = env::current_exe()?
+            .into_os_string()
+            .into_string()
+            .map_err(|_| invalid("service executable path is not representable as UTF-8"))?;
+        (executable, None)
+    };
     let bind = bind.unwrap_or_else(|| super::DEFAULT_BIND.parse().expect("valid default address"));
-    let definition = render_native(executable, &data_dir, bind)?;
+    let definition = render_native(&executable, &data_dir, bind, release_root.as_deref())?;
     io::stdout().lock().write_all(definition.as_bytes())
 }
 
@@ -196,24 +229,48 @@ fn invalid(detail: &'static str) -> io::Error {
 }
 
 #[cfg(windows)]
-fn render_native(executable: &str, data_dir: &str, bind: SocketAddr) -> io::Result<String> {
-    let spec = LaunchSpec::new(Platform::Windows, executable, data_dir, bind)?;
+fn render_native(
+    executable: &str,
+    data_dir: &str,
+    bind: SocketAddr,
+    root: Option<&str>,
+) -> io::Result<String> {
+    let spec = LaunchSpec::new(Platform::Windows, executable, data_dir, bind)?
+        .with_release_root(Platform::Windows, root)?;
     Ok(windows::render(&spec, &windows::current_user_sid()?))
 }
 
 #[cfg(target_os = "linux")]
-fn render_native(executable: &str, data_dir: &str, bind: SocketAddr) -> io::Result<String> {
-    LaunchSpec::new(Platform::Systemd, executable, data_dir, bind)
-        .map(|spec| systemd::render(&spec))
+fn render_native(
+    executable: &str,
+    data_dir: &str,
+    bind: SocketAddr,
+    root: Option<&str>,
+) -> io::Result<String> {
+    let spec = LaunchSpec::new(Platform::Systemd, executable, data_dir, bind)?
+        .with_release_root(Platform::Systemd, root)?;
+    Ok(systemd::render(&spec))
 }
 
 #[cfg(target_os = "macos")]
-fn render_native(executable: &str, data_dir: &str, bind: SocketAddr) -> io::Result<String> {
-    LaunchSpec::new(Platform::Macos, executable, data_dir, bind).map(|spec| macos::render(&spec))
+fn render_native(
+    executable: &str,
+    data_dir: &str,
+    bind: SocketAddr,
+    root: Option<&str>,
+) -> io::Result<String> {
+    let spec = LaunchSpec::new(Platform::Macos, executable, data_dir, bind)?
+        .with_release_root(Platform::Macos, root)?;
+    Ok(macos::render(&spec))
 }
 
 #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
-fn render_native(_executable: &str, _data_dir: &str, _bind: SocketAddr) -> io::Result<String> {
+fn render_native(
+    _executable: &str,
+    _data_dir: &str,
+    _bind: SocketAddr,
+    _root: Option<&str>,
+) -> io::Result<String> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         "service definition is unavailable for this platform",

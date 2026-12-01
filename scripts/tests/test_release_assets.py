@@ -1,12 +1,17 @@
+import shutil
 import sys
 import tempfile
 import unittest
 import zipfile
+from datetime import datetime
+from hashlib import sha256
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from release_assets import (  # noqa: E402
-    SIGN_DOMAIN, ReleaseError, package, public_roots, sign_archive, signature_request, verify_archive,
+    SIGN_DOMAIN, TAR_SIGN_DOMAIN, ReleaseError, installer_signature_request, package,
+    public_roots, release_bundle, sign_archive, signature_request, verify_archive,
 )
 
 # RFC 8032 已公开的向量，不用于发行。夹具只写临时目录。
@@ -23,6 +28,30 @@ def fixture_keys(root):
 
 
 class ReleaseAssets(unittest.TestCase):
+    def test_legacy_installer_signature_request_binds_exact_bytes_and_platform(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            installer = root / "installer.run"
+            data = b"#!/bin/sh\nprintf '%s' fixture\n"
+            installer.write_bytes(data)
+            messages = []
+            for target, platform in (
+                ("x86_64-unknown-linux-gnu", b"x64"),
+                ("aarch64-unknown-linux-gnu", b"arm64"),
+            ):
+                output = root / (target + ".msg")
+                installer_signature_request(installer, target, output)
+                message = output.read_bytes()
+                self.assertEqual(message, b"codeagent.release-linux-" + platform
+                                 + b"-installer.v1\0" + sha256(data).digest())
+                messages.append(message)
+                with self.assertRaises(ReleaseError):
+                    installer_signature_request(installer, target, output)
+            self.assertNotEqual(*messages)
+            installer.write_bytes(b"PK\x03\x04 is an archive")
+            with self.assertRaises(ReleaseError):
+                installer_signature_request(installer, "aarch64-unknown-linux-gnu", root / "bad")
+
     def assets(self):
         from hashlib import sha256
 
@@ -52,14 +81,21 @@ class ReleaseAssets(unittest.TestCase):
             root = Path(temporary)
             left, right = root / "a.zip", root / "b.zip"
             assets = self.assets()
-            package(left, assets, self.metadata())
-            package(right, dict(reversed(list(assets.items()))), self.metadata())
+            build_time = "2026-11-24T08:00:00Z"
+            package(left, assets, self.metadata(), build_time=build_time)
+            package(right, dict(reversed(list(assets.items()))), self.metadata(), build_time=build_time)
             self.assertEqual(left.read_bytes(), right.read_bytes())
             private, public = fixture_keys(root)
             signature = root / "a.zip.sig"
             sign_archive(left, private, public, signature)
             manifest = verify_archive(left, signature, public)
             self.assertEqual(manifest["target"], "x86_64-pc-windows-msvc")
+            self.assertNotIn("build_time", manifest)
+            with zipfile.ZipFile(right, "a") as archive:
+                self.assertEqual(archive.comment, b"CodeAgent-Build-Time: 2026-11-24T08:00:00Z")
+                archive.comment = b"CodeAgent-Build-Time: 2026-11-24T08:00:01Z"
+            with self.assertRaises(ReleaseError):
+                verify_archive(right, signature, public)
             other_public = root / "other-fixture-public.der"
             other_public.write_bytes(bytes.fromhex("302a300506032b65700321003d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c"))
             with self.assertRaises(ReleaseError):
@@ -84,6 +120,97 @@ class ReleaseAssets(unittest.TestCase):
             assets["proto/codeagent/v1/descriptor.pb"] = b"descriptor differs from the pin"
             with self.assertRaises(ReleaseError):
                 package(path, assets, self.metadata())
+
+    def test_signed_expiration_is_checked_on_signature_request_and_verification(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            private, public = fixture_keys(root)
+            archive, signature = root / "release.zip", root / "release.zip.sig"
+            built, expires = "2000-01-01T00:00:00Z", "2000-01-02T00:00:00Z"
+            package(archive, self.assets(), self.metadata(), build_time=built, expires_at=expires)
+            cutoff = datetime.fromisoformat(expires).timestamp()
+            with patch("release_assets.time", return_value=cutoff - 1):
+                signature_request(archive, root / "release.msg")
+                sign_archive(archive, private, public, signature)
+                self.assertEqual(verify_archive(archive, signature, public)["expires_at"], expires)
+            with patch("release_assets.time", return_value=cutoff):
+                with self.assertRaisesRegex(ReleaseError, "has expired"):
+                    verify_archive(archive, signature, public)
+                with self.assertRaisesRegex(ReleaseError, "has expired"):
+                    signature_request(archive, root / "expired.msg")
+                with self.assertRaisesRegex(ReleaseError, "has expired"):
+                    sign_archive(archive, private, public, root / "expired.sig")
+            for invalid in (built, "2000-01-02T00:00:00+00:00", "2000-02-30T00:00:00Z"):
+                with self.subTest(expiration=invalid), self.assertRaises(ReleaseError):
+                    package(root / "invalid.zip", self.assets(), self.metadata(),
+                            build_time=built, expires_at=invalid)
+            self.assertFalse((root / "invalid.zip").exists())
+
+    def test_signed_calendar_release_keeps_the_exact_version(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            private, public = fixture_keys(root)
+            archive = root / "release.zip"
+            signature = root / "release.zip.sig"
+            identity = {**self.metadata(), "version": "1.2605.04.01"}
+            package(archive, self.assets(), identity)
+            sign_archive(archive, private, public, signature)
+            self.assertEqual(verify_archive(archive, signature, public)["version"], identity["version"])
+            for invalid in ("1.2605.04.01/..", r"1.2605.04.01\..", "1.2605..01", "1.2605.04.01."):
+                with self.subTest(version=invalid), self.assertRaises(ReleaseError):
+                    package(root / "invalid.zip", self.assets(), {**identity, "version": invalid})
+            self.assertFalse((root / "invalid.zip").exists())
+
+    @unittest.skipUnless(shutil.which("zstd"), "the zstd CLI is required for tar.zst packaging")
+    def test_tar_release_is_deterministic_and_has_its_own_signature_domain(self):
+        from hashlib import sha256
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            left, right = root / "a.tar.zst", root / "b.tar.zst"
+            zip_path = root / "a.zip"
+            assets = {name.removesuffix(".exe"): value for name, value in self.assets().items()}
+            identity = {**self.metadata(), "target": "aarch64-apple-darwin"}
+            build_time = "2026-11-24T08:00:00Z"
+            expires_at = "2099-12-31T23:59:59Z"
+            package(left, assets, identity, build_time=build_time, expires_at=expires_at)
+            package(right, dict(reversed(list(assets.items()))), identity,
+                    build_time=build_time, expires_at=expires_at)
+            self.assertEqual(left.read_bytes(), right.read_bytes())
+            message = root / "request"
+            signature_request(left, message)
+            self.assertEqual(message.read_bytes(), TAR_SIGN_DOMAIN + sha256(left.read_bytes()).digest())
+            private, public = fixture_keys(root)
+            tar_signature = root / "a.tar.zst.sig"
+            zip_signature = root / "a.zip.sig"
+            sign_archive(left, private, public, tar_signature)
+            package(zip_path, assets, identity, build_time=build_time, expires_at=expires_at)
+            sign_archive(zip_path, private, public, zip_signature)
+            self.assertEqual(verify_archive(left, tar_signature, public),
+                             verify_archive(zip_path, zip_signature, public))
+            with release_bundle(left) as bundle:
+                self.assertEqual(bundle.read("bin/codeagent-server"), b"server-fixture")
+            with self.assertRaises(ReleaseError):
+                verify_archive(left, zip_signature, public)
+            with self.assertRaises(ReleaseError):
+                package(root / "windows.tar.zst", self.assets(), self.metadata())
+
+    def test_bootstrap_variant_requires_both_update_tools(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            archive = root / "bootstrap.zip"
+            assets = self.assets()
+            assets["bin/codeagent-updater.exe"] = b"updater-fixture"
+            with self.assertRaises(ReleaseError):
+                package(archive, assets, self.metadata())
+            assets["bin/codeagent-launcher.exe"] = b"launcher-fixture"
+            package(archive, assets, self.metadata())
+            private, public = fixture_keys(root)
+            signature = root / "bootstrap.sig"
+            sign_archive(archive, private, public, signature)
+            manifest = verify_archive(archive, signature, public)
+            self.assertIn("bin/codeagent-launcher.exe", manifest["files"])
+            self.assertIn("bin/codeagent-updater.exe", manifest["files"])
 
     def test_signing_request_is_bound_to_exact_archive_and_validation_keeps_a_private_snapshot(self):
         from hashlib import sha256

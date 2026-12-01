@@ -1,5 +1,6 @@
 //! 本机用户服务的状态文件，供 CLI 和独立启动器读取。
 
+use codeagent_plugin_updates_and_operations::valid_release_version;
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File},
@@ -117,7 +118,7 @@ impl StatusFile {
             // 只有进程启动写入新的启动时间。退出人工维护保留旧值。
             || (status.reason_code == ReasonCode::Ready
                 && status.last_successful_start != Some(status.occurred_at))
-            || !valid_server_version(&status.server_version)
+            || !valid_release_version(&status.server_version)
         {
             return Err(invalid_data());
         }
@@ -150,7 +151,7 @@ impl StatusFile {
             state: reason.state(),
             reason_code: reason,
             occurred_at,
-            server_version: env!("CARGO_PKG_VERSION").to_owned(),
+            server_version: crate::PRODUCT_VERSION.to_owned(),
             last_successful_start,
             remediation: reason.remediation().to_owned(),
         };
@@ -281,26 +282,6 @@ fn replace_status_file(mut staging: tempfile::NamedTempFile, path: &Path) -> io:
 
 fn invalid_data() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "invalid service status file")
-}
-
-fn valid_server_version(version: &str) -> bool {
-    if version.len() > 128
-        || !version
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'+' | b'.'))
-    {
-        return false;
-    }
-    let mut numbers = version
-        .split(['-', '+'])
-        .next()
-        .unwrap_or_default()
-        .split('.');
-    (0..3).all(|_| {
-        numbers
-            .next()
-            .is_some_and(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
-    }) && numbers.next().is_none()
 }
 
 #[cfg(test)]

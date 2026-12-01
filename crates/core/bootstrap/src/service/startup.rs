@@ -444,6 +444,8 @@ impl LocalService {
                     backup_status,
                     runtime_profile,
                     hot_profile: None,
+                    release_query: None,
+                    authenticated_user_profile: None,
                     manual_model_probe: None,
                     startup_profile_publication: profile_publication,
                     plugin_inventory,

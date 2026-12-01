@@ -40,7 +40,7 @@
 
 [ "dependencies"."tokio" ]
 "version" = "1"
-"features" = ["rt", "sync", "macros"]
+"features" = ["rt", "sync", "macros", "time", "fs", "io-util", "process"]
 
 [ "dependencies"."tracing" ]
 "version" = "0.1"
@@ -49,6 +49,97 @@
 
 [ "dependencies"."cordis-plugin-sdk" ]
 "path" = "../../../../cordis/cordis-plugin-sdk"
+
+[ "dependencies"."chrono" ]
+"version" = "0.4"
+"default-features" = false
+"features" = ["std"]
+
+[ "dependencies"."http-body-util" ]
+"version" = "0.1"
+
+[ "dependencies"."hyper" ]
+"version" = "1"
+"features" = ["client", "http1"]
+
+[ "dependencies"."hyper-rustls" ]
+"version" = "0.27"
+"default-features" = false
+"features" = ["http1", "ring", "tls12"]
+
+[ "dependencies"."hyper-util" ]
+"version" = "0.1"
+"features" = ["client-legacy", "http1", "tokio"]
+
+[ "dependencies"."rustls" ]
+"version" = "0.23"
+"default-features" = false
+"features" = ["ring", "std", "tls12"]
+
+[ "dependencies"."rustls-native-certs" ]
+"version" = "0.8"
+
+[ "dependencies"."same-file" ]
+"version" = "1"
+
+[ "dependencies"."semver" ]
+"version" = "1"
+
+[ "dependencies"."serde" ]
+"version" = "1"
+"default-features" = false
+"features" = ["derive", "std"]
+
+[ "dependencies"."serde_json" ]
+"version" = "1"
+
+[ "dependencies"."url" ]
+"version" = "2"
+
+[ "dependencies"."ed25519-dalek" ]
+"version" = "2.2"
+
+[ "dependencies"."tempfile" ]
+"version" = "3"
+
+[ "dependencies"."zip" ]
+"version" = "9.0.5"
+"default-features" = false
+
+[ "target"."cfg(any(target_os = \"linux\", target_os = \"macos\"))"."dependencies"."tar" ]
+"version" = "0.4"
+"default-features" = false
+
+[ "target"."cfg(any(target_os = \"linux\", target_os = \"macos\"))"."dependencies"."zstd" ]
+"version" = "0.13"
+"default-features" = false
+
+[ "target"."cfg(any(target_os = \"linux\", target_os = \"macos\"))"."dependencies"."rustix" ]
+"version" = "1"
+"features" = ["fs", "process"]
+
+[ "target"."cfg(any(target_os = \"linux\", target_os = \"macos\"))"."dependencies"."tokio" ]
+"version" = "1"
+"features" = ["signal"]
+
+[ "target"."cfg(target_os = \"macos\")"."dependencies"."libc" ]
+"version" = "0.2"
+
+[ "target"."cfg(windows)"."dependencies"."windows-sys" ]
+"version" = "0.61"
+"features" = [
+    "Win32_Security_Cryptography",
+    "Win32_Security_WinTrust",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_JobObjects",
+    "Win32_System_Registry",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+]
 
 [ "dev-dependencies" ]
 

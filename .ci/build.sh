@@ -87,7 +87,7 @@ python3 -B scripts/check_plugin_boundaries.py
 python3 -B scripts/check_test_layout.py
 
 # 1. 阻塞性构建检查：同时产出 Linux x86_64、Linux ARM64 与原生 Windows MSVC (.exe) 产物
-BINS=(codeagent-core codeagent-server codeagent-client codeagent-tui codeagent-plugin-pack)
+BINS=(codeagent-core codeagent-server codeagent-client codeagent-tui codeagent-plugin-pack codeagent-updater codeagent-launcher)
 TARGET_ROOT="${CARGO_TARGET_DIR:-target}"
 TARGET_ROOT="${TARGET_ROOT%/}"
 X64_TARGET="${LINUX_X86_64_TARGET:-x86_64-unknown-linux-gnu}"

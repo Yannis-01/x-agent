@@ -4,6 +4,19 @@ use super::{LaunchSpec, xml};
 
 pub(super) fn render(spec: &LaunchSpec<'_>) -> String {
     let executable = xml(spec.executable);
+    let launcher = spec
+        .release_root
+        .map(|root| {
+            let registration = spec
+                .launcher_registration()
+                .map(|flag| format!("<string>{flag}</string>"))
+                .unwrap_or_default();
+            format!(
+                "\n    <string>--root</string><string>{}</string>{registration}<string>--</string>",
+                xml(root)
+            )
+        })
+        .unwrap_or_default();
     let directory = xml(spec.data_dir);
     let bind = spec.bind;
     let label = spec
@@ -36,7 +49,7 @@ pub(super) fn render(spec: &LaunchSpec<'_>) -> String {
 <plist version="1.0"><dict>
   <key>Label</key><string>{label}</string>
   <key>ProgramArguments</key><array>
-    <string>{executable}</string>
+    <string>{executable}</string>{launcher}
     <string>--data-dir</string><string>{directory}</string>
     <string>--bind</string><string>{bind}</string>
     {managed}{extra}

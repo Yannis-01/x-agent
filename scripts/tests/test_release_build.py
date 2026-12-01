@@ -8,10 +8,17 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from release_assets import ReleaseError  # noqa: E402
-from release_build import ROOT, TARGET_PACKAGES, cargo_artifacts, rust_identity, source_assets  # noqa: E402
+from release_build import ROOT, TARGET_PACKAGES, build_timestamp, cargo_artifacts, rust_identity, source_assets  # noqa: E402
 
 
 class ReleaseBuild(unittest.TestCase):
+    def test_build_time_can_be_fixed_for_reproducible_builds(self):
+        with patch.dict("os.environ", {"SOURCE_DATE_EPOCH": "946684800"}):
+            self.assertEqual(build_timestamp(), "2000-01-01T00:00:00Z")
+        with patch.dict("os.environ", {"SOURCE_DATE_EPOCH": "not-a-timestamp"}):
+            with self.assertRaises(ReleaseError):
+                build_timestamp()
+
     def test_moved_repository_contracts_keep_the_published_archive_layout(self):
         descriptor = "contracts/proto/codeagent/v1/descriptor.pb"
         schema = "contracts/schemas/codeagent/v1/common/EventEnvelope.schema.json"

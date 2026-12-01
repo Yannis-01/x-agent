@@ -13,14 +13,15 @@ from pathlib import Path
 from typing import BinaryIO
 
 from release_assets import (
-    DIGEST, MAX_METADATA, SIGN_DOMAIN, ReleaseError, archive_snapshot, canonical,
-    executable_names, inspect_archive, parse_json, publish, reader, verify_message,
+    DIGEST, MAX_METADATA, ReleaseError, archive_snapshot, canonical,
+    executable_names, inspect_archive, parse_json, publish, reader, require_release_validity,
+    stable_version_key, verify_message,
 )
 from release_build import native_identity
 from release_compatibility_protocol import check_protobuf
 from release_compatibility_runtime import exercise_runtime, migration_plan
 from release_key_transition import (
-    STABLE_VERSION, KeyTransition, SigningKey, pin_signing_key, transition_message, valid_digest, verify_signing_root,
+    KeyTransition, SigningKey, pin_signing_key, transition_message, valid_digest, verify_signing_root,
 )
 
 
@@ -48,9 +49,9 @@ def release_artifact(source):
     with pin_signing_key(source.public_key) as signing_key, archive_snapshot(source.archive) as (snapshot, payload):
         verify_message(payload, source.signature, signing_key.path)
         manifest = inspect_archive(snapshot)
-        if manifest["source_dirty"] or not STABLE_VERSION.fullmatch(manifest["version"]):
+        if manifest["source_dirty"] or stable_version_key(manifest["version"]) is None:
             raise ReleaseError("compatibility gate requires a clean stable release")
-        yield ReleaseArtifact(snapshot, payload[len(SIGN_DOMAIN):].hex(), manifest, signing_key)
+        yield ReleaseArtifact(snapshot, payload[-32:].hex(), manifest, signing_key)
 
 
 def lineage_message(raw):
@@ -82,9 +83,10 @@ def validate_lineage(statement, signature, trust_key, candidate, previous):
     old, new = previous.manifest, candidate.manifest
     if relation["previous_sha256"] != previous.digest:
         raise ReleaseError("provided archive is not the authenticated predecessor")
-    old_version = tuple(map(int, old["version"].split(".")))
-    new_version = tuple(map(int, new["version"].split(".")))
-    if old_version >= new_version or old["revision"] == new["revision"] or old["target"] != new["target"]:
+    old_version = stable_version_key(old["version"])
+    new_version = stable_version_key(new["version"])
+    if (old_version is None or new_version is None or old_version >= new_version
+            or old["revision"] == new["revision"] or old["target"] != new["target"]):
         raise ReleaseError("predecessor must be an older stable release built for the same platform")
     binaries = executable_names(new["target"])
     core = [name for name in binaries if Path(name).stem in {"codeagent-server", "codeagent-client"}]
@@ -131,6 +133,7 @@ def verify(candidate_source, previous_source, lineage, lineage_signature, output
            transition=None, first_release_sha256=None, expected_previous_sha256=None):
     previous_context = release_artifact(previous_source) if previous_source else nullcontext(None)
     with release_artifact(candidate_source) as candidate, previous_context as previous:
+        require_release_validity(candidate.manifest, require_expiry=True)
         mode = validate_lineage(lineage, lineage_signature, candidate.signing_key.path, candidate, previous)
         anchor_evidence = verify_previous_anchor(previous, expected_previous_sha256)
         root_evidence = verify_signing_root(candidate, previous, transition, first_release_sha256)

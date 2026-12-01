@@ -1,7 +1,47 @@
-//! 设备身份服务槽；密钥、随机数、浏览器 nonce 和代次属于身份插件。
+//! 设备身份和已登录用户资料服务槽。
 pub use core_contracts::identity::*;
 use std::{sync::Arc, time::Duration};
 use tokio::sync::watch;
+
+#[derive(Clone, Default)]
+pub struct AuthenticatedUserProfileSnapshot {
+    pub revision: u64,
+    pub profile: Option<Arc<AuthenticatedUserProfile>>,
+}
+
+/// In-memory profile cache owned by the trusted authentication provider.
+pub struct AuthenticatedUserProfileService(watch::Sender<AuthenticatedUserProfileSnapshot>);
+
+impl Default for AuthenticatedUserProfileService {
+    fn default() -> Self {
+        Self(watch::Sender::new(
+            AuthenticatedUserProfileSnapshot::default(),
+        ))
+    }
+}
+
+impl AuthenticatedUserProfileService {
+    /// Publish a verified profile or clear it on logout or session replacement.
+    pub fn publish(&self, profile: Option<AuthenticatedUserProfile>) {
+        self.0.send_modify(|snapshot| {
+            snapshot.revision = snapshot.revision.wrapping_add(1);
+            snapshot.profile = profile.map(Arc::new);
+        });
+    }
+
+    pub fn snapshot(&self) -> AuthenticatedUserProfileSnapshot {
+        self.0.borrow().clone()
+    }
+
+    pub fn subscribe(&self) -> watch::Receiver<AuthenticatedUserProfileSnapshot> {
+        self.0.subscribe()
+    }
+}
+
+impl cordis_rs::Service for AuthenticatedUserProfileService {
+    const NAME: &'static str = "codeagent.identity.authenticated_user_profile.v1";
+}
+
 pub trait DeviceCredentialsBackend: Send + Sync + 'static {
     fn register_device(
         &self,

@@ -1,4 +1,38 @@
 use super::*;
+
+#[test]
+fn managed_service_rejects_overlapping_data_without_creating_a_directory() {
+    let work = tempfile::tempdir().unwrap();
+    let release = work.path().join("release");
+    fs::create_dir(&release).unwrap();
+    for name in ["versions", "updates"] {
+        fs::create_dir(release.join(name)).unwrap();
+    }
+    fs::write(release.join("release-public-key.hex"), "a".repeat(64)).unwrap();
+    let check = |base: &Path| {
+        let data = base.join("new-service-data");
+        let arguments = [
+            "--release-root".into(),
+            release.clone().into_os_string(),
+            "--data-dir".into(),
+            data.clone().into_os_string(),
+        ];
+        assert_eq!(
+            run(Action::Install, arguments.into_iter())
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert!(!data.exists());
+    };
+    check(&release);
+    #[cfg(unix)]
+    {
+        let link = work.path().join("release-alias");
+        std::os::unix::fs::symlink(&release, &link).unwrap();
+        check(&link);
+    }
+}
 use std::cell::{Cell, RefCell};
 
 #[test]

@@ -78,6 +78,68 @@ impl Manager {
         self.apply(Action::Install, Some(definition), run, query)
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux", test))]
+    pub(super) fn unix_registration_absent(
+        &self,
+        query: &impl Fn(&Path, &[&OsStr]) -> io::Result<Option<Vec<u8>>>,
+    ) -> io::Result<bool> {
+        let file = match self {
+            #[cfg(any(target_os = "macos", test))]
+            Self::Macos { file, .. } => file,
+            #[cfg(any(target_os = "linux", test))]
+            Self::Systemd { file, .. } => file,
+            #[cfg(test)]
+            _ => return Err(ownership::mismatch()),
+        };
+        match fs::symlink_metadata(file) {
+            Ok(_) => return Ok(false),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        match self {
+            #[cfg(any(target_os = "macos", test))]
+            Self::Macos {
+                service, domain, ..
+            } => {
+                let launchctl = Path::new("/bin/launchctl");
+                if query(launchctl, &["print".as_ref(), domain.as_ref()])?.is_none() {
+                    return Err(io::Error::other("macOS service domain is unavailable"));
+                }
+                Ok(query(launchctl, &["print".as_ref(), service.as_ref()])?.is_none())
+            }
+            #[cfg(any(target_os = "linux", test))]
+            Self::Systemd { unit, .. } => {
+                let systemctl = Path::new("/usr/bin/systemctl");
+                for command in ["list-units", "list-unit-files"] {
+                    // A filtered query can return status 1 for an empty list. Check both
+                    // successful inventories before discarding a recovery receipt.
+                    let args = [
+                        "--user",
+                        command,
+                        "--all",
+                        "--plain",
+                        "--no-legend",
+                        "--no-pager",
+                    ]
+                    .map(OsStr::new);
+                    let output = query(systemctl, &args)?.ok_or_else(|| {
+                        io::Error::other("systemd user service inventory is unavailable")
+                    })?;
+                    let inventory = std::str::from_utf8(&output).map_err(io::Error::other)?;
+                    if inventory
+                        .lines()
+                        .any(|line| line.split_ascii_whitespace().next() == Some(unit.as_str()))
+                    {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            #[cfg(test)]
+            _ => Err(ownership::mismatch()),
+        }
+    }
+
     #[cfg(any(windows, test))]
     pub(super) fn require_windows_task(
         &self,

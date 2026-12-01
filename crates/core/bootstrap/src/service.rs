@@ -8,6 +8,7 @@ use crate::{InstalledPluginInventory, ServerState};
 use codeagent_plugin_agent_runtime::agent_loop::CheckpointSealKey;
 use codeagent_plugin_configuration_and_feature_flags::{Runtime, Transport};
 use codeagent_plugin_session_management::storage::{SessionDeletionFence, SqliteStore};
+use core_services::AuthenticatedUserProfileService;
 use std::{
     fs::{self, File, OpenOptions},
     io,
@@ -56,6 +57,7 @@ pub(crate) mod operator_maintenance;
 mod plugin_admin_recovery;
 mod plugin_emergency;
 mod plugin_state_init;
+pub(crate) mod releases;
 pub use plugin_state_init::initialize_local_worker_state;
 pub(crate) mod plugin_admin_runtime;
 mod plugin_supervision;
@@ -117,6 +119,8 @@ pub struct LocalService {
     backup_status: backup_status::BackupStatus,
     runtime_profile: Runtime,
     hot_profile: Option<hot_profile::HotProfile>,
+    release_query: Option<codeagent_plugin_updates_and_operations::ReleaseQueryConfig>,
+    authenticated_user_profile: Option<Arc<AuthenticatedUserProfileService>>,
     manual_model_probe: Option<codeagent_plugin_model_providers::LoopbackModelProbe>,
     startup_profile_publication:
         Option<codeagent_plugin_configuration_and_feature_flags::PublishedProfile>,
@@ -133,6 +137,23 @@ pub struct LocalService {
 type PersistenceService = SqliteStore;
 
 impl LocalService {
+    pub fn with_release_query(
+        mut self,
+        config: codeagent_plugin_updates_and_operations::ReleaseQueryConfig,
+    ) -> Self {
+        self.release_query = Some(config);
+        self
+    }
+
+    /// Share the trusted authentication provider's in-memory profile with release queries.
+    pub fn with_authenticated_user_profile(
+        mut self,
+        profile: Arc<AuthenticatedUserProfileService>,
+    ) -> Self {
+        self.authenticated_user_profile = Some(profile);
+        self
+    }
+
     pub(super) fn published_profile(
         &self,
     ) -> Option<codeagent_plugin_configuration_and_feature_flags::PublishedProfile> {
