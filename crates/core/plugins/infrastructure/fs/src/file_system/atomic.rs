@@ -76,7 +76,7 @@ impl<'a> StagedFile<'a> {
     ) -> Result<Self, FsError> {
         let error = |error| io_error("write", target.display_path(), error);
         let mut created = None;
-        for _ in 0..8 {
+        for _ in 0..8_usize {
             let name = staging_name();
             match parent.create(&name) {
                 Ok(file) => {

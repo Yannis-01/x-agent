@@ -49,10 +49,10 @@ fn is_stale(version: &FsVersion) -> bool {
 fn ut_lru_evicts_the_oldest_entry() {
     let store = store(16);
     let owner = owner("s");
-    for index in 0..17 {
+    for index in 0..17_u8 {
         let target = target(&format!("t{index}"));
         let ticket = store.begin(&owner).expect("a ticket for a live session");
-        assert!(store.record(&ticket, &target, state(index as u8), 16));
+        assert!(store.record(&ticket, &target, state(index), 16));
     }
     assert_eq!(store.probe(&owner, &target("t0")), None);
     assert_eq!(

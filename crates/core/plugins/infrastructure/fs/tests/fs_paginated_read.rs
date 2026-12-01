@@ -70,7 +70,7 @@ async fn sdv_window_inside_the_file_returns_the_requested_lines() {
 
     assert_eq!(
         slice.text,
-        (10..=20)
+        (10_u32..=20_u32)
             .map(|index| format!("l{index}\n"))
             .collect::<String>()
     );
@@ -109,7 +109,7 @@ async fn sdv_window_past_the_end_is_clamped_to_the_last_line() {
 
     assert_eq!(
         slice.text,
-        (90..=100)
+        (90_u32..=100_u32)
             .map(|index| format!("l{index}\n"))
             .collect::<String>()
     );
