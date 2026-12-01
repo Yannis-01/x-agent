@@ -38,6 +38,9 @@
 [ "dependencies"."tracing" ]
 "version" = "0.1"
 
+[ "dependencies"."sha2" ]
+"version" = "0.10"
+
 [ "dependencies"."opentelemetry" ]
 "version" = "0.31"
 "default-features" = false

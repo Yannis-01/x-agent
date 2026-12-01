@@ -2,8 +2,8 @@ use super::{atomic, io_error, path, stat, text};
 use core_contracts::{
     CancellationToken,
     fs::{
-        FsEditIntent, FsEditOutcome, FsError, FsErrorCode, FsLiteralEdit, FsStat, FsTarget,
-        FsWriteIntent, FsWriteOperation, FsWriteOutcome,
+        FsEditIntent, FsEditOutcome, FsError, FsErrorCode, FsLineRange, FsLiteralEdit, FsReadState,
+        FsStat, FsTarget, FsWriteIntent, FsWriteOperation, FsWriteOutcome,
     },
 };
 use std::{fs, io};
@@ -39,6 +39,49 @@ fn check_intent(intent: &FsWriteIntent, current: Option<&FsStat>) -> Result<(), 
         FsWriteIntent::CreateIfAbsent if current.is_some() => Err(already_present()),
         _ => Ok(()),
     }
+}
+
+/// Derives the intent of a model-driven write from the owner's read record.
+///
+/// No record means the file must be absent (`CreateIfAbsent`); a record whose
+/// version no longer matches is stale; a partial view only admits a `touched`
+/// range inside the read range.
+pub(crate) fn derive_intent(
+    target: &FsTarget,
+    existing: Option<&FsStat>,
+    state: Option<&FsReadState>,
+    touched: Option<FsLineRange>,
+) -> Result<FsWriteIntent, FsError> {
+    let Some(state) = state else {
+        return match existing {
+            Some(_) => Err(not_read(target)),
+            None => Ok(FsWriteIntent::CreateIfAbsent),
+        };
+    };
+    let Some(existing) = existing else {
+        return Err(stale());
+    };
+    if existing.version != state.version {
+        return Err(stale());
+    }
+    if let Some(read) = state.range
+        && !touched.is_some_and(|touched| read.contains(touched))
+    {
+        return Err(not_read(target));
+    }
+    Ok(FsWriteIntent::ReplaceIfVersion {
+        version: state.version.clone(),
+    })
+}
+
+fn not_read(target: &FsTarget) -> FsError {
+    FsError::new(
+        FsErrorCode::NotObserved,
+        format!(
+            "{} must be read in this session before it is written",
+            target.display_path().display()
+        ),
+    )
 }
 
 pub(crate) fn write_text(

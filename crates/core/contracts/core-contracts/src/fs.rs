@@ -5,6 +5,7 @@ use std::{
     error::Error,
     ffi::OsString,
     path::{Path, PathBuf},
+    time::SystemTime,
 };
 
 /// An identity in the provider's execution world. Local providers use a physical path.
@@ -85,6 +86,50 @@ pub struct FsTextRead {
     pub version: FsVersion,
 }
 
+/// A closed 1-based line range.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FsLineRange {
+    pub start: u32,
+    pub end: u32,
+}
+
+impl FsLineRange {
+    /// Whether the range is well formed: both bounds at least one and ordered.
+    pub fn is_valid(self) -> bool {
+        self.start >= 1 && self.start <= self.end
+    }
+
+    /// Whether `other` lies inside this range. Both ranges must be valid.
+    pub fn contains(self, other: FsLineRange) -> bool {
+        self.is_valid() && other.is_valid() && self.start <= other.start && other.end <= self.end
+    }
+}
+
+/// One page of a text file, cut on line boundaries.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FsTextSlice {
+    pub text: String,
+    pub version: FsVersion,
+    /// The range actually returned; narrower than requested when truncated or
+    /// clamped to the end of the file.
+    pub range: FsLineRange,
+    pub truncated: bool,
+    /// Number of line terminators in the file.
+    pub total_lines: u32,
+}
+
+/// The read-before-write baseline of one session for one target.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FsReadState {
+    pub version: FsVersion,
+    /// SHA-256 of the content the session read.
+    pub content_hash: [u8; 32],
+    pub mtime: SystemTime,
+    /// `None` for a complete view, otherwise the lines the session read.
+    pub range: Option<FsLineRange>,
+    pub read_at: SystemTime,
+}
+
 /// Conditional intents are serialized by the provider's per-target lock, so writers
 /// that go through the same provider cannot interleave. A writer outside the
 /// provider is detected by a version check immediately before publication; a change
@@ -132,12 +177,6 @@ pub struct FsEditOutcome {
     pub version: Option<FsVersion>,
     pub before: String,
     pub after: String,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum FsObservation {
-    Present { version: FsVersion },
-    Absent,
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]

@@ -5,11 +5,11 @@ use core_contracts::{SessionBranchWriter, SessionCreator, SessionMessageReader};
 use std::sync::Arc;
 
 impl ServerState {
-    pub(crate) fn clear_file_observations(&self, session: core_contracts::SessionId) {
-        if let Some(files) = &self.file_system
-            && files.session_ended(session).is_err()
-        {
-            tracing::warn!("could not clear ended session file observations");
+    /// Forgets the session's read-before-write records after its archive or
+    /// deletion committed. Reads still in flight can no longer record.
+    pub(crate) fn end_file_session(&self, session: core_contracts::SessionId) {
+        if let Some(files) = &self.file_system {
+            files.end_session(session);
         }
     }
 

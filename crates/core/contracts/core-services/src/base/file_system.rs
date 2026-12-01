@@ -1,12 +1,12 @@
-//! Typed service slot for the filesystem provider selected by the composition root.
+//! Typed service slots for the filesystem provider and its access policy.
 
-use cordis_rs::{Event, Service};
+use cordis_rs::Service;
 use core_contracts::{
     CallContext, CancellationToken, SessionId,
     fs::{
         FileAccessPolicy, FsAccessMode, FsByteRange, FsDirEntry, FsEditIntent, FsEditOutcome,
-        FsError, FsLiteralEdit, FsMutationOwner, FsObservation, FsStat, FsTarget, FsTextRead,
-        FsWriteIntent, FsWriteOutcome,
+        FsError, FsLineRange, FsLiteralEdit, FsMutationOwner, FsReadState, FsStat, FsTarget,
+        FsTextRead, FsTextSlice, FsWriteIntent, FsWriteOutcome,
     },
 };
 use futures_util::{Stream, stream};
@@ -15,13 +15,17 @@ use std::{
     path::{Path, PathBuf},
     pin::Pin,
     sync::Arc,
-    time::Instant,
 };
 
 pub type FsFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, FsError>> + Send + 'a>>;
 pub type FsTextStream = Pin<Box<dyn Stream<Item = Result<String, FsError>> + Send>>;
 
-pub trait FsBackend: Send + Sync + 'static {
+/// The capability surface of one execution world's filesystem.
+///
+/// Trusted entry points take an explicit intent. Model-driven entry points (`*_for`)
+/// take the mutation owner and derive the intent from the owner's read records, so
+/// read-before-write cannot be bypassed by omitting a flag.
+pub trait FileStore: Send + Sync + 'static {
     fn access_mode(&self) -> Option<FsAccessMode> {
         None
     }
@@ -48,6 +52,16 @@ pub trait FsBackend: Send + Sync + 'static {
         target: &'a FsTarget,
         signal: &'a CancellationToken,
     ) -> FsFuture<'a, FsTextRead>;
+
+    /// Read a closed 1-based line window, truncating at a line boundary once the
+    /// next whole line would exceed `byte_limit`.
+    fn read_text_range<'a>(
+        &'a self,
+        target: &'a FsTarget,
+        range: FsLineRange,
+        byte_limit: usize,
+        signal: &'a CancellationToken,
+    ) -> FsFuture<'a, FsTextSlice>;
 
     fn stream_text<'a>(
         &'a self,
@@ -81,6 +95,7 @@ pub trait FsBackend: Send + Sync + 'static {
         signal: &'a CancellationToken,
     ) -> FsFuture<'a, Vec<FsDirEntry>>;
 
+    /// Trusted write: the caller states the intent explicitly.
     fn write_text<'a>(
         &'a self,
         target: &'a FsTarget,
@@ -90,6 +105,7 @@ pub trait FsBackend: Send + Sync + 'static {
         signal: &'a CancellationToken,
     ) -> FsFuture<'a, FsWriteOutcome>;
 
+    /// Trusted literal edit: the caller states the intent explicitly.
     fn edit_text<'a>(
         &'a self,
         target: &'a FsTarget,
@@ -98,18 +114,74 @@ pub trait FsBackend: Send + Sync + 'static {
         context: Option<&'a CallContext>,
         signal: &'a CancellationToken,
     ) -> FsFuture<'a, FsEditOutcome>;
+
+    /// Trusted literal edit without a read record (the `sed -i` short path).
+    /// Invalidates every session's read record of the target after it commits.
+    fn direct_edit<'a>(
+        &'a self,
+        target: &'a FsTarget,
+        edit: &'a FsLiteralEdit,
+        context: Option<&'a CallContext>,
+        signal: &'a CancellationToken,
+    ) -> FsFuture<'a, FsEditOutcome>;
+
+    /// Model-driven read that records a complete-view baseline for the owner.
+    fn read_text_for<'a>(
+        &'a self,
+        owner: &'a FsMutationOwner,
+        target: &'a FsTarget,
+        signal: &'a CancellationToken,
+    ) -> FsFuture<'a, FsTextRead>;
+
+    /// Model-driven window read that records the effective range as the baseline.
+    fn read_text_range_for<'a>(
+        &'a self,
+        owner: &'a FsMutationOwner,
+        target: &'a FsTarget,
+        range: FsLineRange,
+        byte_limit: usize,
+        signal: &'a CancellationToken,
+    ) -> FsFuture<'a, FsTextSlice>;
+
+    /// The owner's current read record, if any.
+    fn probe_read_state(&self, owner: &FsMutationOwner, target: &FsTarget) -> Option<FsReadState>;
+
+    /// Records a baseline computed by a trusted reader (for example a notebook
+    /// parser) so that model-driven writes can build on it.
+    fn record_read_state(
+        &self,
+        owner: &FsMutationOwner,
+        target: &FsTarget,
+        state: FsReadState,
+    ) -> Result<(), FsError>;
+
+    /// Forgets every read record of the session; in-flight reads of that session
+    /// can no longer record a baseline.
+    fn end_session(&self, session: SessionId);
+
+    /// Model-driven write: the intent is derived from the owner's read record.
+    /// `touched` declares the edited line range and is required for partial views.
+    fn write_text_for<'a>(
+        &'a self,
+        owner: &'a FsMutationOwner,
+        target: &'a FsTarget,
+        content: &'a str,
+        touched: Option<FsLineRange>,
+        context: Option<&'a CallContext>,
+        signal: &'a CancellationToken,
+    ) -> FsFuture<'a, FsWriteOutcome>;
 }
 
 #[derive(Clone)]
-pub struct FileSystemService(Arc<dyn FsBackend>);
+pub struct FileSystemService(Arc<dyn FileStore>);
 
 impl Service for FileSystemService {
     const NAME: &'static str = "codeagent.fs";
 }
 
 impl FileSystemService {
-    pub fn new(backend: impl FsBackend) -> Self {
-        Self(Arc::new(backend))
+    pub fn new(store: impl FileStore) -> Self {
+        Self(Arc::new(store))
     }
 
     pub fn access_mode(&self) -> Option<FsAccessMode> {
@@ -144,6 +216,18 @@ impl FileSystemService {
         signal: &CancellationToken,
     ) -> Result<FsTextRead, FsError> {
         self.0.read_text(target, signal).await
+    }
+
+    pub async fn read_text_range(
+        &self,
+        target: &FsTarget,
+        range: FsLineRange,
+        byte_limit: usize,
+        signal: &CancellationToken,
+    ) -> Result<FsTextSlice, FsError> {
+        self.0
+            .read_text_range(target, range, byte_limit, signal)
+            .await
     }
 
     pub async fn stream_text(
@@ -205,6 +289,73 @@ impl FileSystemService {
             .edit_text(target, edit, intent, context, signal)
             .await
     }
+
+    pub async fn direct_edit(
+        &self,
+        target: &FsTarget,
+        edit: &FsLiteralEdit,
+        context: Option<&CallContext>,
+        signal: &CancellationToken,
+    ) -> Result<FsEditOutcome, FsError> {
+        self.0.direct_edit(target, edit, context, signal).await
+    }
+
+    pub async fn read_text_for(
+        &self,
+        owner: &FsMutationOwner,
+        target: &FsTarget,
+        signal: &CancellationToken,
+    ) -> Result<FsTextRead, FsError> {
+        self.0.read_text_for(owner, target, signal).await
+    }
+
+    pub async fn read_text_range_for(
+        &self,
+        owner: &FsMutationOwner,
+        target: &FsTarget,
+        range: FsLineRange,
+        byte_limit: usize,
+        signal: &CancellationToken,
+    ) -> Result<FsTextSlice, FsError> {
+        self.0
+            .read_text_range_for(owner, target, range, byte_limit, signal)
+            .await
+    }
+
+    pub fn probe_read_state(
+        &self,
+        owner: &FsMutationOwner,
+        target: &FsTarget,
+    ) -> Option<FsReadState> {
+        self.0.probe_read_state(owner, target)
+    }
+
+    pub fn record_read_state(
+        &self,
+        owner: &FsMutationOwner,
+        target: &FsTarget,
+        state: FsReadState,
+    ) -> Result<(), FsError> {
+        self.0.record_read_state(owner, target, state)
+    }
+
+    pub fn end_session(&self, session: SessionId) {
+        self.0.end_session(session);
+    }
+
+    pub async fn write_text_for(
+        &self,
+        owner: &FsMutationOwner,
+        target: &FsTarget,
+        content: &str,
+        touched: Option<FsLineRange>,
+        context: Option<&CallContext>,
+        signal: &CancellationToken,
+    ) -> Result<FsWriteOutcome, FsError> {
+        self.0
+            .write_text_for(owner, target, content, touched, context, signal)
+            .await
+    }
 }
 
 /// Authoritative per-call file policy. A tool supplies its execution context; the
@@ -232,50 +383,4 @@ impl FileAccessPolicyService {
     pub fn default_mode(&self) -> FsAccessMode {
         self.0.default_mode()
     }
-}
-
-#[derive(Clone, Debug)]
-pub struct FsIntentArgs {
-    pub target: FsTarget,
-    pub owner: Option<FsMutationOwner>,
-}
-
-#[derive(Clone, Debug)]
-pub struct FsObservedArgs {
-    pub target: FsTarget,
-    pub owner: Option<FsMutationOwner>,
-    /// None invalidates an observation when a committed version cannot be attributed.
-    pub observation: Option<FsObservation>,
-    /// When the operation began. A result started before its session ended is dropped.
-    pub started_at: Instant,
-    /// When the operation produced this result. An older result never replaces a newer one.
-    pub completed_at: Instant,
-}
-
-pub struct FsWriteIntentEvent;
-impl Event for FsWriteIntentEvent {
-    const NAME: &'static str = "fs/write-intent";
-    type Args = FsIntentArgs;
-    type Output = Result<FsWriteIntent, FsError>;
-}
-
-pub struct FsEditIntentEvent;
-impl Event for FsEditIntentEvent {
-    const NAME: &'static str = "fs/edit-intent";
-    type Args = FsIntentArgs;
-    type Output = Result<FsEditIntent, FsError>;
-}
-
-pub struct FsObservedEvent;
-impl Event for FsObservedEvent {
-    const NAME: &'static str = "fs/observed";
-    type Args = FsObservedArgs;
-    type Output = ();
-}
-
-pub struct FsSessionEndedEvent;
-impl Event for FsSessionEndedEvent {
-    const NAME: &'static str = "fs/session-ended";
-    type Args = SessionId;
-    type Output = ();
 }

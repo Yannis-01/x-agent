@@ -88,7 +88,7 @@ pub(crate) async fn delete(
             let id = SessionId::from(session_id.as_str());
             app.forget_deleted_session(&id);
             drop(app);
-            state.clear_file_observations(id);
+            state.end_file_session(id);
             return Ok(json!({
                 "session_id": session_id, "state": "Deleted",
                 "state_version": receipt.state_version,

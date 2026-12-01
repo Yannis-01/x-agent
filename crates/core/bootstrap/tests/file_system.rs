@@ -1,8 +1,8 @@
 use core_bootstrap::LocalService;
 use core_contracts::{
-    CallContext,
+    CallContext, SessionId,
     config::Profile,
-    fs::{FsErrorCode, FsLiteralEdit},
+    fs::{FsErrorCode, FsMutationOwner},
 };
 use std::{
     path::Path,
@@ -13,17 +13,27 @@ use std::{
 #[path = "../../../../apps/server/tests/support/recovery_http.rs"]
 mod http;
 
+fn owner(context: &CallContext) -> FsMutationOwner {
+    FsMutationOwner {
+        session_id: context
+            .session_id
+            .clone()
+            .unwrap_or_else(|| SessionId::new("")),
+        subject_id: context.subject_id.clone(),
+        workspace_id: context.workspace_id.clone(),
+    }
+}
+
 #[tokio::test]
-async fn startup_profile_composes_authority_provider_and_observation_for_a_session() {
+async fn startup_profile_composes_authority_provider_and_read_before_write_for_a_session() {
     let workspace = tempfile::tempdir().unwrap();
     let service_data = tempfile::tempdir().unwrap();
     std::fs::write(workspace.path().join("note.txt"), "before").unwrap();
     let root = serde_json::to_string(workspace.path()).unwrap();
     let yaml = format!(
         r#"
-core_primitives:
-  fs:
-    cwd: {root}
+fs:
+  cwd: {root}
 security:
   file_access:
     workspaces:
@@ -65,21 +75,31 @@ security:
     );
     call.session_id = Some("session".into());
     call.workspace_id = Some("default".into());
+    let signal = call.cancellation_token.clone();
+    let owner = owner(&call);
     let path = Path::new("note.txt");
-    let edit = FsLiteralEdit {
-        old_string: "before".into(),
-        new_string: "after".into(),
-        replace_all: false,
-    };
+    let target = files.resolve(path, None, &signal).await.unwrap();
+
     assert_eq!(
-        files.edit(path, None, &edit, &call).await.unwrap_err().code,
+        files
+            .write_text_for(&owner, &target, "after", None, Some(&call), &signal)
+            .await
+            .unwrap_err()
+            .code,
         FsErrorCode::NotObserved
     );
-    assert_eq!(files.read(path, None, &call).await.unwrap().text, "before");
     assert_eq!(
-        files.edit(path, None, &edit, &call).await.unwrap().after,
-        "after"
+        files
+            .read_text_for(&owner, &target, &signal)
+            .await
+            .unwrap()
+            .text,
+        "before"
     );
+    files
+        .write_text_for(&owner, &target, "after", None, Some(&call), &signal)
+        .await
+        .unwrap();
     assert_eq!(
         std::fs::read_to_string(workspace.path().join(path)).unwrap(),
         "after"
@@ -97,7 +117,7 @@ security:
     assert_eq!(http::json_body(&restored)["state"], "Active");
     assert_eq!(
         files
-            .write(path, None, "new", &call)
+            .write_text_for(&owner, &target, "new", None, Some(&call), &signal)
             .await
             .unwrap_err()
             .code,
@@ -105,9 +125,14 @@ security:
     );
 
     call.workspace_id = Some("unknown".into());
+    let outside = files
+        .resolve(Path::new("new.txt"), None, &signal)
+        .await
+        .unwrap();
+    let outsider = FsMutationOwner::from_call(&call).unwrap();
     assert_eq!(
         files
-            .write(Path::new("new.txt"), None, "other", &call)
+            .write_text_for(&outsider, &outside, "other", None, Some(&call), &signal)
             .await
             .unwrap_err()
             .code,
@@ -122,7 +147,11 @@ security:
         .unwrap()
         .unwrap();
     assert_eq!(
-        files.read(path, None, &call).await.unwrap_err().code,
+        files
+            .read_text_for(&owner, &target, &signal)
+            .await
+            .unwrap_err()
+            .code,
         FsErrorCode::Unavailable
     );
 }

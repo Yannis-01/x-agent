@@ -87,7 +87,7 @@ async fn change(
         // The cleanup belongs to the committed archive: it must still run when the
         // request future is dropped after the blocking task has started.
         if matches!(change, SessionChange::Archive) && transition.is_ok() {
-            state.clear_file_observations(SessionId::from(session_id.as_str()));
+            state.end_file_session(SessionId::from(session_id.as_str()));
         }
         transition
     })

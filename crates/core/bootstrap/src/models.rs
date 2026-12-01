@@ -85,7 +85,7 @@ pub struct ServerState {
     session_catalog: Option<Arc<crate::session_catalog::SessionCatalogService>>,
     session_projection: Option<Arc<crate::session_projection::SessionProjectionService>>,
     session_artifacts: Option<Arc<crate::session_artifacts::SessionArtifactService>>,
-    pub(crate) file_system: Option<codeagent_plugin_tool_execution::FileSystemClient>,
+    pub(crate) file_system: Option<core_services::base::FileSystemService>,
     session_export: Option<Arc<crate::session_export::SessionExportService>>,
     recovery_evidence:
         Option<Arc<codeagent_plugin_agent_runtime::recovery::RecoveryEvidenceService>>,

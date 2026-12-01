@@ -634,6 +634,7 @@ dependencies = [
  "futures-util",
  "opentelemetry",
  "rustix",
+ "sha2",
  "tempfile",
  "tokio",
  "tracing",
@@ -832,7 +833,6 @@ dependencies = [
  "serde_json",
  "thiserror",
  "tokio",
- "tracing",
 ]
 
 [[package]]

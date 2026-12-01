@@ -1,20 +1,8 @@
-//! Startup settings for the built-in filesystem and its policy provider.
+//! Startup settings for the built-in filesystem service.
 
 use crate::fs::FileAccessPolicy;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::PathBuf};
-
-#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct CorePrimitives {
-    pub fs: FileSystemProfile,
-}
-
-impl CorePrimitives {
-    pub(super) fn is_default(&self) -> bool {
-        self == &Self::default()
-    }
-}
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -22,6 +10,23 @@ pub enum FileSystemBackend {
     Local,
     #[default]
     Sandboxed,
+}
+
+/// Capacity of the per-session read-before-write store.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct FsReadStateProfile {
+    pub max_entries: usize,
+    pub max_bytes: usize,
+}
+
+impl Default for FsReadStateProfile {
+    fn default() -> Self {
+        Self {
+            max_entries: 100,
+            max_bytes: 25 * 1024 * 1024,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -32,7 +37,7 @@ pub struct FileSystemProfile {
     pub max_text_bytes: usize,
     pub diff_basis_max_bytes: usize,
     pub max_dir_entries: usize,
-    pub observation_policy: FsObservationProfile,
+    pub read_state: FsReadStateProfile,
 }
 
 impl Default for FileSystemProfile {
@@ -43,26 +48,14 @@ impl Default for FileSystemProfile {
             max_text_bytes: 16 * 1024 * 1024,
             diff_basis_max_bytes: 10 * 1024 * 1024,
             max_dir_entries: 4096,
-            observation_policy: FsObservationProfile::default(),
+            read_state: FsReadStateProfile::default(),
         }
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct FsObservationProfile {
-    pub enabled: bool,
-    pub max_observed_targets_per_session: usize,
-    pub max_sessions: usize,
-}
-
-impl Default for FsObservationProfile {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            max_observed_targets_per_session: 4096,
-            max_sessions: 256,
-        }
+impl FileSystemProfile {
+    pub(super) fn is_default(&self) -> bool {
+        self == &Self::default()
     }
 }
 

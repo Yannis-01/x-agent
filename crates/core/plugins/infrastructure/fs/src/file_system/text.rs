@@ -1,7 +1,10 @@
 use super::{check_cancelled, io_error, path, path::stat_file};
 use core_contracts::{
     CancellationToken,
-    fs::{FsByteRange, FsEntryType, FsError, FsErrorCode, FsStat, FsTarget, FsTextRead, FsVersion},
+    fs::{
+        FsByteRange, FsEntryType, FsError, FsErrorCode, FsLineRange, FsStat, FsTarget, FsTextRead,
+        FsTextSlice, FsVersion,
+    },
 };
 use std::{
     fs::{self, File},
@@ -31,6 +34,92 @@ pub(crate) fn read_text(
         text,
         version: before.version,
     })
+}
+
+/// Reads a closed 1-based line window. Lines are the segments terminated by `\n`;
+/// a trailing unterminated remainder is not part of any window. The window stops
+/// once the next whole line would exceed `byte_limit`.
+pub(crate) fn read_text_range(
+    target: &FsTarget,
+    range: FsLineRange,
+    byte_limit: usize,
+    limit: usize,
+    signal: &CancellationToken,
+) -> Result<FsTextSlice, FsError> {
+    if !range.is_valid() {
+        return Err(FsError::new(
+            FsErrorCode::NotFound,
+            "line range must satisfy 1 <= start <= end",
+        ));
+    }
+    if byte_limit == 0 {
+        return Err(too_large(0));
+    }
+    let (mut file, before) = open_regular(target)?;
+    let raw = read_bounded(&mut file, &before, target, limit, signal)?;
+    if raw[..raw.len().min(BINARY_SAMPLE_BYTES)].contains(&0) {
+        return Err(not_text(target));
+    }
+    let text = String::from_utf8(raw).map_err(|_| not_text(target))?;
+    confirm_version(&file, target, &before.version)?;
+
+    let total_lines = u32::try_from(text.bytes().filter(|byte| *byte == b'\n').count())
+        .map_err(|_| too_large(u32::MAX as usize))?;
+    if range.start > total_lines {
+        return Err(FsError::new(
+            FsErrorCode::NotFound,
+            format!(
+                "line {} is beyond the {} lines of {}",
+                range.start,
+                total_lines,
+                target.display_path().display()
+            ),
+        ));
+    }
+    let end = range.end.min(total_lines);
+    let mut slice = String::new();
+    let mut included = 0u32;
+    let mut used = 0usize;
+    let mut truncated = false;
+    for (index, line) in terminated_lines(&text).enumerate() {
+        let number = u32::try_from(index + 1).map_err(|_| too_large(u32::MAX as usize))?;
+        if number < range.start {
+            continue;
+        }
+        if number > end {
+            break;
+        }
+        match used.checked_add(line.len()) {
+            Some(next) if next <= byte_limit => {
+                slice.push_str(line);
+                used = next;
+                included = number;
+            }
+            _ => {
+                truncated = true;
+                break;
+            }
+        }
+    }
+    if included < range.start {
+        return Err(too_large(byte_limit));
+    }
+    Ok(FsTextSlice {
+        text: slice,
+        version: before.version,
+        range: FsLineRange {
+            start: range.start,
+            end: included,
+        },
+        truncated,
+        total_lines,
+    })
+}
+
+/// Lines terminated by `\n`; an unterminated trailing remainder is skipped.
+fn terminated_lines(text: &str) -> impl Iterator<Item = &str> {
+    text.split_inclusive('\n')
+        .filter(|line| line.ends_with('\n'))
 }
 
 pub(crate) fn read_bytes(

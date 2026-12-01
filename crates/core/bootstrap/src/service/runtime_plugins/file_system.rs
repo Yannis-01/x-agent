@@ -1,10 +1,9 @@
 use super::BuiltinRuntime;
 use codeagent_plugin_fs::{
     FileAccessPolicyConfig, FileAccessPolicyPlugin, FileSystemConfig, FileSystemPlugin,
-    FsObservationPolicyConfig, FsObservationPolicyPlugin,
+    ReadStateConfig,
 };
-use codeagent_plugin_tool_execution::FileSystemClient;
-use cordis_rs::{FiberState, Service};
+use cordis_rs::Service;
 use core_contracts::{
     PluginId,
     config::{FileSystemBackend, Profile},
@@ -15,8 +14,8 @@ use std::io;
 pub(super) async fn mount(
     runtime: &mut BuiltinRuntime,
     profile: &Profile,
-) -> io::Result<FileSystemClient> {
-    let fs = &profile.core_primitives.fs;
+) -> io::Result<FileSystemService> {
+    let fs = &profile.fs;
     let sandboxed = fs.backend == FileSystemBackend::Sandboxed;
     if sandboxed {
         let access = &profile.security.file_access;
@@ -47,39 +46,21 @@ pub(super) async fn mount(
                 max_text_bytes: fs.max_text_bytes,
                 diff_basis_max_bytes: fs.diff_basis_max_bytes,
                 max_dir_entries: fs.max_dir_entries,
+                read_state: ReadStateConfig {
+                    max_entries: fs.read_state.max_entries,
+                    max_bytes: fs.read_state.max_bytes,
+                },
             },
         )
         .await?;
-    let observation = &fs.observation_policy;
-    if observation.enabled {
-        let mounted = runtime
-            .mount(
-                PluginId::from(FsObservationPolicyPlugin::NAME),
-                FsObservationPolicyPlugin,
-                FsObservationPolicyConfig {
-                    max_observed_targets_per_session: observation.max_observed_targets_per_session,
-                    max_sessions: observation.max_sessions,
-                },
-            )
-            .await?;
-        if mounted != FiberState::Active {
-            return Err(io::Error::other(
-                "filesystem observation policy did not become active",
-            ));
-        }
-    }
-    Ok(FileSystemClient::new(
-        runtime.context(),
-        observation.enabled,
-    ))
+    let service = runtime
+        .service::<FileSystemService>()
+        .map_err(io::Error::other)?;
+    Ok(FileSystemService::clone(&service))
 }
 
 pub(super) async fn retire(runtime: &mut BuiltinRuntime) -> io::Result<()> {
-    for id in [
-        FsObservationPolicyPlugin::NAME,
-        FileSystemService::NAME,
-        FileAccessPolicyService::NAME,
-    ] {
+    for id in [FileSystemService::NAME, FileAccessPolicyService::NAME] {
         runtime.unmount(&PluginId::from(id)).await?;
     }
     Ok(())

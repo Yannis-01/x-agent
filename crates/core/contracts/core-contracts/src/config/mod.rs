@@ -10,7 +10,7 @@ mod validation;
 pub use changes::{FieldChange, UpdatePolicy};
 pub use error::ConfigError;
 pub use file_system::{
-    CorePrimitives, FileAccessProfile, FileSystemBackend, FileSystemProfile, FsObservationProfile,
+    FileAccessProfile, FileSystemBackend, FileSystemProfile, FsReadStateProfile,
 };
 pub use plugins::{
     PluginCatalog, PluginField, PluginProfile, PluginSchema, PluginSelectionPolicy,

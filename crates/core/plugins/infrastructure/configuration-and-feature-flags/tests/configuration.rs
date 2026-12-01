@@ -1,7 +1,69 @@
 use codeagent_plugin_configuration_and_feature_flags::{
     ConfigError, ConfigManager, Profile, UpdatePolicy,
 };
+use core_contracts::config::FileSystemBackend;
 use core_contracts::fs::FsAccessMode;
+
+/// SDV for the top-level `fs` Profile section.
+/// # Brief
+/// `fs.backend` and `fs.cwd` parse from a top-level `fs` mapping.
+#[test]
+fn sdv_fs_section_parses_at_the_top_level() {
+    let profile = Profile::from_yaml("fs", "fs:\n  backend: local\n  cwd: /tmp\n").unwrap();
+    assert_eq!(profile.fs.backend, FileSystemBackend::Local);
+    assert_eq!(
+        profile.fs.cwd.as_deref(),
+        Some(std::path::Path::new("/tmp"))
+    );
+}
+
+/// SDV for the former `core_primitives` key.
+/// # Brief
+/// A Profile that still uses `core_primitives.fs` is rejected and names the key.
+#[test]
+fn sdv_former_core_primitives_key_is_rejected() {
+    let error = Profile::from_yaml("fs", "core_primitives:\n  fs:\n    backend: local\n")
+        .expect_err("the former key is unknown");
+    assert!(error.to_string().contains("core_primitives"), "{error}");
+}
+
+/// SDV for a relative `fs.cwd`.
+/// # Brief
+/// A relative cwd is rejected and the error names `fs.cwd`.
+#[test]
+fn sdv_relative_fs_cwd_is_rejected_with_its_field_path() {
+    let error = Profile::from_yaml("fs", "fs:\n  cwd: relative/dir\n")
+        .expect_err("a relative cwd is rejected");
+    assert!(
+        matches!(
+            error,
+            ConfigError::InvalidField {
+                field: "fs.cwd",
+                ..
+            }
+        ),
+        "{error}"
+    );
+}
+
+/// SDV for a read-state limit below the minimum.
+/// # Brief
+/// `fs.read_state.max_entries: 8` is rejected and the error names `fs.read_state`.
+#[test]
+fn sdv_read_state_limit_below_the_minimum_is_rejected() {
+    let error = Profile::from_yaml("fs", "fs:\n  read_state:\n    max_entries: 8\n")
+        .expect_err("a limit below 16 is rejected");
+    assert!(
+        matches!(
+            error,
+            ConfigError::InvalidField {
+                field: "fs.read_state",
+                ..
+            }
+        ),
+        "{error}"
+    );
+}
 
 #[test]
 fn later_layers_cannot_widen_file_access_but_the_first_grant_is_accepted() {

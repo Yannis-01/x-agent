@@ -3,25 +3,21 @@
 use super::*;
 use crate::{router, service::builtin_runtime::BuiltinRuntime};
 use axum::{body::Body, http::Request};
-use codeagent_plugin_fs::FsObservationPolicyPlugin;
-use codeagent_plugin_tool_execution::FileSystemClient;
+use codeagent_plugin_fs::{FileSystemConfig, FileSystemPlugin};
 use cordis_rs::Service;
 use core_contracts::{
-    PluginId, SessionLifecycleError, SessionLifecycleStore, SessionTransition,
-    fs::{
-        FsError, FsErrorCode, FsMutationOwner, FsObservation, FsTarget, FsTargetKey, FsVersion,
-        FsWriteIntent,
-    },
+    CancellationToken, SessionLifecycleError, SessionLifecycleStore, SessionTransition,
+    fs::FsMutationOwner,
 };
-use core_services::base::{FsIntentArgs, FsObservedArgs, FsObservedEvent, FsWriteIntentEvent};
+use core_services::base::{FileSystemService, SessionLifecycleService};
+use std::sync::mpsc;
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
 };
-use std::{path::PathBuf, sync::mpsc};
 use std::{
     task::{Context, Waker},
-    time::{Duration, Instant},
+    time::Duration,
 };
 use tower::ServiceExt;
 
@@ -108,17 +104,18 @@ fn archive() -> Request<Body> {
 }
 
 #[tokio::test]
-async fn a_dropped_archive_request_still_clears_file_observations() {
+async fn a_dropped_archive_request_still_ends_the_file_session() {
     let mut runtime = BuiltinRuntime::new();
+    let workspace = tempfile::tempdir().unwrap();
+    std::fs::write(workspace.path().join("note.txt"), "content").unwrap();
     runtime
-        .mount(
-            PluginId::from(FsObservationPolicyPlugin::NAME),
-            FsObservationPolicyPlugin,
-            Default::default(),
+        .mount_service::<_, FileSystemService>(
+            FileSystemPlugin,
+            FileSystemConfig::local(workspace.path()),
         )
         .await
         .unwrap();
-    let context = runtime.context();
+    let files = runtime.service::<FileSystemService>().unwrap();
     let (release, released) = mpsc::channel();
     let writer = runtime
         .mount_service::<_, SessionLifecycleService>(
@@ -133,47 +130,21 @@ async fn a_dropped_archive_request_still_clears_file_observations() {
         codeagent_plugin_session_management::storage::SqliteStore::open_in_memory().unwrap(),
     );
     state.bind_session_lifecycle(writer);
-    state.file_system = Some(FileSystemClient::new(context.clone(), true));
+    state.file_system = Some(FileSystemService::clone(&files));
     let app = router(state);
 
-    let path = PathBuf::from("/tmp/note.txt");
-    let target = FsTarget::new(FsTargetKey::new(&path), path);
     let owner = FsMutationOwner {
         session_id: "session".into(),
         subject_id: "local-user".into(),
         workspace_id: None,
     };
-    let decision = || async {
-        context
-            .waterfall::<FsWriteIntentEvent, _, _>(
-                FsIntentArgs {
-                    target: target.clone(),
-                    owner: Some(owner.clone()),
-                },
-                |_| {
-                    std::future::ready(Ok(Err(FsError::new(FsErrorCode::Unavailable, "no policy"))))
-                },
-            )
-            .await
-            .unwrap()
-    };
-    context
-        .emit::<FsObservedEvent>(FsObservedArgs {
-            target: target.clone(),
-            owner: Some(owner.clone()),
-            observation: Some(FsObservation::Present {
-                version: FsVersion::new("v1"),
-            }),
-            started_at: Instant::now(),
-            completed_at: Instant::now(),
-        })
+    let signal = CancellationToken::new();
+    let target = files
+        .resolve(std::path::Path::new("note.txt"), None, &signal)
+        .await
         .unwrap();
-    assert_eq!(
-        decision().await.unwrap(),
-        FsWriteIntent::ReplaceIfVersion {
-            version: FsVersion::new("v1")
-        }
-    );
+    files.read_text_for(&owner, &target, &signal).await.unwrap();
+    assert!(files.probe_read_state(&owner, &target).is_some());
 
     // The store only commits after the request future has been dropped.
     let mut request = Box::pin(app.clone().oneshot(archive()));
@@ -187,11 +158,11 @@ async fn a_dropped_archive_request_still_clears_file_observations() {
     release.send(()).unwrap();
     let mut cleared = false;
     for _ in 0..200 {
-        if matches!(decision().await, Ok(FsWriteIntent::CreateIfAbsent)) {
+        if files.probe_read_state(&owner, &target).is_none() {
             cleared = true;
             break;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    assert!(cleared, "the committed archive must clear observations");
+    assert!(cleared, "the committed archive must end the file session");
 }

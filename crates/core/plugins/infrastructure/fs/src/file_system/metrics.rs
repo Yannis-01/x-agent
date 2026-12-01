@@ -12,6 +12,8 @@ pub(crate) struct FsMetrics {
     stale: Counter<u64>,
     not_observed: Counter<u64>,
     denied: Counter<u64>,
+    read_state_entries: UpDownCounter<i64>,
+    read_state_evicted: Counter<u64>,
 }
 
 impl FsMetrics {
@@ -27,6 +29,8 @@ impl FsMetrics {
             stale: meter.u64_counter("fs.stale_version.count").build(),
             not_observed: meter.u64_counter("fs.not_observed.count").build(),
             denied: meter.u64_counter("fs.access_denied.count").build(),
+            read_state_entries: meter.i64_up_down_counter("fs.read_state.entries").build(),
+            read_state_evicted: meter.u64_counter("fs.read_state.evicted.count").build(),
         }
     }
 
@@ -65,36 +69,18 @@ impl FsMetrics {
         self.lock_wait
             .record(milliseconds(elapsed), &[KeyValue::new("op", op)]);
     }
-}
 
-pub(crate) struct ObservationMetrics {
-    entries: UpDownCounter<i64>,
-    evictions: Counter<u64>,
-    not_observed: Counter<u64>,
-}
-
-impl ObservationMetrics {
-    pub(crate) fn new() -> Self {
-        let meter = global::meter("codeagent.fs");
-        Self {
-            entries: meter.i64_up_down_counter("fs.observation.entries").build(),
-            evictions: meter.u64_counter("fs.observation.evicted.count").build(),
-            not_observed: meter.u64_counter("fs.not_observed.count").build(),
-        }
-    }
-
-    pub(crate) fn entries_changed(&self, delta: i64) {
+    /// Records the change in live read-before-write entries across the store.
+    pub(crate) fn read_state_entries(&self, delta: i64) {
         if delta != 0 {
-            self.entries.add(delta, &[]);
+            self.read_state_entries.add(delta, &[]);
         }
     }
 
-    pub(crate) fn evicted(&self, count: usize) {
-        self.evictions.add(count as u64, &[]);
-    }
-
-    pub(crate) fn edit_without_observation(&self) {
-        self.not_observed.add(1, &[]);
+    pub(crate) fn read_state_evicted(&self, count: u64) {
+        if count != 0 {
+            self.read_state_evicted.add(count, &[]);
+        }
     }
 }
 

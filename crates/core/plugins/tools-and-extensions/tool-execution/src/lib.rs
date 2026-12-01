@@ -92,5 +92,3 @@ mod tests;
 mod descriptor;
 pub use descriptor::{DESCRIPTOR, PLUGIN_ID};
 pub use plugin::{Activation, Factory};
-mod file_system;
-pub use file_system::FileSystemClient;

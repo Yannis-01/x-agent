@@ -1,7 +1,7 @@
 //! YAML Profile 结构与详细设计中的默认值。
 
 use super::{
-    ConfigError, CorePrimitives, FileAccessProfile, PluginCatalog, PluginProfile,
+    ConfigError, FileAccessProfile, FileSystemProfile, PluginCatalog, PluginProfile,
     plugins::validate_plugins,
 };
 use serde::{Deserialize, Serialize, de::IntoDeserializer};
@@ -22,8 +22,8 @@ pub struct Profile {
     pub backup: Backup,
     pub security: Security,
     // Preserve the serialized identity of existing Profiles with default FS settings.
-    #[serde(skip_serializing_if = "CorePrimitives::is_default")]
-    pub core_primitives: CorePrimitives,
+    #[serde(skip_serializing_if = "FileSystemProfile::is_default")]
+    pub fs: FileSystemProfile,
     pub plugins: BTreeMap<String, PluginProfile>,
 }
 
