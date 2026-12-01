@@ -25,11 +25,11 @@
 
 **Files:**
 - Modify: `Cargo.toml`
-- Create: `crates/core/contracts/core-contracts/src/execution_and_scheduling/mod.rs`
-- Create: `crates/core/contracts/core-contracts/src/execution_and_scheduling/ids.rs`
-- Create: `crates/core/contracts/core-contracts/src/execution_and_scheduling/runtime.rs`
-- Create: `crates/core/contracts/core-contracts/src/execution_and_scheduling/loop.rs`
-- Create: `crates/core/contracts/core-contracts/src/execution_and_scheduling/delegates.rs`
+- Create: `crates/core/contracts/core-contracts/src/execution-and-scheduling/mod.rs`
+- Create: `crates/core/contracts/core-contracts/src/execution-and-scheduling/ids.rs`
+- Create: `crates/core/contracts/core-contracts/src/execution-and-scheduling/runtime.rs`
+- Create: `crates/core/contracts/core-contracts/src/execution-and-scheduling/loop.rs`
+- Create: `crates/core/contracts/core-contracts/src/execution-and-scheduling/delegates.rs`
 - Modify: `crates/core/contracts/core-contracts/src/lib.rs`
 - Test: `crates/core/contracts/core-contracts/tests/execution_and_scheduling.rs`
 

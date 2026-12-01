@@ -37,7 +37,7 @@ Runtime 不创建或读取 LoopContext，不重新解释 LoopOutcome，也不持
 
 ## 3. Contracts 变更
 
-在 `crates/core/contracts/core-contracts/src/execution_and_scheduling/` 增加模块，并在 `core-contracts/src/lib.rs` 导出。契约覆盖 Runtime、Loop 和三类 delegate。
+在 `crates/core/contracts/core-contracts/src/execution-and-scheduling/` 增加模块，并在 `core-contracts/src/lib.rs` 导出。契约覆盖 Runtime、Loop 和三类 delegate。
 
 ### 3.1 Runtime 类型
 

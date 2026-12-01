@@ -69,5 +69,7 @@ pub mod runtime_diagnostics;
 
 pub mod plugin_descriptor;
 
+#[path = "execution-and-scheduling/mod.rs"]
 pub mod execution_and_scheduling;
+pub use execution_and_scheduling::delegates::*;
 pub use execution_and_scheduling::{delegates, ids::*, r#loop, r#loop::*, runtime, runtime::*};

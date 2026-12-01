@@ -440,6 +440,7 @@ dependencies = [
  "async-trait",
  "axum",
  "codeagent-plugin-agent-runtime",
+ "codeagent-plugin-agent-runtime-v2",
  "codeagent-plugin-authorization-and-approval",
  "codeagent-plugin-background-jobs",
  "codeagent-plugin-cli-integration",
@@ -928,6 +929,7 @@ dependencies = [
  "async-trait",
  "axum",
  "codeagent-plugin-agent-runtime",
+ "codeagent-plugin-agent-runtime-v2",
  "codeagent-plugin-authorization-and-approval",
  "codeagent-plugin-background-jobs",
  "codeagent-plugin-cli-integration",
@@ -1001,6 +1003,7 @@ dependencies = [
  "serde_yaml",
  "sha2",
  "thiserror",
+ "tokio",
  "zeroize",
 ]
 

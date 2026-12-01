@@ -133,7 +133,7 @@ async fn conflicting_options_fail_before_a_session_query() {
     changed.agent_options.system_prompt = "different instructions".into();
     assert_eq!(
         runtime.run_agent(changed).await.unwrap_err(),
-        AgentError::OptionsConflict
+        AgentError::AgentOptionsConflict
     );
     sessions.assert_finished();
     runtime.shutdown(ShutdownMode::Graceful).await.unwrap();
