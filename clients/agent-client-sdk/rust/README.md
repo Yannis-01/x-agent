@@ -8,6 +8,10 @@
 
 `ClientOptions.base_url` 接受服务根地址或对应版本的 API 前缀，例如 `http://127.0.0.1:8765` 或 `http://127.0.0.1:8765/api/v2`。地址中的查询、片段或凭据会触发配置错误。
 
+## 从源码构建与打包
+
+首次检出或契约变更后，在仓库根目录依次运行 `python3 -B scripts/export_openapi.py` 和 `python3 -B scripts/generate_rust_sdk.py`。从干净检出执行这两步后，用 `cargo package --locked --allow-dirty -p codeagent-sdk` 打包。Cargo 会将未入库的生成源码纳入包中并验证编译。
+
 ## 拦截器与请求级选项
 
 `ClientOptions.interceptors` / `client.interceptors()` 提供 TS `createInterceptors` 等价的三个钩子，每列独立 id，支持 `use`/`eject`/`exists`/`update`/`clear`：
@@ -32,6 +36,22 @@ options.interceptors.request.r#use(Arc::new(|mut request| {
 `FetchClient` 暴露 `get/post/put/patch/delete/head/options/connect/trace` 全部动词、
 按方法的 SSE 订阅（`sse_get`/`sse_post`/...）、`request(method, path, query, body, options)`
 以及只读的 `base_url()` 与纯拼接的 `build_url(path, query)`（不注入 directory、不发请求）。
+
+普通 HTTP 请求的 `ClientOptions.timeout` 默认为 `None`。调用方可以设置
+`options.timeout = Some(std::time::Duration::from_secs(300))`，也可以通过
+`RequestOptions.timeout` 单次覆盖。使用 SDK 启动宿主时，`ServerOptions.request_timeout`
+将默认值传给该句柄创建的客户端。等待响应头和读取正文共用同一个截止时间，
+到期返回 `SdkError::Timeout`，主动取消返回 `SdkError::Cancelled`。裸响应已交付后，
+读取正文时发生的超时或取消可从帧错误中 downcast 为 `SdkError`。SSE 订阅由
+`SseOptions` 控制，可以持续超过普通 HTTP 的时限。
+
+裸请求需要将非 2xx 作为错误处理时，使用
+`FetchClient::request_checked(method, path, query, body, options)`。
+成功响应仍可流式读取。非 2xx 最多读取 8 KiB 诊断正文，能解析共享错误信封时返回
+`SdkError::Api`，其他情况返回带状态和正文预览的 `SdkError::HttpResponse`。
+原有 `request` 和动词方法继续返回原始 HTTP 状态。网络面板可以在 request 拦截器中
+将本地请求 ID 写入 `request.extensions_mut()`，在 response/error 拦截器中读取同一个
+ID、方法和 URL。response 回调表示响应头已到达，之后的正文错误仍会触发 error 回调。
 
 ## Windows .bat 启动口径
 

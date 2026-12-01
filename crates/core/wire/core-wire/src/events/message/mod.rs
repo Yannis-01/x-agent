@@ -1133,6 +1133,10 @@ pub enum EventMessageUpdatedType {
 )]
 #[schemars(inline, transform = crate::openapi_support::exclusive_union)]
 #[serde(untagged)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "Preserve the public by-value message variants"
+)]
 pub enum EventMessageUpdatedPropertiesInfo {
     UserMessage(crate::events::message::UserMessage),
     AssistantMessage(crate::events::message::AssistantMessage),
@@ -1174,6 +1178,10 @@ pub enum EventMessageCreatedType {
 )]
 #[schemars(inline, transform = crate::openapi_support::exclusive_union)]
 #[serde(untagged)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "Preserve the public by-value message variants"
+)]
 pub enum EventMessageCreatedPropertiesInfo {
     UserMessage(crate::events::message::UserMessage),
     AssistantMessage(crate::events::message::AssistantMessage),
@@ -1215,6 +1223,10 @@ pub enum EventMessageRemovedType {
 )]
 #[schemars(inline, transform = crate::openapi_support::exclusive_union)]
 #[serde(untagged)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "Preserve the public by-value message variants"
+)]
 pub enum EventMessageRemovedPropertiesInfo {
     UserMessage(crate::events::message::UserMessage),
     AssistantMessage(crate::events::message::AssistantMessage),

@@ -27,6 +27,31 @@ fn shell_options(script: &str) -> ServerOptions {
 }
 
 #[tokio::test]
+async fn launches_a_server_using_its_symlink_name() {
+    use std::os::unix::{fs::PermissionsExt, fs::symlink};
+
+    let _serial = SERIAL.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let binary = dir.path().join("multicall");
+    std::fs::write(
+        &binary,
+        r#"#!/bin/sh
+test "${0##*/}" = codeagent-server || exit 23
+echo '{"type":"codeagent.server.ready","base_url":"http://127.0.0.1:1","auth":{"token":"fixture"}}'
+exec /bin/sleep 20
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let alias = dir.path().join("codeagent-server");
+    symlink(binary, &alias).unwrap();
+    let mut options = ServerOptions::new(dir.path(), dir.path());
+    options.binary_path = Some(alias);
+    let server = create_code_agent_server(options).await.unwrap();
+    server.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn starts_attaches_restarts_and_reaps_a_server_process() {
     let _serial = SERIAL.lock().await;
     let shutdowns = Arc::new(AtomicUsize::new(0));

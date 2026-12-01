@@ -94,7 +94,7 @@ Cordis 运行时不在本仓：`cordis-rs`、`cordis-plugin-sdk`、`cordis-loade
 | 跨插件 DTO、错误、Trait、数据不变量 | `core-contracts` | 由业务负责人共同演进，不包含业务算法及资源代次 |
 | 持久事件 | `core-domain-events` | 数据契约；与进程内 Event 分开 |
 | 类型化 Service 槽与内部传输端口 | `core-services` | 接口句柄，不持有生产实现类型 |
-| HTTP 请求、响应、原始事件 | `core-wire` | 仅 serde/serde_json；兼容输入在输出时转换为规范 envelope |
+| HTTP 请求、响应、原始事件 | `core-wire` | serde/serde_json 用于序列化，schemars 用于从 DTO 导出 OpenAPI；兼容输入在输出时转换为规范 envelope |
 | 客户端通信、游标与重连策略 | `core-sdk` | 消费公开 wire；不能依赖内部 Service 或插件 |
 | Worker 跨进程协议 | `external-wire` 与根 `contracts/proto` | 当前 Worker 协议；不代表外部生态适配器已实现 |
 | Cordis 运行时与插件开发门面 | `CodeAgent-Cordis` | 独立工程；本仓只以固定到 `v0.2.0` 标签的 git 依赖使用 `cordis-rs` 与 `cordis-plugin-sdk`，不修改其源码，也不复制实现 |

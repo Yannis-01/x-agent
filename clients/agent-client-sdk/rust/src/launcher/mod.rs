@@ -67,6 +67,8 @@ pub struct ServerOptions {
     pub on_log: Option<Logger>,
     pub settings_path: Option<PathBuf>,
     pub directory: Option<Directory>,
+    /// Default HTTP timeout for SDK clients created from this server handle.
+    pub request_timeout: Option<Duration>,
     pub credentials: Option<ClientCredentials>,
 }
 
@@ -98,6 +100,7 @@ impl ServerOptions {
             on_log: None,
             settings_path: None,
             directory: None,
+            request_timeout: None,
             credentials: None,
         }
     }
@@ -342,6 +345,7 @@ impl ServerHandle {
         let mut options = ClientOptions::new(&state.ready.base_url, app_id, api_key);
         options.auth_token = Some(state.ready.token.clone());
         options.directory = self.launcher.options.directory.clone();
+        options.timeout = self.launcher.options.request_timeout;
         Ok(options)
     }
 
@@ -461,11 +465,11 @@ impl Launcher {
             )
         };
 
-        if let Some(process) = process {
-            if let Err(error) = self.stop_before_restart(process, &ready).await {
-                self.state.lock().unwrap().restart_failures += 1;
-                return Err(error);
-            }
+        if let Some(process) = process
+            && let Err(error) = self.stop_before_restart(process, &ready).await
+        {
+            self.state.lock().unwrap().restart_failures += 1;
+            return Err(error);
         }
         if self.stopped.is_cancelled() {
             return Ok(None);

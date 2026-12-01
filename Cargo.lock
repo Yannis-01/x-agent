@@ -1134,6 +1134,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "mime",
  "semver",
  "serde",
  "serde_json",

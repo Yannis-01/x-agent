@@ -455,7 +455,11 @@ impl LocalService {
         );
         let diagnostics_available = diagnostics.availability();
         let address = self.local_addr()?;
-        let (listener, listener_lease, emergency_publisher) = prepare_listener(
+        let PreparedListener {
+            listener,
+            listener_lease,
+            emergency_publisher,
+        } = prepare_listener(
             self.listener,
             self.managed_plugin_emergency_publisher,
             !self.launcher_credential_renewals.is_empty(),
@@ -567,11 +571,13 @@ impl LocalService {
             audit_retention,
             model_credential_cleanup,
         } = start_background_tasks(
-            &self.state,
-            self.maintenance,
-            &self.data_dir,
-            &self.instance_lock,
-            &self.snapshot_wake,
+            BackgroundTaskContext {
+                state: &self.state,
+                maintenance: self.maintenance,
+                data_dir: &self.data_dir,
+                instance_lock: &self.instance_lock,
+                snapshot_wake: &self.snapshot_wake,
+            },
             snapshots.as_ref(),
             file_jobs.as_deref(),
             desktop_delivery.as_deref(),
@@ -624,14 +630,16 @@ impl LocalService {
             self.runtime.health_observer(),
         );
         let reattachment = complete_listener_startup(
-            &self.data_dir,
-            &self.instance_lock,
-            &self.status_file,
-            &mut self.backup_status,
-            self.verified_backup_recovery_started,
-            self.builtin_reattachment.take(),
-            reattachment_readiness,
-            store.clone(),
+            ListenerRecovery {
+                data_dir: &self.data_dir,
+                instance_lock: &self.instance_lock,
+                status_file: &self.status_file,
+                backup_status: &mut self.backup_status,
+                recovery_started: self.verified_backup_recovery_started,
+                pending: self.builtin_reattachment.take(),
+                reattachment_readiness,
+                store: store.clone(),
+            },
             &mut serving_stop,
         )
         .await;
@@ -815,8 +823,12 @@ fn build_router(
         .with_state(state.clone());
     // Axum 从外向内执行后挂载的中间件。观测包住访问检查，访问检查先于业务处理器。
     let plugin_methods = plugin_http.clone();
-    let sdk_health = if sdk_ready {
+    let sdk_routes = if sdk_ready {
         axum::Router::new()
+            .route(
+                stop_control::SDK_PATH,
+                axum::routing::post(stop_control::sdk_shutdown),
+            )
             .route(
                 "/api/v1/global/health",
                 axum::routing::get(crate::sdk_health),
@@ -830,7 +842,7 @@ fn build_router(
         axum::Router::new()
     };
     let mut app = router_with_transport(state, transport)
-        .merge(sdk_health)
+        .merge(sdk_routes)
         .merge(local_routes)
         .merge(diagnostics::routes())
         .merge(manual_health::routes())
@@ -1019,15 +1031,17 @@ async fn finish_serving(
     result.and(published)
 }
 
+struct PreparedListener {
+    listener: TcpListener,
+    listener_lease: Option<Arc<std::net::TcpListener>>,
+    emergency_publisher: Option<Arc<scoped_operator_token::PublishOperatorToken>>,
+}
+
 fn prepare_listener(
     listener: TcpListener,
     publisher: Option<Arc<scoped_operator_token::PublishOperatorToken>>,
     renew_credentials: bool,
-) -> io::Result<(
-    TcpListener,
-    Option<Arc<std::net::TcpListener>>,
-    Option<Arc<scoped_operator_token::PublishOperatorToken>>,
-)> {
+) -> io::Result<PreparedListener> {
     let (listener, listener_lease) = if publisher.is_some() || renew_credentials {
         let socket = listener.into_std()?;
         let lease = Arc::new(socket.try_clone()?);
@@ -1044,7 +1058,11 @@ fn prepare_listener(
             })
         },
     );
-    Ok((listener, listener_lease, emergency_publisher))
+    Ok(PreparedListener {
+        listener,
+        listener_lease,
+        emergency_publisher,
+    })
 }
 
 struct BackgroundTasks {
@@ -1055,12 +1073,22 @@ struct BackgroundTasks {
     model_credential_cleanup: Option<credential_jobs::Completion>,
 }
 
-fn start_background_tasks(
-    state: &ServerState,
+struct BackgroundTaskContext<'a> {
+    state: &'a ServerState,
     maintenance: bool,
-    data_dir: &std::path::Path,
-    instance_lock: &Arc<std::fs::File>,
-    snapshot_wake: &Arc<tokio::sync::Notify>,
+    data_dir: &'a std::path::Path,
+    instance_lock: &'a Arc<std::fs::File>,
+    snapshot_wake: &'a Arc<tokio::sync::Notify>,
+}
+
+fn start_background_tasks(
+    BackgroundTaskContext {
+        state,
+        maintenance,
+        data_dir,
+        instance_lock,
+        snapshot_wake,
+    }: BackgroundTaskContext<'_>,
     snapshots: Option<&Arc<snapshot_worker::SnapshotCaptureService>>,
     file_jobs: Option<&FileMaintenanceService>,
     desktop_delivery: Option<&desktop_delivery::DesktopDeliveryService>,
@@ -1204,20 +1232,33 @@ async fn listen(
     Ok((served, launcher_credential_tasks))
 }
 
-async fn complete_listener_startup(
-    data_dir: &std::path::Path,
-    instance_lock: &Arc<std::fs::File>,
-    status_file: &super::StatusFile,
-    backup_status: &mut backup_status::BackupStatus,
+struct ListenerRecovery<'a> {
+    data_dir: &'a std::path::Path,
+    instance_lock: &'a Arc<std::fs::File>,
+    status_file: &'a super::StatusFile,
+    backup_status: &'a mut backup_status::BackupStatus,
     recovery_started: Option<Instant>,
     pending: Option<super::builtin_persistence::PendingReattachment>,
     reattachment_readiness: io::Result<()>,
     store: Option<super::SqliteStore>,
+}
+
+async fn complete_listener_startup(
+    ListenerRecovery {
+        data_dir,
+        instance_lock,
+        status_file,
+        backup_status,
+        recovery_started,
+        pending,
+        reattachment_readiness,
+        store,
+    }: ListenerRecovery<'_>,
     serving_stop: impl Future<Output = ()>,
 ) -> io::Result<bool> {
     // 监听端口已绑定，恢复路由也已装配。此时记录只读维护可用的耗时。
     backup_status.last_recovery =
-        backup_timing::observe(&data_dir, recovery_started, instance_lock.clone()).await;
+        backup_timing::observe(data_dir, recovery_started, instance_lock.clone()).await;
     if let Some(pending) = pending {
         let result = match reattachment_readiness {
             Ok(()) => {

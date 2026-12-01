@@ -343,6 +343,9 @@ class Generator:
                 lines += [f"    #[serde(rename = {string(value)})]", f"    {variant},"]
             lines.append("}")
         elif not nullable and (variants is not None or isinstance(kind, list)):
+            if (variants and all(isinstance(v, dict) and "$ref" in v for v in variants)
+                    and {ref_name(v) for v in variants} == {"UserMessage", "AssistantMessage"}):
+                lines.append('#[allow(clippy::large_enum_variant, reason = "Preserve the public by-value message variants")]')
             lines += [derive, "#[serde(untagged)]", f"pub enum {name} {{"]
             used = set()
             options = variants if variants is not None else [{"type": k} for k in kind]

@@ -270,8 +270,27 @@ async fn shipped_binary_creates_sdk_clients_and_restarts_without_admission_route
     let authority = ready.base_url.strip_prefix("http://").unwrap();
     assert_ne!(authority.parse::<std::net::SocketAddr>().unwrap().port(), 0);
 
-    assert_eq!(host_status(authority, None).await, 401);
-    assert_eq!(host_status(authority, Some(&ready.token)).await, 200);
+    assert_eq!(
+        host_request(authority, "GET /api/v1/status", None).await,
+        401
+    );
+    assert_eq!(
+        host_request(authority, "GET /api/v1/status", Some(&ready.token)).await,
+        200
+    );
+    assert_eq!(
+        host_request(authority, "POST /api/v1/server/shutdown", None).await,
+        401
+    );
+    assert_eq!(
+        host_request(
+            authority,
+            "POST /api/v1/server/shutdown",
+            Some(&ready.token)
+        )
+        .await,
+        202
+    );
     let replacement = agent.server.restart().await.unwrap().unwrap();
     let ready_after_restart = replacement.ready();
     assert_ne!(ready_after_restart.pid, ready.pid);
@@ -280,9 +299,17 @@ async fn shipped_binary_creates_sdk_clients_and_restarts_without_admission_route
         .base_url
         .strip_prefix("http://")
         .unwrap();
-    assert_eq!(host_status(new_authority, Some(&ready.token)).await, 401);
     assert_eq!(
-        host_status(new_authority, Some(&ready_after_restart.token)).await,
+        host_request(new_authority, "GET /api/v1/status", Some(&ready.token)).await,
+        401
+    );
+    assert_eq!(
+        host_request(
+            new_authority,
+            "GET /api/v1/status",
+            Some(&ready_after_restart.token)
+        )
+        .await,
         200
     );
     replacement.data_client(None).await.unwrap();
@@ -297,16 +324,22 @@ async fn shipped_binary_creates_sdk_clients_and_restarts_without_admission_route
     .unwrap();
 }
 
-async fn host_status(authority: &str, token: Option<&str>) -> u16 {
+async fn host_request(authority: &str, request_line: &str, token: Option<&str>) -> u16 {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let mut stream = tokio::net::TcpStream::connect(authority).await.unwrap();
     let bearer = token.map_or_else(String::new, |token| {
         format!("Authorization: Bearer {token}\r\n")
     });
-    stream.write_all(format!(
-        "GET /api/v1/status HTTP/1.1\r\nHost: {authority}\r\n{bearer}Connection: close\r\n\r\n"
-    ).as_bytes()).await.unwrap();
+    stream
+        .write_all(
+            format!(
+                "{request_line} HTTP/1.1\r\nHost: {authority}\r\n{bearer}Connection: close\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
     let mut response = String::new();
     timeout(Duration::from_secs(5), stream.read_to_string(&mut response))
         .await

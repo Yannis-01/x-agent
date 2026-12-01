@@ -57,7 +57,10 @@ fn admitting(handler: Handler) -> Handler {
     Arc::new(move |request| {
         let handler = handler.clone();
         Box::pin(async move {
-            if request.uri().path() == "/api/v2/auth/validate" {
+            if matches!(
+                request.uri().path(),
+                "/api/v1/auth/validate" | "/api/v2/auth/validate"
+            ) {
                 return Ok(json_response(
                     StatusCode::OK,
                     json!({"success": true, "message": "OK"}),
@@ -784,4 +787,227 @@ async fn body_errors_each_run_the_error_hook_once() {
         Some(Err(SdkError::InvalidInput("mapped body error")))
     ));
     assert_eq!(calls.load(Ordering::Relaxed), 3);
+}
+
+#[tokio::test(start_paused = true)]
+async fn timeout_before_headers_is_distinct_from_caller_cancellation() {
+    let mut options = base_options(Arc::new(|_| Box::pin(std::future::pending())));
+    options.timeout = Some(Duration::from_secs(300));
+    let client = fields_client(options).await;
+    let start = tokio::time::Instant::now();
+    let overrides = RequestOptions {
+        timeout: Some(Duration::from_secs(2)),
+        ..Default::default()
+    };
+    assert!(matches!(
+        client.global_health_with_options(Some(&overrides)).await,
+        Err(SdkError::Timeout)
+    ));
+    assert_eq!(start.elapsed(), Duration::from_secs(2));
+    let cancelled = CancellationToken::new();
+    cancelled.cancel();
+    let overrides = RequestOptions {
+        cancellation: Some(cancelled),
+        timeout: Some(Duration::ZERO),
+        ..Default::default()
+    };
+    assert!(matches!(
+        client.global_health_with_options(Some(&overrides)).await,
+        Err(SdkError::Cancelled)
+    ));
+}
+
+struct DelayedEventTransport;
+impl Transport for DelayedEventTransport {
+    fn send(
+        &self,
+        request: Request<Bytes>,
+    ) -> BoxFuture<'_, Result<Response<TransportBody>, TransportError>> {
+        Box::pin(async move {
+            if request.uri().path().ends_with("/auth/validate") {
+                return Ok(
+                    json_response(StatusCode::OK, json!({"success":true,"message":"OK"}))
+                        .map(|b| Full::new(b).map_err(TransportError::from).boxed_unsync()),
+                );
+            }
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            let frames = async_stream::stream! {
+                tokio::time::sleep(Duration::from_secs(4)).await;
+                yield Ok(hyper::body::Frame::data(Bytes::from_static(b"data: {}\n\n")));
+            };
+            Ok(Response::builder()
+                .header(header::CONTENT_TYPE, "text/event-stream")
+                .body(http_body_util::StreamBody::new(frames).boxed_unsync())
+                .unwrap())
+        })
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn deadline_spans_headers_and_body_for_generated_and_raw_requests_only() {
+    use futures_util::StreamExt;
+    let mut options = ClientOptions::new("http://localhost:1", "fixture", "key");
+    options.fetch = Some(Arc::new(DelayedEventTransport));
+    options.timeout = Some(Duration::from_secs(5));
+    let raw = fetch_client_with_options(options.clone()).await;
+    let generated = fields_client(options).await;
+    let start = tokio::time::Instant::now();
+    assert!(matches!(
+        generated.global_health().await,
+        Err(SdkError::Timeout)
+    ));
+    assert_eq!(start.elapsed(), Duration::from_secs(5));
+    let start = tokio::time::Instant::now();
+    let mut response = raw
+        .request_checked(Method::GET, "/slow", None, None, None)
+        .await
+        .unwrap();
+    assert_eq!(start.elapsed(), Duration::from_secs(3));
+    let err = response.body_mut().frame().await.unwrap().unwrap_err();
+    assert!(matches!(
+        err.downcast_ref::<SdkError>(),
+        Some(SdkError::Timeout)
+    ));
+    assert_eq!(start.elapsed(), Duration::from_secs(5));
+    let mut sse = raw
+        .sse_get(
+            "/slow",
+            None,
+            codeagent_sdk::SseOptions {
+                max_retries: Some(0),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(sse.next().await.unwrap().is_ok());
+}
+
+#[tokio::test]
+async fn checked_requests_share_error_envelopes_and_correlate_hooks_without_sending_ids() {
+    #[derive(Clone)]
+    struct LocalId(usize);
+    let options = base_options(Arc::new(|req| {
+        Box::pin(async move {
+            tokio::task::yield_now().await;
+            assert!(!req.headers().contains_key("x-request-id"));
+            Ok(if req.uri().path().ends_with("/large") {
+                Response::builder()
+                    .status(502)
+                    .body(Bytes::from(vec![b'x'; 65536]))
+                    .unwrap()
+            } else {
+                error_envelope(StatusCode::NOT_FOUND, "route_missing")
+            })
+        })
+    }));
+    let raw = fetch_client_with_options(options).await;
+    let ids = AtomicUsize::new(1);
+    raw.interceptors().request.r#use(Arc::new(move |mut req| {
+        req.extensions_mut()
+            .insert(LocalId(ids.fetch_add(1, Ordering::Relaxed)));
+        Ok(req)
+    }));
+    let seen = Arc::new(Mutex::new(HashMap::new()));
+    let headers = seen.clone();
+    raw.interceptors()
+        .response
+        .r#use(Arc::new(move |resp, req| {
+            headers
+                .lock()
+                .unwrap()
+                .insert(req.extensions().get::<LocalId>().unwrap().0, resp.status());
+            Ok(resp)
+        }));
+    let errors = seen.clone();
+    raw.interceptors()
+        .error
+        .r#use(Arc::new(move |err, resp, req| {
+            let req = req.unwrap();
+            let resp = resp.unwrap();
+            assert_eq!(req.method(), Method::GET);
+            assert_eq!(
+                errors
+                    .lock()
+                    .unwrap()
+                    .remove(&req.extensions().get::<LocalId>().unwrap().0),
+                Some(resp.status())
+            );
+            assert!(resp.body().len() <= 8192);
+            err
+        }));
+    let call = || raw.request_checked(Method::GET, "/missing", None, None, None);
+    let (first, second) = tokio::join!(call(), call());
+    for result in [first, second] {
+        assert!(
+            matches!(result, Err(SdkError::Api {status, envelope}) if status == 404 && envelope.error.code == "route_missing")
+        );
+    }
+    assert!(
+        matches!(raw.request_checked(Method::GET, "/large", None, None, None).await,
+        Err(SdkError::HttpResponse {status, body}) if status == 502 && body.len() == 8192)
+    );
+    assert!(seen.lock().unwrap().is_empty());
+    assert_eq!(raw.get("/missing", None, None).await.unwrap().status(), 404);
+}
+
+#[tokio::test]
+async fn raw_directory_is_explicit_on_custom_routes_and_absent_from_feedback_and_perf() {
+    let mut options = base_options(Arc::new(|req| {
+        Box::pin(async move {
+            let query = req.uri().query();
+            match req.uri().path().rsplit('/').next().unwrap() {
+                "custom" | "file" => assert_eq!(query, Some("directory=explicit")),
+                "feedback" | "timeline" | "hotspots" => assert_eq!(query, None),
+                _ => {}
+            }
+            Ok(json_response(StatusCode::OK, json!({})))
+        })
+    }));
+    options.directory = Some(Directory::Fixed("default".into()));
+    for raw in [
+        fetch_client_with_options(options.clone()).await,
+        codeagent_sdk::v1::create_code_agent_client_fetch(options)
+            .await
+            .unwrap(),
+    ] {
+        for path in ["/feedback", "/perf/timeline", "/perf/hotspots"] {
+            raw.get(path, None, None).await.unwrap();
+        }
+        for path in ["/custom", "/file"] {
+            raw.get(path, Some(&json!({"directory":"explicit"})), None)
+                .await
+                .unwrap();
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stalled_raw_body_reports_timeout_once_after_headers() {
+    let mut options = framed_options();
+    options.timeout = Some(Duration::from_secs(300));
+    let client = fetch_client_with_options(options).await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let errors = calls.clone();
+    client
+        .interceptors()
+        .error
+        .r#use(Arc::new(move |error, response, request| {
+            assert!(matches!(error, SdkError::Timeout));
+            assert_eq!(response.unwrap().status(), StatusCode::OK);
+            assert!(request.unwrap().uri().path().ends_with("/slow"));
+            errors.fetch_add(1, Ordering::Relaxed);
+            error
+        }));
+    let start = tokio::time::Instant::now();
+    let mut body = client.get("/slow", None, None).await.unwrap().into_body();
+    assert!(body.frame().await.unwrap().is_ok());
+    let err = body.frame().await.unwrap().unwrap_err();
+    assert!(matches!(
+        err.downcast_ref::<SdkError>(),
+        Some(SdkError::Timeout)
+    ));
+    assert_eq!(start.elapsed(), Duration::from_secs(300));
+    assert!(body.frame().await.is_none());
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
 }

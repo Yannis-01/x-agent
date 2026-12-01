@@ -92,6 +92,9 @@ async fn rejects_invalid_commands_and_mismatched_or_malformed_receipts() {
                 "missing-field" => { body.as_object_mut().unwrap().remove("version"); }
                 "wrong-http-status" => return (StatusCode::ACCEPTED, Json(body)).into_response(),
                 "wrong-content-type" => return body.to_string().into_response(),
+                "wrong-charset" => return (
+                    [(header::CONTENT_TYPE, "application/json; charset=utf-16")], body.to_string(),
+                ).into_response(),
                 "oversized-receipt" => return (
                     [(header::CONTENT_TYPE, "application/json")],
                     format!("{body}{}", " ".repeat(2048)),
@@ -117,6 +120,7 @@ async fn rejects_invalid_commands_and_mismatched_or_malformed_receipts() {
         "missing-field",
         "wrong-http-status",
         "wrong-content-type",
+        "wrong-charset",
         "oversized-receipt",
     ] {
         assert!(operator.revoke(id, &command()).await.is_err(), "{id}");

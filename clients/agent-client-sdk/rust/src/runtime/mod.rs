@@ -14,8 +14,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     env,
+    future::{Future, pending},
     sync::{Arc, Mutex},
+    time::Duration,
 };
+use tokio::time::Instant;
 use url::Url;
 
 /// Rewrites the outbound request after the client headers have been applied.
@@ -146,6 +149,8 @@ pub struct ClientOptions {
     pub app_id: String,
     pub api_key: String,
     pub throw_on_error: bool,
+    /// Total time allowed for ordinary HTTP headers and body. Defaults to no deadline.
+    pub timeout: Option<Duration>,
     pub fetch: Option<Arc<dyn Transport>>,
     pub interceptors: Interceptors,
     /// Optional hook validating the final outbound request before it is sent.
@@ -163,6 +168,8 @@ pub struct RequestOptions {
     pub headers: HeaderMap,
     /// Aborts the request while it is in flight or while its body is collected.
     pub cancellation: Option<CancellationToken>,
+    /// Overrides the client timeout for this ordinary HTTP request.
+    pub timeout: Option<Duration>,
     /// Overrides `ClientOptions.throw_on_error` for this single request.
     pub throw_on_error: Option<bool>,
 }
@@ -180,6 +187,7 @@ impl ClientOptions {
             app_id: app_id.into(),
             api_key: api_key.into(),
             throw_on_error: false,
+            timeout: None,
             fetch: None,
             interceptors: Interceptors::default(),
             request_validator: None,
@@ -251,6 +259,8 @@ pub struct ErrorBody {
 pub enum SdkError {
     #[error("Request cancelled")]
     Cancelled,
+    #[error("HTTP request timed out")]
+    Timeout,
     #[error("Invalid SDK configuration or request: {0}")]
     InvalidInput(&'static str),
     #[error("Could not initialize HTTP transport")]
@@ -290,6 +300,7 @@ pub(crate) struct Client {
     base_url: Url,
     version: u8,
     throw_on_error: bool,
+    timeout: Option<Duration>,
     token: Option<HeaderValue>,
     app_id: HeaderValue,
     directory: Option<Directory>,
@@ -297,6 +308,50 @@ pub(crate) struct Client {
     request_validator: Option<RequestValidator>,
     response_validator: Option<ResponseValidator>,
     response_transformer: Option<ResponseTransformer>,
+}
+
+#[derive(Clone, Default)]
+struct RequestLimits {
+    cancellation: Option<CancellationToken>,
+    deadline: Option<Instant>,
+}
+
+impl RequestLimits {
+    async fn next_frame(
+        &self,
+        body: &mut TransportBody,
+    ) -> Result<Option<hyper::body::Frame<Bytes>>, SdkError> {
+        self.run(async { body.frame().await.transpose().map_err(SdkError::Body) })
+            .await
+    }
+
+    async fn run<T>(
+        &self,
+        operation: impl Future<Output = Result<T, SdkError>>,
+    ) -> Result<T, SdkError> {
+        if self.deadline.is_none() && self.cancellation.is_none() {
+            return operation.await;
+        }
+        let cancelled = async {
+            match &self.cancellation {
+                Some(token) => token.cancelled().await,
+                None => pending().await,
+            }
+        };
+        let expired = async {
+            match self.deadline {
+                Some(deadline) if deadline <= Instant::now() => (),
+                Some(deadline) => tokio::time::sleep_until(deadline).await,
+                None => pending().await,
+            }
+        };
+        tokio::select! {
+            biased;
+            _ = cancelled => Err(SdkError::Cancelled),
+            _ = expired => Err(SdkError::Timeout),
+            result = operation => result,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -307,7 +362,7 @@ pub(crate) struct PreparedRequest {
     stream: bool,
     close: bool,
     headers: HeaderMap,
-    cancellation: Option<CancellationToken>,
+    limits: RequestLimits,
     throw_on_error: Option<bool>,
 }
 
@@ -316,7 +371,10 @@ impl PreparedRequest {
     pub(crate) fn apply(&mut self, options: &RequestOptions) {
         self.headers.extend(options.headers.clone());
         if options.cancellation.is_some() {
-            self.cancellation = options.cancellation.clone();
+            self.limits.cancellation = options.cancellation.clone();
+        }
+        if let Some(timeout) = options.timeout {
+            self.limits.deadline = Instant::now().checked_add(timeout);
         }
         if options.throw_on_error.is_some() {
             self.throw_on_error = options.throw_on_error;
@@ -390,6 +448,7 @@ impl Client {
             base_url,
             version,
             throw_on_error: options.throw_on_error,
+            timeout: options.timeout,
             token,
             app_id,
             directory: options.directory,
@@ -430,7 +489,13 @@ impl Client {
             stream,
             close: self.version == 2 && !stream && !is_long_request(template),
             headers: HeaderMap::new(),
-            cancellation: None,
+            limits: RequestLimits {
+                cancellation: None,
+                deadline: self
+                    .timeout
+                    .filter(|_| !stream)
+                    .and_then(|timeout| Instant::now().checked_add(timeout)),
+            },
             throw_on_error: None,
         })
     }
@@ -467,8 +532,14 @@ impl Client {
         last_id: Option<&str>,
     ) -> Result<(Request<Bytes>, Response<TransportBody>), SdkError> {
         let outbound = self.finalize_request(request, last_id)?;
-        let mut response = self
-            .dispatch(outbound.clone(), request.cancellation.as_ref())
+        let mut response = request
+            .limits
+            .run(async {
+                self.http
+                    .send(outbound.clone())
+                    .await
+                    .map_err(SdkError::Transport)
+            })
             .await
             .map_err(|error| self.apply_error(error, None, Some(&outbound)))?;
         for interceptor in self.interceptors.response.snapshot() {
@@ -483,24 +554,45 @@ impl Client {
     async fn raw_response(
         &self,
         prepared: &PreparedRequest,
+        check_status: bool,
     ) -> Result<Response<TransportBody>, SdkError> {
         let (request, response) = self.send_http(prepared, None).await?;
-        if prepared.cancellation.is_none() && self.interceptors.error.is_empty() {
+        if check_status && !response.status().is_success() {
+            let (parts, mut body) = response.into_parts();
+            let mut context = Response::from_parts(parts, Bytes::new());
+            // Bound diagnostic payloads even when the peer streams indefinitely.
+            const LIMIT: usize = 8192;
+            let mut preview = Vec::new();
+            while preview.len() < LIMIT {
+                let frame = prepared
+                    .limits
+                    .next_frame(&mut body)
+                    .await
+                    .map_err(|error| self.apply_error(error, Some(&context), Some(&request)))?;
+                let Some(frame) = frame else { break };
+                if let Ok(data) = frame.into_data() {
+                    preview.extend_from_slice(&data[..data.len().min(LIMIT - preview.len())]);
+                }
+            }
+            *context.body_mut() = Bytes::from(preview);
+            return Err(self.apply_error(error_envelope(&context), Some(&context), Some(&request)));
+        }
+        if prepared.limits.cancellation.is_none()
+            && prepared.limits.deadline.is_none()
+            && self.interceptors.error.is_empty()
+        {
             return Ok(response);
         }
-        let token = prepared.cancellation.clone().unwrap_or_default();
+        let limits = prepared.limits.clone();
         let (parts, mut body) = response.into_parts();
         let context = Response::from_parts(parts.clone(), Bytes::new());
         let client = self.clone();
         let frames = async_stream::try_stream! {
             loop {
-                let frame = tokio::select! {
-                    biased;
-                    _ = token.cancelled() => Err(SdkError::Cancelled),
-                    frame = body.frame() => frame.transpose().map_err(SdkError::Body),
-                }.map_err(|error| -> TransportError {
-                    Box::new(client.apply_error(error, Some(&context), Some(&request)))
-                })?;
+                let frame = limits.next_frame(&mut body).await
+                    .map_err(|error| -> TransportError {
+                        Box::new(client.apply_error(error, Some(&context), Some(&request)))
+                    })?;
                 match frame {
                     Some(frame) => yield frame,
                     None => break,
@@ -523,46 +615,6 @@ impl Client {
             validator(&outbound).map_err(|error| self.apply_error(error, None, Some(&outbound)))?;
         }
         Ok(outbound)
-    }
-
-    async fn dispatch(
-        &self,
-        outbound: Request<Bytes>,
-        cancellation: Option<&CancellationToken>,
-    ) -> Result<Response<TransportBody>, SdkError> {
-        let response = match cancellation {
-            Some(token) => tokio::select! {
-                biased;
-                _ = token.cancelled() => return Err(SdkError::Cancelled),
-                response = self.http.send(outbound) => response,
-            },
-            None => self.http.send(outbound).await,
-        };
-        response.map_err(SdkError::Transport)
-    }
-
-    async fn collect(
-        &self,
-        body: TransportBody,
-        cancellation: Option<&CancellationToken>,
-        request: &Request<Bytes>,
-        response: &Response<Bytes>,
-    ) -> Result<Bytes, SdkError> {
-        let collect = async {
-            body.collect()
-                .await
-                .map_err(SdkError::Body)
-                .map(|collected| collected.to_bytes())
-        };
-        match cancellation {
-            Some(token) => tokio::select! {
-                biased;
-                _ = token.cancelled() => Err(SdkError::Cancelled),
-                bytes = collect => bytes,
-            },
-            None => collect.await,
-        }
-        .map_err(|error| self.apply_error(error, Some(response), Some(request)))
     }
 
     async fn send(
@@ -684,9 +736,16 @@ impl Client {
         let (request, response) = self.send_http(&prepared, None).await?;
         let (parts, body) = response.into_parts();
         let mut response = Response::from_parts(parts, Bytes::new());
-        *response.body_mut() = self
-            .collect(body, prepared.cancellation.as_ref(), &request, &response)
-            .await?;
+        *response.body_mut() = prepared
+            .limits
+            .run(async {
+                body.collect()
+                    .await
+                    .map(|collected| collected.to_bytes())
+                    .map_err(SdkError::Body)
+            })
+            .await
+            .map_err(|error| self.apply_error(error, Some(&response), Some(&request)))?;
         let result = if response.status().is_success() {
             decode(response.body())
         } else {

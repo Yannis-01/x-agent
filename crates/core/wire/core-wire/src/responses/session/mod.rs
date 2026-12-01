@@ -951,6 +951,10 @@ pub struct Session {
 )]
 #[schemars(inline)]
 #[serde(untagged)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "Preserve the public by-value message variants"
+)]
 pub enum MessageWithPartsInfo {
     UserMessage(crate::events::message::UserMessage),
     AssistantMessage(crate::events::message::AssistantMessage),

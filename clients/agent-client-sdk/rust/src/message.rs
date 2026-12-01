@@ -8,6 +8,10 @@ pub type MessageError = AssistantMessageError;
 /// 与 TS `Message` 联合对齐。
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(untagged)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "Preserve the public by-value message variants"
+)]
 pub enum Message {
     User(UserMessage),
     Assistant(AssistantMessage),

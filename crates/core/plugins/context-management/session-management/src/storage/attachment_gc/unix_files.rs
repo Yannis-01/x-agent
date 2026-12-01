@@ -139,7 +139,7 @@ impl UnixAttachmentFiles {
 
 fn open_managed_root(data_dir: &Path) -> io::Result<OwnedFd> {
     let path = std::path::absolute(data_dir)?;
-    let mut root = open("/resources/storage", DIRECTORY_FLAGS, Mode::empty())?;
+    let mut root = open("/", DIRECTORY_FLAGS, Mode::empty())?;
     // 逐个父目录处理，避免中间层路径中的符号链接导向其他根目录。
     for component in path.components() {
         match component {

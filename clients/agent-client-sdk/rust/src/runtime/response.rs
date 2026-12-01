@@ -92,7 +92,7 @@ macro_rules! verb {
                 body,
                 false,
             )?;
-            self.0.raw_response(&request).await
+            self.0.raw_response(&request, false).await
         }
     };
 }
@@ -107,13 +107,39 @@ impl FetchClient {
         body: Option<&Value>,
         options: Option<&crate::RequestOptions>,
     ) -> Result<Response<TransportBody>, SdkError> {
+        let request = self.prepare(method, path, query, body, options)?;
+        self.0.raw_response(&request, false).await
+    }
+
+    /// Streams successful responses and converts non-2xx responses to SDK errors.
+    /// Error interceptors receive the final request and up to 8 KiB of diagnostic body.
+    pub async fn request_checked(
+        &self,
+        method: Method,
+        path: &str,
+        query: Option<&Value>,
+        body: Option<&Value>,
+        options: Option<&crate::RequestOptions>,
+    ) -> Result<Response<TransportBody>, SdkError> {
+        let request = self.prepare(method, path, query, body, options)?;
+        self.0.raw_response(&request, true).await
+    }
+
+    fn prepare(
+        &self,
+        method: Method,
+        path: &str,
+        query: Option<&Value>,
+        body: Option<&Value>,
+        options: Option<&crate::RequestOptions>,
+    ) -> Result<super::PreparedRequest, SdkError> {
         let mut request =
             self.0
                 .request(method, checked_path(path)?, None::<()>, query, body, false)?;
         if let Some(options) = options {
             request.apply(options);
         }
-        self.0.raw_response(&request).await
+        Ok(request)
     }
 
     verb!(get, GET);

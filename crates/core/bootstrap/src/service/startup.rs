@@ -38,6 +38,12 @@ pub(super) struct TrustedStartupPlugins {
     pub(super) tool_telemetry: Option<ToolTelemetrySink>,
 }
 
+struct StartupBackup {
+    database_path: std::path::PathBuf,
+    backup_directory: std::path::PathBuf,
+    backup_profile: codeagent_plugin_configuration_and_feature_flags::Backup,
+}
+
 impl LocalService {
     /// 启动器参数或凭据校验失败时发布结果，已运行的进程持锁时保留其状态。
     pub fn record_failed_launch(data_dir: &Path, reason: ReasonCode) -> io::Result<()> {
@@ -450,9 +456,11 @@ impl LocalService {
                         prepare_credentials,
                         recovered,
                         startup_profile,
-                        database_path,
-                        backup_directory,
-                        backup_profile,
+                        StartupBackup {
+                            database_path,
+                            backup_directory,
+                            backup_profile,
+                        },
                     )
                     .await
             }
@@ -494,9 +502,11 @@ impl LocalService {
         prepare_credentials: impl FnOnce(&Self) -> io::Result<()>,
         recovered: bool,
         startup_profile: Option<hot_profile::StartupProfile>,
-        database_path: std::path::PathBuf,
-        backup_directory: std::path::PathBuf,
-        backup_profile: codeagent_plugin_configuration_and_feature_flags::Backup,
+        StartupBackup {
+            database_path,
+            backup_directory,
+            backup_profile,
+        }: StartupBackup,
     ) -> io::Result<Self> {
         let mut service = self;
         let maintenance = service.maintenance;

@@ -158,7 +158,7 @@ pub struct ApiError {
     error_code: String,
     #[serde(skip)]
     explicit_error_code: bool,
-    message: String,
+    message: Box<str>,
     #[serde(skip_serializing_if = "Map::is_empty")]
     details: Map<String, Value>,
 }
@@ -183,7 +183,7 @@ impl ApiError {
             code,
             error_code: code.default_error_code(""),
             explicit_error_code: false,
-            message: message.into(),
+            message: message.into().into_boxed_str(),
             details: Map::new(),
         }
     }

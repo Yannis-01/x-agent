@@ -3,6 +3,7 @@ name = "codeagent-sdk"
 version = "0.1.0"
 edition = "2024"
 description = "Versioned CodeAgent HTTP SDK"
+include = ["src/**", "tests/**", "README.md", "Cargo.toml"]
 
 [dependencies]
 aes-gcm = "0.10"

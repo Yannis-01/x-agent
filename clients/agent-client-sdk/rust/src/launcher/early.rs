@@ -21,14 +21,14 @@ struct EarlySpawn {
 impl EarlySpawn {
     async fn kill(self) {
         self.task.abort();
-        if let Ok(Ok((_, mut child))) = self.task.await {
-            if child.terminate().await.is_err() {
-                log_instance(
-                    self.options.on_log.as_ref(),
-                    LogLevel::Warn,
-                    "Could not reap early CodeAgent process",
-                );
-            }
+        if let Ok(Ok((_, mut child))) = self.task.await
+            && child.terminate().await.is_err()
+        {
+            log_instance(
+                self.options.on_log.as_ref(),
+                LogLevel::Warn,
+                "Could not reap early CodeAgent process",
+            );
         }
     }
 }

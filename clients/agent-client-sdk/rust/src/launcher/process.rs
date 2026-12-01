@@ -564,7 +564,12 @@ fn absolute_binary(path: PathBuf) -> Result<PathBuf, LaunchError> {
     if !path.is_file() {
         return Err(LaunchError::InvalidBinary(path));
     }
-    std::fs::canonicalize(&path).map_err(|_| LaunchError::InvalidBinary(path))
+    // Unix multicall binaries select their command from the invoked symlink name.
+    #[cfg(unix)]
+    let absolute = std::path::absolute(&path);
+    #[cfg(not(unix))]
+    let absolute = std::fs::canonicalize(&path);
+    absolute.map_err(|_| LaunchError::InvalidBinary(path))
 }
 
 async fn drain_stderr(mut stderr: ChildStderr, tail: StderrTail, ready: Arc<AtomicBool>) {

@@ -138,7 +138,20 @@ impl LoopbackTransport {
             let mut content_types = response.headers().get_all(header::CONTENT_TYPE).iter();
             let json = content_types
                 .next()
-                .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"application/json"));
+                .and_then(|value| value.to_str().ok()?.parse::<mime::Mime>().ok())
+                .is_some_and(|media| {
+                    media.essence_str() == "application/json" && {
+                        let mut params = media.params();
+                        match params.next() {
+                            None => true,
+                            Some((name, value)) => {
+                                name == mime::CHARSET
+                                    && value == mime::UTF_8
+                                    && params.next().is_none()
+                            }
+                        }
+                    }
+                });
             if !json
                 || content_types.next().is_some()
                 || response.headers().contains_key(header::CONTENT_ENCODING)

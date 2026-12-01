@@ -342,7 +342,10 @@ fn writes_paused() -> WriteRejection {
     )
 }
 
-fn request_source(access: &LocalAccess, headers: &HeaderMap) -> Result<(bool, bool), Response> {
+fn request_source(
+    access: &LocalAccess,
+    headers: &HeaderMap,
+) -> Result<(bool, bool), Box<Response>> {
     let mut hosts = headers.get_all(header::HOST).iter();
     let expected_host = hosts
         .next()
@@ -368,7 +371,8 @@ fn request_source(access: &LocalAccess, headers: &HeaderMap) -> Result<(bool, bo
                     .with_status(status),
             ),
         )
-            .into_response());
+            .into_response()
+            .into());
     }
     Ok((native_request, browser_origin.is_some()))
 }
@@ -410,7 +414,7 @@ pub(super) async fn check(
     let headers = &parts.headers;
     let (native_request, has_origin) = match request_source(&access, headers) {
         Ok(source) => source,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     let path = parts.uri.path();
     // 这个精确入口仅允许票据鉴权，由升级处理器核对会话及原设备。
@@ -425,7 +429,7 @@ pub(super) async fn check(
                 || matched_route(&parts, "/api/v2/global/health")));
     let route = match BearerRoute::classify(&access, &parts, native_request, has_origin) {
         Ok(route) => route,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     let is_exchange = parts.method == Method::POST && path == browser_auth::REDEEM_PATH;
     let mut audit_actor = None;
@@ -464,7 +468,7 @@ pub(super) async fn check(
     } else if route.is_write || (!public_health && !ui::is_public_asset(path)) {
         audit_actor = match authorize_bearer(&access, &mut parts, route).await {
             Ok(identity) => Some(identity),
-            Err(response) => return response,
+            Err(response) => return *response,
         };
     }
     // 状态面板是维护期间的退出入口。可信停机使用独立权限，不占普通写入限额。
@@ -537,7 +541,7 @@ impl BearerRoute {
         parts: &axum::http::request::Parts,
         native_request: bool,
         has_origin: bool,
-    ) -> Result<Self, Response> {
+    ) -> Result<Self, Box<Response>> {
         let path = parts.uri.path();
         let headers = &parts.headers;
         let is_write = matches!(
@@ -547,19 +551,20 @@ impl BearerRoute {
         let is_ws_ticket = parts.method == Method::POST
             && matched_route(parts, crate::browser_socket::TICKET_PATH);
         let is_browser_issue = parts.method == Method::POST && path == browser_auth::ISSUE_PATH;
-        let is_stop = parts.method == Method::POST && path == stop_control::PATH;
+        let sdk_stop = parts.method == Method::POST && matched_route(parts, stop_control::SDK_PATH);
+        let is_stop = (parts.method == Method::POST && path == stop_control::PATH) || sdk_stop;
         let is_maintenance_control = super::operator_maintenance::is_route(&parts.method, path);
         let maintenance_write = maintenance_write(access, parts);
         let native_operator = native_request
             && !headers.contains_key(header::COOKIE)
             && !headers.contains_key("x-codeagent-csrf");
-        if (is_maintenance_control || maintenance_write.is_some()) && !native_operator {
-            return Err(stop_control::launcher_required());
+        if (sdk_stop || is_maintenance_control || maintenance_write.is_some()) && !native_operator {
+            return Err(stop_control::launcher_required().into());
         }
         let is_plugin_emergency =
             parts.method == Method::POST && matched_route(parts, super::plugin_emergency::PATH);
         if is_plugin_emergency && !native_operator {
-            return Err(super::plugin_emergency::forbidden());
+            return Err(super::plugin_emergency::forbidden().into());
         }
         let is_status = parts.method == Method::GET && path == "/api/v1/status";
         let is_logout =
@@ -571,13 +576,13 @@ impl BearerRoute {
                 .is_some_and(|path| path.as_str() == super::credential_revocation::REVOKE_DEVICE);
         let is_credential_revocation = is_logout || is_revoke_device;
         if (is_revoke_device && !native_request) || (is_logout && !native_request && !has_origin) {
-            return Err(super::credential_revocation::forbidden());
+            return Err(super::credential_revocation::forbidden().into());
         }
         let is_maintenance_ack = access.is_maintenance()
             && parts.method == Method::POST
             && matched_route(parts, crate::notifications::ACKNOWLEDGE_PATH);
         if is_browser_issue && has_origin {
-            return Err(browser_auth::native_required());
+            return Err(browser_auth::native_required().into());
         }
         Ok(Self {
             is_browser_issue,
@@ -602,7 +607,7 @@ async fn authorize_bearer(
     access: &LocalAccess,
     parts: &mut axum::http::request::Parts,
     route: BearerRoute,
-) -> Result<RequestIdentity, Response> {
+) -> Result<RequestIdentity, Box<Response>> {
     let BearerRoute {
         is_browser_issue,
         is_write,
@@ -665,24 +670,25 @@ async fn authorize_bearer(
                     .with_status(status),
             ),
         )
-            .into_response());
+            .into_response()
+            .into());
     };
     let is_launcher =
         matches!(identity, RequestIdentity::Launcher) && access.state.auth_token.is_some();
     if (is_revoke_device && !is_launcher)
         || (is_logout && !matches!(&identity, RequestIdentity::Device { .. }))
     {
-        return Err(super::credential_revocation::forbidden());
+        return Err(super::credential_revocation::forbidden().into());
     }
     if (is_stop || is_maintenance_control || maintenance_write.is_some()) && !is_launcher {
-        return Err(stop_control::launcher_required());
+        return Err(stop_control::launcher_required().into());
     }
     if is_plugin_emergency {
         if !is_launcher {
-            return Err(super::plugin_emergency::forbidden());
+            return Err(super::plugin_emergency::forbidden().into());
         }
         if *access.shutdown.borrow() {
-            return Err(super::plugin_emergency::unavailable());
+            return Err(super::plugin_emergency::unavailable().into());
         }
         // P0 使用独立撤销账本，主库停写和普通命令限流不能阻挡已鉴权的应急动作。
         parts
@@ -691,7 +697,7 @@ async fn authorize_bearer(
     }
     if is_maintenance_ack {
         if !is_launcher || !native_request {
-            return Err(stop_control::launcher_required());
+            return Err(stop_control::launcher_required().into());
         }
         // 维护告警不使用业务库鉴权或确认，只接纳原生启动器及专用凭据。
         parts.extensions.insert(MaintenanceOperator);
@@ -700,7 +706,7 @@ async fn authorize_bearer(
         let source = match &identity {
             RequestIdentity::Launcher if is_launcher => browser_auth::BrowserIssueSource::Launcher,
             RequestIdentity::Device { .. } => browser_auth::BrowserIssueSource::Bootstrap,
-            _ => return Err(browser_auth::native_required()),
+            _ => return Err(browser_auth::native_required().into()),
         };
         parts.extensions.insert(source);
     }
@@ -719,12 +725,13 @@ async fn authorize_bearer(
                     false,
                 )),
             )
-                .into_response());
+                .into_response()
+                .into());
         }
         if let Some(rejection) =
             resources::check_device_route(&access.state, parts, owner_id.clone()).await
         {
-            return Err(rejection);
+            return Err(rejection.into());
         }
         if plugin_route {
             // 验证 CSRF 和设备权限后，确认令牌绑定到这个设备而不是共享用户。
