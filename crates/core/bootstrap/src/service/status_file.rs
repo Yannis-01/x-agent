@@ -163,6 +163,19 @@ impl StatusFile {
         Ok(status)
     }
 
+    pub(crate) fn restore(&self, status: &ServiceStatus) -> io::Result<()> {
+        self.write(status)
+    }
+
+    pub(crate) fn clear(&self) -> io::Result<()> {
+        match fs::remove_file(&self.path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        sync_private_file_parent(&self.path)
+    }
+
     fn open_existing(&self) -> io::Result<Option<File>> {
         let metadata = match fs::symlink_metadata(&self.path) {
             Ok(metadata) => metadata,

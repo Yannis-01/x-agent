@@ -29,7 +29,7 @@ pub(super) async fn routes(
         }
         runtime
             .mount_service::<_, UpdateFacadeService>(
-                ReleaseQueryPlugin::new(shutdown.subscribe()),
+                ReleaseQueryPlugin::new(shutdown.clone()),
                 config,
             )
             .await?;

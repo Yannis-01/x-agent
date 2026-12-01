@@ -95,6 +95,7 @@ struct ActivePreparation {
     operation: Weak<ReleaseLock>,
     selected: ReleasePackage,
     profile_revision: u64,
+    forced: bool,
     generation: u64,
     superseded: watch::Sender<bool>,
 }
@@ -187,16 +188,14 @@ impl OnlineUpdates {
         }
         authority.forced = forced.cloned();
         if revoked && forced.is_none() {
-            authority.withdrawn = authority
-                .active
-                .as_ref()
-                .map(|active| active.selected.clone())
-                .or_else(|| authority.last_forced.clone());
-            if let Some(active) = authority.active.take() {
+            authority.withdrawn = authority.last_forced.clone();
+            if let Some(active) = authority.active.take_if(|active| active.forced) {
                 active.superseded.send_replace(true);
-                if let Some(operation) = active.operation.upgrade() {
-                    self.withdraw(&operation, active.generation).await?;
-                }
+                let operation = match active.operation.upgrade() {
+                    Some(operation) => operation,
+                    None => self.admit()?,
+                };
+                self.withdraw(&operation, active.generation).await?;
             }
             return Ok(());
         }
@@ -229,10 +228,10 @@ impl OnlineUpdates {
             .filter(|active| active.profile_revision == profile_revision);
         if let Some(active) = active {
             active.superseded.send_replace(true);
-            let operation = active
-                .operation
-                .upgrade()
-                .ok_or(UpdateError::OfferChanged)?;
+            let operation = match active.operation.upgrade() {
+                Some(operation) => operation,
+                None => self.admit()?,
+            };
             self.withdraw(&operation, active.generation).await?;
         }
         Ok(())
@@ -569,6 +568,7 @@ impl OnlineUpdates {
         operation: &Arc<ReleaseLock>,
         selected: &ReleasePackage,
         profile_revision: u64,
+        forced: bool,
     ) -> Result<PrepareAttempt, UpdateError> {
         let mut authority = self.authority.lock().await;
         authority.check(operation, selected)?;
@@ -586,6 +586,7 @@ impl OnlineUpdates {
             operation: Arc::downgrade(operation),
             selected: selected.clone(),
             profile_revision,
+            forced,
             generation,
             superseded,
         });

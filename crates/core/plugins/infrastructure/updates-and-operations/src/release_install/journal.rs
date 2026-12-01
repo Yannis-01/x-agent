@@ -132,22 +132,28 @@ impl Status {
         }
         let commit = target.candidate_commit_id.as_deref();
         if let Some(build) = &self.candidate {
-            if let Some(expected) = sha256
-                && !self
-                    .candidate_sha256
+            let digest_matches = sha256.is_some_and(|expected| {
+                self.candidate_sha256
                     .as_deref()
                     .is_some_and(|actual| actual.eq_ignore_ascii_case(expected))
-            {
+            });
+            if sha256.is_some() && !digest_matches {
                 return false;
             }
-            return commit.is_some_and(|commit| same_commit(commit, &build.commit_id));
+            return commit.is_none_or(|commit| same_commit(commit, &build.commit_id));
         }
         let Some(installer) = &self.installer else {
             return false;
         };
-        match commit.zip(installer.target.candidate_commit_id.as_deref()) {
-            Some((expected, staged)) => same_commit(expected, staged),
-            None => sha256.is_some_and(|sha256| sha256.eq_ignore_ascii_case(&installer.sha256)),
+        let commit_matches = commit
+            .zip(installer.target.candidate_commit_id.as_deref())
+            .is_some_and(|(expected, staged)| same_commit(expected, staged));
+        let digest_matches =
+            sha256.is_some_and(|expected| expected.eq_ignore_ascii_case(&installer.sha256));
+        if commit.is_some() && installer.target.candidate_commit_id.is_some() {
+            commit_matches && sha256.is_none_or(|_| digest_matches)
+        } else {
+            digest_matches
         }
     }
 

@@ -94,6 +94,7 @@ pub(crate) struct ReleaseQueryRuntime {
     transport: ReleaseBackend,
     generation: GenerationCancellation,
     shutdown: watch::Receiver<bool>,
+    restart: watch::Sender<bool>,
     activity: DetachedWrites,
     online: Option<Arc<OnlineUpdates>>,
     offers: Arc<Mutex<OfferState>>,
@@ -112,6 +113,7 @@ impl ReleaseQueryRuntime {
         config: ReleaseQueryConfig,
         generation: GenerationCancellation,
         shutdown: watch::Receiver<bool>,
+        restart: watch::Sender<bool>,
         profile_source: Option<Arc<AuthenticatedUserProfileService>>,
     ) -> io::Result<Self> {
         if [
@@ -147,6 +149,7 @@ impl ReleaseQueryRuntime {
             config: Arc::new(config),
             generation,
             shutdown,
+            restart,
             activity: DetachedWrites::default(),
             online,
             offers: Arc::new(Mutex::default()),
@@ -530,6 +533,7 @@ impl ReleaseQueryRuntime {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn prepare_selected(
         &self,
         online: &OnlineUpdates,
@@ -538,13 +542,16 @@ impl ReleaseQueryRuntime {
         package: &ReleasePackage,
         profile: &AuthenticatedUserProfileSnapshot,
         progress: impl Fn(u64, Option<u64>),
+        forced: bool,
     ) -> Result<InstallResult, UpdateError> {
         online.ensure_current(operation, selected).await?;
         self.ensure_profile(profile)?;
         if let Some(receipt) = online.accepted_build(package)? {
             return Ok(receipt);
         }
-        let mut attempt = online.begin(operation, selected, profile.revision).await?;
+        let mut attempt = online
+            .begin(operation, selected, profile.revision, forced)
+            .await?;
         let download = self
             .while_profile_current(
                 profile,
@@ -577,14 +584,20 @@ impl ReleaseQueryRuntime {
         package: &ReleasePackage,
         profile: &AuthenticatedUserProfileSnapshot,
         progress: impl Fn(u64, Option<u64>),
+        forced: bool,
     ) -> Result<InstallResult, UpdateError> {
         let result = self
-            .prepare_selected(online, operation, package, package, profile, &progress)
+            .prepare_selected(
+                online, operation, package, package, profile, &progress, forced,
+            )
             .await;
-        self.prepare_legacy_fallback(online, operation, package, profile, result, progress)
-            .await
+        self.prepare_legacy_fallback(
+            online, operation, package, profile, result, progress, forced,
+        )
+        .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn prepare_legacy_fallback(
         &self,
         online: &OnlineUpdates,
@@ -593,6 +606,7 @@ impl ReleaseQueryRuntime {
         profile: &AuthenticatedUserProfileSnapshot,
         result: Result<InstallResult, UpdateError>,
         progress: impl Fn(u64, Option<u64>),
+        forced: bool,
     ) -> Result<InstallResult, UpdateError> {
         if !policy::supports_installer_fallback(&preferred.package_type)
             || !matches!(
@@ -623,8 +637,10 @@ impl ReleaseQueryRuntime {
             return result;
         };
         tracing::info!(target: "codeagent_updates", version = %installer.version, package_type = %installer.package_type, "preparing legacy installer fallback");
-        self.prepare_selected(online, operation, preferred, &installer, profile, progress)
-            .await
+        self.prepare_selected(
+            online, operation, preferred, &installer, profile, progress, forced,
+        )
+        .await
     }
 
     fn stream<T, F, A>(&self, action: F) -> BoxStream<'static, TransferEvent<T>>
@@ -833,6 +849,7 @@ impl UpdateFacade for ReleaseQueryRuntime {
                     &offer.package,
                     &profile,
                     |done, total| emit_progress(&sender, done, total),
+                    offer.kind == UpdateKind::Forced,
                 )
                 .await
         })
@@ -862,9 +879,10 @@ impl UpdateFacade for ReleaseQueryRuntime {
                     &offer.package,
                     &profile,
                     |done, total| emit_progress(&sender, done, total),
+                    offer.kind == UpdateKind::Forced,
                 )
                 .await?;
-            runtime
+            let receipt = runtime
                 .while_profile_current(
                     &profile,
                     online.request_restart(
@@ -875,7 +893,11 @@ impl UpdateFacade for ReleaseQueryRuntime {
                         receipt,
                     ),
                 )
-                .await?
+                .await??;
+            if receipt.should_exit {
+                runtime.restart.send_replace(true);
+            }
+            Ok(receipt)
         })
     }
 
@@ -907,7 +929,9 @@ impl UpdateFacade for ReleaseQueryRuntime {
                     })
                     .await?;
                 runtime.ensure_profile(&profile)?;
-                let mut attempt = online.begin(&operation, &package, profile.revision).await?;
+                let mut attempt = online
+                    .begin(&operation, &package, profile.revision, forced)
+                    .await?;
                 let result = runtime
                     .while_profile_current(&profile, online.stage(artifact, &mut attempt))
                     .await
@@ -922,9 +946,10 @@ impl UpdateFacade for ReleaseQueryRuntime {
                         &profile,
                         result,
                         |_, _| {},
+                        forced,
                     )
                     .await?;
-                runtime
+                let receipt = runtime
                     .while_profile_current(
                         &profile,
                         online.request_restart(
@@ -935,7 +960,11 @@ impl UpdateFacade for ReleaseQueryRuntime {
                             receipt,
                         ),
                     )
-                    .await?
+                    .await??;
+                if receipt.should_exit {
+                    runtime.restart.send_replace(true);
+                }
+                Ok(receipt)
             })
             .await
             .map_err(|_| UpdateError::StageFailed)?

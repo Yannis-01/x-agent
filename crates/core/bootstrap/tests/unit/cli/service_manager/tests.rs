@@ -45,6 +45,65 @@ fn prospective_path_does_not_traverse_through_a_regular_file() {
         io::ErrorKind::NotADirectory
     );
 }
+
+#[test]
+fn registration_adoption_distinguishes_disabled_units_from_query_failures() {
+    let temporary = tempfile::tempdir().unwrap();
+    let file = temporary.path().join("codeagent-test.service");
+    let definition = format!("# {}\n[Unit]", ownership::marker("test"));
+    fs::write(&file, &definition).unwrap();
+    let backend = Manager::Systemd {
+        file,
+        unit: "codeagent-test.service".into(),
+    };
+    let expected = receipt::digest(definition.as_bytes());
+    let disabled = |_: &Path, args: &[&OsStr]| {
+        Ok(args
+            .contains(&OsStr::new("--property=UnitFileState"))
+            .then(|| b"disabled\n".to_vec()))
+    };
+    assert!(!backend.registration_adopted(&expected, &disabled).unwrap());
+    let unavailable = |_: &Path, _: &[&OsStr]| Ok(None);
+    assert!(
+        backend
+            .registration_adopted(&expected, &unavailable)
+            .is_err()
+    );
+}
+
+#[test]
+fn registration_adoption_rolls_back_when_windows_task_is_absent() {
+    let backend = Manager::Windows {
+        program: PathBuf::from("schtasks.exe"),
+        task: "CodeAgent-test".into(),
+        sid: "S-1-5-21-123-456-789-1000".into(),
+    };
+    let xml_query: [&OsStr; 4] = [
+        "/Query".as_ref(),
+        "/TN".as_ref(),
+        "CodeAgent-test".as_ref(),
+        "/XML".as_ref(),
+    ];
+    let absent = |_: &Path, args: &[&OsStr]| {
+        Ok(if args == xml_query {
+            None
+        } else {
+            Some(b"\"\\CodeAgent-other\",\"N/A\",\"Ready\"\r\n".to_vec())
+        })
+    };
+    assert!(
+        !backend
+            .registration_adopted(&"a".repeat(64), &absent)
+            .unwrap()
+    );
+    // 任务清单本身不可用时，任务是否存在仍不确定，不能当成未注册。
+    let uncertain = |_: &Path, _: &[&OsStr]| Ok(None);
+    assert!(
+        backend
+            .registration_adopted(&"a".repeat(64), &uncertain)
+            .is_err()
+    );
+}
 use std::cell::{Cell, RefCell};
 
 #[test]

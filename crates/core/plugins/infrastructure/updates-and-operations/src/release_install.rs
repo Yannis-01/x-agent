@@ -327,8 +327,6 @@ impl ReleaseInstall {
             &target_build,
             expected.legacy_build_time,
         )?;
-        state.candidate_sha256 = expected.sha256.map(str::to_owned);
-        state.manifest_required = true;
         self.advance(state, Phase::Staged)?;
         Ok(PrepareOutcome::Staged)
     }
@@ -340,6 +338,8 @@ impl ReleaseInstall {
         target_build: &Build,
         legacy_build_time: Option<&str>,
     ) -> io::Result<()> {
+        state.candidate_sha256 = Some(hex::encode(archive.digest()));
+        state.manifest_required = true;
         if let Some(build_time) = archive
             .build_time()
             .or_else(|| legacy_build_time.filter(|time| valid_build_time(time)))
@@ -442,6 +442,14 @@ impl ReleaseInstall {
                 "invalid_staged_release_manifest"
             })?;
             self.save(&state)?;
+            if archive::is_expired(&error)
+                && [self.current()?, self.previous()?]
+                    .into_iter()
+                    .flatten()
+                    .all(|protected| !protected.same_directory(&candidate))
+            {
+                self.remove_version(&candidate);
+            }
             return Ok(ActivationOutcome::RolledBack);
         }
         let (rollback, prior) = self.activation_pointers(&mut state)?;
@@ -475,6 +483,21 @@ impl ReleaseInstall {
                 rollback.as_ref(),
                 prior.as_ref(),
             )?;
+            self.finish_activation(state.generation)?;
+            return Ok(ActivationOutcome::RolledBack);
+        }
+        if let Err(error) = archive::check_staged_manifest(
+            &self.version_dir(&candidate),
+            &candidate,
+            state.manifest_required,
+        ) {
+            let reason = if archive::is_expired(&error) {
+                "release_archive_expired"
+            } else {
+                "invalid_staged_release_manifest"
+            };
+            self.log_launcher(reason, serde_json::json!({"detail": error.to_string()}));
+            self.rollback(&mut state, reason, rollback.as_ref(), prior.as_ref())?;
             self.finish_activation(state.generation)?;
             return Ok(ActivationOutcome::RolledBack);
         }

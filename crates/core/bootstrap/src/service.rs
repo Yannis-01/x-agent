@@ -122,6 +122,7 @@ pub struct LocalService {
     release_query: Option<codeagent_plugin_updates_and_operations::ReleaseQueryConfig>,
     authenticated_user_profile: Option<Arc<AuthenticatedUserProfilePublisher>>,
     pre_ready_status: Option<ServiceStatus>,
+    startup_reason: ReasonCode,
     manual_model_probe: Option<codeagent_plugin_model_providers::LoopbackModelProbe>,
     startup_profile_publication:
         Option<codeagent_plugin_configuration_and_feature_flags::PublishedProfile>,

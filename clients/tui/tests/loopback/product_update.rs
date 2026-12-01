@@ -69,6 +69,8 @@ struct Catalog {
     held_download: Notify,
     release_download: Notify,
     hold_access: AtomicBool,
+    hold_check: AtomicBool,
+    release_check: Notify,
     access_waiting: Notify,
     release_access: Notify,
 }
@@ -196,6 +198,46 @@ async fn background_preparation_does_not_dismiss_an_open_forced_dialog() {
     assert_eq!(catalog.downloads.lock().unwrap().len(), 1);
     terminal.send("/quit");
     assert_eq!(exit_code(&mut terminal).await, 1);
+    server.abort();
+}
+
+#[tokio::test]
+async fn startup_update_check_still_allows_quit() {
+    let (address, catalog, server) = serve(Offer::Optional, 0, 0).await;
+    catalog.hold_check.store(true, Ordering::SeqCst);
+    let mut terminal = Terminal::start(address, "fixture");
+    terminal.read("正在检查更新").await;
+    terminal.send("/quit");
+    assert_eq!(exit_code(&mut terminal).await, 0);
+    server.abort();
+}
+
+#[tokio::test]
+async fn forced_recheck_does_not_consume_quit() {
+    let (address, catalog, server) = serve(Offer::Forced, 0, 0).await;
+    let mut terminal = Terminal::start(address, "fixture");
+    terminal.read("请选择").await;
+    catalog.hold_check.store(true, Ordering::SeqCst);
+    terminal.send("/update check");
+    terminal.send("/quit");
+    assert_eq!(exit_code(&mut terminal).await, 1);
+    server.abort();
+}
+
+#[tokio::test]
+async fn readonly_recheck_closes_the_dialog_after_the_target_is_staged() {
+    let (address, catalog, server) = serve(Offer::Forced, 0, 0).await;
+    let mut terminal = Terminal::start(address, "fixture");
+    terminal.read("请选择").await;
+    *catalog.offer.lock().unwrap() = Offer::Undetermined;
+    *catalog.staged_version.lock().unwrap() = Some(TARGET.into());
+    *catalog.staged_sha256.lock().unwrap() = Some("a".repeat(64));
+    terminal.send("/update check");
+    terminal.read("版本 2.0.0 已暂存").await;
+    terminal.send("/help");
+    terminal.read("输入文字以提交").await;
+    terminal.send("/quit");
+    assert_eq!(exit_code(&mut terminal).await, 0);
     server.abort();
 }
 
@@ -386,8 +428,6 @@ async fn prepare_without_a_receipt_refreshes_staged_status_from_the_service() {
         .prepare_without_receipt
         .store(true, Ordering::SeqCst);
     *catalog.version.lock().unwrap() = "3.0.0".into();
-    *catalog.staged_version.lock().unwrap() = Some("3.0.0".into());
-    *catalog.staged_sha256.lock().unwrap() = Some("a".repeat(64));
     let mut terminal = Terminal::start(address, "fixture");
     terminal.read("已订阅").await;
     terminal.send("/update prepare");
@@ -516,6 +556,8 @@ async fn serve_with_apply(
         held_download: Notify::new(),
         release_download: Notify::new(),
         hold_access: AtomicBool::new(false),
+        hold_check: AtomicBool::new(false),
+        release_check: Notify::new(),
         access_waiting: Notify::new(),
         release_access: Notify::new(),
     });
@@ -602,6 +644,9 @@ async fn events(State(catalog): State<Arc<Catalog>>) -> Response {
 }
 
 async fn check(State(catalog): State<Arc<Catalog>>) -> Json<Value> {
+    if catalog.hold_check.load(Ordering::SeqCst) {
+        catalog.release_check.notified().await;
+    }
     let offer = *catalog.offer.lock().unwrap();
     if matches!(offer, Offer::SilentFailure) {
         return Json(json!({"silentUpdateFailed":true, "currentVersion":"1.0.0"}));
@@ -645,6 +690,8 @@ async fn apply(State(catalog): State<Arc<Catalog>>, body: Bytes) -> Response {
     };
     catalog.applications.lock().unwrap().push(request);
     if catalog.prepare_without_receipt.load(Ordering::SeqCst) {
+        *catalog.staged_version.lock().unwrap() = Some("3.0.0".into());
+        *catalog.staged_sha256.lock().unwrap() = Some("a".repeat(64));
         return (
             [(header::CONTENT_TYPE, "text/event-stream")],
             "data: {\"type\":\"complete\",\"success\":true,\"message\":\"fixture prepare complete\",\"should_exit\":false}\n\n",

@@ -5,11 +5,11 @@ use std::{io, sync::Arc};
 use tokio::sync::watch;
 
 pub struct ReleaseQueryPlugin {
-    shutdown: watch::Receiver<bool>,
+    shutdown: watch::Sender<bool>,
 }
 
 impl ReleaseQueryPlugin {
-    pub fn new(shutdown: watch::Receiver<bool>) -> Self {
+    pub fn new(shutdown: watch::Sender<bool>) -> Self {
         Self { shutdown }
     }
 }
@@ -45,6 +45,7 @@ impl Plugin for ReleaseQueryPlugin {
         let runtime = Arc::new(ReleaseQueryRuntime::new(
             config.clone(),
             ctx.cancellation(),
+            self.shutdown.subscribe(),
             self.shutdown.clone(),
             profile_source,
         )?);

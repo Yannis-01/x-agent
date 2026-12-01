@@ -30,6 +30,19 @@ def fixture_keys(root):
 
 
 class ReleaseAssets(unittest.TestCase):
+    def test_verify_archive_rechecks_expiration_after_smoke(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            private, public = fixture_keys(root)
+            archive = root / "candidate.zip"
+            package(archive, self.assets(), self.metadata())
+            signature = root / "candidate.sig"
+            sign_archive(archive, private, public, signature)
+            with patch("release_assets.require_release_validity",
+                       side_effect=[None, ReleaseError("candidate expired after smoke")]):
+                with self.assertRaisesRegex(ReleaseError, "expired after smoke"):
+                    verify_archive(archive, signature, public, smoke=lambda *_: None)
+
     def test_installer_signature_cli_accepts_windows_targets(self):
         options = release_arguments([
             "installer-signature-request", "--installer", "setup.exe",

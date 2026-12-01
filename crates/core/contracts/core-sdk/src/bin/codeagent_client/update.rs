@@ -125,6 +125,12 @@ fn write_notices(check: &UpdateCheck, force_only: bool, output: &mut impl Write)
             version.escape_debug()
         )?;
     }
+    if !force_only && check.silent_update_failed {
+        writeln!(
+            output,
+            "后台更新已停止重试，请运行 codeagent-client update check。"
+        )?;
+    }
     let Some(offer) = check.available_update() else {
         return Ok(());
     };
@@ -195,7 +201,7 @@ pub(super) async fn run(address: SocketAddr, args: &[&str]) -> CliResult<()> {
             )
             .await?;
             let path = path.ok_or("The release service did not return a download receipt")?;
-            install_path(&client, path).await
+            install_path(&client, path, Some(&offer.version)).await
         }
         _ => Err("Usage: codeagent-client update [check|access|prepare|-f]".into()),
     }
@@ -209,15 +215,22 @@ pub(super) async fn install(address: SocketAddr, args: &[&str]) -> CliResult<()>
     if !Preflight::Install.permits(&client).await {
         return Ok(());
     }
-    install_path(&client, (*path).into()).await
+    install_path(&client, (*path).into(), None).await
 }
 
-async fn install_path(client: &Client, local_path: String) -> CliResult<()> {
+async fn install_path(
+    client: &Client,
+    local_path: String,
+    expected_version: Option<&str>,
+) -> CliResult<()> {
     let receipt = client
         .install_update(&InstallRequest { local_path })
         .await?;
     if !receipt.success {
         return Err(receipt.message.into());
+    }
+    if expected_version.is_some_and(|expected| receipt.installed_version != expected) {
+        return Err("The install receipt does not match the confirmed version".into());
     }
     print_json(&receipt)
 }

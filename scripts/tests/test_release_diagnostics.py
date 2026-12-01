@@ -7,10 +7,11 @@ import unittest
 import zipfile
 from hashlib import sha256
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from release_assets import ReleaseError  # noqa: E402
-from release_diagnostics import verify_diagnostics  # noqa: E402
+from release_diagnostics import diagnostic_environment, verify_diagnostics  # noqa: E402
 
 VERSION = "1.2605.04.01"
 
@@ -31,6 +32,23 @@ def archive_for(payload, *, manifest_digest=None, extra=None):
 
 
 class DiagnosticsRelease(unittest.TestCase):
+    def test_diagnostic_environment_excludes_all_release_root_aliases(self):
+        with patch.dict(
+            "os.environ",
+            {
+                "CLI_INSTALL_DIR": "/host/release",
+                "CODEAGENTCLI_INSTALL_DIR": "/legacy/release",
+                "CODEAGENT_RELEASE_ROOT": "/host/release",
+                "UNRELATED_VARIABLE": "kept",
+            },
+            clear=False,
+        ):
+            environment = diagnostic_environment()
+        self.assertNotIn("CLI_INSTALL_DIR", environment)
+        self.assertNotIn("CODEAGENTCLI_INSTALL_DIR", environment)
+        self.assertNotIn("CODEAGENT_RELEASE_ROOT", environment)
+        self.assertEqual(environment["UNRELATED_VARIABLE"], "kept")
+
     def test_accepts_exact_release_receipt_and_archive_members(self):
         verify_diagnostics(*archive_for(b'{"server_version":"1.2605.04.01"}'), VERSION)
 

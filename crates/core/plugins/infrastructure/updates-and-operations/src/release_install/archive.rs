@@ -156,6 +156,7 @@ pub(super) struct VerifiedArchive {
     manifest: Manifest,
     manifest_bytes: Vec<u8>,
     build_time: Option<String>,
+    digest: [u8; 32],
 }
 
 enum Payload {
@@ -258,7 +259,12 @@ impl VerifiedArchive {
             manifest,
             manifest_bytes,
             build_time,
+            digest: digest.into(),
         })
+    }
+
+    pub(super) fn digest(&self) -> [u8; 32] {
+        self.digest
     }
 
     pub(super) fn build(&self) -> Build {

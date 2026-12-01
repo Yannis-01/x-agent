@@ -164,6 +164,9 @@ async fn run(args: &[&str]) -> CliResult<()> {
         return credentials::run(address, rest, force_only).await;
     }
     if let ["maintenance", rest @ ..] = args {
+        if let ["exit", ..] = rest {
+            return maintenance::run(address, rest).await;
+        }
         return preflight
             .with_launcher(address, maintenance::run(address, rest))
             .await;

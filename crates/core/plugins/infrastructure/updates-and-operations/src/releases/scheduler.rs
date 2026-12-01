@@ -1,7 +1,7 @@
 use super::{
     OfferMode, ReleaseQueryRuntime, SelectedOffer, forced_target_is_current, supports_silent,
 };
-use core_contracts::updates::UpdateError;
+use core_contracts::updates::{UpdateError, UpdateKind};
 use std::time::Duration;
 use tokio::task::JoinHandle;
 
@@ -102,7 +102,14 @@ impl ReleaseQueryRuntime {
         let mut package = offer.package;
         while !suppressed && !self.stopping() && supports_silent(&package) {
             let result = self
-                .prepare_with_fallback(online, &operation, &package, &profile, |_, _| {})
+                .prepare_with_fallback(
+                    online,
+                    &operation,
+                    &package,
+                    &profile,
+                    |_, _| {},
+                    offer.kind == UpdateKind::Forced,
+                )
                 .await;
             let mut offers = self.offers.lock().await;
             if self.ensure_profile(&profile).is_err() {

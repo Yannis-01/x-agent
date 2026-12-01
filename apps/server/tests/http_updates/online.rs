@@ -52,11 +52,19 @@ const REVISION: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 async fn failed_windows_corefull_prepare_uses_the_signed_catalog_installer() {
     let path = std::env::var_os("CODEAGENT_TEST_AUTHENTICODE_INSTALLER").unwrap();
     let bytes = Bytes::from(fs::read(path).unwrap());
+    let digest = Sha256::digest(&bytes);
+    let signature = fixture_signing_key().sign(
+        &[
+            b"codeagent.release-windows-installer.v1\0".as_slice(),
+            digest.as_slice(),
+        ]
+        .concat(),
+    );
     let installer = CatalogInstaller {
         bytes,
         package_type: "Windows".into(),
         asset: "legacy.exe",
-        signature: None,
+        signature: Some(signature.to_bytes()),
     };
     let fixture =
         Fixture::with_catalog("4.0.0", VERSION, "Windows-corefull".into(), Some(installer)).await;
@@ -567,9 +575,12 @@ async fn a_forced_rule_for_the_active_build_revokes_an_in_flight_background_down
     let fixture = Fixture::new(VERSION, VERSION).await;
     let install = fixture.install();
     fixture.stage_archive("0.1.0");
+    let outcome = install.activate_pending().unwrap();
     assert_eq!(
-        install.activate_pending().unwrap(),
-        ActivationOutcome::Committed
+        outcome,
+        ActivationOutcome::Committed,
+        "status after activation: {:?}",
+        install.status().unwrap()
     );
     let current = install.current().unwrap();
     let previous = install.previous().unwrap();
@@ -961,6 +972,42 @@ async fn force_only_clearance_rejects_a_withdrawn_force_and_preserves_an_ordinar
 }
 
 #[tokio::test]
+async fn an_empty_forced_result_does_not_cancel_an_ordinary_preparation() {
+    let fixture = Fixture::new(VERSION, VERSION).await;
+    *fixture.state.force_rule.lock().unwrap() = CatalogForceRule::NoTarget;
+    fixture.state.hold_download.store(true, Ordering::SeqCst);
+    let server = fixture.start(0).await;
+    let client = &server.client;
+    let offer_id = client.check_update().await.unwrap().offer_id.unwrap();
+    let stream = client
+        .apply_update(&ApplyRequest { offer_id })
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(5), async {
+        while fixture.state.archive_requests.load(Ordering::SeqCst) == 0 {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the ordinary download must be in flight before the rule is re-read");
+
+    // 明确的空强更结果只撤回强更目标，不能取消正在准备的普通更新。
+    let cleared = client.check_update().await.unwrap();
+    assert!(cleared.force_update_cleared);
+    fixture.state.release_download.notify_one();
+    let frames = read_frames(stream).await;
+    assert!(
+        matches!(
+            frames.last(),
+            Some(UpdateFrame::Complete { success: true, .. })
+        ),
+        "{frames:?}"
+    );
+    assert_eq!(fixture.install().status().unwrap().state, Phase::Staged);
+    server.stop().await;
+}
+
+#[tokio::test]
 async fn confirmed_apply_delivers_the_receipt_and_shuts_down_managed_core() {
     let fixture = Fixture::new(VERSION, VERSION).await;
     let install = fixture.install();
@@ -991,6 +1038,46 @@ async fn confirmed_apply_delivers_the_receipt_and_shuts_down_managed_core() {
     } if receipt.should_exit && receipt.staged && receipt.installed_version == VERSION),
         "{frames:?}"
     );
+    assert!(
+        timeout(Duration::from_secs(8), server.child.wait())
+            .await
+            .unwrap()
+            .unwrap()
+            .success()
+    );
+    server.stdout.await.unwrap();
+    let restart: Value =
+        serde_json::from_slice(&fs::read(fixture.root.join("updates/restart.json")).unwrap())
+            .unwrap();
+    assert_eq!(restart["generation"], install.status().unwrap().generation);
+}
+
+#[tokio::test]
+async fn managed_restart_is_requested_after_the_client_disconnects() {
+    let fixture = Fixture::new(VERSION, VERSION).await;
+    let install = fixture.install();
+    let launcher = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(fixture.root.join("updates/launcher.lock"))
+        .unwrap();
+    launcher.try_lock().unwrap();
+    let mut server = fixture.start_with_launcher(0, 0, true).await;
+    let offer_id = server
+        .client
+        .check_update()
+        .await
+        .unwrap()
+        .offer_id
+        .unwrap();
+    let stream = server
+        .client
+        .apply_update(&ApplyRequest { offer_id })
+        .await
+        .unwrap();
+    drop(stream);
+
     assert!(
         timeout(Duration::from_secs(8), server.child.wait())
             .await
@@ -1300,6 +1387,7 @@ async fn ordinary_calendar_release_can_be_confirmed_staged_and_activated() {
 #[tokio::test]
 async fn prepare_reuses_the_forced_offer_and_stages_only_once() {
     let fixture = Fixture::new(VERSION, VERSION).await;
+    fixture.state.hold_after_first.store(true, Ordering::SeqCst);
     let server = fixture.start(0).await;
     let client = &server.client;
     assert!(client.check_update().await.unwrap().offer.is_some());
@@ -1311,6 +1399,7 @@ async fn prepare_reuses_the_forced_offer_and_stages_only_once() {
     ));
     let second = read_frames(client.prepare_update().await.unwrap()).await;
     assert_failure(&second, "update_busy");
+    fixture.state.continue_download.notify_one();
     let frames = read_frames(first).await;
     assert!(matches!(
         frames.last().unwrap(),
@@ -1445,6 +1534,8 @@ struct CatalogState {
     fail_download: AtomicBool,
     hold_download: AtomicBool,
     release_download: Notify,
+    hold_after_first: AtomicBool,
+    continue_download: Notify,
     change_revision: AtomicBool,
     reject_query: AtomicBool,
     force_rule: Mutex<CatalogForceRule>,
@@ -1531,6 +1622,8 @@ impl Fixture {
             fail_download: AtomicBool::new(false),
             hold_download: AtomicBool::new(false),
             release_download: Notify::new(),
+            hold_after_first: AtomicBool::new(false),
+            continue_download: Notify::new(),
             change_revision: AtomicBool::new(false),
             reject_query: AtomicBool::new(false),
             force_rule: Mutex::new(CatalogForceRule::Package),
@@ -1634,13 +1727,22 @@ impl Fixture {
                         state.release_download.notified().await;
                     }
                     let size = state.archive.len();
-                    let chunks = futures_util::stream::unfold((state.archive.clone(), 0), |(bytes, start)| async move {
+                    let chunks = futures_util::stream::unfold((state.archive.clone(), 0), {
+                        let state = state.clone();
+                        move |(bytes, start)| {
+                        let state = state.clone();
+                        async move {
                         if start == bytes.len() {
                             return None;
+                        }
+                        if start > 0 && state.hold_after_first.swap(false, Ordering::SeqCst) {
+                            state.continue_download.notified().await;
                         }
                         let end = (start + 8192).min(bytes.len());
                         sleep(Duration::from_millis(23)).await;
                         Some((Ok::<_, io::Error>(bytes.slice(start..end)), (bytes, end)))
+                        }
+                        }
                     });
                     Response::builder()
                         .header(header::CONTENT_LENGTH, size)

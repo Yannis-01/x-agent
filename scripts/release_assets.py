@@ -46,7 +46,8 @@ U64_MAX = (1 << 64) - 1
 SAFE_NAME = re.compile(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*")
 DIGEST = re.compile(r"[a-f0-9]{64}")
 MAX_ASSET = 512 * 1024 * 1024
-MAX_ARCHIVE = 1024 * 1024 * 1024
+# Match the online updater's download budget so every verified ZIP can be delivered.
+MAX_ARCHIVE = 500 * 1024 * 1024
 MAX_METADATA = 1024 * 1024
 MAX_ENTRIES = 512
 SIGN_DOMAIN = b"codeagent.release-zip.v1\0"
@@ -597,4 +598,5 @@ def verify_archive(archive, signature, public_key, smoke=None):
         require_release_validity(manifest)
         if smoke is not None:
             smoke(snapshot, manifest)
+            require_release_validity(manifest)
         return manifest

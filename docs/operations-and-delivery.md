@@ -455,8 +455,9 @@ Linux 的 `Linux_x64` 和 `Linux_arm64` 旧安装器可经历史任务或在线�
 
 ```text
 python -B scripts/release.py installer-signature-request --installer setup.run --target aarch64-unknown-linux-gnu --output setup.signing-message
-python -B scripts/release.py installer-signature-request --installer setup.exe --target x86_64-pc-windows-msvc --output setup.signing-message
+python -B scripts/release.py installer-signature-request --installer setup.exe --target x86_64-pc-windows-msvc --output setup-windows.signing-message
 openssl pkeyutl -sign -rawin -inkey release-private.pem -in setup.signing-message -out setup.run.sig
+openssl pkeyutl -sign -rawin -inkey release-private.pem -in setup-windows.signing-message -out setup.exe.sig
 ```
 
 兼容入口使用 `--upgrade`，将 `CLI_INSTALL_DIR` 和子进程工作目录设为当前安装根。启动器复验签名和完整文件摘要，再运行私有目录内的副本。安装器需写出匹配的版本指针、可执行文件和完成标记，之后经过同一健康检查和指针回滚流程。正式旧包发布前应核对升级实参，并在隔离安装目录验收该制品。

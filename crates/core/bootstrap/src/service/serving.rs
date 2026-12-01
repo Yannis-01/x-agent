@@ -213,10 +213,14 @@ impl LocalService {
         let stop_on_drop = shutdown::StopOnDrop(shutdown.clone());
         let primary_stop_on_drop = shutdown::StopOnDrop(stop_primary.clone());
         let release_available = self.release_query.is_some();
-        if release_available && let Some(previous) = self.pre_ready_status.take() {
-            let _ = self
-                .status_file
-                .publish_at(ReasonCode::Ready, previous.occurred_at)?;
+        if release_available {
+            let restored = match self.pre_ready_status.take() {
+                Some(previous) => self.status_file.restore(&previous),
+                None => self.status_file.clear(),
+            };
+            if let Err(error) = restored {
+                tracing::warn!(kind = ?error.kind(), "could not restore startup history before mounting update routes");
+            }
         }
         let release_routes = match super::releases::routes(
             &mut self.runtime,
@@ -233,7 +237,7 @@ impl LocalService {
             }
         };
         if release_available {
-            report_status(&self.status_file, ReasonCode::Ready);
+            report_status(&self.status_file, self.startup_reason);
         }
         let (publish_notice, notices) =
             maintenance_notice::MaintenanceNotices::channel(self.maintenance_notice.take());

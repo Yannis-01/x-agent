@@ -51,6 +51,35 @@ fn operator_maintenance_file_keeps_the_previous_start_timestamp() {
 }
 
 #[test]
+fn mounting_update_routes_restores_history_or_clears_a_premature_ready_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let status = StatusFile::new(dir.path());
+
+    // 首次启动没有历史。路由挂载失败后不能沿用提前写入的成功启动时间。
+    status.publish_at(ReasonCode::Ready, 20).unwrap();
+    status.clear().unwrap();
+    assert!(status.read().unwrap().is_none());
+    let failed = status
+        .publish_at(ReasonCode::RuntimeUnavailable, 30)
+        .unwrap();
+    assert_eq!(failed.last_successful_start, None);
+    status.clear().unwrap();
+    assert!(status.read().unwrap().is_none());
+
+    // 已有历史时恢复原记录，挂载失败后仍保留原来的成功启动时间。
+    let history = status.publish_at(ReasonCode::Ready, 40).unwrap();
+    status
+        .publish_at(ReasonCode::RecoveryRequiresAttention, 50)
+        .unwrap();
+    status.restore(&history).unwrap();
+    assert_eq!(status.read().unwrap(), Some(history));
+    let failed = status
+        .publish_at(ReasonCode::RuntimeUnavailable, 60)
+        .unwrap();
+    assert_eq!(failed.last_successful_start, Some(40));
+}
+
+#[test]
 fn calendar_status_preserves_the_exact_version_and_start_time() {
     let dir = tempfile::tempdir().unwrap();
     let status = StatusFile::new(dir.path());

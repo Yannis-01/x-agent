@@ -42,6 +42,14 @@ struct Dialog {
 }
 
 impl Dialog {
+    fn exit_code(&self) -> ExitCode {
+        if self.required {
+            ExitCode::FAILURE
+        } else {
+            ExitCode::SUCCESS
+        }
+    }
+
     fn from_check(check: &UpdateCheck) -> Self {
         Self {
             target: Target::from_check(check),
@@ -247,7 +255,22 @@ impl Updates {
         if let Some(check) = background_check(client, true) {
             writeln!(output, "正在检查更新。")?;
             output.flush()?;
-            if let Some(exit) = self.observe(check.await, output)? {
+            let mut check = Box::pin(check);
+            let background = loop {
+                tokio::select! {
+                    background = &mut check => break background,
+                    line = input.recv() => {
+                        let Some(line) = line else { return Ok(Some(self.exit_code())) };
+                        let line = line?;
+                        if line.trim() == "/quit" {
+                            return Ok(Some(self.exit_code()));
+                        }
+                        writeln!(output, "正在检查更新，请稍后重试。")?;
+                        output.flush()?;
+                    }
+                }
+            };
+            if let Some(exit) = self.observe(background, output)? {
                 return Ok(Some(exit));
             }
         }
@@ -436,7 +459,24 @@ impl Updates {
             if let Some(denial) = check_denial(client).await {
                 return Ok(Some(report_denial(output, &denial)?));
             }
-            let check = wait_for_update(input, async { Ok(client.check_update().await?) }).await?;
+            let check = {
+                let check = client.check_update();
+                tokio::pin!(check);
+                loop {
+                    tokio::select! {
+                        result = &mut check => break result?,
+                        line = input.recv() => {
+                            let Some(line) = line else {
+                                return Ok(Some(dialog.exit_code()));
+                            };
+                            let line = line?;
+                            if matches!(line.trim(), "/quit" | "2" | "n" | "N" | "\u{1b}") {
+                                return Ok(Some(dialog.exit_code()));
+                            }
+                        }
+                    }
+                }
+            };
             self.report_status(&check, output, true)?;
             let refreshed = Dialog::from_check(&check);
             if self.dismiss_obsolete_dialog(dialog, &refreshed, &check, output)? {
@@ -459,12 +499,12 @@ impl Updates {
                 return Err("无法确认强制更新状态，请重新检查。".into());
             }
             if staged_for_exit && check.staged_version.is_some() && !refreshed.required {
-                if check_only && dialog.required {
-                    dialog.choices(output)?;
-                    self.dialog = Some(dialog.clone());
-                }
                 output.flush()?;
-                return Ok((dialog.required && !check_only).then_some(ExitCode::SUCCESS));
+                return Ok(if check_only {
+                    None
+                } else {
+                    dialog.required.then_some(ExitCode::SUCCESS)
+                });
             }
             if refreshed.required && !dialog.required {
                 self.show_changed(refreshed, output)?;

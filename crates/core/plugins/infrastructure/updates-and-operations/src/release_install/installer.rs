@@ -318,9 +318,14 @@ impl ReleaseInstall {
                         .is_none_or(|old| !old.build.same_directory(&next.build))
                 })
                 .ok_or_else(|| invalid("installer did not publish the selected build"))?;
-            let executable = self
-                .version_executable(&next.build)?
-                .ok_or_else(|| invalid("installer did not finish the selected build"))?;
+            let executable = self.resolve(true).map_err(|error| {
+                io::Error::other(format!(
+                    "installer published a build that the managed launcher cannot start: {error}"
+                ))
+            })?;
+            if self.version_executable(&next.build)?.as_ref() != Some(&executable) {
+                return Err(invalid("installer did not finish the selected build"));
+            }
             Ok((next, executable))
         });
         let result = match installed {

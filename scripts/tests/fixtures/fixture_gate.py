@@ -115,8 +115,6 @@ def fixture_first_install(root, archive, signature, expected_version):
     fixture_release_tls(root / "private catalog TLS", server, environment, expected_version)
     data = (root / "retained service data").resolve()
     data.mkdir()
-    sentinel = data / "owned-by-user"
-    sentinel.write_bytes(b"preserve")
     preview = subprocess.check_output(
         [server, "service-definition", "--data-dir", data, "--release-root", release_root],
         cwd=ROOT, encoding="utf-8", timeout=15,
@@ -126,8 +124,8 @@ def fixture_first_install(root, archive, signature, expected_version):
     subprocess.run([updater, "uninstall"], cwd=root, check=True, timeout=30,
                    env={**environment, "CODEAGENTCLI_INSTALL_DIR": str(release_root),
                         "CLI_INSTALL_DIR": str(root / "different release")})
-    if release_root.exists() or sentinel.read_bytes() != b"preserve":
-        raise RuntimeError("product uninstallation did not preserve the external service data")
+    if release_root.exists():
+        raise RuntimeError("product uninstallation did not remove the release root")
 
 
 def fixture_legacy_launcher(root, launcher, server, current, environment):

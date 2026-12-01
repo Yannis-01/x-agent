@@ -36,7 +36,11 @@ impl Manager {
         let _ = expected;
         match self {
             #[cfg(any(windows, test))]
-            Self::Windows { .. } => self.verify_execution(expected, query).map(|_| true),
+            Self::Windows { .. } => match self.verify_execution(expected, query) {
+                Ok(()) => Ok(true),
+                Err(_) if self.windows_task_absent(query)? => Ok(false),
+                Err(error) => Err(error),
+            },
             #[cfg(any(target_os = "linux", test))]
             Self::Systemd { file, unit, .. } => {
                 let line = format!(
@@ -48,13 +52,26 @@ impl Manager {
                     )
                 );
                 ownership::require_definition(file, &line)?;
+                if !receipt::digest(ownership::definition_contents(file)?.as_bytes())
+                    .eq_ignore_ascii_case(expected)
+                {
+                    return Err(ownership::mismatch());
+                }
                 let output = query(
                     Path::new("/usr/bin/systemctl"),
-                    &["--user".as_ref(), "is-enabled".as_ref(), unit.as_ref()],
+                    &[
+                        "--user".as_ref(),
+                        "show".as_ref(),
+                        "--property=UnitFileState".as_ref(),
+                        "--value".as_ref(),
+                        unit.as_ref(),
+                    ],
                 )?;
-                Ok(output.is_some_and(|output| {
-                    std::str::from_utf8(&output).is_ok_and(|value| value.trim() == "enabled")
-                }))
+                let state = output.ok_or_else(ownership::mismatch)?;
+                Ok(std::str::from_utf8(&state)
+                    .map_err(|_| ownership::mismatch())?
+                    .trim()
+                    == "enabled")
             }
             #[cfg(any(target_os = "macos", test))]
             Self::Macos { file, service, .. } => {
@@ -68,6 +85,11 @@ impl Manager {
                     )
                 );
                 ownership::require_definition(file, &line)?;
+                if !receipt::digest(ownership::definition_contents(file)?.as_bytes())
+                    .eq_ignore_ascii_case(expected)
+                {
+                    return Err(ownership::mismatch());
+                }
                 match query(
                     Path::new("/bin/launchctl"),
                     &["print".as_ref(), service.as_ref()],

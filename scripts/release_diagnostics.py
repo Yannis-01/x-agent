@@ -76,10 +76,15 @@ def stop_service(port, bearer):
         connection.close()
 
 
+def diagnostic_environment():
+    return {key: value for key, value in os.environ.items()
+            if key not in {"CLI_INSTALL_DIR", "CODEAGENTCLI_INSTALL_DIR", "CODEAGENT_RELEASE_ROOT"}
+            and not key.upper().startswith(("CODEAGENT_", "CODEAGENT3_", "ENTERPRISE_ENDPOINT_PACKAGE_"))}
+
+
 def smoke_diagnostics(server, client, root, expected_version):
     # 只启动本次解包的进程。隔离用户现有的服务、配置和凭据。
-    environment = {key: value for key, value in os.environ.items()
-                   if not key.upper().startswith(("CODEAGENT_", "CODEAGENT3_", "ENTERPRISE_ENDPOINT_PACKAGE_"))}
+    environment = diagnostic_environment()
     bearer = secrets.token_hex(32)
     environment["CODEAGENT_BEARER_TOKEN"] = bearer
     data = root / "diagnostics-service"

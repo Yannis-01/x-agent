@@ -21,12 +21,13 @@ class ReleaseTLS(unittest.TestCase):
     def test_server_closes_without_a_client_tls_handshake(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary) / "catalog"
-            started = time.monotonic()
             with release_tls_server(root, SilentCatalog) as (url, _):
                 target = urlsplit(url)
-                with socket.create_connection((target.hostname, target.port), timeout=2):
-                    time.sleep(0.05)
-            self.assertLess(time.monotonic() - started, 3)
+                connection = socket.create_connection((target.hostname, target.port), timeout=2)
+                time.sleep(0.05)
+                shutdown_started = time.monotonic()
+            self.assertLess(time.monotonic() - shutdown_started, 3)
+            connection.close()
 
 
 if __name__ == "__main__":

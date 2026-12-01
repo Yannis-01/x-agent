@@ -3,11 +3,13 @@
 use axum::{
     Json, Router,
     extract::{OriginalUri, State},
-    http::{HeaderMap, StatusCode},
+    http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use core_wire::updates::{CHECK_PATH, CHECK_VERSION_ACCESS_PATH, FEATURE, INSTALL_PATH};
+use core_wire::updates::{
+    CHECK_PATH, CHECK_VERSION_ACCESS_PATH, DOWNLOAD_PATH, FEATURE, INSTALL_PATH,
+};
 use serde_json::{Value, json};
 use std::{
     net::SocketAddr,
@@ -23,6 +25,7 @@ use tokio::{net::TcpListener, process::Command, task::JoinHandle};
 const TOKEN: &str = "product-update-cli-fixture";
 const STATUS: &str = "/api/v1/status";
 const MAINTENANCE: &str = "/api/v1/admin/maintenance";
+const MAINTENANCE_EXIT: &str = "/api/v1/admin/maintenance/exit";
 const LOGOUT: &str = "/api/v1/auth/logout";
 const EMERGENCY_REVOKE: &str = "/api/v1/plugins/fixture/emergency-revoke";
 
@@ -253,6 +256,19 @@ async fn an_unsuccessful_install_receipt_returns_nonzero() {
 }
 
 #[tokio::test]
+async fn legacy_install_rejects_a_receipt_for_another_version() {
+    let fixture = Fixture::start(Check::Reply(offer("2.0.0", false)), true).await;
+    *fixture.state.install_version.lock().unwrap() = "4.0.0".into();
+    let output = fixture.cli(None, &["update", "--force"]).await;
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(
+        String::from_utf8(output.stderr)
+            .unwrap()
+            .contains("does not match the confirmed version")
+    );
+}
+
+#[tokio::test]
 async fn emergency_revocation_bypasses_admission_and_update_checks() {
     let fixture = Fixture::start_with_access(
         Check::Reply(offer("4.0.0", false)),
@@ -296,6 +312,26 @@ async fn launcher_authenticated_operator_command_also_gets_the_notice() {
         fixture.calls(),
         [CHECK_VERSION_ACCESS_PATH, CHECK_PATH, MAINTENANCE]
     );
+}
+
+#[tokio::test]
+async fn maintenance_exit_bypasses_version_admission() {
+    let fixture = Fixture::start_with_access(
+        Check::Reply(offer("4.0.0", false)),
+        Check::Reply(denial(true)),
+        true,
+    )
+    .await;
+    let output = fixture
+        .cli(None, &["maintenance", "exit", "request", "key"])
+        .await;
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(
+        String::from_utf8(output.stderr)
+            .unwrap()
+            .contains("Maintenance confirmation declined")
+    );
+    assert_eq!(fixture.calls(), [MAINTENANCE, MAINTENANCE_EXIT]);
 }
 
 fn assert_status(output: &Output) {
@@ -345,6 +381,7 @@ struct StateData {
     access: Check,
     product_updates: bool,
     install_success: AtomicBool,
+    install_version: Mutex<String>,
     calls: Mutex<Vec<String>>,
     connections: AtomicUsize,
 }
@@ -371,6 +408,7 @@ impl Fixture {
             access,
             product_updates,
             install_success: AtomicBool::new(true),
+            install_version: Mutex::new("4.0.0".into()),
             calls: Mutex::default(),
             connections: AtomicUsize::new(0),
         });
@@ -402,6 +440,18 @@ impl Fixture {
                     |State(state): State<Arc<StateData>>, headers: HeaderMap| async move {
                         state.record(&headers, CHECK_VERSION_ACCESS_PATH);
                         state.access.response().await
+                    },
+                ),
+            )
+            .route(
+                DOWNLOAD_PATH,
+                post(
+                    |State(state): State<Arc<StateData>>, headers: HeaderMap| async move {
+                        state.record(&headers, DOWNLOAD_PATH);
+                        (
+                            [(header::CONTENT_TYPE, "text/event-stream")],
+                            "data: {\"type\":\"complete\",\"success\":true,\"message\":\"fixture download complete\",\"local_path\":\"fixture-download\"}\n\n",
+                        )
                     },
                 ),
             )
@@ -446,6 +496,22 @@ impl Fixture {
                 ),
             )
             .route(
+                MAINTENANCE_EXIT,
+                post(
+                    |State(state): State<Arc<StateData>>, headers: HeaderMap| async move {
+                        state.record(&headers, MAINTENANCE_EXIT);
+                        (
+                            StatusCode::ACCEPTED,
+                            Json(json!({
+                            "state":"confirmation_required",
+                            "confirmation_token":"a".repeat(64),
+                            "expires_in_seconds":30
+                            }))
+                        )
+                    },
+                ),
+            )
+            .route(
                 INSTALL_PATH,
                 post(
                     |State(state): State<Arc<StateData>>,
@@ -453,8 +519,9 @@ impl Fixture {
                      Json(body): Json<Value>| async move {
                         state.record(&headers, INSTALL_PATH);
                         assert_eq!(body, json!({"localPath":"fixture-download"}));
+                        let installed_version = state.install_version.lock().unwrap().clone();
                         Json(json!({
-                            "installed_version":"4.0.0",
+                            "installed_version":installed_version,
                             "success":state.install_success.load(Ordering::SeqCst),"staged":true,
                             "activated":false,"should_exit":false,
                             "message":if state.install_success.load(Ordering::SeqCst) {

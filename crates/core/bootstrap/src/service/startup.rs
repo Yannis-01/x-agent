@@ -447,6 +447,7 @@ impl LocalService {
                     release_query: None,
                     authenticated_user_profile: None,
                     pre_ready_status: None,
+                    startup_reason: ReasonCode::Ready,
                     manual_model_probe: None,
                     startup_profile_publication: profile_publication,
                     plugin_inventory,
@@ -646,6 +647,7 @@ impl LocalService {
                 } else {
                     ReasonCode::Ready
                 };
+                service.startup_reason = reason;
                 // 不带查新的服务已完成全部装配。之后启用查新时会在挂载路由前恢复该历史值。
                 report_status(&service.status_file, reason);
                 Ok(service)

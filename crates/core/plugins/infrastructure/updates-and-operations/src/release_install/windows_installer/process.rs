@@ -7,14 +7,17 @@ use std::{
     },
     path::Path,
     ptr::{null, null_mut},
+    thread,
+    time::{Duration, Instant},
 };
 use windows_sys::Win32::{
     Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT},
     System::{
         JobObjects::{
             CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-            SetInformationJobObject, TerminateJobObject,
+            JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+            JobObjectBasicAccountingInformation, JobObjectExtendedLimitInformation,
+            QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
         },
         Threading::{
             CREATE_NO_WINDOW, CreateProcessW, DeleteProcThreadAttributeList,
@@ -97,23 +100,53 @@ impl JobProcess {
                     return Err(io::Error::last_os_error());
                 }
                 if exit != 0 {
-                    return Err(io::Error::other(format!(
-                        "Windows installer exited with {exit}"
-                    )));
+                    let failure = self.wait_for_job_exit(Duration::from_secs(5));
+                    return Err(failure.err().unwrap_or_else(|| {
+                        io::Error::other(format!("Windows installer exited with {exit}"))
+                    }));
                 }
-                Ok(())
+                self.wait_for_job_exit(Duration::from_secs(5))
             }
             WAIT_TIMEOUT => {
                 unsafe {
                     TerminateJobObject(self.job.as_raw_handle(), 1);
-                    WaitForSingleObject(process, 5_000);
                 }
+                self.wait_for_job_exit(Duration::from_secs(5))?;
                 Err(io::Error::new(
                     io::ErrorKind::TimedOut,
                     "Windows installer timed out",
                 ))
             }
             _ => Err(io::Error::last_os_error()),
+        }
+    }
+
+    fn wait_for_job_exit(&self, timeout: Duration) -> io::Result<()> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let mut information = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+            if unsafe {
+                QueryInformationJobObject(
+                    self.job.as_raw_handle(),
+                    JobObjectBasicAccountingInformation,
+                    (&mut information as *mut JOBOBJECT_BASIC_ACCOUNTING_INFORMATION).cast(),
+                    size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
+                    null_mut(),
+                )
+            } == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            if information.ActiveProcesses == 0 {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "Windows installer child processes did not exit",
+                ));
+            }
+            thread::sleep(Duration::from_millis(50));
         }
     }
 }

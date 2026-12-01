@@ -85,7 +85,7 @@ async fn maintenance_control_uses_real_ports_and_closes_old_write_admission_on_r
 async fn update_facade_retires_with_its_provider_generation() {
     let runtime = Runtime::new(tokio::runtime::Handle::current());
     let ctx = runtime.context();
-    let (_shutdown, stopping) = watch::channel(false);
+    let (shutdown, _stopping) = watch::channel(false);
     let config = ReleaseQueryConfig {
         version: "1.0.0".into(),
         commit_id: None,
@@ -99,7 +99,7 @@ async fn update_facade_retires_with_its_provider_generation() {
         online: None,
     };
     let activation = Factory
-        .activate(&ctx, ReleaseQueryPlugin::new(stopping), config)
+        .activate(&ctx, ReleaseQueryPlugin::new(shutdown), config)
         .await
         .unwrap();
     let facade = ctx.lookup_service::<UpdateFacadeService>().unwrap();

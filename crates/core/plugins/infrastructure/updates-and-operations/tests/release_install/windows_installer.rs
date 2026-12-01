@@ -14,6 +14,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+use windows_sys::Wdk::System::SystemInformation::NtQuerySystemInformation;
 use windows_sys::Win32::{
     Foundation::{ERROR_ELEVATION_REQUIRED, FILETIME, WAIT_OBJECT_0},
     System::{
@@ -24,6 +25,46 @@ use windows_sys::Win32::{
         },
     },
 };
+
+#[repr(C)]
+struct BootInformation {
+    identifier: windows_sys::core::GUID,
+    firmware_type: u32,
+    flags: u64,
+}
+
+fn current_boot_identifier() -> String {
+    let mut information = BootInformation {
+        identifier: windows_sys::core::GUID::from_u128(0),
+        firmware_type: 0,
+        flags: 0,
+    };
+    let mut returned = 0;
+    let status = unsafe {
+        NtQuerySystemInformation(
+            90,
+            (&mut information as *mut BootInformation).cast(),
+            size_of::<BootInformation>() as u32,
+            &mut returned,
+        )
+    };
+    assert!(status >= 0);
+    let identifier = information.identifier;
+    format!(
+        "{:08x}-{:04x}-{:04x}-{}-{}",
+        identifier.data1,
+        identifier.data2,
+        identifier.data3,
+        identifier.data4[..2]
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>(),
+        identifier.data4[2..]
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>(),
+    )
+}
 
 struct InstallerFixture {
     _temporary: tempfile::TempDir,
@@ -168,10 +209,13 @@ fn elevation_recovery_checks_the_installer_before_rewriting_either_pointer() {
     fs::remove_file(fixture.root.join("previous.json")).unwrap();
 
     let elevation = updates.join("windows-installer-elevation.json");
-    let save_elevation = |uptime_ms, process| {
+    let save_elevation = |uptime_ms, process, boot_identifier: &str| {
         fs::write(
             &elevation,
-            serde_json::to_vec(&json!({ "uptime_ms": uptime_ms, "process": process })).unwrap(),
+            serde_json::to_vec(
+                &json!({ "uptime_ms": uptime_ms, "boot_identifier": boot_identifier, "process": process }),
+            )
+            .unwrap(),
         )
         .unwrap();
     };
@@ -189,7 +233,7 @@ fn elevation_recovery_checks_the_installer_before_rewriting_either_pointer() {
     };
 
     let uptime = unsafe { GetTickCount64() };
-    save_elevation(uptime, json!(null));
+    save_elevation(u64::MAX, json!(null), &current_boot_identifier());
     assert_deferred();
     assert_eq!(
         fixture
@@ -217,13 +261,15 @@ fn elevation_recovery_checks_the_installer_before_rewriting_either_pointer() {
     save_elevation(
         uptime,
         json!({"pid": std::process::id(), "creation_time": creation_time}),
+        &current_boot_identifier(),
     );
     assert_deferred();
 
     // A reused process ID belongs to a different process and cannot keep this transaction open.
     save_elevation(
-        uptime,
+        u64::MAX,
         json!({"pid": std::process::id(), "creation_time": creation_time + 1}),
+        "different-boot",
     );
     assert_eq!(
         fixture.install.activate_pending().unwrap(),

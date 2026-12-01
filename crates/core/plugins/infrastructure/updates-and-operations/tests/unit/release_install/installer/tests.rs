@@ -66,10 +66,10 @@ fn install_fixture(
 }
 
 #[test]
-fn installer_target_without_commit_survives_reload_and_health_gate() {
+fn installer_target_without_commit_survives_reload_but_cannot_commit() {
     for flat in [false, true] {
         let temporary = tempfile::tempdir().unwrap();
-        let (install, _update, _, old, _) = install_fixture(temporary.path(), flat);
+        let (install, _update, _, old, prior) = install_fixture(temporary.path(), flat);
         let mut state = install.status().unwrap();
         assert_eq!(state.staged_version(), Some("4.0.0"));
         assert!(state.candidate.is_none());
@@ -87,12 +87,12 @@ fn installer_target_without_commit_survives_reload_and_health_gate() {
                 )
             })
             .unwrap();
-        assert_eq!(result, ActivationOutcome::Committed);
+        assert_eq!(result, ActivationOutcome::RolledBack);
         let state = install.status().unwrap();
-        assert_eq!(state.state, Phase::Committed);
-        assert_eq!(state.confirmed, Some(target.clone()));
-        assert_eq!(install.current().unwrap(), Some(target));
-        assert_eq!(install.previous().unwrap(), Some(old.build));
+        assert_eq!(state.state, Phase::RolledBack);
+        assert_eq!(state.confirmed, Some(old.build.clone()));
+        assert_eq!(install.current().unwrap(), Some(old.build));
+        assert_eq!(install.previous().unwrap(), Some(prior.build));
     }
 }
 
