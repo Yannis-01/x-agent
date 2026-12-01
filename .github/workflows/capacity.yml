@@ -10,7 +10,6 @@ on:
       - 'Cargo.*'
       - 'plugins/**'
       - 'commons/**'
-      - 'crates/cordis/cordis-rs/**'
       - 'crates/core/bootstrap/**'
       - 'migrations/**'
   push:
@@ -30,6 +29,9 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
+      - uses: ./.github/actions/checkout-cordis
+        with:
+          token: ${{ secrets.CORDIS_READ_TOKEN }}
       - run: rustup update stable --no-self-update
       - name: Measure cold readiness and 32 simultaneous event connections
         env:
@@ -65,6 +67,9 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
+      - uses: ./.github/actions/checkout-cordis
+        with:
+          token: ${{ secrets.CORDIS_READ_TOKEN }}
       - run: rustup update stable --no-self-update
       - name: Measure signed Worker startup, blue-green switch and drain
         env:

@@ -13,6 +13,9 @@ jobs:
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
+      - uses: ./.github/actions/checkout-cordis
+        with:
+          token: ${{ secrets.CORDIS_READ_TOKEN }}
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -40,6 +43,9 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+      - uses: ./.github/actions/checkout-cordis
+        with:
+          token: ${{ secrets.CORDIS_READ_TOKEN }}
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'

@@ -55,6 +55,19 @@ require_ci_env() {
 
 require_ci_env
 
+require_cordis_sibling() {
+    local script_dir
+    script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+    local sibling="${script_dir}/../../CodeAgent-Cordis"
+    if [[ ! -f "${sibling}/crates/cordis/cordis-rs/Cargo.toml" ]]; then
+        echo "✖ 未找到 CodeAgent-Cordis 兄弟检出：${sibling}" >&2
+        echo "  CodeAgent 以路径依赖引入 Cordis（见根 Cargo.toml 的 [workspace.dependencies]），流水线需要把两个仓库按相邻目录检出。" >&2
+        exit 1
+    fi
+}
+
+require_cordis_sibling
+
 ensure_cargo_tool() {
     local crate=$1
     local bin=$2

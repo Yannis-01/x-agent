@@ -104,16 +104,6 @@ CI 生成服务端安装包、签名 ZIP 插件包、Schema Registry、迁移脚
 依赖升级先在测试环境验证编译、契约、恢复和性能，再进入发布候选。插件依赖、WASM Runtime 和 Worker 基础镜像变化需要重新认证。高危漏洞阻止发布，必须升级或形成明确的临时处置记录。中危漏洞记录并评估影响、利用条件和修复计划。影响公共契约的依赖升级需要更新兼容性记录。
 
 
-## 文档版本管理
+## 发布文档与兼容记录
 
-### 文档绑定
-
-架构文档、接口文档、Schema Registry、协议定义和迁移脚本使用同一发布版本。架构决策记录包含生效版本和关联文档。
-
-### 变更要求
-
-公共契约、状态机、数据 Schema、插件协议和部署边界变化必须更新对应文档、示例、索引和兼容性记录。
-
-### 发布归档
-
-每个服务端发布包保存对应的文档版本、Manifest Schema、Protobuf Schema、SQLite 迁移和 API 版本说明，便于恢复旧版本和排查历史问题。
+发布时记录随代码维护的 API 版本、Manifest Schema、Protobuf Schema 和 SQLite 迁移。公共行为变化时，更新本仓示例、生成的参考资料及兼容性记录。设计规格由独立的设计仓维护。 [CodeAgentDesign](https://atomgit.com/rit-cac/CodeAgentDesign/blob/main/README.md)

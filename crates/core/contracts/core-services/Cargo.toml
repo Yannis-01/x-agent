@@ -10,7 +10,7 @@
 "path" = "../../../common/runtime-activity"
 
 [ "dependencies"."cordis-rs" ]
-"path" = "../../../cordis/cordis-rs"
+"workspace" = true
 
 [ "dependencies"."axum" ]
 "version" = "0.8"

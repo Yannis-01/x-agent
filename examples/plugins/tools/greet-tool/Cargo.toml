@@ -11,7 +11,7 @@
 "path" = "../../../../crates/core/plugins/tools-and-extensions/tool-execution"
 
 [ "dependencies"."cordis-rs" ]
-"path" = "../../../../crates/cordis/cordis-rs"
+"workspace" = true
 
 [ "dependencies"."serde" ]
 "version" = "1"
