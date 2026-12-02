@@ -183,8 +183,17 @@
 "version" = "9.0.5"
 "default-features" = false
 
+[ "dependencies"."codeagent-plugin-cac-llm" ]
+"path" = "../plugins/model-management/cac-llm"
+
 [ "dependencies"."codeagent-plugin-model-access" ]
 "path" = "../plugins/model-management/model-access"
+
+[ "dependencies"."codeagent-plugin-model-custom" ]
+"path" = "../plugins/model-management/model-custom"
+
+[ "dependencies"."codeagent-plugin-model-selection" ]
+"path" = "../plugins/model-management/model-selection"
 
 [ "dependencies"."codeagent-plugin-runtime-diagnostics" ]
 "path" = "../plugins/infrastructure/runtime-diagnostics"

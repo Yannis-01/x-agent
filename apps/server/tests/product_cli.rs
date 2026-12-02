@@ -57,6 +57,10 @@ fn sdv_product_cli_process() {
     assert!(output.status.success());
     assert!(String::from_utf8_lossy(&output.stdout).contains("--data-dir <path>"));
 
+    let output = invoke(&["--model-config", "unused", "--help"]);
+    assert!(output.status.success());
+    assert!(String::from_utf8_lossy(&output.stdout).contains("--model-config <json>"));
+
     let output = invoke(&["--disable-update", "--help"]);
     assert!(output.status.success());
     assert!(String::from_utf8_lossy(&output.stdout).contains("--data-dir <path>"));

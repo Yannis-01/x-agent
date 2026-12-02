@@ -92,6 +92,7 @@ where
                         | LOCAL_SECURITY_TARGET
                         | LOCAL_WORKER_DEPENDENCY_TARGET
                         | LOCAL_WASI_DEPENDENCY_TARGET
+                        | codeagent_plugin_model_providers::HTTPS_MODEL_REQUEST_TARGET
                 )
             })),
     );

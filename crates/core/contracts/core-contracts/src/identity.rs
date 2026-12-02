@@ -9,6 +9,8 @@ pub const MAX_TOKEN_TTL: Duration = Duration::from_secs(15 * 60);
 #[serde(rename_all = "snake_case")]
 pub enum TokenScope {
     Read,
+    #[serde(rename = "providers:read")]
+    ProvidersRead,
     Write,
     Bootstrap,
     Approve,

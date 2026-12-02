@@ -3,7 +3,9 @@
 
 mod events;
 mod http;
+mod model;
 
 pub use events::*;
 pub use http::*;
+pub use model::*;
 pub mod updates;

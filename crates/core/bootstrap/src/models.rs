@@ -14,8 +14,10 @@ use codeagent_plugin_agent_runtime::application::{AppAccessError, AppService, Ap
 use codeagent_plugin_authorization_and_approval::gateway::CapabilityGateway;
 use codeagent_plugin_session_management::storage::{SqliteStore, StorageError};
 use core_contracts::{
-    EffectLedger, RuntimeApprovalStore, TurnContextStore, TurnLifecycleStore, VerifiedEventReader,
+    EffectLedger, RuntimeApprovalStore, TurnAdmissionScope, TurnContextStore, TurnLifecycleStore,
+    VerifiedEventReader,
 };
+use core_services::base::ModelSelector;
 use sha2::{Digest, Sha256};
 use std::{
     io,
@@ -48,6 +50,11 @@ impl RequestIdentity {
             Self::Launcher => None,
             Self::Device { owner_id, .. } => Some(owner_id),
         }
+    }
+
+    pub(crate) fn admission_scope(&self) -> TurnAdmissionScope<'_> {
+        self.session_owner()
+            .map_or(TurnAdmissionScope::Launcher, TurnAdmissionScope::Owner)
     }
 }
 
@@ -99,6 +106,9 @@ pub struct ServerState {
     pub(crate) transients: crate::events::TransientHub,
     pub(crate) model_credentials: Option<Arc<crate::service::model_credentials::ModelCredentials>>,
     pub(crate) admission_provider: Option<Arc<AdmissionProvider>>,
+    model_catalog: Option<Arc<core_services::base::LlmRuntime>>,
+    pub(crate) active_custom_models: Option<Arc<codeagent_plugin_model_custom::CustomModels>>,
+    model_selector: Option<Arc<ModelSelector>>,
     pub(crate) maintenance_dispatch: Option<crate::scheduler::MaintenanceDispatch>,
 }
 
@@ -138,6 +148,9 @@ impl ServerState {
             transients: Default::default(),
             model_credentials: None,
             admission_provider: None,
+            model_catalog: None,
+            active_custom_models: None,
+            model_selector: None,
             maintenance_dispatch: None,
         }
     }
@@ -171,6 +184,22 @@ impl ServerState {
 
     pub(crate) fn bind_turn_admission(&mut self, service: Arc<crate::turns::TurnAdmissionService>) {
         self.turn_admission = Some(service);
+    }
+
+    pub(crate) fn bind_model_catalog(&mut self, catalog: Arc<core_services::base::LlmRuntime>) {
+        self.model_catalog = Some(catalog);
+    }
+
+    pub(crate) fn model_catalog(&self) -> Option<&core_services::base::LlmRuntime> {
+        self.model_catalog.as_deref()
+    }
+
+    pub(crate) fn bind_model_selector(&mut self, selector: Arc<ModelSelector>) {
+        self.model_selector = Some(selector);
+    }
+
+    pub(crate) fn model_selector(&self) -> Option<&ModelSelector> {
+        self.model_selector.as_deref()
     }
 
     pub(crate) fn turn_admission(&self) -> Option<&dyn core_contracts::TurnAdmissionStore> {

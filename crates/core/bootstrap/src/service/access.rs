@@ -391,6 +391,9 @@ pub(super) async fn check(
         return next.run(Request::from_parts(parts, body)).await;
     }
     let is_ws_ticket = parts.method == Method::POST && matched(crate::browser_socket::TICKET_PATH);
+    let needs_providers_read = matches!(parts.method, Method::GET | Method::HEAD)
+        && (matched(crate::model_http::CATALOG_PATH)
+            || matched(crate::model_http::DEFAULT_MODEL_PATH));
     let is_exchange = parts.method == Method::POST && path == browser_auth::REDEEM_PATH;
     let is_browser_issue = parts.method == Method::POST && path == browser_auth::ISSUE_PATH;
     let is_stop = parts.method == Method::POST && path == stop_control::PATH;
@@ -480,6 +483,8 @@ pub(super) async fn check(
     } else if is_write || (path != "/health" && !ui::is_public_asset(path)) {
         let scope = if is_browser_issue {
             TokenScope::Bootstrap
+        } else if needs_providers_read {
+            TokenScope::ProvidersRead
         } else if is_write && !is_credential_revocation && !is_ws_ticket {
             TokenScope::Write
         } else {
@@ -506,6 +511,10 @@ pub(super) async fn check(
         let identity = tokio::task::spawn_blocking(move || {
             if let Some(identity) = state.identify(&headers, scope) {
                 return Some((identity, scope));
+            }
+            if needs_providers_read {
+                return crate::model_http::identify_other_scope(&state, &headers)
+                    .map(|identity| (identity, TokenScope::Read));
             }
             if is_credential_revocation {
                 return state
@@ -542,6 +551,9 @@ pub(super) async fn check(
         };
         let is_launcher =
             matches!(identity, RequestIdentity::Launcher) && access.state.auth_token.is_some();
+        if needs_providers_read && authenticated_scope != scope {
+            return crate::model_http::missing_catalog_scope();
+        }
         if (is_revoke_device && !is_launcher)
             || (is_logout && !matches!(&identity, RequestIdentity::Device { .. }))
         {

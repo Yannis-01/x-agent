@@ -34,6 +34,8 @@ mod manual_backup;
 mod manual_health;
 #[path = "transport_contract/manual_health_cli.rs"]
 mod manual_health_cli;
+#[path = "transport_contract/model_selection.rs"]
+mod model_selection;
 #[path = "transport_contract/notifications.rs"]
 mod notifications;
 #[path = "transport_contract/plugin_emergency.rs"]

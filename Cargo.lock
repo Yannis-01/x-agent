@@ -675,6 +675,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "codeagent-plugin-cac-llm"
+version = "0.1.0"
+dependencies = [
+ "cordis-plugin-sdk",
+ "core-contracts",
+ "core-services",
+ "futures-util",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "codeagent-plugin-cli-flag-commands"
 version = "0.1.0"
 dependencies = [
@@ -827,6 +839,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "codeagent-plugin-model-custom"
+version = "0.1.0"
+dependencies = [
+ "codeagent-plugin-cac-llm",
+ "codeagent-plugin-model-providers",
+ "codeagent-plugin-session-management",
+ "cordis-plugin-sdk",
+ "core-contracts",
+ "core-services",
+ "futures-util",
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "time",
+ "tokio",
+ "tracing",
+ "zeroize",
+]
+
+[[package]]
 name = "codeagent-plugin-model-providers"
 version = "0.1.0"
 dependencies = [
@@ -836,14 +870,30 @@ dependencies = [
  "cordis-plugin-sdk",
  "core-contracts",
  "core-services",
+ "futures-util",
  "http",
  "http-body-util",
  "hyper",
+ "hyper-rustls",
  "hyper-util",
  "serde",
  "serde_json",
  "sha2",
  "thiserror",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "codeagent-plugin-model-selection"
+version = "0.1.0"
+dependencies = [
+ "agent-runtime-activity",
+ "codeagent-plugin-session-management",
+ "cordis-plugin-sdk",
+ "core-contracts",
+ "core-services",
+ "tempfile",
  "tokio",
 ]
 
@@ -1115,6 +1165,7 @@ dependencies = [
  "codeagent-plugin-agent-runtime",
  "codeagent-plugin-authorization-and-approval",
  "codeagent-plugin-background-jobs",
+ "codeagent-plugin-cac-llm",
  "codeagent-plugin-cli-flag-commands",
  "codeagent-plugin-cli-integration",
  "codeagent-plugin-configuration-and-feature-flags",
@@ -1125,7 +1176,9 @@ dependencies = [
  "codeagent-plugin-identity-and-credentials",
  "codeagent-plugin-memory-management",
  "codeagent-plugin-model-access",
+ "codeagent-plugin-model-custom",
  "codeagent-plugin-model-providers",
+ "codeagent-plugin-model-selection",
  "codeagent-plugin-observability-service",
  "codeagent-plugin-plugin-framework",
  "codeagent-plugin-runtime-diagnostics",
@@ -1180,6 +1233,7 @@ name = "core-contracts"
 version = "0.1.0"
 dependencies = [
  "core-domain-events",
+ "futures-core",
  "hex",
  "num-bigint",
  "semver",

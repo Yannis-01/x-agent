@@ -1,0 +1,292 @@
+//! 通过真实回环 HTTP 核对目录、会话选择和每次出站模型请求。
+
+use axum::{
+    Json, Router,
+    extract::State,
+    http::{HeaderMap, header},
+    routing::post,
+};
+use codeagent_plugin_cac_llm::{CatalogConfig, ProviderRegistration};
+use codeagent_plugin_model_providers::LoopbackModelProvider;
+use core_bootstrap::LocalService;
+use core_contracts::ModelRef;
+use serde_json::{Value, json};
+use std::{io, net::SocketAddr, path::Path, sync::Arc, time::Duration};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    sync::{Notify, mpsc, oneshot},
+    task::JoinHandle,
+    time::timeout,
+};
+
+const AUTH: &str = "local-model-catalog-test";
+const SESSION: &str = "/api/v1/sessions/catalog-session";
+const TURNS: &str = "/api/v1/sessions/catalog-session/turns";
+const DEFAULT_MODEL: &str = "/api/v1/preferences/default-model";
+const DEADLINE: Duration = Duration::from_secs(10);
+
+#[derive(Clone)]
+struct Upstream {
+    requests: mpsc::UnboundedSender<(String, String, String)>,
+    resume: Arc<Notify>,
+}
+
+async fn complete(
+    State(upstream): State<Upstream>,
+    headers: HeaderMap,
+    Json(request): Json<Value>,
+) -> Json<Value> {
+    let input = request["messages"].as_array().unwrap().last().unwrap()["content"]
+        .as_str()
+        .unwrap();
+    let model = request["model"].as_str().unwrap();
+    let bearer = headers[header::AUTHORIZATION].to_str().unwrap();
+    upstream
+        .requests
+        .send((input.into(), model.into(), bearer.into()))
+        .unwrap();
+    if input == "hold-first" {
+        upstream.resume.notified().await;
+    }
+    Json(json!({
+        "choices": [{"message": {"role": "assistant", "content": "ack"}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
+    }))
+}
+
+#[tokio::test]
+async fn session_switch_reaches_new_provider_without_rebinding_queued_turns() {
+    let directory = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_address = listener.local_addr().unwrap();
+    let (requests, mut received) = mpsc::unbounded_channel();
+    let resume = Arc::new(Notify::new());
+    let router = Router::new()
+        .route("/v1/chat/completions", post(complete))
+        .with_state(Upstream {
+            requests,
+            resume: resume.clone(),
+        });
+    let upstream = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let (address, stop, server) = start(directory.path(), upstream_address).await;
+    let (status, catalog) = request(address, "GET", "/api/v2/config/providers", None).await;
+    assert_eq!(status, 200, "{catalog}");
+    assert_eq!(
+        catalog["default"],
+        json!({"first":"model-a", "second":"model-b"})
+    );
+
+    let (status, _) = request(
+        address,
+        "POST",
+        "/api/v1/sessions",
+        Some(json!({"session_id":"catalog-session"})),
+    )
+    .await;
+    assert_eq!(status, 201);
+    submit(address, "hold-first").await;
+    expect_request(&mut received, "hold-first", "model-a", "key-a").await;
+    submit(address, "queued-before-switch").await;
+
+    let target = json!({"provider_id":"second", "model_id":"model-b"});
+    let (status, selected) = request(
+        address,
+        "PUT",
+        &format!("{SESSION}/model"),
+        Some(json!({"selection":{"kind":"fixed", "model": target}})),
+    )
+    .await;
+    assert_eq!(status, 200, "{selected}");
+    assert_eq!(selected["model_selection"], target);
+    let (status, preference) = request(address, "GET", DEFAULT_MODEL, None).await;
+    assert_eq!(status, 200, "{preference}");
+    assert_eq!(preference["model"], Value::Null);
+    assert_selection(address, &target).await;
+    let last = submit(address, "after-switch").await;
+    resume.notify_one();
+    expect_request(&mut received, "queued-before-switch", "model-a", "key-a").await;
+    expect_request(&mut received, "after-switch", "model-b", "key-b").await;
+    wait_completed(address, &last).await;
+    stop.send(()).unwrap();
+    timeout(DEADLINE, server).await.unwrap().unwrap().unwrap();
+
+    let (address, stop, server) = start(directory.path(), upstream_address).await;
+    assert_selection(address, &target).await;
+    let resumed = submit(address, "after-restart").await;
+    expect_request(&mut received, "after-restart", "model-b", "key-b").await;
+    wait_completed(address, &resumed).await;
+    stop.send(()).unwrap();
+    timeout(DEADLINE, server).await.unwrap().unwrap().unwrap();
+    upstream.abort();
+}
+
+#[tokio::test]
+async fn personal_preference_only_initializes_new_sessions() {
+    let directory = tempfile::tempdir().unwrap();
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (address, stop, server) = start(directory.path(), upstream.local_addr().unwrap()).await;
+    let first = json!({"provider_id":"first", "model_id":"model-a"});
+    let second = json!({"provider_id":"second", "model_id":"model-b"});
+    let before = json!({"session_id":"before-preference"});
+    create_session(address, &before, &first).await;
+
+    let (status, preference) = request(
+        address,
+        "PUT",
+        DEFAULT_MODEL,
+        Some(json!({"model": second})),
+    )
+    .await;
+    assert_eq!(status, 200, "{preference}");
+    assert_eq!(
+        preference,
+        json!({"model": second, "deployment_default": first})
+    );
+    let (status, snapshot) =
+        request(address, "GET", "/api/v1/sessions/before-preference", None).await;
+    assert_eq!(status, 200, "{snapshot}");
+    assert_eq!(snapshot["model_selection"], first);
+    let after = json!({
+        "session_id": "after-preference",
+        "request_id": "make-after-preference",
+        "idempotency_key": "after-preference-key",
+        "workspace_id": "workspace-local",
+        "title": "new session with a preference",
+        "config_profile": "default"
+    });
+    create_session(address, &after, &second).await;
+    stop.send(()).unwrap();
+    timeout(DEADLINE, server).await.unwrap().unwrap().unwrap();
+
+    let (address, stop, server) = start(directory.path(), upstream.local_addr().unwrap()).await;
+    let (status, persisted) = request(address, "GET", DEFAULT_MODEL, None).await;
+    assert_eq!(status, 200, "{persisted}");
+    assert_eq!(persisted["model"], second);
+    let (status, cleared) =
+        request(address, "PUT", DEFAULT_MODEL, Some(json!({"model": null}))).await;
+    assert_eq!(status, 200, "{cleared}");
+    assert_eq!(cleared, json!({"model": null, "deployment_default": first}));
+    create_session(address, &after, &second).await;
+    create_session(address, &json!({"session_id":"after-clear"}), &first).await;
+    stop.send(()).unwrap();
+    timeout(DEADLINE, server).await.unwrap().unwrap().unwrap();
+}
+
+async fn create_session(address: SocketAddr, input: &Value, expected_model: &Value) {
+    let (status, response) =
+        request(address, "POST", "/api/v1/sessions", Some(input.clone())).await;
+    assert_eq!(status, 201, "{response}");
+    assert_eq!(&response["model_selection"], expected_model);
+}
+
+async fn start(
+    directory: &Path,
+    upstream: SocketAddr,
+) -> (SocketAddr, oneshot::Sender<()>, JoinHandle<io::Result<()>>) {
+    let service = LocalService::open(directory, "127.0.0.1:0".parse().unwrap(), AUTH)
+        .await
+        .unwrap();
+    let address = service.local_addr().unwrap();
+    let gateway = service.artifact_gateway();
+    let config = CatalogConfig {
+        default: ModelRef {
+            provider_id: "first".into(),
+            model_id: "model-a".into(),
+        },
+        providers: [
+            ("first", "model-a", "key-a"),
+            ("second", "model-b", "key-b"),
+        ]
+        .map(|(id, model, key)| {
+            let route = LoopbackModelProvider::new(upstream, model, Some(key))
+                .unwrap()
+                .with_dispatch_fingerprint(None);
+            ProviderRegistration {
+                id: id.into(),
+                name: id.into(),
+                models: [(model.into(), route)].into(),
+            }
+        })
+        .into(),
+    };
+    let (stop, stopped) = oneshot::channel();
+    let server = tokio::spawn(service.serve_with_model_catalog(config, gateway, async {
+        let _ = stopped.await;
+    }));
+    (address, stop, server)
+}
+
+async fn expect_request(
+    requests: &mut mpsc::UnboundedReceiver<(String, String, String)>,
+    input: &str,
+    model: &str,
+    key: &str,
+) {
+    assert_eq!(
+        timeout(DEADLINE, requests.recv()).await.unwrap().unwrap(),
+        (input.to_owned(), model.to_owned(), format!("Bearer {key}")),
+    );
+}
+
+async fn assert_selection(address: SocketAddr, expected: &Value) {
+    let (status, session) = request(address, "GET", SESSION, None).await;
+    assert_eq!(status, 200, "{session}");
+    assert_eq!(&session["model_selection"], expected);
+}
+
+async fn submit(address: SocketAddr, input: &str) -> String {
+    let (status, turn) = request(
+        address,
+        "POST",
+        TURNS,
+        Some(json!({"request_id": input, "idempotency_key": input, "input": input})),
+    )
+    .await;
+    assert_eq!(status, 202, "{turn}");
+    turn["turn_id"].as_str().unwrap().to_owned()
+}
+
+async fn wait_completed(address: SocketAddr, turn: &str) {
+    timeout(DEADLINE, async {
+        loop {
+            let (status, page) = request(address, "GET", &format!("{SESSION}/events"), None).await;
+            assert_eq!(status, 200, "{page}");
+            if page["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|event| event["turn_id"] == turn && event["event_type"] == "TurnCompleted")
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+async fn request(
+    address: SocketAddr,
+    method: &str,
+    path: &str,
+    body: Option<Value>,
+) -> (u16, Value) {
+    timeout(DEADLINE, async {
+        let mut socket = TcpStream::connect(address).await.unwrap();
+        let body = body.map_or_else(String::new, |value| value.to_string());
+        let message = format!(
+            "{method} {path} HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {AUTH}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        socket.write_all(message.as_bytes()).await.unwrap();
+        let mut response = String::new();
+        socket.read_to_string(&mut response).await.unwrap();
+        let (headers, body) = response.split_once("\r\n\r\n").unwrap();
+        let status = headers.split_whitespace().nth(1).unwrap().parse().unwrap();
+        (status, serde_json::from_str(body).unwrap())
+    })
+    .await
+    .unwrap()
+}

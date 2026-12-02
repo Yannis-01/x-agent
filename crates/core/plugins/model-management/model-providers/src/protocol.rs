@@ -1,4 +1,4 @@
-//! 本机 Chat Completions 的文本和 Token 用量转换。
+//! Chat Completions 的文本和 Token 用量转换。
 
 use bytes::Bytes;
 use core_contracts::ErrorCategory;
@@ -26,6 +26,14 @@ struct ChatRequest<'a> {
     stream_options: Option<StreamOptions>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     tools: Vec<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    thinking: Option<Thinking>,
+}
+
+#[derive(Serialize)]
+struct Thinking {
+    #[serde(rename = "type")]
+    kind: &'static str,
 }
 
 #[derive(Serialize)]
@@ -44,13 +52,25 @@ struct ChatMessage<'a> {
     tool_call_id: Option<&'a str>,
 }
 
+pub(super) struct ChatOptions<'a> {
+    pub model: &'a str,
+    pub tools: &'a [TextOperation],
+    pub streaming: bool,
+    pub tool_catalog: &'a TextToolCatalog,
+    pub disable_thinking: bool,
+}
+
 pub(super) fn encode(
-    model: &str,
-    request: KernelModelRequest<'_>,
-    enabled_tools: &[TextOperation],
-    streaming: bool,
-    tool_catalog: &TextToolCatalog,
+    request: &KernelModelRequest<'_>,
+    options: ChatOptions<'_>,
 ) -> Result<Bytes, ErrorCategory> {
+    let ChatOptions {
+        model,
+        tools: enabled_tools,
+        streaming,
+        tool_catalog,
+        disable_thinking,
+    } = options;
     if request.remaining_tokens == 0 {
         return Err(ErrorCategory::ResourceExhausted);
     }
@@ -124,6 +144,7 @@ pub(super) fn encode(
             .copied()
             .map(|operation| tools::schema(tool_catalog, operation))
             .collect(),
+        thinking: disable_thinking.then_some(Thinking { kind: "disabled" }),
     })
     .map_err(|_| ErrorCategory::Internal)?;
     if encoded.len() > MAX_REQUEST_BYTES {
@@ -231,13 +252,14 @@ fn finalize(
 }
 
 impl Usage {
-    fn receipt(self) -> Result<ModelUsage, ErrorCategory> {
+    fn receipt(&self) -> Result<ModelUsage, ErrorCategory> {
         let actual_total = self
             .prompt_tokens
             .checked_add(self.completion_tokens)
             .ok_or(ErrorCategory::Validation)?;
         let cached = self
             .prompt_tokens_details
+            .as_ref()
             .and_then(|details| details.cached_tokens)
             .unwrap_or(0);
         if self.total_tokens.is_some_and(|total| total != actual_total)

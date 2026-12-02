@@ -1,12 +1,13 @@
 //! 可信存储的本机 Session 创建命令。Session 标识由应用层选定。
 
-use crate::{CreateSession, SessionId};
+use crate::{CreateSession, ModelRef, SessionId};
 use std::fmt;
 
 #[derive(Debug, Clone, Copy)]
 pub struct SessionCreateCommand<'a> {
     session_id: &'a SessionId,
     request: Option<&'a CreateSession>,
+    initial_model: Option<&'a ModelRef>,
 }
 
 impl<'a> SessionCreateCommand<'a> {
@@ -25,7 +26,18 @@ impl<'a> SessionCreateCommand<'a> {
         Ok(Self {
             session_id,
             request,
+            initial_model: None,
         })
+    }
+
+    /// 将宿主已校验的初始选择与新会话一同提交。重放原请求不改写选择。
+    pub fn with_initial_model(mut self, initial_model: &'a ModelRef) -> Self {
+        self.initial_model = Some(initial_model);
+        self
+    }
+
+    pub fn initial_model(self) -> Option<&'a ModelRef> {
+        self.initial_model
     }
 
     pub fn session_id(self) -> &'a SessionId {

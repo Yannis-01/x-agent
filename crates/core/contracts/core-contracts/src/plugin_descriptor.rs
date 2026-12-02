@@ -218,6 +218,27 @@ pub const BUILTIN_PLUGINS: &[LogicalPluginDescriptor] = &[
         crate_name: Some("codeagent_plugin_cli_flag_commands"),
         delivered: true,
     },
+    LogicalPluginDescriptor {
+        plugin_id: "model_custom",
+        domain: "model-management",
+        directory: "crates/core/plugins/model-management/model-custom",
+        crate_name: Some("codeagent_plugin_model_custom"),
+        delivered: true,
+    },
+    LogicalPluginDescriptor {
+        plugin_id: "model_selection",
+        domain: "model-management",
+        directory: "crates/core/plugins/model-management/model-selection",
+        crate_name: Some("codeagent_plugin_model_selection"),
+        delivered: true,
+    },
+    LogicalPluginDescriptor {
+        plugin_id: "cac_llm",
+        domain: "model-management",
+        directory: "crates/core/plugins/model-management/cac-llm",
+        crate_name: Some("codeagent_plugin_cac_llm"),
+        delivered: true,
+    },
 ];
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ReservedPortContract {
