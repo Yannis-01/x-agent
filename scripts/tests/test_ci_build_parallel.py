@@ -91,6 +91,23 @@ class CiBuildParallel(unittest.TestCase):
         self.assertCountEqual([f"{path.parent.name}/{path.name}" for path in paths], expected)
         self.assertEqual((self.root / "saveDist.calls").read_text().splitlines(), ["saved"])
 
+    def test_single_compiler_slot_stages_releases_before_gate(self):
+        for platform in BRANCHES[:-1]:
+            self.release(platform)
+        self.start(CARGO_BUILD_JOBS="1")
+
+        gate = self.root / "gate.pid"
+        deadline = time.monotonic() + 8
+        while not gate.exists() and self.job.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertTrue(gate.exists(), self.log.read_text())
+        self.assert_release_artifacts()
+        self.assertIsNone(self.job.poll())
+
+        self.release("gate")
+        self.assertEqual(self.job.wait(timeout=10), 0, self.log.read_text())
+        self.assert_release_artifacts()
+
     def test_releases_are_saved_while_gate_is_still_running(self):
         self.start()
         self.wait_for_branches()
