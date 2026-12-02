@@ -1,4 +1,6 @@
-use codeagent_feature_flag_runtime::{ProcessOptions, RefreshOutcome, config_from_process};
+use codeagent_plugin_configuration_and_feature_flags::feature_flags::{
+    ProcessOptions, RefreshOutcome, config_from_process,
+};
 use core_contracts::{feature_flags::FeatureAttributes, identity::AccountIdentity};
 use serde_json::{Value, json};
 use std::{

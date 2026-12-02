@@ -2,7 +2,10 @@
 set -euo pipefail
 
 manifest="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/Cargo.toml"
-for package in cordis-rs codeagent-flaghub-sdk; do
+if (( $# == 0 )); then
+    set -- cordis-rs codeagent-flaghub-sdk
+fi
+for package in "$@"; do
     repository="$(sed -n "s/^${package} = { git = \"\([^\"]*\)\".*/\1/p" "$manifest")"
     if [[ -z "$repository" ]]; then
         echo "Missing git dependency ${package} in Cargo.toml." >&2

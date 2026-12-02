@@ -15,8 +15,7 @@ struct UserDetail {
     department_path: String,
 }
 
-/// Account context supplied by the trusted launcher and its global user cache.
-pub fn inherited_account_identity() -> AccountIdentity {
+pub(crate) fn inherited_identity() -> AccountIdentity {
     let detail = env::home_dir()
         .and_then(|home| fs::File::open(home.join(".cac.json")).ok())
         .and_then(|file| serde_json::from_reader::<_, GlobalConfig>(BufReader::new(file)).ok())

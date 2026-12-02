@@ -1,12 +1,16 @@
-//! Process-local feature evaluation and the shared FlagHub refresh lifecycle.
+//! Core's feature evaluation and FlagHub integration.
 
 mod process;
 mod refresh;
 mod state;
 
-pub use codeagent_flaghub_sdk::{LOG_TARGET, RefreshOutcome, attribute_registry::SESSION_ID};
-pub use process::{ClientType, ProcessOptions, config_from_process, process_overrides};
-pub use state::FeatureFlags;
+pub use codeagent_flaghub_sdk::{LOG_TARGET, RefreshOutcome};
+pub use process::{ProcessOptions, config_from_process, process_overrides};
+pub(crate) use state::FeatureFlags;
+
+#[cfg(test)]
+#[path = "../tests/unit/feature_flags/tests.rs"]
+mod tests;
 
 use core_contracts::{
     feature_flags::{FeatureAttributes, FeatureEvaluation},
@@ -19,7 +23,7 @@ use tokio::sync::watch;
 /// boxed refresh future returned by [`FlagHubSdk::refresh`].
 pub type RefreshFuture<'a> = Pin<Box<dyn Future<Output = RefreshOutcome> + Send + 'a>>;
 
-/// evaluation backend shared by every host of one process.
+/// The plugin's evaluation and refresh backend.
 pub trait FlagHubSdk: Send + Sync + 'static {
     /// evaluate one feature; `None` when the backend has no answer.
     fn evaluate(&self, key: &str, attributes: &FeatureAttributes) -> Option<FeatureEvaluation>;
@@ -50,7 +54,7 @@ pub trait FlagHubSdk: Send + Sync + 'static {
 }
 
 #[derive(Clone, Default)]
-/// inputs for [`FeatureFlags::prepare`].
+/// Settings used to initialize Core's feature-flag plugin.
 pub struct FeatureFlagsConfig {
     /// evaluation backend; `None` leaves only overrides and defaults.
     pub provider: Option<Arc<dyn FlagHubSdk>>,

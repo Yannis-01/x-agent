@@ -17,6 +17,7 @@ use tokio::sync::watch;
 use zeroize::Zeroizing;
 
 mod browser;
+mod enterprise;
 mod plugin;
 
 pub use plugin::{

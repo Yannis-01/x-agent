@@ -31,7 +31,6 @@ dependencies = [
  "getrandom 0.4.3",
  "serde",
  "serde_json",
- "tempfile",
  "time",
  "tokio",
 ]
@@ -40,10 +39,7 @@ dependencies = [
 name = "agent-local-credentials"
 version = "0.1.0"
 dependencies = [
- "core-contracts",
  "rustix",
- "serde",
- "serde_json",
  "thiserror",
  "windows-sys 0.61.2",
  "zeroize",
@@ -632,20 +628,6 @@ name = "codeagent-dev-launcher"
 version = "0.1.0"
 
 [[package]]
-name = "codeagent-feature-flag-runtime"
-version = "0.1.0"
-dependencies = [
- "codeagent-flaghub-sdk",
- "core-contracts",
- "rand 0.9.5",
- "serde_json",
- "sysinfo",
- "tempfile",
- "tokio",
- "tracing",
-]
-
-[[package]]
 name = "codeagent-flaghub-sdk"
 version = "0.1.3"
 source = "git+ssh://git@gitcode.com/liyongqin/FlagHubSDK.git?rev=eaa46c4cdf7422e4f9aca1294cb96881145f47f5#eaa46c4cdf7422e4f9aca1294cb96881145f47f5"
@@ -739,7 +721,7 @@ name = "codeagent-plugin-configuration-and-feature-flags"
 version = "0.1.0"
 dependencies = [
  "agent-runtime-activity",
- "codeagent-feature-flag-runtime",
+ "codeagent-flaghub-sdk",
  "cordis-plugin-sdk",
  "core-contracts",
  "core-services",
@@ -747,15 +729,18 @@ dependencies = [
  "gix-ignore",
  "libc",
  "notify",
+ "rand 0.9.5",
  "rustix",
  "serde",
  "serde_json",
  "serde_path_to_error",
  "serde_yaml",
  "sha2",
+ "sysinfo",
  "tempfile",
  "thiserror",
  "tokio",
+ "tracing",
  "windows-sys 0.61.2",
 ]
 
@@ -831,6 +816,7 @@ dependencies = [
  "core-services",
  "getrandom 0.4.3",
  "hex",
+ "serde",
  "serde_json",
  "sha2",
  "subtle",
@@ -1256,7 +1242,6 @@ dependencies = [
  "agent-local-credentials",
  "axum",
  "bytes",
- "codeagent-feature-flag-runtime",
  "codeagent-plugin-configuration-and-feature-flags",
  "codeagent-plugin-extension-management",
  "codeagent-plugin-session-management",

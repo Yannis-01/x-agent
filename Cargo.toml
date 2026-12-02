@@ -9,7 +9,6 @@ members = [
     "examples/plugins/tools/greet-tool",
     "crates/common/cli-framework",
     "crates/common/cmdline-host",
-    "crates/common/feature-flag-runtime",
     "crates/common/local-credentials",
     "crates/common/plugin-package",
     "crates/common/runtime-activity",

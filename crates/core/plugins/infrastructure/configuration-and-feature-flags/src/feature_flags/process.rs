@@ -18,29 +18,17 @@ use tokio::sync::watch;
 
 const DEFAULT_REFRESH_INTERVAL: Duration = Duration::from_secs(300);
 
-#[derive(Clone, Copy, Default)]
-/// host flavour reported as the `client_type` attribute.
-pub enum ClientType {
-    #[default]
-    /// the interactive terminal client.
-    Cli,
-    /// the headless SDK client.
-    SdkCli,
-}
-
 #[derive(Default)]
 /// process level inputs; environment variables fill the gaps.
 pub struct ProcessOptions {
     /// enterprise backend address, overridden by `FF_API_BASE_URL`.
     pub enterprise_base_url: Option<String>,
-    /// project credential, overridden by `FF_SDK_KEY`.
+    /// Explicit project credential, with `FF_SDK_KEY` as the fallback.
     pub sdk_key: Option<String>,
     /// shared cache file; `None` selects the default path.
     pub cache_path: Option<PathBuf>,
     /// Explicit polling interval. Zero disables polling; `None` uses `FF_ENABLE_AUTO_REFRESH`.
     pub refresh_interval: Option<Duration>,
-    /// host flavour reported as the `client_type` attribute.
-    pub client_type: ClientType,
     /// Host release version reported as the `cli_version` attribute; "unknown" when absent.
     pub cli_version: Option<String>,
 }
@@ -63,7 +51,7 @@ pub fn config_from_process(options: ProcessOptions) -> FeatureFlagsConfig {
     FeatureFlagsConfig {
         provider: Some(Arc::new(Binding(client))),
         process_overrides: process_overrides().clone(),
-        attributes: runtime_attributes(options.client_type, options.cli_version),
+        attributes: runtime_attributes(options.cli_version),
         refresh_interval: options
             .refresh_interval
             .or_else(|| env_enabled("FF_ENABLE_AUTO_REFRESH").then_some(DEFAULT_REFRESH_INTERVAL))
@@ -98,10 +86,7 @@ fn nonempty(value: Option<String>) -> Option<String> {
     value.filter(|value| !value.is_empty())
 }
 
-fn runtime_attributes(
-    default_client: ClientType,
-    cli_version: Option<String>,
-) -> FeatureAttributes {
+fn runtime_attributes(cli_version: Option<String>) -> FeatureAttributes {
     let platform = match env::consts::OS {
         "macos" => "darwin",
         "windows" => "win32",
@@ -120,7 +105,7 @@ fn runtime_attributes(
         _ => "",
     };
     let entry = env_value("CODEAGENT3_ENTRYPOINT").unwrap_or_else(|| "cli3.x".into());
-    let client = client_type(&entry, default_client).to_owned();
+    let client = client_type(&entry).to_owned();
     let version = nonempty(cli_version)
         .or_else(|| nonempty(option_env!("CODEAGENT_CLI_VERSION").map(str::to_owned)))
         .unwrap_or_else(|| "unknown".into());
@@ -145,7 +130,7 @@ fn runtime_attributes(
     .collect()
 }
 
-fn client_type(entry: &str, default: ClientType) -> &str {
+fn client_type(entry: &str) -> &str {
     if env_enabled("GITHUB_ACTIONS") {
         return "github-action";
     }
@@ -158,10 +143,7 @@ fn client_type(entry: &str, default: ClientType) -> &str {
         {
             "remote"
         }
-        _ => match default {
-            ClientType::Cli => "cli",
-            ClientType::SdkCli => "sdk-cli",
-        },
+        _ => "cli",
     }
 }
 

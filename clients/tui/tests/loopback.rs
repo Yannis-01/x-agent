@@ -15,8 +15,6 @@ use std::{
 };
 use tokio::{net::TcpListener, sync::mpsc, time::timeout};
 
-#[path = "loopback/feature_flags.rs"]
-mod feature_flags;
 #[path = "loopback/session_lifecycle.rs"]
 mod session_lifecycle;
 #[path = "loopback/session_recovery.rs"]

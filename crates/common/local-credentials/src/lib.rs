@@ -1,4 +1,4 @@
-//! 短期设备令牌存储和启动器传入的企业身份。
+//! 将客户端的短期设备令牌保存在当前用户的系统凭据库。
 
 use std::{
     env, fmt, io,
@@ -6,9 +6,6 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 use zeroize::Zeroizing;
-
-mod enterprise;
-pub use enterprise::inherited_account_identity;
 
 #[cfg(target_os = "linux")]
 mod linux;

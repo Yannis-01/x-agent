@@ -1,4 +1,4 @@
-use crate::{FeatureFlagsConfig, FlagHubSdk, refresh};
+use super::{FeatureFlagsConfig, FlagHubSdk, refresh};
 use codeagent_flaghub_sdk::{
     attribute_registry::{self, DEPARTMENT, USER_ID, W3_ACCOUNT},
     attribute_store::{Collector, Store},
@@ -95,7 +95,7 @@ impl FeatureFlags {
         (state, refresh)
     }
 
-    ///     /// evaluate with precedence Session > Process > Remote(profile) > rules > default.
+    /// Evaluate with precedence Session > Process > Remote (Profile) > rules > default.
     pub fn evaluate(
         &self,
         key: &str,
@@ -128,7 +128,7 @@ impl FeatureFlags {
             })
     }
 
-    ///     /// register the fallback value returned when no rule answers.
+    /// Register the fallback value returned when no rule answers.
     pub fn register_feature(&self, key: &str, default_value: Value) {
         self.defaults
             .write()
@@ -136,7 +136,7 @@ impl FeatureFlags {
             .insert(key.into(), default_value);
     }
 
-    ///     /// drop the registered fallback.
+    /// Remove the registered fallback.
     pub fn unregister_feature(&self, key: &str) {
         self.defaults
             .write()
@@ -153,7 +153,7 @@ impl FeatureFlags {
         revision
     }
 
-    ///     /// inject an override at one level.
+    /// Inject an override at one level.
     pub fn set_override(&self, key: &str, value: Value, level: OverrideLevel) {
         self.overrides
             .write()
@@ -162,7 +162,7 @@ impl FeatureFlags {
             .insert(key.into(), value);
     }
 
-    ///     /// remove the override at one level.
+    /// Remove the override at one level.
     pub fn clear_override(&self, key: &str, level: OverrideLevel) {
         self.overrides
             .write()
@@ -171,7 +171,7 @@ impl FeatureFlags {
             .remove(key);
     }
 
-    ///     /// the effective injected override, including the profile mapping supplied by the caller.
+    /// Read the effective override, including the Profile mapping supplied by the caller.
     pub fn get_override(
         &self,
         key: &str,

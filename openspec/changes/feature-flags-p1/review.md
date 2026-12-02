@@ -1,5 +1,7 @@
 # 审查记录
 
+以下审查基于收敛为 Core-only 之前的实现。文中 SDK 快照、共享运行时、客户端路径和覆盖结果均对应各轮当时的版本。当前实现与测试入口见 [设计](design.md) 和 [测试任务](../../test-spec/feature-flags-test-spec/test-tasks.md)。
+
 审查范围：工作区未提交修改中 tasks.md `文件:` 行点名的文件；SDK 快照按独立仓 v0.1.1 的提交内容审查。需求权威为本 change 的 specs，设计地图为 design.md，编码契约与扫描项取 RustBot `rust-coding-contract.md`、`audit-checklist.md`、`design-audit-checklist.md`。
 
 ## Round 1 — CHANGES_REQUESTED

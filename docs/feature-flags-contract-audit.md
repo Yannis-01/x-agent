@@ -1,6 +1,6 @@
 # 特性开关契约对照
 
-对照来源为 CodeAgentDesign `bbdbc8f` 的《详细设计-内核-基础设施-附-特性开关SDK》（下称 SDK 篇）、《详细设计-内核-基础设施-04-特性开关》（下称插件篇）和《系统设计-内核-基础设施-特性开关》（下称系统规格）。Core 通过根 `Cargo.toml` 与 `Cargo.lock` 固定独立 SDK 的 `eaa46c4`，包含接口修复 `c8d1ff7` 和第二轮测试。Core 以合并 master 后的 P1 为基线。
+对照来源为 CodeAgentDesign `bbdbc8f` 的《详细设计-内核-基础设施-附-特性开关SDK》（下称 SDK 篇）、《详细设计-内核-基础设施-04-特性开关》（下称插件篇）和《系统设计-内核-基础设施-特性开关》（下称系统规格）。当前 P1 交付 Core 的插件、启动生命周期和公开 Profile 传输。根 `Cargo.toml` 与 `Cargo.lock` 固定独立 SDK 的 `eaa46c4cdf7422e4f9aca1294cb96881145f47f5`，包含接口修复 `c8d1ff7` 和第二轮测试。TUI 和无界面客户端的本地开关能力留待后续交付。
 
 结论列的含义：一致表示签名与行为均按文档实现；等价表示实现形式不同但语义相同；有意差异表示文档字面与实现不同且已在 SDK README 记录理由；待消费方表示条款归属尚未交付的业务插件。
 
@@ -53,7 +53,7 @@
 | §1.2 | OverrideStore set/clear/get_override，Session 大于 Process 大于 Remote | 同上测试逐级验证 | 一致 |
 | §1.3 | AttributeStore 七个方法 | 共享值表支持设置、删除、登录态投影及登出清理。原生 collector unwind 时保留旧值 | 行为对齐，collector 和未知属性签名见冲突 2–3 |
 | §1.3 调用方 | 七项静态属性快照 | `runtime_attributes` 注入八项，多出的 client_type 按系统规格 13 | 一致 |
-| §1.4 | init/destroy 幂等、失败降级、不阻塞启动 | Core 通过 Cordis 代次装配和撤销，客户端用 `ClientFeatureFlags::start/shutdown`；账号切换在发布点检查代次 | 生命周期等价，宿主签名有差异 |
+| §1.4 | init/destroy 幂等、失败降级、不阻塞启动 | `configuration-and-feature-flags/src/feature_flags/` 管理进程内状态及后台刷新。Cordis 装配和撤回服务，账号切换在发布点检查代次 | Core 生命周期等价，宿主签名有差异 |
 | §2、§5 | 无独立 HTTP；配置响应含 feature_flags 映射 | `Profile.feature_flags` 随授权的 Profile 状态返回，使用服务端与 SDK 共享的 `core_wire::profile::ProfileStatus` | 一致 |
 | §4 | FeatureRegistry 注册与注销 | 已发布为第四个类型化 Service；插件测试 | 一致 |
 | §3.1.6.7 | 告警一次性；sdkKey 不写日志 | SDK 刷新层与 API 层各一次性标志；凭据 header 标记 sensitive | 一致 |
@@ -69,13 +69,13 @@
 | 5 | 本地覆写优先、通知可取消、晚注册补发、销毁不清覆写与订阅 | 一致 |
 | 7 | 5 秒超时、双通道鉴权、401 一次性告警、空配置守卫 | 一致 |
 | 8 | 定时刷新默认关闭，5 分钟加一次性 ±10% 抖动 | `FF_ENABLE_AUTO_REFRESH=true` 显式开启，宿主的间隔设置优先 |
-| 9 | 三级读取、原子写、读写失败静默 | 一致 |
-| 10 | 三条初始化路径非阻塞幂等，就绪先于初始化完成 | 一致 |
+| 9 | 三级读取、原子写、读写失败静默 | Core 启动与账号变更均从磁盘预热。固定 SDK 实现原子写及读写失败降级。跨进程客户端缓存验收延期 |
+| 10 | 三条初始化路径非阻塞幂等，就绪先于初始化完成 | Core 入口通过 Cordis 管理刷新，远端请求挂起时服务可就绪。TUI 和无界面客户端启动行为延期 |
 | 11 | 密钥三级链、FF_API_BASE_URL 只影响开关后台 | 一致 |
-| 12 | 登录后重建、无界面退出销毁 | 一致；Core 由代次回收刷新任务，补上了原文标注的 server 侧缺口 |
-| 13 | 11 个属性、collector 降级、client_type/model_id/session_id 语义 | 一致；client_type 作为启动快照等价于 collector |
+| 12 | 登录后重建、无界面退出销毁 | Core 身份插件解析继承身份，并接受受信任宿主的身份事件。Core 在账号变更时重建、在代次撤销时结束刷新。企业登录提供方及无界面退出行为延期 |
+| 13 | 11 个属性、collector 降级、client_type/model_id/session_id 语义 | Core 通过启动环境设置 `client_type`，按请求传入 `model_id` 和 `session_id`，支持 collector 降级。客户端本地属性采集延期 |
 | 14 | 环境变量覆写表懒解析一次，非法 JSON 视为无覆写 | 一致；`invalid_process_overrides_fall_back_to_remote_defaults` 以子进程验证 |
-| US-06/07/08/09/10 | 规则评估、离线缓存、换账号重建、启动不阻塞、程序化接口 | 分别由 `feature_flags_follow_core_startup`、TUI 双进程缓存、无界面挂起刷新、SDK 公共 API 测试覆盖 |
+| US-06/07/08/09/10 | 规则评估、离线缓存、换账号重建、启动不阻塞、程序化接口 | Core 正常启动、Cordis 服务、Profile 与固定 SDK 公共 API 测试覆盖对应 Core 路径 |
 
 ## 文档内部冲突与取舍
 
@@ -96,11 +96,19 @@
 
 接口层再核对后，订阅通过 watch revision 表示快照发布。受信任宿主可借助 `Client::refresh_with_guard` 在 SDK 提交前检查账号代次。此扩展保留既有 `Client::refresh`。
 
-## 接口复核验证
+## Core 验证入口
+
+插件单元和集成测试覆盖类型化求值、启动属性、账号代次和最终发布许可。服务入口测试覆盖离线预热、后台首拉、账号切换、Profile 覆写和 OTLP。Profile 的 SDK 传输回归继续校验原公开接口。实现与测试入口见 [测试任务](../openspec/test-spec/feature-flags-test-spec/test-tasks.md) 和 [插件边界](plugin-boundaries.md#特性开关)。
+
+收敛 Core 范围并合入主线 `03bb394` 后，配置与开关插件、身份与凭据插件及 wire 共通过 121 项 Rust 测试。服务启动与状态、Profile、恢复和 FlagHub OTLP 门控通过 23 项定向测试。用重新构建的 `codeagent-server` 对接独立模拟后台，7 项端到端和 5 项后台契约测试通过。macOS 测试使用 `TMPDIR=/private/tmp`，满足存储层对临时目录路径的校验。
+
+额外执行完整的 `provider_metrics` 测试组时，两项既有制品工具用例在启动时返回 `ENOENT`。主线存储实现以本机不存在的 `/resources/storage` 为扫描起点。FlagHub OTLP 门控用例单独复跑通过。
+
+## 历史接口复核验证（范围收敛前）
 
 默认包版本与注入产品版本的正常入口均完成 Core 定向测试。Cordis 插件、共享运行时、SDK、TUI、无界面客户端、Profile 与 OTLP 回归通过。独立模拟 FlagHub 驱动重新构建的 Core 服务，7 个端到端场景通过。Core 整个被测包集合的行覆盖率低于门槛，P1 源文件与测量细节见 [第二轮测试](../openspec/test-spec/feature-flags-test-spec/gap-report-round-2.md)。
 
-## 初版验证
+## 历史初版验证
 
 SDK 仓：`cargo fmt --check`、`cargo clippy --locked --all-targets -- -D warnings`、`cargo test --locked`（15 个集成测试与 README 示例）、`cargo +1.89.0 check`；`bot-gate run deep` 报告 `status=passed`（exit 0，schema 1.3.3）：fmt/check/clippy/test/doc-test/doc-check/supply-chain/coverage/metric 全部通过，行覆盖 94.7%，miri 与 sanitizer 通过，valgrind 按平台跳过。
 

@@ -1,4 +1,4 @@
-use crate::{FlagHubSdk, RefreshOutcome};
+use super::{FlagHubSdk, RefreshOutcome};
 use core_contracts::identity::AccountIdentity;
 use std::{future::pending, sync::Arc, time::Duration};
 use tokio::{sync::watch, time::sleep};

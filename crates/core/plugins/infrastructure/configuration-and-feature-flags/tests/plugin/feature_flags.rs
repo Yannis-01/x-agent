@@ -1,4 +1,3 @@
-use codeagent_feature_flag_runtime::FeatureFlags;
 use codeagent_plugin_configuration_and_feature_flags::{
     ConfigManager, FeatureFlagsPlugin, ProfilePlugin, PublishedProfile, UpdatePolicy,
     feature_flags::{FeatureFlagsConfig, FlagHubSdk, RefreshFuture, RefreshOutcome},
@@ -570,35 +569,4 @@ async fn account_changes_retry_the_full_refresh_until_a_snapshot_is_confirmed() 
     assert_eq!(scheduled.auth_token.as_deref(), Some("fixture"));
     flags.dispose().await.unwrap();
     identity.dispose().await.unwrap();
-}
-
-#[tokio::test]
-async fn account_update_before_first_poll_uses_new_credential_and_full_reload() {
-    let (account, view) = watch::channel(AccountIdentity::new(
-        "old".into(),
-        String::new(),
-        Some("old-fixture-token".into()),
-    ));
-    let (refreshes, mut calls) = mpsc::unbounded_channel();
-    let (_flags, refresh) = FeatureFlags::prepare(
-        &FeatureFlagsConfig {
-            provider: Some(Arc::new(Scripted { refreshes })),
-            ..Default::default()
-        },
-        Some(view),
-    );
-    account.send_replace(AccountIdentity::new(
-        "new".into(),
-        String::new(),
-        Some("new-fixture-token".into()),
-    ));
-    let refresh = tokio::spawn(refresh.unwrap());
-    let first = tokio::time::timeout(Duration::from_secs(1), calls.recv())
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(first.auth_token.as_deref(), Some("new-fixture-token"));
-    assert!(first.account_changed);
-    refresh.abort();
-    assert!(refresh.await.unwrap_err().is_cancelled());
 }

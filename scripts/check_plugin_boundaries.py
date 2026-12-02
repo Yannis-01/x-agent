@@ -168,6 +168,7 @@ CORDIS_REPOSITORY = "ssh://git@atomgit.com/rit-cac/CodeAgent-Cordis.git"
 CORDIS_PACKAGES = {"cordis-rs", "cordis-plugin-sdk", "cordis-loader"}
 FLAGHUB_REPOSITORY = "ssh://git@gitcode.com/liyongqin/FlagHubSDK.git"
 FLAGHUB_PACKAGE = "codeagent-flaghub-sdk"
+FLAGHUB_OWNER = Path("crates/core/plugins/infrastructure/configuration-and-feature-flags")
 FORBIDDEN_TOOL_ABSTRACTIONS = {
     "SearchBackend": "Glob/Grep must consume SubprocessExecutor directly",
 }
@@ -242,12 +243,14 @@ def dependency_problems(root, location, name, dependency, base):
         problems.append(f"{location}: wire DTOs only depend on serde and serde_json (found {package})")
     layer = layer_of(location)
     if package == FLAGHUB_PACKAGE:
+        if location != FLAGHUB_OWNER:
+            return problems + [f"{location}: only {FLAGHUB_OWNER} may depend on {FLAGHUB_PACKAGE}"]
         if not isinstance(dependency, dict) or dependency.get("git", "").rstrip("/") != FLAGHUB_REPOSITORY:
             return problems + [f"{location}: dependency {name} must come from the FlagHubSDK repository"]
         revision = dependency.get("rev", "")
         if not re.fullmatch(r"[0-9a-f]{40}", revision) or "branch" in dependency or "tag" in dependency:
             return problems + [f"{location}: dependency {name} must use a full commit SHA as its rev"]
-        destination, target_layer = Path("FlagHubSDK") / package, "common"
+        return problems
     elif not isinstance(dependency, dict):
         return problems
     elif "git" in dependency:

@@ -1,12 +1,7 @@
 //! YAML Profile, configuration publications, and feature flag evaluation.
 #![doc = include_str!("../README.md")]
 
-pub mod feature_flags {
-    pub use codeagent_feature_flag_runtime::{
-        FeatureFlagsConfig, FlagHubSdk, LOG_TARGET, ProcessOptions, RefreshFuture, RefreshOutcome,
-        config_from_process, process_overrides,
-    };
-}
+pub mod feature_flags;
 mod manager;
 mod plugin;
 mod publication;

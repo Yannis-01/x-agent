@@ -16,10 +16,7 @@ mod stream;
 
 use command::{Command, Startup};
 use core_contracts::SessionId;
-use core_sdk::{
-    Client, ClientError,
-    feature_flags::{ClientFeatureFlags, ClientType},
-};
+use core_sdk::{Client, ClientError};
 use product_update::{POLL_INTERVAL, Updates, background_check_with_admission};
 use screen::Screen;
 use std::{
@@ -36,11 +33,6 @@ use tokio::{
 };
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
-
-const PRODUCT_VERSION: &str = match option_env!("CODEAGENT3_VERSION") {
-    Some(version) => version,
-    None => env!("CARGO_PKG_VERSION"),
-};
 
 const INPUT_HELP: &str = "输入文字以提交。/status 查看状态，/cancel <Turn ID> 取消，\n\
 /resume <Turn ID> 恢复，/message <消息 ID> 读取答复，/quit 退出。\n\
@@ -88,18 +80,6 @@ async fn run(args: &[String]) -> Result<ExitCode> {
         return Ok(ExitCode::SUCCESS);
     }
     let client = stream::connect_ordinary(address).await?;
-    let flags = ClientFeatureFlags::start(ClientType::Cli, PRODUCT_VERSION);
-    let result = run_session(startup, address, client, &flags).await;
-    flags.shutdown().await;
-    result
-}
-
-async fn run_session(
-    startup: Startup,
-    address: SocketAddr,
-    client: Client,
-    flags: &ClientFeatureFlags,
-) -> Result<ExitCode> {
     let mut input = read_input();
     let mut terminal = io::stdout();
     let mut product_updates = Updates::default();
@@ -115,7 +95,6 @@ async fn run_session(
         Startup::Open(session) => session,
         Startup::Help | Startup::Maintenance => unreachable!(),
     };
-    flags.set_session(&session);
     let mut screen = Screen::new(session.clone(), terminal);
     screen.line(&format!("会话 {}", screen::safe_line(session.as_str())))?;
     let resumed = match follower.open(&session).await {

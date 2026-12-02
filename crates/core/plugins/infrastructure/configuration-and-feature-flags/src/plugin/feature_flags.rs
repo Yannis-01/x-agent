@@ -1,7 +1,6 @@
 //! Cordis publication and generation-owned FlagHub refresh.
 
-use crate::feature_flags::FeatureFlagsConfig;
-use codeagent_feature_flag_runtime::FeatureFlags;
+use crate::feature_flags::{FeatureFlags, FeatureFlagsConfig};
 use cordis_plugin_sdk::{
     GenerationCancellation, InjectSpec, Plugin, PluginRunContext, ResourceError, Service,
 };

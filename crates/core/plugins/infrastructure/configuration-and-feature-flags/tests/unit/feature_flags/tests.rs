@@ -1,9 +1,70 @@
-use codeagent_feature_flag_runtime::{FeatureFlags, ProcessOptions, config_from_process};
+use super::{
+    FeatureFlags, FeatureFlagsConfig, FlagHubSdk, ProcessOptions, RefreshFuture, RefreshOutcome,
+    config_from_process,
+};
 use core_contracts::feature_flags::{
     FeatureAttributes, FeatureEvaluation, FeatureSource, FeatureValueType,
 };
+use core_contracts::identity::AccountIdentity;
 use serde_json::json;
-use std::fs;
+use std::{fs, sync::Arc, time::Duration};
+use tokio::sync::{mpsc, watch};
+
+struct RecordRefresh(mpsc::UnboundedSender<(Option<String>, bool)>);
+
+impl FlagHubSdk for RecordRefresh {
+    fn evaluate(&self, _: &str, _: &FeatureAttributes) -> Option<FeatureEvaluation> {
+        None
+    }
+
+    fn has_snapshot(&self) -> bool {
+        false
+    }
+
+    fn refresh<'a>(
+        &'a self,
+        auth_token: Option<&'a str>,
+        account_changed: bool,
+    ) -> RefreshFuture<'a> {
+        Box::pin(async move {
+            self.0
+                .send((auth_token.map(str::to_owned), account_changed))
+                .unwrap();
+            RefreshOutcome::Unchanged
+        })
+    }
+}
+
+#[tokio::test]
+async fn account_update_before_first_poll_uses_new_credential_and_full_reload() {
+    let (account, view) = watch::channel(AccountIdentity::new(
+        "old".into(),
+        String::new(),
+        Some("old-fixture-token".into()),
+    ));
+    let (refreshes, mut calls) = mpsc::unbounded_channel();
+    let (_flags, refresh) = FeatureFlags::prepare(
+        &FeatureFlagsConfig {
+            provider: Some(Arc::new(RecordRefresh(refreshes))),
+            ..Default::default()
+        },
+        Some(view),
+    );
+    account.send_replace(AccountIdentity::new(
+        "new".into(),
+        String::new(),
+        Some("new-fixture-token".into()),
+    ));
+    let refresh = tokio::spawn(refresh.unwrap());
+    let (auth_token, account_changed) = tokio::time::timeout(Duration::from_secs(1), calls.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(auth_token.as_deref(), Some("new-fixture-token"));
+    assert!(account_changed);
+    refresh.abort();
+    assert!(refresh.await.unwrap_err().is_cancelled());
+}
 
 #[test]
 fn malformed_remote_value_does_not_enable_a_registered_flag() {

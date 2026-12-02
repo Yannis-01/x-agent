@@ -9,6 +9,13 @@ use tokio::sync::watch;
 
 pub struct AccountIdentityPlugin;
 
+impl AccountIdentityPlugin {
+    /// Read the initial account supplied by the trusted launcher and its user cache.
+    pub fn inherited_identity() -> AccountIdentity {
+        crate::enterprise::inherited_identity()
+    }
+}
+
 pub struct AccountIdentityPublisher {
     account: watch::Sender<AccountIdentity>,
     cancellation: GenerationCancellation,

@@ -17,7 +17,6 @@ use crate::{
     turn_runner::{TurnContextPlugin, TurnContextService},
     turns::{TurnAdmissionPlugin, TurnAdmissionService},
 };
-use agent_local_credentials::inherited_account_identity;
 use codeagent_plugin_agent_runtime::application::{AppPlugin, AppService};
 use codeagent_plugin_agent_runtime::recovery::{RecoveryPlugin, RecoveryService};
 use codeagent_plugin_configuration_and_feature_flags::{
@@ -59,7 +58,7 @@ pub(super) async fn mount(
     runtime
         .mount_service::<_, AccountIdentityPublisher>(
             AccountIdentityPlugin,
-            inherited_account_identity(),
+            AccountIdentityPlugin::inherited_identity(),
         )
         .await?;
     runtime

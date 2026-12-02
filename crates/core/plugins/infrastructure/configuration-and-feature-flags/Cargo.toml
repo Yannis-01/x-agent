@@ -24,8 +24,11 @@
 [ "dependencies"."core-contracts" ]
 "path" = "../../../contracts/core-contracts"
 
-[ "dependencies"."codeagent-feature-flag-runtime" ]
-"path" = "../../../../common/feature-flag-runtime"
+[ "dependencies"."codeagent-flaghub-sdk" ]
+"workspace" = true
+
+[ "dependencies"."rand" ]
+"version" = "0.9"
 
 [ "dependencies"."serde" ]
 "version" = "1"
@@ -46,9 +49,17 @@
 [ "dependencies"."thiserror" ]
 "version" = "2"
 
+[ "dependencies"."sysinfo" ]
+"version" = "0.37"
+"default-features" = false
+"features" = ["system"]
+
 [ "dependencies"."tokio" ]
 "version" = "1"
 "features" = ["sync", "rt", "time", "macros"]
+
+[ "dependencies"."tracing" ]
+"version" = "0.1"
 
 [ "dependencies"."cordis-plugin-sdk" ]
 "workspace" = true

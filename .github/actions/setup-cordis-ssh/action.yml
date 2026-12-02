@@ -9,6 +9,9 @@ inputs:
   flaghub-ssh-key:
     description: Read-only FlagHubSDK deploy key when the Cordis key lacks access
     required: false
+  check-flaghub:
+    description: Probe FlagHubSDK access for a job resolving Core dependencies
+    default: 'true'
 runs:
   using: composite
   steps:
@@ -18,9 +21,15 @@ runs:
           ${{ inputs.ssh-key }}
           ${{ inputs.flaghub-ssh-key }}
     - shell: bash
+      env:
+        CHECK_FLAGHUB: ${{ inputs.check-flaghub }}
       run: |
         set -euo pipefail
         export GIT_SSH_COMMAND="ssh -o StrictHostKeyChecking=accept-new"
         echo "CARGO_NET_GIT_FETCH_WITH_CLI=true" >> "$GITHUB_ENV"
         echo "GIT_SSH_COMMAND=$GIT_SSH_COMMAND" >> "$GITHUB_ENV"
-        bash .ci/check-git-dependencies.sh
+        if [[ "$CHECK_FLAGHUB" == "true" ]]; then
+          bash .ci/check-git-dependencies.sh
+        else
+          bash .ci/check-git-dependencies.sh cordis-rs
+        fi

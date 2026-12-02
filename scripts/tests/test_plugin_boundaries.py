@@ -409,7 +409,7 @@ class PluginBoundaries(unittest.TestCase):
                                 for item in CHECKER.check_boundaries(root)), replaced)
 
     def test_only_flaghub_package_can_use_its_repository_at_a_full_revision(self):
-        root = self.fixture('flags = { workspace=true }', owner="crates/common/consumer")
+        root = self.fixture('flags = { workspace=true }', owner=str(CHECKER.FLAGHUB_OWNER))
         manifest = root / "Cargo.toml"
         original = manifest.read_text(encoding="utf-8")
         source = 'git="ssh://git@gitcode.com/liyongqin/FlagHubSDK.git"'
@@ -435,7 +435,7 @@ class PluginBoundaries(unittest.TestCase):
                     self.assertTrue(any(expected in problem for problem in problems), problems)
 
     def test_flaghub_sdk_cannot_replace_the_pinned_checkout(self):
-        root = self.fixture('codeagent-flaghub-sdk = { workspace=true }', owner="crates/common/consumer")
+        root = self.fixture('codeagent-flaghub-sdk = { workspace=true }', owner=str(CHECKER.FLAGHUB_OWNER))
         replacement = root / "replacement"
         (replacement / "src").mkdir(parents=True)
         (replacement / "src/lib.rs").write_text("", encoding="utf-8")
@@ -451,6 +451,19 @@ class PluginBoundaries(unittest.TestCase):
             )
         self.assertTrue(any("FlagHubSDK cannot use a patched source" in problem
                             for problem in CHECKER.check_boundaries(root)))
+
+    def test_flaghub_sdk_is_owned_by_configuration_plugin(self):
+        for owner in ("crates/common/consumer", "crates/core/contracts/core-sdk", "clients/example"):
+            with self.subTest(owner=owner):
+                root = self.fixture('codeagent-flaghub-sdk = { workspace=true }', owner=owner)
+                with (root / "Cargo.toml").open("a", encoding="utf-8") as output:
+                    output.write(
+                        '\n[workspace.dependencies]\n'
+                        'codeagent-flaghub-sdk = { git="ssh://git@gitcode.com/liyongqin/FlagHubSDK.git", '
+                        'rev="eaa46c4cdf7422e4f9aca1294cb96881145f47f5" }\n'
+                    )
+                self.assertTrue(any(str(CHECKER.FLAGHUB_OWNER) + " may depend on" in problem
+                                    for problem in CHECKER.check_boundaries(root)))
 
     def test_client_cannot_depend_on_the_cordis_repository(self):
         root = self.fixture('cordis-rs = { workspace=true }', owner="clients/example")

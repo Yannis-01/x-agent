@@ -1,7 +1,7 @@
 
 ## 1. 契约与进程运行时
 
-文件: `crates/core/contracts/core-contracts/src/feature_flags.rs`（依据 `插件篇:662-671`、`插件篇:692-702`）、`crates/core/contracts/core-services/src/base/feature_flags.rs`（依据 `插件篇:629-752`、`插件篇:753-840`、`插件篇:867-903`）、`crates/core/contracts/core-contracts/src/identity.rs`、`crates/core/contracts/core-services/src/base/identity.rs`（依据 `系统规格:259-266`）、`crates/common/local-credentials/src/enterprise.rs`、`crates/core/plugins/infrastructure/identity-and-credentials/src/plugin/account.rs`（依据 `系统规格:268-281`）、`crates/common/feature-flag-runtime/src/lib.rs`、`state.rs`（依据 `插件篇:233-260`、`插件篇:692-752`）、`process.rs`（依据 `系统规格:252-258`、`插件篇:995-1035`）、`refresh.rs`（依据 `插件篇:440-453`、`系统规格:319-335`）、`apps/server/tests/feature_flags.rs`
+文件 `crates/core/contracts/core-contracts/src/feature_flags.rs`（依据 `插件篇:662-671`、`插件篇:692-702`）、`crates/core/contracts/core-services/src/base/feature_flags.rs`（依据 `插件篇:629-752`、`插件篇:753-840`、`插件篇:867-903`）、`crates/core/contracts/core-contracts/src/identity.rs`、`crates/core/contracts/core-services/src/base/identity.rs`（依据 `系统规格:259-266`）、`crates/core/plugins/infrastructure/identity-and-credentials/src/enterprise.rs`、`crates/core/plugins/infrastructure/identity-and-credentials/src/plugin/account.rs`（依据 `系统规格:268-281`）、`crates/core/plugins/infrastructure/configuration-and-feature-flags/src/feature_flags.rs` 及其子模块 `state.rs`（依据 `插件篇:233-260`、`插件篇:692-752`）、`process.rs`（依据 `系统规格:252-258`、`插件篇:995-1035`）、`refresh.rs`（依据 `插件篇:440-453`、`系统规格:319-335`）、`apps/server/tests/feature_flags.rs`。
 
 - [x] 1.1 Write tests for Core startup, account switch and evaluation chain — anchor: apps/server/tests/feature_flags.rs::feature_flags_follow_core_startup_and_account_changes
 - [x] 1.2 Implement shared evaluation data types — anchor: crates/core/contracts/core-contracts/src/feature_flags.rs::FeatureEvaluation ← 插件篇:662-671::EvalResult
@@ -9,13 +9,13 @@
 - [x] 1.4 Implement OverrideStore and AttributeStore traits — anchor: crates/core/contracts/core-services/src/base/feature_flags.rs::OverrideBackend ← 插件篇:692-752::OverrideStore
 - [x] 1.5 Implement FeatureRegistry — anchor: crates/core/contracts/core-services/src/base/feature_flags.rs::FeatureRegistry ← 插件篇:867-883::FeatureRegistry
 - [x] 1.6 Implement account identity and watch — anchor: crates/core/contracts/core-contracts/src/identity.rs::AccountIdentity ← 系统规格:259-266::功能特性 12
-- [x] 1.7 Implement inherited enterprise identity — anchor: crates/common/local-credentials/src/enterprise.rs::inherited_account_identity ← 插件篇:1013-1014::w3Account/department
-- [x] 1.8 Implement process runtime state and evaluation chain — anchor: crates/common/feature-flag-runtime/src/state.rs::FeatureFlags::evaluate ← 插件篇:233-260::评估优先级链
-- [x] 1.9 Implement environment parsing and runtime attributes — anchor: crates/common/feature-flag-runtime/src/process.rs::config_from_process ← 系统规格:252-258::功能特性 11
-- [x] 1.10 Implement refresh loop with account rebuild — anchor: crates/common/feature-flag-runtime/src/refresh.rs::run ← 插件篇:440-453::配置刷新与登录重建流程
-- [x] 1.11 Bind FlagHubSDK client — anchor: crates/common/feature-flag-runtime/src/process.rs::Binding ← SDK 篇:10.6::SDK 主入口 API
-- [x] 1.12 Write tests for startup polling configuration and for account-gated publication — anchor: crates/common/feature-flag-runtime/tests
-- [x] 1.13 Implement explicit polling configuration and guard SDK publication against account changes — anchor: crates/common/feature-flag-runtime/src/process.rs::config_from_process ← 系统规格:226–230,259–266
+- [x] 1.7 Implement inherited enterprise identity — anchor: crates/core/plugins/infrastructure/identity-and-credentials/src/plugin/account.rs::AccountIdentityPlugin::inherited_identity ← 插件篇:1013-1014::w3Account/department
+- [x] 1.8 Implement process runtime state and evaluation chain — anchor: crates/core/plugins/infrastructure/configuration-and-feature-flags/src/feature_flags/state.rs::FeatureFlags::evaluate ← 插件篇:233-260::评估优先级链
+- [x] 1.9 Implement environment parsing and runtime attributes — anchor: crates/core/plugins/infrastructure/configuration-and-feature-flags/src/feature_flags/process.rs::config_from_process ← 系统规格:252-258::功能特性 11
+- [x] 1.10 Implement refresh loop with account rebuild — anchor: crates/core/plugins/infrastructure/configuration-and-feature-flags/src/feature_flags/refresh.rs::run ← 插件篇:440-453::配置刷新与登录重建流程
+- [x] 1.11 Bind FlagHubSDK client — anchor: crates/core/plugins/infrastructure/configuration-and-feature-flags/src/feature_flags/process.rs::Binding ← SDK 篇:10.6::SDK 主入口 API
+- [x] 1.12 Write tests for startup polling configuration and account-gated publication — anchors: crates/core/plugins/infrastructure/configuration-and-feature-flags/tests/feature_flag_process.rs, crates/core/plugins/infrastructure/configuration-and-feature-flags/tests/flaghub_publication.rs
+- [x] 1.13 Implement explicit polling configuration and guard SDK publication against account changes — anchors: crates/core/plugins/infrastructure/configuration-and-feature-flags/src/feature_flags/process.rs::config_from_process, crates/core/plugins/infrastructure/configuration-and-feature-flags/src/feature_flags/refresh.rs::run ← 系统规格:226–230,259–266
 
 ## 2. Cordis 插件与装配
 
@@ -32,27 +32,23 @@
 - [x] 2.9 Mount plugin and expose identity publisher — anchor: crates/core/bootstrap/src/service/runtime_plugins.rs::mount ← 插件篇:841-856::init 入口
 - [x] 2.10 Expose feature_flags in Profile status — anchor: crates/core/bootstrap/src/service/hot_profile.rs::view ← 插件篇:904-910::后台查询接口
 - [x] 2.11 Write tests for identity attribute mutation, logout and collector unwind — anchor: crates/core/plugins/infrastructure/configuration-and-feature-flags/tests/plugin/feature_flags.rs
-- [x] 2.12 Implement shared attribute table semantics and collector isolation — anchor: crates/common/feature-flag-runtime/src/state.rs::FeatureFlags ← 插件篇:755–828::AttributeStore
+- [x] 2.12 Implement shared attribute table semantics and collector isolation — anchor: crates/core/plugins/infrastructure/configuration-and-feature-flags/src/feature_flags/state.rs::FeatureFlags ← 插件篇:755–828::AttributeStore
 
-## 3. 客户端运行时
+## 3. Core 启动属性
 
-文件: `crates/core/contracts/core-sdk/src/feature_flags.rs`（依据 `系统规格:243-251`、`系统规格:259-266`）、`crates/core/contracts/core-sdk/src/bin/codeagent-client.rs`、`clients/tui/src/main.rs`（依据 `系统规格:243-251`）、`clients/tui/tests/loopback/feature_flags.rs`、`crates/core/contracts/core-sdk/tests/loopback/feature_flags.rs`
+文件 `crates/core/bootstrap/src/service/runtime_plugins.rs`、`crates/core/plugins/infrastructure/configuration-and-feature-flags/src/feature_flags/process.rs`、`apps/server/tests/feature_flags.rs`、`crates/core/plugins/infrastructure/configuration-and-feature-flags/tests/feature_flag_process.rs`。
 
-- [x] 3.1 Write tests for terminal and Core sharing the disk cache — anchor: clients/tui/tests/loopback/feature_flags.rs::terminal_and_core_refresh_independently_and_share_the_disk_cache
-- [x] 3.2 Write tests for headless command with pending refresh — anchor: crates/core/contracts/core-sdk/tests/loopback/feature_flags.rs::headless_command_finishes_while_flaghub_refresh_is_pending
-- [x] 3.3 Implement process-wide client runtime — anchor: crates/core/contracts/core-sdk/src/feature_flags.rs::ClientFeatureFlags::start ← 系统规格:243-251::功能特性 10
-- [x] 3.4 Implement identity publication and shutdown — anchor: crates/core/contracts/core-sdk/src/feature_flags.rs::ClientFeatureFlags::shutdown ← 系统规格:259-266::功能特性 12
-- [x] 3.5 Wire headless and TUI entry points — anchor: clients/tui/src/main.rs::run ← 系统规格:243-251::三条初始化路径
-- [x] 3.6 Verify version targeting with a different product version — anchor: apps/server/tests/feature_flags.rs::feature_flags_follow_core_startup_and_account_changes
-- [x] 3.7 Implement product-version selection across Core, TUI and headless — anchor: clients/tui/src/main.rs::run ← 插件篇:1011::cli_version
+- [x] 3.1 Verify version targeting with a different product version — anchor: apps/server/tests/feature_flags.rs::feature_flags_follow_core_startup_and_account_changes
+- [x] 3.2 Implement product-version selection in Core — anchor: crates/core/bootstrap/src/service/runtime_plugins.rs::mount ← 插件篇:1011::cli_version
+- [x] 3.3 Verify Core launcher attribute mapping — anchor: crates/core/plugins/infrastructure/configuration-and-feature-flags/tests/feature_flag_process.rs::client_type_maps_launcher_environment_for_core
 
-## 4. 观测门控、SDK 快照与文档
+## 4. 观测门控、SDK 依赖与文档
 
 文件: `crates/core/bootstrap/src/observability.rs`（依据 `插件篇:1028`、`插件篇:925-930`）、`apps/server/tests/model_stream_signals/provider_metrics.rs`、根 `Cargo.toml` 和 `Cargo.lock`（依据 `SDK 篇:38-113`）、`docs/plugin-boundaries.md`、`docs/feature-flags-contract-audit.md`（依据 `插件篇:976-983`）
 
 - [x] 4.1 Write test for OTLP traffic gate — anchor: apps/server/tests/model_stream_signals/provider_metrics.rs::flaghub_configuration_controls_otlp_on_the_normal_server_entry
 - [x] 4.2 Implement traffic gate reading the flag — anchor: crates/core/bootstrap/src/observability.rs::TrafficGate::disabled ← 插件篇:1028::DISABLE_NONESSENTIAL_TRAFFIC
-- [x] 4.3 引入 FlagHubSDK v0.1.3 兼容提交 — anchor: Cargo.toml::codeagent-flaghub-sdk
+- [x] 4.3 引入独立 FlagHubSDK 仓固定提交 `eaa46c4cdf7422e4f9aca1294cb96881145f47f5` — anchor: Cargo.toml::codeagent-flaghub-sdk
 - [x] 4.4 Document boundaries and contract audit — anchor: docs/feature-flags-contract-audit.md
 - [x] 4.5 Write SDK regressions for explicit timeout, oversized 401, saved-group parity and a denied publication — anchor: 独立 FlagHubSDK 仓 tests/
 - [x] 4.6 Implement SDK fixes at the standalone source and pin the fixed revision in Core — anchor: Cargo.lock::codeagent-flaghub-sdk ← SDK 篇:484–499,664–693,1254

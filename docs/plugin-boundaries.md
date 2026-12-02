@@ -30,7 +30,6 @@ crates/
     runtime-health/                  # 健康窗口与熔断
     plugin-package/                  # 有界验签，私有字段保护验签结果
     local-credentials/        # 本机系统凭据基础设施
-    feature-flag-runtime/            # Core 与客户端共用的进程内求值、覆写和刷新任务
 contracts/                          # Proto、Schema、冻结的逻辑插件清单
 profiles/                           # 已有 Profile 解析器可读取的 MVP 配置
 tests/                             # 工作区验收入口说明；实际 Rust 测试随 crate
@@ -132,21 +131,23 @@ bootstrap 暂时仍包含已有 HTTP 路由和宿主适配；本次把入口与�
 
 ### 特性开关
 
-`configuration_and_feature_flags` 发布 `FeatureFlagSdk`、`OverrideStore`、`AttributeStore` 和 `FeatureRegistry` 四个类型化服务。业务插件从 Cordis 声明并取得需要的服务。查值依次使用会话覆写、进程覆写、远程配置覆写、FlagHub 本地评估和默认值。`FeatureRegistry` 为未传入默认值的评估声明兜底值，`get_feature_value` 使用调用方提供的默认值。Profile 的 `feature_flags` 映射作为远程配置覆写，并随授权的 Profile 状态响应返回。热更新时显式提交该字段会替换整张映射，提交空映射可清除覆写。已接受的映射跨服务重启保留。在同一进程并发服务多个请求时，调用方通过 `get_feature_value_with` 传递当前请求的会话、模型及客户端属性。
+`configuration_and_feature_flags` 发布 `FeatureFlagSdk`、`OverrideStore`、`AttributeStore` 和 `FeatureRegistry` 四个类型化服务。插件内的 `src/feature_flags/` 负责进程配置、求值及刷新，`src/plugin/feature_flags.rs` 负责 Cordis 装配。业务插件从 Cordis 声明并取得需要的服务。查值依次使用会话覆写、进程覆写、远程配置覆写、FlagHub 本地评估和默认值。`FeatureRegistry` 为未传入默认值的评估声明兜底值，`get_feature_value` 使用调用方提供的默认值。Profile 的 `feature_flags` 映射作为远程配置覆写，并随授权的 Profile 状态响应返回。热更新时显式提交该字段会替换整张映射，提交空映射可清除覆写。已接受的映射跨服务重启保留。在同一进程并发服务多个请求时，调用方通过 `get_feature_value_with` 传递当前请求的会话、模型及客户端属性。
 
-Core、TUI 和无界面入口启动时分别预热 `~/.cac/feature-flag-cache.json`，各自维护内存快照并异步拉取。Core 的刷新任务归 Cordis 代次管理，客户端重复初始化时复用当前实例，最后一个句柄退出时停止刷新任务。`FF_ENABLE_AUTO_REFRESH=true` 开启每 5 分钟的轮询，并在启动时附加一次固定抖动。宿主读取 `FF_API_BASE_URL`、`FF_SDK_KEY` 和 `CODEAGENT3_INTERNAL_FC_OVERRIDES`，配置后的 FlagHub 请求先查版本再拉配置。账号发布服务读取启动器传入的初始企业身份，并接受受信任宿主发布的登录、续期和退出事件。身份变更会取消在途拉取，从共享缓存重新预热，再以当前身份拉取完整配置。旧身份响应在发布前重新检查账号代次。OTLP 导出器通过 `DISABLE_NONESSENTIAL_TRAFFIC` 消费评估结果。
+Core 启动时预热 `~/.cac/feature-flag-cache.json`，随后异步拉取。刷新任务归 Cordis 代次管理。`FF_ENABLE_AUTO_REFRESH=true` 开启轮询，默认周期为 5 分钟加一次性固定抖动。宿主读取 `FF_API_BASE_URL`、`FF_SDK_KEY` 和 `CODEAGENT3_INTERNAL_FC_OVERRIDES`。常规 FlagHub 请求先查版本再拉配置。身份与凭据插件通过 `AccountIdentityPlugin::inherited_identity()` 提供启动器传入的初始企业身份，并接受受信任宿主发布的登录、续期和退出事件。身份变更会取消在途拉取，从磁盘缓存重新预热，再以当前身份拉取完整配置。响应在写入内存与磁盘前检查账号代次。OTLP 导出器通过 `DISABLE_NONESSENTIAL_TRAFFIC` 消费评估结果。
+
+TUI 和无界面客户端的本地开关实例、会话属性采集、启动与退出生命周期及跨进程缓存验收留待后续交付。
 
 入口通过 `FlagHubSdk` 绑定独立 FlagHubSDK 仓。根 `Cargo.toml` 固定完整 Git 提交，`Cargo.lock` 记录锁定结果。升级 SDK 时一并更新这两处。开发和 CI 使用的 SSH 身份需要对 SDK 仓有读权限。GitHub Actions 可以通过 `FLAGHUB_SSH_KEY` 加载单独的只读密钥。企业登录宿主可在启动服务前取得 `LocalService::account_identity_publisher`，在服务运行期间发布身份变化。与两份详细设计的逐项对照见 [特性开关契约对照](feature-flags-contract-audit.md)。
 
 Profile 管理响应的 Rust DTO 由 `core-wire::profile` 定义，服务端和 SDK 共用这些类型。SDK 继续从原公开路径导出已有的响应类型。
 
-以下命令覆盖 SDK、插件生命周期和真实应用入口。
+以下命令覆盖插件生命周期、Core 启动和公开 Profile 协议。
 
 ```sh
-cargo test --locked -p codeagent-feature-flag-runtime -p codeagent-plugin-configuration-and-feature-flags
+cargo test --locked -p codeagent-plugin-configuration-and-feature-flags
 cargo test --locked -p codeagent-core --test feature_flags
 cargo test --locked -p codeagent-core --test local_service feature_flag_profile_updates
-cargo test --locked -p agent-client-tui -p core-sdk --test loopback feature_flags::
+cargo test --locked -p core-sdk --test transport_contract profile_operator_confirms_the_original_command_and_pins_the_listener
 cargo test --locked -p codeagent-core --test model_stream_signals flaghub_configuration_controls_otlp
 ```
 

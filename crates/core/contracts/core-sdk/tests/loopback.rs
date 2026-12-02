@@ -11,9 +11,6 @@ use std::{
 };
 use tokio::{net::TcpListener, task::JoinHandle};
 
-#[path = "loopback/feature_flags.rs"]
-mod feature_flags;
-
 struct TestServer {
     address: SocketAddr,
     store: SqliteStore,
