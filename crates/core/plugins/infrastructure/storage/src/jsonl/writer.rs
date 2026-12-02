@@ -113,6 +113,11 @@ impl Writer {
         Ok(receiver)
     }
 
+    #[cfg(test)]
+    pub(super) fn is_closing(&self) -> bool {
+        lock(&self.dispatch).closing
+    }
+
     pub(super) fn read(
         &self,
         gate: &Arc<OperationGate>,
