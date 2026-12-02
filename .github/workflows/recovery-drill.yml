@@ -29,6 +29,9 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup-cordis-ssh
+        with:
+          ssh-key: ${{ secrets.CORDIS_SSH_KEY }}
       - run: rustup update stable --no-self-update
       - name: Restore the service and validate attachment cleanup
         env:
@@ -37,8 +40,8 @@ jobs:
           CODEAGENT_ABRUPT_RECOVERY_EVIDENCE: ${{ runner.temp }}/abrupt-wal-recovery.json
           CODEAGENT_MISSING_WAL_RECOVERY_EVIDENCE: ${{ runner.temp }}/missing-wal-segment-recovery.json
         run: |
-          cargo +stable test --locked -p agent-server --test backup_recovery --test attachment_gc_recovery
-          cargo +stable test --locked -p agent-server --lib recovery_drill_replays_fts5_attachments_gc_and_events_from_one_damaged_primary
+          cargo +stable test --locked -p codeagent-core --test backup_recovery --test attachment_gc_recovery
+          cargo +stable test --locked -p codeagent-core --lib recovery_drill_replays_fts5_attachments_gc_and_events_from_one_damaged_primary
           test -s "$CODEAGENT_RECOVERY_EVIDENCE"
           test -s "$CODEAGENT_RECOVERY_DATA_EVIDENCE"
           test -s "$CODEAGENT_ABRUPT_RECOVERY_EVIDENCE"
@@ -62,6 +65,9 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup-cordis-ssh
+        with:
+          ssh-key: ${{ secrets.CORDIS_SSH_KEY }}
       - run: rustup update stable --no-self-update
       - name: Exercise the signed Worker, lost commit and reconciliation
-        run: cargo +stable test --locked -p agent-server --test worker_startup
+        run: cargo +stable test --locked -p codeagent-core --test worker_startup

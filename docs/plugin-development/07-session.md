@@ -24,4 +24,4 @@
 cargo test --locked -p core-bootstrap --test session_lifecycle --test session_messages --test backup_recovery
 ```
 
-给自己的插件补三种场景：两个会话互不污染；重启后仅恢复已持久状态；同一操作重放不会重复执行副作用。扩展阅读：[持久化与恢复设计](../persistence-and-recovery.md)。
+给自己的插件补三种场景：两个会话互不污染；重启后仅恢复已持久状态；同一操作重放不会重复执行副作用。扩展阅读：[持久化与恢复](../operations-and-delivery.md#持久化与恢复)。

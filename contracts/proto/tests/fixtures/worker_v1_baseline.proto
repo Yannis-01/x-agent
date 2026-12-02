@@ -1,0 +1,141 @@
+// Worker v1 wire field baseline from CodeAgentCore 717d0a2, section 8.2.
+syntax = "proto3";
+package codeagent.v1.worker;
+
+message HandshakeRequest {
+  string plugin_id = 1;
+  string plugin_version = 2;
+  string host_api_range = 3;
+  string runtime_kind = 4;
+  string protocol_version = 5;
+  string capability_digest = 6;
+  bytes launch_nonce = 7;
+}
+
+message HandshakeResponse {
+  bool accepted = 1;
+  repeated string capabilities = 2;
+  string protocol_version = 3;
+  string error_code = 4;
+  bytes launch_nonce = 5;
+}
+
+message InvokeRequest {
+  string request_id = 1;
+  string trace_id = 2;
+  string session_id = 3;
+  string turn_id = 4;
+  string capability = 5;
+  bytes input = 6;
+  int64 deadline_unix_ms = 7;
+  string cancellation_token = 8;
+  string idempotency_key = 9;
+}
+
+message InvokeResponse {
+  string request_id = 1;
+  string status = 2;
+  bytes output = 3;
+  Error error = 4;
+  Usage usage = 5;
+  string side_effect_state = 6;
+  int64 duration_ms = 7;
+}
+
+message InvokeChunk {
+  string request_id = 1;
+  int64 stream_sequence = 2;
+  bytes chunk = 3;
+  string terminal_status = 4;
+  string resume_token = 5;
+}
+
+message CancelRequest {
+  string request_id = 1;
+  string cancellation_token = 2;
+  string reason = 3;
+}
+
+message HealthReport {
+  string status = 1;
+  string protocol_version = 2;
+  repeated string capabilities = 3;
+  uint32 concurrency = 4;
+  double error_rate = 5;
+  double p95_latency_ms = 6;
+  ResourceUsage resource_usage = 7;
+}
+
+message Usage {
+  uint64 input_tokens = 1;
+  uint64 output_tokens = 2;
+  uint64 cached_tokens = 3;
+  double estimated_cost = 4;
+}
+
+message ResourceUsage {
+  uint64 memory_bytes = 1;
+  uint64 cpu_millis = 2;
+  uint32 active_calls = 3;
+  uint64 file_bytes = 4;
+}
+
+message Error {
+  string code = 1;
+  string message = 2;
+  bool retryable = 3;
+  int64 retry_after_ms = 4;
+  map<string, string> details = 5;
+}
+
+message StateMigrationRequest {
+  string plugin_id = 1;
+  string from_version = 2;
+  string to_version = 3;
+  string state_digest = 4;
+  int64 deadline_unix_ms = 5;
+  optional string request_id = 6;
+  optional bytes input_state = 7;
+  optional string candidate_schema_digest = 8;
+  optional string candidate_package_digest = 9;
+  optional string source_schema_digest = 10;
+  optional string source_package_digest = 11;
+}
+
+message StateMigrationResponse {
+  bool migrated = 1;
+  string state_digest = 2;
+  Error error = 3;
+  optional string request_id = 4;
+  optional bytes output_state = 5;
+  optional string candidate_package_digest = 6;
+  optional string candidate_schema_digest = 7;
+}
+
+message StateRestoreRequest {
+  string request_id = 1;
+  string plugin_id = 2;
+  string plugin_version = 3;
+  string package_digest = 4;
+  string schema_digest = 5;
+  optional uint64 activation_revision = 6;
+  string state_digest = 7;
+  bytes state = 8;
+  int64 deadline_unix_ms = 9;
+}
+
+message StateRestoreResponse {
+  bool restored = 1;
+  string request_id = 2;
+  string plugin_id = 3;
+  string plugin_version = 4;
+  string package_digest = 5;
+  string schema_digest = 6;
+  optional uint64 activation_revision = 7;
+  string state_digest = 8;
+}
+
+message ShutdownRequest {
+  string request_id = 1;
+  string reason = 2;
+}

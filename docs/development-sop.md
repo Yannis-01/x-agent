@@ -1,6 +1,6 @@
 # CodeAgent 功能开发 SOP
 
-本 SOP 用于当前 CodeAgentCore 中的功能开发、修复和提交验收。职责解释、源码入口和命令见[开发指南](developer-guide.md)。后续目录与接口改造集中在[改造建议](developer-guide.md#7-后续改造建议)，执行本 SOP 时仍使用当前接线。
+本 SOP 用于当前 CodeAgentCore 中的功能开发、修复和提交验收。职责解释、源码入口和命令见[开发指南](developer-guide.md)。架构演进见[Design 开发视图](https://atomgit.com/rit-cac/CodeAgentDesign/blob/a75f0ec8d7ede6e7115fc299ebc2c781afe7caa1/arch_spec/4%2B1视图/CodeAgent-code-view.md#27-core-职责收敛与迁移验收)。
 
 按改动范围执行适用步骤。未修改业务、Cordis 接入或应用行为时，相应实现与运行验收步骤标为不适用并记录原因。纯文档变更按第 6 节完成文档检查，并按第 7 节记录检查结果后交付。
 
@@ -22,7 +22,7 @@
 
 新增工具时先检查当前固定 `TextOperation` 是否能表达需求。仅在普通工具目录注册不能完成生产接入；需要新增参数结构或操作类型时，把相关协议和接线变化纳入同一计划。
 
-遇到接口缺失、实现限制或需要 workaround 时，按[问题归因](developer-guide.md#12-区分插件问题与框架问题)区分插件、宿主接线和 rust-cordis 的责任，保留最小复现与版本证据。框架相关问题或待定位项登记到 [followup 台账](cordis-followups.md)，明确双方负责人，向框架负责人反馈并关联实际记录。
+遇到接口缺失、实现限制或需要 workaround 时，按[问题归因](developer-guide.md#12-区分插件问题与框架问题)区分插件、宿主接线和 rust-cordis 的责任，保留最小复现与版本证据。框架相关问题或待定位项登记到 [followup 台账](https://atomgit.com/rit-cac/CodeAgent-Cordis/blob/master/docs/cordis-followups.md)，明确双方负责人，向框架负责人反馈并关联实际记录。
 
 先用有边界、可验证的临时方案推进开发，把临时逻辑、影响范围、长期目标和替换触发条件写进同一跟进项。框架跟进项可以保持开放，不要求当前插件交付等待框架更新。
 
@@ -86,7 +86,7 @@ cargo test --workspace --all-targets --locked
 
 | 修改范围 | 增加的验证 |
 |---|---|
-| Cordis 核心 | 相关生命周期、服务依赖与清理测试及核心静态检查；Rust Cordis 接口或行为变化（包括公开签名未变的行为变化）均同步行为说明、模块导读、教程和契约测试，并按[指南](developer-guide.md#52-按改动增加专项)运行 API 参考生成及 `--check` |
+| Cordis 依赖升级 | 核对发布标签与锁定提交，重跑受影响插件、应用接线和恢复场景；框架接口或行为变更在 [CodeAgent-Cordis](https://atomgit.com/rit-cac/CodeAgent-Cordis/blob/master/AGENTS.md#rust-cordis-api-文档)完成回归和 API 文档更新 |
 | Web 或公共协议 | Node 测试、受影响的 Schema 和协议测试；UI 行为使用本次服务端产物执行真实浏览器场景 |
 | Worker 或 WASI | 包校验、角色绑定、调用、取消、故障和实际宿主回收 |
 | 数据或恢复 | 迁移、事务、重启恢复、事件一致性和未知副作用处理 |
@@ -131,8 +131,8 @@ cargo test --workspace --all-targets --locked
 4. 在清理后的最终提交状态下重新运行原最小复现、插件生命周期、业务回归和受影响的应用场景，特别复查原问题及失败清理行为。验证失败时继续修复并重跑，保持跟进项开放。
 5. 记录实际接入版本、最终提交、验证环境、命令和通过结果，以这些最终状态的证据关闭跟进项。清理前的通过记录不能替代最终验证。
 
-对上述依赖框架修复的事项，框架 issue 关闭只表示上游处理进度；插件完成迁移、清理和最终验证后，仓库内 followup 才能关闭。
+对上述依赖框架修复的事项，框架 issue 关闭只表示上游处理进度；插件完成迁移、清理和最终验证后，Cordis 台账中的关联 followup 才能关闭。
 
 ### 无需框架修复的关闭路径
 
-待定位事项最终确认是插件或宿主接线问题、无需框架修复时，按[台账的关闭条件](cordis-followups.md#状态与复查)记录最终归因、修复版本或提交，以及清理临时逻辑后原复现和受影响回归的通过证据，再关闭跟进项。此类事项以自身问题的修复与最终验证作为关闭依据。
+待定位事项最终确认是插件或宿主接线问题、无需框架修复时，按[台账的关闭条件](https://atomgit.com/rit-cac/CodeAgent-Cordis/blob/master/docs/cordis-followups.md#状态与复查)记录最终归因、修复版本或提交，以及清理临时逻辑后原复现和受影响回归的通过证据，再关闭跟进项。此类事项以自身问题的修复与最终验证作为关闭依据。

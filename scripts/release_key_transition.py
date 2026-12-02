@@ -1,6 +1,5 @@
 """以发行根身份验证相邻制品的换根授权。"""
 
-import re
 import tempfile
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -8,13 +7,12 @@ from hashlib import sha256
 from pathlib import Path
 
 from release_assets import (
-    DIGEST, MAX_METADATA, ReleaseError, check_public_key, executable_names, parse_json, reader,
+    DIGEST, MAX_METADATA, ReleaseError, check_public_key, executable_names, parse_json, reader, stable_version_key,
     verify_message,
 )
 
 
 TRANSITION_DOMAIN = b"codeagent.release-key-transition.v1\0"
-STABLE_VERSION = re.compile(r"(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})")
 MAX_PUBLIC_KEY = 4096
 
 
@@ -53,8 +51,7 @@ def transition_message(raw):
     for identity in [data["previous"], data["candidate"]]:
         if (not isinstance(identity, dict)
                 or set(identity) != {"version", "archive_sha256", "signing_key_sha256"}
-                or not isinstance(identity["version"], str)
-                or not STABLE_VERSION.fullmatch(identity["version"])
+                or stable_version_key(identity["version"]) is None
                 or not valid_digest(identity["archive_sha256"])
                 or not valid_digest(identity["signing_key_sha256"])):
             raise ReleaseError("invalid release identity in signing-key transition")

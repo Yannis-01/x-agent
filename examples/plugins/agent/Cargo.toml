@@ -13,7 +13,7 @@
 "features" = ["std"]
 
 [ "dependencies"."cordis-rs" ]
-"path" = "../../../crates/cordis/cordis-rs"
+"workspace" = true
 
 [ "dependencies"."http" ]
 "version" = "1"

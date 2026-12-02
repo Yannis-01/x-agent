@@ -230,6 +230,14 @@
       "package": "codeagent-plugin-observability-service",
       "delivery": "mvp",
       "implementation_owner": "platform"
+    },
+    {
+      "plugin_id": "fs",
+      "domain": "infrastructure",
+      "directory": "crates/core/plugins/infrastructure/fs",
+      "package": "codeagent-plugin-fs",
+      "delivery": "mvp",
+      "implementation_owner": "platform"
     }
   ],
   "required_directories": [
@@ -241,10 +249,6 @@
     "crates/core/contracts/core-sdk",
     "crates/core/wire/core-wire",
     "crates/common",
-    "crates/cordis/cordis-rs",
-    "crates/cordis/cordis-plugin-sdk",
-    "crates/cordis/cordis-plugin-macros",
-    "crates/cordis/cordis-wire",
     "contracts",
     "profiles",
     "tests",

@@ -10,6 +10,7 @@ mod dto;
 mod effect_ledger;
 mod errors;
 mod events;
+pub mod fs;
 mod ids;
 pub mod memory;
 pub mod model;
@@ -25,6 +26,7 @@ mod session_deletion;
 mod session_export;
 mod session_lifecycle;
 mod session_projection;
+pub mod settings;
 mod snapshot_capture;
 pub mod turn_runtime;
 pub use model::*;
@@ -62,6 +64,7 @@ pub mod capability;
 pub mod identity;
 pub mod maintenance;
 pub mod policy_advice;
+pub mod updates;
 
 pub use core_domain_events::{Durability, EventRecord};
 
