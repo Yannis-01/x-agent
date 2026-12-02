@@ -239,7 +239,7 @@ impl LocalService {
     ) -> io::Result<()> {
         if let Some(traffic) = traffic {
             // The OTLP providers can flush after Cordis has retired the source.
-            traffic.disabled();
+            traffic.freeze();
         }
         runtime.shutdown().await
     }

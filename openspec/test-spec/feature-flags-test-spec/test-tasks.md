@@ -38,6 +38,7 @@
 - [x] 2.15 retained_services_reject_reads_and_writes_after_disposal(场景S-polling-neg-1,integration)— crates/core/plugins/infrastructure/configuration-and-feature-flags/tests/plugin/feature_flags.rs
 - [x] 2.16 feature_flags_start_core_with_project_key_and_no_login(场景S-product_version-1,e2e)— apps/server/tests/feature_flags.rs （分别按包版本和注入版本构建）
 - [x] 2.17 client_type_maps_launcher_environment_for_core(场景S-launcher_type-1,integration)— crates/core/plugins/infrastructure/configuration-and-feature-flags/tests/feature_flag_process.rs
+- [x] 2.18 otlp_gate_requires_live_flags_until_the_shutdown_decision_is_frozen(场景S-telemetry-2,unit)— crates/core/bootstrap/tests/unit/observability/tests.rs
 
 ## 3. profile-overrides
 

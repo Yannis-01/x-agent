@@ -7,8 +7,8 @@ use std::sync::Arc;
 use tokio::sync::watch;
 
 pub trait FeatureFlagBackend: Send + Sync + 'static {
-    fn is_active(&self) -> bool;
-    fn evaluate(&self, key: &str, attributes: &FeatureAttributes) -> FeatureEvaluation;
+    /// Return no evaluation once the service generation has retired.
+    fn evaluate(&self, key: &str, attributes: &FeatureAttributes) -> Option<FeatureEvaluation>;
     /// Receivers see the current revision as well as subsequent publications.
     fn subscribe(&self) -> watch::Receiver<u64>;
 }
@@ -18,10 +18,6 @@ pub struct FeatureFlagSdk(Arc<dyn FeatureFlagBackend>);
 impl FeatureFlagSdk {
     pub fn new(backend: Arc<dyn FeatureFlagBackend>) -> Self {
         Self(backend)
-    }
-
-    pub fn is_active(&self) -> bool {
-        self.0.is_active()
     }
 
     pub fn is_on(&self, key: &str) -> bool {
@@ -44,7 +40,12 @@ impl FeatureFlagSdk {
     }
 
     pub fn eval_feature(&self, key: &str) -> FeatureEvaluation {
-        self.eval_feature_with(key, &FeatureAttributes::new())
+        self.try_eval_feature(key).unwrap_or_default()
+    }
+
+    /// Distinguish a retired service from a default result in a live generation.
+    pub fn try_eval_feature(&self, key: &str) -> Option<FeatureEvaluation> {
+        self.0.evaluate(key, &FeatureAttributes::new())
     }
 
     pub fn eval_feature_with(
@@ -52,7 +53,7 @@ impl FeatureFlagSdk {
         key: &str,
         attributes: &FeatureAttributes,
     ) -> FeatureEvaluation {
-        self.0.evaluate(key, attributes)
+        self.0.evaluate(key, attributes).unwrap_or_default()
     }
 
     pub fn subscribe(&self) -> watch::Receiver<u64> {

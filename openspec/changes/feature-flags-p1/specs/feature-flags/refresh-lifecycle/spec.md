@@ -45,8 +45,12 @@ Core SHALL 将发行版构建版本用作 `cli_version`，缺省时使用宿主�
 - **THEN** 开关属性使用对应的 `client_type`
 
 ### Requirement: 非必要流量门控
-OTLP 导出器 SHALL 在每次导出前读取 `DISABLE_NONESSENTIAL_TRAFFIC` 的评估值；为 true 时不导出。
+开关服务可用时，OTLP 导出器 SHALL 在每次导出前读取 `DISABLE_NONESSENTIAL_TRAFFIC` 的评估值。为 true 时暂停导出。Core 启动中或只读维护时如果没有可用的开关服务，SHALL 暂停远端导出并继续写本地日志。正常关停及显式启动清理 SHALL 先保存门控决定，再退役开关服务。
 
 #### Scenario: 门控开启
 - **WHEN** 该开关评估为 true
 - **THEN** 正常服务入口不产生 OTLP 导出
+
+#### Scenario: 开关服务装配与关停
+- **WHEN** Core 等待开关服务装配、以无开关服务的只读模式运行，或在关停时已保存门控结果
+- **THEN** 无开关服务时暂停远端导出，已保存关停结果时按该结果完成最后导出

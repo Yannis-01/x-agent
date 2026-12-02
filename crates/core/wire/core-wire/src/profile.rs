@@ -12,6 +12,13 @@ pub struct ProfileStatus {
     pub schema_version: u32,
     pub rate_limit: ProfileRateLimit,
     pub plugin_health: ProfileHealth,
+}
+
+/// Current status payload. The base type keeps the original SDK fields.
+#[derive(Debug, Deserialize, Serialize)]
+pub struct ProfileStatusResponse {
+    #[serde(flatten)]
+    pub status: ProfileStatus,
     #[serde(default)]
     pub feature_flags: BTreeMap<String, bool>,
 }

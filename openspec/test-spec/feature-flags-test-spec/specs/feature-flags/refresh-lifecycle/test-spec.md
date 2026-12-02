@@ -22,6 +22,7 @@
 | 启动来源 | 启动环境 | 缺省、SDK、远程、GitHub Actions | 决策表 |
 | FlagHub HTTP | 结果与资源限制 | 200、401、超限、显式 timeout 大于默认 | 等价类和边界值 |
 | OTLP 门控 | 开关值 | true、false | 决策表 |
+| OTLP 门控 | 服务状态 | 未绑定、可用、已冻结 | 状态迁移 |
 
 ## 测试场景
 
@@ -78,6 +79,12 @@
 - **Given** 正常 Core 入口接入回环采集器和 FlagHub 后台
 - **When** 分别在开关 true 与 false 下启动、产生度量并退出
 - **Then** SHALL 仅在开关 false 时导出
+
+### Test Scenario: S-telemetry-2
+
+- **Given** Core 的 OTLP 门控尚未绑定开关服务
+- **When** 绑定后读取开关，再于关停前冻结当前决定
+- **Then** 绑定前暂停外发，绑定后按开关决定，冻结后保持最后一次决定
 
 ### Test Scenario: S-http_timeout-1
 

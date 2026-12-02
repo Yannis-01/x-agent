@@ -71,8 +71,8 @@ pub(super) fn project_client(
     })
 }
 
-/// process overrides from `CODEAGENT3_INTERNAL_FC_OVERRIDES`, parsed once; invalid JSON means none.
-pub fn process_overrides() -> &'static HashMap<String, Value> {
+/// Parse process overrides once. Invalid JSON means no overrides.
+fn process_overrides() -> &'static HashMap<String, Value> {
     static PROCESS_OVERRIDES: OnceLock<HashMap<String, Value>> = OnceLock::new();
     PROCESS_OVERRIDES.get_or_init(|| {
         env_value("CODEAGENT3_INTERNAL_FC_OVERRIDES")

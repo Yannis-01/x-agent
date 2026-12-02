@@ -5,7 +5,7 @@ mod refresh;
 mod state;
 
 pub use codeagent_flaghub_sdk::{LOG_TARGET, RefreshOutcome};
-pub use process::{ProcessOptions, config_from_process, process_overrides};
+pub use process::{ProcessOptions, config_from_process};
 pub(crate) use refresh::run as run_refresh;
 pub(crate) use state::FeatureFlags;
 

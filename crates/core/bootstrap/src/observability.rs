@@ -9,10 +9,7 @@ use opentelemetry::{
 };
 use std::{
     env,
-    sync::{
-        Arc, OnceLock,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, OnceLock},
     time::Duration,
 };
 use tracing_opentelemetry::OpenTelemetrySpanExt;
@@ -43,33 +40,35 @@ struct HttpMetrics {
 #[derive(Default)]
 pub(super) struct TrafficGate {
     flags: OnceLock<Arc<FeatureFlagSdk>>,
-    disabled: AtomicBool,
+    disabled_without_service: bool,
+    frozen: OnceLock<bool>,
 }
 
 impl TrafficGate {
     fn new() -> Self {
-        let initial =
-            codeagent_plugin_configuration_and_feature_flags::feature_flags::process_overrides()
-                .get(DISABLE_TRAFFIC)
-                .and_then(serde_json::Value::as_bool)
-                .unwrap_or(false);
         Self {
-            flags: OnceLock::new(),
-            disabled: AtomicBool::new(initial),
+            // Wait for the Core decision before sending startup telemetry.
+            disabled_without_service: true,
+            ..Self::default()
         }
     }
 
     pub(super) fn disabled(&self) -> bool {
-        if let Some(flags) = self.flags.get()
-            && flags.is_active()
-        {
-            let disabled = flags.get_feature_value(DISABLE_TRAFFIC, false);
-            if flags.is_active() {
-                self.disabled.store(disabled, Ordering::Relaxed);
-                return disabled;
-            }
+        if let Some(&disabled) = self.frozen.get() {
+            return disabled;
         }
-        self.disabled.load(Ordering::Relaxed)
+        let disabled = self
+            .flags
+            .get()
+            .and_then(|flags| flags.try_eval_feature(DISABLE_TRAFFIC))
+            .map_or(self.disabled_without_service, |evaluation| {
+                evaluation.into_value_or(false)
+            });
+        self.frozen.get().copied().unwrap_or(disabled)
+    }
+
+    pub(super) fn freeze(&self) {
+        self.frozen.get_or_init(|| self.disabled());
     }
 }
 
@@ -121,9 +120,10 @@ impl Observability {
     }
 
     pub(crate) fn bind_feature_flags(&self, service: &mut crate::LocalService) {
-        if let Some(flags) = service.feature_flags() {
-            // The gate binds once; a later LocalService keeps the first flags instance.
-            let _ = self.traffic.flags.set(flags);
+        if self.providers.is_some()
+            && let Some(flags) = service.feature_flags()
+            && self.traffic.flags.set(flags).is_ok()
+        {
             service.bind_telemetry_traffic(self.traffic.clone());
         }
     }

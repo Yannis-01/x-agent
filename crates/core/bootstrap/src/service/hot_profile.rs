@@ -10,7 +10,7 @@ use codeagent_plugin_session_management::storage::{
 };
 use core_wire::profile::{
     ProfileChangeResponse, ProfileHealth, ProfilePreview, ProfileRateLimit, ProfileReceipt,
-    ProfileStatus,
+    ProfileStatus, ProfileStatusResponse,
 };
 use sha2::{Digest, Sha256};
 use std::{
@@ -99,7 +99,7 @@ impl HotProfile {
         Ok(())
     }
 
-    fn read(&self) -> Result<ProfileStatus, Failure> {
+    fn read(&self) -> Result<ProfileStatusResponse, Failure> {
         let runtime = self.inner.lock().map_err(|_| Failure::Unavailable)?;
         let snapshot = match &self.service {
             Some(service) => service.current().ok_or(Failure::Unavailable)?,
@@ -370,22 +370,24 @@ fn receipt(record: &StoredProfileSnapshot) -> ProfileChangeResponse {
     })
 }
 
-fn view(record: &StoredProfileSnapshot, profile: &Profile) -> ProfileStatus {
+fn view(record: &StoredProfileSnapshot, profile: &Profile) -> ProfileStatusResponse {
     let health = &profile.runtime.plugin_health;
-    ProfileStatus {
-        revision: record.revision,
-        snapshot_id: record.snapshot_id.clone(),
-        previous_snapshot_id: record.previous_id.clone(),
-        schema_version: record.schema_version,
-        rate_limit: ProfileRateLimit {
-            token_bucket_capacity: profile.rate_limit.token_bucket_capacity,
-            token_bucket_refill_per_second: profile.rate_limit.token_bucket_refill_per_second,
-        },
-        plugin_health: ProfileHealth {
-            window_seconds: health.window_seconds,
-            error_rate_percent: health.error_rate_percent,
-            p95_baseline_multiplier: health.p95_baseline_multiplier,
-            cooldown_seconds: health.cooldown_seconds,
+    ProfileStatusResponse {
+        status: ProfileStatus {
+            revision: record.revision,
+            snapshot_id: record.snapshot_id.clone(),
+            previous_snapshot_id: record.previous_id.clone(),
+            schema_version: record.schema_version,
+            rate_limit: ProfileRateLimit {
+                token_bucket_capacity: profile.rate_limit.token_bucket_capacity,
+                token_bucket_refill_per_second: profile.rate_limit.token_bucket_refill_per_second,
+            },
+            plugin_health: ProfileHealth {
+                window_seconds: health.window_seconds,
+                error_rate_percent: health.error_rate_percent,
+                p95_baseline_multiplier: health.p95_baseline_multiplier,
+                cooldown_seconds: health.cooldown_seconds,
+            },
         },
         feature_flags: profile.feature_flags.clone(),
     }

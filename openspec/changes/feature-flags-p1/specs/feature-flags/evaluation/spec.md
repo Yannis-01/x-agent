@@ -38,7 +38,7 @@
 - **THEN** 布尔入口返回 true；其他字符串（含 "1"）返回 false，取值入口仍返回原字符串
 
 ### Requirement: 覆写优先级
-系统 SHALL 按 Session、Process、Remote 的顺序取第一个命中的覆写；覆写只存在于进程内存，重启后失效。
+系统 SHALL 按 Session、Process、Remote 的顺序取第一个命中的覆写。通过 OverrideStore 注入的条目随进程退出清除。Profile 发布的 Remote 覆写按 Profile 规格跨重启保留。
 
 #### Scenario: 三级同时命中
 - **WHEN** 同一键在三个级别都有覆写

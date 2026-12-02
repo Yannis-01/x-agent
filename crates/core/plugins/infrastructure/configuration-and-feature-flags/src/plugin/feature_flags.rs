@@ -89,22 +89,14 @@ impl FeatureRuntime {
 }
 
 impl FeatureFlagBackend for FeatureRuntime {
-    fn is_active(&self) -> bool {
-        self.active()
-    }
-
-    fn evaluate(&self, key: &str, context: &FeatureAttributes) -> FeatureEvaluation {
+    fn evaluate(&self, key: &str, context: &FeatureAttributes) -> Option<FeatureEvaluation> {
         if !self.active() {
-            return FeatureEvaluation::default();
+            return None;
         }
         let result = self
             .flags
             .evaluate(key, context, || self.profile_override(key));
-        if self.active() {
-            result
-        } else {
-            FeatureEvaluation::default()
-        }
+        self.active().then_some(result)
     }
 
     fn subscribe(&self) -> watch::Receiver<u64> {

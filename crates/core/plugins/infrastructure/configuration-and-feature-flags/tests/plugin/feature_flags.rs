@@ -241,7 +241,10 @@ async fn retained_services_reject_reads_and_writes_after_disposal() {
     old_registry.register_feature("registered", json!(true));
     old_attrs.set_attribute("model_id", json!("old model"));
     old_attrs.register_attribute_collector("session_id", || Some(json!("old session")));
-    assert!(old_eval.is_active());
+    assert_eq!(
+        old_eval.try_eval_feature("missing"),
+        Some(FeatureEvaluation::default())
+    );
     assert!(old_eval.is_on("protected"));
     assert!(old_eval.is_on("registered"));
     assert_eq!(
@@ -294,7 +297,7 @@ async fn retained_services_reject_reads_and_writes_after_disposal() {
     old_attrs.unregister_attribute_collector("session_id");
 
     assert_eq!(Arc::strong_count(&retained), 1);
-    assert!(!old_eval.is_active());
+    assert_eq!(old_eval.try_eval_feature("protected"), None);
     assert!(!old_eval.is_on("protected"));
     assert_eq!(
         old_eval.get_feature_value("protected", "fallback".to_owned()),

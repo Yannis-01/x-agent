@@ -30,7 +30,7 @@ async fn retired_profile_service_rejects_reads_and_new_durable_updates() {
     .unwrap();
     let fiber = ctx.spawn(prepared).await.unwrap();
     profile.bind_service(ctx.lookup_service().unwrap()).unwrap();
-    assert_eq!(profile.read().unwrap().revision, 1);
+    assert_eq!(profile.read().unwrap().status.revision, 1);
     let ProfileChangeResponse::Preview(preview) = profile.change(command(None)).unwrap() else {
         panic!("expected Profile change preview");
     };
@@ -131,6 +131,9 @@ fn prepared_rebase_becomes_visible_on_the_same_handle_only_after_commit() {
     let (service, _) = prepared.commit().unwrap();
     let current = store.active_profile_snapshot().unwrap().unwrap();
     assert_eq!(current.revision, previous.revision + 1);
-    assert_eq!(service.read().unwrap().snapshot_id, current.snapshot_id);
+    assert_eq!(
+        service.read().unwrap().status.snapshot_id,
+        current.snapshot_id
+    );
     assert_eq!(observed.current().revision, current.revision);
 }

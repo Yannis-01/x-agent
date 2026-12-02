@@ -30,9 +30,9 @@
 
 ### Test Scenario: S-profile_status-1
 
-- **Given** 较早的 Profile 状态响应没有 `feature_flags` 字段
-- **When** SDK 读入状态
-- **Then** SHALL 将缺省字段解析为空映射
+- **Given** Core 的 Profile 状态响应包含顶层 `feature_flags` 字段
+- **When** 现有 Rust SDK 调用 `ProfileOperator::status`
+- **Then** SHALL 读出原有状态字段，且 `ProfileStatus` 保持原有 Rust 字段结构
 
 ## 负空间场景
 

@@ -112,7 +112,10 @@ async fn flaghub_configuration_controls_otlp_on_the_normal_server_entry() {
         service.wait().await;
         if disabled {
             assert!(
-                received.try_recv().is_err(),
+                matches!(
+                    received.try_recv(),
+                    Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+                ),
                 "disabled Core published OTLP metrics"
             );
         } else {

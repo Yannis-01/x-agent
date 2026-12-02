@@ -103,20 +103,6 @@
 
 插件单元和集成测试覆盖类型化求值、启动属性、项目鉴权和代次退出。Core 服务入口测试覆盖离线预热、项目密钥后台首拉、缺钥离线、Profile 覆写和 OTLP。独立模拟后台的 Core 验收执行六个适用场景，账号令牌回退用例保留在独立仓。Profile 的 SDK 传输回归校验原公开协议。实现与测试入口见 [测试任务](../openspec/test-spec/feature-flags-test-spec/test-tasks.md) 和 [插件边界](plugin-boundaries.md#特性开关)。
 
-合入主线 `3cbd8ef` 后，配置与特性开关插件 109 项测试通过。Core 服务层 14 项定向用例通过，包含无项目密钥时忽略旧账号令牌与缓存身份资料的验收。以重建的 `codeagent-server` 对接模拟 FlagHub，6 项端到端用例和 5 项后台契约通过。依赖边界 49 项测试与 OpenSpec 严格校验通过。
+基于主线 `3cbd8ef` 收敛后，配置与特性开关插件 109 项、Core 服务层 14 项定向测试通过。重建的 `codeagent-server` 对接固定版本的模拟 FlagHub，6 项端到端用例和 5 项后台契约通过。Wire 9 项、隔离执行的 Profile SDK 2 项和 OTLP 冻结 1 项通过。依赖边界 49 项、Schema 18 项和 OpenSpec 严格校验通过。
 
-## 历史验收（登录解耦前）
-
-收敛 Core 范围并合入主线 `03bb394` 后，配置与开关插件、身份与凭据插件及 wire 共通过 121 项 Rust 测试。服务启动与状态、Profile、恢复和 FlagHub OTLP 门控通过 23 项定向测试。用重新构建的 `codeagent-server` 对接独立模拟后台，7 项端到端和 5 项后台契约测试通过。macOS 测试使用 `TMPDIR=/private/tmp`，满足存储层对临时目录路径的校验。
-
-额外执行完整的 `provider_metrics` 测试组时，两项既有制品工具用例在启动时返回 `ENOENT`。主线存储实现以本机不存在的 `/resources/storage` 为扫描起点。FlagHub OTLP 门控用例单独复跑通过。
-
-## 历史接口复核验证（范围收敛前）
-
-默认包版本与注入产品版本的正常入口均完成 Core 定向测试。Cordis 插件、共享运行时、SDK、TUI、无界面客户端、Profile 与 OTLP 回归通过。独立模拟 FlagHub 驱动重新构建的 Core 服务，7 个端到端场景通过。Core 整个被测包集合的行覆盖率低于门槛，P1 源文件与测量细节见 [第二轮测试](../openspec/test-spec/feature-flags-test-spec/gap-report-round-2.md)。
-
-## 历史初版验证
-
-SDK 仓：`cargo fmt --check`、`cargo clippy --locked --all-targets -- -D warnings`、`cargo test --locked`（15 个集成测试与 README 示例）、`cargo +1.89.0 check`；`bot-gate run deep` 报告 `status=passed`（exit 0，schema 1.3.3）：fmt/check/clippy/test/doc-test/doc-check/supply-chain/coverage/metric 全部通过，行覆盖 94.7%，miri 与 sanitizer 通过，valgrind 按平台跳过。
-
-Core：工作区 Clippy、分层与布局检查、Rust Cordis API 文档检查、依赖门禁均通过。全工作区 `cargo test --locked --offline --workspace --all-targets --no-fail-fast` 共 281 个目标，1925 项通过、4 项按既有标记跳过；唯一失败项 `write_lock::blocked_resume_keeps_suspended_turn_and_replay_starts_it_once` 是 SQLite 写锁下的 WebSocket 恢复超时，在改动前的基线上同样失败，与特性开关无关。独立仓 `tools/flaghub-server` 提供常驻内存的 FlagHub 后台，其 `tests/codeagent_e2e.rs` 驱动真实 `codeagent-server` 二进制验证 7 个场景（启动拉取与落盘、重启后版本比较、挂起后台不阻塞就绪、不可用/空配置/超限保留缓存、密钥错误只告警一次、账号令牌鉴权、Profile 覆写热更新与跨重启），全部通过。对 `codeagent-flaghub-sdk`、`codeagent-feature-flag-runtime`、`codeagent-plugin-configuration-and-feature-flags` 运行 `bot-gate run deep`：fmt/check/clippy/doc-check/coverage（行 85.3%）/miri/sanitizer 与六个自定义布局任务通过；`metric` 步骤因 bot-gate 1.4.2 向 bot-metric 1.4.0 重复传 `--package` 而失败（BM402），按包单独运行均通过。
+主线 SSE 测试存在 `ResumedSubscription` 类型不匹配和缺少 `observed_sse_event` 的编译错误，影响 Core SDK 的完整传输测试目标及 Bootstrap 单元测试目标。Profile SDK 与 OTLP 冻结用例已独立执行。

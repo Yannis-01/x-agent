@@ -10,7 +10,7 @@ P1 交付独立于登录的 Core 开关能力。基础设施 L2 `configuration_a
 参考源: 插件篇:629-903（扩展点、FeatureRegistry、配置响应字段）；系统规格:203-290（功能特性 5–14）、319-335（流程逻辑）、356-367（US-06–US-10）；插件篇:440-446（刷新流程）；插件篇:995-1035（配置项与属性来源）
 
 - 评估整体 fail-open：一切失败路径返回调用方默认值或注册默认值，不向功能代码抛错（插件篇:644-649，系统规格:377）。
-- 覆写优先级 Session > Process > Remote，覆写只在内存，不持久化（插件篇:692-752，插件篇:29）。
+- 覆写优先级 Session > Process > Remote。通过 OverrideStore 注入的条目随进程退出清除。Profile 发布的 Remote 覆写按 Profile 规格跨重启保留（插件篇:692-752，系统规格:364）。
 - FlagHub 请求先查版本再拉配置，接口超时上限 5000 毫秒；空特性表拒绝写入内存与磁盘；401 与拉取失败只告警一次（系统规格:217-225）。
 - 单次配置响应体上限 16 MiB（`MAX_RESPONSE_BYTES`，可经 `FeatureFlagApiClientOptions::max_response_bytes` 调整）：按 `Content-Length` 预检并在读取后复核，超限按不可用处理，不反序列化。
 - 定时刷新默认关闭，显式开启时间隔 5 分钟加一次性 ±10% 抖动（系统规格:226-233）。
@@ -83,7 +83,7 @@ Core 预热磁盘缓存。项目密钥和后台地址配置有效时，后台任
 
 ### D1-5. Profile 映射的替换语义与持久化
 
-热更新显式提交 `feature_flags` 时整表替换，提交空映射即清除全部覆写；启动覆盖层保留已持久接受的热更新映射，避免重启校验把已接受的值当作非法冻结字段拒绝。Profile 状态响应携带该映射，供运维客户端读取。
+热更新显式提交 `feature_flags` 时整表替换，提交空映射即清除全部覆写。启动覆盖层保留已持久接受的热更新映射。HTTP 状态响应通过 `core-wire` 的 `ProfileStatusResponse` 将映射加到顶层，Rust 客户端 SDK 继续使用原字段的 `ProfileStatus`。
 
 ### D1-6. 进程入口与属性来源
 
@@ -91,7 +91,7 @@ Core 正常服务入口装配开关插件并预热磁盘缓存。`cli_version` �
 
 ### D1-7. 可观测与门控
 
-告警与初始化失败日志由 SDK 以一次性方式输出，Core 的日志过滤器包含其 target。OTLP 导出器在每次导出前读取 `DISABLE_NONESSENTIAL_TRAFFIC`，进程环境覆写表提供初值，退出前冻结最后一次判定供 provider 冲刷。
+告警与初始化失败日志由 SDK 以一次性方式输出，Core 的日志过滤器包含其 target。Core 接入开关服务后，OTLP 导出器在每次导出前读取 `DISABLE_NONESSENTIAL_TRAFFIC`。启动阶段或只读维护阶段缺少开关服务时暂停远端导出，本地日志继续工作。正常关停或显式启动清理前冻结判定，供 provider 冲刷。
 
 ### D1-8. 文档冲突取舍
 
@@ -150,7 +150,7 @@ Core 正常服务入口装配开关插件并预热磁盘缓存。`cli_version` �
 | 代次退出后服务失效 | 服务停止 | `retained_services_reject_reads_and_writes_after_disposal` | sdv | 评估来源 Default，订阅关闭，写入被拒绝 |
 | Profile 热更新整表替换 | 修订 1 提交 `flag: true, companion: true` | `feature_flag_profile_updates_and_clears_survive_core_restart` | sdv | 评估来源 `Override(Remote)` 且为 true，状态响应含该键 `[插件篇:545-560]` |
 | 整表替换删除未列出的键 | 修订 2 只提交 `flag: false` | 同上 | sdv | `companion` 来源回到 Default，状态响应只含 `flag`；重启后仍为 Default |
-| 空映射清除并跨重启保留 | 提交 `{}` 后重启 | 同上 | sdv | 来源回到 Default；`flag: true` 重启后仍为 true |
+| 空映射清除并跨重启保留 | 提交 `{}` 后重启 | 同上 | sdv | 来源回到 Default，重启后已清除的覆写仍为空 |
 | 非法覆写表 JSON 视为无覆写 | 子进程设置 `CODEAGENT3_INTERNAL_FC_OVERRIDES` 为截断 JSON | `invalid_process_overrides_fall_back_to_remote_defaults` | sdv | `process_override` 来源 `RemoteDefault`，`structured` 回调用方默认值 `[插件篇:1032]` |
 | 远端响应体超过上限 | 上限 16 字节，配置体超过上限 | SDK `oversized_configuration_bodies_are_rejected_as_unavailable` | sdv | 版本信封仍可读，配置按不可用返回 `None` |
 | OTLP 门控 | 配置 `DISABLE_NONESSENTIAL_TRAFFIC: true` | `flaghub_configuration_controls_otlp_on_the_normal_server_entry` | sdv | 正常服务入口不导出 `[插件篇:1028]` |
