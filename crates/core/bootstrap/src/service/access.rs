@@ -10,7 +10,7 @@ use crate::{
 };
 use axum::{
     Json,
-    extract::{Request, State},
+    extract::Request,
     http::{HeaderMap, Method, StatusCode, header},
     middleware::Next,
     response::{IntoResponse, Response},
@@ -404,11 +404,7 @@ fn matched_route(parts: &axum::http::request::Parts, route: &str) -> bool {
         .is_some_and(|pattern| pattern.as_str() == route)
 }
 
-pub(super) async fn check(
-    State(access): State<LocalAccess>,
-    request: Request,
-    next: Next,
-) -> Response {
+pub(super) async fn check(access: LocalAccess, request: Request, next: Next) -> Response {
     // 使用实际监听地址验证 Host 和浏览器 Origin，避免其他站点借用回环服务。
     let (mut parts, body) = request.into_parts();
     let headers = &parts.headers;
@@ -511,7 +507,7 @@ pub(super) async fn check(
     if public_health {
         parts
             .extensions
-            .insert(crate::http_request_directory::SkipRequestDirectory);
+            .insert(codeagent_plugin_http_server::middleware::SkipRequestDirectory);
     }
     parts.extensions.insert(access);
     next.run(Request::from_parts(parts, body)).await

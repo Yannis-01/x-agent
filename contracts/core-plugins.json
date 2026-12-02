@@ -230,6 +230,14 @@
       "package": "codeagent-plugin-observability-service",
       "delivery": "mvp",
       "implementation_owner": "platform"
+    },
+    {
+      "plugin_id": "http_server",
+      "domain": "interfaces-and-services",
+      "directory": "crates/core/plugins/interfaces-and-services/http-server",
+      "package": "codeagent-plugin-http-server",
+      "delivery": "mvp",
+      "implementation_owner": "platform"
     }
   ],
   "required_directories": [

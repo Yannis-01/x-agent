@@ -11,7 +11,9 @@ use std::{
 };
 
 #[derive(Clone)]
-pub(super) struct SkipRequestDirectory;
+/// Mark requests for which the host has disabled directory resolution.
+#[derive(Debug)]
+pub struct SkipRequestDirectory;
 
 pub(crate) async fn resolve(
     State(startup_directory): State<Option<Arc<Path>>>,

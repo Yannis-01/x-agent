@@ -84,7 +84,6 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
- "tower",
 ]
 
 [[package]]
@@ -489,7 +488,6 @@ name = "codeagent-core"
 version = "0.1.0"
 dependencies = [
  "agent-local-credentials",
- "agent-plugin-http",
  "agent-runtime-activity",
  "async-trait",
  "axum",
@@ -501,6 +499,7 @@ dependencies = [
  "codeagent-plugin-core-primitives",
  "codeagent-plugin-debug-sessions",
  "codeagent-plugin-extension-management",
+ "codeagent-plugin-http-server",
  "codeagent-plugin-identity-and-credentials",
  "codeagent-plugin-memory-management",
  "codeagent-plugin-model-access",
@@ -672,6 +671,27 @@ dependencies = [
  "tokio",
  "windows-sys 0.61.2",
  "zip",
+]
+
+[[package]]
+name = "codeagent-plugin-http-server"
+version = "0.1.0"
+dependencies = [
+ "agent-plugin-http",
+ "agent-runtime-activity",
+ "axum",
+ "cordis-plugin-sdk",
+ "core-contracts",
+ "core-services",
+ "futures-util",
+ "matchit",
+ "mime",
+ "percent-encoding",
+ "socket2",
+ "tokio",
+ "tokio-util",
+ "tower",
+ "tracing",
 ]
 
 [[package]]
@@ -871,6 +891,7 @@ name = "codeagent-plugin-tutorial"
 version = "0.1.0"
 dependencies = [
  "codeagent-plugin-extension-management",
+ "codeagent-plugin-http-server",
  "codeagent-plugin-sandbox-isolation",
  "cordis-rs",
  "core-contracts",
@@ -878,6 +899,7 @@ dependencies = [
  "external-wire",
  "hex",
  "prost",
+ "serde",
  "serde_json",
  "sha2",
  "tokio",
@@ -1013,6 +1035,7 @@ dependencies = [
  "codeagent-plugin-core-primitives",
  "codeagent-plugin-debug-sessions",
  "codeagent-plugin-extension-management",
+ "codeagent-plugin-http-server",
  "codeagent-plugin-identity-and-credentials",
  "codeagent-plugin-memory-management",
  "codeagent-plugin-model-access",
@@ -1037,13 +1060,11 @@ dependencies = [
  "getrandom 0.4.3",
  "hex",
  "http",
- "mime",
  "opentelemetry",
  "opentelemetry-appender-tracing",
  "opentelemetry-otlp",
  "opentelemetry-proto",
  "opentelemetry_sdk",
- "percent-encoding",
  "prost",
  "rusqlite",
  "rustix",
@@ -1151,6 +1172,7 @@ dependencies = [
 name = "core-services"
 version = "0.1.0"
 dependencies = [
+ "agent-plugin-http",
  "agent-runtime-activity",
  "axum",
  "cordis-rs",

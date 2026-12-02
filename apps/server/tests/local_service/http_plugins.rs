@@ -1,8 +1,8 @@
+#[path = "../../../../examples/plugins/http/custom-route/plugin.rs"]
+mod custom_route;
 use super::{TOKEN, get, loopback, request};
-use agent_plugin_http::{ApiError, ApiErrorCode, HttpRegistrar, RequestDirectory};
-use axum::{
-    extract::{OriginalUri, Path},
-    http::{Method, StatusCode},
+use codeagent_plugin_http_server::{
+    ApiError, ApiErrorCode, HttpRegistrar, Method, OriginalUri, Path, RequestDirectory, StatusCode,
 };
 use cordis_rs::{FiberState, InjectSpec, Plugin, PluginRunContext};
 use core_bootstrap::LocalService;
@@ -280,6 +280,172 @@ async fn http_routes_follow_a_cordis_plugin_on_the_running_listener() {
 
     stop.send(()).unwrap();
     timeout(Duration::from_secs(5), serve)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn custom_route_estimate_validates_input_and_retires_on_the_running_service() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut service = LocalService::open(directory.path(), loopback(), TOKEN)
+        .await
+        .unwrap();
+    let estimate = service
+        .mount_plugin(
+            PluginId::from("tutorial.custom-http"),
+            custom_route::HttpExample,
+            (),
+        )
+        .await
+        .unwrap();
+    estimate.ready().await.unwrap();
+    let addr = service.local_addr().unwrap();
+    let (stop, stopped) = oneshot::channel();
+    let serve = tokio::spawn(service.serve_until(async {
+        let _ = stopped.await;
+    }));
+    let authorized = format!("Authorization: Bearer {TOKEN}\r\n");
+    let estimate_path = "/api/v2/plugin-demo/projects/alpha/estimate";
+    let json_headers = format!("{authorized}Content-Type: application/json\r\n");
+    let input = r#"{"hours":3,"hourly_rate_cents":12500}"#;
+    assert!(
+        request(addr, "POST", estimate_path, "", "")
+            .await
+            .starts_with("HTTP/1.1 401")
+    );
+    let result = request(addr, "POST", estimate_path, &json_headers, input).await;
+    assert!(result.starts_with("HTTP/1.1 200"));
+    assert!(result.contains("application/json; charset=utf-8"));
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(result.split_once("\r\n\r\n").unwrap().1)
+            .unwrap(),
+        serde_json::json!({"project":"alpha","total_cents":37500})
+    );
+    let detailed_path = format!("{estimate_path}?include_details=true");
+    let result = request(addr, "POST", &detailed_path, &json_headers, input).await;
+    assert!(result.starts_with("HTTP/1.1 200"));
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(result.split_once("\r\n\r\n").unwrap().1)
+            .unwrap(),
+        serde_json::json!({"project":"alpha","total_cents":37500,"details":{"hours":3,"hourly_rate_cents":12500}})
+    );
+    let invalid_query = format!("{estimate_path}?include_details=maybe");
+    assert!(
+        request(addr, "POST", &invalid_query, &json_headers, input)
+            .await
+            .starts_with("HTTP/1.1 400")
+    );
+    for invalid in [
+        r#"{"hours":0,"hourly_rate_cents":10}"#,
+        r#"{"hours":2,"hourly_rate_cents":18446744073709551615}"#,
+    ] {
+        let result = request(addr, "POST", estimate_path, &json_headers, invalid).await;
+        assert!(
+            result.starts_with("HTTP/1.1 400") && result.contains("plugin_demo.invalid_estimate")
+        );
+    }
+    assert!(
+        request(addr, "POST", estimate_path, &json_headers, "{")
+            .await
+            .starts_with("HTTP/1.1 400")
+    );
+    assert!(
+        request(addr, "POST", estimate_path, &authorized, input)
+            .await
+            .starts_with("HTTP/1.1 415")
+    );
+    estimate.dispose().await.unwrap();
+    let result = request(addr, "POST", estimate_path, &json_headers, input).await;
+    assert!(result.starts_with("HTTP/1.1 404") && result.contains("server.route_not_found"));
+    stop.send(()).unwrap();
+    timeout(Duration::from_secs(5), serve)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn retiring_edge_leaves_an_independent_http_route_on_the_same_listener() {
+    use axum::{Router, routing::get as get_route};
+    use codeagent_plugin_http_server::HttpServerPlugin;
+    use codeagent_plugin_sdk_integration::edge::EdgePlugin;
+    use cordis_rs::Runtime;
+    use core_services::{edge::EdgeService, http_server::HttpServerService};
+
+    let runtime = Runtime::new(tokio::runtime::Handle::current());
+    let ctx = runtime.context();
+    let example = ctx.plugin(custom_route::HttpExample, ()).await.unwrap();
+    assert_eq!(example.ready().await.unwrap().state, FiberState::Pending);
+    let http = ctx
+        .plugin(HttpServerPlugin::bind(loopback()).unwrap(), ())
+        .await
+        .unwrap();
+    http.ready().await.unwrap();
+    assert_eq!(example.ready().await.unwrap().state, FiberState::Active);
+    http.dispose().await.unwrap();
+    assert_eq!(example.ready().await.unwrap().state, FiberState::Pending);
+    let http = ctx
+        .plugin(HttpServerPlugin::bind(loopback()).unwrap(), ())
+        .await
+        .unwrap();
+    http.ready().await.unwrap();
+    assert_eq!(example.ready().await.unwrap().state, FiberState::Active);
+    let server = ctx.lookup_service::<HttpServerService>().unwrap();
+    let addr = server.0.local_addr().unwrap();
+    let (registrar, mount) = server.0.registrar().unwrap();
+    let webhook = Arc::new(
+        ctx.plugin(
+            WebhookPlugin {
+                registered: Arc::new(Notify::new()),
+                finish_apply: Arc::new(Semaphore::new(1)),
+            },
+            (registrar, false),
+        )
+        .await
+        .unwrap(),
+    );
+    mount.bind(&webhook);
+    webhook.ready().await.unwrap();
+
+    let edge = ctx.plugin(EdgePlugin, ()).await.unwrap();
+    edge.ready().await.unwrap();
+    let builtin = ctx
+        .lookup_service::<EdgeService>()
+        .unwrap()
+        .protect(Router::new().route("/edge", get_route(|| async { StatusCode::NO_CONTENT })));
+    let router = server.0.clone().with_plugin_routes(builtin);
+    let serving = tokio::spawn(async move {
+        server
+            .0
+            .serve(router, Box::pin(std::future::pending()))
+            .await
+    });
+
+    assert!(get(addr, "/edge", "").await.starts_with("HTTP/1.1 204"));
+    edge.dispose().await.unwrap();
+    assert!(get(addr, "/edge", "").await.starts_with("HTTP/1.1 503"));
+    let response = request(addr, "POST", "/webhook/github", "", "").await;
+    assert!(response.starts_with("HTTP/1.1 200"));
+    assert!(response.ends_with("github"));
+    let path = "/api/v2/plugin-demo/missing";
+    assert!(
+        get(addr, path, "")
+            .await
+            .contains("plugin_demo.record_not_found")
+    );
+    example.dispose().await.unwrap();
+    assert!(get(addr, path, "").await.contains("server.route_not_found"));
+    webhook.dispose().await.unwrap();
+    assert!(
+        request(addr, "POST", "/webhook/github", "", "")
+            .await
+            .starts_with("HTTP/1.1 404")
+    );
+    http.dispose().await.unwrap();
+    timeout(Duration::from_secs(3), serving)
         .await
         .unwrap()
         .unwrap()

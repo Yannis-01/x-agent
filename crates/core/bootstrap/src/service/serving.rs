@@ -19,7 +19,7 @@ use super::{
     worker_startup,
 };
 use crate::{ServerState, router_with_transport};
-use axum::{Extension, middleware};
+use axum::Extension;
 use codeagent_plugin_agent_runtime::agent_loop::{KernelModelProvider, KernelTextGateway};
 use std::{
     future::Future,
@@ -27,7 +27,7 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-use tokio::{net::TcpListener, sync::watch};
+use tokio::sync::watch;
 
 /// 接纳新 Turn 时只使用仍在线的 Provider 身份，确保持久记录与执行代次一致。
 pub(super) fn bind_static_provider_admission<P>(
@@ -401,10 +401,6 @@ impl LocalService {
     ) -> io::Result<()> {
         let startup_directory = std::env::current_dir().ok().map(Arc::from);
         let launcher_renewal_started = Instant::now();
-        let edge = self
-            .runtime
-            .service::<edge_plugin::EdgeService>()
-            .map_err(io::Error::other)?;
         let snapshots = self.snapshot_capture()?;
         let MaintenanceStartup {
             operator_store,
@@ -456,11 +452,10 @@ impl LocalService {
         let diagnostics_available = diagnostics.availability();
         let address = self.local_addr()?;
         let PreparedListener {
-            listener,
             listener_lease,
             emergency_publisher,
         } = prepare_listener(
-            self.listener,
+            &self.http,
             self.managed_plugin_emergency_publisher,
             !self.launcher_credential_renewals.is_empty(),
         )?;
@@ -604,7 +599,11 @@ impl LocalService {
                 state: self.state,
                 transport: self.transport,
                 sdk_ready: self.sdk_ready,
-                plugin_http: self.plugin_http.clone(),
+                plugin_http: self.http.clone(),
+                edge: self
+                    .runtime
+                    .service::<edge_plugin::EdgeService>()
+                    .map_err(io::Error::other)?,
                 data_dir: self.data_dir.clone(),
                 deletion_fence: self.deletion_fence,
                 plugin_inventory: self.plugin_inventory,
@@ -647,8 +646,7 @@ impl LocalService {
         app = app.layer(Extension(self.backup_status));
         let (served, launcher_credential_tasks) = listen(
             ListenerStartup {
-                edge,
-                listener,
+                http: self.http,
                 app,
                 address,
                 sdk_ready_token,
@@ -746,7 +744,8 @@ struct RouterContext {
     state: ServerState,
     transport: codeagent_plugin_configuration_and_feature_flags::Transport,
     sdk_ready: bool,
-    plugin_http: agent_plugin_http::PluginHttpRoutes,
+    edge: Arc<edge_plugin::EdgeService>,
+    plugin_http: Arc<core_services::http_server::HttpServerService>,
     data_dir: std::path::PathBuf,
     deletion_fence: super::SessionDeletionFence,
     plugin_inventory: Option<crate::InstalledPluginInventory>,
@@ -778,6 +777,7 @@ fn build_router(
         state,
         transport,
         sdk_ready,
+        edge,
         plugin_http,
         data_dir,
         deletion_fence,
@@ -822,7 +822,6 @@ fn build_router(
         )
         .with_state(state.clone());
     // Axum 从外向内执行后挂载的中间件。观测包住访问检查，访问检查先于业务处理器。
-    let plugin_methods = plugin_http.clone();
     let sdk_routes = if sdk_ready {
         axum::Router::new()
             .route(
@@ -841,7 +840,7 @@ fn build_router(
     } else {
         axum::Router::new()
     };
-    let mut app = router_with_transport(state, transport)
+    let app = router_with_transport(state, transport)
         .merge(sdk_routes)
         .merge(local_routes)
         .merge(diagnostics::routes())
@@ -851,25 +850,11 @@ fn build_router(
         .merge(plugin_emergency_routes)
         .merge(ui::router())
         .merge(hot_profile::routes())
-        .merge(model_credential_routes)
-        .method_not_allowed_fallback(move |request: axum::extract::Request| {
-            let routes = plugin_methods.clone();
-            async move {
-                match routes.dispatch_if_matched(request).await {
-                    Some(response) => response,
-                    None => crate::http_errors::method_not_allowed().await,
-                }
-            }
-        })
-        .fallback(move |request: axum::extract::Request| {
-            let routes = plugin_http.clone();
-            async move {
-                routes
-                    .dispatch_if_matched(request)
-                    .await
-                    .unwrap_or_else(crate::http_errors::route_not_found)
-            }
-        })
+        .merge(model_credential_routes);
+    let app = plugin_http
+        .0
+        .clone()
+        .with_plugin_routes(edge.protect(app))
         .layer(Extension(health_observer))
         .layer(Extension(
             crate::observability::event_connections::EventBacklog::default(),
@@ -883,19 +868,16 @@ fn build_router(
         .layer(Extension(deletion_fence))
         .layer(Extension(manual_backup))
         .layer(Extension(session_exports))
-        .layer(Extension(diagnostics))
-        .layer(middleware::from_fn_with_state(
-            startup_directory,
-            crate::http_request_directory::resolve,
-        ))
-        .layer(middleware::from_fn_with_state(access, access::check))
-        .layer(middleware::from_fn(crate::http_errors::catch_panic))
-        .layer(middleware::from_fn(crate::http_charset::ensure_utf8))
-        .layer(middleware::from_fn_with_state(
-            diagnostic_metrics,
-            diagnostics::metrics::observe,
-        ))
-        .layer(middleware::from_fn(crate::observability::observe_request));
+        .layer(Extension(diagnostics));
+    let mut app = codeagent_plugin_http_server::middleware::apply(
+        app,
+        startup_directory,
+        move |request, next| access::check(access.clone(), request, next),
+        move |status, elapsed| {
+            diagnostic_metrics.record(status, elapsed);
+            crate::observability::record_http(status, elapsed);
+        },
+    );
     if sdk_ready {
         app = app.layer(Extension(access::SdkHealthRoutes));
     }
@@ -1032,23 +1014,18 @@ async fn finish_serving(
 }
 
 struct PreparedListener {
-    listener: TcpListener,
     listener_lease: Option<Arc<std::net::TcpListener>>,
     emergency_publisher: Option<Arc<scoped_operator_token::PublishOperatorToken>>,
 }
 
 fn prepare_listener(
-    listener: TcpListener,
+    http: &core_services::http_server::HttpServerService,
     publisher: Option<Arc<scoped_operator_token::PublishOperatorToken>>,
     renew_credentials: bool,
 ) -> io::Result<PreparedListener> {
-    let (listener, listener_lease) = if publisher.is_some() || renew_credentials {
-        let socket = listener.into_std()?;
-        let lease = Arc::new(socket.try_clone()?);
-        (TcpListener::from_std(socket)?, Some(lease))
-    } else {
-        (listener, None)
-    };
+    let listener_lease = (publisher.is_some() || renew_credentials)
+        .then(|| http.0.listener_lease())
+        .transpose()?;
     let emergency_publisher = publisher.zip(listener_lease.clone()).map(
         |(publish, lease)| -> Arc<scoped_operator_token::PublishOperatorToken> {
             Arc::new(move |address, value, expiry| {
@@ -1059,7 +1036,6 @@ fn prepare_listener(
         },
     );
     Ok(PreparedListener {
-        listener,
         listener_lease,
         emergency_publisher,
     })
@@ -1154,8 +1130,7 @@ fn start_background_tasks(
 }
 
 struct ListenerStartup {
-    edge: Arc<edge_plugin::EdgeService>,
-    listener: TcpListener,
+    http: Arc<core_services::http_server::HttpServerService>,
     app: axum::Router,
     address: std::net::SocketAddr,
     sdk_ready_token: Option<io::Result<zeroize::Zeroizing<String>>>,
@@ -1174,8 +1149,7 @@ async fn listen(
     serving_stop: impl Future<Output = ()> + Send + 'static,
 ) -> io::Result<(io::Result<()>, Vec<credential_jobs::Completion>)> {
     let ListenerStartup {
-        edge,
-        listener,
+        http,
         app,
         address,
         sdk_ready_token,
@@ -1215,17 +1189,21 @@ async fn listen(
             if let Some(token) = sdk_ready_token {
                 crate::cli::sdk_serve::write_ready(address, &token?)?;
             }
-            edge.serve(listener, app, async move {
-                serving_stop.await;
-                stop_primary_on_shutdown.send_replace(true);
-                // 等待已进入系统凭据库的发布。监听还未释放，旧实例不能覆盖新实例的地址凭据。
-                if let Some(publisher) = emergency_credential_task
-                    && publisher.await.is_err()
-                {
-                    tracing::warn!("plugin emergency credential publisher interrupted");
-                }
-            })
-            .await
+            http.0
+                .serve(
+                    app,
+                    Box::pin(async move {
+                        serving_stop.await;
+                        stop_primary_on_shutdown.send_replace(true);
+                        // 等待已进入系统凭据库的发布。监听还未释放，旧实例不能覆盖新实例的地址凭据。
+                        if let Some(publisher) = emergency_credential_task
+                            && publisher.await.is_err()
+                        {
+                            tracing::warn!("plugin emergency credential publisher interrupted");
+                        }
+                    }),
+                )
+                .await
         }
         .await
     };

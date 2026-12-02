@@ -48,7 +48,7 @@ Cordis 运行时不在本仓：`cordis-rs`、`cordis-plugin-sdk`、`cordis-loade
 
 ## L2 与实现
 
-28 个逻辑位置包括 22 个平台位置与 6 个企业位置。目前 21 个位置有可运行 MVP，7 个按 SSOT 4.4 仅预留 ID/端口，不创建空实现目录。`contracts/core-plugins.json` 固定逻辑归属和交付状态，`scripts/generate_core_plugin_catalog.py` 生成 Rust 描述符，不能手改生成文件。
+固定设计基线包含 28 个逻辑位置，本仓额外交付平台插件 `http_server`。合计 23 个平台位置与 6 个企业位置，其中 22 个位置有可运行 MVP，7 个按 SSOT 4.4 仅预留 ID/端口，不创建空实现目录。`contracts/core-plugins.json` 固定逻辑归属和交付状态，`scripts/generate_core_plugin_catalog.py` 生成 Rust 描述符，不能手改生成文件。
 
 | L1 | plugin_id | 唯一实现 crate | 当前范围 |
 |---|---|---|---|
@@ -65,6 +65,7 @@ Cordis 运行时不在本仓：`cordis-rs`、`cordis-plugin-sdk`、`cordis-loade
 | `execution-and-scheduling` | `agent_coordination` | `—` | 仅预留契约 |
 | `execution-and-scheduling` | `agent_runtime` | `codeagent-plugin-agent-runtime` | MVP |
 | `execution-and-scheduling` | `background_jobs` | `codeagent-plugin-background-jobs` | MVP |
+| `interfaces-and-services` | `http_server` | `codeagent-plugin-http-server` | MVP |
 | `interfaces-and-services` | `sdk_integration` | `codeagent-plugin-sdk-integration` | MVP |
 | `interfaces-and-services` | `acp_integration` | `—` | 仅预留契约 |
 | `interfaces-and-services` | `cli_integration` | `codeagent-plugin-cli-integration` | MVP |
@@ -123,7 +124,8 @@ flowchart TD
 
 旧 Service 停止接纳后不会因重挂载而复活；已接纳事务返回实际提交结果。在途任务和 I/O 的许可保留至真实资源释放。维护许可必须来自当前控制器，不能用其他接纳器的许可替换。Edge 的 WebSocket 通过 `ManagedWebSocketUpgrade` 交付 handler 所有权；退役先关闭接纳并等待在途操作，再撤回空闲 handler、释放原始 I/O，不能只关闭 socket 副本后宣称排空。
 
-bootstrap 暂时仍包含已有 HTTP 路由和宿主适配；本次把入口与实现目录归属对齐，没有宣称所有业务逻辑已按最终需求重写。
+bootstrap 提供内置 HTTP 路由和本地服务鉴权策略，并在宿主完成恢复后发布 SDK ready 消息。
+独立的 `http_server` 插件持有监听端口和当前代次的动态路由表，并为内置和动态路由统一装配请求观测、JSON 字符集、panic 错误响应、宿主访问策略及工作目录解析中间件。宿主提供鉴权策略并消费状态码和耗时，用于诊断和遥测。业务插件通过 `HttpRegistrar` 注册接口，Cordis 在业务插件退役时撤销对应路由。动态 WebSocket 路由使用 HTTP 插件导出的 `ManagedWebSocketUpgrade`，业务插件或 HTTP 服务退役时会取消并等待升级回调释放资源。普通停机会结束 SSE 订阅和动态 WebSocket 回调，并等待已接纳的普通 HTTP 写请求结束。
 
 ## 检查
 

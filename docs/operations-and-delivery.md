@@ -16,7 +16,7 @@
 校验 Profile 与启动凭据 → 创建 cordis-rs 并显式挂载可信插件
 → 存储与授权 Service 就绪 → 应用编排恢复 Session 和 Turn
 → 管理插件与可用宿主发布已通过校验的能力路由
-→ 服务端组装 Web UI/API 路由 → Edge 按就绪或维护状态托管回环监听
+→ 服务端组装 Web UI/API 路由并应用 Edge 保护 → HTTP Server 插件按就绪或维护状态对外提供回环 HTTP 服务
 ```
 
 服务端通过自研 `cordis-rs` 启动插件。公开协议、部署命令和服务就绪语义沿用当前契约。

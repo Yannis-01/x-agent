@@ -7,14 +7,6 @@ use axum::{
 use futures_util::FutureExt;
 use std::panic::AssertUnwindSafe;
 
-pub(crate) fn route_not_found() -> Response {
-    ApiError::not_found("server.route_not_found", "Route not found").into_response()
-}
-
-pub(crate) async fn method_not_allowed() -> Response {
-    ApiError::method_not_allowed().into_response()
-}
-
 pub(crate) async fn catch_panic(request: Request, next: Next) -> Response {
     match AssertUnwindSafe(next.run(request)).catch_unwind().await {
         Ok(response) => response,

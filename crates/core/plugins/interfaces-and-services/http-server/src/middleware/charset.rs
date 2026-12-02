@@ -21,5 +21,5 @@ pub(crate) async fn ensure_utf8(request: Request, next: Next) -> Response {
 }
 
 #[cfg(test)]
-#[path = "../tests/unit/http_charset/tests.rs"]
+#[path = "../../tests/unit/middleware/charset.rs"]
 mod tests;

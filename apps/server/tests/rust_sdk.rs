@@ -1,8 +1,4 @@
-use agent_plugin_http::HttpRegistrar;
-use axum::{
-    Json,
-    http::{Method, header},
-};
+use codeagent_plugin_http_server::{HttpRegistrar, Json, Method, header};
 use codeagent_sdk::{
     ClientCredentials, EventData, SdkError, ServerOptions, SseOptions, create_code_agent,
     types::events::{event::Event as SdkEvent, global::GlobalEvent as SdkGlobalEvent},

@@ -24,7 +24,6 @@ use codeagent_plugin_session_management::storage::StorageError;
 use cordis_rs::{FiberState, Service};
 use core_contracts::PluginId;
 use std::{io, net::SocketAddr, path::Path, sync::Arc};
-use tokio::net::TcpListener;
 
 mod storage;
 use storage::StartupStorage;
@@ -200,7 +199,7 @@ impl LocalService {
             instance_lock,
             status_file,
             plugin_inventory,
-            listener,
+            http_plugin,
             deletion_fence,
             builtin_reattachment,
         } = tokio::task::spawn_blocking(move || {
@@ -218,14 +217,14 @@ impl LocalService {
         .map_err(io::Error::other)??;
         let recovered = verified_backup_recovery_started.is_some();
         let backup_status = backup_status.with_deletion_fence(deletion_fence.clone());
-        let listener = TcpListener::from_std(listener)
-            .inspect_err(|_| report_status(&status_file, ReasonCode::ListenerUnavailable))?;
+
         let instance_lock = Arc::new(instance_lock);
         let recovery_lock = instance_lock.clone();
         let recovery_inventory = plugin_inventory.clone();
         let mut runtime = BuiltinRuntime::new().with_instance_lock(instance_lock.clone());
         // 先完成 Cordis 装配。后续任一步失败时，使用同一个 Runtime 逆序退役已挂载插件。
         let init = async {
+            let http = runtime.mount_service::<_, core_services::http_server::HttpServerService>(http_plugin, ()).await?;
             let store = if recovered {
                 store
             } else {
@@ -382,14 +381,12 @@ impl LocalService {
                     .await?;
                 state.devices = Some(devices.as_ref().clone());
             }
-            runtime
-                .mount_service::<_, edge_plugin::EdgeService>(edge_plugin::EdgePlugin, ())
-                .await?;
-            Ok((state, maintenance, startup_profile, recovery_summary))
+            runtime.mount_service::<_, edge_plugin::EdgeService>(edge_plugin::EdgePlugin, ()).await?;
+            Ok((state, maintenance, startup_profile, recovery_summary, http))
         }
         .await;
         match init {
-            Ok((state, maintenance, startup_profile, recovery_summary)) => {
+            Ok((state, maintenance, startup_profile, recovery_summary, http)) => {
                 let profile_publication = startup_profile
                     .as_ref()
                     .map(hot_profile::StartupProfile::publication);
@@ -418,10 +415,9 @@ impl LocalService {
                     state,
                     snapshot_wake,
                     data_dir: service_data_dir,
-                    listener,
+                    http,
                     instance_lock,
                     runtime,
-                    plugin_http: Default::default(),
                     sdk_ready: false,
                     transport,
                     bucket,

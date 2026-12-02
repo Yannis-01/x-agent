@@ -188,6 +188,15 @@ impl ApiError {
         }
     }
 
+    pub fn invalid_request(error_code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self::checked(
+            StatusCode::BAD_REQUEST,
+            ApiErrorCode::InvalidRequest,
+            message,
+        )
+        .with_error_code(error_code)
+    }
+
     pub fn not_found(error_code: impl Into<String>, message: impl Into<String>) -> Self {
         Self::checked(StatusCode::NOT_FOUND, ApiErrorCode::NotFound, message)
             .with_error_code(error_code)
