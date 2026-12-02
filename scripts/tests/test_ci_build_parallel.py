@@ -114,7 +114,12 @@ class CiBuildParallel(unittest.TestCase):
         self.assertIn("CI_REPORT_V2", (self.root / "report").read_text())
         self.assertIn("17", (self.root / "report").read_text())
         self.assertIn("fixture BotGate diagnostics", (self.root / "botgate-console.log").read_text())
-        self.assertEqual(len((self.root / "dist").read_text().splitlines()), 15)
+        binaries = ("codeagent-core", "codeagent-server", "codeagent-client", "codeagent-tui",
+                    "codeagent-plugin-pack", "codeagent-updater", "codeagent-launcher")
+        expected = [f"{platform}/{binary}{'.exe' if platform == 'windows-x86_64' else ''}"
+                    for platform in BRANCHES[:-1] for binary in binaries]
+        paths = [Path(line) for line in (self.root / "dist").read_text().splitlines()]
+        self.assertCountEqual([f"{path.parent.name}/{path.name}" for path in paths], expected)
 
     def test_build_failure_preserves_exit_code_and_stops_other_branches(self):
         (self.root / "windows-x86_64.fail").touch()

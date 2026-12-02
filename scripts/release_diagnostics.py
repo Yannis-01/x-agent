@@ -17,7 +17,7 @@ DIAGNOSTIC_LIMIT = 128 * 1024
 STARTED = "CodeAgent listening on http://127.0.0.1:"
 
 
-def verify_diagnostics(raw, receipt):
+def verify_diagnostics(raw, receipt, expected_version):
     if (not isinstance(receipt, dict) or receipt.get("state") != "ready"
             or not 1 <= len(raw) <= DIAGNOSTIC_LIMIT
             or receipt.get("size_bytes") != len(raw)
@@ -36,8 +36,11 @@ def verify_diagnostics(raw, receipt):
     expected = {"format_version": 1, "files": [{
         "name": "diagnostics.json", "size_bytes": len(payload), "sha256": sha256(payload).hexdigest(),
     }]}
-    if manifest != expected or not isinstance(parse_json(payload), dict):
+    diagnostics = parse_json(payload)
+    if manifest != expected or not isinstance(diagnostics, dict):
         raise ReleaseError("diagnostic archive manifest does not match its content")
+    if diagnostics.get("server_version") != expected_version:
+        raise ReleaseError("running Core version does not match the signed release manifest")
 
 
 def bound_port(output):
@@ -73,10 +76,15 @@ def stop_service(port, bearer):
         connection.close()
 
 
-def smoke_diagnostics(server, client, root):
+def diagnostic_environment():
+    return {key: value for key, value in os.environ.items()
+            if key not in {"CLI_INSTALL_DIR", "CODEAGENTCLI_INSTALL_DIR", "CODEAGENT_RELEASE_ROOT"}
+            and not key.upper().startswith(("CODEAGENT_", "CODEAGENT3_", "ENTERPRISE_ENDPOINT_PACKAGE_"))}
+
+
+def smoke_diagnostics(server, client, root, expected_version):
     # 只启动本次解包的进程。隔离用户现有的服务、配置和凭据。
-    environment = {key: value for key, value in os.environ.items()
-                   if not key.upper().startswith("CODEAGENT_")}
+    environment = diagnostic_environment()
     bearer = secrets.token_hex(32)
     environment["CODEAGENT_BEARER_TOKEN"] = bearer
     data = root / "diagnostics-service"
@@ -91,7 +99,8 @@ def smoke_diagnostics(server, client, root):
             if export.returncode:
                 raise ReleaseError("release command could not export a diagnostic archive")
             with archive.open("rb") as source:
-                verify_diagnostics(source.read(DIAGNOSTIC_LIMIT + 1), parse_json(export.stdout.encode()))
+                verify_diagnostics(source.read(DIAGNOSTIC_LIMIT + 1), parse_json(export.stdout.encode()),
+                                   expected_version)
             stop_service(port, bearer)
             if process.wait(timeout=15) != 0:
                 raise ReleaseError("diagnostic smoke server did not stop cleanly")

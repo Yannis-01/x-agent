@@ -46,6 +46,16 @@ class NativeServiceAcceptance(unittest.TestCase):
             self.assertEqual(shell.commands.count("credential logout"), 3)
             self.assertLess(shell.commands.index("service-stop"), shell.commands.index("service-start"))
 
+    def test_release_acceptance_pins_the_same_root_for_install_and_uninstall(self):
+        with tempfile.TemporaryDirectory() as directory:
+            parent = Path(directory).resolve()
+            release_root = parent / "separate release"
+            release_root.mkdir()
+            shell = ServiceShell(self, parent / "fixture data", release_root=release_root)
+            self.assertEqual(self.accept(shell)["state"], "passed")
+            self.assertTrue(release_root.is_dir())
+            self.assertFalse(shell.registered)
+
     def test_failed_acceptance_uninstalls_and_preserves_the_original_error(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve() / "failed-fixture"
@@ -109,11 +119,12 @@ class NativeServiceAcceptance(unittest.TestCase):
             patch("service_acceptance.tempfile.gettempdir", return_value=shell.root.parent),
             patch.dict(os.environ, {"CODEAGENT_BEARER_TOKEN": "unrelated", "CodeAgent_PROFILE": "ignored"}),
         ):
-            return verify_service(Path("fixture-server"), Path("fixture-client"), platform=platform)
+            return verify_service(Path("fixture-server"), Path("fixture-client"), platform=platform,
+                                  release_root=shell.release_root)
 
 
 class ServiceShell:
-    def __init__(self, test, root, *, fail=(), partial=False, autostart=False):
+    def __init__(self, test, root, *, fail=(), partial=False, autostart=False, release_root=None):
         self.test = test
         self.root = root
         self.commands = []
@@ -125,6 +136,9 @@ class ServiceShell:
         self.autostart = autostart
         self.fixture_session = False
         self.credential_active = False
+        self.release_root = release_root
+        receipt = "service-registration-v2.json" if release_root else "service-registration-v1.sha256"
+        self.receipt = root / "data" / receipt
 
     def run(self, argv, *, env, **_):
         exe, *args = map(str, argv)
@@ -133,6 +147,8 @@ class ServiceShell:
         if exe == "fixture-server":
             self.test.assertEqual(Path(args[args.index("--data-dir") + 1]), self.root / "data")
             self.test.assertFalse(any(key.upper().startswith("CODEAGENT_") for key in env))
+            if self.release_root and action in {"service-install", "service-uninstall"}:
+                self.test.assertEqual(Path(args[args.index("--release-root") + 1]), self.release_root)
         else:
             self.test.assertEqual(
                 {key: value for key, value in env.items() if key.upper().startswith("CODEAGENT_")},
@@ -152,7 +168,7 @@ class ServiceShell:
             if self.autostart:
                 self.state = "Ready"
                 self.credential_active = True
-            (data / "service-registration-v1.sha256").write_text("0" * 64, encoding="ascii")
+            self.receipt.write_text("0" * 64, encoding="ascii")
         elif action == "service-start":
             self.state = "Ready"
             self.credential_active = True
@@ -179,7 +195,7 @@ class ServiceShell:
         elif action == "service-uninstall":
             self.registered = False
             self.state = "Stopped"
-            (self.root / "data" / "service-registration-v1.sha256").unlink()
+            self.receipt.unlink()
         elif action == "credential logout":
             self.test.assertEqual(self.state, "Ready")
             self.test.assertTrue(self.credential_active)

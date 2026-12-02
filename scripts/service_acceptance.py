@@ -17,7 +17,8 @@ from release_assets import ReleaseError
 
 
 HOST = "127.0.0.1"
-RECEIPT = "service-registration-v1.sha256"
+DIRECT_RECEIPT = "service-registration-v1.sha256"
+RELEASE_RECEIPT = "service-registration-v2.json"
 COMMAND_TIMEOUT = 110
 
 
@@ -64,12 +65,14 @@ def require_closed_port(port):
 
 
 class Fixture:
-    def __init__(self, server, client, root, port):
+    def __init__(self, server, client, root, port, release_root=None):
         self.server = server
         self.client = client
         self.data = root / "data"
         self.port = port
         self.bind = f"{HOST}:{port}"
+        self.release_options = ("--release-root", release_root) if release_root else ()
+        self.receipt = self.data / (RELEASE_RECEIPT if release_root else DIRECT_RECEIPT)
         self.pending_device_logout = False
         # 仅使用此验收端口对应的系统凭据，不继承开发会话的令牌或配置。
         self.environment = {key: value for key, value in os.environ.items()
@@ -95,7 +98,7 @@ class Fixture:
         return self.run(self.client, args, environment, " ".join(args[:2]))
 
     def install(self):
-        self.service("service-install", "--bind", self.bind)
+        self.service("service-install", *self.release_options, "--bind", self.bind)
 
     def await_state(self, wanted, *, held, seconds):
         deadline = time.monotonic() + seconds
@@ -135,10 +138,10 @@ class Fixture:
             self.revoke_test_device()
         finally:
             # 注册可能已由平台接受，但尚未写入收据。仅用完全相同的定义修复后再卸载。
-            if not (self.data / RECEIPT).is_file():
+            if not self.receipt.is_file():
                 self.install()
-            self.service("service-uninstall")
-            if (self.data / RECEIPT).exists():
+            self.service("service-uninstall", *self.release_options)
+            if self.receipt.exists():
                 raise ReleaseError("fixture registration receipt remains")
             require_closed_port(self.port)
 
@@ -153,10 +156,10 @@ def json_object(raw, operation):
     return value
 
 
-def verify_service(server, client, *, platform):
+def verify_service(server, client, *, platform, release_root=None):
     port = available_port()
     root = Path(tempfile.mkdtemp(prefix="codeagent-native-service-")).resolve()
-    fixture = Fixture(server, client, root, port)
+    fixture = Fixture(server, client, root, port, release_root)
     try:
         fixture.install()
         if platform == "darwin":
@@ -198,6 +201,7 @@ def main(argv=None):
     parser.add_argument("--execute", action="store_true", help="allow real registration in the current user session")
     parser.add_argument("--server", type=Path, required=True, help="trusted codeagent-server executable")
     parser.add_argument("--client", type=Path, required=True, help="trusted codeagent-client executable")
+    parser.add_argument("--release-root", type=Path, help="dedicated signed first-install root for launcher registration")
     options = parser.parse_args(argv)
     if not options.execute:
         parser.error("--execute is required to register a native fixture")
@@ -206,7 +210,8 @@ def main(argv=None):
         if not server.is_file() or not client.is_file():
             raise ReleaseError("the service and client executables must be existing files")
         native_user_session(sys.platform)
-        report = verify_service(server, client, platform=sys.platform)
+        release_root = options.release_root.resolve(strict=True) if options.release_root else None
+        report = verify_service(server, client, platform=sys.platform, release_root=release_root)
     except (ReleaseError, OSError) as error:
         parser.exit(1, f"{error}\n")
     print(json.dumps(report))

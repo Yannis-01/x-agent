@@ -106,7 +106,7 @@ pub(super) fn capture(context: &Context, store: &SqliteStore) -> Result<Snapshot
 
     let (schema_version, migration_version) = store.diagnostic_storage_versions()?;
     Ok(Snapshot {
-        server_version: env!("CARGO_PKG_VERSION"),
+        server_version: crate::PRODUCT_VERSION,
         host_api: HostCompatibility::default().api_version().to_string(),
         profile: ProfileView {
             name: if published.as_ref().is_some_and(|snapshot| {

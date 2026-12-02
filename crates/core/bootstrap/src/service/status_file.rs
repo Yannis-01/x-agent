@@ -1,5 +1,6 @@
 //! 本机用户服务的状态文件，供 CLI 和独立启动器读取。
 
+use codeagent_plugin_updates_and_operations::valid_release_version;
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File},
@@ -117,7 +118,7 @@ impl StatusFile {
             // 只有进程启动写入新的启动时间。退出人工维护保留旧值。
             || (status.reason_code == ReasonCode::Ready
                 && status.last_successful_start != Some(status.occurred_at))
-            || !valid_server_version(&status.server_version)
+            || !valid_release_version(&status.server_version)
         {
             return Err(invalid_data());
         }
@@ -135,7 +136,11 @@ impl StatusFile {
         self.publish_at(reason, timestamp)
     }
 
-    fn publish_at(&self, reason: ReasonCode, occurred_at: u64) -> io::Result<ServiceStatus> {
+    pub(crate) fn publish_at(
+        &self,
+        reason: ReasonCode,
+        occurred_at: u64,
+    ) -> io::Result<ServiceStatus> {
         let last_successful_start = if reason == ReasonCode::Ready {
             Some(occurred_at)
         } else {
@@ -150,12 +155,25 @@ impl StatusFile {
             state: reason.state(),
             reason_code: reason,
             occurred_at,
-            server_version: env!("CARGO_PKG_VERSION").to_owned(),
+            server_version: crate::PRODUCT_VERSION.to_owned(),
             last_successful_start,
             remediation: reason.remediation().to_owned(),
         };
         self.write(&status)?;
         Ok(status)
+    }
+
+    pub(crate) fn restore(&self, status: &ServiceStatus) -> io::Result<()> {
+        self.write(status)
+    }
+
+    pub(crate) fn clear(&self) -> io::Result<()> {
+        match fs::remove_file(&self.path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        sync_private_file_parent(&self.path)
     }
 
     fn open_existing(&self) -> io::Result<Option<File>> {
@@ -167,7 +185,13 @@ impl StatusFile {
         if !metadata.is_file() || metadata.file_type().is_symlink() {
             return Err(invalid_data());
         }
-        let file = File::open(&self.path)?;
+        // 挂载更新路由前会清除首次启动提前发布的记录。读取方在取得元数据之后
+        // 遇到删除，应把这次读取视为无记录，而不是向调用方传播 NotFound。
+        let file = match File::open(&self.path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -281,26 +305,6 @@ fn replace_status_file(mut staging: tempfile::NamedTempFile, path: &Path) -> io:
 
 fn invalid_data() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "invalid service status file")
-}
-
-fn valid_server_version(version: &str) -> bool {
-    if version.len() > 128
-        || !version
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'+' | b'.'))
-    {
-        return false;
-    }
-    let mut numbers = version
-        .split(['-', '+'])
-        .next()
-        .unwrap_or_default()
-        .split('.');
-    (0..3).all(|_| {
-        numbers
-            .next()
-            .is_some_and(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
-    }) && numbers.next().is_none()
 }
 
 #[cfg(test)]

@@ -99,9 +99,15 @@ async fn terminal_pauses_commands_then_uses_the_reauthenticated_client() {
     let (send_line, mut input) = mpsc::channel(1);
     let (send_event, mut events) = mpsc::channel(1);
     let terminal = tokio::spawn(async move {
-        interact(old, &mut screen, &mut input, &mut events)
-            .await
-            .unwrap();
+        interact(
+            old,
+            &mut screen,
+            &mut input,
+            &mut events,
+            Updates::default(),
+        )
+        .await
+        .unwrap()
     });
     let deadline = Duration::from_secs(2);
     send_event.send(Update::Retry).await.unwrap();
@@ -122,7 +128,10 @@ async fn terminal_pauses_commands_then_uses_the_reauthenticated_client() {
     send_line.send(Ok("/status".into())).await.unwrap();
     timeout(deadline, ready.notified()).await.unwrap();
     send_line.send(Ok("/quit".into())).await.unwrap();
-    timeout(deadline, terminal).await.unwrap().unwrap();
+    assert_eq!(
+        timeout(deadline, terminal).await.unwrap().unwrap(),
+        ExitCode::SUCCESS
+    );
     assert_eq!(
         *recorded.lock().unwrap(),
         [
@@ -177,9 +186,15 @@ async fn polling_survives_a_concurrent_session_event() {
     let (send_line, mut input) = mpsc::channel(1);
     let (send_event, mut events) = mpsc::channel(1);
     let observing = tokio::spawn(async move {
-        interact(client, &mut screen, &mut input, &mut events)
-            .await
-            .unwrap();
+        interact(
+            client,
+            &mut screen,
+            &mut input,
+            &mut events,
+            Updates::default(),
+        )
+        .await
+        .unwrap()
     });
     let deadline = Duration::from_secs(2);
     timeout(deadline, pending.notified()).await.unwrap();
@@ -204,7 +219,7 @@ async fn polling_survives_a_concurrent_session_event() {
     timely.notify_one();
     let announced = timeout(deadline, alert_written.notified()).await;
     send_line.send(Ok("/quit".into())).await.unwrap();
-    observing.await.unwrap();
+    assert_eq!(observing.await.unwrap(), ExitCode::SUCCESS);
     server.abort();
     assert!(
         announced.is_ok(),
@@ -234,13 +249,20 @@ async fn ordinary_session_exits_on_a_scoped_read_only_status() {
     let mut screen = Screen::new("cached-session".into(), &mut output);
     let (send_line, mut input) = mpsc::channel(1);
     let (_send_event, mut events) = mpsc::channel(1);
-    timeout(
+    let exit = timeout(
         Duration::from_secs(2),
-        interact(client, &mut screen, &mut input, &mut events),
+        interact(
+            client,
+            &mut screen,
+            &mut input,
+            &mut events,
+            Updates::default(),
+        ),
     )
     .await
     .unwrap()
     .unwrap();
+    assert_eq!(exit, ExitCode::SUCCESS);
     drop(input);
     assert!(send_line.send(Ok("/approval yes".into())).await.is_err());
     let output = String::from_utf8(output).unwrap();

@@ -15,7 +15,7 @@ barrier() {
 case "${0##*/}" in
     runWithLog) shift 3; exec "$@" ;;
     saveReport) cat > "$STATE/report" ;;
-    saveDist) find "$@" -type f -printf '%f\n' > "$STATE/dist" ;;
+    saveDist) find "$@" -type f -print > "$STATE/dist" ;;
     saveLogs)
         for path in "$@"; do
             if [[ -f "$path" ]]; then cp -- "$path" "$STATE/"; fi
@@ -37,7 +37,7 @@ case "${0##*/}" in
         barrier "$phase"
         [[ ! -e "$STATE/$phase.fail" ]] || exit 47
         mkdir -p "$dir"
-        for bin in codeagent-core codeagent-server codeagent-client codeagent-tui codeagent-plugin-pack; do
+        for bin in codeagent-core codeagent-server codeagent-client codeagent-tui codeagent-plugin-pack codeagent-updater codeagent-launcher; do
             echo fixture > "$dir/$bin$suffix"
             chmod +x "$dir/$bin$suffix"
         done
