@@ -10,13 +10,10 @@ pub(super) async fn run_cleanup(
     run_id: &RunId,
 ) -> CleanupReport {
     let futures = listeners.iter().map(|listener| async {
-        match AssertUnwindSafe(async { listener.cleanup(run_id).await })
+        AssertUnwindSafe(async { listener.cleanup(run_id).await })
             .catch_unwind()
             .await
-        {
-            Ok(result) => result,
-            Err(_) => Err("cleanup listener panicked".to_owned()),
-        }
+            .unwrap_or_else(|_| Err("cleanup listener panicked".to_owned()))
     });
     let errors: Vec<_> = join_all(futures)
         .await
@@ -166,6 +163,6 @@ impl<C: ContextAssemblyDelegate, M: ModelRequestDelegate, T: ToolExecutionDelega
         ctx.current.succeeded = ctx.current.errors.is_empty() && !ctx.stopped();
         ctx.current.stop_reason = ctx.report.stop_reason.clone();
         ctx.report.turns.push(ctx.current.clone());
-        ctx.history.push(std::mem::take(&mut ctx.data));
+        ctx.history.push(std::mem::take(&mut ctx.payload.turn));
     }
 }

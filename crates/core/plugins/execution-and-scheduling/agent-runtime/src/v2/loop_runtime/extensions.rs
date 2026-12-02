@@ -49,3 +49,19 @@ pub trait CleanupListener: Send + Sync {
     /// 等待当前监听器的清理工作结束，再返回该 Run 的清理结果。
     fn cleanup<'a>(&'a self, run_id: &'a RunId) -> HookFuture<'a, ()>;
 }
+
+/// 普通 Phase 的 Waterfall 接入点：把 `LoopContext` 交给所有已注册的监听方修改。
+///
+/// 当前是占位实现：各方法默认不做任何事。待宿主提供 `ctx.waterfall` 分发能力后，
+/// 在这里补上按注册顺序把 `LoopContext` 逐个交给监听方的逻辑；引擎调用点和
+/// 签名保持不变。
+pub trait PhaseWaterfall: Send + Sync {
+    /// 在阶段处理器调用之前运行，监听方可调整本轮工作数据或请求停止。
+    fn before<'a>(&'a self, _: Phase, _: &'a mut LoopContext) -> HookFuture<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
+    /// 在阶段处理器调用之后运行，监听方可读取实际结果并补充本轮数据。
+    fn after<'a>(&'a self, _: Phase, _: PhaseResult, _: &'a mut LoopContext) -> HookFuture<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
+}

@@ -17,6 +17,10 @@ impl<C: ContextAssemblyDelegate, M: ModelRequestDelegate, T: ToolExecutionDelega
                 break;
             }
         }
+        if let Err(e) = self.waterfall.before(phase, ctx).await {
+            ctx.record_error(phase.into(), LoopErrorReason::BeforeHook, e);
+            ctx.fatal = true;
+        }
         if !self.event(LoopEvent::Before(phase), ctx).await {
             ctx.fatal = true;
         }
@@ -51,6 +55,10 @@ impl<C: ContextAssemblyDelegate, M: ModelRequestDelegate, T: ToolExecutionDelega
                 ctx.fatal = true;
             }
         }
+        if let Err(e) = self.waterfall.after(phase, result, ctx).await {
+            ctx.record_error(phase.into(), LoopErrorReason::AfterHook, e);
+            ctx.fatal = true;
+        }
         if !self.event(LoopEvent::After(phase), ctx).await {
             ctx.fatal = true;
         }
@@ -83,13 +91,13 @@ impl<C: ContextAssemblyDelegate, M: ModelRequestDelegate, T: ToolExecutionDelega
                         }
                         ContextAssemblyError::Failed(m) => (LoopErrorReason::HandlerFailed, m),
                     })?;
-                ctx.data.messages = out.messages;
+                ctx.payload.turn.messages = out.messages;
                 ctx.add_usage(&out.usage);
             }
             Phase::ModelRequest => {
                 let input = ModelRequestInput {
                     run_id,
-                    messages: ctx.data.messages.clone(),
+                    messages: ctx.payload.turn.messages.clone(),
                     context: ctx.input.agent_context.as_ref().clone(),
                 };
                 let out = self
@@ -120,11 +128,11 @@ impl<C: ContextAssemblyDelegate, M: ModelRequestDelegate, T: ToolExecutionDelega
                     })?;
                 ctx.record_model_usage(out.submitted, Some(&out.usage));
                 ctx.usage_unknown |= out.usage_unknown;
-                ctx.data.model_response = out.response;
-                ctx.data.tool_calls = out.tool_calls;
+                ctx.payload.turn.model_response = out.response;
+                ctx.payload.turn.tool_calls = out.tool_calls;
             }
             Phase::ToolExecution => {
-                let count = u32::try_from(ctx.data.tool_calls.len()).map_err(|_| {
+                let count = u32::try_from(ctx.payload.turn.tool_calls.len()).map_err(|_| {
                     (
                         LoopErrorReason::HandlerFailed,
                         "tool batch too large".into(),
@@ -137,7 +145,7 @@ impl<C: ContextAssemblyDelegate, M: ModelRequestDelegate, T: ToolExecutionDelega
                 }
                 let input = ToolExecutionInput {
                     run_id,
-                    tool_calls: ctx.data.tool_calls.clone(),
+                    tool_calls: ctx.payload.turn.tool_calls.clone(),
                 };
                 ctx.current.tools_submitted = count;
                 ctx.current.usage.tool_calls = count;
@@ -158,7 +166,7 @@ impl<C: ContextAssemblyDelegate, M: ModelRequestDelegate, T: ToolExecutionDelega
                         "tool result count differs from submitted calls".into(),
                     ));
                 }
-                ctx.data.tool_results = out.results;
+                ctx.payload.turn.tool_results = out.results;
                 ctx.add_usage(&out.usage);
             }
         }

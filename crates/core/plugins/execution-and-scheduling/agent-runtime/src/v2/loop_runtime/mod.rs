@@ -7,9 +7,9 @@ mod phases;
 
 pub use context::LoopContext;
 pub use core_contracts::execution_and_scheduling::{
-    Continuation, LoopEvent, LoopLimits, Phase, PhaseResult, TurnData,
+    Continuation, LoopEvent, LoopLimits, LoopPayload, LoopTurn, Phase, PhaseResult,
 };
-pub use extensions::{CleanupListener, HookFuture, LoopExtension};
+pub use extensions::{CleanupListener, HookFuture, LoopExtension, PhaseWaterfall};
 
 use crate::v2::delegates::{DefaultContext, EmptyDelegates, SharedModel};
 use core_contracts::execution_and_scheduling::*;
@@ -25,6 +25,8 @@ pub struct EngineFactory<C, M, T> {
     model: Arc<M>,
     tools: Arc<T>,
     extensions: Vec<Arc<dyn LoopExtension>>,
+    /// 普通 Phase 的 Waterfall 接入点；默认为空实现，不向任何监听方分发。
+    waterfall: Arc<dyn PhaseWaterfall>,
     limits: LoopLimits,
 }
 impl<C, M, T> Clone for EngineFactory<C, M, T> {
@@ -34,6 +36,7 @@ impl<C, M, T> Clone for EngineFactory<C, M, T> {
             model: self.model.clone(),
             tools: self.tools.clone(),
             extensions: self.extensions.clone(),
+            waterfall: self.waterfall.clone(),
             limits: self.limits.clone(),
         }
     }
@@ -55,6 +58,7 @@ impl<C, M, T> EngineFactory<C, M, T> {
             model: Arc::new(model),
             tools: Arc::new(tools),
             extensions: Vec::new(),
+            waterfall: Arc::new(NoWaterfall),
             limits: LoopLimits::default(),
         }
     }
@@ -69,7 +73,16 @@ impl<C, M, T> EngineFactory<C, M, T> {
         self.extensions.sort_by_key(|e| e.priority());
         self
     }
+    /// 替换普通 Phase 的 Waterfall 接入点；未替换时不向任何监听方分发。
+    pub fn with_phase_waterfall(mut self, waterfall: Arc<dyn PhaseWaterfall>) -> Self {
+        self.waterfall = waterfall;
+        self
+    }
 }
+
+/// 默认的 Waterfall 占位实现：不持有监听方，所有分派直接成功。
+struct NoWaterfall;
+impl PhaseWaterfall for NoWaterfall {}
 impl<C: ContextAssemblyDelegate, M: ModelRequestDelegate, T: ToolExecutionDelegate> LoopFactory
     for EngineFactory<C, M, T>
 {

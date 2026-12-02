@@ -435,6 +435,140 @@ async fn handler_after_and_finalize_errors_are_retained_in_order() {
     assert!(r.continuation_history.is_empty());
 }
 
+#[derive(Default)]
+struct RecordingWaterfall {
+    /// 按调用顺序保存 (钩子位置, 阶段)，以及每次拿到的 RunId 与轮数。
+    calls: Mutex<Vec<(&'static str, Phase, String, usize)>>,
+}
+impl PhaseWaterfall for RecordingWaterfall {
+    fn before<'a>(&'a self, phase: Phase, ctx: &'a mut LoopContext) -> HookFuture<'a, ()> {
+        self.calls.lock().unwrap().push((
+            "before",
+            phase,
+            ctx.run_id().to_string(),
+            ctx.turns().len(),
+        ));
+        Box::pin(async { Ok(()) })
+    }
+    fn after<'a>(
+        &'a self,
+        phase: Phase,
+        _: PhaseResult,
+        ctx: &'a mut LoopContext,
+    ) -> HookFuture<'a, ()> {
+        self.calls.lock().unwrap().push((
+            "after",
+            phase,
+            ctx.run_id().to_string(),
+            ctx.turns().len(),
+        ));
+        Box::pin(async { Ok(()) })
+    }
+}
+/// 占位接入点在三个普通 Phase 的前后各被调用一次，并拿到当前 Run 的上下文。
+#[tokio::test]
+async fn phase_waterfall_receives_loop_context_around_every_phase() {
+    let waterfall = Arc::new(RecordingWaterfall::default());
+    let report = DefaultLoopFactory::default()
+        .with_phase_waterfall(waterfall.clone())
+        .create(input())
+        .unwrap()
+        .run()
+        .await;
+    assert_eq!(report.outcome, LoopOutcome::Completed);
+    let calls = waterfall.calls.lock().unwrap();
+    assert_eq!(
+        calls
+            .iter()
+            .map(|(hook, phase, _, _)| (*hook, *phase))
+            .collect::<Vec<_>>(),
+        [
+            ("before", Phase::ContextAssembly),
+            ("after", Phase::ContextAssembly),
+            ("before", Phase::ModelRequest),
+            ("after", Phase::ModelRequest),
+            ("before", Phase::ToolExecution),
+            ("after", Phase::ToolExecution),
+        ]
+    );
+    // 借用指向的是引擎持有的同一份 LoopContext：RunId 与当前轮数都能读到。
+    assert!(
+        calls
+            .iter()
+            .all(|(_, _, run_id, turns)| run_id == "r" && *turns == 0)
+    );
+}
+
+/// 接入点在 Before 返回错误时阻止处理器，After 仍被调用并看到“未执行”结果。
+#[tokio::test]
+async fn phase_waterfall_before_error_blocks_handler_and_after_still_runs() {
+    struct Reject;
+    impl PhaseWaterfall for Reject {
+        fn before<'a>(&'a self, phase: Phase, _: &'a mut LoopContext) -> HookFuture<'a, ()> {
+            Box::pin(async move {
+                if phase == Phase::ModelRequest {
+                    Err("waterfall rejected".into())
+                } else {
+                    Ok(())
+                }
+            })
+        }
+        fn after<'a>(
+            &'a self,
+            phase: Phase,
+            result: PhaseResult,
+            ctx: &'a mut LoopContext,
+        ) -> HookFuture<'a, ()> {
+            ctx.payload
+                .extras
+                .insert(format!("after:{phase:?}"), format!("{result:?}"));
+            Box::pin(async { Ok(()) })
+        }
+    }
+    #[derive(Default)]
+    struct ReadExtras(Mutex<Vec<(String, String)>>);
+    impl LoopExtension for ReadExtras {
+        fn finalize<'a>(&'a self, ctx: &'a mut LoopContext) -> HookFuture<'a, ()> {
+            let mut seen = self.0.lock().unwrap();
+            seen.extend(
+                ctx.payload
+                    .extras
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone())),
+            );
+            Box::pin(async { Ok(()) })
+        }
+    }
+    struct Forbidden;
+    impl ModelRequestDelegate for Forbidden {
+        async fn execute_model_request(
+            &self,
+            _: ModelRequestInput,
+            _: CancellationToken,
+        ) -> Result<ModelRequestOutput, ModelRequestFailure> {
+            unreachable!("handler must not run after the Before waterfall failed")
+        }
+    }
+    let ext = Arc::new(ReadExtras::default());
+    let r = EngineFactory::new(EmptyDelegates, Forbidden, EmptyDelegates)
+        .with_extension(ext.clone())
+        .with_phase_waterfall(Arc::new(Reject))
+        .create(input())
+        .unwrap()
+        .run()
+        .await;
+    assert_eq!(r.outcome, LoopOutcome::Failed);
+    assert_eq!(r.errors[0].reason, LoopErrorReason::BeforeHook);
+    assert_eq!(r.errors[0].phase, ErrorPhase::ModelRequest);
+    assert_eq!(r.turns[0].phases[1].result, PhaseResult::NotExecuted);
+    assert!(r.turns[0].phases[2].skipped.is_some());
+    // After 写入的数据留在同一份 LoopContext 中，后续钩子可以读到。
+    let seen = ext.0.lock().unwrap();
+    assert!(seen.contains(&("after:ModelRequest".to_owned(), "NotExecuted".to_owned())));
+    // 被前置错误整体跳过的阶段不进入 Phase 协议，接入点不会收到它的调用。
+    assert!(!seen.iter().any(|(key, _)| key == "after:ToolExecution"));
+}
+
 struct PendingContinuation {
     started: tokio::sync::Notify,
     release: tokio::sync::Notify,

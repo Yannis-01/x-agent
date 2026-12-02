@@ -2,7 +2,7 @@
 
 use super::CleanupListener;
 use core_contracts::{TurnId, execution_and_scheduling::*};
-use std::{collections::BTreeMap, sync::Arc};
+use std::sync::Arc;
 use tokio::time::Instant;
 
 /// 扩展可读取执行事实、调整本轮工作数据；阶段计数与终态由引擎维护。
@@ -27,11 +27,10 @@ pub struct LoopContext {
     /// 模型请求已提交但未报告用量，预算无法准确判断时拒绝后续请求。
     pub(super) usage_unknown: bool,
     /// 已结算轮次的消息、模型回复和工具结果，供后续 Turn 装配上下文。
-    pub(super) history: Vec<TurnData>,
-    /// 当前轮的消息、模型回复和工具结果，Turn 结束后移入本 Run 的历史。
-    pub data: TurnData,
-    /// 同一 Run 内供多个扩展共享的键值数据。
-    pub extras: BTreeMap<String, String>,
+    pub(super) history: Vec<LoopTurn>,
+    /// 交给扩展读写的数据：本轮工作数据 `turn` 与跨轮共享的扩展数据 `extras`。
+    /// 契约类型定义在 `core-contracts`，Waterfall 各边界的监听方都拿到它。
+    pub payload: LoopPayload,
 }
 impl LoopContext {
     pub(super) fn new(input: LoopInput, limits: LoopLimits) -> Self {
@@ -51,9 +50,8 @@ impl LoopContext {
             limits,
             deadline,
             history: Vec::new(),
-            data: Default::default(),
+            payload: Default::default(),
             current: Default::default(),
-            extras: Default::default(),
             fatal: false,
             recoverable: false,
             cleanup: Vec::new(),
@@ -93,7 +91,7 @@ impl LoopContext {
         &self.report.continuation_history
     }
     /// 读取本 Run 此前已结算轮次的消息与工具输出。
-    pub fn history(&self) -> &[TurnData] {
+    pub fn history(&self) -> &[LoopTurn] {
         &self.history
     }
     /// 返回已记录的首个停止原因，供后续阶段沿用。
@@ -171,7 +169,7 @@ impl LoopContext {
         !self.stopped()
     }
     pub(super) fn open_turn(&mut self) {
-        self.data = TurnData::default();
+        self.payload.turn = LoopTurn::default();
         self.current = TurnSummary {
             turn_id: TurnId::new(format!("{}/{}", self.input.run_id, self.turns().len() + 1)),
             ..Default::default()
