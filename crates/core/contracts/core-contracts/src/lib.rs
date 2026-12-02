@@ -71,4 +71,8 @@ pub mod runtime_diagnostics;
 pub mod plugin_descriptor;
 
 mod subprocess;
+mod tool_access;
+mod tool_runtime;
 pub use subprocess::*;
+pub use tool_access::*;
+pub use tool_runtime::*;

@@ -33,6 +33,8 @@ Testcontainers 专项将仓库内的静态模型夹具构建为 `scratch` 镜像
 
 本地运行 `python -B scripts/check_plugin_boundaries.py` 可核对生产依赖方向和 Cordis 适配入口，包含平台专属依赖。业务插件与公共契约的具体归属见[插件目录与依赖边界](plugin-boundaries.md)。
 
+运行包含 Criterion benchmark 的 `cargo test --workspace --all-targets --locked` 时，为本次命令设置绝对 `CRITERION_HOME`（通常为当前工作区的 `target/criterion`）。Criterion 未取得显式输出目录时会派生 `cargo metadata`，在外层 Cargo 持有包缓存锁时可能相互等待；CI 的 workspace 测试步骤也显式设置该目录。本机大工作区构建使用 `-j 2` 与仓库资源预算对齐，避免并行编译和链接耗尽 Windows 提交内存；这不减少测试目标或用例。
+
 ### 必测场景
 
 - 同一幂等键重复提交 Turn。
