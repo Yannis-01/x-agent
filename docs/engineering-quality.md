@@ -33,6 +33,12 @@ Testcontainers 专项将仓库内的静态模型夹具构建为 `scratch` 镜像
 
 本地运行 `python -B scripts/check_plugin_boundaries.py` 可核对生产依赖方向和 Cordis 适配入口，包含平台专属依赖。业务插件与公共契约的具体归属见[插件目录与依赖边界](plugin-boundaries.md)。
 
+存储基础设施使用 `cargo test -p codeagent-plugin-storage --all-targets --locked` 验证。`tests/plugin.rs` 通过真实 Cordis 代次验证三个介质的发布、读写、退役和旧引用失效；`tests/storage_process.rs` 使用子进程验证普通文件完整覆盖、JSONL 独占以及 SQLite 共用数据库。
+
+存储专项的 `resources.rs` 覆盖多目录、打开配额回收和非法路径无副作用；`db/cases.rs` 覆盖业务表声明、值、查询与结果预算，`db/concurrency.rs` 覆盖普通写入、组合事务和关闭顺序，`db/upsert.rs` 覆盖按主键新增或更新、联合主键、唯一约束、预算和组合回滚。阶段故障和 SQLite 同步故障使用测试侧故障注入验证，不向生产接口暴露故障开关。
+
+本轮只在 Windows 执行实机验收；Linux 和 macOS 的平台实现参与编译边界与源码审查，但在取得对应环境前不声明实机通过。File、JSONL 的真实磁盘故障演练后补，本轮自动化阶段故障回归不等同于真实断电或文件系统同步故障验收。
+
 运行包含 Criterion benchmark 的 `cargo test --workspace --all-targets --locked` 时，为本次命令设置绝对 `CRITERION_HOME`（通常为当前工作区的 `target/criterion`）。Criterion 未取得显式输出目录时会派生 `cargo metadata`，在外层 Cargo 持有包缓存锁时可能相互等待；CI 的 workspace 测试步骤也显式设置该目录。本机大工作区构建使用 `-j 2` 与仓库资源预算对齐，避免并行编译和链接耗尽 Windows 提交内存；这不减少测试目标或用例。
 
 ### 必测场景

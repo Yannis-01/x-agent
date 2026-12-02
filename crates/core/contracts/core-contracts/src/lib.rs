@@ -77,6 +77,7 @@ pub use core_domain_events::{Durability, EventRecord};
 pub mod runtime_diagnostics;
 
 pub mod plugin_descriptor;
+pub mod storage;
 
 #[path = "execution-and-scheduling/mod.rs"]
 pub mod execution_and_scheduling;
