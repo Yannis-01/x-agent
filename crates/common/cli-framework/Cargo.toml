@@ -1,0 +1,15 @@
+[package]
+name = "cli-framework"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+clap = { version = "4", features = ["string"] }
+cmdline-contracts = { path = "../../core/contracts/cmdline-contracts" }
+cordis-plugin-sdk = { workspace = true }
+serde_json = "1"
+tokio = { version = "1", features = ["macros"] }
+
+[dev-dependencies]
+cmdline-host = { path = "../cmdline-host" }
+tokio = { version = "1", features = ["rt", "macros", "time"] }

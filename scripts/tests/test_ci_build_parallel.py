@@ -91,6 +91,23 @@ class CiBuildParallel(unittest.TestCase):
         self.assertCountEqual([f"{path.parent.name}/{path.name}" for path in paths], expected)
         self.assertEqual((self.root / "saveDist.calls").read_text().splitlines(), ["saved"])
 
+    def test_single_compiler_slot_stages_releases_before_gate(self):
+        for platform in BRANCHES[:-1]:
+            self.release(platform)
+        self.start(CARGO_BUILD_JOBS="1")
+
+        gate = self.root / "gate.pid"
+        deadline = time.monotonic() + 8
+        while not gate.exists() and self.job.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertTrue(gate.exists(), self.log.read_text())
+        self.assert_release_artifacts()
+        self.assertIsNone(self.job.poll())
+
+        self.release("gate")
+        self.assertEqual(self.job.wait(timeout=10), 0, self.log.read_text())
+        self.assert_release_artifacts()
+
     def test_releases_are_saved_while_gate_is_still_running(self):
         self.start()
         self.wait_for_branches()
@@ -178,6 +195,44 @@ class CiBuildParallel(unittest.TestCase):
         (self.root / "scripts/check_plugin_boundaries.py").write_text("raise SystemExit(37)\n")
         self.start()
         self.assertEqual(self.job.wait(timeout=10), 37, self.log.read_text())
+        self.assertFalse(any(self.root.glob("*.pid")))
+
+    def install_catalog_generator(self, inventory):
+        script = Path("scripts/generate_core_plugin_catalog.py")
+        shutil.copyfile(ROOT / script, self.root / script)
+        contracts = self.root / "contracts"
+        contracts.mkdir()
+        (contracts / "core-plugins.json").write_text(inventory)
+        formatter = self.bin / "rustfmt"
+        formatter.write_text("#!/bin/sh\nexec cat\n")
+        formatter.chmod(0o755)
+
+    def test_stale_catalog_preflight_reports_repair_without_changing_output(self):
+        self.install_catalog_generator('{"plugins": []}')
+        relative = Path("crates/core/contracts/core-contracts/src/plugin_descriptor.rs")
+        target = self.root / relative
+        target.parent.mkdir(parents=True)
+        for original in (None, b"// old catalog\n"):
+            with self.subTest(original=original):
+                if original is not None:
+                    target.write_bytes(original)
+                self.start()
+                self.assertNotEqual(self.job.wait(timeout=10), 0)
+                log = self.log.read_text()
+                lines = [line.strip() for line in log.splitlines()]
+                command = "python3 scripts/generate_core_plugin_catalog.py"
+                self.assertLess(lines.index(command), lines.index(command + " --check"))
+                self.assertIn(relative.as_posix(), log)
+                self.assertEqual(target.read_bytes() if target.exists() else None, original)
+                self.assertFalse(any(self.root.glob("*.pid")))
+
+    def test_invalid_catalog_inventory_keeps_parse_error_without_repair_hint(self):
+        self.install_catalog_generator("{")
+        self.start()
+        self.assertNotEqual(self.job.wait(timeout=10), 0)
+        log = self.log.read_text()
+        self.assertIn("JSONDecodeError", log)
+        self.assertNotIn("python3 scripts/generate_core_plugin_catalog.py", log)
         self.assertFalse(any(self.root.glob("*.pid")))
 
     def test_gate_output_overlapping_cargo_target_starts_no_workers(self):

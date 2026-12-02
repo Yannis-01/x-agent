@@ -70,11 +70,308 @@ class PluginBoundaries(unittest.TestCase):
         self.assertTrue(any("crates/core/contracts/consumer" in item and "shared code must not depend" in item
                             and "model-management/provider" in item for item in CHECKER.check_boundaries(root)))
 
+    def test_search_backend_abstraction_is_forbidden_in_tool_contracts(self):
+        root = self.fixture('', owner="crates/core/contracts/consumer")
+        (root / "crates/core/contracts/consumer/src/lib.rs").write_text(
+            "pub trait SearchBackend {}", encoding="utf-8")
+        self.assertTrue(any(
+            "forbidden SearchBackend" in item and "SubprocessExecutor" in item
+            for item in CHECKER.check_boundaries(root)
+        ))
+
+    def test_search_backend_abstraction_is_forbidden_in_custom_contract_target(self):
+        root = self.fixture('', owner="crates/core/contracts/consumer")
+        manifest = root / "crates/core/contracts/consumer/Cargo.toml"
+        with manifest.open("a", encoding="utf-8") as output:
+            output.write('\n[lib]\npath="contract.rs"\n')
+        (root / "crates/core/contracts/consumer/contract.rs").write_text(
+            "pub trait SearchBackend {}", encoding="utf-8")
+        self.assertTrue(any(
+            "forbidden SearchBackend" in item and "contract.rs" in item
+            for item in CHECKER.check_boundaries(root)
+        ))
+
+    def test_tool_plugin_cannot_spawn_processes_without_subprocess_executor(self):
+        root = self.fixture('', owner="crates/core/plugins/tools-and-extensions/consumer")
+        (root / "crates/core/plugins/tools-and-extensions/consumer/src/lib.rs").write_text(
+            'fn run() { let _ = std::process::Command::new("tool"); }', encoding="utf-8")
+        self.assertTrue(any(
+            "std::process::Command" in item and "SubprocessExecutor" in item
+            for item in CHECKER.check_boundaries(root)
+        ))
+
+    def test_tool_process_gate_rejects_imports_and_aliases(self):
+        cases = (
+            ("std::process::Command", 'use std::process::Command; fn run() { Command::new("tool"); }'),
+            ("std::process::Command", 'use std::process::Command as Spawn; fn run() { Spawn::new("tool"); }'),
+            ("std::process::Command", 'use std::process as child; fn run() { child::Command::new("tool"); }'),
+            ("std::process::Command", 'use std::{process::Command as Spawn}; fn run() { Spawn::new("tool"); }'),
+            ("std::process::Command", 'use std::process::{self, ExitCode}; fn run() { process::Command::new("tool"); }'),
+            ("std::process::Command", 'use std::process::{ExitCode, Command}; fn run() { Command::new("tool"); }'),
+            ("tokio::process::Command", 'use tokio::process::Command; async fn run() { Command::new("tool"); }'),
+            ("tokio::process::Command", 'use tokio::{process as child}; async fn run() { child::Command::new("tool"); }'),
+        )
+        for api, source in cases:
+            with self.subTest(source=source):
+                root = self.fixture('', owner="crates/core/plugins/tools-and-extensions/consumer")
+                (root / "crates/core/plugins/tools-and-extensions/consumer/src/lib.rs").write_text(
+                    source, encoding="utf-8")
+                self.assertTrue(any(
+                    api in item and "SubprocessExecutor" in item
+                    for item in CHECKER.check_boundaries(root)
+                ))
+
+    def test_tool_process_gate_rejects_parent_crate_aliases(self):
+        cases = (
+            (
+                "std::process::Command",
+                'use std as system; fn run() { system::process::Command::new("tool"); }',
+            ),
+            (
+                "std::process::Command",
+                'use std::{self as system, process::ExitCode}; '
+                'fn run() { let _ = ExitCode::SUCCESS; system::process::Command::new("tool"); }',
+            ),
+            (
+                "std::process::Command",
+                'extern crate std as system; fn run() { system::process::Command::new("tool"); }',
+            ),
+            (
+                "tokio::process::Command",
+                'use tokio as runtime; async fn run() { runtime::process::Command::new("tool"); }',
+            ),
+            (
+                "std::process::Command",
+                'use std::*; fn run() { process::Command::new("tool"); }',
+            ),
+            (
+                "tokio::process::Command",
+                'use tokio::*; async fn run() { process::Command::new("tool"); }',
+            ),
+            (
+                "std::process::Command",
+                'use std as system; use system as platform; '
+                'fn run() { platform::process::Command::new("tool"); }',
+            ),
+            (
+                "tokio::process::Command",
+                'extern crate tokio as runtime; '
+                'async fn run() { runtime::process::Command::new("tool"); }',
+            ),
+        )
+        for api, source in cases:
+            with self.subTest(source=source):
+                root = self.fixture('', owner="crates/core/plugins/tools-and-extensions/consumer")
+                (root / "crates/core/plugins/tools-and-extensions/consumer/src/lib.rs").write_text(
+                    source, encoding="utf-8")
+                self.assertTrue(any(
+                    api in item and "SubprocessExecutor" in item
+                    for item in CHECKER.check_boundaries(root)
+                ))
+
+    def test_tool_process_gate_allows_only_std_exit_code_leaf(self):
+        sources = (
+            'fn main() -> std::process::ExitCode { std::process::ExitCode::SUCCESS }',
+            'use std::process::ExitCode; fn main() -> ExitCode { ExitCode::SUCCESS }',
+            'use std::process::ExitCode as Status; fn main() -> Status { Status::SUCCESS }',
+            'use std::process::{ExitCode as Status}; fn main() -> Status { Status::SUCCESS }',
+            'use std as system; fn main() -> system::process::ExitCode { '
+            'system::process::ExitCode::SUCCESS }',
+            'extern crate std as system; use system::process::ExitCode as Status; '
+            'fn main() -> Status { Status::SUCCESS }',
+        )
+        for source in sources:
+            with self.subTest(source=source):
+                root = self.fixture('', owner="crates/core/plugins/tools-and-extensions/consumer")
+                (root / "crates/core/plugins/tools-and-extensions/consumer/src/lib.rs").write_text(
+                    source, encoding="utf-8")
+                self.assertFalse(any(
+                    "SubprocessExecutor" in item for item in CHECKER.check_boundaries(root)
+                ))
+
+    def test_tool_execution_file_tools_cannot_bypass_file_store(self):
+        cases = (
+            ("std::fs", 'use std::fs as filesystem; fn run() { filesystem::read("file"); }'),
+            ("tokio::fs", 'use tokio::{fs as filesystem}; async fn run() { filesystem::read("file").await; }'),
+        )
+        for namespace, source in cases:
+            with self.subTest(namespace=namespace):
+                root = self.fixture('', owner="crates/core/plugins/tools-and-extensions/tool-execution")
+                (root / "crates/core/plugins/tools-and-extensions/tool-execution/src/lib.rs").write_text(
+                    source, encoding="utf-8")
+                self.assertTrue(any(
+                    namespace in item and "FileStore" in item
+                    for item in CHECKER.check_boundaries(root)
+                ))
+
+    def test_tool_execution_file_gate_rejects_parent_crate_aliases(self):
+        cases = (
+            (
+                "std::fs",
+                'use std as system; fn run() { system::fs::read("file"); }',
+            ),
+            (
+                "tokio::fs",
+                'use tokio::{self as runtime}; '
+                'async fn run() { runtime::fs::read("file").await; }',
+            ),
+            (
+                "std::fs",
+                'use std::*; fn run() { fs::read("file"); }',
+            ),
+            (
+                "tokio::fs",
+                'use tokio::*; async fn run() { fs::read("file").await; }',
+            ),
+            (
+                "std::fs",
+                'use std as system; use system as platform; '
+                'fn run() { platform::fs::read("file"); }',
+            ),
+            (
+                "tokio::fs",
+                'extern crate tokio as runtime; '
+                'async fn run() { runtime::fs::read("file").await; }',
+            ),
+        )
+        for namespace, source in cases:
+            with self.subTest(source=source):
+                root = self.fixture(
+                    '', owner="crates/core/plugins/tools-and-extensions/tool-execution")
+                (root / "crates/core/plugins/tools-and-extensions/tool-execution/src/lib.rs").write_text(
+                    source, encoding="utf-8")
+                self.assertTrue(any(
+                    namespace in item and "FileStore" in item
+                    for item in CHECKER.check_boundaries(root)
+                ))
+
+    def test_tool_gates_follow_renamed_tokio_dependency(self):
+        cases = (
+            (
+                "crates/core/plugins/tools-and-extensions/consumer",
+                'async fn run() { runtime::process::Command::new("tool"); }',
+                "tokio::process::Command",
+                "SubprocessExecutor",
+            ),
+            (
+                "crates/core/plugins/tools-and-extensions/tool-execution",
+                'async fn run() { runtime::fs::read("file").await; }',
+                "tokio::fs",
+                "FileStore",
+            ),
+        )
+        dependency = (
+            'runtime = { package="tokio", version="1", features=["process", "fs"] }')
+        for owner, source, api, contract in cases:
+            with self.subTest(owner=owner):
+                root = self.fixture(dependency, owner=owner)
+                (root / owner / "src/lib.rs").write_text(source, encoding="utf-8")
+                self.assertTrue(any(
+                    api in item and contract in item
+                    for item in CHECKER.check_boundaries(root)
+                ))
+
+    def test_tool_gates_reject_contract_reexports_of_provider_apis(self):
+        owner = "crates/core/plugins/tools-and-extensions/tool-execution"
+        root = self.fixture(
+            'service = { path="../../../contracts/service" }', owner=owner)
+        (root / "crates/core/contracts/service/src/lib.rs").write_text(
+            'pub use std::process::Command as Spawn; '
+            'pub use std::fs::read as read_file;', encoding="utf-8")
+        (root / owner / "src/lib.rs").write_text(
+            'use service::{read_file, Spawn}; '
+            'fn run() { Spawn::new("tool"); read_file("file"); }', encoding="utf-8")
+        problems = CHECKER.check_boundaries(root)
+        self.assertTrue(any(
+            "std::process::Command" in item and "SubprocessExecutor" in item
+            for item in problems
+        ))
+        self.assertTrue(any(
+            "std::fs" in item and "FileStore" in item
+            for item in problems
+        ))
+
+    def test_non_tool_file_management_may_use_filesystem_apis(self):
+        root = self.fixture('', owner="crates/core/plugins/tools-and-extensions/extension-management")
+        (root / "crates/core/plugins/tools-and-extensions/extension-management/src/lib.rs").write_text(
+            'use std::fs; fn install() { fs::read("package"); }', encoding="utf-8")
+        self.assertEqual(CHECKER.check_boundaries(root), [])
+
+    def test_private_services_and_sdk_may_use_file_types(self):
+        for owner in ("crates/core/contracts/core-services", "crates/core/contracts/core-sdk"):
+            with self.subTest(owner=owner):
+                root = self.fixture('', owner=owner)
+                (root / owner / "src/lib.rs").write_text(
+                    'pub fn accept_file(file: std::fs::File) { drop(file); }', encoding="utf-8")
+                self.assertFalse(any(
+                    "FileStore" in item for item in CHECKER.check_boundaries(root)
+                ))
+
+    def test_tool_process_gate_scans_custom_production_targets(self):
+        targets = (
+            ("[lib]", "custom_lib.rs"),
+            ('[[bin]]\nname="custom-bin"', "custom_bin.rs"),
+            ('[[example]]\nname="custom-example"', "custom_example.rs"),
+        )
+        for target, source_name in targets:
+            for process_api in ("std::process::Command", "tokio::process::Command"):
+                with self.subTest(target=target, process_api=process_api):
+                    root = self.fixture('', owner="crates/core/plugins/tools-and-extensions/consumer")
+                    crate = root / "crates/core/plugins/tools-and-extensions/consumer"
+                    with (crate / "Cargo.toml").open("a", encoding="utf-8") as output:
+                        output.write(f'\n{target}\npath="{source_name}"\n')
+                    (crate / source_name).write_text(
+                        f'fn run() {{ let _ = {process_api}::new("tool"); }}', encoding="utf-8")
+                    self.assertTrue(any(
+                        process_api in item and source_name in item and "SubprocessExecutor" in item
+                        for item in CHECKER.check_boundaries(root)
+                    ))
+
+    def test_tool_gates_exclude_cargo_test_and_bench_targets(self):
+        root = self.fixture('', owner="crates/core/plugins/tools-and-extensions/consumer")
+        crate = root / "crates/core/plugins/tools-and-extensions/consumer"
+        with (crate / "Cargo.toml").open("a", encoding="utf-8") as output:
+            output.write(
+                '\n[lib]\npath="custom_lib.rs"\n'
+                '\n[[test]]\nname="process-test"\npath="process_test.rs"\n'
+                '\n[[bench]]\nname="process-bench"\npath="process_bench.rs"\n'
+            )
+        (crate / "custom_lib.rs").write_text('', encoding="utf-8")
+        (crate / "process_test.rs").write_text(
+            'trait SearchBackend {} fn run() { let _ = std::process::Command::new("tool"); }',
+            encoding="utf-8")
+        (crate / "process_bench.rs").write_text(
+            'trait SearchBackend {} fn run() { let _ = tokio::process::Command::new("tool"); }',
+            encoding="utf-8")
+        self.assertFalse(any(
+            "process::Command" in item or "forbidden SearchBackend" in item
+            for item in CHECKER.check_boundaries(root)
+        ))
+
     def test_host_cannot_own_plugin_lifecycle(self):
         root = self.fixture('', owner="apps/host")
         (root / "apps/host/src/lib.rs").write_text("use cordis_kernel::Plugin; impl Plugin for Business {}", encoding="utf-8")
         self.assertTrue(any("apps/host/src/lib.rs" in item and "Cordis lifecycle" in item
                             for item in CHECKER.check_boundaries(root)))
+
+    def test_cli_foundation_adapters_are_limited_to_plugin_modules(self):
+        implementation = "impl cordis_plugin_sdk::Plugin for Adapter {}"
+        for name in ("cmdline-host", "cli-framework"):
+            with self.subTest(name=name):
+                owner = f"crates/common/{name}"
+                root = self.fixture("", owner=owner)
+                source = root / owner / "src"
+                (source / "plugin.rs").write_text(implementation, encoding="utf-8")
+                self.assertEqual(CHECKER.check_boundaries(root), [])
+                (source / "plugin.rs").unlink()
+                (source / "lib.rs").write_text(implementation, encoding="utf-8")
+                issues = CHECKER.check_boundaries(root)
+                self.assertTrue(any("require src/plugin.rs" in issue for issue in issues))
+                self.assertTrue(any("src/lib.rs" in issue and "Cordis lifecycle" in issue for issue in issues))
+        owner = "crates/core/contracts/cmdline-contracts"
+        root = self.fixture("", owner=owner)
+        (root / owner / "src/plugin.rs").write_text(implementation, encoding="utf-8")
+        self.assertTrue(any("Cordis lifecycle" in issue for issue in CHECKER.check_boundaries(root)))
 
     def test_published_tutorial_can_demonstrate_plugin_lifecycle(self):
         root = self.fixture('', owner="examples/plugins/example")

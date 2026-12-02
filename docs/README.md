@@ -2,11 +2,17 @@
 
 系统架构、系统规格和跨模块契约由 CodeAgentDesign 维护。本仓文档面向运行、开发和维护。
 
+## 开发入门
+
+- [CodeAgent 开发指南](developer-guide.md)（代码归属、插件接入、本地调试与验证）
+- [CodeAgent 功能开发 SOP](development-sop.md)（需求、实现、检查与交付）
+
 ## 使用和维护 CodeAgent
 
 - [Core 实现与协议入口](codeagent-architecture.md)
 - [本机运行、持久化恢复与发行](operations-and-delivery.md)
 - [业务插件目录与依赖边界](plugin-boundaries.md)
+- [产品 CLI 框架](cli-framework.md)
 - [工程质量与测试布局](engineering-quality.md)
 
 ## 开发 Cordis 插件
