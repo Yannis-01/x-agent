@@ -71,3 +71,8 @@ pub use core_domain_events::{Durability, EventRecord};
 pub mod runtime_diagnostics;
 
 pub mod plugin_descriptor;
+
+mod tool_access;
+mod tool_runtime;
+pub use tool_access::*;
+pub use tool_runtime::*;
