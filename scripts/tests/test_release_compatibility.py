@@ -17,7 +17,7 @@ from release_compatibility import (  # noqa: E402
 )
 from release_key_transition import KeyTransition, transition_message  # noqa: E402
 from release_compatibility_protocol import compare_contracts  # noqa: E402
-from release_compatibility_runtime import migration_plan, subscribes_to_branch, verify_database  # noqa: E402
+from release_compatibility_runtime import extract_executables, migration_plan, subscribes_to_branch, verify_database  # noqa: E402
 
 
 TARGET = "x86_64-pc-windows-msvc"
@@ -87,6 +87,25 @@ def proof_identity(release):
 
 
 class ReleaseCompatibility(unittest.TestCase):
+    def test_signed_compatibility_inputs_can_add_the_product_cli(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            private, public = fixture_keys(root)
+            predecessor = signed_archive(root, "previous", "1.0.0", "a" * 40, private, public)
+            current = signed_archive(root, "current", "1.1.0", "b" * 40, private, public,
+                                     bundle={**assets("current"), "bin/codeagent.exe": b"product cli"})
+            relation = {
+                "format_version": 1,
+                "candidate_sha256": sha256(current.archive.read_bytes()).hexdigest(),
+                "previous_sha256": sha256(predecessor.archive.read_bytes()).hexdigest(),
+            }
+            statement, signature = signed_lineage(root, relation, private)
+            with release_artifact(current) as new, release_artifact(predecessor) as old:
+                self.assertEqual(validate_lineage(statement, signature, new.signing_key.path, new, old), "adjacent")
+                self.assertNotIn("codeagent", extract_executables(old.snapshot, old.manifest, root / "old"))
+                files = extract_executables(new.snapshot, new.manifest, root / "new")
+                self.assertEqual(files["codeagent"].read_bytes(), b"product cli")
+
     def test_candidate_delivery_budget_does_not_apply_to_offline_reads(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

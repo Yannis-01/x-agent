@@ -1,5 +1,6 @@
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -16,6 +17,7 @@ from release_assets import (  # noqa: E402
     write_tar_zst,
 )
 from release import arguments as release_arguments  # noqa: E402
+from release_smoke import smoke_cli_alias  # noqa: E402
 
 # RFC 8032 已公开的向量，不用于发行。夹具只写临时目录。
 SEED = bytes.fromhex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
@@ -31,6 +33,60 @@ def fixture_keys(root):
 
 
 class ReleaseAssets(unittest.TestCase):
+    def test_product_cli_smoke_requires_a_real_login_failure(self):
+        version = '{"ok":true,"command_id":"flag.version","data":{"product":"CodeAgent","version":"1.2.0"}}'
+        status = '{"ok":true,"command_id":"auth.status","data":{"provider_available":false,"session":null}}'
+        missing_provider = ('{"ok":false,"error":{"code":"cli.execution_failed",'
+                            '"message":"platform login provider unavailable"}}')
+        unregistered = '{"ok":false,"error":{"code":"cli.invalid_arguments","message":"unknown command"}}'
+        cases = [(2, missing_provider, True), (1, unregistered, False),
+                 (2, unregistered, False), (0, status, False)]
+        for code, output, accepted in cases:
+            with self.subTest(code=code, accepted=accepted), patch("release_smoke.subprocess.run") as run:
+                run.side_effect = [subprocess.CompletedProcess([], 0, version),
+                                   subprocess.CompletedProcess([], 0, status),
+                                   subprocess.CompletedProcess([], code, output, "")]
+                alias, data = Path("codeagent"), Path("fixture-data")
+                if accepted:
+                    smoke_cli_alias(alias, data, "1.2.0")
+                else:
+                    with self.assertRaises(ReleaseError):
+                        smoke_cli_alias(alias, data, "1.2.0")
+                self.assertEqual(run.call_args.args[0],
+                                 [alias, "--output-format=json", "auth", "login", "--data-dir", data])
+
+    def test_signed_cli_alias_is_optional_and_platform_specific(self):
+        windows = self.metadata()
+        unix = {**windows, "target": "aarch64-apple-darwin"}
+        formats = [(windows, ".zip", ".exe")]
+        if shutil.which("zstd"):
+            formats.append((unix, ".tar.zst", ""))
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            private, public = fixture_keys(root)
+            for identity, extension, suffix in formats:
+                for with_alias in (False, True):
+                    with self.subTest(target=identity["target"], with_alias=with_alias):
+                        assets = {name.removesuffix(".exe") + suffix if name.startswith("bin/") else name: value
+                                  for name, value in self.assets().items()}
+                        entry = f"bin/codeagent{suffix}"
+                        if with_alias:
+                            assets[entry] = b"official-cli"
+                        archive = root / f"{identity['target']}-{with_alias}{extension}"
+                        signature = archive.with_suffix(".sig")
+                        package(archive, assets, identity)
+                        sign_archive(archive, private, public, signature)
+                        files = verify_archive(archive, signature, public)["files"]
+                        if with_alias:
+                            self.assertEqual(files[entry], sha256(b"official-cli").hexdigest())
+                            with release_bundle(archive) as payload:
+                                self.assertEqual(payload.read(entry), b"official-cli")
+                        else:
+                            self.assertNotIn(entry, files)
+
+            with self.assertRaises(ReleaseError):
+                package(root / "wrong-suffix.zip", {**self.assets(), "bin/codeagent": b"wrong"}, windows)
+
     def test_online_delivery_budget_does_not_shrink_offline_verification(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

@@ -508,6 +508,68 @@ fn first_install_publishes_a_healthy_build_and_keeps_an_existing_root() {
     }));
 }
 
+/// SDV for the packaged CLI in an installed version.
+///
+/// # Brief
+/// Install a signed three-binary release, activate an update carrying the
+/// optional CLI, then verify a failed update leaves that installed CLI usable.
+#[cfg(unix)]
+#[test]
+fn sdv_optional_release_cli_is_installed_with_its_version_and_survives_rollback() {
+    let work = tempfile::tempdir().unwrap();
+    let root = work.path().join("release");
+    let key = signing_key().verifying_key().to_bytes();
+    let old = build("3.0.1", 'a');
+    let tools = ["codeagent-launcher", "codeagent-updater"];
+    let (archive, signature) =
+        signed_archive_with_tools(&old, b"#!/bin/sh\nexit 0\n", None, &tools);
+    ReleaseInstall::install(&root, archive.as_slice(), &signature, &key, None).unwrap();
+    let version_cli = |build: &Build| {
+        root.join("versions")
+            .join(&build.version)
+            .join(&build.commit_id)
+            .join("bin/codeagent")
+    };
+    assert!(!version_cli(&old).exists());
+
+    let install = ReleaseInstall::open(&root).unwrap();
+    let current = build("3.0.2", 'b');
+    let content =
+        b"#!/bin/sh\nif [ \"$1 $2\" = 'auth status' ]; then printf 'signed cli\\n'; fi\nexit 0\n";
+    let (archive, signature) = signed_archive_with_tools(&current, content, None, &["codeagent"]);
+    assert_eq!(
+        install
+            .prepare(archive.as_slice(), &signature, &key, None, Some(&current))
+            .unwrap(),
+        PrepareOutcome::Staged
+    );
+    assert_eq!(
+        install.activate_pending().unwrap(),
+        ActivationOutcome::Committed
+    );
+    assert_eq!(install.current().unwrap().as_ref(), Some(&current));
+    assert_eq!(fs::read(version_cli(&current)).unwrap(), content);
+
+    let bad = build("3.0.3", 'c');
+    let (archive, signature) = signed_archive(&bad, b"#!/bin/sh\nexit 1\n", None);
+    install
+        .prepare(archive.as_slice(), &signature, &key, None, Some(&bad))
+        .unwrap();
+    assert_eq!(
+        install.activate_pending().unwrap(),
+        ActivationOutcome::RolledBack
+    );
+    assert_eq!(install.current().unwrap().as_ref(), Some(&current));
+    let result = std::process::Command::new(version_cli(&current))
+        .args(["auth", "status"])
+        .output()
+        .unwrap();
+    assert!(result.status.success());
+    assert_eq!(result.stdout, b"signed cli\n");
+    assert!(root.join("bin/codeagent-launcher").is_file());
+    assert!(root.join("bin/codeagent-updater").is_file());
+}
+
 #[test]
 fn first_install_does_not_publish_an_incomplete_or_unhealthy_build() {
     let work = tempfile::tempdir().unwrap();

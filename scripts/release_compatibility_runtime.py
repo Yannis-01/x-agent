@@ -13,8 +13,9 @@ from queue import Empty, Queue
 from threading import Thread
 from time import monotonic
 
-from release_assets import MAX_METADATA, ReleaseError, parse_json, release_bundle
+from release_assets import CLI_ALIAS, MAX_METADATA, ReleaseError, parse_json, release_bundle
 from release_diagnostics import bound_port, stop_service
+from release_smoke import smoke_cli_alias
 
 
 MIGRATION = re.compile(r"migrations/([0-9]{3})_[a-z0-9_]+\.sql")
@@ -186,25 +187,32 @@ def exercise_event_streams(client, environment, session):
                 reader.join(timeout=5)
 
 
-def extract_executables(snapshot, target, root):
-    suffix = ".exe" if target.endswith("-windows-msvc") else ""
+def extract_executables(snapshot, manifest, root):
+    suffix = ".exe" if manifest["target"].endswith("-windows-msvc") else ""
     root.mkdir()
+    names = ["codeagent-server", "codeagent-client"]
+    if f"bin/{CLI_ALIAS}{suffix}" in manifest["files"]:
+        names.append(CLI_ALIAS)
     with release_bundle(snapshot) as bundle:
-        executables = []
-        for binary in ("codeagent-server", "codeagent-client"):
+        executables = {}
+        for binary in names:
             name = binary + suffix
             dest = root / name
             with bundle.open(f"bin/{name}") as source, dest.open("xb") as output:
                 shutil.copyfileobj(source, output)
             dest.chmod(0o700)
-            executables.append(dest)
+            executables[binary] = dest
         return executables
 
 
 def exercise_runtime(root, candidate, previous):
-    target = candidate.manifest["target"]
     current_version = candidate.manifest["version"]
-    current_server, current_client = extract_executables(candidate.snapshot, target, root / "candidate")
+    current = extract_executables(candidate.snapshot, candidate.manifest, root / "candidate")
+    current_server, current_client = current["codeagent-server"], current["codeagent-client"]
+    cli_checks = []
+    if CLI_ALIAS in current:
+        smoke_cli_alias(current[CLI_ALIAS], root / "candidate-auth-data", current_version)
+        cli_checks.append("candidate-cli-alias")
     candidate_migrations = migration_checksums(candidate.snapshot, candidate.manifest)
     if previous is None:
         data = root / "first-data"
@@ -213,10 +221,14 @@ def exercise_runtime(root, candidate, previous):
             read_session(current_client, environment, session)
             exercise_event_streams(current_client, environment, session)
         verify_database(data, candidate_migrations)
-        return ["candidate-http-v1", "candidate-sse-websocket", "candidate-sqlite"]
+        return [*cli_checks, "candidate-http-v1", "candidate-sse-websocket", "candidate-sqlite"]
 
-    previous_server, previous_client = extract_executables(previous.snapshot, target, root / "previous")
+    earlier = extract_executables(previous.snapshot, previous.manifest, root / "previous")
+    previous_server, previous_client = earlier["codeagent-server"], earlier["codeagent-client"]
     previous_version = previous.manifest["version"]
+    if CLI_ALIAS in earlier:
+        smoke_cli_alias(earlier[CLI_ALIAS], root / "previous-auth-data", previous_version)
+        cli_checks.append("previous-cli-alias")
     previous_migrations = migration_checksums(previous.snapshot, previous.manifest)
     before = root / "previous-data"
     with native_server(previous_server, before, previous_version) as environment:
@@ -243,5 +255,5 @@ def exercise_runtime(root, candidate, previous):
         if read_session(previous_client, environment, session) != old_events:
             raise ReleaseError("previous server could not replay the pre-upgrade database")
     verify_database(before, previous_migrations)
-    return ["current-client-previous-server", "previous-client-current-server", "cross-version-sse-websocket",
+    return [*cli_checks, "current-client-previous-server", "previous-client-current-server", "cross-version-sse-websocket",
             "sqlite-upgrade", "rollback-pre-upgrade-copy"]

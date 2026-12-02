@@ -24,6 +24,7 @@ class ReleaseError(Exception):
 MANIFEST = "release.json"
 BUILD_TIME_COMMENT = b"CodeAgent-Build-Time: "
 BINARIES = ("codeagent-server", "codeagent-client", "codeagent-tui")
+CLI_ALIAS = "codeagent"
 UPDATE_TOOLS = ("codeagent-launcher", "codeagent-updater")
 TRUST_ROOTS = "config/plugin-trust-roots.json"
 DESCRIPTOR = "proto/codeagent/v1/descriptor.pb"
@@ -106,11 +107,11 @@ def public_roots(raw):
     return canonical(sorted(values, key=lambda field: field["key_id"]))
 
 
-def executable_names(target, with_update_tools=False):
+def executable_names(target, with_update_tools=False, *, with_cli_alias=False):
     if not isinstance(target, str) or not re.fullmatch(r"(?:x86_64|aarch64)-(?:pc-windows-msvc|apple-darwin|unknown-linux-gnu)", target):
         raise ReleaseError("release expects a supported native Rust target")
     suffix = ".exe" if target.endswith("-windows-msvc") else ""
-    binaries = BINARIES + UPDATE_TOOLS if with_update_tools else BINARIES
+    binaries = BINARIES + ((CLI_ALIAS,) if with_cli_alias else ()) + (UPDATE_TOOLS if with_update_tools else ())
     return {f"bin/{name}{suffix}" for name in binaries}
 
 
@@ -128,6 +129,7 @@ def resource_name(name):
 def validate_layout(names, target):
     binaries = executable_names(target)
     tools = executable_names(target, with_update_tools=True) - binaries
+    alias = executable_names(target, with_cli_alias=True) - binaries
     expected = REQUIRED | binaries
     files = set(names)
     if files & tools:
@@ -136,7 +138,7 @@ def validate_layout(names, target):
     if (len(files) != len(names) or len({name.casefold() for name in files}) != len(files)
             or len(files) > MAX_ENTRIES or not expected <= files
             or not any(name.startswith("migrations/") for name in files)
-            or any(name not in expected and not resource_name(name) for name in files)):
+            or any(name not in expected and name not in alias and not resource_name(name) for name in files)):
         raise ReleaseError("unexpected, missing, duplicate, or unsafe release entries")
 
 

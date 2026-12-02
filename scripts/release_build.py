@@ -11,12 +11,13 @@ from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
 from release_assets import (
-    MAX_METADATA, ReleaseError, executable_names, package, public_roots, reader, release_timestamp,
+    CLI_ALIAS, MAX_METADATA, ReleaseError, executable_names, package, public_roots, reader, release_timestamp,
     resource_name, valid_release_version, validate_expiration,
 )
 
 ROOT = Path(__file__).resolve().parents[1]
 TARGET_PACKAGES = {
+    CLI_ALIAS: "codeagent-core",
     "codeagent-server": "codeagent-core",
     "codeagent-client": "core-sdk",
     "codeagent-tui": "agent-client-tui",
@@ -79,8 +80,11 @@ def cargo_artifacts(messages, targets=TARGET_PACKAGES):
     return binaries
 
 
-def build_executables(target, roots, revision, build_time, offline, with_update_tools, *, version, target_root=None):
+def build_executables(target, roots, revision, build_time, offline, with_update_tools, *, version,
+                      target_root=None, with_cli_alias=True):
     targets = TARGET_PACKAGES | UPDATE_TOOL_PACKAGES if with_update_tools else TARGET_PACKAGES
+    if not with_cli_alias:
+        targets = {name: package for name, package in targets.items() if name != CLI_ALIAS}
     command = ["cargo", "+stable", "build", "--release", "--locked", "--bins", "--target", target,
                "--message-format=json-render-diagnostics"]
     if offline:
@@ -139,7 +143,7 @@ def build_timestamp():
 
 
 def build(output, roots_path, offline=False, allow_dirty=False, with_update_tools=False, *,
-          product_version=None, expires_at=None):
+          product_version=None, expires_at=None, with_cli_alias=True):
     revision, status = source_state()
     version = product_version if product_version is not None else os.environ.get("CODEAGENT3_VERSION")
     if version is None:
@@ -158,7 +162,7 @@ def build(output, roots_path, offline=False, allow_dirty=False, with_update_tool
     private = tempfile.TemporaryDirectory(prefix="codeagent-release-build-")
     try:
         binaries = build_executables(target, roots, revision, build_time, offline, with_update_tools,
-                                     version=version, target_root=Path(private.name))
+                                     version=version, target_root=Path(private.name), with_cli_alias=with_cli_alias)
         assets = {**source_assets(allow_dirty), **binaries,
                   "config/plugin-trust-roots.json": roots, "config/default.yaml": b"{}\n"}
         current_revision, current_status = source_state()

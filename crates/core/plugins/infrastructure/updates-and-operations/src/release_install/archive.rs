@@ -513,6 +513,7 @@ fn canonical_digest(value: &str) -> bool {
 
 fn valid_layout(names: &BTreeSet<String>) -> bool {
     let suffix = std::env::consts::EXE_SUFFIX;
+    let cli_alias = format!("bin/codeagent{suffix}");
     let binaries = ["codeagent-server", "codeagent-client", "codeagent-tui"]
         .map(|name| format!("bin/{name}{suffix}"));
     let tools = update_tool_names().map(|name| format!("bin/{name}"));
@@ -533,6 +534,7 @@ fn valid_layout(names: &BTreeSet<String>) -> bool {
         && names.iter().any(|name| name.starts_with("migrations/"))
         && names.iter().all(|name| {
             binaries.contains(name)
+                || name == &cli_alias
                 || tools.contains(name)
                 || required.contains(&name.as_str())
                 || name
