@@ -1,23 +1,15 @@
 mod atomic;
-mod directory;
 mod locks;
 mod metrics;
 mod mutation;
 mod path;
-mod read_state;
-mod sandboxed;
 mod text;
 
-pub(crate) use directory::list_dir;
-pub(crate) use locks::{TargetGuard, TargetLocks};
+pub(crate) use locks::TargetLocks;
 pub(crate) use metrics::FsMetrics;
-pub(crate) use mutation::{derive_intent, edit_text, write_text};
+pub(crate) use mutation::write_text;
 pub(crate) use path::{resolve, stat};
-pub(crate) use read_state::{ReadStateLimits, ReadStateStore, ReadTicket};
-pub(crate) use sandboxed::SandboxedBackend;
-pub(crate) use text::{
-    TextReader, read_byte_range, read_bytes, read_text, read_text_range, too_large,
-};
+pub(crate) use text::{read_bytes, read_text, too_large};
 
 use core_contracts::{
     CancellationToken,

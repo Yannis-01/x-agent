@@ -27,42 +27,8 @@ impl Profile {
         if fs.cwd.as_ref().is_some_and(|path| !path.is_absolute()) {
             return Err(invalid("fs.cwd", "必须使用绝对路径"));
         }
-        for (field, size) in [
-            ("fs.max_text_bytes", fs.max_text_bytes),
-            ("fs.diff_basis_max_bytes", fs.diff_basis_max_bytes),
-        ] {
-            if !(1..isize::MAX as usize).contains(&size) {
-                return Err(invalid(field, "文件大小上限无效"));
-            }
-        }
-        if !(1..=65_536).contains(&fs.max_dir_entries) {
-            return Err(invalid("fs.max_dir_entries", "目录条目上限无效"));
-        }
-        let read_state = &fs.read_state;
-        if !(16..=65_536).contains(&read_state.max_entries)
-            || !(1024 * 1024..=1024 * 1024 * 1024).contains(&read_state.max_bytes)
-        {
-            return Err(invalid("fs.read_state", "读取状态容量无效"));
-        }
-        let access = &self.security.file_access;
-        if access
-            .workspaces
-            .keys()
-            .any(|workspace| workspace.trim().is_empty())
-            || std::iter::once(&access.default)
-                .chain(access.workspaces.values())
-                .any(|policy| {
-                    policy
-                        .writable_roots
-                        .iter()
-                        .chain(&policy.denied_write_roots)
-                        .any(|root| !root.is_absolute())
-                })
-        {
-            return Err(invalid(
-                "security.file_access",
-                "工作区标识必须非空，授权位置必须使用绝对路径",
-            ));
+        if !(1..isize::MAX as usize).contains(&fs.max_text_bytes) {
+            return Err(invalid("fs.max_text_bytes", "文件大小上限无效"));
         }
         if !(1..=8).contains(&self.storage.sqlite_read_connections) {
             return Err(invalid(
@@ -188,12 +154,6 @@ impl Profile {
                 "security.reject_outside_workspace_links",
                 prior.security.reject_outside_workspace_links
                     && !self.security.reject_outside_workspace_links,
-            ),
-            (
-                "security.file_access",
-                self.security
-                    .file_access
-                    .widens(&prior.security.file_access),
             ),
             (
                 "runtime.turn_deadline_seconds",

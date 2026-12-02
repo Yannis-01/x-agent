@@ -93,8 +93,8 @@ impl<'a> StagedFile<'a> {
                 "could not create a staging entry",
             ))
         })?;
-        parent.verify().map_err(error)?;
         let result = (|| {
+            parent.verify().map_err(error)?;
             for chunk in content.chunks(64 * 1024) {
                 check_cancelled(signal)?;
                 file.write_all(chunk).map_err(error)?;

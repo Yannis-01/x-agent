@@ -9,9 +9,7 @@ pub use publication::{PublishedRateLimits, RateLimitActivation};
 mod validation;
 pub use changes::{FieldChange, UpdatePolicy};
 pub use error::ConfigError;
-pub use file_system::{
-    FileAccessProfile, FileSystemBackend, FileSystemProfile, FsReadStateProfile,
-};
+pub use file_system::FileSystemProfile;
 pub use plugins::{
     PluginCatalog, PluginField, PluginProfile, PluginSchema, PluginSelectionPolicy,
     SecretReference, SettingKind, SettingValue,

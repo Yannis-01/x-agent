@@ -10,7 +10,7 @@ use axum::{
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
-use core_contracts::{SessionChange, SessionCommand, SessionId, SessionLifecycleError};
+use core_contracts::{SessionChange, SessionCommand, SessionLifecycleError};
 use serde::Deserialize;
 
 mod backend;
@@ -76,20 +76,14 @@ async fn change(
             RequestIdentity::Launcher => None,
             RequestIdentity::Device { owner_id, .. } => Some(owner_id.as_str()),
         };
-        let transition = backend.change(SessionCommand {
+        backend.change(SessionCommand {
             session_id: &session_id,
             owner_id: owner,
             request_id: &input.request_id,
             idempotency_key: &input.idempotency_key,
             expected_version: input.state_version,
             change,
-        });
-        // The cleanup belongs to the committed archive: it must still run when the
-        // request future is dropped after the blocking task has started.
-        if matches!(change, SessionChange::Archive) && transition.is_ok() {
-            state.end_file_session(SessionId::from(session_id.as_str()));
-        }
-        transition
+        })
     })
     .await;
     match result {

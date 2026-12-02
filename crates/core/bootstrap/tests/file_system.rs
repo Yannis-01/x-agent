@@ -1,157 +1,75 @@
 use core_bootstrap::LocalService;
 use core_contracts::{
-    CallContext, SessionId,
+    CancellationToken,
     config::Profile,
-    fs::{FsErrorCode, FsMutationOwner},
+    fs::{FsErrorCode, FsWriteIntent, FsWriteOperation},
 };
-use std::{
-    path::Path,
-    time::{Duration, Instant},
-};
+use std::{future::ready, path::Path};
 
-#[allow(dead_code)]
-#[path = "../../../../apps/server/tests/support/recovery_http.rs"]
-mod http;
-
-fn owner(context: &CallContext) -> FsMutationOwner {
-    FsMutationOwner {
-        session_id: context
-            .session_id
-            .clone()
-            .unwrap_or_else(|| SessionId::new("")),
-        subject_id: context.subject_id.clone(),
-        workspace_id: context.workspace_id.clone(),
-    }
-}
-
+/// SDV for Core startup, the mounted Cordis service, and shutdown.
+/// # Brief
+/// Open Core with a Profile, perform conditional writes on disk, and retire the handle.
 #[tokio::test]
-async fn startup_profile_composes_authority_provider_and_read_before_write_for_a_session() {
+async fn startup_profile_mounts_local_file_service_until_shutdown() {
     let workspace = tempfile::tempdir().unwrap();
     let service_data = tempfile::tempdir().unwrap();
-    std::fs::write(workspace.path().join("note.txt"), "before").unwrap();
     let root = serde_json::to_string(workspace.path()).unwrap();
-    let yaml = format!(
-        r#"
-fs:
-  cwd: {root}
-security:
-  file_access:
-    workspaces:
-      default:
-        mode: workspace_write
-        writable_roots: [{root}]
-"#
-    );
-    let profile = Profile::from_yaml("filesystem profile", &yaml).unwrap();
+    let profile = Profile::from_yaml(
+        "filesystem profile",
+        &format!("fs:\n  cwd: {root}\n  max_text_bytes: 6\n"),
+    )
+    .unwrap();
     let service = LocalService::open_with_profile(
         &service_data.path().canonicalize().unwrap(),
         "127.0.0.1:0".parse().unwrap(),
-        http::TOKEN,
+        "local-test-token",
         &profile,
     )
     .await
     .unwrap();
-    let files = service
-        .file_system()
-        .expect("ready startup mounted the filesystem");
-    let address = service.local_addr().unwrap();
-    let (stop, stopped) = tokio::sync::oneshot::channel();
-    let server = tokio::spawn(service.serve_until(async {
-        let _ = stopped.await;
-    }));
-    let created = http::request(
-        address,
-        "POST",
-        "/api/v1/sessions",
-        r#"{"session_id":"session"}"#,
-    )
-    .await;
-    assert!(created.starts_with("HTTP/1.1 201"), "{created}");
-    let mut call = CallContext::new(
-        "request".into(),
-        "trace".into(),
-        Instant::now() + Duration::from_secs(10),
-        "owner".into(),
-    );
-    call.session_id = Some("session".into());
-    call.workspace_id = Some("default".into());
-    let signal = call.cancellation_token.clone();
-    let owner = owner(&call);
+    let files = service.file_system().expect("Core mounted codeagent.fs");
+    let signal = CancellationToken::new();
     let path = Path::new("note.txt");
     let target = files.resolve(path, None, &signal).await.unwrap();
 
+    assert!(files.stat(&target, &signal).await.unwrap().is_none());
+    let created = files
+        .write_text(&target, "before", FsWriteIntent::CreateIfAbsent, &signal)
+        .await
+        .unwrap();
+    assert_eq!(created.operation, FsWriteOperation::Create);
+    let read = files.read_text(&target, &signal).await.unwrap();
+    assert_eq!(read.text, "before");
+    assert_eq!(created.version, Some(read.version.clone()));
+
+    let intent = FsWriteIntent::ReplaceIfVersion {
+        version: read.version,
+    };
+    let updated = files
+        .write_text(&target, "after", intent.clone(), &signal)
+        .await
+        .unwrap();
+    assert_eq!(updated.operation, FsWriteOperation::Update);
     assert_eq!(
         files
-            .write_text_for(&owner, &target, "after", None, Some(&call), &signal)
+            .write_text(&target, "stale", intent, &signal)
             .await
             .unwrap_err()
             .code,
-        FsErrorCode::NotObserved
+        FsErrorCode::StaleVersion
     );
     assert_eq!(
-        files
-            .read_text_for(&owner, &target, &signal)
-            .await
-            .unwrap()
-            .text,
-        "before"
+        files.read_bytes(&target, 5, &signal).await.unwrap(),
+        b"after"
     );
-    files
-        .write_text_for(&owner, &target, "after", None, Some(&call), &signal)
-        .await
-        .unwrap();
     assert_eq!(
         std::fs::read_to_string(workspace.path().join(path)).unwrap(),
         "after"
     );
 
-    let session =
-        http::json_body(&http::request(address, "GET", "/api/v1/sessions/session", "").await);
-    let archived = http::request(address, "POST", "/api/v1/sessions/session/archive", &serde_json::json!({
-        "request_id": "archive", "idempotency_key": "archive", "state_version": session["state_version"],
-    }).to_string()).await;
-    let archived = http::json_body(&archived);
-    let restored = http::request(address, "POST", "/api/v1/sessions/session/restore", &serde_json::json!({
-        "request_id": "restore", "idempotency_key": "restore", "state_version": archived["state_version"],
-    }).to_string()).await;
-    assert_eq!(http::json_body(&restored)["state"], "Active");
+    service.serve_until(ready(())).await.unwrap();
     assert_eq!(
-        files
-            .write_text_for(&owner, &target, "new", None, Some(&call), &signal)
-            .await
-            .unwrap_err()
-            .code,
-        FsErrorCode::NotObserved
-    );
-
-    call.workspace_id = Some("unknown".into());
-    let outside = files
-        .resolve(Path::new("new.txt"), None, &signal)
-        .await
-        .unwrap();
-    let outsider = FsMutationOwner::from_call(&call).unwrap();
-    assert_eq!(
-        files
-            .write_text_for(&outsider, &outside, "other", None, Some(&call), &signal)
-            .await
-            .unwrap_err()
-            .code,
-        FsErrorCode::AccessDenied
-    );
-    assert!(!workspace.path().join("new.txt").exists());
-
-    stop.send(()).unwrap();
-    tokio::time::timeout(Duration::from_secs(10), server)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        files
-            .read_text_for(&owner, &target, &signal)
-            .await
-            .unwrap_err()
-            .code,
+        files.read_text(&target, &signal).await.unwrap_err().code,
         FsErrorCode::Unavailable
     );
 }

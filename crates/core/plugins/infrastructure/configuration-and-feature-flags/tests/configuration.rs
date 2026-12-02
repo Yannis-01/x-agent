@@ -1,20 +1,29 @@
 use codeagent_plugin_configuration_and_feature_flags::{
     ConfigError, ConfigManager, Profile, UpdatePolicy,
 };
-use core_contracts::config::FileSystemBackend;
-use core_contracts::fs::FsAccessMode;
+
+/// SDV for the retired filesystem configuration fields.
+/// # Brief
+/// Startup rejects a Profile that still describes a different backend or file policy.
+#[test]
+fn sdv_removed_fs_fields_are_rejected() {
+    for (field, yaml) in [
+        ("backend", "fs:\n  backend: sandboxed\n"),
+        ("file_access", "security:\n  file_access: {}\n"),
+    ] {
+        let error = Profile::from_yaml("fs", yaml).unwrap_err();
+        assert!(error.to_string().contains(field), "{error}");
+    }
+}
 
 /// SDV for the top-level `fs` Profile section.
 /// # Brief
-/// `fs.backend` and `fs.cwd` parse from a top-level `fs` mapping.
+/// The text limit parses from a top-level `fs` mapping.
 #[test]
 fn sdv_fs_section_parses_at_the_top_level() {
-    let profile = Profile::from_yaml("fs", "fs:\n  backend: local\n  cwd: /tmp\n").unwrap();
-    assert_eq!(profile.fs.backend, FileSystemBackend::Local);
-    assert_eq!(
-        profile.fs.cwd.as_deref(),
-        Some(std::path::Path::new("/tmp"))
-    );
+    let profile = Profile::from_yaml("fs", "fs:\n  max_text_bytes: 4096\n").unwrap();
+    assert_eq!(profile.fs.max_text_bytes, 4096);
+    assert!(profile.fs.cwd.is_none());
 }
 
 /// SDV for the former `core_primitives` key.
@@ -22,7 +31,7 @@ fn sdv_fs_section_parses_at_the_top_level() {
 /// A Profile that still uses `core_primitives.fs` is rejected and names the key.
 #[test]
 fn sdv_former_core_primitives_key_is_rejected() {
-    let error = Profile::from_yaml("fs", "core_primitives:\n  fs:\n    backend: local\n")
+    let error = Profile::from_yaml("fs", "core_primitives:\n  fs:\n    max_text_bytes: 4096\n")
         .expect_err("the former key is unknown");
     assert!(error.to_string().contains("core_primitives"), "{error}");
 }
@@ -46,77 +55,22 @@ fn sdv_relative_fs_cwd_is_rejected_with_its_field_path() {
     );
 }
 
-/// SDV for a read-state limit below the minimum.
+/// SDV for an invalid zero text limit.
 /// # Brief
-/// `fs.read_state.max_entries: 8` is rejected and the error names `fs.read_state`.
+/// A text limit of zero is rejected and the error names `fs.max_text_bytes`.
 #[test]
-fn sdv_read_state_limit_below_the_minimum_is_rejected() {
-    let error = Profile::from_yaml("fs", "fs:\n  read_state:\n    max_entries: 8\n")
-        .expect_err("a limit below 16 is rejected");
+fn sdv_zero_fs_text_limit_is_rejected() {
+    let error = Profile::from_yaml("fs", "fs:\n  max_text_bytes: 0\n")
+        .expect_err("a zero limit is rejected");
     assert!(
         matches!(
             error,
             ConfigError::InvalidField {
-                field: "fs.read_state",
+                field: "fs.max_text_bytes",
                 ..
             }
         ),
         "{error}"
-    );
-}
-
-#[test]
-fn later_layers_cannot_widen_file_access_but_the_first_grant_is_accepted() {
-    let mut manager = ConfigManager::new();
-    manager
-        .apply(
-            "install.yaml",
-            "security:\n  file_access:\n    workspaces:\n      project:\n        mode: workspace_write\n        writable_roots: [/workspace/project]\n",
-            UpdatePolicy::EraReplace,
-        )
-        .unwrap();
-    let revision = manager.current().revision;
-
-    for (origin, yaml) in [
-        (
-            "mode.yaml",
-            "security:\n  file_access:\n    workspaces:\n      project:\n        mode: unrestricted\n",
-        ),
-        (
-            "roots.yaml",
-            "security:\n  file_access:\n    workspaces:\n      project:\n        writable_roots: [/workspace/project, /workspace/other]\n",
-        ),
-        (
-            "default.yaml",
-            "security:\n  file_access:\n    default:\n      mode: unrestricted\n",
-        ),
-    ] {
-        let error = manager
-            .apply(origin, yaml, UpdatePolicy::EraReplace)
-            .unwrap_err();
-        assert!(
-            matches!(
-                error,
-                ConfigError::WeakerSecurity {
-                    field: "security.file_access",
-                    ..
-                }
-            ),
-            "{origin}: {error:?}"
-        );
-        assert_eq!(manager.current().revision, revision);
-    }
-
-    manager
-        .apply(
-            "local.yaml",
-            "security:\n  file_access:\n    workspaces:\n      project:\n        mode: read_only\n",
-            UpdatePolicy::EraReplace,
-        )
-        .unwrap();
-    assert_eq!(
-        manager.current().profile.security.file_access.workspaces["project"].mode,
-        FsAccessMode::ReadOnly
     );
 }
 

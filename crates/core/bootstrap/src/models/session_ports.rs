@@ -5,14 +5,6 @@ use core_contracts::{SessionBranchWriter, SessionCreator, SessionMessageReader};
 use std::sync::Arc;
 
 impl ServerState {
-    /// Forgets the session's read-before-write records after its archive or
-    /// deletion committed. Reads still in flight can no longer record.
-    pub(crate) fn end_file_session(&self, session: core_contracts::SessionId) {
-        if let Some(files) = &self.file_system {
-            files.end_session(session);
-        }
-    }
-
     pub(crate) fn bind_session_creator(
         &mut self,
         service: Arc<crate::sessions::SessionCreateService>,

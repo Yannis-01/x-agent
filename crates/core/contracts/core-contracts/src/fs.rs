@@ -1,27 +1,28 @@
-//! Filesystem identities, observations, and operation results shared by Core plugins.
+//! Local filesystem identities, version guards, and operation results.
 
-use crate::{CallContext, ErrorCategory, SessionId, SubjectId, WorkspaceId};
+use crate::ErrorCategory;
 use std::{
     error::Error,
-    ffi::OsString,
     path::{Path, PathBuf},
-    time::SystemTime,
 };
 
-/// An identity in the provider's execution world. Local providers use a physical path.
+/// A canonical path identity used to serialize writes to one target.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct FsTargetKey(PathBuf);
 
 impl FsTargetKey {
+    /// Wraps a canonical path computed by the local provider.
     pub fn new(value: impl Into<PathBuf>) -> Self {
         Self(value.into())
     }
 
+    /// Returns the path represented by this key.
     pub fn as_path(&self) -> &Path {
         &self.0
     }
 }
 
+/// A resolved filesystem target and the path used to identify it to callers.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FsTarget {
     key: FsTargetKey,
@@ -29,290 +30,146 @@ pub struct FsTarget {
 }
 
 impl FsTarget {
+    /// Constructs a target from a resolved key and display path.
     pub fn new(key: FsTargetKey, display_path: PathBuf) -> Self {
         Self { key, display_path }
     }
 
+    /// Returns the identity used for comparisons and locking.
     pub fn key(&self) -> &FsTargetKey {
         &self.key
     }
 
+    /// Returns the path suitable for diagnostics.
     pub fn display_path(&self) -> &Path {
         &self.display_path
     }
 }
 
-/// Opaque provider version used to detect a stale observation.
+/// Opaque version used to detect whether one target has changed.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FsVersion(String);
 
 impl FsVersion {
+    /// Wraps a version computed by the provider.
     pub fn new(token: impl Into<String>) -> Self {
         Self(token.into())
     }
 }
 
+/// Kind of filesystem entry returned by the metadata operation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FsEntryType {
+    /// A regular file.
     File,
+    /// A directory.
     Directory,
+    /// An entry that cannot be read or written as a regular file.
     Other,
 }
 
+/// Metadata about the target at the time of inspection.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FsStat {
+    /// Version identifying the observed entry.
     pub version: FsVersion,
+    /// Entry kind.
     pub kind: FsEntryType,
+    /// Size in bytes.
     pub size: u64,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct FsDirEntry {
-    pub name: OsString,
-    pub target: FsTarget,
-    pub stat: Option<FsStat>,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct FsByteRange {
-    pub offset: u64,
-    pub length: u64,
-}
-
-/// The version belongs to the file handle that produced the text.
+/// Text and the version read from one regular file.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FsTextRead {
+    /// Complete text within the configured limit.
     pub text: String,
+    /// Version corresponding to the returned text.
     pub version: FsVersion,
 }
 
-/// A closed 1-based line range.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct FsLineRange {
-    pub start: u32,
-    pub end: u32,
-}
-
-impl FsLineRange {
-    /// Whether the range is well formed: both bounds at least one and ordered.
-    pub fn is_valid(self) -> bool {
-        self.start >= 1 && self.start <= self.end
-    }
-
-    /// Whether `other` lies inside this range. Both ranges must be valid.
-    pub fn contains(self, other: FsLineRange) -> bool {
-        self.is_valid() && other.is_valid() && self.start <= other.start && other.end <= self.end
-    }
-}
-
-/// One page of a text file, cut on line boundaries.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct FsTextSlice {
-    pub text: String,
-    pub version: FsVersion,
-    /// The range actually returned; narrower than requested when truncated or
-    /// clamped to the end of the file.
-    pub range: FsLineRange,
-    pub truncated: bool,
-    /// Number of line terminators in the file.
-    pub total_lines: u32,
-}
-
-/// The read-before-write baseline of one session for one target.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct FsReadState {
-    pub version: FsVersion,
-    /// SHA-256 of the content the session read.
-    pub content_hash: [u8; 32],
-    pub mtime: SystemTime,
-    /// `None` for a complete view, otherwise the lines the session read.
-    pub range: Option<FsLineRange>,
-    pub read_at: SystemTime,
-}
-
-/// Conditional intents are serialized by the provider's per-target lock, so writers
-/// that go through the same provider cannot interleave. A writer outside the
-/// provider is detected by a version check immediately before publication; a change
-/// that lands between that check and the atomic replacement can still be overwritten.
-/// Callers that must cover such writers coordinate them separately.
+/// Conditional writes serialize per target within one provider. External changes
+/// are checked immediately before publication, with races in the final check-to-
+/// replacement interval requiring coordination outside this service.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum FsWriteIntent {
-    Unconditional,
+    /// Publish only when there is no existing target.
     CreateIfAbsent,
-    ReplaceIfVersion { version: FsVersion },
+    /// Replace only when the current version matches the expected version.
+    ReplaceIfVersion {
+        /// Version supplied by the caller.
+        version: FsVersion,
+    },
 }
 
+/// Operation that the provider committed.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FsWriteOperation {
+    /// A new file was created.
     Create,
+    /// An existing file was replaced.
     Update,
 }
 
+/// Result of a committed write.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FsWriteOutcome {
+    /// The committed operation.
     pub operation: FsWriteOperation,
-    /// A committed write may require a reread when attribution of its version fails.
+    /// A committed write may require a reread when its version cannot be attributed.
     pub version: Option<FsVersion>,
-    pub before: Option<String>,
-    pub after: String,
 }
 
-/// Conditional edits have the same concurrency scope as [`FsWriteIntent`].
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum FsEditIntent {
-    Unconditional,
-    ReplaceIfVersion { version: FsVersion },
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct FsLiteralEdit {
-    pub old_string: String,
-    pub new_string: String,
-    pub replace_all: bool,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct FsEditOutcome {
-    /// A committed edit may require a reread when attribution of its version fails.
-    pub version: Option<FsVersion>,
-    pub before: String,
-    pub after: String,
-}
-
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
-pub struct FsMutationOwner {
-    pub session_id: SessionId,
-    pub subject_id: SubjectId,
-    pub workspace_id: Option<WorkspaceId>,
-}
-
-impl FsMutationOwner {
-    pub fn from_call(context: &CallContext) -> Option<Self> {
-        let session_id = context.session_id.as_ref().filter(|id| !id.is_empty())?;
-        if context.subject_id.is_empty() {
-            return None;
-        }
-        Some(Self {
-            session_id: session_id.clone(),
-            subject_id: context.subject_id.clone(),
-            workspace_id: context.workspace_id.clone(),
-        })
-    }
-}
-
-/// Variant order is the widening order used by [`FileAccessPolicy::widens`].
-#[derive(
-    Clone,
-    Copy,
-    Debug,
-    Default,
-    Eq,
-    Ord,
-    PartialEq,
-    PartialOrd,
-    serde::Deserialize,
-    serde::Serialize,
-)]
-#[serde(rename_all = "snake_case")]
-pub enum FsAccessMode {
-    #[default]
-    ReadOnly,
-    WorkspaceWrite,
-    Unrestricted,
-}
-
-impl FsAccessMode {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::ReadOnly => "read-only",
-            Self::WorkspaceWrite => "workspace-write",
-            Self::Unrestricted => "unrestricted",
-        }
-    }
-}
-
-#[derive(Clone, Debug, Default, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct FileAccessPolicy {
-    pub mode: FsAccessMode,
-    pub writable_roots: Vec<PathBuf>,
-    pub denied_write_roots: Vec<PathBuf>,
-}
-
-impl FileAccessPolicy {
-    pub fn workspace_write(roots: impl IntoIterator<Item = PathBuf>) -> Self {
-        Self {
-            mode: FsAccessMode::WorkspaceWrite,
-            writable_roots: roots.into_iter().collect(),
-            denied_write_roots: Vec::new(),
-        }
-    }
-
-    /// Whether this policy grants more than `prior`: a wider mode, an added
-    /// writable root or a dropped denied root.
-    pub fn widens(&self, prior: &Self) -> bool {
-        self.mode > prior.mode
-            || (self.mode == prior.mode
-                && (!self
-                    .writable_roots
-                    .iter()
-                    .all(|root| prior.writable_roots.contains(root))
-                    || !prior
-                        .denied_write_roots
-                        .iter()
-                        .all(|root| self.denied_write_roots.contains(root))))
-    }
-}
-
+/// Stable failure classification shared by the provider and its callers.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FsErrorCode {
+    /// The requested path or entry is missing.
     NotFound,
+    /// The file cannot be treated as UTF-8 text.
     NotText,
+    /// A regular file operation was requested for a different kind of entry.
     NotRegularFile,
-    NotDirectory,
+    /// Host filesystem permissions prevent the operation.
     PermissionDenied,
+    /// The host filesystem operation failed.
     IoError,
+    /// The request was cancelled before completion.
     Aborted,
+    /// The operation exceeds its byte bound.
     TooLarge,
+    /// The target identity or version changed.
     StaleVersion,
-    NotObserved,
-    EditNotFound,
-    AmbiguousEdit,
-    AccessDenied,
+    /// An atomic create found an existing regular file.
+    AlreadyExists,
+    /// The service provider is retired.
     Unavailable,
 }
 
 impl FsErrorCode {
+    /// Returns the stable error identifier.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::NotFound => "not_found",
             Self::NotText => "not_text",
             Self::NotRegularFile => "not_regular_file",
-            Self::NotDirectory => "not_directory",
             Self::PermissionDenied => "permission_denied",
             Self::IoError => "io_error",
             Self::Aborted => "aborted",
             Self::TooLarge => "too_large",
             Self::StaleVersion => "stale_version",
-            Self::NotObserved => "not_observed",
-            Self::EditNotFound => "edit_not_found",
-            Self::AmbiguousEdit => "ambiguous_edit",
-            Self::AccessDenied => "access_denied",
+            Self::AlreadyExists => "already_exists",
             Self::Unavailable => "unavailable",
         }
     }
 
+    /// Maps the filesystem error to the common Core error category.
     pub fn category(self) -> ErrorCategory {
         match self {
             Self::NotFound => ErrorCategory::NotFound,
-            Self::NotText
-            | Self::NotRegularFile
-            | Self::NotDirectory
-            | Self::EditNotFound
-            | Self::AmbiguousEdit => ErrorCategory::Validation,
+            Self::NotText | Self::NotRegularFile => ErrorCategory::Validation,
             Self::TooLarge => ErrorCategory::ResourceExhausted,
-            Self::StaleVersion | Self::NotObserved => ErrorCategory::Conflict,
-            Self::PermissionDenied | Self::AccessDenied => ErrorCategory::PermissionDenied,
+            Self::StaleVersion | Self::AlreadyExists => ErrorCategory::Conflict,
+            Self::PermissionDenied => ErrorCategory::PermissionDenied,
             Self::Aborted => ErrorCategory::Cancelled,
             Self::IoError => ErrorCategory::Internal,
             Self::Unavailable => ErrorCategory::Unavailable,
@@ -320,33 +177,30 @@ impl FsErrorCode {
     }
 }
 
+/// A local filesystem failure and its optional underlying error.
 #[derive(Debug, thiserror::Error)]
 #[error("{message}")]
 pub struct FsError {
+    /// Stable error classification.
     pub code: FsErrorCode,
+    /// Diagnostic text.
     pub message: String,
-    pub access_mode: Option<FsAccessMode>,
+    /// Underlying I/O or runtime error, when available.
     #[source]
     pub cause: Option<Box<dyn Error + Send + Sync>>,
 }
 
 impl FsError {
+    /// Constructs a filesystem failure with no underlying error.
     pub fn new(code: FsErrorCode, message: impl Into<String>) -> Self {
         Self {
             code,
             message: message.into(),
-            access_mode: None,
             cause: None,
         }
     }
 
-    pub fn access_denied(mode: FsAccessMode, message: impl Into<String>) -> Self {
-        Self {
-            access_mode: Some(mode),
-            ..Self::new(FsErrorCode::AccessDenied, message)
-        }
-    }
-
+    /// Constructs a filesystem failure and preserves its cause.
     pub fn with_cause(
         code: FsErrorCode,
         message: impl Into<String>,

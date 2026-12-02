@@ -20,28 +20,16 @@ Rust 领域端口、进程内 Service 与传输 DTO 分别由对应 crate 定义
 
 ## 内置文件系统
 
-`codeagent.fs` 是可信进程内的类型化服务，能力面是 `FileStore` trait。Core 启动时挂载本地或受限后端，受限后端通过 `codeagent.fs.access-policy` 读取工作区写入策略。路径变更检查基于调用时的规范化身份，进程内同目标写入共用锁。需要进程隔离的调用由执行器承接。
+`codeagent.fs` 由 `FileSystemPlugin` 在 Core 启动时发布。可信调用方通过 `FileStore` 接口解析路径、查询元信息、有界读取文本和字节，并提交原子条件写入。退役时 Cordis 撤销服务，停止接纳新操作并排空已接纳的工作。
 
-调用入口按信任边界分两组。`read_text`、`write_text`、`edit_text`、`direct_edit` 面向可信内部调用方，意图由调用方显式给出。`read_text_for`、`read_text_range_for`、`write_text_for` 面向模型驱动的工具，带 `FsMutationOwner`，由 provider 从该会话的读取记录推导意图：没读过就 `NotObserved`，读过但文件已变就 `StaleVersion`，只读了部分行时必须声明 `touched` 行范围且落在已读范围内。读取记录含版本、内容指纹和已读行范围，按会话存放、有界淘汰，在目标锁内登记和校验，不经过任何事件。写入成功后以新内容登记完整视图；`direct_edit` 把该目标在所有会话下的记录标记为陈旧。会话归档或删除后由 bootstrap 调用 `end_session`，在途读取无法再登记。`CreateIfAbsent` 使用原子不覆盖发布，在无法提供该原语的卷上返回错误。成功发布的结果可携带空版本，调用方重读后再编辑。
+写入在经校验的父目录中暂存并原子发布。`CreateIfAbsent` 发现已有普通目标时返回 `AlreadyExists`。`ReplaceIfVersion` 核对预期版本，经同一 provider 的同目标写入共用锁。外部写入方由发布前版本复查检测，最后一次检查与替换之间的并发修改由调用方协调。已提交的写入若无法确认新版本，返回空版本供调用方重读。
 
-写入经由逐级校验的父目录句柄完成，Unix 上每一级都以不跟随链接的方式打开，Windows 上拒绝 reparse point。暂存、最终版本检查和发布都相对于该句柄，校验后路径被重定向不会把写入移出已授权目录。`ReplaceIfVersion` 对经由本 provider 的写入方按目标锁串行；对外部写入方，发布前的最后一次版本检查能检测到更早的更改，但检查与原子替换之间落盘的更改仍可能被覆盖，需要覆盖此类写入方的调用方应另行协调。
-
-默认使用 `sandboxed` 后端和只读访问策略。下例为 `project` 工作区授予 `/workspace/project` 的写入权限，额外的工作区目录或临时目录可加入同一策略的 `writable_roots`。`cwd` 用于相对路径解析，`read_state` 限制每会话读取记录的条目数和字节数。Profile 的这些设置在启动时应用。
+`fs.cwd` 用于相对路径解析，缺省取 Core 启动目录。`fs.max_text_bytes` 限制文本读写，字节读取的上限由每次调用提供。Profile 在启动时生效。
 
 ```yaml
 fs:
-  backend: sandboxed
   cwd: /workspace/project
-  read_state:
-    max_entries: 100
-    max_bytes: 26214400
-security:
-  file_access:
-    workspaces:
-      project:
-        mode: workspace_write
-        writable_roots:
-          - /workspace/project
+  max_text_bytes: 16777216
 ```
 
-[服务契约](../crates/core/contracts/core-services/src/base/file_system.rs) · [fs 插件实现](../crates/core/plugins/infrastructure/fs/src/file_system.rs) · [启动装配](../crates/core/bootstrap/src/service/runtime_plugins/file_system.rs) · [启动与会话测试](../crates/core/bootstrap/tests/file_system.rs) · [Cordis 组件测试](../crates/core/plugins/infrastructure/fs/tests/plugin.rs)
+[服务契约](../crates/core/contracts/core-services/src/base/file_system.rs) · [fs 插件实现](../crates/core/plugins/infrastructure/fs/src/file_system.rs) · [启动装配](../crates/core/bootstrap/src/service/runtime_plugins/file_system.rs) · [Core 启停验证](../crates/core/bootstrap/tests/file_system.rs) · [Cordis 组件测试](../crates/core/plugins/infrastructure/fs/tests/plugin.rs)
