@@ -6,7 +6,7 @@
 
 本仓发行以单用户本机服务运行。Web、TUI 和 CLI 可连接同一服务端。服务端进程装配 Cordis 和 WASI 宿主，原生 Worker 独立运行。SQLite 数据库、快照和调用账本保存在本机用户数据目录。
 
-部署配置来自 YAML Profile。Turn 接纳后使用已绑定配置，安全相关选项受可信部署策略约束。部署拓扑和进程边界见 [CodeAgentDesign 进程视图](https://atomgit.com/rit-cac/CodeAgentDesign/blob/main/arch_spec/CodeAgent-process-view.md)
+部署配置来自 YAML Profile。Turn 接纳后使用已绑定配置，安全相关选项受可信部署策略约束。部署拓扑和进程边界见 [CodeAgentDesign 进程视图](https://atomgit.com/rit-cac/CodeAgentDesign/blob/main/arch_spec/4%2B1%E8%A7%86%E5%9B%BE/CodeAgent-process-view.md)
 
 ## 本地服务生命周期
 
