@@ -33,8 +33,7 @@ def generate(root=ROOT,check=False):
                 f"Core plugin catalog is stale：{target.relative_to(root).as_posix()} 与生成结果不一致。\n"
                 "请在仓库根目录依次运行：\n"
                 "  python3 scripts/generate_core_plugin_catalog.py\n"
-                "  python3 scripts/generate_core_plugin_catalog.py --check\n"
-                "检查通过后，将生成的 plugin_descriptor.rs 提交到当前分支。"
+                "  python3 scripts/generate_core_plugin_catalog.py --check"
             )
     else: target.write_text(expected,encoding="utf-8",newline="\n")
 if __name__=="__main__":
