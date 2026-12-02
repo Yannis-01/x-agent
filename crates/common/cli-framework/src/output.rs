@@ -1,9 +1,9 @@
 use std::{
     io::{self, Write},
-    sync::Mutex,
+    sync::{Arc, Mutex},
 };
 
-use cmdline_contracts::CommandResult;
+use cmdline_contracts::{CommandResult, ConsoleOutput};
 use serde_json::{Value, json};
 
 use crate::OutputFormat;
@@ -15,6 +15,27 @@ struct Streams {
 
 /// A pair of writers for CLI results and diagnostics.
 pub struct Output(Mutex<Streams>);
+
+pub(crate) struct BeforeExecuteConsole {
+    pub(crate) output: Arc<Output>,
+    pub(crate) format: OutputFormat,
+}
+
+impl ConsoleOutput for BeforeExecuteConsole {
+    fn write(&self, text: &str) -> io::Result<()> {
+        let mut streams = self
+            .output
+            .0
+            .lock()
+            .map_err(|_| io::Error::other("CLI output lock poisoned"))?;
+        let writer = match self.format {
+            OutputFormat::Text => &mut streams.stdout,
+            OutputFormat::Json => &mut streams.stderr,
+        };
+        writer.write_all(text.as_bytes())?;
+        writer.flush()
+    }
+}
 
 impl Output {
     /// Inject the writers. The application normally supplies stdout and stderr.
