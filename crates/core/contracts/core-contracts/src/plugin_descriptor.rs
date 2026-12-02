@@ -204,6 +204,14 @@ pub const BUILTIN_PLUGINS: &[LogicalPluginDescriptor] = &[
         crate_name: Some("codeagent_plugin_observability_service"),
         delivered: true,
     },
+    LogicalPluginDescriptor {
+        plugin_id: "fs",
+        domain: "infrastructure",
+        directory: "crates/core/plugins/infrastructure/fs",
+        crate_name: Some("codeagent_plugin_fs"),
+        delivered: true,
+        enterprise: false,
+    },
 ];
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ReservedPortContract {

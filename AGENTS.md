@@ -19,6 +19,11 @@
 - `crates/core/plugins/` 下的 Rust crate 统一使用 `src/plugin.rs` 作为 Cordis 适配入口。生命周期实现、类型化 Service 发布及代次控制集中在 `plugin` 模块，较大的适配按职责拆入 `src/plugin/`。
 - 工具、模型和存储等业务实现保留各自的职责模块。插件入口通过 crate 根重新导出公共类型。验证插件生命周期的主集成套件使用 `tests/plugin.rs`。
 
+## 日志
+
+- 日志只记其他手段表达不了的诊断信息。级别按 OTel severity；正文是固定的一句话，变化的值放进属性。
+- 密钥、令牌、提示词、模型响应、文件内容、工具参数与输出、HTTP URI 与正文、本机绝对路径不得写进日志或操作记录的属性。详细约定见[日志最佳实践](docs/logging-best-practices.md)。
+
 ## Rust 测试
 
 - 测试用例和测试辅助文件统一放在各 crate 与 `src/` 同级的 `tests/`。`src/` 禁止放置 `tests.rs`、`tests/` 子目录、独立测试辅助文件及内联测试用例。
