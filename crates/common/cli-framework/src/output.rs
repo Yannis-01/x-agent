@@ -16,12 +16,12 @@ struct Streams {
 /// A pair of writers for CLI results and diagnostics.
 pub struct Output(Mutex<Streams>);
 
-pub(crate) struct AuthorizationConsole {
+pub(crate) struct BeforeExecuteConsole {
     pub(crate) output: Arc<Output>,
     pub(crate) format: OutputFormat,
 }
 
-impl ConsoleOutput for AuthorizationConsole {
+impl ConsoleOutput for BeforeExecuteConsole {
     fn write(&self, text: &str) -> io::Result<()> {
         let mut streams = self
             .output

@@ -3,13 +3,13 @@
 use std::{convert::Infallible, io, sync::Arc};
 
 use cmdline_contracts::{
-    AppExit, AppReady, ArgumentError, AuthorizationDecision, AuthorizedInvocation, CmdlineArgs,
-    CommandAuthorizeArgs, CommandAuthorizeEvent, CommandDispatchEvent, CommandError,
+    AppExit, AppReady, ArgumentError, BeforeExecuteDecision, CmdlineArgs, CommandBeforeExecuteArgs,
+    CommandBeforeExecuteEvent, CommandDispatchEvent, CommandError, CommandInvocation,
     CommandNormalizeEvent, CommandRegistry, CommandResult, CommandRole, ReadyStatus,
 };
 use cordis_plugin_sdk::{Context, InjectSpec, Plugin, PluginRunContext};
 
-use crate::output::AuthorizationConsole;
+use crate::output::BeforeExecuteConsole;
 use crate::{InvocationParser, Output, OutputFormat, ParsedInvocation};
 
 /// Host settings for the CLI plugin.
@@ -17,7 +17,7 @@ use crate::{InvocationParser, Output, OutputFormat, ParsedInvocation};
 pub struct CliConfig {
     output: Arc<Output>,
     default_format: OutputFormat,
-    authorization_exemptions: &'static [&'static str],
+    before_execute_exemptions: &'static [&'static str],
 }
 
 impl CliConfig {
@@ -26,7 +26,7 @@ impl CliConfig {
         Self {
             output: Arc::new(output),
             default_format: OutputFormat::Text,
-            authorization_exemptions: &[],
+            before_execute_exemptions: &[],
         }
     }
 
@@ -36,9 +36,9 @@ impl CliConfig {
         self
     }
 
-    /// Select the host's public help and version command IDs.
-    pub fn with_authorization_exemptions(mut self, ids: &'static [&'static str]) -> Self {
-        self.authorization_exemptions = ids;
+    /// Select the host's public help and version IDs that skip the pre-execution event.
+    pub fn with_before_execute_exemptions(mut self, ids: &'static [&'static str]) -> Self {
+        self.before_execute_exemptions = ids;
         self
     }
 }
@@ -110,7 +110,7 @@ impl Plugin for CliPlugin {
 
 enum Failure {
     Arguments(ArgumentError),
-    Denied(String),
+    Aborted(String),
     Runtime(CommandError),
 }
 
@@ -138,16 +138,16 @@ async fn execute(
         .map_err(Failure::Runtime)?
         .map_err(Failure::Arguments)?;
 
-    let invocation = Arc::new(AuthorizedInvocation::new(normalized));
+    let invocation = Arc::new(CommandInvocation::new(normalized));
     let spec = entry.spec();
     let exempt = matches!(spec.role, CommandRole::Help | CommandRole::Version)
-        && config.authorization_exemptions.contains(&spec.id.as_str());
+        && config.before_execute_exemptions.contains(&spec.id.as_str());
     if !exempt {
-        let console = AuthorizationConsole {
+        let console = BeforeExecuteConsole {
             output: config.output.clone(),
             format: parsed.format,
         };
-        authorize(&caller, invocation.clone(), console).await?;
+        run_before_execute(&caller, invocation.clone(), console).await?;
     }
 
     let checked = invocation.clone();
@@ -160,7 +160,7 @@ async fn execute(
             async move {
                 if !Arc::ptr_eq(&checked, &supplied) {
                     return Ok(Err(CommandError(
-                        "the authorized invocation was replaced".into(),
+                        "the prepared command invocation was replaced".into(),
                     )));
                 }
                 Ok(entry.execute(&context, checked.intent()).await)
@@ -172,30 +172,30 @@ async fn execute(
     Ok((invocation.intent().id.clone(), result))
 }
 
-async fn authorize(
+async fn run_before_execute(
     caller: &Context,
-    invocation: Arc<AuthorizedInvocation>,
-    console: AuthorizationConsole,
+    invocation: Arc<CommandInvocation>,
+    console: BeforeExecuteConsole,
 ) -> Result<(), Failure> {
-    let args = Arc::new(CommandAuthorizeArgs::new(invocation, console));
+    let args = Arc::new(CommandBeforeExecuteArgs::new(invocation, console));
     let checked = args.clone();
     let decision = caller
-        .waterfall::<CommandAuthorizeEvent, _, _>(args, move |supplied| {
+        .waterfall::<CommandBeforeExecuteEvent, _, _>(args, move |supplied| {
             let unchanged = Arc::ptr_eq(&checked, &supplied);
             async move {
                 if !unchanged {
                     return Err(cordis_plugin_sdk::CallbackError::new(
-                        "authorization received a different invocation",
+                        "the pre-execution event received a different invocation",
                     ));
                 }
-                Ok(AuthorizationDecision::proceed())
+                Ok(BeforeExecuteDecision::proceed())
             }
         })
         .await
         .map_err(run_error)?;
     let (proceed, reason) = decision.into_parts();
     if !proceed {
-        return Err(Failure::Denied(reason));
+        return Err(Failure::Aborted(reason));
     }
     Ok(())
 }
@@ -211,9 +211,9 @@ fn present(
             1,
             output.write_error(format, "cli.invalid_arguments", &error.0),
         ),
-        Err(Failure::Denied(message)) => (
+        Err(Failure::Aborted(message)) => (
             1,
-            output.write_error(format, "cli.authorization_denied", &message),
+            output.write_error(format, "cli.execution_aborted", &message),
         ),
         Err(Failure::Runtime(error)) => (
             2,

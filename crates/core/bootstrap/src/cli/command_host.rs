@@ -62,7 +62,7 @@ async fn assemble(
         .mount_service::<_, CommandRegistry>(
             CliPlugin,
             CliConfig::new(Output::new(io::stdout(), io::stderr()))
-                .with_authorization_exemptions(PUBLIC_COMMAND_IDS),
+                .with_before_execute_exemptions(PUBLIC_COMMAND_IDS),
         )
         .await?;
     let id = PluginId::from(PLUGIN_ID);

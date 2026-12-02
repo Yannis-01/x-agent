@@ -235,14 +235,14 @@ impl Fixture {
         cli_framework::Output::new(self.stdout.clone(), self.stderr.clone())
     }
     pub async fn start(&mut self) {
-        self.start_with_authorization_exemptions(&[]).await;
+        self.start_with_before_execute_exemptions(&[]).await;
     }
-    pub async fn start_with_authorization_exemptions(&mut self, ids: &'static [&'static str]) {
+    pub async fn start_with_before_execute_exemptions(&mut self, ids: &'static [&'static str]) {
         let cli = self
             .root
             .plugin(
                 cli_framework::CliPlugin,
-                cli_framework::CliConfig::new(self.output()).with_authorization_exemptions(ids),
+                cli_framework::CliConfig::new(self.output()).with_before_execute_exemptions(ids),
             )
             .await
             .unwrap();

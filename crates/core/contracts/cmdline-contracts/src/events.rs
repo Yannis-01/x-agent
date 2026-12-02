@@ -4,12 +4,12 @@ use cordis_plugin_sdk::{CallbackError, Event};
 
 use crate::{ArgumentError, CommandError, CommandIntent, CommandResult};
 
-/// The read-only intention shared by authorization and execution.
+/// The read-only command invocation shared by pre-execution listeners and dispatch.
 #[derive(Debug)]
-pub struct AuthorizedInvocation(CommandIntent);
+pub struct CommandInvocation(CommandIntent);
 
-impl AuthorizedInvocation {
-    /// Prepare the read-only view before authorization.
+impl CommandInvocation {
+    /// Prepare a read-only view of the command and arguments.
     pub fn new(intent: CommandIntent) -> Self {
         Self(intent)
     }
@@ -20,7 +20,7 @@ impl AuthorizedInvocation {
     }
 }
 
-/// Normalize a parsed command before validating and authorizing it.
+/// Normalize a parsed command before validating it.
 pub struct CommandNormalizeEvent;
 
 impl Event for CommandNormalizeEvent {
@@ -29,24 +29,21 @@ impl Event for CommandNormalizeEvent {
     type Output = Result<CommandIntent, ArgumentError>;
 }
 
-/// Console output available to an authorization listener.
+/// Console output available to a pre-execution listener.
 pub trait ConsoleOutput: Send + Sync {
     /// Write and flush a user-facing prompt before waiting for an action.
     fn write(&self, text: &str) -> io::Result<()>;
 }
 
-/// The read-only invocation and its console output during authorization.
-pub struct CommandAuthorizeArgs {
-    invocation: Arc<AuthorizedInvocation>,
+/// The read-only invocation and its console output before execution.
+pub struct CommandBeforeExecuteArgs {
+    invocation: Arc<CommandInvocation>,
     console: Box<dyn ConsoleOutput>,
 }
 
-impl CommandAuthorizeArgs {
-    /// Bind the invocation and console to this authorization request.
-    pub fn new(
-        invocation: Arc<AuthorizedInvocation>,
-        console: impl ConsoleOutput + 'static,
-    ) -> Self {
+impl CommandBeforeExecuteArgs {
+    /// Bind the invocation and console to the pre-execution event.
+    pub fn new(invocation: Arc<CommandInvocation>, console: impl ConsoleOutput + 'static) -> Self {
         Self {
             invocation,
             console: Box::new(console),
@@ -64,14 +61,14 @@ impl CommandAuthorizeArgs {
     }
 }
 
-/// Result of the authorization phase.
-pub struct AuthorizationDecision {
+/// Decision to proceed with or stop command execution.
+pub struct BeforeExecuteDecision {
     proceed: bool,
     reason: String,
 }
 
-impl AuthorizationDecision {
-    /// Allow dispatch once all authorization listeners have run.
+impl BeforeExecuteDecision {
+    /// Allow dispatch once the pre-execution chain completes.
     pub fn proceed() -> Self {
         Self {
             proceed: true,
@@ -84,7 +81,7 @@ impl AuthorizationDecision {
         let reason = reason.into();
         if reason.trim().is_empty() {
             return Err(CallbackError::new(
-                "authorization refusal requires a reason",
+                "stopping command execution requires a reason",
             ));
         }
         Ok(Self {
@@ -93,27 +90,27 @@ impl AuthorizationDecision {
         })
     }
 
-    /// Report whether the invocation may proceed and the reason if denied.
+    /// Report whether execution should proceed and the reason if stopped.
     pub fn into_parts(self) -> (bool, String) {
         (self.proceed, self.reason)
     }
 }
 
-/// Authorize an immutable invocation. A listener that passes its check forwards
-/// the same arguments via `next.run(args)` so later listeners can check it.
-pub struct CommandAuthorizeEvent;
+/// Run pre-execution listeners for an immutable invocation. To continue the
+/// chain, a listener forwards the same arguments via `next.run(args)`.
+pub struct CommandBeforeExecuteEvent;
 
-impl Event for CommandAuthorizeEvent {
-    const NAME: &'static str = "cmdline.authorize";
-    type Args = Arc<CommandAuthorizeArgs>;
-    type Output = AuthorizationDecision;
+impl Event for CommandBeforeExecuteEvent {
+    const NAME: &'static str = "cmdline.before_execute";
+    type Args = Arc<CommandBeforeExecuteArgs>;
+    type Output = BeforeExecuteDecision;
 }
 
-/// Wrap or observe the execution of an authorized invocation.
+/// Wrap or observe the execution of the prepared command invocation.
 pub struct CommandDispatchEvent;
 
 impl Event for CommandDispatchEvent {
     const NAME: &'static str = "cmdline.dispatch";
-    type Args = Arc<AuthorizedInvocation>;
+    type Args = Arc<CommandInvocation>;
     type Output = Result<CommandResult, CommandError>;
 }
