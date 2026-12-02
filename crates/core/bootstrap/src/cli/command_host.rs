@@ -33,7 +33,7 @@ pub(super) async fn run(
     composition: TrustedCoreComposition,
 ) -> io::Result<u8> {
     let mut runtime = BuiltinRuntime::new();
-    let (exit, mut requests) = AppExit::channel();
+    let (exit, requests) = AppExit::channel();
     let (ready, state) = ReadyController::channel();
     let (interrupted, interruption) = watch::channel(false);
     let host = CmdlineHostConfig::new(args, exit, state);
@@ -46,16 +46,23 @@ pub(super) async fn run(
             interruption,
         ))
         .await?;
-        ready.commit();
+        let completion = async {
+            ready.commit();
+            requests.await
+        };
+        tokio::pin!(completion);
         tokio::select! {
-            result = &mut requests => result.map_err(io::Error::other),
+            biased;
             signal = tokio::signal::ctrl_c() => {
                 signal?;
                 interrupted.send_replace(true);
                 // Let the command finish explicit cancellation before disposing its Fiber.
-                let _ = tokio::time::timeout(INTERRUPT_GRACE, &mut requests).await;
-                Ok(2)
+                match tokio::time::timeout(INTERRUPT_GRACE, &mut completion).await {
+                    Ok(Ok(code)) => Ok(code),
+                    Ok(Err(_)) | Err(_) => Ok(2),
+                }
             }
+            result = &mut completion => result.map_err(io::Error::other),
         }
     }
     .await;

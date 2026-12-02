@@ -14,17 +14,24 @@ use codeagent_plugin_cli_integration::{
 use cordis_rs::Context;
 use core_contracts::{
     config::{PlatformLoginMode, Profile},
-    platform_login::{LoginCaller, LoginProgress, LoginScope, LoginTerminal, RemoteRevocation},
+    platform_login::{
+        LoginCaller, LoginError, LoginProgress, LoginScope, LoginTerminal, RemoteRevocation,
+    },
 };
 use core_services::PlatformLoginService;
 use serde_json::json;
 use std::{
+    future::Future,
     io::{self, Write},
     path::PathBuf,
     sync::Arc,
     time::Duration,
 };
 use tokio::sync::watch;
+
+#[cfg(test)]
+#[path = "../../tests/unit/cli/tests/platform_login.rs"]
+mod tests;
 
 pub(super) const USAGE: &str =
     "codeagent-server platform-login <login|status|logout> --data-dir <path> [--profile <yaml>]";
@@ -242,9 +249,7 @@ async fn await_login(
                 progress = tokio::select! {
                     biased;
                     _ = wait_for_interrupt(&mut interrupted) => {
-                        let cancellation = login.cancel(&caller, scope, &attempt_id);
-                        let _ = tokio::time::timeout(PROVIDER_CANCEL_GRACE, cancellation).await;
-                        LoginProgress::Terminal(LoginTerminal::Cancelled)
+                        resolve_interrupted(login.cancel(&caller, scope, &attempt_id)).await
                     }
                     result = poll => result?,
                 };
@@ -273,6 +278,17 @@ async fn await_login(
 
 async fn wait_for_interrupt(interrupted: &mut watch::Receiver<bool>) {
     let _ = interrupted.wait_for(|value| *value).await;
+}
+
+async fn resolve_interrupted(
+    cancellation: impl Future<Output = Result<LoginProgress, LoginError>>,
+) -> LoginProgress {
+    match tokio::time::timeout(PROVIDER_CANCEL_GRACE, cancellation).await {
+        Ok(Ok(progress @ (LoginProgress::Authenticated(_) | LoginProgress::Terminal(_)))) => {
+            progress
+        }
+        _ => LoginProgress::Terminal(LoginTerminal::Cancelled),
+    }
 }
 
 fn write_pending(url: &str, code: Option<&str>) -> io::Result<()> {
