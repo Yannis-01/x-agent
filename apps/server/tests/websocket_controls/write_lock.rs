@@ -104,6 +104,11 @@ async fn blocked_resume_keeps_suspended_turn_and_replay_starts_it_once() {
         &codeagent_plugin_configuration_and_feature_flags::Profile::default(),
     )
     .await;
+    // 重启仍在后台进行，待监听器完成启动写入后再注入外部写锁。
+    assert_eq!(
+        super::storage_health::local_status(service.addr, "/health").await["status"],
+        "ready"
+    );
     let initial = service.store.load_turn(turn).unwrap().unwrap();
     assert_eq!(initial.state, "Suspended");
     let initial_head = service.store.event_head("alpha").unwrap();

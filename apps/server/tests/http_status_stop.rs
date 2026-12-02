@@ -66,7 +66,7 @@ async fn status_observes_live_fibers_and_persisted_global_work_without_private_f
     assert_eq!(
         observation["cordis"],
         serde_json::json!({
-            "active_fibers": 42, "pending_fibers": 0, "transitioning_fibers": 0, "unavailable_fibers": 0
+            "active_fibers": 44, "pending_fibers": 0, "transitioning_fibers": 0, "unavailable_fibers": 0
         })
     );
     assert_eq!(
@@ -239,7 +239,7 @@ async fn launcher_can_stop_diagnostic_maintenance() {
     assert_eq!(code, 200);
     let status_view: serde_json::Value = serde_json::from_str(&payload).unwrap();
     assert_eq!(status_view["status"], "maintenance");
-    assert_eq!(status_view["observations"]["cordis"]["active_fibers"], 13);
+    assert_eq!(status_view["observations"]["cordis"]["active_fibers"], 14);
     assert!(
         status_view["observations"]["sqlite"]["allocated_bytes"]
             .as_u64()

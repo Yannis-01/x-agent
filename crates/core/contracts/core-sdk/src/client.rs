@@ -5,6 +5,8 @@ mod credentials;
 mod diagnostics;
 mod manual_backup;
 mod manual_health;
+mod model_selection;
+pub use model_selection::ModelCatalogClient;
 mod notifications;
 mod owner_approval;
 mod plugins;

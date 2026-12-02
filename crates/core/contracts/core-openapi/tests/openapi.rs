@@ -1,0 +1,217 @@
+use core_openapi::{Auth, Capability, Contract, Response, Version, export_openapi, v1, v2};
+use core_wire::{
+    events::event::Event,
+    requests::prompt::{SessionPromptAsyncBody, SessionPromptStatusPath, SessionPromptStatusQuery},
+    responses::{
+        mcp::{McpConnectResponse200V1, McpConnectResponse200V2},
+        prompt::SessionPromptStatusResponse200,
+    },
+};
+use std::any::type_name;
+
+#[test]
+fn prompt_status_matches_the_typescript_contract_fields() {
+    for contract in [
+        v1::prompt::SESSION_PROMPT_STATUS,
+        v2::prompt::SESSION_PROMPT_STATUS,
+    ] {
+        let Contract {
+            id,
+            visibility,
+            clientMethod: client_method,
+            requestType: request_type,
+            responseType: response_type,
+            method,
+            path,
+            tags,
+            summary,
+            description: operation_description,
+            auth: Auth { kind, scope },
+            paramsSchema: params,
+            querySchema: query,
+            response:
+                Response {
+                    kind: response_kind,
+                    status,
+                    description,
+                    schema,
+                },
+            capability: Capability { resource, action },
+        } = contract;
+        assert_eq!(id, "session.prompt_status");
+        assert_eq!(visibility, "public");
+        assert_eq!(client_method, Some("getPromptStatus"));
+        assert_eq!(
+            (request_type.name(), response_type),
+            ("void", "PromptStatusResponse")
+        );
+        assert_eq!(method, "GET");
+        assert_eq!(path, "/session/{sessionID}/prompt/{promptID}/status");
+        assert_eq!(tags, &["prompt"]);
+        assert_eq!(summary, "查询单次 prompt 状态");
+        assert_eq!(operation_description, None);
+        assert_eq!((kind, scope), ("scope", Some("sessions:read")));
+        assert_eq!(
+            (response_kind, status, description),
+            ("json", 200, "prompt 运行状态")
+        );
+        assert_eq!((resource, action), ("session", "prompt_status"));
+        assert_eq!(
+            params.unwrap().rust_type_name(),
+            type_name::<SessionPromptStatusPath>()
+        );
+        assert_eq!(
+            query.unwrap().rust_type_name(),
+            type_name::<SessionPromptStatusQuery>()
+        );
+        assert_eq!(
+            schema.unwrap().rust_type_name(),
+            type_name::<SessionPromptStatusResponse200>()
+        );
+    }
+}
+
+#[test]
+fn request_body_and_event_still_reference_wire_types() {
+    let prompt = v2::prompt::SESSION_PROMPT_ASYNC;
+    assert_eq!(prompt.requestType.name(), "PromptAsyncRequest");
+    let body = Version::V2.request_body(prompt.id).unwrap();
+    assert!(body.required);
+    assert_eq!(
+        body.schema.rust_type_name(),
+        type_name::<SessionPromptAsyncBody>()
+    );
+
+    let event = v2::event::EVENT_SUBSCRIBE;
+    assert_eq!(event.response.kind, "sse");
+    assert_eq!(
+        event.response.schema.unwrap().rust_type_name(),
+        type_name::<Event>()
+    );
+}
+
+#[test]
+fn versioned_responses_keep_the_correct_type_and_schema() {
+    let v1 = v1::mcp::MCP_CONNECT.response.schema.unwrap();
+    let v2 = v2::mcp::MCP_CONNECT.response.schema.unwrap();
+    assert_eq!(v1.rust_type_name(), type_name::<McpConnectResponse200V1>());
+    assert_eq!(v2.rust_type_name(), type_name::<McpConnectResponse200V2>());
+    let v1_document = export_openapi(Version::V1).unwrap();
+    let v2_document = export_openapi(Version::V2).unwrap();
+    let path = v1::mcp::MCP_CONNECT.path;
+    let schema = |document: &serde_json::Value| {
+        document["paths"][path]["post"]["responses"]["200"]["content"]["application/json"]["schema"]
+            .clone()
+    };
+    assert_ne!(schema(&v1_document), schema(&v2_document));
+}
+
+#[test]
+fn exporter_includes_operations_components_and_extensions() {
+    for (version, operation_count) in [(Version::V1, 51), (Version::V2, 82)] {
+        let document = export_openapi(version).unwrap();
+        assert_eq!(document["openapi"], "3.1.0");
+        assert_eq!(version.contracts().count(), operation_count);
+        let mcp = &document["paths"][v1::mcp::MCP_CONNECT.path]["post"];
+        assert_eq!(mcp["operationId"], "mcp.connect");
+        assert!(mcp["responses"]["200"]["content"]["application/json"]["schema"].is_object());
+        let global_event = &document["paths"]["/global/event"]["get"];
+        assert_eq!(
+            global_event["description"],
+            "Streams opencode GlobalEvent SSE messages from the global live event source."
+        );
+
+        let event = &document["paths"]["/event"]["get"];
+        assert_eq!(event["x-codeagent-response-kind"], "sse");
+        assert_eq!(
+            event["responses"]["200"]["content"]["text/event-stream"]["schema"]["$ref"],
+            "#/components/schemas/Event"
+        );
+        assert!(document["components"]["schemas"]["Event"]["oneOf"].is_array());
+    }
+}
+
+#[test]
+fn additional_declarations_export_derived_schemas_offline() {
+    use core_openapi::{Schema, export_openapi_with_contracts};
+
+    #[derive(schemars::JsonSchema)]
+    struct ExportPath {
+        #[allow(dead_code)]
+        id: String,
+    }
+
+    let contract = Contract {
+        id: "example.offline",
+        path: "/example/{id}",
+        paramsSchema: Some(Schema::derived::<ExportPath>()),
+        querySchema: None,
+        responseType: "String",
+        response: Response {
+            kind: "json",
+            status: 200,
+            description: "Example result",
+            schema: Some(Schema::derived::<String>()),
+        },
+        ..v2::prompt::SESSION_PROMPT_STATUS
+    };
+    let document = export_openapi_with_contracts(Version::V2, [&contract]).unwrap();
+    let operation = &document["paths"][contract.path]["get"];
+    assert_eq!(operation["operationId"], contract.id);
+    assert_eq!(operation["parameters"][0]["name"], "id");
+    assert_eq!(operation["parameters"][0]["required"], true);
+    assert_eq!(
+        operation["responses"]["200"]["content"]["application/json"]["schema"]["type"],
+        "string"
+    );
+}
+
+#[test]
+fn wire_contract_preserves_nullability_and_nested_constraints() {
+    let document = export_openapi(Version::V2).unwrap();
+    let components = &document["components"]["schemas"];
+    let auth = &components["AuthStatusResult"];
+    assert!(
+        auth["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|name| name == "provider")
+    );
+    assert_eq!(
+        auth["properties"]["provider"]["anyOf"],
+        serde_json::json!([
+            {"$ref": "#/components/schemas/AuthProviderType"}, {"type": "null"}
+        ])
+    );
+    let commands = &components["PreemptCancelRequest"]["properties"]["commandUuids"];
+    assert_eq!(commands["minItems"], 1);
+    assert_eq!(commands["items"]["minLength"], 1);
+    let parameters = document["paths"]["/config/providers"]["get"]["parameters"]
+        .as_array()
+        .unwrap();
+    let refresh = parameters.iter().find(|p| p["name"] == "refresh").unwrap();
+    assert_eq!(refresh["schema"]["type"], "boolean");
+    assert_eq!(refresh["required"], false);
+}
+
+#[test]
+fn published_contract_preserves_parameter_order_and_component_ids() {
+    for version in [Version::V1, Version::V2] {
+        let document = export_openapi(version).unwrap();
+        let parameters = document["paths"]["/config/providers"]["get"]["parameters"]
+            .as_array()
+            .unwrap();
+        let names: Vec<_> = parameters
+            .iter()
+            .map(|p| p["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["directory", "workspace", "refresh"]);
+        let config = &document["components"]["schemas"]["ConfigInfo"];
+        assert_eq!(config["$id"], "#/components/schemas/ConfigInfo");
+        assert_eq!(
+            config["properties"]["server"]["properties"]["port"]["maximum"],
+            9_007_199_254_740_991_i64
+        );
+    }
+}

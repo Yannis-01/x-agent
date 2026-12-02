@@ -14,3 +14,6 @@
 
 [ "dependencies"."serde_json" ]
 "version" = "1"
+
+[ "dependencies"."schemars" ]
+"version" = "1.2.3"

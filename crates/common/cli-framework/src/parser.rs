@@ -60,7 +60,7 @@ impl InvocationParser {
             .map_err(|error| ParseError { error, format })
     }
 
-    /// Check the intent again after normalization and before authorization.
+    /// Check the intent again after normalization and before the pre-execution event.
     pub fn validate(spec: &CommandSpec, intent: &CommandIntent) -> Result<(), ArgumentError> {
         if intent.id != spec.id
             || intent

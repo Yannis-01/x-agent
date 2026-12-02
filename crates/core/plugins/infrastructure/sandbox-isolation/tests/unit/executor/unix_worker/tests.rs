@@ -8,6 +8,7 @@ fn staging_requires_a_canonical_private_directory() {
 
     let fixture = tempfile::tempdir().unwrap();
     let private = fixture.path().canonicalize().unwrap();
+    fs::set_permissions(&private, fs::Permissions::from_mode(0o700)).unwrap();
     assert_eq!(private_root(&private).unwrap(), private);
 
     let alias = private.join("alias");
@@ -72,6 +73,7 @@ async fn native_worker_cannot_read_host_data_open_tcp_or_create_a_process() {
     }
     let fixture = tempfile::tempdir().unwrap();
     let root = fixture.path().canonicalize().unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
     let sentinel = root.join("private.txt");
     fs::write(&sentinel, b"outside worker grants").unwrap();
     let source = root.join("fixture.rs");

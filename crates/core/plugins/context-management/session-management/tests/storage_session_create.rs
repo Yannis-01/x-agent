@@ -1,5 +1,8 @@
 use codeagent_plugin_session_management::storage::SqliteStore;
-use core_contracts::{CreateSession, SessionCreateCommand, SessionCreateError, SessionCreator};
+use core_contracts::{
+    CreateSession, ModelRef, SessionCreateCommand, SessionCreateError, SessionCreator,
+    TurnAdmissionScope,
+};
 
 fn input(workspace: &str) -> CreateSession {
     CreateSession {
@@ -60,4 +63,42 @@ fn legacy_session_command_preserves_duplicate_conflicts() {
         creator.create_session(command),
         Err(SessionCreateError::Conflict)
     );
+}
+
+#[test]
+fn initial_model_is_atomic_and_replayed_creation_keeps_original_selection() {
+    let store = SqliteStore::open_in_memory().unwrap();
+    let session_id = "new-session".into();
+    let request = input("workspace-local");
+    let original = ModelRef {
+        provider_id: "original".into(),
+        model_id: "model-a".into(),
+    };
+    let replacement = ModelRef {
+        provider_id: "replacement".into(),
+        model_id: "model-b".into(),
+    };
+    for model in [&original, &replacement] {
+        let command = SessionCreateCommand::new(&session_id, Some(&request))
+            .unwrap()
+            .with_initial_model(model);
+        SessionCreator::create_session(&store, command).unwrap();
+    }
+    assert_eq!(
+        store
+            .read_session_model_selection("new-session", TurnAdmissionScope::Launcher)
+            .unwrap(),
+        Some(original)
+    );
+
+    let invalid_session = "invalid-initial-model".into();
+    let invalid = ModelRef {
+        provider_id: String::new(),
+        model_id: "model-b".into(),
+    };
+    let command = SessionCreateCommand::new(&invalid_session, None)
+        .unwrap()
+        .with_initial_model(&invalid);
+    assert!(SessionCreator::create_session(&store, command).is_err());
+    assert!(!store.session_exists("invalid-initial-model").unwrap());
 }

@@ -212,7 +212,7 @@ pub type CommandFuture<'a> =
 
 /// Backend supplied by a command group's Cordis plugin.
 pub trait CommandGroupBackend: Send + Sync + 'static {
-    /// Validate the normalized intent before authorization.
+    /// Validate the normalized intent before the pre-execution event.
     fn validate(&self, intent: &CommandIntent) -> Result<(), ArgumentError>;
 
     /// Execute the command through the registered endpoint.

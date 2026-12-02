@@ -1,0 +1,235 @@
+use super::*;
+use http_body_util::Full;
+use std::time::Duration;
+
+fn test_context() -> CallContext {
+    CallContext::new(
+        "request".into(),
+        "trace".into(),
+        Instant::now() + Duration::from_secs(5),
+        "owner".into(),
+    )
+}
+
+#[tokio::test]
+async fn yields_visible_deltas_then_one_terminal_reply_with_usage() {
+    let body = Bytes::from_static(
+        concat!(
+            "data: {\"id\":\"chat-391\",\"model\":\"upstream-target\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"reasoning_content\":\"hidden\"}}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"one\"}}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\" two\"}}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\"},\"finish_reason\":\"stop\"}],",
+            "\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":3,\"total_tokens\":10}}\n\n",
+            "data: [DONE]\n\n",
+        )
+        .as_bytes(),
+    );
+    let mut output = chunks(Full::new(body), &[], test_context(), UsageMode::Strict);
+    let Some(ModelChunk::BlockStart(header)) = output.next().await else {
+        panic!("expected one upstream message header");
+    };
+    assert_eq!(header.message_id.as_deref(), Some("chat-391"));
+    assert_eq!(header.model_id.as_deref(), Some("upstream-target"));
+    for expected in ["one", " two"] {
+        assert!(
+            matches!(output.next().await, Some(ModelChunk::TextDelta { block_index: 0, text }) if text == expected)
+        );
+    }
+    assert!(matches!(
+        output.next().await,
+        Some(ModelChunk::BlockCompleted { block_index: 0, block: ModelContentBlock::Text { text }, .. }) if text == "one two"
+    ));
+    let Some(ModelChunk::Finish(Ok(reply))) = output.next().await else {
+        panic!("expected one successful terminal reply");
+    };
+    assert!(matches!(reply.action, ModelAction::Final(text) if text == "one two"));
+    assert_eq!(reply.usage.input_tokens, 7);
+    assert_eq!(reply.usage.output_tokens, 3);
+    assert!(output.next().await.is_none());
+}
+
+const GATEWAY_REPLY: &str = concat!(
+    "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hello\"}}]}\n\n",
+    "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],",
+    "\"usage\":{\"prompt_tokens\":91,\"completion_tokens\":17,\"total_tokens\":108}}\n\n",
+);
+
+const MATCHING_USAGE: &str = r#"{"prompt_tokens":91,"completion_tokens":17,"total_tokens":108}"#;
+
+fn gateway_output(extra_usage: &str, mode: UsageMode) -> ModelChunkStream<'static> {
+    let body = format!(
+        "{}data: {{\"choices\":[],\"usage\":{extra_usage}}}\n\ndata: [DONE]\n\n",
+        GATEWAY_REPLY
+    );
+    chunks(Full::new(Bytes::from(body)), &[], test_context(), mode)
+}
+
+#[tokio::test]
+async fn cancellation_after_header_discards_pending_text() {
+    let context = test_context();
+    let cancellation = context.cancellation_token.clone();
+    let body = Full::new(Bytes::from_static(GATEWAY_REPLY.as_bytes()));
+    let mut output = chunks(body, &[], context, UsageMode::Strict);
+    assert!(matches!(
+        output.next().await,
+        Some(ModelChunk::BlockStart(_))
+    ));
+    cancellation.cancel();
+    let Some(ModelChunk::Finish(Err(failure))) = output.next().await else {
+        panic!("expected cancellation before the first text delta");
+    };
+    assert_eq!(failure.category, ErrorCategory::Cancelled);
+    assert!(failure.usage.is_none());
+    assert!(output.next().await.is_none());
+}
+
+#[tokio::test]
+async fn gateway_duplicate_terminal_usage_is_accounted_once() {
+    let mut output = gateway_output(MATCHING_USAGE, UsageMode::GatewayFinal);
+    assert!(matches!(
+        output.next().await,
+        Some(ModelChunk::BlockStart(_))
+    ));
+    assert!(
+        matches!(output.next().await, Some(ModelChunk::TextDelta { block_index: 0, text }) if text == "hello")
+    );
+    assert!(matches!(
+        output.next().await,
+        Some(ModelChunk::BlockCompleted { block_index: 0, block: ModelContentBlock::Text { text }, .. }) if text == "hello"
+    ));
+    let Some(ModelChunk::Finish(Ok(reply))) = output.next().await else {
+        panic!("expected one successful terminal reply");
+    };
+    assert!(matches!(reply.action, ModelAction::Final(text) if text == "hello"));
+    assert_eq!(reply.usage.input_tokens, 91);
+    assert_eq!(reply.usage.output_tokens, 17);
+    assert!(output.next().await.is_none());
+}
+
+#[tokio::test]
+async fn duplicate_usage_remains_strict_and_gateway_rejects_conflicts() {
+    for (mode, usage) in [
+        (UsageMode::Strict, MATCHING_USAGE),
+        (
+            UsageMode::GatewayFinal,
+            r#"{"prompt_tokens":91,"completion_tokens":18,"total_tokens":109}"#,
+        ),
+        (
+            UsageMode::GatewayFinal,
+            r#"{"prompt_tokens":91,"completion_tokens":17,"total_tokens":109}"#,
+        ),
+        (
+            UsageMode::GatewayFinal,
+            r#"{"prompt_tokens":91,"completion_tokens":17,"total_tokens":108,"prompt_tokens_details":{"cached_tokens":1}}"#,
+        ),
+    ] {
+        let mut output = gateway_output(usage, mode);
+        assert!(matches!(
+            output.next().await,
+            Some(ModelChunk::BlockStart(_))
+        ));
+        assert!(matches!(
+            output.next().await,
+            Some(ModelChunk::TextDelta { .. })
+        ));
+        let Some(ModelChunk::Finish(Err(failure))) = output.next().await else {
+            panic!("expected one failed terminal reply");
+        };
+        assert_eq!(failure.category, ErrorCategory::Validation);
+        assert!(failure.usage.is_none());
+        assert!(output.next().await.is_none());
+    }
+}
+
+const TOOL_REPLY: &str = concat!(
+    r#"data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call-","type":"function","function":{"name":"count_","arguments":"{\"text\":\""}}]}}]}"#,
+    "\n\n",
+    r#"data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"42","function":{"name":"characters","arguments":"你好\"}"}}]}}]}"#,
+    "\n\n",
+    r#"data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":7,"completion_tokens":3,"total_tokens":10}}"#,
+    "\n\n",
+);
+
+#[tokio::test]
+async fn completed_tool_block_reuses_the_validated_terminal_action() {
+    let body = Full::new(Bytes::from(format!("{TOOL_REPLY}data: [DONE]\n\n")));
+    let mut output = chunks(
+        body,
+        &[TextOperation::CountCharacters],
+        test_context(),
+        UsageMode::Strict,
+    );
+    assert!(matches!(
+        output.next().await,
+        Some(ModelChunk::BlockStart(_))
+    ));
+    let Some(ModelChunk::BlockCompleted {
+        block_index: 0,
+        block,
+        validated_usage,
+    }) = output.next().await
+    else {
+        panic!("expected the assembled tool block");
+    };
+    let Some(ModelChunk::Finish(Ok(reply))) = output.next().await else {
+        panic!("expected the tool terminal reply");
+    };
+    assert_eq!(validated_usage, Some(reply.usage));
+    let ModelAction::TextTool(call) = reply.action else {
+        panic!("expected the terminal tool action");
+    };
+    assert_eq!(call.call_id, "call-42");
+    assert_eq!(
+        block,
+        ModelContentBlock::ToolUse {
+            id: call.call_id,
+            name: "count_characters".into(),
+            input: serde_json::json!({ "text": call.text }),
+        }
+    );
+    assert!(output.next().await.is_none());
+}
+
+#[tokio::test]
+async fn unauthorized_or_interrupted_tool_has_no_completed_block() {
+    for (tools, end, expected) in [
+        (&[][..], "data: [DONE]\n\n", ErrorCategory::Validation),
+        (
+            &[TextOperation::CountCharacters][..],
+            "",
+            ErrorCategory::Unavailable,
+        ),
+    ] {
+        let body = Full::new(Bytes::from(format!("{TOOL_REPLY}{end}")));
+        let mut output = chunks(body, tools, test_context(), UsageMode::Strict);
+        assert!(matches!(
+            output.next().await,
+            Some(ModelChunk::BlockStart(_))
+        ));
+        let Some(ModelChunk::Finish(Err(failure))) = output.next().await else {
+            panic!("expected failure without a complete block");
+        };
+        assert_eq!(failure.category, expected);
+        assert!(failure.usage.is_none());
+        assert!(output.next().await.is_none());
+    }
+}
+
+#[tokio::test]
+async fn gateway_rejects_usage_before_the_finish_reason() {
+    let body = format!(
+        "data: {{\"choices\":[],\"usage\":{MATCHING_USAGE}}}\n\n{GATEWAY_REPLY}data: [DONE]\n\n"
+    );
+    let mut output = chunks(
+        Full::new(Bytes::from(body)),
+        &[],
+        test_context(),
+        UsageMode::GatewayFinal,
+    );
+    let Some(ModelChunk::Finish(Err(failure))) = output.next().await else {
+        panic!("expected one failed terminal reply");
+    };
+    assert_eq!(failure.category, ErrorCategory::Validation);
+    assert!(failure.usage.is_none());
+    assert!(output.next().await.is_none());
+}

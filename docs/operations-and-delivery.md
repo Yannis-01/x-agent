@@ -16,7 +16,7 @@
 校验 Profile 与启动凭据 → 创建 cordis-rs 并显式挂载可信插件
 → 存储与授权 Service 就绪 → 应用编排恢复 Session 和 Turn
 → 管理插件与可用宿主发布已通过校验的能力路由
-→ 服务端组装 Web UI/API 路由 → Edge 按就绪或维护状态托管回环监听
+→ 服务端组装 Web UI/API 路由并应用 Edge 保护 → HTTP Server 插件按就绪或维护状态对外提供回环 HTTP 服务
 ```
 
 服务端通过自研 `cordis-rs` 启动插件。公开协议、部署命令和服务就绪语义沿用当前契约。
@@ -52,6 +52,45 @@ cargo run --locked -p codeagent-core --bin codeagent-core -- --data-dir <用户�
 浏览器通过同源 `http://127.0.0.1:8765/ui` 连接，终端通过 `codeagent-client` 连接。服务端在用户目录维护 SQLite 文件、实例锁、状态文件和每日备份。
 
 要启用模型执行，追加 `--model-address <回环地址:端口> --model <模型标识>`，配置已启动的本机 OpenAI-compatible 文本模型。如果模型端也要求 Bearer，使用模型密钥轮换命令配置系统凭据。旧手动启动器仍可注入静态 `CODEAGENT_MODEL_TOKEN`。若本机端点支持带用量回执的 SSE，追加 `--model-streaming true`。主机只推送正文增量，并在核对终态、用量和流结束后提交完整回复。默认沿用非流式协议。
+
+#### Volcano 网关
+
+在独立的手动启动实例中使用 `--model-config <JSON 文件>` 装配 `volcano`。`default.model_id` 和接入下可选的 `models` 列表是手工配置的模型 ID。Core 将手工模型与远端 `/models` 清单合并，并按模型 ID 去重。没有有效缓存且网关目录拉取失败时，Core 仍会启动，`GET /api/v2/config/providers` 会返回手工模型。在途刷新期间，并发查询直接返回已注册的目录。拉取失败后，30 秒内的查询继续使用当前目录。
+
+模型调用使用同一 HTTPS Base URL 下的 `/chat/completions`，Core 逐块推送 SSE 正文增量，核对终态和用量后提交完整回复。
+
+```json
+{
+  "default": { "provider_id": "volcano", "model_id": "deepseek-v4-flash" },
+  "providers": [
+    {
+      "kind": "volcano",
+      "base_url": "https://your-gateway.example/v1",
+      "models": ["glm-5.3-flash"]
+    }
+  ]
+}
+```
+
+启动环境提供 `CODEAGENT_BEARER_TOKEN` 和 `VOLCANO_API_KEY`。网关 API Key 由 Core 用于目录和推理请求。
+
+```powershell
+cargo run --locked -p codeagent-core --bin codeagent-core -- `
+  --data-dir "$env:TEMP/codeagent-model-l0" --bind 127.0.0.1:18765 --model-config model-config.json
+```
+
+使用启动器令牌或有 `providers:read` 权限的令牌访问 `GET /api/v2/config/providers`。Rust SDK 可用 `ModelCatalogClient::from_token` 直接读取目录，连接时无需访问通用能力接口。从列表取得模型 ID 后，可用有会话写权限的令牌调用 `PUT /api/v1/sessions/{session_id}/model`。下方请求将当前会话切至网关目录里的 `glm-5.3-flash`。
+
+```json
+{
+  "selection": {
+    "kind": "fixed",
+    "model": { "provider_id": "volcano", "model_id": "glm-5.3-flash" }
+  }
+}
+```
+
+会话快照中的 `model_selection` 反映已保存的选择。下一次接纳的 Turn 使用新选择。排队中的 Turn 与恢复执行的 Turn 沿用接纳时的绑定。迁移旧直连实例前先排空已接纳的 Turn；重用数据目录时，可在旧会话里手动选一个网关模型，再提交新 Turn。验收时用 `turn_id` 对照本机 `codeagent_https_model` 日志，核对实际出站主机、模型和上游 HTTP 状态。
 
 可信启动器可从系统凭据库读取每个数据目录独立持有的检查点签名密钥，通过 `CODEAGENT_CHECKPOINT_SEAL_KEY` 注入服务进程。密钥为随机 32 字节的 64 位十六进制值，重启同一实例时使用相同值。格式错误会中止启动并记录脱敏的 `invalid_credential`。配置密钥后，后台调度器可封存等待审批的纯文本步骤，保存的记录仍须通过主体、版本、签名和当前权限校验才能续跑。
 
