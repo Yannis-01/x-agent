@@ -236,7 +236,12 @@ impl<'a, P: KernelModelProvider, G: KernelTextGateway> TurnRunner<'a, P, G> {
                 let input = KernelTurnInput { messages };
                 let _signals = state
                     .transients
-                    .bind(&mut context.call, machine.state_version);
+                    .bind_routed(
+                        &mut context.call,
+                        machine.state_version,
+                        state.sse_event_bus(),
+                    )
+                    .await;
                 if let Some(budget) = budget {
                     self.kernel
                         .retry_turn(&mut machine, input, &context, budget)
@@ -289,7 +294,12 @@ impl<'a, P: KernelModelProvider, G: KernelTextGateway> TurnRunner<'a, P, G> {
         machine.state_version = resumed.state_version;
         let signals = state
             .transients
-            .bind(&mut context.call, machine.state_version);
+            .bind_routed(
+                &mut context.call,
+                machine.state_version,
+                state.sse_event_bus(),
+            )
+            .await;
         let outcome = self
             .kernel
             .continue_turn(&mut machine, checkpoint, &context)
@@ -413,7 +423,12 @@ impl<'a, P: KernelModelProvider, G: KernelTextGateway> TurnRunner<'a, P, G> {
                 .map_err(TurnRunnerError::Background)??;
         let signals = state
             .transients
-            .bind(&mut context.call, machine.state_version);
+            .bind_routed(
+                &mut context.call,
+                machine.state_version,
+                state.sse_event_bus(),
+            )
+            .await;
         let outcome = self
             .kernel
             .continue_turn(&mut machine, checkpoint, &context)

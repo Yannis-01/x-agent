@@ -256,5 +256,30 @@ pub(crate) fn append_event_to(
         event_type,
         event_version,
     )?;
+    // 出口兼容契约（不可裁剪）：`eventType`（原始事实类型）与 `payload`（原始
+    // 事件负载原样透传）是 SDK 转换层重建旧事件分类学与逐类型属性的唯一原料。
+    // wire 上的折叠类型（delivery_type）只是展示分类，二者必须始终随帧携带。
+    let payload = serde_json::json!({
+        "eventID": event_id, "sessionID": session_id, "turnID": turn_id,
+        "eventType": event_type, "eventVersion": event_version, "sessionSequence": sequence,
+        "payload": payload_json.and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok()), "payloadPresent": payload_json.is_some(),
+        "payloadJSON": payload_json,
+        "payloadReference": payload_reference, "payloadDigest": payload_digest, "occurredAt": occurred_at,
+    });
+    let delivery_type = match event_type {
+        "ApprovalRequested" => "permission.asked",
+        "SessionArchived" => "session.archived",
+        "SessionRestored" => "session.restored",
+        "TurnCompleted" => "task.completed",
+        "TurnFailed" | "TurnFailedAfterReconciliation" => "task.failed",
+        _ => "session.event",
+    };
+    crate::storage::event_delivery::enqueue(
+        transaction,
+        event_id,
+        session_id,
+        delivery_type,
+        payload,
+    )?;
     Ok(sequence)
 }

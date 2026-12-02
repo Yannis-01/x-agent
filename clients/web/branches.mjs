@@ -39,7 +39,7 @@ export class SessionBranches {
         if (!Number.isSafeInteger(catalog.last_sequence) || catalog.last_sequence < 0 || !Array.isArray(catalog.branches)) {
             throw new Error("分支目录格式无效。");
         }
-        if (catalog.last_sequence <= this.sequence) return false;
+        if (catalog.last_sequence < this.sequence || (catalog.last_sequence === this.sequence && this.records.size !== 0)) return false;
         const next = new Map();
         for (const item of catalog.branches) {
             if (!validBranchId(item?.branch_id) || next.has(item.branch_id)
