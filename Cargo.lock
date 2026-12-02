@@ -525,8 +525,8 @@ dependencies = [
 [[package]]
 name = "codeagent-flaghub-sdk"
 version = "0.1.3"
+source = "git+ssh://git@gitcode.com/liyongqin/FlagHubSDK.git?rev=eaa46c4cdf7422e4f9aca1294cb96881145f47f5#eaa46c4cdf7422e4f9aca1294cb96881145f47f5"
 dependencies = [
- "axum",
  "rand 0.9.5",
  "regex",
  "reqwest",
@@ -538,7 +538,6 @@ dependencies = [
  "thiserror",
  "time",
  "tokio",
- "tokio-stream",
  "tracing",
 ]
 

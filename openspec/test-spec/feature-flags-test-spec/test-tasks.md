@@ -1,6 +1,6 @@
 # 特性开关 P1 测试任务
 
-一个测试可以覆盖多个场景。勾选表示该测试已在本轮复核中通过。
+一个测试可以覆盖多个场景。勾选表示该测试已在本轮复核中通过。以 `FlagHubSDK@` 开头的路径位于独立 SDK 仓的固定提交。
 
 ## 1. evaluation
 
@@ -14,8 +14,8 @@
 - [x] 1.8 evaluates_injected_and_published_overrides_before_cached_rules_and_defaults(场景S-attributes-neg-1,integration)— crates/core/plugins/infrastructure/configuration-and-feature-flags/tests/plugin/feature_flags.rs
 - [x] 1.9 invalid_process_overrides_fall_back_to_remote_defaults(场景S-overrides-neg-1,e2e)— apps/server/tests/feature_flags.rs
 - [x] 1.10 malformed_remote_value_does_not_enable_a_registered_flag(场景S-evaluation-neg-1,integration)— crates/common/feature-flag-runtime/tests/evaluation.rs
-- [x] 1.11 unsupported_saved_groups_do_not_match_but_missing_groups_still_do(场景S-saved_group-neg-1,integration)— crates/common/flaghub-sdk/tests/e2e_saved_group.rs
-- [x] 1.12 batch_attribute_update_replaces_and_deletes_only_the_specified_keys(场景S-attributes-4,integration)— crates/common/flaghub-sdk/tests/sdk.rs
+- [x] 1.11 unsupported_saved_groups_do_not_match_but_missing_groups_still_do(场景S-saved_group-neg-1,integration)— FlagHubSDK@eaa46c4/tests/e2e_saved_group.rs
+- [x] 1.12 batch_attribute_update_replaces_and_deletes_only_the_specified_keys(场景S-attributes-4,integration)— FlagHubSDK@eaa46c4/tests/sdk.rs
 - [x] 1.13 remote_evaluations_preserve_typed_values_sources_and_experiment_metadata(场景S-evaluation-1,integration)— crates/common/feature-flag-runtime/tests/evaluation.rs
 
 ## 2. refresh-lifecycle
@@ -26,14 +26,14 @@
 - [x] 2.4 polling_is_opt_in_and_explicit_host_interval_takes_precedence(场景S-polling-1,integration)— crates/common/feature-flag-runtime/tests/process.rs
 - [x] 2.5 optional_fixed_interval_polls_and_dispose_cancels_pending_io(场景S-polling-2,integration)— crates/core/plugins/infrastructure/configuration-and-feature-flags/tests/plugin/feature_flags.rs
 - [x] 2.6 flaghub_configuration_controls_otlp_on_the_normal_server_entry(场景S-telemetry-1,e2e)— apps/server/tests/model_stream_signals/provider_metrics.rs
-- [x] 2.7 configured_timeout_can_exceed_the_default(场景S-http_timeout-1,integration)— crates/common/flaghub-sdk/tests/feature_flag_api.rs
-- [x] 2.8 denying_publication_preserves_the_memory_and_disk_snapshot(场景S-account_switch-neg-1,integration)— crates/common/flaghub-sdk/tests/feature_flag_api.rs
+- [x] 2.7 configured_timeout_can_exceed_the_default(场景S-http_timeout-1,integration)— FlagHubSDK@eaa46c4/tests/feature_flag_api.rs
+- [x] 2.8 denying_publication_preserves_the_memory_and_disk_snapshot(场景S-account_switch-neg-1,integration)— FlagHubSDK@eaa46c4/tests/feature_flag_api.rs
 - [x] 2.9 feature_flags_follow_core_startup_and_account_changes(场景S-polling-neg-1,e2e)— apps/server/tests/feature_flags.rs
-- [x] 2.10 unauthorized_status_takes_precedence_over_the_response_body_limit(场景S-http_body-neg-1,integration)— crates/common/flaghub-sdk/tests/feature_flag_api.rs
-- [x] 2.11 oversized_configuration_bodies_are_rejected_as_unavailable(场景S-http_body-neg-2,integration)— crates/common/flaghub-sdk/tests/feature_flag_api.rs
+- [x] 2.10 unauthorized_status_takes_precedence_over_the_response_body_limit(场景S-http_body-neg-1,integration)— FlagHubSDK@eaa46c4/tests/feature_flag_api.rs
+- [x] 2.11 oversized_configuration_bodies_are_rejected_as_unavailable(场景S-http_body-neg-2,integration)— FlagHubSDK@eaa46c4/tests/feature_flag_api.rs
 - [x] 2.12 optional_fixed_interval_polls_and_dispose_cancels_pending_io(场景S-polling-neg-1,integration)— crates/core/plugins/infrastructure/configuration-and-feature-flags/tests/plugin/feature_flags.rs
 - [x] 2.13 stale_account_cannot_publish_a_valid_flaghub_response(场景S-account_switch-neg-1,integration)— crates/common/feature-flag-runtime/tests/publication.rs
-- [x] 2.14 empty_cached_snapshot_still_fetches_the_same_version(场景S-warm_refresh-2,integration)— crates/common/flaghub-sdk/tests/feature_flag_api.rs
+- [x] 2.14 empty_cached_snapshot_still_fetches_the_same_version(场景S-warm_refresh-2,integration)— FlagHubSDK@eaa46c4/tests/feature_flag_api.rs
 - [x] 2.15 retained_services_reject_reads_and_writes_after_disposal(场景S-polling-neg-1,integration)— crates/core/plugins/infrastructure/configuration-and-feature-flags/tests/plugin/feature_flags.rs
 
 ## 3. profile-overrides

@@ -32,6 +32,7 @@ jobs:
       - uses: ./.github/actions/setup-cordis-ssh
         with:
           ssh-key: ${{ secrets.CORDIS_SSH_KEY }}
+          flaghub-ssh-key: ${{ secrets.FLAGHUB_SSH_KEY }}
       - run: rustup update stable --no-self-update
       - name: Restore the service and validate attachment cleanup
         env:
@@ -68,6 +69,7 @@ jobs:
       - uses: ./.github/actions/setup-cordis-ssh
         with:
           ssh-key: ${{ secrets.CORDIS_SSH_KEY }}
+          flaghub-ssh-key: ${{ secrets.FLAGHUB_SSH_KEY }}
       - run: rustup update stable --no-self-update
       - name: Exercise the signed Worker, lost commit and reconciliation
         run: cargo +stable test --locked -p codeagent-core --test worker_startup

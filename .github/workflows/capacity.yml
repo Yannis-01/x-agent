@@ -32,6 +32,7 @@ jobs:
       - uses: ./.github/actions/setup-cordis-ssh
         with:
           ssh-key: ${{ secrets.CORDIS_SSH_KEY }}
+          flaghub-ssh-key: ${{ secrets.FLAGHUB_SSH_KEY }}
       - run: rustup update stable --no-self-update
       - name: Measure cold readiness and 32 simultaneous event connections
         env:
@@ -70,6 +71,7 @@ jobs:
       - uses: ./.github/actions/setup-cordis-ssh
         with:
           ssh-key: ${{ secrets.CORDIS_SSH_KEY }}
+          flaghub-ssh-key: ${{ secrets.FLAGHUB_SSH_KEY }}
       - run: rustup update stable --no-self-update
       - name: Measure signed Worker startup, blue-green switch and drain
         env:

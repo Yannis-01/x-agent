@@ -235,6 +235,12 @@ class RegistryTests(unittest.TestCase):
         self.assertIn("previous_snapshot_id", status["required"])
         self.assertNotIn("token", status["properties"])
 
+    def test_profile_status_feature_flags_are_an_optional_boolean_map(self):
+        status = self.registry["client/ProfileStatus"]
+        self.assertNotIn("feature_flags", status["required"])
+        self.assertEqual({"type": "object", "additionalProperties": {"type": "boolean"}},
+                         status["properties"]["feature_flags"])
+
     def test_service_status_keeps_observations_and_backup_history_optional(self):
         status = self.registry["client/ServiceStatus"]
         self.assertEqual(

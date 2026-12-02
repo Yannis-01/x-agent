@@ -30,7 +30,6 @@ crates/
     runtime-health/                  # 健康窗口与熔断
     plugin-package/                  # 有界验签，私有字段保护验签结果
     local-credentials/        # 本机系统凭据基础设施
-    flaghub-sdk/                     # 独立 FlagHubSDK 仓的源码快照，见 UPSTREAM
     feature-flag-runtime/            # Core 与客户端共用的进程内求值、覆写和刷新任务
 contracts/                          # Proto、Schema、冻结的逻辑插件清单
 profiles/                           # 已有 Profile 解析器可读取的 MVP 配置
@@ -117,7 +116,7 @@ flowchart TD
   PublicSDK --> Wire[core-wire]
 ```
 
-普通、构建和平台专属生产依赖禁止插件之间引用具体实现；同一 L2 内部通过模块协作。公共层不能反向依赖插件或 bootstrap；Cordis（独立工程）不能依赖 CodeAgent，本仓插件只经 `cordis-plugin-sdk` 使用框架，`bootstrap`、`core-services` 和 `apps/server` 的测试可直接使用 `cordis-rs`；客户端不能依赖内部 Service、插件、运行实现或 Cordis。组合根可引用具体构造器；真实集成测试可使用实现的 dev-dependencies。`check_plugin_boundaries.py` 只允许以 git 依赖从 CodeAgent-Cordis 仓库取得 `cordis-rs`、`cordis-plugin-sdk`、`cordis-loader`，路径依赖不得离开工作区。
+普通、构建和平台专属生产依赖禁止插件之间引用具体实现。同一 L2 内部通过模块协作。公共层不能反向依赖插件或 bootstrap。Cordis（独立工程）不能依赖 CodeAgent。本仓插件只经 `cordis-plugin-sdk` 使用框架，`bootstrap`、`core-services` 和 `apps/server` 的测试可直接使用 `cordis-rs`。客户端不能依赖内部 Service、插件、运行实现或 Cordis。组合根可引用具体构造器，真实集成测试可使用实现的 dev-dependencies。`check_plugin_boundaries.py` 将外部 Git 依赖限定为 CodeAgent-Cordis 的框架包，以及来自独立 FlagHubSDK 仓的完整提交固定版 `codeagent-flaghub-sdk`。路径依赖不得离开工作区。
 
 ## 生命周期与测试
 
@@ -133,17 +132,21 @@ bootstrap 暂时仍包含已有 HTTP 路由和宿主适配；本次把入口与�
 
 Core、TUI 和无界面入口启动时分别预热 `~/.cac/feature-flag-cache.json`，各自维护内存快照并异步拉取。Core 的刷新任务归 Cordis 代次管理，客户端重复初始化时复用当前实例，最后一个句柄退出时停止刷新任务。`FF_ENABLE_AUTO_REFRESH=true` 开启每 5 分钟的轮询，并在启动时附加一次固定抖动。宿主读取 `FF_API_BASE_URL`、`FF_SDK_KEY` 和 `CODEAGENT3_INTERNAL_FC_OVERRIDES`，配置后的 FlagHub 请求先查版本再拉配置。账号发布服务读取启动器传入的初始企业身份，并接受受信任宿主发布的登录、续期和退出事件。身份变更会取消在途拉取，从共享缓存重新预热，再以当前身份拉取完整配置。旧身份响应在发布前重新检查账号代次。OTLP 导出器通过 `DISABLE_NONESSENTIAL_TRAFFIC` 消费评估结果。
 
-入口通过 `FlagHubSdk` 绑定独立 `FlagHubSDK` 仓。Core 使用 `crates/common/flaghub-sdk` 中的源码快照，`UPSTREAM` 记录对应提交。升级时从独立仓的提交导出 `Cargo.toml`、`README.md`、`src/` 和 `tests/`，以 Core 的工作区锁文件构建。企业登录宿主可在启动服务前取得 `LocalService::account_identity_publisher`，在服务运行期间发布身份变化。与两份详细设计的逐项对照见 [特性开关契约对照](feature-flags-contract-audit.md)。
+入口通过 `FlagHubSdk` 绑定独立 FlagHubSDK 仓。根 `Cargo.toml` 固定完整 Git 提交，`Cargo.lock` 记录锁定结果。升级 SDK 时一并更新这两处。开发和 CI 使用的 SSH 身份需要对 SDK 仓有读权限。GitHub Actions 可以通过 `FLAGHUB_SSH_KEY` 加载单独的只读密钥。企业登录宿主可在启动服务前取得 `LocalService::account_identity_publisher`，在服务运行期间发布身份变化。与两份详细设计的逐项对照见 [特性开关契约对照](feature-flags-contract-audit.md)。
+
+Profile 管理响应的 Rust DTO 由 `core-wire::profile` 定义，服务端和 SDK 共用这些类型。SDK 继续从原公开路径导出已有的响应类型。
 
 以下命令覆盖 SDK、插件生命周期和真实应用入口。
 
 ```sh
-cargo test --locked -p codeagent-flaghub-sdk -p codeagent-plugin-configuration-and-feature-flags
+cargo test --locked -p codeagent-feature-flag-runtime -p codeagent-plugin-configuration-and-feature-flags
 cargo test --locked -p codeagent-core --test feature_flags
 cargo test --locked -p codeagent-core --test local_service feature_flag_profile_updates
 cargo test --locked -p agent-client-tui -p core-sdk --test loopback feature_flags::
 cargo test --locked -p codeagent-core --test model_stream_signals flaghub_configuration_controls_otlp
 ```
+
+SDK 自身的测试在独立仓的固定提交检出中执行 `cargo test --locked`。
 
 ## 检查
 

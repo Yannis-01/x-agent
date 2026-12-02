@@ -1,6 +1,6 @@
 # 特性开关契约对照
 
-对照来源为 CodeAgentDesign `bbdbc8f` 的《详细设计-内核-基础设施-附-特性开关SDK》（下称 SDK 篇）、《详细设计-内核-基础设施-04-特性开关》（下称插件篇）和《系统设计-内核-基础设施-特性开关》（下称系统规格）。SDK 源码快照为 `eaa46c4`，包含接口修复 `c8d1ff7` 和第二轮测试，来源见 `crates/common/flaghub-sdk/UPSTREAM`。Core 以合并 master 后的 P1 为基线。
+对照来源为 CodeAgentDesign `bbdbc8f` 的《详细设计-内核-基础设施-附-特性开关SDK》（下称 SDK 篇）、《详细设计-内核-基础设施-04-特性开关》（下称插件篇）和《系统设计-内核-基础设施-特性开关》（下称系统规格）。Core 通过根 `Cargo.toml` 与 `Cargo.lock` 固定独立 SDK 的 `eaa46c4`，包含接口修复 `c8d1ff7` 和第二轮测试。Core 以合并 master 后的 P1 为基线。
 
 结论列的含义：一致表示签名与行为均按文档实现；等价表示实现形式不同但语义相同；有意差异表示文档字面与实现不同且已在 SDK README 记录理由；待消费方表示条款归属尚未交付的业务插件。
 
@@ -54,7 +54,7 @@
 | §1.3 | AttributeStore 七个方法 | 共享值表支持设置、删除、登录态投影及登出清理。原生 collector unwind 时保留旧值 | 行为对齐，collector 和未知属性签名见冲突 2–3 |
 | §1.3 调用方 | 七项静态属性快照 | `runtime_attributes` 注入八项，多出的 client_type 按系统规格 13 | 一致 |
 | §1.4 | init/destroy 幂等、失败降级、不阻塞启动 | Core 通过 Cordis 代次装配和撤销，客户端用 `ClientFeatureFlags::start/shutdown`；账号切换在发布点检查代次 | 生命周期等价，宿主签名有差异 |
-| §2、§5 | 无独立 HTTP；配置响应含 feature_flags 映射 | `Profile.feature_flags` 随授权的 Profile 状态返回；`feature_flag_profile_updates` 测试 | 一致 |
+| §2、§5 | 无独立 HTTP；配置响应含 feature_flags 映射 | `Profile.feature_flags` 随授权的 Profile 状态返回，使用服务端与 SDK 共享的 `core_wire::profile::ProfileStatus` | 一致 |
 | §4 | FeatureRegistry 注册与注销 | 已发布为第四个类型化 Service；插件测试 | 一致 |
 | §3.1.6.7 | 告警一次性；sdkKey 不写日志 | SDK 刷新层与 API 层各一次性标志；凭据 header 标记 sensitive | 一致 |
 | §3.1.6.7 | 遥测属性清单 | 11 键注册表；Core 按请求传入 model_id 与 session_id | 一致 |

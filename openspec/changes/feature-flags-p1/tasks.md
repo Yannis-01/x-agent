@@ -48,11 +48,11 @@
 
 ## 4. 观测门控、SDK 快照与文档
 
-文件: `crates/core/bootstrap/src/observability.rs`（依据 `插件篇:1028`、`插件篇:925-930`）、`apps/server/tests/model_stream_signals/provider_metrics.rs`、`crates/common/flaghub-sdk/**`（依据 `SDK 篇:38-113`）、`docs/plugin-boundaries.md`、`docs/feature-flags-contract-audit.md`（依据 `插件篇:976-983`）
+文件: `crates/core/bootstrap/src/observability.rs`（依据 `插件篇:1028`、`插件篇:925-930`）、`apps/server/tests/model_stream_signals/provider_metrics.rs`、根 `Cargo.toml` 和 `Cargo.lock`（依据 `SDK 篇:38-113`）、`docs/plugin-boundaries.md`、`docs/feature-flags-contract-audit.md`（依据 `插件篇:976-983`）
 
 - [x] 4.1 Write test for OTLP traffic gate — anchor: apps/server/tests/model_stream_signals/provider_metrics.rs::flaghub_configuration_controls_otlp_on_the_normal_server_entry
 - [x] 4.2 Implement traffic gate reading the flag — anchor: crates/core/bootstrap/src/observability.rs::TrafficGate::disabled ← 插件篇:1028::DISABLE_NONESSENTIAL_TRAFFIC
-- [x] 4.3 Vendor FlagHubSDK v0.1.3 snapshot — anchor: crates/common/flaghub-sdk/UPSTREAM
+- [x] 4.3 引入 FlagHubSDK v0.1.3 兼容提交 — anchor: Cargo.toml::codeagent-flaghub-sdk
 - [x] 4.4 Document boundaries and contract audit — anchor: docs/feature-flags-contract-audit.md
-- [x] 4.5 Write SDK regressions for explicit timeout, oversized 401, saved-group parity and a denied publication — anchor: crates/common/flaghub-sdk/tests
-- [x] 4.6 Implement SDK fixes at the standalone source, synchronize the snapshot and update the contract audit — anchor: crates/common/flaghub-sdk/UPSTREAM ← SDK 篇:484–499,664–693,1254
+- [x] 4.5 Write SDK regressions for explicit timeout, oversized 401, saved-group parity and a denied publication — anchor: 独立 FlagHubSDK 仓 tests/
+- [x] 4.6 Implement SDK fixes at the standalone source and pin the fixed revision in Core — anchor: Cargo.lock::codeagent-flaghub-sdk ← SDK 篇:484–499,664–693,1254

@@ -7,7 +7,6 @@ members = [
     "examples/plugins/agent",
     "examples/plugins/tools/greet-tool",
     "crates/common/feature-flag-runtime",
-    "crates/common/flaghub-sdk",
     "crates/common/local-credentials",
     "crates/common/plugin-package",
     "crates/common/runtime-activity",
@@ -48,3 +47,4 @@ members = [
 [workspace.dependencies]
 cordis-plugin-sdk = { git = "ssh://git@atomgit.com/rit-cac/CodeAgent-Cordis.git", tag = "v0.2.0" }
 cordis-rs = { git = "ssh://git@atomgit.com/rit-cac/CodeAgent-Cordis.git", tag = "v0.2.0" }
+codeagent-flaghub-sdk = { git = "ssh://git@gitcode.com/liyongqin/FlagHubSDK.git", rev = "eaa46c4cdf7422e4f9aca1294cb96881145f47f5" }

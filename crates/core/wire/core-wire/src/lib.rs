@@ -3,6 +3,7 @@
 
 mod events;
 mod http;
+pub mod profile;
 
 pub use events::*;
 pub use http::*;

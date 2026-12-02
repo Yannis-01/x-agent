@@ -27,7 +27,7 @@ set -euo pipefail
 # ==============================================================================
 
 export PATH="$HOME/.cargo/bin:$PATH"
-# Cargo 以 git 依赖（固定标签）引入 Cordis，统一走系统 git 以复用流水线的 SSH 配置。
+# Cargo 通过系统 git 拉取固定的 Cordis 与 FlagHubSDK 依赖，复用流水线的 SSH 配置。
 export CARGO_NET_GIT_FETCH_WITH_CLI=true
 
 BOT_GATE_VERSION="${BOT_GATE_VERSION:-1.4.2}"
@@ -57,23 +57,7 @@ require_ci_env() {
 
 require_ci_env
 
-require_cordis_access() {
-    local script_dir
-    script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-    local repository
-    repository="$(sed -n 's/^cordis-rs = { git = "\([^"]*\)".*/\1/p' "${script_dir}/../Cargo.toml")"
-    if [[ -z "${repository}" ]]; then
-        echo "✖ 根 Cargo.toml 未声明 cordis-rs 的 git 依赖" >&2
-        exit 1
-    fi
-    if ! git ls-remote --exit-code "${repository}" HEAD >/dev/null 2>&1; then
-        echo "✖ 无法通过 SSH 读取 Cordis 仓库：${repository}" >&2
-        echo "  CodeAgent 以 git 依赖（固定标签）引入 Cordis，流水线需要对该仓库的 SSH 读权限。" >&2
-        exit 1
-    fi
-}
-
-require_cordis_access
+bash "$(dirname "${BASH_SOURCE[0]}")/check-git-dependencies.sh"
 
 ensure_cargo_tool() {
     local crate=$1

@@ -164,10 +164,10 @@ def scope_implements_plugin(code, namespaces, inherited_names=(), trait_paths=()
 PLUGIN_ROOT = ("crates", "core", "plugins")
 PUBLIC_CONTRACTS = Path("crates/core/contracts")
 PRIVATE_SERVICES = Path("crates/core/contracts/core-services")
-# The Cordis framework is consumed as a tagged git dependency; it is the only
-# source a dependency may reach outside the workspace.
 CORDIS_REPOSITORY = "ssh://git@atomgit.com/rit-cac/CodeAgent-Cordis.git"
 CORDIS_PACKAGES = {"cordis-rs", "cordis-plugin-sdk", "cordis-loader"}
+FLAGHUB_REPOSITORY = "ssh://git@gitcode.com/liyongqin/FlagHubSDK.git"
+FLAGHUB_PACKAGE = "codeagent-flaghub-sdk"
 
 
 def layer_of(location):
@@ -220,14 +220,22 @@ def dependency_problems(root, location, name, dependency, base):
         or (isinstance(dependency, dict) and ("path" in dependency or "git" in dependency))
     ):
         problems.append(f"{location}: wire DTOs only depend on serde and serde_json (found {package})")
-    if not isinstance(dependency, dict):
-        return problems
     layer = layer_of(location)
-    if "git" in dependency:
-        if dependency["git"].rstrip("/") == CORDIS_REPOSITORY and package in CORDIS_PACKAGES:
-            destination, target_layer = Path("CodeAgent-Cordis") / package, "cordis"
-        else:
+    if package == FLAGHUB_PACKAGE:
+        if not isinstance(dependency, dict) or dependency.get("git", "").rstrip("/") != FLAGHUB_REPOSITORY:
+            return problems + [f"{location}: dependency {name} must come from the FlagHubSDK repository"]
+        revision = dependency.get("rev", "")
+        if not re.fullmatch(r"[0-9a-f]{40}", revision) or "branch" in dependency or "tag" in dependency:
+            return problems + [f"{location}: dependency {name} must use a full commit SHA as its rev"]
+        destination, target_layer = Path("FlagHubSDK") / package, "common"
+    elif not isinstance(dependency, dict):
+        return problems
+    elif "git" in dependency:
+        if package not in CORDIS_PACKAGES:
+            return problems + [f"{location}: {name} is not an approved external git dependency"]
+        if dependency["git"].rstrip("/") != CORDIS_REPOSITORY:
             return problems + [f"{location}: git dependency {name} must come from the Cordis framework repository"]
+        destination, target_layer = Path("CodeAgent-Cordis") / package, "cordis"
     elif "path" in dependency:
         target = (base / dependency["path"]).resolve()
         if not target.is_relative_to(root):
@@ -324,7 +332,7 @@ def check_boundaries(root):
     inherited = workspace.get("dependencies", {})
     problems = []
     workspace_manifest = tomllib.loads((root / "Cargo.toml").read_text(encoding="utf-8-sig"))
-    # A serde declaration must not hide a workspace-local replacement source.
+    # Keep wire dependencies and the pinned FlagHubSDK source from being replaced.
     replacements = [table for table in workspace_manifest.get("patch", {}).values()]
     replacements.append(workspace_manifest.get("replace", {}))
     for table in replacements:
@@ -332,6 +340,8 @@ def check_boundaries(root):
             package = replacement.get("package", name.split(":")[0]) if isinstance(replacement, dict) else name
             if package in WIRE_DEPENDENCIES:
                 problems.append(f"crates/core/wire/core-wire: wire DTOs cannot use a patched source for {package}")
+            if package == FLAGHUB_PACKAGE:
+                problems.append("FlagHubSDK cannot use a patched source instead of its pinned commit")
     for member, targets in workspace_members(root):
         location = member.relative_to(root)
         manifest = tomllib.loads((member / "Cargo.toml").read_text(encoding="utf-8-sig"))

@@ -5,7 +5,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
-codeagent-flaghub-sdk = { version = "0.1.0", path = "../flaghub-sdk" }
+codeagent-flaghub-sdk = { workspace = true }
 core-contracts = { path = "../../core/contracts/core-contracts" }
 rand = "0.9"
 serde_json = "1"

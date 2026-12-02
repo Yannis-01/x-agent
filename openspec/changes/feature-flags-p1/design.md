@@ -1,6 +1,6 @@
 ## Context
 
-本变更记录 P1 的实施和合并 master 后的接口复核。Core 的 `configuration_and_feature_flags` 插件在 YAML Profile 和配置发布之外增加特性开关。FlagHubSDK 源码快照实现规则求值、缓存和 HTTP，提交来源见 `crates/common/flaghub-sdk/UPSTREAM`。Cordis 插件负责服务发布、代次接纳、覆写与 Profile 衔接。Core 与两种客户端共用无 Cordis 依赖的 `crates/common/feature-flag-runtime`。
+本变更记录 P1 的实施和合并 master 后的接口复核。Core 的 `configuration_and_feature_flags` 插件在 YAML Profile 和配置发布之外增加特性开关。独立 FlagHubSDK 仓实现规则求值、缓存和 HTTP，根 `Cargo.toml` 固定完整 Git 提交。Cordis 插件负责服务发布、代次接纳、覆写与 Profile 衔接。Core 与两种客户端共用无 Cordis 依赖的 `crates/common/feature-flag-runtime`。
 
 文中的 `code/` 指 CodeAgentDesign 仓（提交 4a73445）的路径；`插件篇` 指 `code/function_spec/内核/Core-Infra/详细设计-内核-基础设施-04-特性开关.md`，`系统规格` 指 `code/system_spec/内核/基础设施/系统设计-内核-基础设施-特性开关.md`，`SDK 篇` 指 `code/function_spec/内核/Core-Infra/详细设计-内核-基础设施-附-特性开关SDK.md`。
 
@@ -58,11 +58,11 @@ routed_skills: [rust-async]
 | `crates/core/contracts/core-contracts/src/config/profile.rs`、`crates/core/contracts/core-contracts/src/config/changes.rs` | `feature_flags` 字段、整表替换语义、热更新策略 | 插件篇:545-560 | 2 |
 | `crates/core/plugins/infrastructure/configuration-and-feature-flags/src/manager.rs` | 启动覆盖层保留已接受的热更新字段 | 系统规格:364（US-07 跨重启保留策略） | 2 |
 | `crates/core/bootstrap/src/service/runtime_plugins.rs`、`crates/core/bootstrap/src/service.rs` | 装配插件、身份发布器与内部评估入口 | 插件篇:841-856 | 2 |
-| `crates/core/bootstrap/src/service/hot_profile.rs`、`crates/core/contracts/core-sdk/src/profile_operator.rs` | Profile 状态响应携带 `feature_flags` | 插件篇:904-910 | 2 |
+| `crates/core/wire/core-wire/src/profile.rs`、`crates/core/bootstrap/src/service/hot_profile.rs`、`crates/core/contracts/core-sdk/src/profile_operator.rs` | Profile 管理响应在 wire 声明，bootstrap 从领域模型转换，SDK 负责调用 | 插件篇:904-910、开发视图 §23.4 | 2 |
 | `crates/core/bootstrap/src/observability.rs` | OTLP 导出门控读取 `DISABLE_NONESSENTIAL_TRAFFIC` | 插件篇:1028、插件篇:925-930 | 4 |
 | `crates/core/contracts/core-sdk/src/feature_flags.rs` | 客户端进程实例：复用、会话属性、退出清理 | 系统规格:243-251、系统规格:259-266 | 3 |
 | `crates/core/contracts/core-sdk/src/bin/codeagent-client.rs`、`clients/tui/src/main.rs` | 无界面与 TUI 入口接入 | 系统规格:243-251 | 3 |
-| `crates/common/flaghub-sdk/**` | FlagHubSDK 0.1.3 兼容源码快照 | SDK 篇:38-113、`crates/common/flaghub-sdk/UPSTREAM` | 4 |
+| 根 `Cargo.toml`、`Cargo.lock` | 固定独立 FlagHubSDK 仓的 Git 提交 | SDK 篇:38-113、插件篇:23-24 | 4 |
 | `apps/server/tests/feature_flags.rs`、`apps/server/tests/local_service/hot_profile.rs`、`apps/server/tests/model_stream_signals/provider_metrics.rs` | Core 端到端：启动、账号切换、Profile 热更新、OTLP 门控 | 系统规格:356-367 | 1–4 |
 | `clients/tui/tests/loopback/feature_flags.rs`、`crates/core/contracts/core-sdk/tests/loopback/feature_flags.rs` | 真实客户端进程端到端 | 系统规格:243-251、系统规格:364 | 3 |
 | `crates/core/plugins/infrastructure/configuration-and-feature-flags/tests/plugin/feature_flags.rs` | Cordis 生命周期与求值链 | 插件篇:629-752、插件篇:440-453 | 2 |

@@ -6,11 +6,13 @@
 - 对确认已无用途的内容执行清理；删除测试前确认相关行为已移除或仍有有效回归覆盖，删除备份和证据前确认已无恢复、验收或未关闭跟进项的需要。不得仅凭文件年龄、名称或未被 Git 跟踪就判定可删；用途不明或涉及其他未完成工作的内容保留并说明原因。
 - 在任务完成说明中简要报告本次清理审查结果：删除了什么、仍需保留的候选项及原因；没有可删内容时也明确说明。清理后运行与受影响内容相称的检查。
 
-## Cordis 依赖
+## 外部 Git 依赖
 
 - Cordis 框架（`cordis-rs`、`cordis-plugin-sdk`、`cordis-loader`）及其文档、API 生成链路和分层门禁在独立工程 CodeAgent-Cordis 维护；不在本仓修改、复制其实现或接口清单。
 - 本仓通过根 `Cargo.toml` 的 `[workspace.dependencies]` 以 git 依赖引入：`git = "ssh://git@atomgit.com/rit-cac/CodeAgent-Cordis.git", tag = "v0.2.0"`，各 crate 写 `workspace = true`。标签与 `cordis-rs` 的版本号一致；升级时改标签并用 `cargo update` 重新解析，`Cargo.lock` 记录标签解析到的提交。开发者和 CI 需要对该仓库的 SSH 读权限；本机联调可在根 `Cargo.toml` 用 `[patch."ssh://git@atomgit.com/rit-cac/CodeAgent-Cordis.git"]` 指向本地检出，但补丁不提交。
-- 插件只使用 `cordis-plugin-sdk`；`bootstrap`、`core-services` 和 `apps/server` 的测试可直接使用 `cordis-rs`；客户端（`clients/`、`core-sdk`）不得依赖 Cordis。`python -B scripts/check_plugin_boundaries.py` 校验这些边界：工作区之外唯一的依赖来源是 CodeAgent-Cordis 仓库的 git 依赖，路径依赖不得离开工作区。
+- 插件只使用 `cordis-plugin-sdk`。`bootstrap`、`core-services` 和 `apps/server` 的测试可直接使用 `cordis-rs`。客户端（`clients/`、`core-sdk`）不得依赖 Cordis。
+- 工作区通过根 `Cargo.toml` 固定 FlagHubSDK 的完整 Git 提交，锁文件记录实际解析的提交。开发者和 CI 需要对独立 SDK 仓库的 SSH 读取权限。
+- `python -B scripts/check_plugin_boundaries.py` 限定外部 Git 依赖的仓库和包名。路径依赖不得离开工作区。
 - 运行证据、审计快照及性能结果只写入忽略的 `tmp/`、`target/` 或 CI 制品。
 
 ## Cordis 插件模块

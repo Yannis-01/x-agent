@@ -13,7 +13,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 const BASE: &str = "/api/v1/admin/profile";
 const MAX_YAML: usize = 64 * 1024;
@@ -122,11 +122,9 @@ fn authorized(
         .ok_or(StatusCode::SERVICE_UNAVAILABLE)
 }
 
-fn respond(status: StatusCode, result: Result<serde_json::Value, Failure>) -> Response {
+fn respond(status: StatusCode, result: Result<impl Serialize, Failure>) -> Response {
     match result {
-        Ok(receipt) => {
-            (status, [(header::CACHE_CONTROL, "no-store")], Json(receipt)).into_response()
-        }
+        Ok(body) => (status, [(header::CACHE_CONTROL, "no-store")], Json(body)).into_response(),
         Err(failure) => error(match failure {
             Failure::Invalid => StatusCode::UNPROCESSABLE_ENTITY,
             Failure::Conflict => StatusCode::CONFLICT,

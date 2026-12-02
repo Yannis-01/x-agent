@@ -15,6 +15,7 @@ jobs:
       - uses: ./.github/actions/setup-cordis-ssh
         with:
           ssh-key: ${{ secrets.CORDIS_SSH_KEY }}
+          flaghub-ssh-key: ${{ secrets.FLAGHUB_SSH_KEY }}
       - name: Check test file conventions
         run: |
           python3 -B -m unittest discover -s scripts/tests -p test_test_layout.py
@@ -37,6 +38,7 @@ jobs:
       - uses: ./.github/actions/setup-cordis-ssh
         with:
           ssh-key: ${{ secrets.CORDIS_SSH_KEY }}
+          flaghub-ssh-key: ${{ secrets.FLAGHUB_SSH_KEY }}
       - run: rustup update stable --no-self-update
       - run: rustup component add --toolchain stable clippy
       - run: cargo +stable clippy --workspace --all-targets --locked -- -D warnings
@@ -70,6 +72,7 @@ jobs:
       - uses: ./.github/actions/setup-cordis-ssh
         with:
           ssh-key: ${{ secrets.CORDIS_SSH_KEY }}
+          flaghub-ssh-key: ${{ secrets.FLAGHUB_SSH_KEY }}
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
@@ -91,6 +94,7 @@ jobs:
       - uses: ./.github/actions/setup-cordis-ssh
         with:
           ssh-key: ${{ secrets.CORDIS_SSH_KEY }}
+          flaghub-ssh-key: ${{ secrets.FLAGHUB_SSH_KEY }}
       - run: rustup update stable --no-self-update
       - name: Install Linux Worker isolation runtime
         if: runner.os == 'Linux'
@@ -110,6 +114,7 @@ jobs:
       - uses: ./.github/actions/setup-cordis-ssh
         with:
           ssh-key: ${{ secrets.CORDIS_SSH_KEY }}
+          flaghub-ssh-key: ${{ secrets.FLAGHUB_SSH_KEY }}
       - run: rustup update stable --no-self-update
       - run: rustup target add --toolchain stable x86_64-unknown-linux-musl
       - name: Verify containerized model streaming and interruption
@@ -135,5 +140,6 @@ jobs:
       - uses: ./.github/actions/setup-cordis-ssh
         with:
           ssh-key: ${{ secrets.CORDIS_SSH_KEY }}
+          flaghub-ssh-key: ${{ secrets.FLAGHUB_SSH_KEY }}
       - run: rustup update stable --no-self-update
       - run: cargo +stable build --release --locked -p codeagent-core -p agent-client-sdk
