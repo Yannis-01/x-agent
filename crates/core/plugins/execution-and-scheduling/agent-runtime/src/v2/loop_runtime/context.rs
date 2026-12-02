@@ -7,15 +7,26 @@ use tokio::time::Instant;
 
 /// 扩展可读取执行事实、调整本轮工作数据；阶段计数与终态由引擎维护。
 pub struct LoopContext {
+    /// 本次 Run 的固定输入：五级身份、prompt、共享实例上下文及独立取消令牌。
     pub(super) input: LoopInput,
+    /// 正在累积的终态报告；outcome、用量、错误、续推记录和清理结果都汇总于此。
     pub(super) report: LoopReport,
+    /// 当前未结算 Turn 的摘要，结算后克隆进 report.turns。
     pub(super) current: TurnSummary,
+    /// 本轮遇到可恢复错误（上下文超限、瞬时故障），允许扩展续推重试；
+    /// 若最终没有扩展续推，结算时升级为 fatal。
     pub(super) recoverable: bool,
+    /// 遇到不可恢复错误；后续阶段与续推停止，但已开启的 Turn 仍走完 Finalize 与 TurnEnd。
     pub(super) fatal: bool,
+    /// 扩展登记的清理监听器；取消或 Run 结束时统一等待，结果写入 report.cleanup。
     pub(super) cleanup: Vec<Arc<dyn CleanupListener>>,
+    /// 本次 Run 的预算配置；轮数、token 与工具调用计数按 Run 独立累计。
     pub(super) limits: LoopLimits,
+    /// 按 max_duration 算出的绝对时限；到达时触发协作取消并记录 MaxDuration。
     pub(super) deadline: Option<Instant>,
+    /// 模型请求已提交但未报告用量，预算无法准确判断时拒绝后续请求。
     pub(super) usage_unknown: bool,
+    /// 已结算轮次的消息、模型回复和工具结果，供后续 Turn 装配上下文。
     pub(super) history: Vec<TurnData>,
     /// 当前轮的消息、模型回复和工具结果，Turn 结束后移入本 Run 的历史。
     pub data: TurnData,

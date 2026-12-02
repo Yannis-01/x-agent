@@ -87,16 +87,25 @@ impl<C: ContextAssemblyDelegate, M: ModelRequestDelegate, T: ToolExecutionDelega
         })
     }
 }
+/// `run` 与 `abort` 共用的线性化状态，保证同一句柄最多成功执行一次。
 struct Control {
+    /// 瞬时状态机：Idle → Running → Interrupting → Idle。
     status: LoopStatus,
+    /// 收尾后封口，拒绝再次运行，并让 abort 回答 AlreadyCompleted。
     sealed: bool,
+    /// 是否发生过显式 abort，用于区分用户取消与超时或预算停止。
     abort_requested: bool,
+    /// 已开启的 Turn 数，供运行中的 snapshot 读取。
     turn_count: u32,
 }
 /// 驱动单个 Run 的一次性句柄；收尾期间仍可从其他任务查询和取消。
 pub struct EngineHandle<C, M, T> {
+    /// 本次 Run 的固定输入：五级身份、prompt、共享上下文快照和独立取消令牌；
+    /// run 不再接受新参数，报告归属校验也依赖这里的标识。
     input: LoopInput,
+    /// 装配好的执行环境：上下文、模型、工具服务、扩展链与预算，创建句柄时按值复制共享。
     engine: EngineFactory<C, M, T>,
+    /// 运行期共享控制面；临界区极短且不跨 await，使 run 可被并发查询和取消。
     control: Mutex<Control>,
 }
 
