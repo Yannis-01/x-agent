@@ -29,3 +29,12 @@ pub struct ResumeTurnRequest {
     pub idempotency_key: String,
     pub state_version: i64,
 }
+
+/// 前端 prompt 提交；会话标识取自 URL 路径。
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PromptAsyncRequest {
+    pub prompt: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+}

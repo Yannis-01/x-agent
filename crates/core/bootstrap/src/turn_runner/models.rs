@@ -1,10 +1,10 @@
 //! 执行结果、等待审批句柄和应用调度错误。
 
 use crate::{ServerState, TurnPersistenceError};
-use codeagent_plugin_agent_runtime::agent_loop::{
+use codeagent_plugin_agent_runtime::v1::agent_loop::{
     CheckpointError, KernelContext, KernelRunError, KernelUsage, TurnCheckpoint, TurnMachine,
 };
-use codeagent_plugin_agent_runtime::application::TurnSnapshot;
+use codeagent_plugin_agent_runtime::v1::application::TurnSnapshot;
 use codeagent_plugin_session_management::storage::StorageError;
 use core_contracts::ApprovalId;
 use std::{fmt, sync::Arc};
@@ -67,6 +67,8 @@ pub enum TurnRunnerError {
     AlreadyClaimed,
     Shutdown,
     KernelUnavailable,
+    /// Runtime 已隔离此执行代次，应用保留原 Turn 供恢复。
+    Runtime(core_contracts::execution_and_scheduling::AgentError),
     ContextMismatch,
     PinnedRouteUnavailable,
     StateUnavailable,
@@ -89,6 +91,7 @@ impl fmt::Display for TurnRunnerError {
             Self::AlreadyClaimed => "turn already has an execution owner",
             Self::Shutdown => "turn scheduler is stopping",
             Self::KernelUnavailable => "the managed kernel is temporarily unavailable",
+            Self::Runtime(error) => return error.fmt(formatter),
             Self::ContextMismatch => "execution context does not match the stored turn",
             Self::PinnedRouteUnavailable => {
                 "the originally pinned runtime is temporarily unavailable"

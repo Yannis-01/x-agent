@@ -89,7 +89,7 @@ impl EffectEvidence for HistoricalArtifact<'_> {
     }
 
     fn verify_effect(&self, key: EffectKey<'_>) -> io::Result<Option<ConfirmedReference>> {
-        codeagent_plugin_agent_runtime::effects::artifact::artifact_evidence(self.files.clone())
+        codeagent_plugin_agent_runtime::v1::effects::artifact::artifact_evidence(self.files.clone())
             .verify_effect(key)
     }
 }

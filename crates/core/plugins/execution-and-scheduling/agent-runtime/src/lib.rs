@@ -1,11 +1,11 @@
-//! One L2 crate with separately owned implementation components.
-extern crate self as codeagent_plugin_agent_runtime;
-pub mod agent_loop;
-pub mod application;
-pub mod effects;
-pub mod plugin;
-pub mod recovery;
-
+//! Agent Runtime 的公开入口。`v1` 保留迁移期的持久 Turn 实现，`v2` 是新增的 Runtime 与 Loop；`descriptor` 和 `plugin` 由两者共用。
 mod descriptor;
+pub mod plugin;
+pub mod v1;
+pub mod v2;
+
 pub use descriptor::{DESCRIPTOR, PLUGIN_ID};
 pub use plugin::{Activation, Factory};
+pub use v2::delegates::SharedModel;
+pub use v2::loop_runtime::DefaultLoopFactory;
+pub use v2::runtime::{AgentHandle, AgentRuntime, InMemorySessionDelegate};

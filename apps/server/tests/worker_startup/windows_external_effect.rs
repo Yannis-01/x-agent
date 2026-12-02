@@ -2,7 +2,7 @@
 
 use super::{http::http, *};
 use axum::{Json, Router, routing::post};
-use codeagent_plugin_agent_runtime::agent_loop::CheckpointSealKey;
+use codeagent_plugin_agent_runtime::v1::agent_loop::CheckpointSealKey;
 use codeagent_plugin_model_providers::LoopbackModelProvider;
 use rusqlite::Connection;
 use serde_json::{Value, json};

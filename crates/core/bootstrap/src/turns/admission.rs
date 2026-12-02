@@ -10,7 +10,7 @@ use axum::{
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
-use codeagent_plugin_agent_runtime::application::{AppError, TurnSnapshot, TurnTransition};
+use codeagent_plugin_agent_runtime::v1::application::{AppError, TurnSnapshot, TurnTransition};
 use core_contracts::{
     AdmissionModel, AdmissionPromotion, AdmissionProvider, AdmissionVersion, IdempotencyKey,
     KernelModelProvider, ModelSelectionBackend, ModelSelectionError, RequestId, SessionId,

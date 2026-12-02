@@ -1,5 +1,5 @@
 use super::*;
-use codeagent_plugin_agent_runtime::agent_loop::EmptyToolGateway;
+use codeagent_plugin_agent_runtime::v1::agent_loop::EmptyToolGateway;
 use codeagent_plugin_cac_llm::{CatalogConfig, CatalogPlugin, ProviderRegistration};
 use codeagent_plugin_model_providers::LoopbackModelProvider;
 use core_contracts::ModelRef;

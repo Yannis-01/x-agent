@@ -8,7 +8,7 @@ import { socketEvent } from "./websocket-events.mjs";
 const DISPLAY_LIMIT = 100;
 const OUTPUT_LIMIT = 20;
 const FRAME_LIMIT = 2 * 1024 * 1024;
-const terminalTurnStates = new Set(["Cancelled", "Completed", "Failed"]);
+const terminalTurnStates = new Set(["Cancelled", "Completed", "Failed", "Submitted"]);
 const inactivePreviewStates = new Set([...terminalTurnStates, "WaitingApproval", "Suspended", "Reconcile"]);
 const approvalEvents = new Set(["ApprovalRequested", "ApprovalResolved", "TurnApprovalResumed",
     "TurnApprovalDenied", "TurnApprovalExpired", "TurnApprovalCancelled"]);

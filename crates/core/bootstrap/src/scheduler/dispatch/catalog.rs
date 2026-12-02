@@ -8,7 +8,7 @@ use crate::{
     scheduler::model_observation::TextObservation,
     turn_runner::{TurnRunOutcome, TurnRunnerError, close_scheduled_approval, reject_scheduled},
 };
-use codeagent_plugin_agent_runtime::{
+use codeagent_plugin_agent_runtime::v1::{
     agent_loop::{
         CheckpointSealKey, KernelContext, KernelLimits, KernelModelProvider, KernelTextGateway,
     },

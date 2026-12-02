@@ -314,6 +314,13 @@ def crate_trait_exports(member, sources, namespaces):
         if previous == known: break
     return known
 
+def is_adapter_root(relative):
+    """适配代码位于 src/plugin.rs、src/plugin/，或版本化遗留模块的 src/<版本>/plugin/。"""
+    parts = relative.parts
+    return (relative == Path("src/plugin.rs") or parts[:2] == ("src", "plugin")
+            or len(parts) > 2 and parts[0] == "src" and parts[2] == "plugin")
+
+
 def production_sources(member, targets, *, excluded_target_kinds=NON_PRODUCTION_TARGET_KINDS,
                        excluded_source_directories=NON_PRODUCTION_SOURCE_DIRECTORIES):
     """Collect Rust sources reachable from Cargo production target roots."""
@@ -430,7 +437,7 @@ def adapter_problems(member, location, namespaces, sources):
         if not implements_plugin(source.read_text(encoding="utf-8-sig"), namespaces, exports):
             continue
         relative = source.relative_to(member)
-        if not owns_adapter or (relative != Path("src/plugin.rs") and relative.parts[:2] != ("src", "plugin")):
+        if not owns_adapter or not is_adapter_root(relative):
             problems.append(f"{location / relative}: Cordis lifecycle belongs in src/plugin.rs or src/plugin/ of an approved L0 or L2 plugin crate")
     return problems
 

@@ -76,6 +76,13 @@ pub mod runtime_diagnostics;
 
 pub mod plugin_descriptor;
 
+#[path = "execution-and-scheduling/mod.rs"]
+pub mod execution_and_scheduling;
+// 只导出子模块，不做类型 glob：`ids`/`runtime` 中的 `AgentId`、`ModelRef` 与 crate 根的
+// `ids::AgentId`、`model::ModelRef` 同名但类型不同，经 `use crate::X` 引用时会产生歧义。
+// 这些类型请通过 `core_contracts::execution_and_scheduling::X` 引用。
+pub use execution_and_scheduling::delegates::*;
+pub use execution_and_scheduling::{delegates, r#loop, r#loop::*, runtime};
 mod tool_access;
 mod tool_runtime;
 pub use tool_access::*;

@@ -9,8 +9,8 @@ use crate::{
     turn_runner::{TurnRunner, TurnRunnerError},
 };
 use axum::http::HeaderMap;
-use codeagent_plugin_agent_runtime::agent_loop::{KernelModelProvider, KernelTextGateway};
-use codeagent_plugin_agent_runtime::application::{AppAccessError, AppService, AppState};
+use codeagent_plugin_agent_runtime::v1::agent_loop::{KernelModelProvider, KernelTextGateway};
+use codeagent_plugin_agent_runtime::v1::application::{AppAccessError, AppService, AppState};
 use codeagent_plugin_authorization_and_approval::gateway::CapabilityGateway;
 use codeagent_plugin_session_management::storage::{SqliteStore, StorageError};
 use core_contracts::{
@@ -34,7 +34,7 @@ pub use http::*;
 #[path = "../tests/unit/models/tests.rs"]
 mod tests;
 pub type SharedState = Arc<Mutex<AppState>>;
-type AdmissionProvider = dyn Fn() -> Option<codeagent_plugin_agent_runtime::agent_loop::TextProviderIdentity>
+type AdmissionProvider = dyn Fn() -> Option<codeagent_plugin_agent_runtime::v1::agent_loop::TextProviderIdentity>
     + Send
     + Sync;
 
@@ -72,6 +72,8 @@ enum PolicyBinding {
 #[derive(Clone)]
 pub struct ServerState {
     pub app: SharedState,
+    /// 持久 Turn 与插件公开接口共用的 V2 调度器。
+    pub(crate) agent_runtime: Arc<codeagent_plugin_agent_runtime::AgentRuntime>,
     managed_app: Option<Arc<AppService>>,
     turn_admission: Option<Arc<crate::turns::TurnAdmissionService>>,
     turn_context: Option<Arc<crate::turn_runner::TurnContextService>>,
@@ -95,7 +97,7 @@ pub struct ServerState {
     pub(crate) file_system: Option<core_services::base::FileSystemService>,
     session_export: Option<Arc<crate::session_export::SessionExportService>>,
     recovery_evidence:
-        Option<Arc<codeagent_plugin_agent_runtime::recovery::RecoveryEvidenceService>>,
+        Option<Arc<codeagent_plugin_agent_runtime::v1::recovery::RecoveryEvidenceService>>,
     tool_telemetry: Option<Arc<crate::observability::tool_metrics::ToolTelemetryService>>,
     /// 应用层能力门禁，所有高风险能力调用都通过该共享状态审批。
     pub capability_gateway: Arc<Mutex<CapabilityGateway>>,
@@ -117,6 +119,7 @@ impl ServerState {
     fn with_app(app: AppState) -> Self {
         Self {
             app: Arc::new(Mutex::new(app)),
+            agent_runtime: Arc::default(),
             managed_app: None,
             turn_admission: None,
             turn_context: None,
@@ -336,14 +339,14 @@ impl ServerState {
 
     pub(crate) fn bind_recovery_evidence(
         &mut self,
-        service: Arc<codeagent_plugin_agent_runtime::recovery::RecoveryEvidenceService>,
+        service: Arc<codeagent_plugin_agent_runtime::v1::recovery::RecoveryEvidenceService>,
     ) {
         self.recovery_evidence = Some(service);
     }
 
     pub(crate) fn recovery_evidence(
         &self,
-    ) -> Option<Arc<codeagent_plugin_agent_runtime::recovery::RecoveryEvidenceService>> {
+    ) -> Option<Arc<codeagent_plugin_agent_runtime::v1::recovery::RecoveryEvidenceService>> {
         self.recovery_evidence.clone()
     }
 
@@ -370,7 +373,7 @@ impl ServerState {
             None => self
                 .app
                 .lock()
-                .map(codeagent_plugin_agent_runtime::application::guard_state)
+                .map(codeagent_plugin_agent_runtime::v1::application::guard_state)
                 .map_err(|_| AppAccessError::Poisoned),
         }
     }
@@ -381,7 +384,7 @@ impl ServerState {
             None => self
                 .app
                 .try_lock()
-                .map(codeagent_plugin_agent_runtime::application::guard_state)
+                .map(codeagent_plugin_agent_runtime::v1::application::guard_state)
                 .map_err(|error| match error {
                     TryLockError::WouldBlock => AppAccessError::Busy,
                     TryLockError::Poisoned(_) => AppAccessError::Poisoned,
@@ -447,7 +450,7 @@ impl ServerState {
         turn_id: &core_contracts::TurnId,
         state_version: i64,
     ) -> Result<
-        codeagent_plugin_agent_runtime::application::TurnSnapshot,
+        codeagent_plugin_agent_runtime::v1::application::TurnSnapshot,
         crate::TurnPersistenceError,
     > {
         self.finish_turn_inner(turn_id, state_version, None)
@@ -460,11 +463,12 @@ impl ServerState {
         state_version: i64,
         output: &str,
     ) -> Result<
-        codeagent_plugin_agent_runtime::application::TurnSnapshot,
+        codeagent_plugin_agent_runtime::v1::application::TurnSnapshot,
         crate::TurnPersistenceError,
     > {
-        let output_json = serde_json::to_string(output)
-            .map_err(|_| codeagent_plugin_agent_runtime::application::AppError::InvalidRequest)?;
+        let output_json = serde_json::to_string(output).map_err(|_| {
+            codeagent_plugin_agent_runtime::v1::application::AppError::InvalidRequest
+        })?;
         self.finish_turn_inner(turn_id, state_version, Some(&output_json))
     }
 
@@ -474,7 +478,7 @@ impl ServerState {
         state_version: i64,
         output_json: Option<&str>,
     ) -> Result<
-        codeagent_plugin_agent_runtime::application::TurnSnapshot,
+        codeagent_plugin_agent_runtime::v1::application::TurnSnapshot,
         crate::TurnPersistenceError,
     > {
         self.lock_app()
@@ -491,7 +495,7 @@ impl ServerState {
         state_version: i64,
         next: core_contracts::TurnState,
     ) -> Result<
-        codeagent_plugin_agent_runtime::application::TurnSnapshot,
+        codeagent_plugin_agent_runtime::v1::application::TurnSnapshot,
         crate::TurnPersistenceError,
     > {
         self.lock_app()

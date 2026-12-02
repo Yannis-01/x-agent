@@ -20,7 +20,7 @@ use super::{
 };
 use crate::{ServerState, router_with_transport};
 use axum::Extension;
-use codeagent_plugin_agent_runtime::agent_loop::{KernelModelProvider, KernelTextGateway};
+use codeagent_plugin_agent_runtime::v1::agent_loop::{KernelModelProvider, KernelTextGateway};
 use codeagent_plugin_cac_llm::{CacLlmPlugin, CatalogConfig, CatalogPlugin};
 use codeagent_plugin_model_custom::{
     CustomModelConfig, CustomModelPlugin, CustomModelPluginConfig, CustomModels,

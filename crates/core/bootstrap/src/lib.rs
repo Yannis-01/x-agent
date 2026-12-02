@@ -16,7 +16,7 @@ use axum::{
     response::IntoResponse,
     routing::{get, post, put},
 };
-use codeagent_plugin_agent_runtime::application::AppError;
+use codeagent_plugin_agent_runtime::v1::application::AppError;
 use codeagent_plugin_authorization_and_approval::gateway::{
     ApprovalResponse, CapabilityRequest, GatewayError, PolicyDecision, RiskLevel,
 };
@@ -39,6 +39,7 @@ pub(crate) mod plugin_admin;
 mod plugin_installation;
 pub use plugin_installation::{install_local_plugin, revoke_local_plugin};
 mod plugin_inventory;
+mod prompt_async;
 mod tool_fingerprint;
 pub use tool_fingerprint::compose_fingerprints;
 mod wasi_memory;
@@ -161,6 +162,10 @@ fn router_with_transport(
         .route(
             "/api/v1/sessions/{session_id}/turns",
             post(turns::submit_turn),
+        )
+        .route(
+            prompt_async::PATH,
+            post(prompt_async::submit).layer(axum::extract::DefaultBodyLimit::max(64 * 1024)),
         )
         .route("/api/v1/turns/{turn_id}/cancel", post(turns::cancel_turn))
         .route("/api/v1/turns/{turn_id}/resume", post(turns::resume_turn))
@@ -289,6 +294,7 @@ async fn get_capabilities(
     let mut features = vec![
         "sessions",
         "turns",
+        "prompt_async",
         "durable_events",
         "event_cursor",
         "notification_inbox",

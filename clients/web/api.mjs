@@ -672,6 +672,19 @@ export class ApiClient {
         })).json();
     }
 
+    /** Submit a prompt to the V2 runtime loop; the response is a 202 receipt, not a Turn. */
+    async submitPrompt(sessionId, prompt, command, signal) {
+        const body = { prompt };
+        if (command?.request_id) body.request_id = command.request_id;
+        const receipt = await (await this.#request(`/sessions/${segment(sessionId)}/promptAsync`, {
+            signal, body,
+        })).json();
+        if (typeof receipt?.submission_id !== "string" || !receipt.submission_id) {
+            throw new Error("服务端返回了无效的 prompt 回执。");
+        }
+        return receipt;
+    }
+
     async cancelTurn(turnId, stateVersion, reason, command, signal) {
         if (!Number.isSafeInteger(stateVersion) || stateVersion < 0) {
             throw new Error("缺少有效的 Turn 状态版本。");

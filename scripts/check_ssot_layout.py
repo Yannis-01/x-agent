@@ -33,8 +33,11 @@ def check_layout(root, members=None):
         if manifest["package"]["name"]!=entry["package"]:problems.append(entry["directory"]+": package disagrees with the SSOT inventory")
         metadata=manifest["package"].get("metadata",{}).get("codeagent",{})
         if metadata.get("plugin_id")!=entry["plugin_id"] or metadata.get("logical_plugins")!=[entry["plugin_id"]]:problems.append(entry["directory"]+": one logical ID must own this L2 crate")
-        for file in ["src/plugin.rs","src/descriptor.rs","src/plugin/factory.rs","tests/plugin.rs","tests/contract.rs"]:
+        for file in ["src/plugin.rs","src/descriptor.rs","tests/plugin.rs","tests/contract.rs"]:
             if not (directory/file).is_file():problems.append(entry["directory"]+"/"+file+": missing L2 entry")
+        factories=[directory/"src/plugin/factory.rs",*sorted((directory/"src").glob("*/plugin/factory.rs"))]
+        if not any(path.is_file() for path in factories):
+            problems.append(entry["directory"]+"/src/plugin/factory.rs: missing L2 entry")
         for nested in directory.rglob("Cargo.toml"):
             if nested.parent!=directory:problems.append(nested.relative_to(root).as_posix()+": nested implementation crate violates one L2 / one crate")
     for directory in actual:
