@@ -42,6 +42,7 @@ pub enum Command<'a> {
     Help,
     Quit,
     Status,
+    Update(crate::product_update::Action),
     Approval,
     DecideApproval(ApprovalDecisionKind),
     Notifications(bool),
@@ -70,6 +71,12 @@ impl<'a> Command<'a> {
             ("/help", "") => Ok(Self::Help),
             ("/quit", "") => Ok(Self::Quit),
             ("/status", "") => Ok(Self::Status),
+            ("/update", "") => Ok(Self::Update(crate::product_update::Action::Prompt)),
+            ("/update", "check") => Ok(Self::Update(crate::product_update::Action::Check)),
+            ("/update", "prepare") => Ok(Self::Update(crate::product_update::Action::Prepare)),
+            ("/update", "apply" | "--force" | "-f") => {
+                Ok(Self::Update(crate::product_update::Action::Apply))
+            }
             ("/archive", "") => Ok(Self::SessionLifecycle(SessionLifecycleAction::Archive)),
             ("/restore", "") => Ok(Self::SessionLifecycle(SessionLifecycleAction::Restore)),
             ("/approval", "") => Ok(Self::Approval),
@@ -96,7 +103,7 @@ impl<'a> Command<'a> {
             screen.require_open_session()?;
         }
         match self {
-            Self::Empty | Self::Help | Self::Quit => {}
+            Self::Empty | Self::Help | Self::Quit | Self::Update(_) => {}
             Self::Status => crate::status::show(client, screen).await?,
             Self::Approval => screen.show_approval(client).await?,
             Self::DecideApproval(decision) => screen.decide_approval(client, decision).await?,

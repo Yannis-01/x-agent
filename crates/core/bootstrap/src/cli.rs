@@ -24,6 +24,8 @@ mod platform_stop;
 mod plugin_state_init;
 #[path = "cli/plugin_trust.rs"]
 mod plugin_trust;
+#[path = "cli/product_releases.rs"]
+mod product_releases;
 #[path = "cli/resident.rs"]
 mod resident;
 #[path = "cli/revoke_plugin.rs"]
@@ -47,7 +49,7 @@ mod worker_memory_cli_tests;
 mod worker_provider_cli_tests;
 
 const DEFAULT_BIND: &str = "127.0.0.1:8765";
-const USAGE: &str = "codeagent-server --data-dir <path> [--bind <loopback:port>] [--profile <yaml>] [--model-address <loopback:port> --model <id> [--model-streaming true]] [--wasm-memory <plugin@version>] [--wasm-text-tool <operation=plugin@version>] [--worker <plugin@version#sha256> | --worker-stateful <plugin@version#sha256> | --worker-stateful-text-tool <operation=plugin@version#sha256> | --worker-text-tool <operation=plugin@version#sha256> | --worker-stream-text-tool <operation=plugin@version#sha256> | --worker-provider <plugin@version#sha256> | --worker-memory <plugin@version#sha256> | --worker-executor <plugin@version#sha256>] [--windows-client-credentials]";
+const USAGE: &str = "codeagent-server --data-dir <path> [--bind <loopback:port>] [--profile <yaml>] [--model-address <loopback:port> --model <id> [--model-streaming true]] [--wasm-memory <plugin@version>] [--wasm-text-tool <operation=plugin@version>] [--worker <plugin@version#sha256> | --worker-stateful <plugin@version#sha256> | --worker-stateful-text-tool <operation=plugin@version#sha256> | --worker-text-tool <operation=plugin@version#sha256> | --worker-stream-text-tool <operation=plugin@version#sha256> | --worker-provider <plugin@version#sha256> | --worker-memory <plugin@version#sha256> | --worker-executor <plugin@version#sha256>] [--windows-client-credentials] [--disable-update]";
 
 struct Options {
     data_dir: PathBuf,
@@ -60,6 +62,7 @@ struct Options {
     worker: Option<WorkerBinding>,
     windows_client_credentials: bool,
     managed_service: bool,
+    disable_update: bool,
 }
 
 fn options(mut args: impl Iterator<Item = OsString>) -> io::Result<Option<Options>> {
@@ -74,10 +77,12 @@ fn options(mut args: impl Iterator<Item = OsString>) -> io::Result<Option<Option
     let mut worker = None;
     let mut windows_client_credentials = false;
     let mut managed_service = false;
+    let mut disable_update = false;
     while let Some(flag) = args.next() {
         match flag.to_str() {
             Some("-h" | "--help") => return Ok(None),
             Some("--data-dir") => data_dir = args.next().map(PathBuf::from),
+            Some("--disable-update") => disable_update = true,
             Some("--profile") => {
                 let path = args
                     .next()
@@ -227,6 +232,7 @@ fn options(mut args: impl Iterator<Item = OsString>) -> io::Result<Option<Option
         worker,
         windows_client_credentials,
         managed_service,
+        disable_update,
     }))
 }
 
@@ -292,6 +298,15 @@ fn text_route_operations(
 
 async fn run() -> io::Result<()> {
     let mut args = env::args_os().skip(1).peekable();
+    if args.peek().is_some_and(|arg| arg == "--health-check") {
+        if args.nth(1).is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "use --health-check by itself",
+            ));
+        }
+        return product_releases::health_check().await;
+    }
     let command = codeagent_plugin_cli_integration::classify(args.peek().map(OsString::as_os_str));
     if command == core_contracts::runtime_diagnostics::CoreCliCommand::BuiltinPersistence {
         args.next();
@@ -385,9 +400,29 @@ async fn run_service(options: Options, sdk_mode: bool, resident_mode: bool) -> i
         worker,
         windows_client_credentials,
         managed_service,
+        disable_update,
     } = options;
     if resident_mode && (!bind.ip().is_loopback() || managed_service || sdk_mode) {
         return Err(io::Error::other("invalid resident listener mode"));
+    }
+    let release_query = product_releases::query_config(disable_update)?;
+    // 托管服务启动后，由客户端查询准入裁决并提示回退。
+    if !managed_service
+        && let Some(config) = &release_query
+        && let access = config.check_startup_access().await
+        && !access.accessible
+    {
+        eprintln!(
+            "当前版本 {} 不在您的灰度授权范围内，请回退到已获授权的稳定版本。",
+            config.version
+        );
+        if let Some(version) = access.required_upgrade_version {
+            eprintln!("可回退到版本 {}。", version.escape_debug());
+        }
+        if let Some(package) = access.rollback_package {
+            eprintln!("下载地址 {}", package.download_url.escape_debug());
+        }
+        return Ok(());
     }
     let observability = core_bootstrap::observability::Observability::initialize();
     #[cfg(not(windows))]
@@ -636,6 +671,9 @@ async fn run_service(options: Options, sdk_mode: bool, resident_mode: bool) -> i
             None => stop.await,
         }
     };
+    if let Some(config) = release_query {
+        service = service.with_release_query(config);
+    }
     let gateway = service.artifact_gateway();
     let worker_provider = service.verified_worker_provider();
     let native_worker = service.verified_worker_text_tool();
@@ -671,6 +709,13 @@ async fn run_service(options: Options, sdk_mode: bool, resident_mode: bool) -> i
 }
 
 pub fn main() -> ExitCode {
+    let mut args = env::args_os().skip(1);
+    if args
+        .next()
+        .is_some_and(|arg| arg == "--prepare-update-task")
+    {
+        return ExitCode::from(product_releases::prepare_task(args));
+    }
     let result = crate::runtime::run(run());
     match result {
         Ok(()) => ExitCode::SUCCESS,

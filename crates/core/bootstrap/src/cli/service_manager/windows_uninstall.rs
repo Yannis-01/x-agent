@@ -1,6 +1,6 @@
-//! Windows 任务卸载和本地收据收束。
+//! 停止并卸载 Windows 任务。
 
-use super::{Action, Manager, OsStr, Path, instance_lock_held, io, receipt::Receipt};
+use super::{Action, Manager, OsStr, Path, instance_lock_held, io};
 
 pub(super) fn uninstall(
     manager: &Manager,
@@ -10,13 +10,12 @@ pub(super) fn uninstall(
     query: &impl Fn(&Path, &[&OsStr]) -> io::Result<Option<Vec<u8>>>,
     stop: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<()> {
-    let receipt = Receipt::new(directory);
     if manager.windows_task_absent(query)? {
         // 上次可能已删除任务但还没移除收据，只有已释放实例锁才收束。
         if instance_lock_held(directory)? {
             return Err(io::Error::other("managed service instance is still active"));
         }
-        return receipt.remove(expected);
+        return Ok(());
     }
     manager.verify_execution(expected, query)?;
     manager.require_windows_task(query)?;
@@ -24,6 +23,5 @@ pub(super) fn uninstall(
     manager.disarm(run)?;
     stop()?;
     manager.verify_execution(expected, query)?;
-    manager.apply(Action::Uninstall, None, run, query)?;
-    receipt.remove(expected)
+    manager.apply(Action::Uninstall, None, run, query)
 }

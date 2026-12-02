@@ -417,6 +417,33 @@ impl LocalService {
         let (shutdown, signal) = watch::channel(false);
         let stop_on_drop = shutdown::StopOnDrop(shutdown.clone());
         let primary_stop_on_drop = shutdown::StopOnDrop(stop_primary.clone());
+        let release_available = self.release_query.is_some();
+        if release_available {
+            let restored = match self.pre_ready_status.take() {
+                Some(previous) => self.status_file.restore(&previous),
+                None => self.status_file.clear(),
+            };
+            if let Err(error) = restored {
+                tracing::warn!(kind = ?error.kind(), "could not restore startup history before mounting update routes");
+            }
+        }
+        let release_routes = match super::releases::routes(
+            &mut self.runtime,
+            self.release_query.take(),
+            self.authenticated_user_profile.take(),
+            shutdown.clone(),
+        )
+        .await
+        {
+            Ok(routes) => routes,
+            Err(error) => {
+                self.abort_startup(ReasonCode::RuntimeUnavailable).await;
+                return Err(error);
+            }
+        };
+        if release_available {
+            report_status(&self.status_file, self.startup_reason);
+        }
         let (publish_notice, notices) =
             maintenance_notice::MaintenanceNotices::channel(self.maintenance_notice.take());
         let ServingServices {
@@ -598,6 +625,7 @@ impl LocalService {
             RouterContext {
                 state: self.state,
                 transport: self.transport,
+                release_routes,
                 sdk_ready: self.sdk_ready,
                 resident: self.resident_sdk,
                 plugin_http: self.http.clone(),
@@ -644,6 +672,9 @@ impl LocalService {
         )
         .await;
         let reattachment_incomplete = !matches!(&reattachment, Ok(true));
+        if release_available {
+            app = app.layer(Extension(super::releases::Available));
+        }
         app = app.layer(Extension(self.backup_status));
         let (served, launcher_credential_tasks) = listen(
             ListenerStartup {
@@ -744,6 +775,7 @@ async fn drain_serving_tasks(
 struct RouterContext {
     state: ServerState,
     transport: codeagent_plugin_configuration_and_feature_flags::Transport,
+    release_routes: axum::Router,
     sdk_ready: bool,
     resident: bool,
     edge: Arc<edge_plugin::EdgeService>,
@@ -778,6 +810,7 @@ fn build_router(
     let RouterContext {
         state,
         transport,
+        release_routes,
         sdk_ready,
         resident,
         edge,
@@ -845,6 +878,7 @@ fn build_router(
     }
     let sdk_routes = sdk_routes.with_state(state.clone());
     let app = router_with_transport(state, transport)
+        .merge(release_routes)
         .merge(sdk_routes)
         .merge(local_routes)
         .merge(diagnostics::routes())

@@ -2,14 +2,18 @@ use codeagent_plugin_session_management::{
     storage::{SqliteStoragePlugin, SqliteStore},
     turn_storage::SnapshotCapturePlugin,
 };
-use codeagent_plugin_updates_and_operations::{ControlPlugin, Factory};
+use codeagent_plugin_updates_and_operations::{
+    ControlPlugin, Factory, ReleaseQueryConfig, ReleaseQueryPlugin,
+};
 use cordis_plugin_sdk::{PreparedPlugin, Runtime};
+use core_contracts::updates::{DownloadInput, TransferEvent, UpdateError};
 use core_services::{
     MaintenanceConfig, MaintenanceControl, MaintenanceDrain, MaintenanceEnvironment,
-    MaintenanceFailure, MaintenanceStatus,
+    MaintenanceFailure, MaintenanceStatus, UpdateFacade, UpdateFacadeService,
 };
-use futures_util::future::BoxFuture;
+use futures_util::{StreamExt, future::BoxFuture};
 use std::sync::Arc;
+use tokio::sync::watch;
 struct Environment;
 impl MaintenanceEnvironment for Environment {
     fn begin_drain(&self) -> Result<Option<MaintenanceDrain>, MaintenanceFailure> {
@@ -75,4 +79,44 @@ async fn maintenance_control_uses_real_ports_and_closes_old_write_admission_on_r
     assert!(ctx.lookup_service::<MaintenanceControl>().is_err());
     snapshots.dispose().await.unwrap();
     database.dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn update_facade_retires_with_its_provider_generation() {
+    let runtime = Runtime::new(tokio::runtime::Handle::current());
+    let ctx = runtime.context();
+    let (shutdown, _stopping) = watch::channel(false);
+    let config = ReleaseQueryConfig {
+        version: "1.0.0".into(),
+        commit_id: None,
+        build_time: None,
+        package_type: "test".into(),
+        client_type: "cli3.x".into(),
+        disable_update: true,
+        force_endpoint: None,
+        latest_endpoint: None,
+        access_endpoint: None,
+        online: None,
+    };
+    let activation = Factory
+        .activate(&ctx, ReleaseQueryPlugin::new(shutdown), config)
+        .await
+        .unwrap();
+    let facade = ctx.lookup_service::<UpdateFacadeService>().unwrap();
+    assert!(facade.check_update().await.unwrap().offer.is_none());
+    assert!(facade.check_version_access().await.unwrap().accessible);
+
+    activation.deactivate().await.unwrap();
+    assert!(ctx.lookup_service::<UpdateFacadeService>().is_err());
+    assert_eq!(facade.check_update().await, Err(UpdateError::Retired));
+    let mut frames = facade.download_update(DownloadInput {
+        url: "https://releases.example/native.zip".into(),
+        sha256: None,
+        dest_path: None,
+    });
+    assert!(matches!(
+        frames.next().await,
+        Some(TransferEvent::Complete(Err(UpdateError::Retired)))
+    ));
+    assert!(frames.next().await.is_none());
 }

@@ -77,6 +77,10 @@
 [ "dev-dependencies"."codeagent-plugin-extension-management" ]
 "path" = "../../plugins/tools-and-extensions/extension-management"
 
+[ "dev-dependencies"."tokio" ]
+"version" = "1"
+"features" = ["io-util", "process"]
+
 [ "dev-dependencies"."core-bootstrap" ]
 "path" = "../../bootstrap"
 

@@ -77,7 +77,7 @@ pub(in super::super) fn run(
     let managed = registered.is_some();
     let manager = if let Some(expected) = registered {
         let manager = Manager::native(&super::identity(&super::normalized_path(&dir)?))?;
-        manager.verify_execution(&expected, &native_query)?;
+        manager.verify_execution(&expected.digest, &native_query)?;
         Some(manager)
     } else {
         None
