@@ -18,11 +18,15 @@ use crate::{
         },
     },
 };
-use codeagent_plugin_configuration_and_feature_flags::Profile;
+use codeagent_plugin_configuration_and_feature_flags::{
+    Profile, SettingsPlugin,
+    settings::{SettingsEngine, SettingsPaths},
+};
 use codeagent_plugin_extension_management::TrustedKeyRing;
 use codeagent_plugin_session_management::storage::StorageError;
 use cordis_rs::{FiberState, Service};
 use core_contracts::PluginId;
+use core_services::base::SettingsProvider;
 use std::{io, net::SocketAddr, path::Path, sync::Arc};
 use tokio::net::TcpListener;
 
@@ -342,6 +346,13 @@ impl LocalService {
                 runtime_plugins::retire(&mut runtime).await?;
                 state.disable_policy();
             } else {
+                let paths = SettingsPaths::from_env().map_err(io::Error::other)?;
+                runtime
+                    .mount_service::<_, SettingsProvider>(
+                        SettingsPlugin,
+                        Arc::new(SettingsEngine::new(paths)),
+                    )
+                    .await?;
                 let telemetry = runtime
                     .mount_service::<_, ToolTelemetryService>(
                         ToolTelemetryPlugin,
@@ -519,7 +530,12 @@ impl LocalService {
                             &mut service.runtime,
                             &mut service.state,
                         )
-                        .await
+                        .await?;
+                        service
+                            .runtime
+                            .unmount(&PluginId::from(SettingsProvider::NAME))
+                            .await?;
+                        Ok(())
                     }
                     .await;
                     if let Err(error) = retired {

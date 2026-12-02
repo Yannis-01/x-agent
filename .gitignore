@@ -4,3 +4,4 @@ __pycache__/
 /.tools/
 /tmp/
 **/node_modules/
+/.vscode/.local/

@@ -75,138 +75,62 @@ require_cordis_access() {
 
 require_cordis_access
 
-ensure_cargo_tool() {
-    local crate=$1
-    local bin=$2
-    local version=$3
-    local tool_root="${CI_TOOLS_CACHE}/${crate}-${version}"
-    if [[ ! -x "${tool_root}/bin/${bin}" ]]; then
-        echo "Installing ${crate} ${version} into ${tool_root}..."
-        mkdir -p "${tool_root}"
-        cargo install "${crate}" --version "${version}" --root "${tool_root}" --locked
-    fi
-    export PATH="${tool_root}/bin:$PATH"
-}
-
-prepare_ci_tools() {
-    if ! command -v cargo-fmt >/dev/null 2>&1 || ! command -v cargo-clippy >/dev/null 2>&1; then
-        rustup component add rustfmt clippy
-    fi
-    ensure_cargo_tool "bot-gate" "bot-gate" "${BOT_GATE_VERSION}"
-    ensure_cargo_tool "bot-metric" "bot-metric" "${BOT_METRIC_VERSION}"
-
-    bot-gate --version
-    bot-metric --version
-    bot-gate config validate bot-gate.toml
-}
-
 # SSOT and public-boundary checks must fail the build before compiling.
 python3 -B scripts/check_ssot_layout.py
+echo "检查插件目录是否与 contracts/core-plugins.json 同步"
 python3 -B scripts/generate_core_plugin_catalog.py --check
 python3 -B scripts/check_plugin_boundaries.py
 python3 -B scripts/check_test_layout.py
 
-# 1. 阻塞性构建检查：同时产出 Linux x86_64、Linux ARM64 与原生 Windows MSVC (.exe) 产物
-BINS=(codeagent-core codeagent-server codeagent-client codeagent-tui codeagent-plugin-pack codeagent-updater codeagent-launcher)
-TARGET_ROOT="${CARGO_TARGET_DIR:-target}"
-TARGET_ROOT="${TARGET_ROOT%/}"
-X64_TARGET="${LINUX_X86_64_TARGET:-x86_64-unknown-linux-gnu}"
-X64_ZIG_TARGET="${LINUX_X86_64_ZIG_TARGET:-x86_64-unknown-linux-gnu.2.28}"
-ARM64_TARGET="${LINUX_ARM64_TARGET:-aarch64-unknown-linux-gnu}"
-ARM64_ZIG_TARGET="${LINUX_ARM64_ZIG_TARGET:-aarch64-unknown-linux-gnu.2.28}"
-WIN_TARGET="${WINDOWS_TARGET:-x86_64-pc-windows-msvc}"
-
-# 按执行机实际 host 决定走原生构建还是交叉编译，避免未来异构集群节点将产物错标为 x86_64
-HOST_TRIPLE=$(rustc -vV | sed -n 's/^host: //p' | tr -d '\r')
-if [[ -z "${HOST_TRIPLE}" ]]; then
-    echo "✖ 无法识别当前执行机的 rustc host 架构" >&2
-    exit 1
-fi
-
-if [[ "${HOST_TRIPLE}" == "${X64_TARGET}" ]]; then
-    runWithLog --name "Linux x86_64 Release Build" cargo-build-linux-x86_64.log \
-        cargo build --release --locked
-    X64_OUT_DIR="${TARGET_ROOT}/release"
-else
-    runWithLog --name "Linux x86_64 Release Build" cargo-build-linux-x86_64.log \
-        cargo zigbuild --release --target "${X64_ZIG_TARGET}" --locked
-    X64_OUT_DIR="${TARGET_ROOT}/${X64_TARGET}/release"
-fi
-
-runWithLog --name "Linux ARM64 Release Build" cargo-build-linux-arm64.log \
-    cargo zigbuild --release --target "${ARM64_ZIG_TARGET}" --locked
-ARM64_OUT_DIR="${TARGET_ROOT}/${ARM64_TARGET}/release"
-
-XWIN_ARCH="${XWIN_ARCH:-x86_64}" runWithLog --name "Windows x86_64 Release Build (.exe)" cargo-build-windows-x86_64.log \
-    cargo xwin build --release --target "${WIN_TARGET}" --locked
-WIN_OUT_DIR="${TARGET_ROOT}/${WIN_TARGET}/release"
-
-STAGE_DIST=""
-cleanup_stage_dist() {
-    if [[ -n "${STAGE_DIST:-}" && -d "${STAGE_DIST}" ]]; then
-        rm -rf -- "${STAGE_DIST}"
+# Each platform has a private Cargo target directory. One jobserver shares
+# compiler slots across both the release commands and BotGate's Cargo children.
+export BOT_GATE_VERSION BOT_METRIC_VERSION CI_TOOLS_CACHE GATE_PROFILE GATE_OUT_DIR
+script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+parallel_dir=$(mktemp -d "${TMPDIR:-/tmp}/ci-parallel.XXXXXX")
+runner_pid=
+cleanup_parallel() {
+    trap '' HUP INT TERM
+    if [[ -n "$runner_pid" ]]; then
+        kill -TERM "$runner_pid" 2>/dev/null || true
+        wait "$runner_pid" 2>/dev/null || true
     fi
-    STAGE_DIST=""
+    rm -rf -- "$parallel_dir"
 }
-trap cleanup_stage_dist EXIT
-trap 'cleanup_stage_dist; exit 130' INT
-trap 'cleanup_stage_dist; exit 143' TERM
+trap cleanup_parallel EXIT
+cancelled=0
+trap 'cancelled=129' HUP
+trap 'cancelled=130' INT
+trap 'cancelled=143' TERM
+python3 -B "$script_dir/parallel.py" "${CARGO_BUILD_JOBS:-$(nproc)}" "$parallel_dir" \
+    "$script_dir/release.sh" "$script_dir/botgate.sh" &
+runner_pid=$!
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+if (( cancelled )); then exit "$cancelled"; fi
+runner_rc=0
+wait "$runner_pid" || runner_rc=$?
+runner_pid=
+if (( runner_rc )); then exit "$runner_rc"; fi
 
-STAGE_DIST=$(mktemp -d "${TMPDIR:-/tmp}/ci-dist.XXXXXX")
-mkdir -p "${STAGE_DIST}/linux-x86_64" "${STAGE_DIST}/linux-arm64" "${STAGE_DIST}/windows-x86_64"
+read -r worker_rc < "$parallel_dir/gate.worker"
 
-missing_bins=()
-for bin in "${BINS[@]}"; do
-    if [[ -f "${X64_OUT_DIR}/${bin}" && -x "${X64_OUT_DIR}/${bin}" ]]; then
-        cp -f "${X64_OUT_DIR}/${bin}" "${STAGE_DIST}/linux-x86_64/${bin}"
-    else
-        missing_bins+=("linux-x86_64: ${X64_OUT_DIR}/${bin}")
-    fi
-
-    if [[ -f "${ARM64_OUT_DIR}/${bin}" && -x "${ARM64_OUT_DIR}/${bin}" ]]; then
-        cp -f "${ARM64_OUT_DIR}/${bin}" "${STAGE_DIST}/linux-arm64/${bin}"
-    else
-        missing_bins+=("linux-arm64: ${ARM64_OUT_DIR}/${bin}")
-    fi
-
-    if [[ -f "${WIN_OUT_DIR}/${bin}.exe" && -s "${WIN_OUT_DIR}/${bin}.exe" ]]; then
-        cp -f "${WIN_OUT_DIR}/${bin}.exe" "${STAGE_DIST}/windows-x86_64/${bin}.exe"
-    else
-        missing_bins+=("windows-x86_64: ${WIN_OUT_DIR}/${bin}.exe")
-    fi
-done
-
-if (( ${#missing_bins[@]} > 0 )); then
-    echo "✖ 构建产物完整性校验失败，以下预期产物缺失或无效：" >&2
-    for item in "${missing_bins[@]}"; do
-        echo "  - ${item}" >&2
-    done
-    exit 1
+cat "$parallel_dir/botgate-console.log"
+saveLogs "$parallel_dir/botgate-console.log" || true
+if (( worker_rc != 0 )) || ! read -r tools_rc gate_rc gate_dur < "$parallel_dir/gate.status"; then
+    saveReport <<EOF || true
+> ⚠️ BotGate 检查进程未正常完成（退出码 \`$worker_rc\`），详见 botgate-console.log。
+EOF
+    exit 0
 fi
-
-saveDist "${STAGE_DIST}/linux-x86_64" "${STAGE_DIST}/linux-arm64" "${STAGE_DIST}/windows-x86_64"
-cleanup_stage_dist
-
-# 2. 非阻塞质量与度量检查：仅作 PR 评论展示，绝不导致构建失败
-set +e
-echo "=== [Prepare Gate Tools] ==="
-prepare_ci_tools
-tools_rc=$?
-
-if [[ ${tools_rc} -ne 0 ]]; then
-    saveReport <<EOF
-> ⚠️ Gate 工具准备或配置校验失败（退出码 \`${tools_rc}\`），本次仅保留构建结果。
+if (( tools_rc != 0 )); then
+    saveReport <<EOF || true
+> ⚠️ Gate 工具准备或配置校验失败（退出码 \`$tools_rc\`），本次仅保留构建结果。
 EOF
     exit 0
 fi
 
-echo "=== [BotGate: ${GATE_PROFILE} (non-blocking)] ==="
-rm -rf -- "${GATE_OUT_DIR}"
-gate_start=$(date +%s)
-bot-gate run "${GATE_PROFILE}" --out-dir "${GATE_OUT_DIR}" --locked --strict-artifacts
-gate_rc=$?
-gate_dur=$(( $(date +%s) - gate_start ))
-
+set +e
 # 按需将各类检查日志与原始报告直接存入平台日志目录（纯存储，不拼接链接）
 saveLogs \
     "${GATE_OUT_DIR}/logs" \

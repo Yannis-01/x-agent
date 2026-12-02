@@ -4,6 +4,111 @@ use codeagent_plugin_configuration_and_feature_flags::{
 use cordis_plugin_sdk::{FiberState, PreparedPlugin, Runtime};
 use std::sync::Arc;
 
+#[path = "plugin/settings_review.rs"]
+mod settings_review;
+
+#[tokio::test]
+async fn one_settings_plugin_serves_two_workspaces_and_retires_all_published_ports() {
+    use codeagent_plugin_configuration_and_feature_flags::{
+        SettingsPlugin,
+        settings::{SettingsEngine, SettingsPaths, WorkspaceBinding, catalog::SchemaKind},
+    };
+    use core_contracts::settings::*;
+    use core_services::base::{ConfigSchemaRegistry, SettingsProvider, SettingsWriter};
+    let tmp = tempfile::tempdir().unwrap();
+    let engine = Arc::new(SettingsEngine::new(SettingsPaths {
+        home_dir: tmp.path().into(),
+        user_dir: tmp.path().join("u"),
+        additional_dir: None,
+    }));
+    let runtime = Runtime::new(tokio::runtime::Handle::current());
+    let ctx = runtime.context();
+    let fiber = ctx
+        .spawn(PreparedPlugin::prepare(SettingsPlugin, engine.clone()).unwrap())
+        .await
+        .unwrap();
+    let registry = ctx.lookup_service::<ConfigSchemaRegistry>().unwrap();
+    let reader = ctx.lookup_service::<SettingsProvider>().unwrap();
+    let writer = ctx.lookup_service::<SettingsWriter>().unwrap();
+    let binding = |root: std::path::PathBuf, flag_document| {
+        std::fs::create_dir_all(&root).unwrap();
+        WorkspaceBinding {
+            root: root.clone(),
+            directory: root,
+            enabled_sources: Some(vec![]),
+            flag_document,
+        }
+    };
+    let input_a = binding(tmp.path().join("a"), None);
+    let (a, other_a) = tokio::join!(
+        reader.bind_workspace(input_a.clone()),
+        reader.bind_workspace(input_a),
+    );
+    let (a, other_a) = (a.unwrap(), other_a.unwrap());
+    assert_eq!(*a, *other_a);
+    drop(other_a);
+    let b = reader
+        .bind_workspace(binding(
+            tmp.path().join("b"),
+            Some(serde_json::from_str(r#"{"storedSample":"override"}"#).unwrap()),
+        ))
+        .await
+        .unwrap();
+    for kind in [SchemaKind::Layer, SchemaKind::Effective] {
+        let schema = engine.schema(kind);
+        assert_eq!(schema["properties"], serde_json::json!({}));
+        assert_eq!(schema["additionalProperties"], kind == SchemaKind::Layer);
+    }
+    let registration = Registration::new(
+        "example",
+        [FieldSpec::string("sample").stored_at("storedSample")],
+    );
+    registry.register_fields(registration.clone()).unwrap();
+    let layer = engine.schema(SchemaKind::Layer);
+    assert_eq!(
+        layer["properties"]["storedSample"]["type"],
+        serde_json::json!(["string", "null"])
+    );
+    assert!(layer["properties"].get("sample").is_none());
+    let effective = engine.schema(SchemaKind::Effective);
+    assert_eq!(effective["properties"]["sample"]["type"], "string");
+    assert!(effective["properties"].get("storedSample").is_none());
+    let ConfigRead::Workspace(a_view) = reader.read_config(&a, None).await.unwrap() else {
+        panic!()
+    };
+    let ConfigRead::Workspace(b_view) = reader.read_config(&b, None).await.unwrap() else {
+        panic!()
+    };
+    assert!(a_view.effective.is_empty());
+    assert_eq!(b_view.effective["sample"], "override");
+    let closed = (*a).clone();
+    drop(a);
+    assert!(matches!(
+        reader.read_config(&closed, None).await,
+        Err(SettingsError::UnknownWorkspace)
+    ));
+    fiber.dispose().await.unwrap();
+    assert!(ctx.lookup_service::<SettingsProvider>().is_err());
+    assert!(registry.register_fields(registration).is_err());
+    assert!(matches!(
+        reader.read_config(&b, None).await,
+        Err(SettingsError::Unavailable(_))
+    ));
+    assert!(matches!(
+        writer
+            .write_fields(
+                &b,
+                WriteFields::patch(
+                    WritableSource::User,
+                    LayerHash::from_bytes([0; 32]),
+                    Document::new()
+                )
+            )
+            .await,
+        Err(SettingsError::Unavailable(_))
+    ));
+}
+
 #[tokio::test]
 async fn observes_the_original_profile_publication_until_retirement() {
     let mut manager = ConfigManager::new();

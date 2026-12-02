@@ -23,6 +23,13 @@ impl Profile {
         if self.transport.api_prefix != "/api/v1" {
             return Err(invalid("transport.api_prefix", "必须使用 /api/v1"));
         }
+        let fs = &self.fs;
+        if fs.cwd.as_ref().is_some_and(|path| !path.is_absolute()) {
+            return Err(invalid("fs.cwd", "必须使用绝对路径"));
+        }
+        if !(1..isize::MAX as usize).contains(&fs.max_text_bytes) {
+            return Err(invalid("fs.max_text_bytes", "文件大小上限无效"));
+        }
         if !(1..=8).contains(&self.storage.sqlite_read_connections) {
             return Err(invalid(
                 "storage.sqlite_read_connections",

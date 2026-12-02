@@ -12,232 +12,244 @@
       "domain": "context-management",
       "directory": "crates/core/plugins/context-management/session-management",
       "package": "codeagent-plugin-session-management",
-      "delivery": "mvp",
-      "implementation_owner": "platform"
+      "delivery": "mvp"
+
     },
     {
       "plugin_id": "memory_management",
       "domain": "context-management",
       "directory": "crates/core/plugins/context-management/memory-management",
       "package": "codeagent-plugin-memory-management",
-      "delivery": "mvp",
-      "implementation_owner": "platform"
+      "delivery": "mvp"
+
     },
     {
       "plugin_id": "context_assembly",
       "domain": "context-management",
       "directory": "crates/core/plugins/context-management/context-assembly",
       "package": null,
-      "delivery": "reserved",
-      "implementation_owner": "platform"
+      "delivery": "reserved"
+
     },
     {
       "plugin_id": "model_providers",
       "domain": "model-management",
       "directory": "crates/core/plugins/model-management/model-providers",
       "package": "codeagent-plugin-model-providers",
-      "delivery": "mvp",
-      "implementation_owner": "enterprise"
+      "delivery": "mvp"
+
     },
     {
       "plugin_id": "model_access",
       "domain": "model-management",
       "directory": "crates/core/plugins/model-management/model-access",
       "package": "codeagent-plugin-model-access",
-      "delivery": "mvp",
-      "implementation_owner": "enterprise"
+      "delivery": "mvp"
+
     },
     {
       "plugin_id": "tool_execution",
       "domain": "tools-and-extensions",
       "directory": "crates/core/plugins/tools-and-extensions/tool-execution",
       "package": "codeagent-plugin-tool-execution",
-      "delivery": "mvp",
-      "implementation_owner": "platform"
+      "delivery": "mvp"
+
     },
     {
       "plugin_id": "extension_management",
       "domain": "tools-and-extensions",
       "directory": "crates/core/plugins/tools-and-extensions/extension-management",
       "package": "codeagent-plugin-extension-management",
-      "delivery": "mvp",
-      "implementation_owner": "platform"
+      "delivery": "mvp"
+
     },
     {
       "plugin_id": "ecosystem_compatibility",
       "domain": "tools-and-extensions",
       "directory": "crates/core/plugins/tools-and-extensions/ecosystem-compatibility",
       "package": null,
-      "delivery": "reserved",
-      "implementation_owner": "platform"
+      "delivery": "reserved"
+
     },
     {
       "plugin_id": "task_management",
       "domain": "execution-and-scheduling",
       "directory": "crates/core/plugins/execution-and-scheduling/task-management",
       "package": null,
-      "delivery": "reserved",
-      "implementation_owner": "platform"
+      "delivery": "reserved"
+
     },
     {
       "plugin_id": "execution_plans",
       "domain": "execution-and-scheduling",
       "directory": "crates/core/plugins/execution-and-scheduling/execution-plans",
       "package": null,
-      "delivery": "reserved",
-      "implementation_owner": "platform"
+      "delivery": "reserved"
+
     },
     {
       "plugin_id": "agent_coordination",
       "domain": "execution-and-scheduling",
       "directory": "crates/core/plugins/execution-and-scheduling/agent-coordination",
       "package": null,
-      "delivery": "reserved",
-      "implementation_owner": "platform"
+      "delivery": "reserved"
+
     },
     {
       "plugin_id": "agent_runtime",
       "domain": "execution-and-scheduling",
       "directory": "crates/core/plugins/execution-and-scheduling/agent-runtime",
       "package": "codeagent-plugin-agent-runtime",
-      "delivery": "mvp",
-      "implementation_owner": "platform"
+      "delivery": "mvp"
+
     },
     {
       "plugin_id": "background_jobs",
       "domain": "execution-and-scheduling",
       "directory": "crates/core/plugins/execution-and-scheduling/background-jobs",
       "package": "codeagent-plugin-background-jobs",
-      "delivery": "mvp",
-      "implementation_owner": "platform"
+      "delivery": "mvp"
+
     },
     {
       "plugin_id": "sdk_integration",
       "domain": "interfaces-and-services",
       "directory": "crates/core/plugins/interfaces-and-services/sdk-integration",
       "package": "codeagent-plugin-sdk-integration",
-      "delivery": "mvp",
-      "implementation_owner": "platform"
+      "delivery": "mvp"
+
     },
     {
       "plugin_id": "acp_integration",
       "domain": "interfaces-and-services",
       "directory": "crates/core/plugins/interfaces-and-services/acp-integration",
       "package": null,
-      "delivery": "reserved",
-      "implementation_owner": "platform"
+      "delivery": "reserved"
+
     },
     {
       "plugin_id": "cli_integration",
       "domain": "interfaces-and-services",
       "directory": "crates/core/plugins/interfaces-and-services/cli-integration",
       "package": "codeagent-plugin-cli-integration",
-      "delivery": "mvp",
-      "implementation_owner": "platform"
+      "delivery": "mvp"
+
     },
     {
       "plugin_id": "authorization_and_approval",
       "domain": "agent-permissions-and-security",
       "directory": "crates/core/plugins/agent-permissions-and-security/authorization-and-approval",
       "package": "codeagent-plugin-authorization-and-approval",
-      "delivery": "mvp",
-      "implementation_owner": "enterprise"
+      "delivery": "mvp"
+
     },
     {
       "plugin_id": "security_checks",
       "domain": "agent-permissions-and-security",
       "directory": "crates/core/plugins/agent-permissions-and-security/security-checks",
       "package": "codeagent-plugin-security-checks",
-      "delivery": "mvp",
-      "implementation_owner": "enterprise"
+      "delivery": "mvp"
+
     },
     {
       "plugin_id": "configuration_and_feature_flags",
       "domain": "infrastructure",
       "directory": "crates/core/plugins/infrastructure/configuration-and-feature-flags",
       "package": "codeagent-plugin-configuration-and-feature-flags",
-      "delivery": "mvp",
-      "implementation_owner": "platform"
+      "delivery": "mvp"
+
     },
     {
       "plugin_id": "updates_and_operations",
       "domain": "infrastructure",
       "directory": "crates/core/plugins/infrastructure/updates-and-operations",
       "package": "codeagent-plugin-updates-and-operations",
-      "delivery": "mvp",
-      "implementation_owner": "platform"
+      "delivery": "mvp"
+
     },
     {
       "plugin_id": "plugin_framework",
       "domain": "infrastructure",
       "directory": "crates/core/plugins/infrastructure/plugin-framework",
       "package": "codeagent-plugin-plugin-framework",
-      "delivery": "mvp",
-      "implementation_owner": "platform"
+      "delivery": "mvp"
+
     },
     {
       "plugin_id": "core_primitives",
       "domain": "infrastructure",
       "directory": "crates/core/plugins/infrastructure/core-primitives",
       "package": "codeagent-plugin-core-primitives",
-      "delivery": "mvp",
-      "implementation_owner": "platform"
+      "delivery": "mvp"
+
     },
     {
       "plugin_id": "sandbox_isolation",
       "domain": "infrastructure",
       "directory": "crates/core/plugins/infrastructure/sandbox-isolation",
       "package": "codeagent-plugin-sandbox-isolation",
-      "delivery": "mvp",
-      "implementation_owner": "platform"
+      "delivery": "mvp"
+
     },
     {
       "plugin_id": "runtime_diagnostics",
       "domain": "infrastructure",
       "directory": "crates/core/plugins/infrastructure/runtime-diagnostics",
       "package": "codeagent-plugin-runtime-diagnostics",
-      "delivery": "mvp",
-      "implementation_owner": "platform"
+      "delivery": "mvp"
+
     },
     {
       "plugin_id": "debug_sessions",
       "domain": "infrastructure",
       "directory": "crates/core/plugins/infrastructure/debug-sessions",
       "package": "codeagent-plugin-debug-sessions",
-      "delivery": "mvp",
-      "implementation_owner": "platform"
+      "delivery": "mvp"
+
     },
     {
       "plugin_id": "identity_and_credentials",
       "domain": "infrastructure",
       "directory": "crates/core/plugins/infrastructure/identity-and-credentials",
       "package": "codeagent-plugin-identity-and-credentials",
-      "delivery": "mvp",
-      "implementation_owner": "enterprise"
+      "delivery": "mvp"
+
     },
     {
       "plugin_id": "kia_checks",
       "domain": "infrastructure",
       "directory": "crates/core/plugins/infrastructure/kia-checks",
       "package": null,
-      "delivery": "reserved",
-      "implementation_owner": "enterprise"
+      "delivery": "reserved"
+
     },
     {
       "plugin_id": "observability_service",
       "domain": "observability",
       "directory": "crates/core/plugins/observability/observability-service",
       "package": "codeagent-plugin-observability-service",
-      "delivery": "mvp",
-      "implementation_owner": "platform"
+      "delivery": "mvp"
+    },
+    {
+      "plugin_id": "fs",
+      "domain": "infrastructure",
+      "directory": "crates/core/plugins/infrastructure/fs",
+      "package": "codeagent-plugin-fs",
+      "delivery": "mvp"
+    },
+    {
+      "plugin_id": "cli_flag_commands",
+      "domain": "interfaces-and-services",
+      "directory": "crates/core/plugins/interfaces-and-services/cli-flag-commands",
+      "package": "codeagent-plugin-cli-flag-commands",
+      "delivery": "mvp"
     },
     {
       "plugin_id": "local_subprocess_executor",
       "domain": "infrastructure",
       "directory": "crates/core/plugins/infrastructure/local-subprocess-executor",
       "package": "codeagent-plugin-local-subprocess-executor",
-      "delivery": "mvp",
-      "implementation_owner": "platform"
+      "delivery": "mvp"
     }
   ],
   "required_directories": [

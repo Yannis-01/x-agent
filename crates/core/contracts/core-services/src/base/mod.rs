@@ -1,7 +1,10 @@
 //! 插件共享的 Cordis 服务类型；不依赖任何业务插件实现。
 
 pub mod config;
+pub mod settings_events;
 pub use config::*;
+pub mod settings;
+pub use settings::*;
 pub mod memory;
 pub use memory::*;
 pub mod recovery;
@@ -30,6 +33,8 @@ pub mod session_artifact;
 pub use session_artifact::*;
 pub mod event_read;
 pub use event_read::*;
+pub mod file_system;
+pub use file_system::*;
 pub mod notification;
 pub use notification::*;
 pub mod runtime_approval;
