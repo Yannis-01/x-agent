@@ -14,6 +14,9 @@ pub use factory::{Activation, Factory};
 const VERSION: &str = "flag.version";
 const HELP: &str = "flag.help";
 
+/// Public commands available before the product's authorization checks.
+pub const PUBLIC_COMMAND_IDS: &[&str] = &[HELP, VERSION];
+
 /// Product identity supplied by the executable.
 #[derive(Clone)]
 pub struct FlagGroupConfig {

@@ -18,4 +18,10 @@ cargo dev --output-format json --version
 
 版本别名为 `-v` 和 `-V`，帮助别名为 `-h`。通过 `codeagent-core --help` 查看帮助。无参数调用沿用服务入口的用法检查。默认文本格式将结果写到 stdout、诊断写到 stderr。选择 JSON 时，stdout 包含一个结构化结果或命令错误，启动与写入故障通过 stderr 报告。退出码 0 表示成功，1 表示参数错误或授权拒绝，2 表示运行故障。
 
+## 执行前检查
+
+Flag 组的帮助和版本在参数校验后直接分发。其余由 `CliPlugin` 执行的命令先经过 `CommandAuthorizeEvent`。登录等前置条件由订阅这个事件的插件判断。监听器通过 `args.console().write(...)` 写入并立即刷新提示。文本模式写到 stdout，JSON 模式写到 stderr，方便调用方继续从 stdout 读取单个结构化结果。
+
+检查通过时，监听器通过 `next.run(args)` 将同一次调用交给后续监听器。授权链默认放行。监听器也可直接返回 `AuthorizationDecision::abort("请先完成登录")` 终止检查，原因必须含有非空白字符。CLI 收到终止结果后打印原因、跳过命令分发，并通过 `AppExit` 请求以状态码 1 退出。
+
 `codeagent-core` 的服务启动参数和已有运维子命令仍走现有流程。`codeagent-server` 保留原服务入口和帮助。Windows 开发命令及工作区验证方法见 [本地开发](local-development.md)。

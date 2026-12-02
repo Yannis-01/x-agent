@@ -1,5 +1,6 @@
-use cordis_plugin_sdk::Event;
-use std::sync::Arc;
+use std::{io, sync::Arc};
+
+use cordis_plugin_sdk::{CallbackError, Event};
 
 use crate::{ArgumentError, CommandError, CommandIntent, CommandResult};
 
@@ -28,20 +29,83 @@ impl Event for CommandNormalizeEvent {
     type Output = Result<CommandIntent, ArgumentError>;
 }
 
-/// Result of the authorization phase.
-pub enum AuthorizationDecision {
-    /// The invocation may proceed.
-    Proceed,
-    /// Reject the invocation with a diagnostic.
-    Abort(String),
+/// Console output available to an authorization listener.
+pub trait ConsoleOutput: Send + Sync {
+    /// Write and flush a user-facing prompt before waiting for an action.
+    fn write(&self, text: &str) -> io::Result<()>;
 }
 
-/// Authorize an immutable invocation.
+/// The read-only invocation and its console output during authorization.
+pub struct CommandAuthorizeArgs {
+    invocation: Arc<AuthorizedInvocation>,
+    console: Box<dyn ConsoleOutput>,
+}
+
+impl CommandAuthorizeArgs {
+    /// Bind the invocation and console to this authorization request.
+    pub fn new(
+        invocation: Arc<AuthorizedInvocation>,
+        console: impl ConsoleOutput + 'static,
+    ) -> Self {
+        Self {
+            invocation,
+            console: Box::new(console),
+        }
+    }
+
+    /// Read the command target and arguments.
+    pub fn intent(&self) -> &CommandIntent {
+        self.invocation.intent()
+    }
+
+    /// Access the current invocation's console output.
+    pub fn console(&self) -> &dyn ConsoleOutput {
+        self.console.as_ref()
+    }
+}
+
+/// Result of the authorization phase.
+pub struct AuthorizationDecision {
+    proceed: bool,
+    reason: String,
+}
+
+impl AuthorizationDecision {
+    /// Allow dispatch once all authorization listeners have run.
+    pub fn proceed() -> Self {
+        Self {
+            proceed: true,
+            reason: String::new(),
+        }
+    }
+
+    /// Stop dispatch with a reason to display to the user.
+    pub fn abort(reason: impl Into<String>) -> Result<Self, CallbackError> {
+        let reason = reason.into();
+        if reason.trim().is_empty() {
+            return Err(CallbackError::new(
+                "authorization refusal requires a reason",
+            ));
+        }
+        Ok(Self {
+            proceed: false,
+            reason,
+        })
+    }
+
+    /// Report whether the invocation may proceed and the reason if denied.
+    pub fn into_parts(self) -> (bool, String) {
+        (self.proceed, self.reason)
+    }
+}
+
+/// Authorize an immutable invocation. A listener that passes its check forwards
+/// the same arguments via `next.run(args)` so later listeners can check it.
 pub struct CommandAuthorizeEvent;
 
 impl Event for CommandAuthorizeEvent {
     const NAME: &'static str = "cmdline.authorize";
-    type Args = Arc<AuthorizedInvocation>;
+    type Args = Arc<CommandAuthorizeArgs>;
     type Output = AuthorizationDecision;
 }
 
