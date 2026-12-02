@@ -63,6 +63,7 @@ pub mod capability;
 pub mod identity;
 pub mod maintenance;
 pub mod policy_advice;
+pub mod updates;
 
 pub use core_domain_events::{Durability, EventRecord};
 

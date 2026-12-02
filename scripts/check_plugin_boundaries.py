@@ -164,6 +164,10 @@ def scope_implements_plugin(code, namespaces, inherited_names=(), trait_paths=()
 PLUGIN_ROOT = ("crates", "core", "plugins")
 PUBLIC_CONTRACTS = Path("crates/core/contracts")
 PRIVATE_SERVICES = Path("crates/core/contracts/core-services")
+# The Cordis framework is consumed as a tagged git dependency; it is the only
+# source a dependency may reach outside the workspace.
+CORDIS_REPOSITORY = "ssh://git@atomgit.com/rit-cac/CodeAgent-Cordis.git"
+CORDIS_PACKAGES = {"cordis-rs", "cordis-plugin-sdk", "cordis-loader"}
 
 
 def layer_of(location):
@@ -178,8 +182,6 @@ def layer_of(location):
         return "wire"
     if parts[:3] == ("crates", "core", "bootstrap"):
         return "runtime"
-    if parts[:2] == ("crates", "cordis"):
-        return "cordis"
     if parts[:2] == ("crates", "common"):
         return "common"
     if parts[:2] == ("crates", "compatibility"):
@@ -218,22 +220,27 @@ def dependency_problems(root, location, name, dependency, base):
         or (isinstance(dependency, dict) and ("path" in dependency or "git" in dependency))
     ):
         problems.append(f"{location}: wire DTOs only depend on serde and serde_json (found {package})")
-    if not isinstance(dependency, dict) or "path" not in dependency:
+    if not isinstance(dependency, dict):
         return problems
-    target = (base / dependency["path"]).resolve()
-    if not target.is_relative_to(root):
-        return problems + [f"{location}: local production dependency {name} leaves the workspace"]
-    destination = target.relative_to(root)
-    layer, target_layer = layer_of(location), layer_of(destination)
+    layer = layer_of(location)
+    if "git" in dependency:
+        if dependency["git"].rstrip("/") == CORDIS_REPOSITORY and package in CORDIS_PACKAGES:
+            destination, target_layer = Path("CodeAgent-Cordis") / package, "cordis"
+        else:
+            return problems + [f"{location}: git dependency {name} must come from the Cordis framework repository"]
+    elif "path" in dependency:
+        target = (base / dependency["path"]).resolve()
+        if not target.is_relative_to(root):
+            return problems + [f"{location}: local production dependency {name} leaves the workspace"]
+        destination = target.relative_to(root)
+        target_layer = layer_of(destination)
+    else:
+        return problems
     if layer == "plugin" and target_layer in {"plugin", "runtime", "app", "client", "sdk"}:
         problems.append(f"{location}: production dependency {name} must use shared contracts instead of {destination}")
     shared = {"contract", "wire", "common", "external-contract"}
     if layer in shared and target_layer in {"plugin", "runtime", "app", "client", "sdk", "adapter"}:
         problems.append(f"{location}: shared code must not depend on {destination}")
-    if location == Path("crates/cordis/cordis-rs"):
-        problems.append(f"{location}: the Cordis framework must not depend on CodeAgent layers or another workspace crate")
-    elif layer == "cordis" and target_layer != "cordis":
-        problems.append(f"{location}: the Cordis framework must not depend on CodeAgent layers")
     if layer in {"client", "sdk"} and (target_layer in {"plugin", "runtime", "app", "cordis", "adapter"}
                                        or destination.is_relative_to(PRIVATE_SERVICES)):
         problems.append(f"{location}: clients must use public contracts instead of runtime implementations or Service slots")
@@ -292,7 +299,7 @@ def adapter_problems(member, location, namespaces, targets):
     problems = []
     if layer == "plugin" and not (member / "src/plugin.rs").is_file():
         problems.append(f"{location}: Cordis adapters require src/plugin.rs")
-    if layer in {"cordis", "tutorial"}:
+    if layer == "tutorial":
         return problems
     sources = set((member / "src").rglob("*.rs"))
     for target in targets:

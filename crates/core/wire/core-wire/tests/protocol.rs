@@ -1,5 +1,37 @@
+use core_wire::updates::UpdateFrame;
 use core_wire::{CreateSessionRequest, ErrorResponse, EventEnvelope, SubmitTurnRequest};
 use serde_json::{Value, json};
+
+#[test]
+fn update_progress_decodes_json_numbers_in_any_field_order() {
+    for (number, expected) in [("12.5", 12.5), ("1e1", 10.0), ("0", 0.0)] {
+        let frame = format!(r#"{{"percent":{number},"downloaded":1,"total":8,"type":"progress"}}"#);
+        assert_eq!(
+            serde_json::from_str::<UpdateFrame>(&frame).unwrap(),
+            UpdateFrame::Progress {
+                percent: expected,
+                downloaded: 1,
+                total: 8,
+            }
+        );
+    }
+    for invalid in [
+        r#""12.5""#,
+        "null",
+        "{}",
+        r#"{"$serde_json::private::Number":"12.5"}"#,
+        "1e999",
+    ] {
+        let frame =
+            format!(r#"{{"type":"progress","percent":{invalid},"downloaded":1,"total":8}}"#);
+        assert!(
+            serde_json::from_str::<UpdateFrame>(&frame).is_err(),
+            "{frame}"
+        );
+    }
+    let invalid_tag = r#"{"type":{"progress":null},"percent":12.5,"downloaded":1,"total":8}"#;
+    assert!(serde_json::from_str::<UpdateFrame>(invalid_tag).is_err());
+}
 
 #[test]
 fn commands_omit_absent_fields_and_reject_unknown_inputs() {

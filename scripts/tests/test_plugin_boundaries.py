@@ -15,7 +15,9 @@ class PluginBoundaries(unittest.TestCase):
     def fixture(self, dependency, section="dependencies", owner="crates/core/plugins/context-management/consumer"):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        root = Path(temp.name)
+        # The workspace sits beside the Cordis sibling the way the real checkouts do.
+        root = Path(temp.name) / "CodeAgent"
+        root.mkdir()
         members = [owner, "crates/core/plugins/model-management/provider", "crates/core/contracts/service"]
         (root / "Cargo.toml").write_text('[workspace]\nmembers = ' + repr(members).replace("'", '"'), encoding="utf-8")
         for name in members:
@@ -44,6 +46,12 @@ class PluginBoundaries(unittest.TestCase):
         with manifest.open("a", encoding="utf-8") as output:
             output.write(f"\n[{section}]\n{dependency}\n")
         return root
+
+    def sibling(self, root, name="CodeAgent-Cordis"):
+        crate = root.parent / name / "crates/cordis/cordis-rs"
+        (crate / "src").mkdir(parents=True)
+        (crate / "src/lib.rs").write_text("", encoding="utf-8")
+        (crate / "Cargo.toml").write_text('[package]\nname="cordis-rs"\nversion="0.2.0"\nedition="2024"\n', encoding="utf-8")
 
     def test_rejects_target_specific_implementation_dependency(self):
         root = self.fixture('provider = { path="../../model-management/provider" }', 'target.\'cfg(windows)\'.dependencies')
@@ -87,9 +95,27 @@ class PluginBoundaries(unittest.TestCase):
         root = self.fixture('service = { path="../service" }', owner="crates/core/wire/core-wire")
         self.assertTrue(any("wire DTOs" in problem for problem in CHECKER.check_boundaries(root)))
 
-    def test_framework_cannot_depend_on_public_business_contracts(self):
-        root = self.fixture('service = { path="../../crates/core/contracts/service" }', owner="crates/cordis/cordis-rs")
-        self.assertTrue(any("Cordis framework" in problem for problem in CHECKER.check_boundaries(root)))
+    def test_cordis_git_dependency_is_the_only_source_outside_the_workspace(self):
+        root = self.fixture('cordis-rs = { workspace=true }', owner="crates/core/contracts/consumer")
+        self.sibling(root)
+        git = '{ git="ssh://git@atomgit.com/rit-cac/CodeAgent-Cordis.git", tag="v0.2.0" }'
+        with (root / "Cargo.toml").open("a", encoding="utf-8") as output:
+            output.write('\n[workspace.dependencies]\ncordis-rs = ' + git + '\n')
+        self.assertEqual(CHECKER.check_boundaries(root), [])
+        original = (root / "Cargo.toml").read_text(encoding="utf-8")
+        for replaced, expected in (
+            ('{ path="../CodeAgent-Cordis/crates/cordis/cordis-rs" }', "leaves the workspace"),
+            ('{ git="https://example.com/other/cordis.git" }', "must come from the Cordis framework repository"),
+        ):
+            (root / "Cargo.toml").write_text(original.replace(git, replaced), encoding="utf-8")
+            self.assertTrue(any("crates/core/contracts/consumer" in item and expected in item
+                                for item in CHECKER.check_boundaries(root)), replaced)
+
+    def test_client_cannot_depend_on_the_cordis_repository(self):
+        root = self.fixture('cordis-rs = { workspace=true }', owner="clients/example")
+        with (root / "Cargo.toml").open("a", encoding="utf-8") as output:
+            output.write('\n[workspace.dependencies]\ncordis-rs = { git="ssh://git@atomgit.com/rit-cac/CodeAgent-Cordis.git", tag="v0.2.0" }\n')
+        self.assertTrue(any("clients must use" in problem for problem in CHECKER.check_boundaries(root)))
 
     def test_wire_cannot_inherit_a_local_dependency_disguised_as_serde(self):
         root = self.fixture('serde = { workspace=true }', owner="crates/core/wire/core-wire")

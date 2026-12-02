@@ -1,13 +1,12 @@
-"""使用已认证的 ZIP 快照验证本机构建和服务定义。"""
+"""使用已认证的发行快照验证本机构建和服务定义。"""
 
 import json
 import shutil
 import subprocess
 import tempfile
-import zipfile
 from pathlib import Path
 
-from release_assets import MAX_ASSET, ReleaseError, executable_names, hash_stream
+from release_assets import MAX_ASSET, ReleaseError, executable_names, hash_stream, release_bundle
 from release_build import native_identity
 from release_diagnostics import smoke_diagnostics
 
@@ -23,9 +22,10 @@ def native_smoke(snapshot, manifest, plugin_package=None):
     target = manifest["target"]
     if target != native_identity()[1]:
         raise ReleaseError("native smoke requires the release to match this host")
-    with tempfile.TemporaryDirectory(prefix="codeagent-release-") as directory, zipfile.ZipFile(snapshot) as bundle:
+    with tempfile.TemporaryDirectory(prefix="codeagent-release-") as directory, release_bundle(snapshot) as bundle:
         root = Path(directory).resolve()
-        for name in sorted(executable_names(target)):
+        binaries = executable_names(target, with_update_tools=True) & manifest["files"].keys()
+        for name in sorted(binaries):
             binary = root / Path(name).name
             with bundle.open(name) as source, binary.open("xb") as output:
                 shutil.copyfileobj(source, output)
@@ -47,4 +47,4 @@ def native_smoke(snapshot, manifest, plugin_package=None):
             result = smoke_command(server, "install-plugin", "--data-dir", data, "--package", plugin_package.resolve())
             if json.loads(result).get("disposition") != "installed":
                 raise ReleaseError("signed plugin smoke did not install into the isolated data directory")
-        smoke_diagnostics(server, root / f"codeagent-client{suffix}", root)
+        smoke_diagnostics(server, root / f"codeagent-client{suffix}", root, manifest["version"])

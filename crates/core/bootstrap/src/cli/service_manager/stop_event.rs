@@ -68,14 +68,9 @@ fn open(name: &[u16]) -> io::Result<Option<OwnedHandle>> {
 
 pub(super) fn stop(name: &str) -> io::Result<()> {
     let wide: Vec<_> = name.encode_utf16().chain([0]).collect();
-    let Some(signal) = open(&wide)? else {
+    if !signal(&wide)? {
         return Ok(());
-    };
-    // 置位后释放本进程句柄，事件消失表示托管服务已释放最后一个句柄。
-    if unsafe { SetEvent(signal.as_raw_handle()) } == 0 {
-        return Err(io::Error::last_os_error());
     }
-    drop(signal);
     let deadline = Instant::now() + Duration::from_secs(90);
     while open(&wide)?.is_some() {
         if Instant::now() >= deadline {
@@ -87,6 +82,22 @@ pub(super) fn stop(name: &str) -> io::Result<()> {
         std::thread::sleep(Duration::from_millis(50));
     }
     Ok(())
+}
+
+pub(super) fn notify(name: &str) -> io::Result<()> {
+    let wide: Vec<_> = name.encode_utf16().chain([0]).collect();
+    signal(&wide).map(|_| ())
+}
+
+fn signal(name: &[u16]) -> io::Result<bool> {
+    let Some(handle) = open(name)? else {
+        return Ok(false);
+    };
+    // 置位后释放本进程句柄，事件消失表示托管服务已释放最后一个句柄。
+    if unsafe { SetEvent(handle.as_raw_handle()) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(true)
 }
 
 #[cfg(test)]

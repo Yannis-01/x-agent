@@ -2,6 +2,11 @@
 //! Turn 语义统一委托给 `agent-app`。
 
 extern crate self as core_bootstrap;
+
+const PRODUCT_VERSION: &str = match option_env!("CODEAGENT3_VERSION") {
+    Some(version) => version,
+    None => env!("CARGO_PKG_VERSION"),
+};
 pub mod cli;
 mod runtime;
 use axum::{
@@ -244,6 +249,7 @@ async fn get_capabilities(
     Extension(transport): Extension<codeagent_plugin_configuration_and_feature_flags::Transport>,
     diagnostics: Option<Extension<service::DiagnosticsAvailable>>,
     manual_health: Option<Extension<service::manual_health::Context>>,
+    release: Option<Extension<service::releases::Available>>,
     access: Option<Extension<service::LocalAccess>>,
 ) -> Json<CapabilitiesResponse> {
     let mut transports = vec!["http"];
@@ -273,6 +279,12 @@ async fn get_capabilities(
     }
     if manual_health.is_some() {
         features.push("manual_health_check");
+    }
+    if release.is_some() {
+        features.extend([
+            core_wire::updates::FEATURE,
+            core_wire::updates::APPLY_FEATURE,
+        ]);
     }
     if transport.websocket && access.is_some() && state.devices.is_some() {
         features.push("browser_websocket_events");

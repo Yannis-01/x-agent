@@ -2,7 +2,7 @@
 
 | 问题 | 从这里查起 |
 | --- | --- |
-| 发布后仍找不到 Service | 核对类型、Realm、依赖和 Fiber 状态；见 [Cordis 生命周期测试](../../crates/cordis/cordis-rs/tests/lifecycle.rs)。 |
+| 发布后仍找不到 Service | 核对类型、Realm、依赖和 Fiber 状态；见 CodeAgent-Cordis 的 [Cordis 生命周期测试](https://atomgit.com/rit-cac/CodeAgent-Cordis/blob/master/crates/cordis/cordis-rs/tests/lifecycle.rs)。 |
 | 本地工具能调用，模型却看不到 | 检查当前路由和模型启用的工具，而不是重复注册目录项；见[工具插件实现](../../crates/core/plugins/tools-and-extensions/tool-execution/src/plugin.rs)。 |
 | 包能校验，服务端安装仍失败 | 检查发行信任、目标平台、宿主兼容范围和本地安装前置条件；见[安装入口](../../crates/core/bootstrap/src/cli/install_plugin.rs)。 |
 | 已安装但未生效 | 查候选实例健康、依赖、能力授权及应用选路；见[动态插件在线治理](../operations-and-delivery.md#动态插件在线治理)。 |

@@ -49,7 +49,7 @@
 "features" = ["sync", "rt", "time", "macros"]
 
 [ "dependencies"."cordis-plugin-sdk" ]
-"path" = "../../../../cordis/cordis-plugin-sdk"
+"workspace" = true
 
 [ "dev-dependencies" ]
 

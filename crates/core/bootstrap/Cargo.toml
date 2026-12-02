@@ -46,7 +46,7 @@
 "path" = "../plugins/infrastructure/configuration-and-feature-flags"
 
 [ "dependencies"."cordis-rs" ]
-"path" = "../../cordis/cordis-rs"
+"workspace" = true
 
 [ "dependencies"."core-contracts" ]
 "path" = "../contracts/core-contracts"

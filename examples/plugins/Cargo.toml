@@ -31,7 +31,7 @@
 "version" = "1"
 
 [ "dependencies"."cordis-rs" ]
-"path" = "../../crates/cordis/cordis-rs"
+"workspace" = true
 
 [ "dependencies"."tokio" ]
 "version" = "1"

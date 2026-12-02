@@ -1,8 +1,6 @@
 """比较两份发行包的 Protobuf 描述符，保护已有消息与 RPC 契约。"""
 
-import zipfile
-
-from release_assets import DESCRIPTOR, ReleaseError
+from release_assets import DESCRIPTOR, ReleaseError, release_bundle
 
 
 def record(index, name, definition):
@@ -82,7 +80,7 @@ def compare_contracts(previous, candidate, required_field_label):
 
 
 def read_contract(release, descriptor_type, decode_error):
-    with zipfile.ZipFile(release.snapshot) as bundle:
+    with release_bundle(release.snapshot) as bundle:
         descriptor = descriptor_type()
         try:
             descriptor.ParseFromString(bundle.read(DESCRIPTOR))

@@ -2,7 +2,5 @@
 /.botgate/
 __pycache__/
 /.tools/
-/crates/cordis/cordis-rs/.tools/
 /tmp/
 **/node_modules/
-/output/cordis-hotplug/

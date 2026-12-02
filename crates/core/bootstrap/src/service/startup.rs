@@ -451,6 +451,10 @@ impl LocalService {
                     backup_status,
                     runtime_profile,
                     hot_profile: None,
+                    release_query: None,
+                    authenticated_user_profile: None,
+                    pre_ready_status: None,
+                    startup_reason: ReasonCode::Ready,
                     manual_model_probe: None,
                     startup_profile_publication: profile_publication,
                     plugin_inventory,
@@ -633,6 +637,7 @@ impl LocalService {
                 {
                     tracing::warn!(%error, "startup effect reconciliation deferred");
                 }
+                service.pre_ready_status = service.status_file.read().ok().flatten();
                 let reason = if service.builtin_reattachment.is_some() {
                     ReasonCode::BuiltinPersistenceUnavailable
                 } else if service.maintenance {
@@ -642,7 +647,8 @@ impl LocalService {
                 } else {
                     ReasonCode::Ready
                 };
-                // 恢复事务已经提交，状态文件暂不可写时继续服务并保留可查询的状态。
+                service.startup_reason = reason;
+                // 不带查新的服务已完成全部装配。之后启用查新时会在挂载路由前恢复该历史值。
                 report_status(&service.status_file, reason);
                 Ok(service)
             }

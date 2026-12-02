@@ -6,7 +6,6 @@ import secrets
 import shutil
 import sqlite3
 import subprocess
-import zipfile
 from contextlib import closing, contextmanager
 from pathlib import Path
 from hashlib import sha384
@@ -14,7 +13,7 @@ from queue import Empty, Queue
 from threading import Thread
 from time import monotonic
 
-from release_assets import ReleaseError, parse_json
+from release_assets import MAX_METADATA, ReleaseError, parse_json, release_bundle
 from release_diagnostics import bound_port, stop_service
 
 
@@ -44,7 +43,7 @@ def migration_plan(previous, candidate):
 
 
 def migration_checksums(snapshot, manifest):
-    with zipfile.ZipFile(snapshot) as bundle:
+    with release_bundle(snapshot) as bundle:
         # SQLx 按迁移脚本原文计算 SHA-384。ZIP 校验继续使用自己的 SHA-256。
         return {
             version: sha384(bundle.read(path)).hexdigest()
@@ -65,7 +64,7 @@ def verify_database(data_directory, expected):
 
 
 @contextmanager
-def native_server(server, data_directory):
+def native_server(server, data_directory, expected_version):
     # 使用临时目录和一次性回环凭据。测试不注册系统服务，也不复用宿主设备凭据。
     environment = {key: value for key, value in os.environ.items() if key.upper() in NATIVE_ENVIRONMENT}
     bearer = secrets.token_hex(32)
@@ -77,6 +76,10 @@ def native_server(server, data_directory):
     ) as process:
         try:
             port = bound_port(process.stdout)
+            with (data_directory / "service-status.json").open("rb") as source:
+                status = parse_json(source.read(MAX_METADATA + 1))
+            if not isinstance(status, dict) or status.get("server_version") != expected_version:
+                raise ReleaseError("running Core version does not match the signed release manifest")
             yield {**environment, "CODEAGENT_ADDRESS": f"127.0.0.1:{port}"}
             stop_service(port, bearer)
             if process.wait(timeout=20) != 0:
@@ -186,7 +189,7 @@ def exercise_event_streams(client, environment, session):
 def extract_executables(snapshot, target, root):
     suffix = ".exe" if target.endswith("-windows-msvc") else ""
     root.mkdir()
-    with zipfile.ZipFile(snapshot) as bundle:
+    with release_bundle(snapshot) as bundle:
         executables = []
         for binary in ("codeagent-server", "codeagent-client"):
             name = binary + suffix
@@ -200,11 +203,12 @@ def extract_executables(snapshot, target, root):
 
 def exercise_runtime(root, candidate, previous):
     target = candidate.manifest["target"]
+    current_version = candidate.manifest["version"]
     current_server, current_client = extract_executables(candidate.snapshot, target, root / "candidate")
     candidate_migrations = migration_checksums(candidate.snapshot, candidate.manifest)
     if previous is None:
         data = root / "first-data"
-        with native_server(current_server, data) as environment:
+        with native_server(current_server, data, current_version) as environment:
             session = seed_session(current_client, environment, "first")
             read_session(current_client, environment, session)
             exercise_event_streams(current_client, environment, session)
@@ -212,9 +216,10 @@ def exercise_runtime(root, candidate, previous):
         return ["candidate-http-v1", "candidate-sse-websocket", "candidate-sqlite"]
 
     previous_server, previous_client = extract_executables(previous.snapshot, target, root / "previous")
+    previous_version = previous.manifest["version"]
     previous_migrations = migration_checksums(previous.snapshot, previous.manifest)
     before = root / "previous-data"
-    with native_server(previous_server, before) as environment:
+    with native_server(previous_server, before, previous_version) as environment:
         session = seed_session(previous_client, environment, "previous")
         old_events = read_session(previous_client, environment, session)
         if read_session(current_client, environment, session) != old_events:
@@ -227,14 +232,14 @@ def exercise_runtime(root, candidate, previous):
     # 仅升级停机后的独立副本。原版负责重开迁移前副本，避免要求数据库降级。
     upgraded = root / "upgraded-data"
     shutil.copytree(before, upgraded)
-    with native_server(current_server, upgraded) as environment:
+    with native_server(current_server, upgraded, current_version) as environment:
         if read_session(previous_client, environment, session) != old_events:
             raise ReleaseError("previous CLI could not replay the upgraded session consistently")
         new = seed_session(previous_client, environment, "backward")
         read_session(current_client, environment, new)
         exercise_event_streams(previous_client, environment, new)
     verify_database(upgraded, candidate_migrations)
-    with native_server(previous_server, before) as environment:
+    with native_server(previous_server, before, previous_version) as environment:
         if read_session(previous_client, environment, session) != old_events:
             raise ReleaseError("previous server could not replay the pre-upgrade database")
     verify_database(before, previous_migrations)

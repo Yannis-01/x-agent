@@ -89,7 +89,7 @@ async fn late_recovery_keeps_sqlite_and_diagnostics_active_and_rejects_business_
     assert_eq!(
         status["observations"]["cordis"],
         serde_json::json!({
-            "active_fibers": 12,
+            "active_fibers": 13,
             "pending_fibers": 0,
             "transitioning_fibers": 0,
             "unavailable_fibers": 0
