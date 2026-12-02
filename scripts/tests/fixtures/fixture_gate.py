@@ -2,6 +2,8 @@
 
 import argparse
 import json
+import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -12,12 +14,18 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from test_release_assets import PUBLIC, fixture_keys  # noqa: E402
-from release_assets import crypto  # noqa: E402
+from release_assets import crypto, release_bundle  # noqa: E402
 from release_build import ROOT, native_identity  # noqa: E402
+from release_tls import fixture_release_tls  # noqa: E402
+
+FIXTURE_VERSION = "1.2605.04.01"
 
 
-def run(*command):
-    subprocess.run(command, check=True, cwd=ROOT)
+def run(*command, timeout=None, stage="release fixture"):
+    try:
+        subprocess.run(command, check=True, cwd=ROOT, timeout=timeout)
+    except subprocess.TimeoutExpired as error:
+        raise RuntimeError(f"{stage} timed out after {timeout} seconds") from error
 
 
 def fixture_plugin(root, private_key, offline):
@@ -48,7 +56,7 @@ health_policy: {{window_seconds: 300, error_rate_percent: 5, p95_baseline_multip
 resources: {{memory_bytes: 1048576, fuel: 100000, concurrency: 1, deadline_seconds: 60}}
 artifact_sha256: {sha256(wasm).hexdigest()}
 """, encoding="utf-8")
-    command = ["cargo", "+stable", "run", "--locked", "-p", "agent-plugin-manager", "--bin", "codeagent-plugin-pack"]
+    command = ["cargo", "+stable", "run", "--locked", "-p", "codeagent-plugin-extension-management", "--bin", "codeagent-plugin-pack"]
     if offline:
         command.append("--offline")
     message = root / "plugin-message.bin"
@@ -61,6 +69,93 @@ artifact_sha256: {sha256(wasm).hexdigest()}
     return package
 
 
+def fixture_first_install(root, archive, signature, expected_version):
+    suffix = ".exe" if os.name == "nt" else ""
+    updater = root / f"codeagent-updater{suffix}"
+    with release_bundle(archive) as package, package.open(f"bin/{updater.name}") as source:
+        with updater.open("xb") as destination:
+            shutil.copyfileobj(source, destination)
+    updater.chmod(0o700)
+    release_root = root / "Installed CodeAgent"
+    run(updater, "install", "--root", release_root, "--archive", archive, "--signature", signature,
+        "--public-key", PUBLIC, timeout=60, stage="first product installation")
+    installed = release_root / "bin"
+    root_variables = {"CODEAGENT_RELEASE_ROOT", "CODEAGENTCLI_INSTALL_DIR", "CLI_INSTALL_DIR"}
+    environment = {name: value for name, value in os.environ.items() if name.upper() not in root_variables}
+    result = subprocess.run(
+        [installed / updater.name, "check"],
+        cwd=root, env=environment, check=True, capture_output=True, encoding="utf-8", timeout=15,
+    )
+    report = json.loads(result.stdout)
+    current = report["current"]
+    if report["phase"] != "COMMITTED" or not current or current["version"] != expected_version:
+        raise RuntimeError("the signed first installation did not commit a current build")
+    version_dir = release_root / "versions" / current["version"] / current["commitId"]
+    pointer = json.loads((release_root / "current.json").read_text(encoding="utf-8"))
+    if Path(pointer["path"]).resolve(strict=True) != version_dir.resolve(strict=True):
+        raise RuntimeError("the installed version pointer does not name the published directory")
+    launcher = installed / f"codeagent-launcher{suffix}"
+    if os.name != "nt":
+        launch_link = root / "launcher-link"
+        launch_link.symlink_to(launcher)
+        launcher = launch_link
+    subprocess.run([launcher, "--", "--health-check"],
+                   cwd=root, env=environment, check=True, timeout=15)
+    if (installed / "updates").exists() or (installed / "versions").exists():
+        raise RuntimeError("the stable launcher treated its bin directory as an installation")
+    lookup = subprocess.check_output(
+        [updater, "check"], cwd=root, env={**environment, "CLI_INSTALL_DIR": str(release_root)},
+        encoding="utf-8", timeout=15,
+    )
+    if json.loads(lookup)["current"] != current:
+        raise RuntimeError("the installer-provided root does not select the installed release")
+    server = (release_root / "versions" / current["version"] / current["commitId"]
+              / "bin" / f"codeagent-server{suffix}")
+    fixture_legacy_launcher(root, installed / f"codeagent-launcher{suffix}", server, current, environment)
+    fixture_release_tls(root / "private catalog TLS", server, environment, expected_version)
+    data = (root / "retained service data").resolve()
+    data.mkdir()
+    preview = subprocess.check_output(
+        [server, "service-definition", "--data-dir", data, "--release-root", release_root],
+        cwd=ROOT, encoding="utf-8", timeout=15,
+    )
+    if f"codeagent-launcher{suffix}" not in preview or "--root" not in preview:
+        raise RuntimeError("service definition misses the stable launcher or its release root")
+    subprocess.run([updater, "uninstall"], cwd=root, check=True, timeout=30,
+                   env={**environment, "CODEAGENTCLI_INSTALL_DIR": str(release_root),
+                        "CLI_INSTALL_DIR": str(root / "different release")})
+    if release_root.exists():
+        raise RuntimeError("product uninstallation did not remove the release root")
+
+
+def fixture_legacy_launcher(root, launcher, server, current, environment):
+    legacy = root / "旧版 CodeAgent"
+    build = {**current, "commitId": current["commitId"][:7]}
+    version = legacy / "versions" / build["version"] / build["commitId"]
+    version_bin = version / "bin"
+    version_bin.mkdir(parents=True)
+    bin_dir = legacy / "bin"
+    bin_dir.mkdir()
+    local_launcher = bin_dir / launcher.name
+    legacy_name = f"codeagent-core{server.suffix}"
+    versioned_core = version_bin / legacy_name
+    shutil.copy2(launcher, local_launcher)
+    shutil.copy2(server, versioned_core)
+    marker = version / "install.complete"
+    marker.write_bytes(b"ok")
+    (legacy / "current.json").write_text(json.dumps(build), encoding="utf-8")
+    # Match the launcher's installed entry point with no trust file or explicit install root.
+    environment = {**environment, "PATH": str(root / "unused PATH")}
+    subprocess.run([local_launcher, "--", "--health-check"], cwd=root, env=environment,
+                   check=True, timeout=20)
+
+    marker.unlink()
+    versioned_core.write_bytes(b"incomplete version")
+    shutil.copy2(server, bin_dir / legacy_name)
+    subprocess.run([local_launcher, "--root", legacy, "--", "--health-check"], cwd=root,
+                   env=environment, check=True, timeout=20)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--offline", action="store_true")
@@ -71,9 +166,13 @@ def main():
         private_key, public_key = fixture_keys(root)
         roots = root / "plugin-roots.json"
         roots.write_text(json.dumps([{"key_id": "fixture-only", "public_key_hex": PUBLIC}]), encoding="utf-8")
-        archive, signature = root / "codeagent.zip", root / "codeagent.zip.sig"
+        extension = "tar.zst" if os.name != "nt" and shutil.which("zstd") else "zip"
+        archive = root / f"codeagent.{extension}"
+        signature = root / f"codeagent.{extension}.sig"
         cli = [sys.executable, "-B", ROOT / "scripts/release.py"]
-        command = [*cli, "build", "--plugin-public-keys", roots, "--output", archive]
+        command = [*cli, "build", "--with-update-tools", "--product-version", FIXTURE_VERSION,
+                   "--expires-at", "2099-12-31T23:59:59Z",
+                   "--plugin-public-keys", roots, "--output", archive]
         if options.offline:
             command.append("--offline")
         if options.allow_dirty:
@@ -86,6 +185,8 @@ def main():
         package = fixture_plugin(root, private_key, options.offline)
         run(*cli, "verify", "--archive", archive, "--public-key", public_key, "--signature", signature,
             "--smoke", "--plugin-smoke-package", package)
+        if not options.allow_dirty:
+            fixture_first_install(root, archive, signature, FIXTURE_VERSION)
 
 
 if __name__ == "__main__":

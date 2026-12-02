@@ -1,6 +1,47 @@
 use super::*;
 
 #[test]
+fn release_service_definitions_pin_the_stable_launcher_and_separate_its_arguments() {
+    let id = "a".repeat(32);
+    let directory = "/home/user/Code & Agent/%app%";
+    let executable = format!("{directory}/bin/codeagent-launcher");
+    let mut unix = LaunchSpec::new(
+        Platform::Systemd,
+        &executable,
+        "/home/user/data",
+        "127.0.0.1:8765".parse().unwrap(),
+    )
+    .unwrap()
+    .with_release_root(Platform::Systemd, Some(directory))
+    .unwrap();
+    unix.installation = Some(&id);
+    assert!(systemd::render(&unix).contains(
+        r#"ExecStart=":/home/user/Code & Agent/%%app%%/bin/codeagent-launcher" "--root" "/home/user/Code & Agent/%%app%%" "--registered-service" "--" "--data-dir""#,
+    ));
+    assert!(macos::render(&unix).contains(
+        "<string>--root</string><string>/home/user/Code &amp; Agent/%app%</string><string>--registered-service</string><string>--</string>",
+    ));
+    let windows_root = r"C:\Program Files\Code & Agent";
+    let mut task = LaunchSpec::new(
+        Platform::Windows,
+        r"C:\Program Files\Code & Agent\bin\codeagent-launcher.exe",
+        r"C:\Users\Local User\CodeAgent Data",
+        "127.0.0.1:8765".parse().unwrap(),
+    )
+    .unwrap()
+    .with_release_root(Platform::Windows, Some(windows_root))
+    .unwrap();
+    task.installation = Some(&id);
+    let xml = windows::render(&task, "S-1-5-21-1-2-3-4");
+    assert!(xml.contains(
+        r"<Command>C:\Program Files\Code &amp; Agent\bin\codeagent-launcher.exe</Command>"
+    ));
+    assert!(xml.contains(
+        r"<Arguments>--root &quot;C:\Program Files\Code &amp; Agent&quot; --registered-service -- --data-dir "
+    ));
+}
+
+#[test]
 fn managed_platform_definitions_keep_public_options_as_separate_arguments() {
     let id = "a".repeat(32);
     let model = "loopback fast & safe";

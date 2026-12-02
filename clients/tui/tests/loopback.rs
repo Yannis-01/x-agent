@@ -31,6 +31,9 @@ struct Terminal {
     output: mpsc::UnboundedReceiver<String>,
 }
 
+#[path = "loopback/product_update.rs"]
+mod product_update;
+
 impl Terminal {
     fn start(address: SocketAddr, session: &str) -> Self {
         let mut child = Command::new(env!("CARGO_BIN_EXE_codeagent-tui"))
