@@ -64,10 +64,17 @@ async fn concurrent_apps_start_share_detach_and_restart() {
         .join(format!("codeagent-core{}", std::env::consts::EXE_SUFFIX));
     std::fs::copy(std::env::current_exe().unwrap(), &app_binary).unwrap();
     std::fs::copy(HOST, host_binary).unwrap();
+    let user_dirs = [
+        ("HOME", tmp.path().join("home")),
+        ("LOCALAPPDATA", tmp.path().join("local")),
+        ("XDG_DATA_HOME", tmp.path().join("xdg")),
+    ];
     #[cfg(target_os = "macos")]
-    let base = tmp.path().join("Library/Application Support");
-    #[cfg(not(target_os = "macos"))]
-    let base = tmp.path().to_owned();
+    let base = tmp.path().join("home/Library/Application Support");
+    #[cfg(windows)]
+    let base = tmp.path().join("local");
+    #[cfg(not(any(target_os = "macos", windows)))]
+    let base = tmp.path().join("xdg");
     let dir = base.join("codeagent/resident");
     let _cleanup = Cleanup(dir.clone());
     let app = |name: &str| {
@@ -76,9 +83,7 @@ async fn concurrent_apps_start_share_detach_and_restart() {
         let mut cmd = Command::new(&app_binary);
         cmd.args(["--exact", "client_process"])
             .current_dir(workspace)
-            .env("HOME", tmp.path())
-            .env("LOCALAPPDATA", tmp.path())
-            .env("XDG_DATA_HOME", tmp.path())
+            .envs(user_dirs.iter().cloned())
             .env_remove("CODEAGENT_BINARY_PATH")
             .env_remove("CODEAGENT_RUNTIME_DIR")
             .env_remove("CODEAGENT_RUNTIME_ALL_DIR")
@@ -152,7 +157,13 @@ async fn concurrent_apps_start_share_detach_and_restart() {
     assert_eq!(rejected.response.status().as_u16(), 403);
     client.interceptors().request.eject(rewrite);
     assert!(client.global_health().await.unwrap().data.unwrap().healthy);
-    assert!(stop(&dir));
+    let mut default_stop = Command::new(HOST);
+    default_stop
+        .arg("resident-stop")
+        .current_dir(tmp.path())
+        .envs(user_dirs.iter().cloned());
+    assert!(default_stop.status().unwrap().success());
+    assert!(!read_grant(&dir).status.success());
     let new = connect_or_start_resident_with_options(options(&dir))
         .await
         .unwrap();

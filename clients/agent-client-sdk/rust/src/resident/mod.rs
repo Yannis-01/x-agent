@@ -1,4 +1,5 @@
 //! Connect to a per-user background host and leave it running after client exit.
+mod data_dir;
 mod paths;
 use crate::{
     ClientCredentials, ClientOptions, Directory, Transport, TransportBody, TransportError, v2,
@@ -278,7 +279,7 @@ async fn ready_transport(
     };
     let data = match &opts.data_dir {
         Some(path) => path.clone(),
-        None => paths::data_dir()?,
+        None => data_dir::default_data_dir()?,
     };
     if !binary.is_absolute() || !data.is_absolute() {
         return Err(io::Error::new(

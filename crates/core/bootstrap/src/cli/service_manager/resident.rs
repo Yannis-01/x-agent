@@ -1,3 +1,6 @@
+#[path = "../../../../../../clients/agent-client-sdk/rust/src/resident/data_dir.rs"]
+mod data_dir;
+
 use super::{Action, Manager, instance_lock_held, native_command, native_query, receipt::Receipt};
 use crate::cli::resident;
 use std::{
@@ -12,10 +15,20 @@ pub(in super::super) fn run(
     command: &OsStr,
     mut args: impl Iterator<Item = OsString>,
 ) -> io::Result<()> {
-    if args.next().as_deref() != Some(OsStr::new("--data-dir")) {
-        return Err(super::invalid());
-    }
-    let dir = PathBuf::from(args.next().ok_or_else(super::invalid)?);
+    let stopping = command == "resident-stop";
+    let dir = match args.next() {
+        Some(flag) if flag == "--data-dir" => {
+            PathBuf::from(args.next().ok_or_else(super::invalid)?)
+        }
+        None if stopping => {
+            let path = data_dir::default_data_dir()?;
+            if !path.try_exists()? {
+                return Ok(());
+            }
+            path
+        }
+        _ => return Err(super::invalid()),
+    };
     let ensure = command == "resident-connect";
     let startup_timeout = match args.next() {
         None => Duration::from_secs(30),
@@ -32,7 +45,6 @@ pub(in super::super) fn run(
     if !dir.is_absolute() || args.next().is_some() {
         return Err(super::invalid());
     }
-    let stopping = command == "resident-stop";
     if !stopping && !stdout_pipe()? {
         return Err(io::Error::other(
             "resident credentials require a private stdout pipe",

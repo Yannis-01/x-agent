@@ -385,7 +385,7 @@ fn print_usage(sdk_mode: bool) {
     println!("{}", session_recovery::USAGE);
     println!("{}", service_definition::USAGE);
     println!("{}", service_manager::USAGE);
-    println!("codeagent-core resident-stop --data-dir <absolute-path>");
+    println!("codeagent-core resident-stop [--data-dir <absolute-path>]");
 }
 
 async fn run_service(options: Options, sdk_mode: bool, resident_mode: bool) -> io::Result<()> {
