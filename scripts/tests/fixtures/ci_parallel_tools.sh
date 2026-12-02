@@ -15,7 +15,11 @@ barrier() {
 case "${0##*/}" in
     runWithLog) shift 3; exec "$@" ;;
     saveReport) cat > "$STATE/report" ;;
-    saveDist) find "$@" -type f -print > "$STATE/dist" ;;
+    saveDist)
+        [[ ! -e "$STATE/saveDist.fail" ]] || exit 53
+        find "$@" -type f -print > "$STATE/dist"
+        echo saved >> "$STATE/saveDist.calls"
+        ;;
     saveLogs)
         for path in "$@"; do
             if [[ -f "$path" ]]; then cp -- "$path" "$STATE/"; fi

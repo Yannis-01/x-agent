@@ -33,9 +33,35 @@ def stop_workers(processes):
         proc.wait()
 
 
+def cache_paths(directory):
+    # Cargo needs both its destination and every symlink used to reach it.
+    paths = {directory.resolve()}
+    pending = [directory.absolute()]
+    while pending:
+        path = pending.pop()
+        for entry in (path, *path.parents):
+            if entry.is_symlink():
+                link = entry.parent.resolve() / entry.name
+                if link not in paths:
+                    paths.add(link)
+                    pending.append(link.parent / os.readlink(link))
+    return paths
+
+
 def main():
     requested, temp, release_script, gate_script = sys.argv[1:]
     temp = Path(temp).resolve()
+    gate_output = Path(os.environ["GATE_OUT_DIR"]).absolute()
+    # rm may unlink the final symlink itself, and BotGate writes to the output.
+    gate_paths = {gate_output.parent.resolve() / gate_output.name, gate_output.resolve()}
+    cargo_target = Path(os.environ.get("CARGO_TARGET_DIR") or "target")
+    for directory in (cargo_target, *(cargo_target / name for name in PLATFORMS)):
+        for cache in cache_paths(directory):
+            for gate in gate_paths:
+                if gate == cache or gate in cache.parents or cache in gate.parents:
+                    print(f"BotGate output {gate} overlaps Cargo target {cache}", file=sys.stderr)
+                    return 2
+
     cpus = len(os.sched_getaffinity(0))
     jobs = cpus if requested == "default" else int(requested)
     if jobs < 0:
@@ -58,7 +84,11 @@ def main():
     env = {**os.environ, "CARGO_MAKEFLAGS": flags, "MAKEFLAGS": flags}
     env.pop("CARGO_BUILD_JOBS", None)  # Explicit per-process limits override the shared budget.
 
+    commands = {platform: ["bash", release_script, platform, temp] for platform in PLATFORMS}
+    commands["botgate"] = ["bash", gate_script, temp]
+    commands["saveDist"] = ["saveDist", *(temp / "dist" / platform for platform in PLATFORMS)]
     pending = [*PLATFORMS, "botgate"]
+    releases_remaining = len(PLATFORMS)
     active = {}
     # GNU jobserver clients receive one implicit slot from their launcher.
     # Reserve a slot per running branch, publishing any spare slots to the FIFO.
@@ -76,14 +106,12 @@ def main():
                     return cancelled
                 while slots and pending:
                     name = pending.pop(0)
-                    if name == "botgate":
-                        cmd = ["bash", gate_script, str(temp)]
-                        output = gate_log
-                    else:
-                        cmd = ["bash", release_script, name, str(temp)]
-                        output = None
+                    output = gate_log if name == "botgate" else None
+                    # Separate groups let stop_workers terminate each branch and its children.
+                    # A SIGKILL to the script's group alone would leave those branches alive.
+                    # Jenkins force-cancels the outer bwrap sandbox; its PID namespace reaps them all.
                     active[name] = subprocess.Popen(
-                        cmd, env=env, stdout=output, stderr=subprocess.STDOUT, start_new_session=True
+                        commands[name], env=env, stdout=output, stderr=subprocess.STDOUT, start_new_session=True
                     )
                     slots -= 1
                 for name, proc in list(active.items()):
@@ -98,6 +126,11 @@ def main():
                         (temp / "gate.worker").write_text(f"{rc}\n")
                     elif rc:
                         return rc
+                    elif name in PLATFORMS:
+                        releases_remaining -= 1
+                        if releases_remaining == 0:
+                            # Stage all platforms even when BotGate is still running or waiting for a slot.
+                            pending.insert(0, "saveDist")
                     del active[name]
                     # Start a pending branch in this slot, or let the remaining
                     # Cargo processes borrow it immediately for their next unit.

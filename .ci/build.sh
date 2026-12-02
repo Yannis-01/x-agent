@@ -112,7 +112,6 @@ wait "$runner_pid" || runner_rc=$?
 runner_pid=
 if (( runner_rc )); then exit "$runner_rc"; fi
 
-saveDist "$parallel_dir/dist/linux-x86_64" "$parallel_dir/dist/linux-arm64" "$parallel_dir/dist/windows-x86_64"
 read -r worker_rc < "$parallel_dir/gate.worker"
 
 cat "$parallel_dir/botgate-console.log"
