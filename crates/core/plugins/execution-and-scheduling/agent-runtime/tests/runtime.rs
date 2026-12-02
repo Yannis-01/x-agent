@@ -1,7 +1,7 @@
 //! 通过可控制完成时机的 Loop 句柄验证调度、代次隔离和终态交付。
 
-use codeagent_plugin_agent_runtime::AgentRuntime;
-use codeagent_plugin_agent_runtime::{DefaultLoopFactory, v2::runtime::PersistentTurnSettlement};
+use codeagent_plugin_agent_runtime::{AgentHandle, AgentRuntime};
+use codeagent_plugin_agent_runtime::{DefaultLoopFactory, v2::runtime::PersistentTurnReport};
 use core_contracts::{SessionId, execution_and_scheduling::*};
 use core_services::execution_and_scheduling::*;
 
@@ -13,6 +13,25 @@ fn request(session: &str, text: &str) -> RunAgentRequest {
     )
 }
 
+/// 轮询实例快照直到满足条件；超时报告最后一次观测。
+async fn wait_for_snapshot(
+    handle: &AgentHandle,
+    predicate: impl Fn(&AgentSnapshot) -> bool,
+) -> AgentSnapshot {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let snapshot = handle.status();
+        if predicate(&snapshot) {
+            return snapshot;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "snapshot condition was not reached: {snapshot:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+}
+
 /// SQLite 标识按原值区分，达到容量时可回收空闲持久代次。
 #[tokio::test]
 async fn persistent_slots_keep_exact_ids_and_recycle_an_idle_generation() {
@@ -22,14 +41,14 @@ async fn persistent_slots_keep_exact_ids_and_recycle_an_idle_generation() {
             ..Default::default()
         },
         DefaultLoopFactory::default(),
-        InMemorySession::default(),
+        InMemorySessionDelegate::default(),
     )
     .unwrap();
     let spaced = SessionId::from(" session ");
     let plain = SessionId::from("session");
     let complete = async |_| {
         (
-            PersistentTurnSettlement {
+            PersistentTurnReport {
                 outcome: LoopOutcome::Completed,
                 reply: Some("reply".into()),
                 usage: UsageSummary::default(),
@@ -41,22 +60,77 @@ async fn persistent_slots_keep_exact_ids_and_recycle_an_idle_generation() {
         .run_persistent_turn(spaced.clone(), "first".into(), complete)
         .await
         .unwrap();
-    let first = runtime.persistent_agent(&spaced).unwrap();
+    let first = runtime.persistent_handle(&spaced).unwrap();
     assert_eq!(first.identity().session_id, spaced);
-    assert!(runtime.persistent_agent(&plain).is_none());
+    assert!(runtime.persistent_handle(&plain).is_none());
 
     runtime
         .run_persistent_turn(plain.clone(), "second".into(), complete)
         .await
         .unwrap();
-    let second = runtime.persistent_agent(&plain).unwrap();
+    let second = runtime.persistent_handle(&plain).unwrap();
     assert_ne!(
         first.identity().agent_instance_id,
         second.identity().agent_instance_id
     );
-    assert!(runtime.persistent_agent(&spaced).is_none());
+    assert!(runtime.persistent_handle(&spaced).is_none());
     assert_eq!(first.status().status, AgentStatus::Disposed);
     runtime.shutdown(ShutdownMode::Graceful).await.unwrap();
+}
+
+/// 宿主执行的 Run 没有 Loop 句柄可轮询，关闭必须在受理门禁内直接登记观测到的中断。
+#[tokio::test]
+async fn shutdown_marks_a_hosted_run_disposing_and_interrupting() {
+    let runtime = Arc::new(AgentRuntime::default());
+    let session = SessionId::from("hosted");
+    let (started, started_rx) = oneshot::channel::<()>();
+    let (release, release_rx) = oneshot::channel::<()>();
+    let hosted_run = {
+        let runtime = runtime.clone();
+        let session = session.clone();
+        tokio::spawn(async move {
+            runtime
+                .run_persistent_turn(session, "turn".into(), async move |_cancellation| {
+                    started.send(()).ok();
+                    let _ = release_rx.await;
+                    (
+                        PersistentTurnReport {
+                            outcome: LoopOutcome::Completed,
+                            reply: Some("reply".into()),
+                            usage: UsageSummary::default(),
+                        },
+                        (),
+                    )
+                })
+                .await
+        })
+    };
+    started_rx.await.unwrap();
+    let handle = runtime.persistent_handle(&session).unwrap();
+    let running = wait_for_snapshot(&handle, |snapshot| {
+        snapshot.status == AgentStatus::Running && snapshot.loop_status == Some(LoopStatus::Running)
+    })
+    .await;
+    assert!(!running.abort_requested);
+    assert!(running.active_run.is_some());
+
+    let shutdown = {
+        let runtime = runtime.clone();
+        tokio::spawn(async move { runtime.shutdown(ShutdownMode::AbortActive).await })
+    };
+    let disposing = wait_for_snapshot(&handle, |snapshot| {
+        snapshot.status == AgentStatus::Disposing
+            && snapshot.loop_status == Some(LoopStatus::Interrupting)
+    })
+    .await;
+    assert!(
+        !disposing.abort_requested,
+        "shutdown must not fabricate an abort request"
+    );
+
+    release.send(()).unwrap();
+    hosted_run.await.unwrap().unwrap();
+    shutdown.await.unwrap().unwrap();
 }
 
 /// 旧句柄应能领取已结算报告，且无法取消同会话的新代次。
@@ -82,16 +156,17 @@ async fn run_is_waitable_after_disposal_and_new_generation_is_distinct() {
         AgentError::RuntimeClosed
     );
 }
-use codeagent_plugin_agent_runtime::InMemorySession;
+use codeagent_plugin_agent_runtime::InMemorySessionDelegate;
 use std::sync::{
     Arc,
-    atomic::{AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use tokio::sync::{mpsc, oneshot};
 
 struct Driver {
     input: LoopInput,
     aborts: Arc<AtomicUsize>,
+    interrupting: Arc<AtomicBool>,
     reply: oneshot::Sender<LoopReport>,
 }
 impl Driver {
@@ -115,6 +190,7 @@ struct Controlled {
     input: LoopInput,
     tx: mpsc::UnboundedSender<Driver>,
     aborts: Arc<AtomicUsize>,
+    interrupting: Arc<AtomicBool>,
 }
 impl LoopFactory for Factory {
     type Handle = Controlled;
@@ -128,6 +204,7 @@ impl LoopFactory for Factory {
             input,
             tx: self.0.clone(),
             aborts: Arc::default(),
+            interrupting: Arc::new(AtomicBool::new(false)),
         })
     }
 }
@@ -136,7 +213,7 @@ impl LoopHandle for Controlled {
         &self.input.run_id
     }
     fn status(&self) -> LoopStatus {
-        if self.input.cancellation.is_cancelled() {
+        if self.interrupting.load(Ordering::SeqCst) || self.input.cancellation.is_cancelled() {
             LoopStatus::Interrupting
         } else {
             LoopStatus::Running
@@ -153,6 +230,7 @@ impl LoopHandle for Controlled {
             .send(Driver {
                 input: self.input.clone(),
                 aborts: self.aborts.clone(),
+                interrupting: self.interrupting.clone(),
                 reply,
             })
             .ok()
@@ -164,14 +242,92 @@ impl LoopHandle for Controlled {
 fn controlled(
     config: RuntimeConfig,
 ) -> (
-    AgentRuntime<Factory, InMemorySession>,
+    AgentRuntime<Factory, InMemorySessionDelegate>,
     mpsc::UnboundedReceiver<Driver>,
 ) {
     let (tx, rx) = mpsc::unbounded_channel();
     (
-        AgentRuntime::new(config, Factory(tx), InMemorySession::default()).unwrap(),
+        AgentRuntime::new(config, Factory(tx), InMemorySessionDelegate::default()).unwrap(),
         rx,
     )
+}
+
+/// Loop 自中断（未经 abort）也应从实时句柄进入快照与订阅流。
+#[tokio::test]
+async fn loop_interrupting_is_visible_in_status_and_subscription_without_abort() {
+    let (runtime, mut calls) = controlled(RuntimeConfig::default());
+    let receipt = runtime.run_agent(request("s", "status")).await.unwrap();
+    let handle = runtime.get(&"s".into()).unwrap();
+    let driver = calls.recv().await.unwrap();
+    let mut updates = handle.subscribe_status();
+
+    driver.interrupting.store(true, Ordering::SeqCst);
+    let snapshot = handle.status();
+    assert_eq!(snapshot.status, AgentStatus::Interrupting);
+    assert_eq!(snapshot.loop_status, Some(LoopStatus::Interrupting));
+    assert!(
+        !snapshot.abort_requested,
+        "Interrupting must come from observation, not an abort request"
+    );
+
+    tokio::time::timeout(std::time::Duration::from_secs(1), updates.changed())
+        .await
+        .expect("watch must observe the refreshed loop status")
+        .expect("watch sender must stay alive");
+    let published = updates.borrow().clone();
+    assert_eq!(published.status, AgentStatus::Interrupting);
+    assert_eq!(published.loop_status, Some(LoopStatus::Interrupting));
+    assert!(
+        !published.abort_requested,
+        "the published snapshot must also be observation-driven"
+    );
+
+    driver.complete();
+    handle.wait(receipt.submission_id).await.unwrap();
+    runtime.shutdown(ShutdownMode::Graceful).await.unwrap();
+}
+
+/// 状态未变化时重复读取快照不推进版本；真实变化只发布一次。
+#[tokio::test]
+async fn status_reads_do_not_advance_version_until_the_loop_status_changes() {
+    let (runtime, mut calls) = controlled(RuntimeConfig::default());
+    let receipt = runtime.run_agent(request("s", "version")).await.unwrap();
+    let handle = runtime.get(&"s".into()).unwrap();
+    let driver = calls.recv().await.unwrap();
+    let updates = handle.subscribe_status();
+
+    let first = handle.status();
+    assert_eq!(first.status, AgentStatus::Running);
+    assert_eq!(first.loop_status, Some(LoopStatus::Running));
+    let second = handle.status();
+    assert_eq!(
+        second.version, first.version,
+        "a stable read must not republish"
+    );
+    assert_eq!(second.status, first.status);
+    assert_eq!(second.loop_status, first.loop_status);
+    assert_eq!(updates.borrow().clone(), first);
+
+    driver.interrupting.store(true, Ordering::SeqCst);
+    let observed = handle.status();
+    assert_eq!(observed.status, AgentStatus::Interrupting);
+    assert_eq!(observed.loop_status, Some(LoopStatus::Interrupting));
+    assert_eq!(
+        observed.version,
+        first.version + 1,
+        "a real observation change must publish exactly once"
+    );
+    assert_eq!(updates.borrow().clone(), observed);
+
+    let stable = handle.status();
+    assert_eq!(stable.version, observed.version);
+    assert_eq!(stable.status, observed.status);
+    assert_eq!(stable.loop_status, observed.loop_status);
+    assert_eq!(updates.borrow().clone(), stable);
+
+    driver.complete();
+    handle.wait(receipt.submission_id).await.unwrap();
+    runtime.shutdown(ShutdownMode::Graceful).await.unwrap();
 }
 
 /// 让多个会话同时持有活动 Run，核对会话内 FIFO 与取消隔离。

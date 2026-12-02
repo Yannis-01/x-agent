@@ -69,6 +69,28 @@ pub struct TurnResponse {
     pub state_version: i64,
 }
 
+/// 前端 prompt 提交；会话标识取自 URL 路径。
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PromptAsyncRequest {
+    pub prompt: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+}
+
+/// 立即受理回执。state 为 started 或 queued，标识用于后续等待终态。
+#[derive(Deserialize, Serialize)]
+pub struct PromptAsyncReceipt {
+    pub session_id: String,
+    pub submission_id: String,
+    pub instance_id: String,
+    pub state: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub queue_position: Option<usize>,
+}
+
 /// 公共错误以稳定的 code 供客户端分流，detail 用于向用户展示问题。
 #[derive(Serialize)]
 pub struct ErrorResponse {

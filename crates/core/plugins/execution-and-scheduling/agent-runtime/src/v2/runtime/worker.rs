@@ -1,63 +1,73 @@
 //! 每个实例拥有一个 worker。它负责取出活动输入、等待 Loop 和结算 FIFO 队列。
 
+use super::instance::{InstanceLifecycle, RunStage};
 use super::*;
 use std::sync::Weak;
 use tokio::sync::Notify;
 
 /// 空闲时通过弱引用等待唤醒，运行时独占该输入；每次 Loop 的 panic 由子任务边界捕获。
-pub(super) async fn work<F: LoopFactory + 'static>(
-    instance: Weak<Instance<F::Handle>>,
-    wake: Arc<Notify>,
-    factory: Arc<F>,
-    conversation: Option<ConversationHistory>,
+pub(super) async fn run_worker<F: LoopFactory + 'static>(
+    instance: Weak<AgentInstance<F::Handle>>,
+    worker_wakeup: Arc<Notify>,
+    loop_factory: Arc<F>,
+    conversation_history: Option<ConversationHistory>,
 ) where
     F::Handle: 'static,
 {
     loop {
-        wake.notified().await;
+        worker_wakeup.notified().await;
         loop {
-            let Some(instance) = instance.upgrade() else {
+            let Some(agent_instance) = instance.upgrade() else {
                 return;
             };
-            let (input, scoped) = {
-                let mut state = instance.state.lock().unwrap();
-                let closing = state.closing;
-                let Some(active) = state.active.as_mut() else {
-                    if closing { return } else { break }
+            let (input, host_dispatch) = {
+                let mut state = agent_instance.state.lock().unwrap();
+                let lifecycle = state.lifecycle;
+                let Some(active_run) = state.active_run.as_mut() else {
+                    if lifecycle == InstanceLifecycle::Active {
+                        break;
+                    } else {
+                        return;
+                    }
                 };
-                let identity = &instance.context.identity;
+                let identity = &agent_instance.agent_context.identity;
                 let input = LoopInput {
                     runtime_id: identity.runtime_id.clone(),
                     session_id: identity.session_id.clone(),
                     agent_instance_id: identity.agent_instance_id.clone(),
-                    submission_id: active.submission.clone(),
-                    run_id: active.run.clone(),
-                    prompt: active
-                        .prompt
+                    submission_id: active_run.submission_id.clone(),
+                    run_id: active_run.run_id.clone(),
+                    prompt: active_run
+                        .pending_prompt
                         .take()
                         .expect("single worker owns each prompt"),
-                    cancellation: active.cancellation.clone(),
-                    agent_context: instance.context.clone(),
+                    cancellation: active_run.cancellation_token.clone(),
+                    agent_context: agent_instance.agent_context.clone(),
                 };
-                (input, active.scoped.take())
+                (input, active_run.host_dispatch.take())
             };
-            let dialogue = conversation
+            let dialogue = conversation_history
                 .as_ref()
-                .filter(|_| scoped.is_none())
+                .filter(|_| host_dispatch.is_none())
                 .map(|history| (history, input.prompt.text.clone()));
-            let task = tokio::spawn(execute(instance.clone(), factory.clone(), input, scoped));
+            let task = tokio::spawn(execute_run(
+                agent_instance.clone(),
+                loop_factory.clone(),
+                input,
+                host_dispatch,
+            ));
             let result = task.await.unwrap_or(Err(AgentError::WorkerFaulted));
-            settle(&instance, result, dialogue);
+            settle_run(&agent_instance, result, dialogue);
         }
     }
 }
 
 /// 创建前后分别校验取消状态，发布句柄后才开始驱动 Loop。
-async fn execute<F: LoopFactory + 'static>(
-    instance: Arc<Instance<F::Handle>>,
-    factory: Arc<F>,
+async fn execute_run<F: LoopFactory + 'static>(
+    agent_instance: Arc<AgentInstance<F::Handle>>,
+    loop_factory: Arc<F>,
     input: LoopInput,
-    scoped: Option<ScopedDispatch>,
+    host_dispatch: Option<HostedRunDispatch>,
 ) -> Result<Option<LoopReport>, AgentError>
 where
     F::Handle: 'static,
@@ -65,58 +75,67 @@ where
     if input.cancellation.is_cancelled() {
         return Ok(None);
     }
-    if let Some(dispatch) = scoped {
+    if let Some(dispatch) = host_dispatch {
         // 通道在开始前关闭表示调用方已离开；开始后丢失报告须隔离实例和待执行副作用。
         let (finish, report) = oneshot::channel();
         {
-            let mut state = instance.state.lock().unwrap();
+            let mut state = agent_instance.state.lock().unwrap();
             if input.cancellation.is_cancelled() || dispatch.send((input, finish)).is_err() {
                 return Ok(None);
             }
-            state
-                .active
-                .as_mut()
-                .expect("worker owns active run")
-                .scoped_running = true;
-            instance.publish(&mut state);
+            let active_run = state.active_run.as_mut().expect("worker owns active run");
+            // 宿主执行入口已经接管 Run，句柄不可观察，但阶段与状态仍须推进。
+            active_run.stage = RunStage::Running;
+            active_run.observed_loop_status = Some(LoopStatus::Running);
+            agent_instance.publish_snapshot(&mut state);
         }
         return report
             .await
             .map(Some)
             .map_err(|_| AgentError::WorkerFaulted);
     }
-    let handle = Arc::new(
-        factory
+    let loop_handle = Arc::new(
+        loop_factory
             .create(input)
             .map_err(|_| AgentError::LoopCreateFailed)?,
     );
+    let observed_status = loop_handle.status();
     {
-        let mut state = instance.state.lock().unwrap();
-        let active = state.active.as_mut().expect("worker owns active run");
-        if active.cancellation.is_cancelled() {
+        let mut state = agent_instance.state.lock().unwrap();
+        let active_run = state.active_run.as_mut().expect("worker owns active run");
+        if active_run.cancellation_token.is_cancelled() {
             return Ok(None);
         }
-        active.handle = Some(handle.clone());
-        instance.publish(&mut state);
+        active_run.stage = RunStage::Running;
+        active_run.loop_handle = Some(loop_handle.clone());
+        active_run.observed_loop_status = Some(observed_status);
+        agent_instance.publish_snapshot(&mut state);
     }
-    Ok(Some(handle.run().await))
+    Ok(Some(loop_handle.run().await))
 }
 
 /// 核对报告的全部身份及清理结果，在一次加锁内交付终态并决定是否启动队首。
-fn settle<H: LoopHandle + 'static>(
-    instance: &Instance<H>,
+fn settle_run<H: LoopHandle + 'static>(
+    agent_instance: &AgentInstance<H>,
     result: Result<Option<LoopReport>, AgentError>,
     dialogue: Option<(&ConversationHistory, String)>,
 ) {
-    let mut state = instance.state.lock().unwrap();
-    let active = state.active.take().expect("only worker settles active run");
-    let identity = &instance.context.identity;
+    let mut state = agent_instance.state.lock().unwrap();
+    // 结算前先推进阶段：run() 已返回但终态尚未交付。
+    if let Some(active_run) = state.active_run.as_mut() {
+        active_run.stage = RunStage::Finishing;
+    }
+    let active_run = state
+        .active_run
+        .take()
+        .expect("only worker settles active run");
+    let identity = &agent_instance.agent_context.identity;
     let mut errors = Vec::new();
     let outcome = match result {
         Ok(None) => SubmissionOutcome::CancelledBeforeStart,
         Ok(Some(report))
-            if report.run_id == active.run
-                && report.submission_id == active.submission
+            if report.run_id == active_run.run_id
+                && report.submission_id == active_run.submission_id
                 && report.runtime_id == identity.runtime_id
                 && report.session_id == identity.session_id
                 && report.agent_instance_id == identity.agent_instance_id =>
@@ -165,22 +184,22 @@ fn settle<H: LoopHandle + 'static>(
         }
         _ => None,
     };
-    instance.record(
+    agent_instance.record_settlement(
         &mut state,
         SubmissionReport {
-            submission_id: active.submission,
-            run_id: Some(active.run),
+            submission_id: active_run.submission_id,
+            run_id: Some(active_run.run_id),
             outcome,
-            abort_requested: active.abort_requested,
+            abort_requested: active_run.abort_requested,
             errors,
         },
     );
     if state.fault.is_some() {
-        instance.drain_queue(&mut state, NotProcessedReason::Faulted);
+        agent_instance.settle_pending_inputs(&mut state, NotProcessedReason::Faulted);
     } else if let Some(reason) = failed {
-        instance.drain_queue(&mut state, reason);
-    } else if let Some(next) = state.queue.pop_front() {
-        instance.start(&mut state, next);
+        agent_instance.settle_pending_inputs(&mut state, reason);
+    } else if let Some(next_input) = state.pending_inputs.pop_front() {
+        agent_instance.begin_run(&mut state, next_input);
     }
-    instance.publish(&mut state);
+    agent_instance.publish_snapshot(&mut state);
 }

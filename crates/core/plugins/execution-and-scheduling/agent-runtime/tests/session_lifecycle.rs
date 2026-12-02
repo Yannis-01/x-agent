@@ -6,10 +6,16 @@ use core_services::execution_and_scheduling::*;
 use futures_util::poll;
 use std::{
     future::{Future, pending},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
     time::Duration,
 };
-use tokio::time::timeout;
+use tokio::{
+    sync::{mpsc, oneshot},
+    time::timeout,
+};
 
 /// 只挂起第一次查询，使下一代创建请求可以继续。
 #[derive(Default)]
@@ -138,4 +144,83 @@ async fn dropping_the_creation_request_releases_the_reservation_for_retry() {
     promptly(runtime.shutdown(ShutdownMode::Graceful))
         .await
         .unwrap();
+}
+
+/// First query succeeds; the second blocks so the test can dispose the live
+/// instance while a follow-up request is waiting inside session preparation.
+struct BlockSecondQuery {
+    queries: AtomicUsize,
+    started: mpsc::UnboundedSender<()>,
+    release: Mutex<Option<oneshot::Receiver<()>>>,
+}
+
+impl SessionDelegate for BlockSecondQuery {
+    async fn query_session(
+        &self,
+        input: SessionQueryInput,
+    ) -> Result<Option<SessionData>, SessionDelegateError> {
+        if self.queries.fetch_add(1, Ordering::SeqCst) == 1 {
+            self.started.send(()).unwrap();
+            let release = self
+                .release
+                .lock()
+                .unwrap()
+                .take()
+                .expect("test installs one release signal");
+            let _ = release.await;
+        }
+        Ok(Some(SessionData {
+            session_id: input.session_id,
+            exists: true,
+            in_memory: true,
+        }))
+    }
+
+    async fn resume_session(
+        &self,
+        _: SessionResumeInput,
+    ) -> Result<SessionData, SessionDelegateError> {
+        panic!("in-memory session is already available")
+    }
+
+    async fn create_session(
+        &self,
+        _: SessionCreateInput,
+    ) -> Result<SessionData, SessionDelegateError> {
+        panic!("in-memory session already exists")
+    }
+}
+
+#[tokio::test]
+async fn dispose_during_live_session_query_returns_closed_not_stale() {
+    let (started, mut started_rx) = mpsc::unbounded_channel();
+    let (release, release_rx) = oneshot::channel();
+    let sessions = BlockSecondQuery {
+        queries: AtomicUsize::new(0),
+        started,
+        release: Mutex::new(Some(release_rx)),
+    };
+    let runtime = AgentRuntime::new(
+        RuntimeConfig::default(),
+        DefaultLoopFactory::default(),
+        sessions,
+    )
+    .unwrap();
+
+    let _first = promptly(runtime.run_agent(request())).await.unwrap();
+    let handle = runtime.get(&"s".into()).unwrap();
+    let mut second = Box::pin(runtime.run_agent(request()));
+
+    tokio::select! {
+        _ = started_rx.recv() => {}
+        result = &mut second => panic!("second request finished before the blocked query: {result:?}"),
+    }
+
+    promptly(handle.dispose()).await.unwrap();
+    release.send(()).unwrap();
+    let error = promptly(second).await.unwrap_err();
+    assert!(
+        matches!(error, AgentError::Disposed | AgentError::Closing),
+        "expected a closed-state error, got {error:?}"
+    );
 }

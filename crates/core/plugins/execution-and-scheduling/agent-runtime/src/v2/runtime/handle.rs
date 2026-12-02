@@ -5,42 +5,47 @@ use std::sync::Weak;
 
 /// 控制指向固定代次；即使同一会话重建，也不会误取消新实例。
 pub struct AgentHandle<H: LoopHandle = <DefaultLoopFactory as LoopFactory>::Handle> {
-    instance: Arc<Instance<H>>,
-    registry: Weak<Mutex<Registry<H>>>,
+    agent_instance: Arc<AgentInstance<H>>,
+    registry_handle: Weak<Mutex<AgentRegistry<H>>>,
 }
 impl<H: LoopHandle> Clone for AgentHandle<H> {
     fn clone(&self) -> Self {
         Self {
-            instance: self.instance.clone(),
-            registry: self.registry.clone(),
+            agent_instance: self.agent_instance.clone(),
+            registry_handle: self.registry_handle.clone(),
         }
     }
 }
 impl<H: LoopHandle + 'static> AgentHandle<H> {
-    pub(super) fn new(instance: Arc<Instance<H>>, registry: &Directory<H>) -> Self {
+    pub(super) fn new(
+        agent_instance: Arc<AgentInstance<H>>,
+        registry_handle: &AgentRegistryHandle<H>,
+    ) -> Self {
         Self {
-            instance,
-            registry: Arc::downgrade(registry),
+            agent_instance,
+            registry_handle: Arc::downgrade(registry_handle),
         }
     }
     /// 返回获取句柄时绑定的实例身份。
     pub fn identity(&self) -> &AgentIdentity {
-        &self.instance.context.identity
+        &self.agent_instance.agent_context.identity
     }
     /// 读取此代次的实例快照及活动 Loop 的实时状态。
     pub fn status(&self) -> AgentSnapshot {
-        self.instance.snapshot()
+        self.agent_instance.snapshot()
     }
     /// 订阅最新快照，watch 允许合并中间状态。
     pub fn subscribe_status(&self) -> watch::Receiver<AgentSnapshot> {
-        self.instance.updates.subscribe()
+        self.agent_instance.snapshot_updates.subscribe()
     }
     /// 控制操作前比较实例引用，区分已释放与已被新代次替换的情况。
-    fn verify_generation(&self) -> Result<(), AgentError> {
-        if let Some(registry) = self.registry.upgrade() {
-            let registry = registry.lock().unwrap();
-            match registry.entries.get(&self.instance.slot) {
-                Some(Entry::Live(i)) if Arc::ptr_eq(i, &self.instance) => return Ok(()),
+    fn verify_current_generation(&self) -> Result<(), AgentError> {
+        if let Some(registry_handle) = self.registry_handle.upgrade() {
+            let registry = registry_handle.lock().unwrap();
+            match registry.entries.get(&self.agent_instance.session_lane) {
+                Some(AgentEntry::Live(current)) if Arc::ptr_eq(current, &self.agent_instance) => {
+                    return Ok(());
+                }
                 Some(_) => return Err(AgentError::StaleInstance),
                 None => {}
             }
@@ -49,30 +54,31 @@ impl<H: LoopHandle + 'static> AgentHandle<H> {
     }
     /// 取消此代次正在运行的一项，已排队输入保留。
     pub async fn abort(&self) -> Result<AbortReceipt, AgentError> {
-        self.verify_generation()?;
-        self.instance.request_abort(None)
+        self.verify_current_generation()?;
+        self.agent_instance.request_abort(None)
     }
     /// 只取消指定 Run，目标已切换时返回 StaleRun。
     pub async fn abort_run(&self, run_id: RunId) -> Result<AbortReceipt, AgentError> {
-        self.verify_generation()?;
-        self.instance.request_abort(Some(&run_id))
+        self.verify_current_generation()?;
+        self.agent_instance.request_abort(Some(&run_id))
     }
     /// 停止受理、取消活动及排队工作，worker 退出后移除属于本代次的映射。
     pub async fn dispose(&self) -> Result<(), AgentError> {
-        match self.verify_generation() {
+        match self.verify_current_generation() {
             Ok(()) => {}
             Err(AgentError::Disposed) if self.status().status == AgentStatus::Disposed => {
                 return Ok(());
             }
-            Err(e) => return Err(e),
+            Err(error) => return Err(error),
         }
-        self.instance.begin_close(ShutdownMode::AbortActive);
-        self.instance.join().await?;
-        if let Some(registry) = self.registry.upgrade() {
-            let mut registry = registry.lock().unwrap();
-            if matches!(registry.entries.get(&self.instance.slot),Some(Entry::Live(i)) if Arc::ptr_eq(i,&self.instance))
+        self.agent_instance
+            .begin_shutdown(ShutdownMode::AbortActive);
+        self.agent_instance.join_worker().await?;
+        if let Some(registry_handle) = self.registry_handle.upgrade() {
+            let mut registry = registry_handle.lock().unwrap();
+            if matches!(registry.entries.get(&self.agent_instance.session_lane), Some(AgentEntry::Live(current)) if Arc::ptr_eq(current,&self.agent_instance))
             {
-                registry.entries.remove(&self.instance.slot);
+                registry.entries.remove(&self.agent_instance.session_lane);
             }
         }
         Ok(())
@@ -93,11 +99,11 @@ impl<H: LoopHandle + 'static> AgentHandle<H> {
     }
     /// 根据受理回执等待输入终态，包含未进入 Loop 的输入。
     pub async fn wait(&self, id: SubmissionId) -> Result<SubmissionReport, AgentError> {
-        self.wait_report(Key::Submission(id)).await
+        self.await_report(ReportKey::Submission(id)).await
     }
     /// 根据已分配的 RunId 获取执行报告，启动失败以调度错误返回。
     pub async fn wait_run(&self, id: RunId) -> Result<RunReport, AgentError> {
-        let report = self.wait_report(Key::Run(id)).await?;
+        let report = self.await_report(ReportKey::Run(id)).await?;
         match report.outcome {
             SubmissionOutcome::Executed(run) => Ok(run),
             SubmissionOutcome::CancelledBeforeStart => Err(AgentError::CancelledBeforeStart),
@@ -109,43 +115,58 @@ impl<H: LoopHandle + 'static> AgentHandle<H> {
         }
     }
     /// 在同一临界区查询历史并订阅未完成输入，避免结算发生在两者之间。
-    async fn wait_report(&self, key: Key) -> Result<SubmissionReport, AgentError> {
+    async fn await_report(&self, key: ReportKey) -> Result<SubmissionReport, AgentError> {
         let mut terminal = {
-            let mut state = self.instance.state.lock().unwrap();
-            self.instance.prune(&mut state);
-            if let Some((_, report)) = state.history.iter().find(|(_, r)| key.matches(r)) {
+            let mut state = self.agent_instance.state.lock().unwrap();
+            self.agent_instance.prune_expired_reports(&mut state);
+            if let Some((_, report)) = state
+                .settled_reports
+                .iter()
+                .find(|(_, report)| key.matches(report))
+            {
                 return Ok(report.clone());
             }
-            let submission = match &key {
-                Key::Submission(id)
-                    if state.queue.iter().any(|q| &q.id == id)
-                        || state.active.as_ref().is_some_and(|a| &a.submission == id) =>
+            let submission_id = match &key {
+                ReportKey::Submission(id)
+                    if state
+                        .pending_inputs
+                        .iter()
+                        .any(|input| &input.submission_id == id)
+                        || state
+                            .active_run
+                            .as_ref()
+                            .is_some_and(|run| &run.submission_id == id) =>
                 {
                     Some(id.clone())
                 }
-                Key::Submission(_) => None,
-                Key::Run(id) => state
-                    .active
+                ReportKey::Submission(_) => None,
+                ReportKey::Run(id) => state
+                    .active_run
                     .as_ref()
-                    .filter(|a| &a.run == id)
-                    .map(|a| a.submission.clone()),
+                    .filter(|run| &run.run_id == id)
+                    .map(|run| run.submission_id.clone()),
             };
-            if let Some(id) = submission {
+            if let Some(submission_id) = submission_id {
                 state
-                    .waiters
-                    .entry(id)
+                    .report_waiters
+                    .entry(submission_id)
                     .or_insert_with(|| watch::channel(None).0)
                     .subscribe()
             } else {
-                let (id, kind, max) = match &key {
-                    Key::Submission(id) => (id.as_str(), 's', state.submissions),
-                    Key::Run(id) => (id.as_str(), 'r', state.runs),
+                let (id, kind, issued_max) = match &key {
+                    ReportKey::Submission(id) => (id.as_str(), 's', state.next_submission_seq),
+                    ReportKey::Run(id) => (id.as_str(), 'r', state.next_run_seq),
                 };
                 let prefix = format!("{}-{kind}", self.identity().agent_instance_id);
                 let issued = id
                     .strip_prefix(&prefix)
-                    .and_then(|s| s.parse::<u64>().ok().filter(|n| s == n.to_string()))
-                    .is_some_and(|n| n > 0 && n <= max);
+                    .and_then(|suffix| {
+                        suffix
+                            .parse::<u64>()
+                            .ok()
+                            .filter(|issued| suffix == issued.to_string())
+                    })
+                    .is_some_and(|issued| issued > 0 && issued <= issued_max);
                 return Err(if issued {
                     AgentError::ReportExpired
                 } else {
@@ -161,11 +182,11 @@ impl<H: LoopHandle + 'static> AgentHandle<H> {
         result.ok_or(AgentError::WorkerFaulted)
     }
 }
-enum Key {
+enum ReportKey {
     Submission(SubmissionId),
     Run(RunId),
 }
-impl Key {
+impl ReportKey {
     fn matches(&self, report: &SubmissionReport) -> bool {
         match self {
             Self::Submission(id) => id == &report.submission_id,

@@ -846,7 +846,7 @@ async fn live_local_service_completes_a_turn_with_the_configured_loopback_model(
     timeout(Duration::from_secs(5), entered_model.notified())
         .await
         .unwrap();
-    let handle = agent_runtime.persistent_agent(&"model".into()).unwrap();
+    let handle = agent_runtime.persistent_handle(&"model".into()).unwrap();
     let run_id = handle.status().active_run.unwrap();
     release_model.notify_one();
     timeout(Duration::from_secs(5), async {

@@ -6,16 +6,16 @@ use std::{collections::HashSet, sync::Mutex};
 
 /// 在本进程记录已创建的会话；释放 Agent 实例后仍可复用会话身份。
 #[derive(Default)]
-pub struct InMemorySession {
-    sessions: Mutex<HashSet<SessionId>>,
+pub struct InMemorySessionDelegate {
+    known_sessions: Mutex<HashSet<SessionId>>,
 }
-impl SessionDelegate for InMemorySession {
+impl SessionDelegate for InMemorySessionDelegate {
     async fn query_session(
         &self,
         input: SessionQueryInput,
     ) -> Result<Option<SessionData>, SessionDelegateError> {
         Ok(self
-            .sessions
+            .known_sessions
             .lock()
             .unwrap()
             .contains(&input.session_id)
@@ -30,7 +30,7 @@ impl SessionDelegate for InMemorySession {
         input: SessionCreateInput,
     ) -> Result<SessionData, SessionDelegateError> {
         if !self
-            .sessions
+            .known_sessions
             .lock()
             .unwrap()
             .insert(input.session_id.clone())
@@ -55,23 +55,23 @@ impl SessionDelegate for InMemorySession {
     }
 }
 /// 已加载的会话可直接复用；并发创建冲突时转为恢复一次，已有实例遇到会话缺失则报错。
-pub(super) async fn prepare<S: SessionDelegate>(
+pub(super) async fn prepare_session<S: SessionDelegate>(
     delegate: &S,
     request: &RunAgentRequest,
     new_instance: bool,
 ) -> Result<(), AgentError> {
-    let id = &request.session_id;
+    let session_id = &request.session_id;
     let presence = delegate
         .query_session(SessionQueryInput {
-            session_id: id.clone(),
+            session_id: session_id.clone(),
         })
         .await
         .map_err(|_| AgentError::SessionUnavailable)?;
-    if let Some(session) = presence.filter(|session| session.exists) {
-        if session.session_id != *id {
+    if let Some(existing_session) = presence.filter(|session| session.exists) {
+        if existing_session.session_id != *session_id {
             return Err(AgentError::SessionLoadFailed);
         }
-        if session.in_memory {
+        if existing_session.in_memory {
             return Ok(());
         }
     } else {
@@ -80,25 +80,29 @@ pub(super) async fn prepare<S: SessionDelegate>(
         }
         match delegate
             .create_session(SessionCreateInput {
-                session_id: id.clone(),
+                session_id: session_id.clone(),
             })
             .await
         {
-            Ok(data) if data.exists && data.session_id == *id => return Ok(()),
+            Ok(created_session)
+                if created_session.exists && created_session.session_id == *session_id =>
+            {
+                return Ok(());
+            }
             Err(SessionDelegateError::AlreadyExists) => {}
             _ => return Err(AgentError::SessionCreateFailed),
         }
     }
-    let result = delegate
+    let resumed_session = delegate
         .resume_session(SessionResumeInput {
-            session_id: id.clone(),
+            session_id: session_id.clone(),
         })
         .await
-        .map_err(|err| match err {
+        .map_err(|error| match error {
             SessionDelegateError::NotFound => AgentError::SessionNotFound,
             _ => AgentError::SessionLoadFailed,
         })?;
-    if result.exists && result.session_id == *id {
+    if resumed_session.exists && resumed_session.session_id == *session_id {
         Ok(())
     } else {
         Err(AgentError::SessionLoadFailed)

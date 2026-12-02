@@ -3,7 +3,7 @@
 use super::{ErrorCategory, KernelContext, TurnId, TurnRunOutcome, TurnRunnerError};
 use crate::ServerState;
 use codeagent_plugin_agent_runtime::{
-    v1::agent_loop::KernelUsage, v2::runtime::PersistentTurnSettlement,
+    v1::agent_loop::KernelUsage, v2::runtime::PersistentTurnReport,
 };
 use core_contracts::{
     AgentError, SessionId,
@@ -53,7 +53,7 @@ pub(super) async fn run_persistent(
 }
 
 /// 从应用的结算结果提取 V2 报告。原始返回值仍交还调度器处理。
-fn settlement(result: &Result<TurnRunOutcome, TurnRunnerError>) -> PersistentTurnSettlement {
+fn settlement(result: &Result<TurnRunOutcome, TurnRunnerError>) -> PersistentTurnReport {
     let (outcome, reply, usage) = match result {
         Ok(TurnRunOutcome::Completed { text, usage, .. }) => {
             (LoopOutcome::Completed, Some(text.clone()), *usage)
@@ -73,7 +73,7 @@ fn settlement(result: &Result<TurnRunOutcome, TurnRunnerError>) -> PersistentTur
         Err(TurnRunnerError::Shutdown) => (LoopOutcome::Interrupted, None, KernelUsage::default()),
         Err(_) => (LoopOutcome::Failed, None, KernelUsage::default()),
     };
-    PersistentTurnSettlement {
+    PersistentTurnReport {
         outcome,
         reply,
         // 持久内核提供 token 汇总。模型调用和工具审计由原执行账本记录。

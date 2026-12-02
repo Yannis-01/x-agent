@@ -13,10 +13,10 @@ use crate::{
 use core_contracts::{CancellationToken, SessionId, execution_and_scheduling::*};
 use core_services::execution_and_scheduling::*;
 pub use handle::AgentHandle;
-use instance::Instance;
-pub use persistent::PersistentTurnSettlement;
-use registry::{Acquired, Directory, Entry, Registry, SessionSlot};
-pub use session::InMemorySession;
+use instance::AgentInstance;
+pub use persistent::PersistentTurnReport;
+use registry::{AgentEntry, AgentRegistry, AgentRegistryHandle, InstanceAcquisition, SessionLane};
+pub use session::InMemorySessionDelegate;
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicU64, Ordering},
@@ -24,31 +24,38 @@ use std::sync::{
 use tokio::sync::{oneshot, watch};
 
 /// 活动槽将身份和回报通道交给宿主；借用的 Provider 只在原调用栈执行。
-type ScopedDispatch = oneshot::Sender<(LoopInput, oneshot::Sender<LoopReport>)>;
+type HostedRunDispatch = oneshot::Sender<(LoopInput, oneshot::Sender<LoopReport>)>;
 use tokio::time::timeout;
 
 static NEXT_RUNTIME: AtomicU64 = AtomicU64::new(1);
 
 /// 会话共享一个实例和一条 FIFO 队列，不同会话可并行执行。
-pub struct AgentRuntime<F: LoopFactory = DefaultLoopFactory, S = InMemorySession> {
-    id: RuntimeId,
-    config: Arc<RuntimeConfig>,
-    factory: Arc<F>,
-    sessions: S,
-    conversation: Option<ConversationHistory>,
-    registry: Directory<F::Handle>,
+pub struct AgentRuntime<F: LoopFactory = DefaultLoopFactory, S = InMemorySessionDelegate> {
+    runtime_id: RuntimeId,
+    runtime_config: Arc<RuntimeConfig>,
+    loop_factory: Arc<F>,
+    session_delegate: S,
+    conversation_history: Option<ConversationHistory>,
+    registry_handle: AgentRegistryHandle<F::Handle>,
 }
 impl AgentRuntime {
     /// 接入宿主提供的模型，启用会话内的上下文装配，工具仍使用空 delegate。
-    pub fn with_model(config: RuntimeConfig, model: SharedModel) -> Result<Self, AgentError> {
-        let conversation = ConversationHistory::default();
-        let factory = DefaultLoopFactory::new(
-            DefaultContext(Some(conversation.clone())),
+    pub fn with_model(
+        runtime_config: RuntimeConfig,
+        model: SharedModel,
+    ) -> Result<Self, AgentError> {
+        let conversation_history = ConversationHistory::default();
+        let loop_factory = DefaultLoopFactory::new(
+            DefaultContext(Some(conversation_history.clone())),
             model,
             EmptyDelegates,
         );
-        let mut runtime = Self::new(config, factory, InMemorySession::default())?;
-        runtime.conversation = Some(conversation);
+        let mut runtime = Self::new(
+            runtime_config,
+            loop_factory,
+            InMemorySessionDelegate::default(),
+        )?;
+        runtime.conversation_history = Some(conversation_history);
         Ok(runtime)
     }
 }
@@ -57,7 +64,7 @@ impl Default for AgentRuntime {
         Self::new(
             RuntimeConfig::default(),
             DefaultLoopFactory::default(),
-            InMemorySession::default(),
+            InMemorySessionDelegate::default(),
         )
         .expect("valid default runtime configuration")
     }
@@ -67,37 +74,43 @@ where
     F::Handle: 'static,
 {
     /// 绑定 Loop 工厂、会话服务与资源上限，在接收请求前校验配置。
-    pub fn new(config: RuntimeConfig, factory: F, sessions: S) -> Result<Self, AgentError> {
-        if config.max_instances == 0
-            || config.outcome_capacity == 0
-            || config.creation_timeout.is_zero()
-            || config.drain_timeout.is_zero()
-            || config.outcome_retention.is_zero()
-            || config.default_model.provider.trim().is_empty()
-            || config.default_model.model.trim().is_empty()
+    pub fn new(
+        runtime_config: RuntimeConfig,
+        loop_factory: F,
+        session_delegate: S,
+    ) -> Result<Self, AgentError> {
+        if runtime_config.max_instances == 0
+            || runtime_config.outcome_capacity == 0
+            || runtime_config.creation_timeout.is_zero()
+            || runtime_config.drain_timeout.is_zero()
+            || runtime_config.outcome_retention.is_zero()
+            || runtime_config.default_model.provider.trim().is_empty()
+            || runtime_config.default_model.model.trim().is_empty()
         {
             return Err(AgentError::ConfigError);
         }
         Ok(Self {
-            id: format!("runtime-{}", NEXT_RUNTIME.fetch_add(1, Ordering::Relaxed)).into(),
-            config: Arc::new(config),
-            factory: Arc::new(factory),
-            sessions,
-            conversation: None,
-            registry: Arc::new(Mutex::new(Registry::default())),
+            runtime_id: format!("runtime-{}", NEXT_RUNTIME.fetch_add(1, Ordering::Relaxed)).into(),
+            runtime_config: Arc::new(runtime_config),
+            loop_factory: Arc::new(loop_factory),
+            session_delegate,
+            conversation_history: None,
+            registry_handle: Arc::new(Mutex::new(AgentRegistry::default())),
         })
     }
     /// 读取全局受理状态，Closing 期间可以重试关闭。
     pub fn lifecycle(&self) -> RuntimeLifecycle {
-        self.registry.lock().unwrap().lifecycle
+        self.registry_handle.lock().unwrap().lifecycle
     }
     /// 准备会话并受理一个独立输入。返回回执后，由该实例的 worker 执行。
     pub async fn run_agent(&self, request: RunAgentRequest) -> Result<RunAgentReceipt, AgentError> {
-        self.submit(request, None).await.map(|(receipt, _)| receipt)
+        self.accept_input(request, None)
+            .await
+            .map(|(receipt, _)| receipt)
     }
 
     /// 使用同一受理队列和结算规则执行宿主提供的 Loop，允许阶段服务持有短期借用。
-    async fn run_scoped<R, Fut>(
+    async fn run_hosted<R, Fut>(
         &self,
         request: RunAgentRequest,
         execute: impl FnOnce(LoopInput) -> Fut,
@@ -105,11 +118,11 @@ where
     where
         Fut: std::future::Future<Output = (LoopReport, R)>,
     {
-        let (dispatch, start) = oneshot::channel();
-        let (receipt, handle) = self.submit(request, Some(dispatch)).await?;
+        let (host_dispatch, hosted_start) = oneshot::channel();
+        let (receipt, handle) = self.accept_input(request, Some(host_dispatch)).await?;
         // 先订阅终态；即使极小的历史容量使报告立即被淘汰，等待者也能获得结果。
         let work = async {
-            let (input, finish) = start.await.ok()?;
+            let (input, finish) = hosted_start.await.ok()?;
             let (report, value) = execute(input).await;
             finish.send(report).ok()?;
             Some(value)
@@ -128,129 +141,169 @@ where
     }
 
     /// 在同一受理点绑定代次、提交回执与可选的宿主执行入口。
-    async fn submit(
+    async fn accept_input(
         &self,
         mut request: RunAgentRequest,
-        scoped: Option<ScopedDispatch>,
+        host_dispatch: Option<HostedRunDispatch>,
     ) -> Result<(RunAgentReceipt, AgentHandle<F::Handle>), AgentError> {
         if self.lifecycle() != RuntimeLifecycle::Open {
             return Err(AgentError::RuntimeClosed);
         }
-        normalize(&mut request, &self.config, scoped.is_some())?;
-        let session_slot = SessionSlot {
-            session: request.session_id.clone(),
-            persistent: scoped.is_some(),
+        normalize_request(&mut request, &self.runtime_config, host_dispatch.is_some())?;
+        let session_lane = SessionLane {
+            session_id: request.session_id.clone(),
+            persistent: host_dispatch.is_some(),
         };
-        let instance = match registry::acquire(
-            &self.registry,
-            &session_slot,
+        let agent_instance = match registry::acquire_instance(
+            &self.registry_handle,
+            &session_lane,
             &request,
-            self.config.max_instances,
+            self.runtime_config.max_instances,
         )? {
-            Acquired::Create(slot) => {
-                let mut closed = slot.creation.result.subscribe();
-                let result = tokio::select! {
+            InstanceAcquisition::Create(creation_reservation) => {
+                let mut published = creation_reservation
+                    .creation_transaction
+                    .publish_result
+                    .subscribe();
+                let preparation = tokio::select! {
                     biased;
-                    retired = closed.wait_for(Option::is_some) => {
+                    retired = published.wait_for(Option::is_some) => {
                         let reason = retired.ok().and_then(|value| {
                             value.as_ref().and_then(|result| result.as_ref().err()).copied()
                         });
                         Err(reason.unwrap_or(AgentError::CreationInterrupted))
                     },
-                    result = timeout(self.config.creation_timeout, self.prepare_session(&request, &session_slot, true)) => {
-                        result.unwrap_or(Err(AgentError::CreationTimeout))
+                    prepared = timeout(self.runtime_config.creation_timeout, self.prepare_session(&request, &session_lane, true)) => {
+                        prepared.unwrap_or(Err(AgentError::CreationTimeout))
                     },
                 };
-                let mut registry = self.registry.lock().unwrap();
-                if !matches!(registry.entries.get(&slot.session),Some(Entry::Preparing(c)) if Arc::ptr_eq(c,&slot.creation))
+                let mut registry = self.registry_handle.lock().unwrap();
+                if !matches!(registry.entries.get(&creation_reservation.session_lane), Some(AgentEntry::Creating(creation_transaction)) if Arc::ptr_eq(creation_transaction, &creation_reservation.creation_transaction))
                 {
-                    return Err(closed
+                    return Err(published
                         .borrow()
                         .as_ref()
-                        .and_then(|r| r.as_ref().err())
+                        .and_then(|result| result.as_ref().err())
                         .copied()
                         .unwrap_or(AgentError::ClosingDuringCreation));
                 }
-                if let Err(error) = result {
-                    registry.entries.remove(&slot.session);
-                    slot.creation.result.send_replace(Some(Err(error)));
+                if let Err(error) = preparation {
+                    registry.entries.remove(&creation_reservation.session_lane);
+                    creation_reservation
+                        .creation_transaction
+                        .publish_result
+                        .send_replace(Some(Err(error)));
                     return Err(error);
                 }
                 let identity = AgentIdentity {
-                    runtime_id: self.id.clone(),
+                    runtime_id: self.runtime_id.clone(),
                     session_id: request.session_id.clone(),
-                    agent_instance_id: format!("{}-i{}", self.id, slot.generation).into(),
+                    agent_instance_id: format!(
+                        "{}-i{}",
+                        self.runtime_id, creation_reservation.instance_generation
+                    )
+                    .into(),
                 };
-                let instance = Instance::new(
+                let agent_instance = AgentInstance::new(
                     identity,
-                    session_slot.clone(),
-                    slot.generation,
+                    session_lane.clone(),
+                    creation_reservation.instance_generation,
                     request.agent_options,
-                    self.config.clone(),
-                    self.factory.clone(),
-                    self.conversation.clone(),
+                    self.runtime_config.clone(),
+                    self.loop_factory.clone(),
+                    self.conversation_history.clone(),
                 );
-                let receipt = instance.submit(request.prompt, scoped)?;
-                registry
-                    .entries
-                    .insert(session_slot.clone(), Entry::Live(instance.clone()));
-                slot.creation
-                    .result
-                    .send_replace(Some(Ok(instance.clone())));
-                return Ok((receipt, AgentHandle::new(instance, &self.registry)));
+                let receipt = agent_instance.accept_input(request.prompt, host_dispatch)?;
+                registry.entries.insert(
+                    session_lane.clone(),
+                    AgentEntry::Live(agent_instance.clone()),
+                );
+                creation_reservation
+                    .creation_transaction
+                    .publish_result
+                    .send_replace(Some(Ok(agent_instance.clone())));
+                return Ok((
+                    receipt,
+                    AgentHandle::new(agent_instance, &self.registry_handle),
+                ));
             }
-            Acquired::Wait(creation) => {
-                let mut rx = creation.result.subscribe();
-                let result = rx
+            InstanceAcquisition::Join(creation_transaction) => {
+                let mut published = creation_transaction.publish_result.subscribe();
+                let created = published
                     .wait_for(Option::is_some)
                     .await
                     .map_err(|_| AgentError::CreationInterrupted)?
                     .clone();
-                result.expect("watch condition checked")?
+                created.expect("watch condition checked")?
             }
-            Acquired::Live(instance) => {
+            InstanceAcquisition::Live(agent_instance) => {
                 timeout(
-                    self.config.creation_timeout,
-                    self.prepare_session(&request, &session_slot, false),
+                    self.runtime_config.creation_timeout,
+                    self.prepare_session(&request, &session_lane, false),
                 )
                 .await
                 .map_err(|_| AgentError::CreationTimeout)??;
-                instance
+                agent_instance
             }
         };
-        let reg = self.registry.lock().unwrap();
-        if reg.lifecycle != RuntimeLifecycle::Open {
-            return Err(AgentError::RuntimeClosed);
-        }
-        if !matches!(reg.entries.get(&session_slot),Some(Entry::Live(current)) if Arc::ptr_eq(current,&instance))
-        {
-            return Err(AgentError::StaleInstance);
-        }
-        let receipt = instance.submit(request.prompt, scoped)?;
-        Ok((receipt, AgentHandle::new(instance, &self.registry)))
+        let admission = {
+            let registry = self.registry_handle.lock().unwrap();
+            if registry.lifecycle != RuntimeLifecycle::Open {
+                Err(AgentError::RuntimeClosed)
+            } else {
+                match registry.entries.get(&session_lane) {
+                    Some(AgentEntry::Live(current)) if Arc::ptr_eq(current, &agent_instance) => {
+                        Ok(())
+                    }
+                    // A different generation owns this lane; this request lost the race.
+                    Some(AgentEntry::Live(_)) | Some(AgentEntry::Creating(_)) => {
+                        Err(AgentError::StaleInstance)
+                    }
+                    // The generation was disposed/retired before publication of this input.
+                    None => Err(agent_instance
+                        .current_admission_error()
+                        .unwrap_or(AgentError::StaleInstance)),
+                }
+            }
+        };
+        admission?;
+        let receipt = agent_instance.accept_input(request.prompt, host_dispatch)?;
+        Ok((
+            receipt,
+            AgentHandle::new(agent_instance, &self.registry_handle),
+        ))
     }
     /// 持久 Turn 的存在和权限由应用在执行租约内校验。
     async fn prepare_session(
         &self,
         request: &RunAgentRequest,
-        slot: &SessionSlot,
+        session_lane: &SessionLane,
         new_instance: bool,
     ) -> Result<(), AgentError> {
-        if slot.persistent {
+        if session_lane.persistent {
             return Ok(());
         }
-        session::prepare(&self.sessions, request, new_instance).await
+        session::prepare_session(&self.session_delegate, request, new_instance).await
     }
     /// 只返回已发布实例，创建阶段的占位无法取得控制句柄。
     pub fn get(&self, id: &SessionId) -> Option<AgentHandle<F::Handle>> {
-        self.get_slot(&SessionSlot {
-            session: id.clone(),
+        self.get_lane(&SessionLane {
+            session_id: id.clone(),
             persistent: false,
         })
     }
-    fn get_slot(&self, slot: &SessionSlot) -> Option<AgentHandle<F::Handle>> {
-        match self.registry.lock().unwrap().entries.get(slot) {
-            Some(Entry::Live(instance)) => Some(AgentHandle::new(instance.clone(), &self.registry)),
+    fn get_lane(&self, session_lane: &SessionLane) -> Option<AgentHandle<F::Handle>> {
+        match self
+            .registry_handle
+            .lock()
+            .unwrap()
+            .entries
+            .get(session_lane)
+        {
+            Some(AgentEntry::Live(agent_instance)) => Some(AgentHandle::new(
+                agent_instance.clone(),
+                &self.registry_handle,
+            )),
             _ => None,
         }
     }
@@ -260,18 +313,23 @@ where
     }
     /// 在锁内取出公开对话的实例引用，释放目录锁后分别查询状态。
     pub fn list(&self) -> Result<Vec<AgentSnapshot>, AgentError> {
-        let instances = self
-            .registry
+        let agent_instances = self
+            .registry_handle
             .lock()
             .unwrap()
             .entries
             .iter()
-            .filter_map(|(slot, e)| match e {
-                Entry::Live(i) if !slot.persistent => Some(i.clone()),
+            .filter_map(|(session_lane, entry)| match entry {
+                AgentEntry::Live(agent_instance) if !session_lane.persistent => {
+                    Some(agent_instance.clone())
+                }
                 _ => None,
             })
             .collect::<Vec<_>>();
-        Ok(instances.iter().map(|i| i.snapshot()).collect())
+        Ok(agent_instances
+            .iter()
+            .map(|agent_instance| agent_instance.snapshot())
+            .collect())
     }
     /// 请求中断会话当前活动的 Run，保留队列中的独立输入。
     pub async fn abort(&self, id: &SessionId) -> Result<AbortReceipt, AgentError> {
@@ -280,19 +338,22 @@ where
     /// 撤销尚未发布的创建，或关闭已发布实例并等待 worker 退出。
     pub async fn dispose(&self, id: &SessionId) -> Result<(), AgentError> {
         let handle = {
-            let mut registry = self.registry.lock().unwrap();
-            let slot = SessionSlot {
-                session: id.clone(),
+            let mut registry = self.registry_handle.lock().unwrap();
+            let session_lane = SessionLane {
+                session_id: id.clone(),
                 persistent: false,
             };
-            match registry.entries.get(&slot) {
-                Some(Entry::Preparing(c)) => {
-                    c.result
+            match registry.entries.get(&session_lane) {
+                Some(AgentEntry::Creating(creation_transaction)) => {
+                    creation_transaction
+                        .publish_result
                         .send_replace(Some(Err(AgentError::ClosingDuringCreation)));
-                    registry.entries.remove(&slot);
+                    registry.entries.remove(&session_lane);
                     return Ok(());
                 }
-                Some(Entry::Live(i)) => AgentHandle::new(i.clone(), &self.registry),
+                Some(AgentEntry::Live(agent_instance)) => {
+                    AgentHandle::new(agent_instance.clone(), &self.registry_handle)
+                }
                 None => return Err(AgentError::NotFound),
             }
         };
@@ -300,37 +361,43 @@ where
     }
     /// 先关闭全局受理门禁，再按指定模式收敛各实例。
     pub async fn shutdown(&self, mode: ShutdownMode) -> Result<(), AgentError> {
-        let instances = {
-            let mut registry = self.registry.lock().unwrap();
+        let agent_instances = {
+            let mut registry = self.registry_handle.lock().unwrap();
             if registry.lifecycle == RuntimeLifecycle::Closed {
                 return Ok(());
             }
             registry.lifecycle = RuntimeLifecycle::Closing;
             registry.entries.retain(|_, entry| match entry {
-                Entry::Preparing(c) => {
-                    c.result.send_replace(Some(Err(AgentError::RuntimeClosed)));
+                AgentEntry::Creating(creation_transaction) => {
+                    creation_transaction
+                        .publish_result
+                        .send_replace(Some(Err(AgentError::RuntimeClosed)));
                     false
                 }
-                Entry::Live(_) => true,
+                AgentEntry::Live(_) => true,
             });
             registry
                 .entries
                 .values()
                 .filter_map(|entry| match entry {
-                    Entry::Live(i) => Some(i.clone()),
+                    AgentEntry::Live(agent_instance) => Some(agent_instance.clone()),
                     _ => None,
                 })
                 .collect::<Vec<_>>()
         };
-        for instance in &instances {
-            instance.begin_close(mode);
+        for agent_instance in &agent_instances {
+            agent_instance.begin_shutdown(mode);
         }
-        let results =
-            futures_util::future::join_all(instances.iter().map(|instance| instance.join())).await;
+        let results = futures_util::future::join_all(
+            agent_instances
+                .iter()
+                .map(|agent_instance| agent_instance.join_worker()),
+        )
+        .await;
         for result in results {
             result?;
         }
-        let mut registry = self.registry.lock().unwrap();
+        let mut registry = self.registry_handle.lock().unwrap();
         registry.entries.clear();
         registry.lifecycle = RuntimeLifecycle::Closed;
         Ok(())
@@ -338,36 +405,36 @@ where
 }
 
 /// 用运行时默认值补全配置，规范字符串和名单后再判断实例是否可复用。
-fn normalize(
+fn normalize_request(
     request: &mut RunAgentRequest,
-    config: &RuntimeConfig,
+    runtime_config: &RuntimeConfig,
     persistent: bool,
 ) -> Result<(), AgentError> {
-    let options = &mut request.agent_options;
+    let agent_options = &mut request.agent_options;
     // 持久会话使用 SQLite 的精确标识，保留可能区分两个会话的首尾空白。
     if !persistent {
         request.session_id = request.session_id.as_str().trim().into();
     }
-    options.agent_id = options.agent_id.as_str().trim().into();
-    options.parent_agent_id = options
+    agent_options.agent_id = agent_options.agent_id.as_str().trim().into();
+    agent_options.parent_agent_id = agent_options
         .parent_agent_id
         .as_ref()
         .map(|id| id.as_str().trim().into());
-    options.agent_name = options.agent_name.trim().to_owned();
-    options.agent_type = options.agent_type.trim().to_owned();
-    options.system_prompt = options.system_prompt.trim().to_owned();
+    agent_options.agent_name = agent_options.agent_name.trim().to_owned();
+    agent_options.agent_type = agent_options.agent_type.trim().to_owned();
+    agent_options.system_prompt = agent_options.system_prompt.trim().to_owned();
     if request.session_id.as_str().trim().is_empty()
         || request.prompt.text.trim().is_empty()
-        || options.agent_id.is_empty()
-        || options.agent_name.is_empty()
-        || options.agent_type.is_empty()
-        || options.parent_agent_id.as_ref() == Some(&options.agent_id)
+        || agent_options.agent_id.is_empty()
+        || agent_options.agent_name.is_empty()
+        || agent_options.agent_type.is_empty()
+        || agent_options.parent_agent_id.as_ref() == Some(&agent_options.agent_id)
     {
         return Err(AgentError::InvalidInput);
     }
-    let model = options
+    let model = agent_options
         .model
-        .get_or_insert_with(|| config.default_model.clone());
+        .get_or_insert_with(|| runtime_config.default_model.clone());
     model.provider = model.provider.trim().to_owned();
     model.model = model.model.trim().to_owned();
     model.reasoning_effort = model
@@ -377,9 +444,9 @@ fn normalize(
     if model.provider.is_empty() || model.model.is_empty() {
         return Err(AgentError::InvalidInput);
     }
-    let policy = options
+    let policy = agent_options
         .tool_policy
-        .get_or_insert_with(|| config.default_tool_policy.clone());
+        .get_or_insert_with(|| runtime_config.default_tool_policy.clone());
     fn names(values: &mut Vec<String>) {
         *values = values
             .iter()

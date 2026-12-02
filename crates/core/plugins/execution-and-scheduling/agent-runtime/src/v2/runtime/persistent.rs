@@ -4,7 +4,7 @@ use super::*;
 use core_contracts::TurnId;
 
 /// 应用完成持久化或对账后提供本次执行的业务结果。
-pub struct PersistentTurnSettlement {
+pub struct PersistentTurnReport {
     /// 持久化、审批等待、协作中断和失败的运行结果。
     pub outcome: LoopOutcome,
     /// 已持久提交的助手正文。
@@ -19,15 +19,15 @@ impl AgentRuntime {
         &self,
         session_id: SessionId,
         turn_id: TurnId,
-        execute: impl AsyncFnOnce(CancellationToken) -> (PersistentTurnSettlement, R),
+        execute: impl AsyncFnOnce(CancellationToken) -> (PersistentTurnReport, R),
     ) -> Result<R, AgentError> {
         let request = RunAgentRequest::new(
             session_id,
             Prompt::text(turn_id.as_str()),
             AgentOptions::new("persistent-turn".into(), "persistent-turn"),
         );
-        self.run_scoped(request, async move |input| {
-            let (settlement, value) = execute(input.cancellation).await;
+        self.run_hosted(request, async move |input| {
+            let (turn_report, value) = execute(input.cancellation).await;
             let mut report = LoopReport::completed(
                 input.runtime_id,
                 input.session_id,
@@ -35,9 +35,9 @@ impl AgentRuntime {
                 input.submission_id,
                 input.run_id,
             );
-            report.outcome = settlement.outcome;
-            report.reply = settlement.reply;
-            report.usage = settlement.usage;
+            report.outcome = turn_report.outcome;
+            report.reply = turn_report.reply;
+            report.usage = turn_report.usage;
             report.turns.push(TurnSummary {
                 turn_id,
                 succeeded: report.outcome == LoopOutcome::Completed,
@@ -52,9 +52,9 @@ impl AgentRuntime {
 
     /// 获取持久会话当前代次的句柄，以便等候持久执行的报告或协作取消。
     /// 句柄中断当前执行尝试。持久 Turn 的恢复与取消由应用控制接口处理。
-    pub fn persistent_agent(&self, session: &SessionId) -> Option<AgentHandle> {
-        self.get_slot(&SessionSlot {
-            session: session.clone(),
+    pub fn persistent_handle(&self, session_id: &SessionId) -> Option<AgentHandle> {
+        self.get_lane(&SessionLane {
+            session_id: session_id.clone(),
             persistent: true,
         })
     }

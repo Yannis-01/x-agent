@@ -1,6 +1,6 @@
 //! 将历史容量限制为一条，验证已注册的等待者仍能领取被立即淘汰的结果。
 
-use codeagent_plugin_agent_runtime::{AgentRuntime, DefaultLoopFactory, InMemorySession};
+use codeagent_plugin_agent_runtime::{AgentRuntime, DefaultLoopFactory, InMemorySessionDelegate};
 use core_contracts::execution_and_scheduling::*;
 
 #[tokio::test]
@@ -12,7 +12,7 @@ async fn already_waiting_observer_receives_queued_report_even_after_eviction() {
     let runtime = AgentRuntime::new(
         config,
         DefaultLoopFactory::default(),
-        InMemorySession::default(),
+        InMemorySessionDelegate::default(),
     )
     .unwrap();
     let request = RunAgentRequest::new(
