@@ -31,6 +31,7 @@ async fn profile_operator_confirms_the_original_command_and_pins_the_listener() 
     let status = operator.status().await.unwrap();
     assert_eq!(status.revision, 4);
     assert_eq!(status.rate_limit.token_bucket_capacity, 20);
+    assert!(status.feature_flags.is_empty());
     let command = ProfileCommand {
         expected_revision: status.revision,
         request_id: "r".into(),

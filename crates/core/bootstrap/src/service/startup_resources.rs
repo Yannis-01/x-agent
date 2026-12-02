@@ -117,7 +117,7 @@ impl LocalService {
         {
             tracing::warn!(kind = ?error.kind(), "failed to release startup Worker");
         }
-        let _ = self.runtime.shutdown().await;
+        let _ = Self::shutdown_runtime(&mut self.runtime, self.telemetry_traffic.as_deref()).await;
         report_status(&self.status_file, reason);
     }
 }

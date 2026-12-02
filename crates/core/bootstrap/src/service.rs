@@ -101,6 +101,7 @@ pub struct LocalService {
     // 外部持久化任务可克隆此租约，避免服务 Future 结束后与下一实例并发写入。
     instance_lock: Arc<File>,
     runtime: BuiltinRuntime,
+    telemetry_traffic: Option<Arc<crate::observability::TrafficGate>>,
     transport: Transport,
     bucket: rate_limit::TokenBucket,
     status_file: StatusFile,
@@ -154,6 +155,36 @@ impl LocalService {
     /// 供进程内受信任启动器注册设备；公网接口不暴露此管理能力。
     pub fn device_credentials(&self) -> Option<crate::device_credentials::DeviceCredentials> {
         self.state.devices.clone()
+    }
+
+    /// Internal feature decisions for trusted callers hosted with this Core instance.
+    pub fn feature_flags(&self) -> Option<Arc<core_services::base::feature_flags::FeatureFlagSdk>> {
+        self.runtime.service().ok()
+    }
+
+    pub(crate) fn bind_telemetry_traffic(
+        &mut self,
+        traffic: Arc<crate::observability::TrafficGate>,
+    ) {
+        self.telemetry_traffic = Some(traffic);
+    }
+
+    async fn shutdown_runtime(
+        runtime: &mut BuiltinRuntime,
+        traffic: Option<&crate::observability::TrafficGate>,
+    ) -> io::Result<()> {
+        if let Some(traffic) = traffic {
+            // The OTLP providers can flush after Cordis has retired the source.
+            traffic.disabled();
+        }
+        runtime.shutdown().await
+    }
+
+    /// Obtain the trusted identity publisher before serving so login events can reach the live Core.
+    pub fn account_identity_publisher(
+        &self,
+    ) -> Option<Arc<codeagent_plugin_identity_and_credentials::AccountIdentityPublisher>> {
+        self.runtime.service().ok()
     }
 
     /// 为本机 API 注入已安装插件清单。安装和启停仍由可信宿主执行。

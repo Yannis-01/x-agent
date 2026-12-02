@@ -19,6 +19,8 @@ pub struct Profile {
     pub backup: Backup,
     pub security: Security,
     pub plugins: BTreeMap<String, PluginProfile>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub feature_flags: BTreeMap<String, bool>,
 }
 
 impl Profile {
@@ -47,13 +49,17 @@ impl Profile {
                 let field = error.path().to_string();
                 ConfigError::yaml(origin, field, error.into_inner())
             })?;
-        let patch: Value =
-            serde_yaml::from_str(yaml).map_err(|error| ConfigError::yaml(origin, ".", error))?;
-        if !patch.is_mapping() {
+        let Value::Mapping(mut patch) =
+            serde_yaml::from_str(yaml).map_err(|error| ConfigError::yaml(origin, ".", error))?
+        else {
             return Err(ConfigError::invalid(origin, ".", "根节点必须是映射"));
-        }
+        };
+        let feature_flags = patch.remove("feature_flags");
         let mut value = serde_yaml::to_value(self).map_err(ConfigError::encode)?;
-        apply_patch(&mut value, patch);
+        apply_patch(&mut value, Value::Mapping(patch));
+        if let Some(feature_flags) = feature_flags {
+            value["feature_flags"] = feature_flags;
+        }
         let profile: Self =
             serde_path_to_error::deserialize(value.into_deserializer()).map_err(|error| {
                 let field = error.path().to_string();

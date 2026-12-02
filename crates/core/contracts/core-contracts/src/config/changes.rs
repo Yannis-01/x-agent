@@ -43,8 +43,12 @@ fn compare(
     if old == new {
         return Ok(());
     }
-    let plugin_policy = plugin_setting_policy(path, catalog);
-    if plugin_policy.is_none()
+    let field_policy = if path == "feature_flags" {
+        Some(UpdatePolicy::HotUpdate)
+    } else {
+        plugin_setting_policy(path, catalog)
+    };
+    if field_policy.is_none()
         && let (Value::Object(old), Value::Object(new)) = (old, new)
     {
         for key in old.keys().chain(new.keys()).collect::<BTreeSet<_>>() {
@@ -64,7 +68,7 @@ fn compare(
     } else {
         changed.push(FieldChange {
             path: path.into(),
-            policy: plugin_policy.unwrap_or_else(|| required_policy(path)),
+            policy: field_policy.unwrap_or_else(|| required_policy(path)),
             old_digest: hash(&serde_json::to_vec(old).map_err(ConfigError::encode)?),
             new_digest: hash(&serde_json::to_vec(new).map_err(ConfigError::encode)?),
         });

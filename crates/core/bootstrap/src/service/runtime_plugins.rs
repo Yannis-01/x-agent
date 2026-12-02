@@ -17,14 +17,17 @@ use crate::{
     turn_runner::{TurnContextPlugin, TurnContextService},
     turns::{TurnAdmissionPlugin, TurnAdmissionService},
 };
+use agent_local_credentials::inherited_account_identity;
 use codeagent_plugin_agent_runtime::application::{AppPlugin, AppService};
 use codeagent_plugin_agent_runtime::recovery::{RecoveryPlugin, RecoveryService};
 use codeagent_plugin_configuration_and_feature_flags::{
-    ProfilePlugin, ProfileService, PublishedProfile,
+    FeatureFlagsPlugin, ProfilePlugin, ProfileService, PublishedProfile,
+    feature_flags::{ProcessOptions, config_from_process},
 };
 use codeagent_plugin_extension_management::{
     HostCompatibility, PluginManagerPlugin, PluginManagerService,
 };
+use codeagent_plugin_identity_and_credentials::{AccountIdentityPlugin, AccountIdentityPublisher};
 use codeagent_plugin_memory_management::{MemoryService, SqliteMemoryPlugin};
 use codeagent_plugin_sandbox_isolation::executor::{ExecutorPlugin, ExecutorService};
 use codeagent_plugin_sandbox_isolation::wasm_host::{WasiHostPlugin, WasiHostService, WasmLimits};
@@ -34,6 +37,7 @@ use codeagent_plugin_session_management::storage::{
 };
 use cordis_rs::Service;
 use core_contracts::PluginId;
+use core_services::base::feature_flags::FeatureFlagSdk;
 use std::{io, path::Path, sync::Arc};
 
 pub(super) async fn mount(
@@ -48,6 +52,21 @@ pub(super) async fn mount(
             .mount_service::<_, ProfileService>(ProfilePlugin::new(), profile)
             .await?;
     }
+    runtime
+        .mount_service::<_, AccountIdentityPublisher>(
+            AccountIdentityPlugin,
+            inherited_account_identity(),
+        )
+        .await?;
+    runtime
+        .mount_service::<_, FeatureFlagSdk>(
+            FeatureFlagsPlugin,
+            config_from_process(ProcessOptions {
+                cli_version: Some(env!("CARGO_PKG_VERSION").into()),
+                ..ProcessOptions::default()
+            }),
+        )
+        .await?;
     let storage = runtime
         .service::<codeagent_plugin_session_management::storage::SqliteStore>()
         .map_err(io::Error::other)?;
@@ -180,6 +199,8 @@ pub(super) async fn retire(runtime: &mut BuiltinRuntime) -> io::Result<()> {
         SessionDeletionService::NAME,
         SessionCreateService::NAME,
         SessionArtifactService::NAME,
+        FeatureFlagSdk::NAME,
+        AccountIdentityPublisher::NAME,
         ProfileService::NAME,
         RecoveryService::NAME,
         AppService::NAME,

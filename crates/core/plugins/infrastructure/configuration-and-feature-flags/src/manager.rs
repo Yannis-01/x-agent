@@ -100,6 +100,7 @@ impl ConfigManager {
         let previous = &self.current.profile;
         for field in locked_fields {
             match field.as_str() {
+                "feature_flags" => startup.feature_flags.clone_from(&previous.feature_flags),
                 "rate_limit.token_bucket_capacity" => {
                     startup.rate_limit.token_bucket_capacity =
                         previous.rate_limit.token_bucket_capacity

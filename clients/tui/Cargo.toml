@@ -51,6 +51,9 @@
 [ "dev-dependencies"."futures-util" ]
 "version" = "0.3"
 
+[ "dev-dependencies"."tempfile" ]
+"version" = "3"
+
 [ "dev-dependencies"."tokio" ]
 "version" = "1"
-"features" = ["net"]
+"features" = ["net", "process"]

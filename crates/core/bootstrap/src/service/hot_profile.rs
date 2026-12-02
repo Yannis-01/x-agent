@@ -361,6 +361,7 @@ fn view(record: &StoredProfileSnapshot, profile: &Profile) -> serde_json::Value 
         "revision":record.revision, "snapshot_id":record.snapshot_id,
         "previous_snapshot_id":record.previous_id, "schema_version":record.schema_version,
         "rate_limit":profile.rate_limit, "plugin_health":profile.runtime.plugin_health,
+        "feature_flags":profile.feature_flags,
     })
 }
 

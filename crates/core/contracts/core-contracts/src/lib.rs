@@ -10,6 +10,7 @@ mod dto;
 mod effect_ledger;
 mod errors;
 mod events;
+pub mod feature_flags;
 mod ids;
 pub mod memory;
 pub mod model;

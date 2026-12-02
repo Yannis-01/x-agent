@@ -1,12 +1,20 @@
 //! 安装结构化日志和可选 OTLP 导出。遥测只接收专用埋点的固定字段。
 
 use axum::{extract::Request, middleware::Next, response::Response};
+use core_services::base::feature_flags::FeatureFlagSdk;
 use opentelemetry::{
     KeyValue,
     metrics::{Counter, Histogram, MeterProvider},
     trace::TraceContextExt,
 };
-use std::{env, sync::OnceLock, time::Instant};
+use std::{
+    env,
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Instant,
+};
 use tracing::Instrument;
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 use tracing_subscriber::{Layer, filter::filter_fn, layer::SubscriberExt, util::SubscriberInitExt};
@@ -22,6 +30,7 @@ pub(crate) mod turn_metrics;
 use providers::Providers;
 
 const TARGET: &str = "codeagent_observability";
+const DISABLE_TRAFFIC: &str = "DISABLE_NONESSENTIAL_TRAFFIC";
 pub(crate) const LOCAL_SECURITY_TARGET: &str = "codeagent_security";
 pub(crate) const LOCAL_WORKER_DEPENDENCY_TARGET: &str = "codeagent_worker_dependencies";
 pub(crate) const LOCAL_WASI_DEPENDENCY_TARGET: &str = "codeagent_wasi_dependencies";
@@ -32,13 +41,53 @@ struct HttpMetrics {
     duration: Histogram<f64>,
 }
 
+#[derive(Default)]
+pub(super) struct TrafficGate {
+    flags: OnceLock<Arc<FeatureFlagSdk>>,
+    disabled: AtomicBool,
+}
+
+impl TrafficGate {
+    fn new() -> Self {
+        let initial =
+            codeagent_plugin_configuration_and_feature_flags::feature_flags::process_overrides()
+                .get(DISABLE_TRAFFIC)
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+        Self {
+            flags: OnceLock::new(),
+            disabled: AtomicBool::new(initial),
+        }
+    }
+
+    pub(super) fn disabled(&self) -> bool {
+        if let Some(flags) = self.flags.get()
+            && flags.is_active()
+        {
+            let disabled = flags.get_feature_value(DISABLE_TRAFFIC, false);
+            if flags.is_active() {
+                self.disabled.store(disabled, Ordering::Relaxed);
+                return disabled;
+            }
+        }
+        self.disabled.load(Ordering::Relaxed)
+    }
+}
+
 #[must_use]
-pub struct Observability(Option<Providers>);
+pub struct Observability {
+    providers: Option<Providers>,
+    traffic: Arc<TrafficGate>,
+}
 
 impl Observability {
     /// 在 Tokio 运行时内初始化一次，默认只写本机 JSON 日志。
     pub fn initialize() -> Self {
-        let (providers, rejected) = match config::configure(|key| env::var(key), Providers::new) {
+        let traffic = Arc::new(TrafficGate::new());
+        let (providers, rejected) = match config::configure(
+            |key| env::var(key),
+            |config| Providers::new(config, traffic.clone()),
+        ) {
             Ok(Some(Some(providers))) => (Some(providers), false),
             Ok(None) => (None, false),
             Ok(Some(None)) | Err(_) => (None, true),
@@ -47,7 +96,7 @@ impl Observability {
             .try_init()
             .is_ok();
         if !initialized {
-            return Self(providers);
+            return Self { providers, traffic };
         }
         if let Some(providers) = &providers {
             let meter = providers.metrics.meter("codeagent");
@@ -68,7 +117,15 @@ impl Observability {
             tracing::warn!(target: TARGET, "otlp_configuration_rejected");
         }
         tracing::info!(target: TARGET, export_enabled = providers.is_some(), "service_starting");
-        Self(providers)
+        Self { providers, traffic }
+    }
+
+    pub(crate) fn bind_feature_flags(&self, service: &mut crate::LocalService) {
+        if let Some(flags) = service.feature_flags() {
+            // The gate binds once; a later LocalService keeps the first flags instance.
+            let _ = self.traffic.flags.set(flags);
+            service.bind_telemetry_traffic(self.traffic.clone());
+        }
     }
 
     pub fn ready(&self) {
@@ -91,6 +148,7 @@ where
                         | LOCAL_SECURITY_TARGET
                         | LOCAL_WORKER_DEPENDENCY_TARGET
                         | LOCAL_WASI_DEPENDENCY_TARGET
+                        | codeagent_plugin_configuration_and_feature_flags::feature_flags::LOG_TARGET
                 )
             })),
     );
@@ -111,7 +169,7 @@ where
 impl Drop for Observability {
     fn drop(&mut self) {
         tracing::info!(target: TARGET, "service_stopped");
-        if let Some(providers) = self.0.take() {
+        if let Some(providers) = self.providers.take() {
             providers.shutdown();
         }
     }

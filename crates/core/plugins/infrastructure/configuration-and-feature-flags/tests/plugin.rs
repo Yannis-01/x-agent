@@ -4,6 +4,9 @@ use codeagent_plugin_configuration_and_feature_flags::{
 use cordis_plugin_sdk::{FiberState, PreparedPlugin, Runtime};
 use std::sync::Arc;
 
+#[path = "plugin/feature_flags.rs"]
+mod feature_flags;
+
 #[tokio::test]
 async fn observes_the_original_profile_publication_until_retirement() {
     let mut manager = ConfigManager::new();

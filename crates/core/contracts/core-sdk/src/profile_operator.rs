@@ -8,7 +8,7 @@ use crate::{
 use http::{Method, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{fmt, net::SocketAddr};
+use std::{collections::BTreeMap, fmt, net::SocketAddr};
 use zeroize::Zeroizing;
 
 const BASE: &str = "/api/v1/admin/profile";
@@ -39,6 +39,8 @@ pub struct ProfileStatus {
     pub schema_version: u32,
     pub rate_limit: ProfileRateLimit,
     pub plugin_health: ProfileHealth,
+    #[serde(default)]
+    pub feature_flags: BTreeMap<String, bool>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]

@@ -9,6 +9,8 @@ members = [
     "examples/plugins/cordis-plugin",
     "examples/plugins/cordis-plugin/contracts",
     "examples/plugins/cordis-hotplug",
+    "crates/common/feature-flag-runtime",
+    "crates/common/flaghub-sdk",
     "crates/common/local-credentials",
     "crates/common/plugin-package",
     "crates/common/runtime-activity",

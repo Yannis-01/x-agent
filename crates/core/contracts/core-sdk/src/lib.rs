@@ -8,6 +8,7 @@ pub use core_wire as protocol;
 mod approval_operator;
 mod browser_bootstrap;
 mod client;
+pub mod feature_flags;
 mod maintenance;
 mod maintenance_operator;
 mod model;

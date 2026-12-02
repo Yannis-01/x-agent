@@ -428,6 +428,7 @@ impl LocalService {
                     listener,
                     instance_lock,
                     runtime,
+                    telemetry_traffic: None,
                     transport,
                     bucket,
                     status_file,

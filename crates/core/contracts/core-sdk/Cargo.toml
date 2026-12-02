@@ -15,6 +15,9 @@
 [ "dependencies"."agent-local-credentials" ]
 "path" = "../../../common/local-credentials"
 
+[ "dependencies"."codeagent-feature-flag-runtime" ]
+"path" = "../../../common/feature-flag-runtime"
+
 [ "dependencies"."bytes" ]
 "version" = "1"
 
@@ -58,7 +61,7 @@
 
 [ "dependencies"."tokio" ]
 "version" = "1"
-"features" = ["macros", "net", "rt", "time"]
+"features" = ["macros", "net", "rt", "sync", "time"]
 
 [ "dependencies"."tokio-tungstenite" ]
 "version" = "0.28"
@@ -85,6 +88,10 @@
 
 [ "dev-dependencies"."ed25519-dalek" ]
 "version" = "2.2"
+
+[ "dev-dependencies"."tokio" ]
+"version" = "1"
+"features" = ["process"]
 
 [ "dev-dependencies"."zip" ]
 "version" = "9.0.5"

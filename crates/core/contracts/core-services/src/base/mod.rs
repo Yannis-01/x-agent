@@ -2,6 +2,7 @@
 
 pub mod config;
 pub use config::*;
+pub mod feature_flags;
 pub mod memory;
 pub use memory::*;
 pub mod recovery;

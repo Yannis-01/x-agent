@@ -21,6 +21,9 @@
 [ "dependencies"."core-contracts" ]
 "path" = "../../../contracts/core-contracts"
 
+[ "dependencies"."codeagent-feature-flag-runtime" ]
+"path" = "../../../../common/feature-flag-runtime"
+
 [ "dependencies"."serde" ]
 "version" = "1"
 "features" = ["derive"]
@@ -42,7 +45,7 @@
 
 [ "dependencies"."tokio" ]
 "version" = "1"
-"features" = ["sync"]
+"features" = ["macros", "sync", "time"]
 
 [ "dependencies"."cordis-plugin-sdk" ]
 "path" = "../../../../cordis/cordis-plugin-sdk"
@@ -51,4 +54,4 @@
 
 [ "dev-dependencies"."tokio" ]
 "version" = "1"
-"features" = ["macros", "rt"]
+"features" = ["macros", "rt", "test-util"]

@@ -2,6 +2,24 @@
 pub use core_contracts::identity::*;
 use std::{sync::Arc, time::Duration};
 use tokio::sync::watch;
+
+/// Read-only view published by the product account owner upon login or logout.
+pub struct AccountIdentityService(watch::Receiver<AccountIdentity>);
+
+impl AccountIdentityService {
+    pub fn new(account: watch::Receiver<AccountIdentity>) -> Self {
+        Self(account)
+    }
+
+    pub fn subscribe(&self) -> watch::Receiver<AccountIdentity> {
+        self.0.clone()
+    }
+}
+
+impl cordis_rs::Service for AccountIdentityService {
+    const NAME: &'static str = "codeagent.account-identity";
+}
+
 pub trait DeviceCredentialsBackend: Send + Sync + 'static {
     fn register_device(
         &self,

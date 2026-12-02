@@ -564,6 +564,7 @@ async fn run() -> io::Result<()> {
         prepare,
     )
     .await?;
+    observability.bind_feature_flags(&mut service);
     if let Some(key) = checkpoint_key {
         service = service.with_checkpoint_key(key);
     }

@@ -771,7 +771,8 @@ impl LocalService {
         } else {
             Ok(())
         };
-        let disposed = self.runtime.shutdown().await.map_err(io::Error::other);
+        let disposed =
+            Self::shutdown_runtime(&mut self.runtime, self.telemetry_traffic.as_deref()).await;
         // 各清理阶段已经执行完毕。合并结果时保留先发生阶段的错误。
         let result = served
             .and(backup_done)

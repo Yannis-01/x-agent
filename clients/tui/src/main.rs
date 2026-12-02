@@ -12,7 +12,10 @@ mod stream;
 
 use command::{Command, Startup};
 use core_contracts::SessionId;
-use core_sdk::{Client, ClientError};
+use core_sdk::{
+    Client, ClientError,
+    feature_flags::{ClientFeatureFlags, ClientType},
+};
 use screen::Screen;
 use std::{
     env,
@@ -69,12 +72,25 @@ async fn run(args: &[String]) -> Result<()> {
         .await;
     }
     let client = stream::connect_ordinary(address).await?;
+    let flags = ClientFeatureFlags::start(ClientType::Cli, env!("CARGO_PKG_VERSION"));
+    let result = run_session(startup, address, client, &flags).await;
+    flags.shutdown().await;
+    result
+}
+
+async fn run_session(
+    startup: Startup,
+    address: SocketAddr,
+    client: Client,
+    flags: &ClientFeatureFlags,
+) -> Result<()> {
     let follower = Follower::new(client.clone())?;
     let session: SessionId = match startup {
         Startup::New(input) => client.create_session(&input).await?.session_id.into(),
         Startup::Open(session) => session,
         Startup::Help | Startup::Maintenance => unreachable!(),
     };
+    flags.set_session(&session);
     let mut screen = Screen::new(session.clone(), io::stdout());
     screen.line(&format!("会话 {}", screen::safe_line(session.as_str())))?;
     let resumed = match follower.open(&session).await {
