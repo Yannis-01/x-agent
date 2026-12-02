@@ -13,7 +13,7 @@
 
 `execute_context_assembly`、`execute_model_request`、`execute_tool_execution` 目前没有接入服务。它们先以空 delegate 实现，但必须使用最终设计的调用边界、取消语义和错误模型。
 
-旧 `agent-runtime` crate 暂时保留，保证现有 bootstrap、server 和旧测试继续编译。V2 是新增实现，后续可以逐步迁移旧调用方。
+旧 `agent-runtime` crate 的应用、检查点、审批和恢复逻辑集中在 V2 crate 的 `src/v1/`，对应的 Cordis 适配器位于 `src/plugin/v1/`。HTTP 通过 V2 排队，持久 Turn 使用 V1 执行内核处理 SQLite 事务和审批续跑。宿主通过显式的 `v1::` 路径引用这些过渡模块。公开的 `run_agent` 使用 Loop V5，可注入模型并在进程内维护会话历史。默认启动继续提供三个空 delegate。
 
 ## 2. 总体架构
 
@@ -218,12 +218,12 @@ Runtime 只消费报告中的 Run 标识、Outcome、Cleanup 和汇总信息，�
 
 - workspace 增加 `crates/core/plugins/execution-and-scheduling/agent-runtime-v2`。
 - 包名为 `codeagent-plugin-agent-runtime-v2`。
-- descriptor 使用 `agent_runtime_v2`，避免和旧插件 ID 冲突。
+- descriptor 使用 `agent_runtime_v2`，占用原运行时在内置插件列表的位置。
 - V2 的插件入口实现 Activation、Factory 和生命周期挂载。
-- 旧 crate 保留并继续支持现有调用方。V2 的新测试直接使用 V2 公开接口。
+- 现有调用方改用 V2 crate，迁入的回归套件覆盖持久内核。公开对话和 HTTP 测试验证各自的模型入口。
 - 不复制或修改 Cordis 实现。V2 只使用 `cordis-plugin-sdk`。
 
-后续调用方迁移可以让旧业务 API 逐步改用 V2 的 Runtime 和 Loop，但不作为本次规格的隐含前置条件。
+HTTP 的持久执行和进程内对话分别按会话维护代次，共享 Runtime 的实例容量和关闭流程。持久 Turn 中断后可以通过应用控制接口恢复或取消。
 
 ## 9. 测试与验证
 
@@ -254,4 +254,4 @@ Runtime 只消费报告中的 Run 标识、Outcome、Cleanup 和汇总信息，�
 
 ## 10. 持久化内容审查
 
-本次规格更新只修改设计文档，没有生成测试输出、快照、临时脚本、备份或缓存。旧 `agent-runtime` crate 及其测试保留，因为现有 bootstrap、server 和其他测试仍依赖其公开 API。完成调用方迁移并验证回归覆盖后，再单独评估删除旧内容。
+移除了被替换的 `agent-runtime` crate 和已过期的实施计划。迁入的回归套件随 V2 保留，用于核对应用、审批和恢复行为。

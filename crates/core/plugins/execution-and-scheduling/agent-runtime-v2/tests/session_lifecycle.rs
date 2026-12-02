@@ -1,3 +1,5 @@
+//! 在 Session 准备被阻塞时关闭实例或运行时，验证占位能唤醒等待者并防止迟到发布。
+
 use codeagent_plugin_agent_runtime_v2::{AgentRuntime, loop_runtime::DefaultLoopFactory};
 use core_contracts::execution_and_scheduling::*;
 use futures_util::poll;
@@ -8,7 +10,7 @@ use std::{
 };
 use tokio::time::timeout;
 
-/// Suspend the first query until its owner drops it. Any later generation can proceed.
+/// 只挂起第一次查询，使下一代创建请求可以继续。
 #[derive(Default)]
 struct BlockFirstQuery {
     queried: AtomicBool,
@@ -67,6 +69,7 @@ async fn promptly<T>(operation: impl Future<Output = T>) -> T {
         .expect("session preparation must be woken by retirement")
 }
 
+/// 在创建者首次 await 处暂停，验证 dispose 能同时唤醒创建者和加入者。
 #[tokio::test]
 async fn dispose_retires_an_unpublished_generation_and_allows_a_retry() {
     let runtime = runtime();
@@ -92,6 +95,7 @@ async fn dispose_retires_an_unpublished_generation_and_allows_a_retry() {
         .unwrap();
 }
 
+/// 关停期间应唤醒所有创建等待者，并禁止它们发布实例。
 #[tokio::test]
 async fn shutdown_wakes_session_creation_waiters_and_blocks_publication() {
     let runtime = runtime();
@@ -115,6 +119,7 @@ async fn shutdown_wakes_session_creation_waiters_and_blocks_publication() {
     assert!(runtime.get(&"s".into()).is_none());
 }
 
+/// 丢弃持有占位的 future 后，其他请求能看见中断并重试。
 #[tokio::test]
 async fn dropping_the_creation_request_releases_the_reservation_for_retry() {
     let runtime = runtime();

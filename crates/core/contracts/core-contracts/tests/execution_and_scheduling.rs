@@ -1,3 +1,5 @@
+//! 验证调度请求的序列化兼容性与成功报告的资源释放语义。
+
 use core_contracts::SessionId;
 use core_contracts::execution_and_scheduling::*;
 

@@ -2,7 +2,7 @@
 
 use super::LocalService;
 use crate::scheduler::{NativeDispatch, SchedulerSettings};
-use codeagent_plugin_agent_runtime::agent_loop::KernelTextGateway;
+use codeagent_plugin_agent_runtime_v2::v1::agent_loop::KernelTextGateway;
 use std::{future::Future, io, sync::Arc};
 
 impl LocalService {

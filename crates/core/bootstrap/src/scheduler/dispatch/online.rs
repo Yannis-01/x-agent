@@ -18,12 +18,12 @@ use crate::{
     turn_runner::{TurnRunOutcome, TurnRunner, TurnRunnerError, reject_scheduled, selected_store},
     worker_memory::VerifiedWorkerMemory,
 };
-use codeagent_plugin_agent_runtime::agent_loop::{
+use codeagent_plugin_agent_runtime_v2::v1::agent_loop::{
     ApprovalCapability, Budget, CheckpointSealKey, KernelContext, KernelLimits,
     KernelModelProvider, KernelTextGateway, TextOperation, TextProviderIdentity, TextToolCall,
     TextToolOutcome,
 };
-use codeagent_plugin_agent_runtime::application::TurnSnapshot;
+use codeagent_plugin_agent_runtime_v2::v1::application::TurnSnapshot;
 use codeagent_plugin_model_providers::LoopbackModelService;
 use codeagent_plugin_session_management::storage::{ApprovalRenewalReceipt, LinkedApprovalState};
 use core_contracts::{

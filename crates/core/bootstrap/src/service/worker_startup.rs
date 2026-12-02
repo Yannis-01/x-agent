@@ -15,7 +15,7 @@ use crate::{
     worker_stateful::{PluginStateGate, StatefulToolContext},
     worker_text_tool::capability,
 };
-use codeagent_plugin_agent_runtime::agent_loop::{TextOperation, TextProviderIdentity};
+use codeagent_plugin_agent_runtime_v2::v1::agent_loop::{TextOperation, TextProviderIdentity};
 use codeagent_plugin_configuration_and_feature_flags::{Profile, PublishedProfile};
 use codeagent_plugin_extension_management::{
     ActivationError, CapabilityDecl, InstallationError, PermissionSet, PluginManagerService,

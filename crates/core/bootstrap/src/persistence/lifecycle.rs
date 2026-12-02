@@ -4,7 +4,7 @@ pub(crate) use core_services::base::TurnLifecycleService;
 
 use super::{TurnPersistenceError, after_transition_snapshot, capture};
 use crate::{ServerState, observability::turn_metrics};
-use codeagent_plugin_agent_runtime::application::TurnTransition;
+use codeagent_plugin_agent_runtime_v2::v1::application::TurnTransition;
 use codeagent_plugin_session_management::storage::StorageError;
 use core_contracts::{
     DurableTurnTransition, DurableTurnVersion, TurnControlCommand, TurnControlReceipt,

@@ -1,7 +1,9 @@
 //! 用真实 Cordis 依赖验证建议规则进入权威授权路径。
 
 use super::*;
-use codeagent_plugin_agent_runtime::agent_loop::{KernelTextGateway, TextOperation, TextToolCall};
+use codeagent_plugin_agent_runtime_v2::v1::agent_loop::{
+    KernelTextGateway, TextOperation, TextToolCall,
+};
 use codeagent_plugin_authorization_and_approval::gateway::{
     CapabilityRequest, PolicyDecision, RiskLevel,
 };

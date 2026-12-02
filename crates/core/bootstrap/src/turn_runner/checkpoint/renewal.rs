@@ -4,7 +4,7 @@ use super::{TurnRunnerError, capture_snapshot, runtime::RuntimeApproval, selecte
 use crate::{
     ServerState, approval::renewal::Renewal, persistence::durable_write, turn_runner::TurnRunner,
 };
-use codeagent_plugin_agent_runtime::agent_loop::{
+use codeagent_plugin_agent_runtime_v2::v1::agent_loop::{
     CheckpointSealKey, KernelContext, KernelLimits, KernelModelProvider, KernelTextGateway,
     TurnCheckpoint,
 };

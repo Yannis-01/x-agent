@@ -1,7 +1,9 @@
+//! 将查询、恢复和首次创建编排成一次会话准备。
+
 use core_contracts::{SessionId, execution_and_scheduling::*};
 use std::{collections::HashSet, sync::Mutex};
 
-/// Session existence belongs to this delegate and survives agent disposal.
+/// 在本进程记录已创建的会话；释放 Agent 实例后仍可复用会话身份。
 #[derive(Default)]
 pub struct InMemorySession {
     sessions: Mutex<HashSet<SessionId>>,
@@ -51,6 +53,7 @@ impl SessionDelegate for InMemorySession {
         .ok_or(SessionDelegateError::NotFound)
     }
 }
+/// 已加载的会话可直接复用；并发创建冲突时转为恢复一次，已有实例遇到会话缺失则报错。
 pub(super) async fn prepare<S: SessionDelegate>(
     delegate: &S,
     request: &RunAgentRequest,

@@ -1,7 +1,7 @@
 //! 真实本机回环上验证原生续期候选权限与只读语义。
 
 use super::*;
-use codeagent_plugin_agent_runtime::agent_loop::{
+use codeagent_plugin_agent_runtime_v2::v1::agent_loop::{
     ApprovalCapability, ApprovalRisk, CheckpointSealKey, KernelModelProvider, KernelModelRequest,
     KernelTextGateway, ModelAction, ModelReply, ModelUsage, TextOperation, TextProviderIdentity,
     TextToolCall, TextToolOutcome,

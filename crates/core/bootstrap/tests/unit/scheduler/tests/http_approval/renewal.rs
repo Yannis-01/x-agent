@@ -55,7 +55,7 @@ async fn expired_approval_renewal_durably_replaces_one_checkpoint_without_replay
         .unwrap()
         .unwrap();
     let key = CheckpointSealKey::new([0x81; 32]);
-    let original = codeagent_plugin_agent_runtime::agent_loop::TurnCheckpoint::decode(
+    let original = codeagent_plugin_agent_runtime_v2::v1::agent_loop::TurnCheckpoint::decode(
         &key,
         &original.sealed_json,
     )
@@ -205,7 +205,7 @@ async fn expired_approval_renewal_durably_replaces_one_checkpoint_without_replay
         .load_approval_checkpoint(FIRST, new_version)
         .unwrap()
         .unwrap();
-    let renewed = codeagent_plugin_agent_runtime::agent_loop::TurnCheckpoint::decode(
+    let renewed = codeagent_plugin_agent_runtime_v2::v1::agent_loop::TurnCheckpoint::decode(
         &key,
         &renewed.sealed_json,
     )

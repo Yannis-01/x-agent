@@ -1,5 +1,5 @@
 use crate::ServerState;
-pub(super) use codeagent_plugin_agent_runtime::effects::dispatch::*;
+pub(super) use codeagent_plugin_agent_runtime_v2::v1::effects::dispatch::*;
 #[cfg(test)]
 use core_contracts::{ApprovalCapability, ApprovalRisk, Budget};
 #[cfg(test)]

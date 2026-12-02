@@ -1,7 +1,7 @@
 //! 验证三类可信驱动复用同一审批、意图和证明门槛。
 
 use super::*;
-use codeagent_plugin_agent_runtime::effects::artifact::hash;
+use codeagent_plugin_agent_runtime_v2::v1::effects::artifact::hash;
 use codeagent_plugin_session_management::storage::{
     ApprovalDecisionRecord, ApprovalOverview, MessageTurnAdmission, NewApprovalRequest,
     SqliteStore, TurnVersion, TurnWrite,

@@ -1,7 +1,7 @@
 use super::{files::ArtifactFiles, worker::WorkerArtifactDriver};
 use crate::{InstalledPluginInventory, ServerState};
-pub(crate) use codeagent_plugin_agent_runtime::effects::ArtifactPlugin;
-pub(super) use codeagent_plugin_agent_runtime::effects::artifact::{PERMISSION, PLUGIN_ID};
+pub(crate) use codeagent_plugin_agent_runtime_v2::v1::effects::ArtifactPlugin;
+pub(super) use codeagent_plugin_agent_runtime_v2::v1::effects::artifact::{PERMISSION, PLUGIN_ID};
 pub use core_services::base::ArtifactGateway;
 use core_services::base::GatewaySource;
 use std::{collections::BTreeSet, fs::File, io, path::Path, sync::Arc};
@@ -35,7 +35,7 @@ impl PreparedArtifactGateway {
         self,
         state: ServerState,
         worker: Option<WorkerArtifactDriver>,
-    ) -> io::Result<codeagent_plugin_agent_runtime::effects::ArtifactPluginConfig> {
+    ) -> io::Result<codeagent_plugin_agent_runtime_v2::v1::effects::ArtifactPluginConfig> {
         if let Some(worker) = &worker {
             state
                 .lock_policy()
@@ -43,7 +43,7 @@ impl PreparedArtifactGateway {
                 .register_permissions(worker.descriptor().plugin_id, self.permissions.clone());
         }
         Ok(
-            codeagent_plugin_agent_runtime::effects::ArtifactPluginConfig {
+            codeagent_plugin_agent_runtime_v2::v1::effects::ArtifactPluginConfig {
                 expected_policy: state
                     .capability_gateway
                     .gateway_source()
@@ -95,7 +95,9 @@ impl ArtifactGatewayExt for ArtifactGateway {
         };
         super::recovery::settle_confirmed_effects(
             state,
-            &codeagent_plugin_agent_runtime::effects::artifact::artifact_evidence(files.clone()),
+            &codeagent_plugin_agent_runtime_v2::v1::effects::artifact::artifact_evidence(
+                files.clone(),
+            ),
         );
         if let Some(runtime) = self.current_evidence() {
             super::recovery::settle_confirmed_effects(state, runtime.as_ref());

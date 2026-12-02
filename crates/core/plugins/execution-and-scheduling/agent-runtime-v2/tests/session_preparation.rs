@@ -1,3 +1,5 @@
+//! 用预设调用序列核对会话查询、创建冲突恢复和配置冲突的处理顺序。
+
 use codeagent_plugin_agent_runtime_v2::{AgentRuntime, DefaultLoopFactory};
 use core_contracts::execution_and_scheduling::*;
 use std::{
@@ -92,6 +94,7 @@ fn runtime(sessions: Sessions) -> AgentRuntime<DefaultLoopFactory, Sessions> {
     .unwrap()
 }
 
+/// 首次查询后会话被其他调用者创建，只应再恢复一次。
 #[tokio::test]
 async fn create_race_resumes_the_existing_session_once() {
     let sessions = Sessions::new([
@@ -105,6 +108,7 @@ async fn create_race_resumes_the_existing_session_once() {
     runtime.shutdown(ShutdownMode::Graceful).await.unwrap();
 }
 
+/// 已发布实例遇到会话消失应拒绝提交，并保留现有代次。
 #[tokio::test]
 async fn missing_session_rejects_followup_and_preserves_instance() {
     let sessions = Sessions::new([
@@ -124,6 +128,7 @@ async fn missing_session_rejects_followup_and_preserves_instance() {
     runtime.shutdown(ShutdownMode::Graceful).await.unwrap();
 }
 
+/// 配置冲突应在访问会话服务之前返回。
 #[tokio::test]
 async fn conflicting_options_fail_before_a_session_query() {
     let sessions = Sessions::new([Call::Query(Some(available()))]);

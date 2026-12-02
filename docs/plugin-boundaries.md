@@ -40,7 +40,7 @@ examples/plugins/                    # 可运行插件示例、Cargo 项目和�
 
 Cordis 运行时不在本仓：`cordis-rs`、`cordis-plugin-sdk`、`cordis-loader` 及其文档、API 生成链路和分层门禁在独立工程 [CodeAgent-Cordis](https://atomgit.com/rit-cac/CodeAgent-Cordis)。本仓通过根 `Cargo.toml` 的 `[workspace.dependencies]` 以 git 依赖引入前两者，固定到标签 `v0.2.0`，各 crate 写 `workspace = true`；开发者和 CI 需要对 CodeAgent-Cordis 的 SSH 读权限。
 
-`bootstrap/src/runtime.rs` 只负责执行器创建、执行入口与退出，不单独形成 crate。Context、Fiber、Registry、Service、Event 和资源生命周期仍只由 `cordis-rs` 实现。`agent-runtime/src/agent_loop` 是原 `agent-kernel` 的 Agent Turn 循环，与通用运行时分开。
+`bootstrap/src/runtime.rs` 只负责执行器创建、执行入口与退出，不单独形成 crate。Context、Fiber、Registry、Service、Event 和资源生命周期仍只由 `cordis-rs` 实现。原 `agent-kernel` 的持久 Turn 循环位于 `agent-runtime-v2/src/v1/agent_loop`，由 HTTP 路径使用。
 
 根目录 `contracts/` 保存跨语言 Proto、JSON Schema 和逻辑插件清单；`crates/core/contracts/` 保存 Rust 领域端口、Service 及 SDK。例如，`contracts/schemas/codeagent/v1/client/CreateSession.schema.json` 规定客户端 JSON 请求字段，`core-contracts::SessionCreator` 规定进程内创建会话的 Rust 接口，`core-services::SessionCreateService` 提供 Cordis 服务槽。传输边界负责解析、鉴权并转换为内部命令。
 
@@ -48,7 +48,7 @@ Cordis 运行时不在本仓：`cordis-rs`、`cordis-plugin-sdk`、`cordis-loade
 
 ## L2 与实现
 
-29 个逻辑位置包括 23 个平台位置与 6 个企业位置。目前 22 个位置有可运行 MVP，7 个按 SSOT 4.4 仅预留 ID/端口，不创建空实现目录。`contracts/core-plugins.json` 固定逻辑归属和交付状态，`scripts/generate_core_plugin_catalog.py` 生成 Rust 描述符，不能手改生成文件。
+28 个逻辑位置包括 22 个平台位置与 6 个企业位置。目前 21 个位置有可运行 MVP，7 个按 SSOT 4.4 仅预留 ID/端口，不创建空实现目录。`contracts/core-plugins.json` 固定逻辑归属和交付状态，`scripts/generate_core_plugin_catalog.py` 生成 Rust 描述符，不能手改生成文件。
 
 | L1 | plugin_id | 唯一实现 crate | 当前范围 |
 |---|---|---|---|
@@ -63,8 +63,7 @@ Cordis 运行时不在本仓：`cordis-rs`、`cordis-plugin-sdk`、`cordis-loade
 | `execution-and-scheduling` | `task_management` | `—` | 仅预留契约 |
 | `execution-and-scheduling` | `execution_plans` | `—` | 仅预留契约 |
 | `execution-and-scheduling` | `agent_coordination` | `—` | 仅预留契约 |
-| `execution-and-scheduling` | `agent_runtime` | `codeagent-plugin-agent-runtime` | 兼容现有 Turn、恢复和应用接口 |
-| `execution-and-scheduling` | `agent_runtime_v2` | `codeagent-plugin-agent-runtime-v2` | 可写 LocalService 发布的进程内 AgentRuntime，管理实例、FIFO 输入及多 Turn Loop |
+| `execution-and-scheduling` | `agent_runtime_v2` | `codeagent-plugin-agent-runtime-v2` | 会话调度、对话执行、Turn 检查点与恢复 |
 | `execution-and-scheduling` | `background_jobs` | `codeagent-plugin-background-jobs` | MVP |
 | `interfaces-and-services` | `sdk_integration` | `codeagent-plugin-sdk-integration` | MVP |
 | `interfaces-and-services` | `acp_integration` | `—` | 仅预留契约 |

@@ -1,3 +1,5 @@
+//! 校验工厂、服务名与逻辑插件目录使用相同的身份。
+
 use codeagent_plugin_agent_runtime_v2::{Factory, PLUGIN_ID};
 
 #[test]

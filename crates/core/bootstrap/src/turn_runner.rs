@@ -4,11 +4,11 @@ use crate::{
     ServerState, approval::is_runtime_approval_id, memory_ranker::MemoryRanker,
     observability::turn_metrics,
 };
-use codeagent_plugin_agent_runtime::agent_loop::{
+use codeagent_plugin_agent_runtime_v2::v1::agent_loop::{
     CheckpointSealKey, Kernel, KernelContext, KernelModelProvider, KernelOutcome, KernelRunError,
     KernelTextGateway, KernelTurnInput, TurnMachine,
 };
-use codeagent_plugin_agent_runtime::application::TurnSnapshot;
+use codeagent_plugin_agent_runtime_v2::v1::application::TurnSnapshot;
 use codeagent_plugin_session_management::storage::LinkedApprovalState;
 use core_contracts::{ApprovalId, ErrorCategory, TurnId, TurnState};
 use std::sync::Arc;
@@ -22,6 +22,7 @@ mod claim;
 mod context;
 mod models;
 mod provider_pin;
+mod runtime;
 #[cfg(test)]
 #[path = "../tests/unit/turn_runner/tests.rs"]
 mod tests;
@@ -79,7 +80,7 @@ impl<'a, P: KernelModelProvider, G: KernelTextGateway> TurnRunner<'a, P, G> {
 
     pub(crate) fn with_model_observer(
         mut self,
-        observer: &'a dyn codeagent_plugin_agent_runtime::agent_loop::ModelCallObserver,
+        observer: &'a dyn codeagent_plugin_agent_runtime_v2::v1::agent_loop::ModelCallObserver,
     ) -> Self {
         self.kernel = self.kernel.with_model_observer(observer);
         self
@@ -102,11 +103,20 @@ impl<'a, P: KernelModelProvider, G: KernelTextGateway> TurnRunner<'a, P, G> {
         context: KernelContext,
         shutdown: &watch::Receiver<bool>,
     ) -> Result<TurnRunOutcome, TurnRunnerError> {
-        self.run_active_checked(
+        runtime::run_persistent(
             state,
+            &turn.session_id,
             &turn.turn_id,
             context,
-            Some((turn.state_version, shutdown)),
+            async |context| {
+                self.run_active_checked(
+                    state,
+                    &turn.turn_id,
+                    context,
+                    Some((turn.state_version, shutdown)),
+                )
+                .await
+            },
         )
         .await
     }
@@ -363,18 +373,27 @@ impl<'a, P: KernelModelProvider, G: KernelTextGateway> TurnRunner<'a, P, G> {
         authorization
             .require_matches(checkpoint)
             .map_err(|_| TurnRunnerError::PinnedRouteUnavailable)?;
-        self.run_checked_approval(
+        runtime::run_persistent(
             state,
-            ResumeRequest {
-                state: state.clone(),
-                turn_id: turn.turn_id.clone(),
-                approval_id: checkpoint.approval_id().clone(),
-                waiting_version: version,
-                context,
-                key,
-                original: None,
-                authorization: Some(authorization),
-                shutdown: Some(shutdown),
+            &turn.session_id,
+            &turn.turn_id,
+            context,
+            async |context| {
+                self.run_checked_approval(
+                    state,
+                    ResumeRequest {
+                        state: state.clone(),
+                        turn_id: turn.turn_id.clone(),
+                        approval_id: checkpoint.approval_id().clone(),
+                        waiting_version: version,
+                        context,
+                        key,
+                        original: None,
+                        authorization: Some(authorization),
+                        shutdown: Some(shutdown),
+                    },
+                )
+                .await
             },
         )
         .await
@@ -540,7 +559,7 @@ pub(crate) async fn reject_scheduled(
         context,
         KernelRunError {
             category,
-            usage: codeagent_plugin_agent_runtime::agent_loop::KernelUsage::default(),
+            usage: codeagent_plugin_agent_runtime_v2::v1::agent_loop::KernelUsage::default(),
         },
         true,
     )

@@ -69,6 +69,7 @@ id_type!(ApprovalId);
 id_type!(SnapshotId);
 id_type!(CheckpointId);
 
+/// 可在任务间克隆的取消信号；订阅方稍后开始等待也能观察到已发出的取消。
 #[derive(Clone, Debug)]
 pub struct CancellationToken(watch::Sender<bool>);
 
@@ -83,13 +84,15 @@ impl CancellationToken {
     pub fn new() -> Self {
         Self::default()
     }
+    /// 通知所有订阅者退出，重复取消保持同一状态。
     pub fn cancel(&self) {
         self.0.send_replace(true);
     }
+    /// 读取当前取消状态，供进入外部操作前快速检查。
     pub fn is_cancelled(&self) -> bool {
         *self.0.borrow()
     }
-    /// Waits for cancellation, including cancellation before this call.
+    /// 等待信号变为已取消；如果此前已取消，立即返回。
     pub async fn cancelled(&self) {
         let mut receiver = self.0.subscribe();
         let _ = receiver.wait_for(|cancelled| *cancelled).await;

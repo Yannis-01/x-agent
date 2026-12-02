@@ -1,6 +1,9 @@
+//! 绑定实例代次的控制与等待接口。关闭后仍可读取该代次保留的报告。
+
 use super::*;
 use std::sync::Weak;
 
+/// 控制指向固定代次；即使同一会话重建，也不会误取消新实例。
 pub struct AgentHandle<H: LoopHandle = <DefaultLoopFactory as LoopFactory>::Handle> {
     instance: Arc<Instance<H>>,
     registry: Weak<Mutex<Registry<H>>>,
@@ -20,19 +23,23 @@ impl<H: LoopHandle + 'static> AgentHandle<H> {
             registry: Arc::downgrade(registry),
         }
     }
+    /// 返回获取句柄时绑定的实例身份。
     pub fn identity(&self) -> &AgentIdentity {
         &self.instance.context.identity
     }
+    /// 读取此代次的实例快照及活动 Loop 的实时状态。
     pub fn status(&self) -> AgentSnapshot {
         self.instance.snapshot()
     }
+    /// 订阅最新快照，watch 允许合并中间状态。
     pub fn subscribe_status(&self) -> watch::Receiver<AgentSnapshot> {
         self.instance.updates.subscribe()
     }
+    /// 控制操作前比较实例引用，区分已释放与已被新代次替换的情况。
     fn verify_generation(&self) -> Result<(), AgentError> {
         if let Some(registry) = self.registry.upgrade() {
             let registry = registry.lock().unwrap();
-            match registry.entries.get(&self.identity().session_id) {
+            match registry.entries.get(&self.instance.slot) {
                 Some(Entry::Live(i)) if Arc::ptr_eq(i, &self.instance) => return Ok(()),
                 Some(_) => return Err(AgentError::StaleInstance),
                 None => {}
@@ -40,14 +47,17 @@ impl<H: LoopHandle + 'static> AgentHandle<H> {
         }
         Err(AgentError::Disposed)
     }
+    /// 取消此代次正在运行的一项，已排队输入保留。
     pub async fn abort(&self) -> Result<AbortReceipt, AgentError> {
         self.verify_generation()?;
         self.instance.request_abort(None)
     }
+    /// 只取消指定 Run，目标已切换时返回 StaleRun。
     pub async fn abort_run(&self, run_id: RunId) -> Result<AbortReceipt, AgentError> {
         self.verify_generation()?;
         self.instance.request_abort(Some(&run_id))
     }
+    /// 停止受理、取消活动及排队工作，worker 退出后移除属于本代次的映射。
     pub async fn dispose(&self) -> Result<(), AgentError> {
         match self.verify_generation() {
             Ok(()) => {}
@@ -60,13 +70,14 @@ impl<H: LoopHandle + 'static> AgentHandle<H> {
         self.instance.join().await?;
         if let Some(registry) = self.registry.upgrade() {
             let mut registry = registry.lock().unwrap();
-            if matches!(registry.entries.get(&self.identity().session_id),Some(Entry::Live(i)) if Arc::ptr_eq(i,&self.instance))
+            if matches!(registry.entries.get(&self.instance.slot),Some(Entry::Live(i)) if Arc::ptr_eq(i,&self.instance))
             {
-                registry.entries.remove(&self.identity().session_id);
+                registry.entries.remove(&self.instance.slot);
             }
         }
         Ok(())
     }
+    /// 等待实例空闲；故障或关闭会提前结束等待。
     pub async fn wait_idle(&self) -> Result<(), AgentError> {
         let mut changes = self.subscribe_status();
         loop {
@@ -80,9 +91,11 @@ impl<H: LoopHandle + 'static> AgentHandle<H> {
             changes.changed().await.map_err(|_| AgentError::Disposed)?;
         }
     }
+    /// 根据受理回执等待输入终态，包含未进入 Loop 的输入。
     pub async fn wait(&self, id: SubmissionId) -> Result<SubmissionReport, AgentError> {
         self.wait_report(Key::Submission(id)).await
     }
+    /// 根据已分配的 RunId 获取执行报告，启动失败以调度错误返回。
     pub async fn wait_run(&self, id: RunId) -> Result<RunReport, AgentError> {
         let report = self.wait_report(Key::Run(id)).await?;
         match report.outcome {
@@ -95,6 +108,7 @@ impl<H: LoopHandle + 'static> AgentHandle<H> {
                 .unwrap_or(AgentError::InstanceFaulted)),
         }
     }
+    /// 在同一临界区查询历史并订阅未完成输入，避免结算发生在两者之间。
     async fn wait_report(&self, key: Key) -> Result<SubmissionReport, AgentError> {
         let mut terminal = {
             let mut state = self.instance.state.lock().unwrap();

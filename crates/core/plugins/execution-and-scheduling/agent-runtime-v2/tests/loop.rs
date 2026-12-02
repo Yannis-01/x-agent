@@ -1,3 +1,5 @@
+//! 用可控的阶段服务与扩展验证轮次执行顺序、预算结算和取消竞争。
+
 use codeagent_plugin_agent_runtime_v2::{delegates::EmptyDelegates, loop_runtime::*};
 use core_contracts::{CancellationToken, execution_and_scheduling::*};
 use std::sync::{Arc, Mutex};
@@ -34,6 +36,7 @@ impl LoopExtension for Extension {
         })
     }
 }
+/// 每轮只结算一次，先发布 TurnEnd 再评估续推。
 #[tokio::test]
 async fn turns_finalize_once_and_continue_after_turn_end() {
     let ext = Arc::new(Extension::default());
@@ -58,6 +61,7 @@ async fn turns_finalize_once_and_continue_after_turn_end() {
     );
 }
 
+/// 扩展仍请求续推时，轮数上限应阻止启动下一轮。
 #[tokio::test]
 async fn max_turns_blocks_requested_continuation() {
     let handle = DefaultLoopFactory::default()
@@ -88,6 +92,7 @@ impl ModelRequestDelegate for Failure {
         })
     }
 }
+/// 模型失败后仍调用后置钩子、Finalize 和 TurnEnd。
 #[tokio::test]
 async fn failed_model_runs_after_finalize_and_turn_end() {
     let ext = Arc::new(Extension::default());
@@ -149,6 +154,7 @@ impl LoopExtension for RegisterCleanup {
         Box::pin(async { Ok(()) })
     }
 }
+/// 一个清理监听器先失败时，句柄应保持中断中直到其余监听器返回。
 #[tokio::test]
 async fn abort_keeps_interrupting_until_every_cleanup_and_seals_once() {
     let started = Arc::new(tokio::sync::Notify::new());
@@ -203,6 +209,7 @@ impl ModelRequestDelegate for MeasuredModel {
     }
 }
 
+/// 达到工具、token 或续推上限时保留已经提交的事实。
 #[tokio::test]
 async fn tool_token_and_continuation_limits_retain_work_already_submitted() {
     for (limits, reason, tools) in [
@@ -245,6 +252,7 @@ async fn tool_token_and_continuation_limits_retain_work_already_submitted() {
         assert_eq!(r.usage.prompt_tokens, 3);
     }
 }
+/// 阻塞中的模型服务应被时限唤醒，随后返回结算报告。
 #[tokio::test]
 async fn deadline_cancels_an_inflight_delegate_before_reporting() {
     let f = EngineFactory::new(
@@ -294,10 +302,13 @@ impl ContextAssemblyDelegate for HistoryAssembly {
         _: CancellationToken,
     ) -> Result<ContextAssemblyOutput, ContextAssemblyError> {
         if !input.history.is_empty() {
-            assert_eq!(input.history[0].messages, ["prior messages"]);
+            assert_eq!(
+                input.history[0].messages,
+                [core_contracts::KernelMessage::User("prior messages".into())]
+            );
         }
         Ok(ContextAssemblyOutput {
-            messages: vec!["prior messages".into()],
+            messages: vec![core_contracts::KernelMessage::User("prior messages".into())],
             ..Default::default()
         })
     }
@@ -312,6 +323,7 @@ impl LoopExtension for LastContinuation {
     }
 }
 
+/// 提交前的上下文错误可以经续推恢复，下一轮可读到前轮历史。
 #[tokio::test]
 async fn context_limit_before_submission_can_recover_and_history_is_preserved() {
     let last = Arc::new(LastContinuation::default());
@@ -353,6 +365,7 @@ impl ModelRequestDelegate for UnknownUsage {
         })
     }
 }
+/// 用量未知和工具额度恰好耗尽都应经过本轮结算。
 #[tokio::test]
 async fn unknown_usage_and_exact_tool_limit_stop_after_finalize() {
     let r = EngineFactory::new(EmptyDelegates, UnknownUsage, EmptyDelegates)
@@ -396,6 +409,7 @@ impl LoopExtension for BrokenHooks {
         Box::pin(async { Err("finalize error".into()) })
     }
 }
+/// 处理器及多个扩展同时失败时应按实际发生顺序保留错误。
 #[tokio::test]
 async fn handler_after_and_finalize_errors_are_retained_in_order() {
     let r = EngineFactory::new(EmptyDelegates, Failure, EmptyDelegates)
@@ -437,6 +451,7 @@ impl LoopExtension for PendingContinuation {
         })
     }
 }
+/// 暂停续推钩子，让取消先被受理，再检查没有开启下一轮。
 #[tokio::test]
 async fn accepted_abort_blocks_continuation_that_is_already_pending() {
     let extension = Arc::new(PendingContinuation {
@@ -543,10 +558,12 @@ async fn cancellation_in_loop_end(deadline: bool) {
     );
     assert_eq!(handle.status(), LoopStatus::Idle);
 }
+/// 在 LoopEnd 观察者等待期间取消，仍须等待已登记的清理。
 #[tokio::test]
 async fn late_abort_in_loop_end_waits_for_registered_cleanup() {
     cancellation_in_loop_end(false).await;
 }
+/// 让时限在 LoopEnd 期间到达，验证迟到的超时也执行清理。
 #[tokio::test]
 async fn late_deadline_in_loop_end_waits_for_registered_cleanup() {
     cancellation_in_loop_end(true).await;
@@ -569,6 +586,7 @@ impl LoopExtension for ObserveSettled {
         })
     }
 }
+/// 观察者先读到已结算的业务成功，其自身失败随后进入最终报告。
 #[tokio::test]
 async fn turn_end_observes_settled_success_before_observer_error_is_recorded() {
     let r = DefaultLoopFactory::default()

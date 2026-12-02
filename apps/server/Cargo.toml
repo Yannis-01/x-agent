@@ -52,9 +52,6 @@
 [ "dev-dependencies"."codeagent-plugin-agent-runtime-v2" ]
 "path" = "../../crates/core/plugins/execution-and-scheduling/agent-runtime-v2"
 
-[ "dev-dependencies"."codeagent-plugin-agent-runtime" ]
-"path" = "../../crates/core/plugins/execution-and-scheduling/agent-runtime"
-
 [ "dev-dependencies"."codeagent-plugin-session-management" ]
 "path" = "../../crates/core/plugins/context-management/session-management"
 

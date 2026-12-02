@@ -1,5 +1,5 @@
 use super::*;
-use codeagent_plugin_agent_runtime::application::AppPlugin;
+use codeagent_plugin_agent_runtime_v2::v1::application::AppPlugin;
 use cordis_rs::{PreparedPlugin, Runtime};
 
 #[tokio::test]

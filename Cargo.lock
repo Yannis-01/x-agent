@@ -439,7 +439,6 @@ dependencies = [
  "agent-runtime-activity",
  "async-trait",
  "axum",
- "codeagent-plugin-agent-runtime",
  "codeagent-plugin-agent-runtime-v2",
  "codeagent-plugin-authorization-and-approval",
  "codeagent-plugin-background-jobs",
@@ -503,7 +502,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "codeagent-plugin-agent-runtime"
+name = "codeagent-plugin-agent-runtime-v2"
 version = "0.1.0"
 dependencies = [
  "codeagent-plugin-authorization-and-approval",
@@ -521,16 +520,6 @@ dependencies = [
  "sha2",
  "tempfile",
  "thiserror",
- "tokio",
-]
-
-[[package]]
-name = "codeagent-plugin-agent-runtime-v2"
-version = "0.1.0"
-dependencies = [
- "cordis-plugin-sdk",
- "core-contracts",
- "futures-util",
  "tokio",
 ]
 
@@ -928,7 +917,6 @@ dependencies = [
  "agent-runtime-activity",
  "async-trait",
  "axum",
- "codeagent-plugin-agent-runtime",
  "codeagent-plugin-agent-runtime-v2",
  "codeagent-plugin-authorization-and-approval",
  "codeagent-plugin-background-jobs",

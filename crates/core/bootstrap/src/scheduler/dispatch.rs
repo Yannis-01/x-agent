@@ -5,10 +5,10 @@ use crate::{
     approval::renewal::Renewal,
     turn_runner::{TurnRunOutcome, TurnRunner, TurnRunnerError, read_context_error},
 };
-use codeagent_plugin_agent_runtime::agent_loop::{
+use codeagent_plugin_agent_runtime_v2::v1::agent_loop::{
     KernelContext, KernelLimits, KernelModelProvider, KernelTextGateway,
 };
-use codeagent_plugin_agent_runtime::application::TurnSnapshot;
+use codeagent_plugin_agent_runtime_v2::v1::application::TurnSnapshot;
 use codeagent_plugin_session_management::storage::{ApprovalRenewalReceipt, LinkedApprovalState};
 use core_contracts::{TurnContextReadError, TurnDispatchRequest, TurnProviderBinding};
 use std::future::Future;

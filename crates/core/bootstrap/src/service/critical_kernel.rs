@@ -1,10 +1,12 @@
 //! 服务端为原生 Kernel 插件绑定产品授权和存储契约。
 
 use super::{PersistenceService, critical_policy::PolicyService};
-pub(crate) use codeagent_plugin_agent_runtime::agent_loop::KernelService;
+pub(crate) use codeagent_plugin_agent_runtime_v2::v1::agent_loop::KernelService;
 
-pub(super) type KernelPlugin =
-    codeagent_plugin_agent_runtime::agent_loop::KernelPlugin<PolicyService, PersistenceService>;
+pub(super) type KernelPlugin = codeagent_plugin_agent_runtime_v2::v1::agent_loop::KernelPlugin<
+    PolicyService,
+    PersistenceService,
+>;
 
 #[cfg(test)]
 pub(crate) async fn closed_fixture() -> std::sync::Arc<KernelService> {

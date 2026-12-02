@@ -1,8 +1,11 @@
+//! 一个 Run 独占的执行上下文，保存当前轮工作数据、历史、预算和清理监听器。
+
 use super::CleanupListener;
 use core_contracts::{TurnId, execution_and_scheduling::*};
 use std::{collections::BTreeMap, sync::Arc};
 use tokio::time::Instant;
 
+/// 扩展可读取执行事实、调整本轮工作数据；阶段计数与终态由引擎维护。
 pub struct LoopContext {
     pub(super) input: LoopInput,
     pub(super) report: LoopReport,
@@ -14,7 +17,9 @@ pub struct LoopContext {
     pub(super) deadline: Option<Instant>,
     pub(super) usage_unknown: bool,
     pub(super) history: Vec<TurnData>,
+    /// 当前轮的消息、模型回复和工具结果，Turn 结束后移入本 Run 的历史。
     pub data: TurnData,
+    /// 同一 Run 内供多个扩展共享的键值数据。
     pub extras: BTreeMap<String, String>,
 }
 impl LoopContext {
@@ -44,33 +49,43 @@ impl LoopContext {
             usage_unknown: false,
         }
     }
+    /// 获取本次提交的原始输入，续推 Turn 继续关联该输入。
     pub fn prompt(&self) -> &Prompt {
         &self.input.prompt
     }
+    /// 标识本次运行，供监听器关联资源和审计信息。
     pub fn run_id(&self) -> &RunId {
         &self.input.run_id
     }
+    /// 读取实例创建时确定的身份、模型及工具策略。
     pub fn agent_context(&self) -> &AgentContext {
         &self.input.agent_context
     }
+    /// 同步检查本 Run 是否已经收到取消信号。
     pub fn is_cancelled(&self) -> bool {
         self.input.cancellation.is_cancelled()
     }
+    /// 等待显式取消或时限触发，中断正在等待的扩展操作。
     pub async fn cancelled(&self) {
         self.input.cancellation.cancelled().await;
     }
+    /// 读取截至当前阶段归集的 Run 用量。
     pub fn usage(&self) -> &UsageSummary {
         &self.report.usage
     }
+    /// 读取本次运行所有轮次共享的预算配置。
     pub fn limits(&self) -> &LoopLimits {
         &self.limits
     }
+    /// 获取按时间排列的续推决策及对应的实际启动情况。
     pub fn continuation_history(&self) -> &[ContinuationRecord] {
         &self.report.continuation_history
     }
+    /// 读取本 Run 此前已结算轮次的消息与工具输出。
     pub fn history(&self) -> &[TurnData] {
         &self.history
     }
+    /// 返回已记录的首个停止原因，供后续阶段沿用。
     pub fn stop_reason(&self) -> Option<&StopReason> {
         self.report.stop_reason.as_ref()
     }
@@ -89,15 +104,19 @@ impl LoopContext {
             )
         }
     }
+    /// 获取已结束 Turn 的审计摘要。
     pub fn turns(&self) -> &[TurnSummary] {
         &self.report.turns
     }
+    /// 查看当前 Turn 的提交事实、用量、阶段与错误。
     pub fn current_turn(&self) -> &TurnSummary {
         &self.current
     }
+    /// 登记本 Run 取消时必须等待的清理操作。
     pub fn register_cleanup(&mut self, listener: Arc<dyn CleanupListener>) {
         self.cleanup.push(listener)
     }
+    /// 由扩展请求在下一控制检查处停止，并保留提出原因。
     pub fn request_stop(&mut self, reason: impl Into<String>) {
         self.stop(StopReason::Requested(reason.into()))
     }

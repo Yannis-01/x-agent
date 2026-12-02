@@ -10,7 +10,7 @@ use axum::{
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
-use codeagent_plugin_agent_runtime::agent_loop::CheckpointSealKey;
+use codeagent_plugin_agent_runtime_v2::v1::agent_loop::CheckpointSealKey;
 use core_contracts::{ApprovalRenewalCommand, ApprovalRenewalReceipt};
 use serde::Deserialize;
 use std::sync::{Arc, Mutex};

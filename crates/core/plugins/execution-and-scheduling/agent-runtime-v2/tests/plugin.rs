@@ -1,3 +1,5 @@
+//! 通过 Cordis 的服务查询检验插件发布、退役及旧服务引用的行为。
+
 use codeagent_plugin_agent_runtime_v2::{Factory, PLUGIN_ID, runtime::AgentRuntime};
 use cordis_plugin_sdk::{Runtime, Service};
 use core_contracts::execution_and_scheduling::{AgentId, AgentOptions, Prompt, RunAgentRequest};
@@ -28,3 +30,7 @@ async fn activation_publishes_the_runtime_and_retirement_closes_cached_handles()
     assert!(context.lookup_service::<AgentRuntime>().is_err());
     assert!(runtime.run_agent(request).await.is_err());
 }
+
+// 使用同一套件验证 V1 的插件生命周期和应用服务事务。
+#[path = "plugin/v1/mod.rs"]
+mod v1;

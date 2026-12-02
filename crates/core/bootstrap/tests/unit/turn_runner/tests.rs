@@ -3,7 +3,7 @@
 use super::*;
 use crate::{ServerState, router};
 use axum::body::Body;
-use codeagent_plugin_agent_runtime::agent_loop::{
+use codeagent_plugin_agent_runtime_v2::v1::agent_loop::{
     KernelContext, KernelLimits, KernelMessage, KernelModelProvider, KernelModelRequest,
     KernelTextGateway, ModelAction, ModelReply, ModelUsage, TextOperation, TextToolCall,
     TextToolOutcome,

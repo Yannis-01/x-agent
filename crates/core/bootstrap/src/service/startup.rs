@@ -32,6 +32,8 @@ use storage::StartupStorage;
 #[derive(Default)]
 /// 可信启动器提供的扩展配置，YAML Profile 只配置已由代码接受的能力。
 pub(super) struct TrustedStartupPlugins {
+    /// 可信宿主为进程内对话指定的模型，生命周期跟随本次 Cordis 挂载。
+    pub(super) agent_model: Option<codeagent_plugin_agent_runtime_v2::SharedModel>,
     pub(super) package_trust: Option<TrustedKeyRing>,
     pub(super) policy_rules: Vec<codeagent_plugin_security_checks::PolicyRule>,
     pub(super) write_telemetry: Option<WriteTelemetrySink>,
@@ -56,6 +58,30 @@ impl LocalService {
 
     pub async fn open(data_dir: &Path, addr: SocketAddr, bearer: &str) -> io::Result<Self> {
         Self::open_with_profile(data_dir, addr, bearer, &Profile::default()).await
+    }
+
+    /// 用宿主提供的模型启动可写服务，调用方可通过 `agent_runtime()` 提交多轮对话。
+    /// HTTP Turn 的 Provider 和工具门禁由已有的 `serve_with_model` 接口装配。
+    pub async fn open_with_agent_model(
+        data_dir: &Path,
+        addr: SocketAddr,
+        bearer: &str,
+        profile: &Profile,
+        model: impl core_contracts::execution_and_scheduling::ModelRequestDelegate + 'static,
+    ) -> io::Result<Self> {
+        Self::open_configured(
+            data_dir,
+            addr,
+            bearer,
+            profile,
+            TrustedStartupPlugins {
+                agent_model: Some(codeagent_plugin_agent_runtime_v2::SharedModel::new(model)),
+                ..Default::default()
+            },
+            async |_: &mut Self| Ok(()),
+            |_| Ok(()),
+        )
+        .await
     }
 
     /// 将校验后的本机 Profile 应用到传输能力与 SQLite 快照策略。
@@ -295,8 +321,8 @@ impl LocalService {
                 )
                 .await?;
             let recovery_evidence = runtime
-                .mount_service::<_, codeagent_plugin_agent_runtime::recovery::RecoveryEvidenceService>(
-                    codeagent_plugin_agent_runtime::recovery::RecoveryEvidencePlugin,
+                .mount_service::<_, codeagent_plugin_agent_runtime_v2::v1::recovery::RecoveryEvidenceService>(
+                    codeagent_plugin_agent_runtime_v2::v1::recovery::RecoveryEvidencePlugin,
                     crate::persistence::SNAPSHOT_SCHEMA_VERSION.into(),
                 )
                 .await?;
@@ -381,7 +407,8 @@ impl LocalService {
                     deletion_fence.clone(),
                 )
                 .await?;
-                runtime_plugins::mount_v2(&mut runtime).await?;
+                // HTTP 调度器与进程内调用者共享同一个实例注册表和关停门禁。
+                state.agent_runtime = runtime_plugins::mount_v2(&mut runtime, plugins.agent_model).await?;
                 let devices = runtime
                     .mount_service::<_, crate::device_credentials::DeviceCredentials>(
                         crate::device_credentials::DeviceCredentialsPlugin,

@@ -117,7 +117,7 @@ async fn exercise(fault: Fault) {
         "runtime:\n  artifact_tool_enabled: true\n",
     )
     .unwrap();
-    let key = codeagent_plugin_agent_runtime::agent_loop::CheckpointSealKey::new([0x42; 32]);
+    let key = codeagent_plugin_agent_runtime_v2::v1::agent_loop::CheckpointSealKey::new([0x42; 32]);
     let service = LocalService::open_with_profile(path, loopback(), TOKEN, &profile)
         .await
         .unwrap()

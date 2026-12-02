@@ -1,3 +1,5 @@
+//! 为每次 Run 创建单独句柄，分别处理业务执行、取消受理和最终资源清理。
+
 mod context;
 mod engine;
 mod extensions;
@@ -9,12 +11,14 @@ pub use core_contracts::execution_and_scheduling::{
 };
 pub use extensions::{CleanupListener, HookFuture, LoopExtension};
 
-use crate::delegates::EmptyDelegates;
+use crate::delegates::{DefaultContext, EmptyDelegates, SharedModel};
 use core_contracts::execution_and_scheduling::*;
 use std::sync::{Arc, Mutex};
 
-pub type DefaultLoopFactory = EngineFactory<EmptyDelegates, EmptyDelegates, EmptyDelegates>;
+/// 默认 Loop 的具体工厂类型。
+pub type DefaultLoopFactory = EngineFactory<DefaultContext, SharedModel, EmptyDelegates>;
 
+/// 复用已装配的阶段服务和扩展，每次创建句柄时重新绑定 Run。
 pub struct EngineFactory<C, M, T> {
     context: Arc<C>,
     model: Arc<M>,
@@ -35,10 +39,15 @@ impl<C, M, T> Clone for EngineFactory<C, M, T> {
 }
 impl Default for DefaultLoopFactory {
     fn default() -> Self {
-        Self::new(EmptyDelegates, EmptyDelegates, EmptyDelegates)
+        Self::new(
+            DefaultContext::default(),
+            SharedModel::default(),
+            EmptyDelegates,
+        )
     }
 }
 impl<C, M, T> EngineFactory<C, M, T> {
+    /// 分别注入上下文装配、模型和工具服务，供所有新建句柄共享。
     pub fn new(context: C, model: M, tools: T) -> Self {
         Self {
             context: Arc::new(context),
@@ -48,10 +57,12 @@ impl<C, M, T> EngineFactory<C, M, T> {
             limits: LoopLimits::default(),
         }
     }
+    /// 设置新建 Run 使用的预算，计数在各个 Run 内独立。
     pub fn with_limits(mut self, limits: LoopLimits) -> Self {
         self.limits = limits;
         self
     }
+    /// 按优先级注册扩展，同一优先级保持原注册顺序。
     pub fn with_extension(mut self, extension: Arc<dyn LoopExtension>) -> Self {
         self.extensions.push(extension);
         self.extensions.sort_by_key(|e| e.priority());
@@ -81,6 +92,7 @@ struct Control {
     abort_requested: bool,
     turn_count: u32,
 }
+/// 驱动单个 Run 的一次性句柄；收尾期间仍可从其他任务查询和取消。
 pub struct EngineHandle<C, M, T> {
     input: LoopInput,
     engine: EngineFactory<C, M, T>,
@@ -159,6 +171,7 @@ impl<C: ContextAssemblyDelegate, M: ModelRequestDelegate, T: ToolExecutionDelega
 impl<C: ContextAssemblyDelegate, M: ModelRequestDelegate, T: ToolExecutionDelegate>
     EngineHandle<C, M, T>
 {
+    /// 在 LoopEnd 观察者退出前继续受理取消，确保迟到取消也能完成一次清理。
     async fn execute(&self, ctx: &mut LoopContext) {
         self.engine.run_turns(ctx, &self.control).await;
         ctx.stopped();
@@ -218,6 +231,15 @@ impl<C: ContextAssemblyDelegate, M: ModelRequestDelegate, T: ToolExecutionDelega
         } else {
             LoopOutcome::Completed
         };
+        // 最终观察者和清理已退出，此时才可交付最后一轮正文。
+        if ctx.report.outcome == LoopOutcome::Completed {
+            ctx.report.reply = ctx
+                .history
+                .last()
+                .map(|turn| &turn.model_response)
+                .filter(|reply| !reply.is_empty())
+                .cloned();
+        }
         self.control.lock().unwrap().status = LoopStatus::Idle;
     }
 }

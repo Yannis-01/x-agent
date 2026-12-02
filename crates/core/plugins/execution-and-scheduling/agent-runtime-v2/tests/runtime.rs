@@ -1,4 +1,7 @@
+//! 通过可控制完成时机的 Loop 句柄验证调度、代次隔离和终态交付。
+
 use codeagent_plugin_agent_runtime_v2::AgentRuntime;
+use codeagent_plugin_agent_runtime_v2::{DefaultLoopFactory, runtime::PersistentTurnSettlement};
 use core_contracts::{SessionId, execution_and_scheduling::*};
 
 fn request(session: &str, text: &str) -> RunAgentRequest {
@@ -9,6 +12,53 @@ fn request(session: &str, text: &str) -> RunAgentRequest {
     )
 }
 
+/// SQLite 标识按原值区分，达到容量时可回收空闲持久代次。
+#[tokio::test]
+async fn persistent_slots_keep_exact_ids_and_recycle_an_idle_generation() {
+    let runtime = AgentRuntime::new(
+        RuntimeConfig {
+            max_instances: 1,
+            ..Default::default()
+        },
+        DefaultLoopFactory::default(),
+        InMemorySession::default(),
+    )
+    .unwrap();
+    let spaced = SessionId::from(" session ");
+    let plain = SessionId::from("session");
+    let complete = async |_| {
+        (
+            PersistentTurnSettlement {
+                outcome: LoopOutcome::Completed,
+                reply: Some("reply".into()),
+                usage: UsageSummary::default(),
+            },
+            (),
+        )
+    };
+    runtime
+        .run_persistent_turn(spaced.clone(), "first".into(), complete)
+        .await
+        .unwrap();
+    let first = runtime.persistent_agent(&spaced).unwrap();
+    assert_eq!(first.identity().session_id, spaced);
+    assert!(runtime.persistent_agent(&plain).is_none());
+
+    runtime
+        .run_persistent_turn(plain.clone(), "second".into(), complete)
+        .await
+        .unwrap();
+    let second = runtime.persistent_agent(&plain).unwrap();
+    assert_ne!(
+        first.identity().agent_instance_id,
+        second.identity().agent_instance_id
+    );
+    assert!(runtime.persistent_agent(&spaced).is_none());
+    assert_eq!(first.status().status, AgentStatus::Disposed);
+    runtime.shutdown(ShutdownMode::Graceful).await.unwrap();
+}
+
+/// 旧句柄应能领取已结算报告，且无法取消同会话的新代次。
 #[tokio::test]
 async fn run_is_waitable_after_disposal_and_new_generation_is_distinct() {
     let runtime = AgentRuntime::default();
@@ -123,6 +173,7 @@ fn controlled(
     )
 }
 
+/// 让多个会话同时持有活动 Run，核对会话内 FIFO 与取消隔离。
 #[tokio::test]
 async fn fifo_isolated_by_session_and_abort_only_affects_target_run() {
     let (runtime, mut calls) = controlled(RuntimeConfig {
@@ -186,6 +237,7 @@ async fn fifo_isolated_by_session_and_abort_only_affects_target_run() {
     runtime.shutdown(ShutdownMode::Graceful).await.unwrap();
 }
 
+/// 在进入 Loop 前取消或创建失败时，队首都应继续获得执行机会。
 #[tokio::test]
 async fn pending_abort_and_creation_failure_release_the_next_input() {
     let (runtime, mut calls) = controlled(RuntimeConfig::default());
@@ -214,6 +266,7 @@ async fn pending_abort_and_creation_failure_release_the_next_input() {
     runtime.shutdown(ShutdownMode::Graceful).await.unwrap();
 }
 
+/// 身份错配、清理不安全或 worker panic 后实例应隔离并结算等候输入。
 #[tokio::test]
 async fn malformed_report_cleanup_failure_and_panics_quarantine_the_instance() {
     for mode in ["mismatch", "unsafe", "panic"] {
@@ -277,6 +330,7 @@ fn failure() -> LoopError {
     }
 }
 
+/// 失败原因必须同时出现在已执行报告及被跳过的后续提交中。
 #[tokio::test]
 async fn failed_run_preserves_errors_and_settles_queued_followups() {
     let (runtime, mut calls) = controlled(RuntimeConfig::default());
@@ -305,6 +359,7 @@ async fn failed_run_preserves_errors_and_settles_queued_followups() {
     runtime.shutdown(ShutdownMode::Graceful).await.unwrap();
 }
 
+/// 关闭超时仍拒绝新提交，重试时继续等待原先的运行。
 #[tokio::test]
 async fn shutdown_timeout_closes_admission_retry_joins_original_run() {
     let (runtime, mut calls) = controlled(RuntimeConfig {
@@ -348,6 +403,7 @@ async fn shutdown_timeout_closes_admission_retry_joins_original_run() {
     );
     assert_eq!(runtime.lifecycle(), RuntimeLifecycle::Closed);
 }
+/// 规范化的名单可以复用同一实例，过期和从未分配的标识返回不同错误。
 #[tokio::test]
 async fn admission_normalizes_tool_policy_and_distinguishes_expired_from_unknown() {
     let (runtime, mut calls) = controlled(RuntimeConfig {

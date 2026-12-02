@@ -1,8 +1,12 @@
+//! 公共业务阶段按钩子、事件、控制检查和适配器调用的协议运行。
+
 use super::*;
 
 impl<C: ContextAssemblyDelegate, M: ModelRequestDelegate, T: ToolExecutionDelegate>
     EngineFactory<C, M, T>
 {
+    /// 包围一次阶段处理器调用，记录被跳过、失败或完成的事实。
+
     pub(super) async fn execute_phase(&self, phase: Phase, ctx: &mut LoopContext) -> bool {
         for ext in &self.extensions {
             if ctx.stopped() {
@@ -54,6 +58,7 @@ impl<C: ContextAssemblyDelegate, M: ModelRequestDelegate, T: ToolExecutionDelega
         result == PhaseResult::Completed && !ctx.fatal && !ctx.stopped()
     }
 
+    /// 分派到对应服务并处理阶段专属数据，调用前后分别核对预算和提交事实。
     async fn handler(
         &self,
         phase: Phase,

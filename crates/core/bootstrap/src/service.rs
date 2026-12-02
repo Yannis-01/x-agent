@@ -5,7 +5,7 @@
 
 use self::builtin_runtime::BuiltinRuntime;
 use crate::{InstalledPluginInventory, ServerState};
-use codeagent_plugin_agent_runtime::agent_loop::CheckpointSealKey;
+use codeagent_plugin_agent_runtime_v2::v1::agent_loop::CheckpointSealKey;
 use codeagent_plugin_configuration_and_feature_flags::{Runtime, Transport};
 use codeagent_plugin_session_management::storage::{SessionDeletionFence, SqliteStore};
 use std::{
@@ -147,7 +147,7 @@ impl LocalService {
         self.artifact_gateway.clone()
     }
 
-    /// Access the in-process runtime published by writable server startup.
+    /// 获取当前 Cordis 代次发布的对话服务，可提交输入并等待实例报告。
     pub fn agent_runtime(
         &self,
     ) -> io::Result<Arc<codeagent_plugin_agent_runtime_v2::runtime::AgentRuntime>> {

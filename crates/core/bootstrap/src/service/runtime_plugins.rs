@@ -17,8 +17,8 @@ use crate::{
     turn_runner::{TurnContextPlugin, TurnContextService},
     turns::{TurnAdmissionPlugin, TurnAdmissionService},
 };
-use codeagent_plugin_agent_runtime::application::{AppPlugin, AppService};
-use codeagent_plugin_agent_runtime::recovery::{RecoveryPlugin, RecoveryService};
+use codeagent_plugin_agent_runtime_v2::v1::application::{AppPlugin, AppService};
+use codeagent_plugin_agent_runtime_v2::v1::recovery::{RecoveryPlugin, RecoveryService};
 use codeagent_plugin_configuration_and_feature_flags::{
     ProfilePlugin, ProfileService, PublishedProfile,
 };
@@ -126,14 +126,17 @@ pub(super) async fn mount(
     Ok(())
 }
 
-pub(super) async fn mount_v2(runtime: &mut BuiltinRuntime) -> io::Result<()> {
+/// 挂载可写服务使用的对话运行时，退役时由 Cordis 按代次撤销。
+pub(super) async fn mount_v2(
+    runtime: &mut BuiltinRuntime,
+    model: Option<codeagent_plugin_agent_runtime_v2::SharedModel>,
+) -> io::Result<Arc<codeagent_plugin_agent_runtime_v2::AgentRuntime>> {
     runtime
         .mount_service::<_, codeagent_plugin_agent_runtime_v2::runtime::AgentRuntime>(
             codeagent_plugin_agent_runtime_v2::Factory,
-            (),
+            model,
         )
-        .await?;
-    Ok(())
+        .await
 }
 
 pub(super) async fn mount_recovery(
@@ -158,7 +161,7 @@ pub(super) fn synchronize_startup(
     crate::persistence::RecoverySummary,
     codeagent_plugin_session_management::storage::StorageError,
 > {
-    use codeagent_plugin_agent_runtime::recovery::{RecoveryError, RecoveryServiceError};
+    use codeagent_plugin_agent_runtime_v2::v1::recovery::{RecoveryError, RecoveryServiceError};
     use codeagent_plugin_session_management::storage::StorageError;
 
     let report = recovery

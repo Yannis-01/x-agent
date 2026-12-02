@@ -1,6 +1,6 @@
 //! 应用层将已授权的只读文本能力映射到签名 WASI 组件。
 
-use codeagent_plugin_agent_runtime::agent_loop::{
+use codeagent_plugin_agent_runtime_v2::v1::agent_loop::{
     ApprovalCapability, Budget, KernelTextGateway, TextOperation, TextToolCall, TextToolOutcome,
 };
 use codeagent_plugin_extension_management::{

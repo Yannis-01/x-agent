@@ -1,7 +1,10 @@
+//! 编排每轮阶段、Finalize 和续推，在 Run 结束前汇总监听器清理结果。
+
 use super::*;
 use futures_util::{FutureExt, future::join_all};
 use std::panic::AssertUnwindSafe;
 
+/// 并行等待全部监听器，单个监听器失败或 panic 都记入报告。
 pub(super) async fn run_cleanup(
     listeners: &[Arc<dyn CleanupListener>],
     run_id: &RunId,
@@ -37,6 +40,7 @@ pub(super) async fn run_cleanup(
 impl<C: ContextAssemblyDelegate, M: ModelRequestDelegate, T: ToolExecutionDelegate>
     EngineFactory<C, M, T>
 {
+    /// 按注册顺序通知各扩展并归集错误，使后续观察者仍能读取事件。
     pub(super) async fn event(&self, event: LoopEvent, ctx: &mut LoopContext) -> bool {
         let mut ok = true;
         for e in &self.extensions {
@@ -48,6 +52,7 @@ impl<C: ContextAssemblyDelegate, M: ModelRequestDelegate, T: ToolExecutionDelega
         ok
     }
 
+    /// 开启新一轮前与取消操作共用控制锁，避免已受理取消后再启动续推。
     pub(super) async fn run_turns(&self, ctx: &mut LoopContext, control: &Mutex<Control>) {
         if ctx.stopped() {
             return;
@@ -104,6 +109,7 @@ impl<C: ContextAssemblyDelegate, M: ModelRequestDelegate, T: ToolExecutionDelega
         }
     }
 
+    /// 已开启的 Turn 始终进入 Finalize 和 TurnEnd，结算后归档本轮数据。
     async fn run_turn(&self, ctx: &mut LoopContext) {
         for ext in &self.extensions {
             if ctx.stopped() {

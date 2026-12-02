@@ -1,7 +1,7 @@
 //! 通过生产 HTTP 路由验证持久审批的调度行为。
 
 use super::*;
-use codeagent_plugin_agent_runtime::agent_loop::{
+use codeagent_plugin_agent_runtime_v2::v1::agent_loop::{
     ApprovalCapability, ApprovalRisk, TextProviderIdentity,
 };
 use serde_json::json;

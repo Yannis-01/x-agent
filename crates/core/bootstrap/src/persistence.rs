@@ -2,7 +2,7 @@
 //!
 //! 路由处理器只负责请求和响应映射，Session/Turn 的存储装配集中在这里。
 
-use codeagent_plugin_agent_runtime::application::{AppError, TurnTransition};
+use codeagent_plugin_agent_runtime_v2::v1::application::{AppError, TurnTransition};
 use codeagent_plugin_session_management::storage::{SnapshotTrigger, SqliteStore, StorageError};
 
 mod lifecycle;
