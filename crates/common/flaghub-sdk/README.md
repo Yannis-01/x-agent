@@ -58,3 +58,7 @@ cargo test --locked
 ```
 
 九个集成测试文件覆盖缓存、HTTP 契约、评估、保存组、分桶、轮询和 SDK 生命周期。网络用例使用本机回环后端。
+
+## 端到端验证 CodeAgent
+
+`tools/flaghub-server` 是一个独立的 crate，提供一个常驻内存的 FlagHub 后台：实现本 SDK 读取的两个端点，并带管理接口用于改配置、注入故障（不可用、401、挂起、空配置、超限）和查看客户端实际发来的请求。`tests/codeagent_e2e.rs` 用它驱动真实的 `codeagent-server` 二进制，验证启动拉取与落盘、重启后的版本比较、非阻塞初始化、fail-open 与缓存保留、凭据解析链和 Profile 覆写热更新。用法与场景见 [tools/flaghub-server/README.md](tools/flaghub-server/README.md)。

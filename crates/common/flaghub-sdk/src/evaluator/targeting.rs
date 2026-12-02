@@ -31,7 +31,7 @@ pub fn match_conditions(
 
 /// Evaluate one saved group; a group of unknown type does not match (detailed design §4.6).
 pub fn match_saved_group(group: &SavedGroupEntry, attrs: &Values) -> bool {
-    SavedGroup::new(group).is_some_and(|group| group.matches(attrs))
+    SavedGroup::new(group).matches(attrs)
 }
 
 /// Resolve and evaluate saved group targeting; a missing group counts as a match (§4.5).
@@ -129,22 +129,23 @@ pub(crate) enum SavedGroup {
         mode: ValueMatchType,
     },
     Conditions(Targeting),
+    Unsupported,
 }
 
 impl SavedGroup {
-    pub(crate) fn new(entry: &SavedGroupEntry) -> Option<Self> {
+    pub(crate) fn new(entry: &SavedGroupEntry) -> Self {
         match entry.group_type.as_str() {
-            "conditions" => Some(Self::Conditions(Targeting::from(TargetingRuleRef {
+            "conditions" => Self::Conditions(Targeting::from(TargetingRuleRef {
                 conditions: entry.conditions.as_deref(),
                 conditions_match_type: entry.conditions_match_type,
                 saved_groups: None,
-            }))),
-            "list" => Some(Self::List {
+            })),
+            "list" => Self::List {
                 attribute_key: entry.attribute_key.clone(),
                 values: entry.values.clone().unwrap_or_default(),
                 mode: entry.value_match_type.unwrap_or_default(),
-            }),
-            _ => None,
+            },
+            _ => Self::Unsupported,
         }
     }
 
@@ -183,6 +184,7 @@ impl SavedGroup {
                     }
                 })
             }
+            Self::Unsupported => false,
         }
     }
 }

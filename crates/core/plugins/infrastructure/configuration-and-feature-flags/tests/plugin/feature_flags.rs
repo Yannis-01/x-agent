@@ -86,6 +86,7 @@ async fn evaluates_injected_and_published_overrides_before_cached_rules_and_defa
                 process_overrides: HashMap::from([
                     ("preview".into(), json!(false)),
                     ("text".into(), json!("1")),
+                    ("true_text".into(), json!("true")),
                     ("object".into(), json!({"limit": 7_u64})),
                 ]),
                 ..Default::default()
@@ -141,6 +142,7 @@ async fn evaluates_injected_and_published_overrides_before_cached_rules_and_defa
     );
     assert!(!eval.is_on("preview"));
     assert!(!eval.is_on("text"));
+    assert!(eval.is_on("true_text"));
     assert_eq!(eval.get_feature_value("text", String::new()), "1");
     assert_eq!(
         eval.get_feature_value("object", json!({})),
@@ -227,6 +229,225 @@ async fn evaluates_injected_and_published_overrides_before_cached_rules_and_defa
     assert!(overrides.get_override("preview").is_none());
     assert!(attrs.get_attribute(session).is_none());
     profile.dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn retained_services_reject_reads_and_writes_after_disposal() {
+    let runtime = Runtime::new(tokio::runtime::Handle::current());
+    let ctx = runtime.context();
+    let (refreshes, _calls) = mpsc::unbounded_channel();
+    let retired = ctx
+        .plugin(
+            FeatureFlagsPlugin,
+            FeatureFlagsConfig {
+                provider: Some(Arc::new(Scripted { refreshes })),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let old_eval = ctx.lookup_service::<FeatureFlagSdk>().unwrap();
+    let old_overrides = ctx.lookup_service::<OverrideStore>().unwrap();
+    let old_registry = ctx.lookup_service::<FeatureRegistry>().unwrap();
+    let old_attrs = ctx.lookup_service::<AttributeStore>().unwrap();
+    let mut old_subscription = old_eval.subscribe();
+
+    old_overrides.set("protected", json!(true), OverrideLevel::Session);
+    old_registry.register_feature("registered", json!(true));
+    old_attrs.set_attribute("model_id", json!("old model"));
+    old_attrs.register_attribute_collector("session_id", || Some(json!("old session")));
+    assert!(old_eval.is_active());
+    assert!(old_eval.is_on("protected"));
+    assert!(old_eval.is_on("registered"));
+    assert_eq!(
+        old_overrides.get_override("protected"),
+        Some((json!(true), OverrideLevel::Session))
+    );
+    assert_eq!(
+        old_attrs.get_attribute("model_id"),
+        Some(json!("old model"))
+    );
+    assert_eq!(
+        old_attrs.collect_all_attributes()["session_id"],
+        "old session"
+    );
+    let deadline = Duration::from_secs(1);
+    tokio::time::timeout(deadline, old_subscription.changed())
+        .await
+        .unwrap()
+        .unwrap();
+
+    retired.dispose().await.unwrap();
+    assert_eq!(old_overrides.get_override("protected"), None);
+    assert_eq!(
+        old_eval.eval_feature("registered"),
+        FeatureEvaluation::default()
+    );
+    let replacement = ctx
+        .plugin(FeatureFlagsPlugin, FeatureFlagsConfig::default())
+        .await
+        .unwrap();
+    let eval = ctx.lookup_service::<FeatureFlagSdk>().unwrap();
+    let overrides = ctx.lookup_service::<OverrideStore>().unwrap();
+    let registry = ctx.lookup_service::<FeatureRegistry>().unwrap();
+    let attrs = ctx.lookup_service::<AttributeStore>().unwrap();
+    overrides.set("protected", json!(false), OverrideLevel::Session);
+    registry.register_feature("registered", json!(true));
+    attrs.set_attribute("model_id", json!("new model"));
+    attrs.set_attribute("client_type", json!("cli"));
+    attrs.register_attribute_collector("session_id", || Some(json!("new session")));
+
+    old_overrides.set("stale", json!(true), OverrideLevel::Session);
+    old_overrides.clear("protected", OverrideLevel::Session);
+    old_registry.register_feature("stale_default", json!(true));
+    old_registry.unregister_feature("registered");
+    old_attrs.set_attribute("model_id", json!("stale model"));
+    old_attrs.delete_attribute("client_type");
+    let retained = Arc::new(json!("stale collector"));
+    let captured = Arc::clone(&retained);
+    old_attrs.register_attribute_collector("entry_point", move || Some(captured.as_ref().clone()));
+    old_attrs.unregister_attribute_collector("session_id");
+
+    assert_eq!(Arc::strong_count(&retained), 1);
+    assert!(!old_eval.is_active());
+    assert!(!old_eval.is_on("protected"));
+    assert_eq!(
+        old_eval.get_feature_value("protected", "fallback".to_owned()),
+        "fallback"
+    );
+    assert_eq!(
+        old_eval.eval_feature("registered"),
+        FeatureEvaluation::default()
+    );
+    assert_eq!(old_overrides.get_override("protected"), None);
+    assert_eq!(old_overrides.get_override("stale"), None);
+    assert_eq!(old_attrs.get_attribute("model_id"), None);
+    assert!(old_attrs.collect_all_attributes().is_empty());
+    assert!(
+        tokio::time::timeout(deadline, old_subscription.changed())
+            .await
+            .unwrap()
+            .is_err()
+    );
+    assert!(
+        tokio::time::timeout(deadline, old_eval.subscribe().changed())
+            .await
+            .unwrap()
+            .is_err()
+    );
+
+    assert_eq!(overrides.get_override("stale"), None);
+    assert_eq!(
+        overrides.get_override("protected"),
+        Some((json!(false), OverrideLevel::Session))
+    );
+    assert!(eval.is_on("registered"));
+    assert!(!eval.is_on("stale_default"));
+    let values = attrs.collect_all_attributes();
+    assert_eq!(values["model_id"], "new model");
+    assert_eq!(values["client_type"], "cli");
+    assert_eq!(values["session_id"], "new session");
+    assert!(!values.contains_key("entry_point"));
+    replacement.dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn attribute_collectors_isolate_panics_in_snapshots_and_evaluations() {
+    let runtime = Runtime::new(tokio::runtime::Handle::current());
+    let ctx = runtime.context();
+    let (refreshes, _calls) = mpsc::unbounded_channel();
+    let flags = ctx
+        .plugin(
+            FeatureFlagsPlugin,
+            FeatureFlagsConfig {
+                provider: Some(Arc::new(Scripted { refreshes })),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let eval = ctx.lookup_service::<FeatureFlagSdk>().unwrap();
+    let attrs = ctx.lookup_service::<AttributeStore>().unwrap();
+    let model = attrs.get_attribute_key("model_id").unwrap();
+    let session = attrs.get_attribute_key("session_id").unwrap();
+    let model_samples = AtomicUsize::new(0);
+    attrs.register_attribute_collector(model, move || {
+        if model_samples.fetch_add(1, Ordering::Relaxed) == 0 {
+            Some(json!("first model"))
+        } else {
+            panic!("fixture model collector failed");
+        }
+    });
+    let sessions = AtomicUsize::new(0);
+    attrs.register_attribute_collector(session, move || {
+        Some(json!(sessions.fetch_add(1, Ordering::Relaxed)))
+    });
+
+    let first = attrs.collect_all_attributes();
+    assert_eq!(first.get(model), Some(&json!("first model")));
+    assert_eq!(first.get(session), Some(&json!(0_u64)));
+    assert_eq!(
+        eval.get_feature_value("context", Value::Null),
+        json!({"model": "first model", "session": 1_u64})
+    );
+    let after_panic = attrs.collect_all_attributes();
+    assert_eq!(after_panic.get(model), Some(&json!("first model")));
+    assert_eq!(after_panic.get(session), Some(&json!(2_u64)));
+    flags.dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn attribute_mutations_and_account_changes_share_a_value_table() {
+    let runtime = Runtime::new(tokio::runtime::Handle::current());
+    let ctx = runtime.context();
+    let (account, view) = watch::channel(AccountIdentity::default());
+    let identity = ctx
+        .plugin(
+            FunctionPlugin::new("test identity", move |ctx: PluginRunContext, _: Arc<()>| {
+                let view = view.clone();
+                async move {
+                    ctx.provide(Arc::new(AccountIdentityService::new(view)))?;
+                    Ok::<_, cordis_plugin_sdk::ResourceError>(())
+                }
+            }),
+            (),
+        )
+        .await
+        .unwrap();
+    let flags = ctx
+        .plugin(FeatureFlagsPlugin, FeatureFlagsConfig::default())
+        .await
+        .unwrap();
+    let attrs = ctx.lookup_service::<AttributeStore>().unwrap();
+    let w3 = attrs.get_attribute_key("w3Account").unwrap();
+    let user_id = attrs.get_attribute_key("userId").unwrap();
+    let department = attrs.get_attribute_key("department").unwrap();
+    let initial = attrs.collect_all_attributes();
+    assert_eq!(initial.get(w3), Some(&json!("")));
+    assert_eq!(initial.get(department), Some(&json!("")));
+
+    attrs.set_attribute(w3, json!("anonymous override"));
+    assert_eq!(attrs.get_attribute(w3), Some(json!("anonymous override")));
+    assert_eq!(attrs.get_attribute(user_id), None);
+    account.send_replace(AccountIdentity::new("alice".into(), "Dept".into(), None));
+    assert_eq!(attrs.get_attribute(w3), Some(json!("alice")));
+    assert_eq!(attrs.get_attribute(user_id), Some(json!("alice")));
+    assert_eq!(attrs.get_attribute(department), Some(json!("Dept/")));
+
+    attrs.set_attribute(w3, json!("updated"));
+    attrs.delete_attribute(department);
+    assert_eq!(attrs.get_attribute(department), None);
+    let updated = attrs.collect_all_attributes();
+    assert_eq!(updated.get(w3), Some(&json!("updated")));
+    assert!(!updated.contains_key(department));
+
+    account.send_replace(AccountIdentity::default());
+    let after_logout = attrs.collect_all_attributes();
+    assert!(!after_logout.contains_key(w3));
+    assert!(!after_logout.contains_key(user_id));
+    assert!(!after_logout.contains_key(department));
+    flags.dispose().await.unwrap();
+    identity.dispose().await.unwrap();
 }
 
 #[tokio::test(start_paused = true)]

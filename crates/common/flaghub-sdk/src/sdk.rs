@@ -77,7 +77,7 @@ impl FeatureFlagSDK {
         }
     }
 
-    /// Initialize once; repeated calls are no-ops and never block on the first fetch (§10.1).
+    /// Initialize or replace the refresh binding without waiting for an HTTP fetch (§10.1).
     pub async fn init(&self, options: SdkInitOptions) -> Result<(), InitError> {
         let executor = Handle::try_current().map_err(|_| InitError::NoRuntime)?;
         let api = Arc::new(FeatureFlagApiClient::new(FeatureFlagApiClientOptions {
@@ -136,7 +136,7 @@ impl FeatureFlagSDK {
         Ok(())
     }
 
-    /// Stop refreshing and drop the loaded snapshot; overrides and callbacks are kept (§10.5).
+    /// Stop refreshing and retain the loaded snapshot, overrides, and callbacks (§10.5).
     pub fn destroy(&self) {
         let destroyed = self
             .lifecycle

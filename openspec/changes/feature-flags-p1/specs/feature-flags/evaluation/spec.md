@@ -4,6 +4,24 @@
 
 ## ADDED Requirements
 
+### Requirement: 属性读写与采集隔离
+属性接口 SHALL 在同一张值表上执行设置、读取、删除和采集。身份切换时更新账号字段，登出时清除账号字段。采集失败 SHALL 保留旧值并继续采集其他属性。
+
+#### Scenario: 写入与登出
+- **WHEN** 已登录的宿主通过 AttributeStore 设置或删除账号字段，随后发布登出
+- **THEN** 属性读取与完整快照立即反映操作，登出后账号字段不再参与定向
+
+#### Scenario: 一个原生 collector 失败
+- **WHEN** 一个 collector unwind 且另一个 collector 成功
+- **THEN** 失败项保留原值，成功项返回新值，求值继续
+
+### Requirement: 远端值无法解码
+命中的远端值无法解码时，`is_on` SHALL 返回 false，泛型取值 SHALL 返回调用方兜底。无匹配时仍检查已注册默认值。
+
+#### Scenario: 注册 true 后命中无法解码的值
+- **WHEN** 开关注册 true 默认值，后端返回格式错误的 JSON 值
+- **THEN** 布尔结果为 false，泛型取值回落到其调用方默认值
+
 ### Requirement: 评估入口失败回默认值
 系统 SHALL 提供布尔、取值与完整归因三个评估入口；键不存在、配置缺失、解析失败或服务已退出时，布尔入口返回 false，取值入口返回调用方默认值，完整归因返回默认来源。
 

@@ -2,13 +2,14 @@ mod support;
 
 use axum::{Json, Router, routing::get};
 use codeagent_flaghub_sdk::{
-    ATTRIBUTE_REGISTRY, EvalSource, FeatureFlagSDK, SdkInitOptions, clear_all_for_tests,
-    collect_all_attributes, delete_attribute, get_attribute, get_attribute_key,
-    get_feature_flag_sdk, register_attribute_collector, set_attribute,
+    ATTRIBUTE_REGISTRY, EvalSource, FeatureFlagSDK, SdkInitOptions, attribute_store::Store,
+    clear_all_for_tests, collect_all_attributes, delete_attribute, get_attribute,
+    get_attribute_key, get_feature_flag_sdk, register_attribute_collector, set_attribute,
     unregister_attribute_collector,
 };
 use serde_json::{Value, json};
 use std::{
+    collections::HashMap,
     fs,
     sync::{
         Arc,
@@ -123,4 +124,28 @@ fn singleton_and_registry_share_the_attribute_store_and_keep_failed_collector_va
     unregister_attribute_collector(key);
     delete_attribute(key);
     assert!(get_attribute(key).is_none());
+}
+
+#[test]
+fn batch_attribute_update_replaces_and_deletes_only_the_specified_keys() {
+    let store = Store::new(HashMap::from([
+        ("userId".into(), json!("previous-user")),
+        ("w3Account".into(), json!("previous-account")),
+        ("platform_arch".into(), json!("linux-arm64")),
+    ]));
+
+    store.update_values([
+        ("userId", None),
+        ("w3Account", Some(json!("next-account"))),
+        ("department", Some(json!("Engineering/"))),
+    ]);
+
+    assert_eq!(
+        store.collect(),
+        HashMap::from([
+            ("w3Account".into(), json!("next-account")),
+            ("department".into(), json!("Engineering/")),
+            ("platform_arch".into(), json!("linux-arm64")),
+        ])
+    );
 }

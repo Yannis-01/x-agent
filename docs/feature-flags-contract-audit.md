@@ -1,6 +1,6 @@
 # 特性开关契约对照
 
-对照来源为 CodeAgentDesign 0c1b30c 的三份文档：《详细设计-内核-基础设施-附-特性开关SDK》（下称 SDK 篇）、《详细设计-内核-基础设施-04-特性开关》（下称插件篇）和《系统设计-内核-基础设施-特性开关》（下称系统规格）。对照对象是独立仓 FlagHubSDK v0.1.3（提交 611d485，Core 内快照见 `crates/common/flaghub-sdk/UPSTREAM`）和 `codex/feature-flags` 工作树的 Core 集成。
+对照来源为 CodeAgentDesign `bbdbc8f` 的《详细设计-内核-基础设施-附-特性开关SDK》（下称 SDK 篇）、《详细设计-内核-基础设施-04-特性开关》（下称插件篇）和《系统设计-内核-基础设施-特性开关》（下称系统规格）。SDK 源码快照为 `eaa46c4`，包含接口修复 `c8d1ff7` 和第二轮测试，来源见 `crates/common/flaghub-sdk/UPSTREAM`。Core 以合并 master 后的 P1 为基线。
 
 结论列的含义：一致表示签名与行为均按文档实现；等价表示实现形式不同但语义相同；有意差异表示文档字面与实现不同且已在 SDK README 记录理由；待消费方表示条款归属尚未交付的业务插件。
 
@@ -9,29 +9,29 @@
 | 条款 | 要求 | 实现与证据 | 结论 |
 |---|---|---|---|
 | §2.1 | sdk/cache/refresher/evaluator/api/hash_bucket/attribute_store/attribute_registry/error 九个模块 | 同名文件；定向在 `evaluator/targeting.rs`，§3 类型在 `model.rs`；无聚合入口，调用方直接导入 `attribute_registry`/`attribute_store` | 一致 |
-| §3.1 | 评估引擎数据结构 | `model.rs` 与 `evaluator.rs` 同名字段；`EvalResult.value` 为 String | 一致，见有意差异 5 |
-| §3.2 | payload 类型与别名 | `model.rs` | 一致 |
+| §3.1 | 评估引擎数据结构 | `model.rs` 与 `evaluator.rs` 同名字段，`EvalResult.value` 为 String | 见有意差异 3 |
+| §3.2–3.3 | payload 与缓存类型 | `FeatureFlagCacheData` 是 `ConfigPayload` 的别名，线格式沿用设计 | Rust 类型形状有差异 |
 | §3.4 | SdkInitOptions / FeatureFlagApiClientOptions / RefresherOptions | 字段逐一对应 | 一致 |
 | §3.5 | 哈希版本 2、超时 5000、间隔 300000、`~/.cac` 缓存、FNV 常量 | `DEFAULT_HASH_VERSION`、`DEFAULT_TIMEOUT_MS`、`DEFAULT_INTERVAL_MS`、`default_cache_path` | 一致 |
 | §4.1–4.3 | 规则顺序、enabled 缺省 false、未知类型跳过、实验单源与兜底 | `evaluator.rs`；`tests/evaluator.rs` | 一致 |
 | §4.4 | 14 个操作符及数组语义 | `evaluator/targeting.rs`；条件表测试 | 一致 |
-| §4.5–4.7 | all/any/none、保存组、缺失保存组视为命中 | `tests/evaluate_targeting.rs` | 一致 |
+| §4.5–4.7 | all/any/none、保存组、缺失保存组视为命中 | `unsupported_saved_groups_do_not_match_but_missing_groups_still_do` 对照直接、缓存和 SDK 求值 | 已对齐 |
 | §4.8 | 评估异常表 | 除"全零权重"一行外逐行一致 | 见冲突 1 |
 | §4.9 | evaluate_feature、match_condition、match_conditions、match_saved_group、match_saved_group_targeting、targeting_matches | `lib.rs` 导出同名同参函数 | 一致 |
 | §5 | v1 SHA-1 与 v2 SHA-256+FNV，默认 v2 | 三组参考向量测试 | 一致 |
 | §6.1–6.4 | 两个端点、Bearer 优先于 X-Auth-Token、304、空 data 为 null | `api.rs`；`tests/feature_flag_api.rs` | 一致 |
-| §6.5 | 401 一次性告警及文案 | `AtomicBool`，文案逐条对齐 | 一致 |
+| §6.5 | 401 一次性告警及文案 | 状态优先于错误体大小检查。见 `unauthorized_status_takes_precedence_over_the_response_body_limit` | 已对齐 |
 | §6.6 | 超时、非 JSON、非数字版本、304、空对象均返回 None | `tests/feature_flag_api.rs`；响应体超过 `MAX_RESPONSE_BYTES` 同样返回 None（见有意差异 6） | 一致 |
-| §6.7 | fetch_version / fetch_config / set_auth_token / set_sdk_key | `api.rs`；setter 测试 | 一致 |
+| §6.7 | fetch_version / fetch_config / set_auth_token / set_sdk_key | 读取入口兼容。凭据 setter 返回 `Result<(), InitError>`，拒绝非法凭据时保留旧值 | setter 签名有差异 |
 | §7.1–7.4 | 覆写、内存、磁盘三级回退；构造时预加载；原子写 | `cache.rs`、`sdk.rs`；`tests/cache.rs`、`tests/sdk.rs` | 一致 |
 | §7.5 | 缓存文件格式与字段顺序 | `ConfigPayload` 字段序加两空格缩进；keyName 回填 | 一致 |
 | §7.6 | 空特性表守卫位于刷新层 | `RefreshDriver::fetch_and_publish`；空载荷测试 | 一致 |
-| §7.7 | PID 后缀临时文件 | 附加随机段 | 有意差异 6 |
-| §7.8 | 缓存异常表 | 其余一致；load_disk 缺文件保留内存快照 | 有意差异 5 |
+| §7.7 | PID 后缀临时文件 | 附加随机段 | 有意差异 5 |
+| §7.8 | 缓存异常表 | 缺文件时保留内存快照 | 有意差异 4 |
 | §7.9 | FeatureCache 十二个方法 | 全部存在 | 一致 |
 | §8.1–8.5 | 触发点、start 幂等、固定抖动、check_and_refresh、降级策略 | `refresher.rs`；`tests/refresher.rs` | 一致 |
 | §8.6 | 防重入、不可达、版本未变、空载荷、304 | 同上与 `tests/comprehensive.rs` | 一致 |
-| §8.7 | ConfigRefresher API | `start` 返回 Result | 有意差异 4 |
+| §8.7 | ConfigRefresher API | `start` 返回 Result，`check_and_refresh` 返回 `RefreshOutcome`，宿主可识别可用性与鉴权状态 | 返回值有差异 |
 | §9.1–9.4 | 统一值表、collector 返回 None 保留旧值、11 个属性键、进程隔离 | `attribute_store.rs`、`attribute_registry.rs`；`tests/sdk.rs` | 一致 |
 | §9.5–9.6 | 未注册键 panic；八个属性函数 | 全部存在 | 一致 |
 | §10.1 | init 流程 | `sdk.rs`；`tests/comprehensive.rs` | 一致 |
@@ -48,17 +48,17 @@
 
 | 条款 | 要求 | 实现与证据 | 结论 |
 |---|---|---|---|
-| §1.1 | FeatureFlagSdk 三入口，一切失败回默认值 | `core-services/src/base/feature_flags.rs`；`tests/plugin/feature_flags.rs` | 一致 |
+| §1.1 | FeatureFlagSDK 三入口，失败回默认值 | Cordis 发布 Rust 类型 `FeatureFlagSdk`。畸形远端数据使 `is_on` 返回 false，泛型值使用调用方默认值 | 行为对齐，Rust 类型名有差异 |
 | §1.1.3 | EvalResult 的 value/value_type/source/variant/experiment_id | `core-contracts::FeatureEvaluation` | 一致 |
 | §1.2 | OverrideStore set/clear/get_override，Session 大于 Process 大于 Remote | 同上测试逐级验证 | 一致 |
-| §1.3 | AttributeStore 七个方法 | 全部存在 | 一致，get_attribute_key 见冲突 2 |
+| §1.3 | AttributeStore 七个方法 | 共享值表支持设置、删除、登录态投影及登出清理。原生 collector unwind 时保留旧值 | 行为对齐，collector 和未知属性签名见冲突 2–3 |
 | §1.3 调用方 | 七项静态属性快照 | `runtime_attributes` 注入八项，多出的 client_type 按系统规格 13 | 一致 |
-| §1.4 | init/destroy 幂等、失败降级、不阻塞启动 | Core 由 Cordis 代次管理；客户端重复 start 复用实例；`terminal_and_core_refresh` 测试 | 等价 |
+| §1.4 | init/destroy 幂等、失败降级、不阻塞启动 | Core 通过 Cordis 代次装配和撤销，客户端用 `ClientFeatureFlags::start/shutdown`；账号切换在发布点检查代次 | 生命周期等价，宿主签名有差异 |
 | §2、§5 | 无独立 HTTP；配置响应含 feature_flags 映射 | `Profile.feature_flags` 随授权的 Profile 状态返回；`feature_flag_profile_updates` 测试 | 一致 |
 | §4 | FeatureRegistry 注册与注销 | 已发布为第四个类型化 Service；插件测试 | 一致 |
 | §3.1.6.7 | 告警一次性；sdkKey 不写日志 | SDK 刷新层与 API 层各一次性标志；凭据 header 标记 sensitive | 一致 |
 | §3.1.6.7 | 遥测属性清单 | 11 键注册表；Core 按请求传入 model_id 与 session_id | 一致 |
-| §3.1.6.10 | 环境变量与属性来源 | 密钥三级链、地址链、覆写表懒解析、cli_version 取宿主 crate 版本（`version_targeted` 断言） | 一致 |
+| §3.1.6.10 | 环境变量与属性来源 | 密钥三级链、地址链、覆写表懒解析。构建时注入 `CODEAGENT3_VERSION` 用于产品版本规则，缺省取宿主包版本 | 已对齐 |
 | §4 开关清单 | agent_teams、todo_v2、gap_footer 等由消费方注册 | agent_coordination、task_management、context_assembly 在 Core 中仍是预留 L2 | 待消费方 |
 | §3.1.6.10 集中门控 | AGENT_TEAMS、ENABLE_TASKS 等由消费方读取后注入 | 同上 | 待消费方 |
 
@@ -68,7 +68,7 @@
 |---|---|---|
 | 5 | 本地覆写优先、通知可取消、晚注册补发、销毁不清覆写与订阅 | 一致 |
 | 7 | 5 秒超时、双通道鉴权、401 一次性告警、空配置守卫 | 一致 |
-| 8 | 定时刷新默认关闭，5 分钟加一次性 ±10% 抖动 | 一致 |
+| 8 | 定时刷新默认关闭，5 分钟加一次性 ±10% 抖动 | `FF_ENABLE_AUTO_REFRESH=true` 显式开启，宿主的间隔设置优先 |
 | 9 | 三级读取、原子写、读写失败静默 | 一致 |
 | 10 | 三条初始化路径非阻塞幂等，就绪先于初始化完成 | 一致 |
 | 11 | 密钥三级链、FF_API_BASE_URL 只影响开关后台 | 一致 |
@@ -94,7 +94,13 @@
 7. SDK 与 Core 中所有 `Mutex`/`RwLock` 在锁中毒时恢复内部状态继续使用；`evaluator`/`targeting` 不含 `unreachable!`。保留的三处 panic（未注册属性名、SHA-1 前 4 字节、时间格式常量）均有 `PANIC-SAFETY` 说明。
 8. 编码契约要求 crate 根加 `#![warn(missing_docs)]`，而 bot-gate 的 doc-check 以 forbid 级运行 rustdoc，两者冲突（E0453）。取门禁为准，不加该属性；全部公开项已有 `///` 文档。
 
-## 验证
+接口层再核对后，订阅通过 watch revision 表示快照发布。受信任宿主可借助 `Client::refresh_with_guard` 在 SDK 提交前检查账号代次。此扩展保留既有 `Client::refresh`。
+
+## 接口复核验证
+
+默认包版本与注入产品版本的正常入口均完成 Core 定向测试。Cordis 插件、共享运行时、SDK、TUI、无界面客户端、Profile 与 OTLP 回归通过。独立模拟 FlagHub 驱动重新构建的 Core 服务，7 个端到端场景通过。Core 整个被测包集合的行覆盖率低于门槛，P1 源文件与测量细节见 [第二轮测试](../openspec/test-spec/feature-flags-test-spec/gap-report-round-2.md)。
+
+## 初版验证
 
 SDK 仓：`cargo fmt --check`、`cargo clippy --locked --all-targets -- -D warnings`、`cargo test --locked`（15 个集成测试与 README 示例）、`cargo +1.89.0 check`；`bot-gate run deep` 报告 `status=passed`（exit 0，schema 1.3.3）：fmt/check/clippy/test/doc-test/doc-check/supply-chain/coverage/metric 全部通过，行覆盖 94.7%，miri 与 sanitizer 通过，valgrind 按平台跳过。
 

@@ -13,7 +13,8 @@ use serde_json::Value;
 use std::{
     collections::HashMap,
     future::Future,
-    sync::{Arc, PoisonError, RwLock},
+    panic::{AssertUnwindSafe, catch_unwind},
+    sync::{Arc, Mutex, PoisonError, RwLock},
 };
 use tokio::sync::watch;
 
@@ -49,15 +50,15 @@ pub struct FeatureFlags {
     defaults: RwLock<HashMap<String, Value>>,
     attributes: Store,
     provider: Option<Arc<dyn FlagHubSdk>>,
-    account: Option<watch::Receiver<AccountIdentity>>,
+    account: Option<Mutex<watch::Receiver<AccountIdentity>>>,
     revision: watch::Receiver<u64>,
 }
 
 impl FeatureFlags {
-    ///     /// build the state and its refresh future; the owner spawns and cancels the future.
+    /// Build the state and its refresh future; the owner spawns and cancels the future.
     pub fn prepare(
         config: &FeatureFlagsConfig,
-        account: Option<watch::Receiver<AccountIdentity>>,
+        mut account: Option<watch::Receiver<AccountIdentity>>,
     ) -> (
         Self,
         Option<impl Future<Output = ()> + Send + 'static + use<>>,
@@ -70,19 +71,25 @@ impl FeatureFlags {
         let interval = config
             .refresh_interval
             .filter(|interval| !interval.is_zero());
-        let refresh = config.provider.clone().map(|sdk| {
-            let initial_account = account.as_ref().map(|source| source.borrow().clone());
-            refresh::run(sdk, account.clone(), initial_account, interval, publish)
+        let attributes = Store::new(config.attributes.clone());
+        let initial_account = account.as_mut().map(|source| {
+            let current = source.borrow_and_update();
+            attributes.update_values(account_values(&current, true));
+            current.clone()
         });
+        let refresh = config
+            .provider
+            .clone()
+            .map(|sdk| refresh::run(sdk, account.clone(), initial_account, interval, publish));
         let state = Self {
             overrides: RwLock::new(OverrideStores {
                 process: config.process_overrides.clone(),
                 ..OverrideStores::default()
             }),
             defaults: RwLock::default(),
-            attributes: Store::new(config.attributes.clone()),
+            attributes,
             provider: config.provider.clone(),
-            account,
+            account: account.map(Mutex::new),
             revision,
         };
         (state, refresh)
@@ -137,7 +144,7 @@ impl FeatureFlags {
             .remove(key);
     }
 
-    ///     /// observe evaluation state changes; the first observation sees the current revision.
+    /// Observe FlagHub snapshot publications, including any snapshot already loaded.
     pub fn subscribe(&self) -> watch::Receiver<u64> {
         let mut revision = self.revision.clone();
         if *revision.borrow_and_update() > 0 {
@@ -190,31 +197,35 @@ impl FeatureFlags {
         injected.or_else(|| profile_override().map(|value| (value, OverrideLevel::Remote)))
     }
 
-    ///     /// set a process attribute.
+    /// Set a process attribute.
     pub fn set_attribute(&self, key: &str, value: Value) {
+        self.sync_account_attributes();
         self.attributes.set(key, value);
     }
 
-    ///     /// read an attribute; account identity attributes take precedence.
+    /// Read a process attribute without running collectors.
     pub fn get_attribute(&self, key: &str) -> Option<Value> {
-        self.account
-            .as_ref()
-            .and_then(|source| {
-                account_values(&source.borrow())
-                    .into_iter()
-                    .find_map(|(name, value)| (key == name).then_some(value))
-            })
-            .or_else(|| self.attributes.get(key))
+        self.sync_account_attributes();
+        self.attributes.get(key)
     }
 
     /// Remove a process attribute.
     pub fn delete_attribute(&self, key: &str) {
+        self.sync_account_attributes();
         self.attributes.delete(key);
     }
 
-    /// Register a collector refreshed before every evaluation.
+    /// Register a collector refreshed before FlagHub rules are evaluated.
     pub fn register_attribute_collector(&self, key: &str, collector: Collector) {
-        self.attributes.register(key, collector);
+        // A native collector that unwinds should keep its last sample, just like a missing sample.
+        self.attributes.register(
+            key,
+            Arc::new(move || {
+                catch_unwind(AssertUnwindSafe(collector.as_ref()))
+                    .ok()
+                    .flatten()
+            }),
+        );
     }
 
     /// Remove a collector; the last collected value stays until deleted.
@@ -222,33 +233,45 @@ impl FeatureFlags {
         self.attributes.unregister(key);
     }
 
-    /// Collect process attributes overlaid with the account identity attributes.
+    /// Refresh collectors and return the current process attributes.
     pub fn collect_all_attributes(&self) -> FeatureAttributes {
-        let mut values = self.attributes.collect();
-        if let Some(source) = &self.account {
-            for (key, value) in account_values(&source.borrow()) {
-                values.insert(key.into(), value);
-            }
-        }
-        values
+        self.sync_account_attributes();
+        self.attributes.collect()
     }
 
     /// Resolve a registered attribute name, or report it as unknown.
     pub fn get_attribute_key(name: &str) -> Result<&'static str, UnknownFeatureAttribute> {
         attribute_registry::key(name).ok_or_else(|| UnknownFeatureAttribute(name.into()))
     }
+
+    fn sync_account_attributes(&self) {
+        let Some(account) = &self.account else {
+            return;
+        };
+        // One caller takes each watch revision and writes the entire identity before releasing it.
+        let mut source = account.lock().unwrap_or_else(PoisonError::into_inner);
+        let current = source.borrow_and_update();
+        if current.has_changed() {
+            self.attributes
+                .update_values(account_values(&current, false));
+        }
+    }
 }
 
-fn account_values(account: &AccountIdentity) -> [(&'static str, Value); 3] {
-    let department = &account.department_path;
-    let department = if department.is_empty() || department.ends_with('/') {
-        Value::from(department.as_str())
-    } else {
-        Value::from(format!("{department}/"))
-    };
+fn account_values(account: &AccountIdentity, initial: bool) -> [(&'static str, Option<Value>); 3] {
+    let account_id = account.account_id.as_str();
+    let user_id = (!account_id.is_empty()).then(|| Value::from(account_id));
+    let include_profile = initial || user_id.is_some() || !account.department_path.is_empty();
+    let department = include_profile.then(|| {
+        let mut path = account.department_path.clone();
+        if !path.is_empty() && !path.ends_with('/') {
+            path.push('/');
+        }
+        Value::from(path)
+    });
     [
-        (W3_ACCOUNT, Value::from(account.account_id.as_str())),
-        (USER_ID, Value::from(account.account_id.as_str())),
+        (W3_ACCOUNT, include_profile.then(|| Value::from(account_id))),
+        (USER_ID, user_id),
         (DEPARTMENT, department),
     ]
 }

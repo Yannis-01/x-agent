@@ -1,8 +1,12 @@
 mod support;
 
 use axum::{Json, Router, routing::get};
-use codeagent_flaghub_sdk::{EvalSource, FeatureFlagSDK, RefreshOutcome, SdkInitOptions};
+use codeagent_flaghub_sdk::{
+    ConfigPayload, EvalContext, EvalSource, FeatureDefinition, FeatureFlagSDK, RefreshOutcome,
+    SdkInitOptions, evaluate_feature, match_saved_group_targeting,
+};
 use serde_json::json;
+use std::{collections::HashMap, fs};
 
 #[tokio::test]
 async fn group_rules_survive_http_refresh_and_offline_restart() {
@@ -64,4 +68,43 @@ async fn group_rules_survive_http_refresh_and_offline_restart() {
         .attributes()
         .set("department", json!("EngineeringX/"));
     assert!(!offline.is_on("preview"));
+}
+
+#[test]
+fn unsupported_saved_groups_do_not_match_but_missing_groups_still_do() {
+    let flag = |group_id: i64| {
+        json!({"defaultValue":"false","valueType":"boolean","rules":[{
+            "kind":"force", "enabled":true, "value":"true",
+            "savedGroups":[{"matchType":"all","savedGroups":[group_id]}]
+        }]})
+    };
+    let config = json!({
+        "version": 11_i64,
+        "features": {"restricted": flag(1), "missing": flag(2)},
+        "savedGroups": {"unsupported": {"type":"unsupported","id":1_i64}}
+    });
+    let parsed: ConfigPayload = serde_json::from_value(config.clone()).unwrap();
+    let groups = HashMap::from([(1_i64, parsed.saved_groups["unsupported"].clone())]);
+    let context = EvalContext::default();
+    let root = tempfile::tempdir().unwrap();
+    let cache = root.path().join("feature-flag-cache.json");
+    fs::write(&cache, config.to_string()).unwrap();
+    let sdk = FeatureFlagSDK::with_cache_path(Some(cache));
+
+    for (key, matches, source) in [
+        ("restricted", false, EvalSource::DefaultValue),
+        ("missing", true, EvalSource::Force),
+    ] {
+        let definition = FeatureDefinition::from(&parsed.features[key]);
+        let group_target = &definition.rules[0].saved_groups.as_ref().unwrap()[0];
+        assert_eq!(
+            match_saved_group_targeting(group_target, &context.attributes, Some(&groups)),
+            matches
+        );
+        assert_eq!(
+            evaluate_feature(&definition, &context, None, Some(&groups)).source,
+            source
+        );
+        assert_eq!(sdk.eval_feature(key).source, source);
+    }
 }

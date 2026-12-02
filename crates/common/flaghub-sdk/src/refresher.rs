@@ -85,7 +85,7 @@ impl ConfigRefresher {
         }
     }
 
-    /// Compare versions and reload when the server moved ahead (§8.4).
+    /// Compare versions and reload when the server version differs (§8.4).
     pub async fn check_and_refresh(&self) -> RefreshOutcome {
         self.driver.refresh(None, false).await
     }
@@ -147,13 +147,23 @@ impl RefreshDriver {
     }
 
     pub(crate) async fn refresh(&self, auth_token: Option<&str>, force: bool) -> RefreshOutcome {
+        self.refresh_with_guard(auth_token, force, || Some(()))
+            .await
+    }
+
+    pub(crate) async fn refresh_with_guard<G>(
+        &self,
+        auth_token: Option<&str>,
+        force: bool,
+        permit: impl FnOnce() -> Option<G> + Send,
+    ) -> RefreshOutcome {
         let Ok(_refresh) = self.refresh.try_lock() else {
             return RefreshOutcome::Unchanged;
         };
         if !*self.active.lock().unwrap_or_else(PoisonError::into_inner) {
             return RefreshOutcome::Unchanged;
         }
-        let outcome = match self.fetch_and_publish(auth_token, force).await {
+        let outcome = match self.fetch_and_publish(auth_token, force, permit).await {
             Ok(()) => RefreshOutcome::Updated,
             Err(outcome) => outcome,
         };
@@ -190,10 +200,11 @@ impl RefreshDriver {
         outcome
     }
 
-    async fn fetch_and_publish(
+    async fn fetch_and_publish<G>(
         &self,
         token: Option<&str>,
         force: bool,
+        permit: impl FnOnce() -> Option<G> + Send,
     ) -> Result<(), RefreshOutcome> {
         let auth = self.api.authorization(token)?;
         let remote_version = self.api.version(&auth).await?;
@@ -215,6 +226,9 @@ impl RefreshDriver {
         if !*active {
             return Err(RefreshOutcome::Unchanged);
         }
+        let Some(_publication_guard) = permit() else {
+            return Err(RefreshOutcome::Unchanged);
+        };
         self.cache.publish(config);
         self.full_refresh.store(false, Ordering::Relaxed);
         Ok(())

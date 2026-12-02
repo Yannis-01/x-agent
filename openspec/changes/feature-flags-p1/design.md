@@ -1,6 +1,6 @@
 ## Context
 
-本变更是已交付实现的追溯基线。Core 的 `configuration_and_feature_flags` 插件原本只有 YAML Profile 与配置发布；特性开关部分在本变更中加入，并以独立仓 FlagHubSDK v0.1.3（`crates/common/flaghub-sdk`，提交 611d485）为规则求值、缓存和 HTTP 的实现。插件只负责 Cordis 适配：服务发布、代次接纳、覆写与 Profile 的衔接。客户端（TUI、无界面 CLI）不能依赖插件或 Service 槽，因此共用逻辑放在无 Cordis 依赖的 `crates/common/feature-flag-runtime`。
+本变更记录 P1 的实施和合并 master 后的接口复核。Core 的 `configuration_and_feature_flags` 插件在 YAML Profile 和配置发布之外增加特性开关。FlagHubSDK 源码快照实现规则求值、缓存和 HTTP，提交来源见 `crates/common/flaghub-sdk/UPSTREAM`。Cordis 插件负责服务发布、代次接纳、覆写与 Profile 衔接。Core 与两种客户端共用无 Cordis 依赖的 `crates/common/feature-flag-runtime`。
 
 文中的 `code/` 指 CodeAgentDesign 仓（提交 4a73445）的路径；`插件篇` 指 `code/function_spec/内核/Core-Infra/详细设计-内核-基础设施-04-特性开关.md`，`系统规格` 指 `code/system_spec/内核/基础设施/系统设计-内核-基础设施-特性开关.md`，`SDK 篇` 指 `code/function_spec/内核/Core-Infra/详细设计-内核-基础设施-附-特性开关SDK.md`。
 
@@ -62,7 +62,7 @@ routed_skills: [rust-async]
 | `crates/core/bootstrap/src/observability.rs` | OTLP 导出门控读取 `DISABLE_NONESSENTIAL_TRAFFIC` | 插件篇:1028、插件篇:925-930 | 4 |
 | `crates/core/contracts/core-sdk/src/feature_flags.rs` | 客户端进程实例：复用、会话属性、退出清理 | 系统规格:243-251、系统规格:259-266 | 3 |
 | `crates/core/contracts/core-sdk/src/bin/codeagent-client.rs`、`clients/tui/src/main.rs` | 无界面与 TUI 入口接入 | 系统规格:243-251 | 3 |
-| `crates/common/flaghub-sdk/**` | FlagHubSDK v0.1.3 源码快照 | SDK 篇:38-113、`crates/common/flaghub-sdk/UPSTREAM` | 4 |
+| `crates/common/flaghub-sdk/**` | FlagHubSDK 0.1.3 兼容源码快照 | SDK 篇:38-113、`crates/common/flaghub-sdk/UPSTREAM` | 4 |
 | `apps/server/tests/feature_flags.rs`、`apps/server/tests/local_service/hot_profile.rs`、`apps/server/tests/model_stream_signals/provider_metrics.rs` | Core 端到端：启动、账号切换、Profile 热更新、OTLP 门控 | 系统规格:356-367 | 1–4 |
 | `clients/tui/tests/loopback/feature_flags.rs`、`crates/core/contracts/core-sdk/tests/loopback/feature_flags.rs` | 真实客户端进程端到端 | 系统规格:243-251、系统规格:364 | 3 |
 | `crates/core/plugins/infrastructure/configuration-and-feature-flags/tests/plugin/feature_flags.rs` | Cordis 生命周期与求值链 | 插件篇:629-752、插件篇:440-453 | 2 |
@@ -90,24 +90,45 @@ routed_skills: [rust-async]
 
 ### D1-6. 进程入口与属性来源
 
-Core、TUI、无界面客户端各自构造运行实例并预热同一磁盘文件，内存快照互不同步。`cli_version` 由宿主 crate 传入，`client_type` 在启动时按入口环境计算，`session_id` 由会话入口写入，Core 的 `model_id` 与 `session_id` 按请求经 `get_feature_value_with` 传入而不写进程属性表。客户端重复初始化复用进程内实例，最后一个句柄退出时停止并等待刷新任务。
+Core、TUI、无界面客户端各自构造运行实例并预热同一磁盘文件，内存快照互不同步。`cli_version` 使用宿主产品版本，`client_type` 在启动时按入口环境计算，`session_id` 由会话入口写入，Core 的 `model_id` 与 `session_id` 按请求经 `get_feature_value_with` 传入而不写进程属性表。客户端重复初始化复用进程内实例，最后一个句柄退出时停止并等待刷新任务。
 
 ### D1-7. 可观测与门控
 
-告警与初始化失败日志由 SDK 以一次性方式输出，Core 的日志过滤器包含其 target。OTLP 导出器在每次导出前读取 `DISABLE_NONESSENTIAL_TRAFFIC`，进程环境覆写表提供初值，服务退出后门控回到禁用。
+告警与初始化失败日志由 SDK 以一次性方式输出，Core 的日志过滤器包含其 target。OTLP 导出器在每次导出前读取 `DISABLE_NONESSENTIAL_TRAFFIC`，进程环境覆写表提供初值，退出前冻结最后一次判定供 provider 冲刷。
 
 ### D1-8. 文档冲突取舍
 
 实验变体全零权重按 SDK 篇 §4.3 流程图跳过规则；`get_attribute_key` 在 SDK 内对未注册名称 panic，插件服务层返回 `UnknownFeatureAttribute` 错误；collector 返回 `Option<Value>` 表达降级。理由与出处见 `docs/feature-flags-contract-audit.md`。
 
+### D1-9. 同步 master 后的接口复核
+
+设计来源更新至 CodeAgentDesign `bbdbc8f`。两篇详细设计的接口条款与原 P1 基线相同。插件接口为 §3.1.6.6，SDK 接口为附录 §4.7、§6.5–6.7、§9.2、§10.1–10.6。
+
+- 评估三入口继续使用 `FeatureFlagSdk`、`FeatureEvaluation` 与 `DeserializeOwned`。`OverrideStore` 的优先级和 Profile 的布尔映射保持既有契约。以 Cordis 代次和 watch revision 提供生命周期与通知，通过 `Result` 反馈未知属性。SDK 的凭据 setter 返回 `Result`，刷新返回 `RefreshOutcome`，供宿主区分后续动作。
+- 适配器区分未知键与命中后解码失败。前者使用注册默认值，后者生成空的 `Default` 结果，使 `is_on` 返回 false，泛型取值使用调用方默认值。
+- 插件的属性读写共享一张值表。冷启动匿名值保留空的 `w3Account` 和 `department`，没有 `userId`。后续身份变更先原子投影，再执行业务操作。登出清除账号字段。原生 Rust collector 的 unwind 转成 `None`，保留旧值并让其他 collector 继续执行。SDK 层按 §9.2 保持原有 `Option` 约定。
+- Core、TUI、无界面客户端使用发布注入的 `CODEAGENT3_VERSION`，缺省时取宿主 crate 版本。启动配置 `FF_ENABLE_AUTO_REFRESH` 显式开启时采用默认 300 秒和一次固定抖动。显式宿主间隔优先。Core 的 5000 ms 调用约束继续由 SDK 默认值满足。
+- 账号切换由 watch 优先取消旧请求。宿主的生产 SDK binding 在最终发布点取得当前代次读许可，许可持有至内存和磁盘更新结束，阻止已切换身份的旧响应提交。状态订阅只随实际发布推进。OTLP 退出前保留最后一次门控结果供 provider 冲刷。
+- SDK 成功响应按字节上限流式读取。401 先走鉴权分支，仅告警一次，且不读取错误体。显式正数超时使用指定值。保存组索引区分已存在但不支持的组和不存在的组。前者不匹配，后者保留规格规定的 fail-open。
+
 ## Risks / Trade-offs
 
 - [两个进程同时写缓存文件] → 每次写入用带 PID 与随机段的临时文件再重命名；内存快照只在启动与账号变更时读盘，磁盘竞争不影响已加载的评估。
-- [账号切换时旧请求迟到] → `select!` 取消旧 future，SDK 发布前再次检查活跃标志。
+- [账号切换时旧请求迟到] → `select!` 取消旧 future，SDK 在缓存提交阶段同时检查活跃标志和账号代次。
 - [Profile 整表替换误删其他键] → 与 RFC 7396 删除语义一致，运维接口返回确认字段列表 `feature_flags`。
 - [非法覆写表 JSON 静默失效] → 设计要求"设了但没生效"而非报错；启动日志不输出该变量内容。
 
 ## Test Design
+
+### 接口复核新增矩阵
+
+| 行为 | 前置 | 期望值及设计依据 |
+|---|---|---|
+| 属性读写和失败隔离 | 已登录并具备一个故障 collector 和一个正常 collector | setter/get/delete 作用于同一张表，故障保留旧值，其他值刷新，登出清除账号字段（插件篇 755–828） |
+| 产品版本与轮询入口 | 注入非默认发行版版本，显式打开进程配置 | 定向规则使用发行版值；默认关闭，显式开启时用 300 秒，宿主设置优先（插件篇 944、1011，系统规格 226–230） |
+| 最终发布围栏 | HTTP 返回非空配置后，宿主拒绝旧代次许可 | 本次刷新保持原快照，内存与磁盘不被旧响应覆盖（插件篇 440–453，系统规格 259–266） |
+| SDK HTTP | 401 声明超限响应体；配置正数超时超过默认值 | 401 仍归类为鉴权失败，超限 200 不解析，显式超时保留（SDK 篇 346、664–693、1254） |
+| 保存组 | 同一规则分别使用未知类型但存在的组、缺失组 | 直接与缓存求值一致。前者回默认值，后者规则命中（SDK 篇 484–499） |
 
 ### 测试策略
 

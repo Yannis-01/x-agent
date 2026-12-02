@@ -52,6 +52,11 @@ use std::{
 
 type CliResult<T> = Result<T, Box<dyn Error>>;
 
+const PRODUCT_VERSION: &str = match option_env!("CODEAGENT3_VERSION") {
+    Some(version) => version,
+    None => env!("CARGO_PKG_VERSION"),
+};
+
 const HELP: &str = "codeagent-client [--disable-update] <command>
 codeagent-client --version
 codeagent-client server status
@@ -135,8 +140,7 @@ async fn run(args: &[&str]) -> CliResult<()> {
             return Ok(());
         }
         ["--version" | "-v" | "-V"] => {
-            let version = option_env!("CODEAGENT3_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"));
-            println!("codeagent-client {version}");
+            println!("codeagent-client {PRODUCT_VERSION}");
             return Ok(());
         }
         _ => {}
@@ -227,7 +231,7 @@ async fn run(args: &[&str]) -> CliResult<()> {
     if !preflight.permits(&client).await {
         return Ok(());
     }
-    let flags = ClientFeatureFlags::start(ClientType::SdkCli, env!("CARGO_PKG_VERSION"));
+    let flags = ClientFeatureFlags::start(ClientType::SdkCli, PRODUCT_VERSION);
     let result = execute(command, &client, allow_maintenance, &flags, address).await;
     flags.shutdown().await;
     client.close();

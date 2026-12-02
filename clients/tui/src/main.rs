@@ -37,6 +37,11 @@ use tokio::{
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
+const PRODUCT_VERSION: &str = match option_env!("CODEAGENT3_VERSION") {
+    Some(version) => version,
+    None => env!("CARGO_PKG_VERSION"),
+};
+
 const INPUT_HELP: &str = "输入文字以提交。/status 查看状态，/cancel <Turn ID> 取消，\n\
 /resume <Turn ID> 恢复，/message <消息 ID> 读取答复，/quit 退出。\n\
 /archive 归档当前会话，/restore 恢复已归档会话。\n\
@@ -83,7 +88,7 @@ async fn run(args: &[String]) -> Result<ExitCode> {
         return Ok(ExitCode::SUCCESS);
     }
     let client = stream::connect_ordinary(address).await?;
-    let flags = ClientFeatureFlags::start(ClientType::Cli, env!("CARGO_PKG_VERSION"));
+    let flags = ClientFeatureFlags::start(ClientType::Cli, PRODUCT_VERSION);
     let result = run_session(startup, address, client, &flags).await;
     flags.shutdown().await;
     result

@@ -62,7 +62,7 @@ pub(super) async fn mount(
         .mount_service::<_, FeatureFlagSdk>(
             FeatureFlagsPlugin,
             config_from_process(ProcessOptions {
-                cli_version: Some(env!("CARGO_PKG_VERSION").into()),
+                cli_version: Some(crate::PRODUCT_VERSION.into()),
                 ..ProcessOptions::default()
             }),
         )

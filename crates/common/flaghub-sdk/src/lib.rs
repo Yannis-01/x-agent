@@ -48,7 +48,7 @@ pub const LOG_TARGET: &str = "codeagent_feature_flags";
 pub enum RefreshOutcome {
     /// A new configuration was published.
     Updated,
-    /// The server is at the version already held.
+    /// No publication was needed or the refresh skipped publication.
     Unchanged,
     /// The server could not be reached or returned an unusable body.
     Unavailable,
@@ -117,8 +117,27 @@ impl Client {
 
     /// Compare versions first. A new account can see different data at the same version.
     pub async fn refresh(&self, auth_token: Option<&str>, account_changed: bool) -> RefreshOutcome {
+        self.refresh_with_guard(auth_token, account_changed, || Some(()))
+            .await
+    }
+
+    /// Refresh and request permission immediately before publishing to memory and disk.
+    ///
+    /// The callback runs only after a nonempty configuration has been fetched and is
+    /// ready to publish. Returning `None` keeps the current snapshot and reports
+    /// [`RefreshOutcome::Unchanged`]. A returned guard is held through publication.
+    pub async fn refresh_with_guard<G>(
+        &self,
+        auth_token: Option<&str>,
+        account_changed: bool,
+        permit: impl FnOnce() -> Option<G> + Send,
+    ) -> RefreshOutcome {
         match &self.driver {
-            Some(driver) => driver.refresh(auth_token, account_changed).await,
+            Some(driver) => {
+                driver
+                    .refresh_with_guard(auth_token, account_changed, permit)
+                    .await
+            }
             None => RefreshOutcome::Unchanged,
         }
     }

@@ -8,9 +8,13 @@ pub use codeagent_flaghub_sdk::{LOG_TARGET, RefreshOutcome, attribute_registry::
 pub use process::{ClientType, ProcessOptions, config_from_process, process_overrides};
 pub use state::FeatureFlags;
 
-use core_contracts::feature_flags::{FeatureAttributes, FeatureEvaluation};
+use core_contracts::{
+    feature_flags::{FeatureAttributes, FeatureEvaluation},
+    identity::AccountIdentity,
+};
 use serde_json::Value;
 use std::{collections::HashMap, future::Future, pin::Pin, sync::Arc, time::Duration};
+use tokio::sync::watch;
 
 /// boxed refresh future returned by [`FlagHubSdk::refresh`].
 pub type RefreshFuture<'a> = Pin<Box<dyn Future<Output = RefreshOutcome> + Send + 'a>>;
@@ -31,6 +35,18 @@ pub trait FlagHubSdk: Send + Sync + 'static {
         auth_token: Option<&'a str>,
         account_changed: bool,
     ) -> RefreshFuture<'a>;
+
+    /// Run a hosted refresh using a receiver marked at the request's starting identity.
+    ///
+    /// Backends with their own publication step can use the receiver to fence stale responses.
+    fn refresh_for_account<'a>(
+        &'a self,
+        auth_token: Option<&'a str>,
+        account_changed: bool,
+        _account: Option<&'a watch::Receiver<AccountIdentity>>,
+    ) -> RefreshFuture<'a> {
+        self.refresh(auth_token, account_changed)
+    }
 }
 
 #[derive(Clone, Default)]

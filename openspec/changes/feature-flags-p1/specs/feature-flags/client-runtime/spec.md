@@ -4,6 +4,13 @@ TUI 与无界面客户端各自持有进程内的特性开关运行实例，与 
 
 ## ADDED Requirements
 
+### Requirement: 发行版本属性
+Core、TUI 和无界面入口 SHALL 将发行版构建版本用作 `cli_version`，缺省时使用宿主包版本。
+
+#### Scenario: 注入非默认版本
+- **WHEN** 发布构建为宿主指定不同于包版本的产品版本
+- **THEN** 仅匹配产品版本的 FlagHub 定向规则能够命中
+
 ### Requirement: 非阻塞初始化
 客户端进入会话或执行命令前 SHALL 预热缓存并在后台刷新；远端响应挂起不得阻塞进入会话或命令结束，失败的刷新不写缓存。
 

@@ -34,6 +34,10 @@ const BEARER_TOKEN: &str = "local-fixture-bearer";
 const FIRST_ACCOUNT_TOKEN: &str = "first-account-token-fixture";
 const SECOND_ACCOUNT_TOKEN: &str = "second-account-token-fixture";
 const CACHE_PATH: &str = ".cac/feature-flag-cache.json";
+const PRODUCT_VERSION: &str = match option_env!("CODEAGENT3_VERSION") {
+    Some(version) => version,
+    None => env!("CARGO_PKG_VERSION"),
+};
 
 #[tokio::test]
 async fn feature_flags_follow_core_startup_and_account_changes() {
@@ -219,7 +223,7 @@ fn targeted_flags(department: &str) -> Value {
             }]},
             "version_targeted": {"defaultValue": "false", "valueType": "boolean", "rules": [{
                 "kind": "force", "value": "true", "enabled": true,
-                "conditions": [{"attribute": "cli_version", "operator": "=", "value": "0.1.0"}]
+                "conditions": [{"attribute": "cli_version", "operator": "=", "value": PRODUCT_VERSION}]
             }]}
         },
         "savedGroups": {},
@@ -290,7 +294,7 @@ async fn run_core(dir: &Path, overrides: ProcessOverrides) {
     assert!(!flags.is_on("model_targeted"));
     assert!(
         flags.is_on("version_targeted"),
-        "cli_version must be reported from the Core host crate"
+        "cli_version must match the Core product version"
     );
     assert!(
         flags.get_feature_value_with(

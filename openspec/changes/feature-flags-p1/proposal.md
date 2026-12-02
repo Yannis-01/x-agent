@@ -26,6 +26,8 @@ CodeAgentDesign 的《详细设计-内核-基础设施-04-特性开关》和《�
 
 ## Impact
 
+同步 master 后重新核验插件篇 §3.1.6.6 和 SDK 篇的公共接口。补齐已交付 P1 的产品版本、轮询入口、属性读写和账号切换发布边界，并修复 SDK 的超时、鉴权和保存组求值偏差。保留现有 Rust 调用签名、Profile wire 结构和正在使用的 Cordis 服务名。
+
 - 新增 crate `crates/common/feature-flag-runtime`（Core 与客户端共用）与 `crates/common/flaghub-sdk`（独立仓快照）。
 - 受影响契约：`core-contracts::feature_flags`、`core-services::base::feature_flags`、`core_contracts::identity::AccountIdentity`、`Profile.feature_flags`。
 - 受影响装配：`crates/core/bootstrap/src/service/runtime_plugins.rs`、`observability.rs`、`service.rs`、`service/hot_profile.rs`、`crates/core/contracts/core-sdk/src/feature_flags.rs` 及两个客户端入口。

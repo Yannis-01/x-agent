@@ -16,6 +16,7 @@ pub(super) async fn run(
         let current = account
             .as_mut()
             .map(|source| source.borrow_and_update().clone());
+        let publication_account = account.clone();
         let account_changed = previous_account != current;
         reload |= account_changed;
         previous_account = current.clone();
@@ -25,7 +26,11 @@ pub(super) async fn run(
         let outcome = tokio::select! {
             biased;
             _ = account_change(&mut account) => continue,
-            outcome = sdk.refresh(current.as_ref().and_then(AccountIdentity::auth_token), reload) => outcome,
+            outcome = sdk.refresh_for_account(
+                current.as_ref().and_then(AccountIdentity::auth_token),
+                reload,
+                publication_account.as_ref()
+            ) => outcome,
         };
         if matches!(outcome, RefreshOutcome::Updated | RefreshOutcome::Unchanged) {
             reload = false;

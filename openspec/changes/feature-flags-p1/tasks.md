@@ -14,6 +14,8 @@
 - [x] 1.9 Implement environment parsing and runtime attributes — anchor: crates/common/feature-flag-runtime/src/process.rs::config_from_process ← 系统规格:252-258::功能特性 11
 - [x] 1.10 Implement refresh loop with account rebuild — anchor: crates/common/feature-flag-runtime/src/refresh.rs::run ← 插件篇:440-453::配置刷新与登录重建流程
 - [x] 1.11 Bind FlagHubSDK client — anchor: crates/common/feature-flag-runtime/src/process.rs::Binding ← SDK 篇:10.6::SDK 主入口 API
+- [x] 1.12 Write tests for startup polling configuration and for account-gated publication — anchor: crates/common/feature-flag-runtime/tests
+- [x] 1.13 Implement explicit polling configuration and guard SDK publication against account changes — anchor: crates/common/feature-flag-runtime/src/process.rs::config_from_process ← 系统规格:226–230,259–266
 
 ## 2. Cordis 插件与装配
 
@@ -29,6 +31,8 @@
 - [x] 2.8 Preserve accepted map across restart — anchor: crates/core/plugins/infrastructure/configuration-and-feature-flags/src/manager.rs::ConfigManager::startup_overlay ← 系统规格:364::US-07
 - [x] 2.9 Mount plugin and expose identity publisher — anchor: crates/core/bootstrap/src/service/runtime_plugins.rs::mount ← 插件篇:841-856::init 入口
 - [x] 2.10 Expose feature_flags in Profile status — anchor: crates/core/bootstrap/src/service/hot_profile.rs::view ← 插件篇:904-910::后台查询接口
+- [x] 2.11 Write tests for identity attribute mutation, logout and collector unwind — anchor: crates/core/plugins/infrastructure/configuration-and-feature-flags/tests/plugin/feature_flags.rs
+- [x] 2.12 Implement shared attribute table semantics and collector isolation — anchor: crates/common/feature-flag-runtime/src/state.rs::FeatureFlags ← 插件篇:755–828::AttributeStore
 
 ## 3. 客户端运行时
 
@@ -39,6 +43,8 @@
 - [x] 3.3 Implement process-wide client runtime — anchor: crates/core/contracts/core-sdk/src/feature_flags.rs::ClientFeatureFlags::start ← 系统规格:243-251::功能特性 10
 - [x] 3.4 Implement identity publication and shutdown — anchor: crates/core/contracts/core-sdk/src/feature_flags.rs::ClientFeatureFlags::shutdown ← 系统规格:259-266::功能特性 12
 - [x] 3.5 Wire headless and TUI entry points — anchor: clients/tui/src/main.rs::run ← 系统规格:243-251::三条初始化路径
+- [x] 3.6 Verify version targeting with a different product version — anchor: apps/server/tests/feature_flags.rs::feature_flags_follow_core_startup_and_account_changes
+- [x] 3.7 Implement product-version selection across Core, TUI and headless — anchor: clients/tui/src/main.rs::run ← 插件篇:1011::cli_version
 
 ## 4. 观测门控、SDK 快照与文档
 
@@ -48,3 +54,5 @@
 - [x] 4.2 Implement traffic gate reading the flag — anchor: crates/core/bootstrap/src/observability.rs::TrafficGate::disabled ← 插件篇:1028::DISABLE_NONESSENTIAL_TRAFFIC
 - [x] 4.3 Vendor FlagHubSDK v0.1.3 snapshot — anchor: crates/common/flaghub-sdk/UPSTREAM
 - [x] 4.4 Document boundaries and contract audit — anchor: docs/feature-flags-contract-audit.md
+- [x] 4.5 Write SDK regressions for explicit timeout, oversized 401, saved-group parity and a denied publication — anchor: crates/common/flaghub-sdk/tests
+- [x] 4.6 Implement SDK fixes at the standalone source, synchronize the snapshot and update the contract audit — anchor: crates/common/flaghub-sdk/UPSTREAM ← SDK 篇:484–499,664–693,1254

@@ -50,6 +50,22 @@ impl Store {
             .insert(key.into(), value);
     }
 
+    /// Insert or remove the specified values in one write. Collectors are unchanged.
+    ///
+    /// A `Some` value replaces the existing value for that key. `None` removes it.
+    pub fn update_values(&self, values: impl IntoIterator<Item = (&'static str, Option<Value>)>) {
+        // Finish consuming the caller's iterator before acquiring the lock.
+        let values: Vec<_> = values.into_iter().collect();
+        let mut state = self.0.write().unwrap_or_else(PoisonError::into_inner);
+        for (key, value) in values {
+            if let Some(value) = value {
+                state.values.insert(key.into(), value);
+            } else {
+                state.values.remove(key);
+            }
+        }
+    }
+
     /// Remove a value. The collector for the key, if any, is kept.
     pub fn delete(&self, key: &str) {
         self.0

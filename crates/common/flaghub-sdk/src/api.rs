@@ -31,7 +31,7 @@ pub struct FeatureFlagApiClientOptions {
     pub auth_token: Option<String>,
     /// Initial project credential sent as `Authorization: Bearer`.
     pub sdk_key: Option<String>,
-    /// Request timeout; defaults to [`DEFAULT_TIMEOUT_MS`].
+    /// Request timeout; `None` or zero selects [`DEFAULT_TIMEOUT_MS`].
     pub timeout_ms: Option<u64>,
     /// Response body limit; defaults to `MAX_RESPONSE_BYTES`.
     pub max_response_bytes: Option<usize>,
@@ -65,7 +65,7 @@ struct Envelope<T> {
 }
 
 impl FeatureFlagApiClient {
-    /// Build a client; fails only on an invalid URL or credential (detailed design §6.6).
+    /// Validate the backend URL and credentials and build a client (detailed design §6.6).
     pub fn new(options: FeatureFlagApiClientOptions) -> Result<Self, InitError> {
         let mut base_url = Url::parse(&options.base_url).map_err(|_| InitError::InvalidUrl)?;
         if !matches!(base_url.scheme(), "http" | "https")
@@ -90,7 +90,7 @@ impl FeatureFlagApiClient {
             .filter(|ms| *ms > 0)
             .unwrap_or(DEFAULT_TIMEOUT_MS);
         let client = Client::builder()
-            .timeout(Duration::from_millis(timeout.min(DEFAULT_TIMEOUT_MS)))
+            .timeout(Duration::from_millis(timeout))
             .redirect(Policy::none())
             .build()
             .map_err(|_| InitError::HttpClient)?;
@@ -202,12 +202,6 @@ impl FeatureFlagApiClient {
             .send()
             .await
             .map_err(|_| RefreshOutcome::Unavailable)?;
-        if response
-            .content_length()
-            .is_some_and(|length| length > self.max_response_bytes as u64)
-        {
-            return Err(RefreshOutcome::Unavailable);
-        }
         match response.status() {
             StatusCode::NOT_MODIFIED => Err(RefreshOutcome::Unchanged),
             StatusCode::UNAUTHORIZED => {
@@ -254,16 +248,32 @@ async fn json<T: DeserializeOwned>(
     mut response: Response,
     max_bytes: usize,
 ) -> Result<T, RefreshOutcome> {
-    // Read in chunks so a body without a trustworthy Content-Length cannot force an
-    // allocation larger than the cap.
+    if response
+        .content_length()
+        .is_some_and(|length| length > max_bytes as u64)
+    {
+        return Err(RefreshOutcome::Unavailable);
+    }
+    // Bound the buffer even when the server does not report a Content-Length.
     let mut body = Vec::new();
     while let Some(chunk) = response
         .chunk()
         .await
         .map_err(|_| RefreshOutcome::Unavailable)?
     {
-        if body.len() + chunk.len() > max_bytes {
-            return Err(RefreshOutcome::Unavailable);
+        let next_len = body
+            .len()
+            .checked_add(chunk.len())
+            .filter(|length| *length <= max_bytes)
+            .ok_or(RefreshOutcome::Unavailable)?;
+        if next_len > body.capacity() {
+            let capacity = body
+                .capacity()
+                .saturating_mul(2)
+                .max(next_len)
+                .min(max_bytes);
+            body.try_reserve_exact(capacity - body.len())
+                .map_err(|_| RefreshOutcome::Unavailable)?;
         }
         body.extend_from_slice(&chunk);
     }

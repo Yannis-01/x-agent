@@ -114,3 +114,25 @@ Core 快照同步至 v0.1.3（24 个文件逐字节一致，`UPSTREAM` 记录 61
 | Core | 特性开关定向测试（server 2+1+1、plugin 4、core-sdk 1、tui 1、SDK 快照 15） | 全部通过 |
 | Core | 全工作区 `cargo test --locked --offline --workspace --all-targets --no-fail-fast` | 281 个目标，1925 通过，1 失败（`write_lock::blocked_resume_keeps_suspended_turn_and_replay_starts_it_once`，基线同样失败），4 忽略 |
 | Core（三 crate） | `bot-gate run deep` | 除 `metric`（BM402 工具不兼容）外全部 passed；度量按包单独运行均 passed |
+
+## 合并 master 后接口复核
+
+基线为 Core `1198ced` 与 CodeAgentDesign `bbdbc8f`。首轮结论为 `CHANGES_REQUESTED`。
+
+| 层级 | 设计依据 | 原实现与复核 |
+|---|---|---|
+| 实现·主要 | 插件篇 §1.1 的解析失败降级 | `Binding::evaluate` 把远端值解码失败当作无匹配，导致已注册的 true 默认值生效。由 `malformed_remote_value_does_not_enable_a_registered_flag` 锁定。 |
+| 实现·阻断 | 插件篇 §1.3 的异常隔离和属性读写 | `FeatureFlags` 的身份覆盖遮蔽 set/delete。collector unwind 传播到求值调用。分别由属性可读写和 panic 隔离回归锁定。 |
+| 实现·主要 | 插件篇 §3.1.6.10 的版本属性，系统规格功能特性 8 | Core、TUI 和无界面入口把包版本传给 SDK，产品定向失效。正常宿主没有显式轮询开关。用自定义发行版本构建与进程配置子测试复现。 |
+| 实现·阻断 | P1 账号切换规格的迟到响应和插件篇 440–453 | 原实现优先轮询 watch，最终内存/磁盘发布缺账号代次许可。使用 SDK 许可拒绝测试以及真实 Core binding 的旧版本 receiver 回归。 |
+| 实现·主要 | SDK 篇 §4.6–4.7、§6.5、§13.5 | 已存在但不支持的保存组误走缺失组路径，超限 401 误走不可用分支，正数超时被 5000 ms 截断。三处均有外部可观察回归。 |
+
+复核了 Profile 布尔映射、整表替换和跨重启读取。相关 wire 结构和调用入口与主线兼容。保留 Cordis 生命周期、属性 `Result` 与 `Option`、SDK 凭据 setter 的 `Result`、刷新 `RefreshOutcome`，差异及理由见 [契约对照](../../../docs/feature-flags-contract-audit.md)。
+
+范围裁决。企业登录提供方、IDaaS 和业务插件消费接线属于既定的 P1 后续集成。Core 的请求级模型属性继续由业务调用传入。原生 collector 可以读写单个属性，回调不应递归触发同一个 collector。账号发布许可与同步磁盘写入共用临界区，临界区内没有异步等待。
+
+### 第二轮接口复审
+
+P1 公开行为复审为 `APPROVED`。实际 Core binding 收到有效旧身份响应时，原评估和磁盘字节保持不变。同一后端在当前身份下可以发布，测试绕开刷新 select 分支直接验证提交许可。属性接口和失效代次通过 Cordis 服务验证。发布版本、Profile wire、SDK 端点和响应处理均有测试证据。
+
+SDK 结构化覆盖检查通过，行 95.78%、分支 82.69%。选择的 SDK 可运行变异最终检出 16/16。Core 运行时与 Cordis 开关适配源码行 94.87%、分支 91.94%。覆盖整个 Core 两 crate 的 BotGate 行检查为 87.05%，仍低于 90% 门槛。[测试差距](../../test-spec/feature-flags-test-spec/gap-report-round-2.md)

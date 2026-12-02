@@ -2,8 +2,9 @@
 
 use super::{FeatureFlagsConfig, FlagHubSdk, LOG_TARGET, RefreshFuture};
 use codeagent_flaghub_sdk::{Client, EvalSource, attribute_registry, default_cache_path};
-use core_contracts::feature_flags::{
-    FeatureAttributes, FeatureEvaluation, FeatureSource, FeatureValueType,
+use core_contracts::{
+    feature_flags::{FeatureAttributes, FeatureEvaluation, FeatureSource, FeatureValueType},
+    identity::AccountIdentity,
 };
 use serde_json::Value;
 use std::{
@@ -13,6 +14,9 @@ use std::{
     sync::{Arc, OnceLock},
     time::Duration,
 };
+use tokio::sync::watch;
+
+const DEFAULT_REFRESH_INTERVAL: Duration = Duration::from_secs(300);
 
 #[derive(Clone, Copy, Default)]
 /// host flavour reported as the `client_type` attribute.
@@ -33,7 +37,7 @@ pub struct ProcessOptions {
     pub sdk_key: Option<String>,
     /// shared cache file; `None` selects the default path.
     pub cache_path: Option<PathBuf>,
-    /// polling interval; `None` keeps polling off.
+    /// Explicit polling interval. Zero disables polling; `None` uses `FF_ENABLE_AUTO_REFRESH`.
     pub refresh_interval: Option<Duration>,
     /// host flavour reported as the `client_type` attribute.
     pub client_type: ClientType,
@@ -62,6 +66,7 @@ pub fn config_from_process(options: ProcessOptions) -> FeatureFlagsConfig {
         attributes: runtime_attributes(options.client_type, options.cli_version),
         refresh_interval: options
             .refresh_interval
+            .or_else(|| env_enabled("FF_ENABLE_AUTO_REFRESH").then_some(DEFAULT_REFRESH_INTERVAL))
             .filter(|interval| !interval.is_zero()),
     }
 }
@@ -78,6 +83,15 @@ pub fn process_overrides() -> &'static HashMap<String, Value> {
 
 fn env_value(name: &str) -> Option<String> {
     nonempty(env::var(name).ok())
+}
+
+fn env_enabled(name: &str) -> bool {
+    env_value(name).is_some_and(|value| {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
 }
 
 fn nonempty(value: Option<String>) -> Option<String> {
@@ -132,12 +146,7 @@ fn runtime_attributes(
 }
 
 fn client_type(entry: &str, default: ClientType) -> &str {
-    if env_value("GITHUB_ACTIONS").is_some_and(|value| {
-        matches!(
-            value.trim().to_ascii_lowercase().as_str(),
-            "1" | "true" | "yes" | "on"
-        )
-    }) {
+    if env_enabled("GITHUB_ACTIONS") {
         return "github-action";
     }
     match entry {
@@ -161,7 +170,6 @@ struct Binding(Client);
 impl FlagHubSdk for Binding {
     fn evaluate(&self, key: &str, attributes: &FeatureAttributes) -> Option<FeatureEvaluation> {
         let raw = self.0.evaluate(key, attributes)?;
-        let value = raw.decoded_value()?;
         let value_type = match raw.value_type.as_str() {
             "boolean" => FeatureValueType::Boolean,
             "number" => FeatureValueType::Number,
@@ -174,6 +182,9 @@ impl FlagHubSdk for Binding {
             EvalSource::Rollout => FeatureSource::Rollout,
             EvalSource::Experiment => FeatureSource::Experiment,
             EvalSource::NotFound => return None,
+        };
+        let Some(value) = raw.decoded_value() else {
+            return Some(FeatureEvaluation::default());
         };
         Some(FeatureEvaluation {
             value,
@@ -198,5 +209,27 @@ impl FlagHubSdk for Binding {
         account_changed: bool,
     ) -> RefreshFuture<'a> {
         Box::pin(self.0.refresh(auth_token, account_changed))
+    }
+
+    fn refresh_for_account<'a>(
+        &'a self,
+        auth_token: Option<&'a str>,
+        account_changed: bool,
+        account: Option<&'a watch::Receiver<AccountIdentity>>,
+    ) -> RefreshFuture<'a> {
+        Box::pin(
+            self.0
+                .refresh_with_guard(auth_token, account_changed, move || {
+                    let permit = account.map(watch::Receiver::borrow);
+                    if permit
+                        .as_ref()
+                        .is_some_and(|identity| identity.has_changed())
+                    {
+                        return None;
+                    }
+                    // Holding the watch read guard makes identity changes and cache publication atomic.
+                    Some(permit)
+                }),
+        )
     }
 }

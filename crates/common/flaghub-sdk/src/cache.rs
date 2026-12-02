@@ -255,7 +255,7 @@ impl From<ConfigPayload> for Snapshot {
         let groups = data
             .saved_groups
             .values()
-            .filter_map(|group| Some((group.id?, SavedGroup::new(group)?)))
+            .filter_map(|group| Some((group.id?, SavedGroup::new(group))))
             .collect();
         let experiments = data
             .experiments

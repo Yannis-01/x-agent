@@ -50,7 +50,7 @@ pub struct EvalResult {
 }
 
 impl EvalResult {
-    /// Decode `value` by `value_type` (detailed design §10.4); `None` when unknown or unparsable.
+    /// Decode by `value_type`, returning `None` for missing flags or unparseable values (§10.4).
     pub fn decoded_value(&self) -> Option<Value> {
         if self.source == EvalSource::NotFound {
             return None;
@@ -102,7 +102,7 @@ pub fn evaluate_feature(
     let groups = saved_groups
         .into_iter()
         .flatten()
-        .filter_map(|(id, group)| Some((*id, SavedGroup::new(group)?)))
+        .map(|(id, group)| (*id, SavedGroup::new(group)))
         .collect();
     evaluate(
         "",

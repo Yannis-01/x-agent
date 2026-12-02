@@ -1,4 +1,4 @@
-use codeagent_flaghub_sdk::{FeatureCache, FeatureFlagCacheData};
+use codeagent_flaghub_sdk::{Client, FeatureCache, FeatureFlagCacheData, attribute_store::Values};
 use serde_json::json;
 use std::fs;
 
@@ -48,4 +48,51 @@ async fn cache_reads_the_shared_format_and_indexes_groups_and_experiments() {
     reopened.clear();
     assert!(reopened.get_saved_group_by_id(9).is_none());
     assert!(reopened.get_experiments().is_empty());
+}
+
+#[test]
+fn hosted_cache_reload_detects_semantic_changes_even_at_the_same_version() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("feature-flag-cache.json");
+    let mut snapshot = json!({
+        "version": 42_i64,
+        "lastRefreshAt": "2026-11-25T10:00:00.000Z",
+        "features": {
+            "preview": {"defaultValue":"false","valueType":"boolean"},
+            "restricted": {"defaultValue":"false","valueType":"boolean","rules":[{
+                "kind":"force","enabled":true,"value":"true",
+                "savedGroups":[{"matchType":"all","savedGroups":[1_i64]}]
+            }]}
+        },
+        "savedGroups": {}
+    });
+    let write = |snapshot: &serde_json::Value| fs::write(&path, snapshot.to_string()).unwrap();
+    write(&snapshot);
+    let client = Client::offline(Some(path.clone()));
+    let evaluate = |key: &str| {
+        client
+            .evaluate(key, &Values::new())
+            .and_then(|result| result.decoded_value())
+    };
+
+    snapshot["lastRefreshAt"] = json!("2026-11-25T10:05:00.000Z");
+    write(&snapshot);
+    assert!(!client.reload_cache());
+
+    snapshot["features"]["preview"]["defaultValue"] = json!("true");
+    write(&snapshot);
+    assert!(client.reload_cache());
+    assert_eq!(evaluate("preview"), Some(json!(true)));
+
+    assert_eq!(evaluate("restricted"), Some(json!(true)));
+    snapshot["savedGroups"]["team"] = json!({
+        "type":"list","id":1_i64,"attributeKey":"department","values":["Engineering/"]
+    });
+    write(&snapshot);
+    assert!(client.reload_cache());
+    assert_eq!(evaluate("restricted"), Some(json!(false)));
+
+    snapshot["version"] = json!(43_i64);
+    write(&snapshot);
+    assert!(client.reload_cache());
 }
