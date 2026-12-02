@@ -76,6 +76,25 @@ class PluginBoundaries(unittest.TestCase):
         self.assertTrue(any("apps/host/src/lib.rs" in item and "Cordis lifecycle" in item
                             for item in CHECKER.check_boundaries(root)))
 
+    def test_cli_foundation_adapters_are_limited_to_plugin_modules(self):
+        implementation = "impl cordis_plugin_sdk::Plugin for Adapter {}"
+        for name in ("cmdline-host", "cli-framework"):
+            with self.subTest(name=name):
+                owner = f"crates/common/{name}"
+                root = self.fixture("", owner=owner)
+                source = root / owner / "src"
+                (source / "plugin.rs").write_text(implementation, encoding="utf-8")
+                self.assertEqual(CHECKER.check_boundaries(root), [])
+                (source / "plugin.rs").unlink()
+                (source / "lib.rs").write_text(implementation, encoding="utf-8")
+                issues = CHECKER.check_boundaries(root)
+                self.assertTrue(any("require src/plugin.rs" in issue for issue in issues))
+                self.assertTrue(any("src/lib.rs" in issue and "Cordis lifecycle" in issue for issue in issues))
+        owner = "crates/core/contracts/cmdline-contracts"
+        root = self.fixture("", owner=owner)
+        (root / owner / "src/plugin.rs").write_text(implementation, encoding="utf-8")
+        self.assertTrue(any("Cordis lifecycle" in issue for issue in CHECKER.check_boundaries(root)))
+
     def test_published_tutorial_can_demonstrate_plugin_lifecycle(self):
         root = self.fixture('', owner="examples/plugins/example")
         (root / "examples/plugins/example/src/lib.rs").write_text("impl Plugin for Example {}", encoding="utf-8")

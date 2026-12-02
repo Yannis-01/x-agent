@@ -1,0 +1,11 @@
+[package]
+name = "cmdline-host"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+cmdline-contracts = { path = "../../core/contracts/cmdline-contracts" }
+cordis-plugin-sdk = { workspace = true }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt", "macros"] }

@@ -7,6 +7,7 @@
 - [Core 实现与协议入口](codeagent-architecture.md)
 - [本机运行、持久化恢复与发行](operations-and-delivery.md)
 - [业务插件目录与依赖边界](plugin-boundaries.md)
+- [产品 CLI 框架](cli-framework.md)
 - [工程质量与测试布局](engineering-quality.md)
 
 ## 开发 Cordis 插件

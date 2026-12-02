@@ -13,6 +13,8 @@ use std::{env, ffi::OsString, io, net::SocketAddr, path::PathBuf, process::ExitC
 mod builtin_persistence;
 #[path = "cli/checkpoint_key.rs"]
 mod checkpoint_key;
+#[path = "cli/command_host.rs"]
+mod command_host;
 #[path = "cli/install_plugin.rs"]
 mod install_plugin;
 #[cfg(any(windows, target_os = "linux", target_os = "macos", test))]
@@ -290,8 +292,8 @@ fn text_route_operations(
     Ok(operations)
 }
 
-async fn run() -> io::Result<()> {
-    let mut args = env::args_os().skip(1).peekable();
+async fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
+    let mut args = args.peekable();
     if args.peek().is_some_and(|arg| arg == "--health-check") {
         if args.nth(1).is_some() {
             return Err(io::Error::new(
@@ -649,14 +651,35 @@ async fn run() -> io::Result<()> {
 }
 
 pub fn main() -> ExitCode {
-    let mut args = env::args_os().skip(1);
+    run_main(env::args_os().skip(1), None)
+}
+
+/// Start Core, with top-level commands supplied by the configured CLI plugins.
+pub fn main_with_commands(version: &str) -> ExitCode {
+    run_main(env::args_os().skip(1), Some(version))
+}
+
+fn run_main(args: impl Iterator<Item = OsString>, version: Option<&str>) -> ExitCode {
+    let mut args = args.peekable();
     if args
-        .next()
+        .peek()
         .is_some_and(|arg| arg == "--prepare-update-task")
     {
+        args.next();
         return ExitCode::from(product_releases::prepare_task(args));
     }
-    let result = crate::runtime::run(run());
+    if let Some(version) = version
+        && args.peek().is_some_and(|first| !is_legacy_startup(first))
+    {
+        return match crate::runtime::run(Box::pin(command_host::run(args.collect(), version))) {
+            Ok(code) => ExitCode::from(code),
+            Err(error) => {
+                eprintln!("CodeAgent command error: {error}");
+                ExitCode::from(2)
+            }
+        };
+    }
+    let result = crate::runtime::run(run(args));
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
@@ -664,4 +687,34 @@ pub fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+fn is_legacy_startup(first: &std::ffi::OsStr) -> bool {
+    use core_contracts::runtime_diagnostics::CoreCliCommand;
+
+    codeagent_plugin_cli_integration::classify(Some(first)) != CoreCliCommand::Serve
+        || matches!(
+            first.to_str(),
+            Some(
+                "--health-check"
+                    | "--data-dir"
+                    | "--bind"
+                    | "--profile"
+                    | "--model-address"
+                    | "--model"
+                    | "--model-streaming"
+                    | "--wasm-memory"
+                    | "--wasm-text-tool"
+                    | "--worker"
+                    | "--worker-stateful"
+                    | "--worker-stateful-text-tool"
+                    | "--worker-text-tool"
+                    | "--worker-stream-text-tool"
+                    | "--worker-provider"
+                    | "--worker-memory"
+                    | "--worker-executor"
+                    | "--windows-client-credentials"
+                    | "--managed-service"
+            )
+        )
 }

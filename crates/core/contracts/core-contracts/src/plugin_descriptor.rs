@@ -233,6 +233,14 @@ pub const BUILTIN_PLUGINS: &[LogicalPluginDescriptor] = &[
         delivered: true,
         enterprise: false,
     },
+    LogicalPluginDescriptor {
+        plugin_id: "cli_flag_commands",
+        domain: "interfaces-and-services",
+        directory: "crates/core/plugins/interfaces-and-services/cli-flag-commands",
+        crate_name: Some("codeagent_plugin_cli_flag_commands"),
+        delivered: true,
+        enterprise: false,
+    },
 ];
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ReservedPortContract {

@@ -9,6 +9,18 @@
 
 [ "dependencies" ]
 
+[ "dependencies"."cli-framework" ]
+"path" = "../../common/cli-framework"
+
+[ "dependencies"."cmdline-contracts" ]
+"path" = "../contracts/cmdline-contracts"
+
+[ "dependencies"."cmdline-host" ]
+"path" = "../../common/cmdline-host"
+
+[ "dependencies"."codeagent-plugin-cli-flag-commands" ]
+"path" = "../plugins/interfaces-and-services/cli-flag-commands"
+
 [ "dependencies"."core-wire" ]
 "path" = "../wire/core-wire"
 
@@ -46,6 +58,10 @@
 "path" = "../plugins/infrastructure/configuration-and-feature-flags"
 
 [ "dependencies"."cordis-rs" ]
+"workspace" = true
+"features" = ["loader"]
+
+[ "dependencies"."cordis-loader" ]
 "workspace" = true
 
 [ "dependencies"."core-contracts" ]

@@ -1,16 +1,21 @@
 [workspace]
 resolver = "3"
+default-members = ["apps/dev"]
 members = [
+    "apps/dev",
     "apps/server",
     "clients/tui",
     "examples/plugins",
     "examples/plugins/agent",
     "examples/plugins/tools/greet-tool",
+    "crates/common/cli-framework",
+    "crates/common/cmdline-host",
     "crates/common/local-credentials",
     "crates/common/plugin-package",
     "crates/common/runtime-activity",
     "crates/common/runtime-health",
     "crates/compatibility/external-wire",
+    "crates/core/contracts/cmdline-contracts",
     "crates/core/contracts/core-contracts",
     "crates/core/contracts/core-domain-events",
     "crates/core/contracts/core-sdk",
@@ -30,6 +35,7 @@ members = [
     "crates/core/plugins/infrastructure/sandbox-isolation",
     "crates/core/plugins/infrastructure/updates-and-operations",
     "crates/core/plugins/interfaces-and-services/cli-integration",
+    "crates/core/plugins/interfaces-and-services/cli-flag-commands",
     "crates/core/plugins/interfaces-and-services/sdk-integration",
     "crates/core/plugins/model-management/model-access",
     "crates/core/plugins/model-management/model-providers",
@@ -44,5 +50,6 @@ members = [
 # tag. Cargo.lock records the commit the tag resolves to, so --locked is
 # reproducible on every machine with read access to that repository.
 [workspace.dependencies]
+cordis-loader = { git = "ssh://git@atomgit.com/rit-cac/CodeAgent-Cordis.git", tag = "v0.2.0" }
 cordis-plugin-sdk = { git = "ssh://git@atomgit.com/rit-cac/CodeAgent-Cordis.git", tag = "v0.2.0" }
 cordis-rs = { git = "ssh://git@atomgit.com/rit-cac/CodeAgent-Cordis.git", tag = "v0.2.0" }
