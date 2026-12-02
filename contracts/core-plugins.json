@@ -272,6 +272,14 @@
       "directory": "crates/core/plugins/interfaces-and-services/http-server",
       "package": "codeagent-plugin-http-server",
       "delivery": "mvp"
+    },
+    {
+      "plugin_id": "storage",
+      "domain": "infrastructure",
+      "directory": "crates/core/plugins/infrastructure/storage",
+      "package": "codeagent-plugin-storage",
+      "delivery": "mvp",
+      "implementation_owner": "platform"
     }
   ],
   "required_directories": [

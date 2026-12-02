@@ -1100,6 +1100,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "codeagent-plugin-storage"
+version = "0.1.0"
+dependencies = [
+ "agent-runtime-activity",
+ "cordis-plugin-sdk",
+ "core-contracts",
+ "core-services",
+ "getrandom 0.4.3",
+ "libc",
+ "rusqlite",
+ "rustix",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "codeagent-plugin-tool-execution"
 version = "0.1.0"
 dependencies = [

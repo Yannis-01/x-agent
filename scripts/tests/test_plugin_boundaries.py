@@ -1,4 +1,5 @@
 import importlib.util
+import json
 import os
 import re
 from pathlib import Path
@@ -12,6 +13,22 @@ SPEC.loader.exec_module(CHECKER)
 
 
 class PluginBoundaries(unittest.TestCase):
+    def test_storage_has_one_platform_owned_l2(self):
+        root = Path(__file__).resolve().parents[2]
+        catalog = json.loads((root / "contracts/core-plugins.json").read_text(encoding="utf-8"))
+        storage_entries = [entry for entry in catalog["plugins"] if entry["plugin_id"] == "storage"]
+        directory = "crates/core/plugins/infrastructure/storage"
+        self.assertEqual(storage_entries, [{
+            "plugin_id": "storage",
+            "domain": "infrastructure",
+            "directory": directory,
+            "package": "codeagent-plugin-storage",
+            "delivery": "mvp",
+            "implementation_owner": "platform",
+        }])
+        manifest = tomllib.loads((root / "Cargo.toml").read_text(encoding="utf-8"))
+        self.assertEqual(manifest["workspace"]["members"].count(directory), 1)
+
     def fixture(self, dependency, section="dependencies", owner="crates/core/plugins/context-management/consumer"):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
