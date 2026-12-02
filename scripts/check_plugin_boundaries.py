@@ -11,7 +11,7 @@ PLUGIN_DOMAINS = {
     "execution-and-scheduling", "interfaces-and-services",
     "agent-permissions-and-security", "infrastructure", "observability",
 }
-WIRE_DEPENDENCIES = {"serde", "serde_json"}
+WIRE_DEPENDENCIES = {"serde", "serde_json", "schemars"}
 NON_CODE = re.compile(
     r"//[^\n]*|/\*|(?P<raw>(?:br|cr|r)(?P<hashes>\#*)\")|(?:b|c)?\""
     r"|(?:b)?'(?:\\(?:u\{[^}]*\}|x..|.)|[^'\\])'"
@@ -239,7 +239,7 @@ def dependency_problems(root, location, name, dependency, base):
         package not in WIRE_DEPENDENCIES
         or (isinstance(dependency, dict) and ("path" in dependency or "git" in dependency))
     ):
-        problems.append(f"{location}: wire DTOs only depend on serde and serde_json (found {package})")
+        problems.append(f"{location}: wire DTOs only depend on {', '.join(sorted(WIRE_DEPENDENCIES))} (found {package})")
     if not isinstance(dependency, dict):
         return problems
     layer = layer_of(location)

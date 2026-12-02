@@ -239,6 +239,13 @@ pub const BUILTIN_PLUGINS: &[LogicalPluginDescriptor] = &[
         crate_name: Some("codeagent_plugin_cac_llm"),
         delivered: true,
     },
+    LogicalPluginDescriptor {
+        plugin_id: "http_server",
+        domain: "interfaces-and-services",
+        directory: "crates/core/plugins/interfaces-and-services/http-server",
+        crate_name: Some("codeagent_plugin_http_server"),
+        delivered: true,
+    },
 ];
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ReservedPortContract {

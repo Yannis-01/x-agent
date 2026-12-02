@@ -42,7 +42,9 @@ async fn provider_catalog_scope_is_applied_before_dispatch_and_does_not_grant_ge
         Arc::new(tempfile::tempfile().unwrap()),
         shutdown,
     );
-    let app = crate::router(state).layer(middleware::from_fn_with_state(access, check));
+    let app = crate::router(state).layer(middleware::from_fn(move |request, next| {
+        check(access.clone(), request, next)
+    }));
     for (path, secret, expected, code) in [
         (
             crate::model_http::CATALOG_PATH,

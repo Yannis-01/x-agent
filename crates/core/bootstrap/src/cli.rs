@@ -29,8 +29,12 @@ mod plugin_state_init;
 mod plugin_trust;
 #[path = "cli/product_releases.rs"]
 mod product_releases;
+#[path = "cli/resident.rs"]
+mod resident;
 #[path = "cli/revoke_plugin.rs"]
 mod revoke_plugin;
+#[path = "cli/sdk_serve.rs"]
+pub(crate) mod sdk_serve;
 #[path = "cli/service_definition.rs"]
 mod service_definition;
 #[path = "cli/service_manager.rs"]
@@ -166,18 +170,7 @@ fn options(mut args: impl Iterator<Item = OsString>) -> io::Result<Option<Option
                     .next()
                     .and_then(|value| value.into_string().ok())
                     .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, USAGE))?;
-                worker = Some(match flag {
-                    "--worker" => WorkerBinding::parse(&value)?,
-                    "--worker-stateful" => WorkerBinding::parse_stateful_control(&value)?,
-                    "--worker-stateful-text-tool" => {
-                        WorkerBinding::parse_stateful_text_tool(&value)?
-                    }
-                    "--worker-text-tool" => WorkerBinding::parse_text_tool(&value)?,
-                    "--worker-stream-text-tool" => WorkerBinding::parse_stream_text_tool(&value)?,
-                    "--worker-memory" => WorkerBinding::parse_memory(&value)?,
-                    "--worker-executor" => WorkerBinding::parse_executor(&value)?,
-                    _ => WorkerBinding::parse_provider(&value)?,
-                });
+                worker = Some(parse_worker_binding(flag, &value)?);
             }
             Some("--managed-service") if !managed_service => managed_service = true,
             _ => return Err(io::Error::new(io::ErrorKind::InvalidInput, USAGE)),
@@ -268,6 +261,19 @@ fn options(mut args: impl Iterator<Item = OsString>) -> io::Result<Option<Option
         managed_service,
         disable_update,
     }))
+}
+
+fn parse_worker_binding(flag: &str, value: &str) -> io::Result<WorkerBinding> {
+    Ok(match flag {
+        "--worker" => WorkerBinding::parse(value)?,
+        "--worker-stateful" => WorkerBinding::parse_stateful_control(value)?,
+        "--worker-stateful-text-tool" => WorkerBinding::parse_stateful_text_tool(value)?,
+        "--worker-text-tool" => WorkerBinding::parse_text_tool(value)?,
+        "--worker-stream-text-tool" => WorkerBinding::parse_stream_text_tool(value)?,
+        "--worker-memory" => WorkerBinding::parse_memory(value)?,
+        "--worker-executor" => WorkerBinding::parse_executor(value)?,
+        _ => WorkerBinding::parse_provider(value)?,
+    })
 }
 
 fn validate_memory_profile(
@@ -364,7 +370,53 @@ async fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
         args.next();
         return service_manager::run(action, args);
     }
-    let Some(Options {
+    if args.peek().is_some_and(|arg| {
+        matches!(
+            arg.to_str(),
+            Some("resident-connect" | "resident-refresh" | "resident-stop")
+        )
+    }) {
+        let command = args.next().expect("matched command");
+        return service_manager::resident::run(&command, args);
+    }
+    let resident_mode = args.peek().is_some_and(|arg| arg == "resident-run");
+    if resident_mode {
+        args.next();
+    }
+    let sdk_mode = args.peek().is_some_and(|arg| arg == "serve");
+    let parsed = if sdk_mode {
+        args.next();
+        sdk_serve::options(args)?
+    } else {
+        options(args)?
+    };
+    let Some(options) = parsed else {
+        print_usage(sdk_mode);
+        return Ok(());
+    };
+    run_service(options, sdk_mode, resident_mode).await
+}
+
+fn print_usage(sdk_mode: bool) {
+    if !sdk_mode {
+        println!("{USAGE}");
+    }
+    println!("{}", sdk_serve::USAGE);
+    if sdk_mode {
+        return;
+    }
+    println!("{}", builtin_persistence::USAGE);
+    println!("{}", builtin_persistence::PLUGIN_USAGE);
+    println!("{}", install_plugin::USAGE);
+    println!("{}", revoke_plugin::USAGE);
+    println!("{}", session_recovery::USAGE);
+    println!("{}", service_definition::USAGE);
+    println!("{}", service_manager::USAGE);
+    println!("codeagent-core resident-stop [--data-dir <absolute-path>]");
+}
+
+async fn run_service(options: Options, sdk_mode: bool, resident_mode: bool) -> io::Result<()> {
+    let Options {
         data_dir,
         bind,
         profile,
@@ -377,18 +429,10 @@ async fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
         windows_client_credentials,
         managed_service,
         disable_update,
-    }) = options(args)?
-    else {
-        println!("{USAGE}");
-        println!("{}", builtin_persistence::USAGE);
-        println!("{}", builtin_persistence::PLUGIN_USAGE);
-        println!("{}", install_plugin::USAGE);
-        println!("{}", revoke_plugin::USAGE);
-        println!("{}", session_recovery::USAGE);
-        println!("{}", service_definition::USAGE);
-        println!("{}", service_manager::USAGE);
-        return Ok(());
-    };
+    } = options;
+    if resident_mode && (!bind.ip().is_loopback() || managed_service || sdk_mode) {
+        return Err(io::Error::other("invalid resident listener mode"));
+    }
     let release_query = product_releases::query_config(disable_update)?;
     // 托管服务启动后，由客户端查询准入裁决并提示回退。
     if !managed_service
@@ -427,7 +471,7 @@ async fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
             let _ = LocalService::record_failed_launch(&data_dir, ReasonCode::InvalidCredential);
         })?;
     // 托管服务自行读取系统凭据，命令行手动启动仍支持受信任启动器传入。
-    let bearer = if managed.is_some() {
+    let bearer = if managed.is_some() || sdk_mode || resident_mode {
         service_manager::launch::bearer()
     } else {
         env::var("CODEAGENT_BEARER_TOKEN")
@@ -530,7 +574,7 @@ async fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
     let stop = match platform_stop::register() {
         Ok(console) => Some(console),
         // 登录任务可能没有控制台，此时仍使用受保护的排空事件。
-        Err(_) if managed.is_some() => None,
+        Err(_) if managed.is_some() || resident_mode => None,
         Err(error) => return Err(error),
     };
     #[cfg(windows)]
@@ -650,6 +694,18 @@ async fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
     for launcher in launchers {
         service = service.with_launcher_credential_renewal(move || launcher.publish_initial());
     }
+    let mut resident_stop = None;
+    if resident_mode || (managed_service && service.device_credentials().is_some()) {
+        let (next, signal) = resident::publish(service, &data_dir, managed_service)?;
+        service = next;
+        resident_stop = signal;
+    }
+    let stop = async move {
+        match resident_stop {
+            Some(signal) => tokio::select! {()=signal.wait()=>{},()=stop=>{}},
+            None => stop.await,
+        }
+    };
     if let Some(config) = release_query {
         service = service.with_release_query(config);
     }
@@ -661,7 +717,11 @@ async fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
         service.worker_executor_fingerprint(),
     );
     let gateway = WorkerTextGateway::new(gateway, native_worker);
-    println!("CodeAgent listening on http://{}", service.local_addr()?);
+    if sdk_mode {
+        service.enable_sdk_ready();
+    } else {
+        println!("CodeAgent listening on http://{}", service.local_addr()?);
+    }
     observability.ready();
     let serve = async {
         // 各模式均持有完整的服务状态，只将实际选中的服务循环放入堆中。
@@ -732,7 +792,12 @@ fn is_legacy_startup(first: &std::ffi::OsStr) -> bool {
         || matches!(
             first.to_str(),
             Some(
-                "--health-check"
+                "serve"
+                    | "resident-connect"
+                    | "resident-refresh"
+                    | "resident-stop"
+                    | "resident-run"
+                    | "--health-check"
                     | "--disable-update"
                     | "--data-dir"
                     | "--bind"

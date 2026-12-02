@@ -9,6 +9,9 @@
 
 [ "dependencies" ]
 
+[ "dependencies"."agent-plugin-http" ]
+"path" = "../../common/plugin-http"
+
 [ "dependencies"."cli-framework" ]
 "path" = "../../common/cli-framework"
 
@@ -38,6 +41,9 @@
 
 [ "dependencies"."codeagent-plugin-observability-service" ]
 "path" = "../plugins/observability/observability-service"
+
+[ "dependencies"."codeagent-plugin-http-server" ]
+"path" = "../plugins/interfaces-and-services/http-server"
 
 [ "dependencies"."codeagent-plugin-sdk-integration" ]
 "path" = "../plugins/interfaces-and-services/sdk-integration"
@@ -108,6 +114,9 @@
 [ "dependencies"."hex" ]
 "version" = "0.4"
 
+[ "dependencies"."form_urlencoded" ]
+"version" = "1"
+
 [ "dependencies"."opentelemetry" ]
 "version" = "0.31"
 "default-features" = false
@@ -137,6 +146,9 @@
 [ "dependencies"."serde_json" ]
 "version" = "1"
 
+[dependencies.ring]
+version = "0.17"
+
 [ "dependencies"."sha2" ]
 "version" = "0.10"
 
@@ -155,7 +167,7 @@
 
 [ "dependencies"."tokio" ]
 "version" = "1"
-"features" = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"]
+"features" = ["fs", "macros", "net", "rt-multi-thread", "signal", "sync", "time"]
 
 [ "dependencies"."tonic" ]
 "version" = "0.14"
@@ -235,7 +247,7 @@
 
 [ "target"."cfg(unix)"."dependencies"."rustix" ]
 "version" = "1"
-"features" = ["fs"]
+"features" = ["fs", "process"]
 
 [ "dev-dependencies" ]
 

@@ -1,0 +1,402 @@
+//! Independent applications use the public SDK and the shipped host, with no service installation.
+use codeagent_sdk::{
+    ResidentOptions, connect_or_start_resident, connect_or_start_resident_with_options,
+};
+use std::{
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+};
+const HOST: &str = env!("CARGO_BIN_EXE_codeagent-core");
+fn options(dir: &Path) -> ResidentOptions {
+    ResidentOptions::new(HOST.into(), dir.into())
+}
+fn stop(dir: &Path) -> bool {
+    Command::new(HOST)
+        .arg("resident-stop")
+        .arg("--data-dir")
+        .arg(dir)
+        .status()
+        .is_ok_and(|s| s.success())
+}
+struct Cleanup(PathBuf);
+impl Drop for Cleanup {
+    fn drop(&mut self) {
+        if self.0.exists() {
+            let _ = stop(&self.0);
+        }
+    }
+}
+
+#[tokio::test]
+async fn client_process() {
+    if std::env::var_os("CODEAGENT_TEST_RESIDENT_RESULT").is_none() {
+        return;
+    }
+    if std::env::var_os("CODEAGENT_TEST_RESIDENT_EXPORT").is_some() {
+        let c = codeagent_sdk::ensure_resident_connection().await.unwrap();
+        assert!(!format!("{c:?}").contains(c.expose_token()));
+        println!(
+            "{}",
+            serde_json::json!({"url":c.url(),"token":c.expose_token(),"expires_at":c.expires_at()})
+        );
+        return;
+    }
+    let client = connect_or_start_resident().await.unwrap();
+    let health = client.global_health().await.unwrap();
+    assert!(health.data.unwrap().healthy);
+    let url = health.request.uri().authority().unwrap().to_string();
+    std::fs::write(
+        std::env::var_os("CODEAGENT_TEST_RESIDENT_RESULT").unwrap(),
+        url,
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn concurrent_apps_start_share_detach_and_restart() {
+    let tmp = tempfile::tempdir().unwrap();
+    // Place the app and the native host together as a deployment would.
+    let app_binary = tmp
+        .path()
+        .join(format!("client{}", std::env::consts::EXE_SUFFIX));
+    let host_binary = tmp
+        .path()
+        .join(format!("codeagent-core{}", std::env::consts::EXE_SUFFIX));
+    std::fs::copy(std::env::current_exe().unwrap(), &app_binary).unwrap();
+    std::fs::copy(HOST, host_binary).unwrap();
+    let user_dirs = [
+        ("HOME", tmp.path().join("home")),
+        ("LOCALAPPDATA", tmp.path().join("local")),
+        ("XDG_DATA_HOME", tmp.path().join("xdg")),
+    ];
+    #[cfg(target_os = "macos")]
+    let base = tmp.path().join("home/Library/Application Support");
+    #[cfg(windows)]
+    let base = tmp.path().join("local");
+    #[cfg(not(any(target_os = "macos", windows)))]
+    let base = tmp.path().join("xdg");
+    let dir = base.join("codeagent/resident");
+    let _cleanup = Cleanup(dir.clone());
+    let app = |name: &str| {
+        let workspace = tmp.path().join(format!("project-{name}"));
+        std::fs::create_dir(&workspace).unwrap();
+        let mut cmd = Command::new(&app_binary);
+        cmd.args(["--exact", "client_process"])
+            .current_dir(workspace)
+            .envs(user_dirs.iter().cloned())
+            .env_remove("CODEAGENT_BINARY_PATH")
+            .env_remove("CODEAGENT_RUNTIME_DIR")
+            .env_remove("CODEAGENT_RUNTIME_ALL_DIR")
+            .env("CODEAGENT_TEST_RESIDENT_RESULT", tmp.path().join(name));
+        if name == "b" {
+            cmd.arg("--nocapture")
+                .env("CODEAGENT_TEST_RESIDENT_EXPORT", "1")
+                .stdout(Stdio::piped());
+        }
+        cmd.spawn().unwrap()
+    };
+    let mut first = app("a");
+    let second = app("b");
+    let a = first.wait().unwrap();
+    let b = second.wait_with_output().unwrap();
+    assert!(a.success() && b.status.success());
+    let addr = std::fs::read_to_string(tmp.path().join("a")).unwrap();
+    let exported: serde_json::Value = std::str::from_utf8(&b.stdout)
+        .unwrap()
+        .lines()
+        .find_map(|line| serde_json::from_str(line).ok())
+        .unwrap();
+    assert_eq!(exported["url"].as_str().unwrap(), format!("http://{addr}"));
+    assert!(
+        exported["expires_at"].as_u64().unwrap()
+            > std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+    );
+    let mut options_from_cli = codeagent_sdk::ClientOptions::new(
+        exported["url"].as_str().unwrap(),
+        codeagent_sdk::sdk_app_id(),
+        codeagent_sdk::sdk_api_key(),
+    );
+    options_from_cli.auth_token = Some(exported["token"].as_str().unwrap().into());
+    let external = codeagent_sdk::create_code_agent_client(options_from_cli)
+        .await
+        .unwrap();
+    assert!(
+        external
+            .global_health()
+            .await
+            .unwrap()
+            .data
+            .unwrap()
+            .healthy
+    );
+    assert!(!dir.join("service-registration-v1.sha256").exists());
+    // Both original client processes are gone; an independent application can still attach.
+    let client = connect_or_start_resident_with_options(options(&dir))
+        .await
+        .unwrap();
+    let health = client.global_health().await.unwrap();
+    assert!(health.data.unwrap().healthy);
+    assert_eq!(health.request.uri().authority().unwrap().as_str(), addr);
+    // A business grant cannot stop the host, including through the existing v1 control route.
+    let rewrite = client
+        .interceptors()
+        .request
+        .r#use(std::sync::Arc::new(move |mut request| {
+            *request.uri_mut() = format!("http://{addr}/api/v1/status/stop").parse().unwrap();
+            *request.method_mut() = "POST".parse().unwrap();
+            request
+                .headers_mut()
+                .insert("content-type", "application/json".parse().unwrap());
+            *request.body_mut() = br#"{"confirm":true}"#.as_slice().into();
+            Ok(request)
+        }));
+    let rejected = client.global_health().await.unwrap();
+    assert_eq!(rejected.response.status().as_u16(), 403);
+    client.interceptors().request.eject(rewrite);
+    assert!(client.global_health().await.unwrap().data.unwrap().healthy);
+    let mut default_stop = Command::new(HOST);
+    default_stop
+        .arg("resident-stop")
+        .current_dir(tmp.path())
+        .envs(user_dirs.iter().cloned());
+    assert!(default_stop.status().unwrap().success());
+    assert!(!read_grant(&dir).status.success());
+    let new = connect_or_start_resident_with_options(options(&dir))
+        .await
+        .unwrap();
+    assert!(new.global_health().await.unwrap().data.unwrap().healthy);
+    // The old device token is scoped to its original service run.
+    assert!(
+        client
+            .global_health()
+            .await
+            .map_or(true, |r| r.error.is_some())
+    );
+}
+
+#[test]
+fn helper_rejects_a_credential_dump_to_disk() {
+    let tmp = tempfile::tempdir().unwrap();
+    let capture = tempfile::NamedTempFile::new().unwrap();
+    let result = Command::new(HOST)
+        .arg("resident-connect")
+        .arg("--data-dir")
+        .arg(tmp.path().join("new"))
+        .stdout(capture.reopen().unwrap())
+        .stderr(Stdio::null())
+        .status()
+        .unwrap();
+    assert!(!result.success());
+    assert_eq!(capture.as_file().metadata().unwrap().len(), 0);
+    assert!(!tmp.path().join("new").exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn resident_rejects_an_invalid_device_token_over_loopback_http() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let data = tmp.path().join("data");
+    let _cleanup = Cleanup(data.clone());
+    let live = connect_or_start_resident_with_options(options(&data))
+        .await
+        .unwrap();
+    let health = live.global_health().await.unwrap();
+    let address = health.request.uri().authority().unwrap().as_str();
+    assert_eq!(health.request.uri().scheme_str(), Some("http"));
+    // Use the real host address with a valid-shaped but unissued token.
+    let helper = tmp.path().join("wrong-host");
+    let reply = serde_json::json!({"protocol":1,"instance_id":"1".repeat(64),"address":address,"token":"0".repeat(64),"expiry":u64::MAX});
+    std::fs::write(&helper, format!("#!/bin/sh\nprintf '%s' '{reply}'\n")).unwrap();
+    std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let err = connect_or_start_resident_with_options(ResidentOptions::new(helper, data)).await;
+    assert!(matches!(
+        err,
+        Err(codeagent_sdk::ResidentError::Unauthorized)
+    ));
+}
+
+#[tokio::test]
+async fn invalid_system_registration_never_falls_back_to_a_detached_host() {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(
+        tmp.path().join("service-registration-v1.sha256"),
+        b"invalid",
+    )
+    .unwrap();
+    assert!(matches!(
+        connect_or_start_resident_with_options(options(tmp.path())).await,
+        Err(codeagent_sdk::ResidentError::Discovery)
+    ));
+    assert!(!tmp.path().join("service.lock").exists());
+    assert!(!tmp.path().join("resident-v1.bin").exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn shared_directory_cannot_be_used_for_a_new_user_identity() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(matches!(
+        connect_or_start_resident_with_options(options(tmp.path())).await,
+        Err(codeagent_sdk::ResidentError::Discovery)
+    ));
+    assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
+}
+
+fn read_grant(data: &Path) -> std::process::Output {
+    Command::new(HOST)
+        .arg("resident-refresh")
+        .arg("--data-dir")
+        .arg(data)
+        .output()
+        .unwrap()
+}
+
+fn start_resident_at(data: &Path, address: &str) -> (std::process::Child, serde_json::Value) {
+    use std::time::{Duration, Instant};
+    let mut host = Command::new(HOST)
+        .arg("resident-run")
+        .arg("--data-dir")
+        .arg(data.canonicalize().unwrap())
+        .args(["--bind", address])
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let start = Instant::now();
+    let old = loop {
+        let result = read_grant(data);
+        if result.status.success() {
+            break serde_json::from_slice::<serde_json::Value>(&result.stdout).unwrap();
+        }
+        assert!(host.try_wait().unwrap().is_none());
+        if start.elapsed() > Duration::from_secs(15) {
+            host.kill().unwrap();
+            host.wait().unwrap();
+            panic!("host did not publish discovery");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    (host, old)
+}
+
+#[tokio::test]
+async fn resident_connect_times_out_while_another_process_holds_the_lifecycle_lock() {
+    use std::time::Duration;
+
+    let dir = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let lock = std::fs::File::create_new(dir.path().join("service-lifecycle.lock")).unwrap();
+    lock.lock().unwrap();
+
+    let mut command = tokio::process::Command::new(HOST);
+    command
+        .arg("resident-connect")
+        .arg("--data-dir")
+        .arg(dir.path())
+        .args(["--timeout-ms", "100"])
+        .kill_on_drop(true);
+    let output = tokio::time::timeout(Duration::from_secs(15), command.output())
+        .await
+        .expect("resident-connect must time out while the lifecycle lock is held")
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(
+        serde_json::from_slice::<String>(&output.stdout).unwrap(),
+        "timeout"
+    );
+    assert!(!dir.path().join("service.lock").exists());
+}
+
+#[tokio::test]
+async fn reconnect_after_killed_host_ignores_stale_discovery() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data = tmp.path().join("data");
+    let _cleanup = Cleanup(data.clone());
+    // Provision the data directory, then run a host for which the test owns a Child handle.
+    drop(
+        connect_or_start_resident_with_options(options(&data))
+            .await
+            .unwrap(),
+    );
+    assert!(stop(&data));
+    let (mut host, old) = start_resident_at(&data, "127.0.0.1:0");
+    host.kill().unwrap();
+    host.wait().unwrap();
+    assert!(data.join("service.lock").exists() && data.join("resident-v1.bin").exists());
+    let new = connect_or_start_resident_with_options(options(&data))
+        .await
+        .unwrap();
+    assert!(new.global_health().await.unwrap().data.unwrap().healthy);
+    let fresh = read_grant(&data);
+    assert!(fresh.status.success());
+    let record: serde_json::Value = serde_json::from_slice(&fresh.stdout).unwrap();
+    assert_ne!(record["instance_id"], old["instance_id"]);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn same_address_refresh_cannot_cross_service_runs() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let data = tmp.path().join("data");
+    let _cleanup = Cleanup(data.clone());
+    drop(
+        connect_or_start_resident_with_options(options(&data))
+            .await
+            .unwrap(),
+    );
+    // Forward a real credential through a pipe. Shorten only the advertised
+    // expiry so every SDK request exercises the refresh path without a sleep.
+    let helper = tmp.path().join("broker");
+    std::os::unix::fs::symlink(HOST, tmp.path().join("core")).unwrap();
+    std::fs::write(
+        &helper,
+        r#"#!/bin/sh
+dir=$(dirname "$0")
+expiry=$(($(date +%s) + 5))
+"$dir/core" resident-refresh --data-dir "$3" | sed "s/\"expiry\":[0-9]*/\"expiry\":$expiry/"
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let client = connect_or_start_resident_with_options(ResidentOptions::new(helper, data.clone()))
+        .await
+        .unwrap();
+    assert!(client.global_health().await.unwrap().data.unwrap().healthy);
+    let old = read_grant(&data);
+    let record: serde_json::Value = serde_json::from_slice(&old.stdout).unwrap();
+    assert!(stop(&data));
+    let (mut replacement, fresh) = start_resident_at(&data, record["address"].as_str().unwrap());
+    assert_ne!(record["instance_id"], fresh["instance_id"]);
+    let failed = client.global_health().await.unwrap_err();
+    assert!(
+        matches!(failed,codeagent_sdk::SdkError::Transport(ref cause) if matches!(cause.downcast_ref(),Some(codeagent_sdk::ResidentError::Authentication)))
+    );
+    assert!(stop(&data));
+    assert!(replacement.wait().unwrap().success());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sdk_passes_custom_startup_budget_and_preserves_helper_timeout() {
+    use std::{os::unix::fs::PermissionsExt, time::Duration};
+    let tmp = tempfile::tempdir().unwrap();
+    let helper = tmp.path().join("broker");
+    std::fs::write(&helper,"#!/bin/sh\n[ \"$4\" = --timeout-ms ] && [ \"$5\" = 90000 ] || exit 1\nprintf '\"timeout\"'\n").unwrap();
+    std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut opts = ResidentOptions::new(helper, tmp.path().into());
+    opts.startup_timeout = Duration::from_secs(90);
+    assert!(matches!(
+        connect_or_start_resident_with_options(opts).await,
+        Err(codeagent_sdk::ResidentError::Timeout)
+    ));
+}

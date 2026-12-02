@@ -37,6 +37,9 @@
 "version" = "0.1"
 "features" = ["client-legacy", "http1", "tokio"]
 
+[ "dependencies"."mime" ]
+"version" = "0.3"
+
 [ "dependencies"."semver" ]
 "version" = "1"
 

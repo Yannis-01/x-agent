@@ -265,6 +265,13 @@
       "directory": "crates/core/plugins/model-management/cac-llm",
       "package": "codeagent-plugin-cac-llm",
       "delivery": "mvp"
+    },
+    {
+      "plugin_id": "http_server",
+      "domain": "interfaces-and-services",
+      "directory": "crates/core/plugins/interfaces-and-services/http-server",
+      "package": "codeagent-plugin-http-server",
+      "delivery": "mvp"
     }
   ],
   "required_directories": [
