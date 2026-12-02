@@ -1,41 +1,26 @@
-//! Core's feature evaluation and FlagHub integration.
+//! Core's feature evaluation and hosted configuration refresh.
 
+mod attributes;
 mod process;
 mod refresh;
 mod state;
 
-pub use codeagent_flaghub_sdk::{LOG_TARGET, RefreshOutcome};
-pub use process::{ProcessOptions, config_from_process};
+pub use process::config_from_process;
 pub(crate) use refresh::run as run_refresh;
 pub(crate) use state::FeatureFlags;
 
-#[cfg(test)]
-#[path = "../tests/unit/feature_flags/tests.rs"]
-mod tests;
-
-use cordis_plugin_sdk::GenerationCancellation;
-use core_contracts::feature_flags::{FeatureAttributes, FeatureEvaluation};
+use core_services::base::feature_flags::{FeatureAttributes, FeatureFlagProvider};
 use serde_json::Value;
-use std::{collections::HashMap, future::Future, pin::Pin, sync::Arc, time::Duration};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
-/// boxed refresh future returned by [`FlagHubSdk::refresh`].
-pub type RefreshFuture<'a> = Pin<Box<dyn Future<Output = RefreshOutcome> + Send + 'a>>;
-
-/// The plugin's evaluation and refresh backend.
-pub trait FlagHubSdk: Send + Sync + 'static {
-    /// evaluate one feature; `None` when the backend has no answer.
-    fn evaluate(&self, key: &str, attributes: &FeatureAttributes) -> Option<FeatureEvaluation>;
-    /// whether a configuration is loaded, which decides the initial revision.
-    fn has_snapshot(&self) -> bool;
-    /// Run one refresh for the current plugin generation.
-    fn refresh<'a>(&'a self, cancellation: &'a GenerationCancellation) -> RefreshFuture<'a>;
-}
+/// Structured logging target for feature flag providers.
+pub const LOG_TARGET: &str = "codeagent_feature_flags";
 
 #[derive(Clone, Default)]
 /// Settings used to initialize Core's feature-flag plugin.
 pub struct FeatureFlagsConfig {
-    /// evaluation backend; `None` leaves only overrides and defaults.
-    pub provider: Option<Arc<dyn FlagHubSdk>>,
+    /// Evaluation backend. With no provider, evaluation uses overrides and defaults.
+    pub provider: Option<Arc<dyn FeatureFlagProvider>>,
     /// process level overrides parsed by the integration layer.
     pub process_overrides: HashMap<String, Value>,
     /// process attributes seeded at startup.

@@ -413,7 +413,7 @@ class PluginBoundaries(unittest.TestCase):
         root = self.fixture('service = { path="../service" }', owner="crates/core/wire/core-wire")
         self.assertTrue(any("wire DTOs" in problem for problem in CHECKER.check_boundaries(root)))
 
-    def test_cordis_git_dependency_requires_the_supported_repository(self):
+    def test_cordis_git_dependency_is_the_only_source_outside_the_workspace(self):
         root = self.fixture('cordis-rs = { workspace=true }', owner="crates/core/contracts/consumer")
         self.sibling(root)
         git = '{ git="ssh://git@atomgit.com/rit-cac/CodeAgent-Cordis.git", tag="v0.2.0" }'
@@ -429,75 +429,52 @@ class PluginBoundaries(unittest.TestCase):
             self.assertTrue(any("crates/core/contracts/consumer" in item and expected in item
                                 for item in CHECKER.check_boundaries(root)), replaced)
 
-    def test_only_flaghub_package_can_use_team_repository_at_stable_release_tag(self):
-        root = self.fixture('flags = { workspace=true }', owner=str(CHECKER.FLAGHUB_OWNER))
-        manifest = root / "Cargo.toml"
-        original = manifest.read_text(encoding="utf-8")
-        source = 'git="ssh://git@gitcode.com/rit-cac/CodeAgent-Flaghub-SDK.git"'
-        tag = 'tag="v0.1.4"'
-        revision = 'rev="eaa46c4cdf7422e4f9aca1294cb96881145f47f5"'
-        package = 'package="codeagent-flaghub-sdk"'
-        tag_error = "must use a stable vMAJOR.MINOR.PATCH release tag"
-        for declaration, expected in (
-            (f"{package}, {source}, {tag}", None),
-            (f'{package}, {source}, tag="v1.20.4"', None),
-            (f"{package}, {source}", tag_error),
-            (f"{package}, {source}, {revision}", tag_error),
-            (f'{package}, {source}, branch="main"', tag_error),
-            (f'{package}, {source}, tag="0.1.4"', tag_error),
-            (f'{package}, {source}, tag="v01.1.4"', tag_error),
-            (f'{package}, {source}, tag="v0.1.4-rc.1"', tag_error),
-            (f'{package}, git="ssh://git@gitcode.com/liyongqin/FlagHubSDK.git", {tag}', "FlagHubSDK repository"),
-            (f'{package}, git="ssh://git@gitcode.com/rit-cac/FlagHubSDK.git", {tag}', "FlagHubSDK repository"),
-            (f'{package}, git="ssh://git@gitcode.com/other/CodeAgent-Flaghub-SDK.git", {tag}', "FlagHubSDK repository"),
-            (f'package="unrelated", {source}, {tag}', "not an approved external git dependency"),
-            (f'{package}, version="0.1.4"', "FlagHubSDK repository"),
-        ):
-            with self.subTest(declaration=declaration):
-                manifest.write_text(original + f'\n[workspace.dependencies]\nflags = {{ {declaration} }}\n',
-                                    encoding="utf-8")
-                problems = CHECKER.check_boundaries(root)
-                if expected is None:
-                    self.assertEqual(problems, [])
-                else:
-                    self.assertTrue(any(expected in problem for problem in problems), problems)
-
-    def test_flaghub_sdk_cannot_replace_the_pinned_checkout(self):
-        root = self.fixture('codeagent-flaghub-sdk = { workspace=true }', owner=str(CHECKER.FLAGHUB_OWNER))
-        replacement = root / "replacement"
-        (replacement / "src").mkdir(parents=True)
-        (replacement / "src/lib.rs").write_text("", encoding="utf-8")
-        (replacement / "Cargo.toml").write_text(
-            '[package]\nname="codeagent-flaghub-sdk"\nversion="0.1.4"\n', encoding="utf-8")
-        with (root / "Cargo.toml").open("a", encoding="utf-8") as output:
-            output.write(
-                '\n[workspace.dependencies]\n'
-                'codeagent-flaghub-sdk = { git="ssh://git@gitcode.com/rit-cac/CodeAgent-Flaghub-SDK.git", '
-                'tag="v0.1.4" }\n'
-                '[patch."ssh://git@gitcode.com/rit-cac/CodeAgent-Flaghub-SDK.git"]\n'
-                'codeagent-flaghub-sdk = { path="replacement" }\n'
-            )
-        self.assertTrue(any("FlagHubSDK cannot use a patched source" in problem
-                            for problem in CHECKER.check_boundaries(root)))
-
-    def test_flaghub_sdk_is_owned_by_configuration_plugin(self):
-        for owner in ("crates/common/consumer", "crates/core/contracts/core-sdk", "clients/example"):
-            with self.subTest(owner=owner):
-                root = self.fixture('codeagent-flaghub-sdk = { workspace=true }', owner=owner)
-                with (root / "Cargo.toml").open("a", encoding="utf-8") as output:
-                    output.write(
-                        '\n[workspace.dependencies]\n'
-                        'codeagent-flaghub-sdk = { git="ssh://git@gitcode.com/rit-cac/CodeAgent-Flaghub-SDK.git", '
-                        'tag="v0.1.4" }\n'
-                    )
-                self.assertTrue(any(str(CHECKER.FLAGHUB_OWNER) + " may depend on" in problem
-                                    for problem in CHECKER.check_boundaries(root)))
-
     def test_client_cannot_depend_on_the_cordis_repository(self):
         root = self.fixture('cordis-rs = { workspace=true }', owner="clients/example")
         with (root / "Cargo.toml").open("a", encoding="utf-8") as output:
             output.write('\n[workspace.dependencies]\ncordis-rs = { git="ssh://git@atomgit.com/rit-cac/CodeAgent-Cordis.git", tag="v0.2.0" }\n')
         self.assertTrue(any("clients must use" in problem for problem in CHECKER.check_boundaries(root)))
+
+    def test_flaghub_sdk_is_forbidden_in_all_member_dependency_kinds(self):
+        for section, dependency in (
+            ("dependencies", 'codeagent-flaghub-sdk = "0.1.4"'),
+            ("build-dependencies", 'flags = { package="codeagent-flaghub-sdk", version="0.1.4" }'),
+            ("dev-dependencies", 'flags = { package="codeagent-flaghub-sdk", version="0.1.4" }'),
+            ("target.'cfg(windows)'.dev-dependencies",
+             'flags = { git="https://gitcode.com/rit-cac/CodeAgent-Flaghub-SDK.git", tag="v0.1.4" }'),
+        ):
+            with self.subTest(section=section):
+                problems = CHECKER.check_boundaries(self.fixture(dependency, section))
+                self.assertTrue(any("must not depend on FlagHubSDK" in problem for problem in problems), problems)
+
+    def test_flaghub_sdk_is_forbidden_in_shared_declarations_and_patches(self):
+        for declaration, expected in (
+            ('[workspace.dependencies]\nflags = { package="codeagent-flaghub-sdk", version="0.1.4" }',
+             "must not declare FlagHubSDK"),
+            ('[patch.crates-io]\nflags = { package="codeagent-flaghub-sdk", git="https://example.com/flags" }',
+             "must not patch or replace FlagHubSDK"),
+        ):
+            with self.subTest(declaration=declaration):
+                root = self.fixture("")
+                with (root / "Cargo.toml").open("a", encoding="utf-8") as manifest:
+                    manifest.write(f"\n{declaration}\n")
+                problems = CHECKER.check_boundaries(root)
+                self.assertTrue(any(expected in problem for problem in problems), problems)
+
+    def test_flaghub_sdk_is_forbidden_in_resolved_dependencies(self):
+        for name, source in (
+            ("codeagent-flaghub-sdk", "registry+https://example.com/index"),
+            ("flags", "git+ssh://git@gitcode.com/rit-cac/CodeAgent-Flaghub-SDK.git?tag=v0.1.4#abcdef"),
+        ):
+            with self.subTest(name=name, source=source):
+                root = self.fixture("")
+                (root / "Cargo.lock").write_text(
+                    f'version = 4\n[[package]]\nname = "{name}"\nversion = "0.1.4"\nsource = "{source}"\n',
+                    encoding="utf-8",
+                )
+                problems = CHECKER.check_boundaries(root)
+                self.assertTrue(any("Cargo.lock: Core workspace must not resolve FlagHubSDK" in problem
+                                    for problem in problems), problems)
 
     def test_wire_cannot_inherit_a_local_dependency_disguised_as_serde(self):
         root = self.fixture('serde = { workspace=true }', owner="crates/core/wire/core-wire")

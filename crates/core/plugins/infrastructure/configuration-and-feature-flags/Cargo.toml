@@ -24,9 +24,6 @@
 [ "dependencies"."core-contracts" ]
 "path" = "../../../contracts/core-contracts"
 
-[ "dependencies"."codeagent-flaghub-sdk" ]
-"workspace" = true
-
 [ "dependencies"."rand" ]
 "version" = "0.9"
 
@@ -57,9 +54,6 @@
 [ "dependencies"."tokio" ]
 "version" = "1"
 "features" = ["sync", "rt", "time", "macros"]
-
-[ "dependencies"."tracing" ]
-"version" = "0.1"
 
 [ "dependencies"."cordis-plugin-sdk" ]
 "workspace" = true

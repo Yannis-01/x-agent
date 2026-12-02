@@ -1,15 +1,14 @@
-use super::{FeatureFlagsConfig, FlagHubSdk};
-use codeagent_flaghub_sdk::{
-    attribute_registry,
-    attribute_store::{Collector, Store},
+use super::{
+    FeatureFlagsConfig,
+    attributes::{self, Attributes},
 };
-use core_contracts::feature_flags::{
-    FeatureAttributes, FeatureEvaluation, FeatureSource, OverrideLevel, UnknownFeatureAttribute,
+use core_services::base::feature_flags::{
+    AttributeCollector, FeatureAttributes, FeatureEvaluation, FeatureFlagProvider, FeatureSource,
+    OverrideLevel, UnknownFeatureAttribute,
 };
 use serde_json::Value;
 use std::{
     collections::HashMap,
-    panic::{AssertUnwindSafe, catch_unwind},
     sync::{Arc, PoisonError, RwLock},
 };
 use tokio::sync::watch;
@@ -44,8 +43,8 @@ impl OverrideStores {
 pub struct FeatureFlags {
     overrides: RwLock<OverrideStores>,
     defaults: RwLock<HashMap<String, Value>>,
-    attributes: Store,
-    provider: Option<Arc<dyn FlagHubSdk>>,
+    attributes: Attributes,
+    provider: Option<Arc<dyn FeatureFlagProvider>>,
     revision: watch::Receiver<u64>,
 }
 
@@ -63,7 +62,7 @@ impl FeatureFlags {
                 ..OverrideStores::default()
             }),
             defaults: RwLock::default(),
-            attributes: Store::new(config.attributes.clone()),
+            attributes: Attributes::new(config.attributes.clone()),
             provider: config.provider.clone(),
             revision,
         };
@@ -119,7 +118,7 @@ impl FeatureFlags {
             .remove(key);
     }
 
-    /// Observe FlagHub snapshot publications, including any snapshot already loaded.
+    /// Observe provider snapshot publications, including any snapshot already loaded.
     pub fn subscribe(&self) -> watch::Receiver<u64> {
         let mut revision = self.revision.clone();
         if *revision.borrow_and_update() > 0 {
@@ -187,17 +186,9 @@ impl FeatureFlags {
         self.attributes.delete(key);
     }
 
-    /// Register a collector refreshed before FlagHub rules are evaluated.
-    pub fn register_attribute_collector(&self, key: &str, collector: Collector) {
-        // A native collector that unwinds should keep its last sample, just like a missing sample.
-        self.attributes.register(
-            key,
-            Arc::new(move || {
-                catch_unwind(AssertUnwindSafe(collector.as_ref()))
-                    .ok()
-                    .flatten()
-            }),
-        );
+    /// Register a collector refreshed before provider rules are evaluated.
+    pub fn register_attribute_collector(&self, key: &str, collector: AttributeCollector) {
+        self.attributes.register(key, collector);
     }
 
     /// Remove a collector; the last collected value stays until deleted.
@@ -212,6 +203,6 @@ impl FeatureFlags {
 
     /// Resolve a registered attribute name, or report it as unknown.
     pub fn get_attribute_key(name: &str) -> Result<&'static str, UnknownFeatureAttribute> {
-        attribute_registry::key(name).ok_or_else(|| UnknownFeatureAttribute(name.into()))
+        attributes::key(name).ok_or_else(|| UnknownFeatureAttribute(name.into()))
     }
 }

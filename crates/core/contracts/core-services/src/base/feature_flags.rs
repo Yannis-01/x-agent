@@ -3,8 +3,32 @@
 pub use core_contracts::feature_flags::*;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
-use std::sync::Arc;
+use std::{future::Future, pin::Pin, sync::Arc};
 use tokio::sync::watch;
+
+/// Whether a refresh published a replacement snapshot.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RefreshOutcome {
+    Updated,
+    Retained,
+}
+
+/// A refresh performed by the Core generation that hosts the provider.
+pub type RefreshFuture<'a> = Pin<Box<dyn Future<Output = RefreshOutcome> + Send + 'a>>;
+
+/// Local evaluation and hosted refresh supplied by a trusted product entry point.
+pub trait FeatureFlagProvider: Send + Sync + 'static {
+    /// Evaluate the current local snapshot. Return `None` for an unknown flag.
+    fn evaluate(&self, key: &str, attributes: &FeatureAttributes) -> Option<FeatureEvaluation>;
+
+    /// Report whether a usable snapshot is already loaded.
+    fn has_snapshot(&self) -> bool;
+
+    /// Refresh the snapshot, checking `can_publish` immediately before committing it.
+    ///
+    /// A denied publication retains the current snapshot in memory and on disk.
+    fn refresh<'a>(&'a self, can_publish: &'a (dyn Fn() -> bool + Sync)) -> RefreshFuture<'a>;
+}
 
 pub trait FeatureFlagBackend: Send + Sync + 'static {
     /// Return no evaluation once the service generation has retired.

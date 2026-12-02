@@ -1,11 +1,8 @@
-use codeagent_plugin_configuration_and_feature_flags::feature_flags::{
-    ProcessOptions, config_from_process,
-};
+use codeagent_plugin_configuration_and_feature_flags::feature_flags::config_from_process;
 use std::{env, fmt, process::Command, time::Duration};
 
 const ENABLE_AUTO_REFRESH: &str = "FF_ENABLE_AUTO_REFRESH";
 const EXPECTED_INTERVAL: &str = "CODEAGENT_FEATURE_FLAGS_TEST_EXPECTED_INTERVAL";
-const HOST_INTERVAL: &str = "CODEAGENT_FEATURE_FLAGS_TEST_HOST_INTERVAL";
 const EXPECTED_CLIENT: &str = "CODEAGENT_FEATURE_FLAGS_TEST_EXPECTED_CLIENT";
 const ENTRYPOINT: &str = "CODEAGENT3_ENTRYPOINT";
 const CI_MARKER: &str = "GITHUB_ACTIONS";
@@ -13,55 +10,35 @@ const SESSION_MARKER: &str = "CODEAGENT3_SESSION_ACCESS_TOKEN";
 const WEBSOCKET_MARKER: &str = "CODEAGENT3_WEBSOCKET_AUTH_FILE_DESCRIPTOR";
 
 #[test]
-fn polling_is_opt_in_and_explicit_host_interval_takes_precedence() {
+fn process_polling_is_opt_in() {
     if let Ok(expected) = env::var(EXPECTED_INTERVAL) {
-        let refresh_interval = env::var(HOST_INTERVAL)
-            .ok()
-            .map(|seconds| Duration::from_secs(seconds.parse().unwrap()));
-        let config = config_from_process(ProcessOptions {
-            refresh_interval,
-            ..ProcessOptions::default()
-        });
+        let config = config_from_process("1.2.3");
         let expected = expected.parse().ok().map(Duration::from_secs);
         assert_eq!(config.refresh_interval, expected);
+        assert!(config.provider.is_none());
         return;
     }
 
-    for (enabled, host_interval, expected) in [
-        (None, None, "off"),
-        (Some("true"), None, "300"),
-        (Some("false"), None, "off"),
-        (Some("true"), Some("42"), "42"),
-        (Some("true"), Some("0"), "off"),
-    ] {
+    for (enabled, expected) in [(None, "off"), (Some("true"), "300"), (Some("false"), "off")] {
         let mut child = Command::new(env::current_exe().unwrap());
         child
-            .args([
-                "--exact",
-                "polling_is_opt_in_and_explicit_host_interval_takes_precedence",
-            ])
+            .args(["--exact", "process_polling_is_opt_in"])
             .env_remove(ENABLE_AUTO_REFRESH)
-            .env_remove(HOST_INTERVAL)
             .env(EXPECTED_INTERVAL, expected);
         if let Some(enabled) = enabled {
             child.env(ENABLE_AUTO_REFRESH, enabled);
         }
-        if let Some(host_interval) = host_interval {
-            child.env(HOST_INTERVAL, host_interval);
-        }
-        assert_test_child(
-            &mut child,
-            format_args!("enable={enabled:?}, host_interval={host_interval:?}"),
-        );
+        assert_test_child(&mut child, format_args!("enable={enabled:?}"));
     }
 }
 
 #[test]
 fn client_type_maps_launcher_environment_for_core() {
     if let Ok(expected) = env::var(EXPECTED_CLIENT) {
-        let config = config_from_process(ProcessOptions::default());
+        let config = config_from_process("1.2.3");
         let actual = config.attributes["client_type"].as_str();
         assert_eq!(actual, Some(expected.as_str()));
+        assert_eq!(config.attributes["cli_version"], "1.2.3");
         return;
     }
 

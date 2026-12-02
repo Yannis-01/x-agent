@@ -60,4 +60,3 @@ members = [
 [workspace.dependencies]
 cordis-plugin-sdk = { git = "ssh://git@atomgit.com/rit-cac/CodeAgent-Cordis.git", tag = "v0.2.0" }
 cordis-rs = { git = "ssh://git@atomgit.com/rit-cac/CodeAgent-Cordis.git", tag = "v0.2.0" }
-codeagent-flaghub-sdk = { git = "ssh://git@gitcode.com/rit-cac/CodeAgent-Flaghub-SDK.git", tag = "v0.1.4" }

@@ -21,7 +21,7 @@ use codeagent_plugin_agent_runtime::v1::application::{AppPlugin, AppService};
 use codeagent_plugin_agent_runtime::v1::recovery::{RecoveryPlugin, RecoveryService};
 use codeagent_plugin_configuration_and_feature_flags::{
     FeatureFlagsPlugin, ProfilePlugin, ProfileService, PublishedProfile,
-    feature_flags::{ProcessOptions, config_from_process},
+    feature_flags::config_from_process,
 };
 use codeagent_plugin_extension_management::{
     HostCompatibility, PluginManagerPlugin, PluginManagerService,
@@ -46,6 +46,7 @@ pub(super) async fn mount(
     profile: Option<PublishedProfile>,
     data_dir: &Path,
     deletion_fence: SessionDeletionFence,
+    feature_flags: super::FeatureFlagStartup,
 ) -> io::Result<()> {
     if let Some(profile) = profile {
         let snapshot = profile.current();
@@ -54,14 +55,11 @@ pub(super) async fn mount(
             .await?;
         state.file_system = Some(file_system::mount(runtime, &snapshot.profile).await?);
     }
+    let mut config = config_from_process(crate::PRODUCT_VERSION);
+    config.provider = feature_flags.provider;
+    config.refresh_interval = feature_flags.refresh_interval.or(config.refresh_interval);
     runtime
-        .mount_service::<_, FeatureFlagSdk>(
-            FeatureFlagsPlugin,
-            config_from_process(ProcessOptions {
-                cli_version: Some(crate::PRODUCT_VERSION.into()),
-                ..ProcessOptions::default()
-            }),
-        )
+        .mount_service::<_, FeatureFlagSdk>(FeatureFlagsPlugin, config)
         .await?;
     let storage = runtime
         .service::<codeagent_plugin_session_management::storage::SqliteStore>()

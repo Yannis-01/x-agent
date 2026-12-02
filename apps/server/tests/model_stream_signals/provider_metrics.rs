@@ -58,55 +58,20 @@ async fn interrupted_stream_records_first_token_and_omits_unsettled_throughput()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn flaghub_configuration_controls_otlp_on_the_normal_server_entry() {
+async fn local_flags_control_otlp_on_the_normal_server_entry() {
     for disabled in [false, true] {
         let (endpoint, mut received, collector) = start_collector().await;
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path().canonicalize().unwrap();
-        let cache = dir.join(".cac").join("feature-flag-cache.json");
-        let (release, ready) = tokio::sync::watch::channel(false);
-        let app = axum::Router::new()
-            .route("/ff/config/version", axum::routing::get(async || {
-                axum::Json(serde_json::json!({"data": 1}))
-            }))
-            .route("/ff/config", axum::routing::get(move || {
-                let mut ready = ready.clone();
-                async move {
-                    ready.wait_for(|ready| *ready).await.unwrap();
-                    axum::Json(serde_json::json!({"data": {
-                        "version": 1,
-                        "features": {
-                            "DISABLE_NONESSENTIAL_TRAFFIC": {
-                                "defaultValue": disabled.to_string(), "valueType": "boolean", "rules": []
-                            }
-                        },
-                        "savedGroups": {}
-                    }}))
-                }
-            }));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let backend = format!("http://{}", listener.local_addr().unwrap());
-        let flaghub = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let model = model::Model::start().await;
         let mut service =
             FixtureService::start_with_options(&dir, model.address, &endpoint, |command| {
-                command
-                    .env("HOME", &dir)
-                    .env("USERPROFILE", &dir)
-                    .env("FF_API_BASE_URL", &backend)
-                    .env("FF_SDK_KEY", "collector-fixture-key")
-                    .env("CODEAGENT3_INTERNAL_FC_OVERRIDES", "{}");
+                command.env("HOME", &dir).env("USERPROFILE", &dir).env(
+                    "CODEAGENT3_INTERNAL_FC_OVERRIDES",
+                    serde_json::json!({"DISABLE_NONESSENTIAL_TRAFFIC": disabled}).to_string(),
+                );
             });
         let addr = service.address(&dir).await;
-        assert!(!cache.exists());
-        release.send(true).unwrap();
-        timeout(DEADLINE, async {
-            while !cache.is_file() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap();
         create_session(addr, SESSION).await;
         request_stop(addr).await;
         service.wait().await;
@@ -125,7 +90,6 @@ async fn flaghub_configuration_controls_otlp_on_the_normal_server_entry() {
             );
         }
         collector.abort();
-        flaghub.abort();
     }
 }
 

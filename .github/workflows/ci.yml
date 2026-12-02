@@ -15,7 +15,6 @@ jobs:
       - uses: ./.github/actions/setup-cordis-ssh
         with:
           ssh-key: ${{ secrets.CORDIS_SSH_KEY }}
-          flaghub-ssh-key: ${{ secrets.FLAGHUB_SSH_KEY }}
       - name: Check test file conventions
         run: |
           python3 -B -m unittest discover -s scripts/tests -p test_test_layout.py
@@ -49,7 +48,6 @@ jobs:
       - uses: ./.github/actions/setup-cordis-ssh
         with:
           ssh-key: ${{ secrets.CORDIS_SSH_KEY }}
-          flaghub-ssh-key: ${{ secrets.FLAGHUB_SSH_KEY }}
       - uses: actions/download-artifact@v4
         with:
           name: rust-sdk-generated
@@ -108,7 +106,6 @@ jobs:
       - uses: ./.github/actions/setup-cordis-ssh
         with:
           ssh-key: ${{ secrets.CORDIS_SSH_KEY }}
-          flaghub-ssh-key: ${{ secrets.FLAGHUB_SSH_KEY }}
       - uses: actions/download-artifact@v4
         with:
           name: rust-sdk-generated
@@ -132,7 +129,6 @@ jobs:
       - uses: ./.github/actions/setup-cordis-ssh
         with:
           ssh-key: ${{ secrets.CORDIS_SSH_KEY }}
-          flaghub-ssh-key: ${{ secrets.FLAGHUB_SSH_KEY }}
       - uses: actions/download-artifact@v4
         with:
           name: rust-sdk-generated
@@ -162,7 +158,6 @@ jobs:
       - uses: ./.github/actions/setup-cordis-ssh
         with:
           ssh-key: ${{ secrets.CORDIS_SSH_KEY }}
-          flaghub-ssh-key: ${{ secrets.FLAGHUB_SSH_KEY }}
       - uses: actions/download-artifact@v4
         with:
           name: rust-sdk-generated

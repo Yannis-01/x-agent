@@ -1,74 +1,20 @@
-//! Translate process configuration and the FlagHub binding at the integration boundary.
+//! Collect process-wide settings and attributes for feature evaluation.
 
-use super::{FeatureFlagsConfig, FlagHubSdk, LOG_TARGET, RefreshFuture};
-use codeagent_flaghub_sdk::{Client, EvalSource, attribute_registry, default_cache_path};
-use cordis_plugin_sdk::GenerationCancellation;
-use core_contracts::feature_flags::{
-    FeatureAttributes, FeatureEvaluation, FeatureSource, FeatureValueType,
-};
+use super::{FeatureFlagsConfig, attributes};
+use core_services::base::feature_flags::FeatureAttributes;
 use serde_json::Value;
-use std::{
-    collections::HashMap,
-    env,
-    path::PathBuf,
-    sync::{Arc, OnceLock},
-    time::Duration,
-};
+use std::{collections::HashMap, env, sync::OnceLock, time::Duration};
 
 const DEFAULT_REFRESH_INTERVAL: Duration = Duration::from_secs(300);
 
-#[derive(Default)]
-/// process level inputs; environment variables fill the gaps.
-pub struct ProcessOptions {
-    /// enterprise backend address, overridden by `FF_API_BASE_URL`.
-    pub enterprise_base_url: Option<String>,
-    /// Explicit project credential, with `FF_SDK_KEY` as the fallback.
-    pub sdk_key: Option<String>,
-    /// shared cache file; `None` selects the default path.
-    pub cache_path: Option<PathBuf>,
-    /// Explicit polling interval. Zero disables polling; `None` uses `FF_ENABLE_AUTO_REFRESH`.
-    pub refresh_interval: Option<Duration>,
-    /// Host release version reported as the `cli_version` attribute; "unknown" when absent.
-    pub cli_version: Option<String>,
-}
-
-/// resolve the backend binding and runtime attributes for this process.
-pub fn config_from_process(options: ProcessOptions) -> FeatureFlagsConfig {
-    let base_url = env_value("FF_API_BASE_URL")
-        .or_else(|| nonempty(options.enterprise_base_url))
-        .or_else(|| env_value("ENTERPRISE_API_BASE_URL"))
-        .or_else(|| nonempty(option_env!("ENTERPRISE_API_BASE_URL").map(str::to_owned)));
-    let sdk_key = nonempty(options.sdk_key)
-        .or_else(|| env_value("FF_SDK_KEY"))
-        .or_else(|| nonempty(option_env!("FF_SDK_KEY").map(str::to_owned)));
-    let client = project_client(
-        base_url.as_deref(),
-        sdk_key.as_deref(),
-        options.cache_path.or_else(default_cache_path),
-    );
+/// Resolve Core's process overrides, refresh schedule and initial attributes.
+pub fn config_from_process(cli_version: &str) -> FeatureFlagsConfig {
     FeatureFlagsConfig {
-        provider: Some(Arc::new(Binding(client))),
+        provider: None,
         process_overrides: process_overrides().clone(),
-        attributes: runtime_attributes(options.cli_version),
-        refresh_interval: options
-            .refresh_interval
-            .or_else(|| env_enabled("FF_ENABLE_AUTO_REFRESH").then_some(DEFAULT_REFRESH_INTERVAL))
-            .filter(|interval| !interval.is_zero()),
+        attributes: runtime_attributes(cli_version),
+        refresh_interval: env_enabled("FF_ENABLE_AUTO_REFRESH").then_some(DEFAULT_REFRESH_INTERVAL),
     }
-}
-
-pub(super) fn project_client(
-    base_url: Option<&str>,
-    sdk_key: Option<&str>,
-    cache: Option<PathBuf>,
-) -> Client {
-    let (Some(base_url), Some(sdk_key)) = (base_url, sdk_key) else {
-        return Client::offline(cache);
-    };
-    Client::new(Some(base_url), Some(sdk_key), cache.clone()).unwrap_or_else(|error| {
-        tracing::warn!(target: LOG_TARGET, %error, "[FeatureFlagSDK] init failed, using local cache: {error}");
-        Client::offline(cache)
-    })
 }
 
 /// Parse process overrides once. Invalid JSON means no overrides.
@@ -82,7 +28,7 @@ fn process_overrides() -> &'static HashMap<String, Value> {
 }
 
 fn env_value(name: &str) -> Option<String> {
-    nonempty(env::var(name).ok())
+    env::var(name).ok().filter(|value| !value.is_empty())
 }
 
 fn env_enabled(name: &str) -> bool {
@@ -94,11 +40,7 @@ fn env_enabled(name: &str) -> bool {
     })
 }
 
-fn nonempty(value: Option<String>) -> Option<String> {
-    value.filter(|value| !value.is_empty())
-}
-
-fn runtime_attributes(cli_version: Option<String>) -> FeatureAttributes {
+fn runtime_attributes(cli_version: &str) -> FeatureAttributes {
     let platform = match env::consts::OS {
         "macos" => "darwin",
         "windows" => "win32",
@@ -118,22 +60,23 @@ fn runtime_attributes(cli_version: Option<String>) -> FeatureAttributes {
     };
     let entry = env_value("CODEAGENT3_ENTRYPOINT").unwrap_or_else(|| "cli3.x".into());
     let client = client_type(&entry).to_owned();
-    let version = nonempty(cli_version)
-        .or_else(|| nonempty(option_env!("CODEAGENT_CLI_VERSION").map(str::to_owned)))
-        .unwrap_or_else(|| "unknown".into());
+    let version = if cli_version.is_empty() {
+        option_env!("CODEAGENT_CLI_VERSION")
+            .filter(|version| !version.is_empty())
+            .unwrap_or("unknown")
+    } else {
+        cli_version
+    };
     [
+        (attributes::PLATFORM_ARCH, format!("{platform}-{arch}")),
+        (attributes::PACKAGE_TYPE, package.into()),
+        (attributes::CLI_VERSION, version.into()),
+        (attributes::ENTRY_POINT, entry),
+        (attributes::CLIENT_TYPE, client),
+        (attributes::W3_ACCOUNT, String::new()),
+        (attributes::DEPARTMENT, String::new()),
         (
-            attribute_registry::PLATFORM_ARCH,
-            format!("{platform}-{arch}"),
-        ),
-        (attribute_registry::PACKAGE_TYPE, package.into()),
-        (attribute_registry::CLI_VERSION, version),
-        (attribute_registry::ENTRY_POINT, entry),
-        (attribute_registry::CLIENT_TYPE, client),
-        (attribute_registry::W3_ACCOUNT, String::new()),
-        (attribute_registry::DEPARTMENT, String::new()),
-        (
-            attribute_registry::OS_VERSION,
+            attributes::OS_VERSION,
             sysinfo::System::kernel_version().unwrap_or_default(),
         ),
     ]
@@ -156,46 +99,5 @@ fn client_type(entry: &str) -> &str {
             "remote"
         }
         _ => "cli",
-    }
-}
-
-struct Binding(Client);
-
-impl FlagHubSdk for Binding {
-    fn evaluate(&self, key: &str, attributes: &FeatureAttributes) -> Option<FeatureEvaluation> {
-        let raw = self.0.evaluate(key, attributes)?;
-        let value_type = match raw.value_type.as_str() {
-            "boolean" => FeatureValueType::Boolean,
-            "number" => FeatureValueType::Number,
-            "json" => FeatureValueType::Json,
-            _ => FeatureValueType::String,
-        };
-        let source = match raw.source {
-            EvalSource::DefaultValue => FeatureSource::RemoteDefault,
-            EvalSource::Force => FeatureSource::Force,
-            EvalSource::Rollout => FeatureSource::Rollout,
-            EvalSource::Experiment => FeatureSource::Experiment,
-            EvalSource::NotFound => return None,
-        };
-        let Some(value) = raw.decoded_value() else {
-            return Some(FeatureEvaluation::default());
-        };
-        Some(FeatureEvaluation {
-            value,
-            value_type,
-            source,
-            variant: raw.variation_key,
-            experiment_id: raw.experiment_id.map(|id| id.to_string()),
-        })
-    }
-
-    fn has_snapshot(&self) -> bool {
-        self.0.has_snapshot()
-    }
-
-    fn refresh<'a>(&'a self, cancellation: &'a GenerationCancellation) -> RefreshFuture<'a> {
-        Box::pin(self.0.refresh_with_guard(None, false, move || {
-            (!cancellation.is_cancelled()).then_some(())
-        }))
     }
 }

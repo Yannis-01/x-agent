@@ -1,4 +1,4 @@
-//! Cordis publication and generation-owned FlagHub refresh.
+//! Cordis publication and generation-owned feature configuration refresh.
 
 use crate::feature_flags::{FeatureFlags, FeatureFlagsConfig, run_refresh};
 use cordis_plugin_sdk::{
@@ -61,6 +61,11 @@ impl Plugin for FeatureFlagsPlugin {
                 revision,
                 cancellation,
             ))?;
+        } else {
+            ctx.defer_sync("close feature revision", move || {
+                drop(revision);
+                Ok::<_, Infallible>(())
+            })?;
         }
         Ok(())
     }

@@ -71,6 +71,8 @@ mod serving;
 mod shutdown;
 mod snapshot_worker;
 mod startup;
+pub use startup::FeatureFlagStartup;
+pub(crate) use startup::{FeatureFlagStartupFactory, TrustedStartupPlugins};
 mod startup_resources;
 mod status_file;
 pub(crate) mod stop_control;

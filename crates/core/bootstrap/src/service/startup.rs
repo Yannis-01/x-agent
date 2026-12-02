@@ -33,21 +33,47 @@ use cordis_rs::{FiberState, Service};
 use core_contracts::PluginId;
 use core_contracts::sse_event::EventService;
 use core_services::base::SettingsProvider;
+use core_services::base::feature_flags::FeatureFlagProvider;
 use core_services::sse_event::SseEventBusService;
-use std::{io, net::SocketAddr, path::Path, sync::Arc};
+use std::{io, net::SocketAddr, path::Path, sync::Arc, time::Duration};
 
 mod storage;
 use storage::StartupStorage;
 
 #[derive(Default)]
+/// Feature-flag configuration supplied by a trusted product entry point.
+pub struct FeatureFlagStartup {
+    /// In-process provider. The default uses only Core's overrides and defaults.
+    pub provider: Option<Arc<dyn FeatureFlagProvider>>,
+    /// Explicit polling interval. Zero disables periodic polling.
+    pub refresh_interval: Option<Duration>,
+}
+
+pub(crate) type FeatureFlagStartupFactory = Box<dyn FnOnce() -> FeatureFlagStartup + Send>;
+
+#[derive(Default)]
 /// 可信启动器提供的扩展配置，YAML Profile 只配置已由代码接受的能力。
-pub(super) struct TrustedStartupPlugins {
+pub(crate) struct TrustedStartupPlugins {
     /// 可信宿主为进程内对话指定的模型，生命周期跟随本次 Cordis 挂载。
     pub(super) agent_model: Option<codeagent_plugin_agent_runtime::SharedModel>,
     pub(super) package_trust: Option<TrustedKeyRing>,
+    feature_flags: Option<FeatureFlagStartupFactory>,
     pub(super) policy_rules: Vec<codeagent_plugin_security_checks::PolicyRule>,
     pub(super) write_telemetry: Option<WriteTelemetrySink>,
     pub(super) tool_telemetry: Option<ToolTelemetrySink>,
+}
+
+impl TrustedStartupPlugins {
+    pub(crate) fn for_cli(
+        package_trust: TrustedKeyRing,
+        feature_flags: Option<FeatureFlagStartupFactory>,
+    ) -> Self {
+        Self {
+            package_trust: Some(package_trust),
+            feature_flags,
+            ..Self::default()
+        }
+    }
 }
 
 struct StartupBackup {
@@ -74,6 +100,29 @@ impl LocalService {
 
     pub async fn open(data_dir: &Path, addr: SocketAddr, bearer: &str) -> io::Result<Self> {
         Self::open_with_profile(data_dir, addr, bearer, &Profile::default()).await
+    }
+
+    /// Start an embedded Core with a provider selected by its trusted host.
+    pub async fn open_with_feature_flag_provider(
+        data_dir: &Path,
+        addr: SocketAddr,
+        bearer: &str,
+        profile: &Profile,
+        feature_flags: FeatureFlagStartup,
+    ) -> io::Result<Self> {
+        Self::open_configured(
+            data_dir,
+            addr,
+            bearer,
+            profile,
+            TrustedStartupPlugins {
+                feature_flags: Some(Box::new(move || feature_flags)),
+                ..Default::default()
+            },
+            async |_: &mut Self| Ok(()),
+            |_| Ok(()),
+        )
+        .await
     }
 
     /// 用宿主提供的模型启动可写服务，调用方可通过 `agent_runtime()` 提交多轮对话。
@@ -203,7 +252,7 @@ impl LocalService {
         .await
     }
 
-    pub(super) async fn open_configured(
+    pub(crate) async fn open_configured(
         data_dir: &Path,
         addr: SocketAddr,
         bearer: &str,
@@ -420,6 +469,7 @@ impl LocalService {
                         .map(hot_profile::StartupProfile::publication),
                     &service_data_dir,
                     deletion_fence.clone(),
+                    plugins.feature_flags.map_or_else(FeatureFlagStartup::default, |factory| factory()),
                 )
                 .await?;
                 // HTTP 调度器与进程内调用者共享同一个实例注册表和关停门禁。

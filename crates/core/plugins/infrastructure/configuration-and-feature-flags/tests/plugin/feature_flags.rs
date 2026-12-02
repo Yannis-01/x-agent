@@ -1,11 +1,11 @@
 use codeagent_plugin_configuration_and_feature_flags::{
     ConfigManager, FeatureFlagsPlugin, ProfilePlugin, PublishedProfile, UpdatePolicy,
-    feature_flags::{FeatureFlagsConfig, FlagHubSdk, RefreshFuture, RefreshOutcome},
+    feature_flags::FeatureFlagsConfig,
 };
-use cordis_plugin_sdk::{FiberState, GenerationCancellation, Runtime};
+use cordis_plugin_sdk::{FiberState, Runtime};
 use core_services::base::feature_flags::{
-    AttributeStore, FeatureAttributes, FeatureEvaluation, FeatureFlagSdk, FeatureRegistry,
-    FeatureSource, OverrideLevel, OverrideStore,
+    AttributeStore, FeatureAttributes, FeatureEvaluation, FeatureFlagProvider, FeatureFlagSdk,
+    FeatureRegistry, FeatureSource, OverrideLevel, OverrideStore, RefreshFuture, RefreshOutcome,
 };
 use serde_json::{Value, json};
 use std::{
@@ -26,13 +26,14 @@ struct Poll {
     reply: oneshot::Sender<RefreshOutcome>,
 }
 
-impl FlagHubSdk for Scripted {
+impl FeatureFlagProvider for Scripted {
     fn evaluate(&self, key: &str, attrs: &FeatureAttributes) -> Option<FeatureEvaluation> {
         let result = match key {
             "preview" => json!(true),
             "context" => json!({
                 "model": attrs.get("model_id"), "session": attrs.get("session_id")
             }),
+            "invalid" => return Some(FeatureEvaluation::default()),
             _ => return None,
         };
         Some(FeatureEvaluation::new(result, FeatureSource::Force))
@@ -42,11 +43,16 @@ impl FlagHubSdk for Scripted {
         true
     }
 
-    fn refresh<'a>(&'a self, _: &'a GenerationCancellation) -> RefreshFuture<'a> {
+    fn refresh<'a>(&'a self, can_publish: &'a (dyn Fn() -> bool + Sync)) -> RefreshFuture<'a> {
         Box::pin(async move {
             let (reply, result) = oneshot::channel();
             self.refreshes.send(Poll { reply }).unwrap();
-            result.await.unwrap()
+            let outcome = result.await.unwrap();
+            if can_publish() {
+                outcome
+            } else {
+                RefreshOutcome::Retained
+            }
         })
     }
 }
@@ -136,6 +142,12 @@ async fn evaluates_injected_and_published_overrides_before_cached_rules_and_defa
     assert_eq!(eval.get_feature_value("missing", Some(7_i64)), Some(7_i64));
     assert_eq!(eval.eval_feature("missing").source, FeatureSource::Default);
     assert!(!eval.is_on("missing"));
+    registry.register_feature("invalid", json!(true));
+    assert!(!eval.is_on("invalid"));
+    assert_eq!(
+        eval.get_feature_value("invalid", "fallback".to_owned()),
+        "fallback"
+    );
 
     registry.register_feature("preview", json!(false));
     assert_eq!(
@@ -214,6 +226,45 @@ async fn evaluates_injected_and_published_overrides_before_cached_rules_and_defa
     assert!(overrides.get_override("preview").is_none());
     assert!(attrs.get_attribute(session).is_none());
     profile.dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn without_a_provider_serves_local_flags_until_generation_retires() {
+    let runtime = Runtime::new(tokio::runtime::Handle::current());
+    let ctx = runtime.context();
+    let fiber = ctx
+        .plugin(
+            FeatureFlagsPlugin,
+            FeatureFlagsConfig {
+                process_overrides: HashMap::from([("process".into(), json!(true))]),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let flags = ctx.lookup_service::<FeatureFlagSdk>().unwrap();
+    let registry = ctx.lookup_service::<FeatureRegistry>().unwrap();
+    assert!(ctx.lookup_service::<AttributeStore>().is_ok());
+    assert!(ctx.lookup_service::<OverrideStore>().is_ok());
+    let mut updates = flags.subscribe();
+    assert_eq!(*updates.borrow(), 0);
+    assert!(!updates.has_changed().unwrap());
+    assert!(flags.is_on("process"));
+    registry.register_feature("registered", json!(true));
+    assert!(flags.is_on("registered"));
+    assert_eq!(
+        flags.try_eval_feature("missing"),
+        Some(FeatureEvaluation::default())
+    );
+
+    fiber.dispose().await.unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), updates.changed())
+            .await
+            .unwrap()
+            .is_err()
+    );
+    assert_eq!(flags.try_eval_feature("process"), None);
 }
 
 #[tokio::test]
@@ -433,7 +484,7 @@ async fn optional_fixed_interval_polls_and_dispose_cancels_pending_io() {
         .await
         .unwrap();
     let initial = calls.recv().await.unwrap();
-    initial.reply.send(RefreshOutcome::Unchanged).unwrap();
+    initial.reply.send(RefreshOutcome::Retained).unwrap();
     tokio::task::yield_now().await;
     tokio::time::advance(Duration::from_secs(269)).await;
     assert!(calls.try_recv().is_err());
@@ -447,23 +498,26 @@ async fn optional_fixed_interval_polls_and_dispose_cancels_pending_io() {
         "old refresh outlived the Cordis fiber"
     );
 
-    let fiber = ctx
-        .plugin(
-            FeatureFlagsPlugin,
-            FeatureFlagsConfig {
-                provider: Some(provider),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-    calls
-        .recv()
-        .await
-        .unwrap()
-        .reply
-        .send(RefreshOutcome::Unchanged)
-        .unwrap();
-    assert!(tokio::time::timeout(poll * 3, calls.recv()).await.is_err());
-    fiber.dispose().await.unwrap();
+    for refresh_interval in [None, Some(Duration::ZERO)] {
+        let fiber = ctx
+            .plugin(
+                FeatureFlagsPlugin,
+                FeatureFlagsConfig {
+                    provider: Some(provider.clone()),
+                    refresh_interval,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        calls
+            .recv()
+            .await
+            .unwrap()
+            .reply
+            .send(RefreshOutcome::Retained)
+            .unwrap();
+        assert!(tokio::time::timeout(poll * 3, calls.recv()).await.is_err());
+        fiber.dispose().await.unwrap();
+    }
 }
