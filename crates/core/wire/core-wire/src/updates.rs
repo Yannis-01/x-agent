@@ -162,11 +162,7 @@ pub struct InstallResult {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(
-    tag = "type",
-    rename_all = "snake_case",
-    try_from = "Box<serde_json::value::RawValue>"
-)]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum UpdateFrame {
     Progress {
         percent: f64,
@@ -185,64 +181,4 @@ pub enum UpdateFrame {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         receipt: Option<InstallResult>,
     },
-}
-
-impl TryFrom<Box<serde_json::value::RawValue>> for UpdateFrame {
-    type Error = serde_json::Error;
-
-    fn try_from(raw: Box<serde_json::value::RawValue>) -> Result<Self, Self::Error> {
-        #[derive(Deserialize)]
-        #[serde(field_identifier, rename_all = "snake_case")]
-        enum FrameKind {
-            Progress,
-            Complete,
-        }
-
-        #[derive(Deserialize)]
-        struct Header {
-            #[serde(rename = "type")]
-            kind: FrameKind,
-        }
-
-        #[derive(Deserialize)]
-        struct Progress {
-            percent: f64,
-            downloaded: u64,
-            total: u64,
-        }
-
-        #[derive(Deserialize)]
-        struct Complete {
-            success: bool,
-            message: String,
-            error_code: Option<String>,
-            local_path: Option<String>,
-            should_exit: Option<bool>,
-            receipt: Option<InstallResult>,
-        }
-
-        // Decode the selected payload directly so serde_json reads percent as f64
-        // even when its arbitrary_precision feature is enabled.
-        match serde_json::from_str::<Header>(raw.get())?.kind {
-            FrameKind::Progress => {
-                let frame: Progress = serde_json::from_str(raw.get())?;
-                Ok(Self::Progress {
-                    percent: frame.percent,
-                    downloaded: frame.downloaded,
-                    total: frame.total,
-                })
-            }
-            FrameKind::Complete => {
-                let frame: Complete = serde_json::from_str(raw.get())?;
-                Ok(Self::Complete {
-                    success: frame.success,
-                    message: frame.message,
-                    error_code: frame.error_code,
-                    local_path: frame.local_path,
-                    should_exit: frame.should_exit,
-                    receipt: frame.receipt,
-                })
-            }
-        }
-    }
 }

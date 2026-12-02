@@ -9,8 +9,10 @@ impl SettingsEngine {
             .state()
             .workspaces
             .iter()
-            .filter(|(_, ws)| {
-                ws.layers
+            .filter(|(_, entry)| {
+                entry
+                    .workspace
+                    .layers
                     .iter()
                     .any(|(_, i)| matches!(i,Input::File(f) if f.target.path()==path))
             })

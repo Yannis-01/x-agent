@@ -1,8 +1,8 @@
 //! Typed settings ports for internal plugins.
 use cordis_rs::Service;
 use core_contracts::settings::{
-    ConfigRead, ConfigSource, Registration, SettingsError, WorkspaceHandle, WriteFields,
-    WriteResult,
+    ConfigRead, ConfigSource, Registration, SettingsError, WorkspaceBinding, WorkspaceHandle,
+    WriteFields, WriteResult,
 };
 use std::{future::Future, pin::Pin, sync::Arc};
 
@@ -10,6 +10,7 @@ pub type SettingsFuture<'a, T> =
     Pin<Box<dyn Future<Output = Result<T, SettingsError>> + Send + 'a>>;
 pub trait SettingsBackend: Send + Sync + 'static {
     fn register_fields(&self, registration: Registration) -> Result<(), SettingsError>;
+    fn bind_workspace(&self, binding: WorkspaceBinding) -> SettingsFuture<'_, BoundWorkspace>;
     fn read_config<'a>(
         &'a self,
         workspace: &'a WorkspaceHandle,
@@ -52,12 +53,51 @@ impl ConfigSchemaRegistry {
     }
 }
 impl SettingsProvider {
+    /// Keep the binding for the lifetime of the workspace; concurrent users share its cached snapshot.
+    pub async fn bind_workspace(
+        &self,
+        binding: WorkspaceBinding,
+    ) -> Result<BoundWorkspace, SettingsError> {
+        self.0.bind_workspace(binding).await
+    }
     pub async fn read_config(
         &self,
         workspace: &WorkspaceHandle,
         source: Option<ConfigSource>,
     ) -> Result<ConfigRead, SettingsError> {
         self.0.read_config(workspace, source).await
+    }
+}
+
+/// An open settings workspace. Its last binding releases the cached view and file watches.
+#[must_use = "keep this binding while using the workspace settings"]
+pub struct BoundWorkspace {
+    handle: WorkspaceHandle,
+    release: Box<dyn Fn(&WorkspaceHandle) + Send + Sync>,
+}
+
+impl BoundWorkspace {
+    pub fn new(
+        handle: WorkspaceHandle,
+        release: impl Fn(&WorkspaceHandle) + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            handle,
+            release: Box::new(release),
+        }
+    }
+}
+
+impl std::ops::Deref for BoundWorkspace {
+    type Target = WorkspaceHandle;
+    fn deref(&self) -> &Self::Target {
+        &self.handle
+    }
+}
+
+impl Drop for BoundWorkspace {
+    fn drop(&mut self) {
+        (self.release)(&self.handle);
     }
 }
 impl SettingsWriter {

@@ -1,7 +1,7 @@
 use super::document::remove;
 use super::*;
 use core_contracts::settings::PathValues;
-use serde_json::Value;
+use core_contracts::settings::SettingsValue as Value;
 
 impl FieldCatalog {
     /// Collect all conversions against the same unmodified layer before applying any of them.

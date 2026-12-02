@@ -231,7 +231,7 @@ fn migrated_legacy_file_is_readable_utf8_without_bom() {
     fs::create_dir(root.path().join(".cac")).unwrap();
     let mut bytes = vec![255, 254];
     bytes.extend(
-        r#"{"sandbox":{"enabled":true}, /* keep unknown */ "x":9007199254740993,}"#
+        r#"{"sandbox":{"enabled":true}, /* keep unknown */ "unknown":[18446744073709551617,1.2300000000000000000001,-1e9999999999999999999999],}"#
             .encode_utf16()
             .flat_map(u16::to_le_bytes),
     );
@@ -244,7 +244,21 @@ fn migrated_legacy_file_is_readable_utf8_without_bom() {
     assert!(saved.changed);
     assert_eq!(target.read().unwrap().unwrap(), draft);
     let updated = fs::read_to_string(target.path()).unwrap();
-    assert!(updated.starts_with('{') && updated.contains("9007199254740993"));
+    assert!(updated.starts_with('{'));
+    let persisted = parse_file(updated.as_bytes()).unwrap();
+    let numbers = persisted["unknown"].as_array().unwrap();
+    let tokens: Vec<_> = numbers
+        .iter()
+        .map(|value| value.as_number().unwrap().as_str())
+        .collect();
+    assert_eq!(
+        tokens,
+        [
+            "18446744073709551617",
+            "1.2300000000000000000001",
+            "-1e9999999999999999999999"
+        ]
+    );
 }
 
 fn worker(root: &Path, mode: &str) -> Command {
@@ -626,7 +640,7 @@ fn restoring_modification_time_does_not_hide_an_external_edit() {
         writer.commit(parse_flag(r#"{"n":3}"#).unwrap()),
         Err(SettingsError::LayerHashConflict { .. })
     ));
-    assert_eq!(target.read().unwrap().unwrap()["n"], 2);
+    assert_eq!(target.read().unwrap().unwrap()["n"], serde_json::json!(2));
 }
 
 #[test]

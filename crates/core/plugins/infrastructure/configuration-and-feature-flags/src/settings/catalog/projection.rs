@@ -1,7 +1,7 @@
 use super::document::remove;
 use super::*;
 use core_contracts::settings::FieldDiagnostic;
-use serde_json::Value;
+use core_contracts::settings::SettingsValue as Value;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum OwnerView {

@@ -352,12 +352,6 @@ fn api_error(status: StatusCode, body: &[u8]) -> ClientError {
             problem.status = status.as_u16();
             ClientError::Api(Box::new(problem))
         }
-        Err(_) => match serde_json::from_slice::<core_wire::ConfigErrorEnvelope>(body) {
-            Ok(envelope) => ClientError::Config {
-                status: status.as_u16(),
-                error: Box::new(envelope.error),
-            },
-            Err(_) => ClientError::HttpStatus(status.as_u16()),
-        },
+        Err(_) => ClientError::HttpStatus(status.as_u16()),
     }
 }

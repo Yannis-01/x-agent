@@ -18,9 +18,9 @@ use super::{
     canonical::{layer_hash, missing_hash},
     document::parse_file,
 };
+use core_contracts::settings::Document as Object;
 use core_contracts::settings::{LayerHash, SettingsError, WritableSource, WriteResult};
 use platform::Directory;
-use serde_json::{Map, Value};
 use std::{
     ffi::{OsStr, OsString},
     fs::File,
@@ -28,8 +28,6 @@ use std::{
     path::Path,
     time::{Duration, Instant},
 };
-
-type Object = Map<String, Value>;
 
 /// Create a new private file in an existing directory. The descriptor may be shared with a
 /// managed child running as the same user. Existing files are never opened or truncated.

@@ -5,7 +5,7 @@ use core_contracts::settings::*;
 use serde_json::{Value, json};
 
 fn doc(value: Value) -> Document {
-    value.as_object().unwrap().clone()
+    SettingsValue::from(value).as_object().unwrap().clone()
 }
 
 #[test]
@@ -129,7 +129,7 @@ fn multiple_legacy_paths_preserve_explicit_new_values_and_unknown_siblings() {
         &updated,
         &SettingsMutation::Edits(vec![SettingsEdit::Set {
             path: "sandbox".into(),
-            value: json!({"enabled":true}),
+            value: json!({"enabled":true}).into(),
         }]),
         Some("sandbox"),
     );
@@ -165,7 +165,7 @@ fn patch_merge_set_remove_and_scope_preserve_the_other_storage_fields() {
     let edits = SettingsMutation::Edits(vec![
         SettingsEdit::Set {
             path: "sandbox.allow".into(),
-            value: json!(["b"]),
+            value: json!(["b"]).into(),
         },
         SettingsEdit::Remove {
             path: "sandbox.enabled".into(),
@@ -253,7 +253,7 @@ fn private_values_and_redacted_extension_keys_are_not_sdk_editable() {
         )
         .with_validator("env/1", allow)
         .with_public_projection("safe/1", |d| {
-            if let Some(e) = d.get_mut("env").and_then(Value::as_object_mut) {
+            if let Some(e) = d.get_mut("env").and_then(SettingsValue::as_object_mut) {
                 e.remove("SECRET");
             }
         }),
@@ -321,11 +321,11 @@ fn replacements_keep_private_siblings_and_do_not_address_a_field_by_legacy_alias
     for change in [
         SettingsMutation::Edits(vec![SettingsEdit::Set {
             path: "flags.legacy".into(),
-            value: json!(true),
+            value: json!(true).into(),
         }]),
         SettingsMutation::Edits(vec![SettingsEdit::Set {
             path: "flags".into(),
-            value: json!({"legacy":true}),
+            value: json!({"legacy":true}).into(),
         }]),
         SettingsMutation::Edits(vec![SettingsEdit::Remove {
             path: "flags.legacy".into(),
@@ -352,7 +352,7 @@ fn defaults_and_whole_object_replacement_translate_nested_logical_names() {
     assert_eq!(c.defaults(), doc(json!({"flatVisible":true})));
     let change = SettingsMutation::Edits(vec![SettingsEdit::Set {
         path: "flags".into(),
-        value: json!({"sub":{"group":{"visible":false}}}),
+        value: json!({"sub":{"group":{"visible":false}}}).into(),
     }]);
     assert_eq!(
         c.apply(WritableSource::Project, &c.defaults(), &change, None)
@@ -375,8 +375,12 @@ fn sdk_public_project_patch_preserves_hidden_fields_at_all_depths() {
         Registration::new("session", [FieldSpec::object("projects").open()])
             .with_validator("session/1", allow)
             .with_public_projection("session/public", |d| {
-                if let Some(projects) = d.get_mut("projects").and_then(Value::as_object_mut) {
-                    for info in projects.values_mut().filter_map(Value::as_object_mut) {
+                if let Some(projects) = d.get_mut("projects").and_then(SettingsValue::as_object_mut)
+                {
+                    for info in projects
+                        .values_mut()
+                        .filter_map(SettingsValue::as_object_mut)
+                    {
                         info.retain(|k, _| k == "allowed");
                     }
                 }
@@ -484,7 +488,7 @@ fn repairing_a_malformed_parent_preserves_independently_stored_and_legacy_childr
             .apply(WritableSource::User, &original, &fix, None)
             .unwrap();
         let mut expected = original.clone();
-        expected.insert("options".into(), json!({"enabled":true}));
+        expected.insert("options".into(), json!({"enabled":true}).into());
         assert_eq!(saved, expected);
         assert!(
             catalog

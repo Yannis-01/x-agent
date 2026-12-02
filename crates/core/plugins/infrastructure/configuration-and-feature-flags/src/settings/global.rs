@@ -296,27 +296,6 @@ impl SettingsEngine {
         }
         Ok(public_global_view(&catalog, &saved_user, &global_raw))
     }
-    pub fn merge_flag_inputs(
-        &self,
-        lower: &Document,
-        higher: &Document,
-    ) -> Result<Document, SettingsError> {
-        let catalog = self.state().catalog.clone();
-        let mut combined = catalog.migrate(ConfigSource::Flag, lower)?;
-        fn overlay(a: &mut Document, b: Document) {
-            use serde_json::Value;
-            for (key, value) in b {
-                match (a.get_mut(&key), value) {
-                    (Some(Value::Object(x)), Value::Object(y)) => overlay(x, y),
-                    (_, value) => {
-                        a.insert(key, value);
-                    }
-                }
-            }
-        }
-        overlay(&mut combined, catalog.migrate(ConfigSource::Flag, higher)?);
-        Ok(combined)
-    }
 }
 
 fn raw_document(record: &Record) -> Result<Arc<Document>, SettingsError> {

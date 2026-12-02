@@ -361,18 +361,6 @@ impl DeviceCredentialsBackend for CredentialManager {
     ) -> Result<Option<DevicePrincipal>, CredentialError> {
         self.authenticate(presented_secret, required_scope)
     }
-    fn authenticate_any(
-        &self,
-        secret: &str,
-        scopes: &[TokenScope],
-    ) -> Result<Option<DevicePrincipal>, CredentialError> {
-        self.require_active()?;
-        if !valid_secret(secret) {
-            return Ok(None);
-        }
-        let principal = self.principal_at(&token_digest(secret), unix_now()?)?;
-        Ok(principal.filter(|p| scopes.iter().any(|s| p.scopes.contains(s))))
-    }
     fn browser_read_principal(
         &self,
         digest: &str,

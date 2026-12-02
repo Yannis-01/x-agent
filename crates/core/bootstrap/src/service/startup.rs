@@ -18,11 +18,15 @@ use crate::{
         },
     },
 };
-use codeagent_plugin_configuration_and_feature_flags::Profile;
+use codeagent_plugin_configuration_and_feature_flags::{
+    Profile, SettingsPlugin,
+    settings::{SettingsEngine, SettingsPaths},
+};
 use codeagent_plugin_extension_management::TrustedKeyRing;
 use codeagent_plugin_session_management::storage::StorageError;
 use cordis_rs::{FiberState, Service};
 use core_contracts::PluginId;
+use core_services::base::SettingsProvider;
 use std::{io, net::SocketAddr, path::Path, sync::Arc};
 use tokio::net::TcpListener;
 
@@ -233,13 +237,6 @@ impl LocalService {
         let mut runtime = BuiltinRuntime::new().with_instance_lock(instance_lock.clone());
         // 先完成 Cordis 装配。后续任一步失败时，使用同一个 Runtime 逆序退役已挂载插件。
         let init = async {
-            // Publish the registry before its consumers. Recovery can still select maintenance
-            // when normal workspace settings could not be initialized.
-            let settings = if recovered {
-                Ok(None)
-            } else {
-                crate::settings_http::HostSettings::mount(&mut runtime).await.map(|host| Some(Arc::new(host)))
-            };
             let store = if recovered {
                 store
             } else {
@@ -346,9 +343,16 @@ impl LocalService {
             state.auth_token = Some(bearer);
             if maintenance {
                 // 只读恢复保留存储与诊断入口，业务插件退出。
-                runtime_plugins::retire(&mut runtime, &mut state).await?;
+                runtime_plugins::retire(&mut runtime).await?;
+                state.disable_policy();
             } else {
-                state.settings = settings?;
+                let paths = SettingsPaths::from_env().map_err(io::Error::other)?;
+                runtime
+                    .mount_service::<_, SettingsProvider>(
+                        SettingsPlugin,
+                        Arc::new(SettingsEngine::new(paths)),
+                    )
+                    .await?;
                 let telemetry = runtime
                     .mount_service::<_, ToolTelemetryService>(
                         ToolTelemetryPlugin,
@@ -520,8 +524,20 @@ impl LocalService {
                             "built-in SQLite reattachment requires the verified writable primary",
                         ));
                     }
-                    let retired =
-                        runtime_plugins::retire(&mut service.runtime, &mut service.state).await;
+                    let retired = async {
+                        runtime_plugins::retire(&mut service.runtime).await?;
+                        critical_services::retire_execution_services(
+                            &mut service.runtime,
+                            &mut service.state,
+                        )
+                        .await?;
+                        service
+                            .runtime
+                            .unmount(&PluginId::from(SettingsProvider::NAME))
+                            .await?;
+                        Ok(())
+                    }
+                    .await;
                     if let Err(error) = retired {
                         service.abort_startup(ReasonCode::RuntimeUnavailable).await;
                         return Err(error);

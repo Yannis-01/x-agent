@@ -1,8 +1,8 @@
 use super::document::{merge_value, remove};
 use super::projection::OwnerView;
 use super::*;
+use core_contracts::settings::SettingsValue as Value;
 use core_contracts::settings::{SettingsEdit, SettingsMutation, WritableSource};
-use serde_json::Value;
 
 struct Change<'a> {
     catalog: &'a FieldCatalog,
@@ -448,7 +448,7 @@ fn patched_object(previous: Option<&Value>, patch: &Document) -> Option<Value> {
                     updated.insert(key.clone(), child);
                 }
             }
-            value => merge_value(updated.entry(key).or_insert(Value::Null), value),
+            value => merge_value(updated.entry(key.to_owned()).or_insert(Value::Null), value),
         }
     }
     (previous.is_some_and(Value::is_object) || patch.is_empty() || !updated.is_empty())

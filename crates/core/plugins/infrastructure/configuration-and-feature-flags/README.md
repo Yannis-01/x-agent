@@ -65,11 +65,15 @@ impl Plugin for ExamplePager {
 - **业务校验。** `Registration::new` 默认按字段声明校验。需要跨字段约束时，使用 `.with_validator(rule_id, validate)` 接管校验。可先调用 `validate_registered_fields` 复用同一份声明，再追加业务诊断。`Some(source)` 表示校验单层中已提供的字段，`None` 表示校验合并后的公开值。诊断使用从根开始的逻辑路径，消息应可安全公开。
 - **历史文件。** `.stored_at(...)` 指定字段当前使用的绝对存储路径。更换文件键或值格式时，用 `.with_compat(ReadCompat { ... })` 登记旧、新存储路径及转换函数。转换以同层原值为输入，只返回已声明路径对的 `CompatEdit`。先检查旧值能否无损解释，如有显式新值（含 `null`）则保留新值。引擎按文件提交，任一转换失败时该文件保留原文。只读来源可在内存中转换。已迁移的文件再次加载应无修改。校验、转换或公开投影的语义变更时，同步更新相应规则标识。
 
-## 读取、写入与会话
+## 打开工作区并读写配置
 
-登记按引擎生效，读写使用宿主交给当前请求的 `WorkspaceHandle`。要读取配置，在使用方的 `inject` 中增加 `SettingsProvider`。`read_config(&workspace, None)` 返回含 `effective` 和诊断的工作区视图，传入 `Some(source)` 可检查单层及其哈希。嵌入 Core 的 Rust 宿主可调用 `LocalService::workspace_settings_schema(SchemaKind::Layer)` 导出已登记字段的文件 Schema，传 `SchemaKind::Effective` 可导出最终配置的 Schema。
+登记的字段对同一 Core 的所有工作区生效。使用方在 `inject` 中声明 `SettingsProvider`，通过 `bind_workspace(WorkspaceBinding { root, directory, enabled_sources, flag_document }).await` 打开工作区。传入当前工作区的根目录和工作目录。两个可选参数分别用于选择文件来源和传入临时配置，均可传 `None`。在工作区存续期间保留返回的 `BoundWorkspace`，多次读写均传 `&workspace`。同一组输入共享快照，最后一个绑定释放时，配置插件回收对应快照和文件监听。
+
+`read_config(&workspace, None)` 返回最终配置、各层配置及哈希。`read_config(&workspace, Some(source))` 返回指定层和最终配置的哈希。不同工作区可以使用自己的项目配置，共用同一用户层。
 
 需要修改自己字段的内部插件，先在业务入口校验变更，再用 `SettingsWriter::for_owner(PLUGIN_ID)` 写入，提交时携带刚读取的目标层哈希。遇到 `LayerHashConflict` 要重新读取该层、重新判断修改。底层写入器检查路径归属、允许的写入层和并发冲突，业务入口负责字段值是否合法。
+
+补丁使用 `core_contracts::settings::Document`，其中的值类型为 `SettingsValue`。从原始 JSON 读取长小数或大整数时，直接解析为配置值即可保留完整数字。先转成 `f64` 再构造补丁会丢失超出浮点精度的位数。
 
 读取当前格式的文件无需获取文件写锁。发现需要写回的旧格式后，配置模块才获取目标文件锁，复核文件内容，并按锁内读到的版本迁移。
 
@@ -80,9 +84,5 @@ impl Plugin for ExamplePager {
 只有大小写会改变判断结果时，模块才调用 Git 查询该工作树实际生效的 `core.ignoreCase`。此时若目录不属于 Git 工作树、找不到 Git 或读取配置失败，模块保留现有忽略规则，并报告配置已提交、忽略规则维护失败。其余匹配直接在进程内完成。
 
 同一工作区句柄可以服务多个会话。新增声明或已接纳的文件变更会使相关工作区快照失效，下次读取可取得新视图。创建新会话时可以复用已有注册和工作区快照。
-
-HTTP SDK 的项目与全局配置 PATCH 都返回公开配置视图。使用设备令牌时，同一令牌须同时具备 `config:write` 和 `config:read`。权限不足时，在写入前返回 HTTP 403。配置读取端点的 HEAD 与 GET 使用相同权限。通过 CLI 向受管子进程传递启动配置时，交接文件采用随机名称，文件内容和摘要均不参与命名。
-
-`--settings` 接受内联 JSON 对象或文件路径。如果当前目录的文件名以 `--` 开头，请写成 `--settings ./--local.json`，以便 CLI 将它识别为路径。
 
 接入时用本插件的字段验证默认值、合法和非法输入，以及未知兄弟键的保留。有历史格式时，覆盖仅有旧值、新旧并存及重复迁移。可参考[注册、投影与迁移测试](tests/settings_catalog.rs)和[工作区读写测试](tests/workspace_settings.rs)。

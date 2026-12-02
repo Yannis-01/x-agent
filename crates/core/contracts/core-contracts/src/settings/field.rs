@@ -1,5 +1,7 @@
-use super::{ConfigSource, Document, FieldDiagnostic, SettingsError, WritableSource};
-use serde_json::Value;
+use super::SettingsValue as Value;
+use super::{
+    ConfigSource, Document, FieldDiagnostic, SettingsError, SettingsNumber, WritableSource,
+};
 use std::{collections::BTreeMap, sync::Arc};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
@@ -21,9 +23,7 @@ impl FieldType {
             Self::String => value.is_string(),
             Self::Boolean => value.is_boolean(),
             Self::Number => value.is_number(),
-            Self::Integer => value
-                .as_number()
-                .is_some_and(|n| super::validation::is_integer(n.as_str())),
+            Self::Integer => value.as_number().is_some_and(SettingsNumber::is_integer),
             Self::Object => value.is_object(),
             Self::Array => value.is_array(),
         }
@@ -52,8 +52,9 @@ pub struct FieldSpec {
     pub required: bool,
     pub open: bool,
     pub private: bool,
-    pub minimum: Option<f64>,
-    pub maximum: Option<f64>,
+    pub minimum: Option<SettingsNumber>,
+    pub maximum: Option<SettingsNumber>,
+    invalid_float_bound: bool,
     pub writable: Option<Vec<WritableSource>>,
     /// Shape of a map value, array item, enum or union supplied by the owner.
     pub shape: Option<Arc<super::ValueShape>>,
@@ -71,6 +72,7 @@ impl FieldSpec {
             private: false,
             minimum: None,
             maximum: None,
+            invalid_float_bound: false,
             writable: None,
             shape: None,
         }
@@ -106,9 +108,18 @@ impl FieldSpec {
         self
     }
     pub fn range(mut self, min: f64, max: f64) -> Self {
-        self.minimum = Some(min);
-        self.maximum = Some(max);
+        self.minimum = SettingsNumber::from_f64(min);
+        self.maximum = SettingsNumber::from_f64(max);
+        self.invalid_float_bound = self.minimum.is_none() || self.maximum.is_none();
         self
+    }
+    pub fn has_valid_bounds(&self) -> bool {
+        !self.invalid_float_bound
+            && !matches!((&self.minimum, &self.maximum), (Some(a), Some(b)) if a > b)
+            && self
+                .shape
+                .as_ref()
+                .is_none_or(|shape| shape.has_valid_bounds())
     }
     pub fn required(mut self) -> Self {
         self.required = true;

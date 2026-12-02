@@ -1,5 +1,5 @@
+use super::SettingsValue as Value;
 use super::{ConfigSource, Document, FieldDiagnostic, FieldSpec, FieldType};
-use serde_json::Value;
 
 /// An owner may call this helper from its own validator and add domain-specific checks.
 pub fn validate_registered_fields(
@@ -109,7 +109,7 @@ impl<'a> FieldNode<'a> {
             }
             if let Some(number) = value.as_number()
                 && (field.minimum.is_some() || field.maximum.is_some())
-                && !in_range(number, field.minimum, field.maximum)
+                && !in_range(number, field.minimum.as_ref(), field.maximum.as_ref())
             {
                 issues.push(issue("Number is outside the allowed range"));
             }
@@ -120,64 +120,9 @@ impl<'a> FieldNode<'a> {
     }
 }
 pub(super) fn in_range(
-    number: &serde_json::Number,
-    minimum: Option<f64>,
-    maximum: Option<f64>,
+    number: &super::SettingsNumber,
+    minimum: Option<&super::SettingsNumber>,
+    maximum: Option<&super::SettingsNumber>,
 ) -> bool {
-    if minimum.is_none() && maximum.is_none() {
-        return true;
-    }
-    let n = decimal_order(number.as_str());
-    minimum.is_none_or(|min| n >= decimal_order(&min.to_string()))
-        && maximum.is_none_or(|max| n <= decimal_order(&max.to_string()))
-}
-/// Compare a JSON decimal to the finite schema bounds without rounding its significant digits.
-#[derive(PartialEq, Eq, PartialOrd, Ord)]
-enum DecimalOrder {
-    Negative(std::cmp::Reverse<(i128, String)>),
-    Zero,
-    Positive(i128, String),
-}
-
-fn decimal_order(number: &str) -> DecimalOrder {
-    let unsigned = number.strip_prefix('-').unwrap_or(number);
-    let (mantissa, exponent) = unsigned.split_once(['e', 'E']).unwrap_or((unsigned, "0"));
-    let (int, frac) = mantissa.split_once('.').unwrap_or((mantissa, ""));
-    let digits = format!("{int}{frac}");
-    let significant = digits.trim_start_matches('0');
-    if significant.is_empty() {
-        return DecimalOrder::Zero;
-    }
-    let exponent = exponent.parse::<i128>().unwrap_or_else(|_| {
-        if exponent.starts_with('-') {
-            i128::MIN
-        } else {
-            i128::MAX
-        }
-    });
-    let order =
-        exponent.saturating_add(int.len() as i128 - (digits.len() - significant.len()) as i128);
-    let digits = significant.trim_end_matches('0').to_owned();
-    if number.starts_with('-') {
-        DecimalOrder::Negative(std::cmp::Reverse((order, digits)))
-    } else {
-        DecimalOrder::Positive(order, digits)
-    }
-}
-
-pub(super) fn is_integer(number: &str) -> bool {
-    let (mantissa, exponent) = number.split_once(['e', 'E']).unwrap_or((number, "0"));
-    let frac = mantissa.split_once('.').map_or(0, |(_, f)| f.len());
-    let exp = exponent.parse::<i64>().unwrap_or_else(|_| {
-        if exponent.starts_with('-') {
-            i64::MIN
-        } else {
-            i64::MAX
-        }
-    });
-    let digits = mantissa.trim_start_matches('-').replace('.', "");
-    let needed = (frac as i64).saturating_sub(exp);
-    needed <= 0
-        || digits.bytes().all(|b| b == b'0')
-        || digits.bytes().rev().take_while(|&b| b == b'0').count() as i64 >= needed
+    minimum.is_none_or(|min| number >= min) && maximum.is_none_or(|max| number <= max)
 }

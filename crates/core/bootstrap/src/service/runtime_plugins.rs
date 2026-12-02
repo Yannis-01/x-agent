@@ -160,10 +160,7 @@ pub(super) fn synchronize_startup(
     crate::persistence::summarize_recovery_scan(report)
 }
 
-pub(super) async fn retire(
-    runtime: &mut BuiltinRuntime,
-    state: &mut ServerState,
-) -> io::Result<()> {
+pub(super) async fn retire(runtime: &mut BuiltinRuntime) -> io::Result<()> {
     for name in [
         crate::device_credentials::DeviceCredentials::NAME,
         MemoryService::NAME,
@@ -188,14 +185,6 @@ pub(super) async fn retire(
         AppService::NAME,
         ToolTelemetryService::NAME,
         StorageTelemetryService::NAME,
-    ] {
-        runtime.unmount(&PluginId::from(name)).await?;
-    }
-    super::critical_services::retire_execution_services(runtime, state).await?;
-    state.settings = None;
-    for name in [
-        codeagent_plugin_configuration_and_feature_flags::WorkspaceChanges::NAME,
-        core_services::base::SettingsProvider::NAME,
     ] {
         runtime.unmount(&PluginId::from(name)).await?;
     }

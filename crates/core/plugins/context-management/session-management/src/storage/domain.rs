@@ -6,17 +6,6 @@ use super::*;
 use rusqlite::{OptionalExtension, params};
 
 impl SqliteStore {
-    /// Include ownership markers so a nested foreign workspace cannot resolve through an allowed parent.
-    pub fn workspace_roots(&self, owner_id: &str) -> StorageResult<Vec<(String, String, bool)>> {
-        self.with_read_connection(|connection| {
-            let mut statement = connection.prepare(
-                "SELECT workspace_id, root_path, owner_id = ?1 FROM workspaces ORDER BY workspace_id",
-            )?;
-            let rows = statement.query_map([owner_id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
-            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
-        })
-    }
-
     pub fn create_workspace(
         &self,
         workspace_id: &str,

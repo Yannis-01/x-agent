@@ -38,11 +38,15 @@ async fn review_publishes_only_while_its_source_is_still_in_use() {
         enabled_sources: Some(vec![ConfigSource::User]),
         flag_document: None,
     };
-    let a = engine
-        .bind_workspace_in(Some("a".into()), binding.clone(), |_| true)
-        .unwrap();
+    let a = engine.bind_workspace(binding.clone()).unwrap();
+    let other = root.join("project-b");
+    fs::create_dir(&other).unwrap();
     let b = engine
-        .bind_workspace_in(Some("b".into()), binding, |_| true)
+        .bind_workspace(WorkspaceBinding {
+            root: other.clone(),
+            directory: other,
+            ..binding
+        })
         .unwrap();
     engine.read_config(&a, None).await.unwrap();
     let file = engine

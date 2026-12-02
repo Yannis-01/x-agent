@@ -1,6 +1,6 @@
 use crate::settings::canonical::canonical_value;
+use core_contracts::settings::SettingsValue as Value;
 use core_contracts::settings::{Document, SettingsError};
-use serde_json::Value;
 use std::collections::BTreeSet;
 
 pub(super) fn check_path(path: &str) -> Result<(), SettingsError> {
@@ -39,7 +39,7 @@ pub(super) fn put(doc: &mut Document, path: &str, value: Value) -> Result<(), Se
     let mut parent = doc;
     while let Some((key, tail)) = rest.split_once('.') {
         parent = parent
-            .entry(key)
+            .entry(key.to_owned())
             .or_insert_with(|| Value::Object(Document::new()))
             .as_object_mut()
             .ok_or_else(|| {
@@ -70,7 +70,7 @@ pub fn merge_layer(effective: &mut Document, layer: &Document) {
         if value.is_null() {
             effective.remove(key);
         } else {
-            merge_value(effective.entry(key).or_insert(Value::Null), value);
+            merge_value(effective.entry(key.clone()).or_insert(Value::Null), value);
         }
     }
 }

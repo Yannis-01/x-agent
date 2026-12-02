@@ -1991,7 +1991,6 @@ fn fixture_signing_key() -> SigningKey {
 fn signed_archive(version: &str) -> (Bytes, [u8; 64], [u8; 32]) {
     let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
     let regular = SimpleFileOptions::default()
-        .system(zip::System::Unix)
         .compression_method(CompressionMethod::Stored)
         .unix_permissions(0o644);
     let mut files = BTreeMap::new();

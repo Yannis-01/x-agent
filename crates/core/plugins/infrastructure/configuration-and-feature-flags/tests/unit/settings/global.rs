@@ -2,6 +2,10 @@ use super::*;
 use crate::settings::{SettingsPaths, WorkspaceBinding};
 use std::fs;
 
+fn doc(value: serde_json::Value) -> Document {
+    SettingsValue::from(value).as_object().unwrap().clone()
+}
+
 #[tokio::test]
 async fn accepted_global_update_returns_its_saved_values_after_workspace_close() {
     use serde_json::json;
@@ -31,10 +35,7 @@ async fn accepted_global_update_returns_its_saved_values_after_workspace_close()
     engine.read_global(&handle).await.unwrap();
     let global = engine.global_target().unwrap();
     let gate = engine.gate(global.path()).lock_owned().await;
-    let patch = json!({"theme":"dark","displayName":"Ada"})
-        .as_object()
-        .unwrap()
-        .clone();
+    let patch = doc(json!({"theme":"dark","displayName":"Ada"}));
     let mut update = std::pin::pin!(engine.update_global(&handle, patch.clone()));
     // Poll through admission, and keep the global file unavailable for commit.
     tokio::select! {
@@ -47,10 +48,7 @@ async fn accepted_global_update_returns_its_saved_values_after_workspace_close()
     assert_eq!(update.await.unwrap(), patch);
     assert!(matches!(
         engine
-            .update_global(
-                &handle,
-                json!({"theme":"light"}).as_object().unwrap().clone()
-            )
+            .update_global(&handle, doc(json!({"theme":"light"})))
             .await,
         Err(SettingsError::UnknownWorkspace)
     ));
@@ -135,7 +133,7 @@ async fn a_rejected_cold_global_patch_never_starts_the_user_migration() {
                     },
                 })
                 .with_validator("model-check", |source, doc| {
-                    if doc.get("model") == Some(&json!("after")) {
+                    if doc.get("model").and_then(SettingsValue::as_str) == Some("after") {
                         CANDIDATE_CHECKS.fetch_add(1, Ordering::SeqCst);
                     }
                     validate_registered_fields(&[FieldSpec::string("model")], source, doc)
@@ -150,24 +148,19 @@ async fn a_rejected_cold_global_patch_never_starts_the_user_migration() {
         json!({"theme":17,"model":"unused"}),
         json!({"model":17,"theme":"dark"}),
     ] {
-        assert!(
-            engine
-                .update_global(&workspace, patch.as_object().unwrap().clone())
-                .await
-                .is_err()
-        );
+        assert!(engine.update_global(&workspace, doc(patch)).await.is_err());
         assert_eq!(fs::read(&settings).unwrap(), legacy);
         assert!(!user.join("settings.json.lock").exists());
         assert!(!root.join(".cac.json").exists());
         assert!(events.try_recv().is_err());
     }
-    let patch = json!({"model":"after","theme":"dark"});
+    let patch = doc(json!({"model":"after","theme":"dark"}));
     assert_eq!(
         engine
-            .update_global(&workspace, patch.as_object().unwrap().clone())
+            .update_global(&workspace, patch.clone())
             .await
             .unwrap(),
-        patch.as_object().unwrap().clone()
+        patch
     );
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(&fs::read(settings).unwrap()).unwrap(),

@@ -1,5 +1,5 @@
 use super::storage::FileTarget;
-use core_contracts::settings::{ConfigSource, Document, SettingsError, WritableSource};
+use core_contracts::settings::{ConfigSource, SettingsError, WorkspaceBinding, WritableSource};
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug)]
@@ -27,14 +27,6 @@ impl SettingsPaths {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct WorkspaceBinding {
-    pub root: PathBuf,
-    pub directory: PathBuf,
-    pub enabled_sources: Option<Vec<ConfigSource>>,
-    pub flag_document: Option<Document>,
-}
-
 #[derive(Clone, Debug)]
 pub(crate) struct FileLayer {
     pub target: FileTarget,
@@ -54,7 +46,6 @@ pub(crate) enum Input {
 
 #[derive(Debug)]
 pub(crate) struct Workspace {
-    pub scope: Option<String>,
     pub binding: WorkspaceBinding,
     pub layers: Vec<(ConfigSource, Input)>,
 }
@@ -158,11 +149,7 @@ impl Workspace {
         }
         // Requests in different directories share a handle when they resolve to the same project.
         binding.directory = project;
-        Ok(Self {
-            scope: None,
-            binding,
-            layers,
-        })
+        Ok(Self { binding, layers })
     }
     pub fn input(&self, source: ConfigSource) -> &Input {
         &self

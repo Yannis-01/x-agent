@@ -2,7 +2,7 @@
 use super::document::remove;
 use super::projection::OwnerView;
 use super::*;
-use serde_json::Value;
+use core_contracts::settings::SettingsValue as Value;
 
 impl FieldCatalog {
     pub(super) fn changes_protected_data(

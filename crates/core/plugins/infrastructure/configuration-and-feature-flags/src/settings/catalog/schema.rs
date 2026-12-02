@@ -1,5 +1,6 @@
 use super::*;
-use serde_json::{Value, json};
+use core_contracts::settings::SettingsValue as Value;
+use serde_json::json;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SchemaKind {
@@ -9,7 +10,9 @@ pub enum SchemaKind {
 
 impl FieldCatalog {
     pub fn schema(&self, kind: SchemaKind) -> Value {
-        let mut root = json!({"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","properties":{},"additionalProperties": kind == SchemaKind::Layer});
+        let mut root = Value::from(
+            json!({"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","properties":{},"additionalProperties": kind == SchemaKind::Layer}),
+        );
         let defaults = self.defaults();
         let public_defaults = self.project(ConfigSource::Plugin, &defaults).values;
         for e in self.entries.values().filter(|e| !e.private) {
@@ -32,12 +35,12 @@ impl FieldCatalog {
                     let required = parent
                         .as_object_mut()
                         .expect("object schema")
-                        .entry("required")
-                        .or_insert_with(|| json!([]))
+                        .entry("required".into())
+                        .or_insert_with(|| Value::Array(vec![]))
                         .as_array_mut()
                         .expect("required array");
                     if !required.iter().any(|name| name == segment) {
-                        required.push(json!(segment));
+                        required.push(segment.into());
                     }
                 }
                 if parts.peek().is_none() {
@@ -55,15 +58,15 @@ impl FieldCatalog {
                             FieldType::Boolean => "boolean",
                         };
                         s["type"] = if kind == SchemaKind::Layer {
-                            json!([kind_name, "null"])
+                            json!([kind_name, "null"]).into()
                         } else {
-                            json!(kind_name)
+                            kind_name.into()
                         };
                         if e.field.kind == FieldType::Object {
                             s["additionalProperties"] =
-                                json!(kind == SchemaKind::Layer || e.field.open);
+                                Value::Bool(kind == SchemaKind::Layer || e.field.open);
                             if s.get("properties").is_none() {
-                                s["properties"] = json!({});
+                                s["properties"] = Value::Object(Document::new());
                             }
                         }
                     }
@@ -72,11 +75,11 @@ impl FieldCatalog {
                     {
                         s["default"] = v.clone();
                     }
-                    if let Some(min) = e.field.minimum {
-                        s["minimum"] = json!(min);
+                    if let Some(min) = &e.field.minimum {
+                        s["minimum"] = Value::Number(min.clone());
                     }
-                    if let Some(max) = e.field.maximum {
-                        s["maximum"] = json!(max);
+                    if let Some(max) = &e.field.maximum {
+                        s["maximum"] = Value::Number(max.clone());
                     }
                 } else {
                     let node = &mut parent["properties"][segment];
@@ -88,9 +91,9 @@ impl FieldCatalog {
                     }
                     if node.is_null() {
                         *node = if kind == SchemaKind::Layer {
-                            json!({"type":["object","null"],"properties":{}})
+                            json!({"type":["object","null"],"properties":{}}).into()
                         } else {
-                            json!({"type":"object","properties":{}})
+                            json!({"type":"object","properties":{}}).into()
                         };
                     }
                     parent = node;

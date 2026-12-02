@@ -3,8 +3,6 @@
 
 mod events;
 mod http;
-mod settings;
-pub use settings::*;
 
 pub use events::*;
 pub use http::*;

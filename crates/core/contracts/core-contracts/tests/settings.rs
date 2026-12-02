@@ -23,6 +23,10 @@ fn write_contract_requires_one_edit_form_and_target_layer_hash() {
     ] {
         assert!(serde_json::from_value::<WriteFields>(bad).is_err());
     }
+    let duplicate = format!(
+        r#"{{"source":"projectSettings","hash":"{h}","patch":{{"model":"a","model":"b"}}}}"#
+    );
+    assert!(serde_json::from_str::<WriteFields>(&duplicate).is_err());
     assert!(LayerHash::from_str(&"FF".repeat(32)).is_err());
     assert_eq!(h.to_string().parse::<LayerHash>().unwrap(), h);
 }
@@ -106,6 +110,11 @@ fn full_and_layer_wire_views_preserve_large_decimal_values() {
         ),
     ] {
         let output = serde_json::from_str::<ConfigRead>(&input).unwrap();
+        let document = match &output {
+            ConfigRead::Workspace(view) => &view.effective,
+            ConfigRead::Layer(view) => view.layer.values.as_ref().unwrap(),
+        };
+        assert_eq!(document["precise"].as_number().unwrap().as_str(), digits);
         assert!(serde_json::to_string(&output).unwrap().contains(digits));
     }
 }

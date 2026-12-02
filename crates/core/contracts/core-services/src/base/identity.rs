@@ -75,18 +75,6 @@ pub trait DeviceCredentialsBackend: Send + Sync + 'static {
         presented_secret: &str,
         required_scope: TokenScope,
     ) -> Result<Option<DevicePrincipal>, CredentialError>;
-    fn authenticate_any(
-        &self,
-        secret: &str,
-        scopes: &[TokenScope],
-    ) -> Result<Option<DevicePrincipal>, CredentialError> {
-        for scope in scopes {
-            if let Some(principal) = self.authenticate(secret, *scope)? {
-                return Ok(Some(principal));
-            }
-        }
-        Ok(None)
-    }
     fn browser_read_principal(
         &self,
         digest: &str,
@@ -150,13 +138,6 @@ impl DeviceCredentials {
         required_scope: TokenScope,
     ) -> Result<Option<DevicePrincipal>, CredentialError> {
         self.0.authenticate(presented_secret, required_scope)
-    }
-    pub fn authenticate_any(
-        &self,
-        secret: &str,
-        scopes: &[TokenScope],
-    ) -> Result<Option<DevicePrincipal>, CredentialError> {
-        self.0.authenticate_any(secret, scopes)
     }
     pub fn browser_read_principal(
         &self,

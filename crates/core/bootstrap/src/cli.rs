@@ -45,13 +45,12 @@ mod worker_memory_cli_tests;
 mod worker_provider_cli_tests;
 
 const DEFAULT_BIND: &str = "127.0.0.1:8765";
-const USAGE: &str = "codeagent-server --data-dir <path> [--bind <loopback:port>] [--profile <yaml>] [--settings <object-or-path>] [--setting-sources <sources>] [--model-address <loopback:port> --model <id> [--model-streaming true]] [--wasm-memory <plugin@version>] [--wasm-text-tool <operation=plugin@version>] [--worker <plugin@version#sha256> | --worker-stateful <plugin@version#sha256> | --worker-stateful-text-tool <operation=plugin@version#sha256> | --worker-text-tool <operation=plugin@version#sha256> | --worker-stream-text-tool <operation=plugin@version#sha256> | --worker-provider <plugin@version#sha256> | --worker-memory <plugin@version#sha256> | --worker-executor <plugin@version#sha256>] [--windows-client-credentials] [--disable-update]";
+const USAGE: &str = "codeagent-server --data-dir <path> [--bind <loopback:port>] [--profile <yaml>] [--model-address <loopback:port> --model <id> [--model-streaming true]] [--wasm-memory <plugin@version>] [--wasm-text-tool <operation=plugin@version>] [--worker <plugin@version#sha256> | --worker-stateful <plugin@version#sha256> | --worker-stateful-text-tool <operation=plugin@version#sha256> | --worker-text-tool <operation=plugin@version#sha256> | --worker-stream-text-tool <operation=plugin@version#sha256> | --worker-provider <plugin@version#sha256> | --worker-memory <plugin@version#sha256> | --worker-executor <plugin@version#sha256>] [--windows-client-credentials] [--disable-update]";
 
 struct Options {
     data_dir: PathBuf,
     bind: SocketAddr,
     profile: Option<PathBuf>,
-    workspace_settings: SettingsArgs,
     model_provider: Option<(SocketAddr, String)>,
     model_streaming: bool,
     wasm_tools: Vec<WasiTextBinding>,
@@ -62,43 +61,10 @@ struct Options {
     disable_update: bool,
 }
 
-#[derive(Default)]
-struct SettingsArgs {
-    document: Option<OsString>,
-    sources: Option<OsString>,
-    inherit: bool,
-    invalid_usage: bool,
-}
-
-impl SettingsArgs {
-    fn resolve(self) -> io::Result<core_bootstrap::WorkspaceSettingsInput> {
-        if self.invalid_usage {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, USAGE));
-        }
-        let sources = self
-            .sources
-            .as_deref()
-            .map(|raw| {
-                raw.to_str()
-                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, USAGE))
-            })
-            .transpose()?;
-        let input =
-            core_bootstrap::WorkspaceSettingsInput::parse(self.document.as_deref(), sources)?;
-        if self.inherit {
-            input.inherit_child(env::var_os("CODEAGENT3_FLAG_SETTINGS_PATH").as_deref())
-        } else {
-            Ok(input)
-        }
-    }
-}
-
-fn options(args: impl Iterator<Item = OsString>) -> io::Result<Option<Options>> {
-    let mut args = args.peekable();
+fn options(mut args: impl Iterator<Item = OsString>) -> io::Result<Option<Options>> {
     let mut data_dir = None;
     let mut bind = DEFAULT_BIND.parse().expect("valid default address");
     let mut profile = None;
-    let mut workspace_settings = SettingsArgs::default();
     let mut model_address: Option<SocketAddr> = None;
     let mut model_name = None;
     let mut model_streaming = None;
@@ -112,24 +78,6 @@ fn options(args: impl Iterator<Item = OsString>) -> io::Result<Option<Options>> 
         match flag.to_str() {
             Some("-h" | "--help") => return Ok(None),
             Some("--data-dir") => data_dir = args.next().map(PathBuf::from),
-            Some("--inherit-settings") => {
-                workspace_settings.invalid_usage |= workspace_settings.inherit;
-                workspace_settings.inherit = true;
-            }
-            Some(flag @ ("--settings" | "--setting-sources")) => {
-                let slot = if flag == "--settings" {
-                    &mut workspace_settings.document
-                } else {
-                    &mut workspace_settings.sources
-                };
-                match args.next_if(|arg| !arg.as_encoded_bytes().starts_with(b"--") && arg != "-h")
-                {
-                    Some(value) => {
-                        workspace_settings.invalid_usage |= slot.replace(value).is_some()
-                    }
-                    None => workspace_settings.invalid_usage = true,
-                }
-            }
             Some("--disable-update") => disable_update = true,
             Some("--profile") => {
                 let path = args
@@ -281,7 +229,6 @@ fn options(args: impl Iterator<Item = OsString>) -> io::Result<Option<Options>> 
         ));
     }
     Ok(Some(Options {
-        workspace_settings,
         data_dir,
         bind,
         profile,
@@ -390,11 +337,7 @@ async fn run() -> io::Result<()> {
         args.next();
         return service_manager::run(action, args);
     }
-    if args.peek().is_some_and(|arg| arg == "serve") {
-        args.next();
-    }
     let Some(Options {
-        workspace_settings,
         data_dir,
         bind,
         profile,
@@ -418,9 +361,6 @@ async fn run() -> io::Result<()> {
         println!("{}", service_manager::USAGE);
         return Ok(());
     };
-    let workspace_settings = workspace_settings.resolve().inspect_err(|_| {
-        let _ = LocalService::record_failed_launch(&data_dir, ReasonCode::InvalidConfiguration);
-    })?;
     let release_query = product_releases::query_config(disable_update)?;
     // 托管服务启动后，由客户端查询准入裁决并提示回退。
     if !managed_service
@@ -593,7 +533,6 @@ async fn run() -> io::Result<()> {
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     let has_plugin_config = worker.is_some() || !wasm_tools.is_empty() || wasm_memory.is_some();
     let prepare_runtime = async |service: &mut LocalService| {
-        service.configure_workspace_settings(workspace_settings)?;
         service
             .configure_wasi(&wasm_tools, wasm_memory.as_ref())
             .await?;

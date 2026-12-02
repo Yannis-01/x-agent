@@ -27,7 +27,6 @@ pub use approval_operator::{
     ApprovalOperator, ApprovalRenewalCandidate, ApprovalRenewalPage, ApprovalRenewalReceipt,
 };
 pub use browser_bootstrap::{BrowserBootstrap, BrowserConnectionCode};
-pub use client::ConfigTarget;
 pub use client::{
     ApprovalRenewal, BackupCommand, BackupConfirmation, BackupReport, BranchId, Client,
     CreateBranch, InstalledPlugin, InstalledPluginManifest, PendingApproval, PluginInstallReceipt,
@@ -48,7 +47,6 @@ pub use client::{
 pub use client::{
     SessionArtifactEntry, SessionArtifactPage, SessionCatalogEntry, SessionCatalogPage,
 };
-pub use core_wire::{ConfigFailure, ConfigInfo, ConfigPatch};
 pub use maintenance::MaintenanceClient;
 pub use maintenance_operator::{
     MaintenanceAction, MaintenanceCommand, MaintenanceConfirmation, MaintenanceOperator,
@@ -87,11 +85,6 @@ pub enum ClientError {
     InvalidCommand(core_contracts::ValidationError),
     #[error("{0}")]
     Api(Box<ProblemDetails>),
-    #[error("configuration request failed ({status}): {error:?}")]
-    Config {
-        status: u16,
-        error: Box<ConfigFailure>,
-    },
     #[error("unexpected HTTP status {0}")]
     HttpStatus(u16),
     #[error("HTTP transport failed")]

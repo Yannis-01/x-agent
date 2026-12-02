@@ -230,7 +230,7 @@ impl super::State {
 }
 
 impl SettingsEngine {
-    pub(super) async fn write_scoped(
+    pub(crate) async fn write_scoped(
         &self,
         owner: Option<String>,
         workspace: &WorkspaceHandle,

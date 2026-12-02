@@ -1,9 +1,10 @@
 //! Serializable value shapes used by plugin field declarations and the schema exporter.
 //! Fixed object properties become ordinary catalog paths. Keyed maps, item types
 //! and union branches remain attached to their field so dynamic keys stay literal.
-use super::{FieldSpec, FieldType, validation::is_integer};
+use super::SettingsValue as Value;
+use super::{FieldSpec, FieldType, SettingsNumber};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::json;
 use std::{collections::BTreeMap, sync::Arc};
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -28,9 +29,9 @@ pub struct ValueShape {
     #[serde(skip_serializing_if = "Option::is_none")]
     default: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    minimum: Option<f64>,
+    minimum: Option<SettingsNumber>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    maximum: Option<f64>,
+    maximum: Option<SettingsNumber>,
 }
 
 pub fn declared_fields(json: &str) -> Vec<FieldSpec> {
@@ -47,8 +48,8 @@ impl ValueShape {
         let mut field = FieldSpec::new(name, self.kind.unwrap_or(FieldType::Any));
         field.private = self.write_only;
         field.default = self.default.take();
-        field.minimum = self.minimum;
-        field.maximum = self.maximum;
+        field.minimum = self.minimum.clone();
+        field.maximum = self.maximum.clone();
         if self.kind == Some(FieldType::Object) {
             field.open = self.additional_properties.is_some();
             for (name, shape) in std::mem::take(&mut self.properties) {
@@ -95,7 +96,7 @@ impl ValueShape {
             Some(FieldType::Boolean) => value.is_boolean(),
             Some(FieldType::Integer) => value
                 .as_number()
-                .is_some_and(|n| is_integer(n.as_str()) && self.in_range(n)),
+                .is_some_and(|n| n.is_integer() && self.in_range(n)),
             Some(FieldType::Number) => value.as_number().is_some_and(|n| self.in_range(n)),
             Some(FieldType::Array) => value.as_array().is_some_and(|a| {
                 self.items
@@ -120,8 +121,19 @@ impl ValueShape {
         }
     }
 
-    fn in_range(&self, n: &serde_json::Number) -> bool {
-        super::validation::in_range(n, self.minimum, self.maximum)
+    fn in_range(&self, n: &super::SettingsNumber) -> bool {
+        super::validation::in_range(n, self.minimum.as_ref(), self.maximum.as_ref())
+    }
+
+    pub(super) fn has_valid_bounds(&self) -> bool {
+        !matches!((&self.minimum, &self.maximum), (Some(a), Some(b)) if a > b)
+            && self
+                .properties
+                .values()
+                .chain(&self.any_of)
+                .chain(self.items.as_deref())
+                .chain(self.additional_properties.as_deref())
+                .all(Self::has_valid_bounds)
     }
 
     /// A closed record only publishes declared properties. Opaque extensions
@@ -249,14 +261,20 @@ impl ValueShape {
     pub fn public_schema(&self, layer: bool) -> Value {
         let schema = self.schema_body(layer);
         if layer && schema.as_object().is_some_and(|map| !map.is_empty()) {
-            json!({"anyOf":[schema,{"type":"null"}]})
+            Value::Object(
+                [(
+                    "anyOf".into(),
+                    Value::Array(vec![schema, json!({"type":"null"}).into()]),
+                )]
+                .into(),
+            )
         } else {
             schema
         }
     }
 
     fn schema_body(&self, layer: bool) -> Value {
-        let mut schema = serde_json::to_value(self).expect("value shapes serialize");
+        let mut schema = Value::from_serializable(self).expect("value shapes serialize");
         let map = schema.as_object_mut().expect("value shape is an object");
         map.remove("writeOnly");
         if self.kind == Some(FieldType::Object) {
@@ -272,7 +290,7 @@ impl ValueShape {
                 self.additional_properties
                     .as_deref()
                     .map(|s| s.public_schema(layer))
-                    .unwrap_or(json!(layer)),
+                    .unwrap_or(Value::Bool(layer)),
             );
             let required: Vec<_> = self
                 .required
@@ -282,7 +300,7 @@ impl ValueShape {
             if layer || required.is_empty() {
                 map.remove("required");
             } else {
-                map.insert("required".into(), json!(required));
+                map.insert("required".into(), json!(required).into());
             }
         }
         if let Some(item) = &self.items {
@@ -314,7 +332,7 @@ fn intersect_visible(left: &mut Value, right: &Value, raw: &Value, edit: bool) {
             let Some(other) = right.get(key) else {
                 return false;
             };
-            intersect_visible(value, other, &raw[key], edit);
+            intersect_visible(value, other, &raw[key.as_str()], edit);
             true
         }),
         (Value::Array(left), Value::Array(right)) => {

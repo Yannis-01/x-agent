@@ -112,10 +112,7 @@ impl FieldCatalog {
                 "{path} must declare an object"
             )));
         }
-        if field.minimum.is_some_and(|v| !v.is_finite())
-            || field.maximum.is_some_and(|v| !v.is_finite())
-            || matches!((field.minimum,field.maximum),(Some(a),Some(b)) if a>b)
-        {
+        if !field.has_valid_bounds() {
             return Err(SettingsError::InvalidRequest(format!(
                 "Invalid numeric bounds for {path}"
             )));
@@ -286,7 +283,11 @@ impl FieldCatalog {
                     document::remove(&mut extras, &sub.path[entry.path.len() + 1..]);
                 }
                 if object.is_empty() || !extras.is_empty() {
-                    let _ = put(&mut out, &entry.storage, serde_json::Value::Object(extras));
+                    let _ = put(
+                        &mut out,
+                        &entry.storage,
+                        core_contracts::settings::SettingsValue::Object(extras),
+                    );
                 }
             } else {
                 let _ = put(&mut out, &entry.storage, value.clone());

@@ -94,7 +94,5 @@ impl Plugin for ProfilePlugin {
 
 mod factory;
 mod settings;
-mod workspace_changes;
 pub use factory::{Activation, Factory};
 pub use settings::SettingsPlugin;
-pub use workspace_changes::{WorkspaceChanges, WorkspaceChangesPlugin};

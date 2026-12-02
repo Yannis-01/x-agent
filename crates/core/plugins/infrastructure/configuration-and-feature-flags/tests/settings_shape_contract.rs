@@ -3,17 +3,74 @@ use codeagent_plugin_configuration_and_feature_flags::settings::catalog::{
 };
 use core_contracts::settings::{
     CompatEdit, ConfigSource, Document, FieldSpec, FieldType, ReadCompat, Registration,
-    SettingsEdit, SettingsError, SettingsMutation, WritableSource, declared_fields,
+    SettingsEdit, SettingsError, SettingsMutation, SettingsValue, WritableSource, declared_fields,
     validate_registered_fields,
 };
 use serde_json::{Value, json};
 
 fn document(value: Value) -> Document {
-    value.as_object().unwrap().clone()
+    SettingsValue::from(value).as_object().unwrap().clone()
 }
 
 fn patch(value: Value) -> SettingsMutation {
     SettingsMutation::Patch(document(value))
+}
+
+#[test]
+fn declared_numeric_bounds_and_enums_agree_with_exported_schema() {
+    let fields = declared_fields(
+        r#"{
+        "quota": {"type":"integer","maximum":9007199254740993,"default":9007199254740993},
+        "choice": {"enum":[1,{"nested":[-0.00,1e1000000000000000000000000000000000000000001]}]},
+        "tiny": {"type":"array","items":{"type":"number","minimum":0.123456789012345678901}}
+    }"#,
+    );
+    for input in [
+        r#"{"quota":9007199254740993,"choice":1.0,"tiny":[0.123456789012345678901]}"#,
+        r#"{"choice":1e0}"#,
+        r#"{"choice":{"nested":[0,10e1000000000000000000000000000000000000000000]}}"#,
+    ] {
+        let values: Document = serde_json::from_str(input).unwrap();
+        assert!(
+            validate_registered_fields(&fields, None, &values).is_empty(),
+            "{input}"
+        );
+    }
+    for input in [
+        r#"{"quota":9007199254740994}"#,
+        r#"{"tiny":[0.1234567890123456789009]}"#,
+        r#"{"choice":{"nested":[0,1e1000000000000000000000000000000000000000000]}}"#,
+    ] {
+        let values: Document = serde_json::from_str(input).unwrap();
+        assert!(
+            !validate_registered_fields(&fields, None, &values).is_empty(),
+            "{input}"
+        );
+    }
+    let mut catalog = FieldCatalog::default();
+    catalog.register(Registration::new("test", fields)).unwrap();
+    let schema = catalog.schema(SchemaKind::Effective);
+    let properties = &schema["properties"];
+    assert_eq!(
+        properties["quota"]["maximum"].to_string(),
+        "9007199254740993"
+    );
+    assert_eq!(
+        properties["quota"]["default"].to_string(),
+        "9007199254740993"
+    );
+    assert_eq!(
+        properties["tiny"]["items"]["minimum"].to_string(),
+        "0.123456789012345678901"
+    );
+    for invalid in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let invalid = FieldSpec::number("bad").range(invalid, 10.0);
+        assert!(
+            catalog
+                .register(Registration::new("invalid", [invalid]))
+                .is_err()
+        );
+    }
 }
 
 fn catalog() -> FieldCatalog {
@@ -102,7 +159,10 @@ fn a_moved_leaf_obeys_a_mask_on_its_historical_parent() {
         let layer = catalog.project(ConfigSource::Project, &raw);
         let mut effective = document(json!({"caption":"inherited"}));
         merge_layer(&mut effective, &layer.accepted);
-        assert_eq!(effective.get("caption").and_then(Value::as_str), expected);
+        assert_eq!(
+            effective.get("caption").and_then(SettingsValue::as_str),
+            expected
+        );
     }
 }
 
@@ -415,7 +475,7 @@ fn editing_a_dynamic_record_preserves_unknown_private_and_redacted_properties() 
         .apply(WritableSource::User, &raw, &change, None)
         .unwrap();
     let mut expected = raw.clone();
-    expected["entries"]["team.one"]["label"] = json!("green");
+    expected.get_mut("entries").unwrap()["team.one"]["label"] = "green".into();
     assert_eq!(saved, expected);
 
     for edit in [
@@ -496,7 +556,7 @@ fn replacing_a_union_cannot_relocate_protected_array_items_into_object_keys() {
     let raw = document(json!({"forms":[{"note":"protected","label":"old"}]}));
     let change = SettingsMutation::Edits(vec![SettingsEdit::Set {
         path: "forms".into(),
-        value: json!({"0":{"note":"protected","label":"new"}}),
+        value: json!({"0":{"note":"protected","label":"new"}}).into(),
     }]);
     assert!(matches!(
         catalog.validate_change(WritableSource::User, &raw, &change),

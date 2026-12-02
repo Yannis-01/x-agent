@@ -2,8 +2,6 @@
 
 mod branches;
 mod credentials;
-mod settings;
-pub use settings::ConfigTarget;
 mod diagnostics;
 mod manual_backup;
 mod manual_health;

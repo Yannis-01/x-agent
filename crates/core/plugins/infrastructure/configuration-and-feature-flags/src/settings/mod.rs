@@ -13,17 +13,17 @@ mod watch;
 mod workspace;
 
 use catalog::FieldCatalog;
+pub use core_contracts::settings::WorkspaceBinding;
 use core_contracts::settings::*;
 use core_services::base::settings_events::SettingsChange;
-use core_services::base::{SettingsBackend, SettingsFuture};
 pub use external::{ChangeFuture, ChangeHook};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Instant;
 use tokio::sync::{Mutex as AsyncMutex, OnceCell, mpsc};
+pub use workspace::SettingsPaths;
 use workspace::{FileLayer, Input, Workspace};
-pub use workspace::{SettingsPaths, WorkspaceBinding};
 
 #[derive(Clone)]
 pub struct SettingsEngine {
@@ -41,7 +41,7 @@ struct Inner {
 struct State {
     catalog: Arc<FieldCatalog>,
     catalog_epoch: u64,
-    workspaces: HashMap<WorkspaceHandle, Arc<Workspace>>,
+    workspaces: HashMap<WorkspaceHandle, OpenWorkspace>,
     slots: HashMap<PathBuf, Arc<AsyncMutex<()>>>,
     reviews: HashMap<PathBuf, Arc<AsyncMutex<()>>>,
     reload: HashSet<PathBuf>,
@@ -52,6 +52,11 @@ struct State {
     snapshots: HashMap<WorkspaceHandle, Arc<SnapshotEntry>>,
     listeners: Vec<mpsc::UnboundedSender<SettingsChange>>,
     observed: HashMap<PathBuf, external::Observation>,
+}
+
+struct OpenWorkspace {
+    workspace: Arc<Workspace>,
+    bindings: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -106,7 +111,7 @@ impl State {
     fn files(&self) -> impl Iterator<Item = &FileLayer> {
         self.workspaces
             .values()
-            .flat_map(|w| &w.layers)
+            .flat_map(|entry| &entry.workspace.layers)
             .filter_map(|(_, input)| match input {
                 Input::File(f) => Some(f),
                 _ => None,
@@ -209,41 +214,28 @@ impl SettingsEngine {
     }
 
     /// Generate the public schema from the current plugin registrations.
-    pub fn schema(&self, kind: catalog::SchemaKind) -> serde_json::Value {
+    pub fn schema(&self, kind: catalog::SchemaKind) -> core_contracts::settings::SettingsValue {
         let catalog = self.state().catalog.clone();
         catalog.schema(kind)
     }
 
+    /// Open or share a workspace. Pair each successful call with one close.
+    /// Cordis callers get a BoundWorkspace that performs the close on drop.
     pub fn bind_workspace(
         &self,
         binding: WorkspaceBinding,
     ) -> Result<WorkspaceHandle, SettingsError> {
-        self.bind_workspace_in(None, binding, |_| true)
-    }
-    /// Isolate independently opened host workspaces while sharing their physical source records.
-    pub fn bind_workspace_in(
-        &self,
-        scope: Option<String>,
-        binding: WorkspaceBinding,
-        project_path_allowed: impl Fn(&Path) -> bool,
-    ) -> Result<WorkspaceHandle, SettingsError> {
-        let mut ws = Workspace::resolve(&self.inner.paths, binding)?;
-        if ws.layers.iter().any(|(_, input)| {
-            matches!(input, Input::File(f)
-            if f.project_root.is_some() && !project_path_allowed(f.target.path()))
-        }) {
-            return Err(SettingsError::UnknownWorkspace);
-        }
-        ws.scope = scope;
+        let ws = Workspace::resolve(&self.inner.paths, binding)?;
         // Reserve the global file when it is available. A broken unrelated global
         // path does not prevent opening a project.
         let _ = self.global_target();
         let mut s = self.state();
-        if let Some((id, _)) = s
+        if let Some((id, entry)) = s
             .workspaces
-            .iter()
-            .find(|(_, v)| v.scope == ws.scope && v.binding == ws.binding)
+            .iter_mut()
+            .find(|(_, entry)| entry.workspace.binding == ws.binding)
         {
+            entry.bindings += 1;
             let handle = id.clone();
             drop(s);
             self.sync_watches();
@@ -257,7 +249,7 @@ impl SettingsEngine {
         for workspace in s
             .workspaces
             .values()
-            .map(Arc::as_ref)
+            .map(|entry| entry.workspace.as_ref())
             .chain(std::iter::once(&ws))
         {
             for (source, input) in &workspace.layers {
@@ -295,16 +287,31 @@ impl SettingsEngine {
         static NEXT_HANDLE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let id = NEXT_HANDLE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let handle = WorkspaceHandle::new(format!("settings-{id}"));
-        s.workspaces.insert(handle.clone(), Arc::new(ws));
+        s.workspaces.insert(
+            handle.clone(),
+            OpenWorkspace {
+                workspace: Arc::new(ws),
+                bindings: 1,
+            },
+        );
         drop(s);
         self.sync_watches();
         Ok(handle)
     }
     pub fn close_workspace(&self, handle: &WorkspaceHandle) {
         let mut state = self.state();
-        let Some(closed) = state.workspaces.remove(handle) else {
+        let Some(entry) = state.workspaces.get_mut(handle) else {
             return;
         };
+        entry.bindings -= 1;
+        if entry.bindings != 0 {
+            return;
+        }
+        let closed = state
+            .workspaces
+            .remove(handle)
+            .expect("binding is present")
+            .workspace;
         state.snapshots.remove(handle);
         for (_, input) in &closed.layers {
             let Input::File(file) = input else { continue };
@@ -320,36 +327,8 @@ impl SettingsEngine {
         self.state()
             .workspaces
             .get(handle)
-            .cloned()
+            .map(|entry| entry.workspace.clone())
             .ok_or(SettingsError::UnknownWorkspace)
-    }
-    /// Host-only startup input for managed child processes. Never serialize this into an API response.
-    pub fn flag_document(
-        &self,
-        handle: &WorkspaceHandle,
-    ) -> Result<Option<Document>, SettingsError> {
-        Ok(self.workspace(handle)?.binding.flag_document.clone())
-    }
-    pub fn source_paths(&self, handle: &WorkspaceHandle) -> Result<Vec<PathBuf>, SettingsError> {
-        Ok(self
-            .workspace(handle)?
-            .layers
-            .iter()
-            .filter_map(|(_, input)| match input {
-                Input::File(file) => Some(file.target.path().to_owned()),
-                _ => None,
-            })
-            .collect())
-    }
-    pub fn source_path(
-        &self,
-        handle: &WorkspaceHandle,
-        source: ConfigSource,
-    ) -> Result<Option<PathBuf>, SettingsError> {
-        Ok(match self.workspace(handle)?.input(source) {
-            Input::File(file) => Some(file.target.path().to_owned()),
-            _ => None,
-        })
     }
     fn gate(&self, path: &Path) -> Arc<AsyncMutex<()>> {
         self.state()
@@ -480,72 +459,12 @@ impl SettingsEngine {
             return Ok(entry);
         }
     }
-    pub async fn validate_change(
-        &self,
-        handle: &WorkspaceHandle,
-        change: &WriteFields,
-    ) -> Result<(), SettingsError> {
-        let file = self.target(handle, change.source)?;
-        self.ensure_loaded(&file).await?;
-        let (record, catalog) = {
-            let s = self.state();
-            (
-                s.records
-                    .get(file.target.path())
-                    .cloned()
-                    .ok_or(SettingsError::UnknownWorkspace)?,
-                s.catalog.clone(),
-            )
-        };
-        let raw = match &record.disk {
-            Disk::Present(raw, _) => raw.as_ref().clone(),
-            Disk::Missing => Document::new(),
-            Disk::Invalid(message) => return Err(SettingsError::SourceSyntax(message.clone())),
-        };
-        let current = record.disk.writable_hash().expect("valid input");
-        if current != change.hash {
-            return Err(SettingsError::LayerHashConflict {
-                source: change.source,
-                expected_hash: change.hash,
-                current_hash: current,
-            });
-        }
-        catalog.validate_change(change.source, &raw, &change.mutation)
-    }
     pub async fn write_fields(
         &self,
         w: &WorkspaceHandle,
         c: WriteFields,
     ) -> Result<WriteResult, SettingsError> {
         self.write_scoped(None, w, c).await
-    }
-}
-
-impl SettingsBackend for SettingsEngine {
-    fn register_fields(&self, r: Registration) -> Result<(), SettingsError> {
-        self.register_fields(r)
-    }
-    fn read_config<'a>(
-        &'a self,
-        w: &'a WorkspaceHandle,
-        s: Option<ConfigSource>,
-    ) -> SettingsFuture<'a, ConfigRead> {
-        Box::pin(self.read_config(w, s))
-    }
-    fn write_fields<'a>(
-        &'a self,
-        w: &'a WorkspaceHandle,
-        c: WriteFields,
-    ) -> SettingsFuture<'a, WriteResult> {
-        Box::pin(self.write_fields(w, c))
-    }
-    fn write_fields_as<'a>(
-        &'a self,
-        owner: &'a str,
-        w: &'a WorkspaceHandle,
-        c: WriteFields,
-    ) -> SettingsFuture<'a, WriteResult> {
-        Box::pin(self.write_scoped(Some(owner.to_owned()), w, c))
     }
 }
 

@@ -30,7 +30,6 @@
 
 [ "dependencies"."serde_json" ]
 "version" = "1"
-"features" = ["arbitrary_precision", "raw_value"]
 
 [ "dependencies"."serde_path_to_error" ]
 "version" = "0.1"
@@ -59,9 +58,6 @@
 
 [ "dependencies"."notify" ]
 "version" = "8.2"
-
-[dependencies.num-bigint]
-version = "0.4"
 
 [dependencies.getrandom]
 version = "0.4"

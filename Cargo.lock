@@ -584,7 +584,6 @@ dependencies = [
  "gix-ignore",
  "libc",
  "notify",
- "num-bigint",
  "rustix",
  "serde",
  "serde_json",
@@ -1029,6 +1028,7 @@ version = "0.1.0"
 dependencies = [
  "core-domain-events",
  "hex",
+ "num-bigint",
  "semver",
  "serde",
  "serde_json",

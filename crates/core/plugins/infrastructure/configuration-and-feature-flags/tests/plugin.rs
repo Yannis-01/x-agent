@@ -21,22 +21,6 @@ async fn one_settings_plugin_serves_two_workspaces_and_retires_all_published_por
         user_dir: tmp.path().join("u"),
         additional_dir: None,
     }));
-    let a = engine
-        .bind_workspace(WorkspaceBinding {
-            root: tmp.path().into(),
-            directory: tmp.path().into(),
-            enabled_sources: Some(vec![]),
-            flag_document: None,
-        })
-        .unwrap();
-    let b = engine
-        .bind_workspace(WorkspaceBinding {
-            root: tmp.path().into(),
-            directory: tmp.path().into(),
-            enabled_sources: Some(vec![]),
-            flag_document: Some(serde_json::from_str(r#"{"storedSample":"override"}"#).unwrap()),
-        })
-        .unwrap();
     let runtime = Runtime::new(tokio::runtime::Handle::current());
     let ctx = runtime.context();
     let fiber = ctx
@@ -46,6 +30,30 @@ async fn one_settings_plugin_serves_two_workspaces_and_retires_all_published_por
     let registry = ctx.lookup_service::<ConfigSchemaRegistry>().unwrap();
     let reader = ctx.lookup_service::<SettingsProvider>().unwrap();
     let writer = ctx.lookup_service::<SettingsWriter>().unwrap();
+    let binding = |root: std::path::PathBuf, flag_document| {
+        std::fs::create_dir_all(&root).unwrap();
+        WorkspaceBinding {
+            root: root.clone(),
+            directory: root,
+            enabled_sources: Some(vec![]),
+            flag_document,
+        }
+    };
+    let input_a = binding(tmp.path().join("a"), None);
+    let (a, other_a) = tokio::join!(
+        reader.bind_workspace(input_a.clone()),
+        reader.bind_workspace(input_a),
+    );
+    let (a, other_a) = (a.unwrap(), other_a.unwrap());
+    assert_eq!(*a, *other_a);
+    drop(other_a);
+    let b = reader
+        .bind_workspace(binding(
+            tmp.path().join("b"),
+            Some(serde_json::from_str(r#"{"storedSample":"override"}"#).unwrap()),
+        ))
+        .await
+        .unwrap();
     for kind in [SchemaKind::Layer, SchemaKind::Effective] {
         let schema = engine.schema(kind);
         assert_eq!(schema["properties"], serde_json::json!({}));
@@ -73,10 +81,19 @@ async fn one_settings_plugin_serves_two_workspaces_and_retires_all_published_por
     };
     assert!(a_view.effective.is_empty());
     assert_eq!(b_view.effective["sample"], "override");
+    let closed = (*a).clone();
+    drop(a);
+    assert!(matches!(
+        reader.read_config(&closed, None).await,
+        Err(SettingsError::UnknownWorkspace)
+    ));
     fiber.dispose().await.unwrap();
     assert!(ctx.lookup_service::<SettingsProvider>().is_err());
     assert!(registry.register_fields(registration).is_err());
-    assert!(reader.read_config(&a, None).await.is_err());
+    assert!(matches!(
+        reader.read_config(&b, None).await,
+        Err(SettingsError::Unavailable(_))
+    ));
     assert!(matches!(
         writer
             .write_fields(

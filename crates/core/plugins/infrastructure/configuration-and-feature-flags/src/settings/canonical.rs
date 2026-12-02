@@ -1,20 +1,19 @@
 //! Content identity for settings, deliberately independent of serde's map and number formatting.
+use core_contracts::settings::{Document, SettingsValue as Value};
 use core_contracts::settings::{EffectiveHash, LayerHash, SettingsError};
-use num_bigint::BigInt;
-use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
 pub fn missing_hash() -> LayerHash {
     LayerHash::from_bytes(Sha256::digest([0]).into())
 }
 
-pub fn layer_hash(document: &Map<String, Value>) -> Result<LayerHash, SettingsError> {
+pub fn layer_hash(document: &Document) -> Result<LayerHash, SettingsError> {
     let mut bytes = vec![1];
     encode_object(document, &mut bytes)?;
     Ok(LayerHash::from_bytes(Sha256::digest(bytes).into()))
 }
 
-pub fn effective_hash(document: &Map<String, Value>) -> Result<EffectiveHash, SettingsError> {
+pub fn effective_hash(document: &Document) -> Result<EffectiveHash, SettingsError> {
     let mut bytes = Vec::new();
     encode_object(document, &mut bytes)?;
     Ok(EffectiveHash::from_bytes(Sha256::digest(bytes).into()))
@@ -27,7 +26,7 @@ pub(crate) fn canonical_value(value: &Value) -> Result<Vec<u8>, SettingsError> {
     Ok(bytes)
 }
 
-fn encode_object(obj: &Map<String, Value>, out: &mut Vec<u8>) -> Result<(), SettingsError> {
+fn encode_object(obj: &Document, out: &mut Vec<u8>) -> Result<(), SettingsError> {
     let mut entries: Vec<_> = obj.iter().collect();
     entries.sort_unstable_by(|(a, _), (b, _)| a.as_bytes().cmp(b.as_bytes()));
     out.push(b'{');
@@ -57,7 +56,7 @@ fn encode(value: &Value, out: &mut Vec<u8>) -> Result<(), SettingsError> {
             out.push(b']');
         }
         Value::String(s) => encode_string(s, out),
-        Value::Number(n) => out.extend(normalize_number(n.as_str())?.bytes()),
+        Value::Number(n) => out.extend(n.canonical().bytes()),
         Value::Bool(true) => out.extend(b"true"),
         Value::Bool(false) => out.extend(b"false"),
         Value::Null => out.extend(b"null"),
@@ -83,56 +82,4 @@ fn encode_string(s: &str, out: &mut Vec<u8>) {
         }
     }
     out.push(b'"');
-}
-
-// Only valid JSON number tokens reach this function. Never materialize a string of
-// zeros proportional to an input exponent (including exponents beyond i64).
-fn normalize_number(original: &str) -> Result<String, SettingsError> {
-    let negative = original.starts_with('-');
-    let unsigned = original.strip_prefix('-').unwrap_or(original);
-    let (mantissa, exponent) = unsigned.split_once(['e', 'E']).unwrap_or((unsigned, "0"));
-    let (integer, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
-    let digits = format!("{integer}{fraction}");
-    let significant = digits.trim_start_matches('0');
-    if significant.is_empty() {
-        return Ok("0".into());
-    }
-    let leading = digits.len() - significant.len();
-    let significant = significant.trim_end_matches('0');
-    let exponent: BigInt = exponent
-        .parse()
-        .map_err(|_| SettingsError::SourceSyntax("invalid decimal exponent".into()))?;
-    let k: BigInt = exponent + BigInt::from(integer.len()) - BigInt::from(leading) - 1;
-    let mut out = if negative {
-        "-".to_owned()
-    } else {
-        String::new()
-    };
-    if let Ok(k @ -6..=20) = i32::try_from(&k) {
-        let point = k + 1;
-        if point <= 0 {
-            out.push_str("0.");
-            out.extend(std::iter::repeat_n('0', (-point) as usize));
-            out.push_str(significant);
-        } else {
-            let point = point as usize;
-            let split = point.min(significant.len());
-            out.push_str(&significant[..split]);
-            if split < significant.len() {
-                out.push('.');
-                out.push_str(&significant[split..]);
-            } else {
-                out.extend(std::iter::repeat_n('0', point - split));
-            }
-        }
-    } else {
-        out.push_str(&significant[..1]);
-        if significant.len() > 1 {
-            out.push('.');
-            out.push_str(&significant[1..]);
-        }
-        out.push('e');
-        out.push_str(&k.to_string());
-    }
-    Ok(out)
 }

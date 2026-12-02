@@ -2,22 +2,36 @@
 mod field;
 mod hash;
 mod mutation;
+mod number;
 mod shape;
 mod validation;
+mod value;
 pub use field::*;
 pub use hash::*;
 pub use mutation::*;
+pub use number::SettingsNumber;
 pub use shape::{ValueShape, declared_fields};
 pub use validation::validate_registered_fields;
+pub use value::SettingsValue;
 
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use std::collections::BTreeMap;
 use std::fmt;
 
-pub type Document = Map<String, Value>;
+pub type Document = BTreeMap<String, SettingsValue>;
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct WorkspaceHandle(String);
+
+/// A caller supplies its known workspace root and working directory when opening settings.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkspaceBinding {
+    pub root: std::path::PathBuf,
+    pub directory: std::path::PathBuf,
+    pub enabled_sources: Option<Vec<ConfigSource>>,
+    pub flag_document: Option<Document>,
+}
+
 impl WorkspaceHandle {
     pub fn new(id: impl Into<String>) -> Self {
         Self(id.into())
@@ -123,12 +137,40 @@ pub struct ConfigLayer {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "LayerConfigDocument")]
 pub struct LayerConfigView {
     #[serde(flatten)]
     pub layer: ConfigLayer,
     pub effective_hash: EffectiveHash,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub diagnostics: Vec<FieldDiagnostic>,
+}
+
+// Deserializing a flattened struct buffers its values before serde knows their types.
+// Read the flat JSON fields directly so numbers can be captured from the original input.
+#[derive(Deserialize)]
+struct LayerConfigDocument {
+    source: ConfigSource,
+    status: LayerStatus,
+    values: Option<Document>,
+    hash: Option<LayerHash>,
+    effective_hash: EffectiveHash,
+    #[serde(default)]
+    diagnostics: Vec<FieldDiagnostic>,
+}
+impl From<LayerConfigDocument> for LayerConfigView {
+    fn from(doc: LayerConfigDocument) -> Self {
+        Self {
+            layer: ConfigLayer {
+                source: doc.source,
+                status: doc.status,
+                values: doc.values,
+                hash: doc.hash,
+            },
+            effective_hash: doc.effective_hash,
+            diagnostics: doc.diagnostics,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -140,10 +182,22 @@ pub struct WorkspaceConfigView {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(untagged)]
+#[serde(untagged, try_from = "Box<serde_json::value::RawValue>")]
 pub enum ConfigRead {
     Workspace(WorkspaceConfigView),
     Layer(LayerConfigView),
+}
+
+impl TryFrom<Box<serde_json::value::RawValue>> for ConfigRead {
+    type Error = serde_json::Error;
+    fn try_from(raw: Box<serde_json::value::RawValue>) -> Result<Self, Self::Error> {
+        // Keep the workspace/layer wire format untagged, parsing each candidate
+        // directly from JSON rather than buffering decimal values in serde.
+        match serde_json::from_str(raw.get()) {
+            Ok(workspace) => Ok(Self::Workspace(workspace)),
+            Err(_) => serde_json::from_str(raw.get()).map(Self::Layer),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

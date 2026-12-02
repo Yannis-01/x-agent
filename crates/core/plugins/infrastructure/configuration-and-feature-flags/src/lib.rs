@@ -5,7 +5,7 @@ mod manager;
 mod plugin;
 mod publication;
 pub mod settings;
-pub use plugin::{SettingsPlugin, WorkspaceChanges, WorkspaceChangesPlugin};
+pub use plugin::SettingsPlugin;
 
 pub use core_contracts::config::*;
 pub use manager::{ConfigManager, ConfigProposal};

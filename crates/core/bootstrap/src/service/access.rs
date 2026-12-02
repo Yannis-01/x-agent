@@ -478,11 +478,7 @@ pub(super) async fn check(
     {
         parts.extensions.insert(MaintenanceOperator);
     } else if is_write || (path != "/health" && !ui::is_public_asset(path)) {
-        let config_scope = crate::settings_http::route_scope(&parts.method, path);
-        let capabilities = parts.method == Method::GET && path == "/api/v1/capabilities";
-        let scope = if let Some(config_scope) = config_scope {
-            config_scope
-        } else if is_browser_issue {
+        let scope = if is_browser_issue {
             TokenScope::Bootstrap
         } else if is_write && !is_credential_revocation && !is_ws_ticket {
             TokenScope::Write
@@ -507,58 +503,31 @@ pub(super) async fn check(
                     && path == crate::approval::renewal::CANDIDATES_PATH
                     && native_request)
         });
-        let identity = if let Some(required) = config_scope {
-            match crate::settings_http::authenticate(
-                state,
-                headers,
-                required,
-                path == crate::settings_http::DIAGNOSTICS,
-            )
-            .await
-            {
-                Ok((identity, principal)) => {
-                    parts.extensions.insert(principal);
-                    Some((identity, required))
-                }
-                Err(error) => return error.into_response(),
+        let identity = tokio::task::spawn_blocking(move || {
+            if let Some(identity) = state.identify(&headers, scope) {
+                return Some((identity, scope));
             }
-        } else {
-            tokio::task::spawn_blocking(move || {
-                if capabilities {
-                    return state.identify_any(
-                        &headers,
-                        &[
-                            TokenScope::Read,
-                            TokenScope::ConfigRead,
-                            TokenScope::ConfigWrite,
-                        ],
-                    );
-                }
-                if let Some(identity) = state.identify(&headers, scope) {
-                    return Some((identity, scope));
-                }
-                if is_credential_revocation {
-                    return state
-                        .identify(&headers, TokenScope::Write)
-                        .map(|identity| (identity, scope));
-                }
-                let operator_scope = if can_approve {
-                    TokenScope::Approve
-                } else if can_manage_plugin {
-                    TokenScope::PluginManage
-                } else if can_manage_profile {
-                    TokenScope::ProfileManage
-                } else {
-                    return None;
-                };
-                state
-                    .identify(&headers, operator_scope)
-                    .map(|identity| (identity, operator_scope))
-            })
-            .await
-            .ok()
-            .flatten()
-        };
+            if is_credential_revocation {
+                return state
+                    .identify(&headers, TokenScope::Write)
+                    .map(|identity| (identity, scope));
+            }
+            let operator_scope = if can_approve {
+                TokenScope::Approve
+            } else if can_manage_plugin {
+                TokenScope::PluginManage
+            } else if can_manage_profile {
+                TokenScope::ProfileManage
+            } else {
+                return None;
+            };
+            state
+                .identify(&headers, operator_scope)
+                .map(|identity| (identity, operator_scope))
+        })
+        .await
+        .ok()
+        .flatten();
         let Some((identity, authenticated_scope)) = identity else {
             let status = StatusCode::UNAUTHORIZED;
             return (

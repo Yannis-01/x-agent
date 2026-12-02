@@ -6,7 +6,8 @@ use cordis_plugin_sdk::{
 };
 use core_contracts::settings::*;
 use core_services::base::{
-    ConfigSchemaRegistry, SettingsBackend, SettingsFuture, SettingsProvider, SettingsWriter,
+    BoundWorkspace, ConfigSchemaRegistry, SettingsBackend, SettingsFuture, SettingsProvider,
+    SettingsWriter,
     settings_events::{ConfigChanged, ReviewSettingsChange, SettingsChange},
 };
 use std::{convert::Infallible, sync::Arc, time::Duration};
@@ -73,6 +74,19 @@ impl Services {
     }
 }
 impl SettingsBackend for Services {
+    fn bind_workspace(&self, binding: WorkspaceBinding) -> SettingsFuture<'_, BoundWorkspace> {
+        self.run(move |engine| async move {
+            tokio::task::spawn_blocking(move || {
+                let handle = engine.bind_workspace(binding)?;
+                Ok(BoundWorkspace::new(handle, move |handle| {
+                    engine.close_workspace(handle)
+                }))
+            })
+            .await
+            .map_err(|error| SettingsError::Unavailable(error.to_string()))?
+        })
+    }
+
     fn register_fields(&self, r: Registration) -> Result<(), SettingsError> {
         let _permit = self.admit()?;
         self.engine.register_fields(r)
@@ -100,7 +114,7 @@ impl SettingsBackend for Services {
         c: WriteFields,
     ) -> SettingsFuture<'a, WriteResult> {
         let (o, w) = (o.to_owned(), w.clone());
-        self.run(move |e| async move { e.write_fields_as(&o, &w, c).await })
+        self.run(move |e| async move { e.write_scoped(Some(o), &w, c).await })
     }
 }
 
@@ -140,7 +154,7 @@ impl Plugin for SettingsPlugin {
         let watcher = engine.clone();
         let lease = engine.watch_lease();
         let stop = ctx.cancellation();
-        // Establish the global baseline before apply returns, even when the SDK never reads it.
+        // Establish the baseline before the first external file change.
         let _ = engine.poll_global().await;
         let preferences = engine.clone();
         let stop_preferences = ctx.cancellation();

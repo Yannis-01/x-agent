@@ -35,9 +35,6 @@ mod models;
 mod notifications;
 pub mod observability;
 pub(crate) mod plugin_admin;
-mod settings_http;
-mod settings_startup;
-pub use settings_startup::{ChildSettingsFile, WorkspaceSettingsInput};
 mod plugin_installation;
 pub use plugin_installation::{install_local_plugin, revoke_local_plugin};
 mod plugin_inventory;
@@ -166,7 +163,6 @@ fn router_with_transport(
         .route("/api/v1/capabilities", get(get_capabilities))
         .route("/api/v1/plugins", get(plugin_inventory::list_plugins))
         .merge(plugin_admin::routes())
-        .merge(settings_http::routes())
         .route(
             "/api/v1/capabilities/evaluate",
             post(approval::evaluate_capability),
@@ -270,9 +266,6 @@ async fn get_capabilities(
     ];
     if state.storage.is_some() {
         features.extend(["session_catalog", "session_branches"]);
-    }
-    if state.settings.is_some() {
-        features.push("workspace_settings");
     }
     if diagnostics.is_some() {
         features.push("diagnostics_export");

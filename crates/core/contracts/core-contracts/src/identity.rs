@@ -14,10 +14,6 @@ pub enum TokenScope {
     Approve,
     PluginManage,
     ProfileManage,
-    #[serde(rename = "config:read")]
-    ConfigRead,
-    #[serde(rename = "config:write")]
-    ConfigWrite,
 }
 
 /// 交给已验证的启动器或连接的身份绑定。

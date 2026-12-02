@@ -1,6 +1,6 @@
+use super::SettingsValue as Value;
 use super::{Document, LayerHash, WritableSource};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -32,7 +32,7 @@ impl<'de> Deserialize<'de> for WriteFields {
             source: WritableSource,
             hash: LayerHash,
             #[serde(default, deserialize_with = "provided")]
-            patch: Option<Document>,
+            patch: Option<Value>,
             #[serde(default, deserialize_with = "provided")]
             edits: Option<Vec<SettingsEdit>>,
         }
@@ -48,7 +48,8 @@ impl<'de> Deserialize<'de> for WriteFields {
             edits,
         } = Wire::deserialize(deserializer)?;
         match (patch, edits) {
-            (Some(patch), None) => Ok(Self::patch(source, hash, patch)),
+            (Some(Value::Object(patch)), None) => Ok(Self::patch(source, hash, patch)),
+            (Some(_), None) => Err(serde::de::Error::custom("patch must be a settings object")),
             (None, Some(edits)) => Ok(Self::edits(source, hash, edits)),
             _ => Err(serde::de::Error::custom(
                 "Exactly one of patch and edits is required",
