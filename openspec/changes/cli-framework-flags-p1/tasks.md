@@ -42,7 +42,7 @@
   - anchor: `crates/core/plugins/interfaces-and-services/cli-flag-commands/src/plugin.rs::FlagCommandGroupPlugin`、`contracts/core-plugins.json`、`crates/core/contracts/core-contracts/src/plugin_descriptor.rs`、`scripts/check_ssot_layout.py`。依据 design D1-1、D1-7。
 - [x] 1.13 通过现有 `codeagent-core` 验证版本、帮助、JSON 和无效选项，核对 stdout、stderr 和退出码。覆盖旧服务启动参数、运维命令和 `codeagent-server` 的兼容行为。
   - anchor: `apps/server/tests/product_cli.rs::sdv_product_cli_process`。依据 spec 的 The Core executable runs registered commands 场景及 design D1-8。
-- [x] 1.14 接通 Core 的参数、就绪和关停。复用 `BuiltinRuntime` 启动 `LoaderPlugin`，由 `LoaderPlugin` 按清单加载直属 CLI 插件。确认已启用插件进入 Active 后发 Ready，结束后通过 `BuiltinRuntime` 关闭加载器。
+- [x] 1.14 接通 Core 的参数、就绪和关停。使用 `BuiltinRuntime` 依次挂载三个 CLI 内置插件。确认插件激活后发 Ready，退出时通过 `BuiltinRuntime` 逆序停用。
   - anchor: `apps/server/src/main.rs::main`、`crates/core/bootstrap/src/cli/command_host.rs`。依据 design D1-8。
 
 ### 开发脚本与交付检查

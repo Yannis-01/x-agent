@@ -1,8 +1,0 @@
-{
-  "version": 1,
-  "root": [
-    {"kind": "plugin", "id": "cmdline-host", "module": "cmdline-host", "config": null},
-    {"kind": "plugin", "id": "cli-framework", "module": "cli-framework", "config": null},
-    {"kind": "plugin", "id": "cli_flag_commands", "module": "cli_flag_commands", "config": null}
-  ]
-}

@@ -697,6 +697,7 @@ fn is_legacy_startup(first: &std::ffi::OsStr) -> bool {
             first.to_str(),
             Some(
                 "--health-check"
+                    | "--disable-update"
                     | "--data-dir"
                     | "--bind"
                     | "--profile"

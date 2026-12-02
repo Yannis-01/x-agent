@@ -59,10 +59,6 @@
 
 [ "dependencies"."cordis-rs" ]
 "workspace" = true
-"features" = ["loader"]
-
-[ "dependencies"."cordis-loader" ]
-"workspace" = true
 
 [ "dependencies"."core-contracts" ]
 "path" = "../contracts/core-contracts"

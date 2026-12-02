@@ -57,6 +57,10 @@ fn sdv_product_cli_process() {
     assert!(output.status.success());
     assert!(String::from_utf8_lossy(&output.stdout).contains("--data-dir <path>"));
 
+    let output = invoke(&["--disable-update", "--help"]);
+    assert!(output.status.success());
+    assert!(String::from_utf8_lossy(&output.stdout).contains("--data-dir <path>"));
+
     let output = invoke(&["--health-check", "--version"]);
     assert_eq!(output.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&output.stderr).contains("use --health-check by itself"));

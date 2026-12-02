@@ -103,7 +103,7 @@ classDiagram
 
 | 模式 | 本期用在哪里 |
 |---|---|
-| 依赖注入 | bootstrap 登记内置模块并挂载 `cordis_loader::LoaderPlugin`。`LoaderPlugin` 按 CLI 清单加载直属子插件。宿主、注册表和执行端口由 Cordis 提供给调用方。 |
+| 依赖注入 | bootstrap 复用现有进程内插件的 `BuiltinRuntime` 挂载三个 CLI 插件。宿主、注册表和执行端口由 Cordis 提供给调用方。 |
 | 注册表与命令模式 | 每组登记 `CommandSpec` 和组执行端口。解析结果中的 ID 用于查找目标，版本与帮助共享一个组端口。 |
 | 适配器 | `InvocationParser` 把项目的声明转换成 clap Builder，并把解析结果还原为 `CommandIntent`。 |
 | 责任链 | 规范化、授权和执行包装复用 Cordis waterfall。命令的最终执行由分发器绑定到已授权的入口和输入。 |
@@ -126,7 +126,7 @@ classDiagram
 | `contracts/core-plugins.json`、`crates/core/contracts/core-contracts/src/plugin_descriptor.rs` | 登记新 L2 并通过现有脚本生成 Rust 目录 | 本文件 D1-1 | 1 |
 | `scripts/check_plugin_boundaries.py`、`scripts/tests/test_plugin_boundaries.py` | 允许两个 L0 crate 在各自插件模块使用 Cordis Plugin，并保留其他位置检查 | 本文件 D1-1 | 1 |
 | `scripts/check_ssot_layout.py`、`scripts/tests/test_ssot_layout.py` | 校验更新后的 L2 数量、交付清单与唯一性 | 本文件 D1-1 | 1 |
-| `crates/core/bootstrap/{Cargo.toml,src/cli.rs,src/cli/command_host.rs}`、`profiles/product-cli.json` | 在 Core 现有宿主中配置和启动 CLI 插件 | `specs/cli-framework/spec.md:19-25、103-109`，本文件 D1-8 | 1 |
+| `crates/core/bootstrap/{Cargo.toml,src/cli.rs,src/cli/command_host.rs}` | 在 Core 现有宿主中启动 CLI 插件 | `specs/cli-framework/spec.md:19-25、103-109`，本文件 D1-8 | 1 |
 | `apps/server/{src/main.rs,tests/product_cli.rs}` | 现有 Core 入口及进程级验收 | `specs/cli-framework/spec.md:103-109`，本文件 D1-8 | 1 |
 | `apps/dev/{Cargo.toml,src/main.rs}` | 仅负责把 cargo run dev 转交现有开发脚本 | `specs/cli-framework/spec.md:111-113`，本文件 D1-8 | 1 |
 | `scripts/dev.ps1` | 构建并启动现有 Core 程序，透传参数，保留既有服务模式 | `specs/cli-framework/spec.md:111-113`，本文件 D1-8 | 1 |
@@ -139,7 +139,7 @@ classDiagram
 - `crates/common/cli-framework` 实现 `CliPlugin`。依赖 `cmdline-contracts` 与 Cordis SDK，通过 Service 使用宿主能力。clap 4 动态 Builder 位于此 crate 的解析器中。
 - `crates/core/plugins/interfaces-and-services/cli-flag-commands` 实现 `FlagCommandGroupPlugin`。通过 `cmdline-contracts` 和 Cordis SDK 使用注册表及组执行端口。通过 `core-contracts` 取得 CodeAgent 的 L2 描述符。
 - `crates/core/contracts/cmdline-contracts` 提供通用宿主 Service 类型、命令声明、注册表 API 与共享状态、命令组执行接口、结果及事件类型。登记动作由命令组发起，注册表的创建与发布由 `CliPlugin` 负责。该库没有 Cordis 插件入口，保持独立于 CodeAgent 业务类型与 clap。
-- `core-bootstrap` 登记内置模块的构造方法，用已有 `BuiltinRuntime` 挂载 `LoaderPlugin`。现有 `codeagent-core` 调用 bootstrap。宿主能力、命令注册和执行通过共享类型及 Cordis Service 接入。框架和 Flag 插件的集成测试通过 dev-dependencies 装配所需插件。
+- `codeagent-core` 调用 `core-bootstrap`，bootstrap 通过 `BuiltinRuntime` 挂载 CLI 内置插件。宿主能力、命令注册和执行通过共享类型及 Cordis Service 接入。框架和 Flag 插件的集成测试通过 dev-dependencies 装配所需插件。
 
 `cli_flag_commands` 是新增的 `interfaces-and-services` 领域 L2。独立插件身份按现有约定登记 `domain = "interfaces-and-services"`、`plugin_id = "cli_flag_commands"`、`logical_plugins = ["cli_flag_commands"]`。同步 CodeAgentDesign 的逻辑、代码和进程视图，以及 CLI 详细设计中与本期结论冲突的插件划分、Ready 及 AppExit 示例。源设计仓的修订独立审查，Core 的实施写集以本表为准。Core 侧将新条目追加到 `contracts/core-plugins.json`，保留现有描述符索引，由现有生成脚本更新 Rust 目录。将布局基线更新为 29 个逻辑位置（23 个平台、6 个企业）、22 个已交付 crate、7 个预留位置。原 `cli_integration` 的 ID、工厂、分类器继续服务现有入口，其测试作为只读回归。本期版本和帮助由独立的 Flag 命令组接入。
 
@@ -149,7 +149,7 @@ L0 与 L2 的布局检查均复用 `check_plugin_boundaries.py`。只为 `crates
 
 #### 插件职责与代码位置
 
-`CmdlineHostPlugin` 是产品 CLI 清单中的第一项。Loader 加载它后，它通过 Cordis 发布宿主创建的能力，让同一 Runtime 中的插件读取参数、请求退出和等待应用就绪。实现位于 `crates/common/cmdline-host/src/plugin.rs`，经 crate 根导出。共享类型在 `cmdline-contracts`。
+`CmdlineHostPlugin` 是产品 CLI 首个挂载的插件。它通过 Cordis 发布宿主创建的能力，让同一 Runtime 中的插件读取参数、请求退出和等待应用就绪。实现位于 `crates/common/cmdline-host/src/plugin.rs`，经 crate 根导出。共享类型在 `cmdline-contracts`。
 
 三项宿主类型均实现 Cordis `Service`，归 `cmdline-contracts` 所有。它们由宿主插件发布。
 
@@ -314,19 +314,19 @@ Cargo 不能直接运行 ps1 文件，因此新增只有标准库依赖的薄开
 
 `codeagent-core` 入口将包版本交给 bootstrap。Bootstrap 从 `std::env::args_os().skip(1)` 接收参数。无参数调用、原服务启动选项和运维子命令沿用服务入口。其余参数由 `CmdlineHostPlugin` 发布，`CliPlugin` 按实际注册的声明解析。开发启动器消费 dev，Core 收到它之后的参数。
 
-调用链为 `cargo run dev --version` → 开发启动器 → 现有 dev.ps1 → `codeagent-core --version` → LoaderPlugin 装配插件 → CmdlineHostPlugin 发布 `[--version]` → CliPlugin 分发 → FlagCommandGroupPlugin 执行。
+调用链为 `cargo run dev --version` → 开发启动器 → 现有 dev.ps1 → `codeagent-core --version` → BuiltinRuntime 挂载插件 → CmdlineHostPlugin 发布 `[--version]` → CliPlugin 分发 → FlagCommandGroupPlugin 执行。
 
 `docs/local-development.md` 说明新开发命令、原服务脚本及产品二进制的关系。不新增 cargo dev 别名，不替换系统 Cargo，也不把开发脚本调度做成注册到 CliPlugin 的业务命令。
 
 #### 插件装配与关停
 
-Core 复用现有 Tokio 启动和 `BuiltinRuntime`，只在 CLI 运行时的根挂载 `LoaderPlugin`。Bootstrap 通过 `LoaderPlugin::with_prelinked_config` 提供内置模块目录和 `profiles/product-cli.json`。`LoaderPlugin` 校验平级清单，按顺序启动启用项，并直接持有这些插件。宿主确认 `LoaderPlugin` 激活后提交 Ready，并等待退出请求。
+Core 复用现有 Tokio 启动和 `BuiltinRuntime`，按现有进程内插件的方式依次挂载 `CmdlineHostPlugin`、`CliPlugin` 和 `FlagCommandGroupPlugin`。宿主确认三个插件激活后提交 Ready，并等待退出请求。本期使用主仓锁定的 Cordis `v0.2.0`。
 
-`--help` 和 `--version` 都使用同一份插件清单。清单决定加载项及顺序，模块目录提供对应的内置插件构造方法。命令依然由实际加载的命令组向 `CommandRegistry` 注册。
+`--help` 和 `--version` 使用同一套插件装配。可用命令由实际挂载的命令组向 `CommandRegistry` 注册。
 
-本期 CLI 使用随 Core 编译的清单。已有服务配置、运维命令和 `codeagent-server` 兼容入口仍由现有服务流程处理。CLI 命令在宿主拿到服务令牌、打开数据目录或开始 HTTP 监听之前运行，stdout 留给命令结果。
+已有服务配置、运维命令和 `codeagent-server` 兼容入口由现有服务流程处理。CLI 命令在宿主拿到服务令牌、打开数据目录或开始 HTTP 监听之前运行，stdout 留给命令结果。
 
-宿主使用 `BuiltinRuntime::shutdown` 停用 `LoaderPlugin` 并处理清理错误。Cordis 回收加载器拥有的子插件。CLI 托管任务提交退出请求，由宿主执行关停。
+CLI 托管任务提交退出请求，宿主使用 `BuiltinRuntime::shutdown` 按逆序停用插件并处理清理错误。
 
 ### D1-9. 保留的后续目标与本次实现的分界
 

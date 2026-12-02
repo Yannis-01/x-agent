@@ -106,7 +106,7 @@
 
 #### Scenario: The Core executable runs registered commands
 - **WHEN** 在 `codeagent-core` 执行版本、帮助、JSON 调用或无效调用
-- **THEN** bootstrap 在 CLI 运行时的根只挂载 `cordis_loader::LoaderPlugin`。`LoaderPlugin` 按清单加载三个直属 CLI 子插件。进程得到与框架契约一致的输出和退出结果，已有服务启动参数及运维子命令继续进入服务入口
+- **THEN** bootstrap 通过 Core 现有的 `BuiltinRuntime` 挂载三个 CLI 插件，装配完成后执行已注册命令并输出结果。已有服务启动参数及运维子命令继续进入服务入口
 
 #### Scenario: Development command forwards user arguments
 - **WHEN** 开发者使用 cargo run dev 后直接携带版本、帮助或输出格式参数

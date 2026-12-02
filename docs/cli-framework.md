@@ -1,6 +1,6 @@
 # 产品 CLI 框架
 
-`codeagent-core` 把命令参数交给 bootstrap。Bootstrap 只在 CLI 运行时的根挂载 `cordis_loader::LoaderPlugin`，并提供内置模块目录和 [CLI 插件清单](../profiles/product-cli.json)。`LoaderPlugin` 按清单加载三个 CLI 插件，三个插件的直接父节点均为 `LoaderPlugin`。每个插件独占一个 crate，Service 类型、命令声明与事件由 `cmdline-contracts` 提供。
+`codeagent-core` 把命令参数交给 bootstrap。Bootstrap 使用 Core 现有的 `BuiltinRuntime`，依次挂载宿主、CLI 编排器及 Flag 命令组。每个插件独占一个 crate，Service 类型、命令声明与事件由 `cmdline-contracts` 提供。
 
 | 插件 | crate | 职责 |
 |---|---|---|
@@ -8,7 +8,7 @@
 | `CliPlugin` | `cli-framework` | 发布 `CommandRegistry`，等待就绪并解析、授权、执行、呈现一次命令 |
 | `FlagCommandGroupPlugin` | `codeagent-plugin-cli-flag-commands` | 注册版本和帮助，提供这两个命令的执行端口 |
 
-命令组向注册表提供声明和执行端口。解析和帮助使用同一批声明。Cordis 在命令组停用或初始化失败时收回其注册，分发时保护执行端口的生命周期。Loader 就绪后宿主提交应用 Ready。退出时，宿主停用 Loader，Loader 收回自己管理的三个子插件。
+命令组向注册表提供声明和执行端口。解析和帮助使用同一批声明。Cordis 在命令组停用或初始化失败时收回其注册，分发时保护执行端口的生命周期。三个插件激活后，宿主提交应用 Ready。退出时，`BuiltinRuntime` 按挂载的逆序停用三个插件。
 
 ```powershell
 cargo run dev --version

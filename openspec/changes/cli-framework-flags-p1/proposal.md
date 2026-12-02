@@ -28,7 +28,7 @@
 
 - L0 插件 crate 为 `crates/common/cmdline-host` 和 `crates/common/cli-framework`。两者复用 `crates/core/contracts/cmdline-contracts` 中的共享类型和 Service 接口。
 - L2 插件 crate 为 `crates/core/plugins/interfaces-and-services/cli-flag-commands`，逻辑 ID 为 `cli_flag_commands`。Core 插件清单新增这一项，现有 `cli_integration` 继续承载旧入口的命令分类。
-- 现有入口在 `apps/server/src/main.rs`，CLI 宿主接线在 `crates/core/bootstrap/src/cli/command_host.rs`。三个 CLI 插件统一由 `cordis_loader::LoaderPlugin` 按清单加载。
+- 现有入口在 `apps/server/src/main.rs`，CLI 宿主接线在 `crates/core/bootstrap/src/cli/command_host.rs`。三个 CLI 插件走 Core 现有的 `BuiltinRuntime` 挂载路径。
 - 开发入口：新增 apps/dev 的薄开发启动器，根 Cargo.toml 选择该默认包；scripts/dev.ps1 增加新 CLI 构建启动路径及参数透传，docs/local-development.md 说明用法。原服务程序 main 不增加 dev 分支。
 - 使用现有 Tokio、Cordis、serde_json，并计划在 CLI 实现层使用 clap 4 的动态 Builder；不把 clap 类型泄漏到业务公共契约。
 - 外部设计依据为 CodeAgentDesign 的 CLI 详细设计和架构三视图。本期按已确认的独立 crate 边界实施，清单及布局校验随 L2 新增项同步。
