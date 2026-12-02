@@ -1,0 +1,75 @@
+use core_bootstrap::LocalService;
+use core_contracts::{
+    CancellationToken,
+    config::Profile,
+    fs::{FsErrorCode, FsWriteIntent, FsWriteOperation},
+};
+use std::{future::ready, path::Path};
+
+/// SDV for Core startup, the mounted Cordis service, and shutdown.
+/// # Brief
+/// Open Core with a Profile, perform conditional writes on disk, and retire the handle.
+#[tokio::test]
+async fn startup_profile_mounts_local_file_service_until_shutdown() {
+    let workspace = tempfile::tempdir().unwrap();
+    let service_data = tempfile::tempdir().unwrap();
+    let root = serde_json::to_string(workspace.path()).unwrap();
+    let profile = Profile::from_yaml(
+        "filesystem profile",
+        &format!("fs:\n  cwd: {root}\n  max_text_bytes: 6\n"),
+    )
+    .unwrap();
+    let service = LocalService::open_with_profile(
+        &service_data.path().canonicalize().unwrap(),
+        "127.0.0.1:0".parse().unwrap(),
+        "local-test-token",
+        &profile,
+    )
+    .await
+    .unwrap();
+    let files = service.file_system().expect("Core mounted codeagent.fs");
+    let signal = CancellationToken::new();
+    let path = Path::new("note.txt");
+    let target = files.resolve(path, None, &signal).await.unwrap();
+
+    assert!(files.stat(&target, &signal).await.unwrap().is_none());
+    let created = files
+        .write_text(&target, "before", FsWriteIntent::CreateIfAbsent, &signal)
+        .await
+        .unwrap();
+    assert_eq!(created.operation, FsWriteOperation::Create);
+    let read = files.read_text(&target, &signal).await.unwrap();
+    assert_eq!(read.text, "before");
+    assert_eq!(created.version, Some(read.version.clone()));
+
+    let intent = FsWriteIntent::ReplaceIfVersion {
+        version: read.version,
+    };
+    let updated = files
+        .write_text(&target, "after", intent.clone(), &signal)
+        .await
+        .unwrap();
+    assert_eq!(updated.operation, FsWriteOperation::Update);
+    assert_eq!(
+        files
+            .write_text(&target, "stale", intent, &signal)
+            .await
+            .unwrap_err()
+            .code,
+        FsErrorCode::StaleVersion
+    );
+    assert_eq!(
+        files.read_bytes(&target, 5, &signal).await.unwrap(),
+        b"after"
+    );
+    assert_eq!(
+        std::fs::read_to_string(workspace.path().join(path)).unwrap(),
+        "after"
+    );
+
+    service.serve_until(ready(())).await.unwrap();
+    assert_eq!(
+        files.read_text(&target, &signal).await.unwrap_err().code,
+        FsErrorCode::Unavailable
+    );
+}

@@ -195,6 +195,9 @@
 [ "dependencies"."codeagent-plugin-core-primitives" ]
 "path" = "../plugins/infrastructure/core-primitives"
 
+[ "dependencies"."codeagent-plugin-fs" ]
+"path" = "../plugins/infrastructure/fs"
+
 [ "dependencies"."codeagent-plugin-debug-sessions" ]
 "path" = "../plugins/infrastructure/debug-sessions"
 

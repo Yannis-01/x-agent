@@ -48,7 +48,7 @@ Cordis 运行时不在本仓：`cordis-rs`、`cordis-plugin-sdk`、`cordis-loade
 
 ## L2 与实现
 
-29 个逻辑位置包括 23 个平台位置与 6 个企业位置。目前 22 个位置有可运行 MVP，7 个按 SSOT 4.4 仅预留 ID 和端口。`contracts/core-plugins.json` 固定逻辑归属和交付状态，Rust 描述符由 `scripts/generate_core_plugin_catalog.py` 生成。
+30 个逻辑位置包括 24 个平台位置与 6 个企业位置。目前 23 个位置有可运行 MVP，7 个按 SSOT 4.4 仅预留 ID 和端口。`contracts/core-plugins.json` 固定逻辑归属和交付状态，Rust 描述符由 `scripts/generate_core_plugin_catalog.py` 生成。
 
 产品 CLI 使用 `crates/common/cmdline-host` 和 `crates/common/cli-framework` 两个独立的 L0 插件。它们从各自的 `src/plugin.rs` 导出 Cordis 适配，复用 `crates/core/contracts/cmdline-contracts` 中的公共接口。CodeAgent 的版本和帮助由独立 L2 插件 `cli_flag_commands` 提供。
 
@@ -77,6 +77,7 @@ Cordis 运行时不在本仓：`cordis-rs`、`cordis-plugin-sdk`、`cordis-loade
 | `infrastructure` | `updates_and_operations` | `codeagent-plugin-updates-and-operations` | MVP |
 | `infrastructure` | `plugin_framework` | `codeagent-plugin-plugin-framework` | MVP |
 | `infrastructure` | `core_primitives` | `codeagent-plugin-core-primitives` | MVP |
+| `infrastructure` | `fs` | `codeagent-plugin-fs` | MVP |
 | `infrastructure` | `sandbox_isolation` | `codeagent-plugin-sandbox-isolation` | MVP |
 | `infrastructure` | `runtime_diagnostics` | `codeagent-plugin-runtime-diagnostics` | MVP |
 | `infrastructure` | `debug_sessions` | `codeagent-plugin-debug-sessions` | MVP |
@@ -86,7 +87,7 @@ Cordis 运行时不在本仓：`cordis-rs`、`cordis-plugin-sdk`、`cordis-loade
 
 合并到同一 L2 的组件保留职责模块：会话包含 `sessions/turn_storage/storage`；Agent Runtime 包含 `agent_loop/application/effects/recovery`；后台任务包含 `background/scheduler`；SDK 接入包含 `edge/events/notifications`；授权包含 `gateway/approval`；隔离包含 `executor/worker_host/wasm_host`。组件 Cordis 类型仍用于兼容现有装配，描述符和工厂统一归属父 L2，不再用多个 crate 冒充一个 L2。
 
-`model-access` 从模型实现中抽出真实的 Provider 服务发布；`runtime-diagnostics` 承接 Primary Watch；`plugin-framework` 承接内建插件装配及反序清理；`core-primitives` 承接装配接纳与排空；`cli-integration` 承接命令分类；`debug-sessions` 当前只提供受作用域和代次约束的只读运行快照。完整调试会话业务仍需后续实现。现有五个企业 MVP 暂留 Core，发布隔离尚未完成。
+`model-access` 从模型实现中抽出真实的 Provider 服务发布。`runtime-diagnostics` 承接 Primary Watch。`plugin-framework` 承接内建插件装配及反序清理。`core-primitives` 承接装配接纳与排空。`fs` 发布本地文件系统服务 `codeagent.fs`，提供有界读和原子条件写。`cli-integration` 承接命令分类。`debug-sessions` 当前只提供受作用域和代次约束的只读运行快照。完整调试会话业务仍需后续实现。现有五个企业 MVP 暂留 Core，发布隔离尚未完成。[Core 实现导览](codeagent-architecture.md#内置文件系统)
 
 每个已交付 L2 导出 `PLUGIN_ID`、`DESCRIPTOR`、`Factory`、`Activation`。工厂委托 Cordis 准备/挂载，返回显式停用句柄。组件类型检查用于发现错误装配，不是授权或验签机制；Context 和实现选择由可信 bootstrap 控制。稳定 Service 名、持久 ID 和消息格式保持兼容。
 

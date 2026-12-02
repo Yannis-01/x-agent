@@ -232,6 +232,14 @@
       "implementation_owner": "platform"
     },
     {
+      "plugin_id": "fs",
+      "domain": "infrastructure",
+      "directory": "crates/core/plugins/infrastructure/fs",
+      "package": "codeagent-plugin-fs",
+      "delivery": "mvp",
+      "implementation_owner": "platform"
+    },
+    {
       "plugin_id": "cli_flag_commands",
       "domain": "interfaces-and-services",
       "directory": "crates/core/plugins/interfaces-and-services/cli-flag-commands",

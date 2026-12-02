@@ -29,6 +29,7 @@ members = [
     "crates/core/plugins/infrastructure/configuration-and-feature-flags",
     "crates/core/plugins/infrastructure/core-primitives",
     "crates/core/plugins/infrastructure/debug-sessions",
+    "crates/core/plugins/infrastructure/fs",
     "crates/core/plugins/infrastructure/identity-and-credentials",
     "crates/core/plugins/infrastructure/plugin-framework",
     "crates/core/plugins/infrastructure/runtime-diagnostics",

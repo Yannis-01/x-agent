@@ -234,6 +234,14 @@ pub const BUILTIN_PLUGINS: &[LogicalPluginDescriptor] = &[
         enterprise: false,
     },
     LogicalPluginDescriptor {
+        plugin_id: "fs",
+        domain: "infrastructure",
+        directory: "crates/core/plugins/infrastructure/fs",
+        crate_name: Some("codeagent_plugin_fs"),
+        delivered: true,
+        enterprise: false,
+    },
+    LogicalPluginDescriptor {
         plugin_id: "cli_flag_commands",
         domain: "interfaces-and-services",
         directory: "crates/core/plugins/interfaces-and-services/cli-flag-commands",

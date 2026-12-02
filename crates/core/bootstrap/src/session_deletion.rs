@@ -85,7 +85,9 @@ pub(crate) async fn delete(
                 .lock_app()
                 .map_err(|_| SessionDeletionError::Unavailable)?;
             let receipt = commit()?;
-            app.forget_deleted_session(&SessionId::from(session_id.as_str()));
+            let id = SessionId::from(session_id.as_str());
+            app.forget_deleted_session(&id);
+            drop(app);
             return Ok(json!({
                 "session_id": session_id, "state": "Deleted",
                 "state_version": receipt.state_version,
