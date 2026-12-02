@@ -8,6 +8,9 @@ set -euo pipefail
 #（runWithLog / saveDist / saveLogs / saveReport）及预置的跨平台交叉编译工具链。
 #
 # 开发者本地日常构建与检查，请直接使用以下命令（无需运行本脚本）：
+#   首次检出后，以及 OpenAPI 契约变更后，先生成 Rust SDK：
+#        python3 -B scripts/export_openapi.py
+#        python3 -B scripts/generate_rust_sdk.py
 #   1. 本机常规构建：
 #        cargo build                          # Debug 构建
 #        cargo build --release --locked       # Release 构建
@@ -81,6 +84,15 @@ echo "检查插件目录是否与 contracts/core-plugins.json 同步"
 python3 -B scripts/generate_core_plugin_catalog.py --check
 python3 -B scripts/check_plugin_boundaries.py
 python3 -B scripts/check_test_layout.py
+
+# Rust SDK 源码由仓库内的 OpenAPI 契约生成，所有目标共用同一份源码。
+if ! command -v rustfmt >/dev/null 2>&1; then
+    rustup component add rustfmt
+fi
+runWithLog --name "Export OpenAPI contracts" export-openapi.log \
+    python3 -B scripts/export_openapi.py
+runWithLog --name "Generate Rust SDK" generate-rust-sdk.log \
+    python3 -B scripts/generate_rust_sdk.py
 
 # Each platform has a private Cargo target directory. One jobserver shares
 # compiler slots across both the release commands and BotGate's Cargo children.

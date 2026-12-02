@@ -25,6 +25,18 @@
 "path" = "tools/uppercase-wasi/main.rs"
 "required-features" = ["wasi-example"]
 
+[[ "example" ]]
+name = "custom-http-route"
+path = "http/custom-route/plugin.rs"
+crate-type = ["rlib"]
+
+[ "dev-dependencies"."serde" ]
+version = "1"
+features = ["derive"]
+
+[ "dev-dependencies"."codeagent-plugin-http-server" ]
+path = "../../crates/core/plugins/interfaces-and-services/http-server"
+
 [ "dependencies" ]
 
 [ "dependencies"."serde_json" ]

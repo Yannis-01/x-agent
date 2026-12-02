@@ -11,6 +11,8 @@ pub mod recovery;
 pub use recovery::*;
 pub mod model;
 pub use model::*;
+pub mod model_selection;
+pub use model_selection::*;
 pub mod tool;
 pub use tool::*;
 pub mod session_create;

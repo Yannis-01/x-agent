@@ -12,7 +12,8 @@ use axum::{
 };
 use codeagent_plugin_agent_runtime::application::{AppError, TurnSnapshot, TurnTransition};
 use core_contracts::{
-    AdmissionPromotion, AdmissionProvider, AdmissionVersion, IdempotencyKey, RequestId, SessionId,
+    AdmissionModel, AdmissionPromotion, AdmissionProvider, AdmissionVersion, IdempotencyKey,
+    KernelModelProvider, ModelSelectionBackend, ModelSelectionError, RequestId, SessionId,
     SubmitTurn, TurnAdmissionError, TurnAdmissionPlan, TurnAdmissionReceipt, TurnAdmissionRequest,
     TurnAdmissionScope, TurnAdmissionStore, TurnAdmissionWrite,
 };
@@ -57,10 +58,7 @@ pub(crate) fn execute_submit(
     if input.branch_id.is_some() && !crate::session_branches::valid_branch_id(branch_id) {
         return validation_response("invalid branch_id", Some(&request_id));
     }
-    let scope = match identity {
-        RequestIdentity::Launcher => TurnAdmissionScope::Launcher,
-        RequestIdentity::Device { owner_id, .. } => TurnAdmissionScope::Owner(owner_id),
-    };
+    let scope = identity.admission_scope();
     if backend.is_none() {
         if matches!(scope, TurnAdmissionScope::Owner(_)) {
             return store_problem(TurnAdmissionError::SessionNotFound, &request_id);
@@ -93,6 +91,10 @@ pub(crate) fn execute_submit(
             Err(error) => return store_problem(error, &request_id),
         }
     }
+    let model = match resolve_model(state, scope, submission.session_id.as_str()) {
+        Ok(model) => model,
+        Err(error) => return store_problem(error, &request_id),
+    };
     match app.submit_turn_planned_with(submission, |turn, submission, promotion| {
         let Some(backend) = backend else {
             return Ok(());
@@ -107,6 +109,7 @@ pub(crate) fn execute_submit(
                 submission,
             },
             promotion,
+            model.as_ref(),
         )
     }) {
         Ok(snapshot) => accepted(snapshot.turn_id.to_string(), version(&snapshot)),
@@ -142,18 +145,56 @@ impl From<AppError> for AdmissionError {
     }
 }
 
+struct ResolvedAdmission {
+    selected: core_contracts::ModelRef,
+    expected: Option<core_contracts::ModelRef>,
+    identity: core_contracts::TextProviderIdentity,
+}
+
+fn resolve_model(
+    state: &ServerState,
+    scope: TurnAdmissionScope<'_>,
+    session_id: &str,
+) -> Result<Option<ResolvedAdmission>, TurnAdmissionError> {
+    let Some(catalog) = state.model_catalog() else {
+        return Ok(None);
+    };
+    let selector = state
+        .model_selector()
+        .ok_or(TurnAdmissionError::Unavailable(None))?;
+    let choice = selector
+        .current(session_id, scope)
+        .map_err(|error| match error {
+            ModelSelectionError::SessionNotFound => TurnAdmissionError::SessionNotFound,
+            other => TurnAdmissionError::Unavailable(Some(Box::new(other))),
+        })?;
+    let identity = catalog
+        .resolve(&choice.model)
+        .and_then(|provider| provider.approval_provider_identity())
+        .ok_or(TurnAdmissionError::Conflict)?;
+    Ok(Some(ResolvedAdmission {
+        selected: choice.model,
+        expected: choice.stored,
+        identity,
+    }))
+}
+
 fn commit(
     state: &ServerState,
     backend: &dyn TurnAdmissionStore,
     turn: &TurnSnapshot,
     request: TurnAdmissionRequest<'_>,
     promotion: Option<&TurnTransition>,
+    model: Option<&ResolvedAdmission>,
 ) -> Result<(), AdmissionError> {
     // 只取得已发布路由的精确身份，并将其与 Turn 和队首迁移一起持久化。
-    let identity = state
-        .admission_provider
-        .as_ref()
-        .and_then(|select| select());
+    let identity = match model {
+        Some(model) => Some(model.identity.clone()),
+        None => state
+            .admission_provider
+            .as_ref()
+            .and_then(|select| select()),
+    };
     let provider = identity.as_ref().map(|identity| AdmissionProvider {
         plugin_id: identity.plugin_id.as_ref(),
         plugin_version: identity.plugin_version.as_ref(),
@@ -175,6 +216,10 @@ fn commit(
                 .as_ref()
                 .map(|credentials| credentials.scope()),
             provider,
+            model: model.map(|model| AdmissionModel {
+                selected: &model.selected,
+                expected: model.expected.as_ref(),
+            }),
         })
         .map_err(AdmissionError::Store)?;
     match write {

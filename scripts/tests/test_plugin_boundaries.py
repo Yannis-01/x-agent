@@ -388,6 +388,10 @@ class PluginBoundaries(unittest.TestCase):
         manifest.write_text(manifest.read_text(encoding="utf-8").replace('domain="context-management"', 'domain="infrastructure"'), encoding="utf-8")
         self.assertTrue(any("must match" in problem for problem in CHECKER.check_boundaries(root)))
 
+    def test_wire_accepts_schema_derivation(self):
+        root = self.fixture('schemars = "1"', owner="crates/core/wire/core-wire")
+        self.assertEqual(CHECKER.check_boundaries(root), [])
+
     def test_wire_cannot_depend_on_domain_or_runtime_ports(self):
         root = self.fixture('service = { path="../service" }', owner="crates/core/wire/core-wire")
         self.assertTrue(any("wire DTOs" in problem for problem in CHECKER.check_boundaries(root)))

@@ -14,7 +14,7 @@ use axum::{
     extract::{Path, State},
     http::{HeaderMap, StatusCode},
     response::IntoResponse,
-    routing::{get, post},
+    routing::{get, post, put},
 };
 use codeagent_plugin_agent_runtime::application::AppError;
 use codeagent_plugin_authorization_and_approval::gateway::{
@@ -31,6 +31,7 @@ pub mod desktop_notifications;
 pub mod device_credentials;
 mod events;
 mod memory_ranker;
+mod model_http;
 mod models;
 mod notifications;
 pub mod observability;
@@ -103,6 +104,17 @@ fn router_with_transport(
     // 集中维护所有版本化路由，确保各消费端使用同一协议表面。
     let mut routes = Router::new()
         .route("/health", get(health))
+        .route(model_http::CATALOG_PATH, get(model_http::get_catalog))
+        .route(
+            model_http::SELECTION_PATH,
+            put(model_http::select_model).layer(axum::extract::DefaultBodyLimit::max(4096)),
+        )
+        .route(
+            model_http::DEFAULT_MODEL_PATH,
+            get(model_http::get_default_model)
+                .put(model_http::set_default_model)
+                .layer(axum::extract::DefaultBodyLimit::max(4096)),
+        )
         .route(
             "/api/v1/sessions",
             get(session_catalog::list).post(sessions::create_session),
@@ -230,6 +242,25 @@ async fn health(
         ),
         service: "codeagent",
     })
+}
+
+async fn sdk_health(
+    State(state): State<ServerState>,
+    mode: Option<Extension<ServiceState>>,
+) -> (StatusCode, Json<serde_json::Value>) {
+    let healthy = readiness(
+        mode,
+        state.storage.as_ref().and_then(SqliteStore::runtime_fault),
+    ) == "ready";
+    let status = if healthy {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    (
+        status,
+        Json(serde_json::json!({ "healthy": healthy, "version": env!("CARGO_PKG_VERSION") })),
+    )
 }
 
 fn validation_response(detail: &str, request_id: Option<&str>) -> axum::response::Response {

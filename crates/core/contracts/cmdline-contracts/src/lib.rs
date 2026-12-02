@@ -14,8 +14,8 @@ pub use command::{
     OptionSpec, OptionValue, PositionalSpec,
 };
 pub use events::{
-    AuthorizationDecision, AuthorizedInvocation, CommandAuthorizeEvent, CommandDispatchEvent,
-    CommandNormalizeEvent,
+    BeforeExecuteDecision, CommandBeforeExecuteArgs, CommandBeforeExecuteEvent,
+    CommandDispatchEvent, CommandInvocation, CommandNormalizeEvent, ConsoleOutput,
 };
 pub use host::{AppExit, AppReady, ReadyController, ReadyStatus};
 pub use registry::{CommandRegistry, RegisteredCommand, RegistryError};

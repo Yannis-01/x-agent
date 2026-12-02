@@ -25,6 +25,12 @@
 
 [ "dev-dependencies" ]
 
+[ "dev-dependencies"."codeagent-sdk" ]
+"path" = "../../clients/agent-client-sdk/rust"
+
+[ "dev-dependencies"."codeagent-plugin-http-server" ]
+"path" = "../../crates/core/plugins/interfaces-and-services/http-server"
+
 [ "dev-dependencies"."core-sdk" ]
 "path" = "../../crates/core/contracts/core-sdk"
 

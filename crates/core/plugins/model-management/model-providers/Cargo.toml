@@ -23,6 +23,9 @@
 [ "dependencies"."bytes" ]
 "version" = "1"
 
+[ "dependencies"."futures-util" ]
+"version" = "0.3"
+
 [ "dependencies"."http" ]
 "version" = "1"
 
@@ -33,9 +36,14 @@
 "version" = "1"
 "features" = ["client", "http1"]
 
+[ "dependencies"."hyper-rustls" ]
+"version" = "0.27"
+"default-features" = false
+"features" = ["http1", "native-tokio", "ring", "tls12"]
+
 [ "dependencies"."hyper-util" ]
 "version" = "0.1"
-"features" = ["tokio"]
+"features" = ["client-legacy", "http1", "tokio"]
 
 [ "dependencies"."serde" ]
 "version" = "1"
@@ -53,6 +61,9 @@
 [ "dependencies"."tokio" ]
 "version" = "1"
 "features" = ["macros", "net", "time"]
+
+[ "dependencies"."tracing" ]
+"version" = "0.1"
 
 [ "dependencies"."cordis-plugin-sdk" ]
 "workspace" = true

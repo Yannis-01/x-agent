@@ -1,7 +1,7 @@
 //! 公开协议的客户端响应模型和 Problem Details。
 
 use core_contracts::{
-    Durability, EventCursor, IdempotencyKey, RequestId, SessionId, ValidationError,
+    Durability, EventCursor, IdempotencyKey, ModelRef, RequestId, SessionId, ValidationError,
 };
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::Value;
@@ -141,6 +141,8 @@ pub struct RecoveryStatus {
 pub struct SessionReceipt {
     pub session_id: String,
     pub state: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model_selection: Option<ModelRef>,
 }
 
 /// 归档与恢复共用的版本化命令，目标会话由请求路径指定。
@@ -241,6 +243,8 @@ pub struct SessionSnapshot {
     pub last_sequence: i64,
     pub snapshot_json: Option<String>,
     pub schema_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model_selection: Option<ModelRef>,
     /// 创建时记录的保留截止时间，旧版服务或无法解析的历史记录可以省略。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub retention_until_unix_seconds: Option<i64>,

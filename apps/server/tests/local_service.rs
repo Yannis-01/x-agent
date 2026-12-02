@@ -29,6 +29,8 @@ mod builtin_persistence_stop;
 mod desktop_notification_status;
 #[path = "local_service/event_delivery.rs"]
 mod event_delivery;
+#[path = "local_service/http_plugins.rs"]
+mod http_plugins;
 #[path = "local_service/late_recovery.rs"]
 mod late_recovery;
 #[path = "local_service/manual_health.rs"]

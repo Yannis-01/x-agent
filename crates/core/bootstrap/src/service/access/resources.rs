@@ -35,13 +35,14 @@ pub(super) async fn check_device_route(
         // 删除重试时 Session 已不存在，删除端点在同一事务中核对归属与原回执。
         return None;
     }
-    if (matches!(
-        pattern,
-        crate::session_branches::PATH
-            | crate::session_lifecycle::ARCHIVE_PATH
-            | crate::session_lifecycle::RESTORE_PATH
-            | crate::session_export::PATH
-    ) && parts.method == Method::POST)
+    if (pattern == crate::model_http::SELECTION_PATH && parts.method == Method::PUT)
+        || (matches!(
+            pattern,
+            crate::session_branches::PATH
+                | crate::session_lifecycle::ARCHIVE_PATH
+                | crate::session_lifecycle::RESTORE_PATH
+                | crate::session_export::PATH
+        ) && parts.method == Method::POST)
         || (matches!(
             pattern,
             crate::session_messages::PATH

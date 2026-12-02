@@ -3,7 +3,7 @@
 use bytes::Bytes;
 use core_contracts::{CallContext, ErrorCategory};
 use core_contracts::{ModelFailure, ModelReply, TextOperation};
-use http::{HeaderValue, StatusCode, header};
+use http::{HeaderValue, Response, StatusCode, header};
 use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
 use hyper::{
     Request,
@@ -51,13 +51,14 @@ pub(super) async fn complete(
     bearer: Option<&HeaderValue>,
     payload: Bytes,
 ) -> Result<Bytes, ErrorCategory> {
-    exchange(addr, bearer, payload, "application/json", |body| async {
-        body.collect()
-            .await
-            .map(|body| body.to_bytes())
-            .map_err(body_error)
-    })
-    .await
+    exchange(addr, bearer, payload, "application/json", read_bytes).await
+}
+
+pub(super) async fn read_bytes(body: Limited<Incoming>) -> Result<Bytes, ErrorCategory> {
+    body.collect()
+        .await
+        .map(|body| body.to_bytes())
+        .map_err(body_error)
 }
 
 pub(super) async fn stream(
@@ -107,26 +108,7 @@ where
             .send_request(request)
             .await
             .map_err(|_| ErrorCategory::Unavailable)?;
-        check_status(response.status())?;
-        if accept == "text/event-stream" {
-            let mut types = response.headers().get_all(header::CONTENT_TYPE).iter();
-            let matches = types.next().is_some_and(|value| {
-                value.to_str().ok().is_some_and(|value| {
-                    value
-                        .split(';')
-                        .next()
-                        .is_some_and(|part| part.trim().eq_ignore_ascii_case(accept))
-                })
-            });
-            if !matches || types.next().is_some() {
-                return Err(ErrorCategory::Validation);
-            }
-        }
-        let body = response.into_body();
-        if body.size_hint().lower() > MAX_RESPONSE_BYTES as u64 {
-            return Err(ErrorCategory::ResourceExhausted);
-        }
-        read(Limited::new(body, MAX_RESPONSE_BYTES)).await
+        read(checked_body(response, accept)?).await
     };
 
     // 请求和连接在同一 Future 中驱动。取消或超时自然关闭本次连接。
@@ -139,6 +121,32 @@ where
             exchange.await
         }
     }
+}
+
+pub(super) fn checked_body(
+    response: Response<Incoming>,
+    accept: &str,
+) -> Result<Limited<Incoming>, ErrorCategory> {
+    check_status(response.status())?;
+    if accept == "text/event-stream" {
+        let mut types = response.headers().get_all(header::CONTENT_TYPE).iter();
+        let matches = types.next().is_some_and(|value| {
+            value.to_str().ok().is_some_and(|value| {
+                value
+                    .split(';')
+                    .next()
+                    .is_some_and(|part| part.trim().eq_ignore_ascii_case(accept))
+            })
+        });
+        if !matches || types.next().is_some() {
+            return Err(ErrorCategory::Validation);
+        }
+    }
+    let body = response.into_body();
+    if body.size_hint().lower() > MAX_RESPONSE_BYTES as u64 {
+        return Err(ErrorCategory::ResourceExhausted);
+    }
+    Ok(Limited::new(body, MAX_RESPONSE_BYTES))
 }
 
 pub(crate) fn body_error(error: Box<dyn Error + Send + Sync>) -> ErrorCategory {

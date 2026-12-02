@@ -69,6 +69,30 @@ impl LauncherCredentials {
             Purpose::BrowserBootstrap => "local-browser-bootstrap",
         };
         let device_id = format!("{device_kind}:{address}");
+        Self::register(credentials, address, device_id, reference, purpose)
+    }
+
+    /// A resident device keeps its revocation identity across ephemeral port changes.
+    pub(super) fn resident(service: &LocalService, id: &str) -> io::Result<Option<Self>> {
+        let Some(credentials) = service.device_credentials() else {
+            return Ok(None);
+        };
+        Self::register(
+            credentials,
+            service.local_addr()?,
+            format!("resident:{id}"),
+            format!("resident://{id}"),
+            Purpose::Device,
+        )
+    }
+
+    fn register(
+        credentials: DeviceCredentials,
+        address: SocketAddr,
+        device_id: String,
+        reference: String,
+        purpose: Purpose,
+    ) -> io::Result<Option<Self>> {
         if let Err(error) = credentials.register_device(&device_id, "local-user", &reference) {
             // 已明确撤销的本机绑定不重新发布。绑定不匹配或持久化失败仍阻止启动。
             if matches!(error, CredentialError::DeviceUnavailable)

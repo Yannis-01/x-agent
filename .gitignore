@@ -1,4 +1,6 @@
 /target/
+/contracts/openapi/
+/clients/agent-client-sdk/rust/src/gen/
 /.botgate/
 __pycache__/
 /.tools/
