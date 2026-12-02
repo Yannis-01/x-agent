@@ -1,6 +1,6 @@
 ## Context
 
-P1 的交付范围是 Core。基础设施 L2 `configuration_and_feature_flags` 在 YAML Profile 和配置发布之外提供特性开关，负责求值链、覆写、Cordis 服务与代次、Profile 衔接和 FlagHub 宿主接入。独立 FlagHubSDK 实现规则评估、缓存和 HTTP，Core 在根 `Cargo.toml` 固定完整 Git 提交。
+P1 的交付范围是 Core。基础设施 L2 `configuration_and_feature_flags` 在 YAML Profile 和配置发布之外提供特性开关，负责求值链、覆写、Cordis 服务与代次、Profile 衔接和 FlagHub 宿主接入。独立团队仓 `rit-cac/CodeAgent-Flaghub-SDK` 实现规则评估、缓存和 HTTP。Core 在根 `Cargo.toml` 固定发布标签 `v0.1.4`，由 `Cargo.lock` 记录对应提交。
 
 文中的 `code/` 指 CodeAgentDesign 仓（提交 `bbdbc8f`）的路径。`插件篇` 指 `code/function_spec/内核/Core-Infra/详细设计-内核-基础设施-04-特性开关.md`，`系统规格` 指 `code/system_spec/内核/基础设施/系统设计-内核-基础设施-特性开关.md`，`SDK 篇` 指 `code/function_spec/内核/Core-Infra/详细设计-内核-基础设施-附-特性开关SDK.md`。
 
@@ -61,7 +61,7 @@ routed_skills: [rust-async]
 | `crates/core/bootstrap/src/service/runtime_plugins.rs`、`crates/core/bootstrap/src/service.rs` | 装配插件、身份发布器与内部评估入口 | 插件篇:841-856 | 2 |
 | `crates/core/wire/core-wire/src/profile.rs`、`crates/core/bootstrap/src/service/hot_profile.rs`、`crates/core/contracts/core-sdk/src/profile_operator.rs` | Profile 管理响应在 wire 声明，bootstrap 从领域模型转换，SDK 负责调用 | 插件篇:904-910、开发视图 §23.4 | 2 |
 | `crates/core/bootstrap/src/observability.rs` | OTLP 导出门控读取 `DISABLE_NONESSENTIAL_TRAFFIC` | 插件篇:1028、插件篇:925-930 | 4 |
-| 根 `Cargo.toml`、`Cargo.lock` | 固定独立 FlagHubSDK 仓的 Git 提交 | SDK 篇:38-113、插件篇:23-24 | 4 |
+| 根 `Cargo.toml`、`Cargo.lock` | 固定独立 FlagHubSDK 团队仓的发布标签和解析提交 | SDK 篇:38-113、插件篇:23-24 | 4 |
 | `apps/server/tests/feature_flags.rs`、`apps/server/tests/local_service/hot_profile.rs`、`apps/server/tests/model_stream_signals/provider_metrics.rs` | Core 端到端：启动、账号切换、Profile 热更新、OTLP 门控 | 系统规格:356-367 | 1–4 |
 | `configuration-and-feature-flags/tests/feature_flag_process.rs`、`tests/flaghub_publication.rs`、`tests/unit/feature_flags/` | Core 启动配置、真实 SDK 发布围栏与插件内部求值 | 系统规格:226-230、259-266、插件篇:644-649 | 1 |
 | `crates/core/plugins/infrastructure/configuration-and-feature-flags/tests/plugin/feature_flags.rs` | Cordis 生命周期与求值链 | 插件篇:629-752、插件篇:440-453 | 2 |

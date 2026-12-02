@@ -9,7 +9,7 @@ CodeAgentDesign 的《详细设计-内核-基础设施-04-特性开关》和《�
 - Profile 的 `feature_flags` 映射作为远程配置覆写，经授权的 Profile 热更新接口替换整张映射、提交空映射即清除，跨服务重启保留，并随 Profile 状态响应返回。
 - `identity_and_credentials` 读取启动器提供的初始企业身份，向 Core 提供身份状态与变更发布入口。
 - OTLP 导出器通过 `DISABLE_NONESSENTIAL_TRAFFIC` 消费评估结果。
-- Core 依赖独立 FlagHubSDK 仓的固定 Git 提交，由 SDK 承担 HTTP 契约、缓存、规则求值、刷新与告警。Cordis 适配留在插件。
+- Core 依赖独立团队仓 `rit-cac/CodeAgent-Flaghub-SDK` 的发布标签 `v0.1.4`，由 SDK 承担 HTTP 契约、缓存、规则求值、刷新与告警。Cordis 适配留在插件。
 
 ## Capabilities
 
@@ -27,7 +27,7 @@ CodeAgentDesign 的《详细设计-内核-基础设施-04-特性开关》和《�
 
 同步 master 后重新核验插件篇 §3.1.6.6 和 SDK 篇的公共接口。补齐已交付 P1 的产品版本、轮询入口、属性读写和账号切换发布边界，并修复 SDK 的超时、鉴权和保存组求值偏差。保留现有 Rust 调用签名、Profile wire 结构和正在使用的 Cordis 服务名。
 
-- Core 的开关运行状态、求值和刷新绑定归 `configuration-and-feature-flags/src/feature_flags/`。SDK 作为独立仓的固定 Git 依赖。
+- Core 的开关运行状态、求值和刷新绑定归 `configuration-and-feature-flags/src/feature_flags/`。SDK 以独立仓的发布标签引入，锁文件固定解析提交。
 - Profile 管理响应的传输 DTO 归 `core-wire`，沿用现有 HTTP 字段和 SDK 的公开类型名称。
 - 受影响契约：`core-contracts::feature_flags`、`core-services::base::feature_flags`、`core_contracts::identity::AccountIdentity`、`Profile.feature_flags`。
 - Core 装配与入口涉及 `crates/core/bootstrap/src/service/runtime_plugins.rs`、`observability.rs`、`service.rs` 和 `service/hot_profile.rs`。

@@ -48,7 +48,7 @@
 
 - [x] 4.1 Write test for OTLP traffic gate — anchor: apps/server/tests/model_stream_signals/provider_metrics.rs::flaghub_configuration_controls_otlp_on_the_normal_server_entry
 - [x] 4.2 Implement traffic gate reading the flag — anchor: crates/core/bootstrap/src/observability.rs::TrafficGate::disabled ← 插件篇:1028::DISABLE_NONESSENTIAL_TRAFFIC
-- [x] 4.3 引入独立 FlagHubSDK 仓固定提交 `eaa46c4cdf7422e4f9aca1294cb96881145f47f5` — anchor: Cargo.toml::codeagent-flaghub-sdk
+- [x] 4.3 引入团队仓 `rit-cac/CodeAgent-Flaghub-SDK` 的发布标签 `v0.1.4` — anchor: Cargo.toml::codeagent-flaghub-sdk
 - [x] 4.4 Document boundaries and contract audit — anchor: docs/feature-flags-contract-audit.md
 - [x] 4.5 Write SDK regressions for explicit timeout, oversized 401, saved-group parity and a denied publication — anchor: 独立 FlagHubSDK 仓 tests/
-- [x] 4.6 Implement SDK fixes at the standalone source and pin the fixed revision in Core — anchor: Cargo.lock::codeagent-flaghub-sdk ← SDK 篇:484–499,664–693,1254
+- [x] 4.6 Implement SDK fixes at the standalone source and lock the release commit in Core — anchor: Cargo.lock::codeagent-flaghub-sdk ← SDK 篇:484–499,664–693,1254

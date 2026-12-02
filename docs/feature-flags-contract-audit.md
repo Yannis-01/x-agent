@@ -1,6 +1,6 @@
 # 特性开关契约对照
 
-对照来源为 CodeAgentDesign `bbdbc8f` 的《详细设计-内核-基础设施-附-特性开关SDK》（下称 SDK 篇）、《详细设计-内核-基础设施-04-特性开关》（下称插件篇）和《系统设计-内核-基础设施-特性开关》（下称系统规格）。当前 P1 交付 Core 的插件、启动生命周期和公开 Profile 传输。根 `Cargo.toml` 与 `Cargo.lock` 固定独立 SDK 的 `eaa46c4cdf7422e4f9aca1294cb96881145f47f5`，包含接口修复 `c8d1ff7` 和第二轮测试。TUI 和无界面客户端的本地开关能力留待后续交付。
+对照来源为 CodeAgentDesign `bbdbc8f` 的《详细设计-内核-基础设施-附-特性开关SDK》（下称 SDK 篇）、《详细设计-内核-基础设施-04-特性开关》（下称插件篇）和《系统设计-内核-基础设施-特性开关》（下称系统规格）。当前 P1 交付 Core 的插件、启动生命周期和公开 Profile 传输。根 `Cargo.toml` 固定团队仓 `rit-cac/CodeAgent-Flaghub-SDK` 的发布标签 `v0.1.4`，由 `Cargo.lock` 记录对应提交。该版本包含接口修复 `c8d1ff7` 和第二轮测试 `eaa46c4`。TUI 和无界面客户端的本地开关能力留待后续交付。
 
 结论列的含义：一致表示签名与行为均按文档实现；等价表示实现形式不同但语义相同；有意差异表示文档字面与实现不同且已在 SDK README 记录理由；待消费方表示条款归属尚未交付的业务插件。
 
@@ -97,6 +97,8 @@
 接口层再核对后，订阅通过 watch revision 表示快照发布。受信任宿主可借助 `Client::refresh_with_guard` 在 SDK 提交前检查账号代次。此扩展保留既有 `Client::refresh`。
 
 ## Core 验证入口
+
+以下测试记录对应迁移前的固定 SDK 提交。团队仓发布标签的读取与解析由实际构建身份另行验证。
 
 插件单元和集成测试覆盖类型化求值、启动属性、账号代次和最终发布许可。服务入口测试覆盖离线预热、后台首拉、账号切换、Profile 覆写和 OTLP。Profile 的 SDK 传输回归继续校验原公开接口。实现与测试入口见 [测试任务](../openspec/test-spec/feature-flags-test-spec/test-tasks.md) 和 [插件边界](plugin-boundaries.md#特性开关)。
 

@@ -166,8 +166,9 @@ PUBLIC_CONTRACTS = Path("crates/core/contracts")
 PRIVATE_SERVICES = Path("crates/core/contracts/core-services")
 CORDIS_REPOSITORY = "ssh://git@atomgit.com/rit-cac/CodeAgent-Cordis.git"
 CORDIS_PACKAGES = {"cordis-rs", "cordis-plugin-sdk", "cordis-loader"}
-FLAGHUB_REPOSITORY = "ssh://git@gitcode.com/liyongqin/FlagHubSDK.git"
+FLAGHUB_REPOSITORY = "ssh://git@gitcode.com/rit-cac/CodeAgent-Flaghub-SDK.git"
 FLAGHUB_PACKAGE = "codeagent-flaghub-sdk"
+STABLE_RELEASE_TAG = re.compile(r"v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)")
 FLAGHUB_OWNER = Path("crates/core/plugins/infrastructure/configuration-and-feature-flags")
 FORBIDDEN_TOOL_ABSTRACTIONS = {
     "SearchBackend": "Glob/Grep must consume SubprocessExecutor directly",
@@ -247,9 +248,9 @@ def dependency_problems(root, location, name, dependency, base):
             return problems + [f"{location}: only {FLAGHUB_OWNER} may depend on {FLAGHUB_PACKAGE}"]
         if not isinstance(dependency, dict) or dependency.get("git", "").rstrip("/") != FLAGHUB_REPOSITORY:
             return problems + [f"{location}: dependency {name} must come from the FlagHubSDK repository"]
-        revision = dependency.get("rev", "")
-        if not re.fullmatch(r"[0-9a-f]{40}", revision) or "branch" in dependency or "tag" in dependency:
-            return problems + [f"{location}: dependency {name} must use a full commit SHA as its rev"]
+        tag = dependency.get("tag", "")
+        if not STABLE_RELEASE_TAG.fullmatch(tag) or "branch" in dependency or "rev" in dependency:
+            return problems + [f"{location}: dependency {name} must use a stable vMAJOR.MINOR.PATCH release tag"]
         return problems
     elif not isinstance(dependency, dict):
         return problems
@@ -461,7 +462,7 @@ def check_boundaries(root):
             if package in WIRE_DEPENDENCIES:
                 problems.append(f"crates/core/wire/core-wire: wire DTOs cannot use a patched source for {package}")
             if package == FLAGHUB_PACKAGE:
-                problems.append("FlagHubSDK cannot use a patched source instead of its pinned commit")
+                problems.append("FlagHubSDK cannot use a patched source instead of its pinned release tag")
     members = workspace_members(root)
     for member, targets in members:
         location = member.relative_to(root)
