@@ -6,9 +6,6 @@ members = [
     "examples/plugins",
     "examples/plugins/agent",
     "examples/plugins/tools/greet-tool",
-    "examples/plugins/cordis-plugin",
-    "examples/plugins/cordis-plugin/contracts",
-    "examples/plugins/cordis-hotplug",
     "crates/common/feature-flag-runtime",
     "crates/common/flaghub-sdk",
     "crates/common/local-credentials",
@@ -16,9 +13,6 @@ members = [
     "crates/common/runtime-activity",
     "crates/common/runtime-health",
     "crates/compatibility/external-wire",
-    "crates/cordis/cordis-plugin-sdk",
-    "crates/cordis/cordis-loader",
-    "crates/cordis/cordis-rs",
     "crates/core/contracts/core-contracts",
     "crates/core/contracts/core-domain-events",
     "crates/core/contracts/core-sdk",
@@ -47,3 +41,10 @@ members = [
     "crates/core/bootstrap",
     "crates/core/wire/core-wire",
 ]
+
+# The Cordis framework lives in its own repository and is pinned to a release
+# tag. Cargo.lock records the commit the tag resolves to, so --locked is
+# reproducible on every machine with read access to that repository.
+[workspace.dependencies]
+cordis-plugin-sdk = { git = "ssh://git@atomgit.com/rit-cac/CodeAgent-Cordis.git", tag = "v0.2.0" }
+cordis-rs = { git = "ssh://git@atomgit.com/rit-cac/CodeAgent-Cordis.git", tag = "v0.2.0" }

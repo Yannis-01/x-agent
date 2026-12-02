@@ -4,6 +4,16 @@ use super::{LaunchSpec, xml};
 
 pub(super) fn render(spec: &LaunchSpec<'_>, sid: &str) -> String {
     let executable = xml(spec.executable);
+    let launcher = spec
+        .release_root
+        .map(|root| {
+            let registration = spec
+                .launcher_registration()
+                .map(|flag| format!(" {flag}"))
+                .unwrap_or_default();
+            format!("--root {}{registration} -- ", xml(&quote_arg(root)))
+        })
+        .unwrap_or_default();
     let directory = xml(&quote_arg(spec.data_dir));
     let bind = spec.bind;
     let sid = xml(sid);
@@ -43,7 +53,7 @@ pub(super) fn render(spec: &LaunchSpec<'_>, sid: &str) -> String {
   </Settings>
   <Actions Context="CodeAgentLocalUser"><Exec>
     <Command>{executable}</Command>
-    <Arguments>--data-dir {directory} --bind {bind} --windows-client-credentials{managed}{extra}</Arguments>
+    <Arguments>{launcher}--data-dir {directory} --bind {bind} --windows-client-credentials{managed}{extra}</Arguments>
   </Exec></Actions>
 </Task>
 "#

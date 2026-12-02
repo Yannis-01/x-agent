@@ -15,6 +15,8 @@ mod session_catalog;
 mod session_deletion;
 mod session_export;
 mod session_lifecycle;
+mod updates;
+pub use updates::UpdateStream;
 
 pub use branches::{BranchId, CreateBranch, SessionBranch};
 pub use diagnostics::{

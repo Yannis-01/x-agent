@@ -222,9 +222,26 @@ impl LoopbackTransport {
     }
 
     pub(crate) async fn open_sse(&self, path: &str) -> Result<Incoming, ClientError> {
+        self.open_sse_request(Method::GET, path, None).await
+    }
+
+    pub(crate) async fn open_post_sse(
+        &self,
+        path: &str,
+        body: Option<Value>,
+    ) -> Result<Incoming, ClientError> {
+        self.open_sse_request(Method::POST, path, body).await
+    }
+
+    async fn open_sse_request(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> Result<Incoming, ClientError> {
         let response = timeout(
             REQUEST_TIMEOUT,
-            self.http_request(Method::GET, path, None, "text/event-stream"),
+            self.http_request(method, path, body, "text/event-stream"),
         )
         .await
         .map_err(|_| ClientError::Timeout)??;

@@ -3,7 +3,10 @@ use core_contracts::identity::{CredentialStoreError, NewDeviceToken, StoredDevic
 
 use super::{CredentialManager, DeviceCredentials};
 use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, Service};
-use core_services::base::DeviceCredentialStoreService;
+use core_services::{
+    AuthenticatedUserProfilePublisher, AuthenticatedUserProfileService,
+    base::DeviceCredentialStoreService,
+};
 use std::{convert::Infallible, fs::File, io, sync::Arc};
 
 mod account;
@@ -108,3 +111,34 @@ impl core_contracts::identity::DeviceCredentialStore for ArcStore {
 
 mod factory;
 pub use factory::{Activation, Factory};
+
+/// 发布由宿主已完成认证的用户资料快照。
+pub struct PublishAuthenticatedUserProfilePlugin;
+
+impl Plugin for PublishAuthenticatedUserProfilePlugin {
+    type Config = Arc<AuthenticatedUserProfilePublisher>;
+    type Input = Self::Config;
+    type PrepareError = Infallible;
+    type ApplyError = io::Error;
+
+    fn name(&self) -> &str {
+        AuthenticatedUserProfileService::NAME
+    }
+
+    fn prepare(&self, profile: Self::Config) -> Result<Self::Input, Self::PrepareError> {
+        Ok(profile)
+    }
+
+    fn inject(&self, _: &Self::Input) -> InjectSpec {
+        InjectSpec::none()
+    }
+
+    async fn apply(
+        &self,
+        ctx: PluginRunContext,
+        profile: &Self::Input,
+    ) -> Result<(), Self::ApplyError> {
+        ctx.provide(profile.service()).map_err(io::Error::other)?;
+        Ok(())
+    }
+}

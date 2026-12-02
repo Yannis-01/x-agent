@@ -91,7 +91,7 @@
 
 [ "dev-dependencies"."tokio" ]
 "version" = "1"
-"features" = ["process"]
+"features" = ["io-util", "process"]
 
 [ "dev-dependencies"."zip" ]
 "version" = "9.0.5"

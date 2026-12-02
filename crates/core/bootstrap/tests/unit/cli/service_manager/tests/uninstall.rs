@@ -15,7 +15,11 @@ fn windows_uninstall_retries_a_deleted_task_after_the_confirmation_query_fails()
     );
     let receipt = receipt::Receipt::new(directory.path());
     let expected = backend.definition_digest(&definition).unwrap();
-    receipt.publish(&expected).unwrap();
+    let registration = receipt::Registration {
+        digest: expected.clone(),
+        release_root: None,
+    };
+    receipt.publish(&registration).unwrap();
     let commands = RefCell::new(Vec::new());
     let deleted = Cell::new(false);
     let query_failed = Cell::new(false);
@@ -47,10 +51,11 @@ fn windows_uninstall_retries_a_deleted_task_after_the_confirmation_query_fails()
         windows_uninstall::uninstall(&backend, directory.path(), &expected, &run, &query, || {
             stops.set(stops.get() + 1);
             Ok(())
-        })
+        })?;
+        receipt.remove(&registration)
     };
     assert!(uninstall().is_err());
-    assert_eq!(receipt.load().unwrap().as_deref(), Some(expected.as_str()));
+    assert_eq!(receipt.load().unwrap().as_ref(), Some(&registration));
     assert!(uninstall().is_err(), "查询失败不足以清除收据");
     listed.set(Some(b"\"\\CODEAGENT-test\",\"N/A\",\"Ready\"\r\n"));
     assert!(uninstall().is_err(), "同名任务无法确认所有权时保留收据");
@@ -60,12 +65,60 @@ fn windows_uninstall_retries_a_deleted_task_after_the_confirmation_query_fails()
     let instance = fs::File::create(directory.path().join("service.lock")).unwrap();
     instance.try_lock().unwrap();
     assert!(uninstall().is_err(), "未退出的实例继续持有收据");
-    assert_eq!(receipt.load().unwrap().as_deref(), Some(expected.as_str()));
+    assert_eq!(receipt.load().unwrap().as_ref(), Some(&registration));
     drop(instance);
     uninstall().unwrap();
     assert!(receipt.load().unwrap().is_none());
     assert_eq!(&*commands.borrow(), &["/Change", "/Delete"]);
     assert_eq!(stops.get(), 1);
+}
+
+#[test]
+fn missing_unix_definition_does_not_prove_that_its_job_is_unregistered() {
+    let temporary = tempfile::tempdir().unwrap();
+    let manager = Manager::Systemd {
+        file: temporary.path().join("codeagent-test.service"),
+        unit: "codeagent-test.service".into(),
+    };
+    let unavailable = |_: &Path, _: &[&OsStr]| Ok(None);
+    assert!(manager.unix_registration_absent(&unavailable).is_err());
+    let loaded = |_: &Path, args: &[&OsStr]| {
+        assert_eq!(
+            args,
+            [
+                "--user",
+                "list-units",
+                "--all",
+                "--plain",
+                "--no-legend",
+                "--no-pager"
+            ]
+        );
+        Ok(Some(b"codeagent-test.service loaded active".to_vec()))
+    };
+    assert!(!manager.unix_registration_absent(&loaded).unwrap());
+    let stale_definition = |_: &Path, args: &[&OsStr]| {
+        Ok(Some(if args[1] == "list-unit-files" {
+            b"codeagent-test.service disabled\n".to_vec()
+        } else {
+            b"other.service loaded active\n".to_vec()
+        }))
+    };
+    assert!(!manager.unix_registration_absent(&stale_definition).unwrap());
+    let unavailable_unit_files =
+        |_: &Path, args: &[&OsStr]| Ok((args[1] == "list-units").then(Vec::new));
+    assert!(
+        manager
+            .unix_registration_absent(&unavailable_unit_files)
+            .is_err()
+    );
+    let absent = |_: &Path, _: &[&OsStr]| {
+        Ok(Some(
+            b"other.service loaded active\ncodeagent-test.service-extra.service loaded active\n"
+                .to_vec(),
+        ))
+    };
+    assert!(manager.unix_registration_absent(&absent).unwrap());
 }
 
 #[test]

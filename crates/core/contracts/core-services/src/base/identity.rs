@@ -1,4 +1,4 @@
-//! 设备身份服务槽；密钥、随机数、浏览器 nonce 和代次属于身份插件。
+//! 设备身份和已登录用户资料服务槽。
 pub use core_contracts::identity::*;
 use std::{sync::Arc, time::Duration};
 use tokio::sync::watch;
@@ -18,6 +18,54 @@ impl AccountIdentityService {
 
 impl cordis_rs::Service for AccountIdentityService {
     const NAME: &'static str = "codeagent.account-identity";
+}
+
+#[derive(Clone, Default)]
+pub struct AuthenticatedUserProfileSnapshot {
+    pub revision: u64,
+    pub profile: Option<Arc<AuthenticatedUserProfile>>,
+}
+
+/// Read-only profile view published to plugins and release consumers.
+pub struct AuthenticatedUserProfileService(watch::Receiver<AuthenticatedUserProfileSnapshot>);
+
+/// Write handle retained by the trusted authentication provider.
+pub struct AuthenticatedUserProfilePublisher(watch::Sender<AuthenticatedUserProfileSnapshot>);
+
+impl Default for AuthenticatedUserProfilePublisher {
+    fn default() -> Self {
+        Self(watch::Sender::new(
+            AuthenticatedUserProfileSnapshot::default(),
+        ))
+    }
+}
+
+impl AuthenticatedUserProfilePublisher {
+    /// Publish a verified profile or clear it on logout or session replacement.
+    pub fn publish(&self, profile: Option<AuthenticatedUserProfile>) {
+        self.0.send_modify(|snapshot| {
+            snapshot.revision = snapshot.revision.wrapping_add(1);
+            snapshot.profile = profile.map(Arc::new);
+        });
+    }
+
+    pub fn service(&self) -> Arc<AuthenticatedUserProfileService> {
+        Arc::new(AuthenticatedUserProfileService(self.0.subscribe()))
+    }
+}
+
+impl AuthenticatedUserProfileService {
+    pub fn snapshot(&self) -> AuthenticatedUserProfileSnapshot {
+        self.0.borrow().clone()
+    }
+
+    pub fn subscribe(&self) -> watch::Receiver<AuthenticatedUserProfileSnapshot> {
+        self.0.clone()
+    }
+}
+
+impl cordis_rs::Service for AuthenticatedUserProfileService {
+    const NAME: &'static str = "codeagent.identity.authenticated_user_profile.v1";
 }
 
 pub trait DeviceCredentialsBackend: Send + Sync + 'static {

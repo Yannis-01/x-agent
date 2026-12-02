@@ -69,3 +69,5 @@ pub mod artifact;
 pub use artifact::*;
 pub mod maintenance;
 pub use maintenance::*;
+pub mod updates;
+pub use updates::*;

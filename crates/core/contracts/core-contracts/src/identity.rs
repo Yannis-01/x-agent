@@ -48,6 +48,12 @@ pub struct DevicePrincipal {
     pub expires_at: i64,
 }
 
+/// Verified enterprise profile fields used for product release targeting.
+pub struct AuthenticatedUserProfile {
+    pub account: String,
+    pub department: String,
+}
+
 /// 签发时唯一返回的明文。诊断输出只包含令牌标识和期限。
 pub struct IssuedToken {
     pub token_id: String,

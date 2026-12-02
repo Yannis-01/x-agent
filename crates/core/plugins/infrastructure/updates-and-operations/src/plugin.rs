@@ -100,3 +100,6 @@ impl MaintenanceControlBackend for ControlBackend {
 
 mod factory;
 pub use factory::{Activation, Factory};
+
+mod releases;
+pub use releases::ReleaseQueryPlugin;

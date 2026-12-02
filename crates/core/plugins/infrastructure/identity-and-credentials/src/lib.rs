@@ -19,7 +19,10 @@ use zeroize::Zeroizing;
 mod browser;
 mod plugin;
 
-pub use plugin::{AccountIdentityPlugin, AccountIdentityPublisher, DeviceCredentialsPlugin};
+pub use plugin::{
+    AccountIdentityPlugin, AccountIdentityPublisher, DeviceCredentialsPlugin,
+    PublishAuthenticatedUserProfilePlugin,
+};
 
 const SECRET_BYTES: usize = 32;
 

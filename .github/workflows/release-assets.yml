@@ -13,6 +13,9 @@ jobs:
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup-cordis-ssh
+        with:
+          ssh-key: ${{ secrets.CORDIS_SSH_KEY }}
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -40,6 +43,9 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup-cordis-ssh
+        with:
+          ssh-key: ${{ secrets.CORDIS_SSH_KEY }}
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -47,9 +53,19 @@ jobs:
       - name: Select OpenSSL 3 on macOS
         if: runner.os == 'macOS'
         run: echo "CODEAGENT_OPENSSL=$(brew --prefix openssl@3)/bin/openssl" >> "$GITHUB_ENV"
+      - name: Ensure zstd on Linux
+        if: runner.os == 'Linux'
+        run: command -v zstd || (sudo apt-get update && sudo apt-get install -y zstd)
+      - name: Ensure zstd on macOS
+        if: runner.os == 'macOS'
+        run: command -v zstd || brew install zstd
       - name: Validate deterministic packaging and signature rejection
         run: python -B -m unittest discover -s scripts/tests
       - name: Check plugin packaging, exact certification evidence and replay
-        run: cargo +stable test --locked -p agent-plugin-manager --all-targets
+        run: cargo +stable test --locked -p codeagent-plugin-extension-management --all-targets
+      - name: Validate native updater transactions and online operations
+        run: cargo +stable test --locked -p codeagent-plugin-updates-and-operations -p codeagent-core --test release_install --test http_updates
+      - name: Validate managed launcher registration and removal
+        run: cargo +stable test --locked -p core-bootstrap --lib cli::service_
       - name: Build and verify native delivery with a public test fixture
         run: python -B scripts/tests/fixtures/fixture_gate.py
