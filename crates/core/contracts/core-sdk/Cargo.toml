@@ -37,6 +37,9 @@
 "version" = "0.1"
 "features" = ["client-legacy", "http1", "tokio"]
 
+[ "dependencies"."mime" ]
+"version" = "0.3"
+
 [ "dependencies"."semver" ]
 "version" = "1"
 
@@ -67,6 +70,15 @@
 "version" = "1"
 
 [ "dev-dependencies" ]
+
+[ "dev-dependencies"."codeagent-plugin-sdk-integration" ]
+"path" = "../../plugins/interfaces-and-services/sdk-integration"
+
+[ "dev-dependencies"."core-services" ]
+"path" = "../core-services"
+
+[ "dev-dependencies"."cordis-plugin-sdk" ]
+"workspace" = true
 
 [ "dev-dependencies"."codeagent-plugin-configuration-and-feature-flags" ]
 "path" = "../../plugins/infrastructure/configuration-and-feature-flags"

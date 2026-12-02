@@ -1,0 +1,280 @@
+use axum::{
+    Json,
+    http::{HeaderValue, StatusCode, header},
+    response::{IntoResponse, Response},
+};
+use serde::Serialize;
+use serde_json::{Map, Value};
+
+macro_rules! error_codes {
+    ($($variant:ident => $wire:literal,)+) => {
+        /// Stable SDK error categories.
+        #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+        pub enum ApiErrorCode {
+            $(#[serde(rename = $wire)] $variant,)+
+        }
+
+        impl ApiErrorCode {
+            pub const fn as_str(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $wire,)+
+                }
+            }
+        }
+    };
+}
+
+error_codes! {
+    InvalidRequest => "invalid_request",
+    Unauthorized => "unauthorized",
+    Forbidden => "forbidden",
+    NotFound => "not_found",
+    ActivePromptConflict => "active_prompt_conflict",
+    RuntimeCapacityExceeded => "runtime_capacity_exceeded",
+    WorkspaceWriteConflict => "workspace_write_conflict",
+    PermissionAlreadyReplied => "permission_already_replied",
+    EventBacklogTruncated => "event_backlog_truncated",
+    ResourceGone => "resource_gone",
+    ClientClosed => "client_closed",
+    UnsupportedFeature => "unsupported_feature",
+    ServerError => "server_error",
+    SyncDisabled => "sync_disabled",
+    Timeout => "timeout",
+    PermissionModeNotAllowed => "permission_mode_not_allowed",
+    NoCurrentGoal => "no_current_goal",
+    PendingGoalReplacement => "pending_goal_replacement",
+    NoPendingReplacement => "no_pending_replacement",
+    OnlyActiveCanPause => "only_active_can_pause",
+    OnlyPausedCanResume => "only_paused_can_resume",
+    NonPersistentSession => "non_persistent_session",
+    SessionRunning => "session_running",
+    ExportRenderFailed => "export_render_failed",
+    FileWriteFailed => "file_write_failed",
+    RecapGenerationFailed => "recap_generation_failed",
+    MfaRequired => "mfa_required",
+    ChallengeExpired => "challenge_expired",
+    HwidLoginFailed => "hwid_login_failed",
+    TokenExchangeError => "token_exchange_error",
+    InvalidMfaCode => "invalid_mfa_code",
+    LoginTimeout => "login_timeout",
+    OauthConfigUnavailable => "oauth_config_unavailable",
+    GatewayTimeout => "gateway_timeout",
+    ServerOnlyUnsupported => "server_only_unsupported",
+    RecoveryPipelineError => "recovery_pipeline_error",
+}
+
+impl ApiErrorCode {
+    fn allows_status(self, status: StatusCode) -> bool {
+        match status.as_u16() {
+            400 => matches!(self, Self::InvalidRequest | Self::UnsupportedFeature),
+            401 => matches!(self, Self::Unauthorized),
+            403 => matches!(self, Self::Forbidden),
+            404 => matches!(self, Self::NotFound | Self::NoCurrentGoal),
+            409 => matches!(
+                self,
+                Self::ActivePromptConflict
+                    | Self::WorkspaceWriteConflict
+                    | Self::PermissionAlreadyReplied
+                    | Self::EventBacklogTruncated
+                    | Self::MfaRequired
+                    | Self::FileWriteFailed
+                    | Self::PendingGoalReplacement
+                    | Self::NoPendingReplacement
+                    | Self::OnlyActiveCanPause
+                    | Self::OnlyPausedCanResume
+            ),
+            410 => matches!(self, Self::ResourceGone | Self::ChallengeExpired),
+            500 => matches!(self, Self::ServerError | Self::RecoveryPipelineError),
+            503 => matches!(self, Self::ServerOnlyUnsupported),
+            504 => matches!(self, Self::GatewayTimeout),
+            _ => true,
+        }
+    }
+
+    /// Derives the SDK reason using the fixed aliases and versioned request path.
+    pub fn default_error_code(self, path: &str) -> String {
+        let fixed = match self {
+            Self::ResourceGone => "resource.not_found",
+            Self::ActivePromptConflict => "reload.conflict",
+            Self::WorkspaceWriteConflict => "worktree.write_conflict",
+            Self::EventBacklogTruncated => "events.backlog_truncated",
+            Self::MfaRequired => "auth.mfa_required",
+            Self::ChallengeExpired => "auth.challenge_expired",
+            _ => {
+                let route = path.split('?').next().unwrap_or(path);
+                let mut segments = route.split('/');
+                if let (Some(""), Some("api"), Some("v1" | "v2"), Some(domain)) = (
+                    segments.next(),
+                    segments.next(),
+                    segments.next(),
+                    segments.next(),
+                ) && !domain.is_empty()
+                {
+                    let domain = match domain {
+                        "question" => "permission",
+                        "workspaces" | "find" => "workspace",
+                        "marketplaces" | "market" => "marketplace",
+                        "sandbox" | "review" | "commit" => "session",
+                        "log" | "perf" | "update" | "component" | "components" | "insights"
+                        | "feedback" | "hooks" | "assets" | "global" | "instance" | "obs"
+                        | "feed" => "config",
+                        domain => domain,
+                    };
+                    return format!("{domain}.{}", self.as_str());
+                }
+                "server.error"
+            }
+        };
+        fixed.into()
+    }
+}
+
+/// Indicates a status and error category combination rejected by the SDK contract.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct InvalidApiError {
+    pub status: StatusCode,
+    pub code: ApiErrorCode,
+}
+
+impl std::fmt::Display for InvalidApiError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "HTTP {} does not allow {}",
+            self.status.as_u16(),
+            self.code.as_str()
+        )
+    }
+}
+
+impl std::error::Error for InvalidApiError {}
+
+/// A checked SDK error that can be returned by an Axum handler.
+#[derive(Debug, Serialize)]
+pub struct ApiError {
+    #[serde(skip)]
+    status: StatusCode,
+    code: ApiErrorCode,
+    error_code: String,
+    #[serde(skip)]
+    explicit_error_code: bool,
+    message: Box<str>,
+    #[serde(skip_serializing_if = "Map::is_empty")]
+    details: Map<String, Value>,
+}
+
+impl ApiError {
+    /// Validates the status and category. The default reason is `server.error`
+    /// unless the category has a fixed alias or a request path is supplied.
+    pub fn new(
+        status: StatusCode,
+        code: ApiErrorCode,
+        message: impl Into<String>,
+    ) -> Result<Self, InvalidApiError> {
+        if !code.allows_status(status) {
+            return Err(InvalidApiError { status, code });
+        }
+        Ok(Self::checked(status, code, message))
+    }
+
+    fn checked(status: StatusCode, code: ApiErrorCode, message: impl Into<String>) -> Self {
+        Self {
+            status,
+            code,
+            error_code: code.default_error_code(""),
+            explicit_error_code: false,
+            message: message.into().into_boxed_str(),
+            details: Map::new(),
+        }
+    }
+
+    pub fn invalid_request(error_code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self::checked(
+            StatusCode::BAD_REQUEST,
+            ApiErrorCode::InvalidRequest,
+            message,
+        )
+        .with_error_code(error_code)
+    }
+
+    pub fn not_found(error_code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self::checked(StatusCode::NOT_FOUND, ApiErrorCode::NotFound, message)
+            .with_error_code(error_code)
+    }
+
+    pub fn method_not_allowed() -> Self {
+        Self::checked(
+            StatusCode::METHOD_NOT_ALLOWED,
+            ApiErrorCode::InvalidRequest,
+            "Method Not Allowed",
+        )
+        .with_error_code("server.invalid_request")
+    }
+
+    pub fn internal(message: impl Into<String>) -> Self {
+        Self::checked(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            ApiErrorCode::ServerError,
+            message,
+        )
+    }
+
+    /// Sets the reason explicitly, for example `webhook.record_not_found`.
+    pub fn with_error_code(mut self, error_code: impl Into<String>) -> Self {
+        self.error_code = error_code.into();
+        self.explicit_error_code = true;
+        self
+    }
+
+    /// Derives the reason from this path when no explicit reason has been set.
+    pub fn with_request_path(mut self, path: &str) -> Self {
+        if !self.explicit_error_code {
+            self.error_code = self.code.default_error_code(path);
+        }
+        self
+    }
+
+    pub fn with_details(mut self, mut details: Map<String, Value>) -> Self {
+        if let Some(headers) = details.remove("response_headers")
+            && let Value::Object(mut headers) = headers
+        {
+            headers.retain(|name, _| {
+                matches!(
+                    name.to_ascii_lowercase().as_str(),
+                    "access-control-allow-origin"
+                        | "access-control-allow-credentials"
+                        | "access-control-allow-headers"
+                        | "access-control-allow-methods"
+                        | "access-control-expose-headers"
+                        | "vary"
+                )
+            });
+            if !headers.is_empty() {
+                details.insert("response_headers".into(), Value::Object(headers));
+            }
+        }
+        self.details = details;
+        self
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        #[derive(Serialize)]
+        struct Envelope {
+            error: ApiError,
+        }
+
+        let mut response = (self.status, Json(Envelope { error: self })).into_response();
+        response.headers_mut().insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json; charset=utf-8"),
+        );
+        if response.status() == StatusCode::UNAUTHORIZED {
+            response
+                .headers_mut()
+                .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+        }
+        response
+    }
+}

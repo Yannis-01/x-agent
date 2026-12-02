@@ -29,6 +29,8 @@ mod builtin_persistence_stop;
 mod desktop_notification_status;
 #[path = "local_service/event_delivery.rs"]
 mod event_delivery;
+#[path = "local_service/http_plugins.rs"]
+mod http_plugins;
 #[path = "local_service/late_recovery.rs"]
 mod late_recovery;
 #[path = "local_service/manual_health.rs"]
@@ -766,14 +768,14 @@ async fn orphaned_queue_reports_recovery_error_in_maintenance() {
 
 struct NoTools;
 
-impl codeagent_plugin_agent_runtime::agent_loop::KernelTextGateway for NoTools {
+impl codeagent_plugin_agent_runtime::v1::agent_loop::KernelTextGateway for NoTools {
     async fn invoke(
         &self,
-        _: &codeagent_plugin_agent_runtime::agent_loop::TextToolCall,
+        _: &codeagent_plugin_agent_runtime::v1::agent_loop::TextToolCall,
         _: Option<&core_contracts::ApprovalId>,
         _: core_contracts::CallContext,
     ) -> Result<
-        codeagent_plugin_agent_runtime::agent_loop::TextToolOutcome,
+        codeagent_plugin_agent_runtime::v1::agent_loop::TextToolOutcome,
         core_contracts::ErrorCategory,
     > {
         panic!("the configured text-only provider must not request tools")
@@ -785,20 +787,34 @@ async fn live_local_service_completes_a_turn_with_the_configured_loopback_model(
     use axum::{Json, Router, routing::post};
     let model_socket = tokio::net::TcpListener::bind(loopback()).await.unwrap();
     let model_addr = model_socket.local_addr().unwrap();
-    let model = Router::new().route("/v1/chat/completions", post(|Json(input): Json<serde_json::Value>| async move {
+    let entered_model = std::sync::Arc::new(tokio::sync::Notify::new());
+    let release_model = std::sync::Arc::new(tokio::sync::Notify::new());
+    let model = Router::new().route("/v1/chat/completions", post({
+        let entered_model = entered_model.clone();
+        let release_model = release_model.clone();
+        move |Json(input): Json<serde_json::Value>| {
+            let entered_model = entered_model.clone();
+            let release_model = release_model.clone();
+            async move {
         assert_eq!(input["model"], "test-model");
         assert_eq!(input["messages"][0]["content"], "hello");
         assert!(input.get("tools").is_none());
+        // 保持请求活动，便于测试通过 Cordis 发布的句柄取得实际 RunId。
+        entered_model.notify_one();
+        release_model.notified().await;
         Json(serde_json::json!({
             "choices": [{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"hello from model"}}],
             "usage":{"prompt_tokens":2,"completion_tokens":3,"total_tokens":5}
         }))
+            }
+        }
     }));
     let upstream = tokio::spawn(async move { axum::serve(model_socket, model).await.unwrap() });
     let directory = tempfile::tempdir().unwrap();
     let service = LocalService::open(directory.path(), loopback(), TOKEN)
         .await
         .unwrap();
+    let agent_runtime = service.agent_runtime().unwrap();
     let addr = service.local_addr().unwrap();
     let provider = codeagent_plugin_model_providers::LoopbackModelProvider::new(
         model_addr,
@@ -829,6 +845,12 @@ async fn live_local_service_completes_a_turn_with_the_configured_loopback_model(
     )
     .await;
     assert!(receipts.starts_with("HTTP/1.1 202"));
+    timeout(Duration::from_secs(5), entered_model.notified())
+        .await
+        .unwrap();
+    let handle = agent_runtime.persistent_handle(&"model".into()).unwrap();
+    let run_id = handle.status().active_run.unwrap();
+    release_model.notify_one();
     timeout(Duration::from_secs(5), async {
         loop {
             let events = get(addr, "/api/v1/sessions/model/events", &authorized).await;
@@ -840,6 +862,13 @@ async fn live_local_service_completes_a_turn_with_the_configured_loopback_model(
     })
     .await
     .unwrap();
+    // HTTP 已提交持久回复，同一 Cordis 实例也必须提供这次执行的 Run 报告。
+    let report = timeout(Duration::from_secs(5), handle.wait_run(run_id))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(report.reply.as_deref(), Some("hello from model"));
+    assert!(report.safe_exit);
     stop.send(()).unwrap();
     timeout(Duration::from_secs(5), serve)
         .await

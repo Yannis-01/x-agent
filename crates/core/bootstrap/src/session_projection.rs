@@ -51,6 +51,7 @@ pub(crate) async fn read_snapshot(
         schema_version: None,
         retention_until_unix_seconds: None,
         branch_catalog: None,
+        model_selection: None,
         recovery: None,
     };
     if let Some(reader) = state.session_projection_reader() {
@@ -117,6 +118,24 @@ pub(crate) async fn read_snapshot(
             .is_none()
     {
         return Err(SessionSnapshotError::NotFound);
+    }
+    if state.model_selector().is_some() {
+        let state = state.clone();
+        let id = session_id.to_owned();
+        let owner = owner.map(str::to_owned);
+        let selection = tokio::task::spawn_blocking(move || {
+            crate::model_http::session_selection(&state, &id, owner.as_deref())
+        })
+        .await
+        .map_err(|_| SessionSnapshotError::Storage)?;
+        match selection {
+            Ok(model) => response.model_selection = model,
+            Err(core_contracts::ModelSelectionError::Unavailable) => {}
+            Err(core_contracts::ModelSelectionError::SessionNotFound) => {
+                return Err(SessionSnapshotError::NotFound);
+            }
+            Err(_) => return Err(SessionSnapshotError::Storage),
+        }
     }
     Ok(response)
 }

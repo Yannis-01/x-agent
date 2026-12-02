@@ -1,8 +1,8 @@
 //! 跨模块调用上下文。
 
 use super::{
-    CancellationToken, IdempotencyKey, PluginId, PluginVersion, RequestId, SessionId, SubjectId,
-    TraceId, TurnId, WorkspaceId,
+    CallMetadata, CancellationToken, IdempotencyKey, PluginId, PluginVersion, RequestId, SessionId,
+    SubjectId, TraceId, TurnId, WorkspaceId,
 };
 use std::{
     fmt,
@@ -64,6 +64,7 @@ pub struct CallContext {
     pub plugin_version: Option<PluginVersion>,
     pub idempotency_key: Option<IdempotencyKey>,
     transient_sink: Option<TransientSink>,
+    model_call_metadata: CallMetadata,
 }
 
 impl CallContext {
@@ -87,10 +88,19 @@ impl CallContext {
             plugin_version: None,
             idempotency_key: None,
             transient_sink: None,
+            model_call_metadata: CallMetadata::default(),
         }
     }
     pub fn is_cancelled(&self) -> bool {
         self.cancellation_token.is_cancelled()
+    }
+
+    pub fn set_model_call_metadata(&mut self, metadata: CallMetadata) {
+        self.model_call_metadata = metadata;
+    }
+
+    pub fn model_call_metadata(&self) -> &CallMetadata {
+        &self.model_call_metadata
     }
 
     /// 应用只在持有已授权的 Turn 执行租约时绑定实时观察器。

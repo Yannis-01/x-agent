@@ -1,7 +1,7 @@
 //! 验证后台调度器通过注入密钥封存等待审批的纯文本步。
 
 use super::*;
-use codeagent_plugin_agent_runtime::agent_loop::{
+use codeagent_plugin_agent_runtime::v1::agent_loop::{
     CheckpointError, CheckpointSealKey, TurnCheckpoint, WaitingCheckpointBinding,
 };
 

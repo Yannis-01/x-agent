@@ -58,19 +58,19 @@
 
 ### Requirement: Execution extensions preserve the checked invocation
 
-框架 SHALL 提供参数规范化、执行前授权和执行包装扩展点；授权后执行的目标和参数必须与已检查调用一致。
+框架 SHALL 提供参数规范化、执行前检查和执行包装扩展点。分发使用已检查的目标和参数。
 
-#### Scenario: Normalization precedes authorization
+#### Scenario: Normalization precedes the pre-execution event
 - **WHEN** 规范化扩展修改了参数
-- **THEN** 修改结果经声明校验后交给授权，执行使用相同结果，无效修改不能执行
+- **THEN** 修改结果经声明校验后交给执行前监听器，分发使用相同结果。无效修改返回参数错误
 
-#### Scenario: Authorization can abort execution
-- **WHEN** 授权扩展拒绝执行
-- **THEN** 命令执行端口不被调用，调用方收到明确的终止结果
+#### Scenario: A pre-execution listener can stop execution
+- **WHEN** 执行前监听器返回带非空白原因的终止决定
+- **THEN** 框架输出终止原因，跳过命令分发，并请求以状态码 1 退出
 
 #### Scenario: Execution wrappers preserve invocation
 - **WHEN** 执行扩展在命令前后记录信息并委托执行
-- **THEN** 扩展能观察执行前后结果，但不能替换已授权的目标和参数
+- **THEN** 扩展能观察执行前后结果，框架分发已检查的目标和参数
 
 ### Requirement: The first group provides version and dynamic help
 

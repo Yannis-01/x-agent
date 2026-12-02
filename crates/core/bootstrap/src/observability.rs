@@ -1,6 +1,6 @@
 //! 安装结构化日志和可选 OTLP 导出。遥测只接收专用埋点的固定字段。
 
-use axum::{extract::Request, middleware::Next, response::Response};
+use axum::http::StatusCode;
 use core_services::base::feature_flags::FeatureFlagSdk;
 use opentelemetry::{
     KeyValue,
@@ -13,9 +13,8 @@ use std::{
         Arc, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
-    time::Instant,
+    time::Duration,
 };
-use tracing::Instrument;
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 use tracing_subscriber::{Layer, filter::filter_fn, layer::SubscriberExt, util::SubscriberInitExt};
 
@@ -150,6 +149,7 @@ where
                         | LOCAL_WORKER_DEPENDENCY_TARGET
                         | LOCAL_WASI_DEPENDENCY_TARGET
                         | codeagent_plugin_configuration_and_feature_flags::feature_flags::LOG_TARGET
+                        | codeagent_plugin_model_providers::HTTPS_MODEL_REQUEST_TARGET
                 )
             })),
     );
@@ -194,30 +194,15 @@ pub(crate) fn trace_id(span: &tracing::Span) -> Option<String> {
     identity.is_valid().then(|| identity.trace_id().to_string())
 }
 
-pub(crate) async fn observe_request(request: Request, next: Next) -> Response {
-    let span =
-        tracing::info_span!(target: TARGET, "http.request", status_code = tracing::field::Empty);
-    let started = Instant::now();
-    // 只采集状态和耗时。URI、业务 ID、头部和请求或响应正文均不进入遥测。
-    async move {
-        let response = next.run(request).await;
-        let status = response.status();
-        let code = status.as_u16();
-        tracing::Span::current().record("status_code", code);
-        if status.is_server_error() {
-            tracing::warn!(target: TARGET, status_code = code, "http_request_failed");
-        }
-        if let Some(metrics) = HTTP.get() {
-            let attributes = [KeyValue::new("http.response.status_code", i64::from(code))];
-            metrics.requests.add(1, &attributes);
-            metrics
-                .duration
-                .record(started.elapsed().as_secs_f64(), &attributes);
-        }
-        response
+pub(crate) fn record_http(status: StatusCode, elapsed: Duration) {
+    if let Some(metrics) = HTTP.get() {
+        let attributes = [KeyValue::new(
+            "http.response.status_code",
+            i64::from(status.as_u16()),
+        )];
+        metrics.requests.add(1, &attributes);
+        metrics.duration.record(elapsed.as_secs_f64(), &attributes);
     }
-    .instrument(span)
-    .await
 }
 
 #[cfg(test)]

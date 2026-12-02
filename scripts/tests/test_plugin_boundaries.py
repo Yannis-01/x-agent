@@ -1,4 +1,5 @@
 import importlib.util
+import json
 import os
 import re
 from pathlib import Path
@@ -12,6 +13,22 @@ SPEC.loader.exec_module(CHECKER)
 
 
 class PluginBoundaries(unittest.TestCase):
+    def test_storage_has_one_platform_owned_l2(self):
+        root = Path(__file__).resolve().parents[2]
+        catalog = json.loads((root / "contracts/core-plugins.json").read_text(encoding="utf-8"))
+        storage_entries = [entry for entry in catalog["plugins"] if entry["plugin_id"] == "storage"]
+        directory = "crates/core/plugins/infrastructure/storage"
+        self.assertEqual(storage_entries, [{
+            "plugin_id": "storage",
+            "domain": "infrastructure",
+            "directory": directory,
+            "package": "codeagent-plugin-storage",
+            "delivery": "mvp",
+            "implementation_owner": "platform",
+        }])
+        manifest = tomllib.loads((root / "Cargo.toml").read_text(encoding="utf-8"))
+        self.assertEqual(manifest["workspace"]["members"].count(directory), 1)
+
     def fixture(self, dependency, section="dependencies", owner="crates/core/plugins/context-management/consumer"):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -387,6 +404,10 @@ class PluginBoundaries(unittest.TestCase):
         manifest = root / "crates/core/plugins/context-management/consumer/Cargo.toml"
         manifest.write_text(manifest.read_text(encoding="utf-8").replace('domain="context-management"', 'domain="infrastructure"'), encoding="utf-8")
         self.assertTrue(any("must match" in problem for problem in CHECKER.check_boundaries(root)))
+
+    def test_wire_accepts_schema_derivation(self):
+        root = self.fixture('schemars = "1"', owner="crates/core/wire/core-wire")
+        self.assertEqual(CHECKER.check_boundaries(root), [])
 
     def test_wire_cannot_depend_on_domain_or_runtime_ports(self):
         root = self.fixture('service = { path="../service" }', owner="crates/core/wire/core-wire")

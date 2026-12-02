@@ -239,7 +239,7 @@ async fn launcher_can_stop_diagnostic_maintenance() {
     assert_eq!(code, 200);
     let status_view: serde_json::Value = serde_json::from_str(&payload).unwrap();
     assert_eq!(status_view["status"], "maintenance");
-    assert_eq!(status_view["observations"]["cordis"]["active_fibers"], 13);
+    assert_eq!(status_view["observations"]["cordis"]["active_fibers"], 14);
     assert!(
         status_view["observations"]["sqlite"]["allocated_bytes"]
             .as_u64()

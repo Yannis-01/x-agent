@@ -31,6 +31,8 @@ impl AccountIdentity {
 #[serde(rename_all = "snake_case")]
 pub enum TokenScope {
     Read,
+    #[serde(rename = "providers:read")]
+    ProvidersRead,
     Write,
     Bootstrap,
     Approve,

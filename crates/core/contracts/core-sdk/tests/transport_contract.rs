@@ -34,6 +34,8 @@ mod manual_backup;
 mod manual_health;
 #[path = "transport_contract/manual_health_cli.rs"]
 mod manual_health_cli;
+#[path = "transport_contract/model_selection.rs"]
+mod model_selection;
 #[path = "transport_contract/notifications.rs"]
 mod notifications;
 #[path = "transport_contract/plugin_emergency.rs"]
@@ -339,4 +341,31 @@ async fn approval_response_preserves_the_request_binding_and_control_version() {
     let receipt = client.approve_action(&command, &binding).await.unwrap();
     assert_eq!(receipt.approval_id, "a1");
     task.abort();
+}
+
+#[test]
+fn decodes_host_error_envelope_and_legacy_problem_details() {
+    let nested: core_sdk::ProblemDetails = serde_json::from_value(json!({
+        "error": {
+            "code": "not_found",
+            "error_code": "server.route_not_found",
+            "message": "Route not found"
+        }
+    }))
+    .unwrap();
+    assert_eq!(nested.code, "not_found");
+    assert_eq!(nested.error_code.as_deref(), Some("server.route_not_found"));
+    assert_eq!(nested.detail, "Route not found");
+
+    let legacy: core_sdk::ProblemDetails = serde_json::from_value(json!({
+        "status": 404,
+        "code": "not_found",
+        "detail": "Session not found",
+        "retryable": false
+    }))
+    .unwrap();
+    assert_eq!(legacy.status, 404);
+    assert_eq!(legacy.detail, "Session not found");
+    assert_eq!(legacy.error_code, None);
+    assert_eq!(legacy.reported_retryable(), Some(false));
 }

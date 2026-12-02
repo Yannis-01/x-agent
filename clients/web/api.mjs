@@ -221,7 +221,7 @@ export class ApiClient {
         this.#backupConfirmations = new WeakMap();
     }
 
-    async #request(path, { body, signal, cursor, limit, after, streaming = false, accept, boundedError = false } = {}) {
+    async #request(path, { body, signal, cursor, limit, after, sessionId, lastEventId, streaming = false, accept, boundedError = false } = {}) {
         if (!this.#token) throw new Error("客户端已断开。");
         const headers = new Headers({
             Authorization: `Bearer ${this.#token}`,
@@ -235,6 +235,8 @@ export class ApiClient {
         const query = new URLSearchParams();
         if (limit) query.set("limit", limit);
         if (after) query.set("after", after);
+        if (sessionId) query.set("session_id", sessionId);
+        if (lastEventId) headers.set("Last-Event-ID", lastEventId);
         if (cursor) query.set("cursor", cursor);
         const search = query.toString();
         const url = `/api/v1${path}${search ? `?${search}` : ""}`;
@@ -672,6 +674,19 @@ export class ApiClient {
         })).json();
     }
 
+    /** Submit a prompt to the V2 runtime loop; the response is a 202 receipt, not a Turn. */
+    async submitPrompt(sessionId, prompt, command, signal) {
+        const body = { prompt };
+        if (command?.request_id) body.request_id = command.request_id;
+        const receipt = await (await this.#request(`/sessions/${segment(sessionId)}/promptAsync`, {
+            signal, body,
+        })).json();
+        if (typeof receipt?.submission_id !== "string" || !receipt.submission_id) {
+            throw new Error("服务端返回了无效的 prompt 回执。");
+        }
+        return receipt;
+    }
+
     async cancelTurn(turnId, stateVersion, reason, command, signal) {
         if (!Number.isSafeInteger(stateVersion) || stateVersion < 0) {
             throw new Error("缺少有效的 Turn 状态版本。");
@@ -731,14 +746,22 @@ export class ApiClient {
     }
 
     async events(sessionId, cursor, signal) {
-        const response = await this.#request(`/sessions/${segment(sessionId)}/events/stream`, {
-            signal, cursor, streaming: true,
+        if (!validSessionId(sessionId) || (cursor != null && !/^evt_[0-9a-f]{32}_(0|[1-9][0-9]*)$/.test(cursor))) {
+            throw new Error("无效的事件总线范围或游标。");
+        }
+        const response = await this.#request("/event", {
+            signal, sessionId, lastEventId: cursor, streaming: true,
         });
         if (!response.body || !/^text\/event-stream(?:\s*;|\s*$)/i.test(response.headers.get("content-type") ?? "")) {
             await response.body?.cancel();
             throw new Error("服务端未提供事件流。");
         }
         return response.body;
+    }
+
+    async eventSnapshot(sessionId, signal) {
+        if (!validSessionId(sessionId)) throw new Error("无效的会话。");
+        return (await this.#request("/event/snapshot", { sessionId, signal })).json();
     }
 
     async eventPage(sessionId, cursor, signal) {

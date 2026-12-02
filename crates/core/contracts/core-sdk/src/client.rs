@@ -5,6 +5,8 @@ mod credentials;
 mod diagnostics;
 mod manual_backup;
 mod manual_health;
+mod model_selection;
+pub use model_selection::ModelCatalogClient;
 mod notifications;
 mod owner_approval;
 mod plugins;
@@ -48,7 +50,6 @@ use crate::{
     ApprovalBinding, ApprovalReceipt, Capabilities, ClientError, EventPage, EventSubscription,
     MessageOutput, RecoveryStatus, ResumedSubscription, ServiceStatus, SessionReceipt,
     SessionSnapshot, SubscriptionTransport, TurnReceipt,
-    sse::SseSubscription,
     subscription::SubscriptionConnection,
     transport::{LoopbackTransport, REQUEST_TIMEOUT},
     wire::WirePage,
@@ -257,42 +258,53 @@ impl Client {
         page.validate(&after, limit)
     }
 
+    /// 返回快照、投影重置标记与后续订阅；调用方先按标记重建投影再消费事件。
     pub async fn subscribe_events(
         &self,
         session: &SessionId,
         mode: SubscriptionTransport,
         cursor: Option<&EventCursor>,
-    ) -> Result<EventSubscription, ClientError> {
-        let after = page_cursor(session, cursor, DEFAULT_EVENT_PAGE_SIZE)?;
-        let transport = match mode {
-            SubscriptionTransport::Sse => {
-                let path = event_path(session, "/stream", &after, DEFAULT_EVENT_PAGE_SIZE)?;
-                SubscriptionConnection::Sse(SseSubscription::new(
-                    self.transport.open_sse(&path).await?,
-                ))
-            }
-            SubscriptionTransport::WebSocket => {
-                let path = event_path(session, "/ws", &after, DEFAULT_EVENT_PAGE_SIZE)?;
-                SubscriptionConnection::websocket(self.transport.open_websocket(&path).await?)
-            }
-        };
-        Ok(EventSubscription::new(transport, after))
+    ) -> Result<ResumedSubscription, ClientError> {
+        self.resume_events(session, mode, cursor).await
     }
 
-    /// 先读快照再续订。传入的游标必须对应调用方仍保留的已应用投影。
+    async fn subscribe_websocket(
+        &self,
+        session: &SessionId,
+        cursor: &EventCursor,
+    ) -> Result<EventSubscription, ClientError> {
+        let after = page_cursor(session, Some(cursor), DEFAULT_EVENT_PAGE_SIZE)?;
+        let path = event_path(session, "/ws", &after, DEFAULT_EVENT_PAGE_SIZE)?;
+        let connection =
+            SubscriptionConnection::websocket(self.transport.open_websocket(&path).await?);
+        Ok(EventSubscription::new(connection, after))
+    }
+
+    /// 恢复订阅；SSE 先连流再取屏障快照。传入游标必须对应调用方保留的投影。
     pub async fn resume_events(
         &self,
         session: &SessionId,
         mode: SubscriptionTransport,
         cursor: Option<&EventCursor>,
     ) -> Result<ResumedSubscription, ClientError> {
+        page_cursor(session, cursor, DEFAULT_EVENT_PAGE_SIZE)?;
+        if mode == SubscriptionTransport::Sse {
+            let (stream, snapshot) =
+                crate::subscription::BusSubscription::open(&self.transport, session).await?;
+            let cursor = EventCursor::new(session.clone(), snapshot.last_sequence)
+                .map_err(|_| ClientError::Protocol("invalid snapshot cursor"))?;
+            return Ok(ResumedSubscription {
+                snapshot,
+                reset_projection: true,
+                subscription: EventSubscription::new(SubscriptionConnection::Sse(stream), cursor),
+            });
+        }
         let snapshot = self.get_snapshot(session).await?;
         let base = EventCursor::new(session.clone(), snapshot.last_sequence)
             .map_err(|_| ClientError::Protocol("invalid snapshot cursor"))?;
-        let known = cursor
-            .filter(|known| known.session_id() == session && known.sequence() > base.sequence());
+        let known = cursor.filter(|known| known.session_id() == session);
         let error = match self
-            .subscribe_events(session, mode, Some(known.unwrap_or(&base)))
+            .subscribe_websocket(session, known.unwrap_or(&base))
             .await
         {
             Ok(subscription) => {
@@ -311,7 +323,7 @@ impl Client {
             None if known.is_some() => (snapshot, base),
             None => return Err(error),
         };
-        let subscription = self.subscribe_events(session, mode, Some(&base)).await?;
+        let subscription = self.subscribe_websocket(session, &base).await?;
         Ok(ResumedSubscription {
             snapshot,
             reset_projection: true,

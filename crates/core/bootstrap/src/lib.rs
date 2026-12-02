@@ -14,9 +14,9 @@ use axum::{
     extract::{Path, State},
     http::{HeaderMap, StatusCode},
     response::IntoResponse,
-    routing::{get, post},
+    routing::{get, post, put},
 };
-use codeagent_plugin_agent_runtime::application::AppError;
+use codeagent_plugin_agent_runtime::v1::application::AppError;
 use codeagent_plugin_authorization_and_approval::gateway::{
     ApprovalResponse, CapabilityRequest, GatewayError, PolicyDecision, RiskLevel,
 };
@@ -31,6 +31,7 @@ pub mod desktop_notifications;
 pub mod device_credentials;
 mod events;
 mod memory_ranker;
+mod model_http;
 mod models;
 mod notifications;
 pub mod observability;
@@ -38,6 +39,7 @@ pub(crate) mod plugin_admin;
 mod plugin_installation;
 pub use plugin_installation::{install_local_plugin, revoke_local_plugin};
 mod plugin_inventory;
+mod prompt_async;
 mod tool_fingerprint;
 pub use tool_fingerprint::compose_fingerprints;
 mod wasi_memory;
@@ -103,6 +105,17 @@ fn router_with_transport(
     // 集中维护所有版本化路由，确保各消费端使用同一协议表面。
     let mut routes = Router::new()
         .route("/health", get(health))
+        .route(model_http::CATALOG_PATH, get(model_http::get_catalog))
+        .route(
+            model_http::SELECTION_PATH,
+            put(model_http::select_model).layer(axum::extract::DefaultBodyLimit::max(4096)),
+        )
+        .route(
+            model_http::DEFAULT_MODEL_PATH,
+            get(model_http::get_default_model)
+                .put(model_http::set_default_model)
+                .layer(axum::extract::DefaultBodyLimit::max(4096)),
+        )
         .route(
             "/api/v1/sessions",
             get(session_catalog::list).post(sessions::create_session),
@@ -150,6 +163,10 @@ fn router_with_transport(
             "/api/v1/sessions/{session_id}/turns",
             post(turns::submit_turn),
         )
+        .route(
+            prompt_async::PATH,
+            post(prompt_async::submit).layer(axum::extract::DefaultBodyLimit::max(64 * 1024)),
+        )
         .route("/api/v1/turns/{turn_id}/cancel", post(turns::cancel_turn))
         .route("/api/v1/turns/{turn_id}/resume", post(turns::resume_turn))
         .route(
@@ -196,10 +213,10 @@ fn router_with_transport(
         .route(recovery_report::PATH, get(recovery_report::get))
         .route("/api/v1/status", get(get_status));
     if transport.sse {
-        routes = routes.route(
-            "/api/v1/sessions/{session_id}/events/stream",
-            get(events::stream_events_sse),
-        );
+        routes = routes
+            .route("/api/v1/event", get(events::stream_instance_events))
+            .route("/api/v1/event/snapshot", get(events::event_snapshot))
+            .route("/api/v1/global/event", get(events::stream_global_events));
     }
     if transport.websocket {
         routes = routes
@@ -232,6 +249,25 @@ async fn health(
     })
 }
 
+async fn sdk_health(
+    State(state): State<ServerState>,
+    mode: Option<Extension<ServiceState>>,
+) -> (StatusCode, Json<serde_json::Value>) {
+    let healthy = readiness(
+        mode,
+        state.storage.as_ref().and_then(SqliteStore::runtime_fault),
+    ) == "ready";
+    let status = if healthy {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    (
+        status,
+        Json(serde_json::json!({ "healthy": healthy, "version": env!("CARGO_PKG_VERSION") })),
+    )
+}
+
 fn validation_response(detail: &str, request_id: Option<&str>) -> axum::response::Response {
     let mut error = ErrorResponse::new("validation", detail, false);
     if let Some(request_id) = request_id {
@@ -258,6 +294,7 @@ async fn get_capabilities(
     let mut features = vec![
         "sessions",
         "turns",
+        "prompt_async",
         "durable_events",
         "event_cursor",
         "notification_inbox",
@@ -326,6 +363,7 @@ async fn get_status(
         }
         None => None,
     };
+    let event_bus = state.sse_event_bus().map(|bus| bus.observation());
     let store = state.storage;
     let initial_fault = store.as_ref().and_then(SqliteStore::runtime_fault);
     let initial_status = readiness(mode, initial_fault);
@@ -344,6 +382,17 @@ async fn get_status(
         ),
         None => None,
     };
+    if launcher.is_some()
+        && let Some(observations) = &mut observations
+    {
+        if let (Some(delivery), Some(bus)) = (&mut observations.event_delivery, &event_bus) {
+            delivery.sse.active_connections = bus.active_streams;
+            delivery.sse.sampled_connections = 0;
+            delivery.sse.pending_durable_events = 0;
+            delivery.sse.max_pending_durable_events = 0;
+        }
+        observations.event_bus = event_bus;
+    }
     let storage_fault = store.as_ref().and_then(SqliteStore::runtime_fault);
     let status = readiness(mode, storage_fault);
     if storage_fault.is_some()

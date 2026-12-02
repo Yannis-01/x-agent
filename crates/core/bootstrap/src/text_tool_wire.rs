@@ -1,6 +1,6 @@
 //! 将已约束的只读文本调用转换成 Worker 逻辑协议。
 
-use codeagent_plugin_agent_runtime::agent_loop::{TextToolCall, TextToolOutcome};
+use codeagent_plugin_agent_runtime::v1::agent_loop::{TextToolCall, TextToolOutcome};
 use core_contracts::{CallContext, ErrorCategory};
 use external_wire::worker::{InvokeRequest, InvokeResponse};
 use prost::Message;

@@ -6,6 +6,9 @@
 
 [ "dependencies" ]
 
+[ "dependencies"."agent-plugin-http" ]
+"path" = "../../../common/plugin-http"
+
 [ "dependencies"."agent-runtime-activity" ]
 "path" = "../../../common/runtime-activity"
 

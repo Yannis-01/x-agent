@@ -43,6 +43,7 @@ impl TurnContextReader for Reader {
             plugin_id: "worker".into(),
             plugin_version: "1.2.3".into(),
             config_digest: "dispatch-fingerprint".into(),
+            model: None,
         }))
     }
 }

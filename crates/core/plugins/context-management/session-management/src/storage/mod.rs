@@ -53,6 +53,8 @@ pub enum StorageError {
     TurnConflict,
     #[error("this Session requires recovery")]
     SessionRecoveryRequired,
+    #[error("SSE source must be committed in source sequence order")]
+    SseSourceOutOfOrder,
     #[error("resource not found: {0}")]
     NotFound(String),
     #[error("storage mutex poisoned")]
@@ -91,6 +93,7 @@ pub struct SqliteStore {
     snapshot_commit_notifier: Option<Arc<snapshots::pending::SnapshotCommitNotifier>>,
     write_observer: Option<Arc<write_observation::WriteTransactionObserver>>,
     queue_limit: i64,
+    sse_snapshot_pins: Arc<Mutex<usize>>,
 }
 
 /// 追加事件后返回的 Session 序号和事件身份。
@@ -141,9 +144,12 @@ mod backup;
 mod branch_fork;
 mod checkpoints;
 mod core;
+mod custom_provider_models;
 mod device_tokens;
 mod diagnostic_export;
 mod domain;
+mod event_backlog;
+mod event_delivery;
 mod events;
 mod invocation_dispatch;
 mod memory;
@@ -168,6 +174,7 @@ mod session_deletion;
 mod session_deletion_fence;
 mod session_export;
 mod session_lifecycle;
+mod session_model_selection;
 mod session_recovery;
 mod snapshots;
 mod status_observation;
@@ -204,6 +211,7 @@ pub use checkpoints::{
 pub use core_contracts::{SessionBranchCatalog, SessionBranchEntry};
 pub use core_contracts::{SessionChange, SessionCommand, SessionTransition};
 pub use device_tokens::{NewDeviceToken, StoredDevicePrincipal};
+pub use event_backlog::{EventBacklogConfig, SqliteEventBacklog};
 pub use events::{BackupEventPosition, MAX_EVENT_HEAD_BATCH, UncoveredEventTimes};
 pub use invocation_dispatch::{
     ExternalInvocationIntent, ExternalInvocationKind, ExternalInvocationTarget,

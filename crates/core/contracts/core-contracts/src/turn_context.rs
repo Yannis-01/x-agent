@@ -1,6 +1,6 @@
 //! 执行前读取持久对话及固定的 Provider 装配。
 
-use crate::{SessionId, SubjectId, TurnId, WorkspaceId};
+use crate::{SessionId, SubjectId, TurnId, WorkspaceId, model::ModelRef};
 use std::{error::Error, fmt};
 
 #[derive(Clone, Copy)]
@@ -74,6 +74,7 @@ pub struct TurnProviderBinding {
     pub plugin_id: String,
     pub plugin_version: String,
     pub config_digest: String,
+    pub model: Option<ModelRef>,
 }
 
 pub trait TurnContextReader: Send + Sync {

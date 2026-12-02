@@ -15,7 +15,7 @@ pub(crate) use ledger::{EffectLedgerPlugin, EffectLedgerService};
 pub(crate) use worker::WorkerArtifactDriver;
 
 use crate::{ServerState, turn_runner::TurnRunnerError};
-use codeagent_plugin_agent_runtime::agent_loop::TurnMachine;
+use codeagent_plugin_agent_runtime::v1::agent_loop::TurnMachine;
 use core_contracts::TurnState;
 use std::{fs::File, io, path::Path, sync::Arc};
 
