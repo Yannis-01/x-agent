@@ -5,6 +5,7 @@ mod migration;
 mod projection;
 mod protection;
 mod schema;
+mod shape_projection;
 pub use document::merge_layer;
 pub use projection::LayerProjection;
 pub use schema::SchemaKind;

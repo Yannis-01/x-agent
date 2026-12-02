@@ -21,9 +21,6 @@ pub enum SettingsValue {
 }
 
 impl SettingsValue {
-    pub(super) fn from_serializable<T: Serialize>(value: &T) -> serde_json::Result<Self> {
-        parse_value(&serde_json::value::to_raw_value(value)?, 0)
-    }
     pub fn as_number(&self) -> Option<&SettingsNumber> {
         if let Self::Number(value) = self {
             Some(value)

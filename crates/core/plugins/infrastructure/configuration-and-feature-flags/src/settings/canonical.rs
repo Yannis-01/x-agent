@@ -1,5 +1,5 @@
 //! Content identity for settings, deliberately independent of serde's map and number formatting.
-use core_contracts::settings::{Document, SettingsValue as Value};
+use core_contracts::settings::{Document, SettingsNumber, SettingsValue as Value};
 use core_contracts::settings::{EffectiveHash, LayerHash, SettingsError};
 use sha2::{Digest, Sha256};
 
@@ -56,12 +56,47 @@ fn encode(value: &Value, out: &mut Vec<u8>) -> Result<(), SettingsError> {
             out.push(b']');
         }
         Value::String(s) => encode_string(s, out),
-        Value::Number(n) => out.extend(n.canonical().bytes()),
+        Value::Number(n) => encode_number(n, out),
         Value::Bool(true) => out.extend(b"true"),
         Value::Bool(false) => out.extend(b"false"),
         Value::Null => out.extend(b"null"),
     }
     Ok(())
+}
+
+// Preserve the existing hash vectors: use fixed notation for leading exponents -6..=20.
+fn encode_number(number: &SettingsNumber, out: &mut Vec<u8>) {
+    let (negative, digits, exponent) = number.decimal_parts();
+    let digits = digits.as_bytes();
+    if negative {
+        out.push(b'-');
+    }
+    if let Ok(k @ -6..=20) = exponent.parse::<i32>() {
+        let point = k + 1;
+        if point <= 0 {
+            out.extend_from_slice(b"0.");
+            out.extend(std::iter::repeat_n(b'0', (-point) as usize));
+            out.extend_from_slice(digits);
+        } else {
+            let point = point as usize;
+            let split = point.min(digits.len());
+            out.extend_from_slice(&digits[..split]);
+            if split < digits.len() {
+                out.push(b'.');
+                out.extend_from_slice(&digits[split..]);
+            } else {
+                out.extend(std::iter::repeat_n(b'0', point - split));
+            }
+        }
+    } else {
+        out.push(digits[0]);
+        if digits.len() > 1 {
+            out.push(b'.');
+            out.extend_from_slice(&digits[1..]);
+        }
+        out.push(b'e');
+        out.extend_from_slice(exponent.as_bytes());
+    }
 }
 
 fn encode_string(s: &str, out: &mut Vec<u8>) {

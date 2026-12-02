@@ -187,11 +187,8 @@ impl FieldCatalog {
                 value = Value::Object(Document::new());
             }
             if !private && let Some(shape) = &e.field.shape {
-                let visible = if view == OwnerView::Edit {
-                    shape.editable_value(&value)
-                } else {
-                    shape.public_value(&value)
-                };
+                let visible =
+                    super::shape_projection::project(shape, &value, view == OwnerView::Edit);
                 let Some(visible) = visible else {
                     continue;
                 };

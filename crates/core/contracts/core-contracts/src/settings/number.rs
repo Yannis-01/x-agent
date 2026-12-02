@@ -62,46 +62,15 @@ impl SettingsNumber {
         }
     }
 
-    /// Stable decimal representation used for settings hashes; large exponents stay in scientific notation.
-    pub fn canonical(&self) -> String {
+    /// Returns the sign (true for negative), significant digits, and exponent of the
+    /// leading digit. For example, -12.30 gives (true, "123", "1"). Zero is unsigned.
+    pub fn decimal_parts(&self) -> (bool, String, String) {
         let (negative, magnitude) = match self.decimal() {
-            Decimal::Zero => return "0".into(),
-            Decimal::Positive(magnitude) => (false, magnitude),
+            Decimal::Zero => return (false, "0".into(), "0".into()),
             Decimal::Negative(Reverse(magnitude)) => (true, magnitude),
+            Decimal::Positive(magnitude) => (false, magnitude),
         };
-        let mut out = if negative {
-            "-".to_owned()
-        } else {
-            String::new()
-        };
-        let digits = magnitude.digits;
-        if let Ok(k @ -6..=20) = i32::try_from(&magnitude.exponent) {
-            let point = k + 1;
-            if point <= 0 {
-                out.push_str("0.");
-                out.extend(std::iter::repeat_n('0', (-point) as usize));
-                out.push_str(&digits);
-            } else {
-                let point = point as usize;
-                let split = point.min(digits.len());
-                out.push_str(&digits[..split]);
-                if split < digits.len() {
-                    out.push('.');
-                    out.push_str(&digits[split..]);
-                } else {
-                    out.extend(std::iter::repeat_n('0', point - split));
-                }
-            }
-        } else {
-            out.push_str(&digits[..1]);
-            if digits.len() > 1 {
-                out.push('.');
-                out.push_str(&digits[1..]);
-            }
-            out.push('e');
-            out.push_str(&magnitude.exponent.to_string());
-        }
-        out
+        (negative, magnitude.digits, magnitude.exponent.to_string())
     }
 }
 

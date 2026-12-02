@@ -1,5 +1,5 @@
 use super::*;
-use core_contracts::settings::SettingsValue as Value;
+use core_contracts::settings::{SettingsValue as Value, ValueShape};
 use serde_json::json;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,7 +46,7 @@ impl FieldCatalog {
                 if parts.peek().is_none() {
                     let s = &mut parent["properties"][segment];
                     if let Some(shape) = &e.field.shape {
-                        *s = shape.public_schema(kind == SchemaKind::Layer);
+                        *s = public_schema(shape, kind);
                     } else {
                         let kind_name = match e.field.kind {
                             FieldType::Any => unreachable!("a union has a value shape"),
@@ -102,4 +102,72 @@ impl FieldCatalog {
         }
         root
     }
+}
+
+fn public_schema(shape: &ValueShape, kind: SchemaKind) -> Value {
+    let schema = schema_body(shape, kind);
+    if kind == SchemaKind::Layer && schema.as_object().is_some_and(|map| !map.is_empty()) {
+        Value::Object(
+            [(
+                "anyOf".into(),
+                Value::Array(vec![schema, json!({"type":"null"}).into()]),
+            )]
+            .into(),
+        )
+    } else {
+        schema
+    }
+}
+
+fn schema_body(shape: &ValueShape, kind: SchemaKind) -> Value {
+    // Decode directly into settings values to retain exact numeric bounds, defaults and enums.
+    let encoded = serde_json::to_vec(shape).expect("value shapes serialize");
+    let mut map: Document = serde_json::from_slice(&encoded).expect("value shapes are objects");
+    map.remove("writeOnly");
+    if shape.kind() == Some(FieldType::Object) {
+        let properties = shape
+            .properties()
+            .iter()
+            .filter(|(_, child)| !child.is_write_only())
+            .map(|(name, child)| (name.clone(), public_schema(child, kind)))
+            .collect();
+        map.insert("properties".into(), Value::Object(properties));
+        map.insert(
+            "additionalProperties".into(),
+            shape
+                .additional_properties()
+                .map(|child| public_schema(child, kind))
+                .unwrap_or(Value::Bool(kind == SchemaKind::Layer)),
+        );
+        let required: Vec<_> = shape
+            .required()
+            .iter()
+            .filter(|name| {
+                shape
+                    .properties()
+                    .get(*name)
+                    .is_some_and(|child| !child.is_write_only())
+            })
+            .cloned()
+            .map(Value::String)
+            .collect();
+        if kind == SchemaKind::Layer || required.is_empty() {
+            map.remove("required");
+        } else {
+            map.insert("required".into(), Value::Array(required));
+        }
+    }
+    if let Some(item) = shape.items() {
+        // Each array element must satisfy its full item declaration, even in a single layer.
+        map.insert("items".into(), public_schema(item, SchemaKind::Effective));
+    }
+    if !shape.any_of().is_empty() {
+        let branches = shape
+            .any_of()
+            .iter()
+            .map(|branch| schema_body(branch, kind))
+            .collect();
+        map.insert("anyOf".into(), Value::Array(branches));
+    }
+    Value::Object(map)
 }
