@@ -145,7 +145,7 @@ Core 启动时预热磁盘缓存。有 FlagHub 项目密钥及后台地址时，
 
 登录域的账号定向、账号令牌兼容和账号变化后的刷新留待身份域契约就绪后接入。TUI 和无界面客户端的本地开关实例、会话属性采集、启动与退出生命周期及跨进程缓存验收留待后续交付。
 
-入口通过 `FlagHubSdk` 绑定独立的团队仓 FlagHubSDK。根 `Cargo.toml` 固定 `ssh://git@gitcode.com/rit-cac/CodeAgent-Flaghub-SDK.git` 的发布标签 `v0.1.4`，`Cargo.lock` 记录标签解析到的提交。升级 SDK 时更新发布标签和锁文件。开发和 CI 使用的 SSH 身份需要对 SDK 仓有读权限。GitHub Actions 可以通过 `FLAGHUB_SSH_KEY` 加载单独的只读密钥。与两份详细设计的逐项对照见 [特性开关契约对照](feature-flags-contract-audit.md)。
+入口通过 `FlagHubSdk` 绑定独立的团队仓 FlagHubSDK。根 `Cargo.toml` 固定 `ssh://git@gitcode.com/rit-cac/CodeAgent-Flaghub-SDK.git` 的发布标签 `v0.1.4`，`Cargo.lock` 记录标签解析到的提交。升级 SDK 时更新发布标签和锁文件。开发和 CI 使用的 SSH 身份需要对 SDK 仓有读权限。GitHub Actions 可以通过 `FLAGHUB_SSH_KEY` 加载单独的只读密钥。
 
 Profile 管理响应的 Rust DTO 由 `core-wire::profile` 定义，服务端和 SDK 共用这些类型。SDK 继续从原公开路径导出已有的响应类型。
 
