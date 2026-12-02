@@ -34,6 +34,19 @@ test("回执丢失后，旧拒绝和无关联冲突继续核对原提交", async
     assert.notEqual(sent[8].idempotency_key, sent[0].idempotency_key);
 });
 
+test("promptAsync 只发送 prompt 与 request_id，回执按 submission_id 使用", async () => {
+    const sent = [];
+    const receipt = { session_id: "s", submission_id: "submission-1", instance_id: "instance-1",
+        state: "started", run_id: "run-1" };
+    const api = new ApiClient("local", async (path, options) => {
+        sent.push([path, JSON.parse(options.body)]);
+        return Response.json(receipt, { status: 202 });
+    });
+    const result = await api.submitPrompt("s", "输入", { request_id: "request-1", idempotency_key: "unused" });
+    assert.deepEqual(result, receipt);
+    assert.deepEqual(sent, [["/api/v1/sessions/s/promptAsync", { prompt: "输入", request_id: "request-1" }]]);
+});
+
 test("已回显原请求的明确键冲突释放原标识，下次提交使用新键", async () => {
     const sent = [];
     const api = new ApiClient("local", async (_, options) => {

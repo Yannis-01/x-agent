@@ -69,7 +69,7 @@ async fn manual_health_reports_only_registered_checks_under_real_authentication(
     assert_eq!(
         status["observations"]["cordis"],
         serde_json::json!({
-            "active_fibers": 42,
+            "active_fibers": 45,
             "pending_fibers": 0,
             "transitioning_fibers": 0,
             "unavailable_fibers": 0

@@ -15,7 +15,7 @@ use codeagent_plugin_session_management::storage::{SessionDeletionFence, SqliteS
 use std::{
     fs::{self, File},
     io,
-    net::{SocketAddr, TcpListener},
+    net::SocketAddr,
     path::Path,
     sync::Arc,
     time::Instant,
@@ -28,7 +28,7 @@ pub(super) struct StartupStorage {
     pub(super) instance_lock: File,
     pub(super) status_file: StatusFile,
     pub(super) plugin_inventory: Option<InstalledPluginInventory>,
-    pub(super) listener: TcpListener,
+    pub(super) http_plugin: codeagent_plugin_http_server::HttpServerPlugin,
     pub(super) deletion_fence: SessionDeletionFence,
     pub(super) builtin_reattachment: Option<PendingReattachment>,
 }
@@ -55,11 +55,7 @@ impl StartupStorage {
             .inspect_err(|_| {
                 report_status(&status_file, ReasonCode::BuiltinPersistenceUnavailable)
             })?;
-        let listener = TcpListener::bind(addr)
-            .and_then(|listener| {
-                listener.set_nonblocking(true)?;
-                Ok(listener)
-            })
+        let http_plugin = codeagent_plugin_http_server::HttpServerPlugin::bind(addr)
             .inspect_err(|_| report_status(&status_file, ReasonCode::ListenerUnavailable))?;
         let plugin_inventory = package_trust
             .map(|trust| InstalledPluginInventory::open(data_dir, trust))
@@ -150,7 +146,7 @@ impl StartupStorage {
             instance_lock,
             status_file,
             plugin_inventory,
-            listener,
+            http_plugin,
             deletion_fence,
             builtin_reattachment,
         })

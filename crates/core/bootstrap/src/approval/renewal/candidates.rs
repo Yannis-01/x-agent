@@ -8,7 +8,7 @@ use axum::{
     http::{HeaderMap, header},
     response::{IntoResponse, Response},
 };
-use codeagent_plugin_agent_runtime::agent_loop::{TurnCheckpoint, WaitingCheckpointBinding};
+use codeagent_plugin_agent_runtime::v1::agent_loop::{TurnCheckpoint, WaitingCheckpointBinding};
 use serde::Deserialize;
 
 pub(crate) const PATH: &str = "/api/v1/approvals/renewal-candidates";

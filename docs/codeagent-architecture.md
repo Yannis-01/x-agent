@@ -4,7 +4,7 @@
 
 [CodeAgentDesign 设计规格](https://atomgit.com/rit-cac/CodeAgentDesign/blob/main/arch_spec/CodeAgent%E6%9E%B6%E6%9E%84%E8%AE%BE%E8%AE%A1%E8%AF%B4%E6%98%8E%E4%B9%A6.md) · [迁移前版本](https://atomgit.com/rit-cac/CodeAgentCore/blob/717d0a294cf757ef6a6044cc0afd429ab90cdf31/docs/codeagent-architecture.md)
 
-执行职责、数据归属、仓库与模块边界及部署场景分别见设计仓的逻辑、代码和进程视图。旧文档的主题、现行章节及需要按版本解释的实现细节见[设计内容对照](detailed-design-index.md#设计内容对照)。
+执行职责、数据归属、仓库与模块边界及部署场景分别见设计仓的逻辑、开发和运行视图。旧文档的主题、现行章节及需要按版本解释的实现细节见[设计内容对照](detailed-design-index.md#设计内容对照)。
 
 ## 客户端与事件
 

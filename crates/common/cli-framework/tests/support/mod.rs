@@ -235,11 +235,14 @@ impl Fixture {
         cli_framework::Output::new(self.stdout.clone(), self.stderr.clone())
     }
     pub async fn start(&mut self) {
+        self.start_with_before_execute_exemptions(&[]).await;
+    }
+    pub async fn start_with_before_execute_exemptions(&mut self, ids: &'static [&'static str]) {
         let cli = self
             .root
             .plugin(
                 cli_framework::CliPlugin,
-                cli_framework::CliConfig::new(self.output()),
+                cli_framework::CliConfig::new(self.output()).with_before_execute_exemptions(ids),
             )
             .await
             .unwrap();
@@ -247,6 +250,7 @@ impl Fixture {
         let specs = vec![
             inspect(),
             root_help(),
+            CommandSpec::flag("test.version", &["--version", "-V"], "Show version").as_version(),
             CommandSpec::flag("test.object", &["--object"], "Return object"),
             CommandSpec::flag("test.array", &["--array"], "Return array"),
         ];

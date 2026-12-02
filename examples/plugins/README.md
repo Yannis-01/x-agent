@@ -4,6 +4,8 @@
 
 ```text
 examples/plugins/
+├── http/                    # 自定义 HTTP 路由与 SDK 错误
+│   └── custom-route/
 ├── lifecycle/               # Cordis 生命周期：Service 与事件监听
 │   ├── hello/               # 发布、查找和撤回 Service
 │   └── events/              # 注册、发送和撤回事件监听
@@ -13,6 +15,7 @@ examples/plugins/
         └── guest/           # 独立来宾 crate 和 WIT 接口
 ```
 
+- [自定义 HTTP 接口](http/custom-route/README.md)：注册版本化路径、返回标准 SDK 错误、验证卸载后路由撤销。
 - [生命周期模块](lifecycle/README.md)：从注册到卸载，了解服务和监听器如何随插件代次撤回。
 - [工具模块](tools/README.md)：对照本地工具注册与第三方签名工具，选择适合你的开发路线。
 

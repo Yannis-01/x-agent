@@ -1,0 +1,17 @@
+mod permission_list;
+pub use permission_list::PERMISSION_LIST;
+mod permission_reply;
+pub use permission_reply::PERMISSION_REPLY;
+mod permission_rules_list;
+pub use permission_rules_list::PERMISSION_RULES_LIST;
+mod permission_rules_add;
+pub use permission_rules_add::PERMISSION_RULES_ADD;
+mod permission_rules_delete;
+pub use permission_rules_delete::PERMISSION_RULES_DELETE;
+pub const CONTRACTS: &[&crate::Contract] = &[
+    &PERMISSION_LIST,
+    &PERMISSION_REPLY,
+    &PERMISSION_RULES_LIST,
+    &PERMISSION_RULES_ADD,
+    &PERMISSION_RULES_DELETE,
+];

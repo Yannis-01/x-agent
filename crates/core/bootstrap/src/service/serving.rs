@@ -19,15 +19,22 @@ use super::{
     worker_startup,
 };
 use crate::{ServerState, router_with_transport};
-use axum::{Extension, middleware};
-use codeagent_plugin_agent_runtime::agent_loop::{KernelModelProvider, KernelTextGateway};
+use axum::Extension;
+use codeagent_plugin_agent_runtime::v1::agent_loop::{KernelModelProvider, KernelTextGateway};
+use codeagent_plugin_cac_llm::{CacLlmPlugin, CatalogConfig, CatalogPlugin};
+use codeagent_plugin_model_custom::{
+    CustomModelConfig, CustomModelPlugin, CustomModelPluginConfig, CustomModels,
+};
+use codeagent_plugin_model_providers::HttpsModelGateway;
+use codeagent_plugin_model_selection::{ModelSelectionPlugin, SelectionConfig};
+use core_services::base::{LlmRuntime, ModelSelector};
 use std::{
     future::Future,
     io,
     sync::Arc,
     time::{Duration, Instant},
 };
-use tokio::{net::TcpListener, sync::watch};
+use tokio::sync::watch;
 
 /// 接纳新 Turn 时只使用仍在线的 Provider 身份，确保持久记录与执行代次一致。
 pub(super) fn bind_static_provider_admission<P>(
@@ -50,7 +57,154 @@ pub(super) fn bind_static_provider_admission<P>(
     }
 }
 
+struct MaintenanceStartup {
+    operator_store: Option<super::SqliteStore>,
+    paused_on_start: bool,
+    deferred_settlement: Option<super::startup_resources::StartupSettlement>,
+    maintenance_dispatch: Option<crate::scheduler::MaintenanceDispatch>,
+    startup_drain: Option<tokio::sync::oneshot::Receiver<io::Result<()>>>,
+}
+
+struct ServingServices {
+    storage_watch: Option<Arc<runtime_maintenance::PrimaryWatchService>>,
+    desktop_delivery: Option<Arc<desktop_delivery::DesktopDeliveryService>>,
+    credential_jobs: Option<Arc<CredentialJobsService>>,
+    wasi_health: Option<Arc<plugin_supervision::WasiHealthService>>,
+    worker_supervision: Option<Arc<plugin_supervision::WorkerSupervisionService>>,
+    scheduler: Option<Arc<SchedulerService>>,
+    background: access::detached_writes::DetachedWrites,
+}
+
 impl LocalService {
+    /// 运行已配置的模型目录，同一调度器按持久绑定选择每个 Turn 的 Provider。
+    pub async fn serve_with_model_catalog<P, G>(
+        mut self,
+        config: CatalogConfig<P>,
+        gateway: G,
+        stop: impl Future<Output = ()> + Send + 'static,
+    ) -> io::Result<()>
+    where
+        P: KernelModelProvider + 'static,
+        G: KernelTextGateway + 'static,
+    {
+        if self.maintenance {
+            return self.serve(stop, None).await;
+        }
+        self.require_no_wasi_routes()?;
+        let catalog = match self
+            .runtime
+            .mount_service::<_, LlmRuntime>(CatalogPlugin::default(), config)
+            .await
+        {
+            Ok(service) => service,
+            Err(error) => {
+                self.abort_startup(ReasonCode::RuntimeUnavailable).await;
+                return Err(error);
+            }
+        };
+        Box::pin(self.serve_with_registered_models(catalog, gateway, stop)).await
+    }
+
+    /// 装配 Custom 插件的网关和存储，挂载模型服务并启动调度。
+    pub async fn serve_with_custom_models<G: KernelTextGateway + 'static>(
+        mut self,
+        config: CustomModelConfig,
+        gateway: G,
+        stop: impl Future<Output = ()> + Send + 'static,
+    ) -> io::Result<()> {
+        if self.maintenance {
+            return self.serve(stop, None).await;
+        }
+        self.require_no_wasi_routes()?;
+        let Some(store) = self.state.storage.clone() else {
+            self.abort_startup(ReasonCode::RuntimeUnavailable).await;
+            return Err(io::Error::other(
+                "custom model discovery requires session storage",
+            ));
+        };
+        let default_model = config.default_model().clone();
+        let custom = match CustomModelPluginConfig::with_discovery(
+            config,
+            Arc::new(store),
+            |base_url, bearer| Ok(Arc::new(HttpsModelGateway::new(base_url, bearer)?)),
+        ) {
+            Ok(custom) => custom,
+            Err(error) => {
+                self.abort_startup(ReasonCode::InvalidConfiguration).await;
+                return Err(error);
+            }
+        };
+        let catalog = match self
+            .runtime
+            .mount_service::<_, LlmRuntime>(CacLlmPlugin, default_model)
+            .await
+        {
+            Ok(service) => service,
+            Err(error) => {
+                self.abort_startup(ReasonCode::RuntimeUnavailable).await;
+                return Err(error);
+            }
+        };
+        let models = match self
+            .runtime
+            .mount_service::<_, CustomModels>(CustomModelPlugin, custom)
+            .await
+        {
+            Ok(models) => models,
+            Err(error) => {
+                self.abort_startup(ReasonCode::InvalidConfiguration).await;
+                return Err(error);
+            }
+        };
+        self.state.active_custom_models = Some(models);
+        Box::pin(self.serve_with_registered_models(catalog, gateway, stop)).await
+    }
+
+    async fn serve_with_registered_models<G: KernelTextGateway + 'static>(
+        mut self,
+        catalog: Arc<LlmRuntime>,
+        gateway: G,
+        stop: impl Future<Output = ()> + Send + 'static,
+    ) -> io::Result<()> {
+        let Some(store) = self.state.storage.clone() else {
+            self.abort_startup(ReasonCode::RuntimeUnavailable).await;
+            return Err(io::Error::other("model selection requires session storage"));
+        };
+        let selector = match self
+            .runtime
+            .mount_service::<_, ModelSelector>(
+                ModelSelectionPlugin,
+                SelectionConfig::new(Arc::new(store), catalog.clone()),
+            )
+            .await
+        {
+            Ok(service) => service,
+            Err(error) => {
+                self.abort_startup(ReasonCode::RuntimeUnavailable).await;
+                return Err(error);
+            }
+        };
+        let gateway = self.bind_tool_gateway(gateway).await?;
+        let settings = crate::scheduler::SchedulerSettings::from(&self.runtime_profile);
+        let checkpoint_key = self.checkpoint_key.take();
+        self.state.bind_model_catalog(catalog.clone());
+        self.state.bind_model_selector(selector);
+        self.serve(
+            stop,
+            Some(Box::new(move |state, signal| {
+                Box::pin(crate::scheduler::run_model_catalog(
+                    state,
+                    catalog,
+                    gateway,
+                    settings,
+                    checkpoint_key,
+                    signal,
+                ))
+            })),
+        )
+        .await
+    }
+
     /// 停止接收新请求，结束长连接并等待已经接收的请求完成。
     pub async fn serve_until(
         self,
@@ -147,100 +301,47 @@ impl LocalService {
     }
 
     /// 按挂载、接纳、排空的顺序运行；任何写入任务均在释放实例租约前完成或停止接纳。
-    async fn serve_inner(
-        mut self,
-        stop: impl Future<Output = ()> + Send + 'static,
-        start_scheduler: Option<LaunchScheduler>,
+    async fn mount_http_services(
+        runtime: &mut super::builtin_runtime::BuiltinRuntime,
     ) -> io::Result<()> {
-        let launcher_renewal_started = Instant::now();
-        let edge = self
-            .runtime
-            .service::<edge_plugin::EdgeService>()
-            .map_err(io::Error::other)?;
-        let snapshots = self.snapshot_capture()?;
-        let operator_store = self.state.storage.clone().filter(|_| !self.maintenance);
-        let operator_state =
-            operator_maintenance::startup_state(operator_store.clone(), self.instance_lock.clone())
-                .await?;
-        let paused_on_start = operator_state.is_some_and(|state| {
-            state.phase
-                != codeagent_plugin_session_management::storage::OperatorMaintenancePhase::Ready
-        });
-        let deferred_settlement = if paused_on_start {
-            self.startup_settlement()
-        } else {
-            None
-        };
-        let maintenance_dispatch =
-            operator_state.map(|_| crate::scheduler::MaintenanceDispatch::new());
-        // 监听前登记恢复停写，重启后的调度器从第一个循环起就能读到排空请求。
-        let startup_drain = if paused_on_start {
-            maintenance_dispatch
-                .as_ref()
-                .map(crate::scheduler::MaintenanceDispatch::begin_drain)
-                .transpose()?
-        } else {
-            None
-        };
-        self.state.maintenance_dispatch = maintenance_dispatch.clone();
-        let mut plugin_admins = plugin_admin_runtime::PluginAdminRegistry::default();
-        let fixed_worker_health = self
-            .installed_worker
-            .as_ref()
-            .map(worker_startup::InstalledWorkerRuntime::health_observation);
-        if let Some(admin) = &self.plugin_admin {
-            plugin_admins.register(admin.clone())?;
-        }
-        if let Some(wasi) = &self.wasi_online {
-            for admin in wasi.admins() {
-                plugin_admins.register(admin.clone())?;
-            }
-        }
-        let (stop_primary, primary_signal) = watch::channel(false);
-        let file_jobs = if operator_store.is_some() {
-            Some(
-                self.runtime
-                    .mount_service::<_, FileMaintenanceService>(
-                        FileMaintenancePlugin,
-                        primary_signal.clone(),
-                    )
-                    .await?,
+        let primitive = runtime
+            .mount_service::<_, core_services::CorePrimitivesService>(
+                codeagent_plugin_core_primitives::CorePrimitivesPlugin,
+                agent_runtime_activity::DetachedWrites::default(),
             )
-        } else {
-            None
-        };
-        let (shutdown, signal) = watch::channel(false);
-        let stop_on_drop = shutdown::StopOnDrop(shutdown.clone());
-        let primary_stop_on_drop = shutdown::StopOnDrop(stop_primary.clone());
-        let release_available = self.release_query.is_some();
-        if release_available {
-            let restored = match self.pre_ready_status.take() {
-                Some(previous) => self.status_file.restore(&previous),
-                None => self.status_file.clear(),
-            };
-            if let Err(error) = restored {
-                tracing::warn!(kind = ?error.kind(), "could not restore startup history before mounting update routes");
-            }
-        }
-        let release_routes = match super::releases::routes(
-            &mut self.runtime,
-            self.release_query.take(),
-            self.authenticated_user_profile.take(),
-            shutdown.clone(),
-        )
-        .await
-        {
-            Ok(routes) => routes,
-            Err(error) => {
-                self.abort_startup(ReasonCode::RuntimeUnavailable).await;
-                return Err(error);
-            }
-        };
-        if release_available {
-            report_status(&self.status_file, self.startup_reason);
-        }
-        let (publish_notice, notices) =
-            maintenance_notice::MaintenanceNotices::channel(self.maintenance_notice.take());
+            .await?;
+        runtime.bind_primitives(primitive);
+        let debug_scope = runtime.health_observer();
+        runtime
+            .mount_service::<_, core_services::PluginFrameworkService>(
+                codeagent_plugin_plugin_framework::PluginFrameworkPlugin,
+                debug_scope,
+            )
+            .await?;
+        runtime
+            .mount_service::<_, core_services::DebugSessionsService>(
+                codeagent_plugin_debug_sessions::DebugSessionsPlugin,
+                (),
+            )
+            .await?;
+        runtime
+            .mount_service::<_, core_services::CliCommandsService>(
+                codeagent_plugin_cli_integration::CliIntegrationPlugin,
+                (),
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn mount_serving_services(
+        &mut self,
+        signal: &watch::Receiver<bool>,
+        primary_signal: &watch::Receiver<bool>,
+        stop_primary: &watch::Sender<bool>,
+        publish_notice: watch::Sender<Option<maintenance_notice::MaintenanceNotice>>,
+        paused_on_start: bool,
+        start_scheduler: Option<LaunchScheduler>,
+    ) -> io::Result<ServingServices> {
         let storage_watch = if !self.maintenance && self.state.storage.is_some() {
             Some(
                 self.runtime
@@ -346,6 +447,159 @@ impl LocalService {
         } else {
             None
         };
+        Ok(ServingServices {
+            storage_watch,
+            desktop_delivery,
+            credential_jobs,
+            wasi_health,
+            worker_supervision,
+            scheduler,
+            background,
+        })
+    }
+
+    async fn prepare_maintenance_startup(&mut self) -> io::Result<MaintenanceStartup> {
+        let operator_store = self.state.storage.clone().filter(|_| !self.maintenance);
+        let operator_state =
+            operator_maintenance::startup_state(operator_store.clone(), self.instance_lock.clone())
+                .await?;
+        let paused_on_start = operator_state.is_some_and(|state| {
+            state.phase
+                != codeagent_plugin_session_management::storage::OperatorMaintenancePhase::Ready
+        });
+        let deferred_settlement = if paused_on_start {
+            self.startup_settlement()
+        } else {
+            None
+        };
+        let maintenance_dispatch =
+            operator_state.map(|_| crate::scheduler::MaintenanceDispatch::new());
+        // 监听前登记恢复停写，重启后的调度器从第一个循环起就能读到排空请求。
+        let startup_drain = if paused_on_start {
+            maintenance_dispatch
+                .as_ref()
+                .map(crate::scheduler::MaintenanceDispatch::begin_drain)
+                .transpose()?
+        } else {
+            None
+        };
+        self.state.maintenance_dispatch = maintenance_dispatch.clone();
+        Ok(MaintenanceStartup {
+            operator_store,
+            paused_on_start,
+            deferred_settlement,
+            maintenance_dispatch,
+            startup_drain,
+        })
+    }
+
+    fn serving_plugin_admins(
+        &self,
+    ) -> io::Result<(
+        plugin_admin_runtime::PluginAdminRegistry,
+        Option<super::worker_health::FixedWorkerHealth>,
+    )> {
+        let mut plugin_admins = plugin_admin_runtime::PluginAdminRegistry::default();
+        let fixed_worker_health = self
+            .installed_worker
+            .as_ref()
+            .map(worker_startup::InstalledWorkerRuntime::health_observation);
+        if let Some(admin) = &self.plugin_admin {
+            plugin_admins.register(admin.clone())?;
+        }
+        if let Some(wasi) = &self.wasi_online {
+            for admin in wasi.admins() {
+                plugin_admins.register(admin.clone())?;
+            }
+        }
+        Ok((plugin_admins, fixed_worker_health))
+    }
+
+    async fn mount_file_jobs(
+        &mut self,
+        enabled: bool,
+        stop: &watch::Receiver<bool>,
+    ) -> io::Result<Option<Arc<FileMaintenanceService>>> {
+        if enabled {
+            self.runtime
+                .mount_service::<_, FileMaintenanceService>(FileMaintenancePlugin, stop.clone())
+                .await
+                .map(Some)
+        } else {
+            Ok(None)
+        }
+    }
+
+    async fn serve_inner(
+        mut self,
+        stop: impl Future<Output = ()> + Send + 'static,
+        start_scheduler: Option<LaunchScheduler>,
+    ) -> io::Result<()> {
+        let startup_directory = std::env::current_dir().ok().map(Arc::from);
+        let launcher_renewal_started = Instant::now();
+        let snapshots = self.snapshot_capture()?;
+        let MaintenanceStartup {
+            operator_store,
+            paused_on_start,
+            deferred_settlement,
+            maintenance_dispatch,
+            startup_drain,
+        } = self.prepare_maintenance_startup().await?;
+        let (plugin_admins, fixed_worker_health) = self.serving_plugin_admins()?;
+        let (stop_primary, primary_signal) = watch::channel(false);
+        let file_jobs = self
+            .mount_file_jobs(operator_store.is_some(), &primary_signal)
+            .await?;
+        let (shutdown, signal) = watch::channel(false);
+        let stop_on_drop = shutdown::StopOnDrop(shutdown.clone());
+        let primary_stop_on_drop = shutdown::StopOnDrop(stop_primary.clone());
+        let release_available = self.release_query.is_some();
+        if release_available {
+            let restored = match self.pre_ready_status.take() {
+                Some(previous) => self.status_file.restore(&previous),
+                None => self.status_file.clear(),
+            };
+            if let Err(error) = restored {
+                tracing::warn!(kind = ?error.kind(), "could not restore startup history before mounting update routes");
+            }
+        }
+        let release_routes = match super::releases::routes(
+            &mut self.runtime,
+            self.release_query.take(),
+            self.authenticated_user_profile.take(),
+            shutdown.clone(),
+        )
+        .await
+        {
+            Ok(routes) => routes,
+            Err(error) => {
+                self.abort_startup(ReasonCode::RuntimeUnavailable).await;
+                return Err(error);
+            }
+        };
+        if release_available {
+            report_status(&self.status_file, self.startup_reason);
+        }
+        let (publish_notice, notices) =
+            maintenance_notice::MaintenanceNotices::channel(self.maintenance_notice.take());
+        let ServingServices {
+            storage_watch,
+            desktop_delivery,
+            credential_jobs,
+            wasi_health,
+            worker_supervision,
+            scheduler,
+            background,
+        } = self
+            .mount_serving_services(
+                &signal,
+                &primary_signal,
+                &stop_primary,
+                publish_notice,
+                paused_on_start,
+                start_scheduler,
+            )
+            .await?;
         let health_check = manual_health::Context::for_service(
             &self,
             plugin_admins.clone(),
@@ -360,27 +614,14 @@ impl LocalService {
         );
         let diagnostics_available = diagnostics.availability();
         let address = self.local_addr()?;
-        let (listener, listener_lease) = if self.managed_plugin_emergency_publisher.is_some()
-            || !self.launcher_credential_renewals.is_empty()
-        {
-            let socket = self.listener.into_std()?;
-            let lease = Arc::new(socket.try_clone()?);
-            (TcpListener::from_std(socket)?, Some(lease))
-        } else {
-            (self.listener, None)
-        };
-        let emergency_publisher = self
-            .managed_plugin_emergency_publisher
-            .zip(listener_lease.clone())
-            .map(
-                |(publish, lease)| -> Arc<scoped_operator_token::PublishOperatorToken> {
-                    Arc::new(move |address, value, expiry| {
-                        // 阻塞发布结束前，同一监听地址仍由原实例持有。
-                        let _lease = &lease;
-                        publish(address, value, expiry)
-                    })
-                },
-            );
+        let PreparedListener {
+            listener_lease,
+            emergency_publisher,
+        } = prepare_listener(
+            &self.http,
+            self.managed_plugin_emergency_publisher,
+            !self.launcher_credential_renewals.is_empty(),
+        )?;
         let maintenance_credentials = self.managed_maintenance_credentials.then(|| {
             maintenance_credentials::MaintenanceCredentials::new(
                 address,
@@ -481,355 +722,738 @@ impl LocalService {
         } else {
             None
         };
-        let store = self.state.storage.clone();
-        let snapshot_checks = snapshots
-            .clone()
-            .zip(file_jobs.as_ref())
-            .map(|(snapshots, jobs)| {
-                jobs.start(|signal| {
-                    snapshot_worker::start(
-                        snapshots,
-                        self.snapshot_wake.clone(),
-                        signal,
-                        self.instance_lock.clone(),
-                        background.clone(),
-                    )
-                })
-            })
-            .transpose()?;
-        let desktop_task = desktop_delivery
-            .map(|delivery| {
-                let inbox = self
-                    .state
-                    .notification_inbox()
-                    .filter(|_| !self.maintenance);
-                let notices = notices.clone();
-                let notice: crate::desktop_notifications::MaintenanceSource = Arc::new(move || {
-                    notices
-                        .current()
-                        .map_or(Ok(None), |notice| notice.pending())
-                });
-                delivery.start(
-                    self.data_dir.clone(),
-                    inbox,
-                    Some(notice),
-                    self.instance_lock.clone(),
-                )
-            })
-            .transpose()?;
-        let audit_retention = store
-            .clone()
-            .zip(file_jobs.as_ref())
-            .map(|(store, jobs)| {
-                jobs.start(|signal| {
-                    audit_retention::spawn(
-                        store,
-                        signal,
-                        self.instance_lock.clone(),
-                        background.clone(),
-                    )
-                })
-            })
-            .transpose()?;
-        let model_credential_cleanup = self
-            .state
-            .model_credentials
-            .clone()
-            .zip(credential_jobs.as_ref())
-            .map(|(credentials, jobs)| jobs.start_model_cleanup(credentials, background.clone()))
-            .transpose()?;
-        let model_credential_routes = model_credentials::routes(self.state.clone());
-        let credential_revocation_routes = credential_revocation::routes(self.state.clone());
-        let plugin_emergency_routes =
-            plugin_emergency::routes(store.clone().filter(|_| !self.maintenance));
-        let local_routes = axum::Router::new()
-            .route(
-                stop_control::PATH,
-                axum::routing::post(stop_control::request)
-                    .layer(axum::extract::DefaultBodyLimit::max(128)),
-            )
-            .route(
-                manual_backup::PATH,
-                axum::routing::post(manual_backup::create)
-                    .layer(axum::extract::DefaultBodyLimit::max(2048)),
-            )
-            .route(
-                "/api/v1/sessions/{session_id}/backup",
-                axum::routing::get(backup_status::get_session_backup),
-            )
-            .with_state(self.state.clone());
+        let BackgroundTasks {
+            store,
+            snapshot_checks,
+            desktop_task,
+            audit_retention,
+            model_credential_cleanup,
+        } = start_background_tasks(
+            BackgroundTaskContext {
+                state: &self.state,
+                maintenance: self.maintenance,
+                data_dir: &self.data_dir,
+                instance_lock: &self.instance_lock,
+                snapshot_wake: &self.snapshot_wake,
+            },
+            snapshots.as_ref(),
+            file_jobs.as_deref(),
+            desktop_delivery.as_deref(),
+            credential_jobs.as_deref(),
+            &notices,
+            &background,
+        )?;
         // 在移动 ServerState 到路由前复核重挂接目标，失败时跳过业务接纳。
-        let reattachment_readiness = match &self.builtin_reattachment {
-            Some(pending) => {
-                critical_services::verify_reattachment_target(
-                    &self.runtime,
-                    &self.state,
-                    pending.target(),
-                )
-                .await
-            }
-            None => Ok(()),
-        };
-        let primitive = self
-            .runtime
-            .mount_service::<_, core_services::CorePrimitivesService>(
-                codeagent_plugin_core_primitives::CorePrimitivesPlugin,
-                agent_runtime_activity::DetachedWrites::default(),
-            )
-            .await?;
-        self.runtime.bind_primitives(primitive);
-        let debug_scope = self.runtime.health_observer();
-        self.runtime
-            .mount_service::<_, core_services::PluginFrameworkService>(
-                codeagent_plugin_plugin_framework::PluginFrameworkPlugin,
-                debug_scope,
-            )
-            .await?;
-        self.runtime
-            .mount_service::<_, core_services::DebugSessionsService>(
-                codeagent_plugin_debug_sessions::DebugSessionsPlugin,
-                (),
-            )
-            .await?;
-        self.runtime
-            .mount_service::<_, core_services::CliCommandsService>(
-                codeagent_plugin_cli_integration::CliIntegrationPlugin,
-                (),
-            )
-            .await?;
-        // Axum 从外向内执行后挂载的中间件。观测包住访问检查，访问检查先于业务处理器。
-        let mut app = router_with_transport(self.state, self.transport)
-            .merge(local_routes)
-            .merge(release_routes)
-            .merge(diagnostics::routes())
-            .merge(manual_health::routes())
-            .merge(operator_maintenance::routes())
-            .merge(credential_revocation_routes)
-            .merge(plugin_emergency_routes)
-            .merge(ui::router())
-            .merge(hot_profile::routes())
-            .merge(model_credential_routes)
-            .layer(Extension(self.runtime.health_observer()))
-            .layer(Extension(
-                crate::observability::event_connections::EventBacklog::default(),
-            ))
-            .layer(Extension(health_check))
-            .layer(Extension(ShutdownSignal(signal.clone())))
-            .layer(Extension(crate::session_deletion::ManagedData(
-                self.data_dir.clone(),
-            )))
-            .layer(Extension(stop_control::StopControl(shutdown.clone())))
-            .layer(Extension(self.deletion_fence))
-            .layer(Extension(manual_backup))
-            .layer(Extension(session_exports))
-            .layer(Extension(diagnostics))
-            .layer(middleware::from_fn_with_state(access, access::check))
-            .layer(middleware::from_fn_with_state(
+        let reattachment_readiness = prepare_http_services(
+            &mut self.runtime,
+            &self.state,
+            self.builtin_reattachment.as_ref(),
+        )
+        .await?;
+        let sdk_ready_token = self.sdk_ready.then(|| {
+            self.state
+                .auth_token
+                .clone()
+                .map(zeroize::Zeroizing::new)
+                .ok_or_else(|| io::Error::other("SDK server requires a launcher credential"))
+        });
+        let mut app = build_router(
+            RouterContext {
+                state: self.state,
+                transport: self.transport,
+                release_routes,
+                sdk_ready: self.sdk_ready,
+                resident: self.resident_sdk,
+                plugin_http: self.http.clone(),
+                edge: self
+                    .runtime
+                    .service::<edge_plugin::EdgeService>()
+                    .map_err(io::Error::other)?,
+                data_dir: self.data_dir.clone(),
+                deletion_fence: self.deletion_fence,
+                plugin_inventory: self.plugin_inventory,
+                hot_profile: self.hot_profile,
+                desktop_notifications: self.desktop_notifications,
+                wasi_online: self.wasi_online,
+                health_check,
+                signal: signal.clone(),
+                shutdown: shutdown.clone(),
+                manual_backup,
+                session_exports,
+                diagnostics,
+                startup_directory,
+                access,
                 diagnostic_metrics,
-                diagnostics::metrics::observe,
-            ))
-            .layer(middleware::from_fn(crate::observability::observe_request));
+                operator_control,
+                diagnostics_available,
+                notices,
+                plugin_admins,
+                fixed_worker_health,
+                maintenance: self.maintenance,
+            },
+            self.runtime.health_observer(),
+        );
+        let reattachment = complete_listener_startup(
+            ListenerRecovery {
+                data_dir: &self.data_dir,
+                instance_lock: &self.instance_lock,
+                status_file: &self.status_file,
+                backup_status: &mut self.backup_status,
+                recovery_started: self.verified_backup_recovery_started,
+                pending: self.builtin_reattachment.take(),
+                reattachment_readiness,
+                store: store.clone(),
+            },
+            &mut serving_stop,
+        )
+        .await;
+        let reattachment_incomplete = !matches!(&reattachment, Ok(true));
         if release_available {
             app = app.layer(Extension(super::releases::Available));
         }
-        if let Some(operator_control) = operator_control {
-            app = app.layer(Extension(operator_control));
-        }
-        if let Some(inventory) = self.plugin_inventory {
-            app = app.layer(Extension(inventory));
-        }
-        if let Some(available) = diagnostics_available {
-            app = app.layer(Extension(available));
-        }
-        if let Some(profile) = self.hot_profile {
-            app = app.layer(Extension(profile));
-        }
-        app = app.layer(Extension(notices));
-        if self.desktop_notifications {
-            app = app.layer(Extension(crate::DesktopDeliveryDirectory(
-                self.data_dir.clone(),
-            )));
-        }
-        if !plugin_admins.is_empty() {
-            app = app.layer(Extension(plugin_admins));
-        }
-        if let Some(health) = fixed_worker_health {
-            app = app.layer(Extension(health));
-        }
-        if let Some(wasi) = self.wasi_online {
-            app = app.layer(Extension(wasi));
-        }
-        // 监听端口已绑定，恢复路由也已装配。此时记录只读维护可用的耗时。
-        self.backup_status.last_recovery = backup_timing::observe(
-            &self.data_dir,
-            self.verified_backup_recovery_started,
-            self.instance_lock.clone(),
-        )
-        .await;
-        let reattachment = if let Some(pending) = self.builtin_reattachment.take() {
-            let result = match reattachment_readiness {
-                Ok(()) => {
-                    builtin_reattachment::finish_startup(
-                        pending,
-                        store.clone(),
-                        self.data_dir.clone(),
-                        self.backup_status.clone(),
-                        self.instance_lock.clone(),
-                        &mut serving_stop,
-                    )
-                    .await
-                }
-                Err(error) => Err(error),
-            };
-            if matches!(&result, Ok(true)) {
-                report_status(&self.status_file, ReasonCode::OperatorMaintenance);
-            }
-            result
-        } else {
-            Ok(true)
-        };
-        let reattachment_incomplete = !matches!(&reattachment, Ok(true));
         app = app.layer(Extension(self.backup_status));
-        let mut launcher_credential_tasks = Vec::new();
-        let served = if reattachment_incomplete {
-            // 恢复失败或取消时，已经发布的初始凭据不再续签。
-            reattachment.map(|_| ())
-        } else {
-            if let Some((jobs, lease)) = credential_jobs.as_ref().zip(listener_lease) {
-                let initial_delay = credential_jobs::LAUNCHER_RENEWAL_INTERVAL
-                    .saturating_sub(launcher_renewal_started.elapsed());
-                for publish in self.launcher_credential_renewals {
-                    launcher_credential_tasks.push(jobs.start_launcher_renewal(
-                        publish,
-                        lease.clone(),
-                        initial_delay,
-                    )?);
-                }
-            }
-            let emergency_credential_task = emergency_credentials
-                .zip(emergency_publisher)
-                .zip(credential_jobs.as_ref())
-                .map(|((issuer, publish), jobs)| jobs.start_emergency(issuer, publish))
-                .transpose()?;
-            let stop_primary_on_shutdown = stop_primary.clone();
-            edge.serve(listener, app, async move {
-                serving_stop.await;
-                stop_primary_on_shutdown.send_replace(true);
-                // 等待已进入系统凭据库的发布。监听还未释放，旧实例不能覆盖新实例的地址凭据。
-                if let Some(publisher) = emergency_credential_task
-                    && publisher.await.is_err()
-                {
-                    tracing::warn!("plugin emergency credential publisher interrupted");
-                }
-            })
-            .await
-        };
+        let (served, launcher_credential_tasks) = listen(
+            ListenerStartup {
+                http: self.http,
+                app,
+                address,
+                sdk_ready_token,
+                reattachment,
+                listener_lease,
+                launcher_renewal_started,
+                launcher_credential_renewals: self.launcher_credential_renewals,
+                credential_jobs,
+                emergency_credentials,
+                emergency_publisher,
+                stop_primary: stop_primary.clone(),
+            },
+            serving_stop,
+        )
+        .await?;
         drop(primary_stop_on_drop);
         let _ = shutdown.send(true);
         stop_primary.send_replace(true);
-        for result in futures_util::future::join_all(launcher_credential_tasks).await {
-            if result.is_err() {
-                tracing::warn!(target: "codeagent_observability", "launcher credential publisher interrupted");
+        drain_serving_tasks(
+            launcher_credential_tasks,
+            wasi_health,
+            storage_watch,
+            maintenance_credential_task,
+            access_for_drain,
+            model_credential_cleanup,
+            desktop_task,
+        )
+        .await;
+        finish_serving(
+            ShutdownTasks {
+                served,
+                backup,
+                scheduler,
+                worker_supervision,
+                attachment_gc,
+                audit_retention,
+                snapshot_checks,
+                store,
+                snapshots,
+                final_backup,
+                reattachment_incomplete,
+                platform_login: self.platform_login.take(),
+            },
+            &mut self.runtime,
+            &self.artifact_gateway,
+            &self.status_file,
+            self.instance_lock,
+            stop_on_drop,
+        )
+        .await
+    }
+}
+
+async fn drain_serving_tasks(
+    launcher_credential_tasks: Vec<credential_jobs::Completion>,
+    wasi_health: Option<Arc<plugin_supervision::WasiHealthService>>,
+    storage_watch: Option<Arc<runtime_maintenance::PrimaryWatchService>>,
+    maintenance_credential_task: Option<credential_jobs::Completion>,
+    access_for_drain: access::LocalAccess,
+    model_credential_cleanup: Option<credential_jobs::Completion>,
+    desktop_task: Option<credential_jobs::Completion>,
+) {
+    for result in futures_util::future::join_all(launcher_credential_tasks).await {
+        if result.is_err() {
+            tracing::warn!(target: "codeagent_observability", "launcher credential publisher interrupted");
+        }
+    }
+    if let Some(health) = wasi_health
+        && health.stop_and_join().await.is_err()
+    {
+        tracing::warn!(target: "codeagent_observability", "WASI health task failed while stopping");
+    }
+    if let Some(watcher) = storage_watch {
+        watcher.wait_for_exit().await;
+    }
+    if let Some(task) = maintenance_credential_task
+        && task.await.is_err()
+    {
+        tracing::warn!("maintenance credential publisher interrupted");
+    }
+    access_for_drain.drain_detached_writes().await;
+    if let Some(task) = model_credential_cleanup
+        && task.await.is_err()
+    {
+        tracing::warn!("model credential retirement task interrupted");
+    }
+    // 通知投递失败不影响主库和运行时的正常关闭。
+    if let Some(task) = desktop_task
+        && let Err(error) = task.await
+    {
+        tracing::warn!(target: "codeagent_observability", %error, "desktop notification task failed");
+    }
+}
+
+struct RouterContext {
+    state: ServerState,
+    transport: codeagent_plugin_configuration_and_feature_flags::Transport,
+    release_routes: axum::Router,
+    sdk_ready: bool,
+    resident: bool,
+    edge: Arc<edge_plugin::EdgeService>,
+    plugin_http: Arc<core_services::http_server::HttpServerService>,
+    data_dir: std::path::PathBuf,
+    deletion_fence: super::SessionDeletionFence,
+    plugin_inventory: Option<crate::InstalledPluginInventory>,
+    hot_profile: Option<hot_profile::HotProfile>,
+    desktop_notifications: bool,
+    wasi_online: Option<super::wasi_online::WasiOnline>,
+    health_check: manual_health::Context,
+    signal: watch::Receiver<bool>,
+    shutdown: watch::Sender<bool>,
+    manual_backup: manual_backup::ManualBackup,
+    session_exports: crate::session_export::SessionExports,
+    diagnostics: diagnostics::Context,
+    startup_directory: Option<Arc<std::path::Path>>,
+    access: access::LocalAccess,
+    diagnostic_metrics: diagnostics::metrics::Metrics,
+    operator_control: Option<operator_maintenance::Control>,
+    diagnostics_available: Option<diagnostics::Available>,
+    notices: maintenance_notice::MaintenanceNotices,
+    plugin_admins: plugin_admin_runtime::PluginAdminRegistry,
+    fixed_worker_health: Option<super::worker_health::FixedWorkerHealth>,
+    maintenance: bool,
+}
+
+fn build_router(
+    context: RouterContext,
+    health_observer: super::builtin_runtime::BuiltinRuntimeObserver,
+) -> axum::Router {
+    let RouterContext {
+        state,
+        transport,
+        release_routes,
+        sdk_ready,
+        resident,
+        edge,
+        plugin_http,
+        data_dir,
+        deletion_fence,
+        plugin_inventory,
+        hot_profile,
+        desktop_notifications,
+        wasi_online,
+        health_check,
+        signal,
+        shutdown,
+        manual_backup,
+        session_exports,
+        diagnostics,
+        startup_directory,
+        access,
+        diagnostic_metrics,
+        operator_control,
+        diagnostics_available,
+        notices,
+        plugin_admins,
+        fixed_worker_health,
+        maintenance,
+    } = context;
+    let model_credential_routes = model_credentials::routes(state.clone());
+    let credential_revocation_routes = credential_revocation::routes(state.clone());
+    let plugin_emergency_routes =
+        plugin_emergency::routes(state.storage.clone().filter(|_| !maintenance));
+    let local_routes = axum::Router::new()
+        .route(
+            stop_control::PATH,
+            axum::routing::post(stop_control::request)
+                .layer(axum::extract::DefaultBodyLimit::max(128)),
+        )
+        .route(
+            manual_backup::PATH,
+            axum::routing::post(manual_backup::create)
+                .layer(axum::extract::DefaultBodyLimit::max(2048)),
+        )
+        .route(
+            "/api/v1/sessions/{session_id}/backup",
+            axum::routing::get(backup_status::get_session_backup),
+        )
+        .with_state(state.clone());
+    // Axum 从外向内执行后挂载的中间件。观测包住访问检查，访问检查先于业务处理器。
+    let mut sdk_routes = axum::Router::new();
+    if sdk_ready {
+        sdk_routes = sdk_routes.route(
+            stop_control::SDK_PATH,
+            axum::routing::post(stop_control::sdk_shutdown),
+        );
+    }
+    if resident || sdk_ready {
+        sdk_routes = sdk_routes
+            .route(
+                "/api/v1/global/health",
+                axum::routing::get(crate::sdk_health),
+            )
+            .route(
+                "/api/v2/global/health",
+                axum::routing::get(crate::sdk_health),
+            );
+    }
+    let sdk_routes = sdk_routes.with_state(state.clone());
+    let app = router_with_transport(state, transport)
+        .merge(release_routes)
+        .merge(sdk_routes)
+        .merge(local_routes)
+        .merge(diagnostics::routes())
+        .merge(manual_health::routes())
+        .merge(operator_maintenance::routes())
+        .merge(credential_revocation_routes)
+        .merge(plugin_emergency_routes)
+        .merge(ui::router())
+        .merge(hot_profile::routes())
+        .merge(model_credential_routes);
+    let app = plugin_http
+        .0
+        .clone()
+        .with_plugin_routes(edge.protect(app))
+        .layer(Extension(health_observer))
+        .layer(Extension(
+            crate::observability::event_connections::EventBacklog::default(),
+        ))
+        .layer(Extension(health_check))
+        .layer(Extension(ShutdownSignal(signal.clone())))
+        .layer(Extension(crate::session_deletion::ManagedData(
+            data_dir.clone(),
+        )))
+        .layer(Extension(stop_control::StopControl(shutdown.clone())))
+        .layer(Extension(deletion_fence))
+        .layer(Extension(manual_backup))
+        .layer(Extension(session_exports))
+        .layer(Extension(diagnostics));
+    let mut app = codeagent_plugin_http_server::middleware::apply(
+        app,
+        startup_directory,
+        move |request, next| access::check(access.clone(), request, next),
+        move |status, elapsed| {
+            diagnostic_metrics.record(status, elapsed);
+            crate::observability::record_http(status, elapsed);
+        },
+    );
+    if sdk_ready {
+        app = app.layer(Extension(access::SdkHealthRoutes));
+    }
+    if let Some(operator_control) = operator_control {
+        app = app.layer(Extension(operator_control));
+    }
+    if let Some(inventory) = plugin_inventory {
+        app = app.layer(Extension(inventory));
+    }
+    if let Some(available) = diagnostics_available {
+        app = app.layer(Extension(available));
+    }
+    if let Some(profile) = hot_profile {
+        app = app.layer(Extension(profile));
+    }
+    app = app.layer(Extension(notices));
+    if desktop_notifications {
+        app = app.layer(Extension(crate::DesktopDeliveryDirectory(data_dir.clone())));
+    }
+    if !plugin_admins.is_empty() {
+        app = app.layer(Extension(plugin_admins));
+    }
+    if let Some(health) = fixed_worker_health {
+        app = app.layer(Extension(health));
+    }
+    if let Some(wasi) = wasi_online {
+        app = app.layer(Extension(wasi));
+    }
+    app
+}
+
+struct ShutdownTasks {
+    served: io::Result<()>,
+    backup: Option<credential_jobs::Completion>,
+    scheduler: Option<Arc<SchedulerService>>,
+    worker_supervision: Option<Arc<plugin_supervision::WorkerSupervisionService>>,
+    attachment_gc: Option<credential_jobs::Completion>,
+    audit_retention: Option<credential_jobs::Completion>,
+    snapshot_checks: Option<credential_jobs::Completion>,
+    store: Option<super::SqliteStore>,
+    snapshots: Option<Arc<snapshot_worker::SnapshotCaptureService>>,
+    final_backup: Option<backup_scheduler::BackupScheduler>,
+    reattachment_incomplete: bool,
+    platform_login: Option<super::platform_login::PlatformLoginMount>,
+}
+
+async fn finish_serving(
+    tasks: ShutdownTasks,
+    runtime: &mut super::builtin_runtime::BuiltinRuntime,
+    artifact_gateway: &crate::ArtifactGateway,
+    status_file: &super::StatusFile,
+    instance_lock: Arc<std::fs::File>,
+    stop_on_drop: shutdown::StopOnDrop,
+) -> io::Result<()> {
+    let ShutdownTasks {
+        served,
+        backup,
+        scheduler,
+        worker_supervision,
+        attachment_gc,
+        audit_retention,
+        snapshot_checks,
+        store,
+        snapshots,
+        final_backup,
+        reattachment_incomplete,
+        platform_login,
+    } = tasks;
+    let backup_done = match backup {
+        Some(task) => task.await.map_err(io::Error::other),
+        None => Ok(()),
+    };
+    let scheduler_done = match scheduler {
+        Some(scheduler) => scheduler.drain().await,
+        None => Ok(()),
+    };
+    let scheduler_drained = !matches!(&scheduler_done, Err(DrainError::TimedOut));
+    let scheduler_done = scheduler_done.map_err(io::Error::from);
+    let artifact_done = artifact_gateway
+        .close_and_drain(Duration::from_secs(1))
+        .await;
+    // 先排空 Turn，再停 Worker。停机状态发布和锁释放都在 Worker 退出之后。
+    let worker_done = match worker_supervision {
+        Some(workers) => workers.stop_and_join().await,
+        None => Ok(()),
+    };
+    let attachment_gc_done = match attachment_gc {
+        Some(task) => task.await.map_err(io::Error::other),
+        None => Ok(()),
+    };
+    let audit_retention_done = match audit_retention {
+        Some(task) => task.await.map_err(io::Error::other),
+        None => Ok(()),
+    };
+    let snapshot_checks_done = match snapshot_checks {
+        Some(task) => task.await.map_err(io::Error::other),
+        None => Ok(()),
+    };
+    let snapshotted = if let Some((store, snapshots)) = store
+        .filter(|store| {
+            !reattachment_incomplete
+                && store.runtime_fault().is_none()
+                && scheduler_drained
+                && artifact_done.is_ok()
+        })
+        .zip(snapshots)
+    {
+        shutdown::finalize_storage(store, snapshots, instance_lock.clone(), final_backup).await
+    } else {
+        Ok(())
+    };
+    let platform_login_done = match platform_login {
+        Some(platform_login) => platform_login.close().await,
+        None => Ok(()),
+    };
+    let disposed = runtime.shutdown().await.map_err(io::Error::other);
+    // 各清理阶段已经执行完毕。合并结果时保留先发生阶段的错误。
+    let result = served
+        .and(backup_done)
+        .and(scheduler_done)
+        .and(artifact_done)
+        .and(worker_done)
+        .and(attachment_gc_done)
+        .and(audit_retention_done)
+        .and(snapshot_checks_done)
+        .and(snapshotted)
+        .and(platform_login_done)
+        .and(disposed);
+    let reason = if reattachment_incomplete {
+        ReasonCode::BuiltinPersistenceUnavailable
+    } else if result.is_ok() {
+        ReasonCode::Stopped
+    } else {
+        ReasonCode::ShutdownFailed
+    };
+    let published = status_file.publish(reason).map(|_| ());
+    // 已接收请求、最终快照和状态发布完成后，下一实例才可取得锁。
+    drop(instance_lock);
+    drop(stop_on_drop);
+    result.and(published)
+}
+
+struct PreparedListener {
+    listener_lease: Option<Arc<std::net::TcpListener>>,
+    emergency_publisher: Option<Arc<scoped_operator_token::PublishOperatorToken>>,
+}
+
+fn prepare_listener(
+    http: &core_services::http_server::HttpServerService,
+    publisher: Option<Arc<scoped_operator_token::PublishOperatorToken>>,
+    renew_credentials: bool,
+) -> io::Result<PreparedListener> {
+    let listener_lease = (publisher.is_some() || renew_credentials)
+        .then(|| http.0.listener_lease())
+        .transpose()?;
+    let emergency_publisher = publisher.zip(listener_lease.clone()).map(
+        |(publish, lease)| -> Arc<scoped_operator_token::PublishOperatorToken> {
+            Arc::new(move |address, value, expiry| {
+                // 阻塞发布结束前，同一监听地址仍由原实例持有。
+                let _lease = &lease;
+                publish(address, value, expiry)
+            })
+        },
+    );
+    Ok(PreparedListener {
+        listener_lease,
+        emergency_publisher,
+    })
+}
+
+struct BackgroundTasks {
+    store: Option<super::SqliteStore>,
+    snapshot_checks: Option<credential_jobs::Completion>,
+    desktop_task: Option<credential_jobs::Completion>,
+    audit_retention: Option<credential_jobs::Completion>,
+    model_credential_cleanup: Option<credential_jobs::Completion>,
+}
+
+struct BackgroundTaskContext<'a> {
+    state: &'a ServerState,
+    maintenance: bool,
+    data_dir: &'a std::path::Path,
+    instance_lock: &'a Arc<std::fs::File>,
+    snapshot_wake: &'a Arc<tokio::sync::Notify>,
+}
+
+fn start_background_tasks(
+    BackgroundTaskContext {
+        state,
+        maintenance,
+        data_dir,
+        instance_lock,
+        snapshot_wake,
+    }: BackgroundTaskContext<'_>,
+    snapshots: Option<&Arc<snapshot_worker::SnapshotCaptureService>>,
+    file_jobs: Option<&FileMaintenanceService>,
+    desktop_delivery: Option<&desktop_delivery::DesktopDeliveryService>,
+    credential_jobs: Option<&CredentialJobsService>,
+    notices: &maintenance_notice::MaintenanceNotices,
+    background: &access::detached_writes::DetachedWrites,
+) -> io::Result<BackgroundTasks> {
+    let store = state.storage.clone();
+    let snapshot_checks = snapshots
+        .cloned()
+        .zip(file_jobs)
+        .map(|(snapshots, jobs)| {
+            jobs.start(|signal| {
+                snapshot_worker::start(
+                    snapshots,
+                    snapshot_wake.clone(),
+                    signal,
+                    instance_lock.clone(),
+                    background.clone(),
+                )
+            })
+        })
+        .transpose()?;
+    let desktop_task = desktop_delivery
+        .map(|delivery| {
+            let inbox = state.notification_inbox().filter(|_| !maintenance);
+            let notices = notices.clone();
+            let notice: crate::desktop_notifications::MaintenanceSource = Arc::new(move || {
+                notices
+                    .current()
+                    .map_or(Ok(None), |notice| notice.pending())
+            });
+            delivery.start(
+                data_dir.to_path_buf(),
+                inbox,
+                Some(notice),
+                instance_lock.clone(),
+            )
+        })
+        .transpose()?;
+    let audit_retention = store
+        .clone()
+        .zip(file_jobs)
+        .map(|(store, jobs)| {
+            jobs.start(|signal| {
+                audit_retention::spawn(store, signal, instance_lock.clone(), background.clone())
+            })
+        })
+        .transpose()?;
+    let model_credential_cleanup = state
+        .model_credentials
+        .clone()
+        .zip(credential_jobs)
+        .map(|(credentials, jobs)| jobs.start_model_cleanup(credentials, background.clone()))
+        .transpose()?;
+    Ok(BackgroundTasks {
+        store,
+        snapshot_checks,
+        desktop_task,
+        audit_retention,
+        model_credential_cleanup,
+    })
+}
+
+struct ListenerStartup {
+    http: Arc<core_services::http_server::HttpServerService>,
+    app: axum::Router,
+    address: std::net::SocketAddr,
+    sdk_ready_token: Option<io::Result<zeroize::Zeroizing<String>>>,
+    reattachment: io::Result<bool>,
+    listener_lease: Option<Arc<std::net::TcpListener>>,
+    launcher_renewal_started: Instant,
+    launcher_credential_renewals: Vec<Arc<credential_jobs::PublishLauncherCredential>>,
+    credential_jobs: Option<Arc<CredentialJobsService>>,
+    emergency_credentials: Option<scoped_operator_token::ScopedOperatorToken>,
+    emergency_publisher: Option<Arc<scoped_operator_token::PublishOperatorToken>>,
+    stop_primary: watch::Sender<bool>,
+}
+
+async fn listen(
+    startup: ListenerStartup,
+    serving_stop: impl Future<Output = ()> + Send + 'static,
+) -> io::Result<(io::Result<()>, Vec<credential_jobs::Completion>)> {
+    let ListenerStartup {
+        http,
+        app,
+        address,
+        sdk_ready_token,
+        reattachment,
+        listener_lease,
+        launcher_renewal_started,
+        launcher_credential_renewals,
+        credential_jobs,
+        emergency_credentials,
+        emergency_publisher,
+        stop_primary,
+    } = startup;
+    let reattachment_incomplete = !matches!(&reattachment, Ok(true));
+    let mut launcher_credential_tasks = Vec::new();
+    let served = if reattachment_incomplete {
+        // 恢复失败或取消时，已经发布的初始凭据不再续签。
+        reattachment.map(|_| ())
+    } else {
+        if let Some((jobs, lease)) = credential_jobs.as_ref().zip(listener_lease) {
+            let initial_delay = credential_jobs::LAUNCHER_RENEWAL_INTERVAL
+                .saturating_sub(launcher_renewal_started.elapsed());
+            for publish in launcher_credential_renewals {
+                launcher_credential_tasks.push(jobs.start_launcher_renewal(
+                    publish,
+                    lease.clone(),
+                    initial_delay,
+                )?);
             }
         }
-        if let Some(health) = wasi_health
-            && health.stop_and_join().await.is_err()
-        {
-            tracing::warn!(target: "codeagent_observability", "WASI health task failed while stopping");
-        }
-        if let Some(watcher) = storage_watch {
-            watcher.wait_for_exit().await;
-        }
-        if let Some(task) = maintenance_credential_task
-            && task.await.is_err()
-        {
-            tracing::warn!("maintenance credential publisher interrupted");
-        }
-        access_for_drain.drain_detached_writes().await;
-        if let Some(task) = model_credential_cleanup
-            && task.await.is_err()
-        {
-            tracing::warn!("model credential retirement task interrupted");
-        }
-        // 通知投递失败不影响主库和运行时的正常关闭。
-        if let Some(task) = desktop_task
-            && let Err(error) = task.await
-        {
-            tracing::warn!(target: "codeagent_observability", %error, "desktop notification task failed");
-        }
-        let backup_done = match backup {
-            Some(task) => task.await.map_err(io::Error::other),
-            None => Ok(()),
-        };
-        let scheduler_done = match scheduler {
-            Some(scheduler) => scheduler.drain().await,
-            None => Ok(()),
-        };
-        let scheduler_drained = !matches!(&scheduler_done, Err(DrainError::TimedOut));
-        let scheduler_done = scheduler_done.map_err(io::Error::from);
-        let artifact_done = self
-            .artifact_gateway
-            .close_and_drain(Duration::from_secs(1))
-            .await;
-        // 先排空 Turn，再停 Worker。停机状态发布和锁释放都在 Worker 退出之后。
-        let worker_done = match worker_supervision {
-            Some(workers) => workers.stop_and_join().await,
-            None => Ok(()),
-        };
-        let attachment_gc_done = match attachment_gc {
-            Some(task) => task.await.map_err(io::Error::other),
-            None => Ok(()),
-        };
-        let audit_retention_done = match audit_retention {
-            Some(task) => task.await.map_err(io::Error::other),
-            None => Ok(()),
-        };
-        let snapshot_checks_done = match snapshot_checks {
-            Some(task) => task.await.map_err(io::Error::other),
-            None => Ok(()),
-        };
-        let snapshotted = if let Some((store, snapshots)) = store
-            .filter(|store| {
-                !reattachment_incomplete
-                    && store.runtime_fault().is_none()
-                    && scheduler_drained
-                    && artifact_done.is_ok()
-            })
-            .zip(snapshots)
-        {
-            shutdown::finalize_storage(store, snapshots, self.instance_lock.clone(), final_backup)
+        let emergency_credential_task = emergency_credentials
+            .zip(emergency_publisher)
+            .zip(credential_jobs.as_ref())
+            .map(|((issuer, publish), jobs)| jobs.start_emergency(issuer, publish))
+            .transpose()?;
+        let stop_primary_on_shutdown = stop_primary.clone();
+        async {
+            if let Some(token) = sdk_ready_token {
+                crate::cli::sdk_serve::write_ready(address, &token?)?;
+            }
+            http.0
+                .serve(
+                    app,
+                    Box::pin(async move {
+                        serving_stop.await;
+                        stop_primary_on_shutdown.send_replace(true);
+                        // 等待已进入系统凭据库的发布。监听还未释放，旧实例不能覆盖新实例的地址凭据。
+                        if let Some(publisher) = emergency_credential_task
+                            && publisher.await.is_err()
+                        {
+                            tracing::warn!("plugin emergency credential publisher interrupted");
+                        }
+                    }),
+                )
                 .await
-        } else {
-            Ok(())
+        }
+        .await
+    };
+    Ok((served, launcher_credential_tasks))
+}
+
+struct ListenerRecovery<'a> {
+    data_dir: &'a std::path::Path,
+    instance_lock: &'a Arc<std::fs::File>,
+    status_file: &'a super::StatusFile,
+    backup_status: &'a mut backup_status::BackupStatus,
+    recovery_started: Option<Instant>,
+    pending: Option<super::builtin_persistence::PendingReattachment>,
+    reattachment_readiness: io::Result<()>,
+    store: Option<super::SqliteStore>,
+}
+
+async fn complete_listener_startup(
+    ListenerRecovery {
+        data_dir,
+        instance_lock,
+        status_file,
+        backup_status,
+        recovery_started,
+        pending,
+        reattachment_readiness,
+        store,
+    }: ListenerRecovery<'_>,
+    serving_stop: impl Future<Output = ()>,
+) -> io::Result<bool> {
+    // 监听端口已绑定，恢复路由也已装配。此时记录只读维护可用的耗时。
+    backup_status.last_recovery =
+        backup_timing::observe(data_dir, recovery_started, instance_lock.clone()).await;
+    if let Some(pending) = pending {
+        let result = match reattachment_readiness {
+            Ok(()) => {
+                builtin_reattachment::finish_startup(
+                    pending,
+                    store.clone(),
+                    data_dir.to_path_buf(),
+                    backup_status.clone(),
+                    instance_lock.clone(),
+                    serving_stop,
+                )
+                .await
+            }
+            Err(error) => Err(error),
         };
-        let platform_login_done = match self.platform_login.take() {
-            Some(platform_login) => platform_login.close().await,
-            None => Ok(()),
-        };
-        let disposed = self.runtime.shutdown().await.map_err(io::Error::other);
-        // 各清理阶段已经执行完毕。合并结果时保留先发生阶段的错误。
-        let result = served
-            .and(backup_done)
-            .and(scheduler_done)
-            .and(artifact_done)
-            .and(worker_done)
-            .and(attachment_gc_done)
-            .and(audit_retention_done)
-            .and(snapshot_checks_done)
-            .and(snapshotted)
-            .and(platform_login_done)
-            .and(disposed);
-        let reason = if reattachment_incomplete {
-            ReasonCode::BuiltinPersistenceUnavailable
-        } else if result.is_ok() {
-            ReasonCode::Stopped
-        } else {
-            ReasonCode::ShutdownFailed
-        };
-        let published = self.status_file.publish(reason).map(|_| ());
-        // 已接收请求、最终快照和状态发布完成后，下一实例才可取得锁。
-        drop(self.instance_lock);
-        drop(stop_on_drop);
-        result.and(published)
+        if matches!(&result, Ok(true)) {
+            report_status(status_file, ReasonCode::OperatorMaintenance);
+        }
+        result
+    } else {
+        Ok(true)
     }
+}
+
+async fn prepare_http_services(
+    runtime: &mut super::builtin_runtime::BuiltinRuntime,
+    state: &ServerState,
+    pending: Option<&super::builtin_persistence::PendingReattachment>,
+) -> io::Result<io::Result<()>> {
+    let reattachment_readiness = match pending {
+        Some(pending) => {
+            critical_services::verify_reattachment_target(runtime, state, pending.target()).await
+        }
+        None => Ok(()),
+    };
+    LocalService::mount_http_services(runtime).await?;
+    Ok(reattachment_readiness)
 }

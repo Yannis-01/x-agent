@@ -1,7 +1,7 @@
 //! 有界事件分帧。只在完整空行结束后交付 data，保留跨读取的 UTF-8 字节。
 
+use bytes::{Buf, Bytes};
 use core_contracts::ErrorCategory;
-use std::ops::ControlFlow;
 
 const MAX_FIELD_BYTES: usize = 512 * 1024;
 const MAX_EVENT_BYTES: usize = 512 * 1024;
@@ -17,19 +17,24 @@ pub(super) struct Decoder {
 }
 
 impl Decoder {
-    pub(super) fn push(
+    pub(super) fn next<T>(
         &mut self,
-        bytes: &[u8],
-        mut receive: impl FnMut(&[u8], bool) -> Result<ControlFlow<()>, ErrorCategory>,
-    ) -> Result<ControlFlow<()>, ErrorCategory> {
-        for &byte in bytes {
+        bytes: &mut Bytes,
+        receive: impl FnOnce(&[u8], bool) -> Result<T, ErrorCategory>,
+    ) -> Result<Option<T>, ErrorCategory> {
+        for (index, &byte) in bytes.iter().enumerate() {
             if std::mem::take(&mut self.skip_lf) && byte == b'\n' {
                 continue;
             }
             if matches!(byte, b'\r' | b'\n') {
                 self.skip_lf = byte == b'\r';
-                if self.finish_line(&mut receive)?.is_break() {
-                    return Ok(ControlFlow::Break(()));
+                if self.finish_line()? {
+                    bytes.advance(index + 1);
+                    let event = receive(&self.data, self.error_event);
+                    self.data.clear();
+                    self.has_data = false;
+                    self.error_event = false;
+                    return event.map(Some);
                 }
             } else {
                 if self.line.len() == MAX_FIELD_BYTES {
@@ -38,13 +43,11 @@ impl Decoder {
                 self.line.push(byte);
             }
         }
-        Ok(ControlFlow::Continue(()))
+        bytes.clear();
+        Ok(None)
     }
 
-    fn finish_line(
-        &mut self,
-        receive: &mut impl FnMut(&[u8], bool) -> Result<ControlFlow<()>, ErrorCategory>,
-    ) -> Result<ControlFlow<()>, ErrorCategory> {
+    fn finish_line(&mut self) -> Result<bool, ErrorCategory> {
         let line = if std::mem::replace(&mut self.started, true) {
             self.line.as_slice()
         } else {
@@ -53,16 +56,8 @@ impl Decoder {
                 .unwrap_or(&self.line)
         };
         if line.is_empty() {
-            let result = if self.has_data || self.error_event {
-                receive(&self.data, self.error_event)?
-            } else {
-                ControlFlow::Continue(())
-            };
-            self.data.clear();
-            self.has_data = false;
-            self.error_event = false;
             self.line.clear();
-            return Ok(result);
+            return Ok(self.has_data || self.error_event);
         }
         let field_end = line
             .iter()
@@ -86,7 +81,7 @@ impl Decoder {
             _ => {}
         }
         self.line.clear();
-        Ok(ControlFlow::Continue(()))
+        Ok(false)
     }
 }
 

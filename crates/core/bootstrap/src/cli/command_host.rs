@@ -12,7 +12,9 @@ use cmdline_contracts::{
     AppExit, CmdlineArgs, CommandGroupService, CommandRegistry, ReadyController,
 };
 use cmdline_host::{CmdlineHostConfig, CmdlineHostPlugin};
-use codeagent_plugin_cli_flag_commands::{FlagCommandGroupPlugin, FlagGroupConfig, PLUGIN_ID};
+use codeagent_plugin_cli_flag_commands::{
+    FlagCommandGroupPlugin, FlagGroupConfig, PLUGIN_ID, PUBLIC_COMMAND_IDS,
+};
 use codeagent_plugin_cli_integration::{PLATFORM_LOGIN_GROUP_ID, PlatformLoginCommandGroupPlugin};
 use cordis_rs::FiberState;
 use core_contracts::PluginId;
@@ -95,7 +97,8 @@ async fn assemble(
     runtime
         .mount_service::<_, CommandRegistry>(
             CliPlugin,
-            CliConfig::new(Output::new(io::stdout(), io::stderr())),
+            CliConfig::new(Output::new(io::stdout(), io::stderr()))
+                .with_before_execute_exemptions(PUBLIC_COMMAND_IDS),
         )
         .await?;
     let id = PluginId::from(PLUGIN_ID);

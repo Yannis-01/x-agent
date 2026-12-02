@@ -7,10 +7,10 @@ use crate::{
     observability::{self, component::ObservedProvider},
     turn_runner::{PendingApproval, TurnRunOutcome, TurnRunnerError},
 };
-use codeagent_plugin_agent_runtime::agent_loop::{
+use codeagent_plugin_agent_runtime::v1::agent_loop::{
     CheckpointSealKey, KernelContext, KernelLimits, KernelModelProvider, KernelTextGateway,
 };
-use codeagent_plugin_agent_runtime::application::TurnSnapshot;
+use codeagent_plugin_agent_runtime::v1::application::TurnSnapshot;
 use codeagent_plugin_configuration_and_feature_flags::Runtime;
 use codeagent_plugin_session_management::storage::{LinkedApprovalState, StorageError};
 use core_contracts::{CallContext, CancellationToken, SessionId, TurnId, TurnState};
@@ -31,7 +31,7 @@ mod approval_expiry;
 mod approval_ready;
 mod dispatch;
 mod maintenance;
-use dispatch::{DispatchRuntime, StaticDispatch};
+use dispatch::{CatalogDispatch, DispatchRuntime, StaticDispatch};
 pub(crate) use dispatch::{NativeDispatch, OnlineDispatch};
 pub(crate) use maintenance::MaintenanceDispatch;
 #[cfg(test)]
@@ -149,6 +149,30 @@ impl<P: KernelModelProvider, G: KernelTextGateway> TurnScheduler<P, G> {
     }
 }
 
+pub(crate) async fn run_model_catalog<G: KernelTextGateway>(
+    state: ServerState,
+    catalog: Arc<core_services::base::LlmRuntime>,
+    gateway: G,
+    settings: SchedulerSettings,
+    checkpoint_key: Option<CheckpointSealKey>,
+    shutdown: watch::Receiver<bool>,
+) -> io::Result<()> {
+    let dispatch = CatalogDispatch {
+        catalog: &catalog,
+        gateway: &gateway,
+        checkpoint_key: checkpoint_key.as_ref(),
+        memory_retrieval_enabled: settings.memory_retrieval_enabled,
+    };
+    supervise(
+        state,
+        settings,
+        checkpoint_key.as_ref(),
+        shutdown,
+        &dispatch,
+    )
+    .await
+}
+
 async fn supervise(
     state: ServerState,
     settings: SchedulerSettings,
@@ -216,7 +240,7 @@ async fn supervise(
                 // 接纳事务占用应用锁时等待下一次扫描，避免延误已有模型的取消与时限。
                 let mut active = match state.try_lock_app() {
                     Ok(app) => app.active_turns(),
-                    Err(codeagent_plugin_agent_runtime::application::AppAccessError::Busy) => continue,
+                    Err(codeagent_plugin_agent_runtime::v1::application::AppAccessError::Busy) => continue,
                     Err(_) => {
                         drain_failure = Some(io::Error::other("application state cannot be read"));
                         break;

@@ -6,6 +6,7 @@ use http_body_util::BodyExt;
 use hyper::body::Incoming;
 
 pub(crate) struct SseMessage {
+    pub(crate) event_type: Vec<u8>,
     pub(crate) data: Vec<u8>,
     pub(crate) id: Option<Vec<u8>>,
 }
@@ -18,6 +19,7 @@ pub(crate) struct SseSubscription {
     id: Option<Vec<u8>>,
     skip_lf: bool,
     first_line: bool,
+    event_type: Vec<u8>,
 }
 
 impl SseSubscription {
@@ -30,6 +32,7 @@ impl SseSubscription {
             id: None,
             skip_lf: false,
             first_line: true,
+            event_type: Vec::new(),
         }
     }
 
@@ -85,10 +88,12 @@ impl SseSubscription {
     fn process_line(&mut self, line: &[u8]) -> Result<Option<SseMessage>, ClientError> {
         if line.is_empty() {
             let id = self.id.take();
+            let event_type = std::mem::take(&mut self.event_type);
             if self.data.pop().is_some() {
                 return Ok(Some(SseMessage {
                     data: std::mem::take(&mut self.data),
                     id,
+                    event_type,
                 }));
             }
             return Ok(None);
@@ -115,6 +120,7 @@ impl SseSubscription {
                 self.data.push(b'\n');
             }
             b"id" if !value.contains(&0) => self.id = Some(value.to_vec()),
+            b"event" => self.event_type = value.to_vec(),
             _ => {}
         }
         Ok(None)

@@ -24,6 +24,7 @@ fn saved(snapshot: &DispatchSnapshot) -> TurnProviderBinding {
         plugin_id: identity.plugin_id.to_string(),
         plugin_version: identity.plugin_version.to_string(),
         config_digest: hex::encode(identity.config_digest),
+        model: None,
     }
 }
 

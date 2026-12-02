@@ -1,7 +1,7 @@
 //! 真实回环服务上的手动备份确认。
 
 use super::{TOKEN, TestService};
-use core_sdk::{BackupCommand, Client, ClientError};
+use core_sdk::{BackupCommand, BackupConfirmation, BackupReport, Client, ClientError};
 use serde_json::Value;
 use std::{
     fs,
@@ -29,19 +29,7 @@ async fn sdk_confirmation_publishes_once_and_preserves_the_receipt_on_retry() {
     assert_eq!(manual_backups(data.path()), 0);
     assert!(!format!("{confirmation:?}").contains("token:"));
 
-    let report = timeout(Duration::from_secs(5), async {
-        loop {
-            match client.confirm_backup(&confirmation).await {
-                Ok(report) => break report,
-                Err(ClientError::Api(problem)) if problem.retryable => {
-                    sleep(Duration::from_millis(10)).await;
-                }
-                Err(error) => panic!("backup failed: {error}"),
-            }
-        }
-    })
-    .await
-    .unwrap();
+    let report = confirm_backup(&client, &confirmation).await;
     assert_eq!(report.state, "completed");
     assert!(report.file_size_bytes > 0);
     assert_eq!(report.sha256.len(), 64);
@@ -53,9 +41,29 @@ async fn sdk_confirmation_publishes_once_and_preserves_the_receipt_on_retry() {
             .join("database.sqlite")
             .is_file()
     );
-    assert_eq!(client.confirm_backup(&confirmation).await.unwrap(), report);
+    assert_eq!(confirm_backup(&client, &confirmation).await, report);
     assert_eq!(manual_backups(data.path()), 1);
     service.finish().await;
+}
+
+async fn confirm_backup(client: &Client, confirmation: &BackupConfirmation) -> BackupReport {
+    timeout(Duration::from_secs(5), async {
+        loop {
+            match client.confirm_backup(confirmation).await {
+                Ok(report) => return report,
+                Err(ClientError::Api(problem)) if problem.retryable => {
+                    let delay = problem
+                        .retry_after
+                        .map(Duration::from_secs)
+                        .unwrap_or(Duration::from_millis(100));
+                    sleep(delay).await;
+                }
+                Err(error) => panic!("backup failed: {error}"),
+            }
+        }
+    })
+    .await
+    .expect("backup confirmation timed out")
 }
 
 #[tokio::test]

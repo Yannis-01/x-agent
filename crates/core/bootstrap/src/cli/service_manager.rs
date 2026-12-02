@@ -29,6 +29,8 @@ pub(super) mod stop_event;
 #[path = "service_manager/windows_uninstall.rs"]
 mod windows_uninstall;
 
+#[path = "service_manager/resident.rs"]
+pub(super) mod resident;
 use manager::Manager;
 use receipt::{Receipt, Registration};
 
@@ -131,6 +133,13 @@ pub(super) fn run(action: Action, mut args: impl Iterator<Item = OsString>) -> i
         })
         .transpose()?;
     if action == Action::Install {
+        if Receipt::new(Path::new(&directory)).load()?.is_none()
+            && instance_lock_held(Path::new(&directory))?
+        {
+            return Err(io::Error::other(
+                "stop the running instance before registering this data directory",
+            ));
+        }
         return install(
             &manager,
             &directory,

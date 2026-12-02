@@ -4,7 +4,7 @@ use crate::{
     ServerState,
     turn_runner::{TurnRunnerError, read_context_error},
 };
-use codeagent_plugin_agent_runtime::agent_loop::{
+use codeagent_plugin_agent_runtime::v1::agent_loop::{
     KernelModelProvider, KernelRunError, KernelUsage, TextProviderIdentity, TurnMachine,
 };
 use core_contracts::{

@@ -11,13 +11,13 @@ fn sqlx_runs_numbered_scripts_and_keeps_legacy_indexes() {
     let connection = Connection::open(&db).unwrap();
     let applied: i64 = connection
         .query_row(
-            "SELECT count(*) FROM _sqlx_migrations WHERE version BETWEEN 1 AND 29
+            "SELECT count(*) FROM _sqlx_migrations WHERE version BETWEEN 1 AND 31
                 AND success = 1 AND length(checksum) = 48",
             [],
             |row| row.get(0),
         )
         .unwrap();
-    assert_eq!(applied, 29);
+    assert_eq!(applied, 31);
     let registered: i64 = connection
         .query_row(
             "SELECT count(*) FROM schema_migrations WHERE length(checksum) = 96",

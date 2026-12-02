@@ -1,7 +1,24 @@
 //! 内核与本进程 Provider、纯文本能力门禁之间的调用契约。
 
 use crate::{ApprovalId, CallContext, ErrorCategory};
-use std::{collections::BTreeSet, future::Future};
+use std::{borrow::Cow, collections::BTreeSet, fmt, future::Future, pin::Pin, sync::Arc};
+
+/// 接入标识和上游模型标识共同确定一条模型路由。
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelRef {
+    pub provider_id: String,
+    pub model_id: String,
+}
+
+/// 目录中的可公开接入信息，由实际注册的模型路由生成。
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ModelProviderInfo {
+    pub id: String,
+    pub name: String,
+    pub models: Vec<String>,
+    pub default_model: String,
+}
 
 /// 发送给模型的规范化消息。
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -120,6 +137,124 @@ impl From<ErrorCategory> for ModelFailure {
     }
 }
 
+/// 上游消息头，供调用方关联增量、完整块和旧协议投影。
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ModelStreamHeader {
+    pub message_id: Option<String>,
+    pub model_id: Option<String>,
+}
+
+/// 通过适配器验证并完成组装的内容，可安全地交付给调用方。
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ModelContentBlock {
+    Text {
+        text: String,
+    },
+    ToolUse {
+        id: String,
+        name: String,
+        input: serde_json::Value,
+    },
+}
+
+/// 完整块使用与增量一致的索引。每次调用仍以一个成功或失败终态收尾。
+#[derive(Debug)]
+pub enum ModelChunk {
+    BlockStart(ModelStreamHeader),
+    TextDelta {
+        block_index: u32,
+        text: String,
+    },
+    BlockCompleted {
+        block_index: u32,
+        block: ModelContentBlock,
+        /// Set when the producer has already validated the terminal usage.
+        validated_usage: Option<ModelUsage>,
+    },
+    Finish(Result<ModelReply, ModelFailure>),
+}
+
+pub type ModelChunkStream<'a> = Pin<Box<dyn futures_core::Stream<Item = ModelChunk> + Send + 'a>>;
+
+/// 宿主负责将兼容载荷包装成旧 SDK 消息，并补充会话等元数据。
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum LegacyModelEvent {
+    StreamEvent {
+        event: serde_json::Value,
+    },
+    Assistant {
+        message: serde_json::Value,
+        error: Option<String>,
+    },
+}
+
+pub trait LegacyModelEventSink: Send + Sync {
+    /// 按调用顺序接收一批事件。批次中的事件按给出的顺序发布。
+    fn publish_batch(
+        &self,
+        events: Vec<LegacyModelEvent>,
+    ) -> Pin<Box<dyn Future<Output = Result<(), ModelFailure>> + Send + '_>>;
+}
+
+/// 进程内模型调用元数据，无需编码进上游请求。
+#[derive(Clone, Default)]
+pub struct CallMetadata {
+    pub legacy_event_sink: Option<Arc<dyn LegacyModelEventSink>>,
+}
+
+impl fmt::Debug for CallMetadata {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CallMetadata")
+            .field(
+                "legacy_event_sink_configured",
+                &self.legacy_event_sink.is_some(),
+            )
+            .finish()
+    }
+}
+
+/// 可存入 Turn 绑定的稳定身份。代次由运行时管理，与配置指纹分离。
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct ModelAdapterIdentity {
+    pub text: Option<TextProviderIdentity>,
+    pub approval: Option<TextProviderIdentity>,
+    pub pins_dispatch_configuration: bool,
+}
+
+/// 统一模型出站契约。每个实例对应一条模型路由，调用应遵守上下文的取消和时限。
+pub trait ModelAdapter: Send + Sync + 'static {
+    fn identity(&self) -> ModelAdapterIdentity {
+        ModelAdapterIdentity::default()
+    }
+
+    fn is_active(&self) -> bool {
+        true
+    }
+
+    fn preflight(
+        &self,
+        _request: &KernelModelRequest<'_>,
+        _context: &CallContext,
+    ) -> Result<(), ErrorCategory> {
+        Ok(())
+    }
+
+    fn stream<'a>(
+        &'a self,
+        request: KernelModelRequest<'a>,
+        context: CallContext,
+    ) -> ModelChunkStream<'a>;
+
+    /// 沿用旧 Provider 的 `complete` 行为。新适配器可以共用规范化流。
+    fn stream_unmeasured<'a>(
+        &'a self,
+        request: KernelModelRequest<'a>,
+        context: CallContext,
+    ) -> ModelChunkStream<'a> {
+        self.stream(request, context)
+    }
+}
+
 /// 已完成流事件合并和用量规范化的模型适配器。
 pub trait KernelModelProvider: Send + Sync {
     /// 本地校验本次编码和参数，必须在记录派发开始事实前完成。
@@ -202,10 +337,8 @@ pub struct ModelUsage {
     pub cost_micros: u64,
 }
 
-use std::{borrow::Cow, pin::Pin};
-
 /// 可信宿主装配的 Provider 实现版本与非凭据配置摘要。
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct TextProviderIdentity {
     pub plugin_id: Cow<'static, str>,
     pub plugin_version: Cow<'static, str>,

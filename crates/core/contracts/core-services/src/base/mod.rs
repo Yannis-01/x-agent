@@ -3,6 +3,8 @@
 pub mod config;
 pub mod settings_events;
 pub use config::*;
+pub mod storage;
+pub use storage::StorageService;
 pub mod settings;
 pub use settings::*;
 pub mod memory;
@@ -11,6 +13,8 @@ pub mod recovery;
 pub use recovery::*;
 pub mod model;
 pub use model::*;
+pub mod model_selection;
+pub use model_selection::*;
 pub mod tool;
 pub use tool::*;
 pub mod session_create;

@@ -17,12 +17,13 @@ import { bindSessionArtifacts } from "./artifacts.mjs";
 import { runCommand, retainTurnSubmission } from "./commands.mjs";
 
 const ui = Object.fromEntries(Array.from(document.querySelectorAll("[id]"), node => [node.id, node]));
-const terminal = new Set(["Cancelled", "Completed", "Failed"]);
+const terminal = new Set(["Cancelled", "Completed", "Failed", "Submitted"]);
 const BACKUP_REFRESH_DELAY_MS = 100;
 const stateLabels = {
     Active: "活动", Idle: "空闲", Archived: "已归档",
     Admitted: "排队中", Running: "运行中", WaitingApproval: "等待审批",
     Committing: "正在提交", Completed: "已完成", Failed: "失败", Cancelled: "已取消",
+    Submitted: "已提交",
     Suspended: "已暂停", Recovering: "恢复中", RecoveryError: "待恢复", Reconcile: "待核对",
 };
 const desktopDeliveryLabels = {
@@ -435,7 +436,8 @@ function renderLifecycle(current) {
     renderDeletion(current);
     ui["turn-controls"].disabled = !canWriteSession(current) || !current.projection.acceptsTurns
         || current.lifecyclePending || current.deletionPending || Boolean(current.deleteDraft || current.branchOperation || current.resumePending)
-        || (current.connection.sessionBranches && !current.projection.branches.selected);
+        || (current.connection.sessionBranches && !current.connection.promptAsync
+            && !current.projection.branches.selected);
 }
 
 async function exportSession(current, confirming) {
@@ -875,6 +877,7 @@ async function startConnection(createClient, browserCredential = false) {
             throw new Error("服务端协议版本或 HTTP 能力不受支持。");
         }
         current.streaming = capabilities.transports.includes("sse");
+        current.promptAsync = capabilities.features?.includes("prompt_async") === true;
         current.websocketEvents = browserCredential && typeof WebSocket === "function"
             && capabilities.features?.includes("browser_websocket_events") === true;
         current.sessionBranches = capabilities.features?.includes("session_branches") === true;
@@ -933,17 +936,35 @@ onSubmit("submit-turn", async () => {
     if (!canWriteSession(current) || current.lifecyclePending || current.submittingTurn
         || current.deletionPending || current.deleteDraft || current.branchOperation || current.resumePending
         || !current.projection.acceptsTurns || !input.trim()) return;
+    const promptMode = current.connection.promptAsync === true;
     const branch = current.connection.sessionBranches ? current.projection.branches.selected : undefined;
-    if (current.connection.sessionBranches && !branch) return;
+    if (!promptMode && current.connection.sessionBranches && !branch) return;
     current.submittingTurn = true;
     renderLifecycle(current);
     try {
-        const turn = await command(current, ["submit", branch?.branch_id ?? null, input],
-            id => current.connection.api.submitTurn(current.projection.sessionId, input, id, current.abort.signal, branch),
-            retainTurnSubmission);
-        if (selected === current) {
-            current.projection.recordTurn(turn);
-            ui["turn-input"].value = "";
+        if (promptMode) {
+            const receipt = await command(current, ["submit-prompt", input],
+                id => current.connection.api.submitPrompt(current.projection.sessionId, input, id,
+                    current.abort.signal),
+                retainTurnSubmission);
+            if (selected === current) {
+                // promptAsync returns a submission receipt, not a persisted Turn.
+                current.projection.recordTurn({
+                    turn_id: receipt.submission_id,
+                    state: "Submitted",
+                    state_version: 0,
+                });
+                ui["turn-input"].value = "";
+            }
+        } else {
+            const turn = await command(current, ["submit", branch?.branch_id ?? null, input],
+                id => current.connection.api.submitTurn(current.projection.sessionId, input, id,
+                    current.abort.signal, branch),
+                retainTurnSubmission);
+            if (selected === current) {
+                current.projection.recordTurn(turn);
+                ui["turn-input"].value = "";
+            }
         }
     } catch (error) {
         sessionWriteError(current, error);

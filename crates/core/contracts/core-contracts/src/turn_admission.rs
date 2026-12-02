@@ -1,6 +1,6 @@
 //! Turn 接纳命令的中立存储协议，应用协调器仍然拥有内存队列。
 
-use crate::{SubmitTurn, TurnState};
+use crate::{SubmitTurn, TurnState, model::ModelRef};
 use std::error::Error;
 
 /// 来源于服务端已验证的身份。所有者约束必须由存储在同一快照内核对。
@@ -38,6 +38,14 @@ pub struct AdmissionProvider<'a> {
     pub config_digest: [u8; 32],
 }
 
+#[derive(Clone, Copy)]
+pub struct AdmissionModel<'a> {
+    /// 在接纳时解析出的具体模型，包括会话无显式选择时的部署默认。
+    pub selected: &'a ModelRef,
+    /// 解析时读取的显式会话选择，由存储在同一写事务内复核。
+    pub expected: Option<&'a ModelRef>,
+}
+
 pub struct TurnAdmissionPlan<'a> {
     pub request: TurnAdmissionRequest<'a>,
     pub turn_id: &'a str,
@@ -45,6 +53,7 @@ pub struct TurnAdmissionPlan<'a> {
     pub promotion: Option<AdmissionPromotion<'a>>,
     pub model_credential_scope: Option<&'a str>,
     pub provider: Option<AdmissionProvider<'a>>,
+    pub model: Option<AdmissionModel<'a>>,
 }
 
 #[derive(Debug, Eq, PartialEq)]

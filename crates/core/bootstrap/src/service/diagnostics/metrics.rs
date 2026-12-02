@@ -1,17 +1,13 @@
 //! 聚合 HTTP 结果和资源耗时，与遥测采样开关无关。
 
-use axum::{
-    extract::{Request, State},
-    middleware::Next,
-    response::Response,
-};
+use axum::http::StatusCode;
 use serde::Serialize;
 use std::{
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering::Relaxed},
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 #[derive(Clone)]
@@ -54,25 +50,16 @@ impl Metrics {
             http_elapsed_micros: self.0.http_elapsed_micros.load(Relaxed),
         }
     }
-}
-
-pub(in crate::service) async fn observe(
-    State(metrics): State<Metrics>,
-    request: Request,
-    next: Next,
-) -> Response {
-    let started = Instant::now();
-    // 不读取请求路径、Trace ID、正文、Header 或错误文本。
-    let response = next.run(request).await;
-    if response.status().is_client_error() {
-        metrics.0.client_errors.fetch_add(1, Relaxed);
-    } else if response.status().is_server_error() {
-        metrics.0.server_errors.fetch_add(1, Relaxed);
+    pub(in crate::service) fn record(&self, status: StatusCode, elapsed: Duration) {
+        if status.is_client_error() {
+            self.0.client_errors.fetch_add(1, Relaxed);
+        } else if status.is_server_error() {
+            self.0.server_errors.fetch_add(1, Relaxed);
+        }
+        self.0.http_elapsed_micros.fetch_add(
+            u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX),
+            Relaxed,
+        );
+        self.0.completed.fetch_add(1, Relaxed);
     }
-    metrics.0.http_elapsed_micros.fetch_add(
-        u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
-        Relaxed,
-    );
-    metrics.0.completed.fetch_add(1, Relaxed);
-    response
 }

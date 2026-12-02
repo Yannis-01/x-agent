@@ -10,9 +10,12 @@
 "domain" = "interfaces-and-services"
 "plugin_id" = "sdk_integration"
 "logical_plugins" = ["sdk_integration"]
-"source_components" = ["agent-edge", "agent-notifications", "agent-events"]
+"source_components" = ["agent-edge", "agent-notifications", "agent-events", "agent-sse-event-bus"]
 
 [ "dependencies" ]
+
+[ "dependencies"."getrandom" ]
+"version" = "0.4.3"
 
 [ "dependencies"."agent-runtime-activity" ]
 "path" = "../../../../common/runtime-activity"
@@ -29,7 +32,7 @@
 
 [ "dependencies"."tokio" ]
 "version" = "1"
-"features" = ["net", "macros", "io-util", "time", "rt", "sync"]
+"features" = ["net", "macros", "io-util", "time", "rt", "sync", "sync"]
 
 [ "dependencies"."serde" ]
 "version" = "1"
@@ -42,6 +45,16 @@
 
 [ "dependencies"."cordis-plugin-sdk" ]
 "workspace" = true
+
+[ "dependencies"."serde_json" ]
+"version" = "1"
+
+[ "dependencies"."time" ]
+"version" = "0.3"
+"features" = ["formatting", "parsing"]
+
+[ "dependencies"."tracing" ]
+"version" = "0.1"
 
 [ "dev-dependencies" ]
 

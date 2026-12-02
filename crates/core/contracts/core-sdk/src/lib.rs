@@ -2,9 +2,10 @@
 //!
 //! SDK 只依赖公开协议和公共标识，不访问服务端 AppState 或 SQLite。
 
-pub use client::UpdateStream;
+pub use client::{ModelCatalogClient, UpdateStream};
 /// Versioned transport DTOs, independent of Cordis and server implementations.
 pub use core_wire as protocol;
+pub use core_wire::{ProviderConfigProvider, ProviderConfigProvidersResult};
 
 mod approval_operator;
 mod browser_bootstrap;
@@ -77,6 +78,8 @@ pub use worker_resources::WorkerResources;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ClientError {
+    #[error("event state must be restored from a fresh snapshot")]
+    EventStateResetRequired,
     #[error("CodeAgent requires a loopback address")]
     NonLoopback,
     #[error("invalid Bearer token")]

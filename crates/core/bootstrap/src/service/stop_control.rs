@@ -11,6 +11,8 @@ use tokio::sync::watch;
 
 pub(crate) const PATH: &str = "/api/v1/status/stop";
 
+pub(super) const SDK_PATH: &str = "/api/v1/server/shutdown";
+
 /// 仅真实监听入口完成启动器凭据校验后设置。
 #[derive(Clone)]
 pub(crate) struct TrustedLauncher;
@@ -35,6 +37,17 @@ pub(super) async fn request(
     if !input.confirm {
         return validation_response("stopping the service requires confirmation", None);
     }
+    accept(stop)
+}
+
+pub(super) async fn sdk_shutdown(
+    Extension(_launcher): Extension<TrustedLauncher>,
+    Extension(stop): Extension<StopControl>,
+) -> Response {
+    accept(stop)
+}
+
+fn accept(stop: StopControl) -> Response {
     // 和系统退出信号共用排空开关。202 只确认请求已接受，随后才完成最终持久化。
     stop.0.send_replace(true);
     StatusCode::ACCEPTED.into_response()
