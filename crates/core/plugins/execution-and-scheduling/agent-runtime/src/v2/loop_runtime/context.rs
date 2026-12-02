@@ -2,25 +2,35 @@
 
 use super::CleanupListener;
 use core_contracts::{TurnId, execution_and_scheduling::*};
-use std::{collections::BTreeMap, sync::Arc};
+use std::sync::Arc;
 use tokio::time::Instant;
 
 /// 扩展可读取执行事实、调整本轮工作数据；阶段计数与终态由引擎维护。
 pub struct LoopContext {
+    /// 本次 Run 的固定输入：五级身份、prompt、共享实例上下文及独立取消令牌。
     pub(super) input: LoopInput,
+    /// 正在累积的终态报告；outcome、用量、错误、续推记录和清理结果都汇总于此。
     pub(super) report: LoopReport,
+    /// 当前未结算 Turn 的摘要，结算后克隆进 report.turns。
     pub(super) current: TurnSummary,
+    /// 本轮遇到可恢复错误（上下文超限、瞬时故障），允许扩展续推重试；
+    /// 若最终没有扩展续推，结算时升级为 fatal。
     pub(super) recoverable: bool,
+    /// 遇到不可恢复错误；后续阶段与续推停止，但已开启的 Turn 仍走完 Finalize 与 TurnEnd。
     pub(super) fatal: bool,
+    /// 扩展登记的清理监听器；取消或 Run 结束时统一等待，结果写入 report.cleanup。
     pub(super) cleanup: Vec<Arc<dyn CleanupListener>>,
+    /// 本次 Run 的预算配置；轮数、token 与工具调用计数按 Run 独立累计。
     pub(super) limits: LoopLimits,
+    /// 按 max_duration 算出的绝对时限；到达时触发协作取消并记录 MaxDuration。
     pub(super) deadline: Option<Instant>,
+    /// 模型请求已提交但未报告用量，预算无法准确判断时拒绝后续请求。
     pub(super) usage_unknown: bool,
-    pub(super) history: Vec<TurnData>,
-    /// 当前轮的消息、模型回复和工具结果，Turn 结束后移入本 Run 的历史。
-    pub data: TurnData,
-    /// 同一 Run 内供多个扩展共享的键值数据。
-    pub extras: BTreeMap<String, String>,
+    /// 已结算轮次的消息、模型回复和工具结果，供后续 Turn 装配上下文。
+    pub(super) history: Vec<LoopTurn>,
+    /// 交给扩展读写的数据：本轮工作数据 `turn` 与跨轮共享的扩展数据 `extras`。
+    /// 契约类型定义在 `core-contracts`，Waterfall 各边界的监听方都拿到它。
+    pub payload: LoopPayload,
 }
 impl LoopContext {
     pub(super) fn new(input: LoopInput, limits: LoopLimits) -> Self {
@@ -40,9 +50,8 @@ impl LoopContext {
             limits,
             deadline,
             history: Vec::new(),
-            data: Default::default(),
+            payload: Default::default(),
             current: Default::default(),
-            extras: Default::default(),
             fatal: false,
             recoverable: false,
             cleanup: Vec::new(),
@@ -82,7 +91,7 @@ impl LoopContext {
         &self.report.continuation_history
     }
     /// 读取本 Run 此前已结算轮次的消息与工具输出。
-    pub fn history(&self) -> &[TurnData] {
+    pub fn history(&self) -> &[LoopTurn] {
         &self.history
     }
     /// 返回已记录的首个停止原因，供后续阶段沿用。
@@ -160,7 +169,7 @@ impl LoopContext {
         !self.stopped()
     }
     pub(super) fn open_turn(&mut self) {
-        self.data = TurnData::default();
+        self.payload.turn = LoopTurn::default();
         self.current = TurnSummary {
             turn_id: TurnId::new(format!("{}/{}", self.input.run_id, self.turns().len() + 1)),
             ..Default::default()

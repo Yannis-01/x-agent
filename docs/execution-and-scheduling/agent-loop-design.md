@@ -222,7 +222,7 @@ struct LoopContext {
     limits: LoopLimits,
     errors: LoopErrorState,
     continuation_history: Vec<ContinuationRecord>,
-    extension_data: ExtensionData,
+    payload: LoopPayload,
 }
 ~~~
 
@@ -240,9 +240,34 @@ struct LoopContext {
 | `limits` | 保存 `max_turns`、`max_tokens`、`max_tool_calls`、`max_duration` 和 `max_continuations` 等运行限制。 | Run 级。创建时确定，普通扩展不能降低限制或清除已达到的限制。 |
 | `errors` | 保存当前 Turn 及整个 Run 的结构化错误事实，供 Finalize、TurnReport 和 LoopReport 使用。 | 当前 Turn 错误在 Turn Start 前清空，Run 历史只追加。错误写入由 LoopEngine 统一完成。 |
 | `continuation_history` | 保存每轮 Waterfall 返回的 `ContinuationResult`、对应 TurnId 和最终是否开启下一 Turn。 | Run 级。Turn End 后追加，只读。 |
-| `extension_data` | 保存扩展模块需要跨阶段或跨 Turn 传递的附加数据。 | 由扩展通过受控接口读写。不得覆盖身份、错误、用量和生命周期事实。 |
+| `payload` | 保存扩展模块在运行过程中读写的数据：当前 Turn 的工作数据，以及跨阶段、跨 Turn 传递的扩展数据。类型 `LoopPayload` 定义在契约层。 | 由扩展通过 Waterfall 直接读写。不得覆盖身份、错误、用量和生命周期事实。 |
 
 `LoopContext` 的字段按所有权分为三类。`identity`、`agent_context` 和 `limits` 在整个 Run 内保持有效。`current_turn` 保存当前 Turn 的临时数据。`turn_history`、`usage`、`errors.history` 和 `continuation_history` 保存需要跨 Turn 延续的事实。实时停止状态由 `LoopControl` 管理，不复制到 `LoopContext`。Context Assembly 可以读取已归档的 Turn 结果，但不能直接修改上一轮已经结算的事实。
+
+### 5.2 LoopPayload
+
+`LoopPayload` 是 `LoopContext` 中唯一对扩展开放写入的部分。引擎在 Waterfall 的各个边界把它随 `LoopContext` 交给监听方，监听方通过它读取运行数据并回写修改。它定义在 `core-contracts`，外部模块不需要依赖 Loop 的实现 crate。
+
+~~~rust
+struct LoopPayload {
+    turn: LoopTurn,
+    extras: BTreeMap<String, String>,
+}
+
+struct LoopTurn {
+    messages: Vec<KernelMessage>,
+    model_response: String,
+    tool_calls: Vec<String>,
+    tool_results: Vec<ToolResult>,
+}
+~~~
+
+| 字段 | 作用 | 生命周期 |
+|---|---|---|
+| `turn` | 当前 Turn 的工作数据，三个普通 Phase 的输入与产出。`messages` 由 Context Assembly 生成，`model_response` 和 `tool_calls` 由 Model Request 生成，`tool_results` 由 Tool Execution 生成。 | Turn 级。Turn Start 时重置，结算后移入 `turn_history`。 |
+| `extras` | 同一 Run 内供多个扩展共享的键值数据，用于跨阶段、跨 Turn 传递信息。 | Run 级。整个 Run 保留，归档 Turn 时不随之移走。 |
+
+`LoopTurn` 同时用于保存已结算的轮次：`turn_history` 的每一项和 `ContextAssemblyInput.history` 的每一项都是一个 `LoopTurn`。
 
 `LoopErrorState` 是 Loop 内错误事实的唯一写入入口。阶段或扩展返回错误后，执行器立即将错误类型、错误原因和当前阶段写入 `current_turn`，再把错误返回给上层调度。后续 `Finalize`、Continuation Waterfall 和 `LoopReport` 都读取这份记录，不通过重新解析错误文本判断原因。
 
@@ -291,7 +316,7 @@ enum LoopErrorReason {
 }
 ~~~
 
-### 5.2 LoopError 字段
+### 5.3 LoopError 字段
 
 | 字段 | 作用 |
 |---|---|
@@ -463,6 +488,34 @@ Stop Check
 
 `Before Waterfall` 完成后，PhaseExecutor 对被修改的阶段输入执行最终校验。Model Request 的请求完整性、模型能力、上下文预算和停止条件必须在请求修改完成后重新检查。
 
+#### 7.1.1 `LoopContext` 的传递方式
+
+`LoopContext` 由主 Loop 任务独占。每次调用 Waterfall 扩展或事件处理器时，引擎把同一个对象以借用方式交给对方，不复制对象，也不在调用结束后合并副本。
+
+| 调用方 | 拿到的访问权限 | 可用的写入途径 |
+|---|---|---|
+| Waterfall 扩展（Before、After、Turn Start、Turn End、Continuation、Finalize） | `&mut LoopContext` | 直接写入 `payload`：本轮工作数据 `payload.turn` 和扩展共享数据 `payload.extras`；通过受控方法 `request_stop`、`register_cleanup` 登记停止和清理 |
+| 事件处理器（Loop Start、Turn Start Event、Before Event、After Event、Turn End Event、Loop End） | `&LoopContext`，只读 | 无 |
+
+选择直接借用而不是复制后合并，依据以下三条协议要求：
+
+1. 前一个扩展提交的修改必须对后续扩展立即可见。副本只有在每个扩展返回后立即合并才能满足这一点，等价于直接借用。
+2. 扩展失败后已经写入的修改不回滚。副本在失败分支没有合理的合并规则：丢弃会同时丢失停止请求和清理登记，写回则与直接借用相同。
+3. 模块之间不存在并发写入，不需要为同一份 `LoopContext` 增加内部锁。
+
+受保护字段依靠模块可见性隔离：身份、报告、预算、历史、错误和控制标志由引擎维护，扩展无法访问。扩展可写的只有 `payload`；停止与清理只能通过受控方法登记，已登记的停止原因不会被后来的请求覆盖。
+
+#### 7.1.2 Waterfall 的分发实现
+
+Waterfall 扩展链在实现上分为扩展本身和分发入口两部分：
+
+- 扩展实现 `LoopExtension`，通过 `EngineFactory::with_extension` 按优先级注册，同一优先级保持注册顺序。
+- 分发入口实现 `PhaseWaterfall`，由引擎在 Before Waterfall 和 After Waterfall 处调用，并传入当前的 `&mut LoopContext`。分发入口通过 `EngineFactory::with_phase_waterfall` 替换，默认实现不做任何事。
+
+当前的分发入口是占位实现，尚未接入宿主的事件分发能力。扩展仍然直接由引擎逐个调用；分发入口被调用时不向任何外部监听方转发 `LoopContext`。后续接入宿主的 `waterfall` 分发时，只替换 `PhaseWaterfall` 的实现，引擎调用点、调用顺序和错误处理不变。
+
+分发入口返回错误时按所在位置处理：Before 返回错误时阻止本阶段的 Handler，阶段记录为未执行；After 返回错误时追加该错误并继续后续调用。两种情况下 After Waterfall 都会被调用，并看到对应的阶段结果。
+
 ### 7.2 Before Event
 
 `Before Event` 是阶段开始通知。PhaseExecutor 发布阶段标识、`RunId`、`TurnId`、当前输入摘要和当前控制快照，供观测、审计和扩展协调使用。
@@ -492,6 +545,8 @@ Handler 使用 `&mut LoopContext` 写入阶段产出。并发工具任务使用�
 After 扩展不能把 Handler 的失败改写为成功，也不能清除已经记录的错误、取消或请求提交事实。某个 After 扩展失败时，PhaseExecutor 追加该扩展的错误，继续尝试后续 After 扩展，并保留原始 Handler 结果。
 
 如果 Phase 在 `Control Check` 阶段被阻止，Handler 没有执行，After Waterfall 仍可以接收“未执行”结果，用于清理临时准备数据和记录阶段审计。是否执行 After 扩展由 PhaseExecutor 统一决定。
+
+被前置阶段错误或停止整体跳过的 Phase 不进入本节协议：它既不执行 Before Waterfall、After Waterfall，也不发布 Before Event、After Event，只由 LoopEngine 在本轮记录中登记为未执行及原因。
 
 ### 7.6 After Event
 
@@ -972,6 +1027,7 @@ LoopReport::Completed 表示这个 Loop 正常结束，不表示 Runtime 必然�
 15. Finalize 不完整时禁止继续下一 Turn。
 16. 旧 Run 的迟到结果不能修改新 Run。
 17. Loop 只输出 LoopReport，不负责 Execution 终态。
+18. `LoopContext` 在一个 Run 内只有一个实例，所有 Waterfall 扩展拿到的是同一个对象的借用；引擎不复制、不合并副本。
 
 ## 17. 验收测试
 
@@ -988,6 +1044,8 @@ LoopReport::Completed 表示这个 Loop 正常结束，不表示 Runtime 必然�
 | Abort 与续推竞争 | Abort 胜出，不启动下一 Turn |
 | Abort 并行清理 | 一个监听器失败、另一个仍在清理时保持 Interrupting。全部监听器返回后归集错误，再执行 Loop End |
 | max_turns 达到 | 不再提交模型请求 |
+| Phase Waterfall 分发入口 | 默认占位实现在三个普通 Phase 的前后各被调用一次，每次都拿到当前 Run 的 `LoopContext` |
+| Phase Waterfall Before 失败 | Handler 不执行，阶段记录为未执行和对应错误；After 仍被调用并看到“未执行”结果，写入的数据留在同一份 `LoopContext` 中 |
 | 工具等待反馈 | Loop 保持 Running，Action 由外部服务管理 |
 | 工具并发失败 | 所有结果槽位归集，按原始顺序返回 |
 | 旧 Run 迟到结果 | 被 Runtime Supervisor 丢弃或记录为过期 |

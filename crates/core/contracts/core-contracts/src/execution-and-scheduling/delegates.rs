@@ -1,5 +1,5 @@
 //! 会话准备和三个执行阶段的输入、输出与错误数据。
-use super::{AgentContext, RunId, TurnData, UsageSummary};
+use super::{AgentContext, LoopTurn, RunId, UsageSummary};
 use crate::SessionId;
 use serde::{Deserialize, Serialize};
 
@@ -50,7 +50,7 @@ pub struct ContextAssemblyInput {
     pub run_id: RunId,
     /// 此前已结算的 Turn，按执行顺序排列。
     #[serde(default)]
-    pub history: Vec<TurnData>,
+    pub history: Vec<LoopTurn>,
     pub prompt: super::Prompt,
     pub context: AgentContext,
 }

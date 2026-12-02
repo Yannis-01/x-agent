@@ -4,6 +4,7 @@ use super::ToolResult;
 use super::ids::{AgentInstanceId, RunId, RuntimeId, SubmissionId};
 use crate::SessionId;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 /// 句柄的瞬时执行状态；Run 的终态由 `LoopReport::outcome` 保存。
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -260,12 +261,27 @@ pub struct LoopLimits {
     pub max_continuations: Option<u32>,
 }
 
-/// 每轮独立保存消息、模型回复及工具结果，结算后供本 Run 后续轮读取。
+/// Loop 运行过程中交给扩展读写的数据，引擎在 Waterfall 各边界把它传给监听方。
+///
+/// 监听方只能通过本结构修改 Loop：`turn` 保存本轮工作数据，`extras` 保存扩展之间
+/// 跨阶段、跨 Turn 共享的数据。身份、错误、用量、预算和生命周期事实由引擎维护，
+/// 不在其中。
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-pub struct TurnData {
+pub struct LoopPayload {
+    /// 当前轮的消息、模型回复、工具调用和工具结果。
+    pub turn: LoopTurn,
+    /// 同一 Run 内供多个扩展共享的键值数据，跨 Turn 保留。
+    pub extras: BTreeMap<String, String>,
+}
+
+/// 一个 Turn 内的工作数据：三个普通 Phase 的输入与产出，按执行顺序逐步填充。
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct LoopTurn {
+    /// 发送给模型的消息，由 Context Assembly 生成，其后的 Phase 按此顺序读取。
     pub messages: Vec<crate::KernelMessage>,
     /// 本轮模型输出文本，供后续阶段或下一 Turn 装配上下文。
     pub model_response: String,
+    /// 模型返回的工具调用，保持原始顺序；Tool Execution 按相同顺序提交。
     pub tool_calls: Vec<String>,
     /// 每项与本轮同一位置的 tool_calls 相对应。
     pub tool_results: Vec<ToolResult>,
