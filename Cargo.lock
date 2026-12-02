@@ -955,6 +955,7 @@ dependencies = [
  "tokio-util",
  "url",
  "windows-sys 0.61.2",
+ "zeroize",
 ]
 
 [[package]]
@@ -1066,6 +1067,7 @@ dependencies = [
  "opentelemetry-proto",
  "opentelemetry_sdk",
  "prost",
+ "ring",
  "rusqlite",
  "rustix",
  "serde",

@@ -24,6 +24,8 @@ mod platform_stop;
 mod plugin_state_init;
 #[path = "cli/plugin_trust.rs"]
 mod plugin_trust;
+#[path = "cli/resident.rs"]
+mod resident;
 #[path = "cli/revoke_plugin.rs"]
 mod revoke_plugin;
 #[path = "cli/sdk_serve.rs"]
@@ -326,6 +328,19 @@ async fn run() -> io::Result<()> {
         args.next();
         return service_manager::run(action, args);
     }
+    if args.peek().is_some_and(|arg| {
+        matches!(
+            arg.to_str(),
+            Some("resident-connect" | "resident-refresh" | "resident-stop")
+        )
+    }) {
+        let command = args.next().expect("matched command");
+        return service_manager::resident::run(&command, args);
+    }
+    let resident_mode = args.peek().is_some_and(|arg| arg == "resident-run");
+    if resident_mode {
+        args.next();
+    }
     let sdk_mode = args.peek().is_some_and(|arg| arg == "serve");
     let parsed = if sdk_mode {
         args.next();
@@ -337,7 +352,7 @@ async fn run() -> io::Result<()> {
         print_usage(sdk_mode);
         return Ok(());
     };
-    run_service(options, sdk_mode).await
+    run_service(options, sdk_mode, resident_mode).await
 }
 
 fn print_usage(sdk_mode: bool) {
@@ -355,9 +370,10 @@ fn print_usage(sdk_mode: bool) {
     println!("{}", session_recovery::USAGE);
     println!("{}", service_definition::USAGE);
     println!("{}", service_manager::USAGE);
+    println!("codeagent-core resident-stop --data-dir <absolute-path>");
 }
 
-async fn run_service(options: Options, sdk_mode: bool) -> io::Result<()> {
+async fn run_service(options: Options, sdk_mode: bool, resident_mode: bool) -> io::Result<()> {
     let Options {
         data_dir,
         bind,
@@ -370,6 +386,9 @@ async fn run_service(options: Options, sdk_mode: bool) -> io::Result<()> {
         windows_client_credentials,
         managed_service,
     } = options;
+    if resident_mode && (!bind.ip().is_loopback() || managed_service || sdk_mode) {
+        return Err(io::Error::other("invalid resident listener mode"));
+    }
     let observability = core_bootstrap::observability::Observability::initialize();
     #[cfg(not(windows))]
     if windows_client_credentials {
@@ -389,7 +408,7 @@ async fn run_service(options: Options, sdk_mode: bool) -> io::Result<()> {
             let _ = LocalService::record_failed_launch(&data_dir, ReasonCode::InvalidCredential);
         })?;
     // 托管服务自行读取系统凭据，命令行手动启动仍支持受信任启动器传入。
-    let bearer = if managed.is_some() || sdk_mode {
+    let bearer = if managed.is_some() || sdk_mode || resident_mode {
         service_manager::launch::bearer()
     } else {
         env::var("CODEAGENT_BEARER_TOKEN")
@@ -485,7 +504,7 @@ async fn run_service(options: Options, sdk_mode: bool) -> io::Result<()> {
     let stop = match platform_stop::register() {
         Ok(console) => Some(console),
         // 登录任务可能没有控制台，此时仍使用受保护的排空事件。
-        Err(_) if managed.is_some() => None,
+        Err(_) if managed.is_some() || resident_mode => None,
         Err(error) => return Err(error),
     };
     #[cfg(windows)]
@@ -605,6 +624,18 @@ async fn run_service(options: Options, sdk_mode: bool) -> io::Result<()> {
     for launcher in launchers {
         service = service.with_launcher_credential_renewal(move || launcher.publish_initial());
     }
+    let mut resident_stop = None;
+    if resident_mode || (managed_service && service.device_credentials().is_some()) {
+        let (next, signal) = resident::publish(service, &data_dir, managed_service)?;
+        service = next;
+        resident_stop = signal;
+    }
+    let stop = async move {
+        match resident_stop {
+            Some(signal) => tokio::select! {()=signal.wait()=>{},()=stop=>{}},
+            None => stop.await,
+        }
+    };
     let gateway = service.artifact_gateway();
     let worker_provider = service.verified_worker_provider();
     let native_worker = service.verified_worker_text_tool();

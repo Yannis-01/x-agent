@@ -100,6 +100,7 @@ pub struct LocalService {
     // 外部持久化任务可克隆此租约，避免服务 Future 结束后与下一实例并发写入。
     instance_lock: Arc<File>,
     runtime: BuiltinRuntime,
+    pub(crate) resident_sdk: bool,
     sdk_ready: bool,
     transport: Transport,
     bucket: rate_limit::TokenBucket,

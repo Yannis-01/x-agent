@@ -489,23 +489,25 @@ pub fn resolve_bundled_runtime(options: &ServerOptions) -> Result<PathBuf, Launc
         return absolute_binary(path);
     }
     let name = bundled_runtime_name();
-    let platform_path = env::var_os("CODEAGENT_RUNTIME_ALL_DIR")
-        .zip(platform_key())
-        .map(|(path, key)| PathBuf::from(path).join(key));
-    for directory in env::var_os("CODEAGENT_RUNTIME_DIR")
-        .map(PathBuf::from)
-        .into_iter()
-        .chain(platform_path)
-        .chain(std::iter::once(
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("bin"),
-        ))
-    {
+    for directory in configured_runtime_dirs().chain(std::iter::once(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("bin"),
+    )) {
         let candidate = directory.join(name);
         if candidate.is_file() {
             return absolute_binary(candidate);
         }
     }
     Err(LaunchError::BinaryNotFound)
+}
+
+pub(crate) fn configured_runtime_dirs() -> impl Iterator<Item = PathBuf> {
+    let platform_path = env::var_os("CODEAGENT_RUNTIME_ALL_DIR")
+        .zip(platform_key())
+        .map(|(path, key)| PathBuf::from(path).join(key));
+    env::var_os("CODEAGENT_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .into_iter()
+        .chain(platform_path)
 }
 
 pub fn bundled_runtime_name() -> &'static str {

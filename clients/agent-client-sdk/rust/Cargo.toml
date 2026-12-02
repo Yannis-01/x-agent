@@ -6,6 +6,7 @@ description = "Versioned CodeAgent HTTP SDK"
 include = ["src/**", "tests/**", "README.md", "Cargo.toml"]
 
 [dependencies]
+zeroize = "1"
 aes-gcm = "0.10"
 async-stream = "0.3"
 base64 = "0.22"

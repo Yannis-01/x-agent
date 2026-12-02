@@ -419,6 +419,7 @@ impl LocalService {
                     instance_lock,
                     runtime,
                     sdk_ready: false,
+                    resident_sdk: false,
                     transport,
                     bucket,
                     status_file,

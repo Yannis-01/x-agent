@@ -134,6 +134,9 @@
 [ "dependencies"."serde_json" ]
 "version" = "1"
 
+[dependencies.ring]
+version = "0.17"
+
 [ "dependencies"."sha2" ]
 "version" = "0.10"
 
@@ -220,7 +223,7 @@
 
 [ "target"."cfg(unix)"."dependencies"."rustix" ]
 "version" = "1"
-"features" = ["fs"]
+"features" = ["fs", "process"]
 
 [ "dev-dependencies" ]
 

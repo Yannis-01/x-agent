@@ -8,6 +8,40 @@
 
 `ClientOptions.base_url` 接受服务根地址或对应版本的 API 前缀，例如 `http://127.0.0.1:8765` 或 `http://127.0.0.1:8765/api/v2`。地址中的查询、片段或凭据会触发配置错误。
 
+## 按需连接常驻宿主
+
+应用首次连接时，SDK 会在当前用户下启动独立的后台宿主。使用同一数据目录的应用共享该实例，所有客户端退出后服务继续运行。重启电脑后，下次连接会再次启动。无需预先运行安装命令。
+
+```rust
+use codeagent_sdk::connect_or_start_resident;
+
+let client = connect_or_start_resident().await?;
+let health = client.global_health().await?;
+```
+
+如果命令只需确保宿主就绪、输出连接信息后退出，可使用 `ensure_resident_connection()`。返回的 `expires_at` 为 Unix 秒；这份凭据是快照，到期后可再次调用获取当前凭据。`Debug` 隐去令牌，命令通过 `expose_token()` 显式输出。
+
+```rust
+let connection = codeagent_sdk::ensure_resident_connection().await?;
+println!("{}", serde_json::json!({
+    "url": connection.url(),
+    "token": connection.expose_token(),
+    "expires_at": connection.expires_at(),
+}));
+```
+
+部署时将支持常驻协议的 `codeagent-core`（Windows 为 `codeagent-core.exe`）放在应用可执行文件旁边。SDK 也识别打包名 `codeagentcli`，并支持已配置的 `CODEAGENT_BINARY_PATH` 或 SDK 运行时目录。默认服务数据目录按当前用户选择：
+
+- macOS：`~/Library/Application Support/codeagent/resident`
+- Linux：`$XDG_DATA_HOME/codeagent/resident`，未设置时使用 `~/.local/share/codeagent/resident`
+- Windows：`%LOCALAPPDATA%\codeagent\resident`
+
+多个项目默认共享服务。需要指定项目工作目录、使用隔离的数据目录或自定义宿主时，用 `connect_or_start_resident_with_options`，从 `ResidentOptions::default()` 开始只设置需要覆盖的字段。Unix 下已有的按需数据目录须属于当前用户，权限为 `0700`。Windows 下首次拉起需要调用进程所在的 Job 允许创建独立子进程。
+
+应用退出时释放客户端即可。手动停止按需宿主使用 `codeagent-core resident-stop --data-dir <绝对路径>`。已通过 `service-install` 注册的目录继续由系统服务管理器启动和停止，保留其部署配置。宿主重启后再次调用 `connect_or_start_resident` 获取新客户端。
+
+SDK 通过本机回环 HTTP 发送短期设备读写令牌。宿主加密保存发现记录，SDK 在令牌到期前按需刷新。普通业务客户端没有停机权限。
+
 ## 从源码构建与打包
 
 首次检出或契约变更后，在仓库根目录依次运行 `python3 -B scripts/export_openapi.py` 和 `python3 -B scripts/generate_rust_sdk.py`。从干净检出执行这两步后，用 `cargo package --locked --allow-dirty -p codeagent-sdk` 打包。Cargo 会将未入库的生成源码纳入包中并验证编译。

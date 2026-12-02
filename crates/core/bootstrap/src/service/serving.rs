@@ -599,6 +599,7 @@ impl LocalService {
                 state: self.state,
                 transport: self.transport,
                 sdk_ready: self.sdk_ready,
+                resident: self.resident_sdk,
                 plugin_http: self.http.clone(),
                 edge: self
                     .runtime
@@ -744,6 +745,7 @@ struct RouterContext {
     state: ServerState,
     transport: codeagent_plugin_configuration_and_feature_flags::Transport,
     sdk_ready: bool,
+    resident: bool,
     edge: Arc<edge_plugin::EdgeService>,
     plugin_http: Arc<core_services::http_server::HttpServerService>,
     data_dir: std::path::PathBuf,
@@ -777,6 +779,7 @@ fn build_router(
         state,
         transport,
         sdk_ready,
+        resident,
         edge,
         plugin_http,
         data_dir,
@@ -822,12 +825,15 @@ fn build_router(
         )
         .with_state(state.clone());
     // Axum 从外向内执行后挂载的中间件。观测包住访问检查，访问检查先于业务处理器。
-    let sdk_routes = if sdk_ready {
-        axum::Router::new()
-            .route(
-                stop_control::SDK_PATH,
-                axum::routing::post(stop_control::sdk_shutdown),
-            )
+    let mut sdk_routes = axum::Router::new();
+    if sdk_ready {
+        sdk_routes = sdk_routes.route(
+            stop_control::SDK_PATH,
+            axum::routing::post(stop_control::sdk_shutdown),
+        );
+    }
+    if resident || sdk_ready {
+        sdk_routes = sdk_routes
             .route(
                 "/api/v1/global/health",
                 axum::routing::get(crate::sdk_health),
@@ -835,11 +841,9 @@ fn build_router(
             .route(
                 "/api/v2/global/health",
                 axum::routing::get(crate::sdk_health),
-            )
-            .with_state(state.clone())
-    } else {
-        axum::Router::new()
-    };
+            );
+    }
+    let sdk_routes = sdk_routes.with_state(state.clone());
     let app = router_with_transport(state, transport)
         .merge(sdk_routes)
         .merge(local_routes)
