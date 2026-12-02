@@ -22,6 +22,13 @@ pub(super) const MAX_SCOPES: usize = 128;
 const FORMAT: &[u8; 8] = b"CALOGv1\0";
 const NONCE_LEN: usize = 12;
 
+type SyncDirectory = fn(&Path) -> io::Result<()>;
+
+#[cfg(unix)]
+const DIRECTORY_SYNC: Option<SyncDirectory> = Some(sync_directory);
+#[cfg(not(unix))]
+const DIRECTORY_SYNC: Option<SyncDirectory> = None;
+
 /// The random operation identifier also reconciles uncertain replacement errors.
 #[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -85,6 +92,12 @@ pub(super) struct Store {
     path: PathBuf,
     key_id: String,
     key: Mutex<Option<Arc<PlatformLoginStorageKey>>>,
+    write_base: Mutex<WriteBase>,
+}
+
+enum WriteBase {
+    Confirmed(Option<[u8; 16]>),
+    Unconfirmed,
 }
 
 impl Store {
@@ -98,13 +111,21 @@ impl Store {
         hash.update(directory.as_os_str().as_encoded_bytes());
         let hash = hash.finalize();
         let key_id = hex::encode(hash.get(..16).ok_or(LoginError::Storage)?);
-        let store = Self {
+        let mut store = Self {
             path: directory.join(FILE_NAME),
             key_id,
             key: Mutex::new(key),
+            write_base: Mutex::new(WriteBase::Confirmed(None)),
         };
-        let index = store.read()?.unwrap_or_default();
-        Ok((store, index))
+        let index = store.read()?;
+        if let Some(index) = &index {
+            if let Some(sync) = DIRECTORY_SYNC {
+                // The previous instance may have left an unsynchronized directory entry.
+                sync(&directory).map_err(|_| LoginError::Storage)?;
+            }
+            store.write_base = Mutex::new(WriteBase::Confirmed(Some(index.operation)));
+        }
+        Ok((store, index.unwrap_or_default()))
     }
 
     fn key(&self, create: bool) -> Result<Arc<PlatformLoginStorageKey>, LoginError> {
@@ -158,6 +179,28 @@ impl Store {
     }
 
     pub(super) fn commit(&self, index: &Index) -> Result<(), LoginError> {
+        self.commit_with(index, replace_staged, DIRECTORY_SYNC)
+    }
+
+    pub(super) fn require_confirmed(&self) -> Result<(), LoginError> {
+        match *self.write_base.lock().map_err(|_| LoginError::Storage)? {
+            WriteBase::Confirmed(_) => Ok(()),
+            WriteBase::Unconfirmed => Err(LoginError::Storage),
+        }
+    }
+
+    fn commit_with(
+        &self,
+        index: &Index,
+        replace: impl FnOnce(tempfile::NamedTempFile, &Path) -> io::Result<()>,
+        sync: Option<SyncDirectory>,
+    ) -> Result<(), LoginError> {
+        let mut write_base = self.write_base.lock().map_err(|_| LoginError::Storage)?;
+        let WriteBase::Confirmed(previous) = *write_base else {
+            // This instance still has the last confirmed index in memory.
+            // Reopen before making another write against the visible file.
+            return Err(LoginError::Storage);
+        };
         let mut serialized =
             Zeroizing::new(serde_json::to_vec(index).map_err(|_| LoginError::Storage)?);
         let limit = MAX_FILE - FORMAT.len() - NONCE_LEN - AES_256_GCM.tag_len();
@@ -181,15 +224,29 @@ impl Store {
             .and_then(|()| file.write_all(tag.as_ref()))
             .and_then(|()| file.as_file().sync_all())
             .map_err(|_| LoginError::Storage)?;
-        if file.persist(&self.path).is_ok() && sync_directory(directory).is_ok() {
-            return Ok(());
+        if replace(file, &self.path).is_err() {
+            // Readback determines whether replacement occurred. Only a
+            // successful directory sync can confirm an uncertain replacement.
+            match self
+                .read()
+                .map(|actual| actual.map(|index| index.operation))
+            {
+                Ok(Some(actual)) if actual == index.operation && sync.is_some() => {}
+                Ok(actual) if actual == previous && actual != Some(index.operation) => {
+                    return Err(LoginError::Storage);
+                }
+                _ => {
+                    *write_base = WriteBase::Unconfirmed;
+                    return Err(LoginError::Storage);
+                }
+            }
         }
-        // If replacement took effect, keep the in-memory view aligned with the
-        // authenticated index. A different operation ID is a failed commit.
-        match self.read()? {
-            Some(actual) if actual.operation == index.operation => Ok(()),
-            _ => Err(LoginError::Storage),
+        if sync.is_some_and(|sync| sync(directory).is_err()) {
+            *write_base = WriteBase::Unconfirmed;
+            return Err(LoginError::Storage);
         }
+        *write_base = WriteBase::Confirmed(Some(index.operation));
+        Ok(())
     }
 }
 
@@ -239,15 +296,44 @@ fn read_bounded(path: &Path) -> io::Result<Option<Vec<u8>>> {
     Ok(Some(contents))
 }
 
-fn sync_directory(directory: &Path) -> io::Result<()> {
-    #[cfg(unix)]
-    return File::open(directory)?.sync_all();
-    #[cfg(not(unix))]
-    {
-        // The staged file was synchronized before the platform replacement.
-        let _ = directory;
-        Ok(())
+#[cfg(not(windows))]
+fn replace_staged(file: tempfile::NamedTempFile, path: &Path) -> io::Result<()> {
+    file.persist(path).map(|_| ()).map_err(|error| error.error)
+}
+
+#[cfg(windows)]
+fn replace_staged(mut file: tempfile::NamedTempFile, path: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_NORMAL, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+        SetFileAttributesW,
+    };
+
+    let source: Vec<u16> = file.path().as_os_str().encode_wide().chain([0]).collect();
+    let target: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    // SAFETY: Both path buffers are NUL-terminated and stay valid across the calls.
+    // Clear the temporary attribute just as tempfile's Windows persist does.
+    if unsafe { SetFileAttributesW(source.as_ptr(), FILE_ATTRIBUTE_NORMAL) } == 0 {
+        return Err(io::Error::last_os_error());
     }
+    // SAFETY: The same buffers are still valid; both paths are in the same directory.
+    if unsafe {
+        MoveFileExW(
+            source.as_ptr(),
+            target.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    file.disable_cleanup(true);
+    Ok(())
+}
+
+#[cfg(unix)]
+fn sync_directory(directory: &Path) -> io::Result<()> {
+    File::open(directory)?.sync_all()
 }
 
 #[cfg(test)]

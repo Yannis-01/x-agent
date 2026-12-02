@@ -388,6 +388,29 @@ async fn sdv_required_provider_must_be_usable() {
     service.serve_until(ready(())).await.unwrap();
 }
 
+/// SDV for launcher credential publication with required platform login.
+/// # Brief
+/// Refuse startup with no required provider before publishing launcher credentials.
+#[tokio::test]
+async fn sdv_required_platform_login_precedes_launcher_credential_publication() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let marker = root.join("published.fixture");
+    let error = LocalService::open_with_launcher(
+        &root,
+        loopback(),
+        "local-test-launcher",
+        &required_profile(),
+        codeagent_plugin_extension_management::TrustedKeyRing::default(),
+        |_| std::fs::write(&marker, "published"),
+    )
+    .await
+    .err()
+    .unwrap();
+    assert!(error.to_string().contains("no trusted provider bound"));
+    assert!(!marker.exists());
+}
+
 /// SDV for the same held facade across a provider gap and remount.
 /// # Brief
 /// Confirm the outgoing provider receives no more calls and the existing facade routes to B.
@@ -824,6 +847,66 @@ async fn sdv_auth_cli_honors_persisted_provider_pin() {
         Some(active)
     );
     assert_eq!(std::fs::read(sealed_path).unwrap(), committed);
+}
+
+/// SDV for CLI Profile input that waits on an external writer.
+/// # Brief
+/// Verify a blocked explicit Profile read leaves the instance lock available.
+#[cfg(unix)]
+#[test]
+fn sdv_auth_cli_slow_explicit_profile_leaves_instance_lock_available() {
+    use rustix::{
+        fs::{Mode, OFlags, open},
+        io::Errno,
+    };
+    use std::{
+        io::Write,
+        process::{Command, Stdio},
+        thread,
+        time::Instant,
+    };
+
+    let directory = tempfile::tempdir().unwrap();
+    let profile = directory.path().join("slow-profile.yaml");
+    assert!(
+        Command::new("mkfifo")
+            .args(["-m", "600"])
+            .arg(&profile)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let mut reader = fixture_cli(directory.path(), "status")
+        .env("CORE_PLATFORM_LOGIN_TEST_PROFILE", &profile)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut writer = loop {
+        match open(&profile, OFlags::WRONLY | OFlags::NONBLOCK, Mode::empty()) {
+            Ok(fd) => break std::fs::File::from(fd),
+            Err(Errno::NXIO) if Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => {
+                let _ = reader.kill();
+                let _ = reader.wait();
+                panic!("explicit profile reader did not open the FIFO: {error}");
+            }
+        }
+    };
+    let competing = invoke_cli(directory.path(), "status");
+    let write = writer.write_all(b"{}\n");
+    drop(writer);
+    let profile_status = reader.wait_with_output().unwrap();
+    write.unwrap();
+    assert!(profile_status.status.success(), "{:?}", profile_status);
+    assert!(competing.status.success(), "{:?}", competing);
+    assert_eq!(
+        json_lines(&competing.stdout)[0]["command_id"],
+        "auth.status"
+    );
 }
 
 const MATCHING_LOGIN_POLICY: &str =

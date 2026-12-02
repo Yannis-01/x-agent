@@ -26,7 +26,7 @@ use std::{
     sync::{Arc, Weak},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use store::{Index, MAX_SCOPES, Store, StoredSession, random_bytes};
+use store::{Index, MAX_SCOPES, ScopeEntry, Store, StoredSession, random_bytes};
 use tokio::sync::{Mutex, watch};
 
 const PROVIDER_TIMEOUT: Duration = Duration::from_secs(15);
@@ -121,7 +121,9 @@ impl PlatformLoginCoordinator {
 
     fn usable_store(&self) -> Result<&Store, LoginError> {
         self.require_active()?;
-        self.store.as_deref().map_err(|error| *error)
+        let store = self.store.as_deref().map_err(|error| *error)?;
+        store.require_confirmed()?;
+        Ok(store)
     }
 
     fn provider(&self) -> Result<ServiceLease<LoginProviderService>, LoginError> {
@@ -134,9 +136,9 @@ impl PlatformLoginCoordinator {
         caller: &LoginCaller,
         scope: &LoginScope,
     ) -> Result<LoginProgress, LoginError> {
-        self.usable_store()?;
-        let (attempt, generation, manifest, provider) = {
+        let ((attempt, _begin_owner), generation, manifest, provider) = {
             let mut state = self.state.lock().await;
+            self.usable_store()?;
             let provider = self.provider()?;
             let generation = provider.generation();
             state.require_provider(generation)?;
@@ -187,9 +189,9 @@ impl PlatformLoginCoordinator {
         scope: &LoginScope,
         id: &AttemptId,
     ) -> Result<LoginProgress, LoginError> {
-        self.usable_store()?;
         let (generation, claim) = {
             let mut state = self.state.lock().await;
+            self.usable_store()?;
             let attempt = state.attempts.lookup_for_caller(caller, scope, id)?;
             (attempt.binding.generation, attempt.poll(*id)?)
         };
@@ -229,9 +231,9 @@ impl PlatformLoginCoordinator {
         scope: &LoginScope,
         id: &AttemptId,
     ) -> Result<LoginProgress, LoginError> {
-        self.usable_store()?;
         let (generation, progress, remote) = {
             let mut state = self.state.lock().await;
+            self.usable_store()?;
             let attempt = state.attempts.lookup_for_caller(caller, scope, id)?;
             let (progress, remote) = attempt.cancel()?;
             (attempt.binding.generation, progress, remote)
@@ -277,10 +279,7 @@ impl PlatformLoginCoordinator {
                 return Err(LoginError::ReauthenticationRequired);
             }
             let mut index = state.index.clone();
-            if index.scopes.len() >= MAX_SCOPES && !index.scopes.contains_key(&binding.scope) {
-                return Err(LoginError::Storage);
-            }
-            let entry = index.scopes.entry(binding.scope).or_default();
+            let entry = state.admit_scope(&mut index, binding.scope)?;
             entry.epoch = next(entry.epoch)?;
             entry.login_version = next(entry.login_version)?;
             entry.credential_version = next(entry.credential_version)?;
@@ -307,8 +306,8 @@ impl PlatformLoginCoordinator {
     }
 
     async fn status_inner(&self, scope: &LoginScope) -> Result<LoginStatus, LoginError> {
-        self.usable_store()?;
         let state = self.state.lock().await;
+        self.usable_store()?;
         let manifest = self.current_manifest(&state);
         let now = now()?;
         let session = state
@@ -388,9 +387,9 @@ impl PlatformLoginCoordinator {
         &self,
         transition: impl FnOnce(&Self, &mut State) -> Result<T, LoginError> + Send + 'static,
     ) -> Result<T, LoginError> {
-        self.usable_store()?;
         let coordinator = self.clone();
         let mut state = self.state.clone().lock_owned().await;
+        self.usable_store()?;
         let lock = self
             .instance_lock
             .upgrade()
@@ -449,6 +448,38 @@ impl PlatformLoginCoordinator {
 }
 
 impl State {
+    fn admit_scope<'a>(
+        &self,
+        index: &'a mut Index,
+        scope: LoginScope,
+    ) -> Result<&'a mut ScopeEntry, LoginError> {
+        if index.scopes.len() < MAX_SCOPES || index.scopes.contains_key(&scope) {
+            return Ok(index.scopes.entry(scope).or_default());
+        }
+        let idle = index
+            .scopes
+            .iter()
+            .find_map(|(id, entry)| {
+                (entry.session.is_none() && !self.attempts.has_live_attempt(id)).then(|| id.clone())
+            })
+            .ok_or(LoginError::Storage)?;
+        // Carry the highest retired version into the replacement. Even after
+        // a scope is evicted and later recreated, an old refresh cannot match it.
+        let floor = index.scopes.values().fold(0, |highest, entry| {
+            highest
+                .max(entry.epoch)
+                .max(entry.login_version)
+                .max(entry.credential_version)
+        });
+        index.scopes.remove(&idle);
+        Ok(index.scopes.entry(scope).or_insert(ScopeEntry {
+            epoch: floor,
+            login_version: floor,
+            credential_version: floor,
+            session: None,
+        }))
+    }
+
     fn retire(&mut self, generation: u64) {
         self.retired_through = self.retired_through.max(generation);
         self.attempts.retire_through(generation);

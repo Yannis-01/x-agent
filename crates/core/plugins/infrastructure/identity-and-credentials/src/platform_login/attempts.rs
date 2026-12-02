@@ -8,7 +8,7 @@ use core_contracts::platform_login::{
 use std::{
     collections::BTreeMap,
     sync::{
-        Arc,
+        Arc, Weak,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
@@ -38,7 +38,7 @@ pub(super) struct Attempt {
 }
 
 enum Phase {
-    Starting,
+    Starting(Weak<()>),
     Waiting(Waiting),
     Complete(LoginProgress),
 }
@@ -67,9 +67,10 @@ impl Drop for RemotePoll {
 }
 
 impl Attempts {
-    pub fn start(&mut self, binding: AttemptBinding) -> Result<AttemptId, LoginError> {
+    pub fn start(&mut self, binding: AttemptBinding) -> Result<(AttemptId, Arc<()>), LoginError> {
         let now = Instant::now();
-        self.0.retain(|_, attempt| now < attempt.deadline);
+        self.0
+            .retain(|_, attempt| now < attempt.deadline && !attempt.abandoned());
         self.cancel_scope(&binding.scope);
         if self.0.len() >= MAX_ATTEMPTS
             && let Some(id) = self.0.iter().find_map(|(id, attempt)| match attempt.phase {
@@ -88,12 +89,15 @@ impl Attempts {
             .ok_or(LoginError::Storage)?;
         match self.0.entry(id) {
             std::collections::btree_map::Entry::Vacant(entry) => {
+                // The caller owns this marker until it has received the result.
+                // A failed or dropped begin has no public ID and needs no slot.
+                let owner = Arc::new(());
                 entry.insert(Attempt {
                     binding,
                     deadline,
-                    phase: Phase::Starting,
+                    phase: Phase::Starting(Arc::downgrade(&owner)),
                 });
-                Ok(id)
+                Ok((id, owner))
             }
             std::collections::btree_map::Entry::Occupied(_) => Err(LoginError::Storage),
         }
@@ -117,7 +121,7 @@ impl Attempts {
 
     pub fn live(&mut self, id: &AttemptId) -> Result<&mut Attempt, LoginError> {
         let attempt = self.0.get_mut(id).ok_or(LoginError::StaleResult)?;
-        if Instant::now() >= attempt.deadline || matches!(attempt.phase, Phase::Complete(_)) {
+        if !attempt.is_live() {
             attempt.stop(LoginTerminal::Expired);
             return Err(LoginError::StaleResult);
         }
@@ -132,6 +136,12 @@ impl Attempts {
         }
     }
 
+    pub fn has_live_attempt(&self, scope: &LoginScope) -> bool {
+        self.0
+            .values()
+            .any(|attempt| &attempt.binding.scope == scope && attempt.is_live())
+    }
+
     pub fn retire_through(&mut self, generation: u64) {
         for attempt in self.0.values_mut() {
             if attempt.binding.generation <= generation {
@@ -142,6 +152,16 @@ impl Attempts {
 }
 
 impl Attempt {
+    fn abandoned(&self) -> bool {
+        matches!(&self.phase, Phase::Starting(owner) if owner.strong_count() == 0)
+    }
+
+    fn is_live(&self) -> bool {
+        Instant::now() < self.deadline
+            && !self.abandoned()
+            && !matches!(self.phase, Phase::Complete(_))
+    }
+
     pub fn waiting(
         &mut self,
         id: AttemptId,
@@ -168,7 +188,7 @@ impl Attempt {
 
     pub fn poll(&self, id: AttemptId) -> Result<PollClaim, LoginError> {
         match &self.phase {
-            Phase::Starting => Err(LoginError::AttemptUnavailable),
+            Phase::Starting(_) => Err(LoginError::AttemptUnavailable),
             Phase::Waiting(waiting) => {
                 let now = Instant::now();
                 if now < waiting.next_poll || waiting.checking.swap(true, Ordering::AcqRel) {
@@ -203,7 +223,7 @@ impl Attempt {
         let remote = match &self.phase {
             Phase::Waiting(waiting) => Some(waiting.remote.clone()),
             Phase::Complete(progress) => return Ok((progress.clone(), None)),
-            Phase::Starting => None,
+            Phase::Starting(_) => None,
         };
         let progress = LoginProgress::Terminal(LoginTerminal::Cancelled);
         self.complete(progress.clone());

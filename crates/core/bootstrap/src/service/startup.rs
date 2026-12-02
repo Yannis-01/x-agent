@@ -32,6 +32,7 @@ use codeagent_plugin_session_management::storage::{
 };
 use cordis_rs::{FiberState, Service};
 use core_contracts::PluginId;
+use core_contracts::config::PlatformLoginMode;
 use core_contracts::sse_event::EventService;
 use core_services::base::SettingsProvider;
 use core_services::sse_event::SseEventBusService;
@@ -74,6 +75,23 @@ struct StartupBackup {
 struct StartupLogin<'a> {
     profile: &'a Profile,
     composition: TrustedCoreComposition,
+}
+
+impl StartupLogin<'_> {
+    async fn mount(self, service: &mut LocalService) -> io::Result<()> {
+        let mount = mount_platform_login(
+            &service.runtime.context(),
+            &service.data_dir,
+            service.instance_lock.clone(),
+            &self.profile.security.platform_login,
+            Duration::from_secs(self.profile.runtime.health_probe_deadline_seconds),
+            self.composition,
+            None,
+        )
+        .await?;
+        service.platform_login = Some(mount);
+        Ok(())
+    }
 }
 
 impl LocalService {
@@ -630,6 +648,29 @@ impl LocalService {
             service.abort_startup(ReasonCode::RuntimeUnavailable).await;
             return Err(error);
         }
+        let login_required =
+            login.profile.security.platform_login.mode == PlatformLoginMode::Required;
+        let mut login = Some(login);
+        if login_required && !service.maintenance {
+            // Runtime preparation can force recovery-only startup. Only writable
+            // startup requires a provider, and the launcher publishes after it is ready.
+            let ready = async {
+                service
+                    .verify_startup_recovery(&backup_directory, recovered)
+                    .await?;
+                if !service.maintenance
+                    && let Some(login) = login.take()
+                {
+                    login.mount(&mut service).await?;
+                }
+                Ok(())
+            }
+            .await;
+            if let Err(error) = ready {
+                service.abort_startup(ReasonCode::RuntimeUnavailable).await;
+                return Err(error);
+            }
+        }
         if let Err(error) = prepare_credentials(&service) {
             // 凭据失败仍持有实例锁，发布失败时保留上次成功启动时间。
             service.abort_startup(ReasonCode::InvalidCredential).await;
@@ -664,6 +705,9 @@ impl LocalService {
                 ));
             }
             let retired = async {
+                if let Some(login) = service.platform_login.take() {
+                    login.close().await?;
+                }
                 runtime_plugins::retire(&mut service.runtime).await?;
                 critical_services::retire_execution_services(
                     &mut service.runtime,
@@ -682,27 +726,12 @@ impl LocalService {
                 return Err(error);
             }
         }
-        if !service.maintenance {
-            let settings = &login.profile.security.platform_login;
-            let probe_timeout =
-                Duration::from_secs(login.profile.runtime.health_probe_deadline_seconds);
-            match mount_platform_login(
-                &service.runtime.context(),
-                &service.data_dir,
-                service.instance_lock.clone(),
-                settings,
-                probe_timeout,
-                login.composition,
-                None,
-            )
-            .await
-            {
-                Ok(platform_login) => service.platform_login = Some(platform_login),
-                Err(error) => {
-                    service.abort_startup(ReasonCode::RuntimeUnavailable).await;
-                    return Err(error);
-                }
-            }
+        if !service.maintenance
+            && let Some(login) = login
+            && let Err(error) = login.mount(&mut service).await
+        {
+            service.abort_startup(ReasonCode::RuntimeUnavailable).await;
+            return Err(error);
         }
         if let Err(error) = service.activate_prepared_runtime(prepared_artifact).await {
             service.abort_startup(ReasonCode::RuntimeUnavailable).await;

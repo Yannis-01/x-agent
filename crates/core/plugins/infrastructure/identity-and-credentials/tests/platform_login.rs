@@ -25,7 +25,7 @@ use std::{
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use tokio::sync::Notify;
+use tokio::sync::{Notify, watch};
 
 struct Gate {
     entering: Notify,
@@ -47,6 +47,7 @@ impl Gate {
 }
 
 enum Step {
+    Unavailable,
     Immediate(&'static str, &'static str),
     Held(&'static str, &'static str, Arc<Gate>),
     Pending,
@@ -56,6 +57,7 @@ struct FakeProvider {
     manifest: LoginProviderManifest,
     steps: Mutex<VecDeque<Step>>,
     refresh_gate: Option<Arc<Gate>>,
+    refresh_candidate_expiry: Option<watch::Sender<Option<u64>>>,
     poll_gate: Option<Arc<Gate>>,
     refresh_calls: Arc<AtomicUsize>,
     fail_revoke: bool,
@@ -75,6 +77,7 @@ impl FakeProvider {
             },
             steps: Mutex::new(steps.into_iter().collect()),
             refresh_gate: None,
+            refresh_candidate_expiry: None,
             poll_gate: None,
             refresh_calls: Arc::new(AtomicUsize::new(0)),
             fail_revoke: false,
@@ -117,6 +120,7 @@ impl LoginProvider for FakeProvider {
         Box::pin(async move {
             let step = self.steps.lock().unwrap().pop_front().unwrap();
             match step {
+                Step::Unavailable => Err(LoginError::ProviderUnavailable),
                 Step::Immediate(subject, domain) => {
                     Ok(ProviderBegin::Authenticated(self.verified(subject, domain)))
                 }
@@ -161,7 +165,16 @@ impl LoginProvider for FakeProvider {
             if let Some(gate) = &self.refresh_gate {
                 gate.wait().await;
             }
-            Ok(self.verified("A", "domain-a"))
+            let mut candidate = self.verified("A", "domain-a");
+            if let Some(expiry) = &self.refresh_candidate_expiry {
+                candidate.expires_at = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs()
+                    + 3;
+                expiry.send_replace(Some(candidate.expires_at));
+            }
+            Ok(candidate)
         })
     }
 
@@ -277,6 +290,85 @@ async fn subject(service: &PlatformLoginService, scope: &LoginScope) -> Option<S
         .unwrap()
         .session
         .map(|session| session.account.key.subject)
+}
+
+/// Previously signed-out scopes keep their version fences without exhausting admission.
+#[tokio::test]
+async fn sdv_signed_out_scopes_release_capacity_after_reopen() {
+    let data = data_dir();
+    let harness = Harness::start(data.path()).await;
+    let steps = (0..128).map(|_| Step::Immediate("A", "domain-a"));
+    harness
+        .mount(FakeProvider::new("a", "https://a.example.test", steps), 1)
+        .await;
+    for i in 0..128 {
+        let scope = LoginScope::new(format!("old-{i:03}")).unwrap();
+        harness.facade.begin(&owner(), &scope).await.unwrap();
+        assert!(harness.facade.logout(&scope).await.unwrap().had_session);
+    }
+    harness.platform.dispose().await.unwrap();
+    drop(harness);
+
+    let reopened = Harness::start(data.path()).await;
+    assert!(reopened.view.snapshot().is_empty());
+    let steps = [
+        Step::Immediate("B", "domain-b"),
+        Step::Immediate("A", "domain-a"),
+    ];
+    reopened
+        .mount(FakeProvider::new("a", "https://a.example.test", steps), 1)
+        .await;
+    let new_scope = LoginScope::new("new-scope").unwrap();
+    reopened.facade.begin(&owner(), &new_scope).await.unwrap();
+    let recycled = LoginScope::new("old-000").unwrap();
+    let LoginProgress::Authenticated(session) =
+        reopened.facade.begin(&owner(), &recycled).await.unwrap()
+    else {
+        panic!("recycled scope should authenticate");
+    };
+    assert!(session.login_version > 1 && session.credential_version > 1);
+    assert_eq!(
+        subject(&reopened.facade, &new_scope).await.as_deref(),
+        Some("B")
+    );
+}
+
+/// An authorization request that never returns an attempt ID must release its slot.
+#[tokio::test]
+async fn sdv_failed_and_abandoned_begins_release_attempt_capacity() {
+    let data = data_dir();
+    let harness = Harness::start(data.path()).await;
+    let gate = Gate::new();
+    let steps = (0..128)
+        .map(|_| Step::Unavailable)
+        .chain(std::iter::once(Step::Immediate("A", "domain-a")))
+        .chain((0..128).map(|_| Step::Held("A", "domain-a", gate.clone())))
+        .chain(std::iter::once(Step::Immediate("B", "domain-b")));
+    harness
+        .mount(FakeProvider::new("a", "https://a.example.test", steps), 1)
+        .await;
+    for i in 0..128 {
+        let scope = LoginScope::new(format!("unavailable-{i}")).unwrap();
+        assert_eq!(
+            harness.facade.begin(&owner(), &scope).await,
+            Err(LoginError::ProviderUnavailable)
+        );
+    }
+    let scope = LoginScope::new("recovered").unwrap();
+    harness.facade.begin(&owner(), &scope).await.unwrap();
+    for i in 0..128 {
+        let scope = LoginScope::new(format!("abandoned-{i}")).unwrap();
+        let facade = harness.facade.clone();
+        let mut request = tokio::spawn(async move { facade.begin(&owner(), &scope).await });
+        tokio::select! {
+            _ = gate.entering.notified() => {}
+            result = &mut request => panic!("begin never reached the provider: {result:?}"),
+        }
+        request.abort();
+        assert!(request.await.unwrap_err().is_cancelled());
+    }
+    harness.facade.begin(&owner(), &scope).await.unwrap();
+    assert_eq!(subject(&harness.facade, &scope).await.as_deref(), Some("B"));
 }
 
 /// SDV for an old response arriving while provider removal drains its lease.
@@ -548,6 +640,50 @@ async fn sdv_logout_fences_pending_login_and_refresh() {
     assert_eq!(refresh.await.unwrap(), Err(LoginError::StaleResult));
     assert_eq!(subject(&harness.facade, &scope).await, None);
     assert!(harness.view.snapshot().is_empty());
+}
+
+/// SDV for preserving an independent login when the previous session cannot be refreshed.
+#[tokio::test]
+async fn sdv_refresh_invalidation_preserves_pending_login() {
+    let data = data_dir();
+    let login_gate = Gate::new();
+    let harness = Harness::start(data.path()).await;
+    let provider = FakeProvider::new(
+        "a",
+        "https://a.example.test",
+        [
+            Step::Immediate("old-account", "domain-a"),
+            Step::Held("new-account", "domain-a", login_gate.clone()),
+        ],
+    );
+    let _provider = harness.mount(provider, 1).await;
+    let scope = LoginScope::global();
+    harness.facade.begin(&owner(), &scope).await.unwrap();
+    let service = harness.facade.clone();
+    let login = tokio::spawn(async move { service.begin(&owner(), &LoginScope::global()).await });
+    login_gate.entering.notified().await;
+
+    // The fake provider's refresh always returns account A, so it cannot renew old-account.
+    assert_eq!(
+        harness
+            .facade
+            .refresh(&scope, RefreshReason::Explicit)
+            .await,
+        Err(LoginError::ReauthenticationRequired)
+    );
+    assert_eq!(subject(&harness.facade, &scope).await, None);
+    assert!(harness.view.snapshot().is_empty());
+
+    login_gate.release.notify_one();
+    let LoginProgress::Authenticated(session) = login.await.unwrap().unwrap() else {
+        panic!("the independent login should complete");
+    };
+    assert_eq!(session.account.key.subject, "new-account");
+    assert_eq!(
+        subject(&harness.facade, &scope).await.as_deref(),
+        Some("new-account")
+    );
+    assert_eq!(harness.view.snapshot().get(&scope), Some(&session));
 }
 
 /// SDV for distinct account keys even when the user-visible subject matches.
@@ -824,4 +960,90 @@ async fn sdv_refresh_survives_waiter_cancellation_and_advances_only_credential_v
     assert_eq!(renewed.credential_version, 2);
     assert_eq!(renewed.account.key.subject, "A");
     assert_eq!(calls.load(Ordering::Relaxed), 1);
+}
+
+/// SDV for a refresh candidate expiring behind the commit lock during failed replacement.
+#[tokio::test(flavor = "current_thread")]
+async fn sdv_refresh_expiring_behind_commit_lock_clears_the_persisted_session() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let data = data_dir();
+        let harness = Harness::start(data.path()).await;
+        let refresh_gate = Gate::new();
+        let replacement_gate = Gate::new();
+        let (candidate_expiry, mut observed_expiry) = watch::channel(None);
+        let mut provider = FakeProvider::new(
+            "a",
+            "https://a.example.test",
+            [Step::Immediate("A", "domain-a")],
+        );
+        provider.refresh_gate = Some(refresh_gate.clone());
+        provider.refresh_candidate_expiry = Some(candidate_expiry);
+        let mounted = harness.mount(provider, 1).await;
+        let scope = LoginScope::global();
+        harness.facade.begin(&owner(), &scope).await.unwrap();
+        let first_session = harness.view.snapshot().get(&scope).unwrap().clone();
+
+        let service = harness.facade.clone();
+        let refresh = tokio::spawn(async move {
+            service
+                .refresh(&LoginScope::global(), RefreshReason::Explicit)
+                .await
+        });
+        refresh_gate.entering.notified().await;
+
+        let control = harness.control.clone();
+        let blocked_probe = replacement_gate.clone();
+        let replacement = tokio::spawn(async move {
+            control
+                .change_provider(Some(1), async move {
+                    blocked_probe.wait().await;
+                    Err(std::io::Error::other("candidate readiness failed"))
+                })
+                .await
+        });
+        replacement_gate.entering.notified().await;
+        refresh_gate.release.notify_one();
+
+        // On this current-thread runtime, delivering the response and trying
+        // the locked commit run in the same poll before this waiter resumes.
+        let expires_at = observed_expiry
+            .wait_for(Option::is_some)
+            .await
+            .unwrap()
+            .unwrap();
+        let deadline = UNIX_EPOCH + Duration::from_secs(expires_at);
+        assert!(SystemTime::now() < deadline);
+        assert_eq!(harness.view.snapshot().get(&scope), Some(&first_session));
+        while let Ok(remaining) = deadline.duration_since(SystemTime::now()) {
+            tokio::time::sleep(remaining + Duration::from_millis(1)).await;
+        }
+
+        replacement_gate.release.notify_one();
+        assert!(replacement.await.unwrap().is_err());
+        assert_eq!(
+            refresh.await.unwrap(),
+            Err(LoginError::ReauthenticationRequired)
+        );
+        let status = harness.facade.status(&scope).await.unwrap();
+        assert!(status.provider_available);
+        assert!(status.session.is_none());
+        assert!(harness.view.snapshot().is_empty());
+
+        mounted.dispose().await.unwrap();
+        harness.platform.dispose().await.unwrap();
+        drop(harness);
+        let reopened = Harness::start(data.path()).await;
+        assert!(reopened.view.snapshot().is_empty());
+        assert!(
+            reopened
+                .facade
+                .status(&scope)
+                .await
+                .unwrap()
+                .session
+                .is_none()
+        );
+    })
+    .await
+    .expect("refresh fixture did not reach all synchronization points");
 }

@@ -28,9 +28,9 @@ impl PlatformLoginCoordinator {
         scope: &LoginScope,
         _reason: RefreshReason,
     ) -> RefreshResult {
-        self.usable_store()?;
         let mut received = {
             let mut state = self.state.lock().await;
+            self.usable_store()?;
             let provider = self.provider()?;
             let generation = provider.generation();
             state.require_provider(generation)?;
@@ -106,11 +106,12 @@ impl PlatformLoginCoordinator {
     }
 
     async fn commit_refresh(&self, work: RefreshWork, verified: VerifiedLogin) -> RefreshResult {
-        if verified.expires_at <= now()? {
-            return self.invalidate_refresh(work).await;
-        }
         self.storage_transition(move |coordinator, state| {
             verify_refresh(state, &work)?;
+            if verified.expires_at <= now()? {
+                coordinator.commit_refresh_invalidation(state, &work.key.0)?;
+                return Err(LoginError::ReauthenticationRequired);
+            }
             let mut index = state.index.clone();
             let entry = index
                 .scopes
@@ -137,20 +138,25 @@ impl PlatformLoginCoordinator {
     async fn invalidate_refresh(&self, work: RefreshWork) -> RefreshResult {
         self.storage_transition(move |coordinator, state| {
             verify_refresh(state, &work)?;
-            let mut index = state.index.clone();
-            let entry = index
-                .scopes
-                .get_mut(&work.key.0)
-                .ok_or(LoginError::StaleResult)?;
-            entry.epoch = next(entry.epoch)?;
-            entry.session = None;
-            coordinator.seal(&mut index)?;
-            state.attempts.cancel_scope(&work.key.0);
-            coordinator.publish(state, index);
-            Ok(())
+            coordinator.commit_refresh_invalidation(state, &work.key.0)
         })
         .await?;
         Err(LoginError::ReauthenticationRequired)
+    }
+
+    fn commit_refresh_invalidation(
+        &self,
+        state: &mut State,
+        scope: &LoginScope,
+    ) -> Result<(), LoginError> {
+        let mut index = state.index.clone();
+        let entry = index.scopes.get_mut(scope).ok_or(LoginError::StaleResult)?;
+        // The refresh result only invalidates its own session. A pending login
+        // in the same scope keeps the epoch until it commits independently.
+        entry.session = None;
+        self.seal(&mut index)?;
+        self.publish(state, index);
+        Ok(())
     }
 }
 

@@ -64,6 +64,10 @@
 [ "dependencies"."cordis-plugin-sdk" ]
 "workspace" = true
 
+[ "target"."cfg(windows)"."dependencies"."windows-sys" ]
+"version" = "0.61"
+"features" = ["Win32_Storage_FileSystem"]
+
 [ "dev-dependencies" ]
 
 [ "dev-dependencies"."codeagent-plugin-session-management" ]

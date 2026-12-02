@@ -135,6 +135,11 @@ async fn run(
         data_dir,
         profile,
     } = invocation;
+    // Explicit input can block independently of the service data directory.
+    let explicit_yaml = match profile {
+        Some(path) => Some(tokio::fs::read_to_string(path).await?),
+        None => None,
+    };
     let (mut policy, probe_timeout, data_dir, lock) = tokio::task::spawn_blocking(move || {
         let data_dir = match data_dir {
             Some(data_dir) => std::path::absolute(data_dir)?,
@@ -150,7 +155,6 @@ async fn run(
                 error
             }
         })?;
-        let explicit_yaml = profile.map(std::fs::read_to_string).transpose()?;
         let (policy, probe_timeout) =
             resolve_platform_login_policy(&data_dir, explicit_yaml.as_deref())?;
         Ok::<_, io::Error>((policy, probe_timeout, data_dir, Arc::new(lock)))
