@@ -180,6 +180,44 @@ class CiBuildParallel(unittest.TestCase):
         self.assertEqual(self.job.wait(timeout=10), 37, self.log.read_text())
         self.assertFalse(any(self.root.glob("*.pid")))
 
+    def install_catalog_generator(self, inventory):
+        script = Path("scripts/generate_core_plugin_catalog.py")
+        shutil.copyfile(ROOT / script, self.root / script)
+        contracts = self.root / "contracts"
+        contracts.mkdir()
+        (contracts / "core-plugins.json").write_text(inventory)
+        formatter = self.bin / "rustfmt"
+        formatter.write_text("#!/bin/sh\nexec cat\n")
+        formatter.chmod(0o755)
+
+    def test_stale_catalog_preflight_reports_repair_without_changing_output(self):
+        self.install_catalog_generator('{"plugins": []}')
+        relative = Path("crates/core/contracts/core-contracts/src/plugin_descriptor.rs")
+        target = self.root / relative
+        target.parent.mkdir(parents=True)
+        for original in (None, b"// old catalog\n"):
+            with self.subTest(original=original):
+                if original is not None:
+                    target.write_bytes(original)
+                self.start()
+                self.assertNotEqual(self.job.wait(timeout=10), 0)
+                log = self.log.read_text()
+                lines = [line.strip() for line in log.splitlines()]
+                command = "python3 scripts/generate_core_plugin_catalog.py"
+                self.assertLess(lines.index(command), lines.index(command + " --check"))
+                self.assertIn(relative.as_posix(), log)
+                self.assertEqual(target.read_bytes() if target.exists() else None, original)
+                self.assertFalse(any(self.root.glob("*.pid")))
+
+    def test_invalid_catalog_inventory_keeps_parse_error_without_repair_hint(self):
+        self.install_catalog_generator("{")
+        self.start()
+        self.assertNotEqual(self.job.wait(timeout=10), 0)
+        log = self.log.read_text()
+        self.assertIn("JSONDecodeError", log)
+        self.assertNotIn("python3 scripts/generate_core_plugin_catalog.py", log)
+        self.assertFalse(any(self.root.glob("*.pid")))
+
     def test_gate_output_overlapping_cargo_target_starts_no_workers(self):
         target = self.root / "cache" / "cargo"
         target.mkdir(parents=True)

@@ -77,6 +77,7 @@ require_cordis_access
 
 # SSOT and public-boundary checks must fail the build before compiling.
 python3 -B scripts/check_ssot_layout.py
+echo "检查插件目录是否与 contracts/core-plugins.json 同步"
 python3 -B scripts/generate_core_plugin_catalog.py --check
 python3 -B scripts/check_plugin_boundaries.py
 python3 -B scripts/check_test_layout.py
