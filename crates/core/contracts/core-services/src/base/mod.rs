@@ -70,3 +70,5 @@ pub mod maintenance;
 pub use maintenance::*;
 pub mod updates;
 pub use updates::*;
+pub mod subprocess;
+pub use subprocess::*;

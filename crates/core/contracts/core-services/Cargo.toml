@@ -44,4 +44,8 @@
 
 [ "dev-dependencies" ]
 
+[ "dev-dependencies"."tokio" ]
+"version" = "1"
+"features" = ["macros", "rt-multi-thread", "sync", "time"]
+
 [ "build-dependencies" ]

@@ -233,6 +233,14 @@ pub const BUILTIN_PLUGINS: &[LogicalPluginDescriptor] = &[
         delivered: true,
         enterprise: false,
     },
+    LogicalPluginDescriptor {
+        plugin_id: "local_subprocess_executor",
+        domain: "infrastructure",
+        directory: "crates/core/plugins/infrastructure/local-subprocess-executor",
+        crate_name: Some("codeagent_plugin_local_subprocess_executor"),
+        delivered: true,
+        enterprise: false,
+    },
 ];
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ReservedPortContract {

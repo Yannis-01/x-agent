@@ -69,3 +69,6 @@ pub use core_domain_events::{Durability, EventRecord};
 pub mod runtime_diagnostics;
 
 pub mod plugin_descriptor;
+
+mod subprocess;
+pub use subprocess::*;

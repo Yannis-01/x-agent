@@ -48,7 +48,7 @@ Cordis 运行时不在本仓：`cordis-rs`、`cordis-plugin-sdk`、`cordis-loade
 
 ## L2 与实现
 
-28 个逻辑位置包括 22 个平台位置与 6 个企业位置。目前 21 个位置有可运行 MVP，7 个按 SSOT 4.4 仅预留 ID/端口，不创建空实现目录。`contracts/core-plugins.json` 固定逻辑归属和交付状态，`scripts/generate_core_plugin_catalog.py` 生成 Rust 描述符，不能手改生成文件。
+29 个逻辑位置包括 23 个平台位置与 6 个企业位置。目前 22 个位置有可运行 MVP，7 个按 SSOT 4.4 仅预留 ID/端口，不创建空实现目录。`contracts/core-plugins.json` 固定逻辑归属和交付状态，`scripts/generate_core_plugin_catalog.py` 生成 Rust 描述符，不能手改生成文件。
 
 | L1 | plugin_id | 唯一实现 crate | 当前范围 |
 |---|---|---|---|
@@ -80,6 +80,7 @@ Cordis 运行时不在本仓：`cordis-rs`、`cordis-plugin-sdk`、`cordis-loade
 | `infrastructure` | `identity_and_credentials` | `codeagent-plugin-identity-and-credentials` | MVP，企业仓库拆分待办 |
 | `infrastructure` | `kia_checks` | `—` | 仅预留契约 |
 | `observability` | `observability_service` | `codeagent-plugin-observability-service` | MVP |
+| `infrastructure` | `local_subprocess_executor` | `codeagent-plugin-local-subprocess-executor` | MVP |
 
 合并到同一 L2 的组件保留职责模块：会话包含 `sessions/turn_storage/storage`；Agent Runtime 包含 `agent_loop/application/effects/recovery`；后台任务包含 `background/scheduler`；SDK 接入包含 `edge/events/notifications`；授权包含 `gateway/approval`；隔离包含 `executor/worker_host/wasm_host`。组件 Cordis 类型仍用于兼容现有装配，描述符和工厂统一归属父 L2，不再用多个 crate 冒充一个 L2。
 
@@ -122,6 +123,12 @@ flowchart TD
 业务实现按职责分模块；`src/plugin.rs` 与 `src/plugin/` 集中依赖声明、Service 发布、代次接纳和清理。`tests/plugin.rs` 验证真实生命周期，`tests/contract.rs` 验证工厂归属。单元测试位于 `tests/unit/`，通过 cfg/path 访问私有接口。
 
 旧 Service 停止接纳后不会因重挂载而复活；已接纳事务返回实际提交结果。在途任务和 I/O 的许可保留至真实资源释放。维护许可必须来自当前控制器，不能用其他接纳器的许可替换。Edge 的 WebSocket 通过 `ManagedWebSocketUpgrade` 交付 handler 所有权；退役先关闭接纳并等待在途操作，再撤回空闲 handler、释放原始 I/O，不能只关闭 socket 副本后宣称排空。
+
+### Tool L0 本地 provider
+
+`local-subprocess-executor` 已提供真实 provider。宿主持有唯一 `LocalSubprocessHost`，以有界槽位保存实际进程范围与 I/O 的所有权；代次 Service 只是弱接纳视图，调用方丢弃等待或重新挂载不会遗失旧资源。Windows 保留实际进程身份，普通 Job 计数归零或 EXIT 通知不单独证明释放；成功需成员已退出且相关 I/O 资源和任务完成，未知身份继续保留 owner/槽位并使退役报告失败。Unix 同样验证进程组的实际存活与可观测前提，不仅等待根进程。
+
+操作错误与释放回执分开：`wait/terminate` 的成功证明范围已释放，错误只结算操作；已确认释放仍可返回原操作错误并归还槽位，不能把任意错误都解释为 Unknown。Windows 与真实 Linux 组件套件已验证这些行为；macOS 尚无真实运行证据。依赖 procfs 核验退出时，缺少 NSpid 等观测前提会拒绝确认并报告错误；不能据已验环境宣称所有内核和权限配置都已覆盖。此 provider 的定位是普通工具进程底座，不能替代沙箱隔离。
 
 bootstrap 暂时仍包含已有 HTTP 路由和宿主适配；本次把入口与实现目录归属对齐，没有宣称所有业务逻辑已按最终需求重写。
 
