@@ -1,7 +1,7 @@
 //! 服务端持有内建插件句柄并协调关停顺序。
 
 use cordis_plugin_sdk::{
-    FiberHandle, FiberState, Plugin, PreparedPlugin, Runtime, Service, ServiceLookupError,
+    Context, FiberHandle, FiberState, Plugin, PreparedPlugin, Runtime, Service, ServiceLookupError,
 };
 use core_contracts::PluginId;
 use std::{io, sync::Arc};
@@ -86,6 +86,11 @@ impl BuiltinRuntime {
 
     pub fn service<S: Service>(&self) -> Result<Arc<S>, ServiceLookupError> {
         self.runtime.context().lookup_service::<S>()
+    }
+
+    /// The trusted composition root uses this context to dispatch typed events.
+    pub fn context(&self) -> Context {
+        self.runtime.context()
     }
 
     pub async fn mount_service<P: Plugin, S: Service>(

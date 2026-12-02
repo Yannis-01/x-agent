@@ -1,0 +1,58 @@
+
+[ "package" ]
+"name" = "codeagent-plugin-fs"
+"version" = "0.1.0"
+"edition" = "2024"
+
+[ "package"."metadata" ]
+
+[ "package"."metadata"."codeagent" ]
+"domain" = "infrastructure"
+"plugin_id" = "fs"
+"logical_plugins" = ["fs"]
+
+[ "dependencies" ]
+
+[ "dependencies"."core-services" ]
+"path" = "../../../contracts/core-services"
+
+[ "dependencies"."agent-runtime-activity" ]
+"path" = "../../../../common/runtime-activity"
+
+[ "dependencies"."cordis-plugin-sdk" ]
+"workspace" = true
+
+[ "dependencies"."core-contracts" ]
+"path" = "../../../contracts/core-contracts"
+
+[ "dependencies"."tokio" ]
+"version" = "1"
+"features" = ["rt", "sync", "macros", "time"]
+
+[ "dependencies"."tracing" ]
+"version" = "0.1"
+
+[ "dependencies"."opentelemetry" ]
+"version" = "0.31"
+"default-features" = false
+"features" = ["metrics"]
+
+[ "target"."cfg(unix)"."dependencies"."rustix" ]
+"version" = "1"
+"features" = ["fs"]
+
+[ "target"."cfg(windows)"."dependencies"."windows-sys" ]
+"version" = "0.61"
+"features" = ["Win32_Storage_FileSystem"]
+
+[ "dev-dependencies" ]
+
+[ "dev-dependencies"."tempfile" ]
+"version" = "3"
+
+[ "dev-dependencies"."codeagent-plugin-tool-execution" ]
+"path" = "../../tools-and-extensions/tool-execution"
+
+[ "dev-dependencies"."tokio" ]
+"version" = "1"
+"features" = ["macros", "rt", "time"]

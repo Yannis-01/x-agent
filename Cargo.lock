@@ -623,6 +623,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "codeagent-plugin-fs"
+version = "0.1.0"
+dependencies = [
+ "agent-runtime-activity",
+ "codeagent-plugin-tool-execution",
+ "cordis-plugin-sdk",
+ "core-contracts",
+ "core-services",
+ "opentelemetry",
+ "rustix",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "codeagent-plugin-identity-and-credentials"
 version = "0.1.0"
 dependencies = [
@@ -950,6 +967,7 @@ dependencies = [
  "codeagent-plugin-core-primitives",
  "codeagent-plugin-debug-sessions",
  "codeagent-plugin-extension-management",
+ "codeagent-plugin-fs",
  "codeagent-plugin-identity-and-credentials",
  "codeagent-plugin-memory-management",
  "codeagent-plugin-model-access",
