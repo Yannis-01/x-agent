@@ -52,10 +52,10 @@ pub(crate) fn project<'a>(
     }))
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
 enum BlockState {
-    TextStarted,
-    Completed,
+    TextStarted(String),
+    CompletedText(String),
+    CompletedTool,
 }
 
 struct Projection<'a> {
@@ -91,8 +91,10 @@ impl Projection<'_> {
                         },
                     };
                     self.complete_block(0, &block, &mut events)?;
+                } else {
+                    self.complete_pending_text(&reply.action, &mut events)?;
                 }
-                self.finish_message(reply, &mut events)?;
+                self.finish_message(reply, &mut events);
             }
             _ => {}
         }
@@ -148,11 +150,13 @@ impl Projection<'_> {
         self.start_message(None, events);
         match self.blocks.entry(index) {
             Entry::Vacant(entry) => {
-                entry.insert(BlockState::TextStarted);
+                entry.insert(BlockState::TextStarted(text.into()));
                 events.push(block_start(index, json!({ "type": "text", "text": "" })));
             }
-            Entry::Occupied(entry) if *entry.get() == BlockState::TextStarted => {}
-            Entry::Occupied(_) => return Err(ErrorCategory::Validation),
+            Entry::Occupied(mut entry) => match entry.get_mut() {
+                BlockState::TextStarted(started) => started.push_str(text),
+                _ => return Err(ErrorCategory::Validation),
+            },
         }
         events.push(block_delta(
             index,
@@ -168,8 +172,11 @@ impl Projection<'_> {
         events: &mut Vec<LegacyModelEvent>,
     ) -> Result<(), ErrorCategory> {
         self.start_message(None, events);
-        let previous = self.blocks.insert(index, BlockState::Completed);
-        if previous == Some(BlockState::Completed) {
+        let previous = self.blocks.get(&index);
+        if matches!(
+            previous,
+            Some(BlockState::CompletedText(_) | BlockState::CompletedTool)
+        ) {
             return Err(ErrorCategory::Validation);
         }
         let (snapshot, nonempty) = match block {
@@ -183,6 +190,8 @@ impl Projection<'_> {
                         ));
                     }
                 }
+                self.blocks
+                    .insert(index, BlockState::CompletedText(text.clone()));
                 (json!({ "type": "text", "text": text }), !text.is_empty())
             }
             ModelContentBlock::ToolUse { id, name, input } => {
@@ -197,6 +206,7 @@ impl Projection<'_> {
                     index,
                     json!({ "type": "input_json_delta", "partial_json": input.to_string() }),
                 ));
+                self.blocks.insert(index, BlockState::CompletedTool);
                 (
                     json!({ "type": "tool_use", "id": id, "name": name, "input": input }),
                     true,
@@ -219,18 +229,59 @@ impl Projection<'_> {
         Ok(())
     }
 
-    fn finish_message(
-        &self,
-        reply: &ModelReply,
+    fn complete_pending_text(
+        &mut self,
+        action: &ModelAction,
         events: &mut Vec<LegacyModelEvent>,
     ) -> Result<(), ErrorCategory> {
-        if self
+        if !self
             .blocks
             .values()
-            .any(|state| *state != BlockState::Completed)
+            .any(|state| matches!(state, BlockState::TextStarted(_)))
         {
-            return Err(ErrorCategory::Validation);
+            return Ok(());
         }
+        let ModelAction::Final(final_text) = action else {
+            return Err(ErrorCategory::Validation);
+        };
+        let mut remaining = final_text.as_str();
+        let mut pending = Vec::new();
+        for (&index, state) in &self.blocks {
+            let text = match state {
+                BlockState::TextStarted(text) => {
+                    pending.push((index, text.clone()));
+                    text
+                }
+                BlockState::CompletedText(text) => text,
+                BlockState::CompletedTool => return Err(ErrorCategory::Validation),
+            };
+            remaining = remaining
+                .strip_prefix(text.as_str())
+                .ok_or(ErrorCategory::Validation)?;
+        }
+        if !remaining.is_empty() {
+            // A terminal-only suffix belongs to the last block if it is still open.
+            let (index, text) = pending
+                .last_mut()
+                .filter(|(index, _)| {
+                    self.blocks
+                        .last_key_value()
+                        .is_some_and(|(last, _)| last == index)
+                })
+                .ok_or(ErrorCategory::Validation)?;
+            events.push(block_delta(
+                *index,
+                json!({ "type": "text_delta", "text": remaining }),
+            ));
+            text.push_str(remaining);
+        }
+        for (index, text) in pending {
+            self.complete_block(index, &ModelContentBlock::Text { text }, events)?;
+        }
+        Ok(())
+    }
+
+    fn finish_message(&self, reply: &ModelReply, events: &mut Vec<LegacyModelEvent>) {
         let reason = match &reply.action {
             ModelAction::Final(_) => "end_turn",
             ModelAction::TextTool(_) => "tool_use",
@@ -250,7 +301,6 @@ impl Projection<'_> {
             })),
             stream_event(json!({ "type": "message_stop" })),
         ]);
-        Ok(())
     }
 }
 

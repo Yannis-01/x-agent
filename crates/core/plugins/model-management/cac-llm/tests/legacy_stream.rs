@@ -33,6 +33,7 @@ const USAGE: ModelUsage = ModelUsage {
 #[derive(Clone, Copy)]
 enum Response {
     Text,
+    DeltasOnly,
     Terminal,
     Tool,
     Interrupted,
@@ -72,6 +73,20 @@ impl ModelAdapter for Fixture {
                     ModelContentBlock::Text { text: "391".into() },
                     ModelAction::Final("391".into()),
                 )
+            }
+            Response::DeltasOnly => {
+                chunks.extend([
+                    text_delta("前"),
+                    ModelChunk::TextDelta {
+                        block_index: 1,
+                        text: "中".into(),
+                    },
+                    ModelChunk::Finish(Ok(ModelReply {
+                        action: ModelAction::Final("前中后".into()),
+                        usage: USAGE,
+                    })),
+                ]);
+                return Box::pin(stream::iter(chunks));
             }
             Response::Terminal => {
                 return Box::pin(stream::iter([ModelChunk::Finish(Ok(ModelReply {
@@ -488,4 +503,62 @@ async fn failing_block_publication_keeps_verified_terminal_usage() {
     assert_eq!(failure.category, ErrorCategory::Unavailable);
     assert_eq!(failure.usage, Some(USAGE));
     assert_eq!(mounted.calls.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn successful_delta_only_stream_completes_blocks_without_replaying_text() {
+    let mounted = mount(Response::DeltasOnly).await;
+    let sink = Arc::new(RecordingSink::default());
+    let reply = mounted
+        .models
+        .prepare_call(&mounted.model)
+        .unwrap()
+        .complete(request(), context(Some(sink.clone())))
+        .await
+        .unwrap();
+    assert!(matches!(reply.action, ModelAction::Final(text) if text == "前中后"));
+    assert_eq!(reply.usage, USAGE);
+
+    let batches = sink.0.lock().unwrap();
+    let events: Vec<_> = batches.iter().flatten().collect();
+    let deltas: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            LegacyModelEvent::StreamEvent { event } if event["type"] == "content_block_delta" => {
+                Some((&event["index"], &event["delta"]["text"]))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        deltas,
+        [
+            (&json!(0), &json!("前")),
+            (&json!(1), &json!("中")),
+            (&json!(1), &json!("后"))
+        ]
+    );
+    let assistant: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            LegacyModelEvent::Assistant { message, .. } => message["content"][0]["text"].as_str(),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(assistant, ["前", "中后"]);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event_type(event) == "content_block_stop")
+            .count(),
+        2
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event_type(event) == "message_stop")
+            .count(),
+        1
+    );
+    assert_eq!(event_type(events.last().unwrap()), "message_stop");
 }

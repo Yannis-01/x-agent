@@ -3,7 +3,7 @@
 use core_contracts::{
     CallContext, ErrorCategory, KernelModelProvider, KernelModelRequest, ModelAction, ModelAdapter,
     ModelAdapterIdentity, ModelChunk, ModelChunkStream, ModelProviderInfo, ModelRef, ModelReply,
-    ModelUsage, TextProviderIdentity, TransientUpdate,
+    ModelSelectionCatalog, ModelSelectionError, ModelUsage, TextProviderIdentity, TransientUpdate,
 };
 use core_services::base::{AdapterHandle, LlmRuntime};
 use futures_util::{StreamExt, stream};
@@ -26,10 +26,18 @@ const USAGE: ModelUsage = ModelUsage {
 struct Fixture {
     config: u8,
     _registration: Option<AdapterHandle>,
+    readiness: Option<Box<dyn Fn() + Send + Sync>>,
     dispatches: Arc<AtomicUsize>,
 }
 
 impl ModelAdapter for Fixture {
+    fn is_active(&self) -> bool {
+        if let Some(readiness) = &self.readiness {
+            readiness();
+        }
+        true
+    }
+
     fn identity(&self) -> ModelAdapterIdentity {
         let identity = TextProviderIdentity {
             plugin_id: "model-fixture".into(),
@@ -82,6 +90,7 @@ fn adapters(config: u8, dispatches: &Arc<AtomicUsize>) -> BTreeMap<String, Arc<d
     let implementation: Arc<dyn ModelAdapter> = Arc::new(Fixture {
         config,
         _registration: None,
+        readiness: None,
         dispatches: dispatches.clone(),
     });
     [("model".into(), implementation)].into()
@@ -360,6 +369,7 @@ fn refreshing_disposes_unused_adapters_outside_the_registry_write_lock() {
     let discarded: Arc<dyn ModelAdapter> = Arc::new(Fixture {
         config: 1,
         _registration: Some(spare),
+        readiness: None,
         dispatches,
     });
     let (done, completed) = std::sync::mpsc::channel();
@@ -372,4 +382,149 @@ fn refreshing_disposes_unused_adapters_outside_the_registry_write_lock() {
         .expect("adapter drop reentered a held lock")
         .unwrap();
     worker.join().unwrap();
+}
+
+fn register_extra_model(
+    runtime: &LlmRuntime,
+    dispatches: &Arc<AtomicUsize>,
+    readiness: Option<Box<dyn Fn() + Send + Sync>>,
+) -> (AdapterHandle, ModelRef) {
+    let extra = ModelRef {
+        model_id: "discovered".into(),
+        ..model()
+    };
+    let mut routes = adapters(1, dispatches);
+    routes.insert(
+        extra.model_id.clone(),
+        Arc::new(Fixture {
+            config: 2,
+            _registration: None,
+            readiness,
+            dispatches: dispatches.clone(),
+        }),
+    );
+    (runtime.register_adapter(provider(), routes).unwrap(), extra)
+}
+
+#[test]
+fn delisting_prevents_fresh_calls_without_revoking_a_prepared_call() {
+    run(async {
+        let runtime = LlmRuntime::new(model(), vec![], BTreeMap::new());
+        let dispatches = Arc::new(AtomicUsize::new(0));
+        let (handle, extra) = register_extra_model(&runtime, &dispatches, None);
+        let stale = runtime.resolve(&extra).unwrap();
+        let mut prepared = runtime.prepare_call(&extra).unwrap();
+        handle
+            .update_catalog(provider(), adapters(1, &dispatches))
+            .unwrap();
+
+        assert!(runtime.resolve(&extra).is_none());
+        assert!(!stale.is_active());
+        assert_eq!(
+            stale
+                .complete_measured(request(), context())
+                .await
+                .unwrap_err()
+                .category,
+            ErrorCategory::Unavailable
+        );
+        assert_eq!(
+            prepared.complete(request(), context()).await.unwrap().usage,
+            USAGE
+        );
+
+        let mut routes = adapters(1, &dispatches);
+        routes.insert(
+            extra.model_id.clone(),
+            adapters(2, &dispatches).remove("model").unwrap(),
+        );
+        handle.update_catalog(provider(), routes).unwrap();
+        assert!(runtime.resolve(&extra).is_some());
+        assert!(!stale.is_active());
+        assert_eq!(dispatches.load(Ordering::Relaxed), 1);
+    });
+}
+
+#[test]
+fn catalog_write_rechecks_listing_after_readiness_and_skips_a_delisted_model() {
+    use std::{sync::mpsc, thread};
+    let runtime = LlmRuntime::new(model(), vec![], BTreeMap::new());
+    let dispatches = Arc::new(AtomicUsize::new(0));
+    let (checking, checked) = mpsc::channel();
+    let (resume, resume_at) = mpsc::channel();
+    let resume_at = Mutex::new(resume_at);
+    let (handle, extra) = register_extra_model(
+        &runtime,
+        &dispatches,
+        Some(Box::new(move || {
+            checking.send(()).unwrap();
+            resume_at
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+        })),
+    );
+    thread::scope(|scope| {
+        let storing = scope.spawn(|| {
+            runtime.commit_if_available(
+                &extra,
+                Box::new(|| {
+                    panic!("delisted model reached the write callback");
+                }),
+            )
+        });
+        checked.recv_timeout(Duration::from_secs(5)).unwrap();
+        handle
+            .update_catalog(provider(), adapters(1, &dispatches))
+            .unwrap();
+        resume.send(()).unwrap();
+        assert_eq!(
+            storing.join().unwrap(),
+            Err(ModelSelectionError::ModelUnavailable)
+        );
+    });
+}
+
+#[test]
+fn catalog_refresh_waits_until_an_admitted_selection_write_has_committed() {
+    use std::{sync::mpsc, thread};
+    let runtime = LlmRuntime::new(model(), vec![], BTreeMap::new());
+    let dispatches = Arc::new(AtomicUsize::new(0));
+    let (handle, extra) = register_extra_model(&runtime, &dispatches, None);
+    let (entered, writing) = mpsc::channel();
+    let (resume, resume_at) = mpsc::channel();
+    let (updating, at_update) = mpsc::channel();
+    let (updated, after_update) = mpsc::channel();
+
+    thread::scope(|scope| {
+        let storing = scope.spawn(|| {
+            runtime.commit_if_available(
+                &extra,
+                Box::new(move || {
+                    entered.send(()).unwrap();
+                    resume_at.recv_timeout(Duration::from_secs(5)).unwrap();
+                    Ok(())
+                }),
+            )
+        });
+        writing.recv_timeout(Duration::from_secs(5)).unwrap();
+        let refreshing = scope.spawn(move || {
+            updating.send(()).unwrap();
+            let result = handle.update_catalog(provider(), adapters(1, &dispatches));
+            updated.send(result).unwrap();
+            handle
+        });
+        at_update.recv_timeout(Duration::from_secs(5)).unwrap();
+        let early = after_update.recv_timeout(Duration::from_millis(50));
+        resume.send(()).unwrap();
+        assert!(matches!(early, Err(mpsc::RecvTimeoutError::Timeout)));
+        assert_eq!(storing.join().unwrap(), Ok(()));
+        assert_eq!(
+            after_update.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Ok(())
+        );
+        let _registration = refreshing.join().unwrap();
+        assert!(runtime.resolve(&extra).is_none());
+    });
 }

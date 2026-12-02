@@ -114,13 +114,18 @@ impl ModelSelectionBackend for Selection {
         model: &ModelRef,
     ) -> Result<(), ModelSelectionError> {
         self.require_active()?;
-        if !self.config.catalog.is_available(model) {
+        let result = self.config.catalog.commit_if_available(
+            model,
+            Box::new(|| {
+                let _permit = self.admit_write()?;
+                self.config.store.write_session(session_id, scope, model)
+            }),
+        );
+        if result == Err(ModelSelectionError::ModelUnavailable) {
             // 只有会话调用方获准访问时才返回目录校验详情。
             self.config.store.read_session(session_id, scope)?;
-            return Err(ModelSelectionError::ModelUnavailable);
         }
-        let _permit = self.admit_write()?;
-        self.config.store.write_session(session_id, scope, model)
+        result
     }
 
     fn default_preference(
@@ -137,11 +142,17 @@ impl ModelSelectionBackend for Selection {
         model: Option<&ModelRef>,
     ) -> Result<(), ModelSelectionError> {
         self.require_active()?;
-        if model.is_some_and(|model| !self.config.catalog.is_available(model)) {
-            return Err(ModelSelectionError::ModelUnavailable);
+        let commit = || {
+            let _permit = self.admit_write()?;
+            self.config.store.write_default(scope, model)
+        };
+        match model {
+            Some(model) => self
+                .config
+                .catalog
+                .commit_if_available(model, Box::new(commit)),
+            None => commit(),
         }
-        let _permit = self.admit_write()?;
-        self.config.store.write_default(scope, model)
     }
 
     fn initial_model(

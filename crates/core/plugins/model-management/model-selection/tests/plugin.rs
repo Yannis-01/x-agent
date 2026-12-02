@@ -2,8 +2,8 @@ use codeagent_plugin_model_selection::{ModelSelectionPlugin, SelectionConfig};
 use codeagent_plugin_session_management::storage::SqliteStore;
 use cordis_plugin_sdk::{PreparedPlugin, Runtime};
 use core_contracts::{
-    ModelRef, ModelSelectionBackend, ModelSelectionCatalog, ModelSelectionError,
-    SessionCreateCommand, SessionCreator, TurnAdmissionScope,
+    ModelRef, ModelSelectionBackend, ModelSelectionCatalog, ModelSelectionCommit,
+    ModelSelectionError, SessionCreateCommand, SessionCreator, TurnAdmissionScope,
 };
 use core_services::base::ModelSelector;
 use std::sync::Arc;
@@ -23,6 +23,17 @@ impl ModelSelectionCatalog for TestCatalog {
 
     fn is_available(&self, model: &ModelRef) -> bool {
         *model == self.default || self.alternatives.contains(model)
+    }
+
+    fn commit_if_available(
+        &self,
+        model: &ModelRef,
+        commit: ModelSelectionCommit<'_>,
+    ) -> Result<(), ModelSelectionError> {
+        if !self.is_available(model) {
+            return Err(ModelSelectionError::ModelUnavailable);
+        }
+        commit()
     }
 }
 
@@ -156,6 +167,14 @@ impl ModelSelectionCatalog for PausedCatalog {
     }
 
     fn is_available(&self, _: &ModelRef) -> bool {
+        true
+    }
+
+    fn commit_if_available(
+        &self,
+        _: &ModelRef,
+        commit: ModelSelectionCommit<'_>,
+    ) -> Result<(), ModelSelectionError> {
         self.entered
             .lock()
             .unwrap()
@@ -164,7 +183,7 @@ impl ModelSelectionCatalog for PausedCatalog {
             .send(())
             .unwrap();
         self.resume.lock().unwrap().recv().unwrap();
-        true
+        commit()
     }
 }
 

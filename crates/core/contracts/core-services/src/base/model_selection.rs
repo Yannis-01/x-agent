@@ -1,8 +1,6 @@
-use super::LlmRuntime;
 use cordis_rs::Service;
 use core_contracts::{
-    ModelRef, ModelSelectionBackend, ModelSelectionCatalog, ModelSelectionError,
-    SessionModelChoice, TurnAdmissionScope,
+    ModelRef, ModelSelectionBackend, ModelSelectionError, SessionModelChoice, TurnAdmissionScope,
 };
 
 /// 供宿主选模、会话创建和 Turn 接纳共同消费的服务。
@@ -56,15 +54,5 @@ impl ModelSelectionBackend for ModelSelector {
         scope: TurnAdmissionScope<'_>,
     ) -> Result<ModelRef, ModelSelectionError> {
         self.0.initial_model(scope)
-    }
-}
-
-impl ModelSelectionCatalog for LlmRuntime {
-    fn deployment_default(&self) -> &ModelRef {
-        self.default_model()
-    }
-
-    fn is_available(&self, model: &ModelRef) -> bool {
-        self.resolve(model).is_some()
     }
 }

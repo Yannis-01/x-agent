@@ -103,11 +103,15 @@ pub(crate) async fn create_session(
         app.create_session(id);
     }
     drop(app);
-    let model_selection = model_http::session_selection(&state, &session, identity.session_owner())
-        .unwrap_or_else(|_| {
-            // 创建回执已提交。暂时无法读取选择时，客户端仍可重读 Session。
-            tracing::warn!("created session model selection unavailable");
-            None
+    let model_selection = state
+        .identify(&headers, TokenScope::ProvidersRead)
+        .and_then(|_| {
+            model_http::session_selection(&state, &session, identity.session_owner())
+                .unwrap_or_else(|_| {
+                    // 创建回执已提交。暂时无法读取选择时，客户端仍可重读 Session。
+                    tracing::warn!("created session model selection unavailable");
+                    None
+                })
         });
     (
         StatusCode::CREATED,

@@ -738,6 +738,7 @@ fn is_legacy_startup(first: &std::ffi::OsStr) -> bool {
                     | "--bind"
                     | "--profile"
                     | "--model-address"
+                    | "--model-config"
                     | "--model"
                     | "--model-streaming"
                     | "--wasm-memory"

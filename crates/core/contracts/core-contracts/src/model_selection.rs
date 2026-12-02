@@ -49,9 +49,19 @@ pub trait ModelSelectionStore: Send + Sync {
     ) -> Result<(), ModelSelectionError>;
 }
 
+pub type ModelSelectionCommit<'a> = Box<dyn FnOnce() -> Result<(), ModelSelectionError> + 'a>;
+
 pub trait ModelSelectionCatalog: Send + Sync {
     fn deployment_default(&self) -> &ModelRef;
     fn is_available(&self, model: &ModelRef) -> bool;
+
+    /// Commit a synchronous store write while the model remains registered.
+    /// The write must not reenter the catalog.
+    fn commit_if_available(
+        &self,
+        model: &ModelRef,
+        commit: ModelSelectionCommit<'_>,
+    ) -> Result<(), ModelSelectionError>;
 }
 
 pub trait ModelSelectionBackend: Send + Sync {

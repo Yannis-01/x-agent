@@ -5,7 +5,8 @@ use cordis_rs::Service;
 use core_contracts::{
     CallContext, ErrorCategory, KernelModelRequest, LegacyModelEventSink, ModelAdapter,
     ModelAdapterIdentity, ModelChunk, ModelChunkStream, ModelFailure, ModelProviderInfo, ModelRef,
-    ModelReply, TextProviderIdentity,
+    ModelReply, ModelSelectionCatalog, ModelSelectionCommit, ModelSelectionError,
+    TextProviderIdentity,
 };
 use futures_util::{StreamExt, stream};
 use std::{
@@ -210,6 +211,36 @@ impl LlmRuntime {
     }
 }
 
+impl ModelSelectionCatalog for LlmRuntime {
+    fn deployment_default(&self) -> &ModelRef {
+        self.default_model()
+    }
+
+    fn is_available(&self, model: &ModelRef) -> bool {
+        self.route(model).is_some()
+    }
+
+    fn commit_if_available(
+        &self,
+        model: &ModelRef,
+        commit: ModelSelectionCommit<'_>,
+    ) -> Result<(), ModelSelectionError> {
+        // Evaluate adapter readiness outside the registry lock. Once the write is
+        // admitted, registry mutations wait until it is durably committed.
+        let route = self
+            .route(model)
+            .ok_or(ModelSelectionError::ModelUnavailable)?;
+        let _registry = self
+            .registry
+            .read()
+            .map_err(|_| ModelSelectionError::Unavailable)?;
+        if !route.accepts_new_calls() {
+            return Err(ModelSelectionError::ModelUnavailable);
+        }
+        commit()
+    }
+}
+
 impl Service for LlmRuntime {
     const NAME: &'static str = "codeagent.model.catalog";
 }
@@ -259,6 +290,11 @@ impl AdapterHandle {
                 route.lease = self.lease.clone();
             }
         }
+        for (model, route) in &previous.routes {
+            if !registration.routes.contains_key(model) {
+                route.listed.store(false, Ordering::Release);
+            }
+        }
         registration.lease = self.lease.clone();
         let retired = std::mem::replace(previous, Arc::new(registration));
         drop(registry);
@@ -295,9 +331,9 @@ impl AdapterHandle {
 
 impl Drop for AdapterHandle {
     fn drop(&mut self) {
-        self.lease.store(false, Ordering::Release);
         let removed = self.registry.upgrade().and_then(|registry| {
-            let mut registry = registry.write().ok()?;
+            let mut registry = registry.write().unwrap_or_else(|error| error.into_inner());
+            self.lease.store(false, Ordering::Release);
             if Arc::ptr_eq(
                 &registry.providers.get(&self.provider_id)?.lease,
                 &self.lease,
@@ -353,6 +389,7 @@ impl Registration {
                         adapter,
                         identity,
                         lease: lease.clone(),
+                        listed: Arc::new(AtomicBool::new(true)),
                         legacy_projection: None,
                     },
                 )
@@ -382,10 +419,15 @@ struct AdapterRoute {
     adapter: Arc<dyn ModelAdapter>,
     identity: ModelAdapterIdentity,
     lease: Arc<AtomicBool>,
+    listed: Arc<AtomicBool>,
     legacy_projection: Option<(LegacyStreamProjector, ModelRef)>,
 }
 
 impl AdapterRoute {
+    fn accepts_new_calls(&self) -> bool {
+        self.lease.load(Ordering::Acquire) && self.listed.load(Ordering::Acquire)
+    }
+
     fn require_active(&self) -> Result<(), ErrorCategory> {
         if self.is_active() {
             Ok(())
@@ -403,7 +445,10 @@ impl AdapterRoute {
     }
 
     fn check_start(&self, context: &CallContext) -> Result<(), ErrorCategory> {
-        self.require_active()?;
+        // A prepared call retains its adapter across model discovery updates.
+        if !self.adapter.is_active() || !self.lease.load(Ordering::Acquire) {
+            return Err(ErrorCategory::Unavailable);
+        }
         if context.is_cancelled() {
             return Err(ErrorCategory::Cancelled);
         }
@@ -499,7 +544,7 @@ impl PreparedCall {
 
 impl ModelBackend for AdapterRoute {
     fn is_active(&self) -> bool {
-        self.lease.load(Ordering::Acquire) && self.adapter.is_active()
+        self.adapter.is_active() && self.accepts_new_calls()
     }
 
     fn preflight(

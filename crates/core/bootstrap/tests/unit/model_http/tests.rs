@@ -245,6 +245,16 @@ async fn selection_validates_ownership_and_updates_snapshot() {
             Duration::from_secs(60),
         )
         .unwrap();
+    let write_only = devices
+        .issue_token("fixture", &[TokenScope::Write], Duration::from_secs(60))
+        .unwrap();
+    let catalog_writer = devices
+        .issue_token(
+            "fixture",
+            &[TokenScope::Write, TokenScope::ProvidersRead],
+            Duration::from_secs(60),
+        )
+        .unwrap();
     let mut state = ServerState::with_storage(store.clone());
     state.devices = Some(devices);
     let mut runtime = BuiltinRuntime::new();
@@ -278,7 +288,40 @@ async fn selection_validates_ownership_and_updates_snapshot() {
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "{json}");
-    assert_eq!(json["model_selection"]["provider_id"], "deepseek");
+    assert!(json.get("model_selection").is_none());
+
+    for (token, session, can_read) in [
+        (write_only.expose_secret(), "write-only", false),
+        (catalog_writer.expose_secret(), "catalog-writer", true),
+    ] {
+        let (status, receipt) = request(
+            &app,
+            Method::POST,
+            "/api/v1/sessions",
+            token,
+            Some(json!({"session_id": session})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{receipt}");
+        if can_read {
+            assert_eq!(receipt["model_selection"]["provider_id"], "deepseek");
+        } else {
+            assert!(receipt.get("model_selection").is_none());
+        }
+    }
+    let (status, saved) = request(
+        &app,
+        Method::GET,
+        "/api/v1/sessions/write-only",
+        token,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        saved["model_selection"],
+        json!({"provider_id": "deepseek", "model_id": "model"})
+    );
 
     for (session, provider_id, expected) in [
         ("foreign", "missing", StatusCode::NOT_FOUND),
