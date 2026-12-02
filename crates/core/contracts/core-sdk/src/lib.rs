@@ -5,6 +5,7 @@
 pub use client::UpdateStream;
 /// Versioned transport DTOs, independent of Cordis and server implementations.
 pub use core_wire as protocol;
+pub use core_wire::{ProviderConfigProvider, ProviderConfigProvidersResult};
 
 mod approval_operator;
 mod browser_bootstrap;

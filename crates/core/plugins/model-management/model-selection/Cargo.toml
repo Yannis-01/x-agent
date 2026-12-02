@@ -1,0 +1,28 @@
+[ "package" ]
+"name" = "codeagent-plugin-model-selection"
+"version" = "0.1.0"
+"edition" = "2024"
+
+[ "package"."metadata"."codeagent" ]
+"domain" = "model-management"
+"plugin_id" = "model_selection"
+"logical_plugins" = ["model_selection"]
+
+[ "dependencies"."core-contracts" ]
+"path" = "../../../contracts/core-contracts"
+
+[ "dependencies"."core-services" ]
+"path" = "../../../contracts/core-services"
+
+[ "dependencies"."cordis-plugin-sdk" ]
+"workspace" = true
+
+[ "dev-dependencies"."tokio" ]
+"version" = "1"
+"features" = ["macros", "rt"]
+
+[ "dev-dependencies"."codeagent-plugin-session-management" ]
+"path" = "../../context-management/session-management"
+
+[ "dev-dependencies"."tempfile" ]
+"version" = "3"

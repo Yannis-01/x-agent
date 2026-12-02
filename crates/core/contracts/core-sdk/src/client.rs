@@ -5,6 +5,7 @@ mod credentials;
 mod diagnostics;
 mod manual_backup;
 mod manual_health;
+mod model_selection;
 mod notifications;
 mod owner_approval;
 mod plugins;

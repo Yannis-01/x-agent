@@ -1,0 +1,20 @@
+[package]
+name = "codeagent-plugin-cac-llm"
+version = "0.1.0"
+edition = "2024"
+
+[package.metadata.codeagent]
+domain = "model-management"
+plugin_id = "cac_llm"
+logical_plugins = ["cac_llm"]
+
+[dependencies]
+cordis-plugin-sdk = { workspace = true }
+core-contracts = { path = "../../../contracts/core-contracts" }
+core-services = { path = "../../../contracts/core-services" }
+futures-util = "0.3"
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "time"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt"] }

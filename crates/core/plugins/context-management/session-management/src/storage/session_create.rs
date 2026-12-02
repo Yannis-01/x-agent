@@ -1,10 +1,12 @@
 //! 单用户 Session 创建事务和幂等回执。
 
-use crate::storage::{SqliteStore, StorageError, StorageResult};
-use core_contracts::{SessionCreateCommand, SessionCreateError, SessionCreator};
+use crate::storage::{
+    SqliteStore, StorageError, StorageResult, session_model_selection::save_selection,
+};
+use core_contracts::{ModelRef, SessionCreateCommand, SessionCreateError, SessionCreator};
 use rusqlite::{OptionalExtension, Transaction, params};
 
-const LOCAL_OWNER: &str = "local-user";
+pub(super) const LOCAL_OWNER: &str = "local-user";
 const LOCAL_WORKSPACE: &str = "workspace-local";
 
 pub struct SessionCreate<'a> {
@@ -20,15 +22,20 @@ impl SessionCreator for SqliteStore {
     fn create_session(&self, command: SessionCreateCommand<'_>) -> Result<(), SessionCreateError> {
         let session_id = command.session_id().as_str();
         let result = match command.request() {
-            Some(request) => self.create_local_session(SessionCreate {
-                session_id,
-                request_id: request.request_id.as_str(),
-                idempotency_key: request.idempotency_key.as_str(),
-                workspace_id: request.workspace_id.as_str(),
-                title: &request.title,
-                config_profile: &request.config_profile,
-            }),
-            None => self.create_legacy_local_session(session_id),
+            Some(request) => self.create_local_session_with_model(
+                SessionCreate {
+                    session_id,
+                    request_id: request.request_id.as_str(),
+                    idempotency_key: request.idempotency_key.as_str(),
+                    workspace_id: request.workspace_id.as_str(),
+                    title: &request.title,
+                    config_profile: &request.config_profile,
+                },
+                command.initial_model(),
+            ),
+            None => {
+                self.create_legacy_local_session_with_model(session_id, command.initial_model())
+            }
         };
         result.map_err(SessionCreateError::from)
     }
@@ -48,13 +55,29 @@ impl From<StorageError> for SessionCreateError {
 impl SqliteStore {
     /// 兼容旧只发送 Session ID 的请求，同样在事务内检查默认工作区归属。
     pub fn create_legacy_local_session(&self, session_id: &str) -> StorageResult<()> {
+        self.create_legacy_local_session_with_model(session_id, None)
+    }
+
+    fn create_legacy_local_session_with_model(
+        &self,
+        session_id: &str,
+        initial_model: Option<&ModelRef>,
+    ) -> StorageResult<()> {
         self.with_immediate_write_transaction(|transaction| {
-            insert_local_session(transaction, LOCAL_WORKSPACE, session_id)
+            insert_local_session(transaction, LOCAL_WORKSPACE, session_id, initial_model)
         })
     }
 
     /// 工作区检查、Session、首个 Branch 和原命令回执共享一个事务。
     pub fn create_local_session(&self, request: SessionCreate<'_>) -> StorageResult<()> {
+        self.create_local_session_with_model(request, None)
+    }
+
+    fn create_local_session_with_model(
+        &self,
+        request: SessionCreate<'_>,
+        initial_model: Option<&ModelRef>,
+    ) -> StorageResult<()> {
         self.with_immediate_write_transaction(|transaction| {
             let matching = transaction.query_row(
                 "SELECT request_id = ?3 AND session_id = ?4 AND workspace_id = ?5
@@ -69,7 +92,7 @@ impl SqliteStore {
                 Some(false) => return Err(StorageError::DuplicateIdempotency),
                 None => {}
             }
-            insert_local_session(transaction, request.workspace_id, request.session_id)?;
+            insert_local_session(transaction, request.workspace_id, request.session_id, initial_model)?;
             transaction.execute(
                 "INSERT INTO session_create_receipts(owner_id, idempotency_key, request_id, session_id,
                     workspace_id, title, config_profile) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
@@ -85,6 +108,7 @@ fn insert_local_session(
     transaction: &Transaction<'_>,
     workspace_id: &str,
     session_id: &str,
+    initial_model: Option<&ModelRef>,
 ) -> StorageResult<()> {
     // 只补齐首版预设工作区，其余 ID 必须已经属于本机主体。
     if workspace_id == LOCAL_WORKSPACE {
@@ -126,6 +150,9 @@ fn insert_local_session(
          VALUES ('branch-' || ?1, ?1, NULL, 'genesis', ?2, '{}', ?3)",
         params![session_id, profile, created_at],
     )?;
+    if let Some(model) = initial_model {
+        save_selection(transaction, session_id, model)?;
+    }
     Ok(())
 }
 

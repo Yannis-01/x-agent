@@ -31,7 +31,7 @@ mod approval_expiry;
 mod approval_ready;
 mod dispatch;
 mod maintenance;
-use dispatch::{DispatchRuntime, StaticDispatch};
+use dispatch::{CatalogDispatch, DispatchRuntime, StaticDispatch};
 pub(crate) use dispatch::{NativeDispatch, OnlineDispatch};
 pub(crate) use maintenance::MaintenanceDispatch;
 #[cfg(test)]
@@ -147,6 +147,30 @@ impl<P: KernelModelProvider, G: KernelTextGateway> TurnScheduler<P, G> {
         )
         .await
     }
+}
+
+pub(crate) async fn run_model_catalog<G: KernelTextGateway>(
+    state: ServerState,
+    catalog: Arc<core_services::base::LlmRuntime>,
+    gateway: G,
+    settings: SchedulerSettings,
+    checkpoint_key: Option<CheckpointSealKey>,
+    shutdown: watch::Receiver<bool>,
+) -> io::Result<()> {
+    let dispatch = CatalogDispatch {
+        catalog: &catalog,
+        gateway: &gateway,
+        checkpoint_key: checkpoint_key.as_ref(),
+        memory_retrieval_enabled: settings.memory_retrieval_enabled,
+    };
+    supervise(
+        state,
+        settings,
+        checkpoint_key.as_ref(),
+        shutdown,
+        &dispatch,
+    )
+    .await
 }
 
 async fn supervise(

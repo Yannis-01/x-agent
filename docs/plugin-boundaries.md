@@ -48,7 +48,7 @@ Cordis 运行时不在本仓：`cordis-rs`、`cordis-plugin-sdk`、`cordis-loade
 
 ## L2 与实现
 
-30 个逻辑位置包括 24 个平台位置与 6 个企业位置。目前 23 个位置有可运行 MVP，7 个按 SSOT 4.4 仅预留 ID 和端口。`contracts/core-plugins.json` 固定逻辑归属和交付状态，Rust 描述符由 `scripts/generate_core_plugin_catalog.py` 生成。
+33 个逻辑位置包括 27 个平台位置与 6 个企业位置。目前 26 个位置有可运行 MVP，7 个按 SSOT 4.4 仅预留 ID 和端口。`contracts/core-plugins.json` 固定逻辑归属和交付状态，Rust 描述符由 `scripts/generate_core_plugin_catalog.py` 生成。
 
 产品 CLI 使用 `crates/common/cmdline-host` 和 `crates/common/cli-framework` 两个独立的 L0 插件。它们从各自的 `src/plugin.rs` 导出 Cordis 适配，复用 `crates/core/contracts/cmdline-contracts` 中的公共接口。CodeAgent 的版本和帮助由独立 L2 插件 `cli_flag_commands` 提供。
 
@@ -58,7 +58,10 @@ Cordis 运行时不在本仓：`cordis-rs`、`cordis-plugin-sdk`、`cordis-loade
 | `context-management` | `memory_management` | `codeagent-plugin-memory-management` | MVP |
 | `context-management` | `context_assembly` | `—` | 仅预留契约 |
 | `model-management` | `model_providers` | `codeagent-plugin-model-providers` | MVP，企业仓库拆分待办 |
-| `model-management` | `model_access` | `codeagent-plugin-model-access` | MVP，企业仓库拆分待办 |
+| `model-management` | `model_access` | `codeagent-plugin-model-access` | MVP，单 Provider 服务发布，企业仓库拆分待办 |
+| `model-management` | `cac_llm` | `codeagent-plugin-cac-llm` | MVP，`cac-llm` 运行时挂载与目录装配 |
+| `model-management` | `model_custom` | `codeagent-plugin-model-custom` | MVP，自定义接入配置与适配器注册 |
+| `model-management` | `model_selection` | `codeagent-plugin-model-selection` | MVP，会话选模与个人默认 |
 | `tools-and-extensions` | `tool_execution` | `codeagent-plugin-tool-execution` | MVP |
 | `tools-and-extensions` | `extension_management` | `codeagent-plugin-extension-management` | MVP |
 | `tools-and-extensions` | `ecosystem_compatibility` | `—` | 仅预留契约 |

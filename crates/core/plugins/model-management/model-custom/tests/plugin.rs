@@ -1,0 +1,264 @@
+use codeagent_plugin_model_custom::{
+    CustomModelConfig, CustomModelPlugin, CustomModels, Factory, ProviderRegistration,
+};
+use cordis_plugin_sdk::{Context, FiberState, PreparedPlugin, Runtime, Service};
+use core_contracts::{
+    CallContext, ErrorCategory, KernelModelRequest, ModelAction, ModelAdapter,
+    ModelAdapterIdentity, ModelChunk, ModelChunkStream, ModelProviderInfo, ModelRef, ModelReply,
+    TextProviderIdentity,
+};
+use core_services::base::LlmRuntime;
+use std::{
+    env, io,
+    path::Path,
+    process::Command,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use tokio::runtime::{Builder, Handle};
+
+const TEST_PROCESS: &str = "CODEAGENT_MODEL_CUSTOM_FIXTURE_PROCESS";
+const FIXTURE_KEY: &str = "fixture-volcano";
+const DEFAULT_MODEL: &str = "deepseek-test";
+const SECOND_MODEL: &str = "zhipu/GLM-test";
+
+#[test]
+fn custom_models_follow_runtime_lifecycle() {
+    // 子进程启动时注入合成凭据，避免并发测试修改全局环境变量。
+    if env::var(TEST_PROCESS).ok().as_deref() != Some("child") {
+        let output = Command::new(env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "custom_models_follow_runtime_lifecycle",
+                "--nocapture",
+            ])
+            .env(TEST_PROCESS, "child")
+            .env("VOLCANO_API_KEY", FIXTURE_KEY)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        return;
+    }
+
+    Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(verify_lifecycle());
+}
+
+async fn verify_lifecycle() {
+    let runtime = Runtime::new(Handle::current());
+    let context = runtime.context();
+    let config = load_config();
+    let default = config.default_model().clone();
+    let glm = ModelRef {
+        provider_id: "volcano".into(),
+        model_id: SECOND_MODEL.into(),
+    };
+    {
+        let connection = config.connection().unwrap();
+        assert_eq!(connection.base_url, "https://gateway.example.invalid/v1");
+        assert!(
+            connection.bearer() == FIXTURE_KEY,
+            "wrong gateway credential"
+        );
+    }
+
+    let custom = Factory
+        .activate(
+            &context,
+            prepare_fixture(config, [DEFAULT_MODEL, SECOND_MODEL]).unwrap(),
+        )
+        .await
+        .unwrap();
+    let pending = custom.state();
+    assert_eq!(pending.state, FiberState::Pending);
+    assert_eq!(pending.missing_dependencies, [LlmRuntime::NAME]);
+    assert!(context.lookup_service::<CustomModels>().is_err());
+
+    let owner = codeagent_plugin_cac_llm::Factory
+        .activate(&context, default.clone())
+        .await
+        .unwrap();
+    assert_eq!(custom.ready().await.unwrap().state, FiberState::Active);
+    assert!(context.lookup_service::<CustomModels>().is_ok());
+    let models = context.lookup_service::<LlmRuntime>().unwrap();
+    assert_eq!(models.default_model(), &default);
+    let [provider]: [ModelProviderInfo; 1] = models.providers().try_into().unwrap();
+    assert_eq!(provider.id, "volcano");
+    assert_eq!(provider.models, [DEFAULT_MODEL, SECOND_MODEL]);
+
+    let request = || KernelModelRequest {
+        messages: &[],
+        remaining_tokens: 64,
+        remaining_cost_micros: 100,
+    };
+    let call = CallContext::new(
+        "request".into(),
+        "trace".into(),
+        Instant::now() + Duration::from_secs(10),
+        "owner".into(),
+    );
+    for model in [&default, &glm] {
+        let reply = models
+            .prepare_call(model)
+            .unwrap()
+            .complete(request(), call.clone())
+            .await
+            .unwrap();
+        assert!(matches!(reply.action, ModelAction::Final(text) if text == model.model_id));
+    }
+
+    let mut prepared = models.prepare_call(&glm).unwrap();
+    assert!(custom.dispose().await.unwrap().cleanup_failures.is_empty());
+    assert!(models.providers().is_empty());
+    assert!(context.lookup_service::<CustomModels>().is_err());
+    assert_eq!(
+        prepared
+            .complete(request(), call)
+            .await
+            .unwrap_err()
+            .category,
+        ErrorCategory::Unavailable,
+    );
+
+    verify_registration_conflict(&context, &models, glm).await;
+    owner.dispose().await.unwrap();
+}
+
+async fn verify_registration_conflict(context: &Context, models: &LlmRuntime, glm: ModelRef) {
+    let occupied = ModelProviderInfo {
+        id: glm.provider_id,
+        name: "Occupied".into(),
+        models: vec![glm.model_id.clone()],
+        default_model: glm.model_id.clone(),
+    };
+    let adapter: Arc<dyn ModelAdapter> = Arc::new(OccupiedRoute);
+    let reservation = models
+        .register_adapter(occupied.clone(), [(glm.model_id, adapter)].into())
+        .unwrap();
+    // 已有同名网关时保持原目录，避免半挂载的代次替换。
+    let failed = context
+        .spawn(
+            PreparedPlugin::prepare(
+                CustomModelPlugin,
+                prepare_fixture(load_config(), [DEFAULT_MODEL, SECOND_MODEL])
+                    .unwrap()
+                    .into(),
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let state = failed.state();
+    assert_eq!(state.state, FiberState::Failed);
+    let failure = state.failure.unwrap();
+    assert!(
+        failure
+            .cause
+            .to_string()
+            .contains(ErrorCategory::Conflict.code()),
+        "{:?}",
+        failure.cause,
+    );
+    assert_eq!(models.providers(), [occupied]);
+    assert!(context.lookup_service::<CustomModels>().is_err());
+    failed.dispose().await.unwrap();
+    drop(reservation);
+    assert!(models.providers().is_empty());
+}
+
+fn load_config() -> CustomModelConfig {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/providers.json");
+    CustomModelConfig::load(&path).unwrap()
+}
+
+fn prepare_fixture(
+    config: CustomModelConfig,
+    discovered_models: impl IntoIterator<Item = &'static str>,
+) -> io::Result<ProviderRegistration> {
+    config.prepare(
+        discovered_models
+            .into_iter()
+            .map(|model| {
+                (
+                    model.into(),
+                    Arc::new(FixtureProvider(model.into())) as Arc<dyn ModelAdapter>,
+                )
+            })
+            .collect(),
+    )
+}
+
+#[test]
+fn registration_requires_a_default_model_adapter() {
+    let error = prepare_fixture(load_config(), [SECOND_MODEL])
+        .err()
+        .unwrap();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    assert!(
+        error
+            .to_string()
+            .contains("default model adapter is missing")
+    );
+}
+
+struct FixtureProvider(String);
+
+impl ModelAdapter for FixtureProvider {
+    fn identity(&self) -> ModelAdapterIdentity {
+        ModelAdapterIdentity {
+            approval: Some(fixture_identity()),
+            ..Default::default()
+        }
+    }
+
+    fn stream<'a>(
+        &'a self,
+        _request: KernelModelRequest<'a>,
+        _context: CallContext,
+    ) -> ModelChunkStream<'a> {
+        Box::pin(futures_util::stream::iter([
+            ModelChunk::TextDelta {
+                block_index: 0,
+                text: self.0.clone(),
+            },
+            ModelChunk::Finish(Ok(ModelReply {
+                action: ModelAction::Final(self.0.clone()),
+                usage: Default::default(),
+            })),
+        ]))
+    }
+}
+
+struct OccupiedRoute;
+
+impl ModelAdapter for OccupiedRoute {
+    fn identity(&self) -> ModelAdapterIdentity {
+        ModelAdapterIdentity {
+            approval: Some(fixture_identity()),
+            ..Default::default()
+        }
+    }
+
+    fn stream<'a>(
+        &'a self,
+        _request: KernelModelRequest<'a>,
+        _context: CallContext,
+    ) -> ModelChunkStream<'a> {
+        unreachable!("reserved route is only used to force a registration conflict")
+    }
+}
+
+fn fixture_identity() -> TextProviderIdentity {
+    TextProviderIdentity {
+        plugin_id: "fixture.provider".into(),
+        plugin_version: "1".into(),
+        config_digest: [0; 32],
+    }
+}

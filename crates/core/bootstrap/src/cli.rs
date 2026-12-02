@@ -2,6 +2,7 @@
 
 use codeagent_plugin_agent_runtime::agent_loop::TextOperation;
 use codeagent_plugin_configuration_and_feature_flags::Profile;
+use codeagent_plugin_model_custom::CustomModelConfig;
 use codeagent_plugin_model_providers::LoopbackModelProvider;
 use core_bootstrap::{
     LocalService, ReasonCode, WasiMemoryBinding, WasiTextBinding, WorkerBinding, WorkerTextGateway,
@@ -47,13 +48,14 @@ mod worker_memory_cli_tests;
 mod worker_provider_cli_tests;
 
 const DEFAULT_BIND: &str = "127.0.0.1:8765";
-const USAGE: &str = "codeagent-server --data-dir <path> [--bind <loopback:port>] [--profile <yaml>] [--model-address <loopback:port> --model <id> [--model-streaming true]] [--wasm-memory <plugin@version>] [--wasm-text-tool <operation=plugin@version>] [--worker <plugin@version#sha256> | --worker-stateful <plugin@version#sha256> | --worker-stateful-text-tool <operation=plugin@version#sha256> | --worker-text-tool <operation=plugin@version#sha256> | --worker-stream-text-tool <operation=plugin@version#sha256> | --worker-provider <plugin@version#sha256> | --worker-memory <plugin@version#sha256> | --worker-executor <plugin@version#sha256>] [--windows-client-credentials] [--disable-update]";
+const USAGE: &str = "codeagent-server --data-dir <path> [--bind <loopback:port>] [--profile <yaml>] [--model-config <json> | --model-address <loopback:port> --model <id> [--model-streaming true]] [--wasm-memory <plugin@version>] [--wasm-text-tool <operation=plugin@version>] [--worker <plugin@version#sha256> | --worker-stateful <plugin@version#sha256> | --worker-stateful-text-tool <operation=plugin@version#sha256> | --worker-text-tool <operation=plugin@version#sha256> | --worker-stream-text-tool <operation=plugin@version#sha256> | --worker-provider <plugin@version#sha256> | --worker-memory <plugin@version#sha256> | --worker-executor <plugin@version#sha256>] [--windows-client-credentials] [--disable-update]";
 
 struct Options {
     data_dir: PathBuf,
     bind: SocketAddr,
     profile: Option<PathBuf>,
     model_provider: Option<(SocketAddr, String)>,
+    model_config: Option<PathBuf>,
     model_streaming: bool,
     wasm_tools: Vec<WasiTextBinding>,
     wasm_memory: Option<WasiMemoryBinding>,
@@ -69,6 +71,7 @@ fn options(mut args: impl Iterator<Item = OsString>) -> io::Result<Option<Option
     let mut profile = None;
     let mut model_address: Option<SocketAddr> = None;
     let mut model_name = None;
+    let mut model_config = None;
     let mut model_streaming = None;
     let mut wasm_tools = Vec::<WasiTextBinding>::new();
     let mut wasm_memory = None;
@@ -97,6 +100,14 @@ fn options(mut args: impl Iterator<Item = OsString>) -> io::Result<Option<Option
                 model_address = Some(
                     args.next()
                         .and_then(|addr| addr.to_str()?.parse().ok())
+                        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, USAGE))?,
+                );
+            }
+            Some("--model-config") if model_config.is_none() => {
+                model_config = Some(
+                    args.next()
+                        .filter(|value| !value.is_empty())
+                        .map(PathBuf::from)
                         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, USAGE))?,
                 );
             }
@@ -191,6 +202,19 @@ fn options(mut args: impl Iterator<Item = OsString>) -> io::Result<Option<Option
         _ => return Err(io::Error::new(io::ErrorKind::InvalidInput, USAGE)),
     };
     let model_streaming = model_streaming.unwrap_or(false);
+    if model_config.is_some()
+        && (model_provider.is_some()
+            || model_streaming
+            || managed_service
+            || worker.is_some()
+            || wasm_memory.is_some()
+            || !wasm_tools.is_empty())
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "model-config requires a standalone launch without loopback, Worker or WASI model options",
+        ));
+    }
     if model_streaming && model_provider.is_none() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -235,6 +259,7 @@ fn options(mut args: impl Iterator<Item = OsString>) -> io::Result<Option<Option
         bind,
         profile,
         model_provider,
+        model_config,
         model_streaming,
         wasm_tools,
         wasm_memory,
@@ -344,6 +369,7 @@ async fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
         bind,
         profile,
         model_provider,
+        model_config,
         model_streaming,
         wasm_tools,
         wasm_memory,
@@ -484,6 +510,13 @@ async fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
                 })
                 .map_err(io::Error::other)
         })
+        .transpose()
+        .inspect_err(|_| {
+            let _ = LocalService::record_failed_launch(&data_dir, ReasonCode::InvalidConfiguration);
+        })?;
+    let custom_models = model_config
+        .as_deref()
+        .map(CustomModelConfig::load)
         .transpose()
         .inspect_err(|_| {
             let _ = LocalService::record_failed_launch(&data_dir, ReasonCode::InvalidConfiguration);
@@ -632,6 +665,9 @@ async fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
     observability.ready();
     let serve = async {
         // 各模式均持有完整的服务状态，只将实际选中的服务循环放入堆中。
+        if let Some(config) = custom_models {
+            return Box::pin(service.serve_with_custom_models(config, gateway, stop)).await;
+        }
         if service.has_online_worker_provider() {
             return Box::pin(service.serve_with_online_worker_provider(gateway, stop)).await;
         }

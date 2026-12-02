@@ -4,12 +4,13 @@ use super::{AdmissionOutcome, MessageTurnAdmission};
 use crate::storage::{
     SnapshotTrigger, SqliteStore, StorageError, StorageResult,
     provider_observation::ProviderConfigBinding,
+    session_model_selection::{read_selection, require_visible_session},
     session_recovery::read_session_recovery,
     turn_state::{TurnVersion, TurnWrite},
 };
 use core_contracts::{
     AdmissionVersion, TurnAdmissionError, TurnAdmissionPlan, TurnAdmissionReceipt,
-    TurnAdmissionRequest, TurnAdmissionScope, TurnAdmissionStore, TurnAdmissionWrite, TurnState,
+    TurnAdmissionRequest, TurnAdmissionStore, TurnAdmissionWrite, TurnState,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 
@@ -59,6 +60,12 @@ impl TurnAdmissionStore for SqliteStore {
                     return Ok(WriteReceipt::Replayed(replay));
                 }
                 require_recovered(db, request)?;
+                if let Some(model) = plan.model
+                    && (plan.provider.is_none()
+                        || read_selection(db, session_id)?.as_ref() != model.expected)
+                {
+                    return Err(StorageError::TurnConflict);
+                }
                 let now =
                     db.query_row("SELECT strftime('%Y-%m-%dT%H:%M:%fZ', 'now')", [], |row| {
                         row.get::<_, String>(0)
@@ -118,6 +125,17 @@ impl TurnAdmissionStore for SqliteStore {
                 let AdmissionOutcome::Committed(queue_sequence) = result else {
                     return Err(StorageError::DuplicateIdempotency);
                 };
+                if let Some(model) = plan.model {
+                    db.execute(
+                        "INSERT INTO turn_model_bindings(turn_id, provider_id, model_id)
+                         VALUES (?1, ?2, ?3)",
+                        params![
+                            plan.turn_id,
+                            model.selected.provider_id,
+                            model.selected.model_id
+                        ],
+                    )?;
+                }
                 Ok(WriteReceipt::Committed {
                     receipt: TurnAdmissionReceipt {
                         turn_id: plan.turn_id.to_owned(),
@@ -166,23 +184,7 @@ enum WriteReceipt {
 }
 
 fn require_scope(db: &Connection, request: TurnAdmissionRequest<'_>) -> StorageResult<()> {
-    let owner = match request.scope {
-        TurnAdmissionScope::Launcher => None,
-        TurnAdmissionScope::Owner(owner) => Some(owner),
-    };
-    let visible: bool = db.query_row(
-        "SELECT EXISTS(
-            SELECT 1 FROM sessions s JOIN workspaces w USING(workspace_id)
-            WHERE s.session_id = ?1 AND (?2 IS NULL OR w.owner_id = ?2)
-         )",
-        params![request.submission.session_id.as_str(), owner],
-        |row| row.get(0),
-    )?;
-    if visible {
-        Ok(())
-    } else {
-        Err(StorageError::NotFound("session".into()))
-    }
+    require_visible_session(db, request.submission.session_id.as_str(), request.scope)
 }
 
 fn require_recovered(db: &Connection, request: TurnAdmissionRequest<'_>) -> StorageResult<()> {

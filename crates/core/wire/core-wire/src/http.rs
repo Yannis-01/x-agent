@@ -30,6 +30,8 @@ pub struct CreateSessionRequest {
 pub struct SessionResponse {
     pub session_id: String,
     pub state: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model_selection: Option<crate::ModelReference>,
 }
 
 /// request_id 用于追踪，idempotency_key 绑定同一次提交的持久回执。

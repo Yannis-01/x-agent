@@ -8,6 +8,80 @@ fn credentials(token: &'static str) -> HeaderMap {
     headers
 }
 
+#[tokio::test]
+async fn provider_catalog_scope_is_applied_before_dispatch_and_does_not_grant_generic_read() {
+    use axum::{
+        body::{Body, to_bytes},
+        middleware,
+    };
+    use std::time::Duration;
+    use tower::ServiceExt;
+
+    let store =
+        codeagent_plugin_session_management::storage::SqliteStore::open_in_memory().unwrap();
+    let devices =
+        codeagent_plugin_identity_and_credentials::create_credentials(store.clone()).unwrap();
+    devices
+        .register_device("fixture", "local-user", "keychain:fixture")
+        .unwrap();
+    let ttl = Duration::from_secs(60);
+    let scoped = devices
+        .issue_token("fixture", &[TokenScope::ProvidersRead], ttl)
+        .unwrap();
+    let read = devices
+        .issue_token("fixture", &[TokenScope::Read], ttl)
+        .unwrap();
+    let mut state = ServerState::with_storage(store);
+    state.devices = Some(devices);
+    let (_stop, shutdown) = watch::channel(false);
+    let access = LocalAccess::new(
+        "127.0.0.1:8765".parse().unwrap(),
+        state.clone(),
+        TokenBucket::new(&RateLimit::default()).unwrap(),
+        false,
+        Arc::new(tempfile::tempfile().unwrap()),
+        shutdown,
+    );
+    let app = crate::router(state).layer(middleware::from_fn_with_state(access, check));
+    for (path, secret, expected, code) in [
+        (
+            crate::model_http::CATALOG_PATH,
+            "wrong",
+            StatusCode::UNAUTHORIZED,
+            "permission_denied",
+        ),
+        (
+            crate::model_http::CATALOG_PATH,
+            read.expose_secret(),
+            StatusCode::FORBIDDEN,
+            "auth.scope_insufficient",
+        ),
+        (
+            crate::model_http::CATALOG_PATH,
+            scoped.expose_secret(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "unavailable",
+        ),
+        (
+            "/api/v1/status",
+            scoped.expose_secret(),
+            StatusCode::UNAUTHORIZED,
+            "permission_denied",
+        ),
+    ] {
+        let request = axum::http::Request::get(path)
+            .header(header::HOST, "127.0.0.1:8765")
+            .header(header::AUTHORIZATION, format!("Bearer {secret}"))
+            .body(Body::empty())
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), expected);
+        let body = to_bytes(response.into_body(), 4096).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["code"], code);
+    }
+}
+
 #[test]
 fn upgraded_connection_rechecks_access_and_uses_the_shared_write_bucket() {
     let (stop, signal) = watch::channel(false);

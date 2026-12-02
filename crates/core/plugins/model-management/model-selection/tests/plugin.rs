@@ -1,0 +1,145 @@
+use codeagent_plugin_model_selection::{ModelSelectionPlugin, SelectionConfig};
+use codeagent_plugin_session_management::storage::SqliteStore;
+use cordis_plugin_sdk::{PreparedPlugin, Runtime};
+use core_contracts::{
+    ModelRef, ModelSelectionBackend, ModelSelectionCatalog, ModelSelectionError,
+    SessionCreateCommand, SessionCreator, TurnAdmissionScope,
+};
+use core_services::base::ModelSelector;
+use std::sync::Arc;
+use tokio::runtime::Handle;
+
+const OWNER: TurnAdmissionScope<'static> = TurnAdmissionScope::Owner("local-user");
+
+struct TestCatalog {
+    default: ModelRef,
+    alternatives: Vec<ModelRef>,
+}
+
+impl ModelSelectionCatalog for TestCatalog {
+    fn deployment_default(&self) -> &ModelRef {
+        &self.default
+    }
+
+    fn is_available(&self, model: &ModelRef) -> bool {
+        *model == self.default || self.alternatives.contains(model)
+    }
+}
+
+fn model_ref(provider_id: &str, model_id: &str) -> ModelRef {
+    ModelRef {
+        provider_id: provider_id.into(),
+        model_id: model_id.into(),
+    }
+}
+
+fn create_session(store: &SqliteStore, session_id: &str, initial_model: &ModelRef) {
+    let id = session_id.into();
+    let command = SessionCreateCommand::new(&id, None)
+        .unwrap()
+        .with_initial_model(initial_model);
+    SessionCreator::create_session(store, command).unwrap();
+}
+
+#[tokio::test]
+async fn manual_choice_and_personal_default_keep_separate_lifetimes() {
+    let directory = tempfile::tempdir().unwrap();
+    let database = directory.path().join("storage.sqlite");
+    let store = SqliteStore::open(&database).unwrap();
+    // 验证旧版本无选模行的会话也保持部署默认。
+    store.create_legacy_local_session("legacy").unwrap();
+    let default = model_ref("first", "model-a");
+    let alternative = model_ref("second", "model-b");
+    let runtime = Runtime::new(Handle::current());
+    let context = runtime.context();
+    let fiber = context
+        .spawn(
+            PreparedPlugin::prepare(
+                ModelSelectionPlugin,
+                SelectionConfig::new(
+                    Arc::new(store.clone()),
+                    Arc::new(TestCatalog {
+                        default: default.clone(),
+                        alternatives: vec![alternative.clone()],
+                    }),
+                ),
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let selector = context.lookup_service::<ModelSelector>().unwrap();
+    assert_eq!(selector.default_preference(OWNER).unwrap(), None);
+    create_session(&store, "before", &selector.initial_model(OWNER).unwrap());
+    create_session(&store, "switched", &selector.initial_model(OWNER).unwrap());
+    assert_eq!(
+        selector.select_for_session(
+            "switched",
+            TurnAdmissionScope::Owner("different-owner"),
+            &alternative,
+        ),
+        Err(ModelSelectionError::SessionNotFound)
+    );
+    selector
+        .select_for_session("switched", OWNER, &alternative)
+        .unwrap();
+    assert_eq!(selector.default_preference(OWNER).unwrap(), None);
+    selector.set_default(OWNER, Some(&alternative)).unwrap();
+    assert_eq!(
+        selector
+            .default_preference(TurnAdmissionScope::Launcher)
+            .unwrap(),
+        Some(alternative.clone())
+    );
+    assert_eq!(selector.current("legacy", OWNER).unwrap().model, default);
+    assert_eq!(selector.current("before", OWNER).unwrap().model, default);
+    let initial = selector.initial_model(OWNER).unwrap();
+    assert_eq!(initial, alternative);
+    create_session(&store, "after", &initial);
+    selector.set_default(OWNER, None).unwrap();
+    assert_eq!(selector.current("after", OWNER).unwrap().model, alternative);
+    assert_eq!(selector.initial_model(OWNER).unwrap(), default);
+    selector.set_default(OWNER, Some(&alternative)).unwrap();
+    fiber.dispose().await.unwrap();
+    assert_eq!(
+        selector.set_default(OWNER, None),
+        Err(ModelSelectionError::Unavailable)
+    );
+
+    drop(selector);
+    drop(store);
+    let reopened = SqliteStore::open(&database).unwrap();
+    let fiber = context
+        .spawn(
+            PreparedPlugin::prepare(
+                ModelSelectionPlugin,
+                SelectionConfig::new(
+                    Arc::new(reopened),
+                    Arc::new(TestCatalog {
+                        default: default.clone(),
+                        alternatives: Vec::new(),
+                    }),
+                ),
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let selector = context.lookup_service::<ModelSelector>().unwrap();
+    assert_eq!(
+        selector.default_preference(OWNER).unwrap(),
+        Some(alternative.clone())
+    );
+    assert_eq!(selector.initial_model(OWNER).unwrap(), default);
+    assert_eq!(
+        selector.set_default(OWNER, Some(&alternative)),
+        Err(ModelSelectionError::ModelUnavailable)
+    );
+    assert_eq!(
+        selector.current("switched", OWNER).unwrap().model,
+        alternative
+    );
+    assert_eq!(selector.current("before", OWNER).unwrap().model, default);
+    assert_eq!(selector.current("after", OWNER).unwrap().model, alternative);
+    fiber.dispose().await.unwrap();
+}

@@ -1,6 +1,8 @@
-//! 对接用户显式配置的回环文本模型。
+//! 对接宿主显式配置的回环与 HTTPS 文本模型。
 
+mod https;
 mod plugin;
+pub use https::{HTTPS_MODEL_REQUEST_TARGET, HttpsModelGateway, HttpsModelProvider};
 pub use plugin::{
     LoopbackModelPlugin, LoopbackModelProbe, LoopbackModelService, ModelProviderService,
 };
@@ -114,11 +116,14 @@ impl LoopbackModelProvider {
             remaining_cost_micros: 0,
         };
         let payload = protocol::encode(
-            &self.model,
-            request,
-            &[],
-            self.streaming,
-            &self.tool_catalog,
+            &request,
+            protocol::ChatOptions {
+                model: &self.model,
+                tools: &[],
+                streaming: self.streaming,
+                tool_catalog: &self.tool_catalog,
+                disable_thinking: false,
+            },
         )?;
         let result = if self.streaming {
             let context = CallContext::new(
@@ -264,11 +269,14 @@ impl KernelModelProvider for LoopbackModelProvider {
     ) -> Result<ModelReply, ModelFailure> {
         transport::within_call(&context, async {
             let encoded = protocol::encode(
-                &self.model,
-                request,
-                &self.tools,
-                self.streaming,
-                &self.tool_catalog,
+                &request,
+                protocol::ChatOptions {
+                    model: &self.model,
+                    tools: &self.tools,
+                    streaming: self.streaming,
+                    tool_catalog: &self.tool_catalog,
+                    disable_thinking: false,
+                },
             )?;
             let live;
             let bearer = if let Some(resolver) = &self.credentials {

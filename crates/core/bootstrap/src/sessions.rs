@@ -1,8 +1,8 @@
 //! Session 创建入口和本机幂等回执。
 
 use crate::{
-    CreateSessionRequest, ErrorResponse, ServerState, SessionResponse, validation_response,
-    write_json::WriteJson,
+    CreateSessionRequest, ErrorResponse, ServerState, SessionResponse,
+    device_credentials::TokenScope, model_http, validation_response, write_json::WriteJson,
 };
 use axum::{
     Extension, Json,
@@ -11,7 +11,9 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use codeagent_plugin_session_management::storage::SessionDeletionFence;
-use core_contracts::{CreateSession, SessionCreateCommand, SessionCreateError, SessionId};
+use core_contracts::{
+    CreateSession, ModelSelectionBackend, SessionCreateCommand, SessionCreateError, SessionId,
+};
 
 mod backend;
 #[cfg(test)]
@@ -25,7 +27,7 @@ pub(crate) async fn create_session(
     headers: HeaderMap,
     WriteJson(input): WriteJson<CreateSessionRequest>,
 ) -> Response {
-    if !state.allows_write(&headers) {
+    let Some(identity) = state.identify(&headers, TokenScope::Write) else {
         return (
             StatusCode::UNAUTHORIZED,
             Json(
@@ -34,7 +36,7 @@ pub(crate) async fn create_session(
             ),
         )
             .into_response();
-    }
+    };
     let session = input.session_id.clone().unwrap_or_else(|| {
         input
             .request_id
@@ -55,8 +57,9 @@ pub(crate) async fn create_session(
         return creation_error_response(SessionCreateError::Unavailable, request_id);
     };
     // Session ID 用于历史镜像中的身份匹配，删除确认后不把它分配给另一会话。
+    let session_exists = app.session(&id).is_some();
     if let Some(Extension(fence)) = fence
-        && app.session(&id).is_none()
+        && !session_exists
     {
         match fence.contains(&session) {
             Ok(true) => return conflict(input.request_id.as_deref()),
@@ -67,10 +70,27 @@ pub(crate) async fn create_session(
         }
     }
     // 旧客户端仅提交 Session ID，这个兼容入口沿用重复 ID 冲突语义。
-    if request.is_none() && app.session(&id).is_some() {
+    if request.is_none() && session_exists {
         return conflict(None);
     }
     if let Some(creator) = state.session_creator() {
+        // 只对实际新建读取当前偏好。完整创建请求重放保留原先的会话选择。
+        let initial = if session_exists {
+            None
+        } else if let Some(selector) = state.model_selector() {
+            match selector.initial_model(identity.admission_scope()) {
+                Ok(model) => Some(model),
+                Err(_) => {
+                    return creation_error_response(SessionCreateError::Unavailable, request_id);
+                }
+            }
+        } else {
+            None
+        };
+        let command = match initial.as_ref() {
+            Some(model) => command.with_initial_model(model),
+            None => command,
+        };
         if let Err(error) = creator.create_session(command) {
             return creation_error_response(error, request_id);
         }
@@ -82,11 +102,19 @@ pub(crate) async fn create_session(
     } else {
         app.create_session(id);
     }
+    drop(app);
+    let model_selection = model_http::session_selection(&state, &session, identity.session_owner())
+        .unwrap_or_else(|_| {
+            // 创建回执已提交。暂时无法读取选择时，客户端仍可重读 Session。
+            tracing::warn!("created session model selection unavailable");
+            None
+        });
     (
         StatusCode::CREATED,
         Json(SessionResponse {
             session_id: session,
             state: "Active",
+            model_selection,
         }),
     )
         .into_response()
