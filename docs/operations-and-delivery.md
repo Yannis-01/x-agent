@@ -6,7 +6,7 @@
 
 本仓发行以单用户本机服务运行。Web、TUI 和 CLI 可连接同一服务端。服务端进程装配 Cordis 和 WASI 宿主，原生 Worker 独立运行。SQLite 数据库、快照和调用账本保存在本机用户数据目录。
 
-部署配置来自 YAML Profile。Turn 接纳后使用已绑定配置，安全相关选项受可信部署策略约束。部署拓扑和进程边界见 [CodeAgentDesign 进程视图](https://atomgit.com/rit-cac/CodeAgentDesign/blob/main/arch_spec/CodeAgent-process-view.md)
+部署配置来自 YAML Profile。Turn 接纳后使用已绑定配置，安全相关选项受可信部署策略约束。部署拓扑和进程边界见 [CodeAgentDesign 进程视图](https://atomgit.com/rit-cac/CodeAgentDesign/blob/main/arch_spec/4%2B1%E8%A7%86%E5%9B%BE/CodeAgent-process-view.md)
 
 ## 本地服务生命周期
 
@@ -16,7 +16,7 @@
 校验 Profile 与启动凭据 → 创建 cordis-rs 并显式挂载可信插件
 → 存储与授权 Service 就绪 → 应用编排恢复 Session 和 Turn
 → 管理插件与可用宿主发布已通过校验的能力路由
-→ 服务端组装 Web UI/API 路由 → Edge 按就绪或维护状态托管回环监听
+→ 服务端组装 Web UI/API 路由并应用 Edge 保护 → HTTP Server 插件按就绪或维护状态对外提供回环 HTTP 服务
 ```
 
 服务端通过自研 `cordis-rs` 启动插件。公开协议、部署命令和服务就绪语义沿用当前契约。
@@ -52,6 +52,45 @@ cargo run --locked -p codeagent-core --bin codeagent-core -- --data-dir <用户�
 浏览器通过同源 `http://127.0.0.1:8765/ui` 连接，终端通过 `codeagent-client` 连接。服务端在用户目录维护 SQLite 文件、实例锁、状态文件和每日备份。
 
 要启用模型执行，追加 `--model-address <回环地址:端口> --model <模型标识>`，配置已启动的本机 OpenAI-compatible 文本模型。如果模型端也要求 Bearer，使用模型密钥轮换命令配置系统凭据。旧手动启动器仍可注入静态 `CODEAGENT_MODEL_TOKEN`。若本机端点支持带用量回执的 SSE，追加 `--model-streaming true`。主机只推送正文增量，并在核对终态、用量和流结束后提交完整回复。默认沿用非流式协议。
+
+#### Volcano 网关
+
+在独立的手动启动实例中使用 `--model-config <JSON 文件>` 装配 `volcano`。`default.model_id` 和接入下可选的 `models` 列表是手工配置的模型 ID。Core 将手工模型与远端 `/models` 清单合并，并按模型 ID 去重。没有有效缓存且网关目录拉取失败时，Core 仍会启动，`GET /api/v2/config/providers` 会返回手工模型。在途刷新期间，并发查询直接返回已注册的目录。拉取失败后，30 秒内的查询继续使用当前目录。
+
+模型调用使用同一 HTTPS Base URL 下的 `/chat/completions`，Core 逐块推送 SSE 正文增量，核对终态和用量后提交完整回复。
+
+```json
+{
+  "default": { "provider_id": "volcano", "model_id": "deepseek-v4-flash" },
+  "providers": [
+    {
+      "kind": "volcano",
+      "base_url": "https://your-gateway.example/v1",
+      "models": ["glm-5.3-flash"]
+    }
+  ]
+}
+```
+
+启动环境提供 `CODEAGENT_BEARER_TOKEN` 和 `VOLCANO_API_KEY`。网关 API Key 由 Core 用于目录和推理请求。
+
+```powershell
+cargo run --locked -p codeagent-core --bin codeagent-core -- `
+  --data-dir "$env:TEMP/codeagent-model-l0" --bind 127.0.0.1:18765 --model-config model-config.json
+```
+
+使用启动器令牌或有 `providers:read` 权限的令牌访问 `GET /api/v2/config/providers`。Rust SDK 可用 `ModelCatalogClient::from_token` 直接读取目录，连接时无需访问通用能力接口。从列表取得模型 ID 后，可用有会话写权限的令牌调用 `PUT /api/v1/sessions/{session_id}/model`。下方请求将当前会话切至网关目录里的 `glm-5.3-flash`。
+
+```json
+{
+  "selection": {
+    "kind": "fixed",
+    "model": { "provider_id": "volcano", "model_id": "glm-5.3-flash" }
+  }
+}
+```
+
+会话快照中的 `model_selection` 反映已保存的选择。下一次接纳的 Turn 使用新选择。排队中的 Turn 与恢复执行的 Turn 沿用接纳时的绑定。迁移旧直连实例前先排空已接纳的 Turn；重用数据目录时，可在旧会话里手动选一个网关模型，再提交新 Turn。验收时用 `turn_id` 对照本机 `codeagent_https_model` 日志，核对实际出站主机、模型和上游 HTTP 状态。
 
 可信启动器可从系统凭据库读取每个数据目录独立持有的检查点签名密钥，通过 `CODEAGENT_CHECKPOINT_SEAL_KEY` 注入服务进程。密钥为随机 32 字节的 64 位十六进制值，重启同一实例时使用相同值。格式错误会中止启动并记录脱敏的 `invalid_credential`。配置密钥后，后台调度器可封存等待审批的纯文本步骤，保存的记录仍须通过主体、版本、签名和当前权限校验才能续跑。
 
@@ -133,7 +172,7 @@ codeagent-server builtin-plugin <policy|kernel> reattach --data-dir <path> --req
 部署入口使用同一绝对数据目录定位本机用户服务。
 
 ```text
-codeagent-server service-install --data-dir <绝对路径> [--bind <回环地址:固定端口>] [--profile <YAML>]
+codeagent-server service-install --data-dir <绝对路径> [--release-root <发行安装目录>] [--bind <回环地址:固定端口>] [--profile <YAML>]
     [--model-address <回环模型端点> --model <标识> [--model-streaming true]]
     [--worker <插件ID@版本#包摘要> | --worker-provider <插件ID@版本#包摘要>]
     [--worker-text-tool <操作=插件ID@版本#包摘要> | --worker-stream-text-tool <操作=插件ID@版本#包摘要>]
@@ -151,16 +190,18 @@ codeagent-server service-uninstall --data-dir <绝对路径>
 
 安装将当前服务端程序注册到 Windows 任务计划程序、macOS LaunchAgent 或 Linux 用户级 systemd。卸载先停止服务，再移除平台注册，保留数据目录以及用于历史审批的检查点根密钥。状态查询返回当前注册、实例锁占用以及最近一次持久状态。Windows 通过当前用户的受保护命名事件发出排空请求，macOS 由 LaunchAgent 发出终止信号。Linux 使用 `KillMode=mixed`，先将 SIGTERM 发送给主进程，由服务先排空 Turn 再停 Worker。systemd 的 90 秒停止上限覆盖服务最多 60 秒的 Turn 排空窗口，并给状态收束留出时间。持续阻塞时，超时后由 systemd 强制收束控制组。
 
+用 `codeagent-updater install` 创建发行目录后，注册时传入 `--release-root` 可让平台注册指向固定的 `codeagent-launcher`。发行目录绑定一个独立的数据目录，版本切换沿用同一系统服务定义。Unix 启动器转发停止信号并等待 Core 排空，Windows 停止命令通过命名事件及启动器锁等待退出。用户主动停止时，已暂存版本留到下次启动。`service-definition --release-root` 可以预览固定启动器的命令行。
+
 生命周期命令先校验注册所有权。Windows 从任务计划程序读取任务定义，核对安装标记、任务 URI 和用户 SID。macOS 和 Linux 校验磁盘定义的安装标记，并核对已加载定义的位置。遇到同名外部注册时，命令保留原定义。
 
 卸载在平台确认注册已移除后才清理本机收据。Windows 若删除后查询失败，会保留收据。重试时用同名查询和任务清单确认原任务已不存在，并核对实例锁已释放，再收束收据。Linux 卸载复查失败时恢复已停用的原定义，供下次核验和重试。
 
-安装在数据目录写入只含 SHA-256 的注册收据。后续命令核对 Unix 的完整定义文件，或 Windows 导出任务的执行程序、参数和工作目录，并要求 Windows 仍使用当前用户的交互令牌和普通权限。Linux 拒绝带覆盖文件的单元。卸载后重新加载失败时保留已停用的原定义，供下次核验并重试。旧注册缺少收据时，使用同一配置重新安装，只有与现有定义一致时才补发收据。
+安装在数据目录写入含 SHA-256 的注册收据。固定启动器的收据还记录发行目录。后续命令核对 Unix 的完整定义文件，或 Windows 导出任务的执行程序、参数和工作目录，并要求 Windows 仍使用当前用户的交互令牌和普通权限。Linux 拒绝带覆盖文件的单元。卸载后重新加载失败时保留已停用的原定义，供下次核验并重试。旧注册缺少收据时，使用同一配置重新安装，只有与现有定义一致时才补发收据。
 
 在专用测试账号的登录会话中，可以用同一原生发行包的服务端和 CLI 显式运行真实注册验收。
 
 ```text
-python -B scripts/service_acceptance.py --execute --server <服务端可执行文件> --client <CLI 可执行文件>
+python -B scripts/service_acceptance.py --execute --server <服务端可执行文件> --client <CLI 可执行文件> [--release-root <专用测试发行目录>]
 ```
 
 脚本使用独立临时数据目录和空闲回环端口，通过平台服务管理器安装、启动、停止和卸载。验收会验证系统凭据库提供的普通设备身份，并重启服务读取此前创建的测试会话。清理失败时保留测试目录并打印路径，供操作者用相同可执行文件和数据目录检查注册并重试卸载。验收通过时测试设备令牌已注销。原生卸载保留系统凭据库中的启动根密钥，独立测试账号可一并清理测试凭据。常规发布检查对系统服务覆盖原生定义及脚本的模拟回归。
@@ -363,7 +404,9 @@ SQLite 基准使用真实临时文件库和业务写入入口。分别记录单 
 
 首版采用服务端安装包加 ZIP 格式签名插件包。ZIP 包包含 Manifest、插件内容、签名和校验摘要。安装包负责服务端二进制、内建插件和默认资源，插件包通过签名、来源、Host API、协议和权限校验后才允许安装或进入路由。
 
-发行按 Windows、Linux 和 macOS 的本机 Rust 目标分别构建。每份安装 ZIP 包含 `codeagent-server`、`codeagent-client`、`codeagent-tui`，以及默认 Profile、嵌入构建的插件公钥清单、SQLite 迁移、协议源文件和描述符、JSON Schema。Web UI 随服务端二进制交付。`release.json` 记录发行版本、Git 提交、工具链、目标平台及每个文件的 SHA-256。ZIP 固定成员顺序、时间戳和权限。同一组输入文件可重复得到相同的 ZIP 字节。
+发行按 Windows、Linux 和 macOS 的本机 Rust 目标分别构建。每份安装包包含 `codeagent-server`、`codeagent-client`、`codeagent-tui`，以及默认 Profile、嵌入构建的插件公钥清单、SQLite 迁移、协议源文件和描述符、JSON Schema。Web UI 随服务端二进制交付。`release.json` 记录发行版本、Git 提交、工具链、目标平台及每个文件的 SHA-256。构建脚本把同一 UTC 构建时间写到服务端和归档元数据，ZIP 使用注释，`tar.zst` 使用 `release.json` 成员的 USTAR 时间戳。两个格式都固定成员顺序和权限，发行签名覆盖完整归档。重现构建时可用 `SOURCE_DATE_EPOCH` 固定构建时间。
+
+`build --product-version` 指定发行版本，支持 SemVer 和 `1.2605.04.01` 这类历史格式。省略选项时使用构建环境的 `CODEAGENT3_VERSION`，再回退到 Core 的 Cargo 包版本。构建器将同一个版本串嵌入 Core 和 `codeagent-client --version`，并写入 `release.json`。Core 使用编译期版本进行查新、版本准入与强制更新查询，并将其写入服务状态和诊断包。`verify --smoke` 和相邻版本门禁会核对实际运行的 Core 是否与签名清单一致。
 
 ### 发布校验
 
@@ -372,17 +415,119 @@ SQLite 基准使用真实临时文件库和业务写入入口。分别记录单 
 在干净的 Git 工作区使用 Python 3.11 或更高版本、Rust stable 与 OpenSSL 3 构建和签名。可通过 `CODEAGENT_OPENSSL` 指定 OpenSSL 3 的可执行文件。`plugin-public-keys.json` 是数组，每项包含 `key_id` 和 `public_key_hex`。发行签名的私钥由发布者保管，验证者通过受信任渠道单独获取对应公钥。命令中的输出目录为示例，现有同名制品需要先移走。
 
 ```text
-python -B scripts/release.py build --plugin-public-keys ../release-keys/plugin-public-keys.json --output ../release-dist/codeagent.zip
+python -B scripts/release.py build --plugin-public-keys ../release-keys/plugin-public-keys.json --expires-at 2027-06-30T00:00:00Z --output ../release-dist/codeagent.zip
 python -B scripts/release.py signature-request --archive ../release-dist/codeagent.zip --output ../release-dist/codeagent.signing-message
 python -B scripts/release.py sign --archive ../release-dist/codeagent.zip --private-key ../release-keys/release-private.pem --public-key ../release-keys/release-public.pem --signature ../release-dist/codeagent.zip.sig
 python -B scripts/release.py verify --archive ../release-dist/codeagent.zip --public-key ../release-keys/release-public.pem --signature ../release-dist/codeagent.zip.sig --smoke
 ```
 
-生产环境可把 `signature-request` 生成的签名请求交给外部签名器。签名载荷为 ASCII 域 `codeagent.release-zip.v1`、一字节 `0x00` 和 ZIP 的 32 字节 SHA-256 原始摘要，输出为独立的 64 字节 Ed25519 签名。用户验签后把 ZIP 解压到固定目录，再用包内 `codeagent-server service-install` 注册本机用户服务。`--smoke` 在目标平台检查三个发行二进制和原生服务定义，并用临时启动的回环服务、包内 CLI 和一次性凭据生成诊断 ZIP，核对回执及 ZIP 内部成员摘要后执行排空停机。发行工作流还使用公开测试签名验证插件的离线安装。三个平台运行同一门禁，真实系统服务注册由目标机器的用户执行。
+Linux 和 macOS 也可以把 `build --output` 的文件名设为 `codeagent.tar.zst`。发行脚本通过 `zstd` 命令读写该格式。签名和验证命令使用对应归档及其 `.sig` 路径。
+
+生产环境可把 `signature-request` 生成的签名请求交给外部签名器。签名载荷由 ASCII 域、一字节 `0x00` 和完整归档的 32 字节 SHA-256 原始摘要组成。ZIP 使用 `codeagent.release-zip.v1`，`tar.zst` 使用 `codeagent.release-tar-zst.v1`。输出为独立的 64 字节 Ed25519 签名。用户验签后可用包内更新器安装，再用 `codeagent-server service-install` 注册本机用户服务。`--smoke` 在目标平台检查发行二进制和原生服务定义，并用临时启动的回环服务、包内 CLI 和一次性凭据生成诊断 ZIP，核对回执及 ZIP 内部成员摘要后执行排空停机。发行工作流还使用公开测试签名验证插件的离线安装和产品首次安装。真实系统服务注册由目标机器的用户执行。
+
+待发布候选包在构建时用 `--expires-at` 指定截止时间，如 `2027-06-30T00:00:00Z`。截止时间必须晚于构建时间，以整秒 UTC 时间写入被签名的 `release.json`。兼容性门禁要求候选仍在有效期内。新工具可读取历史无截止时间的制品。候选在暂存期间过期时，启动器记录 `release_archive_expired` 并继续启动当前版本，已生效的版本和回滚指针仍可使用。已经安装旧版启动器的机器先停掉旧启动器，再用新版更新器执行下文的 `prepare --refresh-tools`，更新两项稳定工具并暂存候选。
+
+#### 本机更新执行器
+
+`codeagent-updater` 和 `codeagent-launcher` 随 CI 二进制工件构建。本机可用 `cargo build --release --locked -p codeagent-plugin-updates-and-operations --bins` 构建。用 `scripts/release.py build --with-update-tools` 可将两者一起打进签名的首次安装包。更新包继续兼容服务端、CLI 和 TUI 三个二进制的布局。使用独立于安装包的可信 Ed25519 公钥准备与本机目标匹配的签名包。
+
+```text
+codeagent-updater install --root <新的绝对安装目录> --archive <release.zip> --signature <release.zip.sig> --public-key <32字节公钥的十六进制>
+codeagent-updater uninstall --root <安装目录>
+codeagent-updater prepare --root <安装目录> --archive <release.zip> --signature <release.zip.sig> --public-key <32字节公钥的十六进制> --sha256 <ZIP的SHA-256>
+codeagent-updater prepare --refresh-tools --root <现有安装目录> --archive <release.zip> --signature <release.zip.sig> --public-key <已固定的32字节公钥的十六进制>
+codeagent-updater prepare --root <安装目录>
+codeagent-updater status --root <安装目录>
+codeagent-updater diagnose --root <安装目录>
+codeagent-launcher --root <安装目录> -- --data-dir <服务数据目录>
+```
+
+首次安装使用已验签分发的更新器。更新器在目标目录同级的临时目录核对签名、文件摘要和服务健康，再一次性发布新目录。目标目录的父目录必须存在。目标已有文件或目录时退出。安装完成后 `bin/` 包含稳定的启动器和更新器，启动器把安装时记录的发行公钥传给服务端，用于后续在线更新。
+
+旧原生安装需要读取新版本格式时，先通过平时的服务入口停止原启动器。使用原发行公钥验证带 `--with-update-tools` 构建的发行包，将其中的新版 `codeagent-updater` 解包到安装根之外，并用它运行 `prepare --refresh-tools`。更新器核对安装根已固定的公钥，并验证包内两个工具可以读取候选、当前和回滚版本号。更新器先原子替换启动器，再原子替换更新器，两个文件到位后发布暂存状态。安装根、服务注册和现有版本指针可继续使用。途中中断时可重试同一签名包。通过平时的入口启动后，健康检查决定提交新版本或恢复原版本指针。回滚后新版工具仍可管理该安装。
+
+安装后的启动器与更新器可从自身所在的 `bin/` 定位安装根。显式 `--root` 优先，其次是 `CODEAGENT_RELEASE_ROOT` 和安装器设置的 `CLI_INSTALL_DIR`。卸载也读取旧变量 `CODEAGENTCLI_INSTALL_DIR`，优先于 `CLI_INSTALL_DIR`。首次安装发布的 `current.json` 指向最终版本目录。
+
+产品卸载先停止并注销该发行目录绑定的系统服务，然后移除版本目录和更新记录。数据目录和检查点根密钥保留。手动启动的进程退出后可重试；发现发行目录内有产品布局之外的文件时保留现场。Windows 由发行目录外的更新器执行卸载。安装和卸载在目标父目录使用同一个隐藏锁文件。
+
+准备成功后版本进入 `STAGED`，当前指针保持原值。启动器下次启动时切换指针，使用候选包内的 `codeagent-server --health-check` 在临时数据目录探测健康。探测通过后提交。探测失败或切换过程被中断时恢复上一份指针。版本文件保存在安装目录的 `versions/`，更新状态与跨进程锁保存在 `updates/`。已激活的同一版本及提交再次准备时返回退出码 3。
+
+查新、准入和本机执行器使用同一版本格式，支持 SemVer 和 `1.2605.04.01` 这类历史发布版本。历史版本依次比较发布层级、主版本、年份、次版本、补丁、构建序号、第二构建序号和生产序号。签名清单、任务、版本指针和安装目录保留发布时的原始版本串，验签后仍要求签名清单中的版本与目录提供的目标完全一致。
+
+`current.json` 记录当前与上一版的版本、提交、构建时间和切换代次，健康检查通过才写入 `committedAt`。`previous.json` 保存切换前的指针。回滚同时恢复切换前的两份指针与原提交时间。构建时间取自已验签的归档，历史包也可从旧任务的 `candidateBuildTime` 补充显示信息。没有构建时间的历史记录显示空值。
+
+提交记录与两份指针一致后，启动器保留当前构建和上一构建。其余具有完整安装标记的版本，以及更新器登记过的中断暂存区，在更新锁下移出版本路径，再交给后台删除。后续启动可继续中断的清理。健康检查失败时，两份恢复后的指针所引用的构建都保留，包括本次候选正好是原上一版的情况。
+
+新安装的 `updates/update-state.json` 使用扁平的 `snake_case` 字段，例如 `candidate_version`、`confirmed_version` 和 `generation`。`status` 与 `diagnose` 按安装的状态文件格式输出状态。`updates/update-state-witness.json` 保存执行器写入记录的摘要和回滚信息。执行器保留已经发布的状态摘要，写入下一条状态时被中断也能接着读取原状态。外部协调器可以把 `FAILED` 或 `ROLLED_BACK` 重置为 `IDLE` 并保留 `generation` 与 `failure_count`。已有 Rust 安装继续使用其已写入的嵌套格式，兼容安装目录里的旧版启动器与更新器。
+
+新归档暂存记录同时保存已验证的 SHA-256 和清单要求，强制规则提供摘要时必须与暂存摘要一致。激活前要求对应清单存在且未过期；缺少这类持久化证据的历史状态仍按旧版兼容流程处理。
+
+`updates/update-checkpoint.json` 在切换前记录代次与回滚指针。损坏的状态文件可在诊断中以 `IDLE` 查看。下一次启动依据检查点完成回滚，保留代次并恢复可启动版本。没有检查点的历史安装遇到状态损坏时会先探测当前版本，探测失败时回退到已完成的上一版。
+
+可读取旧版指针的短 Git 提交和旧状态文件的代次、失败次数。版本目录始终从本机安装根推导。缺少执行器记录的旧版暂存文件保留，候选需要从签名包重新准备。
+
+启动器可直接从有完整版本指针的旧安装 `bin/` 启动。无原生发行清单的历史版本可使用 `codeagent-core`，Windows 使用对应的 `.exe`。普通启动先查当前、上一版本，再查安装根的 `bin/` 和进程的 PATH。任一版本目录都须通过 `install.complete` 检查。签名候选及托管服务使用版本目录中的 `codeagent-server`。原生发布门禁会用真实二进制验收旧版启动和未完成版本的回退。
+
+新安装的更新事务原子创建 `updates/update.lock`，其中记录 PID、进程名、时间戳和执行器版本。准备进程取得锁后才消费一次性任务，事务结束时释放记录。持有操作系统锁的事务继续独占执行。没有操作系统锁的历史 JSON 租约在达到 600 秒、持有进程退出或 PID 已对应其他程序时可接管。内容损坏或来源不明的空文件保留供排查。已识别的旧 Rust 安装沿用原有的空锁文件，让新旧二进制继续在同一个文件上互斥。新版保留自身写入的检查点代次，以识别回退后旧执行器留下的空锁。
+
+部署端通过 `ENTERPRISE_ENDPOINT_PACKAGE_CHECK_UPDATE`、`ENTERPRISE_ENDPOINT_PACKAGE_QUERY_LATEST` 和 `ENTERPRISE_ENDPOINT_PACKAGE_CHECK_VERSION_ACCESS` 提供更新查询的 HTTPS 地址。本机测试可使用回环 HTTP 地址。Core 在这三类查询中用 `x-agent-client-version` 传递编译期产品版本。`--disable-update` 关闭普通查新，强制规则和版本准入仍会查询。
+
+企业登录集成通过 `AuthenticatedUserProfileService` 发布已验证的账号和部门编码，并在退出或更换会话时清空资料。嵌入 Core 的宿主用 `LocalService::with_authenticated_user_profile` 提供同一份进程内缓存。两项资料齐备且可写入 HTTP 头时，三类查询一并发送 `x-agent-user-account` 和 `x-agent-user-department`。未接入登录集成的部署和独立更新器按匿名发起查询。归档及分离签名下载使用各自的发布地址。资料变更使上个会话的查询结果、更新确认和下载凭据失效，已暂存的包继续按强制规则和启动器的事务状态处理。
+
+发布目录和下载端点使用系统 CA 校验 HTTPS 证书与主机名。使用企业私有 CA 时，可将 PEM 证书链放到调用进程可执行文件旁的 `custom/cert.pem`，或将 `NODE_EXTRA_CA_CERTS` 指向 PEM 文件。额外证书追加到系统信任链，文件路径可以包含非 ASCII 字符。无法读取或无效的额外证书文件会被忽略。企业 CA 部署到自动重启的托管服务时，需在服务的启动环境中配置该文件，供各版本进程和更新器使用。下载的归档执行 Ed25519 签名校验。
+
+在线更新使用 `CODEAGENT_RELEASE_ROOT` 或 `CLI_INSTALL_DIR` 定位安装根，并使用受信任的 `CODEAGENT_RELEASE_PUBLIC_KEY` 验签。发布目录可返回 `signatureUrl` 指向独立 Ed25519 签名。归档地址没有查询参数时可直接追加 `.sig`，带查询参数时需要显式签名地址。下载匹配已选发布，最多 500 MiB，验签后返回下载凭据。`destPath` 可省略，也可指定私有下载目录内和归档格式匹配的文件名。安装通过一次性任务文件交给独立进程处理。升级仍在用早期更新器的机器时，先以 ZIP 交付支持两种格式的服务。此后服务可用自身的独立子进程准备 `tar.zst`，由已安装的启动器激活。由启动器管理的服务安装后会排空并重启，其他运行方式会报告已暂存。
+
+不带包参数的 `codeagent-updater prepare` 可消费历史 camelCase `update-task.json`。配置了 `CODEAGENT3_CONFIG_DIR` 时从该目录的 `updates/` 读取，否则优先读取安装根，其次是已关联的配置目录或 `~/.cac/updates/`。执行器取得更新锁后消费任务。同版本同提交返回 3，已暂存返回 0，执行失败返回 1。预下载包使用相邻 `.sig`，缺少本地签名时从发行源获取。预签名下载地址可使用文件的可选 `signatureUrl`，或从受信任目录中匹配同一发行记录。已安装的发行公钥用于这两种路径的验签。历史未登记公钥的安装可用部署方配置的公钥。
+
+配置目录和安装根分开时，配置目录的 `updates/update-state.json` 接收扁平状态，供旧编排器轮询。安装根的状态和检查点控制下载、切换与回滚。启动器根据已登记的关联补发状态，因此配置目录临时不可用时，启动器仍可完成激活。旧编排器可以提交同代次、同失败计数的 `IDLE` 确认，清除已处理的 `FAILED` 或 `ROLLED_BACK` 状态。一个状态路径同时只归属一个安装根。配置目录可用时，卸载会清理它写入的状态，保留配置目录中的用户数据。
+
+Windows 旧版 `Windows` 安装器和 `NSIS` 类型可经历史任务或在线更新暂存。发布目录必须提供分离的 Ed25519 签名，签名域为 `codeagent.release-windows-installer.v1`，签名载荷绑定整个安装器的 SHA-256。准备和执行阶段都验证产品签名、PE 文件头及 Authenticode 证书链，旧任务缺少摘要或产品签名时拒绝暂存。完整包准备失败时，手动更新和静默调度都可从发布目录匹配同版本、同渠道且提交一致的旧安装器。完整包返回无需更新时直接结束。静默调度首先选择完整包，暂存的旧安装器在启动器重启时执行。
+
+Windows 启动器复验已暂存文件，保存当前与回滚指针，再以 `/S` 和本地安装根启动 NSIS。若 Windows 要求提权，交互会话会显示系统 UAC 提示。用户取消时记录 `windows_installer_elevation_cancelled`，会话 0 中需要额外提权时记录 `windows_installer_elevation_requires_interactive_session`。两种情况都会恢复原有两份指针。 [Microsoft Authenticode 文件验证](https://learn.microsoft.com/en-us/windows/win32/seccrypto/example-c-program--verifying-the-signature-of-a-pe-file) [Windows Shell 启动方式](https://learn.microsoft.com/en-us/windows/win32/shell/launch) [NSIS 命令行参数](https://nsis.sourceforge.io/Docs/Chapter3.html)
+
+启动器在请求提权前记录交接状态。安装进程退出后留出一秒交接时间，再核对选中版本的指针、可执行文件和 `install.complete`，并执行五秒健康检查。检查失败时恢复原有两份指针。启动器中断或等待超时时，恢复流程会在确认安装进程已退出后处理事务。进程身份尚未记录或无法读取时，完整重启 Windows 后尽早再次启动，以便通过系统运行时间确认已完成重启。等待交接期间，当前安装根的启动、更新与卸载会返回阻塞原因。 [Windows Shell 进程句柄](https://learn.microsoft.com/en-us/windows/win32/api/shellapi/ns-shellapi-shellexecuteinfow) [Windows 系统运行时间](https://learn.microsoft.com/en-us/windows/win32/api/sysinfoapi/nf-sysinfoapi-gettickcount64)
+
+在启用 UAC 的 Windows 测试机上，从非提权 PowerShell 分别以 `-Elevation Accept` 和 `-Elevation Cancel` 运行签名夹具验证脚本，并按提示选择允许或取消。脚本使用临时安装根和测试证书。 [Windows 安装器验证脚本](../crates/core/plugins/infrastructure/updates-and-operations/tests/support/verify_windows_installer.ps1)
+
+Linux 的 `Linux_x64` 和 `Linux_arm64` 旧安装器可经历史任务或在线更新暂存。发布方用当前产品发行密钥签署对应架构的安装器，发布原文件及 64 字节分离签名。发布目录的预签名下载地址需提供 `signatureUrl`，本地预下载文件可带同名 `.sig`。完整包准备失败时，在线更新按已选版本、灰度渠道和提交匹配旧安装器。
+
+```text
+python -B scripts/release.py installer-signature-request --installer setup.run --target aarch64-unknown-linux-gnu --output setup.signing-message
+python -B scripts/release.py installer-signature-request --installer setup.exe --target x86_64-pc-windows-msvc --output setup-windows.signing-message
+openssl pkeyutl -sign -rawin -inkey release-private.pem -in setup.signing-message -out setup.run.sig
+openssl pkeyutl -sign -rawin -inkey release-private.pem -in setup-windows.signing-message -out setup.exe.sig
+```
+
+兼容入口使用 `--upgrade`，将 `CLI_INSTALL_DIR` 和子进程工作目录设为当前安装根。启动器复验签名和完整文件摘要，再运行私有目录内的副本。安装器需写出匹配的版本指针、可执行文件和完成标记，之后经过同一健康检查和指针回滚流程。正式旧包发布前应核对升级实参，并在隔离安装目录验收该制品。
+
+五个 `/api/v2/update/*` 路由由 SDK 接入插件消费 Cordis 更新服务。查新在有候选时返回目标版本、下载地址、摘要和强制标记，发布目录提供的灰度分组和发布说明会随候选返回。发布目录不可达时查新返回无更新，超时返回 `504`。准入查询故障时放行。有效准入裁决在 `data.currentVersion` 返回被检查的 Core 版本。明确拒绝且发布目录有匹配的回退包时，`data.rollbackPackage` 返回当前平台的回退版本和下载地址，同时保留 `latestPackages`。托管 Core 先启动服务并提供准入接口，CLI 和 TUI 在接入时查询裁决。手动启动 Core、CLI 或 TUI 遇到明确拒绝时提示回退并以退出码 `0` 结束。TUI 在登录、重连及准备或安装更新前检查准入。
+
+安装回执的 `installed_version` 和 `previous_version` 来自更新器记录。`activated=false` 表示已暂存，后续由启动器切换并探测。下载失败的末帧携带空的 `local_path`，准备失败的末帧携带 `should_exit=false`。两种末帧都携带 `success=false` 和错误码。
+
+`codeagent-client update check` 查看可用版本，`update prepare` 下载并暂存，`update --force` 直接应用。TUI 登录后检查更新，随后每 5 分钟查新。使用 `/update` 打开普通更新确认，`/update check` 只查新，`/update --force` 或 `/update apply` 直接安装可选更新，`/update prepare` 下载并暂存。
+
+标准入口的 `codeagent-client` 在执行普通子命令前复查版本准入，再查新。两项检查总共最多等待一秒，准入查询最多占用 500 毫秒。明确拒绝时直接把回退提示写到 stderr 并返回。查询故障时继续查新和执行命令。更新、停用与暂存提示写到 stderr，stdout 输出业务命令结果。`plugin emergency-revoke` 属于恢复命令，不经过版本准入或查新。前置 `--disable-update` 使用 `GET /api/v2/update/check?forceOnly=true`，Core 只检查强制规则并保留已有的普通更新目标。旧版 Core 仍按自身策略查询，客户端按开关过滤普通提示。
+
+`update` 与 `upgrade` 保留自助恢复入口，跳过启动准入。显式 `install` 只做准入检查。浏览器引导和凭据命令可以通过认证入口继续恢复访问。帮助、版本输出和自定义 `CODEAGENT3_ENTRYPOINT` 跳过启动检查。使用显式启动器凭据的运维命令也执行启动检查。
+
+服务通过能力 `product_update_apply` 支持对已确认目标的直装。`GET /api/v2/update/check` 随候选返回 `offerId`。客户端把它作为 JSON 请求体提交给 `POST /api/v2/update/prepare`，服务在下载前核对目标，发布构建变化时返回 `update_offer_changed`。主包下载、验签或准备失败时，服务在同一操作内查找与确认目标匹配的已签名旧包。目标已经激活时直接返回回执。托管服务在完成帧返回安装回执并请求重启，非托管服务返回暂存状态。空请求体仍走普通暂存流程，客户端连接旧版服务时沿用下载凭据和安装回执接口。
+
+查新同时返回已暂存构建的提交和 SHA-256。TUI 只有在强更被明确撤回，或暂存提交、摘要与已确认目标一致时才结束强更对话；仅版本号相同或构建身份不明时保留对话。普通更新确认另一个目标时仍会执行对应安装请求。
+
+配置强制规则接口时，Core 在启动后立即发起后台查询，并检查遗留的暂存包。首次查新和直接准备可复用有效期内的启动结果，后续查新重新读取规则。查询和静默下载分别调度，启动不会等待查询返回。手动查新和静默调度也会对比已有暂存目标。同一构建继续待重启激活。当前与目标的构建时间均可解析时，强制目标的构建时间必须晚于当前时间。收到过时目标时，已有暂存包继续待激活，未暂存时进入普通查新。有效规则仍可指向较低的版本号。规则指定其他有效构建时，Core 先持久化新代次，再撤销旧暂存和缓存的更新目标。旧代次的暂存状态和重启请求随之失效，启动器可从现用版本恢复。新目标下载失败时继续运行当前版本。规则指定当前运行构建时，Core 缓存本次无需下载的决定，并撤销不符合规则的暂存包。强制查询故障时仍可读取已暂存版本。
+
+下载或准备中查到与当前任务冲突的有效强制规则时，Core 中止旧传输或准备子进程，持有操作锁直至持久化新代次并撤销旧候选。旧确认请求以 `update_offer_changed` 收束。静默调度复用新规则，直接准备符合条件的完整包。被撤销的任务从静默失败计数中豁免。
+
+强制规则明确返回无需更新、仅下发停用日期、指向当前构建或提供可识别的过时构建时，查新结果带有 `forceUpdateCleared=true`，即使普通发布目录查询失败也保留该决定。强制接口故障或响应缺少决定时省略该字段。TUI 可在强制确认框内通过 `/update check` 重查，收到 `update_offer_changed` 后也会自动重查。强制要求解除后恢复会话，手动更新目标的 `offerId` 变化时需重新确认。
+
+启用静默更新时，Core 复用启动查到的强制目标，立即准备符合条件的完整包。查新结果用 `backgroundPreparation=true` 告知 TUI 继续进入会话，暂存成功后再提示重启。普通静默查新默认启动后 5 分钟开始，此后每 30 分钟检查。`CODEAGENT3_SILENT_UPDATE_INITIAL_DELAY_MS` 可调整普通首查延迟，`CODEAGENT3_SILENT_UPDATE_INTERVAL_MS=0` 关闭静默更新。没有强制目标时，调度器选择新版完整包，或暂存同版本、提交不同且构建时间更新的完整包。后台只下发停用日期时保留手动查新入口，停止本轮自动下载。
+
+24 小时内连续失败 3 次时，服务停止静默重试并在查新结果中发出信号。TUI 对此信号和需要手动处理的强制规则显示只能更新或退出的确认界面。下载或安装失败时回到确认界面，用户可重试。确认时重新检查目标，版本或构建变化需重新确认。可用 `/status` 查看已暂存版本。`codeagent-updater diagnose` 可查看版本指针、状态和最近的安装、启动记录。
 
 #### 相邻版本发布门禁
 
-发布负责人按目标平台提供当期候选和正式前一版的签名安装 ZIP、分离签名及独立可信公钥，并在同一平台执行兼容门禁。签名沿革文件 `lineage.json` 包含 `format_version` 值 `1`、`candidate_sha256` 和 `previous_sha256`，以当期发行根签名并绑定两个完整 ZIP。前一版 ZIP 仍用原发行根验签。相邻版本还需从独立发布记录取出该目标已正式发布的前版 ZIP SHA-256。沿革和提供的旧包即使验签通过，摘要与正式发布记录不一致时也会在执行二进制前失败。
+发布负责人按目标平台提供当期候选和正式前一版的签名安装包、分离签名及独立可信公钥，并在同一平台执行兼容门禁。签名沿革文件 `lineage.json` 包含 `format_version` 值 `1`、`candidate_sha256` 和 `previous_sha256`，以当期发行根签名并绑定两个完整归档。前一版安装包使用原发行根验签。相邻版本还需从独立发布记录取出该目标已正式发布的前版归档 SHA-256。摘要与正式发布记录不一致时，门禁在执行二进制前失败。
 
 ```text
 python -m pip install protobuf==6.33.6
@@ -600,7 +745,7 @@ CodeAgent 使用 YAML 作为运行时配置格式。Cargo Feature 决定能力�
 
 ### 消费端处理
 
-服务端只对审批请求、Turn 或插件失败、安全事件和维护状态发送通知。TUI、Web、Desktop、Welink 和 Pet 按自身交互方式渲染。重复通知使用 event_id 去重，普通 Token 和进度事件只进入事件流，不触发系统通知。
+服务端只对审批请求、Turn 或插件失败、安全事件和维护状态发送通知。TUI、Web、Desktop 及各类助手客户端按自身交互方式渲染。重复通知使用 event_id 去重，普通 Token 和进度事件只进入事件流，不触发系统通知。
 
 本机托管服务从当前用户待处理的审批、失败、安全和维护条目投递系统通知。通知使用固定标题和查看建议。具体会话、任务、凭据、文件路径和正文留在经过认证的状态面板。普通插件切换和会话删除等其余提醒继续出现在收件箱。
 

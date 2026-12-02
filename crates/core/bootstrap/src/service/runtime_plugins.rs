@@ -36,6 +36,8 @@ use cordis_rs::Service;
 use core_contracts::PluginId;
 use std::{io, path::Path, sync::Arc};
 
+mod file_system;
+
 pub(super) async fn mount(
     runtime: &mut BuiltinRuntime,
     state: &mut ServerState,
@@ -44,9 +46,11 @@ pub(super) async fn mount(
     deletion_fence: SessionDeletionFence,
 ) -> io::Result<()> {
     if let Some(profile) = profile {
+        let snapshot = profile.current();
         runtime
             .mount_service::<_, ProfileService>(ProfilePlugin::new(), profile)
             .await?;
+        state.file_system = Some(file_system::mount(runtime, &snapshot.profile).await?);
     }
     let storage = runtime
         .service::<codeagent_plugin_session_management::storage::SqliteStore>()
@@ -174,6 +178,7 @@ pub(super) fn synchronize_startup(
 }
 
 pub(super) async fn retire(runtime: &mut BuiltinRuntime) -> io::Result<()> {
+    file_system::retire(runtime).await?;
     for name in [
         crate::device_credentials::DeviceCredentials::NAME,
         codeagent_plugin_agent_runtime::v2::runtime::AgentRuntime::NAME,

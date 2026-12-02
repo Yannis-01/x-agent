@@ -1,0 +1,6 @@
+{
+  "default": { "provider_id": "volcano", "model_id": "deepseek-test" },
+  "providers": [
+    { "kind": "volcano", "base_url": "https://gateway.example.invalid/v1" }
+  ]
+}

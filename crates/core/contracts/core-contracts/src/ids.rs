@@ -68,6 +68,8 @@ id_type!(Cursor);
 id_type!(ApprovalId);
 id_type!(SnapshotId);
 id_type!(CheckpointId);
+id_type!(AgentId);
+id_type!(ToolCallId);
 
 /// 可在任务间克隆的取消信号；订阅方稍后开始等待也能观察到已发出的取消。
 #[derive(Clone, Debug)]

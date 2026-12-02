@@ -10,9 +10,12 @@ mod dto;
 mod effect_ledger;
 mod errors;
 mod events;
+pub mod fs;
 mod ids;
 pub mod memory;
 pub mod model;
+mod model_discovery;
+pub mod model_selection;
 mod notification_inbox;
 pub mod plugin_management;
 pub mod recovery;
@@ -25,9 +28,12 @@ mod session_deletion;
 mod session_export;
 mod session_lifecycle;
 mod session_projection;
+pub mod settings;
 mod snapshot_capture;
 pub mod turn_runtime;
 pub use model::*;
+pub use model_discovery::*;
+pub use model_selection::*;
 pub use turn_runtime::*;
 mod turn_admission;
 mod turn_context;
@@ -62,6 +68,7 @@ pub mod capability;
 pub mod identity;
 pub mod maintenance;
 pub mod policy_advice;
+pub mod updates;
 
 pub use core_domain_events::{Durability, EventRecord};
 
@@ -71,5 +78,12 @@ pub mod plugin_descriptor;
 
 #[path = "execution-and-scheduling/mod.rs"]
 pub mod execution_and_scheduling;
+// 只导出子模块，不做类型 glob：`ids`/`runtime` 中的 `AgentId`、`ModelRef` 与 crate 根的
+// `ids::AgentId`、`model::ModelRef` 同名但类型不同，经 `use crate::X` 引用时会产生歧义。
+// 这些类型请通过 `core_contracts::execution_and_scheduling::X` 引用。
 pub use execution_and_scheduling::delegates::*;
-pub use execution_and_scheduling::{delegates, ids::*, r#loop, r#loop::*, runtime, runtime::*};
+pub use execution_and_scheduling::{delegates, r#loop, r#loop::*, runtime};
+mod tool_access;
+mod tool_runtime;
+pub use tool_access::*;
+pub use tool_runtime::*;

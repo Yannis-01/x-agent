@@ -25,6 +25,15 @@
 
 [ "dev-dependencies" ]
 
+[ "dev-dependencies"."codeagent-sdk" ]
+"path" = "../../clients/agent-client-sdk/rust"
+
+[ "dev-dependencies"."codeagent-plugin-http-server" ]
+"path" = "../../crates/core/plugins/interfaces-and-services/http-server"
+
+[ "dev-dependencies"."core-sdk" ]
+"path" = "../../crates/core/contracts/core-sdk"
+
 [ "dev-dependencies"."core-wire" ]
 "path" = "../../crates/core/wire/core-wire"
 
@@ -154,7 +163,7 @@
 
 [ "dev-dependencies"."tokio" ]
 "version" = "1"
-"features" = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "test-util", "time"]
+"features" = ["io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "test-util", "time"]
 
 [ "dev-dependencies"."tonic" ]
 "version" = "0.14"

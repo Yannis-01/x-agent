@@ -2,7 +2,7 @@
 
 use super::{
     super::{SchedulerSettings, model_observation::TextObservation, supervise},
-    DispatchRuntime, load_pin, matches_binding, read_dispatch_binding,
+    DispatchRuntime, RenewalBinding, load_pin, matches_binding, renewal_binding,
 };
 use crate::{
     ServerState, VerifiedWorkerTextTool, WasiTextCatalog, WasiTextGateway, WorkerTextGateway,
@@ -15,7 +15,7 @@ use crate::{
         wasi_memory::combined_fingerprint,
         wasi_online::{WasiOnline, WasiSnapshot},
     },
-    turn_runner::{TurnRunOutcome, TurnRunner, TurnRunnerError, reject_scheduled, selected_store},
+    turn_runner::{TurnRunOutcome, TurnRunner, TurnRunnerError, reject_scheduled},
     worker_memory::VerifiedWorkerMemory,
 };
 use codeagent_plugin_agent_runtime::v1::agent_loop::{
@@ -26,11 +26,9 @@ use codeagent_plugin_agent_runtime::v1::agent_loop::{
 use codeagent_plugin_agent_runtime::v1::application::TurnSnapshot;
 use codeagent_plugin_model_providers::LoopbackModelService;
 use codeagent_plugin_session_management::storage::{ApprovalRenewalReceipt, LinkedApprovalState};
-use core_contracts::{
-    ApprovalId, CallContext, ErrorCategory, TurnDispatchRequest, TurnProviderBinding,
-};
+use core_contracts::{ApprovalId, CallContext, ErrorCategory, TurnProviderBinding};
 use std::{io, sync::Arc};
-use tokio::{sync::watch, task::spawn_blocking};
+use tokio::sync::watch;
 
 #[cfg(test)]
 #[path = "../../../tests/unit/scheduler/dispatch/online/tests.rs"]
@@ -300,35 +298,9 @@ impl<G: KernelTextGateway> DispatchRuntime for OnlineDispatch<G> {
         limits: KernelLimits,
         shutdown: watch::Receiver<bool>,
     ) -> Result<ApprovalRenewalReceipt, TurnRunnerError> {
-        let owner = state.clone();
-        let (command, binding) = spawn_blocking(move || {
-            let request = command.as_record();
-            let approval = selected_store(&owner)?;
-            if let Some(receipt) = approval
-                .replay_renewal(&request)
-                .map_err(TurnRunnerError::CheckpointStorage)?
-            {
-                return Ok::<_, TurnRunnerError>((command, RenewalBinding::Replay(receipt)));
-            }
-            let checkpoint = approval
-                .renewable_checkpoint(&request)
-                .map_err(TurnRunnerError::CheckpointStorage)?
-                .ok_or(TurnRunnerError::NotActive)?;
-            let pinned = read_dispatch_binding(
-                &owner,
-                TurnDispatchRequest {
-                    turn_id: &checkpoint.turn_id,
-                    session_id: &checkpoint.session_id,
-                    expected_state_version: request.suspended_version,
-                },
-            )?;
-            Ok((command, RenewalBinding::Fresh(pinned)))
-        })
-        .await
-        .map_err(TurnRunnerError::Background)??;
-        let pinned = match binding {
+        let (command, pinned) = match renewal_binding(state, command).await? {
             RenewalBinding::Replay(receipt) => return Ok(receipt),
-            RenewalBinding::Fresh(pinned) => pinned,
+            RenewalBinding::Fresh(command, pinned) => (command, pinned),
         };
         let snapshot = self
             .select(pinned.as_ref(), true)
@@ -338,11 +310,6 @@ impl<G: KernelTextGateway> DispatchRuntime for OnlineDispatch<G> {
             .renew(state, command, limits, shutdown)
             .await
     }
-}
-
-enum RenewalBinding {
-    Replay(ApprovalRenewalReceipt),
-    Fresh(Option<TurnProviderBinding>),
 }
 
 struct DispatchSnapshot {

@@ -14,8 +14,10 @@ use codeagent_plugin_agent_runtime::v1::application::{AppAccessError, AppService
 use codeagent_plugin_authorization_and_approval::gateway::CapabilityGateway;
 use codeagent_plugin_session_management::storage::{SqliteStore, StorageError};
 use core_contracts::{
-    EffectLedger, RuntimeApprovalStore, TurnContextStore, TurnLifecycleStore, VerifiedEventReader,
+    EffectLedger, RuntimeApprovalStore, TurnAdmissionScope, TurnContextStore, TurnLifecycleStore,
+    VerifiedEventReader,
 };
+use core_services::base::ModelSelector;
 use sha2::{Digest, Sha256};
 use std::{
     io,
@@ -48,6 +50,11 @@ impl RequestIdentity {
             Self::Launcher => None,
             Self::Device { owner_id, .. } => Some(owner_id),
         }
+    }
+
+    pub(crate) fn admission_scope(&self) -> TurnAdmissionScope<'_> {
+        self.session_owner()
+            .map_or(TurnAdmissionScope::Launcher, TurnAdmissionScope::Owner)
     }
 }
 
@@ -87,6 +94,7 @@ pub struct ServerState {
     session_catalog: Option<Arc<crate::session_catalog::SessionCatalogService>>,
     session_projection: Option<Arc<crate::session_projection::SessionProjectionService>>,
     session_artifacts: Option<Arc<crate::session_artifacts::SessionArtifactService>>,
+    pub(crate) file_system: Option<core_services::base::FileSystemService>,
     session_export: Option<Arc<crate::session_export::SessionExportService>>,
     recovery_evidence:
         Option<Arc<codeagent_plugin_agent_runtime::v1::recovery::RecoveryEvidenceService>>,
@@ -100,18 +108,22 @@ pub struct ServerState {
     pub(crate) transients: crate::events::TransientHub,
     pub(crate) model_credentials: Option<Arc<crate::service::model_credentials::ModelCredentials>>,
     pub(crate) admission_provider: Option<Arc<AdmissionProvider>>,
+    model_catalog: Option<Arc<core_services::base::LlmRuntime>>,
+    pub(crate) active_custom_models: Option<Arc<codeagent_plugin_model_custom::CustomModels>>,
+    model_selector: Option<Arc<ModelSelector>>,
     pub(crate) maintenance_dispatch: Option<crate::scheduler::MaintenanceDispatch>,
 }
 
 impl ServerState {
-    pub fn with_auth_token(token: impl Into<String>) -> Self {
+    /// Create an unbound state around the given runtime coordinator.
+    fn with_app(app: AppState) -> Self {
         Self {
-            app: Arc::new(Mutex::new(AppState::default())),
+            app: Arc::new(Mutex::new(app)),
             agent_runtime: Arc::default(),
             managed_app: None,
             turn_admission: None,
             turn_context: None,
-            auth_token: Some(token.into()),
+            auth_token: None,
             devices: None,
             storage: None,
             verified_events: None,
@@ -127,6 +139,7 @@ impl ServerState {
             session_catalog: None,
             session_projection: None,
             session_artifacts: None,
+            file_system: None,
             session_export: None,
             recovery_evidence: None,
             tool_telemetry: None,
@@ -138,7 +151,17 @@ impl ServerState {
             transients: Default::default(),
             model_credentials: None,
             admission_provider: None,
+            model_catalog: None,
+            active_custom_models: None,
+            model_selector: None,
             maintenance_dispatch: None,
+        }
+    }
+
+    pub fn with_auth_token(token: impl Into<String>) -> Self {
+        Self {
+            auth_token: Some(token.into()),
+            ..Self::with_app(AppState::default())
         }
     }
 
@@ -147,39 +170,8 @@ impl ServerState {
         let app = AppState::with_queue_limit(storage.queue_limit())
             .expect("storage validates the shared queue capacity");
         Self {
-            app: Arc::new(Mutex::new(app)),
-            agent_runtime: Arc::default(),
-            managed_app: None,
-            turn_admission: None,
-            turn_context: None,
-            auth_token: None,
-            devices: None,
             storage: Some(storage),
-            verified_events: None,
-            turn_lifecycle: None,
-            runtime_approval: None,
-            notification_inbox: None,
-            effect_ledger: None,
-            session_creator: None,
-            session_deletion: None,
-            session_lifecycle: None,
-            session_branch: None,
-            session_messages: None,
-            session_catalog: None,
-            session_projection: None,
-            session_artifacts: None,
-            session_export: None,
-            recovery_evidence: None,
-            tool_telemetry: None,
-            capability_gateway: Arc::new(Mutex::new(CapabilityGateway::default())),
-            policy: PolicyBinding::default(),
-            managed_kernel: None,
-            managed_memory: None,
-            reapprovals: Default::default(),
-            transients: Default::default(),
-            model_credentials: None,
-            admission_provider: None,
-            maintenance_dispatch: None,
+            ..Self::with_app(app)
         }
     }
 
@@ -195,6 +187,22 @@ impl ServerState {
 
     pub(crate) fn bind_turn_admission(&mut self, service: Arc<crate::turns::TurnAdmissionService>) {
         self.turn_admission = Some(service);
+    }
+
+    pub(crate) fn bind_model_catalog(&mut self, catalog: Arc<core_services::base::LlmRuntime>) {
+        self.model_catalog = Some(catalog);
+    }
+
+    pub(crate) fn model_catalog(&self) -> Option<&core_services::base::LlmRuntime> {
+        self.model_catalog.as_deref()
+    }
+
+    pub(crate) fn bind_model_selector(&mut self, selector: Arc<ModelSelector>) {
+        self.model_selector = Some(selector);
+    }
+
+    pub(crate) fn model_selector(&self) -> Option<&ModelSelector> {
+        self.model_selector.as_deref()
     }
 
     pub(crate) fn turn_admission(&self) -> Option<&dyn core_contracts::TurnAdmissionStore> {
@@ -542,41 +550,7 @@ impl ServerState {
 
 impl Default for ServerState {
     fn default() -> Self {
-        Self {
-            app: Arc::new(Mutex::new(AppState::default())),
-            agent_runtime: Arc::default(),
-            managed_app: None,
-            turn_admission: None,
-            turn_context: None,
-            auth_token: None,
-            devices: None,
-            storage: None,
-            verified_events: None,
-            turn_lifecycle: None,
-            runtime_approval: None,
-            notification_inbox: None,
-            effect_ledger: None,
-            session_creator: None,
-            session_deletion: None,
-            session_lifecycle: None,
-            session_branch: None,
-            session_messages: None,
-            session_catalog: None,
-            session_projection: None,
-            session_artifacts: None,
-            session_export: None,
-            recovery_evidence: None,
-            tool_telemetry: None,
-            capability_gateway: Arc::new(Mutex::new(CapabilityGateway::default())),
-            policy: PolicyBinding::default(),
-            managed_kernel: None,
-            managed_memory: None,
-            reapprovals: Default::default(),
-            transients: Default::default(),
-            model_credentials: None,
-            admission_provider: None,
-            maintenance_dispatch: None,
-        }
+        Self::with_app(AppState::default())
     }
 }
 

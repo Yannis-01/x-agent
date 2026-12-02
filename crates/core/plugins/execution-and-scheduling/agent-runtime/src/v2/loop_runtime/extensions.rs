@@ -1,7 +1,7 @@
 //! Loop 扩展在指定边界串行运行，中断后的资源清理由独立监听器并行完成。
 
 use super::LoopContext;
-use core_contracts::RunId;
+use core_contracts::execution_and_scheduling::RunId;
 use futures_util::future::BoxFuture;
 
 /// 钩子的生命周期绑定本次上下文借用，错误消息由引擎附加阶段分类。

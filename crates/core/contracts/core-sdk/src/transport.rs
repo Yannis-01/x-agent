@@ -138,7 +138,20 @@ impl LoopbackTransport {
             let mut content_types = response.headers().get_all(header::CONTENT_TYPE).iter();
             let json = content_types
                 .next()
-                .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"application/json"));
+                .and_then(|value| value.to_str().ok()?.parse::<mime::Mime>().ok())
+                .is_some_and(|media| {
+                    media.essence_str() == "application/json" && {
+                        let mut params = media.params();
+                        match params.next() {
+                            None => true,
+                            Some((name, value)) => {
+                                name == mime::CHARSET
+                                    && value == mime::UTF_8
+                                    && params.next().is_none()
+                            }
+                        }
+                    }
+                });
             if !json
                 || content_types.next().is_some()
                 || response.headers().contains_key(header::CONTENT_ENCODING)
@@ -222,9 +235,26 @@ impl LoopbackTransport {
     }
 
     pub(crate) async fn open_sse(&self, path: &str) -> Result<Incoming, ClientError> {
+        self.open_sse_request(Method::GET, path, None).await
+    }
+
+    pub(crate) async fn open_post_sse(
+        &self,
+        path: &str,
+        body: Option<Value>,
+    ) -> Result<Incoming, ClientError> {
+        self.open_sse_request(Method::POST, path, body).await
+    }
+
+    async fn open_sse_request(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> Result<Incoming, ClientError> {
         let response = timeout(
             REQUEST_TIMEOUT,
-            self.http_request(Method::GET, path, None, "text/event-stream"),
+            self.http_request(method, path, body, "text/event-stream"),
         )
         .await
         .map_err(|_| ClientError::Timeout)??;

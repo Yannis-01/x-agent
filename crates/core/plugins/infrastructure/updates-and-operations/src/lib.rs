@@ -1,8 +1,14 @@
-//! 人工维护、停写、排空与恢复接纳的业务插件。
+//! 产品更新与人工运维的业务插件。
+mod releases;
+pub use releases::{OnlineUpdateConfig, ReleaseQueryConfig};
 mod coordinator;
 mod plugin;
-pub use plugin::ControlPlugin;
+pub use plugin::{ControlPlugin, ReleaseQueryPlugin};
 
 mod descriptor;
 pub use descriptor::{DESCRIPTOR, PLUGIN_ID};
 pub use plugin::{Activation, Factory};
+
+pub mod release_install;
+mod release_version;
+pub use release_version::valid_release_version;

@@ -1,7 +1,7 @@
 //! 服务端持有内建插件句柄并协调关停顺序。
 
 use cordis_plugin_sdk::{
-    FiberHandle, FiberState, Plugin, PreparedPlugin, Runtime, Service, ServiceLookupError,
+    Context, FiberHandle, FiberState, Plugin, PreparedPlugin, Runtime, Service, ServiceLookupError,
 };
 use core_contracts::PluginId;
 use std::{io, sync::Arc};
@@ -10,7 +10,7 @@ pub struct BuiltinRuntime {
     runtime: Runtime,
     executor: tokio::runtime::Handle,
     instance_lock: Option<Arc<std::fs::File>>,
-    mounted: Vec<(PluginId, FiberHandle)>,
+    mounted: Vec<(PluginId, Arc<FiberHandle>)>,
     primitives: Option<Arc<core_services::CorePrimitivesService>>,
 }
 
@@ -46,6 +46,19 @@ impl BuiltinRuntime {
         plugin: P,
         config: P::Config,
     ) -> io::Result<FiberState> {
+        self.mount_handle(id, plugin, config)
+            .await
+            .map(|handle| handle.state().state)
+    }
+
+    pub async fn mount_handle<P: Plugin>(
+        &mut self,
+        id: PluginId,
+        plugin: P,
+        config: P::Config,
+    ) -> io::Result<Arc<FiberHandle>> {
+        self.mounted
+            .retain(|(_, handle)| handle.state().state != FiberState::Disposed);
         if id.as_str().trim().is_empty() || self.mounted.iter().any(|(key, _)| key == &id) {
             return Err(io::Error::other(format!(
                 "invalid or duplicate built-in plugin {}",
@@ -68,9 +81,9 @@ impl BuiltinRuntime {
             .spawn(prepared)
             .await
             .map_err(io::Error::other)?;
-        let state = handle.state().state;
-        self.mounted.push((id, handle));
-        Ok(state)
+        let handle = Arc::new(handle);
+        self.mounted.push((id, handle.clone()));
+        Ok(handle)
     }
 
     pub async fn settled_state(&self, id: &PluginId) -> io::Result<Option<FiberState>> {
@@ -86,6 +99,11 @@ impl BuiltinRuntime {
 
     pub fn service<S: Service>(&self) -> Result<Arc<S>, ServiceLookupError> {
         self.runtime.context().lookup_service::<S>()
+    }
+
+    /// The trusted composition root uses this context to dispatch typed events.
+    pub fn context(&self) -> Context {
+        self.runtime.context()
     }
 
     pub async fn mount_service<P: Plugin, S: Service>(
@@ -174,7 +192,7 @@ impl Drop for BuiltinRuntime {
 }
 
 #[derive(Clone)]
-pub struct BuiltinRuntimeObserver(Arc<[FiberHandle]>);
+pub struct BuiltinRuntimeObserver(Arc<[Arc<FiberHandle>]>);
 
 pub use core_contracts::runtime_diagnostics::CoreFiberHealth as BuiltinRuntimeHealth;
 

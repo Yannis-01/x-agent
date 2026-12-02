@@ -3,7 +3,9 @@
 use crate::{
     ServerState,
     approval::renewal::Renewal,
-    turn_runner::{TurnRunOutcome, TurnRunner, TurnRunnerError, read_context_error},
+    turn_runner::{
+        TurnRunOutcome, TurnRunner, TurnRunnerError, read_context_error, selected_store,
+    },
 };
 use codeagent_plugin_agent_runtime::v1::agent_loop::{
     KernelContext, KernelLimits, KernelModelProvider, KernelTextGateway,
@@ -20,6 +22,8 @@ mod native;
 pub(crate) use native::NativeDispatch;
 mod static_model;
 pub(super) use static_model::StaticDispatch;
+mod catalog;
+pub(super) use catalog::CatalogDispatch;
 #[cfg(test)]
 #[path = "../../tests/unit/scheduler/dispatch/tests.rs"]
 mod tests;
@@ -67,6 +71,43 @@ fn read_dispatch_binding(
             TurnContextReadError::Unavailable => TurnRunnerError::KernelUnavailable,
             other => read_context_error(other),
         })
+}
+
+enum RenewalBinding {
+    Replay(ApprovalRenewalReceipt),
+    Fresh(Renewal, Option<TurnProviderBinding>),
+}
+
+async fn renewal_binding(
+    state: &ServerState,
+    command: Renewal,
+) -> Result<RenewalBinding, TurnRunnerError> {
+    let owner = state.clone();
+    spawn_blocking(move || {
+        let request = command.as_record();
+        let approval = selected_store(&owner)?;
+        if let Some(receipt) = approval
+            .replay_renewal(&request)
+            .map_err(TurnRunnerError::CheckpointStorage)?
+        {
+            return Ok(RenewalBinding::Replay(receipt));
+        }
+        let checkpoint = approval
+            .renewable_checkpoint(&request)
+            .map_err(TurnRunnerError::CheckpointStorage)?
+            .ok_or(TurnRunnerError::NotActive)?;
+        let pinned = read_dispatch_binding(
+            &owner,
+            TurnDispatchRequest {
+                turn_id: &checkpoint.turn_id,
+                session_id: &checkpoint.session_id,
+                expected_state_version: request.suspended_version,
+            },
+        )?;
+        Ok(RenewalBinding::Fresh(command, pinned))
+    })
+    .await
+    .map_err(TurnRunnerError::Background)?
 }
 
 pub(super) trait DispatchRuntime: Sync {

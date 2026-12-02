@@ -28,6 +28,8 @@ mod plugins;
 mod profile;
 #[path = "codeagent_client/session_export.rs"]
 mod session_export;
+#[path = "codeagent_client/update.rs"]
+mod update;
 
 use core_contracts::{
     CancelTurn, CreateSession, DEFAULT_EVENT_PAGE_SIZE, Durability, ResumeTurn, SessionId,
@@ -49,7 +51,9 @@ use std::{
 
 type CliResult<T> = Result<T, Box<dyn Error>>;
 
-const HELP: &str = "codeagent-client server status
+const HELP: &str = "codeagent-client [--disable-update] <command>
+codeagent-client --version
+codeagent-client server status
 codeagent-client server health-check
 codeagent-client recovery status
 codeagent-client recovery report
@@ -62,6 +66,9 @@ codeagent-client notification acknowledge <notification-id> <event-id> <request-
 codeagent-client browser code
 codeagent-client credential logout
 codeagent-client credential revoke-device <device-id> --confirm
+codeagent-client update [check|access|prepare|-f|--force]
+codeagent-client upgrade [check|access|prepare|-f|--force]
+codeagent-client install <download-path>
 codeagent-client profile status
 codeagent-client profile update <yaml-file> <request-id> <key>
 codeagent-client profile rollback <request-id> <key>
@@ -94,6 +101,7 @@ codeagent-client turn cancel <turn-id> <request-id> <key> <version> <reason>
 codeagent-client turn resume <turn-id> <request-id> <key> <version>
 
 CODEAGENT_ADDRESS defaults to 127.0.0.1:8765.
+--disable-update skips ordinary update checks before commands. Forced notices remain enabled.
 The ordinary client uses CODEAGENT_BEARER_TOKEN or the system credential store.
 Managed maintenance status and notifications can use a dedicated system credential.
 Manual maintenance commands require an explicit trusted launcher CODEAGENT_BEARER_TOKEN.
@@ -116,36 +124,74 @@ async fn main() -> ExitCode {
 }
 
 async fn run(args: &[&str]) -> CliResult<()> {
-    if matches!(args, [] | ["--help"] | ["-h"]) {
-        println!("{HELP}");
-        return Ok(());
+    let (args, force_only) = match args {
+        ["--disable-update", rest @ ..] => (rest, true),
+        _ => (args, false),
+    };
+    match args {
+        [] | ["--help" | "-h" | "help"] => {
+            println!("{HELP}");
+            return Ok(());
+        }
+        ["--version" | "-v" | "-V"] => {
+            let version = option_env!("CODEAGENT3_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"));
+            println!("codeagent-client {version}");
+            return Ok(());
+        }
+        _ => {}
     }
     let address: SocketAddr = env::var("CODEAGENT_ADDRESS")
         .unwrap_or_else(|_| "127.0.0.1:8765".to_owned())
         .parse()?;
+    if let ["update" | "upgrade" | "--update" | "--upgrade", rest @ ..] = args {
+        return update::run(address, rest).await;
+    }
+    if let ["install", rest @ ..] = args {
+        return update::install(address, rest).await;
+    }
+    let preflight = update::Preflight::Command { force_only };
     if let ["approval", rest @ ..] = args {
-        return approval::run(address, rest).await;
+        return preflight
+            .with_launcher(address, approval::run(address, rest))
+            .await;
     }
     if let ["browser", rest @ ..] = args {
-        return browser::run(address, rest).await;
+        return update::Preflight::Authentication { force_only }
+            .with_launcher(address, browser::run(address, rest))
+            .await;
     }
     if let ["credential", rest @ ..] = args {
-        return credentials::run(address, rest).await;
+        return credentials::run(address, rest, force_only).await;
     }
     if let ["maintenance", rest @ ..] = args {
-        return maintenance::run(address, rest).await;
+        if let ["exit", ..] = rest {
+            return maintenance::run(address, rest).await;
+        }
+        return preflight
+            .with_launcher(address, maintenance::run(address, rest))
+            .await;
     }
     if let ["profile", rest @ ..] = args {
-        return profile::run(address, rest).await;
+        return preflight
+            .with_launcher(address, profile::run(address, rest))
+            .await;
     }
     if let ["model-credential", rest @ ..] = args {
-        return model_credential::run(address, rest).await;
+        return preflight
+            .with_launcher(address, model_credential::run(address, rest))
+            .await;
+    }
+    if let ["plugin", "emergency-revoke", ..] = args {
+        // 紧急撤销属于恢复操作，不得被版本准入或查新结果拦截。
+        return plugins::run(address, &args[1..]).await;
     }
     if let ["plugin", rest @ ..] = args
         && rest != ["list"]
         && rest.first() != Some(&"health")
     {
-        return plugins::run(address, rest).await;
+        return preflight
+            .with_launcher(address, plugins::run(address, rest))
+            .await;
     }
     let command = CliCommand::parse(args)?;
     let allow_maintenance = env::var_os("CODEAGENT_BEARER_TOKEN").is_none();
@@ -177,58 +223,71 @@ async fn run(args: &[&str]) -> CliResult<()> {
         };
     }
     let client = connection?;
+    if !preflight.permits(&client).await {
+        return Ok(());
+    }
+    execute(command, &client, allow_maintenance, address).await?;
+    client.close();
+    Ok(())
+}
+
+async fn execute(
+    command: CliCommand,
+    client: &Client,
+    allow_maintenance: bool,
+    address: SocketAddr,
+) -> CliResult<()> {
     match command {
-        CliCommand::ServerStatus => print_json(&client.service_status().await?)?,
-        CliCommand::HealthCheck(check) => check.execute(&client).await?,
-        CliCommand::RecoveryStatus => print_json(&client.recovery_status().await?)?,
-        CliCommand::RecoveryReport => print_json(&client.recovery_report().await?)?,
-        CliCommand::ExportDiagnostics(path) => diagnostics::save(&client, &path).await?,
+        CliCommand::ServerStatus => print_json(&client.service_status().await?),
+        CliCommand::HealthCheck(check) => check.execute(client).await,
+        CliCommand::RecoveryStatus => print_json(&client.recovery_status().await?),
+        CliCommand::RecoveryReport => print_json(&client.recovery_report().await?),
+        CliCommand::ExportDiagnostics(path) => diagnostics::save(client, &path).await,
         CliCommand::Notification(action) => {
             action
-                .execute(&client, allow_maintenance, || maintenance_client(address))
-                .await?
+                .execute(client, allow_maintenance, || maintenance_client(address))
+                .await
         }
-        CliCommand::ListPlugins => print_json(&client.list_plugins().await?)?,
-        CliCommand::CreateBackup(input) => backup::create(&client, &input).await?,
-        CliCommand::Create(input) => print_json(&client.create_session(&input).await?)?,
+        CliCommand::ListPlugins => print_json(&client.list_plugins().await?),
+        CliCommand::CreateBackup(input) => backup::create(client, &input).await,
+        CliCommand::Create(input) => print_json(&client.create_session(&input).await?),
         CliCommand::ListSessions(after) => {
-            print_json(&client.list_sessions(after.as_deref(), 50).await?)?
+            print_json(&client.list_sessions(after.as_deref(), 50).await?)
         }
         CliCommand::CreateBranch(session, input) => {
-            print_json(&client.create_branch(&session, &input).await?)?
+            print_json(&client.create_branch(&session, &input).await?)
         }
-        CliCommand::Snapshot(session) => print_json(&client.get_snapshot(&session).await?)?,
-        CliCommand::Backup(session) => print_json(&client.session_backup_status(&session).await?)?,
-        CliCommand::Export(session, path) => session_export::save(&client, &session, &path).await?,
+        CliCommand::Snapshot(session) => print_json(&client.get_snapshot(&session).await?),
+        CliCommand::Backup(session) => print_json(&client.session_backup_status(&session).await?),
+        CliCommand::Export(session, path) => session_export::save(client, &session, &path).await,
         CliCommand::Archive(session, input) => {
-            print_json(&client.archive_session(&session, &input).await?)?
+            print_json(&client.archive_session(&session, &input).await?)
         }
         CliCommand::Restore(session, input) => {
-            print_json(&client.restore_session(&session, &input).await?)?
+            print_json(&client.restore_session(&session, &input).await?)
         }
         CliCommand::Message(session, message) => {
-            print_json(&client.get_message(&session, &message).await?)?
+            print_json(&client.get_message(&session, &message).await?)
         }
-        CliCommand::Events(session) => print_history(&client, &session).await?,
+        CliCommand::Events(session) => print_history(client, &session).await,
         CliCommand::Watch(session, mode) => {
             let mut resumed = client.resume_events(&session, mode, None).await?;
             print_json(&resumed.snapshot)?;
             while let Some(event) = resumed.subscription.next_event().await? {
                 print_event(&event)?;
             }
+            Ok(())
         }
         CliCommand::Submit(input, branch) => {
             let receipt = match branch {
-                Some(branch) => client.submit_turn_in_branch(&input, &branch).await?,
-                None => client.submit_turn(&input).await?,
-            };
-            print_json(&receipt)?;
+                Some(branch) => client.submit_turn_in_branch(&input, &branch).await,
+                None => client.submit_turn(&input).await,
+            }?;
+            print_json(&receipt)
         }
-        CliCommand::Cancel(input) => print_json(&client.cancel_turn(&input).await?)?,
-        CliCommand::Resume(input) => print_json(&client.resume_turn(&input).await?)?,
+        CliCommand::Cancel(input) => print_json(&client.cancel_turn(&input).await?),
+        CliCommand::Resume(input) => print_json(&client.resume_turn(&input).await?),
     }
-    client.close();
-    Ok(())
 }
 
 async fn ordinary_client(address: SocketAddr) -> CliResult<Client> {

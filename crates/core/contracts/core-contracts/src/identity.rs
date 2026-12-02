@@ -9,6 +9,8 @@ pub const MAX_TOKEN_TTL: Duration = Duration::from_secs(15 * 60);
 #[serde(rename_all = "snake_case")]
 pub enum TokenScope {
     Read,
+    #[serde(rename = "providers:read")]
+    ProvidersRead,
     Write,
     Bootstrap,
     Approve,
@@ -24,6 +26,12 @@ pub struct DevicePrincipal {
     pub owner_id: String,
     pub scopes: Vec<TokenScope>,
     pub expires_at: i64,
+}
+
+/// Verified enterprise profile fields used for product release targeting.
+pub struct AuthenticatedUserProfile {
+    pub account: String,
+    pub department: String,
 }
 
 /// 签发时唯一返回的明文。诊断输出只包含令牌标识和期限。

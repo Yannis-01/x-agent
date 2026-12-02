@@ -121,7 +121,9 @@ async fn native_scoped_token_can_acknowledge_without_authenticated_database() {
     let app = crate::router(state)
         .layer(Extension(notices))
         .layer(Extension(ServiceState::Maintenance))
-        .layer(middleware::from_fn_with_state(access, access::check));
+        .layer(middleware::from_fn(move |req, next| {
+            access::check(access.clone(), req, next)
+        }));
     let request = |method, path: &str, body: Body| {
         Request::builder()
             .method(method)

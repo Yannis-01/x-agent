@@ -127,6 +127,10 @@ impl<W: Write> Screen<W> {
         self.output.flush()
     }
 
+    pub(crate) fn output_mut(&mut self) -> &mut W {
+        &mut self.output
+    }
+
     pub(crate) fn session_recovery_required(&mut self) -> io::Result<()> {
         self.clear_live()?;
         self.live = transient::LivePreview::default();

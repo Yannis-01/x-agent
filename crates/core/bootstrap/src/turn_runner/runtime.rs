@@ -6,8 +6,8 @@ use codeagent_plugin_agent_runtime::{
     v1::agent_loop::KernelUsage, v2::runtime::PersistentTurnReport,
 };
 use core_contracts::{
-    AgentError, SessionId,
-    execution_and_scheduling::{LoopOutcome, UsageSummary},
+    SessionId,
+    execution_and_scheduling::{AgentError, LoopOutcome, UsageSummary},
 };
 
 /// 保留原持久 Turn 的取消信号，把调度停机和 Runtime 中断合并到本次调用作用域。

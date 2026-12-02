@@ -30,7 +30,7 @@ async fn signed_native_worker_round_trips_and_reaps() {
     #[cfg(unix)]
     let data = tempfile::Builder::new()
         .prefix("ca-")
-        .tempdir_in("/tmp")
+        .tempdir_in(Path::new("/tmp").canonicalize().unwrap())
         .unwrap();
     #[cfg(windows)]
     let data = tempfile::tempdir().unwrap();

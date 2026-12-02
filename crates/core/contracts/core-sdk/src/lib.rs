@@ -2,8 +2,10 @@
 //!
 //! SDK 只依赖公开协议和公共标识，不访问服务端 AppState 或 SQLite。
 
+pub use client::{ModelCatalogClient, UpdateStream};
 /// Versioned transport DTOs, independent of Cordis and server implementations.
 pub use core_wire as protocol;
+pub use core_wire::{ProviderConfigProvider, ProviderConfigProvidersResult};
 
 mod approval_operator;
 mod browser_bootstrap;

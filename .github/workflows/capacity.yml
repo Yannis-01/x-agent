@@ -36,7 +36,7 @@ jobs:
       - name: Measure cold readiness and 32 simultaneous event connections
         env:
           CODEAGENT_CAPACITY_EVIDENCE: ${{ runner.temp }}/codeagent-capacity.json
-        run: cargo +stable test --release --locked -p agent-server --test model_stream_signals capacity::measures_local_api_and_streaming_fanout -- --ignored --exact --nocapture
+        run: cargo +stable test --release --locked -p codeagent-core --test model_stream_signals capacity::measures_local_api_and_streaming_fanout -- --ignored --exact --nocapture
       - name: Measure SQLite writes, event append and snapshots
         env:
           CODEAGENT_STORAGE_CAPACITY_EVIDENCE: ${{ runner.temp }}/codeagent-storage-capacity.json
@@ -44,7 +44,7 @@ jobs:
       - name: Compare serial and parallel Session turns
         env:
           CODEAGENT_TURN_CAPACITY_EVIDENCE: ${{ runner.temp }}/codeagent-turn-capacity.json
-        run: cargo +stable test --release --locked -p agent-server --test model_stream_signals turn_capacity::measures_serial_and_parallel_turns -- --ignored --exact --nocapture
+        run: cargo +stable test --release --locked -p codeagent-core --test model_stream_signals turn_capacity::measures_serial_and_parallel_turns -- --ignored --exact --nocapture
       - name: Require all measurement reports
         shell: pwsh
         run: |
@@ -74,7 +74,7 @@ jobs:
       - name: Measure signed Worker startup, blue-green switch and drain
         env:
           CODEAGENT_WORKER_CAPACITY_EVIDENCE: ${{ runner.temp }}/codeagent-worker-capacity.json
-        run: cargo +stable test --release --locked -p agent-server --test worker_startup windows::runtime_tool::capacity::measures_signed_worker_blue_green_and_drain -- --ignored --exact --nocapture
+        run: cargo +stable test --release --locked -p codeagent-core --test worker_startup windows::runtime_tool::capacity::measures_signed_worker_blue_green_and_drain -- --ignored --exact --nocapture
       - uses: actions/upload-artifact@v4
         with:
           name: codeagent-worker-capacity-windows

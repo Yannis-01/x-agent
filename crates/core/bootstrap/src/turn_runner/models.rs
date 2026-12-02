@@ -68,7 +68,7 @@ pub enum TurnRunnerError {
     Shutdown,
     KernelUnavailable,
     /// Runtime 已隔离此执行代次，应用保留原 Turn 供恢复。
-    Runtime(core_contracts::AgentError),
+    Runtime(core_contracts::execution_and_scheduling::AgentError),
     ContextMismatch,
     PinnedRouteUnavailable,
     StateUnavailable,

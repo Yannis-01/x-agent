@@ -9,6 +9,21 @@
 
 [ "dependencies" ]
 
+[ "dependencies"."agent-plugin-http" ]
+"path" = "../../common/plugin-http"
+
+[ "dependencies"."cli-framework" ]
+"path" = "../../common/cli-framework"
+
+[ "dependencies"."cmdline-contracts" ]
+"path" = "../contracts/cmdline-contracts"
+
+[ "dependencies"."cmdline-host" ]
+"path" = "../../common/cmdline-host"
+
+[ "dependencies"."codeagent-plugin-cli-flag-commands" ]
+"path" = "../plugins/interfaces-and-services/cli-flag-commands"
+
 [ "dependencies"."core-wire" ]
 "path" = "../wire/core-wire"
 
@@ -26,6 +41,9 @@
 
 [ "dependencies"."codeagent-plugin-observability-service" ]
 "path" = "../plugins/observability/observability-service"
+
+[ "dependencies"."codeagent-plugin-http-server" ]
+"path" = "../plugins/interfaces-and-services/http-server"
 
 [ "dependencies"."codeagent-plugin-sdk-integration" ]
 "path" = "../plugins/interfaces-and-services/sdk-integration"
@@ -96,6 +114,9 @@
 [ "dependencies"."hex" ]
 "version" = "0.4"
 
+[ "dependencies"."form_urlencoded" ]
+"version" = "1"
+
 [ "dependencies"."opentelemetry" ]
 "version" = "0.31"
 "default-features" = false
@@ -125,6 +146,9 @@
 [ "dependencies"."serde_json" ]
 "version" = "1"
 
+[dependencies.ring]
+version = "0.17"
+
 [ "dependencies"."sha2" ]
 "version" = "0.10"
 
@@ -143,7 +167,7 @@
 
 [ "dependencies"."tokio" ]
 "version" = "1"
-"features" = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"]
+"features" = ["fs", "macros", "net", "rt-multi-thread", "signal", "sync", "time"]
 
 [ "dependencies"."tonic" ]
 "version" = "0.14"
@@ -171,8 +195,17 @@
 "version" = "9.0.5"
 "default-features" = false
 
+[ "dependencies"."codeagent-plugin-cac-llm" ]
+"path" = "../plugins/model-management/cac-llm"
+
 [ "dependencies"."codeagent-plugin-model-access" ]
 "path" = "../plugins/model-management/model-access"
+
+[ "dependencies"."codeagent-plugin-model-custom" ]
+"path" = "../plugins/model-management/model-custom"
+
+[ "dependencies"."codeagent-plugin-model-selection" ]
+"path" = "../plugins/model-management/model-selection"
 
 [ "dependencies"."codeagent-plugin-runtime-diagnostics" ]
 "path" = "../plugins/infrastructure/runtime-diagnostics"
@@ -182,6 +215,9 @@
 
 [ "dependencies"."codeagent-plugin-core-primitives" ]
 "path" = "../plugins/infrastructure/core-primitives"
+
+[ "dependencies"."codeagent-plugin-fs" ]
+"path" = "../plugins/infrastructure/fs"
 
 [ "dependencies"."codeagent-plugin-debug-sessions" ]
 "path" = "../plugins/infrastructure/debug-sessions"
@@ -211,7 +247,7 @@
 
 [ "target"."cfg(unix)"."dependencies"."rustix" ]
 "version" = "1"
-"features" = ["fs"]
+"features" = ["fs", "process"]
 
 [ "dev-dependencies" ]
 

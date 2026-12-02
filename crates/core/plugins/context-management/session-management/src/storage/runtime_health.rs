@@ -118,7 +118,10 @@ pub(super) fn validate_critical_schema(connection: &Connection) -> StorageResult
               ('session_recovery','table','session_recovery'),
               ('plugin_install_audit_receipts','table','plugin_install_audit_receipts'),
               ('operator_maintenance_state','table','operator_maintenance_state'),
-              ('operator_maintenance_commands','table','operator_maintenance_commands')
+              ('operator_maintenance_commands','table','operator_maintenance_commands'),
+              ('session_model_selections','table','session_model_selections'),
+              ('turn_model_bindings','table','turn_model_bindings'),
+              ('personal_default_models','table','personal_default_models')
          )
          SELECT EXISTS (
              SELECT 1 FROM expected e LEFT JOIN main.sqlite_schema s

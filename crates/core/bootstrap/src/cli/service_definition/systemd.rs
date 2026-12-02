@@ -4,6 +4,16 @@ use super::LaunchSpec;
 
 pub(super) fn render(spec: &LaunchSpec<'_>) -> String {
     let executable = arg(&format!(":{}", spec.executable));
+    let launcher = spec
+        .release_root
+        .map(|root| {
+            let registration = spec
+                .launcher_registration()
+                .map(|flag| format!(" {}", arg(flag)))
+                .unwrap_or_default();
+            format!(" \"--root\" {}{registration} \"--\"", arg(root))
+        })
+        .unwrap_or_default();
     let directory = arg(spec.data_dir);
     let bind = spec.bind;
     let ownership = spec
@@ -28,7 +38,7 @@ Description=CodeAgent local service
 
 [Service]
 Type=simple
-ExecStart={executable} "--data-dir" {directory} "--bind" "{bind}"{managed}{extra}
+ExecStart={executable}{launcher} "--data-dir" {directory} "--bind" "{bind}"{managed}{extra}
 Restart=no
 KillMode=mixed
 TimeoutStopSec=90s

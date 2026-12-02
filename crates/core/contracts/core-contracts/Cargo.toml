@@ -9,6 +9,9 @@
 
 [ "dependencies" ]
 
+[ "dependencies"."futures-core" ]
+"version" = "0.3"
+
 [ "dependencies"."zeroize" ]
 "version" = "1"
 
@@ -17,6 +20,10 @@
 
 [ "dependencies"."serde_json" ]
 "version" = "1"
+"features" = ["raw_value"]
+
+[dependencies.num-bigint]
+version = "0.4"
 
 [ "dependencies"."serde_yaml" ]
 "version" = "0.9"

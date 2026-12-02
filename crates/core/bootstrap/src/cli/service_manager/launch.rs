@@ -31,6 +31,13 @@ pub(in super::super) fn load(id: &str) -> io::Result<LaunchSecrets> {
 }
 
 impl LaunchSecrets {
+    pub(in super::super) fn resident_key(&self) -> Zeroizing<[u8; 32]> {
+        let mut hash = Sha256::new();
+        hash.update(b"CodeAgent/Resident/Discovery/v1");
+        hash.update(&self.0[..]);
+        Zeroizing::new(hash.finalize().into())
+    }
+
     pub(in super::super) fn checkpoint_key(&self) -> CheckpointSealKey {
         let mut digest = Sha256::new();
         digest.update(b"CodeAgent/Service/CheckpointSealKey/v1\0");

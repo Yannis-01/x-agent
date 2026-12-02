@@ -8,6 +8,7 @@ use crate::{InstalledPluginInventory, ServerState};
 use codeagent_plugin_agent_runtime::v1::agent_loop::CheckpointSealKey;
 use codeagent_plugin_configuration_and_feature_flags::{Runtime, Transport};
 use codeagent_plugin_session_management::storage::{SessionDeletionFence, SqliteStore};
+use core_services::AuthenticatedUserProfilePublisher;
 use std::{
     fs::{self, File, OpenOptions},
     io,
@@ -16,7 +17,6 @@ use std::{
     sync::Arc,
     time::Instant,
 };
-use tokio::net::TcpListener;
 
 mod access;
 mod attachment_scheduler;
@@ -56,6 +56,7 @@ pub(crate) mod operator_maintenance;
 mod plugin_admin_recovery;
 mod plugin_emergency;
 mod plugin_state_init;
+pub(crate) mod releases;
 pub use plugin_state_init::initialize_local_worker_state;
 pub(crate) mod plugin_admin_runtime;
 mod plugin_supervision;
@@ -97,10 +98,12 @@ pub struct LocalService {
     state: ServerState,
     snapshot_wake: Arc<tokio::sync::Notify>,
     data_dir: PathBuf,
-    listener: TcpListener,
+    http: Arc<core_services::http_server::HttpServerService>,
     // 外部持久化任务可克隆此租约，避免服务 Future 结束后与下一实例并发写入。
     instance_lock: Arc<File>,
     runtime: BuiltinRuntime,
+    pub(crate) resident_sdk: bool,
+    sdk_ready: bool,
     transport: Transport,
     bucket: rate_limit::TokenBucket,
     status_file: StatusFile,
@@ -117,6 +120,10 @@ pub struct LocalService {
     backup_status: backup_status::BackupStatus,
     runtime_profile: Runtime,
     hot_profile: Option<hot_profile::HotProfile>,
+    release_query: Option<codeagent_plugin_updates_and_operations::ReleaseQueryConfig>,
+    authenticated_user_profile: Option<Arc<AuthenticatedUserProfilePublisher>>,
+    pre_ready_status: Option<ServiceStatus>,
+    startup_reason: ReasonCode,
     manual_model_probe: Option<codeagent_plugin_model_providers::LoopbackModelProbe>,
     startup_profile_publication:
         Option<codeagent_plugin_configuration_and_feature_flags::PublishedProfile>,
@@ -133,6 +140,28 @@ pub struct LocalService {
 type PersistenceService = SqliteStore;
 
 impl LocalService {
+    pub fn with_release_query(
+        mut self,
+        config: codeagent_plugin_updates_and_operations::ReleaseQueryConfig,
+    ) -> Self {
+        self.release_query = Some(config);
+        self
+    }
+
+    /// Share the trusted authentication provider's in-memory profile with release queries.
+    pub fn with_authenticated_user_profile(
+        mut self,
+        profile: Arc<AuthenticatedUserProfilePublisher>,
+    ) -> Self {
+        self.authenticated_user_profile = Some(profile);
+        self
+    }
+
+    /// Obtain the filesystem service for trusted, already authorized callers.
+    pub fn file_system(&self) -> Option<core_services::base::FileSystemService> {
+        self.state.file_system.clone()
+    }
+
     pub(super) fn published_profile(
         &self,
     ) -> Option<codeagent_plugin_configuration_and_feature_flags::PublishedProfile> {
@@ -154,8 +183,36 @@ impl LocalService {
         self.runtime.service().map_err(io::Error::other)
     }
 
+    /// Mount a trusted plugin whose service dependencies are declared through Cordis.
+    pub async fn mount_plugin<P: cordis_rs::Plugin>(
+        &mut self,
+        id: core_contracts::PluginId,
+        plugin: P,
+        config: P::Config,
+    ) -> io::Result<Arc<cordis_rs::FiberHandle>> {
+        self.runtime.mount_handle(id, plugin, config).await
+    }
+
+    /// Mounts a trusted in-process HTTP plugin before serving.
+    /// The returned fiber can be restarted or disposed while serving.
+    pub async fn mount_http_plugin<P: cordis_rs::Plugin>(
+        &mut self,
+        id: core_contracts::PluginId,
+        plugin: P,
+        config: impl FnOnce(agent_plugin_http::HttpRegistrar) -> P::Config,
+    ) -> io::Result<Arc<cordis_rs::FiberHandle>> {
+        let (registrar, mount) = self.http.0.registrar()?;
+        let fiber = self.mount_plugin(id, plugin, config(registrar)).await?;
+        mount.bind(&fiber);
+        Ok(fiber)
+    }
+
+    pub(crate) fn enable_sdk_ready(&mut self) {
+        self.sdk_ready = true;
+    }
+
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
-        self.listener.local_addr()
+        self.http.0.local_addr()
     }
 
     /// 供进程内受信任启动器注册设备；公网接口不暴露此管理能力。

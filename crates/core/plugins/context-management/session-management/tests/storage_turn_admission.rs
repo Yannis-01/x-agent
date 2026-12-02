@@ -1,7 +1,8 @@
-use codeagent_plugin_session_management::storage::SqliteStore;
+use codeagent_plugin_session_management::storage::{SqliteStore, StorageError};
 use core_contracts::{
-    AdmissionProvider, AdmissionVersion, SubmitTurn, TurnAdmissionError, TurnAdmissionPlan,
-    TurnAdmissionRequest, TurnAdmissionScope, TurnAdmissionStore, TurnAdmissionWrite, TurnState,
+    AdmissionModel, AdmissionProvider, AdmissionVersion, SubmitTurn, TurnAdmissionError,
+    TurnAdmissionPlan, TurnAdmissionRequest, TurnAdmissionScope, TurnAdmissionStore,
+    TurnAdmissionWrite, TurnState, model::ModelRef,
 };
 
 fn submission(session: &str, request: &str, key: &str) -> SubmitTurn {
@@ -35,6 +36,7 @@ fn typed_admission_uses_the_original_receipt_and_scope_before_lookup() {
             plugin_version: "1.0.0",
             config_digest: [42; 32],
         }),
+        model: None,
     };
     assert!(admission.inspect_admission(request).unwrap().is_none());
     let TurnAdmissionWrite::Committed {
@@ -44,14 +46,12 @@ fn typed_admission_uses_the_original_receipt_and_scope_before_lookup() {
     else {
         panic!("the first request must commit one Turn");
     };
-    assert_eq!(
-        store
-            .load_turn_provider_config("turn-7", "session", 2)
-            .unwrap()
-            .unwrap()
-            .config_digest,
-        "2a".repeat(32)
-    );
+    let bound = store
+        .load_turn_provider_config("turn-7", "session", 2)
+        .unwrap()
+        .unwrap();
+    assert_eq!(bound.config_digest, "2a".repeat(32));
+    assert!(bound.model.is_none());
 
     // 请求已提交后与其并发到达的同参计划应读取原回执，即使生成了另一个 Turn ID。
     let alternate = TurnAdmissionPlan {
@@ -61,6 +61,7 @@ fn typed_admission_uses_the_original_receipt_and_scope_before_lookup() {
         promotion: None,
         model_credential_scope: None,
         provider: None,
+        model: None,
     };
     assert!(matches!(
         admission.commit_admission(alternate).unwrap(),
@@ -87,9 +88,109 @@ fn typed_admission_uses_the_original_receipt_and_scope_before_lookup() {
             promotion: None,
             model_credential_scope: None,
             provider: None,
+            model: None,
         }),
         Err(TurnAdmissionError::SessionNotFound)
     ));
     assert!(store.load_turn("discarded").unwrap().is_none());
     assert!(store.load_turn("discarded-other").unwrap().is_none());
+}
+
+#[test]
+fn switching_selection_preserves_pinned_model_and_rejects_stale_admission() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("session.sqlite");
+    let store = SqliteStore::open(&path).unwrap();
+    store.create_legacy_local_session("session").unwrap();
+    store.create_legacy_local_session("other").unwrap();
+    let owner = TurnAdmissionScope::Owner("local-user");
+    let initial = ModelRef {
+        provider_id: "first".into(),
+        model_id: "model-a".into(),
+    };
+    let target = ModelRef {
+        provider_id: "second".into(),
+        model_id: "model-b".into(),
+    };
+    let provider = Some(AdmissionProvider {
+        plugin_id: "example.provider",
+        plugin_version: "1.0.0",
+        config_digest: [42; 32],
+    });
+    let first = submission("session", "first", "key-first");
+    let first_plan = || TurnAdmissionPlan {
+        request: TurnAdmissionRequest {
+            scope: owner,
+            branch_id: "branch-session",
+            submission: &first,
+        },
+        turn_id: "turn-first",
+        version: AdmissionVersion {
+            state: TurnState::Running,
+            version: 2,
+        },
+        promotion: None,
+        model_credential_scope: None,
+        provider,
+        model: Some(AdmissionModel {
+            selected: &initial,
+            expected: None,
+        }),
+    };
+    assert!(matches!(
+        store.commit_admission(first_plan()).unwrap(),
+        TurnAdmissionWrite::Committed { .. }
+    ));
+    assert!(matches!(
+        store.write_session_model_selection(
+            "session",
+            TurnAdmissionScope::Owner("other-user"),
+            &target
+        ),
+        Err(StorageError::NotFound(_))
+    ));
+    store
+        .write_session_model_selection("session", owner, &target)
+        .unwrap();
+
+    let second = submission("session", "second", "key-second");
+    let stale_plan = TurnAdmissionPlan {
+        request: TurnAdmissionRequest {
+            submission: &second,
+            ..first_plan().request
+        },
+        turn_id: "turn-second",
+        version: AdmissionVersion {
+            state: TurnState::Admitted,
+            version: 1,
+        },
+        ..first_plan()
+    };
+    assert!(matches!(
+        store.commit_admission(stale_plan),
+        Err(TurnAdmissionError::Conflict)
+    ));
+    assert!(store.load_turn("turn-second").unwrap().is_none());
+    assert!(matches!(
+        store.commit_admission(first_plan()).unwrap(),
+        TurnAdmissionWrite::Replayed(_)
+    ));
+    drop(store);
+
+    let store = SqliteStore::open(&path).unwrap();
+    assert_eq!(
+        store
+            .read_session_model_selection("session", owner)
+            .unwrap(),
+        Some(target)
+    );
+    assert_eq!(
+        store.read_session_model_selection("other", owner).unwrap(),
+        None
+    );
+    let bound = store
+        .load_turn_provider_config("turn-first", "session", 2)
+        .unwrap()
+        .unwrap();
+    assert_eq!(bound.model, Some(initial));
 }

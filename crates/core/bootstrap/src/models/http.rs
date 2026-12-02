@@ -46,6 +46,8 @@ pub struct SessionSnapshotResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub branch_catalog: Option<core_contracts::SessionBranchCatalog>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub model_selection: Option<core_wire::ModelReference>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) recovery: Option<SessionRecoveryView>,
 }
 
