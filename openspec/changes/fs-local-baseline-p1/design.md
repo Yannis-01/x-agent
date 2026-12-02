@@ -29,6 +29,29 @@ routed_skills: [rust-async]
 
 ## Decisions
 
+### 进程内架构
+
+```mermaid
+flowchart TB
+    subgraph Core["codeagent-core 进程"]
+        Boot["Core bootstrap<br/>读取 fs.cwd 和 fs.max_text_bytes"]
+        Cordis["Cordis Runtime"]
+        Plugin["FileSystemPlugin<br/>校验配置、装配本地后端"]
+        Caller["可信 Core 调用方"]
+        Service["codeagent.fs<br/>FileSystemService"]
+        Local["本地后端 ManagedFileSystem<br/>路径解析、有界读取、目标锁、原子写入"]
+        Obs["Tracing / OpenTelemetry"]
+
+        Boot -.->|挂载和卸载| Cordis
+        Cordis -.->|驱动插件生命周期| Plugin
+        Plugin -.->|注册类型化服务| Service
+        Caller -->|通过服务句柄异步调用| Service
+        Service -->|委托 FileStore| Local
+        Local -.->|记录运行观测| Obs
+    end
+    Local -->|本地文件 I/O| Host["宿主文件系统"]
+```
+
 ### 文件结构
 
 | 文件 | 职责 | 依据 | 归属任务 |
@@ -46,13 +69,35 @@ routed_skills: [rust-async]
 | `Cargo.lock` | 同步移除的 crate 依赖 | `crates/core/plugins/infrastructure/fs/Cargo.toml` | 1 |
 | `docs/{codeagent-architecture,plugin-boundaries}.md` | 记录现行服务、能力和配置 | 本变更 proposal.md What Changes | 1 |
 
-### D1-1. 生命周期与配置
+### D1-1. Cordis 装配与退役
 
-`bootstrap` 以 `Profile.fs.cwd` 或进程启动目录构造 `FileSystemConfig`。插件校验存在的绝对目录和文本上限，注册清理回调并发布服务。仅保留 `cwd` 和 `max_text_bytes` 的字段白名单。
+**装配**
+
+1. 带 Profile 启动时，Core bootstrap 用 `fs.cwd` 和 `fs.max_text_bytes` 构造 `FileSystemConfig`，通过 `BuiltinRuntime::mount_service` 挂载 `FileSystemPlugin`。缺省 `cwd` 取进程启动目录。
+2. `prepare` 校验工作目录和文本上限。`apply` 创建当前代次的 `ManagedFileSystem`、目标锁和接纳状态，先用 `ctx.defer` 注册排空回调，再用 `ctx.provide` 注册类型化的 `FileSystemService`。
+3. 插件进入 `Active` 后，bootstrap 从 Cordis 按类型取出服务句柄。可信调用方通过 `LocalService::file_system()` 获取服务。
+
+**退役**
+
+1. Core 停机时调用 `BuiltinRuntime::unmount`，等待 Cordis 关闭 `codeagent.fs` 的插件代次并撤销服务注册。
+2. 派发前的代次和接纳检查阻止新 I/O 进入。排空回调调用 `close_and_drain`，等待所有已接纳操作退出。接纳凭据保留在阻塞任务内，直到任务退出。
+3. 退役后的旧句柄在派发新 I/O 时返回 `Unavailable`。
 
 ### D1-2. 写入条件和错误
 
 以目标键取得现有写锁后校验身份和意图，再在已验证的父目录暂存，完成发布前的最后一次检查。原子创建发现对方先发布时映射为 `AlreadyExists`。版本不符返回 `StaleVersion`。提交后无法归属版本时返回空版本，保持已发布的成功结果。暂存校验失败时也尝试清理已创建的暂存项。
+
+### D1-3. 服务接口与事件
+
+| 接口 | 输入 | 成功结果与约束 |
+|---|---|---|
+| `resolve` | 路径、可选工作目录 | 规范化的 `FsTarget`，支持尚不存在的目标。 |
+| `stat` | `FsTarget` | `FsStat` 包含类型、大小和版本。目标不存在时返回 `None`。 |
+| `read_text` | `FsTarget` | 受 `fs.max_text_bytes` 限制的完整 UTF-8 文本及对应版本。 |
+| `read_bytes` | `FsTarget`、最大字节数 | 未超出本次上限时返回普通文件的完整字节。 |
+| `write_text` | `FsTarget`、UTF-8 内容、写入意图 | 受文本上限约束，以 `CreateIfAbsent` 或 `ReplaceIfVersion` 原子发布并返回 `FsWriteOutcome`。 |
+
+五个异步方法都接收 `CancellationToken`，直接返回 `Result<T, FsError>`。**业务事件为 0。** `fs` 不定义、发布或订阅业务事件。Cordis 驱动装配和退役，操作次数、耗时、锁等待和版本冲突由 tracing 与 OpenTelemetry 记录。
 
 ## Risks / Trade-offs
 
