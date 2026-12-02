@@ -168,6 +168,26 @@ PRIVATE_SERVICES = Path("crates/core/contracts/core-services")
 # source a dependency may reach outside the workspace.
 CORDIS_REPOSITORY = "ssh://git@atomgit.com/rit-cac/CodeAgent-Cordis.git"
 CORDIS_PACKAGES = {"cordis-rs", "cordis-plugin-sdk", "cordis-loader"}
+FORBIDDEN_TOOL_ABSTRACTIONS = {
+    "SearchBackend": "Glob/Grep must consume SubprocessExecutor directly",
+}
+FORBIDDEN_TOOL_PROCESS_NAMESPACES = {
+    "std::process": "std::process::Command",
+    "tokio::process": "tokio::process::Command",
+}
+ALLOWED_TOOL_PROCESS_PATHS = {
+    "std::process": {"std::process::ExitCode"},
+    "tokio::process": set(),
+}
+FORBIDDEN_TOOL_FILE_NAMESPACES = {
+    "std::fs": "std::fs",
+    "tokio::fs": "tokio::fs",
+}
+NON_PRODUCTION_TARGET_KINDS = {"test", "bench"}
+NON_PRODUCTION_SOURCE_DIRECTORIES = {"tests", "benches", "target"}
+LIFECYCLE_EXCLUDED_TARGET_KINDS = NON_PRODUCTION_TARGET_KINDS | {"example"}
+LIFECYCLE_EXCLUDED_SOURCE_DIRECTORIES = NON_PRODUCTION_SOURCE_DIRECTORIES | {"examples"}
+TOOL_EXECUTION = Path("crates/core/plugins/tools-and-extensions/tool-execution")
 
 
 def layer_of(location):
@@ -294,7 +314,107 @@ def crate_trait_exports(member, sources, namespaces):
         if previous == known: break
     return known
 
-def adapter_problems(member, location, namespaces, targets):
+def production_sources(member, targets, *, excluded_target_kinds=NON_PRODUCTION_TARGET_KINDS,
+                       excluded_source_directories=NON_PRODUCTION_SOURCE_DIRECTORIES):
+    """Collect Rust sources reachable from Cargo production target roots."""
+    sources = set()
+    excluded_entries = {
+        Path(target["src_path"]).resolve()
+        for target in targets
+        if set(target["kind"]) & excluded_target_kinds
+    }
+
+    def add_tree(root):
+        if not root.is_dir():
+            return
+        for source in root.rglob("*.rs"):
+            relative = source.relative_to(member)
+            if (source.resolve() not in excluded_entries
+                    and not set(relative.parts) & excluded_source_directories):
+                sources.add(source)
+
+    add_tree(member / "src")
+    for target in targets:
+        if set(target["kind"]) & excluded_target_kinds:
+            continue
+        entry = Path(target["src_path"]).resolve()
+        if not entry.is_relative_to(member):
+            continue
+        sources.add(entry)
+        add_tree(entry.parent)
+    return sources
+
+
+def expanded_imports(code):
+    return [item for tree in re.findall(r"\buse\s+([^;]+);", code)
+            for item in use_paths(tree)]
+
+
+def crate_root_aliases(code, roots):
+    """Resolve whole-crate aliases, including chains and grouped `self as` imports."""
+    aliases = set(roots)
+    edges = []
+    for item in expanded_imports(code):
+        path, separator, alias = item.partition(" as ")
+        if not separator:
+            continue
+        parts = path.strip().lstrip(":").split("::")
+        if len(parts) == 1 or (len(parts) == 2 and parts[1] == "self"):
+            edges.append((parts[0], alias.strip()))
+    for match in re.finditer(
+        r"\bextern\s+crate\s+([A-Za-z_]\w*)(?:\s+as\s+([A-Za-z_]\w*))?\s*;",
+        code,
+    ):
+        edges.append((match[1], match[2] or match[1]))
+    for _ in range(len(edges) + 1):
+        before = set(aliases)
+        aliases.update(alias for source, alias in edges if source in aliases and alias != "_")
+        if aliases == before:
+            break
+    return aliases
+
+
+def canonicalize_root(path, canonical_root, aliases):
+    parts = path.strip().lstrip(":").split("::")
+    if parts and parts[0] in aliases:
+        parts[0] = canonical_root
+    return "::".join(parts)
+
+
+def rust_path_pattern(path):
+    return r"\b" + r"\s*::\s*".join(map(re.escape, path.split("::"))) + r"\b"
+
+
+def references_namespace(code, namespace, allowed_paths=(), root_names=()):
+    """Detect a canonical namespace through direct paths, imports and crate aliases."""
+    canonical_root = namespace.split("::", 1)[0]
+    aliases = crate_root_aliases(code, set(root_names) | {canonical_root})
+    imports = expanded_imports(code)
+    direct_code = re.sub(r"\buse\s+[^;]+;", " ", code)
+    direct_code = re.sub(r"\bextern\s+crate\s+[^;]+;", " ", direct_code)
+
+    for allowed in allowed_paths:
+        suffix = allowed.removeprefix(canonical_root)
+        for alias in aliases:
+            direct_code = re.sub(rust_path_pattern(alias + suffix), " ", direct_code)
+    suffix = namespace.removeprefix(canonical_root)
+    if any(re.search(rust_path_pattern(alias + suffix), direct_code) for alias in aliases):
+        return True
+
+    for item in imports:
+        path = item.partition(" as ")[0].strip().lstrip(":")
+        canonical = canonicalize_root(path, canonical_root, aliases)
+        if canonical == canonical_root + "::*":
+            return True
+        if any(canonical == allowed or canonical.startswith(allowed + "::")
+               for allowed in allowed_paths):
+            continue
+        if canonical == namespace or canonical.startswith(namespace + "::"):
+            return True
+    return False
+
+
+def adapter_problems(member, location, namespaces, sources):
     layer = layer_of(location)
     problems = []
     owns_adapter = layer == "plugin" or location in {
@@ -305,13 +425,6 @@ def adapter_problems(member, location, namespaces, targets):
         problems.append(f"{location}: Cordis adapters require src/plugin.rs")
     if layer == "tutorial":
         return problems
-    sources = set((member / "src").rglob("*.rs"))
-    for target in targets:
-        if set(target["kind"]) & {"lib", "rlib", "dylib", "cdylib", "staticlib", "proc-macro", "bin", "custom-build"}:
-            entry = Path(target["src_path"])
-            sources.add(entry)
-            sources.update(source for source in entry.parent.rglob("*.rs")
-                           if not set(source.relative_to(entry.parent).parts) & {"tests", "examples", "benches", "target"})
     exports = crate_trait_exports(member, sources, namespaces)
     for source in sorted(sources):
         if not implements_plugin(source.read_text(encoding="utf-8-sig"), namespaces, exports):
@@ -336,11 +449,13 @@ def check_boundaries(root):
             package = replacement.get("package", name.split(":")[0]) if isinstance(replacement, dict) else name
             if package in WIRE_DEPENDENCIES:
                 problems.append(f"crates/core/wire/core-wire: wire DTOs cannot use a patched source for {package}")
-    for member, targets in workspace_members(root):
+    members = workspace_members(root)
+    for member, targets in members:
         location = member.relative_to(root)
         manifest = tomllib.loads((member / "Cargo.toml").read_text(encoding="utf-8-sig"))
         problems.extend(ownership_problems(location, manifest))
         namespaces = {"cordis_rs", "cordis_plugin_sdk", "cordis_kernel"}
+        provider_roots = {"std": {"std"}, "tokio": {"tokio"}}
         for table in dependency_tables(manifest):
             for name, dependency in table.items():
                 base = member
@@ -349,8 +464,59 @@ def check_boundaries(root):
                 package = dependency.get("package", name) if isinstance(dependency, dict) else name
                 if package in {"cordis-rs", "cordis-plugin-sdk", "cordis-kernel"}:
                     namespaces.add(name.replace("-", "_"))
+                if package == "tokio":
+                    provider_roots["tokio"].add(name.replace("-", "_"))
                 problems.extend(dependency_problems(root, location, name, dependency, base))
-        problems.extend(adapter_problems(member, location, namespaces, targets))
+        sources = production_sources(member, targets)
+        lifecycle_sources = production_sources(
+            member,
+            targets,
+            excluded_target_kinds=LIFECYCLE_EXCLUDED_TARGET_KINDS,
+            excluded_source_directories=LIFECYCLE_EXCLUDED_SOURCE_DIRECTORIES,
+        )
+        problems.extend(adapter_problems(member, location, namespaces, lifecycle_sources))
+        if location.is_relative_to(Path("crates/core/contracts")) or location.is_relative_to(
+            Path("crates/core/plugins/tools-and-extensions")
+        ):
+            tool_plugin = location.is_relative_to(
+                Path("crates/core/plugins/tools-and-extensions")
+            )
+            public_contract = (
+                layer_of(location) == "contract"
+                and not location.is_relative_to(PRIVATE_SERVICES)
+            )
+            for source in sorted(sources):
+                code = rust_code(source.read_text(encoding="utf-8-sig"))
+                for name, rule in FORBIDDEN_TOOL_ABSTRACTIONS.items():
+                    if re.search(rf"\b{re.escape(name)}\b", code):
+                        problems.append(
+                            f"{source.relative_to(root)}: forbidden {name}; {rule}"
+                        )
+                if tool_plugin or public_contract:
+                    for namespace, example in FORBIDDEN_TOOL_PROCESS_NAMESPACES.items():
+                        canonical_root = namespace.split("::", 1)[0]
+                        if references_namespace(
+                            code,
+                            namespace,
+                            ALLOWED_TOOL_PROCESS_PATHS[namespace],
+                            provider_roots[canonical_root],
+                        ):
+                            problems.append(
+                                f"{source.relative_to(root)}: forbidden {namespace} namespace "
+                                f"(including {example}); "
+                                "tools and public contracts must use SubprocessExecutor"
+                            )
+                if location == TOOL_EXECUTION or public_contract:
+                    for namespace, example in FORBIDDEN_TOOL_FILE_NAMESPACES.items():
+                        canonical_root = namespace.split("::", 1)[0]
+                        if references_namespace(
+                            code, namespace, root_names=provider_roots[canonical_root]
+                        ):
+                            problems.append(
+                                f"{source.relative_to(root)}: forbidden {namespace} namespace "
+                                f"(including {example}); file tools and public contracts "
+                                "must use FileStore"
+                            )
     return sorted({problem.replace("\\", "/") for problem in problems})
 
 

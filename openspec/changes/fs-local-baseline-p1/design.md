@@ -87,6 +87,10 @@ flowchart TB
 
 以目标键取得现有写锁后校验身份和意图，再在已验证的父目录暂存，完成发布前的最后一次检查。原子创建发现对方先发布时映射为 `AlreadyExists`。版本不符返回 `StaleVersion`。提交后无法归属版本时返回空版本，保持已发布的成功结果。暂存校验失败时也尝试清理已创建的暂存项。
 
+- Unix 用父目录句柄建立权限为 0700 的暂存目录，macOS 同时清除继承 ACL。暂存文件以独占创建方式打开，发布前核对目录项和写入句柄的文件身份。发布源位于 Core 运行账号控制的暂存目录，发布目标位于已验证的父目录。
+- Windows 从根目录句柄逐级相对打开或创建父目录。并发创建同一目录时，后到的一方重新打开并校验已有目录。暂存创建与提交前后的目标查询均相对父目录句柄执行，发布和失败清理绑定同一写入句柄。版本包含文件系统的变更时间。
+- 目标锁表按活跃预留数管理。同目标的最后一个预留释放时，在锁表临界区移除表项。
+
 ### D1-3. 服务接口与事件
 
 | 接口 | 输入 | 成功结果与约束 |
@@ -108,6 +112,9 @@ flowchart TB
 | 场景 | 用例 | 期望 |
 |---|---|---|
 | 同目标并发创建与替换 | `tests/plugin.rs::only_one_writer_can_replace_the_same_observed_version` | 创建冲突码 `already_exists`，替换冲突码 `StaleVersion`，磁盘是唯一成功的完整内容 |
+| 暂存发布与回收 | `tests/unit/file_system/path.rs` | 原子发布写入的内容，已提交的目标可通过父目录句柄查询，未提交的暂存释放后删除 |
+| 目标锁预留回收 | `tests/unit/file_system/locks.rs::the_last_reservation_removes_the_entry_before_its_arc_drops` | 最后一个预留释放后清理表项，同目标下一次预留可重新建锁 |
+| Windows 版本与共享父目录 | `tests/unit/file_system/path/windows.rs` | 变更时间改变时版本变化，并发访问同一新父目录时两次打开均成功 |
 | 本地有界读取与取消 | `tests/plugin.rs::local_reads_offer_bounded_bytes_and_utf8` | 四字节原样读取，限制为二时 `TooLarge`，文本访问二进制时 `NotText`，预取消写入返回 `Aborted` 且目标保持 `中\n` |
 | Core 启动和退役 | `core-bootstrap/tests/file_system.rs::startup_profile_mounts_local_file_service_until_shutdown` | `stat` 初始为空，写入 `before` 后可读回，同版本替换后磁盘为 `after`，退役后返回 `Unavailable` |
 | 不再接受旧配置 | `configuration-and-feature-flags/tests/configuration.rs::sdv_removed_fs_fields_are_rejected` | `fs.backend` 和 `security.file_access` 解析失败 |

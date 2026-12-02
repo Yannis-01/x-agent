@@ -3,6 +3,21 @@
 use super::*;
 use core_contracts::fs::FsErrorCode;
 
+#[test]
+fn the_last_reservation_removes_the_entry_before_its_arc_drops() {
+    let locks = TargetLocks::default();
+    let key = FsTargetKey::new("/tmp/note.txt");
+    let first = locks.reserve(&key);
+    let last = locks.reserve(&key);
+    let retained_reference = first.lock.clone();
+
+    drop(first);
+    assert_eq!(locks.0.lock().unwrap().len(), 1);
+    drop(last);
+    assert!(locks.0.lock().unwrap().is_empty());
+    assert!(!Arc::ptr_eq(&retained_reference, &locks.reserve(&key).lock));
+}
+
 #[tokio::test]
 async fn a_cancelled_waiter_leaves_the_queue_and_keeps_the_table_clean() {
     let locks = TargetLocks::default();

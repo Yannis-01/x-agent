@@ -5,12 +5,18 @@ use core_contracts::{
 };
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex, Weak},
+    sync::{Arc, Mutex},
     time::Duration,
 };
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 
-type LockTable = Mutex<HashMap<FsTargetKey, Weak<AsyncMutex<()>>>>;
+type LockTable = Mutex<HashMap<FsTargetKey, LockEntry>>;
+
+#[derive(Default)]
+struct LockEntry {
+    lock: Arc<AsyncMutex<()>>,
+    reservations: usize,
+}
 
 const CANCEL_POLL: Duration = Duration::from_millis(10);
 
@@ -55,15 +61,11 @@ impl TargetLocks {
     fn reserve(&self, key: &FsTargetKey) -> Reservation {
         let mut table = self.0.lock().unwrap_or_else(|error| error.into_inner());
         let entry = table.entry(key.clone()).or_default();
-        let lock = entry.upgrade().unwrap_or_else(|| {
-            let lock = Arc::new(AsyncMutex::new(()));
-            *entry = Arc::downgrade(&lock);
-            lock
-        });
+        entry.reservations += 1;
         Reservation {
             table: self.0.clone(),
             key: key.clone(),
-            lock,
+            lock: entry.lock.clone(),
         }
     }
 }
@@ -71,7 +73,11 @@ impl TargetLocks {
 impl Drop for Reservation {
     fn drop(&mut self) {
         let mut table = self.table.lock().unwrap_or_else(|error| error.into_inner());
-        if Arc::strong_count(&self.lock) == 1 {
+        let entry = table
+            .get_mut(&self.key)
+            .expect("an active reservation keeps its table entry");
+        entry.reservations -= 1;
+        if entry.reservations == 0 {
             table.remove(&self.key);
         }
     }
