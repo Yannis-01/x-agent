@@ -2,6 +2,7 @@
 
 use codeagent_plugin_agent_runtime::{AgentRuntime, v2::loop_runtime::DefaultLoopFactory};
 use core_contracts::execution_and_scheduling::*;
+use core_services::execution_and_scheduling::*;
 use futures_util::poll;
 use std::{
     future::{Future, pending},

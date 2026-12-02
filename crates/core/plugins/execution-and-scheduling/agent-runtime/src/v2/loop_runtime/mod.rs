@@ -13,6 +13,7 @@ pub use extensions::{CleanupListener, HookFuture, LoopExtension};
 
 use crate::v2::delegates::{DefaultContext, EmptyDelegates, SharedModel};
 use core_contracts::execution_and_scheduling::*;
+use core_services::execution_and_scheduling::*;
 use std::sync::{Arc, Mutex};
 
 /// 默认 Loop 的具体工厂类型。

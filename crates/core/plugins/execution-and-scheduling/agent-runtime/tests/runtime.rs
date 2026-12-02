@@ -3,6 +3,7 @@
 use codeagent_plugin_agent_runtime::AgentRuntime;
 use codeagent_plugin_agent_runtime::{DefaultLoopFactory, v2::runtime::PersistentTurnSettlement};
 use core_contracts::{SessionId, execution_and_scheduling::*};
+use core_services::execution_and_scheduling::*;
 
 fn request(session: &str, text: &str) -> RunAgentRequest {
     RunAgentRequest::new(

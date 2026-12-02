@@ -2,6 +2,7 @@
 
 use codeagent_plugin_agent_runtime::v2::{delegates::EmptyDelegates, loop_runtime::*};
 use core_contracts::{CancellationToken, execution_and_scheduling::*};
+use core_services::execution_and_scheduling::*;
 use std::sync::{Arc, Mutex};
 
 fn input() -> LoopInput {

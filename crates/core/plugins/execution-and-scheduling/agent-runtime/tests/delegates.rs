@@ -2,6 +2,7 @@
 
 use codeagent_plugin_agent_runtime::v2::delegates::EmptyDelegates;
 use core_contracts::{CancellationToken, execution_and_scheduling::*};
+use core_services::execution_and_scheduling::*;
 
 #[tokio::test]
 async fn empty_delegates_preserve_slots_and_observe_cancellation() {

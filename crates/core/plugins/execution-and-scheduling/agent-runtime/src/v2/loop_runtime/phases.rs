@@ -6,7 +6,6 @@ impl<C: ContextAssemblyDelegate, M: ModelRequestDelegate, T: ToolExecutionDelega
     EngineFactory<C, M, T>
 {
     /// 包围一次阶段处理器调用，记录被跳过、失败或完成的事实。
-
     pub(super) async fn execute_phase(&self, phase: Phase, ctx: &mut LoopContext) -> bool {
         for ext in &self.extensions {
             if ctx.stopped() {

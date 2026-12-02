@@ -67,7 +67,7 @@ impl LocalService {
         addr: SocketAddr,
         bearer: &str,
         profile: &Profile,
-        model: impl core_contracts::execution_and_scheduling::ModelRequestDelegate + 'static,
+        model: impl core_services::execution_and_scheduling::ModelRequestDelegate + 'static,
     ) -> io::Result<Self> {
         Self::open_configured(
             data_dir,

@@ -1,6 +1,7 @@
 //! 外部执行服务的占位实现，遵循生产适配器相同的取消与返回协议。
 
 use core_contracts::{CancellationToken, KernelMessage, SessionId, execution_and_scheduling::*};
+use core_services::execution_and_scheduling::*;
 use futures_util::future::BoxFuture;
 use std::{
     collections::HashMap,
