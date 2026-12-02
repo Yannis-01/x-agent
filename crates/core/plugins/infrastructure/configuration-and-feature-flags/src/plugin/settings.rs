@@ -1,0 +1,221 @@
+use crate::settings::{ChangeFuture, ChangeHook, SettingsEngine};
+use agent_runtime_activity::{DetachedWritePermit, DetachedWrites};
+use cordis_plugin_sdk::{
+    EventRouting, GenerationCancellation, InjectSpec, Plugin, PluginRunContext, ResourceError,
+    Service,
+};
+use core_contracts::settings::*;
+use core_services::base::{
+    BoundWorkspace, ConfigSchemaRegistry, SettingsBackend, SettingsFuture, SettingsProvider,
+    SettingsWriter,
+    settings_events::{ConfigChanged, ReviewSettingsChange, SettingsChange},
+};
+use std::{convert::Infallible, sync::Arc, time::Duration};
+
+struct CordisHook(PluginRunContext, std::sync::Weak<SettingsEngine>);
+impl ChangeHook for CordisHook {
+    fn review(&self, change: SettingsChange) -> ChangeFuture<'_> {
+        Box::pin(async move {
+            let path = change.path.clone();
+            let decision = self
+                .0
+                .query::<ReviewSettingsChange>(EventRouting::GlobalOnly, change)
+                .await
+                .map_err(|e| e.to_string())?;
+            if let Some(code) = decision {
+                return Ok(code);
+            }
+            if let Some(engine) = self.1.upgrade()
+                && engine
+                    .expects_change_hook(&path)
+                    .await
+                    .map_err(|e| e.to_string())?
+            {
+                return Err("configured ConfigChange handler unavailable".into());
+            }
+            Ok(0)
+        })
+    }
+}
+
+struct Services {
+    engine: Arc<SettingsEngine>,
+    active: GenerationCancellation,
+    activity: DetachedWrites,
+}
+
+impl Services {
+    fn admit(&self) -> Result<DetachedWritePermit, SettingsError> {
+        if !self.active.is_cancelled()
+            && let Some(ticket) = self.activity.admit()
+        {
+            return Ok(ticket);
+        }
+        Err(SettingsError::Unavailable(
+            "settings plugin has retired".into(),
+        ))
+    }
+    fn run<'a, T, F, Fut>(&'a self, call: F) -> SettingsFuture<'a, T>
+    where
+        T: Send + 'static,
+        F: FnOnce(Arc<SettingsEngine>) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = Result<T, SettingsError>> + Send + 'static,
+    {
+        let engine = self.engine.clone();
+        Box::pin(async move {
+            let permit = self.admit()?;
+            tokio::spawn(async move {
+                let _permit = permit;
+                call(engine).await
+            })
+            .await
+            .map_err(|err| SettingsError::Unavailable(err.to_string()))?
+        })
+    }
+}
+impl SettingsBackend for Services {
+    fn bind_workspace(&self, binding: WorkspaceBinding) -> SettingsFuture<'_, BoundWorkspace> {
+        self.run(move |engine| async move {
+            tokio::task::spawn_blocking(move || {
+                let handle = engine.bind_workspace(binding)?;
+                Ok(BoundWorkspace::new(handle, move |handle| {
+                    engine.close_workspace(handle)
+                }))
+            })
+            .await
+            .map_err(|error| SettingsError::Unavailable(error.to_string()))?
+        })
+    }
+
+    fn register_fields(&self, r: Registration) -> Result<(), SettingsError> {
+        let _permit = self.admit()?;
+        self.engine.register_fields(r)
+    }
+    fn read_config<'a>(
+        &'a self,
+        w: &'a WorkspaceHandle,
+        s: Option<ConfigSource>,
+    ) -> SettingsFuture<'a, ConfigRead> {
+        let w = w.clone();
+        self.run(move |e| async move { e.read_config(&w, s).await })
+    }
+    fn write_fields<'a>(
+        &'a self,
+        w: &'a WorkspaceHandle,
+        c: WriteFields,
+    ) -> SettingsFuture<'a, WriteResult> {
+        let w = w.clone();
+        self.run(move |e| async move { e.write_fields(&w, c).await })
+    }
+    fn write_fields_as<'a>(
+        &'a self,
+        o: &'a str,
+        w: &'a WorkspaceHandle,
+        c: WriteFields,
+    ) -> SettingsFuture<'a, WriteResult> {
+        let (o, w) = (o.to_owned(), w.clone());
+        self.run(move |e| async move { e.write_scoped(Some(o), &w, c).await })
+    }
+}
+
+/// Mounted once per Core. Workspace identity is an input to the published services.
+#[derive(Default)]
+pub struct SettingsPlugin;
+impl Plugin for SettingsPlugin {
+    type Config = Arc<SettingsEngine>;
+    type Input = Self::Config;
+    type PrepareError = Infallible;
+    type ApplyError = ResourceError;
+    fn name(&self) -> &str {
+        SettingsProvider::NAME
+    }
+    fn prepare(&self, engine: Self::Config) -> Result<Self::Input, Self::PrepareError> {
+        Ok(engine)
+    }
+    fn inject(&self, _: &Self::Input) -> InjectSpec {
+        InjectSpec::none()
+    }
+    async fn apply(
+        &self,
+        ctx: PluginRunContext,
+        engine: &Self::Input,
+    ) -> Result<(), Self::ApplyError> {
+        let services = Arc::new(Services {
+            engine: engine.clone(),
+            active: ctx.cancellation(),
+            activity: DetachedWrites::default(),
+        });
+        ctx.provide(Arc::new(ConfigSchemaRegistry::new(services.clone())))?;
+        ctx.provide(Arc::new(SettingsProvider::new(services.clone())))?;
+        ctx.provide(Arc::new(SettingsWriter::new(services.clone())))?;
+        let mut notices = engine.subscribe();
+        let hook: Arc<dyn ChangeHook> = Arc::new(CordisHook(ctx.clone(), Arc::downgrade(engine)));
+        engine.set_change_hook(Some(hook.clone()));
+        let watcher = engine.clone();
+        let lease = engine.watch_lease();
+        let stop = ctx.cancellation();
+        // Establish the baseline before the first external file change.
+        let _ = engine.poll_global().await;
+        let preferences = engine.clone();
+        let stop_preferences = ctx.cancellation();
+        let global_watch = tokio::spawn(async move {
+            let period = Duration::from_secs(1);
+            let mut interval =
+                tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = stop_preferences.cancelled() => break,
+                    _ = interval.tick() => { let _ = preferences.poll_global().await; }
+                }
+            }
+        });
+        let watch = tokio::spawn(async move {
+            let _lease = lease;
+            let mut reviews = tokio::task::JoinSet::new();
+            let mut interval = tokio::time::interval(Duration::from_millis(500));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    biased;
+                    _=stop.cancelled()=>break,
+                    _=reviews.join_next(), if !reviews.is_empty()=>{},
+                    _=interval.tick()=>{let _=watcher.schedule_reviews(false, &mut reviews).await;}
+                }
+            }
+            reviews.shutdown().await;
+        });
+        let events = ctx.clone();
+        let notify = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    _=events.cancelled()=>break,
+                    Some(change) = notices.recv() => {
+                        let _ = events.notify_serial::<ConfigChanged>(EventRouting::GlobalOnly, change).await;
+                    }
+                }
+            }
+        });
+        let retiring_engine = engine.clone();
+        let retiring_hook = hook.clone();
+        let registered = ctx.defer(
+            "stop settings watchers and drain writes",
+            move || async move {
+                services.activity.close_and_drain().await;
+                let _ = watch.await;
+                let _ = global_watch.await;
+                notify.abort();
+                let _ = notify.await;
+                retiring_engine.remove_change_hook(&retiring_hook);
+                Ok::<_, Infallible>(())
+            },
+        );
+        if let Err(closed) = registered {
+            engine.remove_change_hook(&hook);
+            return Err(closed.into());
+        }
+        Ok(())
+    }
+}

@@ -2,6 +2,78 @@ use codeagent_plugin_configuration_and_feature_flags::{
     ConfigError, ConfigManager, Profile, UpdatePolicy,
 };
 
+/// SDV for the retired filesystem configuration fields.
+/// # Brief
+/// Startup rejects a Profile that still describes a different backend or file policy.
+#[test]
+fn sdv_removed_fs_fields_are_rejected() {
+    for (field, yaml) in [
+        ("backend", "fs:\n  backend: sandboxed\n"),
+        ("file_access", "security:\n  file_access: {}\n"),
+    ] {
+        let error = Profile::from_yaml("fs", yaml).unwrap_err();
+        assert!(error.to_string().contains(field), "{error}");
+    }
+}
+
+/// SDV for the top-level `fs` Profile section.
+/// # Brief
+/// The text limit parses from a top-level `fs` mapping.
+#[test]
+fn sdv_fs_section_parses_at_the_top_level() {
+    let profile = Profile::from_yaml("fs", "fs:\n  max_text_bytes: 4096\n").unwrap();
+    assert_eq!(profile.fs.max_text_bytes, 4096);
+    assert!(profile.fs.cwd.is_none());
+}
+
+/// SDV for the former `core_primitives` key.
+/// # Brief
+/// A Profile that still uses `core_primitives.fs` is rejected and names the key.
+#[test]
+fn sdv_former_core_primitives_key_is_rejected() {
+    let error = Profile::from_yaml("fs", "core_primitives:\n  fs:\n    max_text_bytes: 4096\n")
+        .expect_err("the former key is unknown");
+    assert!(error.to_string().contains("core_primitives"), "{error}");
+}
+
+/// SDV for a relative `fs.cwd`.
+/// # Brief
+/// A relative cwd is rejected and the error names `fs.cwd`.
+#[test]
+fn sdv_relative_fs_cwd_is_rejected_with_its_field_path() {
+    let error = Profile::from_yaml("fs", "fs:\n  cwd: relative/dir\n")
+        .expect_err("a relative cwd is rejected");
+    assert!(
+        matches!(
+            error,
+            ConfigError::InvalidField {
+                field: "fs.cwd",
+                ..
+            }
+        ),
+        "{error}"
+    );
+}
+
+/// SDV for an invalid zero text limit.
+/// # Brief
+/// A text limit of zero is rejected and the error names `fs.max_text_bytes`.
+#[test]
+fn sdv_zero_fs_text_limit_is_rejected() {
+    let error = Profile::from_yaml("fs", "fs:\n  max_text_bytes: 0\n")
+        .expect_err("a zero limit is rejected");
+    assert!(
+        matches!(
+            error,
+            ConfigError::InvalidField {
+                field: "fs.max_text_bytes",
+                ..
+            }
+        ),
+        "{error}"
+    );
+}
+
 #[test]
 fn defaults_follow_the_detailed_design() {
     let profile = Profile::from_yaml("default.yaml", "{}").unwrap();

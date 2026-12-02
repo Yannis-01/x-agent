@@ -1,5 +1,8 @@
 //! 可信启动配置通过 Cordis 选择业务观察出口。
 
+#[path = "tests/workspace_settings.rs"]
+mod workspace_settings;
+
 use super::{LocalService, startup::TrustedStartupPlugins};
 use crate::observability::storage_metrics::StorageTelemetryService;
 use crate::observability::tool_metrics::ToolTelemetryService;

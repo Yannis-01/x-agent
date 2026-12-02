@@ -49,6 +49,7 @@ impl Observability {
             return Self(providers);
         }
         if let Some(providers) = &providers {
+            opentelemetry::global::set_meter_provider(providers.metrics.clone());
             let meter = providers.metrics.meter("codeagent");
             event_connections::install(&meter);
             provider_metrics::install(&meter);

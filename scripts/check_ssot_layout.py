@@ -8,8 +8,8 @@ def check_layout(root, members=None):
     root=root.resolve();data=json.loads((root/"contracts/core-plugins.json").read_text(encoding="utf-8"));problems=[]
     entries=data["plugins"];ids=[entry["plugin_id"] for entry in entries]
     baseline_ids = [plugin_id for plugin_id in ids if plugin_id != "http_server"]
-    if len(baseline_ids) != 28 or len(set(baseline_ids)) != 28:
-        problems.append("SSOT requires 28 unique logical plugin identities")
+    if len(baseline_ids) != 29 or len(set(baseline_ids)) != 29:
+        problems.append("SSOT requires 29 unique logical plugin identities")
     if ids.count("http_server") != 1:
         problems.append("Core requires one additional http_server plugin")
     if len({entry["domain"] for entry in entries})!=8:problems.append("SSOT requires eight L1 domains")
@@ -43,4 +43,4 @@ if __name__=="__main__":
     violations=check_layout(ROOT)
     for violation in violations:print(violation)
     if violations:raise SystemExit(1)
-    print("Core SSOT layout is valid: 29 logical IDs, 22 MVP crates, 7 explicitly reserved capabilities; cross-repository extraction remains separate.")
+    print("Core SSOT layout is valid: 30 logical IDs, 23 MVP crates, 7 explicitly reserved capabilities; cross-repository extraction remains separate.")

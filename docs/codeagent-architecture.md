@@ -17,3 +17,19 @@
 Rust 领域端口、进程内 Service 与传输 DTO 分别由对应 crate 定义。版本化 Worker Protobuf 描述握手、能力、调用标识、deadline、取消、健康及结构化错误。签名插件通过宿主的制品、兼容性与能力核验后进入选路，候选版本就绪后切换新调用，已接纳调用按原代次收尾。
 
 [Core 契约](../crates/core/contracts/) · [传输 DTO](../crates/core/wire/core-wire/) · [Worker Protobuf](../contracts/proto/README.md) · [JSON Schema](../contracts/schemas/README.md) · [动态插件发布](operations-and-delivery.md#动态插件发布) · [Cordis 框架（独立工程 CodeAgent-Cordis）](https://atomgit.com/rit-cac/CodeAgent-Cordis)
+
+## 内置文件系统
+
+`codeagent.fs` 由 `FileSystemPlugin` 在 Core 启动时发布。可信调用方通过 `FileStore` 接口解析路径、查询元信息、有界读取文本和字节，并提交原子条件写入。退役时 Cordis 撤销服务，停止接纳新操作并排空已接纳的工作。
+
+写入在经校验的父目录中暂存并原子发布。`CreateIfAbsent` 发现已有普通目标时返回 `AlreadyExists`。`ReplaceIfVersion` 核对预期版本，经同一 provider 的同目标写入共用锁。外部写入方由发布前版本复查检测，最后一次检查与替换之间的并发修改由调用方协调。已提交的写入若无法确认新版本，返回空版本供调用方重读。
+
+`fs.cwd` 用于相对路径解析，缺省取 Core 启动目录。`fs.max_text_bytes` 限制文本读写，字节读取的上限由每次调用提供。Profile 在启动时生效。
+
+```yaml
+fs:
+  cwd: /workspace/project
+  max_text_bytes: 16777216
+```
+
+[服务契约](../crates/core/contracts/core-services/src/base/file_system.rs) · [fs 插件实现](../crates/core/plugins/infrastructure/fs/src/file_system.rs) · [启动装配](../crates/core/bootstrap/src/service/runtime_plugins/file_system.rs) · [Core 启停验证](../crates/core/bootstrap/tests/file_system.rs) · [Cordis 组件测试](../crates/core/plugins/infrastructure/fs/tests/plugin.rs)
