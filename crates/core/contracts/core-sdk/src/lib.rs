@@ -78,6 +78,8 @@ pub use worker_resources::WorkerResources;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ClientError {
+    #[error("event state must be restored from a fresh snapshot")]
+    EventStateResetRequired,
     #[error("CodeAgent requires a loopback address")]
     NonLoopback,
     #[error("invalid Bearer token")]

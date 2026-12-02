@@ -59,6 +59,13 @@
 [ "dependencies"."thiserror" ]
 "version" = "2"
 
+[ "dependencies"."time" ]
+"version" = "0.3"
+"features" = ["formatting", "parsing"]
+
+[ "dependencies"."tracing" ]
+"version" = "0.1"
+
 [ "dependencies"."cordis-plugin-sdk" ]
 "workspace" = true
 

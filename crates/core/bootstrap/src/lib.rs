@@ -208,10 +208,10 @@ fn router_with_transport(
         .route(recovery_report::PATH, get(recovery_report::get))
         .route("/api/v1/status", get(get_status));
     if transport.sse {
-        routes = routes.route(
-            "/api/v1/sessions/{session_id}/events/stream",
-            get(events::stream_events_sse),
-        );
+        routes = routes
+            .route("/api/v1/event", get(events::stream_instance_events))
+            .route("/api/v1/event/snapshot", get(events::event_snapshot))
+            .route("/api/v1/global/event", get(events::stream_global_events));
     }
     if transport.websocket {
         routes = routes
@@ -357,6 +357,7 @@ async fn get_status(
         }
         None => None,
     };
+    let event_bus = state.sse_event_bus().map(|bus| bus.observation());
     let store = state.storage;
     let initial_fault = store.as_ref().and_then(SqliteStore::runtime_fault);
     let initial_status = readiness(mode, initial_fault);
@@ -375,6 +376,17 @@ async fn get_status(
         ),
         None => None,
     };
+    if launcher.is_some()
+        && let Some(observations) = &mut observations
+    {
+        if let (Some(delivery), Some(bus)) = (&mut observations.event_delivery, &event_bus) {
+            delivery.sse.active_connections = bus.active_streams;
+            delivery.sse.sampled_connections = 0;
+            delivery.sse.pending_durable_events = 0;
+            delivery.sse.max_pending_durable_events = 0;
+        }
+        observations.event_bus = event_bus;
+    }
     let storage_fault = store.as_ref().and_then(SqliteStore::runtime_fault);
     let status = readiness(mode, storage_fault);
     if storage_fault.is_some()

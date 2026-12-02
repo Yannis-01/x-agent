@@ -39,6 +39,15 @@
 
 [ "dev-dependencies" ]
 
+[ "dev-dependencies"."codeagent-plugin-sdk-integration" ]
+"path" = "../../crates/core/plugins/interfaces-and-services/sdk-integration"
+
+[ "dev-dependencies"."core-services" ]
+"path" = "../../crates/core/contracts/core-services"
+
+[ "dev-dependencies"."cordis-plugin-sdk" ]
+"workspace" = true
+
 [ "dev-dependencies"."core-bootstrap" ]
 "path" = "../../crates/core/bootstrap"
 

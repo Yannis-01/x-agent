@@ -23,10 +23,17 @@ use codeagent_plugin_configuration_and_feature_flags::{
     settings::{SettingsEngine, SettingsPaths},
 };
 use codeagent_plugin_extension_management::TrustedKeyRing;
-use codeagent_plugin_session_management::storage::StorageError;
+use codeagent_plugin_sdk_integration::sse_event_bus::{
+    EventBusOptions, SseEventBusConfig, SseEventBusPlugin,
+};
+use codeagent_plugin_session_management::storage::{
+    EventBacklogConfig, SqliteEventBacklog, SqliteStore, StorageError,
+};
 use cordis_rs::{FiberState, Service};
 use core_contracts::PluginId;
+use core_contracts::sse_event::EventService;
 use core_services::base::SettingsProvider;
+use core_services::sse_event::SseEventBusService;
 use std::{io, net::SocketAddr, path::Path, sync::Arc};
 
 mod storage;
@@ -265,6 +272,10 @@ impl LocalService {
                     persistence.clone(),
                 )
                 .await?;
+            // SSE 事件总线与事件读取共用可信持久化；维护模式下保持可用，
+            // 业务插件退役不影响事件流的汇聚与分发。
+            let event_bus =
+                mount_sse_event_bus(&mut runtime, &store, &service_data_dir).await?;
             let messages = runtime
                 .mount_service::<_, crate::session_messages::SessionMessageService>(
                     crate::session_messages::SessionMessagePlugin,
@@ -298,6 +309,7 @@ impl LocalService {
                 .await?;
             let mut state = ServerState::with_storage(store.clone());
             state.bind_verified_event_reader(reader);
+            state.bind_sse_event_bus(event_bus);
             state.bind_session_messages(messages);
             state.bind_session_catalog(catalog);
             state.bind_session_projection(projection);
@@ -752,4 +764,55 @@ impl LocalService {
         self.maintenance = maintenance;
         Ok(())
     }
+}
+
+/// 装配持久化 SSE 总线；生产配置不允许关闭可靠恢复。
+async fn mount_sse_event_bus(
+    runtime: &mut BuiltinRuntime,
+    store: &SqliteStore,
+    _data_dir: &Path,
+) -> io::Result<Arc<SseEventBusService>> {
+    let config = event_backlog_config();
+    if !persistence_enabled() {
+        return Err(io::Error::other(
+            "SSE persistence is required for production recovery",
+        ));
+    }
+    let event_service: Arc<dyn EventService> =
+        Arc::new(SqliteEventBacklog::new(store.clone(), config));
+    runtime
+        .mount_service::<_, SseEventBusService>(
+            SseEventBusPlugin,
+            SseEventBusConfig {
+                event_service,
+                options: EventBusOptions::default(),
+                source: Some(Arc::new(store.clone())),
+            },
+        )
+        .await
+}
+
+/// 生产启动必须启用持久化；显式禁用会在装配阶段报错。
+fn persistence_enabled() -> bool {
+    std::env::var("SSE_PERSISTENCE_ENABLED")
+        .map(|value| !value.eq_ignore_ascii_case("false"))
+        .unwrap_or(true)
+}
+
+/// 写满三层防护参数，环境变量取值按详设范围收敛。
+fn event_backlog_config() -> EventBacklogConfig {
+    EventBacklogConfig {
+        ttl_ms: env_u64("SSE_BACKLOG_TTL_MS", 1_800_000, 60_000, 3_600_000),
+        max_entries: env_u64("SSE_BACKLOG_MAX_ENTRIES", 50_000, 10_000, 500_000),
+        max_db_bytes: env_u64("SSE_MAX_DB_BYTES", 67_108_864, 16_777_216, 536_870_912),
+        probe_interval_s: env_u64("SSE_DB_DEGRADE_PROBE_INTERVAL_S", 60, 30, 600),
+    }
+}
+
+fn env_u64(name: &str, default: u64, min: u64, max: u64) -> u64 {
+    std::env::var(name)
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .map(|value| value.clamp(min, max))
+        .unwrap_or(default)
 }

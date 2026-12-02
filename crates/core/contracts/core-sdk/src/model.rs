@@ -75,6 +75,8 @@ pub enum BackupRecoveryReadiness {
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct RuntimeObservations {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_bus: Option<core_contracts::sse_event::SseEventBusObservation>,
     pub cordis: CordisObservation,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub activity: Option<ActivityObservation>,

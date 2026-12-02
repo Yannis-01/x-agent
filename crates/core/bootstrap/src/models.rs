@@ -104,6 +104,7 @@ pub struct ServerState {
     pub(crate) managed_memory: Option<Arc<codeagent_plugin_memory_management::MemoryService>>,
     pub(crate) reapprovals: crate::approval::renewal::ReapprovalQueue,
     pub(crate) transients: crate::events::TransientHub,
+    sse_event_bus: Option<Arc<core_services::sse_event::SseEventBusService>>,
     pub(crate) model_credentials: Option<Arc<crate::service::model_credentials::ModelCredentials>>,
     pub(crate) admission_provider: Option<Arc<AdmissionProvider>>,
     model_catalog: Option<Arc<core_services::base::LlmRuntime>>,
@@ -146,6 +147,7 @@ impl ServerState {
             managed_memory: None,
             reapprovals: Default::default(),
             transients: Default::default(),
+            sse_event_bus: None,
             model_credentials: None,
             admission_provider: None,
             model_catalog: None,
@@ -339,6 +341,21 @@ impl ServerState {
         service: Arc<codeagent_plugin_agent_runtime::recovery::RecoveryEvidenceService>,
     ) {
         self.recovery_evidence = Some(service);
+    }
+
+    /// 绑定 SSE 事件总线服务（经 Cordis 组件装配发布）。
+    pub fn bind_sse_event_bus(
+        &mut self,
+        service: Arc<core_services::sse_event::SseEventBusService>,
+    ) {
+        self.sse_event_bus = Some(service);
+    }
+
+    /// SSE 事件总线服务句柄；未装配时返回 `None`。
+    pub(crate) fn sse_event_bus(
+        &self,
+    ) -> Option<Arc<core_services::sse_event::SseEventBusService>> {
+        self.sse_event_bus.clone()
     }
 
     pub(crate) fn recovery_evidence(

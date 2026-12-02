@@ -4,6 +4,7 @@ import { ApiError } from "./api.mjs";
 import { isPreviewSignal, LivePreview } from "./live-preview.mjs";
 import { SessionBranches } from "./branches.mjs";
 import { socketEvent } from "./websocket-events.mjs";
+import { EventBusDecoder } from "./bus-events.mjs";
 
 const DISPLAY_LIMIT = 100;
 const OUTPUT_LIMIT = 20;
@@ -40,6 +41,7 @@ export async function* decodeEvents(stream) {
     let frameSize = 0;
     let type = "message";
     let id = "";
+    let hasId = false;
     try {
         for (;;) {
             const { done, value } = await reader.read();
@@ -54,10 +56,11 @@ export async function* decodeEvents(stream) {
                 frameSize += line.length + width;
                 if (frameSize > FRAME_LIMIT) throw new Error("事件帧过大。");
                 if (line === "") {
-                    if (data.length) yield { id, type, data: data.join("\n") };
+                    if (data.length) yield Object.defineProperty({ id, type, data: data.join("\n") }, "hasId", { value: hasId });
                     data = [];
                     frameSize = 0;
                     type = "message";
+                    hasId = false;
                     continue;
                 }
                 if (line.startsWith(":")) continue;
@@ -66,7 +69,7 @@ export async function* decodeEvents(stream) {
                 const field = separator < 0 ? "" : line.slice(separator + 1).replace(/^ /, "");
                 if (name === "data") data.push(field);
                 if (name === "event") type = field || "message";
-                if (name === "id" && !field.includes("\0")) id = field;
+                if (name === "id" && !field.includes("\0")) { id = field; hasId = true; }
             }
             if (remainder.length + frameSize > FRAME_LIMIT) throw new Error("事件帧过大。");
             if (done) break;
@@ -369,6 +372,9 @@ export async function followSession(api, projection, {
     streaming = true,
     websocket = false,
 } = {}) {
+    if (streaming && !websocket) {
+        return followBusSession(api, projection, { signal, update, updatePreview, state, retry });
+    }
     let reset = false;
     let replacement;
     let backoff = 500;
@@ -418,15 +424,7 @@ export async function followSession(api, projection, {
                 await readPages(api, projection, signal, state, update);
                 return;
             } else {
-                useFallback = false;
-                const source = await api.events(projection.sessionId, projection.cursor, signal);
-                if (signal?.aborted) return;
-                state("已订阅", "sse");
-                for await (const frame of decodeEvents(source)) {
-                    if (signal?.aborted) return;
-                    accept(JSON.parse(frame.data));
-                    if (signal?.aborted) return;
-                }
+                return await followBusSession(api, projection, { signal, update, updatePreview, state, retry });
             }
         } catch (error) {
             if (signal?.aborted) return;
@@ -460,5 +458,48 @@ export async function followSession(api, projection, {
         state("等待重连");
         await retry(backoff, signal);
         backoff = Math.min(backoff * 2, 15_000);
+    }
+}
+
+async function followBusSession(api, projection, { signal, update, updatePreview, state, retry }) {
+    let backoff = 500;
+    while (!signal?.aborted && !projection.recoveryBlocked) {
+        let source;
+        try {
+            state("连接中");
+            const diagnostic = await api.snapshot(projection.sessionId, signal);
+            if (projection.observeRecovery(diagnostic)) { update(); state("待恢复"); return; }
+            source = await api.events(projection.sessionId, undefined, signal);
+            if (signal?.aborted) return;
+            const snapshot = await api.eventSnapshot(projection.sessionId, signal);
+            const decoder = new EventBusDecoder(projection.sessionId, snapshot);
+            if (signal?.aborted) return;
+            projection.restore(decoder.snapshot, true);
+            update();
+            if (projection.recoveryBlocked) { state("待恢复"); return; }
+            state("已订阅", "sse");
+            for await (const frame of decodeEvents(source)) {
+                if (signal?.aborted) return;
+                const event = decoder.decode(frame);
+                if (event && projection.accept(event)) {
+                    backoff = 500;
+                    if (isPreviewSignal(event)) updatePreview(); else update();
+                }
+            }
+        } catch (error) {
+            if (signal?.aborted) return;
+            if (error instanceof ApiError && [401, 403, 404].includes(error.status)) throw error;
+            if (sessionRecoveryConflict(error)) {
+                await refreshSessionRecovery(api, projection, signal, update, state);
+                return;
+            }
+        } finally {
+            if (source && !source.locked) await source.cancel().catch(() => {});
+            if (projection.clearLive() && !signal?.aborted) updatePreview();
+        }
+        if (signal?.aborted || projection.recoveryBlocked) return;
+        state("等待重连");
+        await retry(backoff, signal);
+        backoff = Math.min(backoff * 2, 15000);
     }
 }

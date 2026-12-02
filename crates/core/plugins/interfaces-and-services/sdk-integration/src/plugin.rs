@@ -2,6 +2,7 @@
 pub mod edge;
 pub mod events;
 pub mod notifications;
+pub mod sse_event_bus;
 pub mod updates;
 
 mod factory;

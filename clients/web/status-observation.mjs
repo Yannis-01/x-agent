@@ -69,7 +69,7 @@ function describeEventDelivery(value) {
         const { active_connections, sampled_connections, pending_durable_events, max_pending_durable_events } = value[transport];
         if (active_connections === 0) return `${label} 无活跃连接`;
         const coverage = `${sampled_connections}/${active_connections} 条连接`;
-        if (sampled_connections === 0) return `${label} 暂无观测（${coverage}）`;
+        if (sampled_connections === 0) return `${label} 积压未采样（${coverage}）`;
         return `${label} ${pending_durable_events} 条，单连接最多 ${max_pending_durable_events} 条（已观测 ${coverage}）`;
     });
     return `服务端待投递事件（独立于客户端确认） · ${samples.join(" · ")}`;

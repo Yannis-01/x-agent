@@ -1,4 +1,4 @@
-//! SSE 与 WebSocket 共享持久事实和连接内实时信号，分别推进各自的序号。
+//! WebSocket 订阅持久事实和连接内实时信号，分别推进各自的序号。
 
 use super::{
     EventReadError, EventReader,
@@ -17,11 +17,8 @@ use axum::{
         Path, Query, State,
         ws::{Message, WebSocket},
     },
-    http::{HeaderMap, HeaderValue, header},
-    response::{
-        IntoResponse, Response,
-        sse::{Event as SseEvent, KeepAlive, Sse},
-    },
+    http::{HeaderMap, HeaderValue},
+    response::{IntoResponse, Response},
 };
 use core_services::edge::ManagedWebSocketUpgrade as WebSocketUpgrade;
 use futures_util::{SinkExt, Stream, StreamExt, stream};
@@ -47,47 +44,6 @@ type StreamStops = (
 const IDLE_POLL_INTERVAL: Duration = Duration::from_millis(500);
 const SOCKET_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_CLIENT_FRAME_SIZE: usize = 64 * 1024;
-
-pub(crate) async fn stream_events_sse(
-    State(state): State<ServerState>,
-    Path(session_id): Path<String>,
-    Query(query): Query<EventQuery>,
-    headers: HeaderMap,
-    (stop, edge, _operations): StreamStops,
-    access: Option<Extension<LocalAccess>>,
-    backlog: Option<Extension<EventBacklog>>,
-) -> Response {
-    let can_quarantine = access
-        .as_ref()
-        .is_none_or(|Extension(access)| !access.is_maintenance());
-    match open_subscription(&state, &session_id, query, &headers, can_quarantine).await {
-        Ok(subscription) => {
-            let connection = subscription.connect(Transport::Sse, backlog.as_deref());
-            (
-                [(header::CACHE_CONTROL, "no-store")],
-                Sse::new(
-                    subscription
-                        .events()
-                        .map(move |frame| observed_sse_event(&connection, frame))
-                        .take_until(wait_for_read_revocation(
-                            access.map(|extension| extension.0),
-                            headers,
-                            session_id,
-                        ))
-                        .take_until(wait_for_shutdown(stop.map(|extension| extension.0)))
-                        .take_until(wait_for_edge_retirement(edge)),
-                )
-                .keep_alive(KeepAlive::default()),
-            )
-                .into_response()
-        }
-        Err(error) => {
-            error
-                .response_for_headers(&state, &session_id, &headers, None)
-                .await
-        }
-    }
-}
 
 pub(crate) async fn stream_events_websocket(
     ws: WebSocketUpgrade,
@@ -330,43 +286,6 @@ impl Subscription {
             self.pending = events.into_iter();
         }
     }
-}
-
-fn observed_sse_event(
-    connection: &Connection,
-    frame: Result<StreamFrame, io::Error>,
-) -> Result<SseEvent, io::Error> {
-    let sequence = frame.as_ref().ok().and_then(StreamFrame::durable_sequence);
-    let event = sse_event(frame)?;
-    // 此处只表示事件交给 SSE 响应体，无法知道浏览器何时收到或应用。
-    if let Some(sequence) = sequence {
-        connection.durable_sent(sequence);
-    }
-    Ok(event)
-}
-
-fn sse_event(frame: Result<StreamFrame, io::Error>) -> Result<SseEvent, io::Error> {
-    let view = match frame? {
-        StreamFrame::Transient(frame) => {
-            // 不写 SSE id 行，浏览器保留上一个持久 Last-Event-ID。
-            return SseEvent::default()
-                .event(frame.event_type())
-                .json_data(frame.wire())
-                .map_err(io::Error::other);
-        }
-        StreamFrame::Durable(view) => view,
-    };
-    // Axum 对非法分隔符会 panic。异常记录让连接失败，不生成新的持久游标。
-    if view.cursor.contains(['\n', '\r', '\0']) || view.event_type.contains(['\n', '\r']) {
-        return Err(io::Error::other(
-            "durable event contains invalid SSE fields",
-        ));
-    }
-    SseEvent::default()
-        .id(&view.cursor)
-        .event(&view.event_type)
-        .json_data(&view)
-        .map_err(io::Error::other)
 }
 
 enum SocketAccess {
