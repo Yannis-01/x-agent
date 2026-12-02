@@ -6,7 +6,6 @@ pub struct LogicalPluginDescriptor {
     pub directory: &'static str,
     pub crate_name: Option<&'static str>,
     pub delivered: bool,
-    pub enterprise: bool,
 }
 pub const BUILTIN_PLUGINS: &[LogicalPluginDescriptor] = &[
     LogicalPluginDescriptor {
@@ -15,7 +14,6 @@ pub const BUILTIN_PLUGINS: &[LogicalPluginDescriptor] = &[
         directory: "crates/core/plugins/context-management/session-management",
         crate_name: Some("codeagent_plugin_session_management"),
         delivered: true,
-        enterprise: false,
     },
     LogicalPluginDescriptor {
         plugin_id: "memory_management",
@@ -23,7 +21,6 @@ pub const BUILTIN_PLUGINS: &[LogicalPluginDescriptor] = &[
         directory: "crates/core/plugins/context-management/memory-management",
         crate_name: Some("codeagent_plugin_memory_management"),
         delivered: true,
-        enterprise: false,
     },
     LogicalPluginDescriptor {
         plugin_id: "context_assembly",
@@ -31,7 +28,6 @@ pub const BUILTIN_PLUGINS: &[LogicalPluginDescriptor] = &[
         directory: "crates/core/plugins/context-management/context-assembly",
         crate_name: None,
         delivered: false,
-        enterprise: false,
     },
     LogicalPluginDescriptor {
         plugin_id: "model_providers",
@@ -39,7 +35,6 @@ pub const BUILTIN_PLUGINS: &[LogicalPluginDescriptor] = &[
         directory: "crates/core/plugins/model-management/model-providers",
         crate_name: Some("codeagent_plugin_model_providers"),
         delivered: true,
-        enterprise: true,
     },
     LogicalPluginDescriptor {
         plugin_id: "model_access",
@@ -47,7 +42,6 @@ pub const BUILTIN_PLUGINS: &[LogicalPluginDescriptor] = &[
         directory: "crates/core/plugins/model-management/model-access",
         crate_name: Some("codeagent_plugin_model_access"),
         delivered: true,
-        enterprise: true,
     },
     LogicalPluginDescriptor {
         plugin_id: "tool_execution",
@@ -55,7 +49,6 @@ pub const BUILTIN_PLUGINS: &[LogicalPluginDescriptor] = &[
         directory: "crates/core/plugins/tools-and-extensions/tool-execution",
         crate_name: Some("codeagent_plugin_tool_execution"),
         delivered: true,
-        enterprise: false,
     },
     LogicalPluginDescriptor {
         plugin_id: "extension_management",
@@ -63,7 +56,6 @@ pub const BUILTIN_PLUGINS: &[LogicalPluginDescriptor] = &[
         directory: "crates/core/plugins/tools-and-extensions/extension-management",
         crate_name: Some("codeagent_plugin_extension_management"),
         delivered: true,
-        enterprise: false,
     },
     LogicalPluginDescriptor {
         plugin_id: "ecosystem_compatibility",
@@ -71,7 +63,6 @@ pub const BUILTIN_PLUGINS: &[LogicalPluginDescriptor] = &[
         directory: "crates/core/plugins/tools-and-extensions/ecosystem-compatibility",
         crate_name: None,
         delivered: false,
-        enterprise: false,
     },
     LogicalPluginDescriptor {
         plugin_id: "task_management",
@@ -79,7 +70,6 @@ pub const BUILTIN_PLUGINS: &[LogicalPluginDescriptor] = &[
         directory: "crates/core/plugins/execution-and-scheduling/task-management",
         crate_name: None,
         delivered: false,
-        enterprise: false,
     },
     LogicalPluginDescriptor {
         plugin_id: "execution_plans",
@@ -87,7 +77,6 @@ pub const BUILTIN_PLUGINS: &[LogicalPluginDescriptor] = &[
         directory: "crates/core/plugins/execution-and-scheduling/execution-plans",
         crate_name: None,
         delivered: false,
-        enterprise: false,
     },
     LogicalPluginDescriptor {
         plugin_id: "agent_coordination",
@@ -95,7 +84,6 @@ pub const BUILTIN_PLUGINS: &[LogicalPluginDescriptor] = &[
         directory: "crates/core/plugins/execution-and-scheduling/agent-coordination",
         crate_name: None,
         delivered: false,
-        enterprise: false,
     },
     LogicalPluginDescriptor {
         plugin_id: "agent_runtime",
@@ -103,7 +91,6 @@ pub const BUILTIN_PLUGINS: &[LogicalPluginDescriptor] = &[
         directory: "crates/core/plugins/execution-and-scheduling/agent-runtime",
         crate_name: Some("codeagent_plugin_agent_runtime"),
         delivered: true,
-        enterprise: false,
     },
     LogicalPluginDescriptor {
         plugin_id: "background_jobs",
@@ -111,7 +98,6 @@ pub const BUILTIN_PLUGINS: &[LogicalPluginDescriptor] = &[
         directory: "crates/core/plugins/execution-and-scheduling/background-jobs",
         crate_name: Some("codeagent_plugin_background_jobs"),
         delivered: true,
-        enterprise: false,
     },
     LogicalPluginDescriptor {
         plugin_id: "sdk_integration",
@@ -119,7 +105,6 @@ pub const BUILTIN_PLUGINS: &[LogicalPluginDescriptor] = &[
         directory: "crates/core/plugins/interfaces-and-services/sdk-integration",
         crate_name: Some("codeagent_plugin_sdk_integration"),
         delivered: true,
-        enterprise: false,
     },
     LogicalPluginDescriptor {
         plugin_id: "acp_integration",
@@ -127,7 +112,6 @@ pub const BUILTIN_PLUGINS: &[LogicalPluginDescriptor] = &[
         directory: "crates/core/plugins/interfaces-and-services/acp-integration",
         crate_name: None,
         delivered: false,
-        enterprise: false,
     },
     LogicalPluginDescriptor {
         plugin_id: "cli_integration",
@@ -135,7 +119,6 @@ pub const BUILTIN_PLUGINS: &[LogicalPluginDescriptor] = &[
         directory: "crates/core/plugins/interfaces-and-services/cli-integration",
         crate_name: Some("codeagent_plugin_cli_integration"),
         delivered: true,
-        enterprise: false,
     },
     LogicalPluginDescriptor {
         plugin_id: "authorization_and_approval",
@@ -143,7 +126,6 @@ pub const BUILTIN_PLUGINS: &[LogicalPluginDescriptor] = &[
         directory: "crates/core/plugins/agent-permissions-and-security/authorization-and-approval",
         crate_name: Some("codeagent_plugin_authorization_and_approval"),
         delivered: true,
-        enterprise: true,
     },
     LogicalPluginDescriptor {
         plugin_id: "security_checks",
@@ -151,7 +133,6 @@ pub const BUILTIN_PLUGINS: &[LogicalPluginDescriptor] = &[
         directory: "crates/core/plugins/agent-permissions-and-security/security-checks",
         crate_name: Some("codeagent_plugin_security_checks"),
         delivered: true,
-        enterprise: true,
     },
     LogicalPluginDescriptor {
         plugin_id: "configuration_and_feature_flags",
@@ -159,7 +140,6 @@ pub const BUILTIN_PLUGINS: &[LogicalPluginDescriptor] = &[
         directory: "crates/core/plugins/infrastructure/configuration-and-feature-flags",
         crate_name: Some("codeagent_plugin_configuration_and_feature_flags"),
         delivered: true,
-        enterprise: false,
     },
     LogicalPluginDescriptor {
         plugin_id: "updates_and_operations",
@@ -167,7 +147,6 @@ pub const BUILTIN_PLUGINS: &[LogicalPluginDescriptor] = &[
         directory: "crates/core/plugins/infrastructure/updates-and-operations",
         crate_name: Some("codeagent_plugin_updates_and_operations"),
         delivered: true,
-        enterprise: false,
     },
     LogicalPluginDescriptor {
         plugin_id: "plugin_framework",
@@ -175,7 +154,6 @@ pub const BUILTIN_PLUGINS: &[LogicalPluginDescriptor] = &[
         directory: "crates/core/plugins/infrastructure/plugin-framework",
         crate_name: Some("codeagent_plugin_plugin_framework"),
         delivered: true,
-        enterprise: false,
     },
     LogicalPluginDescriptor {
         plugin_id: "core_primitives",
@@ -183,7 +161,6 @@ pub const BUILTIN_PLUGINS: &[LogicalPluginDescriptor] = &[
         directory: "crates/core/plugins/infrastructure/core-primitives",
         crate_name: Some("codeagent_plugin_core_primitives"),
         delivered: true,
-        enterprise: false,
     },
     LogicalPluginDescriptor {
         plugin_id: "sandbox_isolation",
@@ -191,7 +168,6 @@ pub const BUILTIN_PLUGINS: &[LogicalPluginDescriptor] = &[
         directory: "crates/core/plugins/infrastructure/sandbox-isolation",
         crate_name: Some("codeagent_plugin_sandbox_isolation"),
         delivered: true,
-        enterprise: false,
     },
     LogicalPluginDescriptor {
         plugin_id: "runtime_diagnostics",
@@ -199,7 +175,6 @@ pub const BUILTIN_PLUGINS: &[LogicalPluginDescriptor] = &[
         directory: "crates/core/plugins/infrastructure/runtime-diagnostics",
         crate_name: Some("codeagent_plugin_runtime_diagnostics"),
         delivered: true,
-        enterprise: false,
     },
     LogicalPluginDescriptor {
         plugin_id: "debug_sessions",
@@ -207,7 +182,6 @@ pub const BUILTIN_PLUGINS: &[LogicalPluginDescriptor] = &[
         directory: "crates/core/plugins/infrastructure/debug-sessions",
         crate_name: Some("codeagent_plugin_debug_sessions"),
         delivered: true,
-        enterprise: false,
     },
     LogicalPluginDescriptor {
         plugin_id: "identity_and_credentials",
@@ -215,7 +189,6 @@ pub const BUILTIN_PLUGINS: &[LogicalPluginDescriptor] = &[
         directory: "crates/core/plugins/infrastructure/identity-and-credentials",
         crate_name: Some("codeagent_plugin_identity_and_credentials"),
         delivered: true,
-        enterprise: true,
     },
     LogicalPluginDescriptor {
         plugin_id: "kia_checks",
@@ -223,7 +196,6 @@ pub const BUILTIN_PLUGINS: &[LogicalPluginDescriptor] = &[
         directory: "crates/core/plugins/infrastructure/kia-checks",
         crate_name: None,
         delivered: false,
-        enterprise: true,
     },
     LogicalPluginDescriptor {
         plugin_id: "observability_service",
@@ -231,7 +203,6 @@ pub const BUILTIN_PLUGINS: &[LogicalPluginDescriptor] = &[
         directory: "crates/core/plugins/observability/observability-service",
         crate_name: Some("codeagent_plugin_observability_service"),
         delivered: true,
-        enterprise: false,
     },
     LogicalPluginDescriptor {
         plugin_id: "fs",
@@ -239,7 +210,6 @@ pub const BUILTIN_PLUGINS: &[LogicalPluginDescriptor] = &[
         directory: "crates/core/plugins/infrastructure/fs",
         crate_name: Some("codeagent_plugin_fs"),
         delivered: true,
-        enterprise: false,
     },
     LogicalPluginDescriptor {
         plugin_id: "http_server",
@@ -247,7 +217,6 @@ pub const BUILTIN_PLUGINS: &[LogicalPluginDescriptor] = &[
         directory: "crates/core/plugins/interfaces-and-services/http-server",
         crate_name: Some("codeagent_plugin_http_server"),
         delivered: true,
-        enterprise: false,
     },
 ];
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

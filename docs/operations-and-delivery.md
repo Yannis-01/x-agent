@@ -6,7 +6,7 @@
 
 本仓发行以单用户本机服务运行。Web、TUI 和 CLI 可连接同一服务端。服务端进程装配 Cordis 和 WASI 宿主，原生 Worker 独立运行。SQLite 数据库、快照和调用账本保存在本机用户数据目录。
 
-部署配置来自 YAML Profile。Turn 接纳后使用已绑定配置，安全相关选项受可信部署策略约束。部署拓扑和进程边界见 [CodeAgentDesign 进程视图](https://atomgit.com/rit-cac/CodeAgentDesign/blob/main/arch_spec/CodeAgent-process-view.md)
+部署配置来自 YAML Profile。Turn 接纳后使用已绑定配置，安全相关选项受可信部署策略约束。部署拓扑和进程边界见 [CodeAgentDesign 进程视图](https://atomgit.com/rit-cac/CodeAgentDesign/blob/main/arch_spec/4%2B1%E8%A7%86%E5%9B%BE/CodeAgent-process-view.md)
 
 ## 本地服务生命周期
 
@@ -706,7 +706,7 @@ CodeAgent 使用 YAML 作为运行时配置格式。Cargo Feature 决定能力�
 
 ### 消费端处理
 
-服务端只对审批请求、Turn 或插件失败、安全事件和维护状态发送通知。TUI、Web、Desktop、Welink 和 Pet 按自身交互方式渲染。重复通知使用 event_id 去重，普通 Token 和进度事件只进入事件流，不触发系统通知。
+服务端只对审批请求、Turn 或插件失败、安全事件和维护状态发送通知。TUI、Web、Desktop 及各类助手客户端按自身交互方式渲染。重复通知使用 event_id 去重，普通 Token 和进度事件只进入事件流，不触发系统通知。
 
 本机托管服务从当前用户待处理的审批、失败、安全和维护条目投递系统通知。通知使用固定标题和查看建议。具体会话、任务、凭据、文件路径和正文留在经过认证的状态面板。普通插件切换和会话删除等其余提醒继续出现在收件箱。
 
