@@ -9,6 +9,18 @@
 
 [ "dependencies" ]
 
+[ "dependencies"."cli-framework" ]
+"path" = "../../common/cli-framework"
+
+[ "dependencies"."cmdline-contracts" ]
+"path" = "../contracts/cmdline-contracts"
+
+[ "dependencies"."cmdline-host" ]
+"path" = "../../common/cmdline-host"
+
+[ "dependencies"."codeagent-plugin-cli-flag-commands" ]
+"path" = "../plugins/interfaces-and-services/cli-flag-commands"
+
 [ "dependencies"."core-wire" ]
 "path" = "../wire/core-wire"
 

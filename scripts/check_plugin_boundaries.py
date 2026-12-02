@@ -297,7 +297,11 @@ def crate_trait_exports(member, sources, namespaces):
 def adapter_problems(member, location, namespaces, targets):
     layer = layer_of(location)
     problems = []
-    if layer == "plugin" and not (member / "src/plugin.rs").is_file():
+    owns_adapter = layer == "plugin" or location in {
+        Path("crates/common/cmdline-host"),
+        Path("crates/common/cli-framework"),
+    }
+    if owns_adapter and not (member / "src/plugin.rs").is_file():
         problems.append(f"{location}: Cordis adapters require src/plugin.rs")
     if layer == "tutorial":
         return problems
@@ -313,8 +317,8 @@ def adapter_problems(member, location, namespaces, targets):
         if not implements_plugin(source.read_text(encoding="utf-8-sig"), namespaces, exports):
             continue
         relative = source.relative_to(member)
-        if layer != "plugin" or (relative != Path("src/plugin.rs") and relative.parts[:2] != ("src", "plugin")):
-            problems.append(f"{location / relative}: Cordis lifecycle belongs in crates/core/plugins/<domain>/<L2>/src/plugin.rs or src/plugin/")
+        if not owns_adapter or (relative != Path("src/plugin.rs") and relative.parts[:2] != ("src", "plugin")):
+            problems.append(f"{location / relative}: Cordis lifecycle belongs in src/plugin.rs or src/plugin/ of an approved L0 or L2 plugin crate")
     return problems
 
 
