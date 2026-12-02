@@ -1,0 +1,77 @@
+//! Connect Core's process arguments and shutdown to the configured CLI plugins.
+
+use std::{
+    ffi::OsString,
+    io::{self, Write},
+};
+
+use cli_framework::{CliConfig, CliPlugin, Output};
+use cmdline_contracts::{AppExit, CmdlineArgs, CommandRegistry, ReadyController};
+use cmdline_host::{CmdlineHostConfig, CmdlineHostPlugin};
+use codeagent_plugin_cli_flag_commands::{FlagCommandGroupPlugin, FlagGroupConfig, PLUGIN_ID};
+use cordis_rs::FiberState;
+use core_contracts::PluginId;
+
+use crate::service::builtin_runtime::BuiltinRuntime;
+
+#[cfg(test)]
+#[path = "../../tests/unit/cli/tests/command_host.rs"]
+mod tests;
+
+pub(super) async fn run(args: Vec<OsString>, version: &str) -> io::Result<u8> {
+    let mut runtime = BuiltinRuntime::new();
+    let (exit, requests) = AppExit::channel();
+    let (ready, state) = ReadyController::channel();
+    let host = CmdlineHostConfig::new(args, exit, state);
+    let result = async {
+        Box::pin(assemble(&mut runtime, host, version)).await?;
+        ready.commit();
+        tokio::select! {
+            result = requests => result.map_err(io::Error::other),
+            signal = tokio::signal::ctrl_c() => signal.map(|()| 2),
+        }
+    }
+    .await;
+    if result.is_err() {
+        ready.fail();
+    }
+    ready.close();
+    if let Err(error) = runtime.shutdown().await {
+        if matches!(result, Ok(0)) {
+            return Err(error);
+        }
+        let _ = writeln!(
+            io::stderr().lock(),
+            "CodeAgent command cleanup error: {error}"
+        );
+    }
+    result
+}
+
+async fn assemble(
+    runtime: &mut BuiltinRuntime,
+    host: CmdlineHostConfig,
+    version: &str,
+) -> io::Result<()> {
+    runtime
+        .mount_service::<_, CmdlineArgs>(CmdlineHostPlugin, host)
+        .await?;
+    runtime
+        .mount_service::<_, CommandRegistry>(
+            CliPlugin,
+            CliConfig::new(Output::new(io::stdout(), io::stderr())),
+        )
+        .await?;
+    let id = PluginId::from(PLUGIN_ID);
+    runtime
+        .mount(
+            id.clone(),
+            FlagCommandGroupPlugin,
+            FlagGroupConfig::new("CodeAgent", version),
+        )
+        .await?;
+    if runtime.settled_state(&id).await? != Some(FiberState::Active) {
+        return Err(io::Error::other("CLI flag command group did not activate"));
+    }
+    Ok(())
+}

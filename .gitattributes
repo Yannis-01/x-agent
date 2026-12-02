@@ -1,3 +1,4 @@
 /migrations/*.sql text eol=lf
 *.sh text eol=lf
+/dev text eol=lf
 *.toml text eol=lf

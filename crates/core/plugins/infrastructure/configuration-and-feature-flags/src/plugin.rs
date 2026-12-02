@@ -93,6 +93,8 @@ impl Plugin for ProfilePlugin {
 }
 
 mod factory;
-pub use factory::{Activation, Factory};
 mod feature_flags;
+mod settings;
+pub use factory::{Activation, Factory};
 pub use feature_flags::FeatureFlagsPlugin;
+pub use settings::SettingsPlugin;

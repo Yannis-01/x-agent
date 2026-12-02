@@ -15,6 +15,9 @@
 
 [ "dependencies" ]
 
+[ "dependencies"."agent-runtime-activity" ]
+"path" = "../../../../common/runtime-activity"
+
 [ "dependencies"."core-services" ]
 "path" = "../../../contracts/core-services"
 
@@ -45,7 +48,7 @@
 
 [ "dependencies"."tokio" ]
 "version" = "1"
-"features" = ["macros", "sync", "time"]
+"features" = ["sync", "rt", "time", "macros"]
 
 [ "dependencies"."cordis-plugin-sdk" ]
 "workspace" = true
@@ -55,3 +58,26 @@
 [ "dev-dependencies"."tokio" ]
 "version" = "1"
 "features" = ["macros", "rt", "test-util"]
+
+[ "dependencies"."notify" ]
+"version" = "8.2"
+
+[dependencies.getrandom]
+version = "0.4"
+
+[dependencies.gix-ignore]
+version = "0.25"
+
+[target.'cfg(unix)'.dependencies.rustix]
+version = "1"
+features = ["fs", "process"]
+
+[target.'cfg(target_os = "macos")'.dependencies.libc]
+version = "0.2"
+
+[target.'cfg(windows)'.dependencies.windows-sys]
+version = "0.61"
+features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem"]
+
+[dev-dependencies.tempfile]
+version = "3"

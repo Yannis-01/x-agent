@@ -11,6 +11,7 @@ mod effect_ledger;
 mod errors;
 mod events;
 pub mod feature_flags;
+pub mod fs;
 mod ids;
 pub mod memory;
 pub mod model;
@@ -26,6 +27,7 @@ mod session_deletion;
 mod session_export;
 mod session_lifecycle;
 mod session_projection;
+pub mod settings;
 mod snapshot_capture;
 pub mod turn_runtime;
 pub use model::*;
@@ -70,3 +72,8 @@ pub use core_domain_events::{Durability, EventRecord};
 pub mod runtime_diagnostics;
 
 pub mod plugin_descriptor;
+
+mod tool_access;
+mod tool_runtime;
+pub use tool_access::*;
+pub use tool_runtime::*;

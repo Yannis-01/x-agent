@@ -1,6 +1,7 @@
 //! 配置 Schema、快照和规范化验证。发布、历史管理与运行任务由配置插件负责。
 pub mod changes;
 mod error;
+mod file_system;
 pub mod plugins;
 mod profile;
 mod publication;
@@ -8,6 +9,7 @@ pub use publication::{PublishedRateLimits, RateLimitActivation};
 mod validation;
 pub use changes::{FieldChange, UpdatePolicy};
 pub use error::ConfigError;
+pub use file_system::FileSystemProfile;
 pub use plugins::{
     PluginCatalog, PluginField, PluginProfile, PluginSchema, PluginSelectionPolicy,
     SecretReference, SettingKind, SettingValue,

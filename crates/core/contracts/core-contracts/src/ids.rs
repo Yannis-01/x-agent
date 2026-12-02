@@ -58,6 +58,8 @@ id_type!(Cursor);
 id_type!(ApprovalId);
 id_type!(SnapshotId);
 id_type!(CheckpointId);
+id_type!(AgentId);
+id_type!(ToolCallId);
 
 #[derive(Clone, Debug, Default)]
 pub struct CancellationToken(Arc<AtomicBool>);

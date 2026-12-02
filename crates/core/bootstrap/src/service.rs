@@ -157,6 +157,11 @@ impl LocalService {
         self
     }
 
+    /// Obtain the filesystem service for trusted, already authorized callers.
+    pub fn file_system(&self) -> Option<core_services::base::FileSystemService> {
+        self.state.file_system.clone()
+    }
+
     pub(super) fn published_profile(
         &self,
     ) -> Option<codeagent_plugin_configuration_and_feature_flags::PublishedProfile> {
