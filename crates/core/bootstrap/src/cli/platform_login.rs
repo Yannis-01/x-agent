@@ -21,7 +21,7 @@ use codeagent_plugin_identity_and_credentials::{
 };
 use cordis_rs::Context;
 use core_contracts::{
-    config::{PlatformLoginMode, Profile},
+    config::PlatformLoginMode,
     platform_login::{AttemptId, LoginError, LoginProgress, LoginTerminal, RemoteRevocation},
 };
 use serde_json::json;
@@ -150,24 +150,9 @@ async fn run(
                 error
             }
         })?;
-        let explicit_profile = profile
-            .map(|path| {
-                Profile::from_yaml("platform login profile", &std::fs::read_to_string(path)?)
-                    .map_err(io::Error::other)
-            })
-            .transpose()?;
-        let policy = resolve_platform_login_policy(
-            &data_dir,
-            explicit_profile
-                .as_ref()
-                .map(|profile| &profile.security.platform_login),
-        )?;
-        let probe_timeout = Duration::from_secs(
-            explicit_profile
-                .unwrap_or_default()
-                .runtime
-                .health_probe_deadline_seconds,
-        );
+        let explicit_yaml = profile.map(std::fs::read_to_string).transpose()?;
+        let (policy, probe_timeout) =
+            resolve_platform_login_policy(&data_dir, explicit_yaml.as_deref())?;
         Ok::<_, io::Error>((policy, probe_timeout, data_dir, Arc::new(lock)))
     })
     .await

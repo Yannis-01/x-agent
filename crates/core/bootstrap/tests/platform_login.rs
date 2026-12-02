@@ -60,6 +60,7 @@ const VERIFICATION_URL: &str = "https://login.example.invalid/device";
 struct FakeProvider {
     manifest: LoginProviderManifest,
     readiness: Result<LoginProviderReadiness, LoginError>,
+    readiness_delay: Duration,
     hangs: bool,
     cancellation: Option<(PathBuf, Duration)>,
     poll_gate: Option<Arc<PollGate>>,
@@ -89,6 +90,7 @@ impl FakeProvider {
                 },
             },
             readiness: Ok(LoginProviderReadiness::Ready),
+            readiness_delay: Duration::ZERO,
             hangs: false,
             cancellation: None,
             poll_gate: None,
@@ -129,7 +131,12 @@ impl LoginProvider for FakeProvider {
         if self.hangs {
             return Box::pin(std::future::pending());
         }
-        Box::pin(ready(self.readiness))
+        Box::pin(async {
+            if !self.readiness_delay.is_zero() {
+                tokio::time::sleep(self.readiness_delay).await;
+            }
+            self.readiness
+        })
     }
 
     fn begin<'a>(&'a self, _: &'a LoginScope) -> LoginFuture<'a, ProviderBegin> {
@@ -819,6 +826,100 @@ async fn sdv_auth_cli_honors_persisted_provider_pin() {
     assert_eq!(std::fs::read(sealed_path).unwrap(), committed);
 }
 
+const MATCHING_LOGIN_POLICY: &str =
+    "security:\n  platform_login:\n    mode: required\n    expected_provider_id: fixture\n";
+const SLOW_LOGIN_PROBE_MILLIS: u64 = 2_000;
+
+async fn persist_login_probe_deadline(directory: &Path, seconds: u64) {
+    let mut profile = required_profile();
+    profile.runtime.health_probe_deadline_seconds = seconds;
+    let provider = composition(Arc::new(FakeProvider::new("fixture", "pinned-account")));
+    open(directory, &profile, provider)
+        .await
+        .unwrap()
+        .serve_until(ready(()))
+        .await
+        .unwrap();
+}
+
+fn login_with_probe_delay(
+    directory: &Path,
+    explicit_yaml: Option<&str>,
+    readiness_delay_millis: u64,
+) -> std::process::Output {
+    let mut child = fixture_cli(directory, "login");
+    child.env(
+        "CORE_PLATFORM_LOGIN_TEST_READINESS_DELAY_MS",
+        readiness_delay_millis.to_string(),
+    );
+    if let Some(yaml) = explicit_yaml {
+        let profile = directory.join("cli-probe-profile.yaml");
+        std::fs::write(&profile, yaml).unwrap();
+        child.env("CORE_PLATFORM_LOGIN_TEST_PROFILE", profile);
+    }
+    child.output().unwrap()
+}
+
+fn assert_login_rejected(output: &std::process::Output, reason: &str) {
+    let envelope = json_lines(&output.stdout).pop().unwrap();
+    assert_eq!(output.status.code(), Some(2), "response: {envelope}");
+    assert_eq!(envelope["error"]["code"], "cli.execution_failed");
+    assert!(
+        envelope["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains(reason),
+        "response: {envelope}"
+    );
+    assert!(!String::from_utf8_lossy(&output.stderr).contains(VERIFICATION_URL));
+}
+
+/// SDV for the default CLI inheriting the server's committed probe deadline.
+#[tokio::test]
+async fn sdv_auth_login_inherits_committed_probe_deadline() {
+    let directory = tempfile::tempdir().unwrap();
+    persist_login_probe_deadline(directory.path(), 1).await;
+    let output = login_with_probe_delay(directory.path(), None, SLOW_LOGIN_PROBE_MILLIS);
+    assert_login_rejected(&output, "provider activation or readiness failed");
+}
+
+/// SDV for inheriting the committed probe deadline when YAML specifies another runtime field.
+#[tokio::test]
+async fn sdv_auth_login_inherits_committed_probe_deadline_when_yaml_omits_it() {
+    let directory = tempfile::tempdir().unwrap();
+    persist_login_probe_deadline(directory.path(), 1).await;
+    let yaml = format!("runtime:\n  turn_deadline_seconds: 60\n{MATCHING_LOGIN_POLICY}");
+    let output = login_with_probe_delay(directory.path(), Some(&yaml), SLOW_LOGIN_PROBE_MILLIS);
+    assert_login_rejected(&output, "provider activation or readiness failed");
+}
+
+/// SDV for accepting a stricter explicit timeout and applying it to the selected provider.
+#[tokio::test]
+async fn sdv_auth_login_applies_an_explicit_stricter_probe_deadline() {
+    let directory = tempfile::tempdir().unwrap();
+    persist_login_probe_deadline(directory.path(), 4).await;
+    let yaml = format!("runtime:\n  health_probe_deadline_seconds: 1\n{MATCHING_LOGIN_POLICY}");
+    let slow = login_with_probe_delay(directory.path(), Some(&yaml), SLOW_LOGIN_PROBE_MILLIS);
+    assert_login_rejected(&slow, "provider activation or readiness failed");
+
+    let ready = login_with_probe_delay(directory.path(), Some(&yaml), 0);
+    let envelope = json_lines(&ready.stdout).pop().unwrap();
+    assert!(ready.status.success(), "response: {envelope}");
+    assert_eq!(envelope["command_id"], "auth.login");
+    assert_eq!(envelope["data"]["status"], "authenticated");
+}
+
+/// SDV for rejecting an explicit timeout that weakens the committed security policy.
+#[tokio::test]
+async fn sdv_auth_login_rejects_an_explicit_weaker_probe_deadline() {
+    let directory = tempfile::tempdir().unwrap();
+    persist_login_probe_deadline(directory.path(), 1).await;
+    let yaml = format!("runtime:\n  health_probe_deadline_seconds: 4\n{MATCHING_LOGIN_POLICY}");
+    let output = login_with_probe_delay(directory.path(), Some(&yaml), 0);
+    assert_login_rejected(&output, "runtime.health_probe_deadline_seconds");
+    assert!(!directory.path().join("platform-login.v1.sealed").exists());
+}
+
 fn invoke_cli(directory: &Path, command: &str) -> std::process::Output {
     fixture_cli(directory, command).output().unwrap()
 }
@@ -857,6 +958,9 @@ async fn fixture_platform_login_cli() {
         "replacement" => FakeProvider::new("fixture-b", "test-b"),
         _ => FakeProvider::new("fixture", "cli-user"),
     };
+    if let Ok(delay) = std::env::var("CORE_PLATFORM_LOGIN_TEST_READINESS_DELAY_MS") {
+        provider.readiness_delay = Duration::from_millis(delay.parse().unwrap());
+    }
     #[cfg(unix)]
     {
         provider.interrupt_on_verified_begin = choice == "instant-interrupt";

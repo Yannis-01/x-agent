@@ -8,7 +8,7 @@ use codeagent_plugin_session_management::storage::{
     ProfileSnapshotCommit, ProfileSnapshotOperation, ProfileSnapshotWrite, SqliteStore,
     StorageError, StoredProfileSnapshot,
 };
-use core_contracts::config::PlatformLoginProfile;
+use core_contracts::config::{PlatformLoginProfile, PluginCatalog, Runtime};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
@@ -30,25 +30,45 @@ const LAUNCHER: &str = "local-user";
 const MAX_CONFIRMATIONS: usize = 64;
 const CONFIRMATION_TTL: Duration = Duration::from_secs(60);
 
-/// Resolve the effective login policy while the caller holds the instance lock.
+/// Resolve the effective login policy and probe deadline under the instance lock.
 pub(crate) fn resolve_platform_login_policy(
     data_dir: &Path,
-    explicit: Option<&PlatformLoginProfile>,
-) -> io::Result<PlatformLoginProfile> {
-    let persisted = read_login_policy(data_dir)?;
-    match (explicit, persisted) {
-        (Some(candidate), Some(active)) => {
-            candidate
-                .ensure_stricter(&active, "platform login CLI profile")
+    explicit_yaml: Option<&str>,
+) -> io::Result<(PlatformLoginProfile, Duration)> {
+    let active = read_active_login_profile(data_dir)?.unwrap_or_default();
+    let profile = match explicit_yaml {
+        Some(yaml) => {
+            // Inherit the committed deadline through YAML's leaf-wise overlay. Other
+            // fields retain the existing standalone CLI Profile semantics.
+            let baseline = Profile {
+                runtime: Runtime {
+                    health_probe_deadline_seconds: active.runtime.health_probe_deadline_seconds,
+                    ..Runtime::default()
+                },
+                ..Profile::default()
+            };
+            let candidate = baseline
+                .overlay("platform login profile", yaml, &PluginCatalog::new())
                 .map_err(io::Error::other)?;
-            Ok(candidate.clone())
+            candidate
+                .security
+                .platform_login
+                .ensure_stricter(
+                    &active.security.platform_login,
+                    "platform login CLI profile",
+                )
+                .map_err(io::Error::other)?;
+            candidate
         }
-        (Some(candidate), None) => Ok(candidate.clone()),
-        (None, active) => Ok(active.unwrap_or_default()),
-    }
+        None => active,
+    };
+    Ok((
+        profile.security.platform_login,
+        Duration::from_secs(profile.runtime.health_probe_deadline_seconds),
+    ))
 }
 
-fn read_login_policy(data_dir: &Path) -> io::Result<Option<PlatformLoginProfile>> {
+fn read_active_login_profile(data_dir: &Path) -> io::Result<Option<Profile>> {
     let db_dir = data_dir.join("db");
     match super::backup_catalog::plain_directory(&db_dir) {
         Ok(true) => {}
@@ -69,7 +89,7 @@ fn read_login_policy(data_dir: &Path) -> io::Result<Option<PlatformLoginProfile>
     SqliteStore::read_existing_active_profile(&database)
         .map_err(io::Error::other)?
         .as_ref()
-        .map(|snapshot| decode(snapshot).map(|value| value.profile.security.platform_login))
+        .map(|snapshot| decode(snapshot).map(|value| value.profile))
         .transpose()
 }
 
