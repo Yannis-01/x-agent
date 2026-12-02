@@ -1,7 +1,9 @@
 //! Stable Cordis facade for host-composed platform login.
 
+use super::PlatformLoginCommandBinding;
 use crate::platform_login::PlatformLoginCoordinator;
 use cordis_plugin_sdk::{Plugin, PluginRunContext, Service, ServiceLease};
+use core_contracts::config::PlatformLoginProfile;
 use core_contracts::platform_login::{LoginError, PlatformLoginStorageKey};
 use core_services::{LoginProviderService, PlatformLoginService};
 use std::{
@@ -39,11 +41,13 @@ impl PlatformLoginControl {
 
 /// Inputs retained by trusted bootstrap for one stable facade.
 pub struct PlatformLoginPluginConfig {
+    commands: Option<PlatformLoginCommandBinding>,
     data_dir: PathBuf,
     lookup: Weak<LoginProviderLease>,
     instance_lock: Arc<File>,
     key: Option<Arc<PlatformLoginStorageKey>>,
     control: PlatformLoginControl,
+    policy: PlatformLoginProfile,
 }
 
 impl PlatformLoginPluginConfig {
@@ -56,12 +60,26 @@ impl PlatformLoginPluginConfig {
         control: PlatformLoginControl,
     ) -> Self {
         Self {
+            commands: None,
             data_dir,
             lookup,
             instance_lock,
             key,
             control,
+            policy: PlatformLoginProfile::default(),
         }
+    }
+
+    /// Enable a private local command endpoint in this plugin generation.
+    pub fn with_commands(mut self, commands: Option<PlatformLoginCommandBinding>) -> Self {
+        self.commands = commands;
+        self
+    }
+
+    /// Apply the trusted profile's provider and credential store availability policy.
+    pub fn with_profile(mut self, policy: PlatformLoginProfile) -> Self {
+        self.policy = policy;
+        self
     }
 }
 
@@ -93,12 +111,24 @@ impl Plugin for PlatformLoginPlugin {
         let instance_lock = config.instance_lock.clone();
         let cancellation = ctx.cancellation();
         let key = config.key.clone();
+        let policy = config.policy.clone();
         let coordinator = tokio::task::spawn_blocking(move || {
-            PlatformLoginCoordinator::open(&data_dir, lookup, cancellation, instance_lock, key)
+            PlatformLoginCoordinator::open(
+                &data_dir,
+                lookup,
+                cancellation,
+                instance_lock,
+                key,
+                &policy,
+            )
         })
         .await
         .map_err(|_| LoginError::Storage)??;
-        ctx.provide(Arc::new(coordinator.service()))
+        let service = Arc::new(coordinator.service());
+        if let Some(binding) = &config.commands {
+            binding.bind(&ctx, service.clone())?;
+        }
+        ctx.provide(service)
             .map_err(|_| LoginError::ProviderUnavailable)?;
         ctx.provide(Arc::new(coordinator.view()))
             .map_err(|_| LoginError::ProviderUnavailable)?;

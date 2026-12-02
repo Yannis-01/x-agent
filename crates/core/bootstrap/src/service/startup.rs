@@ -693,6 +693,7 @@ impl LocalService {
                 settings,
                 probe_timeout,
                 login.composition,
+                None,
             )
             .await
             {

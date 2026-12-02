@@ -3,11 +3,13 @@
 use crate::storage::{
     RestoredTurnQueue, SqliteStore, StorageError, StorageResult,
     attachment_gc::is_file_digest,
+    read_pool::ReadPool,
     turn_restore::{read_restored_turn_queue, restore_turn_queue},
 };
 use core_contracts::config::{FieldChange, Profile, SCHEMA_VERSION};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use sha2::{Digest, Sha256};
+use std::path::Path;
 
 mod command;
 use command::{Prepared, ReplayIdentity};
@@ -54,10 +56,33 @@ pub struct ProfileSnapshotCommit {
 }
 
 const MAX_PROFILE_BYTES: usize = 256 * 1024;
+const PROFILE_REVISIONS_MIGRATION: u32 = 22;
 
 impl SqliteStore {
     pub fn active_profile_snapshot(&self) -> StorageResult<Option<StoredProfileSnapshot>> {
         self.with_read_connection(|db| read(db, None))
+    }
+
+    /// Read the committed Profile from an existing database without starting the service or migrating it.
+    pub fn read_existing_active_profile(
+        path: &Path,
+    ) -> StorageResult<Option<StoredProfileSnapshot>> {
+        ReadPool::new(path, 1)?.read(None::<fn() -> bool>, |db| {
+            let has_revisions: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='service_profile_revisions')",
+                [],
+                |row| row.get(0),
+            )?;
+            if !has_revisions {
+                let migrated: bool = db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version >= ?1)",
+                    [PROFILE_REVISIONS_MIGRATION],
+                    |row| row.get(0),
+                )?;
+                return if migrated { Err(conflict()) } else { Ok(None) };
+            }
+            read(db, None)
+        })
     }
 
     /// 启动重读 YAML 时，仅沿用由操作员显式管理的热更新字段。
@@ -230,7 +255,7 @@ fn read(db: &Connection, id: Option<&str>) -> StorageResult<Option<StoredProfile
             "SELECT r.revision, s.snapshot_id, r.previous_id, s.effective_config_json,
                 s.source_digest, s.schema_version, s.created_at, p.snapshot_id
          FROM service_profile_revisions r
-         JOIN config_snapshots s USING(snapshot_id)
+         LEFT JOIN config_snapshots s USING(snapshot_id)
          LEFT JOIN service_profile_revisions p ON p.revision=r.revision-1
          WHERE ?1 IS NULL OR r.snapshot_id=?1 ORDER BY r.revision DESC LIMIT 1",
             [id],

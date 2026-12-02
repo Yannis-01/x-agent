@@ -2,23 +2,28 @@
 
 use crate::{
     TrustedCoreComposition,
-    service::{lock_data_dir, platform_login::mount_platform_login},
+    service::{
+        lock_data_dir,
+        platform_login::{mount_platform_login, resolve_platform_login_policy},
+    },
 };
 use cmdline_contracts::{
     ArgumentError, CommandError, CommandFuture, CommandGroupBackend, CommandIntent, CommandResult,
     OptionValue,
 };
 use codeagent_plugin_cli_integration::{
-    PLATFORM_LOGIN_LOGIN, PLATFORM_LOGIN_LOGOUT, PLATFORM_LOGIN_STATUS,
+    AUTH_LOGIN, AUTH_LOGOUT, AUTH_STATUS, PLATFORM_LOGIN_LOGIN, PLATFORM_LOGIN_LOGOUT,
+    PLATFORM_LOGIN_STATUS,
+};
+use codeagent_plugin_identity_and_credentials::{
+    PlatformLoginCommand as Request, PlatformLoginCommandBinding, PlatformLoginCommandClient,
+    PlatformLoginCommandResult as Response,
 };
 use cordis_rs::Context;
 use core_contracts::{
     config::{PlatformLoginMode, Profile},
-    platform_login::{
-        LoginCaller, LoginError, LoginProgress, LoginScope, LoginTerminal, RemoteRevocation,
-    },
+    platform_login::{AttemptId, LoginError, LoginProgress, LoginTerminal, RemoteRevocation},
 };
-use core_services::PlatformLoginService;
 use serde_json::json;
 use std::{
     future::Future,
@@ -34,7 +39,7 @@ use tokio::sync::watch;
 mod tests;
 
 pub(super) const USAGE: &str =
-    "codeagent-server platform-login <login|status|logout> --data-dir <path> [--profile <yaml>]";
+    "codeagent auth <login|status|logout> [--data-dir <path>] [--profile <yaml>]";
 
 const PROVIDER_CANCEL_GRACE: Duration = Duration::from_millis(750);
 
@@ -83,24 +88,30 @@ enum Command {
 
 struct Invocation {
     command: Command,
-    data_dir: PathBuf,
+    data_dir: Option<PathBuf>,
     profile: Option<PathBuf>,
 }
 
 impl Invocation {
     fn new(intent: &CommandIntent) -> Result<Self, ArgumentError> {
         let command = match intent.id.as_str() {
-            PLATFORM_LOGIN_LOGIN => Command::Login,
-            PLATFORM_LOGIN_STATUS => Command::Status,
-            PLATFORM_LOGIN_LOGOUT => Command::Logout,
+            AUTH_LOGIN | PLATFORM_LOGIN_LOGIN => Command::Login,
+            AUTH_STATUS | PLATFORM_LOGIN_STATUS => Command::Status,
+            AUTH_LOGOUT | PLATFORM_LOGIN_LOGOUT => Command::Logout,
             _ => return Err(ArgumentError("unknown platform login command".into())),
         };
         let path = |name| match intent.options.get(name) {
             Some(OptionValue::Text(value)) if !value.is_empty() => Some(PathBuf::from(value)),
             _ => None,
         };
-        let data_dir =
-            path("data-dir").ok_or_else(|| ArgumentError("--data-dir requires a path".into()))?;
+        let data_dir = path("data-dir");
+        let legacy = matches!(
+            intent.id.as_str(),
+            PLATFORM_LOGIN_LOGIN | PLATFORM_LOGIN_STATUS | PLATFORM_LOGIN_LOGOUT
+        );
+        if data_dir.is_none() && (legacy || intent.options.contains_key("data-dir")) {
+            return Err(ArgumentError("--data-dir requires a path".into()));
+        }
         let profile = path("profile");
         if profile.is_none() && intent.options.contains_key("profile") {
             return Err(ArgumentError("--profile requires a path".into()));
@@ -124,8 +135,11 @@ async fn run(
         data_dir,
         profile,
     } = invocation;
-    let (profile, data_dir, lock) = tokio::task::spawn_blocking(move || {
-        let data_dir = std::path::absolute(data_dir)?;
+    let (mut policy, probe_timeout, data_dir, lock) = tokio::task::spawn_blocking(move || {
+        let data_dir = match data_dir {
+            Some(data_dir) => std::path::absolute(data_dir)?,
+            None => super::resident_data_dir::default_data_dir()?,
+        };
         let lock = lock_data_dir(&data_dir).map_err(|error| {
             if error.kind() == io::ErrorKind::WouldBlock {
                 io::Error::new(
@@ -136,32 +150,47 @@ async fn run(
                 error
             }
         })?;
-        let profile = match profile {
-            Some(path) => {
+        let explicit_profile = profile
+            .map(|path| {
                 Profile::from_yaml("platform login profile", &std::fs::read_to_string(path)?)
-                    .map_err(io::Error::other)?
-            }
-            None => Profile::default(),
-        };
-        Ok::<_, io::Error>((profile, data_dir, Arc::new(lock)))
+                    .map_err(io::Error::other)
+            })
+            .transpose()?;
+        let policy = resolve_platform_login_policy(
+            &data_dir,
+            explicit_profile
+                .as_ref()
+                .map(|profile| &profile.security.platform_login),
+        )?;
+        let probe_timeout = Duration::from_secs(
+            explicit_profile
+                .unwrap_or_default()
+                .runtime
+                .health_probe_deadline_seconds,
+        );
+        Ok::<_, io::Error>((policy, probe_timeout, data_dir, Arc::new(lock)))
     })
     .await
     .map_err(io::Error::other)??;
-    let mut policy = profile.security.platform_login;
     // Local status and logout remain available if the selected backend is offline.
     if !matches!(command, Command::Login) {
         policy.mode = PlatformLoginMode::Optional;
     }
+    let commands = PlatformLoginCommandBinding::default();
     let mount = mount_platform_login(
         root,
         &data_dir,
         lock,
         &policy,
-        Duration::from_secs(profile.runtime.health_probe_deadline_seconds),
+        probe_timeout,
         composition,
+        Some(commands.clone()),
     )
     .await?;
-    let result = execute(command, &mount.service(), interrupted).await;
+    let result = match commands.client(root) {
+        Ok(client) => execute(command, &client, interrupted).await,
+        Err(error) => Err(io::Error::other(error)),
+    };
     let closed = mount.close().await;
     match (result, closed) {
         (Err(error), _) | (Ok(_), Err(error)) => Err(error),
@@ -171,14 +200,22 @@ async fn run(
 
 async fn execute(
     command: Command,
-    login: &PlatformLoginService,
+    login: &PlatformLoginCommandClient,
     interrupted: watch::Receiver<bool>,
 ) -> io::Result<CommandResult> {
-    let scope = LoginScope::global();
     match command {
-        Command::Login => await_login(login, &scope, interrupted).await,
+        Command::Login => await_login(login, interrupted).await,
         Command::Status => {
-            let status = login.status(&scope).await.map_err(io::Error::other)?;
+            let Response::Status(status) = login
+                .request(Request::Status)
+                .await
+                .map_err(io::Error::other)?
+            else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "unexpected platform login response",
+                ));
+            };
             let display = match &status.session {
                 Some(session) => format!(
                     "Signed in as {}",
@@ -196,7 +233,16 @@ async fn execute(
             ))
         }
         Command::Logout => {
-            let result = login.logout(&scope).await.map_err(io::Error::other)?;
+            let Response::Logout(result) = login
+                .request(Request::Logout)
+                .await
+                .map_err(io::Error::other)?
+            else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "unexpected platform login response",
+                ));
+            };
             let remote = match result.remote {
                 RemoteRevocation::Revoked => "revoked",
                 RemoteRevocation::Skipped => "skipped",
@@ -211,16 +257,15 @@ async fn execute(
 }
 
 async fn await_login(
-    login: &PlatformLoginService,
-    scope: &LoginScope,
+    login: &PlatformLoginCommandClient,
     mut interrupted: watch::Receiver<bool>,
 ) -> io::Result<CommandResult> {
-    let caller = LoginCaller::new("local-cli").map_err(io::Error::other)?;
-    let mut progress = tokio::select! {
-        biased;
-        _ = wait_for_interrupt(&mut interrupted) => LoginProgress::Terminal(LoginTerminal::Cancelled),
-        result = login.begin(&caller, scope) => result.map_err(io::Error::other)?,
-    };
+    let mut progress = begin_with_interrupt(
+        login_progress(login, Request::Begin),
+        |attempt| login_progress(login, Request::Cancel(attempt)),
+        &mut interrupted,
+    )
+    .await?;
     let mut shown = false;
     loop {
         match progress {
@@ -234,22 +279,23 @@ async fn await_login(
                         interaction.user_code.as_deref(),
                     );
                     if let Err(error) = result {
-                        let _ = login.cancel(&caller, scope, &attempt_id).await;
+                        let _ =
+                            resolve_interrupted(login_progress(login, Request::Cancel(attempt_id)))
+                                .await;
                         return Err(error);
                     }
                     shown = true;
                 }
                 let poll = async {
                     tokio::time::sleep(interaction.poll_interval.min(interaction.expires_in)).await;
-                    login
-                        .poll(&caller, scope, &attempt_id)
+                    login_progress(login, Request::Poll(attempt_id))
                         .await
                         .map_err(io::Error::other)
                 };
                 progress = tokio::select! {
                     biased;
                     _ = wait_for_interrupt(&mut interrupted) => {
-                        resolve_interrupted(login.cancel(&caller, scope, &attempt_id)).await
+                        resolve_interrupted(login_progress(login, Request::Cancel(attempt_id))).await?
                     }
                     result = poll => result?,
                 };
@@ -276,19 +322,75 @@ async fn await_login(
     }
 }
 
+async fn login_progress(
+    login: &PlatformLoginCommandClient,
+    request: Request,
+) -> Result<LoginProgress, LoginError> {
+    match login.request(request).await? {
+        Response::Progress(progress) => Ok(progress),
+        _ => Err(LoginError::InvalidInput),
+    }
+}
+
 async fn wait_for_interrupt(interrupted: &mut watch::Receiver<bool>) {
     let _ = interrupted.wait_for(|value| *value).await;
 }
 
+async fn begin_with_interrupt<F>(
+    begin: impl Future<Output = Result<LoginProgress, LoginError>>,
+    cancel: impl FnOnce(AttemptId) -> F,
+    interrupted: &mut watch::Receiver<bool>,
+) -> io::Result<LoginProgress>
+where
+    F: Future<Output = Result<LoginProgress, LoginError>>,
+{
+    if *interrupted.borrow() {
+        return Ok(LoginProgress::Terminal(LoginTerminal::Cancelled));
+    }
+    tokio::pin!(begin);
+    let completed = tokio::select! {
+        biased;
+        result = &mut begin => Some(result),
+        _ = wait_for_interrupt(interrupted) => None,
+    };
+    let completed = match completed {
+        Some(result) if !*interrupted.borrow() => return result.map_err(io::Error::other),
+        other => other,
+    };
+    // A successful begin may already be committing a credential on the
+    // blocking worker. Keep its result during the existing signal grace.
+    let settle = async {
+        let progress = match completed {
+            Some(result) => result?,
+            None => begin.await?,
+        };
+        match progress {
+            LoginProgress::AwaitingUser { attempt_id, .. } => cancel(attempt_id).await,
+            known => Ok(known),
+        }
+    };
+    tokio::time::timeout(PROVIDER_CANCEL_GRACE, settle)
+        .await
+        .map_err(|_| interrupted_outcome_unknown())?
+        .map_err(io::Error::other)
+}
+
 async fn resolve_interrupted(
     cancellation: impl Future<Output = Result<LoginProgress, LoginError>>,
-) -> LoginProgress {
+) -> io::Result<LoginProgress> {
     match tokio::time::timeout(PROVIDER_CANCEL_GRACE, cancellation).await {
         Ok(Ok(progress @ (LoginProgress::Authenticated(_) | LoginProgress::Terminal(_)))) => {
-            progress
+            Ok(progress)
         }
-        _ => LoginProgress::Terminal(LoginTerminal::Cancelled),
+        _ => Err(interrupted_outcome_unknown()),
     }
+}
+
+fn interrupted_outcome_unknown() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::Interrupted,
+        "platform login outcome is unknown. Check auth status.",
+    )
 }
 
 fn write_pending(url: &str, code: Option<&str>) -> io::Result<()> {

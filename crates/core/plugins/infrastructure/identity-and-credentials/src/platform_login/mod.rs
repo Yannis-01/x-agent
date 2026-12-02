@@ -6,10 +6,12 @@ mod store;
 
 use attempts::{AttemptBinding, Attempts, PollClaim};
 use cordis_plugin_sdk::{GenerationCancellation, ServiceLease};
+use core_contracts::config::{PlatformLoginMode, PlatformLoginProfile};
 use core_contracts::platform_login::{
     AttemptId, LoginCaller, LoginError, LoginProgress, LoginProviderManifest, LoginScope,
-    LoginSession, LoginStatus, LoginTerminal, LogoutOutcome, PlatformLoginStorageKey,
-    ProviderBegin, ProviderPoll, RefreshReason, RemoteRevocation, VerifiedLogin,
+    LoginSession, LoginStatus, LoginTerminal, LogoutOutcome, PlatformAccountKey,
+    PlatformLoginStorageKey, ProviderBegin, ProviderPoll, RefreshReason, RemoteRevocation,
+    VerifiedLogin,
 };
 use core_services::{
     LoginFuture, LoginProviderService, PlatformAccountSnapshot, PlatformAccountView,
@@ -36,7 +38,8 @@ pub(crate) type ProviderLookup =
 #[derive(Clone)]
 pub(crate) struct PlatformLoginCoordinator {
     state: Arc<Mutex<State>>,
-    store: Arc<Store>,
+    store: Result<Arc<Store>, LoginError>,
+    expected_provider_id: Option<Arc<str>>,
     profile: watch::Sender<Arc<PlatformAccountSnapshot>>,
     lookup: Arc<ProviderLookup>,
     cancellation: GenerationCancellation,
@@ -57,9 +60,20 @@ impl PlatformLoginCoordinator {
         cancellation: GenerationCancellation,
         instance_lock: Arc<File>,
         key: Option<Arc<PlatformLoginStorageKey>>,
+        policy: &PlatformLoginProfile,
     ) -> Result<Arc<Self>, LoginError> {
-        let (store, index) = Store::open(directory, key)?;
-        let profile = watch::channel(Arc::new(index.public_snapshot())).0;
+        let (store, index) = match Store::open(directory, key) {
+            Ok((store, index)) => (Ok(Arc::new(store)), index),
+            Err(error) if policy.mode == PlatformLoginMode::Optional => {
+                (Err(error), Index::default())
+            }
+            Err(error) => return Err(error),
+        };
+        let expected_provider_id = policy.expected_provider_id.as_deref();
+        let snapshot = index.public_snapshot(|session| {
+            matches_account_binding(&session.account.key, expected_provider_id, None)
+        });
+        let profile = watch::channel(Arc::new(snapshot)).0;
         Ok(Arc::new(Self {
             state: Arc::new(Mutex::new(State {
                 index,
@@ -67,7 +81,8 @@ impl PlatformLoginCoordinator {
                 retired_through: 0,
                 refreshes: BTreeMap::new(),
             })),
-            store: Arc::new(store),
+            store,
+            expected_provider_id: expected_provider_id.map(Arc::from),
             profile,
             lookup,
             cancellation,
@@ -94,6 +109,7 @@ impl PlatformLoginCoordinator {
         if let Some(generation) = generation {
             state.retire(generation);
         }
+        self.publish_snapshot(&state);
         Ok(result)
     }
 
@@ -101,6 +117,11 @@ impl PlatformLoginCoordinator {
         (!self.cancellation.is_cancelled())
             .then_some(())
             .ok_or(LoginError::ProviderUnavailable)
+    }
+
+    fn usable_store(&self) -> Result<&Store, LoginError> {
+        self.require_active()?;
+        self.store.as_deref().map_err(|error| *error)
     }
 
     fn provider(&self) -> Result<ServiceLease<LoginProviderService>, LoginError> {
@@ -113,6 +134,7 @@ impl PlatformLoginCoordinator {
         caller: &LoginCaller,
         scope: &LoginScope,
     ) -> Result<LoginProgress, LoginError> {
+        self.usable_store()?;
         let (attempt, generation, manifest, provider) = {
             let mut state = self.state.lock().await;
             let provider = self.provider()?;
@@ -165,7 +187,7 @@ impl PlatformLoginCoordinator {
         scope: &LoginScope,
         id: &AttemptId,
     ) -> Result<LoginProgress, LoginError> {
-        self.require_active()?;
+        self.usable_store()?;
         let (generation, claim) = {
             let mut state = self.state.lock().await;
             let attempt = state.attempts.lookup_for_caller(caller, scope, id)?;
@@ -207,7 +229,7 @@ impl PlatformLoginCoordinator {
         scope: &LoginScope,
         id: &AttemptId,
     ) -> Result<LoginProgress, LoginError> {
-        self.require_active()?;
+        self.usable_store()?;
         let (generation, progress, remote) = {
             let mut state = self.state.lock().await;
             let attempt = state.attempts.lookup_for_caller(caller, scope, id)?;
@@ -285,22 +307,22 @@ impl PlatformLoginCoordinator {
     }
 
     async fn status_inner(&self, scope: &LoginScope) -> Result<LoginStatus, LoginError> {
-        self.require_active()?;
+        self.usable_store()?;
         let state = self.state.lock().await;
-        let provider_available = self
-            .provider()
-            .ok()
-            .is_some_and(|provider| state.require_provider(provider.generation()).is_ok());
+        let manifest = self.current_manifest(&state);
         let now = now()?;
         let session = state
             .index
             .scopes
             .get(scope)
             .and_then(|entry| entry.session.as_ref())
-            .filter(|session| session.snapshot.expires_at > now)
+            .filter(|session| {
+                session.snapshot.expires_at > now
+                    && self.matches_binding(&session.snapshot, manifest.as_ref())
+            })
             .map(|session| session.snapshot.clone());
         Ok(LoginStatus {
-            provider_available,
+            provider_available: manifest.is_some(),
             session,
         })
     }
@@ -366,7 +388,7 @@ impl PlatformLoginCoordinator {
         &self,
         transition: impl FnOnce(&Self, &mut State) -> Result<T, LoginError> + Send + 'static,
     ) -> Result<T, LoginError> {
-        self.require_active()?;
+        self.usable_store()?;
         let coordinator = self.clone();
         let mut state = self.state.clone().lock_owned().await;
         let lock = self
@@ -385,13 +407,44 @@ impl PlatformLoginCoordinator {
 
     fn seal(&self, index: &mut Index) -> Result<(), LoginError> {
         index.operation = random_bytes()?;
-        self.store.commit(index)
+        self.usable_store()?.commit(index)
     }
 
     fn publish(&self, state: &mut State, index: Index) {
-        let snapshot = Arc::new(index.public_snapshot());
         state.index = index;
-        self.profile.send_replace(snapshot);
+        self.publish_snapshot(state);
+    }
+
+    fn current_manifest(&self, state: &State) -> Option<LoginProviderManifest> {
+        let provider = self.provider().ok()?;
+        state.require_provider(provider.generation()).ok()?;
+        Some(provider.call(|service| service.provider().manifest().clone()))
+    }
+
+    fn matches_binding(
+        &self,
+        session: &LoginSession,
+        manifest: Option<&LoginProviderManifest>,
+    ) -> bool {
+        matches_account_binding(
+            &session.account.key,
+            self.expected_provider_id.as_deref(),
+            manifest,
+        )
+    }
+
+    fn publish_snapshot(&self, state: &State) {
+        let manifest = self.current_manifest(state);
+        let snapshot = state
+            .index
+            .public_snapshot(|session| self.matches_binding(session, manifest.as_ref()));
+        self.profile.send_if_modified(|previous| {
+            if previous.as_ref() == &snapshot {
+                return false;
+            }
+            *previous = Arc::new(snapshot);
+            true
+        });
     }
 }
 
@@ -494,6 +547,15 @@ fn matches_manifest(
     key: &core_contracts::platform_login::PlatformAccountKey,
 ) -> bool {
     key.provider_id == manifest.provider_id && key.authority == manifest.authority
+}
+
+fn matches_account_binding(
+    key: &PlatformAccountKey,
+    expected_provider_id: Option<&str>,
+    manifest: Option<&LoginProviderManifest>,
+) -> bool {
+    expected_provider_id.is_none_or(|expected| key.provider_id == expected)
+        && manifest.is_none_or(|manifest| matches_manifest(manifest, key))
 }
 
 fn validate_verified(

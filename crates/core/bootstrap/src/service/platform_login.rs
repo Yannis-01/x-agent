@@ -1,14 +1,16 @@
 //! Trusted adapter binding shared by the standard server and the offline command.
 
 use super::LocalService;
+pub(crate) use super::hot_profile::resolve_platform_login_policy;
 use codeagent_plugin_identity_and_credentials::{
-    Activation, Factory, LoginProviderLease, LoginProviderPluginConfig, PlatformLoginControl,
-    PlatformLoginPlugin, PlatformLoginPluginConfig,
+    Activation, Factory, LoginProviderLease, LoginProviderPluginConfig,
+    PlatformLoginCommandBinding, PlatformLoginControl, PlatformLoginPlugin,
+    PlatformLoginPluginConfig,
 };
 use cordis_rs::{Context, FiberState, sdk::ServiceSlot};
 use core_contracts::{
     config::{PlatformLoginMode, PlatformLoginProfile},
-    platform_login::{LoginError, PlatformLoginStorageKey},
+    platform_login::{LoginError, LoginScope, PlatformLoginStorageKey},
 };
 use core_services::{LoginProvider, LoginProviderService, PlatformLoginService};
 use std::{fs::File, io, path::Path, sync::Arc, time::Duration};
@@ -54,6 +56,11 @@ impl PlatformLoginMount {
     }
 
     async fn install(&mut self, provider: Arc<dyn LoginProvider>) -> io::Result<()> {
+        // An optional facade can remain mounted to report a protected-store failure.
+        self.service
+            .status(&LoginScope::global())
+            .await
+            .map_err(io::Error::other)?;
         self.issued_generation = self
             .issued_generation
             .checked_add(1)
@@ -147,6 +154,7 @@ pub(crate) async fn mount_platform_login(
     policy: &PlatformLoginProfile,
     probe_timeout: Duration,
     composition: TrustedCoreComposition,
+    commands: Option<PlatformLoginCommandBinding>,
 ) -> io::Result<PlatformLoginMount> {
     let slot = ServiceSlot::new(root.clone());
     let source = slot.clone();
@@ -159,7 +167,9 @@ pub(crate) async fn mount_platform_login(
         instance_lock,
         composition.storage_key,
         control.clone(),
-    );
+    )
+    .with_profile(policy.clone())
+    .with_commands(commands);
     let activation = Factory.activate(root, PlatformLoginPlugin, config).await?;
     let service = match active_facade(root, &activation) {
         Ok(service) => service,

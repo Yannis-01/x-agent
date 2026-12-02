@@ -11,10 +11,15 @@ use std::{convert::Infallible, fs::File, io, sync::Arc};
 
 mod login_provider;
 mod platform_login;
+mod platform_login_events;
 
 pub use login_provider::{LoginProviderPlugin, LoginProviderPluginConfig};
 pub use platform_login::{
     LoginProviderLease, PlatformLoginControl, PlatformLoginPlugin, PlatformLoginPluginConfig,
+};
+pub use platform_login_events::{
+    PlatformLoginCommand, PlatformLoginCommandBinding, PlatformLoginCommandClient,
+    PlatformLoginCommandResult,
 };
 
 pub struct DeviceCredentialsPlugin;

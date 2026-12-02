@@ -33,6 +33,8 @@ mod plugin_trust;
 mod product_releases;
 #[path = "cli/resident.rs"]
 mod resident;
+#[path = "../../../../clients/agent-client-sdk/rust/src/resident/data_dir.rs"]
+mod resident_data_dir;
 #[path = "cli/revoke_plugin.rs"]
 mod revoke_plugin;
 #[path = "cli/sdk_serve.rs"]
@@ -843,7 +845,7 @@ fn command_version<'a>(first: Option<&OsString>, version: Option<&'a str>) -> Op
     if !is_legacy_startup(first) {
         return version.or_else(|| {
             let first = first.to_str()?;
-            (matches!(first, "platform-login" | "--output-format")
+            (matches!(first, "auth" | "platform-login" | "--output-format")
                 || first.starts_with("--output-format="))
             .then_some(crate::PRODUCT_VERSION)
         });

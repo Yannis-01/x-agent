@@ -64,13 +64,17 @@ fn deserialize_secret<'de, D: serde::Deserializer<'de>>(
 }
 
 impl Index {
-    pub fn public_snapshot(&self) -> PlatformAccountSnapshot {
+    pub fn public_snapshot(
+        &self,
+        include: impl Fn(&LoginSession) -> bool,
+    ) -> PlatformAccountSnapshot {
         self.scopes
             .iter()
             .filter_map(|(scope, entry)| {
                 entry
                     .session
                     .as_ref()
+                    .filter(|session| include(&session.snapshot))
                     .map(|s| (scope.clone(), s.snapshot.clone()))
             })
             .collect()

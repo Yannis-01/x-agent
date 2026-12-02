@@ -25,7 +25,7 @@ use std::{
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
-    sync::oneshot,
+    sync::{Notify, oneshot},
 };
 
 fn loopback() -> SocketAddr {
@@ -62,9 +62,18 @@ struct FakeProvider {
     readiness: Result<LoginProviderReadiness, LoginError>,
     hangs: bool,
     cancellation: Option<(PathBuf, Duration)>,
+    poll_gate: Option<Arc<PollGate>>,
+    #[cfg(unix)]
+    interrupt_on_verified_begin: bool,
     probes: AtomicUsize,
     begins: AtomicUsize,
     synthetic_subject: &'static str,
+}
+
+#[derive(Default)]
+struct PollGate {
+    entered: Notify,
+    release: Notify,
 }
 
 impl FakeProvider {
@@ -82,6 +91,9 @@ impl FakeProvider {
             readiness: Ok(LoginProviderReadiness::Ready),
             hangs: false,
             cancellation: None,
+            poll_gate: None,
+            #[cfg(unix)]
+            interrupt_on_verified_begin: false,
             probes: AtomicUsize::new(0),
             begins: AtomicUsize::new(0),
             synthetic_subject,
@@ -122,6 +134,20 @@ impl LoginProvider for FakeProvider {
 
     fn begin<'a>(&'a self, _: &'a LoginScope) -> LoginFuture<'a, ProviderBegin> {
         self.begins.fetch_add(1, Ordering::SeqCst);
+        #[cfg(unix)]
+        if self.interrupt_on_verified_begin {
+            return Box::pin(async {
+                let signaled = std::process::Command::new("kill")
+                    .args(["-INT", &std::process::id().to_string()])
+                    .status()
+                    .unwrap();
+                assert!(signaled.success());
+                // Let the CLI receive the signal while the already started
+                // begin still has no result or exposed attempt identifier.
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                Ok(ProviderBegin::Authenticated(self.verified()))
+            });
+        }
         Box::pin(ready(Ok(ProviderBegin::Pending {
             attempt: LoginSecret::new(FIXTURE_ATTEMPT.into()).unwrap(),
             interaction: LoginInteraction {
@@ -140,7 +166,13 @@ impl LoginProvider for FakeProvider {
                 retry_after: Duration::from_millis(25),
             })));
         }
-        Box::pin(ready(Ok(ProviderPoll::Authenticated(self.verified()))))
+        Box::pin(async {
+            if let Some(gate) = &self.poll_gate {
+                gate.entered.notify_one();
+                gate.release.notified().await;
+            }
+            Ok(ProviderPoll::Authenticated(self.verified()))
+        })
     }
 
     fn cancel<'a>(&'a self, _: &'a LoginSecret) -> LoginFuture<'a, ()> {
@@ -171,7 +203,15 @@ impl LoginProvider for FakeProvider {
 
 fn composition(provider: Arc<FakeProvider>) -> TrustedCoreComposition {
     TrustedCoreComposition::with_login_provider(provider)
-        .with_platform_login_storage_key(PlatformLoginStorageKey::new([19; 32]).unwrap())
+        .with_platform_login_storage_key(storage_key())
+}
+
+fn empty_composition() -> TrustedCoreComposition {
+    TrustedCoreComposition::default().with_platform_login_storage_key(storage_key())
+}
+
+fn storage_key() -> PlatformLoginStorageKey {
+    PlatformLoginStorageKey::new([19; 32]).unwrap()
 }
 
 fn required_profile() -> Profile {
@@ -377,6 +417,187 @@ async fn sdv_same_facade_observes_replaced_provider() {
     fresh.serve_until(ready(())).await.unwrap();
 }
 
+/// SDV for candidate failure and an outgoing poll that finishes after the slot changes.
+#[tokio::test]
+async fn sdv_provider_replacement_fences_old_poll_and_cli_uses_new_provider() {
+    let directory = tempfile::tempdir().unwrap();
+    let gate = Arc::new(PollGate::default());
+    let mut first = FakeProvider::new("fixture-a", "test-a");
+    first.poll_gate = Some(gate.clone());
+    let first = Arc::new(first);
+    let mut service = open(
+        directory.path(),
+        &Profile::default(),
+        composition(first.clone()),
+    )
+    .await
+    .unwrap();
+    let facade = service.platform_login().unwrap();
+    let scope = LoginScope::global();
+    let caller = LoginCaller::new("terminal").unwrap();
+    let mut rejected = FakeProvider::new("unavailable", "rejected");
+    rejected.readiness = Ok(LoginProviderReadiness::Unavailable);
+    assert!(
+        service
+            .replace_platform_login_provider(Some(Arc::new(rejected)))
+            .await
+            .is_err()
+    );
+    assert!(facade.status(&scope).await.unwrap().provider_available);
+
+    let LoginProgress::AwaitingUser {
+        attempt_id,
+        interaction,
+    } = facade.begin(&caller, &scope).await.unwrap()
+    else {
+        panic!("the original provider no longer handles login after candidate failure");
+    };
+    let poll_facade = facade.clone();
+    let outgoing = tokio::spawn(async move {
+        tokio::time::sleep(interaction.poll_interval).await;
+        poll_facade
+            .poll(&caller, &LoginScope::global(), &attempt_id)
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(2), gate.entered.notified())
+        .await
+        .unwrap();
+    let second = Arc::new(FakeProvider::new("fixture-b", "test-b"));
+    service
+        .replace_platform_login_provider(Some(second))
+        .await
+        .unwrap();
+    assert_eq!(complete(&facade).await, "test-b");
+    gate.release.notify_one();
+    assert_eq!(outgoing.await.unwrap(), Err(LoginError::StaleResult));
+    let session = facade.status(&scope).await.unwrap().session.unwrap();
+    assert_eq!(session.account.key.subject, "test-b");
+    assert_eq!(session.login_version, 1);
+    assert_eq!(first.begins.load(Ordering::SeqCst), 1);
+    service.serve_until(ready(())).await.unwrap();
+
+    for (command, login_version) in [("status", 1_u64), ("login", 2_u64), ("status", 2_u64)] {
+        let output = fixture_cli(directory.path(), command)
+            .env("CORE_PLATFORM_LOGIN_TEST_PROVIDER", "replacement")
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let envelope = json_lines(&output.stdout).pop().unwrap();
+        assert_eq!(envelope["command_id"], format!("auth.{command}"));
+        assert_eq!(envelope["data"]["session"]["login_version"], login_version);
+        assert_eq!(
+            envelope["data"]["session"]["account"]["key"]["provider_id"],
+            "fixture-b"
+        );
+        assert_eq!(
+            envelope["data"]["session"]["account"]["key"]["subject"],
+            "test-b"
+        );
+    }
+}
+
+/// SDV for credential corruption with optional and required startup profiles.
+#[tokio::test]
+async fn sdv_optional_credential_storage_failure_is_isolated() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("platform-login.v1.sealed");
+    let corrupt = b"sealed fixture with an invalid header";
+    std::fs::write(&path, corrupt).unwrap();
+    let provider = Arc::new(FakeProvider::new("fixture", "test-user"));
+    let optional = open(
+        directory.path(),
+        &Profile::default(),
+        composition(provider.clone()),
+    )
+    .await
+    .unwrap();
+    let facade = optional.platform_login().unwrap();
+    let scope = LoginScope::global();
+    assert!(optional.device_credentials().is_some());
+    assert_eq!(facade.status(&scope).await, Err(LoginError::Storage));
+    assert_eq!(
+        facade
+            .begin(&LoginCaller::new("storage-test").unwrap(), &scope)
+            .await,
+        Err(LoginError::Storage)
+    );
+    assert_eq!(facade.logout(&scope).await, Err(LoginError::Storage));
+    assert_eq!(provider.probes.load(Ordering::SeqCst), 0);
+    assert_eq!(provider.begins.load(Ordering::SeqCst), 0);
+    optional.serve_until(ready(())).await.unwrap();
+    assert!(
+        open(directory.path(), &required_profile(), composition(provider))
+            .await
+            .is_err()
+    );
+    assert_eq!(std::fs::read(path).unwrap(), corrupt);
+}
+
+/// SDV for local status with no provider, a pinned provider, and an active authority.
+#[tokio::test]
+async fn sdv_provider_binding_limits_offline_and_active_status() {
+    let directory = tempfile::tempdir().unwrap();
+    let original = Arc::new(FakeProvider::new("feishu", "original-user"));
+    let scope = LoginScope::global();
+    let mut service = open(
+        directory.path(),
+        &Profile::default(),
+        composition(original.clone()),
+    )
+    .await
+    .unwrap();
+    let facade = service.platform_login().unwrap();
+    assert_eq!(complete(&facade).await, "original-user");
+    let mut new_authority = FakeProvider::new("feishu", "different-authority-user");
+    new_authority.manifest.authority = "https://intranet.example.invalid".into();
+    service
+        .replace_platform_login_provider(Some(Arc::new(new_authority)))
+        .await
+        .unwrap();
+    let selected = facade.status(&scope).await.unwrap();
+    assert!(selected.provider_available);
+    assert!(selected.session.is_none());
+    service.replace_platform_login_provider(None).await.unwrap();
+    let offline = facade.status(&scope).await.unwrap();
+    assert!(!offline.provider_available);
+    assert_eq!(
+        offline.session.unwrap().account.key.subject,
+        "original-user"
+    );
+    service.serve_until(ready(())).await.unwrap();
+
+    let restored = open(directory.path(), &Profile::default(), composition(original))
+        .await
+        .unwrap();
+    let status = restored
+        .platform_login()
+        .unwrap()
+        .status(&scope)
+        .await
+        .unwrap();
+    assert!(status.provider_available);
+    assert_eq!(status.session.unwrap().account.key.subject, "original-user");
+    restored.serve_until(ready(())).await.unwrap();
+
+    let policy = Profile::from_yaml(
+        "pinned offline provider",
+        "security:\n  platform_login:\n    expected_provider_id: intranet\n",
+    )
+    .unwrap();
+    let pinned = open(directory.path(), &policy, empty_composition())
+        .await
+        .unwrap();
+    let status = pinned
+        .platform_login()
+        .unwrap()
+        .status(&scope)
+        .await
+        .unwrap();
+    assert!(!status.provider_available);
+    assert!(status.session.is_none());
+    pinned.serve_until(ready(())).await.unwrap();
+}
+
 /// SDV for the readiness boundary.
 /// # Brief
 /// Open a required provider and observe probe success without authorizing a user.
@@ -463,7 +684,7 @@ fn sdv_fake_provider_completes_native_cli_roundtrip() {
         assert_eq!(envelopes.len(), 1);
         let result = envelopes.into_iter().next().unwrap();
         assert_eq!(result["ok"], true);
-        assert_eq!(result["command_id"], format!("platform-login.{command}"));
+        assert_eq!(result["command_id"], format!("auth.{command}"));
         (result["data"].clone(), json_lines(&child.stderr))
     };
     let (login, progress) = execute("login");
@@ -475,11 +696,127 @@ fn sdv_fake_provider_completes_native_cli_roundtrip() {
     assert_eq!(login["session"]["account"]["key"]["subject"], "cli-user");
     let (status, _) = execute("status");
     assert_eq!(status["session"]["account"]["key"]["subject"], "cli-user");
+    let alias = fixture_cli(directory.path(), "status")
+        .env("CORE_PLATFORM_LOGIN_TEST_GROUP", "platform-login")
+        .output()
+        .unwrap();
+    assert!(alias.status.success());
+    let alias = json_lines(&alias.stdout).pop().unwrap();
+    assert_eq!(alias["command_id"], "platform-login.status");
+    assert_eq!(alias["data"], status);
     let (logout, _) = execute("logout");
     assert_eq!(logout["status"], "logged_out");
     assert_eq!(logout["remote"], "revoked");
     assert_eq!(logout["had_session"], true);
     assert!(execute("status").0["session"].is_null());
+}
+
+/// SDV for a real CLI process with no trusted provider bound.
+#[test]
+fn sdv_auth_login_without_provider_leaves_public_status_signed_out() {
+    let directory = tempfile::tempdir().unwrap();
+    let execute = |verb| {
+        fixture_cli(directory.path(), verb)
+            .env("CORE_PLATFORM_LOGIN_TEST_PROVIDER", "none")
+            .output()
+            .unwrap()
+    };
+    let failed = execute("login");
+    assert_ne!(failed.status.code(), Some(0));
+    assert!(!String::from_utf8_lossy(&failed.stderr).contains(VERIFICATION_URL));
+    let failure = json_lines(&failed.stdout).pop().unwrap();
+    assert_eq!(
+        failure["error"]["message"],
+        "platform login provider unavailable"
+    );
+    let status = execute("status");
+    assert!(status.status.success());
+    let status = json_lines(&status.stdout).pop().unwrap();
+    assert_eq!(status["command_id"], "auth.status");
+    assert_eq!(
+        status["data"],
+        serde_json::json!({"provider_available": false, "session": null})
+    );
+    assert!(!directory.path().join("platform-login.v1.sealed").exists());
+    assert!(!directory.path().join("db").exists());
+}
+
+/// SDV for login policy shared by the server and one-shot CLI in the same data directory.
+#[tokio::test]
+async fn sdv_auth_cli_honors_persisted_provider_pin() {
+    use codeagent_plugin_session_management::storage::SqliteStore;
+
+    let directory = tempfile::tempdir().unwrap();
+    let provider = Arc::new(FakeProvider::new("fixture", "pinned-account"));
+    let service = open(directory.path(), &required_profile(), composition(provider))
+        .await
+        .unwrap();
+    let facade = service.platform_login().unwrap();
+    assert_eq!(complete(&facade).await, "pinned-account");
+    service.serve_until(ready(())).await.unwrap();
+
+    let snapshot_path = directory.path().join("db/codeagent.sqlite");
+    let active = SqliteStore::read_existing_active_profile(&snapshot_path)
+        .unwrap()
+        .unwrap();
+    let sealed_path = directory.path().join("platform-login.v1.sealed");
+    let committed = std::fs::read(&sealed_path).unwrap();
+    let invoke = |verb| {
+        let mut child = fixture_cli(directory.path(), verb);
+        child.env("CORE_PLATFORM_LOGIN_TEST_PROVIDER", "replacement");
+        child
+    };
+
+    let without_override = invoke("login").output().unwrap();
+    assert_eq!(without_override.status.code(), Some(2));
+    let failure = json_lines(&without_override.stdout).pop().unwrap();
+    assert!(
+        failure["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("provider contract rejected")
+    );
+    assert!(!String::from_utf8_lossy(&without_override.stderr).contains(VERIFICATION_URL));
+
+    let proposed = directory.path().join("cli-profile.yaml");
+    for (yaml, field) in [
+        (
+            "security:\n  platform_login:\n    mode: optional\n    expected_provider_id: fixture\n",
+            "security.platform_login.mode",
+        ),
+        (
+            "security:\n  platform_login:\n    mode: required\n    expected_provider_id: fixture-b\n",
+            "security.platform_login.expected_provider_id",
+        ),
+    ] {
+        std::fs::write(&proposed, yaml).unwrap();
+        let weaker = invoke("login")
+            .env("CORE_PLATFORM_LOGIN_TEST_PROFILE", &proposed)
+            .output()
+            .unwrap();
+        assert_eq!(weaker.status.code(), Some(2));
+        let failure = json_lines(&weaker.stdout).pop().unwrap();
+        assert!(
+            failure["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains(field)
+        );
+        assert!(!String::from_utf8_lossy(&weaker.stderr).contains(VERIFICATION_URL));
+    }
+
+    let status = invoke("status").output().unwrap();
+    assert!(status.status.success());
+    let status = json_lines(&status.stdout).pop().unwrap();
+    assert_eq!(status["data"]["provider_available"], false);
+    let account = &status["data"]["session"]["account"]["key"];
+    assert_eq!(account["provider_id"], "fixture");
+    assert_eq!(account["subject"], "pinned-account");
+    assert_eq!(
+        SqliteStore::read_existing_active_profile(&snapshot_path).unwrap(),
+        Some(active)
+    );
+    assert_eq!(std::fs::read(sealed_path).unwrap(), committed);
 }
 
 fn invoke_cli(directory: &Path, command: &str) -> std::process::Output {
@@ -515,23 +852,37 @@ async fn fixture_platform_login_cli() {
         return;
     };
     let dir = std::env::var_os("CORE_PLATFORM_LOGIN_TEST_DIRECTORY").unwrap();
-    let mut provider = FakeProvider::new("fixture", "cli-user");
+    let choice = std::env::var("CORE_PLATFORM_LOGIN_TEST_PROVIDER").unwrap_or_default();
+    let mut provider = match choice.as_str() {
+        "replacement" => FakeProvider::new("fixture-b", "test-b"),
+        _ => FakeProvider::new("fixture", "cli-user"),
+    };
+    #[cfg(unix)]
+    {
+        provider.interrupt_on_verified_begin = choice == "instant-interrupt";
+    }
     if let Ok(delay) = std::env::var("CORE_PLATFORM_LOGIN_TEST_INTERRUPT_DELAY") {
         provider.cancellation = Some((
             Path::new(&dir).join("cancelled.fixture"),
             Duration::from_millis(delay.parse().unwrap()),
         ));
     }
-    let args = [
+    let mut args = vec![
         OsString::from("--output-format=json"),
-        OsString::from("platform-login"),
+        std::env::var_os("CORE_PLATFORM_LOGIN_TEST_GROUP").unwrap_or_else(|| "auth".into()),
         command,
         OsString::from("--data-dir"),
         dir,
     ];
-    let code = run_with_composition(args, composition(Arc::new(provider)))
-        .await
-        .unwrap();
+    if let Some(profile) = std::env::var_os("CORE_PLATFORM_LOGIN_TEST_PROFILE") {
+        args.extend(["--profile".into(), profile]);
+    }
+    let composition = if choice == "none" {
+        empty_composition()
+    } else {
+        composition(Arc::new(provider))
+    };
+    let code = run_with_composition(args, composition).await.unwrap();
     std::process::exit(i32::from(code));
 }
 
@@ -551,6 +902,39 @@ fn sdv_sigint_cancels_pending_platform_login() {
 #[test]
 fn sdv_sigint_bounds_unresponsive_provider_cancellation() {
     interrupted_cli("3000", false);
+}
+
+/// SDV for a committed result from an initial authorization interrupted by SIGINT.
+///
+/// # Brief
+/// Deliver SIGINT from inside the provider before the immediate authentication
+/// result is available. The CLI reports the same completed account that status reads.
+#[cfg(unix)]
+#[test]
+fn sdv_sigint_preserves_initial_authenticated_result() {
+    let directory = tempfile::tempdir().unwrap();
+    let result = fixture_cli(directory.path(), "login")
+        .env("CORE_PLATFORM_LOGIN_TEST_PROVIDER", "instant-interrupt")
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "stdout: {} stderr: {}",
+        String::from_utf8_lossy(&result.stdout),
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(!String::from_utf8_lossy(&result.stderr).contains("awaiting_user"));
+    let login = json_lines(&result.stdout).pop().unwrap();
+    assert_eq!(login["command_id"], "auth.login");
+    assert_eq!(login["data"]["status"], "authenticated");
+    assert_eq!(
+        login["data"]["session"]["account"]["key"]["subject"],
+        "cli-user"
+    );
+    let status = invoke_cli(directory.path(), "status");
+    assert!(status.status.success());
+    let status = json_lines(&status.stdout).pop().unwrap();
+    assert_eq!(status["data"]["session"], login["data"]["session"]);
 }
 
 #[cfg(unix)]
@@ -619,7 +1003,14 @@ fn interrupted_cli(provider_delay_ms: &str, cancellation_completes: bool) {
     );
     let result = json_lines(&output.stdout).pop().unwrap();
     assert_eq!(result["error"]["code"], "cli.execution_failed");
-    assert_eq!(result["error"]["message"], "platform login cancelled");
+    assert_eq!(
+        result["error"]["message"],
+        if cancellation_completes {
+            "platform login cancelled"
+        } else {
+            "platform login outcome is unknown. Check auth status."
+        }
+    );
     let status = invoke_cli(directory.path(), "status");
     assert!(status.status.success());
     assert!(json_lines(&status.stdout).pop().unwrap()["data"]["session"].is_null());

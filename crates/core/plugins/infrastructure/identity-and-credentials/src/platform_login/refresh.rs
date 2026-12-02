@@ -28,7 +28,7 @@ impl PlatformLoginCoordinator {
         scope: &LoginScope,
         _reason: RefreshReason,
     ) -> RefreshResult {
-        self.require_active()?;
+        self.usable_store()?;
         let mut received = {
             let mut state = self.state.lock().await;
             let provider = self.provider()?;

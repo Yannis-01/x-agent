@@ -7,10 +7,16 @@ use std::{convert::Infallible, io, sync::Arc};
 /// Internal component key under the CLI integration L2.
 pub const PLATFORM_LOGIN_GROUP_ID: &str = "cli_integration.platform_login";
 /// Begin and wait for authorization.
-pub const PLATFORM_LOGIN_LOGIN: &str = "platform-login.login";
+pub const AUTH_LOGIN: &str = "auth.login";
 /// Show committed platform identity.
-pub const PLATFORM_LOGIN_STATUS: &str = "platform-login.status";
+pub const AUTH_STATUS: &str = "auth.status";
 /// Clear the committed platform session.
+pub const AUTH_LOGOUT: &str = "auth.logout";
+/// Compatibility ID for authorization.
+pub const PLATFORM_LOGIN_LOGIN: &str = "platform-login.login";
+/// Compatibility ID for status.
+pub const PLATFORM_LOGIN_STATUS: &str = "platform-login.status";
+/// Compatibility ID for logout.
 pub const PLATFORM_LOGIN_LOGOUT: &str = "platform-login.logout";
 
 /// Publishes the trusted Core backend for the three login commands.
@@ -44,32 +50,52 @@ impl Plugin for PlatformLoginCommandGroupPlugin {
             .new_resource_group("platform-login-commands")
             .map_err(io::Error::other)?;
         let commands = [
-            command(
+            (
+                AUTH_LOGIN,
                 PLATFORM_LOGIN_LOGIN,
                 "login",
                 "Sign in to a configured platform",
             ),
-            command(
+            (
+                AUTH_STATUS,
                 PLATFORM_LOGIN_STATUS,
                 "status",
                 "Show platform sign-in status",
             ),
-            command(PLATFORM_LOGIN_LOGOUT, "logout", "Sign out of the platform"),
-        ];
+            (
+                AUTH_LOGOUT,
+                PLATFORM_LOGIN_LOGOUT,
+                "logout",
+                "Sign out of the platform",
+            ),
+        ]
+        .into_iter()
+        .flat_map(|(auth_id, legacy_id, verb, description)| {
+            [
+                command(auth_id, "auth", verb, description),
+                command(legacy_id, "platform-login", verb, description),
+            ]
+        })
+        .collect();
         ctx.get::<CommandRegistry>()
             .map_err(io::Error::other)?
-            .call(|registry, _| registry.register_group(&scope, commands.to_vec(), realm))
+            .call(|registry, _| registry.register_group(&scope, commands, realm))
             .map_err(io::Error::other)?
             .map_err(io::Error::other)
     }
 }
 
-fn command(id: &str, name: &str, description: &str) -> CommandSpec {
-    let mut command = CommandSpec::subcommand(id, &["platform-login", name], description);
+fn command(id: &str, group: &str, name: &str, description: &str) -> CommandSpec {
+    let mut command = CommandSpec::subcommand(id, &[group, name], description);
+    let directory_description = if group == "auth" {
+        "Core data directory (defaults to the user's resident directory)"
+    } else {
+        "Core data directory (required)"
+    };
     command.options = vec![
         OptionSpec {
             name: "data-dir".into(),
-            description: "Core data directory (required)".into(),
+            description: directory_description.into(),
             takes_value: true,
         },
         OptionSpec {

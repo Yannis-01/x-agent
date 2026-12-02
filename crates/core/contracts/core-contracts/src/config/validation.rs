@@ -1,6 +1,6 @@
 //! 配置值域与安全参数的单向覆盖规则。
 
-use super::{ConfigError, PlatformLoginMode, Profile};
+use super::{ConfigError, PlatformLoginMode, PlatformLoginProfile, Profile};
 use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -154,6 +154,10 @@ impl Profile {
     #[doc(hidden)]
     pub fn ensure_stricter(&self, prior: &Self, origin: &str) -> Result<(), ConfigError> {
         // 对比上一层的实际结果，防止后层恢复代码默认值时扩大已收紧的边界。
+        let [platform_login_mode, platform_login_provider] = self
+            .security
+            .platform_login
+            .restrictions(&prior.security.platform_login);
         let prohibited = [
             (
                 "transport.bind",
@@ -175,17 +179,8 @@ impl Profile {
                 prior.security.reject_outside_workspace_links
                     && !self.security.reject_outside_workspace_links,
             ),
-            (
-                "security.platform_login.mode",
-                prior.security.platform_login.mode == PlatformLoginMode::Required
-                    && self.security.platform_login.mode != PlatformLoginMode::Required,
-            ),
-            (
-                "security.platform_login.expected_provider_id",
-                prior.security.platform_login.expected_provider_id.is_some()
-                    && self.security.platform_login.expected_provider_id
-                        != prior.security.platform_login.expected_provider_id,
-            ),
+            platform_login_mode,
+            platform_login_provider,
             (
                 "runtime.turn_deadline_seconds",
                 self.runtime.turn_deadline_seconds > prior.runtime.turn_deadline_seconds,
@@ -211,6 +206,33 @@ impl Profile {
             }
         }
         Ok(())
+    }
+}
+
+impl PlatformLoginProfile {
+    /// Check only the platform login security policy against the active Profile.
+    pub fn ensure_stricter(&self, prior: &Self, origin: &str) -> Result<(), ConfigError> {
+        for (field, weaker) in self.restrictions(prior) {
+            if weaker {
+                return Err(ConfigError::weaker(origin, field));
+            }
+        }
+        Ok(())
+    }
+
+    fn restrictions(&self, prior: &Self) -> [(&'static str, bool); 2] {
+        [
+            (
+                "security.platform_login.mode",
+                prior.mode == PlatformLoginMode::Required
+                    && self.mode != PlatformLoginMode::Required,
+            ),
+            (
+                "security.platform_login.expected_provider_id",
+                prior.expected_provider_id.is_some()
+                    && self.expected_provider_id != prior.expected_provider_id,
+            ),
+        ]
     }
 }
 
