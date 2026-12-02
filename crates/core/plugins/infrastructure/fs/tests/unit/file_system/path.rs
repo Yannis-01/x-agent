@@ -1,8 +1,11 @@
 //! The verified parent directory refuses links and publishes only inside itself.
 
 use super::*;
-use std::{io::Write, os::unix::fs::symlink};
+#[cfg(unix)]
+use std::os::unix::fs::symlink;
+use std::{ffi::OsStr, io::Write};
 
+#[cfg(unix)]
 #[test]
 fn a_linked_component_is_refused_and_nothing_is_created_behind_it() {
     let temp = tempfile::tempdir().unwrap();
@@ -20,6 +23,7 @@ fn a_linked_component_is_refused_and_nothing_is_created_behind_it() {
     assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
 }
 
+#[cfg(unix)]
 #[test]
 fn a_link_at_the_destination_name_is_not_followed() {
     let temp = tempfile::tempdir().unwrap();
@@ -43,15 +47,22 @@ fn publication_is_relative_to_the_verified_directory_and_matches_path_stats() {
     let parent = ParentDir::open(&target).unwrap();
     assert!(parent.stat(&target).unwrap().is_none());
 
-    let staged = OsStr::new(".codeagent-fs-staged");
-    parent
-        .create(staged)
-        .unwrap()
-        .write_all(b"content")
-        .unwrap();
-    parent.publish(staged, true).unwrap();
+    let staging_name = OsStr::new(".codeagent-fs-staged");
+    let mut staged = parent.stage(staging_name).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let storage = fs::metadata(dir.join(staging_name)).unwrap();
+        assert!(storage.is_dir());
+        assert_eq!(storage.permissions().mode() & 0o077, 0);
+    }
+    staged.file().write_all(b"content").unwrap();
+    staged.publish(false).unwrap();
+    let published = stat_file(staged.file()).unwrap();
+    drop(staged);
 
     assert_eq!(fs::read_to_string(dir.join("note.txt")).unwrap(), "content");
+    assert!(!dir.join(staging_name).exists());
     let info = parent.stat(&target).unwrap().unwrap();
     assert_eq!(info.kind, FsEntryType::File);
     assert_eq!(info.size, 7);
@@ -59,4 +70,32 @@ fn publication_is_relative_to_the_verified_directory_and_matches_path_stats() {
         Some(info.version),
         stat(&target).unwrap().map(|info| info.version)
     );
+    #[cfg(unix)]
+    assert_eq!(
+        published.version,
+        parent.stat(&target).unwrap().unwrap().version
+    );
+    #[cfg(windows)]
+    assert_eq!(published.size, 7);
+}
+
+#[test]
+fn dropping_an_unpublished_stage_removes_its_entry() {
+    let temp = tempfile::tempdir().unwrap();
+    let target = resolve(&temp.path().join("note.txt"), Path::new("")).unwrap();
+    let parent = ParentDir::open(&target).unwrap();
+    let name = OsStr::new(".codeagent-fs-staged");
+    let staged = parent.stage(name).unwrap();
+    staged.file().write_all(b"unpublished").unwrap();
+    #[cfg(windows)]
+    {
+        let mut permissions = staged.file().metadata().unwrap().permissions();
+        permissions.set_readonly(true);
+        staged.file().set_permissions(permissions).unwrap();
+    }
+
+    drop(staged);
+
+    assert!(!temp.path().join(name).exists());
+    assert!(parent.stat(&target).unwrap().is_none());
 }
