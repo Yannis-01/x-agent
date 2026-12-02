@@ -11,6 +11,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 TOOLS = Path(__file__).parent / "fixtures/ci_parallel_tools.sh"
+BRANCHES = ("linux-x86_64", "linux-arm64", "windows-x86_64", "gate")
 
 
 @unittest.skipUnless(sys.platform.startswith("linux"), "Jenkins builds run in a Linux sandbox")
@@ -40,7 +41,7 @@ class CiBuildParallel(unittest.TestCase):
 
     def start(self):
         env = dict(HOME=str(self.root), PATH=f"{self.bin}:/usr/bin:/bin", CI="true",
-                   CI_TOOLS_CACHE=str(self.root / "tools"), STATE=str(self.root))
+                   CI_TOOLS_CACHE=str(self.root / "tools"), STATE=str(self.root), CARGO_BUILD_JOBS="4")
         self.log = self.root / "console.log"
         with self.log.open("wb") as log:
             self.job = subprocess.Popen(["bash", ".ci/build.sh"], cwd=self.root, env=env,
@@ -49,7 +50,7 @@ class CiBuildParallel(unittest.TestCase):
 
     def stop_job(self):
         # Release the doubles even if an assertion aborts a partially started build.
-        for phase in ("build", "gate"):
+        for phase in BRANCHES:
             self.release(phase)
         if self.job.poll() is None:
             self.job.terminate()
@@ -63,8 +64,8 @@ class CiBuildParallel(unittest.TestCase):
         (self.root / f"{phase}.release").touch()
 
     def wait_for_branches(self):
-        # Neither mock can finish before the test explicitly releases it.
-        pids = [self.root / f"{name}.pid" for name in ("build", "gate")]
+        # No worker can finish before the test explicitly releases it.
+        pids = [self.root / f"{name}.pid" for name in BRANCHES]
         deadline = time.monotonic() + 8
         while time.monotonic() < deadline and self.job.poll() is None:
             if all(path.is_file() and path.stat().st_size for path in pids):
@@ -84,24 +85,48 @@ class CiBuildParallel(unittest.TestCase):
         (self.root / "gate.fail").touch()
         self.start()
         self.wait_for_branches()
+        flags = [(self.root / f"{name}.flags").read_text().strip() for name in BRANCHES]
+        self.assertEqual(len(set(flags)), 1)
+        fifo = Path(flags[0].split("--jobserver-auth=fifo:", 1)[1])
+        self.assertTrue(fifo.is_fifo())
+        targets = [(self.root / f"{name}.target").read_text().strip() for name in BRANCHES]
+        self.assertEqual(len(set(targets)), 4)
+        token_fd = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
+        self.addCleanup(os.close, token_fd)
+        with self.assertRaises(BlockingIOError):
+            os.read(token_fd, 1)
         self.release("gate")
-        self.release("build")
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            try:
+                self.assertEqual(os.read(token_fd, 1), b"+")
+                break
+            except BlockingIOError:
+                time.sleep(0.02)
+        else:
+            self.fail("completed gate did not return its compiler slot")
+        # Return the borrowed slot, just like a Cargo jobserver client.
+        with fifo.open("ab", buffering=0) as writer:
+            writer.write(b"+")
+        for name in BRANCHES[:-1]:
+            self.release(name)
         self.assertEqual(self.job.wait(timeout=10), 0, self.log.read_text())
         self.assertIn("CI_REPORT_V2", (self.root / "report").read_text())
         self.assertIn("17", (self.root / "report").read_text())
         self.assertIn("fixture BotGate diagnostics", (self.root / "botgate-console.log").read_text())
         self.assertEqual(len((self.root / "dist").read_text().splitlines()), 15)
 
-    def test_build_failure_preserves_exit_code_and_stops_gate_descendants(self):
-        (self.root / "build.fail").touch()
+    def test_build_failure_preserves_exit_code_and_stops_other_branches(self):
+        (self.root / "windows-x86_64.fail").touch()
         self.start()
-        _, gate_child = self.wait_for_branches()
-        self.release("build")
+        children = self.wait_for_branches()
+        self.release("windows-x86_64")
         self.assertEqual(self.job.wait(timeout=10), 47, self.log.read_text())
-        self.assert_stopped(gate_child)
+        for child in children:
+            self.assert_stopped(child)
         self.assertFalse((self.root / "dist").exists())
 
-    def test_cancel_parent_reaps_both_branches(self):
+    def test_cancel_parent_reaps_all_four_branches(self):
         self.start()
         children = self.wait_for_branches()
         self.job.terminate()

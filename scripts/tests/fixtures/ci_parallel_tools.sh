@@ -4,6 +4,8 @@
 set -eu
 barrier() {
     local phase=$1 child
+    printf '%s\n' "$CARGO_MAKEFLAGS" > "$STATE/$phase.flags"
+    printf '%s\n' "${CARGO_TARGET_DIR:-target}" > "$STATE/$phase.target"
     bash -c 'while [[ ! -e "$STATE/$1.release" ]]; do sleep 0.02; done' -- "$phase" &
     child=$!
     echo "$child" > "$STATE/$phase.pid"
@@ -24,8 +26,6 @@ case "${0##*/}" in
         dir=${CARGO_TARGET_DIR:-target}
         case "$1" in
             build)
-                barrier build
-                [[ ! -e "$STATE/build.fail" ]] || exit 47
                 dir="$dir/release"
                 suffix=""
                 ;;
@@ -33,6 +33,9 @@ case "${0##*/}" in
             xwin) dir="$dir/x86_64-pc-windows-msvc/release"; suffix=".exe" ;;
             *) exit 92 ;;
         esac
+        phase=${CARGO_TARGET_DIR##*/}
+        barrier "$phase"
+        [[ ! -e "$STATE/$phase.fail" ]] || exit 47
         mkdir -p "$dir"
         for bin in codeagent-core codeagent-server codeagent-client codeagent-tui codeagent-plugin-pack; do
             echo fixture > "$dir/$bin$suffix"

@@ -75,109 +75,45 @@ require_cordis_access() {
 
 require_cordis_access
 
-ensure_cargo_tool() {
-    local crate=$1
-    local bin=$2
-    local version=$3
-    local tool_root="${CI_TOOLS_CACHE}/${crate}-${version}"
-    if [[ ! -x "${tool_root}/bin/${bin}" ]]; then
-        echo "Installing ${crate} ${version} into ${tool_root}..."
-        mkdir -p "${tool_root}"
-        cargo install "${crate}" --version "${version}" --root "${tool_root}" --locked
-    fi
-    export PATH="${tool_root}/bin:$PATH"
-}
-
-prepare_ci_tools() {
-    if ! command -v cargo-fmt >/dev/null 2>&1 || ! command -v cargo-clippy >/dev/null 2>&1; then
-        rustup component add rustfmt clippy
-    fi
-    ensure_cargo_tool "bot-gate" "bot-gate" "${BOT_GATE_VERSION}"
-    ensure_cargo_tool "bot-metric" "bot-metric" "${BOT_METRIC_VERSION}"
-
-    bot-gate --version
-    bot-metric --version
-    bot-gate config validate bot-gate.toml
-}
-
 # SSOT and public-boundary checks must fail the build before compiling.
 python3 -B scripts/check_ssot_layout.py
 python3 -B scripts/generate_core_plugin_catalog.py --check
 python3 -B scripts/check_plugin_boundaries.py
 python3 -B scripts/check_test_layout.py
 
-# BotGate and the release build use the same checkout but separate Cargo profiles.
-# Publish the diagnostic logs/report after joining, so only one branch writes CI outputs.
-run_botgate() {
-    set +e
-    echo "=== [Prepare Gate Tools] ==="
-    prepare_ci_tools
-    local tools_rc=$?
-    if (( tools_rc != 0 )); then
-        printf '%d 0 0\n' "$tools_rc" > "$parallel_dir/gate.status"
-        return 0
-    fi
-
-    echo "=== [BotGate: ${GATE_PROFILE} (non-blocking)] ==="
-    rm -rf -- "${GATE_OUT_DIR}"
-    local started=$SECONDS
-    bot-gate run "${GATE_PROFILE}" --out-dir "${GATE_OUT_DIR}" --locked --strict-artifacts
-    local gate_rc=$?
-    printf '0 %d %d\n' "$gate_rc" "$((SECONDS - started))" > "$parallel_dir/gate.status"
-}
-
+# Each platform has a private Cargo target directory. One jobserver shares
+# compiler slots across both the release commands and BotGate's Cargo children.
+export BOT_GATE_VERSION BOT_METRIC_VERSION CI_TOOLS_CACHE GATE_PROFILE GATE_OUT_DIR
+script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 parallel_dir=$(mktemp -d "${TMPDIR:-/tmp}/ci-parallel.XXXXXX")
-release_pid=
-gate_pid=
+runner_pid=
 cleanup_parallel() {
-    local pid attempt alive
     trap '' HUP INT TERM
-    for pid in "$release_pid" "$gate_pid"; do
-        [[ -z "$pid" ]] || kill -TERM -- "-$pid" 2>/dev/null || true
-    done
-    for attempt in {1..20}; do
-        alive=0
-        for pid in "$release_pid" "$gate_pid"; do
-            if [[ -n "$pid" ]] && kill -0 -- "-$pid" 2>/dev/null; then alive=1; fi
-        done
-        if (( ! alive )); then break; fi
-        sleep 0.1
-    done
-    for pid in "$release_pid" "$gate_pid"; do
-        [[ -n "$pid" ]] || continue
-        kill -KILL -- "-$pid" 2>/dev/null || true
-        wait "$pid" 2>/dev/null || true
-    done
+    if [[ -n "$runner_pid" ]]; then
+        kill -TERM "$runner_pid" 2>/dev/null || true
+        wait "$runner_pid" 2>/dev/null || true
+    fi
     rm -rf -- "$parallel_dir"
 }
 trap cleanup_parallel EXIT
-# Defer cancellation during launch until both process-group IDs are known.
 cancelled=0
 trap 'cancelled=129' HUP
 trap 'cancelled=130' INT
 trap 'cancelled=143' TERM
-
-cpus=$(nproc)
-export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-$((cpus > 1 ? cpus / 2 : 1))}"
-echo "=== [Parallel] Release + BotGate (Cargo jobs per branch: $CARGO_BUILD_JOBS) ==="
-set -m
-bash "$(dirname "${BASH_SOURCE[0]}")/release.sh" &
-release_pid=$!
-( set +m; run_botgate ) > "$parallel_dir/botgate-console.log" 2>&1 &
-gate_pid=$!
-set +m
+python3 -B "$script_dir/parallel.py" "${CARGO_BUILD_JOBS:-$(nproc)}" "$parallel_dir" \
+    "$script_dir/release.sh" "$script_dir/botgate.sh" &
+runner_pid=$!
 trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 if (( cancelled )); then exit "$cancelled"; fi
+runner_rc=0
+wait "$runner_pid" || runner_rc=$?
+runner_pid=
+if (( runner_rc )); then exit "$runner_rc"; fi
 
-# A failed release exits through the trap and immediately stops the diagnostic group.
-wait "$release_pid"
-release_pid=
-echo "=== [Parallel] Release complete; joining BotGate ==="
-worker_rc=0
-wait "$gate_pid" || worker_rc=$?
-if (( worker_rc == 0 )); then gate_pid=; fi
+saveDist "$parallel_dir/dist/linux-x86_64" "$parallel_dir/dist/linux-arm64" "$parallel_dir/dist/windows-x86_64"
+read -r worker_rc < "$parallel_dir/gate.worker"
 
 cat "$parallel_dir/botgate-console.log"
 saveLogs "$parallel_dir/botgate-console.log" || true
