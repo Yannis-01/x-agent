@@ -1,4 +1,4 @@
-use codeagent_plugin_agent_runtime_v2::v1::application::{AppPlugin, AppState};
+use codeagent_plugin_agent_runtime::v1::application::{AppPlugin, AppState};
 use cordis_plugin_sdk::{PreparedPlugin, Runtime};
 use core_contracts::application::AppError;
 use core_contracts::{IdempotencyKey, RequestId, SessionId, SubmitTurn};

@@ -16,7 +16,7 @@ fn pins_exact_memory_package_and_preserves_legacy_tool_identity() {
 
 #[tokio::test]
 async fn loopback_service_returns_mounted_provider_with_pinned_tool_identity() {
-    use codeagent_plugin_agent_runtime_v2::v1::agent_loop::KernelModelProvider;
+    use codeagent_plugin_agent_runtime::v1::agent_loop::KernelModelProvider;
 
     let mut runtime = super::super::BuiltinRuntime::new();
     let provider = LoopbackModelProvider::new("127.0.0.1:9000".parse().unwrap(), "fixture", None)

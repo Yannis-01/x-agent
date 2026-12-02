@@ -2,8 +2,8 @@
 
 use super::{ErrorCategory, KernelContext, TurnId, TurnRunOutcome, TurnRunnerError};
 use crate::ServerState;
-use codeagent_plugin_agent_runtime_v2::{
-    runtime::PersistentTurnSettlement, v1::agent_loop::KernelUsage,
+use codeagent_plugin_agent_runtime::{
+    v1::agent_loop::KernelUsage, v2::runtime::PersistentTurnSettlement,
 };
 use core_contracts::{
     AgentError, SessionId,

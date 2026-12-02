@@ -9,7 +9,7 @@
 - `D:\Projects\tmp\design\agent-runtime\agent-runtime-design-v1.3.md`
 - `D:\Projects\tmp\design\agent-loop\agent-loop-design-v5.md`
 
-实现目标是在 `crates/core/plugins/execution-and-scheduling/agent-runtime-v2` 建立一个完整的 Agent Runtime V2 插件，并在同一插件内实现以 `RunId` 为边界的 Agent Loop V5。Runtime 管理 Agent 实例、Session、输入队列和 Run 生命周期。Loop 管理单个 Run 内的多 Turn 执行、Phase 协议、Continuation、Abort 和 Cleanup。
+实现目标是在 `crates/core/plugins/execution-and-scheduling/agent-runtime` 建立一个完整的 Agent Runtime V2 插件，并在同一插件内实现以 `RunId` 为边界的 Agent Loop V5。Runtime 管理 Agent 实例、Session、输入队列和 Run 生命周期。Loop 管理单个 Run 内的多 Turn 执行、Phase 协议、Continuation、Abort 和 Cleanup。
 
 `execute_context_assembly`、`execute_model_request`、`execute_tool_execution` 目前没有接入服务。它们先以空 delegate 实现，但必须使用最终设计的调用边界、取消语义和错误模型。
 
@@ -76,7 +76,7 @@ delegate 不依赖旧 `agent-runtime` crate，不暴露 LoopContext 的可变所
 
 ## 4. V2 crate 结构
 
-`agent-runtime-v2` 使用 `src/plugin.rs` 作为 Cordis 适配入口，crate 根重新导出公共类型。
+`agent-runtime` 使用 `src/plugin.rs` 作为 Cordis 适配入口，crate 根重新导出公共类型。
 
 ```text
 src/
@@ -216,9 +216,9 @@ Runtime 只消费报告中的 Run 标识、Outcome、Cleanup 和汇总信息，�
 
 ## 8. 插件与迁移
 
-- workspace 增加 `crates/core/plugins/execution-and-scheduling/agent-runtime-v2`。
-- 包名为 `codeagent-plugin-agent-runtime-v2`。
-- descriptor 使用 `agent_runtime_v2`，占用原运行时在内置插件列表的位置。
+- workspace 增加 `crates/core/plugins/execution-and-scheduling/agent-runtime`。
+- 包名为 `codeagent-plugin-agent-runtime`。
+- descriptor 使用 `agent_runtime`，占用原运行时在内置插件列表的位置。
 - V2 的插件入口实现 Activation、Factory 和生命周期挂载。
 - 现有调用方改用 V2 crate，迁入的回归套件覆盖持久内核。公开对话和 HTTP 测试验证各自的模型入口。
 - 不复制或修改 Cordis 实现。V2 只使用 `cordis-plugin-sdk`。
@@ -248,7 +248,7 @@ HTTP 的持久执行和进程内对话分别按会话维护代次，共享 Runti
 
 - `python -B scripts/check_plugin_boundaries.py`
 - `python -B scripts/check_test_layout.py`
-- `cargo test -p codeagent-plugin-agent-runtime-v2`
+- `cargo test -p codeagent-plugin-agent-runtime`
 - 受影响的 `core-contracts`、bootstrap 和插件生命周期测试。
 - `cargo check --workspace` 或等价的受影响 workspace 检查。
 

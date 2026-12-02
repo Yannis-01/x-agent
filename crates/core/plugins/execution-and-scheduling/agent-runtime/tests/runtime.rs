@@ -1,7 +1,7 @@
 //! 通过可控制完成时机的 Loop 句柄验证调度、代次隔离和终态交付。
 
-use codeagent_plugin_agent_runtime_v2::AgentRuntime;
-use codeagent_plugin_agent_runtime_v2::{DefaultLoopFactory, runtime::PersistentTurnSettlement};
+use codeagent_plugin_agent_runtime::AgentRuntime;
+use codeagent_plugin_agent_runtime::{DefaultLoopFactory, v2::runtime::PersistentTurnSettlement};
 use core_contracts::{SessionId, execution_and_scheduling::*};
 
 fn request(session: &str, text: &str) -> RunAgentRequest {
@@ -81,7 +81,7 @@ async fn run_is_waitable_after_disposal_and_new_generation_is_distinct() {
         AgentError::RuntimeClosed
     );
 }
-use codeagent_plugin_agent_runtime_v2::InMemorySession;
+use codeagent_plugin_agent_runtime::InMemorySession;
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},

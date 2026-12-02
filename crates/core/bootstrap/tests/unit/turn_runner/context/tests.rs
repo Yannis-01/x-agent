@@ -49,7 +49,7 @@ fn retrieval_can_fall_back_while_the_blocking_pool_is_still_busy() {
 async fn managed_memory_binding_supplies_context_from_its_own_store() {
     use super::{model_messages, turn_memory};
     use crate::ServerState;
-    use codeagent_plugin_agent_runtime_v2::v1::agent_loop::KernelMessage;
+    use codeagent_plugin_agent_runtime::v1::agent_loop::KernelMessage;
     use codeagent_plugin_memory_management::{
         MemoryService, MemoryWrite, SqliteMemory, SqliteMemoryPlugin,
     };

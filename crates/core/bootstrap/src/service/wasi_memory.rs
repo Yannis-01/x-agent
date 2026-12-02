@@ -2,7 +2,7 @@
 
 use super::{LocalService, ReasonCode, model_credentials::ModelCredentials};
 use crate::{WasiMemoryBinding, memory_ranker::MemoryRanker, wasi_memory::WasiMemory};
-use codeagent_plugin_agent_runtime_v2::v1::agent_loop::KernelTextGateway;
+use codeagent_plugin_agent_runtime::v1::agent_loop::KernelTextGateway;
 use codeagent_plugin_model_providers::{
     LoopbackModelPlugin, LoopbackModelProvider, LoopbackModelService,
 };

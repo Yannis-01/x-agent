@@ -1,6 +1,6 @@
 //! 通过 Cordis 的服务查询检验插件发布、退役及旧服务引用的行为。
 
-use codeagent_plugin_agent_runtime_v2::{Factory, PLUGIN_ID, runtime::AgentRuntime};
+use codeagent_plugin_agent_runtime::{Factory, PLUGIN_ID, v2::runtime::AgentRuntime};
 use cordis_plugin_sdk::{Runtime, Service};
 use core_contracts::execution_and_scheduling::{AgentId, AgentOptions, Prompt, RunAgentRequest};
 

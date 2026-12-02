@@ -16,7 +16,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use codeagent_plugin_agent_runtime_v2::v1::agent_loop::{
+use codeagent_plugin_agent_runtime::v1::agent_loop::{
     Budget, EmptyToolGateway, Kernel, KernelContext, KernelLimits, KernelMessage,
     KernelModelProvider, KernelModelRequest, KernelOutcome, KernelPlugin, KernelPrerequisite,
     KernelService, KernelTextGateway, KernelTurnInput, ModelAction, ModelReply, ModelUsage,
@@ -25,7 +25,7 @@ use codeagent_plugin_agent_runtime_v2::v1::agent_loop::{
 
 #[tokio::test]
 async fn standalone_text_plugin_needs_only_the_selected_model_for_a_turn() {
-    use codeagent_plugin_agent_runtime_v2::v1::agent_loop::{TextKernelPlugin, TextKernelService};
+    use codeagent_plugin_agent_runtime::v1::agent_loop::{TextKernelPlugin, TextKernelService};
 
     let runtime = Runtime::new(tokio::runtime::Handle::current());
     let context = runtime.context();

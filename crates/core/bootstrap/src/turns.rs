@@ -2,7 +2,7 @@
 use super::*;
 use crate::persistence::{persist_control, retry_control};
 use crate::write_json::WriteJson;
-use codeagent_plugin_agent_runtime_v2::v1::application::TurnSnapshot;
+use codeagent_plugin_agent_runtime::v1::application::TurnSnapshot;
 use codeagent_plugin_session_management::storage::StorageError;
 use core_contracts::{
     CancelTurn, IdempotencyKey, RequestId, ResumeTurn, TurnControlCommand, TurnControlKind,

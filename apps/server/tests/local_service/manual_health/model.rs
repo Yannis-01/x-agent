@@ -4,7 +4,7 @@ use super::*;
 use axum::{
     Json, Router, http::HeaderMap, http::StatusCode, response::IntoResponse, routing::post,
 };
-use codeagent_plugin_agent_runtime_v2::v1::agent_loop::TextOperation;
+use codeagent_plugin_agent_runtime::v1::agent_loop::TextOperation;
 use codeagent_plugin_configuration_and_feature_flags::Profile;
 use codeagent_plugin_model_providers::LoopbackModelProvider;
 use serde_json::json;

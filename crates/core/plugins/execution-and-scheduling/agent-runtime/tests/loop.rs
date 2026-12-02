@@ -1,6 +1,6 @@
 //! 用可控的阶段服务与扩展验证轮次执行顺序、预算结算和取消竞争。
 
-use codeagent_plugin_agent_runtime_v2::{delegates::EmptyDelegates, loop_runtime::*};
+use codeagent_plugin_agent_runtime::v2::{delegates::EmptyDelegates, loop_runtime::*};
 use core_contracts::{CancellationToken, execution_and_scheduling::*};
 use std::sync::{Arc, Mutex};
 

@@ -5,7 +5,7 @@ use crate::{
     service::builtin_runtime::BuiltinRuntime,
     turn_runner::{TurnContextPlugin, TurnContextService},
 };
-use codeagent_plugin_agent_runtime_v2::v1::agent_loop::Budget;
+use codeagent_plugin_agent_runtime::v1::agent_loop::Budget;
 use codeagent_plugin_model_providers::LoopbackModelProvider;
 use codeagent_plugin_session_management::storage::SqliteStore;
 use cordis_rs::Service;

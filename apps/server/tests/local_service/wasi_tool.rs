@@ -2,7 +2,7 @@
 
 use super::*;
 use axum::{Json, Router, routing::post};
-use codeagent_plugin_agent_runtime_v2::v1::agent_loop::TextOperation;
+use codeagent_plugin_agent_runtime::v1::agent_loop::TextOperation;
 use codeagent_plugin_configuration_and_feature_flags::Profile;
 use codeagent_plugin_extension_management::TrustedKeyRing;
 use codeagent_plugin_model_providers::LoopbackModelProvider;

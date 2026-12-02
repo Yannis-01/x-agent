@@ -4,7 +4,7 @@ use crate::{
     plugin_inventory::PluginDispatchFence,
     service::critical_policy::{PolicyService, validate_worker_call_identity},
 };
-use codeagent_plugin_agent_runtime_v2::v1::agent_loop::TextProviderIdentity;
+use codeagent_plugin_agent_runtime::v1::agent_loop::TextProviderIdentity;
 use codeagent_plugin_extension_management::{PluginManagerService, PluginRouter};
 use core_contracts::{CallContext, ErrorCategory};
 use core_services::worker_host::{

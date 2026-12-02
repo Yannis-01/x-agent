@@ -5,10 +5,10 @@ use crate::{
     ServerState, memory_ranker::MemoryRanker, scheduler::model_observation::TextObservation,
     turn_runner::selected_store,
 };
-use codeagent_plugin_agent_runtime_v2::v1::agent_loop::{
+use codeagent_plugin_agent_runtime::v1::agent_loop::{
     CheckpointSealKey, KernelContext, KernelLimits, KernelModelProvider, KernelTextGateway,
 };
-use codeagent_plugin_agent_runtime_v2::v1::application::TurnSnapshot;
+use codeagent_plugin_agent_runtime::v1::application::TurnSnapshot;
 use codeagent_plugin_session_management::storage::{ApprovalRenewalReceipt, LinkedApprovalState};
 use tokio::{sync::watch, task::spawn_blocking};
 

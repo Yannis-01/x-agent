@@ -1,6 +1,6 @@
 //! 将历史容量限制为一条，验证已注册的等待者仍能领取被立即淘汰的结果。
 
-use codeagent_plugin_agent_runtime_v2::{AgentRuntime, DefaultLoopFactory, InMemorySession};
+use codeagent_plugin_agent_runtime::{AgentRuntime, DefaultLoopFactory, InMemorySession};
 use core_contracts::execution_and_scheduling::*;
 
 #[tokio::test]

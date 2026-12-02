@@ -1,7 +1,7 @@
 //! 验证 Turn 原子提交接口只使用当前装配的可信代次。
 
 use super::*;
-use codeagent_plugin_agent_runtime_v2::v1::agent_loop::{Budget, TurnMachine};
+use codeagent_plugin_agent_runtime::v1::agent_loop::{Budget, TurnMachine};
 use codeagent_plugin_session_management::storage::SqliteStore;
 use cordis_rs::{PreparedPlugin, Runtime};
 use core_contracts::{TurnControlKind, TurnState};

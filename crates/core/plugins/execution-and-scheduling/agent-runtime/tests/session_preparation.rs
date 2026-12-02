@@ -1,6 +1,6 @@
 //! 用预设调用序列核对会话查询、创建冲突恢复和配置冲突的处理顺序。
 
-use codeagent_plugin_agent_runtime_v2::{AgentRuntime, DefaultLoopFactory};
+use codeagent_plugin_agent_runtime::{AgentRuntime, DefaultLoopFactory};
 use core_contracts::execution_and_scheduling::*;
 use std::{
     collections::VecDeque,

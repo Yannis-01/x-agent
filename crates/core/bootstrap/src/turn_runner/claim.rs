@@ -2,7 +2,7 @@
 
 use super::TurnRunnerError;
 use crate::ServerState;
-use codeagent_plugin_agent_runtime_v2::v1::agent_loop::{
+use codeagent_plugin_agent_runtime::v1::agent_loop::{
     Budget, KernelRunError, KernelUsage, TextRetryBudget, TurnMachine,
 };
 use codeagent_plugin_session_management::storage::StorageError;

@@ -1,5 +1,5 @@
-use codeagent_plugin_agent_runtime_v2::v1::application::{AppPlugin, AppState};
-use codeagent_plugin_agent_runtime_v2::v1::recovery::{
+use codeagent_plugin_agent_runtime::v1::application::{AppPlugin, AppState};
+use codeagent_plugin_agent_runtime::v1::recovery::{
     RecoveryEvidencePlugin, RecoveryEvidenceService, RecoveryPlugin, RecoveryService,
     RecoveryServiceError, StartupState,
 };

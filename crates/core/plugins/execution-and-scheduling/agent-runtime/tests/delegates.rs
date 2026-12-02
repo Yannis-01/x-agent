@@ -1,6 +1,6 @@
 //! 校验空适配器的取消响应、模型用量与工具结果槽位。
 
-use codeagent_plugin_agent_runtime_v2::delegates::EmptyDelegates;
+use codeagent_plugin_agent_runtime::v2::delegates::EmptyDelegates;
 use core_contracts::{CancellationToken, execution_and_scheduling::*};
 
 #[tokio::test]

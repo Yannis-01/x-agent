@@ -5,10 +5,10 @@ use crate::{
     ServerState, TurnPersistenceError,
     persistence::{SNAPSHOT_SCHEMA_VERSION, durable_write},
 };
-use codeagent_plugin_agent_runtime_v2::v1::agent_loop::{
+use codeagent_plugin_agent_runtime::v1::agent_loop::{
     CheckpointSealKey, KernelContext, TurnCheckpoint, TurnMachine,
 };
-use codeagent_plugin_agent_runtime_v2::v1::application::TurnSnapshot;
+use codeagent_plugin_agent_runtime::v1::application::TurnSnapshot;
 use core_contracts::{ApprovalId, RuntimeApprovalStore, TurnId, TurnState, WorkspaceId};
 use tokio::sync::watch;
 
@@ -197,8 +197,8 @@ pub(crate) fn capture_snapshot(store: &dyn RuntimeApprovalStore, turn: &TurnSnap
     }
 }
 
-impl From<codeagent_plugin_agent_runtime_v2::v1::application::AppError> for TurnRunnerError {
-    fn from(error: codeagent_plugin_agent_runtime_v2::v1::application::AppError) -> Self {
+impl From<codeagent_plugin_agent_runtime::v1::application::AppError> for TurnRunnerError {
+    fn from(error: codeagent_plugin_agent_runtime::v1::application::AppError) -> Self {
         Self::Persistence(TurnPersistenceError::from(error))
     }
 }

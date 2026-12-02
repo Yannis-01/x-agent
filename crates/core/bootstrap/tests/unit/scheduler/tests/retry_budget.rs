@@ -1,9 +1,7 @@
 //! 验证重启后显式重试保留已提交的模型预算。
 
 use super::*;
-use codeagent_plugin_agent_runtime_v2::v1::agent_loop::{
-    Budget, ModelFailure, TextProviderIdentity,
-};
+use codeagent_plugin_agent_runtime::v1::agent_loop::{Budget, ModelFailure, TextProviderIdentity};
 use codeagent_plugin_session_management::storage::ProviderCallStart;
 
 const IDENTITY: TextProviderIdentity = TextProviderIdentity {
@@ -270,7 +268,7 @@ async fn restarted_text_retry_uses_remaining_steps_and_cannot_dispatch_tools() {
         if let Some(max_steps) = max_steps {
             let budget: Budget = serde_json::from_str(&snapshot).unwrap_or_else(|_| {
                 serde_json::from_str::<
-                    codeagent_plugin_agent_runtime_v2::v1::agent_loop::TextBudgetSnapshot,
+                    codeagent_plugin_agent_runtime::v1::agent_loop::TextBudgetSnapshot,
                 >(&snapshot)
                 .unwrap()
                 .budget

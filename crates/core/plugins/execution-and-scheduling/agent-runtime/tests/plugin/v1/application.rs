@@ -1,4 +1,4 @@
-use codeagent_plugin_agent_runtime_v2::v1::application::{
+use codeagent_plugin_agent_runtime::v1::application::{
     AppAccessError, AppPlugin, AppService, AppState,
 };
 use cordis_plugin_sdk::{FiberState, PreparedPlugin, Runtime};

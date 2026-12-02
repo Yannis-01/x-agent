@@ -96,10 +96,10 @@
       "implementation_owner": "platform"
     },
     {
-      "plugin_id": "agent_runtime_v2",
+      "plugin_id": "agent_runtime",
       "domain": "execution-and-scheduling",
-      "directory": "crates/core/plugins/execution-and-scheduling/agent-runtime-v2",
-      "package": "codeagent-plugin-agent-runtime-v2",
+      "directory": "crates/core/plugins/execution-and-scheduling/agent-runtime",
+      "package": "codeagent-plugin-agent-runtime",
       "delivery": "mvp",
       "implementation_owner": "platform"
     },

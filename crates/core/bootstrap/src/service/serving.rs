@@ -20,7 +20,7 @@ use super::{
 };
 use crate::{ServerState, router_with_transport};
 use axum::{Extension, middleware};
-use codeagent_plugin_agent_runtime_v2::v1::agent_loop::{KernelModelProvider, KernelTextGateway};
+use codeagent_plugin_agent_runtime::v1::agent_loop::{KernelModelProvider, KernelTextGateway};
 use std::{
     future::Future,
     io,

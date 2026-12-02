@@ -1,13 +1,13 @@
 [package]
-name = "codeagent-plugin-agent-runtime-v2"
+name = "codeagent-plugin-agent-runtime"
 version = "0.1.0"
 edition = "2024"
 
 [package.metadata.codeagent]
 domain = "execution-and-scheduling"
-plugin_id = "agent_runtime_v2"
-logical_plugins = ["agent_runtime_v2"]
-source_components = ["agent-runtime-v2", "agent-effects", "agent-loop", "agent-app", "agent-recovery"]
+plugin_id = "agent_runtime"
+logical_plugins = ["agent_runtime"]
+source_components = ["agent-runtime", "agent-effects", "agent-loop", "agent-app", "agent-recovery"]
 
 [dependencies]
 core-contracts = { path = "../../../contracts/core-contracts" }

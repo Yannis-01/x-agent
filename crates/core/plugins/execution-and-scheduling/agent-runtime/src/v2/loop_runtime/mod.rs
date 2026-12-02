@@ -11,7 +11,7 @@ pub use core_contracts::execution_and_scheduling::{
 };
 pub use extensions::{CleanupListener, HookFuture, LoopExtension};
 
-use crate::delegates::{DefaultContext, EmptyDelegates, SharedModel};
+use crate::v2::delegates::{DefaultContext, EmptyDelegates, SharedModel};
 use core_contracts::execution_and_scheduling::*;
 use std::sync::{Arc, Mutex};
 

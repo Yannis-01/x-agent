@@ -4,11 +4,11 @@ use crate::{
     ServerState, approval::is_runtime_approval_id, memory_ranker::MemoryRanker,
     observability::turn_metrics,
 };
-use codeagent_plugin_agent_runtime_v2::v1::agent_loop::{
+use codeagent_plugin_agent_runtime::v1::agent_loop::{
     CheckpointSealKey, Kernel, KernelContext, KernelModelProvider, KernelOutcome, KernelRunError,
     KernelTextGateway, KernelTurnInput, TurnMachine,
 };
-use codeagent_plugin_agent_runtime_v2::v1::application::TurnSnapshot;
+use codeagent_plugin_agent_runtime::v1::application::TurnSnapshot;
 use codeagent_plugin_session_management::storage::LinkedApprovalState;
 use core_contracts::{ApprovalId, ErrorCategory, TurnId, TurnState};
 use std::sync::Arc;
@@ -80,7 +80,7 @@ impl<'a, P: KernelModelProvider, G: KernelTextGateway> TurnRunner<'a, P, G> {
 
     pub(crate) fn with_model_observer(
         mut self,
-        observer: &'a dyn codeagent_plugin_agent_runtime_v2::v1::agent_loop::ModelCallObserver,
+        observer: &'a dyn codeagent_plugin_agent_runtime::v1::agent_loop::ModelCallObserver,
     ) -> Self {
         self.kernel = self.kernel.with_model_observer(observer);
         self
@@ -559,7 +559,7 @@ pub(crate) async fn reject_scheduled(
         context,
         KernelRunError {
             category,
-            usage: codeagent_plugin_agent_runtime_v2::v1::agent_loop::KernelUsage::default(),
+            usage: codeagent_plugin_agent_runtime::v1::agent_loop::KernelUsage::default(),
         },
         true,
     )

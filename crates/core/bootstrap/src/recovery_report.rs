@@ -11,7 +11,7 @@ use axum::{
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use codeagent_plugin_agent_runtime_v2::v1::recovery::{RecoveryError, RecoveryServiceError};
+use codeagent_plugin_agent_runtime::v1::recovery::{RecoveryError, RecoveryServiceError};
 use codeagent_plugin_session_management::storage::{
     RecoveryEvidence, RecoveryIssue, RecoveryReport,
 };

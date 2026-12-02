@@ -8,7 +8,7 @@ mod worker;
 
 use crate::{
     DefaultLoopFactory, SharedModel,
-    delegates::{ConversationHistory, DefaultContext, EmptyDelegates},
+    v2::delegates::{ConversationHistory, DefaultContext, EmptyDelegates},
 };
 use core_contracts::{CancellationToken, SessionId, execution_and_scheduling::*};
 pub use handle::AgentHandle;

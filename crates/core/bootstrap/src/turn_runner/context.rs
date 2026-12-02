@@ -4,7 +4,7 @@ use crate::{
     ServerState,
     memory_ranker::{MemoryRanker, blocking_within},
 };
-use codeagent_plugin_agent_runtime_v2::v1::agent_loop::KernelMessage;
+use codeagent_plugin_agent_runtime::v1::agent_loop::KernelMessage;
 use codeagent_plugin_memory_management::{
     MemoryError, MemoryRetrieval, MemorySearchLimits, SqliteMemory,
 };

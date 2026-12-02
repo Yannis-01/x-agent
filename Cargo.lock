@@ -439,7 +439,7 @@ dependencies = [
  "agent-runtime-activity",
  "async-trait",
  "axum",
- "codeagent-plugin-agent-runtime-v2",
+ "codeagent-plugin-agent-runtime",
  "codeagent-plugin-authorization-and-approval",
  "codeagent-plugin-background-jobs",
  "codeagent-plugin-cli-integration",
@@ -502,7 +502,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "codeagent-plugin-agent-runtime-v2"
+name = "codeagent-plugin-agent-runtime"
 version = "0.1.0"
 dependencies = [
  "codeagent-plugin-authorization-and-approval",
@@ -917,7 +917,7 @@ dependencies = [
  "agent-runtime-activity",
  "async-trait",
  "axum",
- "codeagent-plugin-agent-runtime-v2",
+ "codeagent-plugin-agent-runtime",
  "codeagent-plugin-authorization-and-approval",
  "codeagent-plugin-background-jobs",
  "codeagent-plugin-cli-integration",
