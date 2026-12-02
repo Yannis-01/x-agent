@@ -3,6 +3,8 @@
 use std::{
     ffi::OsString,
     io::{self, Write},
+    sync::Arc,
+    time::Duration,
 };
 
 use cli_framework::{CliConfig, CliPlugin, Output};
@@ -17,7 +19,9 @@ use core_contracts::PluginId;
 
 use super::platform_login::PlatformLoginCommands;
 use crate::{TrustedCoreComposition, service::builtin_runtime::BuiltinRuntime};
-use std::sync::Arc;
+use tokio::sync::watch;
+
+const INTERRUPT_GRACE: Duration = Duration::from_secs(1);
 
 #[cfg(test)]
 #[path = "../../tests/unit/cli/tests/command_host.rs"]
@@ -29,15 +33,29 @@ pub(super) async fn run(
     composition: TrustedCoreComposition,
 ) -> io::Result<u8> {
     let mut runtime = BuiltinRuntime::new();
-    let (exit, requests) = AppExit::channel();
+    let (exit, mut requests) = AppExit::channel();
     let (ready, state) = ReadyController::channel();
+    let (interrupted, interruption) = watch::channel(false);
     let host = CmdlineHostConfig::new(args, exit, state);
     let result = async {
-        Box::pin(assemble(&mut runtime, host, version, composition)).await?;
+        Box::pin(assemble(
+            &mut runtime,
+            host,
+            version,
+            composition,
+            interruption,
+        ))
+        .await?;
         ready.commit();
         tokio::select! {
-            result = requests => result.map_err(io::Error::other),
-            signal = tokio::signal::ctrl_c() => signal.map(|()| 2),
+            result = &mut requests => result.map_err(io::Error::other),
+            signal = tokio::signal::ctrl_c() => {
+                signal?;
+                interrupted.send_replace(true);
+                // Let the command finish explicit cancellation before disposing its Fiber.
+                let _ = tokio::time::timeout(INTERRUPT_GRACE, &mut requests).await;
+                Ok(2)
+            }
         }
     }
     .await;
@@ -62,6 +80,7 @@ async fn assemble(
     host: CmdlineHostConfig,
     version: &str,
     composition: TrustedCoreComposition,
+    interruption: watch::Receiver<bool>,
 ) -> io::Result<()> {
     runtime
         .mount_service::<_, CmdlineArgs>(CmdlineHostPlugin, host)
@@ -90,6 +109,7 @@ async fn assemble(
             PlatformLoginCommandGroupPlugin,
             Arc::new(CommandGroupService::new(PlatformLoginCommands::new(
                 composition,
+                interruption,
             ))),
         )
         .await?;

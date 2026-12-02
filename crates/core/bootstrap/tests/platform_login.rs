@@ -15,7 +15,7 @@ use std::{
     future::ready,
     io,
     net::SocketAddr,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -61,6 +61,7 @@ struct FakeProvider {
     manifest: LoginProviderManifest,
     readiness: Result<LoginProviderReadiness, LoginError>,
     hangs: bool,
+    cancellation: Option<(PathBuf, Duration)>,
     probes: AtomicUsize,
     begins: AtomicUsize,
     synthetic_subject: &'static str,
@@ -80,6 +81,7 @@ impl FakeProvider {
             },
             readiness: Ok(LoginProviderReadiness::Ready),
             hangs: false,
+            cancellation: None,
             probes: AtomicUsize::new(0),
             begins: AtomicUsize::new(0),
             synthetic_subject,
@@ -133,11 +135,27 @@ impl LoginProvider for FakeProvider {
 
     fn poll<'a>(&'a self, attempt: &'a LoginSecret) -> LoginFuture<'a, ProviderPoll> {
         assert_eq!(attempt.expose(), FIXTURE_ATTEMPT);
+        if self.cancellation.is_some() {
+            return Box::pin(ready(Ok(ProviderPoll::Pending {
+                retry_after: Duration::from_millis(25),
+            })));
+        }
         Box::pin(ready(Ok(ProviderPoll::Authenticated(self.verified()))))
     }
 
     fn cancel<'a>(&'a self, _: &'a LoginSecret) -> LoginFuture<'a, ()> {
-        Box::pin(ready(Ok(())))
+        Box::pin(async move {
+            if let Some((marker, delay)) = &self.cancellation {
+                tokio::fs::write(marker.with_extension("started"), "started\n")
+                    .await
+                    .map_err(|_| LoginError::Storage)?;
+                tokio::time::sleep(*delay).await;
+                tokio::fs::write(marker, "cancelled\n")
+                    .await
+                    .map_err(|_| LoginError::Storage)?;
+            }
+            Ok(())
+        })
     }
 
     fn refresh<'a>(&'a self, credential: &'a LoginSecret) -> LoginFuture<'a, VerifiedLogin> {
@@ -465,7 +483,12 @@ fn sdv_fake_provider_completes_native_cli_roundtrip() {
 }
 
 fn invoke_cli(directory: &Path, command: &str) -> std::process::Output {
-    std::process::Command::new(std::env::current_exe().unwrap())
+    fixture_cli(directory, command).output().unwrap()
+}
+
+fn fixture_cli(directory: &Path, command: &str) -> std::process::Command {
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+    child
         .args([
             "--exact",
             "fixture_platform_login_cli",
@@ -473,9 +496,8 @@ fn invoke_cli(directory: &Path, command: &str) -> std::process::Output {
             "--ignored",
         ])
         .env("CORE_PLATFORM_LOGIN_TEST_COMMAND", command)
-        .env("CORE_PLATFORM_LOGIN_TEST_DIRECTORY", directory)
-        .output()
-        .unwrap()
+        .env("CORE_PLATFORM_LOGIN_TEST_DIRECTORY", directory);
+    child
 }
 
 fn json_lines(output: &[u8]) -> Vec<serde_json::Value> {
@@ -492,20 +514,115 @@ async fn fixture_platform_login_cli() {
     let Some(command) = std::env::var_os("CORE_PLATFORM_LOGIN_TEST_COMMAND") else {
         return;
     };
+    let dir = std::env::var_os("CORE_PLATFORM_LOGIN_TEST_DIRECTORY").unwrap();
+    let mut provider = FakeProvider::new("fixture", "cli-user");
+    if let Ok(delay) = std::env::var("CORE_PLATFORM_LOGIN_TEST_INTERRUPT_DELAY") {
+        provider.cancellation = Some((
+            Path::new(&dir).join("cancelled.fixture"),
+            Duration::from_millis(delay.parse().unwrap()),
+        ));
+    }
     let args = [
         OsString::from("--output-format=json"),
         OsString::from("platform-login"),
         command,
         OsString::from("--data-dir"),
-        std::env::var_os("CORE_PLATFORM_LOGIN_TEST_DIRECTORY").unwrap(),
+        dir,
     ];
-    let code = run_with_composition(
-        args,
-        composition(Arc::new(FakeProvider::new("fixture", "cli-user"))),
-    )
-    .await
-    .unwrap();
+    let code = run_with_composition(args, composition(Arc::new(provider)))
+        .await
+        .unwrap();
     std::process::exit(i32::from(code));
+}
+
+/// SDV for a process signal during provider authorization.
+/// # Brief
+/// Send SIGINT after the user action is visible and verify provider cancellation before exit.
+#[cfg(unix)]
+#[test]
+fn sdv_sigint_cancels_pending_platform_login() {
+    interrupted_cli("300", true);
+}
+
+/// SDV for a process signal with an unresponsive cancel backend.
+/// # Brief
+/// Confirm cancellation is requested and bounded even when the provider does not finish.
+#[cfg(unix)]
+#[test]
+fn sdv_sigint_bounds_unresponsive_provider_cancellation() {
+    interrupted_cli("3000", false);
+}
+
+#[cfg(unix)]
+fn interrupted_cli(provider_delay_ms: &str, cancellation_completes: bool) {
+    use std::{
+        io::{BufRead, BufReader},
+        process::{Command, Stdio},
+        sync::mpsc,
+        thread,
+        time::Instant,
+    };
+
+    let directory = tempfile::tempdir().unwrap();
+    let mut child = fixture_cli(directory.path(), "login")
+        .env(
+            "CORE_PLATFORM_LOGIN_TEST_INTERRUPT_DELAY",
+            provider_delay_ms,
+        )
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stderr = child.stderr.take().unwrap();
+    let (pending, received) = mpsc::sync_channel(1);
+    let reader = thread::spawn(move || {
+        let mut reader = BufReader::new(stderr);
+        let mut line = String::new();
+        let result = reader.read_line(&mut line).map(|_| line);
+        let _ = pending.send(result);
+        io::copy(&mut reader, &mut io::sink()).unwrap();
+    });
+    let visible = received
+        .recv_timeout(Duration::from_secs(10))
+        .ok()
+        .and_then(Result::ok)
+        .and_then(|line| serde_json::from_str::<serde_json::Value>(&line).ok())
+        .is_some_and(|data| data["status"] == "awaiting_user");
+    if !visible {
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!("the CLI did not display the browser action before SIGINT");
+    }
+    let started = Instant::now();
+    let signaled = Command::new("kill")
+        .args(["-INT", &child.id().to_string()])
+        .status()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("the CLI did not exit after SIGINT");
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    let output = child.wait_with_output().unwrap();
+    reader.join().unwrap();
+    assert!(signaled.success());
+    assert_eq!(output.status.code(), Some(2));
+    assert!(started.elapsed() < Duration::from_millis(2500));
+    assert!(directory.path().join("cancelled.started").is_file());
+    assert_eq!(
+        directory.path().join("cancelled.fixture").is_file(),
+        cancellation_completes
+    );
+    let result = json_lines(&output.stdout).pop().unwrap();
+    assert_eq!(result["error"]["code"], "cli.execution_failed");
+    assert_eq!(result["error"]["message"], "platform login cancelled");
+    let status = invoke_cli(directory.path(), "status");
+    assert!(status.status.success());
+    assert!(json_lines(&status.stdout).pop().unwrap()["data"]["session"].is_null());
 }
 
 /// SDV for independent Core transport authentication.

@@ -6,12 +6,14 @@ async fn product_cli_registers_commands_before_ready_and_retires_them_on_shutdow
     let mut runtime = BuiltinRuntime::new();
     let (exit, _requests) = AppExit::channel();
     let (_ready, state) = ReadyController::channel();
+    let (_interrupt, interrupted) = watch::channel(false);
     let host = CmdlineHostConfig::new(Vec::new(), exit, state);
     assemble(
         &mut runtime,
         host,
         "1.2.3",
         TrustedCoreComposition::default(),
+        interrupted,
     )
     .await
     .unwrap();

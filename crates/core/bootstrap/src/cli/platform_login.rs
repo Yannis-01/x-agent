@@ -24,15 +24,27 @@ use std::{
     sync::Arc,
     time::Duration,
 };
+use tokio::sync::watch;
 
 pub(super) const USAGE: &str =
     "codeagent-server platform-login <login|status|logout> --data-dir <path> [--profile <yaml>]";
 
-pub(super) struct PlatformLoginCommands(TrustedCoreComposition);
+const PROVIDER_CANCEL_GRACE: Duration = Duration::from_millis(750);
+
+pub(super) struct PlatformLoginCommands {
+    composition: TrustedCoreComposition,
+    interrupted: watch::Receiver<bool>,
+}
 
 impl PlatformLoginCommands {
-    pub(super) fn new(composition: TrustedCoreComposition) -> Self {
-        Self(composition)
+    pub(super) fn new(
+        composition: TrustedCoreComposition,
+        interrupted: watch::Receiver<bool>,
+    ) -> Self {
+        Self {
+            composition,
+            interrupted,
+        }
     }
 }
 
@@ -44,9 +56,14 @@ impl CommandGroupBackend for PlatformLoginCommands {
     fn execute<'a>(&'a self, caller: &'a Context, intent: &'a CommandIntent) -> CommandFuture<'a> {
         Box::pin(async move {
             let invocation = Invocation::new(intent).map_err(|error| CommandError(error.0))?;
-            run(&caller.root(), invocation, self.0.clone())
-                .await
-                .map_err(|error| CommandError(error.to_string()))
+            run(
+                &caller.root(),
+                invocation,
+                self.composition.clone(),
+                self.interrupted.clone(),
+            )
+            .await
+            .map_err(|error| CommandError(error.to_string()))
         })
     }
 }
@@ -93,6 +110,7 @@ async fn run(
     root: &Context,
     invocation: Invocation,
     composition: TrustedCoreComposition,
+    interrupted: watch::Receiver<bool>,
 ) -> io::Result<CommandResult> {
     let Invocation {
         command,
@@ -136,7 +154,7 @@ async fn run(
         composition,
     )
     .await?;
-    let result = execute(command, &mount.service()).await;
+    let result = execute(command, &mount.service(), interrupted).await;
     let closed = mount.close().await;
     match (result, closed) {
         (Err(error), _) | (Ok(_), Err(error)) => Err(error),
@@ -144,10 +162,14 @@ async fn run(
     }
 }
 
-async fn execute(command: Command, login: &PlatformLoginService) -> io::Result<CommandResult> {
+async fn execute(
+    command: Command,
+    login: &PlatformLoginService,
+    interrupted: watch::Receiver<bool>,
+) -> io::Result<CommandResult> {
     let scope = LoginScope::global();
     match command {
-        Command::Login => await_login(login, &scope).await,
+        Command::Login => await_login(login, &scope, interrupted).await,
         Command::Status => {
             let status = login.status(&scope).await.map_err(io::Error::other)?;
             let display = match &status.session {
@@ -184,14 +206,14 @@ async fn execute(command: Command, login: &PlatformLoginService) -> io::Result<C
 async fn await_login(
     login: &PlatformLoginService,
     scope: &LoginScope,
+    mut interrupted: watch::Receiver<bool>,
 ) -> io::Result<CommandResult> {
     let caller = LoginCaller::new("local-cli").map_err(io::Error::other)?;
-    let mut progress = login
-        .begin(&caller, scope)
-        .await
-        .map_err(io::Error::other)?;
-    let interrupted = tokio::signal::ctrl_c();
-    tokio::pin!(interrupted);
+    let mut progress = tokio::select! {
+        biased;
+        _ = wait_for_interrupt(&mut interrupted) => LoginProgress::Terminal(LoginTerminal::Cancelled),
+        result = login.begin(&caller, scope) => result.map_err(io::Error::other)?,
+    };
     let mut shown = false;
     loop {
         match progress {
@@ -218,9 +240,10 @@ async fn await_login(
                         .map_err(io::Error::other)
                 };
                 progress = tokio::select! {
-                    signal = &mut interrupted => {
-                        let _ = login.cancel(&caller, scope, &attempt_id).await;
-                        signal?;
+                    biased;
+                    _ = wait_for_interrupt(&mut interrupted) => {
+                        let cancellation = login.cancel(&caller, scope, &attempt_id);
+                        let _ = tokio::time::timeout(PROVIDER_CANCEL_GRACE, cancellation).await;
                         LoginProgress::Terminal(LoginTerminal::Cancelled)
                     }
                     result = poll => result?,
@@ -246,6 +269,10 @@ async fn await_login(
             }
         }
     }
+}
+
+async fn wait_for_interrupt(interrupted: &mut watch::Receiver<bool>) {
+    let _ = interrupted.wait_for(|value| *value).await;
 }
 
 fn write_pending(url: &str, code: Option<&str>) -> io::Result<()> {
