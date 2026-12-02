@@ -62,6 +62,7 @@ pub use write_observation::WriteTransactionOutcome;
 pub mod artifact;
 pub mod capability;
 pub mod identity;
+pub mod platform_login;
 pub mod maintenance;
 pub mod policy_advice;
 pub mod updates;

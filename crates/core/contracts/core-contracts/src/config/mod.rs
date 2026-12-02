@@ -15,7 +15,8 @@ pub use plugins::{
     SecretReference, SettingKind, SettingValue,
 };
 pub use profile::{
-    Backup, PluginHealth, Profile, RateLimit, Runtime, Security, Session, Storage, Transport,
+    Backup, PlatformLoginMode, PlatformLoginProfile, PluginHealth, Profile, RateLimit, Runtime,
+    Security, Session, Storage, Transport,
 };
 use std::{sync::Arc, time::SystemTime};
 pub const SCHEMA_VERSION: u32 = 1;

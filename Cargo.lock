@@ -691,6 +691,7 @@ dependencies = [
 name = "codeagent-plugin-cli-integration"
 version = "0.1.0"
 dependencies = [
+ "cmdline-contracts",
  "cordis-plugin-sdk",
  "core-contracts",
  "core-services",
@@ -787,12 +788,14 @@ dependencies = [
 name = "codeagent-plugin-identity-and-credentials"
 version = "0.1.0"
 dependencies = [
+ "agent-local-credentials",
  "codeagent-plugin-session-management",
  "cordis-plugin-sdk",
  "core-contracts",
  "core-services",
  "getrandom 0.4.3",
  "hex",
+ "ring",
  "serde",
  "serde_json",
  "sha2",
@@ -800,6 +803,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
+ "url",
  "zeroize",
 ]
 

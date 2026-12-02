@@ -14,6 +14,18 @@
 
 [ "dependencies" ]
 
+[ "dependencies"."agent-local-credentials" ]
+"path" = "../../../../common/local-credentials"
+
+[ "dependencies"."ring" ]
+"version" = "0.17"
+
+[ "dependencies"."tempfile" ]
+"version" = "3"
+
+[ "dependencies"."url" ]
+"version" = "2"
+
 [ "dependencies"."core-contracts" ]
 "path" = "../../../contracts/core-contracts"
 
@@ -44,7 +56,7 @@
 
 [ "dependencies"."tokio" ]
 "version" = "1"
-"features" = ["sync"]
+"features" = ["rt", "sync", "time"]
 
 [ "dependencies"."zeroize" ]
 "version" = "1"
@@ -56,9 +68,6 @@
 
 [ "dev-dependencies"."codeagent-plugin-session-management" ]
 "path" = "../../context-management/session-management"
-
-[ "dev-dependencies"."tempfile" ]
-"version" = "3"
 
 [ "dev-dependencies"."tokio" ]
 "version" = "1"

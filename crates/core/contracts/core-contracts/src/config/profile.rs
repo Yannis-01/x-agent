@@ -231,6 +231,9 @@ pub struct Security {
     pub require_signed_plugins: bool,
     pub enforce_policy: bool,
     pub reject_outside_workspace_links: bool,
+    /// Startup policy for the login provider selected by a trusted host.
+    #[serde(skip_serializing_if = "PlatformLoginProfile::is_default")]
+    pub platform_login: PlatformLoginProfile,
 }
 
 impl Default for Security {
@@ -239,6 +242,34 @@ impl Default for Security {
             require_signed_plugins: true,
             enforce_policy: true,
             reject_outside_workspace_links: true,
+            platform_login: PlatformLoginProfile::default(),
         }
+    }
+}
+
+/// Whether a usable platform login provider is a prerequisite for startup.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlatformLoginMode {
+    /// Start with an unavailable login capability when no provider is ready.
+    #[default]
+    Optional,
+    /// Publish readiness only after the provider passes its probe.
+    Required,
+}
+
+/// Policy received from the startup profile. Only the trusted host can supply an implementation.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PlatformLoginProfile {
+    /// Determines whether an unavailable provider blocks readiness.
+    pub mode: PlatformLoginMode,
+    /// Optionally pin the provider identifier declared by the bound instance.
+    pub expected_provider_id: Option<String>,
+}
+
+impl PlatformLoginProfile {
+    fn is_default(&self) -> bool {
+        self == &Self::default()
     }
 }

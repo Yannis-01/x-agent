@@ -54,7 +54,9 @@ pub use service::{
     preview_builtin_persistence, preview_builtin_plugin,
 };
 pub use service::{InstalledWorkerRuntime, WorkerBinding};
-pub use service::{LocalService, ReasonCode, ServiceState, ServiceStatus, StatusFile};
+pub use service::{
+    LocalService, ReasonCode, ServiceState, ServiceStatus, StatusFile, TrustedCoreComposition,
+};
 pub use service::{confirm_local_session_recovery, initialize_local_worker_state};
 mod persistence;
 mod recovery_report;

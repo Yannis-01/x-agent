@@ -1,6 +1,6 @@
 //! 配置值域与安全参数的单向覆盖规则。
 
-use super::{ConfigError, Profile};
+use super::{ConfigError, PlatformLoginMode, Profile};
 use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -10,6 +10,26 @@ impl Profile {
     #[doc(hidden)]
     pub fn validate(&self, origin: &str) -> Result<(), ConfigError> {
         let invalid = |field, reason| ConfigError::invalid(origin, field, reason);
+        if self
+            .security
+            .platform_login
+            .expected_provider_id
+            .as_ref()
+            .is_some_and(|id| {
+                id.is_empty()
+                    || id.len() > 64
+                    || !id.bytes().all(|byte| {
+                        byte.is_ascii_lowercase()
+                            || byte.is_ascii_digit()
+                            || matches!(byte, b'-' | b'_' | b'.')
+                    })
+            })
+        {
+            return Err(invalid(
+                "security.platform_login.expected_provider_id",
+                "invalid platform login provider identifier",
+            ));
+        }
         let ipv4 = IpAddr::V4(Ipv4Addr::LOCALHOST);
         let ipv6 = IpAddr::V6(Ipv6Addr::LOCALHOST);
         let bind = &self.transport.bind;
@@ -154,6 +174,17 @@ impl Profile {
                 "security.reject_outside_workspace_links",
                 prior.security.reject_outside_workspace_links
                     && !self.security.reject_outside_workspace_links,
+            ),
+            (
+                "security.platform_login.mode",
+                prior.security.platform_login.mode == PlatformLoginMode::Required
+                    && self.security.platform_login.mode != PlatformLoginMode::Required,
+            ),
+            (
+                "security.platform_login.expected_provider_id",
+                prior.security.platform_login.expected_provider_id.is_some()
+                    && self.security.platform_login.expected_provider_id
+                        != prior.security.platform_login.expected_provider_id,
             ),
             (
                 "runtime.turn_deadline_seconds",

@@ -1,0 +1,592 @@
+use codeagent_plugin_identity_and_credentials::{
+    LoginProviderLease, LoginProviderPlugin, LoginProviderPluginConfig, PlatformLoginControl,
+    PlatformLoginPlugin, PlatformLoginPluginConfig,
+};
+use cordis_plugin_sdk::{Context, FiberHandle, FiberState, Runtime};
+use core_contracts::platform_login::{
+    LOGIN_PROVIDER_API_MAJOR, LoginCaller, LoginError, LoginInteraction, LoginProgress,
+    LoginProviderCapabilities, LoginProviderManifest, LoginProviderReadiness, LoginScope,
+    LoginSecret, LoginTerminal, PlatformAccount, PlatformAccountKey, PlatformLoginStorageKey,
+    ProviderBegin, ProviderPoll, RefreshReason, RemoteRevocation, VerifiedLogin,
+};
+use core_services::{
+    AuthenticatedUserProfile, AuthenticatedUserProfilePublisher, LoginFuture, LoginProvider,
+    LoginProviderService, PlatformAccountView, PlatformLoginService,
+};
+use std::{
+    collections::VecDeque,
+    fs::{self, File},
+    path::Path,
+    pin::pin,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use tokio::sync::Notify;
+
+struct Gate {
+    entering: Notify,
+    release: Notify,
+}
+
+impl Gate {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            entering: Notify::new(),
+            release: Notify::new(),
+        })
+    }
+
+    async fn wait(&self) {
+        self.entering.notify_one();
+        self.release.notified().await;
+    }
+}
+
+enum Step {
+    Immediate(&'static str, &'static str),
+    Held(&'static str, &'static str, Arc<Gate>),
+    Pending,
+}
+
+struct FakeProvider {
+    manifest: LoginProviderManifest,
+    steps: Mutex<VecDeque<Step>>,
+    refresh_gate: Option<Arc<Gate>>,
+    refresh_calls: Arc<AtomicUsize>,
+    fail_revoke: bool,
+}
+
+impl FakeProvider {
+    fn new(id: &str, authority: &str, steps: impl IntoIterator<Item = Step>) -> Self {
+        Self {
+            manifest: LoginProviderManifest {
+                api_major: LOGIN_PROVIDER_API_MAJOR,
+                provider_id: id.into(),
+                authority: authority.into(),
+                capabilities: LoginProviderCapabilities {
+                    refresh: true,
+                    revoke: true,
+                },
+            },
+            steps: Mutex::new(steps.into_iter().collect()),
+            refresh_gate: None,
+            refresh_calls: Arc::new(AtomicUsize::new(0)),
+            fail_revoke: false,
+        }
+    }
+
+    fn verified(&self, name: &str, domain: &str) -> VerifiedLogin {
+        VerifiedLogin {
+            account: PlatformAccount {
+                key: PlatformAccountKey {
+                    provider_id: self.manifest.provider_id.clone(),
+                    authority: self.manifest.authority.clone(),
+                    domain: domain.into(),
+                    subject: name.into(),
+                },
+                display_name: Some(name.into()),
+                avatar_url: None,
+                email: None,
+            },
+            credential: LoginSecret::new(format!("fake-opaque-credential-{name}")).unwrap(),
+            expires_at: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+                + 600,
+        }
+    }
+}
+
+impl LoginProvider for FakeProvider {
+    fn manifest(&self) -> &LoginProviderManifest {
+        &self.manifest
+    }
+
+    fn readiness(&self) -> LoginFuture<'_, LoginProviderReadiness> {
+        Box::pin(async { Ok(LoginProviderReadiness::Ready) })
+    }
+
+    fn begin<'a>(&'a self, _: &'a LoginScope) -> LoginFuture<'a, ProviderBegin> {
+        Box::pin(async move {
+            let step = self.steps.lock().unwrap().pop_front().unwrap();
+            match step {
+                Step::Immediate(subject, domain) => {
+                    Ok(ProviderBegin::Authenticated(self.verified(subject, domain)))
+                }
+                Step::Held(subject, domain, gate) => {
+                    gate.wait().await;
+                    Ok(ProviderBegin::Authenticated(self.verified(subject, domain)))
+                }
+                Step::Pending => Ok(ProviderBegin::Pending {
+                    attempt: LoginSecret::new("synthetic-attempt".into()).unwrap(),
+                    interaction: LoginInteraction {
+                        verification_url: "https://example.test/verify".into(),
+                        user_code: Some("TEST-123".into()),
+                        expires_in: Duration::from_secs(300),
+                        poll_interval: Duration::from_secs(1),
+                    },
+                }),
+            }
+        })
+    }
+
+    fn poll<'a>(&'a self, _: &'a LoginSecret) -> LoginFuture<'a, ProviderPoll> {
+        Box::pin(async {
+            Ok(ProviderPoll::Pending {
+                retry_after: Duration::from_secs(1),
+            })
+        })
+    }
+
+    fn cancel<'a>(&'a self, _: &'a LoginSecret) -> LoginFuture<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn refresh<'a>(&'a self, _: &'a LoginSecret) -> LoginFuture<'a, VerifiedLogin> {
+        Box::pin(async move {
+            self.refresh_calls.fetch_add(1, Ordering::Relaxed);
+            if let Some(gate) = &self.refresh_gate {
+                gate.wait().await;
+            }
+            Ok(self.verified("A", "domain-a"))
+        })
+    }
+
+    fn revoke<'a>(&'a self, _: &'a LoginSecret) -> LoginFuture<'a, ()> {
+        Box::pin(async move {
+            if self.fail_revoke {
+                return Err(LoginError::ProviderUnavailable);
+            }
+            Ok(())
+        })
+    }
+}
+
+struct Harness {
+    root: Context,
+    platform: FiberHandle,
+    facade: Arc<PlatformLoginService>,
+    view: Arc<PlatformAccountView>,
+    control: PlatformLoginControl,
+    _runtime: Runtime,
+    _lookup: Arc<LoginProviderLease>,
+}
+
+impl Harness {
+    async fn start(data_dir: &Path) -> Self {
+        let runtime = Runtime::new(tokio::runtime::Handle::current());
+        let root = runtime.context();
+        let host = root.clone();
+        let lookup: Arc<LoginProviderLease> = Arc::new(move || {
+            host.lease_visible::<LoginProviderService>()
+                .map_err(|_| LoginError::ProviderUnavailable)
+        });
+        let lock = Arc::new(File::open(data_dir.join("instance-test")).unwrap());
+        let control = PlatformLoginControl::default();
+        let platform = root
+            .plugin(
+                PlatformLoginPlugin,
+                PlatformLoginPluginConfig::new(
+                    data_dir.to_owned(),
+                    Arc::downgrade(&lookup),
+                    lock,
+                    Some(Arc::new(PlatformLoginStorageKey::new([6; 32]).unwrap())),
+                    control.clone(),
+                ),
+            )
+            .await
+            .unwrap();
+        assert_eq!(platform.ready().await.unwrap().state, FiberState::Active);
+        let facade = root.lookup_service::<PlatformLoginService>().unwrap();
+        let view = root.lookup_service::<PlatformAccountView>().unwrap();
+        Self {
+            root,
+            platform,
+            facade,
+            view,
+            control,
+            _runtime: runtime,
+            _lookup: lookup,
+        }
+    }
+
+    async fn mount(&self, provider: FakeProvider, generation: u64) -> FiberHandle {
+        let handle = self
+            .root
+            .plugin(
+                LoginProviderPlugin,
+                LoginProviderPluginConfig::new(
+                    Arc::new(provider),
+                    None,
+                    generation,
+                    Duration::from_secs(1),
+                ),
+            )
+            .await
+            .unwrap();
+        assert_eq!(handle.ready().await.unwrap().state, FiberState::Active);
+        handle
+    }
+}
+
+fn data_dir() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    File::create(dir.path().join("instance-test")).unwrap();
+    dir
+}
+
+fn owner() -> LoginCaller {
+    LoginCaller::new("original-caller").unwrap()
+}
+
+async fn subject(service: &PlatformLoginService, scope: &LoginScope) -> Option<String> {
+    service
+        .status(scope)
+        .await
+        .unwrap()
+        .session
+        .map(|session| session.account.key.subject)
+}
+
+/// SDV for an old response arriving while provider removal drains its lease.
+#[tokio::test]
+async fn sdv_disposed_provider_cannot_commit() {
+    let data = data_dir();
+    let gate = Gate::new();
+    let harness = Harness::start(data.path()).await;
+    let a = harness
+        .mount(
+            FakeProvider::new(
+                "a",
+                "https://a.example.test",
+                [Step::Held("A", "domain-a", gate.clone())],
+            ),
+            1,
+        )
+        .await;
+    let service = harness.facade.clone();
+    let pending = tokio::spawn(async move { service.begin(&owner(), &LoginScope::global()).await });
+    gate.entering.notified().await;
+    let control = harness.control.clone();
+    let retirement_started = Arc::new(Notify::new());
+    let retiring = retirement_started.clone();
+    let changing = tokio::spawn(async move {
+        control
+            .change_provider(Some(1), async move {
+                retiring.notify_one();
+                a.dispose().await.map_err(std::io::Error::other)?;
+                Ok(())
+            })
+            .await
+    });
+    retirement_started.notified().await;
+    gate.release.notify_one();
+    changing.await.unwrap().unwrap();
+    assert_eq!(pending.await.unwrap(), Err(LoginError::StaleResult));
+    assert!(harness.view.snapshot().is_empty());
+    let b = harness
+        .mount(
+            FakeProvider::new(
+                "b",
+                "https://b.example.test",
+                [Step::Immediate("B", "domain-b")],
+            ),
+            2,
+        )
+        .await;
+    let scope = LoginScope::global();
+    assert!(matches!(
+        harness.facade.begin(&owner(), &scope).await,
+        Ok(LoginProgress::Authenticated(_))
+    ));
+    assert_eq!(subject(&harness.facade, &scope).await.as_deref(), Some("B"));
+    b.dispose().await.unwrap();
+    harness.platform.dispose().await.unwrap();
+}
+
+/// SDV for a storage write failure followed by restart from the prior snapshot.
+#[tokio::test]
+async fn sdv_failed_commit_preserves_previous_login() {
+    let data = data_dir();
+    let renamed = data.path().with_extension("offline");
+    let scope = LoginScope::global();
+    let harness = Harness::start(data.path()).await;
+    let provider = harness
+        .mount(
+            FakeProvider::new(
+                "a",
+                "https://a.example.test",
+                [
+                    Step::Immediate("A", "domain-a"),
+                    Step::Immediate("B", "domain-a"),
+                ],
+            ),
+            1,
+        )
+        .await;
+    harness.facade.begin(&owner(), &scope).await.unwrap();
+    let mut profile = harness.view.subscribe();
+    profile.borrow_and_update();
+    fs::rename(data.path(), &renamed).unwrap();
+    let failure = harness.facade.begin(&owner(), &scope).await;
+    fs::rename(&renamed, data.path()).unwrap();
+    assert_eq!(failure, Err(LoginError::Storage));
+    assert!(!profile.has_changed().unwrap());
+    assert_eq!(subject(&harness.facade, &scope).await.as_deref(), Some("A"));
+    provider.dispose().await.unwrap();
+    harness.platform.dispose().await.unwrap();
+    let recovered = Harness::start(data.path()).await;
+    assert_eq!(
+        subject(&recovered.facade, &scope).await.as_deref(),
+        Some("A")
+    );
+}
+
+/// SDV for completing local logout before two independent remote responses.
+#[tokio::test]
+async fn sdv_logout_fences_pending_login_and_refresh() {
+    let data = data_dir();
+    let login_gate = Gate::new();
+    let refresh_gate = Gate::new();
+    let harness = Harness::start(data.path()).await;
+    let mut provider = FakeProvider::new(
+        "a",
+        "https://a.example.test",
+        [
+            Step::Immediate("A", "domain-a"),
+            Step::Held("B", "domain-a", login_gate.clone()),
+        ],
+    );
+    provider.refresh_gate = Some(refresh_gate.clone());
+    let _provider = harness.mount(provider, 1).await;
+    let scope = LoginScope::global();
+    harness.facade.begin(&owner(), &scope).await.unwrap();
+    let service = harness.facade.clone();
+    let login = tokio::spawn(async move { service.begin(&owner(), &LoginScope::global()).await });
+    login_gate.entering.notified().await;
+    let service = harness.facade.clone();
+    let refresh = tokio::spawn(async move {
+        service
+            .refresh(&LoginScope::global(), RefreshReason::Explicit)
+            .await
+    });
+    refresh_gate.entering.notified().await;
+    assert_eq!(
+        harness.facade.logout(&scope).await.unwrap().remote,
+        RemoteRevocation::Revoked
+    );
+    login_gate.release.notify_one();
+    refresh_gate.release.notify_one();
+    assert_eq!(login.await.unwrap(), Err(LoginError::StaleResult));
+    assert_eq!(refresh.await.unwrap(), Err(LoginError::StaleResult));
+    assert_eq!(subject(&harness.facade, &scope).await, None);
+    assert!(harness.view.snapshot().is_empty());
+}
+
+/// SDV for distinct account keys even when the user-visible subject matches.
+#[tokio::test]
+async fn sdv_account_key_isolates_provider_authority_and_domain() {
+    let data = data_dir();
+    let harness = Harness::start(data.path()).await;
+    let a = harness
+        .mount(
+            FakeProvider::new(
+                "a",
+                "https://a.example.test",
+                [
+                    Step::Immediate("A", "domain-a"),
+                    Step::Immediate("A", "domain-b"),
+                ],
+            ),
+            1,
+        )
+        .await;
+    let first = LoginScope::new("first").unwrap();
+    let other_domain = LoginScope::new("other-domain").unwrap();
+    let third = LoginScope::new("third").unwrap();
+    harness.facade.begin(&owner(), &first).await.unwrap();
+    harness.facade.begin(&owner(), &other_domain).await.unwrap();
+    a.dispose().await.unwrap();
+    let _b = harness
+        .mount(
+            FakeProvider::new(
+                "b",
+                "https://b.example.test",
+                [Step::Immediate("A", "domain-a")],
+            ),
+            2,
+        )
+        .await;
+    harness.facade.begin(&owner(), &third).await.unwrap();
+    let view = harness.view.snapshot();
+    let first_key = &view.get(&first).unwrap().account.key;
+    let other_domain_key = &view.get(&other_domain).unwrap().account.key;
+    let third_key = &view.get(&third).unwrap().account.key;
+    assert_eq!(first_key.subject, third_key.subject);
+    assert_ne!(first_key.domain, other_domain_key.domain);
+    assert_ne!(first_key.provider_id, third_key.provider_id);
+    assert_ne!(first_key.authority, third_key.authority);
+    assert_eq!(
+        harness
+            .facade
+            .refresh(&first, RefreshReason::Explicit)
+            .await,
+        Err(LoginError::ReauthenticationRequired)
+    );
+}
+
+/// SDV for distinct publications for platform and verified enterprise identity.
+#[tokio::test]
+async fn sdv_neutral_profile_preserves_release_targeting() {
+    let data = data_dir();
+    let harness = Harness::start(data.path()).await;
+    let enterprise = AuthenticatedUserProfilePublisher::default();
+    enterprise.publish(Some(AuthenticatedUserProfile {
+        account: "enterprise-user".into(),
+        department: "enterprise-department".into(),
+    }));
+    let enterprise_view = enterprise.service();
+    let original = enterprise_view.snapshot();
+    let _provider = harness
+        .mount(
+            FakeProvider::new(
+                "a",
+                "https://a.example.test",
+                [Step::Immediate("A", "domain-a")],
+            ),
+            1,
+        )
+        .await;
+    let scope = LoginScope::global();
+    harness.facade.begin(&owner(), &scope).await.unwrap();
+    assert_eq!(
+        harness
+            .view
+            .snapshot()
+            .get(&scope)
+            .unwrap()
+            .account
+            .key
+            .subject,
+        "A"
+    );
+    let unchanged = enterprise_view.snapshot();
+    assert_eq!(unchanged.revision, original.revision);
+    assert_eq!(unchanged.profile.unwrap().account, "enterprise-user");
+}
+
+/// SDV for durable logout even when the provider cannot confirm revocation.
+#[tokio::test]
+async fn sdv_logout_cleanup_failure_does_not_restore_credentials() {
+    let data = data_dir();
+    let harness = Harness::start(data.path()).await;
+    let mut provider = FakeProvider::new(
+        "a",
+        "https://a.example.test",
+        [Step::Immediate("A", "domain-a")],
+    );
+    provider.fail_revoke = true;
+    let provider = harness.mount(provider, 1).await;
+    let scope = LoginScope::global();
+    harness.facade.begin(&owner(), &scope).await.unwrap();
+    let outcome = harness.facade.logout(&scope).await.unwrap();
+    assert!(outcome.had_session);
+    assert_eq!(outcome.remote, RemoteRevocation::Unconfirmed);
+    provider.dispose().await.unwrap();
+    harness.platform.dispose().await.unwrap();
+    let recovered = Harness::start(data.path()).await;
+    assert_eq!(subject(&recovered.facade, &scope).await, None);
+    assert!(recovered.view.snapshot().is_empty());
+}
+
+/// SDV for caller-bound polling and idempotent cancellation.
+#[tokio::test]
+async fn sdv_other_caller_cannot_poll_or_cancel_attempt() {
+    let data = data_dir();
+    let harness = Harness::start(data.path()).await;
+    let _provider = harness
+        .mount(
+            FakeProvider::new("a", "https://a.example.test", [Step::Pending]),
+            1,
+        )
+        .await;
+    let scope = LoginScope::global();
+    let LoginProgress::AwaitingUser { attempt_id, .. } =
+        harness.facade.begin(&owner(), &scope).await.unwrap()
+    else {
+        panic!("provider should have supplied a pending attempt");
+    };
+    let other = LoginCaller::new("different-caller").unwrap();
+    let another_scope = LoginScope::new("different-scope").unwrap();
+    assert_eq!(
+        harness.facade.poll(&other, &scope, &attempt_id).await,
+        Err(LoginError::AttemptUnavailable)
+    );
+    assert_eq!(
+        harness.facade.cancel(&other, &scope, &attempt_id).await,
+        Err(LoginError::AttemptUnavailable)
+    );
+    assert_eq!(
+        harness
+            .facade
+            .poll(&owner(), &another_scope, &attempt_id)
+            .await,
+        Err(LoginError::AttemptUnavailable)
+    );
+    assert!(matches!(
+        harness.facade.poll(&owner(), &scope, &attempt_id).await,
+        Ok(LoginProgress::AwaitingUser { .. })
+    ));
+    for _ in 0..2 {
+        assert_eq!(
+            harness.facade.cancel(&owner(), &scope, &attempt_id).await,
+            Ok(LoginProgress::Terminal(LoginTerminal::Cancelled))
+        );
+    }
+}
+
+/// SDV for coalescing renewal without coupling provider work to a single waiter.
+#[tokio::test]
+async fn sdv_refresh_survives_waiter_cancellation_and_advances_only_credential_version() {
+    let data = data_dir();
+    let gate = Gate::new();
+    let mut provider = FakeProvider::new(
+        "a",
+        "https://a.example.test",
+        [Step::Immediate("A", "domain-a")],
+    );
+    provider.refresh_gate = Some(gate.clone());
+    let calls = provider.refresh_calls.clone();
+    let harness = Harness::start(data.path()).await;
+    let _provider = harness.mount(provider, 1).await;
+    let scope = LoginScope::global();
+    harness.facade.begin(&owner(), &scope).await.unwrap();
+
+    let service = harness.facade.clone();
+    let first = tokio::spawn(async move {
+        service
+            .refresh(&LoginScope::global(), RefreshReason::Explicit)
+            .await
+    });
+    gate.entering.notified().await;
+    let mut second = pin!(harness.facade.refresh(&scope, RefreshReason::Expiring));
+    tokio::select! {
+        biased;
+        result = &mut second => panic!("refresh completed before provider released: {result:?}"),
+        () = tokio::task::yield_now() => {}
+    }
+    first.abort();
+    gate.release.notify_one();
+    let renewed = tokio::time::timeout(Duration::from_secs(2), second)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(renewed.login_version, 1);
+    assert_eq!(renewed.credential_version, 2);
+    assert_eq!(renewed.account.key.subject, "A");
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+}

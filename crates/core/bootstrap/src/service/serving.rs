@@ -802,6 +802,10 @@ impl LocalService {
         } else {
             Ok(())
         };
+        let platform_login_done = match self.platform_login.take() {
+            Some(platform_login) => platform_login.close().await,
+            None => Ok(()),
+        };
         let disposed = self.runtime.shutdown().await.map_err(io::Error::other);
         // 各清理阶段已经执行完毕。合并结果时保留先发生阶段的错误。
         let result = served
@@ -813,6 +817,7 @@ impl LocalService {
             .and(audit_retention_done)
             .and(snapshot_checks_done)
             .and(snapshotted)
+            .and(platform_login_done)
             .and(disposed);
         let reason = if reattachment_incomplete {
             ReasonCode::BuiltinPersistenceUnavailable

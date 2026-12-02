@@ -54,6 +54,8 @@ pub(crate) mod manual_health;
 pub(crate) mod model_credentials;
 mod online_provider;
 pub(crate) mod operator_maintenance;
+pub(crate) mod platform_login;
+pub use platform_login::TrustedCoreComposition;
 mod plugin_admin_recovery;
 mod plugin_emergency;
 mod plugin_state_init;
@@ -72,6 +74,7 @@ mod serving;
 mod shutdown;
 mod snapshot_worker;
 mod startup;
+pub(crate) use startup::TrustedStartupPlugins;
 mod startup_resources;
 mod status_file;
 pub(crate) mod stop_control;
@@ -102,6 +105,7 @@ pub struct LocalService {
     listener: TcpListener,
     // 外部持久化任务可克隆此租约，避免服务 Future 结束后与下一实例并发写入。
     instance_lock: Arc<File>,
+    platform_login: Option<platform_login::PlatformLoginMount>,
     runtime: BuiltinRuntime,
     transport: Transport,
     bucket: rate_limit::TokenBucket,

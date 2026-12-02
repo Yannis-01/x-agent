@@ -4,8 +4,8 @@ use codeagent_plugin_agent_runtime::agent_loop::TextOperation;
 use codeagent_plugin_configuration_and_feature_flags::Profile;
 use codeagent_plugin_model_providers::LoopbackModelProvider;
 use core_bootstrap::{
-    LocalService, ReasonCode, WasiMemoryBinding, WasiTextBinding, WorkerBinding, WorkerTextGateway,
-    compose_fingerprints,
+    LocalService, ReasonCode, TrustedCoreComposition, WasiMemoryBinding, WasiTextBinding,
+    WorkerBinding, WorkerTextGateway, compose_fingerprints,
 };
 use std::{env, ffi::OsString, io, net::SocketAddr, path::PathBuf, process::ExitCode};
 
@@ -20,6 +20,8 @@ mod install_plugin;
 #[cfg(any(windows, target_os = "linux", target_os = "macos", test))]
 #[path = "cli/launcher_credentials.rs"]
 mod launcher_credentials;
+#[path = "cli/platform_login.rs"]
+mod platform_login;
 #[path = "cli/platform_stop.rs"]
 mod platform_stop;
 #[path = "cli/plugin_state_init.rs"]
@@ -292,7 +294,10 @@ fn text_route_operations(
     Ok(operations)
 }
 
-async fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
+async fn run(
+    args: impl Iterator<Item = OsString>,
+    composition: TrustedCoreComposition,
+) -> io::Result<()> {
     let mut args = args.peekable();
     if args.peek().is_some_and(|arg| arg == "--health-check") {
         if args.nth(1).is_some() {
@@ -361,6 +366,7 @@ async fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
         println!("{}", session_recovery::USAGE);
         println!("{}", service_definition::USAGE);
         println!("{}", service_manager::USAGE);
+        println!("{}", platform_login::USAGE);
         return Ok(());
     };
     let release_query = product_releases::query_config(disable_update)?;
@@ -591,12 +597,12 @@ async fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
         }
         Ok(())
     };
-    let mut service = LocalService::open_with_runtime(
+    let mut service = LocalService::open_configured(
         &data_dir,
         bind,
         &bearer,
         &profile,
-        trust,
+        crate::service::TrustedStartupPlugins::with_composition(trust, composition),
         prepare_runtime,
         prepare,
     )
@@ -651,15 +657,55 @@ async fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
 }
 
 pub fn main() -> ExitCode {
-    run_main(env::args_os().skip(1), None)
+    run_main(
+        env::args_os().skip(1),
+        None,
+        TrustedCoreComposition::default(),
+    )
 }
 
 /// Start Core, with top-level commands supplied by the configured CLI plugins.
 pub fn main_with_commands(version: &str) -> ExitCode {
-    run_main(env::args_os().skip(1), Some(version))
+    run_main(
+        env::args_os().skip(1),
+        Some(version),
+        TrustedCoreComposition::default(),
+    )
 }
 
-fn run_main(args: impl Iterator<Item = OsString>, version: Option<&str>) -> ExitCode {
+/// Start Core through the standard command dispatcher with a trusted static provider binding.
+pub fn main_with_composition(composition: TrustedCoreComposition) -> ExitCode {
+    run_main(
+        env::args_os().skip(1),
+        Some(crate::PRODUCT_VERSION),
+        composition,
+    )
+}
+
+/// Dispatch the composed Core command line, with arguments following the executable name.
+pub async fn run_with_composition(
+    args: impl IntoIterator<Item = OsString>,
+    composition: TrustedCoreComposition,
+) -> io::Result<u8> {
+    let mut args = args.into_iter().peekable();
+    if args
+        .peek()
+        .is_some_and(|arg| arg == "--prepare-update-task")
+    {
+        args.next();
+        return Ok(product_releases::prepare_task(args));
+    }
+    if let Some(version) = command_version(args.peek(), Some(crate::PRODUCT_VERSION)) {
+        return command_host::run(args.collect(), version, composition).await;
+    }
+    run(args, composition).await.map(|()| 0)
+}
+
+fn run_main(
+    args: impl Iterator<Item = OsString>,
+    version: Option<&str>,
+    composition: TrustedCoreComposition,
+) -> ExitCode {
     let mut args = args.peekable();
     if args
         .peek()
@@ -668,10 +714,12 @@ fn run_main(args: impl Iterator<Item = OsString>, version: Option<&str>) -> Exit
         args.next();
         return ExitCode::from(product_releases::prepare_task(args));
     }
-    if let Some(version) = version
-        && args.peek().is_some_and(|first| !is_legacy_startup(first))
-    {
-        return match crate::runtime::run(Box::pin(command_host::run(args.collect(), version))) {
+    if let Some(version) = command_version(args.peek(), version) {
+        return match crate::runtime::run(Box::pin(command_host::run(
+            args.collect(),
+            version,
+            composition,
+        ))) {
             Ok(code) => ExitCode::from(code),
             Err(error) => {
                 eprintln!("CodeAgent command error: {error}");
@@ -679,7 +727,7 @@ fn run_main(args: impl Iterator<Item = OsString>, version: Option<&str>) -> Exit
             }
         };
     }
-    let result = crate::runtime::run(run(args));
+    let result = crate::runtime::run(run(args, composition));
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
@@ -687,6 +735,19 @@ fn run_main(args: impl Iterator<Item = OsString>, version: Option<&str>) -> Exit
             ExitCode::FAILURE
         }
     }
+}
+
+fn command_version<'a>(first: Option<&OsString>, version: Option<&'a str>) -> Option<&'a str> {
+    let first = first?;
+    if !is_legacy_startup(first) {
+        return version.or_else(|| {
+            let first = first.to_str()?;
+            (matches!(first, "platform-login" | "--output-format")
+                || first.starts_with("--output-format="))
+            .then_some(crate::PRODUCT_VERSION)
+        });
+    }
+    None
 }
 
 fn is_legacy_startup(first: &std::ffi::OsStr) -> bool {

@@ -65,6 +65,8 @@ pub mod policy;
 pub use policy::*;
 pub mod identity;
 pub use identity::*;
+pub mod platform_login;
+pub use platform_login::*;
 pub mod background;
 pub use background::*;
 pub mod primary_watch;

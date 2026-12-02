@@ -1,0 +1,596 @@
+//! Platform login through the public bootstrap and normal command dispatcher.
+
+use core_bootstrap::{LocalService, TrustedCoreComposition, cli::run_with_composition};
+use core_contracts::{
+    config::Profile,
+    platform_login::{
+        LoginCaller, LoginError, LoginInteraction, LoginProgress, LoginProviderCapabilities,
+        LoginProviderManifest, LoginProviderReadiness, LoginScope, LoginSecret, PlatformAccount,
+        PlatformAccountKey, PlatformLoginStorageKey, ProviderBegin, ProviderPoll, VerifiedLogin,
+    },
+};
+use core_services::{LoginFuture, LoginProvider};
+use std::{
+    ffi::OsString,
+    future::ready,
+    io,
+    net::SocketAddr,
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpStream,
+    sync::oneshot,
+};
+
+fn loopback() -> SocketAddr {
+    "127.0.0.1:0".parse().unwrap()
+}
+
+async fn get(address: SocketAddr, path: &str, headers: &str) -> String {
+    request(address, "GET", path, headers, "").await
+}
+
+async fn request(
+    address: SocketAddr,
+    method: &str,
+    path: &str,
+    headers: &str,
+    body: &str,
+) -> String {
+    let mut stream = TcpStream::connect(address).await.unwrap();
+    stream
+        .write_all(format!("{method} {path} HTTP/1.1\r\nHost: {address}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes())
+        .await
+        .unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).await.unwrap();
+    response
+}
+
+const FIXTURE_CREDENTIAL: &str = "test-platform-session-opaque";
+const FIXTURE_ATTEMPT: &str = "test-platform-provider-attempt-opaque";
+const VERIFICATION_URL: &str = "https://login.example.invalid/device";
+
+struct FakeProvider {
+    manifest: LoginProviderManifest,
+    readiness: Result<LoginProviderReadiness, LoginError>,
+    hangs: bool,
+    probes: AtomicUsize,
+    begins: AtomicUsize,
+    synthetic_subject: &'static str,
+}
+
+impl FakeProvider {
+    fn new(provider_id: &str, synthetic_subject: &'static str) -> Self {
+        Self {
+            manifest: LoginProviderManifest {
+                api_major: 1,
+                provider_id: provider_id.into(),
+                authority: "https://login.example.invalid".into(),
+                capabilities: LoginProviderCapabilities {
+                    refresh: true,
+                    revoke: true,
+                },
+            },
+            readiness: Ok(LoginProviderReadiness::Ready),
+            hangs: false,
+            probes: AtomicUsize::new(0),
+            begins: AtomicUsize::new(0),
+            synthetic_subject,
+        }
+    }
+
+    fn verified(&self) -> VerifiedLogin {
+        VerifiedLogin {
+            account: PlatformAccount {
+                key: PlatformAccountKey {
+                    provider_id: self.manifest.provider_id.clone(),
+                    authority: self.manifest.authority.clone(),
+                    domain: "test-tenant".into(),
+                    subject: self.synthetic_subject.into(),
+                },
+                display_name: Some("Test User".into()),
+                avatar_url: None,
+                email: None,
+            },
+            credential: LoginSecret::new(FIXTURE_CREDENTIAL.into()).unwrap(),
+            expires_at: 4_000_000_000,
+        }
+    }
+}
+
+impl LoginProvider for FakeProvider {
+    fn manifest(&self) -> &LoginProviderManifest {
+        &self.manifest
+    }
+
+    fn readiness(&self) -> LoginFuture<'_, LoginProviderReadiness> {
+        self.probes.fetch_add(1, Ordering::SeqCst);
+        if self.hangs {
+            return Box::pin(std::future::pending());
+        }
+        Box::pin(ready(self.readiness))
+    }
+
+    fn begin<'a>(&'a self, _: &'a LoginScope) -> LoginFuture<'a, ProviderBegin> {
+        self.begins.fetch_add(1, Ordering::SeqCst);
+        Box::pin(ready(Ok(ProviderBegin::Pending {
+            attempt: LoginSecret::new(FIXTURE_ATTEMPT.into()).unwrap(),
+            interaction: LoginInteraction {
+                verification_url: VERIFICATION_URL.into(),
+                user_code: Some("A232".into()),
+                expires_in: Duration::from_secs(60),
+                poll_interval: Duration::from_millis(25),
+            },
+        })))
+    }
+
+    fn poll<'a>(&'a self, attempt: &'a LoginSecret) -> LoginFuture<'a, ProviderPoll> {
+        assert_eq!(attempt.expose(), FIXTURE_ATTEMPT);
+        Box::pin(ready(Ok(ProviderPoll::Authenticated(self.verified()))))
+    }
+
+    fn cancel<'a>(&'a self, _: &'a LoginSecret) -> LoginFuture<'a, ()> {
+        Box::pin(ready(Ok(())))
+    }
+
+    fn refresh<'a>(&'a self, credential: &'a LoginSecret) -> LoginFuture<'a, VerifiedLogin> {
+        assert_eq!(credential.expose(), FIXTURE_CREDENTIAL);
+        Box::pin(ready(Ok(self.verified())))
+    }
+
+    fn revoke<'a>(&'a self, credential: &'a LoginSecret) -> LoginFuture<'a, ()> {
+        assert_eq!(credential.expose(), FIXTURE_CREDENTIAL);
+        Box::pin(ready(Ok(())))
+    }
+}
+
+fn composition(provider: Arc<FakeProvider>) -> TrustedCoreComposition {
+    TrustedCoreComposition::with_login_provider(provider)
+        .with_platform_login_storage_key(PlatformLoginStorageKey::new([19; 32]).unwrap())
+}
+
+fn required_profile() -> Profile {
+    Profile::from_yaml(
+        "required provider fixture",
+        "runtime:\n  health_probe_deadline_seconds: 1\nsecurity:\n  platform_login:\n    mode: required\n    expected_provider_id: fixture\n",
+    ).unwrap()
+}
+
+async fn open(
+    data: &Path,
+    profile: &Profile,
+    composition: TrustedCoreComposition,
+) -> io::Result<LocalService> {
+    LocalService::open_with_composition(
+        &data.canonicalize()?,
+        loopback(),
+        "local-test-launcher",
+        profile,
+        composition,
+    )
+    .await
+}
+
+async fn complete(login: &core_services::PlatformLoginService) -> String {
+    let caller = LoginCaller::new("terminal").unwrap();
+    let scope = LoginScope::global();
+    let LoginProgress::AwaitingUser {
+        attempt_id,
+        interaction,
+    } = login.begin(&caller, &scope).await.unwrap()
+    else {
+        panic!("fake provider did not request approval");
+    };
+    tokio::time::sleep(interaction.poll_interval).await;
+    let LoginProgress::Authenticated(session) =
+        login.poll(&caller, &scope, &attempt_id).await.unwrap()
+    else {
+        panic!("fake provider did not complete");
+    };
+    session.account.key.subject
+}
+
+/// SDV for optional providers and native device access.
+/// # Brief
+/// Open default Core, verify typed login absence, then check health and device authentication.
+#[tokio::test]
+async fn sdv_optional_provider_preserves_device_access() {
+    use core_bootstrap::device_credentials::TokenScope;
+
+    let directory = tempfile::tempdir().unwrap();
+    let service = open(
+        directory.path(),
+        &Profile::default(),
+        TrustedCoreComposition::default(),
+    )
+    .await
+    .unwrap();
+    let login = service.platform_login().unwrap();
+    let scope = LoginScope::global();
+    let caller = LoginCaller::new("terminal").unwrap();
+    let status = login.status(&scope).await.unwrap();
+    assert!(!status.provider_available);
+    assert!(status.session.is_none());
+    assert!(matches!(
+        login.begin(&caller, &scope).await,
+        Err(LoginError::ProviderUnavailable)
+    ));
+    let devices = service.device_credentials().unwrap();
+    devices
+        .register_device("desktop", "local-user", "keychain:test-platform-login")
+        .unwrap();
+    let token = devices
+        .issue_token("desktop", &[TokenScope::Read], Duration::from_secs(60))
+        .unwrap();
+    let address = service.local_addr().unwrap();
+    let (stop, stopped) = oneshot::channel();
+    let running = tokio::spawn(service.serve_until(async move {
+        let _ = stopped.await;
+    }));
+    assert!(
+        get(address, "/health", "")
+            .await
+            .starts_with("HTTP/1.1 200")
+    );
+    let headers = format!("Authorization: Bearer {}\r\n", token.expose_secret());
+    assert!(
+        get(address, "/api/v1/status", &headers)
+            .await
+            .starts_with("HTTP/1.1 200")
+    );
+    stop.send(()).unwrap();
+    running.await.unwrap().unwrap();
+}
+
+/// SDV for the required startup gate and transactional replacement.
+/// # Brief
+/// Reject missing, invalid, unready and timed-out candidates and preserve a working required slot.
+#[tokio::test]
+async fn sdv_required_provider_must_be_usable() {
+    let profile = required_profile();
+    let mut bad_api = FakeProvider::new("fixture", "test-user");
+    bad_api.manifest.api_major = 2;
+    let mut unready = FakeProvider::new("fixture", "test-user");
+    unready.readiness = Ok(LoginProviderReadiness::Unavailable);
+    let mut broken = FakeProvider::new("fixture", "test-user");
+    broken.readiness = Err(LoginError::ProviderUnavailable);
+    let mut slow = FakeProvider::new("fixture", "test-user");
+    slow.hangs = true;
+    let failures = [
+        (
+            TrustedCoreComposition::default(),
+            "no trusted provider bound",
+        ),
+        (
+            composition(Arc::new(FakeProvider::new("mismatch", "test-user"))),
+            "provider contract rejected",
+        ),
+        (composition(Arc::new(bad_api)), "provider contract rejected"),
+        (
+            composition(Arc::new(unready)),
+            "provider activation or readiness failed",
+        ),
+        (
+            composition(Arc::new(broken)),
+            "provider activation or readiness failed",
+        ),
+        (
+            composition(Arc::new(slow)),
+            "provider activation or readiness failed",
+        ),
+    ];
+    for (composition, reason) in failures {
+        let dir = tempfile::tempdir().unwrap();
+        let error = open(dir.path(), &profile, composition).await.err().unwrap();
+        let detail = error.to_string();
+        assert!(
+            detail.contains("platform login provider fixture"),
+            "{detail}"
+        );
+        assert!(detail.contains(reason), "{detail}");
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let good = Arc::new(FakeProvider::new("fixture", "approved"));
+    let mut service = open(dir.path(), &profile, composition(good.clone()))
+        .await
+        .unwrap();
+    let facade = service.platform_login().unwrap();
+    assert!(
+        facade
+            .status(&LoginScope::global())
+            .await
+            .unwrap()
+            .provider_available
+    );
+    assert!(
+        service
+            .replace_platform_login_provider(Some(Arc::new(FakeProvider::new(
+                "mismatch", "second"
+            ))))
+            .await
+            .is_err()
+    );
+    assert!(service.replace_platform_login_provider(None).await.is_err());
+    assert_eq!(complete(&facade).await, "approved");
+    assert_eq!(good.begins.load(Ordering::SeqCst), 1);
+    service.serve_until(ready(())).await.unwrap();
+}
+
+/// SDV for the same held facade across a provider gap and remount.
+/// # Brief
+/// Confirm the outgoing provider receives no more calls and the existing facade routes to B.
+#[tokio::test]
+async fn sdv_same_facade_observes_replaced_provider() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = Arc::new(FakeProvider::new("fixture-a", "test-a"));
+    let second = Arc::new(FakeProvider::new("fixture-b", "test-b"));
+    let mut service = open(dir.path(), &Profile::default(), composition(first.clone()))
+        .await
+        .unwrap();
+    let facade = service.platform_login().unwrap();
+    let scope = LoginScope::global();
+    service.replace_platform_login_provider(None).await.unwrap();
+    assert!(matches!(
+        facade
+            .begin(&LoginCaller::new("terminal").unwrap(), &scope)
+            .await,
+        Err(LoginError::ProviderUnavailable)
+    ));
+    service
+        .replace_platform_login_provider(Some(second.clone()))
+        .await
+        .unwrap();
+    assert_eq!(complete(&facade).await, "test-b");
+    assert_eq!(first.begins.load(Ordering::SeqCst), 0);
+    assert_eq!(second.begins.load(Ordering::SeqCst), 1);
+    service.serve_until(ready(())).await.unwrap();
+    assert!(facade.logout(&scope).await.is_err());
+    // A facade can survive shutdown without keeping the directory lock.
+    let fresh = open(dir.path(), &Profile::default(), composition(second))
+        .await
+        .unwrap();
+    fresh.serve_until(ready(())).await.unwrap();
+}
+
+/// SDV for the readiness boundary.
+/// # Brief
+/// Open a required provider and observe probe success without authorizing a user.
+#[tokio::test]
+async fn sdv_readiness_does_not_start_user_authorization() {
+    let dir = tempfile::tempdir().unwrap();
+    let provider = Arc::new(FakeProvider::new("fixture", "test-user"));
+    let service = open(
+        dir.path(),
+        &required_profile(),
+        composition(provider.clone()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(provider.probes.load(Ordering::SeqCst), 1);
+    assert_eq!(provider.begins.load(Ordering::SeqCst), 0);
+    assert!(
+        service
+            .platform_login()
+            .unwrap()
+            .status(&LoginScope::global())
+            .await
+            .unwrap()
+            .session
+            .is_none()
+    );
+    service.serve_until(ready(())).await.unwrap();
+}
+
+/// SDV for the offline command's instance lock.
+/// # Brief
+/// Hold a normal service instance open, run status and logout, then verify the lock remains held.
+#[tokio::test]
+async fn sdv_cli_respects_running_instance_lock() {
+    let directory = tempfile::tempdir().unwrap();
+    let service = open(
+        directory.path(),
+        &Profile::default(),
+        composition(Arc::new(FakeProvider::new("fixture", "locked-user"))),
+    )
+    .await
+    .unwrap();
+    let login = service.platform_login().unwrap();
+    assert_eq!(complete(&login).await, "locked-user");
+    for command in ["status", "logout"] {
+        let child = invoke_cli(directory.path(), command);
+        assert_eq!(child.status.code(), Some(2));
+        let error = json_lines(&child.stdout).pop().unwrap();
+        assert_eq!(error["error"]["code"], "cli.execution_failed");
+        assert_eq!(
+            error["error"]["message"],
+            "platform login data directory is already in use"
+        );
+    }
+    let session = login
+        .status(&LoginScope::global())
+        .await
+        .unwrap()
+        .session
+        .unwrap();
+    assert_eq!(session.account.key.subject, "locked-user");
+    service.serve_until(ready(())).await.unwrap();
+}
+
+/// SDV for CLI output and persisted state.
+/// # Brief
+/// Invoke the real async CLI dispatcher from a subprocess fixture across login, status, and logout.
+#[test]
+fn sdv_fake_provider_completes_native_cli_roundtrip() {
+    let directory = tempfile::tempdir().unwrap();
+    let execute = |command: &str| {
+        let child = invoke_cli(directory.path(), command);
+        assert!(
+            child.status.success(),
+            "{}",
+            String::from_utf8_lossy(&child.stderr)
+        );
+        for output in [&child.stdout, &child.stderr] {
+            let output = String::from_utf8_lossy(output);
+            assert!(!output.contains(FIXTURE_CREDENTIAL));
+            assert!(!output.contains(FIXTURE_ATTEMPT));
+        }
+        let envelopes = json_lines(&child.stdout);
+        assert_eq!(envelopes.len(), 1);
+        let result = envelopes.into_iter().next().unwrap();
+        assert_eq!(result["ok"], true);
+        assert_eq!(result["command_id"], format!("platform-login.{command}"));
+        (result["data"].clone(), json_lines(&child.stderr))
+    };
+    let (login, progress) = execute("login");
+    assert_eq!(progress.len(), 1);
+    assert_eq!(progress[0]["status"], "awaiting_user");
+    assert_eq!(progress[0]["verification_url"], VERIFICATION_URL);
+    assert_eq!(progress[0]["user_code"], "A232");
+    assert_eq!(login["status"], "authenticated");
+    assert_eq!(login["session"]["account"]["key"]["subject"], "cli-user");
+    let (status, _) = execute("status");
+    assert_eq!(status["session"]["account"]["key"]["subject"], "cli-user");
+    let (logout, _) = execute("logout");
+    assert_eq!(logout["status"], "logged_out");
+    assert_eq!(logout["remote"], "revoked");
+    assert_eq!(logout["had_session"], true);
+    assert!(execute("status").0["session"].is_null());
+}
+
+fn invoke_cli(directory: &Path, command: &str) -> std::process::Output {
+    std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "fixture_platform_login_cli",
+            "--nocapture",
+            "--ignored",
+        ])
+        .env("CORE_PLATFORM_LOGIN_TEST_COMMAND", command)
+        .env("CORE_PLATFORM_LOGIN_TEST_DIRECTORY", directory)
+        .output()
+        .unwrap()
+}
+
+fn json_lines(output: &[u8]) -> Vec<serde_json::Value> {
+    String::from_utf8_lossy(output)
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect()
+}
+
+/// Child entry for exercising the CLI with an injected provider and captured stdout.
+#[tokio::test]
+#[ignore = "invoked by the subprocess coverage"]
+async fn fixture_platform_login_cli() {
+    let Some(command) = std::env::var_os("CORE_PLATFORM_LOGIN_TEST_COMMAND") else {
+        return;
+    };
+    let args = [
+        OsString::from("--output-format=json"),
+        OsString::from("platform-login"),
+        command,
+        OsString::from("--data-dir"),
+        std::env::var_os("CORE_PLATFORM_LOGIN_TEST_DIRECTORY").unwrap(),
+    ];
+    let code = run_with_composition(
+        args,
+        composition(Arc::new(FakeProvider::new("fixture", "cli-user"))),
+    )
+    .await
+    .unwrap();
+    std::process::exit(i32::from(code));
+}
+
+/// SDV for independent Core transport authentication.
+/// # Brief
+/// Commit a provider credential then contrast its rejection with enrolled device and browser tokens.
+#[tokio::test]
+async fn sdv_platform_credentials_cannot_authenticate_native_transport() {
+    use core_bootstrap::device_credentials::TokenScope;
+
+    let dir = tempfile::tempdir().unwrap();
+    let provider = Arc::new(FakeProvider::new("fixture", "transport-user"));
+    let service = open(dir.path(), &Profile::default(), composition(provider))
+        .await
+        .unwrap();
+    assert_eq!(
+        complete(&service.platform_login().unwrap()).await,
+        "transport-user"
+    );
+    let address = service.local_addr().unwrap();
+    let origin = format!("http://{address}");
+    let manager = service.device_credentials().unwrap();
+    manager
+        .register_device("desktop", "local-user", "keychain:fixture")
+        .unwrap();
+    let token = manager
+        .issue_token("desktop", &[TokenScope::Read], Duration::from_secs(60))
+        .unwrap();
+    let issuer = manager
+        .issue_token(
+            "desktop",
+            &[TokenScope::Bootstrap, TokenScope::Read],
+            Duration::from_secs(60),
+        )
+        .unwrap();
+    let nonce = manager
+        .issue_browser_nonce(
+            issuer.expose_secret(),
+            &origin,
+            &[TokenScope::Read],
+            Duration::from_secs(60),
+        )
+        .unwrap()
+        .unwrap();
+    let (stop, stopped) = oneshot::channel();
+    let running = tokio::spawn(service.serve_until(async move {
+        let _ = stopped.await;
+    }));
+    let rejected = format!("Authorization: Bearer {FIXTURE_CREDENTIAL}\r\n");
+    assert!(
+        get(address, "/api/v1/status", &rejected)
+            .await
+            .starts_with("HTTP/1.1 401")
+    );
+    let device = format!("Authorization: Bearer {}\r\n", token.expose_secret());
+    assert!(
+        get(address, "/api/v1/status", &device)
+            .await
+            .starts_with("HTTP/1.1 200")
+    );
+    let headers = format!("Content-Type: application/json\r\nOrigin: {origin}\r\n");
+    let body = serde_json::json!({
+        "device_id": nonce.device_id,
+        "nonce": nonce.expose_secret(),
+    })
+    .to_string();
+    let exchange = request(
+        address,
+        "POST",
+        "/api/v1/auth/browser/redeem",
+        &headers,
+        &body,
+    )
+    .await;
+    assert!(exchange.starts_with("HTTP/1.1 200"));
+    let body = exchange.split_once("\r\n\r\n").unwrap().1;
+    let browser: serde_json::Value = serde_json::from_str(body).unwrap();
+    let browser_auth = format!(
+        "Origin: {origin}\r\nAuthorization: Bearer {}\r\n",
+        browser["token"].as_str().unwrap()
+    );
+    assert!(
+        get(address, "/api/v1/status", &browser_auth)
+            .await
+            .starts_with("HTTP/1.1 200")
+    );
+    stop.send(()).unwrap();
+    running.await.unwrap().unwrap();
+}

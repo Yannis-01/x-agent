@@ -1,9 +1,10 @@
 //! 处理本机服务启动和恢复。准备完成后才允许接纳请求。
 
 use super::{
-    LocalService, PersistenceService, ReasonCode, StatusFile, backup_scheduler, backup_status,
-    builtin_runtime::BuiltinRuntime, critical_services, edge_plugin, hot_profile, lock_data_dir,
-    maintenance_notice, operator_maintenance, plugin_admin_recovery, rate_limit, report_status,
+    LocalService, PersistenceService, ReasonCode, StatusFile, TrustedCoreComposition,
+    backup_scheduler, backup_status, builtin_runtime::BuiltinRuntime, critical_services,
+    edge_plugin, hot_profile, lock_data_dir, maintenance_notice, operator_maintenance,
+    platform_login::mount_platform_login, plugin_admin_recovery, rate_limit, report_status,
     runtime_plugins,
 };
 use crate::{
@@ -27,7 +28,7 @@ use codeagent_plugin_session_management::storage::StorageError;
 use cordis_rs::{FiberState, Service};
 use core_contracts::PluginId;
 use core_services::base::SettingsProvider;
-use std::{io, net::SocketAddr, path::Path, sync::Arc};
+use std::{io, net::SocketAddr, path::Path, sync::Arc, time::Duration};
 use tokio::net::TcpListener;
 
 mod storage;
@@ -35,11 +36,25 @@ use storage::StartupStorage;
 
 #[derive(Default)]
 /// 可信启动器提供的扩展配置，YAML Profile 只配置已由代码接受的能力。
-pub(super) struct TrustedStartupPlugins {
+pub(crate) struct TrustedStartupPlugins {
     pub(super) package_trust: Option<TrustedKeyRing>,
     pub(super) policy_rules: Vec<codeagent_plugin_security_checks::PolicyRule>,
     pub(super) write_telemetry: Option<WriteTelemetrySink>,
     pub(super) tool_telemetry: Option<ToolTelemetrySink>,
+    pub(super) composition: TrustedCoreComposition,
+}
+
+impl TrustedStartupPlugins {
+    pub(crate) fn with_composition(
+        package_trust: TrustedKeyRing,
+        composition: TrustedCoreComposition,
+    ) -> Self {
+        Self {
+            package_trust: Some(package_trust),
+            composition,
+            ..Self::default()
+        }
+    }
 }
 
 impl LocalService {
@@ -69,12 +84,33 @@ impl LocalService {
         bearer: &str,
         profile: &Profile,
     ) -> io::Result<Self> {
+        Self::open_with_composition(
+            data_dir,
+            addr,
+            bearer,
+            profile,
+            TrustedCoreComposition::default(),
+        )
+        .await
+    }
+
+    /// Open the standard Core service with a trusted static provider binding.
+    pub async fn open_with_composition(
+        data_dir: &Path,
+        addr: SocketAddr,
+        bearer: &str,
+        profile: &Profile,
+        composition: TrustedCoreComposition,
+    ) -> io::Result<Self> {
         Self::open_configured(
             data_dir,
             addr,
             bearer,
             profile,
-            TrustedStartupPlugins::default(),
+            TrustedStartupPlugins {
+                composition,
+                ..Default::default()
+            },
             async |_: &mut Self| Ok(()),
             |_| Ok(()),
         )
@@ -165,7 +201,7 @@ impl LocalService {
         .await
     }
 
-    pub(super) async fn open_configured(
+    pub(crate) async fn open_configured(
         data_dir: &Path,
         addr: SocketAddr,
         bearer: &str,
@@ -438,6 +474,7 @@ impl LocalService {
                     data_dir: service_data_dir,
                     listener,
                     instance_lock,
+                    platform_login: None,
                     runtime,
                     transport,
                     bucket,
@@ -541,6 +578,27 @@ impl LocalService {
                     if let Err(error) = retired {
                         service.abort_startup(ReasonCode::RuntimeUnavailable).await;
                         return Err(error);
+                    }
+                }
+                if !service.maintenance {
+                    let settings = &profile.security.platform_login;
+                    let probe_timeout =
+                        Duration::from_secs(profile.runtime.health_probe_deadline_seconds);
+                    match mount_platform_login(
+                        &service.runtime.context(),
+                        &service.data_dir,
+                        service.instance_lock.clone(),
+                        settings,
+                        probe_timeout,
+                        plugins.composition,
+                    )
+                    .await
+                    {
+                        Ok(platform_login) => service.platform_login = Some(platform_login),
+                        Err(error) => {
+                            service.abort_startup(ReasonCode::RuntimeUnavailable).await;
+                            return Err(error);
+                        }
                     }
                 }
                 if let Err(error) = service.activate_prepared_runtime(prepared_artifact).await {

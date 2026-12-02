@@ -1,0 +1,82 @@
+//! Register platform login with the product command registry.
+
+use cmdline_contracts::{CommandGroupService, CommandRegistry, CommandSpec, OptionSpec};
+use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext};
+use std::{convert::Infallible, io, sync::Arc};
+
+/// Internal component key under the CLI integration L2.
+pub const PLATFORM_LOGIN_GROUP_ID: &str = "cli_integration.platform_login";
+/// Begin and wait for authorization.
+pub const PLATFORM_LOGIN_LOGIN: &str = "platform-login.login";
+/// Show committed platform identity.
+pub const PLATFORM_LOGIN_STATUS: &str = "platform-login.status";
+/// Clear the committed platform session.
+pub const PLATFORM_LOGIN_LOGOUT: &str = "platform-login.logout";
+
+/// Publishes the trusted Core backend for the three login commands.
+pub struct PlatformLoginCommandGroupPlugin;
+
+impl Plugin for PlatformLoginCommandGroupPlugin {
+    type Config = Arc<CommandGroupService>;
+    type Input = Self::Config;
+    type PrepareError = Infallible;
+    type ApplyError = io::Error;
+
+    fn name(&self) -> &str {
+        PLATFORM_LOGIN_GROUP_ID
+    }
+
+    fn prepare(&self, config: Self::Config) -> Result<Self::Input, Self::PrepareError> {
+        Ok(config)
+    }
+
+    fn inject(&self, _: &Self::Input) -> InjectSpec {
+        InjectSpec::none().require::<CommandRegistry>()
+    }
+
+    async fn apply(&self, ctx: PluginRunContext, backend: &Self::Input) -> io::Result<()> {
+        let realm = ctx.context().new_realm::<CommandGroupService>();
+        ctx.with_realm::<CommandGroupService>(realm)
+            .map_err(io::Error::other)?
+            .provide(backend.clone())
+            .map_err(io::Error::other)?;
+        let scope = ctx
+            .new_resource_group("platform-login-commands")
+            .map_err(io::Error::other)?;
+        let commands = [
+            command(
+                PLATFORM_LOGIN_LOGIN,
+                "login",
+                "Sign in to a configured platform",
+            ),
+            command(
+                PLATFORM_LOGIN_STATUS,
+                "status",
+                "Show platform sign-in status",
+            ),
+            command(PLATFORM_LOGIN_LOGOUT, "logout", "Sign out of the platform"),
+        ];
+        ctx.get::<CommandRegistry>()
+            .map_err(io::Error::other)?
+            .call(|registry, _| registry.register_group(&scope, commands.to_vec(), realm))
+            .map_err(io::Error::other)?
+            .map_err(io::Error::other)
+    }
+}
+
+fn command(id: &str, name: &str, description: &str) -> CommandSpec {
+    let mut command = CommandSpec::subcommand(id, &["platform-login", name], description);
+    command.options = vec![
+        OptionSpec {
+            name: "data-dir".into(),
+            description: "Core data directory (required)".into(),
+            takes_value: true,
+        },
+        OptionSpec {
+            name: "profile".into(),
+            description: "Core startup Profile".into(),
+            takes_value: true,
+        },
+    ];
+    command
+}

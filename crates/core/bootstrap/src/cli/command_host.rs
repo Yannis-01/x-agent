@@ -6,25 +6,34 @@ use std::{
 };
 
 use cli_framework::{CliConfig, CliPlugin, Output};
-use cmdline_contracts::{AppExit, CmdlineArgs, CommandRegistry, ReadyController};
+use cmdline_contracts::{
+    AppExit, CmdlineArgs, CommandGroupService, CommandRegistry, ReadyController,
+};
 use cmdline_host::{CmdlineHostConfig, CmdlineHostPlugin};
 use codeagent_plugin_cli_flag_commands::{FlagCommandGroupPlugin, FlagGroupConfig, PLUGIN_ID};
+use codeagent_plugin_cli_integration::{PLATFORM_LOGIN_GROUP_ID, PlatformLoginCommandGroupPlugin};
 use cordis_rs::FiberState;
 use core_contracts::PluginId;
 
-use crate::service::builtin_runtime::BuiltinRuntime;
+use super::platform_login::PlatformLoginCommands;
+use crate::{TrustedCoreComposition, service::builtin_runtime::BuiltinRuntime};
+use std::sync::Arc;
 
 #[cfg(test)]
 #[path = "../../tests/unit/cli/tests/command_host.rs"]
 mod tests;
 
-pub(super) async fn run(args: Vec<OsString>, version: &str) -> io::Result<u8> {
+pub(super) async fn run(
+    args: Vec<OsString>,
+    version: &str,
+    composition: TrustedCoreComposition,
+) -> io::Result<u8> {
     let mut runtime = BuiltinRuntime::new();
     let (exit, requests) = AppExit::channel();
     let (ready, state) = ReadyController::channel();
     let host = CmdlineHostConfig::new(args, exit, state);
     let result = async {
-        Box::pin(assemble(&mut runtime, host, version)).await?;
+        Box::pin(assemble(&mut runtime, host, version, composition)).await?;
         ready.commit();
         tokio::select! {
             result = requests => result.map_err(io::Error::other),
@@ -52,6 +61,7 @@ async fn assemble(
     runtime: &mut BuiltinRuntime,
     host: CmdlineHostConfig,
     version: &str,
+    composition: TrustedCoreComposition,
 ) -> io::Result<()> {
     runtime
         .mount_service::<_, CmdlineArgs>(CmdlineHostPlugin, host)
@@ -72,6 +82,21 @@ async fn assemble(
         .await?;
     if runtime.settled_state(&id).await? != Some(FiberState::Active) {
         return Err(io::Error::other("CLI flag command group did not activate"));
+    }
+    let id = PluginId::from(PLATFORM_LOGIN_GROUP_ID);
+    runtime
+        .mount(
+            id.clone(),
+            PlatformLoginCommandGroupPlugin,
+            Arc::new(CommandGroupService::new(PlatformLoginCommands::new(
+                composition,
+            ))),
+        )
+        .await?;
+    if runtime.settled_state(&id).await? != Some(FiberState::Active) {
+        return Err(io::Error::other(
+            "platform login command group did not activate",
+        ));
     }
     Ok(())
 }

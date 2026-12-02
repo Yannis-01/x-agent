@@ -1,5 +1,6 @@
 //! The logical owner is stable while its Cordis components retain their service names.
-use cordis_plugin_sdk::{Context, DisposeReport, FiberHandle, Plugin};
+use super::{LoginProviderPlugin, LoginProviderPluginConfig};
+use cordis_plugin_sdk::{Context, DisposeReport, FiberHandle, Plugin, PreparedPlugin};
 use std::io;
 
 pub struct Factory;
@@ -19,6 +20,24 @@ impl Factory {
         component: P,
         config: P::Config,
     ) -> io::Result<Activation> {
+        Self::validate_component::<P>()?;
+        let handle = context
+            .plugin(component, config)
+            .await
+            .map_err(io::Error::other)?;
+        Ok(Activation { handle })
+    }
+
+    /// Prepare the identity component for the host's typed Cordis service slot.
+    pub fn prepare_login_provider(
+        &self,
+        config: LoginProviderPluginConfig,
+    ) -> io::Result<PreparedPlugin<LoginProviderPlugin>> {
+        Self::validate_component::<LoginProviderPlugin>()?;
+        PreparedPlugin::prepare(LoginProviderPlugin, config).map_err(io::Error::other)
+    }
+
+    fn validate_component<P: Plugin>() -> io::Result<()> {
         let source = std::any::type_name::<P>()
             .split("::")
             .next()
@@ -29,11 +48,7 @@ impl Factory {
                 "component belongs to another logical plugin",
             ));
         }
-        let handle = context
-            .plugin(component, config)
-            .await
-            .map_err(io::Error::other)?;
-        Ok(Activation { handle })
+        Ok(())
     }
 }
 impl Activation {

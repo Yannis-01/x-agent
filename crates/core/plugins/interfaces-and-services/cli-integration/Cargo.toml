@@ -13,6 +13,9 @@
 
 [ "dependencies" ]
 
+[ "dependencies"."cmdline-contracts" ]
+"path" = "../../../contracts/cmdline-contracts"
+
 [ "dependencies"."core-contracts" ]
 "path" = "../../../contracts/core-contracts"
 

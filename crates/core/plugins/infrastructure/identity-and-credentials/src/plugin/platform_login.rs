@@ -1,0 +1,112 @@
+//! Stable Cordis facade for host-composed platform login.
+
+use crate::platform_login::PlatformLoginCoordinator;
+use cordis_plugin_sdk::{Plugin, PluginRunContext, Service, ServiceLease};
+use core_contracts::platform_login::{LoginError, PlatformLoginStorageKey};
+use core_services::{LoginProviderService, PlatformLoginService};
+use std::{
+    convert::Infallible,
+    fs::File,
+    future::Future,
+    io,
+    path::PathBuf,
+    sync::{Arc, OnceLock, Weak},
+};
+
+/// The one live lookup operation that Core's trusted host supplies to the facade.
+pub type LoginProviderLease =
+    dyn Fn() -> Result<ServiceLease<LoginProviderService>, LoginError> + Send + Sync;
+
+/// Used by bootstrap to fence an outgoing provider before removing it.
+#[derive(Clone, Default)]
+pub struct PlatformLoginControl(Arc<OnceLock<Weak<PlatformLoginCoordinator>>>);
+
+impl PlatformLoginControl {
+    /// Serialize a slot change with account commits, fencing the outgoing generation on success.
+    pub async fn change_provider(
+        &self,
+        generation: Option<u64>,
+        change: impl Future<Output = io::Result<()>>,
+    ) -> io::Result<()> {
+        let coordinator = self
+            .0
+            .get()
+            .and_then(Weak::upgrade)
+            .ok_or_else(|| io::Error::other(LoginError::ProviderUnavailable))?;
+        coordinator.change_provider(generation, change).await
+    }
+}
+
+/// Inputs retained by trusted bootstrap for one stable facade.
+pub struct PlatformLoginPluginConfig {
+    data_dir: PathBuf,
+    lookup: Weak<LoginProviderLease>,
+    instance_lock: Arc<File>,
+    key: Option<Arc<PlatformLoginStorageKey>>,
+    control: PlatformLoginControl,
+}
+
+impl PlatformLoginPluginConfig {
+    /// Configure the stable facade while Core holds the instance lock.
+    pub fn new(
+        data_dir: PathBuf,
+        lookup: Weak<LoginProviderLease>,
+        instance_lock: Arc<File>,
+        key: Option<Arc<PlatformLoginStorageKey>>,
+        control: PlatformLoginControl,
+    ) -> Self {
+        Self {
+            data_dir,
+            lookup,
+            instance_lock,
+            key,
+            control,
+        }
+    }
+}
+
+/// Publishes the stable platform login facade and its public account view.
+pub struct PlatformLoginPlugin;
+
+impl Plugin for PlatformLoginPlugin {
+    type Config = PlatformLoginPluginConfig;
+    type Input = PlatformLoginPluginConfig;
+    type PrepareError = Infallible;
+    type ApplyError = LoginError;
+
+    fn name(&self) -> &str {
+        PlatformLoginService::NAME
+    }
+
+    fn prepare(&self, config: Self::Config) -> Result<Self::Input, Self::PrepareError> {
+        Ok(config)
+    }
+
+    async fn apply(
+        &self,
+        ctx: PluginRunContext,
+        config: &Self::Input,
+    ) -> Result<(), Self::ApplyError> {
+        let weak = config.lookup.clone();
+        let lookup = Arc::new(move || weak.upgrade().ok_or(LoginError::ProviderUnavailable)?());
+        let data_dir = config.data_dir.clone();
+        let instance_lock = config.instance_lock.clone();
+        let cancellation = ctx.cancellation();
+        let key = config.key.clone();
+        let coordinator = tokio::task::spawn_blocking(move || {
+            PlatformLoginCoordinator::open(&data_dir, lookup, cancellation, instance_lock, key)
+        })
+        .await
+        .map_err(|_| LoginError::Storage)??;
+        ctx.provide(Arc::new(coordinator.service()))
+            .map_err(|_| LoginError::ProviderUnavailable)?;
+        ctx.provide(Arc::new(coordinator.view()))
+            .map_err(|_| LoginError::ProviderUnavailable)?;
+        config
+            .control
+            .0
+            .set(Arc::downgrade(&coordinator))
+            .map_err(|_| LoginError::ProviderUnavailable)?;
+        Ok(())
+    }
+}
