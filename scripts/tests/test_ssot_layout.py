@@ -32,7 +32,7 @@ class SsotLayout(unittest.TestCase):
     def test_reserved_capability_cannot_be_counted_as_an_empty_crate(self):
         root,data,members=self.fixture();item=next(item for item in data["plugins"] if item["delivery"]=="reserved");path=root/item["directory"]/"Cargo.toml";path.parent.mkdir(parents=True);path.write_text("",encoding="utf-8");self.assertTrue(any("reserved capability" in p for p in CHECKER.check_layout(root,members)))
     def test_duplicate_logical_id_is_rejected(self):
-        root,data,members=self.fixture();data["plugins"][1]["plugin_id"]=data["plugins"][0]["plugin_id"];(root/"contracts/core-plugins.json").write_text(json.dumps(data),encoding="utf-8");self.assertTrue(any("30 unique" in p for p in CHECKER.check_layout(root,members)))
+        root,data,members=self.fixture();data["plugins"][1]["plugin_id"]=data["plugins"][0]["plugin_id"];(root/"contracts/core-plugins.json").write_text(json.dumps(data),encoding="utf-8");self.assertIn("Core requires unique logical plugin identities", CHECKER.check_layout(root,members))
 
     def test_http_server_is_required_in_addition_to_the_design_baseline(self):
         root, data, members = self.fixture()

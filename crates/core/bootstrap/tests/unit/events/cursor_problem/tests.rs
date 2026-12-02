@@ -43,6 +43,7 @@ fn snapshot(snapshot_json: String) -> SessionSnapshotResponse {
         schema_version: Some("v1".into()),
         retention_until_unix_seconds: None,
         branch_catalog: None,
+        model_selection: None,
         recovery: None,
     }
 }

@@ -246,6 +246,27 @@
       "delivery": "mvp"
     },
     {
+      "plugin_id": "model_custom",
+      "domain": "model-management",
+      "directory": "crates/core/plugins/model-management/model-custom",
+      "package": "codeagent-plugin-model-custom",
+      "delivery": "mvp"
+    },
+    {
+      "plugin_id": "model_selection",
+      "domain": "model-management",
+      "directory": "crates/core/plugins/model-management/model-selection",
+      "package": "codeagent-plugin-model-selection",
+      "delivery": "mvp"
+    },
+    {
+      "plugin_id": "cac_llm",
+      "domain": "model-management",
+      "directory": "crates/core/plugins/model-management/cac-llm",
+      "package": "codeagent-plugin-cac-llm",
+      "delivery": "mvp"
+    },
+    {
       "plugin_id": "http_server",
       "domain": "interfaces-and-services",
       "directory": "crates/core/plugins/interfaces-and-services/http-server",

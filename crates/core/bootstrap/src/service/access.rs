@@ -620,8 +620,13 @@ async fn authorize_bearer(
         has_origin,
         maintenance_write,
     } = route;
+    let needs_providers_read = matches!(parts.method, Method::GET | Method::HEAD)
+        && (matched_route(parts, crate::model_http::CATALOG_PATH)
+            || matched_route(parts, crate::model_http::DEFAULT_MODEL_PATH));
     let scope = if is_browser_issue {
         TokenScope::Bootstrap
+    } else if needs_providers_read {
+        TokenScope::ProvidersRead
     } else if is_write && !is_credential_revocation && !is_ws_ticket {
         TokenScope::Write
     } else {
@@ -671,6 +676,9 @@ async fn authorize_bearer(
     };
     let is_launcher =
         matches!(identity, RequestIdentity::Launcher) && access.state.auth_token.is_some();
+    if needs_providers_read && authenticated_scope != scope {
+        return Err(crate::model_http::missing_catalog_scope().into());
+    }
     if (is_revoke_device && !is_launcher)
         || (is_logout && !matches!(&identity, RequestIdentity::Device { .. }))
     {
@@ -793,6 +801,10 @@ async fn identify_bearer(
     tokio::task::spawn_blocking(move || {
         if let Some(identity) = state.identify(&headers, scope) {
             return Some((identity, scope));
+        }
+        if scope == TokenScope::ProvidersRead {
+            return crate::model_http::identify_other_scope(&state, &headers)
+                .map(|identity| (identity, TokenScope::Read));
         }
         if is_credential_revocation {
             return state

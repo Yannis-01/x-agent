@@ -23,4 +23,6 @@ pub use responses::permission::PolicyDecisionResponse;
 pub use responses::recovery::{BackupRecoveryReadiness, BackupRecoveryTiming, RecoveryResponse};
 pub use responses::session::SessionResponse;
 pub use responses::turn::TurnResponse;
+mod model;
+pub use model::*;
 pub mod updates;

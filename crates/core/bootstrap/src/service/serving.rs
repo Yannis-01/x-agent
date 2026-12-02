@@ -21,6 +21,13 @@ use super::{
 use crate::{ServerState, router_with_transport};
 use axum::Extension;
 use codeagent_plugin_agent_runtime::agent_loop::{KernelModelProvider, KernelTextGateway};
+use codeagent_plugin_cac_llm::{CacLlmPlugin, CatalogConfig, CatalogPlugin};
+use codeagent_plugin_model_custom::{
+    CustomModelConfig, CustomModelPlugin, CustomModelPluginConfig, CustomModels,
+};
+use codeagent_plugin_model_providers::HttpsModelGateway;
+use codeagent_plugin_model_selection::{ModelSelectionPlugin, SelectionConfig};
+use core_services::base::{LlmRuntime, ModelSelector};
 use std::{
     future::Future,
     io,
@@ -69,6 +76,135 @@ struct ServingServices {
 }
 
 impl LocalService {
+    /// 运行已配置的模型目录，同一调度器按持久绑定选择每个 Turn 的 Provider。
+    pub async fn serve_with_model_catalog<P, G>(
+        mut self,
+        config: CatalogConfig<P>,
+        gateway: G,
+        stop: impl Future<Output = ()> + Send + 'static,
+    ) -> io::Result<()>
+    where
+        P: KernelModelProvider + 'static,
+        G: KernelTextGateway + 'static,
+    {
+        if self.maintenance {
+            return self.serve(stop, None).await;
+        }
+        self.require_no_wasi_routes()?;
+        let catalog = match self
+            .runtime
+            .mount_service::<_, LlmRuntime>(CatalogPlugin::default(), config)
+            .await
+        {
+            Ok(service) => service,
+            Err(error) => {
+                self.abort_startup(ReasonCode::RuntimeUnavailable).await;
+                return Err(error);
+            }
+        };
+        Box::pin(self.serve_with_registered_models(catalog, gateway, stop)).await
+    }
+
+    /// 装配 Custom 插件的网关和存储，挂载模型服务并启动调度。
+    pub async fn serve_with_custom_models<G: KernelTextGateway + 'static>(
+        mut self,
+        config: CustomModelConfig,
+        gateway: G,
+        stop: impl Future<Output = ()> + Send + 'static,
+    ) -> io::Result<()> {
+        if self.maintenance {
+            return self.serve(stop, None).await;
+        }
+        self.require_no_wasi_routes()?;
+        let Some(store) = self.state.storage.clone() else {
+            self.abort_startup(ReasonCode::RuntimeUnavailable).await;
+            return Err(io::Error::other(
+                "custom model discovery requires session storage",
+            ));
+        };
+        let default_model = config.default_model().clone();
+        let custom = match CustomModelPluginConfig::with_discovery(
+            config,
+            Arc::new(store),
+            |base_url, bearer| Ok(Arc::new(HttpsModelGateway::new(base_url, bearer)?)),
+        ) {
+            Ok(custom) => custom,
+            Err(error) => {
+                self.abort_startup(ReasonCode::InvalidConfiguration).await;
+                return Err(error);
+            }
+        };
+        let catalog = match self
+            .runtime
+            .mount_service::<_, LlmRuntime>(CacLlmPlugin, default_model)
+            .await
+        {
+            Ok(service) => service,
+            Err(error) => {
+                self.abort_startup(ReasonCode::RuntimeUnavailable).await;
+                return Err(error);
+            }
+        };
+        let models = match self
+            .runtime
+            .mount_service::<_, CustomModels>(CustomModelPlugin, custom)
+            .await
+        {
+            Ok(models) => models,
+            Err(error) => {
+                self.abort_startup(ReasonCode::InvalidConfiguration).await;
+                return Err(error);
+            }
+        };
+        self.state.active_custom_models = Some(models);
+        Box::pin(self.serve_with_registered_models(catalog, gateway, stop)).await
+    }
+
+    async fn serve_with_registered_models<G: KernelTextGateway + 'static>(
+        mut self,
+        catalog: Arc<LlmRuntime>,
+        gateway: G,
+        stop: impl Future<Output = ()> + Send + 'static,
+    ) -> io::Result<()> {
+        let Some(store) = self.state.storage.clone() else {
+            self.abort_startup(ReasonCode::RuntimeUnavailable).await;
+            return Err(io::Error::other("model selection requires session storage"));
+        };
+        let selector = match self
+            .runtime
+            .mount_service::<_, ModelSelector>(
+                ModelSelectionPlugin,
+                SelectionConfig::new(Arc::new(store), catalog.clone()),
+            )
+            .await
+        {
+            Ok(service) => service,
+            Err(error) => {
+                self.abort_startup(ReasonCode::RuntimeUnavailable).await;
+                return Err(error);
+            }
+        };
+        let gateway = self.bind_tool_gateway(gateway).await?;
+        let settings = crate::scheduler::SchedulerSettings::from(&self.runtime_profile);
+        let checkpoint_key = self.checkpoint_key.take();
+        self.state.bind_model_catalog(catalog.clone());
+        self.state.bind_model_selector(selector);
+        self.serve(
+            stop,
+            Some(Box::new(move |state, signal| {
+                Box::pin(crate::scheduler::run_model_catalog(
+                    state,
+                    catalog,
+                    gateway,
+                    settings,
+                    checkpoint_key,
+                    signal,
+                ))
+            })),
+        )
+        .await
+    }
+
     /// 停止接收新请求，结束长连接并等待已经接收的请求完成。
     pub async fn serve_until(
         self,
