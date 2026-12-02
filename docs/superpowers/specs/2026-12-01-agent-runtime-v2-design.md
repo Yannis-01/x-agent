@@ -1,4 +1,4 @@
-﻿# Agent Runtime V2 与 Agent Loop V5 设计规格
+# Agent Runtime V2 与 Agent Loop V5 设计规格
 
 日期：2026-12-01
 
@@ -13,7 +13,7 @@
 
 `execute_context_assembly`、`execute_model_request`、`execute_tool_execution` 目前没有接入服务。它们先以空 delegate 实现，但必须使用最终设计的调用边界、取消语义和错误模型。
 
-旧 `agent-runtime` crate 的应用、检查点、审批和恢复逻辑集中在 V2 crate 的 `src/v1/`，对应的 Cordis 适配器位于 `src/plugin/v1/`。HTTP 通过 V2 排队，持久 Turn 使用 V1 执行内核处理 SQLite 事务和审批续跑。宿主通过显式的 `v1::` 路径引用这些过渡模块。公开的 `run_agent` 使用 Loop V5，可注入模型并在进程内维护会话历史。默认启动继续提供三个空 delegate。
+旧 `agent-runtime` crate 的应用、检查点、审批和恢复逻辑集中在 V2 crate 的 `src/v1/`，对应的 Cordis 适配器位于 `src/v1/plugin/`。HTTP 通过 V2 排队，持久 Turn 使用 V1 执行内核处理 SQLite 事务和审批续跑。宿主通过显式的 `v1::` 路径引用这些过渡模块。公开的 `run_agent` 使用 Loop V5，可注入模型并在进程内维护会话历史。默认启动继续提供三个空 delegate。
 
 ## 2. 总体架构
 

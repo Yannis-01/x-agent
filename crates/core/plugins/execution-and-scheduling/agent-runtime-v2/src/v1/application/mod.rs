@@ -3,7 +3,7 @@
 
 mod errors;
 mod models;
-pub use crate::plugin::v1::application as plugin;
+pub use crate::v1::plugin::application as plugin;
 mod recovery;
 mod session;
 mod state;

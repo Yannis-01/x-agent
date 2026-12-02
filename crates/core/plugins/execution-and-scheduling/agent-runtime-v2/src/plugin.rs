@@ -1,7 +1,5 @@
 //! 每次 Cordis 激活拥有独立的 Runtime，撤销发布时关闭门禁并等待 worker 退出。
-mod factory;
-pub(crate) mod v1;
-pub use factory::{Activation, Factory};
+pub use crate::v1::plugin::{Activation, Factory};
 
 use crate::{AgentRuntime, SharedModel};
 use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, Service};

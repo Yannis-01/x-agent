@@ -5,7 +5,7 @@
 mod coordinator;
 mod model;
 mod plan;
-pub use crate::plugin::v1::recovery as plugin;
+pub use crate::v1::plugin::recovery as plugin;
 
 pub use coordinator::*;
 pub use model::*;

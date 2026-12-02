@@ -5,7 +5,7 @@ mod execution;
 mod execution_limits;
 mod execution_ports;
 #[cfg(feature = "cordis")]
-pub use crate::plugin::v1::agent_loop as plugin;
+pub use crate::v1::plugin::agent_loop as plugin;
 
 #[cfg(feature = "cordis")]
 pub use plugin::{KernelPlugin, KernelPrerequisite, KernelService, KernelUnavailable};

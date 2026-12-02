@@ -6,5 +6,7 @@ pub mod agent_loop;
 pub mod application;
 /// 受能力门禁保护的产物与副作用。
 pub mod effects;
+/// 持久 Turn 依赖的 Cordis 生命周期与 Service 发布适配。
+pub mod plugin;
 /// 进程重启后重建已持久化的会话和 Turn。
 pub mod recovery;

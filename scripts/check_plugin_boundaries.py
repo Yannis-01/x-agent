@@ -294,6 +294,13 @@ def crate_trait_exports(member, sources, namespaces):
         if previous == known: break
     return known
 
+def is_adapter_root(relative):
+    """适配代码位于 src/plugin.rs、src/plugin/，或版本化遗留模块的 src/<版本>/plugin/。"""
+    parts = relative.parts
+    return (relative == Path("src/plugin.rs") or parts[:2] == ("src", "plugin")
+            or len(parts) > 2 and parts[0] == "src" and parts[2] == "plugin")
+
+
 def adapter_problems(member, location, namespaces, targets):
     layer = layer_of(location)
     problems = []
@@ -313,7 +320,7 @@ def adapter_problems(member, location, namespaces, targets):
         if not implements_plugin(source.read_text(encoding="utf-8-sig"), namespaces, exports):
             continue
         relative = source.relative_to(member)
-        if layer != "plugin" or (relative != Path("src/plugin.rs") and relative.parts[:2] != ("src", "plugin")):
+        if layer != "plugin" or not is_adapter_root(relative):
             problems.append(f"{location / relative}: Cordis lifecycle belongs in crates/core/plugins/<domain>/<L2>/src/plugin.rs or src/plugin/")
     return problems
 
