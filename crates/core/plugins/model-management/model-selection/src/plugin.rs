@@ -1,3 +1,4 @@
+use agent_runtime_activity::{DetachedWritePermit, DetachedWrites};
 use cordis_plugin_sdk::{
     GenerationCancellation, InjectSpec, Plugin, PluginRunContext, ResourceError, Service,
 };
@@ -51,9 +52,16 @@ impl Plugin for ModelSelectionPlugin {
         context: PluginRunContext,
         config: &Self::Input,
     ) -> Result<(), Self::ApplyError> {
+        let writes = DetachedWrites::default();
+        let retiring = writes.clone();
+        context.defer("drain model selection writes", move || async move {
+            retiring.close_and_drain().await;
+            Ok::<_, Infallible>(())
+        })?;
         context.provide(Arc::new(ModelSelector::new(Selection {
             config: config.clone(),
             generation: context.cancellation(),
+            writes,
         })))?;
         Ok(())
     }
@@ -62,9 +70,19 @@ impl Plugin for ModelSelectionPlugin {
 struct Selection {
     config: SelectionConfig,
     generation: GenerationCancellation,
+    writes: DetachedWrites,
 }
 
 impl Selection {
+    fn admit_write(&self) -> Result<DetachedWritePermit, ModelSelectionError> {
+        let permit = self
+            .writes
+            .admit()
+            .ok_or(ModelSelectionError::Unavailable)?;
+        self.require_active()?;
+        Ok(permit)
+    }
+
     fn require_active(&self) -> Result<(), ModelSelectionError> {
         if self.generation.is_cancelled() {
             return Err(ModelSelectionError::Unavailable);
@@ -101,6 +119,7 @@ impl ModelSelectionBackend for Selection {
             self.config.store.read_session(session_id, scope)?;
             return Err(ModelSelectionError::ModelUnavailable);
         }
+        let _permit = self.admit_write()?;
         self.config.store.write_session(session_id, scope, model)
     }
 
@@ -121,6 +140,7 @@ impl ModelSelectionBackend for Selection {
         if model.is_some_and(|model| !self.config.catalog.is_available(model)) {
             return Err(ModelSelectionError::ModelUnavailable);
         }
+        let _permit = self.admit_write()?;
         self.config.store.write_default(scope, model)
     }
 

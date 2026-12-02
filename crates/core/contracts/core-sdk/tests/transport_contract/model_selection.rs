@@ -88,3 +88,37 @@ async fn model_selection_rejects_a_receipt_for_another_provider() {
     ));
     task.abort();
 }
+
+#[tokio::test]
+async fn catalog_client_only_sends_the_provider_scoped_request() {
+    let app = Router::new()
+        .route(
+            "/api/v1/capabilities",
+            get(|| async { axum::http::StatusCode::FORBIDDEN }),
+        )
+        .route(
+            "/api/v2/config/providers",
+            get(|headers: HeaderMap| async move {
+                assert_eq!(headers[header::AUTHORIZATION], "Bearer providers-only");
+                Json(json!({"providers": [], "default": {}}))
+            }),
+        );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    assert!(
+        Client::connect(address, Some("providers-only"))
+            .await
+            .is_err()
+    );
+    let client = core_sdk::ModelCatalogClient::from_token(address, "providers-only").unwrap();
+    assert!(
+        client
+            .list_model_providers()
+            .await
+            .unwrap()
+            .providers
+            .is_empty()
+    );
+    server.abort();
+}

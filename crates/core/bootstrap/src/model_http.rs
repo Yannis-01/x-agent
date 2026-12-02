@@ -197,7 +197,7 @@ pub(crate) async fn get_default_model(
         let catalog = state.model_catalog().ok_or(ModelHttpError::Unavailable)?;
         let selector = state.model_selector().ok_or(ModelHttpError::Unavailable)?;
         let model = selector.default_preference(identity.admission_scope())?;
-        Ok(default_model_response(model, catalog))
+        Ok(default_model_response(model, Some(catalog)))
     })
     .await;
     model_result(result)
@@ -212,21 +212,25 @@ pub(crate) async fn set_default_model(
         let identity = state
             .identify(&headers, TokenScope::Write)
             .ok_or(ModelHttpError::Unauthorized)?;
-        let catalog = state.model_catalog().ok_or(ModelHttpError::Unavailable)?;
         let selector = state.model_selector().ok_or(ModelHttpError::Unavailable)?;
         let model = request.model.map(model_ref);
         selector.set_default(identity.admission_scope(), model.as_ref())?;
+        let catalog = state
+            .identify(&headers, TokenScope::ProvidersRead)
+            .and_then(|_| state.model_catalog());
         Ok(default_model_response(model, catalog))
     })
     .await;
     model_result(result)
 }
 
-fn default_model_response(model: Option<ModelRef>, catalog: &LlmRuntime) -> Response {
-    let default = catalog.default_model();
-    let deployment_default = catalog
-        .resolve(default)
-        .map(|_| model_reference(default.clone()));
+fn default_model_response(model: Option<ModelRef>, catalog: Option<&LlmRuntime>) -> Response {
+    let deployment_default = catalog.and_then(|catalog| {
+        let default = catalog.default_model();
+        catalog
+            .resolve(default)
+            .map(|_| model_reference(default.clone()))
+    });
     (
         [(header::CACHE_CONTROL, "no-store")],
         Json(DefaultModelPreferenceResponse {

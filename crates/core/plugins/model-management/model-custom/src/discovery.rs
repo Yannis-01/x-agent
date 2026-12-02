@@ -11,6 +11,7 @@ use tokio::sync::Mutex;
 mod tests;
 
 const CACHE_TTL: Duration = Duration::hours(24);
+const REFRESH_BACKOFF: std::time::Duration = std::time::Duration::from_secs(30);
 
 pub(super) struct RemoteModelsFetcher {
     config: CustomModelConfig,
@@ -21,7 +22,12 @@ pub(super) struct RemoteModelsFetcher {
 
 pub(super) struct ActiveModelDiscovery {
     fetcher: Arc<RemoteModelsFetcher>,
-    current: Mutex<Option<CatalogSnapshot>>,
+    current: Mutex<RefreshState>,
+}
+
+struct RefreshState {
+    snapshot: Option<CatalogSnapshot>,
+    retry_at: Option<tokio::time::Instant>,
 }
 
 pub(super) struct CatalogSnapshot {
@@ -175,24 +181,40 @@ impl ActiveModelDiscovery {
     ) -> Self {
         Self {
             fetcher,
-            current: Mutex::new(snapshot),
+            current: Mutex::new(RefreshState {
+                retry_at: snapshot
+                    .is_none()
+                    .then(|| tokio::time::Instant::now() + REFRESH_BACKOFF),
+                snapshot,
+            }),
         }
     }
 
     pub(super) async fn refresh_if_expired(&self, service: &CustomModels) {
-        let mut current = self.current.lock().await;
+        // Concurrent readers use the registered directory while one reader refreshes it.
+        let Ok(mut current) = self.current.try_lock() else {
+            return;
+        };
         if current
+            .snapshot
             .as_ref()
             .is_some_and(|snapshot| snapshot.is_fresh(OffsetDateTime::now_utc()))
+            || current
+                .retry_at
+                .is_some_and(|retry_at| tokio::time::Instant::now() < retry_at)
         {
             return;
         }
-        match self.refresh(service, current.as_ref()).await {
+        match self.refresh(service, current.snapshot.as_ref()).await {
             Ok(snapshot) => {
-                let snapshot = current.insert(snapshot);
+                current.retry_at = None;
+                let snapshot = current.snapshot.insert(snapshot);
                 self.fetcher.save_cache(snapshot).await;
             }
-            Err(_) => tracing::warn!("could not refresh the custom model catalog"),
+            Err(_) => {
+                current.retry_at = Some(tokio::time::Instant::now() + REFRESH_BACKOFF);
+                tracing::warn!("could not refresh the custom model catalog");
+            }
         }
     }
 

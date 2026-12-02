@@ -15,9 +15,13 @@ use codeagent_plugin_agent_runtime::{
     application::TurnSnapshot,
 };
 use codeagent_plugin_session_management::storage::{ApprovalRenewalReceipt, LinkedApprovalState};
-use core_contracts::{ErrorCategory, TurnProviderBinding};
+use core_contracts::{ErrorCategory, TextProviderIdentity, TurnProviderBinding};
 use core_services::base::{LlmRuntime, ModelProviderService};
 use tokio::sync::watch;
+
+#[cfg(test)]
+#[path = "../../../tests/unit/scheduler/dispatch/catalog.rs"]
+mod tests;
 
 pub(in crate::scheduler) struct CatalogDispatch<'a, G> {
     pub catalog: &'a LlmRuntime,
@@ -29,8 +33,18 @@ pub(in crate::scheduler) struct CatalogDispatch<'a, G> {
 impl<G: KernelTextGateway> CatalogDispatch<'_, G> {
     fn provider(&self, pin: Option<&TurnProviderBinding>) -> Option<ModelProviderService> {
         let pin = pin?;
-        let provider = self.catalog.resolve(pin.model.as_ref()?)?;
-        matches_binding(&provider, pin).then_some(provider)
+        if let Some(model) = &pin.model {
+            let provider = self.catalog.resolve(model)?;
+            return matches_binding(&provider, pin).then_some(provider);
+        }
+        let mut config_digest = [0; 32];
+        hex::decode_to_slice(&pin.config_digest, &mut config_digest).ok()?;
+        self.catalog
+            .resolve_unique_approval_identity(&TextProviderIdentity {
+                plugin_id: pin.plugin_id.clone().into(),
+                plugin_version: pin.plugin_version.clone().into(),
+                config_digest,
+            })
     }
 
     fn dispatch<'a, P: KernelModelProvider>(

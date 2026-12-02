@@ -168,6 +168,8 @@ pub enum ModelChunk {
     BlockCompleted {
         block_index: u32,
         block: ModelContentBlock,
+        /// Set when the producer has already validated the terminal usage.
+        validated_usage: Option<ModelUsage>,
     },
     Finish(Result<ModelReply, ModelFailure>),
 }

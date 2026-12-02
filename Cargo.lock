@@ -888,6 +888,7 @@ dependencies = [
 name = "codeagent-plugin-model-selection"
 version = "0.1.0"
 dependencies = [
+ "agent-runtime-activity",
  "codeagent-plugin-session-management",
  "cordis-plugin-sdk",
  "core-contracts",

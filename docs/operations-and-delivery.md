@@ -55,7 +55,7 @@ cargo run --locked -p codeagent-core --bin codeagent-core -- --data-dir <用户�
 
 #### Volcano 网关
 
-在独立的手动启动实例中使用 `--model-config <JSON 文件>` 装配 `volcano`。`default.model_id` 和接入下可选的 `models` 列表是手工配置的模型 ID。Core 将手工模型与远端 `/models` 清单合并，并按模型 ID 去重。没有有效缓存且网关目录拉取失败时，Core 仍会启动，`GET /api/v2/config/providers` 会返回手工模型，并在后续查询时尝试刷新远端目录。
+在独立的手动启动实例中使用 `--model-config <JSON 文件>` 装配 `volcano`。`default.model_id` 和接入下可选的 `models` 列表是手工配置的模型 ID。Core 将手工模型与远端 `/models` 清单合并，并按模型 ID 去重。没有有效缓存且网关目录拉取失败时，Core 仍会启动，`GET /api/v2/config/providers` 会返回手工模型。在途刷新期间，并发查询直接返回已注册的目录。拉取失败后，30 秒内的查询继续使用当前目录。
 
 模型调用使用同一 HTTPS Base URL 下的 `/chat/completions`，Core 逐块推送 SSE 正文增量，核对终态和用量后提交完整回复。
 
@@ -79,7 +79,7 @@ cargo run --locked -p codeagent-core --bin codeagent-core -- `
   --data-dir "$env:TEMP/codeagent-model-l0" --bind 127.0.0.1:18765 --model-config model-config.json
 ```
 
-使用启动器令牌或有 `providers:read` 权限的令牌访问 `GET /api/v2/config/providers`。从列表取得模型 ID 后，可用有会话写权限的令牌调用 `PUT /api/v1/sessions/{session_id}/model`。下方请求将当前会话切至网关目录里的 `glm-5.3-flash`。
+使用启动器令牌或有 `providers:read` 权限的令牌访问 `GET /api/v2/config/providers`。Rust SDK 可用 `ModelCatalogClient::from_token` 直接读取目录，连接时无需访问通用能力接口。从列表取得模型 ID 后，可用有会话写权限的令牌调用 `PUT /api/v1/sessions/{session_id}/model`。下方请求将当前会话切至网关目录里的 `glm-5.3-flash`。
 
 ```json
 {

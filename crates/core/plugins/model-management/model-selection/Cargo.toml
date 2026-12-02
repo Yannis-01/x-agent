@@ -8,6 +8,9 @@
 "plugin_id" = "model_selection"
 "logical_plugins" = ["model_selection"]
 
+[ "dependencies"."agent-runtime-activity" ]
+"path" = "../../../../common/runtime-activity"
+
 [ "dependencies"."core-contracts" ]
 "path" = "../../../contracts/core-contracts"
 

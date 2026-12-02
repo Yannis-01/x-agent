@@ -125,3 +125,95 @@ fn legacy_catalog_is_read_for_the_matching_key_and_keeps_its_timestamp() {
     );
     assert!(read_legacy_cache(&path, "another-provider").is_none());
 }
+
+struct ControlledGateway {
+    calls: std::sync::atomic::AtomicUsize,
+    started: tokio::sync::Notify,
+    respond: tokio::sync::Notify,
+}
+
+impl CustomModelGateway for ControlledGateway {
+    fn list_models(&self) -> core_contracts::ModelListFuture<'_> {
+        Box::pin(async move {
+            let order = self
+                .calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if order == 0 {
+                self.started.notify_one();
+                self.respond.notified().await;
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            Ok(vec![CACHED.into()])
+        })
+    }
+
+    fn model_adapter(&self, id: &str) -> io::Result<Arc<dyn core_contracts::ModelAdapter>> {
+        HttpsModelGateway::new("https://127.0.0.1:1/v1", "seed-key")?.model_adapter(id)
+    }
+}
+
+#[tokio::test]
+async fn concurrent_reads_use_stale_catalog_and_failed_refresh_backs_off() {
+    use crate::CustomModelPlugin;
+    use codeagent_plugin_cac_llm::CacLlmPlugin;
+    use cordis_plugin_sdk::{PreparedPlugin, Runtime};
+    use core_services::base::LlmRuntime;
+    use std::sync::atomic::Ordering;
+    use std::time::Duration as Wait;
+
+    let directory = tempfile::tempdir().unwrap();
+    let mut fetcher = discovery(
+        directory.path(),
+        "https://127.0.0.1:1/v1",
+        "seed-key",
+        &[MANUAL],
+    );
+    let gateway = Arc::new(ControlledGateway {
+        calls: Default::default(),
+        started: Default::default(),
+        respond: Default::default(),
+    });
+    fetcher.gateway = gateway.clone();
+    let runtime = Runtime::new(tokio::runtime::Handle::current());
+    let context = runtime.context();
+    let catalog = context
+        .spawn(
+            PreparedPlugin::prepare(CacLlmPlugin, fetcher.config.default_model().clone()).unwrap(),
+        )
+        .await
+        .unwrap();
+    let custom = context
+        .spawn(
+            PreparedPlugin::prepare(CustomModelPlugin, fetcher.registration(&[]).unwrap().into())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let service = context.lookup_service::<CustomModels>().unwrap();
+    let llm = context.lookup_service::<LlmRuntime>().unwrap();
+    let active = ActiveModelDiscovery::new(
+        Arc::new(fetcher),
+        Some(CatalogSnapshot {
+            models: vec![],
+            fetched_at: OffsetDateTime::now_utc() - CACHE_TTL,
+        }),
+    );
+    tokio::join!(active.refresh_if_expired(&service), async {
+        gateway.started.notified().await;
+        tokio::time::timeout(Wait::from_millis(200), active.refresh_if_expired(&service))
+            .await
+            .expect("a second reader should not wait for the gateway");
+        assert_eq!(llm.providers()[0].models, [DEFAULT, MANUAL]);
+        gateway.respond.notify_one();
+    });
+    active.refresh_if_expired(&service).await;
+    assert_eq!(gateway.calls.load(Ordering::Relaxed), 1);
+    assert_eq!(llm.providers()[0].models, [DEFAULT, MANUAL]);
+
+    active.current.lock().await.retry_at = Some(tokio::time::Instant::now());
+    active.refresh_if_expired(&service).await;
+    assert_eq!(gateway.calls.load(Ordering::Relaxed), 2);
+    assert_eq!(llm.providers()[0].models, [CACHED, DEFAULT, MANUAL]);
+    custom.dispose().await.unwrap();
+    catalog.dispose().await.unwrap();
+}

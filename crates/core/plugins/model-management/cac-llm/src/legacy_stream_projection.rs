@@ -4,6 +4,7 @@ use core_contracts::{
     CallContext, ErrorCategory, LegacyModelEvent, LegacyModelEventSink, ModelAction, ModelChunk,
     ModelChunkStream, ModelContentBlock, ModelFailure, ModelRef, ModelReply, ModelStreamHeader,
 };
+use core_services::base::text_tool_name;
 use futures_util::{StreamExt, stream};
 use serde_json::{Value, json};
 use std::{
@@ -36,9 +37,14 @@ pub(crate) fn project<'a>(
         let mut state = state?;
         let chunk = state.source.next().await?;
         if let Err(mut failure) = state.publish_chunk(&chunk).await {
-            if let ModelChunk::Finish(Ok(reply)) = &chunk {
-                failure.usage = Some(reply.usage);
-            }
+            let validated_usage = match &chunk {
+                ModelChunk::BlockCompleted {
+                    validated_usage, ..
+                } => *validated_usage,
+                ModelChunk::Finish(Ok(reply)) => Some(reply.usage),
+                _ => None,
+            };
+            failure.usage = validated_usage.or(failure.usage);
             return Some((ModelChunk::Finish(Err(failure)), None));
         }
         let next = (!matches!(chunk, ModelChunk::Finish(_))).then_some(state);
@@ -69,10 +75,23 @@ impl Projection<'_> {
             ModelChunk::TextDelta { block_index, text } if !text.is_empty() => {
                 self.text_delta(*block_index, text, &mut events)?;
             }
-            ModelChunk::BlockCompleted { block_index, block } => {
+            ModelChunk::BlockCompleted {
+                block_index, block, ..
+            } => {
                 self.complete_block(*block_index, block, &mut events)?;
             }
-            ModelChunk::Finish(Ok(reply)) if !self.blocks.is_empty() => {
+            ModelChunk::Finish(Ok(reply)) => {
+                if self.blocks.is_empty() {
+                    let block = match &reply.action {
+                        ModelAction::Final(text) => ModelContentBlock::Text { text: text.clone() },
+                        ModelAction::TextTool(call) => ModelContentBlock::ToolUse {
+                            id: call.call_id.clone(),
+                            name: text_tool_name(call.operation).into(),
+                            input: json!({ "text": call.text }),
+                        },
+                    };
+                    self.complete_block(0, &block, &mut events)?;
+                }
                 self.finish_message(reply, &mut events)?;
             }
             _ => {}

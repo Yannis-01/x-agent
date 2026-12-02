@@ -100,6 +100,16 @@ async fn catalog_applies_scope_and_workspace_boundary_and_omits_secrets() {
     let read = devices
         .issue_token("fixture", &[TokenScope::Read], ttl)
         .unwrap();
+    let write = devices
+        .issue_token("fixture", &[TokenScope::Write], ttl)
+        .unwrap();
+    let combined = devices
+        .issue_token(
+            "fixture",
+            &[TokenScope::Write, TokenScope::ProvidersRead],
+            ttl,
+        )
+        .unwrap();
     let mut state = ServerState::with_storage(store);
     state.devices = Some(devices);
     let mut runtime = BuiltinRuntime::new();
@@ -163,6 +173,40 @@ async fn catalog_applies_scope_and_workspace_boundary_and_omits_secrets() {
     )
     .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "{json}");
+
+    let personal = json!({"provider_id": "zhipu", "model_id": "model"});
+    let deployment = json!({"provider_id": "deepseek", "model_id": "model"});
+    for (token, expected) in [
+        (write.expose_secret(), Value::Null),
+        (combined.expose_secret(), deployment.clone()),
+    ] {
+        let (status, response) = request(
+            &app,
+            Method::PUT,
+            DEFAULT_MODEL_PATH,
+            token,
+            Some(json!({"model": personal})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+        assert_eq!(
+            response,
+            json!({"model": personal, "deployment_default": expected})
+        );
+    }
+    let (status, response) = request(
+        &app,
+        Method::GET,
+        DEFAULT_MODEL_PATH,
+        scoped.expose_secret(),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        response,
+        json!({"model": personal, "deployment_default": deployment})
+    );
 
     for (selector, expected) in [
         ("workspace=foreign", StatusCode::NOT_FOUND),
@@ -264,4 +308,15 @@ async fn selection_validates_ownership_and_updates_snapshot() {
         json["model_selection"],
         json!({"provider_id": "zhipu", "model_id": "model"})
     );
+
+    let sequence = json["last_sequence"].clone();
+    runtime
+        .unmount(&<ModelSelector as cordis_rs::Service>::NAME.into())
+        .await
+        .unwrap();
+    let (status, snapshot) = request(&app, Method::GET, "/api/v1/sessions/s", token, None).await;
+    assert_eq!(status, StatusCode::OK, "{snapshot}");
+    assert_eq!(snapshot["session_id"], "s");
+    assert_eq!(snapshot["last_sequence"], sequence);
+    assert!(snapshot.get("model_selection").is_none());
 }

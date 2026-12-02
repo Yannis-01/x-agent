@@ -37,7 +37,7 @@ async fn yields_visible_deltas_then_one_terminal_reply_with_usage() {
     }
     assert!(matches!(
         output.next().await,
-        Some(ModelChunk::BlockCompleted { block_index: 0, block: ModelContentBlock::Text { text } }) if text == "one two"
+        Some(ModelChunk::BlockCompleted { block_index: 0, block: ModelContentBlock::Text { text }, .. }) if text == "one two"
     ));
     let Some(ModelChunk::Finish(Ok(reply))) = output.next().await else {
         panic!("expected one successful terminal reply");
@@ -95,7 +95,7 @@ async fn gateway_duplicate_terminal_usage_is_accounted_once() {
     );
     assert!(matches!(
         output.next().await,
-        Some(ModelChunk::BlockCompleted { block_index: 0, block: ModelContentBlock::Text { text } }) if text == "hello"
+        Some(ModelChunk::BlockCompleted { block_index: 0, block: ModelContentBlock::Text { text }, .. }) if text == "hello"
     ));
     let Some(ModelChunk::Finish(Ok(reply))) = output.next().await else {
         panic!("expected one successful terminal reply");
@@ -166,6 +166,7 @@ async fn completed_tool_block_reuses_the_validated_terminal_action() {
     let Some(ModelChunk::BlockCompleted {
         block_index: 0,
         block,
+        validated_usage,
     }) = output.next().await
     else {
         panic!("expected the assembled tool block");
@@ -173,6 +174,7 @@ async fn completed_tool_block_reuses_the_validated_terminal_action() {
     let Some(ModelChunk::Finish(Ok(reply))) = output.next().await else {
         panic!("expected the tool terminal reply");
     };
+    assert_eq!(validated_usage, Some(reply.usage));
     let ModelAction::TextTool(call) = reply.action else {
         panic!("expected the terminal tool action");
     };

@@ -5,7 +5,7 @@ use core_contracts::{
     ModelAdapterIdentity, ModelChunk, ModelChunkStream, ModelProviderInfo, ModelRef, ModelReply,
     ModelUsage, TextProviderIdentity, TransientUpdate,
 };
-use core_services::base::LlmRuntime;
+use core_services::base::{AdapterHandle, LlmRuntime};
 use futures_util::{StreamExt, stream};
 use std::{
     collections::BTreeMap,
@@ -25,6 +25,7 @@ const USAGE: ModelUsage = ModelUsage {
 
 struct Fixture {
     config: u8,
+    _registration: Option<AdapterHandle>,
     dispatches: Arc<AtomicUsize>,
 }
 
@@ -80,6 +81,7 @@ fn provider() -> ModelProviderInfo {
 fn adapters(config: u8, dispatches: &Arc<AtomicUsize>) -> BTreeMap<String, Arc<dyn ModelAdapter>> {
     let implementation: Arc<dyn ModelAdapter> = Arc::new(Fixture {
         config,
+        _registration: None,
         dispatches: dispatches.clone(),
     });
     [("model".into(), implementation)].into()
@@ -294,4 +296,80 @@ fn retired_runtime_rejects_registration_and_bound_calls() {
         );
         assert_eq!(dispatches.load(Ordering::Relaxed), 0);
     });
+}
+
+#[test]
+fn restored_identity_requires_exactly_one_active_route() {
+    let runtime = LlmRuntime::new(model(), vec![], BTreeMap::new());
+    let dispatches = Arc::new(AtomicUsize::new(0));
+    let _handle = runtime
+        .register_adapter(provider(), adapters(1, &dispatches))
+        .unwrap();
+    let identity = runtime
+        .resolve(&model())
+        .unwrap()
+        .approval_provider_identity()
+        .unwrap();
+    assert!(
+        runtime
+            .resolve_unique_approval_identity(&identity)
+            .is_some()
+    );
+    let mut different = identity.clone();
+    different.config_digest = [2; 32];
+    assert!(
+        runtime
+            .resolve_unique_approval_identity(&different)
+            .is_none()
+    );
+
+    let other = ModelProviderInfo {
+        id: "duplicate".into(),
+        ..provider()
+    };
+    let duplicate = runtime
+        .register_adapter(other, adapters(1, &dispatches))
+        .unwrap();
+    assert!(
+        runtime
+            .resolve_unique_approval_identity(&identity)
+            .is_none()
+    );
+    drop(duplicate);
+    assert!(
+        runtime
+            .resolve_unique_approval_identity(&identity)
+            .is_some()
+    );
+}
+
+#[test]
+fn refreshing_disposes_unused_adapters_outside_the_registry_write_lock() {
+    let runtime = LlmRuntime::new(model(), vec![], BTreeMap::new());
+    let dispatches = Arc::new(AtomicUsize::new(0));
+    let handle = runtime
+        .register_adapter(provider(), adapters(1, &dispatches))
+        .unwrap();
+    let spare = ModelProviderInfo {
+        id: "spare".into(),
+        ..provider()
+    };
+    let spare = runtime
+        .register_adapter(spare, adapters(2, &dispatches))
+        .unwrap();
+    let discarded: Arc<dyn ModelAdapter> = Arc::new(Fixture {
+        config: 1,
+        _registration: Some(spare),
+        dispatches,
+    });
+    let (done, completed) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        done.send(handle.update_catalog(provider(), [("model".into(), discarded)].into()))
+            .unwrap();
+    });
+    completed
+        .recv_timeout(Duration::from_secs(5))
+        .expect("adapter drop reentered a held lock")
+        .unwrap();
+    worker.join().unwrap();
 }

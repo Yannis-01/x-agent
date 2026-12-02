@@ -100,6 +100,44 @@ impl LlmRuntime {
         self.route(model).map(ModelProviderService::new)
     }
 
+    /// Resolve a historical binding that predates explicit model references.
+    /// An identity shared by multiple active models is ambiguous.
+    pub fn resolve_unique_approval_identity(
+        &self,
+        identity: &TextProviderIdentity,
+    ) -> Option<ModelProviderService> {
+        let registrations: Vec<_> = self
+            .registry
+            .read()
+            .ok()?
+            .providers
+            .values()
+            .cloned()
+            .collect();
+        let mut matching = registrations
+            .iter()
+            .flat_map(|entry| {
+                entry
+                    .routes
+                    .iter()
+                    .map(|(model, route)| (&entry.provider.id, model, route))
+            })
+            .filter(|(_, _, route)| {
+                route.identity.approval.as_ref() == Some(identity) && route.is_active()
+            });
+        let (provider_id, model_id, route) = matching.next()?;
+        if matching.next().is_some() {
+            return None;
+        }
+        let model = ModelRef {
+            provider_id: provider_id.clone(),
+            model_id: model_id.clone(),
+        };
+        Some(ModelProviderService::new(
+            self.project_route(&model, route.clone()),
+        ))
+    }
+
     pub fn prepare_call(&self, model: &ModelRef) -> Result<PreparedCall, ErrorCategory> {
         self.route(model)
             .ok_or(ErrorCategory::Unavailable)?
@@ -152,7 +190,7 @@ impl LlmRuntime {
     }
 
     fn route(&self, model: &ModelRef) -> Option<AdapterRoute> {
-        let mut route = self
+        let route = self
             .registry
             .read()
             .ok()?
@@ -161,10 +199,14 @@ impl LlmRuntime {
             .routes
             .get(&model.model_id)?
             .clone();
+        route.is_active().then(|| self.project_route(model, route))
+    }
+
+    fn project_route(&self, model: &ModelRef, mut route: AdapterRoute) -> AdapterRoute {
         route.legacy_projection = self
             .legacy_projector
             .map(|projector| (projector, model.clone()));
-        route.is_active().then_some(route)
+        route
     }
 }
 
@@ -196,6 +238,8 @@ impl AdapterHandle {
             return Err(ErrorCategory::Validation);
         }
         let mut registration = Registration::validated(provider, adapters)?;
+        // The last reference to a proposed adapter can own another registration handle.
+        let mut displaced = Vec::new();
         let registry = self.registry.upgrade().ok_or(ErrorCategory::Unavailable)?;
         let mut registry = registry.write().map_err(|_| ErrorCategory::Unavailable)?;
         let previous = registry
@@ -210,7 +254,7 @@ impl AdapterHandle {
                 if existing.identity != route.identity {
                     return Err(ErrorCategory::Conflict);
                 }
-                *route = existing.clone();
+                displaced.push(std::mem::replace(route, existing.clone()));
             } else {
                 route.lease = self.lease.clone();
             }

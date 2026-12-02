@@ -33,6 +33,7 @@ const USAGE: ModelUsage = ModelUsage {
 #[derive(Clone, Copy)]
 enum Response {
     Text,
+    Terminal,
     Tool,
     Interrupted,
 }
@@ -72,6 +73,12 @@ impl ModelAdapter for Fixture {
                     ModelAction::Final("391".into()),
                 )
             }
+            Response::Terminal => {
+                return Box::pin(stream::iter([ModelChunk::Finish(Ok(ModelReply {
+                    action: ModelAction::Final("terminal text".into()),
+                    usage: USAGE,
+                }))]));
+            }
             Response::Tool => (
                 ModelContentBlock::ToolUse {
                     id: "tool-1".into(),
@@ -94,6 +101,7 @@ impl ModelAdapter for Fixture {
             ModelChunk::BlockCompleted {
                 block_index: 0,
                 block,
+                validated_usage: Some(USAGE),
             },
             ModelChunk::Finish(Ok(ModelReply {
                 action,
@@ -195,7 +203,7 @@ fn request() -> KernelModelRequest<'static> {
     }
 }
 
-fn context(sink: Option<Arc<RecordingSink>>) -> CallContext {
+fn context(sink: Option<Arc<dyn LegacyModelEventSink>>) -> CallContext {
     let mut context = CallContext::new(
         "request".into(),
         "trace".into(),
@@ -233,6 +241,7 @@ async fn text_stream_projects_one_assistant_before_its_stop() {
         ModelChunk::BlockCompleted {
             block_index: 0,
             block: ModelContentBlock::Text { text },
+            ..
         },
         ModelChunk::Finish(Ok(reply)),
     ] = chunks.as_slice()
@@ -299,7 +308,7 @@ async fn text_stream_projects_one_assistant_before_its_stop() {
 async fn complete_keeps_one_preview_for_each_delta_with_or_without_projection() {
     let mounted = mount(Response::Text).await;
     let sink = Arc::new(RecordingSink::default());
-    for legacy_sink in [None, Some(sink.clone())] {
+    for legacy_sink in [None, Some(sink.clone() as Arc<dyn LegacyModelEventSink>)] {
         let tokens = Arc::new(Mutex::new(Vec::new()));
         let recorded = tokens.clone();
         let mut call = context(legacy_sink);
@@ -410,4 +419,73 @@ async fn tool_projection_uses_the_validated_tool_identity_and_parameters() {
         message["content"][0]
     );
     assert_eq!(stream_event(events[5])["delta"]["stop_reason"], "tool_use");
+}
+
+#[tokio::test]
+async fn terminal_only_reply_projects_one_assistant_and_one_stop() {
+    let mounted = mount(Response::Terminal).await;
+    let sink = Arc::new(RecordingSink::default());
+    let reply = mounted
+        .models
+        .prepare_call(&mounted.model)
+        .unwrap()
+        .complete(request(), context(Some(sink.clone())))
+        .await
+        .unwrap();
+    assert_eq!(reply.usage, USAGE);
+    let batches = sink.0.lock().unwrap();
+    let events: Vec<_> = batches.iter().flatten().collect();
+    assert_eq!(
+        events
+            .iter()
+            .map(|event| event_type(event))
+            .collect::<Vec<_>>(),
+        [
+            "message_start",
+            "content_block_start",
+            "content_block_delta",
+            "assistant",
+            "content_block_stop",
+            "message_delta",
+            "message_stop",
+        ]
+    );
+    let LegacyModelEvent::Assistant { message, .. } = events[3] else {
+        panic!("expected terminal assistant message");
+    };
+    assert_eq!(message["content"][0]["text"], "terminal text");
+}
+
+struct RejectCompletedBlock;
+
+impl LegacyModelEventSink for RejectCompletedBlock {
+    fn publish_batch(
+        &self,
+        events: Vec<LegacyModelEvent>,
+    ) -> Pin<Box<dyn Future<Output = Result<(), ModelFailure>> + Send + '_>> {
+        Box::pin(async move {
+            if events
+                .iter()
+                .any(|event| event_type(event) == "content_block_stop")
+            {
+                return Err(ErrorCategory::Unavailable.into());
+            }
+            Ok(())
+        })
+    }
+}
+
+#[tokio::test]
+async fn failing_block_publication_keeps_verified_terminal_usage() {
+    let mounted = mount(Response::Text).await;
+    let failure = mounted
+        .models
+        .prepare_call(&mounted.model)
+        .unwrap()
+        .complete(request(), context(Some(Arc::new(RejectCompletedBlock))))
+        .await
+        .unwrap_err();
+    assert_eq!(failure.category, ErrorCategory::Unavailable);
+    assert_eq!(failure.usage, Some(USAGE));
+    assert_eq!(mounted.calls.load(Ordering::Relaxed), 1);
 }

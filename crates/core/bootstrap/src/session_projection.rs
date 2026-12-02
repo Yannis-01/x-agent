@@ -123,15 +123,19 @@ pub(crate) async fn read_snapshot(
         let state = state.clone();
         let id = session_id.to_owned();
         let owner = owner.map(str::to_owned);
-        response.model_selection = tokio::task::spawn_blocking(move || {
+        let selection = tokio::task::spawn_blocking(move || {
             crate::model_http::session_selection(&state, &id, owner.as_deref())
         })
         .await
-        .map_err(|_| SessionSnapshotError::Storage)?
-        .map_err(|error| match error {
-            core_contracts::ModelSelectionError::SessionNotFound => SessionSnapshotError::NotFound,
-            _ => SessionSnapshotError::Storage,
-        })?;
+        .map_err(|_| SessionSnapshotError::Storage)?;
+        match selection {
+            Ok(model) => response.model_selection = model,
+            Err(core_contracts::ModelSelectionError::Unavailable) => {}
+            Err(core_contracts::ModelSelectionError::SessionNotFound) => {
+                return Err(SessionSnapshotError::NotFound);
+            }
+            Err(_) => return Err(SessionSnapshotError::Storage),
+        }
     }
     Ok(response)
 }

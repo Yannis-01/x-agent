@@ -143,3 +143,91 @@ async fn manual_choice_and_personal_default_keep_separate_lifetimes() {
     assert_eq!(selector.current("after", OWNER).unwrap().model, alternative);
     fiber.dispose().await.unwrap();
 }
+
+struct PausedCatalog {
+    default: ModelRef,
+    entered: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    resume: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+impl ModelSelectionCatalog for PausedCatalog {
+    fn deployment_default(&self) -> &ModelRef {
+        &self.default
+    }
+
+    fn is_available(&self, _: &ModelRef) -> bool {
+        self.entered
+            .lock()
+            .unwrap()
+            .take()
+            .unwrap()
+            .send(())
+            .unwrap();
+        self.resume.lock().unwrap().recv().unwrap();
+        true
+    }
+}
+
+#[tokio::test]
+async fn write_validating_during_retirement_cannot_overwrite_the_next_generation() {
+    let store = Arc::new(SqliteStore::open_in_memory().unwrap());
+    let original = model_ref("first", "original");
+    let stale = model_ref("first", "old-write");
+    let next = model_ref("second", "new-write");
+    create_session(&store, "session", &original);
+    let runtime = Runtime::new(Handle::current());
+    let context = runtime.context();
+    let (entered, waiting) = tokio::sync::oneshot::channel();
+    let (resume, paused) = std::sync::mpsc::channel();
+    let old = context
+        .spawn(
+            PreparedPlugin::prepare(
+                ModelSelectionPlugin,
+                SelectionConfig::new(
+                    store.clone(),
+                    Arc::new(PausedCatalog {
+                        default: original,
+                        entered: std::sync::Mutex::new(Some(entered)),
+                        resume: std::sync::Mutex::new(paused),
+                    }),
+                ),
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let old_selector = context.lookup_service::<ModelSelector>().unwrap();
+    let pending = tokio::task::spawn_blocking(move || {
+        old_selector.select_for_session("session", OWNER, &stale)
+    });
+    waiting.await.unwrap();
+    old.dispose().await.unwrap();
+
+    let new = context
+        .spawn(
+            PreparedPlugin::prepare(
+                ModelSelectionPlugin,
+                SelectionConfig::new(
+                    store.clone(),
+                    Arc::new(TestCatalog {
+                        default: next.clone(),
+                        alternatives: Vec::new(),
+                    }),
+                ),
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let selector = context.lookup_service::<ModelSelector>().unwrap();
+    selector
+        .select_for_session("session", OWNER, &next)
+        .unwrap();
+    resume.send(()).unwrap();
+    assert_eq!(
+        pending.await.unwrap(),
+        Err(ModelSelectionError::Unavailable)
+    );
+    assert_eq!(selector.current("session", OWNER).unwrap().model, next);
+    new.dispose().await.unwrap();
+}

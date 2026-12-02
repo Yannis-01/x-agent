@@ -160,6 +160,7 @@ fn completed_block(reply: &ModelReply) -> ModelChunk {
     ModelChunk::BlockCompleted {
         block_index: CONTENT_BLOCK_INDEX,
         block,
+        validated_usage: Some(reply.usage),
     }
 }
 
