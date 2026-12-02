@@ -217,6 +217,12 @@ version = "0.17"
 [ "dependencies"."codeagent-plugin-fs" ]
 "path" = "../plugins/infrastructure/fs"
 
+[ "dependencies"."codeagent-plugin-storage" ]
+"path" = "../plugins/infrastructure/storage"
+
+[ "dependencies"."storage-contracts" ]
+"workspace" = true
+
 [ "dependencies"."codeagent-plugin-debug-sessions" ]
 "path" = "../plugins/infrastructure/debug-sessions"
 
