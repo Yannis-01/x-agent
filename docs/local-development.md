@@ -3,14 +3,14 @@
 ## 产品命令行
 
 ```powershell
-cargo run dev --version
-cargo run dev --help
-cargo run dev --output-format json --version
+cargo dev --version
+cargo dev --help
+cargo dev --output-format json --version
 ```
 
-`dev` 选择PowerShell 开发脚本。脚本构建并启动 `codeagent-core`，把 `dev` 后的参数交给 CLI。版本和帮助由配置加载的 CLI 插件处理，无需服务器令牌或数据目录。脚本默认使用 `target/product-cli` 构建同一个 Core 目标，避开 Windows 上可能被编辑器占用的 `target/debug`。设置 `CARGO_TARGET_DIR` 可以指定构建目录。
+`dev` 选择PowerShell 开发脚本。脚本告诉启动器本次构建的 `codeagent-core` 路径，启动器用原始参数运行程序。版本和帮助由配置加载的 CLI 插件处理，无需服务器令牌或数据目录。脚本默认使用 `target/product-cli` 构建同一个 Core 目标，避开 Windows 上可能被编辑器占用的 `target/debug`。设置 `CARGO_TARGET_DIR` 可以指定构建目录。
 
-在仓库根目录，Cargo 默认选择开发启动器。用 `cargo test --workspace` 或 `cargo check --workspace` 检查整个工作区。用 `cargo run -p codeagent-core --bin codeagent-core -- --version` 可直接运行命令。
+在仓库根目录，`cargo dev` 选择开发启动器。未指定包的 `cargo build`、`cargo check` 和 `cargo test` 默认覆盖整个工作区。用 `cargo run -p codeagent-core --bin codeagent-core -- --version` 可直接运行命令。
 
 ## 本机服务器
 

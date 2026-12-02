@@ -109,5 +109,5 @@
 - **THEN** bootstrap 通过 Core 现有的 `BuiltinRuntime` 挂载三个 CLI 插件，装配完成后执行已注册命令并输出结果。已有服务启动参数及运维子命令继续进入服务入口
 
 #### Scenario: Development command forwards user arguments
-- **WHEN** 开发者使用 cargo run dev 后直接携带版本、帮助或输出格式参数
-- **THEN** 开发启动器调用现有开发脚本，由脚本将参数透传给 `codeagent-core`。CLI 框架收到 dev 之后的参数，结果与直接运行 `codeagent-core` 一致
+- **WHEN** 开发者使用 cargo dev 后直接携带版本、帮助或输出格式参数
+- **THEN** Cargo 别名选择开发启动器。脚本报告实际构建产物，启动器将原始参数和标准流交给 `codeagent-core`。根目录 Cargo 命令默认覆盖整个工作区

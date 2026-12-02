@@ -177,10 +177,10 @@ fn select<'a>(
     help: Option<&'a CommandSpec>,
 ) -> Result<&'a CommandSpec, ArgumentError> {
     let mut chosen = None;
-    let wants_help = help.is_some_and(|spec| matches.get_flag(&spec.id));
+    let wants_help = help.is_some_and(|spec| matches.get_flag(&flag_arg_id(spec)));
     for spec in specs.iter().filter(|spec| spec.role != CommandRole::Help) {
         let active = match &spec.route {
-            CommandRoute::Flag(_) => matches.get_flag(&spec.id),
+            CommandRoute::Flag(_) => matches.get_flag(&flag_arg_id(spec)),
             CommandRoute::Subcommand {
                 path: command_path, ..
             } => command_path.as_slice() == path,
@@ -197,8 +197,23 @@ fn select<'a>(
         }
         chosen = Some(spec);
     }
-    (if wants_help { help } else { chosen.or(help) })
-        .ok_or_else(|| ArgumentError("no command selected".into()))
+    if wants_help {
+        return help.ok_or_else(|| ArgumentError("no command selected".into()));
+    }
+    chosen
+        .filter(|spec| path.is_empty() || matches!(spec.route, CommandRoute::Subcommand { .. }))
+        .ok_or_else(|| {
+            let message = match path {
+                [parent] => format!("missing subcommand\n\nUsage: codeagent {parent} <COMMAND>"),
+                _ => "no command selected".into(),
+            };
+            ArgumentError(message)
+        })
+}
+
+fn flag_arg_id(spec: &CommandSpec) -> String {
+    // Declared positional and option names cannot contain a dot.
+    format!("flag.{}", spec.id)
 }
 
 fn build_parser(specs: &[CommandSpec], help: Option<&CommandSpec>) -> Command {
@@ -212,7 +227,7 @@ fn build_parser(specs: &[CommandSpec], help: Option<&CommandSpec>) -> Command {
     for spec in specs {
         match &spec.route {
             CommandRoute::Flag(names) => {
-                let mut arg = Arg::new(spec.id.clone())
+                let mut arg = Arg::new(flag_arg_id(spec))
                     .action(ArgAction::SetTrue)
                     .help(spec.description.clone());
                 let mut long_set = false;
@@ -279,7 +294,7 @@ fn leaf(name: &str, spec: &CommandSpec, help: Option<&CommandSpec>) -> Command {
             .help(arg.description.clone())
             .value_parser(ValueParser::string());
         leaf = leaf.arg(match (arg.required, help) {
-            (true, Some(help)) => spec.required_unless_present(help.id.clone()),
+            (true, Some(help)) => spec.required_unless_present(flag_arg_id(help)),
             (true, None) => spec.required(true),
             (false, _) => spec,
         });

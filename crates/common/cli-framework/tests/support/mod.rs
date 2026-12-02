@@ -8,7 +8,7 @@ use cmdline_contracts::{
     ArgumentError, CommandFuture, CommandGroupBackend, CommandGroupService, CommandIntent,
     CommandRegistry, CommandResult, CommandSpec,
 };
-use cordis_plugin_sdk::{Context, InjectSpec, Plugin, PluginRunContext, ServiceRef};
+use cordis_plugin_sdk::{Context, InjectSpec, Plugin, PluginRunContext, ResourceGroup, ServiceRef};
 
 pub fn inspect() -> CommandSpec {
     CommandSpec::subcommand("test.inspect", &["inspect", "show"], "Show an item")
@@ -85,6 +85,14 @@ pub fn register(
     specs: Vec<CommandSpec>,
     backend: impl CommandGroupBackend,
 ) -> io::Result<()> {
+    register_with_scope(ctx, specs, backend).map(|_| ())
+}
+
+pub fn register_with_scope(
+    ctx: &PluginRunContext,
+    specs: Vec<CommandSpec>,
+    backend: impl CommandGroupBackend,
+) -> io::Result<ResourceGroup> {
     let realm = ctx.context().new_realm::<CommandGroupService>();
     ctx.with_realm::<CommandGroupService>(realm)
         .map_err(io::Error::other)?
@@ -97,7 +105,8 @@ pub fn register(
         .map_err(io::Error::other)?
         .call(|registry, _| registry.register_group(&scope, specs, realm))
         .map_err(io::Error::other)?
-        .map_err(io::Error::other)
+        .map_err(io::Error::other)?;
+    Ok(scope)
 }
 
 pub struct Echo;

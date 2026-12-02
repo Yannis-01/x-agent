@@ -11,9 +11,9 @@
 命令组向注册表提供声明和执行端口。解析和帮助使用同一批声明。Cordis 在命令组停用或初始化失败时收回其注册，分发时保护执行端口的生命周期。三个插件激活后，宿主提交应用 Ready。退出时，`BuiltinRuntime` 按挂载的逆序停用三个插件。
 
 ```powershell
-cargo run dev --version
-cargo run dev --help
-cargo run dev --output-format json --version
+cargo dev --version
+cargo dev --help
+cargo dev --output-format json --version
 ```
 
 版本别名为 `-v` 和 `-V`，帮助别名为 `-h`。通过 `codeagent-core --help` 查看帮助。无参数调用沿用服务入口的用法检查。默认文本格式将结果写到 stdout、诊断写到 stderr。选择 JSON 时，stdout 包含一个结构化结果或命令错误，启动与写入故障通过 stderr 报告。退出码 0 表示成功，1 表示参数错误或授权拒绝，2 表示运行故障。

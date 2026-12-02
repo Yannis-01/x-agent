@@ -1,9 +1,7 @@
 param(
     [Parameter(Position = 0)]
-    [ValidateSet('run', 'build', 'prepare', 'token', 'online', 'cli')]
-    [string]$Mode = 'run',
-
-    [string]$CliArgumentPacket
+    [ValidateSet('run', 'build', 'prepare', 'token', 'online', 'cli-build')]
+    [string]$Mode = 'run'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -11,42 +9,14 @@ $projectRoot = Split-Path -Parent $PSScriptRoot
 $localDirectory = Join-Path $projectRoot '.vscode/.local'
 $environmentFile = Join-Path $localDirectory 'server.env'
 
-function ConvertTo-NativeCliArgument {
-    param([AllowEmptyString()][string]$Argument)
-    # A quoted Windows argv item doubles backslashes before a quote or the end.
-    $escaped = $Argument -replace '(\\*)"', '$1$1\"' -replace '(\\+)$', '$1$1'
-    return '"' + $escaped + '"'
-}
+function Build-Core {
+    param([string[]]$CargoArguments)
 
-function Invoke-CoreCommand {
-    if ($CliArgumentPacket -cnotmatch '^(0|[1-9][0-9]*):([0-9a-f,]*)$') {
-        throw 'Invalid CLI argument packet.'
-    }
-    $count = [int]$Matches[1]
-    $payload = $Matches[2]
-    $encoded = if ($count -eq 0 -and $payload.Length -eq 0) { @() } else { $payload.Split(',') }
-    if (@($encoded).Count -ne $count) {
-        throw 'CLI argument packet has an incorrect argument count.'
-    }
-    $arguments = foreach ($item in $encoded) {
-        if ($item.Length % 4 -ne 0) {
-            throw 'CLI argument packet has an incomplete UTF-16 code unit.'
-        }
-        $argument = New-Object System.Text.StringBuilder
-        for ($offset = 0; $offset -lt $item.Length; $offset += 4) {
-            [void]$argument.Append([char][Convert]::ToUInt16($item.Substring($offset, 4), 16))
-        }
-        ConvertTo-NativeCliArgument $argument.ToString()
-    }
-
-    Push-Location $projectRoot
+    $binary = $null
+    $previousEncoding = [Console]::OutputEncoding
     try {
-        $binary = $null
-        $cargoArguments = @('build', '--locked', '-p', 'codeagent-core', '--bin', 'codeagent-core', '--message-format=json')
-        if (-not $env:CARGO_TARGET_DIR) {
-            $cargoArguments += @('--target-dir', (Join-Path $projectRoot 'target/product-cli'))
-        }
-        & cargo @cargoArguments | ForEach-Object {
+        [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+        & cargo @CargoArguments | ForEach-Object {
             $event = $_ | ConvertFrom-Json
             if ($event.reason -eq 'compiler-artifact' -and $event.target.name -eq 'codeagent-core' -and $event.executable) {
                 $binary = $event.executable
@@ -55,31 +25,34 @@ function Invoke-CoreCommand {
             }
         }
         $buildExit = $LASTEXITCODE
-        if ($buildExit -ne 0) {
-            return $buildExit
-        }
-        if (-not $binary) {
-            throw 'Cargo did not report the codeagent-core executable.'
-        }
-        $startInfo = New-Object System.Diagnostics.ProcessStartInfo
-        $startInfo.FileName = $binary
-        $startInfo.Arguments = $arguments -join ' '
-        $startInfo.UseShellExecute = $false
-        $process = [System.Diagnostics.Process]::Start($startInfo)
-        try {
-            $process.WaitForExit()
-            return $process.ExitCode
-        } finally {
-            $process.Dispose()
-        }
     } finally {
-        Pop-Location
+        [Console]::OutputEncoding = $previousEncoding
     }
+    if ($buildExit -eq 0 -and -not $binary) {
+        throw 'Cargo did not report the codeagent-core executable.'
+    }
+    return @{ ExitCode = $buildExit; Executable = $binary }
 }
 
 try {
-    if ($Mode -eq 'cli') {
-        exit (Invoke-CoreCommand)
+    if ($Mode -eq 'cli-build') {
+        Push-Location $projectRoot
+        try {
+            $cargoArguments = @('build', '--locked', '-p', 'codeagent-core', '--bin', 'codeagent-core', '--message-format=json')
+            if (-not $env:CARGO_TARGET_DIR) {
+                $cargoArguments += @('--target-dir', (Join-Path $projectRoot 'target/product-cli'))
+            }
+            $build = Build-Core -CargoArguments $cargoArguments
+            if ($build.ExitCode -eq 0) {
+                $pathBytes = [System.Text.Encoding]::UTF8.GetBytes($build.Executable + "`n")
+                $stdout = [Console]::OpenStandardOutput()
+                $stdout.Write($pathBytes, 0, $pathBytes.Length)
+                $stdout.Flush()
+            }
+            exit $build.ExitCode
+        } finally {
+            Pop-Location
+        }
     }
 
     New-Item -ItemType Directory -Path $localDirectory -Force | Out-Null
@@ -92,11 +65,24 @@ try {
             $generator.Dispose()
         }
         $generatedToken = [BitConverter]::ToString($randomBytes).Replace('-', '').ToLowerInvariant()
-        [System.IO.File]::WriteAllText(
-            $environmentFile,
-            "CODEAGENT_BEARER_TOKEN=$generatedToken`n",
-            (New-Object System.Text.UTF8Encoding($false))
-        )
+        # Write a complete candidate before publishing it under the shared name.
+        $candidate = Join-Path $localDirectory ("server.env." + [Guid]::NewGuid().ToString('N') + '.tmp')
+        try {
+            [System.IO.File]::WriteAllText(
+                $candidate,
+                "CODEAGENT_BEARER_TOKEN=$generatedToken`n",
+                (New-Object System.Text.UTF8Encoding($false))
+            )
+            try {
+                [System.IO.File]::Move($candidate, $environmentFile)
+            } catch [System.IO.IOException] {
+                if (-not [System.IO.File]::Exists($environmentFile)) {
+                    throw
+                }
+            }
+        } finally {
+            [System.IO.File]::Delete($candidate)
+        }
     }
 
     $savedEnvironment = [System.IO.File]::ReadAllText($environmentFile).Trim()
@@ -120,17 +106,17 @@ try {
         $cargoArguments = @(
             '--config', "source.crates-io.replace-with='rsproxy'",
             '--config', "source.rsproxy.registry='sparse+https://rsproxy.cn/index/'",
-            'build', '--locked', '-p', 'codeagent-core', '--bin', 'codeagent-core'
+            'build', '--locked', '-p', 'codeagent-core', '--bin', 'codeagent-core', '--message-format=json'
         )
         if ($Mode -ne 'online') {
             $cargoArguments += '--offline'
         }
-        & cargo @cargoArguments
-        if ($LASTEXITCODE -ne 0) {
+        $build = Build-Core -CargoArguments $cargoArguments
+        if ($build.ExitCode -ne 0) {
             if ($Mode -ne 'online') {
                 Write-Host 'If Cargo reports a missing cached dependency, use ./dev online to download it.'
             }
-            exit $LASTEXITCODE
+            exit $build.ExitCode
         }
         if ($Mode -eq 'build') {
             exit 0
@@ -139,7 +125,7 @@ try {
         Write-Host 'Starting local server. Stop with Ctrl+C.'
         Write-Host 'Web UI: http://127.0.0.1:8765/ui'
         Write-Host 'Use ./dev token in another terminal to display the saved access token.'
-        & (Join-Path $projectRoot 'target/debug/codeagent-core.exe') `
+        & $build.Executable `
             --data-dir (Join-Path $env:LOCALAPPDATA 'CodeAgentCore') `
             --bind '127.0.0.1:8765'
         exit $LASTEXITCODE

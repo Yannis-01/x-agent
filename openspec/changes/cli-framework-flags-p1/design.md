@@ -116,7 +116,7 @@ classDiagram
 
 | 文件 | 职责 | 依据 | 归属任务 |
 |---|---|---|---|
-| `Cargo.toml`、`Cargo.lock` | 登记各新 crate 和开发启动器，锁定依赖并选择 cargo run 默认包 | 本文件 D1-1、D1-8 | 1 |
+| `Cargo.toml`、`Cargo.lock` | 登记各新 crate 和开发启动器，锁定依赖 | 本文件 D1-1、D1-8 | 1 |
 | `crates/core/contracts/cmdline-contracts/{Cargo.toml,src/lib.rs,src/args.rs,src/host.rs}` | 共享契约出口、启动参数及宿主控制类型 | `specs/cli-framework/spec.md:7-25`，本文件 D1-1、D1-2 | 1 |
 | `crates/core/contracts/cmdline-contracts/{src/command.rs,src/registry.rs,src/events.rs}` | 命令声明、意图、结果、组执行端口、注册表与事件契约 | `specs/cli-framework/spec.md:27-73、87-101`，本文件 D1-3 至 D1-6 | 1 |
 | `crates/common/cmdline-host/{Cargo.toml,src/lib.rs,src/plugin.rs,tests/plugin.rs}` | 宿主插件适配和独立生命周期验证 | `specs/cli-framework/spec.md:7-25`，本文件 D1-2 | 1 |
@@ -128,10 +128,10 @@ classDiagram
 | `scripts/check_ssot_layout.py`、`scripts/tests/test_ssot_layout.py` | 校验更新后的 L2 数量、交付清单与唯一性 | 本文件 D1-1 | 1 |
 | `crates/core/bootstrap/{Cargo.toml,src/cli.rs,src/cli/command_host.rs}` | 在 Core 现有宿主中启动 CLI 插件 | `specs/cli-framework/spec.md:19-25、103-109`，本文件 D1-8 | 1 |
 | `apps/server/{src/main.rs,tests/product_cli.rs}` | 现有 Core 入口及进程级验收 | `specs/cli-framework/spec.md:103-109`，本文件 D1-8 | 1 |
-| `apps/dev/{Cargo.toml,src/main.rs}` | 仅负责把 cargo run dev 转交现有开发脚本 | `specs/cli-framework/spec.md:111-113`，本文件 D1-8 | 1 |
+| `.cargo/config.toml`、`apps/dev/{Cargo.toml,src/main.rs}` | 选择开发启动器，调用脚本构建并启动 Core | `specs/cli-framework/spec.md:111-113`，本文件 D1-8 | 1 |
 | `scripts/dev.ps1` | 构建并启动现有 Core 程序，透传参数，保留既有服务模式 | `specs/cli-framework/spec.md:111-113`，本文件 D1-8 | 1 |
 | `docs/cli-framework.md`、`docs/README.md`、`docs/plugin-boundaries.md` | 使用方法及通用/业务边界导读 | 本文件 D1-1、D1-8 | 1 |
-| `docs/local-development.md` | cargo run dev 的使用方法和旧服务脚本的区别 | 本文件 D1-8 | 1 |
+| `docs/local-development.md` | cargo dev 的使用方法和旧服务脚本的区别 | 本文件 D1-8 | 1 |
 
 ### D1-1. 插件 crate 与共享契约
 
@@ -299,24 +299,22 @@ pub trait CommandGroupBackend: Send + Sync + 'static {
 本次需要接通真实启动入口，插件内部测试不能代替终端调用验证。开发命令固定为：
 
 ```powershell
-cargo run dev --version
-cargo run dev --help
-cargo run dev --output-format json --version
+cargo dev --version
+cargo dev --help
+cargo dev --output-format json --version
 ```
 
-这里不增加额外的 `--`。已通过无依赖参数探针验证：上述三种写法分别得到 `["dev","--version"]`、`["dev","--help"]`、`["dev","--output-format","json","--version"]`。dev 是 Cargo run 后的第一个程序参数，后续选项随之传给程序。
+Cargo 的 `dev` 别名显式选择开发启动器 `apps/dev`，别名包含向程序传参所需的 `--`。调用者直接在 `cargo dev` 后提供业务参数。未选包的根目录 `cargo build`、`cargo check` 和 `cargo test` 保留工作区默认覆盖。
 
-Cargo 不能直接运行 ps1 文件，因此新增只有标准库依赖的薄开发启动器 `apps/dev`。根 workspace 将它加入 members，并设置 `default-members = ["apps/dev"]`。Cargo 在仓库根执行未选包的 build、check 和 test 时也会使用这组默认成员。实现验收命令显式使用 `--workspace` 或 `-p`，本机开发文档说明如何检查完整工作区。它只识别 dev 这个脚本选择参数，然后调用现有 `scripts/dev.ps1`，不依赖 CLI 框架、不识别版本/帮助等业务选项。
+开发启动器调用 `dev.ps1 cli-build`，脚本从 Cargo 的 `compiler-artifact.executable` 取得可执行文件路径，并用 UTF-8 写到 stdout。构建诊断写到 stderr，构建失败返回 Cargo 的退出码。启动器直接传递原始 Windows 参数并继承标准输入、输出和错误流。长参数保持原有长度，参数边界由 Rust 的进程接口处理。
 
-开发启动器调用现有脚本的 `cli` 模式。Windows PowerShell 5.1 的原生调用会重组参数，新模式使用一个仅含 ASCII 的参数包向 `dev.ps1` 传递 argv。每项以 UTF-16 码元的十六进制形式编码，逗号分隔，参数包使用 `项数:第1项,第2项` 的布局，以区分空列表和空参数。若 Windows 进程启动失败，启动器在 stderr 报告原因并以运行错误退出。脚本校验项数并还原数组，使用 `ProcessStartInfo` 启动 Cargo 报告的 `codeagent-core.exe`。每项按 Windows argv 规则独立引号转义，内部引号前的反斜杠翻倍并转义引号，结束引号前的反斜杠翻倍。子进程继承标准输入、输出和错误流，脚本返回子进程退出码。构建消息写到 stderr。
+`run` 和 `online` 复用同一套 Cargo 产物定位。版本和帮助无需服务端 token 或数据库。脚本首次初始化本地令牌时先写完整的候选文件，再以同目录原子移动发布，多个进程共享最先发布的令牌。脚本接受 `CARGO_TARGET_DIR`，`cli-build` 默认使用 `target/product-cli`。
 
-`scripts/dev.ps1` 的 CLI 路径在准备服务令牌之前转交参数，版本和帮助无需服务端 token 或数据库。脚本默认在 `target/product-cli` 构建现有 Core 目标，避免与 Windows 调试构建争用文件，也接受 `CARGO_TARGET_DIR`。参数包保留原始数组边界，脚本按项还原。原 run/build/prepare/token/online 模式及 dev/dev.cmd 包装脚本保持兼容。
+`codeagent-core` 入口将包版本交给 bootstrap。Bootstrap 从 `std::env::args_os().skip(1)` 接收参数。无参数调用、原服务启动选项和运维子命令沿用服务入口。其余参数由 `CmdlineHostPlugin` 发布，`CliPlugin` 按实际注册的声明解析。Core 收到 Cargo 别名后的原始参数。
 
-`codeagent-core` 入口将包版本交给 bootstrap。Bootstrap 从 `std::env::args_os().skip(1)` 接收参数。无参数调用、原服务启动选项和运维子命令沿用服务入口。其余参数由 `CmdlineHostPlugin` 发布，`CliPlugin` 按实际注册的声明解析。开发启动器消费 dev，Core 收到它之后的参数。
+调用链为 `cargo dev --version` → 开发启动器（用 dev.ps1 构建）→ `codeagent-core --version` → BuiltinRuntime 挂载插件 → CmdlineHostPlugin 发布 `[--version]` → CliPlugin 分发 → FlagCommandGroupPlugin 执行。
 
-调用链为 `cargo run dev --version` → 开发启动器 → 现有 dev.ps1 → `codeagent-core --version` → BuiltinRuntime 挂载插件 → CmdlineHostPlugin 发布 `[--version]` → CliPlugin 分发 → FlagCommandGroupPlugin 执行。
-
-`docs/local-development.md` 说明新开发命令、原服务脚本及产品二进制的关系。不新增 cargo dev 别名，不替换系统 Cargo，也不把开发脚本调度做成注册到 CliPlugin 的业务命令。
+`docs/local-development.md` 说明新开发命令、原服务脚本及产品二进制的关系。Cargo 的仓库级别名只负责选择开发启动器。
 
 #### 插件装配与关停
 
@@ -371,9 +369,9 @@ cargo test -p codeagent-core --test product_cli --locked
 cargo run -p codeagent-core --bin codeagent-core -- --version
 cargo run -p codeagent-core --bin codeagent-core -- --help
 cargo run -p codeagent-core --bin codeagent-core -- --output-format json --version
-cargo run dev --version
-cargo run dev --help
-cargo run dev --output-format json --version
+cargo dev --version
+cargo dev --help
+cargo dev --output-format json --version
 cargo fmt --all -- --check
 cargo check --workspace --all-targets --locked
 cargo test --workspace --all-targets --locked
@@ -411,7 +409,7 @@ cargo clippy --workspace --all-targets --locked --no-deps -- -D warnings
 | Invalid formats and options are errors | yaml、空格式值、未知选项逐个输入 | `sdv_invalid_arguments` | sdv | 参数错误码 1，不执行目标。格式为 json 且选项未知时 stdout 有一个失败对象，格式本身无效时 stdout 为空且 stderr 有诊断。依据 `design.md:194-205`、`design.md:274-281` |
 | Writer failures cannot report success | writer 在 write/flush 两种位置分别失败 | `sdv_output_failures` | sdv | 非零码 2，清理实际执行；依据 `design.md:274-281` |
 | The Core executable runs registered commands | 执行 codeagent-core --version/--help/json/未知项，并验证无参数调用、旧服务和运维参数 | `sdv_product_cli_process` | sdv | 成功码 0，错误码 1，stdout 无启动日志，无参数时提示 --data-dir，原服务和运维帮助可用，见 D1-8 |
-| Development command forwards user arguments | 运行 cargo run dev 的版本、帮助、JSON 命令 | `sdv_product_cli_process` + 开发命令验收 | sdv + 手动 | 输出和退出码与直接调用 codeagent-core 相同，dev 之后的参数保留原顺序，见 D1-8 |
+| Development command forwards user arguments | 运行 cargo dev 的版本、帮助、JSON 命令 | `sdv_product_cli_process` + 开发命令验收 | sdv + 手动 | 输出和退出码与直接调用 codeagent-core 相同，dev 之后的参数保留原顺序，见 D1-8 |
 
 表内依据指向本次新设计锁定的行为，不把尚未写出的实现作为 oracle。布尔/别名/格式集合按 D1-3、D1-6、D1-7 逐值测试；不以从实现读取的常量生成 expected。
 

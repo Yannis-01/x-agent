@@ -47,9 +47,9 @@
 
 ### 开发脚本与交付检查
 
-- [x] 1.15 实现 `cargo run dev`。workspace 默认运行 `apps/dev`，消费 dev 标记并调用现有 `dev.ps1` 的 cli 模式。按 D1-8 编码和解码逐项参数，启动现有 `codeagent-core`。验收版本、帮助、JSON、参数透传及退出码。
+- [x] 1.15 实现 `cargo dev`。Cargo 别名选择 `apps/dev`。脚本报告实际构建产物，启动器用原始参数和标准流运行 `codeagent-core`。验收版本、帮助、JSON、参数透传及退出码。
   - anchor: `Cargo.toml`、`Cargo.lock`、`apps/dev/Cargo.toml`、`apps/dev/src/main.rs::main`、`scripts/dev.ps1`。依据 design D1-8。
-- [x] 1.16 更新 Core 使用说明。标出三个插件、共享契约、CodeAgent L2 的新归属，补上 `cargo run dev`、现有脚本入口和根目录默认成员对 Cargo 的影响。
+- [x] 1.16 更新 Core 使用说明。标出三个插件、共享契约、CodeAgent L2 的新归属，补上 `cargo dev`、现有脚本入口和Cargo 工作区的默认覆盖范围。
   - anchor: `docs/cli-framework.md`、`docs/README.md`、`docs/plugin-boundaries.md`、`docs/local-development.md`。依据 design D1-1、D1-8。
 - [x] 1.17 完成验证和清理。运行设计中 Validation 的布局、生成目录、依赖边界、测试、格式和 clippy 检查。核对全部 Spec→Test 映射，复查本次测试临时文件或输出，并按仓库规则报告清理结果。
   - anchor: `openspec/changes/cli-framework-flags-p1/design.md::Validation`。

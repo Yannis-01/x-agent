@@ -5,7 +5,8 @@ use std::{
 };
 
 use cordis_plugin_sdk::{
-    Context, ResourceGroup, Service, ServiceRealm, Traceable, get_traceable, sdk::ResourceGroupExt,
+    Context, GenerationCancellation, ResourceGroup, Service, ServiceRealm, Traceable,
+    get_traceable, sdk::ResourceGroupExt,
 };
 use thiserror::Error;
 
@@ -50,6 +51,7 @@ impl CommandRegistry {
             validate_spec(command)?;
         }
         let entries = self.entries.clone();
+        let registration = scope.cancellation();
         scope
             .acquire("cli-command-registration", move || {
                 let mut current = entries.lock().unwrap_or_else(|err| err.into_inner());
@@ -71,7 +73,14 @@ impl CommandRegistry {
                     .map_err(|error| RegistryError::Scope(error.to_string()))?;
                 for spec in commands {
                     keys.push(spec.id.clone());
-                    current.insert(spec.id.clone(), RegisteredCommand { spec, realm });
+                    current.insert(
+                        spec.id.clone(),
+                        RegisteredCommand {
+                            spec,
+                            realm,
+                            registration: registration.clone(),
+                        },
+                    );
                 }
                 drop(current);
                 Ok(move || async move {
@@ -97,6 +106,7 @@ impl CommandRegistry {
             .lock()
             .unwrap_or_else(|err| err.into_inner())
             .values()
+            .filter(|entry| !entry.registration.is_cancelled())
             .map(|entry| entry.spec.clone())
             .collect()
     }
@@ -107,6 +117,7 @@ impl CommandRegistry {
             .lock()
             .unwrap_or_else(|err| err.into_inner())
             .get(id)
+            .filter(|entry| !entry.registration.is_cancelled())
             .cloned()
     }
 }
@@ -116,6 +127,7 @@ impl CommandRegistry {
 pub struct RegisteredCommand {
     spec: CommandSpec,
     realm: ServiceRealm,
+    registration: GenerationCancellation,
 }
 
 impl RegisteredCommand {
@@ -131,8 +143,11 @@ impl RegisteredCommand {
         intent: &CommandIntent,
     ) -> Result<Result<(), ArgumentError>, CommandError> {
         self.service(caller)?
-            .call(|service, _| service.validate(intent))
-            .map_err(service_error)
+            .call(|service, _| {
+                self.check_registration()?;
+                Ok(service.validate(intent))
+            })
+            .map_err(service_error)?
     }
 
     /// Execute within the lifetime of the registered service.
@@ -147,11 +162,21 @@ impl RegisteredCommand {
             ));
         }
         self.service(caller)?
-            .call_async(
-                |service, trace| async move { service.execute(trace.caller(), intent).await },
-            )
+            .call_async(|service, trace| async move {
+                self.check_registration()?;
+                service.execute(trace.caller(), intent).await
+            })
             .await
             .map_err(service_error)?
+    }
+
+    fn check_registration(&self) -> Result<(), CommandError> {
+        if self.registration.is_cancelled() {
+            return Err(CommandError(
+                "command registration has been withdrawn".into(),
+            ));
+        }
+        Ok(())
     }
 
     fn service(&self, caller: &Context) -> Result<Traceable<CommandGroupService>, CommandError> {
