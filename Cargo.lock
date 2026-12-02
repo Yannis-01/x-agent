@@ -52,10 +52,13 @@ version = "0.1.0"
 dependencies = [
  "agent-local-credentials",
  "axum",
+ "codeagent-plugin-sdk-integration",
  "codeagent-plugin-session-management",
+ "cordis-plugin-sdk",
  "core-bootstrap",
  "core-contracts",
  "core-sdk",
+ "core-services",
  "futures-util",
  "getrandom 0.4.3",
  "serde",
@@ -1064,8 +1067,12 @@ dependencies = [
  "core-services",
  "core-wire",
  "futures-util",
+ "getrandom 0.4.3",
  "serde",
+ "serde_json",
+ "time",
  "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -1100,6 +1107,27 @@ dependencies = [
  "sqlx-sqlite",
  "tempfile",
  "thiserror",
+ "time",
+ "tokio",
+ "tracing",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "codeagent-plugin-storage"
+version = "0.1.0"
+dependencies = [
+ "agent-runtime-activity",
+ "cordis-plugin-sdk",
+ "core-contracts",
+ "core-services",
+ "getrandom 0.4.3",
+ "libc",
+ "rusqlite",
+ "rustix",
+ "serde",
+ "serde_json",
+ "tempfile",
  "tokio",
  "windows-sys 0.61.2",
 ]
@@ -1371,6 +1399,7 @@ dependencies = [
  "serde_yaml",
  "sha2",
  "thiserror",
+ "tokio",
  "zeroize",
 ]
 
@@ -1412,9 +1441,12 @@ dependencies = [
  "bytes",
  "codeagent-plugin-configuration-and-feature-flags",
  "codeagent-plugin-extension-management",
+ "codeagent-plugin-sdk-integration",
  "codeagent-plugin-session-management",
+ "cordis-plugin-sdk",
  "core-bootstrap",
  "core-contracts",
+ "core-services",
  "core-wire",
  "ed25519-dalek",
  "futures-util",

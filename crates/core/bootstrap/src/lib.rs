@@ -16,7 +16,7 @@ use axum::{
     response::IntoResponse,
     routing::{get, post, put},
 };
-use codeagent_plugin_agent_runtime::application::AppError;
+use codeagent_plugin_agent_runtime::v1::application::AppError;
 use codeagent_plugin_authorization_and_approval::gateway::{
     ApprovalResponse, CapabilityRequest, GatewayError, PolicyDecision, RiskLevel,
 };
@@ -39,6 +39,7 @@ pub(crate) mod plugin_admin;
 mod plugin_installation;
 pub use plugin_installation::{install_local_plugin, revoke_local_plugin};
 mod plugin_inventory;
+mod prompt_async;
 mod tool_fingerprint;
 pub use tool_fingerprint::compose_fingerprints;
 mod wasi_memory;
@@ -162,6 +163,10 @@ fn router_with_transport(
             "/api/v1/sessions/{session_id}/turns",
             post(turns::submit_turn),
         )
+        .route(
+            prompt_async::PATH,
+            post(prompt_async::submit).layer(axum::extract::DefaultBodyLimit::max(64 * 1024)),
+        )
         .route("/api/v1/turns/{turn_id}/cancel", post(turns::cancel_turn))
         .route("/api/v1/turns/{turn_id}/resume", post(turns::resume_turn))
         .route(
@@ -208,10 +213,10 @@ fn router_with_transport(
         .route(recovery_report::PATH, get(recovery_report::get))
         .route("/api/v1/status", get(get_status));
     if transport.sse {
-        routes = routes.route(
-            "/api/v1/sessions/{session_id}/events/stream",
-            get(events::stream_events_sse),
-        );
+        routes = routes
+            .route("/api/v1/event", get(events::stream_instance_events))
+            .route("/api/v1/event/snapshot", get(events::event_snapshot))
+            .route("/api/v1/global/event", get(events::stream_global_events));
     }
     if transport.websocket {
         routes = routes
@@ -289,6 +294,7 @@ async fn get_capabilities(
     let mut features = vec![
         "sessions",
         "turns",
+        "prompt_async",
         "durable_events",
         "event_cursor",
         "notification_inbox",
@@ -357,6 +363,7 @@ async fn get_status(
         }
         None => None,
     };
+    let event_bus = state.sse_event_bus().map(|bus| bus.observation());
     let store = state.storage;
     let initial_fault = store.as_ref().and_then(SqliteStore::runtime_fault);
     let initial_status = readiness(mode, initial_fault);
@@ -375,6 +382,17 @@ async fn get_status(
         ),
         None => None,
     };
+    if launcher.is_some()
+        && let Some(observations) = &mut observations
+    {
+        if let (Some(delivery), Some(bus)) = (&mut observations.event_delivery, &event_bus) {
+            delivery.sse.active_connections = bus.active_streams;
+            delivery.sse.sampled_connections = 0;
+            delivery.sse.pending_durable_events = 0;
+            delivery.sse.max_pending_durable_events = 0;
+        }
+        observations.event_bus = event_bus;
+    }
     let storage_fault = store.as_ref().and_then(SqliteStore::runtime_fault);
     let status = readiness(mode, storage_fault);
     if storage_fault.is_some()

@@ -3,6 +3,8 @@
 pub mod config;
 pub mod settings_events;
 pub use config::*;
+pub mod storage;
+pub use storage::StorageService;
 pub mod settings;
 pub use settings::*;
 pub mod memory;

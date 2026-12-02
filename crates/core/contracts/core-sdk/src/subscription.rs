@@ -1,11 +1,11 @@
 //! 两种订阅传输共享同一个客户端游标与事件投影。
 
-use crate::{
-    ClientError, Event, SessionSnapshot, sse::SseSubscription, transport::Socket, wire::WireEvent,
-};
+use crate::{ClientError, Event, SessionSnapshot, transport::Socket};
 use core_contracts::EventCursor;
 
+mod bus;
 mod control;
+pub(crate) use bus::BusSubscription;
 mod websocket;
 pub use control::SubscriptionSnapshot;
 use websocket::WebSocketSubscription;
@@ -31,7 +31,7 @@ pub struct EventSubscription {
 }
 
 pub(crate) enum SubscriptionConnection {
-    Sse(SseSubscription),
+    Sse(BusSubscription),
     WebSocket(Box<WebSocketSubscription>),
 }
 
@@ -128,14 +128,10 @@ impl EventSubscription {
         let session = self.cursor.session_id();
         match &mut self.transport {
             SubscriptionConnection::Sse(subscription) => subscription
-                .next_message()
+                .next_event()
                 .await?
-                .map(|message| {
-                    let event: WireEvent =
-                        serde_json::from_slice(&message.data).map_err(ClientError::Decode)?;
-                    Ok((event.validate(session)?, message.id))
-                })
-                .transpose(),
+                .map(|event| (event, None))
+                .map_or(Ok(None), |event| Ok(Some(event))),
             SubscriptionConnection::WebSocket(socket) => socket
                 .receive_event(session)
                 .await

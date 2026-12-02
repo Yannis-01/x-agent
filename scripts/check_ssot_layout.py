@@ -6,6 +6,8 @@ from check_plugin_boundaries import workspace_members
 ROOT=Path(__file__).resolve().parents[1]
 # The reviewed Core baseline has 30 identities. The model domain design adds these L2 crates.
 MODEL_DESIGN_ADDITIONS={"cac_llm","model_custom","model_selection"}
+# The storage infrastructure design adds its own L2 crate.
+STORAGE_DESIGN_ADDITIONS={"storage"}
 def check_layout(root, members=None):
     root=root.resolve();data=json.loads((root/"contracts/core-plugins.json").read_text(encoding="utf-8"));problems=[]
     entries=data["plugins"];ids=[entry["plugin_id"] for entry in entries]
@@ -14,11 +16,13 @@ def check_layout(root, members=None):
         problems.append("Core requires one additional http_server plugin")
     if ids.count("local_subprocess_executor") != 1:
         problems.append("Core requires one additional local_subprocess_executor plugin")
-    expected_count=baseline_count+2+len(MODEL_DESIGN_ADDITIONS)
+    expected_count=baseline_count+2+len(MODEL_DESIGN_ADDITIONS)+len(STORAGE_DESIGN_ADDITIONS)
+    if ids.count("storage") != 1:
+        problems.append("Core requires one additional storage plugin")
     if len(set(ids))!=len(ids):problems.append("Core requires unique logical plugin identities")
-    if len(entries)!=expected_count or not MODEL_DESIGN_ADDITIONS.issubset(ids):
+    if len(entries)!=expected_count or not (MODEL_DESIGN_ADDITIONS|STORAGE_DESIGN_ADDITIONS).issubset(ids):
         additions=", ".join(sorted(MODEL_DESIGN_ADDITIONS))
-        problems.append(f"Core requires {baseline_count} baseline logical identities plus http_server, local_subprocess_executor and {additions}")
+        problems.append(f"Core requires {baseline_count} baseline logical identities plus http_server, storage, local_subprocess_executor and {additions}")
     if len({entry["domain"] for entry in entries})!=8:problems.append("SSOT requires eight L1 domains")
     expected={root/entry["directory"]:entry for entry in entries if entry["delivery"]!="reserved"}
     reserved=[entry for entry in entries if entry["delivery"]=="reserved"]
@@ -35,8 +39,11 @@ def check_layout(root, members=None):
         if manifest["package"]["name"]!=entry["package"]:problems.append(entry["directory"]+": package disagrees with the SSOT inventory")
         metadata=manifest["package"].get("metadata",{}).get("codeagent",{})
         if metadata.get("plugin_id")!=entry["plugin_id"] or metadata.get("logical_plugins")!=[entry["plugin_id"]]:problems.append(entry["directory"]+": one logical ID must own this L2 crate")
-        for file in ["src/plugin.rs","src/descriptor.rs","src/plugin/factory.rs","tests/plugin.rs","tests/contract.rs"]:
+        for file in ["src/plugin.rs","src/descriptor.rs","tests/plugin.rs","tests/contract.rs"]:
             if not (directory/file).is_file():problems.append(entry["directory"]+"/"+file+": missing L2 entry")
+        factories=[directory/"src/plugin/factory.rs",*sorted((directory/"src").glob("*/plugin/factory.rs"))]
+        if not any(path.is_file() for path in factories):
+            problems.append(entry["directory"]+"/src/plugin/factory.rs: missing L2 entry")
         for nested in directory.rglob("Cargo.toml"):
             if nested.parent!=directory:problems.append(nested.relative_to(root).as_posix()+": nested implementation crate violates one L2 / one crate")
     for directory in actual:
@@ -50,4 +57,4 @@ if __name__=="__main__":
     violations=check_layout(ROOT)
     for violation in violations:print(violation)
     if violations:raise SystemExit(1)
-    print("Core SSOT layout is valid: 35 logical IDs, 28 MVP crates, 7 explicitly reserved capabilities; cross-repository extraction remains separate.")
+    print("Core SSOT layout is valid: 36 logical IDs, 29 MVP crates, 7 explicitly reserved capabilities; cross-repository extraction remains separate.")

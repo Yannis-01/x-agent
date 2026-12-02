@@ -5,7 +5,7 @@
 
 use self::builtin_runtime::BuiltinRuntime;
 use crate::{InstalledPluginInventory, ServerState};
-use codeagent_plugin_agent_runtime::agent_loop::CheckpointSealKey;
+use codeagent_plugin_agent_runtime::v1::agent_loop::CheckpointSealKey;
 use codeagent_plugin_configuration_and_feature_flags::{Runtime, Transport};
 use codeagent_plugin_session_management::storage::{SessionDeletionFence, SqliteStore};
 use core_services::AuthenticatedUserProfilePublisher;
@@ -174,6 +174,13 @@ impl LocalService {
     /// 获取在服务发布就绪前装配的写入入口。维护模式保留默认拒绝网关。
     pub fn artifact_gateway(&self) -> crate::ArtifactGateway {
         self.artifact_gateway.clone()
+    }
+
+    /// 获取当前 Cordis 代次发布的对话服务，可提交输入并等待实例报告。
+    pub fn agent_runtime(
+        &self,
+    ) -> io::Result<Arc<codeagent_plugin_agent_runtime::v2::runtime::AgentRuntime>> {
+        self.runtime.service().map_err(io::Error::other)
     }
 
     /// Mount a trusted plugin whose service dependencies are declared through Cordis.

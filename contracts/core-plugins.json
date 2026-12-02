@@ -228,8 +228,8 @@
       "domain": "observability",
       "directory": "crates/core/plugins/observability/observability-service",
       "package": "codeagent-plugin-observability-service",
-      "delivery": "mvp",
-      "implementation_owner": "platform"
+      "delivery": "mvp"
+
     },
     {
       "plugin_id": "fs",
@@ -272,6 +272,14 @@
       "directory": "crates/core/plugins/interfaces-and-services/http-server",
       "package": "codeagent-plugin-http-server",
       "delivery": "mvp"
+    },
+    {
+      "plugin_id": "storage",
+      "domain": "infrastructure",
+      "directory": "crates/core/plugins/infrastructure/storage",
+      "package": "codeagent-plugin-storage",
+      "delivery": "mvp",
+      "implementation_owner": "platform"
     },
     {
       "plugin_id": "local_subprocess_executor",

@@ -57,7 +57,7 @@ fn invalid_usage_never_returns_an_action_and_valid_text_stays_opaque() {
 fn read_only_provider_rejects_tool_messages() {
     let messages = [KernelMessage::ToolResult {
         call_id: "test".into(),
-        feedback: codeagent_plugin_agent_runtime::agent_loop::TextToolFeedback::Denied,
+        feedback: codeagent_plugin_agent_runtime::v1::agent_loop::TextToolFeedback::Denied,
     }];
     assert!(matches!(
         encode(&KernelModelRequest {

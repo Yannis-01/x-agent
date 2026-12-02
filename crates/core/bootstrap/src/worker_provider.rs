@@ -4,7 +4,7 @@ use crate::{
     text_tool_wire::read_only_envelope,
     worker_route::{VerifiedWorkerRoute, cancelled, category},
 };
-use codeagent_plugin_agent_runtime::agent_loop::{
+use codeagent_plugin_agent_runtime::v1::agent_loop::{
     KernelMessage, KernelModelProvider, KernelModelRequest, ModelAction, ModelReply, ModelUsage,
     TextProviderIdentity,
 };

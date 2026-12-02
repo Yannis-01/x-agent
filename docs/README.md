@@ -14,6 +14,7 @@
 - [业务插件目录与依赖边界](plugin-boundaries.md)
 - [产品 CLI 框架](cli-framework.md)
 - [工程质量与测试布局](engineering-quality.md)
+- [SSE 事件总线实现与恢复协议](sse-event-bus.md) · [交付审查](sse-event-bus-review.md) · [交付清单](sse-event-bus-todo.md)
 
 ## 开发 Cordis 插件
 

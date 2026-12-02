@@ -37,6 +37,7 @@ impl SqliteStore {
             snapshot_commit_notifier: None,
             write_observer: None,
             queue_limit: QUEUE_LIMIT,
+            sse_snapshot_pins: Arc::default(),
         };
         store.initialize()?;
         Ok(store)
@@ -81,6 +82,7 @@ impl SqliteStore {
             snapshot_commit_notifier: None,
             write_observer: None,
             queue_limit: QUEUE_LIMIT,
+            sse_snapshot_pins: Arc::default(),
         };
         store.initialize()?;
         // 内存和 SQLite 临时库没有可供第二个连接打开的持久文件。

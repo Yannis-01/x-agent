@@ -46,3 +46,9 @@ class SsotLayout(unittest.TestCase):
         item["plugin_id"] = "unrelated_provider"
         (root / "contracts/core-plugins.json").write_text(json.dumps(data), encoding="utf-8")
         self.assertIn("Core requires one additional local_subprocess_executor plugin", CHECKER.check_layout(root, members))
+
+    def test_storage_is_required_in_addition_to_the_design_baseline(self):
+        root, data, members = self.fixture()
+        data["plugins"] = [item for item in data["plugins"] if item["plugin_id"] != "storage"]
+        (root / "contracts/core-plugins.json").write_text(json.dumps(data), encoding="utf-8")
+        self.assertIn("Core requires one additional storage plugin", CHECKER.check_layout(root, members))

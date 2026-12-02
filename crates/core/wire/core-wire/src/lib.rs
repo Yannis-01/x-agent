@@ -15,14 +15,16 @@ pub use openapi_support::LiteralBool;
 pub use requests::event::EventQuery;
 pub use requests::permission::{ApprovalRespondRequest, CapabilityHttpRequest};
 pub use requests::session::CreateSessionRequest;
-pub use requests::turn::{CancelTurnRequest, ResumeTurnRequest, SubmitTurnRequest};
+pub use requests::turn::{
+    CancelTurnRequest, PromptAsyncRequest, ResumeTurnRequest, SubmitTurnRequest,
+};
 pub use responses::common::ErrorResponse;
 pub use responses::event::EventBatchResponse;
 pub use responses::global::{CapabilitiesResponse, HealthResponse};
 pub use responses::permission::PolicyDecisionResponse;
 pub use responses::recovery::{BackupRecoveryReadiness, BackupRecoveryTiming, RecoveryResponse};
 pub use responses::session::SessionResponse;
-pub use responses::turn::TurnResponse;
+pub use responses::turn::{PromptAsyncReceipt, TurnResponse};
 mod model;
 pub use model::*;
 pub mod updates;

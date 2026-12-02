@@ -78,6 +78,13 @@ fn asset(name: &str) -> Option<(&'static str, &'static str)> {
                 "/../../../clients/web/websocket-events.mjs"
             )),
         ),
+        "bus-events.mjs" => (
+            javascript,
+            include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../../clients/web/bus-events.mjs"
+            )),
+        ),
         "live-preview.mjs" => (
             javascript,
             include_str!(concat!(
