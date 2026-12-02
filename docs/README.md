@@ -2,6 +2,11 @@
 
 系统架构、系统规格和跨模块契约由 CodeAgentDesign 维护。本仓文档面向运行、开发和维护。
 
+## 开发入门
+
+- [CodeAgent 开发指南](developer-guide.md)（代码归属、插件接入、本地调试与验证）
+- [CodeAgent 功能开发 SOP](development-sop.md)（需求、实现、检查与交付）
+
 ## 使用和维护 CodeAgent
 
 - [Core 实现与协议入口](codeagent-architecture.md)
