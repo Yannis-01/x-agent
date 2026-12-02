@@ -41,7 +41,7 @@ case "${0##*/}" in
         barrier "$phase"
         [[ ! -e "$STATE/$phase.fail" ]] || exit 47
         mkdir -p "$dir"
-        for bin in codeagent codeagent-core codeagent-server codeagent-client codeagent-tui codeagent-plugin-pack codeagent-updater codeagent-launcher; do
+        for bin in codeagent-core codeagent-server codeagent-client codeagent-tui codeagent-plugin-pack codeagent-updater codeagent-launcher; do
             echo fixture > "$dir/$bin$suffix"
             chmod +x "$dir/$bin$suffix"
         done

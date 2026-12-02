@@ -14,9 +14,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from test_release_assets import PUBLIC, fixture_keys  # noqa: E402
-from release_assets import CLI_ALIAS, MAX_ASSET, crypto, hash_stream, release_bundle  # noqa: E402
+from release_assets import crypto, release_bundle  # noqa: E402
 from release_build import ROOT, native_identity  # noqa: E402
-from release_smoke import smoke_cli_alias  # noqa: E402
 from release_tls import fixture_release_tls  # noqa: E402
 
 FIXTURE_VERSION = "1.2605.04.01"
@@ -95,14 +94,6 @@ def fixture_first_install(root, archive, signature, expected_version):
     pointer = json.loads((release_root / "current.json").read_text(encoding="utf-8"))
     if Path(pointer["path"]).resolve(strict=True) != version_dir.resolve(strict=True):
         raise RuntimeError("the installed version pointer does not name the published directory")
-    cli_name = f"{CLI_ALIAS}{suffix}"
-    with release_bundle(archive) as package, package.open(f"bin/{cli_name}") as archived:
-        expected_cli_digest = hash_stream(archived, MAX_ASSET)
-    cli = version_dir / "bin" / cli_name
-    with cli.open("rb") as installed_cli:
-        if hash_stream(installed_cli, MAX_ASSET) != expected_cli_digest:
-            raise RuntimeError("the installed product CLI does not match the signed archive")
-    smoke_cli_alias(cli, root / "installed auth data", expected_version)
     launcher = installed / f"codeagent-launcher{suffix}"
     if os.name != "nt":
         launch_link = root / "launcher-link"

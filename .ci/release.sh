@@ -45,7 +45,7 @@ esac
 
 mkdir -p "$dist_dir"
 missing=()
-for name in codeagent codeagent-core codeagent-server codeagent-client codeagent-tui codeagent-plugin-pack codeagent-updater codeagent-launcher; do
+for name in codeagent-core codeagent-server codeagent-client codeagent-tui codeagent-plugin-pack codeagent-updater codeagent-launcher; do
     path="$out_dir/$name$suffix"
     if [[ -f "$path" ]] && { [[ -n "$suffix" && -s "$path" ]] || [[ -z "$suffix" && -x "$path" ]]; }; then
         cp -- "$path" "$dist_dir/"

@@ -25,7 +25,6 @@ def arguments(argv):
     build_parser.add_argument("--expires-at", help="signed release deadline in UTC RFC 3339 seconds")
     build_parser.add_argument("--offline", action="store_true")
     build_parser.add_argument("--with-update-tools", action="store_true", help="include updater and launcher for first installation")
-    build_parser.add_argument("--without-cli-alias", action="store_true", help="omit codeagent for older archive readers")
     build_parser.add_argument("--allow-dirty", action="store_true", help="allow a local fixture build from a dirty worktree")
 
     request = commands.add_parser("signature-request", help="write the message for an offline Ed25519 signing tool")
@@ -63,8 +62,7 @@ def main(argv=None):
     try:
         if options.command == "build":
             build(options.output, options.plugin_public_keys, options.offline, options.allow_dirty,
-                  options.with_update_tools, product_version=options.product_version, expires_at=options.expires_at,
-                  with_cli_alias=not options.without_cli_alias)
+                  options.with_update_tools, product_version=options.product_version, expires_at=options.expires_at)
         elif options.command == "signature-request":
             signature_request(options.archive, options.output)
         elif options.command == "installer-signature-request":

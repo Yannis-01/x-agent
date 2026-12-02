@@ -48,37 +48,23 @@ class ReleaseBuild(unittest.TestCase):
 
     def test_cargo_outputs_come_from_binary_artifacts_for_expected_packages(self):
         targets = {
-            'codeagent': 'codeagent-core',
-            'codeagent-server': 'codeagent-core',
-            'codeagent-client': 'core-sdk',
-            'codeagent-tui': 'agent-client-tui',
+            'codeagent-core': 'codeagent-server',
+            'core-sdk': 'codeagent-client',
+            'agent-client-tui': 'codeagent-tui',
         }
         root = Path.cwd()
-        paths = {name: root / 'other-target-directory' / f'{name}.exe' for name in targets}
+        paths = {name: root / 'other-target-directory' / f'{name}.exe' for name in targets.values()}
         messages = [{
             'reason': 'compiler-artifact', 'target': {'name': name, 'kind': ['bin']},
             'package_id': f'path+file:///repo/{package}#0.1.0',
             'executable': str(paths[name]),
-        } for name, package in targets.items()]
-        messages[-1]['package_id'] = 'path+file:///repo/clients/tui#agent-client-tui@0.1.0'
+        } for package, name in targets.items()]
+        messages[2]['package_id'] = 'path+file:///repo/clients/tui#agent-client-tui@0.1.0'
         messages.append({'reason': 'build-finished', 'success': True})
         self.assertEqual(cargo_artifacts(io.StringIO('\n'.join(map(json.dumps, messages)))), paths)
         messages[0]['package_id'] = 'path+file:///repo/unrelated#0.1.0'
         with self.assertRaises(ReleaseError):
             cargo_artifacts(io.StringIO('\n'.join(map(json.dumps, messages))))
-
-    def test_build_discovers_cli_alias_by_default_but_can_omit_it_for_legacy_tools(self):
-        from release_build import build_executables
-
-        with (patch("release_build.subprocess.Popen") as popen,
-              patch("release_build.cargo_artifacts", return_value={}) as artifacts):
-            popen.return_value.__enter__.return_value.wait.return_value = 0
-            for options, expected in [({}, True), ({"with_cli_alias": False}, False)]:
-                build_executables("aarch64-apple-darwin", b"roots", "a" * 40,
-                                  "2026-01-01T00:00:00Z", True, False,
-                                  version="1.0.0", **options)
-                self.assertEqual("codeagent" in artifacts.call_args.args[1], expected)
-                self.assertIn("codeagent-server", artifacts.call_args.args[1])
 
     def test_native_target_must_be_reported_by_rustc(self):
         self.assertEqual(rust_identity('rustc 1.100.0\ncommit-hash: example\nhost: aarch64-apple-darwin\n'),

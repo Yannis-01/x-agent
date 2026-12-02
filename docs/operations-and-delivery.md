@@ -404,9 +404,9 @@ SQLite 基准使用真实临时文件库和业务写入入口。分别记录单 
 
 首版采用服务端安装包加 ZIP 格式签名插件包。ZIP 包包含 Manifest、插件内容、签名和校验摘要。安装包负责服务端二进制、内建插件和默认资源，插件包通过签名、来源、Host API、协议和权限校验后才允许安装或进入路由。
 
-发行按 Windows、Linux 和 macOS 的本机 Rust 目标分别构建。安装包默认包含 `codeagent`、`codeagent-server`、`codeagent-client`、`codeagent-tui`，以及默认 Profile、嵌入构建的插件公钥清单、SQLite 迁移、协议源文件和描述符、JSON Schema。Web UI 随服务端二进制交付。`release.json` 记录发行版本、Git 提交、工具链、目标平台及每个文件的 SHA-256。构建脚本把同一 UTC 构建时间写到服务端和归档元数据，ZIP 使用注释，`tar.zst` 使用 `release.json` 成员的 USTAR 时间戳。两个格式都固定成员顺序和权限，发行签名覆盖完整归档。重现构建时可用 `SOURCE_DATE_EPOCH` 固定构建时间。
+发行按 Windows、Linux 和 macOS 的本机 Rust 目标分别构建。每份安装包包含 `codeagent-server`、`codeagent-client`、`codeagent-tui`，以及默认 Profile、嵌入构建的插件公钥清单、SQLite 迁移、协议源文件和描述符、JSON Schema。Web UI 随服务端二进制交付。`release.json` 记录发行版本、Git 提交、工具链、目标平台及每个文件的 SHA-256。构建脚本把同一 UTC 构建时间写到服务端和归档元数据，ZIP 使用注释，`tar.zst` 使用 `release.json` 成员的 USTAR 时间戳。两个格式都固定成员顺序和权限，发行签名覆盖完整归档。重现构建时可用 `SOURCE_DATE_EPOCH` 固定构建时间。
 
-`build --product-version` 指定发行版本，支持 SemVer 和 `1.2605.04.01` 这类历史格式。省略选项时使用构建环境的 `CODEAGENT3_VERSION`，再回退到 Core 的 Cargo 包版本。构建器将同一个版本串嵌入 Core、`codeagent --version` 和 `codeagent-client --version`，并写入 `release.json`。Core 使用编译期版本进行查新、版本准入与强制更新查询，并将其写入服务状态和诊断包。`verify --smoke` 和相邻版本门禁核对实际 Core 和包内 `codeagent` 的版本，用隔离目录验证 `auth status`，并确认普通 Core 的 `auth login` 返回提供方不可用。
+`build --product-version` 指定发行版本，支持 SemVer 和 `1.2605.04.01` 这类历史格式。省略选项时使用构建环境的 `CODEAGENT3_VERSION`，再回退到 Core 的 Cargo 包版本。构建器将同一个版本串嵌入 Core 和 `codeagent-client --version`，并写入 `release.json`。Core 使用编译期版本进行查新、版本准入与强制更新查询，并将其写入服务状态和诊断包。`verify --smoke` 和相邻版本门禁会核对实际运行的 Core 是否与签名清单一致。
 
 ### 发布校验
 
@@ -429,7 +429,7 @@ Linux 和 macOS 也可以把 `build --output` 的文件名设为 `codeagent.tar.
 
 #### 本机更新执行器
 
-`codeagent-updater` 和 `codeagent-launcher` 随 CI 二进制工件构建。本机可用 `cargo build --release --locked -p codeagent-plugin-updates-and-operations --bins` 构建。用 `scripts/release.py build --with-update-tools` 可将两者一起打进签名的首次安装包。新版工具也读取不含 `codeagent` 的历史包。如果现有更新器只接受三二进制布局，可先用 `build --without-cli-alias` 构建过渡包，或使用下文的工具刷新流程。使用独立于安装包的可信 Ed25519 公钥准备与本机目标匹配的签名包。
+`codeagent-updater` 和 `codeagent-launcher` 随 CI 二进制工件构建。本机可用 `cargo build --release --locked -p codeagent-plugin-updates-and-operations --bins` 构建。用 `scripts/release.py build --with-update-tools` 可将两者一起打进签名的首次安装包。更新包继续兼容服务端、CLI 和 TUI 三个二进制的布局。使用独立于安装包的可信 Ed25519 公钥准备与本机目标匹配的签名包。
 
 ```text
 codeagent-updater install --root <新的绝对安装目录> --archive <release.zip> --signature <release.zip.sig> --public-key <32字节公钥的十六进制>
@@ -444,11 +444,7 @@ codeagent-launcher --root <安装目录> -- --data-dir <服务数据目录>
 
 首次安装使用已验签分发的更新器。更新器在目标目录同级的临时目录核对签名、文件摘要和服务健康，再一次性发布新目录。目标目录的父目录必须存在。目标已有文件或目录时退出。安装完成后 `bin/` 包含稳定的启动器和更新器，启动器把安装时记录的发行公钥传给服务端，用于后续在线更新。
 
-便携部署从解包后的 `bin/` 运行 `codeagent auth login`。托管安装与 `codeagent-client` 一样，从 `current.json` 的 `path` 指向的版本目录取得 `bin/codeagent`，Windows 使用 `bin/codeagent.exe`。如果终端通过 PATH 查找用户命令，应使用当前版本的 `bin/`。升级或回滚后按当前指针选择对应版本。
-
 旧原生安装需要读取新版本格式时，先通过平时的服务入口停止原启动器。使用原发行公钥验证带 `--with-update-tools` 构建的发行包，将其中的新版 `codeagent-updater` 解包到安装根之外，并用它运行 `prepare --refresh-tools`。更新器核对安装根已固定的公钥，并验证包内两个工具可以读取候选、当前和回滚版本号。更新器先原子替换启动器，再原子替换更新器，两个文件到位后发布暂存状态。安装根、服务注册和现有版本指针可继续使用。途中中断时可重试同一签名包。通过平时的入口启动后，健康检查决定提交新版本或恢复原版本指针。回滚后新版工具仍可管理该安装。
-
-使用仅含原有三项二进制的过渡包时，普通暂存和激活会保留安装根中的稳定工具。交付带 `codeagent` 的包前，须使用经签名验证的新版更新器执行 `prepare --refresh-tools`。如果过渡包已经激活，请用新的发行版本和构建标识交付 `codeagent`。同版本同提交的包必须保留已安装的完整内容清单。
 
 安装后的启动器与更新器可从自身所在的 `bin/` 定位安装根。显式 `--root` 优先，其次是 `CODEAGENT_RELEASE_ROOT` 和安装器设置的 `CLI_INSTALL_DIR`。卸载也读取旧变量 `CODEAGENTCLI_INSTALL_DIR`，优先于 `CLI_INSTALL_DIR`。首次安装发布的 `current.json` 指向最终版本目录。
 
