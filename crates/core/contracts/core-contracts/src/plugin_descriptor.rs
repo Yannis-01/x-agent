@@ -210,7 +210,6 @@ pub const BUILTIN_PLUGINS: &[LogicalPluginDescriptor] = &[
         directory: "crates/core/plugins/infrastructure/fs",
         crate_name: Some("codeagent_plugin_fs"),
         delivered: true,
-        enterprise: false,
     },
 ];
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
