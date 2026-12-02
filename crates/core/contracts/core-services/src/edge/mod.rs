@@ -34,6 +34,12 @@ impl cordis_rs::Service for EdgeService {
     const NAME: &'static str = "codeagent.edge";
 }
 
+pub struct UpdateRoutesService(pub Router);
+
+impl cordis_rs::Service for UpdateRoutesService {
+    const NAME: &'static str = "codeagent.edge.product_updates";
+}
+
 /// 受保护请求携带代次取消；处理器停止接纳新操作，在途操作持有 EdgeOperations 许可。
 pub use cordis_rs::GenerationCancellation as EdgeCancellation;
 

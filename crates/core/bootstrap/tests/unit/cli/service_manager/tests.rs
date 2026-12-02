@@ -1,4 +1,115 @@
 use super::*;
+
+#[test]
+fn managed_service_rejects_overlapping_data_without_creating_a_directory() {
+    let work = tempfile::tempdir().unwrap();
+    let release = work.path().join("release");
+    fs::create_dir(&release).unwrap();
+    for name in ["versions", "updates"] {
+        fs::create_dir(release.join(name)).unwrap();
+    }
+    fs::write(release.join("release-public-key.hex"), "a".repeat(64)).unwrap();
+    let check = |base: &Path| {
+        let data = base.join("new-service-data");
+        let arguments = [
+            "--release-root".into(),
+            release.clone().into_os_string(),
+            "--data-dir".into(),
+            data.clone().into_os_string(),
+        ];
+        assert_eq!(
+            run(Action::Install, arguments.into_iter())
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert!(!data.exists());
+    };
+    check(&release);
+    #[cfg(unix)]
+    {
+        let link = work.path().join("release-alias");
+        std::os::unix::fs::symlink(&release, &link).unwrap();
+        check(&link);
+    }
+}
+
+#[test]
+fn prospective_path_does_not_traverse_through_a_regular_file() {
+    let work = tempfile::tempdir().unwrap();
+    let file = work.path().join("config.json");
+    fs::write(&file, "not a directory").unwrap();
+    let path = file.join("..").join("agent-data");
+    assert_eq!(
+        prospective_path(&path).unwrap_err().kind(),
+        io::ErrorKind::NotADirectory
+    );
+}
+
+#[test]
+fn registration_adoption_distinguishes_disabled_units_from_query_failures() {
+    let temporary = tempfile::tempdir().unwrap();
+    let file = temporary.path().join("codeagent-test.service");
+    let definition = format!("# {}\n[Unit]", ownership::marker("test"));
+    fs::write(&file, &definition).unwrap();
+    let backend = Manager::Systemd {
+        file,
+        unit: "codeagent-test.service".into(),
+    };
+    let expected = receipt::digest(definition.as_bytes());
+    let disabled = |_: &Path, args: &[&OsStr]| {
+        Ok(args
+            .contains(&OsStr::new("--property=UnitFileState"))
+            .then(|| b"disabled\n".to_vec()))
+    };
+    assert!(!backend.registration_adopted(&expected, &disabled).unwrap());
+    // 平台定义属于另一次安装时，本次请求确定未被接管，调用方据此撤回新收据。
+    assert!(
+        !backend
+            .registration_adopted(&"0".repeat(64), &disabled)
+            .unwrap()
+    );
+    let unavailable = |_: &Path, _: &[&OsStr]| Ok(None);
+    assert!(
+        backend
+            .registration_adopted(&expected, &unavailable)
+            .is_err()
+    );
+}
+
+#[test]
+fn registration_adoption_rolls_back_when_windows_task_is_absent() {
+    let backend = Manager::Windows {
+        program: PathBuf::from("schtasks.exe"),
+        task: "CodeAgent-test".into(),
+        sid: "S-1-5-21-123-456-789-1000".into(),
+    };
+    let xml_query: [&OsStr; 4] = [
+        "/Query".as_ref(),
+        "/TN".as_ref(),
+        "CodeAgent-test".as_ref(),
+        "/XML".as_ref(),
+    ];
+    let absent = |_: &Path, args: &[&OsStr]| {
+        Ok(if args == xml_query {
+            None
+        } else {
+            Some(b"\"\\CodeAgent-other\",\"N/A\",\"Ready\"\r\n".to_vec())
+        })
+    };
+    assert!(
+        !backend
+            .registration_adopted(&"a".repeat(64), &absent)
+            .unwrap()
+    );
+    // 任务清单本身不可用时，任务是否存在仍不确定，不能当成未注册。
+    let uncertain = |_: &Path, _: &[&OsStr]| Ok(None);
+    assert!(
+        backend
+            .registration_adopted(&"a".repeat(64), &uncertain)
+            .is_err()
+    );
+}
 use std::cell::{Cell, RefCell};
 
 #[test]

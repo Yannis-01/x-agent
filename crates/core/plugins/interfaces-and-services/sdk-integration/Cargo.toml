@@ -29,10 +29,16 @@
 
 [ "dependencies"."tokio" ]
 "version" = "1"
-"features" = ["net", "macros", "io-util", "time", "rt"]
+"features" = ["net", "macros", "io-util", "time", "rt", "sync"]
+
+[ "dependencies"."serde" ]
+"version" = "1"
 
 [ "dependencies"."core-contracts" ]
 "path" = "../../../contracts/core-contracts"
+
+[ "dependencies"."core-wire" ]
+"path" = "../../../wire/core-wire"
 
 [ "dependencies"."cordis-plugin-sdk" ]
 "workspace" = true

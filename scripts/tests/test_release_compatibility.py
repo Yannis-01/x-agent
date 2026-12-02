@@ -41,12 +41,13 @@ def assets(label):
     }
 
 
-def signed_archive(root, label, version, revision, private, public, *, dirty=False, bundle=None):
+def signed_archive(root, label, version, revision, private, public, *, dirty=False, bundle=None,
+                   expires_at="2099-12-31T23:59:59Z"):
     archive, signature = root / f"{label}.zip", root / f"{label}.sig"
     package(archive, bundle or assets(label), {
         "target": TARGET, "version": version, "revision": revision, "source_dirty": dirty,
         "rustc": "rustc 1.100.0",
-    })
+    }, expires_at=expires_at)
     sign_archive(archive, private, public, signature)
     return ReleaseInput(archive, signature, public)
 
@@ -86,12 +87,62 @@ def proof_identity(release):
 
 
 class ReleaseCompatibility(unittest.TestCase):
+    def test_candidate_delivery_budget_does_not_apply_to_offline_reads(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            private, public = fixture_keys(root)
+            current = signed_archive(root, "candidate", "2.0.0", "a" * 40, private, public)
+            size = current.archive.stat().st_size
+            with patch("release_compatibility.MAX_ARCHIVE", size - 1):
+                # 候选包按在线交付预算读取，超限在验签前拒绝。
+                with self.assertRaisesRegex(ReleaseError, "exceeds its byte budget"):
+                    with release_artifact(current, delivery=True):
+                        pass
+                # 前一版可能早于在线预算，离线核验仍按原有预算读取。
+                with release_artifact(current) as release:
+                    self.assertEqual(release.manifest["version"], "2.0.0")
+
+    def test_candidate_expiring_during_runtime_checks_does_not_get_a_passed_report(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            private, public = fixture_keys(root)
+            archive = signed_archive(root, "candidate", "1.0.0", "a" * 40, private, public)
+            statement, signature = signed_lineage(root, {
+                "format_version": 1,
+                "candidate_sha256": sha256(archive.archive.read_bytes()).hexdigest(),
+                "previous_sha256": None,
+            }, private)
+            report = root / "report.json"
+            validity = [None, ReleaseError("candidate expired during runtime checks")]
+            with (patch("release_compatibility.native_identity", return_value=("Windows", TARGET)),
+                  patch("release_compatibility.check_protobuf", return_value={}),
+                  patch("release_compatibility.exercise_runtime", return_value=["native"]),
+                  patch("release_compatibility.require_release_validity", side_effect=validity)):
+                with self.assertRaisesRegex(ReleaseError, "expired during runtime"):
+                    verify(archive, None, statement, signature, report,
+                           first_release_sha256=sha256(archive.archive.read_bytes()).hexdigest())
+            self.assertFalse(report.exists())
+
+    def test_publication_requires_a_signed_candidate_expiration(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            private, public = fixture_keys(root)
+            archive = signed_archive(root, "legacy", "1.0.0", "a" * 40, private, public, expires_at=None)
+            statement, signature = signed_lineage(root, {
+                "format_version": 1, "candidate_sha256": sha256(archive.archive.read_bytes()).hexdigest(),
+                "previous_sha256": None,
+            }, private)
+            report = root / "report.json"
+            with self.assertRaisesRegex(ReleaseError, "missing a signed expiration"):
+                verify(archive, None, statement, signature, report)
+            self.assertFalse(report.exists())
+
     def test_valid_signature_and_lineage_cannot_skip_the_official_predecessor(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             private, public = fixture_keys(root)
             skipped = signed_archive(root, "skipped", "1.1.0", "a" * 40, private, public)
-            official = signed_archive(root, "official", "1.2.0", "b" * 40, private, public)
+            official = signed_archive(root, "official", "1.2.0", "b" * 40, private, public, expires_at=None)
             current = signed_archive(root, "current", "1.3.0", "c" * 40, private, public)
             anchor = sha256(official.archive.read_bytes()).hexdigest()
             relation = {
@@ -138,8 +189,8 @@ class ReleaseCompatibility(unittest.TestCase):
             root = Path(temporary)
             old_private, old_public = fixture_keys(root)
             new_private, new_public = signing_key_pair(root)
-            previous = signed_archive(root, "previous", "1.2.0", "a" * 40, old_private, old_public)
-            current = signed_archive(root, "current", "1.3.0", "b" * 40, new_private, new_public)
+            previous = signed_archive(root, "previous", "1.2605.04.09", "a" * 40, old_private, old_public)
+            current = signed_archive(root, "current", "1.2605.04.10", "b" * 40, new_private, new_public)
             with release_artifact(current) as new, release_artifact(previous) as old:
                 relation = {"format_version": 1, "candidate_sha256": new.digest, "previous_sha256": old.digest}
                 transition = {
@@ -158,7 +209,7 @@ class ReleaseCompatibility(unittest.TestCase):
                 with self.assertRaisesRegex(ReleaseError, "previous release key"):
                     verify(current, previous, lineage, signature, report, transition=self_signed, **anchor)
                 for changed in [
-                    {"previous": {**transition["previous"], "version": "1.1.0"}},
+                    {"previous": {**transition["previous"], "version": "1.2605.4.9"}},
                     {"candidate": {**transition["candidate"], "archive_sha256": "a" * 64}},
                     {"candidate": {**transition["candidate"], "signing_key_sha256": "a" * 64}},
                     {"previous": {**transition["previous"], "archive_sha256": "b" * 64}},
@@ -173,6 +224,39 @@ class ReleaseCompatibility(unittest.TestCase):
                 verify(current, previous, lineage, signature, report, transition=confirmation, **anchor)
                 self.assertIn(b'"signing_root":"rotated"', report.read_bytes())
                 runtime.assert_called_once()
+
+    def test_calendar_lineage_compares_numbers_and_rejects_equal_aliases(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            private, public = fixture_keys(root)
+            current = signed_archive(root, "current", "1.2605.04.10", "c" * 40, private, public)
+            with release_artifact(current) as candidate:
+                for label, version, revision in [
+                    ("numeric-predecessor", "1.2605.04.9", "a" * 40),
+                    ("semver-predecessor", "1.9.9", "b" * 40),
+                    ("equal-alias", "1.2605.4.010", "d" * 40),
+                ]:
+                    previous = signed_archive(root, label, version, revision, private, public)
+                    with release_artifact(previous) as old:
+                        statement, signature = signed_lineage(root, {
+                            "format_version": 1, "candidate_sha256": candidate.digest,
+                            "previous_sha256": old.digest,
+                        }, private)
+                        if label == "equal-alias":
+                            with self.assertRaisesRegex(ReleaseError, "older stable release"):
+                                validate_lineage(statement, signature, public, candidate, old)
+                        else:
+                            self.assertEqual(validate_lineage(statement, signature, public, candidate, old), "adjacent")
+                        signature.unlink()
+
+    def test_calendar_prerelease_is_ineligible_for_stable_lineage(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            private, public = fixture_keys(root)
+            for label in ("prod", "alpha"):
+                candidate = signed_archive(root, label, f"{label}-1.2605.04.10", "a" * 40, private, public)
+                with self.assertRaisesRegex(ReleaseError, "stable release"), release_artifact(candidate):
+                    self.fail("the prerelease was accepted")
 
     def test_same_root_and_explicit_bootstrap_have_separate_proofs(self):
         with tempfile.TemporaryDirectory() as temporary:

@@ -13,14 +13,15 @@ from pathlib import Path
 from typing import BinaryIO
 
 from release_assets import (
-    DIGEST, MAX_METADATA, SIGN_DOMAIN, ReleaseError, archive_snapshot, canonical,
-    executable_names, inspect_archive, parse_json, publish, reader, verify_message,
+    DIGEST, MAX_ARCHIVE, MAX_METADATA, MAX_VERIFY_ARCHIVE, ReleaseError, archive_snapshot, canonical,
+    executable_names, inspect_archive, parse_json, publish, reader, require_release_validity,
+    stable_version_key, verify_message,
 )
 from release_build import native_identity
 from release_compatibility_protocol import check_protobuf
 from release_compatibility_runtime import exercise_runtime, migration_plan
 from release_key_transition import (
-    STABLE_VERSION, KeyTransition, SigningKey, pin_signing_key, transition_message, valid_digest, verify_signing_root,
+    KeyTransition, SigningKey, pin_signing_key, transition_message, valid_digest, verify_signing_root,
 )
 
 
@@ -43,14 +44,16 @@ class ReleaseArtifact:
 
 
 @contextmanager
-def release_artifact(source):
+def release_artifact(source, *, delivery=False):
     # 验签、清单和实际执行文件都从同一私有快照读取。
-    with pin_signing_key(source.public_key) as signing_key, archive_snapshot(source.archive) as (snapshot, payload):
+    # 候选包将在线交付，沿用下载端预算；前一版可能早于该预算，按离线核验预算读取。
+    budget = MAX_ARCHIVE if delivery else MAX_VERIFY_ARCHIVE
+    with pin_signing_key(source.public_key) as signing_key, archive_snapshot(source.archive, budget) as (snapshot, payload):
         verify_message(payload, source.signature, signing_key.path)
         manifest = inspect_archive(snapshot)
-        if manifest["source_dirty"] or not STABLE_VERSION.fullmatch(manifest["version"]):
+        if manifest["source_dirty"] or stable_version_key(manifest["version"]) is None:
             raise ReleaseError("compatibility gate requires a clean stable release")
-        yield ReleaseArtifact(snapshot, payload[len(SIGN_DOMAIN):].hex(), manifest, signing_key)
+        yield ReleaseArtifact(snapshot, payload[-32:].hex(), manifest, signing_key)
 
 
 def lineage_message(raw):
@@ -82,9 +85,10 @@ def validate_lineage(statement, signature, trust_key, candidate, previous):
     old, new = previous.manifest, candidate.manifest
     if relation["previous_sha256"] != previous.digest:
         raise ReleaseError("provided archive is not the authenticated predecessor")
-    old_version = tuple(map(int, old["version"].split(".")))
-    new_version = tuple(map(int, new["version"].split(".")))
-    if old_version >= new_version or old["revision"] == new["revision"] or old["target"] != new["target"]:
+    old_version = stable_version_key(old["version"])
+    new_version = stable_version_key(new["version"])
+    if (old_version is None or new_version is None or old_version >= new_version
+            or old["revision"] == new["revision"] or old["target"] != new["target"]):
         raise ReleaseError("predecessor must be an older stable release built for the same platform")
     binaries = executable_names(new["target"])
     core = [name for name in binaries if Path(name).stem in {"codeagent-server", "codeagent-client"}]
@@ -130,7 +134,8 @@ def verify_previous_anchor(previous, expected):
 def verify(candidate_source, previous_source, lineage, lineage_signature, output, *,
            transition=None, first_release_sha256=None, expected_previous_sha256=None):
     previous_context = release_artifact(previous_source) if previous_source else nullcontext(None)
-    with release_artifact(candidate_source) as candidate, previous_context as previous:
+    with release_artifact(candidate_source, delivery=True) as candidate, previous_context as previous:
+        require_release_validity(candidate.manifest, require_expiry=True)
         mode = validate_lineage(lineage, lineage_signature, candidate.signing_key.path, candidate, previous)
         anchor_evidence = verify_previous_anchor(previous, expected_previous_sha256)
         root_evidence = verify_signing_root(candidate, previous, transition, first_release_sha256)
@@ -141,6 +146,7 @@ def verify(candidate_source, previous_source, lineage, lineage_signature, output
         protocol = check_protobuf(candidate, previous)
         with tempfile.TemporaryDirectory(prefix="codeagent-compatibility-") as temporary:
             checks = exercise_runtime(Path(temporary).resolve(), candidate, previous)
+        require_release_validity(candidate.manifest, require_expiry=True)
         result = {
             "format_version": 1, "mode": mode,
             "candidate": release_identity(candidate), "previous": release_identity(previous),

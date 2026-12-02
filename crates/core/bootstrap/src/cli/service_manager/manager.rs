@@ -27,6 +27,87 @@ pub(super) enum Manager {
 }
 
 impl Manager {
+    #[cfg(any(windows, target_os = "linux", target_os = "macos", test))]
+    pub(super) fn registration_adopted(
+        &self,
+        expected: &str,
+        query: &impl Fn(&Path, &[&OsStr]) -> io::Result<Option<Vec<u8>>>,
+    ) -> io::Result<bool> {
+        let _ = expected;
+        match self {
+            #[cfg(any(windows, test))]
+            Self::Windows { .. } => match self.verify_execution(expected, query) {
+                Ok(()) => Ok(true),
+                Err(_) if self.windows_task_absent(query)? => Ok(false),
+                Err(error) => Err(error),
+            },
+            #[cfg(any(target_os = "linux", test))]
+            Self::Systemd { file, unit, .. } => {
+                let line = format!(
+                    "# {}",
+                    ownership::marker(
+                        unit.strip_prefix("codeagent-")
+                            .and_then(|id| id.strip_suffix(".service"))
+                            .ok_or_else(ownership::mismatch)?
+                    )
+                );
+                ownership::require_definition(file, &line)?;
+                if !receipt::digest(ownership::definition_contents(file)?.as_bytes())
+                    .eq_ignore_ascii_case(expected)
+                {
+                    // 平台上的定义属于另一次安装，本次请求确定未被接管：保留旧定义，
+                    // 由调用方撤回本次预写的绑定和收据。
+                    return Ok(false);
+                }
+                let output = query(
+                    Path::new("/usr/bin/systemctl"),
+                    &[
+                        "--user".as_ref(),
+                        "show".as_ref(),
+                        "--property=UnitFileState".as_ref(),
+                        "--value".as_ref(),
+                        unit.as_ref(),
+                    ],
+                )?;
+                let state = output.ok_or_else(ownership::mismatch)?;
+                Ok(std::str::from_utf8(&state)
+                    .map_err(|_| ownership::mismatch())?
+                    .trim()
+                    == "enabled")
+            }
+            #[cfg(any(target_os = "macos", test))]
+            Self::Macos { file, service, .. } => {
+                let line = format!(
+                    "<!-- {} -->",
+                    ownership::marker(
+                        service
+                            .rsplit_once('/')
+                            .and_then(|(_, label)| label.strip_prefix("local.codeagent."))
+                            .ok_or_else(ownership::mismatch)?
+                    )
+                );
+                ownership::require_definition(file, &line)?;
+                if !receipt::digest(ownership::definition_contents(file)?.as_bytes())
+                    .eq_ignore_ascii_case(expected)
+                {
+                    // 同上：定义摘要不符表示本次请求未被接管，旧定义保持不变。
+                    return Ok(false);
+                }
+                match query(
+                    Path::new("/bin/launchctl"),
+                    &["print".as_ref(), service.as_ref()],
+                )? {
+                    Some(output) => {
+                        ownership::require_loaded_path(&output, file, true).map(|_| true)
+                    }
+                    None => Ok(false),
+                }
+            }
+            #[cfg(not(any(windows, target_os = "linux", target_os = "macos", test)))]
+            _ => Err(super::invalid()),
+        }
+    }
+
     pub(super) fn definition_digest(&self, definition: &str) -> io::Result<String> {
         match self {
             #[cfg(any(windows, test))]
@@ -76,6 +157,68 @@ impl Manager {
         #[cfg(not(any(windows, test)))]
         let _ = expected;
         self.apply(Action::Install, Some(definition), run, query)
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux", test))]
+    pub(super) fn unix_registration_absent(
+        &self,
+        query: &impl Fn(&Path, &[&OsStr]) -> io::Result<Option<Vec<u8>>>,
+    ) -> io::Result<bool> {
+        let file = match self {
+            #[cfg(any(target_os = "macos", test))]
+            Self::Macos { file, .. } => file,
+            #[cfg(any(target_os = "linux", test))]
+            Self::Systemd { file, .. } => file,
+            #[cfg(test)]
+            _ => return Err(ownership::mismatch()),
+        };
+        match fs::symlink_metadata(file) {
+            Ok(_) => return Ok(false),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        match self {
+            #[cfg(any(target_os = "macos", test))]
+            Self::Macos {
+                service, domain, ..
+            } => {
+                let launchctl = Path::new("/bin/launchctl");
+                if query(launchctl, &["print".as_ref(), domain.as_ref()])?.is_none() {
+                    return Err(io::Error::other("macOS service domain is unavailable"));
+                }
+                Ok(query(launchctl, &["print".as_ref(), service.as_ref()])?.is_none())
+            }
+            #[cfg(any(target_os = "linux", test))]
+            Self::Systemd { unit, .. } => {
+                let systemctl = Path::new("/usr/bin/systemctl");
+                for command in ["list-units", "list-unit-files"] {
+                    // A filtered query can return status 1 for an empty list. Check both
+                    // successful inventories before discarding a recovery receipt.
+                    let args = [
+                        "--user",
+                        command,
+                        "--all",
+                        "--plain",
+                        "--no-legend",
+                        "--no-pager",
+                    ]
+                    .map(OsStr::new);
+                    let output = query(systemctl, &args)?.ok_or_else(|| {
+                        io::Error::other("systemd user service inventory is unavailable")
+                    })?;
+                    let inventory = std::str::from_utf8(&output).map_err(io::Error::other)?;
+                    if inventory
+                        .lines()
+                        .any(|line| line.split_ascii_whitespace().next() == Some(unit.as_str()))
+                    {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            #[cfg(test)]
+            _ => Err(ownership::mismatch()),
+        }
     }
 
     #[cfg(any(windows, test))]
