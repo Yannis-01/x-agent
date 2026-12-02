@@ -8,10 +8,7 @@ use axum::{
 };
 use codeagent_plugin_configuration_and_feature_flags::Profile;
 use core_bootstrap::{LocalService, ReasonCode, StatusFile};
-use core_contracts::{
-    feature_flags::{FeatureSource, OverrideLevel},
-    identity::AccountIdentity,
-};
+use core_contracts::feature_flags::{FeatureSource, OverrideLevel};
 use serde_json::{Value, json};
 use std::{
     env, fs,
@@ -31,8 +28,7 @@ const TEST_DIR: &str = "CODEAGENT_FEATURE_FLAGS_ACCEPTANCE_DIR";
 /// Selects the process override payload the child process runs with.
 const OVERRIDES_MODE: &str = "CODEAGENT_FEATURE_FLAGS_ACCEPTANCE_OVERRIDES";
 const BEARER_TOKEN: &str = "local-fixture-bearer";
-const FIRST_ACCOUNT_TOKEN: &str = "first-account-token-fixture";
-const SECOND_ACCOUNT_TOKEN: &str = "second-account-token-fixture";
+const PROJECT_KEY: &str = "acceptance-project";
 const CACHE_PATH: &str = ".cac/feature-flag-cache.json";
 const PRODUCT_VERSION: &str = match option_env!("CODEAGENT3_VERSION") {
     Some(version) => version,
@@ -40,10 +36,11 @@ const PRODUCT_VERSION: &str = match option_env!("CODEAGENT3_VERSION") {
 };
 
 #[tokio::test]
-async fn feature_flags_follow_core_startup_and_account_changes() {
+async fn feature_flags_start_core_with_project_key_and_no_login() {
     run_acceptance(
-        "feature_flags_follow_core_startup_and_account_changes",
+        "feature_flags_start_core_with_project_key_and_no_login",
         ProcessOverrides::Valid,
+        true,
     )
     .await;
 }
@@ -54,6 +51,21 @@ async fn invalid_process_overrides_fall_back_to_remote_defaults() {
     run_acceptance(
         "invalid_process_overrides_fall_back_to_remote_defaults",
         ProcessOverrides::Invalid,
+        true,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn core_without_project_key_ignores_inherited_login_token() {
+    // A product build with an embedded key cannot exercise the missing-key path.
+    if option_env!("FF_SDK_KEY").is_some_and(|key| !key.is_empty()) {
+        return;
+    }
+    run_acceptance(
+        "core_without_project_key_ignores_inherited_login_token",
+        ProcessOverrides::Valid,
+        false,
     )
     .await;
 }
@@ -80,9 +92,14 @@ impl ProcessOverrides {
     }
 }
 
-async fn run_acceptance(test_name: &str, overrides: ProcessOverrides) {
+async fn run_acceptance(test_name: &str, overrides: ProcessOverrides, remote_enabled: bool) {
     if let Some(dir) = env::var_os(TEST_DIR) {
-        run_core(&PathBuf::from(dir), ProcessOverrides::from_env()).await;
+        run_core(
+            &PathBuf::from(dir),
+            ProcessOverrides::from_env(),
+            remote_enabled,
+        )
+        .await;
         return;
     }
 
@@ -90,7 +107,7 @@ async fn run_acceptance(test_name: &str, overrides: ProcessOverrides) {
     let dir = temp.path().canonicalize().unwrap();
     let cache = dir.join(CACHE_PATH);
     fs::create_dir(cache.parent().unwrap()).unwrap();
-    let mut previous = targeted_flags("Old");
+    let mut previous = flag_payload(8);
     previous["lastRefreshAt"] = json!("2026-11-25T10:00:00.000Z");
     fs::write(&cache, previous.to_string()).unwrap();
     fs::write(
@@ -102,11 +119,9 @@ async fn run_acceptance(test_name: &str, overrides: ProcessOverrides) {
     )
     .unwrap();
 
-    let use_project_key = option_env!("FF_SDK_KEY").is_some_and(|key| !key.is_empty());
     let fixture = Arc::new(Fixture {
-        use_project_key,
-        first_request: dir.join("old-request-arrived"),
-        release_new_request: dir.join("release-new-request"),
+        request_arrived: dir.join("flaghub-request-arrived"),
+        release_request: dir.join("release-flaghub-request"),
         requests: Mutex::new(Vec::new()),
     });
     let app = Router::new()
@@ -131,11 +146,11 @@ async fn run_acceptance(test_name: &str, overrides: ProcessOverrides) {
         .env("HOME", &dir)
         .env("USERPROFILE", &dir)
         .env("FF_API_BASE_URL", backend)
-        .env("CODEAGENT3_X_AUTH_TOKEN", FIRST_ACCOUNT_TOKEN)
+        .env_remove("FF_ENABLE_AUTO_REFRESH")
+        .env("CODEAGENT3_X_AUTH_TOKEN", "legacy-account-token-fixture")
         .env("CODEAGENT3_INTERNAL_FC_OVERRIDES", overrides.json());
-    if use_project_key {
-        // Override a build-time key with a fixture key when the project authentication path is active.
-        child.env("FF_SDK_KEY", "acceptance-project");
+    if remote_enabled {
+        child.env("FF_SDK_KEY", PROJECT_KEY);
     } else {
         child.env_remove("FF_SDK_KEY");
     }
@@ -148,69 +163,53 @@ async fn run_acceptance(test_name: &str, overrides: ProcessOverrides) {
         "{stdout}\n{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert_eq!(
-        *fixture.requests.lock().unwrap(),
-        ["/ff/config/version", "/ff/config/version", "/ff/config"]
-    );
     let saved: Value = serde_json::from_slice(&fs::read(cache).unwrap()).unwrap();
-    assert_eq!(saved["version"], 9);
-    assert_eq!(
-        saved["features"]["department_targeted"]["rules"][0]["conditions"][0]["value"],
-        "New/"
-    );
+    let requests = fixture.requests.lock().unwrap().clone();
+    if remote_enabled {
+        assert_eq!(requests, ["/ff/config/version", "/ff/config?version=8"]);
+        assert_eq!(saved["version"], 9);
+    } else {
+        assert!(requests.is_empty());
+        assert_eq!(saved["version"], 8);
+    }
     fake.abort();
     assert!(fake.await.unwrap_err().is_cancelled());
 }
 
 struct Fixture {
-    use_project_key: bool,
-    first_request: PathBuf,
-    release_new_request: PathBuf,
+    request_arrived: PathBuf,
+    release_request: PathBuf,
     requests: Mutex<Vec<String>>,
 }
 
 impl Fixture {
-    fn observe(&self, uri: &Uri, headers: &HeaderMap) -> usize {
-        let mut requests = self.requests.lock().unwrap();
-        if self.use_project_key {
-            assert_eq!(headers["authorization"], "Bearer acceptance-project");
-            assert!(!headers.contains_key("x-auth-token"));
-        } else {
-            let token = if requests.is_empty() {
-                FIRST_ACCOUNT_TOKEN
-            } else {
-                SECOND_ACCOUNT_TOKEN
-            };
-            assert_eq!(headers["x-auth-token"], token);
-            assert!(!headers.contains_key("authorization"));
-        }
-        requests.push(uri.to_string());
-        requests.len()
+    fn observe(&self, uri: &Uri, headers: &HeaderMap) {
+        self.requests.lock().unwrap().push(uri.to_string());
+        assert_eq!(headers["authorization"], format!("Bearer {PROJECT_KEY}"));
+        assert!(!headers.contains_key("x-auth-token"));
     }
 }
 
 async fn version(State(fixture): State<Arc<Fixture>>, uri: Uri, headers: HeaderMap) -> Json<Value> {
-    if fixture.observe(&uri, &headers) == 1 {
-        fs::write(&fixture.first_request, []).unwrap();
-        // The previous identity's request cannot complete.
-        std::future::pending::<()>().await;
-    }
-    wait_for_file(&fixture.release_new_request).await;
+    fixture.observe(&uri, &headers);
+    fs::write(&fixture.request_arrived, []).unwrap();
+    wait_for_file(&fixture.release_request).await;
     Json(json!({"data": 9}))
 }
 
 async fn config(State(fixture): State<Arc<Fixture>>, uri: Uri, headers: HeaderMap) -> Json<Value> {
     fixture.observe(&uri, &headers);
-    Json(json!({"data": targeted_flags("New")}))
+    Json(json!({"data": flag_payload(9)}))
 }
 
-fn targeted_flags(department: &str) -> Value {
+fn flag_payload(version: u64) -> Value {
     json!({
-        "version": 9,
+        "version": version,
         "features": {
+            "remote_update": {"defaultValue": (version == 9).to_string(), "valueType": "boolean", "rules": []},
             "department_targeted": {"defaultValue": "false", "valueType": "boolean", "rules": [{
                 "kind": "force", "value": "true", "enabled": true,
-                "conditions": [{"attribute": "department", "operator": "belongs", "value": format!("{department}/")}]
+                "conditions": [{"attribute": "department", "operator": "belongs", "value": "Old/"}]
             }]},
             "process_override": {"defaultValue": "true", "valueType": "boolean", "rules": []},
             "profile_override": {"defaultValue": "false", "valueType": "boolean", "rules": []},
@@ -241,7 +240,7 @@ async fn wait_for_file(path: &Path) {
     .unwrap_or_else(|_| panic!("missing signal {}", path.display()));
 }
 
-async fn run_core(dir: &Path, overrides: ProcessOverrides) {
+async fn run_core(dir: &Path, overrides: ProcessOverrides, remote_enabled: bool) {
     let data = dir.join("core");
     let client_profile =
         Profile::from_yaml("test", "feature_flags: {profile_override: true}").unwrap();
@@ -265,7 +264,8 @@ async fn run_core(dir: &Path, overrides: ProcessOverrides) {
     let mut snapshots = flags.subscribe();
     snapshots.changed().await.unwrap();
     assert_eq!(*snapshots.borrow_and_update(), 1);
-    assert!(flags.is_on("department_targeted"));
+    assert!(!flags.is_on("department_targeted"));
+    assert!(!flags.is_on("remote_update"));
     assert!(flags.is_on("profile_override"));
     assert_eq!(
         flags.eval_feature("profile_override").source,
@@ -309,7 +309,6 @@ async fn run_core(dir: &Path, overrides: ProcessOverrides) {
         )
     );
 
-    let accounts = service.account_identity_publisher().unwrap();
     let address = service.local_addr().unwrap();
     let (stop, stopped) = oneshot::channel();
     let serve = tokio::spawn(service.serve_until(async {
@@ -332,42 +331,23 @@ async fn run_core(dir: &Path, overrides: ProcessOverrides) {
         "ready"
     );
 
-    wait_for_file(&dir.join("old-request-arrived")).await;
-    let mut shared_disk = targeted_flags("New");
-    shared_disk["lastRefreshAt"] = json!("2026-11-25T10:00:00.001Z");
-    shared_disk["features"]["disk_only"] =
-        json!({"defaultValue": "true", "valueType": "boolean", "rules": []});
-    let next_cache = dir.join(".cac").join("incoming-cache.json");
-    fs::write(&next_cache, shared_disk.to_string()).unwrap();
-    fs::rename(next_cache, dir.join(CACHE_PATH)).unwrap();
-    assert!(!flags.is_on("disk_only"));
-
-    assert!(accounts.publish(AccountIdentity::new(
-        "second".into(),
-        "New/".into(),
-        Some(SECOND_ACCOUNT_TOKEN.into())
-    )));
+    if remote_enabled {
+        wait_for_file(&dir.join("flaghub-request-arrived")).await;
+        fs::write(dir.join("release-flaghub-request"), []).unwrap();
+        timeout(Duration::from_secs(2), snapshots.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(*snapshots.borrow_and_update(), 2);
+        assert!(flags.is_on("remote_update"));
+    } else {
+        assert!(!matches!(
+            timeout(Duration::from_millis(250), snapshots.changed()).await,
+            Ok(Ok(()))
+        ));
+        assert!(flags.get_feature_value("unknown", true));
+    }
     assert!(!flags.is_on("department_targeted"));
-    timeout(Duration::from_secs(2), snapshots.changed())
-        .await
-        .expect("account rebuild should reload the shared cache while the remote request waits")
-        .unwrap();
-    assert_eq!(*snapshots.borrow_and_update(), 2);
-    assert!(flags.is_on("disk_only"));
-    assert!(flags.is_on("department_targeted"));
-
-    fs::write(dir.join("release-new-request"), []).unwrap();
-    timeout(Duration::from_secs(2), snapshots.changed())
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(*snapshots.borrow_and_update(), 3);
-    assert!(!flags.is_on("disk_only"));
-    assert!(flags.is_on("department_targeted"));
-    assert_eq!(
-        flags.eval_feature("department_targeted").source,
-        FeatureSource::Force
-    );
 
     stop.send(()).unwrap();
     timeout(Duration::from_secs(8), serve)
@@ -376,6 +356,5 @@ async fn run_core(dir: &Path, overrides: ProcessOverrides) {
         .unwrap()
         .unwrap();
     assert!(snapshots.changed().await.is_err());
-    assert!(!flags.is_on("department_targeted"));
-    assert!(!accounts.publish(AccountIdentity::default()));
+    assert!(!flags.is_on("remote_update"));
 }

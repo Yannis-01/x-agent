@@ -1,11 +1,11 @@
 //! Cordis publication and generation-owned FlagHub refresh.
 
-use crate::feature_flags::{FeatureFlags, FeatureFlagsConfig};
+use crate::feature_flags::{FeatureFlags, FeatureFlagsConfig, run_refresh};
 use cordis_plugin_sdk::{
     GenerationCancellation, InjectSpec, Plugin, PluginRunContext, ResourceError, Service,
 };
 use core_services::base::{
-    AccountIdentityService, ProfileService,
+    ProfileService,
     feature_flags::{
         AttributeBackend, AttributeCollector, AttributeStore, FeatureAttributes, FeatureEvaluation,
         FeatureFlagBackend, FeatureFlagSdk, FeatureRegistry, FeatureRegistryBackend,
@@ -34,9 +34,7 @@ impl Plugin for FeatureFlagsPlugin {
     }
 
     fn inject(&self, _: &Self::Input) -> InjectSpec {
-        InjectSpec::none()
-            .optional::<AccountIdentityService>()
-            .optional::<ProfileService>()
+        InjectSpec::none().optional::<ProfileService>()
     }
 
     async fn apply(
@@ -44,13 +42,10 @@ impl Plugin for FeatureFlagsPlugin {
         ctx: PluginRunContext,
         config: &Self::Input,
     ) -> Result<(), Self::ApplyError> {
-        let account = ctx
-            .service_snapshot::<AccountIdentityService>()
-            .ok()
-            .map(|source| source.subscribe());
-        let (flags, refresh) = FeatureFlags::prepare(config, account);
+        let cancellation = ctx.cancellation();
+        let (flags, revision) = FeatureFlags::prepare(config);
         let runtime = Arc::new(FeatureRuntime {
-            cancellation: ctx.cancellation(),
+            cancellation: cancellation.clone(),
             flags,
             profile: ctx.service_snapshot::<ProfileService>().ok(),
         });
@@ -59,8 +54,13 @@ impl Plugin for FeatureFlagsPlugin {
         ctx.provide(Arc::new(OverrideStore::new(runtime.clone())))?;
         ctx.provide(Arc::new(AttributeStore::new(runtime.clone())))?;
         ctx.provide(Arc::new(FeatureRegistry::new(runtime)))?;
-        if let Some(refresh) = refresh {
-            ctx.spawn_task(refresh)?;
+        if let Some(provider) = &config.provider {
+            ctx.spawn_task(run_refresh(
+                provider.clone(),
+                config.refresh_interval,
+                revision,
+                cancellation,
+            ))?;
         }
         Ok(())
     }

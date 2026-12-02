@@ -1,10 +1,12 @@
 # 特性开关契约对照
 
-对照来源为 CodeAgentDesign `bbdbc8f` 的《详细设计-内核-基础设施-附-特性开关SDK》（下称 SDK 篇）、《详细设计-内核-基础设施-04-特性开关》（下称插件篇）和《系统设计-内核-基础设施-特性开关》（下称系统规格）。当前 P1 交付 Core 的插件、启动生命周期和公开 Profile 传输。根 `Cargo.toml` 固定团队仓 `rit-cac/CodeAgent-Flaghub-SDK` 的发布标签 `v0.1.4`，由 `Cargo.lock` 记录对应提交。该版本包含接口修复 `c8d1ff7` 和第二轮测试 `eaa46c4`。TUI 和无界面客户端的本地开关能力留待后续交付。
+对照来源为 CodeAgentDesign `bbdbc8f` 的《详细设计-内核-基础设施-附-特性开关SDK》（下称 SDK 篇）、《详细设计-内核-基础设施-04-特性开关》（下称插件篇）和《系统设计-内核-基础设施-特性开关》（下称系统规格）。当前 P1 交付 Core 的插件、独立于登录的项目级刷新及公开 Profile 传输。根 `Cargo.toml` 固定团队仓 `rit-cac/CodeAgent-Flaghub-SDK` 的发布标签 `v0.1.4`，由 `Cargo.lock` 记录对应提交。该版本包含接口修复 `c8d1ff7` 和第二轮测试 `eaa46c4`。账号定向、账号令牌兼容及登录生命周期消费留待身份域契约就绪后交付。TUI 和无界面客户端的本地开关能力留待后续交付。
 
 结论列的含义：一致表示签名与行为均按文档实现；等价表示实现形式不同但语义相同；有意差异表示文档字面与实现不同且已在 SDK README 记录理由；待消费方表示条款归属尚未交付的业务插件。
 
 ## SDK 篇
+
+本表对应独立 SDK 的公共契约，包含 SDK 对账号令牌的兼容能力。Core 宿主使用项目密钥。
 
 | 条款 | 要求 | 实现与证据 | 结论 |
 |---|---|---|---|
@@ -51,13 +53,13 @@
 | §1.1 | FeatureFlagSDK 三入口，失败回默认值 | Cordis 发布 Rust 类型 `FeatureFlagSdk`。畸形远端数据使 `is_on` 返回 false，泛型值使用调用方默认值 | 行为对齐，Rust 类型名有差异 |
 | §1.1.3 | EvalResult 的 value/value_type/source/variant/experiment_id | `core-contracts::FeatureEvaluation` | 一致 |
 | §1.2 | OverrideStore set/clear/get_override，Session 大于 Process 大于 Remote | 同上测试逐级验证 | 一致 |
-| §1.3 | AttributeStore 七个方法 | 共享值表支持设置、删除、登录态投影及登出清理。原生 collector unwind 时保留旧值 | 行为对齐，collector 和未知属性签名见冲突 2–3 |
-| §1.3 调用方 | 七项静态属性快照 | `runtime_attributes` 注入八项，多出的 client_type 按系统规格 13 | 一致 |
-| §1.4 | init/destroy 幂等、失败降级、不阻塞启动 | `configuration-and-feature-flags/src/feature_flags/` 管理进程内状态及后台刷新。Cordis 装配和撤回服务，账号切换在发布点检查代次 | Core 生命周期等价，宿主签名有差异 |
+| §1.3 | AttributeStore 七个方法 | 共享值表支持设置、读取、删除和采集。原生 collector unwind 时保留旧值 | 行为对齐，collector 和未知属性签名见冲突 2–3 |
+| §1.3 调用方 | 七项静态属性快照 | Core 采集平台、包类型、发行版本、入口、客户端类型和操作系统版本。账号属性的自动采集延期 | Core 启动属性已接入 |
+| §1.4 | init/destroy 幂等、失败降级、不阻塞启动 | `configuration-and-feature-flags/src/feature_flags/` 管理进程内状态及后台刷新。Cordis 装配服务及取消刷新，SDK 提交前检查代次是否已撤销 | Core 启动与退出已接入，登录重建延期 |
 | §2、§5 | 无独立 HTTP；配置响应含 feature_flags 映射 | `Profile.feature_flags` 随授权的 Profile 状态返回，使用服务端与 SDK 共享的 `core_wire::profile::ProfileStatus` | 一致 |
 | §4 | FeatureRegistry 注册与注销 | 已发布为第四个类型化 Service；插件测试 | 一致 |
 | §3.1.6.7 | 告警一次性；sdkKey 不写日志 | SDK 刷新层与 API 层各一次性标志；凭据 header 标记 sensitive | 一致 |
-| §3.1.6.7 | 遥测属性清单 | 11 键注册表；Core 按请求传入 model_id 与 session_id | 一致 |
+| §3.1.6.7 | 遥测属性清单 | SDK 提供 11 键注册表，Core 支持请求级 `model_id` 和 `session_id` | Core 接入范围见系统规格 13 |
 | §3.1.6.10 | 环境变量与属性来源 | 密钥三级链、地址链、覆写表懒解析。构建时注入 `CODEAGENT3_VERSION` 用于产品版本规则，缺省取宿主包版本 | 已对齐 |
 | §4 开关清单 | agent_teams、todo_v2、gap_footer 等由消费方注册 | agent_coordination、task_management、context_assembly 在 Core 中仍是预留 L2 | 待消费方 |
 | §3.1.6.10 集中门控 | AGENT_TEAMS、ENABLE_TASKS 等由消费方读取后注入 | 同上 | 待消费方 |
@@ -67,15 +69,16 @@
 | 功能特性 | 要求 | 结论 |
 |---|---|---|
 | 5 | 本地覆写优先、通知可取消、晚注册补发、销毁不清覆写与订阅 | 一致 |
-| 7 | 5 秒超时、双通道鉴权、401 一次性告警、空配置守卫 | 一致 |
+| 7 | 5 秒超时、双通道鉴权、401 一次性告警、空配置守卫 | Core 使用项目密钥的 Bearer 鉴权。缺钥时离线，远端不可用时保留快照或走默认值。账号令牌兼容接入延期 |
 | 8 | 定时刷新默认关闭，5 分钟加一次性 ±10% 抖动 | `FF_ENABLE_AUTO_REFRESH=true` 显式开启，宿主的间隔设置优先 |
-| 9 | 三级读取、原子写、读写失败静默 | Core 启动与账号变更均从磁盘预热。固定 SDK 实现原子写及读写失败降级。跨进程客户端缓存验收延期 |
+| 9 | 三级读取、原子写、读写失败静默 | Core 启动时从磁盘预热。固定 SDK 实现原子写及读写失败降级。跨进程客户端缓存验收延期 |
 | 10 | 三条初始化路径非阻塞幂等，就绪先于初始化完成 | Core 入口通过 Cordis 管理刷新，远端请求挂起时服务可就绪。TUI 和无界面客户端启动行为延期 |
 | 11 | 密钥三级链、FF_API_BASE_URL 只影响开关后台 | 一致 |
-| 12 | 登录后重建、无界面退出销毁 | Core 身份插件解析继承身份，并接受受信任宿主的身份事件。Core 在账号变更时重建、在代次撤销时结束刷新。企业登录提供方及无界面退出行为延期 |
-| 13 | 11 个属性、collector 降级、client_type/model_id/session_id 语义 | Core 通过启动环境设置 `client_type`，按请求传入 `model_id` 和 `session_id`，支持 collector 降级。客户端本地属性采集延期 |
+| 12 | 登录后重建、无界面退出销毁 | Core 在代次撤销时结束刷新。账号变更重建及无界面客户端退出行为延期 |
+| 13 | 11 个属性、collector 降级、client_type/model_id/session_id 语义 | Core 通过启动环境设置 `client_type`，按请求传入 `model_id` 和 `session_id`，支持 collector 降级。客户端本地属性和 Core 登录态属性的自动采集延期 |
 | 14 | 环境变量覆写表懒解析一次，非法 JSON 视为无覆写 | 一致；`invalid_process_overrides_fall_back_to_remote_defaults` 以子进程验证 |
-| US-06/07/08/09/10 | 规则评估、离线缓存、换账号重建、启动不阻塞、程序化接口 | Core 正常启动、Cordis 服务、Profile 与固定 SDK 公共 API 测试覆盖对应 Core 路径 |
+| US-06/07/09/10 | 规则评估、离线缓存、启动不阻塞、程序化接口 | Core 正常启动、Cordis 服务、Profile 与固定 SDK 公共 API 测试覆盖对应 Core 路径 |
+| US-08 | 换账号重建 | 待身份域接入 |
 
 ## 文档内部冲突与取舍
 
@@ -94,13 +97,15 @@
 7. SDK 与 Core 中所有 `Mutex`/`RwLock` 在锁中毒时恢复内部状态继续使用；`evaluator`/`targeting` 不含 `unreachable!`。保留的三处 panic（未注册属性名、SHA-1 前 4 字节、时间格式常量）均有 `PANIC-SAFETY` 说明。
 8. 编码契约要求 crate 根加 `#![warn(missing_docs)]`，而 bot-gate 的 doc-check 以 forbid 级运行 rustdoc，两者冲突（E0453）。取门禁为准，不加该属性；全部公开项已有 `///` 文档。
 
-接口层再核对后，订阅通过 watch revision 表示快照发布。受信任宿主可借助 `Client::refresh_with_guard` 在 SDK 提交前检查账号代次。此扩展保留既有 `Client::refresh`。
+订阅通过 watch revision 表示快照发布。Core 通过 `Client::refresh_with_guard` 在 SDK 提交前检查当前 Cordis 代次是否已撤销。
 
 ## Core 验证入口
 
-以下测试记录对应迁移前的固定 SDK 提交。团队仓发布标签的读取与解析由实际构建身份另行验证。
+插件单元和集成测试覆盖类型化求值、启动属性、项目鉴权和代次退出。Core 服务入口测试覆盖离线预热、项目密钥后台首拉、缺钥离线、Profile 覆写和 OTLP。独立模拟后台的 Core 验收执行六个适用场景，账号令牌回退用例保留在独立仓。Profile 的 SDK 传输回归校验原公开协议。实现与测试入口见 [测试任务](../openspec/test-spec/feature-flags-test-spec/test-tasks.md) 和 [插件边界](plugin-boundaries.md#特性开关)。
 
-插件单元和集成测试覆盖类型化求值、启动属性、账号代次和最终发布许可。服务入口测试覆盖离线预热、后台首拉、账号切换、Profile 覆写和 OTLP。Profile 的 SDK 传输回归继续校验原公开接口。实现与测试入口见 [测试任务](../openspec/test-spec/feature-flags-test-spec/test-tasks.md) 和 [插件边界](plugin-boundaries.md#特性开关)。
+合入主线 `3cbd8ef` 后，配置与特性开关插件 109 项测试通过。Core 服务层 14 项定向用例通过，包含无项目密钥时忽略旧账号令牌与缓存身份资料的验收。以重建的 `codeagent-server` 对接模拟 FlagHub，6 项端到端用例和 5 项后台契约通过。依赖边界 49 项测试与 OpenSpec 严格校验通过。
+
+## 历史验收（登录解耦前）
 
 收敛 Core 范围并合入主线 `03bb394` 后，配置与开关插件、身份与凭据插件及 wire 共通过 121 项 Rust 测试。服务启动与状态、Profile、恢复和 FlagHub OTLP 门控通过 23 项定向测试。用重新构建的 `codeagent-server` 对接独立模拟后台，7 项端到端和 5 项后台契约测试通过。macOS 测试使用 `TMPDIR=/private/tmp`，满足存储层对临时目录路径的校验。
 

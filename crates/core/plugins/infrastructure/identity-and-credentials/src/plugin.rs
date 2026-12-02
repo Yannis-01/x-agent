@@ -9,9 +9,6 @@ use core_services::{
 };
 use std::{convert::Infallible, fs::File, io, sync::Arc};
 
-mod account;
-pub use account::{AccountIdentityPlugin, AccountIdentityPublisher};
-
 pub struct DeviceCredentialsPlugin;
 
 impl Plugin for DeviceCredentialsPlugin {

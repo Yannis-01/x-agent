@@ -6,19 +6,17 @@ mod state;
 
 pub use codeagent_flaghub_sdk::{LOG_TARGET, RefreshOutcome};
 pub use process::{ProcessOptions, config_from_process, process_overrides};
+pub(crate) use refresh::run as run_refresh;
 pub(crate) use state::FeatureFlags;
 
 #[cfg(test)]
 #[path = "../tests/unit/feature_flags/tests.rs"]
 mod tests;
 
-use core_contracts::{
-    feature_flags::{FeatureAttributes, FeatureEvaluation},
-    identity::AccountIdentity,
-};
+use cordis_plugin_sdk::GenerationCancellation;
+use core_contracts::feature_flags::{FeatureAttributes, FeatureEvaluation};
 use serde_json::Value;
 use std::{collections::HashMap, future::Future, pin::Pin, sync::Arc, time::Duration};
-use tokio::sync::watch;
 
 /// boxed refresh future returned by [`FlagHubSdk::refresh`].
 pub type RefreshFuture<'a> = Pin<Box<dyn Future<Output = RefreshOutcome> + Send + 'a>>;
@@ -29,28 +27,8 @@ pub trait FlagHubSdk: Send + Sync + 'static {
     fn evaluate(&self, key: &str, attributes: &FeatureAttributes) -> Option<FeatureEvaluation>;
     /// whether a configuration is loaded, which decides the initial revision.
     fn has_snapshot(&self) -> bool;
-    /// Reload a shared disk snapshot on identity change. Return true if evaluation state changes.
-    fn reload_cache(&self) -> bool {
-        false
-    }
-    /// run one refresh for the current credentials.
-    fn refresh<'a>(
-        &'a self,
-        auth_token: Option<&'a str>,
-        account_changed: bool,
-    ) -> RefreshFuture<'a>;
-
-    /// Run a hosted refresh using a receiver marked at the request's starting identity.
-    ///
-    /// Backends with their own publication step can use the receiver to fence stale responses.
-    fn refresh_for_account<'a>(
-        &'a self,
-        auth_token: Option<&'a str>,
-        account_changed: bool,
-        _account: Option<&'a watch::Receiver<AccountIdentity>>,
-    ) -> RefreshFuture<'a> {
-        self.refresh(auth_token, account_changed)
-    }
+    /// Run one refresh for the current plugin generation.
+    fn refresh<'a>(&'a self, cancellation: &'a GenerationCancellation) -> RefreshFuture<'a>;
 }
 
 #[derive(Clone, Default)]

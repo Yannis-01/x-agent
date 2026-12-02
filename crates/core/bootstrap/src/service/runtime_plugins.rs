@@ -26,7 +26,6 @@ use codeagent_plugin_configuration_and_feature_flags::{
 use codeagent_plugin_extension_management::{
     HostCompatibility, PluginManagerPlugin, PluginManagerService,
 };
-use codeagent_plugin_identity_and_credentials::{AccountIdentityPlugin, AccountIdentityPublisher};
 use codeagent_plugin_memory_management::{MemoryService, SqliteMemoryPlugin};
 use codeagent_plugin_sandbox_isolation::executor::{ExecutorPlugin, ExecutorService};
 use codeagent_plugin_sandbox_isolation::wasm_host::{WasiHostPlugin, WasiHostService, WasmLimits};
@@ -55,12 +54,6 @@ pub(super) async fn mount(
             .await?;
         state.file_system = Some(file_system::mount(runtime, &snapshot.profile).await?);
     }
-    runtime
-        .mount_service::<_, AccountIdentityPublisher>(
-            AccountIdentityPlugin,
-            AccountIdentityPlugin::inherited_identity(),
-        )
-        .await?;
     runtime
         .mount_service::<_, FeatureFlagSdk>(
             FeatureFlagsPlugin,
@@ -218,7 +211,6 @@ pub(super) async fn retire(runtime: &mut BuiltinRuntime) -> io::Result<()> {
         SessionCreateService::NAME,
         SessionArtifactService::NAME,
         FeatureFlagSdk::NAME,
-        AccountIdentityPublisher::NAME,
         ProfileService::NAME,
         RecoveryService::NAME,
         AppService::NAME,

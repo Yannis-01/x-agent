@@ -2,9 +2,9 @@
 
 use super::{FeatureFlagsConfig, FlagHubSdk, LOG_TARGET, RefreshFuture};
 use codeagent_flaghub_sdk::{Client, EvalSource, attribute_registry, default_cache_path};
-use core_contracts::{
-    feature_flags::{FeatureAttributes, FeatureEvaluation, FeatureSource, FeatureValueType},
-    identity::AccountIdentity,
+use cordis_plugin_sdk::GenerationCancellation;
+use core_contracts::feature_flags::{
+    FeatureAttributes, FeatureEvaluation, FeatureSource, FeatureValueType,
 };
 use serde_json::Value;
 use std::{
@@ -14,7 +14,6 @@ use std::{
     sync::{Arc, OnceLock},
     time::Duration,
 };
-use tokio::sync::watch;
 
 const DEFAULT_REFRESH_INTERVAL: Duration = Duration::from_secs(300);
 
@@ -42,12 +41,11 @@ pub fn config_from_process(options: ProcessOptions) -> FeatureFlagsConfig {
     let sdk_key = nonempty(options.sdk_key)
         .or_else(|| env_value("FF_SDK_KEY"))
         .or_else(|| nonempty(option_env!("FF_SDK_KEY").map(str::to_owned)));
-    let cache = options.cache_path.or_else(default_cache_path);
-    let client = Client::new(base_url.as_deref(), sdk_key.as_deref(), cache.clone())
-        .unwrap_or_else(|error| {
-            tracing::warn!(target: LOG_TARGET, %error, "[FeatureFlagSDK] init failed, using local cache: {error}");
-            Client::offline(cache)
-        });
+    let client = project_client(
+        base_url.as_deref(),
+        sdk_key.as_deref(),
+        options.cache_path.or_else(default_cache_path),
+    );
     FeatureFlagsConfig {
         provider: Some(Arc::new(Binding(client))),
         process_overrides: process_overrides().clone(),
@@ -57,6 +55,20 @@ pub fn config_from_process(options: ProcessOptions) -> FeatureFlagsConfig {
             .or_else(|| env_enabled("FF_ENABLE_AUTO_REFRESH").then_some(DEFAULT_REFRESH_INTERVAL))
             .filter(|interval| !interval.is_zero()),
     }
+}
+
+pub(super) fn project_client(
+    base_url: Option<&str>,
+    sdk_key: Option<&str>,
+    cache: Option<PathBuf>,
+) -> Client {
+    let (Some(base_url), Some(sdk_key)) = (base_url, sdk_key) else {
+        return Client::offline(cache);
+    };
+    Client::new(Some(base_url), Some(sdk_key), cache.clone()).unwrap_or_else(|error| {
+        tracing::warn!(target: LOG_TARGET, %error, "[FeatureFlagSDK] init failed, using local cache: {error}");
+        Client::offline(cache)
+    })
 }
 
 /// process overrides from `CODEAGENT3_INTERNAL_FC_OVERRIDES`, parsed once; invalid JSON means none.
@@ -181,37 +193,9 @@ impl FlagHubSdk for Binding {
         self.0.has_snapshot()
     }
 
-    fn reload_cache(&self) -> bool {
-        self.0.reload_cache()
-    }
-
-    fn refresh<'a>(
-        &'a self,
-        auth_token: Option<&'a str>,
-        account_changed: bool,
-    ) -> RefreshFuture<'a> {
-        Box::pin(self.0.refresh(auth_token, account_changed))
-    }
-
-    fn refresh_for_account<'a>(
-        &'a self,
-        auth_token: Option<&'a str>,
-        account_changed: bool,
-        account: Option<&'a watch::Receiver<AccountIdentity>>,
-    ) -> RefreshFuture<'a> {
-        Box::pin(
-            self.0
-                .refresh_with_guard(auth_token, account_changed, move || {
-                    let permit = account.map(watch::Receiver::borrow);
-                    if permit
-                        .as_ref()
-                        .is_some_and(|identity| identity.has_changed())
-                    {
-                        return None;
-                    }
-                    // Holding the watch read guard makes identity changes and cache publication atomic.
-                    Some(permit)
-                }),
-        )
+    fn refresh<'a>(&'a self, cancellation: &'a GenerationCancellation) -> RefreshFuture<'a> {
+        Box::pin(self.0.refresh_with_guard(None, false, move || {
+            (!cancellation.is_cancelled()).then_some(())
+        }))
     }
 }

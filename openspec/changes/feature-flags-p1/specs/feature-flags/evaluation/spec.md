@@ -5,15 +5,19 @@
 ## ADDED Requirements
 
 ### Requirement: 属性读写与采集隔离
-属性接口 SHALL 在同一张值表上执行设置、读取、删除和采集。身份切换时更新账号字段，登出时清除账号字段。采集失败 SHALL 保留旧值并继续采集其他属性。
+属性接口 SHALL 在同一张值表上执行设置、读取、删除和采集。采集失败 SHALL 保留旧值并继续采集其他属性。
 
-#### Scenario: 写入与登出
-- **WHEN** 已登录的宿主通过 AttributeStore 设置或删除账号字段，随后发布登出
-- **THEN** 属性读取与完整快照立即反映操作，登出后账号字段不再参与定向
+#### Scenario: 写入与删除
+- **WHEN** 调用方通过 AttributeStore 写入或删除已注册的进程属性
+- **THEN** 单字段读取与完整快照均反映最新值或该属性已移除
 
 #### Scenario: 一个原生 collector 失败
 - **WHEN** 一个 collector unwind 且另一个 collector 成功
 - **THEN** 失败项保留原值，成功项返回新值，求值继续
+
+#### Scenario: 旧账号缓存存在
+- **WHEN** Core 启动且主目录里仍有旧的企业用户资料缓存
+- **THEN** 启动时采集的开关属性不使用该资料
 
 ### Requirement: 远端值无法解码
 命中的远端值无法解码时，`is_on` SHALL 返回 false，泛型取值 SHALL 返回调用方兜底。无匹配时仍检查已注册默认值。

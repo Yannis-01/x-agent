@@ -1,69 +1,37 @@
 use super::{
-    FeatureFlags, FeatureFlagsConfig, FlagHubSdk, ProcessOptions, RefreshFuture, RefreshOutcome,
-    config_from_process,
+    FeatureFlags, ProcessOptions, RefreshOutcome, config_from_process, process::project_client,
 };
 use core_contracts::feature_flags::{
     FeatureAttributes, FeatureEvaluation, FeatureSource, FeatureValueType,
 };
-use core_contracts::identity::AccountIdentity;
 use serde_json::json;
-use std::{fs, sync::Arc, time::Duration};
-use tokio::sync::{mpsc, watch};
-
-struct RecordRefresh(mpsc::UnboundedSender<(Option<String>, bool)>);
-
-impl FlagHubSdk for RecordRefresh {
-    fn evaluate(&self, _: &str, _: &FeatureAttributes) -> Option<FeatureEvaluation> {
-        None
-    }
-
-    fn has_snapshot(&self) -> bool {
-        false
-    }
-
-    fn refresh<'a>(
-        &'a self,
-        auth_token: Option<&'a str>,
-        account_changed: bool,
-    ) -> RefreshFuture<'a> {
-        Box::pin(async move {
-            self.0
-                .send((auth_token.map(str::to_owned), account_changed))
-                .unwrap();
-            RefreshOutcome::Unchanged
-        })
-    }
-}
+use std::{fs, io, net::TcpListener};
 
 #[tokio::test]
-async fn account_update_before_first_poll_uses_new_credential_and_full_reload() {
-    let (account, view) = watch::channel(AccountIdentity::new(
-        "old".into(),
-        String::new(),
-        Some("old-fixture-token".into()),
-    ));
-    let (refreshes, mut calls) = mpsc::unbounded_channel();
-    let (_flags, refresh) = FeatureFlags::prepare(
-        &FeatureFlagsConfig {
-            provider: Some(Arc::new(RecordRefresh(refreshes))),
-            ..Default::default()
-        },
-        Some(view),
+async fn without_a_project_key_uses_the_cache_without_network_requests() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let backend = format!("http://{}", listener.local_addr().unwrap());
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("feature-flag-cache.json");
+    let cache =
+        r#"{"version":1,"features":{"cached":{"defaultValue":"true","valueType":"boolean"}}}"#;
+    fs::write(&path, cache).unwrap();
+
+    let client = project_client(Some(&backend), None, Some(path.clone()));
+    assert!(client.has_snapshot());
+    assert_eq!(
+        client
+            .evaluate("cached", &FeatureAttributes::new())
+            .and_then(|flag| flag.decoded_value()),
+        Some(json!(true))
     );
-    account.send_replace(AccountIdentity::new(
-        "new".into(),
-        String::new(),
-        Some("new-fixture-token".into()),
-    ));
-    let refresh = tokio::spawn(refresh.unwrap());
-    let (auth_token, account_changed) = tokio::time::timeout(Duration::from_secs(1), calls.recv())
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(auth_token.as_deref(), Some("new-fixture-token"));
-    assert!(account_changed);
-    refresh.abort();
-    assert!(refresh.await.unwrap_err().is_cancelled());
+    assert_eq!(client.refresh(None, false).await, RefreshOutcome::Unchanged);
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    assert_eq!(fs::read(&path).unwrap(), cache.as_bytes());
 }
 
 #[test]
@@ -79,7 +47,7 @@ fn malformed_remote_value_does_not_enable_a_registered_flag() {
         cache_path: Some(path),
         ..ProcessOptions::default()
     });
-    let (flags, _) = FeatureFlags::prepare(&config, None);
+    let (flags, _) = FeatureFlags::prepare(&config);
     flags.register_feature("broken", json!(true));
     flags.register_feature("missing", json!(true));
 
@@ -131,7 +99,7 @@ fn remote_evaluations_preserve_typed_values_sources_and_experiment_metadata() {
         cache_path: Some(path),
         ..ProcessOptions::default()
     });
-    let (flags, _) = FeatureFlags::prepare(&config, None);
+    let (flags, _) = FeatureFlags::prepare(&config);
     let attributes = FeatureAttributes::from([("userId".into(), json!("golden-user"))]);
 
     for (key, expected) in [

@@ -244,13 +244,6 @@ impl LocalService {
         runtime.shutdown().await
     }
 
-    /// Obtain the trusted identity publisher before serving so login events can reach the live Core.
-    pub fn account_identity_publisher(
-        &self,
-    ) -> Option<Arc<codeagent_plugin_identity_and_credentials::AccountIdentityPublisher>> {
-        self.runtime.service().ok()
-    }
-
     /// 为本机 API 注入已安装插件清单。安装和启停仍由可信宿主执行。
     pub fn with_plugin_inventory(mut self, inventory: InstalledPluginInventory) -> Self {
         self.plugin_inventory = Some(inventory);

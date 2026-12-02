@@ -17,13 +17,9 @@ use tokio::sync::watch;
 use zeroize::Zeroizing;
 
 mod browser;
-mod enterprise;
 mod plugin;
 
-pub use plugin::{
-    AccountIdentityPlugin, AccountIdentityPublisher, DeviceCredentialsPlugin,
-    PublishAuthenticatedUserProfilePlugin,
-};
+pub use plugin::{DeviceCredentialsPlugin, PublishAuthenticatedUserProfilePlugin};
 
 const SECRET_BYTES: usize = 32;
 

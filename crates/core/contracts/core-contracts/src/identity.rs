@@ -5,28 +5,6 @@ use zeroize::Zeroizing;
 /// 短期令牌最多有效 15 分钟，启动器可选择更短时间。
 pub const MAX_TOKEN_TTL: Duration = Duration::from_secs(15 * 60);
 
-/// The signed-in product account used by enterprise integrations.
-#[derive(Clone, Default, Eq, PartialEq)]
-pub struct AccountIdentity {
-    pub account_id: String,
-    pub department_path: String,
-    auth_token: Option<Zeroizing<String>>,
-}
-
-impl AccountIdentity {
-    pub fn new(account_id: String, department_path: String, auth_token: Option<String>) -> Self {
-        Self {
-            account_id,
-            department_path,
-            auth_token: auth_token.map(Zeroizing::new),
-        }
-    }
-
-    pub fn auth_token(&self) -> Option<&str> {
-        self.auth_token.as_deref().map(String::as_str)
-    }
-}
-
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TokenScope {

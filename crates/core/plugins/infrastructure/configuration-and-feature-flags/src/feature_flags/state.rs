@@ -1,20 +1,16 @@
-use super::{FeatureFlagsConfig, FlagHubSdk, refresh};
+use super::{FeatureFlagsConfig, FlagHubSdk};
 use codeagent_flaghub_sdk::{
-    attribute_registry::{self, DEPARTMENT, USER_ID, W3_ACCOUNT},
+    attribute_registry,
     attribute_store::{Collector, Store},
 };
-use core_contracts::{
-    feature_flags::{
-        FeatureAttributes, FeatureEvaluation, FeatureSource, OverrideLevel, UnknownFeatureAttribute,
-    },
-    identity::AccountIdentity,
+use core_contracts::feature_flags::{
+    FeatureAttributes, FeatureEvaluation, FeatureSource, OverrideLevel, UnknownFeatureAttribute,
 };
 use serde_json::Value;
 use std::{
     collections::HashMap,
-    future::Future,
     panic::{AssertUnwindSafe, catch_unwind},
-    sync::{Arc, Mutex, PoisonError, RwLock},
+    sync::{Arc, PoisonError, RwLock},
 };
 use tokio::sync::watch;
 
@@ -44,55 +40,34 @@ impl OverrideStores {
     }
 }
 
-/// The local snapshot and overrides for one host. Its owner decides how to run and cancel refresh.
+/// The local snapshot and overrides for one host.
 pub struct FeatureFlags {
     overrides: RwLock<OverrideStores>,
     defaults: RwLock<HashMap<String, Value>>,
     attributes: Store,
     provider: Option<Arc<dyn FlagHubSdk>>,
-    account: Option<Mutex<watch::Receiver<AccountIdentity>>>,
     revision: watch::Receiver<u64>,
 }
 
 impl FeatureFlags {
-    /// Build the state and its refresh future; the owner spawns and cancels the future.
-    pub fn prepare(
-        config: &FeatureFlagsConfig,
-        mut account: Option<watch::Receiver<AccountIdentity>>,
-    ) -> (
-        Self,
-        Option<impl Future<Output = ()> + Send + 'static + use<>>,
-    ) {
+    /// Build the state and return the sender for refresh publications.
+    pub fn prepare(config: &FeatureFlagsConfig) -> (Self, watch::Sender<u64>) {
         let cached = config
             .provider
             .as_ref()
             .is_some_and(|sdk| sdk.has_snapshot());
         let (publish, revision) = watch::channel(u64::from(cached));
-        let interval = config
-            .refresh_interval
-            .filter(|interval| !interval.is_zero());
-        let attributes = Store::new(config.attributes.clone());
-        let initial_account = account.as_mut().map(|source| {
-            let current = source.borrow_and_update();
-            attributes.update_values(account_values(&current, true));
-            current.clone()
-        });
-        let refresh = config
-            .provider
-            .clone()
-            .map(|sdk| refresh::run(sdk, account.clone(), initial_account, interval, publish));
         let state = Self {
             overrides: RwLock::new(OverrideStores {
                 process: config.process_overrides.clone(),
                 ..OverrideStores::default()
             }),
             defaults: RwLock::default(),
-            attributes,
+            attributes: Store::new(config.attributes.clone()),
             provider: config.provider.clone(),
-            account: account.map(Mutex::new),
             revision,
         };
-        (state, refresh)
+        (state, publish)
     }
 
     /// Evaluate with precedence Session > Process > Remote (Profile) > rules > default.
@@ -199,19 +174,16 @@ impl FeatureFlags {
 
     /// Set a process attribute.
     pub fn set_attribute(&self, key: &str, value: Value) {
-        self.sync_account_attributes();
         self.attributes.set(key, value);
     }
 
     /// Read a process attribute without running collectors.
     pub fn get_attribute(&self, key: &str) -> Option<Value> {
-        self.sync_account_attributes();
         self.attributes.get(key)
     }
 
     /// Remove a process attribute.
     pub fn delete_attribute(&self, key: &str) {
-        self.sync_account_attributes();
         self.attributes.delete(key);
     }
 
@@ -235,7 +207,6 @@ impl FeatureFlags {
 
     /// Refresh collectors and return the current process attributes.
     pub fn collect_all_attributes(&self) -> FeatureAttributes {
-        self.sync_account_attributes();
         self.attributes.collect()
     }
 
@@ -243,35 +214,4 @@ impl FeatureFlags {
     pub fn get_attribute_key(name: &str) -> Result<&'static str, UnknownFeatureAttribute> {
         attribute_registry::key(name).ok_or_else(|| UnknownFeatureAttribute(name.into()))
     }
-
-    fn sync_account_attributes(&self) {
-        let Some(account) = &self.account else {
-            return;
-        };
-        // One caller takes each watch revision and writes the entire identity before releasing it.
-        let mut source = account.lock().unwrap_or_else(PoisonError::into_inner);
-        let current = source.borrow_and_update();
-        if current.has_changed() {
-            self.attributes
-                .update_values(account_values(&current, false));
-        }
-    }
-}
-
-fn account_values(account: &AccountIdentity, initial: bool) -> [(&'static str, Option<Value>); 3] {
-    let account_id = account.account_id.as_str();
-    let user_id = (!account_id.is_empty()).then(|| Value::from(account_id));
-    let include_profile = initial || user_id.is_some() || !account.department_path.is_empty();
-    let department = include_profile.then(|| {
-        let mut path = account.department_path.clone();
-        if !path.is_empty() && !path.ends_with('/') {
-            path.push('/');
-        }
-        Value::from(path)
-    });
-    [
-        (W3_ACCOUNT, include_profile.then(|| Value::from(account_id))),
-        (USER_ID, user_id),
-        (DEPARTMENT, department),
-    ]
 }

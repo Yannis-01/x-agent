@@ -2,13 +2,10 @@ use codeagent_plugin_configuration_and_feature_flags::{
     ConfigManager, FeatureFlagsPlugin, ProfilePlugin, PublishedProfile, UpdatePolicy,
     feature_flags::{FeatureFlagsConfig, FlagHubSdk, RefreshFuture, RefreshOutcome},
 };
-use cordis_plugin_sdk::{FiberState, PluginRunContext, Runtime, sdk::FunctionPlugin};
-use core_services::base::{
-    AccountIdentity, AccountIdentityService,
-    feature_flags::{
-        AttributeStore, FeatureAttributes, FeatureEvaluation, FeatureFlagSdk, FeatureRegistry,
-        FeatureSource, OverrideLevel, OverrideStore,
-    },
+use cordis_plugin_sdk::{FiberState, GenerationCancellation, Runtime};
+use core_services::base::feature_flags::{
+    AttributeStore, FeatureAttributes, FeatureEvaluation, FeatureFlagSdk, FeatureRegistry,
+    FeatureSource, OverrideLevel, OverrideStore,
 };
 use serde_json::{Value, json};
 use std::{
@@ -19,15 +16,13 @@ use std::{
     },
     time::Duration,
 };
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{mpsc, oneshot};
 
 struct Scripted {
     refreshes: mpsc::UnboundedSender<Poll>,
 }
 
 struct Poll {
-    auth_token: Option<String>,
-    account_changed: bool,
     reply: oneshot::Sender<RefreshOutcome>,
 }
 
@@ -47,20 +42,10 @@ impl FlagHubSdk for Scripted {
         true
     }
 
-    fn refresh<'a>(
-        &'a self,
-        auth_token: Option<&'a str>,
-        account_changed: bool,
-    ) -> RefreshFuture<'a> {
+    fn refresh<'a>(&'a self, _: &'a GenerationCancellation) -> RefreshFuture<'a> {
         Box::pin(async move {
             let (reply, result) = oneshot::channel();
-            self.refreshes
-                .send(Poll {
-                    auth_token: auth_token.map(str::to_owned),
-                    account_changed,
-                    reply,
-                })
-                .unwrap();
+            self.refreshes.send(Poll { reply }).unwrap();
             result.await.unwrap()
         })
     }
@@ -150,6 +135,7 @@ async fn evaluates_injected_and_published_overrides_before_cached_rules_and_defa
     assert_eq!(eval.get_feature_value("object", 4_i64), 4_i64);
     assert_eq!(eval.get_feature_value("missing", Some(7_i64)), Some(7_i64));
     assert_eq!(eval.eval_feature("missing").source, FeatureSource::Default);
+    assert!(!eval.is_on("missing"));
 
     registry.register_feature("preview", json!(false));
     assert_eq!(
@@ -396,57 +382,33 @@ async fn attribute_collectors_isolate_panics_in_snapshots_and_evaluations() {
 }
 
 #[tokio::test]
-async fn attribute_mutations_and_account_changes_share_a_value_table() {
+async fn attribute_mutations_and_collectors_share_a_value_table() {
     let runtime = Runtime::new(tokio::runtime::Handle::current());
     let ctx = runtime.context();
-    let (account, view) = watch::channel(AccountIdentity::default());
-    let identity = ctx
-        .plugin(
-            FunctionPlugin::new("test identity", move |ctx: PluginRunContext, _: Arc<()>| {
-                let view = view.clone();
-                async move {
-                    ctx.provide(Arc::new(AccountIdentityService::new(view)))?;
-                    Ok::<_, cordis_plugin_sdk::ResourceError>(())
-                }
-            }),
-            (),
-        )
-        .await
-        .unwrap();
     let flags = ctx
         .plugin(FeatureFlagsPlugin, FeatureFlagsConfig::default())
         .await
         .unwrap();
     let attrs = ctx.lookup_service::<AttributeStore>().unwrap();
-    let w3 = attrs.get_attribute_key("w3Account").unwrap();
-    let user_id = attrs.get_attribute_key("userId").unwrap();
-    let department = attrs.get_attribute_key("department").unwrap();
+    let model = attrs.get_attribute_key("model_id").unwrap();
+    let session = attrs.get_attribute_key("session_id").unwrap();
     let initial = attrs.collect_all_attributes();
-    assert_eq!(initial.get(w3), Some(&json!("")));
-    assert_eq!(initial.get(department), Some(&json!("")));
+    assert!(!initial.contains_key(model));
+    assert!(!initial.contains_key(session));
 
-    attrs.set_attribute(w3, json!("anonymous override"));
-    assert_eq!(attrs.get_attribute(w3), Some(json!("anonymous override")));
-    assert_eq!(attrs.get_attribute(user_id), None);
-    account.send_replace(AccountIdentity::new("alice".into(), "Dept".into(), None));
-    assert_eq!(attrs.get_attribute(w3), Some(json!("alice")));
-    assert_eq!(attrs.get_attribute(user_id), Some(json!("alice")));
-    assert_eq!(attrs.get_attribute(department), Some(json!("Dept/")));
-
-    attrs.set_attribute(w3, json!("updated"));
-    attrs.delete_attribute(department);
-    assert_eq!(attrs.get_attribute(department), None);
+    attrs.set_attribute(model, json!("configured-model"));
+    assert_eq!(attrs.get_attribute(model), Some(json!("configured-model")));
+    attrs.register_attribute_collector(session, || Some(json!("fixture-session")));
     let updated = attrs.collect_all_attributes();
-    assert_eq!(updated.get(w3), Some(&json!("updated")));
-    assert!(!updated.contains_key(department));
+    assert_eq!(updated.get(model), Some(&json!("configured-model")));
+    assert_eq!(updated.get(session), Some(&json!("fixture-session")));
+    assert_eq!(attrs.get_attribute(session), Some(json!("fixture-session")));
 
-    account.send_replace(AccountIdentity::default());
-    let after_logout = attrs.collect_all_attributes();
-    assert!(!after_logout.contains_key(w3));
-    assert!(!after_logout.contains_key(user_id));
-    assert!(!after_logout.contains_key(department));
+    attrs.unregister_attribute_collector(session);
+    attrs.delete_attribute(session);
+    assert_eq!(attrs.get_attribute(session), None);
+    assert!(!attrs.collect_all_attributes().contains_key(session));
     flags.dispose().await.unwrap();
-    identity.dispose().await.unwrap();
 }
 
 #[tokio::test(start_paused = true)]
@@ -501,72 +463,4 @@ async fn optional_fixed_interval_polls_and_dispose_cancels_pending_io() {
         .unwrap();
     assert!(tokio::time::timeout(poll * 3, calls.recv()).await.is_err());
     fiber.dispose().await.unwrap();
-}
-
-#[tokio::test(start_paused = true)]
-async fn account_changes_retry_the_full_refresh_until_a_snapshot_is_confirmed() {
-    let runtime = Runtime::new(tokio::runtime::Handle::current());
-    let ctx = runtime.context();
-    let (account, view) = watch::channel(AccountIdentity::default());
-    let identity = ctx
-        .plugin(
-            FunctionPlugin::new("test identity", move |ctx: PluginRunContext, _: Arc<()>| {
-                let view = view.clone();
-                async move {
-                    ctx.provide(Arc::new(AccountIdentityService::new(view)))?;
-                    Ok::<_, cordis_plugin_sdk::ResourceError>(())
-                }
-            }),
-            (),
-        )
-        .await
-        .unwrap();
-    let (refreshes, mut calls) = mpsc::unbounded_channel();
-    let interval = Duration::from_secs(300);
-    let flags = ctx
-        .plugin(
-            FeatureFlagsPlugin,
-            FeatureFlagsConfig {
-                provider: Some(Arc::new(Scripted { refreshes })),
-                refresh_interval: Some(interval),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-    let first = calls.recv().await.unwrap();
-    assert!(!first.account_changed);
-    assert!(first.auth_token.is_none());
-    first.reply.send(RefreshOutcome::Unchanged).unwrap();
-    account.send_replace(AccountIdentity::new(
-        "new".into(),
-        String::new(),
-        Some("fixture".into()),
-    ));
-    let poll = tokio::time::timeout(Duration::from_secs(1), calls.recv())
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(poll.account_changed);
-    assert_eq!(poll.auth_token.as_deref(), Some("fixture"));
-    poll.reply.send(RefreshOutcome::Unavailable).unwrap();
-
-    let retry = tokio::time::timeout(interval * 2, calls.recv())
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(
-        retry.account_changed,
-        "same-version requests must still reload the new account's configuration"
-    );
-    assert_eq!(retry.auth_token.as_deref(), Some("fixture"));
-    retry.reply.send(RefreshOutcome::Unchanged).unwrap();
-    let scheduled = tokio::time::timeout(interval * 2, calls.recv())
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(!scheduled.account_changed);
-    assert_eq!(scheduled.auth_token.as_deref(), Some("fixture"));
-    flags.dispose().await.unwrap();
-    identity.dispose().await.unwrap();
 }

@@ -1,21 +1,21 @@
 ## Context
 
-P1 的交付范围是 Core。基础设施 L2 `configuration_and_feature_flags` 在 YAML Profile 和配置发布之外提供特性开关，负责求值链、覆写、Cordis 服务与代次、Profile 衔接和 FlagHub 宿主接入。独立团队仓 `rit-cac/CodeAgent-Flaghub-SDK` 实现规则评估、缓存和 HTTP。Core 在根 `Cargo.toml` 固定发布标签 `v0.1.4`，由 `Cargo.lock` 记录对应提交。
+P1 交付独立于登录的 Core 开关能力。基础设施 L2 `configuration_and_feature_flags` 在 YAML Profile 和配置发布之外提供特性开关，负责求值链、覆写、Cordis 服务与代次、Profile 衔接和 FlagHub 宿主接入。独立团队仓 `rit-cac/CodeAgent-Flaghub-SDK` 实现规则评估、缓存和 HTTP。Core 在根 `Cargo.toml` 固定发布标签 `v0.1.4`，由 `Cargo.lock` 记录对应提交。
 
 文中的 `code/` 指 CodeAgentDesign 仓（提交 `bbdbc8f`）的路径。`插件篇` 指 `code/function_spec/内核/Core-Infra/详细设计-内核-基础设施-04-特性开关.md`，`系统规格` 指 `code/system_spec/内核/基础设施/系统设计-内核-基础设施-特性开关.md`，`SDK 篇` 指 `code/function_spec/内核/Core-Infra/详细设计-内核-基础设施-附-特性开关SDK.md`。
 
 ### 横切约定
 
 策略: 翻译→重构
-参考源: 插件篇:629-903（扩展点、FeatureRegistry、配置响应字段）；系统规格:203-290（功能特性 5–14）、319-335（流程逻辑）、356-367（US-06–US-10）；插件篇:440-453（刷新与登录重建流程）；插件篇:995-1035（配置项与属性来源）
+参考源: 插件篇:629-903（扩展点、FeatureRegistry、配置响应字段）；系统规格:203-290（功能特性 5–14）、319-335（流程逻辑）、356-367（US-06–US-10）；插件篇:440-446（刷新流程）；插件篇:995-1035（配置项与属性来源）
 
 - 评估整体 fail-open：一切失败路径返回调用方默认值或注册默认值，不向功能代码抛错（插件篇:644-649，系统规格:377）。
 - 覆写优先级 Session > Process > Remote，覆写只在内存，不持久化（插件篇:692-752，插件篇:29）。
 - FlagHub 请求先查版本再拉配置，接口超时上限 5000 毫秒；空特性表拒绝写入内存与磁盘；401 与拉取失败只告警一次（系统规格:217-225）。
 - 单次配置响应体上限 16 MiB（`MAX_RESPONSE_BYTES`，可经 `FeatureFlagApiClientOptions::max_response_bytes` 调整）：按 `Content-Length` 预检并在读取后复核，超限按不可用处理，不反序列化。
 - 定时刷新默认关闭，显式开启时间隔 5 分钟加一次性 ±10% 抖动（系统规格:226-233）。
-- Core 启动时预热缓存并异步触发刷新。服务就绪无需等待 FlagHub 响应（系统规格:243-251）。
-- 密钥解析链：显式入参 > `FF_SDK_KEY` > 构建期常量；地址由 `FF_API_BASE_URL` 覆盖 `ENTERPRISE_API_BASE_URL`，只影响开关后台（系统规格:252-258）。
+- Core 启动时预热缓存。配置了项目密钥和后台时异步触发刷新，服务先于 FlagHub 响应就绪（系统规格:243-251）。
+- 密钥解析链：显式入参 > `FF_SDK_KEY` > 构建期常量；地址由 `FF_API_BASE_URL` 覆盖 `ENTERPRISE_API_BASE_URL`，只影响开关后台。项目密钥用于 Bearer 鉴权，缺少密钥时读缓存并离线运行（系统规格:217-225、252-258）。
 - `CODEAGENT3_INTERNAL_FC_OVERRIDES` 由集成层统一解析后注入 Process 级覆写，首次使用时懒解析并进程内缓存，JSON 非法视为无覆写（插件篇:1032）。
 - sdkKey 不写入日志；凭据 header 标记为 sensitive（插件篇:930）。
 - 源码注释与测试命名沿用 Core 仓既有约定（中文注释、描述性测试名），不采用 RustBot 编码契约的 `ut_`/`sdv_` 前缀与全英文注释要求；AGENTS.md 的测试目录布局优先。
@@ -32,13 +32,13 @@ routed_skills: [rust-async]
 **Goals:**
 
 - 把插件篇的三个扩展点与 FeatureRegistry 发布为 Cordis 类型化服务，并让刷新任务随代次退出。
-- 在 Core 进程内预热 FlagHub 缓存，并以 Cordis 任务管理首拉、轮询和账号变更。
+- 在 Core 进程内预热 FlagHub 缓存，并以 Cordis 任务管理首拉、轮询和代次退出。
 - 把 Profile 的 `feature_flags` 映射接入远程覆写并跨重启保留。
 
 **Non-Goals:**
 
 - 业务插件对开关的消费接线（agent_coordination、task_management、context_assembly 等仍是预留 L2）。
-- 企业登录提供方本身（`auth_provider_impl`）；本变更只提供身份发布入口。
+- 企业登录与续期后的自动刷新、账号定向属性和账号令牌鉴权由后续身份域接入提供。
 - TUI 与无界面客户端的本地开关实例、会话属性写入、跨进程缓存验收及退出清理留待后续阶段。
 - FlagHubSDK 内部实现，由独立仓与其自身设计负责。
 
@@ -50,34 +50,32 @@ routed_skills: [rust-async]
 |---|---|---|---|
 | `crates/core/contracts/core-contracts/src/feature_flags.rs` | 评估结果、来源、覆写级别、属性集合等共享数据类型 | 插件篇:662-671、插件篇:692-702 | 1 |
 | `crates/core/contracts/core-services/src/base/feature_flags.rs` | 四个 Service 槽与对应 backend trait | 插件篇:629-752、插件篇:753-840、插件篇:867-903 | 1 |
-| `crates/core/contracts/core-contracts/src/identity.rs`、`crates/core/contracts/core-services/src/base/identity.rs` | 账号身份与只读订阅 | 系统规格:259-266、系统规格:375 | 1 |
-| `crates/core/plugins/infrastructure/identity-and-credentials/src/enterprise.rs`、`src/plugin/account.rs` | 从启动器环境与全局用户缓存读取初始企业身份并发布变更 | 系统规格:268-281、插件篇:1013-1014 | 1 |
 | `crates/core/plugins/infrastructure/configuration-and-feature-flags/src/feature_flags.rs`、`src/feature_flags/state.rs` | Core 进程内求值链、覆写表、属性表与注册默认值 | 插件篇:233-260、插件篇:692-752 | 1 |
 | `configuration-and-feature-flags/src/feature_flags/process.rs` | 环境变量解析链、运行时属性采集、FlagHub 绑定 | 系统规格:252-258、系统规格:268-281、插件篇:995-1035 | 1 |
-| `configuration-and-feature-flags/src/feature_flags/refresh.rs` | 刷新循环、账号变更取消与全量重拉 | 插件篇:440-453、系统规格:319-335 | 1 |
+| `configuration-and-feature-flags/src/feature_flags/refresh.rs` | 首拉、可选轮询与代次退出 | 插件篇:440-446、系统规格:319-330 | 1 |
 | `crates/core/plugins/infrastructure/configuration-and-feature-flags/src/plugin/feature_flags.rs` | Cordis 适配：发布四个服务、代次接纳、Profile 远程覆写 | 插件篇:14-30、插件篇:629-752 | 2 |
 | `crates/core/contracts/core-contracts/src/config/profile.rs`、`crates/core/contracts/core-contracts/src/config/changes.rs` | `feature_flags` 字段、整表替换语义、热更新策略 | 插件篇:545-560 | 2 |
 | `crates/core/plugins/infrastructure/configuration-and-feature-flags/src/manager.rs` | 启动覆盖层保留已接受的热更新字段 | 系统规格:364（US-07 跨重启保留策略） | 2 |
-| `crates/core/bootstrap/src/service/runtime_plugins.rs`、`crates/core/bootstrap/src/service.rs` | 装配插件、身份发布器与内部评估入口 | 插件篇:841-856 | 2 |
+| `crates/core/bootstrap/src/service/runtime_plugins.rs`、`crates/core/bootstrap/src/service.rs` | 装配插件与内部评估入口 | 插件篇:841-856 | 2 |
 | `crates/core/wire/core-wire/src/profile.rs`、`crates/core/bootstrap/src/service/hot_profile.rs`、`crates/core/contracts/core-sdk/src/profile_operator.rs` | Profile 管理响应在 wire 声明，bootstrap 从领域模型转换，SDK 负责调用 | 插件篇:904-910、开发视图 §23.4 | 2 |
 | `crates/core/bootstrap/src/observability.rs` | OTLP 导出门控读取 `DISABLE_NONESSENTIAL_TRAFFIC` | 插件篇:1028、插件篇:925-930 | 4 |
 | 根 `Cargo.toml`、`Cargo.lock` | 固定独立 FlagHubSDK 团队仓的发布标签和解析提交 | SDK 篇:38-113、插件篇:23-24 | 4 |
-| `apps/server/tests/feature_flags.rs`、`apps/server/tests/local_service/hot_profile.rs`、`apps/server/tests/model_stream_signals/provider_metrics.rs` | Core 端到端：启动、账号切换、Profile 热更新、OTLP 门控 | 系统规格:356-367 | 1–4 |
-| `configuration-and-feature-flags/tests/feature_flag_process.rs`、`tests/flaghub_publication.rs`、`tests/unit/feature_flags/` | Core 启动配置、真实 SDK 发布围栏与插件内部求值 | 系统规格:226-230、259-266、插件篇:644-649 | 1 |
-| `crates/core/plugins/infrastructure/configuration-and-feature-flags/tests/plugin/feature_flags.rs` | Cordis 生命周期与求值链 | 插件篇:629-752、插件篇:440-453 | 2 |
+| `apps/server/tests/feature_flags.rs`、`apps/server/tests/local_service/hot_profile.rs`、`apps/server/tests/model_stream_signals/provider_metrics.rs` | Core 端到端验证启动、项目级鉴权、Profile 热更新和 OTLP 门控 | 系统规格:356-367 | 1–4 |
+| `configuration-and-feature-flags/tests/feature_flag_process.rs`、`tests/project_key_refresh.rs`、`tests/unit/feature_flags/` | Core 启动配置、项目鉴权、离线回退与插件内部求值 | 系统规格:217-230、插件篇:644-649 | 1 |
+| `crates/core/plugins/infrastructure/configuration-and-feature-flags/tests/plugin/feature_flags.rs` | Cordis 生命周期与求值链 | 插件篇:629-752、插件篇:440-446 | 2 |
 | `docs/plugin-boundaries.md`、`docs/feature-flags-contract-audit.md` | 边界说明与契约对照 | 插件篇:976-983 | 4 |
 
 ### D1-1. 模块划分与依赖方向
 
-Core 专用的求值编排、覆写、属性投影与刷新循环归 `configuration_and_feature_flags` L2 的 `src/feature_flags/`。同 crate 的 `src/plugin/feature_flags.rs` 负责 Cordis 服务发布和任务归属。领域类型和 Service 槽分别归 `core-contracts` 与 `core-services`。`identity_and_credentials` 的账号组件提供初始身份和变更消息，开关插件从只读 Service 取得状态。FlagHubSDK 保持独立 Git 依赖。
+Core 专用的求值编排、覆写、属性表与刷新循环归 `configuration_and_feature_flags` L2 的 `src/feature_flags/`。同 crate 的 `src/plugin/feature_flags.rs` 负责 Cordis 服务发布和任务归属。领域类型和 Service 槽分别归 `core-contracts` 与 `core-services`。开关插件直接绑定独立的 FlagHubSDK，以项目密钥访问后台。
 
 ### D1-2. 单一运行时与四个服务
 
 `FeatureFlagSdk`、`OverrideStore`、`AttributeStore`、`FeatureRegistry` 共享同一个 `Arc<FeatureRuntime>`，避免四处状态分叉。运行时以 `GenerationCancellation` 判活：退出后评估返回默认值、覆写与属性写入被忽略、订阅不再补发。备选是每个服务各自持有状态，会造成优先级链与属性表不一致。
 
-### D1-3. 刷新循环与账号切换
+### D1-3. 项目鉴权与刷新循环
 
-一个循环承担首拉、账号变更与可选轮询。循环以 `biased` 的 `select!` 让账号变更优先于在途请求。变更时先用 `reload_cache` 从磁盘重新预热，再以当前令牌强制全量拉取。强制标记只在拿到 `Updated` 或 `Unchanged` 后清除，`Unavailable` 与 `Empty` 保持重试。同一实例内的循环在账号切换时保留覆写与订阅。
+Core 预热磁盘缓存。项目密钥和后台地址配置有效时，后台任务使用项目密钥完成首拉，并按配置执行后续轮询。缺少项目密钥时使用离线 SDK 客户端。远端故障、未变更或空配置保留已有快照。Cordis 持有刷新任务，SDK 在提交有效响应前检查该代次是否已撤销。
 
 ### D1-4. 评估优先级链
 
@@ -89,7 +87,7 @@ Core 专用的求值编排、覆写、属性投影与刷新循环归 `configurat
 
 ### D1-6. 进程入口与属性来源
 
-Core 正常服务入口装配开关插件并预热磁盘缓存。`cli_version` 使用 `CODEAGENT3_VERSION` 注入的产品版本，缺省取宿主 crate 版本。`client_type` 在启动时按入口环境计算。调用方经 `get_feature_value_with` 在单次请求中传入 `model_id` 和 `session_id`，请求级属性与进程属性表隔离。
+Core 正常服务入口装配开关插件并预热磁盘缓存。`cli_version` 使用 `CODEAGENT3_VERSION` 注入的产品版本，缺省取宿主 crate 版本。`client_type` 在启动时按入口环境计算。调用方经 `get_feature_value_with` 在单次请求中传入 `model_id` 和 `session_id`，请求级属性与进程属性表隔离。账号、部门及用户标识的自动采集在后续登录接入中交付。
 
 ### D1-7. 可观测与门控
 
@@ -105,15 +103,15 @@ Core 正常服务入口装配开关插件并预热磁盘缓存。`cli_version` �
 
 - 评估三入口继续使用 `FeatureFlagSdk`、`FeatureEvaluation` 与 `DeserializeOwned`。`OverrideStore` 的优先级和 Profile 的布尔映射保持既有契约。以 Cordis 代次和 watch revision 提供生命周期与通知，通过 `Result` 反馈未知属性。SDK 的凭据 setter 返回 `Result`，刷新返回 `RefreshOutcome`，供宿主区分后续动作。
 - 适配器区分未知键与命中后解码失败。前者使用注册默认值，后者生成空的 `Default` 结果，使 `is_on` 返回 false，泛型取值使用调用方默认值。
-- 插件的属性读写共享一张值表。冷启动匿名值保留空的 `w3Account` 和 `department`，没有 `userId`。后续身份变更先原子投影，再执行业务操作。登出清除账号字段。原生 Rust collector 的 unwind 转成 `None`，保留旧值并让其他 collector 继续执行。SDK 层按 §9.2 保持原有 `Option` 约定。
+- 插件的属性读写共享一张值表。设置、读取、删除和采集立即反映在该表。原生 Rust collector 的 unwind 转成 `None`，保留旧值并让其他 collector 继续执行。SDK 层按 §9.2 保持原有 `Option` 约定。
 - Core 正常入口使用发布注入的 `CODEAGENT3_VERSION`，缺省取宿主 crate 版本。启动配置 `FF_ENABLE_AUTO_REFRESH` 显式开启时采用默认 300 秒和一次固定抖动。显式宿主间隔优先。Core 的 5000 ms 调用约束继续由 SDK 默认值满足。
-- 账号切换由 watch 优先取消旧请求。宿主的生产 SDK binding 在最终发布点取得当前代次读许可，许可持有至内存和磁盘更新结束，阻止已切换身份的旧响应提交。状态订阅只随实际发布推进。OTLP 退出前保留最后一次门控结果供 provider 冲刷。
+- 生产 SDK binding 在提交前检查当前 Cordis 代次的撤销状态。状态订阅随实际发布推进。OTLP 退出前保留最后一次门控结果供 provider 冲刷。
 - SDK 成功响应按字节上限流式读取。401 先走鉴权分支，仅告警一次，且不读取错误体。显式正数超时使用指定值。保存组索引区分已存在但不支持的组和不存在的组。前者不匹配，后者保留规格规定的 fail-open。
 
 ## Risks / Trade-offs
 
-- SDK 通过临时文件与重命名提交缓存。Core 在启动或账号变化时读盘，运行中的评估使用已加载快照。
-- [账号切换时旧请求迟到] → `select!` 取消旧 future，SDK 在缓存提交阶段同时检查活跃标志和账号代次。
+- SDK 通过临时文件与重命名提交缓存。Core 在启动时读盘，运行中的评估使用已加载快照。
+- [代次退出时仍有网络请求] → Cordis 取消在途刷新，SDK 在提交前检查当前代次是否已撤销。
 - [Profile 整表替换误删其他键] → 与 RFC 7396 删除语义一致，运维接口返回确认字段列表 `feature_flags`。
 - [非法覆写表 JSON 静默失效] → 设计要求"设了但没生效"而非报错；启动日志不输出该变量内容。
 
@@ -123,46 +121,46 @@ Core 正常服务入口装配开关插件并预热磁盘缓存。`cli_version` �
 
 | 行为 | 前置 | 期望值及设计依据 |
 |---|---|---|
-| 属性读写和失败隔离 | 已登录并具备一个故障 collector 和一个正常 collector | setter/get/delete 作用于同一张表，故障保留旧值，其他值刷新，登出清除账号字段（插件篇 755–828） |
+| 属性读写和失败隔离 | 具备一个故障 collector 和一个正常 collector | setter/get/delete 作用于同一张表，故障保留旧值，其他值刷新（插件篇 755–828） |
 | 产品版本与轮询入口 | 注入非默认发行版版本，显式打开进程配置 | 定向规则使用发行版值；默认关闭，显式开启时用 300 秒，宿主设置优先（插件篇 944、1011，系统规格 226–230） |
-| 最终发布围栏 | HTTP 返回非空配置后，宿主拒绝旧代次许可 | 本次刷新保持原快照，内存与磁盘不被旧响应覆盖（插件篇 440–453，系统规格 259–266） |
+| 项目密钥与离线降级 | 配置项目密钥，或仅存在旧登录环境 | 项目密钥通过 Bearer 发给后台。缺钥时用已有本地值且不发出请求（系统规格 217–225、252–258） |
+| SDK 发布许可 | HTTP 返回非空配置后，宿主拒绝发布 | 内存与磁盘保留原快照 |
 | SDK HTTP | 401 声明超限响应体；配置正数超时超过默认值 | 401 仍归类为鉴权失败，超限 200 不解析，显式超时保留（SDK 篇 346、664–693、1254） |
 | 保存组 | 同一规则分别使用未知类型但存在的组、缺失组 | 直接与缓存求值一致。前者回默认值，后者规则命中（SDK 篇 484–499） |
 
 ### 测试策略
 
-- 插件私有求值及首次轮询边界由 `tests/unit/feature_flags/` 覆盖。
-- Cordis 服务、进程配置和 SDK 发布围栏由开关插件集成测试覆盖。Core 启动、Profile 和 OTLP 使用正常入口及回环后端。独立 FlagHubSDK 的测试在固定提交检出中执行。
+- 插件私有求值、远端值解码与归因由 `tests/unit/feature_flags/` 覆盖。
+- Cordis 服务、进程配置、项目鉴权及离线降级由开关插件集成测试覆盖。Core 启动、Profile 和 OTLP 使用正常入口及回环后端。独立 FlagHubSDK 的测试在固定提交检出中执行。
 
 ### Spec → Test 映射
 
 | 行为 | 前置 | Test Function | Type | 期望值 |
 |------|------|---------------|------|--------|
-| 未知键与失败路径回默认值 | 缓存无该键 | `feature_flags_follow_core_startup_and_account_changes` | sdv | `eval_feature("missing").source == Default`，`get_feature_value("missing", 7) == 7` `[插件篇:644-649]` |
+| 未知键与失败路径回默认值 | 缓存无该键 | `evaluates_injected_and_published_overrides_before_cached_rules_and_defaults` | sdv | `eval_feature("missing").source == Default`，`get_feature_value("missing", 7) == 7` `[插件篇:644-649]` |
 | 覆写优先级 Session > Process > Remote | 三个级别对同一键设值 | `evaluates_injected_and_published_overrides_before_cached_rules_and_defaults` | sdv | 依次清除后来源从 Session 变 Process、Remote、Force `[插件篇:739-749]` |
 | 布尔判定只认规范真值 | Process 覆写为字符串 "1" | 同上 | sdv | `is_on == false`，`get_feature_value == "1"` `[插件篇:1007]` |
 | 注册默认值与显式默认值 | 注册 `registered=true` 后评估 | 同上 | sdv | `is_on == true` 且来源 `Default`；`get_feature_value(.., false) == false` `[插件篇:873-883]` |
 | 请求级属性不污染进程属性 | 注册模型采集器返回 m1 | 同上 | sdv | 默认评估模型 m1，带请求属性评估为请求模型，采集器失败保留 m1 `[插件篇:808-818]` |
 | 未注册属性名报错 | 查询 `modelId` | 同上 | sdv | 返回 `UnknownFeatureAttribute` `[插件篇:830-839，系统规格:268-275]` |
-| 启动预热并首拉 | 磁盘有 Old 部门缓存，远端版本 9 | `feature_flags_follow_core_startup_and_account_changes` | sdv | 首拉前 `department_targeted == true`，修订号 1，落盘版本 9 `[系统规格:321-326]` |
-| 账号切换取消旧请求并全量重拉 | 首拉挂起时发布新身份 | 同上 | sdv | 旧响应不落盘；修订号 2 时 `disk_only == true`，修订号 3 时请求带 `X-Auth-Token: second`，`department_targeted` 来源 Force `[系统规格:334]` |
-| 切换后不可达继续全量重试 | 首次重拉返回 Unavailable | `account_changes_retry_the_full_refresh_until_a_snapshot_is_confirmed` | sdv | 下一次轮询 `account_changed == true`，Unchanged 后恢复普通轮询 `[系统规格:328-333]` |
-| 任务启动前已换账号 | 挂载后立刻发布新身份 | `account_update_before_first_poll_uses_new_credential_and_full_reload` | 单元 | 首次轮询携带新令牌且 `account_changed == true` |
+| 启动预热并首拉 | 磁盘有缓存，远端首拉挂起 | `feature_flags_start_core_with_project_key_and_no_login` | sdv | Core 就绪时可按缓存求值，有效刷新推进订阅修订并写盘 `[系统规格:321-326]` |
+| 无项目密钥时离线 | 启动环境包含继承的登录令牌，且未配置项目密钥 | `core_without_project_key_ignores_inherited_login_token` | sdv | 已有缓存可判定，FlagHub 后台不收到请求 |
+| 旧用户资料不参与启动定向 | 主目录缓存含有可命中规则的部门 | `feature_flags_start_core_with_project_key_and_no_login` | sdv | 使用缺省部门属性，定向规则不命中 |
 | 可选轮询与代次退出 | 间隔 300 秒，首拉挂起 | `optional_fixed_interval_polls_and_dispose_cancels_pending_io` | sdv | 269 秒内无轮询、331 秒内有；dispose 后旧刷新结果无人接收 `[插件篇:440-446]` |
-| 代次退出后拒绝评估与发布 | 服务停止 | `feature_flags_follow_core_startup_and_account_changes` | sdv | 评估来源 Default，订阅关闭，发布器返回 false |
+| 代次退出后服务失效 | 服务停止 | `retained_services_reject_reads_and_writes_after_disposal` | sdv | 评估来源 Default，订阅关闭，写入被拒绝 |
 | Profile 热更新整表替换 | 修订 1 提交 `flag: true, companion: true` | `feature_flag_profile_updates_and_clears_survive_core_restart` | sdv | 评估来源 `Override(Remote)` 且为 true，状态响应含该键 `[插件篇:545-560]` |
 | 整表替换删除未列出的键 | 修订 2 只提交 `flag: false` | 同上 | sdv | `companion` 来源回到 Default，状态响应只含 `flag`；重启后仍为 Default |
 | 空映射清除并跨重启保留 | 提交 `{}` 后重启 | 同上 | sdv | 来源回到 Default；`flag: true` 重启后仍为 true |
 | 非法覆写表 JSON 视为无覆写 | 子进程设置 `CODEAGENT3_INTERNAL_FC_OVERRIDES` 为截断 JSON | `invalid_process_overrides_fall_back_to_remote_defaults` | sdv | `process_override` 来源 `RemoteDefault`，`structured` 回调用方默认值 `[插件篇:1032]` |
 | 远端响应体超过上限 | 上限 16 字节，配置体超过上限 | SDK `oversized_configuration_bodies_are_rejected_as_unavailable` | sdv | 版本信封仍可读，配置按不可用返回 `None` |
 | OTLP 门控 | 配置 `DISABLE_NONESSENTIAL_TRAFFIC: true` | `flaghub_configuration_controls_otlp_on_the_normal_server_entry` | sdv | 正常服务入口不导出 `[插件篇:1028]` |
-| Core 产品版本定向 | 分别使用默认包版本和注入产品版本构建 | `feature_flags_follow_core_startup_and_account_changes` | sdv | 仅匹配有效产品版本的规则命中 `[插件篇:1011]` |
-| 拒绝旧账号发布 | 合法响应返回前账号版本已变更 | `stale_account_cannot_publish_a_valid_flaghub_response` | sdv | 旧响应保留内存和磁盘快照，当前账号可正常发布 |
+| Core 产品版本定向 | 分别使用默认包版本和注入产品版本构建 | `feature_flags_start_core_with_project_key_and_no_login` | sdv | 仅匹配有效产品版本的规则命中 `[插件篇:1011]` |
+| 拒绝 SDK 发布 | 有效响应到达后宿主拒绝许可 | SDK `denying_publication_preserves_the_memory_and_disk_snapshot` | sdv | 内存和磁盘保留原快照，后续获许可的刷新可发布 |
 
 ## Review Focus
 
-1. 首次拉取挂起期间外部写入更新后的磁盘缓存。Core 接到账号切换后重新预热，现有服务可立即判定磁盘新增键，旧响应不得落盘。由 `feature_flags_follow_core_startup_and_account_changes` 覆盖。
-2. 新身份的重拉先 Unavailable 后 Unchanged：强制全量标记应清除，后续轮询仍带新令牌。由 `account_changes_retry_the_full_refresh_until_a_snapshot_is_confirmed` 覆盖。
-3. 合法的旧账号响应在最终发布点被拒绝，当前账号仍可发布。由 `stale_account_cannot_publish_a_valid_flaghub_response` 覆盖。
+1. FlagHub 首拉挂起时 Core 可就绪并使用已加载的缓存。后台成功后评估切换到新快照。由 `feature_flags_start_core_with_project_key_and_no_login` 覆盖。
+2. 启动环境只有继承的登录令牌时，离线缓存可用，FlagHub 不收到请求。由 `core_without_project_key_ignores_inherited_login_token` 覆盖。
+3. 有效响应返回后 SDK 拒绝发布许可时，内存和磁盘保留既有快照。由独立 SDK 的 `denying_publication_preserves_the_memory_and_disk_snapshot` 覆盖。
 4. `CODEAGENT3_INTERNAL_FC_OVERRIDES` 为非法 JSON 或非对象：期望无覆写且不 panic。由 `invalid_process_overrides_fall_back_to_remote_defaults` 以子进程设置非法 JSON 覆盖；"非对象"取值经 `process_overrides()` 中 `serde_json::from_str(...).ok()` 同一路径处理，不另写用例。
-5. 代次退出瞬间的在途评估与发布：评估回默认、发布返回 false、订阅关闭。由 `feature_flags_follow_core_startup_and_account_changes` 覆盖。
+5. 代次退出时取消挂起刷新，关闭订阅，保留的服务句柄返回默认值。由 `optional_fixed_interval_polls_and_dispose_cancels_pending_io` 和 `retained_services_reject_reads_and_writes_after_disposal` 覆盖。

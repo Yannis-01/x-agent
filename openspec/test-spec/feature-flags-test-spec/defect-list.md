@@ -1,5 +1,7 @@
 # P1 接口复核缺陷
 
+历史记录，描述 Core 范围收敛和登录解耦前的复现与回归。当前映射见 [测试任务](test-tasks.md)。
+
 | 缺陷 | 权威行为 | 修订前复现 | 回归 |
 |---|---|---|---|
 | 发行版使用 Cargo 版本定向 | 插件篇 §3.1.6.10 的 `cli_version` 使用产品版本 | 发布版本与 Cargo 版本不同，产品版本规则返回 false | `feature_flags_follow_core_startup_and_account_changes` 使用注入的构建版本 |
