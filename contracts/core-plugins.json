@@ -228,8 +228,8 @@
       "domain": "observability",
       "directory": "crates/core/plugins/observability/observability-service",
       "package": "codeagent-plugin-observability-service",
-      "delivery": "mvp",
-      "implementation_owner": "platform"
+      "delivery": "mvp"
+
     },
     {
       "plugin_id": "fs",
