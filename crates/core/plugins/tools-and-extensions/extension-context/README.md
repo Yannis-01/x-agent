@@ -54,9 +54,18 @@ Turn 重算一次，因此目录变化在下一个 Turn 反映到提示词中，
 
 ## 注册句柄的生命周期
 
-`register_section` 返回的句柄归一个与 fiber 同寿命的任务所有。fiber 释放时
-任务被取消，句柄随之 drop。注意 `ContextPrompt::register_section` 不按名称
-查重，同名段落可以注册多次，因此本插件在一个运行时里只应挂载一次。
+`PromptSectionHandle` 只是 `{ id }`，不是 RAII 句柄：drop 它不会注销段落。
+本插件把句柄保存在一个与 fiber 同寿命的任务里，取消时显式调用
+`unregister_section`。如果任务没有被取消就被丢弃（例如直接 drop 整个运行时），
+注销不会执行。
+
+## 只能挂载一次
+
+`ContextPrompt::register_section` 不按名称查重：同名段落每注册一次，提示词里
+就会多出现一份目录。本插件不在自己内部做防护——进程级的登记标记在运行时被
+直接丢弃时会永久卡住，而通过组装提示词来自检的结果会受极简模式和模板影响。
+“一个运行时只挂载一次”由组合根保证；`tests/plugin.rs` 中的
+`the_section_is_registered_exactly_once` 断言单次挂载后段落恰好出现一次。
 
 ## 测试
 
