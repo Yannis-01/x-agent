@@ -21,7 +21,7 @@ use codeagent_plugin_model_custom::provider_store::{
     self, DeclaredCandidate, DeclaredCandidates, ModelRowPatch, ProviderCredential,
     ProviderMutation, ProviderPatch, ProviderRetry, StoreError,
 };
-use codeagent_plugin_model_providers::HttpsModelGateway;
+use codeagent_plugin_model_providers::{HttpsCodecRegistry, HttpsModelGateway};
 use configuration_and_feature_flags_contracts::settings::{
     Document, SettingsError, WritableSource,
 };
@@ -268,7 +268,7 @@ impl ProviderManagement {
 }
 
 fn declarations(document: &Document, user_scope: bool) -> io::Result<DeclaredCandidates> {
-    provider_store::declared_candidates(
+    provider_store::declared_candidates_with_profiles(
         document,
         HttpsModelGateway::is_supported_base_url,
         |name| {
@@ -281,6 +281,7 @@ fn declarations(document: &Document, user_scope: bool) -> io::Result<DeclaredCan
                     .map(Zeroizing::new)
                     .is_some_and(|value| !value.trim().is_empty())
         },
+        |profile| HttpsCodecRegistry::builtins().contains(profile),
     )
     .map_err(|_| io::Error::other("could not inspect provider settings"))
 }

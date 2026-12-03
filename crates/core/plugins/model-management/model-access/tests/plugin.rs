@@ -54,23 +54,18 @@ impl KernelModelProvider for MeasuredProvider {
         &self,
         request: KernelModelRequest<'_>,
         context: CallContext,
-    ) -> Result<ModelReply, ErrorCategory> {
+    ) -> Result<ModelReply, ModelFailure> {
         self.preflight(&request, &context)?;
         self.0.fetch_add(1, Ordering::Relaxed);
+        if request.remaining_tokens < USAGE.output_tokens {
+            return Err(
+                ModelFailure::from(ErrorCategory::ResourceExhausted).with_usage(Some(USAGE))
+            );
+        }
         Ok(ModelReply {
             action: ModelAction::Final("fixture".into()),
             usage: USAGE,
         })
-    }
-
-    async fn complete_measured(
-        &self,
-        request: KernelModelRequest<'_>,
-        context: CallContext,
-    ) -> Result<ModelReply, ModelFailure> {
-        self.preflight(&request, &context)?;
-        self.0.fetch_add(1, Ordering::Relaxed);
-        Err(ModelFailure::from(ErrorCategory::ResourceExhausted).with_usage(Some(USAGE)))
     }
 }
 
@@ -129,7 +124,7 @@ async fn model_service_preserves_ports_and_usage_and_rejects_stale_dispatch() {
     assert!(matches!(response.action, ModelAction::Final(text) if text == "fixture"));
     assert_eq!(response.usage, USAGE);
     let measured = original
-        .complete_measured(call(64), invocation.clone())
+        .complete(call(1), invocation.clone())
         .await
         .unwrap_err();
     assert_eq!(measured.category, ErrorCategory::ResourceExhausted);
@@ -140,12 +135,8 @@ async fn model_service_preserves_ports_and_usage_and_rejects_stale_dispatch() {
         original.preflight(&call(64), &invocation),
         Err(ErrorCategory::Unavailable)
     );
-    assert!(matches!(
-        original.complete(call(64), invocation.clone()).await,
-        Err(ErrorCategory::Unavailable)
-    ));
     let retired = original
-        .complete_measured(call(64), invocation.clone())
+        .complete(call(64), invocation.clone())
         .await
         .unwrap_err();
     assert_eq!(retired.category, ErrorCategory::Unavailable);

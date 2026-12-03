@@ -135,7 +135,7 @@ impl KernelModelProvider for Provider {
         &self,
         request: KernelModelRequest<'_>,
         ctx: CallContext,
-    ) -> Result<ModelReply, ErrorCategory> {
+    ) -> Result<ModelReply, core_contracts::ModelFailure> {
         self.workspaces.lock().unwrap().push(ctx.workspace_id);
         self.requests
             .lock()

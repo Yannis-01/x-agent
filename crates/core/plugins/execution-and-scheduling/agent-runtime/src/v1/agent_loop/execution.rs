@@ -353,10 +353,7 @@ impl<'a, P: KernelModelProvider, G: KernelTextGateway> Kernel<'a, P, G> {
             None
         };
         let result = guarded_call(&execution.cancellation, &call, |child_context| async {
-            Ok(self
-                .provider
-                .complete_measured(request, child_context)
-                .await)
+            Ok(self.provider.complete(request, child_context).await)
         })
         .await;
         let model_error = result
