@@ -130,8 +130,8 @@ pub(crate) async fn read_snapshot(
         .map_err(|_| SessionSnapshotError::Storage)?;
         match selection {
             Ok(model) => response.model_selection = model,
-            Err(core_contracts::ModelSelectionError::Unavailable) => {}
-            Err(core_contracts::ModelSelectionError::SessionNotFound) => {
+            Err(model_access_contracts::ModelSelectionError::Unavailable) => {}
+            Err(model_access_contracts::ModelSelectionError::SessionNotFound) => {
                 return Err(SessionSnapshotError::NotFound);
             }
             Err(_) => return Err(SessionSnapshotError::Storage),

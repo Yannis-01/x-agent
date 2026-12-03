@@ -1,14 +1,14 @@
 use super::*;
-use core_contracts::{
-    SubprocessEnvironment, SubprocessExecutor, SubprocessOutputMode, SubprocessSpec,
-    SubprocessStdin,
-};
 use std::{
     path::PathBuf,
     sync::{
         Condvar,
         atomic::{AtomicBool, AtomicU32},
     },
+};
+use subprocess_contracts::{
+    SubprocessEnvironment, SubprocessExecutor, SubprocessOutputMode, SubprocessSpec,
+    SubprocessStdin,
 };
 
 pub(crate) struct ExternalWriter {

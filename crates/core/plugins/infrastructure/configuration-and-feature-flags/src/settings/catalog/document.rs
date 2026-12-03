@@ -1,6 +1,6 @@
 use crate::settings::canonical::canonical_value;
-use core_contracts::settings::SettingsValue as Value;
-use core_contracts::settings::{Document, SettingsError};
+use configuration_and_feature_flags_contracts::settings::SettingsValue as Value;
+use configuration_and_feature_flags_contracts::settings::{Document, SettingsError};
 use std::collections::BTreeSet;
 
 pub(super) fn check_path(path: &str) -> Result<(), SettingsError> {

@@ -4,7 +4,7 @@ use super::*;
 use crate::{router, service::builtin_runtime::BuiltinRuntime};
 use axum::body::Body;
 use cordis_rs::Service;
-use core_contracts::{NotificationInbox, NotificationStoreError};
+use sdk_integration_contracts::{NotificationInbox, NotificationStoreError};
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
@@ -32,7 +32,7 @@ impl NotificationInbox for Inbox {
     fn acknowledge(
         &self,
         _: OwnerNotificationAck<'_>,
-    ) -> Result<core_contracts::NotificationAckReceipt, NotificationStoreError> {
+    ) -> Result<sdk_integration_contracts::NotificationAckReceipt, NotificationStoreError> {
         unreachable!("只读请求不能提交确认")
     }
 }

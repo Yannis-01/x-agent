@@ -11,7 +11,7 @@ async fn naturally_finished_tree(script: &str) -> ProcessTree {
     );
     command.env_clear();
     for (key, value) in crate::executor::LocalSubprocessExecutor::effective_environment(
-        &core_contracts::SubprocessEnvironment::new(),
+        &subprocess_contracts::SubprocessEnvironment::new(),
     ) {
         if let Some(value) = value {
             command.env(key, value);

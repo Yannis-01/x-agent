@@ -1,12 +1,13 @@
 //! Explicit bounded owner, independent of any Cordis generation.
 use super::{LocalSubprocessExecutor, ProcessState, ReleaseState, ScopeGate};
-use core_contracts::{CancellationToken, SubprocessError};
+use core_contracts::CancellationToken;
 use std::{
     collections::BTreeMap,
     num::NonZeroUsize,
     sync::{Arc, Mutex, atomic::Ordering},
     time::Duration,
 };
+use subprocess_contracts::SubprocessError;
 use tokio::{sync::Notify, task::JoinHandle};
 
 /// Host policy. Every value is supplied explicitly by the application.

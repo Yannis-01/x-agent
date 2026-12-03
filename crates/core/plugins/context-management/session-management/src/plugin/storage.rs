@@ -6,7 +6,7 @@ mod memory;
 mod recovery;
 use crate::storage::SqliteStore;
 use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, ResourceError, Service};
-use core_services::base::MemoryStoreService;
+use session_management_contracts::services::MemoryStoreService;
 use std::{convert::Infallible, sync::Arc};
 
 impl Service for SqliteStore {
@@ -50,27 +50,33 @@ impl Plugin for SqliteStoragePlugin {
             Ok::<_, Infallible>(())
         })?;
         context.provide(service.clone())?;
-        context.provide(Arc::new(core_services::base::MaintenanceStoreService(
-            Arc::new(maintenance::ManagedMaintenanceStore {
-                store: service.as_ref().clone(),
-                gate: gate.clone(),
-            }),
-        )))?;
-        context.provide(Arc::new(core_services::base::PrimaryStorageService(
-            service.clone(),
-        )))?;
-        context.provide(Arc::new(core_services::base::DeviceCredentialStoreService(
-            Arc::new(credentials::ManagedCredentialStore {
-                store: service.as_ref().clone(),
-                gate: gate.clone(),
-            }),
-        )))?;
-        context.provide(Arc::new(core_services::base::RecoveryStoreService::new(
-            recovery::ManagedRecoveryStore {
-                store: service.as_ref().clone(),
-                gate: gate.clone(),
-            },
-        )))?;
+        context.provide(Arc::new(
+            core_runtime_services::maintenance::MaintenanceStoreService(Arc::new(
+                maintenance::ManagedMaintenanceStore {
+                    store: service.as_ref().clone(),
+                    gate: gate.clone(),
+                },
+            )),
+        ))?;
+        context.provide(Arc::new(
+            agent_runtime_contracts::services::PrimaryStorageService(service.clone()),
+        ))?;
+        context.provide(Arc::new(
+            identity_and_credentials_contracts::services::DeviceCredentialStoreService(Arc::new(
+                credentials::ManagedCredentialStore {
+                    store: service.as_ref().clone(),
+                    gate: gate.clone(),
+                },
+            )),
+        ))?;
+        context.provide(Arc::new(
+            agent_runtime_contracts::services::RecoveryStoreService::new(
+                recovery::ManagedRecoveryStore {
+                    store: service.as_ref().clone(),
+                    gate: gate.clone(),
+                },
+            ),
+        ))?;
         context.provide(Arc::new(MemoryStoreService::new(
             memory::ManagedMemoryStore {
                 store: service.as_ref().clone(),
@@ -81,8 +87,8 @@ impl Plugin for SqliteStoragePlugin {
     }
 }
 
-impl core_services::base::PrimaryStorageHealth for SqliteStore {
-    fn runtime_fault(&self) -> Option<core_contracts::recovery::RuntimeStorageFault> {
+impl agent_runtime_contracts::services::PrimaryStorageHealth for SqliteStore {
+    fn runtime_fault(&self) -> Option<agent_runtime_contracts::recovery::RuntimeStorageFault> {
         self.runtime_fault()
     }
     fn probe_runtime_schema(&self) {

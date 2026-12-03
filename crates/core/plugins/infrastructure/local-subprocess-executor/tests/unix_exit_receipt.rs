@@ -6,10 +6,7 @@
 
 #[path = "support/host.rs"]
 mod host_support;
-use core_contracts::{
-    CancellationToken, SubprocessEnvironment, SubprocessExecutor, SubprocessOutputMode,
-    SubprocessSpec, SubprocessStdin,
-};
+use core_contracts::CancellationToken;
 use std::{
     fs, io,
     path::{Path, PathBuf},
@@ -17,6 +14,10 @@ use std::{
     sync::mpsc,
     thread,
     time::{Duration, Instant},
+};
+use subprocess_contracts::{
+    SubprocessEnvironment, SubprocessExecutor, SubprocessOutputMode, SubprocessSpec,
+    SubprocessStdin,
 };
 
 #[derive(Clone, Debug)]

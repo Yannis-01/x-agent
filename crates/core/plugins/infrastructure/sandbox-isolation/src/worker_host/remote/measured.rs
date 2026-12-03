@@ -5,7 +5,7 @@ use external_wire::worker as wire;
 use std::future::Future;
 use tokio::time::Instant;
 
-pub use core_services::worker_host::MeasuredText;
+pub use core_runtime_services::worker_host::MeasuredText;
 
 impl ReadOnlyRemote {
     pub async fn invoke_measured(

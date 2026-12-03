@@ -13,9 +13,9 @@ mod watch;
 mod workspace;
 
 use catalog::FieldCatalog;
-pub use core_contracts::settings::WorkspaceBinding;
-use core_contracts::settings::*;
-use core_services::base::settings_events::SettingsChange;
+use configuration_and_feature_flags_contracts::services::settings_events::SettingsChange;
+pub use configuration_and_feature_flags_contracts::settings::WorkspaceBinding;
+use configuration_and_feature_flags_contracts::settings::*;
 pub use external::{ChangeFuture, ChangeHook};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -214,7 +214,10 @@ impl SettingsEngine {
     }
 
     /// Generate the public schema from the current plugin registrations.
-    pub fn schema(&self, kind: catalog::SchemaKind) -> core_contracts::settings::SettingsValue {
+    pub fn schema(
+        &self,
+        kind: catalog::SchemaKind,
+    ) -> configuration_and_feature_flags_contracts::settings::SettingsValue {
         let catalog = self.state().catalog.clone();
         catalog.schema(kind)
     }

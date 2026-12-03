@@ -3,19 +3,20 @@
 #[path = "support/process_range_fixture.rs"]
 mod process_range_fixture;
 
-#[path = "../../../../contracts/core-services/tests/support/subprocess_conformance.rs"]
+#[path = "../../../../contracts/subprocess-contracts/tests/support/subprocess_conformance.rs"]
 mod subprocess_conformance;
 
 #[path = "support/host.rs"]
 mod host_support;
-use core_contracts::{
-    CancellationToken, SubprocessEnvironment, SubprocessError, SubprocessExecutor,
-    SubprocessOutputMode, SubprocessSpec, SubprocessStdin,
-};
+use core_contracts::CancellationToken;
 use std::{
     ffi::{OsStr, OsString},
     path::PathBuf,
     time::Duration,
+};
+use subprocess_contracts::{
+    SubprocessEnvironment, SubprocessError, SubprocessExecutor, SubprocessOutputMode,
+    SubprocessSpec, SubprocessStdin,
 };
 
 #[cfg(windows)]

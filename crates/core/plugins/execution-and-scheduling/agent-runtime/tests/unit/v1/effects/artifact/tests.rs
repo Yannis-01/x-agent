@@ -2,13 +2,14 @@
 
 use super::*;
 use crate::v1::effects::{ArtifactPlugin, ArtifactPluginConfig, EffectLedgerPlugin};
+use authorization_and_approval_contracts::services::GatewaySource;
 use codeagent_plugin_authorization_and_approval::gateway::{CapabilityGateway, PolicyPlugin};
 use codeagent_plugin_session_management::storage::SqliteStore;
 use cordis_plugin_sdk::{FiberHandle, PreparedPlugin, Runtime};
-use core_services::base::{ArtifactGateway, GatewaySource};
 use std::time::Instant;
 use std::{path::Path, sync::Weak};
 use tokio::{runtime::Handle, time::timeout};
+use tool_execution_contracts::services::ArtifactGateway;
 
 async fn mounted_artifact(
     data: &Path,

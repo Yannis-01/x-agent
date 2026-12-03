@@ -5,8 +5,8 @@ use std::{
 };
 
 use agent_runtime_activity::{DetachedWritePermit, DetachedWrites};
-use core_contracts::storage::{DatabaseHandle, StorageError, StorageStage};
 use rusqlite::{Connection, OpenFlags};
+use storage_contracts::storage::{DatabaseHandle, StorageError, StorageStage};
 use tokio::sync::{mpsc, oneshot, watch};
 
 use super::{DatabaseLease, db_error, invalid, lost};

@@ -3,8 +3,8 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind},
 };
 
-use core_contracts::storage::*;
 use rusqlite::{Connection, OptionalExtension, params};
+use storage_contracts::storage::*;
 
 use super::{
     db_error, invalid,
@@ -30,7 +30,12 @@ pub(super) fn run<T>(
                 } else {
                     rollback(db).err()
                 };
-                Err(unknown(StorageStage::Commit, source, recovery))
+                match (recovery, source) {
+                    // 锁竞争使提交失败，且随后的事务回滚已确认时，本批写入
+                    // 确定没有生效，连接状态也是明确的，不应隔离后续借用。
+                    (None, StorageError::ResourceBusy) => Err(StorageError::ResourceBusy),
+                    (recovery, source) => Err(unknown(StorageStage::Commit, source, recovery)),
+                }
             }
         },
         Err(source) => match rollback(db) {
@@ -128,6 +133,30 @@ pub(super) fn ensure_schema(
     })
 }
 
+/// 返回主键索引中键列声明的排序规则；各列不一致时返回其中第一个非默认值。
+fn primary_key_collation(db: &Connection, index: &str) -> Result<String, StorageError> {
+    let mut statement = db
+        .prepare("SELECT coll FROM pragma_index_xinfo(?1) WHERE key AND cid >= 0")
+        .map_err(|error| db_error(StorageStage::Read, error))?;
+    let mut rows = statement
+        .query([index])
+        .map_err(|error| db_error(StorageStage::Read, error))?;
+    let mut collation = "BINARY".to_owned();
+    while let Some(row) = rows
+        .next()
+        .map_err(|error| db_error(StorageStage::Read, error))?
+    {
+        let coll: String = row
+            .get(0)
+            .map_err(|error| db_error(StorageStage::Read, error))?;
+        if coll != "BINARY" {
+            return Ok(coll);
+        }
+        collation = coll;
+    }
+    Ok(collation)
+}
+
 fn consume(remaining: &mut usize, size: usize) -> Result<(), StorageError> {
     *remaining = remaining
         .checked_sub(size)
@@ -195,6 +224,32 @@ fn ensure_table(db: &Connection, schema: &DbTableSchema) -> Result<(), StorageEr
                     |row| row.get(0),
                 )
                 .map_err(|error| db_error(StorageStage::Read, error))?;
+            // 建表路径使用默认的 BINARY 排序规则。已有表的主键若声明了其他
+            // 排序规则，同一个键的大小写或尾随空格匹配结果会与新建表不同，
+            // Upsert 可能修改到另一条记录，因此按主键索引逐列核验。
+            let mut primary = db
+                .prepare("SELECT name FROM pragma_index_list(?1) WHERE origin = 'pk'")
+                .map_err(|error| db_error(StorageStage::Read, error))?;
+            let mut names = primary
+                .query([&schema.name])
+                .map_err(|error| db_error(StorageStage::Read, error))?;
+            let mut primary_index = None;
+            while let Some(row) = names
+                .next()
+                .map_err(|error| db_error(StorageStage::Read, error))?
+            {
+                primary_index = Some(
+                    row.get::<_, String>(0)
+                        .map_err(|error| db_error(StorageStage::Read, error))?,
+                );
+            }
+            if let Some(index) = primary_index
+                && primary_key_collation(db, &index)? != "BINARY"
+            {
+                return Err(StorageError::Conflict(
+                    "SQLite primary-key collation is incompatible".into(),
+                ));
+            }
             let mut indexes = db
                 .prepare(
                     "SELECT name FROM pragma_index_list(?1) WHERE \"unique\" AND origin != 'pk'",

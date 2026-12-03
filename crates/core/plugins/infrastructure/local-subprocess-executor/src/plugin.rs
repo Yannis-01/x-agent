@@ -1,10 +1,6 @@
 //! Generation admission; actual OS ownership and bounded capacity belong to Host.
 use crate::LocalSubprocessExecutor;
 use cordis_plugin_sdk::{GenerationCancellation, InjectSpec, Plugin, PluginRunContext, Service};
-use core_contracts::{
-    SubprocessEnvironment, SubprocessError, SubprocessExecutor, SubprocessFuture, SubprocessHandle,
-    SubprocessSpec,
-};
 use std::{
     collections::BTreeSet,
     ffi::OsStr,
@@ -14,6 +10,10 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
+};
+use subprocess_contracts::{
+    SubprocessEnvironment, SubprocessError, SubprocessExecutor, SubprocessExecutorService,
+    SubprocessFuture, SubprocessHandle, SubprocessSpec,
 };
 
 /// One generation's admission and receipts; it never owns native resources.
@@ -51,7 +51,7 @@ impl Plugin for LocalSubprocessExecutorPlugin {
     type PrepareError = SubprocessError;
     type ApplyError = io::Error;
     fn name(&self) -> &str {
-        core_services::SubprocessExecutorService::NAME
+        SubprocessExecutorService::NAME
     }
     fn prepare(&self, view: Self::Config) -> Result<Self::Input, Self::PrepareError> {
         view.check_available()?;
@@ -69,13 +69,11 @@ impl Plugin for LocalSubprocessExecutorPlugin {
             retiring_view.retire_scope(&retiring_scope).await
         })
         .map_err(io::Error::other)?;
-        ctx.provide(Arc::new(core_services::SubprocessExecutorService::new(
-            ScopedView {
-                view: view.clone(),
-                scope,
-                generation: ctx.cancellation(),
-            },
-        )))
+        ctx.provide(Arc::new(SubprocessExecutorService::new(ScopedView {
+            view: view.clone(),
+            scope,
+            generation: ctx.cancellation(),
+        })))
         .map_err(io::Error::other)?;
         Ok(())
     }

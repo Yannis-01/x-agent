@@ -1,6 +1,6 @@
 use crate::{Auth, Capability, Contract, RequestType, Response, Schema};
-use core_wire::requests::skill::SkillDisableBody;
-use core_wire::responses::skill::SkillDisableResponse200;
+use extension_management_contracts::requests::skill::SkillDisableBody;
+use extension_management_contracts::responses::skill::SkillDisableResponse200;
 
 pub const SKILL_DISABLE: Contract = Contract {
     id: "skill.disable",

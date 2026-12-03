@@ -1,6 +1,6 @@
 use crate::{Auth, Capability, Contract, RequestType, Response, Schema};
-use core_wire::requests::skill::SkillValidateBody;
-use core_wire::responses::skill::SkillValidateResponse200;
+use extension_management_contracts::requests::skill::SkillValidateBody;
+use extension_management_contracts::responses::skill::SkillValidateResponse200;
 
 pub const SKILL_VALIDATE: Contract = Contract {
     id: "skill.validate",

@@ -5,10 +5,6 @@
 //! observe that supervisor, so repeated and concurrent wait/terminate calls
 //! share one immutable result.
 
-use core_contracts::{
-    CapturedStream, SubprocessEnvironment, SubprocessError, SubprocessExecutor, SubprocessFuture,
-    SubprocessHandle, SubprocessOutcome, SubprocessOutputMode, SubprocessSpec, SubprocessStdin,
-};
 use std::{
     collections::BTreeMap,
     ffi::{OsStr, OsString},
@@ -19,6 +15,10 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
+};
+use subprocess_contracts::{
+    CapturedStream, SubprocessEnvironment, SubprocessError, SubprocessExecutor, SubprocessFuture,
+    SubprocessHandle, SubprocessOutcome, SubprocessOutputMode, SubprocessSpec, SubprocessStdin,
 };
 use tokio::{
     process::{Child, Command},

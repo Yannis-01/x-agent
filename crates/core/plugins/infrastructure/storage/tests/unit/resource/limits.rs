@@ -1,7 +1,7 @@
 use crate::StorageConfig;
 use crate::resource::{ByteBudget, Medium, OperationGate, ResourceKey, ResourceRegistry};
-use core_contracts::storage::StorageError;
 use std::{ffi::OsString, sync::Arc, time::Duration};
+use storage_contracts::storage::StorageError;
 
 fn key(medium: Medium, filename: &str) -> ResourceKey {
     ResourceKey::new(medium, (5, 42), OsString::from(filename))

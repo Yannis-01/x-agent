@@ -10,18 +10,18 @@ use crate::executor::{
     WorkerTermination,
     worker_termination::{StopSignal, TerminationReport},
 };
-use core_contracts::config::ConfigSnapshot;
-use core_contracts::plugin_management::{
-    PermissionSet, PluginRouting, ReplacePolicy, RuntimeKind, StateMigration,
-};
-use core_services::base::ProfileView;
-use core_services::worker_host::{
+use configuration_and_feature_flags_contracts::config::ConfigSnapshot;
+use configuration_and_feature_flags_contracts::services::ProfileView;
+use core_runtime_services::worker_host::{
     InterruptedInvocation, WorkerHostService,
     remote::{
         MigratedWorkerState, ReadOnlyRemote, RemoteError, RemoteHealthConfig, WorkerStateMigration,
         WorkerStateSnapshot,
     },
     rpc::{ReadOnlyWorker, WorkerHostObservation, WorkerReadError},
+};
+use plugin_framework_contracts::plugin_management::{
+    PermissionSet, PluginRouting, ReplacePolicy, RuntimeKind, StateMigration,
 };
 use std::{
     future::Future,
@@ -90,7 +90,7 @@ impl RunningWorker {
     pub fn launch_verified(
         worker_host: &WorkerHostService,
         router: &mut dyn PluginRouting,
-        package: &dyn core_contracts::plugin_management::PackageView,
+        package: &dyn plugin_framework_contracts::plugin_management::PackageView,
         worker_data_dir: &Path,
         host_adapter: impl ReadOnlyWorker,
         report_interruption: impl Fn(InterruptedInvocation) + Send + Sync + 'static,
@@ -123,7 +123,7 @@ impl RunningWorker {
     pub fn launch_verified_with_live_profile(
         worker_host: &WorkerHostService,
         router: &mut dyn PluginRouting,
-        package: &dyn core_contracts::plugin_management::PackageView,
+        package: &dyn plugin_framework_contracts::plugin_management::PackageView,
         worker_data_dir: &Path,
         host_adapter: impl ReadOnlyWorker,
         report_interruption: impl Fn(InterruptedInvocation) + Send + Sync + 'static,
@@ -157,7 +157,7 @@ impl RunningWorker {
     pub fn launch_verified_with_live_profile_guarded<Permit>(
         worker_host: &WorkerHostService,
         router: &mut dyn PluginRouting,
-        package: &dyn core_contracts::plugin_management::PackageView,
+        package: &dyn plugin_framework_contracts::plugin_management::PackageView,
         worker_data_dir: &Path,
         host_adapter: impl ReadOnlyWorker,
         report_interruption: impl Fn(InterruptedInvocation) + Send + Sync + 'static,
@@ -191,7 +191,7 @@ impl RunningWorker {
     pub(crate) fn launch_with_worker_host<Permit>(
         worker_host: &WorkerHostService,
         router: &mut dyn PluginRouting,
-        package: &dyn core_contracts::plugin_management::PackageView,
+        package: &dyn plugin_framework_contracts::plugin_management::PackageView,
         worker_data_dir: &Path,
         host_adapter: impl ReadOnlyWorker,
         report_interruption: impl Fn(InterruptedInvocation) + Send + Sync + 'static,
@@ -227,7 +227,7 @@ impl RunningWorker {
     fn launch_pinned<Permit>(
         worker_host: &WorkerHostService,
         router: &mut dyn PluginRouting,
-        package: &dyn core_contracts::plugin_management::PackageView,
+        package: &dyn plugin_framework_contracts::plugin_management::PackageView,
         worker_data_dir: &Path,
         host_adapter: impl ReadOnlyWorker,
         report_interruption: impl Fn(InterruptedInvocation) + Send + Sync + 'static,
@@ -291,15 +291,15 @@ impl RunningWorker {
                 package
                     .files()
                     .find(|(path, _)| *path == package.plugin().manifest.state_schema)
-                    .ok_or(core_contracts::plugin_management::StateSchemaError::Missing)
+                    .ok_or(plugin_framework_contracts::plugin_management::StateSchemaError::Missing)
                     .and_then(|(_, bytes)| {
-                        core_contracts::plugin_management::StateSchema::parse(bytes)
+                        plugin_framework_contracts::plugin_management::StateSchema::parse(bytes)
                     })
                     .and_then(|schema| schema.validate(&startup.state))
                     .map_err(|_| WorkerProcessError::HostConfiguration)?;
             }
             let enable_invocation = invocation_mode.is_some() || migration_target.is_some();
-            use core_services::worker_host::{ResourceLimits, rpc::WorkerRpcConfig};
+            use core_runtime_services::worker_host::{ResourceLimits, rpc::WorkerRpcConfig};
             let (name, artifact) = package.artifact();
             if let Some(mode) = invocation_mode {
                 let capability_type = match mode {
@@ -444,23 +444,27 @@ impl RunningWorker {
                                 WorkerInvocationMode::TextTool
                                 | WorkerInvocationMode::MemoryRanker
                                 | WorkerInvocationMode::ArtifactExecutor,
-                            ) => core_services::worker_host::RemoteConnectMode::Monitored {
+                            ) => core_runtime_services::worker_host::RemoteConnectMode::Monitored {
                                 health,
                                 model_input: false,
                             },
                             Some(WorkerInvocationMode::ModelProvider) => {
-                                core_services::worker_host::RemoteConnectMode::Monitored {
+                                core_runtime_services::worker_host::RemoteConnectMode::Monitored {
                                     health,
                                     model_input: true,
                                 }
                             }
                             Some(WorkerInvocationMode::StatefulTextTool) => {
-                                core_services::worker_host::RemoteConnectMode::Stateful { health }
+                                core_runtime_services::worker_host::RemoteConnectMode::Stateful {
+                                    health,
+                                }
                             }
                             None if needs_restore => {
-                                core_services::worker_host::RemoteConnectMode::PendingState
+                                core_runtime_services::worker_host::RemoteConnectMode::PendingState
                             }
-                            None => core_services::worker_host::RemoteConnectMode::Migration,
+                            None => {
+                                core_runtime_services::worker_host::RemoteConnectMode::Migration
+                            }
                         };
                         let peer = worker_host
                             .connect(io, config, timeout, connect_mode)
@@ -595,7 +599,7 @@ impl RunningWorker {
         let observed = tokio::time::timeout_at(deadline, self.candidate.wait_for_startup())
             .await
             .map_err(|_| RemoteError::Timeout)?;
-        if observed != core_services::worker_host::rpc::WorkerReadiness::Ready {
+        if observed != core_runtime_services::worker_host::rpc::WorkerReadiness::Ready {
             return Err(RemoteError::Unavailable);
         }
         Ok(())
@@ -604,7 +608,7 @@ impl RunningWorker {
     /// 就绪状态必须来自仍在运行的监督任务。
     pub fn is_ready(&self) -> bool {
         self.candidate.current_readiness()
-            == core_services::worker_host::rpc::WorkerReadiness::Ready
+            == core_runtime_services::worker_host::rpc::WorkerReadiness::Ready
             && !self.supervisor.is_finished()
     }
 
@@ -613,7 +617,7 @@ impl RunningWorker {
         let readiness = self.candidate.readiness_observer();
         let supervisor = self.supervisor.abort_handle();
         move || {
-            *readiness.borrow() == core_services::worker_host::rpc::WorkerReadiness::Ready
+            *readiness.borrow() == core_runtime_services::worker_host::rpc::WorkerReadiness::Ready
                 && !supervisor.is_finished()
         }
     }

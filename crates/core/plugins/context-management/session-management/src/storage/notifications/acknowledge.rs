@@ -1,8 +1,8 @@
 //! 确认只修改通知账本，同时保存幂等回执和审计。
 
 use super::{SqliteStore, StorageError, StorageResult, conflict, fingerprint, valid_id};
-use core_contracts::{NotificationAckReceipt, OwnerNotificationAck};
 use rusqlite::{OptionalExtension, params};
+use sdk_integration_contracts::{NotificationAckReceipt, OwnerNotificationAck};
 use sha2::{Digest, Sha256};
 
 impl SqliteStore {

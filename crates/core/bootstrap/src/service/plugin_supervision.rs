@@ -4,14 +4,14 @@ use super::{
     access::detached_writes::DetachedWrites, plugin_admin_runtime::PluginAdminRuntime,
     wasi_online::WasiOnline, worker_startup::InstalledWorkerRuntime,
 };
+pub(super) use background_jobs_contracts::services::{
+    SupervisedLaunch as Launch, WasiHealthConfig, WasiHealthService, WorkerSupervisionConfig,
+    WorkerSupervisionService,
+};
 pub(super) use codeagent_plugin_background_jobs::background::{
     WasiHealthPlugin, WorkerSupervisionPlugin,
 };
 use codeagent_plugin_configuration_and_feature_flags::PublishedProfile;
-pub(super) use core_services::base::{
-    SupervisedLaunch as Launch, WasiHealthConfig, WasiHealthService, WorkerSupervisionConfig,
-    WorkerSupervisionService,
-};
 use futures_util::FutureExt;
 use std::{fs::File, sync::Arc};
 use tokio::sync::watch;

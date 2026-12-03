@@ -6,7 +6,7 @@ use std::{
 
 use agent_runtime_activity::{DetachedWritePermit, DetachedWrites};
 use cordis_plugin_sdk::GenerationCancellation;
-use core_contracts::storage::StorageError;
+use storage_contracts::storage::StorageError;
 use tokio::sync::watch;
 
 use crate::StorageConfig;

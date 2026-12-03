@@ -4,7 +4,7 @@ use axum::{
     http::Request,
 };
 use cordis_rs::{PreparedPlugin, Runtime};
-use core_contracts::{SessionCatalogError, SessionCatalogReader};
+use session_management_contracts::{SessionCatalogError, SessionCatalogReader};
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},

@@ -6,8 +6,8 @@ use super::{
     model_credentials::ModelCredentials,
     scoped_operator_token::{PublishOperatorToken, ScopedOperatorToken},
 };
+pub(super) use background_jobs_contracts::services::{Completion, CredentialJobsService};
 pub(super) use codeagent_plugin_background_jobs::background::CredentialJobsPlugin;
-pub(super) use core_services::base::{Completion, CredentialJobsService};
 use std::{io, net::TcpListener, sync::Arc, time::Duration};
 use tokio::sync::watch;
 

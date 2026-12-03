@@ -1,4 +1,6 @@
-use core_services::base::{ToolTelemetryBackend, ToolTelemetryService, ToolTelemetrySink};
+use observability_service_contracts::services::{
+    ToolTelemetryBackend, ToolTelemetryService, ToolTelemetrySink,
+};
 // 应用选择的工具度量出口只接收固定类别和耗时。
 
 use cordis_plugin_sdk::{

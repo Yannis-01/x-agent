@@ -1,5 +1,5 @@
 use super::{FileTarget, acquire, checked_entry, io_error, load, platform::Directory, publish};
-use core_contracts::settings::SettingsError;
+use configuration_and_feature_flags_contracts::settings::SettingsError;
 use gix_ignore::{Search, glob::pattern::Case};
 use std::{
     cell::Cell,

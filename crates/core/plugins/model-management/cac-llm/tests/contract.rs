@@ -1,6 +1,6 @@
 use codeagent_plugin_cac_llm::{CacLlmPlugin, DESCRIPTOR, PLUGIN_ID};
 use cordis_plugin_sdk::{Plugin, Service};
-use core_services::base::LlmRuntime;
+use model_access_contracts::services::LlmRuntime;
 
 #[test]
 fn plugin_identity_and_existing_service_name_are_stable() {

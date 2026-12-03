@@ -8,14 +8,11 @@ const PROTOS: [&str; 4] = [
 ];
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let proto_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../contracts/proto");
     let output = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo sets OUT_DIR"));
-    for proto in PROTOS {
-        println!(
-            "cargo:rerun-if-changed={}",
-            proto_root.join(proto).display()
-        );
-    }
+    // The protocol sources come from CodeAgentContracts; they are written into
+    // the build output so protoc compiles from one canonical copy.
+    let proto_root = output.join("proto");
+    core_proto::write_to(&proto_root)?;
 
     // 运行系统无关的 vendored 编译器。省略注释等源码位置信息，固定 descriptor 内容。
     let mut config = prost_build::Config::new();

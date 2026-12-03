@@ -17,11 +17,16 @@ members = [
     "crates/common/runtime-health",
     "crates/compatibility/external-wire",
     "crates/core/contracts/cmdline-contracts",
-    "crates/core/contracts/core-contracts",
-    "crates/core/contracts/core-domain-events",
+    "crates/core/contracts/updates-and-operations-contracts",
+    "crates/core/contracts/extension-management-contracts",
+    "crates/core/contracts/model-providers-contracts",
+    "crates/core/contracts/debug-sessions-contracts",
+    "crates/core/contracts/model-selection-contracts",
+    "crates/core/contracts/subprocess-contracts",
+    "crates/core/contracts/core-plugin-catalog",
     "crates/core/contracts/core-openapi",
     "crates/core/contracts/core-sdk",
-    "crates/core/contracts/core-services",
+    "crates/core/contracts/core-runtime-services",
     "crates/core/plugins/agent-permissions-and-security/authorization-and-approval",
     "crates/core/plugins/agent-permissions-and-security/security-checks",
     "crates/core/plugins/context-management/memory-management",
@@ -52,12 +57,36 @@ members = [
     "crates/core/plugins/tools-and-extensions/extension-management",
     "crates/core/plugins/tools-and-extensions/tool-execution",
     "crates/core/bootstrap",
-    "crates/core/wire/core-wire",
 ]
 
 # The Cordis framework lives in its own repository and is pinned to a release
 # tag. Cargo.lock records the commit the tag resolves to, so --locked is
 # reproducible on every machine with read access to that repository.
 [workspace.dependencies]
+# Agent core and common capability contracts live in their own repository and are pinned to a release tag.
+core-contracts = { git = "ssh://git@atomgit.com/rit-cac/CodeAgentContracts.git", tag = "v0.1.0" }
+core-wire = { git = "ssh://git@atomgit.com/rit-cac/CodeAgentContracts.git", tag = "v0.1.0" }
+core-proto = { git = "ssh://git@atomgit.com/rit-cac/CodeAgentContracts.git", tag = "v0.1.0" }
+session-management-contracts = { git = "ssh://git@atomgit.com/rit-cac/CodeAgentContracts.git", tag = "v0.1.0" }
+agent-runtime-contracts = { git = "ssh://git@atomgit.com/rit-cac/CodeAgentContracts.git", tag = "v0.1.0" }
+tool-execution-contracts = { git = "ssh://git@atomgit.com/rit-cac/CodeAgentContracts.git", tag = "v0.1.0" }
+model-access-contracts = { git = "ssh://git@atomgit.com/rit-cac/CodeAgentContracts.git", tag = "v0.1.0" }
+configuration-and-feature-flags-contracts = { git = "ssh://git@atomgit.com/rit-cac/CodeAgentContracts.git", tag = "v0.1.0" }
+identity-and-credentials-contracts = { git = "ssh://git@atomgit.com/rit-cac/CodeAgentContracts.git", tag = "v0.1.0" }
+authorization-and-approval-contracts = { git = "ssh://git@atomgit.com/rit-cac/CodeAgentContracts.git", tag = "v0.1.0" }
+background-jobs-contracts = { git = "ssh://git@atomgit.com/rit-cac/CodeAgentContracts.git", tag = "v0.1.0" }
+observability-service-contracts = { git = "ssh://git@atomgit.com/rit-cac/CodeAgentContracts.git", tag = "v0.1.0" }
+storage-contracts = { git = "ssh://git@atomgit.com/rit-cac/CodeAgentContracts.git", tag = "v0.1.0" }
+fs-contracts = { git = "ssh://git@atomgit.com/rit-cac/CodeAgentContracts.git", tag = "v0.1.0" }
+plugin-framework-contracts = { git = "ssh://git@atomgit.com/rit-cac/CodeAgentContracts.git", tag = "v0.1.0" }
+sdk-integration-contracts = { git = "ssh://git@atomgit.com/rit-cac/CodeAgentContracts.git", tag = "v0.1.0" }
+model-selection-contracts = { path = "crates/core/contracts/model-selection-contracts" }
+# Business plugin contracts stay in Core, next to their plugin.
+updates-and-operations-contracts = { path = "crates/core/contracts/updates-and-operations-contracts" }
+extension-management-contracts = { path = "crates/core/contracts/extension-management-contracts" }
+model-providers-contracts = { path = "crates/core/contracts/model-providers-contracts" }
+debug-sessions-contracts = { path = "crates/core/contracts/debug-sessions-contracts" }
+subprocess-contracts = { path = "crates/core/contracts/subprocess-contracts" }
 cordis-plugin-sdk = { git = "ssh://git@atomgit.com/rit-cac/CodeAgent-Cordis.git", tag = "v0.2.0" }
 cordis-rs = { git = "ssh://git@atomgit.com/rit-cac/CodeAgent-Cordis.git", tag = "v0.2.0" }
+

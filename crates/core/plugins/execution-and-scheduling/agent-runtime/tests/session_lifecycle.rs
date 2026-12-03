@@ -1,8 +1,8 @@
 //! 在 Session 准备被阻塞时关闭实例或运行时，验证占位能唤醒等待者并防止迟到发布。
 
+use agent_runtime_contracts::execution_and_scheduling::*;
+use agent_runtime_contracts::services::execution_and_scheduling::*;
 use codeagent_plugin_agent_runtime::{AgentRuntime, v2::loop_runtime::DefaultLoopFactory};
-use core_contracts::execution_and_scheduling::*;
-use core_services::execution_and_scheduling::*;
 use futures_util::poll;
 use std::{
     future::{Future, pending},

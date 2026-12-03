@@ -7,8 +7,9 @@ use axum::{
 };
 use codeagent_plugin_session_management::storage::SqliteStore;
 use core_bootstrap::{LocalService, ServerState, device_credentials::TokenScope, router};
-use core_contracts::{SessionMessageQuery, SessionMessageReader, TurnId};
+use core_contracts::TurnId;
 use serde_json::Value;
+use session_management_contracts::{SessionMessageQuery, SessionMessageReader};
 use tower::ServiceExt;
 
 #[path = "support/recovery_http.rs"]

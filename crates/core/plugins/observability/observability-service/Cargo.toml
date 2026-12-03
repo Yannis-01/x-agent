@@ -14,11 +14,9 @@
 
 [ "dependencies" ]
 
-[ "dependencies"."core-services" ]
-"path" = "../../../contracts/core-services"
 
 [ "dependencies"."core-contracts" ]
-"path" = "../../../contracts/core-contracts"
+"workspace" = true
 
 [ "dependencies"."cordis-plugin-sdk" ]
 "workspace" = true
@@ -28,3 +26,9 @@
 [ "dev-dependencies"."tokio" ]
 "version" = "1"
 "features" = ["macros", "rt", "time"]
+
+[ "dependencies"."core-plugin-catalog" ]
+"path" = "../../../../../crates/core/contracts/core-plugin-catalog"
+
+[ "dependencies"."observability-service-contracts" ]
+"workspace" = true

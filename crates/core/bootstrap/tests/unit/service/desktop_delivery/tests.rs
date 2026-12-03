@@ -2,7 +2,7 @@
 
 use super::*;
 use cordis_rs::{PreparedPlugin, Runtime};
-use core_contracts::{
+use sdk_integration_contracts::{
     InboxNotification, NotificationAckReceipt, NotificationInbox, NotificationStoreError,
     OwnerNotificationAck,
 };

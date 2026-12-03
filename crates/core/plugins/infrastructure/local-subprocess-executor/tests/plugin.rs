@@ -1,11 +1,11 @@
 use codeagent_plugin_local_subprocess_executor::{Factory, LocalSubprocessExecutorPlugin};
 use cordis_plugin_sdk::{FiberState, PreparedPlugin, Runtime};
-use core_contracts::{
-    CancellationToken, SubprocessEnvironment, SubprocessError, SubprocessExecutor,
+use core_contracts::CancellationToken;
+use std::{ffi::OsString, io, path::PathBuf, time::Duration};
+use subprocess_contracts::{
+    SubprocessEnvironment, SubprocessError, SubprocessExecutor, SubprocessExecutorService,
     SubprocessOutputMode, SubprocessSpec, SubprocessStdin,
 };
-use core_services::SubprocessExecutorService;
-use std::{ffi::OsString, io, path::PathBuf, time::Duration};
 
 #[path = "support/host.rs"]
 mod host_support;

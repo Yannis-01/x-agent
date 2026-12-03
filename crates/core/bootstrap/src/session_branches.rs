@@ -7,8 +7,8 @@ use axum::{
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
-use core_contracts::{BranchCreateError, SessionBranchCommand};
 use serde::Deserialize;
+use session_management_contracts::{BranchCreateError, SessionBranchCommand};
 
 mod backend;
 pub(crate) use backend::{SessionBranchPlugin, SessionBranchService};

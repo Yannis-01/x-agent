@@ -30,7 +30,7 @@ use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, Service};
 use core_contracts::sse_event::{
     EventPersistence, EventService, ReplayGate, ServerEvent, SseEventSource,
 };
-use core_services::sse_event::SseEventBusService;
+use sdk_integration_contracts::services::sse_event::SseEventBusService;
 use std::{convert::Infallible, sync::Arc};
 
 /// 组件装配参数：持久化实现与总线容量。

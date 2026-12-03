@@ -5,7 +5,7 @@ pub use retrieval_service::{MemoryService, publish_memory};
 
 use crate::SqliteMemory;
 use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, ResourceError, ServiceLookupError};
-use core_services::base::MemoryStoreService;
+use session_management_contracts::services::MemoryStoreService;
 use std::convert::Infallible;
 use thiserror::Error;
 

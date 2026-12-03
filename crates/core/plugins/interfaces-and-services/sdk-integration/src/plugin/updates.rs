@@ -12,13 +12,16 @@ use axum::{
     routing::{get, post},
 };
 use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, Service, ServiceLookupError};
-use core_contracts::updates as domain;
-use core_services::{UpdateFacade, UpdateFacadeService, edge::UpdateRoutesService};
-use core_wire::{ErrorResponse, updates as wire};
+use core_runtime_services::edge::UpdateRoutesService;
+use core_wire::ErrorResponse;
 use futures_util::{Stream, StreamExt, stream::BoxStream};
 use serde::de::DeserializeOwned;
 use std::{convert::Infallible, future::ready, io, sync::Arc};
 use tokio::sync::watch;
+use updates_and_operations_contracts::{
+    service::{UpdateFacade, UpdateFacadeService},
+    updates as domain, wire,
+};
 
 pub struct UpdateRoutesPlugin;
 

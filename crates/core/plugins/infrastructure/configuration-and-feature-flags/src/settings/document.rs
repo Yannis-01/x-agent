@@ -1,6 +1,6 @@
 //! Lossless settings-object decoding. Preserve unknown decimal values and reject ambiguous
 //! duplicate keys before the writer can lose data. Comments are removed only outside strings.
-use core_contracts::settings::{Document, SettingsError, SettingsValue};
+use configuration_and_feature_flags_contracts::settings::{Document, SettingsError, SettingsValue};
 use std::fmt;
 
 pub fn parse_flag(input: &str) -> Result<Document, SettingsError> {

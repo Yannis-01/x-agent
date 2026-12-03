@@ -1,10 +1,10 @@
 use super::{files::ArtifactFiles, worker::WorkerArtifactDriver};
 use crate::{InstalledPluginInventory, ServerState};
+use authorization_and_approval_contracts::services::GatewaySource;
 pub(crate) use codeagent_plugin_agent_runtime::v1::effects::ArtifactPlugin;
 pub(super) use codeagent_plugin_agent_runtime::v1::effects::artifact::{PERMISSION, PLUGIN_ID};
-pub use core_services::base::ArtifactGateway;
-use core_services::base::GatewaySource;
 use std::{collections::BTreeSet, fs::File, io, path::Path, sync::Arc};
+pub use tool_execution_contracts::services::ArtifactGateway;
 pub(crate) struct PreparedArtifactGateway {
     files: ArtifactFiles,
     permissions: BTreeSet<String>,
@@ -51,8 +51,9 @@ impl PreparedArtifactGateway {
                 telemetry: state.tool_telemetry_handle(),
                 files: self.files,
                 permissions: self.permissions,
-                worker: worker
-                    .map(|worker| Arc::new(worker) as Arc<dyn core_services::base::ArtifactWorker>),
+                worker: worker.map(|worker| {
+                    Arc::new(worker) as Arc<dyn tool_execution_contracts::services::ArtifactWorker>
+                }),
                 instance_lock: self.instance_lock,
             },
         )

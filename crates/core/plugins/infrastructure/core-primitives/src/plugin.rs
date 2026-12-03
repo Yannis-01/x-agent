@@ -3,7 +3,7 @@ use agent_runtime_activity::DetachedWrites;
 use cordis_plugin_sdk::{
     GenerationCancellation, InjectSpec, Plugin, PluginRunContext, ResourceError, Service,
 };
-use core_services::{CorePrimitivesBackend, CorePrimitivesService};
+use core_runtime_services::{CorePrimitivesBackend, CorePrimitivesService};
 use std::{convert::Infallible, sync::Arc};
 pub struct CorePrimitivesPlugin;
 struct ScopedPrimitives {

@@ -1,4 +1,5 @@
-use core_contracts::{ModelAdapter, ModelProviderInfo, ModelRef};
+use core_contracts::ModelRef;
+use core_contracts::{ModelAdapter, ModelProviderInfo};
 use serde::Deserialize;
 use std::{collections::BTreeMap, env, fs, io, iter, path::Path, sync::Arc};
 use zeroize::Zeroizing;

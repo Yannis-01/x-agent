@@ -86,7 +86,7 @@ fn config() -> WorkerRpcConfig {
 #[tokio::test]
 async fn retirement_cancels_outbound_handshake_and_closes_cached_connections() {
     use codeagent_plugin_sandbox_isolation::worker_host::rpc::LocalWorkerHost;
-    use core_services::worker_host::{RemoteConnectMode, RemoteError};
+    use core_runtime_services::worker_host::{RemoteConnectMode, RemoteError};
     use std::{future::pending, time::Duration};
     let runtime = Runtime::new(tokio::runtime::Handle::current());
     let ctx = runtime.context();

@@ -9,7 +9,8 @@ use codeagent_plugin_cac_llm::{CatalogConfig, CatalogPlugin, ProviderRegistratio
 use codeagent_plugin_model_providers::LoopbackModelProvider;
 use codeagent_plugin_model_selection::{ModelSelectionPlugin, SelectionConfig};
 use codeagent_plugin_session_management::storage::SqliteStore;
-use core_services::base::{ModelCatalogService, ModelSelector};
+use model_access_contracts::services::ModelCatalogService;
+use model_selection_contracts::services::ModelSelector;
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use tower::ServiceExt;

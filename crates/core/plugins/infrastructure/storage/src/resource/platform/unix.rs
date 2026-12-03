@@ -88,6 +88,11 @@ impl Directory {
         Ok(info)
     }
 
+    /// 本地 POSIX 文件名没有短文件名别名；目标名称原样使用。
+    pub(super) fn long_name(&self, _: &OsStr) -> Result<Option<OsString>, StorageError> {
+        Ok(None)
+    }
+
     pub(super) fn check_sqlite_name(&self, name: &OsStr) -> Result<(), StorageError> {
         // 关闭指向同一 inode 的其他文件描述符，可能释放本进程的
         // SQLite POSIX 锁。因此这里只检查目录项，不打开文件。

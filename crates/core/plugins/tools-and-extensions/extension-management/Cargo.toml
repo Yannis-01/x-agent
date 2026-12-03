@@ -22,7 +22,7 @@
 "path" = "../../../../common/runtime-health"
 
 [ "dependencies"."core-contracts" ]
-"path" = "../../../contracts/core-contracts"
+"workspace" = true
 
 [ "dependencies"."ed25519-dalek" ]
 "version" = "2.2"
@@ -83,3 +83,9 @@
 [ "dev-dependencies"."tokio" ]
 "version" = "1"
 "features" = ["macros", "rt"]
+
+[ "dependencies"."core-plugin-catalog" ]
+"path" = "../../../../../crates/core/contracts/core-plugin-catalog"
+
+[ "dependencies"."plugin-framework-contracts" ]
+"workspace" = true

@@ -1,7 +1,7 @@
 use super::{io_error, text};
 #[cfg(unix)]
-use core_contracts::fs::FsVersion;
-use core_contracts::fs::{FsEntryType, FsError, FsErrorCode, FsStat, FsTarget, FsTargetKey};
+use fs_contracts::fs::FsVersion;
+use fs_contracts::fs::{FsEntryType, FsError, FsErrorCode, FsStat, FsTarget, FsTargetKey};
 use std::{
     ffi::OsString,
     fs::{self, File},

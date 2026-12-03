@@ -151,7 +151,7 @@ impl<P: KernelModelProvider, G: KernelTextGateway> TurnScheduler<P, G> {
 
 pub(crate) async fn run_model_catalog<G: KernelTextGateway>(
     state: ServerState,
-    catalog: Arc<core_services::base::LlmRuntime>,
+    catalog: Arc<model_access_contracts::services::LlmRuntime>,
     gateway: G,
     settings: SchedulerSettings,
     checkpoint_key: Option<CheckpointSealKey>,
@@ -390,9 +390,9 @@ impl WorkSet {
                             &error,
                             TurnRunnerError::PinnedRouteUnavailable
                                 | TurnRunnerError::CheckpointStorage(
-                                    core_contracts::RuntimeApprovalStoreError::Unavailable
-                                        | core_contracts::RuntimeApprovalStoreError::WriteContention
-                                        | core_contracts::RuntimeApprovalStoreError::OutcomeUnknown
+                                    authorization_and_approval_contracts::RuntimeApprovalStoreError::Unavailable
+                                        | authorization_and_approval_contracts::RuntimeApprovalStoreError::WriteContention
+                                        | authorization_and_approval_contracts::RuntimeApprovalStoreError::OutcomeUnknown
                                 )
                                 | TurnRunnerError::Storage(
                                     StorageError::Sqlite(_) | StorageError::Conflict(_)

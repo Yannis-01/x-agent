@@ -1,7 +1,7 @@
 use codeagent_plugin_observability_service::{Factory, StorageTelemetryPlugin};
 use cordis_plugin_sdk::Runtime;
 use core_contracts::WriteTransactionOutcome;
-use core_services::{StorageTelemetryService, WriteTelemetrySink};
+use observability_service_contracts::services::{StorageTelemetryService, WriteTelemetrySink};
 use std::{
     sync::{
         Arc,

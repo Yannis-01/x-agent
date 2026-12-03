@@ -1,6 +1,6 @@
 mod transport;
 use agent_runtime_activity::DetachedWrites;
-use core_services::edge::{EdgeBackend, EdgeService};
+use core_runtime_services::edge::{EdgeBackend, EdgeService};
 use futures_util::future::BoxFuture;
 // 对消费端公开 HTTP、WebSocket 与 SSE 的接入插件。
 
@@ -107,14 +107,16 @@ async fn admit_request(
     } else {
         request
             .extensions_mut()
-            .insert(core_services::edge::UpgradeOwner(Arc::new(edge.clone())));
+            .insert(core_runtime_services::edge::UpgradeOwner(Arc::new(
+                edge.clone(),
+            )));
         request.extensions_mut().insert(edge.generation);
         request.extensions_mut().insert(edge.activity);
         let response = next.run(request).await;
         if response.status() == StatusCode::SWITCHING_PROTOCOLS
             && response
                 .extensions()
-                .get::<core_services::edge::ManagedUpgrade>()
+                .get::<core_runtime_services::edge::ManagedUpgrade>()
                 .is_none()
         {
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
@@ -137,7 +139,7 @@ impl EdgeBackend for ManagedEdge {
     }
 }
 
-impl core_services::edge::UpgradeLifecycle for ManagedEdge {
+impl core_runtime_services::edge::UpgradeLifecycle for ManagedEdge {
     fn run(&self, handler: BoxFuture<'static, ()>) -> BoxFuture<'static, ()> {
         let generation = self.generation.clone();
         let operations = self.activity.clone();

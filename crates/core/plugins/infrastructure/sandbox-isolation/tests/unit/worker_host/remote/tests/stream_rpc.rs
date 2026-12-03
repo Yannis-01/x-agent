@@ -477,7 +477,7 @@ async fn manual_worker_health_never_consumes_or_repairs_the_business_breaker() {
 async fn host_retirement_sends_cancel_and_receives_ack_before_closing_outbound_io() {
     use crate::worker_host::WorkerHostPlugin;
     use cordis_plugin_sdk::{PreparedPlugin, Runtime};
-    use core_services::worker_host::{RemoteConnectMode, WorkerHostService};
+    use core_runtime_services::worker_host::{RemoteConnectMode, WorkerHostService};
     let runtime = Runtime::new(tokio::runtime::Handle::current());
     let ctx = runtime.context();
     let fiber = ctx

@@ -373,7 +373,7 @@ async fn retiring_edge_leaves_an_independent_http_route_on_the_same_listener() {
     use codeagent_plugin_http_server::HttpServerPlugin;
     use codeagent_plugin_sdk_integration::edge::EdgePlugin;
     use cordis_rs::Runtime;
-    use core_services::{edge::EdgeService, http_server::HttpServerService};
+    use core_runtime_services::{edge::EdgeService, http_server::HttpServerService};
 
     let runtime = Runtime::new(tokio::runtime::Handle::current());
     let ctx = runtime.context();

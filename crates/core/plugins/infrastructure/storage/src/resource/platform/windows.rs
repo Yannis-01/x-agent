@@ -15,8 +15,8 @@ use windows_sys::Win32::{
         FILE_CASE_SENSITIVE_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
         FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
         FileCaseSensitiveInfo, GetDriveTypeW, GetFileInformationByHandle,
-        GetFileInformationByHandleEx, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
-        MoveFileExW,
+        GetFileInformationByHandleEx, GetFinalPathNameByHandleW, MOVEFILE_REPLACE_EXISTING,
+        MOVEFILE_WRITE_THROUGH, MoveFileExW,
     },
     UI::WindowsAndMessaging::CharUpperBuffW,
 };
@@ -93,6 +93,43 @@ impl Directory {
 
     pub(super) fn id(&self) -> (u64, u64) {
         self.id
+    }
+
+    /// 已存在的目标按句柄取磁盘上的长文件名，使 8.3 短文件名等别名
+    /// 与长文件名归并；目标尚不存在时返回 None。
+    pub(super) fn long_name(&self, name: &OsStr) -> Result<Option<OsString>, StorageError> {
+        let file = match self.open_file(name, Access::Read) {
+            Ok(file) => file,
+            Err(StorageError::FileNotFound) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let mut buffer = vec![0_u16; 512];
+        // SAFETY: 句柄有效；缓冲区长度与传入的大小一致，并在调用期间保持可写。
+        let written = unsafe {
+            GetFinalPathNameByHandleW(
+                file.as_raw_handle(),
+                buffer.as_mut_ptr(),
+                buffer.len() as u32,
+                0,
+            )
+        } as usize;
+        if written == 0 {
+            return Err(unknown(StorageStage::Open, io::Error::last_os_error()));
+        }
+        if written > buffer.len() {
+            return Err(invalid_path());
+        }
+        let final_path = PathBuf::from(OsString::from_wide(&buffer[..written]));
+        if !final_path
+            .parent()
+            .is_some_and(|parent| same_path(parent, &self.path))
+        {
+            return Err(StorageError::Conflict(
+                "storage target identity changed".into(),
+            ));
+        }
+        let long = final_path.file_name().ok_or_else(invalid_path)?.to_owned();
+        Ok((long != name).then_some(long))
     }
 
     pub(super) fn key_name(&self, name: &OsStr) -> Result<OsString, StorageError> {
@@ -234,6 +271,11 @@ fn info(file: &File, directory: bool) -> Result<BY_HANDLE_FILE_INFORMATION, Stor
         return Err(invalid_path());
     }
     Ok(information)
+}
+
+fn same_path(left: &Path, right: &Path) -> bool {
+    left.to_string_lossy()
+        .eq_ignore_ascii_case(&right.to_string_lossy())
 }
 
 fn file_id(info: BY_HANDLE_FILE_INFORMATION) -> (u64, u64) {

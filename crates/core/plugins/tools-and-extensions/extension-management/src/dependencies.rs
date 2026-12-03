@@ -4,7 +4,7 @@ use crate::{PluginManifest, ServiceRequirement, version_range::parse_range};
 use semver::Version;
 use std::collections::{BTreeMap, BTreeSet};
 
-pub use core_contracts::plugin_management::{
+pub use plugin_framework_contracts::plugin_management::{
     DependencyError, LoadPlan, LoadRequest, PluginIdentity, PluginLoad, ServiceBinding, ServiceGap,
     ServiceSource,
 };

@@ -25,7 +25,7 @@ pub use windows_files::WindowsAttachmentFiles;
 #[cfg(windows)]
 pub use windows_files::{ArtifactDirectory, create_private_managed_directory};
 
-pub use core_contracts::artifact::ArtifactPublicationError;
+pub use tool_execution_contracts::artifact::ArtifactPublicationError;
 
 // 常规认领、恢复和完成共用真实引用与路径边界。历史引用可包含平台特有的别名，
 // 缺少可信的目录解析时，只在全库引用均为规范格式后才允许回收。

@@ -15,10 +15,10 @@
 [ "dependencies" ]
 
 [ "dependencies"."core-contracts" ]
-"path" = "../../../contracts/core-contracts"
+"workspace" = true
 
-[ "dependencies"."core-services" ]
-"path" = "../../../contracts/core-services"
+[ "dependencies"."authorization-and-approval-contracts" ]
+"workspace" = true
 
 [ "dependencies"."tokio" ]
 "version" = "1"
@@ -40,3 +40,6 @@
 "features" = ["rt", "macros", "time"]
 
 [ "build-dependencies" ]
+
+[ "dependencies"."core-plugin-catalog" ]
+"path" = "../../../../../crates/core/contracts/core-plugin-catalog"

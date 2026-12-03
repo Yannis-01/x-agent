@@ -3,11 +3,10 @@
 use crate::v1::effects::artifact::{
     ArtifactContext, ArtifactRuntime, ManagedArtifactApi, ManagedArtifactGateway,
 };
+use authorization_and_approval_contracts::services::PolicyService;
 use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, Service};
-use core_services::base::{
-    ArtifactFiles, ArtifactGateway, ArtifactWorker, EffectLedgerService, PolicyService,
-    ToolTelemetryService,
-};
+use observability_service_contracts::services::ToolTelemetryService;
+use session_management_contracts::services::EffectLedgerService;
 use std::{
     collections::BTreeSet,
     convert::Infallible,
@@ -16,9 +15,10 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
+use tool_execution_contracts::services::{ArtifactFiles, ArtifactGateway, ArtifactWorker};
 
 pub struct ArtifactPluginConfig {
-    pub expected_policy: core_services::base::GatewaySourceId,
+    pub expected_policy: authorization_and_approval_contracts::services::GatewaySourceId,
     pub telemetry: Option<Arc<ToolTelemetryService>>,
     pub files: ArtifactFiles,
     pub permissions: BTreeSet<String>,

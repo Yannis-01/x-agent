@@ -16,8 +16,7 @@ agent-plugin-http = { path = "../../../../common/plugin-http" }
 agent-runtime-activity = { path = "../../../../common/runtime-activity" }
 axum = "0.8"
 cordis-plugin-sdk.workspace = true
-core-contracts = { path = "../../../contracts/core-contracts" }
-core-services = { path = "../../../contracts/core-services" }
+core-contracts = { workspace = true }
 futures-util = "0.3"
 matchit = "=0.8.4"
 socket2 = "0.6"
@@ -27,3 +26,9 @@ tower = { version = "0.5", features = ["util"] }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["time"] }
+
+[ "dependencies"."core-plugin-catalog" ]
+"path" = "../../../../../crates/core/contracts/core-plugin-catalog"
+
+[ "dependencies"."core-runtime-services" ]
+"path" = "../../../contracts/core-runtime-services"

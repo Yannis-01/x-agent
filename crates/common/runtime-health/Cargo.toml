@@ -8,4 +8,4 @@
 [ "dependencies" ]
 
 [ "dependencies"."core-contracts" ]
-"path" = "../../core/contracts/core-contracts"
+"workspace" = true

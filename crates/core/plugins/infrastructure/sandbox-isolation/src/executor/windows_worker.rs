@@ -8,7 +8,7 @@ use self::{
     security::{AccessPolicy, AppContainerProfile, ContainerSid, current_user, local_app_data},
 };
 use crate::executor::worker_termination::TerminationReport;
-use core_services::worker_host::rpc::LocalWorkerIo;
+use core_runtime_services::worker_host::rpc::LocalWorkerIo;
 use std::{
     fs::{self, OpenOptions},
     io::{self, Write},
@@ -76,7 +76,7 @@ impl PreparedWorker {
     pub(super) fn start<Permit>(
         root: &Path,
         artifact: &[u8],
-        identity: &core_services::worker_host::rpc::WorkerRpcConfig,
+        identity: &core_runtime_services::worker_host::rpc::WorkerRpcConfig,
         memory_limit: u64,
         enable_invocation: bool,
         acquire_creation_permit: impl FnOnce() -> io::Result<Permit>,

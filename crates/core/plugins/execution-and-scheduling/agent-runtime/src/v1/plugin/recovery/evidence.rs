@@ -1,13 +1,13 @@
-use core_services::base::RecoveryEvidenceServiceBackend;
-pub use core_services::base::{RecoveryEvidenceService, RecoveryServiceError};
+use agent_runtime_contracts::services::RecoveryEvidenceServiceBackend;
+pub use agent_runtime_contracts::services::{RecoveryEvidenceService, RecoveryServiceError};
 // 为维护模式和正常运行提供同一套只读恢复扫描。
 
 use crate::v1::recovery::{RecoveryError, RecoveryPluginError};
-use cordis_plugin_sdk::{GenerationCancellation, InjectSpec, Plugin, PluginRunContext, Service};
-use core_contracts::recovery::{
+use agent_runtime_contracts::recovery::{
     RecoveryEvidence, RecoveryReport, RecoveryStore, RecoveryStoreError,
 };
-use core_services::base::RecoveryStoreService as StoreService;
+use agent_runtime_contracts::services::RecoveryStoreService as StoreService;
+use cordis_plugin_sdk::{GenerationCancellation, InjectSpec, Plugin, PluginRunContext, Service};
 use std::{
     convert::Infallible,
     sync::{Arc, Weak},

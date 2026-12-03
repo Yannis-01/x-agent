@@ -1,9 +1,9 @@
 //! 模型凭据选版必须与 Turn 接纳和审计共用 SQLite 事务边界。
 
+use agent_runtime_contracts::{TurnProviderVerificationError, TurnProviderVerifier};
 use codeagent_plugin_session_management::storage::{
     MessageTurnAdmission, ModelCredentialRotation, SqliteStore, TurnVersion,
 };
-use core_contracts::{TurnProviderVerificationError, TurnProviderVerifier};
 
 const SCOPE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const LINK: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";

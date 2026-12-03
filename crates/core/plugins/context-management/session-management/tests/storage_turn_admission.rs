@@ -1,9 +1,9 @@
-use codeagent_plugin_session_management::storage::{SqliteStore, StorageError};
-use core_contracts::{
-    AdmissionModel, AdmissionProvider, AdmissionVersion, SubmitTurn, TurnAdmissionError,
-    TurnAdmissionPlan, TurnAdmissionRequest, TurnAdmissionScope, TurnAdmissionStore,
-    TurnAdmissionWrite, TurnState, model::ModelRef,
+use agent_runtime_contracts::{
+    AdmissionModel, AdmissionProvider, AdmissionVersion, TurnAdmissionError, TurnAdmissionPlan,
+    TurnAdmissionRequest, TurnAdmissionScope, TurnAdmissionStore, TurnAdmissionWrite,
 };
+use codeagent_plugin_session_management::storage::{SqliteStore, StorageError};
+use core_contracts::{SubmitTurn, TurnState, model::ModelRef};
 
 fn submission(session: &str, request: &str, key: &str) -> SubmitTurn {
     let mut value = SubmitTurn::new(request.into(), key.into(), session.into(), "hello".into());

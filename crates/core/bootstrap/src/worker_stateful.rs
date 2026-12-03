@@ -6,7 +6,7 @@ use codeagent_plugin_session_management::storage::{
     PluginStateCall, PluginStateCallPlan, PluginStatePin, SqliteStore, StorageError,
 };
 use core_contracts::{CallContext, ErrorCategory};
-use core_services::worker_host::remote::StatefulTextSnapshot;
+use core_runtime_services::worker_host::remote::StatefulTextSnapshot;
 use external_wire::worker::InvokeRequest;
 use sha2::{Digest, Sha256};
 use std::sync::Arc;

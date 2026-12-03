@@ -2,14 +2,15 @@ use codeagent_plugin_local_subprocess_executor::{
     LocalSubprocessHost, LocalSubprocessHostConfig, LocalSubprocessHostPhase,
     LocalSubprocessRangePhase, LocalSubprocessShutdownError,
 };
-use core_contracts::{
-    CancellationToken, SubprocessEnvironment, SubprocessError, SubprocessExecutor,
-    SubprocessOutputMode, SubprocessSpec, SubprocessStdin,
-};
+use core_contracts::CancellationToken;
 use std::{
     num::NonZeroUsize,
     path::{Path, PathBuf},
     time::Duration,
+};
+use subprocess_contracts::{
+    SubprocessEnvironment, SubprocessError, SubprocessExecutor, SubprocessOutputMode,
+    SubprocessSpec, SubprocessStdin,
 };
 
 #[path = "support/host.rs"]

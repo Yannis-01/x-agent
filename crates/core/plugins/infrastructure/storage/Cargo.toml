@@ -11,8 +11,7 @@ logical_plugins = ["storage"]
 [dependencies]
 agent-runtime-activity = { path = "../../../../common/runtime-activity" }
 cordis-plugin-sdk.workspace = true
-core-contracts = { path = "../../../contracts/core-contracts" }
-core-services = { path = "../../../contracts/core-services" }
+core-contracts = { workspace = true }
 getrandom = "0.4"
 rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
@@ -31,3 +30,9 @@ libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_UI_WindowsAndMessaging"] }
+
+[ "dependencies"."core-plugin-catalog" ]
+"path" = "../../../../../crates/core/contracts/core-plugin-catalog"
+
+[ "dependencies"."storage-contracts" ]
+"workspace" = true
