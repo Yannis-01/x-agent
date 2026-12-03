@@ -87,7 +87,8 @@ impl<H: LoginCommandHost> PlatformLoginCommands<H> {
             allow_offline: matches!(command, Command::Status | Command::Logout),
         };
         let (endpoint, mount) = self.host.open(root, options).await?;
-        let result = execute(command, &endpoint, self.interrupted.clone()).await;
+        // Finish using the endpoint before shutdown waits for its clients to disconnect.
+        let result = execute(command, endpoint, self.interrupted.clone()).await;
         let closed = mount.close().await;
         let result = result?;
         closed?;
@@ -156,11 +157,11 @@ impl Invocation {
 
 async fn execute(
     command: Command,
-    login: &impl PlatformLoginCommandEndpoint,
+    login: impl PlatformLoginCommandEndpoint,
     interrupted: watch::Receiver<bool>,
 ) -> io::Result<CommandResult> {
     match command {
-        Command::Login => await_login(login, interrupted).await,
+        Command::Login => await_login(&login, interrupted).await,
         Command::Status => {
             let Response::Status(status) = login
                 .request(Request::Status)

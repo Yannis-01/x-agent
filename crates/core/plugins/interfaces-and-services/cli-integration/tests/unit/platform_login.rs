@@ -141,42 +141,58 @@ async fn ut_cancel_interrupt_reports_an_unknown_outcome_after_the_grace() {
 /// UT for the CLI command's ownership of a mounted login endpoint.
 ///
 /// # Brief
-/// Drive both command paths through the registered backend interface: a failing login
-/// must still release its mount, and a successful offline status must surface a shutdown error.
+/// Drive both command paths through the registered backend interface. A failing login
+/// and a successful offline status both release the event sender before the mount shuts down.
+/// Preserve the command error when shutdown also fails.
 #[tokio::test]
 async fn ut_commands_close_the_mount_and_preserve_the_first_error() {
     use cordis_plugin_sdk::Runtime;
     use identity_and_credentials_contracts::platform_login::LoginStatus;
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, mpsc};
 
-    #[derive(Clone, Default)]
+    #[derive(Default)]
     struct Host(Arc<AtomicUsize>);
+    struct Mount {
+        closes: Arc<AtomicUsize>,
+        requests: mpsc::Receiver<()>,
+    }
     struct Endpoint {
+        _sender: mpsc::Sender<()>,
         offline: bool,
     }
 
     impl LoginCommandHost for Host {
-        type Mount = Self;
+        type Mount = Mount;
         type Endpoint = Endpoint;
 
         async fn open(
             &self,
             _: &Context,
             options: LoginMountOptions,
-        ) -> io::Result<(Endpoint, Self)> {
+        ) -> io::Result<(Endpoint, Mount)> {
+            let (sender, requests) = mpsc::channel();
             Ok((
                 Endpoint {
+                    _sender: sender,
                     offline: options.allow_offline,
                 },
-                self.clone(),
+                Mount {
+                    closes: self.0.clone(),
+                    requests,
+                },
             ))
         }
     }
 
-    impl LoginCommandMount for Host {
+    impl LoginCommandMount for Mount {
         async fn close(self) -> io::Result<()> {
-            self.0.fetch_add(1, Ordering::Relaxed);
+            assert_eq!(
+                self.requests.try_recv(),
+                Err(mpsc::TryRecvError::Disconnected),
+                "the CLI still holds the event sender during plugin shutdown"
+            );
+            self.closes.fetch_add(1, Ordering::Relaxed);
             Err(io::Error::other("failed to close the fixture"))
         }
     }
