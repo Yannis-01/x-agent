@@ -1,0 +1,93 @@
+//! `context` 的 Cordis 适配入口：把 Context 绑定进 `ContextService` 并发布到运行代次。
+//!
+//! 服务类型由共享契约层 `core-services` 定义，本 crate 只负责生命周期：
+//! `prepare` 生成运行输入 → `inject` 声明服务依赖 → `apply` 注册会话事件监听、提供服务实例；
+//! 调用方只依赖 `core-services` 即可按 `ContextService::NAME` 解析，不需要依赖本插件。
+
+use std::convert::Infallible;
+use std::sync::Arc;
+
+use context_management_contracts::session_management::service::context::{
+    ContextPromptService, ContextService,
+};
+use context_management_contracts::session_management::service::session::{
+    SessionCreatedEvent, SessionService, SessionStateRestoredEvent,
+};
+use cordis_plugin_sdk::{
+    InjectSpec, Listener, ListenerOptions, Plugin, PluginRunContext, ResourceError, Service,
+    ServiceLookupError,
+};
+
+use crate::codeagent::context::Context;
+
+/// `ContextPlugin` 挂载失败的原因：依赖服务不可用，或 `ContextService` / 监听注册被拒。
+#[derive(Debug, thiserror::Error)]
+pub enum ContextPluginError {
+    #[error("context dependency unavailable")]
+    Lookup(#[from] ServiceLookupError),
+    #[error("cannot register context service")]
+    Registration(#[from] ResourceError),
+}
+
+/// 挂载 `ContextService` 的 Cordis 插件。
+pub struct ContextPlugin;
+
+impl Plugin for ContextPlugin {
+    type Config = ();
+    type Input = ();
+    type PrepareError = Infallible;
+    type ApplyError = ContextPluginError;
+
+    fn name(&self) -> &str {
+        ContextService::NAME
+    }
+
+    fn prepare(&self, (): Self::Config) -> Result<Self::Input, Self::PrepareError> {
+        Ok(())
+    }
+
+    fn inject(&self, (): &Self::Input) -> InjectSpec {
+        InjectSpec::none()
+            .require::<SessionService>()
+            .require::<ContextPromptService>()
+    }
+
+    async fn apply(
+        &self,
+        context: PluginRunContext,
+        (): &Self::Input,
+    ) -> Result<(), Self::ApplyError> {
+        let session = context.service_snapshot::<SessionService>()?;
+        let prompt = context.service_snapshot::<ContextPromptService>()?;
+        let run = context.clone();
+        let api = Arc::new(Context::new(session, prompt, run));
+        register_recovery(&context, &api)?;
+        context.provide(Arc::new(ContextService {
+            api: Box::new((*api).clone()),
+        }))?;
+        Ok(())
+    }
+}
+
+/// 订阅会话创建/恢复事件补登记上下文句柄：插件重启后存活会话不会再走
+/// `create_session_context`，只有事件能告诉本插件这些会话应当可读。
+/// 事件来自其他插件，按全局监听注册；登记失败不阻断会话事件发布方。
+fn register_recovery(context: &PluginRunContext, api: &Arc<Context>) -> Result<(), ResourceError> {
+    context.on(Listener::<SessionCreatedEvent>::observer({
+        let api = Arc::clone(api);
+        move |_, payload| {
+            api.register_session(&payload.session_id);
+            async { Ok(()) }
+        }
+    })
+    .options(ListenerOptions::global()))?;
+    context.on(Listener::<SessionStateRestoredEvent>::observer({
+        let api = Arc::clone(api);
+        move |_, payload| {
+            api.register_session(&payload.session_id);
+            async { Ok(()) }
+        }
+    })
+    .options(ListenerOptions::global()))?;
+    Ok(())
+}

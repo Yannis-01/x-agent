@@ -1,11 +1,11 @@
 //! 按已提交的完成事实读取助手正文。
 
 use crate::storage::{SqliteStore, StorageError, StorageResult};
+use context_management_contracts::{SessionMessageQuery, SessionMessageReader};
 use rusqlite::{OptionalExtension, params};
-use session_management_contracts::{SessionMessageQuery, SessionMessageReader};
 use std::io;
 
-pub use session_management_contracts::CompletedSessionMessage as CompletedOutput;
+pub use context_management_contracts::CompletedSessionMessage as CompletedOutput;
 
 impl SqliteStore {
     /// 消息、Turn、分支及其完成事实必须绑定同一会话。

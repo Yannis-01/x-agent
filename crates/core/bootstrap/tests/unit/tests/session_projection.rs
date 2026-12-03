@@ -3,12 +3,12 @@
 use super::*;
 use crate::device_credentials::TokenScope;
 use crate::session_projection::{SessionProjectionPlugin, SessionProjectionService};
-use cordis_rs::{PreparedPlugin, Runtime};
-use core_contracts::SessionRecovery;
-use session_management_contracts::{
+use context_management_contracts::{
     SessionBranchCatalog, SessionBranchEntry, SessionProjection, SessionProjectionError,
     SessionProjectionReader, SessionProjectionSnapshot,
 };
+use cordis_rs::{PreparedPlugin, Runtime};
+use core_contracts::SessionRecovery;
 use std::{
     sync::{
         Arc,

@@ -174,19 +174,19 @@ async fn prompt_async_starts_a_loop_and_returns_a_receipt() {
 #[tokio::test]
 async fn prompt_async_rejects_recovery_isolated_sessions() {
     struct RecoveryProjection;
-    impl session_management_contracts::SessionProjectionReader for RecoveryProjection {
+    impl context_management_contracts::SessionProjectionReader for RecoveryProjection {
         fn session_visible(
             &self,
             _: &str,
             _: Option<&str>,
-        ) -> Result<bool, session_management_contracts::SessionProjectionError> {
+        ) -> Result<bool, context_management_contracts::SessionProjectionError> {
             Ok(true)
         }
         fn turn_owned(
             &self,
             _: &str,
             _: &str,
-        ) -> Result<bool, session_management_contracts::SessionProjectionError> {
+        ) -> Result<bool, context_management_contracts::SessionProjectionError> {
             Ok(true)
         }
         fn read_session_projection(
@@ -195,10 +195,10 @@ async fn prompt_async_rejects_recovery_isolated_sessions() {
             _: Option<&str>,
             _: &str,
         ) -> Result<
-            Option<session_management_contracts::SessionProjection>,
-            session_management_contracts::SessionProjectionError,
+            Option<context_management_contracts::SessionProjection>,
+            context_management_contracts::SessionProjectionError,
         > {
-            Ok(Some(session_management_contracts::SessionProjection {
+            Ok(Some(context_management_contracts::SessionProjection {
                 session_id: session_id.to_owned(),
                 owner_id: "local-user".to_owned(),
                 state: "RecoveryError".to_owned(),
@@ -213,7 +213,7 @@ async fn prompt_async_rejects_recovery_isolated_sessions() {
 
     let mut state = ServerState::with_auth_token(TOKEN);
     state.bind_session_projection(Arc::new(
-        session_management_contracts::services::SessionProjectionService::new(Arc::new(
+        context_management_contracts::services::SessionProjectionService::new(Arc::new(
             RecoveryProjection,
         )),
     ));

@@ -3,9 +3,9 @@
 use crate::storage::{
     SqliteStore, StorageError, StorageResult, session_model_selection::save_selection,
 };
+use context_management_contracts::{SessionCreateCommand, SessionCreateError, SessionCreator};
 use core_contracts::ModelRef;
 use rusqlite::{OptionalExtension, Transaction, params};
-use session_management_contracts::{SessionCreateCommand, SessionCreateError, SessionCreator};
 
 pub(super) const LOCAL_OWNER: &str = "local-user";
 const LOCAL_WORKSPACE: &str = "workspace-local";

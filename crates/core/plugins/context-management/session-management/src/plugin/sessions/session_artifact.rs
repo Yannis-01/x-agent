@@ -1,8 +1,8 @@
-use session_management_contracts::{
+use context_management_contracts::{
     ArtifactReadError, SessionArtifactEvidence, SessionArtifactReader, SessionArtifactScope,
 };
 
-use session_management_contracts::services::SessionArtifactService;
+use context_management_contracts::services::SessionArtifactService;
 
 use cordis_plugin_sdk::{
     GenerationCancellation, InjectSpec, Plugin, PluginRunContext, ResourceError, Service,
@@ -55,7 +55,7 @@ impl SessionArtifactReader for ManagedSessionArtifact {
     }
 }
 
-impl session_management_contracts::services::SessionArtifactBackend for ManagedSessionArtifact {
+impl context_management_contracts::services::SessionArtifactBackend for ManagedSessionArtifact {
     fn is_active(&self) -> bool {
         self.is_active()
     }
