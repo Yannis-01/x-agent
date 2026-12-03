@@ -1,4 +1,5 @@
 use super::*;
+use codeagent_plugin_session_management::ContextServiceSnapshot;
 
 #[tokio::test]
 async fn register_static_section_rejects_blank_and_duplicate_names() {
@@ -72,11 +73,8 @@ async fn static_sections_are_request_scoped_while_dynamic_is_persisted() {
 
 #[tokio::test]
 async fn static_sections_are_truncated_from_tail_when_over_limit() {
-    let harness = harness(false).await;
-    let session = SessionId::from("s");
-    harness.fake.register(&session);
-    let _meter = mount_meter(
-        &harness.root,
+    let harness = harness_with_meter(
+        false,
         FakeMeter {
             per_message_tokens: 30_000,
             window: Some(100_000),
@@ -84,6 +82,8 @@ async fn static_sections_are_truncated_from_tail_when_over_limit() {
         },
     )
     .await;
+    let session = SessionId::from("s");
+    harness.fake.register(&session);
     harness
         .attachments
         .register_static_section("first", static_section("first"))
@@ -243,7 +243,9 @@ async fn session_restored_event_does_not_write_static_sections() {
         .await
         .unwrap();
     root.plugin(ContextAttachmentsPlugin, ()).await.unwrap();
-    let service = root.lookup_service::<ContextAttachmentsService>().unwrap();
+    let service = root
+        .service_snapshot::<ContextAttachmentsService>()
+        .unwrap();
     service
         .api
         .register_static_section("files", static_section("static"))

@@ -3,11 +3,11 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Instant;
 
 use context_management_contracts::BoxFuture;
+use context_management_contracts::context::service::ContextService;
+use context_management_contracts::pending_deps::QuerySource;
 use context_management_contracts::session_management::compact::{
     CompactApi, CompactEngine, CompactError, CompactRequest, CompactionCommitted, CompactionFailure,
 };
-use context_management_contracts::session_management::pending_deps::QuerySource;
-use context_management_contracts::session_management::service::context::ContextService;
 use cordis_plugin_sdk::PluginRunContext;
 use core_contracts::{CancellationToken, SessionId};
 use tracing::Instrument;
@@ -125,7 +125,7 @@ impl Compact {
         let context_started = Instant::now();
         let context_service = self
             .run
-            .lookup_service::<ContextService>()
+            .service_snapshot::<ContextService>()
             .map_err(|error| {
                 tracing::warn!(target: LOG_TARGET, "compaction_context_service_unavailable");
                 CompactError::Engine(format!("context service unavailable: {error}"))

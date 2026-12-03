@@ -85,32 +85,11 @@ impl<P: KernelModelProvider> KernelModelProvider for ObservedProvider<'_, P> {
         &self,
         request: KernelModelRequest<'_>,
         mut context: CallContext,
-    ) -> Result<ModelReply, ErrorCategory> {
-        let sample = StreamSample::start(&mut context);
-        let result = observe(
-            Component::Model,
-            self.0.complete(request, context),
-            |result| match result {
-                Ok(_) => "completed",
-                Err(category) => category.code(),
-            },
-        )
-        .await;
-        if let (Some(sample), Ok(reply)) = (sample, &result) {
-            sample.complete(reply.usage.output_tokens);
-        }
-        result
-    }
-
-    async fn complete_measured(
-        &self,
-        request: KernelModelRequest<'_>,
-        mut context: CallContext,
     ) -> Result<ModelReply, ModelFailure> {
         let sample = StreamSample::start(&mut context);
         let result = observe(
             Component::Model,
-            self.0.complete_measured(request, context),
+            self.0.complete(request, context),
             |result| match result {
                 Ok(_) => "completed",
                 Err(failure) => failure.category.code(),

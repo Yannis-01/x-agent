@@ -3,7 +3,7 @@
 use crate::{
     bearer_header,
     protocol::{
-        self, HttpsModelProtocol,
+        self, HttpsCodec, HttpsCodecRegistry, HttpsModelProtocol,
         streaming::{SseTimers, UsageMode},
     },
     transport,
@@ -11,8 +11,9 @@ use crate::{
 use bytes::Bytes;
 use core_contracts::{
     CallContext, CustomModelGateway, ErrorCategory, KernelModelProvider, KernelModelRequest,
-    ModelAdapter, ModelAdapterIdentity, ModelChunk, ModelChunkStream, ModelFailure,
-    ModelFailureDetail, ModelListFuture, ModelReply, TextOperation, TextProviderIdentity,
+    Modality, ModelAdapter, ModelAdapterIdentity, ModelCapabilities, ModelChunk, ModelChunkStream,
+    ModelFailure, ModelFailureDetail, ModelListFuture, ModelReply, TextOperation,
+    TextProviderIdentity,
 };
 use futures_util::{StreamExt, stream};
 use http::{HeaderMap, HeaderValue, Request, StatusCode, Uri, header};
@@ -32,6 +33,8 @@ use std::{
     time::{Duration, SystemTime},
 };
 use tool_execution_contracts::services::TextToolCatalog;
+
+mod native;
 
 const JSON: &str = "application/json";
 const EVENT_STREAM: &str = "text/event-stream";
@@ -66,7 +69,9 @@ pub struct HttpsModelProvider {
     bearer: HeaderValue,
     disable_thinking: bool,
     usage_mode: UsageMode,
-    protocol: HttpsModelProtocol,
+    profile: Arc<str>,
+    codec: Arc<HttpsCodec>,
+    codecs: Option<HttpsCodecRegistry>,
     format: ResponseFormat,
     tools: Arc<[TextOperation]>,
     tool_catalog: Arc<TextToolCatalog>,
@@ -84,7 +89,9 @@ impl HttpsModelProvider {
             bearer,
             disable_thinking: false,
             usage_mode: UsageMode::Strict,
-            protocol: HttpsModelProtocol::OpenAiChat,
+            profile: HttpsModelProtocol::OpenAiChat.profile().into(),
+            codec: Arc::new(HttpsCodec::Builtin(HttpsModelProtocol::OpenAiChat)),
+            codecs: None,
             format: ResponseFormat::EventStream,
             tools: Arc::new([]),
             tool_catalog: Arc::new(TextToolCatalog::default()),
@@ -102,7 +109,7 @@ impl HttpsModelProvider {
         request: &KernelModelRequest<'_>,
         format: ResponseFormat,
     ) -> Result<Bytes, ErrorCategory> {
-        self.protocol.encode(
+        self.builtin_protocol()?.encode(
             request,
             protocol::ChatOptions {
                 model: &self.model,
@@ -112,6 +119,13 @@ impl HttpsModelProvider {
                 disable_thinking: self.disable_thinking,
             },
         )
+    }
+
+    fn builtin_protocol(&self) -> Result<HttpsModelProtocol, ErrorCategory> {
+        match self.codec.as_ref() {
+            HttpsCodec::Builtin(protocol) => Ok(*protocol),
+            HttpsCodec::Native(_) => Err(ErrorCategory::Internal),
+        }
     }
 
     fn request(
@@ -192,7 +206,9 @@ impl HttpsModelProvider {
             } else {
                 None
             };
-            return Err(protocol::normalize_http_failure(status, detail.as_deref()));
+            return Err(self
+                .builtin_protocol()?
+                .normalize_http_failure(status, detail.as_deref()));
         }
         let status = response.status().as_u16();
         let body = transport::checked_body(response, format.accept()).map_err(|category| {
@@ -219,7 +235,7 @@ impl HttpsModelProvider {
                 };
                 failure.with_upstream_status(status)
             })?;
-        self.protocol
+        self.builtin_protocol()?
             .decode(&body, &self.tools)
             .map_err(|failure| failure.with_upstream_status(status))
     }
@@ -235,8 +251,20 @@ impl HttpsModelProvider {
         if matches!(self.usage_mode, UsageMode::GatewayFinal) {
             digest.update(b"\0gateway-final-usage");
         }
-        if self.protocol == HttpsModelProtocol::OpenAiResponses {
+        if matches!(
+            self.codec.as_ref(),
+            HttpsCodec::Builtin(HttpsModelProtocol::OpenAiResponses)
+        ) {
             digest.update(b"\0openai-responses");
+        }
+        if self
+            .builtin_protocol()
+            .map(HttpsModelProtocol::profile)
+            .ok()
+            != Some(self.profile.as_ref())
+        {
+            digest.update(b"\0protocol-profile\0");
+            digest.update(self.profile.as_bytes());
         }
         if matches!(self.format, ResponseFormat::Json) {
             digest.update(b"\0non-streaming");
@@ -266,12 +294,41 @@ impl ModelAdapter for HttpsModelProvider {
         }
     }
 
+    fn model_capabilities(&self) -> ModelCapabilities {
+        let mut capabilities = ModelCapabilities::default();
+        capabilities.input_modalities = Some(vec![Modality::Text]);
+        capabilities.output_modalities = Some(vec![Modality::Text]);
+        capabilities.protocol = match self.codec.as_ref() {
+            HttpsCodec::Builtin(protocol) => protocol.protocol_features(),
+            HttpsCodec::Native(codec) => codec.protocol_features(),
+        };
+        capabilities
+    }
+
+    fn protocol_profile(&self) -> Option<&str> {
+        Some(&self.profile)
+    }
+
+    fn is_active(&self) -> bool {
+        let Some(codecs) = &self.codecs else {
+            return true;
+        };
+        codecs
+            .resolve(&self.profile)
+            .is_some_and(|codec| Arc::ptr_eq(&self.codec, &codec))
+    }
+
     fn preflight(
         &self,
         request: &KernelModelRequest<'_>,
-        _context: &CallContext,
+        context: &CallContext,
     ) -> Result<(), ErrorCategory> {
-        self.encode(request, self.format).map(|_| ())
+        match self.codec.as_ref() {
+            HttpsCodec::Builtin(_) => self.encode(request, self.format).map(|_| ()),
+            HttpsCodec::Native(codec) => {
+                self.native_preflight(codec.as_ref(), request, context, self.format)
+            }
+        }
     }
 
     fn stream<'a>(
@@ -279,6 +336,12 @@ impl ModelAdapter for HttpsModelProvider {
         request: KernelModelRequest<'a>,
         context: CallContext,
     ) -> ModelChunkStream<'a> {
+        let protocol = match self.codec.as_ref() {
+            HttpsCodec::Builtin(protocol) => *protocol,
+            HttpsCodec::Native(codec) => {
+                return self.native_stream(codec.clone(), request, context, self.format);
+            }
+        };
         if matches!(self.format, ResponseFormat::Json) {
             return Box::pin(
                 stream::once(async move {
@@ -306,7 +369,7 @@ impl ModelAdapter for HttpsModelProvider {
                 .await
             {
                 Ok((body, status)) => Box::pin(
-                    self.protocol
+                    protocol
                         .chunks(body, &self.tools, context, self.usage_mode, timers)
                         .map(move |chunk| match chunk {
                             ModelChunk::Finish(Err(failure)) => {
@@ -328,9 +391,14 @@ impl KernelModelProvider for HttpsModelProvider {
     fn preflight(
         &self,
         request: &KernelModelRequest<'_>,
-        _context: &CallContext,
+        context: &CallContext,
     ) -> Result<(), ErrorCategory> {
-        self.encode(request, ResponseFormat::Json).map(|_| ())
+        match self.codec.as_ref() {
+            HttpsCodec::Builtin(_) => self.encode(request, ResponseFormat::Json).map(|_| ()),
+            HttpsCodec::Native(codec) => {
+                self.native_preflight(codec.as_ref(), request, context, ResponseFormat::Json)
+            }
+        }
     }
 
     fn text_provider_identity(&self) -> Option<TextProviderIdentity> {
@@ -349,17 +417,23 @@ impl KernelModelProvider for HttpsModelProvider {
         &self,
         request: KernelModelRequest<'_>,
         context: CallContext,
-    ) -> Result<ModelReply, ErrorCategory> {
-        self.complete_measured(request, context)
-            .await
-            .map_err(|failure| failure.category)
-    }
-
-    async fn complete_measured(
-        &self,
-        request: KernelModelRequest<'_>,
-        context: CallContext,
     ) -> Result<ModelReply, ModelFailure> {
+        if let HttpsCodec::Native(codec) = self.codec.as_ref() {
+            let mut stream = self.native_stream(
+                codec.clone(),
+                request,
+                context.clone(),
+                ResponseFormat::Json,
+            );
+            while let Some(chunk) = stream.next().await {
+                match chunk {
+                    ModelChunk::TextDelta { text, .. } => context.emit_token(&text),
+                    ModelChunk::Finish(result) => return result,
+                    _ => {}
+                }
+            }
+            return Err(ModelFailure::from_detail(ModelFailureDetail::Truncated));
+        }
         self.read_json(&request, &context).await
     }
 }
@@ -370,7 +444,9 @@ pub struct HttpsModelGateway {
     models_endpoint: Uri,
     model_endpoint: Uri,
     bearer: HeaderValue,
-    protocol: HttpsModelProtocol,
+    profile: Arc<str>,
+    codec: Arc<HttpsCodec>,
+    codecs: HttpsCodecRegistry,
     format: ResponseFormat,
     tools: Arc<[TextOperation]>,
     tool_catalog: Arc<TextToolCatalog>,
@@ -390,13 +466,36 @@ impl HttpsModelGateway {
         bearer: &str,
         protocol: HttpsModelProtocol,
     ) -> io::Result<Self> {
+        Self::with_profile(
+            base_url,
+            bearer,
+            protocol.profile(),
+            HttpsCodecRegistry::builtins(),
+        )
+    }
+
+    pub fn with_profile(
+        base_url: &str,
+        bearer: &str,
+        profile: &str,
+        codecs: &HttpsCodecRegistry,
+    ) -> io::Result<Self> {
         let base = parse_https_uri(base_url).ok_or_else(invalid_gateway_url)?;
+        let codec = codecs.resolve(profile).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::Unsupported, "PROTOCOL_PROFILE_UNREGISTERED")
+        })?;
+        let path = match codec.as_ref() {
+            HttpsCodec::Builtin(protocol) => protocol.path(),
+            HttpsCodec::Native(_) => "",
+        };
         Ok(Self {
             models_endpoint: gateway_endpoint(&base, "/models")?,
-            model_endpoint: gateway_endpoint(&base, protocol.path())?,
+            model_endpoint: gateway_endpoint(&base, path)?,
             bearer: parse_bearer(bearer)?,
             client: https_client()?,
-            protocol,
+            profile: profile.into(),
+            codec,
+            codecs: codecs.clone(),
             format: ResponseFormat::EventStream,
             tools: Arc::new([]),
             tool_catalog: Arc::new(TextToolCatalog::default()),
@@ -451,7 +550,9 @@ impl HttpsModelGateway {
             bearer: self.bearer.clone(),
             disable_thinking: false,
             usage_mode: UsageMode::GatewayFinal,
-            protocol: self.protocol,
+            profile: self.profile.clone(),
+            codec: self.codec.clone(),
+            codecs: Some(self.codecs.clone()),
             format: self.format,
             tools: self.tools.clone(),
             tool_catalog: self.tool_catalog.clone(),

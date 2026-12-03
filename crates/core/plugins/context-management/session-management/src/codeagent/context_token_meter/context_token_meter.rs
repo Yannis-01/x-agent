@@ -14,16 +14,14 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use context_management_contracts::session_management::context::{
+use context_management_contracts::context::{
     Attachment, AttachmentEstimator, AttachmentType, CategoryOpts, ContextTokenMeterApi,
     ContextWindowLimits, CountTokensError, MeterError, NormalizedTokenUsage, TextEstimator,
     TokenCategory, TokenDetails, TokenEstimate,
 };
-use context_management_contracts::session_management::pending_deps::ModelId;
-use context_management_contracts::session_management::pending_deps::ToolsContext;
-use context_management_contracts::session_management::session::{
-    Message, MessageBlock, MessageKind,
-};
+use context_management_contracts::pending_deps::ModelId;
+use context_management_contracts::pending_deps::ToolsContext;
+use context_management_contracts::session::{Message, MessageBlock, MessageKind};
 use core_contracts::SessionId;
 use serde_json::Value;
 

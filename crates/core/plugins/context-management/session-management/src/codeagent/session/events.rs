@@ -4,7 +4,7 @@
 //! 插件适配层把事件转发到 Cordis 事件总线，测试以记录型假件替换。订阅方失败不得外溢到
 //! 发布方，这条约束由实现方保证。
 
-use context_management_contracts::session_management::session::session::{
+use context_management_contracts::session::session::{
     SessionClosedPayload, SessionCreatedPayload, SessionStateRestoredPayload,
 };
 

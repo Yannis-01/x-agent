@@ -11,7 +11,7 @@ impl KernelModelProvider for TooLarge {
         &self,
         _: KernelModelRequest<'_>,
         _: CallContext,
-    ) -> Result<ModelReply, ErrorCategory> {
+    ) -> Result<ModelReply, ModelFailure> {
         panic!("超限请求不得派发");
     }
 }

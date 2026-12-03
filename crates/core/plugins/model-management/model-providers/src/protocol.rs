@@ -3,7 +3,8 @@
 use bytes::Bytes;
 use core_contracts::{
     CallContext, ErrorCategory, KernelMessage, KernelModelRequest, ModelAction, ModelChunkStream,
-    ModelFailure, ModelFailureDetail, ModelReply, ModelUsage, TextOperation, TextToolFeedback,
+    ModelFailure, ModelFailureDetail, ModelReply, ModelUsage, ProtocolFeatures, TextOperation,
+    TextToolFeedback,
 };
 use http::StatusCode;
 use hyper::body::Body;
@@ -11,9 +12,12 @@ use serde::{Deserialize, Serialize, de::IgnoredAny};
 use std::error::Error;
 use tool_execution_contracts::services::TextToolCatalog;
 
+mod registry;
 mod responses;
 pub(super) mod streaming;
 mod tools;
+pub(crate) use registry::HttpsCodec;
+pub use registry::{HttpsCodecHandle, HttpsCodecRegistrationError, HttpsCodecRegistry};
 pub(crate) use tool_execution_contracts::services::{
     TEXT_OPERATIONS as TOOLS, text_tool_name as tool_name,
 };
@@ -29,6 +33,23 @@ pub enum HttpsModelProtocol {
 }
 
 impl HttpsModelProtocol {
+    pub fn profile(self) -> &'static str {
+        match self {
+            Self::OpenAiChat => "openai-chat",
+            Self::OpenAiResponses => "openai-responses",
+        }
+    }
+
+    pub(super) fn protocol_features(self) -> ProtocolFeatures {
+        ProtocolFeatures {
+            block_stop_events: self == Self::OpenAiResponses,
+            system_as_message: self == Self::OpenAiChat,
+            usage_in_stream: true,
+            streaming_same_endpoint: true,
+            ..ProtocolFeatures::default()
+        }
+    }
+
     pub(super) fn path(self) -> &'static str {
         match self {
             Self::OpenAiChat => "/chat/completions",
@@ -61,6 +82,16 @@ impl HttpsModelProtocol {
         match self {
             Self::OpenAiChat => decode(bytes, enabled_tools),
             Self::OpenAiResponses => responses::decode(bytes, enabled_tools),
+        }
+    }
+
+    pub(super) fn normalize_http_failure(
+        self,
+        status: StatusCode,
+        body: Option<&[u8]>,
+    ) -> ModelFailure {
+        match self {
+            Self::OpenAiChat | Self::OpenAiResponses => normalize_http_failure(status, body),
         }
     }
 
@@ -194,7 +225,8 @@ pub(super) fn protocol_failure(category: ErrorCategory) -> ModelFailure {
 struct ChatRequest<'a> {
     model: &'a str,
     messages: Vec<ChatMessage<'a>>,
-    max_tokens: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_tokens: Option<u64>,
     stream: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     stream_options: Option<StreamOptions>,
@@ -308,7 +340,7 @@ pub(super) fn encode(
     let encoded = serde_json::to_vec(&ChatRequest {
         model,
         messages,
-        max_tokens: request.remaining_tokens,
+        max_tokens: (request.remaining_tokens != u64::MAX).then_some(request.remaining_tokens),
         stream: streaming,
         stream_options: streaming.then_some(StreamOptions {
             include_usage: true,

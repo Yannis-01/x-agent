@@ -8,14 +8,12 @@
 use std::convert::Infallible;
 use std::sync::Arc;
 
-use context_management_contracts::session_management::context::context_attachments::{
+use context_management_contracts::context::context_attachments::{
     CollectType, SessionCreateEvent, SessionRestoreEvent,
 };
-use context_management_contracts::session_management::pending_deps::{
-    TurnEndEvent, TurnStartEvent,
-};
-use context_management_contracts::session_management::service::context::ContextAttachmentsService;
-use context_management_contracts::session_management::service::session::{
+use context_management_contracts::context::service::ContextAttachmentsService;
+use context_management_contracts::pending_deps::{TurnEndEvent, TurnStartEvent};
+use context_management_contracts::session::service::{
     SessionClosedEvent, SessionCreatedEvent, SessionService, SessionStateRestoredEvent,
 };
 use cordis_plugin_sdk::{

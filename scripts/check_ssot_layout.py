@@ -9,7 +9,7 @@ MODEL_DESIGN_ADDITIONS={"cac_llm","model_custom","model_selection"}
 # The storage infrastructure design adds its own L2 crate.
 STORAGE_DESIGN_ADDITIONS={"storage"}
 # The agent-extension design adds the skill, command and slash-command L2 crates.
-EXTENSION_DESIGN_ADDITIONS={"skill_management","command_management","slash_command","skill_tool"}
+EXTENSION_DESIGN_ADDITIONS={"skill_management","command_management","slash_command","skill_tool","local_subprocess_executor"}
 ALL_DESIGN_ADDITIONS=MODEL_DESIGN_ADDITIONS|STORAGE_DESIGN_ADDITIONS|EXTENSION_DESIGN_ADDITIONS
 def check_layout(root, members=None):
     root=root.resolve();data=json.loads((root/"contracts/core-plugins.json").read_text(encoding="utf-8"));problems=[]
@@ -17,6 +17,8 @@ def check_layout(root, members=None):
     baseline_count=30
     if ids.count("http_server") != 1:
         problems.append("Core requires one additional http_server plugin")
+    if ids.count("local_subprocess_executor") != 1:
+        problems.append("Core requires one additional local_subprocess_executor plugin")
     expected_count=baseline_count+1+len(ALL_DESIGN_ADDITIONS)
     if ids.count("storage") != 1:
         problems.append("Core requires one additional storage plugin")

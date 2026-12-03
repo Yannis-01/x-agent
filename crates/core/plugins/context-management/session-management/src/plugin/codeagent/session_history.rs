@@ -7,7 +7,7 @@
 use std::convert::Infallible;
 use std::sync::Arc;
 
-use context_management_contracts::session_management::service::session::SessionHistoryService;
+use context_management_contracts::session::service::SessionHistoryService;
 use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, ResourceError, Service};
 
 use crate::codeagent::session_history::SessionHistory;

@@ -23,10 +23,12 @@ members = [
     "crates/core/contracts/debug-sessions-contracts",
     "crates/core/contracts/skill-command-contracts",
     "crates/core/contracts/model-selection-contracts",
+    "crates/core/contracts/subprocess-contracts",
     "crates/core/contracts/core-plugin-catalog",
     "crates/core/contracts/core-openapi",
     "crates/core/contracts/core-sdk",
     "crates/core/contracts/core-runtime-services",
+    "crates/core/contracts/context-management-contracts",
     "crates/core/plugins/agent-permissions-and-security/authorization-and-approval",
     "crates/core/plugins/agent-permissions-and-security/security-checks",
     "crates/core/plugins/context-management/memory-management",
@@ -38,6 +40,7 @@ members = [
     "crates/core/plugins/infrastructure/debug-sessions",
     "crates/core/plugins/infrastructure/fs",
     "crates/core/plugins/infrastructure/identity-and-credentials",
+    "crates/core/plugins/infrastructure/local-subprocess-executor",
     "crates/core/plugins/infrastructure/plugin-framework",
     "crates/core/plugins/infrastructure/runtime-diagnostics",
     "crates/core/plugins/infrastructure/sandbox-isolation",
@@ -67,22 +70,23 @@ members = [
 # reproducible on every machine with read access to that repository.
 [workspace.dependencies]
 # Agent core and common capability contracts live in their own repository and are pinned to a release tag.
-core-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git", tag = "v0.1.6-community-model.1" }
-core-wire = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git", tag = "v0.1.6-community-model.1" }
-core-proto = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git", tag = "v0.1.6-community-model.1" }
-context-management-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git", tag = "v0.1.6-community-model.1" }
-agent-runtime-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git", tag = "v0.1.6-community-model.1" }
-tool-execution-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git", tag = "v0.1.6-community-model.1" }
-model-access-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git", tag = "v0.1.6-community-model.1" }
-configuration-and-feature-flags-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git", tag = "v0.1.6-community-model.1" }
-identity-and-credentials-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git", tag = "v0.1.6-community-model.1" }
-authorization-and-approval-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git", tag = "v0.1.6-community-model.1" }
-background-jobs-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git", tag = "v0.1.6-community-model.1" }
-observability-service-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git", tag = "v0.1.6-community-model.1" }
-storage-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git", tag = "v0.1.6-community-model.1" }
-fs-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git", tag = "v0.1.6-community-model.1" }
-plugin-framework-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git", tag = "v0.1.6-community-model.1" }
-sdk-integration-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git", tag = "v0.1.6-community-model.1" }
+core-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git", tag = "v0.2.3" }
+core-wire = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git", tag = "v0.2.3" }
+core-proto = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git", tag = "v0.2.3" }
+context-management-external-contracts = { package = "context-management-contracts", git = "https://gitcode.com/rit-cac/CodeAgentContracts.git", tag = "v0.2.3" }
+context-management-contracts = { path = "crates/core/contracts/context-management-contracts" }
+agent-runtime-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git", tag = "v0.2.3" }
+tool-execution-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git", tag = "v0.2.3" }
+model-access-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git", tag = "v0.2.3" }
+configuration-and-feature-flags-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git", tag = "v0.2.3" }
+identity-and-credentials-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git", tag = "v0.2.3" }
+authorization-and-approval-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git", tag = "v0.2.3" }
+background-jobs-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git", tag = "v0.2.3" }
+observability-service-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git", tag = "v0.2.3" }
+storage-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git", tag = "v0.2.3" }
+fs-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git", tag = "v0.2.3" }
+plugin-framework-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git", tag = "v0.2.3" }
+sdk-integration-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git", tag = "v0.2.3" }
 model-selection-contracts = { path = "crates/core/contracts/model-selection-contracts" }
 skill-command-contracts = { path = "crates/core/contracts/skill-command-contracts" }
 # Business plugin contracts stay in Core, next to their plugin.
@@ -90,5 +94,6 @@ updates-and-operations-contracts = { path = "crates/core/contracts/updates-and-o
 extension-management-contracts = { path = "crates/core/contracts/extension-management-contracts" }
 model-providers-contracts = { path = "crates/core/contracts/model-providers-contracts" }
 debug-sessions-contracts = { path = "crates/core/contracts/debug-sessions-contracts" }
-cordis-plugin-sdk = { git = "ssh://git@atomgit.com/rit-cac/CodeAgent-Cordis.git", tag = "v0.2.0" }
-cordis-rs = { git = "ssh://git@atomgit.com/rit-cac/CodeAgent-Cordis.git", tag = "v0.2.0" }
+subprocess-contracts = { path = "crates/core/contracts/subprocess-contracts" }
+cordis-plugin-sdk = { git = "ssh://git@atomgit.com/rit-cac/CodeAgent-Cordis.git", tag = "v0.3.0" }
+cordis-rs = { git = "ssh://git@atomgit.com/rit-cac/CodeAgent-Cordis.git", tag = "v0.3.0" }

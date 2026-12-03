@@ -275,6 +275,13 @@ pub const BUILTIN_PLUGINS: &[LogicalPluginDescriptor] = &[
         crate_name: Some("codeagent_plugin_storage"),
         delivered: true,
     },
+    LogicalPluginDescriptor {
+        plugin_id: "local_subprocess_executor",
+        domain: "infrastructure",
+        directory: "crates/core/plugins/infrastructure/local-subprocess-executor",
+        crate_name: Some("codeagent_plugin_local_subprocess_executor"),
+        delivered: true,
+    },
 ];
 /// Reserved identities only: no provider is mounted and no request schema is advertised as stable.
 pub const RESERVED_PORTS: &[ReservedPortContract] = &[

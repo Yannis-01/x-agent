@@ -47,7 +47,7 @@ async fn terminal_rejection_reports_only_validated_usage() {
         let provider = LoopbackModelProvider::new(mock.addr, "model", None).unwrap();
         let messages = [KernelMessage::User("hello".into())];
         let outcome = provider
-            .complete_measured(request(&messages), context(Duration::from_secs(5)))
+            .complete(request(&messages), context(Duration::from_secs(5)))
             .await
             .unwrap_err();
         assert_eq!(outcome.category, expected);
@@ -58,13 +58,6 @@ async fn terminal_rejection_reports_only_validated_usage() {
         assert_eq!(
             outcome.usage.map(|usage| usage.output_tokens),
             confirmed.then_some(3)
-        );
-        assert_eq!(
-            provider
-                .complete(request(&messages), context(Duration::from_secs(5)))
-                .await
-                .unwrap_err(),
-            expected
         );
     }
 }
@@ -91,7 +84,10 @@ async fn rejects_oversized_announced_response_without_waiting_for_payload() {
             context(Duration::from_millis(200)),
         )
         .await;
-    assert_eq!(result.unwrap_err(), ErrorCategory::ResourceExhausted);
+    assert_eq!(
+        result.unwrap_err().category,
+        ErrorCategory::ResourceExhausted
+    );
     tokio::time::timeout(Duration::from_secs(2), server)
         .await
         .unwrap()
@@ -116,7 +112,7 @@ async fn rejects_tool_history_and_disallows_non_text_reply() {
             context(Duration::from_secs(5)),
         )
         .await;
-    assert_eq!(outcome.unwrap_err(), ErrorCategory::Validation);
+    assert_eq!(outcome.unwrap_err().category, ErrorCategory::Validation);
     let outcome = provider
         .complete(
             request(&[KernelMessage::ToolCall(TextToolCall {
@@ -127,7 +123,7 @@ async fn rejects_tool_history_and_disallows_non_text_reply() {
             context(Duration::from_secs(5)),
         )
         .await;
-    assert_eq!(outcome.unwrap_err(), ErrorCategory::Validation);
+    assert_eq!(outcome.unwrap_err().category, ErrorCategory::Validation);
 }
 
 impl Mock {
@@ -310,7 +306,7 @@ async fn authentication_and_rate_limit_map_to_stable_categories() {
                 context(Duration::from_secs(5)),
             )
             .await;
-        assert_eq!(response.unwrap_err(), expected);
+        assert_eq!(response.unwrap_err().category, expected);
     }
 }
 
@@ -330,7 +326,8 @@ async fn wall_deadline_and_cancellation_interrupt_inflight_http() {
         provider
             .complete(request(&messages), context(Duration::from_millis(45)))
             .await
-            .unwrap_err(),
+            .unwrap_err()
+            .category,
         ErrorCategory::Timeout
     );
     let call = context(Duration::from_secs(5));
@@ -345,7 +342,7 @@ async fn wall_deadline_and_cancellation_interrupt_inflight_http() {
     )
     .await
     .unwrap();
-    assert_eq!(response.unwrap_err(), ErrorCategory::Cancelled);
+    assert_eq!(response.unwrap_err().category, ErrorCategory::Cancelled);
     cancel.await.unwrap();
 }
 
@@ -379,7 +376,7 @@ async fn oversized_body_and_invalid_usage_are_rejected() {
                 context(Duration::from_secs(5)),
             )
             .await;
-        assert_eq!(response.unwrap_err(), expected);
+        assert_eq!(response.unwrap_err().category, expected);
     }
 }
 

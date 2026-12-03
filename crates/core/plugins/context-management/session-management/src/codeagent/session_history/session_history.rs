@@ -1,7 +1,7 @@
 use context_management_contracts::BoxFuture;
-use context_management_contracts::session_management::session::MessageId;
-use context_management_contracts::session_management::session::file_backup::DiffStats;
-use context_management_contracts::session_management::session::session_history::{
+use context_management_contracts::session::MessageId;
+use context_management_contracts::session::file_backup::DiffStats;
+use context_management_contracts::session::session_history::{
     BackupService, CheckpointCtx, EffectRange, EffectRollbackReport, HistoryError,
     ReversibleEffect, SessionHistoryApi,
 };

@@ -1,4 +1,4 @@
-use crate::{CustomModelConfig, ProviderRegistration, retry::RetryAdapter};
+use crate::{CustomModelConfig, ProviderRegistration, settings::SettingsModelPolicy};
 use core_contracts::{CachedCustomModelList, CustomModelCache, CustomModelGateway};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -24,7 +24,7 @@ enum ModelSource {
     Explicit(CustomModelConfig),
     Settings {
         manual: ProviderRegistration,
-        max_retries: u32,
+        policy: SettingsModelPolicy,
     },
 }
 
@@ -77,12 +77,12 @@ impl RemoteModelsFetcher {
         cache: Arc<dyn CustomModelCache>,
         url: &str,
         key: &str,
-        max_retries: u32,
+        policy: SettingsModelPolicy,
     ) -> Self {
         Self {
             source: ModelSource::Settings {
                 manual: registration.clone(),
-                max_retries,
+                policy,
             },
             gateway,
             cache,
@@ -132,17 +132,15 @@ impl RemoteModelsFetcher {
     fn registration(&self, models: &[String]) -> io::Result<ProviderRegistration> {
         let config = match &self.source {
             ModelSource::Explicit(config) => config,
-            ModelSource::Settings {
-                manual,
-                max_retries,
-            } => {
+            ModelSource::Settings { manual, policy } => {
                 let mut registration = manual.clone();
                 for id in models {
                     if !registration.adapters.contains_key(id) {
                         let adapter = self.gateway.model_adapter(id)?;
-                        registration
-                            .adapters
-                            .insert(id.clone(), RetryAdapter::wrap(adapter, *max_retries));
+                        registration.adapters.insert(
+                            id.clone(),
+                            policy.configure_adapter(id, adapter, Vec::new()),
+                        );
                         registration.info.models.push(id.clone());
                     }
                 }
@@ -223,6 +221,15 @@ impl RemoteModelsFetcher {
 }
 
 impl ActiveModelDiscovery {
+    pub(super) fn matches_settings(&self, proposed: &RemoteModelsFetcher) -> bool {
+        self.fetcher.cache_key == proposed.cache_key
+            && matches!(
+                (&self.fetcher.source, &proposed.source),
+                (ModelSource::Settings { policy: current, .. }, ModelSource::Settings { policy: next, .. })
+                    if current == next
+            )
+    }
+
     pub(super) fn pending(fetcher: Arc<RemoteModelsFetcher>) -> Self {
         Self {
             fetcher,

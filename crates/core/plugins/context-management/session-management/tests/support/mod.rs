@@ -16,15 +16,16 @@ use cordis_plugin_sdk::{
 };
 
 use context_management_contracts::BoxFuture;
-use context_management_contracts::session_management::service::session::SessionService;
-use context_management_contracts::session_management::session::transcript::AppendReceipt;
-use context_management_contracts::session_management::session::{
+use context_management_contracts::context::service::ContextTokenMeterService;
+use context_management_contracts::session::service::SessionService;
+use context_management_contracts::session::{
     AppendMessageError, CloseReport, CreateSessionParams, CrossProjectResumeResult,
     DeleteMessageError, ExportResponse, InsertMessageError, ListSessionsParams, Message,
     MessageRevision, MessageView, MessageWriteError, ReplaceMessageError, ResetMessagesError,
     RewindMessageError, SessionApi, SessionContext, SessionError, SessionHandle, SessionInfo,
     SessionLogEntry, SessionResponse,
 };
+use context_management_contracts::transcript::AppendReceipt;
 use core_contracts::CancellationToken;
 pub use core_contracts::SessionId;
 use std::collections::HashSet;
@@ -306,7 +307,7 @@ impl SessionApi for FakeSession {
     fn replace_message<'a>(
         &'a self,
         _session_id: &'a SessionId,
-        _range: context_management_contracts::session_management::session::MessageRange,
+        _range: context_management_contracts::session::MessageRange,
         _messages: Vec<Message>,
         _expected_revision: Option<MessageRevision>,
     ) -> BoxFuture<'a, Result<AppendReceipt, ReplaceMessageError>> {
@@ -320,9 +321,7 @@ impl SessionApi for FakeSession {
     fn insert_message<'a>(
         &'a self,
         _session_id: &'a SessionId,
-        _before_message_id: Option<
-            context_management_contracts::session_management::session::MessageId,
-        >,
+        _before_message_id: Option<context_management_contracts::session::MessageId>,
         _messages: Vec<Message>,
         _expected_revision: Option<MessageRevision>,
     ) -> BoxFuture<'a, Result<AppendReceipt, InsertMessageError>> {
@@ -336,7 +335,7 @@ impl SessionApi for FakeSession {
     fn delete_message<'a>(
         &'a self,
         _session_id: &'a SessionId,
-        _range: context_management_contracts::session_management::session::MessageRange,
+        _range: context_management_contracts::session::MessageRange,
         _expected_revision: Option<MessageRevision>,
     ) -> BoxFuture<'a, Result<AppendReceipt, DeleteMessageError>> {
         Box::pin(async {
@@ -349,7 +348,7 @@ impl SessionApi for FakeSession {
     fn rewind_message<'a>(
         &'a self,
         _session_id: &'a SessionId,
-        _message_id: context_management_contracts::session_management::session::MessageId,
+        _message_id: context_management_contracts::session::MessageId,
         _expected_revision: Option<MessageRevision>,
     ) -> BoxFuture<'a, Result<AppendReceipt, RewindMessageError>> {
         Box::pin(async {
@@ -419,7 +418,8 @@ pub async fn plugin_run_context(context: &Context) -> (PluginRunContext, FiberHa
                     let _ = send.lock().unwrap().take().unwrap().send(run);
                     async { Ok::<_, Infallible>(()) }
                 },
-            ),
+            )
+            .inject(InjectSpec::none().optional::<ContextTokenMeterService>()),
             (),
         )
         .await

@@ -1,7 +1,7 @@
 use context_management_contracts::BoxFuture;
-use context_management_contracts::session_management::session::session_fork::ForkError;
-use context_management_contracts::session_management::session::session_fork::SessionForkApi;
-use context_management_contracts::session_management::session::{MessageAnchor, SessionResponse};
+use context_management_contracts::session::session_fork::ForkError;
+use context_management_contracts::session::session_fork::SessionForkApi;
+use context_management_contracts::session::{MessageAnchor, SessionResponse};
 use core_contracts::SessionId;
 
 /// 空实现桩：所有契约方法返回默认值或空集合。

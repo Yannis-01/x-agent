@@ -32,6 +32,7 @@ pub mod device_credentials;
 mod events;
 mod memory_ranker;
 mod model_http;
+mod model_inference;
 mod model_probe;
 mod model_provider_http;
 mod models;

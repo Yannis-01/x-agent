@@ -1,0 +1,88 @@
+//! compact 的数据结构与错误类型。
+
+use crate::CancellationToken;
+use crate::session_management::pending_deps::ModelId;
+use crate::session_management::session::{Message, MessageId, MessageRevision};
+use crate::session_management::transcript::OperationId;
+use std::time::Instant;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompactTrigger {
+    Manual,
+    Auto,
+    Reactive,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompactDirection {
+    UpTo,
+    From,
+}
+
+#[derive(Clone, Debug)]
+pub struct CompactionResult {
+    pub boundary_marker: Message,
+    pub summary_messages: Vec<Message>,
+    pub attachments: Vec<Message>,
+    pub hook_results: Vec<Message>,
+    pub messages_to_keep: Option<Vec<Message>>,
+    pub pre_compact_token_count: u64,
+    pub post_compact_token_count: u64,
+    pub true_post_compact_token_count: u64,
+    pub trigger: CompactTrigger,
+    pub messages_summarized: u32,
+    pub direction: Option<CompactDirection>,
+    pub raw_summary: String,
+}
+
+/// 压缩提交成功后的回执：新修订与本次压缩的操作 ID。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompactionCommitted {
+    pub revision: MessageRevision,
+    pub operation_id: OperationId,
+}
+
+/// 压缩请求未能提交的终态，均携带操作 ID 供关联开始与增量事件。
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum CompactionFailure {
+    /// 提交前收到取消信号，未写入新的压缩边界。
+    #[error("compaction aborted")]
+    Aborted { operation_id: OperationId },
+    /// 引擎错误、提交前校验不通过或修订仲裁重试后仍冲突。
+    #[error("compaction failed: {error}")]
+    Failed {
+        error: String,
+        operation_id: OperationId,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CompactError {
+    Aborted,
+    DeadlineExceeded,
+    NotEnoughMessages,
+    PromptTooLong,
+    Engine(String),
+    /// 已有引擎注册，重复注册被拒绝。
+    EngineAlreadyRegistered,
+    RevisionConflict,
+    ValidationFailed(String),
+}
+
+pub struct CompactRequest {
+    pub trigger: CompactTrigger,
+    pub custom_instructions: Option<String>,
+    pub message_id: Option<MessageId>,
+    pub direction: Option<CompactDirection>,
+    /// 本次压缩使用的模型：上下文视图与摘要生成按它组装（此前由调用方留空）。
+    pub model: ModelId,
+    pub deadline: Instant,
+    pub cancellation: CancellationToken,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompactStrategy {
+    Auto,
+    Partial,
+    Reactive,
+}

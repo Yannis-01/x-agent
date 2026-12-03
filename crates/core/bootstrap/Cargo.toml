@@ -9,6 +9,9 @@
 
 [ "dependencies" ]
 
+[ "dependencies"."async-stream" ]
+"version" = "0.3"
+
 [ "dependencies"."agent-plugin-http" ]
 "path" = "../../common/plugin-http"
 
@@ -329,6 +332,9 @@ version = "0.17"
 "workspace" = true
 
 [ "dependencies"."context-management-contracts" ]
+"workspace" = true
+
+[ "dependencies"."context-management-external-contracts" ]
 "workspace" = true
 
 [ "dependencies"."tool-execution-contracts" ]

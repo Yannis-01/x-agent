@@ -25,13 +25,13 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
 
-use context_management_contracts::session_management::session::transcript::transcript::{
-    AppendReceipt, EntryInput, RevertAnchor, RevertBoundaryInput,
-};
-use context_management_contracts::session_management::session::{
+use context_management_contracts::session::{
     AppendMessageError, DeleteMessageError, InsertMessageError, Message, MessageId, MessageKind,
     MessageRange, MessageRevision, MessageView, MessageWriteError, ReplaceMessageError,
     RewindMessageError, SessionError,
+};
+use context_management_contracts::transcript::transcript::{
+    AppendReceipt, EntryInput, RevertAnchor, RevertBoundaryInput,
 };
 use core_contracts::SessionId;
 use tokio::sync::Mutex;

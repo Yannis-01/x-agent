@@ -1,4 +1,5 @@
 use super::*;
+use codeagent_plugin_session_management::ContextServiceSnapshot;
 
 #[tokio::test]
 async fn create_session_context_registers_handle_and_rejects_duplicate() {
@@ -68,7 +69,7 @@ async fn create_session_context_maps_already_exists() {
         .await
         .unwrap();
     let _context = root.plugin(ContextPlugin, ()).await.unwrap();
-    let context = root.lookup_service::<ContextService>().unwrap();
+    let context = root.service_snapshot::<ContextService>().unwrap();
     let s = SessionId::from("already-exists");
 
     // 会话服务回报 `AlreadyExists`：契约的状态错误不得降级成内部错误。
@@ -156,11 +157,11 @@ async fn context_plugin_withdraws_service_on_dispose() {
     root.plugin(FakePromptPlugin, FakePrompt::new("SYS"))
         .await
         .unwrap();
-    assert!(root.lookup_service::<ContextService>().is_err());
+    assert!(root.service_snapshot::<ContextService>().is_err());
 
     let fiber = root.plugin(ContextPlugin, ()).await.unwrap();
-    assert!(root.lookup_service::<ContextService>().is_ok());
+    assert!(root.service_snapshot::<ContextService>().is_ok());
 
     fiber.dispose().await.unwrap();
-    assert!(root.lookup_service::<ContextService>().is_err());
+    assert!(root.service_snapshot::<ContextService>().is_err());
 }
