@@ -4,6 +4,7 @@ use crate::coordinator::ManagedControl;
 use agent_runtime_contracts::maintenance::{
     OperatorMaintenanceAction as Action, OperatorMaintenanceState as State,
 };
+use context_management_contracts::services::SnapshotCaptureService;
 use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, Service};
 use core_runtime_services::maintenance::{
     MaintenanceCommand as Command, MaintenanceConfig as ControlConfig,
@@ -11,7 +12,6 @@ use core_runtime_services::maintenance::{
     MaintenancePermit, MaintenanceStoreService as SqliteStore, MaintenanceWrite,
 };
 use futures_util::{FutureExt, future::BoxFuture};
-use session_management_contracts::services::SnapshotCaptureService;
 use std::{convert::Infallible, io, sync::Arc};
 
 pub struct ControlPlugin;

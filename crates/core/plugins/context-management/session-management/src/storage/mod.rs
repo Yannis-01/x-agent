@@ -124,7 +124,7 @@ pub struct SnapshotRecord {
 }
 
 /// FTS5 返回的记忆检索结果，只暴露摘要和来源引用。
-pub use session_management_contracts::memory::MemorySearchResult;
+pub use context_management_contracts::memory::MemorySearchResult;
 
 /// 恢复扫描所处的阶段。应用层根据最终状态决定继续启动、暂停 Session
 /// 或进入维护流程，存储层不自行推进 Turn 状态机。
@@ -208,6 +208,7 @@ pub use checkpoints::{
     ApprovalRenewalCandidate, ApprovalRenewalCommand, ApprovalRenewalPage, ApprovalRenewalReceipt,
     StoredApprovalCheckpoint,
 };
+pub use context_management_contracts::{SessionBranchCatalog, SessionBranchEntry};
 pub use core_contracts::{SessionChange, SessionCommand, SessionTransition};
 pub use device_tokens::{NewDeviceToken, StoredDevicePrincipal};
 pub use event_backlog::{EventBacklogConfig, SqliteEventBacklog};
@@ -250,7 +251,6 @@ pub use session_deletion::{
 };
 pub use session_deletion_fence::{DeletedSessionDigests, SessionDeletionFence};
 pub use session_export::{ExportAttachment, SessionExportAudit, SessionExportSnapshot};
-pub use session_management_contracts::{SessionBranchCatalog, SessionBranchEntry};
 pub use snapshots::{SessionSnapshotRead, SnapshotTrigger};
 pub use status_observation::{QueueObservation, StorageObservation};
 pub use turn_restore::RestoredTurnQueue;

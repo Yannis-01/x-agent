@@ -170,7 +170,7 @@ CORDIS_REPOSITORY = "ssh://git@atomgit.com/rit-cac/CodeAgent-Cordis.git"
 CORDIS_PACKAGES = {"cordis-rs", "cordis-plugin-sdk", "cordis-loader"}
 CONTRACTS_REPOSITORY = "ssh://git@atomgit.com/rit-cac/CodeAgentContracts.git"
 CONTRACTS_GITCODE_REPOSITORY = "https://gitcode.com/rit-cac/CodeAgentContracts.git"
-CONTRACTS_PACKAGES = {"core-contracts", "core-domain-events", "core-wire", "core-proto", "session-management-contracts", "agent-runtime-contracts", "tool-execution-contracts", "model-access-contracts", "configuration-and-feature-flags-contracts", "identity-and-credentials-contracts", "authorization-and-approval-contracts", "background-jobs-contracts", "observability-service-contracts", "storage-contracts", "fs-contracts", "plugin-framework-contracts", "sdk-integration-contracts"}
+CONTRACTS_PACKAGES = {"core-contracts", "core-domain-events", "core-wire", "core-proto", "context-management-contracts", "agent-runtime-contracts", "tool-execution-contracts", "model-access-contracts", "configuration-and-feature-flags-contracts", "identity-and-credentials-contracts", "authorization-and-approval-contracts", "background-jobs-contracts", "observability-service-contracts", "storage-contracts", "fs-contracts", "plugin-framework-contracts", "sdk-integration-contracts"}
 FORBIDDEN_TOOL_ABSTRACTIONS = {
     "SearchBackend": "Glob/Grep must consume SubprocessExecutor directly",
 }

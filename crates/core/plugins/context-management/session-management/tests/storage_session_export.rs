@@ -1,7 +1,7 @@
 //! 校验导出投影的授权、内容变更检查和持久幂等接纳。
 
 use codeagent_plugin_session_management::storage::SqliteStore;
-use session_management_contracts::{
+use context_management_contracts::{
     SessionExportAudit, SessionExportError, SessionExportQuery, SessionExportStore,
 };
 

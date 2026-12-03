@@ -299,7 +299,7 @@ fn fixture() -> (TempDir, BackupScheduler) {
 
 #[test]
 fn backup_does_not_publish_an_image_when_selected_snapshot_backend_fails() {
-    use session_management_contracts::{SnapshotCaptureError, SnapshotCaptureReceipt};
+    use context_management_contracts::{SnapshotCaptureError, SnapshotCaptureReceipt};
 
     struct Unavailable;
     impl SnapshotCapture for Unavailable {

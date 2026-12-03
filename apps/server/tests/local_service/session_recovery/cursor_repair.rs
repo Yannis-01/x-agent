@@ -101,8 +101,14 @@ async fn isolated_and_unauthorized_paths_omit_cursor_recovery_data() {
         let sse_headers = format!("{request_headers}Last-Event-ID: alpha:999\r\n");
         for (url, auth) in [
             (format!("{path}?cursor=alpha:999"), request_headers),
-            (format!("/api/v1/event?session_id={session}"), sse_headers.as_str()),
-            (format!("/api/v1/event/snapshot?session_id={session}"), request_headers),
+            (
+                format!("/api/v1/event?session_id={session}"),
+                sse_headers.as_str(),
+            ),
+            (
+                format!("/api/v1/event/snapshot?session_id={session}"),
+                request_headers,
+            ),
         ] {
             let response = get(service.addr, &url, auth).await;
             assert!(

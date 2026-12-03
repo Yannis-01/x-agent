@@ -1,9 +1,9 @@
-use session_management_contracts::{
+use context_management_contracts::{
     SessionDeletion, SessionDeletionCommit, SessionDeletionError, SessionDeletionPreview,
     SessionDeletionStore,
 };
 
-use session_management_contracts::services::SessionDeletionService;
+use context_management_contracts::services::SessionDeletionService;
 
 use cordis_plugin_sdk::{
     GenerationCancellation, InjectSpec, Plugin, PluginRunContext, ResourceError, Service,

@@ -9,6 +9,7 @@ use super::{
 };
 use agent_runtime_contracts::ExternalInvocationKind;
 use authorization_and_approval_contracts::services::{GatewayGuard, PolicyService};
+use context_management_contracts::services::EffectLedgerService;
 use cordis_plugin_sdk::GenerationCancellation;
 use core_contracts::{
     ApprovalCapability, ApprovalRisk, Budget, KernelTextGateway, TextOperation, TextToolCall,
@@ -16,7 +17,6 @@ use core_contracts::{
 };
 use core_contracts::{ApprovalId, CallContext, ErrorCategory};
 use observability_service_contracts::services::ToolTelemetryService;
-use session_management_contracts::services::EffectLedgerService;
 use std::{
     collections::BTreeSet,
     fs::File,

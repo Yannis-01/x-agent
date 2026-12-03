@@ -328,7 +328,7 @@ version = "0.17"
 [ "dependencies"."sdk-integration-contracts" ]
 "workspace" = true
 
-[ "dependencies"."session-management-contracts" ]
+[ "dependencies"."context-management-contracts" ]
 "workspace" = true
 
 [ "dependencies"."tool-execution-contracts" ]

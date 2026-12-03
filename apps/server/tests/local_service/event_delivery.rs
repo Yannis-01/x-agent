@@ -68,7 +68,12 @@ async fn event_delivery_counts_live_transports_and_releases_closed_connections()
     .await;
     assert!(created.starts_with("HTTP/1.1 201"), "{created}");
     let events = format!("/api/v1/sessions/{SESSION}/events");
-    let mut sse = start_sse(addr, &format!("/api/v1/event?session_id={SESSION}"), &reader).await;
+    let mut sse = start_sse(
+        addr,
+        &format!("/api/v1/event?session_id={SESSION}"),
+        &reader,
+    )
+    .await;
     let queued = post(addr, &format!("/api/v1/sessions/{SESSION}/turns"), &launcher, &json!({
         "request_id":"delivery-request", "idempotency_key":"delivery-idempotency", "input":"private payload"
     })).await;

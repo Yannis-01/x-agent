@@ -137,7 +137,7 @@ Receive-Job $stream -Keep
 ## 4. 自动化复测与停止服务
 
 ```powershell
-# 在 CodeAgentContracts 的 v0.1.1-community-model.1 检出中运行。
+# 在 CodeAgentContracts 的 v0.1.6-community-model.1 检出中运行。
 # cargo test --offline --locked -p model-access-contracts --test model_runtime
 
 # 以下命令在 Core 仓库根目录执行。
@@ -167,6 +167,6 @@ $server.WaitForExit(15000)
 
 当前支持两个内置 HTTPS 协议档。适配器测试覆盖 SSE 与上游非流式 JSON，服务端验证以 Settings 流式 Turn 为主。Windows 管理写钥使用 DPAPI。独立可扩展的 v4 codec 注册面、完整 StopReason 与媒体投影、非 Windows AES 凭据兼容，以及生成式 Provider 管理 SDK 绑定尚未验收。
 
-Core 固定依赖 CodeAgentContracts 的社区预发布标签 `v0.1.1-community-model.1`。本指南验证的是持久化会话 `/turns`。上游新增的 V2 `/promptAsync` 属于另一模型装配入口。
+Core 固定依赖 CodeAgentContracts 的社区预发布标签 `v0.1.6-community-model.1`。本指南验证的是持久化会话 `/turns`。上游新增的 V2 `/promptAsync` 属于另一模型装配入口。
 
 上游 SSE 迁移保留 `033–035`，选模修订迁移编号为 `036`。已经应用旧开发分支选模迁移 `033` 的测试库存在编号和校验和冲突。按第 1 节使用新的隔离数据目录，避免直接打开该旧测试库。

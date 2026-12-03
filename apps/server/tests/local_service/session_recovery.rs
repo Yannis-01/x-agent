@@ -156,7 +156,12 @@ async fn session_recovery_sse_snapshot_checks_digest() {
     let directory = fixture();
     let service = Running::start(directory.path()).await;
     corrupt(directory.path(), "alpha", "payload_json = '{}' ");
-    let response = get(service.addr, "/api/v1/event/snapshot?session_id=alpha", &auth()).await;
+    let response = get(
+        service.addr,
+        "/api/v1/event/snapshot?session_id=alpha",
+        &auth(),
+    )
+    .await;
     assert!(response.starts_with("HTTP/1.1 409"), "{response}");
     assert_quarantined(service.addr, "event_payload_digest_mismatch").await;
     let response = get(service.addr, "/api/v1/event?session_id=alpha", &auth()).await;

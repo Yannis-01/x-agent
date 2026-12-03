@@ -6,7 +6,7 @@ use agent_runtime_contracts::{
 use authorization_and_approval_contracts::ApprovalBindingRecord;
 use core_contracts::DurableTurnTransition;
 
-use session_management_contracts::services::EffectLedgerService;
+use context_management_contracts::services::EffectLedgerService;
 
 use cordis_plugin_sdk::{
     GenerationCancellation, InjectSpec, Plugin, PluginRunContext, ResourceError, Service,

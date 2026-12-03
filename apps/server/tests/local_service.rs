@@ -144,7 +144,9 @@ async fn shutdown_closes_an_idle_event_stream_and_captures_a_snapshot() {
     std::fs::create_dir_all(database.parent().unwrap()).unwrap();
     let store = codeagent_plugin_session_management::storage::SqliteStore::open(&database).unwrap();
     let now = "2026-11-22T00:00:00Z";
-    store.create_workspace("w", "local-user", ".", "local", now).unwrap();
+    store
+        .create_workspace("w", "local-user", ".", "local", now)
+        .unwrap();
     store
         .create_session("open", "w", "cfg", "2027-02-20T00:00:00Z", now)
         .unwrap();
@@ -191,7 +193,9 @@ async fn cancelling_the_service_future_closes_accepted_streams() {
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     let store = codeagent_plugin_session_management::storage::SqliteStore::open(path).unwrap();
     let now = "2026-11-22T00:00:00Z";
-    store.create_workspace("w", "local-user", ".", "local", now).unwrap();
+    store
+        .create_workspace("w", "local-user", ".", "local", now)
+        .unwrap();
     store
         .create_session("open", "w", "cfg", "2027-02-20T00:00:00Z", now)
         .unwrap();
