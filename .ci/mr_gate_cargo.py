@@ -1,4 +1,5 @@
 """Recover Cargo's structured source diagnostics from BotGate 1.4 raw event logs."""
+from bisect import bisect_left
 import json
 from pathlib import Path
 import re
@@ -61,6 +62,45 @@ def key(diagnostic):
     return tuple(diagnostic.get(field) for field in ("file", "line", "column", "code", "level", "message"))
 
 
+def target_id(event, root):
+    manifest = workspace_path(event.get("manifest_path") or "", root)
+    target = event.get("target") or {}
+    name, kind = target.get("name"), target.get("kind")
+    if not manifest or not name or not kind:
+        return None
+    # Cargo package IDs contain the absolute checkout URL. The manifest and
+    # named Cargo target stay comparable between the two isolated checkouts.
+    return json.dumps([manifest, name, sorted(kind)], separators=(",", ":"))
+
+
+def absence_observed(row, opposite_step):
+    """Did Cargo check enough of the opposite tree to assert absence here?"""
+    coverage = opposite_step.get("cargoCoverage")
+    if coverage is None:
+        return "cargoTargets" not in row
+    if coverage["success"]:
+        return True
+    # A failed build doesn't emit artifacts for every selected package. The
+    # same source diagnostic can have been observed in several targets.
+    completed = coverage["completedTargets"]
+    targets = row.get("cargoTargets") or []
+    for target in targets:
+        index = bisect_left(completed, target)
+        if index == len(completed) or completed[index] != target:
+            return False
+    return bool(targets)
+
+
+def artifact_complete(event, all_targets, variants):
+    # --all-targets can run both a regular library/binary/example and its
+    # unit-test harness. Seeing only one unit cannot establish absence.
+    info = event["target"]
+    if all_targets and info.get("test", True) and set(info["kind"]) - {"test", "bench", "custom-build"}:
+        variants.add((event.get("profile") or {}).get("test"))
+        return {False, True}.issubset(variants)
+    return True
+
+
 def detailed_diagnostics(step, output, root):
     if "rawLog" not in step or not step["rawLog"]:
         return None
@@ -71,16 +111,28 @@ def detailed_diagnostics(step, output, root):
     if not path.resolve().is_relative_to(output.resolve()):
         return None
     diagnostics = {}
-    complete = False
+    success = None
+    observed = set()
+    completed = set()
+    variants = {}
+    all_targets = "--all-targets" in (step.get("command") or [])
     try:
         with path.open("rb") as stream:
             for event in cargo_events(stream):
-                if event.get("reason") == "build-finished":
-                    complete = True
-                if event.get("reason") != "compiler-message":
+                reason = event.get("reason")
+                if reason == "build-finished":
+                    success = event.get("success")
+                if reason not in ("compiler-artifact", "compiler-message"):
                     continue
                 manifest = Path(event.get("manifest_path") or "")
                 if manifest.is_absolute() and not manifest.is_relative_to(root):
+                    continue
+                target = target_id(event, root)
+                if target:
+                    observed.add(target)
+                if reason == "compiler-artifact":
+                    if target and artifact_complete(event, all_targets, variants.setdefault(target, set())):
+                        completed.add(target)
                     continue
                 message = event["message"]
                 if message["level"] not in ("warning", "error", "failure-note"):
@@ -94,11 +146,17 @@ def detailed_diagnostics(step, output, root):
                     item = dict(file=source, line=span["line_start"], column=span["column_start"],
                                 code=(message.get("code") or {}).get("code"), level=message["level"],
                                 message=message["message"])
-                    diagnostics[key(item)] = item
+                    entry = diagnostics.setdefault(key(item), dict(item, cargoTargets=set()))
+                    if target:
+                        entry["cargoTargets"].add(target)
     except (OSError, ValueError, KeyError, TypeError):
         return None
-    if not complete:
+    if not isinstance(success, bool):
         return None
+    step["cargoCoverage"] = {"success": success, "observedTargets": sorted(observed),
+                            "completedTargets": sorted(completed)}
+    for item in diagnostics.values():
+        item["cargoTargets"] = sorted(item["cargoTargets"])
     # Cargo writes some diagnostics (e.g. workspace manifest warnings) only to
     # stderr. Keep BotGate's parsed versions alongside individual compiler findings.
     for item in step.get("diagnostics") or []:

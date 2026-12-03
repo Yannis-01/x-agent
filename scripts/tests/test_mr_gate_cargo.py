@@ -16,23 +16,29 @@ class CargoDiagnostics(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
 
-    def create_report(self, checkout, *, finished=True):
+    def create_report(self, checkout, *, finished=True, success=False, extra_targets=(), artifacts=()):
         output = checkout / ".botgate"
         (output / "logs").mkdir(parents=True)
         message = {"reason": "compiler-message", "manifest_path": str(checkout / "Cargo.toml"),
+                   "target": {"kind": ["lib"], "name": "app", "test": True},
                    "message": {"message": "unused value", "level": "error", "code": {"code": "E0308"},
                                "spans": [{"is_primary": True, "file_name": str(checkout / "src/lib.rs"),
                                           "line_start": 12, "column_start": 4}]}}
         line = (json.dumps(message) + "\n").encode()
         events = [("stdout", line[:20]), ("stderr", b"cargo output"), ("stdout", line[20:] + line)]
+        extra = [dict(message, target=target) for target in extra_targets]
+        extra += [{"reason": "compiler-artifact", "manifest_path": message["manifest_path"],
+                   "target": target, "profile": {"test": test}} for target, test in artifacts]
         if finished:
-            events.append(("stdout", b'{"reason":"build-finished","success":false}\n'))
+            extra.append({"reason": "build-finished", "success": success})
+        events.extend(("stdout", (json.dumps(event) + "\n").encode()) for event in extra)
         with (output / "logs/clippy.log").open("wb") as log:
             log.write(b"step: clippy\n\n[stdout]\n\n[stderr]\n\n")
             for seq, (stream, chunk) in enumerate(events):
                 log.write(f"[event seq={seq} stream={stream} at=2026-01-01T00:00:00Z]\n".encode() + chunk + b"\n")
             log.write(b"\nexit_code: Some(101)\n")
         step = {"name": "clippy", "component": "clippy", "phase": "run", "rawLog": ".botgate/logs/clippy.log",
+                "command": ["cargo", "clippy", "--all-targets", "--message-format=json"],
                 "diagnostics": [{"message": "error: could not compile `app` due to 1 previous error"},
                                 {"file": "Cargo.toml", "message": "unused workspace dependency"}]}
         return {"steps": [step]}, output
@@ -57,6 +63,34 @@ class CargoDiagnostics(unittest.TestCase):
             (package / "src/lib.rs").touch()
             self.assertEqual(cargo.workspace_path("src/lib.rs", self.root, package / "Cargo.toml"),
                              f"crates/{name}/src/lib.rs")
+
+    def test_same_source_is_deduplicated_with_all_target_identities_across_checkouts(self):
+        lib = {"kind": ["lib"], "name": "app", "test": True}
+        cli = {"kind": ["bin"], "name": "app", "test": True}
+        current, a = self.create_report(self.root / "current", extra_targets=[cli, lib], success=True)
+        base, b = self.create_report(self.root / "base", artifacts=[(lib, False), (lib, True)])
+        cargo.enrich_reports(current, base, a, b, a.parent, b.parent)
+        now, old = current["steps"][0], base["steps"][0]
+        source, native = now["diagnostics"]
+        self.assertEqual(len(source["cargoTargets"]), 2)
+        self.assertNotIn("cargoTargets", native)
+        self.assertEqual(old["diagnostics"][0]["cargoTargets"], old["cargoCoverage"]["completedTargets"])
+        self.assertFalse(cargo.absence_observed(source, old))  # The bin was never checked on master.
+        self.assertTrue(cargo.absence_observed(old["diagnostics"][0], now))
+        # This one diagnostic was observed only on the lib, which finished even though Cargo failed.
+        self.assertTrue(cargo.absence_observed(old["diagnostics"][0], old))
+        json.dumps([now, old])
+
+    def test_early_failure_after_only_one_build_variant_is_not_completed_coverage(self):
+        lib = {"kind": ["lib"], "name": "app", "test": True}
+        for index, artifacts in enumerate(([], [(lib, False)], [(lib, True)])):
+            with self.subTest(artifacts=artifacts):
+                report, out = self.create_report(self.root / str(index), artifacts=artifacts)
+                step = report["steps"][0]
+                source = cargo.detailed_diagnostics(step, out, out.parent)[0]
+                self.assertEqual(step["cargoCoverage"]["observedTargets"], source["cargoTargets"])
+                self.assertFalse(cargo.absence_observed(source, step))
+                self.assertFalse(cargo.absence_observed(source, {}))
 
 
 if __name__ == "__main__":

@@ -1,12 +1,14 @@
 import importlib.util
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
 
 
 source = Path(__file__).resolve().parents[2] / ".ci/mr_gate_diff.py"
+sys.path.insert(0, str(source.parent))
 spec = importlib.util.spec_from_file_location("mr_gate_diff", source)
 diff = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(diff)
@@ -61,6 +63,48 @@ class GateComparison(unittest.TestCase):
         self.assertEqual([r["line"] for r in report["resolved_findings"]], [2])
         self.assertEqual([r["line"] for r in report["added_findings"]], [5])
         self.assertEqual(report["existing_findings"], [])
+
+    def test_generated_sdk_compares_real_files_once_across_all_steps(self):
+        base = self.root / "pinned"
+        generated = Path("clients/agent-client-sdk/rust/src/gen/api.rs")
+        for checkout, prefix in [(base, ""), (self.root, "// generated prefix\n")]:
+            path = checkout / generated
+            path.parent.mkdir(parents=True)
+            path.write_text(prefix + self.content)
+            path.with_name("stable.rs").write_text(self.content)
+        old = diagnostic(generated.as_posix(), 2)
+        new = diagnostic(generated.as_posix(), 3)
+        stable = diagnostic(generated.with_name("stable.rs").as_posix(), 2)
+        steps = ["clippy", "doc-check", "check"]
+        with patch.object(diff.subprocess, "run", wraps=subprocess.run) as git:
+            report = diff.compare_reports({"steps": [step(new, stable, name=s) for s in steps]},
+                                          {"steps": [step(old, stable, name=s) for s in steps]},
+                                          self.root, base, self.base)
+        self.assertEqual(len(report["existing_findings"]), 6)
+        self.assertFalse(report["added_findings"] or report["resolved_findings"])
+        commands = [call.args[0] for call in git.call_args_list]
+        self.assertEqual(sum("--no-index" in c for c in commands), 1)
+        self.assertEqual(sum("ls-files" in c for c in commands), 1)
+
+    def test_reindent_projects_column_and_keeps_new_site_distinct(self):
+        (self.root / "src.rs").write_text(self.content.replace("    let unused", "        let unused"))
+        self.git("add", "src.rs")
+        old = {**diagnostic(), "column": 9}
+        same = {**diagnostic(), "column": 13}
+        other = {**diagnostic(), "column": 17}
+        report = self.compare([step(old)], [step(other, same)])
+        self.assertEqual([r["column"] for r in report["existing_findings"]], [13])
+        self.assertEqual([r["column"] for r in report["added_findings"]], [17])
+        self.assertFalse(report["resolved_findings"])
+
+    def test_replaced_statement_with_same_location_rule_and_message_is_new(self):
+        (self.root / "src.rs").write_text(self.content.replace("let unused = 1", "let unused = 2"))
+        self.git("add", "src.rs")
+        item = {**diagnostic(), "column": 9}
+        report = self.compare([step(item)], [step(item)])
+        self.assertFalse(report["existing_findings"])
+        self.assertEqual(len(report["added_findings"]), 1)
+        self.assertEqual(len(report["resolved_findings"]), 1)
 
     def test_duplicate_locationless_diagnostics_and_test_cases(self):
         old = diagnostic(None, None, "could not compile pkg", None, "error")
@@ -141,6 +185,32 @@ class GateComparison(unittest.TestCase):
         self.assertEqual(result["uncompared_steps"], [{"step": "clippy", "reason": "基线日志不完整"}])
         self.assertEqual(len(result["unclassified_findings"]), 1)
         self.assertFalse(result["existing_findings"] or result["resolved_findings"] or result["added_findings"])
+
+    def test_failed_cargo_runs_only_assert_absence_for_completed_units(self):
+        def unit(target, message):
+            return {**diagnostic(message=message), "cargoTargets": [target]}
+
+        coverage = {"success": False, "completedTargets": ["ok"], "observedTargets": ["broken", "ok"]}
+        shared = unit("broken", "on both sides")
+        before = step(shared, unit("ok", "resolved"), unit("broken", "missing on current"),
+                      status="failed", failureClass="code-failure", cargoCoverage=coverage)
+        now = step(shared, unit("ok", "new"), unit("broken", "missing on base"),
+                   status="failed", failureClass="code-failure", cargoCoverage=coverage)
+        report = self.compare([before], [now])
+        self.assertEqual(report["status"], "partial")
+        for group, msg in [("existing", "on both sides"), ("added", "new"),
+                           ("resolved", "resolved"), ("unclassified", "missing on base")]:
+            self.assertEqual([r["message"] for r in report[group + "_findings"]], [msg])
+            self.assertNotIn("cargoTargets", report[group + "_findings"][0])
+        self.assertIn("1 条基线命中", report["uncompared_steps"][0]["reason"])
+
+        # Failure does not invalidate positive evidence or a clean opposite run.
+        base_success = step(cargoCoverage={"success": True, "completedTargets": [], "observedTargets": []})
+        result = self.compare([base_success], [step(unit("new-crate", "observed"), cargoCoverage=coverage)])
+        self.assertEqual(result["status"], "compared")
+        self.assertEqual([r["message"] for r in result["added_findings"]], ["observed"])
+        matched = self.compare([step(shared, cargoCoverage=coverage)], [step(shared, cargoCoverage=coverage)])
+        self.assertEqual(matched["status"], "compared")
 
 
 if __name__ == "__main__":

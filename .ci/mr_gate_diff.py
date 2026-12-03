@@ -1,9 +1,13 @@
 """Compare BotGate run diagnostics using their check, message and Git-mapped source location."""
 from bisect import bisect_right
-from collections import defaultdict, deque
+from collections import Counter, defaultdict, deque
+import filecmp
 import os
+from pathlib import Path
 import re
 import subprocess
+
+from mr_gate_cargo import absence_observed
 
 
 def run_steps(report):
@@ -39,9 +43,12 @@ def findings(step, roots):
 
     def append(kind, item, code, level, message):
         path = relative_text(str(item.get("file") or "").replace("\\", "/"), roots).removeprefix("./")
-        rows.append({"step": name, "kind": kind, "code": code or name, "level": level or "warning",
-                     "path": path, "line": item.get("line"), "column": item.get("column"),
-                     "message": relative_text(message, roots)})
+        row = {"step": name, "kind": kind, "code": code or name, "level": level or "warning",
+               "path": path, "line": item.get("line"), "column": item.get("column"),
+               "message": relative_text(message, roots)}
+        if "cargoTargets" in item:
+            row["cargoTargets"] = item["cargoTargets"]
+        rows.append(row)
 
     for diagnostic in step.get("diagnostics") or []:
         append("diagnostic", diagnostic, diagnostic.get("code"), diagnostic.get("level"), diagnostic.get("message"))
@@ -64,14 +71,51 @@ def comparable_run(step, rows):
     return bool(rows) and not step.get("missingTools") and (step.get("failureClass") == "code-failure" or has_diagnostics)
 
 
-class StagedLocations:
-    """Project old line numbers onto unchanged lines in the staged pre-merge."""
+def reindented_lines(body, old_start, new_start, count):
+    """Map only unique source lines in a block changed solely by leading ASCII spaces."""
+    lines = body.split(b"\n")
+    before = [s[1:] for s in lines if s.startswith(b"-")]
+    after = [s[1:] for s in lines if s.startswith(b"+")]
+    source = [s.lstrip(b" ") for s in before]
+    if len(source) != count or source != [s.lstrip(b" ") for s in after]:
+        return {}
+    counts = Counter(source)
+    return {old_start + i: (new_start + i, len(old) - len(code), len(new) - len(old))
+            for i, (old, new, code) in enumerate(zip(before, after, source))
+            if code and not code.startswith(b"\t") and counts[code] == 1}
 
-    def __init__(self, root, base_sha):
+
+def parse_patch(raw):
+    starts, shifts, reindented = [], [], {}
+    shift = 0
+    hunks = list(re.finditer(rb"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@[^\n]*\n", raw, re.M))
+    for i, match in enumerate(hunks):
+        start, before = int(match[1]), int(match[2] or b"1")
+        new_start, after = int(match[3]), int(match[4] or b"1")
+        if before:
+            starts.append(start)
+            shifts.append(None)
+            if before == after:
+                end = hunks[i + 1].start() if i + 1 < len(hunks) else len(raw)
+                reindented.update(reindented_lines(raw[match.end():end], start, new_start, before))
+        # A pure insertion takes effect *after* the hunk's stated old line.
+        starts.append(start + (before or 1))
+        shift += after - before
+        shifts.append(shift)
+    return starts, shifts, reindented
+
+
+class StagedLocations:
+    """Project locations through the staged pre-merge and its generated source files."""
+
+    def __init__(self, root, base_root, base_sha):
         self.root = root
+        self.base_root = base_root
         self.base_sha = base_sha
         self.changed = {}
         self.line_maps = {}
+        self.tracked = None
+        self.checked_sources = set()
         data = self.diff("--name-status", "-z")
         fields = iter(data.split(b"\0")[:-1])
         for status in fields:
@@ -88,39 +132,55 @@ class StagedLocations:
                                         "--no-ext-diff", "--no-textconv", *arguments, self.base_sha, "--", *paths],
                                        cwd=self.root)
 
-    def line_map(self, old, new):
-        if old in self.line_maps:
-            return self.line_maps[old]
-        raw = self.diff("--unified=0", "--no-color", paths=[old] if old == new else [old, new])
-        starts, shifts = [], []
-        shift = 0
-        for match in re.finditer(rb"^@@ -(\d+)(?:,(\d+))? \+\d+(?:,(\d+))? @@", raw, re.M):
-            start, before, after = int(match[1]), int(match[2] or b"1"), int(match[3] or b"1")
-            if before:
-                # These old lines were replaced or removed and have no corresponding new line.
-                starts.append(start)
-                shifts.append(None)
-            # A pure insertion takes effect *after* the hunk's stated old line.
-            starts.append(start + (before or 1))
-            shift += after - before
-            shifts.append(shift)
-        self.line_maps[old] = starts, shifts
-        return starts, shifts
+    def generated_map(self, name):
+        # Both checkouts regenerate the untracked SDK. Inspect only diagnosed
+        # files, at most once per comparison, without walking Cargo's target tree.
+        if self.root == self.base_root or name in self.checked_sources:
+            return
+        self.checked_sources.add(name)
+        path = Path(name)
+        if not path.parts or path.anchor or ".." in path.parts:
+            return
+        if self.tracked is None:
+            listing = subprocess.check_output(["git", "ls-files", "--cached", "-z"], cwd=self.root)
+            self.tracked = {os.fsdecode(p) for p in listing.split(b"\0") if p}
+        if name in self.tracked:
+            return
+        old, new = (self.base_root / path).resolve(), (self.root / path).resolve()
+        if not old.is_relative_to(self.base_root) or not new.is_relative_to(self.root):
+            return
+        if not old.is_file() or not new.is_file() or filecmp.cmp(old, new, shallow=False):
+            return
+        result = subprocess.run(["git", "diff", "--no-index", "--no-ext-diff", "--no-textconv",
+                                 "--unified=0", "--no-color", "--", old, new], cwd=self.root, stdout=subprocess.PIPE)
+        if result.returncode not in (0, 1):
+            result.check_returncode()
+        self.changed[name] = name
+        self.line_maps[name] = parse_patch(result.stdout)
 
-    def project(self, path, line):
+    def project(self, path, line, column):
+        if path not in self.changed and path and line:
+            self.generated_map(path)
         if path not in self.changed:
-            return path, line
+            return path, line, column
         new = self.changed[path]
         if new is None or not line:
-            return new, line
-        starts, shifts = self.line_map(path, new)
+            return new, line, column
+        if path not in self.line_maps:
+            raw = self.diff("--unified=0", "--no-color", paths=[path] if path == new else [path, new])
+            self.line_maps[path] = parse_patch(raw)
+        starts, shifts, reindented = self.line_maps[path]
+        if line in reindented:
+            moved, indentation, delta = reindented[line]
+            if column is None or column > indentation:
+                return new, moved, None if column is None else column + delta
         index = bisect_right(starts, line) - 1
         shift = shifts[index] if index >= 0 else 0
-        return (None, line) if shift is None else (new, line + shift)
+        return (None, line, column) if shift is None else (new, line + shift, column)
 
 
-def key(row, path, line):
-    return row["kind"], row["code"], row["level"], path, line, row["column"], row["message"]
+def key(row, path, line, column):
+    return row["kind"], row["code"], row["level"], path, line, column, row["message"]
 
 
 def compare_reports(current, baseline, root, base_root, base_sha):
@@ -128,7 +188,7 @@ def compare_reports(current, baseline, root, base_root, base_sha):
     live, old = run_steps(current), run_steps(baseline)
     current_roots = (current.get("cwd"), root.as_posix())
     old_roots = (baseline.get("cwd"), base_root.as_posix())
-    locations = StagedLocations(root, base_sha)
+    locations = StagedLocations(root, base_root, base_sha)
     out = {"status": "compared", "base_sha": base_sha, "added_findings": [], "existing_findings": [],
            "resolved_findings": [], "unclassified_findings": [], "uncompared_steps": []}
     compared_steps = 0
@@ -156,19 +216,37 @@ def compare_reports(current, baseline, root, base_root, base_sha):
         compared_steps += 1
         remaining = defaultdict(deque)
         for row in before:
-            path, line = locations.project(row["path"], row["line"])
-            remaining[key(row, path, line)].append(row)
+            location = locations.project(row["path"], row["line"], row["column"])
+            remaining[key(row, *location)].append(row)
+        unknown_now = unknown_old = 0
         for row in now:
-            matches = remaining.get(key(row, row["path"], row["line"]))
+            matches = remaining.get(key(row, row["path"], row["line"], row["column"]))
             if matches:
                 matches.popleft()
                 out["existing_findings"].append(row)
-            else:
+            elif absence_observed(row, old_step):
                 out["added_findings"].append(row)
+            else:
+                unknown_now += 1
+                out["unclassified_findings"].append(row)
         for rows in remaining.values():
-            out["resolved_findings"].extend(rows)
+            for row in rows:
+                if absence_observed(row, new_step):
+                    out["resolved_findings"].append(row)
+                else:
+                    unknown_old += 1
+        if unknown_now or unknown_old:
+            gaps = []
+            if unknown_now:
+                gaps.append(f"基线未完整检查对应目标，{unknown_now} 条本次命中无法确认是否新增")
+            if unknown_old:
+                gaps.append(f"本次未完整检查对应目标，{unknown_old} 条基线命中无法确认是否已解决")
+            out["uncompared_steps"].append({"step": name, "reason": "；".join(gaps)})
     if out["uncompared_steps"]:
         out.update(status="partial", reason="部分检查的两次结果无法比较")
     if not compared_steps:
         out.update(status="unavailable", reason="没有取得两侧可对比的检查结果")
+    for group in ("added_findings", "existing_findings", "resolved_findings", "unclassified_findings"):
+        for row in out[group]:
+            row.pop("cargoTargets", None)
     return out
