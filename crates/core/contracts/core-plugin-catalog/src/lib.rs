@@ -38,10 +38,10 @@ pub const BUILTIN_PLUGINS: &[LogicalPluginDescriptor] = &[
         delivered: true,
     },
     LogicalPluginDescriptor {
-        plugin_id: "tool_execution",
+        plugin_id: "tool_runtime",
         domain: "tools-and-extensions",
-        directory: "crates/core/plugins/tools-and-extensions/tool-execution",
-        crate_name: Some("codeagent_plugin_tool_execution"),
+        directory: "crates/core/plugins/tools-and-extensions/tool-runtime",
+        crate_name: Some("codeagent_plugin_tool_runtime"),
         delivered: true,
     },
     LogicalPluginDescriptor {

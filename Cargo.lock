@@ -742,7 +742,7 @@ dependencies = [
  "codeagent-plugin-sdk-integration",
  "codeagent-plugin-security-checks",
  "codeagent-plugin-session-management",
- "codeagent-plugin-tool-execution",
+ "codeagent-plugin-tool-runtime",
  "codeagent-plugin-updates-and-operations",
  "codeagent-sdk",
  "configuration-and-feature-flags-contracts",
@@ -1019,7 +1019,7 @@ name = "codeagent-plugin-fs"
 version = "0.1.0"
 dependencies = [
  "agent-runtime-activity",
- "codeagent-plugin-tool-execution",
+ "codeagent-plugin-tool-runtime",
  "configuration-and-feature-flags-contracts",
  "cordis-plugin-sdk",
  "core-contracts",
@@ -1156,7 +1156,7 @@ dependencies = [
  "axum",
  "bytes",
  "cac-codec-openai",
- "codeagent-plugin-tool-execution",
+ "codeagent-plugin-tool-runtime",
  "cordis-plugin-sdk",
  "core-contracts",
  "core-plugin-catalog",
@@ -1414,24 +1414,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "codeagent-plugin-tool-execution"
-version = "0.1.0"
-dependencies = [
- "agent-runtime-contracts",
- "background-jobs-contracts",
- "codeagent-plugin-observability-service",
- "cordis-plugin-sdk",
- "core-contracts",
- "core-plugin-catalog",
- "futures-util",
- "observability-service-contracts",
- "serde_json",
- "thiserror",
- "tokio",
- "tool-execution-contracts",
-]
-
-[[package]]
 name = "codeagent-plugin-tool-fs"
 version = "0.1.0"
 dependencies = [
@@ -1453,6 +1435,24 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+]
+
+[[package]]
+name = "codeagent-plugin-tool-runtime"
+version = "0.1.0"
+dependencies = [
+ "agent-runtime-contracts",
+ "codeagent-plugin-observability-service",
+ "cordis-plugin-sdk",
+ "core-contracts",
+ "core-plugin-catalog",
+ "futures-util",
+ "observability-service-contracts",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tool-execution-contracts",
 ]
 
 [[package]]
@@ -1584,7 +1584,7 @@ dependencies = [
 name = "codeagent-tutorial-greet-tool"
 version = "0.1.0"
 dependencies = [
- "codeagent-plugin-tool-execution",
+ "codeagent-plugin-tool-runtime",
  "cordis-rs",
  "serde",
  "serde_json",
@@ -1731,7 +1731,7 @@ dependencies = [
  "codeagent-plugin-security-checks",
  "codeagent-plugin-session-management",
  "codeagent-plugin-storage",
- "codeagent-plugin-tool-execution",
+ "codeagent-plugin-tool-runtime",
  "codeagent-plugin-updates-and-operations",
  "configuration-and-feature-flags-contracts",
  "context-management-contracts 0.1.0",

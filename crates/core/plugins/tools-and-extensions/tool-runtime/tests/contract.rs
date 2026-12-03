@@ -23,7 +23,7 @@ impl Plugin for Foreign {
 #[tokio::test]
 async fn factory_rejects_a_component_from_another_logical_owner_before_prepare() {
     let runtime = Runtime::new(tokio::runtime::Handle::current());
-    let error = codeagent_plugin_tool_execution::Factory
+    let error = codeagent_plugin_tool_runtime::Factory
         .activate(&runtime.context(), Foreign, ())
         .await
         .err()

@@ -202,7 +202,7 @@ NON_PRODUCTION_TARGET_KINDS = {"test", "bench"}
 NON_PRODUCTION_SOURCE_DIRECTORIES = {"tests", "benches", "target"}
 LIFECYCLE_EXCLUDED_TARGET_KINDS = NON_PRODUCTION_TARGET_KINDS | {"example"}
 LIFECYCLE_EXCLUDED_SOURCE_DIRECTORIES = NON_PRODUCTION_SOURCE_DIRECTORIES | {"examples"}
-TOOL_EXECUTION = Path("crates/core/plugins/tools-and-extensions/tool-execution")
+TOOL_EXECUTION = Path("crates/core/plugins/tools-and-extensions/tool-runtime")
 
 
 def layer_of(location):

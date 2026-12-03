@@ -1,5 +1,4 @@
 use super::super::LocalToolRegistry;
-use core_contracts::*;
 use tool_execution_contracts::*;
 use std::{
     num::NonZeroUsize,

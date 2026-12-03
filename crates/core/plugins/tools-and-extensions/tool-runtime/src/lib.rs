@@ -105,4 +105,4 @@ pub use descriptor::{DESCRIPTOR, PLUGIN_ID};
 pub use plugin::{Activation, Factory};
 
 #[cfg(test)]
-extern crate self as codeagent_plugin_tool_execution;
+extern crate self as codeagent_plugin_tool_runtime;

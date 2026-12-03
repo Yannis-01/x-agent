@@ -6,8 +6,8 @@ pub struct GreetToolPlugin;
 
 impl Plugin for GreetToolPlugin {
     type Config = crate::GreetToolConfig;
-    type Input = Arc<codeagent_plugin_tool_execution::ToolCatalog>;
-    type PrepareError = codeagent_plugin_tool_execution::ToolCatalogError;
+    type Input = Arc<codeagent_plugin_tool_runtime::ToolCatalog>;
+    type PrepareError = codeagent_plugin_tool_runtime::ToolCatalogError;
     type ApplyError = ResourceError;
 
     fn name(&self) -> &str {

@@ -5,11 +5,12 @@ use cordis_plugin_sdk::ServiceVisibility;
 mod observation;
 #[path = "output.rs"]
 mod output;
-use codeagent_plugin_tool_execution::{
+use codeagent_plugin_tool_runtime::{
     ToolRuntimeHost, ToolRuntimeLimits, ToolRuntimeProviderPlugin,
 };
 use cordis_plugin_sdk::*;
-use core_contracts::*;
+use core_contracts::CallContext;
+
 use tool_execution_contracts::*;
 use observability_service_contracts::OperationRecorder;
 pub use observation::test_recorder;
@@ -183,7 +184,7 @@ impl Fixture {
             .plugin(
                 CaptureRewriter,
                 CaptureRewriterConfig {
-                    config: codeagent_plugin_tool_execution::ToolInputRewriterConfig {
+                    config: codeagent_plugin_tool_runtime::ToolInputRewriterConfig {
                         scope,
                         priority,
                         rewriter,
@@ -380,7 +381,7 @@ impl Plugin for RewrittenToolPlugin {
     type Config = RewrittenToolConfig;
     type Input = Self::Config;
     type PrepareError = Infallible;
-    type ApplyError = codeagent_plugin_tool_execution::ToolRuntimeProviderError;
+    type ApplyError = codeagent_plugin_tool_runtime::ToolRuntimeProviderError;
     fn name(&self) -> &str {
         "test.rewritten-tool"
     }
@@ -396,9 +397,9 @@ impl Plugin for RewrittenToolPlugin {
         config: &Self::Input,
     ) -> Result<(), Self::ApplyError> {
         let rewrite = config.rewriter.clone();
-        let required = codeagent_plugin_tool_execution::ToolInputRewriterPlugin::install_owned(
+        let required = codeagent_plugin_tool_runtime::ToolInputRewriterPlugin::install_owned(
             context.clone(),
-            &codeagent_plugin_tool_execution::ToolInputRewriterConfig {
+            &codeagent_plugin_tool_runtime::ToolInputRewriterConfig {
                 scope: config.scope.clone(),
                 priority: 0,
                 rewriter: Arc::new(move |input| {
@@ -439,7 +440,7 @@ impl Plugin for RewrittenToolPlugin {
 
 #[derive(Clone)]
 struct CaptureRewriterConfig {
-    config: codeagent_plugin_tool_execution::ToolInputRewriterConfig,
+    config: codeagent_plugin_tool_runtime::ToolInputRewriterConfig,
     output: Arc<Mutex<Option<ToolInputRewriteRegistration>>>,
 }
 struct CaptureRewriter;
@@ -447,7 +448,7 @@ impl Plugin for CaptureRewriter {
     type Config = CaptureRewriterConfig;
     type Input = Self::Config;
     type PrepareError = Infallible;
-    type ApplyError = codeagent_plugin_tool_execution::ToolRuntimeProviderError;
+    type ApplyError = codeagent_plugin_tool_runtime::ToolRuntimeProviderError;
     fn name(&self) -> &str {
         "test.capture-rewriter"
     }
@@ -462,7 +463,7 @@ impl Plugin for CaptureRewriter {
         context: PluginRunContext,
         config: &Self::Input,
     ) -> Result<(), Self::ApplyError> {
-        let receipt = codeagent_plugin_tool_execution::ToolInputRewriterPlugin::install_owned(
+        let receipt = codeagent_plugin_tool_runtime::ToolInputRewriterPlugin::install_owned(
             context,
             &config.config,
         )

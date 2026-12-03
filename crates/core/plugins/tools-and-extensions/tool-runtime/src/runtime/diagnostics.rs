@@ -1,9 +1,6 @@
 //! Closed operation facts. Observation refusal never changes Runtime behavior.
-use core_contracts::*;
-use tool_execution_contracts::*;
-use agent_runtime_contracts::runtime::RuntimeLifecycle;
 use observability_service_contracts::{ObservationError, OperationCompletion, OperationContext, OperationErrorClass, OperationExecutionState, OperationFact, OperationKind, OperationOutcome, OperationReference, OperationRootReason, OperationStart, OperationToken, RecordedDecision, RecordedNotificationOutcome, RecordedNotificationRejection, RuntimeNotificationKind, RuntimeOperationStage};
-use tool_execution_contracts::{AskResolution, PreToolDecision, ToolCall, ToolExecutionState, ToolGuardDecision, ToolInvocationResult, ToolOutcome, ToolRuntimeError};
+use tool_execution_contracts::{AskResolution, PreToolDecision, ToolExecutionState, ToolGuardDecision, ToolInvocationResult, ToolOutcome, ToolRuntimeError};
 use observability_service_contracts::OperationRecorder;
 use std::{
     future::Future,

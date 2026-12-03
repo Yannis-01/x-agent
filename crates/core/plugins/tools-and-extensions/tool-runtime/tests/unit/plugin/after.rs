@@ -1,5 +1,7 @@
 //! Exercise the production installer receipt with real SDK/Runtime ownership.
 use super::*;
+
+use tool_execution_contracts::*;
 use crate::runtime_unit_support as support;
 use cordis_plugin_sdk::ServiceVisibility;
 use cordis_plugin_sdk::sdk::PropertyContextExt;
