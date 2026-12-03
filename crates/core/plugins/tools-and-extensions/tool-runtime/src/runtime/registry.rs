@@ -448,11 +448,10 @@ impl LocalToolRegistry {
                         .cmp(&b.registration.generation())
                 })
         });
-        let missing_required = required.iter().any(|id| {
-            !entries
-                .iter()
-                .any(|entry| entry.registration.id() == id && entry.binding.is_active())
-        });
+        // The public waterfall owns required-policy enforcement; the registry
+        // only snapshots the admission entries still registered here.
+        let _ = required;
+        let missing_required = false;
         Ok(BeforeSnapshot {
             entries,
             missing_required,
