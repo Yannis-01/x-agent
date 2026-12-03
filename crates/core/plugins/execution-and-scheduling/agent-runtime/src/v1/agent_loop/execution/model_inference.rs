@@ -10,7 +10,7 @@ use model_access_contracts::inference::{
 };
 use tool_execution_contracts::services::{TEXT_OPERATIONS, text_tool_name};
 
-/// Converts a preparation error into a kernel failure before an upstream usage receipt exists.
+/// 将准备阶段的错误转换为内核错误。此时尚未取得上游用量回执。
 pub(super) fn kernel_prepare_failure(error: CoreError) -> ModelFailure {
     match error {
         CoreError::InvalidConfig => ErrorCategory::Validation,
@@ -23,9 +23,8 @@ pub(super) fn kernel_prepare_failure(error: CoreError) -> ModelFailure {
     .into()
 }
 
-/// Projects the ordered kernel history into the primary inference request. Leading system
-/// messages become system blocks. Later system messages, retrieved context and tool feedback
-/// keep their positions. The remaining output budget and context cancellation enter the call.
+/// 将有序的内核消息转换成主流程推理请求。开头的系统消息进入独立的系统提示块，
+/// 后续的系统消息、检索上下文和工具反馈保留原顺序。请求同时携带剩余输出预算和取消令牌。
 pub(super) fn turn_input(request: &KernelModelRequest<'_>, context: &CallContext) -> AdapterCall {
     let mut system = Vec::new();
     let mut messages = Vec::new();
@@ -124,8 +123,8 @@ fn kernel_tool(
     })
 }
 
-/// Converts a terminal reply into one kernel action. This text kernel accepts one text block
-/// or one supported text tool request. A rejected reply still carries its confirmed usage.
+/// 将模型终态回复转换成一个内核动作。当前文本内核接受单个文本块或单个受支持的工具请求。
+/// 回复校验失败时，错误仍携带已确认的用量。
 pub(super) fn kernel_reply(reply: InferenceReply) -> Result<ModelReply, ModelFailure> {
     let usage = reply.usage;
     let invalid_reply = |category| ModelFailure::from(category).with_usage(Some(usage));

@@ -100,7 +100,7 @@ impl<'a, P: KernelModelProvider, G: KernelTextGateway> Kernel<'a, P, G> {
         }
     }
 
-    /// Installs the host's model runtime binding for the model steps in this Turn.
+    /// 装配宿主提供的模型运行时，供本轮的各次模型调用使用。
     pub fn with_model_runtime(mut self, runtime: &'a dyn TurnModelRuntime) -> Self {
         self.model_runtime = Some(runtime);
         self
@@ -325,9 +325,8 @@ impl<'a, P: KernelModelProvider, G: KernelTextGateway> Kernel<'a, P, G> {
         }
     }
 
-    /// Runs the next inference using the messages, remaining budget and deadline in `execution`.
-    /// For a catalogue Turn, emits text as the prepared stream yields it and settles trusted
-    /// usage when the terminal result carries a receipt. Returns the next kernel action or error.
+    /// 使用 `execution` 中的消息、剩余预算和截止时间发起下一次模型调用。
+    /// 目录模式下逐块转发文本增量，并按终态回执结算可信用量。返回下一步内核动作或错误。
     async fn model_step(
         &self,
         execution: &mut Execution<'_>,

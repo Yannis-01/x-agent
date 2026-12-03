@@ -1,4 +1,4 @@
-//! Request-scoped model invocation. The host supplies authenticated context.
+//! 请求作用域内的模型推理。认证后的调用上下文由宿主提供。
 
 use agent_runtime_contracts::TurnAdmissionScope;
 use codeagent_plugin_agent_runtime::v1::agent_loop::TurnModelRuntime;
@@ -58,9 +58,9 @@ impl TurnModelRuntime for BoundTurnRuntime<'_> {
 
 #[derive(Clone, Copy)]
 struct TurnBudget {
-    /// Remaining output budget available to this model step.
+    /// 本次模型调用可用的剩余输出 token 预算。
     tokens: u64,
-    /// Remaining cost in micros available to the bound provider.
+    /// 已绑定接入可用的剩余费用预算，以计费单位的百万分之一计。
     cost_micros: u64,
 }
 
@@ -88,7 +88,7 @@ fn kernel_tool(
     })
 }
 
-/// Runs inference with the caller identity, model visibility and deadline supplied by the host.
+/// 按宿主提供的调用主体、模型可见范围和截止时间执行推理。
 pub(crate) struct ScopedModelRuntime<'a> {
     source: RouteSource<'a>,
     context: CallContext,
@@ -109,8 +109,8 @@ struct CatalogScope<'a> {
 }
 
 impl<'a> ScopedModelRuntime<'a> {
-    /// Creates a handle for an authorized catalogue caller. The optional selector supplies the
-    /// session or user default model, and `routes` supplies workspace-specific visibility.
+    /// 为已授权的目录调用方创建运行时句柄。`selector` 可提供会话或用户的默认模型，
+    /// `routes` 可提供工作区的模型可见范围。
     pub(crate) fn for_catalog(
         catalog: &'a LlmRuntime,
         selector: Option<&'a dyn ModelSelectionBackend>,
@@ -129,8 +129,8 @@ impl<'a> ScopedModelRuntime<'a> {
 }
 
 impl CatalogScope<'_> {
-    /// Resolves an explicit model in the visible catalogue or the default for `context`.
-    /// A bare model ID must match one provider. A bare route must match the resolved default.
+    /// 在可见目录中解析指定模型，或按 `context` 解析默认模型。
+    /// 仅提供模型 ID 时须唯一匹配一个接入。仅提供接入时须与默认模型的接入一致。
     fn target(
         &self,
         target: Option<ModelTargetOptions>,
@@ -203,10 +203,9 @@ impl CatalogScope<'_> {
 }
 
 impl LlmRuntimeApi for ScopedModelRuntime<'_> {
-    /// Selects and binds the route for one dispatch. `options` supplies target and control
-    /// overrides for a catalogue caller. A Turn uses the provider previously verified by the
-    /// scheduler. `signal` adds cancellation alongside the host context's token and deadline.
-    /// The returned handle validates `AdapterCall` when the caller starts reading its stream.
+    /// 解析并绑定一次出站调用的路由。目录调用方可用 `options` 指定目标和控制项，
+    /// 正式 Turn 使用调度器已核验的接入。`signal` 是附加取消令牌，与宿主上下文的令牌
+    /// 和截止时间共同生效。调用方开始消费返回句柄的流时，运行时校验 `AdapterCall`。
     fn prepare_call(
         &self,
         options: Option<PrepareCallOptions>,
@@ -310,10 +309,10 @@ impl LlmRuntimeApi for ScopedModelRuntime<'_> {
     }
 }
 
-/// Validates and dispatches `call` on the prepared `route`. The effective request uses the
-/// prepared `controls`, the host `context`, and the caller's request budget. `signal` carries
-/// preparation-time cancellation. `turn` supplies the kernel's remaining token and cost budget.
-/// The stream yields adapter chunks and a single terminal success or failure with usage.
+/// 校验 `call` 并沿已准备的 `route` 分发。`model` 提供分片里的模型标识。实际请求使用
+/// 准备阶段的 `controls`、宿主 `context` 和调用方的请求预算。`signal` 是准备阶段的
+/// 附加取消令牌，`turn` 携带内核的剩余 token 和费用预算。
+/// 返回模型域分片，最终以唯一的成功或失败终态交付已知用量。
 fn stream_route(
     route: BoundRoute,
     model: ModelRef,
@@ -425,9 +424,8 @@ fn stream_route(
     })
 }
 
-/// Opens the bound adapter lazily and enforces the deadline plus host, preparation and input
-/// cancellation. `emit_tokens` forwards text via the context for callers using that sink.
-/// AgentLoop reads text chunks directly from the stream.
+/// 首次轮询时启动已绑定的适配器，检查截止时间和宿主、准备、请求三个来源的取消信号。
+/// `emit_tokens` 控制是否经上下文转发文本。AgentLoop 直接消费流中的文本增量。
 fn dispatch_bound(
     mut route: BoundRoute,
     request: KernelModelRequest<'_>,
@@ -508,8 +506,8 @@ fn validate_window(
     Ok(())
 }
 
-/// Checks the actual request against the bound model and effective output limit, then projects
-/// supported content to kernel messages. A trusted Turn may also carry its tool history.
+/// 按绑定模型的 `capabilities` 和生效的 `output_limit` 校验实际请求，返回内核消息。
+/// `from_turn` 表示请求来自已核验的正式 Turn，允许投影其工具调用历史。
 fn validate_call(
     call: &AdapterCall,
     capabilities: &ModelCapabilities,
@@ -521,7 +519,7 @@ fn validate_call(
         !call.system.is_empty() || !call.messages.is_empty(),
     )?;
     validate_window(capabilities, call.metadata.input_token_count, output_limit)?;
-    // The current kernel adapter accepts only normalized text and its built-in tools.
+    // 当前内核适配器仅支持归一化文本和内置工具。
     if !call.tools.is_empty() || call.task_budget.is_some() {
         return Err(ErrorCategory::Validation.into());
     }
