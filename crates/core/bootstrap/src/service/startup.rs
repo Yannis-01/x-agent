@@ -498,7 +498,7 @@ impl LocalService {
                     plugins.feature_flags.map_or_else(FeatureFlagStartup::default, |factory| factory()),
                 )
                 .await?;
-                // HTTP 调度器与进程内调用者共享同一个实例注册表和关停门禁。
+                // 持久 Turn 由 V1 内核直接执行；V2 控制器只服务 prompt_async 与 abort 接口。
                 let agent_controller =
                     runtime_plugins::mount_v2(&mut runtime, plugins.agent_model).await?;
                 state.bind_agent_controller(agent_controller);

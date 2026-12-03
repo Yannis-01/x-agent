@@ -18,24 +18,17 @@ use crate::{
 use agent_runtime_contracts::execution_and_scheduling::*;
 use agent_runtime_contracts::services::execution_and_scheduling::*;
 use cordis_plugin_sdk::PluginRunContext;
-pub use agent_runtime_contracts::execution_and_scheduling::PersistentTurnReport;
-use core_contracts::{CancellationToken, SessionId, TurnId};
+use core_contracts::{CancellationToken, SessionId};
 pub use handle::AgentHandle;
 use instance::{AgentInstance, AgentInstanceAssembly};
-use registry::{AgentEntry, AgentRegistry, AgentRegistryHandle, InstanceAcquisition, SessionLane};
+use registry::{AgentEntry, AgentRegistry, AgentRegistryHandle, InstanceAcquisition};
 pub use service::AgentRuntimeService;
 pub use session::InMemorySessionDelegate;
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicU64, Ordering},
 };
-use tokio::{
-    sync::{oneshot, watch},
-    time::timeout,
-};
-
-/// 活动槽将身份和回报通道交给宿主；借用的 Provider 只在原调用栈执行。
-type HostedRunDispatch = oneshot::Sender<(LoopInput, oneshot::Sender<LoopReport>)>;
+use tokio::{sync::watch, time::timeout};
 
 /// 单调分配运行时标识，区分同一进程内不同的插件代次。
 static NEXT_RUNTIME: AtomicU64 = AtomicU64::new(1);
@@ -99,11 +92,6 @@ where
     pub fn get(&self, session_id: &SessionId) -> Option<AgentHandle<F::Handle>> {
         self.service.get(session_id)
     }
-
-    /// 获取持久会话当前代次的句柄。
-    pub fn persistent_handle(&self, session_id: &SessionId) -> Option<AgentHandle<F::Handle>> {
-        self.service.persistent_handle(session_id)
-    }
 }
 
 impl<F, S> AgentRuntimeApi for AgentRuntimeController<F, S>
@@ -132,15 +120,5 @@ where
     }
     fn lifecycle(&self) -> RuntimeLifecycle {
         self.service.lifecycle()
-    }
-    async fn run_persistent_turn<R: Send + 'static>(
-        &self,
-        session_id: SessionId,
-        turn_id: TurnId,
-        execute: impl AsyncFnOnce(CancellationToken) -> (PersistentTurnReport, R),
-    ) -> Result<R, AgentError> {
-        self.service
-            .run_persistent_turn(session_id, turn_id, execute)
-            .await
     }
 }

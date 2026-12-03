@@ -2,8 +2,7 @@
 
 use agent_runtime_contracts::execution_and_scheduling::*;
 use agent_runtime_contracts::services::execution_and_scheduling::*;
-use codeagent_plugin_agent_runtime::{AgentHandle, AgentRuntimeService};
-use codeagent_plugin_agent_runtime::{DefaultLoopFactory, v2::runtime::PersistentTurnReport};
+use codeagent_plugin_agent_runtime::{AgentRuntimeService, DefaultLoopFactory};
 use core_contracts::SessionId;
 
 mod support;
@@ -14,137 +13,6 @@ fn request(session: &str, text: &str) -> RunAgentRequest {
         Prompt::text(text),
         AgentOptions::new("agent".into(), "assistant"),
     )
-}
-
-/// 轮询实例快照直到满足条件；超时报告最后一次观测。
-async fn wait_for_snapshot<H: LoopHandle + 'static>(
-    handle: &AgentHandle<H>,
-    predicate: impl Fn(&AgentSnapshot) -> bool,
-) -> AgentSnapshot {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    loop {
-        let snapshot = handle.status();
-        if predicate(&snapshot) {
-            return snapshot;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "snapshot condition was not reached: {snapshot:?}"
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-    }
-}
-
-/// SQLite 标识按原值区分，达到容量时可回收空闲持久代次。
-#[tokio::test]
-async fn persistent_slots_keep_exact_ids_and_recycle_an_idle_generation() {
-    let test_context = support::test_context().await;
-    let runtime = AgentRuntimeService::with_delegates(
-        test_context.ctx.clone(),
-        RuntimeConfig {
-            max_instances: 1,
-            ..Default::default()
-        },
-        DefaultLoopFactory::default(),
-        InMemorySessionDelegate::default(),
-    )
-    .unwrap();
-    let spaced = SessionId::from(" session ");
-    let plain = SessionId::from("session");
-    let complete = async |_| {
-        (
-            PersistentTurnReport {
-                outcome: LoopOutcome::Completed,
-                reply: Some("reply".into()),
-                usage: UsageSummary::default(),
-            },
-            (),
-        )
-    };
-    runtime
-        .run_persistent_turn(spaced.clone(), "first".into(), complete)
-        .await
-        .unwrap();
-    let first = runtime.persistent_handle(&spaced).unwrap();
-    assert_eq!(first.identity().session_id, spaced);
-    assert!(runtime.persistent_handle(&plain).is_none());
-
-    runtime
-        .run_persistent_turn(plain.clone(), "second".into(), complete)
-        .await
-        .unwrap();
-    let second = runtime.persistent_handle(&plain).unwrap();
-    assert_ne!(
-        first.identity().agent_instance_id,
-        second.identity().agent_instance_id
-    );
-    assert!(runtime.persistent_handle(&spaced).is_none());
-    assert_eq!(first.status().status, AgentStatus::Disposed);
-    runtime.shutdown(ShutdownMode::Graceful).await.unwrap();
-}
-
-/// 宿主执行的 Run 没有 Loop 句柄可轮询，关闭必须在受理门禁内直接登记观测到的中断。
-#[tokio::test]
-async fn shutdown_marks_a_hosted_run_disposing_and_interrupting() {
-    let test_context = support::test_context().await;
-    let runtime = Arc::new(
-        AgentRuntimeService::with_delegates(
-            test_context.ctx.clone(),
-            RuntimeConfig::default(),
-            DefaultLoopFactory::default(),
-            InMemorySessionDelegate::default(),
-        )
-        .unwrap(),
-    );
-    let session = SessionId::from("hosted");
-    let (started, started_rx) = oneshot::channel::<()>();
-    let (release, release_rx) = oneshot::channel::<()>();
-    let hosted_run = {
-        let runtime = runtime.clone();
-        let session = session.clone();
-        tokio::spawn(async move {
-            runtime
-                .run_persistent_turn(session, "turn".into(), async move |_cancellation| {
-                    started.send(()).ok();
-                    let _ = release_rx.await;
-                    (
-                        PersistentTurnReport {
-                            outcome: LoopOutcome::Completed,
-                            reply: Some("reply".into()),
-                            usage: UsageSummary::default(),
-                        },
-                        (),
-                    )
-                })
-                .await
-        })
-    };
-    started_rx.await.unwrap();
-    let handle = runtime.persistent_handle(&session).unwrap();
-    let running = wait_for_snapshot(&handle, |snapshot| {
-        snapshot.status == AgentStatus::Running && snapshot.loop_status == Some(LoopStatus::Running)
-    })
-    .await;
-    assert!(!running.abort_requested);
-    assert!(running.active_run.is_some());
-
-    let shutdown = {
-        let runtime = runtime.clone();
-        tokio::spawn(async move { runtime.shutdown(ShutdownMode::AbortActive).await })
-    };
-    let disposing = wait_for_snapshot(&handle, |snapshot| {
-        snapshot.status == AgentStatus::Disposing
-            && snapshot.loop_status == Some(LoopStatus::Interrupting)
-    })
-    .await;
-    assert!(
-        !disposing.abort_requested,
-        "shutdown must not fabricate an abort request"
-    );
-
-    release.send(()).unwrap();
-    hosted_run.await.unwrap().unwrap();
-    shutdown.await.unwrap().unwrap();
 }
 
 /// 旧句柄应能领取已结算报告，且无法取消同会话的新代次。

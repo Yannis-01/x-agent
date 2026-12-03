@@ -19,7 +19,7 @@ pub struct AgentRuntimeService<F: LoopFactory = DefaultLoopFactory, S = InMemory
     session_preparer: S,
     /// 启用上下文装配时记录的公开对话，供同一实例的后续输入复用。
     conversation_history: Option<ConversationHistory>,
-    /// `SessionLane → Creating | Live` 实例目录；创建占位与发布在同一把锁内完成。
+    /// `SessionId → Creating | Live` 实例目录；创建占位与发布在同一把锁内完成。
     instance_directory: AgentRegistryHandle<F::Handle>,
 }
 
@@ -104,17 +104,12 @@ where
 
     /// 受理一条输入；返回回执后由该实例的 worker 执行。
     pub async fn run_agent(&self, request: RunAgentRequest) -> Result<RunAgentReceipt, AgentError> {
-        self.accept_input(request, None)
-            .await
-            .map(|(receipt, _)| receipt)
+        self.accept_input(request).await.map(|(receipt, _)| receipt)
     }
 
     /// 只返回已发布实例的控制句柄；创建中的占位不可见。
     pub fn get(&self, session_id: &SessionId) -> Option<AgentHandle<F::Handle>> {
-        self.get_lane(&SessionLane {
-            session_id: session_id.clone(),
-            persistent: false,
-        })
+        self.get_instance(session_id)
     }
 
     /// 读取指定会话已发布代次的快照。
@@ -129,11 +124,9 @@ where
             .lock()
             .unwrap()
             .entries
-            .iter()
-            .filter_map(|(session_lane, entry)| match entry {
-                AgentEntry::Live(agent_instance) if !session_lane.persistent => {
-                    Some(agent_instance.clone())
-                }
+            .values()
+            .filter_map(|entry| match entry {
+                AgentEntry::Live(agent_instance) => Some(agent_instance.clone()),
                 _ => None,
             })
             .collect::<Vec<_>>();
@@ -155,16 +148,12 @@ where
     pub async fn dispose(&self, session_id: &SessionId) -> Result<(), AgentError> {
         let handle = {
             let mut registry = self.instance_directory.lock().unwrap();
-            let session_lane = SessionLane {
-                session_id: session_id.clone(),
-                persistent: false,
-            };
-            match registry.entries.get(&session_lane) {
+            match registry.entries.get(session_id) {
                 Some(AgentEntry::Creating(creation_transaction)) => {
                     creation_transaction
                         .publish_result
                         .send_replace(Some(Err(AgentError::ClosingDuringCreation)));
-                    registry.entries.remove(&session_lane);
+                    registry.entries.remove(session_id);
                     return Ok(());
                 }
                 Some(AgentEntry::Live(agent_instance)) => {
@@ -225,79 +214,19 @@ where
         self.instance_directory.lock().unwrap().lifecycle
     }
 
-    /// 获取持久会话当前代次的句柄。
-    pub fn persistent_handle(&self, session_id: &SessionId) -> Option<AgentHandle<F::Handle>> {
-        self.get_lane(&SessionLane {
-            session_id: session_id.clone(),
-            persistent: true,
-        })
-    }
-
-    /// 在持久会话的活动槽内执行应用回调，等执行及持久化都结算后再放行下一项。
-    pub async fn run_persistent_turn<R>(
-        &self,
-        session_id: SessionId,
-        turn_id: TurnId,
-        execute: impl AsyncFnOnce(CancellationToken) -> (PersistentTurnReport, R),
-    ) -> Result<R, AgentError>
-    where
-        R: Send + 'static,
-    {
-        let request = RunAgentRequest::new(
-            session_id,
-            Prompt::text(turn_id.as_str()),
-            AgentOptions::new("persistent-turn".into(), "persistent-turn"),
-        );
-        self.run_hosted(request, move |input| async move {
-            let LoopInput {
-                runtime_id,
-                session_id,
-                agent_instance_id,
-                submission_id,
-                run_id,
-                cancellation,
-                ..
-            } = input;
-            let (turn_report, business_value) = execute(cancellation).await;
-            let mut report = LoopReport::completed(
-                runtime_id,
-                session_id,
-                agent_instance_id,
-                submission_id,
-                run_id,
-            );
-            report.outcome = turn_report.outcome;
-            report.reply = turn_report.reply;
-            report.usage = turn_report.usage;
-            report.turns.push(TurnSummary {
-                turn_id,
-                succeeded: report.outcome == LoopOutcome::Completed,
-                usage: report.usage.clone(),
-                finalize_complete: true,
-                ..Default::default()
-            });
-            (report, business_value)
-        })
-        .await
-    }
-
-    /// 在同一受理点绑定代次、提交回执与可选的宿主执行入口。
+    /// 在同一受理点绑定代次并提交回执。
     async fn accept_input(
         &self,
         mut request: RunAgentRequest,
-        host_dispatch: Option<HostedRunDispatch>,
     ) -> Result<(RunAgentReceipt, AgentHandle<F::Handle>), AgentError> {
         if self.lifecycle() != RuntimeLifecycle::Open {
             return Err(AgentError::RuntimeClosed);
         }
-        normalize_request(&mut request, &self.runtime_config, host_dispatch.is_some())?;
-        let session_lane = SessionLane {
-            session_id: request.session_id.clone(),
-            persistent: host_dispatch.is_some(),
-        };
+        normalize_request(&mut request, &self.runtime_config)?;
+        let session_id = request.session_id.clone();
         let agent_instance = match registry::acquire_instance(
             &self.instance_directory,
-            &session_lane,
+            &session_id,
             &request,
             self.runtime_config.max_instances,
         )? {
@@ -314,12 +243,12 @@ where
                         });
                         Err(reason.unwrap_or(AgentError::CreationInterrupted))
                     },
-                    prepared = timeout(self.runtime_config.creation_timeout, self.prepare_session(&request, &session_lane, true)) => {
+                    prepared = timeout(self.runtime_config.creation_timeout, self.prepare_session(&request, true)) => {
                         prepared.unwrap_or(Err(AgentError::CreationTimeout))
                     },
                 };
                 let mut registry = self.instance_directory.lock().unwrap();
-                if !matches!(registry.entries.get(&creation_reservation.session_lane), Some(AgentEntry::Creating(creation_transaction)) if Arc::ptr_eq(creation_transaction, &creation_reservation.creation_transaction))
+                if !matches!(registry.entries.get(&creation_reservation.session_id), Some(AgentEntry::Creating(creation_transaction)) if Arc::ptr_eq(creation_transaction, &creation_reservation.creation_transaction))
                 {
                     return Err(published
                         .borrow()
@@ -329,7 +258,7 @@ where
                         .unwrap_or(AgentError::ClosingDuringCreation));
                 }
                 if let Err(error) = preparation {
-                    registry.entries.remove(&creation_reservation.session_lane);
+                    registry.entries.remove(&creation_reservation.session_id);
                     creation_reservation
                         .creation_transaction
                         .publish_result
@@ -348,18 +277,17 @@ where
                 let agent_instance = AgentInstance::new(AgentInstanceAssembly {
                     ctx: self.ctx.clone(),
                     identity,
-                    session_lane: session_lane.clone(),
+                    session_id: session_id.clone(),
                     generation: creation_reservation.instance_generation,
                     agent_options: request.agent_options,
                     runtime_config: self.runtime_config.clone(),
                     loop_factory: self.loop_factory.clone(),
                     conversation_history: self.conversation_history.clone(),
                 });
-                let receipt = agent_instance.accept_input(request.prompt, host_dispatch)?;
-                registry.entries.insert(
-                    session_lane.clone(),
-                    AgentEntry::Live(agent_instance.clone()),
-                );
+                let receipt = agent_instance.accept_input(request.prompt)?;
+                registry
+                    .entries
+                    .insert(session_id.clone(), AgentEntry::Live(agent_instance.clone()));
                 creation_reservation
                     .creation_transaction
                     .publish_result
@@ -381,7 +309,7 @@ where
             InstanceAcquisition::Live(agent_instance) => {
                 timeout(
                     self.runtime_config.creation_timeout,
-                    self.prepare_session(&request, &session_lane, false),
+                    self.prepare_session(&request, false),
                 )
                 .await
                 .map_err(|_| AgentError::CreationTimeout)??;
@@ -393,7 +321,7 @@ where
             if registry.lifecycle != RuntimeLifecycle::Open {
                 Err(AgentError::RuntimeClosed)
             } else {
-                match registry.entries.get(&session_lane) {
+                match registry.entries.get(&session_id) {
                     Some(AgentEntry::Live(current)) if Arc::ptr_eq(current, &agent_instance) => {
                         Ok(())
                     }
@@ -409,71 +337,36 @@ where
             }
         };
         admission?;
-        let receipt = agent_instance.accept_input(request.prompt, host_dispatch)?;
+        let receipt = agent_instance.accept_input(request.prompt)?;
         Ok((
             receipt,
             AgentHandle::new(agent_instance, &self.instance_directory),
         ))
     }
 
-    /// 持久 Turn 的存在与权限由应用在执行租约内校验。
+    /// 首次创建时准备会话，已有实例只复用其已加载的会话。
     async fn prepare_session(
         &self,
         request: &RunAgentRequest,
-        session_lane: &SessionLane,
         new_instance: bool,
     ) -> Result<(), AgentError> {
-        if session_lane.persistent {
-            return Ok(());
-        }
         session::prepare_session(&self.session_preparer, request, new_instance).await
     }
 
     /// 只返回已发布实例，创建阶段的占位无法取得控制句柄。
-    fn get_lane(&self, session_lane: &SessionLane) -> Option<AgentHandle<F::Handle>> {
+    fn get_instance(&self, session_id: &SessionId) -> Option<AgentHandle<F::Handle>> {
         match self
             .instance_directory
             .lock()
             .unwrap()
             .entries
-            .get(session_lane)
+            .get(session_id)
         {
             Some(AgentEntry::Live(agent_instance)) => Some(AgentHandle::new(
                 agent_instance.clone(),
                 &self.instance_directory,
             )),
             _ => None,
-        }
-    }
-
-    /// 使用同一受理队列和结算规则执行宿主提供的 Loop。
-    async fn run_hosted<R, Fut>(
-        &self,
-        request: RunAgentRequest,
-        execute: impl FnOnce(LoopInput) -> Fut,
-    ) -> Result<R, AgentError>
-    where
-        Fut: std::future::Future<Output = (LoopReport, R)>,
-    {
-        let (host_dispatch, hosted_start) = oneshot::channel();
-        let (receipt, handle) = self.accept_input(request, Some(host_dispatch)).await?;
-        // 先订阅终态；即使极小的历史容量使报告立即被淘汰，等待者也能获得结果。
-        let work = async {
-            let (input, finish) = hosted_start.await.ok()?;
-            let (report, value) = execute(input).await;
-            finish.send(report).ok()?;
-            Some(value)
-        };
-        let (settled, value) = tokio::join!(biased; handle.wait(receipt.submission_id), work);
-        let settled = settled?;
-        match settled.outcome {
-            SubmissionOutcome::Executed(_) => value.ok_or(AgentError::WorkerFaulted),
-            SubmissionOutcome::CancelledBeforeStart => Err(AgentError::CancelledBeforeStart),
-            _ => Err(settled
-                .errors
-                .first()
-                .copied()
-                .unwrap_or(AgentError::InstanceFaulted)),
         }
     }
 }
@@ -503,13 +396,9 @@ fn validate_runtime_config(runtime_config: &RuntimeConfig) -> Result<(), AgentEr
 fn normalize_request(
     request: &mut RunAgentRequest,
     runtime_config: &RuntimeConfig,
-    persistent: bool,
 ) -> Result<(), AgentError> {
     let agent_options = &mut request.agent_options;
-    // 持久会话使用 SQLite 的精确标识，保留可能区分两个会话的首尾空白。
-    if !persistent {
-        request.session_id = request.session_id.as_str().trim().into();
-    }
+    request.session_id = request.session_id.as_str().trim().into();
     agent_options.agent_id = agent_options.agent_id.as_str().trim().into();
     agent_options.parent_agent_id = agent_options
         .parent_agent_id

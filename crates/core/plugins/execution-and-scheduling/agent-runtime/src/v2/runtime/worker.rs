@@ -24,7 +24,7 @@ pub(super) async fn run_worker<F: LoopFactory + 'static>(
             if agent_instance.ctx.is_cancelled() {
                 return;
             }
-            let (input, host_dispatch) = {
+            let input = {
                 let mut state = agent_instance.state.lock().unwrap();
                 let lifecycle = state.lifecycle;
                 let Some(active_run) = state.active_run.as_mut() else {
@@ -35,7 +35,7 @@ pub(super) async fn run_worker<F: LoopFactory + 'static>(
                     }
                 };
                 let identity = &agent_instance.agent_context.identity;
-                let input = LoopInput {
+                LoopInput {
                     runtime_id: identity.runtime_id.clone(),
                     session_id: identity.session_id.clone(),
                     agent_instance_id: identity.agent_instance_id.clone(),
@@ -47,18 +47,15 @@ pub(super) async fn run_worker<F: LoopFactory + 'static>(
                         .expect("single worker owns each prompt"),
                     cancellation: active_run.cancellation_token.clone(),
                     agent_context: agent_instance.agent_context.clone(),
-                };
-                (input, active_run.host_dispatch.take())
+                }
             };
             let dialogue = conversation_history
                 .as_ref()
-                .filter(|_| host_dispatch.is_none())
                 .map(|history| (history, input.prompt.text.clone()));
             let task = tokio::spawn(execute_run(
                 agent_instance.clone(),
                 loop_factory.clone(),
                 input,
-                host_dispatch,
             ));
             let result = task.await.unwrap_or(Err(AgentError::WorkerFaulted));
             settle_run(&agent_instance, result, dialogue);
@@ -71,32 +68,12 @@ async fn execute_run<F: LoopFactory + 'static>(
     agent_instance: Arc<AgentInstance<F::Handle>>,
     loop_factory: Arc<F>,
     input: LoopInput,
-    host_dispatch: Option<HostedRunDispatch>,
 ) -> Result<Option<LoopReport>, AgentError>
 where
     F::Handle: 'static,
 {
     if input.cancellation.is_cancelled() {
         return Ok(None);
-    }
-    if let Some(dispatch) = host_dispatch {
-        // 通道在开始前关闭表示调用方已离开；开始后丢失报告须隔离实例和待执行副作用。
-        let (finish, report) = oneshot::channel();
-        {
-            let mut state = agent_instance.state.lock().unwrap();
-            if input.cancellation.is_cancelled() || dispatch.send((input, finish)).is_err() {
-                return Ok(None);
-            }
-            let active_run = state.active_run.as_mut().expect("worker owns active run");
-            // 宿主执行入口已经接管 Run，句柄不可观察，但阶段与状态仍须推进。
-            active_run.stage = RunStage::Running;
-            active_run.observed_loop_status = Some(LoopStatus::Running);
-            agent_instance.publish_snapshot(&mut state);
-        }
-        return report
-            .await
-            .map(Some)
-            .map_err(|_| AgentError::WorkerFaulted);
     }
     let loop_handle = Arc::new(
         loop_factory

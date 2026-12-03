@@ -50,30 +50,6 @@ pub(crate) mod wasi_component;
 #[path = "../support/sse_bus.rs"]
 pub(crate) mod sse_bus_support;
 
-/// 为同步构造的测试状态提供一个进程寿命的 V2 Controller。
-///
-/// `ServerState` 的构造是同步的，无法持有异步创建的 Cordis 宿主；测试进程内泄漏
-/// 宿主可保证 Controller 的代次在用例期间始终打开。
-pub(crate) async fn default_test_agent_controller()
--> std::sync::Arc<codeagent_plugin_agent_runtime::AgentRuntimeController> {
-    let (host, ctx) = detached_agent_context().await;
-    std::mem::forget(host);
-    let service = codeagent_plugin_agent_runtime::AgentRuntimeService::with_delegates(
-        ctx.clone(),
-        agent_runtime_contracts::execution_and_scheduling::RuntimeConfig::default(),
-        codeagent_plugin_agent_runtime::DefaultLoopFactory::default(),
-        codeagent_plugin_agent_runtime::InMemorySessionDelegate::default(),
-    )
-    .expect("valid test agent service");
-    std::sync::Arc::new(
-        codeagent_plugin_agent_runtime::AgentRuntimeController::with_service(
-            ctx,
-            std::sync::Arc::new(service),
-        )
-        .expect("valid test agent controller"),
-    )
-}
-
 /// 创建当前本机用户的默认 Session 和首个分支。
 fn persist_session(
     store: &SqliteStore,

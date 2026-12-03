@@ -196,9 +196,7 @@ async fn restarted_text_retry_uses_remaining_steps_and_cannot_dispatch_tools() {
         }
         drop(initial);
 
-        let mut restarted =
-            ServerState::try_with_storage(SqliteStore::open(&path).unwrap()).unwrap();
-        restarted.agent_controller = Some(crate::tests::default_test_agent_controller().await);
+        let restarted = ServerState::try_with_storage(SqliteStore::open(&path).unwrap()).unwrap();
         let suspended = restarted.app.lock().unwrap().turn(&FIRST.into()).unwrap();
         assert_eq!(suspended.state, TurnState::Suspended);
         let resume = Request::post(format!("/api/v1/turns/{FIRST}/resume"))
@@ -331,8 +329,7 @@ async fn restarted_text_retry_sends_only_confirmed_remaining_tokens() {
                 .unwrap();
         }
         drop(active);
-        let mut state = ServerState::try_with_storage(SqliteStore::open(&path).unwrap()).unwrap();
-        state.agent_controller = Some(crate::tests::default_test_agent_controller().await);
+        let state = ServerState::try_with_storage(SqliteStore::open(&path).unwrap()).unwrap();
         let turn = state.app.lock().unwrap().turn(&FIRST.into()).unwrap();
         let resume = Request::post(format!("/api/v1/turns/{FIRST}/resume"))
             .header("content-type", "application/json")

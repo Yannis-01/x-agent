@@ -3,13 +3,6 @@
 use super::*;
 use std::collections::HashMap;
 
-/// 同一原始会话标识可用于进程内对话和应用持久 Turn，两种入口拥有独立代次。
-#[derive(Clone, Eq, Hash, PartialEq)]
-pub(super) struct SessionLane {
-    pub session_id: SessionId,
-    pub persistent: bool,
-}
-
 /// 目录项在准备期间共享创建结果，发布后持有实例。
 pub(super) enum AgentEntry<H: LoopHandle> {
     Creating(Arc<CreationTransaction<H>>),
@@ -18,7 +11,7 @@ pub(super) enum AgentEntry<H: LoopHandle> {
 /// 全局生命周期、会话索引和代次计数在同一把锁下更新。
 pub(super) struct AgentRegistry<H: LoopHandle> {
     pub lifecycle: RuntimeLifecycle,
-    pub entries: HashMap<SessionLane, AgentEntry<H>>,
+    pub entries: HashMap<SessionId, AgentEntry<H>>,
     pub next_generation: u64,
 }
 impl<H: LoopHandle> Default for AgentRegistry<H> {
@@ -40,7 +33,7 @@ pub(super) type AgentRegistryHandle<H> = Arc<Mutex<AgentRegistry<H>>>;
 /// 创建者持有的占位凭证，异步操作被丢弃时也能释放占位。
 pub(super) struct CreationReservation<H: LoopHandle> {
     pub registry_handle: AgentRegistryHandle<H>,
-    pub session_lane: SessionLane,
+    pub session_id: SessionId,
     pub instance_generation: u64,
     pub creation_transaction: Arc<CreationTransaction<H>>,
 }
@@ -48,9 +41,9 @@ impl<H: LoopHandle> CreationReservation<H> {
     /// 仅撤销仍属于本创建者的占位，避免旧请求删除新代次。
     pub fn fail(&self, error: AgentError) {
         let mut registry = self.registry_handle.lock().unwrap();
-        if matches!(registry.entries.get(&self.session_lane), Some(AgentEntry::Creating(transaction)) if Arc::ptr_eq(transaction, &self.creation_transaction))
+        if matches!(registry.entries.get(&self.session_id), Some(AgentEntry::Creating(transaction)) if Arc::ptr_eq(transaction, &self.creation_transaction))
         {
-            registry.entries.remove(&self.session_lane);
+            registry.entries.remove(&self.session_id);
             self.creation_transaction
                 .publish_result
                 .send_replace(Some(Err(error)));
@@ -71,7 +64,7 @@ pub(super) enum InstanceAcquisition<H: LoopHandle> {
 /// 在单次加锁中检查容量与配置，确定由谁执行会话准备。
 pub(super) fn acquire_instance<H: LoopHandle + 'static>(
     registry_handle: &AgentRegistryHandle<H>,
-    session_lane: &SessionLane,
+    session_id: &SessionId,
     request: &RunAgentRequest,
     max_instances: usize,
 ) -> Result<InstanceAcquisition<H>, AgentError> {
@@ -79,7 +72,7 @@ pub(super) fn acquire_instance<H: LoopHandle + 'static>(
     if registry.lifecycle != RuntimeLifecycle::Open {
         return Err(AgentError::RuntimeClosed);
     }
-    match registry.entries.get(session_lane) {
+    match registry.entries.get(session_id) {
         Some(AgentEntry::Live(agent_instance)) => {
             agent_instance.check_acceptance(&request.agent_options)?;
             Ok(InstanceAcquisition::Live(agent_instance.clone()))
@@ -92,21 +85,7 @@ pub(super) fn acquire_instance<H: LoopHandle + 'static>(
         Some(AgentEntry::Creating(_)) => Err(AgentError::AgentOptionsConflict),
         None => {
             if registry.entries.len() >= max_instances {
-                // 持久会话的数据由应用保存，可在容量满时回收已安全空闲的代次。
-                let idle_lane = registry
-                    .entries
-                    .iter()
-                    .find_map(|(lane, entry)| {
-                        if lane.persistent
-                            && let AgentEntry::Live(agent_instance) = entry
-                            && agent_instance.retire_idle_generation()
-                        {
-                            return Some(lane.clone());
-                        }
-                        None
-                    })
-                    .ok_or(AgentError::InstanceLimit)?;
-                registry.entries.remove(&idle_lane);
+                return Err(AgentError::InstanceLimit);
             }
             registry.next_generation += 1;
             let instance_generation = registry.next_generation;
@@ -115,12 +94,12 @@ pub(super) fn acquire_instance<H: LoopHandle + 'static>(
                 publish_result: watch::channel(None).0,
             });
             registry.entries.insert(
-                session_lane.clone(),
+                session_id.clone(),
                 AgentEntry::Creating(creation_transaction.clone()),
             );
             Ok(InstanceAcquisition::Create(CreationReservation {
                 registry_handle: registry_handle.clone(),
-                session_lane: session_lane.clone(),
+                session_id: session_id.clone(),
                 instance_generation,
                 creation_transaction,
             }))

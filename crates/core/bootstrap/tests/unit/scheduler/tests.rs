@@ -72,8 +72,7 @@ async fn setup_in_store(
     } else {
         serde_json::json!({"session_id":"scheduled"})
     };
-    let mut state = ServerState::try_with_storage(store).unwrap();
-    state.agent_controller = Some(crate::tests::default_test_agent_controller().await);
+    let state = ServerState::try_with_storage(store).unwrap();
     let app = router(state.clone());
     let create = Request::builder()
         .method("POST")
