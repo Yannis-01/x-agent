@@ -264,19 +264,20 @@ impl LlmRuntimeApi for ScopedModelRuntime<'_> {
         })
     }
 
+    /// 读取同一绑定快照的总上下文窗口及已声明的输入和输出上限。
     fn model_context_window(
         &self,
         target: Option<ModelTargetOptions>,
     ) -> RuntimeFuture<'_, ModelContextWindow> {
         Box::pin(async move {
-            let (model, context_window) = match &self.source {
+            let (model, capabilities) = match &self.source {
                 RouteSource::Catalog(scope) => {
                     let model = scope.target(target, &self.context)?;
-                    let window = scope
+                    let capabilities = scope
                         .catalog
                         .model_capabilities_for(scope.routes, &model)
-                        .and_then(|capabilities| capabilities.context_window);
-                    (model, window)
+                        .ok_or(MODEL_UNAVAILABLE)?;
+                    (model, capabilities)
                 }
                 RouteSource::Turn { provider, .. } => {
                     if target.is_some() {
@@ -285,16 +286,19 @@ impl LlmRuntimeApi for ScopedModelRuntime<'_> {
                     let route = provider.bind_model()?;
                     (
                         route.model_ref().clone(),
-                        route.model_capabilities().context_window,
+                        route.model_capabilities().clone(),
                     )
                 }
             };
-            let context_window = context_window
+            let context_window = capabilities
+                .context_window
                 .filter(|size| *size > 0)
                 .ok_or(MODEL_UNAVAILABLE)?;
             Ok(ModelContextWindow {
                 model,
                 context_window,
+                max_input_tokens: capabilities.max_input_tokens.filter(|size| *size > 0),
+                max_output_tokens: capabilities.max_output_tokens.filter(|size| *size > 0),
             })
         })
     }

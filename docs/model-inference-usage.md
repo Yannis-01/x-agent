@@ -11,7 +11,7 @@
 | `PreparedCall::complete(AdapterCall).await` | 聚合的终态或失败 | 权限模式的辅助判断等一次性推理 |
 | `PreparedCall::stream(AdapterCall)` | 逐块读取增量与 `Finish` 终态 | 目录模式下正式 Turn 的 AgentLoop 等流式用例 |
 
-每个 `PreparedCall` 只有一次分发资格。`complete` 内部消费同一条流直到收到 `Finish`。上下文模块查询容量时调用 `model_context_window`，读取实际 `ModelRef` 和窗口 token 数。
+每个 `PreparedCall` 只有一次分发资格。`complete` 内部消费同一条流直到收到 `Finish`。上下文模块通过 `model_context_window` 读取实际模型、总窗口和已声明的输入、输出上限。
 
 ### 参数与返回值
 
@@ -20,6 +20,10 @@
 | `prepare_call(options, signal).await` | `options` 可指定 `target` 和控制项覆盖。省略时使用当前作用域的默认值。`signal` 是可选的附加取消令牌 | `Ok(PreparedCall)` 携带已绑定的模型信息和重试提示。`Err(CoreError)` 表示准备失败。此步完成选模和绑定 |
 | `prepared.stream(input)` | `input` 是本次实际发送的 `AdapterCall` | `ChunkStream` 按需返回增量及唯一的 `Finish(Result<ModelReply, CallFailure>)`。开始轮询时才尝试分发，流在终态后结束 |
 | `prepared.complete(input).await` | 与 `stream` 相同的 `AdapterCall` | `Ok(ModelReply)` 携带完整内容、停止原因及用量。`Err(CallFailure)` 携带失败类别和已知用量。仅返回终态 |
+
+`ModelTargetOptions.route` 是接入 ID，对应 `ModelRef.provider_id`。例如两个接入都注册了 `org/model`，传 `route: Some("gateway-a".into())` 搭配 `model_id: Some("org/model".into())` 即选中 `gateway-a` 下的模型。目录调用仅传 `model_id` 时，该 ID 须在可见接入中唯一。仅传 `route` 时，它须匹配当前模型的接入。已绑定的正式 Turn 使用本轮模型，`target` 留 `None`。
+
+`PrepareCallOptions.controls` 可整体省略。需要覆盖控制项时，从 `CallControls::default()` 开始赋值。`enable_prompt_caching` 和 `skip_cache_write` 默认均为 `false`，`tool_choice` 默认是 `None`，调用方只设置需要的控制项。
 
 `AdapterCall` 由调用方提供下列字段。系统提示和工具列表可为空，可选对象可用 `None`。
 
@@ -37,7 +41,7 @@
 用例是权限模式需要模型协助分类或解释，最终权限判定仍由权限策略完成。当前 Core 提供通用进程内入口。权限模式的调用方需要由宿主接入，现有 [Probe](../crates/core/bootstrap/src/model_probe.rs) 可作为生产调用示例。
 
 1. 由可信宿主先认证主体并授权这次辅助推理，再调用 [`LocalService::model_inference`](../crates/core/bootstrap/src/service.rs)。宿主提供 `CallContext` 和已验证的 `ModelRouteScope`。工作区、主体必须相符。此入口遇到带 `turn_id` 的上下文、作用域不匹配或目录未装配时返回 `None`。需要关联到某轮的旁路任务，由宿主另建具有独立授权、截止时间和取消信号的辅助上下文。
-2. 优先显式指定获准的 `provider_id` 和完整 `model_id`。传 `None` 时使用当前会话模型，或者无会话时的个人及部署默认链。仅给模型 ID 时，跨接入重名会报配置错误。
+2. 优先用 `route` 指定获准的接入 ID，并用 `model_id` 指定完整模型 ID。`target` 为 `None` 时沿用当前会话模型，无会话时使用个人及部署默认链。
 3. 用 `CallPurpose::Auxiliary` 表示通用辅助调用，同时设单次预算和宿主截止时间。当前实现将非主流程限制为单次发送。`AutoClassifier` 额外收紧到 8 秒，权限模块仍需自行完成授权。
 4. 将回复当作辅助判断的输入。模型失败或超时按权限模块既有策略处理，模型回复本身不能产生授权或替代审批。
 
@@ -110,7 +114,16 @@ async fn ask_for_assistance(
 
 ## 上下文查询模型窗口
 
-上下文只需要容量时，调用 `model_context_window`。这里返回的是实际绑定目标的原始窗口，单位为 token，未扣减预留输出、工具或压缩余量。查询不会准备或分发一次推理，也不会触发分类。
+上下文只需要容量时，调用 `model_context_window`。它读取实际绑定目标的能力快照，单位为 token。查询不会准备或分发一次推理，也不会触发分类。
+
+| 字段 | 含义 |
+| --- | --- |
+| `model` | 实际解析的接入和模型 |
+| `context_window` | 总上下文窗口，尚未扣减输出预留、工具或压缩余量 |
+| `max_input_tokens` | 能力快照声明的单次输入上限，未声明时为 `None` |
+| `max_output_tokens` | 能力快照声明的单次输出上限，未声明时为 `None` |
+
+输入和输出上限独立于总窗口。单独的上限缺失时，调用方可按总窗口和本次输出预留进行预算估算。当前调用的实际可用量还受请求预算与控制项影响。
 
 ```rust
 use model_access_contracts::inference::{
