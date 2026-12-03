@@ -7,6 +7,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
+    time::Duration,
 };
 
 use cli_framework::{CliConfig, CliPlugin, Output};
@@ -22,8 +23,13 @@ use codeagent_plugin_cli_serve_commands::{
 use cordis_rs::FiberState;
 use core_contracts::PluginId;
 
-use super::sdk_serve;
-use crate::service::builtin_runtime::BuiltinRuntime;
+use super::{platform_login, sdk_serve};
+use crate::{
+    platform_login::{PlatformLoginExtension, take_extension, with_extension},
+    service::builtin_runtime::BuiltinRuntime,
+};
+
+const INTERRUPT_GRACE: Duration = Duration::from_secs(1);
 
 #[cfg(test)]
 #[path = "../../tests/unit/cli/tests/command_host.rs"]
@@ -32,26 +38,45 @@ mod tests;
 pub(super) async fn run(args: Vec<OsString>, version: &str) -> io::Result<u8> {
     let mut runtime = BuiltinRuntime::new();
     let draining = Arc::new(AtomicBool::new(false));
-    let (exit, mut requests) = AppExit::channel();
+    let login = platform_login::LoginInterruption::new();
+    let (exit, requests) = AppExit::channel();
     let (ready, state) = ReadyController::channel();
     let host = CmdlineHostConfig::new(args, exit, state);
     let result = async {
-        Box::pin(assemble(&mut runtime, host, version, draining.clone())).await?;
-        ready.commit();
-        // 普通命令沿用原行为：第一次 Ctrl+C 就以 2 退出。
-        // 服务运行中（draining）时，第一次 Ctrl+C 交给服务排空，再次按下才强制退出。
+        Box::pin(assemble(
+            &mut runtime,
+            host,
+            version,
+            draining.clone(),
+            &login,
+        ))
+        .await?;
+        let completion = async {
+            ready.commit();
+            requests.await
+        };
+        tokio::pin!(completion);
         let mut interrupted = false;
         loop {
             tokio::select! {
-                result = &mut requests => break result.map_err(io::Error::other),
+                biased;
                 signal = tokio::signal::ctrl_c() => {
-                    let forced = signal.map(|()| !draining.load(Ordering::SeqCst) || interrupted);
-                    match forced {
-                        Ok(true) => break Ok(2),
-                        Ok(false) => interrupted = true,
-                        Err(error) => break Err(error),
+                    signal?;
+                    if draining.load(Ordering::SeqCst) && !interrupted {
+                        // The service handles its first interrupt and drains in this process.
+                        interrupted = true;
+                        continue;
                     }
+                    if login.cancel_if_active() {
+                        // Let the identity plugin report the terminal outcome and retire its mount.
+                        break match tokio::time::timeout(INTERRUPT_GRACE, &mut completion).await {
+                            Ok(Ok(code)) => Ok(code),
+                            Ok(Err(_)) | Err(_) => Ok(2),
+                        };
+                    }
+                    break Ok(2);
                 }
+                result = &mut completion => break result.map_err(io::Error::other),
             }
         }
     }
@@ -77,7 +102,9 @@ async fn assemble(
     host: CmdlineHostConfig,
     version: &str,
     draining: Arc<AtomicBool>,
+    login: &platform_login::LoginInterruption,
 ) -> io::Result<()> {
+    let extension = take_extension();
     runtime
         .mount_service::<_, CmdlineArgs>(CmdlineHostPlugin, host)
         .await?;
@@ -91,7 +118,10 @@ async fn assemble(
     runtime
         .mount_service::<_, ServerLaunchService>(
             ServerLaunchPlugin,
-            Arc::new(Launcher(draining)) as Arc<dyn ServerLaunchBackend>,
+            Arc::new(Launcher {
+                draining,
+                extension: extension.clone(),
+            }) as Arc<dyn ServerLaunchBackend>,
         )
         .await?;
     let serve = PluginId::from(SERVE_PLUGIN_ID);
@@ -112,21 +142,26 @@ async fn assemble(
     if runtime.settled_state(&id).await? != Some(FiberState::Active) {
         return Err(io::Error::other("CLI flag command group did not activate"));
     }
-    Ok(())
+    platform_login::register(runtime, extension, login).await
 }
 
 /// Starts the same server as the legacy `serve` entry, in this process.
-struct Launcher(Arc<AtomicBool>);
+struct Launcher {
+    draining: Arc<AtomicBool>,
+    extension: PlatformLoginExtension,
+}
 
 impl ServerLaunchBackend for Launcher {
     fn launch(&self, request: ServerLaunch) -> ServerRun {
-        let draining = self.0.clone();
+        let draining = self.draining.clone();
+        let extension = self.extension.clone();
         Box::pin(async move {
             let options = sdk_serve::launch_options(request)?;
             // 与旧 `serve` 入口相同：启动新服务，并在监听后写出就绪行。
             draining.store(true, Ordering::SeqCst);
             // 命令框架入口不装配特性开关提供者，与 main_with_commands 的行为一致。
-            let served = super::run_service(options, true, false, None).await;
+            let served =
+                with_extension(extension, super::run_service(options, true, false, None)).await;
             draining.store(false, Ordering::SeqCst);
             served
         })

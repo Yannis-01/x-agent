@@ -117,6 +117,9 @@ impl LocalService {
         {
             tracing::warn!(kind = ?error.kind(), "failed to release startup Worker");
         }
+        if let Some(platform_login) = self.platform_login.take() {
+            let _ = platform_login.close().await;
+        }
         let _ = self.runtime.shutdown().await;
         report_status(&self.status_file, reason);
     }
