@@ -220,11 +220,11 @@ evaluate_permission
 
 | 用途 | 使用的会话服务 | 说明 |
 |---|---|---|
-| 保存和读取会话的权限模式 | `SessionMetaService` | 存在会话元数据的键 `(codeagent.permission, permission_mode)` 下，值是模式名称 |
+| 保存和读取会话的权限模式 | `SessionMetaService` | 用会话模块的元数据接口读写，键是 `(codeagent.permission, permission_mode)`，值是模式名称 |
 | 查询会话的工作目录 | `SessionService` | 每次为会话建立权限记录时查询 |
 | 会话销毁时清理权限记录 | `session.closed` 事件 | 删除该会话在内存里的权限记录 |
 
-会话模块没有挂载时，权限模式只保存在插件内存里，工作目录使用默认工作目录。这部分只做了编译检查，还没有和真实的会话插件一起跑过测试。
+会话模块没有挂载时，权限模式只保存在插件内存里，工作目录使用默认工作目录。这部分还没有和真实的会话插件一起跑过测试。
 
 ## 创建询问与处理审批
 

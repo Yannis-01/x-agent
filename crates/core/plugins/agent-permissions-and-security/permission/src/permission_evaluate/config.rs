@@ -43,8 +43,7 @@ pub trait ReadSessionDirectory: Send + Sync {
 }
 
 /// 会话权限模式的持久化入口，对应会话模块的元数据存储。
-/// 默认实现 `SessionMetaPermissionModeStore` 通过会话模块保存：读取会话信息里的元数据，
-/// 写入时向会话转录追加一条元数据变更记录。
+/// 默认实现 `SessionMetaPermissionModeStore` 通过会话模块的元数据接口保存和读取。
 pub trait StoreSessionPermissionMode: Send + Sync {
     /// 读取会话保存的权限模式；没有记录时返回 None。
     fn load_permission_mode(&self, session_id: &str) -> PermissionFuture<'_, Option<String>>;

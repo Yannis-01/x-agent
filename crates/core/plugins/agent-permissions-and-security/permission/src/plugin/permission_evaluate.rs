@@ -33,10 +33,10 @@ use crate::permission_rules::{
 use configuration_and_feature_flags_contracts::services::{
     ConfigChanged, SettingsChange, SettingsProvider, SettingsWriter,
 };
+use context_management_contracts::session::service::SessionMetaService;
 use context_management_contracts::session::service::session::SessionService;
 use context_management_contracts::session::service::session::events::SessionClosedEvent;
 use context_management_contracts::session::session::events::SessionClosedPayload;
-use context_management_contracts::transcript::service::transcript::TranscriptService;
 use cordis_plugin_sdk::{
     CallbackError, DispatchMode, EventRouting, InjectSpec, Listener, ListenerOptions, Plugin,
     PluginRunContext,
@@ -67,7 +67,7 @@ impl Plugin for PermissionEvaluatePlugin {
             .optional::<ConfigSchemaRegistry>()
             .optional::<SettingsWriter>()
             .optional::<SessionService>()
-            .optional::<TranscriptService>()
+            .optional::<SessionMetaService>()
             .optional::<model_access_contracts::services::ModelProviderService>()
     }
     async fn apply(
@@ -112,7 +112,7 @@ impl Plugin for PermissionEvaluatePlugin {
         }
         // 会话模块已挂载时，权限模式保存到会话元数据，工作目录向会话模块查询。
         if config.mode_store.is_none()
-            && ctx.service_snapshot::<TranscriptService>().is_ok()
+            && ctx.service_snapshot::<SessionMetaService>().is_ok()
             && ctx.service_snapshot::<SessionService>().is_ok()
         {
             config.mode_store = Some(Arc::new(SessionMetaPermissionModeStore::new(
