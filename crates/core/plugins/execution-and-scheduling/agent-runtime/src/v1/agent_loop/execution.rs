@@ -3,17 +3,22 @@
 use crate::v1::agent_loop::{
     EmptyToolGateway, KernelLimits, KernelMessage, KernelModelProvider, KernelModelRequest,
     KernelTextGateway, KernelUsage, ModelAction, ModelCallObserver, ModelFailure, ModelReply,
-    TextOperation, TextToolCall, TextToolFeedback, TextToolOutcome, TurnMachine,
+    TextOperation, TextToolCall, TextToolFeedback, TextToolOutcome, TurnMachine, TurnModelRuntime,
     execution_limits::{check_active, guarded_call, guarded_call_until_complete},
 };
 use core_contracts::{
-    ApprovalId, CallContext, ErrorCategory, PublicModelError, ToolProgressPhase, TurnState,
+    ApprovalId, CallContext, ErrorCategory, ModelFailureDetail, PublicModelError,
+    ToolProgressPhase, TurnState,
 };
+use futures_util::StreamExt;
+use model_access_contracts::inference::{CallFailure, Chunk};
 use std::fmt;
 
+mod model_inference;
 mod retry_budget;
 mod state;
 
+use model_inference::{kernel_prepare_failure, kernel_reply, turn_input};
 pub use retry_budget::{TextBudgetSnapshot, TextRetryBudget};
 
 use state::{CheckpointData, CheckpointTime, Execution, Owner, Progress};
@@ -74,6 +79,7 @@ impl std::error::Error for KernelRunError {}
 pub struct Kernel<'a, P, G> {
     provider: &'a P,
     gateway: &'a G,
+    model_runtime: Option<&'a dyn TurnModelRuntime>,
     model_observer: Option<&'a dyn ModelCallObserver>,
 }
 
@@ -89,8 +95,15 @@ impl<'a, P: KernelModelProvider, G: KernelTextGateway> Kernel<'a, P, G> {
         Self {
             provider,
             gateway,
+            model_runtime: None,
             model_observer: None,
         }
+    }
+
+    /// 装配宿主提供的模型运行时，供本轮的各次模型调用使用。
+    pub fn with_model_runtime(mut self, runtime: &'a dyn TurnModelRuntime) -> Self {
+        self.model_runtime = Some(runtime);
+        self
     }
 
     pub fn with_model_observer(mut self, observer: &'a dyn ModelCallObserver) -> Self {
@@ -312,6 +325,8 @@ impl<'a, P: KernelModelProvider, G: KernelTextGateway> Kernel<'a, P, G> {
         }
     }
 
+    /// 使用 `execution` 中的消息、剩余预算和截止时间发起下一次模型调用。
+    /// 目录模式下逐块转发文本增量，并按终态回执结算可信用量。返回下一步内核动作或错误。
     async fn model_step(
         &self,
         execution: &mut Execution<'_>,
@@ -352,8 +367,33 @@ impl<'a, P: KernelModelProvider, G: KernelTextGateway> Kernel<'a, P, G> {
         } else {
             None
         };
-        let result = guarded_call(&execution.cancellation, &call, |child_context| async {
-            Ok(self.provider.complete(request, child_context).await)
+        let result = guarded_call(&execution.cancellation, &call, |child_context| async move {
+            let Some(model_runtime) = self.model_runtime else {
+                return Ok(self.provider.complete(request, child_context).await);
+            };
+            let runtime = model_runtime.bind(&request, child_context.clone());
+            let input = turn_input(&request, &child_context);
+            let prepared = match runtime.prepare_call(None, Some(input.signal.clone())).await {
+                Ok(prepared) => prepared,
+                Err(error) => return Ok(Err(kernel_prepare_failure(error))),
+            };
+            let mut stream = prepared.stream(input);
+            while let Some(chunk) = stream.next().await {
+                match chunk {
+                    Chunk::TextDelta { text, .. } => child_context.emit_token(&text),
+                    Chunk::Finish(terminal) => {
+                        return Ok(terminal
+                            .map_err(CallFailure::into_kernel_failure)
+                            .and_then(kernel_reply));
+                    }
+                    _ => {}
+                }
+                // 连续就绪的流也要让取消与截止时间继续被轮询。
+                tokio::task::consume_budget().await;
+            }
+            Ok(Err(ModelFailure::from_detail(
+                ModelFailureDetail::Truncated,
+            )))
         })
         .await;
         let model_error = result

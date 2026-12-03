@@ -12,6 +12,8 @@ use std::{
 mod checkpoint;
 #[path = "execution/preflight.rs"]
 mod preflight;
+#[path = "execution/streaming.rs"]
+mod streaming;
 
 struct ScriptedProvider {
     replies: Mutex<VecDeque<ModelReply>>,

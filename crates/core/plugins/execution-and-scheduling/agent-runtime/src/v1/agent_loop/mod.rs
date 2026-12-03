@@ -21,7 +21,7 @@ pub use execution_ports::{
     ApprovalCapability, ApprovalRisk, EmptyToolGateway, KernelMessage, KernelModelProvider,
     KernelModelRequest, KernelTextGateway, ModelAction, ModelCallObserver, ModelFailure,
     ModelReply, ObservationFuture, TextOperation, TextProviderIdentity, TextToolCall,
-    TextToolFeedback, TextToolOutcome,
+    TextToolFeedback, TextToolOutcome, TurnModelRuntime,
 };
 
 pub use core_contracts::{Budget, KernelError};
