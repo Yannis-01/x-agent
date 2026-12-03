@@ -310,11 +310,11 @@ impl SessionPermissionMode {
             }
             Err(error) => return Err(error),
         };
-        let next = self.commit(next, None)?;
+        // 先保存，保存失败时不建立内存记录。
         if save_needed {
             self.persist_mode(&next).await?;
         }
-        Ok(next)
+        self.commit(next, None)
     }
 
     // 把已有记录切换到目标模式。目标与当前模式相同时原样返回，不改变版本。
@@ -328,10 +328,9 @@ impl SessionPermissionMode {
             return Ok(old.clone());
         }
         let next = self.prepare(scope, Some(old), target).await?;
-        let next = self.commit(next, Some(old.revision))?;
-        // 内存更新后同步写入会话元数据。
+        // 先保存，保存失败时内存里的模式不变。
         self.persist_mode(&next).await?;
-        Ok(next)
+        self.commit(next, Some(old.revision))
     }
 
     // 带版本检查和命令回执的切换：相同命令重复提交返回原回执，不同内容返回冲突。
@@ -378,9 +377,9 @@ impl SessionPermissionMode {
             revision: next.revision,
             mode_id: target.to_owned(),
         };
-        // 提交放在一个同步的块里完成，锁在块结束时释放，之后的异步写入不再持有锁。
+        // 先在不改动内存的情况下检查回执和版本，再保存；保存成功后才更新内存。
         {
-            let mut data = self.lock()?;
+            let data = self.lock()?;
             if let Some((revision, mode, receipt)) =
                 data.receipts.get(&(scope.clone(), command.to_owned()))
             {
@@ -393,6 +392,15 @@ impl SessionPermissionMode {
             if data.sessions.get(scope).map(|s| s.revision) != Some(expected) {
                 return Err(PermissionError::StateConflict);
             }
+        }
+        // 保存失败时内存不变、不发通知，调用方看到失败就是没有切换。
+        self.persist_mode(&next).await?;
+        {
+            let mut data = self.lock()?;
+            // 保存期间版本可能被其他操作改掉，提交前再检查一次。
+            if data.sessions.get(scope).map(|s| s.revision) != Some(expected) {
+                return Err(PermissionError::StateConflict);
+            }
             data.sessions.insert(scope.clone(), next.clone());
             data.receipts.insert(
                 (scope.clone(), command.to_owned()),
@@ -400,8 +408,6 @@ impl SessionPermissionMode {
             );
         }
         self.notify_mode_changed(&next);
-        // 内存更新后同步写入会话元数据。
-        self.persist_mode(&next).await?;
         Ok(receipt)
     }
 }

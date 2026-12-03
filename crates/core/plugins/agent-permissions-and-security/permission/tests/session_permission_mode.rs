@@ -12,7 +12,7 @@ use codeagent_plugin_permission::{
 use cordis_plugin_sdk::{Context, FiberHandle, PreparedPlugin};
 use std::sync::{
     Arc,
-    atomic::{AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use support::permission_evaluate::scope;
 
@@ -465,7 +465,13 @@ struct MemoryModeStore {
     saved: Mutex<BTreeMap<String, String>>,
     loads: AtomicUsize,
     saves: AtomicUsize,
-    fail_save: bool,
+    fail_save: AtomicBool,
+}
+impl MemoryModeStore {
+    /// 设置之后的写入是否失败。
+    fn fail_saves(&self, fail: bool) {
+        self.fail_save.store(fail, Ordering::SeqCst);
+    }
 }
 impl StoreSessionPermissionMode for MemoryModeStore {
     fn load_permission_mode(&self, session_id: &str) -> PermissionFuture<'_, Option<String>> {
@@ -479,7 +485,7 @@ impl StoreSessionPermissionMode for MemoryModeStore {
         let (session_id, mode) = (session_id.to_owned(), mode.to_owned());
         Box::pin(async move {
             self.saves.fetch_add(1, Ordering::SeqCst);
-            if self.fail_save {
+            if self.fail_save.load(Ordering::SeqCst) {
                 return Err(PermissionError::StoreFailure("meta unavailable".into()));
             }
             self.saved
@@ -874,29 +880,73 @@ async fn sdv_mode_store_save_updates() {
     plugin.dispose().await.unwrap();
 }
 
-/// SDV for a failing metadata write.
+/// SDV for a failing metadata write when a session record is created.
 /// # Brief
-/// When the store rejects a write the caller gets an error and the in-memory mode stays updated.
+/// When the store rejects the write the caller gets an error and no in-memory record is created,
+/// so a later lookup tries to establish the record again instead of using an unsaved mode.
 #[tokio::test]
 async fn sdv_mode_store_save_failure() {
     let rt = support::permission_evaluate::runtime();
     let root = rt.context();
-    let store = Arc::new(MemoryModeStore {
-        fail_save: true,
-        ..MemoryModeStore::default()
-    });
+    let store = Arc::new(MemoryModeStore::default());
+    store.fail_saves(true);
     let plugin = mount_with_store(&root, None, None, Some(store.clone())).await;
     assert!(matches!(
         set(&root, scope(), Some("default")).await,
         Err(PermissionError::StoreFailure(_))
     ));
-    // 内存已经更新；明确指定模式时不读取元数据，再次查询只读内存。
+    // 没有建立内存记录：再次查询会重新尝试建立，并再次因为保存失败而报错。
+    assert!(matches!(
+        get(&root, scope()).await,
+        Err(PermissionError::StoreFailure(_))
+    ));
+    assert!(store.saved.lock().unwrap().is_empty());
+    // 存储恢复后可以正常建立记录。
+    store.fail_saves(false);
     assert_eq!(
         get(&root, scope()).await.unwrap().binding.mode_id,
         "default"
     );
-    assert_eq!(store.loads.load(Ordering::SeqCst), 0);
-    assert_eq!(store.saves.load(Ordering::SeqCst), 1);
+    plugin.dispose().await.unwrap();
+}
+
+/// SDV for a failing metadata write when the mode is switched.
+/// # Brief
+/// When the store rejects the write the caller gets an error and the session keeps its
+/// previous mode, for both a plain switch and a versioned selection.
+#[tokio::test]
+async fn sdv_mode_switch_save_failure_keeps_previous_mode() {
+    let rt = support::permission_evaluate::runtime();
+    let root = rt.context();
+    let store = Arc::new(MemoryModeStore::default());
+    let plugin = mount_with_store(&root, None, None, Some(store.clone())).await;
+    let initial = set(&root, scope(), Some("default")).await.unwrap();
+    store.fail_saves(true);
+    // 普通切换：失败后模式不变。
+    assert!(matches!(
+        set(&root, scope(), Some("plan")).await,
+        Err(PermissionError::StoreFailure(_))
+    ));
+    assert_eq!(
+        get(&root, scope()).await.unwrap().binding.mode_id,
+        "default"
+    );
+    // 带版本的选择：失败后模式和版本都不变，也没有记录命令回执。
+    assert!(matches!(
+        cas(&root, initial.revision, "auto", "grant").await,
+        Err(PermissionError::StoreFailure(_))
+    ));
+    let current = get(&root, scope()).await.unwrap();
+    assert_eq!(current.binding.mode_id, "default");
+    assert_eq!(current.revision, initial.revision);
+    assert_eq!(
+        store.saved.lock().unwrap().get("s").map(String::as_str),
+        Some("default")
+    );
+    // 存储恢复后，同一条命令可以重新提交并成功。
+    store.fail_saves(false);
+    cas(&root, initial.revision, "auto", "grant").await.unwrap();
+    assert_eq!(get(&root, scope()).await.unwrap().binding.mode_id, "auto");
     plugin.dispose().await.unwrap();
 }
 
