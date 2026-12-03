@@ -25,6 +25,7 @@ use codeagent_plugin_configuration_and_feature_flags::{
     settings::{SettingsEngine, SettingsPaths},
 };
 use codeagent_plugin_extension_management::TrustedKeyRing;
+use codeagent_plugin_hook_management::{CodeAgentHooksConfig, CodeAgentHooksPlugin};
 use codeagent_plugin_sdk_integration::plugin::sdk_http_adapter::{
     SdkHttpAdapterPlugin, conversions,
 };
@@ -40,6 +41,7 @@ use configuration_and_feature_flags_contracts::{
 };
 use cordis_rs::{FiberState, Service};
 use core_contracts::PluginId;
+use hook_management_contracts::services::CodeAgentHooksService;
 use sdk_integration_contracts::services::sse_event::SessionFactEvent;
 use std::{
     collections::HashMap,
@@ -65,7 +67,6 @@ pub struct FeatureFlagStartup {
 
 pub(crate) type FeatureFlagStartupFactory = Box<dyn FnOnce() -> FeatureFlagStartup + Send>;
 
-#[derive(Default)]
 /// 可信启动器提供的扩展配置，YAML Profile 只配置已由代码接受的能力。
 pub(crate) struct TrustedStartupPlugins {
     /// 可信启动器的插件包信任根，生命周期跟随本次 Cordis 挂载。
@@ -74,6 +75,25 @@ pub(crate) struct TrustedStartupPlugins {
     pub(super) policy_rules: Vec<codeagent_plugin_security_checks::PolicyRule>,
     pub(super) write_telemetry: Option<WriteTelemetrySink>,
     pub(super) tool_telemetry: Option<ToolTelemetrySink>,
+    /// 可信宿主提供的声明式 Hooks 配置。存在时在 Core 启动阶段挂载。
+    pub(super) declarative_hooks: Option<CodeAgentHooksConfig>,
+}
+
+impl Default for TrustedStartupPlugins {
+    fn default() -> Self {
+        Self {
+            package_trust: None,
+            feature_flags: None,
+            policy_rules: Vec::new(),
+            write_telemetry: None,
+            tool_telemetry: None,
+            // 默认生产装配挂载声明式 Hooks：宿主能力由 Core 自己提供，注册项全部来自 settings。
+            declarative_hooks: Some(CodeAgentHooksConfig::native(
+                Arc::new(super::hook_host::CoreHookHost),
+                Vec::new(),
+            )),
+        }
+    }
 }
 
 impl TrustedStartupPlugins {
@@ -158,6 +178,37 @@ impl LocalService {
             |_| Ok(()),
         )
         .await
+    }
+
+    /// 使用可信宿主提供的能力启动 Core，并在启动装配阶段挂载声明式 Hooks。
+    ///
+    /// `CodeAgentHooksConfig` 中的宿主负责工作区信任、命令或 HTTP 执行、回调及结果投递。
+    /// Core 只负责把 Hooks 插件接入同一 Cordis Runtime 和工具作用域。
+    pub async fn open_with_declarative_hooks(
+        data_dir: &Path,
+        addr: SocketAddr,
+        bearer: &str,
+        profile: &Profile,
+        hooks: CodeAgentHooksConfig,
+    ) -> io::Result<Self> {
+        Self::open_configured(
+            data_dir,
+            addr,
+            bearer,
+            profile,
+            TrustedStartupPlugins {
+                declarative_hooks: Some(hooks),
+                ..Default::default()
+            },
+            async |_: &mut Self| Ok(()),
+            |_| Ok(()),
+        )
+        .await
+    }
+
+    /// 返回启动阶段挂载的声明式 Hooks 服务。
+    pub fn declarative_hooks(&self) -> Option<Arc<CodeAgentHooksService>> {
+        self.runtime.service::<CodeAgentHooksService>().ok()
     }
 
     /// 将校验后的本机 Profile 应用到传输能力与 SQLite 快照策略。
@@ -486,6 +537,17 @@ impl LocalService {
                     plugins.feature_flags.map_or_else(FeatureFlagStartup::default, |factory| factory()),
                 )
                 .await?;
+                if let Some(config) = plugins.declarative_hooks {
+                    let tools = state.tool_runtime.as_ref().ok_or_else(|| {
+                        io::Error::other("tool runtime must be mounted before declarative hooks")
+                    })?;
+                    runtime
+                        .mount_service::<_, CodeAgentHooksService>(
+                            CodeAgentHooksPlugin::with_tool_scope(tools.authority.root_scope()),
+                            config,
+                        )
+                        .await?;
+                }
                 // 持久 Turn 由 V1 内核直接执行；V2 Runtime 在模型服务发布之后由各服务入口挂载。
                 let devices = runtime
                     .mount_service::<_, crate::device_credentials::DeviceCredentials>(
@@ -720,6 +782,12 @@ impl LocalService {
                     &mut service.state,
                 )
                 .await?;
+                if service.runtime.service::<CodeAgentHooksService>().is_ok() {
+                    service
+                        .runtime
+                        .unmount(&PluginId::from(CodeAgentHooksService::NAME))
+                        .await?;
+                }
                 service
                     .runtime
                     .unmount(&PluginId::from(SettingsProvider::NAME))

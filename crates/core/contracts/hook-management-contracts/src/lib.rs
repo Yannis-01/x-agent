@@ -1,0 +1,846 @@
+//! Internal CodeAgent declarative hook contracts. Origins are supplied by the trusted host.
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::{future::Future, path::PathBuf, pin::Pin, time::Duration};
+
+pub type HookFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, HookError>> + Send + 'a>>;
+#[derive(Debug, thiserror::Error)]
+pub enum HookError {
+    #[error("invalid hook: {0}")]
+    Invalid(String),
+    #[error("hook capability unavailable: {0}")]
+    Unavailable(String),
+    #[error("hook denied: {0}")]
+    Denied(String),
+    #[error("hook execution failed: {0}")]
+    Execution(String),
+    #[error("hook generation retired")]
+    Retired,
+    #[error("hook timeout")]
+    Timeout,
+    #[error("hook capacity exhausted")]
+    Overload,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum HookLevel {
+    Project,
+    User,
+    Managed,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HookSourceKind {
+    Settings,
+    Plugin,
+    Frontmatter,
+    Builtin,
+    Session,
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HookDialect {
+    #[default]
+    CodeAgent,
+    Claude,
+    Codex,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct HookOrigin {
+    #[serde(default)]
+    pub dialect: HookDialect,
+    pub id: String,
+    pub level: HookLevel,
+    pub kind: HookSourceKind,
+    pub cwd: PathBuf,
+    pub session_id: Option<String>,
+    pub content_hash: String,
+    pub security: bool,
+}
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum HookHandler {
+    Callback {
+        callback: CallbackRef,
+    },
+    Command {
+        #[serde(default)]
+        command: String,
+        #[serde(default)]
+        args: Option<Vec<String>>,
+    },
+    Http {
+        url: String,
+        #[serde(default)]
+        method: Option<String>,
+        #[serde(default, rename = "allowedEnvVars")]
+        allowed_env_vars: Option<Vec<String>>,
+        #[serde(default)]
+        headers: std::collections::BTreeMap<String, String>,
+    },
+    McpTool {
+        server: String,
+        tool: String,
+        #[serde(default)]
+        input: Value,
+    },
+    Prompt {
+        prompt: String,
+        #[serde(default)]
+        model: Option<String>,
+    },
+    Agent {
+        #[serde(default)]
+        prompt: String,
+        #[serde(default)]
+        model: Option<String>,
+    },
+}
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct HookDefinition {
+    pub id: Option<String>,
+    #[serde(flatten)]
+    pub handler: HookHandler,
+    pub timeout: Option<u64>,
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+    #[serde(default, rename = "additionalContextLimit")]
+    pub additional_context_limit: Option<usize>,
+    #[serde(default, rename = "async")]
+    pub background: bool,
+    #[serde(default, rename = "asyncRewake")]
+    pub async_rewake: bool,
+    #[serde(default)]
+    pub once: bool,
+    #[serde(default, rename = "if")]
+    pub condition: Option<String>,
+    #[serde(default, rename = "statusMessage")]
+    pub status_message: Option<String>,
+    #[serde(default)]
+    pub shell: Option<String>,
+    #[serde(default, rename = "commandPowershell")]
+    pub command_powershell: Option<String>,
+    #[serde(default, rename = "onFailure")]
+    pub on_failure: FailurePolicy,
+}
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum FailurePolicy {
+    #[default]
+    Continue,
+    Block,
+}
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct HookMatcher {
+    #[serde(default)]
+    pub matcher: Option<String>,
+    pub hooks: Vec<HookDefinition>,
+}
+#[derive(Clone, Debug)]
+pub struct HookRegistration {
+    pub origin: HookOrigin,
+    pub settings: Value,
+}
+#[derive(Clone, Debug)]
+pub struct ExecuteCodeAgentHookRequest {
+    pub invocation_id: Option<String>,
+    pub recheck: Option<RecheckTarget>,
+    pub hook_name: String,
+    pub cwd: PathBuf,
+    pub session_id: String,
+    pub input: Value,
+    pub managed: bool,
+    pub decision_only: bool,
+    pub budget: Duration,
+    pub non_interactive: bool,
+}
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "lowercase")]
+pub enum HookDecision {
+    Allow,
+    Ask,
+    Defer,
+    Deny,
+}
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct HookResult {
+    /// Protocol success, distinct from whether the event consumes blocking decisions.
+    pub succeeded: bool,
+    pub target_invocation_id: Option<String>,
+    pub provenance: Option<HookOrigin>,
+    pub non_blocking_error: Option<String>,
+    pub security_denied: bool,
+    pub hook_id: String,
+    pub origin_id: String,
+    pub decision: Option<HookDecision>,
+    pub reason: Option<String>,
+    pub updated_input: Option<Value>,
+    pub updated_tool_output: Option<Value>,
+    pub additional_context: Option<String>,
+    pub system_message: Option<String>,
+    pub stop_reason: Option<String>,
+    pub worktree_path: Option<String>,
+    pub environment_script: Option<String>,
+    pub env_delta: Option<std::collections::BTreeMap<String, String>>,
+    pub wake_session: bool,
+    pub context_artifact: Option<PathBuf>,
+    pub effects: HookEffects,
+    pub stop_loop: bool,
+    /// Raw process exit code when the handler produced one; feeds the audit record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    pub diagnostics: Vec<String>,
+}
+/// Session/agent-loop adapter. Consumers take one notification only when assembling new input.
+/// Updating state never interrupts a running invocation or changes its permission context.
+pub trait HookNotifications: Send + Sync {
+    fn set_session_state(
+        &self,
+        session_id: &str,
+        barrier_open: bool,
+        running_invocations: Vec<String>,
+    );
+    fn take_next(&self, session_id: &str) -> Option<HookResult>;
+}
+/// Event-specific data for the session/client/MCP owner. No effect is executed by EventBus.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct HookEffects {
+    pub initial_user_message: Option<String>,
+    pub session_title: Option<String>,
+    pub watch_paths: Option<Vec<String>>,
+    pub reload_skills: Option<bool>,
+    pub display_content: Option<String>,
+    pub terminal_sequence: Option<String>,
+    pub elicitation_action: Option<String>,
+    pub elicitation_content: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elicitation_response: Option<Value>,
+}
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct HookBatchResult {
+    #[serde(rename = "additionalContexts", alias = "additional_contexts")]
+    pub additional_contexts: Vec<String>,
+    #[serde(rename = "blockingErrors", alias = "blocking_errors")]
+    pub blocking_errors: Vec<String>,
+    pub outcome: HookOutcome,
+    pub provenance: Vec<HookOrigin>,
+    pub generation: u64,
+    #[serde(rename = "permissionBehavior", alias = "decision")]
+    pub decision: Option<HookDecision>,
+    #[serde(rename = "updatedInput", alias = "updated_input")]
+    pub updated_input: Option<Value>,
+    pub stop_loop: bool,
+    pub results: Vec<HookResult>,
+    pub diagnostics: Vec<String>,
+}
+#[derive(Clone, Debug)]
+pub struct HookInvocation {
+    /// Session-owned bash ENV_FILE; never provided for a decision-only invocation.
+    pub environment_file: Option<PathBuf>,
+    pub origin: HookOrigin,
+    pub definition: HookDefinition,
+    pub request: ExecuteCodeAgentHookRequest,
+    /// Shared wall-clock deadline; cleanup may continue after it, but output must be discarded.
+    pub deadline: Option<std::time::Instant>,
+}
+#[derive(Clone, Debug)]
+pub struct HookRawOutput {
+    pub exit_code: i32,
+    pub stdout: String,
+    pub stderr: String,
+    pub environment_script: Option<String>,
+}
+#[derive(Clone, Copy, Debug, Default)]
+pub struct HookGrants {
+    pub allow: bool,
+    pub rewrite: bool,
+    pub context: bool,
+    pub environment: bool,
+}
+/// Host owns trust/hash revalidation, JS regex, rule parsing and capability execution.
+/// Dropping execute must reclaim the entire process tree; raw kernel credentials must not be inherited.
+pub trait HookHost: Send + Sync {
+    /// Workspace trust is checked once before the batch. No missing gateway may imply trust.
+    fn workspace_trusted<'a>(
+        &'a self,
+        _request: &'a ExecuteCodeAgentHookRequest,
+    ) -> HookFuture<'a, bool> {
+        Box::pin(async { Err(HookError::Unavailable("workspace trust gateway".into())) })
+    }
+
+    fn callback<'a>(
+        &'a self,
+        _call: &'a HookInvocation,
+        _reference: &'a CallbackRef,
+    ) -> HookFuture<'a, CallbackOutput> {
+        Box::pin(async { Err(HookError::Unavailable("callback provider".into())) })
+    }
+    /// URL whitelist and destination-IP approval. The native HTTP runner pins these DNS answers.
+    fn authorize_http<'a>(
+        &'a self,
+        _call: &'a HookInvocation,
+        _url: &'a str,
+        _addresses: &'a [std::net::IpAddr],
+    ) -> HookFuture<'a, ()> {
+        Box::pin(async { Err(HookError::Denied("HTTP destination not approved".into())) })
+    }
+    /// Only variables approved for HTTP header expansion; never the whole session environment.
+    fn http_environment<'a>(
+        &'a self,
+        _call: &'a HookInvocation,
+    ) -> HookFuture<'a, std::collections::BTreeMap<String, String>> {
+        Box::pin(async { Ok(std::collections::BTreeMap::new()) })
+    }
+    /// Explicit session environment snapshot. The executor never inherits the kernel environment.
+    fn environment<'a>(
+        &'a self,
+        _call: &'a HookInvocation,
+    ) -> HookFuture<'a, std::collections::BTreeMap<String, String>> {
+        Box::pin(async { Err(HookError::Unavailable("session environment".into())) })
+    }
+    fn authorize<'a>(&'a self, call: &'a HookInvocation) -> HookFuture<'a, HookGrants>;
+    fn matches<'a>(&'a self, pattern: &'a str, value: &'a str) -> HookFuture<'a, bool>;
+    fn condition<'a>(&'a self, rule: &'a str, input: &'a Value) -> HookFuture<'a, bool>;
+    fn execute<'a>(&'a self, call: &'a HookInvocation) -> HookFuture<'a, HookRawOutput>;
+    fn deliver<'a>(
+        &'a self,
+        request: &'a ExecuteCodeAgentHookRequest,
+        result: HookResult,
+    ) -> HookFuture<'a, ()>;
+    /// Offers the provider-owned process executor to hosts that run command handlers natively.
+    /// Hosts that delegate commands elsewhere ignore it.
+    fn attach_process_executor(&self, _executor: subprocess_contracts::SubprocessExecutorService) {}
+}
+pub trait CodeAgentHooks: Send + Sync {
+    fn invoke<'a>(
+        &'a self,
+        request: ExecuteCodeAgentHookRequest,
+    ) -> HookFuture<'a, HookBatchResult> {
+        self.execute(request)
+    }
+    fn attach(
+        &self,
+        scope: HookScope,
+        registrations: Vec<HookRegistration>,
+    ) -> Result<HookDisposer, HookError> {
+        self.register(scope, registrations)
+    }
+    fn detach(&self, disposer: HookDisposer) -> Result<(), HookError> {
+        disposer.dispose()
+    }
+    /// Freeze declarative settings supplied by the real configuration service.
+    /// The trusted session owner supplies the workspace binding, never hook input JSON.
+    fn initialize_workspace_session<'a>(
+        &'a self,
+        _session_id: String,
+        _binding: configuration_and_feature_flags_contracts::settings::WorkspaceBinding,
+    ) -> HookFuture<'a, u64> {
+        Box::pin(async {
+            Err(HookError::Unavailable(
+                "settings provider not connected".into(),
+            ))
+        })
+    }
+    fn initialize_session<'a>(
+        &'a self,
+        session_id: String,
+        cwd: PathBuf,
+        provider: std::sync::Arc<dyn HookSettingsProvider>,
+    ) -> HookFuture<'a, u64> {
+        Box::pin(async move {
+            let mut registrations = Vec::new();
+            for source in [
+                HookSettingsSource::User,
+                HookSettingsSource::Additional,
+                HookSettingsSource::Project,
+                HookSettingsSource::Local,
+                HookSettingsSource::Flag,
+            ] {
+                if let Some(mut registration) =
+                    provider.get_settings_for_source(source, &cwd).await?
+                {
+                    registration.origin.cwd = cwd.clone();
+                    registration.origin.session_id = Some(session_id.clone());
+                    registrations.push(registration);
+                }
+            }
+            self.replace_scope(HookScope::Session { session_id }, registrations)
+        })
+    }
+    fn register(
+        &self,
+        scope: HookScope,
+        registrations: Vec<HookRegistration>,
+    ) -> Result<HookDisposer, HookError>;
+    fn unregister(&self, scope: HookScope, selector: HookSelector) -> Result<(), HookError>;
+    fn replace_scope(
+        &self,
+        scope: HookScope,
+        registrations: Vec<HookRegistration>,
+    ) -> Result<u64, HookError>;
+    fn evaluate_decision<'a>(&'a self, req: DecisionRecheck) -> HookFuture<'a, HookBatchResult> {
+        let mut request = req.request;
+        request.decision_only = true;
+        request.recheck = Some(RecheckTarget {
+            hook_id: req.guard_id,
+            generation: req.generation,
+        });
+        self.execute(request)
+    }
+    fn replace(&self, registrations: Vec<HookRegistration>) -> Result<u64, HookError>;
+    fn execute<'a>(
+        &'a self,
+        request: ExecuteCodeAgentHookRequest,
+    ) -> HookFuture<'a, HookBatchResult>;
+    fn event_catalog(&self) -> Vec<HookEventMetadata>;
+    fn hooks_disabled(&self, cwd: &std::path::Path, session_id: &str) -> Result<bool, HookError>;
+    fn list(&self, cwd: &std::path::Path, session_id: &str) -> Result<Vec<HookInfo>, HookError>;
+    fn set_disabled(&self, disabled: bool) -> Result<(), HookError>;
+    fn end_session(&self, session_id: &str) -> Result<(), HookError>;
+
+    // ---- SessionHookRegistrar primitives (design 3.1.6.6.3) ----
+
+    /// Registers one session-scoped entry. Invalid event names are silently ignored.
+    fn add_session_hook(
+        &self,
+        session_id: &str,
+        event: &str,
+        matcher: Option<String>,
+        definition: HookDefinition,
+    ) -> Result<(), HookError> {
+        if canonical_event(event).is_none() {
+            return Ok(());
+        }
+        let registration = session_registration(event, matcher, definition)?;
+        // The registration is owned by the session lifecycle (end_session / remove / clear);
+        // dropping the disposer here would immediately unregister the entry.
+        self.register(
+            HookScope::Session {
+                session_id: session_id.into(),
+            },
+            vec![registration],
+        )?
+        .into_session_owned();
+        Ok(())
+    }
+
+    /// Registers a `function` hook (boolean-simplified kernel wrapper). The implementation
+    /// identified by `callback_id` must be registered on the host callback table in
+    /// `CallbackMode::Boolean`. Returns the generated hook entry id for later removal.
+    fn add_function_hook(
+        &self,
+        session_id: &str,
+        event: &str,
+        matcher: Option<String>,
+        callback_id: &str,
+        error_msg: Option<String>,
+    ) -> Result<String, HookError> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let hook_id = format!(
+            "function-{}",
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        );
+        if canonical_event(event).is_none() {
+            // Silently ignored per design 3.1.6.6.3; the returned id stays inert.
+            return Ok(hook_id);
+        }
+        let definition = HookDefinition {
+            id: Some(hook_id.clone()),
+            handler: HookHandler::Callback {
+                callback: CallbackRef {
+                    mode: CallbackMode::Boolean,
+                    callback_id: callback_id.into(),
+                    error_msg,
+                },
+            },
+            timeout: None,
+            timeout_ms: None,
+            additional_context_limit: None,
+            background: false,
+            async_rewake: false,
+            once: false,
+            condition: None,
+            status_message: None,
+            shell: None,
+            command_powershell: None,
+            on_failure: FailurePolicy::default(),
+        };
+        let registration = session_registration(event, matcher, definition)?;
+        // Owned by the session lifecycle; removed via remove_function_hook or session end.
+        self.register(
+            HookScope::Session {
+                session_id: session_id.into(),
+            },
+            vec![registration],
+        )?
+        .into_session_owned();
+        Ok(hook_id)
+    }
+
+    fn remove_function_hook(&self, session_id: &str, hook_id: &str) -> Result<(), HookError> {
+        self.unregister(
+            HookScope::Session {
+                session_id: session_id.into(),
+            },
+            HookSelector::ByHookId {
+                hook_id: hook_id.into(),
+            },
+        )
+    }
+
+    fn remove_session_hook(
+        &self,
+        session_id: &str,
+        event: &str,
+        matcher: Option<String>,
+        index: usize,
+    ) -> Result<(), HookError> {
+        self.unregister(
+            HookScope::Session {
+                session_id: session_id.into(),
+            },
+            HookSelector::ByIndex {
+                event: event.into(),
+                matcher,
+                index,
+            },
+        )
+    }
+
+    /// Clears session-scoped registrations; frozen settings entries are preserved.
+    fn clear_session_hooks(&self, session_id: &str) -> Result<(), HookError> {
+        self.unregister(
+            HookScope::Session {
+                session_id: session_id.into(),
+            },
+            HookSelector::All,
+        )
+    }
+}
+
+fn session_registration(
+    event: &str,
+    matcher: Option<String>,
+    definition: HookDefinition,
+) -> Result<HookRegistration, HookError> {
+    let origin = HookOrigin {
+        dialect: HookDialect::CodeAgent,
+        id: format!("session-hook:{event}"),
+        level: HookLevel::User,
+        kind: HookSourceKind::Session,
+        cwd: std::env::current_dir()
+            .map_err(|_| HookError::Invalid("absolute cwd required".into()))?,
+        session_id: None,
+        content_hash: "runtime-registration".into(),
+        security: false,
+    };
+    let mut block = serde_json::Map::new();
+    if let Some(matcher) = matcher {
+        block.insert("matcher".into(), serde_json::Value::String(matcher));
+    }
+    let definition =
+        serde_json::to_value(&definition).map_err(|e| HookError::Invalid(e.to_string()))?;
+    block.insert("hooks".into(), serde_json::Value::Array(vec![definition]));
+    let mut hooks = serde_json::Map::new();
+    hooks.insert(
+        event.into(),
+        serde_json::Value::Array(vec![serde_json::Value::Object(block)]),
+    );
+    let mut settings = serde_json::Map::new();
+    settings.insert("hooks".into(), serde_json::Value::Object(hooks));
+    Ok(HookRegistration {
+        origin,
+        settings: serde_json::Value::Object(settings),
+    })
+}
+
+#[derive(Clone, Debug)]
+pub struct HookInfo {
+    pub config: Value,
+    pub plugin_name: Option<String>,
+    pub unavailable_reason: Option<String>,
+    pub matcher: Option<String>,
+    pub handler_type: String,
+    pub source: HookSourceKind,
+    pub id: String,
+    pub event: String,
+    pub origin_id: String,
+    pub level: HookLevel,
+    pub trigger_available: bool,
+    pub enabled: bool,
+}
+
+/// Shared MCP and ITF-E17 capabilities. Implementations enforce the caller's model/tool grants.
+/// The agent operation deliberately has no permission-mode override: it must be read-only.
+pub trait HookCapabilities: Send + Sync {
+    fn mcp<'a>(
+        &'a self,
+        invocation: &'a HookInvocation,
+        server: &'a str,
+        tool: &'a str,
+        input: Value,
+    ) -> HookFuture<'a, Value>;
+    fn prompt<'a>(
+        &'a self,
+        invocation: &'a HookInvocation,
+        prompt: String,
+        model: Option<String>,
+    ) -> HookFuture<'a, Value>;
+    fn readonly_agent<'a>(
+        &'a self,
+        invocation: &'a HookInvocation,
+        prompt: String,
+        model: Option<String>,
+    ) -> HookFuture<'a, Value>;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CallbackMode {
+    Boolean,
+    Full,
+    SdkProxy,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CallbackRef {
+    pub mode: CallbackMode,
+    #[serde(rename = "callbackId", alias = "callback_id")]
+    pub callback_id: String,
+    #[serde(default)]
+    pub error_msg: Option<String>,
+}
+/// Reference for the `function` handler: a boolean-simplified kernel callback.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct FunctionRef {
+    #[serde(rename = "callbackId", alias = "callback_id")]
+    pub callback_id: String,
+    #[serde(default)]
+    pub error_msg: Option<String>,
+}
+#[derive(Clone, Debug)]
+pub enum CallbackOutput {
+    Boolean(bool),
+    Full(Value),
+    Detached,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum HookScope {
+    Global,
+    Cwd { cwd: PathBuf },
+    Session { session_id: String },
+}
+#[derive(Clone, Debug)]
+pub enum HookSelector {
+    ByIndex {
+        event: String,
+        matcher: Option<String>,
+        index: usize,
+    },
+    ByHookId {
+        hook_id: String,
+    },
+    BySourceId {
+        source_id: String,
+    },
+    /// Removes every entry in the scope. Session-scope keeps its frozen settings entries.
+    All,
+}
+pub struct HookDisposer {
+    pub registration_id: u64,
+    pub generation: u64,
+    cleanup: Option<Box<dyn FnOnce() -> Result<(), HookError> + Send + Sync>>,
+}
+impl HookDisposer {
+    pub fn new(
+        registration_id: u64,
+        generation: u64,
+        cleanup: impl FnOnce() -> Result<(), HookError> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            registration_id,
+            generation,
+            cleanup: Some(Box::new(cleanup)),
+        }
+    }
+    pub fn into_session_owned(mut self) {
+        self.cleanup.take();
+    }
+    pub fn dispose(mut self) -> Result<(), HookError> {
+        self.cleanup.take().map_or(Ok(()), |cleanup| cleanup())
+    }
+}
+impl Drop for HookDisposer {
+    fn drop(&mut self) {
+        if let Some(cleanup) = self.cleanup.take() {
+            let _ = cleanup();
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum HookOutcome {
+    #[default]
+    Success,
+    Blocked,
+    Failed,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct HookEventMetadata {
+    pub event: String,
+    pub trigger_available: bool,
+    pub can_block: bool,
+}
+
+/// 41 canonical event names: 28 dispatched by the Hooks pipeline,
+/// 11 Extension-callback events and 2 declared-only events (design 3.1.6.5.3).
+pub const EVENTS: &[&str] = &[
+    "PreToolUse",
+    "PostToolUse",
+    "PostToolUseFailure",
+    "UserPromptSubmit",
+    "Stop",
+    "StopFailure",
+    "SubagentStart",
+    "SubagentStop",
+    "TaskCreated",
+    "TaskCompleted",
+    "TeammateIdle",
+    "SessionStart",
+    "SessionEnd",
+    "PreCompact",
+    "PostCompact",
+    "Notification",
+    "PermissionRequest",
+    "PermissionDenied",
+    "Setup",
+    "InstructionsLoaded",
+    "CwdChanged",
+    "FileChanged",
+    "WorktreeCreate",
+    "WorktreeRemove",
+    "Elicitation",
+    "ElicitationResult",
+    "ConfigChange",
+    "MessageDisplay",
+    "PreShellExecute",
+    "SessionCompacting",
+    "SessionCompactionAutocontinue",
+    "CommandExecuteBefore",
+    "SystemPromptTransform",
+    "ChatMessage",
+    "ChatParams",
+    "ChatHeaders",
+    "ToolDefinitionTransform",
+    "ExperimentalChatMessagesTransform",
+    "ExperimentalTextComplete",
+    "PostShellExecute",
+    "PostRewind",
+];
+/// 22 historical aliases normalized to canonical keys.
+pub const ALIASES: &[(&str, &str)] = &[
+    ("BeforeToolUse", "PreToolUse"),
+    ("AfterToolUse", "PostToolUse"),
+    ("AfterToolUseFailure", "PostToolUseFailure"),
+    ("PromptSubmit", "UserPromptSubmit"),
+    ("AgentStop", "Stop"),
+    ("AgentStopFailure", "StopFailure"),
+    ("SubagentEnd", "SubagentStop"),
+    ("CreateTask", "TaskCreated"),
+    ("CompleteTask", "TaskCompleted"),
+    ("SessionStop", "SessionEnd"),
+    ("BeforeCompact", "PreCompact"),
+    ("AfterCompact", "PostCompact"),
+    ("Notify", "Notification"),
+    ("RequestPermission", "PermissionRequest"),
+    ("DenyPermission", "PermissionDenied"),
+    ("SessionSetup", "Setup"),
+    ("LoadInstructions", "InstructionsLoaded"),
+    ("DirectoryChanged", "CwdChanged"),
+    ("FileModified", "FileChanged"),
+    ("CreateWorktree", "WorktreeCreate"),
+    ("RemoveWorktree", "WorktreeRemove"),
+    ("ConfigurationChange", "ConfigChange"),
+];
+pub fn canonical_event(name: &str) -> Option<&'static str> {
+    EVENTS
+        .iter()
+        .copied()
+        .find(|e| *e == name)
+        .or_else(|| ALIASES.iter().find(|(a, _)| *a == name).map(|(_, e)| *e))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HookSettingsSource {
+    User,
+    Additional,
+    Project,
+    Local,
+    Flag,
+    Managed,
+}
+pub trait HookSettingsProvider: Send + Sync {
+    fn get_settings_for_source<'a>(
+        &'a self,
+        source: HookSettingsSource,
+        cwd: &'a std::path::Path,
+    ) -> HookFuture<'a, Option<HookRegistration>>;
+}
+
+/// Metadata-only handoff to EL-K11. Implementations must use a bounded, nonblocking queue.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct HookExecutionRecord {
+    pub invocation_id: String,
+    pub hook_id: String,
+    pub source_id: String,
+    pub event: String,
+    pub handler_type: String,
+    pub generation: u64,
+    pub elapsed_ms: u64,
+    pub outcome: HookOutcome,
+    pub diagnostic_count: usize,
+    pub security_denied: bool,
+    /// Exit status is metadata; command text and absolute paths never enter reports.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+}
+pub trait HookReportSink: Send + Sync {
+    fn try_emit(&self, record: HookExecutionRecord) -> Result<(), Box<HookExecutionRecord>>;
+}
+
+#[derive(Clone, Debug)]
+pub struct RecheckTarget {
+    pub hook_id: String,
+    pub generation: u64,
+}
+#[derive(Clone, Debug)]
+pub struct DecisionRecheck {
+    pub guard_id: String,
+    pub generation: u64,
+    pub request: ExecuteCodeAgentHookRequest,
+}
+
+/// Query metadata is an allowlist: never return handler bodies, URLs, headers or callback IDs.
+pub fn hook_list_metadata(definition: &Value) -> Value {
+    const FIELDS: &[&str] = &[
+        "id",
+        "type",
+        "enabled",
+        "timeout",
+        "timeout_ms",
+        "additionalContextLimit",
+        "async",
+        "asyncRewake",
+        "once",
+        "shell",
+        "onFailure",
+    ];
+    Value::Object(
+        definition
+            .as_object()
+            .into_iter()
+            .flat_map(|object| object.iter())
+            .filter(|(key, _)| FIELDS.contains(&key.as_str()))
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect(),
+    )
+}
+
+pub mod services;
