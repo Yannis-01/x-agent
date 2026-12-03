@@ -3,9 +3,13 @@
 use agent_runtime_contracts::execution_and_scheduling::*;
 use agent_runtime_contracts::services::execution_and_scheduling::{LoopFactory, LoopHandle};
 use codeagent_plugin_agent_runtime::DefaultLoopFactory;
+use codeagent_plugin_agent_runtime::v2::loop_runtime::{
+    LoopPhaseHook, LoopPhaseWaterfall, LoopStage, LoopStageEvent, LoopStageNotification,
+};
 use context_management_contracts::context::service::ContextService;
-use cordis_plugin_sdk::{InjectSpec, PluginRunContext, Runtime};
+use cordis_plugin_sdk::{InjectSpec, Listener, PluginRunContext, Runtime};
 use core_contracts::CancellationToken;
+use std::sync::{Arc, Mutex};
 
 #[path = "support/loop_services.rs"]
 mod loop_services;
@@ -22,6 +26,60 @@ fn input() -> LoopInput {
         prompt: Prompt::text("hello"),
         cancellation: CancellationToken::new(),
     }
+}
+
+#[tokio::test]
+async fn cordis_waterfall_precedes_each_phase_notification() {
+    let (_runtime, ctx, _fiber) = host_context(None).await;
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let waterfall_calls = calls.clone();
+    ctx.on::<LoopPhaseWaterfall>(Listener::around(move |_, args: LoopPhaseHook, next| {
+        let calls = waterfall_calls.clone();
+        Box::pin(async move {
+            tokio::task::yield_now().await;
+            calls
+                .lock()
+                .unwrap()
+                .push(("waterfall", args.phase, args.result));
+            next.run(args).await
+        })
+    }))
+    .unwrap();
+    let event_calls = calls.clone();
+    ctx.on::<LoopStageEvent>(Listener::sync(move |_, notice: LoopStageNotification| {
+        let (phase, result) = match notice.stage {
+            LoopStage::Before(phase) => (phase, None),
+            LoopStage::After { phase, result, .. } => (phase, Some(result)),
+            _ => return Ok(()),
+        };
+        event_calls.lock().unwrap().push(("emit", phase, result));
+        Ok(())
+    }))
+    .unwrap();
+    let report = DefaultLoopFactory::default()
+        .with_plugin_ctx(ctx)
+        .create(input())
+        .unwrap()
+        .run()
+        .await;
+    assert_eq!(report.outcome, LoopOutcome::Completed);
+    let calls = calls.lock().unwrap();
+    let expected: Vec<_> = [
+        Phase::ContextAssembly,
+        Phase::ModelRequest,
+        Phase::ToolExecution,
+    ]
+    .into_iter()
+    .flat_map(|phase| {
+        [
+            ("waterfall", phase, None),
+            ("emit", phase, None),
+            ("waterfall", phase, Some(PhaseResult::Completed)),
+            ("emit", phase, Some(PhaseResult::Completed)),
+        ]
+    })
+    .collect();
+    assert_eq!(*calls, expected);
 }
 
 /// 挂载一个空插件，返回它的宿主上下文和用于退役的 Fiber 句柄。

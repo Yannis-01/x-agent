@@ -3,13 +3,14 @@
 use agent_runtime_contracts::execution_and_scheduling::*;
 use agent_runtime_contracts::services::execution_and_scheduling::*;
 use codeagent_plugin_agent_runtime::v2::loop_runtime::*;
+use cordis_plugin_sdk::{CallbackError, InjectSpec, Listener, PluginRunContext, Runtime};
 use core_contracts::{CancellationToken, ErrorCategory, ModelFailure, ModelFailureDetail};
 use model_access_contracts::inference::{self, Chunk, CoreError, LlmRuntimeApi};
 use std::sync::{Arc, Mutex};
 
 #[path = "support/loop_services.rs"]
 mod loop_services;
-use loop_services::{TestModel, model_context, prepared, reply};
+use loop_services::{TestModel, loop_context, model_context, prepared, reply};
 
 fn input() -> LoopInput {
     LoopInput {
@@ -23,15 +24,8 @@ fn input() -> LoopInput {
         cancellation: CancellationToken::new(),
     }
 }
-#[derive(Default)]
-struct Extension {
-    events: Mutex<Vec<LoopEvent>>,
-}
+struct Extension;
 impl LoopExtension for Extension {
-    fn event<'a>(&'a self, event: LoopEvent, _: &'a LoopContext) -> HookFuture<'a, ()> {
-        self.events.lock().unwrap().push(event);
-        Box::pin(async { Ok(()) })
-    }
     fn continuation<'a>(&'a self, ctx: &'a mut LoopContext) -> HookFuture<'a, Continuation> {
         let again = ctx.turns().len() == 1;
         Box::pin(async move {
@@ -43,11 +37,26 @@ impl LoopExtension for Extension {
         })
     }
 }
+fn observe_stages(ctx: &PluginRunContext) -> Arc<Mutex<Vec<LoopStageNotification>>> {
+    let notifications = Arc::new(Mutex::new(Vec::new()));
+    let observed = notifications.clone();
+    ctx.on::<LoopStageEvent>(Listener::sync(move |_, notice| {
+        observed.lock().unwrap().push(notice);
+        Ok(())
+    }))
+    .unwrap();
+    notifications
+}
+
 /// 每轮只结算一次，先发布 TurnEnd 再评估续推。
 #[tokio::test]
 async fn turns_finalize_once_and_continue_after_turn_end() {
-    let ext = Arc::new(Extension::default());
-    let factory = DefaultLoopFactory::default().with_extension(ext.clone());
+    let runtime = Runtime::new(tokio::runtime::Handle::current());
+    let (plugin_ctx, _fiber) = loop_context(&runtime, InjectSpec::none()).await;
+    let notifications = observe_stages(&plugin_ctx);
+    let factory = DefaultLoopFactory::default()
+        .with_plugin_ctx(plugin_ctx)
+        .with_extension(Arc::new(Extension));
     let report = factory.create(input()).unwrap().run().await;
     assert_eq!(report.outcome, LoopOutcome::Completed);
     assert_eq!(report.turns.len(), 2);
@@ -59,12 +68,34 @@ async fn turns_finalize_once_and_continue_after_turn_end() {
             .all(|t| t.finalize_complete && t.succeeded)
     );
     assert!(report.continuation_history[0].started_next_turn);
-    let events = ext.events.lock().unwrap();
-    assert_eq!(events.first(), Some(&LoopEvent::LoopStart));
-    assert_eq!(events.last(), Some(&LoopEvent::LoopEnd));
+    let notices = notifications.lock().unwrap();
+    assert_eq!(notices.first().unwrap().stage, LoopStage::LoopStart);
     assert_eq!(
-        events.iter().filter(|e| **e == LoopEvent::TurnEnd).count(),
-        2
+        notices.last().unwrap().stage,
+        LoopStage::LoopEnd {
+            outcome: LoopOutcome::Completed,
+            stop_reason: None,
+            turn_count: 2,
+        }
+    );
+    assert_eq!(notices.first().unwrap().turn_id, None);
+    assert_eq!(notices.last().unwrap().turn_id, None);
+    let turn_ids: Vec<_> = notices
+        .iter()
+        .filter(|notice| notice.stage == LoopStage::TurnEnd)
+        .map(|notice| notice.turn_id.clone().unwrap())
+        .collect();
+    assert_eq!(
+        turn_ids,
+        [
+            report.turns[0].turn_id.clone(),
+            report.turns[1].turn_id.clone()
+        ]
+    );
+    assert!(
+        notices
+            .iter()
+            .all(|notice| notice.session_id == report.session_id && notice.run_id == report.run_id)
     );
 }
 
@@ -76,7 +107,7 @@ async fn max_turns_blocks_requested_continuation() {
             max_turns: Some(1),
             ..Default::default()
         })
-        .with_extension(Arc::new(Extension::default()))
+        .with_extension(Arc::new(Extension))
         .create(input())
         .unwrap();
     let r = handle.run().await;
@@ -99,19 +130,43 @@ use futures_util::StreamExt;
 #[tokio::test]
 async fn failed_model_runs_after_finalize_and_turn_end() {
     let (_runtime, plugin_ctx) = model_context(failure()).await;
-    let ext = Arc::new(Extension::default());
+    let notifications = observe_stages(&plugin_ctx);
     let handle = EngineFactory::new()
         .with_plugin_ctx(plugin_ctx)
-        .with_extension(ext.clone())
         .create(input())
         .unwrap();
     let r = handle.run().await;
     assert_eq!(r.outcome, LoopOutcome::Failed);
     assert!(r.turns[0].model_submitted && r.turns[0].finalize_complete);
-    let events = ext.events.lock().unwrap();
-    assert!(events.contains(&LoopEvent::After(Phase::ModelRequest)));
-    assert!(events.contains(&LoopEvent::TurnEnd));
-    assert!(!events.contains(&LoopEvent::Before(Phase::ToolExecution)));
+    let notices = notifications.lock().unwrap();
+    assert!(notices.iter().any(|notice| matches!(
+        notice.stage,
+        LoopStage::After {
+            phase: Phase::ModelRequest,
+            result: PhaseResult::Failed,
+            error: Some(LoopErrorReason::HandlerFailed),
+            ..
+        }
+    )));
+    assert!(
+        notices
+            .iter()
+            .any(|notice| notice.stage == LoopStage::TurnEnd)
+    );
+    assert!(notices.iter().any(|notice| matches!(
+        notice.stage,
+        LoopStage::After {
+            phase: Phase::ToolExecution,
+            result: PhaseResult::NotExecuted,
+            skipped: Some(SkipReason::PriorError(_)),
+            ..
+        }
+    )));
+    assert!(
+        !notices
+            .iter()
+            .any(|notice| notice.stage == LoopStage::Before(Phase::ToolExecution))
+    );
 }
 fn waiting_model(started: Arc<tokio::sync::Notify>) -> impl LlmRuntimeApi {
     TestModel(move |_| {
@@ -220,7 +275,7 @@ async fn token_and_continuation_limits_retain_work_already_submitted() {
         let handle = EngineFactory::new()
             .with_plugin_ctx(plugin_ctx)
             .with_limits(limits)
-            .with_extension(Arc::new(Extension::default()))
+            .with_extension(Arc::new(Extension))
             .create(input())
             .unwrap();
         let r = handle.run().await;
@@ -281,7 +336,7 @@ async fn context_limit_can_recover_with_known_usage() {
     let (_runtime, plugin_ctx) = model_context(model).await;
     let handle = EngineFactory::new()
         .with_plugin_ctx(plugin_ctx)
-        .with_extension(Arc::new(Extension::default()))
+        .with_extension(Arc::new(Extension))
         .with_extension(last.clone())
         .create(input())
         .unwrap();
@@ -305,7 +360,7 @@ async fn unknown_usage_stops_after_finalize() {
     let (_runtime, plugin_ctx) = model_context(failure()).await;
     let handle = EngineFactory::new()
         .with_plugin_ctx(plugin_ctx)
-        .with_extension(Arc::new(Extension::default()))
+        .with_extension(Arc::new(Extension))
         .create(input())
         .unwrap();
     let r = handle.run().await;
@@ -359,96 +414,9 @@ async fn handler_after_and_finalize_errors_are_retained_in_order() {
     assert!(r.continuation_history.is_empty());
 }
 
-#[derive(Default)]
-struct RecordingWaterfall {
-    /// 按调用顺序保存 (钩子位置, 阶段)，以及每次拿到的 RunId 与轮数。
-    calls: Mutex<Vec<(&'static str, Phase, String, usize)>>,
-}
-impl PhaseWaterfall for RecordingWaterfall {
-    fn before<'a>(&'a self, phase: Phase, ctx: &'a mut LoopContext) -> HookFuture<'a, ()> {
-        self.calls.lock().unwrap().push((
-            "before",
-            phase,
-            ctx.run_id().to_string(),
-            ctx.turns().len(),
-        ));
-        Box::pin(async { Ok(()) })
-    }
-    fn after<'a>(
-        &'a self,
-        phase: Phase,
-        _: PhaseResult,
-        ctx: &'a mut LoopContext,
-    ) -> HookFuture<'a, ()> {
-        self.calls.lock().unwrap().push((
-            "after",
-            phase,
-            ctx.run_id().to_string(),
-            ctx.turns().len(),
-        ));
-        Box::pin(async { Ok(()) })
-    }
-}
-/// 占位接入点在三个普通 Phase 的前后各被调用一次，并拿到当前 Run 的上下文。
-#[tokio::test]
-async fn phase_waterfall_receives_loop_context_around_every_phase() {
-    let waterfall = Arc::new(RecordingWaterfall::default());
-    let report = DefaultLoopFactory::default()
-        .with_phase_waterfall(waterfall.clone())
-        .create(input())
-        .unwrap()
-        .run()
-        .await;
-    assert_eq!(report.outcome, LoopOutcome::Completed);
-    let calls = waterfall.calls.lock().unwrap();
-    assert_eq!(
-        calls
-            .iter()
-            .map(|(hook, phase, _, _)| (*hook, *phase))
-            .collect::<Vec<_>>(),
-        [
-            ("before", Phase::ContextAssembly),
-            ("after", Phase::ContextAssembly),
-            ("before", Phase::ModelRequest),
-            ("after", Phase::ModelRequest),
-            ("before", Phase::ToolExecution),
-            ("after", Phase::ToolExecution),
-        ]
-    );
-    // 借用指向的是引擎持有的同一份 LoopContext：RunId 与当前轮数都能读到。
-    assert!(
-        calls
-            .iter()
-            .all(|(_, _, run_id, turns)| run_id == "r" && *turns == 0)
-    );
-}
-
-/// 接入点在 Before 返回错误时阻止处理器，After 仍被调用并看到“未执行”结果。
+/// 前置链失败后不提交模型，后置链仍收到本阶段结果。
 #[tokio::test]
 async fn phase_waterfall_before_error_blocks_handler_and_after_still_runs() {
-    struct Reject;
-    impl PhaseWaterfall for Reject {
-        fn before<'a>(&'a self, phase: Phase, _: &'a mut LoopContext) -> HookFuture<'a, ()> {
-            Box::pin(async move {
-                if phase == Phase::ModelRequest {
-                    Err("waterfall rejected".into())
-                } else {
-                    Ok(())
-                }
-            })
-        }
-        fn after<'a>(
-            &'a self,
-            phase: Phase,
-            result: PhaseResult,
-            ctx: &'a mut LoopContext,
-        ) -> HookFuture<'a, ()> {
-            ctx.payload
-                .extras
-                .insert(format!("after:{phase:?}"), format!("{result:?}"));
-            Box::pin(async { Ok(()) })
-        }
-    }
     #[derive(Default)]
     struct ReadExtras(Mutex<Vec<(String, String)>>);
     impl LoopExtension for ReadExtras {
@@ -468,10 +436,24 @@ async fn phase_waterfall_before_error_blocks_handler_and_after_still_runs() {
         unreachable!("handler must not run after the Before waterfall failed")
     });
     let (_runtime, plugin_ctx) = model_context(forbidden).await;
+    plugin_ctx
+        .on::<LoopPhaseWaterfall>(Listener::around(|_, mut args: LoopPhaseHook, next| {
+            Box::pin(async move {
+                if args.phase == Phase::ModelRequest && args.result.is_none() {
+                    return Err(CallbackError::new("waterfall rejected"));
+                }
+                if let Some(result) = args.result {
+                    args.payload
+                        .extras
+                        .insert(format!("after:{:?}", args.phase), format!("{result:?}"));
+                }
+                next.run(args).await
+            })
+        }))
+        .unwrap();
     let handle = EngineFactory::new()
         .with_plugin_ctx(plugin_ctx)
         .with_extension(ext.clone())
-        .with_phase_waterfall(Arc::new(Reject))
         .create(input())
         .unwrap();
     let r = handle.run().await;
@@ -534,40 +516,35 @@ async fn accepted_abort_blocks_continuation_that_is_already_pending() {
 #[derive(Default)]
 struct EndCleanup {
     calls: std::sync::atomic::AtomicUsize,
-    completed: tokio::sync::Notify,
 }
 impl CleanupListener for EndCleanup {
     fn cleanup<'a>(&'a self, _: &'a RunId) -> HookFuture<'a, ()> {
         Box::pin(async move {
             self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            self.completed.notify_one();
             Err("end resource still in use".into())
         })
     }
 }
 #[derive(Default)]
-struct WaitingEnd {
+struct WaitingFinalize {
     started: tokio::sync::Notify,
     cleanup: Arc<EndCleanup>,
 }
-impl LoopExtension for WaitingEnd {
+impl LoopExtension for WaitingFinalize {
     fn turn_start<'a>(&'a self, ctx: &'a mut LoopContext) -> HookFuture<'a, ()> {
         ctx.register_cleanup(self.cleanup.clone());
         Box::pin(async { Ok(()) })
     }
-    fn event<'a>(&'a self, event: LoopEvent, ctx: &'a LoopContext) -> HookFuture<'a, ()> {
+    fn finalize<'a>(&'a self, ctx: &'a mut LoopContext) -> HookFuture<'a, ()> {
         Box::pin(async move {
-            if event == LoopEvent::LoopEnd {
-                self.started.notify_one();
-                ctx.cancelled().await;
-                self.cleanup.completed.notified().await;
-            }
+            self.started.notify_one();
+            ctx.cancelled().await;
             Ok(())
         })
     }
 }
-async fn cancellation_in_loop_end(deadline: bool) {
-    let listener = Arc::new(WaitingEnd::default());
+async fn cancellation_in_finalize(deadline: bool) {
+    let listener = Arc::new(WaitingFinalize::default());
     let limits = LoopLimits {
         max_duration: deadline.then(|| std::time::Duration::from_millis(30)),
         ..Default::default()
@@ -611,15 +588,15 @@ async fn cancellation_in_loop_end(deadline: bool) {
     );
     assert_eq!(handle.status(), LoopStatus::Idle);
 }
-/// 在 LoopEnd 观察者等待期间取消，仍须等待已登记的清理。
+/// 在 Finalize 钩子等待期间取消，仍须等待已登记的清理。
 #[tokio::test]
-async fn late_abort_in_loop_end_waits_for_registered_cleanup() {
-    cancellation_in_loop_end(false).await;
+async fn late_abort_in_finalize_waits_for_registered_cleanup() {
+    cancellation_in_finalize(false).await;
 }
-/// 让时限在 LoopEnd 期间到达，验证迟到的超时也执行清理。
+/// 让时限在 Finalize 期间到达，验证迟到的超时也执行清理。
 #[tokio::test]
-async fn late_deadline_in_loop_end_waits_for_registered_cleanup() {
-    cancellation_in_loop_end(true).await;
+async fn late_deadline_in_finalize_waits_for_registered_cleanup() {
+    cancellation_in_finalize(true).await;
 }
 
 struct ObserveSettled;
@@ -628,29 +605,40 @@ impl LoopExtension for ObserveSettled {
         assert!(ctx.current_turn().succeeded && !ctx.current_turn().finalize_complete);
         Box::pin(async { Ok(()) })
     }
-    fn event<'a>(&'a self, event: LoopEvent, ctx: &'a LoopContext) -> HookFuture<'a, ()> {
-        Box::pin(async move {
-            if event == LoopEvent::TurnEnd {
-                assert!(ctx.current_turn().succeeded && !ctx.current_turn().finalize_complete);
-                Err("observer failed".into())
-            } else {
-                Ok(())
-            }
-        })
-    }
 }
-/// 观察者先读到已结算的业务成功，其自身失败随后进入最终报告。
+
+/// 通知监听器失败时，Turn 仍应完成结算。
 #[tokio::test]
-async fn turn_end_observes_settled_success_before_observer_error_is_recorded() {
-    let r = DefaultLoopFactory::default()
+async fn turn_end_notification_failure_does_not_fail_the_run() {
+    let runtime = Runtime::new(tokio::runtime::Handle::current());
+    let (ctx, _fiber) = loop_context(&runtime, InjectSpec::none()).await;
+    let notifications = observe_stages(&ctx);
+    ctx.on::<LoopStageEvent>(Listener::sync(|_, notice: LoopStageNotification| {
+        if notice.stage == LoopStage::TurnEnd {
+            return Err(CallbackError::new("observer failed"));
+        }
+        Ok(())
+    }))
+    .unwrap();
+    let report = DefaultLoopFactory::default()
+        .with_plugin_ctx(ctx)
         .with_extension(Arc::new(ObserveSettled))
         .create(input())
         .unwrap()
         .run()
         .await;
-    assert_eq!(r.outcome, LoopOutcome::Failed);
-    assert_eq!(r.turns[0].errors[0].phase, ErrorPhase::TurnEnd);
-    assert!(!r.turns[0].succeeded);
+    assert_eq!(report.outcome, LoopOutcome::Completed);
+    assert!(report.turns[0].succeeded && report.turns[0].finalize_complete);
+    assert!(report.errors.is_empty());
+    let notices = notifications.lock().unwrap();
+    assert!(notices.iter().any(|notice| matches!(
+        notice.stage,
+        LoopStage::Finalized {
+            finalize_complete: true,
+            succeeded: true,
+            ..
+        }
+    )));
 }
 
 #[derive(Clone)]

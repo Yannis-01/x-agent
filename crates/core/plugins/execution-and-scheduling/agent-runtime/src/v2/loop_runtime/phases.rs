@@ -11,6 +11,7 @@ impl EngineFactory {
                 result: PhaseResult::NotExecuted,
                 skipped: Some(ctx.skip_reason()),
             });
+            self.emit_phase_result(ctx);
             return;
         }
 
@@ -24,13 +25,11 @@ impl EngineFactory {
                 break;
             }
         }
-        if let Err(error) = self.waterfall.before(phase, ctx).await {
+        if let Err(error) = self.phase_waterfall(ctx, phase, None).await {
             ctx.record_error(phase.into(), LoopErrorReason::BeforeHook, error);
             ctx.fatal = true;
         }
-        if !self.event(LoopEvent::Before(phase), ctx).await {
-            ctx.fatal = true;
-        }
+        self.emit_stage(ctx, LoopStage::Before(phase));
 
         let result = if ctx.fatal || ctx.stopped() {
             PhaseResult::NotExecuted
@@ -59,13 +58,11 @@ impl EngineFactory {
                 ctx.fatal = true;
             }
         }
-        if let Err(error) = self.waterfall.after(phase, result, ctx).await {
+        if let Err(error) = self.phase_waterfall(ctx, phase, Some(result)).await {
             ctx.record_error(phase.into(), LoopErrorReason::AfterHook, error);
             ctx.fatal = true;
         }
-        if !self.event(LoopEvent::After(phase), ctx).await {
-            ctx.fatal = true;
-        }
+        self.emit_phase_result(ctx);
     }
 
     pub(super) async fn run_llm_request(&self, ctx: &mut LoopContext) {
@@ -76,6 +73,7 @@ impl EngineFactory {
                 result: PhaseResult::NotExecuted,
                 skipped: Some(ctx.skip_reason()),
             });
+            self.emit_phase_result(ctx);
             return;
         }
 
@@ -89,13 +87,11 @@ impl EngineFactory {
                 break;
             }
         }
-        if let Err(error) = self.waterfall.before(phase, ctx).await {
+        if let Err(error) = self.phase_waterfall(ctx, phase, None).await {
             ctx.record_error(phase.into(), LoopErrorReason::BeforeHook, error);
             ctx.fatal = true;
         }
-        if !self.event(LoopEvent::Before(phase), ctx).await {
-            ctx.fatal = true;
-        }
+        self.emit_stage(ctx, LoopStage::Before(phase));
         ctx.check_model_budget();
 
         let result = if ctx.fatal || ctx.stopped() {
@@ -125,13 +121,11 @@ impl EngineFactory {
                 ctx.fatal = true;
             }
         }
-        if let Err(error) = self.waterfall.after(phase, result, ctx).await {
+        if let Err(error) = self.phase_waterfall(ctx, phase, Some(result)).await {
             ctx.record_error(phase.into(), LoopErrorReason::AfterHook, error);
             ctx.fatal = true;
         }
-        if !self.event(LoopEvent::After(phase), ctx).await {
-            ctx.fatal = true;
-        }
+        self.emit_phase_result(ctx);
     }
 
     pub(super) async fn run_tool_execution(&self, ctx: &mut LoopContext) {
@@ -142,6 +136,7 @@ impl EngineFactory {
                 result: PhaseResult::NotExecuted,
                 skipped: Some(ctx.skip_reason()),
             });
+            self.emit_phase_result(ctx);
             return;
         }
 
@@ -155,13 +150,11 @@ impl EngineFactory {
                 break;
             }
         }
-        if let Err(error) = self.waterfall.before(phase, ctx).await {
+        if let Err(error) = self.phase_waterfall(ctx, phase, None).await {
             ctx.record_error(phase.into(), LoopErrorReason::BeforeHook, error);
             ctx.fatal = true;
         }
-        if !self.event(LoopEvent::Before(phase), ctx).await {
-            ctx.fatal = true;
-        }
+        self.emit_stage(ctx, LoopStage::Before(phase));
 
         let result = if ctx.fatal || ctx.stopped() {
             PhaseResult::NotExecuted
@@ -181,12 +174,64 @@ impl EngineFactory {
                 ctx.fatal = true;
             }
         }
-        if let Err(error) = self.waterfall.after(phase, result, ctx).await {
+        if let Err(error) = self.phase_waterfall(ctx, phase, Some(result)).await {
             ctx.record_error(phase.into(), LoopErrorReason::AfterHook, error);
             ctx.fatal = true;
         }
-        if !self.event(LoopEvent::After(phase), ctx).await {
-            ctx.fatal = true;
+        self.emit_phase_result(ctx);
+    }
+
+    async fn phase_waterfall(
+        &self,
+        ctx: &mut LoopContext,
+        phase: Phase,
+        result: Option<PhaseResult>,
+    ) -> Result<(), String> {
+        if self.plugin_ctx.is_none() {
+            return Ok(());
         }
+        let args = LoopPhaseHook {
+            session_id: ctx.input.session_id.clone(),
+            run_id: ctx.run_id().clone(),
+            turn_id: ctx.current.turn_id.clone(),
+            phase,
+            result,
+            payload: ctx.payload.clone(),
+        };
+        ctx.payload = self
+            .plugin_ctx
+            .as_ref()
+            .unwrap()
+            .waterfall::<LoopPhaseWaterfall, _, _>(args, |args| async move { Ok(args.payload) })
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(())
+    }
+
+    fn emit_phase_result(&self, ctx: &LoopContext) {
+        let record = ctx
+            .current
+            .phases
+            .last()
+            .expect("phase result was recorded");
+        let error = ctx
+            .current
+            .errors
+            .iter()
+            .find(|error| error.phase == record.phase.into())
+            .map(|error| error.reason);
+        self.emit_stage(
+            ctx,
+            LoopStage::After {
+                phase: record.phase,
+                result: record.result,
+                skipped: record.skipped.clone(),
+                error,
+                tool_call_count: (record.phase == Phase::ModelRequest
+                    && record.result == PhaseResult::Completed
+                    && ctx.current.model_submitted)
+                    .then_some(ctx.tool_calls.len()),
+            },
+        );
     }
 }

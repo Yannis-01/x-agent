@@ -4,6 +4,7 @@ use super::*;
 use futures_util::{FutureExt, future::join_all};
 use std::panic::AssertUnwindSafe;
 
+// TODO 删除cleanup 相关逻辑
 /// 并行等待全部监听器，单个监听器失败或 panic 都记入报告。
 pub(super) async fn run_cleanup(
     listeners: &[Arc<dyn CleanupListener>],
@@ -35,16 +36,14 @@ pub(super) async fn run_cleanup(
 }
 
 impl EngineFactory {
-    /// 按注册顺序通知各扩展并归集错误，使后续观察者仍能读取事件。
-    pub(super) async fn event(&self, event: LoopEvent, ctx: &mut LoopContext) -> bool {
-        let mut ok = true;
-        for e in &self.extensions {
-            if let Err(error) = e.event(event, ctx).await {
-                ctx.record_error(event.into(), LoopErrorReason::Event, error);
-                ok = false;
-            }
+    pub(super) fn emit_stage(&self, ctx: &LoopContext, stage: LoopStage) {
+        if self.plugin_ctx.is_some() {
+            let _ = self
+                .plugin_ctx
+                .as_ref()
+                .unwrap()
+                .emit::<LoopStageEvent>(LoopStageNotification::new(ctx, stage));
         }
-        ok
     }
 
     /// 开启新一轮前与取消操作共用控制锁，避免已受理取消后再启动续推。
@@ -52,10 +51,7 @@ impl EngineFactory {
         if ctx.stopped() {
             return;
         }
-        if !self.event(LoopEvent::LoopStart, ctx).await {
-            ctx.fatal = true;
-            return;
-        }
+        self.emit_stage(ctx, LoopStage::LoopStart);
         loop {
             // Opening a turn and accepting an abort share one linearization point.
             {
@@ -125,9 +121,7 @@ impl EngineFactory {
                 break;
             }
         }
-        if !self.event(LoopEvent::TurnStart, ctx).await {
-            ctx.fatal = true;
-        }
+        self.emit_stage(ctx, LoopStage::TurnStart);
     }
 
     async fn turn_end(&self, ctx: &mut LoopContext) {
@@ -140,9 +134,7 @@ impl EngineFactory {
                 ctx.fatal = true;
             }
         }
-        if !self.event(LoopEvent::TurnEnd, ctx).await {
-            ctx.fatal = true;
-        }
+        self.emit_stage(ctx, LoopStage::TurnEnd);
     }
 
     async fn finalize(&self, ctx: &mut LoopContext) {
@@ -161,5 +153,13 @@ impl EngineFactory {
         ctx.remember_model_exchange();
         ctx.report.turns.push(ctx.current.clone());
         ctx.history.push(std::mem::take(&mut ctx.payload.turn));
+        self.emit_stage(
+            ctx,
+            LoopStage::Finalized {
+                finalize_complete: ctx.current.finalize_complete,
+                succeeded: ctx.current.succeeded,
+                stop_reason: ctx.current.stop_reason.clone(),
+            },
+        );
     }
 }

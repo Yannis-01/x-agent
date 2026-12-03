@@ -3,16 +3,20 @@
 mod context;
 mod context_assembly_invoke;
 mod engine;
+mod events;
 mod extensions;
 mod llm_request_invoke;
 mod phases;
 mod tool_execution_invoke;
 
 pub use agent_runtime_contracts::execution_and_scheduling::{
-    Continuation, LoopEvent, LoopLimits, LoopPayload, LoopTurn, Phase, PhaseResult,
+    Continuation, LoopLimits, LoopPayload, LoopTurn, Phase, PhaseResult,
 };
 pub use context::LoopContext;
-pub use extensions::{CleanupListener, HookFuture, LoopExtension, PhaseWaterfall};
+pub use events::{
+    LoopPhaseHook, LoopPhaseWaterfall, LoopStage, LoopStageEvent, LoopStageNotification,
+};
+pub use extensions::{CleanupListener, HookFuture, LoopExtension};
 
 use crate::v2::conversation_history::ConversationHistory;
 use agent_runtime_contracts::execution_and_scheduling::*;
@@ -27,8 +31,6 @@ pub type DefaultLoopFactory = EngineFactory;
 #[derive(Clone)]
 pub struct EngineFactory {
     extensions: Vec<Arc<dyn LoopExtension>>,
-    /// 普通 Phase 的 Waterfall 接入点；默认为空实现，不向任何监听方分发。
-    waterfall: Arc<dyn PhaseWaterfall>,
     limits: LoopLimits,
     /// Loop 所处 Cordis 宿主的运行上下文；创建句柄时按值复制，未注入时为 `None`。
     plugin_ctx: Option<PluginRunContext>,
@@ -43,7 +45,6 @@ impl EngineFactory {
     pub fn new() -> Self {
         Self {
             extensions: Vec::new(),
-            waterfall: Arc::new(NoWaterfall),
             limits: LoopLimits::default(),
             plugin_ctx: None,
             conversation_history: None,
@@ -60,11 +61,6 @@ impl EngineFactory {
         self.extensions.sort_by_key(|e| e.priority());
         self
     }
-    /// 替换普通 Phase 的 Waterfall 接入点；未替换时不向任何监听方分发。
-    pub fn with_phase_waterfall(mut self, waterfall: Arc<dyn PhaseWaterfall>) -> Self {
-        self.waterfall = waterfall;
-        self
-    }
     pub(crate) fn with_conversation_history(mut self, history: ConversationHistory) -> Self {
         self.conversation_history = Some(history);
         self
@@ -76,9 +72,6 @@ impl EngineFactory {
     }
 }
 
-/// 默认的 Waterfall 占位实现：不持有监听方，所有分派直接成功。
-struct NoWaterfall;
-impl PhaseWaterfall for NoWaterfall {}
 impl LoopFactory for EngineFactory {
     type Handle = EngineHandle;
     fn create(&self, input: LoopInput) -> Result<Self::Handle, LoopCreateError> {
@@ -194,59 +187,35 @@ impl LoopHandle for EngineHandle {
 }
 
 impl EngineHandle {
-    /// 在 LoopEnd 观察者退出前继续受理取消，确保迟到取消也能完成一次清理。
     async fn execute(&self, ctx: &mut LoopContext) {
         self.engine.run_turns(ctx, &self.control).await;
         let explicit_abort = self.finish_cleanup(ctx).await;
         self.finish_report(ctx, explicit_abort);
+        self.engine.emit_stage(
+            ctx,
+            LoopStage::LoopEnd {
+                outcome: ctx.report.outcome.clone(),
+                stop_reason: ctx.report.stop_reason.clone(),
+                turn_count: ctx.report.turns.len(),
+            },
+        );
     }
 
     async fn finish_cleanup(&self, ctx: &mut LoopContext) -> bool {
-        ctx.stopped();
-        let listeners = std::mem::take(&mut ctx.cleanup);
-        let token = &self.input.cancellation;
-        let run_id = &self.input.run_id;
-        let mut cleaned = token.is_cancelled();
-        if cleaned {
-            self.control.lock().unwrap().status = LoopStatus::Interrupting;
-            ctx.record_cleanup(engine::run_cleanup(&listeners, run_id).await);
-        }
-
-        // A Loop End observer may await cancellation or resource cleanup. Keep
-        // polling it and the cleanup listeners when cancellation arrives here.
-        let (end_ok, late_report) = {
-            let end = self.engine.event(LoopEvent::LoopEnd, ctx);
-            tokio::pin!(end);
-            tokio::select! {
-                ok=&mut end => (ok,None),
-                ()=token.cancelled(), if !cleaned => {
-                    self.control.lock().unwrap().status=LoopStatus::Interrupting;
-                    let (ok,report)=tokio::join!(end,engine::run_cleanup(&listeners,run_id));
-                    (ok,Some(report))
-                }
-            }
-        };
-        if let Some(report) = late_report {
-            ctx.record_cleanup(report);
-            cleaned = true;
-        }
-        if !end_ok {
-            ctx.fatal = true;
-        }
-        // Atomically close admission for abort and claim cleanup if the
-        // observer and a final abort became ready on the same poll.
+        // 关闭取消受理和检查取消状态共用同一个锁。
         let (cancelled, explicit_abort) = {
             let mut control = self.control.lock().unwrap();
             ctx.stopped();
             control.sealed = true;
-            let cancelled = token.is_cancelled();
+            let cancelled = self.input.cancellation.is_cancelled();
             if cancelled {
                 control.status = LoopStatus::Interrupting;
             }
             (cancelled, control.abort_requested)
         };
-        if cancelled && !cleaned {
-            ctx.record_cleanup(engine::run_cleanup(&listeners, run_id).await);
+        if cancelled {
+            let listeners = std::mem::take(&mut ctx.cleanup);
+            ctx.record_cleanup(engine::run_cleanup(&listeners, &self.input.run_id).await);
         }
         explicit_abort
     }
@@ -264,7 +233,7 @@ impl EngineHandle {
         } else {
             LoopOutcome::Completed
         };
-        // 最终观察者和清理已退出，此时才可交付最后一轮正文。
+        // 清理已完成，此时可以交付最后一轮正文。
         if ctx.report.outcome == LoopOutcome::Completed {
             ctx.report.reply = ctx
                 .history

@@ -7,9 +7,7 @@ use futures_util::future::BoxFuture;
 /// 钩子的生命周期绑定本次上下文借用，错误消息由引擎附加阶段分类。
 pub type HookFuture<'a, T> = BoxFuture<'a, Result<T, String>>;
 
-use agent_runtime_contracts::execution_and_scheduling::{
-    Continuation, LoopEvent, Phase, PhaseResult,
-};
+use agent_runtime_contracts::execution_and_scheduling::{Continuation, Phase, PhaseResult};
 /// 按优先级和注册顺序串行调用；前一模块写入的数据可供后续模块读取。
 pub trait LoopExtension: Send + Sync {
     /// 数值较小者先执行，相同值沿用注册先后。
@@ -36,10 +34,6 @@ pub trait LoopExtension: Send + Sync {
     fn turn_end<'a>(&'a self, _: &'a mut LoopContext) -> HookFuture<'a, ()> {
         Box::pin(async { Ok(()) })
     }
-    /// 观察执行边界，只读访问对应上下文。
-    fn event<'a>(&'a self, _: LoopEvent, _: &'a LoopContext) -> HookFuture<'a, ()> {
-        Box::pin(async { Ok(()) })
-    }
     /// TurnEnd 后建议是否续推，引擎还会检查取消和预算。
     fn continuation<'a>(&'a self, _: &'a mut LoopContext) -> HookFuture<'a, Continuation> {
         Box::pin(async { Ok(Continuation::default()) })
@@ -50,20 +44,4 @@ pub trait LoopExtension: Send + Sync {
 pub trait CleanupListener: Send + Sync {
     /// 等待当前监听器的清理工作结束，再返回该 Run 的清理结果。
     fn cleanup<'a>(&'a self, run_id: &'a RunId) -> HookFuture<'a, ()>;
-}
-
-/// 普通 Phase 的 Waterfall 接入点：把 `LoopContext` 交给所有已注册的监听方修改。
-///
-/// 当前是占位实现：各方法默认不做任何事。待宿主提供 `ctx.waterfall` 分发能力后，
-/// 在这里补上按注册顺序把 `LoopContext` 逐个交给监听方的逻辑；引擎调用点和
-/// 签名保持不变。
-pub trait PhaseWaterfall: Send + Sync {
-    /// 在阶段处理器调用之前运行，监听方可调整本轮工作数据或请求停止。
-    fn before<'a>(&'a self, _: Phase, _: &'a mut LoopContext) -> HookFuture<'a, ()> {
-        Box::pin(async { Ok(()) })
-    }
-    /// 在阶段处理器调用之后运行，监听方可读取实际结果并补充本轮数据。
-    fn after<'a>(&'a self, _: Phase, _: PhaseResult, _: &'a mut LoopContext) -> HookFuture<'a, ()> {
-        Box::pin(async { Ok(()) })
-    }
 }

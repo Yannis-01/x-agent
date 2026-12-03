@@ -35,9 +35,9 @@ fn input() -> LoopInput {
 struct ObserveTools(Mutex<Vec<Vec<String>>>);
 
 impl LoopExtension for ObserveTools {
-    fn event<'a>(&'a self, event: LoopEvent, ctx: &'a LoopContext) -> HookFuture<'a, ()> {
+    fn before<'a>(&'a self, phase: Phase, ctx: &'a mut LoopContext) -> HookFuture<'a, ()> {
         Box::pin(async move {
-            if event == LoopEvent::Before(Phase::ToolExecution) {
+            if phase == Phase::ToolExecution {
                 self.0
                     .lock()
                     .unwrap()
