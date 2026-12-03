@@ -20,7 +20,7 @@ use axum::{
     http::{HeaderMap, HeaderValue},
     response::{IntoResponse, Response},
 };
-use core_services::edge::ManagedWebSocketUpgrade as WebSocketUpgrade;
+use core_runtime_services::edge::ManagedWebSocketUpgrade as WebSocketUpgrade;
 use futures_util::{SinkExt, Stream, StreamExt, stream};
 use std::{io, pin::pin, sync::Arc, time::Duration, vec::IntoIter};
 use tokio::time::{Instant, sleep_until, timeout};
@@ -37,8 +37,8 @@ mod tests;
 
 type StreamStops = (
     Option<Extension<ShutdownSignal>>,
-    Option<Extension<core_services::edge::EdgeCancellation>>,
-    Option<Extension<core_services::edge::EdgeOperations>>,
+    Option<Extension<core_runtime_services::edge::EdgeCancellation>>,
+    Option<Extension<core_runtime_services::edge::EdgeOperations>>,
 );
 
 const IDLE_POLL_INTERVAL: Duration = Duration::from_millis(500);
@@ -315,8 +315,8 @@ async fn send_websocket_events(
     access: SocketAccess,
     (stop, edge, operations): (
         Option<ShutdownSignal>,
-        Option<Extension<core_services::edge::EdgeCancellation>>,
-        Option<Extension<core_services::edge::EdgeOperations>>,
+        Option<Extension<core_runtime_services::edge::EdgeCancellation>>,
+        Option<Extension<core_runtime_services::edge::EdgeOperations>>,
     ),
     backlog: Option<EventBacklog>,
 ) {
@@ -405,7 +405,9 @@ async fn send_websocket_events(
     }
 }
 
-async fn wait_for_edge_retirement(edge: Option<Extension<core_services::edge::EdgeCancellation>>) {
+async fn wait_for_edge_retirement(
+    edge: Option<Extension<core_runtime_services::edge::EdgeCancellation>>,
+) {
     match edge {
         Some(Extension(generation)) => generation.cancelled().await,
         None => std::future::pending().await,

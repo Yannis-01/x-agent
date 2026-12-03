@@ -1,15 +1,11 @@
 use crate::release_install::ReleaseLock;
 use agent_runtime_activity::DetachedWrites;
 use cordis_plugin_sdk::GenerationCancellation;
-use core_contracts::identity::AuthenticatedUserProfile;
-use core_contracts::updates::{
-    AccessResult, ApplyInput, DownloadFrame, DownloadInput, InstallInput, InstallResult,
-    PrepareFrame, ReleasePackage, TransferEvent, UpdateError, UpdateInfo, UpdateKind, UpdateOffer,
-};
-use core_services::{
-    AuthenticatedUserProfileService, AuthenticatedUserProfileSnapshot, UpdateFacade,
-};
 use futures_util::{FutureExt, StreamExt, future::BoxFuture, stream::BoxStream};
+use identity_and_credentials_contracts::identity::AuthenticatedUserProfile;
+use identity_and_credentials_contracts::services::{
+    AuthenticatedUserProfileService, AuthenticatedUserProfileSnapshot,
+};
 use sha2::{Digest, Sha256};
 use std::{
     future::Future,
@@ -20,6 +16,11 @@ use std::{
 use tokio::{
     sync::{Mutex, MutexGuard, mpsc, watch},
     task::JoinHandle,
+};
+use updates_and_operations_contracts::service::UpdateFacade;
+use updates_and_operations_contracts::updates::{
+    AccessResult, ApplyInput, DownloadFrame, DownloadInput, InstallInput, InstallResult,
+    PrepareFrame, ReleasePackage, TransferEvent, UpdateError, UpdateInfo, UpdateKind, UpdateOffer,
 };
 use url::Url;
 

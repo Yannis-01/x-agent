@@ -5,7 +5,7 @@ use axum::{
 };
 use codeagent_plugin_sdk_integration::edge::EdgePlugin;
 use cordis_plugin_sdk::{PreparedPlugin, Runtime};
-use core_services::edge::{EdgeService, ManagedWebSocketUpgrade as WebSocketUpgrade};
+use core_runtime_services::edge::{EdgeService, ManagedWebSocketUpgrade as WebSocketUpgrade};
 use std::{convert::Infallible, future::pending, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -50,7 +50,7 @@ async fn retirement_closes_sse_and_upgraded_websocket_before_drain_finishes() {
                 get(
                     move |ws: WebSocketUpgrade,
                           axum::Extension(_generation): axum::Extension<
-                        core_services::edge::EdgeCancellation,
+                        core_runtime_services::edge::EdgeCancellation,
                     >| async move {
                         ws.on_upgrade(move |socket| async move {
                             let _guard = HandlerDropped(handler_dropped);
@@ -140,7 +140,7 @@ async fn retirement_closes_the_socket_but_drains_an_already_admitted_operation()
         get(
             move |ws: WebSocketUpgrade,
                   axum::Extension(activity): axum::Extension<
-                core_services::edge::EdgeOperations,
+                core_runtime_services::edge::EdgeOperations,
             >| async move {
                 ws.on_upgrade(move |socket| async move {
                     let _socket = socket;

@@ -1,7 +1,7 @@
 //! 检查分支写事务在读取原命令证据前核对主体。
 
 use codeagent_plugin_session_management::storage::SqliteStore;
-use core_contracts::{BranchCreateError, SessionBranchCommand, SessionBranchWriter};
+use context_management_contracts::{BranchCreateError, SessionBranchCommand, SessionBranchWriter};
 
 #[test]
 fn branch_creation_binds_receipt_to_session_owner_and_preserves_recovery_gate() {

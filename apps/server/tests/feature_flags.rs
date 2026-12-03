@@ -2,8 +2,8 @@
 
 use axum::{Router, http::StatusCode};
 use codeagent_plugin_configuration_and_feature_flags::Profile;
+use configuration_and_feature_flags_contracts::feature_flags::{FeatureSource, OverrideLevel};
 use core_bootstrap::{LocalService, ReasonCode, StatusFile};
-use core_contracts::feature_flags::{FeatureSource, OverrideLevel};
 use serde_json::json;
 use std::{
     env, fs,

@@ -1,7 +1,7 @@
 //! 原子校验 Session 分支命令并保存分支及其领域事实。
 
 use crate::storage::{SqliteStore, StorageError, StorageResult};
-use core_contracts::{BranchCreateError, SessionBranchCommand, SessionBranchWriter};
+use context_management_contracts::{BranchCreateError, SessionBranchCommand, SessionBranchWriter};
 use rusqlite::{OptionalExtension, params};
 use sha2::{Digest, Sha256};
 

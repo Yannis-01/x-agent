@@ -11,7 +11,7 @@ use axum::{
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use core_contracts::{
+use context_management_contracts::{
     ArtifactReadError, SessionArtifactEvidence, SessionArtifactReader, SessionArtifactScope,
 };
 use serde::{Deserialize, Serialize};

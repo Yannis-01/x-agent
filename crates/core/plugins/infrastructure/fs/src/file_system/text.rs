@@ -1,8 +1,6 @@
 use super::{check_cancelled, io_error, path, path::stat_file};
-use core_contracts::{
-    CancellationToken,
-    fs::{FsEntryType, FsError, FsErrorCode, FsStat, FsTarget, FsTextRead},
-};
+use core_contracts::CancellationToken;
+use fs_contracts::{FsEntryType, FsError, FsErrorCode, FsStat, FsTarget, FsTextRead};
 use std::{
     fs::{self, File},
     io::{self, Read},

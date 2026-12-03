@@ -158,8 +158,10 @@ async fn draining_waits_for_admitted_socket_and_emergency_writes() {
 async fn upgraded_connections_use_selected_ownership_and_never_fall_back_after_retirement() {
     use crate::service::builtin_runtime::BuiltinRuntime;
     use crate::session_projection::{SessionProjectionPlugin, SessionProjectionService};
+    use context_management_contracts::{
+        SessionProjection, SessionProjectionError, SessionProjectionReader,
+    };
     use cordis_rs::Service;
-    use core_contracts::{SessionProjection, SessionProjectionError, SessionProjectionReader};
 
     struct Visibility;
 

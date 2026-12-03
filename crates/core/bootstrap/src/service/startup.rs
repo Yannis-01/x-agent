@@ -29,12 +29,13 @@ use codeagent_plugin_sdk_integration::sse_event_bus::{
 use codeagent_plugin_session_management::storage::{
     EventBacklogConfig, SqliteEventBacklog, SqliteStore, StorageError,
 };
+use configuration_and_feature_flags_contracts::services::{
+    SettingsProvider, feature_flags::FeatureFlagProvider,
+};
 use cordis_rs::{FiberState, Service};
 use core_contracts::PluginId;
 use core_contracts::sse_event::EventService;
-use core_services::base::SettingsProvider;
-use core_services::base::feature_flags::FeatureFlagProvider;
-use core_services::sse_event::SseEventBusService;
+use sdk_integration_contracts::services::sse_event::SseEventBusService;
 use std::{io, net::SocketAddr, path::Path, sync::Arc, time::Duration};
 
 mod storage;
@@ -132,7 +133,8 @@ impl LocalService {
         addr: SocketAddr,
         bearer: &str,
         profile: &Profile,
-        model: impl core_services::execution_and_scheduling::ModelRequestDelegate + 'static,
+        model: impl agent_runtime_contracts::services::execution_and_scheduling::ModelRequestDelegate
+        + 'static,
     ) -> io::Result<Self> {
         Self::open_configured(
             data_dir,
@@ -310,7 +312,7 @@ impl LocalService {
         let mut runtime = BuiltinRuntime::new().with_instance_lock(instance_lock.clone());
         // 先完成 Cordis 装配。后续任一步失败时，使用同一个 Runtime 逆序退役已挂载插件。
         let init = async {
-            let http = runtime.mount_service::<_, core_services::http_server::HttpServerService>(http_plugin, ()).await?;
+            let http = runtime.mount_service::<_, core_runtime_services::http_server::HttpServerService>(http_plugin, ()).await?;
             let store = if recovered {
                 store
             } else {

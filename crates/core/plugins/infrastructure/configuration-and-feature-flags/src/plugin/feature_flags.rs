@@ -1,16 +1,16 @@
 //! Cordis publication and generation-owned feature configuration refresh.
 
 use crate::feature_flags::{FeatureFlags, FeatureFlagsConfig, run_refresh};
-use cordis_plugin_sdk::{
-    GenerationCancellation, InjectSpec, Plugin, PluginRunContext, ResourceError, Service,
-};
-use core_services::base::{
+use configuration_and_feature_flags_contracts::services::{
     ProfileService,
     feature_flags::{
         AttributeBackend, AttributeCollector, AttributeStore, FeatureAttributes, FeatureEvaluation,
         FeatureFlagBackend, FeatureFlagSdk, FeatureRegistry, FeatureRegistryBackend,
         OverrideBackend, OverrideLevel, OverrideStore, UnknownFeatureAttribute,
     },
+};
+use cordis_plugin_sdk::{
+    GenerationCancellation, InjectSpec, Plugin, PluginRunContext, ResourceError, Service,
 };
 use serde_json::Value;
 use std::{convert::Infallible, sync::Arc};

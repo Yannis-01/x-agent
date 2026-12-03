@@ -1,5 +1,7 @@
+use configuration_and_feature_flags_contracts::services::feature_flags::{
+    FeatureFlagProvider, RefreshOutcome,
+};
 use cordis_plugin_sdk::GenerationCancellation;
-use core_services::base::feature_flags::{FeatureFlagProvider, RefreshOutcome};
 use std::{sync::Arc, time::Duration};
 use tokio::{sync::watch, time::sleep};
 

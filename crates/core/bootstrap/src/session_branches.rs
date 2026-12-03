@@ -7,7 +7,7 @@ use axum::{
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
-use core_contracts::{BranchCreateError, SessionBranchCommand};
+use context_management_contracts::{BranchCreateError, SessionBranchCommand};
 use serde::Deserialize;
 
 mod backend;

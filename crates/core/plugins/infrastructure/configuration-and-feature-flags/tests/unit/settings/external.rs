@@ -1,6 +1,6 @@
 use super::*;
 use crate::settings::{SettingsPaths, WorkspaceBinding};
-use core_contracts::settings::ConfigSource;
+use configuration_and_feature_flags_contracts::settings::ConfigSource;
 use std::fs;
 use tokio::sync::Notify;
 

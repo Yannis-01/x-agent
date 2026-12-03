@@ -51,7 +51,7 @@ pub(crate) fn default_tool_telemetry() -> Option<ToolTelemetrySink> {
 
 pub(crate) fn standalone_service() -> Option<Arc<ToolTelemetryService>> {
     struct DefaultTelemetry(ToolTelemetrySink);
-    impl core_services::base::ToolTelemetryBackend for DefaultTelemetry {
+    impl observability_service_contracts::services::ToolTelemetryBackend for DefaultTelemetry {
         fn accepts_samples(&self) -> bool {
             true
         }

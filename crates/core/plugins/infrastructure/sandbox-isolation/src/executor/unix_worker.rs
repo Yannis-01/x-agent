@@ -8,7 +8,7 @@ mod sandbox;
 mod sandbox;
 
 use crate::executor::{worker_resources::NativeProcess, worker_termination::TerminationReport};
-use core_services::worker_host::rpc::{LocalWorkerIo, WorkerRpcConfig};
+use core_runtime_services::worker_host::rpc::{LocalWorkerIo, WorkerRpcConfig};
 use std::{
     fs::{self, OpenOptions},
     io::{self, Write},

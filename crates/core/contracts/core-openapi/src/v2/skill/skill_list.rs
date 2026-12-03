@@ -1,6 +1,6 @@
 use crate::{Auth, Capability, Contract, RequestType, Response, Schema};
-use core_wire::requests::skill::SkillListQuery;
-use core_wire::responses::skill::SkillListResponse200;
+use extension_management_contracts::requests::skill::SkillListQuery;
+use extension_management_contracts::responses::skill::SkillListResponse200;
 
 pub const SKILL_LIST: Contract = Contract {
     id: "skill.list",
@@ -24,7 +24,7 @@ pub const SKILL_LIST: Contract = Contract {
         status: 200,
         description: "Skills 列表",
         schema: Some(Schema::for_alias::<SkillListResponse200, _>(
-            core_wire::responses::skill::SkillInfoArraySchema,
+            extension_management_contracts::responses::skill::SkillInfoArraySchema,
         )),
     },
     capability: Capability {

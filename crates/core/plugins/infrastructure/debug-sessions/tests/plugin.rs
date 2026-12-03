@@ -1,7 +1,7 @@
 use codeagent_plugin_debug_sessions::DebugSessionsPlugin;
 use codeagent_plugin_plugin_framework::{BuiltinRuntime, PluginFrameworkPlugin};
 use cordis_plugin_sdk::{FiberState, PreparedPlugin, Runtime};
-use core_services::DebugSessionsService;
+use debug_sessions_contracts::DebugSessionsService;
 #[tokio::test]
 async fn debug_view_follows_its_runtime_scope_dependency_and_closes_old_handles() {
     let owner = BuiltinRuntime::new();

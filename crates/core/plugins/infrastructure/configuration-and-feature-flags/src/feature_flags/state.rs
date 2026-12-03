@@ -2,7 +2,7 @@ use super::{
     FeatureFlagsConfig,
     attributes::{self, Attributes},
 };
-use core_services::base::feature_flags::{
+use configuration_and_feature_flags_contracts::services::feature_flags::{
     AttributeCollector, FeatureAttributes, FeatureEvaluation, FeatureFlagProvider, FeatureSource,
     OverrideLevel, UnknownFeatureAttribute,
 };

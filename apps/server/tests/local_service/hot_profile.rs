@@ -419,7 +419,7 @@ async fn runtime_profile_changes_the_live_bucket_and_rolls_back_after_restart() 
 #[tokio::test]
 async fn feature_flag_profile_updates_and_clears_survive_core_restart() {
     use codeagent_plugin_configuration_and_feature_flags::Profile;
-    use core_contracts::feature_flags::{FeatureSource, OverrideLevel};
+    use configuration_and_feature_flags_contracts::feature_flags::{FeatureSource, OverrideLevel};
 
     let data = tempfile::tempdir().unwrap();
     let root = data.path().canonicalize().unwrap();

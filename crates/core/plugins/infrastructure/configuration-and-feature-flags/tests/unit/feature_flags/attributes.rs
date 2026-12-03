@@ -1,5 +1,5 @@
 use super::Attributes;
-use core_services::base::feature_flags::FeatureAttributes;
+use configuration_and_feature_flags_contracts::feature_flags::FeatureAttributes;
 use serde_json::{Value, json};
 use std::{
     sync::{

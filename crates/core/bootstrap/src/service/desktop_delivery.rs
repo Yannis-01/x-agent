@@ -1,9 +1,9 @@
 //! 桌面通知轮询由发布它的代次管理，系统投递和日志仍使用原适配器。
 
 use crate::desktop_notifications::{MaintenanceSource, run_with_inbox};
+pub(super) use background_jobs_contracts::services::{Completion, DesktopDeliveryService};
 pub(super) use codeagent_plugin_background_jobs::background::DesktopDeliveryPlugin;
-use core_contracts::NotificationInbox;
-pub(super) use core_services::base::{Completion, DesktopDeliveryService};
+use sdk_integration_contracts::NotificationInbox;
 
 use std::{fs::File, io, path::PathBuf, sync::Arc};
 

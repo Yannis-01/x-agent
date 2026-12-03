@@ -312,8 +312,8 @@ async fn get_capabilities(
     }
     if release.is_some() {
         features.extend([
-            core_wire::updates::FEATURE,
-            core_wire::updates::APPLY_FEATURE,
+            updates_and_operations_contracts::wire::FEATURE,
+            updates_and_operations_contracts::wire::APPLY_FEATURE,
         ]);
     }
     if transport.websocket && access.is_some() && state.devices.is_some() {

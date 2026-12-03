@@ -1,9 +1,9 @@
 use super::*;
 use codeagent_plugin_session_management::storage::SqliteStore;
-use cordis_rs::{FiberHandle, PreparedPlugin, Runtime};
-use core_contracts::{
+use context_management_contracts::{
     SnapshotCaptureError, SnapshotCaptureReceipt, SnapshotCaptureRequest, SnapshotTrigger,
 };
+use cordis_rs::{FiberHandle, PreparedPlugin, Runtime};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tracing::{Event, Level, Subscriber};
 use tracing_subscriber::{Layer, layer::Context, prelude::*, registry::Registry};

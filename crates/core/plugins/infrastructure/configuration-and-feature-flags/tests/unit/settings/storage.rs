@@ -3,7 +3,7 @@ use crate::settings::{
     document::{parse_file, parse_flag},
     storage::{FileTarget, ensure_gitignore},
 };
-use core_contracts::settings::{SettingsError, WritableSource};
+use configuration_and_feature_flags_contracts::settings::{SettingsError, WritableSource};
 use sha2::{Digest, Sha256};
 use std::{
     fs,

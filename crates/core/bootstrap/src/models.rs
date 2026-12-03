@@ -8,16 +8,15 @@ use crate::{
     service::{critical_kernel::KernelService, critical_policy::PolicyService},
     turn_runner::{TurnRunner, TurnRunnerError},
 };
+use agent_runtime_contracts::{EffectLedger, TurnAdmissionScope, TurnContextStore};
+use authorization_and_approval_contracts::RuntimeApprovalStore;
 use axum::http::HeaderMap;
 use codeagent_plugin_agent_runtime::v1::agent_loop::{KernelModelProvider, KernelTextGateway};
 use codeagent_plugin_agent_runtime::v1::application::{AppAccessError, AppService, AppState};
 use codeagent_plugin_authorization_and_approval::gateway::CapabilityGateway;
 use codeagent_plugin_session_management::storage::{SqliteStore, StorageError};
-use core_contracts::{
-    EffectLedger, RuntimeApprovalStore, TurnAdmissionScope, TurnContextStore, TurnLifecycleStore,
-    VerifiedEventReader,
-};
-use core_services::base::ModelSelector;
+use core_contracts::{TurnLifecycleStore, VerifiedEventReader};
+use model_selection_contracts::services::ModelSelector;
 use sha2::{Digest, Sha256};
 use std::{
     io,
@@ -94,7 +93,8 @@ pub struct ServerState {
     session_catalog: Option<Arc<crate::session_catalog::SessionCatalogService>>,
     session_projection: Option<Arc<crate::session_projection::SessionProjectionService>>,
     session_artifacts: Option<Arc<crate::session_artifacts::SessionArtifactService>>,
-    pub(crate) file_system: Option<core_services::base::FileSystemService>,
+    pub(crate) file_system: Option<fs_contracts::services::FileSystemService>,
+    pub(crate) storage_service: Option<std::sync::Arc<storage_contracts::services::StorageService>>,
     session_export: Option<Arc<crate::session_export::SessionExportService>>,
     recovery_evidence:
         Option<Arc<codeagent_plugin_agent_runtime::v1::recovery::RecoveryEvidenceService>>,
@@ -106,10 +106,10 @@ pub struct ServerState {
     pub(crate) managed_memory: Option<Arc<codeagent_plugin_memory_management::MemoryService>>,
     pub(crate) reapprovals: crate::approval::renewal::ReapprovalQueue,
     pub(crate) transients: crate::events::TransientHub,
-    sse_event_bus: Option<Arc<core_services::sse_event::SseEventBusService>>,
+    sse_event_bus: Option<Arc<sdk_integration_contracts::services::sse_event::SseEventBusService>>,
     pub(crate) model_credentials: Option<Arc<crate::service::model_credentials::ModelCredentials>>,
     pub(crate) admission_provider: Option<Arc<AdmissionProvider>>,
-    model_catalog: Option<Arc<core_services::base::LlmRuntime>>,
+    model_catalog: Option<Arc<model_access_contracts::services::LlmRuntime>>,
     pub(crate) active_custom_models: Option<Arc<codeagent_plugin_model_custom::CustomModels>>,
     model_selector: Option<Arc<ModelSelector>>,
     pub(crate) maintenance_dispatch: Option<crate::scheduler::MaintenanceDispatch>,
@@ -141,6 +141,7 @@ impl ServerState {
             session_projection: None,
             session_artifacts: None,
             file_system: None,
+            storage_service: None,
             session_export: None,
             recovery_evidence: None,
             tool_telemetry: None,
@@ -191,11 +192,14 @@ impl ServerState {
         self.turn_admission = Some(service);
     }
 
-    pub(crate) fn bind_model_catalog(&mut self, catalog: Arc<core_services::base::LlmRuntime>) {
+    pub(crate) fn bind_model_catalog(
+        &mut self,
+        catalog: Arc<model_access_contracts::services::LlmRuntime>,
+    ) {
         self.model_catalog = Some(catalog);
     }
 
-    pub(crate) fn model_catalog(&self) -> Option<&core_services::base::LlmRuntime> {
+    pub(crate) fn model_catalog(&self) -> Option<&model_access_contracts::services::LlmRuntime> {
         self.model_catalog.as_deref()
     }
 
@@ -207,13 +211,15 @@ impl ServerState {
         self.model_selector.as_deref()
     }
 
-    pub(crate) fn turn_admission(&self) -> Option<&dyn core_contracts::TurnAdmissionStore> {
+    pub(crate) fn turn_admission(
+        &self,
+    ) -> Option<&dyn agent_runtime_contracts::TurnAdmissionStore> {
         match &self.turn_admission {
             Some(service) => Some(service.as_ref()),
             None => self
                 .storage
                 .as_ref()
-                .map(|store| store as &dyn core_contracts::TurnAdmissionStore),
+                .map(|store| store as &dyn agent_runtime_contracts::TurnAdmissionStore),
         }
     }
 
@@ -270,13 +276,14 @@ impl ServerState {
         self.notification_inbox = Some(service);
     }
 
-    pub(crate) fn notification_inbox(&self) -> Option<Arc<dyn core_contracts::NotificationInbox>> {
+    pub(crate) fn notification_inbox(
+        &self,
+    ) -> Option<Arc<dyn sdk_integration_contracts::NotificationInbox>> {
         match &self.notification_inbox {
             Some(service) => Some(service.clone()),
-            None if self.verified_events.is_none() => self
-                .storage
-                .clone()
-                .map(|store| Arc::new(store) as Arc<dyn core_contracts::NotificationInbox>),
+            None if self.verified_events.is_none() => self.storage.clone().map(|store| {
+                Arc::new(store) as Arc<dyn sdk_integration_contracts::NotificationInbox>
+            }),
             None => None,
         }
     }
@@ -349,7 +356,7 @@ impl ServerState {
     /// 绑定 SSE 事件总线服务（经 Cordis 组件装配发布）。
     pub fn bind_sse_event_bus(
         &mut self,
-        service: Arc<core_services::sse_event::SseEventBusService>,
+        service: Arc<sdk_integration_contracts::services::sse_event::SseEventBusService>,
     ) {
         self.sse_event_bus = Some(service);
     }
@@ -357,7 +364,7 @@ impl ServerState {
     /// SSE 事件总线服务句柄；未装配时返回 `None`。
     pub(crate) fn sse_event_bus(
         &self,
-    ) -> Option<Arc<core_services::sse_event::SseEventBusService>> {
+    ) -> Option<Arc<sdk_integration_contracts::services::sse_event::SseEventBusService>> {
         self.sse_event_bus.clone()
     }
 
@@ -384,7 +391,9 @@ impl ServerState {
         }
     }
 
-    pub(crate) fn lock_app(&self) -> Result<core_services::base::AppGuard<'_>, AppAccessError> {
+    pub(crate) fn lock_app(
+        &self,
+    ) -> Result<agent_runtime_contracts::services::AppGuard<'_>, AppAccessError> {
         match &self.managed_app {
             Some(service) => service.lock(),
             None => self
@@ -395,7 +404,9 @@ impl ServerState {
         }
     }
 
-    pub(crate) fn try_lock_app(&self) -> Result<core_services::base::AppGuard<'_>, AppAccessError> {
+    pub(crate) fn try_lock_app(
+        &self,
+    ) -> Result<agent_runtime_contracts::services::AppGuard<'_>, AppAccessError> {
         match &self.managed_app {
             Some(service) => service.try_lock(),
             None => self
@@ -425,7 +436,9 @@ impl ServerState {
         Ok(())
     }
 
-    pub(crate) fn lock_policy(&self) -> Option<core_services::base::GatewayGuard<'_>> {
+    pub(crate) fn lock_policy(
+        &self,
+    ) -> Option<authorization_and_approval_contracts::services::GatewayGuard<'_>> {
         match &self.policy {
             PolicyBinding::Standalone => self
                 .capability_gateway
@@ -574,7 +587,7 @@ impl Default for ServerState {
 impl ServerState {
     pub(crate) fn tool_telemetry_handle(
         &self,
-    ) -> Option<Arc<core_services::base::ToolTelemetryService>> {
+    ) -> Option<Arc<observability_service_contracts::services::ToolTelemetryService>> {
         self.tool_telemetry
             .clone()
             .or_else(crate::observability::tool_metrics::standalone_service)

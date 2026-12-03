@@ -5,7 +5,7 @@ use std::{
     sync::Arc,
 };
 
-use core_contracts::storage::{FileBackend, StorageError, StorageFuture, StorageStage};
+use storage_contracts::storage::{FileBackend, StorageError, StorageFuture, StorageStage};
 use tokio::sync::Semaphore;
 
 use crate::{

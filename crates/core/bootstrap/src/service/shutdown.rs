@@ -3,7 +3,7 @@
 use super::backup_scheduler::BackupScheduler;
 use crate::persistence::SNAPSHOT_SCHEMA_VERSION;
 use codeagent_plugin_session_management::storage::SqliteStore;
-use core_contracts::{SnapshotCapture, SnapshotCaptureRequest, SnapshotTrigger};
+use context_management_contracts::{SnapshotCapture, SnapshotCaptureRequest, SnapshotTrigger};
 use std::{fs::File, future::pending, io, sync::Arc};
 use tokio::sync::watch;
 

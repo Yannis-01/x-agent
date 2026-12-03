@@ -3,8 +3,8 @@ use std::{
     io::{self, BufRead, BufReader},
 };
 
-use core_contracts::storage::{StorageError, StorageStage};
 use serde_json::Value;
+use storage_contracts::storage::{StorageError, StorageStage};
 
 use super::writer::io_error;
 use crate::{StorageConfig, resource::platform::BoundTarget};

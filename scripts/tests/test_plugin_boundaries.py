@@ -315,7 +315,7 @@ class PluginBoundaries(unittest.TestCase):
         self.assertEqual(CHECKER.check_boundaries(root), [])
 
     def test_private_services_and_sdk_may_use_file_types(self):
-        for owner in ("crates/core/contracts/core-services", "crates/core/contracts/core-sdk"):
+        for owner in ("crates/core/contracts/core-runtime-services", "crates/core/contracts/core-sdk"):
             with self.subTest(owner=owner):
                 root = self.fixture('', owner=owner)
                 (root / owner / "src/lib.rs").write_text(
@@ -413,7 +413,7 @@ class PluginBoundaries(unittest.TestCase):
         root = self.fixture('service = { path="../service" }', owner="crates/core/wire/core-wire")
         self.assertTrue(any("wire DTOs" in problem for problem in CHECKER.check_boundaries(root)))
 
-    def test_cordis_git_dependency_is_the_only_source_outside_the_workspace(self):
+    def test_cordis_git_dependency_uses_the_framework_repository(self):
         root = self.fixture('cordis-rs = { workspace=true }', owner="crates/core/contracts/consumer")
         self.sibling(root)
         git = '{ git="ssh://git@atomgit.com/rit-cac/CodeAgent-Cordis.git", tag="v0.2.0" }'
@@ -423,11 +423,33 @@ class PluginBoundaries(unittest.TestCase):
         original = (root / "Cargo.toml").read_text(encoding="utf-8")
         for replaced, expected in (
             ('{ path="../CodeAgent-Cordis/crates/cordis/cordis-rs" }', "leaves the workspace"),
-            ('{ git="https://example.com/other/cordis.git" }', "must come from the Cordis framework repository"),
+            ('{ git="https://example.com/other/cordis.git" }', "must come from the Cordis framework or the Agent contracts repository"),
         ):
             (root / "Cargo.toml").write_text(original.replace(git, replaced), encoding="utf-8")
             self.assertTrue(any("crates/core/contracts/consumer" in item and expected in item
                                 for item in CHECKER.check_boundaries(root)), replaced)
+
+    def test_external_contracts_use_the_approved_repository_and_package(self):
+        root = self.fixture('flags = { workspace=true }')
+        git = "ssh://git@atomgit.com/rit-cac/CodeAgentContracts.git"
+        package = "configuration-and-feature-flags-contracts"
+        manifest = root / "Cargo.toml"
+        original = manifest.read_text(encoding="utf-8")
+        for source, name in (
+            (git, package),
+            ("https://example.com/other/CodeAgentContracts.git", package),
+            (git, "unrelated"),
+        ):
+            with self.subTest(source=source, package=name):
+                manifest.write_text(
+                    original + f'\n[workspace.dependencies]\nflags = {{ package="{name}", git="{source}", tag="v0.1.0" }}\n',
+                    encoding="utf-8",
+                )
+                problems = CHECKER.check_boundaries(root)
+                if source == git and name == package:
+                    self.assertEqual(problems, [])
+                else:
+                    self.assertTrue(any("git dependency flags must come from" in item for item in problems))
 
     def test_client_cannot_depend_on_the_cordis_repository(self):
         root = self.fixture('cordis-rs = { workspace=true }', owner="clients/example")

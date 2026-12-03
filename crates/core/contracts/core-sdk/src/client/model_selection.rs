@@ -2,7 +2,8 @@
 
 use super::{Client, session_path};
 use crate::{ClientError, transport::LoopbackTransport};
-use core_contracts::{ModelRef, SessionId};
+use core_contracts::ModelRef;
+use core_contracts::SessionId;
 use core_wire::{
     ModelReference, ProviderConfigProvidersResult, SelectSessionModelRequest,
     SessionModelSelection, SessionModelSelectionResponse,

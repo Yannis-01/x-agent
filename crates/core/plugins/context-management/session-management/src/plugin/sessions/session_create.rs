@@ -1,6 +1,6 @@
-use core_contracts::{SessionCreateCommand, SessionCreateError, SessionCreator};
+use context_management_contracts::{SessionCreateCommand, SessionCreateError, SessionCreator};
 
-use core_services::base::SessionCreateService;
+use context_management_contracts::services::SessionCreateService;
 
 use cordis_plugin_sdk::{
     GenerationCancellation, InjectSpec, Plugin, PluginRunContext, ResourceError, Service,

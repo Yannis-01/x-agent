@@ -1,7 +1,9 @@
 use super::io::read_disk;
 use super::{Disk, FileLayer, Record, SettingsEngine, blocking};
-use core_contracts::settings::SettingsError;
-use core_services::base::settings_events::{ChangeOrigin, ChangeTarget, SettingsChange};
+use configuration_and_feature_flags_contracts::services::settings_events::{
+    ChangeOrigin, ChangeTarget, SettingsChange,
+};
+use configuration_and_feature_flags_contracts::settings::SettingsError;
 use std::{
     future::Future,
     pin::Pin,

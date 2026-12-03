@@ -5,8 +5,8 @@ use agent_runtime_health::{
     HealthAdmissionKind, LatencyBaseline, RuntimeHealth, RuntimeHealthAdmission,
     RuntimeHealthPolicy, RuntimeHealthState,
 };
-use core_contracts::config::ConfigSnapshot;
-use core_services::base::ProfileView;
+use configuration_and_feature_flags_contracts::config::ConfigSnapshot;
+use configuration_and_feature_flags_contracts::services::ProfileView;
 use std::time::{Duration, Instant};
 use tonic::Status;
 

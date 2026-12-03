@@ -15,10 +15,8 @@
 [ "dependencies" ]
 
 [ "dependencies"."core-contracts" ]
-"path" = "../../../contracts/core-contracts"
+"workspace" = true
 
-[ "dependencies"."core-services" ]
-"path" = "../../../contracts/core-services"
 
 [ "dependencies"."agent-runtime-activity" ]
 "path" = "../../../../common/runtime-activity"
@@ -150,3 +148,21 @@
 
 [ "dev-dependencies"."codeagent-plugin-session-management" ]
 "path" = "../../context-management/session-management"
+
+[ "dependencies"."core-plugin-catalog" ]
+"path" = "../../../../../crates/core/contracts/core-plugin-catalog"
+
+[ "dependencies"."updates-and-operations-contracts" ]
+"workspace" = true
+
+[ "dependencies"."core-runtime-services" ]
+"path" = "../../../contracts/core-runtime-services"
+
+[ "dependencies"."identity-and-credentials-contracts" ]
+"workspace" = true
+
+[ "dependencies"."context-management-contracts" ]
+"workspace" = true
+
+[ "dependencies"."agent-runtime-contracts" ]
+"workspace" = true

@@ -4,7 +4,9 @@ use crate::storage::{
     StorageError, StorageResult, attachment_gc::is_canonical_reference,
     session_deletion::load_for_export,
 };
-pub use core_contracts::{ExportAttachment, SessionExportAudit, SessionExportSnapshot};
+pub use context_management_contracts::{
+    ExportAttachment, SessionExportAudit, SessionExportSnapshot,
+};
 use rusqlite::{OptionalExtension, Transaction, params};
 use sha2::{Digest, Sha256};
 

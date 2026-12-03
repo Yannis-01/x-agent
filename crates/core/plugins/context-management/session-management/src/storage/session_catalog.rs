@@ -1,8 +1,8 @@
 //! 本机会话列表由工作区归属限定，使用稳定标识分页。
 
 use crate::storage::{SqliteStore, StorageResult};
-pub use core_contracts::SessionCatalogEntry;
-use core_contracts::{SessionCatalogError, SessionCatalogReader};
+pub use context_management_contracts::SessionCatalogEntry;
+use context_management_contracts::{SessionCatalogError, SessionCatalogReader};
 use rusqlite::params;
 
 impl SessionCatalogReader for SqliteStore {

@@ -1,10 +1,12 @@
-use core_contracts::{
-    ApprovalBindingRecord, DurableTurnTransition, EffectLedger, EffectLedgerError, EffectReplay,
-    ExternalInvocationIntent, ExternalInvocationKind, ExternalInvocationTarget,
-    InvocationAdmission, ReconciliationCandidate, ReconciliationPackage, ReconciliationRoute,
+use agent_runtime_contracts::{
+    EffectLedger, EffectLedgerError, EffectReplay, ExternalInvocationIntent,
+    ExternalInvocationKind, ExternalInvocationTarget, InvocationAdmission, ReconciliationCandidate,
+    ReconciliationPackage, ReconciliationRoute,
 };
+use authorization_and_approval_contracts::ApprovalBindingRecord;
+use core_contracts::DurableTurnTransition;
 
-use core_services::base::EffectLedgerService;
+use context_management_contracts::services::EffectLedgerService;
 
 use cordis_plugin_sdk::{
     GenerationCancellation, InjectSpec, Plugin, PluginRunContext, ResourceError, Service,

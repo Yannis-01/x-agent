@@ -16,7 +16,7 @@
 
 Rust 领域端口、进程内 Service 与传输 DTO 分别由对应 crate 定义。版本化 Worker Protobuf 描述握手、能力、调用标识、deadline、取消、健康及结构化错误。签名插件通过宿主的制品、兼容性与能力核验后进入选路，候选版本就绪后切换新调用，已接纳调用按原代次收尾。
 
-[Core 契约](../crates/core/contracts/) · [传输 DTO](../crates/core/wire/core-wire/) · [Worker Protobuf](../contracts/proto/README.md) · [JSON Schema](../contracts/schemas/README.md) · [动态插件发布](operations-and-delivery.md#动态插件发布) · [Cordis 框架（独立工程 CodeAgent-Cordis）](https://atomgit.com/rit-cac/CodeAgent-Cordis)
+[Core 契约](../crates/core/contracts/) · [传输 DTO](https://atomgit.com/rit-cac/CodeAgentContracts/blob/master/crates/core-wire/) · [Worker Protobuf](../contracts/proto/README.md) · [JSON Schema](../contracts/schemas/README.md) · [动态插件发布](operations-and-delivery.md#动态插件发布) · [Cordis 框架（独立工程 CodeAgent-Cordis）](https://atomgit.com/rit-cac/CodeAgent-Cordis)
 
 ## 内置文件系统
 
@@ -34,4 +34,4 @@ fs:
   max_text_bytes: 16777216
 ```
 
-[服务契约](../crates/core/contracts/core-services/src/base/file_system.rs) · [fs 插件实现](../crates/core/plugins/infrastructure/fs/src/file_system.rs) · [启动装配](../crates/core/bootstrap/src/service/runtime_plugins/file_system.rs) · [Core 启停验证](../crates/core/bootstrap/tests/file_system.rs) · [Cordis 组件测试](../crates/core/plugins/infrastructure/fs/tests/plugin.rs)
+[服务契约](https://atomgit.com/rit-cac/CodeAgentContracts/blob/master/crates/fs-contracts/src/services/file_system.rs) · [fs 插件实现](../crates/core/plugins/infrastructure/fs/src/file_system.rs) · [启动装配](../crates/core/bootstrap/src/service/runtime_plugins/file_system.rs) · [Core 启停验证](../crates/core/bootstrap/tests/file_system.rs) · [Cordis 组件测试](../crates/core/plugins/infrastructure/fs/tests/plugin.rs)

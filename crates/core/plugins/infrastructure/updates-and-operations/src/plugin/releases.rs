@@ -1,8 +1,9 @@
 use crate::releases::{ReleaseQueryConfig, ReleaseQueryRuntime};
 use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, Service, ServiceLookupError};
-use core_services::{AuthenticatedUserProfileService, UpdateFacadeService};
+use identity_and_credentials_contracts::services::AuthenticatedUserProfileService;
 use std::{io, sync::Arc};
 use tokio::sync::watch;
+use updates_and_operations_contracts::service::UpdateFacadeService;
 
 pub struct ReleaseQueryPlugin {
     shutdown: watch::Sender<bool>,

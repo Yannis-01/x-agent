@@ -2,10 +2,10 @@ use core_openapi::{Auth, Capability, Contract, Response, Version, export_openapi
 use core_wire::{
     events::event::Event,
     requests::prompt::{SessionPromptAsyncBody, SessionPromptStatusPath, SessionPromptStatusQuery},
-    responses::{
-        mcp::{McpConnectResponse200V1, McpConnectResponse200V2},
-        prompt::SessionPromptStatusResponse200,
-    },
+    responses::prompt::SessionPromptStatusResponse200,
+};
+use extension_management_contracts::responses::mcp::{
+    McpConnectResponse200V1, McpConnectResponse200V2,
 };
 use std::any::type_name;
 

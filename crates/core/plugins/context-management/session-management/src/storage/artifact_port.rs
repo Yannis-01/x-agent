@@ -1,9 +1,9 @@
 use crate::storage::ArtifactDirectory;
-use core_services::base::{
+use std::{io, path::Path};
+use tool_execution_contracts::services::{
     ArtifactFileStore, ArtifactFiles, ArtifactPublicationError, BeforeArtifactPublish,
     MAX_ARTIFACT_BYTES,
 };
-use std::{io, path::Path};
 struct Directory(ArtifactDirectory);
 impl ArtifactFileStore for Directory {
     fn save(

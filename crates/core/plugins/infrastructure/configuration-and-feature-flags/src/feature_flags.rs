@@ -9,7 +9,9 @@ pub use process::config_from_process;
 pub(crate) use refresh::run as run_refresh;
 pub(crate) use state::FeatureFlags;
 
-use core_services::base::feature_flags::{FeatureAttributes, FeatureFlagProvider};
+use configuration_and_feature_flags_contracts::services::feature_flags::{
+    FeatureAttributes, FeatureFlagProvider,
+};
 use serde_json::Value;
 use std::{collections::HashMap, sync::Arc, time::Duration};
 

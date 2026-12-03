@@ -1,6 +1,6 @@
 //! Environment passed only to a managed CodeAgent child. Public API views have separate redaction.
 use super::{SettingsEngine, catalog::merge_layer};
-use core_contracts::settings::{
+use configuration_and_feature_flags_contracts::settings::{
     ConfigSource, Document, FieldDiagnostic, SettingsError, WorkspaceHandle,
 };
 use std::collections::BTreeMap;

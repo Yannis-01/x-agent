@@ -1,6 +1,5 @@
 use super::{id, record, table};
 use codeagent_plugin_storage::{LocalSqliteBackend, StorageConfig};
-use core_contracts::storage::*;
 use std::{
     future::Future,
     sync::{
@@ -10,6 +9,7 @@ use std::{
     task::Poll,
     time::Duration,
 };
+use storage_contracts::storage::*;
 
 /// 回调返回错误或发生 panic 时，不重放回调，也不保存其候选修改。
 #[tokio::test]

@@ -1,6 +1,6 @@
 use crate::{Auth, Capability, Contract, RequestType, Response, Schema};
-use core_wire::requests::provider::ProviderModelEditBody;
-use core_wire::responses::provider::ProviderModelEditResponse200;
+use model_providers_contracts::requests::provider::ProviderModelEditBody;
+use model_providers_contracts::responses::provider::ProviderModelEditResponse200;
 
 pub const PROVIDER_MODEL_EDIT: Contract = Contract {
     id: "provider.model.edit",

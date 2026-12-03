@@ -6,7 +6,7 @@ use cordis_plugin_sdk::{
 };
 use std::{convert::Infallible, sync::Arc};
 
-pub use core_services::base::ProfileService;
+pub use configuration_and_feature_flags_contracts::services::ProfileService;
 
 struct ManagedProfile {
     publication: PublishedProfile,
@@ -37,9 +37,10 @@ impl ManagedProfile {
     }
 }
 
-impl core_services::base::ProfileBackend for ManagedProfile {
-    fn source_id(&self) -> core_services::base::ProfileSourceId {
-        core_services::base::ProfileView::from(&self.publication).source_id()
+impl configuration_and_feature_flags_contracts::services::ProfileBackend for ManagedProfile {
+    fn source_id(&self) -> configuration_and_feature_flags_contracts::services::ProfileSourceId {
+        configuration_and_feature_flags_contracts::services::ProfileView::from(&self.publication)
+            .source_id()
     }
     fn is_active(&self) -> bool {
         ManagedProfile::is_active(self)

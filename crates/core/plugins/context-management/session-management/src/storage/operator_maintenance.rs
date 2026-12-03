@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 mod proof;
 pub use proof::OperatorMaintenanceProof;
 
-pub use core_contracts::maintenance::*;
+pub use agent_runtime_contracts::maintenance::*;
 
 struct StoredCommand {
     key_digest: String,
@@ -346,7 +346,7 @@ impl MaintenanceStore for SqliteStore {
         self.complete_operator_maintenance(revision)
             .map_err(store_error)
     }
-    fn runtime_fault(&self) -> Option<core_contracts::recovery::RuntimeStorageFault> {
+    fn runtime_fault(&self) -> Option<agent_runtime_contracts::recovery::RuntimeStorageFault> {
         self.runtime_fault()
     }
     fn current_utc_timestamp(&self) -> Result<String, MaintenanceStoreError> {

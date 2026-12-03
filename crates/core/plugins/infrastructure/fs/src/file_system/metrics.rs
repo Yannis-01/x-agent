@@ -1,4 +1,4 @@
-use core_contracts::fs::{FsError, FsErrorCode};
+use fs_contracts::fs::{FsError, FsErrorCode};
 use opentelemetry::{
     KeyValue, global,
     metrics::{Counter, Histogram},

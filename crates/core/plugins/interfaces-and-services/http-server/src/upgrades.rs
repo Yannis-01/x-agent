@@ -2,7 +2,7 @@
 use agent_runtime_activity::{DetachedWritePermit, DetachedWrites};
 use axum::extract::Request;
 use cordis_plugin_sdk::GenerationCancellation;
-use core_services::edge::{UpgradeLifecycle, UpgradeOwner};
+use core_runtime_services::edge::{UpgradeLifecycle, UpgradeOwner};
 use futures_util::future::BoxFuture;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;

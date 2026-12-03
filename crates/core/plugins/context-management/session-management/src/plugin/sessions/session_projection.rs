@@ -1,6 +1,8 @@
-use core_contracts::{SessionProjection, SessionProjectionError, SessionProjectionReader};
+use context_management_contracts::{
+    SessionProjection, SessionProjectionError, SessionProjectionReader,
+};
 
-use core_services::base::SessionProjectionService;
+use context_management_contracts::services::SessionProjectionService;
 
 use cordis_plugin_sdk::{
     GenerationCancellation, InjectSpec, Plugin, PluginRunContext, ResourceError, Service,

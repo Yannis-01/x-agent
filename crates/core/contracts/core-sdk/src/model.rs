@@ -1,7 +1,8 @@
 //! 公开协议的客户端响应模型和 Problem Details。
 
+use core_contracts::ModelRef;
 use core_contracts::{
-    Durability, EventCursor, IdempotencyKey, ModelRef, RequestId, SessionId, ValidationError,
+    Durability, EventCursor, IdempotencyKey, RequestId, SessionId, ValidationError,
 };
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::Value;

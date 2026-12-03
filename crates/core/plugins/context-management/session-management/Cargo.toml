@@ -14,11 +14,28 @@
 
 [ "dependencies" ]
 
-[ "dependencies"."core-contracts" ]
-"path" = "../../../contracts/core-contracts"
+[ "dependencies"."flate2" ]
+"version" = "1"
 
-[ "dependencies"."core-services" ]
-"path" = "../../../contracts/core-services"
+[ "dependencies"."chrono" ]
+"version" = "0.4"
+"default-features" = false
+"features" = ["clock", "std"]
+
+[ "dependencies"."core-contracts" ]
+"workspace" = true
+
+[ "dependencies"."agent-runtime-contracts" ]
+"workspace" = true
+
+[ "dependencies"."identity-and-credentials-contracts" ]
+"workspace" = true
+
+[ "dependencies"."context-management-contracts" ]
+"workspace" = true
+
+[ "dependencies"."tool-execution-contracts" ]
+"workspace" = true
 
 [ "dependencies"."agent-runtime-activity" ]
 "path" = "../../../../common/runtime-activity"
@@ -32,6 +49,9 @@
 [ "dependencies"."rusqlite" ]
 "version" = "0.32"
 "features" = ["backup", "bundled", "hooks"]
+
+[ "dependencies"."rustc-hash" ]
+"version" = "2"
 
 [ "dependencies"."serde" ]
 "version" = "1"
@@ -63,20 +83,29 @@
 "version" = "0.3"
 "features" = ["formatting", "parsing"]
 
+[ "dependencies"."tiktoken-rs" ]
+"version" = "0.12"
+
+[ "dependencies"."uuid" ]
+"version" = "1"
+"features" = ["v4"]
+
 [ "dependencies"."tracing" ]
 "version" = "0.1"
+"default-features" = false
+"features" = ["std"]
 
 [ "dependencies"."cordis-plugin-sdk" ]
 "workspace" = true
+
+[ "dependencies"."tokio" ]
+"version" = "1"
+"features" = ["macros", "rt", "sync", "time"]
 
 [ "dev-dependencies" ]
 
 [ "dev-dependencies"."codeagent-plugin-configuration-and-feature-flags" ]
 "path" = "../../infrastructure/configuration-and-feature-flags"
-
-[ "dev-dependencies"."tokio" ]
-"version" = "1"
-"features" = ["macros", "rt"]
 
 [ "build-dependencies" ]
 
@@ -106,3 +135,21 @@
 [ "target"."cfg(windows)"."dev-dependencies"."windows-sys" ]
 "version" = "0.61"
 "features" = ["Win32_System_Ioctl", "Win32_System_SystemServices"]
+
+[ "dependencies"."core-plugin-catalog" ]
+"path" = "../../../../../crates/core/contracts/core-plugin-catalog"
+
+[ "dependencies"."core-runtime-services" ]
+"path" = "../../../contracts/core-runtime-services"
+
+[ "dependencies"."authorization-and-approval-contracts" ]
+"workspace" = true
+
+[ "dependencies"."configuration-and-feature-flags-contracts" ]
+"workspace" = true
+
+[ "dependencies"."model-access-contracts" ]
+"workspace" = true
+
+[ "dependencies"."sdk-integration-contracts" ]
+"workspace" = true

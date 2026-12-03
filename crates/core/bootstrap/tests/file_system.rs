@@ -1,9 +1,7 @@
+use configuration_and_feature_flags_contracts::Profile;
 use core_bootstrap::LocalService;
-use core_contracts::{
-    CancellationToken,
-    config::Profile,
-    fs::{FsErrorCode, FsWriteIntent, FsWriteOperation},
-};
+use core_contracts::CancellationToken;
+use fs_contracts::{FsErrorCode, FsWriteIntent, FsWriteOperation};
 use std::{future::ready, path::Path};
 
 /// SDV for Core startup, the mounted Cordis service, and shutdown.

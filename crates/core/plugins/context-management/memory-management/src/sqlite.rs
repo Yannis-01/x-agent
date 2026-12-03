@@ -1,11 +1,13 @@
 //! 首版可信记忆插件，使用 SQLite FTS5 Unicode61 生成上下文候选。
 
 use crate::retrieval::{check_active, scope_ids};
+use context_management_contracts::memory::{MemoryScope, MemorySearchCancellation, MemoryStore};
 use core_contracts::CallContext;
-use core_contracts::memory::{MemoryScope, MemorySearchCancellation, MemoryStore};
 use std::sync::Arc;
 
-pub use core_contracts::memory::{MemoryCandidate, MemoryError, MemorySearchLimits, MemoryWrite};
+pub use context_management_contracts::memory::{
+    MemoryCandidate, MemoryError, MemorySearchLimits, MemoryWrite,
+};
 
 /// 可信内建记忆插件。文档和索引由同一个 Storage 事务维护。
 #[derive(Clone)]

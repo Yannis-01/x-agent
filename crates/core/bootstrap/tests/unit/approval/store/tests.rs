@@ -2,6 +2,13 @@
 
 use super::{RuntimeApprovalPlugin, RuntimeApprovalService};
 use crate::{ServerState, approval::linked_decision, router};
+use authorization_and_approval_contracts::{
+    ApprovalBindingRecord, ApprovalRenewalCommand, ApprovalRenewalPage, ApprovalRenewalReceipt,
+    LinkedApprovalState, NewApprovalRequest, PendingRuntimeApproval, PolicyEvaluationAudit,
+    ReadyApproval, RuntimeApprovalActor, RuntimeApprovalBinding, RuntimeApprovalDecision,
+    RuntimeApprovalStore, RuntimeApprovalStoreError, StoredApprovalCheckpoint,
+    VerifyRenewalCandidate,
+};
 use axum::{
     body::{Body, to_bytes},
     http::{HeaderMap, HeaderValue, Request, StatusCode, header::AUTHORIZATION},
@@ -9,13 +16,7 @@ use axum::{
 };
 use codeagent_plugin_session_management::storage::SqliteStore;
 use cordis_rs::{FiberHandle, PreparedPlugin, Runtime};
-use core_contracts::{
-    ApprovalBindingRecord, ApprovalRenewalCommand, ApprovalRenewalPage, ApprovalRenewalReceipt,
-    DurableTurnTransition, LinkedApprovalState, NewApprovalRequest, PendingRuntimeApproval,
-    PolicyEvaluationAudit, ReadyApproval, RuntimeApprovalActor, RuntimeApprovalBinding,
-    RuntimeApprovalDecision, RuntimeApprovalStore, RuntimeApprovalStoreError,
-    StoredApprovalCheckpoint, VerifyRenewalCandidate,
-};
+use core_contracts::DurableTurnTransition;
 use serde_json::{Value, json};
 use std::sync::{
     Arc, Mutex,
@@ -168,8 +169,8 @@ impl RuntimeApprovalStore for ProbeStore {
         assert_eq!(audit.resource_digest.len(), 64);
         assert_eq!(audit.binding_digest.len(), 64);
         self.calls.lock().unwrap().push(match audit.decision {
-            core_contracts::AutomaticPolicyDecision::Allow => "audit-allow",
-            core_contracts::AutomaticPolicyDecision::Deny => "audit-deny",
+            authorization_and_approval_contracts::AutomaticPolicyDecision::Allow => "audit-allow",
+            authorization_and_approval_contracts::AutomaticPolicyDecision::Deny => "audit-deny",
         });
         Ok(())
     }

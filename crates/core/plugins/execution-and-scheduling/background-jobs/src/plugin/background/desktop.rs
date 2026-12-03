@@ -1,6 +1,8 @@
 use super::jobs::CooperativeJobs;
+use background_jobs_contracts::services::{
+    BackgroundLaunch, Completion, DesktopDeliveryService, JobSpawner,
+};
 use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, ResourceError, Service};
-use core_services::base::{BackgroundLaunch, Completion, DesktopDeliveryService, JobSpawner};
 use std::{
     convert::Infallible,
     io,

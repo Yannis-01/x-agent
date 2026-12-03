@@ -1,15 +1,16 @@
 //! 受批准副作用的派发与证据契约，由可信应用适配器实现。
 
 use super::artifact::hash;
-pub use core_contracts::artifact::*;
-use core_contracts::capability::{CapabilityRequest, RiskLevel};
-use core_contracts::{
-    ApprovalBindingRecord, CallContext, EffectLedgerError, EffectReplay, ErrorCategory,
-    ExternalInvocationIntent, InvocationAdmission,
+use agent_runtime_contracts::{
+    EffectLedgerError, EffectReplay, ExternalInvocationIntent, InvocationAdmission,
 };
+use authorization_and_approval_contracts::ApprovalBindingRecord;
+use core_contracts::capability::{CapabilityRequest, RiskLevel};
 use core_contracts::{ApprovalCapability, ApprovalRisk};
-use core_services::base::EffectEnvironment;
+use core_contracts::{CallContext, ErrorCategory};
 use std::time::UNIX_EPOCH;
+pub use tool_execution_contracts::artifact::*;
+use tool_execution_contracts::services::EffectEnvironment;
 
 pub fn dispatch<D: EffectEvidence>(
     state: &impl EffectEnvironment,

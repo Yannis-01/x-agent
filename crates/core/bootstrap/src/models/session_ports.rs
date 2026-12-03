@@ -1,7 +1,7 @@
 //! 会话读写端口的装配和访问。托管端口保留 Cordis 代次检查。
 
 use super::ServerState;
-use core_contracts::{SessionBranchWriter, SessionCreator, SessionMessageReader};
+use context_management_contracts::{SessionBranchWriter, SessionCreator, SessionMessageReader};
 use std::sync::Arc;
 
 impl ServerState {
@@ -87,12 +87,12 @@ impl ServerState {
 
     pub(crate) fn session_catalog_reader(
         &self,
-    ) -> Option<Arc<dyn core_contracts::SessionCatalogReader>> {
+    ) -> Option<Arc<dyn context_management_contracts::SessionCatalogReader>> {
         match &self.session_catalog {
             Some(service) => Some(service.clone()),
             // 嵌入式状态与夹具没有插件装配。生产状态安装读端口后不会走此分支。
             None => self.storage.as_ref().map(|store| {
-                let backend: Arc<dyn core_contracts::SessionCatalogReader> =
+                let backend: Arc<dyn context_management_contracts::SessionCatalogReader> =
                     Arc::new(store.clone());
                 backend
             }),
@@ -135,11 +135,11 @@ impl ServerState {
 
     pub(crate) fn session_projection_reader(
         &self,
-    ) -> Option<Arc<dyn core_contracts::SessionProjectionReader>> {
+    ) -> Option<Arc<dyn context_management_contracts::SessionProjectionReader>> {
         match &self.session_projection {
             Some(service) => Some(service.clone()),
             None if self.verified_events.is_none() => self.storage.as_ref().map(|store| {
-                let reader: Arc<dyn core_contracts::SessionProjectionReader> =
+                let reader: Arc<dyn context_management_contracts::SessionProjectionReader> =
                     Arc::new(store.clone());
                 reader
             }),

@@ -1,7 +1,7 @@
 use super::*;
 use crate::device_credentials::TokenScope;
 use crate::write_json::WriteJson;
-use core_contracts::{RuntimeApprovalDecisionKind, RuntimeApprovalStore};
+use authorization_and_approval_contracts::{RuntimeApprovalDecisionKind, RuntimeApprovalStore};
 use std::{fs::File, sync::Arc, time::UNIX_EPOCH};
 use tokio::task::spawn_blocking;
 
@@ -340,7 +340,7 @@ async fn with_gateway<T: Send + 'static>(
     mut request: CapabilityRequest,
     lease: Option<Arc<File>>,
     run: impl FnOnce(
-        &mut core_services::base::GatewayGuard<'_>,
+        &mut authorization_and_approval_contracts::services::GatewayGuard<'_>,
         Option<&dyn RuntimeApprovalStore>,
         &CapabilityRequest,
     ) -> Result<T, ApprovalError>

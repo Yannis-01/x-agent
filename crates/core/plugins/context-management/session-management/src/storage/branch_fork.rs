@@ -1,7 +1,7 @@
 //! 分支切点必须能够定位到已提交的父分支事实。
 
 use crate::storage::{StorageError, StorageResult};
-use core_contracts::{SessionBranchCatalog, SessionBranchEntry};
+use context_management_contracts::{SessionBranchCatalog, SessionBranchEntry};
 use rusqlite::{Transaction, params};
 
 pub(super) fn catalog(

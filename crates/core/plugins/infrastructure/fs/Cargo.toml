@@ -13,8 +13,6 @@
 
 [ "dependencies" ]
 
-[ "dependencies"."core-services" ]
-"path" = "../../../contracts/core-services"
 
 [ "dependencies"."agent-runtime-activity" ]
 "path" = "../../../../common/runtime-activity"
@@ -23,7 +21,7 @@
 "workspace" = true
 
 [ "dependencies"."core-contracts" ]
-"path" = "../../../contracts/core-contracts"
+"workspace" = true
 
 [ "dependencies"."tokio" ]
 "version" = "1"
@@ -56,3 +54,12 @@
 [ "dev-dependencies"."tokio" ]
 "version" = "1"
 "features" = ["macros", "rt", "time"]
+
+[ "dependencies"."core-plugin-catalog" ]
+"path" = "../../../../../crates/core/contracts/core-plugin-catalog"
+
+[ "dependencies"."fs-contracts" ]
+"workspace" = true
+
+[ "dependencies"."configuration-and-feature-flags-contracts" ]
+"workspace" = true

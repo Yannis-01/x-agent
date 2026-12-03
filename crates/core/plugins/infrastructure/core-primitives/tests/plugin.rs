@@ -1,6 +1,6 @@
 use codeagent_plugin_core_primitives::{CorePrimitivesPlugin, Factory};
 use cordis_plugin_sdk::Runtime;
-use core_services::CorePrimitivesService;
+use core_runtime_services::CorePrimitivesService;
 use std::time::Duration;
 #[tokio::test]
 async fn scope_retirement_rejects_new_mounts_and_drains_an_admitted_mount() {

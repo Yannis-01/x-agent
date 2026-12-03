@@ -2,11 +2,11 @@ use codeagent_plugin_configuration_and_feature_flags::{
     ConfigManager, FeatureFlagsPlugin, ProfilePlugin, PublishedProfile, UpdatePolicy,
     feature_flags::FeatureFlagsConfig,
 };
-use cordis_plugin_sdk::{FiberState, Runtime};
-use core_services::base::feature_flags::{
+use configuration_and_feature_flags_contracts::services::feature_flags::{
     AttributeStore, FeatureAttributes, FeatureEvaluation, FeatureFlagProvider, FeatureFlagSdk,
     FeatureRegistry, FeatureSource, OverrideLevel, OverrideStore, RefreshFuture, RefreshOutcome,
 };
+use cordis_plugin_sdk::{FiberState, Runtime};
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,

@@ -4,7 +4,7 @@ use crate::{MemoryCandidate, MemoryError, MemorySearchLimits, SqliteMemory};
 use core_contracts::CallContext;
 use std::time::Instant;
 
-pub use core_contracts::memory::MemoryRetrieval;
+pub use context_management_contracts::memory::MemoryRetrieval;
 
 impl MemoryRetrieval for SqliteMemory {
     fn search(

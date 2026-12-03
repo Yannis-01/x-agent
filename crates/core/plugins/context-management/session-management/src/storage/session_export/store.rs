@@ -2,7 +2,7 @@
 
 use super::{conflict, snapshot};
 use crate::storage::{SqliteStore, StorageError, StorageResult};
-use core_contracts::{
+use context_management_contracts::{
     SessionExportAudit, SessionExportError, SessionExportQuery, SessionExportReceipt,
     SessionExportSnapshot, SessionExportStore,
 };

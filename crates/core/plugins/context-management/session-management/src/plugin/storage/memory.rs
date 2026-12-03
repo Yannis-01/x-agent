@@ -1,6 +1,6 @@
 //! 将同一 SQLite 后端绑定到公共存储接口。
 use crate::storage::SqliteStore;
-use core_contracts::memory::*;
+use context_management_contracts::memory::*;
 use std::sync::Arc;
 
 impl MemoryStore for SqliteStore {

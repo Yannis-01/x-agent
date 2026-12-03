@@ -1,5 +1,5 @@
 //! 维护端口的代次接纳与已接纳事务排空。
-use core_contracts::maintenance::*;
+use agent_runtime_contracts::maintenance::*;
 use std::sync::Arc;
 pub(super) struct ManagedMaintenanceStore {
     pub store: crate::storage::SqliteStore,
@@ -45,7 +45,7 @@ impl MaintenanceStore for ManagedMaintenanceStore {
         let _activity = self.gate.enter().ok_or_else(unavailable)?;
         MaintenanceStore::complete_operator_maintenance(&self.store, revision)
     }
-    fn runtime_fault(&self) -> Option<core_contracts::recovery::RuntimeStorageFault> {
+    fn runtime_fault(&self) -> Option<agent_runtime_contracts::recovery::RuntimeStorageFault> {
         MaintenanceStore::runtime_fault(&self.store)
     }
     fn current_utc_timestamp(&self) -> Result<String, MaintenanceStoreError> {

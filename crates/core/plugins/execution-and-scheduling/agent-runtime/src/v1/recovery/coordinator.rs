@@ -2,7 +2,7 @@
 
 use crate::v1::recovery::model::{RecoveryError, RecoveryPlan, StartupState};
 use crate::v1::recovery::plan::build_actions;
-use core_contracts::recovery::{
+use agent_runtime_contracts::recovery::{
     RecoveryReport, RecoveryState, RecoveryStore, RecoveryStoreError, RecoveryTarget,
 };
 

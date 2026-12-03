@@ -5,7 +5,7 @@ use std::{
     path::PathBuf,
 };
 
-use core_contracts::storage::{StorageError, StorageStage};
+use storage_contracts::storage::{StorageError, StorageStage};
 
 use super::{Medium, ResourceKey};
 
@@ -14,6 +14,8 @@ mod unix;
 #[cfg(windows)]
 mod windows;
 
+#[cfg(windows)]
+use std::os::windows::ffi::OsStrExt;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use unix::Directory;
 #[cfg(windows)]
@@ -40,6 +42,9 @@ impl BoundTarget {
             .ok_or_else(|| StorageError::InvalidPath("a parent directory is required".into()))?;
         Directory::validate_name(&name)?;
         let directory = Directory::open(parent)?;
+        // 已存在的目标改用磁盘上的规范名称。同一文件通过别名（例如 NTFS 的
+        // 8.3 短文件名）传入时，资源键与租约文件才能与长文件名归并。
+        let name = directory.long_name(&name)?.unwrap_or(name);
         Ok(Self { directory, name })
     }
 
@@ -53,6 +58,14 @@ impl BoundTarget {
 
     pub(crate) fn validate_parent(&self) -> Result<(), StorageError> {
         self.directory.validate()
+    }
+
+    /// 目标已存在时必须是本目录下的普通文件；尚不存在表示追加时新建。
+    pub(crate) fn validate_jsonl(&self) -> Result<(), StorageError> {
+        match self.directory.check_sqlite_name(&self.name) {
+            Ok(()) | Err(StorageError::FileNotFound) => Ok(()),
+            Err(error) => Err(error),
+        }
     }
 
     pub(crate) fn validate_sqlite(&self) -> Result<(), StorageError> {
@@ -85,8 +98,10 @@ impl BoundTarget {
     }
 
     pub(crate) fn try_writer_lock(&self) -> Result<Option<File>, StorageError> {
-        let mut name = self.name.clone();
-        name.push(".codeagent-jsonl.lock");
+        // 先确认已存在的目标是普通文件，再创建租约；目标是目录等无效目标时
+        // 不会留下旁路文件和已登记的写入器。
+        self.validate_jsonl()?;
+        let name = lease_name(&self.name);
         let file = match self.directory.open_file(&name, Access::CreateNew) {
             Ok(file) => file,
             Err(StorageError::Io { source, .. })
@@ -145,6 +160,28 @@ impl BoundTarget {
     pub(crate) fn sync_namespace(&self) -> io::Result<()> {
         self.directory.sync()
     }
+}
+
+/// 租约文件名有长度上限。目标名加上固定后缀会超出文件系统分量上限时，
+/// 改用由目标名派生的定长名称；不同目标若哈希相同只会互相报占用，不会同时写入。
+fn lease_name(target: &OsStr) -> OsString {
+    const PREFIX: &str = ".codeagent-jsonl-";
+    const SUFFIX: &str = ".lock";
+    #[cfg(windows)]
+    let units: Vec<u8> = target.encode_wide().flat_map(u16::to_le_bytes).collect();
+    #[cfg(not(windows))]
+    let units: Vec<u8> = std::os::unix::ffi::OsStrExt::as_bytes(target).to_vec();
+    if units.len() <= 200 {
+        let mut name = target.to_owned();
+        name.push(SUFFIX);
+        return name;
+    }
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in units {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x100_0000_01b3);
+    }
+    OsString::from(format!("{PREFIX}{hash:016x}{SUFFIX}"))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

@@ -1,7 +1,7 @@
 //! A cancelled caller leaves the lock queue without waiting for the holder.
 
 use super::*;
-use core_contracts::fs::FsErrorCode;
+use fs_contracts::fs::FsErrorCode;
 
 #[test]
 fn the_last_reservation_removes_the_entry_before_its_arc_drops() {

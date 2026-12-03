@@ -55,8 +55,8 @@
 
 | 开发分区 | 开发内容 | 当前目录或入口 | 职责 |
 |---|---|---|---|
-| `crates/core/contracts/` | 公共领域端口与进程内服务 | [core-contracts](../crates/core/contracts/core-contracts/src)、[core-services](../crates/core/contracts/core-services/src)、[core-domain-events](../crates/core/contracts/core-domain-events/src) | 领域类型、端口、Service 与持久事件契约 |
-| `crates/core/wire/` | 对外传输 DTO | [core-wire](../crates/core/wire/core-wire/src) | HTTP、错误与事件传输类型 |
+| `crates/core/contracts/` | Core 专有契约：依赖 Core 自身 crate 或传输运行时的 Service 槽、SDK、CLI 契约、插件清单与 OpenAPI 导出 | [core-runtime-services](../crates/core/contracts/core-runtime-services/src)、[core-sdk](../crates/core/contracts/core-sdk)、[core-plugin-catalog](../crates/core/contracts/core-plugin-catalog/src) | Service 槽、公开协议客户端与逻辑插件清单 |
+| CodeAgentContracts（独立仓） | Agent 核心插件与公共能力的声明 | [core-contracts](https://atomgit.com/rit-cac/CodeAgentContracts/blob/master/crates/core-contracts/src)、[core-domain-events](https://atomgit.com/rit-cac/CodeAgentContracts/blob/master/crates/core-domain-events/src)、[core-wire](https://atomgit.com/rit-cac/CodeAgentContracts/blob/master/crates/core-wire/src) | 领域端口、持久事件语义与公共传输 DTO；Core 以固定标签的 git 依赖引入 |
 | `crates/core/plugins/execution-and-scheduling/` | Agent 执行与后台任务 | [agent-runtime](../crates/core/plugins/execution-and-scheduling/agent-runtime/src)、[background-jobs](../crates/core/plugins/execution-and-scheduling/background-jobs/src) | Agent 循环、应用协调、恢复与任务调度 |
 | `crates/core/plugins/context-management/` | 会话、存储与记忆 | [session-management](../crates/core/plugins/context-management/session-management/src)、[memory-management](../crates/core/plugins/context-management/memory-management/src) | 会话状态、SQLite 持久化及检索 |
 | `crates/core/plugins/model-management/` | 模型实现与服务发布 | [model-providers](../crates/core/plugins/model-management/model-providers/src)、[model-access](../crates/core/plugins/model-management/model-access/src) | 请求编码、响应解码、流处理与 Provider 服务 |
@@ -109,11 +109,11 @@ plugin_id = "tool_execution"
 logical_plugins = ["tool_execution"]
 ```
 
-在已有 L2 内增加模块时沿用其 crate 和元数据。新增已交付 L2 时，同步工作区成员、使用方依赖及 `contracts/core-plugins.json`，通过既有生成脚本更新描述符；公共端口和 Service 放在 `crates/core/contracts/`，传输 DTO 放在 `crates/core/wire/core-wire/`。新增或调整归属后运行目录、描述符和依赖边界门禁。
+在已有 L2 内增加模块时沿用其 crate 和元数据。新增已交付 L2 时，同步工作区成员、使用方依赖及 `contracts/core-plugins.json`，通过既有生成脚本更新描述符；Agent 核心插件与公共能力的端口和 Service 槽放在 CodeAgentContracts 仓对应的 `<名称>-contracts` crate 中（端口在 crate 根模块，Service 槽在 `services` 模块），跨插件共享的基础契约在 `core-contracts`，尚未按单元归位的传输 DTO 在 `core-wire`；业务插件的端口、Service 槽和传输 DTO 放在 `crates/core/contracts/<插件>-contracts/`，例如 `updates-and-operations-contracts`；依赖 Core 自身 crate 或传输运行时的 Service 槽放在 `crates/core/contracts/core-runtime-services/`，其余 Core 专有的端口放在 `crates/core/contracts/`。新增或调整归属后运行目录、描述符和依赖边界门禁。契约仓的 git 依赖通过 SSH 拉取；Cargo 内置的 SSH 无法使用本机密钥时，加上 `--config net.git-fetch-with-cli=true` 让 Cargo 通过 git 命令行拉取。
 
 ### 2.2 当前工具扩展限制
 
-当前公共调用契约中的 [TextOperation](../crates/core/contracts/core-contracts/src/model.rs) 只有 `Uppercase`、`CountCharacters`、`SaveArtifact` 三种操作。[TextToolCatalog](../crates/core/plugins/tools-and-extensions/tool-execution/src/plugin/text_catalog.rs) 为这些操作提供模型描述，生产模型接线见 [wasi_memory.rs](../crates/core/bootstrap/src/service/wasi_memory.rs)。
+当前公共调用契约中的 [TextOperation](https://atomgit.com/rit-cac/CodeAgentContracts/blob/master/crates/core-contracts/src/model.rs) 只有 `Uppercase`、`CountCharacters`、`SaveArtifact` 三种操作。[TextToolCatalog](../crates/core/plugins/tools-and-extensions/tool-execution/src/plugin/text_catalog.rs) 为这些操作提供模型描述，生产模型接线见 [wasi_memory.rs](../crates/core/bootstrap/src/service/wasi_memory.rs)。
 
 普通 `ToolCatalog` 的注册和生命周期测试可以验证目录能力；生产模型使用的固定工具目录和实际执行路由需要另外接入。因此，新增 grep、读文件或 Shell 工具时，需要检查调用契约、模型描述与解码、执行路由、权限及必要的持久记录，不能只增加一个注册项。
 
@@ -133,7 +133,7 @@ Worker 和 WASI 使用应用约定的协议，不能直接调用进程内全部 
 
 ### 3.2 原生插件接入步骤
 
-1. 在所属 L2 的职责模块实现业务和输入校验，跨插件端口与 Service 放在 `crates/core/contracts/`。
+1. 在所属 L2 的职责模块实现业务和输入校验，跨插件端口与 Service 放在 CodeAgentContracts 仓（Agent 核心与公共能力）或 `crates/core/contracts/`（Core 专有）。
 2. 在 `src/plugin.rs` 通过 `cordis-plugin-sdk` 接入，声明依赖、发布服务并登记资源清理。接口写法见[框架插件指南](https://atomgit.com/rit-cac/CodeAgent-Cordis/blob/master/docs/cordis-plugin-guide.md#声明依赖再发布和调用服务)。
 3. 沿用 L2 的描述符与工厂，在 bootstrap 中选择实现，再把发布的服务连接到实际消费者。
 4. 用 `tests/plugin.rs` 验证启动、失败清理、旧引用和排空，用 `tests/contract.rs` 验证逻辑归属。

@@ -37,7 +37,7 @@ impl RunningSelection {
     fn matching_fault(
         &self,
         selection: &PluginAdminStatus,
-    ) -> Option<core_services::worker_host::WorkerFault> {
+    ) -> Option<core_runtime_services::worker_host::WorkerFault> {
         let (pin, fault) = self.unavailable_fault.as_ref()?;
         (selection.active_version.as_deref() == Some(pin.version.as_str())
             && selection.active_package_sha256.as_deref() == Some(pin.package_sha256.as_str()))

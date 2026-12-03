@@ -12,7 +12,7 @@ use axum::{
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use core_contracts::SessionProjectionReader;
+use context_management_contracts::SessionProjectionReader;
 use serde::Deserialize;
 use serde_json::json;
 use std::{

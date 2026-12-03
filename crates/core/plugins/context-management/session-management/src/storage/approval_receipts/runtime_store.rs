@@ -2,13 +2,14 @@
 
 use super::{ApprovalDecisionRecord, SqliteStore, StorageError};
 use crate::storage::SnapshotTrigger;
-use core_contracts::{
+use authorization_and_approval_contracts::{
     ApprovalBindingRecord, ApprovalRenewalCommand, ApprovalRenewalPage, ApprovalRenewalReceipt,
-    DurableTurnTransition, LinkedApprovalState, NewApprovalRequest, PendingRuntimeApproval,
-    PolicyEvaluationAudit, ReadyApproval, RuntimeApprovalActor, RuntimeApprovalBinding,
-    RuntimeApprovalDecision, RuntimeApprovalStore, RuntimeApprovalStoreError,
-    StoredApprovalCheckpoint, VerifyRenewalCandidate,
+    LinkedApprovalState, NewApprovalRequest, PendingRuntimeApproval, PolicyEvaluationAudit,
+    ReadyApproval, RuntimeApprovalActor, RuntimeApprovalBinding, RuntimeApprovalDecision,
+    RuntimeApprovalStore, RuntimeApprovalStoreError, StoredApprovalCheckpoint,
+    VerifyRenewalCandidate,
 };
+use core_contracts::DurableTurnTransition;
 
 impl RuntimeApprovalStore for SqliteStore {
     fn audit_policy_evaluation(

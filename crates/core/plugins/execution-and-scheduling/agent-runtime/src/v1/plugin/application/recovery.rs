@@ -1,7 +1,7 @@
 //! 恢复批次在应用状态的同一临界区提交。
 use crate::v1::application::AppState;
+use agent_runtime_contracts::{application::AppError, recovery::*};
 use cordis_plugin_sdk::GenerationCancellation;
-use core_contracts::{application::AppError, recovery::*};
 use std::sync::{Arc, Mutex};
 
 pub(super) struct ManagedApplicationRecovery {

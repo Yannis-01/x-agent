@@ -1,7 +1,8 @@
 //! Debug handles follow their provider dependency and their own generation.
 use cordis_plugin_sdk::{GenerationCancellation, InjectSpec, Plugin, PluginRunContext, Service};
 use core_contracts::runtime_diagnostics::CoreFiberHealth;
-use core_services::{DebugSessionsService, PluginFrameworkService, RuntimeSnapshotBackend};
+use core_runtime_services::{PluginFrameworkService, RuntimeSnapshotBackend};
+use debug_sessions_contracts::DebugSessionsService;
 use std::{convert::Infallible, sync::Arc};
 pub struct DebugSessionsPlugin;
 struct DebugView {

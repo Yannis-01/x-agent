@@ -12,7 +12,9 @@ mod purge;
 mod view;
 pub use artifacts::SessionArtifact;
 pub(crate) use artifacts::load_for_export;
-pub use core_contracts::{SessionDeletion, SessionDeletionPreview, SessionDeletionReceipt};
+pub use context_management_contracts::{
+    SessionDeletion, SessionDeletionPreview, SessionDeletionReceipt,
+};
 pub use production::SqliteSessionDeletionStore;
 
 impl SqliteStore {

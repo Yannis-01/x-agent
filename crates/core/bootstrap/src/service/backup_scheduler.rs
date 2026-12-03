@@ -12,7 +12,7 @@ use super::{
 use crate::persistence::SNAPSHOT_SCHEMA_VERSION;
 use codeagent_plugin_configuration_and_feature_flags::Backup;
 use codeagent_plugin_session_management::storage::{BackupError, BackupManifest, SqliteStore};
-use core_contracts::{SnapshotCapture, SnapshotCaptureRequest, SnapshotTrigger};
+use context_management_contracts::{SnapshotCapture, SnapshotCaptureRequest, SnapshotTrigger};
 use std::{
     fs,
     fs::File,

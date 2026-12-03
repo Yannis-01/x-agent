@@ -1,7 +1,7 @@
 //! 验证快照阈值、捕获范围和事务失败后的行为。
 
 use super::*;
-use core_contracts::{SnapshotCapture, SnapshotCaptureError, SnapshotCaptureRequest};
+use context_management_contracts::{SnapshotCapture, SnapshotCaptureError, SnapshotCaptureRequest};
 use sha2::{Digest, Sha256};
 
 const NOW: &str = "2026-11-22T00:00:00Z";

@@ -6,14 +6,16 @@ use codeagent_plugin_updates_and_operations::{
     ControlPlugin, Factory, ReleaseQueryConfig, ReleaseQueryPlugin,
 };
 use cordis_plugin_sdk::{PreparedPlugin, Runtime};
-use core_contracts::updates::{DownloadInput, TransferEvent, UpdateError};
-use core_services::{
-    MaintenanceConfig, MaintenanceControl, MaintenanceDrain, MaintenanceEnvironment,
-    MaintenanceFailure, MaintenanceStatus, UpdateFacade, UpdateFacadeService,
+use core_runtime_services::{
+    maintenance::MaintenanceConfig, maintenance::MaintenanceControl, maintenance::MaintenanceDrain,
+    maintenance::MaintenanceEnvironment, maintenance::MaintenanceFailure,
+    maintenance::MaintenanceStatus,
 };
 use futures_util::{StreamExt, future::BoxFuture};
 use std::sync::Arc;
 use tokio::sync::watch;
+use updates_and_operations_contracts::service::{UpdateFacade, UpdateFacadeService};
+use updates_and_operations_contracts::updates::{DownloadInput, TransferEvent, UpdateError};
 struct Environment;
 impl MaintenanceEnvironment for Environment {
     fn begin_drain(&self) -> Result<Option<MaintenanceDrain>, MaintenanceFailure> {
@@ -56,7 +58,7 @@ async fn maintenance_control_uses_real_ports_and_closes_old_write_admission_on_r
     assert!(control.is_active());
     drop(control.admit().unwrap());
     let foreign = agent_runtime_activity::DetachedWrites::default();
-    let command = core_services::MaintenanceCommand {
+    let command = core_runtime_services::maintenance::MaintenanceCommand {
         request_id: "foreign".into(),
         idempotency_key: "foreign".into(),
         expected_revision: 0,
@@ -66,7 +68,7 @@ async fn maintenance_control_uses_real_ports_and_closes_old_write_admission_on_r
         control
             .apply(
                 foreign.admit().unwrap(),
-                core_contracts::maintenance::OperatorMaintenanceAction::Enter,
+                agent_runtime_contracts::maintenance::OperatorMaintenanceAction::Enter,
                 command,
                 "invalid".into()
             )

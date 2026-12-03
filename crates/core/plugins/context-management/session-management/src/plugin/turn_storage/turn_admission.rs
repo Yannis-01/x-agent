@@ -1,9 +1,9 @@
-use core_contracts::{
+use agent_runtime_contracts::{
     TurnAdmissionError, TurnAdmissionPlan, TurnAdmissionReceipt, TurnAdmissionRequest,
     TurnAdmissionStore, TurnAdmissionWrite,
 };
 
-use core_services::base::TurnAdmissionService;
+use agent_runtime_contracts::services::TurnAdmissionService;
 
 use cordis_plugin_sdk::{
     GenerationCancellation, InjectSpec, Plugin, PluginRunContext, ResourceError, Service,

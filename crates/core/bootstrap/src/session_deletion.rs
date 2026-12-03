@@ -10,7 +10,8 @@ use axum::{
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use core_contracts::{SessionDeletion, SessionDeletionError, SessionDeletionStore, SessionId};
+use context_management_contracts::{SessionDeletion, SessionDeletionError, SessionDeletionStore};
+use core_contracts::SessionId;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};

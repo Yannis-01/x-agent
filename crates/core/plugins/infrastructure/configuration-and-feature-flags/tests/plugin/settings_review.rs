@@ -2,12 +2,12 @@ use codeagent_plugin_configuration_and_feature_flags::{
     SettingsPlugin,
     settings::{SettingsEngine, SettingsPaths, WorkspaceBinding},
 };
+use configuration_and_feature_flags_contracts::services::settings_events::ReviewSettingsChange;
+use configuration_and_feature_flags_contracts::settings::*;
 use cordis_plugin_sdk::{
     InjectSpec, Listener, ListenerOptions, Plugin, PluginRunContext, PreparedPlugin, ResourceError,
     Runtime,
 };
-use core_contracts::settings::*;
-use core_services::base::settings_events::ReviewSettingsChange;
 use std::{convert::Infallible, sync::Arc};
 
 struct ReviewPlugin;

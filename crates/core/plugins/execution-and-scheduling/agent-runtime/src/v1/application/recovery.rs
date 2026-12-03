@@ -1,7 +1,7 @@
 //! 在写入应用状态前验证完整的恢复批次。
 
 use crate::v1::application::{AppError, AppState};
-use core_contracts::recovery::{
+use agent_runtime_contracts::recovery::{
     RecoveryAction, RecoveryError, RecoveryPlan, RecoveryTarget, StartupState,
 };
 use core_contracts::{SessionId, TurnId, TurnState};

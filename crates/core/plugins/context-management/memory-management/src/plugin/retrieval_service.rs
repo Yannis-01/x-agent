@@ -16,7 +16,7 @@ struct ManagedRetrieval {
     generation: GenerationCancellation,
 }
 
-pub use core_services::base::MemoryService;
+pub use context_management_contracts::services::MemoryService;
 
 pub fn publish_memory(
     context: &PluginRunContext,

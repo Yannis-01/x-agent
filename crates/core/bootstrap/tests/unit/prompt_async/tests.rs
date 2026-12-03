@@ -1,9 +1,10 @@
 //! `promptAsync` 路由的认证、会话可见性、回执与容量映射测试。
 
 use super::*;
+use agent_runtime_contracts::execution_and_scheduling::*;
+use agent_runtime_contracts::services::execution_and_scheduling::*;
 use codeagent_plugin_agent_runtime::{AgentRuntime, SharedModel};
-use core_contracts::{CancellationToken, KernelMessage, execution_and_scheduling::*};
-use core_services::execution_and_scheduling::*;
+use core_contracts::{CancellationToken, KernelMessage};
 use std::sync::Arc;
 
 const TOKEN: &str = "secret";
@@ -173,19 +174,19 @@ async fn prompt_async_starts_a_loop_and_returns_a_receipt() {
 #[tokio::test]
 async fn prompt_async_rejects_recovery_isolated_sessions() {
     struct RecoveryProjection;
-    impl core_contracts::SessionProjectionReader for RecoveryProjection {
+    impl context_management_contracts::SessionProjectionReader for RecoveryProjection {
         fn session_visible(
             &self,
             _: &str,
             _: Option<&str>,
-        ) -> Result<bool, core_contracts::SessionProjectionError> {
+        ) -> Result<bool, context_management_contracts::SessionProjectionError> {
             Ok(true)
         }
         fn turn_owned(
             &self,
             _: &str,
             _: &str,
-        ) -> Result<bool, core_contracts::SessionProjectionError> {
+        ) -> Result<bool, context_management_contracts::SessionProjectionError> {
             Ok(true)
         }
         fn read_session_projection(
@@ -193,9 +194,11 @@ async fn prompt_async_rejects_recovery_isolated_sessions() {
             session_id: &str,
             _: Option<&str>,
             _: &str,
-        ) -> Result<Option<core_contracts::SessionProjection>, core_contracts::SessionProjectionError>
-        {
-            Ok(Some(core_contracts::SessionProjection {
+        ) -> Result<
+            Option<context_management_contracts::SessionProjection>,
+            context_management_contracts::SessionProjectionError,
+        > {
+            Ok(Some(context_management_contracts::SessionProjection {
                 session_id: session_id.to_owned(),
                 owner_id: "local-user".to_owned(),
                 state: "RecoveryError".to_owned(),
@@ -209,9 +212,11 @@ async fn prompt_async_rejects_recovery_isolated_sessions() {
     }
 
     let mut state = ServerState::with_auth_token(TOKEN);
-    state.bind_session_projection(Arc::new(core_services::SessionProjectionService::new(
-        Arc::new(RecoveryProjection),
-    )));
+    state.bind_session_projection(Arc::new(
+        context_management_contracts::services::SessionProjectionService::new(Arc::new(
+            RecoveryProjection,
+        )),
+    ));
     let response = router(state)
         .oneshot(post("/api/v1/sessions/isolated/promptAsync"))
         .await

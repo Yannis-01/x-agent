@@ -15,11 +15,9 @@
 "futures-util" = "0.3"
 "tracing" = "0.1"
 
-[ "dependencies"."core-services" ]
-"path" = "../../../contracts/core-services"
 
 [ "dependencies"."core-contracts" ]
-"path" = "../../../contracts/core-contracts"
+"workspace" = true
 
 [ "dependencies"."tokio" ]
 "version" = "1"
@@ -33,3 +31,9 @@
 [ "dev-dependencies"."tokio" ]
 "version" = "1"
 "features" = ["macros", "rt-multi-thread", "time"]
+
+[ "dependencies"."core-plugin-catalog" ]
+"path" = "../../../../../crates/core/contracts/core-plugin-catalog"
+
+[ "dependencies"."agent-runtime-contracts" ]
+"workspace" = true

@@ -6,8 +6,9 @@ mod collector;
 
 #[test]
 fn otlp_gate_requires_live_flags_until_the_shutdown_decision_is_frozen() {
-    use core_services::base::feature_flags::{
-        FeatureAttributes, FeatureEvaluation, FeatureFlagBackend, FeatureFlagSdk, FeatureSource,
+    use configuration_and_feature_flags_contracts::{
+        feature_flags::{FeatureAttributes, FeatureEvaluation, FeatureSource},
+        services::feature_flags::{FeatureFlagBackend, FeatureFlagSdk},
     };
     use std::sync::{
         Arc,

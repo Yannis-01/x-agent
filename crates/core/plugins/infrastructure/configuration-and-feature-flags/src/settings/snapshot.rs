@@ -2,7 +2,7 @@ use super::catalog::{FieldCatalog, merge_layer};
 use super::environment::{merge_environment, session_env};
 use super::workspace::Input;
 use super::{Disk, SnapshotEntry, canonical};
-use core_contracts::settings::*;
+use configuration_and_feature_flags_contracts::settings::*;
 use std::collections::BTreeMap;
 
 /// Host-only fields share the snapshot lifetime but never enter the serialized configuration.

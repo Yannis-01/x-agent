@@ -1,7 +1,7 @@
 //! Collect process-wide settings and attributes for feature evaluation.
 
 use super::{FeatureFlagsConfig, attributes};
-use core_services::base::feature_flags::FeatureAttributes;
+use configuration_and_feature_flags_contracts::feature_flags::FeatureAttributes;
 use serde_json::Value;
 use std::{collections::HashMap, env, sync::OnceLock, time::Duration};
 

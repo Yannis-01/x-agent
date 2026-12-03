@@ -1,6 +1,6 @@
+use authorization_and_approval_contracts::services::PolicyService;
 use codeagent_plugin_authorization_and_approval::gateway::{CapabilityGateway, PolicyPlugin};
 use cordis_plugin_sdk::{PreparedPlugin, Runtime};
-use core_services::base::PolicyService;
 use std::sync::{Arc, Mutex};
 
 #[tokio::test]

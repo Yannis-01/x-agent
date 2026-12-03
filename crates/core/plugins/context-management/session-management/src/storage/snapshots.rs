@@ -1,8 +1,8 @@
 //! Session 快照捕获、阈值判定和读写。
 
 use crate::storage::{RecoveryIssue, SnapshotRecord, SqliteStore, StorageError, StorageResult};
-pub use core_contracts::SnapshotTrigger;
-use core_contracts::{
+pub use context_management_contracts::SnapshotTrigger;
+use context_management_contracts::{
     SessionProjection, SessionProjectionError, SessionProjectionReader, SessionProjectionSnapshot,
     SnapshotCapture, SnapshotCaptureError, SnapshotCaptureReceipt, SnapshotCaptureRequest,
 };

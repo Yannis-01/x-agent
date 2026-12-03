@@ -2,8 +2,10 @@ use super::{
     Disk, FileLayer, Record, SettingsEngine, blocking, catalog::FieldCatalog, external::same_disk,
     storage::LockedFile,
 };
-use core_contracts::settings::*;
-use core_services::base::settings_events::{ChangeOrigin, ChangeTarget, SettingsChange};
+use configuration_and_feature_flags_contracts::services::settings_events::{
+    ChangeOrigin, ChangeTarget, SettingsChange,
+};
+use configuration_and_feature_flags_contracts::settings::*;
 use std::{
     sync::Arc,
     time::{Duration, Instant},

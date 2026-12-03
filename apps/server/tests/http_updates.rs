@@ -9,9 +9,8 @@ use axum::{
 };
 use codeagent_plugin_updates_and_operations::ReleaseQueryConfig;
 use core_bootstrap::LocalService;
-use core_services::{AuthenticatedUserProfile, AuthenticatedUserProfilePublisher};
-use core_wire::updates::{
-    CHECK_PATH, CHECK_VERSION_ACCESS_PATH, UpdateCheck, UpdateKind, VersionAccessResponse,
+use identity_and_credentials_contracts::services::{
+    AuthenticatedUserProfile, AuthenticatedUserProfilePublisher,
 };
 use serde_json::{Value, json};
 use std::{
@@ -28,6 +27,9 @@ use tokio::{
     net::{TcpListener, TcpStream},
     sync::{Notify, oneshot},
     time::timeout,
+};
+use updates_and_operations_contracts::wire::{
+    CHECK_PATH, CHECK_VERSION_ACCESS_PATH, UpdateCheck, UpdateKind, VersionAccessResponse,
 };
 
 const TOKEN: &str = "update-operator-fixture";

@@ -209,7 +209,7 @@ class CiBuildParallel(unittest.TestCase):
 
     def test_stale_catalog_preflight_reports_repair_without_changing_output(self):
         self.install_catalog_generator('{"plugins": []}')
-        relative = Path("crates/core/contracts/core-contracts/src/plugin_descriptor.rs")
+        relative = Path("crates/core/contracts/core-plugin-catalog/src/lib.rs")
         target = self.root / relative
         target.parent.mkdir(parents=True)
         for original in (None, b"// old catalog\n"):

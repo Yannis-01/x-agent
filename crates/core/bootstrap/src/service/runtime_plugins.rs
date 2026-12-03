@@ -33,12 +33,13 @@ use codeagent_plugin_sandbox_isolation::worker_host::{WorkerHostPlugin, WorkerHo
 use codeagent_plugin_session_management::storage::{
     SessionDeletionFence, SqliteSessionDeletionStore,
 };
+use configuration_and_feature_flags_contracts::services::feature_flags::FeatureFlagSdk;
 use cordis_rs::Service;
 use core_contracts::PluginId;
-use core_services::base::feature_flags::FeatureFlagSdk;
 use std::{io, path::Path, sync::Arc};
 
 mod file_system;
+mod storage;
 
 pub(super) async fn mount(
     runtime: &mut BuiltinRuntime,
@@ -55,6 +56,7 @@ pub(super) async fn mount(
             .await?;
         state.file_system = Some(file_system::mount(runtime, &snapshot.profile).await?);
     }
+    state.storage_service = Some(storage::mount(runtime).await?);
     let mut config = config_from_process(crate::PRODUCT_VERSION);
     config.provider = feature_flags.provider;
     config.refresh_interval = feature_flags.refresh_interval.or(config.refresh_interval);
@@ -187,6 +189,7 @@ pub(super) fn synchronize_startup(
 }
 
 pub(super) async fn retire(runtime: &mut BuiltinRuntime) -> io::Result<()> {
+    storage::retire(runtime).await?;
     file_system::retire(runtime).await?;
     for name in [
         crate::device_credentials::DeviceCredentials::NAME,

@@ -1,7 +1,7 @@
 //! 安装结构化日志和可选 OTLP 导出。遥测只接收专用埋点的固定字段。
 
 use axum::http::StatusCode;
-use core_services::base::feature_flags::FeatureFlagSdk;
+use configuration_and_feature_flags_contracts::services::feature_flags::FeatureFlagSdk;
 use opentelemetry::{
     KeyValue,
     metrics::{Counter, Histogram, MeterProvider},

@@ -6,12 +6,12 @@ use core_contracts::{
     CallContext, ErrorCategory, ModelAction, ModelChunk, ModelChunkStream, ModelContentBlock,
     ModelFailure, ModelReply, ModelStreamHeader, TextOperation,
 };
-use core_services::base::text_tool_name;
 use futures_util::{StreamExt, stream};
 use http_body_util::{BodyExt, Limited};
 use hyper::body::{Body, Incoming};
 use serde::{Deserialize, de::IgnoredAny};
 use std::{error::Error, time::Instant};
+use tool_execution_contracts::services::text_tool_name;
 
 mod sse;
 

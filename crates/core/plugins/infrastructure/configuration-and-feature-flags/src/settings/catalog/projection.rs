@@ -1,7 +1,7 @@
 use super::document::remove;
 use super::*;
-use core_contracts::settings::FieldDiagnostic;
-use core_contracts::settings::SettingsValue as Value;
+use configuration_and_feature_flags_contracts::settings::FieldDiagnostic;
+use configuration_and_feature_flags_contracts::settings::SettingsValue as Value;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum OwnerView {

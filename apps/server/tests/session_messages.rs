@@ -6,8 +6,9 @@ use axum::{
     http::{Request, StatusCode, header},
 };
 use codeagent_plugin_session_management::storage::SqliteStore;
+use context_management_contracts::{SessionMessageQuery, SessionMessageReader};
 use core_bootstrap::{LocalService, ServerState, device_credentials::TokenScope, router};
-use core_contracts::{SessionMessageQuery, SessionMessageReader, TurnId};
+use core_contracts::TurnId;
 use serde_json::Value;
 use tower::ServiceExt;
 

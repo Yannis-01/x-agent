@@ -45,8 +45,10 @@ impl Components {
     pub fn new() -> serde_json::Result<Self> {
         use core_wire::responses::{
             file::{FileContent, FileNode, FileStatus},
-            mcp::{McpOAuthAuthorizeResponse, McpStatus},
             workspace::Project,
+        };
+        use extension_management_contracts::responses::mcp::{
+            McpOAuthAuthorizeResponse, McpStatus,
         };
         let mut components = Self::default();
         for schema in [

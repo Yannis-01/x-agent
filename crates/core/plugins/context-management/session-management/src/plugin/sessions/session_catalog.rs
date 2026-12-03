@@ -1,6 +1,8 @@
-use core_contracts::{SessionCatalogEntry, SessionCatalogError, SessionCatalogReader};
+use context_management_contracts::{
+    SessionCatalogEntry, SessionCatalogError, SessionCatalogReader,
+};
 
-use core_services::base::SessionCatalogService;
+use context_management_contracts::services::SessionCatalogService;
 
 use cordis_plugin_sdk::{
     GenerationCancellation, InjectSpec, Plugin, PluginRunContext, ResourceError, Service,

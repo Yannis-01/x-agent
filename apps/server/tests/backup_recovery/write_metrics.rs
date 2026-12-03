@@ -1,6 +1,7 @@
 //! 真实服务和回环 OTLP Collector 验证写事务耗时包含 SQLite 写锁等待。
 
-use super::{otlp_fixture::MetricsFixture, *};
+use super::otlp_fixture::MetricsFixture;
+use super::*;
 use opentelemetry_proto::tonic::{common::v1::any_value, metrics::v1::metric::Data};
 use rusqlite::Connection;
 use serde_json::json;

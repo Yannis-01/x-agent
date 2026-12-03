@@ -1,5 +1,5 @@
 use crate::storage::SqliteStore;
-use core_contracts::identity::*;
+use identity_and_credentials_contracts::identity::*;
 use std::sync::Arc;
 pub(super) struct ManagedCredentialStore {
     pub store: SqliteStore,

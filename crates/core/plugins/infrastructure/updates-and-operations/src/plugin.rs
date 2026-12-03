@@ -1,15 +1,15 @@
 //! 人工维护控制器随原生代次发布和退役。
 
 use crate::coordinator::ManagedControl;
-use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, Service};
-use core_contracts::maintenance::{
+use agent_runtime_contracts::maintenance::{
     OperatorMaintenanceAction as Action, OperatorMaintenanceState as State,
 };
-use core_services::base::{
+use context_management_contracts::services::SnapshotCaptureService;
+use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, Service};
+use core_runtime_services::maintenance::{
     MaintenanceCommand as Command, MaintenanceConfig as ControlConfig,
     MaintenanceControl as Control, MaintenanceControlBackend, MaintenanceFailure as Failure,
     MaintenancePermit, MaintenanceStoreService as SqliteStore, MaintenanceWrite,
-    SnapshotCaptureService,
 };
 use futures_util::{FutureExt, future::BoxFuture};
 use std::{convert::Infallible, io, sync::Arc};

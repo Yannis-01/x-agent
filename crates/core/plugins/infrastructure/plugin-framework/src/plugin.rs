@@ -11,7 +11,7 @@ pub struct BuiltinRuntime {
     executor: tokio::runtime::Handle,
     instance_lock: Option<Arc<std::fs::File>>,
     mounted: Vec<(PluginId, Arc<FiberHandle>)>,
-    primitives: Option<Arc<core_services::CorePrimitivesService>>,
+    primitives: Option<Arc<core_runtime_services::CorePrimitivesService>>,
 }
 
 impl Default for BuiltinRuntime {
@@ -32,7 +32,10 @@ impl BuiltinRuntime {
         }
     }
 
-    pub fn bind_primitives(&mut self, primitives: Arc<core_services::CorePrimitivesService>) {
+    pub fn bind_primitives(
+        &mut self,
+        primitives: Arc<core_runtime_services::CorePrimitivesService>,
+    ) {
         self.primitives = Some(primitives);
     }
     pub fn with_instance_lock(mut self, guard: Arc<std::fs::File>) -> Self {
@@ -221,7 +224,7 @@ struct ScopedFramework {
     observer: BuiltinRuntimeObserver,
     generation: cordis_plugin_sdk::GenerationCancellation,
 }
-impl core_services::RuntimeSnapshotBackend for ScopedFramework {
+impl core_runtime_services::RuntimeSnapshotBackend for ScopedFramework {
     fn snapshot(&self) -> Option<BuiltinRuntimeHealth> {
         (!self.generation.is_cancelled()).then(|| self.observer.snapshot())
     }
@@ -232,7 +235,7 @@ impl Plugin for PluginFrameworkPlugin {
     type PrepareError = std::convert::Infallible;
     type ApplyError = cordis_plugin_sdk::ResourceError;
     fn name(&self) -> &str {
-        core_services::PluginFrameworkService::NAME
+        core_runtime_services::PluginFrameworkService::NAME
     }
     fn prepare(&self, source: Self::Config) -> Result<Self::Input, Self::PrepareError> {
         Ok(source)
@@ -245,12 +248,12 @@ impl Plugin for PluginFrameworkPlugin {
         ctx: cordis_plugin_sdk::PluginRunContext,
         observer: &Self::Input,
     ) -> Result<(), Self::ApplyError> {
-        ctx.provide(Arc::new(core_services::PluginFrameworkService::new(
-            ScopedFramework {
+        ctx.provide(Arc::new(
+            core_runtime_services::PluginFrameworkService::new(ScopedFramework {
                 observer: observer.clone(),
                 generation: ctx.cancellation(),
-            },
-        )))?;
+            }),
+        ))?;
         Ok(())
     }
 }

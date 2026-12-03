@@ -1,6 +1,6 @@
 use crate::{Auth, Capability, Contract, RequestType, Response, Schema};
-use core_wire::requests::skill::SkillAddBody;
-use core_wire::responses::skill::SkillAddResponse200;
+use extension_management_contracts::requests::skill::SkillAddBody;
+use extension_management_contracts::responses::skill::SkillAddResponse200;
 
 pub const SKILL_ADD: Contract = Contract {
     id: "skill.add",

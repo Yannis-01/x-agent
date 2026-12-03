@@ -9,8 +9,8 @@ use std::{
 };
 
 use agent_runtime_activity::DetachedWrites;
-use core_contracts::storage::*;
 use rusqlite::Connection;
+use storage_contracts::storage::*;
 use tokio::sync::Semaphore;
 use tokio::sync::watch;
 

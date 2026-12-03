@@ -2,7 +2,7 @@
 
 use super::{Request, archive};
 use axum::body::Bytes;
-use core_contracts::{
+use context_management_contracts::{
     SessionExportAudit, SessionExportError, SessionExportQuery, SessionExportStore,
 };
 use serde_json::{Value, json};

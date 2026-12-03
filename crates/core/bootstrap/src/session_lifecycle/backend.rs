@@ -1,5 +1,5 @@
 pub(crate) use codeagent_plugin_session_management::sessions::SessionLifecyclePlugin;
-pub(crate) use core_services::base::SessionLifecycleService;
+pub(crate) use context_management_contracts::services::SessionLifecycleService;
 // 只把归档与恢复委托给已选的可信代次。
 
 use codeagent_plugin_session_management::storage::SqliteStore;

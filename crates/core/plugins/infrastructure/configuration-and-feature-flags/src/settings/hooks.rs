@@ -1,5 +1,5 @@
 use super::{Input, SettingsEngine};
-use core_contracts::settings::{ConfigRead, SettingsError};
+use configuration_and_feature_flags_contracts::settings::{ConfigRead, SettingsError};
 use std::path::Path;
 
 impl SettingsEngine {

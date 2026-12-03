@@ -1,8 +1,8 @@
 //! 将可信规则插件转换为 Gateway 中只能收紧的约束。
 
 use crate::gateway::{CapabilityGateway, CapabilityRestriction, RiskLevel};
+use authorization_and_approval_contracts::services::PolicyRules;
 use core_contracts::policy_advice::RiskLevel as RuleRisk;
-use core_services::base::PolicyRules;
 
 pub(super) fn tighten(
     gateway: &mut CapabilityGateway,

@@ -7,7 +7,7 @@ use axum::{
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use core_contracts::SessionMessageQuery;
+use context_management_contracts::SessionMessageQuery;
 use serde::Serialize;
 
 mod backend;
