@@ -54,3 +54,6 @@
 
 [ "dependencies"."agent-runtime-contracts" ]
 "workspace" = true
+
+[dependencies.core-wire]
+workspace = true

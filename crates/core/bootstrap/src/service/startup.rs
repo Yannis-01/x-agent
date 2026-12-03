@@ -23,6 +23,7 @@ use codeagent_plugin_configuration_and_feature_flags::{
     settings::{SettingsEngine, SettingsPaths},
 };
 use codeagent_plugin_extension_management::TrustedKeyRing;
+use codeagent_plugin_sdk_integration::plugin::sdk_event_adapter::SdkEventAdapterPlugin;
 use codeagent_plugin_sdk_integration::sse_event_bus::{
     EventBusOptions, SseEventBusConfig, SseEventBusPlugin,
 };
@@ -33,6 +34,7 @@ use configuration_and_feature_flags_contracts::services::SettingsProvider;
 use cordis_rs::{FiberState, Service};
 use core_contracts::PluginId;
 use core_contracts::sse_event::EventService;
+use core_runtime_services::sdk_event_conversion::SdkEventConversionService;
 use sdk_integration_contracts::services::sse_event::SseEventBusService;
 use std::{io, net::SocketAddr, path::Path, sync::Arc};
 
@@ -298,6 +300,9 @@ impl LocalService {
                     crate::events::EventReadPlugin,
                     persistence.clone(),
                 )
+                .await?;
+            runtime
+                .mount_service::<_, SdkEventConversionService>(SdkEventAdapterPlugin, ())
                 .await?;
             // SSE 事件总线与事件读取共用可信持久化；维护模式下保持可用，
             // 业务插件退役不影响事件流的汇聚与分发。
