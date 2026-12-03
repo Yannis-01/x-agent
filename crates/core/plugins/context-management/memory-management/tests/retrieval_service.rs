@@ -5,6 +5,7 @@ use codeagent_plugin_memory_management::{
     SqliteMemory, SqliteMemoryPlugin,
 };
 use codeagent_plugin_session_management::storage::{SqliteStoragePlugin, SqliteStore};
+use cordis_plugin_sdk::sdk::PropertyContextExt as _;
 use cordis_plugin_sdk::{
     InjectSpec, Plugin, PluginRunContext, PreparedPlugin, ResourceError, Runtime,
 };
@@ -104,7 +105,11 @@ async fn retrieval_slot_accepts_replacement_and_withdrawal_rejects_old_calls() {
         .spawn(PreparedPlugin::prepare(TestMemoryPlugin, ("first", calls.clone())).unwrap())
         .await
         .unwrap();
-    let retired = context.lookup_service::<MemoryService>().unwrap();
+    let retired = context
+        .reflect()
+        .get::<MemoryService>(cordis_plugin_sdk::ServiceVisibility::Published)
+        .unwrap()
+        .unwrap();
     let mut no_workspace = call.clone();
     no_workspace.workspace_id = None;
     assert!(matches!(
@@ -116,7 +121,7 @@ async fn retrieval_slot_accepts_replacement_and_withdrawal_rejects_old_calls() {
         "first"
     );
     first.dispose().await.unwrap();
-    assert!(context.lookup_service::<MemoryService>().is_err());
+    assert!(context.get::<MemoryService>().is_err());
     assert!(matches!(
         retired.search(&call, "match", limits),
         Err(MemoryError::Unavailable)
@@ -149,7 +154,11 @@ async fn retrieval_slot_accepts_replacement_and_withdrawal_rejects_old_calls() {
         .spawn(PreparedPlugin::prepare(SqliteMemoryPlugin, ()).unwrap())
         .await
         .unwrap();
-    let replacement = context.lookup_service::<MemoryService>().unwrap();
+    let replacement = context
+        .reflect()
+        .get::<MemoryService>(cordis_plugin_sdk::ServiceVisibility::Published)
+        .unwrap()
+        .unwrap();
     assert_eq!(
         replacement.search(&call, "match", limits).unwrap()[0].reference_id,
         "replacement"

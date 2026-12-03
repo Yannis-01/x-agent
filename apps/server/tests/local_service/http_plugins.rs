@@ -4,6 +4,7 @@ use super::{TOKEN, get, loopback, request};
 use codeagent_plugin_http_server::{
     ApiError, ApiErrorCode, HttpRegistrar, Method, OriginalUri, Path, RequestDirectory, StatusCode,
 };
+use cordis_rs::sdk::PropertyContextExt as _;
 use cordis_rs::{FiberState, InjectSpec, Plugin, PluginRunContext};
 use core_bootstrap::LocalService;
 use core_contracts::PluginId;
@@ -393,7 +394,11 @@ async fn retiring_edge_leaves_an_independent_http_route_on_the_same_listener() {
         .unwrap();
     http.ready().await.unwrap();
     assert_eq!(example.ready().await.unwrap().state, FiberState::Active);
-    let server = ctx.lookup_service::<HttpServerService>().unwrap();
+    let server = ctx
+        .reflect()
+        .get::<HttpServerService>(cordis_rs::ServiceVisibility::Published)
+        .unwrap()
+        .unwrap();
     let addr = server.0.local_addr().unwrap();
     let (registrar, mount) = server.0.registrar().unwrap();
     let webhook = Arc::new(
@@ -413,7 +418,9 @@ async fn retiring_edge_leaves_an_independent_http_route_on_the_same_listener() {
     let edge = ctx.plugin(EdgePlugin, ()).await.unwrap();
     edge.ready().await.unwrap();
     let builtin = ctx
-        .lookup_service::<EdgeService>()
+        .reflect()
+        .get::<EdgeService>(cordis_rs::ServiceVisibility::Published)
+        .unwrap()
         .unwrap()
         .protect(Router::new().route("/edge", get_route(|| async { StatusCode::NO_CONTENT })));
     let router = server.0.clone().with_plugin_routes(builtin);

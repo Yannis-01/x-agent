@@ -2,6 +2,7 @@
 
 use super::*;
 use codeagent_plugin_model_providers::{LoopbackModelPlugin, LoopbackModelProvider};
+use cordis_rs::sdk::PropertyContextExt as _;
 use cordis_rs::{FiberHandle, PreparedPlugin, Runtime};
 
 async fn mounted_provider(tools: Vec<TextOperation>) -> (LoopbackModelService, FiberHandle) {
@@ -14,7 +15,11 @@ async fn mounted_provider(tools: Vec<TextOperation>) -> (LoopbackModelService, F
         .spawn(PreparedPlugin::prepare(LoopbackModelPlugin, provider).unwrap())
         .await
         .unwrap();
-    let service = context.lookup_service::<LoopbackModelService>().unwrap();
+    let service = context
+        .reflect()
+        .get::<LoopbackModelService>(cordis_rs::ServiceVisibility::Published)
+        .unwrap()
+        .unwrap();
     (service.as_ref().clone(), fiber)
 }
 

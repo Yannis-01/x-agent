@@ -2,6 +2,7 @@ use axum::Router;
 use codeagent_plugin_http_server::{
     HttpRegistrar, HttpServerPlugin, HttpServerService, ManagedWebSocketUpgrade, Method,
 };
+use cordis_plugin_sdk::sdk::PropertyContextExt as _;
 use cordis_plugin_sdk::{Plugin, PluginRunContext, Runtime};
 use std::{convert::Infallible, future::pending, io, sync::Arc, time::Duration};
 use tokio::{
@@ -86,7 +87,11 @@ async fn check_upgrade(shutdown: Shutdown) {
         .await
         .unwrap();
     server.ready().await.unwrap();
-    let http = ctx.lookup_service::<HttpServerService>().unwrap();
+    let http = ctx
+        .reflect()
+        .get::<HttpServerService>(cordis_plugin_sdk::ServiceVisibility::Published)
+        .unwrap()
+        .unwrap();
     let addr = http.0.local_addr().unwrap();
     let (registrar, mount) = http.0.registrar().unwrap();
     let started = Arc::new(Notify::new());

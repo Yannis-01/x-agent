@@ -88,7 +88,9 @@ impl SseEventSource for SqliteStore {
                  WHERE w.owner_id=?1 AND (?2 IS NULL OR w.root_path=?2) AND (?3 IS NULL OR s.session_id=?3))",
                 params![owner, directory, session], |row| row.get(0),
             )?;
-            if allowed { if let Some(session) = session { validate_session(connection, session, &mut issues)?; } }
+            if allowed && let Some(session) = session {
+                validate_session(connection, session, &mut issues)?;
+            }
             Ok(allowed)
         });
         finish_integrity(self, result, issues)
