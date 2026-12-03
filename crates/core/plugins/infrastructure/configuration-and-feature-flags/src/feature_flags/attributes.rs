@@ -42,7 +42,21 @@ pub(super) struct Attributes(RwLock<AttributeState>);
 
 struct AttributeState {
     values: FeatureAttributes,
-    collectors: HashMap<String, AttributeCollector>,
+    collectors: HashMap<String, RegisteredCollector>,
+    last_sample: u64,
+}
+
+struct RegisteredCollector {
+    callback: AttributeCollector,
+    updated_at: u64,
+}
+
+impl AttributeState {
+    fn discard_pending_samples(&mut self, key: &str) {
+        if let Some(collector) = self.collectors.get_mut(key) {
+            collector.updated_at = self.last_sample;
+        }
+    }
 }
 
 impl Attributes {
@@ -50,6 +64,7 @@ impl Attributes {
         Self(RwLock::new(AttributeState {
             values,
             collectors: HashMap::new(),
+            last_sample: 0,
         }))
     }
 
@@ -63,48 +78,60 @@ impl Attributes {
     }
 
     pub(super) fn set(&self, key: &str, value: Value) {
-        self.0
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .values
-            .insert(key.into(), value);
+        let mut state = self.0.write().unwrap_or_else(PoisonError::into_inner);
+        state.discard_pending_samples(key);
+        state.values.insert(key.into(), value);
     }
 
     pub(super) fn delete(&self, key: &str) {
-        self.0
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .values
-            .remove(key);
+        let mut state = self.0.write().unwrap_or_else(PoisonError::into_inner);
+        state.discard_pending_samples(key);
+        state.values.remove(key);
     }
 
-    pub(super) fn register(&self, key: &str, collector: AttributeCollector) {
-        self.0
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .collectors
-            .insert(key.into(), collector);
+    pub(super) fn register(&self, key: &str, callback: AttributeCollector) {
+        let previous = {
+            let mut state = self.0.write().unwrap_or_else(PoisonError::into_inner);
+            let updated_at = state.last_sample;
+            state.collectors.insert(
+                key.into(),
+                RegisteredCollector {
+                    callback,
+                    updated_at,
+                },
+            )
+        };
+        drop(previous);
     }
 
     pub(super) fn unregister(&self, key: &str) {
-        self.0
+        let previous = self
+            .0
             .write()
             .unwrap_or_else(PoisonError::into_inner)
             .collectors
             .remove(key);
+        drop(previous);
     }
 
     pub(super) fn collect(&self) -> FeatureAttributes {
-        let collectors = {
-            let state = self.0.read().unwrap_or_else(PoisonError::into_inner);
+        let (sample, collectors) = {
+            let mut state = self.0.write().unwrap_or_else(PoisonError::into_inner);
             if state.collectors.is_empty() {
                 return state.values.clone();
             }
-            state.collectors.clone()
+            // Order collection rounds before any callback can block or reenter.
+            state.last_sample = state.last_sample.saturating_add(1);
+            let collectors: Vec<_> = state
+                .collectors
+                .iter()
+                .map(|(key, collector)| (key.clone(), collector.callback.clone()))
+                .collect();
+            (state.last_sample, collectors)
         };
-        // A collector may read or change the table. Run it without either lock.
+        // Run callbacks unlocked and keep their owners alive until after writeback.
         let samples: Vec<_> = collectors
-            .into_iter()
+            .iter()
             .filter_map(|(key, collector)| {
                 let value = catch_unwind(AssertUnwindSafe(collector.as_ref()))
                     .ok()
@@ -114,12 +141,12 @@ impl Attributes {
             .collect();
         let mut state = self.0.write().unwrap_or_else(PoisonError::into_inner);
         for (key, collector, value) in samples {
-            if state
-                .collectors
-                .get(&key)
-                .is_some_and(|registered| Arc::ptr_eq(registered, &collector))
+            if let Some(registered) = state.collectors.get_mut(key)
+                && sample > registered.updated_at
+                && Arc::ptr_eq(&registered.callback, collector)
             {
-                state.values.insert(key, value);
+                registered.updated_at = sample;
+                state.values.insert(key.clone(), value);
             }
         }
         state.values.clone()
