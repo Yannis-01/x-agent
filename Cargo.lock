@@ -1581,6 +1581,7 @@ dependencies = [
  "core-wire",
  "debug-sessions-contracts",
  "ed25519-dalek",
+ "extension-management-contracts",
  "external-wire",
  "form_urlencoded",
  "fs-contracts",
@@ -1726,6 +1727,7 @@ dependencies = [
  "core-contracts",
  "core-wire",
  "ed25519-dalek",
+ "extension-management-contracts",
  "futures-util",
  "getrandom 0.4.3",
  "http",
@@ -1737,7 +1739,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
- "skill-command-contracts",
  "tempfile",
  "thiserror",
  "tokio",
@@ -4743,8 +4744,6 @@ version = "0.1.0"
 dependencies = [
  "cordis-rs",
  "core-contracts",
- "serde",
- "serde_json",
  "thiserror",
 ]
 

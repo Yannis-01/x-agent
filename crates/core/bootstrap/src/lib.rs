@@ -190,24 +190,25 @@ fn router_with_transport(
         )
         .route("/api/v1/capabilities", get(get_capabilities))
         .route("/api/v1/plugins", get(plugin_inventory::list_plugins))
-        // Skills, prompt commands and the slash-command registry (business plugins).
-        .route("/api/v1/slash-commands", get(slash_commands::list_commands))
+        // Skills, prompt commands and the slash-command registry. Paths follow the
+        // OpenAPI contracts in core-openapi (singular resource, id in query/body).
+        .route("/api/v1/skill", get(skills::list))
+        .route("/api/v1/skill/exists", get(skills::exists))
+        .route("/api/v1/skill/detail", get(skills::detail))
+        .route("/api/v1/skill/enable", post(skills::enable))
+        .route("/api/v1/skill/disable", post(skills::disable))
+        .route("/api/v1/skill", delete(skills::delete))
+        .route("/api/v1/skill/validate", post(skills::validate))
+        .route("/api/v1/command", get(commands::list))
+        .route("/api/v1/command/all", get(commands::list_all))
         .route(
-            "/api/v1/slash-commands/execute",
-            post(slash_commands::execute_command),
-        )
-        .route("/api/v1/skills", get(skills::list))
-        .route("/api/v1/skills/validate", post(skills::validate))
-        .route("/api/v1/skills/{name}", delete(skills::delete))
-        .route("/api/v1/skills/{name}/exists", get(skills::exists))
-        .route("/api/v1/skills/{name}/enable", post(skills::enable))
-        .route("/api/v1/skills/{name}/disable", post(skills::disable))
-        .route("/api/v1/skills/{name}/detail", get(skills::detail))
-        .route("/api/v1/commands", get(commands::list))
-        .route("/api/v1/commands/all", get(commands::list_all))
-        .route(
-            "/api/v1/commands/{name}",
+            "/api/v1/command/{name}",
             get(commands::detail).delete(commands::delete),
+        )
+        .route("/api/v1/slash-command", get(slash_commands::list_commands))
+        .route(
+            "/api/v1/slash-command/execute",
+            post(slash_commands::execute_command),
         )
         .merge(plugin_admin::routes())
         .route(

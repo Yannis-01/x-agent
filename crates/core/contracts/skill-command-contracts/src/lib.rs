@@ -18,7 +18,6 @@ pub mod extensions;
 pub mod extensions_services;
 pub mod slash_command;
 pub mod slash_command_services;
-pub mod wire;
 
 pub use extensions::*;
 pub use extensions_services::*;

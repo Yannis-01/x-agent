@@ -3,6 +3,7 @@
 mod branches;
 mod credentials;
 mod diagnostics;
+mod extensions;
 mod manual_backup;
 mod manual_health;
 mod model_selection;
@@ -23,6 +24,12 @@ pub use updates::UpdateStream;
 pub use branches::{BranchId, CreateBranch, SessionBranch};
 pub use diagnostics::{
     DiagnosticsExportCommand, DiagnosticsExportConfirmation, DiagnosticsExportReceipt,
+};
+pub use extensions::{
+    CommandAllResponse, CommandRemoveResponse, SkillDetail, SkillDisableRequest,
+    SkillDisableResponse, SkillEnableRequest, SkillEnableRequestState, SkillEnableResponse,
+    SkillExistsResponse, SkillInfo, SkillRemoveRequest, SkillRemoveResponse, SkillValidateRequest,
+    SkillValidateResponse, SlashCommandExecuteBody, SlashCommandExecuteResponse, SlashCommandInfo,
 };
 pub use manual_backup::{BackupCommand, BackupConfirmation, BackupReport};
 pub use manual_health::{
@@ -329,136 +336,6 @@ impl Client {
             reset_projection: true,
             subscription,
         })
-    }
-
-    /// List the slash commands currently contributed by mounted plugins.
-    pub async fn list_slash_commands(
-        &self,
-    ) -> Result<skill_command_contracts::wire::SlashCommandListResponse, ClientError> {
-        self.transport
-            .json(Method::GET, "/api/v1/slash-commands", None)
-            .await
-    }
-
-    /// Execute a raw `/name args` line through the server-side registry.
-    /// The result is shown to the user and is never sent to the model.
-    pub async fn execute_slash_command(
-        &self,
-        line: &str,
-        session_id: Option<&str>,
-    ) -> Result<skill_command_contracts::wire::SlashCommandExecuteResponse, ClientError> {
-        let body = skill_command_contracts::wire::SlashCommandExecuteRequest {
-            line: line.to_owned(),
-            session_id: session_id.map(str::to_owned),
-        };
-        self.transport
-            .json(
-                Method::POST,
-                "/api/v1/slash-commands/execute",
-                Some(json!(body)),
-            )
-            .await
-    }
-    // ----- Skills (Agent-extension design; install is out of scope) -----
-
-    pub async fn list_skills(
-        &self,
-    ) -> Result<skill_command_contracts::wire::SkillListResponse, ClientError> {
-        self.transport
-            .json(Method::GET, "/api/v1/skills", None)
-            .await
-    }
-
-    pub async fn skill_exists(
-        &self,
-        name: &str,
-    ) -> Result<skill_command_contracts::wire::SkillExistsResponse, ClientError> {
-        let path = format!("/api/v1/skills/{}/exists", encode(name));
-        self.transport.json(Method::GET, &path, None).await
-    }
-
-    pub async fn skill_detail(
-        &self,
-        name: &str,
-    ) -> Result<skill_command_contracts::wire::SkillDetailResponse, ClientError> {
-        let path = format!("/api/v1/skills/{}/detail", encode(name));
-        self.transport.json(Method::GET, &path, None).await
-    }
-
-    pub async fn enable_skill(
-        &self,
-        name: &str,
-        state: Option<&str>,
-    ) -> Result<skill_command_contracts::wire::SkillStateResponse, ClientError> {
-        let path = format!("/api/v1/skills/{}/enable", encode(name));
-        let body = skill_command_contracts::wire::SkillEnableRequest {
-            state: state.map(str::to_owned),
-        };
-        self.transport
-            .json(Method::POST, &path, Some(json!(body)))
-            .await
-    }
-
-    pub async fn disable_skill(
-        &self,
-        name: &str,
-    ) -> Result<skill_command_contracts::wire::SkillStateResponse, ClientError> {
-        let path = format!("/api/v1/skills/{}/disable", encode(name));
-        self.transport.json(Method::POST, &path, None).await
-    }
-
-    pub async fn delete_skill(
-        &self,
-        name: &str,
-    ) -> Result<skill_command_contracts::wire::DeleteReceipt, ClientError> {
-        let path = format!("/api/v1/skills/{}", encode(name));
-        self.transport.json(Method::DELETE, &path, None).await
-    }
-
-    pub async fn validate_skill(
-        &self,
-        path: &str,
-    ) -> Result<skill_command_contracts::wire::SkillValidateResponse, ClientError> {
-        let body = skill_command_contracts::wire::SkillValidateRequest {
-            path: path.to_owned(),
-        };
-        self.transport
-            .json(Method::POST, "/api/v1/skills/validate", Some(json!(body)))
-            .await
-    }
-
-    // ----- Prompt-command assets (install is out of scope) -----
-
-    pub async fn list_commands(
-        &self,
-    ) -> Result<skill_command_contracts::wire::CommandListResponse, ClientError> {
-        self.transport
-            .json(Method::GET, "/api/v1/commands", None)
-            .await
-    }
-
-    pub async fn list_all_commands(
-        &self,
-    ) -> Result<skill_command_contracts::wire::CommandAllResponse, ClientError> {
-        self.transport
-            .json(Method::GET, "/api/v1/commands/all", None)
-            .await
-    }
-
-    pub async fn command_detail(
-        &self,
-        name: &str,
-    ) -> Result<skill_command_contracts::wire::CommandView, ClientError> {
-        let path = format!("/api/v1/commands/{}", encode(name));
-        self.transport.json(Method::GET, &path, None).await
-    }
-
-    pub async fn delete_command(
-        &self,
-        name: &str,
-    ) -> Result<skill_command_contracts::wire::DeleteReceipt, ClientError> {
-        let path = format!("/api/v1/commands/{}", encode(name));
-        self.transport.json(Method::DELETE, &path, None).await
     }
 
     /// 释放 SDK 的控制连接；独立订阅由其持有者关闭。

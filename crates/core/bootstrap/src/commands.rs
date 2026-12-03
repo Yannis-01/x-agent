@@ -1,24 +1,26 @@
-//! HTTP boundary for prompt-command assets, following the detailed design.
+//! HTTP boundary for prompt-command assets, aligned with the OpenAPI contracts
+//! in `core-openapi/src/v1/command`:
 //!
-//! Endpoints (install is intentionally out of scope in this delivery):
-//!   GET    /api/v1/commands
-//!   GET    /api/v1/commands/{name}
-//!   DELETE /api/v1/commands/{name}
-//!   GET    /api/v1/commands/all
+//!   GET    /api/v1/command          list installed commands
+//!   GET    /api/v1/command/all      installed + marketplace (marketplace empty for now)
+//!   GET    /api/v1/command/{name}   one command's metadata
+//!   DELETE /api/v1/command/{name}   remove the backing file
 //!
-//! Handlers only translate between wire DTOs and the catalogue service.
+//! `name` may use the `namespace:command` form for nested assets.
 
 use crate::models::{ErrorResponse, RequestIdentity, ServerState};
 use axum::{
     Json,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
-use skill_command_contracts::ExtensionError;
-use skill_command_contracts::wire::{
-    CommandAllResponse, CommandListResponse, CommandView, DeleteReceipt,
+use core_wire::requests::command::CommandListQuery;
+use core_wire::responses::command::{
+    CommandInfo, CommandInfoScope, CommandInfoSource, CommandInfoType,
 };
+use extension_management_contracts::extensions::{CommandAllResponse, CommandRemoveResponse};
+use skill_command_contracts::{CommandCatalogService, ExtensionError, ExtensionScope};
 
 fn unavailable() -> Response {
     (
@@ -30,6 +32,23 @@ fn unavailable() -> Response {
         )),
     )
         .into_response()
+}
+
+fn unauthorized() -> Response {
+    (
+        StatusCode::UNAUTHORIZED,
+        Json(ErrorResponse::new(
+            "permission_denied",
+            "Bearer token required",
+            false,
+        )),
+    )
+        .into_response()
+}
+
+/// Read endpoints accept a read-scoped token.
+fn require_read(state: &ServerState, headers: &HeaderMap) -> Option<RequestIdentity> {
+    state.identify(headers, crate::device_credentials::TokenScope::Read)
 }
 
 fn extension_error(error: ExtensionError) -> Response {
@@ -47,39 +66,37 @@ fn extension_error(error: ExtensionError) -> Response {
         .into_response()
 }
 
-fn unauthorized() -> Response {
-    (
-        StatusCode::UNAUTHORIZED,
-        Json(ErrorResponse::new(
-            "permission_denied",
-            "Bearer token required",
-            false,
-        )),
-    )
-        .into_response()
-}
-
-fn require_read(state: &ServerState, headers: &HeaderMap) -> Option<RequestIdentity> {
-    state.identify(headers, crate::device_credentials::TokenScope::Read)
-}
-
-fn view(command: skill_command_contracts::CommandSummary) -> CommandView {
-    CommandView {
-        name: command.name,
-        description: command.description,
-        scope: match command.scope {
-            skill_command_contracts::ExtensionScope::User => {
-                skill_command_contracts::wire::ExtensionScopeView::User
-            }
-            skill_command_contracts::ExtensionScope::Project => {
-                skill_command_contracts::wire::ExtensionScopeView::Project
-            }
-        },
-        path: command.path,
+fn scope_of(scope: ExtensionScope) -> CommandInfoScope {
+    match scope {
+        ExtensionScope::User => CommandInfoScope::Global,
+        ExtensionScope::Project => CommandInfoScope::Project,
     }
 }
 
-pub(crate) async fn list(State(state): State<ServerState>, headers: HeaderMap) -> Response {
+/// File-backed `.md` assets are prompt commands.
+fn info(name: &str, description: &str, scope: ExtensionScope, path: &str) -> CommandInfo {
+    CommandInfo {
+        name: name.to_owned(),
+        id: Some(name.to_owned()),
+        description: Some(description.to_owned()),
+        agent: None,
+        model: None,
+        source: Some(CommandInfoSource::Command),
+        field_type: Some(CommandInfoType::Prompt),
+        template: None,
+        scope: Some(scope_of(scope)),
+        subtask: None,
+        location: Some(path.to_owned()),
+        version: None,
+        hints: Vec::new(),
+    }
+}
+
+pub(crate) async fn list(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Query(_query): Query<CommandListQuery>,
+) -> Response {
     if require_read(&state, &headers).is_none() {
         return unauthorized();
     }
@@ -90,10 +107,11 @@ pub(crate) async fn list(State(state): State<ServerState>, headers: HeaderMap) -
         Ok(value) => value,
         Err(error) => return extension_error(error),
     };
-    Json(CommandListResponse {
-        commands: commands.into_iter().map(view).collect(),
-    })
-    .into_response()
+    let items: Vec<CommandInfo> = commands
+        .iter()
+        .map(|c| info(&c.name, &c.description, c.scope, &c.path))
+        .collect();
+    Json(items).into_response()
 }
 
 pub(crate) async fn list_all(State(state): State<ServerState>, headers: HeaderMap) -> Response {
@@ -107,8 +125,12 @@ pub(crate) async fn list_all(State(state): State<ServerState>, headers: HeaderMa
         Ok(value) => value,
         Err(error) => return extension_error(error),
     };
+    let items: Vec<CommandInfo> = commands
+        .iter()
+        .map(|c| info(&c.name, &c.description, c.scope, &c.path))
+        .collect();
     Json(CommandAllResponse {
-        commands: commands.into_iter().map(view).collect(),
+        commands: items,
         market_commands: Vec::new(),
     })
     .into_response()
@@ -125,13 +147,18 @@ pub(crate) async fn detail(
     let Some(service) = state.managed_commands.clone() else {
         return unavailable();
     };
-    // The design returns CommandSpec (metadata); the body is available through
-    // `load` and is not part of the public detail view.
+    // The design returns metadata only; the body is loaded when the command runs.
     let command = match service.get(&name) {
         Ok(value) => value,
         Err(error) => return extension_error(error),
     };
-    Json(view(command.summary)).into_response()
+    Json(info(
+        &command.summary.name,
+        &command.summary.description,
+        command.summary.scope,
+        &command.summary.path,
+    ))
+    .into_response()
 }
 
 pub(crate) async fn delete(
@@ -155,10 +182,16 @@ pub(crate) async fn delete(
     };
     let path = std::path::Path::new(&command.summary.path);
     match std::fs::remove_file(path) {
-        Ok(()) => Json(DeleteReceipt { success: true }).into_response(),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            Json(DeleteReceipt { success: true }).into_response()
-        }
+        Ok(()) => Json(CommandRemoveResponse {
+            success: true,
+            message: format!("command {name} removed"),
+        })
+        .into_response(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Json(CommandRemoveResponse {
+            success: true,
+            message: format!("command {name} removed"),
+        })
+        .into_response(),
         Err(error) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(ErrorResponse::new("internal", error.to_string(), false)),

@@ -348,3 +348,6 @@ workspace = true
 
 [ "dependencies"."codeagent-extension-assets" ]
 path = "../../common/extension-assets"
+
+[ "dependencies"."extension-management-contracts" ]
+workspace = true

@@ -85,16 +85,14 @@ async fn every_skill_command_and_slash_endpoint_is_reachable_over_tcp() {
 
     // (method, path, expected status with a valid token)
     let cases = [
-        ("GET", "/api/v1/skills", 200),
-        ("GET", "/api/v1/commands", 200),
-        ("GET", "/api/v1/commands/all", 200),
-        ("GET", "/api/v1/slash-commands", 200),
-        ("GET", "/api/v1/skills/does-not-exist/exists", 200),
-        ("GET", "/api/v1/skills/does-not-exist/detail", 404),
-        ("GET", "/api/v1/commands/does-not-exist", 404),
-        ("DELETE", "/api/v1/skills/does-not-exist", 404),
-        ("DELETE", "/api/v1/commands/does-not-exist", 404),
-        ("POST", "/api/v1/skills/does-not-exist/disable", 404),
+        ("GET", "/api/v1/skill", 200),
+        ("GET", "/api/v1/command", 200),
+        ("GET", "/api/v1/command/all", 200),
+        ("GET", "/api/v1/slash-command", 200),
+        ("GET", "/api/v1/skill/exists?id=does-not-exist", 200),
+        ("GET", "/api/v1/skill/detail?id=does-not-exist", 404),
+        ("GET", "/api/v1/command/does-not-exist", 404),
+        ("DELETE", "/api/v1/command/does-not-exist", 404),
     ];
     for (method, path, want) in cases {
         let (status, body) = request(address, method, path, Some(LAUNCHER), None).await;
@@ -102,41 +100,41 @@ async fn every_skill_command_and_slash_endpoint_is_reachable_over_tcp() {
     }
 
     // Response envelopes match the wire DTOs.
-    let (_, skills) = request(address, "GET", "/api/v1/skills", Some(LAUNCHER), None).await;
-    assert!(skills["skills"].is_array(), "{skills}");
-    for s in skills["skills"].as_array().unwrap() {
-        asset_shape(s, &["name", "description", "scope", "enabled", "path"]);
+    let (_, skills) = request(address, "GET", "/api/v1/skill", Some(LAUNCHER), None).await;
+    assert!(skills.is_array(), "{skills}");
+    for s in skills.as_array().unwrap() {
+        asset_shape(s, &["name", "description", "scope", "enabled", "location"]);
         assert!(
             s["scope"] == "user" || s["scope"] == "project",
             "scope must be user|project: {s}"
         );
     }
-    let (_, commands) = request(address, "GET", "/api/v1/commands", Some(LAUNCHER), None).await;
-    assert!(commands["commands"].is_array());
-    for c in commands["commands"].as_array().unwrap() {
-        asset_shape(c, &["name", "description", "scope", "path"]);
+    let (_, commands) = request(address, "GET", "/api/v1/command", Some(LAUNCHER), None).await;
+    assert!(commands.is_array());
+    for c in commands.as_array().unwrap() {
+        asset_shape(c, &["name", "description", "scope", "location"]);
     }
     let (_, slash) = request(
         address,
         "GET",
-        "/api/v1/slash-commands",
+        "/api/v1/slash-command",
         Some(LAUNCHER),
         None,
     )
     .await;
-    assert!(slash["commands"].is_array());
-    for c in slash["commands"].as_array().unwrap() {
+    assert!(slash.is_array());
+    for c in slash.as_array().unwrap() {
         asset_shape(c, &["name", "description", "aliases"]);
     }
     // Every discovered skill is also a slash command: that is the `/<name>` contract.
-    let skill_names: Vec<&str> = skills["skills"]
+    let skill_names: Vec<&str> = skills
         .as_array()
         .unwrap()
         .iter()
         .filter(|s| s["enabled"] == true)
         .map(|s| s["name"].as_str().unwrap())
         .collect();
-    let slash_names: Vec<&str> = slash["commands"]
+    let slash_names: Vec<&str> = slash
         .as_array()
         .unwrap()
         .iter()
@@ -156,12 +154,11 @@ async fn every_skill_command_and_slash_endpoint_is_reachable_over_tcp() {
 async fn every_endpoint_rejects_a_missing_or_wrong_token_over_tcp() {
     let (address, _directory, serve) = start().await;
     let protected = [
-        ("GET", "/api/v1/skills"),
-        ("GET", "/api/v1/commands"),
-        ("GET", "/api/v1/slash-commands"),
-        ("POST", "/api/v1/slash-commands/execute"),
-        ("POST", "/api/v1/skills/validate"),
-        ("DELETE", "/api/v1/skills/x"),
+        ("GET", "/api/v1/skill"),
+        ("GET", "/api/v1/command"),
+        ("GET", "/api/v1/slash-command"),
+        ("POST", "/api/v1/slash-command/execute"),
+        ("POST", "/api/v1/skill/validate"),
     ];
     for (method, path) in protected {
         let (status, _) = request(address, method, path, None, Some(&serde_json::json!({}))).await;
@@ -187,7 +184,7 @@ async fn slash_execute_round_trips_json_over_tcp() {
     let (status, body) = request(
         address,
         "POST",
-        "/api/v1/slash-commands/execute",
+        "/api/v1/slash-command/execute",
         Some(LAUNCHER),
         Some(&serde_json::json!({ "line": "/definitely-not-registered" })),
     )
@@ -199,7 +196,7 @@ async fn slash_execute_round_trips_json_over_tcp() {
     let (status, body) = request(
         address,
         "POST",
-        "/api/v1/slash-commands/execute",
+        "/api/v1/slash-command/execute",
         Some(LAUNCHER),
         Some(&serde_json::json!({ "line": "no-leading-slash" })),
     )
@@ -211,14 +208,14 @@ async fn slash_execute_round_trips_json_over_tcp() {
     let (status, body) = request(
         address,
         "POST",
-        "/api/v1/skills/validate",
+        "/api/v1/skill/validate",
         Some(LAUNCHER),
-        Some(&serde_json::json!({ "path": "Z:/definitely/missing/skill.md" })),
+        Some(&serde_json::json!({ "filePath": "Z:/definitely/missing/skill.md" })),
     )
     .await;
     assert_eq!(status, 200, "{body}");
-    assert_eq!(body["report"]["valid"], false);
-    assert!(body["report"]["issues"].is_array());
+    assert_eq!(body["valid"], false);
+    assert!(body["errors"].is_array());
 
     serve.abort();
 }
@@ -226,8 +223,8 @@ async fn slash_execute_round_trips_json_over_tcp() {
 #[tokio::test]
 async fn enable_and_disable_persist_through_the_real_data_directory() {
     let (address, directory, serve) = start().await;
-    let (_, skills) = request(address, "GET", "/api/v1/skills", Some(LAUNCHER), None).await;
-    let Some(skill) = skills["skills"]
+    let (_, skills) = request(address, "GET", "/api/v1/skill", Some(LAUNCHER), None).await;
+    let Some(skill) = skills
         .as_array()
         .unwrap()
         .iter()
@@ -239,9 +236,9 @@ async fn enable_and_disable_persist_through_the_real_data_directory() {
         let (status, _) = request(
             address,
             "POST",
-            "/api/v1/skills/none/disable",
+            "/api/v1/skill/disable",
             Some(LAUNCHER),
-            None,
+            Some(&serde_json::json!({ "id": "none" })),
         )
         .await;
         assert_eq!(status, 404);
@@ -253,13 +250,13 @@ async fn enable_and_disable_persist_through_the_real_data_directory() {
     let (status, body) = request(
         address,
         "POST",
-        &format!("/api/v1/skills/{name}/disable"),
+        "/api/v1/skill/disable",
         Some(LAUNCHER),
-        None,
+        Some(&serde_json::json!({ "id": name })),
     )
     .await;
     assert_eq!(status, 200, "{body}");
-    assert_eq!(body["skill"]["enabled"], false);
+    assert_eq!(body["success"], true);
 
     // The state file exists in the service's own data directory.
     let state = std::fs::read_to_string(directory.path().join("extensions/skills.json")).unwrap();
@@ -272,9 +269,9 @@ async fn enable_and_disable_persist_through_the_real_data_directory() {
     let (status, _) = request(
         address,
         "POST",
-        &format!("/api/v1/skills/{name}/enable"),
+        "/api/v1/skill/enable",
         Some(LAUNCHER),
-        None,
+        Some(&serde_json::json!({ "id": name })),
     )
     .await;
     assert_eq!(status, 200);

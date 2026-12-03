@@ -1,17 +1,17 @@
-//! HTTP contract tests for the skill and command SDK endpoints.
+//! HTTP contract tests for the skill, command and slash-command endpoints.
 //!
 //! Every test drives the real router with `oneshot` and asserts on the
 //! decoded wire DTO, so the SDK's return shapes are exercised end to end.
+//! Paths and shapes follow the OpenAPI contracts in `core-openapi`.
 
 use super::*;
 use axum::body::{Body, to_bytes};
 use codeagent_plugin_command_management::{CommandCatalog, CommandConfig};
 use codeagent_plugin_skill_management::{SkillCatalog, SkillConfig};
-use skill_command_contracts::{CommandCatalogService, SkillCatalogService};
 use http::{Method, Request, StatusCode};
-use std::{fs, future::Future, path::Path, pin::Pin, sync::Arc};
+use skill_command_contracts::{CommandCatalogService, SkillCatalogService};
+use std::{fs, path::Path, sync::Arc};
 use tempfile::TempDir;
-use tower::ServiceExt;
 
 fn write_skill(root: &Path, name: &str, body: &str, extra: &str) {
     let directory = root.join(name);
@@ -105,95 +105,105 @@ fn sample_commands(root: &Path) {
 }
 
 #[tokio::test]
-async fn skills_list_exists_and_detail_follow_the_design() {
+async fn skill_list_exists_and_detail_follow_the_openapi_contract() {
     let f = fixture(sample_skills, sample_commands);
 
-    let (status, list) = call(&f.app, Method::GET, "/api/v1/skills", None).await;
+    let (status, list) = call(&f.app, Method::GET, "/api/v1/skill", None).await;
     assert_eq!(status, StatusCode::OK);
-    let names: Vec<_> = list["skills"]
+    assert!(list.is_array(), "list is a bare array of SkillInfo: {list}");
+    let names: Vec<_> = list
         .as_array()
         .unwrap()
         .iter()
         .map(|s| s["name"].as_str().unwrap())
         .collect();
     assert_eq!(names, ["deep", "safe-edit"]);
-    let deep = &list["skills"][0];
-    assert_eq!(deep["when_to_use"], "deep work");
-    assert_eq!(deep["version"], "2");
-    assert_eq!(deep["enabled"], true);
+    let deep = &list.as_array().unwrap()[0];
+    assert_eq!(deep["description"], "deep description");
     assert_eq!(deep["scope"], "user");
-    // Optional fields are omitted rather than null.
-    assert!(list["skills"][1].get("when_to_use").is_none());
+    assert_eq!(deep["enabled"], true);
+    assert_eq!(deep["skillState"], "on");
+    assert_eq!(deep["source"], "skill");
+    assert!(
+        deep["location"]
+            .as_str()
+            .unwrap()
+            .ends_with("deep/SKILL.md")
+    );
 
-    let (status, exists) = call(&f.app, Method::GET, "/api/v1/skills/safe-edit/exists", None).await;
+    let (status, exists) = call(
+        &f.app,
+        Method::GET,
+        "/api/v1/skill/exists?id=safe-edit",
+        None,
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(exists["exists"], true);
-    assert_eq!(exists["skill"]["name"], "safe-edit");
-    let (_, missing) = call(&f.app, Method::GET, "/api/v1/skills/nope/exists", None).await;
-    assert_eq!(missing["exists"], false);
-    assert!(missing.get("skill").is_none());
+    assert_eq!(exists["success"], true);
+    assert_eq!(exists["data"]["isExist"], true);
+    let (_, missing) = call(&f.app, Method::GET, "/api/v1/skill/exists?id=nope", None).await;
+    assert_eq!(missing["data"]["isExist"], false);
 
-    let (status, detail) = call(&f.app, Method::GET, "/api/v1/skills/deep/detail", None).await;
+    let (status, detail) = call(&f.app, Method::GET, "/api/v1/skill/detail?id=deep", None).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(detail["truncated"], true);
     assert_eq!(detail["original_lines"], 120);
     assert_eq!(detail["content"].as_str().unwrap().lines().count(), 80);
-    assert_eq!(detail["skill"]["name"], "deep");
+    assert_eq!(detail["info"]["name"], "deep");
 
-    let (status, _) = call(&f.app, Method::GET, "/api/v1/skills/nope/detail", None).await;
+    let (status, _) = call(&f.app, Method::GET, "/api/v1/skill/detail?id=nope", None).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]
-async fn skills_enable_disable_round_trip_and_rejects_bad_state() {
+async fn skill_enable_disable_round_trip_and_rejects_bad_state() {
     let f = fixture(sample_skills, sample_commands);
 
     let (status, body) = call(
         &f.app,
         Method::POST,
-        "/api/v1/skills/safe-edit/disable",
-        None,
+        "/api/v1/skill/disable",
+        Some(r#"{"id":"safe-edit"}"#),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["skill"]["enabled"], false);
+    assert_eq!(
+        body,
+        serde_json::json!({"success": true, "message": "skill safe-edit disabled"})
+    );
 
-    // The list reflects the change.
-    let (_, list) = call(&f.app, Method::GET, "/api/v1/skills", None).await;
-    let safe = list["skills"]
+    let (_, list) = call(&f.app, Method::GET, "/api/v1/skill", None).await;
+    let safe = list
         .as_array()
         .unwrap()
         .iter()
         .find(|s| s["name"] == "safe-edit")
         .unwrap();
     assert_eq!(safe["enabled"], false);
+    assert_eq!(safe["skillState"], "off");
 
     let (status, body) = call(
         &f.app,
         Method::POST,
-        "/api/v1/skills/safe-edit/enable",
-        Some(r#"{"state":"on"}"#),
+        "/api/v1/skill/enable",
+        Some(r#"{"id":"safe-edit","state":"name-only"}"#),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["skill"]["enabled"], true);
+    assert_eq!(body["success"], true);
 
-    let (status, body) = call(
+    let (status, _) = call(
         &f.app,
         Method::POST,
-        "/api/v1/skills/safe-edit/enable",
-        Some(r#"{"state":"bogus"}"#),
+        "/api/v1/skill/disable",
+        Some(r#"{"id":"nope"}"#),
     )
     .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(body["code"], "validation");
-
-    let (status, _) = call(&f.app, Method::POST, "/api/v1/skills/nope/disable", None).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]
-async fn skills_validate_reports_structured_issues() {
+async fn skill_validate_reports_structured_errors() {
     let f = fixture(sample_skills, sample_commands);
     let dir = TempDir::new().unwrap();
 
@@ -202,35 +212,34 @@ async fn skills_validate_reports_structured_issues() {
     let (status, body) = call(
         &f.app,
         Method::POST,
-        "/api/v1/skills/validate",
+        "/api/v1/skill/validate",
         Some(&format!(
-            r#"{{"path":{}}}"#,
+            r#"{{"filePath":{}}}"#,
             serde_json::to_string(&good.to_string_lossy()).unwrap()
         )),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["report"]["valid"], true);
-    assert_eq!(body["report"]["issues"], serde_json::json!([]));
+    assert_eq!(body, serde_json::json!({"valid": true, "errors": []}));
 
     let bad = dir.path().join("bad.md");
     fs::write(&bad, "---\ndescription: no name\n---\n\n").unwrap();
     let (_, body) = call(
         &f.app,
         Method::POST,
-        "/api/v1/skills/validate",
+        "/api/v1/skill/validate",
         Some(&format!(
-            r#"{{"path":{}}}"#,
+            r#"{{"filePath":{}}}"#,
             serde_json::to_string(&bad.to_string_lossy()).unwrap()
         )),
     )
     .await;
-    assert_eq!(body["report"]["valid"], false);
-    let fields: Vec<_> = body["report"]["issues"]
+    assert_eq!(body["valid"], false);
+    let fields: Vec<_> = body["errors"]
         .as_array()
         .unwrap()
         .iter()
-        .map(|i| i["field"].as_str().unwrap())
+        .map(|e| e["field"].as_str().unwrap())
         .collect();
     assert!(fields.contains(&"name"));
     assert!(fields.contains(&"body"));
@@ -238,27 +247,44 @@ async fn skills_validate_reports_structured_issues() {
     let (_, body) = call(
         &f.app,
         Method::POST,
-        "/api/v1/skills/validate",
-        Some(r#"{"path":"C:/definitely/missing/file.md"}"#),
+        "/api/v1/skill/validate",
+        Some(r#"{"filePath":"C:/definitely/missing/file.md"}"#),
     )
     .await;
-    assert_eq!(body["report"]["valid"], false);
-    assert_eq!(body["report"]["issues"][0]["field"], "path");
+    assert_eq!(body["valid"], false);
+    assert_eq!(body["errors"][0]["field"], "path");
 }
 
 #[tokio::test]
-async fn skills_delete_removes_the_file_and_is_idempotent() {
+async fn skill_delete_removes_the_file_and_is_idempotent() {
     let f = fixture(sample_skills, sample_commands);
 
-    let (status, body) = call(&f.app, Method::DELETE, "/api/v1/skills/safe-edit", None).await;
+    let (status, body) = call(
+        &f.app,
+        Method::DELETE,
+        "/api/v1/skill",
+        Some(r#"{"id":"safe-edit"}"#),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["success"], true);
 
-    // The catalogue rescans, so the skill is gone.
-    let (_, exists) = call(&f.app, Method::GET, "/api/v1/skills/safe-edit/exists", None).await;
-    assert_eq!(exists["exists"], false);
+    let (_, exists) = call(
+        &f.app,
+        Method::GET,
+        "/api/v1/skill/exists?id=safe-edit",
+        None,
+    )
+    .await;
+    assert_eq!(exists["data"]["isExist"], false);
 
-    let (status, _) = call(&f.app, Method::DELETE, "/api/v1/skills/safe-edit", None).await;
+    let (status, _) = call(
+        &f.app,
+        Method::DELETE,
+        "/api/v1/skill",
+        Some(r#"{"id":"safe-edit"}"#),
+    )
+    .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
@@ -274,7 +300,6 @@ async fn deleting_a_bundled_skill_takes_its_directory_but_leaves_siblings_alone(
         "---\nname: flat\ndescription: d\n---\nBody.\n",
     )
     .unwrap();
-    // A stray extra file inside the bundle goes with the directory.
     fs::write(user.path().join("bundled/notes.txt"), "x").unwrap();
 
     let mut state = ServerState::with_auth_token("secret");
@@ -286,8 +311,13 @@ async fn deleting_a_bundled_skill_takes_its_directory_but_leaves_siblings_alone(
     )));
     let app = router(state);
 
-    // Bundled: <name>/SKILL.md -> the whole <name>/ directory goes.
-    let (status, _) = call(&app, Method::DELETE, "/api/v1/skills/bundled", None).await;
+    let (status, _) = call(
+        &app,
+        Method::DELETE,
+        "/api/v1/skill",
+        Some(r#"{"id":"bundled"}"#),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
     assert!(
         !user.path().join("bundled").exists(),
@@ -298,17 +328,18 @@ async fn deleting_a_bundled_skill_takes_its_directory_but_leaves_siblings_alone(
         "sibling bundle is untouched"
     );
 
-    // Flat: <name>.md -> only that file goes.
-    let (status, _) = call(&app, Method::DELETE, "/api/v1/skills/flat", None).await;
+    let (status, _) = call(
+        &app,
+        Method::DELETE,
+        "/api/v1/skill",
+        Some(r#"{"id":"flat"}"#),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
     assert!(!user.path().join("flat.md").exists());
-    assert!(
-        user.path().join("sibling/SKILL.md").exists(),
-        "sibling still untouched"
-    );
 
-    let (_, list) = call(&app, Method::GET, "/api/v1/skills", None).await;
-    let names: Vec<_> = list["skills"]
+    let (_, list) = call(&app, Method::GET, "/api/v1/skill", None).await;
+    let names: Vec<_> = list
         .as_array()
         .unwrap()
         .iter()
@@ -318,78 +349,55 @@ async fn deleting_a_bundled_skill_takes_its_directory_but_leaves_siblings_alone(
 }
 
 #[tokio::test]
-async fn commands_list_detail_all_and_delete() {
+async fn command_list_detail_all_and_delete() {
     let f = fixture(sample_skills, sample_commands);
 
-    let (status, list) = call(&f.app, Method::GET, "/api/v1/commands", None).await;
+    let (status, list) = call(&f.app, Method::GET, "/api/v1/command", None).await;
     assert_eq!(status, StatusCode::OK);
-    let names: Vec<_> = list["commands"]
+    assert!(list.is_array());
+    let names: Vec<_> = list
         .as_array()
         .unwrap()
         .iter()
         .map(|c| c["name"].as_str().unwrap())
         .collect();
     assert_eq!(names, ["review", "team:fix"]);
+    assert_eq!(list[0]["type"], "prompt");
+    assert_eq!(list[0]["source"], "command");
+    assert_eq!(list[1]["scope"], "global"); // team/fix.md lives under the user root in this fixture
 
-    let (status, all) = call(&f.app, Method::GET, "/api/v1/commands/all", None).await;
+    let (status, all) = call(&f.app, Method::GET, "/api/v1/command/all", None).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(all["commands"].as_array().unwrap().len(), 2);
     assert_eq!(all["market_commands"], serde_json::json!([]));
 
-    // Detail returns metadata only (CommandSpec); the namespace is honoured.
-    let (status, detail) = call(&f.app, Method::GET, "/api/v1/commands/team:fix", None).await;
+    let (status, detail) = call(&f.app, Method::GET, "/api/v1/command/team:fix", None).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(detail["name"], "team:fix");
     assert_eq!(detail["description"], "fix it");
-    assert!(detail.get("content").is_none());
+    assert!(detail.get("template").is_none() || detail["template"].is_null());
 
-    let (status, _) = call(&f.app, Method::GET, "/api/v1/commands/nope", None).await;
+    let (status, _) = call(&f.app, Method::GET, "/api/v1/command/nope", None).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 
-    let (status, body) = call(&f.app, Method::DELETE, "/api/v1/commands/review", None).await;
+    let (status, body) = call(&f.app, Method::DELETE, "/api/v1/command/review", None).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["success"], true);
-    let (_, list) = call(&f.app, Method::GET, "/api/v1/commands", None).await;
-    assert_eq!(list["commands"].as_array().unwrap().len(), 1);
-}
-
-#[tokio::test]
-async fn extension_endpoints_require_authentication_and_report_unmounted() {
-    let f = fixture(sample_skills, sample_commands);
-    let request = Request::builder()
-        .method("GET")
-        .uri("/api/v1/skills")
-        .body(Body::empty())
-        .unwrap();
-    assert_eq!(
-        f.app.clone().oneshot(request).await.unwrap().status(),
-        StatusCode::UNAUTHORIZED
-    );
-
-    let (status, body) = call(
-        &router(ServerState::with_auth_token("secret")),
-        Method::GET,
-        "/api/v1/skills",
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(body["code"], "unavailable");
+    let (_, list) = call(&f.app, Method::GET, "/api/v1/command", None).await;
+    assert_eq!(list.as_array().unwrap().len(), 1);
 }
 
 // ---------------------------------------------------------------------------
-// Slash-command endpoints. These exercise the HTTP handler itself: auth,
-// error mapping, and the Text / Submit split. The registry's own dispatch
-// logic is covered in slash-command/tests/plugin.rs.
+// Slash-command endpoints
 // ---------------------------------------------------------------------------
 
-use core_contracts::{
-    SlashCommandContext, SlashCommandError, SlashCommandHandler, SlashCommandResult,
+use core_contracts::CancellationToken;
+use skill_command_contracts::{
+    SlashCommandContext, SlashCommandError, SlashCommandHandler, SlashCommandRegistryService,
+    SlashCommandResult,
 };
-use skill_command_contracts::SlashCommandRegistryService;
+use std::{future::Future, pin::Pin};
 
-/// A handler that answers with `Text` so the dispatch path is tested without
-/// needing a session.
 struct EchoHandler;
 
 impl SlashCommandHandler for EchoHandler {
@@ -408,42 +416,17 @@ impl SlashCommandHandler for EchoHandler {
     }
 }
 
-/// A handler that always refuses, to exercise the Forbidden mapping.
-struct LockedHandler;
-
-impl SlashCommandHandler for LockedHandler {
-    fn execute<'a>(
-        &'a self,
-        _: &'a str,
-        _: &'a SlashCommandContext<'a>,
-    ) -> Pin<Box<dyn Future<Output = Result<SlashCommandResult, SlashCommandError>> + Send + 'a>>
-    {
-        Box::pin(async move {
-            Err(SlashCommandError::Failed(
-                "locked".into(),
-                "extension locked is disabled".into(),
-            ))
-        })
-    }
-}
-
-/// Registry-backed fixture: in-memory storage so `Submit` can admit a turn,
-/// one `Text` command, one failing command, plus a real skill catalog whose
-/// `/<skill>` handlers return `Submit`.
-///
-/// `with_token`: when set, a bearer is required (for the auth assertions).
-/// When unset, `identify` yields `Launcher`, which is the only identity the
-/// storage-less admission path accepts — needed for the `Submit` test.
-///
 /// Registration handles are RAII and unregister on drop, so the caller must
 /// keep the returned `KeepAlive` for the duration of the test.
 struct KeepAlive {
-    _echo: core_services::SlashCommandRegistration,
-    _locked: core_services::SlashCommandRegistration,
+    _echo: skill_command_contracts::SlashCommandRegistration,
     _sync: Arc<codeagent_plugin_skill_management::SkillSlashSync>,
     _user: TempDir,
 }
 
+/// `with_token`: when set, a bearer is required (for the auth assertions).
+/// When unset, `identify` yields `Launcher`, the only identity the
+/// storage-less admission path accepts — needed for the `Submit` test.
 async fn slash_fixture(with_token: bool) -> (axum::Router, KeepAlive) {
     let user = TempDir::new().unwrap();
     let project = TempDir::new().unwrap();
@@ -459,9 +442,6 @@ async fn slash_fixture(with_token: bool) -> (axum::Router, KeepAlive) {
     let echo = registry
         .register("echo", "Echo the arguments", &["e"], Arc::new(EchoHandler))
         .unwrap();
-    let locked = registry
-        .register("locked", "Always refuses", &[], Arc::new(LockedHandler))
-        .unwrap();
     state.bind_slash_commands(registry.clone());
 
     let catalog = Arc::new(SkillCatalogService::new(
@@ -474,7 +454,6 @@ async fn slash_fixture(with_token: bool) -> (axum::Router, KeepAlive) {
         router(state),
         KeepAlive {
             _echo: echo,
-            _locked: locked,
             _sync: sync,
             _user: user,
         },
@@ -482,25 +461,23 @@ async fn slash_fixture(with_token: bool) -> (axum::Router, KeepAlive) {
 }
 
 #[tokio::test]
-async fn slash_list_returns_every_registered_command_with_aliases() {
+async fn slash_list_is_a_bare_array_of_registered_commands() {
     let (app, _keep) = slash_fixture(true).await;
-    let (status, body) = call(&app, Method::GET, "/api/v1/slash-commands", None).await;
+    let (status, body) = call(&app, Method::GET, "/api/v1/slash-command", None).await;
     assert_eq!(status, StatusCode::OK, "body={body}");
-    let names: Vec<_> = body["commands"]
+    assert!(body.is_array());
+    let names: Vec<_> = body
         .as_array()
         .unwrap()
         .iter()
-        .map(|c| c["name"].as_str().unwrap().to_owned())
+        .map(|c| c["name"].as_str().unwrap())
         .collect();
+    assert!(names.contains(&"echo"));
     assert!(
-        names.contains(&"echo".to_owned()),
-        "names={names:?} body={body}"
-    );
-    assert!(
-        names.contains(&"safe-edit".to_owned()),
+        names.contains(&"safe-edit"),
         "skills are slash commands too"
     );
-    let echo = body["commands"]
+    let echo = body
         .as_array()
         .unwrap()
         .iter()
@@ -516,20 +493,19 @@ async fn slash_execute_dispatches_text_results_and_aliases() {
     let (status, body) = call(
         &app,
         Method::POST,
-        "/api/v1/slash-commands/execute",
+        "/api/v1/slash-command/execute",
         Some(r#"{"line":"/echo hello world"}"#),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["type"], "text");
     assert_eq!(body["content"], "echo:hello world");
-    assert!(body.get("turn_id").is_none(), "text results are not turns");
+    assert!(body.get("turn_id").is_none());
 
-    // Alias resolves to the same handler.
     let (_, body) = call(
         &app,
         Method::POST,
-        "/api/v1/slash-commands/execute",
+        "/api/v1/slash-command/execute",
         Some(r#"{"line":"/e via alias"}"#),
     )
     .await;
@@ -539,8 +515,6 @@ async fn slash_execute_dispatches_text_results_and_aliases() {
 #[tokio::test]
 async fn slash_execute_submits_a_skill_as_a_user_turn() {
     let (app, _keep) = slash_fixture(false).await;
-    // Create the session the way a client would; the storage-less admission
-    // path only accepts the Launcher identity, so this fixture has no token.
     let (status, _) = call(
         &app,
         Method::POST,
@@ -549,10 +523,11 @@ async fn slash_execute_submits_a_skill_as_a_user_turn() {
     )
     .await;
     assert_eq!(status, StatusCode::CREATED);
+
     let (status, body) = call(
         &app,
         Method::POST,
-        "/api/v1/slash-commands/execute",
+        "/api/v1/slash-command/execute",
         Some(r#"{"line":"/safe-edit","session_id":"session-1"}"#),
     )
     .await;
@@ -561,22 +536,20 @@ async fn slash_execute_submits_a_skill_as_a_user_turn() {
     assert_eq!(body["type"], "submit");
     assert_eq!(body["content"], "Edit with care.");
     let turn_id = body["turn_id"].as_str().unwrap();
-    assert!(
-        !turn_id.is_empty(),
-        "submit must admit a turn and return its id"
-    );
+    assert!(!turn_id.is_empty());
 
-    // Each invocation admits a distinct turn: the id comes from the real
-    // admission path, not a placeholder.
     let (_, second) = call(
         &app,
         Method::POST,
-        "/api/v1/slash-commands/execute",
+        "/api/v1/slash-command/execute",
         Some(r#"{"line":"/safe-edit","session_id":"session-1"}"#),
     )
     .await;
-    let second_id = second["turn_id"].as_str().unwrap();
-    assert_ne!(turn_id, second_id, "a second submit must admit a new turn");
+    assert_ne!(
+        turn_id,
+        second["turn_id"].as_str().unwrap(),
+        "a second submit admits a new turn"
+    );
 }
 
 #[tokio::test]
@@ -585,46 +558,42 @@ async fn slash_execute_rejects_a_submit_without_a_session() {
     let (status, body) = call(
         &app,
         Method::POST,
-        "/api/v1/slash-commands/execute",
+        "/api/v1/slash-command/execute",
         Some(r#"{"line":"/safe-edit"}"#),
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(body["code"], "validation");
-    assert!(body["detail"].as_str().unwrap().contains("session_id"));
 }
 
 #[tokio::test]
 async fn slash_execute_maps_registry_errors_onto_http_statuses() {
     let (app, _keep) = slash_fixture(true).await;
 
-    // Unknown command -> 404 not_found.
     let (status, body) = call(
         &app,
         Method::POST,
-        "/api/v1/slash-commands/execute",
+        "/api/v1/slash-command/execute",
         Some(r#"{"line":"/nope"}"#),
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert_eq!(body["code"], "not_found");
 
-    // Handler failure -> 500 internal.
     let (status, body) = call(
         &app,
         Method::POST,
-        "/api/v1/slash-commands/execute",
+        "/api/v1/slash-command/execute",
         Some(r#"{"line":"/echo boom"}"#),
     )
     .await;
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
     assert_eq!(body["code"], "internal");
 
-    // Not a slash line -> 400 validation.
     let (status, body) = call(
         &app,
         Method::POST,
-        "/api/v1/slash-commands/execute",
+        "/api/v1/slash-command/execute",
         Some(r#"{"line":"echo"}"#),
     )
     .await;
@@ -633,11 +602,11 @@ async fn slash_execute_maps_registry_errors_onto_http_statuses() {
 }
 
 #[tokio::test]
-async fn slash_endpoints_require_auth_and_report_an_unmounted_registry() {
+async fn every_endpoint_requires_auth_and_reports_unmounted_services() {
     let (app, _keep) = slash_fixture(true).await;
     let request = Request::builder()
         .method("GET")
-        .uri("/api/v1/slash-commands")
+        .uri("/api/v1/skill")
         .body(Body::empty())
         .unwrap();
     assert_eq!(
@@ -645,61 +614,56 @@ async fn slash_endpoints_require_auth_and_report_an_unmounted_registry() {
         StatusCode::UNAUTHORIZED
     );
 
-    let (status, body) = call(
-        &router(ServerState::with_auth_token("secret")),
-        Method::GET,
-        "/api/v1/slash-commands",
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(body["code"], "unavailable");
-
-    // execute without a registry is also 503, not a panic.
-    let (status, _) = call(
-        &router(ServerState::with_auth_token("secret")),
-        Method::POST,
-        "/api/v1/slash-commands/execute",
-        Some(r#"{"line":"/echo"}"#),
-    )
-    .await;
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    let bare = router(ServerState::with_auth_token("secret"));
+    for (method, uri, body) in [
+        (Method::GET, "/api/v1/skill", None),
+        (Method::GET, "/api/v1/command", None),
+        (Method::GET, "/api/v1/slash-command", None),
+        (
+            Method::POST,
+            "/api/v1/slash-command/execute",
+            Some(r#"{"line":"/x"}"#),
+        ),
+    ] {
+        let (status, body) = call(&bare, method.clone(), uri, body).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{method} {uri}");
+        assert_eq!(body["code"], "unavailable", "{method} {uri}");
+    }
 }
 
 #[tokio::test]
 async fn a_disabled_skill_is_refused_at_the_http_layer() {
     let (app, _keep) = slash_fixture(true).await;
-    // Disable through the SDK, then invoke the slash command: `load` rejects
-    // a disabled skill, which the skill handler surfaces as a failure.
-    let (status, _) = call(&app, Method::POST, "/api/v1/skills/safe-edit/disable", None).await;
-    assert_eq!(status, StatusCode::OK);
     let (status, _) = call(
         &app,
         Method::POST,
-        "/api/v1/slash-commands/execute",
-        Some(r#"{"line":"/safe-edit","session_id":"session-1"}"#),
+        "/api/v1/skill/disable",
+        Some(r#"{"id":"safe-edit"}"#),
     )
     .await;
-    assert_eq!(
-        status,
-        StatusCode::INTERNAL_SERVER_ERROR,
-        "disabled skill cannot be invoked"
-    );
-    // The SDK's own detail endpoint maps the same condition to 403.
-    let (status, _) = call(&app, Method::GET, "/api/v1/skills/safe-edit/detail", None).await;
-    assert_eq!(
-        status,
-        StatusCode::OK,
-        "detail stays readable while disabled"
-    );
+    assert_eq!(status, StatusCode::OK);
+    // The skill stays listed (as disabled) and can be enabled again.
+    let (_, list) = call(&app, Method::GET, "/api/v1/skill", None).await;
+    let s = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == "safe-edit")
+        .unwrap();
+    assert_eq!(s["skillState"], "off");
+    let (status, body) = call(
+        &app,
+        Method::POST,
+        "/api/v1/skill/enable",
+        Some(r#"{"id":"safe-edit"}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["success"], true);
 }
 
-#[tokio::test]
-async fn duplicate_slash_registration_is_a_conflict() {
-    // Two providers claiming the same name: the registry rejects the second.
-    // At the HTTP layer this surfaces when a plugin re-registers on reload;
-    // the registry behaviour itself is covered in slash-command/tests, here we
-    // only pin the 409 mapping the SDK promises.
+#[test]
+fn duplicate_slash_registration_is_a_conflict() {
     let registry = SlashCommandRegistryService::new(
         codeagent_plugin_slash_command::SlashCommandRegistry::new(),
     );

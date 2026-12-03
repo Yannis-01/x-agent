@@ -153,7 +153,7 @@ impl<'a> Command<'a> {
                 let response = client
                     .execute_slash_command(line, Some(screen.session().as_str()))
                     .await?;
-                if response.result_type == "submit" {
+                if response.kind == "submit" {
                     // The server admitted the asset body as a user turn; the
                     // reply arrives through the normal event stream.
                     let turn = response.turn_id.unwrap_or_default();

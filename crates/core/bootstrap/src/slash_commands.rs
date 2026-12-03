@@ -1,10 +1,13 @@
-//! HTTP boundary for the slash-command registry.
+//! HTTP boundary for the slash-command registry, aligned with the OpenAPI
+//! contracts in `core-openapi/src/v1/skill`:
 //!
-//! The handler only translates between wire DTOs and the registry service.
-//! Commands are contributed by feature plugins; nothing is hardcoded here.
-//! A `Submit` result is admitted as a normal user turn through the shared
-//! admission path, so invoking `/team:fix 42` behaves exactly like typing the
-//! rendered prompt.
+//!   GET  /api/v1/slash-command          list every registered `/<name>`
+//!   POST /api/v1/slash-command/execute  body { line, session_id? }
+//!
+//! The handler only translates between wire DTOs and the registry service;
+//! commands are contributed by feature plugins. A `Submit` result is admitted
+//! through the regular turn path, so `/team:fix 42` behaves exactly like
+//! typing the rendered prompt.
 
 use crate::models::{ErrorResponse, RequestIdentity, ServerState, SubmitTurnRequest};
 use axum::{
@@ -14,11 +17,12 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use core_contracts::CancellationToken;
-use skill_command_contracts::wire::{
-    SlashCommandDescriptorResponse, SlashCommandExecuteRequest, SlashCommandExecuteResponse,
-    SlashCommandListResponse,
+use extension_management_contracts::extensions::{
+    SlashCommandExecuteBody, SlashCommandExecuteResponse, SlashCommandInfo,
 };
-use skill_command_contracts::{SlashCommandContext, SlashCommandError, SlashCommandResult};
+use skill_command_contracts::{
+    SlashCommandContext, SlashCommandError, SlashCommandRegistryService, SlashCommandResult,
+};
 
 fn unavailable() -> Response {
     (
@@ -32,11 +36,6 @@ fn unavailable() -> Response {
         .into_response()
 }
 
-/// Read endpoints accept a read-scoped token.
-fn require_read(state: &ServerState, headers: &HeaderMap) -> Option<RequestIdentity> {
-    state.identify(headers, crate::device_credentials::TokenScope::Read)
-}
-
 fn unauthorized() -> Response {
     (
         StatusCode::UNAUTHORIZED,
@@ -47,6 +46,11 @@ fn unauthorized() -> Response {
         )),
     )
         .into_response()
+}
+
+/// Read endpoints accept a read-scoped token.
+fn require_read(state: &ServerState, headers: &HeaderMap) -> Option<RequestIdentity> {
+    state.identify(headers, crate::device_credentials::TokenScope::Read)
 }
 
 fn command_error(error: SlashCommandError) -> Response {
@@ -82,24 +86,22 @@ pub(crate) async fn list_commands(
     let Some(registry) = state.managed_slash_commands.clone() else {
         return unavailable();
     };
-    Json(SlashCommandListResponse {
-        commands: registry
-            .list()
-            .into_iter()
-            .map(|entry| SlashCommandDescriptorResponse {
-                name: entry.name,
-                description: entry.description,
-                aliases: entry.aliases,
-            })
-            .collect(),
-    })
-    .into_response()
+    let commands: Vec<SlashCommandInfo> = registry
+        .list()
+        .into_iter()
+        .map(|entry| SlashCommandInfo {
+            name: entry.name,
+            description: entry.description,
+            aliases: entry.aliases,
+        })
+        .collect();
+    Json(commands).into_response()
 }
 
 pub(crate) async fn execute_command(
     State(state): State<ServerState>,
     headers: HeaderMap,
-    Json(request): Json<SlashCommandExecuteRequest>,
+    Json(request): Json<SlashCommandExecuteBody>,
 ) -> Response {
     let Some(registry) = state.managed_slash_commands.clone() else {
         return unavailable();
@@ -117,15 +119,12 @@ pub(crate) async fn execute_command(
         Err(error) => return command_error(error),
     };
     match result {
-        SlashCommandResult::Text(content) => (
-            StatusCode::OK,
-            Json(SlashCommandExecuteResponse {
-                result_type: "text".into(),
-                content,
-                turn_id: None,
-            }),
-        )
-            .into_response(),
+        SlashCommandResult::Text(content) => Json(SlashCommandExecuteResponse {
+            kind: "text".into(),
+            content,
+            turn_id: None,
+        })
+        .into_response(),
         SlashCommandResult::Submit(content) => {
             // Submit through the regular admission path. A missing session is
             // a usage error because prompt assets must run inside a session.
@@ -183,9 +182,10 @@ pub(crate) async fn execute_command(
                     .map(str::to_owned)
             });
             (
-                parts.status,
+                // Admission is asynchronous: the turn is accepted, not completed.
+                StatusCode::ACCEPTED,
                 Json(SlashCommandExecuteResponse {
-                    result_type: "submit".into(),
+                    kind: "submit".into(),
                     content,
                     turn_id,
                 }),
