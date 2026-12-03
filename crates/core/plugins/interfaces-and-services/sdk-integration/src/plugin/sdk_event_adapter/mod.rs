@@ -8,6 +8,7 @@ use core_wire::events::event::Event;
 use serde_json::json;
 use std::{collections::HashSet, io, sync::Arc};
 
+#[derive(Default)]
 pub struct SdkEventAdapterPlugin;
 
 pub struct Converter {

@@ -262,6 +262,7 @@ impl LocalService {
         let recovery_lock = instance_lock.clone();
         let recovery_inventory = plugin_inventory.clone();
         let mut runtime = BuiltinRuntime::new().with_instance_lock(instance_lock.clone());
+        runtime.register_on_demand::<SdkEventConversionService, SdkEventAdapterPlugin>();
         // 先完成 Cordis 装配。后续任一步失败时，使用同一个 Runtime 逆序退役已挂载插件。
         let init = async {
             let http = runtime.mount_service::<_, core_runtime_services::http_server::HttpServerService>(http_plugin, ()).await?;
@@ -300,9 +301,6 @@ impl LocalService {
                     crate::events::EventReadPlugin,
                     persistence.clone(),
                 )
-                .await?;
-            runtime
-                .mount_service::<_, SdkEventConversionService>(SdkEventAdapterPlugin, ())
                 .await?;
             // SSE 事件总线与事件读取共用可信持久化；维护模式下保持可用，
             // 业务插件退役不影响事件流的汇聚与分发。
