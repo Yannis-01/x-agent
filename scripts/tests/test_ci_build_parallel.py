@@ -24,10 +24,14 @@ class CiBuildParallel(unittest.TestCase):
         (self.root / "Cargo.toml").write_text('cordis-rs = { git = "https://example.invalid/cordis" }\n')
         scripts = self.root / "scripts"
         scripts.mkdir()
-        for name in ("check_ssot_layout", "generate_core_plugin_catalog", "check_plugin_boundaries", "check_test_layout"):
+        for name in ("check_ssot_layout", "generate_core_plugin_catalog", "check_plugin_boundaries",
+                     "check_test_layout", "export_openapi", "generate_rust_sdk"):
             (scripts / f"{name}.py").touch()
         self.bin = self.root / "bin"
         self.bin.mkdir()
+        formatter = self.bin / "rustfmt"
+        formatter.write_text("#!/bin/sh\nexec cat\n")
+        formatter.chmod(0o755)
         tool = self.root / "stub.sh"
         shutil.copyfile(TOOLS, tool)
         tool.chmod(0o755)
@@ -64,9 +68,9 @@ class CiBuildParallel(unittest.TestCase):
     def release(self, phase):
         (self.root / f"{phase}.release").touch()
 
-    def wait_for_branches(self):
+    def wait_for_branches(self, branches=BRANCHES):
         # No worker can finish before the test explicitly releases it.
-        pids = [self.root / f"{name}.pid" for name in BRANCHES]
+        pids = [self.root / f"{name}.pid" for name in branches]
         deadline = time.monotonic() + 8
         while time.monotonic() < deadline and self.job.poll() is None:
             if all(path.is_file() and path.stat().st_size for path in pids):
@@ -82,19 +86,57 @@ class CiBuildParallel(unittest.TestCase):
         except FileNotFoundError:
             pass
 
-    def assert_release_artifacts(self):
+    def assert_release_artifacts(self, platforms=BRANCHES[:-1]):
         binaries = ("codeagent-core", "codeagent-server", "codeagent-client", "codeagent-tui",
                     "codeagent-plugin-pack", "codeagent-updater", "codeagent-launcher")
         expected = [f"{platform}/{binary}{'.exe' if platform == 'windows-x86_64' else ''}"
-                    for platform in BRANCHES[:-1] for binary in binaries]
+                    for platform in platforms for binary in binaries]
         paths = [Path(line) for line in (self.root / "dist").read_text().splitlines()]
         self.assertCountEqual([f"{path.parent.name}/{path.name}" for path in paths], expected)
         self.assertEqual((self.root / "saveDist.calls").read_text().splitlines(), ["saved"])
 
+    def test_mr_saves_only_windows_while_gate_is_running(self):
+        (self.bin / "cargo-zigbuild").unlink()
+        (self.root / "gate.fail").touch()
+        self.start(CI_EVENT="merge_request")
+        self.wait_for_branches(("windows-x86_64", "gate"))
+        self.release("windows-x86_64")
+        self.wait_for_saved_releases()
+        self.assert_release_artifacts(("windows-x86_64",))
+        self.assertIsNone(self.job.poll())
+
+        self.release("gate")
+        self.assertEqual(self.job.wait(timeout=10), 0, self.log.read_text())
+        self.assertIn("17", (self.root / "report").read_text())
+        self.assert_release_artifacts(("windows-x86_64",))
+        self.assertFalse(any(self.root.glob("linux-*.pid")))
+
+    def test_mr_windows_failure_stops_gate(self):
+        (self.root / "windows-x86_64.fail").touch()
+        self.start(CI_EVENT="merge_request")
+        children = self.wait_for_branches(("windows-x86_64", "gate"))
+        self.release("windows-x86_64")
+        self.assertEqual(self.job.wait(timeout=10), 47, self.log.read_text())
+        for child in children:
+            self.assert_stopped(child)
+        self.assertFalse((self.root / "dist").exists())
+
+    def test_mr_report_render_failure_keeps_artifacts_and_publishes_a_red_row(self):
+        (self.root / ".ci/mr_report.py").write_text("raise ValueError('unreadable report')")
+        self.release("windows-x86_64")
+        self.release("gate")
+        self.start(CI_EVENT="merge_request")
+        self.assertEqual(self.job.wait(timeout=10), 0, self.log.read_text())
+        self.assert_release_artifacts(("windows-x86_64",))
+        body = (self.root / "report").read_text()
+        self.assertIn("review_table=1", body.splitlines()[0])
+        self.assertIn("| 🔴 未能比较 | — | — |", body.splitlines()[2])
+        self.assertIn("</details>", body)
+
     def test_single_compiler_slot_stages_releases_before_gate(self):
         for platform in BRANCHES[:-1]:
             self.release(platform)
-        self.start(CARGO_BUILD_JOBS="1")
+        self.start(CI_EVENT="tag_push", CARGO_BUILD_JOBS="1")
 
         gate = self.root / "gate.pid"
         deadline = time.monotonic() + 8
@@ -108,17 +150,20 @@ class CiBuildParallel(unittest.TestCase):
         self.assertEqual(self.job.wait(timeout=10), 0, self.log.read_text())
         self.assert_release_artifacts()
 
-    def test_releases_are_saved_while_gate_is_still_running(self):
-        self.start()
-        self.wait_for_branches()
-        for name in BRANCHES[:-1]:
-            self.release(name)
+    def wait_for_saved_releases(self):
         calls = self.root / "saveDist.calls"
         deadline = time.monotonic() + 5
         while not calls.exists() or not calls.stat().st_size:
             if self.job.poll() is not None or time.monotonic() >= deadline:
                 self.fail("releases were not saved while BotGate was blocked:\n" + self.log.read_text())
             time.sleep(0.02)
+
+    def test_releases_are_saved_while_gate_is_still_running(self):
+        self.start(CI_EVENT="push")
+        self.wait_for_branches()
+        for name in BRANCHES[:-1]:
+            self.release(name)
+        self.wait_for_saved_releases()
         self.assert_release_artifacts()
         self.assertIsNone(self.job.poll())
         self.assertFalse((self.root / "report").exists())
@@ -203,9 +248,6 @@ class CiBuildParallel(unittest.TestCase):
         contracts = self.root / "contracts"
         contracts.mkdir()
         (contracts / "core-plugins.json").write_text(inventory)
-        formatter = self.bin / "rustfmt"
-        formatter.write_text("#!/bin/sh\nexec cat\n")
-        formatter.chmod(0o755)
 
     def test_stale_catalog_preflight_reports_repair_without_changing_output(self):
         self.install_catalog_generator('{"plugins": []}')
@@ -249,7 +291,7 @@ class CiBuildParallel(unittest.TestCase):
         for output in ("cache/cargo", "cache", "cache/cargo/arm-output",
                        "cache-alias/reports", str(platform)):
             with self.subTest(output=output):
-                self.start(CARGO_TARGET_DIR=str(target), BOT_GATE_OUT_DIR=output)
+                self.start(CI_EVENT="merge_request", CARGO_TARGET_DIR=str(target), BOT_GATE_OUT_DIR=output)
                 self.assertEqual(self.job.wait(timeout=10), 2, self.log.read_text())
                 self.assertIn("overlaps Cargo target", self.log.read_text())
                 self.assertFalse(any(self.root.glob("*.pid")))
