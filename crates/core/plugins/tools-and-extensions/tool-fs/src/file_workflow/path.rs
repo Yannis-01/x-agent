@@ -189,3 +189,7 @@ pub(crate) fn unc(path: &Path) -> bool {
         false
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/file_workflow/path.rs"]
+mod tests;
