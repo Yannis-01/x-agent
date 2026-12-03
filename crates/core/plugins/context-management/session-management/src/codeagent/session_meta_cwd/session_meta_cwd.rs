@@ -1,8 +1,6 @@
 use context_management_contracts::BoxFuture;
-use context_management_contracts::session_management::session::session_meta_cwd::SessionMetaCwdApi;
-use context_management_contracts::session_management::session::session_meta_cwd::{
-    CwdChange, CwdError,
-};
+use context_management_contracts::session::session_meta_cwd::SessionMetaCwdApi;
+use context_management_contracts::session::session_meta_cwd::{CwdChange, CwdError};
 use core_contracts::SessionId;
 use std::path::PathBuf;
 

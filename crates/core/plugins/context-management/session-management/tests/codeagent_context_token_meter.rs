@@ -5,16 +5,14 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use codeagent_plugin_session_management::codeagent::context_token_meter::ContextTokenMeter;
 use codeagent_plugin_session_management::codeagent::context_token_meter::estimation::estimate_token_count_local;
-use context_management_contracts::session_management::context::{
+use context_management_contracts::context::{
     AnchorSource, Attachment, AttachmentEstimator, AttachmentType, ContextTokenMeterApi,
     CountTokensError, MeterError, NormalizedTokenUsage, TextEstimator, TokenCategory,
     TokenEstimate,
 };
-use context_management_contracts::session_management::pending_deps::ModelId;
-use context_management_contracts::session_management::pending_deps::{
-    ToolDefinition, ToolUseId, ToolsContext,
-};
-use context_management_contracts::session_management::session::{
+use context_management_contracts::pending_deps::ModelId;
+use context_management_contracts::pending_deps::{ToolDefinition, ToolUseId, ToolsContext};
+use context_management_contracts::session::{
     Message, MessageBlock, MessageId, MessageKind, MessageRole,
 };
 use core_contracts::SessionId;
@@ -675,7 +673,7 @@ fn context_window_recognises_large_windows() {
 #[test]
 fn categories_without_providers_fail_instead_of_inventing_numbers() {
     let meter = fallback_meter();
-    let opts = context_management_contracts::session_management::context::CategoryOpts {
+    let opts = context_management_contracts::context::CategoryOpts {
         model: glm(),
         tools: empty_tools(),
         cwd: None,

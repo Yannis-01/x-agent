@@ -120,7 +120,7 @@ impl Inner {
     /// 把附件转成会话消息：优先委托 context-attachments 的序列化注册表，序列化服务缺席
     /// 或该类型未登记时退回字符串兜底，两条路径都留痕。
     pub(super) fn attachment_messages(&self, attachments: &[Attachment]) -> Vec<Message> {
-        let registry = match self.run.lookup_service::<ContextAttachmentsService>() {
+        let registry = match self.run.service_snapshot::<ContextAttachmentsService>() {
             Ok(service) => Some(service),
             Err(error) => {
                 tracing::debug!(
@@ -171,7 +171,7 @@ impl Inner {
         if crate::codeagent::context_attachments::attachments_disabled() {
             return Vec::new();
         }
-        let Ok(service) = self.run.lookup_service::<ContextAttachmentsService>() else {
+        let Ok(service) = self.run.service_snapshot::<ContextAttachmentsService>() else {
             return Vec::new();
         };
         let context_window = self

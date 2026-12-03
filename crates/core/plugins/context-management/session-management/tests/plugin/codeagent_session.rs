@@ -3,6 +3,7 @@
 //! `session.meta.resume`、活动事件驱动的租约计数，以及空闲扫描任务回收会话。
 
 use super::support;
+use codeagent_plugin_session_management::ContextServiceSnapshot;
 
 use std::convert::Infallible;
 use std::path::Path;
@@ -15,21 +16,21 @@ use codeagent_plugin_session_management::codeagent::session_meta::SessionMetaCon
 use codeagent_plugin_session_management::codeagent::transcript::Transcript;
 use codeagent_plugin_session_management::plugin::codeagent::session::SessionPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::session_meta::SessionMetaPlugin;
-use context_management_contracts::session_management::context::context_token_meter::PermissionMode;
-use context_management_contracts::session_management::service::session::session_meta::{
+use context_management_contracts::context::context_token_meter::PermissionMode;
+use context_management_contracts::session::service::session_meta::{
     SessionMetaChangePreEvent, SessionMetaCreateEvent, SessionMetaResumeEvent, SessionMetaService,
 };
-use context_management_contracts::session_management::service::session::transcript::TranscriptService;
-use context_management_contracts::session_management::service::session::{
+use context_management_contracts::session::service::{
     SessionActivityStartedEvent, SessionActivityStoppedEvent, SessionClosedEvent, SessionService,
 };
-use context_management_contracts::session_management::session::session::{
+use context_management_contracts::session::session::{
     CreateSessionParams, SessionActivityPayload, SessionActivityReason, SessionError,
 };
-use context_management_contracts::session_management::session::session_meta::{
+use context_management_contracts::session::session_meta::{
     MetaChangePayload, MetaCreatePayload, MetaResumePayload, SetSessionMetaParams,
 };
-use context_management_contracts::session_management::session::transcript::transcript::{
+use context_management_contracts::transcript::service::TranscriptService;
+use context_management_contracts::transcript::transcript::{
     EntryBase, EntryInput, MetadataChangedEntry, MetadataEventSource,
 };
 use cordis_plugin_sdk::{
@@ -170,7 +171,7 @@ async fn mount_all(
             .await
             .unwrap(),
     );
-    ctx.lookup_service::<TranscriptService>()
+    ctx.service_snapshot::<TranscriptService>()
         .unwrap()
         .api
         .register_store(Box::new(support::InMemoryBackend::new()))
@@ -219,11 +220,11 @@ async fn created_sessions_reach_session_meta_through_the_create_waterfall() {
     let (runtime, fibers, seen) = mount_all(dir.path(), support::test_config(dir.path())).await;
     let service = runtime
         .context()
-        .lookup_service::<SessionService>()
+        .service_snapshot::<SessionService>()
         .unwrap();
     let meta = runtime
         .context()
-        .lookup_service::<SessionMetaService>()
+        .service_snapshot::<SessionMetaService>()
         .unwrap();
     let sid = service
         .api
@@ -252,15 +253,15 @@ async fn restored_sessions_trigger_the_resume_event_and_change_pre_can_modify() 
     let dir = tempfile::tempdir().unwrap();
     let (runtime, mut fibers, seen) = mount_all(dir.path(), support::test_config(dir.path())).await;
     let ctx = runtime.context();
-    let meta = ctx.lookup_service::<SessionMetaService>().unwrap();
+    let meta = ctx.service_snapshot::<SessionMetaService>().unwrap();
     let sid = SessionId::from("restored");
-    ctx.lookup_service::<TranscriptService>()
+    ctx.service_snapshot::<TranscriptService>()
         .unwrap()
         .api
         .create_transcripts(&sid, dir.path())
         .await
         .unwrap();
-    ctx.lookup_service::<TranscriptService>()
+    ctx.service_snapshot::<TranscriptService>()
         .unwrap()
         .api
         .append_entry(
@@ -280,7 +281,7 @@ async fn restored_sessions_trigger_the_resume_event_and_change_pre_can_modify() 
         .unwrap();
     // 模拟上一个进程写入的事实：本进程还没打开该会话，门闩不允许经 API 写入，
     // 这里直接追加 `MetadataChanged` 事件。
-    ctx.lookup_service::<TranscriptService>()
+    ctx.service_snapshot::<TranscriptService>()
         .unwrap()
         .api
         .append_entry(
@@ -307,7 +308,7 @@ async fn restored_sessions_trigger_the_resume_event_and_change_pre_can_modify() 
             .await
             .unwrap(),
     );
-    ctx.lookup_service::<SessionService>()
+    ctx.service_snapshot::<SessionService>()
         .unwrap()
         .api
         .open_session(&sid, None)
@@ -353,7 +354,7 @@ async fn activity_events_drive_leases_through_cordis() {
     let (runtime, fibers, _) = mount_all(dir.path(), support::test_config(dir.path())).await;
     let service = runtime
         .context()
-        .lookup_service::<SessionService>()
+        .service_snapshot::<SessionService>()
         .unwrap();
     let sid = service
         .api
@@ -393,7 +394,7 @@ async fn idle_sweeper_reclaims_idle_sessions() {
     let (runtime, fibers, _) = mount_all(dir.path(), config).await;
     let service = runtime
         .context()
-        .lookup_service::<SessionService>()
+        .service_snapshot::<SessionService>()
         .unwrap();
     let sid = service
         .api

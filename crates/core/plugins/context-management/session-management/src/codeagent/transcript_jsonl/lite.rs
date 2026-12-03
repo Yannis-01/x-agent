@@ -33,7 +33,7 @@ use std::io::{self, BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use context_management_contracts::session_management::session::transcript::transcript::{
+use context_management_contracts::transcript::transcript::{
     EntryRecord, EntryType, EntryValue, TranscriptError, TranscriptSummary,
 };
 use core_contracts::SessionId;

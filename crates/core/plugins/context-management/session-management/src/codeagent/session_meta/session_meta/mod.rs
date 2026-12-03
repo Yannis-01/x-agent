@@ -24,14 +24,14 @@ use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, Weak};
 use tokio::sync::Mutex as AsyncMutex;
 
 use context_management_contracts::BoxFuture;
-use context_management_contracts::session_management::service::session::transcript::TranscriptService;
-use context_management_contracts::session_management::session::session_meta::{
+use context_management_contracts::session::session_meta::{
     DeleteSessionMetaParams, META_PROJECTION_VERSION, MetaChangeDecision, MetaChangePayload,
     MetaChangeSource, MetaChangedEntry, MetaCreatePayload, MetaError, MetaKey, MetaReceipt,
     MetaResumeFailure, MetaResumePayload, MetaSnapshot, MetaValue, SessionMetaApi,
     SessionMetaLifecycle, SessionMetaUpdatedPayload, SetSessionMetaParams,
 };
-use context_management_contracts::session_management::session::transcript::transcript::{
+use context_management_contracts::transcript::service::TranscriptService;
+use context_management_contracts::transcript::transcript::{
     EntryBase, EntryInput, EntryRecord, MetadataChangedEntry, MetadataEventSource, OperationId,
     ReadParams, ReadRange, Revision, TranscriptError, TranscriptTarget,
 };

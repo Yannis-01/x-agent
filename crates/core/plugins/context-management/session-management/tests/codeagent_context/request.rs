@@ -41,8 +41,11 @@ async fn get_request_context_assembles_prompt_messages_and_tools() {
 async fn request_context_prepends_static_attachments_without_persisting_them() {
     let fake = Arc::new(support::FakeSession::new());
     fake.set_messages(vec![msg("m1", MessageRole::User)]);
-    let (_runtime, root, context) = mounted(fake.clone()).await;
-    root.plugin(StaticAttachmentsPlugin, ()).await.unwrap();
+    let (_runtime, root, context) =
+        mounted_with_setup(fake.clone(), FakePrompt::new("SYS"), |root| async move {
+            root.plugin(StaticAttachmentsPlugin, ()).await.unwrap();
+        })
+        .await;
     let s = SessionId::from("s");
     let handle = context.api.create_session_context(&s).await.unwrap();
 
@@ -265,16 +268,19 @@ async fn attachment_with_non_string_content_is_skipped() {
 async fn get_request_context_passes_session_cwd_and_options_to_prompt() {
     let fake = Arc::new(support::FakeSession::new());
     let prompt = FakePrompt::with_cwd("SYS");
-    let (_runtime, root, context) = mounted_with(fake.clone(), prompt.clone()).await;
-    let _catalog = root
-        .plugin(
-            FakeCatalogPlugin,
-            ToolsContext {
-                definitions: vec![tool()],
-            },
-        )
-        .await
-        .unwrap();
+    let (_runtime, root, context) =
+        mounted_with_setup(fake.clone(), prompt.clone(), |root| async move {
+            let _catalog = root
+                .plugin(
+                    FakeCatalogPlugin,
+                    ToolsContext {
+                        definitions: vec![tool()],
+                    },
+                )
+                .await
+                .unwrap();
+        })
+        .await;
     let s = SessionId::from("s");
     let handle = context.api.create_session_context(&s).await.unwrap();
 
@@ -312,16 +318,22 @@ async fn get_request_context_without_tool_catalog_yields_empty_tools() {
 
 #[tokio::test]
 async fn get_request_context_uses_tool_catalog() {
-    let (_runtime, root, context) = mounted(Arc::new(support::FakeSession::new())).await;
-    let _catalog = root
-        .plugin(
-            FakeCatalogPlugin,
-            ToolsContext {
-                definitions: vec![tool()],
-            },
-        )
-        .await
-        .unwrap();
+    let (_runtime, root, context) = mounted_with_setup(
+        Arc::new(support::FakeSession::new()),
+        FakePrompt::new("SYS"),
+        |root| async move {
+            let _catalog = root
+                .plugin(
+                    FakeCatalogPlugin,
+                    ToolsContext {
+                        definitions: vec![tool()],
+                    },
+                )
+                .await
+                .unwrap();
+        },
+    )
+    .await;
     let s = SessionId::from("s");
     let handle = context.api.create_session_context(&s).await.unwrap();
 
@@ -339,8 +351,11 @@ async fn attachment_with_non_string_content_is_serialized_by_registry() {
     let fake = Arc::new(support::FakeSession::new());
     fake.set_messages(vec![msg("m1", MessageRole::User)]);
     let original_len = fake.messages_snapshot().len();
-    let (_runtime, root, context) = mounted(fake.clone()).await;
-    let _attachments = root.plugin(FakeAttachmentsPlugin, ()).await.unwrap();
+    let (_runtime, root, context) =
+        mounted_with_setup(fake.clone(), FakePrompt::new("SYS"), |root| async move {
+            let _attachments = root.plugin(FakeAttachmentsPlugin, ()).await.unwrap();
+        })
+        .await;
     let s = SessionId::from("s");
     let _hook = subscribe(
         &root,
