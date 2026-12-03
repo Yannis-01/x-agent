@@ -220,14 +220,27 @@ impl JsonlBackend for LocalJsonlBackend {
 
     fn close_jsonl(&self, path: PathBuf) -> StorageFuture<'_, ()> {
         Box::pin(async move {
-            let (_, key, entry, _binding) = self.bind(path).await?;
-            let _guard = entry.open_lock.lock().await;
+            let (_, key, entry, binding) = self.bind(path).await?;
+            let guard = entry.open_lock.clone().lock_owned().await;
             let Some(writer) = self.writer(&key) else {
                 return Ok(());
             };
-            let result = writer.close().await;
-            lock(&self.writers).remove(&key);
-            result
+            // 关闭指令一旦送达，写入器就会自行退出。移除登记项的流程因此
+            // 交给独立任务，并在其结束前继续持有同一路径的串行控制；
+            // 调用方放弃等待不会让路径指向已经退出的写入器。
+            let writers = self.writers.clone();
+            let abandoned = key.clone();
+            tokio::spawn(async move {
+                let _serial = (guard, binding);
+                let result = writer.close().await;
+                lock(&writers).remove(&key);
+                result
+            })
+            .await
+            .map_err(|error| {
+                lock(&self.writers).remove(&abandoned);
+                uncertain(StorageStage::Close, error)
+            })?
         })
     }
 
@@ -329,5 +342,9 @@ fn encode_line(entry: &Value, limit: usize) -> Result<Vec<u8>, StorageError> {
     }
     line.write_all(b"\n")
         .map_err(|_| StorageError::ResourceLimit("JSONL append line size"))?;
+    // 读取与尾行恢复都按 serde_json 的默认递归上限解析。写入前用同一规则
+    // 核验一次，避免追加成功回执之后，记录却无法再被读取。
+    serde_json::from_slice::<Value>(&line.bytes)
+        .map_err(|source| StorageError::Json { offset: 0, source })?;
     Ok(line.bytes)
 }
