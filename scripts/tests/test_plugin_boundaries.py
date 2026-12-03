@@ -413,10 +413,10 @@ class PluginBoundaries(unittest.TestCase):
         root = self.fixture('service = { path="../service" }', owner="crates/core/wire/core-wire")
         self.assertTrue(any("wire DTOs" in problem for problem in CHECKER.check_boundaries(root)))
 
-    def test_cordis_git_dependency_is_the_only_source_outside_the_workspace(self):
+    def test_cordis_git_dependency_uses_the_framework_repository(self):
         root = self.fixture('cordis-rs = { workspace=true }', owner="crates/core/contracts/consumer")
         self.sibling(root)
-        git = '{ git="ssh://git@atomgit.com/rit-cac/CodeAgent-Cordis.git", tag="v0.2.0" }'
+        git = '{ git="ssh://git@atomgit.com/rit-cac/CodeAgent-Cordis.git", tag="v0.3.0" }'
         with (root / "Cargo.toml").open("a", encoding="utf-8") as output:
             output.write('\n[workspace.dependencies]\ncordis-rs = ' + git + '\n')
         self.assertEqual(CHECKER.check_boundaries(root), [])
@@ -432,8 +432,49 @@ class PluginBoundaries(unittest.TestCase):
     def test_client_cannot_depend_on_the_cordis_repository(self):
         root = self.fixture('cordis-rs = { workspace=true }', owner="clients/example")
         with (root / "Cargo.toml").open("a", encoding="utf-8") as output:
-            output.write('\n[workspace.dependencies]\ncordis-rs = { git="ssh://git@atomgit.com/rit-cac/CodeAgent-Cordis.git", tag="v0.2.0" }\n')
+            output.write('\n[workspace.dependencies]\ncordis-rs = { git="ssh://git@atomgit.com/rit-cac/CodeAgent-Cordis.git", tag="v0.3.0" }\n')
         self.assertTrue(any("clients must use" in problem for problem in CHECKER.check_boundaries(root)))
+
+    def test_flaghub_sdk_is_forbidden_in_all_member_dependency_kinds(self):
+        for section, dependency in (
+            ("dependencies", 'codeagent-flaghub-sdk = "0.1.4"'),
+            ("build-dependencies", 'flags = { package="codeagent-flaghub-sdk", version="0.1.4" }'),
+            ("dev-dependencies", 'flags = { package="codeagent-flaghub-sdk", version="0.1.4" }'),
+            ("target.'cfg(windows)'.dev-dependencies",
+             'flags = { git="https://gitcode.com/rit-cac/CodeAgent-Flaghub-SDK.git", tag="v0.1.4" }'),
+        ):
+            with self.subTest(section=section):
+                problems = CHECKER.check_boundaries(self.fixture(dependency, section))
+                self.assertTrue(any("must not depend on FlagHubSDK" in problem for problem in problems), problems)
+
+    def test_flaghub_sdk_is_forbidden_in_shared_declarations_and_patches(self):
+        for declaration, expected in (
+            ('[workspace.dependencies]\nflags = { package="codeagent-flaghub-sdk", version="0.1.4" }',
+             "must not declare FlagHubSDK"),
+            ('[patch.crates-io]\nflags = { package="codeagent-flaghub-sdk", git="https://example.com/flags" }',
+             "must not patch or replace FlagHubSDK"),
+        ):
+            with self.subTest(declaration=declaration):
+                root = self.fixture("")
+                with (root / "Cargo.toml").open("a", encoding="utf-8") as manifest:
+                    manifest.write(f"\n{declaration}\n")
+                problems = CHECKER.check_boundaries(root)
+                self.assertTrue(any(expected in problem for problem in problems), problems)
+
+    def test_flaghub_sdk_is_forbidden_in_resolved_dependencies(self):
+        for name, source in (
+            ("codeagent-flaghub-sdk", "registry+https://example.com/index"),
+            ("flags", "git+ssh://git@gitcode.com/rit-cac/CodeAgent-Flaghub-SDK.git?tag=v0.1.4#abcdef"),
+        ):
+            with self.subTest(name=name, source=source):
+                root = self.fixture("")
+                (root / "Cargo.lock").write_text(
+                    f'version = 4\n[[package]]\nname = "{name}"\nversion = "0.1.4"\nsource = "{source}"\n',
+                    encoding="utf-8",
+                )
+                problems = CHECKER.check_boundaries(root)
+                self.assertTrue(any("Cargo.lock: Core workspace must not resolve FlagHubSDK" in problem
+                                    for problem in problems), problems)
 
     def test_contracts_require_tagged_dependencies_from_the_official_repositories(self):
         root = self.fixture('core-contracts = { workspace=true }', owner="clients/example")
@@ -447,6 +488,7 @@ class PluginBoundaries(unittest.TestCase):
             (ssh, "", "must pin a release tag"),
             (https, ', branch="master"', "must pin a release tag"),
             (https, ', rev="56cd2e76e"', "must pin a release tag"),
+            (https, ', tag="v0.1.1", package="unrelated"', "must come from"),
             ("https://gitcode.com/other/CodeAgentContracts.git", ', tag="v0.1.1"', "must come from"),
             ("https://gitcode.com.example/rit-cac/CodeAgentContracts.git", ', tag="v0.1.1"', "must come from"),
         ):

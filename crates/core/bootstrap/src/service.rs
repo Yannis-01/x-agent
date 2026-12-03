@@ -8,6 +8,7 @@ use crate::{InstalledPluginInventory, ServerState};
 use codeagent_plugin_agent_runtime::v1::agent_loop::CheckpointSealKey;
 use codeagent_plugin_configuration_and_feature_flags::{Runtime, Transport};
 use codeagent_plugin_session_management::storage::{SessionDeletionFence, SqliteStore};
+use configuration_and_feature_flags_contracts::services::feature_flags::FeatureFlagSdk;
 use identity_and_credentials_contracts::services::AuthenticatedUserProfilePublisher;
 use std::{
     fs::{self, File, OpenOptions},
@@ -74,6 +75,8 @@ pub(crate) use serving::prepare_settings_models;
 mod shutdown;
 mod snapshot_worker;
 mod startup;
+pub use startup::FeatureFlagStartup;
+pub(crate) use startup::{FeatureFlagStartupFactory, TrustedStartupPlugins};
 mod startup_resources;
 mod status_file;
 pub(crate) mod stop_control;
@@ -171,8 +174,10 @@ impl LocalService {
         self.state.storage_service.clone()
     }
 
-    /// Bind model inference for a trusted host caller with an already authorized context.
-    /// The scheduler binds admitted Turns through their verified provider snapshot.
+    /// 为已授权的宿主调用方提供模型推理句柄。
+    /// `context` 携带主体、会话、截止时间及取消令牌。传入的 `routes` 须与调用主体和工作区
+    /// 一致，用于确定模型可见范围。作用域无效、上下文带有 Turn 标识或模型目录不可用时
+    /// 返回 `None`。已接纳的 Turn 由调度器用经过核验的接入绑定装配同一推理接口。
     pub fn model_inference<'a>(
         &'a self,
         context: core_contracts::CallContext,
@@ -190,15 +195,14 @@ impl LocalService {
         {
             return None;
         }
-        Some(crate::model_inference::ScopedModelRuntime {
-            catalog: self.state.model_catalog()?,
-            selector: self
-                .state
+        Some(crate::model_inference::ScopedModelRuntime::for_catalog(
+            self.state.model_catalog()?,
+            self.state
                 .model_selector()
                 .map(|selector| selector as &dyn model_access_contracts::ModelSelectionBackend),
             routes,
             context,
-        })
+        ))
     }
 
     pub(super) fn published_profile(
@@ -257,6 +261,11 @@ impl LocalService {
     /// 供进程内受信任启动器注册设备；公网接口不暴露此管理能力。
     pub fn device_credentials(&self) -> Option<crate::device_credentials::DeviceCredentials> {
         self.state.devices.clone()
+    }
+
+    /// Internal feature decisions for trusted callers hosted with this Core instance.
+    pub fn feature_flags(&self) -> Option<Arc<FeatureFlagSdk>> {
+        self.runtime.service().ok()
     }
 
     /// 为本机 API 注入已安装插件清单。安装和启停仍由可信宿主执行。

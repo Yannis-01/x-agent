@@ -1,5 +1,7 @@
 //! 单用户回环服务的命令行启动入口。
 
+pub use crate::service::FeatureFlagStartup;
+use crate::service::{FeatureFlagStartupFactory, TrustedStartupPlugins};
 use codeagent_plugin_agent_runtime::v1::agent_loop::TextOperation;
 use codeagent_plugin_configuration_and_feature_flags::Profile;
 use codeagent_plugin_model_custom::CustomModelConfig;
@@ -329,7 +331,10 @@ fn text_route_operations(
     Ok(operations)
 }
 
-async fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
+async fn run(
+    args: impl Iterator<Item = OsString>,
+    feature_flags: Option<FeatureFlagStartupFactory>,
+) -> io::Result<()> {
     let mut args = args.peekable();
     if args.peek().is_some_and(|arg| arg == "--health-check") {
         if args.nth(1).is_some() {
@@ -400,7 +405,7 @@ async fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
         print_usage(sdk_mode);
         return Ok(());
     };
-    run_service(options, sdk_mode, resident_mode).await
+    run_service(options, sdk_mode, resident_mode, feature_flags).await
 }
 
 fn print_usage(sdk_mode: bool) {
@@ -424,7 +429,12 @@ fn print_usage(sdk_mode: bool) {
     println!("{LOGIN_USAGE}");
 }
 
-async fn run_service(options: Options, sdk_mode: bool, resident_mode: bool) -> io::Result<()> {
+async fn run_service(
+    options: Options,
+    sdk_mode: bool,
+    resident_mode: bool,
+    feature_flags: Option<FeatureFlagStartupFactory>,
+) -> io::Result<()> {
     let Options {
         data_dir,
         bind,
@@ -677,12 +687,12 @@ async fn run_service(options: Options, sdk_mode: bool, resident_mode: bool) -> i
         }
         Ok(())
     };
-    let mut service = LocalService::open_with_runtime(
+    let mut service = LocalService::open_configured(
         &data_dir,
         bind,
         &bearer,
         &profile,
-        trust,
+        TrustedStartupPlugins::for_cli(trust, feature_flags),
         prepare_runtime,
         prepare,
     )
@@ -756,17 +766,34 @@ async fn run_service(options: Options, sdk_mode: bool, resident_mode: bool) -> i
 }
 
 pub fn main() -> ExitCode {
-    run_main(env::args_os().skip(1), None)
+    run_main(env::args_os().skip(1), None, None)
 }
 
 /// Start Core, with top-level commands supplied by the configured CLI plugins.
 pub fn main_with_commands(version: &str) -> ExitCode {
-    run_main(env::args_os().skip(1), Some(version))
+    run_main(env::args_os().skip(1), Some(version), None)
 }
 
-fn run_main(args: impl Iterator<Item = OsString>, version: Option<&str>) -> ExitCode {
+/// Start a product with a trusted feature-flag provider.
+/// The factory runs only when mounting the normal service. A version enables the top-level CLI commands.
+pub fn main_with_feature_flag_provider(
+    version: Option<&str>,
+    make_provider: impl FnOnce() -> FeatureFlagStartup + Send + 'static,
+) -> ExitCode {
+    run_main(
+        env::args_os().skip(1),
+        version,
+        Some(Box::new(make_provider)),
+    )
+}
+
+fn run_main(
+    args: impl Iterator<Item = OsString>,
+    version: Option<&str>,
+    feature_flags: Option<FeatureFlagStartupFactory>,
+) -> ExitCode {
     run_main_with_runner(args, version, |command| {
-        crate::runtime::run(Box::pin(command.execute()))
+        crate::runtime::run(Box::pin(command.execute(feature_flags)))
     })
 }
 
@@ -775,7 +802,9 @@ pub(crate) async fn dispatch(
     args: impl IntoIterator<Item = OsString>,
     version: Option<&str>,
 ) -> io::Result<u8> {
-    PreparedCli::new(args.into_iter(), version).execute().await
+    PreparedCli::new(args.into_iter(), version)
+        .execute(None)
+        .await
 }
 
 /// Run a prepared command, preserving process exit codes and synchronous update preparation.
@@ -830,11 +859,14 @@ impl<'a, I: Iterator<Item = OsString>> PreparedCli<'a, I> {
     }
 
     /// Execute the selected route on the current runtime.
-    pub(crate) async fn execute(self) -> io::Result<u8> {
+    pub(crate) async fn execute(
+        self,
+        feature_flags: Option<FeatureFlagStartupFactory>,
+    ) -> io::Result<u8> {
         match self.route {
             CliRoute::PrepareUpdate => Ok(prepare_update(self.args)),
             CliRoute::Commands(version) => command_host::run(self.args.collect(), version).await,
-            CliRoute::Service => run(self.args).await.map(|()| 0),
+            CliRoute::Service => run(self.args, feature_flags).await.map(|()| 0),
         }
     }
 }

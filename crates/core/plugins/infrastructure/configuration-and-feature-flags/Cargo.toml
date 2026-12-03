@@ -24,6 +24,9 @@
 [ "dependencies"."core-contracts" ]
 "workspace" = true
 
+[ "dependencies"."rand" ]
+"version" = "0.9"
+
 [ "dependencies"."serde" ]
 "version" = "1"
 "features" = ["derive"]
@@ -43,6 +46,11 @@
 [ "dependencies"."thiserror" ]
 "version" = "2"
 
+[ "dependencies"."sysinfo" ]
+"version" = "0.37"
+"default-features" = false
+"features" = ["system"]
+
 [ "dependencies"."tokio" ]
 "version" = "1"
 "features" = ["sync", "rt", "time", "macros"]
@@ -54,7 +62,7 @@
 
 [ "dev-dependencies"."tokio" ]
 "version" = "1"
-"features" = ["macros", "rt"]
+"features" = ["macros", "rt", "test-util"]
 
 [ "dependencies"."notify" ]
 "version" = "8.2"

@@ -92,8 +92,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (outcome, interaction) = if interactive {
         let plugin = ctx.plugin(InteractionPlugin, ()).await?;
         assert_eq!(plugin.ready().await?.state, FiberState::Active);
-        let interaction = ctx.get::<Interaction>()?.trace(ctx.clone());
-        let mut session = interaction.original().session();
+        let mut session = ctx
+            .get::<Interaction>()?
+            .call(|service, _| service.session())?;
         (chat(&mut session, prompt.as_deref()).await, Some(plugin))
     } else {
         (

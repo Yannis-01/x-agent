@@ -36,7 +36,8 @@ pub fn main(extension: PlatformLoginExtension) -> std::process::ExitCode {
         Some(crate::PRODUCT_VERSION),
         |command| {
             crate::runtime::run(Box::pin(
-                DISTRIBUTION_EXTENSION.scope(std::cell::Cell::new(extension), command.execute()),
+                DISTRIBUTION_EXTENSION
+                    .scope(std::cell::Cell::new(extension), command.execute(None)),
             ))
         },
     )
