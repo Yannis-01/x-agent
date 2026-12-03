@@ -1,6 +1,7 @@
-//! YAML Profile 和运行时配置快照。
+//! YAML Profile, configuration publications, and feature flag evaluation.
 #![doc = include_str!("../README.md")]
 
+pub mod feature_flags;
 mod manager;
 mod plugin;
 mod publication;
@@ -9,7 +10,7 @@ pub use plugin::SettingsPlugin;
 
 pub use configuration_and_feature_flags_contracts::config::*;
 pub use manager::{ConfigManager, ConfigProposal};
-pub use plugin::{ProfilePlugin, ProfileService};
+pub use plugin::{FeatureFlagsPlugin, ProfilePlugin, ProfileService};
 pub use publication::{PublishedProfile, PublishedRateLimits, RateLimitActivation};
 
 mod descriptor;

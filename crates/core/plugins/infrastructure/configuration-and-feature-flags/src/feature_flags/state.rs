@@ -1,0 +1,186 @@
+use super::{
+    FeatureFlagsConfig,
+    attributes::{self, Attributes},
+};
+use configuration_and_feature_flags_contracts::services::feature_flags::{
+    AttributeCollector, FeatureAttributes, FeatureEvaluation, FeatureFlagProvider, FeatureSource,
+    OverrideLevel, UnknownFeatureAttribute,
+};
+use serde_json::Value;
+use std::{
+    collections::HashMap,
+    sync::{Arc, PoisonError, RwLock},
+};
+use tokio::sync::watch;
+
+/// Overrides injected by the host, kept per level so precedence is explicit.
+#[derive(Default)]
+struct OverrideStores {
+    session: HashMap<String, Value>,
+    process: HashMap<String, Value>,
+    remote: HashMap<String, Value>,
+}
+
+impl OverrideStores {
+    fn at(&self, level: OverrideLevel) -> &HashMap<String, Value> {
+        match level {
+            OverrideLevel::Session => &self.session,
+            OverrideLevel::Process => &self.process,
+            OverrideLevel::Remote => &self.remote,
+        }
+    }
+
+    fn at_mut(&mut self, level: OverrideLevel) -> &mut HashMap<String, Value> {
+        match level {
+            OverrideLevel::Session => &mut self.session,
+            OverrideLevel::Process => &mut self.process,
+            OverrideLevel::Remote => &mut self.remote,
+        }
+    }
+}
+
+/// The local snapshot and overrides for one host.
+pub struct FeatureFlags {
+    overrides: RwLock<OverrideStores>,
+    defaults: RwLock<HashMap<String, Value>>,
+    attributes: Attributes,
+    provider: Option<Arc<dyn FeatureFlagProvider>>,
+    revision: watch::Receiver<u64>,
+}
+
+impl FeatureFlags {
+    /// Build the state and return the sender for refresh publications.
+    pub fn prepare(config: &FeatureFlagsConfig) -> (Self, watch::Sender<u64>) {
+        let cached = config
+            .provider
+            .as_ref()
+            .is_some_and(|sdk| sdk.has_snapshot());
+        let (publish, revision) = watch::channel(u64::from(cached));
+        let state = Self {
+            overrides: RwLock::new(OverrideStores {
+                process: config.process_overrides.clone(),
+                ..OverrideStores::default()
+            }),
+            defaults: RwLock::default(),
+            attributes: Attributes::new(config.attributes.clone()),
+            provider: config.provider.clone(),
+            revision,
+        };
+        (state, publish)
+    }
+
+    /// Evaluate with precedence Session > Process > Remote > rules > default.
+    pub fn evaluate(&self, key: &str, context: &FeatureAttributes) -> FeatureEvaluation {
+        if let Some((value, level)) = self.get_override(key) {
+            return FeatureEvaluation::new(value, FeatureSource::Override(level));
+        }
+        self.provider
+            .as_ref()
+            .and_then(|sdk| {
+                let mut values = self.attributes.collect();
+                values.extend(
+                    context
+                        .iter()
+                        .map(|(key, value)| (key.clone(), value.clone())),
+                );
+                sdk.evaluate(key, &values)
+            })
+            .unwrap_or_else(|| {
+                let value = self
+                    .defaults
+                    .read()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .get(key)
+                    .cloned()
+                    .unwrap_or_default();
+                FeatureEvaluation::new(value, FeatureSource::Default)
+            })
+    }
+
+    /// Register the fallback value returned when no rule answers.
+    pub fn register_feature(&self, key: &str, default_value: Value) {
+        self.defaults
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(key.into(), default_value);
+    }
+
+    /// Remove the registered fallback.
+    pub fn unregister_feature(&self, key: &str) {
+        self.defaults
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(key);
+    }
+
+    /// Observe provider snapshot publications, including any snapshot already loaded.
+    pub fn subscribe(&self) -> watch::Receiver<u64> {
+        let mut revision = self.revision.clone();
+        if *revision.borrow_and_update() > 0 {
+            revision.mark_changed();
+        }
+        revision
+    }
+
+    /// Inject an override at one level.
+    pub fn set_override(&self, key: &str, value: Value, level: OverrideLevel) {
+        self.overrides
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .at_mut(level)
+            .insert(key.into(), value);
+    }
+
+    /// Remove the override at one level.
+    pub fn clear_override(&self, key: &str, level: OverrideLevel) {
+        self.overrides
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .at_mut(level)
+            .remove(key);
+    }
+
+    /// Read the highest-priority override currently stored for the key.
+    fn get_override(&self, key: &str) -> Option<(Value, OverrideLevel)> {
+        let levels = [
+            OverrideLevel::Session,
+            OverrideLevel::Process,
+            OverrideLevel::Remote,
+        ];
+        let stores = self
+            .overrides
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        levels.into_iter().find_map(|level| {
+            stores
+                .at(level)
+                .get(key)
+                .map(|value| (value.clone(), level))
+        })
+    }
+
+    /// Set a process attribute.
+    pub fn set_attribute(&self, key: &str, value: Value) {
+        self.attributes.set(key, value);
+    }
+
+    /// Remove a process attribute.
+    pub fn delete_attribute(&self, key: &str) {
+        self.attributes.delete(key);
+    }
+
+    /// Register a collector refreshed before provider rules are evaluated.
+    pub fn register_attribute_collector(&self, key: &str, collector: AttributeCollector) {
+        self.attributes.register(key, collector);
+    }
+
+    /// Remove a collector; the last collected value stays until deleted.
+    pub fn unregister_attribute_collector(&self, key: &str) {
+        self.attributes.unregister(key);
+    }
+
+    /// Resolve a registered attribute name, or report it as unknown.
+    pub fn get_attribute_key(name: &str) -> Result<&'static str, UnknownFeatureAttribute> {
+        attributes::key(name).ok_or_else(|| UnknownFeatureAttribute(name.into()))
+    }
+}

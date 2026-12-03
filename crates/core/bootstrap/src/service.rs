@@ -8,6 +8,7 @@ use crate::{InstalledPluginInventory, ServerState};
 use codeagent_plugin_agent_runtime::v1::agent_loop::CheckpointSealKey;
 use codeagent_plugin_configuration_and_feature_flags::{Runtime, Transport};
 use codeagent_plugin_session_management::storage::{SessionDeletionFence, SqliteStore};
+use configuration_and_feature_flags_contracts::services::feature_flags::FeatureFlagSdk;
 use identity_and_credentials_contracts::services::AuthenticatedUserProfilePublisher;
 use std::{
     fs::{self, File, OpenOptions},
@@ -73,6 +74,8 @@ pub(crate) use serving::prepare_settings_models;
 mod shutdown;
 mod snapshot_worker;
 mod startup;
+pub use startup::FeatureFlagStartup;
+pub(crate) use startup::{FeatureFlagStartupFactory, TrustedStartupPlugins};
 mod startup_resources;
 mod status_file;
 pub(crate) mod stop_control;
@@ -256,6 +259,11 @@ impl LocalService {
     /// 供进程内受信任启动器注册设备；公网接口不暴露此管理能力。
     pub fn device_credentials(&self) -> Option<crate::device_credentials::DeviceCredentials> {
         self.state.devices.clone()
+    }
+
+    /// Internal feature decisions for trusted callers hosted with this Core instance.
+    pub fn feature_flags(&self) -> Option<Arc<FeatureFlagSdk>> {
+        self.runtime.service().ok()
     }
 
     /// 为本机 API 注入已安装插件清单。安装和启停仍由可信宿主执行。
