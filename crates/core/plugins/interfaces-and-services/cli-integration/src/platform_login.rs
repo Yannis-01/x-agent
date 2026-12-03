@@ -31,7 +31,7 @@ mod tests;
 
 /// Usage for the product's top-level help.
 pub const USAGE: &str =
-    "codeagent auth <login|status|logout> [--data-dir <path>] [--profile <yaml>]";
+    "codeagent-core auth <login|status|logout> [--data-dir <path>] [--profile <yaml>]";
 
 const PROVIDER_CANCEL_GRACE: Duration = Duration::from_millis(750);
 

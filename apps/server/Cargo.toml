@@ -23,10 +23,6 @@
 "name" = "codeagent-server"
 "path" = "src/legacy_main.rs"
 
-[[ "bin" ]]
-"name" = "codeagent"
-"path" = "src/codeagent_main.rs"
-
 [ "dev-dependencies" ]
 
 [ "dev-dependencies"."codeagent-sdk" ]

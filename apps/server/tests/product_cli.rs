@@ -174,10 +174,10 @@ fn sdv_auth_status_preserves_both_command_ids() {
 /// SDV for the bare product login command and its resident data directory.
 ///
 /// # Brief
-/// Isolate the child's normal per-user data source, run `codeagent auth login`,
+/// Isolate the child's normal per-user data source, run `codeagent-core auth login`,
 /// and verify the lock is the one the resident and the auth command share.
 #[test]
-fn sdv_codeagent_auth_uses_the_default_resident_data_directory() {
+fn sdv_codeagent_core_auth_uses_the_default_resident_data_directory() {
     let root = tempfile::tempdir().unwrap();
     #[cfg(target_os = "macos")]
     let (user_root, resident) = (
@@ -190,7 +190,7 @@ fn sdv_codeagent_auth_uses_the_default_resident_data_directory() {
     #[cfg(not(any(target_os = "macos", windows)))]
     let (user_root, resident) = ("XDG_DATA_HOME", root.path().join("codeagent/resident"));
     let invoke = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_codeagent"))
+        Command::new(env!("CARGO_BIN_EXE_codeagent-core"))
             .env(user_root, root.path())
             .args(args)
             .output()
