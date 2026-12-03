@@ -69,8 +69,7 @@ async fn probe_uses_real_prepared_route_but_sends_once_and_checks_authorization(
             br#"{
         "enterprise":{"providers":{"custom":{
             "apiBaseUrl":"https://example.test/v1","apiKey":"fixture-key",
-            "mainModel":"probe-model","retry":{},
-            "modelCapabilities":{"probe-model":{"maxOutputTokens":512}}
+            "mainModel":"probe-model","retry":{}
         }}}
     }"#,
         ),
