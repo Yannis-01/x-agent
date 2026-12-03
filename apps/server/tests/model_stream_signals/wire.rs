@@ -1,6 +1,7 @@
 //! 使用真实回环 HTTP/1.1 和 WebSocket 读取事件帧。
 
 use super::DEADLINE;
+use core_contracts::sse_event::parse_event_cursor;
 use futures_util::StreamExt;
 use serde_json::Value;
 use std::net::SocketAddr;
@@ -18,12 +19,6 @@ type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 pub(super) struct Frame {
     pub body: Value,
-    sse: Option<SseMetadata>,
-}
-
-struct SseMetadata {
-    id: Option<String>,
-    kind: Option<String>,
 }
 
 impl Frame {
@@ -50,10 +45,93 @@ impl Frame {
         );
         assert!(self.body.get("sequence").is_none());
         assert!(self.body.get("cursor").is_none());
-        if let Some(metadata) = &self.sse {
-            assert!(metadata.id.is_none(), "Token 不得发出 SSE id");
-            assert_eq!(metadata.kind.as_deref(), Some("Token"));
+    }
+}
+
+pub(super) struct SseFrame {
+    body: Value,
+    id: Option<String>,
+    pub kind: String,
+}
+
+impl SseFrame {
+    pub fn properties(&self) -> &Value {
+        &self.body["properties"]
+    }
+
+    pub fn event_type(&self) -> Option<&str> {
+        self.properties()["eventType"].as_str()
+    }
+
+    pub fn turn_id(&self) -> Option<&str> {
+        self.properties()["turnID"].as_str()
+    }
+
+    pub fn session_id(&self) -> Option<&str> {
+        self.properties()["sessionID"].as_str()
+    }
+
+    pub fn durable_id(&self) -> &str {
+        let id = self.id.as_deref().expect("持久事件必须携带 SSE id");
+        assert_eq!(self.body["id"], id);
+        assert!(parse_event_cursor(id).is_some(), "无效的总线游标 {id}");
+        id
+    }
+
+    pub fn assert_fact(&self, fact: &Value) {
+        self.durable_id();
+        assert_eq!(self.body["type"], self.kind);
+        assert_eq!(self.body["sourceID"], fact["event_id"]);
+        let source = self.body["sourceSequence"].as_str().unwrap();
+        assert!(source.parse::<u64>().is_ok_and(|sequence| sequence > 0));
+        for (property, field) in [
+            ("eventID", "event_id"),
+            ("sessionID", "session_id"),
+            ("turnID", "turn_id"),
+            ("eventType", "event_type"),
+            ("eventVersion", "event_version"),
+            ("sessionSequence", "sequence"),
+            ("payloadDigest", "payload_digest"),
+            ("occurredAt", "occurred_at"),
+        ] {
+            assert_eq!(self.properties()[property], fact[field], "字段 {property}");
         }
+        let expected = fact["payload_json"]
+            .as_str()
+            .map_or(Value::Null, |payload| {
+                serde_json::from_str(payload).unwrap()
+            });
+        assert_eq!(self.properties()["payload"], expected);
+    }
+
+    pub fn assert_token(
+        &self,
+        session: &str,
+        turn: &str,
+        text: &str,
+        sequence: u64,
+        index: u64,
+        turn_version: u64,
+    ) {
+        assert_eq!(self.kind, "message.part.delta");
+        assert_eq!(self.body["type"], self.kind);
+        assert!(self.id.is_none(), "Token 不得发出 SSE id");
+        assert!(self.body.get("sourceSequence").is_none());
+        assert!(self.body.get("sourceID").is_none());
+        let properties = self.properties();
+        assert_eq!(properties["sessionID"], session);
+        assert_eq!(properties["turnID"], turn);
+        assert_eq!(properties["text"], text);
+        assert_eq!(properties["streamSequence"], sequence);
+        assert_eq!(properties["token_index"], index);
+        assert_eq!(properties["turn_state_version"], turn_version);
+        assert!(
+            properties["attemptID"]
+                .as_str()
+                .is_some_and(|value| !value.is_empty())
+        );
+        assert!(properties.get("sessionSequence").is_none());
+        assert!(properties.get("reasoning_content").is_none());
     }
 }
 
@@ -69,10 +147,6 @@ impl<'a> Cursor<'a> {
 
     pub fn observe(&mut self, frame: &Frame) {
         self.observe_body(&frame.body);
-        if let Some(metadata) = &frame.sse {
-            assert_eq!(metadata.id.as_deref(), frame.body["cursor"].as_str());
-            assert_eq!(metadata.kind.as_deref(), frame.body["event_type"].as_str());
-        }
     }
 
     pub fn observe_body(&mut self, body: &Value) {
@@ -92,11 +166,12 @@ impl<'a> Cursor<'a> {
 pub(super) struct Sse {
     reader: BufReader<TcpStream>,
     pending: Vec<u8>,
+    session: String,
 }
 
 impl Sse {
     pub async fn status(addr: SocketAddr, session: &str, secret: &str) -> u16 {
-        let (_, head) = Self::connect(addr, session, secret, 0, None).await;
+        let (_, head) = Self::connect(addr, session, secret, None).await;
         status(&head)
     }
 
@@ -104,31 +179,40 @@ impl Sse {
         addr: SocketAddr,
         session: &str,
         secret: &str,
-        from: u64,
-        last_event: Option<u64>,
+        last_event: Option<&str>,
     ) -> Self {
-        let (reader, head) = Self::connect(addr, session, secret, from, last_event).await;
+        let (reader, head) = Self::connect(addr, session, secret, last_event).await;
         assert_eq!(status(&head), 200, "{head}");
         let lower = head.to_ascii_lowercase();
         assert!(lower.contains("content-type: text/event-stream"));
         assert!(lower.contains("transfer-encoding: chunked"));
-        Self {
+        assert!(lower.contains("cache-control: no-cache, no-transform"));
+        let mut stream = Self {
             reader,
             pending: Vec::new(),
-        }
+            session: session.to_owned(),
+        };
+        let connected = stream.next().await;
+        assert_eq!(connected.kind, "server.connected");
+        assert!(connected.id.is_none());
+        assert!(
+            connected.body["epoch"]
+                .as_str()
+                .is_some_and(|epoch| epoch.len() == 32)
+        );
+        stream
     }
 
     async fn connect(
         addr: SocketAddr,
         session: &str,
         secret: &str,
-        from: u64,
-        last_event: Option<u64>,
+        last_event: Option<&str>,
     ) -> (BufReader<TcpStream>, String) {
         timeout(DEADLINE, async {
             let mut socket = TcpStream::connect(addr).await.unwrap();
-            let last = last_event.map_or_else(String::new, |n| format!("Last-Event-ID: {session}:{n}\r\n"));
-            let path = format!("/api/v1/sessions/{session}/events/stream?cursor={session}:{from}");
+            let last = last_event.map_or_else(String::new, |id| format!("Last-Event-ID: {id}\r\n"));
+            let path = format!("/api/v1/event?session_id={session}");
             socket.write_all(format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nAuthorization: Bearer {secret}\r\n{last}\r\n").as_bytes()).await.unwrap();
             let mut reader = BufReader::new(socket);
             let mut header = String::new();
@@ -142,13 +226,28 @@ impl Sse {
         }).await.expect("等待 SSE 响应头超时")
     }
 
-    pub async fn next(&mut self) -> Frame {
+    pub async fn next(&mut self) -> SseFrame {
         timeout(DEADLINE, self.read_event())
             .await
             .expect("等待 SSE 事件超时")
     }
 
-    async fn read_event(&mut self) -> Frame {
+    /// 实例总线同目录的持久事实由消费者按会话分流。
+    pub async fn next_for_session(&mut self) -> SseFrame {
+        timeout(DEADLINE, async {
+            loop {
+                let frame = self.read_event().await;
+                assert_ne!(frame.kind, "server.replay_truncated", "{}", frame.body);
+                if frame.session_id() == Some(self.session.as_str()) {
+                    return frame;
+                }
+            }
+        })
+        .await
+        .expect("等待当前会话的 SSE 事件超时")
+    }
+
+    async fn read_event(&mut self) -> SseFrame {
         loop {
             if let Some(end) = self.pending.windows(2).position(|pair| pair == b"\n\n") {
                 let frame: Vec<u8> = self.pending.drain(..end + 2).collect();
@@ -163,10 +262,12 @@ impl Sse {
                         .lines()
                         .find_map(|line| line.strip_prefix("event:"))
                         .map(str::trim)
-                        .map(str::to_owned);
-                    return Frame {
+                        .map(str::to_owned)
+                        .expect("SSE 事件必须声明类型");
+                    return SseFrame {
                         body: serde_json::from_str(data).unwrap(),
-                        sse: Some(SseMetadata { id, kind }),
+                        id,
+                        kind,
                     };
                 }
                 continue;
@@ -222,7 +323,6 @@ pub(super) async fn ws_frame(socket: &mut Socket) -> Frame {
                 Message::Text(text) => {
                     return Frame {
                         body: serde_json::from_str(&text).unwrap(),
-                        sse: None,
                     };
                 }
                 Message::Pong(_) | Message::Ping(_) => continue,

@@ -6,7 +6,9 @@ use crate::v1::agent_loop::{
     TextOperation, TextToolCall, TextToolFeedback, TextToolOutcome, TurnMachine,
     execution_limits::{check_active, guarded_call, guarded_call_until_complete},
 };
-use core_contracts::{ApprovalId, CallContext, ErrorCategory, ToolProgressPhase, TurnState};
+use core_contracts::{
+    ApprovalId, CallContext, ErrorCategory, PublicModelError, ToolProgressPhase, TurnState,
+};
 use std::fmt;
 
 mod retry_budget;
@@ -43,6 +45,21 @@ pub enum KernelOutcome {
 pub struct KernelRunError {
     pub category: ErrorCategory,
     pub usage: KernelUsage,
+    model_error: Option<PublicModelError>,
+}
+
+impl KernelRunError {
+    pub fn new(category: ErrorCategory, usage: KernelUsage) -> Self {
+        Self {
+            category,
+            usage,
+            model_error: None,
+        }
+    }
+
+    pub fn model_error(&self) -> Option<PublicModelError> {
+        self.model_error
+    }
 }
 
 impl fmt::Display for KernelRunError {
@@ -114,10 +131,10 @@ impl<'a, P: KernelModelProvider, G: KernelTextGateway> Kernel<'a, P, G> {
         budget: impl Into<TextRetryBudget>,
     ) -> Result<KernelOutcome, KernelRunError> {
         if self.model_observer.is_none() || self.provider.text_provider_identity().is_none() {
-            return Err(KernelRunError {
-                category: ErrorCategory::PermissionDenied,
-                usage: KernelUsage::default(),
-            });
+            return Err(KernelRunError::new(
+                ErrorCategory::PermissionDenied,
+                KernelUsage::default(),
+            ));
         }
         self.run_input(turn, input, context, Some(budget.into()))
             .await
@@ -136,10 +153,7 @@ impl<'a, P: KernelModelProvider, G: KernelTextGateway> Kernel<'a, P, G> {
         let mut timing = CheckpointTime::capture(deadline);
         let mut usage = KernelUsage::default();
         let allow_tools = retry_budget.is_none();
-        let empty_error = |category| KernelRunError {
-            category,
-            usage: KernelUsage::default(),
-        };
+        let empty_error = |category| KernelRunError::new(category, KernelUsage::default());
         validate_context(turn, &context.call).map_err(empty_error)?;
         if turn.budget.used_steps != 0 || turn.budget.used_tool_calls != 0 {
             return Err(empty_error(ErrorCategory::Conflict));
@@ -198,10 +212,7 @@ impl<'a, P: KernelModelProvider, G: KernelTextGateway> Kernel<'a, P, G> {
         if checkpoint.0.restored {
             checkpoint
                 .validate_resuming(turn, context)
-                .map_err(|category| KernelRunError {
-                    category,
-                    usage: checkpoint.usage(),
-                })?;
+                .map_err(|category| KernelRunError::new(category, checkpoint.usage()))?;
         }
         let CheckpointData {
             owner,
@@ -215,10 +226,7 @@ impl<'a, P: KernelModelProvider, G: KernelTextGateway> Kernel<'a, P, G> {
             approval_id,
             ..
         } = *checkpoint.0;
-        let error = |category| KernelRunError {
-            category,
-            usage: progress.usage,
-        };
+        let error = |category| KernelRunError::new(category, progress.usage);
         validate_context(turn, &context.call).map_err(error)?;
         if owner != Owner::new(turn, &context.call)
             || (!restored && budget != turn.budget)
@@ -350,9 +358,15 @@ impl<'a, P: KernelModelProvider, G: KernelTextGateway> Kernel<'a, P, G> {
                 .complete_measured(request, child_context)
                 .await)
         })
-        .await
-        .map_err(ModelFailure::from)
-        .and_then(|outcome| outcome);
+        .await;
+        let model_error = result
+            .as_ref()
+            .ok()
+            .and_then(|outcome| outcome.as_ref().err())
+            .map(ModelFailure::to_public_error);
+        let result = result
+            .map_err(ModelFailure::from)
+            .and_then(|outcome| outcome);
         let receipt = match &result {
             Ok(reply) => Some(reply.usage),
             Err(failure) => failure.usage,
@@ -376,8 +390,10 @@ impl<'a, P: KernelModelProvider, G: KernelTextGateway> Kernel<'a, P, G> {
                 .await
                 .map_err(|category| execution.error(category))?;
         }
-        let ModelReply { action, .. } =
-            result.map_err(|failure| execution.error(failure.category))?;
+        let ModelReply { action, .. } = result.map_err(|failure| KernelRunError {
+            model_error,
+            ..execution.error(failure.category)
+        })?;
         accounting.map_err(|category| execution.error(category))?;
         check_active(&execution.cancellation, &call, call.deadline)
             .map_err(|category| execution.error(category))?;

@@ -1,4 +1,4 @@
-use crate::{CustomModelConfig, CustomModels, ProviderRegistration};
+use crate::{CustomModelConfig, ProviderRegistration, retry::RetryAdapter};
 use core_contracts::{CachedCustomModelList, CustomModelCache, CustomModelGateway};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -14,13 +14,21 @@ const CACHE_TTL: Duration = Duration::hours(24);
 const REFRESH_BACKOFF: std::time::Duration = std::time::Duration::from_secs(30);
 
 pub(super) struct RemoteModelsFetcher {
-    config: CustomModelConfig,
+    source: ModelSource,
     gateway: Arc<dyn CustomModelGateway>,
     cache: Arc<dyn CustomModelCache>,
     cache_key: String,
 }
 
-pub(super) struct ActiveModelDiscovery {
+enum ModelSource {
+    Explicit(CustomModelConfig),
+    Settings {
+        manual: ProviderRegistration,
+        max_retries: u32,
+    },
+}
+
+pub struct ActiveModelDiscovery {
     fetcher: Arc<RemoteModelsFetcher>,
     current: Mutex<RefreshState>,
 }
@@ -56,11 +64,30 @@ impl RemoteModelsFetcher {
             &config.default_model().provider_id,
         );
         Ok(Self {
-            config,
+            source: ModelSource::Explicit(config),
             gateway,
             cache,
             cache_key,
         })
+    }
+
+    pub(super) fn for_settings(
+        registration: &ProviderRegistration,
+        gateway: Arc<dyn CustomModelGateway>,
+        cache: Arc<dyn CustomModelCache>,
+        url: &str,
+        key: &str,
+        max_retries: u32,
+    ) -> Self {
+        Self {
+            source: ModelSource::Settings {
+                manual: registration.clone(),
+                max_retries,
+            },
+            gateway,
+            cache,
+            cache_key: cache_key(url, key, registration.provider_id()),
+        }
     }
 
     pub(super) async fn prepare(
@@ -85,7 +112,10 @@ impl RemoteModelsFetcher {
                 return Ok((None, self.registration(&[])?));
             }
         };
-        let registration = self.registration(&snapshot.models)?;
+        let registration = match self.registration(&snapshot.models) {
+            Ok(registration) => registration,
+            Err(_) => return Ok((None, self.registration(&[])?)),
+        };
         self.save_cache(&snapshot).await;
         Ok((Some(snapshot), registration))
     }
@@ -100,8 +130,26 @@ impl RemoteModelsFetcher {
     }
 
     fn registration(&self, models: &[String]) -> io::Result<ProviderRegistration> {
-        let model_ids: BTreeSet<_> = self
-            .config
+        let config = match &self.source {
+            ModelSource::Explicit(config) => config,
+            ModelSource::Settings {
+                manual,
+                max_retries,
+            } => {
+                let mut registration = manual.clone();
+                for id in models {
+                    if !registration.adapters.contains_key(id) {
+                        let adapter = self.gateway.model_adapter(id)?;
+                        registration
+                            .adapters
+                            .insert(id.clone(), RetryAdapter::wrap(adapter, *max_retries));
+                        registration.info.models.push(id.clone());
+                    }
+                }
+                return Ok(registration);
+            }
+        };
+        let model_ids: BTreeSet<_> = config
             .declared_models()
             .chain(models.iter().map(String::as_str))
             .collect();
@@ -109,7 +157,7 @@ impl RemoteModelsFetcher {
             .into_iter()
             .map(|id| Ok((id.to_owned(), self.gateway.model_adapter(id)?)))
             .collect::<io::Result<_>>()?;
-        self.config.prepare(adapters)
+        config.prepare(adapters)
     }
 
     async fn read_cache(&self) -> Option<(CatalogSnapshot, bool)> {
@@ -175,6 +223,16 @@ impl RemoteModelsFetcher {
 }
 
 impl ActiveModelDiscovery {
+    pub(super) fn pending(fetcher: Arc<RemoteModelsFetcher>) -> Self {
+        Self {
+            fetcher,
+            current: Mutex::new(RefreshState {
+                snapshot: None,
+                retry_at: None,
+            }),
+        }
+    }
+
     pub(super) fn new(
         fetcher: Arc<RemoteModelsFetcher>,
         snapshot: Option<CatalogSnapshot>,
@@ -190,7 +248,10 @@ impl ActiveModelDiscovery {
         }
     }
 
-    pub(super) async fn refresh_if_expired(&self, service: &CustomModels) {
+    pub async fn refresh_if_expired(
+        &self,
+        publish: impl FnOnce(ProviderRegistration) -> io::Result<()>,
+    ) {
         // Concurrent readers use the registered directory while one reader refreshes it.
         let Ok(mut current) = self.current.try_lock() else {
             return;
@@ -205,7 +266,7 @@ impl ActiveModelDiscovery {
         {
             return;
         }
-        match self.refresh(service, current.snapshot.as_ref()).await {
+        match self.refresh(current.snapshot.as_ref(), publish).await {
             Ok(snapshot) => {
                 current.retry_at = None;
                 let snapshot = current.snapshot.insert(snapshot);
@@ -220,12 +281,18 @@ impl ActiveModelDiscovery {
 
     async fn refresh(
         &self,
-        service: &CustomModels,
         current: Option<&CatalogSnapshot>,
+        publish: impl FnOnce(ProviderRegistration) -> io::Result<()>,
     ) -> io::Result<CatalogSnapshot> {
+        if current.is_none()
+            && let Some((snapshot, _)) = self.fetcher.read_cache().await
+        {
+            publish(self.fetcher.registration(&snapshot.models)?)?;
+            return Ok(snapshot);
+        }
         let snapshot = self.fetcher.fetch().await?;
         if current.is_none_or(|current| snapshot.models != current.models) {
-            service.update_catalog(self.fetcher.registration(&snapshot.models)?)?;
+            publish(self.fetcher.registration(&snapshot.models)?)?;
         }
         Ok(snapshot)
     }

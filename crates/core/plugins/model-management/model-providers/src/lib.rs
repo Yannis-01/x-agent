@@ -24,6 +24,7 @@ use tool_execution_contracts::services::TextToolCatalog;
 
 mod protocol;
 mod transport;
+pub use protocol::HttpsModelProtocol;
 
 #[derive(Debug, Error, Eq, PartialEq)]
 pub enum ProviderConfigError {

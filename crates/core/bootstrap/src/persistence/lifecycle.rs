@@ -7,8 +7,8 @@ use crate::{ServerState, observability::turn_metrics};
 use codeagent_plugin_agent_runtime::v1::application::TurnTransition;
 use codeagent_plugin_session_management::storage::StorageError;
 use core_contracts::{
-    DurableTurnTransition, DurableTurnVersion, TurnControlCommand, TurnControlReceipt,
-    TurnLifecycleError, TurnLifecycleErrorKind,
+    DurableTurnTransition, DurableTurnVersion, PublicModelError, TurnControlCommand,
+    TurnControlReceipt, TurnLifecycleError, TurnLifecycleErrorKind,
 };
 
 #[cfg(test)]
@@ -116,11 +116,17 @@ pub(crate) fn persist_runtime_turn_state(
     state: &ServerState,
     transition: &TurnTransition,
     promotion: Option<&TurnTransition>,
+    model_error: Option<PublicModelError>,
 ) -> Result<(), TurnPersistenceError> {
     let Some(backend) = state.turn_lifecycle() else {
         return Ok(());
     };
-    backend.commit_runtime_transition(durable_write(transition), promotion.map(durable_write))?;
+    let write = durable_write(transition);
+    let promotion = promotion.map(durable_write);
+    match model_error {
+        Some(error) => backend.commit_model_failure(write, promotion, error)?,
+        None => backend.commit_runtime_transition(write, promotion)?,
+    }
     turn_metrics::record_terminal(transition.after.state);
     capture_snapshot(state, transition);
     Ok(())

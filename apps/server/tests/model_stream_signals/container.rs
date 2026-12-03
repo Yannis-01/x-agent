@@ -55,25 +55,26 @@ async fn check_provider(model: SocketAddr, terminal: &str, expected: Option<&str
     let addr = service.addr;
     let job = service.serve();
     create_session(addr, SESSION).await;
-    let mut events = Sse::open(addr, SESSION, LAUNCHER, 0, None).await;
+    let mut events = Sse::open(addr, SESSION, LAUNCHER, None).await;
     let turn = submit(addr).await;
     let finished = timeout(DEADLINE, async {
         loop {
-            let event = events.next().await.body;
-            if matches!(
-                event["event_type"].as_str(),
-                Some("TurnCompleted" | "TurnFailed")
-            ) {
+            let event = events.next_for_session().await;
+            if matches!(event.event_type(), Some("TurnCompleted" | "TurnFailed")) {
                 break event;
             }
         }
     })
     .await
     .unwrap();
-    assert_eq!(finished["event_type"], terminal);
-    assert_eq!(finished["turn_id"], turn);
+    assert_eq!(finished.event_type(), Some(terminal));
+    assert_eq!(finished.turn_id(), Some(turn.as_str()));
     let replay = history(addr, SESSION, LAUNCHER).await;
-    assert!(replay.contains(&finished));
+    let fact = replay
+        .iter()
+        .find(|event| event["turn_id"] == turn && event["event_type"] == terminal)
+        .unwrap();
+    finished.assert_fact(fact);
     assert!(replay.iter().all(|event| event["event_type"] != "Token"));
     assert_eq!(assistant_text(data.path(), &turn).as_deref(), expected);
     drop(events);

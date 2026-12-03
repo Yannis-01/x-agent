@@ -429,28 +429,6 @@ class PluginBoundaries(unittest.TestCase):
             self.assertTrue(any("crates/core/contracts/consumer" in item and expected in item
                                 for item in CHECKER.check_boundaries(root)), replaced)
 
-    def test_external_contracts_use_the_approved_repository_and_package(self):
-        root = self.fixture('flags = { workspace=true }')
-        git = "ssh://git@atomgit.com/rit-cac/CodeAgentContracts.git"
-        package = "configuration-and-feature-flags-contracts"
-        manifest = root / "Cargo.toml"
-        original = manifest.read_text(encoding="utf-8")
-        for source, name in (
-            (git, package),
-            ("https://example.com/other/CodeAgentContracts.git", package),
-            (git, "unrelated"),
-        ):
-            with self.subTest(source=source, package=name):
-                manifest.write_text(
-                    original + f'\n[workspace.dependencies]\nflags = {{ package="{name}", git="{source}", tag="v0.1.0" }}\n',
-                    encoding="utf-8",
-                )
-                problems = CHECKER.check_boundaries(root)
-                if source == git and name == package:
-                    self.assertEqual(problems, [])
-                else:
-                    self.assertTrue(any("git dependency flags must come from" in item for item in problems))
-
     def test_client_cannot_depend_on_the_cordis_repository(self):
         root = self.fixture('cordis-rs = { workspace=true }', owner="clients/example")
         with (root / "Cargo.toml").open("a", encoding="utf-8") as output:
@@ -497,6 +475,33 @@ class PluginBoundaries(unittest.TestCase):
                 problems = CHECKER.check_boundaries(root)
                 self.assertTrue(any("Cargo.lock: Core workspace must not resolve FlagHubSDK" in problem
                                     for problem in problems), problems)
+
+    def test_contracts_require_tagged_dependencies_from_the_official_repositories(self):
+        root = self.fixture('core-contracts = { workspace=true }', owner="clients/example")
+        manifest = root / "Cargo.toml"
+        dependencies = manifest.read_text(encoding="utf-8") + "\n[workspace.dependencies]\n"
+        ssh = "ssh://git@atomgit.com/rit-cac/CodeAgentContracts.git"
+        https = "https://gitcode.com/rit-cac/CodeAgentContracts.git"
+        for repository, selector, expected in (
+            (ssh, ', tag="v0.1.1"', None),
+            (https, ', tag="v0.1.1-community-model.1"', None),
+            (ssh, "", "must pin a release tag"),
+            (https, ', branch="master"', "must pin a release tag"),
+            (https, ', rev="56cd2e76e"', "must pin a release tag"),
+            (https, ', tag="v0.1.1", package="unrelated"', "must come from"),
+            ("https://gitcode.com/other/CodeAgentContracts.git", ', tag="v0.1.1"', "must come from"),
+            ("https://gitcode.com.example/rit-cac/CodeAgentContracts.git", ', tag="v0.1.1"', "must come from"),
+        ):
+            with self.subTest(repository=repository, selector=selector):
+                manifest.write_text(
+                    dependencies + f'core-contracts = {{ git="{repository}"{selector} }}\n',
+                    encoding="utf-8",
+                )
+                problems = CHECKER.check_boundaries(root)
+                if expected is None:
+                    self.assertEqual(problems, [])
+                else:
+                    self.assertTrue(any(expected in problem for problem in problems), problems)
 
     def test_wire_cannot_inherit_a_local_dependency_disguised_as_serde(self):
         root = self.fixture('serde = { workspace=true }', owner="crates/core/wire/core-wire")

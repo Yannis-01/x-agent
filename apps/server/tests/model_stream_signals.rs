@@ -40,7 +40,7 @@ async fn the_capacity_fixture_size_does_not_limit_live_event_connections() {
     create_session(address, SESSION).await;
 
     let connections = futures_util::future::join_all(
-        (0..33).map(|_| Sse::open(address, SESSION, LAUNCHER, 0, None)),
+        (0..33).map(|_| Sse::open(address, SESSION, LAUNCHER, None)),
     )
     .await;
     assert_eq!(connections.len(), 33);
@@ -78,9 +78,12 @@ async fn streaming_tokens_precede_durable_completion_and_reconnect_only_replays_
     }
 
     let other_head = history(addr, OTHER_SESSION, reader).await.len() as u64;
-    let mut other_sse = Sse::open(addr, OTHER_SESSION, reader, other_head, None).await;
+    let mut other_sse = Sse::open(addr, OTHER_SESSION, reader, None).await;
     let mut other_ws = ws(addr, OTHER_SESSION, reader, other_head).await;
-    let mut sse = Sse::open(addr, SESSION, reader, 0, None).await;
+    let mut sse = Sse::open(addr, SESSION, reader, None).await;
+    let snapshot_path = format!("/api/v1/event/snapshot?session_id={SESSION}");
+    let before_submit = wire::get_json(addr, &snapshot_path, reader).await;
+    let replay_anchor = before_submit["last_event_id"].as_str().unwrap();
     let mut socket = ws(addr, SESSION, LAUNCHER, 0).await;
     let mut surviving_socket = ws(addr, SESSION, reader, 0).await;
     let turn = submit(addr).await;
@@ -89,12 +92,9 @@ async fn streaming_tokens_precede_durable_completion_and_reconnect_only_replays_
     let prelude = history(addr, SESSION, reader).await;
     assert!(!prelude.is_empty());
     let prelude_head = prelude.last().unwrap()["sequence"].as_u64().unwrap();
-    let mut sse_cursor = Cursor::new(SESSION, 0);
     let mut ws_cursor = Cursor::new(SESSION, 0);
     let mut surviving_cursor = Cursor::new(SESSION, 0);
-    while sse_cursor.sequence < prelude_head {
-        sse_cursor.observe(&sse.next().await);
-    }
+    let live_ids = assert_bus_facts(&mut sse, &prelude).await;
     while ws_cursor.sequence < prelude_head {
         ws_cursor.observe(&ws_frame(&mut socket).await);
     }
@@ -103,7 +103,7 @@ async fn streaming_tokens_precede_durable_completion_and_reconnect_only_replays_
     }
 
     model.token("第一段").await;
-    sse.next()
+    sse.next_for_session()
         .await
         .assert_token(SESSION, &turn, "第一段", 1, 1, version);
     ws_frame(&mut socket)
@@ -117,32 +117,21 @@ async fn streaming_tokens_precede_durable_completion_and_reconnect_only_replays_
 
     drop(sse);
     drop(socket);
-    let snap = wire::get_json(
-        addr,
-        &format!("/api/v1/sessions/{SESSION}/snapshot"),
-        reader,
-    )
-    .await;
-    let snapshot_sequence = snap["last_sequence"].as_u64().unwrap();
-    assert!(snapshot_sequence <= prelude_head);
+    let snap = wire::get_json(addr, &snapshot_path, reader).await;
+    let sessions = snap["state"]["sessions"].as_array().unwrap();
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0]["session_id"], SESSION);
+    assert_eq!(sessions[0]["snapshot"]["last_sequence"], prelude_head);
+    assert_eq!(snap["last_event_id"], *live_ids.last().unwrap());
     assert!(!snap.to_string().contains("第一段"));
-    // 周期快照可以追平提交头。这里显式使用较旧的 URL 游标，验证
-    // Last-Event-ID 仍以客户端实际读完的位置续订，避免依赖后台调度时序。
-    let stale_sequence = snapshot_sequence.min(sse_cursor.sequence.saturating_sub(1));
-    assert!(stale_sequence < sse_cursor.sequence);
-    let mut sse = Sse::open(
-        addr,
-        SESSION,
-        reader,
-        stale_sequence,
-        Some(sse_cursor.sequence),
-    )
-    .await;
+    // 总线的传输游标独立于会话游标。从提交前的位置重连应收到相同的事实和传输 ID。
+    let mut sse = Sse::open(addr, SESSION, reader, Some(replay_anchor)).await;
+    assert_eq!(assert_bus_facts(&mut sse, &prelude).await, live_ids);
     let mut socket = ws(addr, SESSION, LAUNCHER, ws_cursor.sequence).await;
     model.token("第二段").await;
-    sse.next()
+    sse.next_for_session()
         .await
-        .assert_token(SESSION, &turn, "第二段", 1, 2, version);
+        .assert_token(SESSION, &turn, "第二段", 2, 2, version);
     ws_frame(&mut socket)
         .await
         .assert_token(SESSION, &turn, "第二段", 1, 2, version);
@@ -152,11 +141,12 @@ async fn streaming_tokens_precede_durable_completion_and_reconnect_only_replays_
 
     model.finish().await;
     let sse_completed = loop {
-        let frame = sse.next().await;
-        sse_cursor.observe(&frame);
-        if frame.body["event_type"] == "TurnCompleted" {
-            break frame.body;
+        let frame = sse.next_for_session().await;
+        if frame.event_type() == Some("TurnCompleted") {
+            assert_eq!(frame.kind, "task.completed");
+            break frame;
         }
+        assert_ne!(frame.kind, "message.part.delta", "重连后不能重放旧 Token");
     };
     let ws_completed = loop {
         let frame = ws_frame(&mut socket).await;
@@ -165,10 +155,10 @@ async fn streaming_tokens_precede_durable_completion_and_reconnect_only_replays_
             break frame.body;
         }
     };
-    assert_eq!(sse_completed, ws_completed);
+    sse_completed.assert_fact(&ws_completed);
     let stored = history(addr, SESSION, reader).await;
     assert_eq!(&stored[..prelude.len()], prelude.as_slice());
-    assert!(stored.iter().any(|event| event == &sse_completed));
+    assert!(stored.iter().any(|event| event == &ws_completed));
     assert_eq!(
         assistant_text(data.path(), &turn).as_deref(),
         Some("第一段第二段")
@@ -184,9 +174,25 @@ async fn streaming_tokens_precede_durable_completion_and_reconnect_only_replays_
         )
         .unwrap();
     assert_eq!(usage, (7, 3));
+    // 实例流仍可收到同目录的其他会话持久事实。只有订阅目标能收到实时 Token。
+    loop {
+        let fact = other_sse.next().await;
+        assert_ne!(
+            fact.kind, "message.part.delta",
+            "另一会话不能收到这次 Token"
+        );
+        if fact.event_type() == Some("TurnCompleted") && fact.turn_id() == Some(turn.as_str()) {
+            fact.assert_fact(&ws_completed);
+            break;
+        }
+    }
     let quiet = Duration::from_millis(700);
     let (other_http, other_socket) = tokio::join!(
-        timeout(quiet, other_sse.next()),
+        timeout(quiet, async {
+            loop {
+                assert_ne!(other_sse.next().await.kind, "message.part.delta");
+            }
+        }),
         timeout(quiet, ws_frame(&mut other_ws))
     );
     assert!(
@@ -205,30 +211,33 @@ async fn interrupted_model_stream_never_persists_partial_assistant_text_as_a_fac
     let addr = service.addr;
     let job = service.serve();
     create_session(addr, SESSION).await;
-    let mut sse = Sse::open(addr, SESSION, LAUNCHER, 0, None).await;
+    let mut sse = Sse::open(addr, SESSION, LAUNCHER, None).await;
     let turn = submit(addr).await;
     model.entered().await;
     let version = active_turn_version(data.path(), &turn);
     model.token("中断前预览").await;
-    let mut cursor = Cursor::new(SESSION, 0);
     loop {
-        let frame = sse.next().await;
-        if frame.body["event_type"] == "Token" {
+        let frame = sse.next_for_session().await;
+        if frame.kind == "message.part.delta" {
             frame.assert_token(SESSION, &turn, "中断前预览", 1, 1, version);
             break;
         }
-        cursor.observe(&frame);
     }
     model.disconnect();
-    loop {
-        let frame = sse.next().await;
-        cursor.observe(&frame);
-        assert_ne!(frame.body["event_type"], "TurnCompleted");
-        if frame.body["event_type"] == "TurnFailed" {
-            break;
+    let failed = loop {
+        let frame = sse.next_for_session().await;
+        assert_ne!(frame.event_type(), Some("TurnCompleted"));
+        if frame.event_type() == Some("TurnFailed") {
+            assert_eq!(frame.kind, "task.failed");
+            break frame;
         }
-    }
+    };
     let facts = history(addr, SESSION, LAUNCHER).await;
+    let failure = facts
+        .iter()
+        .find(|event| event["event_type"] == "TurnFailed")
+        .unwrap();
+    failed.assert_fact(failure);
     assert!(
         !serde_json::to_string(&facts)
             .unwrap()
@@ -237,6 +246,24 @@ async fn interrupted_model_stream_never_persists_partial_assistant_text_as_a_fac
     assert!(assistant_text(data.path(), &turn).is_none());
     drop(sse);
     job.stop().await;
+}
+
+async fn assert_bus_facts(sse: &mut Sse, facts: &[Value]) -> Vec<String> {
+    let mut ids = Vec::with_capacity(facts.len());
+    for fact in facts {
+        loop {
+            let frame = sse.next_for_session().await;
+            assert_ne!(frame.kind, "message.part.delta", "持久事实前不应读到 Token");
+            if frame.event_type().is_some() {
+                frame.assert_fact(fact);
+                let id = frame.durable_id().to_owned();
+                assert!(!ids.contains(&id));
+                ids.push(id);
+                break;
+            }
+        }
+    }
+    ids
 }
 
 struct PreparedService {

@@ -10,6 +10,7 @@ use codeagent_plugin_cac_llm::{CatalogConfig, ProviderRegistration};
 use codeagent_plugin_model_providers::LoopbackModelProvider;
 use core_bootstrap::LocalService;
 use core_contracts::ModelRef;
+use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use std::{io, net::SocketAddr, path::Path, sync::Arc, time::Duration};
 use tokio::{
@@ -18,6 +19,10 @@ use tokio::{
     sync::{Notify, mpsc, oneshot},
     task::JoinHandle,
     time::timeout,
+};
+use tokio_tungstenite::{
+    connect_async,
+    tungstenite::{Message, client::IntoClientRequest},
 };
 
 const AUTH: &str = "local-model-catalog-test";
@@ -171,6 +176,114 @@ async fn personal_preference_only_initializes_new_sessions() {
     create_session(address, &json!({"session_id":"after-clear"}), &first).await;
     stop.send(()).unwrap();
     timeout(DEADLINE, server).await.unwrap().unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn single_turn_override_and_restore_default_use_the_expected_providers() {
+    let directory = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_address = listener.local_addr().unwrap();
+    let (requests, mut received) = mpsc::unbounded_channel();
+    let router = Router::new()
+        .route("/v1/chat/completions", post(complete))
+        .with_state(Upstream {
+            requests,
+            resume: Arc::new(Notify::new()),
+        });
+    let upstream = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let (address, stop, server) = start(directory.path(), upstream_address).await;
+    let first = json!({"provider_id":"first", "model_id":"model-a"});
+    let second = json!({"provider_id":"second", "model_id":"model-b"});
+    create_session(address, &json!({"session_id":"catalog-session"}), &first).await;
+
+    let override_input = json!({
+        "request_id":"one-override", "idempotency_key":"override-key", "input":"one override",
+        "model": second,
+    });
+    let (status, admitted) = request(address, "POST", TURNS, Some(override_input.clone())).await;
+    assert_eq!(status, 202, "{admitted}");
+    expect_request(&mut received, "one override", "model-b", "key-b").await;
+    wait_completed(address, admitted["turn_id"].as_str().unwrap()).await;
+    assert_selection(address, &first).await;
+    let next = submit(address, "ordinary-turn").await;
+    expect_request(&mut received, "ordinary-turn", "model-a", "key-a").await;
+    wait_completed(address, &next).await;
+
+    let (status, preference) = request(
+        address,
+        "PUT",
+        DEFAULT_MODEL,
+        Some(json!({"model": second})),
+    )
+    .await;
+    assert_eq!(status, 200, "{preference}");
+    for _ in 0..2 {
+        let (status, selected) = request(
+            address,
+            "PUT",
+            &format!("{SESSION}/model"),
+            Some(json!({"selection":{"kind":"default"}})),
+        )
+        .await;
+        assert_eq!(status, 200, "{selected}");
+        assert_eq!(selected["model_selection"], second);
+    }
+    let (status, events) = request(address, "GET", &format!("{SESSION}/events"), None).await;
+    assert_eq!(status, 200, "{events}");
+    assert_eq!(
+        events["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|event| event["event_type"] == "ModelSwitched")
+            .count(),
+        1
+    );
+
+    let (status, replayed) = request(address, "POST", TURNS, Some(override_input.clone())).await;
+    assert_eq!(status, 202, "{replayed}");
+    assert_eq!(replayed, admitted);
+    let mut upgrade = format!("ws://{address}{SESSION}/events/ws")
+        .into_client_request()
+        .unwrap();
+    upgrade
+        .headers_mut()
+        .insert("authorization", format!("Bearer {AUTH}").parse().unwrap());
+    let (mut socket, _) = timeout(DEADLINE, connect_async(upgrade))
+        .await
+        .unwrap()
+        .unwrap();
+    let mut websocket_input = override_input.clone();
+    websocket_input["session_id"] = json!("catalog-session");
+    let frame = json!({"type":"submit_turn", "payload":websocket_input});
+    socket
+        .send(Message::Text(frame.to_string().into()))
+        .await
+        .unwrap();
+    let ws_replay = timeout(DEADLINE, async {
+        while let Some(frame) = socket.next().await {
+            if let Message::Text(text) = frame.unwrap() {
+                let payload: Value = serde_json::from_str(&text).unwrap();
+                if payload["request_id"] == "one-override" {
+                    return payload;
+                }
+            }
+        }
+        panic!("WebSocket closed before replying")
+    })
+    .await
+    .unwrap();
+    assert_eq!(ws_replay["type"], "turn_accepted", "{ws_replay}");
+    assert_eq!(ws_replay["payload"], admitted);
+    drop(socket);
+    let mut conflict = override_input;
+    conflict["model"] = first;
+    let (status, _) = request(address, "POST", TURNS, Some(conflict)).await;
+    assert_eq!(status, 409);
+    assert!(received.try_recv().is_err());
+    stop.send(()).unwrap();
+    timeout(DEADLINE, server).await.unwrap().unwrap().unwrap();
+    upstream.abort();
 }
 
 async fn create_session(address: SocketAddr, input: &Value, expected_model: &Value) {

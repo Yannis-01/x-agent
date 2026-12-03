@@ -10,7 +10,7 @@ const ALPHA: &str = "/api/v1/sessions/alpha/events";
 const FOREIGN: &str = "/api/v1/sessions/foreign-secret/events";
 
 #[tokio::test]
-async fn invalid_cursor_recovers_from_the_authorized_snapshot_in_every_transport() {
+async fn invalid_session_cursor_recovers_from_the_authorized_snapshot_over_http_and_websocket() {
     let data = cursor_fixture();
     let (service, token) = start_device_reader(data.path()).await;
     let headers = format!("Authorization: Bearer {}\r\n", token.expose_secret());
@@ -26,11 +26,9 @@ async fn invalid_cursor_recovers_from_the_authorized_snapshot_in_every_transport
     // 超前和外会话游标都从当前 Session 的快照恢复，不回显外会话标识。
     for cursor in ["alpha:999", "foreign-secret:1"] {
         let query = format!("?cursor={cursor}");
-        for suffix in ["", "/stream"] {
-            let response = get(service.addr, &format!("{ALPHA}{suffix}{query}"), &headers).await;
-            assert!(response.starts_with("HTTP/1.1 400"), "{response}");
-            assert_cursor_reset(&http_body(&response), &known_snapshot);
-        }
+        let response = get(service.addr, &format!("{ALPHA}{query}"), &headers).await;
+        assert!(response.starts_with("HTTP/1.1 400"), "{response}");
+        assert_cursor_reset(&http_body(&response), &known_snapshot);
         let problem = denied_upgrade(
             service.addr,
             &format!("{ALPHA}/ws{query}"),
@@ -40,16 +38,6 @@ async fn invalid_cursor_recovers_from_the_authorized_snapshot_in_every_transport
         .await;
         assert_cursor_reset(&problem, &known_snapshot);
     }
-    let headers_with_last_event = format!("{headers}Last-Event-ID: foreign-secret:1\r\n");
-    let response = get(
-        service.addr,
-        &format!("{ALPHA}/stream"),
-        &headers_with_last_event,
-    )
-    .await;
-    assert!(response.starts_with("HTTP/1.1 400"), "{response}");
-    assert_cursor_reset(&http_body(&response), &known_snapshot);
-
     let handshake = ws_request(
         service.addr,
         &format!("{ALPHA}/ws?cursor=alpha:2"),
@@ -105,18 +93,24 @@ async fn isolated_and_unauthorized_paths_omit_cursor_recovery_data() {
     assert!(response.starts_with("HTTP/1.1 400"), "{response}");
     assert_no_reset(&http_body(&response));
 
-    for (path, code, secret) in [
-        (ALPHA, 401, None),
-        (FOREIGN, 404, Some(token.expose_secret())),
+    for (path, session, code, secret) in [
+        (ALPHA, "alpha", 401, None),
+        (FOREIGN, "foreign-secret", 404, Some(token.expose_secret())),
     ] {
         let request_headers = secret.map(|_| headers.as_str()).unwrap_or_default();
-        for suffix in ["", "/stream"] {
-            let response = get(
-                service.addr,
-                &format!("{path}{suffix}?cursor=alpha:999"),
+        let sse_headers = format!("{request_headers}Last-Event-ID: alpha:999\r\n");
+        for (url, auth) in [
+            (format!("{path}?cursor=alpha:999"), request_headers),
+            (
+                format!("/api/v1/event?session_id={session}"),
+                sse_headers.as_str(),
+            ),
+            (
+                format!("/api/v1/event/snapshot?session_id={session}"),
                 request_headers,
-            )
-            .await;
+            ),
+        ] {
+            let response = get(service.addr, &url, auth).await;
             assert!(
                 response.starts_with(&format!("HTTP/1.1 {code}")),
                 "{response}"
@@ -142,21 +136,14 @@ async fn isolated_and_unauthorized_paths_omit_cursor_recovery_data() {
         ("alpha:0", 409, "session_recovery_required"),
         ("alpha:999", 400, "validation"),
     ] {
-        for suffix in ["", "/stream"] {
-            let response = get(
-                service.addr,
-                &format!("{ALPHA}{suffix}?cursor={cursor}"),
-                &headers,
-            )
-            .await;
-            assert!(
-                response.starts_with(&format!("HTTP/1.1 {status}")),
-                "{response}"
-            );
-            let problem = http_body(&response);
-            assert_eq!(problem["code"], code);
-            assert_no_reset(&problem);
-        }
+        let response = get(service.addr, &format!("{ALPHA}?cursor={cursor}"), &headers).await;
+        assert!(
+            response.starts_with(&format!("HTTP/1.1 {status}")),
+            "{response}"
+        );
+        let problem = http_body(&response);
+        assert_eq!(problem["code"], code);
+        assert_no_reset(&problem);
         let problem = denied_upgrade(
             service.addr,
             &format!("{ALPHA}/ws?cursor={cursor}"),

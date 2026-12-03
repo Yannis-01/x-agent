@@ -18,24 +18,233 @@ use super::{
     scoped_operator_token, shutdown, snapshot_worker, stop_control, ui, wait_for_shutdown,
     worker_startup,
 };
+use crate::model_provider_http::ProviderManagement;
 use crate::{ServerState, router_with_transport};
 use axum::Extension;
 use codeagent_plugin_agent_runtime::v1::agent_loop::{KernelModelProvider, KernelTextGateway};
 use codeagent_plugin_cac_llm::{CacLlmPlugin, CatalogConfig, CatalogPlugin};
-use codeagent_plugin_model_custom::{
-    CustomModelConfig, CustomModelPlugin, CustomModelPluginConfig, CustomModels,
+use codeagent_plugin_configuration_and_feature_flags::settings::{
+    SettingsPaths, storage::FileTarget,
 };
-use codeagent_plugin_model_providers::HttpsModelGateway;
+use codeagent_plugin_model_custom::{
+    CustomModelConfig, CustomModelPlugin, CustomModelPluginConfig, CustomModels, CustomSettings,
+    ModelProtocol, ProviderSnapshot, replace_provider_snapshots,
+};
+use codeagent_plugin_model_providers::{HttpsModelGateway, HttpsModelProtocol};
 use codeagent_plugin_model_selection::{ModelSelectionPlugin, SelectionConfig};
-use model_access_contracts::services::LlmRuntime;
+use core_contracts::{CustomModelCache, CustomModelGateway, ModelRef, ModelRouteScope};
+use model_access_contracts::services::{LlmRuntime, ScopedAdapterHandle};
 use model_selection_contracts::services::ModelSelector;
+use sha2::{Digest, Sha256};
 use std::{
+    collections::BTreeMap,
     future::Future,
     io,
-    sync::Arc,
+    path::Path,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 use tokio::sync::watch;
+use zeroize::Zeroizing;
+
+use super::settings_model_credentials;
+
+pub(crate) fn prepare_settings_models(
+    input: Option<&[u8]>,
+    cache: Option<Arc<dyn CustomModelCache>>,
+) -> io::Result<
+    Option<(
+        ModelRef,
+        Vec<codeagent_plugin_model_custom::ProviderRegistration>,
+    )>,
+> {
+    CustomSettings::parse(input, None)?.prepare_models(
+        connect_settings_gateway,
+        settings_model_credentials::decrypt,
+        true,
+        cache,
+    )
+}
+
+fn connect_settings_gateway(
+    protocol: ModelProtocol<'_>,
+    url: &str,
+    key: &str,
+) -> io::Result<Arc<dyn CustomModelGateway>> {
+    let protocol = match protocol {
+        ModelProtocol::OpenAiChat => HttpsModelProtocol::OpenAiChat,
+        ModelProtocol::OpenAiResponses => HttpsModelProtocol::OpenAiResponses,
+        ModelProtocol::Unregistered(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "model protocol is not registered",
+            ));
+        }
+    };
+    Ok(Arc::new(HttpsModelGateway::with_protocol(
+        url, key, protocol,
+    )?))
+}
+
+fn read_optional_model_settings(
+    root: &Path,
+    path: &Path,
+) -> io::Result<Option<Zeroizing<Vec<u8>>>> {
+    let document = FileTarget::resolve(root, path)
+        .and_then(|target| target.read())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "could not read model settings"))?;
+    document
+        .map(|document| serde_json::to_vec(&document).map(Zeroizing::new))
+        .transpose()
+        .map_err(io::Error::other)
+}
+
+struct ProjectModelSnapshots {
+    cache: Option<Arc<dyn CustomModelCache>>,
+    entries: Mutex<BTreeMap<(String, String), ProjectModelSnapshot>>,
+}
+
+struct ProjectModelSnapshot {
+    revision: Option<[u8; 32]>,
+    generation: Arc<()>,
+    handle: ScopedAdapterHandle,
+    providers: BTreeMap<String, ProviderSnapshot>,
+}
+
+impl ProjectModelSnapshots {
+    fn load(
+        &self,
+        catalog: &LlmRuntime,
+        management: &ProviderManagement,
+        scope: &ModelRouteScope,
+        root: &Path,
+    ) -> io::Result<()> {
+        let Some(workspace) = &scope.workspace_id else {
+            return Ok(());
+        };
+        let key = (scope.owner_id.clone(), workspace.clone());
+        let mut entries = self
+            .entries
+            .lock()
+            .map_err(|_| io::Error::other("model settings snapshot is unavailable"))?;
+        let bytes = read_optional_model_settings(root, Path::new(".cac/settings.local.json"))?;
+        let revision = bytes
+            .as_ref()
+            .map(|bytes| Sha256::digest(bytes.as_slice()).into());
+        if entries
+            .get(&key)
+            .is_some_and(|current| current.revision == revision)
+        {
+            return Ok(());
+        }
+        if bytes.is_none() && !entries.contains_key(&key) {
+            return Ok(());
+        }
+        let settings = CustomSettings::parse(None, bytes.as_ref().map(|bytes| bytes.as_slice()))?;
+        let masks = settings
+            .providers
+            .keys()
+            .cloned()
+            .chain(settings.legacy_providers.keys().cloned())
+            .collect();
+        let registrations = settings
+            .prepare_models(
+                connect_settings_gateway,
+                settings_model_credentials::decrypt,
+                false,
+                self.cache.clone(),
+            )?
+            .map_or_else(Vec::new, |(_, providers)| providers);
+        let empty = BTreeMap::new();
+        let previous = entries.get(&key).map_or(&empty, |scope| &scope.providers);
+        let providers = replace_provider_snapshots(registrations, previous)?;
+        let unlisted = providers
+            .values()
+            .filter(|provider| !provider.registration.is_listed())
+            .map(|provider| provider.registration.provider_id().to_owned())
+            .collect::<Vec<_>>();
+        let registrations = providers
+            .values()
+            .map(|provider| provider.registration.clone().into_parts())
+            .collect();
+        let registration_error =
+            |error: core_contracts::ErrorCategory| io::Error::other(error.code());
+        management.publish_project(scope, bytes.as_ref().map(|bytes| bytes.as_slice()), || {
+            let generation = Arc::new(());
+            if let Some(current) = entries.get_mut(&key) {
+                current
+                    .handle
+                    .replace_with_visibility(registrations, masks, &unlisted)
+                    .map_err(registration_error)?;
+                current.revision = revision;
+                current.generation = generation;
+                current.providers = providers;
+            } else {
+                let handle = catalog
+                    .register_scoped_adapters_with_visibility(
+                        scope,
+                        registrations,
+                        masks,
+                        &unlisted,
+                    )
+                    .map_err(registration_error)?;
+                entries.insert(
+                    key,
+                    ProjectModelSnapshot {
+                        revision,
+                        generation,
+                        handle,
+                        providers,
+                    },
+                );
+            }
+            Ok(())
+        })
+    }
+
+    async fn refresh(&self, scope: ModelRouteScope) {
+        let Some(workspace) = scope.workspace_id else {
+            return;
+        };
+        let key = (scope.owner_id, workspace);
+        let Some((generation, discovery)) = self.entries.lock().ok().and_then(|entries| {
+            entries.get(&key).map(|source| {
+                (
+                    source.generation.clone(),
+                    source
+                        .providers
+                        .values()
+                        .filter_map(|provider| provider.discovery.clone())
+                        .collect::<Vec<_>>(),
+                )
+            })
+        }) else {
+            return;
+        };
+        futures_util::future::join_all(discovery.iter().map(|directory| {
+            directory.refresh_if_expired(|registration| {
+                let mut entries = self
+                    .entries
+                    .lock()
+                    .map_err(|_| io::Error::other("model settings snapshot is unavailable"))?;
+                let entry = entries
+                    .get_mut(&key)
+                    .filter(|entry| Arc::ptr_eq(&entry.generation, &generation))
+                    .ok_or_else(|| io::Error::other("model settings snapshot has retired"))?;
+                let (provider, adapters) = registration.clone().into_parts();
+                entry
+                    .handle
+                    .update_catalog(provider, adapters)
+                    .map_err(|error| io::Error::other(error.code()))?;
+                if let Some(provider) = entry.providers.get_mut(registration.provider_id()) {
+                    provider.registration = registration;
+                }
+                Ok(())
+            })
+        }))
+        .await;
+    }
+}
 
 /// 接纳新 Turn 时只使用仍在线的 Provider 身份，确保持久记录与执行代次一致。
 pub(super) fn bind_static_provider_admission<P>(
@@ -106,6 +315,61 @@ impl LocalService {
         Box::pin(self.serve_with_registered_models(catalog, gateway, stop)).await
     }
 
+    /// Assemble the service user's Settings. Project providers are loaded only for authorized workspaces.
+    pub async fn serve_with_settings_models<G: KernelTextGateway + 'static>(
+        mut self,
+        gateway: G,
+        stop: impl Future<Output = ()> + Send + 'static,
+    ) -> io::Result<()> {
+        if self.maintenance {
+            return self.serve_until(stop).await;
+        }
+        let prepared: io::Result<_> = (|| {
+            let paths = SettingsPaths::from_env().map_err(io::Error::other)?;
+            let user = read_optional_model_settings(&paths.user_dir, Path::new("settings.json"))?;
+            let management = Arc::new(ProviderManagement::new(
+                &paths.user_dir,
+                user.as_ref().map(|bytes| bytes.as_slice()),
+            )?);
+            let (model, registrations) = prepare_settings_models(
+                user.as_ref().map(|bytes| bytes.as_slice()),
+                self.state
+                    .storage
+                    .clone()
+                    .map(|store| Arc::new(store) as Arc<dyn CustomModelCache>),
+            )?
+            .unwrap_or_else(|| {
+                (
+                    ModelRef {
+                        provider_id: String::new(),
+                        model_id: String::new(),
+                    },
+                    Vec::new(),
+                )
+            });
+            Ok((management, model, registrations))
+        })();
+        let (management, default_model, registrations) = match prepared {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                self.abort_startup(ReasonCode::InvalidConfiguration).await;
+                return Err(error);
+            }
+        };
+        if registrations.is_empty() && self.require_no_wasi_routes().is_err() {
+            return self.serve_until(stop).await;
+        }
+        self.require_no_wasi_routes()?;
+        Box::pin(self.serve_with_custom_registrations(
+            default_model,
+            CustomModelPluginConfig::from_registrations(registrations),
+            Some(management),
+            gateway,
+            stop,
+        ))
+        .await
+    }
+
     /// 装配 Custom 插件的网关和存储，挂载模型服务并启动调度。
     pub async fn serve_with_custom_models<G: KernelTextGateway + 'static>(
         mut self,
@@ -135,6 +399,18 @@ impl LocalService {
                 return Err(error);
             }
         };
+        Box::pin(self.serve_with_custom_registrations(default_model, custom, None, gateway, stop))
+            .await
+    }
+
+    async fn serve_with_custom_registrations<G: KernelTextGateway + 'static>(
+        mut self,
+        default_model: ModelRef,
+        custom: CustomModelPluginConfig,
+        management: Option<Arc<ProviderManagement>>,
+        gateway: G,
+        stop: impl Future<Output = ()> + Send + 'static,
+    ) -> io::Result<()> {
         let catalog = match self
             .runtime
             .mount_service::<_, LlmRuntime>(CacLlmPlugin, default_model)
@@ -158,6 +434,27 @@ impl LocalService {
             }
         };
         self.state.active_custom_models = Some(models);
+        if let Some(management) = management {
+            let runtime = catalog.clone();
+            let snapshots = Arc::new(ProjectModelSnapshots {
+                cache: self
+                    .state
+                    .storage
+                    .clone()
+                    .map(|store| Arc::new(store) as Arc<dyn CustomModelCache>),
+                entries: Mutex::new(BTreeMap::new()),
+            });
+            let loader = snapshots.clone();
+            let source = management.clone();
+            self.state.model_settings_loader = Some(Arc::new(move |scope, root| {
+                loader.load(&runtime, &source, scope, root)
+            }));
+            self.state.model_settings_refresh = Some(Arc::new(move |scope| {
+                let snapshots = snapshots.clone();
+                Box::pin(async move { snapshots.refresh(scope).await })
+            }));
+            self.state.model_provider_management = Some(management);
+        }
         Box::pin(self.serve_with_registered_models(catalog, gateway, stop)).await
     }
 
