@@ -94,6 +94,8 @@ impl CompactAuto {
             }
         };
         let operation_id = Uuid::new_v4().to_string();
+        // TODO(design): compact 正式实现提交链后，started/ended 应统一使用
+        // `request_compaction` 回执的 operation_id；当前 CompactRequest 不接收外部操作 ID。
         self.publish_started(&payload.session_id, &operation_id);
         let request = CompactRequest {
             trigger: CompactTrigger::Auto,
@@ -250,6 +252,7 @@ impl CompactAuto {
             }
         };
         self.clear_compacting(session_id);
+        // TODO(design): 摘要增量文本来自 compact 主流程；当前回执不含正文，delta 事件待接入。
         let ended = CompactionEnded {
             session_id: session_id.clone(),
             operation_id: operation_id.to_owned(),

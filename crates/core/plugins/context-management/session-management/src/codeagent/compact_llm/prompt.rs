@@ -174,13 +174,14 @@ pub fn select_messages(
     direction: Option<CompactDirection>,
     message_id: Option<&MessageId>,
 ) -> Result<(Vec<Message>, Vec<Message>), CompactError> {
-    let Some(direction) = direction else {
-        return Ok((messages.to_vec(), Vec::new()));
-    };
-    let Some(message_id) = message_id else {
-        return Err(CompactError::ValidationFailed(
-            "partial compaction requires a pivot message".to_owned(),
-        ));
+    let (direction, message_id) = match (direction, message_id) {
+        (None, None) => return Ok((messages.to_vec(), Vec::new())),
+        (Some(direction), Some(message_id)) => (direction, message_id),
+        _ => {
+            return Err(CompactError::ValidationFailed(
+                "partial compaction requires both direction and pivot message".to_owned(),
+            ));
+        }
     };
     let Some(pivot) = messages
         .iter()

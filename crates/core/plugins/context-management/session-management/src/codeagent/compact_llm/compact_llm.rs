@@ -20,10 +20,11 @@ use context_management_contracts::context_management::session_management::compac
 use context_management_contracts::context_management::session_management::context::RequestContext;
 use context_management_contracts::context_management::session_management::session::MessageId;
 use context_management_contracts::model_management::model_access::ModelId;
+use context_management_contracts::services::session_management::context::ContextTokenMeterService;
 use cordis_plugin_sdk::PluginRunContext;
 use core_contracts::{
-    CallContext, KernelMessage, KernelModelRequest, ModelAction, ModelRef, RequestId, SubjectId,
-    TraceId,
+    CallContext, ErrorCategory, KernelMessage, KernelModelRequest, ModelAction, ModelRef,
+    RequestId, SubjectId, TraceId,
 };
 use model_access_contracts::services::LlmRuntime;
 use uuid::Uuid;
@@ -214,7 +215,10 @@ fn validate_summary(raw: &str) -> Result<String, CompactError> {
     if summary.starts_with(API_ERROR_PREFIX)
         || summary.starts_with(&format!("Please run /login · {API_ERROR_PREFIX}"))
     {
-        return Err(CompactError::Engine(summary.to_owned()));
+        // 不把模型返回的错误文案带进日志/错误链，避免泄露模型响应正文。
+        return Err(CompactError::Engine(
+            "summary model returned an API error".to_owned(),
+        ));
     }
     Ok(summary.to_owned())
 }
@@ -242,6 +246,7 @@ impl SummaryClient for RuntimeSummaryClient {
                 CompactError::Engine(format!("model runtime unavailable: {error:?}"))
             })?;
             let model_ref = resolve_model(&runtime, &model)?;
+            ensure_prompt_fits(&run, &session_id, &model, &system_prompt, &transcript)?;
             let mut call = runtime.prepare_call(&model_ref).map_err(|error| {
                 CompactError::Engine(format!("model call unavailable: {error:?}"))
             })?;
@@ -263,7 +268,13 @@ impl SummaryClient for RuntimeSummaryClient {
                 remaining_cost_micros: u64::MAX,
             };
             let reply = call.complete(request, context).await.map_err(|failure| {
-                CompactError::Engine(format!("summary model call failed: {:?}", failure.category))
+                match failure.category {
+                    // 契约没有独立的 prompt-too-long 类别：资源耗尽按 PTL 交给两阶段恢复。
+                    ErrorCategory::ResourceExhausted => CompactError::PromptTooLong,
+                    category => {
+                        CompactError::Engine(format!("summary model call failed: {category:?}"))
+                    }
+                }
             })?;
             match reply.action {
                 ModelAction::Final(text) => Ok(text),
@@ -274,6 +285,40 @@ impl SummaryClient for RuntimeSummaryClient {
             }
         })
     }
+}
+
+/// 调用前用 token 计量预检提示词是否超出模型输入窗口；计量服务缺失时跳过。
+fn ensure_prompt_fits(
+    run: &PluginRunContext,
+    session_id: &core_contracts::SessionId,
+    model: &ModelId,
+    system_prompt: &str,
+    transcript: &str,
+) -> Result<(), CompactError> {
+    let Ok(meter) = run.lookup_service::<ContextTokenMeterService>() else {
+        return Ok(());
+    };
+    let Ok(tokens) = meter
+        .api
+        .estimate_text(&format!("{system_prompt}\n{transcript}"), model)
+    else {
+        return Ok(());
+    };
+    let Ok(limits) = meter
+        .api
+        .get_effective_context_window_size(session_id, model)
+    else {
+        return Ok(());
+    };
+    let budget = if limits.max_input > 0 {
+        limits.max_input
+    } else {
+        limits.context_window
+    };
+    if budget > 0 && tokens >= budget {
+        return Err(CompactError::PromptTooLong);
+    }
+    Ok(())
 }
 
 /// 解析模型路由：按模型 ID 匹配已注册 provider，兼容 `provider/model` 形态。

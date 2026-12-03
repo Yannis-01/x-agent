@@ -320,6 +320,21 @@ fn missing_pivot_is_a_validation_failure() {
 }
 
 #[test]
+fn direction_and_pivot_must_be_provided_together() {
+    let messages = conversation();
+    let pivot = MessageId("m1".into());
+
+    assert!(matches!(
+        prompt::select_messages(&messages, Some(CompactDirection::UpTo), None),
+        Err(CompactError::ValidationFailed(_))
+    ));
+    assert!(matches!(
+        prompt::select_messages(&messages, None, Some(&pivot)),
+        Err(CompactError::ValidationFailed(_))
+    ));
+}
+
+#[test]
 fn engine_rejects_fewer_than_two_messages() {
     let client = FakeClient::returning("summary");
     let request = request(vec![message("m1", MessageRole::User, "only one")]);

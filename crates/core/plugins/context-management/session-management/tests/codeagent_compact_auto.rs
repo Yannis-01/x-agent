@@ -10,7 +10,7 @@ use codeagent_plugin_session_management::plugin::codeagent::compact_auto::Compac
 use context_management_contracts::context_management::BoxFuture;
 use context_management_contracts::context_management::session_management::compact::{
     CompactApi, CompactEngine, CompactError, CompactRequest, CompactTrigger, CompactionCommitted,
-    CompactionFailure,
+    CompactionEndReason, CompactionEnded, CompactionFailure, CompactionStarted,
 };
 use context_management_contracts::context_management::session_management::context::context_token_meter::{
     AttachmentEstimator, CategoryOpts, ContextWindowLimits, CountTokensError, MeterError,
@@ -31,7 +31,7 @@ use context_management_contracts::services::session_management::agentloop::{
 };
 use context_management_contracts::services::session_management::compact::compact_auto::TokenWarningStateChangedEvent;
 use context_management_contracts::services::session_management::compact::{
-    CompactAutoService, CompactService,
+    CompactAutoService, CompactService, CompactionEndedEvent, CompactionStartedEvent,
 };
 use context_management_contracts::services::session_management::context::ContextTokenMeterService;
 use context_management_contracts::services::session_management::session::SessionClosedEvent;
@@ -252,6 +252,8 @@ struct Harness {
     root: cordis_plugin_sdk::Context,
     compact: FakeCompact,
     warnings: Arc<Mutex<Vec<TokenWarningState>>>,
+    started: Arc<Mutex<Vec<CompactionStarted>>>,
+    ended: Arc<Mutex<Vec<CompactionEnded>>>,
 }
 
 async fn harness(
@@ -318,12 +320,62 @@ async fn harness(
     .await
     .unwrap();
 
+    let started = Arc::new(Mutex::new(Vec::new()));
+    let captured = Arc::clone(&started);
+    root.plugin(
+        FunctionPlugin::new(
+            "test.compaction-started",
+            move |run: PluginRunContext, _: Arc<()>| {
+                let captured = Arc::clone(&captured);
+                async move {
+                    run.on(
+                        Listener::<CompactionStartedEvent>::observer(move |_, args| {
+                            captured.lock().unwrap().push(args);
+                            async { Ok(()) }
+                        })
+                        .options(ListenerOptions::global()),
+                    )?;
+                    Ok::<_, ResourceError>(())
+                }
+            },
+        ),
+        (),
+    )
+    .await
+    .unwrap();
+
+    let ended = Arc::new(Mutex::new(Vec::new()));
+    let captured = Arc::clone(&ended);
+    root.plugin(
+        FunctionPlugin::new(
+            "test.compaction-ended",
+            move |run: PluginRunContext, _: Arc<()>| {
+                let captured = Arc::clone(&captured);
+                async move {
+                    run.on(
+                        Listener::<CompactionEndedEvent>::around(move |_, args, next| {
+                            captured.lock().unwrap().push(args.clone());
+                            Box::pin(async move { next.run(args).await })
+                        })
+                        .options(ListenerOptions::global()),
+                    )?;
+                    Ok::<_, ResourceError>(())
+                }
+            },
+        ),
+        (),
+    )
+    .await
+    .unwrap();
+
     root.plugin(CompactAutoPlugin, config).await.unwrap();
     Harness {
         _runtime: runtime,
         root,
         compact,
         warnings,
+        started,
+        ended,
     }
 }
 
@@ -371,6 +423,45 @@ async fn reaching_the_threshold_requests_an_auto_compaction() {
     );
     let warnings = harness.warnings.lock().unwrap();
     assert!(warnings[0].is_above_auto_compact_threshold);
+}
+
+#[tokio::test]
+async fn successful_compaction_publishes_correlated_started_and_ended_events() {
+    let harness = harness(config(), 190_000, 200_000, FakeResult::Success).await;
+    let session = SessionId::from("s");
+
+    emit(
+        &harness.root,
+        turn_start(&session, "t1", "repl_main_thread"),
+    )
+    .await;
+
+    let started = harness.started.lock().unwrap();
+    let ended = harness.ended.lock().unwrap();
+    assert_eq!(started.len(), 1);
+    assert_eq!(started[0].trigger, CompactTrigger::Auto);
+    assert_eq!(ended.len(), 1);
+    assert_eq!(ended[0].operation_id, started[0].operation_id);
+    assert_eq!(ended[0].reason, CompactionEndReason::Auto);
+    assert_eq!(ended[0].error, None);
+    assert_eq!(ended[0].pre_tokens, Some(190_000));
+}
+
+#[tokio::test]
+async fn failed_compaction_reports_the_engine_error_in_the_ended_event() {
+    let harness = harness(config(), 190_000, 200_000, FakeResult::Failed).await;
+    let session = SessionId::from("s");
+
+    emit(
+        &harness.root,
+        turn_start(&session, "t1", "repl_main_thread"),
+    )
+    .await;
+
+    let ended = harness.ended.lock().unwrap();
+    assert_eq!(ended.len(), 1);
+    assert_eq!(ended[0].reason, CompactionEndReason::Auto);
+    assert_eq!(ended[0].error.as_deref(), Some("engine unavailable"));
 }
 
 #[tokio::test]
