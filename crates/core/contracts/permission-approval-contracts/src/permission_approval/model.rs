@@ -376,7 +376,7 @@ pub struct ReplyPermission {
 }
 
 /// SDK HTTP 接口返回的状态码：参数或选择无效 400，请求不存在 404，请求已取消或过期 410，
-/// 其余冲突和内部问题按 500 处理。401 和 403 由接口的鉴权层返回。
+/// 其余冲突和内部问题按 500 处理。
 impl ApprovalError {
     /// 这个错误对应的 HTTP 状态码。
     pub fn http_status(&self) -> u16 {

@@ -292,7 +292,7 @@ impl ManagePermissionApproval for PermissionApproval {
         _: ApprovalAccess,
         _: ListPendingPermissionsQuery,
     ) -> ApprovalFuture<'_, PendingPermissions> {
-        // 列出所有会话范围下的待审批请求；谁能查看由调用方的鉴权层决定。
+        // 列出所有会话范围下的待审批请求。
         Box::pin(async move {
             self.maintenance().await?;
             let requests = self.project(

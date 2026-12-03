@@ -168,7 +168,6 @@ impl std::fmt::Debug for Evaluation {
 }
 
 /// SDK HTTP 接口返回的状态码：参数错误 400，找不到 404，其余按 500 处理。
-/// 401（未认证）和 403（权限不足）由接口的鉴权层返回，不在权限模块里产生。
 impl PermissionError {
     /// 这个错误对应的 HTTP 状态码。
     pub fn http_status(&self) -> u16 {
