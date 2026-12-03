@@ -301,6 +301,13 @@
       "directory": "crates/core/plugins/infrastructure/local-subprocess-executor",
       "package": "codeagent-plugin-local-subprocess-executor",
       "delivery": "mvp"
+    },
+    {
+      "plugin_id": "cli_serve_commands",
+      "domain": "interfaces-and-services",
+      "directory": "crates/core/plugins/interfaces-and-services/cli-serve-commands",
+      "package": "codeagent-plugin-cli-serve-commands",
+      "delivery": "mvp"
     }
   ],
   "required_directories": [

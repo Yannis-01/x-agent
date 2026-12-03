@@ -69,6 +69,8 @@ struct Options {
     windows_client_credentials: bool,
     managed_service: bool,
     disable_update: bool,
+    /// `serve --token` 提供的 HTTP 令牌；为空时由启动流程决定。
+    token: Option<zeroize::Zeroizing<String>>,
 }
 
 fn options(mut args: impl Iterator<Item = OsString>) -> io::Result<Option<Options>> {
@@ -262,6 +264,7 @@ fn options(mut args: impl Iterator<Item = OsString>) -> io::Result<Option<Option
         windows_client_credentials,
         managed_service,
         disable_update,
+        token: None,
     }))
 }
 
@@ -439,6 +442,7 @@ async fn run_service(
         windows_client_credentials,
         managed_service,
         disable_update,
+        token,
     } = options;
     if resident_mode && (!bind.ip().is_loopback() || managed_service || sdk_mode) {
         return Err(io::Error::other("invalid resident listener mode"));
@@ -481,7 +485,10 @@ async fn run_service(
             let _ = LocalService::record_failed_launch(&data_dir, ReasonCode::InvalidCredential);
         })?;
     // 托管服务自行读取系统凭据，命令行手动启动仍支持受信任启动器传入。
-    let bearer = if managed.is_some() || sdk_mode || resident_mode {
+    let bearer = if let Some(token) = token {
+        // 调用方指定的令牌直接作为 HTTP Bearer 令牌，不进入日志。
+        Ok(token)
+    } else if managed.is_some() || sdk_mode || resident_mode {
         service_manager::launch::bearer()
     } else {
         env::var("CODEAGENT_BEARER_TOKEN")
@@ -783,7 +790,7 @@ fn run_main(
     version: Option<&str>,
     feature_flags: Option<FeatureFlagStartupFactory>,
 ) -> ExitCode {
-    let mut args = args.peekable();
+    let mut args = args.collect::<Vec<_>>().into_iter().peekable();
     if args
         .peek()
         .is_some_and(|arg| arg == "--prepare-update-task")
@@ -791,7 +798,11 @@ fn run_main(
         args.next();
         return ExitCode::from(product_releases::prepare_task(args));
     }
+    // 命令框架按文本解析参数；`serve` 的路径可以不是合法 UTF-8，这时沿用按原始参数解析的旧入口。
+    let representable = args.peek().is_none_or(|first| first != "serve")
+        || args.clone().into_iter().all(|arg| arg.to_str().is_some());
     if let Some(version) = version
+        && representable
         && args.peek().is_some_and(|first| !is_legacy_startup(first))
     {
         return match crate::runtime::run(Box::pin(command_host::run(args.collect(), version))) {
@@ -819,8 +830,7 @@ fn is_legacy_startup(first: &std::ffi::OsStr) -> bool {
         || matches!(
             first.to_str(),
             Some(
-                "serve"
-                    | "resident-connect"
+                "resident-connect"
                     | "resident-refresh"
                     | "resident-stop"
                     | "resident-run"
