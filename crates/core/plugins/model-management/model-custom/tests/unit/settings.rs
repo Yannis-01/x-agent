@@ -1,5 +1,5 @@
 use super::*;
-use core_contracts::{ModelAdapter, ModelListFuture};
+use core_contracts::{CustomModelGateway, ModelAdapter, ModelListFuture};
 
 #[test]
 fn unrelated_settings_edits_preserve_discovered_routes() {
@@ -18,7 +18,7 @@ fn unrelated_settings_edits_preserve_discovered_routes() {
             .1
     };
     let mut published =
-        replace_provider_snapshots(declare("fixture-two"), &BTreeMap::new()).unwrap();
+        replace_provider_snapshots(declare("fixture-two"), &BTreeMap::new(), None, None).unwrap();
     for provider in published.values_mut() {
         provider.registration.info.models.push("discovered".into());
         provider
@@ -26,7 +26,8 @@ fn unrelated_settings_edits_preserve_discovered_routes() {
             .adapters
             .insert("discovered".into(), Arc::new(TestAdapter));
     }
-    let replacement = replace_provider_snapshots(declare("rotated-fixture"), &published).unwrap();
+    let replacement =
+        replace_provider_snapshots(declare("rotated-fixture"), &published, None, None).unwrap();
     assert!(
         replacement["first"]
             .registration
@@ -128,7 +129,7 @@ fn named_profiles_are_resolved_before_credential_lookup() {
             },
             |_| panic!("unregistered routes do not use credentials"),
             false,
-            None,
+            false,
             |profile| matches!(profile, "openai-chat" | "private-codec"),
         )
         .unwrap()
@@ -139,6 +140,8 @@ fn named_profiles_are_resolved_before_credential_lookup() {
 }
 
 struct TestGateway;
+
+impl model_providers_contracts::model_defaults::SettingsModelGateway for TestGateway {}
 
 impl CustomModelGateway for TestGateway {
     fn list_models(&self) -> ModelListFuture<'_> {

@@ -14,7 +14,6 @@
 
 [ "dependencies" ]
 
-
 [ "dependencies"."core-contracts" ]
 "workspace" = true
 
@@ -30,28 +29,13 @@
 [ "dependencies"."http-body-util" ]
 "version" = "0.1"
 
-[ "dependencies"."httpdate" ]
-"version" = "1"
-
 [ "dependencies"."hyper" ]
 "version" = "1"
 "features" = ["client", "http1"]
 
-[ "dependencies"."hyper-rustls" ]
-"version" = "0.27"
-"default-features" = false
-"features" = ["http1", "native-tokio", "ring", "tls12"]
-
 [ "dependencies"."hyper-util" ]
 "version" = "0.1"
-"features" = ["client-legacy", "http1", "tokio"]
-
-[ "dependencies"."serde" ]
-"version" = "1"
-"features" = ["derive"]
-
-[ "dependencies"."serde_json" ]
-"version" = "1"
+"features" = ["http1", "tokio"]
 
 [ "dependencies"."sha2" ]
 "version" = "0.10"
@@ -63,13 +47,11 @@
 "version" = "1"
 "features" = ["macros", "net", "time"]
 
-[ "dependencies"."tracing" ]
-"version" = "0.1"
-
 [ "dependencies"."cordis-plugin-sdk" ]
 "workspace" = true
 
 [ "dev-dependencies" ]
+"serde_json" = "1"
 
 [ "dev-dependencies"."codeagent-plugin-tool-execution" ]
 "path" = "../../tools-and-extensions/tool-execution"
@@ -89,3 +71,9 @@
 
 [ "dependencies"."tool-execution-contracts" ]
 "workspace" = true
+
+[dependencies.cac-codec-openai]
+path = "../../../../common/cac-codec-openai"
+
+[dependencies.model-inference-support]
+path = "../../../../common/model-inference-support"

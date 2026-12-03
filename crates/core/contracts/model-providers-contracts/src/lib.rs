@@ -4,6 +4,8 @@
 //! these types; the plugin implementation works through the domain ports in
 //! `core-contracts`.
 
+pub mod model_defaults;
+
 pub mod requests {
     pub mod provider;
 }

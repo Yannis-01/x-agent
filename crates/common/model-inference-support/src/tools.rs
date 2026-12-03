@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tool_execution_contracts::services::{TextToolCatalog, text_tool_name as tool_name};
 
-pub(super) fn schema(catalog: &TextToolCatalog, operation: TextOperation) -> Value {
+pub fn schema(catalog: &TextToolCatalog, operation: TextOperation) -> Value {
     let entry = catalog.definition(operation);
     json!({
         "type":"function",
@@ -19,7 +19,7 @@ pub(super) fn schema(catalog: &TextToolCatalog, operation: TextOperation) -> Val
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct WireCall {
+pub struct WireCall {
     id: String,
     #[serde(rename = "type")]
     kind: String,
@@ -40,16 +40,11 @@ struct ToolInput<T> {
 }
 
 impl WireCall {
-    pub(super) fn arguments(&self) -> &str {
+    pub fn arguments(&self) -> &str {
         &self.function.arguments
     }
 
-    pub(super) fn from_fragments(
-        id: String,
-        kind: String,
-        name: String,
-        arguments: String,
-    ) -> Self {
+    pub fn from_fragments(id: String, kind: String, name: String, arguments: String) -> Self {
         Self {
             id,
             kind,
@@ -57,10 +52,7 @@ impl WireCall {
         }
     }
 
-    pub(super) fn encode(
-        call: &TextToolCall,
-        enabled: &[TextOperation],
-    ) -> Result<Self, ErrorCategory> {
+    pub fn encode(call: &TextToolCall, enabled: &[TextOperation]) -> Result<Self, ErrorCategory> {
         if !enabled.contains(&call.operation) || !valid_call_id(&call.call_id) {
             return Err(ErrorCategory::Validation);
         }
@@ -75,7 +67,7 @@ impl WireCall {
         })
     }
 
-    pub(super) fn decode(self, enabled: &[TextOperation]) -> Result<TextToolCall, ErrorCategory> {
+    pub fn decode(self, enabled: &[TextOperation]) -> Result<TextToolCall, ErrorCategory> {
         if self.kind != "function" || !valid_call_id(&self.id) {
             return Err(ErrorCategory::Validation);
         }
@@ -100,5 +92,5 @@ fn valid_call_id(id: &str) -> bool {
 }
 
 #[cfg(test)]
-#[path = "../../tests/unit/protocol/tools/tests.rs"]
+#[path = "../tests/unit/protocol/tools/tests.rs"]
 mod tests;

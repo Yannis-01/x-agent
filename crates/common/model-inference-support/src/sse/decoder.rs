@@ -99,5 +99,5 @@ impl Decoder {
 }
 
 #[cfg(test)]
-#[path = "../../../tests/unit/protocol/streaming/sse/tests.rs"]
+#[path = "../../tests/unit/protocol/streaming/sse/tests.rs"]
 mod tests;

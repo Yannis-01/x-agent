@@ -21,18 +21,18 @@ use codeagent_plugin_model_custom::provider_store::{
     self, DeclaredCandidate, DeclaredCandidates, ModelRowPatch, ProviderCredential,
     ProviderMutation, ProviderPatch, ProviderRetry, StoreError,
 };
-use codeagent_plugin_model_providers::{HttpsCodecRegistry, HttpsModelGateway};
+use codeagent_plugin_cac_llm::{HttpsCodecRegistry, HttpsModelGateway};
 use configuration_and_feature_flags_contracts::settings::{
     Document, SettingsError, WritableSource,
 };
-use core_contracts::{CustomModelCache, ModelRouteScope};
+use core_contracts::ModelRouteScope;
 use serde::Deserialize;
 use serde_json::json;
 use std::{
     collections::BTreeMap,
     io,
     path::Path as FilePath,
-    sync::{Arc, Mutex},
+    sync::Mutex,
     time::Duration,
 };
 use zeroize::Zeroizing;
@@ -175,10 +175,6 @@ impl ProviderManagement {
             .active_custom_models
             .as_ref()
             .ok_or_else(unavailable)?;
-        let cache = state
-            .storage
-            .clone()
-            .map(|store| Arc::new(store) as Arc<dyn CustomModelCache>);
 
         // The config engine's physical lock serializes other writers to this file too.
         // Keep it held across the commit and runtime publication.
@@ -204,7 +200,7 @@ impl ProviderManagement {
         let declared = declarations(&draft, true).map_err(|_| unavailable())?;
         let prepare = |document: &Document| {
             let bytes = Zeroizing::new(serde_json::to_vec(document)?);
-            prepare_settings_models(Some(bytes.as_slice()), cache.clone())
+            prepare_settings_models(Some(bytes.as_slice()))
         };
         let (default, registrations) = match prepare(&draft).map_err(|_| {
             failure(
@@ -395,7 +391,8 @@ async fn list(request: ManagementRequest) -> Response {
 }
 
 async fn apply(request: ManagementRequest, id: String, mutation: ProviderMutation) -> Response {
-    run_blocking(move || {
+    let custom = request.state.active_custom_models.clone();
+    let response = run_blocking(move || {
         let file = request.project_file(TokenScope::ProvidersWrite)?;
         let management = request
             .state
@@ -409,7 +406,13 @@ async fn apply(request: ManagementRequest, id: String, mutation: ProviderMutatio
         )
             .into_response())
     })
-    .await
+    .await;
+    if response.status().is_success()
+        && let Some(custom) = custom
+    {
+        custom.restore_catalogs().await;
+    }
+    response
 }
 
 async fn run_blocking(

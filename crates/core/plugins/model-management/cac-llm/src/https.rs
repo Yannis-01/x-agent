@@ -1,0 +1,603 @@
+//! 将固定的 HTTPS 模型路由接到 cac-llm 的协议和传输运行时。
+
+use crate::transport::{self, HttpsClient, gateway_endpoint, https_client};
+use bytes::Bytes;
+use cac_codec_openai::streaming::UsageMode;
+use core_contracts::{
+    CallContext, CustomModelGateway, ErrorCategory, KernelModelProvider, KernelModelRequest,
+    Modality, ModelAdapter, ModelAdapterIdentity, ModelCapabilities, ModelChunk, ModelChunkStream,
+    ModelFailure, ModelFailureDetail, ModelListFuture, ModelReply, TextOperation,
+    TextProviderIdentity,
+};
+use futures_util::StreamExt;
+use http::{HeaderValue, Request, Uri, header};
+use http_body_util::Full;
+use model_access_contracts::inference::ThinkingConfig;
+use model_inference_support::{
+    WireModelControls,
+    sse::{checked_body, read_bytes},
+};
+use model_providers_contracts::model_defaults::{
+    ModelDefaults, RequestOverrides, SettingsModelGateway,
+};
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use std::{collections::HashSet, io, sync::Arc, time::Duration};
+use tool_execution_contracts::services::{TEXT_OPERATIONS, TextToolCatalog, text_tool_name};
+
+mod dispatch;
+mod registry;
+use registry::RegisteredCodec;
+pub use registry::{HttpsCodecRegistry, HttpsModelProtocol};
+
+const MODEL_LIST_TIMEOUT: Duration = Duration::from_secs(15);
+
+#[derive(Clone, Copy)]
+enum ResponseFormat {
+    Json,
+    EventStream,
+}
+
+#[derive(Clone)]
+pub struct HttpsModelProvider {
+    client: HttpsClient,
+    endpoint: Uri,
+    base: Option<Uri>,
+    model: String,
+    bearer: HeaderValue,
+    disable_thinking: bool,
+    defaults: ModelDefaults,
+    configured_output_limit: Option<u32>,
+    usage_mode: UsageMode,
+    profile: Arc<str>,
+    codec: Arc<RegisteredCodec>,
+    codecs: Option<HttpsCodecRegistry>,
+    format: ResponseFormat,
+    tools: Arc<[TextOperation]>,
+    tool_catalog: Arc<TextToolCatalog>,
+}
+
+impl HttpsModelProvider {
+    pub fn new(endpoint: &str, model: String, bearer: &str) -> io::Result<Self> {
+        let endpoint = parse_endpoint(endpoint)?;
+        validate_model_id(&model)?;
+        let bearer = parse_bearer(bearer)?;
+        Ok(Self {
+            client: https_client()?,
+            endpoint,
+            base: None,
+            model,
+            bearer,
+            disable_thinking: false,
+            defaults: ModelDefaults::default(),
+            configured_output_limit: None,
+            usage_mode: UsageMode::Strict,
+            profile: HttpsModelProtocol::OpenAiChat.profile().into(),
+            codec: Arc::new(HttpsModelProtocol::OpenAiChat.registered(
+                model_access_contracts::inference::ProtocolProfile::openai_chat(),
+                UsageMode::Strict,
+            )),
+            codecs: None,
+            format: ResponseFormat::EventStream,
+            tools: Arc::new([]),
+            tool_catalog: Arc::new(TextToolCatalog::default()),
+        })
+    }
+
+    /// 仅由宿主为支持此字段的接入启用。不同配置生成不同的 Turn 绑定。
+    pub fn with_thinking_disabled(mut self) -> Self {
+        self.disable_thinking = true;
+        self
+    }
+
+    #[cfg(test)]
+    fn request(
+        &self,
+        request: &KernelModelRequest<'_>,
+        format: ResponseFormat,
+    ) -> Result<Request<Full<Bytes>>, ModelFailure> {
+        let context = CallContext::new(
+            "test".into(),
+            "test".into(),
+            std::time::Instant::now() + Duration::from_secs(30),
+            "test".into(),
+        );
+        let encoded = self
+            .encode_call(self.codec.codec.as_ref(), request, &context, format)
+            .map_err(model_access_contracts::inference::CallFailure::into_kernel_failure)?;
+        Ok(transport::model_request(
+            self.base.as_ref(),
+            &self.endpoint,
+            &self.bearer,
+            encoded,
+        )?)
+    }
+
+    #[cfg(test)]
+    fn encode(
+        &self,
+        request: &KernelModelRequest<'_>,
+        format: ResponseFormat,
+    ) -> Result<Bytes, ModelFailure> {
+        let context = CallContext::new(
+            "test".into(),
+            "test".into(),
+            std::time::Instant::now() + Duration::from_secs(30),
+            "test".into(),
+        );
+        self.encode_call(self.codec.codec.as_ref(), request, &context, format)
+            .map(|request| Bytes::from(request.body))
+            .map_err(model_access_contracts::inference::CallFailure::into_kernel_failure)
+    }
+
+    fn with_model_defaults(
+        mut self,
+        defaults: ModelDefaults,
+        output_limit: Option<u32>,
+    ) -> io::Result<Self> {
+        let capabilities = self.model_capabilities();
+        let output_limit = output_limit.or(capabilities.max_output_tokens);
+        defaults.validate(output_limit)?;
+        if self.codec.builtin.is_none()
+            && capabilities.protocol.thinking == core_contracts::ThinkingSupport::None
+            && (defaults.enable_thinking.is_some() || defaults.reasoning_effort.is_some())
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "the model protocol does not support thinking controls",
+            ));
+        }
+        self.defaults = defaults;
+        self.configured_output_limit = output_limit;
+        Ok(self)
+    }
+
+    fn wire_controls(&self, budget: u64) -> Result<WireModelControls, ModelFailure> {
+        let overrides = RequestOverrides::current();
+        let explicit_thinking = overrides
+            .thinking
+            .map(|thinking| thinking != ThinkingConfig::Disabled);
+        let enable_thinking = explicit_thinking
+            .or_else(|| overrides.reasoning_effort.as_ref().map(|_| true))
+            .or(self.defaults.enable_thinking)
+            .or(self.disable_thinking.then_some(false));
+        let reasoning_effort = overrides.reasoning_effort.or_else(|| {
+            (enable_thinking != Some(false))
+                .then_some(self.defaults.reasoning_effort)
+                .flatten()
+                .map(|effort| effort.as_str().to_owned())
+        });
+        let temperature = if enable_thinking == Some(true) || reasoning_effort.is_some() {
+            None
+        } else {
+            overrides.temperature.or(self.defaults.temperature)
+        };
+        let top_p = overrides.top_p.or(self.defaults.top_p);
+        let limit = overrides
+            .max_output_tokens
+            .or(self.defaults.max_output_tokens)
+            .or(self.configured_output_limit)
+            .map_or(budget, |tokens| u64::from(tokens).min(budget));
+        let limit = self
+            .configured_output_limit
+            .map_or(limit, |cap| limit.min(u64::from(cap)));
+        if limit != u64::MAX
+            && overrides
+                .remaining_context_tokens
+                .is_some_and(|remaining| limit > remaining)
+        {
+            return Err(ModelFailure::from_detail(
+                ModelFailureDetail::OutputLimitExceedsWindow,
+            ));
+        }
+        if temperature.is_some_and(|value| !(0.0..=2.0).contains(&value))
+            || top_p.is_some_and(|value| !(0.0..=1.0).contains(&value))
+            || (reasoning_effort.is_some() && enable_thinking == Some(false))
+        {
+            return Err(ErrorCategory::Validation.into());
+        }
+        Ok(WireModelControls {
+            temperature,
+            top_p,
+            output_tokens: (limit != u64::MAX).then_some(limit),
+            enable_thinking,
+            reasoning_effort,
+            modern_chat_budget: self.defaults.max_output_tokens.is_some()
+                || self.configured_output_limit.is_some(),
+        })
+    }
+
+    fn provider_identity(&self) -> TextProviderIdentity {
+        // HTTP 分帧方式不影响路由身份，既有 Turn 继续匹配原端点、模型和推理设置。
+        let mut digest = Sha256::new();
+        digest.update(b"codeagent.https-text.config.v1\0");
+        digest.update(self.endpoint.to_string().as_bytes());
+        digest.update(b"\0");
+        digest.update(self.model.as_bytes());
+        digest.update([u8::from(self.disable_thinking)]);
+        if self.defaults != ModelDefaults::default() {
+            digest.update(b"\0model-defaults-v1\0");
+            if let Ok(encoded) = serde_json::to_vec(&self.defaults) {
+                digest.update(encoded);
+            }
+        }
+        if matches!(self.usage_mode, UsageMode::GatewayFinal) {
+            digest.update(b"\0gateway-final-usage");
+        }
+        if self.codec.builtin == Some(HttpsModelProtocol::OpenAiResponses) {
+            digest.update(b"\0openai-responses");
+        }
+        if self.codec.builtin.map(HttpsModelProtocol::profile) != Some(self.profile.as_ref()) {
+            digest.update(b"\0protocol-profile\0");
+            digest.update(self.profile.as_bytes());
+        }
+        if matches!(self.format, ResponseFormat::Json) {
+            digest.update(b"\0non-streaming");
+        }
+        if !self.tools.is_empty() {
+            digest.update(b"\0authorized-text-tools\0");
+            for operation in self.tools.iter().copied() {
+                digest.update(text_tool_name(operation).as_bytes());
+                digest.update(b"\0");
+            }
+        }
+        TextProviderIdentity {
+            plugin_id: "codeagent.provider.https-text".into(),
+            plugin_version: env!("CARGO_PKG_VERSION").into(),
+            config_digest: digest.finalize().into(),
+        }
+    }
+}
+
+impl ModelAdapter for HttpsModelProvider {
+    fn identity(&self) -> ModelAdapterIdentity {
+        let identity = self.provider_identity();
+        ModelAdapterIdentity {
+            text: self.tools.is_empty().then(|| identity.clone()),
+            approval: Some(identity),
+            pins_dispatch_configuration: true,
+        }
+    }
+
+    fn model_capabilities(&self) -> ModelCapabilities {
+        let mut capabilities = ModelCapabilities::default();
+        capabilities.input_modalities = Some(vec![Modality::Text]);
+        capabilities.output_modalities = Some(vec![Modality::Text]);
+        capabilities.protocol = self.codec.codec.protocol_features();
+        capabilities
+    }
+
+    fn protocol_profile(&self) -> Option<&str> {
+        Some(&self.profile)
+    }
+
+    fn is_active(&self) -> bool {
+        let Some(codecs) = &self.codecs else {
+            return true;
+        };
+        codecs
+            .resolve(&self.profile)
+            .is_some_and(|codec| Arc::ptr_eq(&self.codec, &codec))
+    }
+
+    fn preflight(
+        &self,
+        request: &KernelModelRequest<'_>,
+        context: &CallContext,
+    ) -> Result<(), ErrorCategory> {
+        self.preflight_call(self.codec.codec.as_ref(), request, context, self.format)
+    }
+
+    fn stream<'a>(
+        &'a self,
+        request: KernelModelRequest<'a>,
+        context: CallContext,
+    ) -> ModelChunkStream<'a> {
+        self.stream_call(self.codec.codec.clone(), request, context, self.format)
+    }
+}
+
+impl KernelModelProvider for HttpsModelProvider {
+    fn preflight(
+        &self,
+        request: &KernelModelRequest<'_>,
+        context: &CallContext,
+    ) -> Result<(), ErrorCategory> {
+        self.preflight_call(
+            self.codec.codec.as_ref(),
+            request,
+            context,
+            ResponseFormat::Json,
+        )
+    }
+
+    fn text_provider_identity(&self) -> Option<TextProviderIdentity> {
+        self.tools.is_empty().then(|| self.provider_identity())
+    }
+
+    fn approval_provider_identity(&self) -> Option<TextProviderIdentity> {
+        Some(self.provider_identity())
+    }
+
+    fn pins_dispatch_configuration(&self) -> bool {
+        true
+    }
+
+    async fn complete(
+        &self,
+        request: KernelModelRequest<'_>,
+        context: CallContext,
+    ) -> Result<ModelReply, ModelFailure> {
+        let mut stream = self.stream_call(
+            self.codec.codec.clone(),
+            request,
+            context.clone(),
+            ResponseFormat::Json,
+        );
+        while let Some(chunk) = stream.next().await {
+            match chunk {
+                ModelChunk::TextDelta { text, .. } => context.emit_token(&text),
+                ModelChunk::Finish(result) => return result,
+                _ => {}
+            }
+        }
+        Err(ModelFailure::from_detail(ModelFailureDetail::Truncated))
+    }
+}
+
+/// 同一个受信任的 HTTPS 网关提供目录和模型调用，绑定同一客户端和凭据。
+pub struct HttpsModelGateway {
+    client: HttpsClient,
+    models_endpoint: Uri,
+    model_endpoint: Uri,
+    base: Uri,
+    bearer: HeaderValue,
+    profile: Arc<str>,
+    codec: Arc<RegisteredCodec>,
+    codecs: HttpsCodecRegistry,
+    format: ResponseFormat,
+    tools: Arc<[TextOperation]>,
+    tool_catalog: Arc<TextToolCatalog>,
+}
+
+impl HttpsModelGateway {
+    pub fn is_supported_base_url(value: &str) -> bool {
+        parse_https_uri(value).is_some()
+    }
+
+    pub fn new(base_url: &str, bearer: &str) -> io::Result<Self> {
+        Self::with_protocol(base_url, bearer, HttpsModelProtocol::OpenAiChat)
+    }
+
+    pub fn with_protocol(
+        base_url: &str,
+        bearer: &str,
+        protocol: HttpsModelProtocol,
+    ) -> io::Result<Self> {
+        Self::with_profile(
+            base_url,
+            bearer,
+            protocol.profile(),
+            HttpsCodecRegistry::builtins(),
+        )
+    }
+
+    pub fn with_profile(
+        base_url: &str,
+        bearer: &str,
+        profile: &str,
+        codecs: &HttpsCodecRegistry,
+    ) -> io::Result<Self> {
+        let base = parse_https_uri(base_url).ok_or_else(invalid_gateway_url)?;
+        let codec = codecs.resolve(profile).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::Unsupported, "PROTOCOL_PROFILE_UNREGISTERED")
+        })?;
+        let suffix = codec.builtin.map_or_else(String::new, |protocol| {
+            format!("/{}", protocol.endpoint_path())
+        });
+        let model_endpoint = gateway_endpoint(&base, &suffix)?;
+        Ok(Self {
+            models_endpoint: gateway_endpoint(&base, "/models")?,
+            model_endpoint,
+            base,
+            bearer: parse_bearer(bearer)?,
+            client: https_client()?,
+            profile: profile.into(),
+            codec,
+            codecs: codecs.clone(),
+            format: ResponseFormat::EventStream,
+            tools: Arc::new([]),
+            tool_catalog: Arc::new(TextToolCatalog::default()),
+        })
+    }
+
+    /// 选择注册后模型适配器实际使用的传输模式。
+    pub fn with_streaming(mut self, streaming: bool) -> Self {
+        self.format = if streaming {
+            ResponseFormat::EventStream
+        } else {
+            ResponseFormat::Json
+        };
+        self
+    }
+
+    /// 只有受信任宿主可以声明固定操作。工具执行仍走宿主的权限门禁。
+    pub fn with_text_tools(
+        mut self,
+        tools: &[TextOperation],
+        catalog: Arc<TextToolCatalog>,
+    ) -> Self {
+        self.tools = TEXT_OPERATIONS
+            .into_iter()
+            .filter(|operation| tools.contains(operation))
+            .collect();
+        self.tool_catalog = catalog;
+        self
+    }
+
+    pub async fn list_models(&self) -> io::Result<Vec<String>> {
+        let body = tokio::time::timeout(MODEL_LIST_TIMEOUT, async {
+            let response = self
+                .client
+                .request(self.list_request()?)
+                .await
+                .map_err(|_| ErrorCategory::Unavailable)?;
+            read_bytes(checked_body(response, transport::JSON)?).await
+        })
+        .await
+        .map_err(|_| catalog_error(ErrorCategory::Timeout))?
+        .map_err(catalog_error)?;
+        decode_model_list(&body)
+    }
+
+    pub fn model(&self, model_id: String) -> io::Result<HttpsModelProvider> {
+        validate_model_id(&model_id)?;
+        Ok(HttpsModelProvider {
+            client: self.client.clone(),
+            endpoint: self.model_endpoint.clone(),
+            base: Some(self.base.clone()),
+            model: model_id,
+            bearer: self.bearer.clone(),
+            disable_thinking: false,
+            defaults: ModelDefaults::default(),
+            configured_output_limit: None,
+            usage_mode: UsageMode::GatewayFinal,
+            profile: self.profile.clone(),
+            codec: self.codec.clone(),
+            codecs: Some(self.codecs.clone()),
+            format: self.format,
+            tools: self.tools.clone(),
+            tool_catalog: self.tool_catalog.clone(),
+        })
+    }
+
+    fn list_request(&self) -> Result<Request<Full<Bytes>>, ErrorCategory> {
+        Request::get(self.models_endpoint.clone())
+            .header(header::AUTHORIZATION, self.bearer.clone())
+            .header(header::ACCEPT, transport::JSON)
+            .body(Full::new(Bytes::new()))
+            .map_err(|_| ErrorCategory::Internal)
+    }
+}
+
+impl SettingsModelGateway for HttpsModelGateway {
+    fn model_with_defaults(
+        &self,
+        id: &str,
+        defaults: ModelDefaults,
+        output_limit: Option<u32>,
+    ) -> io::Result<Arc<dyn ModelAdapter>> {
+        Ok(Arc::new(
+            self.model(id.to_owned())?
+                .with_model_defaults(defaults, output_limit)?,
+        ))
+    }
+}
+
+impl CustomModelGateway for HttpsModelGateway {
+    fn list_models(&self) -> ModelListFuture<'_> {
+        Box::pin(HttpsModelGateway::list_models(self))
+    }
+
+    fn model_adapter(&self, id: &str) -> io::Result<Arc<dyn ModelAdapter>> {
+        Ok(Arc::new(self.model(id.to_owned())?))
+    }
+}
+
+#[derive(Deserialize)]
+struct ModelList {
+    data: Vec<ModelEntry>,
+}
+
+#[derive(Deserialize)]
+struct ModelEntry {
+    id: String,
+}
+
+fn decode_model_list(body: &[u8]) -> io::Result<Vec<String>> {
+    let listed: ModelList =
+        serde_json::from_slice(body).map_err(|_| catalog_error(ErrorCategory::Validation))?;
+    let mut seen = HashSet::new();
+    let mut models = Vec::new();
+    for entry in &listed.data {
+        validate_model_id(&entry.id).map_err(|_| catalog_error(ErrorCategory::Validation))?;
+        if seen.insert(entry.id.as_str()) {
+            models.push(entry.id.clone());
+        }
+    }
+    Ok(models)
+}
+
+fn catalog_error(category: ErrorCategory) -> io::Error {
+    let kind = match category {
+        ErrorCategory::Timeout => io::ErrorKind::TimedOut,
+        ErrorCategory::PermissionDenied => io::ErrorKind::PermissionDenied,
+        ErrorCategory::NotFound => io::ErrorKind::NotFound,
+        ErrorCategory::Validation => io::ErrorKind::InvalidData,
+        _ => io::ErrorKind::Other,
+    };
+    io::Error::new(
+        kind,
+        format!("could not read model gateway catalog ({})", category.code()),
+    )
+}
+
+fn parse_bearer(bearer: &str) -> io::Result<HeaderValue> {
+    let invalid = || {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid model bearer credential",
+        )
+    };
+    if bearer.is_empty() || !bearer.bytes().all(|byte| byte.is_ascii_graphic()) {
+        return Err(invalid());
+    }
+    let mut value = HeaderValue::from_str(&format!("Bearer {bearer}")).map_err(|_| invalid())?;
+    value.set_sensitive(true);
+    Ok(value)
+}
+
+fn validate_model_id(model: &str) -> io::Result<()> {
+    if model.trim().is_empty() || model.chars().any(char::is_control) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid model identifier",
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn invalid_gateway_url() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "model gateway base URL must be an absolute HTTPS URL with no user info or query",
+    )
+}
+
+fn parse_endpoint(endpoint: &str) -> io::Result<Uri> {
+    parse_https_uri(endpoint)
+        .filter(|uri| uri.path() != "/")
+        .ok_or_else(|| io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "model endpoint must be an absolute HTTPS URL with a path and no user info or query",
+        ))
+}
+
+fn parse_https_uri(endpoint: &str) -> Option<Uri> {
+    let uri: Uri = endpoint.parse().ok()?;
+    if uri.scheme() != Some(&http::uri::Scheme::HTTPS)
+        || uri
+            .authority()
+            .is_none_or(|value| value.as_str().contains('@') || value.host().is_empty())
+        || uri.port_u16() == Some(0)
+        || uri.query().is_some()
+        || endpoint.contains('#')
+    {
+        return None;
+    }
+    Some(uri)
+}
+
+#[cfg(test)]
+#[path = "../tests/unit/https/tests.rs"]
+mod tests;

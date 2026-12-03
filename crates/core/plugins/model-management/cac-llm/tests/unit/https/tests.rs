@@ -1,8 +1,22 @@
+use super::registry::HttpsCodecRegistrationError;
 use super::*;
+use crate::transport::{EVENT_STREAM, JSON, connection_failure, retry_after};
+use futures_util::stream;
+use http::{HeaderMap, StatusCode};
+use hyper_rustls::HttpsConnectorBuilder;
+use hyper_util::{client::legacy::Client, rt::TokioExecutor};
+use model_access_contracts::inference::{
+    BlockHeader, Chunk, DecodeContext, FrameStream, ProtocolProfile,
+};
+use model_inference_support::{
+    normalize_http_failure,
+    sse::{SseTimers, body_frames},
+};
+
 use core_contracts::KernelMessage;
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 const ENDPOINT: &str = "https://models.example.test/api/paas/v4/chat/completions";
 
@@ -321,7 +335,7 @@ async fn gateway_uses_the_registered_codec_and_keeps_its_resolved_binding() {
         .unwrap();
     assert!(matches!(
         codecs.register_codec(profile, HttpsModelProtocol::OpenAiChat),
-        Err(crate::HttpsCodecRegistrationError::DuplicateRoute)
+        Err(HttpsCodecRegistrationError::DuplicateRoute)
     ));
     let gateway = HttpsModelGateway::with_profile(base, "gateway-test", profile, &codecs).unwrap();
     drop(registration);
@@ -395,6 +409,9 @@ async fn responses_adapter_uses_real_http_parser_and_never_retries_transport_fai
                         .body(Body::from(r#"{"error":{"code":"rate_limit_exceeded"}}"#)).unwrap()
                 };
             }
+            assert_eq!(request["temperature"], 0.3);
+            assert_eq!(request["top_p"], 0.8);
+            assert_eq!(request["max_output_tokens"], 20);
             let terminal = json!({
                 "id":"response-hello", "model":model, "status":"completed",
                 "output":[{"type":"message","id":"msg","role":"assistant","content":[{"type":"output_text","text":"Hello"}]}],
@@ -421,6 +438,7 @@ async fn responses_adapter_uses_real_http_parser_and_never_retries_transport_fai
     )
     .unwrap();
     // 禁止测试替身改变生产 HTTPS-only 构造入口。只为该测试绑定固定回环服务器。
+    gateway.base = format!("http://{address}/api/v1").parse().unwrap();
     gateway.model_endpoint = format!("http://{address}/api/v1/responses")
         .parse()
         .unwrap();
@@ -448,7 +466,17 @@ async fn responses_adapter_uses_real_http_parser_and_never_retries_transport_fai
             "owner".into(),
         )
     };
-    let model = gateway.model("model".into()).unwrap();
+    let defaults = ModelDefaults {
+        temperature: Some(0.3),
+        top_p: Some(0.8),
+        max_output_tokens: Some(20),
+        ..ModelDefaults::default()
+    };
+    let model = gateway
+        .model("model".into())
+        .unwrap()
+        .with_model_defaults(defaults.clone(), None)
+        .unwrap();
     let chunks: Vec<_> = ModelAdapter::stream(&model, request(), context())
         .collect()
         .await;
@@ -488,7 +516,12 @@ async fn responses_adapter_uses_real_http_parser_and_never_retries_transport_fai
         .to_public_error();
     assert_eq!(public, nonstream);
 
-    let model = gateway.with_streaming(false).model("model".into()).unwrap();
+    let model = gateway
+        .with_streaming(false)
+        .model("model".into())
+        .unwrap()
+        .with_model_defaults(defaults, None)
+        .unwrap();
     let chunks: Vec<_> = ModelAdapter::stream(&model, request(), context())
         .collect()
         .await;
@@ -617,7 +650,8 @@ async fn native_codec_receives_https_frames_and_normalizes_failed_statuses() {
         &codecs,
     )
     .unwrap();
-    gateway.model_endpoint = format!("http://{address}/api/v1").parse().unwrap();
+    gateway.base = format!("http://{address}/api/v1").parse().unwrap();
+    gateway.model_endpoint = gateway.base.clone();
     gateway.client = Client::builder(TokioExecutor::new())
         .retry_canceled_requests(false)
         .build(
@@ -721,7 +755,7 @@ fn http_failure_normalization_preserves_status_and_only_recognized_details() {
             403,
         ),
     ] {
-        let failure = protocol::normalize_http_failure(status, Some(raw));
+        let failure = normalize_http_failure(status, Some(raw));
         let public = failure.to_public_error();
         assert_eq!(public.status, Some(status.as_u16()));
         assert_eq!(public.code, code);
@@ -785,49 +819,84 @@ async fn first_content_deadline_is_shared_across_codecs_and_ignores_metadata() {
             RESPONSES_TERMINAL,
         ),
     ] {
-        let started = tokio::time::Instant::now();
-        let timed_out = protocol
-            .chunks(
-                timed_sse([
-                    (0, header),
-                    (10, HEARTBEAT),
-                    (10, metadata),
-                    (10, HEARTBEAT),
-                ]),
-                &[],
-                context(),
-                UsageMode::GatewayFinal,
-                SseTimers::from_intervals(first_content, read_idle),
+        let profile = ProtocolProfile::named(protocol.profile());
+        let codec = protocol.registered(profile, UsageMode::GatewayFinal);
+        let decode = |frames| {
+            let context = context();
+            let decode = DecodeContext {
+                streaming: true,
+                capabilities: Arc::new(ModelCapabilities::default()),
+                header: BlockHeader {
+                    attempt_id: 0,
+                    model_request_id: None,
+                    generation: None,
+                    resolved_model_id: "model".into(),
+                    resolved_model_name: None,
+                    logical_model_id: None,
+                    logical_model_name: None,
+                },
+                signal: context.cancellation_token.clone(),
+                transport: Arc::new(crate::transport::HttpTransport {
+                    client: https_client().unwrap(),
+                    base: None,
+                    endpoint: ENDPOINT.parse().unwrap(),
+                    bearer: parse_bearer("test").unwrap(),
+                    context: context.clone(),
+                    model: "model".into(),
+                    active: Arc::new(|| true),
+                    require_current_route: false,
+                    has_model_content: codec.has_model_content,
+                    sent: std::sync::atomic::AtomicBool::new(false),
+                }),
+            };
+            codec.codec.decode(
+                FrameStream {
+                    status_code: Some(200),
+                    frames: Box::pin(
+                        body_frames(
+                            timed_sse(frames),
+                            context,
+                            SseTimers::from_durations(first_content, read_idle),
+                            codec.has_model_content,
+                        )
+                        .map(|item| {
+                            item.map_err(|error| crate::transport::raw_stream_failure(error, 200))
+                        }),
+                    ),
+                },
+                &decode,
             )
-            .collect::<Vec<_>>()
-            .await;
+        };
+        let started = tokio::time::Instant::now();
+        let timed_out = decode([
+            (0, header),
+            (10, HEARTBEAT),
+            (10, metadata),
+            (10, HEARTBEAT),
+            (10, HEARTBEAT),
+        ])
+        .collect::<Vec<_>>()
+        .await;
         assert!(matches!(timed_out.as_slice(), [
-            ModelChunk::BlockStart(_),
-            ModelChunk::Finish(Err(failure)),
-        ] if failure.public_code() == "timeout"));
+            Ok(Chunk::BlockStart(_)),
+            Ok(Chunk::Finish(Err(failure))),
+        ] if failure.to_public_error().code == "timeout"));
         let elapsed = started.elapsed();
         assert!(elapsed >= first_content && elapsed < Duration::from_millis(50));
 
         let started = tokio::time::Instant::now();
-        let completed = protocol
-            .chunks(
-                timed_sse([
-                    (0, header),
-                    (10, text),
-                    (10, HEARTBEAT),
-                    (10, HEARTBEAT),
-                    (10, terminal),
-                ]),
-                &[],
-                context(),
-                UsageMode::GatewayFinal,
-                SseTimers::from_intervals(first_content, read_idle),
-            )
-            .collect::<Vec<_>>()
-            .await;
+        let completed = decode([
+            (0, header),
+            (10, text),
+            (10, HEARTBEAT),
+            (10, HEARTBEAT),
+            (10, terminal),
+        ])
+        .collect::<Vec<_>>()
+        .await;
         assert!(
-            matches!(completed.last(), Some(ModelChunk::Finish(Ok(reply)))
-            if matches!(&reply.action, core_contracts::ModelAction::Final(text) if text == "Hello"))
+            matches!(completed.last(), Some(Ok(Chunk::Finish(Ok(reply))))
+            if matches!(reply.content.as_slice(), [model_access_contracts::inference::ContentBlock::Text { text, .. }] if text == "Hello"))
         );
         assert!(started.elapsed() > first_content);
     }
@@ -846,4 +915,96 @@ fn timed_sse<const N: usize>(
         Ok(Frame::data(Bytes::from_static(frame.as_bytes())))
     });
     StreamBody::new(Box::pin(source.chain(stream::pending())))
+}
+
+#[tokio::test]
+async fn model_defaults_follow_each_wire_protocol_and_yield_to_call_overrides() {
+    use model_providers_contracts::model_defaults::ReasoningEffort;
+
+    let messages = [KernelMessage::User("hello".to_owned())];
+    let request = KernelModelRequest {
+        messages: &messages,
+        remaining_tokens: 128,
+        remaining_cost_micros: 0,
+    };
+    for (protocol, output_key) in [
+        (HttpsModelProtocol::OpenAiChat, "max_completion_tokens"),
+        (HttpsModelProtocol::OpenAiResponses, "max_output_tokens"),
+    ] {
+        let gateway =
+            HttpsModelGateway::with_protocol("https://gateway.example/v1", "fixture-key", protocol)
+                .unwrap();
+        let model = gateway.model("test-model".into()).unwrap();
+        let old_identity = model.provider_identity();
+        let model = model
+            .with_model_defaults(
+                ModelDefaults {
+                    temperature: Some(0.3),
+                    top_p: Some(0.8),
+                    max_output_tokens: Some(64),
+                    ..ModelDefaults::default()
+                },
+                Some(110),
+            )
+            .unwrap();
+        assert!(model.provider_identity() != old_identity);
+
+        for format in [ResponseFormat::Json, ResponseFormat::EventStream] {
+            let body = model.encode(&request, format).unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(body[output_key], 64);
+            assert_eq!(body["temperature"], 0.3);
+            assert_eq!(body["top_p"], 0.8);
+            assert!(body.get("max_tokens").is_none());
+        }
+        let overrides = RequestOverrides {
+            temperature: Some(0.5),
+            max_output_tokens: Some(104),
+            ..RequestOverrides::default()
+        };
+        let body = overrides
+            .scope(async { model.encode(&request, ResponseFormat::EventStream) })
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body[output_key], 104);
+        assert_eq!(body["temperature"], 0.5);
+        assert_eq!(body["top_p"], 0.8);
+
+        let capability_error = gateway
+            .model("test-model".into())
+            .unwrap()
+            .with_model_defaults(
+                ModelDefaults {
+                    max_output_tokens: Some(111),
+                    ..ModelDefaults::default()
+                },
+                Some(110),
+            );
+        assert!(capability_error.is_err());
+
+        let thinking = model
+            .with_model_defaults(
+                ModelDefaults {
+                    temperature: Some(0.3),
+                    enable_thinking: Some(true),
+                    reasoning_effort: Some(ReasoningEffort::High),
+                    ..ModelDefaults::default()
+                },
+                None,
+            )
+            .unwrap();
+        let body = thinking
+            .encode(&request, ResponseFormat::EventStream)
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(body.get("temperature").is_none());
+        match protocol {
+            HttpsModelProtocol::OpenAiChat => {
+                assert_eq!(body["reasoning_effort"], "high");
+                assert_eq!(body["thinking"]["type"], "enabled");
+            }
+            HttpsModelProtocol::OpenAiResponses => assert_eq!(body["reasoning"]["effort"], "high"),
+        }
+    }
 }

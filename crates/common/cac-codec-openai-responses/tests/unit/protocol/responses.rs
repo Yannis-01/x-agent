@@ -1,4 +1,17 @@
 use super::*;
+use core_contracts::CallContext;
+use model_inference_support::sse::{SseTimers, body_frames};
+
+fn chunks<'a>(
+    body: Full<Bytes>,
+    tools: &'a [TextOperation],
+    context: CallContext,
+) -> ModelChunkStream<'a> {
+    decode_frames(
+        body_frames(body, context, SseTimers::start(), has_model_content),
+        tools,
+    )
+}
 use core_contracts::TextToolCall;
 use http_body_util::Full;
 use std::time::{Duration, Instant};
@@ -61,6 +74,8 @@ fn encodes_instructions_and_fixed_tools_with_call_id_continuation() {
         &[TextOperation::Uppercase],
         &TextToolCatalog::default(),
         true,
+        Default::default(),
+        None,
     )
     .unwrap();
     let payload: Value = serde_json::from_slice(&encoded).unwrap();
@@ -91,7 +106,9 @@ fn encodes_instructions_and_fixed_tools_with_call_id_continuation() {
             "model-a",
             &[TextOperation::Uppercase],
             &TextToolCatalog::default(),
-            true
+            true,
+            Default::default(),
+            None,
         )
         .is_err()
     );
@@ -101,7 +118,9 @@ fn encodes_instructions_and_fixed_tools_with_call_id_continuation() {
             "model-a",
             &[],
             &TextToolCatalog::default(),
-            true
+            true,
+            Default::default(),
+            None,
         )
         .is_err()
     );

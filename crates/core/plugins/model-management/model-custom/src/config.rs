@@ -121,12 +121,6 @@ pub struct ProviderRegistration {
 }
 
 impl ProviderRegistration {
-    pub fn take_discovery(&mut self) -> Option<Arc<crate::ActiveModelDiscovery>> {
-        self.discovery
-            .take()
-            .map(|fetcher| Arc::new(crate::ActiveModelDiscovery::pending(fetcher)))
-    }
-
     pub fn provider_id(&self) -> &str {
         &self.info.id
     }

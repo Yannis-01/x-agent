@@ -339,3 +339,6 @@ version = "0.17"
 
 [ "dependencies"."tool-execution-contracts" ]
 "workspace" = true
+
+[ "dependencies"."model-providers-contracts" ]
+"workspace" = true

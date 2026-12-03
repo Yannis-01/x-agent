@@ -10,6 +10,7 @@ use codeagent_plugin_session_management::storage::SqliteStore;
 use core_contracts::ModelRef;
 use model_access_contracts::services::LlmRuntime;
 use serde_json::Value;
+use std::sync::Arc;
 use tower::ServiceExt;
 
 const TOKEN: &str = "provider-test-launcher";

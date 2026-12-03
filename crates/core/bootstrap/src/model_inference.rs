@@ -19,6 +19,7 @@ use model_access_contracts::{
     },
     services::{BoundModelRoute as BoundRoute, LlmRuntime, ModelProviderService},
 };
+use model_providers_contracts::model_defaults::RequestOverrides;
 use std::{
     collections::BTreeMap,
     num::NonZeroU32,
@@ -238,7 +239,7 @@ impl LlmRuntimeApi for ScopedModelRuntime<'_> {
                 }
             };
             if route.protocol_profile().is_some_and(|profile| {
-                !codeagent_plugin_model_providers::HttpsCodecRegistry::builtins().contains(profile)
+                !codeagent_plugin_cac_llm::HttpsCodecRegistry::builtins().contains(profile)
             }) {
                 return Err(CoreError::Unavailable {
                     code: PROTOCOL_PROFILE_UNREGISTERED,
@@ -308,7 +309,7 @@ impl LlmRuntimeApi for ScopedModelRuntime<'_> {
         profile: ProtocolProfile,
         codec: Arc<dyn ProtocolCodec>,
     ) -> Result<CodecHandle, CoreError> {
-        codeagent_plugin_model_providers::HttpsCodecRegistry::builtins()
+        codeagent_plugin_cac_llm::HttpsCodecRegistry::builtins()
             .register_native(profile, codec)
     }
 }
@@ -352,21 +353,45 @@ fn stream_route(
             return;
         }
         let capabilities = route.model_capabilities();
+        let mut params = call.params.clone();
+        // Agent Loop 在 max_tokens 中携带同一份 Turn 预算。实际预算由 TurnBudget 限制。
+        if let Some(budget) = turn
+            && params.max_tokens.is_some_and(|limit| u64::from(limit) == budget.tokens)
+        {
+            params.max_tokens = None;
+        }
         let output_limit = controls.max_output_tokens_override
-            .or(call.params.max_tokens)
+            .or(params.max_tokens)
             .or(capabilities.max_output_tokens);
         let output_limit = match (output_limit, capabilities.max_output_tokens) {
             (Some(limit), Some(maximum)) => Some(limit.min(maximum)),
             _ => output_limit,
         };
-        let messages = match validate_call(&call, capabilities, output_limit, turn.is_some()) {
+        let supports_controls = matches!(route.protocol_profile(), Some("openai-chat" | "openai-responses"));
+        let explicit_output = controls.max_output_tokens_override.or(params.max_tokens).is_some();
+        let checked_output = if turn.is_some_and(|budget| budget.tokens == 0) {
+            Some(0)
+        } else if supports_controls && !explicit_output {
+            None
+        } else {
+            output_limit
+        };
+        let messages = match validate_call(&call, capabilities, checked_output, turn.is_some()) {
             Ok(messages) => messages,
             Err(failure) => {
                 yield Chunk::Finish(Err(failure));
                 return;
             }
         };
-        for control in unsupported_controls(&call, &controls) {
+        let overrides = if supports_controls {
+            let remaining_context_tokens = capabilities.context_window.map(u64::from)
+                .zip(call.metadata.input_token_count)
+                .map(|(window, input)| window.saturating_sub(input));
+            RequestOverrides::from_call(&controls, &params, remaining_context_tokens)
+        } else {
+            RequestOverrides::default()
+        };
+        for control in unsupported_controls(&call, &controls, supports_controls) {
             yield Chunk::Extension {
                 block_index: None,
                 kind: "control.degraded".into(),
@@ -380,7 +405,8 @@ fn stream_route(
         }
         let request = KernelModelRequest {
             messages: &messages,
-            remaining_tokens: output_limit.map_or_else(|| turn.map_or(u64::MAX, |budget| budget.tokens), u64::from),
+            remaining_tokens: output_limit.map_or(u64::MAX, u64::from)
+                .min(turn.map_or(u64::MAX, |budget| budget.tokens)),
             remaining_cost_micros: turn.map_or(0, |budget| budget.cost_micros),
         };
         let source = dispatch_bound(route, request, context, signal, Some(call.signal), turn.is_none());
@@ -390,7 +416,7 @@ fn stream_route(
             source
         };
         let mut completed = BTreeMap::new();
-        while let Some(chunk) = source.next().await {
+        while let Some(chunk) = overrides.scope(source.next()).await {
             match chunk {
                 ModelChunk::BlockStart(header) => yield Chunk::BlockStart(BlockHeader {
                     attempt_id: 1,
@@ -638,10 +664,17 @@ fn require_text(capabilities: &ModelCapabilities, has_text: bool) -> Result<(), 
 fn unsupported_controls(
     call: &AdapterCall,
     controls: &CallControls,
+    supports_controls: bool,
 ) -> impl Iterator<Item = &'static str> {
     [
-        (controls.thinking.is_some(), "thinking"),
-        (controls.effort_value.is_some(), "effort_value"),
+        (
+            controls.thinking.is_some() && !supports_controls,
+            "thinking",
+        ),
+        (
+            controls.effort_value.is_some() && !supports_controls,
+            "effort_value",
+        ),
         (
             controls.enable_prompt_caching || controls.skip_cache_write,
             "prompt_caching",
@@ -650,10 +683,13 @@ fn unsupported_controls(
         (controls.output_format.is_some(), "output_format"),
         (controls.speed.is_some(), "speed"),
         (controls.transport != TransportPreference::Auto, "transport"),
-        (call.params.temperature.is_some(), "temperature"),
-        (call.params.top_p.is_some(), "top_p"),
         (
-            call.params.reasoning_effort_override.is_some(),
+            call.params.temperature.is_some() && !supports_controls,
+            "temperature",
+        ),
+        (call.params.top_p.is_some() && !supports_controls, "top_p"),
+        (
+            call.params.reasoning_effort_override.is_some() && !supports_controls,
             "reasoning_effort_override",
         ),
     ]
