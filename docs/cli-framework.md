@@ -1,14 +1,16 @@
 # 产品 CLI 框架
 
-`codeagent-core` 把命令参数交给 bootstrap。Bootstrap 使用 Core 现有的 `BuiltinRuntime`，依次挂载宿主、CLI 编排器、服务启动端口、Serve 命令组及 Flag 命令组。命令组各自独占一个 crate，Service 类型、命令声明与事件由 `cmdline-contracts` 提供。
+`codeagent-core` 把命令参数交给 bootstrap。Bootstrap 使用 Core 现有的 `BuiltinRuntime`，依次挂载宿主、CLI 编排器、服务启动端口、Serve 命令组、配置插件、权限插件、权限命令的数据端口、Permission 命令组及 Flag 命令组。命令组各自独占一个 crate，Service 类型、命令声明与事件由 `cmdline-contracts` 提供。
 
 | 插件 | crate | 职责 |
 |---|---|---|
 | `CmdlineHostPlugin` | `cmdline-host` | 发布原始启动参数、就绪状态和退出请求 Service |
 | `CliPlugin` | `cli-framework` | 发布 `CommandRegistry`，等待就绪后解析命令、触发执行前事件、分发并输出结果 |
 | `FlagCommandGroupPlugin` | `codeagent-plugin-cli-flag-commands` | 注册版本和帮助，提供这两个命令的执行端口 |
-| `ServerLaunchPlugin` | `core-bootstrap` | 提供 `ServerLaunchService`，按请求在当前进程启动服务 |
+| `ServerLaunchPlugin` | `codeagent-plugin-cli-serve-commands` | 提供 `ServerLaunchService`；启动实现由 bootstrap 给出 |
 | `ServeCommandGroupPlugin` | `codeagent-plugin-cli-serve-commands` | 注册 `serve`，校验参数后通过 `ServerLaunchService` 启动服务；启动请求和 Service 槽定义在该插件 crate 内 |
+| `PermissionHostPlugin` | `codeagent-plugin-cli-permission-commands` | 提供 `PermissionService`，把命令转给权限插件发布的服务 |
+| `PermissionCommandGroupPlugin` | `codeagent-plugin-cli-permission-commands` | 注册 `permission` 的四个命令；请求和 Service 槽定义在该插件 crate 内 |
 
 命令组向注册表提供声明和执行端口。解析和帮助使用同一批声明。Cordis 在命令组停用或初始化失败时收回其注册，分发时保护执行端口的生命周期。上述插件激活后，宿主提交应用 Ready。退出时，`BuiltinRuntime` 按挂载的逆序停用它们。
 
@@ -33,7 +35,27 @@ codeagent-core serve --config-dir <path> [--host <loopback>] [--port <port>] [--
 {"type":"codeagent.server.ready","base_url":"http://127.0.0.1:<port>","auth":{"scheme":"bearer","token":"<token>"},"pid":<pid>,"version":"<version>"}
 ```
 
-地址和端口在 `base_url` 中，鉴权令牌在 `auth.token` 中；指定 `--token` 时它就是该令牌，否则由服务生成。服务停止后 CLI 才呈现命令结果，就绪行不受 `--output-format` 影响。启动失败时原因写到 stderr，退出码为 2。运行中第一次 Ctrl+C 让服务排空后以 0 退出，再次按下以 2 强制退出。
+地址和端口在 `base_url` 中，鉴权令牌在 `auth.token` 中；指定 `--token` 时它就是该令牌，否则由服务生成。服务停止后 CLI 才呈现命令结果，就绪行不受 `--output-format` 影响。启动失败时原因写到 stderr，退出码为 2。普通命令收到第一次 Ctrl+C 就以 2 退出；服务运行中，第一次 Ctrl+C 让服务排空后以 0 退出，再次按下才以 2 强制退出。参数含有非 UTF-8 内容时，`serve` 改走按原始参数解析的旧入口。
+
+## permission 命令
+
+```powershell
+codeagent-core permission modes [--session <id>] [--directory <dir>]
+codeagent-core permission rules [--behavior allow|deny|ask] [--directory <dir>]
+codeagent-core permission add-rule --tool <name> [--content <text>] --behavior allow|deny|ask [--source user|project|local] [--directory <dir>]
+codeagent-core permission delete-rule --tool <name> [--content <text>] --behavior allow|deny|ask [--source user|project|local] [--directory <dir>]
+```
+
+| 命令 | 作用 |
+|---|---|
+| `permission modes` | 列出当前可用的权限模式；不带会话和工作目录时只返回 `default` |
+| `permission rules` | 列出各配置来源里的权限规则，可按行为过滤 |
+| `permission add-rule` | 向配置文件追加一条规则，默认写入项目本地配置 |
+| `permission delete-rule` | 按规则的书写形式从配置文件删除一条规则 |
+
+规则写成 `工具名` 或 `工具名(规则内容)`，例如 `Bash` 或 `Bash(git status)`。`--source` 只能是用户配置（`user`）、项目配置（`project`）或项目本地配置（`local`）；内置规则和启动参数里的规则不能通过这些命令修改。删除不存在的规则会以运行故障结束。
+
+这些命令在当前进程里挂载配置插件和权限插件，直接读写配置文件，不需要先启动服务。JSON 模式在 `data` 里给出 `modes` 或 `rules`。
 
 ## 执行前检查
 

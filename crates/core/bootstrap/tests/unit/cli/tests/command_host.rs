@@ -9,7 +9,7 @@ async fn product_cli_registers_commands_before_ready_and_retires_them_on_shutdow
     let (_ready, state) = ReadyController::channel();
     let host = CmdlineHostConfig::new(Vec::new(), exit, state);
     assemble(&mut runtime, host, "1.2.3").await.unwrap();
-    assert_eq!(runtime.health_observer().snapshot().active_fibers, 5);
+    assert_eq!(runtime.health_observer().snapshot().active_fibers, 8);
     assert_eq!(
         runtime.service::<AppReady>().unwrap().status(),
         cmdline_contracts::ReadyStatus::Starting

@@ -27,6 +27,9 @@
 [ "dependencies"."codeagent-plugin-cli-flag-commands" ]
 "path" = "../plugins/interfaces-and-services/cli-flag-commands"
 
+[ "dependencies"."codeagent-plugin-cli-permission-commands" ]
+"path" = "../plugins/interfaces-and-services/cli-permission-commands"
+
 [ "dependencies"."codeagent-plugin-cli-serve-commands" ]
 "path" = "../plugins/interfaces-and-services/cli-serve-commands"
 
@@ -231,6 +234,9 @@ version = "0.17"
 
 [ "dependencies"."codeagent-plugin-debug-sessions" ]
 "path" = "../plugins/infrastructure/debug-sessions"
+
+[ "dependencies"."codeagent-plugin-permission" ]
+"path" = "../plugins/agent-permissions-and-security/permission"
 
 [ "dependencies"."codeagent-plugin-cli-integration" ]
 "path" = "../plugins/interfaces-and-services/cli-integration"
