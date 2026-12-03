@@ -1,0 +1,83 @@
+# Skill 工具（skill-tool）
+
+向 Tool Runtime 注册唯一的 **`Skill`** 工具，让模型能按名称加载技能和提示词命令。
+
+本插件不拥有任何注册表。它依赖 Tool Runtime 的契约（`ToolRuntimeService`，由
+另一个插件提供），以及在挂载时依赖技能与命令目录 Service：
+
+```text
+skill-management    ──publish──▶ SkillCatalogService ───┐
+command-management  ──publish──▶ CommandCatalogService ─┤
+                                                       ▼
+tool-runtime ──publish──▶ ToolRuntimeService ◀──register── skill-tool
+                                  ▲
+                       agent-loop ──invoke("Skill")──┘
+```
+
+## 设计
+
+依据 Agent 扩展详细设计（Command §36）：命令与技能共用一个工具
+（`Skill`，`SKILL_TOOL_NAME`）。模型通过工具描述发现可用资产——描述会列出
+每个资产及其说明——然后以 `{ "name": "<asset>" }` 调用工具。
+
+| 规则 | 行为 |
+|---|---|
+| 同名冲突 | **command 胜过**同名的 skill |
+| 被禁用的 skill | 不列出，加载时拒绝（`Execution`） |
+| 未知名称 | `InvalidInput`——模型写错了，不是执行失败 |
+| 执行模式 | `Parallel`——加载提示词是无副作用的读取 |
+| 效果 | `ReadOnly` |
+
+列表在注册时计算。目录在每次查询时重新扫描，因此新文件无需重新注册即可
+被工具加载；给模型看的描述在插件重新激活时刷新。
+
+## 注册
+
+注册走 PR #9 之后的 Tool Runtime 契约：
+
+```rust
+let definition = ToolDefinition::new(name, description, schema, vec![], mode, executor, output_descriptor)?
+    .with_effect(ToolEffect::ReadOnly);
+runtime.register(&scope, definition, ToolRegistrationOptions::new(owner, source))?;
+```
+
+- **`scope` 必须由宿主签发**。插件通过 [`SkillToolConfig`] 接收权限 scope 和
+  注册归属，由持有 `ToolAuthority` 的组合根构造（`SkillToolConfig::from_authority`）。
+  插件不自行创建权限域。
+- 执行器只产出原始输出（`ToolBodyOutput`），由同属一次注册的
+  `ToolOutputDescriptor` 把它转成模型看到的 `ToolResult`。
+- 注册句柄归一个与 fiber 同寿命的任务所有；fiber 释放时任务被取消，句柄
+  drop，工具即被注销。同一 scope 上重复注册由运行时以 `Duplicate` 拒绝。
+
+## 依赖
+
+| Service | 级别 | 用途 |
+|---|---|---|
+| `codeagent.tool.runtime` | 必需 | 注册目标；没有它 fiber 停在 `Pending` |
+| `codeagent.skill.catalog` | 可选 | 技能来源 |
+| `codeagent.command.catalog` | 可选 | 命令来源 |
+
+## 组合根的接线
+
+```rust
+let authority = ToolAuthority::new();          // 宿主持有的权限签发者
+let config = SkillToolConfig::from_authority(&authority);
+runtime.mount_service(SkillToolPlugin, config).await?;
+```
+
+## 尚未实现
+
+设计中的参数替换、`allowed-tools` 预授权和 `context: fork` 子代理执行尚未
+实现；它们属于本插件的执行器。
+
+## 测试
+
+```powershell
+cargo test -p codeagent-plugin-skill-tool
+```
+
+| 套件 | 覆盖 |
+|---|---|
+| `tests/unit/skill_tool.rs` | 列表、command 胜过 skill、禁用、未知、只挂一个目录、文件变化 |
+| `tests/plugin.rs` | 向真实的 `ToolRuntimeService` 注册：名称、只读效果、schema、描述符把原始输出转成文本 |
+| `tests/contract.rs` | 工厂拒绝属于其他逻辑所有者的组件 |

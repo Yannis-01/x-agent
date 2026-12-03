@@ -1278,6 +1278,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "codeagent-plugin-skill-tool"
+version = "0.1.0"
+dependencies = [
+ "codeagent-plugin-command-management",
+ "codeagent-plugin-skill-management",
+ "cordis-plugin-sdk",
+ "core-contracts",
+ "core-plugin-catalog",
+ "serde_json",
+ "skill-command-contracts",
+ "tempfile",
+ "tokio",
+ "tool-execution-contracts",
+]
+
+[[package]]
 name = "codeagent-plugin-slash-command"
 version = "0.1.0"
 dependencies = [

@@ -55,6 +55,10 @@ members = [
     "crates/core/plugins/observability/observability-service",
     "crates/core/plugins/tools-and-extensions/extension-management",
     "crates/core/plugins/tools-and-extensions/tool-execution",
+    "crates/core/plugins/tools-and-extensions/skill-management",
+    "crates/core/plugins/tools-and-extensions/command-management",
+    "crates/core/plugins/tools-and-extensions/slash-command",
+    "crates/core/plugins/tools-and-extensions/skill-tool",
     "crates/core/bootstrap",
 ]
 

@@ -1,0 +1,25 @@
+[package]
+name = "codeagent-plugin-skill-tool"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Registers the shared Skill tool (skills and prompt commands) into the Tool Runtime"
+
+[package.metadata.codeagent]
+domain = "tools-and-extensions"
+plugin_id = "skill_tool"
+logical_plugins = ["skill_tool"]
+
+[dependencies]
+core-contracts = { workspace = true }
+skill-command-contracts = { workspace = true }
+tool-execution-contracts = { workspace = true }
+cordis-plugin-sdk = { workspace = true }
+serde_json = "1"
+
+[dev-dependencies]
+codeagent-plugin-skill-management = { path = "../skill-management" }
+codeagent-plugin-command-management = { path = "../command-management" }
+core-plugin-catalog = { path = "../../../contracts/core-plugin-catalog" }
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt"] }

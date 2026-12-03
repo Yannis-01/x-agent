@@ -74,6 +74,14 @@
       "implementation_owner": "platform"
     },
     {
+      "plugin_id": "skill_tool",
+      "domain": "tools-and-extensions",
+      "directory": "crates/core/plugins/tools-and-extensions/skill-tool",
+      "package": "codeagent-plugin-skill-tool",
+      "delivery": "mvp",
+      "implementation_owner": "platform"
+    },
+    {
       "plugin_id": "extension_management",
       "domain": "tools-and-extensions",
       "directory": "crates/core/plugins/tools-and-extensions/extension-management",

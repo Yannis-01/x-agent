@@ -1,0 +1,233 @@
+//! Pure behaviour of the `Skill` tool over real catalogues.
+
+use super::*;
+use codeagent_plugin_command_management::CommandCatalog;
+use codeagent_plugin_skill_management::{FileSystemSkillProvider, SkillCatalog};
+use skill_command_contracts::{CommandCatalogService, SkillCatalogService};
+use tool_execution_contracts::ToolRuntimeError;
+use std::{fs, path::Path, sync::Arc};
+use tempfile::TempDir;
+
+fn write_skill(root: &Path, name: &str, body: &str, description: &str) {
+    let dir = root.join(name);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join("SKILL.md"),
+        format!("---\nname: {name}\ndescription: {description}\n---\n{body}\n"),
+    )
+    .unwrap();
+}
+
+fn write_command(root: &Path, relative: &str, body: &str, description: &str) {
+    let path = root.join(relative);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(
+        path,
+        format!("---\ndescription: {description}\n---\n{body}\n"),
+    )
+    .unwrap();
+}
+
+struct Fix {
+    _dir: TempDir,
+    sources: Sources,
+    /// RAII handles: dropping them unregisters the providers, so they must
+    /// outlive every assertion that reads the catalogues.
+    _handles: (
+        core_services::SkillProviderRegistration,
+        core_services::CommandProviderRegistration,
+    ),
+}
+
+fn fix(skills: &[(&str, &str, &str)], commands: &[(&str, &str, &str)]) -> Fix {
+    let dir = TempDir::new().unwrap();
+    let skills_dir = dir.path().join("skills");
+    let commands_dir = dir.path().join("commands");
+    fs::create_dir_all(&skills_dir).unwrap();
+    fs::create_dir_all(&commands_dir).unwrap();
+    for (n, d, b) in skills {
+        write_skill(&skills_dir, n, b, d);
+    }
+    for (r, d, b) in commands {
+        write_command(&commands_dir, r, b, d);
+    }
+    let skill_catalog = SkillCatalogService::new(SkillCatalog::new(None));
+    let skill_handle =
+        skill_catalog.register_provider(Arc::new(FileSystemSkillProvider::user(&skills_dir)));
+    let command_catalog = CommandCatalogService::new(CommandCatalog::new());
+    let command_handle = command_catalog.register_provider(Arc::new(
+        codeagent_plugin_command_management::FileSystemCommandProvider::user(&commands_dir),
+    ));
+    Fix {
+        _dir: dir,
+        sources: Sources {
+            skills: Some(skill_catalog),
+            commands: Some(command_catalog),
+        },
+        _handles: (skill_handle, command_handle),
+    }
+}
+
+fn call(tool: &SkillTool, name: &str) -> Result<String, ToolRuntimeError> {
+    tool.execute(&serde_json::json!({ "name": name }))
+}
+
+fn text(result: &Result<String, ToolRuntimeError>) -> &str {
+    result.as_deref().expect("expected Ok")
+}
+
+#[test]
+fn description_lists_every_available_asset_with_its_description() {
+    let f = fix(
+        &[
+            ("code-review", "Review a change", "x"),
+            ("safe-edit", "Edit safely", "y"),
+        ],
+        &[("team/fix.md", "Fix an issue", "z")],
+    );
+    let tool = SkillTool::new(f.sources.clone());
+    let (name, description, _) = tool.schema();
+    assert_eq!(name, SKILL_TOOL_NAME);
+    assert!(description.contains("- code-review: Review a change"));
+    assert!(description.contains("- safe-edit: Edit safely"));
+    assert!(
+        description.contains("- team:fix: Fix an issue"),
+        "namespace form is listed"
+    );
+}
+
+#[test]
+fn description_says_so_when_nothing_is_available() {
+    let tool = SkillTool::new(Sources::default());
+    let (_, d, _) = tool.schema();
+    assert!(d.contains("no skills or commands are currently available"));
+}
+
+#[test]
+fn loads_a_skill_body_and_a_command_body() {
+    let f = fix(
+        &[("review", "d", "SKILL BODY")],
+        &[("deploy.md", "d", "COMMAND BODY")],
+    );
+    let tool = SkillTool::new(f.sources.clone());
+    assert_eq!(text(&call(&tool, "review").unwrap()), "SKILL BODY");
+    assert_eq!(text(&call(&tool, "deploy").unwrap()), "COMMAND BODY");
+    // Namespace form resolves to the nested file.
+    let f2 = fix(&[], &[("team/fix.md", "d", "NESTED")]);
+    let tool2 = SkillTool::new(f2.sources.clone());
+    assert_eq!(text(&call(&tool2, "team:fix").unwrap()), "NESTED");
+}
+
+#[test]
+fn command_wins_over_a_skill_with_the_same_name() {
+    let f = fix(
+        &[("shared", "d", "from skill")],
+        &[("shared.md", "d", "from command")],
+    );
+    let tool = SkillTool::new(f.sources.clone());
+    assert_eq!(text(&call(&tool, "shared").unwrap()), "from command");
+    // The listing names it once.
+    let (_, d, _) = tool.schema();
+    assert_eq!(d.matches("- shared:").count(), 1);
+}
+
+#[test]
+fn works_with_only_one_catalogue_mounted() {
+    let both = fix(&[("s", "d", "SKILL")], &[("c.md", "d", "CMD")]);
+    let only_skills = SkillTool::new(Sources {
+        skills: both.sources.skills.clone(),
+        commands: None,
+    });
+    assert_eq!(text(&call(&only_skills, "s").unwrap()), "SKILL");
+    let err = call(&only_skills, "c").unwrap_err();
+    assert!(
+        matches!(err, ToolRuntimeError::InvalidInput { ref detail, .. } if detail.contains("c is not an available"))
+    );
+
+    let only_commands = SkillTool::new(Sources {
+        skills: None,
+        commands: both.sources.commands.clone(),
+    });
+    assert_eq!(text(&call(&only_commands, "c").unwrap()), "CMD");
+}
+
+#[test]
+fn disabled_skills_are_neither_listed_nor_loadable() {
+    let f = fix(&[("off", "d", "body"), ("on", "d", "body")], &[]);
+    f.sources
+        .skills
+        .as_ref()
+        .unwrap()
+        .set_enabled("off", false)
+        .unwrap();
+    let tool = SkillTool::new(f.sources.clone());
+    let (_, d, _) = tool.schema();
+    assert!(!d.contains("- off:"));
+    assert!(d.contains("- on:"));
+    let err = call(&tool, "off").unwrap_err();
+    assert!(
+        matches!(err, ToolRuntimeError::Execution { ref detail } if detail.contains("off is disabled"))
+    );
+}
+
+#[test]
+fn unknown_name_is_an_invalid_input_not_an_execution_failure() {
+    let f = fix(&[("known", "d", "x")], &[]);
+    let tool = SkillTool::new(f.sources.clone());
+    let err = call(&tool, "nope").unwrap_err();
+    assert!(
+        matches!(err, ToolRuntimeError::InvalidInput { name, ref detail }
+        if name.as_str() == SKILL_TOOL_NAME && detail.contains("nope"))
+    );
+}
+
+#[test]
+fn missing_or_blank_name_argument_is_rejected() {
+    let f = fix(&[], &[]);
+    let tool = SkillTool::new(f.sources.clone());
+    for args in [
+        serde_json::json!({}),
+        serde_json::json!({ "name": "" }),
+        serde_json::json!({ "name": "  " }),
+        serde_json::json!({ "name": 42 }),
+    ] {
+        let err = tool.execute(&args).unwrap_err();
+        assert!(
+            matches!(err, ToolRuntimeError::InvalidInput { ref detail, .. } if detail.contains("`name`")),
+            "{args}"
+        );
+    }
+}
+
+#[test]
+fn the_listing_follows_file_changes_without_reregistering() {
+    let f = fix(&[], &[]);
+    let tool = SkillTool::new(f.sources.clone());
+    assert!(tool.schema().1.contains("no skills or commands"));
+    // The fixture dirs are gone from scope, so build a fresh one on disk.
+    let dir = TempDir::new().unwrap();
+    let skills_dir = dir.path().join("skills");
+    fs::create_dir_all(&skills_dir).unwrap();
+    let catalog = SkillCatalogService::new(SkillCatalog::new(None));
+    let _handle = catalog.register_provider(Arc::new(FileSystemSkillProvider::user(&skills_dir)));
+    let tool = SkillTool::new(Sources {
+        skills: Some(catalog),
+        commands: None,
+    });
+    assert!(tool.schema().1.contains("no skills or commands"));
+    write_skill(&skills_dir, "late", "LATE", "added later");
+    let (name, _, schema) = tool.schema();
+    assert_eq!(name, SKILL_TOOL_NAME);
+    assert_eq!(schema["required"], serde_json::json!(["name"]));
+    assert!(tool.schema().1.contains("- late: added later"));
+    assert_eq!(text(&call(&tool, "late").unwrap()), "LATE");
+}
+
+#[test]
+fn loading_is_parallel_and_has_no_side_effects() {
+    let tool = SkillTool::new(Sources::default());
+    assert_eq!(
+        tool.execution_mode(&serde_json::json!({})),
+        ToolExecutionMode::Parallel
+    );
+}
