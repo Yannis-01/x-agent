@@ -1,0 +1,149 @@
+//! 权限插件装配：发布会话权限服务、规则检查项和六种内置模式；waterfall 事件接入待确认。
+use crate::permission_approval::publish_permission_events::rules_updated_event;
+use crate::permission_evaluate::{PermissionConfig, SessionPermissionMode};
+use crate::permission_modes::{
+    AcceptEditsMode, AutoMode, BypassPermissionsMode, DefaultMode, DontAskMode, PlanMode,
+};
+use crate::permission_rules::{
+    EvaluatePermissionRules, GetPermissionRuleMatcherWithDefaults, ManagePermissionRules,
+    MemoryRuleStore,
+    load_permission_rules::{load_builtin_permission_rules, load_configured_permission_rules},
+};
+use cordis_plugin_sdk::{DispatchMode, EventRouting, InjectSpec, Plugin, PluginRunContext};
+use permission_approval_contracts::permission::{PermissionMode, PermissionPolicy};
+use permission_approval_contracts::permission_rules::RuleManagement;
+use permission_approval_contracts::services::permission::events::{
+    PermissionModeChanged, PermissionModeChangedProperties, PermissionRulesUpdated, event_timestamp,
+};
+use permission_approval_contracts::services::permission::{
+    CordisGetPermissionMode, CordisGetPermissionRuleMatcher, SessionPermissionModeService,
+    extensions::{provide_mode, provide_policy},
+};
+use permission_approval_contracts::services::permission_rules::RuleManagementService;
+use std::{convert::Infallible, sync::Arc};
+
+/// 独立权限插件；当前发布会话权限服务、规则检查项和内置模式，事件入口尚未接入。
+pub struct PermissionEvaluatePlugin;
+impl Plugin for PermissionEvaluatePlugin {
+    type Config = PermissionConfig;
+    type Input = PermissionConfig;
+    type PrepareError = Infallible;
+    type ApplyError = std::io::Error;
+    fn name(&self) -> &str {
+        "codeagent.permission"
+    }
+    fn prepare(&self, config: Self::Config) -> Result<Self::Input, Self::PrepareError> {
+        Ok(config)
+    }
+    fn inject(&self, _: &Self::Input) -> InjectSpec {
+        InjectSpec::none()
+    }
+    async fn apply(
+        &self,
+        ctx: PluginRunContext,
+        config: &Self::Input,
+    ) -> Result<(), Self::ApplyError> {
+        // 1. 会话权限状态：权限插件自己的内存记录。
+        let modes = Arc::new(CordisGetPermissionMode(ctx.context().clone()));
+        // 模式切换后发布 permission.mode_changed 事件。
+        let mode_context = ctx.context().clone();
+        let sessions = Arc::new(
+            SessionPermissionMode::new(
+                modes,
+                config.settings_reader.clone(),
+                config.mode_store.clone(),
+                config.session_directory_reader.clone(),
+                config.default_working_directory.clone(),
+            )
+            .with_mode_listener(Arc::new(move |snapshot| {
+                let payload = PermissionModeChangedProperties {
+                    timestamp: event_timestamp(),
+                    session_id: snapshot.scope.session.clone(),
+                    mode: snapshot.binding.mode_id.clone(),
+                    available: true,
+                    unavailable_reason: None,
+                };
+                if let Ok(dispatch) = mode_context.dispatch::<PermissionModeChanged>(
+                    EventRouting::Broadcast,
+                    payload,
+                    DispatchMode::Emit,
+                ) {
+                    let _ = dispatch.emit_contained(|_| {});
+                }
+            })),
+        );
+        ctx.provide(Arc::new(SessionPermissionModeService::new(sessions)))
+            .map_err(std::io::Error::other)?;
+        // 2. 规则：作为一个可选检查项接入，启动时加载内置规则和配置里的规则。
+        let matchers = Arc::new(GetPermissionRuleMatcherWithDefaults::new(Arc::new(
+            CordisGetPermissionRuleMatcher(ctx.context().clone()),
+        )));
+        // 规则变化后发布 permission.rules_updated 事件。
+        let rules_context = ctx.context().clone();
+        let rules = Arc::new(
+            ManagePermissionRules::new(Arc::new(MemoryRuleStore::default()), matchers)
+                .with_notifications(Arc::new(move |_, _, rules| {
+                    let payload = rules_updated_event(rules);
+                    if let Ok(dispatch) = rules_context.dispatch::<PermissionRulesUpdated>(
+                        EventRouting::Broadcast,
+                        payload,
+                        DispatchMode::Emit,
+                    ) {
+                        let _ = dispatch.emit_contained(|_| {});
+                    }
+                    Ok(())
+                })),
+        );
+        load_builtin_permission_rules(&rules)
+            .await
+            .map_err(std::io::Error::other)?;
+        // 启动时读取一次配置：加载其中的权限规则，并取得 bypass 模式的禁用设置。
+        // TODO(配置插件接入)：配置变更事件（config.changed）接入后，在收到事件时重新加载规则。
+        let mut settings = crate::permission_evaluate::config::PermissionSettings::default();
+        if let Some(reader) = &config.settings_reader {
+            // 配置读取失败不阻止插件启动：规则按空配置处理，默认模式回退 default。
+            settings = reader
+                .read_permission_settings(config.default_working_directory.as_deref())
+                .await
+                .unwrap_or_default();
+        }
+        load_configured_permission_rules(
+            &rules,
+            &settings,
+            config.default_working_directory.as_deref(),
+        )
+        .await
+        .map_err(std::io::Error::other)?;
+        provide_policy(
+            &ctx,
+            Arc::new(EvaluatePermissionRules(rules.clone())) as Arc<dyn PermissionPolicy>,
+        )
+        .map_err(std::io::Error::other)?;
+        // 规则管理服务使用同一个规则存储，供授权处理和外部管理使用。
+        ctx.provide(Arc::new(RuleManagementService::new(
+            rules.clone() as Arc<dyn RuleManagement>
+        )))
+        .map_err(std::io::Error::other)?;
+        // 3. 六种内置模式通过模式注册能力提供给 Cordis，编排按模式 ID 查找。
+        let builtin_modes: Vec<Arc<dyn PermissionMode>> = vec![
+            Arc::new(DefaultMode),
+            Arc::new(PlanMode),
+            Arc::new(AcceptEditsMode),
+            Arc::new(BypassPermissionsMode::new(Arc::new(
+                std::sync::atomic::AtomicBool::new(settings.disable_bypass_permissions),
+            ))),
+            Arc::new(DontAskMode),
+            Arc::new(AutoMode::new(config.auto_classifier.clone())),
+        ];
+        for mode in builtin_modes {
+            provide_mode(&ctx, mode).map_err(std::io::Error::other)?;
+        }
+        // TODO(权限事件接入)：等待上游提供真实 waterfall 事件类型、名称、参数和返回契约。
+        // STUB(上游事件尚未确认，因此这里暂不注册监听器。)
+        // TODO(权限请求映射)：确认 sessionId、可信身份、工具标识和参数如何映射到内部评估资料。
+        // TODO(权限返回映射)：确认 Allow/Deny/Ask、业务错误及回调错误如何返回，是否继续事件链。
+        // TODO(权限事件生命周期)：确认事件路由、监听范围，以及上游的超时和取消约定。
+        // 契约明确后，在这里把事件转换为权限判断请求并调用 EvaluatePermission，再注册真实事件监听。
+        Ok(())
+    }
+}

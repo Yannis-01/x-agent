@@ -1,0 +1,628 @@
+//! 权限决策的行为测试：六种模式、系统白名单、路径安全和四层编排。
+pub mod support;
+use codeagent_plugin_authorization_and_approval::{
+    PermissionConfig,
+    permission_evaluate::{
+        EvaluatePermission,
+        config::{PermissionSettings, ReadPermissionSettings, ReadSessionDirectory},
+    },
+    permission_modes::{AutoClassifier, AutoClassify},
+    permission_rules::workspace_rule_scope,
+};
+use permission_approval_contracts::permission::*;
+use permission_approval_contracts::permission_rules::{PermissionRuleSource, RuleSpec};
+use permission_approval_contracts::services::permission::{CordisGetPermissionMode, SessionPermissionModeService};
+use serde_json::{Value, json};
+use std::sync::{Arc, Mutex};
+use support::permission_evaluate::*;
+
+const WORKSPACE: &str = "/work/project";
+
+fn config() -> PermissionConfig {
+    PermissionConfig {
+        default_working_directory: Some(std::path::PathBuf::from(WORKSPACE)),
+        ..PermissionConfig::default()
+    }
+}
+
+fn tool_rule(id: &str, name: &str, behavior: DecisionVote) -> RuleSpec {
+    RuleSpec {
+        id: id.into(),
+        matcher_id: "tool_name_equals".into(),
+        behavior,
+        parameters: json!({ "name": name }),
+        source: PermissionRuleSource::LocalSettings,
+    }
+}
+
+thread_local! {
+    static MOUNTED_CONFIG: std::cell::RefCell<Option<PermissionConfig>> = const { std::cell::RefCell::new(None) };
+}
+
+async fn decide(
+    root: &cordis_plugin_sdk::Context,
+    tool: &str,
+    input: Value,
+) -> Result<PermissionDecision, PermissionError> {
+    let config = MOUNTED_CONFIG
+        .with(|slot| slot.borrow().clone())
+        .unwrap_or_else(config);
+    evaluate_request(root, config, request(tool, input)).await
+}
+
+fn code(result: &Result<PermissionDecision, PermissionError>) -> &'static str {
+    match result {
+        Ok(PermissionDecision::Allow { .. }) => "allow",
+        Ok(PermissionDecision::Deny { .. }) => "deny",
+        Ok(PermissionDecision::Ask(_)) => "ask",
+        Err(_) => "error",
+    }
+}
+
+async fn mounted(
+    config: PermissionConfig,
+) -> (cordis_plugin_sdk::Runtime, cordis_plugin_sdk::FiberHandle) {
+    let runtime = runtime();
+    MOUNTED_CONFIG.with(|slot| *slot.borrow_mut() = Some(config.clone()));
+    let handle = mount_permission_with(&runtime.context(), config).await;
+    add_rules(
+        &runtime.context(),
+        WORKSPACE,
+        vec![
+            tool_rule("deny", "deny-tool", DecisionVote::Deny),
+            tool_rule("allow", "allow-tool", DecisionVote::Allow),
+        ],
+    )
+    .await;
+    (runtime, handle)
+}
+
+const MODES: [&str; 6] = [
+    "default",
+    "plan",
+    "acceptEdits",
+    "bypassPermissions",
+    "dontAsk",
+    "auto",
+];
+
+/// SDV for the six modes against every rule result.
+/// # Brief
+/// Deny and Allow pass through every mode; Ask is decided by each mode.
+#[tokio::test]
+async fn sdv_mode_decision_matrix() {
+    let (runtime, plugin) = mounted(config()).await;
+    let root = runtime.context();
+    for mode in MODES {
+        set_mode(&root, mode).await;
+        assert_eq!(
+            code(&decide(&root, "deny-tool", json!({})).await),
+            "deny",
+            "{mode} deny"
+        );
+        assert_eq!(
+            code(&decide(&root, "allow-tool", json!({})).await),
+            "allow",
+            "{mode} allow"
+        );
+    }
+    let inside_write = json!({ "isReadOnly": false, "resolvedFilePath": "/work/project/a.txt" });
+    let read_only = json!({ "isReadOnly": true });
+    let cases: [(&str, Value, &str); 7] = [
+        ("default", read_only.clone(), "ask"),
+        ("plan", read_only.clone(), "allow"),
+        ("plan", json!({ "isReadOnly": false }), "deny"),
+        ("acceptEdits", inside_write, "allow"),
+        ("bypassPermissions", read_only.clone(), "allow"),
+        ("dontAsk", read_only.clone(), "deny"),
+        ("auto", json!({ "isReadOnly": false }), "deny"),
+    ];
+    for (mode, input, expected) in cases {
+        set_mode(&root, mode).await;
+        assert_eq!(
+            code(&decide(&root, "ask-tool", input).await),
+            expected,
+            "{mode}"
+        );
+    }
+    plugin.dispose().await.unwrap();
+}
+
+/// SDV for the auto mode without a classifier.
+/// # Brief
+/// Without a classifier, read-only operations are allowed and writes are denied.
+#[tokio::test]
+async fn sdv_mode_auto_unavailable() {
+    let (runtime, plugin) = mounted(config()).await;
+    let root = runtime.context();
+    set_mode(&root, "auto").await;
+    assert_eq!(
+        code(&decide(&root, "ask-tool", json!({ "isReadOnly": true })).await),
+        "allow"
+    );
+    assert_eq!(
+        code(&decide(&root, "ask-tool", json!({ "isReadOnly": false })).await),
+        "deny"
+    );
+    plugin.dispose().await.unwrap();
+}
+
+struct Scripted(AutoClassify, Mutex<usize>);
+impl AutoClassifier for Scripted {
+    fn classify<'a>(&'a self, _: &'a Evaluation) -> PermissionFuture<'a, AutoClassify> {
+        Box::pin(async move {
+            if let Ok(mut calls) = self.1.lock() {
+                *calls += 1;
+            }
+            Ok(self.0)
+        })
+    }
+}
+
+fn with_classifier(classifier: AutoClassify) -> (PermissionConfig, Arc<Scripted>) {
+    let scripted = Arc::new(Scripted(classifier, Mutex::new(0)));
+    let config = PermissionConfig {
+        auto_classifier: Some(scripted.clone() as Arc<dyn AutoClassifier>),
+        ..config()
+    };
+    (config, scripted)
+}
+
+/// SDV for the auto mode denial threshold.
+/// # Brief
+/// After three consecutive classifier denials the result becomes Ask.
+#[tokio::test]
+async fn sdv_mode_denial_threshold() {
+    let (config, _) = with_classifier(AutoClassify::Deny);
+    let (runtime, plugin) = mounted(config).await;
+    let root = runtime.context();
+    set_mode(&root, "auto").await;
+    let write = json!({ "isReadOnly": false });
+    assert_eq!(
+        code(&decide(&root, "ask-tool", write.clone()).await),
+        "deny"
+    );
+    assert_eq!(
+        code(&decide(&root, "ask-tool", write.clone()).await),
+        "deny"
+    );
+    let third = decide(&root, "ask-tool", write.clone()).await.unwrap();
+    assert_eq!(code(&Ok(third.clone())), "ask");
+    assert!(
+        matches!(third, PermissionDecision::Ask(details) if details.reasons.iter().any(|r| r.contains("denial limit")))
+    );
+    plugin.dispose().await.unwrap();
+}
+
+/// SDV for the classifier's own decisions.
+/// # Brief
+/// Allow and Ask from the classifier are returned as given.
+#[tokio::test]
+async fn sdv_mode_auto_classifier_decisions() {
+    for (classify, expected) in [(AutoClassify::Allow, "allow"), (AutoClassify::Ask, "ask")] {
+        let (config, scripted) = with_classifier(classify);
+        let (runtime, plugin) = mounted(config).await;
+        let root = runtime.context();
+        set_mode(&root, "auto").await;
+        assert_eq!(
+            code(&decide(&root, "ask-tool", json!({ "isReadOnly": false })).await),
+            expected
+        );
+        assert_eq!(*scripted.1.lock().unwrap(), 1);
+        plugin.dispose().await.unwrap();
+    }
+}
+
+/// SDV for stripping dangerous allow rules in auto mode.
+/// # Brief
+/// A python allow rule applies in default mode and is ignored while in auto mode.
+#[tokio::test]
+async fn sdv_mode_auto_strip_rules() {
+    let (runtime, plugin) = mounted(config()).await;
+    let root = runtime.context();
+    let python = RuleSpec {
+        id: "python".into(),
+        matcher_id: "command_content".into(),
+        behavior: DecisionVote::Allow,
+        parameters: json!({ "tool": "Bash", "pattern": "python *" }),
+        source: PermissionRuleSource::LocalSettings,
+    };
+    add_rules(&root, WORKSPACE, vec![python]).await;
+    let command = json!({ "command": "python script.py", "isReadOnly": false });
+    assert_eq!(code(&decide(&root, "Bash", command.clone()).await), "allow");
+    set_mode(&root, "auto").await;
+    assert_eq!(code(&decide(&root, "Bash", command.clone()).await), "deny");
+    set_mode(&root, "default").await;
+    assert_eq!(code(&decide(&root, "Bash", command.clone()).await), "allow");
+    plugin.dispose().await.unwrap();
+}
+
+struct Paths(SessionPaths);
+impl ReadSessionDirectory for Paths {
+    fn read_session_directory(&self, _: &str) -> PermissionFuture<'_, Option<std::path::PathBuf>> {
+        Box::pin(async move { Ok(self.0.working_directory.clone()) })
+    }
+}
+
+fn whitelist_config(
+    directory: Option<std::path::PathBuf>,
+    home: &std::path::Path,
+    read_write_paths: Vec<std::path::PathBuf>,
+    read_only_paths: Vec<std::path::PathBuf>,
+) -> PermissionConfig {
+    PermissionConfig {
+        session_directory_reader: directory.map(|directory| Arc::new(Paths(SessionPaths { working_directory: Some(directory), ..SessionPaths::default() })) as Arc<dyn ReadSessionDirectory>),
+        whitelist_directories: codeagent_plugin_authorization_and_approval::permission_evaluate::check_system_permission_whitelist::SystemWhitelistDirectories {
+            config_home: Some(home.to_path_buf()),
+            bundled_skills: Some(home.join("skills")),
+            read_write_paths,
+            read_only_paths,
+        },
+        ..config()
+    }
+}
+
+/// SDV for every system whitelist entry.
+/// # Brief
+/// Reads are allowed by all twelve entries; writes only by the five read-write entries.
+#[tokio::test]
+async fn sdv_whitelist_entries() {
+    let base = std::path::PathBuf::from("/work/project");
+    let read_write_paths = vec![
+        base.join("plan.md"),
+        base.join("scratch"),
+        base.join("agent-memory.md"),
+        base.join("auto-memory.md"),
+    ];
+    let read_only_paths = vec![
+        base.join("memory"),
+        base.join("tool-results"),
+        base.join("tmp"),
+    ];
+    let home = base.join("home");
+    let cfg = whitelist_config(Some(base.clone()), &home, read_write_paths, read_only_paths);
+    let (runtime, plugin) = mounted(cfg).await;
+    let root = runtime.context();
+    let read_write = [
+        "/work/project/plan.md",
+        "/work/project/scratch/note.txt",
+        "/work/project/agent-memory.md",
+        "/work/project/auto-memory.md",
+        "/work/project/.cac/launch.json",
+    ];
+    let read_only = [
+        "/work/project/memory/summary.md",
+        "/work/project/.cac/settings.json",
+        "/work/project/tool-results/out.txt",
+        "/work/project/tmp/cache.bin",
+        "/work/project/home/tasks/t.json",
+        "/work/project/home/teams/a.json",
+        "/work/project/home/skills/skill.md",
+    ];
+    for path in read_write {
+        for read in [true, false] {
+            let input = json!({ "isReadOnly": read, "resolvedFilePath": path });
+            assert_eq!(
+                code(&decide(&root, "deny-tool", input.clone()).await),
+                "allow",
+                "{path} read={read}"
+            );
+        }
+    }
+    for path in read_only {
+        let input = json!({ "isReadOnly": true, "resolvedFilePath": path });
+        assert_eq!(
+            code(&decide(&root, "deny-tool", input.clone()).await),
+            "allow",
+            "{path}"
+        );
+        let write = json!({ "isReadOnly": false, "resolvedFilePath": path });
+        assert_eq!(
+            code(&decide(&root, "deny-tool", write.clone()).await),
+            "deny",
+            "{path} write"
+        );
+    }
+    let outside = json!({ "isReadOnly": true, "resolvedFilePath": "/work/project/other.txt" });
+    assert_eq!(code(&decide(&root, "deny-tool", outside).await), "deny");
+    plugin.dispose().await.unwrap();
+}
+
+/// SDV for keeping a Deny through path safety.
+/// # Brief
+/// A denied result stays denied even when the external directory rule allows.
+#[tokio::test]
+async fn sdv_path_safety_deny_kept() {
+    let (runtime, plugin) = mounted(config()).await;
+    let root = runtime.context();
+    add_rules(
+        &root,
+        WORKSPACE,
+        vec![tool_rule(
+            "ext",
+            "External_directory_read",
+            DecisionVote::Allow,
+        )],
+    )
+    .await;
+    let input = json!({ "isReadOnly": true, "resolvedFilePath": "/outside/file.txt" });
+    assert_eq!(code(&decide(&root, "deny-tool", input).await), "deny");
+    plugin.dispose().await.unwrap();
+}
+
+/// SDV for an external directory allow that does not change Ask.
+/// # Brief
+/// Allowing external reads only skips the check; the result stays Ask.
+#[tokio::test]
+async fn sdv_path_safety_external_allow() {
+    let (runtime, plugin) = mounted(config()).await;
+    let root = runtime.context();
+    add_rules(
+        &root,
+        WORKSPACE,
+        vec![tool_rule(
+            "ext",
+            "External_directory_read",
+            DecisionVote::Allow,
+        )],
+    )
+    .await;
+    let input = json!({ "isReadOnly": true, "resolvedFilePath": "/outside/file.txt" });
+    assert_eq!(code(&decide(&root, "ask-tool", input).await), "ask");
+    let denied = json!({ "isReadOnly": false, "resolvedFilePath": "/outside/file.txt" });
+    assert_eq!(code(&decide(&root, "ask-tool", denied).await), "ask");
+    plugin.dispose().await.unwrap();
+}
+
+/// SDV for the dotfile and cd+git checks.
+/// # Brief
+/// A Dotfile deny rule denies dotfile writes; cd outside followed by git is denied.
+#[tokio::test]
+async fn sdv_path_safety_dotfile_cdgit() {
+    let (runtime, plugin) = mounted(config()).await;
+    let root = runtime.context();
+    add_rules(
+        &root,
+        WORKSPACE,
+        vec![tool_rule("dot", "Dotfile", DecisionVote::Deny)],
+    )
+    .await;
+    let dotfile = json!({ "isReadOnly": false, "resolvedFilePath": "/work/project/.git/config" });
+    assert_eq!(code(&decide(&root, "ask-tool", dotfile).await), "deny");
+    let plain = json!({ "isReadOnly": false, "resolvedFilePath": "/work/project/src/main.rs" });
+    assert_eq!(code(&decide(&root, "ask-tool", plain).await), "ask");
+    let git = json!({ "command": "cd /outside && git status", "isReadOnly": true });
+    assert_eq!(code(&decide(&root, "Bash", git).await), "deny");
+    let local_git = json!({ "command": "cd /work/project && git status", "isReadOnly": true });
+    assert_eq!(code(&decide(&root, "Bash", local_git).await), "ask");
+    plugin.dispose().await.unwrap();
+}
+
+/// SDV for the whitelist running before rules.
+/// # Brief
+/// A whitelisted path is allowed even when a deny rule matches the tool.
+#[tokio::test]
+async fn sdv_orchestration_whitelist_first() {
+    let base = std::path::PathBuf::from("/work/project");
+    let (runtime, plugin) = mounted(whitelist_config(
+        Some(base.clone()),
+        &base.join("home"),
+        vec![],
+        vec![],
+    ))
+    .await;
+    let root = runtime.context();
+    let input =
+        json!({ "isReadOnly": true, "resolvedFilePath": "/work/project/home/tasks/t.json" });
+    let decision = decide(&root, "deny-tool", input).await.unwrap();
+    assert!(
+        matches!(&decision, PermissionDecision::Allow { reasons } if reasons.iter().any(|r| r.contains("whitelist")))
+    );
+    plugin.dispose().await.unwrap();
+}
+
+/// SDV for a rule deny that short-circuits the flow.
+/// # Brief
+/// A denied rule result returns before the mode and path checks, even in bypass mode.
+#[tokio::test]
+async fn sdv_orchestration_rule_deny_short_circuit() {
+    let (runtime, plugin) = mounted(config()).await;
+    let root = runtime.context();
+    set_mode(&root, "bypassPermissions").await;
+    let decision = decide(
+        &root,
+        "deny-tool",
+        json!({ "resolvedFilePath": "/outside/x" }),
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(&decision, PermissionDecision::Deny { reasons } if reasons.len() == 1 && reasons[0].contains("rules:"))
+    );
+    plugin.dispose().await.unwrap();
+}
+
+/// SDV for the worked examples of the four layers.
+/// # Brief
+/// Representative combinations produce the results described in the design.
+#[tokio::test]
+async fn sdv_orchestration_examples() {
+    let (runtime, plugin) = mounted(config()).await;
+    let root = runtime.context();
+    let write_inside = json!({ "isReadOnly": false, "resolvedFilePath": "/work/project/a.txt" });
+    let cases: [(&str, &str, Value, &str); 6] = [
+        ("acceptEdits", "Write", write_inside.clone(), "allow"),
+        (
+            "acceptEdits",
+            "Bash",
+            json!({ "command": "ls", "isReadOnly": true }),
+            "ask",
+        ),
+        (
+            "bypassPermissions",
+            "Bash",
+            json!({ "command": "ls", "isReadOnly": true }),
+            "allow",
+        ),
+        ("plan", "Write", write_inside.clone(), "deny"),
+        (
+            "default",
+            "Read",
+            json!({ "isReadOnly": true, "resolvedFilePath": "/outside/a.txt" }),
+            "ask",
+        ),
+        (
+            "bypassPermissions",
+            "Bash",
+            json!({ "command": "rm -rf /", "isReadOnly": false }),
+            "deny",
+        ),
+    ];
+    for (mode, tool, input, expected) in cases {
+        set_mode(&root, mode).await;
+        assert_eq!(
+            code(&decide(&root, tool, input).await),
+            expected,
+            "{mode} {tool}"
+        );
+    }
+    plugin.dispose().await.unwrap();
+}
+
+/// SDV for input without a read-only flag.
+/// # Brief
+/// A missing flag is treated as a write, so plan mode denies it.
+#[tokio::test]
+async fn sdv_input_missing_read_only() {
+    let (runtime, plugin) = mounted(config()).await;
+    let root = runtime.context();
+    set_mode(&root, "plan").await;
+    let input = json!({ "resolvedFilePath": "/work/project/a.txt" });
+    assert_eq!(code(&decide(&root, "ask-tool", input).await), "deny");
+    plugin.dispose().await.unwrap();
+}
+
+struct NoChecks;
+impl GetPermissionCheckRules for NoChecks {
+    fn get_permission_check_rules(&self) -> PermissionFuture<'_, Vec<Arc<dyn PermissionPolicy>>> {
+        Box::pin(async move { Ok(Vec::new()) })
+    }
+}
+
+/// SDV for running without any rule check.
+/// # Brief
+/// With no check item the rule result is Ask, and the default mode returns Ask.
+#[tokio::test]
+async fn sdv_orchestration_no_rule_check() {
+    let runtime = runtime();
+    let root = runtime.context();
+    let plugin = mount_permission_with(&root, config()).await;
+    set_mode(&root, "default").await;
+    let sessions = Arc::new(
+        permission_approval_contracts::services::permission::SessionPermissionModeService::new(Arc::new(
+            codeagent_plugin_authorization_and_approval::SessionPermissionMode::new(
+                Arc::new(CordisGetPermissionMode(root.clone())),
+                None,
+                None,
+                None,
+                config().default_working_directory,
+            ),
+        )),
+    );
+    let engine = EvaluatePermission::new(
+        Arc::new(CordisGetPermissionMode(root.clone())),
+        Arc::new(NoChecks),
+        sessions.clone(),
+        config(),
+    );
+    let decision = engine
+        .evaluate_permission(request("read", json!({})))
+        .await
+        .unwrap();
+    assert!(matches!(decision, PermissionDecision::Ask(_)));
+    let _ = root.get::<SessionPermissionModeService>();
+    let _ = workspace_rule_scope(WORKSPACE);
+    plugin.dispose().await.unwrap();
+}
+
+/// 可控的配置读取入口：返回固定的权限相关配置。
+struct FixedSettings(PermissionSettings);
+impl ReadPermissionSettings for FixedSettings {
+    fn read_permission_settings(
+        &self,
+        _: Option<&std::path::Path>,
+    ) -> PermissionFuture<'_, PermissionSettings> {
+        Box::pin(async move { Ok(self.0.clone()) })
+    }
+}
+
+fn settings_config(settings: PermissionSettings) -> PermissionConfig {
+    PermissionConfig {
+        settings_reader: Some(Arc::new(FixedSettings(settings))),
+        ..config()
+    }
+}
+
+/// SDV for rules loaded from settings.
+/// # Brief
+/// Allow and deny rules in settings take effect in the rule check.
+#[tokio::test]
+async fn sdv_settings_rules_loaded() {
+    let (runtime, plugin) = mounted(settings_config(PermissionSettings {
+        allow_rules: vec!["Bash(git status)".into()],
+        deny_rules: vec!["deny-tool".into()],
+        ..PermissionSettings::default()
+    }))
+    .await;
+    let root = runtime.context();
+    let git = json!({ "command": "git status", "isReadOnly": true });
+    assert_eq!(code(&decide(&root, "Bash", git).await), "allow");
+    assert_eq!(code(&decide(&root, "deny-tool", json!({})).await), "deny");
+    assert_eq!(code(&decide(&root, "other-tool", json!({})).await), "ask");
+    plugin.dispose().await.unwrap();
+}
+
+/// SDV for additional directories from settings.
+/// # Brief
+/// A write inside a directory listed in permissions.additionalDirectories counts as inside the working directories.
+#[tokio::test]
+async fn sdv_settings_additional_directories() {
+    let (runtime, plugin) = mounted(settings_config(PermissionSettings {
+        additional_directories: vec![std::path::PathBuf::from("/extra")],
+        ..PermissionSettings::default()
+    }))
+    .await;
+    let root = runtime.context();
+    set_mode(&root, "acceptEdits").await;
+    let inside_extra = json!({ "isReadOnly": false, "resolvedFilePath": "/extra/a.txt" });
+    assert_eq!(
+        code(&decide(&root, "ask-tool", inside_extra).await),
+        "allow"
+    );
+    plugin.dispose().await.unwrap();
+}
+
+/// SDV for disabling bypass mode from settings.
+/// # Brief
+/// With disableBypassPermissionsMode set, bypass mode is reported unavailable.
+#[tokio::test]
+async fn sdv_settings_bypass_disabled() {
+    let (runtime, plugin) = mounted(settings_config(PermissionSettings {
+        disable_bypass_permissions: true,
+        ..PermissionSettings::default()
+    }))
+    .await;
+    let root = runtime.context();
+    let service = root
+        .get::<permission_approval_contracts::services::permission::SessionPermissionModeService>()
+        .unwrap();
+    let result = service
+        .call_async(|s, _| async move {
+            s.set_session_permission_mode(scope(), Some("bypassPermissions".into()))
+                .await
+        })
+        .await
+        .unwrap();
+    assert!(matches!(result, Err(PermissionError::ModeUnavailable(_))));
+    plugin.dispose().await.unwrap();
+}

@@ -1,0 +1,90 @@
+//! 权限编排的配置数据，以及等待外部模块接入的几个临时入口。
+use permission_approval_contracts::permission::PermissionFuture;
+use std::{fmt, path::PathBuf, sync::Arc, time::Duration};
+
+/// 权限模块需要的那部分配置，对应配置里 permissions 开头的各项。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PermissionSettings {
+    /// 默认权限模式：permissions.defaultMode。
+    pub default_mode: Option<String>,
+    /// 允许规则：permissions.allow。
+    pub allow_rules: Vec<String>,
+    /// 拒绝规则：permissions.deny。
+    pub deny_rules: Vec<String>,
+    /// 询问规则：permissions.ask。
+    pub ask_rules: Vec<String>,
+    /// 额外工作目录：permissions.additionalDirectories。
+    pub additional_directories: Vec<PathBuf>,
+    /// 审批等待超时：permissionWaitTimeoutMs；未配置表示永不超时。
+    pub permission_wait_timeout: Option<Duration>,
+    /// 是否禁用 bypassPermissions 模式：permissions.disableBypassPermissionsMode。
+    pub disable_bypass_permissions: bool,
+}
+
+/// 读取权限相关配置的入口，对应配置模块按工作目录读取合并后的配置。
+/// TODO(配置插件接入)：配置模块的 SettingsProvider 基于新版契约和 Cordis，本分支尚未迁移到那一版。
+/// 迁移后由插件装配实现本入口：用 SettingsProvider::bind_workspace 绑定工作目录，
+/// 再用 read_config 读取合并配置，从中取出 permissions.* 和 permissionWaitTimeoutMs；本入口随之删除。
+pub trait ReadPermissionSettings: Send + Sync {
+    /// 读取指定工作目录的权限相关配置；没有工作目录时读取全局配置。
+    fn read_permission_settings(
+        &self,
+        working_directory: Option<&std::path::Path>,
+    ) -> PermissionFuture<'_, PermissionSettings>;
+}
+
+/// 读取会话工作目录的入口。
+/// TODO(会话模块接入)：会话模块提供按 sessionId 查询会话 directory 的接口后，由插件装配改为调用它，本入口随之删除。
+pub trait ReadSessionDirectory: Send + Sync {
+    /// 返回该会话的工作目录；查不到时返回 None。
+    fn read_session_directory(&self, session_id: &str) -> PermissionFuture<'_, Option<PathBuf>>;
+}
+
+/// 会话权限模式的持久化入口，对应会话模块的元数据存储。
+/// TODO(会话元数据接入)：对应的契约还在 PR 中。合入后由插件装配改为调用 SessionMetaService：
+/// 读取用 get_session_meta(session_id, 权限插件名, "permission_mode")，
+/// 写入用 set_session_meta，键为 (权限插件名, "permission_mode")，值为模式名称的 JSON 字符串；本入口随之删除。
+pub trait StoreSessionPermissionMode: Send + Sync {
+    /// 读取会话保存的权限模式；没有记录时返回 None。
+    fn load_permission_mode(&self, session_id: &str) -> PermissionFuture<'_, Option<String>>;
+    /// 保存会话的权限模式。
+    fn save_permission_mode(&self, session_id: &str, mode: &str) -> PermissionFuture<'_, ()>;
+}
+
+/// 权限插件的配置数据。
+#[derive(Clone, Default)]
+pub struct PermissionConfig {
+    /// 这些策略缺失时必须报错。它不是执行白名单，其他已接入策略仍会参与判断。
+    pub required_policies: Vec<String>,
+    /// TODO(配置插件接入)：权限相关配置的读取入口，待本分支迁移到新版契约后替换为配置模块的服务。
+    pub settings_reader: Option<Arc<dyn ReadPermissionSettings>>,
+    /// TODO(会话模块接入)：会话工作目录读取入口，待会话模块提供查询后移除。
+    pub session_directory_reader: Option<Arc<dyn ReadSessionDirectory>>,
+    /// TODO(会话元数据接入)：会话权限模式的持久化入口，待会话元数据契约合入后替换为真实服务。
+    pub mode_store: Option<Arc<dyn StoreSessionPermissionMode>>,
+    /// TODO(会话模块接入)：会话模块提供查询之前使用的默认工作目录，仅用于内部验证。
+    pub default_working_directory: Option<PathBuf>,
+    /// TODO(配置插件接入)：配置里的额外允许目录，待按工作目录从配置读取后移除。
+    pub additional_directories: Vec<PathBuf>,
+    /// 系统白名单需要的外部目录（配置根目录、内置 skills 目录）。
+    pub whitelist_directories: super::check_system_permission_whitelist::SystemWhitelistDirectories,
+    /// TODO(分类器接入)：auto 模式使用的分类器，待模型服务调用方式确认后提供默认实现。
+    pub auto_classifier: Option<Arc<dyn crate::permission_modes::AutoClassifier>>,
+}
+impl fmt::Debug for PermissionConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PermissionConfig")
+            .field("required_policies", &self.required_policies)
+            .field("settings_reader", &self.settings_reader.is_some())
+            .field(
+                "session_directory_reader",
+                &self.session_directory_reader.is_some(),
+            )
+            .field("mode_store", &self.mode_store.is_some())
+            .field("default_working_directory", &self.default_working_directory)
+            .field("additional_directories", &self.additional_directories)
+            .field("whitelist_directories", &self.whitelist_directories)
+            .field("auto_classifier", &self.auto_classifier.is_some())
+            .finish()
+    }
+}

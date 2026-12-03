@@ -1,0 +1,83 @@
+//! 解析配置里的规则字符串：`ToolName` 表示整个工具，`ToolName(content)` 表示工具的某类内容。
+use permission_approval_contracts::permission::{DecisionVote, PermissionError};
+use permission_approval_contracts::permission_rules::*;
+use serde_json::json;
+
+/// 内容按文件路径匹配的工具。
+pub const FILE_PATH_TOOLS: [&str; 5] = ["Read", "Write", "Edit", "Glob", "Grep"];
+/// 内容按命令匹配的工具。
+pub const COMMAND_TOOLS: [&str; 2] = ["Bash", "PowerShell"];
+/// 文件路径内容匹配器的 ID。
+pub const FILE_PATH_MATCHER_ID: &str = "file_path_content";
+/// 命令内容匹配器的 ID。
+pub const COMMAND_CONTENT_MATCHER_ID: &str = "command_content";
+/// 工具级匹配器的 ID。
+pub const TOOL_NAME_MATCHER_ID: &str = "tool_name_equals";
+/// 虚拟规则名：工作目录外的读取。
+pub const EXTERNAL_DIRECTORY_READ: &str = "External_directory_read";
+/// 虚拟规则名：工作目录外的写入。
+pub const EXTERNAL_DIRECTORY_WRITE: &str = "External_directory_write";
+/// 虚拟规则名：写入点文件。
+pub const DOTFILE: &str = "Dotfile";
+
+/// 把一条规则字符串解析成规则。解析失败时返回错误，不影响其他规则。
+pub fn parse_permission_rule(
+    raw: &str,
+    behavior: DecisionVote,
+    source: PermissionRuleSource,
+) -> Result<RuleSpec, permission_approval_contracts::permission::PermissionError> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Err(PermissionError::InvalidRequest("empty rule".into()));
+    }
+    let (tool, content) = match raw.split_once('(') {
+        None => (raw, None),
+        Some((tool, rest)) => {
+            let content = rest.strip_suffix(')').ok_or_else(|| {
+                PermissionError::InvalidRequest(format!("unbalanced rule: {raw}"))
+            })?;
+            (tool.trim(), Some(content.trim()))
+        }
+    };
+    if tool.is_empty() {
+        return Err(PermissionError::InvalidRequest(format!(
+            "missing tool: {raw}"
+        )));
+    }
+    let id = format!("{source:?}/{raw}");
+    let matcher = match content {
+        None => RuleSpec {
+            id,
+            matcher_id: TOOL_NAME_MATCHER_ID.into(),
+            behavior,
+            parameters: json!({ "name": tool }),
+            source,
+        },
+        Some("") => {
+            return Err(PermissionError::InvalidRequest(format!(
+                "empty rule content: {raw}"
+            )));
+        }
+        Some(content) if COMMAND_TOOLS.contains(&tool) => RuleSpec {
+            id,
+            matcher_id: COMMAND_CONTENT_MATCHER_ID.into(),
+            behavior,
+            parameters: json!({ "tool": tool, "pattern": content }),
+            source,
+        },
+        Some(content) if FILE_PATH_TOOLS.contains(&tool) => RuleSpec {
+            id,
+            matcher_id: FILE_PATH_MATCHER_ID.into(),
+            behavior,
+            parameters: json!({ "tool": tool, "pattern": content }),
+            source,
+        },
+        Some(_) => {
+            // 其他工具只支持工具级规则，内容级规则无法匹配。
+            return Err(PermissionError::InvalidRequest(format!(
+                "content rule is not supported for {tool}"
+            )));
+        }
+    };
+    Ok(matcher)
+}
