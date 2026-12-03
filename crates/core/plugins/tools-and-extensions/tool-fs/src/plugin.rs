@@ -1,47 +1,119 @@
-//! Cordis adapter entry for the `tool_fs` L2 plugin.
+//! Cordis adapters for the file tools. The composition root installs the
+//! matching rewrite/before producers on the shared Runtime (see
+//! [`read_utf8_rewriter`] and [`read_utf8_before`]) and passes their receipts
+//! into each plugin's configuration; the adapters only register definitions.
 
-use cordis_plugin_sdk::{Context, DisposeReport, FiberHandle, Plugin};
-use std::io;
+mod edit;
+mod file_registration;
+mod read_utf8;
+mod write;
 
-pub struct Factory;
-pub struct Activation {
-    handle: FiberHandle,
+pub use edit::{EditConfig, EditPlugin, EditPluginError};
+pub use read_utf8::{ReadUtf8Config, ReadUtf8Plugin, ReadUtf8PluginError};
+pub use write::{WriteConfig, WritePlugin, WritePluginError};
+
+use crate::{ReadUtf8Options, WriteOptions, kia_files::KiaFileInterceptor};
+use cordis_plugin_sdk::GenerationCancellation;
+use std::sync::Arc;
+use tool_execution_contracts::{
+    PreToolDecision, ToolBeforeEvaluator, ToolBeforeFuture, ToolInputRewriteInput,
+    ToolInputRewriter, ToolPolicyInput,
+};
+
+/// Frozen effective Read value for one bound definition. The composition root
+/// installs this through the shared Runtime's input rewriter.
+pub fn read_utf8_rewriter(options: ReadUtf8Options) -> ToolInputRewriter {
+    Arc::new(move |input: Arc<ToolInputRewriteInput>| {
+        let options = options.clone();
+        Box::pin(async move {
+            if input.is_required() {
+                crate::read_utf8::rewrite(input.arguments().clone(), &options)
+            } else {
+                Ok(input.arguments().clone())
+            }
+        })
+    })
 }
-impl Factory {
-    pub fn descriptor(
-        &self,
-    ) -> &'static core_contracts::plugin_descriptor::LogicalPluginDescriptor {
-        crate::DESCRIPTOR
-    }
-    /// Reject accidental cross-L2 assembly. This is a wiring check, not an authorization credential.
-    pub async fn activate<P: Plugin>(
-        &self,
-        context: &Context,
-        component: P,
-        config: P::Config,
-    ) -> io::Result<Activation> {
-        let source = std::any::type_name::<P>()
-            .split("::")
-            .next()
-            .unwrap_or_default();
-        if crate::DESCRIPTOR.crate_name != Some(source) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "component belongs to another logical plugin",
-            ));
-        }
-        let handle = context
-            .plugin(component, config)
-            .await
-            .map_err(io::Error::other)?;
-        Ok(Activation { handle })
-    }
+
+/// Frozen effective Write value for one bound definition.
+pub fn write_rewriter(options: WriteOptions) -> ToolInputRewriter {
+    Arc::new(move |input: Arc<ToolInputRewriteInput>| {
+        let options = options.clone();
+        Box::pin(async move {
+            if input.is_required() {
+                crate::write::rewrite(input.arguments().clone(), &options)
+            } else {
+                Ok(input.arguments().clone())
+            }
+        })
+    })
 }
-impl Activation {
-    pub fn fiber(&self) -> &FiberHandle {
-        &self.handle
-    }
-    pub async fn deactivate(self) -> io::Result<DisposeReport> {
-        self.handle.dispose().await.map_err(io::Error::other)
-    }
+
+/// Frozen effective Edit value for one bound definition.
+pub fn edit_rewriter(options: WriteOptions) -> ToolInputRewriter {
+    Arc::new(move |input: Arc<ToolInputRewriteInput>| {
+        let options = options.clone();
+        Box::pin(async move {
+            if input.is_required() {
+                crate::edit::rewrite(input.arguments().clone(), &options)
+            } else {
+                Ok(input.arguments().clone())
+            }
+        })
+    })
+}
+
+/// Before policy for the bound `Read` registration. The owner is the installing
+/// plugin generation's cancellation, so teardown withdraws in-flight checks.
+pub fn read_utf8_before(
+    options: ReadUtf8Options,
+    kia: Arc<dyn KiaFileInterceptor>,
+    owner: GenerationCancellation,
+) -> ToolBeforeEvaluator {
+    before_evaluator(crate::READ_TOOL_NAME, move |input| {
+        let (options, kia, owner) = (options.clone(), kia.clone(), owner.clone());
+        Box::pin(async move { crate::read_utf8::preflight(&options, &kia, owner, input).await })
+    })
+}
+
+/// Before policy for the bound `Write` registration.
+pub fn write_before(
+    options: WriteOptions,
+    kia: Arc<dyn KiaFileInterceptor>,
+    owner: GenerationCancellation,
+) -> ToolBeforeEvaluator {
+    before_evaluator(crate::WRITE_TOOL_NAME, move |input| {
+        let (options, kia, owner) = (options.clone(), kia.clone(), owner.clone());
+        Box::pin(async move { crate::write::preflight(&options, &kia, owner, input).await })
+    })
+}
+
+/// Before policy for the bound `Edit` registration.
+pub fn edit_before(
+    options: WriteOptions,
+    kia: Arc<dyn KiaFileInterceptor>,
+    owner: GenerationCancellation,
+) -> ToolBeforeEvaluator {
+    before_evaluator(crate::EDIT_TOOL_NAME, move |input| {
+        let (options, kia, owner) = (options.clone(), kia.clone(), owner.clone());
+        Box::pin(async move { crate::edit::preflight(&options, &kia, owner, input).await })
+    })
+}
+
+type Preflight = Arc<dyn Fn(Arc<ToolPolicyInput>) -> ToolBeforeFuture + Send + Sync>;
+
+fn before_evaluator(
+    tool: &'static str,
+    preflight: impl Fn(Arc<ToolPolicyInput>) -> ToolBeforeFuture + Send + Sync + 'static,
+) -> ToolBeforeEvaluator {
+    let preflight: Preflight = Arc::new(preflight);
+    Arc::new(move |input: Arc<ToolPolicyInput>| {
+        let preflight = preflight.clone();
+        Box::pin(async move {
+            if input.call().name.as_str() != tool {
+                return Ok(PreToolDecision::Allow);
+            }
+            preflight(input).await
+        })
+    })
 }

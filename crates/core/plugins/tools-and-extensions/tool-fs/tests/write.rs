@@ -1,0 +1,211 @@
+#[path = "support/fixture.rs"]
+mod fixture;
+use codeagent_plugin_tool_fs::*;
+use fixture::*;
+use serde_json::json;
+use std::sync::atomic::Ordering;
+use tool_execution_contracts::*;
+
+async fn mount_write(f: &Fixture, options: WriteOptions) -> WriteConfig {
+    let rewrite = f.install_rewriter(write_rewriter(options.clone())).await;
+    let kia = f.kia.clone();
+    let before_options = options.clone();
+    let before = f
+        .install_before(ToolPolicyId::new(), move |owner| {
+            write_before(before_options.clone(), kia.clone(), owner)
+        })
+        .await;
+    WriteConfig {
+        scope: f.authority.root_scope(),
+        registration: f.registration(),
+        required_capabilities: vec![],
+        options,
+        required_rewrite: rewrite,
+        required_before: before.id().clone(),
+        kia: f.kia.clone(),
+    }
+}
+fn options(f: &Fixture) -> WriteOptions {
+    WriteOptions::new(
+        f.main.clone(),
+        WritePathGrants::new(vec![f.main.clone()], vec![]).unwrap(),
+    )
+}
+fn text_of(f: &Fixture, name: &str) -> String {
+    f.fs.text(&f.main.join(name))
+}
+
+#[tokio::test]
+async fn write_freezes_lf_and_creates_one_file() {
+    let f = Fixture::new().await;
+    let _owner = f
+        .context
+        .plugin(WritePlugin, mount_write(&f, options(&f)).await)
+        .await
+        .unwrap();
+    let invocation = f
+        .invoke(call(
+            WRITE_TOOL_NAME,
+            json!({"file_path": f.main.join("text.txt"), "content": "中\r\nline\rlast"}),
+        ))
+        .await;
+    let out = result(&invocation);
+    assert!(!out.is_error && !out.truncated);
+    let structured = out.structured.as_ref().unwrap();
+    assert_eq!(structured["created"], true);
+    assert_eq!(structured["committed"], true);
+    assert_eq!(structured["diff"]["after"], "中\nline\nlast");
+    assert_eq!(text_of(&f, "text.txt"), "中\nline\nlast");
+    assert_eq!(f.fs.writes.load(Ordering::SeqCst), 1);
+    f.close().await;
+}
+
+#[tokio::test]
+async fn write_refuses_existing_target_without_overwrite() {
+    let f = Fixture::new().await;
+    let path = f.main.join("text.txt");
+    f.fs.insert(&path, "original");
+    let _owner = f
+        .context
+        .plugin(WritePlugin, mount_write(&f, options(&f)).await)
+        .await
+        .unwrap();
+    let invocation = f
+        .invoke(call(
+            WRITE_TOOL_NAME,
+            json!({"file_path": path, "content": "new"}),
+        ))
+        .await;
+    let out = result(&invocation);
+    assert!(out.is_error);
+    assert_eq!(out.structured.as_ref().unwrap()["committed"], false);
+    assert_eq!(text_of(&f, "text.txt"), "original");
+    f.close().await;
+}
+
+#[tokio::test]
+async fn write_overwrite_replaces_when_version_is_unchanged() {
+    let f = Fixture::new().await;
+    let path = f.main.join("text.txt");
+    f.fs.insert(&path, "original");
+    let _owner = f
+        .context
+        .plugin(WritePlugin, mount_write(&f, options(&f)).await)
+        .await
+        .unwrap();
+    let invocation = f
+        .invoke(call(
+            WRITE_TOOL_NAME,
+            json!({"file_path": path, "content": "replacement", "overwrite": true}),
+        ))
+        .await;
+    let out = result(&invocation);
+    assert!(!out.is_error, "{:?}", out.content);
+    let structured = out.structured.as_ref().unwrap();
+    assert_eq!(structured["committed"], true);
+    assert_eq!(structured["created"], false);
+    assert_eq!(structured["diff"]["before"], "original");
+    assert_eq!(structured["diff"]["after"], "replacement");
+    assert_eq!(text_of(&f, "text.txt"), "replacement");
+    f.close().await;
+}
+
+#[tokio::test]
+async fn write_kia_deny_precedes_fs_and_reports_policy_denial() {
+    let f = Fixture::new().await;
+    let path = f.main.join("protected.txt");
+    f.fs.insert(&path, "secret");
+    f.kia.protect(&path);
+    let _owner = f
+        .context
+        .plugin(WritePlugin, mount_write(&f, options(&f)).await)
+        .await
+        .unwrap();
+    let invocation = f
+        .invoke(call(
+            WRITE_TOOL_NAME,
+            json!({"file_path": path, "content": "x", "overwrite": true}),
+        ))
+        .await;
+    assert!(denied_by_kia(&invocation));
+    assert_eq!(f.fs.writes.load(Ordering::SeqCst), 0);
+    f.close().await;
+}
+
+#[tokio::test]
+async fn write_outside_grants_is_denied_without_fs() {
+    let f = Fixture::new().await;
+    let path = f.main.join("text.txt");
+    let no_grants = WriteOptions::new(
+        f.main.clone(),
+        WritePathGrants::new(vec![], vec![]).unwrap(),
+    );
+    let _owner = f
+        .context
+        .plugin(WritePlugin, mount_write(&f, no_grants).await)
+        .await
+        .unwrap();
+    let invocation = f
+        .invoke(call(
+            WRITE_TOOL_NAME,
+            json!({"file_path": path, "content": "x"}),
+        ))
+        .await;
+    assert!(matches!(
+        invocation.outcome(),
+        Ok(ToolOutcome::Denied { .. })
+    ));
+    assert_eq!(f.fs.writes.load(Ordering::SeqCst), 0);
+    f.close().await;
+}
+
+#[tokio::test]
+async fn write_rejects_invalid_shape_before_fs() {
+    let f = Fixture::new().await;
+    let _owner = f
+        .context
+        .plugin(WritePlugin, mount_write(&f, options(&f)).await)
+        .await
+        .unwrap();
+    for args in [
+        json!({"file_path": "missing"}),
+        json!({"file_path": "missing", "content": 1}),
+        json!({"file_path": "", "content": "x"}),
+        json!({"file_path": "missing", "content": "x", "extra": true}),
+    ] {
+        let invocation = f.invoke(call(WRITE_TOOL_NAME, args)).await;
+        assert!(
+            matches!(
+                invocation.outcome(),
+                Err(ToolRuntimeError::InvalidInput { .. })
+            ),
+            "{:?}",
+            invocation.outcome()
+        );
+    }
+    assert_eq!(f.fs.writes.load(Ordering::SeqCst), 0);
+    f.close().await;
+}
+
+#[tokio::test]
+async fn write_content_over_limit_is_rejected() {
+    let f = Fixture::new().await;
+    let mut limited = options(&f);
+    limited.max_content_bytes = 4;
+    let _owner = f
+        .context
+        .plugin(WritePlugin, mount_write(&f, limited).await)
+        .await
+        .unwrap();
+    let invocation = f
+        .invoke(call(
+            WRITE_TOOL_NAME,
+            json!({"file_path": f.main.join("x"), "content": "12345"}),
+        ))
+        .await;
+    assert!(matches!(
+        invocation.outcome(),
+        Err(ToolRuntimeError::InvalidInput { .. })
+    ));
+    f.close().await;
+}
