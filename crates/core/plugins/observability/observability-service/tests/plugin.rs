@@ -1,5 +1,6 @@
 use codeagent_plugin_observability_service::{Factory, StorageTelemetryPlugin};
 use cordis_plugin_sdk::Runtime;
+use cordis_plugin_sdk::sdk::PropertyContextExt as _;
 use core_contracts::WriteTransactionOutcome;
 use observability_service_contracts::services::{StorageTelemetryService, WriteTelemetrySink};
 use std::{
@@ -22,7 +23,11 @@ async fn retirement_stops_forwarding_samples_without_changing_the_completed_writ
         .activate(&ctx, StorageTelemetryPlugin, Some(sink))
         .await
         .unwrap();
-    let service = ctx.lookup_service::<StorageTelemetryService>().unwrap();
+    let service = ctx
+        .reflect()
+        .get::<StorageTelemetryService>(cordis_plugin_sdk::ServiceVisibility::Published)
+        .unwrap()
+        .unwrap();
     service.record(Duration::ZERO, WriteTransactionOutcome::Ok);
     assert_eq!(recorded.load(Ordering::SeqCst), 1);
     activation.deactivate().await.unwrap();

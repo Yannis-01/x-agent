@@ -13,6 +13,58 @@ SPEC.loader.exec_module(CHECKER)
 
 
 class PluginBoundaries(unittest.TestCase):
+    def test_removed_cordis_service_calls_are_rejected_in_every_rust_target(self):
+        root = self.fixture(
+            'cordis-plugin-sdk = { git="ssh://git@atomgit.com/rit-cac/CodeAgent-Cordis.git", tag="v0.3.0" }'
+        )
+        member = root / "crates/core/plugins/context-management/consumer"
+        for relative, call in {
+            "src/lib.rs": "ctx.lookup_service::<Tools>()",
+            "tests/plugin.rs": "ctx.r#try_service::<Tools>()",
+            "examples/run.rs": "Context::peek_service::<Tools>(&ctx, visibility)",
+            "build.rs": "ctx .\n lookup_service::<Tools>()",
+        }.items():
+            path = member / relative
+            path.parent.mkdir(exist_ok=True)
+            path.write_text(f"fn example() {{ {call}; }}", encoding="utf-8")
+        problems = CHECKER.check_boundaries(root)
+        self.assertEqual(sum("unsupported Cordis v0.3 service API" in item for item in problems), 4)
+        self.assertTrue(all(any(relative in item for item in problems) for relative in (
+            "src/lib.rs", "tests/plugin.rs", "examples/run.rs", "build.rs"
+        )))
+
+    def test_removed_cordis_calls_are_checked_with_only_a_dev_dependency(self):
+        root = self.fixture(
+            'framework = { package="cordis-rs", git="ssh://git@atomgit.com/rit-cac/CodeAgent-Cordis.git", tag="v0.3.0" }',
+            "dev-dependencies", owner="apps/host",
+        )
+        tests = root / "apps/host/tests"
+        tests.mkdir()
+        (tests / "plugin.rs").write_text("fn test() { ctx.try_service::<Tools>(); }", encoding="utf-8")
+        self.assertTrue(any("unsupported Cordis v0.3 service API try_service" in item
+                            for item in CHECKER.check_boundaries(root)))
+
+    def test_service_migration_examples_in_comments_and_literals_are_allowed(self):
+        root = self.fixture(
+            'cordis-plugin-sdk = { git="ssh://git@atomgit.com/rit-cac/CodeAgent-Cordis.git", tag="v0.3.0" }'
+        )
+        source = root / "crates/core/plugins/context-management/consumer/src/lib.rs"
+        source.write_text('''
+// ctx.lookup_service::<Tools>()
+/* ctx.try_service::<Tools>() /* nested */ */
+const OLD: &str = "ctx.peek_service::<Tools>()";
+const RAW: &str = r#"Context::lookup_service::<Tools>(&ctx)"#;
+fn example() { ctx.get::<Tools>(); ctx.reflect().get::<Tools>(visibility); }
+''', encoding="utf-8")
+        self.assertEqual(CHECKER.check_boundaries(root), [])
+
+    def test_unrelated_service_method_names_are_allowed_without_cordis(self):
+        root = self.fixture('')
+        (root / "crates/core/plugins/context-management/consumer/src/lib.rs").write_text(
+            "fn example() { business.try_service(); }", encoding="utf-8"
+        )
+        self.assertEqual(CHECKER.check_boundaries(root), [])
+
     def test_storage_has_one_platform_owned_l2(self):
         root = Path(__file__).resolve().parents[2]
         catalog = json.loads((root / "contracts/core-plugins.json").read_text(encoding="utf-8"))

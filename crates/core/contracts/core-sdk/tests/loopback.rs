@@ -6,6 +6,7 @@ use codeagent_plugin_sdk_integration::sse_event_bus::{
 use codeagent_plugin_session_management::storage::{
     EventBacklogConfig, SqliteEventBacklog, SqliteStore,
 };
+use cordis_plugin_sdk::sdk::PropertyContextExt as _;
 use cordis_plugin_sdk::{PreparedPlugin, Runtime};
 use core_bootstrap::ServerState;
 use core_contracts::{CreateSession, EventCursor, ResumeTurn, SessionId, SubmitTurn, TurnState};
@@ -51,7 +52,13 @@ impl TestServer {
             .await
             .unwrap();
         bus.ready().await.unwrap();
-        state.bind_sse_event_bus(context.lookup_service().unwrap());
+        state.bind_sse_event_bus(
+            context
+                .reflect()
+                .get(cordis_plugin_sdk::ServiceVisibility::Published)
+                .unwrap()
+                .unwrap(),
+        );
         let router = core_bootstrap::router(state.clone());
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();

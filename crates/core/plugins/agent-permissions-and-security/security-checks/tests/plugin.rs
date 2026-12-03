@@ -3,6 +3,7 @@
 use codeagent_plugin_security_checks::{
     PolicyDecision, PolicyRule, PolicyRuleExt, PolicyRules, PolicyRulesPlugin, RiskLevel,
 };
+use cordis_plugin_sdk::sdk::PropertyContextExt as _;
 use cordis_plugin_sdk::{PreparedPlugin, Runtime};
 use tokio::runtime::Handle;
 
@@ -16,14 +17,18 @@ async fn policy_plugin_publishes_validated_advice_and_rejects_duplicate_rules() 
         denied: false,
     };
     assert!(PreparedPlugin::prepare(PolicyRulesPlugin, vec![rule.clone(), rule.clone()]).is_err());
-    assert!(context.lookup_service::<PolicyRules>().is_err());
+    assert!(context.get::<PolicyRules>().is_err());
 
     let fiber = context
         .spawn(PreparedPlugin::prepare(PolicyRulesPlugin, vec![rule]).unwrap())
         .await
         .unwrap();
 
-    let policies = context.lookup_service::<PolicyRules>().unwrap();
+    let policies = context
+        .reflect()
+        .get::<PolicyRules>(cordis_plugin_sdk::ServiceVisibility::Published)
+        .unwrap()
+        .unwrap();
     assert!(policies.is_active());
     assert_eq!(
         policies.recommend("workspace.write", RiskLevel::High),
@@ -33,7 +38,7 @@ async fn policy_plugin_publishes_validated_advice_and_rejects_duplicate_rules() 
 
     fiber.dispose().await.unwrap();
     assert!(!policies.is_active());
-    assert!(context.lookup_service::<PolicyRules>().is_err());
+    assert!(context.get::<PolicyRules>().is_err());
 }
 
 #[test]

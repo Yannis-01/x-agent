@@ -1,6 +1,7 @@
 //! 验证已注册的工具目录可以经 Cordis 获取和撤回。
 
 use codeagent_plugin_tool_execution::{ToolCatalog, ToolCatalogPlugin, ToolDescriptor};
+use cordis_plugin_sdk::sdk::PropertyContextExt as _;
 use cordis_plugin_sdk::{PreparedPlugin, Runtime};
 use tokio::runtime::Handle;
 
@@ -21,10 +22,14 @@ async fn tool_plugin_publishes_registered_descriptors_and_handlers() {
         .await
         .unwrap();
 
-    let service = context.lookup_service::<ToolCatalog>().unwrap();
+    let service = context
+        .reflect()
+        .get::<ToolCatalog>(cordis_plugin_sdk::ServiceVisibility::Published)
+        .unwrap()
+        .unwrap();
     assert_eq!(service.descriptors(), [echo]);
     assert_eq!(service.invoke("echo", "fixture".into()).unwrap(), "fixture");
 
     fiber.dispose().await.unwrap();
-    assert!(context.lookup_service::<ToolCatalog>().is_err());
+    assert!(context.get::<ToolCatalog>().is_err());
 }

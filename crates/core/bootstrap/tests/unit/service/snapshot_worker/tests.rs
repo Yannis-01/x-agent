@@ -3,6 +3,7 @@ use codeagent_plugin_session_management::storage::SqliteStore;
 use context_management_contracts::{
     SnapshotCaptureError, SnapshotCaptureReceipt, SnapshotCaptureRequest, SnapshotTrigger,
 };
+use cordis_rs::sdk::PropertyContextExt as _;
 use cordis_rs::{FiberHandle, PreparedPlugin, Runtime};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tracing::{Event, Level, Subscriber};
@@ -64,7 +65,14 @@ async fn capture_service(
     let context = runtime.context();
     let prepared = PreparedPlugin::prepare(SnapshotCapturePlugin, backend).unwrap();
     let fiber = context.spawn(prepared).await.unwrap();
-    (context.lookup_service().unwrap(), fiber)
+    (
+        context
+            .reflect()
+            .get(cordis_rs::ServiceVisibility::Published)
+            .unwrap()
+            .unwrap(),
+        fiber,
+    )
 }
 
 struct SelectedBackend(AtomicUsize);

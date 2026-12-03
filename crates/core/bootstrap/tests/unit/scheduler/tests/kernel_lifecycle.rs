@@ -5,6 +5,7 @@ use crate::service::critical_kernel::closed_fixture;
 use codeagent_plugin_model_providers::{
     LoopbackModelPlugin, LoopbackModelProvider, LoopbackModelService,
 };
+use cordis_rs::sdk::PropertyContextExt as _;
 
 #[tokio::test]
 async fn closed_kernel_prevents_static_and_online_dispatch_from_claiming_work() {
@@ -74,7 +75,11 @@ async fn online_fixture() -> (OnlineDispatch<TextGate>, cordis_rs::FiberHandle) 
         .spawn(cordis_rs::PreparedPlugin::prepare(LoopbackModelPlugin, provider).unwrap())
         .await
         .unwrap();
-    let service = context.lookup_service::<LoopbackModelService>().unwrap();
+    let service = context
+        .reflect()
+        .get::<LoopbackModelService>(cordis_rs::ServiceVisibility::Published)
+        .unwrap()
+        .unwrap();
     let dispatch = OnlineDispatch {
         base_provider: service.as_ref().clone(),
         base_gateway: TextGate,

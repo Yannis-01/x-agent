@@ -4,6 +4,7 @@ use axum::{
     http::Request,
 };
 use context_management_contracts::{SessionCatalogError, SessionCatalogReader};
+use cordis_rs::sdk::PropertyContextExt as _;
 use cordis_rs::{PreparedPlugin, Runtime};
 use std::sync::{
     Arc,
@@ -64,7 +65,13 @@ async fn authenticated_catalog_uses_selected_reader_and_retired_reader_cannot_fa
         .spawn(PreparedPlugin::prepare(SessionCatalogPlugin, selected.clone()).unwrap())
         .await
         .unwrap();
-    state.bind_session_catalog(context.lookup_service().unwrap());
+    state.bind_session_catalog(
+        context
+            .reflect()
+            .get(cordis_rs::ServiceVisibility::Published)
+            .unwrap()
+            .unwrap(),
+    );
     let app = crate::router(state);
 
     let denied = app

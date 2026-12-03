@@ -482,6 +482,22 @@ def adapter_problems(member, location, namespaces, sources):
     return problems
 
 
+def removed_cordis_service_calls(root, member):
+    problems = []
+    for source in sorted(member.rglob("*.rs")):
+        relative = source.relative_to(member)
+        if set(relative.parts) & {"target", "tmp", ".git"}:
+            continue
+        code = rust_code(source.read_text(encoding="utf-8-sig"))
+        for name in ("lookup_service", "try_service", "peek_service"):
+            if re.search(rf"(?:\.|::)\s*{name}\s*(?:::|\()", code):
+                problems.append(
+                    f"{source.relative_to(root)}: unsupported Cordis v0.3 service API {name}; "
+                    "use get with call/call_async, or explicit directory reflection"
+                )
+    return problems
+
+
 def check_boundaries(root):
     root = root.resolve()
     workspace_manifest = tomllib.loads((root / "Cargo.toml").read_text(encoding="utf-8-sig"))
@@ -517,6 +533,7 @@ def check_boundaries(root):
             problems.append(f"{location}: Core workspace must not contain the FlagHubSDK package")
         problems.extend(ownership_problems(location, manifest))
         namespaces = {"cordis_rs", "cordis_plugin_sdk", "cordis_kernel"}
+        uses_cordis = False
         provider_roots = {"std": {"std"}, "tokio": {"tokio"}}
         for table, production in dependency_tables(manifest):
             for name, dependency in table.items():
@@ -528,6 +545,8 @@ def check_boundaries(root):
                     if base == member:
                         problems.append(f"{location}: Core workspace must not depend on FlagHubSDK ({name})")
                     continue
+                if package in {"cordis-rs", "cordis-plugin-sdk", "cordis-kernel"}:
+                    uses_cordis = True
                 if not production:
                     continue
                 if package in {"cordis-rs", "cordis-plugin-sdk", "cordis-kernel"}:
@@ -535,6 +554,8 @@ def check_boundaries(root):
                 if package == "tokio":
                     provider_roots["tokio"].add(name.replace("-", "_"))
                 problems.extend(dependency_problems(root, location, name, dependency, base))
+        if uses_cordis:
+            problems.extend(removed_cordis_service_calls(root, member))
         sources = production_sources(member, targets)
         lifecycle_sources = production_sources(
             member,

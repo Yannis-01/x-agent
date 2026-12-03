@@ -1,3 +1,4 @@
+use cordis_plugin_sdk::sdk::PropertyContextExt as _;
 use std::{convert::Infallible, io};
 
 use codeagent_plugin_storage::Factory;
@@ -63,7 +64,11 @@ async fn sdv_service_three_media() {
         .activate(&ctx, StoragePlugin, StorageConfig::default())
         .await
         .unwrap();
-    let service = ctx.lookup_service::<StorageService>().unwrap();
+    let service = ctx
+        .reflect()
+        .get::<StorageService>(cordis_plugin_sdk::ServiceVisibility::Published)
+        .unwrap()
+        .unwrap();
 
     assert_eq!(
         service
@@ -135,7 +140,11 @@ async fn sdv_service_three_media() {
         .activate(&ctx, StoragePlugin, StorageConfig::default())
         .await
         .unwrap();
-    let storage = ctx.lookup_service::<StorageService>().unwrap();
+    let storage = ctx
+        .reflect()
+        .get::<StorageService>(cordis_plugin_sdk::ServiceVisibility::Published)
+        .unwrap()
+        .unwrap();
     assert_eq!(storage.read_file(file, 0, 20).await.unwrap(), b"body");
     assert_eq!(
         storage.read_jsonl(log, 0, 20).await.unwrap(),
@@ -176,7 +185,11 @@ async fn sdv_cancelled_waiter_drains() {
         .activate(&ctx, StoragePlugin, StorageConfig::default())
         .await
         .unwrap();
-    let service = ctx.lookup_service::<StorageService>().unwrap();
+    let service = ctx
+        .reflect()
+        .get::<StorageService>(cordis_plugin_sdk::ServiceVisibility::Published)
+        .unwrap()
+        .unwrap();
     let db = service.open_database(path.clone()).await.unwrap();
     db.db_ensure_schema(DbSchema {
         tables: vec![DbTableSchema {
@@ -269,7 +282,11 @@ async fn sdv_failed_publication_drains() {
         .activate(&context, StoragePlugin, StorageConfig::default())
         .await
         .unwrap();
-    let service = context.lookup_service::<StorageService>().unwrap();
+    let service = context
+        .reflect()
+        .get::<StorageService>(cordis_plugin_sdk::ServiceVisibility::Published)
+        .unwrap()
+        .unwrap();
     service
         .save_file(file.clone(), b"kept".to_vec())
         .await
@@ -283,7 +300,11 @@ async fn sdv_failed_publication_drains() {
         .err()
         .expect("duplicate provider must fail");
     assert!(error.to_string().contains("codeagent.storage"), "{error}");
-    let current = context.lookup_service::<StorageService>().unwrap();
+    let current = context
+        .reflect()
+        .get::<StorageService>(cordis_plugin_sdk::ServiceVisibility::Published)
+        .unwrap()
+        .unwrap();
     assert_eq!(
         current.read_file(file.clone(), 0, 16).await.unwrap(),
         b"kept"
@@ -304,7 +325,11 @@ async fn sdv_failed_publication_drains() {
         .activate(&context, StoragePlugin, StorageConfig::default())
         .await
         .unwrap();
-    let next = context.lookup_service::<StorageService>().unwrap();
+    let next = context
+        .reflect()
+        .get::<StorageService>(cordis_plugin_sdk::ServiceVisibility::Published)
+        .unwrap()
+        .unwrap();
     assert_eq!(
         next.read_jsonl(log.clone(), 0, 8).await.unwrap(),
         [json!(1), json!(2)]

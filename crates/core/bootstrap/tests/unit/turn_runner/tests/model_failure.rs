@@ -3,6 +3,7 @@ use crate::{
     persistence::{TurnLifecyclePlugin, TurnLifecycleService},
     tests::sse_bus_support as sse,
 };
+use cordis_rs::sdk::PropertyContextExt as _;
 use cordis_rs::{PreparedPlugin, Runtime};
 use core_contracts::{
     ModelAdapter, ModelChunk, ModelChunkStream, ModelFailure, ModelFailureDetail,
@@ -34,7 +35,9 @@ async fn model_failure_commits_sanitized_error_and_streams_the_same_fact() {
     let _fiber = context_handle.spawn(lifecycle).await.unwrap();
     state.bind_turn_lifecycle(
         context_handle
-            .lookup_service::<TurnLifecycleService>()
+            .reflect()
+            .get::<TurnLifecycleService>(cordis_rs::ServiceVisibility::Published)
+            .unwrap()
             .unwrap(),
     );
     let _bus = sse::mount(&mut state).await;

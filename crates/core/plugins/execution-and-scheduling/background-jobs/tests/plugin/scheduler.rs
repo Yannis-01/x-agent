@@ -1,3 +1,4 @@
+use cordis_plugin_sdk::sdk::PropertyContextExt as _;
 use std::{sync::Arc, time::Duration};
 use tokio::sync::watch;
 
@@ -32,7 +33,11 @@ async fn retiring_scheduler_delivers_stop_and_waits_for_the_persisted_tail() {
         )
         .await
         .unwrap();
-    let service = ctx.lookup_service::<SchedulerService>().unwrap();
+    let service = ctx
+        .reflect()
+        .get::<SchedulerService>(cordis_plugin_sdk::ServiceVisibility::Published)
+        .unwrap()
+        .unwrap();
     let (_parent, signal) = watch::channel(false);
     let lock = Arc::new(tempfile::tempfile().unwrap());
     service.start((), signal.clone(), lock.clone()).unwrap();
@@ -64,7 +69,11 @@ async fn timeout_leaves_the_instance_lock_with_the_live_tail() {
         .spawn(PreparedPlugin::prepare(SchedulerPlugin::new(), (launcher, Duration::ZERO)).unwrap())
         .await
         .unwrap();
-    let service = ctx.lookup_service::<SchedulerService>().unwrap();
+    let service = ctx
+        .reflect()
+        .get::<SchedulerService>(cordis_plugin_sdk::ServiceVisibility::Published)
+        .unwrap()
+        .unwrap();
     let (_parent, signal) = watch::channel(false);
     let lock = Arc::new(tempfile::tempfile().unwrap());
     let live = Arc::downgrade(&lock);
