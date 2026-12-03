@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 
 /// 把允许规则写入配置的入口。
-/// TODO(配置写入接入)：配置模块已有 SettingsWriter，待由插件装配提供基于它的实现；接通前“始终允许”的批准有效，但规则不会写进配置文件。
+/// 挂载了配置模块时由插件装配提供实现；没有写入入口时本次批准仍然有效，但规则不会写进配置文件。
 pub trait PermissionSettingsWriter: Send + Sync {
     /// 把规则追加到指定来源的配置里；directory 是配置所属的工作目录。
     fn write_permission_rules<'a>(

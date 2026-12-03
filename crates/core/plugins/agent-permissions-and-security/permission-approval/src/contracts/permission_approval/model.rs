@@ -14,7 +14,6 @@ pub struct AskScope {
 }
 
 /// Immutable association with the applicant's operation.
-/// TODO(权限审批衔接)：真实工具事件如何提供 operation_id、关联键及参数摘要，由调用方契约确认。
 /// Ask 只保存与比较这些关联资料，不负责生成工具参数摘要或执行原操作。
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct AskCorrelation {
@@ -51,7 +50,7 @@ pub struct CreateAskRequest {
     /// Positive timeout or configured default.
     pub timeout: Option<Duration>,
     /// 可选的长期授权计划，由服务端生成。
-    /// TODO(权限审批衔接)：真实调用方如何生成并提供授权计划尚未接入，不从原始事件自动推导。
+    /// 目前由工具询问处理器按本次调用生成，不从模型输出或未校验的请求字段推导。
     pub always_plan: Option<super::AlwaysAuthorizationPlan>,
 }
 

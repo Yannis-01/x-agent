@@ -26,9 +26,7 @@ pub struct PermissionExplanation {
     pub risk_desc: String,
 }
 
-/// 生成审批风险解释。
-/// TODO(权限解释接入)：实现需要调用小模型，并受 permissionExplainerEnabled 配置项控制，
-/// 模型服务的调用方式确认后再提供实现；功能关闭或请求不存在时返回 None。
+/// 生成审批风险解释；功能关闭、请求不存在或模型调用失败时返回 None。
 pub trait ExplainPermission: Send + Sync {
     /// 按请求 ID 生成解释；失败、功能关闭或请求不存在时返回 None。
     fn explain_permission<'a>(

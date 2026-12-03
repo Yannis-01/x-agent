@@ -299,8 +299,6 @@ impl Plugin for PermissionEvaluatePlugin {
             .options(ListenerOptions::global()),
         )
         .map_err(std::io::Error::other)?;
-        // TODO(权限解释接入)：设计稿 10-explain-permission 的 explain_permission 需要调用小模型生成解释，
-        // 依赖模型服务的调用方式和 permissionExplainerEnabled 开关，确认后再实现。
         // TODO(plan 模式工具)：设计稿 14-plan-mode-tools 的 EnterPlanMode / ExitPlanMode 两个工具由权限模块实现，
         // 但要注册到工具模块的工具目录；工具模块的注册通道确认后再实现，模式切换本身已由会话权限模式服务提供。
         // 监听工具运行时的 tool.execute.before：每次工具调用执行前做一次权限判断。
@@ -329,10 +327,9 @@ impl Plugin for PermissionEvaluatePlugin {
             .options(ListenerOptions::global()),
         )
         .map_err(std::io::Error::other)?;
-        // TODO(权限请求映射)：确认 sessionId、调用主体、工具标识和参数如何映射到内部评估资料。
+        // 工具事件里的会话 ID、调用主体、工具名和入参在 handle_tool_execute_before 里转换成权限判断请求。
 
         // TODO(权限事件生命周期)：上游的超时和取消约定确认后，在判断过程中响应工具调用的取消。
-        // 契约明确后，在这里把事件转换为权限判断请求并调用 EvaluatePermission，再注册真实事件监听。
         Ok(())
     }
 }

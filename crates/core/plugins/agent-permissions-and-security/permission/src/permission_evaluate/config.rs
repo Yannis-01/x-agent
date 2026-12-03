@@ -36,7 +36,7 @@ pub trait ReadPermissionSettings: Send + Sync {
 }
 
 /// 读取会话工作目录的入口。
-/// TODO(会话模块接入)：会话模块提供按 sessionId 查询会话 directory 的接口后，由插件装配改为调用它，本入口随之删除。
+/// 读取会话工作目录的入口；默认实现 `SessionServiceDirectoryReader` 向会话模块查询。
 pub trait ReadSessionDirectory: Send + Sync {
     /// 返回该会话的工作目录；查不到时返回 None。
     fn read_session_directory(&self, session_id: &str) -> PermissionFuture<'_, Option<PathBuf>>;
@@ -59,17 +59,17 @@ pub struct PermissionConfig {
     pub required_policies: Vec<String>,
     /// 权限相关配置的读取入口。挂载了配置模块时自动使用它的服务读取；测试可以注入固定配置。
     pub settings_reader: Option<Arc<dyn ReadPermissionSettings>>,
-    /// TODO(会话模块接入)：会话工作目录读取入口，待会话模块提供查询后移除。
+    /// 会话工作目录读取入口；挂载了会话模块时自动使用。
     pub session_directory_reader: Option<Arc<dyn ReadSessionDirectory>>,
-    /// TODO(会话元数据接入)：会话权限模式的持久化入口，待会话元数据契约合入后替换为真实服务。
+    /// 会话权限模式的持久化入口；挂载了会话模块时自动使用。
     pub mode_store: Option<Arc<dyn StoreSessionPermissionMode>>,
-    /// TODO(会话模块接入)：会话模块提供查询之前使用的默认工作目录，仅用于内部验证。
+    /// 默认工作目录：会话模块没有挂载或查询不到时使用。
     pub default_working_directory: Option<PathBuf>,
     /// 备用的额外允许目录。挂载了配置模块时，额外目录在每次判断时从配置读取。
     pub additional_directories: Vec<PathBuf>,
     /// 系统白名单需要的外部目录（配置根目录、内置 skills 目录）。
     pub whitelist_directories: super::check_system_permission_whitelist::SystemWhitelistDirectories,
-    /// TODO(分类器接入)：auto 模式使用的分类器，待模型服务调用方式确认后提供默认实现。
+    /// auto 模式使用的分类器；没有单独指定时默认用模型判断。
     pub auto_classifier: Option<Arc<dyn crate::permission_modes::AutoClassifier>>,
 }
 impl fmt::Debug for PermissionConfig {

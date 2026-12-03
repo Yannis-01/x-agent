@@ -432,7 +432,7 @@ impl ManageSessionPermissionMode for SessionPermissionMode {
         &self,
         scope: EvaluationScope,
     ) -> PermissionFuture<'_, SessionSnapshot> {
-        // TODO(会话模块接入)：首次建立记录时的工作目录来自会话模块的查询，待其提供后接入。
+        // 首次建立记录时向会话模块查询工作目录，查询不到时使用默认工作目录。
         Box::pin(async move {
             Self::validate_scope(&scope)?;
             let _write = self.write.lock().await;

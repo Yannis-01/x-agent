@@ -126,7 +126,7 @@ pub struct ApprovalConfig {
     pub events: Option<Arc<dyn ApprovalEventSink>>,
     /// Cordis-owned maintenance frequency.
     pub tick_interval: Duration,
-    /// TODO(配置插件接入)：把允许规则写入配置文件的入口；配置模块提供写入方法后替换为对其服务的调用。
+    /// 把允许规则写入配置文件的入口；挂载了配置模块时，由插件装配提供基于其写入服务的实现。
     pub settings_writer:
         Option<Arc<dyn crate::permission_approval_effects::PermissionSettingsWriter>>,
     /// 是否由本插件注册“始终允许”的三种授权处理器。

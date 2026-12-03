@@ -154,16 +154,3 @@ pub fn event_timestamp() -> EventTimestamp {
         .map(|passed| u64::try_from(passed.as_micros()).unwrap_or(u64::MAX))
         .unwrap_or(0)
 }
-
-/// 权限检查事件的候选契约；尚未与上游事件提供方对齐，插件当前不注册此监听。
-use crate::contracts::permission::{FrozenToolCall, PermissionDecision, PermissionError};
-
-/// 本地定义的候选事件，不代表上游已经提供同名事件或相同参数。
-/// TODO(权限事件接入)：上游提供真实事件后，核对类型、名称和输入输出，替换或移除此候选。
-/// TODO(权限返回映射)：确认三态、业务错误与事件回调错误的承载方式及 next 续链语义。
-pub struct PermissionCheck;
-impl Event for PermissionCheck {
-    const NAME: &'static str = "codeagent.permission.check";
-    type Args = FrozenToolCall;
-    type Output = Result<PermissionDecision, PermissionError>;
-}

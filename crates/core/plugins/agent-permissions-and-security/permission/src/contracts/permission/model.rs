@@ -49,7 +49,7 @@ pub enum PermissionError {
 
 /// 本次权限判断所属的范围：主体、工作区和会话标识。
 /// 由宿主/调用入口传入，scope.session 对应 sessionId。
-/// TODO(权限请求映射)：确认真实事件的 sessionId 路径，以及主体/工作区由谁提供。
+/// 由工具事件转换而来，scope.session 对应 sessionId。
 /// 这里是内部状态作用域，不表示真实事件已经具有这些同名字段。
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
 pub struct EvaluationScope {
@@ -63,18 +63,17 @@ pub struct EvaluationScope {
 
 /// 我们定义的本次工具调用资料结构，供权限判断和审批关联使用。
 /// “Frozen”表示后续按照捕获的同一份调用资料判断和执行，并非 Rust 的特殊类型。
-/// TODO(权限请求映射)：这是内部评估资料草案；需根据真实事件核对字段、可选性和类型。
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct FrozenToolCall {
     /// 本次调用所属的主体、工作区和会话。
     pub scope: EvaluationScope,
-    /// 该调用所属的 Turn 标识；TODO(权限请求映射)：确认上游是否提供及其映射。
+    /// 该调用所属的 Turn 标识；工具事件里没有时为空。
     pub turn_id: String,
-    /// 本次工具调用的标识；TODO(权限请求映射)：确认上游提供何种调用 ID。
+    /// 本次工具调用的标识，来自工具事件的调用 ID。
     pub tool_use_id: String,
-    /// 捕获的工具名称；TODO(权限请求映射)：确认来自事件字段还是工具元数据。
+    /// 捕获的工具名称，来自工具事件。
     pub tool_name: String,
-    /// 捕获的工具定义版本；TODO(权限请求映射)：确认是否存在，缺失时调整契约。
+    /// 捕获的工具定义版本；工具事件里目前没有这个信息，记为未知。
     pub tool_version: String,
     /// 原始工具参数（JSON 对象）。权限模块从中读取 command、file_path、isReadOnly、resolvedFilePath。
     pub input: Value,
@@ -103,7 +102,7 @@ pub struct VoteWithReason {
 }
 
 /// Materials for the caller to create a separate approval request.
-/// TODO(权限审批衔接)：确认真实事件如何携带这些展示资料；本结构不自动创建 Ask 请求。
+/// 询问时的展示内容；由审批插件在处理工具询问事件时从调用资料生成。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AskDetails {
     /// Confirmation title.
@@ -117,7 +116,7 @@ pub struct AskDetails {
 }
 
 /// Public three-state result; no approval state is owned here.
-/// TODO(权限返回映射)：三态业务语义保留，真实 waterfall 的返回包装和错误协议仍待确认。
+/// 对外的三态判断结果；权限插件把它转换成工具运行时事件的返回值。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum PermissionDecision {
     /// Execution is allowed.

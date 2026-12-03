@@ -1,5 +1,5 @@
 //! Optional business authorization bridges, separate from the approval core.
-//! TODO(权限审批衔接)：三种授权处理器只消费既定计划；真实事件到授权范围、规则/目标模式及版本的生成逻辑待对接。
+//! 三种授权处理器只消费既定计划；计划由工具询问处理器在创建审批请求时生成。
 #![warn(missing_docs)]
 mod mode_grant;
 mod rule_grant;

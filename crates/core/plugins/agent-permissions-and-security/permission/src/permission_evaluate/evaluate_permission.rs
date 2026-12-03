@@ -42,7 +42,6 @@ impl EvaluatePermission {
         &self,
         request: FrozenToolCall,
     ) -> Result<PermissionDecision, PermissionError> {
-        // TODO(权限请求映射)：这里只接收内部资料；真实事件的提取、校验和转换尚未实现。
         // TODO(权限事件生命周期)：上游超时/取消如何传入并影响评估，待真实事件契约确认。
         // 1. 按 sessionId 从本插件的状态表取得会话权限状态（当前模式、工作目录等）。
         let session = self

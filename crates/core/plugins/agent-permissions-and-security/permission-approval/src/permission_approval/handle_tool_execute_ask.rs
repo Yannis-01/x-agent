@@ -1,8 +1,6 @@
 //! 处理工具运行时的 tool.execute.ask：为一次被询问的工具调用创建审批请求、等待用户回复，
 //! 并把审批结果映射回工具运行时的询问结果。
-//!
-//! TODO(工具运行时接入)：工具模块的 ToolAskHandlerPlugin 和 ToolAskInput 还没有合并进本分支。
-//! 合并后由插件装配把 ToolAskInput 转换成这里的 ToolExecuteAskRequest，并通过 ToolAskHandlerPlugin 挂载本处理器。
+//! 插件装配监听 tool.execute.ask，把事件里的调用资料转换成这里使用的请求，再交给本处理器。
 use crate::contracts::permission_approval::*;
 use codeagent_plugin_permission::contracts::permission::{DecisionVote, EvaluationScope};
 use serde_json::{Value, json};
