@@ -365,6 +365,9 @@ async fn web_shell_is_same_origin_and_api_still_requires_a_credential() {
     let commands = get(addr, "/ui/commands.mjs", "").await;
     assert!(commands.starts_with("HTTP/1.1 200"));
     assert!(commands.contains("content-type: text/javascript"));
+    let prompt_activity = get(addr, "/ui/prompt-activity.mjs", "").await;
+    assert!(prompt_activity.starts_with("HTTP/1.1 200"));
+    assert!(prompt_activity.contains("content-type: text/javascript"));
     assert!(
         get(addr, "/ui/api.mjs", "Origin: http://example.invalid\r\n")
             .await

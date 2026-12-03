@@ -1,13 +1,18 @@
-//! `promptAsync` 路由的认证、会话可见性、回执与容量映射测试。
+//! `/api/v2/session/{id}/prompt_async` 的认证、会话可见性、parts 校验与回执测试。
 
 use super::*;
 use agent_runtime_contracts::execution_and_scheduling::*;
 use agent_runtime_contracts::services::execution_and_scheduling::*;
 use codeagent_plugin_agent_runtime::{AgentRuntime, SharedModel};
 use core_contracts::{CancellationToken, KernelMessage};
+use core_wire::responses::prompt::{AcceptedPromptResponse, AcceptedPromptResponseStatus};
 use std::sync::Arc;
 
 const TOKEN: &str = "secret";
+
+fn prompt_body(prompt: &str) -> String {
+    format!(r#"{{"parts":[{{"type":"text","text":"{prompt}"}}]}}"#)
+}
 
 fn post(path: &str) -> Request<Body> {
     Request::builder()
@@ -15,11 +20,11 @@ fn post(path: &str) -> Request<Body> {
         .uri(path)
         .header("authorization", format!("Bearer {TOKEN}"))
         .header("content-type", "application/json")
-        .body(Body::from(r#"{"prompt":"hello"}"#))
+        .body(Body::from(prompt_body("hello")))
         .unwrap()
 }
 
-fn post_body(path: &str, body: &'static str) -> Request<Body> {
+fn post_body(path: &str, body: String) -> Request<Body> {
     Request::builder()
         .method("POST")
         .uri(path)
@@ -48,9 +53,9 @@ async fn prompt_async_requires_write_auth_and_a_visible_session() {
     let app = router(ServerState::with_auth_token(TOKEN));
     let unauthorized = Request::builder()
         .method("POST")
-        .uri("/api/v1/sessions/s/promptAsync")
+        .uri("/api/v2/session/s/prompt_async")
         .header("content-type", "application/json")
-        .body(Body::from(r#"{"prompt":"hello"}"#))
+        .body(Body::from(prompt_body("hello")))
         .unwrap();
     assert_eq!(
         app.clone().oneshot(unauthorized).await.unwrap().status(),
@@ -59,7 +64,7 @@ async fn prompt_async_requires_write_auth_and_a_visible_session() {
 
     assert_eq!(
         app.clone()
-            .oneshot(post("/api/v1/sessions/missing/promptAsync"))
+            .oneshot(post("/api/v2/session/missing/prompt_async"))
             .await
             .unwrap()
             .status(),
@@ -68,7 +73,7 @@ async fn prompt_async_requires_write_auth_and_a_visible_session() {
 
     create_session(&app, "s").await;
     assert_eq!(
-        app.oneshot(post("/api/v1/sessions/s/promptAsync"))
+        app.oneshot(post("/api/v2/session/s/prompt_async"))
             .await
             .unwrap()
             .status(),
@@ -77,34 +82,26 @@ async fn prompt_async_requires_write_auth_and_a_visible_session() {
 }
 
 #[tokio::test]
-async fn prompt_async_rejects_blank_prompts_and_padded_session_ids() {
+async fn prompt_async_rejects_blank_parts_and_unknown_fields() {
     let app = router(ServerState::with_auth_token(TOKEN));
     create_session(&app, "s").await;
 
+    for body in [
+        r#"{"parts":[]}"#.to_owned(),
+        prompt_body("   "),
+        r#"{"parts":[{"type":"text","text":"hello"}],"unknown":true}"#.to_owned(),
+    ] {
+        assert_eq!(
+            app.clone()
+                .oneshot(post_body("/api/v2/session/s/prompt_async", body))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
     assert_eq!(
-        app.clone()
-            .oneshot(post_body(
-                "/api/v1/sessions/s/promptAsync",
-                r#"{"prompt":"  "}"#
-            ))
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::BAD_REQUEST
-    );
-    assert_eq!(
-        app.clone()
-            .oneshot(post_body(
-                "/api/v1/sessions/s/promptAsync",
-                r#"{"prompt":"hello","unknown":true}"#
-            ))
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::BAD_REQUEST
-    );
-    assert_eq!(
-        app.oneshot(post("/api/v1/sessions/%20s%20/promptAsync"))
+        app.oneshot(post("/api/v2/session/%20s%20/prompt_async"))
             .await
             .unwrap()
             .status(),
@@ -137,7 +134,7 @@ impl ModelRequestDelegate for EchoModel {
 }
 
 #[tokio::test]
-async fn prompt_async_starts_a_loop_and_returns_a_receipt() {
+async fn prompt_async_starts_a_loop_and_returns_a_v2_receipt() {
     let mut state = ServerState::with_auth_token(TOKEN);
     state.agent_runtime = Arc::new(
         AgentRuntime::with_model(RuntimeConfig::default(), SharedModel::new(EchoModel)).unwrap(),
@@ -146,29 +143,28 @@ async fn prompt_async_starts_a_loop_and_returns_a_receipt() {
     create_session(&app, "s").await;
 
     let response = app
-        .oneshot(post("/api/v1/sessions/s/promptAsync"))
+        .oneshot(post("/api/v2/session/s/prompt_async"))
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::ACCEPTED);
     let body = to_bytes(response.into_body(), 4096).await.unwrap();
-    let receipt: core_wire::PromptAsyncReceipt = serde_json::from_slice(&body).unwrap();
+    let receipt: AcceptedPromptResponse = serde_json::from_slice(&body).unwrap();
     assert_eq!(receipt.session_id, "s");
-    assert_eq!(receipt.state, "started");
-    assert!(receipt.run_id.is_some());
-    assert_eq!(receipt.queue_position, None);
+    assert_eq!(receipt.status, AcceptedPromptResponseStatus::Started);
+    assert!(!receipt.prompt_id.is_empty());
+    assert!(!receipt.message_id.is_empty());
+    assert_eq!(receipt.workspace_id, "workspace-local");
+    assert_eq!(receipt.command_uuid, None);
 
     let report = state
         .agent_runtime
         .get(&"s".into())
         .unwrap()
-        .wait(receipt.submission_id.into())
+        .wait_run(receipt.prompt_id.into())
         .await
         .unwrap();
-    let SubmissionOutcome::Executed(run) = report.outcome else {
-        panic!("promptAsync did not execute a run");
-    };
-    assert_eq!(run.outcome, LoopOutcome::Completed);
-    assert_eq!(run.reply.as_deref(), Some("echo: hello"));
+    assert_eq!(report.outcome, LoopOutcome::Completed);
+    assert_eq!(report.reply.as_deref(), Some("echo: hello"));
 }
 
 #[tokio::test]
@@ -218,7 +214,7 @@ async fn prompt_async_rejects_recovery_isolated_sessions() {
         )),
     ));
     let response = router(state)
-        .oneshot(post("/api/v1/sessions/isolated/promptAsync"))
+        .oneshot(post("/api/v2/session/isolated/prompt_async"))
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::CONFLICT);
@@ -247,18 +243,31 @@ async fn prompt_async_maps_capacity_exhaustion_to_resource_exhausted() {
 
     assert_eq!(
         app.clone()
-            .oneshot(post("/api/v1/sessions/first/promptAsync"))
+            .oneshot(post("/api/v2/session/first/prompt_async"))
             .await
             .unwrap()
             .status(),
         StatusCode::ACCEPTED
     );
     let response = app
-        .oneshot(post("/api/v1/sessions/second/promptAsync"))
+        .oneshot(post("/api/v2/session/second/prompt_async"))
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
     let body = to_bytes(response.into_body(), 4096).await.unwrap();
     let problem: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(problem["code"], "resource_exhausted");
+}
+
+#[tokio::test]
+async fn legacy_v1_prompt_route_is_gone() {
+    let app = router(ServerState::with_auth_token(TOKEN));
+    create_session(&app, "s").await;
+    assert_eq!(
+        app.oneshot(post("/api/v1/sessions/s/promptAsync"))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND
+    );
 }

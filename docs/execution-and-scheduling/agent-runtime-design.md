@@ -158,13 +158,15 @@ pub struct RunAgentRequest {
 pub struct Prompt {
     pub text: String,
     pub attachments: Vec<Attachment>,
+    /// v2 结构化片段；Runtime 与 Loop 只透传，不解释。
+    pub parts: Vec<PromptPart>,
 }
 ```
 
 | 字段 | 必填 | 语义 |
 |---|---|---|
 | `session_id` | 是 | 路由键。Runtime 用它在映射中找实例，会话插件用它在自己内存中找会话 |
-| `prompt` | 是 | 本次模型输入。`attachments` 默认空，只做透传，不做解析与存储 |
+| `prompt` | 是 | 本次模型输入。`attachments` 与 `parts` 默认空，只做透传，不做解析与存储；`parts` 为非文本片段，`text` 由 text part 合并 |
 | `agent_options` | 是 | 构造 `AgentContext` 的实例属性。实例已存在时必须与既有配置一致 |
 
 `runAgent` 只有这三个参数，没有第二层运行级参数结构。调用方幂等键与链路追踪都不进 Runtime：重复调用按新输入处理，观测标识由适配层在 Runtime 之外处理。
@@ -1816,6 +1818,7 @@ classDiagram
 |---|---|---|
 | `text` | `String` | 输入正文；为空时入口校验拒绝 |
 | `attachments` | `Vec<Attachment>` | 附件引用，Runtime 只透传，不解析、不存储 |
+| `parts` | `Vec<PromptPart>` | v2 结构化片段，Runtime 与 Loop 只透传，不解析；`text` 由 text part 合并，非文本 part 不影响现有装配 |
 
 #### 15.3.4 `AgentOptions`（阶段 ①）
 

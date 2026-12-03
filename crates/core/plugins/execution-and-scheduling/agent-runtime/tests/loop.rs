@@ -735,3 +735,52 @@ async fn turn_end_observes_settled_success_before_observer_error_is_recorded() {
     assert_eq!(r.turns[0].errors[0].phase, ErrorPhase::TurnEnd);
     assert!(!r.turns[0].succeeded);
 }
+
+#[derive(Clone)]
+struct RecordingAssembly(Arc<Mutex<Vec<PromptPart>>>);
+
+impl ContextAssemblyDelegate for RecordingAssembly {
+    async fn execute_context_assembly(
+        &self,
+        input: ContextAssemblyInput,
+        _: CancellationToken,
+    ) -> Result<ContextAssemblyOutput, ContextAssemblyError> {
+        *self.0.lock().unwrap() = input.prompt.parts.clone();
+        Ok(ContextAssemblyOutput {
+            messages: vec![core_contracts::KernelMessage::User(input.prompt.text)],
+            ..Default::default()
+        })
+    }
+}
+
+/// Runtime 把整份 Prompt 交给 Loop，结构化片段在上下文装配阶段仍可见。
+#[tokio::test]
+async fn runtime_passes_prompt_parts_to_context_assembly() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let mut loop_input = input();
+    loop_input.prompt.parts = vec![
+        PromptPart::Text {
+            text: "hello".into(),
+        },
+        PromptPart::File {
+            id: None,
+            media_type: "image/png".into(),
+            filename: None,
+            url: "file:///image.png".into(),
+            source: None,
+        },
+    ];
+    let report = EngineFactory::new(
+        RecordingAssembly(seen.clone()),
+        EmptyDelegates,
+        EmptyDelegates,
+    )
+    .create(loop_input)
+    .unwrap()
+    .run()
+    .await;
+    assert_eq!(report.outcome, LoopOutcome::Completed);
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 2);
+    assert!(matches!(&seen[1], PromptPart::File { .. }));
+}

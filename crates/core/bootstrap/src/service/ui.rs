@@ -169,6 +169,13 @@ fn asset(name: &str) -> Option<(&'static str, &'static str)> {
                 "/../../../clients/web/commands.mjs"
             )),
         ),
+        "prompt-activity.mjs" => (
+            javascript,
+            include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../../clients/web/prompt-activity.mjs"
+            )),
+        ),
         "status-observation.mjs" => (
             javascript,
             include_str!(concat!(
@@ -200,3 +207,7 @@ fn static_asset(content_type: &'static str, data: &'static str) -> Response {
     )
         .into_response()
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/service/ui/tests.rs"]
+mod tests;

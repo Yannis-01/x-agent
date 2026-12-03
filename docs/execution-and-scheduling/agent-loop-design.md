@@ -130,6 +130,8 @@ struct LoopInput {
 
 Loop 不创建新的 RunId。一个 Loop 内的多个 Turn 始终复用同一个 RunId。
 
+本次 Run 的输入保留 Runtime 传入的 `Prompt` 正文与 `parts`。Loop 不解释非文本 part；Context Assembly 读取 `text`，需要结构化片段时从 `Prompt.parts` 读取。
+
 ## 3. 模块结构
 
 ~~~text
