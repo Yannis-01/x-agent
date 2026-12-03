@@ -1,5 +1,6 @@
-//! SessionController 的 v2 parts 到 Runtime Prompt 的映射测试。
+//! SessionController 的 v2 parts 映射，以及 prompt_async/abort 两个 HTTP 端点的测试。
 
+use super::*;
 use crate::session_controller::{PromptInputError, prompt_from_parts};
 use agent_runtime_contracts::execution_and_scheduling::PromptPart;
 use core_wire::requests::prompt::{
@@ -9,6 +10,12 @@ use core_wire::requests::prompt::{
     PromptAsyncRequestPartsItemSubtaskType, PromptAsyncRequestPartsItemText,
     PromptAsyncRequestPartsItemTextType,
 };
+
+#[path = "prompt_async.rs"]
+mod prompt_async;
+
+#[path = "abort.rs"]
+mod abort;
 
 fn text(value: &str) -> PromptAsyncRequestPartsItem {
     PromptAsyncRequestPartsItem::Text(PromptAsyncRequestPartsItemText {

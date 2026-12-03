@@ -67,16 +67,14 @@ HTTP handler（bootstrap）
 
 ```text
 crates/core/bootstrap/src/
-  session_controller.rs        新增：SessionController、parts 映射、会话可见性、错误映射
-  session_prompt_async.rs      新增：POST /api/v2/session/{session_id}/prompt_async
-  session_abort.rs             新增：POST /api/v2/session/{session_id}/abort
-  prompt_async.rs              删除（被上面两个模块替代）
+  session_controller.rs        新增：SessionController、v2 HTTP handler、parts 映射、会话可见性、错误映射
+  prompt_async.rs              删除（v1）
 crates/core/bootstrap/tests/unit/
-  session_controller/tests.rs       新增：parts 映射与错误映射
-  session_prompt_async/tests.rs     由 prompt_async/tests.rs 迁移并改写
-  session_abort/tests.rs            新增
+  session_controller/tests.rs       新增：parts 映射、prompt_async 与 abort 端点测试
   tests.rs                          更新 mod 声明
 ```
+
+`prompt_async` 与 `abort` 的 handler 和 `SessionController` 同处 `session_controller.rs`；不再保留独立的 handler 模块。
 
 `SessionController` 只持有 `&ServerState`，按请求构造，避免复制运行时句柄或引入第二份状态：
 
@@ -108,8 +106,8 @@ impl<'a> SessionController<'a> {
 
 handler 只负责 HTTP 提取与回执组装：
 
-- `session_prompt_async::submit`：`State`、`Path`、`HeaderMap`、`Query<SessionPromptAsyncQuery>`、`WriteJson<PromptAsyncRequest>`；写作用域鉴权后交给 controller；成功返回 202 JSON。
-- `session_abort::abort_active_run`：`State`、`Path`、`HeaderMap`；写作用域鉴权后交给 controller；成功返回 200 JSON 布尔。
+- `session_controller::prompt_async_handler`：`State`、`Path`、`HeaderMap`、`Query<SessionPromptAsyncQuery>`、`WriteJson<PromptAsyncRequest>`；写作用域鉴权后交给 controller；成功返回 202 JSON。
+- `session_controller::abort_handler`：`State`、`Path`、`HeaderMap`；写作用域鉴权后交给 controller；成功返回 200 JSON 布尔。
 - 鉴权失败统一复用现有 `permission_denied` problem；会话可见性、输入校验和 Runtime 错误映射集中在 controller。
 
 ## 5. 数据契约

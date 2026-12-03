@@ -1,11 +1,12 @@
-//! V2 会话协议与 Runtime 之间的应用层：维护会话可见性、输入映射和错误码。
+//! V2 会话协议的 HTTP 边界与应用层：吸收 wire DTO、维护会话可见性、映射输入与回执。
 
 use crate::{
     ErrorResponse, RequestIdentity, ServerState, device_credentials::TokenScope,
-    persistence::SNAPSHOT_SCHEMA_VERSION,
+    persistence::SNAPSHOT_SCHEMA_VERSION, write_json::WriteJson,
 };
 use axum::{
     Json,
+    extract::{Path, Query, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
@@ -18,6 +19,56 @@ use core_wire::{
     requests::prompt::{PromptAsyncRequest, PromptAsyncRequestPartsItem, SessionPromptAsyncQuery},
     responses::prompt::{AcceptedPromptResponse, AcceptedPromptResponseStatus},
 };
+
+/// `POST /api/v2/session/{session_id}/prompt_async` 的 HTTP 路径。
+pub(crate) const PROMPT_ASYNC_PATH: &str = "/api/v2/session/{session_id}/prompt_async";
+/// `POST /api/v2/session/{session_id}/abort` 的 HTTP 路径。
+pub(crate) const ABORT_PATH: &str = "/api/v2/session/{session_id}/abort";
+
+/// prompt_async 的 HTTP 边界：只做提取，协议映射交给 `SessionController`。
+pub(crate) async fn prompt_async_handler(
+    State(state): State<ServerState>,
+    Path(session_id): Path<String>,
+    headers: HeaderMap,
+    Query(request_query): Query<SessionPromptAsyncQuery>,
+    WriteJson(prompt_request): WriteJson<PromptAsyncRequest>,
+) -> Response {
+    let request_identity = match require_write_identity(&state, &headers) {
+        Ok(identity) => identity,
+        Err(response) => return *response,
+    };
+    match SessionController::new(&state)
+        .submit_prompt(
+            &request_identity,
+            &session_id,
+            request_query,
+            prompt_request,
+        )
+        .await
+    {
+        Ok(receipt) => (StatusCode::ACCEPTED, Json(receipt)).into_response(),
+        Err(response) => *response,
+    }
+}
+
+/// abort 的 HTTP 边界：只做提取，协议映射交给 `SessionController`。
+pub(crate) async fn abort_handler(
+    State(state): State<ServerState>,
+    Path(session_id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let request_identity = match require_write_identity(&state, &headers) {
+        Ok(identity) => identity,
+        Err(response) => return *response,
+    };
+    match SessionController::new(&state)
+        .abort_active_run(&request_identity, &session_id)
+        .await
+    {
+        Ok(accepted) => (StatusCode::OK, Json(accepted)).into_response(),
+        Err(response) => *response,
+    }
+}
 
 pub(crate) type ControllerResult<T> = Result<T, Box<Response>>;
 

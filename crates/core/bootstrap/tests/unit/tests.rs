@@ -16,14 +16,8 @@ mod write_json;
 #[path = "tests/admission.rs"]
 mod admission;
 
-#[path = "session_prompt_async/tests.rs"]
-mod session_prompt_async;
-
 #[path = "session_controller/tests.rs"]
 mod session_controller;
-
-#[path = "session_abort/tests.rs"]
-mod session_abort;
 
 #[path = "../../../../../apps/server/tests/support/wasi_component.rs"]
 pub(crate) mod wasi_component;
