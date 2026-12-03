@@ -6,7 +6,6 @@ use std::{
     convert::Infallible,
     sync::{Arc, Mutex},
 };
-use tool_execution_contracts::*;
 use tool_execution_contracts::{
     ScopeKey, ToolInputRewriteRegistration, ToolInputRewriter, ToolRuntimeError,
 };
@@ -29,9 +28,7 @@ impl ToolInputRewriterPlugin {
         context: PluginRunContext,
         config: &ToolInputRewriterConfig,
     ) -> Result<ToolInputRewriteRegistration, super::runtime::ToolRuntimeProviderError> {
-        install(context, config)
-            .await
-            .map(|registration| registration)
+        install(context, config).await
     }
 }
 

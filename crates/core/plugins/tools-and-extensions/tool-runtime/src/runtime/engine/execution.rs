@@ -185,7 +185,7 @@ impl Session {
     }
     async fn effect<F>(
         self: &Arc<Self>,
-        stage: Stage,
+        _stage: Stage,
         factory: F,
     ) -> Result<ToolBodyOutput, EffectError>
     where

@@ -5,9 +5,7 @@ use cordis_plugin_sdk::{
 };
 use futures_util::FutureExt;
 use std::{
-    future::Future,
     panic::AssertUnwindSafe,
-    pin::Pin,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -260,7 +258,6 @@ pub(crate) async fn intercept_layer(
     completion.succeeded = result.is_ok();
     result
 }
-type ChainFuture = Pin<Box<dyn Future<Output = Result<AskResolution, CallbackError>> + Send>>;
 pub(super) async fn evaluate(
     input: Arc<ToolAskInput>,
     runtime: &Context,

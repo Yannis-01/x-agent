@@ -495,18 +495,6 @@ impl HostInner {
     }
     /// Nonwaiting reservation: nested around callbacks must never wait for a
     /// slot held by their own parent. Saturation refuses the next effect.
-    pub(super) fn reserve_execution(
-        self: &Arc<Self>,
-        generation: Arc<()>,
-        owner: Arc<()>,
-        registration: ToolExecutionRegistration,
-    ) -> Result<ExecutionPermit, ToolRuntimeError> {
-        self.reserve_effect(
-            generation,
-            owner,
-            EffectRegistration::Execution(registration),
-        )
-    }
     /// A public around/delegate callback reserves capacity by identity only.
     pub(super) fn reserve_callback(
         self: &Arc<Self>,
@@ -518,14 +506,6 @@ impl HostInner {
             owner,
             EffectRegistration::Callback(Arc::new(())),
         )
-    }
-    pub(super) fn reserve_after(
-        self: &Arc<Self>,
-        generation: Arc<()>,
-        owner: Arc<()>,
-        registration: ToolAfterRegistration,
-    ) -> Result<ExecutionPermit, ToolRuntimeError> {
-        self.reserve_effect(generation, owner, EffectRegistration::After(registration))
     }
     fn reserve_effect(
         self: &Arc<Self>,

@@ -1,7 +1,7 @@
 //! Exercise the production installer receipt with real SDK/Runtime ownership.
 use super::*;
-
 use tool_execution_contracts::*;
+
 use crate::runtime_unit_support as support;
 use cordis_plugin_sdk::ServiceVisibility;
 use cordis_plugin_sdk::sdk::PropertyContextExt;
@@ -124,7 +124,7 @@ async fn unregister_after_admission_keeps_the_exact_old_live_producer() {
         )
         .with_required_after(vec![id.clone()]),
     );
-    let (old, registration) = mount(&f, id.clone(), text("old")).await;
+    let (_old, registration) = mount(&f, id.clone(), text("old")).await;
     let prepared = f
         .ready(call("after.lease", json!({})), f.call_context())
         .await;

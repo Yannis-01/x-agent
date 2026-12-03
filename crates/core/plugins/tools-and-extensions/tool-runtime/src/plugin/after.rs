@@ -5,7 +5,6 @@ use std::{
     convert::Infallible,
     sync::{Arc, Mutex},
 };
-use tool_execution_contracts::*;
 use tool_execution_contracts::{
     ScopeKey, ToolAfterHandler, ToolAfterRegistration, ToolPolicyId, ToolRuntimeError,
 };

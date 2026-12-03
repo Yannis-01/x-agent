@@ -26,18 +26,17 @@ use std::{
 use tokio::sync::{oneshot, watch};
 use tool_execution_contracts::*;
 use tool_execution_contracts::{
-    AskResolution, PreToolDecision, ScopeKey, ToolAccessPolicy, ToolAfterBinding,
-    ToolAfterRegistration, ToolAskBinding, ToolAskInput, ToolAskRegistration, ToolBeforeBinding,
-    ToolBeforeRegistration, ToolBodyOutput, ToolCall, ToolCallContext, ToolCallOrigin,
-    ToolCancellationView, ToolCatalog, ToolDefinition, ToolExecutionBinding, ToolExecutionFailure,
-    ToolExecutionFeedback, ToolExecutionMode, ToolExecutionRegistration, ToolExecutionReport,
-    ToolExecutionState, ToolGateway, ToolGuardBinding, ToolGuardDecision, ToolGuardRegistration,
-    ToolInfo, ToolInputRewriteBinding, ToolInputRewriteInput, ToolInputRewriteRegistration,
-    ToolInputRewriteReport, ToolInvocationReference, ToolInvocationRegistration,
-    ToolInvocationResult, ToolName, ToolOutcome, ToolPolicyInput, ToolPreparation,
-    ToolPreparationFuture, ToolPreparedCall, ToolPreparedData, ToolProgress, ToolRegistration,
-    ToolRegistrationOptions, ToolRegistryViewChange, ToolRuntimeBackend, ToolRuntimeError,
-    ToolRuntimeFuture, ToolSchemaQuery, ToolSchemaSnapshot,
+    AskResolution, PreToolDecision, ScopeKey, ToolAccessPolicy, ToolAfterRegistration,
+    ToolAskInput, ToolAskRegistration, ToolBeforeRegistration, ToolBodyOutput, ToolCall,
+    ToolCallContext, ToolCallOrigin, ToolCancellationView, ToolCatalog, ToolDefinition,
+    ToolExecutionFailure, ToolExecutionFeedback, ToolExecutionMode, ToolExecutionRegistration,
+    ToolExecutionReport, ToolExecutionState, ToolGateway, ToolGuardDecision, ToolGuardRegistration,
+    ToolInfo, ToolInputRewriteInput, ToolInputRewriteRegistration, ToolInputRewriteReport,
+    ToolInvocationReference, ToolInvocationRegistration, ToolInvocationResult, ToolName,
+    ToolOutcome, ToolPolicyInput, ToolPreparation, ToolPreparationFuture, ToolPreparedCall,
+    ToolPreparedData, ToolProgress, ToolRegistration, ToolRegistrationOptions,
+    ToolRegistryViewChange, ToolRuntimeError, ToolRuntimeFuture, ToolSchemaQuery,
+    ToolSchemaSnapshot,
 };
 use tool_execution_contracts::{
     ToolFailureEvent, ToolFailureNotice, ToolProgressEvent, ToolProgressNotice,

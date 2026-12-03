@@ -1,14 +1,10 @@
 use super::*;
-use tool_execution_contracts::ToolExecutionRegistration;
 use tool_execution_contracts::ToolExecutionBinding;
+use tool_execution_contracts::ToolExecutionRegistration;
 
 pub(crate) struct ExecutionEntry {
     pub(crate) registration: ToolExecutionRegistration,
     pub(crate) binding: ToolExecutionBinding,
-}
-#[derive(Clone)]
-pub(crate) struct ExecutionSnapshot {
-    pub(crate) entries: Vec<Arc<ExecutionEntry>>,
 }
 impl LocalToolRegistry {
     pub(crate) fn register_execution(
@@ -16,11 +12,11 @@ impl LocalToolRegistry {
         binding: ToolExecutionBinding,
         capacity: usize,
     ) -> Result<ToolExecutionRegistration, ToolRuntimeError> {
-        let observation = self
-            .diagnostics
-            .root(observability_service_contracts::OperationKind::Registry(
-                observability_service_contracts::RegistryOperation::Register,
-            ));
+        let observation =
+            self.diagnostics
+                .root(observability_service_contracts::OperationKind::Registry(
+                    observability_service_contracts::RegistryOperation::Register,
+                ));
         let result = (|| {
             self.authority.validate_scope(binding.scope())?;
             let mut state = self.state()?;
@@ -52,11 +48,11 @@ impl LocalToolRegistry {
         &self,
         registration: &ToolExecutionRegistration,
     ) -> Result<bool, ToolRuntimeError> {
-        let observation = self
-            .diagnostics
-            .root(observability_service_contracts::OperationKind::Registry(
-                observability_service_contracts::RegistryOperation::Unregister,
-            ));
+        let observation =
+            self.diagnostics
+                .root(observability_service_contracts::OperationKind::Registry(
+                    observability_service_contracts::RegistryOperation::Unregister,
+                ));
         let result = (|| {
             self.authority.validate_scope(registration.scope())?;
             let mut state = self.state()?;
@@ -81,48 +77,5 @@ impl LocalToolRegistry {
             observation.outcome(observability_service_contracts::OperationOutcome::NoChange);
         }
         observation.result(result)
-    }
-    pub(crate) fn execution_snapshot(
-        &self,
-        access: &ToolAccessPolicy,
-    ) -> Result<ExecutionSnapshot, ToolRuntimeError> {
-        self.authority.validate_policy(access)?;
-        let state = self.state()?;
-        let mut entries: Vec<_> = state
-            .execution
-            .iter()
-            .filter(|entry| access.inherits(entry.registration.scope()))
-            .cloned()
-            .collect();
-        entries.sort_by(|a, b| {
-            b.binding
-                .priority()
-                .cmp(&a.binding.priority())
-                .then_with(|| {
-                    a.registration
-                        .generation()
-                        .cmp(&b.registration.generation())
-                })
-        });
-        Ok(ExecutionSnapshot { entries })
-    }
-    pub(super) fn check_execution(
-        state: &State,
-        access: &ToolAccessPolicy,
-        snapshot: &ExecutionSnapshot,
-    ) -> Result<(), ToolRuntimeError> {
-        let current: Vec<_> = state
-            .execution
-            .iter()
-            .filter(|entry| access.inherits(entry.registration.scope()))
-            .collect();
-        if current.len() != snapshot.entries.len()
-            || snapshot.entries.iter().any(|entry| {
-                !entry.binding.is_active() || !current.iter().any(|live| Arc::ptr_eq(live, entry))
-            })
-        {
-            return Err(ToolRuntimeError::Unavailable);
-        }
-        Ok(())
     }
 }

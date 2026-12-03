@@ -1,6 +1,6 @@
 use super::*;
-use tool_execution_contracts::ToolAskRegistration;
 use tool_execution_contracts::ToolAskBinding;
+use tool_execution_contracts::ToolAskRegistration;
 
 pub(crate) struct AskEntry {
     pub(crate) registration: ToolAskRegistration,
@@ -16,11 +16,11 @@ impl LocalToolRegistry {
         binding: ToolAskBinding,
         capacity: usize,
     ) -> Result<ToolAskRegistration, ToolRuntimeError> {
-        let observation = self
-            .diagnostics
-            .root(observability_service_contracts::OperationKind::Registry(
-                observability_service_contracts::RegistryOperation::Register,
-            ));
+        let observation =
+            self.diagnostics
+                .root(observability_service_contracts::OperationKind::Registry(
+                    observability_service_contracts::RegistryOperation::Register,
+                ));
         let result = (|| {
             self.authority.validate_scope(binding.scope())?;
             let mut state = self.state()?;
@@ -51,11 +51,11 @@ impl LocalToolRegistry {
         &self,
         registration: &ToolAskRegistration,
     ) -> Result<bool, ToolRuntimeError> {
-        let observation = self
-            .diagnostics
-            .root(observability_service_contracts::OperationKind::Registry(
-                observability_service_contracts::RegistryOperation::Unregister,
-            ));
+        let observation =
+            self.diagnostics
+                .root(observability_service_contracts::OperationKind::Registry(
+                    observability_service_contracts::RegistryOperation::Unregister,
+                ));
         let result = (|| {
             self.authority.validate_scope(registration.scope())?;
             let mut state = self.state()?;
@@ -80,30 +80,6 @@ impl LocalToolRegistry {
             observation.outcome(observability_service_contracts::OperationOutcome::NoChange);
         }
         observation.result(result)
-    }
-    pub(crate) fn ask_snapshot(
-        &self,
-        access: &ToolAccessPolicy,
-    ) -> Result<AskSnapshot, ToolRuntimeError> {
-        self.authority.validate_policy(access)?;
-        let state = self.state()?;
-        let mut entries: Vec<_> = state
-            .ask
-            .iter()
-            .filter(|entry| access.inherits(entry.registration.scope()))
-            .cloned()
-            .collect();
-        entries.sort_by(|a, b| {
-            b.binding
-                .priority()
-                .cmp(&a.binding.priority())
-                .then_with(|| {
-                    a.registration
-                        .generation()
-                        .cmp(&b.registration.generation())
-                })
-        });
-        Ok(AskSnapshot { entries })
     }
     pub(super) fn check_ask(
         state: &State,

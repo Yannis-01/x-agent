@@ -29,7 +29,6 @@ pub(crate) struct Assessment {
 #[derive(Default)]
 struct AssessmentState {
     sealed: bool,
-    completed: bool,
     cancelled: bool,
     restriction: Option<PreToolDecision>,
     active_layers: usize,
