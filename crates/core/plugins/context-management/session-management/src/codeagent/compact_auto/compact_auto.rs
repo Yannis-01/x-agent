@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 
 use context_management_contracts::context_management::session_management::compact::TokenWarningStateChangedArgs;
 use context_management_contracts::context_management::session_management::compact::{
-    CompactRequest, CompactTrigger, CompactionEndReason, CompactionEnded, CompactionFailure,
-    CompactionStarted, TokenWarningState,
+    CompactRequest, CompactTrigger, CompactionCommitted, CompactionEndReason, CompactionEnded,
+    CompactionFailure, CompactionStarted, TokenWarningState,
 };
 use context_management_contracts::services::session_management::agentloop::TurnStartPayload;
 use context_management_contracts::services::session_management::compact::compact_auto::TokenWarningStateChangedEvent;
@@ -23,7 +23,9 @@ use cordis_plugin_sdk::{CallbackError, PluginRunContext};
 use core_contracts::SessionId;
 use uuid::Uuid;
 
-use super::config::{AutoCompactConfig, recursion_guard, should_auto_compact, token_warning_state};
+use super::config::{
+    AutoCompactConfig, Thresholds, recursion_guard, should_auto_compact, token_warning_state,
+};
 use super::state::AutoCompactTrackingState;
 
 const LOG_TARGET: &str = "codeagent_compact_auto";
@@ -56,7 +58,7 @@ impl CompactAuto {
         let warning = token_warning_state(tokens, window, self.config.auto_enabled, thresholds);
         self.publish_warning(&payload.session_id, warning);
 
-        if self.config.disabled || recursion_guard(&payload.query_source) {
+        if self.should_skip(&payload) {
             tracing::debug!(
                 target: LOG_TARGET,
                 session_id = %payload.session_id,
@@ -67,19 +69,37 @@ impl CompactAuto {
             return;
         }
 
-        let should_compact = {
-            let mut sessions = self.sessions();
-            let state = sessions.entry(payload.session_id.clone()).or_default();
-            state.on_turn_start(payload.turn_id.as_str());
-            let allowed = !state.breaker_open()
-                && !state.compacted
-                && should_auto_compact(tokens, self.config.auto_enabled, thresholds);
-            allowed && state.begin_compaction()
-        };
-        if !should_compact {
-            return;
+        if self.begin_attempt(
+            &payload.session_id,
+            payload.turn_id.as_str(),
+            tokens,
+            thresholds,
+        ) {
+            self.start_compaction(payload, tokens).await;
         }
+    }
 
+    fn should_skip(&self, payload: &TurnStartPayload) -> bool {
+        self.config.disabled || recursion_guard(&payload.query_source)
+    }
+
+    fn begin_attempt(
+        &self,
+        session_id: &SessionId,
+        turn_id: &str,
+        tokens: u64,
+        thresholds: Thresholds,
+    ) -> bool {
+        let mut sessions = self.sessions();
+        let state = sessions.entry(session_id.clone()).or_default();
+        state.on_turn_start(turn_id);
+        let allowed = !state.breaker_open()
+            && !state.compacted
+            && should_auto_compact(tokens, self.config.auto_enabled, thresholds);
+        allowed && state.begin_compaction()
+    }
+
+    async fn start_compaction(&self, payload: TurnStartPayload, tokens: u64) {
         let compact = match self.run.lookup_service::<CompactService>() {
             Ok(compact) => compact,
             Err(error) => {
@@ -133,6 +153,11 @@ impl CompactAuto {
 
     /// 读取当前 token 与有效窗口；任一不可用时跳过本轮（响应式压缩兜底）。
     fn measure(&self, payload: &TurnStartPayload) -> Option<(u64, u64)> {
+        let meter = self.meter(payload)?;
+        self.measure_with_meter(payload, &meter)
+    }
+
+    fn meter(&self, payload: &TurnStartPayload) -> Option<Arc<ContextTokenMeterService>> {
         let meter = match self.run.lookup_service::<ContextTokenMeterService>() {
             Ok(meter) => meter,
             Err(error) => {
@@ -145,6 +170,14 @@ impl CompactAuto {
                 return None;
             }
         };
+        Some(meter)
+    }
+
+    fn measure_with_meter(
+        &self,
+        payload: &TurnStartPayload,
+        meter: &ContextTokenMeterService,
+    ) -> Option<(u64, u64)> {
         // TODO(design): turn.start 载荷当前不带工具清单；工具定义 token 由 meter 侧兜底。
         let tools = ToolsContext::default();
         let tokens = match meter.api.get_token(
@@ -231,28 +264,33 @@ impl CompactAuto {
             CompactionFailure,
         >,
     ) {
-        let (reason, error, record) = match outcome {
-            Ok(_) => (CompactionEndReason::Auto, None, Some(true)),
-            Err(CompactionFailure::Aborted { .. }) => {
-                // abort 不计入熔断计数。
-                (CompactionEndReason::Aborted, None, None)
-            }
-            Err(CompactionFailure::Failed { error, .. }) => {
-                (CompactionEndReason::Auto, Some(error), Some(false))
-            }
-        };
-        {
-            let mut sessions = self.sessions();
-            // 会话已关闭时不再重建状态，避免在途压缩把已清理的会话复活。
-            if let Some(state) = sessions.get_mut(session_id) {
-                state.end_compaction();
-                match record {
-                    Some(true) => state.record_success(),
-                    Some(false) => state.record_failure(),
-                    None => {}
-                }
+        let (reason, error, record) = classify_outcome(outcome);
+        self.apply_tracking(session_id, record);
+        self.publish_ended(session_id, operation_id, pre_tokens, reason, error)
+            .await;
+    }
+
+    fn apply_tracking(&self, session_id: &SessionId, record: Option<bool>) {
+        let mut sessions = self.sessions();
+        // 会话已关闭时不再重建状态，避免在途压缩把已清理的会话复活。
+        if let Some(state) = sessions.get_mut(session_id) {
+            state.end_compaction();
+            match record {
+                Some(true) => state.record_success(),
+                Some(false) => state.record_failure(),
+                None => {}
             }
         }
+    }
+
+    async fn publish_ended(
+        &self,
+        session_id: &SessionId,
+        operation_id: &str,
+        pre_tokens: u64,
+        reason: CompactionEndReason,
+        error: Option<String>,
+    ) {
         // TODO(design): 摘要增量文本来自 compact 主流程；当前回执不含正文，delta 事件待接入。
         let ended = CompactionEnded {
             session_id: session_id.clone(),
@@ -279,6 +317,21 @@ impl CompactAuto {
                 error = ?error,
                 "compact_auto_ended_publish_failed"
             );
+        }
+    }
+}
+
+fn classify_outcome(
+    outcome: Result<CompactionCommitted, CompactionFailure>,
+) -> (CompactionEndReason, Option<String>, Option<bool>) {
+    match outcome {
+        Ok(_) => (CompactionEndReason::Auto, None, Some(true)),
+        Err(CompactionFailure::Aborted { .. }) => {
+            // abort 不计入熔断计数。
+            (CompactionEndReason::Aborted, None, None)
+        }
+        Err(CompactionFailure::Failed { error, .. }) => {
+            (CompactionEndReason::Auto, Some(error), Some(false))
         }
     }
 }

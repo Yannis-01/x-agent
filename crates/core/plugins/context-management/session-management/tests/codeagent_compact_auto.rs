@@ -268,6 +268,24 @@ async fn harness(
     result: FakeResult,
 ) -> Harness {
     let (runtime, root) = support::runtime();
+    mount_meter(&root, tokens, window).await;
+    let compact = mount_compact(&root, result).await;
+    let warnings = mount_warning_listener(&root).await;
+    let started = mount_started_listener(&root).await;
+    let ended = mount_ended_listener(&root).await;
+
+    root.plugin(CompactAutoPlugin, config).await.unwrap();
+    Harness {
+        _runtime: runtime,
+        root,
+        compact,
+        warnings,
+        started,
+        ended,
+    }
+}
+
+async fn mount_meter(root: &cordis_plugin_sdk::Context, tokens: u64, window: u64) {
     let meter = FakeMeter { tokens, window };
     root.plugin(
         FunctionPlugin::new(
@@ -283,7 +301,9 @@ async fn harness(
     )
     .await
     .unwrap();
+}
 
+async fn mount_compact(root: &cordis_plugin_sdk::Context, result: FakeResult) -> FakeCompact {
     let compact = FakeCompact {
         requests: Arc::default(),
         result: Arc::new(Mutex::new(result)),
@@ -304,7 +324,12 @@ async fn harness(
     )
     .await
     .unwrap();
+    compact
+}
 
+async fn mount_warning_listener(
+    root: &cordis_plugin_sdk::Context,
+) -> Arc<Mutex<Vec<TokenWarningState>>> {
     let warnings = Arc::new(Mutex::new(Vec::new()));
     let captured = Arc::clone(&warnings);
     root.plugin(
@@ -325,7 +350,12 @@ async fn harness(
     )
     .await
     .unwrap();
+    warnings
+}
 
+async fn mount_started_listener(
+    root: &cordis_plugin_sdk::Context,
+) -> Arc<Mutex<Vec<CompactionStarted>>> {
     let started = Arc::new(Mutex::new(Vec::new()));
     let captured = Arc::clone(&started);
     root.plugin(
@@ -349,7 +379,12 @@ async fn harness(
     )
     .await
     .unwrap();
+    started
+}
 
+async fn mount_ended_listener(
+    root: &cordis_plugin_sdk::Context,
+) -> Arc<Mutex<Vec<CompactionEnded>>> {
     let ended = Arc::new(Mutex::new(Vec::new()));
     let captured = Arc::clone(&ended);
     root.plugin(
@@ -373,16 +408,7 @@ async fn harness(
     )
     .await
     .unwrap();
-
-    root.plugin(CompactAutoPlugin, config).await.unwrap();
-    Harness {
-        _runtime: runtime,
-        root,
-        compact,
-        warnings,
-        started,
-        ended,
-    }
+    ended
 }
 
 async fn emit(root: &cordis_plugin_sdk::Context, turn: TurnStartPayload) {

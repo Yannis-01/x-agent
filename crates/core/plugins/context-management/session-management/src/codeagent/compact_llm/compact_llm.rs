@@ -19,7 +19,9 @@ use context_management_contracts::context_management::session_management::compac
     CompactDirection, CompactEngine, CompactError, CompactStrategy, CompactTrigger,
 };
 use context_management_contracts::context_management::session_management::context::RequestContext;
-use context_management_contracts::context_management::session_management::session::MessageId;
+use context_management_contracts::context_management::session_management::session::{
+    Message, MessageId,
+};
 use context_management_contracts::model_management::model_access::ModelId;
 use context_management_contracts::services::session_management::context::ContextTokenMeterService;
 use cordis_plugin_sdk::PluginRunContext;
@@ -32,9 +34,9 @@ use uuid::Uuid;
 
 use super::prompt;
 use super::prompt::RecoveryPhase;
-use super::timing::CompactTiming;
 #[cfg(test)]
 use super::timing::CompactTimingRecord;
+use super::timing::{CompactTiming, CompactTimingHandle};
 
 const LOG_TARGET: &str = "codeagent_compact_llm";
 /// 摘要请求的最大输出 token（设计 `ARGS_MAX_OUTPUT_TOKENS_FOR_SUMMARY` 默认 20000）。
@@ -102,6 +104,109 @@ impl CompactLlm {
     }
 }
 
+/// 一次压缩所需的提示词快照；`From` 方向保留全量消息与待摘要段标记。
+struct PromptPlan {
+    messages: Vec<Message>,
+    marker: Option<usize>,
+    direction: Option<CompactDirection>,
+    instructions: Option<String>,
+    summary_instructions: String,
+    transcript: String,
+    strategy: CompactStrategy,
+}
+
+impl PromptPlan {
+    fn build(
+        request: &RequestContext,
+        instructions: Option<String>,
+        direction: Option<CompactDirection>,
+        message_id: Option<MessageId>,
+    ) -> Result<Self, CompactError> {
+        let (summarized, kept) =
+            prompt::select_messages(&request.messages, direction, message_id.as_ref())?;
+        if summarized.len() < 2 {
+            return Err(CompactError::NotEnoughMessages);
+        }
+        // From 方向按设计发送全量消息（缓存前缀策略），但只摘要 pivot 之后的段。
+        let (messages, marker) = if direction == Some(CompactDirection::From) {
+            (request.messages.clone(), Some(kept.len()))
+        } else {
+            (summarized, None)
+        };
+        let (summary_instructions, transcript) = prompt::build_messages_with_marker(
+            &request.system_prompt,
+            &messages,
+            marker,
+            instructions.as_deref(),
+            direction,
+        );
+        let strategy = if direction.is_some() {
+            CompactStrategy::Partial
+        } else {
+            CompactStrategy::Auto
+        };
+        Ok(Self {
+            messages,
+            marker,
+            direction,
+            instructions,
+            summary_instructions,
+            transcript,
+            strategy,
+        })
+    }
+}
+
+impl CompactLlm {
+    /// 执行一次摘要并按 PTL 两阶段恢复；返回最终结果和最后一次尝试的耗时。
+    async fn generate_with_recovery(
+        &self,
+        session_id: &core_contracts::SessionId,
+        model: &ModelId,
+        system_prompt: &[String],
+        plan: &PromptPlan,
+        handle: &mut CompactTimingHandle,
+    ) -> (Result<String, CompactError>, u64) {
+        let mut summary_instructions = plan.summary_instructions.clone();
+        let mut transcript = plan.transcript.clone();
+        let mut attempt_started = Instant::now();
+        let mut outcome = self
+            .summarize_once(session_id, model, &summary_instructions, &transcript)
+            .await;
+        for phase in [
+            RecoveryPhase::TrimToolResults,
+            RecoveryPhase::DropCurrentTurn,
+        ] {
+            if !matches!(outcome, Err(CompactError::PromptTooLong)) {
+                break;
+            }
+            let Some((next_instructions, next_transcript)) = prompt::build_recovery_messages(
+                system_prompt,
+                &plan.messages,
+                plan.marker,
+                plan.instructions.as_deref(),
+                plan.direction,
+                phase,
+            ) else {
+                break;
+            };
+            self.timing.record_step(
+                handle,
+                recovery_step_name(phase),
+                attempt_started.elapsed().as_millis() as u64,
+                true,
+            );
+            summary_instructions = next_instructions;
+            transcript = next_transcript;
+            attempt_started = Instant::now();
+            outcome = self
+                .summarize_once(session_id, model, &summary_instructions, &transcript)
+                .await;
+        }
+        (outcome, attempt_started.elapsed().as_millis() as u64)
+    }
+}
+
 impl CompactEngine for CompactLlm {
     fn compact<'a>(
         &'a self,
@@ -112,102 +217,48 @@ impl CompactEngine for CompactLlm {
         message_id: Option<MessageId>,
     ) -> BoxFuture<'a, Result<String, CompactError>> {
         Box::pin(async move {
-            let (summarized, kept) =
-                prompt::select_messages(&request.messages, direction, message_id.as_ref())?;
-            if summarized.len() < 2 {
-                return Err(CompactError::NotEnoughMessages);
-            }
-            // From 方向按设计发送全量消息（缓存前缀策略），但只摘要 pivot 之后的段。
-            let (prompt_messages, marker) = if direction == Some(CompactDirection::From) {
-                (&request.messages, Some(kept.len()))
-            } else {
-                (&summarized, None)
-            };
-            let (mut summary_instructions, mut transcript) = prompt::build_messages_with_marker(
-                &request.system_prompt,
-                prompt_messages,
-                marker,
-                instructions.as_deref(),
-                direction,
-            );
-            let strategy = if direction.is_some() {
-                CompactStrategy::Partial
-            } else {
-                CompactStrategy::Auto
-            };
+            let plan = PromptPlan::build(request, instructions, direction, message_id)?;
             // 引擎不知道触发来源（契约只传方向）；计时维度按手动入口记录，仅作诊断。
-            let mut handle = self.timing.start(strategy, CompactTrigger::Manual);
-            let mut attempt_started = Instant::now();
-            let mut outcome = self
-                .summarize_once(
+            let mut handle = self.timing.start(plan.strategy, CompactTrigger::Manual);
+            let (outcome, elapsed) = self
+                .generate_with_recovery(
                     session_id,
                     &request.model,
-                    &summary_instructions,
-                    &transcript,
+                    &request.system_prompt,
+                    &plan,
+                    &mut handle,
                 )
                 .await;
-            // PTL 两阶段恢复：先裁历史 tool_result 正文，再移出当前轮，上限 2 次。
-            for phase in [
-                RecoveryPhase::TrimToolResults,
-                RecoveryPhase::DropCurrentTurn,
-            ] {
-                if !matches!(outcome, Err(CompactError::PromptTooLong)) {
-                    break;
-                }
-                let Some((next_instructions, next_transcript)) = prompt::build_recovery_messages(
-                    &request.system_prompt,
-                    prompt_messages,
-                    marker,
-                    instructions.as_deref(),
-                    direction,
-                    phase,
-                ) else {
-                    break;
-                };
-                self.timing.record_step(
-                    &mut handle,
-                    match phase {
-                        RecoveryPhase::TrimToolResults => "ptl_recovery_trim_tool_results",
-                        RecoveryPhase::DropCurrentTurn => "ptl_recovery_drop_current_turn",
-                    },
-                    attempt_started.elapsed().as_millis() as u64,
-                    true,
-                );
-                summary_instructions = next_instructions;
-                transcript = next_transcript;
-                attempt_started = Instant::now();
-                outcome = self
-                    .summarize_once(
-                        session_id,
-                        &request.model,
-                        &summary_instructions,
-                        &transcript,
-                    )
-                    .await;
-            }
-            self.timing.record_step(
-                &mut handle,
-                "llm_summary",
-                attempt_started.elapsed().as_millis() as u64,
-                outcome.is_ok(),
-            );
+            self.timing
+                .record_step(&mut handle, "llm_summary", elapsed, outcome.is_ok());
             self.timing.end(handle);
-            match &outcome {
-                Ok(summary) => tracing::info!(
-                    target: LOG_TARGET,
-                    session_id = %session_id,
-                    summary_chars = summary.chars().count(),
-                    "compact_llm_summary_generated"
-                ),
-                Err(error) => tracing::warn!(
-                    target: LOG_TARGET,
-                    session_id = %session_id,
-                    error = ?error,
-                    "compact_llm_summary_failed"
-                ),
-            }
+            log_summary(session_id, &outcome);
             outcome
         })
+    }
+}
+
+fn recovery_step_name(phase: RecoveryPhase) -> &'static str {
+    match phase {
+        RecoveryPhase::TrimToolResults => "ptl_recovery_trim_tool_results",
+        RecoveryPhase::DropCurrentTurn => "ptl_recovery_drop_current_turn",
+    }
+}
+
+fn log_summary(session_id: &core_contracts::SessionId, outcome: &Result<String, CompactError>) {
+    match outcome {
+        Ok(summary) => tracing::info!(
+            target: LOG_TARGET,
+            session_id = %session_id,
+            summary_chars = summary.chars().count(),
+            "compact_llm_summary_generated"
+        ),
+        Err(error) => tracing::warn!(
+            target: LOG_TARGET,
+            session_id = %session_id,
+            error = ?error,
+            "compact_llm_summary_failed"
+        ),
     }
 }
 
