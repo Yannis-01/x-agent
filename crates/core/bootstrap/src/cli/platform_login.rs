@@ -1,33 +1,58 @@
-//! Mount the configured platform-login plugins for one CLI invocation.
+//! Register platform-login commands and mount their plugins on demand.
 
 use crate::{
-    platform_login::PlatformLoginExtension,
+    platform_login::{PlatformLoginExtension, take_extension},
     service::{
+        builtin_runtime::BuiltinRuntime,
         lock_data_dir,
         platform_login::{PlatformLoginMount, mount_platform_login, resolve_platform_login_policy},
     },
 };
+use cmdline_contracts::CommandGroupService;
 use codeagent_plugin_identity_and_credentials::{
     PlatformLoginCommandBinding, PlatformLoginCommandClient,
-    login_cli::{LoginCommandHost, LoginCommandMount, LoginMountOptions},
+    login_cli::{
+        LoginCommandHost, LoginCommandMount, LoginMountOptions, PLATFORM_LOGIN_GROUP_ID,
+        PlatformLoginCommandGroupPlugin, PlatformLoginCommands,
+    },
 };
 use configuration_and_feature_flags_contracts::config::PlatformLoginMode;
-use cordis_rs::Context;
+use cordis_rs::{Context, FiberState};
+use core_contracts::PluginId;
 use std::{
     fs::OpenOptions,
     io::{self, Read},
     path::Path,
     sync::Arc,
 };
+use tokio::sync::watch;
 
-pub(super) struct PlatformLoginHost {
-    extension: PlatformLoginExtension,
+pub(super) async fn register(
+    runtime: &mut BuiltinRuntime,
+    interruption: watch::Receiver<bool>,
+) -> io::Result<()> {
+    let id = PluginId::from(PLATFORM_LOGIN_GROUP_ID);
+    let host = PlatformLoginHost {
+        extension: take_extension(),
+    };
+    let backend = PlatformLoginCommands::new(host, interruption);
+    runtime
+        .mount(
+            id.clone(),
+            PlatformLoginCommandGroupPlugin,
+            Arc::new(CommandGroupService::new(backend)),
+        )
+        .await?;
+    if runtime.settled_state(&id).await? != Some(FiberState::Active) {
+        return Err(io::Error::other(
+            "platform login command group did not activate",
+        ));
+    }
+    Ok(())
 }
 
-impl PlatformLoginHost {
-    pub(super) fn new(extension: PlatformLoginExtension) -> Self {
-        Self { extension }
-    }
+struct PlatformLoginHost {
+    extension: PlatformLoginExtension,
 }
 
 impl LoginCommandHost for PlatformLoginHost {

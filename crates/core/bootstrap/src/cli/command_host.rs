@@ -3,26 +3,20 @@
 use std::{
     ffi::OsString,
     io::{self, Write},
-    sync::Arc,
     time::Duration,
 };
 
 use cli_framework::{CliConfig, CliPlugin, Output};
-use cmdline_contracts::{
-    AppExit, CmdlineArgs, CommandGroupService, CommandRegistry, ReadyController,
-};
+use cmdline_contracts::{AppExit, CmdlineArgs, CommandRegistry, ReadyController};
 use cmdline_host::{CmdlineHostConfig, CmdlineHostPlugin};
 use codeagent_plugin_cli_flag_commands::{
     FlagCommandGroupPlugin, FlagGroupConfig, PLUGIN_ID, PUBLIC_COMMAND_IDS,
 };
-use codeagent_plugin_identity_and_credentials::login_cli::{
-    PLATFORM_LOGIN_GROUP_ID, PlatformLoginCommandGroupPlugin, PlatformLoginCommands,
-};
 use cordis_rs::FiberState;
 use core_contracts::PluginId;
 
-use super::platform_login::PlatformLoginHost;
-use crate::{platform_login::take_extension, service::builtin_runtime::BuiltinRuntime};
+use super::platform_login;
+use crate::service::builtin_runtime::BuiltinRuntime;
 use tokio::sync::watch;
 
 const INTERRUPT_GRACE: Duration = Duration::from_secs(1);
@@ -102,21 +96,5 @@ async fn assemble(
     if runtime.settled_state(&id).await? != Some(FiberState::Active) {
         return Err(io::Error::other("CLI flag command group did not activate"));
     }
-    let id = PluginId::from(PLATFORM_LOGIN_GROUP_ID);
-    runtime
-        .mount(
-            id.clone(),
-            PlatformLoginCommandGroupPlugin,
-            Arc::new(CommandGroupService::new(PlatformLoginCommands::new(
-                PlatformLoginHost::new(take_extension()),
-                interruption,
-            ))),
-        )
-        .await?;
-    if runtime.settled_state(&id).await? != Some(FiberState::Active) {
-        return Err(io::Error::other(
-            "platform login command group did not activate",
-        ));
-    }
-    Ok(())
+    platform_login::register(runtime, interruption).await
 }
