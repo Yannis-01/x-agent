@@ -154,3 +154,53 @@ impl ToolExecutionDelegate for EmptyDelegates {
         })
     }
 }
+
+/// 未配置模型时的本地手测占位；按环境变量延迟模型请求，便于观察 abort 链路。
+#[derive(Clone, Copy, Default)]
+pub struct DelayedMockModel;
+
+impl ModelRequestDelegate for DelayedMockModel {
+    async fn execute_model_request(
+        &self,
+        _: ModelRequestInput,
+        cancel: CancellationToken,
+    ) -> Result<ModelRequestOutput, ModelRequestFailure> {
+        if cancel.is_cancelled() {
+            return Err(ModelRequestFailure::before_submit(
+                ModelRequestError::Cancelled,
+            ));
+        }
+        if let Some(delay) = mock_model_delay() {
+            tracing::info!(
+                target: "codeagent_observability",
+                delay_ms = delay.as_millis() as u64,
+                "mock model delay started"
+            );
+            tokio::select! {
+                _ = tokio::time::sleep(delay) => {}
+                _ = cancel.cancelled() => {
+                    tracing::info!(
+                        target: "codeagent_observability",
+                        "mock model delay cancelled"
+                    );
+                    return Err(ModelRequestFailure::before_submit(
+                        ModelRequestError::Cancelled,
+                    ));
+                }
+            }
+            tracing::info!(
+                target: "codeagent_observability",
+                "mock model delay ended"
+            );
+        }
+        Ok(ModelRequestOutput::default())
+    }
+}
+
+fn mock_model_delay() -> Option<std::time::Duration> {
+    std::env::var("CODEAGENT_MOCK_MODEL_DELAY_MS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|millis| *millis > 0)
+        .map(std::time::Duration::from_millis)
+}

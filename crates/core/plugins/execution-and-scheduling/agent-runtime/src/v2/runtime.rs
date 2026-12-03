@@ -339,7 +339,23 @@ where
     }
     /// 请求中断会话当前活动的 Run，保留队列中的独立输入。
     pub async fn abort(&self, id: &SessionId) -> Result<AbortReceipt, AgentError> {
-        self.get(id).ok_or(AgentError::NotFound)?.abort().await
+        let Some(handle) = self.get(id) else {
+            tracing::info!(
+                target: "codeagent_observability",
+                session_id = ?id,
+                "runtime abort found no instance"
+            );
+            return Err(AgentError::NotFound);
+        };
+        let receipt = handle.abort().await?;
+        tracing::info!(
+            target: "codeagent_observability",
+            session_id = ?id,
+            disposition = ?receipt.disposition,
+            run_id = ?receipt.run_id,
+            "runtime abort returned receipt"
+        );
+        Ok(receipt)
     }
     /// 撤销尚未发布的创建，或关闭已发布实例并等待 worker 退出。
     pub async fn dispose(&self, id: &SessionId) -> Result<(), AgentError> {

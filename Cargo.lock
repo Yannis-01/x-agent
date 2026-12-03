@@ -821,7 +821,8 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
- "tool-execution-contracts",
+"tool-execution-contracts",
+ "tracing",
 ]
 
 [[package]]
