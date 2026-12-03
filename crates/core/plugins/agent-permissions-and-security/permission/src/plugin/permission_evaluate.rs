@@ -1,5 +1,5 @@
-//! 权限插件装配：发布会话权限服务、规则检查项和六种内置模式；waterfall 事件接入待确认。
-use crate::contracts::permission::{PermissionMode, PermissionPolicy};
+//! 权限插件装配：发布会话权限服务、规则检查项和六种内置模式，并监听工具执行前事件做权限判断。
+use crate::contracts::permission::{ManageSessionPermissionMode, PermissionMode, PermissionPolicy};
 use crate::contracts::permission_rules::RuleManagement;
 use crate::contracts::services::permission::ListAvailablePermissionModesService;
 use crate::contracts::services::permission::events::{
@@ -44,7 +44,7 @@ use cordis_plugin_sdk::{
 use std::{convert::Infallible, sync::Arc};
 use tool_execution_contracts::services::tool_runtime::{ToolBeforeEvent, ToolBeforeRequest};
 
-/// 独立权限插件；当前发布会话权限服务、规则检查项和内置模式，事件入口尚未接入。
+/// 独立权限插件：发布会话权限服务、规则检查项和内置模式，事件入口是工具运行时的 tool.execute.before。
 pub struct PermissionEvaluatePlugin;
 impl Plugin for PermissionEvaluatePlugin {
     type Config = PermissionConfig;
@@ -178,7 +178,7 @@ impl Plugin for PermissionEvaluatePlugin {
             })),
         );
         let session_records = sessions.clone();
-        let session_records_for_modes = sessions.clone();
+        let shared_sessions = sessions.clone();
         ctx.provide(Arc::new(SessionPermissionModeService::new(sessions)))
             .map_err(std::io::Error::other)?;
         // 2. 规则：作为一个可选检查项接入，启动时加载内置规则和配置里的规则。
@@ -266,7 +266,7 @@ impl Plugin for PermissionEvaluatePlugin {
         // 可用权限模式查询接口。
         ctx.provide(Arc::new(ListAvailablePermissionModesService::new(
             Arc::new(ListAvailablePermissionModesImpl::new(
-                session_records_for_modes.clone(),
+                shared_sessions.clone(),
                 modes_for_modes.clone(),
             )),
         )))
@@ -291,7 +291,7 @@ impl Plugin for PermissionEvaluatePlugin {
                 let session_records = session_records.clone();
                 async move {
                     let _ = session_records
-                        .remove_session_permission_modes(&payload.session_id.to_string())
+                        .remove_session_permission_modes(payload.session_id.to_string())
                         .await;
                     Ok::<(), CallbackError>(())
                 }
@@ -299,19 +299,16 @@ impl Plugin for PermissionEvaluatePlugin {
             .options(ListenerOptions::global()),
         )
         .map_err(std::io::Error::other)?;
-        // TODO(plan 模式工具)：设计稿 14-plan-mode-tools 的 EnterPlanMode / ExitPlanMode 两个工具由权限模块实现，
-        // 但要注册到工具模块的工具目录；工具模块的注册通道确认后再实现，模式切换本身已由会话权限模式服务提供。
+        // plan 模式的两个工具 EnterPlanMode / ExitPlanMode 已在 plan_mode_tools 里实现，不需要审批；
+        // TODO(plan 模式工具)：等工具运行时发布工具注册服务后，在这里用同一个会话权限状态对象注册它们。
         // 监听工具运行时的 tool.execute.before：每次工具调用执行前做一次权限判断。
         // 判断为允许或拒绝时直接给出结论；判断为询问时交给工具运行时发起 tool.execute.ask，
         // 由审批插件等待用户回复。
         let engine = Arc::new(EvaluatePermission::new(
             Arc::new(CordisGetPermissionMode(ctx.context().clone())),
             Arc::new(CordisGetPermissionCheckRules(ctx.context().clone())),
-            Arc::new(crate::permission_evaluate::cordis_session_permission_mode::CordisManageSessionPermissionMode(
-                ctx.context()
-                    .get::<SessionPermissionModeService>()
-                    .map_err(std::io::Error::other)?,
-            )),
+            // 权限判断、可用模式查询和对外服务使用同一个会话权限状态对象。
+            shared_sessions.clone(),
             config.clone(),
         ));
         ctx.on::<ToolBeforeEvent>(

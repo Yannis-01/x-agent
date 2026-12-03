@@ -56,15 +56,6 @@ pub enum RuleChange {
     Remove(String),
 }
 
-/// Replayable business grant receipt.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct RuleGrantReceipt {
-    /// Accepted command.
-    pub command_key: String,
-    /// Resulting data revision.
-    pub revision: u64,
-}
-
 /// Data committed atomically by a rule backend.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct RuleSetView {
@@ -72,8 +63,6 @@ pub struct RuleSetView {
     pub revision: u64,
     /// Active business rules.
     pub rules: Vec<RuleSpec>,
-    /// Grant command fingerprints and historical receipts.
-    pub grants: Vec<(String, Vec<RuleSpec>, RuleGrantReceipt)>,
 }
 
 /// Algorithm identity and supported compiled representation.

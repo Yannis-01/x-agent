@@ -20,10 +20,9 @@ impl Service for SessionPermissionModeService {
 impl ManageSessionPermissionMode for SessionPermissionModeService {
     fn set_session_permission_mode(
         &self,
-        scope: EvaluationScope,
-        mode: Option<String>,
+        command: ModeSelection,
     ) -> PermissionFuture<'_, SessionSnapshot> {
-        self.0.set_session_permission_mode(scope, mode)
+        self.0.set_session_permission_mode(command)
     }
     fn get_session_permission_mode(
         &self,
@@ -37,17 +36,7 @@ impl ManageSessionPermissionMode for SessionPermissionModeService {
     ) -> PermissionFuture<'_, SessionSnapshot> {
         self.0.restore_session_permission_mode(scope)
     }
-    fn compare_and_set_session_permission_mode(
-        &self,
-        scope: EvaluationScope,
-        revision: u64,
-        mode: String,
-        key: String,
-    ) -> PermissionFuture<'_, ModeSelectionReceipt> {
-        self.0
-            .compare_and_set_session_permission_mode(scope, revision, mode, key)
-    }
-    fn remove_session_permission_mode(&self, scope: EvaluationScope) -> PermissionFuture<'_, ()> {
-        self.0.remove_session_permission_mode(scope)
+    fn remove_session_permission_modes(&self, session_id: String) -> PermissionFuture<'_, ()> {
+        self.0.remove_session_permission_modes(session_id)
     }
 }

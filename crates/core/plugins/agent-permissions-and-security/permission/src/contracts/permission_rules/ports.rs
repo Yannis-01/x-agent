@@ -2,7 +2,7 @@ use super::*;
 use crate::contracts::permission::{Evaluation, PermissionFuture};
 use std::sync::Arc;
 
-/// Whole-set rule data operations.
+/// 整套规则数据的读取和修改，按作用域区分。
 pub trait RuleManagement: Send + Sync {
     /// Read current data.
     fn get_permission_rules(&self, scope: RuleScope) -> PermissionFuture<'_, RuleSetView>;
@@ -19,21 +19,13 @@ pub trait RuleManagement: Send + Sync {
         scope: RuleScope,
         expected_revision: u64,
     ) -> PermissionFuture<'_, u64>;
-    /// Commit an idempotent authorization without restoring deleted grants on retry.
-    fn grant_permission_rules(
-        &self,
-        scope: RuleScope,
-        command_key: String,
-        expected_revision: u64,
-        rules: Vec<RuleSpec>,
-    ) -> PermissionFuture<'_, RuleGrantReceipt>;
 }
 
 /// Replaceable atomic business backend.
 pub trait RuleStore: Send + Sync {
     /// Read a complete persisted revision.
     fn load(&self, scope: RuleScope) -> PermissionFuture<'_, RuleSetView>;
-    /// Compare revision and commit rules with grant receipts atomically.
+    /// Compare revision and commit rules atomically.
     fn commit(
         &self,
         scope: RuleScope,

@@ -27,7 +27,7 @@
 | 1 | [plugin/permission_evaluate.rs](../crates/core/plugins/agent-permissions-and-security/permission/src/plugin/permission_evaluate.rs) | apply 当前创建了什么服务；中文 TODO 明确哪些还没有接上。 |
 | 2 | [permission_evaluate/evaluate_permission.rs](../crates/core/plugins/agent-permissions-and-security/permission/src/permission_evaluate/evaluate_permission.rs) | evaluate_permission 如何组织一次权限判断。 |
 | 3 | [permission_evaluate/session_permission_mode.rs](../crates/core/plugins/agent-permissions-and-security/permission/src/permission_evaluate/session_permission_mode.rs) | get_session_permission_mode 从本插件自己的状态表读取什么。 |
-| 4 | [permission_evaluate/get_permission_check_rules.rs](../crates/core/plugins/agent-permissions-and-security/permission/src/permission_evaluate/get_permission_check_rules.rs) | 如何取得本次检查规则并准备数据；没有规则时返回空列表。 |
+| 4 | [permission_evaluate/get_permission_check_rules.rs](../crates/core/plugins/agent-permissions-and-security/permission/src/permission_evaluate/get_permission_check_rules.rs) | 如何取得本次要执行的检查项并确认必需项存在；没有检查项时返回空列表。 |
 | 5 | [permission_evaluate/check_permission_path_safety.rs](../crates/core/plugins/agent-permissions-and-security/permission/src/permission_evaluate/check_permission_path_safety.rs) | 模式判断放行后，路径安全检查在什么情况下把结果改为拒绝或询问。 |
 | 6 | [permission_mode.rs](../crates/core/plugins/agent-permissions-and-security/permission/src/contracts/permission/permission_mode.rs) | 具体权限模式需要实现哪些方法；六种内置模式在插件的 `src/permission_modes/` 下。 |
 | 7 | [permission_rules/evaluate_permission_rules.rs](../crates/core/plugins/agent-permissions-and-security/permission/src/permission_rules/evaluate_permission_rules.rs) → [permission_rules/manage_permission_rules.rs](../crates/core/plugins/agent-permissions-and-security/permission/src/permission_rules/manage_permission_rules.rs) | 可选规则如何参与判断、如何更新数据。 |
@@ -85,10 +85,15 @@ sessionId（实际键是 subject + workspace + session）
 
 | 方法 | 作用 |
 |---|---|
-| `set_session_permission_mode(scope, Some(mode))` | 有记录就切换，没有记录就直接建立 |
-| `set_session_permission_mode(scope, None)` / `get_session_permission_mode` | 有记录原样返回；没有记录时读取默认模式建立记录 |
-| `restore_session_permission_mode` | 退出 plan 并恢复进入前的模式；没有记录时用 default |
-| `remove_session_permission_mode` | 会话销毁时删除记录 |
+| `get_session_permission_mode(scope)` | 有记录原样返回；没有记录时读取已保存的或默认的模式并建立记录 |
+| `set_session_permission_mode(ModeSelection::new(scope, mode))` | 有记录就切换，没有记录就以目标模式建立 |
+| `set_session_permission_mode(ModeSelection::guarded(scope, mode, revision, command_key))` | 带版本检查的切换：记录必须存在且版本一致，同一命令重复提交返回第一次的结果；用于“始终允许”切换模式 |
+| `restore_session_permission_mode(scope)` | 退出 plan 并恢复进入前的模式；没有记录时用 default |
+| `remove_session_permission_modes(session_id)` | 会话销毁时删除该会话的全部记录 |
+
+切换统一通过 `ModeSelection` 表达：不带版本检查时直接切换，带 `ModeSelectionGuard` 时先检查版本并按命令标识去重。
+
+plan 模式的两个工具 `EnterPlanMode` 和 `ExitPlanMode` 由权限插件提供（`permission_evaluate/plan_mode_tools.rs`）：进入时把调用方所在的会话切换到 plan 模式，退出时恢复进入前的模式。会话取自工具运行时的调用上下文。这两个工具执行前不经过权限判断，也不需要审批；工具运行时提供注册服务后，由插件装配时注册。
 
 查询和更新的顺序：
 
@@ -108,7 +113,7 @@ sessionId（实际键是 subject + workspace + session）
 
 ```text
 evaluate_permission
-  → PermissionPolicy / PolicySnapshot（可选检查项的统一接口）
+  → PermissionPolicy（可选检查项的统一接口）
       → EvaluatePermissionRules（规则检查项，判断时取齐三层规则）
           → ManagePermissionRules（规则数据、版本和有序判断）
               → RuleStore（存储）
@@ -143,8 +148,6 @@ evaluate_permission
 | permission.rules.add 新增规则 | 权限 | `EditPermissionRulesService::add_permission_rule` | 已实现 |
 | permission.rules.delete 删除规则 | 权限 | `EditPermissionRulesService::delete_permission_rule` | 已实现 |
 | permission.explain 审批风险解释 | 审批 | `ExplainPermission` | 未实现，依赖模型服务的调用方式 |
-| query_session_permission_mode 查询会话模式 | 权限 | `SessionPermissionModeService::query_session_permission_mode` | 已实现 |
-| switch_session_permission_mode 切换会话模式 | 权限 | `SessionPermissionModeService::switch_session_permission_mode` | 已实现 |
 
 几条需要知道的行为：
 
@@ -236,7 +239,7 @@ evaluate_permission
 
 工具运行时的询问由 `handle_tool_execute_ask.rs` 里的 `HandleToolExecuteAsk` 处理：收到询问后创建审批请求并等待用户回复，再把结果映射为允许、拒绝、取消或不可用；同一次工具调用的重复询问共用一个审批请求。路由判断是同步的，不产生交互。工具模块的 `ToolAskHandlerPlugin` 还没有合并进本分支，合并后再把它的输入转换成 `ToolExecuteAskRequest` 并完成挂载（见代码中的中文 TODO）。
 
-“始终允许”有三种效果：`RuleGrantEffect` 写入内存规则、`SessionModeGrantEffect` 切换会话模式、`SettingsRuleGrantEffect` 把规则写入配置文件。第三种通过 `PermissionSettingsWriter` 接入，配置模块的写入方法提供之前记为“未生效”，本次批准仍然有效。三种效果由审批插件在启动时注册（`ApprovalConfig.register_builtin_effects`）。
+“始终允许”有两种效果：`SettingsRuleGrantEffect` 把规则写入配置文件并立即刷新内存里的规则，`SessionModeGrantEffect` 切换会话模式。前者通过权限插件的规则编辑服务 `EditPermissionRulesService` 完成，同一次调用里先写配置再刷新内存；规则编辑服务没有接入时记为“未生效”，本次批准仍然有效。两种效果由审批插件在启动时注册（`ApprovalConfig.register_builtin_effects`）。
 
 实际对外入口是 [PermissionApprovalService](../crates/core/plugins/agent-permissions-and-security/permission-approval/src/contracts/services/permission_approval/service.rs)，接口定义是 [ManagePermissionApproval](../crates/core/plugins/agent-permissions-and-security/permission-approval/src/contracts/permission_approval/ports.rs)。创建询问和回复审批是两个不同操作。
 
@@ -260,7 +263,7 @@ create_permission_ask.rs 是内部实现，外部仍通过服务方法进入。�
 
 用户选 Once，只批准这次请求；选 Reject，拒绝这次请求；选 Always，还会请求一个已提供的长期授权计划。**“审批已接受”和“长期授权已生效”是两个事实**：实际效果可以是 Applied、NotApplied 或 OutcomeUnknown，不能只看 Approved。
 
-具体授权动作放在 permission_approval_effects：RuleGrantEffect 添加计划中的授权规则；SessionModeGrantEffect 按计划和版本切换会话模式。审批核心不直接写规则或切模式。详细状态和等待语义见[独立审批说明](approval-plugin.md)。
+具体授权动作放在 permission_approval_effects：SettingsRuleGrantEffect 通过规则编辑服务写入计划中的授权规则；SessionModeGrantEffect 按计划和版本切换会话模式。审批核心不直接写规则或切模式。详细状态和等待语义见[独立审批说明](approval-plugin.md)。
 
 ## 对外通知事件
 
@@ -289,7 +292,7 @@ create_permission_ask.rs 是内部实现，外部仍通过服务方法进入。�
 | 一种具体 permission mode | 实现 PermissionMode 的 descriptor、is_available、evaluate、on_enter、on_exit | 在提供方 apply 中调用 provide_mode，再为会话选择该模式。 |
 | 一条现有算法的 permission rules | 构造 RuleSpec 数据 | 调用 RuleManagementService.update_permission_rules。 |
 | 一种新规则匹配算法 | 实现 RuleMatcher 的 descriptor、compile、evaluate | 调用 provide_matcher，由规则通过 matcher_id 引用。 |
-| 一种额外检查 | 实现 PermissionPolicy 和 PolicySnapshot | 调用 provide_policy，判断主流程按统一接口消费。 |
+| 一种额外检查 | 实现 PermissionPolicy | 调用 provide_policy，判断主流程按统一接口消费。 |
 | 一种 Always 授权动作 | 实现 ApprovalEffectHandler 的 descriptor、validate、apply | 调用 provide_effect，创建询问时提供对应计划。 |
 | 一种审批存储后端 | 实现 ApprovalStoreFactory、ApprovalStore 和观察语义 | 通过 ApprovalConfig.store_factory 注入，必须保留原子性和重试语义。 |
 
@@ -338,7 +341,6 @@ create_permission_ask.rs 是内部实现，外部仍通过服务方法进入。�
 | 文件 | 作用 |
 |---|---|
 | [permission_approval_effects/mod.rs](../crates/core/plugins/agent-permissions-and-security/permission-approval/src/permission_approval_effects/mod.rs) | 导出两个可选授权桥接，并检查计划中的会话范围、版本等共同字段。 |
-| [permission_approval_effects/rule_grant.rs](../crates/core/plugins/agent-permissions-and-security/permission-approval/src/permission_approval_effects/rule_grant.rs) | RuleGrantEffect：按已确认计划添加 Allow 规则，重放使用原回执，避免恢复用户后来删除的授权。 |
 | [permission_approval_effects/mode_grant.rs](../crates/core/plugins/agent-permissions-and-security/permission-approval/src/permission_approval_effects/mode_grant.rs) | SessionModeGrantEffect：按计划和会话版本切换模式，冲突时不覆盖用户的新选择。 |
 
 ### 插件装配和对外导出
@@ -359,7 +361,7 @@ create_permission_ask.rs 是内部实现，外部仍通过服务方法进入。�
 | [permission/mod.rs](../crates/core/plugins/agent-permissions-and-security/permission/src/contracts/permission/mod.rs) | 权限领域入口 |
 | [permission/model.rs](../crates/core/plugins/agent-permissions-and-security/permission/src/contracts/permission/model.rs) | 内部调用资料 FrozenToolCall、scope、判断意见、三态结果和错误；真实事件字段映射标有 TODO。 |
 | [permission/permission_mode.rs](../crates/core/plugins/agent-permissions-and-security/permission/src/contracts/permission/permission_mode.rs) | PermissionMode 接口、模式标识/状态格式和 GetPermissionMode 查询接口；具体模式算法尚未填入。 |
-| [permission/policy.rs](../crates/core/plugins/agent-permissions-and-security/permission/src/contracts/permission/policy.rs) | PermissionPolicy / PolicySnapshot / GetPermissionCheckRules：定义可选检查项及本次固定数据的接口。 |
+| [permission/policy.rs](../crates/core/plugins/agent-permissions-and-security/permission/src/contracts/permission/policy.rs) | PermissionPolicy / GetPermissionCheckRules：定义可选检查项及查询数据的接口。 |
 | [permission/session_permission_mode.rs](../crates/core/plugins/agent-permissions-and-security/permission/src/contracts/permission/session_permission_mode.rs) | ManageSessionPermissionMode 接口，以及会话模式状态、版本和切换回执的数据类型。 |
 | [permission_rules/mod.rs](../crates/core/plugins/agent-permissions-and-security/permission/src/contracts/permission_rules/mod.rs) | 规则独立领域入口 |
 | [permission_rules/model.rs](../crates/core/plugins/agent-permissions-and-security/permission/src/contracts/permission_rules/model.rs) | 规则数据、批量变更、编译结果、整套规则版本和授权写入回执。 |

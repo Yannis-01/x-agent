@@ -238,6 +238,9 @@ version = "0.17"
 [ "dependencies"."codeagent-plugin-permission" ]
 "path" = "../plugins/agent-permissions-and-security/permission"
 
+[ "dependencies"."codeagent-plugin-permission-approval" ]
+"path" = "../plugins/agent-permissions-and-security/permission-approval"
+
 [ "dependencies"."codeagent-plugin-cli-integration" ]
 "path" = "../plugins/interfaces-and-services/cli-integration"
 

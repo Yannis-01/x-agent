@@ -38,38 +38,16 @@ struct CallablePolicy {
     service: ServiceRef<PolicyContributionService>,
     descriptor: PolicyDescriptor,
 }
-struct CallableSnapshot {
-    service: ServiceRef<PolicyContributionService>,
-    inner: Arc<dyn PolicySnapshot>,
-}
 impl PermissionPolicy for CallablePolicy {
     fn descriptor(&self) -> PolicyDescriptor {
         self.descriptor.clone()
     }
-    fn snapshot<'a>(
-        &'a self,
-        scope: &'a EvaluationScope,
-    ) -> PermissionFuture<'a, Arc<dyn PolicySnapshot>> {
-        Box::pin(async move {
-            let inner = self
-                .service
-                .call_async(|s, _| async move { s.0.snapshot(scope).await })
-                .await
-                .map_err(|_| permission_extension_error(&self.descriptor.policy_id))??;
-            Ok(Arc::new(CallableSnapshot {
-                service: self.service.clone(),
-                inner,
-            }) as Arc<dyn PolicySnapshot>)
-        })
-    }
-}
-impl PolicySnapshot for CallableSnapshot {
     fn evaluate<'a>(&'a self, eval: &'a Evaluation) -> PermissionFuture<'a, VoteWithReason> {
         Box::pin(async move {
             self.service
-                .call_async(|_, _| async move { self.inner.evaluate(eval).await })
+                .call_async(|s, _| async move { s.0.evaluate(eval).await })
                 .await
-                .map_err(|e| permission_extension_error(&e.to_string()))?
+                .map_err(|_| permission_extension_error(&self.descriptor.policy_id))?
         })
     }
 }

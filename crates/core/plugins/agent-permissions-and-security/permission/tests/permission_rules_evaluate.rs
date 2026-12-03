@@ -112,9 +112,9 @@ async fn vote(
     repository: &Arc<ManagePermissionRules>,
     eval: &Evaluation,
 ) -> Result<VoteWithReason, PermissionError> {
-    let policy = EvaluatePermissionRules::new(repository.clone());
-    let snapshot = policy.snapshot(&eval.request.scope).await?;
-    snapshot.evaluate(eval).await
+    EvaluatePermissionRules::new(repository.clone())
+        .evaluate(eval)
+        .await
 }
 
 /// SDV for the rule evaluation order.

@@ -1669,6 +1669,7 @@ dependencies = [
  "codeagent-plugin-model-selection",
  "codeagent-plugin-observability-service",
  "codeagent-plugin-permission",
+ "codeagent-plugin-permission-approval",
  "codeagent-plugin-plugin-framework",
  "codeagent-plugin-runtime-diagnostics",
  "codeagent-plugin-sandbox-isolation",

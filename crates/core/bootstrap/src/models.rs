@@ -88,6 +88,9 @@ pub struct ServerState {
     verified_events: Option<Arc<crate::events::EventReadService>>,
     turn_lifecycle: Option<Arc<crate::persistence::TurnLifecycleService>>,
     runtime_approval: Option<Arc<crate::approval::store::RuntimeApprovalService>>,
+    // SDK 权限接口使用的两个服务：审批插件和权限插件的规则编辑服务。
+    permission_approval: Option<Arc<crate::permission_http::ApprovalService>>,
+    rule_editor: Option<Arc<crate::permission_http::RuleEditor>>,
     notification_inbox: Option<Arc<crate::notifications::NotificationService>>,
     effect_ledger: Option<Arc<crate::side_effects::EffectLedgerService>>,
     session_creator: Option<Arc<crate::sessions::SessionCreateService>>,
@@ -139,6 +142,8 @@ impl ServerState {
             verified_events: None,
             turn_lifecycle: None,
             runtime_approval: None,
+            permission_approval: None,
+            rule_editor: None,
             notification_inbox: None,
             effect_ledger: None,
             session_creator: None,
@@ -298,6 +303,25 @@ impl ServerState {
             }),
             None => None,
         }
+    }
+
+    pub(crate) fn permission_approval(
+        &self,
+    ) -> Option<&Arc<crate::permission_http::ApprovalService>> {
+        self.permission_approval.as_ref()
+    }
+
+    pub(crate) fn rule_editor(&self) -> Option<&Arc<crate::permission_http::RuleEditor>> {
+        self.rule_editor.as_ref()
+    }
+
+    pub(crate) fn bind_permission_services(
+        &mut self,
+        approval: Arc<crate::permission_http::ApprovalService>,
+        rules: Option<Arc<crate::permission_http::RuleEditor>>,
+    ) {
+        self.permission_approval = Some(approval);
+        self.rule_editor = rules;
     }
 
     pub(crate) fn bind_runtime_approval(

@@ -126,9 +126,6 @@ pub struct ApprovalConfig {
     pub events: Option<Arc<dyn ApprovalEventSink>>,
     /// Cordis-owned maintenance frequency.
     pub tick_interval: Duration,
-    /// 把允许规则写入配置文件的入口；挂载了配置模块时，由插件装配提供基于其写入服务的实现。
-    pub settings_writer:
-        Option<Arc<dyn crate::permission_approval_effects::PermissionSettingsWriter>>,
     /// 是否由本插件注册“始终允许”的三种授权处理器。
     pub register_builtin_effects: bool,
     /// 读取审批等待超时的配置入口；默认超时未单独设置时，使用配置里的 permissionWaitTimeoutMs。
@@ -145,7 +142,6 @@ impl Default for ApprovalConfig {
             store_factory: None,
             events: None,
             tick_interval: Duration::from_millis(100),
-            settings_writer: None,
             register_builtin_effects: true,
             settings_reader: None,
         }

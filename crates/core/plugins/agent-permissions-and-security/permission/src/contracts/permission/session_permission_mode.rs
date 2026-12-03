@@ -40,92 +40,76 @@ pub struct SessionSnapshot {
     pub session_paths: SessionPaths,
 }
 
-/// Stable receipt for a versioned selection command.
+/// 带版本检查的切换条件。
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ModeSelectionReceipt {
-    /// Accepted command.
+pub struct ModeSelectionGuard {
+    /// 调用方上次看到的版本号；记录的当前版本与它不同时拒绝切换。
+    pub expected_revision: u64,
+    /// 这条切换命令的唯一标识；同一标识重复提交时返回第一次切换后的状态。
     pub command_key: String,
-    /// Resulting version.
-    pub revision: u64,
-    /// Accepted target.
-    pub mode_id: String,
+}
+
+/// 一次切换会话权限模式的命令。
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ModeSelection {
+    /// 目标会话的作用域。
+    pub scope: EvaluationScope,
+    /// 目标模式 ID。
+    pub mode: String,
+    /// 版本检查；为 None 时直接切换。
+    pub guard: Option<ModeSelectionGuard>,
+}
+
+impl ModeSelection {
+    /// 直接切换：有记录就切换，没有记录就以目标模式建立记录。
+    pub fn new(scope: EvaluationScope, mode: impl Into<String>) -> Self {
+        Self {
+            scope,
+            mode: mode.into(),
+            guard: None,
+        }
+    }
+
+    /// 带版本检查的切换：记录必须已经存在且版本一致，同一命令重复提交返回第一次的结果。
+    pub fn guarded(
+        scope: EvaluationScope,
+        mode: impl Into<String>,
+        expected_revision: u64,
+        command_key: impl Into<String>,
+    ) -> Self {
+        Self {
+            scope,
+            mode: mode.into(),
+            guard: Some(ModeSelectionGuard {
+                expected_revision,
+                command_key: command_key.into(),
+            }),
+        }
+    }
 }
 
 /// 会话权限模式的内存管理接口（Rust trait），实现是权限插件中的 SessionPermissionMode。
-/// 记录按 scope 区分，其中 scope.session 就是 sessionId。所有操作只修改内存，不读写配置文件。
+/// 记录按 scope 区分，其中 scope.session 就是用于查找的 sessionId。所有操作只修改内存，不读写配置文件；
+/// 模式切换后会同步写入会话元数据。
 pub trait ManageSessionPermissionMode: Send + Sync {
-    /// 新增或修改会话权限状态，并返回提交后的完整状态。
-    /// 传入 Some(模式 ID) 时以它为目标：没有记录就直接建立，有记录就切换过去。
-    /// 传入 None 时：有记录则原样返回；没有记录则读取配置里的默认模式建立记录，未配置或读取失败时使用 default。
-    fn set_session_permission_mode(
-        &self,
-        scope: EvaluationScope,
-        mode: Option<String>,
-    ) -> PermissionFuture<'_, SessionSnapshot>;
-    /// 查询会话权限状态；没有记录时按未传模式的规则建立记录。
+    /// 查询会话权限状态；没有记录时读取已保存的模式，没有保存值时使用默认模式，并建立记录。
     fn get_session_permission_mode(
         &self,
         scope: EvaluationScope,
     ) -> PermissionFuture<'_, SessionSnapshot>;
+
+    /// 按 `ModeSelection` 切换会话权限模式，返回切换后的完整状态。
+    fn set_session_permission_mode(
+        &self,
+        command: ModeSelection,
+    ) -> PermissionFuture<'_, SessionSnapshot>;
+
     /// 退出 plan 并恢复进入前的模式；没有记录时使用 default。
     fn restore_session_permission_mode(
         &self,
         scope: EvaluationScope,
     ) -> PermissionFuture<'_, SessionSnapshot>;
-    /// 清理该会话在权限模块中的状态；没有记录时也返回成功。
-    fn remove_session_permission_mode(&self, scope: EvaluationScope) -> PermissionFuture<'_, ()>;
-    /// 检查权限状态版本后切换模式，并保存可重放的命令回执。要求记录已经存在。
-    fn compare_and_set_session_permission_mode(
-        &self,
-        scope: EvaluationScope,
-        expected_revision: u64,
-        mode: String,
-        command_key: String,
-    ) -> PermissionFuture<'_, ModeSelectionReceipt>;
 
-    /// SDK 接口 query_session_permission_mode：只按会话 ID 查询当前生效的权限模式。
-    /// 默认实现用会话 ID 建立一个范围再查询；实现方可以覆盖它，以便找到调用方已经建立的会话记录。
-    fn query_session_permission_mode(&self, session_id: &str) -> PermissionFuture<'_, String> {
-        // 先复制会话 ID，异步块不借用入参。
-        let session_id = session_id.to_owned();
-        Box::pin(async move {
-            let scope = EvaluationScope {
-                subject: "*".into(),
-                workspace: None,
-                session: session_id.to_owned(),
-            };
-            Ok(self
-                .get_session_permission_mode(scope)
-                .await?
-                .binding
-                .mode_id)
-        })
-    }
-    /// SDK 接口 switch_session_permission_mode：按会话 ID 切换权限模式，返回实际生效的模式。
-    /// 门控不通过时返回原来的模式，不返回错误。
-    fn switch_session_permission_mode<'a>(
-        &'a self,
-        session_id: &'a str,
-        new_mode: &'a str,
-    ) -> PermissionFuture<'a, String> {
-        Box::pin(async move {
-            let scope = EvaluationScope {
-                subject: "*".into(),
-                workspace: None,
-                session: session_id.to_owned(),
-            };
-            match self
-                .set_session_permission_mode(scope.clone(), Some(new_mode.to_owned()))
-                .await
-            {
-                Ok(snapshot) => Ok(snapshot.binding.mode_id),
-                Err(PermissionError::ModeUnavailable(_)) => Ok(self
-                    .get_session_permission_mode(scope)
-                    .await?
-                    .binding
-                    .mode_id),
-                Err(error) => Err(error),
-            }
-        })
-    }
+    /// 会话结束时删除该会话的全部权限记录；没有记录时也返回成功。
+    fn remove_session_permission_modes(&self, session_id: String) -> PermissionFuture<'_, ()>;
 }
