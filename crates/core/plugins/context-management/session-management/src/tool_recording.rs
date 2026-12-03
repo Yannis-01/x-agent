@@ -98,6 +98,25 @@ pub struct ToolResultRecord {
     pub outcome: RecordedToolOutcome,
 }
 impl ToolResultRecord {
+    /// Rejects outcome payloads that could never have come from a real result.
+    pub fn validate(&self) -> Result<(), ToolRecordingError> {
+        match &self.outcome {
+            RecordedToolOutcome::Denied { reason, code } => {
+                if reason.trim().is_empty()
+                    || code.as_ref().is_some_and(|code| code.trim().is_empty())
+                {
+                    return Err(ToolRecordingError::Invalid);
+                }
+            }
+            RecordedToolOutcome::Error { code, detail } => {
+                if code.trim().is_empty() || detail.trim().is_empty() {
+                    return Err(ToolRecordingError::Invalid);
+                }
+            }
+            RecordedToolOutcome::Completed { .. } => {}
+        }
+        Ok(())
+    }
     /// Copies data after the coordinator verifies original call and opaque caller.
     pub fn from_result(result: &ToolInvocationResult) -> Self {
         use tool_execution_contracts::ToolRuntimeError as E;

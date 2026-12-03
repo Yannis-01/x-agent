@@ -154,3 +154,42 @@ fn invalid_position_is_rejected_before_any_write() {
         Err(ToolRecordingError::Invalid)
     );
 }
+#[test]
+fn blank_denial_reason_is_rejected_before_any_write() {
+    let store = store_with_running_turn();
+    let call = call(3, serde_json::json!({"n": 1}));
+    store.record_tool_call(&call).unwrap();
+    let mut blank = result(RecordedToolExecution::Returned);
+    blank.outcome = RecordedToolOutcome::Denied {
+        reason: "  ".into(),
+        code: None,
+    };
+    assert_eq!(
+        store.record_tool_result(&call, &blank),
+        Err(ToolRecordingError::Invalid)
+    );
+    assert_eq!(
+        store
+            .read_tool_record(&call.position)
+            .unwrap()
+            .unwrap()
+            .result,
+        None
+    );
+}
+
+#[test]
+fn blank_error_code_is_rejected_before_any_write() {
+    let store = store_with_running_turn();
+    let call = call(4, serde_json::json!({"n": 1}));
+    store.record_tool_call(&call).unwrap();
+    let mut blank = result(RecordedToolExecution::Returned);
+    blank.outcome = RecordedToolOutcome::Error {
+        code: String::new(),
+        detail: "boom".into(),
+    };
+    assert_eq!(
+        store.record_tool_result(&call, &blank),
+        Err(ToolRecordingError::Invalid)
+    );
+}

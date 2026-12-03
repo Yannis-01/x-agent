@@ -139,6 +139,7 @@ impl ToolRecordingStore for SqliteStore {
         result: &ToolResultRecord,
     ) -> Result<(), ToolRecordingError> {
         call.validate()?;
+        result.validate()?;
         self.with_durable_immediate_write_transaction(|tx| {
             let Some(existing) = read(tx,&call.position)? else { return Err(conflict()); };
             if existing.call != *call { return Err(conflict()); }
@@ -149,11 +150,13 @@ impl ToolRecordingStore for SqliteStore {
                 RecordedToolExecution::Unknown => "OutcomeUnknown",
             };
             message(tx,call,"result","tool_result",&encoded(result)?)?;
-            tx.execute("UPDATE invocations SET phase='Completed',side_effect_state=?2,completed_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE invocation_id=?1 AND kind='ToolRuntime'",
+            let changed = tx.execute("UPDATE invocations SET phase='Completed',side_effect_state=?2,completed_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE invocation_id=?1 AND kind='ToolRuntime'",
                 params![call.position.key(),state])?;
+            if changed != 1 { return Err(conflict()); }
             if result.execution != RecordedToolExecution::Unknown {
-                tx.execute("UPDATE turns SET active_invocation_id=NULL WHERE turn_id=?1 AND session_id=?2 AND active_invocation_id=?3",
+                let changed = tx.execute("UPDATE turns SET active_invocation_id=NULL WHERE turn_id=?1 AND session_id=?2 AND active_invocation_id=?3",
                     params![call.position.turn_id,call.position.session_id,call.position.key()])?;
+                if changed != 1 { return Err(conflict()); }
             }
             fact(tx,call,"ToolResultRecorded")
         }).map_err(category)
