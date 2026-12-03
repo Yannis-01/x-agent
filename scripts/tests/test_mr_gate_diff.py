@@ -86,6 +86,63 @@ class GateComparison(unittest.TestCase):
         self.assertEqual(sum("--no-index" in c for c in commands), 1)
         self.assertEqual(sum("ls-files" in c for c in commands), 1)
 
+    def cargo_output(self, slot, relative, content):
+        out = self.root / slot / "debug/build/package-hash/out"
+        physical = out / relative
+        physical.parent.mkdir(parents=True, exist_ok=True)
+        physical.write_text(content)
+        return {"root": str(out), "path": relative}
+
+    def test_protobuf_out_dir_maps_contents_across_cargo_targets_and_steps(self):
+        path = "crates/protocol/$OUT_DIR/generated.rs"
+        stable = "crates/protocol/$OUT_DIR/stable.rs"
+        old = {path: [self.cargo_output("base-cache", "generated.rs", self.content)],
+               stable: [self.cargo_output("base-cache", "stable.rs", self.content)]}
+        updated = "// prost generated header\n" + self.content.replace("do_work()", "new_call()")
+        new = {path: [self.cargo_output(slot, "generated.rs", updated) for slot in ("pr-cache", "variant")],
+               stable: [self.cargo_output("pr-cache", "stable.rs", self.content)]}
+        steps = ["check", "clippy", "doc-check"]
+        with patch.object(diff.subprocess, "run", wraps=subprocess.run) as git:
+            result = self.compare([step(diagnostic(path, 2), diagnostic(path, 3), diagnostic(stable, 2),
+                                        name=s, cargoGeneratedFiles=old) for s in steps],
+                                  [step(diagnostic(path, 3), diagnostic(path, 4), diagnostic(stable, 2),
+                                        name=s, cargoGeneratedFiles=new) for s in steps])
+        self.assertEqual(result["status"], "compared")
+        self.assertEqual(len(result["existing_findings"]), 6)
+        self.assertEqual([r["line"] for r in result["added_findings"]], [4] * 3)
+        self.assertEqual([r["line"] for r in result["resolved_findings"]], [3] * 3)
+        self.assertEqual(sum("--no-index" in c.args[0] for c in git.call_args_list), 1)
+        self.assertNotIn("pr-cache", str(result))
+        self.assertNotIn("base-cache", str(result))
+
+    def test_conflicting_cargo_output_variants_only_make_that_files_findings_unknown(self):
+        path = "crates/protocol/$OUT_DIR/generated.rs"
+        old = self.cargo_output("base-cache", "generated.rs", self.content)
+        new = self.cargo_output("variant", "generated.rs", "other generated content")
+        rows = [diagnostic(path, 2), diagnostic("src.rs", 2)]
+        result = self.compare([step(*rows, cargoGeneratedFiles={path: [old]})],
+                              [step(*rows, cargoGeneratedFiles={path: [old, new]})])
+        self.assertEqual(result["status"], "partial")
+        self.assertEqual([r["path"] for r in result["existing_findings"]], ["src.rs"])
+        self.assertEqual([r["path"] for r in result["unclassified_findings"]], [path])
+        self.assertFalse(result["added_findings"] or result["resolved_findings"])
+        self.assertIn("1 条基线命中", result["uncompared_steps"][0]["reason"])
+
+    def test_out_dir_refuses_non_files_and_links_leading_elsewhere(self):
+        record = self.cargo_output("old", "api.rs", self.content)
+        root = Path(record["root"])
+        (root / "subdir").mkdir()
+        with patch.object(diff.filecmp, "cmp") as cmp:
+            for invalid in ("subdir", "../src.rs"):
+                self.assertIsNone(diff.cargo_source([(str(root), invalid)]))
+            try:
+                (root / "linked.rs").symlink_to(self.root / "src.rs")
+            except OSError:
+                pass  # Windows can require a privilege for creating symlinks.
+            else:
+                self.assertIsNone(diff.cargo_source([(str(root), "linked.rs")]))
+            cmp.assert_not_called()
+
     def test_reindent_projects_column_and_keeps_new_site_distinct(self):
         (self.root / "src.rs").write_text(self.content.replace("    let unused", "        let unused"))
         self.git("add", "src.rs")

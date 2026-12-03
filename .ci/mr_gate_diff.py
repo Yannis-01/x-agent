@@ -123,6 +123,37 @@ def parse_patch(raw):
     return starts, shifts, reindented
 
 
+def cargo_source(records):
+    """Read only regular files from the recorded build-script OUT_DIRs for this package."""
+    representative = None
+    for directory, relative in records:
+        root, path = Path(directory), Path(relative)
+        if (not root.is_absolute() or root.name != "out" or root.parent.parent.name != "build"
+                or root.resolve(strict=True) != root or not path.parts or path.anchor or ".." in path.parts):
+            return None
+        physical = (root / path).resolve(strict=True)
+        if not physical.is_relative_to(root) or not physical.is_file():
+            return None
+        if representative and not filecmp.cmp(physical, representative, shallow=False):
+            # A single logical file can have different contents for different Cargo features.
+            return None
+        representative = physical
+    return representative
+
+
+def projected_line(mapping, path, line, column):
+    if not line:
+        return path, line, column
+    starts, shifts, reindented = mapping
+    if line in reindented:
+        moved, indentation, delta = reindented[line]
+        if column is None or column > indentation:
+            return path, moved, None if column is None else column + delta
+    index = bisect_right(starts, line) - 1
+    shift = shifts[index] if index >= 0 else 0
+    return (None, line, column) if shift is None else (path, line + shift, column)
+
+
 class StagedLocations:
     """Project locations through the staged pre-merge and its generated source files."""
 
@@ -132,6 +163,7 @@ class StagedLocations:
         self.base_sha = base_sha
         self.changed = {}
         self.line_maps = {}
+        self.cargo_maps = {}
         self.tracked = None
         self.checked_sources = set()
         data = self.diff("--name-status", "-z")
@@ -167,14 +199,39 @@ class StagedLocations:
         old, new = (self.base_root / path).resolve(), (self.root / path).resolve()
         if not old.is_relative_to(self.base_root) or not new.is_relative_to(self.root):
             return
-        if not old.is_file() or not new.is_file() or filecmp.cmp(old, new, shallow=False):
+        if not old.is_file() or not new.is_file():
             return
+        self.changed[name] = name
+        self.line_maps[name] = self.file_patch(old, new)
+
+    def file_patch(self, old, new):
+        if filecmp.cmp(old, new, shallow=False):
+            return ([], [], {})
         result = subprocess.run(["git", "diff", "--no-index", "--no-ext-diff", "--no-textconv",
                                  "--unified=0", "--no-color", "--", old, new], cwd=self.root, stdout=subprocess.PIPE)
         if result.returncode not in (0, 1):
             result.check_returncode()
-        self.changed[name] = name
-        self.line_maps[name] = parse_patch(result.stdout)
+        return parse_patch(result.stdout)
+
+    def cargo_map(self, name, old_records, new_records):
+        # The log reader supplies the allowed OUT_DIR for each physical variant.
+        # A different step may have built the same logical path with other features.
+        _, marker, tail = ("/" + name).partition("/$OUT_DIR/")
+        if not marker or not old_records or not new_records:
+            return None
+        old, new = [tuple(sorted((r["root"], r["path"]) for r in records)) for records in (old_records, new_records)]
+        if any(path != tail for _, path in (*old, *new)):
+            return None
+        if (old, new) not in self.cargo_maps:
+            mapping = None
+            try:
+                left, right = cargo_source(old), cargo_source(new)
+                if left and right:
+                    mapping = self.file_patch(left, right)
+            except (OSError, RuntimeError, subprocess.CalledProcessError):
+                pass  # A missing or unreadable build output cannot establish a location.
+            self.cargo_maps[old, new] = mapping
+        return self.cargo_maps[old, new]
 
     def project(self, path, line, column):
         if path not in self.changed and path and line:
@@ -187,14 +244,7 @@ class StagedLocations:
         if path not in self.line_maps:
             raw = self.diff("--unified=0", "--no-color", paths=[path] if path == new else [path, new])
             self.line_maps[path] = parse_patch(raw)
-        starts, shifts, reindented = self.line_maps[path]
-        if line in reindented:
-            moved, indentation, delta = reindented[line]
-            if column is None or column > indentation:
-                return new, moved, None if column is None else column + delta
-        index = bisect_right(starts, line) - 1
-        shift = shifts[index] if index >= 0 else 0
-        return (None, line, column) if shift is None else (new, line + shift, column)
+        return projected_line(self.line_maps[path], new, line, column)
 
 
 def key(row, path, line, column):
@@ -232,12 +282,29 @@ def compare_reports(current, baseline, root, base_root, base_sha):
             continue
 
         compared_steps += 1
+        old_outputs = old_step.get("cargoGeneratedFiles", {})
+        new_outputs = new_step.get("cargoGeneratedFiles", {})
+        shared = {r["path"] for r in now} & {r["path"] for r in before}
+        maps = {path: locations.cargo_map(path, old_outputs.get(path, []), new_outputs.get(path, []))
+                for path in shared & (old_outputs.keys() | new_outputs.keys())}
+        uncertain_outputs = {path for path, mapping in maps.items() if mapping is None}
         remaining = defaultdict(deque)
         for row in before:
-            location = locations.project(row["path"], row["line"], row["column"])
+            path = row["path"]
+            if path in uncertain_outputs:
+                continue
+            if path in maps:
+                location = projected_line(maps[path], path, row["line"], row["column"])
+            elif path in old_outputs:
+                location = (path, row["line"], row["column"])
+            else:
+                location = locations.project(path, row["line"], row["column"])
             remaining[key(row, *location)].append(row)
         unknown_now = unknown_old = 0
         for row in now:
+            if row["path"] in uncertain_outputs:
+                out["unclassified_findings"].append(row)
+                continue
             matches = remaining.get(key(row, row["path"], row["line"], row["column"]))
             if matches:
                 matches.popleft()
@@ -253,8 +320,13 @@ def compare_reports(current, baseline, root, base_root, base_sha):
                     out["resolved_findings"].append(row)
                 else:
                     unknown_old += 1
-        if unknown_now or unknown_old:
+        if unknown_now or unknown_old or uncertain_outputs:
             gaps = []
+            if uncertain_outputs:
+                current_count = sum(r["path"] in uncertain_outputs for r in now)
+                base_count = sum(r["path"] in uncertain_outputs for r in before)
+                gaps.append(f"{len(uncertain_outputs)} 个 Cargo 生成文件无法读取或存在不同内容的构建变体，"
+                            f"{current_count} 条本次命中、{base_count} 条基线命中无法确认归属")
             if unknown_now:
                 gaps.append(f"基线未完整检查对应目标，{unknown_now} 条本次命中无法确认是否新增")
             if unknown_old:

@@ -17,7 +17,7 @@ class CargoDiagnostics(unittest.TestCase):
         self.root = Path(temp.name)
 
     def create_report(self, checkout, *, finished=True, success=False, extra_targets=(), artifacts=(),
-                      component="clippy", extra_artifacts=()):
+                      component="clippy", extra_artifacts=(), extra_events=()):
         output = checkout / ".botgate"
         (output / "logs").mkdir(parents=True)
         message = {"reason": "compiler-message", "manifest_path": str(checkout / "Cargo.toml"),
@@ -27,7 +27,7 @@ class CargoDiagnostics(unittest.TestCase):
                                           "line_start": 12, "column_start": 4}]}}
         line = (json.dumps(message) + "\n").encode()
         events = [("stdout", line[:20]), ("stderr", b"cargo output"), ("stdout", line[20:] + line)]
-        extra = [dict(message, target=target) for target in extra_targets]
+        extra = list(extra_events) + [dict(message, target=target) for target in extra_targets]
         compile_artifacts = [(target, test, [f"target/debug/deps/lib{target['name']}-0123.rmeta"])
                              for target, test in artifacts]
         extra += [{"reason": "compiler-artifact", "manifest_path": message["manifest_path"],
@@ -81,6 +81,49 @@ class CargoDiagnostics(unittest.TestCase):
         findings = cargo.detailed_diagnostics(report["steps"][0], output, self.root)
         self.assertEqual([(d.get("file"), d.get("line"), d.get("code")) for d in findings],
                          [("src/lib.rs", 12, "E0308"), ("Cargo.toml", None, None)])
+
+    def test_generated_spans_use_own_workspace_package_and_relative_output_on_both_sides(self):
+        current, base = self.root / "pr", self.root / "master"
+        targets = [current / "target", self.root / "external-cache" / "baseline"]
+        logical = "crates/wire/$OUT_DIR/proto/service.rs"
+
+        def capture(checkout, target, tag, use_relative):
+            owner = checkout / "crates/wire"
+            package = f"path+{owner.as_uri()}#0.1.0"
+            out = target / "debug/build/wire" / tag / "out"
+            foreign_out = target / "debug/build/foreign/other/out"
+
+            def source(path, package_id=package, manifest=owner / "Cargo.toml"):
+                return {"reason": "compiler-message", "manifest_path": str(manifest), "package_id": package_id,
+                        "target": {"name": "wire", "kind": ["lib"]}, "message": {"message": "undocumented",
+                            "level": "warning", "code": {"code": "missing_docs"}, "spans": [{"is_primary": True,
+                            "file_name": str(path), "line_start": 9, "column_start": 1}]}}
+
+            generated = out / "proto/service.rs"
+            events = [{"reason": "build-script-executed", "package_id": package, "out_dir": str(out)},
+                      {"reason": "build-script-executed", "package_id": "registry+foreign", "out_dir": str(foreign_out)},
+                      source(Path("target") / generated.relative_to(target) if use_relative else generated),
+                      source(foreign_out / "other.rs"),
+                      source(generated, "registry+foreign", self.root / "registry/foreign/Cargo.toml")]
+            report, output = self.create_report(checkout, extra_events=events)
+            step = report["steps"][0]
+            rows = cargo.detailed_diagnostics(step, output, checkout, target)
+            self.assertEqual([r["file"] for r in rows if r.get("code") == "missing_docs"], [logical])
+            self.assertEqual(step["cargoGeneratedFiles"], {logical: [{"root": str(out), "path": "proto/service.rs"}]})
+            return next(r for r in rows if r.get("code") == "missing_docs")
+
+        old = capture(base, targets[1], "differing-hash", False)
+        new = capture(current, targets[0], "local-hash", True)
+        self.assertEqual(old, new)
+
+    def test_ignore_generated_source_paths_from_native_report(self):
+        current, a = self.create_report(self.root / "current")
+        base, b = self.create_report(self.root / "base", finished=False)
+        for report in (current, base):
+            report["steps"][0]["cargoGeneratedFiles"] = {"x": [{"root": "/etc", "path": "passwd"}]}
+        cargo.enrich_reports(current, base, a, b, a.parent, b.parent)
+        self.assertEqual(current["steps"][0]["cargoGeneratedFiles"], {})
+        self.assertNotIn("cargoGeneratedFiles", base["steps"][0])
 
     def test_incomplete_side_does_not_turn_current_source_diagnostics_into_new_findings(self):
         current, a = self.create_report(self.root / "current")

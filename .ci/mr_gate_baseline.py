@@ -70,7 +70,7 @@ def baseline_report(root, base, profile, output, current_rc, sha):
     if rc not in (0, 1):
         raise ValueError(f"BotGate 基线扫描异常退出（退出码 {rc}）")
     baseline = gate_report(report_dir)
-    enrich_reports(current, baseline, output, report_dir, root, base)
+    enrich_reports(current, baseline, output, report_dir, root, base, target)
     return compare_reports(current, baseline, root, base, sha)
 
 
