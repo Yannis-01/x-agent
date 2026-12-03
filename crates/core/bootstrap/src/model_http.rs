@@ -1,10 +1,13 @@
 //! HTTP projection of the deployment model catalog and session selection.
 
 use crate::{
-    ErrorResponse, RequestIdentity, ServerState, device_credentials::TokenScope,
+    ErrorResponse, RequestIdentity, ServerState,
+    device_credentials::TokenScope,
+    model_scope::{
+        ModelScopeError, admission_scope, authorize_model_catalog_scope, load_session_model_scope,
+    },
     write_json::WriteJson,
 };
-use agent_runtime_contracts::TurnAdmissionScope;
 use axum::{
     Json,
     extract::{Path, Query, State, rejection::QueryRejection},
@@ -56,6 +59,7 @@ pub(crate) async fn get_catalog(
             query.workspace.as_deref(),
             query.directory.as_deref(),
         )
+        .map_err(ModelHttpError::from)
     })
     .await;
     let scope = match authorized {
@@ -93,15 +97,14 @@ pub(crate) async fn get_catalog(
 fn project_catalog(
     catalog: &LlmRuntime,
     scope: Option<&ModelRouteScope>,
-    mut declared: BTreeMap<String, DeclaredCandidate>,
+    declared: BTreeMap<String, DeclaredCandidate>,
 ) -> ProviderConfigProvidersResult {
+    let (active, declared) = codeagent_plugin_cac_llm::catalog_candidates(catalog, scope, declared);
     let mut default = BTreeMap::new();
-    let mut providers: Vec<_> = scope
-        .map_or_else(|| catalog.providers(), |scope| catalog.providers_for(scope))
+    let mut providers: Vec<_> = active
         .into_iter()
         .map(|provider| {
             default.insert(provider.id.clone(), provider.default_model);
-            declared.remove(&provider.id);
             ProviderConfigProvider {
                 id: provider.id,
                 name: provider.name,
@@ -141,89 +144,6 @@ fn project_catalog(
         })
     }));
     ProviderConfigProvidersResult { providers, default }
-}
-
-pub(crate) fn authorize_model_catalog_scope(
-    state: &ServerState,
-    owner: Option<&str>,
-    workspace: Option<&str>,
-    directory: Option<&str>,
-) -> Result<Option<ModelRouteScope>, ModelHttpError> {
-    let Some((scope, root)) = resolve_model_workspace(state, owner, workspace, directory)? else {
-        return Ok(owner.map(|owner| ModelRouteScope::new(owner, None)));
-    };
-    load_workspace_settings(state, &scope, &root).map_err(|_| ModelHttpError::Unavailable)?;
-    Ok(Some(scope))
-}
-
-pub(crate) fn resolve_model_workspace(
-    state: &ServerState,
-    owner: Option<&str>,
-    workspace: Option<&str>,
-    directory: Option<&str>,
-) -> Result<Option<(ModelRouteScope, String)>, ModelHttpError> {
-    if workspace.is_none() && directory.is_none() {
-        return Ok(None);
-    }
-    if workspace.is_some_and(|id| !valid_selector(id))
-        || directory.is_some_and(|path| {
-            !valid_selector(path) || path.split(['/', '\\']).any(|segment| segment == "..")
-        })
-    {
-        return Err(ModelHttpError::InvalidSelector);
-    }
-    let store = state.storage.as_ref().ok_or(ModelHttpError::Unavailable)?;
-    let scope = store
-        .model_workspace_scope(admission_scope(owner), workspace, directory)
-        .map_err(|_| ModelHttpError::Unavailable)?
-        .ok_or(ModelHttpError::WorkspaceNotFound)?;
-    Ok(Some(scope))
-}
-
-pub(crate) fn load_session_model_scope(
-    state: &ServerState,
-    session_id: &str,
-    identity: TurnAdmissionScope<'_>,
-) -> Result<Option<ModelRouteScope>, ModelSelectionError> {
-    let Some(store) = state.storage.as_ref() else {
-        return Ok(None);
-    };
-    let (scope, root) = store
-        .model_session_scope(session_id, identity)
-        .map_err(|_| ModelSelectionError::Unavailable)?
-        .ok_or(ModelSelectionError::SessionNotFound)?;
-    load_workspace_settings(state, &scope, &root)?;
-    Ok(Some(scope))
-}
-
-pub(crate) fn load_workspace_settings(
-    state: &ServerState,
-    scope: &ModelRouteScope,
-    stored_root: &str,
-) -> Result<(), ModelSelectionError> {
-    let Some(load) = state.model_settings_loader.as_ref() else {
-        return Ok(());
-    };
-    // Legacy sessions live in a synthetic deployment workspace.
-    if stored_root == "." && scope.workspace_id.as_deref() == Some("workspace-local") {
-        return Ok(());
-    }
-    let root = std::path::Path::new(stored_root);
-    if !root.is_absolute() {
-        return Err(ModelSelectionError::Unavailable);
-    }
-    let root = root
-        .canonicalize()
-        .map_err(|_| ModelSelectionError::Unavailable)?;
-    if !root.is_dir() {
-        return Err(ModelSelectionError::Unavailable);
-    }
-    load(scope, &root).map_err(|_| ModelSelectionError::Unavailable)?;
-    Ok(())
-}
-
-fn valid_selector(value: &str) -> bool {
-    value.len() <= 4096 && !value.trim().is_empty() && !value.chars().any(char::is_control)
 }
 
 pub(crate) fn identify_other_scope(
@@ -372,10 +292,6 @@ fn model_reference(model: ModelRef) -> ModelReference {
     }
 }
 
-fn admission_scope(owner: Option<&str>) -> TurnAdmissionScope<'_> {
-    owner.map_or(TurnAdmissionScope::Launcher, TurnAdmissionScope::Owner)
-}
-
 fn model_result(
     result: Result<Result<Response, ModelHttpError>, tokio::task::JoinError>,
 ) -> Response {
@@ -406,6 +322,16 @@ impl From<ModelSelectionError> for ModelHttpError {
             ModelSelectionError::Conflict => Self::Conflict,
             ModelSelectionError::RecoveryRequired => Self::RecoveryRequired,
             ModelSelectionError::Unavailable => Self::Unavailable,
+        }
+    }
+}
+
+impl From<ModelScopeError> for ModelHttpError {
+    fn from(error: ModelScopeError) -> Self {
+        match error {
+            ModelScopeError::InvalidSelector => Self::InvalidSelector,
+            ModelScopeError::WorkspaceNotFound => Self::WorkspaceNotFound,
+            ModelScopeError::Unavailable => Self::Unavailable,
         }
     }
 }

@@ -3,8 +3,7 @@
 use codeagent_plugin_model_providers::{
     LoopbackModelPlugin, LoopbackModelProvider, LoopbackModelService,
 };
-use cordis_plugin_sdk::sdk::PropertyContextExt as _;
-use cordis_plugin_sdk::{PreparedPlugin, Runtime};
+use cordis_plugin_sdk::{PreparedPlugin, Runtime, ServiceVisibility, sdk::PropertyContextExt};
 use core_contracts::{CallContext, ErrorCategory};
 use core_contracts::{KernelMessage, KernelModelProvider, KernelModelRequest, TextOperation};
 use std::{
@@ -34,7 +33,7 @@ async fn online_provider_and_probe_snapshots_reject_network_access_after_retirem
         .unwrap();
     let service = context
         .reflect()
-        .get::<LoopbackModelService>(cordis_plugin_sdk::ServiceVisibility::Published)
+        .get::<LoopbackModelService>(ServiceVisibility::Published)
         .unwrap()
         .unwrap();
     let snapshot = service

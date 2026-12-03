@@ -1,8 +1,7 @@
 //! 通过独立插件验证目录身份、旧端口语义和退役边界。
 
 use codeagent_plugin_cac_llm::{CatalogConfig, CatalogPlugin, ProviderRegistration};
-use cordis_plugin_sdk::sdk::PropertyContextExt as _;
-use cordis_plugin_sdk::{PreparedPlugin, Runtime};
+use cordis_plugin_sdk::{PreparedPlugin, Runtime, ServiceVisibility, sdk::PropertyContextExt};
 use core_contracts::ModelRef;
 use core_contracts::{
     CallContext, ErrorCategory, KernelMessage, KernelModelProvider, KernelModelRequest,
@@ -112,7 +111,7 @@ async fn catalog_keeps_provider_identity_for_same_model_id() {
         .unwrap();
     let catalog = context
         .reflect()
-        .get::<ModelCatalogService>(cordis_plugin_sdk::ServiceVisibility::Published)
+        .get::<ModelCatalogService>(ServiceVisibility::Published)
         .unwrap()
         .unwrap();
     assert_eq!(catalog.default_model(), &model_ref("first"));

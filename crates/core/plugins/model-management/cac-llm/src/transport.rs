@@ -1,6 +1,6 @@
 //! 共用 HTTP/SSE 出站传输。路由限定请求的目标、凭据和单次发送。
 
-use crate::https::invalid_gateway_url;
+use crate::https::{GatewayRequestOptions, invalid_gateway_url};
 use bytes::Bytes;
 use core_contracts::{CallContext, ErrorCategory, ModelFailure, ModelFailureDetail};
 use futures_util::{StreamExt, stream};
@@ -92,6 +92,7 @@ pub(crate) struct HttpTransport {
     pub(crate) base: Option<Uri>,
     pub(crate) endpoint: Uri,
     pub(crate) bearer: HeaderValue,
+    pub(crate) request_options: Arc<GatewayRequestOptions>,
     pub(crate) context: CallContext,
     pub(crate) model: String,
     pub(crate) active: Arc<dyn Fn() -> bool + Send + Sync>,
@@ -121,8 +122,14 @@ impl Transport for HttpTransport {
                 return Err(local_failure(ErrorCategory::Unavailable));
             }
             let streaming = encoded.streaming;
-            let request = model_request(self.base.as_ref(), &self.endpoint, &self.bearer, encoded)
-                .map_err(local_failure)?;
+            let request = model_request(
+                self.base.as_ref(),
+                &self.endpoint,
+                &self.bearer,
+                &self.request_options,
+                encoded,
+            )
+            .map_err(local_failure)?;
             let sse_timers = SseTimers::from_durations(timers.first_token, timers.stream_idle);
             let mut context = self.context.clone();
             if let Some(deadline) = Instant::now().checked_add(timers.end_to_end) {
@@ -248,6 +255,7 @@ pub(crate) fn model_request(
     base: Option<&Uri>,
     endpoint: &Uri,
     bearer: &HeaderValue,
+    options: &GatewayRequestOptions,
     encoded: EncodedRequest,
 ) -> Result<Request<Full<Bytes>>, ErrorCategory> {
     let path = encoded.endpoint.path.trim_start_matches('/');
@@ -316,7 +324,8 @@ pub(crate) fn model_request(
         }
         request = request.header(name, value);
     }
-    request
+    let request = request
         .body(Full::new(encoded.body.into()))
-        .map_err(|_| ErrorCategory::Validation)
+        .map_err(|_| ErrorCategory::Validation)?;
+    options.apply_headers(request)
 }

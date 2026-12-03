@@ -74,6 +74,7 @@ struct EnterpriseSettings {
 #[serde(rename_all = "camelCase")]
 pub struct CustomProviderSettings {
     pub api_base_url: Option<String>,
+    provider: Option<String>,
     protocol: Option<String>,
     #[serde(default, deserialize_with = "deserialize_secret")]
     api_key: Option<Zeroizing<String>>,
@@ -84,6 +85,10 @@ pub struct CustomProviderSettings {
     pub small_model: Option<String>,
     pub deep_model: Option<String>,
     pub vl_model: Option<String>,
+    temperature: Option<f64>,
+    top_p: Option<f64>,
+    #[serde(default)]
+    headers: BTreeMap<String, String>,
     #[serde(default)]
     pub disabled: bool,
     retry: Option<RetrySettings>,
@@ -179,6 +184,10 @@ pub(super) struct SettingsModelPolicy {
     defaults: BTreeMap<String, ModelDefaults>,
     max_retries: u32,
     credential_revision: [u8; 32],
+    profile: String,
+    temperature: Option<u64>,
+    top_p: Option<u64>,
+    pub(super) header_revision: Option<[u8; 32]>,
 }
 
 impl SettingsModelPolicy {
@@ -222,6 +231,14 @@ pub enum ModelProtocol<'a> {
     Named(&'a str),
 }
 
+/// Options from the same Settings entry as the selected upstream and credential.
+#[derive(Clone, Copy, Default)]
+pub struct GatewayRequestOptions<'a> {
+    pub headers: Option<&'a BTreeMap<String, String>>,
+    pub temperature: Option<f64>,
+    pub top_p: Option<f64>,
+}
+
 impl<'a> ModelProtocol<'a> {
     pub fn profile(self) -> &'a str {
         match self {
@@ -234,11 +251,41 @@ impl<'a> ModelProtocol<'a> {
 
 impl CustomProviderSettings {
     pub fn protocol(&self) -> ModelProtocol<'_> {
-        match self.protocol.as_deref() {
+        let legacy_protocol = self
+            .provider
+            .as_deref()
+            .filter(|provider| matches!(*provider, "openai" | "openai-chat" | "openai-responses"));
+        match self.protocol.as_deref().or(legacy_protocol) {
             None | Some("openai" | "openai-chat") => ModelProtocol::OpenAiChat,
             Some("openai-responses") => ModelProtocol::OpenAiResponses,
             Some(protocol) => ModelProtocol::Named(protocol),
         }
+    }
+
+    pub fn provider_kind(&self) -> Option<&str> {
+        self.provider.as_deref()
+    }
+
+    pub fn request_options(&self) -> GatewayRequestOptions<'_> {
+        GatewayRequestOptions {
+            headers: Some(&self.headers),
+            temperature: self.temperature,
+            top_p: self.top_p,
+        }
+    }
+
+    fn header_revision(&self) -> Option<[u8; 32]> {
+        if self.headers.is_empty() {
+            return None;
+        }
+        let mut digest = Sha256::new();
+        for (name, value) in &self.headers {
+            digest.update((name.len() as u64).to_le_bytes());
+            digest.update(name);
+            digest.update((value.len() as u64).to_le_bytes());
+            digest.update(value);
+        }
+        Some(digest.finalize().into())
     }
 
     pub fn encrypted_api_key(&self) -> Option<&str> {
@@ -351,7 +398,7 @@ impl CustomSettings {
         connect: impl Fn(&str, &str) -> io::Result<Arc<dyn SettingsModelGateway>>,
     ) -> io::Result<Option<(ModelRef, Vec<ProviderRegistration>)>> {
         self.prepare_providers(
-            |protocol, url, key| match protocol {
+            |protocol, url, key, _| match protocol {
                 ModelProtocol::OpenAiChat => connect(url, key).map(Some),
                 _ => Ok(None),
             },
@@ -394,8 +441,31 @@ impl CustomSettings {
         discover_models: bool,
         profile_available: impl Fn(&str) -> bool,
     ) -> io::Result<Option<(ModelRef, Vec<ProviderRegistration>)>> {
+        self.prepare_models_with_request_options(
+            |protocol, url, key, _| connect(protocol, url, key),
+            decrypt,
+            allow_environment,
+            discover_models,
+            profile_available,
+        )
+    }
+
+    /// Supply transport options from the same provider Settings entry.
+    pub fn prepare_models_with_request_options(
+        &self,
+        connect: impl Fn(
+            ModelProtocol<'_>,
+            &str,
+            &str,
+            GatewayRequestOptions<'_>,
+        ) -> io::Result<Arc<dyn SettingsModelGateway>>,
+        decrypt: impl Fn(&str) -> io::Result<Zeroizing<String>>,
+        allow_environment: bool,
+        discover_models: bool,
+        profile_available: impl Fn(&str) -> bool,
+    ) -> io::Result<Option<(ModelRef, Vec<ProviderRegistration>)>> {
         self.prepare_providers(
-            |protocol, url, key| connect(protocol, url, key).map(Some),
+            |protocol, url, key, options| connect(protocol, url, key, options).map(Some),
             decrypt,
             allow_environment,
             true,
@@ -410,6 +480,7 @@ impl CustomSettings {
             ModelProtocol<'_>,
             &str,
             &str,
+            GatewayRequestOptions<'_>,
         ) -> io::Result<Option<Arc<dyn SettingsModelGateway>>>,
         decrypt: impl Fn(&str) -> io::Result<Zeroizing<String>>,
         allow_environment: bool,
@@ -443,7 +514,7 @@ impl CustomSettings {
             let Some(key) = provider.bearer(&decrypt, allow_environment)? else {
                 continue;
             };
-            let gateway = match connect(protocol, url, &key) {
+            let gateway = match connect(protocol, url, &key, provider.request_options()) {
                 Ok(Some(gateway)) => gateway,
                 Ok(None) => continue,
                 Err(error)
@@ -472,6 +543,10 @@ impl CustomSettings {
                 defaults: provider.model_defaults.clone(),
                 max_retries: provider.max_retries(),
                 credential_revision: Sha256::digest(key.as_bytes()).into(),
+                profile: protocol.profile().to_owned(),
+                temperature: provider.temperature.map(f64::to_bits),
+                top_p: provider.top_p.map(f64::to_bits),
+                header_revision: provider.header_revision(),
             };
             let mut seen = BTreeSet::new();
             let models: Vec<_> = [
@@ -538,7 +613,13 @@ impl CustomSettings {
                     // A machine-bound legacy credential may belong to another installation.
                     continue;
                 };
-                let Some(gateway) = connect(ModelProtocol::OpenAiChat, url, &key)? else {
+                let Some(gateway) = connect(
+                    ModelProtocol::OpenAiChat,
+                    url,
+                    &key,
+                    GatewayRequestOptions::default(),
+                )?
+                else {
                     continue;
                 };
                 let adapters = provider

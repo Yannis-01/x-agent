@@ -1,8 +1,10 @@
 use codeagent_plugin_model_custom::{
     CustomModelConfig, CustomModelPlugin, CustomModels, Factory, ProviderRegistration,
 };
-use cordis_plugin_sdk::sdk::PropertyContextExt as _;
-use cordis_plugin_sdk::{Context, FiberState, PreparedPlugin, Runtime, Service};
+use cordis_plugin_sdk::{
+    Context, FiberState, PreparedPlugin, Runtime, Service, ServiceVisibility,
+    sdk::PropertyContextExt,
+};
 use core_contracts::ModelRef;
 use core_contracts::{
     CallContext, ErrorCategory, KernelModelRequest, ModelAction, ModelAdapter,
@@ -92,7 +94,7 @@ async fn verify_lifecycle() {
     assert!(context.get::<CustomModels>().is_ok());
     let models = context
         .reflect()
-        .get::<LlmRuntime>(cordis_plugin_sdk::ServiceVisibility::Published)
+        .get::<LlmRuntime>(ServiceVisibility::Published)
         .unwrap()
         .unwrap();
     assert_eq!(models.default_model(), &default);

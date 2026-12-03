@@ -3,7 +3,10 @@
 mod catalog_storage;
 mod config;
 mod discovery;
+mod management;
 mod plugin;
+mod probe;
+mod project_snapshot;
 pub mod provider_store;
 mod retry;
 mod settings;
@@ -12,8 +15,16 @@ mod snapshot;
 pub use catalog_storage::CatalogDatabase;
 pub use config::{CustomModelConfig, ModelConnection, ProviderRegistration};
 pub use discovery::ActiveModelDiscovery;
+pub use management::{
+    LockedProviderSettings, ProviderManagement, ProviderManagementError, ProviderManagementPolicy,
+};
 pub use plugin::{CustomModelPlugin, CustomModelPluginConfig, CustomModels};
-pub use settings::{CustomProviderSettings, CustomSettings, LegacyProviderSettings, ModelProtocol};
+pub use probe::{ProbeError, ProbeReply};
+pub use project_snapshot::ProjectModelSnapshots;
+pub use settings::{
+    CustomProviderSettings, CustomSettings, GatewayRequestOptions, LegacyProviderSettings,
+    ModelProtocol,
+};
 pub use snapshot::{ProviderSnapshot, replace_provider_snapshots, retire_replaced_discoveries};
 
 mod descriptor;

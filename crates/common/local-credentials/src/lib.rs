@@ -14,6 +14,7 @@ mod macos;
 mod managed;
 mod model;
 mod operator;
+mod settings_model;
 #[cfg(windows)]
 mod windows;
 pub use managed::{load_service_key, save_service_key};
@@ -28,6 +29,8 @@ pub use operator::{
     save_browser_bootstrap_token, save_maintenance_token, save_plugin_emergency_token,
     save_plugin_token, save_profile_token,
 };
+
+pub use settings_model::{protect_settings_model_credential, unprotect_settings_model_credential};
 
 const TOKEN_BYTES: usize = 64;
 const EXPIRY_BYTES: usize = size_of::<u64>();

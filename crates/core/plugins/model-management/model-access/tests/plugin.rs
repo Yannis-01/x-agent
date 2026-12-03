@@ -1,8 +1,7 @@
 //! 模型端口的可用性、精确身份和用量行为通过运行时公开接口验证。
 
 use codeagent_plugin_model_access::{ModelProviderPlugin, ModelProviderService};
-use cordis_plugin_sdk::sdk::PropertyContextExt as _;
-use cordis_plugin_sdk::{PreparedPlugin, Runtime};
+use cordis_plugin_sdk::{PreparedPlugin, Runtime, ServiceVisibility, sdk::PropertyContextExt};
 use core_contracts::{CallContext, ErrorCategory};
 use core_contracts::{
     KernelMessage, KernelModelProvider, KernelModelRequest, ModelAction, ModelFailure, ModelReply,
@@ -92,7 +91,7 @@ async fn model_service_preserves_ports_and_usage_and_rejects_stale_dispatch() {
         .unwrap();
     let mounted = context
         .reflect()
-        .get::<ModelProviderService>(cordis_plugin_sdk::ServiceVisibility::Published)
+        .get::<ModelProviderService>(ServiceVisibility::Published)
         .unwrap()
         .unwrap();
     let original = mounted.as_ref().clone();
@@ -154,7 +153,7 @@ async fn model_service_preserves_ports_and_usage_and_rejects_stale_dispatch() {
 
     let replacement = context
         .reflect()
-        .get::<ModelProviderService>(cordis_plugin_sdk::ServiceVisibility::Published)
+        .get::<ModelProviderService>(ServiceVisibility::Published)
         .unwrap()
         .unwrap();
     assert!(replacement.complete(call(64), invocation).await.is_ok());

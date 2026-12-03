@@ -16,6 +16,7 @@ NON_CODE = re.compile(
     r"//[^\n]*|/\*|(?P<raw>(?:br|cr|r)(?P<hashes>\#*)\")|(?:b|c)?\""
     r"|(?:b)?'(?:\\(?:u\{[^}]*\}|x..|.)|[^'\\])'"
 )
+RUST_PATH = r"(?:::)?[A-Za-z_]\w*(?:\s*::\s*[A-Za-z_]\w*)*"
 
 
 def dependency_tables(manifest):
@@ -162,6 +163,7 @@ def scope_implements_plugin(code, namespaces, inherited_names=(), trait_paths=()
 PLUGIN_ROOT = ("crates", "core", "plugins")
 PUBLIC_CONTRACTS = Path("crates/core/contracts")
 PRIVATE_SERVICES = Path("crates/core/contracts/core-runtime-services")
+BOOTSTRAP = Path("crates/core/bootstrap")
 # The Cordis framework and the Agent contracts are consumed as tagged git
 # dependencies; they are the only sources a dependency may reach outside the workspace.
 CORDIS_REPOSITORY = "ssh://git@atomgit.com/rit-cac/CodeAgent-Cordis.git"
@@ -215,7 +217,7 @@ def layer_of(location):
         return "sdk" if location == Path("crates/core/contracts/core-sdk") else "contract"
     if parts[:3] == ("crates", "core", "wire"):
         return "wire"
-    if parts[:3] == ("crates", "core", "bootstrap"):
+    if location.is_relative_to(BOOTSTRAP):
         return "runtime"
     if parts[:2] == ("crates", "common"):
         return "common"
@@ -310,8 +312,8 @@ def dependency_problems(root, location, name, dependency, base):
 
 
 
-def crate_trait_exports(member, sources, namespaces):
-    """Resolve public re-export chains across source files and inline modules."""
+def crate_reexport_edges(member, sources, namespaces):
+    """Collect public re-exports across source files and inline modules."""
     edges = []
     def normalize(path, module):
         path = path.lstrip(":")
@@ -342,6 +344,12 @@ def crate_trait_exports(member, sources, namespaces):
         if parts and parts[0] == "src": parts.pop(0)
         if parts and parts[-1] in {"lib", "main", "mod"}: parts.pop()
         visit(rust_code(source.read_text(encoding="utf-8-sig")), "crate::" + "".join(part + "::" for part in parts))
+    return edges
+
+
+def crate_trait_exports(member, sources, namespaces):
+    """Resolve public re-export chains across source files and inline modules."""
+    edges = crate_reexport_edges(member, sources, namespaces)
     known = {namespace + "::Plugin" for namespace in namespaces}
     for _ in range(len(edges) + 1):
         previous = set(known)
@@ -497,6 +505,74 @@ def removed_cordis_service_calls(root, member):
                 )
     return problems
 
+def resolve_model_symbols(symbols, imports):
+    """Follow imports of the guarded types, including module aliases and globs."""
+    symbols = dict(symbols)
+    for _ in imports:
+        additions = {}
+        for target, origin in imports:
+            origin = origin.removesuffix("::self")
+            if origin.endswith("::*"):
+                prefix = origin[:-1]
+                additions.update(
+                    (target.removesuffix("*") + path[len(prefix):], symbol)
+                    for path, symbol in symbols.items()
+                    if path.startswith(prefix) and "::" not in path[len(prefix):]
+                )
+            else:
+                additions.update(
+                    (target + path[len(origin):], symbol)
+                    for path, symbol in symbols.items()
+                    if path == origin or path.startswith(origin + "::")
+                )
+        if additions.items() <= symbols.items():
+            break
+        symbols.update(additions)
+    return symbols
+
+
+def model_runtime_violations(code, qualified, inherited):
+    code, children = split_scopes(code)
+    imports = []
+    for item in expanded_imports(code):
+        path, _, alias = item.partition(" as ")
+        imports.append((alias.strip() or path.rsplit("::", 1)[-1], path))
+    imports.extend((alias or path, path) for path, alias in re.findall(
+        r"\bextern\s+crate\s+(\w+)(?:\s+as\s+(\w+))?\s*;", code
+    ))
+    imports.extend((name, re.sub(r"\s+", "", path).lstrip(":")) for name, path in re.findall(
+        rf"\btype\s+(\w+)\s*=\s*({RUST_PATH})\s*;", code
+    ))
+    visible = resolve_model_symbols(inherited, imports)
+    def symbol(path):
+        return visible.get(re.sub(r"\s+", "", path).lstrip(":"))
+
+    violations = set()
+    implementations = re.findall(rf"\bimpl\b[^;{{}}]*?(?<![\w:])({RUST_PATH})\s+for\b", code)
+    if any(symbol(path) == "LlmRuntimeApi" for path in implementations):
+        violations.add("implement LlmRuntimeApi")
+    constructors = re.findall(rf"(?<![\w:])(?:({RUST_PATH})|<\s*({RUST_PATH})\s*>)\s*::\s*new\b", code)
+    if any(symbol(path or qualified_path) == "PreparedCall" for path, qualified_path in constructors):
+        violations.add("construct PreparedCall")
+    for child, module in children:
+        violations.update(model_runtime_violations(child, qualified, qualified if module else visible))
+    return violations
+
+
+def model_runtime_problems(member, location, namespaces, sources):
+    symbols = {f"{namespace}::inference::{symbol}": symbol
+               for namespace in namespaces for symbol in ("LlmRuntimeApi", "PreparedCall")}
+    imports = crate_reexport_edges(member, sources, namespaces)
+    qualified = resolve_model_symbols(symbols, imports)
+    return [
+        f"{location / source.relative_to(member)}: bootstrap must not {violation}; "
+        "cac-llm owns model runtime implementation"
+        for source in sorted(sources)
+        for violation in model_runtime_violations(
+            rust_code(source.read_text(encoding="utf-8-sig")), qualified, qualified
+        )
+    ]
+
 
 def check_boundaries(root):
     root = root.resolve()
@@ -534,6 +610,8 @@ def check_boundaries(root):
         problems.extend(ownership_problems(location, manifest))
         namespaces = {"cordis_rs", "cordis_plugin_sdk", "cordis_kernel"}
         uses_cordis = False
+
+        model_namespaces = {"model_access_contracts"}
         provider_roots = {"std": {"std"}, "tokio": {"tokio"}}
         for table, production in dependency_tables(manifest):
             for name, dependency in table.items():
@@ -551,12 +629,16 @@ def check_boundaries(root):
                     continue
                 if package in {"cordis-rs", "cordis-plugin-sdk", "cordis-kernel"}:
                     namespaces.add(name.replace("-", "_"))
+                if package == "model-access-contracts":
+                    model_namespaces.add(name.replace("-", "_"))
                 if package == "tokio":
                     provider_roots["tokio"].add(name.replace("-", "_"))
                 problems.extend(dependency_problems(root, location, name, dependency, base))
         if uses_cordis:
             problems.extend(removed_cordis_service_calls(root, member))
         sources = production_sources(member, targets)
+        if location == BOOTSTRAP:
+            problems.extend(model_runtime_problems(member, location, model_namespaces, sources))
         lifecycle_sources = production_sources(
             member,
             targets,

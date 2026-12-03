@@ -77,6 +77,7 @@ dependencies = [
 name = "agent-local-credentials"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "rustix",
  "thiserror",
  "windows-sys 0.61.2",
@@ -855,6 +856,7 @@ name = "codeagent-plugin-cac-llm"
 version = "0.1.0"
 dependencies = [
  "agent-runtime-contracts",
+ "async-stream",
  "axum",
  "bytes",
  "cac-codec-openai",
@@ -903,6 +905,21 @@ dependencies = [
  "core-contracts",
  "core-plugin-catalog",
  "core-runtime-services",
+ "tokio",
+]
+
+[[package]]
+name = "codeagent-plugin-cli-permission-commands"
+version = "0.1.0"
+dependencies = [
+ "cli-framework",
+ "cmdline-contracts",
+ "cmdline-host",
+ "cordis-plugin-sdk",
+ "core-contracts",
+ "core-plugin-catalog",
+ "serde",
+ "serde_json",
  "tokio",
 ]
 
@@ -1628,7 +1645,6 @@ dependencies = [
  "authorization-and-approval-contracts",
  "axum",
  "background-jobs-contracts",
- "base64 0.22.1",
  "cli-framework",
  "cmdline-contracts",
  "cmdline-host",
@@ -1638,6 +1654,7 @@ dependencies = [
  "codeagent-plugin-cac-llm",
  "codeagent-plugin-cli-flag-commands",
  "codeagent-plugin-cli-integration",
+ "codeagent-plugin-cli-permission-commands",
  "codeagent-plugin-cli-serve-commands",
  "codeagent-plugin-configuration-and-feature-flags",
  "codeagent-plugin-core-primitives",
@@ -1652,6 +1669,7 @@ dependencies = [
  "codeagent-plugin-model-providers",
  "codeagent-plugin-model-selection",
  "codeagent-plugin-observability-service",
+ "codeagent-plugin-permission",
  "codeagent-plugin-plugin-framework",
  "codeagent-plugin-runtime-diagnostics",
  "codeagent-plugin-sandbox-isolation",

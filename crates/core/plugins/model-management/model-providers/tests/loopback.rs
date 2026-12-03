@@ -2,7 +2,6 @@
 
 use axum::{Json, Router, http::HeaderMap, http::StatusCode, routing::post};
 use codeagent_plugin_model_providers::LoopbackModelProvider;
-use cordis_plugin_sdk::sdk::PropertyContextExt as _;
 use core_contracts::{CallContext, ErrorCategory};
 use core_contracts::{
     KernelMessage, KernelModelProvider, KernelModelRequest, ModelAction, ModelUsage, TextOperation,
@@ -384,7 +383,7 @@ async fn oversized_body_and_invalid_usage_are_rejected() {
 #[tokio::test]
 async fn model_advertises_only_selected_definitions_from_the_native_catalog() {
     use codeagent_plugin_tool_execution::{TextToolCatalog, TextToolCatalogPlugin};
-    use cordis_plugin_sdk::{PreparedPlugin, Runtime};
+    use cordis_plugin_sdk::{PreparedPlugin, Runtime, ServiceVisibility, sdk::PropertyContextExt};
 
     let runtime = Runtime::new(tokio::runtime::Handle::current());
     let runtime_context = runtime.context();
@@ -394,7 +393,7 @@ async fn model_advertises_only_selected_definitions_from_the_native_catalog() {
         .unwrap();
     let catalog = runtime_context
         .reflect()
-        .get::<TextToolCatalog>(cordis_plugin_sdk::ServiceVisibility::Published)
+        .get::<TextToolCatalog>(ServiceVisibility::Published)
         .unwrap()
         .unwrap();
     let expected = [TextOperation::Uppercase, TextOperation::SaveArtifact].map(|operation| {

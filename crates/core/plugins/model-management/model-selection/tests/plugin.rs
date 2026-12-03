@@ -2,8 +2,7 @@ use agent_runtime_contracts::TurnAdmissionScope;
 use codeagent_plugin_model_selection::{ModelSelectionPlugin, SelectionConfig};
 use codeagent_plugin_session_management::storage::SqliteStore;
 use context_management_contracts::{SessionCreateCommand, SessionCreator};
-use cordis_plugin_sdk::sdk::PropertyContextExt as _;
-use cordis_plugin_sdk::{PreparedPlugin, Runtime};
+use cordis_plugin_sdk::{PreparedPlugin, Runtime, ServiceVisibility, sdk::PropertyContextExt};
 use core_contracts::ModelRef;
 use model_access_contracts::{
     ModelSelectionBackend, ModelSelectionCatalog, ModelSelectionCommit, ModelSelectionError,
@@ -84,7 +83,7 @@ async fn manual_choice_and_personal_default_keep_separate_lifetimes() {
         .unwrap();
     let selector = context
         .reflect()
-        .get::<ModelSelector>(cordis_plugin_sdk::ServiceVisibility::Published)
+        .get::<ModelSelector>(ServiceVisibility::Published)
         .unwrap()
         .unwrap();
     assert_eq!(selector.default_preference(OWNER).unwrap(), None);
@@ -167,7 +166,7 @@ async fn manual_choice_and_personal_default_keep_separate_lifetimes() {
         .unwrap();
     let selector = context
         .reflect()
-        .get::<ModelSelector>(cordis_plugin_sdk::ServiceVisibility::Published)
+        .get::<ModelSelector>(ServiceVisibility::Published)
         .unwrap()
         .unwrap();
     assert_eq!(
@@ -254,7 +253,7 @@ async fn write_validating_during_retirement_cannot_overwrite_the_next_generation
         .unwrap();
     let old_selector = context
         .reflect()
-        .get::<ModelSelector>(cordis_plugin_sdk::ServiceVisibility::Published)
+        .get::<ModelSelector>(ServiceVisibility::Published)
         .unwrap()
         .unwrap();
     let pending = tokio::task::spawn_blocking(move || {
@@ -281,7 +280,7 @@ async fn write_validating_during_retirement_cannot_overwrite_the_next_generation
         .unwrap();
     let selector = context
         .reflect()
-        .get::<ModelSelector>(cordis_plugin_sdk::ServiceVisibility::Published)
+        .get::<ModelSelector>(ServiceVisibility::Published)
         .unwrap()
         .unwrap();
     selector

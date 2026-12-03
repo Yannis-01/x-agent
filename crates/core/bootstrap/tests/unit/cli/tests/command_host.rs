@@ -23,7 +23,7 @@ async fn product_cli_registers_commands_before_ready_and_retires_them_on_shutdow
     )
     .await
     .unwrap();
-    assert_eq!(runtime.health_observer().snapshot().active_fibers, 6);
+    assert_eq!(runtime.health_observer().snapshot().active_fibers, 10);
     let login_cli = PluginId::from("identity_and_credentials.platform_login_cli");
     assert_eq!(
         runtime.settled_state(&login_cli).await.unwrap(),
