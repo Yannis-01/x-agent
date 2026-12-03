@@ -57,10 +57,10 @@ impl SessionBacklogs {
         let mut buckets = write(&self.buckets);
         let bucket = buckets.entry(key).or_default();
         // 单会话保底配额：高频会话只挤兑自己的旧游标。
-        if bucket.len() >= self.per_session_max {
-            if let Some(evicted) = bucket.pop_front() {
-                self.note_eviction(evicted.sequence);
-            }
+        if bucket.len() >= self.per_session_max
+            && let Some(evicted) = bucket.pop_front()
+        {
+            self.note_eviction(evicted.sequence);
         }
         bucket.push_back(event);
         // 全局总量上限：从最胖会话淘汰最旧，保证 20:1 的多窗口共存。

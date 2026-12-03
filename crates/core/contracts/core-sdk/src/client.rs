@@ -296,7 +296,10 @@ impl Client {
             return Ok(ResumedSubscription {
                 snapshot,
                 reset_projection: true,
-                subscription: EventSubscription::new(SubscriptionConnection::Sse(stream), cursor),
+                subscription: EventSubscription::new(
+                    SubscriptionConnection::Sse(Box::new(stream)),
+                    cursor,
+                ),
             });
         }
         let snapshot = self.get_snapshot(session).await?;

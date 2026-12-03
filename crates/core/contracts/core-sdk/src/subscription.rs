@@ -31,7 +31,7 @@ pub struct EventSubscription {
 }
 
 pub(crate) enum SubscriptionConnection {
-    Sse(BusSubscription),
+    Sse(Box<BusSubscription>),
     WebSocket(Box<WebSocketSubscription>),
 }
 

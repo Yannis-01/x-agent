@@ -9,7 +9,7 @@ use std::{future::Future, net::SocketAddr, time::Duration};
 use tokio::{sync::mpsc, time::sleep};
 
 pub enum Update {
-    Event(Event),
+    Event(Box<Event>),
     Retry,
     RecoveryRequired,
     Reconnected {
@@ -61,7 +61,7 @@ impl Follower {
         loop {
             match stream.next_event().await {
                 Ok(Some(event)) => {
-                    if updates.send(Update::Event(event)).await.is_err() {
+                    if updates.send(Update::Event(Box::new(event))).await.is_err() {
                         return;
                     }
                     backoff = initial_backoff;

@@ -199,7 +199,7 @@ async fn polling_survives_a_concurrent_session_event() {
     let deadline = Duration::from_secs(2);
     timeout(deadline, pending.notified()).await.unwrap();
     send_event
-        .send(Update::Event(core_sdk::Event {
+        .send(Update::Event(Box::new(core_sdk::Event {
             event_id: "fixture-event".into(),
             event_type: "FixtureProjectionEvent".into(),
             event_version: 1,
@@ -212,7 +212,7 @@ async fn polling_survives_a_concurrent_session_event() {
             payload: None,
             payload_digest: None,
             occurred_at: "2026-11-23T00:00:00Z".into(),
-        }))
+        })))
         .await
         .unwrap();
     timeout(deadline, events_written.notified()).await.unwrap();

@@ -258,13 +258,18 @@ where
         async move { upgrade.on_upgrade(serve) }
     });
     let (address, task) =
-        listen(Router::new().route("/api/v1/sessions/{id}/events/ws", route)).await;
+        listen(Router::new()
+            .route("/api/v1/sessions/{id}/events/ws", route)
+            .route("/api/v1/sessions/{id}/snapshot", get(|| async {
+                Json(json!({"session_id":SESSION,"state":"Active","state_version":0,"last_sequence":0,
+                    "snapshot_id":null,"snapshot_json":null,"schema_version":null}))
+            }))).await;
     let client = Client::connect(address, None).await.unwrap();
     let subscription = client
         .subscribe_events(&SESSION.into(), SubscriptionTransport::WebSocket, None)
         .await
         .unwrap();
-    (client, subscription, task)
+    (client, subscription.subscription, task)
 }
 
 async fn command(socket: &mut WebSocket) -> Value {

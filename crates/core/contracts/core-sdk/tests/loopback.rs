@@ -184,11 +184,13 @@ async fn http_and_both_live_transports_share_durable_event_identity() {
     let mut sse = client
         .subscribe_events(&session, SubscriptionTransport::Sse, Some(&cursor))
         .await
-        .unwrap();
+        .unwrap()
+        .subscription;
     let mut ws = client
         .subscribe_events(&session, SubscriptionTransport::WebSocket, Some(&cursor))
         .await
-        .unwrap();
+        .unwrap()
+        .subscription;
     client
         .submit_turn(&SubmitTurn::new(
             "req".into(),

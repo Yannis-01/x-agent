@@ -240,33 +240,56 @@ async fn listen(app: Router) -> (SocketAddr, JoinHandle<()>) {
 
 #[tokio::test]
 async fn sse_can_read_fragmented_frames_and_does_not_advance_on_a_gap() {
-    let body = concat!(
-        ": cadence\r\n\r\n",
-        "id: s-test:1\r\n",
-        "data: {\"event_id\":\"e1\",\"event_type\":\"demo\",\"event_version\":1,\r\n",
-        "data: \"durability\":\"durable\",\"session_id\":\"s-test\",\"sequence\":1,\r\n",
-        "data: \"cursor\":\"s-test:1\",\"occurred_at\":\"2026-11-22T00:00:00Z\",\"payload\":null}\r\n\r\n",
-        "data: {\"event_id\":\"e3\",\"event_type\":\"demo\",\"event_version\":1,",
-        "\"durability\":\"durable\",\"session_id\":\"s-test\",\"sequence\":3,",
-        "\"cursor\":\"s-test:3\",\"occurred_at\":\"2026-11-22T00:00:00Z\",\"payload\":{}}\r\r"
-    );
-    let route = get(move || async move {
-        let bytes = body
-            .as_bytes()
-            .chunks(7)
-            .map(|part| Ok::<_, Infallible>(Bytes::copy_from_slice(part)));
-        Response::builder()
-            .header("content-type", "text/event-stream; charset=utf-8")
-            .body(Body::from_stream(stream::iter(bytes)))
-            .unwrap()
+    const EPOCH: &str = "0123456789abcdef0123456789abcdef";
+    let mut body = ": cadence\r\n\r\n".to_owned();
+    for sequence in [1, 3] {
+        let id = format!("evt_{EPOCH}_{sequence}");
+        let envelope = json!({
+            "id":id,"type":"session.updated","sourceSequence":sequence,
+            "properties":{"sessionID":SESSION,"sessionSequence":sequence,
+                "eventID":format!("e{sequence}"),"eventType":"demo","eventVersion":1,
+                "occurredAt":"2026-11-22T00:00:00Z","payload":null}
+        });
+        let data = envelope
+            .to_string()
+            .replace(",\"properties\"", ",\r\ndata: \"properties\"");
+        body.push_str(&format!(
+            "event: session.updated\r\nid: {id}\r\ndata: {data}\r\n\r\n"
+        ));
+    }
+    let route = get(move || {
+        let body = body.clone();
+        async move {
+            let bytes: Vec<_> = body
+                .as_bytes()
+                .chunks(7)
+                .map(|part| Ok::<_, Infallible>(Bytes::copy_from_slice(part)))
+                .collect();
+            Response::builder()
+                .header("content-type", "text/event-stream; charset=utf-8")
+                .body(Body::from_stream(stream::iter(bytes)))
+                .unwrap()
+        }
     });
-    let (address, task) =
-        listen(Router::new().route("/api/v1/sessions/{id}/events/stream", route)).await;
+    let (address, task) = listen(Router::new().route("/api/v1/event", route).route(
+        "/api/v1/event/snapshot",
+        get(|| async {
+            Json(
+                json!({"epoch":EPOCH,"last_event_id":format!("evt_{EPOCH}_0"),
+                "source_sequence":0,"state":{"sessions":[{"snapshot":{
+                    "session_id":SESSION,"state":"Active","state_version":0,"last_sequence":0,
+                    "snapshot_id":null,"snapshot_json":null,"schema_version":null
+                }}]}}),
+            )
+        }),
+    ))
+    .await;
     let client = Client::connect(address, None).await.unwrap();
     let mut subscription = client
         .subscribe_events(&SessionId::from(SESSION), SubscriptionTransport::Sse, None)
         .await
-        .unwrap();
+        .unwrap()
+        .subscription;
     let first = subscription.next_event().await.unwrap().unwrap();
     assert_eq!(first.payload, Some(serde_json::Value::Null));
     assert_eq!(subscription.cursor().sequence(), 1);
