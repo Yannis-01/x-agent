@@ -1,22 +1,21 @@
 //! Request-scoped model invocation. The host supplies authenticated context.
 
 use agent_runtime_contracts::TurnAdmissionScope;
+use codeagent_plugin_agent_runtime::v1::agent_loop::TurnModelRuntime;
 use core_contracts::{
-    CallContext, CancellationToken, ErrorCategory, KernelMessage, KernelModelProvider,
-    KernelModelRequest, Modality, ModelAction, ModelCapabilities, ModelChunk, ModelContentBlock,
-    ModelFailure, ModelFailureDetail, ModelRef, ModelRouteScope, TextProviderIdentity,
-    TextToolCall, TextToolFeedback,
+    CallContext, CancellationToken, ErrorCategory, KernelMessage, KernelModelRequest, Modality,
+    ModelAction, ModelCapabilities, ModelChunk, ModelContentBlock, ModelFailure,
+    ModelFailureDetail, ModelRef, ModelRouteScope, TextToolCall, TextToolFeedback,
 };
 use futures_util::StreamExt;
 use model_access_contracts::{
     ModelSelectionBackend,
     inference::{
-        AdapterCall, AdapterMessage, BlockHeader, CallControls, CallFailure, CallParams,
-        CallPurpose, Chunk, ChunkStream, CodecHandle, ContentBlock, CoreError, LlmRuntimeApi,
-        MessageContent, ModelContextWindow, ModelInfo, ModelReply, ModelTargetOptions,
-        PROTOCOL_PROFILE_UNREGISTERED, PrepareCallOptions, PreparedCall, ProtocolCodec,
-        ProtocolProfile, RetryHint, Role, RuntimeFuture, StopReason, SystemBlock,
-        TransportPreference,
+        AdapterCall, BlockHeader, CallControls, CallFailure, CallPurpose, Chunk, ChunkStream,
+        CodecHandle, ContentBlock, CoreError, LlmRuntimeApi, MessageContent, ModelContextWindow,
+        ModelInfo, ModelReply, ModelTargetOptions, PROTOCOL_PROFILE_UNREGISTERED,
+        PrepareCallOptions, PreparedCall, ProtocolCodec, ProtocolProfile, RetryHint, Role,
+        RuntimeFuture, StopReason, TransportPreference,
     },
     services::{BoundModelRoute as BoundRoute, LlmRuntime, ModelProviderService},
 };
@@ -35,56 +34,25 @@ const MODEL_UNAVAILABLE: CoreError = CoreError::Unavailable {
     code: "MODEL_UNAVAILABLE",
 };
 
-/// 门 B 的 Turn 已由宿主验证固定路由和配置身份，保留内核端口与观测器。
-pub(crate) struct TurnModelProvider<'a>(pub &'a ModelProviderService);
+/// 为已验证的 Turn Provider 创建每次模型调用的运行时。
+pub(crate) struct BoundTurnRuntime<'a>(pub &'a ModelProviderService);
 
-impl KernelModelProvider for TurnModelProvider<'_> {
-    fn preflight(
+impl TurnModelRuntime for BoundTurnRuntime<'_> {
+    fn bind(
         &self,
         request: &KernelModelRequest<'_>,
-        context: &CallContext,
-    ) -> Result<(), ErrorCategory> {
-        self.0.preflight(request, context)?;
-        let route = self.0.bind_model()?;
-        require_text(route.model_capabilities(), !request.messages.is_empty())?;
-        validate_window(
-            route.model_capabilities(),
-            None,
-            u32::try_from(request.remaining_tokens).ok(),
-        )
-        .map_err(|failure| failure.category)
-    }
-
-    fn text_provider_identity(&self) -> Option<TextProviderIdentity> {
-        self.0.text_provider_identity()
-    }
-
-    fn approval_provider_identity(&self) -> Option<TextProviderIdentity> {
-        self.0.approval_provider_identity()
-    }
-
-    fn pins_dispatch_configuration(&self) -> bool {
-        self.0.pins_dispatch_configuration()
-    }
-
-    async fn complete(
-        &self,
-        request: KernelModelRequest<'_>,
         context: CallContext,
-    ) -> Result<core_contracts::ModelReply, ModelFailure> {
-        let route = self.0.bind_model()?;
-        let input = turn_input(&request, &context);
-        let budget = TurnBudget {
-            tokens: request.remaining_tokens,
-            cost_micros: request.remaining_cost_micros,
-        };
-        let prepared = prepare_bound(route, context, None, CallControls::default(), Some(budget));
-        kernel_reply(
-            prepared
-                .complete(input)
-                .await
-                .map_err(CallFailure::into_kernel_failure)?,
-        )
+    ) -> Box<dyn LlmRuntimeApi + '_> {
+        Box::new(ScopedModelRuntime {
+            source: RouteSource::Turn {
+                provider: self.0,
+                budget: TurnBudget {
+                    tokens: request.remaining_tokens,
+                    cost_micros: request.remaining_cost_micros,
+                },
+            },
+            context,
+        })
     }
 }
 
@@ -92,79 +60,6 @@ impl KernelModelProvider for TurnModelProvider<'_> {
 struct TurnBudget {
     tokens: u64,
     cost_micros: u64,
-}
-
-fn turn_input(request: &KernelModelRequest<'_>, context: &CallContext) -> AdapterCall {
-    let mut system = Vec::new();
-    let mut messages = Vec::new();
-    for message in request.messages {
-        let text = |text: &str| MessageContent::Text(text.to_owned());
-        let block = |block| MessageContent::Blocks(vec![block]);
-        let (role, content) = match message {
-            KernelMessage::System(text) if messages.is_empty() => {
-                system.push(SystemBlock {
-                    text: text.clone(),
-                    cache_control: None,
-                });
-                continue;
-            }
-            KernelMessage::System(text) => (
-                Role::User,
-                block(ContentBlock::Extension {
-                    block_type: "kernel.system".into(),
-                    payload: serde_json::json!(text),
-                }),
-            ),
-            KernelMessage::RetrievedContext(text) => (
-                Role::User,
-                block(ContentBlock::Extension {
-                    block_type: "kernel.retrieved_context".into(),
-                    payload: serde_json::json!(text),
-                }),
-            ),
-            KernelMessage::User(value) => (Role::User, text(value)),
-            KernelMessage::Assistant(value) => (Role::Assistant, text(value)),
-            KernelMessage::ToolCall(call) => (
-                Role::Assistant,
-                block(tool_block(
-                    call.call_id.clone(),
-                    tool_execution_contracts::services::text_tool_name(call.operation).into(),
-                    serde_json::json!({"text": call.text}),
-                )),
-            ),
-            KernelMessage::ToolResult { call_id, feedback } => {
-                let (content, denied) = match feedback {
-                    TextToolFeedback::Completed(value) => (Some(text(value)), false),
-                    TextToolFeedback::Denied => (None, true),
-                };
-                (
-                    Role::User,
-                    block(ContentBlock::ToolResult {
-                        tool_use_id: call_id.clone(),
-                        content,
-                        is_error: Some(denied),
-                        cache_control: None,
-                    }),
-                )
-            }
-        };
-        messages.push(AdapterMessage { role, content });
-    }
-    let mut params = CallParams::default();
-    params.max_tokens = u32::try_from(request.remaining_tokens).ok();
-    let mut metadata = model_access_contracts::inference::CallMetadata::default();
-    metadata.legacy_event_sink = context.model_call_metadata().legacy_event_sink.clone();
-    AdapterCall {
-        messages,
-        system,
-        tools: Vec::new(),
-        params,
-        metadata,
-        purpose: CallPurpose::Primary,
-        budget: None,
-        task_budget: None,
-        signal: context.cancellation_token.clone(),
-    }
 }
 
 fn kernel_tool(
@@ -191,30 +86,49 @@ fn kernel_tool(
     })
 }
 
-fn kernel_reply(reply: ModelReply) -> Result<core_contracts::ModelReply, ModelFailure> {
-    let usage = reply.usage;
-    let invalid_reply = |category| ModelFailure::from(category).with_usage(Some(usage));
-    let [block] =
-        <[_; 1]>::try_from(reply.content).map_err(|_| invalid_reply(ErrorCategory::Validation))?;
-    let action = match block {
-        ContentBlock::Text { text, .. } => ModelAction::Final(text),
-        ContentBlock::ToolUse {
-            id, name, input, ..
-        } => ModelAction::TextTool(kernel_tool(id, &name, &input).map_err(invalid_reply)?),
-        _ => return Err(invalid_reply(ErrorCategory::Validation)),
-    };
-    Ok(core_contracts::ModelReply { action, usage })
-}
-
 pub(crate) struct ScopedModelRuntime<'a> {
-    pub catalog: &'a LlmRuntime,
-    pub selector: Option<&'a dyn ModelSelectionBackend>,
-    pub routes: Option<&'a ModelRouteScope>,
-    pub context: CallContext,
+    source: RouteSource<'a>,
+    context: CallContext,
 }
 
-impl ScopedModelRuntime<'_> {
-    fn target(&self, target: Option<ModelTargetOptions>) -> Result<ModelRef, CoreError> {
+enum RouteSource<'a> {
+    Catalog(CatalogScope<'a>),
+    Turn {
+        provider: &'a ModelProviderService,
+        budget: TurnBudget,
+    },
+}
+
+struct CatalogScope<'a> {
+    catalog: &'a LlmRuntime,
+    selector: Option<&'a dyn ModelSelectionBackend>,
+    routes: Option<&'a ModelRouteScope>,
+}
+
+impl<'a> ScopedModelRuntime<'a> {
+    pub(crate) fn for_catalog(
+        catalog: &'a LlmRuntime,
+        selector: Option<&'a dyn ModelSelectionBackend>,
+        routes: Option<&'a ModelRouteScope>,
+        context: CallContext,
+    ) -> Self {
+        Self {
+            source: RouteSource::Catalog(CatalogScope {
+                catalog,
+                selector,
+                routes,
+            }),
+            context,
+        }
+    }
+}
+
+impl CatalogScope<'_> {
+    fn target(
+        &self,
+        target: Option<ModelTargetOptions>,
+        context: &CallContext,
+    ) -> Result<ModelRef, CoreError> {
         let target = target.unwrap_or_default();
         if target
             .model_id
@@ -255,7 +169,7 @@ impl ScopedModelRuntime<'_> {
         let admission = self.routes.map_or(TurnAdmissionScope::Launcher, |scope| {
             TurnAdmissionScope::Owner(&scope.owner_id)
         });
-        let model = match (self.selector, &self.context.session_id) {
+        let model = match (self.selector, &context.session_id) {
             (Some(selector), Some(session)) => selector
                 .current(session.as_str(), admission)
                 .map(|choice| choice.model)
@@ -297,12 +211,22 @@ impl LlmRuntimeApi for ScopedModelRuntime<'_> {
                 return Err(CoreError::Timeout);
             }
             let options = options.unwrap_or_default();
-            let model = self.target(options.target)?;
-            let route = match self.routes {
-                Some(scope) => self.catalog.bind_model_for(scope, &model),
-                None => self.catalog.bind_model(&model),
-            }
-            .map_err(CoreError::from)?;
+            let (route, budget) = match &self.source {
+                RouteSource::Catalog(scope) => {
+                    let model = scope.target(options.target, &self.context)?;
+                    let route = match scope.routes {
+                        Some(routes) => scope.catalog.bind_model_for(routes, &model),
+                        None => scope.catalog.bind_model(&model),
+                    }?;
+                    (route, None)
+                }
+                RouteSource::Turn { provider, budget } => {
+                    if options.target.is_some() {
+                        return Err(CoreError::InvalidConfig);
+                    }
+                    (provider.bind_model()?, Some(*budget))
+                }
+            };
             if route.protocol_profile().is_some_and(|profile| {
                 !codeagent_plugin_model_providers::HttpsCodecRegistry::builtins().contains(profile)
             }) {
@@ -314,12 +238,18 @@ impl LlmRuntimeApi for ScopedModelRuntime<'_> {
             if controls.max_output_tokens_override == Some(0) {
                 return Err(CoreError::InvalidConfig);
             }
-            Ok(prepare_bound(
-                route,
-                self.context.clone(),
-                signal,
-                controls,
+            let model = route.model_ref().clone();
+            let context = self.context.clone();
+            Ok(PreparedCall::new(
+                ModelInfo {
+                    model: model.clone(),
+                    capabilities: route.model_capabilities().clone(),
+                },
+                RetryHint {
+                    max_attempts: route.retry_max_attempts(),
+                },
                 None,
+                move |call| stream_route(route, model, context, signal, controls, call, budget),
             ))
         })
     }
@@ -329,11 +259,27 @@ impl LlmRuntimeApi for ScopedModelRuntime<'_> {
         target: Option<ModelTargetOptions>,
     ) -> RuntimeFuture<'_, ModelContextWindow> {
         Box::pin(async move {
-            let model = self.target(target)?;
-            let context_window = self
-                .catalog
-                .model_capabilities_for(self.routes, &model)
-                .and_then(|capabilities| capabilities.context_window)
+            let (model, context_window) = match &self.source {
+                RouteSource::Catalog(scope) => {
+                    let model = scope.target(target, &self.context)?;
+                    let window = scope
+                        .catalog
+                        .model_capabilities_for(scope.routes, &model)
+                        .and_then(|capabilities| capabilities.context_window);
+                    (model, window)
+                }
+                RouteSource::Turn { provider, .. } => {
+                    if target.is_some() {
+                        return Err(CoreError::InvalidConfig);
+                    }
+                    let route = provider.bind_model()?;
+                    (
+                        route.model_ref().clone(),
+                        route.model_capabilities().context_window,
+                    )
+                }
+            };
+            let context_window = context_window
                 .filter(|size| *size > 0)
                 .ok_or(MODEL_UNAVAILABLE)?;
             Ok(ModelContextWindow {
@@ -351,27 +297,6 @@ impl LlmRuntimeApi for ScopedModelRuntime<'_> {
         codeagent_plugin_model_providers::HttpsCodecRegistry::builtins()
             .register_native(profile, codec)
     }
-}
-
-fn prepare_bound(
-    route: BoundRoute,
-    context: CallContext,
-    signal: Option<CancellationToken>,
-    controls: CallControls,
-    turn: Option<TurnBudget>,
-) -> PreparedCall {
-    let model = route.model_ref().clone();
-    PreparedCall::new(
-        ModelInfo {
-            model: model.clone(),
-            capabilities: route.model_capabilities().clone(),
-        },
-        RetryHint {
-            max_attempts: route.retry_max_attempts(),
-        },
-        None,
-        move |call| stream_route(route, model, context, signal, controls, call, turn),
-    )
 }
 
 fn stream_route(
@@ -440,7 +365,12 @@ fn stream_route(
             remaining_tokens: output_limit.map_or_else(|| turn.map_or(u64::MAX, |budget| budget.tokens), u64::from),
             remaining_cost_micros: turn.map_or(0, |budget| budget.cost_micros),
         };
-        let mut source = dispatch_bound(route, request, context, signal, Some(call.signal));
+        let source = dispatch_bound(route, request, context, signal, Some(call.signal), turn.is_none());
+        let mut source = if turn.is_some() {
+            crate::observability::component::observe_model_stream(source)
+        } else {
+            source
+        };
         let mut completed = BTreeMap::new();
         while let Some(chunk) = source.next().await {
             match chunk {
@@ -486,6 +416,7 @@ fn dispatch_bound(
     context: CallContext,
     prepare_signal: Option<CancellationToken>,
     input_signal: Option<CancellationToken>,
+    emit_tokens: bool,
 ) -> core_contracts::ModelChunkStream<'_> {
     Box::pin(async_stream::stream! {
         let mut source = match route.dispatch_chunks(request, context.clone()) {
@@ -508,7 +439,7 @@ fn dispatch_bound(
                     ModelChunk::Finish(Err(ModelFailure::from_detail(ModelFailureDetail::Truncated)))
                 }),
             };
-            if let ModelChunk::TextDelta { text, .. } = &chunk {
+            if emit_tokens && let ModelChunk::TextDelta { text, .. } = &chunk {
                 context.emit_token(text);
             }
             let finished = matches!(chunk, ModelChunk::Finish(_));

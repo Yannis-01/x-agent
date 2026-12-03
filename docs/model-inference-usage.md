@@ -1,0 +1,113 @@
+# 模型调用接入指南
+
+本文面向权限模式、AgentLoop 和上下文模块的开发者。以 Core 当前实现为准，契约版本见根 [Cargo.toml](../Cargo.toml)。
+
+## 模型调用方式
+
+宿主按调用方的权限提供进程内 `LlmRuntimeApi` 句柄。一次推理先调用 `runtime.prepare_call(options, signal).await?`，再将 `AdapterCall` 交给 `PreparedCall`。调用方按结果形态选择两种方式之一。
+
+| 调用方式 | 返回内容 | 使用场景 |
+| --- | --- | --- |
+| `PreparedCall::complete(AdapterCall).await` | 聚合的终态或失败 | 权限模式的辅助判断等一次性推理 |
+| `PreparedCall::stream(AdapterCall)` | 逐块读取增量与 `Finish` 终态 | 目录模式下正式 Turn 的 AgentLoop 等流式用例 |
+
+每个 `PreparedCall` 只有一次分发资格。`complete` 内部消费同一条流直到收到 `Finish`。上下文模块查询容量时调用 `model_context_window`，读取实际 `ModelRef` 和窗口 token 数。
+
+## 权限模式旁路
+
+用例是权限模式需要模型协助分类或解释，最终权限判定仍由权限策略完成。当前 Core 提供通用进程内入口。权限模式的调用方需要由宿主接入，现有 [Probe](../crates/core/bootstrap/src/model_probe.rs) 可作为生产调用示例。
+
+1. 由可信宿主先认证主体并授权这次辅助推理，再调用 [`LocalService::model_inference`](../crates/core/bootstrap/src/service.rs)。宿主提供 `CallContext` 和已验证的 `ModelRouteScope`。工作区、主体必须相符。此入口遇到带 `turn_id` 的上下文、作用域不匹配或目录未装配时返回 `None`。需要关联到某轮的旁路任务，由宿主另建具有独立授权、截止时间和取消信号的辅助上下文。
+2. 优先显式指定获准的 `provider_id` 和完整 `model_id`。传 `None` 时使用当前会话模型，或者无会话时的个人及部署默认链。仅给模型 ID 时，跨接入重名会报配置错误。
+3. 用 `CallPurpose::Auxiliary` 表示通用辅助调用，同时设单次预算和宿主截止时间。当前实现将非主流程限制为单次发送。`AutoClassifier` 额外收紧到 8 秒，权限模块仍需自行完成授权。
+4. 将回复当作辅助判断的输入。模型失败或超时按权限模块既有策略处理，模型回复本身不能产生授权或替代审批。
+
+下面的调用从宿主已经给出的 `LlmRuntimeApi` 句柄开始。传入的取消令牌来自该辅助任务，`deadline` 是它的绝对截止时间。
+
+```rust
+use core_contracts::CancellationToken;
+use model_access_contracts::inference::{
+    AdapterCall, AdapterMessage, CallBudget, CallFailure, CallParams, CallPurpose,
+    CoreError, LlmRuntimeApi, MessageContent, ModelReply, ModelTargetOptions,
+    PrepareCallOptions, Role,
+};
+use std::{num::NonZeroU32, time::Instant};
+
+#[derive(Debug)]
+enum AuxiliaryError {
+    Prepare(CoreError),
+    Call(CallFailure),
+}
+
+async fn ask_for_assistance(
+    runtime: &dyn LlmRuntimeApi,
+    target: ModelTargetOptions,
+    input: String,
+    signal: CancellationToken,
+    deadline: Instant,
+) -> Result<ModelReply, AuxiliaryError> {
+    let prepared = runtime
+        .prepare_call(
+            Some(PrepareCallOptions { target: Some(target), controls: None }),
+            Some(signal.clone()),
+        )
+        .await
+        .map_err(AuxiliaryError::Prepare)?;
+
+    let mut params = CallParams::default();
+    params.max_tokens = Some(64);
+
+    prepared
+        .complete(AdapterCall {
+            messages: vec![AdapterMessage {
+                role: Role::User,
+                content: MessageContent::Text(input),
+            }],
+            system: vec![],
+            tools: vec![],
+            params,
+            metadata: Default::default(),
+            purpose: CallPurpose::Auxiliary,
+            budget: Some(CallBudget { max_attempts: NonZeroU32::MIN, deadline }),
+            task_budget: None,
+            signal,
+        })
+        .await
+        .map_err(AuxiliaryError::Call)
+}
+```
+
+当前兼容入口接受文本消息。非空 `tools` 和 `Some(task_budget)` 会在发网前返回校验失败。只有宿主掌握投影后请求的精确 token 数时，才填 `metadata.input_token_count`。窗口压力估算留给上下文模块。
+
+## AgentLoop 主流程
+
+目录模式下，调度器读取该 Turn 已接纳的模型和 Provider 配置身份，在派发前复核绑定，并向 AgentLoop 提供绑定本轮 Provider 的模型运行时。路由退休、配置身份变化或绑定缺失时，派发链返回对应错误。
+
+1. AgentLoop 用本轮消息、剩余 token、剩余费用和宿主提供的 `CallContext` 做本地预检。预检通过后，记录这一步的预算，再创建受本次调用的截止时间和取消信号约束的上下文。
+2. AgentLoop 将请求转换成 `CallPurpose::Primary` 的 `AdapterCall`，直接调用 `runtime.prepare_call(None, Some(input.signal.clone())).await`，然后调用 `prepared.stream(input)`。此处的 `None` 表示使用运行时已经绑定的本轮模型。
+3. AgentLoop 逐块读取流，将 `TextDelta` 转给宿主，收到 `Finish` 后取得内核动作或失败。成功和失败中已有的可信用量均按终态记账。成功终态里的工具动作交给工具权限检查。
+
+按 [目录路由绑定](../crates/core/bootstrap/src/scheduler/dispatch/catalog.rs)、[AgentLoop 的 `model_step`](../crates/core/plugins/execution-and-scheduling/agent-runtime/src/v1/agent_loop/execution.rs)、[运行时的 `prepare_call`](../crates/core/bootstrap/src/model_inference.rs) 和 [失败用量回归](../crates/core/bootstrap/tests/unit/model_inference.rs) 阅读源码。
+
+## 上下文查询模型窗口
+
+上下文只需要容量时，调用 `model_context_window`。这里返回的是实际绑定目标的原始窗口，单位为 token，未扣减预留输出、工具或压缩余量。查询不会准备或分发一次推理，也不会触发分类。
+
+```rust
+use model_access_contracts::inference::{
+    CoreError, LlmRuntimeApi, ModelContextWindow, ModelTargetOptions,
+};
+
+async fn read_window(
+    runtime: &dyn LlmRuntimeApi,
+    target: Option<ModelTargetOptions>,
+) -> Result<ModelContextWindow, CoreError> {
+    runtime.model_context_window(target).await
+}
+```
+
+- **接纳前或独立辅助任务**。宿主可用已授权的进程内句柄查询。传 `None` 查询当前模型；指定目标时同时提供接入与完整模型 ID。返回的 `window.model` 可作为随后准备调用的显式目标。
+- **已接纳的 Turn**。宿主用本轮已绑定的运行时调用 `model_context_window(None)`，再把返回的窗口传给需要容量的上下文模块。查询沿用这轮已复核的 Provider 绑定。`LocalService::model_inference` 面向独立进程内用例，正式 Turn 的运行时由调度器装配。
+- **目录没有有效窗口**。查询返回 `CoreError::Unavailable`。调用方应区分明确容量与估算，不把缺值当成某个模型家族的已声明容量。
+
+实现见 [窗口查询](../crates/core/bootstrap/src/model_inference.rs) 和 [查询不出网的回归](../crates/core/bootstrap/tests/unit/model_inference.rs)。

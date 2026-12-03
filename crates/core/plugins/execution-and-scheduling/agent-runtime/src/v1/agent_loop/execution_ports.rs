@@ -6,8 +6,18 @@ pub use core_contracts::{
     TextToolFeedback, TextToolOutcome,
 };
 use core_contracts::{ApprovalId, CallContext, ErrorCategory};
+use model_access_contracts::inference::LlmRuntimeApi;
 mod observation;
 pub use observation::{ModelCallObserver, ObservationFuture, TextProviderIdentity};
+
+/// Binds model routing and the remaining turn budget to a single model step.
+pub trait TurnModelRuntime: Sync {
+    fn bind(
+        &self,
+        request: &KernelModelRequest<'_>,
+        context: CallContext,
+    ) -> Box<dyn LlmRuntimeApi + '_>;
+}
 
 /// 纯文本内核的空工具端口，任何模型发出的工具请求都返回拒绝。
 pub struct EmptyToolGateway;

@@ -775,6 +775,7 @@ dependencies = [
  "futures-util",
  "getrandom 0.4.3",
  "hex",
+ "model-access-contracts",
  "observability-service-contracts",
  "rusqlite",
  "serde",

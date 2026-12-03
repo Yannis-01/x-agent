@@ -170,7 +170,7 @@ impl LocalService {
     }
 
     /// Bind model inference for a trusted host caller with an already authorized context.
-    /// The scheduler binds admitted Turns through their verified provider snapshot.
+    /// The scheduler gives admitted Turns the same API with a verified provider snapshot.
     pub fn model_inference<'a>(
         &'a self,
         context: core_contracts::CallContext,
@@ -188,15 +188,14 @@ impl LocalService {
         {
             return None;
         }
-        Some(crate::model_inference::ScopedModelRuntime {
-            catalog: self.state.model_catalog()?,
-            selector: self
-                .state
+        Some(crate::model_inference::ScopedModelRuntime::for_catalog(
+            self.state.model_catalog()?,
+            self.state
                 .model_selector()
                 .map(|selector| selector as &dyn model_access_contracts::ModelSelectionBackend),
             routes,
             context,
-        })
+        ))
     }
 
     pub(super) fn published_profile(

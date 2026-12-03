@@ -114,12 +114,7 @@ pub(crate) async fn test_provider(
     if let Some(scope) = &scope {
         context.workspace_id = scope.workspace_id.clone().map(Into::into);
     }
-    let runtime = ScopedModelRuntime {
-        catalog,
-        selector: None,
-        routes: scope.as_ref(),
-        context,
-    };
+    let runtime = ScopedModelRuntime::for_catalog(catalog, None, scope.as_ref(), context);
     let Ok(prepared) = runtime
         .prepare_call(
             Some(PrepareCallOptions {
