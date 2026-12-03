@@ -301,6 +301,13 @@
       "directory": "crates/core/plugins/agent-permissions-and-security/permission-approval",
       "package": "codeagent-plugin-permission-approval",
       "delivery": "mvp"
+    },
+    {
+      "plugin_id": "cli_serve_commands",
+      "domain": "interfaces-and-services",
+      "directory": "crates/core/plugins/interfaces-and-services/cli-serve-commands",
+      "package": "codeagent-plugin-cli-serve-commands",
+      "delivery": "mvp"
     }
   ],
   "required_directories": [

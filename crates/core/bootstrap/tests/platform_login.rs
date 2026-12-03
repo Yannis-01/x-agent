@@ -1192,9 +1192,14 @@ impl Drop for LoginServiceChild {
     }
 }
 
-/// SDV for the native service route of a distribution's CLI.
+/// SDV for both native service routes of a distribution's CLI.
 #[tokio::test]
 async fn sdv_distribution_cli_starts_required_native_service_with_its_extension() {
+    assert_required_service_with_extension("native-service", 1).await;
+    assert_required_service_with_extension("registered-serve", 2).await;
+}
+
+async fn assert_required_service_with_extension(route: &str, missing_provider_exit: i32) {
     use std::{
         io::{BufRead, BufReader, Read},
         process::Stdio,
@@ -1205,7 +1210,7 @@ async fn sdv_distribution_cli_starts_required_native_service_with_its_extension(
     let profile = profile_dir.path().join("required.yml");
     std::fs::write(&profile, REQUIRED_PROFILE_YAML).unwrap();
     let command = |data: &Path| {
-        let mut command = fixture_cli(data, "native-service");
+        let mut command = fixture_cli(data, route);
         command
             .env("CORE_PLATFORM_LOGIN_TEST_PROFILE", &profile)
             .env("CODEAGENT_BEARER_TOKEN", BEARER);
@@ -1221,7 +1226,7 @@ async fn sdv_distribution_cli_starts_required_native_service_with_its_extension(
             .spawn()
             .unwrap(),
     );
-    assert_eq!(default.wait().await.code(), Some(1));
+    assert_eq!(default.wait().await.code(), Some(missing_provider_exit));
     let mut error = String::new();
     default
         .0
@@ -1256,6 +1261,7 @@ async fn sdv_distribution_cli_starts_required_native_service_with_its_extension(
     );
     let stdout = custom.0.stdout.take().unwrap();
     let (listening, address) = oneshot::channel();
+    let registered = route == "registered-serve";
     let reader = tokio::task::spawn_blocking(move || {
         let mut stdout = BufReader::new(stdout);
         let address = stdout
@@ -1263,6 +1269,17 @@ async fn sdv_distribution_cli_starts_required_native_service_with_its_extension(
             .lines()
             .map_while(Result::ok)
             .find_map(|line| {
+                if registered {
+                    let ready = serde_json::from_str::<serde_json::Value>(&line).ok()?;
+                    if ready["type"] != "codeagent.server.ready" {
+                        return None;
+                    }
+                    return ready["base_url"]
+                        .as_str()?
+                        .strip_prefix("http://")?
+                        .parse()
+                        .ok();
+                }
                 line.strip_prefix("CodeAgent listening on http://")?
                     .parse()
                     .ok()
@@ -1280,20 +1297,29 @@ async fn sdv_distribution_cli_starts_required_native_service_with_its_extension(
         .await
         .unwrap();
     assert!(health.starts_with("HTTP/1.1 200"));
-    let headers = format!("Authorization: Bearer {BEARER}\r\nContent-Type: application/json\r\n");
-    let response = tokio::time::timeout(
-        timeout,
-        request(
-            address,
-            "POST",
-            "/api/v1/status/stop",
-            &headers,
-            r#"{"confirm":true}"#,
-        ),
-    )
-    .await
-    .unwrap();
-    assert!(response.starts_with("HTTP/1.1 202"), "{response}");
+    if cfg!(unix) && registered {
+        let signaled = std::process::Command::new("kill")
+            .args(["-INT", &custom.0.id().to_string()])
+            .status()
+            .unwrap();
+        assert!(signaled.success());
+    } else {
+        let headers =
+            format!("Authorization: Bearer {BEARER}\r\nContent-Type: application/json\r\n");
+        let response = tokio::time::timeout(
+            timeout,
+            request(
+                address,
+                "POST",
+                "/api/v1/status/stop",
+                &headers,
+                r#"{"confirm":true}"#,
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(response.starts_with("HTTP/1.1 202"), "{response}");
+    }
     assert!(custom.wait().await.success());
     reader.await.unwrap();
 }
@@ -1324,17 +1350,31 @@ async fn fixture_platform_login_cli() {
             Duration::from_millis(delay.parse().unwrap()),
         ));
     }
-    if command == "native-service" {
+    if command == "native-service" || command == "registered-serve" {
         let profile = std::env::var_os("CORE_PLATFORM_LOGIN_TEST_PROFILE").unwrap();
-        let args = [
-            "--data-dir".into(),
-            dir,
-            "--bind".into(),
-            "127.0.0.1:0".into(),
-            "--disable-update".into(),
-            "--profile".into(),
-            profile,
-        ];
+        let args = if command == "registered-serve" {
+            vec![
+                "serve".into(),
+                "--config-dir".into(),
+                dir,
+                "--port".into(),
+                "0".into(),
+                "--settings".into(),
+                profile,
+                "--token".into(),
+                std::env::var_os("CODEAGENT_BEARER_TOKEN").unwrap(),
+            ]
+        } else {
+            vec![
+                "--data-dir".into(),
+                dir,
+                "--bind".into(),
+                "127.0.0.1:0".into(),
+                "--disable-update".into(),
+                "--profile".into(),
+                profile,
+            ]
+        };
         let extension = if choice == "none" {
             PlatformLoginExtension::default()
         } else {

@@ -144,7 +144,6 @@ mod backup;
 mod branch_fork;
 mod checkpoints;
 mod core;
-mod custom_provider_models;
 mod device_tokens;
 mod diagnostic_export;
 mod domain;

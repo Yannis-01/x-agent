@@ -37,6 +37,7 @@ fn sdv_product_cli_process() {
         assert!(help.contains(flag));
     }
     assert!(!help.contains("sessions"));
+    assert!(help.contains("serve"));
     for command in [
         "platform-login login",
         "platform-login status",
@@ -49,6 +50,56 @@ fn sdv_product_cli_process() {
     assert_eq!(output.status.code(), Some(0));
     let help = String::from_utf8_lossy(&output.stdout);
     assert!(help.contains("--data-dir"), "{help}");
+
+    let output = invoke(&["serve", "--help"]);
+    assert!(output.status.success());
+    let serve = String::from_utf8_lossy(&output.stdout);
+    for option in [
+        "--config-dir",
+        "--host",
+        "--port",
+        "--settings",
+        "--skip-safe-check",
+        "--token",
+    ] {
+        assert!(serve.contains(option), "{option}");
+    }
+
+    let output = invoke(&["serve"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--config-dir is required"));
+
+    let output = invoke(&["serve", "--config-dir", "unused", "--host", "192.0.2.1"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("loopback"));
+
+    // Paths that are not valid UTF-8 keep going through the entry that reads raw arguments.
+    #[cfg(windows)]
+    let unpaired = {
+        use std::os::windows::ffi::OsStringExt;
+        std::ffi::OsString::from_wide(&[0xD800])
+    };
+    #[cfg(not(windows))]
+    let unpaired = {
+        use std::os::unix::ffi::OsStringExt;
+        std::ffi::OsString::from_vec(vec![0xFF])
+    };
+    let output = Command::new(env!("CARGO_BIN_EXE_codeagent-core"))
+        .args(["serve", "--config-dir"])
+        .arg(unpaired)
+        .args(["--host", "192.0.2.9"])
+        .output()
+        .unwrap();
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        error.contains("loopback"),
+        "non-UTF-8 paths must still be parsed: {error}"
+    );
+    let output = invoke(&["serve", "--config-dir", "unused", "--token", " "]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--token requires a non-empty value"));
 
     let output = invoke(&["--output-format", "json", "--version"]);
     assert!(output.status.success());

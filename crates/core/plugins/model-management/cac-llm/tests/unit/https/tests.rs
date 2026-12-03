@@ -1,0 +1,1010 @@
+use super::registry::HttpsCodecRegistrationError;
+use super::*;
+use crate::transport::{EVENT_STREAM, JSON, connection_failure, retry_after};
+use futures_util::stream;
+use http::{HeaderMap, StatusCode};
+use hyper_rustls::HttpsConnectorBuilder;
+use hyper_util::{client::legacy::Client, rt::TokioExecutor};
+use model_access_contracts::inference::{
+    BlockHeader, Chunk, DecodeContext, FrameStream, ProtocolProfile,
+};
+use model_inference_support::{
+    normalize_http_failure,
+    sse::{SseTimers, body_frames},
+};
+
+use core_contracts::KernelMessage;
+use http_body_util::BodyExt;
+use serde_json::{Value, json};
+use std::time::{Duration, Instant, SystemTime};
+
+const ENDPOINT: &str = "https://models.example.test/api/paas/v4/chat/completions";
+
+#[test]
+fn rejects_endpoints_that_cannot_be_used_as_fixed_https_destinations() {
+    for endpoint in [
+        "http://models.example.test/chat/completions",
+        "/chat/completions",
+        "https://models.example.test",
+        "https://models.example.test:0/chat/completions",
+        "https://user@models.example.test/chat/completions",
+        "https://models.example.test/chat/completions?key=abc",
+        "https://models.example.test/chat/completions#fragment",
+    ] {
+        assert_eq!(
+            parse_endpoint(endpoint).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+    }
+    assert_eq!(
+        parse_endpoint(ENDPOINT).unwrap().path(),
+        "/api/paas/v4/chat/completions"
+    );
+}
+
+#[tokio::test]
+async fn gateway_uses_one_fixed_origin_and_sensitive_credential_for_both_routes() {
+    let gateway =
+        HttpsModelGateway::new("https://models.example.test:9443/api/v1/", "gateway-test").unwrap();
+    let catalog = gateway.list_request().unwrap();
+    assert_eq!(catalog.method(), http::Method::GET);
+    assert_eq!(
+        catalog.uri(),
+        "https://models.example.test:9443/api/v1/models"
+    );
+    assert_eq!(
+        catalog.headers()[header::AUTHORIZATION],
+        "Bearer gateway-test"
+    );
+    assert!(catalog.headers()[header::AUTHORIZATION].is_sensitive());
+    assert_eq!(catalog.headers()[header::ACCEPT], JSON);
+
+    let provider = gateway.model("zhipu/GLM".to_owned()).unwrap();
+    assert_eq!(
+        provider.endpoint,
+        "https://models.example.test:9443/api/v1/chat/completions"
+    );
+    assert_eq!(provider.model, "zhipu/GLM");
+    assert_eq!(provider.bearer, catalog.headers()[header::AUTHORIZATION]);
+    assert!(provider.bearer.is_sensitive());
+    assert!(matches!(provider.usage_mode, UsageMode::GatewayFinal));
+    let direct = HttpsModelProvider::new(
+        "https://models.example.test:9443/api/v1/chat/completions",
+        "zhipu/GLM".to_owned(),
+        "gateway-test",
+    )
+    .unwrap();
+    assert!(matches!(direct.usage_mode, UsageMode::Strict));
+    assert_ne!(
+        provider.provider_identity().config_digest,
+        direct.provider_identity().config_digest,
+    );
+}
+
+#[test]
+fn rejects_disallowed_gateway_base_urls_before_creating_client() {
+    for base in [
+        "http://models.example.test/v1",
+        "/v1",
+        "https://models.example.test:0/v1",
+        "https://user@models.example.test/v1",
+        "https://models.example.test/v1?key=abc",
+        "https://models.example.test/v1#fragment",
+    ] {
+        let error = HttpsModelGateway::new(base, "gateway-test").err().unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert!(!error.to_string().contains(base));
+    }
+}
+
+#[test]
+fn model_directory_preserves_id_spelling_and_ignores_duplicates() {
+    assert_eq!(
+        decode_model_list(br#"{"object":"list","data":[{"id":"test/GLM","object":"model"},{"id":"test/glm"},{"id":"test/GLM"}]}"#)
+            .unwrap(),
+        ["test/GLM", "test/glm"],
+    );
+    for body in [
+        br#"{"data":[{"id":" "}]}"#.as_slice(),
+        br#"{"data":[{"id":"test/a\nb"}]}"#,
+        br#"{"data":[{}]}"#,
+        br#"{"error":{"message":"unavailable"}}"#,
+    ] {
+        assert_eq!(
+            decode_model_list(body).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+}
+
+#[tokio::test]
+async fn each_https_route_encodes_its_endpoint_model_and_credential() {
+    let messages = [KernelMessage::User("hello".into())];
+    let request = KernelModelRequest {
+        messages: &messages,
+        remaining_tokens: 40,
+        remaining_cost_micros: 0,
+    };
+    for (endpoint, model, token, disable_thinking) in [
+        (
+            "https://other.example.test/chat/completions",
+            "deepseek-flash",
+            "deepseek-test-token",
+            true,
+        ),
+        (ENDPOINT, "glm-4.7-flash", "glm-test-token", false),
+    ] {
+        let mut provider = HttpsModelProvider::new(endpoint, model.into(), token).unwrap();
+        if disable_thinking {
+            provider = provider.with_thinking_disabled();
+        }
+        for (format, accept, streaming) in [
+            (ResponseFormat::Json, "application/json", false),
+            (ResponseFormat::EventStream, "text/event-stream", true),
+        ] {
+            let outgoing = provider.request(&request, format).unwrap();
+            assert_eq!(outgoing.uri(), &parse_endpoint(endpoint).unwrap());
+            assert_eq!(outgoing.headers()[header::ACCEPT], accept);
+            let header = &outgoing.headers()[header::AUTHORIZATION];
+            assert_eq!(header.to_str().unwrap(), format!("Bearer {token}"));
+            assert!(header.is_sensitive());
+            let body = outgoing.into_body().collect().await.unwrap().to_bytes();
+            let body: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(body["model"], model);
+            assert_eq!(body["max_tokens"], 40);
+            assert_eq!(body["stream"], streaming);
+            assert!(body.get("tools").is_none());
+            if disable_thinking {
+                assert_eq!(body["thinking"], json!({"type": "disabled"}));
+            } else {
+                assert!(body.get("thinking").is_none());
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn streaming_adapter_preserves_preexisting_https_turn_bindings() {
+    let deepseek = HttpsModelProvider::new(
+        "https://api.deepseek.com/chat/completions",
+        "deepseek-flash".into(),
+        "deepseek-test-token",
+    )
+    .unwrap()
+    .with_thinking_disabled();
+    let glm = HttpsModelProvider::new(
+        "https://open.bigmodel.cn/api/paas/v4/chat/completions",
+        "glm-4.7".into(),
+        "glm-test-token",
+    )
+    .unwrap();
+
+    // 取自流式改造前 SQLite 里已经接纳的两个 Turn。
+    for (provider, expected) in [
+        (
+            deepseek,
+            [
+                0x19, 0xa5, 0xd7, 0x98, 0xaa, 0x63, 0xa5, 0x63, 0x72, 0xdf, 0x59, 0x2b, 0x1c, 0xb0,
+                0x53, 0x0e, 0xfa, 0x6d, 0xbb, 0x50, 0x3a, 0x24, 0x7d, 0x57, 0x48, 0x60, 0xaf, 0x82,
+                0xb2, 0x90, 0x97, 0xfa,
+            ],
+        ),
+        (
+            glm,
+            [
+                0xc8, 0x8b, 0x09, 0x42, 0x31, 0x84, 0xbb, 0x89, 0x5e, 0xfc, 0xf7, 0x06, 0x6a, 0xe9,
+                0x8a, 0x70, 0xae, 0xe2, 0x43, 0xf3, 0x5a, 0x5c, 0x00, 0x73, 0x88, 0x41, 0x3a, 0xad,
+                0xbc, 0x39, 0x94, 0x18,
+            ],
+        ),
+    ] {
+        let registered = core_contracts::ModelAdapter::identity(&provider);
+        assert!(registered.pins_dispatch_configuration);
+        for identity in [
+            KernelModelProvider::approval_provider_identity(&provider),
+            registered.approval,
+            registered.text,
+        ] {
+            let identity = identity.unwrap();
+            assert_eq!(identity.plugin_id, "codeagent.provider.https-text");
+            assert_eq!(identity.plugin_version, "0.1.0");
+            assert_eq!(identity.config_digest, expected);
+        }
+    }
+}
+
+#[tokio::test]
+async fn route_pin_excludes_tokens_but_covers_model_endpoint_and_request_options() {
+    let provider = |endpoint, model: &str, token| {
+        HttpsModelProvider::new(endpoint, model.into(), token).unwrap()
+    };
+    let original = provider(ENDPOINT, "model", "original-test-token");
+    assert!(original.pins_dispatch_configuration());
+    let digest = original.approval_provider_identity().unwrap().config_digest;
+    assert_eq!(
+        digest,
+        provider(ENDPOINT, "model", "rotated-test-token")
+            .approval_provider_identity()
+            .unwrap()
+            .config_digest
+    );
+    for changed in [
+        provider(ENDPOINT, "other", "original-test-token"),
+        provider(
+            "https://other.example.test/chat/completions",
+            "model",
+            "original-test-token",
+        ),
+        original.with_thinking_disabled(),
+    ] {
+        assert_ne!(
+            digest,
+            changed.approval_provider_identity().unwrap().config_digest
+        );
+    }
+}
+
+#[tokio::test]
+async fn expired_call_returns_timeout_before_opening_a_connection() {
+    let provider = HttpsModelProvider::new(ENDPOINT, "model".into(), "test-token").unwrap();
+    let messages = [KernelMessage::User("hello".into())];
+    let request = KernelModelRequest {
+        messages: &messages,
+        remaining_tokens: 40,
+        remaining_cost_micros: 0,
+    };
+    let context = CallContext::new(
+        "test".into(),
+        "test".into(),
+        Instant::now() - Duration::from_secs(1),
+        "test".into(),
+    );
+    assert_eq!(
+        provider
+            .complete(request, context)
+            .await
+            .unwrap_err()
+            .category,
+        ErrorCategory::Timeout
+    );
+}
+
+#[tokio::test]
+async fn responses_gateway_preserves_api_prefix_and_selects_wire_format() {
+    let gateway = HttpsModelGateway::with_protocol(
+        "https://models.example.test:9443/api/v1/",
+        "gateway-test",
+        HttpsModelProtocol::OpenAiResponses,
+    )
+    .unwrap();
+    let provider = gateway.model("gateway/model".into()).unwrap();
+    assert_eq!(
+        provider.endpoint,
+        "https://models.example.test:9443/api/v1/responses"
+    );
+    assert_eq!(
+        gateway.list_request().unwrap().uri(),
+        "https://models.example.test:9443/api/v1/models"
+    );
+    let messages = [
+        KernelMessage::System("system".into()),
+        KernelMessage::User("hello".into()),
+    ];
+    let request = KernelModelRequest {
+        messages: &messages,
+        remaining_tokens: 40,
+        remaining_cost_micros: 0,
+    };
+    for (format, accept, streaming) in [
+        (ResponseFormat::Json, JSON, false),
+        (ResponseFormat::EventStream, EVENT_STREAM, true),
+    ] {
+        let outgoing = provider.request(&request, format).unwrap();
+        assert_eq!(outgoing.method(), http::Method::POST);
+        assert_eq!(outgoing.uri(), &provider.endpoint);
+        assert_eq!(outgoing.headers()[header::ACCEPT], accept);
+        assert!(outgoing.headers()[header::AUTHORIZATION].is_sensitive());
+        let body = outgoing.into_body().collect().await.unwrap().to_bytes();
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["instructions"], "system");
+        assert_eq!(body["model"], "gateway/model");
+        assert_eq!(body["max_output_tokens"], 40);
+        assert_eq!(body["stream"], streaming);
+        assert!(body.get("stream_options").is_none());
+    }
+    let non_streaming = gateway
+        .with_streaming(false)
+        .model("gateway/model".into())
+        .unwrap();
+    assert_ne!(
+        provider.provider_identity().config_digest,
+        non_streaming.provider_identity().config_digest
+    );
+}
+
+#[tokio::test]
+async fn gateway_uses_the_registered_codec_and_keeps_its_resolved_binding() {
+    let codecs = HttpsCodecRegistry::default();
+    let profile = "gateway-responses";
+    let base = "https://models.example.test/v1";
+    let missing = HttpsModelGateway::with_profile(base, "gateway-test", profile, &codecs);
+    assert!(matches!(missing, Err(err) if err.to_string() == "PROTOCOL_PROFILE_UNREGISTERED"));
+
+    let registration = codecs
+        .register_codec(profile, HttpsModelProtocol::OpenAiResponses)
+        .unwrap();
+    assert!(matches!(
+        codecs.register_codec(profile, HttpsModelProtocol::OpenAiChat),
+        Err(HttpsCodecRegistrationError::DuplicateRoute)
+    ));
+    let gateway = HttpsModelGateway::with_profile(base, "gateway-test", profile, &codecs).unwrap();
+    drop(registration);
+    assert!(!codecs.contains(profile));
+
+    let provider = gateway.model("gateway/model".into()).unwrap();
+    assert_eq!(provider.protocol_profile(), Some(profile));
+    let messages = [KernelMessage::User("hello".into())];
+    let request = KernelModelRequest {
+        messages: &messages,
+        remaining_tokens: u64::MAX,
+        remaining_cost_micros: 0,
+    };
+    let wire_request = provider.request(&request, ResponseFormat::Json).unwrap();
+    assert_eq!(
+        wire_request.uri(),
+        "https://models.example.test/v1/responses"
+    );
+    let body = wire_request.into_body().collect().await.unwrap().to_bytes();
+    let body: Value = serde_json::from_slice(&body).unwrap();
+    assert!(body.get("input").is_some());
+    assert!(body.get("max_output_tokens").is_none());
+
+    let chat_provider = HttpsModelGateway::new(base, "gateway-test")
+        .unwrap()
+        .model("gateway/model".into())
+        .unwrap();
+    let wire_request = chat_provider
+        .request(&request, ResponseFormat::Json)
+        .unwrap();
+    assert_eq!(
+        wire_request.uri(),
+        "https://models.example.test/v1/chat/completions"
+    );
+    let body = wire_request.into_body().collect().await.unwrap().to_bytes();
+    let body: Value = serde_json::from_slice(&body).unwrap();
+    assert!(body.get("messages").is_some());
+    assert!(body.get("max_tokens").is_none());
+}
+
+#[tokio::test]
+async fn responses_adapter_uses_real_http_parser_and_never_retries_transport_failures() {
+    use axum::{Json, Router, body::Body, http::Response, routing::post};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::net::TcpListener;
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let count = calls.clone();
+    let router = Router::new().route("/api/v1/responses", post(move |headers: HeaderMap, Json(request): Json<Value>| {
+        let count = count.clone();
+        async move {
+            count.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(headers[header::AUTHORIZATION], "Bearer gateway-test");
+            let model = request["model"].as_str().unwrap();
+            if model == "rate-limited" {
+                return Response::builder()
+                    .status(StatusCode::TOO_MANY_REQUESTS)
+                    .header(header::RETRY_AFTER, "3")
+                    .header(header::CONTENT_TYPE, JSON)
+                    .body(Body::from(r#"{"error":{"code":"rate_limit_exceeded"}}"#)).unwrap();
+            }
+            if model == "embedded-failure" {
+                let response = Response::builder().status(StatusCode::OK);
+                return if request["stream"] == true {
+                    response.header(header::CONTENT_TYPE, EVENT_STREAM)
+                        .body(Body::from("data: {\"type\":\"error\",\"code\":\"rate_limit_exceeded\"}\n\n")).unwrap()
+                } else {
+                    response.header(header::CONTENT_TYPE, JSON)
+                        .body(Body::from(r#"{"error":{"code":"rate_limit_exceeded"}}"#)).unwrap()
+                };
+            }
+            assert_eq!(request["temperature"], 0.3);
+            assert_eq!(request["top_p"], 0.8);
+            assert_eq!(request["max_output_tokens"], 20);
+            let terminal = json!({
+                "id":"response-hello", "model":model, "status":"completed",
+                "output":[{"type":"message","id":"msg","role":"assistant","content":[{"type":"output_text","text":"Hello"}]}],
+                "usage":{"input_tokens":6,"output_tokens":2,"total_tokens":8}
+            });
+            let response = Response::builder().status(StatusCode::OK);
+            if request["stream"] == true {
+                assert_eq!(headers[header::ACCEPT], EVENT_STREAM);
+                let delta = json!({"type":"response.output_text.delta","output_index":0,"content_index":0,"item_id":"msg","delta":"Hello"});
+                let finish = json!({"type":"response.completed","response":terminal});
+                response.header(header::CONTENT_TYPE, EVENT_STREAM)
+                    .body(Body::from(format!("data: {delta}\n\ndata: {finish}\n\n"))).unwrap()
+            } else {
+                assert_eq!(headers[header::ACCEPT], JSON);
+                response.header(header::CONTENT_TYPE, JSON).body(Body::from(terminal.to_string())).unwrap()
+            }
+        }
+    }));
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let mut gateway = HttpsModelGateway::with_protocol(
+        "https://models.example.test/api/v1",
+        "gateway-test",
+        HttpsModelProtocol::OpenAiResponses,
+    )
+    .unwrap();
+    // 禁止测试替身改变生产 HTTPS-only 构造入口。只为该测试绑定固定回环服务器。
+    gateway.base = format!("http://{address}/api/v1").parse().unwrap();
+    gateway.model_endpoint = format!("http://{address}/api/v1/responses")
+        .parse()
+        .unwrap();
+    gateway.client = Client::builder(TokioExecutor::new())
+        .retry_canceled_requests(false)
+        .build(
+            HttpsConnectorBuilder::new()
+                .with_native_roots()
+                .unwrap()
+                .https_or_http()
+                .enable_http1()
+                .build(),
+        );
+    let messages = [KernelMessage::User("hello".into())];
+    let request = || KernelModelRequest {
+        messages: &messages,
+        remaining_tokens: 40,
+        remaining_cost_micros: 0,
+    };
+    let context = || {
+        CallContext::new(
+            "request".into(),
+            "trace".into(),
+            Instant::now() + Duration::from_secs(5),
+            "owner".into(),
+        )
+    };
+    let defaults = ModelDefaults {
+        temperature: Some(0.3),
+        top_p: Some(0.8),
+        max_output_tokens: Some(20),
+        ..ModelDefaults::default()
+    };
+    let model = gateway
+        .model("model".into())
+        .unwrap()
+        .with_model_defaults(defaults.clone(), None)
+        .unwrap();
+    let chunks: Vec<_> = ModelAdapter::stream(&model, request(), context())
+        .collect()
+        .await;
+    assert!(
+        chunks
+            .iter()
+            .any(|chunk| matches!(chunk, ModelChunk::TextDelta { text, .. } if text == "Hello"))
+    );
+    assert!(
+        matches!(chunks.last(), Some(ModelChunk::Finish(Ok(reply))) if reply.usage.output_tokens == 2)
+    );
+    let limited = gateway.model("rate-limited".into()).unwrap();
+    let mut limited_context = context();
+    let retry_after = limited_context.capture_model_retry_after();
+    let failures: Vec<_> = ModelAdapter::stream(&limited, request(), limited_context)
+        .collect()
+        .await;
+    assert!(matches!(
+        failures.as_slice(),
+        [ModelChunk::Finish(Err(failure))]
+            if failure.public_code() == "rate_limited" && failure.upstream_status() == Some(429)
+    ));
+    assert_eq!(retry_after.get(), Some(&Duration::from_secs(3)));
+    let embedded = gateway.model("embedded-failure".into()).unwrap();
+    let stream_failure: Vec<_> = ModelAdapter::stream(&embedded, request(), context())
+        .collect()
+        .await;
+    let [ModelChunk::Finish(Err(failure))] = stream_failure.as_slice() else {
+        panic!("expected one normalized terminal for the embedded SSE failure");
+    };
+    let public = failure.to_public_error();
+    assert_eq!(public.status, Some(200));
+    assert_eq!(public.code, "rate_limited");
+    let nonstream = KernelModelProvider::complete(&embedded, request(), context())
+        .await
+        .unwrap_err()
+        .to_public_error();
+    assert_eq!(public, nonstream);
+
+    let model = gateway
+        .with_streaming(false)
+        .model("model".into())
+        .unwrap()
+        .with_model_defaults(defaults, None)
+        .unwrap();
+    let chunks: Vec<_> = ModelAdapter::stream(&model, request(), context())
+        .collect()
+        .await;
+    assert!(matches!(chunks.as_slice(), [
+        ModelChunk::BlockCompleted { .. },
+        ModelChunk::Finish(Ok(reply)),
+    ] if matches!(&reply.action, core_contracts::ModelAction::Final(text) if text == "Hello") && reply.usage.output_tokens == 2));
+    assert_eq!(calls.load(Ordering::SeqCst), 5);
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn native_codec_receives_https_frames_and_normalizes_failed_statuses() {
+    use model_access_contracts::inference as api;
+
+    struct FixtureCodec(api::ProtocolProfile);
+
+    impl api::ProtocolCodec for FixtureCodec {
+        fn profile(&self) -> &api::ProtocolProfile {
+            &self.0
+        }
+
+        fn protocol_features(&self) -> api::ProtocolFeatures {
+            api::ProtocolFeatures::default()
+        }
+
+        fn encode(
+            &self,
+            call: &api::AdapterCall,
+            context: &api::EncodeContext,
+        ) -> Result<api::EncodedRequest, api::CallFailure> {
+            assert!(
+                matches!(&call.messages[0].content, api::MessageContent::Text(text) if text == "hello")
+            );
+            let body = json!({ "target": context.model });
+            Ok(api::EncodedRequest {
+                method: api::HttpMethod::Post,
+                endpoint: api::Endpoint {
+                    path: "inference".into(),
+                    query: None,
+                },
+                headers: vec![("content-type".into(), "application/json".into())],
+                body: serde_json::to_vec(&body).unwrap(),
+                streaming: true,
+                applied: Vec::new(),
+                degraded: Vec::new(),
+                queue_eligible: false,
+            })
+        }
+
+        fn decode(
+            &self,
+            frames: api::FrameStream,
+            _: &api::DecodeContext,
+        ) -> api::AdapterChunkStream {
+            Box::pin(frames.frames.map(|frame| {
+                let frame = frame.ok().unwrap();
+                assert_eq!(frame.event.as_deref(), Some("answer"));
+                let text = String::from_utf8(frame.data).unwrap();
+                Ok(api::Chunk::Finish(Ok(api::ModelReply {
+                    content: vec![api::ContentBlock::Text {
+                        text,
+                        citations: None,
+                        cache_control: None,
+                    }],
+                    usage: api::ModelUsage {
+                        input_tokens: 1,
+                        output_tokens: 2,
+                        cached_input_tokens: 0,
+                        cost_micros: 0,
+                    },
+                    finish: api::StopReason::EndTurn,
+                })))
+            }))
+        }
+
+        fn normalize_error(&self, raw: api::RawUpstreamError) -> api::AttemptFailure {
+            assert_eq!(raw.status_code, Some(503));
+            assert_eq!(raw.body.as_deref(), Some(b"fixture failure".as_slice()));
+            api::AttemptFailure {
+                terminal: ErrorCategory::Validation.into(),
+                advice: api::RetryAdvice::default(),
+            }
+        }
+    }
+
+    use axum::{Router, response::IntoResponse, routing::post};
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let address = listener.local_addr().unwrap();
+    let router = Router::new().route(
+        "/api/v1/inference",
+        post(
+            |headers: HeaderMap, axum::Json(body): axum::Json<Value>| async move {
+                assert_eq!(headers[header::AUTHORIZATION], "Bearer gateway-test");
+                assert_eq!(headers[header::ACCEPT], EVENT_STREAM);
+                if body["target"] == "blocked" {
+                    return (StatusCode::SERVICE_UNAVAILABLE, "fixture failure").into_response();
+                }
+                (
+                    [(header::CONTENT_TYPE, EVENT_STREAM)],
+                    "event: answer\ndata: fixture output\n\n",
+                )
+                    .into_response()
+            },
+        ),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let profile = api::ProtocolProfile::named("fixture-native");
+    let codec: Arc<dyn api::ProtocolCodec> = Arc::new(FixtureCodec(profile.clone()));
+    let codecs = HttpsCodecRegistry::default();
+    let registration = codecs
+        .register_native(profile.clone(), codec.clone())
+        .unwrap();
+    assert!(matches!(
+        codecs.register_native(profile.clone(), codec),
+        Err(api::CoreError::DuplicateRoute)
+    ));
+
+    let mut gateway = HttpsModelGateway::with_profile(
+        "https://models.example.test/api/v1",
+        "gateway-test",
+        &profile.name,
+        &codecs,
+    )
+    .unwrap();
+    gateway.base = format!("http://{address}/api/v1").parse().unwrap();
+    gateway.model_endpoint = gateway.base.clone();
+    gateway.client = Client::builder(TokioExecutor::new())
+        .retry_canceled_requests(false)
+        .build(
+            HttpsConnectorBuilder::new()
+                .with_native_roots()
+                .unwrap()
+                .https_or_http()
+                .enable_http1()
+                .build(),
+        );
+    let messages = [KernelMessage::User("hello".into())];
+    for (model, succeeds) in [("allowed", true), ("blocked", false)] {
+        let provider = gateway.model(model.into()).unwrap();
+        let request = KernelModelRequest {
+            messages: &messages,
+            remaining_tokens: 40,
+            remaining_cost_micros: 0,
+        };
+        let mut context = CallContext::new(
+            "request".into(),
+            "trace".into(),
+            Instant::now() + Duration::from_secs(5),
+            "owner".into(),
+        );
+        context.set_model_route_check(|| true);
+        let chunks: Vec<_> = ModelAdapter::stream(&provider, request, context)
+            .collect()
+            .await;
+        if succeeds {
+            assert!(
+                matches!(chunks.as_slice(), [ModelChunk::Finish(Ok(reply))]
+                if matches!(&reply.action, core_contracts::ModelAction::Final(text) if text == "fixture output")),
+                "{chunks:?}"
+            );
+        } else {
+            assert!(
+                matches!(chunks.as_slice(), [ModelChunk::Finish(Err(failure))]
+                if failure.category == ErrorCategory::Validation && failure.upstream_status() == Some(503))
+            );
+        }
+    }
+    let provider = gateway.model("retired".into()).unwrap();
+    drop(registration);
+    assert!(!provider.is_active());
+    server.abort();
+    let _ = server.await;
+}
+
+#[test]
+fn retry_after_accepts_delay_seconds_and_http_dates() {
+    let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let mut headers = HeaderMap::new();
+    headers.insert(header::RETRY_AFTER, "3".parse().unwrap());
+    assert_eq!(retry_after(&headers, now), Some(Duration::from_secs(3)));
+    let date = httpdate::fmt_http_date(now + Duration::from_secs(12));
+    headers.insert(header::RETRY_AFTER, date.parse().unwrap());
+    assert_eq!(retry_after(&headers, now), Some(Duration::from_secs(12)));
+    headers.append(header::RETRY_AFTER, "1".parse().unwrap());
+    assert_eq!(retry_after(&headers, now), None);
+    headers.insert(header::RETRY_AFTER, "+10".parse().unwrap());
+    assert_eq!(retry_after(&headers, now), None);
+}
+
+#[test]
+fn http_failure_normalization_preserves_status_and_only_recognized_details() {
+    for (status, raw, code, suggested) in [
+        (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            br#"{"error":{"code":"context_length_exceeded"}}"#.as_slice(),
+            "context_window_exceeded",
+            413,
+        ),
+        (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            br#"{"error":{"code":"other","message":"withheld"}}"#,
+            "request_payload_too_large",
+            413,
+        ),
+        (
+            StatusCode::TOO_MANY_REQUESTS,
+            br#"{"error":{"code":"insufficient_quota"}}"#,
+            "quota_exhausted",
+            429,
+        ),
+        (
+            StatusCode::TOO_MANY_REQUESTS,
+            br#"{"error":{"code":"vendor.429"}}"#,
+            "rate_limited",
+            429,
+        ),
+        (
+            StatusCode::UNAUTHORIZED,
+            br#"{"error":{"code":"invalid_api_key"}}"#,
+            "auth_expired",
+            401,
+        ),
+        (
+            StatusCode::UNAUTHORIZED,
+            br#"{"error":{"code":"server_overloaded"}}"#,
+            "permission_denied",
+            403,
+        ),
+    ] {
+        let failure = normalize_http_failure(status, Some(raw));
+        let public = failure.to_public_error();
+        assert_eq!(public.status, Some(status.as_u16()));
+        assert_eq!(public.code, code);
+        assert_eq!(failure.public_http_status(), suggested);
+        let output = serde_json::to_string(&public).unwrap();
+        assert!(!output.contains("withheld") && !output.contains("vendor.429"));
+    }
+    let failure = connection_failure(&io::Error::new(
+        io::ErrorKind::ConnectionRefused,
+        "withheld",
+    ));
+    assert_eq!(failure.to_public_error().code, "network");
+    assert!(failure.upstream_status().is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn first_content_deadline_is_shared_across_codecs_and_ignores_metadata() {
+    const CHAT_HEADER: &str = "data: {\"id\":\"message\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"}}]}\n\n";
+    const CHAT_FINISH_AND_USAGE: &str = concat!(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1}}\n\n",
+    );
+    const CHAT_TEXT: &str =
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hello\"}}]}\n\n";
+    const CHAT_TERMINAL: &str = concat!(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1}}\n\n",
+        "data: [DONE]\n\n",
+    );
+    const RESPONSES_HEADER: &str = "data: {\"type\":\"response.created\",\"response\":{\"id\":\"message\",\"model\":\"model\"}}\n\n";
+    const RESPONSES_METADATA: &str = "data: {\"type\":\"response.in_progress\",\"response\":{\"id\":\"message\",\"status\":\"in_progress\"}}\n\n";
+    const RESPONSES_TEXT: &str = "data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"content_index\":0,\"item_id\":\"part\",\"delta\":\"Hello\"}\n\n";
+    const RESPONSES_TERMINAL: &str = concat!(
+        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"message\",\"status\":\"completed\",",
+        "\"output\":[{\"type\":\"message\",\"id\":\"part\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Hello\"}]}],",
+        "\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n",
+    );
+    const HEARTBEAT: &str = ": heartbeat\n\n";
+    let context = || {
+        CallContext::new(
+            "request".into(),
+            "trace".into(),
+            Instant::now() + Duration::from_secs(5),
+            "owner".into(),
+        )
+    };
+    let first_content = Duration::from_millis(35);
+    let read_idle = Duration::from_millis(20);
+    for (protocol, header, metadata, text, terminal) in [
+        (
+            HttpsModelProtocol::OpenAiChat,
+            CHAT_HEADER,
+            CHAT_FINISH_AND_USAGE,
+            CHAT_TEXT,
+            CHAT_TERMINAL,
+        ),
+        (
+            HttpsModelProtocol::OpenAiResponses,
+            RESPONSES_HEADER,
+            RESPONSES_METADATA,
+            RESPONSES_TEXT,
+            RESPONSES_TERMINAL,
+        ),
+    ] {
+        let profile = ProtocolProfile::named(protocol.profile());
+        let codec = protocol.registered(profile, UsageMode::GatewayFinal);
+        let decode = |frames| {
+            let context = context();
+            let decode = DecodeContext {
+                streaming: true,
+                capabilities: Arc::new(ModelCapabilities::default()),
+                header: BlockHeader {
+                    attempt_id: 0,
+                    model_request_id: None,
+                    generation: None,
+                    resolved_model_id: "model".into(),
+                    resolved_model_name: None,
+                    logical_model_id: None,
+                    logical_model_name: None,
+                },
+                signal: context.cancellation_token.clone(),
+                transport: Arc::new(crate::transport::HttpTransport {
+                    client: https_client().unwrap(),
+                    base: None,
+                    endpoint: ENDPOINT.parse().unwrap(),
+                    bearer: parse_bearer("test").unwrap(),
+                    context: context.clone(),
+                    model: "model".into(),
+                    active: Arc::new(|| true),
+                    require_current_route: false,
+                    has_model_content: codec.has_model_content,
+                    sent: std::sync::atomic::AtomicBool::new(false),
+                }),
+            };
+            codec.codec.decode(
+                FrameStream {
+                    status_code: Some(200),
+                    frames: Box::pin(
+                        body_frames(
+                            timed_sse(frames),
+                            context,
+                            SseTimers::from_durations(first_content, read_idle),
+                            codec.has_model_content,
+                        )
+                        .map(|item| {
+                            item.map_err(|error| crate::transport::raw_stream_failure(error, 200))
+                        }),
+                    ),
+                },
+                &decode,
+            )
+        };
+        let started = tokio::time::Instant::now();
+        let timed_out = decode([
+            (0, header),
+            (10, HEARTBEAT),
+            (10, metadata),
+            (10, HEARTBEAT),
+            (10, HEARTBEAT),
+        ])
+        .collect::<Vec<_>>()
+        .await;
+        assert!(matches!(timed_out.as_slice(), [
+            Ok(Chunk::BlockStart(_)),
+            Ok(Chunk::Finish(Err(failure))),
+        ] if failure.to_public_error().code == "timeout"));
+        let elapsed = started.elapsed();
+        assert!(elapsed >= first_content && elapsed < Duration::from_millis(50));
+
+        let started = tokio::time::Instant::now();
+        let completed = decode([
+            (0, header),
+            (10, text),
+            (10, HEARTBEAT),
+            (10, HEARTBEAT),
+            (10, terminal),
+        ])
+        .collect::<Vec<_>>()
+        .await;
+        assert!(
+            matches!(completed.last(), Some(Ok(Chunk::Finish(Ok(reply))))
+            if matches!(reply.content.as_slice(), [model_access_contracts::inference::ContentBlock::Text { text, .. }] if text == "Hello"))
+        );
+        assert!(started.elapsed() > first_content);
+    }
+}
+
+fn timed_sse<const N: usize>(
+    frames: [(u64, &'static str); N],
+) -> impl hyper::body::Body<Data = Bytes, Error = std::convert::Infallible> + Send + Unpin {
+    use http_body_util::StreamBody;
+    use hyper::body::Frame;
+
+    let source = stream::iter(frames).then(|(milliseconds, frame)| async move {
+        if milliseconds > 0 {
+            tokio::time::sleep(Duration::from_millis(milliseconds)).await;
+        }
+        Ok(Frame::data(Bytes::from_static(frame.as_bytes())))
+    });
+    StreamBody::new(Box::pin(source.chain(stream::pending())))
+}
+
+#[tokio::test]
+async fn model_defaults_follow_each_wire_protocol_and_yield_to_call_overrides() {
+    use model_providers_contracts::model_defaults::ReasoningEffort;
+
+    let messages = [KernelMessage::User("hello".to_owned())];
+    let request = KernelModelRequest {
+        messages: &messages,
+        remaining_tokens: 128,
+        remaining_cost_micros: 0,
+    };
+    for (protocol, output_key) in [
+        (HttpsModelProtocol::OpenAiChat, "max_completion_tokens"),
+        (HttpsModelProtocol::OpenAiResponses, "max_output_tokens"),
+    ] {
+        let gateway =
+            HttpsModelGateway::with_protocol("https://gateway.example/v1", "fixture-key", protocol)
+                .unwrap();
+        let model = gateway.model("test-model".into()).unwrap();
+        let old_identity = model.provider_identity();
+        let model = model
+            .with_model_defaults(
+                ModelDefaults {
+                    temperature: Some(0.3),
+                    top_p: Some(0.8),
+                    max_output_tokens: Some(64),
+                    ..ModelDefaults::default()
+                },
+                Some(110),
+            )
+            .unwrap();
+        assert!(model.provider_identity() != old_identity);
+
+        for format in [ResponseFormat::Json, ResponseFormat::EventStream] {
+            let body = model.encode(&request, format).unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(body[output_key], 64);
+            assert_eq!(body["temperature"], 0.3);
+            assert_eq!(body["top_p"], 0.8);
+            assert!(body.get("max_tokens").is_none());
+        }
+        let overrides = RequestOverrides {
+            temperature: Some(0.5),
+            max_output_tokens: Some(104),
+            ..RequestOverrides::default()
+        };
+        let body = overrides
+            .scope(async { model.encode(&request, ResponseFormat::EventStream) })
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body[output_key], 104);
+        assert_eq!(body["temperature"], 0.5);
+        assert_eq!(body["top_p"], 0.8);
+
+        let capability_error = gateway
+            .model("test-model".into())
+            .unwrap()
+            .with_model_defaults(
+                ModelDefaults {
+                    max_output_tokens: Some(111),
+                    ..ModelDefaults::default()
+                },
+                Some(110),
+            );
+        assert!(capability_error.is_err());
+
+        let thinking = model
+            .with_model_defaults(
+                ModelDefaults {
+                    temperature: Some(0.3),
+                    enable_thinking: Some(true),
+                    reasoning_effort: Some(ReasoningEffort::High),
+                    ..ModelDefaults::default()
+                },
+                None,
+            )
+            .unwrap();
+        let body = thinking
+            .encode(&request, ResponseFormat::EventStream)
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(body.get("temperature").is_none());
+        match protocol {
+            HttpsModelProtocol::OpenAiChat => {
+                assert_eq!(body["reasoning_effort"], "high");
+                assert_eq!(body["thinking"]["type"], "enabled");
+            }
+            HttpsModelProtocol::OpenAiResponses => assert_eq!(body["reasoning"]["effort"], "high"),
+        }
+    }
+}

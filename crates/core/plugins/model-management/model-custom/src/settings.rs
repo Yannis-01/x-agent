@@ -1,8 +1,8 @@
 use crate::{ProviderRegistration, discovery::RemoteModelsFetcher, retry::RetryAdapter};
 use core_contracts::{
-    CustomModelCache, CustomModelGateway, Modality, ModelAdapter, ModelCapabilities,
-    ModelProviderInfo, ModelRef, ModelRole,
+    Modality, ModelAdapter, ModelCapabilities, ModelProviderInfo, ModelRef, ModelRole,
 };
+use model_providers_contracts::model_defaults::{ModelDefaults, SettingsModelGateway};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{
@@ -89,6 +89,8 @@ pub struct CustomProviderSettings {
     retry: Option<RetrySettings>,
     #[serde(default, rename = "modelCapabilities")]
     capabilities: BTreeMap<String, ModelSettingsCapabilities>,
+    #[serde(default)]
+    model_defaults: BTreeMap<String, ModelDefaults>,
 }
 
 #[derive(Clone, Deserialize, Default, Eq, PartialEq)]
@@ -171,27 +173,37 @@ fn modalities(
     )
 }
 
-#[derive(Clone, Eq, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub(super) struct SettingsModelPolicy {
     capabilities: BTreeMap<String, ModelSettingsCapabilities>,
+    defaults: BTreeMap<String, ModelDefaults>,
     max_retries: u32,
     credential_revision: [u8; 32],
 }
 
 impl SettingsModelPolicy {
-    pub(super) fn configure_adapter(
+    pub(super) fn defaults_for(&self, model: &str) -> ModelDefaults {
+        self.defaults.get(model).cloned().unwrap_or_default()
+    }
+
+    pub(super) fn model_adapter(
         &self,
+        gateway: &dyn SettingsModelGateway,
         model: &str,
-        adapter: Arc<dyn ModelAdapter>,
         roles: Vec<ModelRole>,
-    ) -> Arc<dyn ModelAdapter> {
-        RetryAdapter::configured(
+    ) -> io::Result<Arc<dyn ModelAdapter>> {
+        let configured = self.capabilities.get(model).cloned().unwrap_or_default();
+        let output_limit = configured
+            .apply(ModelCapabilities::default())
+            .max_output_tokens;
+        let adapter = gateway.model_with_defaults(model, self.defaults_for(model), output_limit)?;
+        Ok(RetryAdapter::configured(
             adapter,
             self.max_retries,
-            self.capabilities.get(model).cloned().unwrap_or_default(),
+            configured,
             roles,
             Some(self.credential_revision),
-        )
+        ))
     }
 }
 
@@ -307,6 +319,12 @@ impl CustomSettings {
         let project = parse_document(project)?;
         let mut providers = user.enterprise.providers;
         providers.extend(project.enterprise.providers);
+        for defaults in providers
+            .values()
+            .flat_map(|provider| provider.model_defaults.values())
+        {
+            defaults.validate(None)?;
+        }
         let mut capabilities = user.enterprise.capabilities;
         capabilities.extend(project.enterprise.capabilities);
         let mut legacy_providers = user.providers;
@@ -330,7 +348,7 @@ impl CustomSettings {
     /// Prepare HTTPS Chat registrations from complete, enabled Settings entries.
     pub fn prepare_chat(
         &self,
-        connect: impl Fn(&str, &str) -> io::Result<Arc<dyn CustomModelGateway>>,
+        connect: impl Fn(&str, &str) -> io::Result<Arc<dyn SettingsModelGateway>>,
     ) -> io::Result<Option<(ModelRef, Vec<ProviderRegistration>)>> {
         self.prepare_providers(
             |protocol, url, key| match protocol {
@@ -345,7 +363,7 @@ impl CustomSettings {
             },
             false,
             false,
-            None,
+            false,
             |profile| profile == "openai-chat",
         )
     }
@@ -353,23 +371,27 @@ impl CustomSettings {
     /// Assemble configured protocols using the host's transport and credential resolver.
     pub fn prepare_models(
         &self,
-        connect: impl Fn(ModelProtocol<'_>, &str, &str) -> io::Result<Arc<dyn CustomModelGateway>>,
+        connect: impl Fn(ModelProtocol<'_>, &str, &str) -> io::Result<Arc<dyn SettingsModelGateway>>,
         decrypt: impl Fn(&str) -> io::Result<Zeroizing<String>>,
         allow_environment: bool,
-        cache: Option<Arc<dyn CustomModelCache>>,
+        discover_models: bool,
     ) -> io::Result<Option<(ModelRef, Vec<ProviderRegistration>)>> {
-        self.prepare_models_with_profiles(connect, decrypt, allow_environment, cache, |profile| {
-            matches!(profile, "openai-chat" | "openai-responses")
-        })
+        self.prepare_models_with_profiles(
+            connect,
+            decrypt,
+            allow_environment,
+            discover_models,
+            |profile| matches!(profile, "openai-chat" | "openai-responses"),
+        )
     }
 
     /// Use the host codec registry to admit named profiles before accessing credentials.
     pub fn prepare_models_with_profiles(
         &self,
-        connect: impl Fn(ModelProtocol<'_>, &str, &str) -> io::Result<Arc<dyn CustomModelGateway>>,
+        connect: impl Fn(ModelProtocol<'_>, &str, &str) -> io::Result<Arc<dyn SettingsModelGateway>>,
         decrypt: impl Fn(&str) -> io::Result<Zeroizing<String>>,
         allow_environment: bool,
-        cache: Option<Arc<dyn CustomModelCache>>,
+        discover_models: bool,
         profile_available: impl Fn(&str) -> bool,
     ) -> io::Result<Option<(ModelRef, Vec<ProviderRegistration>)>> {
         self.prepare_providers(
@@ -377,7 +399,7 @@ impl CustomSettings {
             decrypt,
             allow_environment,
             true,
-            cache,
+            discover_models,
             profile_available,
         )
     }
@@ -388,11 +410,11 @@ impl CustomSettings {
             ModelProtocol<'_>,
             &str,
             &str,
-        ) -> io::Result<Option<Arc<dyn CustomModelGateway>>>,
+        ) -> io::Result<Option<Arc<dyn SettingsModelGateway>>>,
         decrypt: impl Fn(&str) -> io::Result<Zeroizing<String>>,
         allow_environment: bool,
         include_legacy: bool,
-        cache: Option<Arc<dyn CustomModelCache>>,
+        discover_models: bool,
         profile_available: impl Fn(&str) -> bool,
     ) -> io::Result<Option<(ModelRef, Vec<ProviderRegistration>)>> {
         let mut registrations = Vec::new();
@@ -439,8 +461,15 @@ impl CustomSettings {
                     .or_default()
                     .overlay(configured);
             }
+            for (model, defaults) in &provider.model_defaults {
+                let output = capabilities
+                    .get(model)
+                    .and_then(|caps| caps.apply(ModelCapabilities::default()).max_output_tokens);
+                defaults.validate(output)?;
+            }
             let policy = SettingsModelPolicy {
                 capabilities,
+                defaults: provider.model_defaults.clone(),
                 max_retries: provider.max_retries(),
                 credential_revision: Sha256::digest(key.as_bytes()).into(),
             };
@@ -455,13 +484,19 @@ impl CustomSettings {
             .flatten()
             .filter(|value| !value.trim().is_empty() && seen.insert(*value))
             .collect();
+            for model in policy
+                .defaults
+                .keys()
+                .filter(|model| !seen.contains(model.as_str()))
+            {
+                policy.model_adapter(gateway.as_ref(), model, Vec::new())?;
+            }
             let adapters = models
                 .iter()
                 .map(|model| {
-                    let adapter = gateway.model_adapter(model)?;
                     Ok((
                         (*model).to_owned(),
-                        policy.configure_adapter(model, adapter, provider.roles_for(model)),
+                        policy.model_adapter(gateway.as_ref(), model, provider.roles_for(model))?,
                     ))
                 })
                 .collect::<io::Result<_>>()?;
@@ -476,11 +511,10 @@ impl CustomSettings {
                 listed: true,
                 discovery: None,
             };
-            if let Some(cache) = &cache {
+            if discover_models {
                 registration.discovery = Some(Arc::new(RemoteModelsFetcher::for_settings(
                     &registration,
                     gateway,
-                    cache.clone(),
                     url,
                     &key,
                     policy,

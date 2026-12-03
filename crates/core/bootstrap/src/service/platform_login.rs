@@ -13,14 +13,23 @@ use identity_and_credentials_contracts::{
     platform_login::{LoginError, LoginScope},
     services::{LoginProvider, PlatformLoginService},
 };
-use std::{fs::File, io, path::Path, sync::Arc, time::Duration};
+use std::{fs::File, future::Future, io, path::Path, sync::Arc, time::Duration};
 
 pub use codeagent_plugin_identity_and_credentials::PlatformLoginExtension;
 
 tokio::task_local! {
-    // A custom launcher owns this value until its login mount takes it. Cordis
-    // callbacks, other launches and spawned tasks cannot claim the binding.
+    // A trusted launcher owns this value until its login mount takes it. Tasks
+    // outside this launch scope cannot claim the binding.
     static DISTRIBUTION_EXTENSION: std::cell::Cell<PlatformLoginExtension>;
+}
+
+pub(crate) async fn with_extension<T>(
+    extension: PlatformLoginExtension,
+    future: impl Future<Output = T>,
+) -> T {
+    DISTRIBUTION_EXTENSION
+        .scope(std::cell::Cell::new(extension), future)
+        .await
 }
 
 pub(crate) fn take_extension() -> PlatformLoginExtension {
@@ -34,12 +43,7 @@ pub fn main(extension: PlatformLoginExtension) -> std::process::ExitCode {
     crate::cli::run_main_with_runner(
         std::env::args_os().skip(1),
         Some(crate::PRODUCT_VERSION),
-        |command| {
-            crate::runtime::run(Box::pin(
-                DISTRIBUTION_EXTENSION
-                    .scope(std::cell::Cell::new(extension), command.execute(None)),
-            ))
-        },
+        |command| crate::runtime::run(Box::pin(with_extension(extension, command.execute(None)))),
     )
 }
 
@@ -48,12 +52,11 @@ pub async fn run(
     args: impl IntoIterator<Item = std::ffi::OsString>,
     extension: PlatformLoginExtension,
 ) -> io::Result<u8> {
-    DISTRIBUTION_EXTENSION
-        .scope(
-            std::cell::Cell::new(extension),
-            crate::cli::dispatch(args, Some(crate::PRODUCT_VERSION)),
-        )
-        .await
+    with_extension(
+        extension,
+        crate::cli::dispatch(args, Some(crate::PRODUCT_VERSION)),
+    )
+    .await
 }
 
 pub(crate) struct PlatformLoginMount {
@@ -245,12 +248,11 @@ impl LocalService {
         profile: &codeagent_plugin_configuration_and_feature_flags::Profile,
         extension: PlatformLoginExtension,
     ) -> io::Result<Self> {
-        DISTRIBUTION_EXTENSION
-            .scope(
-                std::cell::Cell::new(extension),
-                Self::open_with_profile(data_dir, addr, bearer, profile),
-            )
-            .await
+        with_extension(
+            extension,
+            Self::open_with_profile(data_dir, addr, bearer, profile),
+        )
+        .await
     }
 
     /// Open the platform login facade mounted in this instance.

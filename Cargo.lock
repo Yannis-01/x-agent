@@ -555,6 +555,40 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 
 [[package]]
+name = "cac-codec-openai"
+version = "0.1.0"
+dependencies = [
+ "async-stream",
+ "bytes",
+ "core-contracts",
+ "futures-util",
+ "http-body-util",
+ "model-access-contracts",
+ "model-inference-support",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tool-execution-contracts",
+]
+
+[[package]]
+name = "cac-codec-openai-responses"
+version = "0.1.0"
+dependencies = [
+ "async-stream",
+ "bytes",
+ "core-contracts",
+ "futures-util",
+ "http-body-util",
+ "model-access-contracts",
+ "model-inference-support",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tool-execution-contracts",
+]
+
+[[package]]
 name = "cc"
 version = "1.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -821,14 +855,30 @@ name = "codeagent-plugin-cac-llm"
 version = "0.1.0"
 dependencies = [
  "agent-runtime-contracts",
+ "axum",
+ "bytes",
+ "cac-codec-openai",
+ "cac-codec-openai-responses",
  "cordis-plugin-sdk",
  "core-contracts",
  "core-plugin-catalog",
  "futures-util",
+ "http",
+ "http-body-util",
+ "httpdate",
+ "hyper",
+ "hyper-rustls",
+ "hyper-util",
  "model-access-contracts",
+ "model-inference-support",
+ "model-providers-contracts",
+ "serde",
  "serde_json",
+ "sha2",
+ "thiserror",
  "tokio",
  "tool-execution-contracts",
+ "tracing",
 ]
 
 [[package]]
@@ -853,6 +903,20 @@ dependencies = [
  "core-contracts",
  "core-plugin-catalog",
  "core-runtime-services",
+ "tokio",
+]
+
+[[package]]
+name = "codeagent-plugin-cli-serve-commands"
+version = "0.1.0"
+dependencies = [
+ "cli-framework",
+ "cmdline-contracts",
+ "cmdline-host",
+ "cordis-plugin-sdk",
+ "core-contracts",
+ "core-plugin-catalog",
+ "serde_json",
  "tokio",
 ]
 
@@ -1048,8 +1112,7 @@ dependencies = [
  "agent-runtime-contracts",
  "async-stream",
  "codeagent-plugin-cac-llm",
- "codeagent-plugin-model-providers",
- "codeagent-plugin-session-management",
+ "codeagent-plugin-storage",
  "configuration-and-feature-flags-contracts",
  "cordis-plugin-sdk",
  "core-contracts",
@@ -1057,9 +1120,11 @@ dependencies = [
  "futures-util",
  "hex",
  "model-access-contracts",
+ "model-providers-contracts",
  "serde",
  "serde_json",
  "sha2",
+ "storage-contracts",
  "tempfile",
  "time",
  "tokio",
@@ -1073,6 +1138,7 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "bytes",
+ "cac-codec-openai",
  "codeagent-plugin-tool-execution",
  "cordis-plugin-sdk",
  "core-contracts",
@@ -1080,18 +1146,15 @@ dependencies = [
  "futures-util",
  "http",
  "http-body-util",
- "httpdate",
  "hyper",
- "hyper-rustls",
  "hyper-util",
  "model-access-contracts",
- "serde",
+ "model-inference-support",
  "serde_json",
  "sha2",
  "thiserror",
  "tokio",
  "tool-execution-contracts",
- "tracing",
 ]
 
 [[package]]
@@ -1575,6 +1638,7 @@ dependencies = [
  "codeagent-plugin-cac-llm",
  "codeagent-plugin-cli-flag-commands",
  "codeagent-plugin-cli-integration",
+ "codeagent-plugin-cli-serve-commands",
  "codeagent-plugin-configuration-and-feature-flags",
  "codeagent-plugin-core-primitives",
  "codeagent-plugin-debug-sessions",
@@ -1615,6 +1679,7 @@ dependencies = [
  "http",
  "identity-and-credentials-contracts",
  "model-access-contracts",
+ "model-providers-contracts",
  "model-selection-contracts",
  "observability-service-contracts",
  "opentelemetry",
@@ -3461,13 +3526,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "model-inference-support"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "core-contracts",
+ "futures-util",
+ "http",
+ "http-body-util",
+ "hyper",
+ "model-access-contracts",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tool-execution-contracts",
+]
+
+[[package]]
 name = "model-providers-contracts"
 version = "0.1.0"
 dependencies = [
+ "core-contracts",
  "core-wire",
+ "model-access-contracts",
  "schemars 1.2.3",
  "serde",
  "serde_json",
+ "tokio",
 ]
 
 [[package]]

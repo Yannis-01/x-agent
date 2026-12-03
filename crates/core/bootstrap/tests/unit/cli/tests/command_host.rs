@@ -1,18 +1,29 @@
 use super::*;
+use crate::cli::platform_login::LoginInterruption;
 use cmdline_contracts::AppReady;
-use std::process::ExitCode;
+use codeagent_plugin_cli_serve_commands::ServerLaunchService;
+use std::{
+    process::ExitCode,
+    sync::{Arc, atomic::AtomicBool},
+};
 
 #[tokio::test]
 async fn product_cli_registers_commands_before_ready_and_retires_them_on_shutdown() {
     let mut runtime = BuiltinRuntime::new();
     let (exit, _requests) = AppExit::channel();
     let (_ready, state) = ReadyController::channel();
-    let (_interrupt, interrupted) = watch::channel(false);
     let host = CmdlineHostConfig::new(Vec::new(), exit, state);
-    assemble(&mut runtime, host, "1.2.3", interrupted)
-        .await
-        .unwrap();
-    assert_eq!(runtime.health_observer().snapshot().active_fibers, 4);
+    let login = LoginInterruption::new();
+    assemble(
+        &mut runtime,
+        host,
+        "1.2.3",
+        Arc::new(AtomicBool::new(false)),
+        &login,
+    )
+    .await
+    .unwrap();
+    assert_eq!(runtime.health_observer().snapshot().active_fibers, 6);
     let login_cli = PluginId::from("identity_and_credentials.platform_login_cli");
     assert_eq!(
         runtime.settled_state(&login_cli).await.unwrap(),
@@ -25,6 +36,8 @@ async fn product_cli_registers_commands_before_ready_and_retires_them_on_shutdow
     let registry = runtime.service::<CommandRegistry>().unwrap();
     assert!(registry.find("flag.version").is_some());
     assert!(registry.find("flag.help").is_some());
+    assert!(registry.find("serve").is_some());
+    assert!(runtime.service::<ServerLaunchService>().is_ok());
     for command in [
         "auth.login",
         "auth.status",
@@ -39,6 +52,7 @@ async fn product_cli_registers_commands_before_ready_and_retires_them_on_shutdow
     assert!(registry.list().is_empty());
     assert!(runtime.service::<CmdlineArgs>().is_err());
     assert!(runtime.service::<CommandRegistry>().is_err());
+    assert!(runtime.service::<ServerLaunchService>().is_err());
 }
 
 /// UT for update task preflight.

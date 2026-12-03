@@ -1,7 +1,7 @@
 //! Register platform-login commands and mount their plugins on demand.
 
 use crate::{
-    platform_login::{PlatformLoginExtension, take_extension},
+    platform_login::PlatformLoginExtension,
     service::{
         builtin_runtime::BuiltinRuntime,
         lock_data_dir,
@@ -23,19 +23,47 @@ use std::{
     fs::OpenOptions,
     io::{self, Read},
     path::Path,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 use tokio::sync::watch;
 
+/// Delivers cancellation only once a login command owns the invocation.
+pub(super) struct LoginInterruption {
+    active: Arc<AtomicBool>,
+    interrupted: watch::Sender<bool>,
+}
+
+impl LoginInterruption {
+    pub(super) fn new() -> Self {
+        Self {
+            active: Arc::new(AtomicBool::new(false)),
+            interrupted: watch::Sender::new(false),
+        }
+    }
+
+    pub(super) fn cancel_if_active(&self) -> bool {
+        if !self.active.load(Ordering::SeqCst) {
+            return false;
+        }
+        self.interrupted.send_replace(true);
+        true
+    }
+}
+
 pub(super) async fn register(
     runtime: &mut BuiltinRuntime,
-    interruption: watch::Receiver<bool>,
+    extension: PlatformLoginExtension,
+    interruption: &LoginInterruption,
 ) -> io::Result<()> {
     let id = PluginId::from(PLATFORM_LOGIN_GROUP_ID);
     let host = PlatformLoginHost {
-        extension: take_extension(),
+        extension,
+        active: interruption.active.clone(),
     };
-    let backend = PlatformLoginCommands::new(host, interruption);
+    let backend = PlatformLoginCommands::new(host, interruption.interrupted.subscribe());
     runtime
         .mount(
             id.clone(),
@@ -53,6 +81,7 @@ pub(super) async fn register(
 
 struct PlatformLoginHost {
     extension: PlatformLoginExtension,
+    active: Arc<AtomicBool>,
 }
 
 impl LoginCommandHost for PlatformLoginHost {
@@ -68,6 +97,7 @@ impl LoginCommandHost for PlatformLoginHost {
             allow_offline,
         }: LoginMountOptions,
     ) -> io::Result<(Self::Endpoint, Self::Mount)> {
+        self.active.store(true, Ordering::SeqCst);
         let explicit_yaml = match profile {
             Some(path) => Some(
                 tokio::task::spawn_blocking(move || read_explicit_profile(&path))

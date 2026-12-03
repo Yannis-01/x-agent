@@ -27,6 +27,9 @@
 [ "dependencies"."codeagent-plugin-cli-flag-commands" ]
 "path" = "../plugins/interfaces-and-services/cli-flag-commands"
 
+[ "dependencies"."codeagent-plugin-cli-serve-commands" ]
+"path" = "../plugins/interfaces-and-services/cli-serve-commands"
+
 [ "dependencies"."core-wire" ]
 "workspace" = true
 
@@ -338,4 +341,7 @@ version = "0.17"
 "workspace" = true
 
 [ "dependencies"."tool-execution-contracts" ]
+"workspace" = true
+
+[ "dependencies"."model-providers-contracts" ]
 "workspace" = true

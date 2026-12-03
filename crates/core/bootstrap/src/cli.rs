@@ -10,9 +10,7 @@ use core_bootstrap::{
     LocalService, ReasonCode, WasiMemoryBinding, WasiTextBinding, WorkerBinding, WorkerTextGateway,
     compose_fingerprints,
 };
-use std::{
-    env, ffi::OsString, io, iter::Peekable, net::SocketAddr, path::PathBuf, process::ExitCode,
-};
+use std::{env, ffi::OsString, io, net::SocketAddr, path::PathBuf, process::ExitCode};
 
 #[path = "cli/builtin_persistence.rs"]
 mod builtin_persistence;
@@ -75,6 +73,8 @@ struct Options {
     windows_client_credentials: bool,
     managed_service: bool,
     disable_update: bool,
+    /// `serve --token` 提供的 HTTP 令牌；为空时由启动流程决定。
+    token: Option<zeroize::Zeroizing<String>>,
 }
 
 fn options(mut args: impl Iterator<Item = OsString>) -> io::Result<Option<Options>> {
@@ -268,6 +268,7 @@ fn options(mut args: impl Iterator<Item = OsString>) -> io::Result<Option<Option
         windows_client_credentials,
         managed_service,
         disable_update,
+        token: None,
     }))
 }
 
@@ -409,8 +410,6 @@ async fn run(
 }
 
 fn print_usage(sdk_mode: bool) {
-    use codeagent_plugin_identity_and_credentials::login_cli::USAGE as LOGIN_USAGE;
-
     if !sdk_mode {
         println!("{USAGE}");
     }
@@ -426,7 +425,6 @@ fn print_usage(sdk_mode: bool) {
     println!("{}", service_definition::USAGE);
     println!("{}", service_manager::USAGE);
     println!("codeagent-core resident-stop [--data-dir <absolute-path>]");
-    println!("{LOGIN_USAGE}");
 }
 
 async fn run_service(
@@ -448,6 +446,7 @@ async fn run_service(
         windows_client_credentials,
         managed_service,
         disable_update,
+        token,
     } = options;
     if resident_mode && (!bind.ip().is_loopback() || managed_service || sdk_mode) {
         return Err(io::Error::other("invalid resident listener mode"));
@@ -490,7 +489,10 @@ async fn run_service(
             let _ = LocalService::record_failed_launch(&data_dir, ReasonCode::InvalidCredential);
         })?;
     // 托管服务自行读取系统凭据，命令行手动启动仍支持受信任启动器传入。
-    let bearer = if managed.is_some() || sdk_mode || resident_mode {
+    let bearer = if let Some(token) = token {
+        // 调用方指定的令牌直接作为 HTTP Bearer 令牌，不进入日志。
+        Ok(token)
+    } else if managed.is_some() || sdk_mode || resident_mode {
         service_manager::launch::bearer()
     } else {
         env::var("CODEAGENT_BEARER_TOKEN")
@@ -802,16 +804,14 @@ pub(crate) async fn dispatch(
     args: impl IntoIterator<Item = OsString>,
     version: Option<&str>,
 ) -> io::Result<u8> {
-    PreparedCli::new(args.into_iter(), version)
-        .execute(None)
-        .await
+    PreparedCli::new(args, version).execute(None).await
 }
 
 /// Run a prepared command, preserving process exit codes and synchronous update preparation.
-pub(crate) fn run_main_with_runner<'a, I: Iterator<Item = OsString>>(
-    args: I,
+pub(crate) fn run_main_with_runner<'a>(
+    args: impl IntoIterator<Item = OsString>,
     version: Option<&'a str>,
-    run_in_runtime: impl FnOnce(PreparedCli<'a, I>) -> io::Result<u8>,
+    run_in_runtime: impl FnOnce(PreparedCli<'a>) -> io::Result<u8>,
 ) -> ExitCode {
     let command = PreparedCli::new(args, version);
     let route = command.route;
@@ -839,18 +839,20 @@ enum CliRoute<'a> {
 }
 
 /// A process invocation classified once before it is run.
-pub(crate) struct PreparedCli<'a, I: Iterator<Item = OsString>> {
-    args: Peekable<I>,
+pub(crate) struct PreparedCli<'a> {
+    args: Vec<OsString>,
     route: CliRoute<'a>,
 }
 
-impl<'a, I: Iterator<Item = OsString>> PreparedCli<'a, I> {
-    fn new(args: I, version: Option<&'a str>) -> Self {
-        let mut args = args.peekable();
-        let first = args.peek();
-        let route = if first.is_some_and(|arg| arg == "--prepare-update-task") {
+impl<'a> PreparedCli<'a> {
+    fn new(args: impl IntoIterator<Item = OsString>, version: Option<&'a str>) -> Self {
+        let args: Vec<_> = args.into_iter().collect();
+        let route = if args
+            .first()
+            .is_some_and(|arg| arg == "--prepare-update-task")
+        {
             CliRoute::PrepareUpdate
-        } else if let Some(version) = command_version(first, version) {
+        } else if let Some(version) = command_version(&args, version) {
             CliRoute::Commands(version)
         } else {
             CliRoute::Service
@@ -865,19 +867,22 @@ impl<'a, I: Iterator<Item = OsString>> PreparedCli<'a, I> {
     ) -> io::Result<u8> {
         match self.route {
             CliRoute::PrepareUpdate => Ok(prepare_update(self.args)),
-            CliRoute::Commands(version) => command_host::run(self.args.collect(), version).await,
-            CliRoute::Service => run(self.args, feature_flags).await.map(|()| 0),
+            CliRoute::Commands(version) => command_host::run(self.args, version).await,
+            CliRoute::Service => run(self.args.into_iter(), feature_flags).await.map(|()| 0),
         }
     }
 }
 
-fn prepare_update(mut args: impl Iterator<Item = OsString>) -> u8 {
-    args.next();
-    product_releases::prepare_task(args)
+fn prepare_update(args: Vec<OsString>) -> u8 {
+    product_releases::prepare_task(args.into_iter().skip(1))
 }
 
-fn command_version<'a>(first: Option<&OsString>, version: Option<&'a str>) -> Option<&'a str> {
-    let first = first?;
+fn command_version<'a>(args: &[OsString], version: Option<&'a str>) -> Option<&'a str> {
+    let first = args.first()?;
+    // The command framework parses text. Keep the raw serve entry for non-UTF-8 paths.
+    if first == "serve" && args.iter().any(|arg| arg.to_str().is_none()) {
+        return None;
+    }
     if !is_legacy_startup(first) {
         return version.or_else(|| {
             let first = first.to_str()?;
@@ -896,8 +901,7 @@ fn is_legacy_startup(first: &std::ffi::OsStr) -> bool {
         || matches!(
             first.to_str(),
             Some(
-                "serve"
-                    | "resident-connect"
+                "resident-connect"
                     | "resident-refresh"
                     | "resident-stop"
                     | "resident-run"

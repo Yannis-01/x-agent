@@ -1,81 +1,81 @@
+//! Arguments of the `serve` entry that SDK launchers use to start a server child.
+use codeagent_plugin_cli_serve_commands::ServerLaunch;
 use std::{
     ffi::OsString,
     io::{self, Write},
-    net::{IpAddr, Ipv4Addr, SocketAddr},
+    net::SocketAddr,
 };
 
-pub(super) const USAGE: &str = "codeagent-core serve --config-dir <path> [--host <loopback>] [--port <port>] [--settings <profile.yaml>] [--skip-safe-check]";
+pub(super) const USAGE: &str = "codeagent-core serve --config-dir <path> [--host <loopback>] [--port <port>] [--settings <profile.yaml>] [--skip-safe-check] [--token <token>]";
 
+/// Parses the arguments of the legacy `codeagent-server serve` entry.
 pub(super) fn options(args: impl Iterator<Item = OsString>) -> io::Result<Option<super::Options>> {
     let mut args = args;
     let mut data_dir = None;
     let mut host = None;
     let mut port = None;
     let mut settings = None;
+    let mut token = None;
     let invalid = || io::Error::new(io::ErrorKind::InvalidInput, USAGE);
     while let Some(flag) = args.next() {
         match flag.to_str() {
             Some("-h" | "--help") => return Ok(None),
             Some("--config-dir") if data_dir.is_none() => {
-                data_dir = Some(
-                    args.next()
-                        .filter(|path| !path.is_empty())
-                        .ok_or_else(invalid)?,
-                );
+                data_dir = Some(args.next().ok_or_else(invalid)?);
             }
             Some("--host") if host.is_none() => {
-                let value = args.next().ok_or_else(invalid)?;
-                let value = value.to_str().ok_or_else(invalid)?;
-                let value = value
-                    .strip_prefix('[')
-                    .and_then(|value| value.strip_suffix(']'))
-                    .unwrap_or(value);
-                let ip = if value.eq_ignore_ascii_case("localhost") {
-                    IpAddr::V4(Ipv4Addr::LOCALHOST)
-                } else {
-                    value.parse::<IpAddr>().map_err(|_| invalid())?
-                };
-                if !ip.is_loopback() {
-                    return Err(invalid());
-                }
-                host = Some(ip);
+                host = Some(args.next().ok_or_else(invalid)?);
             }
             Some("--port") if port.is_none() => {
-                port = Some(
-                    args.next()
-                        .and_then(|value| value.to_str()?.parse::<u16>().ok())
-                        .ok_or_else(invalid)?,
-                );
+                port = Some(args.next().ok_or_else(invalid)?);
             }
             Some("--settings") if settings.is_none() => {
-                settings = Some(
-                    args.next()
-                        .filter(|path| !path.is_empty())
-                        .ok_or_else(invalid)?,
-                );
+                settings = Some(args.next().ok_or_else(invalid)?);
+            }
+            Some("--token") if token.is_none() => {
+                token = Some(args.next().ok_or_else(invalid)?);
             }
             // The TS launcher flag controls its project check. Rust always runs its host checks.
             Some("--skip-safe-check") => {}
             _ => return Err(invalid()),
         }
     }
-    let address = SocketAddr::new(
-        host.unwrap_or(Ipv4Addr::LOCALHOST.into()),
-        port.unwrap_or(0),
-    );
-    let mut options = vec![
-        "--data-dir".into(),
+    let text = |value: Option<OsString>| -> io::Result<Option<String>> {
+        value
+            .map(|value| value.into_string().map_err(|_| invalid()))
+            .transpose()
+    };
+    let host = text(host)?;
+    let port = text(port)?;
+    let launch = ServerLaunch::new(
         data_dir.ok_or_else(invalid)?,
-        "--bind".into(),
-        address.to_string().into(),
-    ];
-    if let Some(settings) = settings {
-        options.extend(["--profile".into(), settings]);
-    }
-    super::options(options.into_iter())
+        host.as_deref(),
+        port.as_deref(),
+        settings.map(std::path::PathBuf::from),
+        text(token)?.as_deref(),
+    )
+    .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
+    launch_options(launch).map(Some)
 }
 
-/// Writes the launcher handshake to the dedicated SDK child stdout.
+/// Converts a validated launcher request into the shared server startup options.
+pub(super) fn launch_options(launch: ServerLaunch) -> io::Result<super::Options> {
+    let mut options = vec![
+        "--data-dir".into(),
+        launch.data_dir.into_os_string(),
+        "--bind".into(),
+        launch.bind.to_string().into(),
+    ];
+    if let Some(settings) = launch.settings {
+        options.extend(["--profile".into(), settings.into_os_string()]);
+    }
+    let mut options = super::options(options.into_iter())?
+        .ok_or_else(|| io::Error::other("generated server options requested help"))?;
+    options.token = launch.token.map(zeroize::Zeroizing::new);
+    Ok(options)
+}
+
+/// Writes the launcher handshake to the dedicated server stdout.
 pub(crate) fn write_ready(address: SocketAddr, token: &str) -> io::Result<()> {
     #[derive(serde::Serialize)]
     struct Auth<'a> {
