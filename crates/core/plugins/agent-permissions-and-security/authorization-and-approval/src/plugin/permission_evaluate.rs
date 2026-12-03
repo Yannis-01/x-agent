@@ -282,6 +282,10 @@ impl Plugin for PermissionEvaluatePlugin {
             .options(ListenerOptions::global()),
         )
         .map_err(std::io::Error::other)?;
+        // TODO(权限解释接入)：设计稿 10-explain-permission 的 explain_permission 需要调用小模型生成解释，
+        // 依赖模型服务的调用方式和 permissionExplainerEnabled 开关，确认后再实现。
+        // TODO(plan 模式工具)：设计稿 14-plan-mode-tools 的 EnterPlanMode / ExitPlanMode 两个工具由权限模块实现，
+        // 但要注册到工具模块的工具目录；工具模块的注册通道确认后再实现，模式切换本身已由会话权限模式服务提供。
         // TODO(权限事件接入)：等待上游提供真实 waterfall 事件类型、名称、参数和返回契约。
         // STUB(上游事件尚未确认，因此这里暂不注册监听器。)
         // TODO(权限请求映射)：确认 sessionId、可信身份、工具标识和参数如何映射到内部评估资料。

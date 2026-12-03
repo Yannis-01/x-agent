@@ -140,12 +140,39 @@ evaluate_permission
 | 配置项 | 用途 | 读取时机 |
 |---|---|---|
 | `permissions.defaultMode` | 新会话的默认模式；没有配置时用 `default` | 每次为新会话建立记录时 |
-| `permissions.allow` / `deny` / `ask` | 权限规则，保留配置分层对应的来源 | 插件启动时加载一次 |
+| `permissions.allow` / `deny` / `ask` | 权限规则，保留配置分层对应的来源 | 插件启动时加载，配置变更时自动重新加载 |
 | `permissions.additionalDirectories` | 额外工作目录 | 每次权限判断 |
-| `permissions.disableBypassPermissionsMode` | 禁用 bypass 模式 | 插件启动时读取一次 |
+| `permissions.disableBypassPermissionsMode` | 禁用 bypass 模式 | 插件启动时读取，配置变更时更新 |
 | `permissionWaitTimeoutMs` | 审批等待超时；没有配置或为 0 时永不超时 | 审批插件启动时读取一次 |
 
 没有指定默认工作目录时，插件使用当前进程目录读取配置和加载规则，会话查询也使用同一个目录。验证方式是挂载真实配置插件的 [tests/permission_settings_integration.rs](../crates/core/plugins/agent-permissions-and-security/authorization-and-approval/tests/permission_settings_integration.rs)。
+
+## 规则增删查怎么用
+
+规则增删查是第二阶段的接口，实现在 [permission_rules/edit_permission_rules.rs](../crates/core/plugins/agent-permissions-and-security/authorization-and-approval/src/permission_rules/edit_permission_rules.rs)，读写配置在 [permission_evaluate/write_permission_settings.rs](../crates/core/plugins/agent-permissions-and-security/authorization-and-approval/src/permission_evaluate/write_permission_settings.rs)。只有配置模块的读写服务都可用时，插件才发布这个服务。
+
+| 接口（`EditPermissionRulesService`） | 做什么 |
+|---|---|
+| `add_permission_rule` | 向可编辑的来源追加一条规则，规则先被解析校验，再写入配置文件 |
+| `delete_permission_rule` | 按原始字符串精确匹配删除一条规则；规则不存在时返回 `RuleNotFound` |
+| `load_permission_rules` | 查询指定工作目录下各配置来源里的规则原始字符串 |
+
+- 可编辑的来源是用户配置、项目配置、项目本地配置。内置、命令行、斜杠命令和会话里的规则不能通过这个接口修改。
+- 每次增删都写入配置文件，随后重新加载该工作目录的规则并发送 `permission.rules_updated` 事件。
+- “始终允许”批准后，审批插件通过同一个配置写入入口把允许规则写进配置文件。
+- 配置文件被其他途径修改时，权限插件收到配置变更通知后自动重新加载规则。
+
+## 会话模块怎么接入
+
+会话模块挂载后，权限插件自动使用它，代码在 [permission_evaluate/session_permission_adapters.rs](../crates/core/plugins/agent-permissions-and-security/authorization-and-approval/src/permission_evaluate/session_permission_adapters.rs)：
+
+| 用途 | 使用的会话服务 | 说明 |
+|---|---|---|
+| 保存和读取会话的权限模式 | `SessionMetaService` | 存在会话元数据的键 `(codeagent.permission, permission_mode)` 下，值是模式名称 |
+| 查询会话的工作目录 | `SessionService` | 每次为会话建立权限记录时查询 |
+| 会话销毁时清理权限记录 | `session.closed` 事件 | 删除该会话在内存里的权限记录 |
+
+会话模块没有挂载时，权限模式只保存在插件内存里，工作目录使用默认工作目录。这部分只做了编译检查，还没有和真实的会话插件一起跑过测试。
 
 ## 创建询问与处理审批
 
