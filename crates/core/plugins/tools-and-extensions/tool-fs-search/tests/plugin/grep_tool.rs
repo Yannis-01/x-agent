@@ -205,3 +205,19 @@ async fn actual_registered_grep_keeps_native_and_runtime_owners_until_controlled
         assert_eq!(original_cancelled, mode <= 1);
     }
 }
+#[tokio::test]
+async fn the_definition_rejects_an_absent_exact_required_rewriter() {
+    let f = Fixture::new().await;
+    f.backend.file("main/a.txt", "hit\n");
+    f.retire_rewriter().await;
+    let prepared = f.prepare(json!({"pattern": "hit"})).await;
+    let ToolPreparation::Finished(result) = prepared else {
+        panic!("a retired rewriter must finish before dispatch");
+    };
+    assert!(matches!(result.execution(), ToolExecutionState::NotStarted));
+    assert!(matches!(
+        result.outcome(),
+        Err(ToolRuntimeError::Unavailable)
+    ));
+    assert_eq!(f.backend.kia.checked.load(Ordering::SeqCst), 0);
+}

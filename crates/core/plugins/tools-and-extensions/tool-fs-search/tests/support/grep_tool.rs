@@ -20,6 +20,7 @@ pub struct Fixture {
     pub runtime: Arc<ToolRuntimeService>,
     pub tool: FiberHandle,
     pub config: GrepConfig,
+    pub rewriter: FiberHandle,
 }
 impl Fixture {
     pub async fn new() -> Self {
@@ -43,7 +44,7 @@ impl Fixture {
             .await
             .unwrap();
         let runtime = crate::runtime_support::lookup::<ToolRuntimeService>(&context).unwrap();
-        let (rewrite, _rewriter) = runtime_support::Fixture::rewriter_receipt(
+        let (rewrite, rewriter) = runtime_support::Fixture::rewriter_receipt(
             &context,
             authority.root_scope(),
             codeagent_plugin_tool_fs_search::grep_rewriter(backend.options.clone()),
@@ -68,7 +69,12 @@ impl Fixture {
             runtime,
             tool,
             config,
+            rewriter,
         }
+    }
+    /// Withdraw the exact rewriter producer the definition depends on.
+    pub async fn retire_rewriter(&self) {
+        self.rewriter.dispose().await.unwrap();
     }
     pub fn policy(&self) -> ToolAccessPolicy {
         ToolAccessPolicy::new(
