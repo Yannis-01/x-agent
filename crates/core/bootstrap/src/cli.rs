@@ -763,7 +763,7 @@ pub fn main_with_commands(version: &str) -> ExitCode {
 }
 
 fn run_main(args: impl Iterator<Item = OsString>, version: Option<&str>) -> ExitCode {
-    let mut args = args.peekable();
+    let mut args = args.collect::<Vec<_>>().into_iter().peekable();
     if args
         .peek()
         .is_some_and(|arg| arg == "--prepare-update-task")
@@ -771,7 +771,11 @@ fn run_main(args: impl Iterator<Item = OsString>, version: Option<&str>) -> Exit
         args.next();
         return ExitCode::from(product_releases::prepare_task(args));
     }
+    // 命令框架按文本解析参数；`serve` 的路径可以不是合法 UTF-8，这时沿用按原始参数解析的旧入口。
+    let representable = args.peek().is_none_or(|first| first != "serve")
+        || args.clone().into_iter().all(|arg| arg.to_str().is_some());
     if let Some(version) = version
+        && representable
         && args.peek().is_some_and(|first| !is_legacy_startup(first))
     {
         return match crate::runtime::run(Box::pin(command_host::run(args.collect(), version))) {

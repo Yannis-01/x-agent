@@ -3,7 +3,10 @@
 use std::{
     ffi::OsString,
     io::{self, Write},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use cli_framework::{CliConfig, CliPlugin, Output};
@@ -28,23 +31,26 @@ mod tests;
 
 pub(super) async fn run(args: Vec<OsString>, version: &str) -> io::Result<u8> {
     let mut runtime = BuiltinRuntime::new();
+    let draining = Arc::new(AtomicBool::new(false));
     let (exit, mut requests) = AppExit::channel();
     let (ready, state) = ReadyController::channel();
     let host = CmdlineHostConfig::new(args, exit, state);
     let result = async {
-        Box::pin(assemble(&mut runtime, host, version)).await?;
+        Box::pin(assemble(&mut runtime, host, version, draining.clone())).await?;
         ready.commit();
-        // 第一次 Ctrl+C 交给正在运行的命令（服务借此排空），再次按下才强制退出。
+        // 普通命令沿用原行为：第一次 Ctrl+C 就以 2 退出。
+        // 服务运行中（draining）时，第一次 Ctrl+C 交给服务排空，再次按下才强制退出。
         let mut interrupted = false;
         loop {
             tokio::select! {
                 result = &mut requests => break result.map_err(io::Error::other),
                 signal = tokio::signal::ctrl_c() => {
-                    signal.map_err(io::Error::other)?;
-                    if interrupted {
-                        break Ok(2);
+                    let forced = signal.map(|()| !draining.load(Ordering::SeqCst) || interrupted);
+                    match forced {
+                        Ok(true) => break Ok(2),
+                        Ok(false) => interrupted = true,
+                        Err(error) => break Err(error),
                     }
-                    interrupted = true;
                 }
             }
         }
@@ -70,6 +76,7 @@ async fn assemble(
     runtime: &mut BuiltinRuntime,
     host: CmdlineHostConfig,
     version: &str,
+    draining: Arc<AtomicBool>,
 ) -> io::Result<()> {
     runtime
         .mount_service::<_, CmdlineArgs>(CmdlineHostPlugin, host)
@@ -84,7 +91,7 @@ async fn assemble(
     runtime
         .mount_service::<_, ServerLaunchService>(
             ServerLaunchPlugin,
-            Arc::new(Launcher) as Arc<dyn ServerLaunchBackend>,
+            Arc::new(Launcher(draining)) as Arc<dyn ServerLaunchBackend>,
         )
         .await?;
     let serve = PluginId::from(SERVE_PLUGIN_ID);
@@ -109,14 +116,18 @@ async fn assemble(
 }
 
 /// Starts the same server as the legacy `serve` entry, in this process.
-struct Launcher;
+struct Launcher(Arc<AtomicBool>);
 
 impl ServerLaunchBackend for Launcher {
     fn launch(&self, request: ServerLaunch) -> ServerRun {
+        let draining = self.0.clone();
         Box::pin(async move {
             let options = sdk_serve::launch_options(request)?;
             // 与旧 `serve` 入口相同：启动新服务，并在监听后写出就绪行。
-            super::run_service(options, true, false).await
+            draining.store(true, Ordering::SeqCst);
+            let served = super::run_service(options, true, false).await;
+            draining.store(false, Ordering::SeqCst);
+            served
         })
     }
 }

@@ -62,6 +62,29 @@ fn sdv_product_cli_process() {
     assert_eq!(output.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&output.stderr).contains("loopback"));
 
+    // Paths that are not valid UTF-8 keep going through the entry that reads raw arguments.
+    #[cfg(windows)]
+    let unpaired = {
+        use std::os::windows::ffi::OsStringExt;
+        std::ffi::OsString::from_wide(&[0xD800])
+    };
+    #[cfg(not(windows))]
+    let unpaired = {
+        use std::os::unix::ffi::OsStringExt;
+        std::ffi::OsString::from_vec(vec![0xFF])
+    };
+    let output = Command::new(env!("CARGO_BIN_EXE_codeagent-core"))
+        .args(["serve", "--config-dir"])
+        .arg(unpaired)
+        .args(["--host", "192.0.2.9"])
+        .output()
+        .unwrap();
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        error.contains("loopback"),
+        "non-UTF-8 paths must still be parsed: {error}"
+    );
     let output = invoke(&["serve", "--config-dir", "unused", "--token", " "]);
     assert_eq!(output.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&output.stderr).contains("--token requires a non-empty value"));
