@@ -12,7 +12,8 @@ CodeAgentCore 的文件型提示词命令目录。本插件是 `tools-and-extens
 ## Service
 
 ```rust
-let catalog = context.lookup_service::<core_services::CommandCatalogService>()?;
+// 在插件的 apply 中：ctx 是 PluginRunContext。
+let catalog = ctx.service_snapshot::<skill_command_contracts::CommandCatalogService>()?;
 let commands = catalog.list()?;
 let detail = catalog.get("team:fix")?;
 let body = catalog.load("team:fix")?;

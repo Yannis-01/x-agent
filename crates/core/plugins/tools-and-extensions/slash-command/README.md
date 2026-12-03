@@ -10,7 +10,8 @@ Cordis L2，发布 `codeagent.slash-command.registry`。
 ## Service
 
 ```rust
-let registry = context.lookup_service::<SlashCommandRegistryService>()?;
+// 在插件的 apply 中：ctx 是 PluginRunContext。
+let registry = ctx.service_snapshot::<SlashCommandRegistryService>()?;
 
 // 贡献一条命令（返回句柄；句柄 drop 时即注销）。
 let registration = registry.register(

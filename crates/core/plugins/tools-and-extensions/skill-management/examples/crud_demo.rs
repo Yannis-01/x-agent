@@ -1,15 +1,17 @@
-//! //! 进程内、可观察的技能与命令目录演示。
+//! 进程内、可观察的技能与命令目录演示。
 //!
-//! //! 在仓库根目录运行：
+//! 在仓库根目录运行：
 //!   cargo run --offline -p codeagent-plugin-skill-management --example crud_demo
 //!
-//! //! 它在 `tmp/demo-cac` 下构建真实的 `.cac` 目录布局，以服务端的方式
-//! //! 把两个插件挂载进 Cordis 运行时，并在每一步操作前后
-//! //! 打印目录内容，使行为清晰可见。
+//! 它在 `tmp/demo-cac` 下构建真实的 `.cac` 目录布局，以服务端的方式
+//! 把两个插件挂载进 Cordis 运行时，并在每一步操作前后
+//! 打印目录内容，使行为清晰可见。
 
 use codeagent_plugin_command_management::{CommandConfig, CommandPlugin};
 use codeagent_plugin_skill_management::{SkillConfig, SkillPlugin};
-use cordis_plugin_sdk::{PreparedPlugin, Runtime, Service};
+use cordis_plugin_sdk::sdk::PropertyContextExt;
+use cordis_plugin_sdk::{PreparedPlugin, Runtime, Service, ServiceVisibility};
+
 use skill_command_contracts::{CommandCatalogService, SkillCatalogService};
 use std::{fs, path::Path, sync::Arc};
 
@@ -190,8 +192,18 @@ async fn main() {
         )
         .await
         .unwrap();
-    let skills = Arc::new(ctx.lookup_service::<SkillCatalogService>().unwrap());
-    let commands = Arc::new(ctx.lookup_service::<CommandCatalogService>().unwrap());
+    let skills = Arc::new(
+        ctx.reflect()
+            .get::<SkillCatalogService>(ServiceVisibility::Published)
+            .unwrap()
+            .unwrap(),
+    );
+    let commands = Arc::new(
+        ctx.reflect()
+            .get::<CommandCatalogService>(ServiceVisibility::Published)
+            .unwrap()
+            .unwrap(),
+    );
     println!(
         "  SkillCatalogService   published as {}",
         SkillCatalogService::NAME
@@ -355,7 +367,7 @@ async fn main() {
 
     // ---------------------------------------------------------------------
     hr("10. Unmount — services are withdrawn");
-    // // 对本演示而言，释放运行时就足够了；服务端会调用 unmount。
+    // 对本演示而言，释放运行时就足够了；服务端会调用 unmount。
     drop((skills, commands));
     drop(runtime);
     println!("  runtime dropped");

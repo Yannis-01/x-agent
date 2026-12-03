@@ -1,4 +1,4 @@
-//! //! 归属错误的构造会在 prepare 执行任何工作之前被拒绝。
+//! 归属错误的构造会在 prepare 执行任何工作之前被拒绝。
 use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, Runtime};
 use std::{convert::Infallible, io};
 struct Foreign;

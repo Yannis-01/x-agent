@@ -6,7 +6,8 @@ Cordis L2，发布 `codeagent.skill.catalog`。
 ## Service
 
 ```rust
-let catalog = context.lookup_service::<core_services::SkillCatalogService>()?;
+// 在插件的 apply 中：ctx 是 PluginRunContext。
+let catalog = ctx.service_snapshot::<skill_command_contracts::SkillCatalogService>()?;
 let skills = catalog.list()?;
 let detail = catalog.get("safe-edit")?;
 let body = catalog.load("safe-edit")?;

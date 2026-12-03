@@ -1,7 +1,7 @@
-//! //! 文件型技能与提示词命令的 Cordis Service 槽。
+//! 文件型技能与提示词命令的 Cordis Service 槽。
 //!
-//! //! 这些槽只暴露目录/查找操作。文件系统发现、启用/禁用状态和解析
-//! //! 都留在拥有它们的扩展插件内部。
+//! 这些槽只暴露目录/查找操作。文件系统发现、启用/禁用状态和解析
+//! 都留在拥有它们的扩展插件内部。
 
 use crate::extensions::{
     CommandDefinition, CommandProvider, CommandSummary, ExtensionError, SkillDefinition,
@@ -10,13 +10,13 @@ use crate::extensions::{
 use cordis_rs::Service;
 use std::sync::Arc;
 
-/// /// Provider 注册后返回的稳定句柄。注册表从不复用 id，
-/// /// 因此陈旧的注销操作不会误删更新的 Provider。
+/// Provider 注册后返回的稳定句柄。注册表从不复用 id，
+/// 因此陈旧的注销操作不会误删更新的 Provider。
 pub type ExtensionProviderId = u64;
 
-/// /// 句柄 drop 时会注销对应的那条 Provider 注册。把句柄保存在
-/// /// 所有者的代次清理中，Provider 的生命周期就会跟随贡献它的插件，
-/// /// 调用方也无需记住数字 id。
+/// 句柄 drop 时会注销对应的那条 Provider 注册。把句柄保存在
+/// 所有者的代次清理中，Provider 的生命周期就会跟随贡献它的插件，
+/// 调用方也无需记住数字 id。
 pub struct SkillProviderRegistration {
     backend: Arc<dyn SkillCatalogBackend>,
     id: ExtensionProviderId,
@@ -107,9 +107,9 @@ impl Service for SkillCatalogService {
 pub trait CommandCatalogBackend: Send + Sync + 'static {
     fn list(&self) -> Result<Vec<CommandSummary>, ExtensionError>;
     fn get(&self, name: &str) -> Result<CommandDefinition, ExtensionError>;
-    /// /// 返回供实际使用的正文。
+    /// 返回供实际使用的正文。
     fn load(&self, name: &str) -> Result<String, ExtensionError>;
-    /// /// 接入另一个命令来源。注册顺序即优先级。
+    /// 接入另一个命令来源。注册顺序即优先级。
     fn register_provider(&self, provider: Arc<dyn CommandProvider>) -> ExtensionProviderId;
     fn unregister_provider(&self, id: ExtensionProviderId);
 }

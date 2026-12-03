@@ -4,15 +4,14 @@
 //! 两个目录和本插件一起挂进同一个运行时，再通过 `ContextPromptApi` 组装一次
 //! 提示词——验证的是端到端联调，而不是本插件自己的渲染函数。
 
-use codeagent_plugin_command_management::{CommandCatalog, CommandConfig, CommandPlugin};
+use codeagent_plugin_command_management::{CommandConfig, CommandPlugin};
 use codeagent_plugin_extension_context::{ExtensionContextPlugin, SECTION_NAME};
 use codeagent_plugin_session_management::plugin::codeagent::context_prompt::ContextPromptPlugin;
 use codeagent_plugin_skill_management::{SkillConfig, SkillPlugin};
-use context_management_contracts::context::context_prompt::ContextPromptApi;
 use context_management_contracts::context::service::ContextPromptService;
 use context_management_contracts::pending_deps::{ModelId, ToolsContext};
 use cordis_plugin_sdk::sdk::PropertyContextExt;
-use cordis_plugin_sdk::{Context, Runtime, ServiceVisibility};
+use cordis_plugin_sdk::{Runtime, ServiceVisibility};
 use core_contracts::SessionId;
 use std::path::Path;
 

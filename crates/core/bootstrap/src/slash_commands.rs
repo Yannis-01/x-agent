@@ -1,11 +1,11 @@
-//! //! 斜杠命令注册表的 HTTP 边界，与 `core-openapi/src/v1/skill` 中的
+//! 斜杠命令注册表的 HTTP 边界，与 `core-openapi/src/v1/skill` 中的
 //!
 //!   GET  /api/v1/slash-command          列出所有已注册的 `/<name>`
 //!   POST /api/v1/slash-command/execute  body { line, session_id? }
 //!
-//! //! handler 只负责在线协议 DTO 与注册表 Service 之间转换；
-//! //! 命令由各功能插件贡献。`Submit` 结果走常规的 Turn 接纳路径，
-//! //! 因此 `/team:fix 42` 的行为与手动输入渲染后的提示词完全一致。
+//! handler 只负责在线协议 DTO 与注册表 Service 之间转换；
+//! 命令由各功能插件贡献。`Submit` 结果走常规的 Turn 接纳路径，
+//! 因此 `/team:fix 42` 的行为与手动输入渲染后的提示词完全一致。
 
 use crate::models::{ErrorResponse, RequestIdentity, ServerState, SubmitTurnRequest};
 use axum::{
@@ -18,9 +18,7 @@ use core_contracts::CancellationToken;
 use extension_management_contracts::extensions::{
     SlashCommandExecuteBody, SlashCommandExecuteResponse, SlashCommandInfo,
 };
-use skill_command_contracts::{
-    SlashCommandContext, SlashCommandError, SlashCommandRegistryService, SlashCommandResult,
-};
+use skill_command_contracts::{SlashCommandContext, SlashCommandError, SlashCommandResult};
 
 fn unavailable() -> Response {
     (
@@ -46,7 +44,7 @@ fn unauthorized() -> Response {
         .into_response()
 }
 
-/// /// 读端点接受 read 作用域的 token。
+/// 读端点接受 read 作用域的 token。
 fn require_read(state: &ServerState, headers: &HeaderMap) -> Option<RequestIdentity> {
     state.identify(headers, crate::device_credentials::TokenScope::Read)
 }
@@ -124,8 +122,8 @@ pub(crate) async fn execute_command(
         })
         .into_response(),
         SlashCommandResult::Submit(content) => {
-            // // 通过常规的接纳路径提交。缺少会话属于用法错误，
-            // // 因为提示词资产必须在会话内运行。
+            // 通过常规的接纳路径提交。缺少会话属于用法错误，
+            // 因为提示词资产必须在会话内运行。
             let Some(session_id) = session_id else {
                 return (
                     StatusCode::BAD_REQUEST,
@@ -161,8 +159,8 @@ pub(crate) async fn execute_command(
                     client_capabilities: Vec::new(),
                 },
             );
-            // // 把接纳响应归一化为斜杠命令的外层结构，
-            // // 让客户端只需处理一种 DTO。错误原样透传。
+            // 把接纳响应归一化为斜杠命令的外层结构，
+            // 让客户端只需处理一种 DTO。错误原样透传。
             let (parts, body) = admission.into_parts();
             if !parts.status.is_success() {
                 return Response::from_parts(parts, body);
@@ -180,7 +178,7 @@ pub(crate) async fn execute_command(
                     .map(str::to_owned)
             });
             (
-                // // 接纳是异步的：Turn 已被接受，但尚未完成。
+                // 接纳是异步的：Turn 已被接受，但尚未完成。
                 StatusCode::ACCEPTED,
                 Json(SlashCommandExecuteResponse {
                     kind: "submit".into(),
@@ -193,7 +191,7 @@ pub(crate) async fn execute_command(
     }
 }
 
-/// /// 随机请求标识，采用与服务端其余部分相同的十六进制形式。
+/// 随机请求标识，采用与服务端其余部分相同的十六进制形式。
 fn request_id() -> Result<String, ()> {
     let mut bytes = [0u8; 16];
     getrandom::fill(&mut bytes).map_err(|_| ())?;

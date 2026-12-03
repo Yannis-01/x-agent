@@ -1,14 +1,14 @@
-//! //! 技能的 HTTP 边界，与 `core-openapi/src/v1/skill` 中的 OpenAPI 契约对齐：
+//! 技能的 HTTP 边界，与 `core-openapi/src/v1/skill` 中的 OpenAPI 契约对齐：
 //!
-//! //!   GET    /api/v1/skill              列表（query: directory, workspace, include_bundled）
-//! //!   GET    /api/v1/skill/exists?id=   是否存在
-//! //!   GET    /api/v1/skill/detail?id=   详情（正文超过 80 行 / 5000 字符时截断）
-//! //!   POST   /api/v1/skill/enable       body { id, state? }
-//! //!   POST   /api/v1/skill/disable      body { id }
-//! //!   DELETE /api/v1/skill              body { id }
-//! //!   POST   /api/v1/skill/validate     body { file_path }
+//! GET    /api/v1/skill              列表（query: directory, workspace, include_bundled）
+//! GET    /api/v1/skill/exists?id=   是否存在
+//! GET    /api/v1/skill/detail?id=   详情（正文超过 80 行 / 5000 字符时截断）
+//! POST   /api/v1/skill/enable       body { id, state? }
+//! POST   /api/v1/skill/disable      body { id }
+//! DELETE /api/v1/skill              body { id }
+//! POST   /api/v1/skill/validate     body { file_path }
 //!
-//! //! 资产通过 query 或 body 中的 `id` 定位，从不出现在路径里。
+//! 资产通过 query 或 body 中的 `id` 定位，从不出现在路径里。
 
 use crate::models::{ErrorResponse, RequestIdentity, ServerState};
 use axum::{
@@ -29,7 +29,7 @@ use extension_management_contracts::responses::skill::{
 };
 use skill_command_contracts::{ExtensionError, ExtensionScope, SkillCatalogService, SkillSummary};
 
-/// /// 设计规定的详情截断阈值。
+/// 设计规定的详情截断阈值。
 const DETAIL_LINE_LIMIT: usize = 80;
 const DETAIL_CHAR_LIMIT: usize = 5000;
 
@@ -57,7 +57,7 @@ fn unauthorized() -> Response {
         .into_response()
 }
 
-/// /// 读端点接受 read 作用域的 token。
+/// 读端点接受 read 作用域的 token。
 fn require_read(state: &ServerState, headers: &HeaderMap) -> Option<RequestIdentity> {
     state.identify(headers, crate::device_credentials::TokenScope::Read)
 }
@@ -77,7 +77,7 @@ fn extension_error(error: ExtensionError) -> Response {
         .into_response()
 }
 
-/// /// enable / disable / remove 共用的回执形状：`{ success, message }`。
+/// enable / disable / remove 共用的回执形状：`{ success, message }`。
 fn receipt(success: bool, message: impl Into<String>) -> Response {
     let message = message.into();
     let body = serde_json::json!({ "success": success, "message": message });
@@ -94,13 +94,13 @@ fn skill_state(enabled: bool) -> SkillInfoSkillState {
 
 fn source_of(scope: ExtensionScope) -> SkillInfoSource {
     match scope {
-        // // 用户根或项目根下的文件型技能即为原生技能。
+        // 用户根或项目根下的文件型技能即为原生技能。
         ExtensionScope::User | ExtensionScope::Project => SkillInfoSource::Skill,
     }
 }
 
-/// /// 把目录摘要投影为线协议形状。`content` 只在详情视图中填充；
-/// /// 列表视图中省略。
+/// 把目录摘要投影为线协议形状。`content` 只在详情视图中填充；
+/// 列表视图中省略。
 fn info(summary: &SkillSummary, content: Option<String>) -> SkillInfo {
     SkillInfo {
         name: summary.name.clone(),
@@ -195,7 +195,7 @@ pub(crate) struct SkillDetailQueryParams {
     pub id: String,
 }
 
-/// /// 按设计先按行、再按字符截断，并报告是否发生了截断。
+/// 按设计先按行、再按字符截断，并报告是否发生了截断。
 fn truncate(content: &str) -> (String, bool) {
     let mut out = String::new();
     for (lines, line) in content.lines().enumerate() {
@@ -232,8 +232,8 @@ pub(crate) async fn enable(
     let Some(Json(request)) = body else {
         return receipt(false, "id is required");
     };
-    // // `name-only` 和 `user-only` 在语法上被接受；本次交付只建模
-    // // 开/关两种状态，因此它们都等同于启用。
+    // `name-only` 和 `user-only` 在语法上被接受；本次交付只建模
+    // 开/关两种状态，因此它们都等同于启用。
     set_enabled(state, request.id, true).await
 }
 
@@ -272,7 +272,7 @@ pub(crate) async fn delete(
     headers: HeaderMap,
     body: Option<Json<SkillRemoveRequest>>,
 ) -> Response {
-    // // 删除属于写操作：要求 write 作用域的 token。
+    // 删除属于写操作：要求 write 作用域的 token。
     if state
         .identify(&headers, crate::device_credentials::TokenScope::Write)
         .is_none()
@@ -290,8 +290,8 @@ pub(crate) async fn delete(
         Err(error) => return extension_error(error),
     };
     let path = std::path::Path::new(&skill.summary.path);
-    // // bundle 形式的技能位于 `<name>/SKILL.md`；只删文件会留下一个
-    // // 空目录，因此连目录一起删除。
+    // bundle 形式的技能位于 `<name>/SKILL.md`；只删文件会留下一个
+    // 空目录，因此连目录一起删除。
     let target = if path.file_name().is_some_and(|name| name == "SKILL.md") {
         path.parent()
             .map(std::path::Path::to_path_buf)

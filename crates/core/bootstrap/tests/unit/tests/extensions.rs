@@ -1,8 +1,8 @@
-//! //! skill、command 和 slash-command 端点的 HTTP 契约测试。
+//! skill、command 和 slash-command 端点的 HTTP 契约测试。
 //!
-//! //! 每个测试都用 `oneshot` 驱动真实路由，并对解码后的 wire DTO 进行
-//! //! 断言，从而端到端地验证 SDK 的返回形状。
-//! //! 路径和形状遵循 `core-openapi` 中的 OpenAPI 契约。
+//! 每个测试都用 `oneshot` 驱动真实路由，并对解码后的 wire DTO 进行
+//! 断言，从而端到端地验证 SDK 的返回形状。
+//! 路径和形状遵循 `core-openapi` 中的 OpenAPI 契约。
 
 use super::*;
 use axum::body::{Body, to_bytes};
@@ -388,10 +388,9 @@ async fn command_list_detail_all_and_delete() {
 }
 
 // ---------------------------------------------------------------------------
-// // ---- 斜杠命令端点 ----
+// 斜杠命令端点
 // ---------------------------------------------------------------------------
 
-use core_contracts::CancellationToken;
 use skill_command_contracts::{
     SlashCommandContext, SlashCommandError, SlashCommandHandler, SlashCommandRegistryService,
     SlashCommandResult,
@@ -416,17 +415,17 @@ impl SlashCommandHandler for EchoHandler {
     }
 }
 
-/// /// 注册句柄是 RAII 的，drop 时即注销，因此调用方必须在测试期间
-/// /// 持有返回的 `KeepAlive`。
+/// 注册句柄是 RAII 的，drop 时即注销，因此调用方必须在测试期间
+/// 持有返回的 `KeepAlive`。
 struct KeepAlive {
     _echo: skill_command_contracts::SlashCommandRegistration,
     _sync: Arc<codeagent_plugin_skill_management::SkillSlashSync>,
     _user: TempDir,
 }
 
-/// /// `with_token`：为 true 时要求 bearer token（用于鉴权断言）。
-/// /// 为 false 时 `identify` 返回 `Launcher`，这是无存储的接纳路径
-/// /// 唯一接受的身份——`Submit` 测试需要它。
+/// `with_token`：为 true 时要求 bearer token（用于鉴权断言）。
+/// 为 false 时 `identify` 返回 `Launcher`，这是无存储的接纳路径
+/// 唯一接受的身份——`Submit` 测试需要它。
 async fn slash_fixture(with_token: bool) -> (axum::Router, KeepAlive) {
     let user = TempDir::new().unwrap();
     let project = TempDir::new().unwrap();
@@ -531,7 +530,7 @@ async fn slash_execute_submits_a_skill_as_a_user_turn() {
         Some(r#"{"line":"/safe-edit","session_id":"session-1"}"#),
     )
     .await;
-    // // 接纳是异步的：Turn 已被接受，但尚未完成。
+    // 接纳是异步的：Turn 已被接受，但尚未完成。
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
     assert_eq!(body["type"], "submit");
     assert_eq!(body["content"], "Edit with care.");
@@ -642,7 +641,7 @@ async fn a_disabled_skill_is_refused_at_the_http_layer() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    // // 该技能仍出现在列表中（状态为禁用），并且可以再次启用。
+    // 该技能仍出现在列表中（状态为禁用），并且可以再次启用。
     let (_, list) = call(&app, Method::GET, "/api/v1/skill", None).await;
     let s = list
         .as_array()

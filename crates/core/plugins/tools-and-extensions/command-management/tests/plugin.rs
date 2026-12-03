@@ -1,10 +1,12 @@
-//! //! 文件型命令的生命周期、列表/详情和加载行为，以及贡献的
-//! //! `/<commandname>` 斜杠命令及其热加载。
+//! 文件型命令的生命周期、列表/详情和加载行为，以及贡献的
+//! `/<commandname>` 斜杠命令及其热加载。
 
 use codeagent_plugin_command_management::{
     CommandCatalog, CommandConfig, CommandPlugin, CommandSlashSync,
 };
-use cordis_plugin_sdk::{PreparedPlugin, Runtime};
+use cordis_plugin_sdk::sdk::PropertyContextExt;
+use cordis_plugin_sdk::{PreparedPlugin, Runtime, ServiceVisibility};
+
 use core_contracts::CancellationToken;
 use skill_command_contracts::{CommandCatalogService, SlashCommandRegistryService};
 use skill_command_contracts::{
@@ -59,7 +61,11 @@ async fn command_catalog_lists_details_and_loads_namespaced_commands() {
         .await
         .unwrap();
 
-    let catalog = context.lookup_service::<CommandCatalogService>().unwrap();
+    let catalog = context
+        .reflect()
+        .get::<CommandCatalogService>(ServiceVisibility::Published)
+        .unwrap()
+        .unwrap();
     let names: Vec<_> = catalog
         .list()
         .unwrap()
@@ -74,7 +80,13 @@ async fn command_catalog_lists_details_and_loads_namespaced_commands() {
     assert_eq!(catalog.load("team:fix").unwrap().trim(), "Fix the issue.");
 
     fiber.dispose().await.unwrap();
-    assert!(context.lookup_service::<CommandCatalogService>().is_err());
+    assert!(
+        context
+            .reflect()
+            .get::<CommandCatalogService>(ServiceVisibility::Published)
+            .unwrap()
+            .is_none()
+    );
 }
 
 struct StaticCommandProvider;
@@ -132,7 +144,11 @@ async fn project_command_shadows_a_user_command_with_the_same_name() {
         )
         .await
         .unwrap();
-    let catalog = context.lookup_service::<CommandCatalogService>().unwrap();
+    let catalog = context
+        .reflect()
+        .get::<CommandCatalogService>(ServiceVisibility::Published)
+        .unwrap()
+        .unwrap();
     assert!(catalog.load("shared").unwrap().contains("project body"));
     assert_eq!(
         catalog.get("shared").unwrap().summary.scope,
@@ -158,11 +174,19 @@ async fn command_plugin_without_the_slash_registry_still_works() {
         )
         .await
         .unwrap();
-    assert!(context.lookup_service::<CommandCatalogService>().is_ok());
     assert!(
         context
-            .lookup_service::<SlashCommandRegistryService>()
-            .is_err()
+            .reflect()
+            .get::<CommandCatalogService>(ServiceVisibility::Published)
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        context
+            .reflect()
+            .get::<SlashCommandRegistryService>(ServiceVisibility::Published)
+            .unwrap()
+            .is_none()
     );
     fiber.dispose().await.unwrap();
 }
@@ -173,7 +197,7 @@ struct Mounted {
     registry: Arc<SlashCommandRegistryService>,
 }
 
-/// /// 先挂载注册表，再挂载 command 插件。
+/// 先挂载注册表，再挂载 command 插件。
 async fn mount_with_registry(user: &Path, project: &Path) -> Mounted {
     let runtime = Runtime::new(Handle::current());
     let context = runtime.context();
@@ -192,7 +216,9 @@ async fn mount_with_registry(user: &Path, project: &Path) -> Mounted {
         registry_fiber,
         command_fiber,
         registry: context
-            .lookup_service::<SlashCommandRegistryService>()
+            .reflect()
+            .get::<SlashCommandRegistryService>(ServiceVisibility::Published)
+            .unwrap()
             .unwrap(),
     }
 }
@@ -207,7 +233,7 @@ async fn each_command_is_registered_as_a_slash_command_with_namespace() {
     let mounted = mount_with_registry(user.path(), project.path()).await;
     assert_eq!(sorted_names(&mounted.registry), ["review", "team:fix"]);
 
-    // // `/team:fix` 解析到带命名空间的资产并提交其正文。
+    // `/team:fix` 解析到带命名空间的资产并提交其正文。
     let result = mounted
         .registry
         .dispatch_line("/team:fix", &slash_context())
@@ -224,7 +250,7 @@ async fn each_command_is_registered_as_a_slash_command_with_namespace() {
         SlashCommandResult::Submit("Review the change.".into())
     );
 
-    // // 未知命令会按原样报告。
+    // 未知命令会按原样报告。
     assert!(matches!(
         mounted.registry.dispatch_line("/nope", &slash_context()).await,
         Err(SlashCommandError::Unknown(name)) if name == "nope"
@@ -252,21 +278,21 @@ async fn sync_registers_new_and_unregisters_removed_commands() {
     sync.sync(&registry, &catalog);
     assert_eq!(sorted_names(&registry), ["first"]);
 
-    // // 幂等。
+    // 幂等。
     sync.sync(&registry, &catalog);
     assert_eq!(sorted_names(&registry), ["first"]);
 
-    // // 出现新的带命名空间的文件 -> 已注册。
+    // 出现新的带命名空间的文件 -> 已注册。
     write_command(project.path(), "team/fix.md", "Fix the issue.");
     sync.sync(&registry, &catalog);
     assert_eq!(sorted_names(&registry), ["first", "team:fix"]);
 
-    // // 文件消失 -> 已注销。
+    // 文件消失 -> 已注销。
     fs::remove_file(user.path().join("first.md")).unwrap();
     sync.sync(&registry, &catalog);
     assert_eq!(sorted_names(&registry), ["team:fix"]);
 
-    // // 因为 Provider 在每次加载时重新扫描，内容修改立即可见。
+    // 因为 Provider 在每次加载时重新扫描，内容修改立即可见。
     write_command(project.path(), "team/fix.md", "Fix the issue v2.");
     let result = registry
         .dispatch_line("/team:fix", &slash_context())
@@ -277,7 +303,7 @@ async fn sync_registers_new_and_unregisters_removed_commands() {
         SlashCommandResult::Submit("Fix the issue v2.".into())
     );
 
-    // // 释放同步器会注销它注册的所有命令。
+    // 释放同步器会注销它注册的所有命令。
     drop(sync);
     assert!(registry.list().is_empty());
 }
@@ -290,7 +316,7 @@ async fn mounted_plugin_runs_the_sync_task() {
     let mounted = mount_with_registry(user.path(), project.path()).await;
     assert_eq!(sorted_names(&mounted.registry), ["review"]);
 
-    // // 让轮询任务跑几个周期，确认它不会 panic。
+    // 让轮询任务跑几个周期，确认它不会 panic。
     tokio::time::sleep(Duration::from_millis(1200)).await;
     assert_eq!(sorted_names(&mounted.registry), ["review"]);
 

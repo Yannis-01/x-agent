@@ -1,11 +1,11 @@
-//! //! 文件型命令目录的 Cordis 适配器。
+//! 文件型命令目录的 Cordis 适配器。
 
 use crate::{CommandCatalog, CommandConfig};
 use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, Service};
 use skill_command_contracts::ExtensionError;
 use std::{convert::Infallible, sync::Arc, time::Duration};
 
-/// /// 斜杠命令同步器重新读取目录的间隔。
+/// 斜杠命令同步器重新读取目录的间隔。
 const SLASH_SYNC_INTERVAL: Duration = Duration::from_secs(1);
 
 pub struct CommandPlugin;
@@ -25,7 +25,7 @@ impl Plugin for CommandPlugin {
     }
 
     fn inject(&self, _input: &Self::Input) -> InjectSpec {
-        // // 可选：注册表挂载时贡献 `/<commandname>`。
+        // 可选：注册表挂载时贡献 `/<commandname>`。
         InjectSpec::none().optional::<skill_command_contracts::SlashCommandRegistryService>()
     }
 

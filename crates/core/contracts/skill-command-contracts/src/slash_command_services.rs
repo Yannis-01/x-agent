@@ -40,8 +40,8 @@ pub trait SlashCommandRegistryBackend: Send + Sync + 'static {
     ) -> Pin<Box<dyn Future<Output = Result<SlashCommandResult, SlashCommandError>> + Send + 'a>>;
 }
 
-/// /// 句柄 drop 时会注销对应的命令及其别名。把句柄保存在所属插件的
-/// /// 代次清理中，命令的生命周期就与贡献它的插件绑定在一起。
+/// 句柄 drop 时会注销对应的命令及其别名。把句柄保存在所属插件的
+/// 代次清理中，命令的生命周期就与贡献它的插件绑定在一起。
 pub struct SlashCommandRegistration {
     backend: Arc<dyn SlashCommandRegistryBackend>,
     name: String,
@@ -54,13 +54,13 @@ impl SlashCommandRegistration {
         &self.name
     }
 
-    /// /// 本次注册的代次令牌，用于陈旧句柄的安全诊断。
+    /// 本次注册的代次令牌，用于陈旧句柄的安全诊断。
     pub fn generation(&self) -> u64 {
         self.generation
     }
 
-    /// /// 仅测试使用：构造一个陈旧句柄，用于证明旧代次无法移除
-    /// /// 更新的注册。不属于面向插件作者的公开接口。
+    /// 仅测试使用：构造一个陈旧句柄，用于证明旧代次无法移除
+    /// 更新的注册。不属于面向插件作者的公开接口。
     #[doc(hidden)]
     pub fn stale(backend: &SlashCommandRegistryService, name: &str, generation: u64) -> Self {
         Self {
@@ -124,7 +124,7 @@ impl SlashCommandRegistryService {
         self.0.dispatch(name, raw_args, context).await
     }
 
-    /// /// 分发一行原始的 `/name args`。非斜杠输入会被拒绝。
+    /// 分发一行原始的 `/name args`。非斜杠输入会被拒绝。
     pub async fn dispatch_line<'a>(
         &'a self,
         line: &'a str,

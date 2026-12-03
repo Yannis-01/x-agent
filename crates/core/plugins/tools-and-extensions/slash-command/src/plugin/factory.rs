@@ -1,4 +1,4 @@
-//! //! 逻辑所有者是稳定的，而它的 Cordis 组件各自保留 Service 名。
+//! 逻辑所有者是稳定的，而它的 Cordis 组件各自保留 Service 名。
 use cordis_plugin_sdk::{Context, DisposeReport, FiberHandle, Plugin};
 use std::io;
 
@@ -12,7 +12,7 @@ impl Factory {
     ) -> &'static core_contracts::plugin_descriptor::LogicalPluginDescriptor {
         crate::DESCRIPTOR
     }
-    /// /// 拒绝意外的跨 L2 装配。这是接线检查，不是授权凭据。
+    /// 拒绝意外的跨 L2 装配。这是接线检查，不是授权凭据。
     pub async fn activate<P: Plugin>(
         &self,
         context: &Context,

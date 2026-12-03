@@ -1,9 +1,9 @@
-//! //! 每个命令资产的 `/` 调用，与目录保持同步。
+//! 每个命令资产的 `/` 调用，与目录保持同步。
 //!
-//! //! 每个发现的 `.md` 命令都注册为 `/<name>`（子目录构成 `:`
-//! //! 命名空间，因此 `team/fix.md` 对应 `/team:fix`）。调用它会将提示词
-//! //! 正文作为用户 Turn 提交。基于轮询的同步器注册新命令、
-//! //! 注销被删除的命令，使命令面跟随文件变化。
+//! 每个发现的 `.md` 命令都注册为 `/<name>`（子目录构成 `:`
+//! 命名空间，因此 `team/fix.md` 对应 `/team:fix`）。调用它会将提示词
+//! 正文作为用户 Turn 提交。基于轮询的同步器注册新命令、
+//! 注销被删除的命令，使命令面跟随文件变化。
 
 use skill_command_contracts::{
     CommandCatalogService, SlashCommandRegistration, SlashCommandRegistryService,
@@ -38,8 +38,8 @@ impl SlashCommandHandler for CommandInvocation {
     }
 }
 
-/// /// 记录当前已注册 `/` 命令的命令名，使同步器在每次轮询时
-/// /// 只处理差异部分。
+/// 记录当前已注册 `/` 命令的命令名，使同步器在每次轮询时
+/// 只处理差异部分。
 #[derive(Default)]
 pub struct CommandSlashSync {
     registered: Mutex<Vec<SlashCommandRegistration>>,
@@ -50,7 +50,7 @@ impl CommandSlashSync {
         Self::default()
     }
 
-    /// /// 让注册表与当前目录对齐。幂等。
+    /// 让注册表与当前目录对齐。幂等。
     pub fn sync(
         &self,
         registry: &SlashCommandRegistryService,
