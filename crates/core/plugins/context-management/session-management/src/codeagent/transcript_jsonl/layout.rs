@@ -5,7 +5,7 @@
 //! 会话目录 `{project_dir}/{session_id}/`，子代理转录 `{session_dir}/subagents/agent-{agent_id}.jsonl`。
 //! 本模块只做纯路径运算与目录扫描：不写文件、不做异步。
 
-use context_management_contracts::session_management::session::transcript::transcript::TranscriptError;
+use context_management_contracts::transcript::transcript::TranscriptError;
 use core_contracts::SessionId;
 use std::fs;
 use std::path::{Path, PathBuf};

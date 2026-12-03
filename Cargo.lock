@@ -710,7 +710,8 @@ dependencies = [
  "codeagent-plugin-tool-execution",
  "codeagent-plugin-updates-and-operations",
  "codeagent-sdk",
- "context-management-contracts",
+ "context-management-contracts 0.1.0",
+ "context-management-contracts 0.2.0",
  "cordis-rs",
  "core-bootstrap",
  "core-contracts",
@@ -767,7 +768,7 @@ dependencies = [
  "authorization-and-approval-contracts",
  "codeagent-plugin-authorization-and-approval",
  "codeagent-plugin-session-management",
- "context-management-contracts",
+ "context-management-contracts 0.1.0",
  "cordis-plugin-sdk",
  "core-contracts",
  "core-plugin-catalog",
@@ -1010,7 +1011,7 @@ name = "codeagent-plugin-memory-management"
 version = "0.1.0"
 dependencies = [
  "codeagent-plugin-session-management",
- "context-management-contracts",
+ "context-management-contracts 0.1.0",
  "cordis-plugin-sdk",
  "core-contracts",
  "core-plugin-catalog",
@@ -1090,7 +1091,7 @@ dependencies = [
  "agent-runtime-activity",
  "agent-runtime-contracts",
  "codeagent-plugin-session-management",
- "context-management-contracts",
+ "context-management-contracts 0.1.0",
  "cordis-plugin-sdk",
  "core-contracts",
  "core-plugin-catalog",
@@ -1116,7 +1117,7 @@ name = "codeagent-plugin-permission"
 version = "0.1.0"
 dependencies = [
  "configuration-and-feature-flags-contracts",
- "context-management-contracts",
+ "context-management-contracts 0.1.0",
  "cordis-plugin-sdk",
  "core-contracts",
  "core-plugin-catalog",
@@ -1219,7 +1220,7 @@ version = "0.1.0"
 dependencies = [
  "agent-runtime-activity",
  "axum",
- "context-management-contracts",
+ "context-management-contracts 0.1.0",
  "cordis-plugin-sdk",
  "core-contracts",
  "core-plugin-catalog",
@@ -1258,7 +1259,8 @@ dependencies = [
  "chrono",
  "codeagent-plugin-configuration-and-feature-flags",
  "configuration-and-feature-flags-contracts",
- "context-management-contracts",
+ "context-management-contracts 0.1.0",
+ "context-management-contracts 0.2.0",
  "cordis-plugin-sdk",
  "core-contracts",
  "core-plugin-catalog",
@@ -1351,7 +1353,7 @@ dependencies = [
  "agent-runtime-contracts",
  "chrono",
  "codeagent-plugin-session-management",
- "context-management-contracts",
+ "context-management-contracts 0.1.0",
  "cordis-plugin-sdk",
  "core-contracts",
  "core-plugin-catalog",
@@ -1487,6 +1489,20 @@ dependencies = [
 
 [[package]]
 name = "context-management-contracts"
+version = "0.1.0"
+dependencies = [
+ "context-management-contracts 0.2.0",
+ "cordis-rs",
+ "core-contracts",
+ "futures-core",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "context-management-contracts"
 version = "0.2.0"
 source = "git+https://gitcode.com/rit-cac/CodeAgentContracts.git?tag=v0.2.3#607ac7c90860d568dc0d21f06abc2a693ed4cd3b"
 dependencies = [
@@ -1572,7 +1588,8 @@ dependencies = [
  "codeagent-plugin-tool-execution",
  "codeagent-plugin-updates-and-operations",
  "configuration-and-feature-flags-contracts",
- "context-management-contracts",
+ "context-management-contracts 0.1.0",
+ "context-management-contracts 0.2.0",
  "cordis-rs",
  "core-contracts",
  "core-runtime-services",

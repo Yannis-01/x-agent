@@ -117,15 +117,12 @@ async fn cancelled_turn_skips_dynamic_collection() {
 
 #[tokio::test]
 async fn date_change_and_token_usage_are_self_retained() {
-    let harness = harness(false).await;
-    let session = SessionId::from("s");
-    harness.fake.register(&session);
     let usage = NormalizedTokenUsage {
         output_tokens: 7,
         ..NormalizedTokenUsage::default()
     };
-    let _meter = mount_meter(
-        &harness.root,
+    let harness = harness_with_meter(
+        false,
         FakeMeter {
             per_message_tokens: 10,
             window: Some(1_000),
@@ -133,6 +130,8 @@ async fn date_change_and_token_usage_are_self_retained() {
         },
     )
     .await;
+    let session = SessionId::from("s");
+    harness.fake.register(&session);
 
     harness
         .attachments

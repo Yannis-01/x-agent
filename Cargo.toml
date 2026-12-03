@@ -27,6 +27,7 @@ members = [
     "crates/core/contracts/core-openapi",
     "crates/core/contracts/core-sdk",
     "crates/core/contracts/core-runtime-services",
+    "crates/core/contracts/context-management-contracts",
     "crates/core/plugins/agent-permissions-and-security/authorization-and-approval",
     "crates/core/plugins/agent-permissions-and-security/permission",
     "crates/core/plugins/agent-permissions-and-security/permission-approval",
@@ -69,7 +70,8 @@ members = [
 core-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git", tag = "v0.2.3" }
 core-wire = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git", tag = "v0.2.3" }
 core-proto = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git", tag = "v0.2.3" }
-context-management-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git", tag = "v0.2.3" }
+context-management-external-contracts = { package = "context-management-contracts", git = "https://gitcode.com/rit-cac/CodeAgentContracts.git", tag = "v0.2.3" }
+context-management-contracts = { path = "crates/core/contracts/context-management-contracts" }
 agent-runtime-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git", tag = "v0.2.3" }
 tool-execution-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git", tag = "v0.2.3" }
 model-access-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git", tag = "v0.2.3" }
@@ -89,6 +91,5 @@ extension-management-contracts = { path = "crates/core/contracts/extension-manag
 model-providers-contracts = { path = "crates/core/contracts/model-providers-contracts" }
 debug-sessions-contracts = { path = "crates/core/contracts/debug-sessions-contracts" }
 subprocess-contracts = { path = "crates/core/contracts/subprocess-contracts" }
-cordis-plugin-sdk = { git = "ssh://git@atomgit.com/rit-cac/CodeAgent-Cordis.git", tag = "v0.3.0", version = "0.2.0" }
-cordis-rs = { git = "ssh://git@atomgit.com/rit-cac/CodeAgent-Cordis.git", tag = "v0.3.0", version = "0.3.0" }
-
+cordis-plugin-sdk = { git = "ssh://git@atomgit.com/rit-cac/CodeAgent-Cordis.git", tag = "v0.3.0" }
+cordis-rs = { git = "ssh://git@atomgit.com/rit-cac/CodeAgent-Cordis.git", tag = "v0.3.0" }

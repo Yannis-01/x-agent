@@ -1,4 +1,5 @@
 use super::*;
+use codeagent_plugin_session_management::ContextServiceSnapshot;
 
 #[tokio::test]
 async fn post_hooks_run_after_sections_in_registration_order() {
@@ -196,7 +197,7 @@ async fn transform_hook_keeps_polling_after_a_pass_through_subscriber() {
         .unwrap();
     }
     root.plugin(ContextPromptPlugin, ()).await.unwrap();
-    let service = root.lookup_service::<ContextPromptService>().unwrap();
+    let service = root.service_snapshot::<ContextPromptService>().unwrap();
     let _guard = env_lock().await;
     service.api.register_section(section(0, "s")).unwrap();
 
@@ -412,7 +413,7 @@ async fn transform_hook_fails_open_after_an_erroring_subscriber() {
         .unwrap();
     }
     root.plugin(ContextPromptPlugin, ()).await.unwrap();
-    let service = root.lookup_service::<ContextPromptService>().unwrap();
+    let service = root.service_snapshot::<ContextPromptService>().unwrap();
     let _guard = env_lock().await;
     service.api.register_section(section(0, "s")).unwrap();
 

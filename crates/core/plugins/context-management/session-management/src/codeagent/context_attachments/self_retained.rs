@@ -24,7 +24,7 @@ impl ContextAttachments {
 
     /// 解析 token 服务：缺席时记一条 debug（自留项按"无数据"处理，不伪造用量）。
     fn meter(&self, session_id: &SessionId) -> Option<Arc<ContextTokenMeterService>> {
-        match self.run.lookup_service::<ContextTokenMeterService>() {
+        match self.run.service_snapshot::<ContextTokenMeterService>() {
             Ok(meter) => Some(meter),
             Err(error) => {
                 tracing::debug!(

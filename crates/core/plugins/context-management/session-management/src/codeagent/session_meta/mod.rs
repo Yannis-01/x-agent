@@ -45,11 +45,9 @@ pub use store::{MetaRow, MetaStore, SqliteMetaStore};
 /// 会话查询（列表/详情/导出/检索）只需要字段名到值的映射；需要区分写入方的调用方应直接使用
 /// `SessionMetaApi::get_session_meta(session_id, plugin_name, name)`。
 pub fn flatten_by_name(
-    snapshot: context_management_contracts::session_management::session::session_meta::MetaSnapshot,
-) -> std::collections::HashMap<
-    String,
-    context_management_contracts::session_management::session::session_meta::MetaValue,
-> {
+    snapshot: context_management_contracts::session::session_meta::MetaSnapshot,
+) -> std::collections::HashMap<String, context_management_contracts::session::session_meta::MetaValue>
+{
     let mut pairs: Vec<_> = snapshot.into_iter().collect();
     pairs.sort_by(|left, right| left.0.cmp(&right.0));
     pairs

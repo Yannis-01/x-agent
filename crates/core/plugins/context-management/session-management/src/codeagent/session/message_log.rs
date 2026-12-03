@@ -1,8 +1,6 @@
 //! `session` 插件的消息操作日志：以操作历史驱动消息视图的修订仲裁与精确快照。
 
-use context_management_contracts::session_management::session::{
-    Message, MessageId, MessageRevision,
-};
+use context_management_contracts::session::{Message, MessageId, MessageRevision};
 
 /// 一次消息视图编辑。`start`/`end` 是含首尾的下标区间；`Insert { at }` 表示插入到下标 `at`
 /// 之前，`at == len` 即追加。

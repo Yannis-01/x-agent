@@ -9,18 +9,18 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
-use context_management_contracts::session_management::context::context_token_meter::PermissionMode;
-use context_management_contracts::session_management::session::session::{
+use context_management_contracts::context::context_token_meter::PermissionMode;
+use context_management_contracts::session::session::{
     CloseReport, CreateSessionParams, SessionCreatedPayload, SessionRestoreSource,
     SessionStateRestoredPayload, SessionTime,
 };
-use context_management_contracts::session_management::session::session_meta::SessionMetaLifecycle;
-use context_management_contracts::session_management::session::transcript::{
-    EntryInput, EntryRecord, ReadParams, TranscriptError, TranscriptTarget,
-};
-use context_management_contracts::session_management::session::{
+use context_management_contracts::session::session_meta::SessionMetaLifecycle;
+use context_management_contracts::session::{
     Message, MessageId, ResetMessagesError, SessionContext, SessionError, SessionHandle,
     SessionInfo,
+};
+use context_management_contracts::transcript::{
+    EntryInput, EntryRecord, ReadParams, TranscriptError, TranscriptTarget,
 };
 use core_contracts::{SessionId, WorkspaceId};
 use serde_json::Value;
