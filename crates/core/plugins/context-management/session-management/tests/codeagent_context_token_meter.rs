@@ -1,0 +1,713 @@
+//! `context-token-meter` 的计量契约：usage 锚点回溯、按模型选词表的估算链、构成分解。
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use codeagent_plugin_session_management::codeagent::context_token_meter::ContextTokenMeter;
+use codeagent_plugin_session_management::codeagent::context_token_meter::estimation::estimate_token_count_local;
+use context_management_contracts::session_management::context::{
+    AnchorSource, Attachment, AttachmentEstimator, AttachmentType, ContextTokenMeterApi,
+    CountTokensError, MeterError, NormalizedTokenUsage, TextEstimator, TokenCategory,
+    TokenEstimate,
+};
+use context_management_contracts::session_management::pending_deps::ModelId;
+use context_management_contracts::session_management::pending_deps::{
+    ToolDefinition, ToolUseId, ToolsContext,
+};
+use context_management_contracts::session_management::session::{
+    Message, MessageBlock, MessageId, MessageKind, MessageRole,
+};
+use core_contracts::SessionId;
+
+/// 只走采样加权粗估（本地词表不可用）的实例：用于钉住兜底链口径。
+fn fallback_meter() -> ContextTokenMeter {
+    ContextTokenMeter::without_tokenizer()
+}
+
+/// 生产口径：带本地 BPE 词表的实例。
+fn bpe_meter() -> ContextTokenMeter {
+    ContextTokenMeter::new()
+}
+
+fn glm() -> ModelId {
+    ModelId("glm-4-9b-chat".into())
+}
+
+fn gpt4o() -> ModelId {
+    ModelId("gpt-4o".into())
+}
+
+fn unknown_model() -> ModelId {
+    ModelId("claude-sonnet".into())
+}
+
+fn session() -> SessionId {
+    SessionId::from("session")
+}
+
+fn empty_tools() -> ToolsContext {
+    ToolsContext::default()
+}
+
+fn assistant_message(
+    id: &str,
+    usage: NormalizedTokenUsage,
+    synthesized: bool,
+    is_api_error: bool,
+) -> Message {
+    Message {
+        id: MessageId(id.into()),
+        uuid: id.into(),
+        role: MessageRole::Assistant,
+        kind: MessageKind::Conversation,
+        content: Vec::new(),
+        timestamp: String::new(),
+        model_response_id: None,
+        usage: Some(usage),
+        synthesized,
+        is_api_error,
+        stop_reason: None,
+    }
+}
+
+fn text_message(id: &str, role: MessageRole, text: &str) -> Message {
+    Message {
+        id: MessageId(id.into()),
+        uuid: id.into(),
+        role,
+        kind: MessageKind::Conversation,
+        content: vec![MessageBlock::Text(text.to_owned())],
+        timestamp: String::new(),
+        model_response_id: None,
+        usage: None,
+        synthesized: false,
+        is_api_error: false,
+        stop_reason: None,
+    }
+}
+
+fn usage(input: u64, output: u64) -> NormalizedTokenUsage {
+    NormalizedTokenUsage {
+        input_tokens: input,
+        output_tokens: output,
+        cache_creation_input_tokens: 0,
+        cache_read_input_tokens: 0,
+    }
+}
+
+// —— usage 锚点读取 ——
+
+#[test]
+fn last_api_usage_skips_unfinished_and_synthetic_messages() {
+    let sample = NormalizedTokenUsage {
+        input_tokens: 20,
+        output_tokens: 8,
+        cache_creation_input_tokens: 5,
+        cache_read_input_tokens: 10,
+    };
+    let messages = [
+        assistant_message("completed", sample, false, false),
+        assistant_message("unfinished", NormalizedTokenUsage::default(), false, false),
+        assistant_message("synthetic", sample, true, false),
+        assistant_message("error", sample, false, true),
+    ];
+
+    assert_eq!(
+        fallback_meter().get_last_api_usage(&session(), &messages),
+        Ok(Some(sample))
+    );
+    assert_eq!(
+        fallback_meter().get_last_api_usage(&session(), &messages[1..]),
+        Ok(None)
+    );
+}
+
+fn compact_boundary(id: &str) -> Message {
+    let mut message = assistant_message(id, NormalizedTokenUsage::default(), false, false);
+    message.role = MessageRole::System;
+    message.kind = MessageKind::CompactBoundary;
+    message
+}
+
+#[test]
+fn last_api_usage_stops_at_compact_boundary() {
+    let sample = usage(20, 8);
+    // 只有压缩边界之前的助手消息带有效用量：不得越过边界返回旧用量。
+    let messages = [
+        assistant_message("before", sample, false, false),
+        compact_boundary("boundary"),
+    ];
+    assert_eq!(
+        fallback_meter().get_last_api_usage(&session(), &messages),
+        Ok(None)
+    );
+
+    // 边界之后出现新的有效用量时正常返回。
+    let messages = [
+        assistant_message("before", sample, false, false),
+        compact_boundary("boundary"),
+        assistant_message("after", sample, false, false),
+    ];
+    assert_eq!(
+        fallback_meter().get_last_api_usage(&session(), &messages),
+        Ok(Some(sample))
+    );
+}
+
+// —— 本地粗估：采样 + 字符分类加权（弃用 len/4） ——
+
+#[test]
+fn local_estimation_weights_character_classes() {
+    // 空内容不参与折算。
+    assert_eq!(estimate_token_count_local("", None), 0);
+    // 短内容同样走分类加权：ASCII 字母数字 0.25 token/字符。
+    assert_eq!(estimate_token_count_local(&"a".repeat(100), None), 25);
+    assert_eq!(estimate_token_count_local(&"a".repeat(400), None), 100);
+    // 固定文件类型比率已废弃：json 扩展名不再把 400 字符折半。
+    assert_eq!(
+        estimate_token_count_local(&"x".repeat(100), Some("json")),
+        25
+    );
+    // CJK 1 token/字符，不会被 4 字符/token 低估。
+    assert_eq!(estimate_token_count_local(&"中".repeat(400), None), 400);
+    // JSON 结构字符按标点计权，密集 JSON 自然得到更高质量。
+    assert_eq!(estimate_token_count_local(r#"{"a":1}"#, None), 6);
+    // 空白 0.125 token/字符。
+    assert_eq!(estimate_token_count_local(&" ".repeat(800), None), 100);
+}
+
+#[test]
+fn local_estimation_samples_long_text() {
+    // 长文本按步长跨步取样，分类结论与短文本一致（±1%）。
+    let ascii = estimate_token_count_local(&"a".repeat(1_024_000), None);
+    assert!(
+        (255_000..=257_000).contains(&ascii),
+        "ascii={ascii} 应≈256000"
+    );
+    let cjk = estimate_token_count_local(&"中".repeat(1_024_000), None);
+    assert!(
+        (1_022_000..=1_026_000).contains(&cjk),
+        "cjk={cjk} 应≈1024000"
+    );
+    let spaces = estimate_token_count_local(&" ".repeat(1_024_000), None);
+    assert!(
+        (127_000..=129_000).contains(&spaces),
+        "spaces={spaces} 应≈128000"
+    );
+}
+
+// —— 本地 BPE 词表链：按模型族选词表 ——
+
+#[test]
+fn embedded_glm_vocabulary_loads_and_counts() {
+    let meter = bpe_meter();
+    let tokenizer = meter.local_tokenizer().expect("生产口径应挂载本地词表");
+
+    // 基准值由上游 tiktoken（同一词表 + 同一预分词正则）交叉验证：
+    // 见 assets/tokenizers/README.md 的更新说明，换词表时必须同步这些断言。
+    assert_eq!(meter.estimate_text("hello world", &glm()).unwrap(), 2);
+    assert_eq!(
+        meter
+            .estimate_text(r#"{"file_path":"a.txt"}"#, &glm())
+            .unwrap(),
+        7
+    );
+    assert_eq!(
+        meter
+            .estimate_text(
+                "把 token 估算做准，需要同时考虑 CJK、空 白 and JSON { } [ ] : ,",
+                &glm()
+            )
+            .unwrap(),
+        23
+    );
+    // 空文本恒为 0，且不触发构建失败。
+    assert_eq!(meter.estimate_text("", &glm()).unwrap(), 0);
+
+    // 词表完整性与幂等：同一实例重复计数结果一致。
+    assert_eq!(tokenizer.vocabulary_len(&glm()), Some(151_329));
+    assert!(tokenizer.is_loaded(&glm()));
+    assert_eq!(
+        meter.estimate_text("hello world", &glm()).unwrap(),
+        meter.estimate_text("hello world", &glm()).unwrap()
+    );
+}
+
+#[test]
+fn model_family_selects_the_matching_vocabulary() {
+    let meter = bpe_meter();
+    let tokenizer = meter.local_tokenizer().expect("生产口径应挂载本地词表");
+    let text = "你好世界".repeat(10);
+
+    // 惰性构建：没有计数请求前不加载词表。
+    assert!(!tokenizer.is_loaded(&glm()));
+    assert!(!tokenizer.is_loaded(&gpt4o()));
+
+    // GLM 族用内嵌词表；OpenAI 族用 tiktoken-rs 内置词表（o200k）。
+    let glm_count = meter.estimate_text(&text, &glm()).unwrap();
+    let openai_count = meter.estimate_text(&text, &gpt4o()).unwrap();
+    assert!(tokenizer.is_loaded(&glm()));
+    assert!(tokenizer.is_loaded(&gpt4o()));
+    // 两套词表对同一段中文的覆盖率接近，但都远低于粗估的 40（1 token/字符）。
+    assert!(glm_count < 40, "glm={glm_count}");
+    assert!(openai_count < 40, "openai={openai_count}");
+    // 词表来源可区分：内嵌 GLM 词表能报出条目数，内置 OpenAI 词表不统计条目数。
+    assert_eq!(tokenizer.vocabulary_len(&glm()), Some(151_329));
+    assert_eq!(tokenizer.vocabulary_len(&gpt4o()), None);
+
+    // 没有公开词表的模型族（Claude / Gemini / 自建）直接回退采样加权：40 个汉字 = 40。
+    assert!(!tokenizer.is_loaded(&unknown_model()));
+    assert_eq!(meter.estimate_text(&text, &unknown_model()).unwrap(), 40);
+    assert!(tokenizer.vocabulary_len(&unknown_model()).is_none());
+}
+
+#[test]
+fn cjk_text_is_not_underestimated_by_the_character_ratio() {
+    let precise = bpe_meter();
+    let fallback = fallback_meter();
+    let text = "你好世界".repeat(10);
+
+    // 兜底链按 1 token/字符计权，不会出现 4 字符/token 的严重低估。
+    assert_eq!(fallback.estimate_text(&text, &glm()).unwrap(), 40);
+    // GLM4 词表对中文常见词合并很强：40 个汉字只有 20 个 token（官方值）。
+    // 兜底链在此是高估方向——阈值判定宁可高估，不会因低估而压缩过晚。
+    assert_eq!(precise.estimate_text(&text, &glm()).unwrap(), 20);
+}
+
+#[test]
+fn repeated_ascii_text_is_merged_by_bpe() {
+    let precise = bpe_meter();
+    let fallback = fallback_meter();
+    let text = "a".repeat(400);
+    // 重复字符被 BPE 合并：400 个 'a' 只有 50 个 token（官方值），粗估给 100。
+    assert_eq!(precise.estimate_text(&text, &glm()).unwrap(), 50);
+    assert_eq!(fallback.estimate_text(&text, &glm()).unwrap(), 100);
+}
+
+#[test]
+fn messages_and_tools_use_the_same_estimation_chain() {
+    let meter = fallback_meter();
+    assert_eq!(meter.estimate_text(&"a".repeat(400), &glm()).unwrap(), 100);
+
+    let mut message = assistant_message("m", NormalizedTokenUsage::default(), false, false);
+    message.content = vec![MessageBlock::Text("b".repeat(400))];
+    assert_eq!(meter.estimate_messages(&[message], &glm()).unwrap(), 100);
+
+    // 空工具清单不产生 token。
+    assert_eq!(meter.estimate_tools(&empty_tools(), &glm()).unwrap(), 0);
+    let tools = ToolsContext {
+        definitions: vec![ToolDefinition {
+            name: "Read".into(),
+            description: "read".into(),
+            parameters: serde_json::json!({}),
+        }],
+    };
+    assert!(meter.estimate_tools(&tools, &glm()).unwrap() > 0);
+}
+
+#[test]
+fn message_estimation_dispatches_by_block() {
+    let meter = fallback_meter();
+    let mut message = assistant_message("m", NormalizedTokenUsage::default(), false, false);
+    message.content = vec![
+        MessageBlock::Thinking("t".repeat(400)),
+        MessageBlock::ToolUse {
+            id: ToolUseId("tool-1".into()),
+            name: "Read".into(),
+            input: serde_json::json!({"file_path": "a.txt"}),
+        },
+        MessageBlock::ToolResult {
+            tool_use_id: ToolUseId("tool-1".into()),
+            content: serde_json::json!("r".repeat(400)),
+            is_error: false,
+        },
+        // 不透明媒体走保守常量，禁止按 base64 长度估算。
+        MessageBlock::Image(serde_json::json!("base64-payload")),
+        MessageBlock::Document(serde_json::json!({"type": "pdf"})),
+        // 畸形块防御：primitive 负载不计入。
+        MessageBlock::Extension(serde_json::json!(null)),
+        MessageBlock::Extension(serde_json::json!(7)),
+    ];
+    let tokens = meter.estimate_messages(&[message], &glm()).unwrap();
+    // 100 (thinking) + tool_use + 100 (tool_result) + 2000 + 2000。
+    assert!(tokens >= 4_203, "tokens={tokens}");
+    assert!(tokens <= 4_260, "tokens={tokens}");
+}
+
+#[test]
+fn attachment_estimates_use_builtin_rules() {
+    let meter = fallback_meter();
+    let image = Attachment {
+        r#type: AttachmentType::Image,
+        content: Arc::new(7u32),
+    };
+    assert_eq!(
+        meter.estimate_attachment(&image, &glm()).unwrap().tokens,
+        2_000
+    );
+
+    let text = Attachment {
+        r#type: AttachmentType::File,
+        content: Arc::new("x".repeat(400)),
+    };
+    assert_eq!(
+        meter.estimate_attachment(&text, &glm()).unwrap().tokens,
+        100
+    );
+}
+
+struct FixedEstimator {
+    calls: Arc<AtomicUsize>,
+    tokens: u64,
+}
+
+impl AttachmentEstimator for FixedEstimator {
+    fn estimate(
+        &self,
+        _attachment: &Attachment,
+        _text_estimator: &TextEstimator<'_>,
+    ) -> Result<TokenEstimate, MeterError> {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        Ok(TokenEstimate {
+            tokens: self.tokens,
+            estimator_id: "test.fixed".into(),
+        })
+    }
+}
+
+#[test]
+fn registered_estimators_win_over_the_common_chain() {
+    let meter = fallback_meter();
+    let calls = Arc::new(AtomicUsize::new(0));
+    meter
+        .register_attachment_estimate(
+            "file",
+            Box::new(FixedEstimator {
+                calls: Arc::clone(&calls),
+                tokens: 777,
+            }),
+        )
+        .unwrap();
+
+    let attachment = Attachment {
+        r#type: AttachmentType::File,
+        content: Arc::new("x".repeat(400)),
+    };
+    assert_eq!(
+        meter
+            .estimate_attachment(&attachment, &glm())
+            .unwrap()
+            .tokens,
+        777
+    );
+
+    // 消息级估算同样按附件类型分发。
+    let mut message = text_message("a", MessageRole::User, "");
+    message.kind = MessageKind::Attachment;
+    message.content = vec![MessageBlock::Attachment(serde_json::json!({
+        "type": "file",
+        "content": "x".repeat(400),
+    }))];
+    assert_eq!(meter.estimate_messages(&[message], &glm()).unwrap(), 777);
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+
+    // 未注册类型走 common 通用粗估链，注册是增强不是替换。
+    let mut other = text_message("b", MessageRole::User, "");
+    other.kind = MessageKind::Attachment;
+    other.content = vec![MessageBlock::Attachment(serde_json::json!({
+        "type": "diagnostics",
+        "content": "x".repeat(400),
+    }))];
+    assert!(meter.estimate_messages(&[other], &glm()).unwrap() > 0);
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+}
+
+#[test]
+fn attachment_registration_rejects_duplicates() {
+    let meter = fallback_meter();
+    let estimator = || {
+        Box::new(FixedEstimator {
+            calls: Arc::new(AtomicUsize::new(0)),
+            tokens: 1,
+        }) as Box<dyn AttachmentEstimator>
+    };
+    assert_eq!(
+        meter.register_attachment_estimate("file", estimator()),
+        Ok(())
+    );
+    assert_eq!(
+        meter.register_attachment_estimate("file", estimator()),
+        Err(MeterError::AlreadyRegistered)
+    );
+}
+
+// —— get_token：锚点 + 追加估算 ——
+
+#[test]
+fn get_token_uses_the_usage_anchor_and_appends_estimates() {
+    let sample = NormalizedTokenUsage {
+        input_tokens: 100,
+        output_tokens: 50,
+        cache_creation_input_tokens: 10,
+        cache_read_input_tokens: 20,
+    };
+    let anchor = assistant_message("anchor", sample, false, false);
+    let appended = text_message("appended", MessageRole::User, &"x".repeat(400));
+    let messages = [anchor, appended];
+    let tools = empty_tools();
+    let session = session();
+
+    // base = 100 + 10 + 20 + 50 = 180；锚点后 400 字符 ≈ 100 token。
+    assert_eq!(
+        fallback_meter()
+            .get_token(&session, &messages, &tools, &glm(), false)
+            .unwrap(),
+        280
+    );
+    // input_only 不含 output：base = 100 + 10 + 20 = 130，总计 230。
+    assert_eq!(
+        fallback_meter()
+            .get_token(&session, &messages, &tools, &glm(), true)
+            .unwrap(),
+        230
+    );
+}
+
+#[test]
+fn get_token_backtracks_parallel_tool_call_splits() {
+    let mut earliest = assistant_message("split-1", usage(1_000, 100), false, false);
+    earliest.model_response_id = Some("resp-1".into());
+    let mut later = assistant_message("split-2", usage(10, 5), false, false);
+    later.model_response_id = Some("resp-1".into());
+    // 交错的 tool_result 没有响应 ID：回溯必须跨越它继续，并计入追加估算。
+    let mut tool_result = text_message("tool-result", MessageRole::Tool, "");
+    tool_result.content = vec![MessageBlock::ToolResult {
+        tool_use_id: ToolUseId("tool-1".into()),
+        content: serde_json::json!(""),
+        is_error: false,
+    }];
+    let appended = text_message("appended", MessageRole::User, &"x".repeat(400));
+    let messages = [earliest, tool_result, later, appended];
+
+    // 锚点前移到同响应的首个拆分记录：base = 1000 + 100，追加 400 字符 ≈ 100 token。
+    assert_eq!(
+        fallback_meter()
+            .get_token(&session(), &messages, &empty_tools(), &glm(), false)
+            .unwrap(),
+        1_200
+    );
+}
+
+#[test]
+fn get_token_stops_backtracking_at_a_different_response() {
+    let mut previous = assistant_message("previous", usage(400, 0), false, false);
+    previous.model_response_id = Some("resp-1".into());
+    let mut anchor = assistant_message("anchor", usage(50, 0), false, false);
+    anchor.model_response_id = Some("resp-2".into());
+    let appended = text_message("appended", MessageRole::User, &"x".repeat(400));
+    let messages = [previous, anchor, appended];
+
+    // 不同响应的助手消息不是兄弟记录：只用锚点自身用量，不回溯到上一轮的 400。
+    assert_eq!(
+        fallback_meter()
+            .get_token(&session(), &messages, &empty_tools(), &glm(), false)
+            .unwrap(),
+        150
+    );
+}
+
+#[test]
+fn get_token_falls_back_to_the_whole_history_without_usage() {
+    let messages = [text_message("m", MessageRole::User, &"x".repeat(400))];
+    let tools = empty_tools();
+    assert_eq!(
+        fallback_meter()
+            .get_token(&session(), &messages, &tools, &glm(), false)
+            .unwrap(),
+        100
+    );
+
+    // 无锚点时兜底链必须补上工具定义：粗估消息会漏掉工具 schema。
+    let tools = ToolsContext {
+        definitions: vec![ToolDefinition {
+            name: "Read".into(),
+            description: "read".into(),
+            parameters: serde_json::json!({"type": "object"}),
+        }],
+    };
+    let tokens = fallback_meter()
+        .get_token(&session(), &messages, &tools, &glm(), false)
+        .unwrap();
+    assert!(tokens > 100, "tokens={tokens}");
+}
+
+#[test]
+fn get_token_stops_at_a_compact_boundary_and_estimates_everything() {
+    let mut before = assistant_message("before", usage(9_000, 0), false, false);
+    before.content = vec![MessageBlock::Text("y".repeat(4_000))];
+    let boundary = compact_boundary("boundary");
+    let after = text_message("after", MessageRole::User, &"x".repeat(400));
+    let messages = [before, boundary, after];
+
+    // 边界之前的用量不再作锚点；但“全量估算”覆盖整个消息数组（AR-EST-A03），
+    // 不砍边界前消息，避免压缩后低估。
+    let tokens = fallback_meter()
+        .get_token(&session(), &messages, &empty_tools(), &glm(), false)
+        .unwrap();
+    assert_eq!(tokens, 1_100);
+}
+
+#[test]
+fn estimate_breakdown_reports_the_anchor() {
+    let sample = usage(100, 50);
+    let anchor = assistant_message("anchor", sample, false, false);
+    let appended = text_message("appended", MessageRole::User, &"x".repeat(400));
+    let messages = [anchor, appended];
+
+    let breakdown = fallback_meter()
+        .estimate_breakdown(&session(), &messages, &empty_tools(), &glm(), false)
+        .unwrap();
+    assert_eq!(breakdown.anchor.source, AnchorSource::ApiUsage);
+    assert_eq!(breakdown.anchor.base_tokens, 150);
+    assert_eq!(breakdown.anchor.index, Some(0));
+    assert_eq!(breakdown.appended_rough_tokens, 100);
+    assert_eq!(breakdown.total_tokens, 250);
+    assert!(!breakdown.fallback);
+
+    let messages = [text_message("only", MessageRole::User, &"x".repeat(400))];
+    let breakdown = fallback_meter()
+        .estimate_breakdown(&session(), &messages, &empty_tools(), &glm(), false)
+        .unwrap();
+    assert_eq!(breakdown.anchor.source, AnchorSource::Rough);
+    assert_eq!(breakdown.anchor.index, None);
+    assert_eq!(breakdown.total_tokens, 100);
+    assert!(breakdown.fallback);
+}
+
+// —— 构成分解 ——
+
+#[test]
+fn analyze_context_attributes_blocks_to_their_owner() {
+    let mut user = text_message("user", MessageRole::User, &"u".repeat(400));
+    user.content.push(MessageBlock::ToolUse {
+        id: ToolUseId("tool-1".into()),
+        name: "Read".into(),
+        input: serde_json::json!({"file_path": "a.txt"}),
+    });
+    user.content.push(MessageBlock::ToolUse {
+        id: ToolUseId("tool-2".into()),
+        name: "Read".into(),
+        input: serde_json::json!({"file_path": "a.txt"}),
+    });
+    let mut tool_result = text_message("tool-result", MessageRole::Tool, "");
+    tool_result.content = vec![MessageBlock::ToolResult {
+        tool_use_id: ToolUseId("tool-1".into()),
+        content: serde_json::json!("r".repeat(400)),
+        is_error: false,
+    }];
+    let mut attachment = text_message("attachment", MessageRole::User, "");
+    attachment.kind = MessageKind::Attachment;
+    attachment.content = vec![MessageBlock::Attachment(serde_json::json!({
+        "type": "file",
+        "content": "a".repeat(400),
+    }))];
+    let assistant = text_message("assistant", MessageRole::Assistant, &"s".repeat(400));
+    let messages = [user, tool_result, attachment, assistant];
+
+    let stats = fallback_meter().analyze_context(&glm(), &messages);
+    // 人类消息只算文本块：tool_use 归工具请求，附件块单独计数。
+    assert_eq!(stats.human_messages, 100);
+    assert_eq!(stats.assistant_messages, 100);
+    assert_eq!(stats.tool_results.get("Read").copied(), Some(100));
+    assert!(stats.tool_requests.get("Read").copied().unwrap_or_default() > 0);
+    assert_eq!(stats.attachments.get("file").copied(), Some(1));
+    // 同一文件被读两次：可省 token = floor(total/count) × (count-1)。
+    let duplicate = stats.duplicate_file_reads.get("a.txt").expect("重复读取");
+    assert_eq!(duplicate.count, 2);
+    let per_read = stats.tool_requests["Read"] / 2;
+    assert_eq!(duplicate.tokens, per_read);
+    // 总计覆盖全部块，含附件块。
+    assert_eq!(
+        stats.total,
+        stats.human_messages
+            + stats.assistant_messages
+            + stats.tool_requests.values().sum::<u64>()
+            + stats.tool_results.values().sum::<u64>()
+            + 100
+    );
+}
+
+// —— 模型窗口 ——
+
+#[test]
+fn context_window_is_model_aware() {
+    let meter = fallback_meter();
+    let session = session();
+    assert_eq!(
+        meter
+            .get_effective_context_window_size(&session, &ModelId("claude-sonnet".into()))
+            .unwrap()
+            .context_window,
+        200_000
+    );
+    assert_eq!(
+        meter
+            .get_effective_context_window_size(&session, &ModelId("unknown".into()))
+            .unwrap()
+            .context_window,
+        200_000
+    );
+}
+
+#[test]
+fn context_window_recognises_large_windows() {
+    assert_eq!(
+        fallback_meter()
+            .get_effective_context_window_size(&session(), &ModelId("gemini-2.5-pro".into()))
+            .unwrap()
+            .context_window,
+        1_000_000
+    );
+}
+
+// —— 未落地提供方的降级口径 ——
+
+#[test]
+fn categories_without_providers_fail_instead_of_inventing_numbers() {
+    let meter = fallback_meter();
+    let opts = context_management_contracts::session_management::context::CategoryOpts {
+        model: glm(),
+        tools: empty_tools(),
+        cwd: None,
+    };
+    assert_eq!(
+        meter
+            .get_token_category(&session(), TokenCategory::Tools, &opts)
+            .unwrap(),
+        0
+    );
+    for category in [
+        TokenCategory::SystemPrompt,
+        TokenCategory::Memory,
+        TokenCategory::Skill,
+        TokenCategory::Agents,
+        TokenCategory::Messages,
+    ] {
+        assert!(
+            matches!(
+                meter.get_token_category(&session(), category, &opts),
+                Err(MeterError::EstimateFailed(_))
+            ),
+            "category={category:?} 的提供方未落地时必须上报不可用"
+        );
+    }
+
+    assert!(matches!(
+        meter.get_token_details(&session(), &ModelId("claude-sonnet".into())),
+        Err(MeterError::EstimateFailed(_))
+    ));
+    assert_eq!(
+        meter.count_tokens_via_api(&session(), &[], None),
+        Err(CountTokensError::ApiUnavailable)
+    );
+}

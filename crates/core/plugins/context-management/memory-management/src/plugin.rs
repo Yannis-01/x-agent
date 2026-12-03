@@ -4,8 +4,8 @@ mod retrieval_service;
 pub use retrieval_service::{MemoryService, publish_memory};
 
 use crate::SqliteMemory;
+use context_management_contracts::services::MemoryStoreService;
 use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, ResourceError, ServiceLookupError};
-use session_management_contracts::services::MemoryStoreService;
 use std::convert::Infallible;
 use thiserror::Error;
 

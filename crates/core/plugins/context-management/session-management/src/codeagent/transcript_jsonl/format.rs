@@ -1,0 +1,124 @@
+//! transcript-jsonl 的磁盘行编解码：字段名常量、条目分类、按行切分、记录解析与编码。
+//!
+//! 本模块只做纯字节与 JSON 运算：不读写文件、不做异步；文件 IO 由调用方负责。
+
+use context_management_contracts::session_management::session::transcript::transcript::{
+    EntryRecord, EntryType, EntryValue, Revision,
+};
+use serde_json::Value;
+
+use super::time::parse_iso8601_millis;
+
+/// 条目类别判别字段。
+pub const TYPE: &str = "type";
+/// 子类别判别字段：system 条目用它区分边界与普通系统消息。
+pub const SUBTYPE: &str = "subtype";
+/// 条目自身的 UUID。
+pub const UUID: &str = "uuid";
+/// 内部修订号：保证写入失败留下的修订空洞在重读时不被重新编号；读取时剥离，不暴露给调用方。
+pub const INTERNAL_REVISION: &str = "_codeagentRevision";
+/// 物理父条目的 UUID。
+pub const PARENT_UUID: &str = "parentUuid";
+/// 逻辑父条目的 UUID。
+pub const LOGICAL_PARENT_UUID: &str = "logicalParentUuid";
+/// ISO 8601 写入戳。
+pub const TIMESTAMP: &str = "timestamp";
+/// 是否为旁链条目。
+pub const IS_SIDECHAIN: &str = "isSidechain";
+/// 子代理 ID。
+pub const AGENT_ID: &str = "agentId";
+/// 是否为元数据条目。
+pub const IS_META: &str = "isMeta";
+/// 会话 ID。
+#[allow(
+    dead_code,
+    reason = "磁盘字段名表的一员；sessionId 由契约层写入条目，后端自身不读写该键"
+)]
+pub const SESSION_ID: &str = "sessionId";
+/// 消息体。
+pub const MESSAGE: &str = "message";
+
+/// 按 `type` / `subtype` 判定条目类别。
+///
+/// `subtype` 缺失、为 null 或不是字符串时按缺失处理；`type` 缺失或不是字符串、
+/// 值不是对象、类别未知时返回 `None`。
+pub fn entry_type(value: &EntryValue) -> Option<EntryType> {
+    let disk_type = value.get(TYPE)?.as_str()?;
+    let subtype = value.get(SUBTYPE).and_then(Value::as_str);
+    EntryType::from_disk(disk_type, subtype)
+}
+
+/// 剥离顶层值为 null 的键；嵌套对象内的 null 与其他取值原样保留，非对象值原样返回。
+pub fn normalize_entry(mut value: EntryValue) -> EntryValue {
+    if let Value::Object(fields) = &mut value {
+        fields.retain(|_, field| !field.is_null());
+    }
+    value
+}
+
+/// 按 `\n` 切分出完整行并剥离行尾的一个 `\r`（CRLF）；空行保留为空切片。
+///
+/// 返回 `(行切片, 是否丢弃了末尾半行)`：只返回以 `\n` 结尾的完整行。输入不以 `\n` 结尾时，
+/// 最后一个 `\n` 之后的字节是没有换行符结尾的半行，**被丢弃**且标志为 `true`；
+/// 以 `\n` 结尾时标志为 `false`；空输入返回 `([], false)`。
+/// `\n` 不会出现在多字节 UTF-8 序列内部，按字节切分不破坏字符。
+pub fn split_lines(bytes: &[u8]) -> (Vec<&[u8]>, bool) {
+    if bytes.is_empty() {
+        return (Vec::new(), false);
+    }
+    let has_partial_tail = bytes.last() != Some(&b'\n');
+    let mut lines: Vec<&[u8]> = bytes.split(|byte| *byte == b'\n').map(strip_cr).collect();
+    // split 的最后一段要么是以 `\n` 结尾多出的空尾段，要么是未终止的半行；两者都不是完整行。
+    lines.pop();
+    (lines, has_partial_tail)
+}
+
+/// 去掉行尾的一个 `\r`。
+fn strip_cr(line: &[u8]) -> &[u8] {
+    if line.last() == Some(&b'\r') {
+        &line[..line.len() - 1]
+    } else {
+        line
+    }
+}
+
+/// 解析一行 JSON 为记录；空行、JSON 解析失败、非对象或类别未知的行返回 `None`。
+///
+/// `revision` 原样透传；`created_at` 取自 `timestamp` 字段，缺失或无法解析时为 0；
+/// `operation_id` 恒为 `None`。
+pub fn parse_record(line: &[u8], revision: Revision) -> Option<EntryRecord> {
+    if line.iter().all(u8::is_ascii_whitespace) {
+        return None;
+    }
+    let mut value: EntryValue = serde_json::from_slice(line).ok()?;
+    entry_type(&value)?;
+    let created_at = entry_timestamp_millis(&value).unwrap_or(0);
+    let revision = value
+        .as_object_mut()
+        .and_then(|fields| fields.remove(INTERNAL_REVISION))
+        .and_then(|revision| revision.as_u64())
+        .unwrap_or(revision);
+    Some(EntryRecord {
+        revision,
+        entry: value,
+        operation_id: None,
+        created_at,
+    })
+}
+
+/// 编码为一行：紧凑 JSON + 末尾 `\n`。
+pub fn encode_line(value: &EntryValue) -> Vec<u8> {
+    // 序列化 serde_json::Value 不会失败：键恒为字符串、数字有限、底层写入 Vec 无 IO。
+    let mut line = serde_json::to_vec(value).expect("serializing serde_json::Value cannot fail");
+    line.push(b'\n');
+    line
+}
+
+/// 读取 `timestamp` 字段并解析为 epoch 毫秒；字段缺失、非字符串或无法解析时返回 `None`。
+pub fn entry_timestamp_millis(value: &EntryValue) -> Option<u64> {
+    parse_iso8601_millis(value.get(TIMESTAMP)?.as_str()?)
+}
+
+#[cfg(test)]
+#[path = "../../../tests/unit/codeagent/transcript_jsonl/format/tests.rs"]
+mod tests;

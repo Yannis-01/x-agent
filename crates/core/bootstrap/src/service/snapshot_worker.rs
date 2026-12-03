@@ -2,7 +2,7 @@
 
 use super::access::detached_writes::DetachedWrites;
 use crate::persistence::SNAPSHOT_SCHEMA_VERSION;
-use session_management_contracts::SnapshotCapture;
+use context_management_contracts::SnapshotCapture;
 use std::{
     fs::File,
     sync::Arc,

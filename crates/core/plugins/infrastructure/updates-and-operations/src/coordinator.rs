@@ -4,6 +4,7 @@ use agent_runtime_contracts::maintenance::{
     MaintenanceStore, OperatorMaintenanceAction as Action, OperatorMaintenanceCommand,
     OperatorMaintenancePhase as Phase, OperatorMaintenanceState as State,
 };
+use context_management_contracts::services::SnapshotCaptureService;
 use cordis_plugin_sdk::GenerationCancellation;
 use core_runtime_services::maintenance::{
     MaintenanceCommand as Command, MaintenanceFailure as Failure,
@@ -12,7 +13,6 @@ use core_runtime_services::maintenance::{
     MaintenanceConfig, MaintenancePermit, MaintenanceStatus, MaintenanceStoreService,
     MaintenanceWrite,
 };
-use session_management_contracts::services::SnapshotCaptureService;
 use std::{io, sync::Arc};
 use subtle::ConstantTimeEq;
 use tokio::sync::{Mutex, OwnedMutexGuard};
@@ -298,7 +298,7 @@ fn require_transition(state: State, action: Action, expected: u64) -> Result<(),
 
 fn capture_snapshots(
     store: &dyn MaintenanceStore,
-    capture: &dyn session_management_contracts::SnapshotCapture,
+    capture: &dyn context_management_contracts::SnapshotCapture,
     prefix: &str,
     schema: &str,
 ) -> io::Result<()> {
@@ -312,11 +312,11 @@ fn capture_snapshots(
                 .unwrap_or_default();
             let snapshot_id = format!("{prefix}:{session}:{head}");
             capture
-                .capture(session_management_contracts::SnapshotCaptureRequest {
+                .capture(context_management_contracts::SnapshotCaptureRequest {
                     session_id: &session,
                     snapshot_id: &snapshot_id,
                     schema_version: schema,
-                    trigger: session_management_contracts::SnapshotTrigger::Maintenance,
+                    trigger: context_management_contracts::SnapshotTrigger::Maintenance,
                     created_at: &now,
                 })
                 .map_err(io::Error::other)?;

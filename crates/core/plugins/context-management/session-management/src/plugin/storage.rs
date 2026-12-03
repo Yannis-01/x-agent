@@ -5,8 +5,8 @@ mod maintenance;
 mod memory;
 mod recovery;
 use crate::storage::SqliteStore;
+use context_management_contracts::services::MemoryStoreService;
 use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, ResourceError, Service};
-use session_management_contracts::services::MemoryStoreService;
 use std::{convert::Infallible, sync::Arc};
 
 impl Service for SqliteStore {

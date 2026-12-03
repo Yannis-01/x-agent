@@ -1,0 +1,8 @@
+//! `compact` 插件从会话上下文生成压缩摘要，通过 tracing 输出流程与耗时。
+//!
+//! `register_engine` 注册所有会话共用的引擎。提交压缩结果需要接入 session 服务。
+
+mod compact;
+
+pub use crate::plugin::codeagent::compact::CompactPlugin;
+pub use compact::Compact;
