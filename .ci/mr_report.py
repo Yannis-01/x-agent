@@ -157,7 +157,37 @@ def metric_check(metric, comp):
             check.unknown = metric["findings"]
     else:
         check.added, check.stock, check.fixed = (comp[key] for key in FINDINGS)
+    check.scope = duplication_summary(metric, check)
     return check
+
+
+def duplication_summary(metric, check):
+    ids = ("duplication.code_ratio", "duplication.file_exact_ratio")
+    metrics, limits = metric.get("metrics"), metric.get("quality_targets")
+    entries = {m["id"]: m for m in metrics if m.get("id") in ids} if records(metrics) else {}
+    targets = {t["metric_id"]: t for t in limits if t.get("metric_id") in ids
+               and t.get("operator") == "max"} if records(limits) else {}
+    parts = []
+    for key in ids:
+        entry, target = entries.get(key, {}), targets.get(key, {})
+        value = entry.get("value")
+        actual = "—"
+        if (entry.get("unit") == "ratio" and entry.get("status", "available") == "available"
+                and type(value) in (int, float) and 0 <= value <= 1):
+            actual = f"{value:.2%}"
+        threshold = target.get("target")
+        limit = value_text(threshold, "ratio") if type(threshold) in (int, float) and 0 <= threshold <= 1 else "—"
+        item = f"{METRICS[key]} {actual} / 上限 {limit}"
+        if actual != "—" and limit != "—" and target.get("status") == "exceeded":
+            subject = f"quality-target:{target.get('id')}"
+            label = "超限"
+            for findings, source in ((check.added, "新增超限"), (check.stock, "存量超限")):
+                if any(f.get("stable_subject") == subject for f in findings):
+                    label = source
+                    break
+            item += f"（{label}）"
+        parts.append(item)
+    return "全仓度量 · " + "；".join(parts)
 
 
 def finding_line(name, item):

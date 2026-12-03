@@ -49,6 +49,39 @@ class MrQualityReport(unittest.TestCase):
         self.assertNotIn("<details open", details)
         return table, details
 
+    def test_duplication_values_and_limits_stay_in_main_row_when_unchanged(self):
+        self.metric["metrics"] = [
+            {"id": "duplication.code_ratio", "value": 0.116993, "unit": "ratio", "status": "available"},
+            {"id": "duplication.file_exact_ratio", "value": 0.107393, "unit": "ratio", "status": "available"}]
+        self.metric["quality_targets"] = [
+            {"id": "max_code_duplication_ratio", "metric_id": "duplication.code_ratio",
+             "operator": "max", "target": 0.15, "status": "passed"},
+            {"id": "max_file_duplication_ratio", "metric_id": "duplication.file_exact_ratio",
+             "operator": "max", "target": 0.04, "status": "exceeded"}]
+        finding = {"stable_subject": "quality-target:max_file_duplication_ratio", "code": "BM005"}
+        self.metric_comp["existing_findings"] = [finding]
+        table, details = self.render()
+        self.assertIn("| BotMetric | 全仓度量 · 代码重复率 11.70% / 上限 15%；"
+                      "文件重复率 10.74% / 上限 4%（存量超限） | 🟢 0 | 1 | — |", table)
+        self.assertNotIn("全仓指标变化", details)
+        self.metric_comp.update(existing_findings=[], added_findings=[finding])
+        self.metric["quality_targets"][1]["target"] = 0.075
+        table, _ = self.render()
+        self.assertIn("文件重复率 10.74% / 上限 7.5%（新增超限） | 🔴 1 | 0", table)
+        self.metric_comp = {"status": "unavailable"}
+        table, _ = self.render()
+        self.assertIn("文件重复率 10.74% / 上限 7.5%（超限） | 🔴 未能比较 | —", table)
+
+    def test_unavailable_duplication_metric_is_distinct_from_zero(self):
+        self.metric["metrics"] = [
+            {"id": "duplication.code_ratio", "value": 0, "unit": "ratio"},
+            {"id": "duplication.file_exact_ratio", "value": 0, "unit": "ratio", "status": "unavailable"}]
+        table, _ = self.render()
+        self.assertIn("代码重复率 0.00% / 上限 —；文件重复率 — / 上限 —", table)
+        self.metric.update(metrics=42, quality_targets=42)
+        table, _ = self.render()
+        self.assertIn("代码重复率 — / 上限 —；文件重复率 — / 上限 — | 🔴 未能比较", table)
+
     def test_wiki_uses_confirmed_stock_and_keeps_all_locations(self):
         self.gate.update(status="partial", uncompared_steps=[{"step": "clippy", "reason": "partial"}],
                          existing_findings=[dict(issue("same"), line=n) for n in range(1, 2001)],
@@ -86,7 +119,8 @@ class MrQualityReport(unittest.TestCase):
                 self.metric_comp["existing_findings"] = [issue("old metric")] * stock
                 table, detail = self.render()
                 self.assertIn(f"| Clippy | BotGate | {'🔴' if new else '🟢'} {new} | {stock} | 1s |", table)
-                self.assertIn(f"| BotMetric | 全仓度量 | 🟢 0 | {stock} | — |", table)
+                row = next(line for line in table.splitlines() if line.startswith("| BotMetric |"))
+                self.assertTrue(row.endswith(f"| 🟢 0 | {stock} | — |"))
                 self.assertEqual(table.count("🔴"), int(new))
                 self.assertEqual(table.splitlines()[0].split("|")[1].strip(), "Cargo Check")
                 self.assertLess(table.index("BotMetric"), table.index("Rustfmt"))
@@ -138,7 +172,8 @@ class MrQualityReport(unittest.TestCase):
         self.metric_comp["added_findings"] = [issue("metric details")]
         table, details = self.render(None, "工具准备失败（退出码 38）。")
         self.assertIn("| BotGate | 静态与规范检查 | 🔴 未能比较 | —", table)
-        self.assertIn("| BotMetric | 全仓度量 | 🔴 1 | 0", table)
+        row = next(line for line in table.splitlines() if line.startswith("| BotMetric |"))
+        self.assertIn("| 🔴 1 | 0", row)
         self.assertIn("退出码 38", details)
         self.assertIn("metric details", details)
 
