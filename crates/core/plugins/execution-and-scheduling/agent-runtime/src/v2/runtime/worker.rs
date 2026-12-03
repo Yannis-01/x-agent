@@ -87,13 +87,6 @@ where
             // 宿主执行入口已经接管 Run，句柄不可观察，但阶段与状态仍须推进。
             active_run.stage = RunStage::Running;
             active_run.observed_loop_status = Some(LoopStatus::Running);
-            tracing::info!(
-                target: "codeagent_observability",
-                run_id = ?active_run.run_id,
-                stage = "running",
-                loop_handle = false,
-                "run stage changed"
-            );
             agent_instance.publish_snapshot(&mut state);
         }
         return report
@@ -116,13 +109,6 @@ where
         active_run.stage = RunStage::Running;
         active_run.loop_handle = Some(loop_handle.clone());
         active_run.observed_loop_status = Some(observed_status);
-        tracing::info!(
-            target: "codeagent_observability",
-            run_id = ?active_run.run_id,
-            stage = "running",
-            loop_handle = true,
-            "run stage changed"
-        );
         agent_instance.publish_snapshot(&mut state);
     }
     Ok(Some(loop_handle.run().await))
@@ -138,23 +124,11 @@ fn settle_run<H: LoopHandle + 'static>(
     // 结算前先推进阶段：run() 已返回但终态尚未交付。
     if let Some(active_run) = state.active_run.as_mut() {
         active_run.stage = RunStage::Finishing;
-        tracing::info!(
-            target: "codeagent_observability",
-            run_id = ?active_run.run_id,
-            stage = "finishing",
-            "run stage changed"
-        );
     }
     let active_run = state
         .active_run
         .take()
         .expect("only worker settles active run");
-    tracing::info!(
-        target: "codeagent_observability",
-        run_id = ?active_run.run_id,
-        stage = "settled",
-        "run stage changed"
-    );
     let identity = &agent_instance.agent_context.identity;
     let mut errors = Vec::new();
     let outcome = match result {

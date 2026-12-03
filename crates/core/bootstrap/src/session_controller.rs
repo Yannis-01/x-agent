@@ -91,17 +91,7 @@ impl<'a> SessionController<'a> {
         request_identity: &RequestIdentity,
         session_id: &str,
     ) -> ControllerResult<bool> {
-        tracing::info!(
-            target: "codeagent_observability",
-            session_id = %session_id,
-            "abort controller started"
-        );
         if session_id.is_empty() || session_id.trim() != session_id {
-            tracing::info!(
-                target: "codeagent_observability",
-                session_id = %session_id,
-                "abort controller rejected invalid session id"
-            );
             return Err(problem(
                 StatusCode::BAD_REQUEST,
                 "validation",
@@ -109,20 +99,7 @@ impl<'a> SessionController<'a> {
                 false,
             ));
         }
-        let session_access = check_session(self.server_state, request_identity, session_id).await;
-        let session_access_label = match &session_access {
-            SessionAccess::Visible => "visible",
-            SessionAccess::NotFound => "not_found",
-            SessionAccess::RecoveryRequired => "recovery_required",
-            SessionAccess::Unavailable => "unavailable",
-        };
-        tracing::info!(
-            target: "codeagent_observability",
-            session_id = %session_id,
-            access = session_access_label,
-            "abort controller session access evaluated"
-        );
-        match session_access {
+        match check_session(self.server_state, request_identity, session_id).await {
             SessionAccess::Visible => {}
             SessionAccess::NotFound => return Err(not_found()),
             SessionAccess::RecoveryRequired => {
@@ -141,43 +118,13 @@ impl<'a> SessionController<'a> {
             .abort(&SessionId::from(session_id.to_owned()))
             .await
         {
-            Ok(receipt) => {
-                tracing::info!(
-                    target: "codeagent_observability",
-                    session_id = %session_id,
-                    disposition = ?receipt.disposition,
-                    run_id = ?receipt.run_id,
-                    "abort controller runtime receipt"
-                );
-                matches!(
-                    receipt.disposition,
-                    AbortDisposition::Accepted | AbortDisposition::AlreadyInterrupting
-                )
-            }
-            Err(AgentError::NotFound | AgentError::Disposed | AgentError::Closing) => {
-                tracing::info!(
-                    target: "codeagent_observability",
-                    session_id = %session_id,
-                    "abort controller runtime has no active run"
-                );
-                false
-            }
-            Err(error) => {
-                tracing::info!(
-                    target: "codeagent_observability",
-                    session_id = %session_id,
-                    error = ?error,
-                    "abort controller runtime error"
-                );
-                return Err(agent_error_response(error));
-            }
+            Ok(receipt) => matches!(
+                receipt.disposition,
+                AbortDisposition::Accepted | AbortDisposition::AlreadyInterrupting
+            ),
+            Err(AgentError::NotFound | AgentError::Disposed | AgentError::Closing) => false,
+            Err(error) => return Err(agent_error_response(error)),
         };
-        tracing::info!(
-            target: "codeagent_observability",
-            session_id = %session_id,
-            accepted,
-            "abort controller completed"
-        );
         Ok(accepted)
     }
 }

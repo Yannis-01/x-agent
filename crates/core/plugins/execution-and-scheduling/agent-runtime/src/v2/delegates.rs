@@ -171,27 +171,14 @@ impl ModelRequestDelegate for DelayedMockModel {
             ));
         }
         if let Some(delay) = mock_model_delay() {
-            tracing::info!(
-                target: "codeagent_observability",
-                delay_ms = delay.as_millis() as u64,
-                "mock model delay started"
-            );
             tokio::select! {
                 _ = tokio::time::sleep(delay) => {}
                 _ = cancel.cancelled() => {
-                    tracing::info!(
-                        target: "codeagent_observability",
-                        "mock model delay cancelled"
-                    );
                     return Err(ModelRequestFailure::before_submit(
                         ModelRequestError::Cancelled,
                     ));
                 }
             }
-            tracing::info!(
-                target: "codeagent_observability",
-                "mock model delay ended"
-            );
         }
         Ok(ModelRequestOutput::default())
     }

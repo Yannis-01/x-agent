@@ -822,7 +822,6 @@ dependencies = [
  "thiserror",
  "tokio",
 "tool-execution-contracts",
- "tracing",
 ]
 
 [[package]]

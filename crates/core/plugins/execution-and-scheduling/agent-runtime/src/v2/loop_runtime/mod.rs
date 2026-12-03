@@ -161,13 +161,7 @@ impl<C: ContextAssemblyDelegate, M: ModelRequestDelegate, T: ToolExecutionDelega
     }
     fn abort(&self) -> AbortResult {
         let mut c = self.control.lock().unwrap();
-        tracing::info!(
-            target: "codeagent_observability",
-            loop_status = ?c.status,
-            sealed = c.sealed,
-            "loop abort requested"
-        );
-        let result = match c.status {
+        match c.status {
             LoopStatus::Interrupting => AbortResult::AlreadyStopping,
             LoopStatus::Idle if !c.sealed => AbortResult::Rejected,
             LoopStatus::Running if !c.sealed => {
@@ -177,13 +171,7 @@ impl<C: ContextAssemblyDelegate, M: ModelRequestDelegate, T: ToolExecutionDelega
                 AbortResult::Accepted
             }
             _ => AbortResult::AlreadyCompleted,
-        };
-        tracing::info!(
-            target: "codeagent_observability",
-            result = ?result,
-            "loop abort evaluated"
-        );
-        result
+        }
     }
     async fn run(&self) -> LoopReport {
         {

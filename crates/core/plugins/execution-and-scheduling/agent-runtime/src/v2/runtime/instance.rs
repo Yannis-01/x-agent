@@ -208,12 +208,6 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
             abort_requested: false,
             observed_loop_status: None,
         });
-        tracing::info!(
-            target: "codeagent_observability",
-            run_id = ?run_id,
-            stage = "pending",
-            "run stage changed"
-        );
         run_id
     }
     /// 在状态锁内推导快照并推进版本，关闭和故障优先于运行态。
@@ -322,20 +316,6 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
             InstanceLifecycle::Active => {}
         }
         let instance_id = self.agent_context.identity.agent_instance_id.clone();
-        let logged_run_id = state.active_run.as_ref().map(|run| run.run_id.clone());
-        let logged_stage = state.active_run.as_ref().map(|run| match run.stage {
-            RunStage::Pending => "pending",
-            RunStage::Running => "running",
-            RunStage::Finishing => "finishing",
-        });
-        let logged_has_loop_handle = state
-            .active_run
-            .as_ref()
-            .is_some_and(|run| run.loop_handle.is_some());
-        let logged_already_aborting = state
-            .active_run
-            .as_ref()
-            .is_some_and(|run| run.abort_requested);
         let active_run = state.active_run.as_mut();
         let run_id = active_run.as_ref().map(|run| run.run_id.clone());
         let (disposition, loop_handle) = match active_run {
@@ -360,30 +340,12 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
                 (AbortDisposition::Accepted, loop_handle)
             }
         };
-        tracing::info!(
-            target: "codeagent_observability",
-            run_id = ?logged_run_id,
-            stage = ?logged_stage,
-            has_loop_handle = logged_has_loop_handle,
-            already_aborting = logged_already_aborting,
-            disposition = ?disposition,
-            "request abort evaluated"
-        );
         if disposition == AbortDisposition::Accepted {
             self.publish_snapshot(&mut state);
         }
         drop(state);
         if let Some(loop_handle) = loop_handle {
-            tracing::info!(
-                target: "codeagent_observability",
-                "request abort forwarding to loop handle"
-            );
             loop_handle.abort();
-        } else {
-            tracing::info!(
-                target: "codeagent_observability",
-                "request abort has no loop handle"
-            );
         }
         Ok(AbortReceipt {
             instance_id,
