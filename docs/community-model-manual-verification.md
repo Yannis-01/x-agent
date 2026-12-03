@@ -4,7 +4,7 @@
 
 ## 1. 构建并使用隔离数据目录启动
 
-先运行 `cargo build --locked --config net.git-fetch-with-cli=true -p codeagent-core --bin codeagent-core`。Git 凭据须能读取 GitCode 契约仓。验证已有 Settings 时沿用原来的配置目录，使用新的 `--data-dir` 隔离会话和实例状态。执行管理写入测试前，将 `CODEAGENT3_CONFIG_DIR` 指到专用配置目录，避免修改日常配置。
+先运行 `cargo build --locked --config net.git-fetch-with-cli=true -p codeagent-core --bin codeagent-core`。SSH 凭据须能读取 AtomGit 契约仓。验证已有 Settings 时沿用原来的配置目录，使用新的 `--data-dir` 隔离会话和实例状态。执行管理写入测试前，将 `CODEAGENT3_CONFIG_DIR` 指到专用配置目录，避免修改日常配置。
 
 ```powershell
 $testRoot = Join-Path (Resolve-Path target).Path ('manual-model-' + [guid]::NewGuid().ToString('N'))
