@@ -1,6 +1,6 @@
-use session_management_contracts::{BranchCreateError, SessionBranchCommand, SessionBranchWriter};
+use context_management_contracts::{BranchCreateError, SessionBranchCommand, SessionBranchWriter};
 
-use session_management_contracts::services::SessionBranchService;
+use context_management_contracts::services::SessionBranchService;
 
 use cordis_plugin_sdk::{
     GenerationCancellation, InjectSpec, Plugin, PluginRunContext, ResourceError, Service,

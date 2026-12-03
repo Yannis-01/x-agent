@@ -6,10 +6,10 @@ use axum::{
     body::{Body, to_bytes},
     http::Request,
 };
-use cordis_rs::Service;
-use session_management_contracts::{
+use context_management_contracts::{
     CompletedSessionMessage, SessionMessageQuery, SessionMessageReader,
 };
+use cordis_rs::Service;
 use std::{
     io,
     sync::{

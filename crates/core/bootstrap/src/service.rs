@@ -166,6 +166,11 @@ impl LocalService {
         self.state.file_system.clone()
     }
 
+    /// Obtain the storage service for trusted, already authorized callers.
+    pub fn storage(&self) -> Option<std::sync::Arc<storage_contracts::services::StorageService>> {
+        self.state.storage_service.clone()
+    }
+
     pub(super) fn published_profile(
         &self,
     ) -> Option<codeagent_plugin_configuration_and_feature_flags::PublishedProfile> {

@@ -94,6 +94,7 @@ pub struct ServerState {
     session_projection: Option<Arc<crate::session_projection::SessionProjectionService>>,
     session_artifacts: Option<Arc<crate::session_artifacts::SessionArtifactService>>,
     pub(crate) file_system: Option<fs_contracts::services::FileSystemService>,
+    pub(crate) storage_service: Option<std::sync::Arc<storage_contracts::services::StorageService>>,
     session_export: Option<Arc<crate::session_export::SessionExportService>>,
     recovery_evidence:
         Option<Arc<codeagent_plugin_agent_runtime::v1::recovery::RecoveryEvidenceService>>,
@@ -140,6 +141,7 @@ impl ServerState {
             session_projection: None,
             session_artifacts: None,
             file_system: None,
+            storage_service: None,
             session_export: None,
             recovery_evidence: None,
             tool_telemetry: None,

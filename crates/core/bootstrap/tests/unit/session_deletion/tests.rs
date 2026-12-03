@@ -2,11 +2,11 @@
 
 use super::*;
 use crate::service::builtin_runtime::BuiltinRuntime;
-use cordis_rs::Service;
-use session_management_contracts::{
+use context_management_contracts::{
     SessionDeletionCommit, SessionDeletionError, SessionDeletionPreview, SessionDeletionReceipt,
     SessionDeletionStore,
 };
+use cordis_rs::Service;
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},

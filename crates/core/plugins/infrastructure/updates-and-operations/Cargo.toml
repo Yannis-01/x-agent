@@ -161,7 +161,7 @@
 [ "dependencies"."identity-and-credentials-contracts" ]
 "workspace" = true
 
-[ "dependencies"."session-management-contracts" ]
+[ "dependencies"."context-management-contracts" ]
 "workspace" = true
 
 [ "dependencies"."agent-runtime-contracts" ]

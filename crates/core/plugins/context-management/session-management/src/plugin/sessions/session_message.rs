@@ -1,8 +1,8 @@
-use session_management_contracts::{
+use context_management_contracts::{
     CompletedSessionMessage, SessionMessageQuery, SessionMessageReader,
 };
 
-use session_management_contracts::services::SessionMessageService;
+use context_management_contracts::services::SessionMessageService;
 
 use cordis_plugin_sdk::{
     GenerationCancellation, InjectSpec, Plugin, PluginRunContext, ResourceError, Service,
