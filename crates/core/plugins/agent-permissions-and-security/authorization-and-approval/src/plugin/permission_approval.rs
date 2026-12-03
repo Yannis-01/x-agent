@@ -123,6 +123,7 @@ impl Plugin for PermissionApprovalPlugin {
             .optional::<SettingsProvider>()
             .optional::<ConfigSchemaRegistry>()
             .optional::<SettingsWriter>()
+            .optional::<model_access_contracts::services::ModelProviderService>()
     }
     async fn apply(
         &self,
@@ -255,6 +256,27 @@ impl Plugin for PermissionApprovalPlugin {
             permission_approval.clone(),
         )))
         .map_err(std::io::Error::other)?;
+        // 审批风险解释：模型服务已挂载时提供，是否启用由配置项 permissionExplainerEnabled 决定。
+        if ctx
+            .service_snapshot::<model_access_contracts::services::ModelProviderService>()
+            .is_ok()
+            && let Some(settings) = config.settings_reader.clone()
+        {
+            let context = ctx.context().clone();
+            let completion = crate::permission_evaluate::complete_model_text::share(
+                crate::permission_evaluate::complete_model_text::ModelServiceTextCompletion::new(
+                    context.clone(),
+                ),
+            );
+            ctx.provide(Arc::new(
+                permission_approval_contracts::services::permission_approval::ExplainPermissionService::new(
+                    Arc::new(crate::permission_approval::explain_permission::ModelPermissionExplainer::new(
+                        context, completion,
+                    ).with_settings(settings)),
+                ),
+            ))
+            .map_err(std::io::Error::other)?;
+        }
         // 6. 注册“始终允许”的三种授权处理器；需要的业务服务不存在时跳过对应处理器。
         if config.register_builtin_effects {
             if let Ok(rules) = ctx

@@ -14,9 +14,6 @@
 
 [ "dependencies" ]
 
-[ "dependencies"."core-contracts" ]
-"workspace" = true
-
 [ "dependencies"."authorization-and-approval-contracts" ]
 "workspace" = true
 
@@ -46,6 +43,12 @@
 "workspace" = true
 
 [ "dependencies"."context-management-contracts" ]
+"workspace" = true
+
+[ "dependencies"."core-contracts" ]
+"workspace" = true
+
+[ "dependencies"."model-access-contracts" ]
 "workspace" = true
 
 [ "dependencies"."permission-approval-contracts" ]

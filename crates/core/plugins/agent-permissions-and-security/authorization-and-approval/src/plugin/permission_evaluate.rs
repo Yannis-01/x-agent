@@ -64,6 +64,7 @@ impl Plugin for PermissionEvaluatePlugin {
             .optional::<SettingsWriter>()
             .optional::<SessionMetaService>()
             .optional::<SessionService>()
+            .optional::<model_access_contracts::services::ModelProviderService>()
     }
     async fn apply(
         &self,
@@ -124,6 +125,20 @@ impl Plugin for PermissionEvaluatePlugin {
             .default_working_directory
             .clone()
             .or_else(|| std::env::current_dir().ok());
+        // auto 模式的分类器：没有单独指定、并且模型服务已挂载时，默认用模型判断操作是否安全。
+        if config.auto_classifier.is_none()
+            && ctx
+                .service_snapshot::<model_access_contracts::services::ModelProviderService>()
+                .is_ok()
+        {
+            config.auto_classifier = Some(Arc::new(crate::permission_modes::ModelAutoClassifier::new(
+                crate::permission_evaluate::complete_model_text::share(
+                    crate::permission_evaluate::complete_model_text::ModelServiceTextCompletion::new(
+                        ctx.context().clone(),
+                    ),
+                ),
+            )));
+        }
         let config = &config;
         // 1. 会话权限状态：权限插件自己的内存记录。
         let modes = Arc::new(CordisGetPermissionMode(ctx.context().clone()));

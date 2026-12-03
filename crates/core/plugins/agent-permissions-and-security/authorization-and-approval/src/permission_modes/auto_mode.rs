@@ -19,8 +19,7 @@ pub enum AutoClassify {
 }
 
 /// auto 模式使用的分类器。
-/// TODO(分类器接入)：按设计稿通过模型服务判断操作是否安全。模型服务的调用方式确认后，
-/// 在插件装配里提供基于 ModelProviderService 的实现；没有提供分类器时按“不可用”处理。
+/// 插件挂载了模型服务时，默认使用 `ModelAutoClassifier`；没有分类器时按“不可用”处理。
 pub trait AutoClassifier: Send + Sync {
     /// 判断本次调用是否安全。
     fn classify<'a>(&'a self, eval: &'a Evaluation) -> PermissionFuture<'a, AutoClassify>;

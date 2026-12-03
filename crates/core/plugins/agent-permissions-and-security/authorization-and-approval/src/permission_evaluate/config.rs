@@ -19,6 +19,8 @@ pub struct PermissionSettings {
     pub permission_wait_timeout: Option<Duration>,
     /// 是否禁用 bypassPermissions 模式：permissions.disableBypassPermissionsMode。
     pub disable_bypass_permissions: bool,
+    /// 是否启用审批风险解释，对应配置项 permissionExplainerEnabled。
+    pub explainer_enabled: bool,
     /// 按配置分层的规则；为空时直接使用上面合并后的三组规则。
     pub rule_layers: Vec<super::read_permission_settings::PermissionRuleLayer>,
 }

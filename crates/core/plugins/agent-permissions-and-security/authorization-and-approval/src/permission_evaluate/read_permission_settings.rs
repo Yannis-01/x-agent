@@ -76,6 +76,10 @@ pub fn permission_settings_from_effective(effective: &Value) -> PermissionSettin
             .and_then(|p| p.get("disableBypassPermissionsMode"))
             .and_then(Value::as_bool)
             .unwrap_or(false),
+        explainer_enabled: effective
+            .get("permissionExplainerEnabled")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
         rule_layers: Vec::new(),
     }
 }
@@ -158,6 +162,7 @@ pub fn permission_field_registration()
         [
             FieldSpec::object("permissions").open(),
             FieldSpec::integer("permissionWaitTimeoutMs"),
+            FieldSpec::boolean("permissionExplainerEnabled"),
         ],
     )
 }
