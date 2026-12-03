@@ -77,6 +77,67 @@ fn startup_prepares_all_eligible_providers_and_prefers_the_selected_model() {
     assert_eq!(second.info.models, ["main", "shared"]);
 }
 
+#[test]
+fn model_settings_register_authoritative_capabilities_with_per_field_precedence() {
+    let user = br#"{"enterprise":{
+        "modelCapabilities":{"org/main":{"contextWindow":8192,"maxOutputTokens":80}},
+        "providers":{"custom":{
+            "apiBaseUrl":"https://custom.test/v1","apiKey":"fixture","mainModel":"org/main",
+            "smallModel":"unknown","retry":{"maxRetries":2},
+            "modelCapabilities":{"org/main":{"contextWindow":4096,"inputModalities":["text","image"]}}
+        }}
+    }}"#;
+    let (_, registrations) = CustomSettings::parse(Some(user), None)
+        .unwrap()
+        .prepare_chat(|_, _| Ok(Arc::new(TestGateway)))
+        .unwrap()
+        .unwrap();
+    let main = &registrations[0].adapters["org/main"];
+    let capabilities = main.model_capabilities();
+    assert_eq!(capabilities.context_window, Some(4096));
+    assert_eq!(capabilities.max_output_tokens, Some(80));
+    assert_eq!(
+        capabilities.input_modalities,
+        Some(vec![Modality::Text, Modality::Image])
+    );
+    assert_eq!(main.retry_max_attempts().get(), 3);
+    assert_eq!(
+        registrations[0].adapters["unknown"].model_capabilities(),
+        ModelCapabilities::default()
+    );
+}
+
+#[test]
+fn named_profiles_are_resolved_before_credential_lookup() {
+    let user = br#"{"enterprise":{"providers":{
+        "builtin":{"apiBaseUrl":"https://example.test/v1","apiKey":"fixture","mainModel":"main"},
+        "registered":{"protocol":"private-codec","apiBaseUrl":"https://example.test/v1",
+            "apiKey":"fixture","mainModel":"named"},
+        "unregistered":{"protocol":"unknown-codec","apiBaseUrl":"https://example.test/v1",
+            "encryptedApiKey":"ignored","mainModel":"ignored"}
+    }}}"#;
+    let (_, registrations) = CustomSettings::parse(Some(user), None)
+        .unwrap()
+        .prepare_models_with_profiles(
+            |protocol, _, _| {
+                assert!(matches!(
+                    protocol.profile(),
+                    "openai-chat" | "private-codec"
+                ));
+                Ok(Arc::new(TestGateway))
+            },
+            |_| panic!("unregistered routes do not use credentials"),
+            false,
+            None,
+            |profile| matches!(profile, "openai-chat" | "private-codec"),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(registrations.len(), 2);
+    assert_eq!(registrations[0].provider_id(), "builtin");
+    assert_eq!(registrations[1].provider_id(), "registered");
+}
+
 struct TestGateway;
 
 impl CustomModelGateway for TestGateway {
@@ -149,7 +210,7 @@ fn encrypted_key_takes_precedence_and_unknown_protocol_survives() {
     }}}"#;
     let settings = CustomSettings::parse(Some(user), None).unwrap();
     let legacy = &settings.providers["legacy-codec"];
-    assert_eq!(legacy.protocol(), ModelProtocol::Unregistered("anthropic"));
+    assert_eq!(legacy.protocol(), ModelProtocol::Named("anthropic"));
     assert_eq!(legacy.encrypted_api_key(), Some("cipher"));
     assert!(legacy.plaintext_api_key().is_none());
     assert_eq!(

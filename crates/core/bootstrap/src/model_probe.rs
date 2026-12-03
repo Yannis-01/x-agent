@@ -2,6 +2,7 @@
 
 use crate::{
     ServerState, device_credentials::TokenScope, model_http::authorize_model_catalog_scope,
+    model_inference::ScopedModelRuntime,
 };
 use axum::{
     Json,
@@ -10,16 +11,18 @@ use axum::{
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use core_contracts::{CallContext, KernelMessage, KernelModelRequest, ModelAction, ModelRef};
+use core_contracts::{CallContext, CancellationToken};
+use model_access_contracts::inference::{
+    AdapterCall, AdapterMessage, CallParams, CallPurpose, ContentBlock, LlmRuntimeApi,
+    MessageContent, ModelTargetOptions, PrepareCallOptions, Role,
+};
 use serde::Deserialize;
 use serde_json::json;
 use std::time::{Duration, Instant};
 
 pub(crate) const PROBE_PATH: &str = "/api/v1/model-providers/{provider_id}/test";
 pub(crate) const MODELS_PATH: &str = "/api/v1/models";
-// The current kernel budget also caps reasoning tokens. Allow room for them
-// while the prompt still requests only one visible word.
-const PROBE_TOKEN_BUDGET: u64 = 256;
+const PROBE_TOKEN_BUDGET: u32 = 16;
 
 #[cfg(test)]
 #[path = "../tests/unit/model_probe.rs"]
@@ -101,21 +104,7 @@ pub(crate) async fn test_provider(
     if model_id.trim().is_empty() {
         return StatusCode::BAD_REQUEST.into_response();
     }
-    let model = ModelRef {
-        provider_id,
-        model_id,
-    };
     let started = Instant::now();
-    let prepared = match &scope {
-        Some(scope) => catalog.prepare_call_for(scope, &model),
-        None => catalog.prepare_call(&model),
-    };
-    let Ok(mut prepared) = prepared else {
-        return failed("model is unavailable");
-    };
-    let messages = [KernelMessage::User(
-        "Say 'Hello!' in exactly one word.".into(),
-    )];
     let mut context = CallContext::new(
         "provider-probe".into(),
         "provider-probe".into(),
@@ -125,20 +114,48 @@ pub(crate) async fn test_provider(
     if let Some(scope) = &scope {
         context.workspace_id = scope.workspace_id.clone().map(Into::into);
     }
-    context.enforce_model_single_shot();
-    let reply = prepared
-        .complete(
-            KernelModelRequest {
-                messages: &messages,
-                remaining_tokens: PROBE_TOKEN_BUDGET,
-                remaining_cost_micros: 0,
-            },
-            context,
+    let runtime = ScopedModelRuntime {
+        catalog,
+        selector: None,
+        routes: scope.as_ref(),
+        context,
+    };
+    let Ok(prepared) = runtime
+        .prepare_call(
+            Some(PrepareCallOptions {
+                target: Some(ModelTargetOptions {
+                    route: Some(provider_id),
+                    model_id: Some(model_id),
+                }),
+                controls: None,
+            }),
+            None,
         )
+        .await
+    else {
+        return failed("model is unavailable");
+    };
+    let mut params = CallParams::default();
+    params.max_tokens = Some(PROBE_TOKEN_BUDGET);
+    let reply = prepared
+        .complete(AdapterCall {
+            messages: vec![AdapterMessage {
+                role: Role::User,
+                content: MessageContent::Text("Say 'Hello!' in exactly one word.".into()),
+            }],
+            system: Vec::new(),
+            tools: Vec::new(),
+            params,
+            metadata: Default::default(),
+            purpose: CallPurpose::Probe,
+            budget: None,
+            task_budget: None,
+            signal: CancellationToken::new(),
+        })
         .await;
     match reply {
-        Ok(reply) => match reply.action {
-            ModelAction::Final(text) if !text.trim().is_empty() => report(json!({
+        Ok(reply) => match reply.content.as_slice() {
+            [ContentBlock::Text { text, .. }] if !text.trim().is_empty() => report(json!({
                 "ok": true,
                 "text": text.trim(),
                 "elapsed_ms": started.elapsed().as_millis() as u64,
@@ -146,7 +163,7 @@ pub(crate) async fn test_provider(
             _ => failed("model returned no text"),
         },
         Err(error) => {
-            let public = error.to_public_error();
+            let public = error.into_kernel_failure().to_public_error();
             report(json!({
                 "ok": false,
                 "reason": format!("Test failed: {}", public.code),

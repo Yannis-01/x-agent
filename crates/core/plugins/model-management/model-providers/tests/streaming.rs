@@ -81,7 +81,7 @@ async fn ask_with_context(
     context: CallContext,
 ) -> Result<core_contracts::ModelReply, core_contracts::ModelFailure> {
     provider
-        .complete_measured(
+        .complete(
             KernelModelRequest {
                 messages: &[KernelMessage::User("hi".into())],
                 remaining_tokens: 50,

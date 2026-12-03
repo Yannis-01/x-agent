@@ -78,7 +78,7 @@ impl KernelModelProvider for VerifiedWorkerProvider {
         &self,
         request: KernelModelRequest<'_>,
         context: CallContext,
-    ) -> Result<ModelReply, ErrorCategory> {
+    ) -> Result<ModelReply, core_contracts::ModelFailure> {
         let request = self.invocation(&request, &context)?;
         let reply = self
             .route
@@ -90,7 +90,7 @@ impl KernelModelProvider for VerifiedWorkerProvider {
             )
             .await
             .map_err(category)?;
-        result(reply)
+        result(reply).map_err(Into::into)
     }
 }
 

@@ -82,11 +82,12 @@ async fn retry_hides_abandoned_header_and_delivers_one_final_result() {
 }
 
 #[tokio::test]
-async fn probe_visible_output_and_retired_route_remain_single_shot() {
-    for (probe, visible, active) in [
-        (true, false, true),
-        (false, true, true),
-        (false, false, false),
+async fn probe_caller_budget_visible_output_and_retirement_prevent_retry() {
+    for (probe, one_attempt, visible, active) in [
+        (true, false, false, true),
+        (false, true, false, true),
+        (false, false, true, true),
+        (false, false, false, false),
     ] {
         let upstream = Arc::new(Attempts {
             calls: AtomicUsize::new(0),
@@ -98,6 +99,9 @@ async fn probe_visible_output_and_retired_route_remain_single_shot() {
         context.set_model_route_check(move || lease.load(Ordering::SeqCst));
         if probe {
             context.enforce_model_single_shot();
+        }
+        if one_attempt {
+            context.set_model_max_attempts(NonZeroU32::MIN);
         }
         let chunks: Vec<_> = adapter.stream(request(), context).collect().await;
         assert_eq!(upstream.calls.load(Ordering::SeqCst), 1);

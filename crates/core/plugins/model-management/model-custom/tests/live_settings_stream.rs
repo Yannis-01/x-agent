@@ -16,7 +16,7 @@ use zeroize::Zeroizing;
 
 #[tokio::test]
 #[ignore = "sends a real model request using the explicitly supplied settings file"]
-async fn live_settings_prepare_call_and_stream() {
+async fn live_settings_bind_and_dispatch_model() {
     let path = env::var_os("CODEAGENT_TEST_MODEL_SETTINGS")
         .expect("set CODEAGENT_TEST_MODEL_SETTINGS to the settings file to probe");
     let bytes = Zeroizing::new(fs::read(path).expect("could not read model settings"));
@@ -31,7 +31,7 @@ async fn live_settings_prepare_call_and_stream() {
                 let protocol = match protocol {
                     ModelProtocol::OpenAiChat => HttpsModelProtocol::OpenAiChat,
                     ModelProtocol::OpenAiResponses => HttpsModelProtocol::OpenAiResponses,
-                    ModelProtocol::Unregistered(_) => unreachable!(),
+                    ModelProtocol::Named(_) => unreachable!(),
                 };
                 Ok(Arc::new(HttpsModelGateway::with_protocol(
                     url, key, protocol,
@@ -63,13 +63,13 @@ async fn live_settings_prepare_call_and_stream() {
         .expect("could not mount custom model plugin");
     let models = context.lookup_service::<LlmRuntime>().unwrap();
     let mut prepared = models
-        .prepare_call(&model)
+        .bind_model(&model)
         .expect("could not prepare model call");
     let messages = [KernelMessage::User(
         "Reply with only the word Hello.".into(),
     )];
     let mut stream = prepared
-        .stream(
+        .dispatch_chunks(
             KernelModelRequest {
                 messages: &messages,
                 remaining_tokens: 256,

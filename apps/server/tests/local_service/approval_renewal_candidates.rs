@@ -235,7 +235,7 @@ impl KernelModelProvider for Model {
         &self,
         _: KernelModelRequest<'_>,
         _: CallContext,
-    ) -> Result<ModelReply, ErrorCategory> {
+    ) -> Result<ModelReply, core_contracts::ModelFailure> {
         Ok(ModelReply {
             action: ModelAction::TextTool(TextToolCall {
                 call_id: "fixture-tool".into(),
