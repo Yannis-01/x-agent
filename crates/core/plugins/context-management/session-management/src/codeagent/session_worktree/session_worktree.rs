@@ -1,6 +1,6 @@
 use context_management_contracts::BoxFuture;
-use context_management_contracts::session_management::session::session_worktree::SessionWorktreeApi;
-use context_management_contracts::session_management::session::session_worktree::{
+use context_management_contracts::session::session_worktree::SessionWorktreeApi;
+use context_management_contracts::session::session_worktree::{
     WorktreeError, WorktreeExitAction, WorktreeExitResponse, WorktreeSession,
 };
 use core_contracts::SessionId;

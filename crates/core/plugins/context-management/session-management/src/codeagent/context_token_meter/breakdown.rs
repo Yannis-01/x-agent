@@ -3,12 +3,12 @@
 //! 估算链（AR-EST-A03/A04）：有锚点时 base 取 API usage、追加消息走本地估算；无锚点时整段
 //! 本地估算并补上工具定义（消息级估算覆盖不到工具 schema）。
 
-use context_management_contracts::session_management::context::{
+use context_management_contracts::context::{
     AnchorSource, EstimateAnchor, EstimateBreakdown, MeterError,
 };
-use context_management_contracts::session_management::pending_deps::ModelId;
-use context_management_contracts::session_management::pending_deps::ToolsContext;
-use context_management_contracts::session_management::session::Message;
+use context_management_contracts::pending_deps::ModelId;
+use context_management_contracts::pending_deps::ToolsContext;
+use context_management_contracts::session::Message;
 use core_contracts::SessionId;
 
 use super::LOG_TARGET;
@@ -19,7 +19,7 @@ type Stage = &'static str;
 
 impl ContextTokenMeter {
     /// 估算链的完整结果（锚点来源 / 锚点位置 / 追加估算 / 是否兜底），供可定位性埋点与测试断言；
-    /// [`ContextTokenMeterApi::get_token`](context_management_contracts::session_management::context::ContextTokenMeterApi::get_token)
+    /// [`ContextTokenMeterApi::get_token`](context_management_contracts::context::ContextTokenMeterApi::get_token)
     /// 取其中的总量。
     pub fn estimate_breakdown(
         &self,

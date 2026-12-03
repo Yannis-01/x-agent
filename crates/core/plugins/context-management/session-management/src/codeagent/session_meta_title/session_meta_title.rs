@@ -21,14 +21,12 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use context_management_contracts::BoxFuture;
-use context_management_contracts::session_management::service::session::SessionMetaService;
-use context_management_contracts::session_management::session::session_meta::{
+use context_management_contracts::session::service::SessionMetaService;
+use context_management_contracts::session::session_meta::{
     MetaChangeDecision, MetaChangePayload, MetaChangeSource, MetaError, MetaValue,
     SetSessionMetaParams,
 };
-use context_management_contracts::session_management::session::session_meta_title::{
-    SessionMetaTitleApi, TitleSource,
-};
+use context_management_contracts::session::session_meta_title::{SessionMetaTitleApi, TitleSource};
 use core_contracts::SessionId;
 
 use crate::codeagent::session_meta::projection::TITLE_PLUGIN_NAME;

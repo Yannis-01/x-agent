@@ -5,12 +5,10 @@
 
 use std::collections::HashMap;
 
-use context_management_contracts::session_management::context::{DuplicateFileRead, TokenStats};
-use context_management_contracts::session_management::pending_deps::ModelId;
-use context_management_contracts::session_management::pending_deps::ToolUseId;
-use context_management_contracts::session_management::session::{
-    Message, MessageBlock, MessageRole,
-};
+use context_management_contracts::context::{DuplicateFileRead, TokenStats};
+use context_management_contracts::pending_deps::ModelId;
+use context_management_contracts::pending_deps::ToolUseId;
+use context_management_contracts::session::{Message, MessageBlock, MessageRole};
 use serde_json::Value;
 
 use super::context_token_meter::ContextTokenMeter;

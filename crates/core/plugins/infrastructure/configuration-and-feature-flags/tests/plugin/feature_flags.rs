@@ -1,3 +1,4 @@
+use super::published_service;
 use codeagent_plugin_configuration_and_feature_flags::{
     FeatureFlagsPlugin, feature_flags::FeatureFlagsConfig,
 };
@@ -5,7 +6,7 @@ use configuration_and_feature_flags_contracts::services::feature_flags::{
     AttributeStore, FeatureAttributes, FeatureEvaluation, FeatureFlagProvider, FeatureFlagSdk,
     FeatureRegistry, FeatureSource, OverrideLevel, OverrideStore, RefreshFuture, RefreshOutcome,
 };
-use cordis_plugin_sdk::{FiberState, Runtime};
+use cordis_plugin_sdk::{Context, FiberHandle, FiberState, PreparedPlugin, Runtime};
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
@@ -29,6 +30,7 @@ impl FeatureFlagProvider for Scripted {
     fn evaluate(&self, key: &str, attrs: &FeatureAttributes) -> Option<FeatureEvaluation> {
         let result = match key {
             "preview" => json!(true),
+            "attributes" => json!(attrs),
             "context" => json!({
                 "model": attrs.get("model_id"), "session": attrs.get("session_id")
             }),
@@ -56,32 +58,39 @@ impl FeatureFlagProvider for Scripted {
     }
 }
 
+async fn mount_feature_flags(context: &Context, config: FeatureFlagsConfig) -> FiberHandle {
+    let plugin = PreparedPlugin::prepare(FeatureFlagsPlugin, config).unwrap();
+    context.spawn(plugin).await.unwrap()
+}
+
+fn observed_attributes(eval: &FeatureFlagSdk) -> FeatureAttributes {
+    eval.get_feature_value("attributes", FeatureAttributes::new())
+}
+
 #[tokio::test]
 async fn evaluates_in_memory_overrides_before_cached_rules_and_defaults() {
     let runtime = Runtime::new(tokio::runtime::Handle::current());
     let ctx = runtime.context();
     let (refreshes, mut calls) = mpsc::unbounded_channel();
-    let flags = ctx
-        .plugin(
-            FeatureFlagsPlugin,
-            FeatureFlagsConfig {
-                provider: Some(Arc::new(Scripted { refreshes })),
-                process_overrides: HashMap::from([
-                    ("preview".into(), json!(false)),
-                    ("text".into(), json!("1")),
-                    ("true_text".into(), json!("true")),
-                    ("object".into(), json!({"limit": 7_u64})),
-                ]),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
+    let flags = mount_feature_flags(
+        &ctx,
+        FeatureFlagsConfig {
+            provider: Some(Arc::new(Scripted { refreshes })),
+            process_overrides: HashMap::from([
+                ("preview".into(), json!(false)),
+                ("text".into(), json!("1")),
+                ("true_text".into(), json!("true")),
+                ("object".into(), json!({"limit": 7_u64})),
+            ]),
+            ..Default::default()
+        },
+    )
+    .await;
     assert_eq!(flags.state().state, FiberState::Active);
-    let eval = ctx.lookup_service::<FeatureFlagSdk>().unwrap();
-    let overrides = ctx.lookup_service::<OverrideStore>().unwrap();
-    let registry = ctx.lookup_service::<FeatureRegistry>().unwrap();
-    let attrs = ctx.lookup_service::<AttributeStore>().unwrap();
+    let eval = published_service::<FeatureFlagSdk>(&ctx);
+    let overrides = published_service::<OverrideStore>(&ctx);
+    let registry = published_service::<FeatureRegistry>(&ctx);
+    let attrs = published_service::<AttributeStore>(&ctx);
     let refresh = tokio::time::timeout(Duration::from_secs(1), calls.recv())
         .await
         .unwrap()
@@ -95,26 +104,24 @@ async fn evaluates_in_memory_overrides_before_cached_rules_and_defaults() {
     overrides.set("preview", json!(true), OverrideLevel::Session);
     overrides.set("preview", json!(false), OverrideLevel::Remote);
     assert_eq!(
-        overrides.get_override("preview"),
-        Some((json!(true), OverrideLevel::Session))
+        eval.eval_feature("preview"),
+        FeatureEvaluation::new(json!(true), FeatureSource::Override(OverrideLevel::Session))
     );
     overrides.clear("preview", OverrideLevel::Session);
     assert_eq!(
-        overrides.get_override("preview"),
-        Some((json!(false), OverrideLevel::Process))
+        eval.eval_feature("preview"),
+        FeatureEvaluation::new(
+            json!(false),
+            FeatureSource::Override(OverrideLevel::Process)
+        )
     );
     overrides.clear("preview", OverrideLevel::Process);
     assert_eq!(
-        overrides.get_override("preview"),
-        Some((json!(false), OverrideLevel::Remote))
-    );
-    assert_eq!(
-        eval.eval_feature("preview").source,
-        FeatureSource::Override(OverrideLevel::Remote)
+        eval.eval_feature("preview"),
+        FeatureEvaluation::new(json!(false), FeatureSource::Override(OverrideLevel::Remote))
     );
     assert!(!eval.is_on("preview"));
     overrides.clear("preview", OverrideLevel::Remote);
-    assert!(overrides.get_override("preview").is_none());
     assert_eq!(eval.eval_feature("preview").source, FeatureSource::Force);
     assert!(eval.is_on("preview"));
     assert!(!eval.is_on("text"));
@@ -179,11 +186,12 @@ async fn evaluates_in_memory_overrides_before_cached_rules_and_defaults() {
         ),
         json!({"model": "request model", "session": "request session"})
     );
-    assert_eq!(attrs.get_attribute(model), Some(json!("m1")));
-    assert_eq!(attrs.get_attribute(session), Some(json!("default session")));
+    let values = observed_attributes(&eval);
+    assert_eq!(values[model], "m1");
+    assert_eq!(values[session], "default session");
     attrs.unregister_attribute_collector(model);
     attrs.delete_attribute(model);
-    assert!(!attrs.collect_all_attributes().contains_key(model));
+    assert!(!observed_attributes(&eval).contains_key(model));
 
     let mut history = eval.subscribe();
     history.changed().await.unwrap();
@@ -200,44 +208,39 @@ async fn evaluates_in_memory_overrides_before_cached_rules_and_defaults() {
     assert!(!late.has_changed().unwrap());
 
     flags.dispose().await.unwrap();
-    assert!(ctx.lookup_service::<FeatureFlagSdk>().is_err());
-    assert!(ctx.lookup_service::<AttributeStore>().is_err());
-    assert!(ctx.lookup_service::<OverrideStore>().is_err());
-    assert!(ctx.lookup_service::<FeatureRegistry>().is_err());
+    assert!(ctx.get::<FeatureFlagSdk>().is_err());
+    assert!(ctx.get::<AttributeStore>().is_err());
+    assert!(ctx.get::<OverrideStore>().is_err());
+    assert!(ctx.get::<FeatureRegistry>().is_err());
     assert!(history.changed().await.is_err());
     assert!(!eval.is_on("preview"));
-    assert!(overrides.get_override("preview").is_none());
-    assert!(attrs.get_attribute(session).is_none());
+    assert_eq!(eval.eval_feature("preview"), FeatureEvaluation::default());
+    assert!(observed_attributes(&eval).is_empty());
 }
 
 #[tokio::test]
 async fn without_a_provider_serves_local_flags_until_generation_retires() {
     let runtime = Runtime::new(tokio::runtime::Handle::current());
     let ctx = runtime.context();
-    let fiber = ctx
-        .plugin(
-            FeatureFlagsPlugin,
-            FeatureFlagsConfig {
-                process_overrides: HashMap::from([("process".into(), json!(true))]),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-    let flags = ctx.lookup_service::<FeatureFlagSdk>().unwrap();
-    let registry = ctx.lookup_service::<FeatureRegistry>().unwrap();
-    assert!(ctx.lookup_service::<AttributeStore>().is_ok());
-    assert!(ctx.lookup_service::<OverrideStore>().is_ok());
+    let fiber = mount_feature_flags(
+        &ctx,
+        FeatureFlagsConfig {
+            process_overrides: HashMap::from([("process".into(), json!(true))]),
+            ..Default::default()
+        },
+    )
+    .await;
+    let flags = published_service::<FeatureFlagSdk>(&ctx);
+    let registry = published_service::<FeatureRegistry>(&ctx);
+    assert!(ctx.get::<AttributeStore>().is_ok());
+    assert!(ctx.get::<OverrideStore>().is_ok());
     let mut updates = flags.subscribe();
     assert_eq!(*updates.borrow(), 0);
     assert!(!updates.has_changed().unwrap());
     assert!(flags.is_on("process"));
     registry.register_feature("registered", json!(true));
     assert!(flags.is_on("registered"));
-    assert_eq!(
-        flags.try_eval_feature("missing"),
-        Some(FeatureEvaluation::default())
-    );
+    assert_eq!(flags.eval_feature("missing"), FeatureEvaluation::default());
 
     fiber.dispose().await.unwrap();
     assert!(
@@ -246,7 +249,7 @@ async fn without_a_provider_serves_local_flags_until_generation_retires() {
             .unwrap()
             .is_err()
     );
-    assert_eq!(flags.try_eval_feature("process"), None);
+    assert_eq!(flags.eval_feature("process"), FeatureEvaluation::default());
 }
 
 #[tokio::test]
@@ -254,20 +257,20 @@ async fn retained_services_reject_reads_and_writes_after_disposal() {
     let runtime = Runtime::new(tokio::runtime::Handle::current());
     let ctx = runtime.context();
     let (refreshes, _calls) = mpsc::unbounded_channel();
-    let retired = ctx
-        .plugin(
-            FeatureFlagsPlugin,
-            FeatureFlagsConfig {
-                provider: Some(Arc::new(Scripted { refreshes })),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-    let old_eval = ctx.lookup_service::<FeatureFlagSdk>().unwrap();
-    let old_overrides = ctx.lookup_service::<OverrideStore>().unwrap();
-    let old_registry = ctx.lookup_service::<FeatureRegistry>().unwrap();
-    let old_attrs = ctx.lookup_service::<AttributeStore>().unwrap();
+    let retired = mount_feature_flags(
+        &ctx,
+        FeatureFlagsConfig {
+            provider: Some(Arc::new(Scripted {
+                refreshes: refreshes.clone(),
+            })),
+            ..Default::default()
+        },
+    )
+    .await;
+    let old_eval = published_service::<FeatureFlagSdk>(&ctx);
+    let old_overrides = published_service::<OverrideStore>(&ctx);
+    let old_registry = published_service::<FeatureRegistry>(&ctx);
+    let old_attrs = published_service::<AttributeStore>(&ctx);
     let mut old_subscription = old_eval.subscribe();
 
     old_overrides.set("protected", json!(true), OverrideLevel::Session);
@@ -275,23 +278,17 @@ async fn retained_services_reject_reads_and_writes_after_disposal() {
     old_attrs.set_attribute("model_id", json!("old model"));
     old_attrs.register_attribute_collector("session_id", || Some(json!("old session")));
     assert_eq!(
-        old_eval.try_eval_feature("missing"),
-        Some(FeatureEvaluation::default())
+        old_eval.eval_feature("missing"),
+        FeatureEvaluation::default()
     );
-    assert!(old_eval.is_on("protected"));
     assert!(old_eval.is_on("registered"));
     assert_eq!(
-        old_overrides.get_override("protected"),
-        Some((json!(true), OverrideLevel::Session))
+        old_eval.eval_feature("protected"),
+        FeatureEvaluation::new(json!(true), FeatureSource::Override(OverrideLevel::Session))
     );
-    assert_eq!(
-        old_attrs.get_attribute("model_id"),
-        Some(json!("old model"))
-    );
-    assert_eq!(
-        old_attrs.collect_all_attributes()["session_id"],
-        "old session"
-    );
+    let values = observed_attributes(&old_eval);
+    assert_eq!(values["model_id"], "old model");
+    assert_eq!(values["session_id"], "old session");
     let deadline = Duration::from_secs(1);
     tokio::time::timeout(deadline, old_subscription.changed())
         .await
@@ -299,19 +296,26 @@ async fn retained_services_reject_reads_and_writes_after_disposal() {
         .unwrap();
 
     retired.dispose().await.unwrap();
-    assert_eq!(old_overrides.get_override("protected"), None);
+    assert_eq!(
+        old_eval.eval_feature("protected"),
+        FeatureEvaluation::default()
+    );
     assert_eq!(
         old_eval.eval_feature("registered"),
         FeatureEvaluation::default()
     );
-    let replacement = ctx
-        .plugin(FeatureFlagsPlugin, FeatureFlagsConfig::default())
-        .await
-        .unwrap();
-    let eval = ctx.lookup_service::<FeatureFlagSdk>().unwrap();
-    let overrides = ctx.lookup_service::<OverrideStore>().unwrap();
-    let registry = ctx.lookup_service::<FeatureRegistry>().unwrap();
-    let attrs = ctx.lookup_service::<AttributeStore>().unwrap();
+    let replacement = mount_feature_flags(
+        &ctx,
+        FeatureFlagsConfig {
+            provider: Some(Arc::new(Scripted { refreshes })),
+            ..Default::default()
+        },
+    )
+    .await;
+    let eval = published_service::<FeatureFlagSdk>(&ctx);
+    let overrides = published_service::<OverrideStore>(&ctx);
+    let registry = published_service::<FeatureRegistry>(&ctx);
+    let attrs = published_service::<AttributeStore>(&ctx);
     overrides.set("protected", json!(false), OverrideLevel::Session);
     registry.register_feature("registered", json!(true));
     attrs.set_attribute("model_id", json!("new model"));
@@ -330,7 +334,6 @@ async fn retained_services_reject_reads_and_writes_after_disposal() {
     old_attrs.unregister_attribute_collector("session_id");
 
     assert_eq!(Arc::strong_count(&retained), 1);
-    assert_eq!(old_eval.try_eval_feature("protected"), None);
     assert!(!old_eval.is_on("protected"));
     assert_eq!(
         old_eval.get_feature_value("protected", "fallback".to_owned()),
@@ -340,10 +343,11 @@ async fn retained_services_reject_reads_and_writes_after_disposal() {
         old_eval.eval_feature("registered"),
         FeatureEvaluation::default()
     );
-    assert_eq!(old_overrides.get_override("protected"), None);
-    assert_eq!(old_overrides.get_override("stale"), None);
-    assert_eq!(old_attrs.get_attribute("model_id"), None);
-    assert!(old_attrs.collect_all_attributes().is_empty());
+    assert_eq!(old_eval.eval_feature("stale"), FeatureEvaluation::default());
+    assert_eq!(
+        old_eval.eval_feature("attributes"),
+        FeatureEvaluation::default()
+    );
     assert!(
         tokio::time::timeout(deadline, old_subscription.changed())
             .await
@@ -357,14 +361,17 @@ async fn retained_services_reject_reads_and_writes_after_disposal() {
             .is_err()
     );
 
-    assert_eq!(overrides.get_override("stale"), None);
+    assert_eq!(eval.eval_feature("stale"), FeatureEvaluation::default());
     assert_eq!(
-        overrides.get_override("protected"),
-        Some((json!(false), OverrideLevel::Session))
+        eval.eval_feature("protected"),
+        FeatureEvaluation::new(
+            json!(false),
+            FeatureSource::Override(OverrideLevel::Session)
+        )
     );
     assert!(eval.is_on("registered"));
     assert!(!eval.is_on("stale_default"));
-    let values = attrs.collect_all_attributes();
+    let values = observed_attributes(&eval);
     assert_eq!(values["model_id"], "new model");
     assert_eq!(values["client_type"], "cli");
     assert_eq!(values["session_id"], "new session");
@@ -373,22 +380,20 @@ async fn retained_services_reject_reads_and_writes_after_disposal() {
 }
 
 #[tokio::test]
-async fn attribute_collectors_isolate_panics_in_snapshots_and_evaluations() {
+async fn attribute_collectors_isolate_panics_during_provider_evaluation() {
     let runtime = Runtime::new(tokio::runtime::Handle::current());
     let ctx = runtime.context();
     let (refreshes, _calls) = mpsc::unbounded_channel();
-    let flags = ctx
-        .plugin(
-            FeatureFlagsPlugin,
-            FeatureFlagsConfig {
-                provider: Some(Arc::new(Scripted { refreshes })),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-    let eval = ctx.lookup_service::<FeatureFlagSdk>().unwrap();
-    let attrs = ctx.lookup_service::<AttributeStore>().unwrap();
+    let flags = mount_feature_flags(
+        &ctx,
+        FeatureFlagsConfig {
+            provider: Some(Arc::new(Scripted { refreshes })),
+            ..Default::default()
+        },
+    )
+    .await;
+    let eval = published_service::<FeatureFlagSdk>(&ctx);
+    let attrs = published_service::<AttributeStore>(&ctx);
     let model = attrs.get_attribute_key("model_id").unwrap();
     let session = attrs.get_attribute_key("session_id").unwrap();
     let model_samples = AtomicUsize::new(0);
@@ -404,14 +409,14 @@ async fn attribute_collectors_isolate_panics_in_snapshots_and_evaluations() {
         Some(json!(sessions.fetch_add(1, Ordering::Relaxed)))
     });
 
-    let first = attrs.collect_all_attributes();
+    let first = observed_attributes(&eval);
     assert_eq!(first.get(model), Some(&json!("first model")));
     assert_eq!(first.get(session), Some(&json!(0_u64)));
     assert_eq!(
         eval.get_feature_value("context", Value::Null),
         json!({"model": "first model", "session": 1_u64})
     );
-    let after_panic = attrs.collect_all_attributes();
+    let after_panic = observed_attributes(&eval);
     assert_eq!(after_panic.get(model), Some(&json!("first model")));
     assert_eq!(after_panic.get(session), Some(&json!(2_u64)));
     flags.dispose().await.unwrap();
@@ -421,29 +426,36 @@ async fn attribute_collectors_isolate_panics_in_snapshots_and_evaluations() {
 async fn attribute_mutations_and_collectors_share_a_value_table() {
     let runtime = Runtime::new(tokio::runtime::Handle::current());
     let ctx = runtime.context();
-    let flags = ctx
-        .plugin(FeatureFlagsPlugin, FeatureFlagsConfig::default())
-        .await
-        .unwrap();
-    let attrs = ctx.lookup_service::<AttributeStore>().unwrap();
+    let (refreshes, _calls) = mpsc::unbounded_channel();
+    let flags = mount_feature_flags(
+        &ctx,
+        FeatureFlagsConfig {
+            provider: Some(Arc::new(Scripted { refreshes })),
+            ..Default::default()
+        },
+    )
+    .await;
+    let eval = published_service::<FeatureFlagSdk>(&ctx);
+    let attrs = published_service::<AttributeStore>(&ctx);
     let model = attrs.get_attribute_key("model_id").unwrap();
     let session = attrs.get_attribute_key("session_id").unwrap();
-    let initial = attrs.collect_all_attributes();
+    let initial = observed_attributes(&eval);
     assert!(!initial.contains_key(model));
     assert!(!initial.contains_key(session));
 
     attrs.set_attribute(model, json!("configured-model"));
-    assert_eq!(attrs.get_attribute(model), Some(json!("configured-model")));
+    assert_eq!(
+        observed_attributes(&eval).get(model),
+        Some(&json!("configured-model"))
+    );
     attrs.register_attribute_collector(session, || Some(json!("fixture-session")));
-    let updated = attrs.collect_all_attributes();
+    let updated = observed_attributes(&eval);
     assert_eq!(updated.get(model), Some(&json!("configured-model")));
     assert_eq!(updated.get(session), Some(&json!("fixture-session")));
-    assert_eq!(attrs.get_attribute(session), Some(json!("fixture-session")));
 
     attrs.unregister_attribute_collector(session);
     attrs.delete_attribute(session);
-    assert_eq!(attrs.get_attribute(session), None);
-    assert!(!attrs.collect_all_attributes().contains_key(session));
+    assert!(!observed_attributes(&eval).contains_key(session));
     flags.dispose().await.unwrap();
 }
 
@@ -454,17 +466,15 @@ async fn optional_fixed_interval_polls_and_dispose_cancels_pending_io() {
     let (refreshes, mut calls) = mpsc::unbounded_channel();
     let provider = Arc::new(Scripted { refreshes });
     let poll = Duration::from_secs(300);
-    let fiber = ctx
-        .plugin(
-            FeatureFlagsPlugin,
-            FeatureFlagsConfig {
-                provider: Some(provider.clone()),
-                refresh_interval: Some(poll),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
+    let fiber = mount_feature_flags(
+        &ctx,
+        FeatureFlagsConfig {
+            provider: Some(provider.clone()),
+            refresh_interval: Some(poll),
+            ..Default::default()
+        },
+    )
+    .await;
     let initial = calls.recv().await.unwrap();
     initial.reply.send(RefreshOutcome::Retained).unwrap();
     tokio::task::yield_now().await;
@@ -481,17 +491,15 @@ async fn optional_fixed_interval_polls_and_dispose_cancels_pending_io() {
     );
 
     for refresh_interval in [None, Some(Duration::ZERO)] {
-        let fiber = ctx
-            .plugin(
-                FeatureFlagsPlugin,
-                FeatureFlagsConfig {
-                    provider: Some(provider.clone()),
-                    refresh_interval,
-                    ..Default::default()
-                },
-            )
-            .await
-            .unwrap();
+        let fiber = mount_feature_flags(
+            &ctx,
+            FeatureFlagsConfig {
+                provider: Some(provider.clone()),
+                refresh_interval,
+                ..Default::default()
+            },
+        )
+        .await;
         calls
             .recv()
             .await

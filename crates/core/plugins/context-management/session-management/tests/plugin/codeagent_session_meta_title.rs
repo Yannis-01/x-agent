@@ -2,6 +2,7 @@
 //! `session-meta-title`，验证标题事实经 session-meta 提交、占位标题不落盘、用户命名优先，
 //! 以及 `session.meta.change.pre` 上的 AI 覆盖门控真的接进了 waterfall。
 
+use codeagent_plugin_session_management::ContextServiceSnapshot;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -11,15 +12,11 @@ use codeagent_plugin_session_management::codeagent::session_meta::SessionMetaCon
 use codeagent_plugin_session_management::codeagent::transcript::Transcript;
 use codeagent_plugin_session_management::plugin::codeagent::session_meta::SessionMetaPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::session_meta_title::SessionMetaTitlePlugin;
-use context_management_contracts::session_management::context::context_token_meter::PermissionMode;
-use context_management_contracts::session_management::service::session::transcript::TranscriptService;
-use context_management_contracts::session_management::service::session::{
-    SessionMetaService, SessionMetaTitleService,
-};
-use context_management_contracts::session_management::session::session_meta::{
-    MetaError, SetSessionMetaParams,
-};
-use context_management_contracts::session_management::session::session_meta_title::TitleSource;
+use context_management_contracts::context::context_token_meter::PermissionMode;
+use context_management_contracts::session::service::{SessionMetaService, SessionMetaTitleService};
+use context_management_contracts::session::session_meta::{MetaError, SetSessionMetaParams};
+use context_management_contracts::session::session_meta_title::TitleSource;
+use context_management_contracts::transcript::service::TranscriptService;
 use cordis_plugin_sdk::{Context, FiberHandle, PreparedPlugin, Runtime};
 use serde_json::{Value, json};
 use tokio::runtime::Handle;
@@ -53,14 +50,14 @@ impl Mounted {
     fn title(&self) -> Arc<SessionMetaTitleService> {
         self.runtime
             .context()
-            .lookup_service::<SessionMetaTitleService>()
+            .service_snapshot::<SessionMetaTitleService>()
             .unwrap()
     }
 
     fn meta(&self) -> Arc<SessionMetaService> {
         self.runtime
             .context()
-            .lookup_service::<SessionMetaService>()
+            .service_snapshot::<SessionMetaService>()
             .unwrap()
     }
 
@@ -102,7 +99,7 @@ async fn mount_runtime(dir: &Path) -> (Runtime, Vec<FiberHandle>, InMemoryBacken
             .await
             .unwrap(),
     );
-    ctx.lookup_service::<TranscriptService>()
+    ctx.service_snapshot::<TranscriptService>()
         .unwrap()
         .api
         .register_store(Box::new(backend.clone()))
@@ -132,7 +129,7 @@ async fn mount_runtime(dir: &Path) -> (Runtime, Vec<FiberHandle>, InMemoryBacken
 /// 为一个会话登记转录并写入 init 条目，使其元数据事实能按会话路由。
 async fn seed_session(ctx: Context, dir: &Path) -> SessionId {
     let session = SessionId::from("title");
-    let transcript = ctx.lookup_service::<TranscriptService>().unwrap();
+    let transcript = ctx.service_snapshot::<TranscriptService>().unwrap();
     transcript
         .api
         .create_transcripts(&session, dir)
@@ -155,7 +152,7 @@ async fn seed_session(ctx: Context, dir: &Path) -> SessionId {
         )
         .await
         .unwrap();
-    ctx.lookup_service::<SessionMetaService>()
+    ctx.service_snapshot::<SessionMetaService>()
         .unwrap()
         .lifecycle
         .session_opened(&session);

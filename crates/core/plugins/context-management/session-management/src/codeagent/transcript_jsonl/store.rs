@@ -54,8 +54,8 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
 use context_management_contracts::BoxFuture;
-use context_management_contracts::session_management::session::transcript::JSONL_BACKEND_KIND;
-use context_management_contracts::session_management::session::transcript::transcript::{
+use context_management_contracts::transcript::JSONL_BACKEND_KIND;
+use context_management_contracts::transcript::transcript::{
     AgentId, AppendReceipt, DeleteReport, EntryRecord, EntryType, EntryValue, OperationId,
     ReadDirection, ReadParams, Revision, TranscriptError, TranscriptStoreBackend,
     TranscriptSummary, TranscriptTarget,

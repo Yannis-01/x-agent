@@ -18,30 +18,33 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use context_management_contracts::BoxFuture;
-use context_management_contracts::session_management::DecisionAction;
-use context_management_contracts::session_management::context::{
+use context_management_contracts::DecisionAction;
+use context_management_contracts::context::service::{
+    ContextAttachmentsService, ContextPostContextEvent, ContextPreContextEvent,
+    ContextPromptService, ContextTokenMeterService,
+};
+use context_management_contracts::context::{
     Attachment, AttachmentContext, AttachmentType, CategoryItem, CategoryOpts, CollectType,
     ContextApi, ContextCommandArgs, ContextContext, ContextContextApi, ContextData,
     MessageBreakdown, NormalizedTokenUsage, PostContextDecision, PostContextPayload,
     PreContextDecision, PreContextPayload, PromptOpts, RequestContext, SessionWriteError,
     SystemMessageEdit, TokenCategory, TokenDetails, ViewError,
 };
-use context_management_contracts::session_management::pending_deps::ModelId;
-use context_management_contracts::session_management::pending_deps::QuerySource;
-use context_management_contracts::session_management::pending_deps::ToolCatalogService;
-use context_management_contracts::session_management::pending_deps::{
-    ToolDefinition, ToolsContext,
-};
-use context_management_contracts::session_management::service::context::{
-    ContextAttachmentsService, ContextPostContextEvent, ContextPreContextEvent,
-    ContextPromptService, ContextTokenMeterService,
-};
-use context_management_contracts::session_management::service::session::SessionService;
-use context_management_contracts::session_management::session::{
+use context_management_contracts::pending_deps::ModelId;
+use context_management_contracts::pending_deps::QuerySource;
+use context_management_contracts::pending_deps::ToolCatalogService;
+use context_management_contracts::pending_deps::{ToolDefinition, ToolsContext};
+use context_management_contracts::session::service::SessionService;
+use context_management_contracts::session::{
     CreateSessionParams, Message, MessageBlock, MessageId, MessageKind, MessageRevision,
     MessageRole, MessageView, SessionError,
 };
-use cordis_plugin_sdk::{Event, EventRouting, PluginRunContext};
+use cordis_plugin_sdk::{Event, EventRouting, PluginRunContext, Service, ServiceLookupError};
+
+fn service_snapshot<S: Service>(run: &PluginRunContext) -> Result<Arc<S>, ServiceLookupError> {
+    let service = run.get::<S>()?;
+    Ok(Arc::clone(service.trace(run.context().clone()).original()))
+}
 use core_contracts::SessionId;
 
 const LOG_TARGET: &str = "codeagent_context";
@@ -118,7 +121,7 @@ impl Inner {
 
     /// 计量服务句柄：缺席时记一次 debug 并返回 `None`，相关分类按 0 记录（不做本地粗估）。
     fn meter(&self) -> Option<Arc<ContextTokenMeterService>> {
-        match self.run.lookup_service::<ContextTokenMeterService>() {
+        match service_snapshot::<ContextTokenMeterService>(&self.run) {
             Ok(meter) => Some(meter),
             Err(error) => {
                 // TODO(design): meter provider not implemented——计量服务缺席时相关分类按 0 记录。
@@ -136,7 +139,7 @@ impl Inner {
 
     /// 工具清单：经 tools 域的目录服务查询；服务缺席记一次 debug 并返回空清单。
     fn tools(&self, session_id: &SessionId) -> ToolsContext {
-        let catalog = match self.run.lookup_service::<ToolCatalogService>() {
+        let catalog = match service_snapshot::<ToolCatalogService>(&self.run) {
             Ok(catalog) => catalog,
             Err(error) => {
                 // TODO(design): tool plugin provider not implemented——工具域未挂载时按空清单组装。

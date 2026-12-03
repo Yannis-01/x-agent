@@ -272,3 +272,6 @@
 
 [ "dev-dependencies"."context-management-contracts" ]
 "workspace" = true
+
+[ "dev-dependencies"."context-management-external-contracts" ]
+"workspace" = true

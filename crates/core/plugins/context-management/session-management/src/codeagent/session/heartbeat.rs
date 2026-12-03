@@ -13,8 +13,8 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use context_management_contracts::session_management::session::SessionActivityReason;
-use context_management_contracts::session_management::session::session::SessionClosedPayload;
+use context_management_contracts::session::SessionActivityReason;
+use context_management_contracts::session::session::SessionClosedPayload;
 use core_contracts::SessionId;
 use tokio::sync::Mutex;
 

@@ -77,7 +77,7 @@ impl FeatureFlags {
         self.provider
             .as_ref()
             .and_then(|sdk| {
-                let mut values = self.collect_all_attributes();
+                let mut values = self.attributes.collect();
                 values.extend(
                     context
                         .iter()
@@ -141,7 +141,7 @@ impl FeatureFlags {
     }
 
     /// Read the highest-priority override currently stored for the key.
-    pub fn get_override(&self, key: &str) -> Option<(Value, OverrideLevel)> {
+    fn get_override(&self, key: &str) -> Option<(Value, OverrideLevel)> {
         let levels = [
             OverrideLevel::Session,
             OverrideLevel::Process,
@@ -164,11 +164,6 @@ impl FeatureFlags {
         self.attributes.set(key, value);
     }
 
-    /// Read a process attribute without running collectors.
-    pub fn get_attribute(&self, key: &str) -> Option<Value> {
-        self.attributes.get(key)
-    }
-
     /// Remove a process attribute.
     pub fn delete_attribute(&self, key: &str) {
         self.attributes.delete(key);
@@ -182,11 +177,6 @@ impl FeatureFlags {
     /// Remove a collector; the last collected value stays until deleted.
     pub fn unregister_attribute_collector(&self, key: &str) {
         self.attributes.unregister(key);
-    }
-
-    /// Refresh collectors and return the current process attributes.
-    pub fn collect_all_attributes(&self) -> FeatureAttributes {
-        self.attributes.collect()
     }
 
     /// Resolve a registered attribute name, or report it as unknown.

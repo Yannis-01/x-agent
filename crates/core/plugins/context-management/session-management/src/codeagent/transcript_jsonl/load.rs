@@ -37,9 +37,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
-use context_management_contracts::session_management::session::transcript::transcript::{
-    EntryRecord, Revision,
-};
+use context_management_contracts::transcript::transcript::{EntryRecord, Revision};
 use tokio::sync::OnceCell;
 use tokio::task::spawn_blocking;
 

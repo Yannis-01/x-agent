@@ -19,7 +19,7 @@ use std::io::Read;
 use std::sync::OnceLock;
 use std::time::Instant;
 
-use context_management_contracts::session_management::pending_deps::ModelId;
+use context_management_contracts::pending_deps::ModelId;
 use rustc_hash::FxHashMap;
 use tiktoken_rs::{CoreBPE, Rank};
 

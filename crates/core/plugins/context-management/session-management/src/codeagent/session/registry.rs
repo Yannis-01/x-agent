@@ -9,8 +9,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
-use context_management_contracts::session_management::context::context_token_meter::PermissionMode;
-use context_management_contracts::session_management::session::SessionContext;
+use context_management_contracts::context::context_token_meter::PermissionMode;
+use context_management_contracts::session::SessionContext;
 use core_contracts::{SessionId, WorkspaceId};
 use tokio::sync::Mutex;
 

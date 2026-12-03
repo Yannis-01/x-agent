@@ -18,18 +18,18 @@ use std::convert::Infallible;
 use std::sync::{Arc, Mutex};
 
 use context_management_contracts::BoxFuture;
-use context_management_contracts::session_management::service::session::session_meta::{
+use context_management_contracts::session::service::session_meta::{
     SessionMetaChangePostEvent, SessionMetaChangePreEvent, SessionMetaCreateEvent,
     SessionMetaResumeEvent, SessionMetaService, SessionMetaUpdatedEvent,
 };
-use context_management_contracts::session_management::service::session::transcript::TranscriptService;
-use context_management_contracts::session_management::service::session::{
+use context_management_contracts::session::service::{
     SessionCreatedEvent, SessionStateRestoredEvent,
 };
-use context_management_contracts::session_management::session::session_meta::{
+use context_management_contracts::session::session_meta::{
     MetaChangeDecision, MetaChangePayload, MetaCreateDecision, MetaCreatePayload,
     MetaResumePayload, SessionMetaUpdatedPayload,
 };
+use context_management_contracts::transcript::service::TranscriptService;
 use cordis_plugin_sdk::{
     CallbackError, Context, Event, InjectSpec, Listener, ListenerOptions, Plugin, PluginRunContext,
     ResourceError, Service,

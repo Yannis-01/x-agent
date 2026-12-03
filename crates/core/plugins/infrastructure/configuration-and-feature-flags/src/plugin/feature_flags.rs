@@ -122,12 +122,6 @@ impl OverrideBackend for FeatureRuntime {
             self.flags.clear_override(key, level);
         }
     }
-
-    fn get_override(&self, key: &str) -> Option<(Value, OverrideLevel)> {
-        self.active()
-            .then(|| self.flags.get_override(key))
-            .flatten()
-    }
 }
 
 impl AttributeBackend for FeatureRuntime {
@@ -135,12 +129,6 @@ impl AttributeBackend for FeatureRuntime {
         if self.active() {
             self.flags.set_attribute(key, value);
         }
-    }
-
-    fn get_attribute(&self, key: &str) -> Option<Value> {
-        self.active()
-            .then(|| self.flags.get_attribute(key))
-            .flatten()
     }
 
     fn delete_attribute(&self, key: &str) {
@@ -158,14 +146,6 @@ impl AttributeBackend for FeatureRuntime {
     fn unregister_attribute_collector(&self, key: &str) {
         if self.active() {
             self.flags.unregister_attribute_collector(key);
-        }
-    }
-
-    fn collect_all_attributes(&self) -> FeatureAttributes {
-        if self.active() {
-            self.flags.collect_all_attributes()
-        } else {
-            FeatureAttributes::new()
         }
     }
 

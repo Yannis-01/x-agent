@@ -17,8 +17,8 @@ use std::time::Duration;
 use codeagent_plugin_session_management::codeagent::transcript_jsonl::{
     JsonlStore, JsonlStoreConfig,
 };
-use context_management_contracts::session_management::session::transcript::JSONL_BACKEND_KIND;
-use context_management_contracts::session_management::session::transcript::transcript::{
+use context_management_contracts::transcript::JSONL_BACKEND_KIND;
+use context_management_contracts::transcript::transcript::{
     AppendReceipt, ChainEntryInput, EntryInput, EntryRecord, EntryType, EntryValue, KvFilter,
     MessageType, ReadDirection, ReadOptions, ReadParams, ReadRange, RevertAnchor,
     RevertBoundaryInput, TranscriptError, TranscriptMessageInput, TranscriptStoreBackend,

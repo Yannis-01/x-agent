@@ -14,7 +14,7 @@
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use context_management_contracts::session_management::session::session_meta::MetaValue;
+use context_management_contracts::session::session_meta::MetaValue;
 use core_contracts::SessionId;
 use rusqlite::{Connection, OptionalExtension};
 

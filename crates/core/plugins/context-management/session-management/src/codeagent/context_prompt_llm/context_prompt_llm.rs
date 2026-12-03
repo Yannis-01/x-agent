@@ -1,5 +1,5 @@
-use context_management_contracts::session_management::context::context_prompt_llm::ContextPromptLlmApi;
-use context_management_contracts::session_management::context::context_prompt_llm::PromptLlmError;
+use context_management_contracts::context::context_prompt_llm::ContextPromptLlmApi;
+use context_management_contracts::context::context_prompt_llm::PromptLlmError;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 

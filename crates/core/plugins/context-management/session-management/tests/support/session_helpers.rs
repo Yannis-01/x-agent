@@ -20,28 +20,28 @@ use codeagent_plugin_session_management::codeagent::session::config::{
 use codeagent_plugin_session_management::codeagent::session::events::SessionEventSink;
 use codeagent_plugin_session_management::codeagent::transcript::Transcript;
 use context_management_contracts::BoxFuture;
-use context_management_contracts::session_management::context::context_token_meter::NormalizedTokenUsage;
-use context_management_contracts::session_management::pending_deps::ToolUseId;
-use context_management_contracts::session_management::service::session::session_meta::SessionMetaService;
-use context_management_contracts::session_management::service::session::transcript::TranscriptService;
-use context_management_contracts::session_management::session::session::{
+use context_management_contracts::context::context_token_meter::NormalizedTokenUsage;
+use context_management_contracts::pending_deps::ToolUseId;
+use context_management_contracts::session::service::session_meta::SessionMetaService;
+use context_management_contracts::session::session::{
     SessionClosedPayload, SessionCreatedPayload, SessionStateRestoredPayload,
 };
-use context_management_contracts::session_management::session::session_meta::{
+use context_management_contracts::session::session_meta::{
     DeleteSessionMetaParams, META_PROJECTION_VERSION, MetaChangedEntry, MetaError, MetaKey,
     MetaReceipt, MetaSnapshot, MetaValue, SessionMetaApi, SessionMetaLifecycle,
     SetSessionMetaParams,
 };
-use context_management_contracts::session_management::session::transcript::TranscriptApi;
-use context_management_contracts::session_management::session::transcript::transcript::MetadataEventSource;
-use context_management_contracts::session_management::session::{
+use context_management_contracts::session::{
     Message, MessageBlock, MessageId, MessageKind, MessageRole,
 };
+use context_management_contracts::transcript::TranscriptApi;
+use context_management_contracts::transcript::service::TranscriptService;
+use context_management_contracts::transcript::transcript::MetadataEventSource;
 
 use super::SessionId;
 // 本模块自身不引用 `ChainEntryInput`，只为调用方的 `use support::*` 带出；库的单测目标用不到它。
 #[allow(unused_imports)]
-pub use context_management_contracts::session_management::session::transcript::transcript::ChainEntryInput;
+pub use context_management_contracts::transcript::transcript::ChainEntryInput;
 
 #[path = "in_memory_backend.rs"]
 mod in_memory_backend;

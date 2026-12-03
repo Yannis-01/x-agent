@@ -70,7 +70,8 @@ impl Attributes {
         }))
     }
 
-    pub(super) fn get(&self, key: &str) -> Option<Value> {
+    #[cfg(test)]
+    fn get(&self, key: &str) -> Option<Value> {
         self.0
             .read()
             .unwrap_or_else(PoisonError::into_inner)
