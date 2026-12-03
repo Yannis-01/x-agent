@@ -1,6 +1,6 @@
 //! Session、Turn、审批和恢复请求 DTO。
 
-use super::{ApprovalId, IdempotencyKey, RequestId, SessionId, TurnId, WorkspaceId};
+use super::{ApprovalId, IdempotencyKey, ModelRef, RequestId, SessionId, TurnId, WorkspaceId};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CreateSession {
@@ -35,6 +35,7 @@ pub struct SubmitTurn {
     pub session_id: SessionId,
     pub input: String,
     pub client_capabilities: Vec<String>,
+    pub model: Option<ModelRef>,
 }
 
 impl SubmitTurn {
@@ -51,6 +52,7 @@ impl SubmitTurn {
             session_id,
             input,
             client_capabilities: Vec::new(),
+            model: None,
         }
     }
     pub fn validate(&self) -> Result<(), ValidationError> {
@@ -60,6 +62,13 @@ impl SubmitTurn {
         }
         if self.input.is_empty() {
             return Err(ValidationError::EmptyInput);
+        }
+        if let Some(model) = &self.model
+            && [&model.provider_id, &model.model_id]
+                .iter()
+                .any(|id| id.trim().is_empty() || id.chars().any(char::is_control))
+        {
+            return Err(ValidationError::InvalidModelReference);
         }
         Ok(())
     }
@@ -141,6 +150,7 @@ pub enum ValidationError {
     EmptyReason,
     InvalidStateVersion,
     EmptyInput,
+    InvalidModelReference,
 }
 
 fn validate_request_and_idempotency(

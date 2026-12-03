@@ -32,9 +32,10 @@ impl TurnAdmissionStore for SqliteStore {
     ) -> Result<Option<TurnAdmissionReceipt>, TurnAdmissionError> {
         self.check_admission_health()?;
         let capabilities = encode_capabilities(request)?;
+        let requested_model = encode_requested_model(request)?;
         self.with_read_transaction(|db| {
             require_scope(db, request)?;
-            let replay = read_receipt(db, request, &capabilities)?;
+            let replay = read_receipt(db, request, &capabilities, requested_model.as_deref())?;
             if replay.is_none() {
                 require_recovered(db, request)?;
             }
@@ -50,21 +51,37 @@ impl TurnAdmissionStore for SqliteStore {
         self.check_admission_health()?;
         let request = plan.request;
         let capabilities = encode_capabilities(request)?;
+        let requested_model = encode_requested_model(request)?;
         let session_id = request.submission.session_id.as_str();
         let saved = self
             .with_immediate_write_transaction(|db| {
                 self.check_turn_schema(db)?;
                 // 归属、幂等、写入与队首提升共享同一个主库快照。
                 require_scope(db, request)?;
-                if let Some(replay) = read_receipt(db, request, &capabilities)? {
+                if let Some(replay) =
+                    read_receipt(db, request, &capabilities, requested_model.as_deref())?
+                {
                     return Ok(WriteReceipt::Replayed(replay));
                 }
                 require_recovered(db, request)?;
-                if let Some(model) = plan.model
-                    && (plan.provider.is_none()
-                        || read_selection(db, session_id)?.as_ref() != model.expected)
-                {
-                    return Err(StorageError::TurnConflict);
+                if let Some(explicit) = request.submission.model.as_ref() {
+                    if plan.model.is_none_or(|model| model.selected != explicit) {
+                        return Err(StorageError::TurnConflict);
+                    }
+                }
+                if let Some(model) = plan.model {
+                    if plan.provider.is_none() {
+                        return Err(StorageError::TurnConflict);
+                    }
+                    if requested_model.is_none() {
+                        let stored = read_selection(db, session_id)?;
+                        if stored.as_ref().map(|stored| &stored.model) != model.expected
+                            || stored.as_ref().map(|stored| stored.revision)
+                                != model.expected_revision
+                        {
+                            return Err(StorageError::TurnConflict);
+                        }
+                    }
                 }
                 let now =
                     db.query_row("SELECT strftime('%Y-%m-%dT%H:%M:%fZ', 'now')", [], |row| {
@@ -98,6 +115,21 @@ impl TurnAdmissionStore for SqliteStore {
                         })
                     })
                     .transpose()?;
+                let selection_source = if requested_model.is_some() {
+                    "sdk_override"
+                } else if plan.model.is_some_and(|model| model.expected.is_some()) {
+                    "session"
+                } else {
+                    "default"
+                };
+                let model_binding = plan.model.map(|model| {
+                    serde_json::json!({
+                        "selected": model.selected,
+                        "selection_revision": model.expected_revision,
+                        "source": selection_source,
+                    })
+                    .to_string()
+                });
                 let result = self.admit_in_transaction(
                     db,
                     MessageTurnAdmission {
@@ -121,19 +153,30 @@ impl TurnAdmissionStore for SqliteStore {
                     Some((stored_version(plan.version)?, &capabilities, promotion)),
                     plan.model_credential_scope,
                     provider,
+                    model_binding.as_deref(),
                 )?;
                 let AdmissionOutcome::Committed(queue_sequence) = result else {
                     return Err(StorageError::DuplicateIdempotency);
                 };
                 if let Some(model) = plan.model {
                     db.execute(
-                        "INSERT INTO turn_model_bindings(turn_id, provider_id, model_id)
-                         VALUES (?1, ?2, ?3)",
+                        "INSERT INTO turn_model_bindings(turn_id, provider_id, model_id,
+                             selection_revision, selection_source)
+                         VALUES (?1, ?2, ?3, ?4, ?5)",
                         params![
                             plan.turn_id,
                             model.selected.provider_id,
-                            model.selected.model_id
+                            model.selected.model_id,
+                            model.expected_revision,
+                            selection_source,
                         ],
+                    )?;
+                }
+                if let Some(model) = requested_model.as_deref() {
+                    db.execute(
+                        "UPDATE turn_admission_receipts SET requested_model_json = ?2
+                         WHERE queue_entry_id = ?1",
+                        params![queue_id, model],
                     )?;
                 }
                 Ok(WriteReceipt::Committed {
@@ -201,6 +244,7 @@ fn read_receipt(
     db: &Connection,
     request: TurnAdmissionRequest<'_>,
     capabilities: &str,
+    requested_model: Option<&str>,
 ) -> StorageResult<Option<TurnAdmissionReceipt>> {
     let submit = request.submission;
     let record = db
@@ -210,6 +254,7 @@ fn read_receipt(
                     COALESCE(r.admitted_version, 1),
                     CASE WHEN q.request_id = ?3 AND m.content_json IS ?4 AND t.branch_id = ?6
                          AND COALESCE(r.client_capabilities_json, '[]') = ?5
+                         AND r.requested_model_json IS ?7
                          AND (r.turn_id IS NULL OR r.turn_id = t.turn_id)
                          THEN 1 ELSE 0 END
              FROM queue_entries q
@@ -226,7 +271,8 @@ fn read_receipt(
                 submit.request_id.as_str(),
                 &submit.input,
                 capabilities,
-                request.branch_id
+                request.branch_id,
+                requested_model,
             ],
             |row| Ok((row.get::<_, Option<String>>(0)?, row.get(1)?,
                        row.get::<_, String>(2)?, row.get(3)?, row.get::<_, bool>(4)?)),
@@ -258,6 +304,18 @@ fn read_receipt(
 
 fn encode_capabilities(request: TurnAdmissionRequest<'_>) -> Result<String, TurnAdmissionError> {
     serde_json::to_string(&request.submission.client_capabilities)
+        .map_err(|error| TurnAdmissionError::Unavailable(Some(error.into())))
+}
+
+fn encode_requested_model(
+    request: TurnAdmissionRequest<'_>,
+) -> Result<Option<String>, TurnAdmissionError> {
+    request
+        .submission
+        .model
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()
         .map_err(|error| TurnAdmissionError::Unavailable(Some(error.into())))
 }
 

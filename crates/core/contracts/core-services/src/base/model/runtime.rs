@@ -5,12 +5,13 @@ use cordis_rs::Service;
 use core_contracts::{
     CallContext, ErrorCategory, KernelModelRequest, LegacyModelEventSink, ModelAdapter,
     ModelAdapterIdentity, ModelChunk, ModelChunkStream, ModelFailure, ModelProviderInfo, ModelRef,
-    ModelReply, ModelSelectionCatalog, ModelSelectionCommit, ModelSelectionError,
+    ModelReply, ModelRouteScope, ModelSelectionCatalog, ModelSelectionCommit, ModelSelectionError,
     TextProviderIdentity,
 };
 use futures_util::{StreamExt, stream};
+use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, btree_map::Entry},
+    collections::{BTreeMap, BTreeSet, btree_map::Entry},
     sync::{
         Arc, RwLock, Weak,
         atomic::{AtomicBool, Ordering},
@@ -30,6 +31,70 @@ pub type LegacyStreamProjector = for<'a> fn(
 struct RegistryState {
     active: bool,
     providers: BTreeMap<String, Arc<Registration>>,
+    scoped: BTreeMap<ModelRouteScope, ScopedRegistrations>,
+    deployment_default: DeploymentDefault,
+}
+
+enum DeploymentDefault {
+    Startup,
+    Published(Option<ModelRef>),
+}
+
+struct ScopedRegistrations {
+    providers: BTreeMap<String, Arc<Registration>>,
+    masks: BTreeSet<String>,
+    owner: Arc<()>,
+}
+
+impl RegistryState {
+    fn default_model<'a>(&'a self, startup: &'a ModelRef) -> Option<&'a ModelRef> {
+        match &self.deployment_default {
+            DeploymentDefault::Startup => Some(startup),
+            DeploymentDefault::Published(model) => model.as_ref(),
+        }
+    }
+
+    fn layers(&self, scope: &ModelRouteScope) -> [Option<&ScopedRegistrations>; 2] {
+        let user = scope.workspace_id.as_ref().and_then(|_| {
+            self.scoped
+                .get(&ModelRouteScope::new(&scope.owner_id, None))
+        });
+        [self.scoped.get(scope), user]
+    }
+
+    fn effective_provider(
+        &self,
+        scope: Option<&ModelRouteScope>,
+        provider_id: &str,
+    ) -> Option<&Arc<Registration>> {
+        if let Some(scope) = scope {
+            for snapshot in self.layers(scope).into_iter().flatten() {
+                if let Some(registration) = snapshot.providers.get(provider_id) {
+                    return Some(registration);
+                }
+                if snapshot.masks.contains(provider_id) {
+                    return None;
+                }
+            }
+        }
+        self.providers.get(provider_id)
+    }
+
+    fn effective_providers(
+        &self,
+        scope: Option<&ModelRouteScope>,
+    ) -> BTreeMap<String, Arc<Registration>> {
+        let mut providers = self.providers.clone();
+        if let Some(scope) = scope {
+            for snapshot in self.layers(scope).into_iter().rev().flatten() {
+                for provider in &snapshot.masks {
+                    providers.remove(provider);
+                }
+                providers.extend(snapshot.providers.clone());
+            }
+        }
+        providers
+    }
 }
 
 pub struct LlmRuntime {
@@ -71,6 +136,8 @@ impl LlmRuntime {
             registry: Arc::new(RwLock::new(RegistryState {
                 active: true,
                 providers,
+                scoped: BTreeMap::new(),
+                deployment_default: DeploymentDefault::Startup,
             })),
             legacy_projector: None,
         }
@@ -86,9 +153,27 @@ impl LlmRuntime {
         &self.default
     }
 
+    pub fn effective_default(&self) -> Option<ModelRef> {
+        let model = self
+            .registry
+            .read()
+            .ok()?
+            .default_model(&self.default)?
+            .clone();
+        self.route(None, &model).map(|_| model)
+    }
+
     pub fn providers(&self) -> Vec<ModelProviderInfo> {
+        self.providers_in(None)
+    }
+
+    pub fn providers_for(&self, scope: &ModelRouteScope) -> Vec<ModelProviderInfo> {
+        self.providers_in(Some(scope))
+    }
+
+    fn providers_in(&self, scope: Option<&ModelRouteScope>) -> Vec<ModelProviderInfo> {
         let entries: Vec<_> = match self.registry.read() {
-            Ok(registry) => registry.providers.values().cloned().collect(),
+            Ok(registry) => registry.effective_providers(scope).into_values().collect(),
             Err(_) => return Vec::new(),
         };
         entries
@@ -98,7 +183,58 @@ impl LlmRuntime {
     }
 
     pub fn resolve(&self, model: &ModelRef) -> Option<ModelProviderService> {
-        self.route(model).map(ModelProviderService::new)
+        self.route(None, model).map(ModelProviderService::new)
+    }
+
+    pub fn resolve_for(
+        &self,
+        scope: &ModelRouteScope,
+        model: &ModelRef,
+    ) -> Option<ModelProviderService> {
+        self.route(Some(scope), model)
+            .map(ModelProviderService::new)
+    }
+
+    pub fn default_for(&self, scope: &ModelRouteScope) -> Option<ModelRef> {
+        let registry = self.registry.read().ok()?;
+        let configured_default = registry.default_model(&self.default).cloned();
+        let scoped_ids: BTreeSet<_> = registry
+            .layers(scope)
+            .into_iter()
+            .flatten()
+            .flat_map(|snapshot| snapshot.providers.keys().cloned())
+            .collect();
+        let providers = registry.effective_providers(Some(scope));
+        drop(registry);
+        if let Some(default) = &configured_default
+            && providers
+                .get(&default.provider_id)
+                .and_then(|provider| provider.routes.get(&default.model_id))
+                .is_some_and(AdapterRoute::is_active)
+        {
+            return configured_default;
+        }
+        let providers: Vec<_> = providers
+            .values()
+            .filter_map(|entry| entry.available_models())
+            .collect();
+        // A trusted scoped configuration can provide its own default. Unrelated
+        // deployment providers must not silently substitute an unavailable default.
+        let mut scoped = providers
+            .iter()
+            .filter(|provider| scoped_ids.contains(&provider.id));
+        let provider = scoped
+            .clone()
+            .find(|provider| {
+                configured_default
+                    .as_ref()
+                    .is_some_and(|model| provider.id == model.provider_id)
+            })
+            .or_else(|| scoped.next())?;
+        Some(ModelRef {
+            provider_id: provider.id.clone(),
+            model_id: provider.default_model.clone(),
+        })
     }
 
     /// Resolve a historical binding that predates explicit model references.
@@ -107,16 +243,25 @@ impl LlmRuntime {
         &self,
         identity: &TextProviderIdentity,
     ) -> Option<ModelProviderService> {
-        let registrations: Vec<_> = self
-            .registry
-            .read()
-            .ok()?
-            .providers
-            .values()
-            .cloned()
-            .collect();
+        self.resolve_unique_approval_identity_in(None, identity)
+    }
+
+    pub fn resolve_unique_approval_identity_for(
+        &self,
+        scope: &ModelRouteScope,
+        identity: &TextProviderIdentity,
+    ) -> Option<ModelProviderService> {
+        self.resolve_unique_approval_identity_in(Some(scope), identity)
+    }
+
+    fn resolve_unique_approval_identity_in(
+        &self,
+        scope: Option<&ModelRouteScope>,
+        identity: &TextProviderIdentity,
+    ) -> Option<ModelProviderService> {
+        let registrations = self.registry.read().ok()?.effective_providers(scope);
         let mut matching = registrations
-            .iter()
+            .values()
             .flat_map(|entry| {
                 entry
                     .routes
@@ -134,15 +279,41 @@ impl LlmRuntime {
             provider_id: provider_id.clone(),
             model_id: model_id.clone(),
         };
-        Some(ModelProviderService::new(
-            self.project_route(&model, route.clone()),
-        ))
+        self.bound_route(scope, &model, route.clone())
+            .map(ModelProviderService::new)
     }
 
     pub fn prepare_call(&self, model: &ModelRef) -> Result<PreparedCall, ErrorCategory> {
-        self.route(model)
+        self.route(None, model)
             .ok_or(ErrorCategory::Unavailable)?
             .prepare_call()
+    }
+
+    pub fn prepare_call_for(
+        &self,
+        scope: &ModelRouteScope,
+        model: &ModelRef,
+    ) -> Result<PreparedCall, ErrorCategory> {
+        self.route(Some(scope), model)
+            .ok_or(ErrorCategory::Unavailable)?
+            .prepare_call()
+    }
+
+    /// Commit host admission while the selected route and identity are still published.
+    /// The closure must not reenter the runtime.
+    pub fn with_pinned_model<R>(
+        &self,
+        scope: Option<&ModelRouteScope>,
+        model: &ModelRef,
+        identity: &TextProviderIdentity,
+        commit: impl FnOnce() -> R,
+    ) -> Option<R> {
+        let route = self.route(scope, model)?;
+        if route.identity.approval.as_ref() != Some(identity) {
+            return None;
+        }
+        let registry = self.registry.read().ok()?;
+        registry.matches_route(scope, model, &route).then(commit)
     }
 
     /// Cordis 卸载后，持有旧服务引用的调用方也无法注册或准备新调用。
@@ -156,7 +327,13 @@ impl LlmRuntime {
             for registration in registry.providers.values() {
                 registration.lease.store(false, Ordering::Release);
             }
-            std::mem::take(&mut registry.providers)
+            for snapshot in registry.scoped.values() {
+                snapshot.retire();
+            }
+            (
+                std::mem::take(&mut registry.providers),
+                std::mem::take(&mut registry.scoped),
+            )
         };
         drop(retired);
     }
@@ -167,9 +344,19 @@ impl LlmRuntime {
         provider: ModelProviderInfo,
         adapters: BTreeMap<String, Arc<dyn ModelAdapter>>,
     ) -> Result<AdapterHandle, ErrorCategory> {
-        let registration = Arc::new(Registration::validated(provider, adapters)?);
-        let provider_id = registration.provider.id.clone();
-        let lease = registration.lease.clone();
+        self.register_adapters(vec![(provider, adapters)], &[])?
+            .pop()
+            .ok_or(ErrorCategory::Unavailable)
+    }
+
+    /// Publish a complete batch together. Compatibility routes may remain callable
+    /// by exact ID without being offered in the normal catalog.
+    pub fn register_adapters(
+        &self,
+        registrations: Vec<AdapterRegistration>,
+        unlisted_provider_ids: &[String],
+    ) -> Result<Vec<AdapterHandle>, ErrorCategory> {
+        let registrations = validated_registrations(None, registrations, unlisted_provider_ids)?;
         let mut registry = self
             .registry
             .write()
@@ -177,37 +364,211 @@ impl LlmRuntime {
         if !registry.active {
             return Err(ErrorCategory::Unavailable);
         }
-        match registry.providers.entry(provider_id.clone()) {
+        if registrations
+            .keys()
+            .any(|id| registry.providers.contains_key(id))
+        {
+            return Err(ErrorCategory::Conflict);
+        }
+        let handles = self.handles_for(&registrations);
+        registry.providers.extend(registrations);
+        Ok(handles)
+    }
+
+    /// Replace only the deployment registrations owned by the supplied handles.
+    /// Validation and conflict checks leave the current publication unchanged on failure.
+    pub fn replace_registered_adapters(
+        &self,
+        handles: &mut Vec<AdapterHandle>,
+        registrations: Vec<AdapterRegistration>,
+        unlisted_provider_ids: &[String],
+    ) -> Result<(), ErrorCategory> {
+        self.replace_deployment_adapters(handles, registrations, unlisted_provider_ids, None)
+    }
+
+    pub fn replace_registered_adapters_with_default(
+        &self,
+        handles: &mut Vec<AdapterHandle>,
+        registrations: Vec<AdapterRegistration>,
+        unlisted_provider_ids: &[String],
+        default: Option<ModelRef>,
+    ) -> Result<(), ErrorCategory> {
+        self.replace_deployment_adapters(
+            handles,
+            registrations,
+            unlisted_provider_ids,
+            Some(DeploymentDefault::Published(default)),
+        )
+    }
+
+    fn replace_deployment_adapters(
+        &self,
+        handles: &mut Vec<AdapterHandle>,
+        registrations: Vec<AdapterRegistration>,
+        unlisted_provider_ids: &[String],
+        default: Option<DeploymentDefault>,
+    ) -> Result<(), ErrorCategory> {
+        let mut registrations =
+            validated_registrations(None, registrations, unlisted_provider_ids)?;
+        if let Some(DeploymentDefault::Published(Some(model))) = &default
+            && !registrations
+                .get(&model.provider_id)
+                .is_some_and(|registration| registration.routes.contains_key(&model.model_id))
+        {
+            return Err(ErrorCategory::Validation);
+        }
+        let runtime = Arc::downgrade(&self.registry);
+        let owned: BTreeSet<_> = handles
+            .iter()
+            .map(|handle| handle.provider_id.as_str())
+            .collect();
+        let mut registry = self
+            .registry
+            .write()
+            .map_err(|_| ErrorCategory::Unavailable)?;
+        if !registry.active {
+            return Err(ErrorCategory::Unavailable);
+        }
+        if handles.iter().any(|handle| {
+            !Weak::ptr_eq(&runtime, &handle.registry)
+                || !registry
+                    .providers
+                    .get(&handle.provider_id)
+                    .is_some_and(|registration| Arc::ptr_eq(&registration.lease, &handle.lease))
+        }) || registrations
+            .keys()
+            .any(|id| registry.providers.contains_key(id) && !owned.contains(id.as_str()))
+        {
+            return Err(ErrorCategory::Conflict);
+        }
+
+        let mut replacements = Vec::with_capacity(registrations.len());
+        let mut retired = Vec::new();
+        let mut retired_handles = Vec::new();
+        for handle in std::mem::take(handles) {
+            if let Some(proposed) = registrations.get(&handle.provider_id)
+                && registry.providers[&handle.provider_id].equivalent_to(proposed)
+            {
+                retired.extend(registrations.remove(&handle.provider_id));
+                replacements.push(handle);
+            } else {
+                handle.lease.store(false, Ordering::Release);
+                retired.extend(registry.providers.remove(&handle.provider_id));
+                retired_handles.push(handle);
+            }
+        }
+        replacements.extend(self.handles_for(&registrations));
+        registry.providers.extend(registrations);
+        if let Some(default) = default {
+            registry.deployment_default = default;
+        }
+        *handles = replacements;
+        drop(registry);
+        drop(retired);
+        drop(retired_handles);
+        Ok(())
+    }
+
+    fn handles_for(
+        &self,
+        registrations: &BTreeMap<String, Arc<Registration>>,
+    ) -> Vec<AdapterHandle> {
+        registrations
+            .iter()
+            .map(|(provider_id, registration)| AdapterHandle {
+                registry: Arc::downgrade(&self.registry),
+                provider_id: provider_id.clone(),
+                lease: registration.lease.clone(),
+            })
+            .collect()
+    }
+
+    /// 发布完整的作用域视图。无可用适配器的项目接入仍可遮蔽同名低优先级接入。
+    pub fn register_scoped_adapters(
+        &self,
+        scope: &ModelRouteScope,
+        registrations: Vec<AdapterRegistration>,
+        shadowed_provider_ids: Vec<String>,
+    ) -> Result<ScopedAdapterHandle, ErrorCategory> {
+        self.register_scoped_adapters_with_visibility(
+            scope,
+            registrations,
+            shadowed_provider_ids,
+            &[],
+        )
+    }
+
+    pub fn register_scoped_adapters_with_visibility(
+        &self,
+        scope: &ModelRouteScope,
+        registrations: Vec<AdapterRegistration>,
+        shadowed_provider_ids: Vec<String>,
+        unlisted_provider_ids: &[String],
+    ) -> Result<ScopedAdapterHandle, ErrorCategory> {
+        if scope.owner_id.trim().is_empty()
+            || scope
+                .workspace_id
+                .as_ref()
+                .is_some_and(|id| id.trim().is_empty())
+        {
+            return Err(ErrorCategory::Validation);
+        }
+        let snapshot = ScopedRegistrations::new(
+            scope,
+            registrations,
+            shadowed_provider_ids,
+            unlisted_provider_ids,
+        )?;
+        let owner = snapshot.owner.clone();
+        let mut registry = self
+            .registry
+            .write()
+            .map_err(|_| ErrorCategory::Unavailable)?;
+        if !registry.active {
+            return Err(ErrorCategory::Unavailable);
+        }
+        match registry.scoped.entry(scope.clone()) {
             Entry::Vacant(entry) => {
-                entry.insert(registration);
+                entry.insert(snapshot);
             }
             Entry::Occupied(_) => return Err(ErrorCategory::Conflict),
         }
-        Ok(AdapterHandle {
+        Ok(ScopedAdapterHandle {
             registry: Arc::downgrade(&self.registry),
-            provider_id,
-            lease,
+            scope: scope.clone(),
+            owner,
         })
     }
 
-    fn route(&self, model: &ModelRef) -> Option<AdapterRoute> {
+    fn route(&self, scope: Option<&ModelRouteScope>, model: &ModelRef) -> Option<AdapterRoute> {
         let route = self
             .registry
             .read()
             .ok()?
-            .providers
-            .get(&model.provider_id)?
+            .effective_provider(scope, &model.provider_id)?
             .routes
             .get(&model.model_id)?
             .clone();
-        route.is_active().then(|| self.project_route(model, route))
+        self.bound_route(scope, model, route)
     }
 
-    fn project_route(&self, model: &ModelRef, mut route: AdapterRoute) -> AdapterRoute {
+    fn bound_route(
+        &self,
+        scope: Option<&ModelRouteScope>,
+        model: &ModelRef,
+        mut route: AdapterRoute,
+    ) -> Option<AdapterRoute> {
         route.legacy_projection = self
             .legacy_projector
             .map(|projector| (projector, model.clone()));
-        route
+        if let Some(scope) = scope {
+            route.scope_pin = Some(ScopePin {
+                registry: Arc::downgrade(&self.registry),
+                scope: scope.clone(),
+                provider_id: model.provider_id.clone(),
+            });
+        }
+        route.is_active().then_some(route)
     }
 }
 
@@ -216,8 +577,75 @@ impl ModelSelectionCatalog for LlmRuntime {
         self.default_model()
     }
 
+    fn deployment_default_snapshot(&self) -> Option<ModelRef> {
+        self.effective_default()
+    }
+
     fn is_available(&self, model: &ModelRef) -> bool {
-        self.route(model).is_some()
+        self.route(None, model).is_some()
+    }
+
+    fn deployment_default_for(&self, scope: &ModelRouteScope) -> Option<ModelRef> {
+        self.default_for(scope)
+    }
+
+    fn is_available_for(&self, scope: &ModelRouteScope, model: &ModelRef) -> bool {
+        self.route(Some(scope), model).is_some()
+    }
+
+    fn role_model(
+        &self,
+        scope: Option<&ModelRouteScope>,
+        preferred_provider: Option<&str>,
+        role: core_contracts::ModelRole,
+    ) -> Option<ModelRef> {
+        use core_contracts::ModelRole;
+        if role == ModelRole::Classifier {
+            return None;
+        }
+        let registrations = self.registry.read().ok()?.effective_providers(scope);
+        let candidates: Vec<_> = registrations
+            .iter()
+            .filter(|(_, registration)| !registration.unlisted)
+            .flat_map(|(provider, registration)| {
+                registration
+                    .provider
+                    .models
+                    .iter()
+                    .filter_map(move |model| {
+                        registration
+                            .routes
+                            .get(model)
+                            .filter(|route| route.is_active())
+                            .map(|route| (provider, model, route))
+                    })
+            })
+            .collect();
+        let find_role = |role| {
+            candidates
+                .iter()
+                .find(|(provider, _, route)| {
+                    Some(provider.as_str()) == preferred_provider && route.roles.contains(&role)
+                })
+                .or_else(|| {
+                    candidates
+                        .iter()
+                        .find(|(_, _, route)| route.roles.contains(&role))
+                })
+        };
+        let resolved = find_role(role)
+            .or_else(|| {
+                if matches!(role, ModelRole::Deep | ModelRole::Vl) {
+                    find_role(ModelRole::Main)
+                } else {
+                    None
+                }
+            })
+            .or_else(|| candidates.first())?;
+        Some(ModelRef {
+            provider_id: resolved.0.clone(),
+            model_id: resolved.1.clone(),
+        })
     }
 
     fn commit_if_available(
@@ -225,19 +653,53 @@ impl ModelSelectionCatalog for LlmRuntime {
         model: &ModelRef,
         commit: ModelSelectionCommit<'_>,
     ) -> Result<(), ModelSelectionError> {
+        self.commit_model_selection(None, model, commit)
+    }
+
+    fn commit_if_available_for(
+        &self,
+        scope: &ModelRouteScope,
+        model: &ModelRef,
+        commit: ModelSelectionCommit<'_>,
+    ) -> Result<(), ModelSelectionError> {
+        self.commit_model_selection(Some(scope), model, commit)
+    }
+}
+
+impl LlmRuntime {
+    fn commit_model_selection(
+        &self,
+        scope: Option<&ModelRouteScope>,
+        model: &ModelRef,
+        commit: ModelSelectionCommit<'_>,
+    ) -> Result<(), ModelSelectionError> {
         // Evaluate adapter readiness outside the registry lock. Once the write is
         // admitted, registry mutations wait until it is durably committed.
         let route = self
-            .route(model)
+            .route(scope, model)
             .ok_or(ModelSelectionError::ModelUnavailable)?;
-        let _registry = self
+        let registry = self
             .registry
             .read()
             .map_err(|_| ModelSelectionError::Unavailable)?;
-        if !route.accepts_new_calls() {
+        if !registry.matches_route(scope, model, &route) {
             return Err(ModelSelectionError::ModelUnavailable);
         }
         commit()
+    }
+}
+
+impl RegistryState {
+    fn matches_route(
+        &self,
+        scope: Option<&ModelRouteScope>,
+        model: &ModelRef,
+        route: &AdapterRoute,
+    ) -> bool {
+        route.accepts_new_calls()
+            && self
+                .effective_provider(scope, &model.provider_id)
+                .is_some_and(|entry| Arc::ptr_eq(&entry.lease, &route.lease))
     }
 }
 
@@ -251,6 +713,191 @@ impl Drop for LlmRuntime {
     }
 }
 
+pub type AdapterRegistration = (ModelProviderInfo, BTreeMap<String, Arc<dyn ModelAdapter>>);
+
+/// Owns a scoped publication under one plugin lifetime.
+pub struct ScopedAdapterHandle {
+    registry: Weak<ProviderRegistry>,
+    scope: ModelRouteScope,
+    owner: Arc<()>,
+}
+
+impl ScopedAdapterHandle {
+    /// Refresh one published provider without retiring its prepared calls.
+    /// Configuration replacement and discovery are separate publication paths.
+    pub fn update_catalog(
+        &self,
+        provider: ModelProviderInfo,
+        adapters: BTreeMap<String, Arc<dyn ModelAdapter>>,
+    ) -> Result<(), ErrorCategory> {
+        let provider_id = provider.id.clone();
+        let mut registration = Registration::validated(provider, adapters)?;
+        registration.bind_scope(&self.scope);
+        // Adapters may own other registration handles. Drop displaced adapters
+        // only after releasing the registry lock, including on validation failure.
+        let mut displaced = Vec::new();
+        let registry = self.registry.upgrade().ok_or(ErrorCategory::Unavailable)?;
+        let mut registry = registry.write().map_err(|_| ErrorCategory::Unavailable)?;
+        let snapshot = registry
+            .scoped
+            .get_mut(&self.scope)
+            .ok_or(ErrorCategory::Unavailable)?;
+        if !Arc::ptr_eq(&snapshot.owner, &self.owner) {
+            return Err(ErrorCategory::Conflict);
+        }
+        let previous = snapshot
+            .providers
+            .get_mut(&provider_id)
+            .ok_or(ErrorCategory::Unavailable)?;
+        if !previous.lease.load(Ordering::Acquire) {
+            return Err(ErrorCategory::Unavailable);
+        }
+        if previous.provider.default_model != registration.provider.default_model {
+            return Err(ErrorCategory::Conflict);
+        }
+        registration.refresh_from(previous, &mut displaced)?;
+        let retired = std::mem::replace(previous, Arc::new(registration));
+        drop(registry);
+        drop(retired);
+        Ok(())
+    }
+
+    /// Validate the entire replacement before any existing route can be retired.
+    pub fn replace(
+        &self,
+        registrations: Vec<AdapterRegistration>,
+        shadowed_provider_ids: Vec<String>,
+    ) -> Result<(), ErrorCategory> {
+        self.replace_with_visibility(registrations, shadowed_provider_ids, &[])
+    }
+
+    pub fn replace_with_visibility(
+        &self,
+        registrations: Vec<AdapterRegistration>,
+        shadowed_provider_ids: Vec<String>,
+        unlisted_provider_ids: &[String],
+    ) -> Result<(), ErrorCategory> {
+        let mut pending = ScopedRegistrations::new(
+            &self.scope,
+            registrations,
+            shadowed_provider_ids,
+            unlisted_provider_ids,
+        )?;
+        pending.owner = self.owner.clone();
+        let registry = self.registry.upgrade().ok_or(ErrorCategory::Unavailable)?;
+        let mut registry = registry.write().map_err(|_| ErrorCategory::Unavailable)?;
+        let previous = registry
+            .scoped
+            .get_mut(&self.scope)
+            .ok_or(ErrorCategory::Unavailable)?;
+        if !Arc::ptr_eq(&previous.owner, &self.owner) {
+            return Err(ErrorCategory::Conflict);
+        }
+        let mut superseded = Vec::new();
+        for (provider_id, proposed) in &mut pending.providers {
+            if previous
+                .providers
+                .get(provider_id)
+                .is_some_and(|current| current.equivalent_to(proposed))
+                && let Some(current) = previous.providers.remove(provider_id)
+            {
+                superseded.push(std::mem::replace(proposed, current));
+            }
+        }
+        previous.retire();
+        let retired = std::mem::replace(previous, pending);
+        drop(registry);
+        drop(retired);
+        drop(superseded);
+        Ok(())
+    }
+}
+
+impl Drop for ScopedAdapterHandle {
+    fn drop(&mut self) {
+        let removed = self.registry.upgrade().and_then(|registry| {
+            let mut registry = registry.write().unwrap_or_else(|error| error.into_inner());
+            let previous = registry.scoped.get(&self.scope)?;
+            if !Arc::ptr_eq(&previous.owner, &self.owner) {
+                return None;
+            }
+            previous.retire();
+            registry.scoped.remove(&self.scope)
+        });
+        drop(removed);
+    }
+}
+
+impl ScopedRegistrations {
+    fn new(
+        scope: &ModelRouteScope,
+        registrations: Vec<AdapterRegistration>,
+        shadowed_provider_ids: Vec<String>,
+        unlisted_provider_ids: &[String],
+    ) -> Result<Self, ErrorCategory> {
+        let providers = validated_registrations(Some(scope), registrations, unlisted_provider_ids)?;
+        let masks: BTreeSet<_> = shadowed_provider_ids.into_iter().collect();
+        if masks.iter().any(|id| id.trim().is_empty()) {
+            return Err(ErrorCategory::Validation);
+        }
+        Ok(Self {
+            providers,
+            masks,
+            owner: Arc::new(()),
+        })
+    }
+
+    fn retire(&self) {
+        for registration in self.providers.values() {
+            registration.lease.store(false, Ordering::Release);
+        }
+    }
+}
+
+fn validated_registrations(
+    scope: Option<&ModelRouteScope>,
+    registrations: Vec<AdapterRegistration>,
+    unlisted_provider_ids: &[String],
+) -> Result<BTreeMap<String, Arc<Registration>>, ErrorCategory> {
+    let mut providers = BTreeMap::new();
+    for (provider, adapters) in registrations {
+        let mut registration = Registration::validated(provider, adapters)?;
+        let provider_id = registration.provider.id.clone();
+        registration.unlisted = unlisted_provider_ids.contains(&provider_id);
+        if let Some(scope) = scope {
+            registration.bind_scope(scope);
+        }
+        if providers
+            .insert(provider_id, Arc::new(registration))
+            .is_some()
+        {
+            return Err(ErrorCategory::Conflict);
+        }
+    }
+    if unlisted_provider_ids
+        .iter()
+        .any(|id| !providers.contains_key(id))
+    {
+        return Err(ErrorCategory::Validation);
+    }
+    Ok(providers)
+}
+
+fn scoped_digest(scope: &ModelRouteScope, provider_id: &str, original: [u8; 32]) -> [u8; 32] {
+    let mut digest = Sha256::new();
+    digest.update(b"codeagent-model-scope-v1");
+    for part in [
+        &scope.owner_id,
+        scope.workspace_id.as_deref().unwrap_or(""),
+        provider_id,
+    ] {
+        digest.update((part.len() as u64).to_be_bytes());
+        digest.update(part.as_bytes());
+    }
+    digest.update(original);
+    digest.finalize().into()
+}
+
 /// 单一接入代次的拥有者。配置变更可原子替换该代次。
 pub struct AdapterHandle {
     registry: Weak<ProviderRegistry>,
@@ -259,6 +906,10 @@ pub struct AdapterHandle {
 }
 
 impl AdapterHandle {
+    pub fn provider_id(&self) -> &str {
+        &self.provider_id
+    }
+
     /// Refresh model discovery without retiring calls already prepared for this provider.
     pub fn update_catalog(
         &self,
@@ -280,22 +931,7 @@ impl AdapterHandle {
         if !Arc::ptr_eq(&previous.lease, &self.lease) || !self.lease.load(Ordering::Acquire) {
             return Err(ErrorCategory::Conflict);
         }
-        for (model, route) in &mut registration.routes {
-            if let Some(existing) = previous.routes.get(model) {
-                if existing.identity != route.identity {
-                    return Err(ErrorCategory::Conflict);
-                }
-                displaced.push(std::mem::replace(route, existing.clone()));
-            } else {
-                route.lease = self.lease.clone();
-            }
-        }
-        for (model, route) in &previous.routes {
-            if !registration.routes.contains_key(model) {
-                route.listed.store(false, Ordering::Release);
-            }
-        }
-        registration.lease = self.lease.clone();
+        registration.refresh_from(previous, &mut displaced)?;
         let retired = std::mem::replace(previous, Arc::new(registration));
         drop(registry);
         drop(retired);
@@ -310,7 +946,7 @@ impl AdapterHandle {
         if provider.id != self.provider_id {
             return Err(ErrorCategory::Validation);
         }
-        let registration = Arc::new(Registration::validated(provider, adapters)?);
+        let mut registration = Registration::validated(provider, adapters)?;
         let registry = self.registry.upgrade().ok_or(ErrorCategory::Unavailable)?;
         let mut registry = registry.write().map_err(|_| ErrorCategory::Unavailable)?;
         let previous = registry
@@ -320,6 +956,8 @@ impl AdapterHandle {
         if !Arc::ptr_eq(&previous.lease, &self.lease) || !self.lease.load(Ordering::Acquire) {
             return Err(ErrorCategory::Conflict);
         }
+        registration.unlisted = previous.unlisted;
+        let registration = Arc::new(registration);
         self.lease.store(false, Ordering::Release);
         self.lease = registration.lease.clone();
         let retired = std::mem::replace(previous, registration);
@@ -351,9 +989,66 @@ struct Registration {
     provider: ModelProviderInfo,
     routes: BTreeMap<String, AdapterRoute>,
     lease: Arc<AtomicBool>,
+    unlisted: bool,
 }
 
 impl Registration {
+    fn bind_scope(&mut self, scope: &ModelRouteScope) {
+        for route in self.routes.values_mut() {
+            for identity in [&mut route.identity.approval, &mut route.identity.text]
+                .into_iter()
+                .flatten()
+            {
+                identity.config_digest =
+                    scoped_digest(scope, &self.provider.id, identity.config_digest);
+            }
+        }
+    }
+
+    fn refresh_from(
+        &mut self,
+        previous: &Self,
+        displaced: &mut Vec<AdapterRoute>,
+    ) -> Result<(), ErrorCategory> {
+        for (model, route) in &mut self.routes {
+            if let Some(existing) = previous.routes.get(model) {
+                if existing.identity != route.identity
+                    || existing.revision != route.revision
+                    || existing.roles != route.roles
+                {
+                    return Err(ErrorCategory::Conflict);
+                }
+                displaced.push(std::mem::replace(route, existing.clone()));
+            } else {
+                route.lease = previous.lease.clone();
+            }
+        }
+        for (model, route) in &previous.routes {
+            if !self.routes.contains_key(model) {
+                route.listed.store(false, Ordering::Release);
+            }
+        }
+        self.lease = previous.lease.clone();
+        self.unlisted = previous.unlisted;
+        Ok(())
+    }
+
+    fn equivalent_to(&self, proposed: &Self) -> bool {
+        self.provider == proposed.provider
+            && self.unlisted == proposed.unlisted
+            && self.routes.len() == proposed.routes.len()
+            && self.routes.iter().all(|(model, current)| {
+                proposed.routes.get(model).is_some_and(|candidate| {
+                    candidate.identity == current.identity
+                        && candidate.roles == current.roles
+                        && (Arc::ptr_eq(&current.adapter, &candidate.adapter)
+                            || (current.revision.is_some()
+                                && current.identity.pins_dispatch_configuration
+                                && candidate.revision == current.revision))
+                })
+            })
+    }
+
     fn validated(
         mut provider: ModelProviderInfo,
         adapters: BTreeMap<String, Arc<dyn ModelAdapter>>,
@@ -365,7 +1060,16 @@ impl Registration {
         {
             return Err(ErrorCategory::Validation);
         }
-        provider.models = adapters.keys().cloned().collect();
+        let mut listed = BTreeSet::new();
+        provider
+            .models
+            .retain(|model| adapters.contains_key(model) && listed.insert(model.clone()));
+        provider.models.extend(
+            adapters
+                .keys()
+                .filter(|model| !listed.contains(*model))
+                .cloned(),
+        );
         let registration = Self::new(provider, adapters);
         if registration
             .routes
@@ -383,14 +1087,19 @@ impl Registration {
             .into_iter()
             .map(|(model, adapter)| {
                 let identity = adapter.identity();
+                let revision = adapter.publication_revision();
+                let roles = adapter.model_roles().to_vec();
                 (
                     model,
                     AdapterRoute {
                         adapter,
                         identity,
+                        revision,
+                        roles,
                         lease: lease.clone(),
                         listed: Arc::new(AtomicBool::new(true)),
                         legacy_projection: None,
+                        scope_pin: None,
                     },
                 )
             })
@@ -399,14 +1108,20 @@ impl Registration {
             provider,
             routes,
             lease,
+            unlisted: false,
         }
     }
 
     fn available_models(&self) -> Option<ModelProviderInfo> {
+        if self.unlisted {
+            return None;
+        }
         let mut provider = self.provider.clone();
-        provider
-            .models
-            .retain(|model| self.routes.get(model).is_some_and(AdapterRoute::is_active));
+        provider.models.retain(|model| {
+            self.routes
+                .get(model)
+                .is_some_and(|route| route.adapter.is_active())
+        });
         if !provider.models.contains(&provider.default_model) {
             provider.default_model = provider.models.first()?.clone();
         }
@@ -418,9 +1133,31 @@ impl Registration {
 struct AdapterRoute {
     adapter: Arc<dyn ModelAdapter>,
     identity: ModelAdapterIdentity,
+    revision: Option<[u8; 32]>,
+    roles: Vec<core_contracts::ModelRole>,
     lease: Arc<AtomicBool>,
     listed: Arc<AtomicBool>,
     legacy_projection: Option<(LegacyStreamProjector, ModelRef)>,
+    scope_pin: Option<ScopePin>,
+}
+
+#[derive(Clone)]
+struct ScopePin {
+    registry: Weak<ProviderRegistry>,
+    scope: ModelRouteScope,
+    provider_id: String,
+}
+
+impl ScopePin {
+    fn is_current(&self, lease: &Arc<AtomicBool>) -> bool {
+        self.registry.upgrade().is_some_and(|registry| {
+            registry.read().is_ok_and(|registry| {
+                registry
+                    .effective_provider(Some(&self.scope), &self.provider_id)
+                    .is_some_and(|registration| Arc::ptr_eq(&registration.lease, lease))
+            })
+        })
+    }
 }
 
 impl AdapterRoute {
@@ -446,7 +1183,10 @@ impl AdapterRoute {
 
     fn check_start(&self, context: &CallContext) -> Result<(), ErrorCategory> {
         // A prepared call retains its adapter across model discovery updates.
-        if !self.adapter.is_active() || !self.lease.load(Ordering::Acquire) {
+        if !self.adapter.is_active()
+            || !self.lease.load(Ordering::Acquire)
+            || !self.scope_is_current()
+        {
             return Err(ErrorCategory::Unavailable);
         }
         if context.is_cancelled() {
@@ -456,6 +1196,12 @@ impl AdapterRoute {
             return Err(ErrorCategory::Timeout);
         }
         Ok(())
+    }
+
+    fn scope_is_current(&self) -> bool {
+        self.scope_pin
+            .as_ref()
+            .is_none_or(|pin| pin.is_current(&self.lease))
     }
 }
 
@@ -482,13 +1228,15 @@ impl PreparedCall {
     fn stream_with<'a>(
         &'a mut self,
         request: KernelModelRequest<'a>,
-        context: CallContext,
+        mut context: CallContext,
         mode: ReplyMode,
     ) -> Result<ModelChunkStream<'a>, ErrorCategory> {
         if std::mem::replace(&mut self.dispatched, true) {
             return Err(ErrorCategory::Conflict);
         }
         self.route.check_start(&context)?;
+        let bound = self.route.clone();
+        context.set_model_route_check(move || bound.is_active());
         let route = &self.route;
         let projection = route
             .legacy_projection
@@ -544,7 +1292,7 @@ impl PreparedCall {
 
 impl ModelBackend for AdapterRoute {
     fn is_active(&self) -> bool {
-        self.adapter.is_active() && self.accepts_new_calls()
+        self.adapter.is_active() && self.accepts_new_calls() && self.scope_is_current()
     }
 
     fn preflight(

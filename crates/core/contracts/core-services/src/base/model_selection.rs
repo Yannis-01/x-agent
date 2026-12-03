@@ -1,6 +1,7 @@
 use cordis_rs::Service;
 use core_contracts::{
-    ModelRef, ModelSelectionBackend, ModelSelectionError, SessionModelChoice, TurnAdmissionScope,
+    ModelRef, ModelRole, ModelRouteScope, ModelSelectionBackend, ModelSelectionError,
+    SessionModelChoice, TurnAdmissionScope,
 };
 
 /// 供宿主选模、会话创建和 Turn 接纳共同消费的服务。
@@ -34,6 +35,23 @@ impl ModelSelectionBackend for ModelSelector {
         self.0.select_for_session(session_id, scope, model)
     }
 
+    fn restore_default(
+        &self,
+        session_id: &str,
+        scope: TurnAdmissionScope<'_>,
+    ) -> Result<ModelRef, ModelSelectionError> {
+        self.0.restore_default(session_id, scope)
+    }
+
+    fn resolve_role(
+        &self,
+        role: ModelRole,
+        session_id: Option<&str>,
+        scope: TurnAdmissionScope<'_>,
+    ) -> Result<ModelRef, ModelSelectionError> {
+        self.0.resolve_role(role, session_id, scope)
+    }
+
     fn default_preference(
         &self,
         scope: TurnAdmissionScope<'_>,
@@ -54,5 +72,13 @@ impl ModelSelectionBackend for ModelSelector {
         scope: TurnAdmissionScope<'_>,
     ) -> Result<ModelRef, ModelSelectionError> {
         self.0.initial_model(scope)
+    }
+
+    fn initial_model_for(
+        &self,
+        scope: TurnAdmissionScope<'_>,
+        routes: &ModelRouteScope,
+    ) -> Result<ModelRef, ModelSelectionError> {
+        self.0.initial_model_for(scope, routes)
     }
 }

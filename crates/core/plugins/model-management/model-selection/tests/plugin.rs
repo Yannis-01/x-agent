@@ -94,6 +94,19 @@ async fn manual_choice_and_personal_default_keep_separate_lifetimes() {
     selector
         .select_for_session("switched", OWNER, &alternative)
         .unwrap();
+    selector
+        .select_for_session("switched", OWNER, &alternative)
+        .unwrap();
+    let switched = store.read_events("switched", 0, 20).unwrap();
+    let switches: Vec<_> = switched
+        .iter()
+        .filter(|event| event.event_type == "ModelSwitched")
+        .collect();
+    assert_eq!(switches.len(), 1);
+    assert_eq!(
+        selector.current("switched", OWNER).unwrap().revision,
+        Some(2)
+    );
     assert_eq!(selector.default_preference(OWNER).unwrap(), None);
     selector.set_default(OWNER, Some(&alternative)).unwrap();
     assert_eq!(
@@ -107,9 +120,18 @@ async fn manual_choice_and_personal_default_keep_separate_lifetimes() {
     let initial = selector.initial_model(OWNER).unwrap();
     assert_eq!(initial, alternative);
     create_session(&store, "after", &initial);
+    create_session(&store, "restored", &default);
+    assert_eq!(
+        selector.restore_default("restored", OWNER).unwrap(),
+        alternative
+    );
     selector.set_default(OWNER, None).unwrap();
     assert_eq!(selector.current("after", OWNER).unwrap().model, alternative);
     assert_eq!(selector.initial_model(OWNER).unwrap(), default);
+    assert_eq!(
+        selector.restore_default("restored", OWNER).unwrap(),
+        default
+    );
     selector.set_default(OWNER, Some(&alternative)).unwrap();
     fiber.dispose().await.unwrap();
     assert_eq!(
@@ -142,6 +164,10 @@ async fn manual_choice_and_personal_default_keep_separate_lifetimes() {
         Some(alternative.clone())
     );
     assert_eq!(selector.initial_model(OWNER).unwrap(), default);
+    assert_eq!(
+        selector.restore_default("before", OWNER),
+        Err(ModelSelectionError::ModelUnavailable)
+    );
     assert_eq!(
         selector.set_default(OWNER, Some(&alternative)),
         Err(ModelSelectionError::ModelUnavailable)

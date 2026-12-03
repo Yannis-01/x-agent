@@ -917,6 +917,7 @@ dependencies = [
 name = "codeagent-plugin-model-custom"
 version = "0.1.0"
 dependencies = [
+ "async-stream",
  "codeagent-plugin-cac-llm",
  "codeagent-plugin-model-providers",
  "codeagent-plugin-session-management",
@@ -948,6 +949,7 @@ dependencies = [
  "futures-util",
  "http",
  "http-body-util",
+ "httpdate",
  "hyper",
  "hyper-rustls",
  "hyper-util",
@@ -1270,6 +1272,7 @@ dependencies = [
  "agent-runtime-activity",
  "async-trait",
  "axum",
+ "base64 0.22.1",
  "cli-framework",
  "cmdline-contracts",
  "cmdline-host",
@@ -1435,6 +1438,7 @@ dependencies = [
  "futures-util",
  "serde",
  "serde_json",
+ "sha2",
  "thiserror",
  "tokio",
  "tonic",

@@ -3,7 +3,8 @@
 use core_contracts::{
     CallContext, ErrorCategory, KernelModelProvider, KernelModelRequest, ModelAction, ModelAdapter,
     ModelAdapterIdentity, ModelChunk, ModelChunkStream, ModelProviderInfo, ModelRef, ModelReply,
-    ModelSelectionCatalog, ModelSelectionError, ModelUsage, TextProviderIdentity, TransientUpdate,
+    ModelRouteScope, ModelSelectionCatalog, ModelSelectionError, ModelUsage, TextProviderIdentity,
+    TransientUpdate,
 };
 use core_services::base::{AdapterHandle, LlmRuntime};
 use futures_util::{StreamExt, stream};
@@ -31,6 +32,10 @@ struct Fixture {
 }
 
 impl ModelAdapter for Fixture {
+    fn publication_revision(&self) -> Option<[u8; 32]> {
+        Some([self.config; 32])
+    }
+
     fn is_active(&self) -> bool {
         if let Some(readiness) = &self.readiness {
             readiness();
@@ -104,6 +109,83 @@ fn request() -> KernelModelRequest<'static> {
     }
 }
 
+struct RoleFixture {
+    adapter: Arc<dyn ModelAdapter>,
+    roles: Vec<core_contracts::ModelRole>,
+}
+
+impl ModelAdapter for RoleFixture {
+    fn identity(&self) -> ModelAdapterIdentity {
+        self.adapter.identity()
+    }
+
+    fn model_roles(&self) -> &[core_contracts::ModelRole] {
+        &self.roles
+    }
+
+    fn stream<'a>(
+        &'a self,
+        request: KernelModelRequest<'a>,
+        context: CallContext,
+    ) -> ModelChunkStream<'a> {
+        self.adapter.stream(request, context)
+    }
+}
+
+#[test]
+fn role_resolution_respects_scope_and_prefers_the_sessions_provider() {
+    use core_contracts::ModelRole::{Classifier, Deep, Main, Small, Vl};
+
+    let runtime = LlmRuntime::new(model(), vec![], BTreeMap::new());
+    let dispatches = Arc::new(AtomicUsize::new(0));
+    let fixture = adapters(1, &dispatches).remove("model").unwrap();
+    let role_adapter = |roles| {
+        Arc::new(RoleFixture {
+            adapter: fixture.clone(),
+            roles,
+        }) as Arc<dyn ModelAdapter>
+    };
+    let provider_registration = |id: &str, roles: Vec<core_contracts::ModelRole>| {
+        let main = format!("{id}-main");
+        let alternate = format!("{id}-alternate");
+        (
+            ModelProviderInfo {
+                id: id.into(),
+                name: id.into(),
+                models: vec![main.clone(), alternate.clone()],
+                default_model: main.clone(),
+            },
+            [
+                (main, role_adapter(vec![Main])),
+                (alternate, role_adapter(roles)),
+            ]
+            .into(),
+        )
+    };
+    let scope = ModelRouteScope::new("operator", Some("project".into()));
+    let foreign = ModelRouteScope::new("other-operator", Some("other-project".into()));
+    let _handle = runtime
+        .register_scoped_adapters(
+            &scope,
+            vec![
+                provider_registration("first", vec![Small]),
+                provider_registration("second", vec![Small, Deep]),
+            ],
+            vec![],
+        )
+        .unwrap();
+    let target = |role| {
+        runtime
+            .role_model(Some(&scope), Some("second"), role)
+            .unwrap()
+    };
+    assert_eq!(target(Small).model_id, "second-alternate");
+    assert_eq!(target(Deep).model_id, "second-alternate");
+    assert_eq!(target(Vl).model_id, "second-main");
+    assert!(runtime.role_model(Some(&scope), None, Classifier).is_none());
+    assert!(runtime.role_model(Some(&foreign), None, Small).is_none());
+}
+
 fn context() -> CallContext {
     CallContext::new(
         "request".into(),
@@ -118,6 +200,193 @@ fn run(test: impl std::future::Future<Output = ()>) {
         .build()
         .unwrap()
         .block_on(test);
+}
+
+#[test]
+fn scope_overlays_whole_providers_and_does_not_reuse_another_workspace_identity() {
+    run(async {
+        let runtime = LlmRuntime::new(model(), vec![], BTreeMap::new());
+        let sends = Arc::new(AtomicUsize::new(0));
+        let configuration = || vec![(provider(), adapters(1, &sends))];
+        let _global = runtime
+            .register_adapter(provider(), adapters(1, &sends))
+            .unwrap();
+        let first = ModelRouteScope::new("owner", Some("first".to_owned()));
+        let second = ModelRouteScope::new("owner", Some("second".to_owned()));
+        let foreign = ModelRouteScope::new("another-owner", Some("first".to_owned()));
+        let mut prepared_fallback = runtime.prepare_call_for(&first, &model()).unwrap();
+        let mut waiting = prepared_fallback.stream(request(), context()).unwrap();
+        let first_handle = runtime
+            .register_scoped_adapters(&first, configuration(), vec![])
+            .unwrap();
+        let _second = runtime
+            .register_scoped_adapters(&second, configuration(), vec![])
+            .unwrap();
+        assert!(matches!(
+            waiting.next().await,
+            Some(ModelChunk::Finish(Err(failure))) if failure.category == ErrorCategory::Unavailable
+        ));
+        assert_eq!(sends.load(Ordering::Relaxed), 0);
+        let first_identity = runtime
+            .resolve_for(&first, &model())
+            .unwrap()
+            .approval_provider_identity()
+            .unwrap();
+        let second_identity = runtime
+            .resolve_for(&second, &model())
+            .unwrap()
+            .approval_provider_identity()
+            .unwrap();
+        let foreign_identity = runtime
+            .resolve_for(&foreign, &model())
+            .unwrap()
+            .approval_provider_identity()
+            .unwrap();
+        assert_ne!(first_identity.config_digest, second_identity.config_digest);
+        assert_eq!(foreign_identity.config_digest, [1; 32]);
+        assert_eq!(
+            runtime.with_pinned_model(Some(&first), &model(), &second_identity, || true),
+            None
+        );
+        assert_eq!(
+            runtime.with_pinned_model(Some(&first), &model(), &first_identity, || true),
+            Some(true)
+        );
+        assert!(
+            runtime
+                .resolve_unique_approval_identity_for(&first, &second_identity)
+                .is_none()
+        );
+
+        let invalid = vec![(provider(), BTreeMap::new())];
+        assert_eq!(
+            first_handle.replace(invalid, vec![]),
+            Err(ErrorCategory::Validation)
+        );
+        assert!(runtime.resolve_for(&first, &model()).is_some());
+        first_handle
+            .replace(vec![], vec![model().provider_id])
+            .unwrap();
+        assert!(runtime.providers_for(&first).is_empty());
+        assert!(runtime.resolve_for(&first, &model()).is_none());
+        assert!(runtime.resolve_for(&second, &model()).is_some());
+
+        drop(first_handle);
+        assert_eq!(runtime.providers_for(&first), vec![provider()]);
+        assert!(runtime.resolve_for(&first, &model()).is_some());
+    });
+}
+
+#[test]
+fn batched_publication_rejects_partial_conflicts_and_keeps_legacy_out_of_candidates() {
+    let runtime = LlmRuntime::new(model(), vec![], BTreeMap::new());
+    let sends = Arc::new(AtomicUsize::new(0));
+    let _published = runtime
+        .register_adapter(provider(), adapters(1, &sends))
+        .unwrap();
+    let legacy = ModelProviderInfo {
+        id: "legacy".into(),
+        ..provider()
+    };
+    let legacy_model = ModelRef {
+        provider_id: legacy.id.clone(),
+        ..model()
+    };
+    let conflict = vec![
+        (legacy.clone(), adapters(2, &sends)),
+        (provider(), adapters(1, &sends)),
+    ];
+    assert!(matches!(
+        runtime.register_adapters(conflict, &[]),
+        Err(ErrorCategory::Conflict)
+    ));
+    assert!(runtime.resolve(&legacy_model).is_none());
+
+    let mut legacy_handles = runtime
+        .register_adapters(
+            vec![(legacy.clone(), adapters(2, &sends))],
+            &[legacy_model.provider_id.clone()],
+        )
+        .unwrap();
+    assert!(runtime.prepare_call(&legacy_model).is_ok());
+    assert_eq!(runtime.providers(), vec![provider()]);
+
+    let old = runtime.resolve(&legacy_model).unwrap();
+    assert_eq!(
+        runtime.replace_registered_adapters_with_default(
+            &mut legacy_handles,
+            vec![(provider(), adapters(3, &sends))],
+            &[],
+            Some(model()),
+        ),
+        Err(ErrorCategory::Conflict)
+    );
+    assert!(old.is_active());
+    assert_eq!(runtime.effective_default(), Some(model()));
+
+    let mut sorted = adapters(4, &sends);
+    sorted.insert("a-first-alphabetically".into(), sorted["model"].clone());
+    runtime
+        .replace_registered_adapters_with_default(
+            &mut legacy_handles,
+            vec![(legacy, sorted)],
+            &[],
+            Some(legacy_model.clone()),
+        )
+        .unwrap();
+    assert!(!old.is_active());
+    assert_eq!(runtime.effective_default(), Some(legacy_model.clone()));
+    assert_eq!(
+        runtime.providers()[1].models,
+        ["model", "a-first-alphabetically"]
+    );
+    let preserved = runtime.resolve(&legacy_model).unwrap();
+    let mut equivalent = adapters(4, &sends);
+    equivalent.insert("a-first-alphabetically".into(), equivalent["model"].clone());
+    runtime
+        .replace_registered_adapters_with_default(
+            &mut legacy_handles,
+            vec![(
+                ModelProviderInfo {
+                    id: legacy_model.provider_id.clone(),
+                    ..provider()
+                },
+                equivalent,
+            )],
+            &[],
+            Some(legacy_model.clone()),
+        )
+        .unwrap();
+    assert!(preserved.is_active());
+    runtime
+        .replace_registered_adapters_with_default(&mut legacy_handles, vec![], &[], None)
+        .unwrap();
+    assert!(runtime.resolve(&legacy_model).is_none());
+    assert!(runtime.resolve(&model()).is_some());
+    assert_eq!(runtime.effective_default(), None);
+}
+
+#[test]
+fn scoped_default_allows_project_only_configuration_without_replacing_an_unavailable_deployment_default()
+ {
+    let missing = ModelRef {
+        provider_id: "deployment".into(),
+        model_id: "default".into(),
+    };
+    let runtime = LlmRuntime::new(missing, vec![], BTreeMap::new());
+    let sends = Arc::new(AtomicUsize::new(0));
+    let _unrelated = runtime
+        .register_adapter(provider(), adapters(1, &sends))
+        .unwrap();
+    let local = ModelRouteScope::new("owner", None);
+    let project = ModelRouteScope::new("owner", Some("project".into()));
+    assert_eq!(runtime.default_for(&local), None);
+    assert_eq!(runtime.default_for(&project), None);
+    let _publication = runtime
+        .register_scoped_adapters(&project, vec![(provider(), adapters(2, &sends))], vec![])
+        .unwrap();
+    assert_eq!(runtime.default_for(&project), Some(model()));
+    assert_eq!(runtime.default_for(&local), None);
 }
 
 #[test]
@@ -192,6 +461,77 @@ fn discovery_update_keeps_prepared_calls_and_adds_new_models() {
             Err(ErrorCategory::Conflict)
         );
         assert!(runtime.resolve(&alternate).is_some());
+    });
+}
+
+#[test]
+fn scoped_discovery_preserves_prepared_calls_and_cannot_restore_overridden_routes() {
+    run(async {
+        let runtime = LlmRuntime::new(model(), vec![], BTreeMap::new());
+        let sends = Arc::new(AtomicUsize::new(0));
+        let scope = ModelRouteScope::new("owner", Some("project".into()));
+        let other_scope = ModelRouteScope::new("owner", Some("other".into()));
+        let _deployment = runtime
+            .register_adapter(provider(), adapters(1, &sends))
+            .unwrap();
+        let legacy = ModelProviderInfo {
+            id: "legacy".into(),
+            ..provider()
+        };
+        let handle = runtime
+            .register_scoped_adapters_with_visibility(
+                &scope,
+                vec![
+                    (provider(), adapters(2, &sends)),
+                    (legacy.clone(), adapters(3, &sends)),
+                ],
+                vec![model().provider_id],
+                &[legacy.id.clone()],
+            )
+            .unwrap();
+        let mut prepared = runtime.prepare_call_for(&scope, &model()).unwrap();
+        let extra = ModelRef {
+            model_id: "discovered".into(),
+            ..model()
+        };
+        let mut refreshed = adapters(2, &sends);
+        refreshed.insert(extra.model_id.clone(), refreshed["model"].clone());
+        let reordered = ModelProviderInfo {
+            models: vec![extra.model_id.clone(), "model".into()],
+            ..provider()
+        };
+
+        handle.update_catalog(reordered.clone(), refreshed).unwrap();
+        handle.update_catalog(legacy, adapters(3, &sends)).unwrap();
+        assert_eq!(runtime.providers_for(&scope), vec![reordered]);
+        assert!(runtime.resolve_for(&scope, &extra).is_some());
+        assert!(runtime.resolve_for(&other_scope, &extra).is_none());
+        assert_eq!(
+            prepared.complete(request(), context()).await.unwrap().usage,
+            USAGE
+        );
+        assert_eq!(
+            handle.update_catalog(provider(), adapters(1, &sends)),
+            Err(ErrorCategory::Conflict)
+        );
+
+        let mut delisted = runtime.prepare_call_for(&scope, &extra).unwrap();
+        handle
+            .update_catalog(provider(), adapters(2, &sends))
+            .unwrap();
+        assert!(runtime.resolve_for(&scope, &extra).is_none());
+        assert_eq!(
+            delisted.complete(request(), context()).await.unwrap().usage,
+            USAGE
+        );
+
+        handle.replace(vec![], vec![model().provider_id]).unwrap();
+        assert_eq!(
+            handle.update_catalog(provider(), adapters(2, &sends)),
+            Err(ErrorCategory::Unavailable)
+        );
+        assert!(runtime.resolve_for(&scope, &model()).is_none());
+        assert!(runtime.resolve_for(&other_scope, &model()).is_some());
     });
 }
 

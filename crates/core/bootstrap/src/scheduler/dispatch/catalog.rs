@@ -15,7 +15,9 @@ use codeagent_plugin_agent_runtime::{
     application::TurnSnapshot,
 };
 use codeagent_plugin_session_management::storage::{ApprovalRenewalReceipt, LinkedApprovalState};
-use core_contracts::{ErrorCategory, TextProviderIdentity, TurnProviderBinding};
+use core_contracts::{
+    ErrorCategory, ModelRouteScope, TextProviderIdentity, TurnAdmissionScope, TurnProviderBinding,
+};
 use core_services::base::{LlmRuntime, ModelProviderService};
 use tokio::sync::watch;
 
@@ -31,20 +33,32 @@ pub(in crate::scheduler) struct CatalogDispatch<'a, G> {
 }
 
 impl<G: KernelTextGateway> CatalogDispatch<'_, G> {
-    fn provider(&self, pin: Option<&TurnProviderBinding>) -> Option<ModelProviderService> {
+    fn provider(
+        &self,
+        scope: Option<&ModelRouteScope>,
+        pin: Option<&TurnProviderBinding>,
+    ) -> Option<ModelProviderService> {
         let pin = pin?;
         if let Some(model) = &pin.model {
-            let provider = self.catalog.resolve(model)?;
+            let provider = match scope {
+                Some(scope) => self.catalog.resolve_for(scope, model),
+                None => self.catalog.resolve(model),
+            }?;
             return matches_binding(&provider, pin).then_some(provider);
         }
         let mut config_digest = [0; 32];
         hex::decode_to_slice(&pin.config_digest, &mut config_digest).ok()?;
-        self.catalog
-            .resolve_unique_approval_identity(&TextProviderIdentity {
-                plugin_id: pin.plugin_id.clone().into(),
-                plugin_version: pin.plugin_version.clone().into(),
-                config_digest,
-            })
+        let identity = TextProviderIdentity {
+            plugin_id: pin.plugin_id.clone().into(),
+            plugin_version: pin.plugin_version.clone().into(),
+            config_digest,
+        };
+        match scope {
+            Some(scope) => self
+                .catalog
+                .resolve_unique_approval_identity_for(scope, &identity),
+            None => self.catalog.resolve_unique_approval_identity(&identity),
+        }
     }
 
     fn dispatch<'a, P: KernelModelProvider>(
@@ -69,7 +83,7 @@ impl<G: KernelTextGateway> DispatchRuntime for CatalogDispatch<'_, G> {
         &self,
         state: &ServerState,
         turn: &TurnSnapshot,
-        context: KernelContext,
+        mut context: KernelContext,
         approval: Option<LinkedApprovalState>,
         shutdown: watch::Receiver<bool>,
     ) -> Result<Option<TurnRunOutcome>, TurnRunnerError> {
@@ -82,7 +96,12 @@ impl<G: KernelTextGateway> DispatchRuntime for CatalogDispatch<'_, G> {
             return close_scheduled_approval(state, turn, context, disposition, key).await;
         }
         let pin = load_pin(state, turn).await?;
-        let Some(provider) = self.provider(pin.as_ref()) else {
+        let scope = load_route_scope(state, turn.session_id.as_str()).await?;
+        if let Some(scope) = &scope {
+            context.call.subject_id = scope.owner_id.as_str().into();
+            context.call.workspace_id = scope.workspace_id.as_deref().map(Into::into);
+        }
+        let Some(provider) = self.provider(scope.as_ref(), pin.as_ref()) else {
             if approval.is_none() {
                 return reject_scheduled(state, turn, &context, shutdown, ErrorCategory::Conflict)
                     .await;
@@ -107,9 +126,10 @@ impl<G: KernelTextGateway> DispatchRuntime for CatalogDispatch<'_, G> {
     ) -> Result<ApprovalRenewalReceipt, TurnRunnerError> {
         match super::renewal_binding(state, command).await? {
             super::RenewalBinding::Replay(receipt) => Ok(receipt),
-            super::RenewalBinding::Fresh(command, pin) => {
+            super::RenewalBinding::Fresh(command, pin, session_id) => {
+                let scope = load_route_scope(state, &session_id).await?;
                 let provider = self
-                    .provider(pin.as_ref())
+                    .provider(scope.as_ref(), pin.as_ref())
                     .ok_or(TurnRunnerError::PinnedRouteUnavailable)?;
                 self.dispatch(&provider, None)
                     .renew(state, command, limits, shutdown)
@@ -117,4 +137,22 @@ impl<G: KernelTextGateway> DispatchRuntime for CatalogDispatch<'_, G> {
             }
         }
     }
+}
+
+async fn load_route_scope(
+    state: &ServerState,
+    session_id: &str,
+) -> Result<Option<ModelRouteScope>, TurnRunnerError> {
+    let state = state.clone();
+    let session_id = session_id.to_owned();
+    tokio::task::spawn_blocking(move || {
+        crate::model_http::load_session_model_scope(
+            &state,
+            &session_id,
+            TurnAdmissionScope::Launcher,
+        )
+        .map_err(|_| TurnRunnerError::PinnedRouteUnavailable)
+    })
+    .await
+    .map_err(TurnRunnerError::Background)?
 }

@@ -7,7 +7,7 @@ use super::{
 use std::{
     fmt,
     sync::{Arc, OnceLock},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 /// 实时观测数据没有持久游标，也不参与调用结果或审计。
@@ -65,6 +65,18 @@ pub struct CallContext {
     pub idempotency_key: Option<IdempotencyKey>,
     transient_sink: Option<TransientSink>,
     model_call_metadata: CallMetadata,
+    model_route_check: Option<ModelRouteCheck>,
+    model_retry_after: Option<Arc<OnceLock<Duration>>>,
+    model_single_shot: bool,
+}
+
+#[derive(Clone)]
+struct ModelRouteCheck(Arc<dyn Fn() -> bool + Send + Sync>);
+
+impl fmt::Debug for ModelRouteCheck {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("ModelRouteCheck")
+    }
 }
 
 impl CallContext {
@@ -89,6 +101,9 @@ impl CallContext {
             idempotency_key: None,
             transient_sink: None,
             model_call_metadata: CallMetadata::default(),
+            model_route_check: None,
+            model_retry_after: None,
+            model_single_shot: false,
         }
     }
     pub fn is_cancelled(&self) -> bool {
@@ -101,6 +116,36 @@ impl CallContext {
 
     pub fn model_call_metadata(&self) -> &CallMetadata {
         &self.model_call_metadata
+    }
+
+    pub fn set_model_route_check(&mut self, check: impl Fn() -> bool + Send + Sync + 'static) {
+        self.model_route_check = Some(ModelRouteCheck(Arc::new(check)));
+    }
+
+    pub fn model_route_still_current(&self) -> bool {
+        self.model_route_check
+            .as_ref()
+            .is_some_and(|check| (check.0)())
+    }
+
+    pub fn capture_model_retry_after(&mut self) -> Arc<OnceLock<Duration>> {
+        let value = Arc::new(OnceLock::new());
+        self.model_retry_after = Some(value.clone());
+        value
+    }
+
+    pub fn report_model_retry_after(&self, wait: Duration) {
+        if let Some(value) = &self.model_retry_after {
+            let _ = value.set(wait);
+        }
+    }
+
+    pub fn enforce_model_single_shot(&mut self) {
+        self.model_single_shot = true;
+    }
+
+    pub fn model_single_shot(&self) -> bool {
+        self.model_single_shot
     }
 
     /// 应用只在持有已授权的 Turn 执行租约时绑定实时观察器。

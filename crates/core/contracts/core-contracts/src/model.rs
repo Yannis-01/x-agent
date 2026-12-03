@@ -11,6 +11,22 @@ pub struct ModelRef {
     pub model_id: String,
 }
 
+/// 由宿主认证并从持久会话或工作区派生的模型路由作用域。
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct ModelRouteScope {
+    pub owner_id: String,
+    pub workspace_id: Option<String>,
+}
+
+impl ModelRouteScope {
+    pub fn new(owner_id: impl Into<String>, workspace_id: Option<String>) -> Self {
+        Self {
+            owner_id: owner_id.into(),
+            workspace_id,
+        }
+    }
+}
+
 /// 目录中的可公开接入信息，由实际注册的模型路由生成。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ModelProviderInfo {
@@ -121,11 +137,13 @@ pub struct ModelReply {
     pub usage: ModelUsage,
 }
 
-/// 模型明确结束但无法产生动作时，可以携带校验后的实测用量。
+/// 归一后的调用失败，可携带上游实际状态与校验后的用量。
 #[derive(Debug)]
 pub struct ModelFailure {
     pub category: ErrorCategory,
     pub usage: Option<ModelUsage>,
+    detail: Option<ModelFailureDetail>,
+    upstream_status: Option<u16>,
 }
 
 impl From<ErrorCategory> for ModelFailure {
@@ -133,6 +151,160 @@ impl From<ErrorCategory> for ModelFailure {
         Self {
             category,
             usage: None,
+            detail: None,
+            upstream_status: None,
+        }
+    }
+}
+
+/// 模型域独有的失败语义。内核继续用既有 ErrorCategory 对失败分流。
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModelFailureDetail {
+    AuthExpired,
+    ContextWindowExceeded,
+    Network,
+    OutputLimitExceedsWindow,
+    Overloaded,
+    PolicyDenied,
+    Protocol,
+    QuotaExhausted,
+    RequestPayloadTooLarge,
+    Truncated,
+    Unknown,
+}
+
+impl ModelFailureDetail {
+    fn category(self) -> ErrorCategory {
+        match self {
+            Self::AuthExpired | Self::PolicyDenied => ErrorCategory::PermissionDenied,
+            Self::ContextWindowExceeded | Self::QuotaExhausted | Self::RequestPayloadTooLarge => {
+                ErrorCategory::ResourceExhausted
+            }
+            Self::OutputLimitExceedsWindow | Self::Protocol => ErrorCategory::Validation,
+            Self::Network | Self::Overloaded | Self::Truncated => ErrorCategory::Unavailable,
+            Self::Unknown => ErrorCategory::Internal,
+        }
+    }
+
+    fn public_code(self) -> &'static str {
+        match self {
+            Self::AuthExpired => "auth_expired",
+            Self::ContextWindowExceeded => "context_window_exceeded",
+            Self::Network => "network",
+            Self::OutputLimitExceedsWindow => "output_limit_exceeds_window",
+            Self::Overloaded => "overloaded",
+            Self::PolicyDenied => "policy_denied",
+            Self::Protocol => "protocol",
+            Self::QuotaExhausted => "quota_exhausted",
+            Self::RequestPayloadTooLarge => "request_payload_too_large",
+            Self::Truncated => "truncated",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// 对外失败可以直接序列化，内容只来自已登记的语义和实际 HTTP 状态。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct PublicModelError {
+    pub code: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<u16>,
+    pub message: &'static str,
+}
+
+impl ModelFailure {
+    pub fn from_detail(detail: ModelFailureDetail) -> Self {
+        Self {
+            detail: Some(detail),
+            ..Self::from(detail.category())
+        }
+    }
+
+    pub fn detail(&self) -> Option<ModelFailureDetail> {
+        self.detail
+            .filter(|detail| detail.category() == self.category)
+    }
+
+    pub fn with_usage(mut self, usage: Option<ModelUsage>) -> Self {
+        self.usage = usage;
+        self
+    }
+
+    pub fn with_upstream_status(mut self, status: u16) -> Self {
+        self.upstream_status = Some(status);
+        self
+    }
+
+    pub fn upstream_status(&self) -> Option<u16> {
+        self.upstream_status
+    }
+
+    pub fn public_code(&self) -> &'static str {
+        self.detail().map_or_else(
+            || match self.category {
+                ErrorCategory::Validation
+                | ErrorCategory::PermissionDenied
+                | ErrorCategory::Timeout
+                | ErrorCategory::Cancelled
+                | ErrorCategory::Unavailable
+                | ErrorCategory::NotFound
+                | ErrorCategory::RateLimited
+                | ErrorCategory::QueueFull
+                | ErrorCategory::ResourceExhausted => self.category.code(),
+                _ => "unknown",
+            },
+            ModelFailureDetail::public_code,
+        )
+    }
+
+    /// 历史宿主需要数字映射时的建议值，独立于上游实际状态。
+    pub fn public_http_status(&self) -> u16 {
+        match self.detail() {
+            Some(ModelFailureDetail::AuthExpired) => 401,
+            Some(
+                ModelFailureDetail::ContextWindowExceeded
+                | ModelFailureDetail::RequestPayloadTooLarge,
+            ) => 413,
+            Some(
+                ModelFailureDetail::Network
+                | ModelFailureDetail::Protocol
+                | ModelFailureDetail::Truncated,
+            ) => 502,
+            Some(ModelFailureDetail::Unknown) => 500,
+            _ if self.public_code() == "unknown" => 500,
+            _ => self.category.default_status(),
+        }
+    }
+
+    pub fn to_public_error(&self) -> PublicModelError {
+        let code = self.public_code();
+        let message = match code {
+            "validation" => "模型请求参数无效",
+            "policy_denied" => "模型调用被策略拒绝",
+            "permission_denied" => "模型服务拒绝访问",
+            "auth_expired" => "模型凭据已失效",
+            "timeout" => "模型调用超时",
+            "cancelled" => "模型调用已取消",
+            "unavailable" => "模型服务暂不可用",
+            "not_found" => "模型或端点不存在",
+            "rate_limited" => "请求过于频繁",
+            "queue_full" => "模型服务队列已满",
+            "quota_exhausted" => "模型配额已用尽",
+            "context_window_exceeded" => "模型上下文超限",
+            "output_limit_exceeds_window" => "模型输出上限超过剩余上下文",
+            "request_payload_too_large" => "请求体过大",
+            "resource_exhausted" => "模型资源上限已达到",
+            "network" => "连接模型服务失败",
+            "overloaded" => "模型服务暂时过载",
+            "truncated" => "模型响应流提前结束",
+            "protocol" => "模型响应不符合协议",
+            _ => "模型调用失败",
+        };
+        PublicModelError {
+            code,
+            status: self.upstream_status,
+            message,
         }
     }
 }
@@ -225,6 +397,17 @@ pub struct ModelAdapterIdentity {
 pub trait ModelAdapter: Send + Sync + 'static {
     fn identity(&self) -> ModelAdapterIdentity {
         ModelAdapterIdentity::default()
+    }
+
+    /// Internal equality token for deciding whether a published adapter can be reused.
+    /// This token is never persisted or emitted to telemetry.
+    fn publication_revision(&self) -> Option<[u8; 32]> {
+        None
+    }
+
+    /// Settings 槽位由接入在注册时附加，供社区旁路调用选模。
+    fn model_roles(&self) -> &[crate::ModelRole] {
+        &[]
     }
 
     fn is_active(&self) -> bool {

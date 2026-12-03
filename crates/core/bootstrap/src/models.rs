@@ -14,8 +14,8 @@ use codeagent_plugin_agent_runtime::application::{AppAccessError, AppService, Ap
 use codeagent_plugin_authorization_and_approval::gateway::CapabilityGateway;
 use codeagent_plugin_session_management::storage::{SqliteStore, StorageError};
 use core_contracts::{
-    EffectLedger, RuntimeApprovalStore, TurnAdmissionScope, TurnContextStore, TurnLifecycleStore,
-    VerifiedEventReader,
+    EffectLedger, ModelRouteScope, RuntimeApprovalStore, TurnAdmissionScope, TurnContextStore,
+    TurnLifecycleStore, VerifiedEventReader,
 };
 use core_services::base::ModelSelector;
 use sha2::{Digest, Sha256};
@@ -35,6 +35,11 @@ pub use http::*;
 mod tests;
 pub type SharedState = Arc<Mutex<AppState>>;
 type AdmissionProvider = dyn Fn() -> Option<codeagent_plugin_agent_runtime::agent_loop::TextProviderIdentity>
+    + Send
+    + Sync;
+pub(crate) type ModelSettingsLoader =
+    dyn Fn(&ModelRouteScope, &std::path::Path) -> io::Result<()> + Send + Sync;
+pub(crate) type ModelSettingsRefresh = dyn Fn(ModelRouteScope) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
     + Send
     + Sync;
 
@@ -108,6 +113,10 @@ pub struct ServerState {
     pub(crate) admission_provider: Option<Arc<AdmissionProvider>>,
     model_catalog: Option<Arc<core_services::base::LlmRuntime>>,
     pub(crate) active_custom_models: Option<Arc<codeagent_plugin_model_custom::CustomModels>>,
+    pub(crate) model_settings_loader: Option<Arc<ModelSettingsLoader>>,
+    pub(crate) model_settings_refresh: Option<Arc<ModelSettingsRefresh>>,
+    pub(crate) model_provider_management:
+        Option<Arc<crate::model_provider_http::ProviderManagement>>,
     model_selector: Option<Arc<ModelSelector>>,
     pub(crate) maintenance_dispatch: Option<crate::scheduler::MaintenanceDispatch>,
 }
@@ -150,6 +159,9 @@ impl ServerState {
             admission_provider: None,
             model_catalog: None,
             active_custom_models: None,
+            model_settings_loader: None,
+            model_settings_refresh: None,
+            model_provider_management: None,
             model_selector: None,
             maintenance_dispatch: None,
         }
@@ -494,10 +506,28 @@ impl ServerState {
         codeagent_plugin_agent_runtime::application::TurnSnapshot,
         crate::TurnPersistenceError,
     > {
+        self.persist_turn_state_with_model_error(turn_id, state_version, next, None)
+    }
+
+    pub(crate) fn persist_turn_state_with_model_error(
+        &self,
+        turn_id: &core_contracts::TurnId,
+        state_version: i64,
+        next: core_contracts::TurnState,
+        model_error: Option<core_contracts::PublicModelError>,
+    ) -> Result<
+        codeagent_plugin_agent_runtime::application::TurnSnapshot,
+        crate::TurnPersistenceError,
+    > {
         self.lock_app()
             .map_err(|_| StorageError::Recovery("application coordinator unavailable".into()))?
             .transition_turn_with(turn_id, state_version, next, |transition, promotion| {
-                crate::persistence::persist_runtime_turn_state(self, transition, promotion)
+                crate::persistence::persist_runtime_turn_state(
+                    self,
+                    transition,
+                    promotion,
+                    model_error,
+                )
             })
     }
 

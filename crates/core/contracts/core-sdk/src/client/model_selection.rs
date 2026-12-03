@@ -48,6 +48,39 @@ impl Client {
         session: &SessionId,
         model: &ModelRef,
     ) -> Result<ModelRef, ClientError> {
+        let saved = self
+            .write_session_model(
+                session,
+                SessionModelSelection::Fixed {
+                    model: ModelReference {
+                        provider_id: model.provider_id.clone(),
+                        model_id: model.model_id.clone(),
+                    },
+                },
+            )
+            .await?;
+        if &saved != model {
+            return Err(ClientError::Protocol(
+                "session model selection receipt does not match the command",
+            ));
+        }
+        Ok(saved)
+    }
+
+    /// 恢复会话至当前个人默认；未配置时使用该会话可用的部署默认。
+    pub async fn restore_session_default_model(
+        &self,
+        session: &SessionId,
+    ) -> Result<ModelRef, ClientError> {
+        self.write_session_model(session, SessionModelSelection::Default)
+            .await
+    }
+
+    async fn write_session_model(
+        &self,
+        session: &SessionId,
+        selection: SessionModelSelection,
+    ) -> Result<ModelRef, ClientError> {
         if matches!(session.as_str(), "." | "..") {
             return Err(ClientError::Protocol("invalid Session ID"));
         }
@@ -57,25 +90,12 @@ impl Client {
             .json(
                 Method::PUT,
                 &path,
-                Some(json!(SelectSessionModelRequest {
-                    selection: SessionModelSelection::Fixed {
-                        model: ModelReference {
-                            provider_id: model.provider_id.clone(),
-                            model_id: model.model_id.clone(),
-                        },
-                    },
-                })),
+                Some(json!(SelectSessionModelRequest { selection })),
             )
             .await?;
-        let saved = ModelRef {
+        Ok(ModelRef {
             provider_id: reply.model_selection.provider_id,
             model_id: reply.model_selection.model_id,
-        };
-        if &saved != model {
-            return Err(ClientError::Protocol(
-                "session model selection receipt does not match the command",
-            ));
-        }
-        Ok(saved)
+        })
     }
 }

@@ -20,6 +20,7 @@ pub struct SelectSessionModelRequest {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SessionModelSelection {
     Fixed { model: ModelReference },
+    Default,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -55,5 +56,10 @@ pub struct ProviderConfigProvider {
     pub models: BTreeMap<String, ProviderConfigModel>,
 }
 
-#[derive(Deserialize, Serialize)]
-pub struct ProviderConfigModel {}
+#[derive(Default, Deserialize, Serialize)]
+pub struct ProviderConfigModel {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disabled_reason: Option<String>,
+}

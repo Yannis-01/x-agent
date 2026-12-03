@@ -40,6 +40,10 @@ struct ToolInput<T> {
 }
 
 impl WireCall {
+    pub(super) fn arguments(&self) -> &str {
+        &self.function.arguments
+    }
+
     pub(super) fn from_fragments(
         id: String,
         kind: String,

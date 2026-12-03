@@ -139,10 +139,9 @@ impl KernelModelProvider for BilledModel {
             ..ModelUsage::default()
         };
         if self.reject {
-            return Err(ModelFailure {
-                category: ErrorCategory::ResourceExhausted,
-                usage: Some(usage),
-            });
+            return Err(
+                ModelFailure::from(ErrorCategory::ResourceExhausted).with_usage(Some(usage))
+            );
         }
         Ok(ModelReply {
             action: ModelAction::Final("charged".into()),

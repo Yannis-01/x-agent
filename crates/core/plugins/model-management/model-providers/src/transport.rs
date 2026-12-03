@@ -3,7 +3,7 @@
 use bytes::Bytes;
 use core_contracts::{CallContext, ErrorCategory};
 use core_contracts::{ModelFailure, ModelReply, TextOperation};
-use http::{HeaderValue, Response, StatusCode, header};
+use http::{HeaderValue, Response, header};
 use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
 use hyper::{
     Request,
@@ -22,15 +22,15 @@ use tokio::net::TcpStream;
 const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 const CANCELLATION_POLL: Duration = Duration::from_millis(10);
 
-pub(super) async fn within_call<T>(
+pub(super) async fn within_call<T, E: From<ErrorCategory>>(
     context: &CallContext,
-    operation: impl Future<Output = Result<T, ErrorCategory>>,
-) -> Result<T, ErrorCategory> {
+    operation: impl Future<Output = Result<T, E>>,
+) -> Result<T, E> {
     if context.is_cancelled() {
-        return Err(ErrorCategory::Cancelled);
+        return Err(ErrorCategory::Cancelled.into());
     }
     if Instant::now() >= context.deadline {
-        return Err(ErrorCategory::Timeout);
+        return Err(ErrorCategory::Timeout.into());
     }
     let wait_for_cancel = async {
         while !context.is_cancelled() {
@@ -39,9 +39,9 @@ pub(super) async fn within_call<T>(
     };
     tokio::select! {
         biased;
-        _ = wait_for_cancel => Err(ErrorCategory::Cancelled),
+        _ = wait_for_cancel => Err(ErrorCategory::Cancelled.into()),
         result = tokio::time::timeout_at(tokio::time::Instant::from_std(context.deadline), operation) => {
-            result.map_err(|_| ErrorCategory::Timeout)?
+            result.map_err(|_| E::from(ErrorCategory::Timeout))?
         }
     }
 }
@@ -127,7 +127,9 @@ pub(super) fn checked_body(
     response: Response<Incoming>,
     accept: &str,
 ) -> Result<Limited<Incoming>, ErrorCategory> {
-    check_status(response.status())?;
+    if let Some(category) = super::protocol::status_failure(response.status()) {
+        return Err(category);
+    }
     if accept == "text/event-stream" {
         let mut types = response.headers().get_all(header::CONTENT_TYPE).iter();
         let matches = types.next().is_some_and(|value| {
@@ -155,20 +157,4 @@ pub(crate) fn body_error(error: Box<dyn Error + Send + Sync>) -> ErrorCategory {
     } else {
         ErrorCategory::Unavailable
     }
-}
-
-fn check_status(status: StatusCode) -> Result<(), ErrorCategory> {
-    if status.is_success() {
-        return Ok(());
-    }
-    // 固定错误类别。不解析错误页，3xx 不访问重定向目标。
-    Err(match status {
-        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => ErrorCategory::PermissionDenied,
-        StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY => ErrorCategory::Validation,
-        StatusCode::NOT_FOUND => ErrorCategory::NotFound,
-        StatusCode::REQUEST_TIMEOUT | StatusCode::GATEWAY_TIMEOUT => ErrorCategory::Timeout,
-        StatusCode::PAYLOAD_TOO_LARGE => ErrorCategory::ResourceExhausted,
-        StatusCode::TOO_MANY_REQUESTS => ErrorCategory::RateLimited,
-        _ => ErrorCategory::Unavailable,
-    })
 }

@@ -117,10 +117,7 @@ fn model_scope(state: &ServerState) -> Option<String> {
 }
 
 fn kernel_error(category: ErrorCategory) -> KernelRunError {
-    KernelRunError {
-        category,
-        usage: KernelUsage::default(),
-    }
+    KernelRunError::new(category, KernelUsage::default())
 }
 
 fn verification_error(error: TurnProviderVerificationError) -> KernelRunError {

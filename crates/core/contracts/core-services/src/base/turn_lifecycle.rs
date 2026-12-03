@@ -1,6 +1,6 @@
 use core_contracts::{
-    DurableTurnTransition, TurnControlCommand, TurnControlReceipt, TurnLifecycleError,
-    TurnLifecycleStore,
+    DurableTurnTransition, PublicModelError, TurnControlCommand, TurnControlReceipt,
+    TurnLifecycleError, TurnLifecycleStore,
 };
 
 use std::sync::Arc;
@@ -55,5 +55,13 @@ impl TurnLifecycleStore for TurnLifecycleService {
         promotion: Option<DurableTurnTransition<'_>>,
     ) -> Result<(), TurnLifecycleError> {
         self.0.commit_runtime_transition(transition, promotion)
+    }
+    fn commit_model_failure(
+        &self,
+        transition: DurableTurnTransition<'_>,
+        promotion: Option<DurableTurnTransition<'_>>,
+        error: PublicModelError,
+    ) -> Result<(), TurnLifecycleError> {
+        self.0.commit_model_failure(transition, promotion, error)
     }
 }

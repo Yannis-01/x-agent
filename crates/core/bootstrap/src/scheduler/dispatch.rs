@@ -75,7 +75,7 @@ fn read_dispatch_binding(
 
 enum RenewalBinding {
     Replay(ApprovalRenewalReceipt),
-    Fresh(Renewal, Option<TurnProviderBinding>),
+    Fresh(Renewal, Option<TurnProviderBinding>, String),
 }
 
 async fn renewal_binding(
@@ -104,7 +104,11 @@ async fn renewal_binding(
                 expected_state_version: request.suspended_version,
             },
         )?;
-        Ok(RenewalBinding::Fresh(command, pinned))
+        Ok(RenewalBinding::Fresh(
+            command,
+            pinned,
+            checkpoint.session_id,
+        ))
     })
     .await
     .map_err(TurnRunnerError::Background)?

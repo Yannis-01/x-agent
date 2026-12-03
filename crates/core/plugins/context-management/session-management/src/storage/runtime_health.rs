@@ -120,6 +120,7 @@ pub(super) fn validate_critical_schema(connection: &Connection) -> StorageResult
               ('operator_maintenance_state','table','operator_maintenance_state'),
               ('operator_maintenance_commands','table','operator_maintenance_commands'),
               ('session_model_selections','table','session_model_selections'),
+              ('session_model_switch_history','table','session_model_switch_history'),
               ('turn_model_bindings','table','turn_model_bindings'),
               ('personal_default_models','table','personal_default_models')
          )

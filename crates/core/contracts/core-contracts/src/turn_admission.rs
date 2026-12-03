@@ -44,6 +44,8 @@ pub struct AdmissionModel<'a> {
     pub selected: &'a ModelRef,
     /// 解析时读取的显式会话选择，由存储在同一写事务内复核。
     pub expected: Option<&'a ModelRef>,
+    /// ABA-safe selection revision, absent for sessions without an explicit selection.
+    pub expected_revision: Option<i64>,
 }
 
 pub struct TurnAdmissionPlan<'a> {
@@ -98,7 +100,7 @@ pub trait TurnAdmissionStore: Send + Sync {
         Ok(())
     }
 
-    /// 在同一读快照先核对 Session 归属，再按请求标识、分支、输入和客户端能力读取原始回执。
+    /// 在同一读快照核对归属，再按请求标识、分支、输入、客户端能力和单次选模读取原始回执。
     fn inspect_admission(
         &self,
         request: TurnAdmissionRequest<'_>,

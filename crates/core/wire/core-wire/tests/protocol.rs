@@ -1,4 +1,7 @@
-use core_wire::{CreateSessionRequest, ErrorResponse, EventEnvelope, SubmitTurnRequest};
+use core_wire::{
+    CreateSessionRequest, ErrorResponse, EventEnvelope, SelectSessionModelRequest,
+    SessionModelSelection, SubmitTurnRequest,
+};
 use serde_json::{Value, json};
 
 #[test]
@@ -16,6 +19,25 @@ fn commands_omit_absent_fields_and_reject_unknown_inputs() {
         }))
         .is_err()
     );
+}
+
+#[test]
+fn a_turn_omits_its_model_until_explicitly_selected() {
+    let mut request = json!({"request_id":"r", "idempotency_key":"k", "input":"hello"});
+    let command: SubmitTurnRequest = serde_json::from_value(request.clone()).unwrap();
+    assert!(
+        serde_json::to_value(command)
+            .unwrap()
+            .get("model")
+            .is_none()
+    );
+    let model = json!({"provider_id":"gateway", "model_id":"vendor/chat"});
+    request["model"] = model.clone();
+    let command: SubmitTurnRequest = serde_json::from_value(request).unwrap();
+    assert_eq!(serde_json::to_value(command).unwrap()["model"], model);
+    let restore: SelectSessionModelRequest =
+        serde_json::from_value(json!({"selection":{"kind":"default"}})).unwrap();
+    assert!(matches!(restore.selection, SessionModelSelection::Default));
 }
 
 #[test]

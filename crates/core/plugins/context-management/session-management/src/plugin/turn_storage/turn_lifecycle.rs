@@ -1,6 +1,6 @@
 use core_contracts::{
-    DurableTurnTransition, TurnControlCommand, TurnControlReceipt, TurnLifecycleError,
-    TurnLifecycleErrorKind, TurnLifecycleStore,
+    DurableTurnTransition, PublicModelError, TurnControlCommand, TurnControlReceipt,
+    TurnLifecycleError, TurnLifecycleErrorKind, TurnLifecycleStore,
 };
 
 use core_services::base::TurnLifecycleService;
@@ -70,6 +70,16 @@ impl TurnLifecycleStore for ManagedTurnLifecycle {
     ) -> Result<(), TurnLifecycleError> {
         self.backend()?
             .commit_runtime_transition(transition, promotion)
+    }
+
+    fn commit_model_failure(
+        &self,
+        transition: DurableTurnTransition<'_>,
+        promotion: Option<DurableTurnTransition<'_>>,
+        error: PublicModelError,
+    ) -> Result<(), TurnLifecycleError> {
+        self.backend()?
+            .commit_model_failure(transition, promotion, error)
     }
 }
 

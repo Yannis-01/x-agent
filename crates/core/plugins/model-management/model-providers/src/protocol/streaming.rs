@@ -1,23 +1,57 @@
 //! Chat Completions SSE 只在终止标记和用量回执齐全后产生最终动作。
 
-use super::{Usage, finalize, tools::WireCall};
+use super::{EmbeddedError, Usage, embedded_failure, finalize, protocol_failure, tools::WireCall};
 use bytes::Bytes;
 use core_contracts::{
     CallContext, ErrorCategory, ModelAction, ModelChunk, ModelChunkStream, ModelContentBlock,
-    ModelFailure, ModelReply, ModelStreamHeader, TextOperation,
+    ModelFailure, ModelFailureDetail, ModelReply, ModelStreamHeader, TextOperation,
 };
 use core_services::base::text_tool_name;
 use futures_util::{StreamExt, stream};
 use http_body_util::{BodyExt, Limited};
 use hyper::body::{Body, Incoming};
 use serde::{Deserialize, de::IgnoredAny};
-use std::{error::Error, time::Instant};
+use std::{
+    error::Error,
+    time::{Duration, Instant},
+};
+use tokio::time::Instant as TokioInstant;
 
 mod sse;
 
 const MAX_TOOL_ARGUMENT_BYTES: usize = 512 * 1024;
 const MAX_MODEL_TEXT_BYTES: usize = 1024 * 1024;
 const CONTENT_BLOCK_INDEX: u32 = 0;
+const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(480);
+
+#[derive(Clone, Copy)]
+pub(crate) struct SseTimers {
+    pub(crate) first_content: TokioInstant,
+    read_idle: Duration,
+}
+
+impl SseTimers {
+    pub(crate) fn start() -> Self {
+        Self {
+            first_content: TokioInstant::now() + STREAM_IDLE_TIMEOUT,
+            read_idle: STREAM_IDLE_TIMEOUT,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_intervals(first_content: Duration, read_idle: Duration) -> Self {
+        Self {
+            first_content: TokioInstant::now() + first_content,
+            read_idle,
+        }
+    }
+}
+
+/// The codec decides which decoded events contain actual model content.
+pub(super) struct SseEvent<T> {
+    pub(super) value: Option<T>,
+    pub(super) has_content: bool,
+}
 
 #[derive(Deserialize)]
 struct Chunk {
@@ -26,7 +60,7 @@ struct Chunk {
     #[serde(default)]
     choices: Vec<Choice>,
     usage: Option<Usage>,
-    error: Option<IgnoredAny>,
+    error: Option<EmbeddedError>,
 }
 
 #[derive(Deserialize)]
@@ -77,14 +111,107 @@ struct Completion {
 }
 
 struct StreamingCompletion<'a, B> {
-    body: B,
-    unread: Bytes,
-    decoder: sse::Decoder,
+    body: SseBody<B>,
     completion: Completion,
     pending_text: Option<String>,
     enabled_tools: &'a [TextOperation],
     context: CallContext,
     usage_mode: UsageMode,
+}
+
+/// Protocol-independent SSE framing under the call's cancellation and deadline.
+pub(super) struct SseBody<B> {
+    body: B,
+    unread: Bytes,
+    decoder: sse::Decoder,
+    first_content: Option<TokioInstant>,
+    last_frame: TokioInstant,
+    read_idle: Duration,
+}
+
+impl<B> SseBody<B>
+where
+    B: Body<Data = Bytes> + Unpin,
+    B::Error: Into<Box<dyn Error + Send + Sync>>,
+{
+    pub(super) fn new(body: B, timers: SseTimers) -> Self {
+        Self {
+            body,
+            unread: Bytes::new(),
+            decoder: sse::Decoder::default(),
+            first_content: Some(timers.first_content),
+            last_frame: TokioInstant::now(),
+            read_idle: timers.read_idle,
+        }
+    }
+
+    pub(super) async fn next<T>(
+        &mut self,
+        context: &CallContext,
+        mut receive: impl FnMut(&[u8], bool) -> Result<SseEvent<T>, ModelFailure>,
+    ) -> Result<Option<T>, ModelFailure> {
+        loop {
+            check_active(context)?;
+            if self
+                .first_content
+                .is_some_and(|deadline| TokioInstant::now() >= deadline)
+            {
+                return Err(ErrorCategory::Timeout.into());
+            }
+            let decoded = self
+                .decoder
+                .next(&mut self.unread, |bytes, error_event| {
+                    Ok(receive(bytes, error_event))
+                })
+                .map_err(protocol_failure)?;
+            if let Some(event) = decoded.transpose()? {
+                if event.has_content {
+                    self.first_content = None;
+                }
+                if let Some(value) = event.value {
+                    return Ok(Some(value));
+                }
+            }
+            if !self.unread.is_empty() {
+                continue;
+            }
+            let idle = self.last_frame + self.read_idle;
+            let deadline = self.first_content.map_or(idle, |first| first.min(idle));
+            let frame = crate::transport::within_call(context, async {
+                tokio::select! {
+                    biased;
+                    frame = self.body.frame() =>
+                        frame.transpose().map_err(|error| crate::transport::body_error(error.into())),
+                    () = tokio::time::sleep_until(deadline) => Err(ErrorCategory::Timeout),
+                }
+            }).await.map_err(|category| {
+                if category == ErrorCategory::Unavailable {
+                    ModelFailure::from_detail(ModelFailureDetail::Truncated)
+                } else {
+                    protocol_failure(category)
+                }
+            })?;
+            let Some(frame) = frame else {
+                return Ok(None);
+            };
+            if let Ok(bytes) = frame.into_data()
+                && !bytes.is_empty()
+            {
+                self.last_frame = TokioInstant::now();
+                self.unread = bytes;
+            }
+        }
+    }
+}
+
+fn check_active(context: &CallContext) -> Result<(), ErrorCategory> {
+    if context.is_cancelled() {
+        return Err(ErrorCategory::Cancelled);
+    }
+    if Instant::now() >= context.deadline {
+        return Err(ErrorCategory::Timeout);
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy)]
@@ -110,10 +237,22 @@ where
     B: Body<Data = Bytes> + Send + Unpin + 'a,
     B::Error: Into<Box<dyn Error + Send + Sync>>,
 {
+    chunks_with_timers(body, enabled_tools, context, usage_mode, SseTimers::start())
+}
+
+pub(crate) fn chunks_with_timers<'a, B>(
+    body: B,
+    enabled_tools: &'a [TextOperation],
+    context: CallContext,
+    usage_mode: UsageMode,
+    timers: SseTimers,
+) -> ModelChunkStream<'a>
+where
+    B: Body<Data = Bytes> + Send + Unpin + 'a,
+    B::Error: Into<Box<dyn Error + Send + Sync>>,
+{
     let state = StreamingCompletion {
-        body,
-        unread: Bytes::new(),
-        decoder: sse::Decoder::default(),
+        body: SseBody::new(body, timers),
         completion: Completion::default(),
         pending_text: None,
         enabled_tools,
@@ -134,7 +273,7 @@ where
                     let block = result.as_ref().ok().map(completed_block);
                     ([block, Some(ModelChunk::Finish(result))], None)
                 }
-                Err(error) => ([Some(ModelChunk::Finish(Err(error.into()))), None], None),
+                Err(error) => ([Some(ModelChunk::Finish(Err(error))), None], None),
             })
         })
         .flat_map(|batch| stream::iter(batch.into_iter().flatten())),
@@ -148,7 +287,7 @@ fn text_delta(text: String) -> ModelChunk {
     }
 }
 
-fn completed_block(reply: &ModelReply) -> ModelChunk {
+pub(crate) fn completed_block(reply: &ModelReply) -> ModelChunk {
     let block = match &reply.action {
         ModelAction::Final(text) => ModelContentBlock::Text { text: text.clone() },
         ModelAction::TextTool(call) => ModelContentBlock::ToolUse {
@@ -169,44 +308,36 @@ where
     B: Body<Data = Bytes> + Unpin,
     B::Error: Into<Box<dyn Error + Send + Sync>>,
 {
-    async fn advance(&mut self) -> Result<Progress, ErrorCategory> {
-        loop {
-            if self.context.is_cancelled() {
-                return Err(ErrorCategory::Cancelled);
-            }
-            if Instant::now() >= self.context.deadline {
-                return Err(ErrorCategory::Timeout);
-            }
-            if let Some(text) = self.pending_text.take() {
-                return Ok(Progress::Text(text));
-            }
-            let progress = self.decoder.next(&mut self.unread, |value, error_event| {
+    async fn advance(&mut self) -> Result<Progress, ModelFailure> {
+        check_active(&self.context)?;
+        if let Some(text) = self.pending_text.take() {
+            return Ok(Progress::Text(text));
+        }
+        self.body
+            .next(&self.context, |value, error_event| {
                 if error_event {
-                    return Err(ErrorCategory::Unavailable);
+                    let error = serde_json::from_slice::<serde_json::Value>(value).ok();
+                    let code = error.as_ref().and_then(super::error_code);
+                    return Err(embedded_failure(code));
                 }
                 if value == b"[DONE]" {
-                    return Ok(Some(Progress::Done));
+                    return Ok(SseEvent {
+                        value: Some(Progress::Done),
+                        has_content: false,
+                    });
                 }
-                self.completion.accept(value, self.usage_mode)
-            })?;
-            if let Some(Some(event)) = progress {
-                return Ok(event);
-            }
-            if !self.unread.is_empty() {
-                continue;
-            }
-            let frame = crate::transport::within_call(&self.context, async {
-                self.body
-                    .frame()
-                    .await
-                    .transpose()
-                    .map_err(|error| crate::transport::body_error(error.into()))
+                let chunk: Chunk = serde_json::from_slice(value)
+                    .map_err(|_| protocol_failure(ErrorCategory::Validation))?;
+                if let Some(error) = &chunk.error {
+                    return Err(embedded_failure(error.code.as_deref()));
+                }
+                self.completion
+                    .accept(chunk, self.usage_mode)
+                    .map_err(protocol_failure)
             })
-            .await?;
+            .await?
             // 连接提前结束时，任何已见的正文或候选用量都不能结算。
-            let frame = frame.ok_or(ErrorCategory::Unavailable)?;
-            self.unread = frame.into_data().unwrap_or_default();
-        }
+            .ok_or_else(|| ModelFailure::from_detail(ModelFailureDetail::Truncated))
     }
 }
 
@@ -229,15 +360,11 @@ pub(crate) async fn consume(
 impl Completion {
     fn accept(
         &mut self,
-        value: &[u8],
+        chunk: Chunk,
         usage_mode: UsageMode,
-    ) -> Result<Option<Progress>, ErrorCategory> {
-        let chunk: Chunk = serde_json::from_slice(value).map_err(|_| ErrorCategory::Validation)?;
-        if chunk.error.is_some() {
-            return Err(ErrorCategory::Unavailable);
-        }
-        let text = match chunk.choices.len() {
-            0 if chunk.usage.is_some() => None,
+    ) -> Result<SseEvent<Progress>, ErrorCategory> {
+        let (text, has_tool_arguments) = match chunk.choices.len() {
+            0 if chunk.usage.is_some() => (None, false),
             1 if self.finish_reason.is_none() => {
                 let choice = chunk
                     .choices
@@ -263,19 +390,22 @@ impl Completion {
                 self.usage = Some(usage);
             }
         }
-        if std::mem::replace(&mut self.started, true) {
-            return Ok(text.map(Progress::Text));
-        }
-        Ok(Some(Progress::Start(
-            ModelStreamHeader {
-                message_id: chunk.id,
-                model_id: chunk.model,
-            },
-            text,
-        )))
+        let has_content = has_tool_arguments || text.is_some();
+        let value = if std::mem::replace(&mut self.started, true) {
+            text.map(Progress::Text)
+        } else {
+            Some(Progress::Start(
+                ModelStreamHeader {
+                    message_id: chunk.id,
+                    model_id: chunk.model,
+                },
+                text,
+            ))
+        };
+        Ok(SseEvent { value, has_content })
     }
 
-    fn accept_choice(&mut self, choice: Choice) -> Result<Option<String>, ErrorCategory> {
+    fn accept_choice(&mut self, choice: Choice) -> Result<(Option<String>, bool), ErrorCategory> {
         let delta = choice.delta;
         if choice.index != 0
             || delta
@@ -295,17 +425,23 @@ impl Completion {
         ) {
             // 已明确拒绝的终止帧不追加正文或工具片段，后续只核对用量和终止标记。
             self.finish_reason = choice.finish_reason;
-            return Ok(None);
+            return Ok((None, false));
         }
         let has_text = delta
             .content
             .as_deref()
             .is_some_and(|text| !text.is_empty());
+        let mut has_tool_arguments = false;
         if let Some(calls) = delta.tool_calls.filter(|calls| !calls.is_empty()) {
             if has_text || self.text.as_deref().is_some_and(|text| !text.is_empty()) {
                 return Err(ErrorCategory::Validation);
             }
             let [call]: [ToolDelta; 1] = calls.try_into().map_err(|_| ErrorCategory::Validation)?;
+            has_tool_arguments = call
+                .function
+                .as_ref()
+                .and_then(|function| function.arguments.as_deref())
+                .is_some_and(|arguments| !arguments.is_empty());
             self.tool.get_or_insert_with(Tool::default).append(call)?;
         }
         if let Some(text) = delta.content.as_deref() {
@@ -322,12 +458,19 @@ impl Completion {
             // 只广播已解码的可见正文。敏感的推理字段和工具参数从未进入输出通道。
         }
         self.finish_reason = choice.finish_reason;
-        Ok(delta.content.filter(|text| !text.is_empty()))
+        Ok((
+            delta.content.filter(|text| !text.is_empty()),
+            has_tool_arguments,
+        ))
     }
 
     fn finish(self, enabled_tools: &[TextOperation]) -> Result<ModelReply, ModelFailure> {
-        let reason = self.finish_reason.ok_or(ErrorCategory::Validation)?;
-        let usage = self.usage.ok_or(ErrorCategory::Validation)?;
+        let reason = self
+            .finish_reason
+            .ok_or_else(|| ModelFailure::from_detail(ModelFailureDetail::Truncated))?;
+        let usage = self
+            .usage
+            .ok_or_else(|| protocol_failure(ErrorCategory::Validation))?;
         let calls = self.tool.map(|tool| vec![tool.into_wire()]);
         finalize(&reason, self.text, calls, usage, enabled_tools)
     }

@@ -1,6 +1,6 @@
 //! 以原子业务操作提供 Turn 持久化，可信调用方持有已经协调的状态迁移。
 
-use crate::TurnState;
+use crate::{PublicModelError, TurnState};
 use std::{error::Error, fmt};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -134,4 +134,19 @@ pub trait TurnLifecycleStore: Send + Sync {
         transition: DurableTurnTransition<'_>,
         promotion: Option<DurableTurnTransition<'_>>,
     ) -> Result<(), TurnLifecycleError>;
+
+    /// Commit a failed Turn and its public model error as a single durable fact.
+    fn commit_model_failure(
+        &self,
+        transition: DurableTurnTransition<'_>,
+        promotion: Option<DurableTurnTransition<'_>>,
+        _error: PublicModelError,
+    ) -> Result<(), TurnLifecycleError> {
+        if transition.after.state != TurnState::Failed {
+            return Err(TurnLifecycleError::new(
+                TurnLifecycleErrorKind::StateConflict,
+            ));
+        }
+        self.commit_runtime_transition(transition, promotion)
+    }
 }

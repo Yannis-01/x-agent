@@ -10,7 +10,9 @@ use std::{future::Future, pin::Pin, sync::Arc};
 
 mod managed;
 mod runtime;
-pub use runtime::{AdapterHandle, LlmRuntime, PreparedCall};
+pub use runtime::{
+    AdapterHandle, AdapterRegistration, LlmRuntime, PreparedCall, ScopedAdapterHandle,
+};
 
 /// 目录和执行共用同一运行时服务，兼容既有宿主的服务引用。
 pub type ModelCatalogService = LlmRuntime;

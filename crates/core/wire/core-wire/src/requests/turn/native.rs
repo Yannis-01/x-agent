@@ -1,3 +1,4 @@
+use crate::ModelReference;
 use serde::{Deserialize, Serialize};
 
 /// request_id 用于追踪，idempotency_key 绑定同一次提交的持久回执。
@@ -9,6 +10,8 @@ pub struct SubmitTurnRequest {
     pub input: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<ModelReference>,
     #[serde(default)]
     pub client_capabilities: Vec<String>,
 }

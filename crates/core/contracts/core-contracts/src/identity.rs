@@ -11,6 +11,8 @@ pub enum TokenScope {
     Read,
     #[serde(rename = "providers:read")]
     ProvidersRead,
+    #[serde(rename = "providers:write")]
+    ProvidersWrite,
     Write,
     Bootstrap,
     Approve,
