@@ -1,6 +1,6 @@
 ## 1. 规则增删查
 
-文件: `crates/core/contracts/permission-approval-contracts/src/permission_rules/rule_editing.rs`、`P/src/permission_rules/edit_permission_rules.rs`、`P/src/permission_evaluate/write_permission_settings.rs`
+文件: `crates/core/plugins/agent-permissions-and-security/authorization-and-approval/src/contracts/permission_rules/rule_editing.rs`、`P/src/permission_rules/edit_permission_rules.rs`、`P/src/permission_evaluate/write_permission_settings.rs`
 
 - [x] 1.1 定义 `EditPermissionRules` 接口和 `EditPermissionRulesService` 服务 — anchor: rule_editing.rs
 - [x] 1.2 通过配置模块读写各来源的规则 — anchor: P/src/permission_evaluate/write_permission_settings.rs::SettingsPermissionRuleWriter
