@@ -7,7 +7,7 @@
 use std::io::{self, Write};
 use std::path::{Component, Path};
 
-use context_management_contracts::session_management::session::{Message, SessionError};
+use context_management_contracts::session::{Message, SessionError};
 use core_contracts::SessionId;
 use tempfile::NamedTempFile;
 

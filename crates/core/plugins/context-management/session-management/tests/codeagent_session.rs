@@ -23,21 +23,19 @@ use codeagent_plugin_session_management::codeagent::session::search::{
 };
 use codeagent_plugin_session_management::codeagent::session::{Clock, Random, Session};
 use context_management_contracts::BoxFuture;
-use context_management_contracts::session_management::context::context_token_meter::PermissionMode;
-use context_management_contracts::session_management::session::MessageRole;
-use context_management_contracts::session_management::session::session::{
+use context_management_contracts::context::context_token_meter::PermissionMode;
+use context_management_contracts::session::MessageRole;
+use context_management_contracts::session::session::{
     CreateSessionParams, SessionActivityReason, SessionApi, SessionError, SessionHandle,
     SessionRestoreSource,
 };
-use context_management_contracts::session_management::session::transcript::transcript::{
-    AppendReceipt, EntryInput,
-};
-use context_management_contracts::session_management::session::{
+use context_management_contracts::session::{
     AppendMessageError, CloseReport, CrossProjectResumeResult, DeleteMessageError,
     InsertMessageError, ListSessionsParams, Message, MessageId, MessageRange, MessageRevision,
     MessageView, MessageWriteError, ReplaceMessageError, ResetMessagesError, RewindMessageError,
     SessionLogEntry, SessionResponse, SessionScope,
 };
+use context_management_contracts::transcript::transcript::{AppendReceipt, EntryInput};
 use core_contracts::CancellationToken;
 use core_contracts::WorkspaceId;
 use serde_json::{Map, Value, json};
@@ -2982,7 +2980,7 @@ fn idle_harness() -> Harness {
 
 #[test]
 fn activity_events_use_the_design_names() {
-    use context_management_contracts::session_management::service::session::{
+    use context_management_contracts::session::service::{
         SessionActivityStartedEvent, SessionActivityStoppedEvent,
     };
     use cordis_plugin_sdk::Event;

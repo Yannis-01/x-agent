@@ -14,19 +14,17 @@ use std::time::Duration;
 
 use codeagent_plugin_session_management::codeagent::session::events::SessionEventSink;
 use context_management_contracts::BoxFuture;
-use context_management_contracts::session_management::session::session::{
+use context_management_contracts::session::session::{
     SessionClosedPayload, SessionCreatedPayload, SessionRestoreSource, SessionStateRestoredPayload,
 };
-use context_management_contracts::session_management::session::session_meta::{
-    SessionMetaApi, SetSessionMetaParams,
-};
-use context_management_contracts::session_management::session::transcript::transcript::{
+use context_management_contracts::session::session_meta::{SessionMetaApi, SetSessionMetaParams};
+use context_management_contracts::transcript::transcript::{
     DeleteReport, EntryRecord, EntryType, EntryValue, MessageType, ReadDirection, ReadRange,
     StoreError, TranscriptError, TranscriptMessageInput, TranscriptStoreBackend,
 };
 use support::*;
 
-use context_management_contracts::session_management::session::transcript::transcript::{
+use context_management_contracts::transcript::transcript::{
     EntryInput, ReadOptions, ReadParams, TranscriptTarget,
 };
 

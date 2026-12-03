@@ -1,5 +1,5 @@
-use context_management_contracts::session_management::context::context_prompt_suggestion::ContextPromptSuggestionApi;
-use context_management_contracts::session_management::context::context_prompt_suggestion::{
+use context_management_contracts::context::context_prompt_suggestion::ContextPromptSuggestionApi;
+use context_management_contracts::context::context_prompt_suggestion::{
     PromptSuggestion, SuggestionError,
 };
 use core_contracts::SessionId;

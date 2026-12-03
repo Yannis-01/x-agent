@@ -16,14 +16,14 @@ use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use context_management_contracts::session_management::service::session::transcript::TranscriptService;
-use context_management_contracts::session_management::service::session::{
+use context_management_contracts::session::service::{
     SessionActivityStartedEvent, SessionActivityStoppedEvent, SessionClosedEvent,
     SessionCreatedEvent, SessionMetaService, SessionService, SessionStateRestoredEvent,
 };
-use context_management_contracts::session_management::session::session::{
+use context_management_contracts::session::session::{
     SessionClosedPayload, SessionCreatedPayload, SessionStateRestoredPayload,
 };
+use context_management_contracts::transcript::service::TranscriptService;
 use cordis_plugin_sdk::{
     Context, Event, GenerationCancellation, InjectSpec, Listener, ListenerOptions, Plugin,
     PluginRunContext, ResourceError, Service, ServiceLookupError,

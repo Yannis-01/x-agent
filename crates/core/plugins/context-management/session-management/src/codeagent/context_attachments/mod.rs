@@ -9,23 +9,21 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use context_management_contracts::session_management::context::context_attachments::{
+use context_management_contracts::context::context_attachments::{
     Attachment, AttachmentCollectScope, AttachmentContext, AttachmentSectionHandle,
     AttachmentSerializeService, AttachmentType, AttachmentsCollectPayload, CollectType,
     ContextAttachmentsApi, SessionCreateEvent, SessionRestoreEvent, SessionWriteError,
     StaticAttachmentProvider,
 };
-use context_management_contracts::session_management::context::context_token_meter::MeterError;
-use context_management_contracts::session_management::pending_deps::ModelId;
-use context_management_contracts::session_management::pending_deps::ToolsContext;
-use context_management_contracts::session_management::pending_deps::{QuerySource, ToolUseContext};
-use context_management_contracts::session_management::pending_deps::{
-    TurnEndPayload, TurnStartPayload,
-};
-use context_management_contracts::session_management::service::context::ContextTokenMeterService;
-use context_management_contracts::session_management::service::context::context_attachments::AttachmentsCollectEvent;
-use context_management_contracts::session_management::service::session::SessionService;
-use context_management_contracts::session_management::session::{
+use context_management_contracts::context::context_token_meter::MeterError;
+use context_management_contracts::context::service::ContextTokenMeterService;
+use context_management_contracts::context::service::context_attachments::AttachmentsCollectEvent;
+use context_management_contracts::pending_deps::ModelId;
+use context_management_contracts::pending_deps::ToolsContext;
+use context_management_contracts::pending_deps::{QuerySource, ToolUseContext};
+use context_management_contracts::pending_deps::{TurnEndPayload, TurnStartPayload};
+use context_management_contracts::session::service::SessionService;
+use context_management_contracts::session::{
     AppendMessageError, Message, MessageBlock, MessageId, MessageKind, MessageRole, SessionError,
 };
 use cordis_plugin_sdk::PluginRunContext;
@@ -510,7 +508,7 @@ impl ContextAttachments {
         session_id: &SessionId,
         model: &ModelId,
     ) -> (Option<u64>, Option<Arc<ContextTokenMeterService>>) {
-        let meter = match self.run.lookup_service::<ContextTokenMeterService>() {
+        let meter = match self.run.service_snapshot::<ContextTokenMeterService>() {
             Ok(meter) => meter,
             Err(error) => {
                 Self::meter_unavailable(session_id, error);
@@ -662,7 +660,7 @@ impl ContextAttachmentsApi for ContextAttachments {
     /// 组装请求级静态附件段：每次请求重新求值，不写会话消息。
     fn static_attachments(&self, context: &AttachmentContext) -> Vec<Attachment> {
         let mut sections = self.static_sections(context);
-        let meter = self.run.lookup_service::<ContextTokenMeterService>().ok();
+        let meter = self.run.service_snapshot::<ContextTokenMeterService>().ok();
         let context_window = (context.context_window > 0).then_some(context.context_window);
         self.limit_static_sections(
             meter.as_deref(),

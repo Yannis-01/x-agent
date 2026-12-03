@@ -3,10 +3,8 @@
 //! 锚点是估算链的第一级（AR-EST-A01/A02/A03）：API 返回的 usage 已经包含工具定义、系统提示词
 //! 与模板开销，比任何本地折算都准；只有在没有可用锚点时，才整段交给本地估算链。
 
-use context_management_contracts::session_management::context::NormalizedTokenUsage;
-use context_management_contracts::session_management::session::{
-    Message, MessageKind, MessageRole,
-};
+use context_management_contracts::context::NormalizedTokenUsage;
+use context_management_contracts::session::{Message, MessageKind, MessageRole};
 
 use super::context_token_meter::ContextTokenMeter;
 

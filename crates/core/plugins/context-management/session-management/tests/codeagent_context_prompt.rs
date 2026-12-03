@@ -1,24 +1,25 @@
 //! context-prompt 的组装顺序、分段缓存、易失段按轮重算、保护段恢复、生命周期事件、
 //! 极简模式与 transform 扩展 hook。
 
+use codeagent_plugin_session_management::ContextServiceSnapshot;
 mod support;
 
 use codeagent_plugin_session_management::codeagent::context_prompt::ContextPrompt;
 use codeagent_plugin_session_management::plugin::codeagent::context_prompt::ContextPromptPlugin;
-use context_management_contracts::session_management::context::context_prompt::{
+use context_management_contracts::context::context_prompt::{
     ContextPromptApi, PostSystemPromptHook, PromptOpts, PromptSection,
     SystemPromptTransformDecision, TransformHookInput,
 };
-use context_management_contracts::session_management::pending_deps::ModelId;
-use context_management_contracts::session_management::pending_deps::ToolsContext;
-use context_management_contracts::session_management::pending_deps::{QuerySource, ToolUseContext};
-use context_management_contracts::session_management::pending_deps::{
+use context_management_contracts::context::service::ContextPromptService;
+use context_management_contracts::context::service::context_prompt::SystemPromptTransformEvent;
+use context_management_contracts::pending_deps::ModelId;
+use context_management_contracts::pending_deps::ToolsContext;
+use context_management_contracts::pending_deps::{QuerySource, ToolUseContext};
+use context_management_contracts::pending_deps::{
     SessionStartEvent, SessionStartPayload, SessionStartSource, TurnStartEvent, TurnStartPayload,
 };
-use context_management_contracts::session_management::service::context::ContextPromptService;
-use context_management_contracts::session_management::service::context::context_prompt::SystemPromptTransformEvent;
-use context_management_contracts::session_management::service::session::SessionClosedEvent;
-use context_management_contracts::session_management::session::SessionClosedPayload;
+use context_management_contracts::session::SessionClosedPayload;
+use context_management_contracts::session::service::SessionClosedEvent;
 use cordis_plugin_sdk::sdk::FunctionPlugin;
 use cordis_plugin_sdk::{CallbackError, Listener, ListenerOptions, PluginRunContext, Runtime};
 use core_contracts::{CancellationToken, SessionId, TurnId};
@@ -165,7 +166,7 @@ async fn mounted_prompt(
     .await
     .unwrap();
     root.plugin(ContextPromptPlugin, ()).await.unwrap();
-    let service = root.lookup_service::<ContextPromptService>().unwrap();
+    let service = root.service_snapshot::<ContextPromptService>().unwrap();
     (runtime, service)
 }
 

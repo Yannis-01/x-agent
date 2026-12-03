@@ -16,20 +16,18 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use context_management_contracts::BoxFuture;
-use context_management_contracts::session_management::service::session::session_meta::SessionMetaService;
-use context_management_contracts::session_management::service::session::transcript::TranscriptService;
-use context_management_contracts::session_management::session::session::SessionApi;
-use context_management_contracts::session_management::session::session::SessionClosedPayload;
-use context_management_contracts::session_management::session::transcript::{
-    AppendReceipt, TranscriptError,
-};
-use context_management_contracts::session_management::session::{
+use context_management_contracts::session::service::session_meta::SessionMetaService;
+use context_management_contracts::session::session::SessionApi;
+use context_management_contracts::session::session::SessionClosedPayload;
+use context_management_contracts::session::{
     AppendMessageError, CloseReport, CreateSessionParams, CrossProjectResumeResult,
     DeleteMessageError, ExportResponse, InsertMessageError, ListSessionsParams, Message, MessageId,
     MessageRange, MessageRevision, MessageView, MessageWriteError, ReplaceMessageError,
     ResetMessagesError, RewindMessageError, SessionError, SessionHandle, SessionInfo,
     SessionLogEntry, SessionResponse,
 };
+use context_management_contracts::transcript::service::TranscriptService;
+use context_management_contracts::transcript::{AppendReceipt, TranscriptError};
 use core_contracts::{CancellationToken, SessionId};
 use tokio::sync::Mutex;
 

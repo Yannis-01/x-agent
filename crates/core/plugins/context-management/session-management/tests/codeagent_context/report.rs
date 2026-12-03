@@ -21,47 +21,50 @@ async fn analyze_context_reports_categories_and_total() {
         msg("m1", MessageRole::User),
         msg("m2", MessageRole::Assistant),
     ]);
-    let (_runtime, root, context) = mounted(fake).await;
-    let _meter = root
-        .plugin(
-            FakeMeterPlugin,
-            // memory / skills 分类与四类明细都由 meter 提供方给出（C1）。
-            Arc::new(
-                FakeMeter::working(10_000, 5, 7, 100_000)
-                    .with_categories(1_200, 340)
-                    .with_details(TokenDetails {
-                        memory_files: vec![MemoryFileTokenDetail {
-                            path: "/repo/AGENTS.md".to_string(),
-                            r#type: "project".to_string(),
-                            tokens: 900,
-                        }],
-                        mcp_tools: vec![McpToolTokenDetail {
-                            name: "mcp_search".to_string(),
-                            tokens: 120,
-                            is_loaded: true,
-                        }],
-                        agents: vec![AgentTokenDetail {
-                            agent_type: "reviewer".to_string(),
-                            tokens: 200,
-                        }],
-                        skill_info: vec![SkillTokenDetail {
-                            name: "code-review".to_string(),
-                            tokens: 340,
-                        }],
-                    }),
-            ),
-        )
-        .await
-        .unwrap();
-    let _catalog = root
-        .plugin(
-            FakeCatalogPlugin,
-            ToolsContext {
-                definitions: vec![tool()],
-            },
-        )
-        .await
-        .unwrap();
+    let (_runtime, root, context) =
+        mounted_with_setup(fake, FakePrompt::new("SYS"), |root| async move {
+            let _meter = root
+                .plugin(
+                    FakeMeterPlugin,
+                    // memory / skills 分类与四类明细都由 meter 提供方给出（C1）。
+                    Arc::new(
+                        FakeMeter::working(10_000, 5, 7, 100_000)
+                            .with_categories(1_200, 340)
+                            .with_details(TokenDetails {
+                                memory_files: vec![MemoryFileTokenDetail {
+                                    path: "/repo/AGENTS.md".to_string(),
+                                    r#type: "project".to_string(),
+                                    tokens: 900,
+                                }],
+                                mcp_tools: vec![McpToolTokenDetail {
+                                    name: "mcp_search".to_string(),
+                                    tokens: 120,
+                                    is_loaded: true,
+                                }],
+                                agents: vec![AgentTokenDetail {
+                                    agent_type: "reviewer".to_string(),
+                                    tokens: 200,
+                                }],
+                                skill_info: vec![SkillTokenDetail {
+                                    name: "code-review".to_string(),
+                                    tokens: 340,
+                                }],
+                            }),
+                    ),
+                )
+                .await
+                .unwrap();
+            let _catalog = root
+                .plugin(
+                    FakeCatalogPlugin,
+                    ToolsContext {
+                        definitions: vec![tool()],
+                    },
+                )
+                .await
+                .unwrap();
+        })
+        .await;
     let s = SessionId::from("s");
     let handle = context.api.create_session_context(&s).await.unwrap();
 
@@ -178,14 +181,17 @@ async fn analyze_context_reports_message_breakdown_and_api_usage() {
         attachment_message,
         assistant,
     ]);
-    let (_runtime, root, context) = mounted(fake).await;
-    let _meter = root
-        .plugin(
-            FakeMeterPlugin,
-            Arc::new(FakeMeter::working(100, 0, 0, 100_000).with_last_usage(usage)),
-        )
-        .await
-        .unwrap();
+    let (_runtime, root, context) =
+        mounted_with_setup(fake, FakePrompt::new("SYS"), |root| async move {
+            let _meter = root
+                .plugin(
+                    FakeMeterPlugin,
+                    Arc::new(FakeMeter::working(100, 0, 0, 100_000).with_last_usage(usage)),
+                )
+                .await
+                .unwrap();
+        })
+        .await;
     let s = SessionId::from("s");
     let handle = context.api.create_session_context(&s).await.unwrap();
 
@@ -222,14 +228,17 @@ async fn analyze_context_breakdown_stops_at_last_assistant_message() {
         assistant,
         trailing,
     ]);
-    let (_runtime, root, context) = mounted(fake).await;
-    let _meter = root
-        .plugin(
-            FakeMeterPlugin,
-            Arc::new(FakeMeter::working(100, 1, 1, 100_000)),
-        )
-        .await
-        .unwrap();
+    let (_runtime, root, context) =
+        mounted_with_setup(fake, FakePrompt::new("SYS"), |root| async move {
+            let _meter = root
+                .plugin(
+                    FakeMeterPlugin,
+                    Arc::new(FakeMeter::working(100, 1, 1, 100_000)),
+                )
+                .await
+                .unwrap();
+        })
+        .await;
     let s = SessionId::from("s");
     let handle = context.api.create_session_context(&s).await.unwrap();
 
@@ -251,15 +260,18 @@ async fn analyze_context_breakdown_uses_meter_per_subset() {
         msg_with_text("m1", MessageRole::User, &"a".repeat(400)),
         assistant,
     ]);
-    let (_runtime, root, context) = mounted(fake).await;
-    // api_tokens 每条 7：用户桶 1 条、助手桶 1 条，其余桶为空不发计量。
-    let _meter = root
-        .plugin(
-            FakeMeterPlugin,
-            Arc::new(FakeMeter::working(7, 1, 7, 100_000)),
-        )
-        .await
-        .unwrap();
+    let (_runtime, root, context) =
+        mounted_with_setup(fake, FakePrompt::new("SYS"), |root| async move {
+            // api_tokens 每条 7：用户桶 1 条、助手桶 1 条，其余桶为空不发计量。
+            let _meter = root
+                .plugin(
+                    FakeMeterPlugin,
+                    Arc::new(FakeMeter::working(7, 1, 7, 100_000)),
+                )
+                .await
+                .unwrap();
+        })
+        .await;
     let s = SessionId::from("s");
     let handle = context.api.create_session_context(&s).await.unwrap();
 
@@ -330,14 +342,17 @@ async fn run_context_command_returns_the_context_report() {
         MessageRole::User,
         &"a".repeat(400),
     )]);
-    let (_runtime, root, context) = mounted(fake).await;
-    let _meter = root
-        .plugin(
-            FakeMeterPlugin,
-            Arc::new(FakeMeter::working(100, 1, 0, 100_000)),
-        )
-        .await
-        .unwrap();
+    let (_runtime, root, context) =
+        mounted_with_setup(fake, FakePrompt::new("SYS"), |root| async move {
+            let _meter = root
+                .plugin(
+                    FakeMeterPlugin,
+                    Arc::new(FakeMeter::working(100, 1, 0, 100_000)),
+                )
+                .await
+                .unwrap();
+        })
+        .await;
     let s = SessionId::from("s");
     let handle = context.api.create_session_context(&s).await.unwrap();
 

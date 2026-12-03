@@ -212,14 +212,16 @@ async fn get_usage_returns_latest_nonzero_usage() {
     });
     synthesized.synthesized = true;
     fake.set_messages(vec![recorded, unfinished, synthesized]);
-    let (_runtime, root, context) = mounted(fake.clone()).await;
-    let _meter = root
-        .plugin(
-            FakeMeterPlugin,
-            Arc::new(FakeMeter::working(0, 0, 0, 100_000).with_last_usage(usage)),
-        )
-        .await
-        .unwrap();
+    let (_runtime, root, context) =
+        mounted_with_setup(fake.clone(), FakePrompt::new("SYS"), |root| async move {
+            root.plugin(
+                FakeMeterPlugin,
+                Arc::new(FakeMeter::working(0, 0, 0, 100_000).with_last_usage(usage)),
+            )
+            .await
+            .unwrap();
+        })
+        .await;
     let s = SessionId::from("s");
     let handle = context.api.create_session_context(&s).await.unwrap();
 
@@ -234,14 +236,16 @@ async fn get_usage_returns_none_without_usage() {
         msg("m1", MessageRole::User),
         msg("a1", MessageRole::Assistant),
     ]);
-    let (_runtime, root, context) = mounted(fake.clone()).await;
-    let _meter = root
-        .plugin(
-            FakeMeterPlugin,
-            Arc::new(FakeMeter::working(0, 0, 0, 100_000)),
-        )
-        .await
-        .unwrap();
+    let (_runtime, root, context) =
+        mounted_with_setup(fake.clone(), FakePrompt::new("SYS"), |root| async move {
+            root.plugin(
+                FakeMeterPlugin,
+                Arc::new(FakeMeter::working(0, 0, 0, 100_000)),
+            )
+            .await
+            .unwrap();
+        })
+        .await;
     let s = SessionId::from("s");
     let handle = context.api.create_session_context(&s).await.unwrap();
 
@@ -260,16 +264,18 @@ async fn pre_context_payload_carries_messages_tools_model_and_query_source() {
         msg("m2", MessageRole::Assistant),
     ]);
     let messages = fake.messages_snapshot();
-    let (_runtime, root, context) = mounted(fake).await;
-    let _catalog = root
-        .plugin(
-            FakeCatalogPlugin,
-            ToolsContext {
-                definitions: vec![tool()],
-            },
-        )
-        .await
-        .unwrap();
+    let (_runtime, root, context) =
+        mounted_with_setup(fake, FakePrompt::new("SYS"), |root| async move {
+            root.plugin(
+                FakeCatalogPlugin,
+                ToolsContext {
+                    definitions: vec![tool()],
+                },
+            )
+            .await
+            .unwrap();
+        })
+        .await;
     let s = SessionId::from("s");
     let seen: Arc<Mutex<Option<PreContextPayload>>> = Arc::new(Mutex::new(None));
     let capture = Arc::clone(&seen);

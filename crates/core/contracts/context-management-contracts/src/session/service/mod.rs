@@ -1,0 +1,32 @@
+//! Core-local session service slots.
+
+pub use context_management_external_contracts::session::service::*;
+
+#[path = "../../service/file-backup/mod.rs"]
+pub mod file_backup;
+#[path = "../../service/session-archive/mod.rs"]
+pub mod session_archive;
+#[path = "../../service/session-fork/mod.rs"]
+pub mod session_fork;
+#[path = "../../service/session-history/mod.rs"]
+pub mod session_history;
+#[path = "../../service/session-meta/mod.rs"]
+pub mod session_meta;
+#[path = "../../service/session-meta-cwd/mod.rs"]
+pub mod session_meta_cwd;
+#[path = "../../service/session-meta-title/mod.rs"]
+pub mod session_meta_title;
+#[path = "../../service/session-revert/mod.rs"]
+pub mod session_revert;
+#[path = "../../service/session-worktree/mod.rs"]
+pub mod session_worktree;
+
+pub use file_backup::FileBackupService;
+pub use session_archive::SessionArchiveService;
+pub use session_fork::SessionForkService;
+pub use session_history::SessionHistoryService;
+pub use session_meta::SessionMetaService;
+pub use session_meta_cwd::SessionMetaCwdService;
+pub use session_meta_title::SessionMetaTitleService;
+pub use session_revert::SessionRevertService;
+pub use session_worktree::SessionWorktreeService;
