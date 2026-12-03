@@ -1,11 +1,11 @@
 """Recover Cargo's structured source diagnostics from BotGate 1.4 raw event logs."""
 from bisect import bisect_left
 import json
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 
 
-EVENT = re.compile(rb"\[event seq=\d+ stream=(stdout|stderr) at=[^\]]+\]\r?\n")
+EVENT = re.compile(rb"\[event seq=(\d+) stream=(stdout|stderr) at=[^\]]+\]\r?\n")
 
 
 def stdout_chunks(stream):
@@ -13,6 +13,7 @@ def stdout_chunks(stream):
     # single compiler-message can span several stdout events interleaved with stderr.
     stdout = False
     previous = b""
+    next_seq = 0
     for line in stream:
         marker = EVENT.fullmatch(line)
         footer = line.startswith(b"exit_code: ")
@@ -21,12 +22,16 @@ def stdout_chunks(stream):
                 yield previous.removesuffix(b"\n")
             if footer:
                 return
-            stdout = marker[1] == b"stdout"
+            if int(marker[1]) != next_seq:
+                raise ValueError("Cargo 原始日志事件不连续")
+            next_seq += 1
+            stdout = marker[2] == b"stdout"
             previous = b""
         elif stdout:
             if previous:
                 yield previous
             previous = line
+    raise ValueError("Cargo 原始日志缺少结束记录")
 
 
 def cargo_events(stream):
@@ -91,10 +96,20 @@ def absence_observed(row, opposite_step):
     return bool(targets)
 
 
-def artifact_complete(event, all_targets, variants):
+def artifact_complete(event, component, all_targets, variants):
+    info = event["target"]
+    files = [PurePosixPath(name.replace("\\", "/")) for name in event.get("filenames", [])]
+    if component == "doc-check":
+        # cargo doc also compiles dependency metadata. Only this target's
+        # generated rustdoc index shows that its documentation was checked.
+        index = ("doc", info["name"].replace("-", "_"), "index.html")
+        return any(path.parts[-3:] == index for path in files)
+    # check/clippy emit rmeta for checked units. A linked build script or
+    # proc-macro dependency alone does not establish lint coverage.
+    if not any(path.suffix == ".rmeta" for path in files):
+        return False
     # --all-targets can run both a regular library/binary/example and its
     # unit-test harness. Seeing only one unit cannot establish absence.
-    info = event["target"]
     if all_targets and info.get("test", True) and set(info["kind"]) - {"test", "bench", "custom-build"}:
         variants.add((event.get("profile") or {}).get("test"))
         return {False, True}.issubset(variants)
@@ -131,7 +146,8 @@ def detailed_diagnostics(step, output, root):
                 if target:
                     observed.add(target)
                 if reason == "compiler-artifact":
-                    if target and artifact_complete(event, all_targets, variants.setdefault(target, set())):
+                    if target and artifact_complete(event, step.get("component"), all_targets,
+                                                    variants.setdefault(target, set())):
                         completed.add(target)
                     continue
                 message = event["message"]
@@ -153,6 +169,7 @@ def detailed_diagnostics(step, output, root):
         return None
     if not isinstance(success, bool):
         return None
+    success = success and step.get("status", "passed") == "passed" and step.get("exitCode", 0) == 0
     step["cargoCoverage"] = {"success": success, "observedTargets": sorted(observed),
                             "completedTargets": sorted(completed)}
     for item in diagnostics.values():

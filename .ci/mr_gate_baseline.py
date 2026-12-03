@@ -66,7 +66,7 @@ def baseline_report(root, base, profile, output, current_rc, sha):
     target = (root / (os.environ.get("CARGO_TARGET_DIR") or "target")).resolve() / "mr-gate-baseline"
     args = mr_gate.gate_command(["run", profile, "--out-dir", report_dir, "--locked", "--strict-artifacts"], packages)
     print(f"[BotGate] checking base {sha} ({', '.join(packages) or 'full workspace'})", flush=True)
-    rc = subprocess.run(args, cwd=base, env={**os.environ, "CARGO_TARGET_DIR": str(target)}).returncode
+    rc = subprocess.run(args, cwd=base, env={**mr_gate.gate_environment(), "CARGO_TARGET_DIR": str(target)}).returncode
     if rc not in (0, 1):
         raise ValueError(f"BotGate 基线扫描异常退出（退出码 {rc}）")
     baseline = gate_report(report_dir)

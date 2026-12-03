@@ -55,6 +55,7 @@ class MrGateBaseline(unittest.TestCase):
             if args[0] != "bot-gate":
                 return real_run(args, **options)
             self.assertEqual(options["cwd"], observed["base"])
+            self.assertEqual(options["env"]["PATH"], "same MR cargo wrapper")
             self.assertEqual(args[-6:], ["--skip", "metric", "--package", "lib", "--package", "cli"])
             target = (self.root / (os.environ.get("CARGO_TARGET_DIR") or "target")).resolve()
             self.assertEqual(Path(options["env"]["CARGO_TARGET_DIR"]), target / "mr-gate-baseline")
@@ -64,6 +65,7 @@ class MrGateBaseline(unittest.TestCase):
             return subprocess.CompletedProcess(args, 1)
 
         with (mock.patch.object(runner.mr_metric, "run", side_effect=metric),
+              mock.patch.object(runner.mr_gate, "gate_environment", return_value={"PATH": "same MR cargo wrapper"}),
               mock.patch.object(runner.subprocess, "run", side_effect=invoke),
               mock.patch.object(runner, "enrich_reports") as enrich,
               mock.patch.object(runner, "compare_reports", return_value={"status": "compared"}) as diff):

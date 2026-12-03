@@ -16,7 +16,8 @@ class CargoDiagnostics(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
 
-    def create_report(self, checkout, *, finished=True, success=False, extra_targets=(), artifacts=()):
+    def create_report(self, checkout, *, finished=True, success=False, extra_targets=(), artifacts=(),
+                      component="clippy", extra_artifacts=()):
         output = checkout / ".botgate"
         (output / "logs").mkdir(parents=True)
         message = {"reason": "compiler-message", "manifest_path": str(checkout / "Cargo.toml"),
@@ -27,8 +28,11 @@ class CargoDiagnostics(unittest.TestCase):
         line = (json.dumps(message) + "\n").encode()
         events = [("stdout", line[:20]), ("stderr", b"cargo output"), ("stdout", line[20:] + line)]
         extra = [dict(message, target=target) for target in extra_targets]
+        compile_artifacts = [(target, test, [f"target/debug/deps/lib{target['name']}-0123.rmeta"])
+                             for target, test in artifacts]
         extra += [{"reason": "compiler-artifact", "manifest_path": message["manifest_path"],
-                   "target": target, "profile": {"test": test}} for target, test in artifacts]
+                   "target": target, "profile": {"test": test}, "filenames": filenames}
+                  for target, test, filenames in [*compile_artifacts, *extra_artifacts]]
         if finished:
             extra.append({"reason": "build-finished", "success": success})
         events.extend(("stdout", (json.dumps(event) + "\n").encode()) for event in extra)
@@ -37,11 +41,40 @@ class CargoDiagnostics(unittest.TestCase):
             for seq, (stream, chunk) in enumerate(events):
                 log.write(f"[event seq={seq} stream={stream} at=2026-01-01T00:00:00Z]\n".encode() + chunk + b"\n")
             log.write(b"\nexit_code: Some(101)\n")
-        step = {"name": "clippy", "component": "clippy", "phase": "run", "rawLog": ".botgate/logs/clippy.log",
+        step = {"name": component, "component": component, "phase": "run", "rawLog": ".botgate/logs/clippy.log",
                 "command": ["cargo", "clippy", "--all-targets", "--message-format=json"],
                 "diagnostics": [{"message": "error: could not compile `app` due to 1 previous error"},
                                 {"file": "Cargo.toml", "message": "unused workspace dependency"}]}
         return {"steps": [step]}, output
+
+    def test_doc_coverage_requires_the_target_rustdoc_index_or_a_successful_run(self):
+        app = {"kind": ["lib"], "name": "app", "test": True}
+        for i, (outputs, finished_ok, step_ok, expected) in enumerate([
+            (["target/debug/build/app/hash/out/libapp-hash.rmeta"], False, False, False),
+            (["target/doc/other/index.html"], False, False, False),
+            (["target/doc/app/index.html"], False, False, True),
+            ([], True, True, True),
+            ([], True, False, False),
+        ]):
+            with self.subTest(outputs=outputs, finished_ok=finished_ok, step_ok=step_ok):
+                report, out = self.create_report(self.root / str(i), success=finished_ok, component="doc-check",
+                                                 extra_artifacts=[(app, False, outputs)])
+                step = report["steps"][0]
+                step.update(command="cargo doc --no-deps --message-format=json",
+                            status="passed" if step_ok else "failed", exitCode=0 if step_ok else 101)
+                finding = cargo.detailed_diagnostics(step, out, out.parent)[0]
+                self.assertEqual(cargo.absence_observed(finding, step), expected)
+
+    def test_dropped_log_event_cannot_certify_a_completed_comparison(self):
+        current, a = self.create_report(self.root / "current", success=True)
+        baseline, b = self.create_report(self.root / "base", success=True)
+        path = b / "logs/clippy.log"
+        log = path.read_bytes()
+        start, end = log.index(b"[event seq=1"), log.index(b"[event seq=2")
+        path.write_bytes(log[:start] + log[end:])  # Drop a stderr frame. Cargo stdout remains valid JSON.
+        cargo.enrich_reports(current, baseline, a, b, a.parent, b.parent)
+        self.assertIn("comparisonUnavailable", current["steps"][0])
+        self.assertNotIn("cargoCoverage", baseline["steps"][0])
 
     def test_source_diagnostics_replace_cargo_summary_and_preserve_manifest_warning(self):
         report, output = self.create_report(self.root)

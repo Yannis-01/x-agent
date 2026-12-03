@@ -149,6 +149,31 @@ class GateComparison(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.compare([], [after])
 
+    def test_checkout_prefix_does_not_corrupt_workspace_directory_in_paths_messages_or_commands(self):
+        path = "crates/core/contracts/core-openapi/src/v1/workspace/mod.rs"
+
+        def run(root, source):
+            message = f"see `{root}/{path}` and {path}; external /opt/workspace/tool.rs"
+            command = f'cd "{root}" && cargo check --manifest-path={root}/{path} --file {path}'
+            return step(diagnostic(source, message=message), command=command)
+
+        for source in [path, "/workspace/" + path]:
+            with self.subTest(source=source):
+                report = self.compare([run("/tmp/old-base", "/tmp/old-base/" + path)],
+                                      [run("/workspace", source)])
+                self.assertEqual(report["status"], "compared")
+                self.assertEqual(len(report["existing_findings"]), 1)
+                row = report["existing_findings"][0]
+                self.assertEqual(row["path"], path)
+                self.assertEqual(row["message"], f"see `{path}` and {path}; external /opt/workspace/tool.rs")
+                self.assertFalse(report["added_findings"] or report["resolved_findings"])
+
+        # Distinct real modules must not collapse to the same identity.
+        other = path.replace("v1/workspace/", "v1")
+        report = self.compare([step(diagnostic(other))], [step(diagnostic(path))])
+        self.assertEqual([r["path"] for r in report["added_findings"]], [path])
+        self.assertEqual([r["path"] for r in report["resolved_findings"]], [other])
+
     def test_no_comparable_steps_does_not_report_zero_new(self):
         reports = self.compare([step(status="skipped")], [step(status="skipped")])
         self.assertEqual(reports["status"], "unavailable")

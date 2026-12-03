@@ -54,15 +54,39 @@ class MrGate(unittest.TestCase):
         for packages in ([], ["app", "lib-a"]):
             with self.subTest(packages=packages), mock.patch.object(gate, "select_packages", return_value=(packages, "test")), \
                     mock.patch.object(gate.sys, "argv", ["mr_gate.py", str(out), "run", "pr"]), \
-                    mock.patch.object(gate.os, "execvp") as execute:
+                    mock.patch.object(gate, "gate_environment", return_value={"PATH": "mr-gate"}) as environment, \
+                    mock.patch.object(gate.os, "execvpe") as execute:
                 gate.main()
                 args = ["bot-gate", "run", "pr", "--skip", "metric"]
                 for name in packages:
                     args.extend(["--package", name])
-                execute.assert_called_once_with("bot-gate", args)
+                environment.assert_called_once_with()
+                execute.assert_called_once_with("bot-gate", args, {"PATH": "mr-gate"})
                 scope = json.loads((out / "gate-scope.json").read_text())
                 self.assertEqual(scope["packages"], packages)
                 self.assertEqual(scope["mode"], "packages" if packages else "workspace")
+
+    @unittest.skipUnless(os.name == "posix", "uses the POSIX Cargo adapter deployed on Jenkins")
+    def test_mr_cargo_adapter_preserves_arguments_and_exit_code(self):
+        self.write("tools/cargo", '#!/bin/sh\nprintf "%s\\n" "$@"\nexit 39\n')
+        cargo = self.root / "tools/cargo"
+        cargo.chmod(0o755)
+        wrapper = Path(gate.__file__).resolve().parent / "mr-cargo-bin"
+        # A second invocation with the adapter on PATH must still select real Cargo.
+        with mock.patch.dict(os.environ, PATH=os.pathsep.join(map(str, [wrapper, cargo.parent]))):
+            env = gate.gate_environment()
+        self.assertEqual(Path(env["MR_GATE_REAL_CARGO"]), cargo)
+        self.assertEqual(env["PATH"].split(os.pathsep), [str(wrapper), str(cargo.parent)])
+        for name in ("check", "clippy", "doc"):
+            args = [name, "-p", "example", "--", "lint with spaces", "--keep-going"]
+            result = subprocess.run(["cargo", *args], env=env, capture_output=True, text=True)
+            self.assertEqual(result.stdout.splitlines(), [name, "--keep-going", *args[1:]])
+            self.assertEqual(result.returncode, 39)
+        for args in (["check", "--locked", "--keep-going"], ["fmt", "--check"],
+                     ["metadata", "--no-deps"], ["install", "bot-gate"], ["build", "--release"]):
+            result = subprocess.run(["cargo", *args], env=env, capture_output=True, text=True)
+            self.assertEqual(result.stdout.splitlines(), args)
+            self.assertEqual(result.returncode, 39)
 
     def test_removed_manifest_and_mixed_ci_changes_force_full_checks(self):
         self.write("lib-a/src/lib.rs", "pub fn changed() {}")

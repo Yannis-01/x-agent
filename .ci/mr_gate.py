@@ -3,6 +3,7 @@ from collections import defaultdict
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tomllib
@@ -94,6 +95,18 @@ def gate_command(arguments, packages):
     return args
 
 
+def gate_environment():
+    # BotGate 1.4.2 launches its Cargo steps through PATH. Both checkouts use
+    # the adapter shipped with this build, including when master predates it.
+    wrapper = Path(__file__).resolve().parent / "mr-cargo-bin"
+    path = os.pathsep.join(entry for entry in os.get_exec_path() if Path(entry).resolve() != wrapper)
+    cargo = shutil.which("cargo", path=path)
+    if not cargo:
+        raise FileNotFoundError("cargo is required to run the MR gate")
+    # Keep the cargo filename. Resolving a rustup proxy symlink changes its dispatch.
+    return {**os.environ, "MR_GATE_REAL_CARGO": os.path.abspath(cargo), "PATH": str(wrapper) + os.pathsep + path}
+
+
 def main():
     out_dir = Path(sys.argv[1])
     packages, reason = select_packages(Path.cwd())
@@ -104,7 +117,7 @@ def main():
         "mode": mode, "packages": packages, "reason": reason,
     }), encoding="utf-8")
     args = gate_command(sys.argv[2:], packages)
-    os.execvp(args[0], args)
+    os.execvpe(args[0], args, gate_environment())
 
 
 if __name__ == "__main__":

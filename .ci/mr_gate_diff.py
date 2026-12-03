@@ -3,7 +3,7 @@ from bisect import bisect_right
 from collections import Counter, defaultdict, deque
 import filecmp
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import re
 import subprocess
 
@@ -28,24 +28,42 @@ def run_steps(report):
     return steps
 
 
-def relative_text(value, roots):
-    value = str(value or "")
-    for root in roots:
-        if root:
-            prefix = str(root).rstrip("/\\")
-            value = value.replace(prefix + "/", "").replace(prefix + "\\", "")
-    return value
+class CheckoutPaths:
+    def __init__(self, *roots):
+        absolute = {str(r).replace("\\", "/").rstrip("/") for r in roots if r and
+                    (str(r).startswith("/") or PureWindowsPath(r).is_absolute())}
+        self.prefixes = sorted(absolute - {""}, key=len, reverse=True)
+        alternatives = [r"[/\\]".join(re.escape(p) for p in root.split("/")) for root in self.prefixes]
+        # In diagnostic text and shell commands a path may start after an
+        # opening quote or as an option value. A slash *inside* a path is
+        # never such a boundary, even if its directory is named "workspace".
+        self.token = re.compile(
+            r"""(?<![^\s'"`(\[{<])(?P<option>[\w-]+=)?(?:%s)(?:(?P<slash>[/\\])|(?=$|[\s'"`)\]}>]))"""
+            % "|".join(alternatives)) if alternatives else None
+
+    def source(self, value):
+        path = str(value or "").replace("\\", "/")
+        for prefix in self.prefixes:
+            if path.startswith(prefix + "/"):
+                return path[len(prefix) + 1:]
+        return path.removeprefix("./")
+
+    def text(self, value):
+        value = str(value or "")
+        if not self.token:
+            return value
+        return self.token.sub(lambda m: (m["option"] or "") + ("" if m["slash"] else "."), value)
 
 
-def findings(step, roots):
+def findings(step, paths):
     rows = []
     name = step["name"]
 
     def append(kind, item, code, level, message):
-        path = relative_text(str(item.get("file") or "").replace("\\", "/"), roots).removeprefix("./")
+        path = paths.source(item.get("file"))
         row = {"step": name, "kind": kind, "code": code or name, "level": level or "warning",
                "path": path, "line": item.get("line"), "column": item.get("column"),
-               "message": relative_text(message, roots)}
+               "message": paths.text(message)}
         if "cargoTargets" in item:
             row["cargoTargets"] = item["cargoTargets"]
         rows.append(row)
@@ -186,16 +204,16 @@ def key(row, path, line, column):
 def compare_reports(current, baseline, root, base_root, base_sha):
     """Compare matching completed steps. Missing/incompatible observations remain unclassified."""
     live, old = run_steps(current), run_steps(baseline)
-    current_roots = (current.get("cwd"), root.as_posix())
-    old_roots = (baseline.get("cwd"), base_root.as_posix())
+    current_paths = CheckoutPaths(current.get("cwd"), root)
+    old_paths = CheckoutPaths(baseline.get("cwd"), base_root)
     locations = StagedLocations(root, base_root, base_sha)
     out = {"status": "compared", "base_sha": base_sha, "added_findings": [], "existing_findings": [],
            "resolved_findings": [], "unclassified_findings": [], "uncompared_steps": []}
     compared_steps = 0
     for name in sorted(live.keys() | old.keys()):
         new_step, old_step = live.get(name), old.get(name)
-        now = findings(new_step, current_roots) if new_step else []
-        before = findings(old_step, old_roots) if old_step else []
+        now = findings(new_step, current_paths) if new_step else []
+        before = findings(old_step, old_paths) if old_step else []
         issue = (new_step or {}).get("comparisonUnavailable") or (old_step or {}).get("comparisonUnavailable")
         if issue:
             reason = issue
@@ -204,7 +222,7 @@ def compare_reports(current, baseline, root, base_root, base_sha):
         elif not (comparable_run(new_step, now) and comparable_run(old_step, before)):
             reason = "一侧缺少完整检查结果"
         elif (new_step.get("component") != old_step.get("component") or
-              relative_text(new_step.get("command"), current_roots) != relative_text(old_step.get("command"), old_roots)):
+              current_paths.text(new_step.get("command")) != old_paths.text(old_step.get("command"))):
             reason = "两次执行的检查命令不同"
         else:
             reason = None
