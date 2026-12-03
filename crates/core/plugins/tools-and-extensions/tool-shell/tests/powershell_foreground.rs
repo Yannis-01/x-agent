@@ -115,10 +115,10 @@ async fn powershell_missing_required_policy_is_unavailable() {
 #[cfg(not(windows))]
 #[tokio::test]
 async fn powershell_without_pwsh_is_unavailable_and_with_pwsh_it_runs() {
-    let Some(powershell) = shell_environment::programs()
+    if !shell_environment::programs()
         .into_iter()
-        .find(|(kind, _)| *kind == ShellKind::PowerShell)
-    else {
+        .any(|(kind, _)| *kind == ShellKind::PowerShell)
+    {
         let f = Fixture::configured(
             ShellKind::PowerShell,
             |_, _| {},
@@ -144,9 +144,7 @@ async fn powershell_without_pwsh_is_unavailable_and_with_pwsh_it_runs() {
     };
     let f = Fixture::configured(
         ShellKind::PowerShell,
-        |_, config| {
-            config.shell.powershell = Some(powershell.1);
-        },
+        |_, _| {},
         Some(PreToolDecision::Allow),
     )
     .await;
@@ -154,7 +152,7 @@ async fn powershell_without_pwsh_is_unavailable_and_with_pwsh_it_runs() {
         &f,
         call(
             POWERSHELL_TOOL_NAME,
-            serde_json::json!({"command": "Write-Output 'pwsh:'"}),
+            serde_json::json!({"command": "[Console]::Write('pwsh:')"}),
         ),
     )
     .await;
