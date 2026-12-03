@@ -1,0 +1,64 @@
+[package]
+name = "codeagent-plugin-permission"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "权限插件：会话权限模式、权限规则、六种权限模式和权限判断"
+
+[package.metadata.codeagent]
+domain = "agent-permissions-and-security"
+plugin_id = "permission"
+logical_plugins = ["permission"]
+source_components = ["agent-permission"]
+
+[dependencies]
+
+[ "dependencies"."cordis-plugin-sdk" ]
+"workspace" = true
+
+[ "dependencies"."core-contracts" ]
+"workspace" = true
+
+[ "dependencies"."core-plugin-catalog" ]
+"path" = "../../../../../crates/core/contracts/core-plugin-catalog"
+
+[ "dependencies"."serde" ]
+version = "1"
+features = ["derive"]
+
+[ "dependencies"."serde_json" ]
+"version" = "1"
+
+[ "dependencies"."thiserror" ]
+"version" = "2"
+
+[ "dependencies"."tokio" ]
+"version" = "1"
+features = ["rt", "sync", "time", "macros"]
+
+[ "dependencies"."tree-sitter" ]
+"version" = "0.27.2"
+
+[ "dependencies"."tree-sitter-bash" ]
+"version" = "0.25.1"
+
+[ "dependencies"."tree-sitter-powershell" ]
+"version" = "0.26.6"
+
+[ "dependencies"."configuration-and-feature-flags-contracts" ]
+"workspace" = true
+
+[ "dependencies"."context-management-contracts" ]
+"workspace" = true
+
+[ "dependencies"."tool-execution-contracts" ]
+"workspace" = true
+
+[ "dependencies"."model-access-contracts" ]
+"workspace" = true
+
+[dev-dependencies]
+
+[ "dev-dependencies"."tokio" ]
+"version" = "1"
+features = ["rt", "macros", "time"]
