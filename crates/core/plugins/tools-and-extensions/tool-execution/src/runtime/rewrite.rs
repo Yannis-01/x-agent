@@ -1,11 +1,9 @@
 //! One whole-value producer per bound Cordis step. Transport wrappers
 //! cannot erase its recorded value or propose a replacement through an ack.
-use super::{registry::RewriteEntry, schema::within_limits};
-use cordis_plugin_sdk::{CallbackError, Context, DispatchMode, ListenerCall, ListenerResult};
-use core_contracts::*;
-use tool_execution_contracts::*;
-use tool_execution_contracts::{ToolInputRewriteInput, ToolInputRewriter, ToolRuntimeError};
-use tool_execution_contracts::{ToolInputRewriteBinding, ToolInputRewriteEvent, ToolInputRewriteReceipt, ToolInputRewriteRequest};
+use super::schema::within_limits;
+use cordis_plugin_sdk::{
+    CallbackError, Context, DispatchMode, EventRouting, ListenerCall, ListenerResult,
+};
 use futures_util::FutureExt;
 use serde_json::Value;
 use std::{
@@ -14,9 +12,12 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::sync::Notify;
+use tool_execution_contracts::{
+    ToolInputRewriteEvent, ToolInputRewriteReceipt, ToolInputRewriteRequest,
+};
+use tool_execution_contracts::{ToolInputRewriteInput, ToolInputRewriter, ToolRuntimeError};
 
 pub(crate) struct Assessment {
-    binding: ToolInputRewriteBinding,
     input: Arc<ToolInputRewriteInput>,
     max_bytes: usize,
     max_depth: usize,
@@ -41,13 +42,8 @@ struct ReceiptBinding {
     value: Arc<Value>,
 }
 impl Assessment {
-    fn check(
-        &self,
-        entry: &ToolInputRewriteBinding,
-        request: &ToolInputRewriteRequest,
-    ) -> Result<(), CallbackError> {
-        if !entry.same_instance(&self.binding)
-            || !std::ptr::eq(request.input(), self.input.as_ref())
+    fn check(&self, request: &ToolInputRewriteRequest) -> Result<(), CallbackError> {
+        if !std::ptr::eq(request.input(), self.input.as_ref())
             || !request
                 .binding::<Arc<Self>>()
                 .is_some_and(|bound| std::ptr::eq(bound.as_ref(), self))
@@ -58,19 +54,15 @@ impl Assessment {
     }
     fn begin(
         self: &Arc<Self>,
-        entry: &ToolInputRewriteBinding,
         request: &ToolInputRewriteRequest,
         layer: &Arc<()>,
     ) -> Result<Layer, CallbackError> {
-        self.check(entry, request)?;
+        self.check(request)?;
         let mut state = self
             .state
             .lock()
             .map_err(|_| CallbackError::new("input rewrite state unavailable"))?;
-        if state.closing
-            || !entry.is_active()
-            || state.layers.iter().any(|old| Arc::ptr_eq(old, layer))
-        {
+        if state.closing || state.layers.iter().any(|old| Arc::ptr_eq(old, layer)) {
             drop(state);
             self.fail(ToolRuntimeError::Unavailable);
             return Err(CallbackError::new(
@@ -85,7 +77,6 @@ impl Assessment {
         Ok(Layer(self.clone()))
     }
     pub(crate) async fn produce(
-        entry: ToolInputRewriteBinding,
         request: ToolInputRewriteRequest,
         rewriter: ToolInputRewriter,
     ) -> Result<ToolInputRewriteReceipt, CallbackError> {
@@ -93,13 +84,13 @@ impl Assessment {
             .binding::<Arc<Self>>()
             .ok_or_else(|| CallbackError::new("missing input rewrite assessment"))?
             .clone();
-        assessment.check(&entry, &request)?;
+        assessment.check(&request)?;
         {
             let mut state = assessment
                 .state
                 .lock()
                 .map_err(|_| CallbackError::new("input rewrite state unavailable"))?;
-            if state.closing || state.claimed || !entry.is_active() {
+            if state.closing || state.claimed {
                 return Err(CallbackError::new(
                     "input rewriter is closed or already claimed",
                 ));
@@ -111,7 +102,6 @@ impl Assessment {
             AssertUnwindSafe(async { rewriter(assessment.input.clone()).await }).catch_unwind();
         let result = tokio::select! {
             biased;
-            _=entry.cancelled()=>Err(ToolRuntimeError::Unavailable),
             _=assessment.cancelled()=>Err(ToolRuntimeError::Unavailable),
             result=attempt=>result.unwrap_or(Err(ToolRuntimeError::Unavailable)),
         };
@@ -138,7 +128,6 @@ impl Assessment {
             // Closing only blocks new claims. An already-started producer may
             // finish normally after an outer wrapper drops its next waiter.
             if state.cancelled
-                || !entry.is_active()
                 || assessment.input.cancellation().is_cancelled()
                 || Instant::now() >= assessment.input.deadline()
             {
@@ -155,7 +144,6 @@ impl Assessment {
         Ok(ToolInputRewriteReceipt::new(value, receipt))
     }
     pub(crate) async fn intercept(
-        entry: ToolInputRewriteBinding,
         layer: Arc<()>,
         call: ListenerCall,
     ) -> Result<ListenerResult, CallbackError> {
@@ -166,7 +154,7 @@ impl Assessment {
             .binding::<Arc<Self>>()
             .ok_or_else(|| CallbackError::new("missing input rewrite assessment"))?
             .clone();
-        let _active = assessment.begin(&entry, request, &layer)?;
+        let _active = assessment.begin(request, &layer)?;
         let attempt =
             AssertUnwindSafe(async { call.run()?.resolve::<ToolInputRewriteReceipt>().await })
                 .catch_unwind();
@@ -251,7 +239,7 @@ impl Assessment {
                     if let Some(error) = &state.failed {
                         return Err(error.clone());
                     }
-                    if state.cancelled || !self.binding.is_active() {
+                    if state.cancelled {
                         return Err(ToolRuntimeError::Unavailable);
                     }
                     return state.candidate.clone().ok_or(ToolRuntimeError::Unavailable);
@@ -287,7 +275,6 @@ impl Drop for Cancel {
 }
 
 pub(super) async fn evaluate(
-    entry: &RewriteEntry,
     input: Arc<ToolInputRewriteInput>,
     runtime: &Context,
     cancellation_poll: Duration,
@@ -295,11 +282,7 @@ pub(super) async fn evaluate(
     max_depth: usize,
     max_error_bytes: usize,
 ) -> Result<Arc<Value>, ToolRuntimeError> {
-    if !entry.binding.is_active() {
-        return Err(ToolRuntimeError::Unavailable);
-    }
     let assessment = Arc::new(Assessment {
-        binding: entry.binding.clone(),
         input: input.clone(),
         max_bytes,
         max_depth,
@@ -310,22 +293,18 @@ pub(super) async fn evaluate(
     });
     let _cancel = Cancel(assessment.clone());
     let request = ToolInputRewriteRequest::new(input.clone(), assessment.clone());
-    let context = runtime
-        .with_event_namespace(entry.binding.namespace())
-        .map_err(|_| ToolRuntimeError::Unavailable)?;
-    let selected = context
-        .with_event_routing(entry.binding.routing().clone())
+    let selected = runtime
+        .with_event_routing(EventRouting::Broadcast)
         .events()
-        .dispatch::<ToolInputRewriteEvent>(DispatchMode::Waterfall, request.clone())
+        .dispatch::<ToolInputRewriteEvent>(DispatchMode::Waterfall, request)
         .map_err(|_| ToolRuntimeError::Unavailable)?;
     let returned = {
-        let dispatched = selected.waterfall(|_| async {
-            Err(CallbackError::new("registered input producer absent"))
-        });
+        let dispatched = selected
+            .waterfall(|_| async { Err(CallbackError::new("registered input producer absent")) });
         tokio::pin!(dispatched);
         tokio::select! {
             biased;
-            _=interrupted(entry,&input,cancellation_poll)=>{assessment.cancel();None},
+            _=interrupted(&input,cancellation_poll)=>{assessment.cancel();None},
             result=&mut dispatched=>Some(result),
         }
     };
@@ -335,21 +314,18 @@ pub(super) async fn evaluate(
     }
     tokio::select! {
         biased;
-        _=interrupted(entry,&input,cancellation_poll)=>{assessment.cancel();assessment.seal().await},
+        _=interrupted(&input,cancellation_poll)=>{assessment.cancel();assessment.seal().await},
         recorded=assessment.seal()=>recorded,
     }
 }
-async fn interrupted(entry: &RewriteEntry, input: &ToolInputRewriteInput, poll: Duration) {
+async fn interrupted(input: &ToolInputRewriteInput, poll: Duration) {
     let mut tick = tokio::time::interval(poll);
     let deadline = tokio::time::sleep_until(tokio::time::Instant::from_std(input.deadline()));
     tokio::pin!(deadline);
     loop {
-        if input.cancellation().is_cancelled()
-            || !entry.binding.is_active()
-            || Instant::now() >= input.deadline()
-        {
+        if input.cancellation().is_cancelled() || Instant::now() >= input.deadline() {
             return;
         }
-        tokio::select! {biased;_=entry.binding.cancelled()=>return,_=&mut deadline=>return,_=tick.tick()=>{}}
+        tokio::select! {biased;_=&mut deadline=>return,_=tick.tick()=>{}}
     }
 }

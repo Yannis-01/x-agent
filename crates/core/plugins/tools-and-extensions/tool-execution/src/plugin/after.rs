@@ -1,13 +1,16 @@
 //! Whole-artifact governance with real SDK publication and effect ownership.
 use crate::runtime::after::Assessment;
 use cordis_plugin_sdk::*;
-use core_contracts::*;
-use tool_execution_contracts::*;
-use tool_execution_contracts::{ScopeKey, ToolAfterHandler, ToolAfterRegistration, ToolPolicyId, ToolRuntimeError};
-use tool_execution_contracts::{ToolAfterBinding, ToolAfterEvent, ToolAfterProducer, ToolRuntimeService};
 use std::{
     convert::Infallible,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{Arc, Mutex},
+};
+use tool_execution_contracts::*;
+use tool_execution_contracts::{
+    ScopeKey, ToolAfterHandler, ToolAfterRegistration, ToolPolicyId, ToolRuntimeError,
+};
+use tool_execution_contracts::{
+    ToolAfterBinding, ToolAfterEvent, ToolAfterProducer, ToolRuntimeService,
 };
 
 #[derive(Clone)]
@@ -50,47 +53,20 @@ async fn install(
     let runtime = context
         .service_snapshot::<ToolRuntimeService>()
         .map_err(|_| ToolRuntimeError::Unavailable)?;
-    let outer_ns = context.context().new_event_namespace();
-    let producer_ns = context.context().new_event_namespace();
-    let outer = context
-        .with_event_namespace(outer_ns)
-        .map_err(ResourceError::from)?;
-    let producer = context
-        .with_event_namespace(producer_ns)
-        .map_err(ResourceError::from)?;
-    let receipt = Arc::new(OnceLock::<ToolAfterBinding>::new());
-    for isolated in [&outer, &producer] {
-        let receipt = receipt.clone();
-        isolated.on_listen::<ToolAfterEvent, _>(
-            ListenerOptions::global(),
-            move |registration| {
-                let (receipt, layer) = (receipt.clone(), Arc::new(()));
-                Ok(registration.wrap_async(move |call| {
-                    let (receipt, layer) = (receipt.clone(), layer.clone());
-                    async move {
-                        let binding = receipt
-                            .get()
-                            .ok_or_else(|| CallbackError::new("governance binding not installed"))?
-                            .clone();
-                        Assessment::intercept(binding, layer, call).await
-                    }
-                }))
-            },
-        )?;
-    }
+    context.on_listen::<ToolAfterEvent, _>(ListenerOptions::global(), move |registration| {
+        let layer = Arc::new(());
+        Ok(registration.wrap_async(move |call| {
+            let layer = layer.clone();
+            async move { Assessment::intercept(layer, call).await }
+        }))
+    })?;
     for middleware in &config.middleware {
-        outer.on(middleware.clone())?;
+        context.on(middleware.clone())?;
     }
-    let (binding_receipt, handler) = (receipt.clone(), config.handler.clone());
-    let resource = producer.on(Listener::<ToolAfterEvent>::around(move |_, request, _| {
-        let (receipt, handler) = (binding_receipt.clone(), handler.clone());
-        Box::pin(async move {
-            let binding = receipt
-                .get()
-                .ok_or_else(|| CallbackError::new("governance binding not installed"))?
-                .clone();
-            Assessment::produce(binding, request, handler).await
-        })
+    let handler = config.handler.clone();
+    let resource = context.on(Listener::<ToolAfterEvent>::around(move |_, request, _| {
+        let handler = handler.clone();
+        Box::pin(async move { Assessment::produce(request, handler).await })
     }))?;
     let producer_owner = context
         .context()
@@ -101,19 +77,16 @@ async fn install(
         config.id.clone(),
         config.scope.clone(),
         config.priority,
-        outer_ns,
-        EventRouting::TargetAndAncestors(outer.context().event_scope().clone()),
+        context.context().new_event_namespace(),
+        EventRouting::TargetAndAncestors(context.context().event_scope().clone()),
         context.cancellation(),
         ToolAfterProducer::new(
-            producer_ns,
-            producer.context().event_scope().clone(),
+            context.context().new_event_namespace(),
+            context.context().event_scope().clone(),
             resource,
             producer_owner,
         ),
     );
-    receipt
-        .set(binding.clone())
-        .map_err(|_| ToolRuntimeError::Unavailable)?;
     let owned = Arc::new(Mutex::new(None));
     let (retiring, service) = (owned.clone(), runtime.clone());
     context

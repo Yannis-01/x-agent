@@ -5,11 +5,13 @@ use super::{
 };
 use cordis_plugin_sdk::{Context, DispatchMode, Event, EventRouting, GenerationCancellation};
 use core_contracts::*;
-use tool_execution_contracts::*;
-use observability_service_contracts::{OperationCompletion, OperationErrorClass, OperationExecutionState, OperationFact, OperationKind, OperationOutcome, OperationReference, QueryOperation, RecordedDecision, RecordedNotificationOutcome, RecordedNotificationPhase, RecordedNotificationRejection, RegistryOperation, RuntimeNotificationKind, RuntimeOperationStage};
-use tool_execution_contracts::{AskResolution, PreToolDecision, ScopeKey, ToolAccessPolicy, ToolAfterBinding, ToolAfterRegistration, ToolAskBinding, ToolAskInput, ToolAskRegistration, ToolBeforeBinding, ToolBeforeRegistration, ToolBodyOutput, ToolCall, ToolCallContext, ToolCallOrigin, ToolCancellationView, ToolCatalog, ToolDefinition, ToolExecutionBinding, ToolExecutionFailure, ToolExecutionFeedback, ToolExecutionMode, ToolExecutionRegistration, ToolExecutionReport, ToolExecutionState, ToolGateway, ToolGuardBinding, ToolGuardDecision, ToolGuardRegistration, ToolInfo, ToolInputRewriteBinding, ToolInputRewriteInput, ToolInputRewriteRegistration, ToolInputRewriteReport, ToolInvocationReference, ToolInvocationRegistration, ToolInvocationResult, ToolName, ToolOutcome, ToolPolicyInput, ToolPreparation, ToolPreparationFuture, ToolPreparedCall, ToolPreparedData, ToolProgress, ToolRegistration, ToolRegistrationOptions, ToolRegistryViewChange, ToolRuntimeBackend, ToolRuntimeError, ToolRuntimeFuture, ToolSchemaQuery, ToolSchemaSnapshot};
-use tool_execution_contracts::{ToolFailureEvent, ToolFailureNotice, ToolProgressEvent, ToolProgressNotice, ToolRegistryChangedEvent, ToolRegistryChangedNotice, ToolResultEvent, ToolResultNotice, ToolRunningEvent, ToolRunningNotice};
 use futures_util::FutureExt;
+use observability_service_contracts::{
+    OperationCompletion, OperationErrorClass, OperationExecutionState, OperationFact,
+    OperationKind, OperationOutcome, OperationReference, QueryOperation, RecordedDecision,
+    RecordedNotificationOutcome, RecordedNotificationPhase, RecordedNotificationRejection,
+    RegistryOperation, RuntimeNotificationKind, RuntimeOperationStage,
+};
 use std::{
     future::Future,
     panic::AssertUnwindSafe,
@@ -22,6 +24,26 @@ use std::{
     time::Instant,
 };
 use tokio::sync::{oneshot, watch};
+use tool_execution_contracts::*;
+use tool_execution_contracts::{
+    AskResolution, PreToolDecision, ScopeKey, ToolAccessPolicy, ToolAfterBinding,
+    ToolAfterRegistration, ToolAskBinding, ToolAskInput, ToolAskRegistration, ToolBeforeBinding,
+    ToolBeforeRegistration, ToolBodyOutput, ToolCall, ToolCallContext, ToolCallOrigin,
+    ToolCancellationView, ToolCatalog, ToolDefinition, ToolExecutionBinding, ToolExecutionFailure,
+    ToolExecutionFeedback, ToolExecutionMode, ToolExecutionRegistration, ToolExecutionReport,
+    ToolExecutionState, ToolGateway, ToolGuardBinding, ToolGuardDecision, ToolGuardRegistration,
+    ToolInfo, ToolInputRewriteBinding, ToolInputRewriteInput, ToolInputRewriteRegistration,
+    ToolInputRewriteReport, ToolInvocationReference, ToolInvocationRegistration,
+    ToolInvocationResult, ToolName, ToolOutcome, ToolPolicyInput, ToolPreparation,
+    ToolPreparationFuture, ToolPreparedCall, ToolPreparedData, ToolProgress, ToolRegistration,
+    ToolRegistrationOptions, ToolRegistryViewChange, ToolRuntimeBackend, ToolRuntimeError,
+    ToolRuntimeFuture, ToolSchemaQuery, ToolSchemaSnapshot,
+};
+use tool_execution_contracts::{
+    ToolFailureEvent, ToolFailureNotice, ToolProgressEvent, ToolProgressNotice,
+    ToolRegistryChangedEvent, ToolRegistryChangedNotice, ToolResultEvent, ToolResultNotice,
+    ToolRunningEvent, ToolRunningNotice,
+};
 pub(crate) mod execution;
 
 pub(crate) struct RuntimeEngine {
@@ -350,7 +372,6 @@ impl RuntimeEngine {
                     self.callback(
                         call,
                         super::rewrite::evaluate(
-                            &rewriter,
                             input,
                             &self.context,
                             limits.cancellation_poll,
@@ -474,37 +495,33 @@ impl RuntimeEngine {
         let mut decision = PreToolDecision::Allow;
         let mut ask_reasons = Vec::new();
         let mut failed = policies.missing_required;
-        for policy in &policies.entries {
-            call.boundary(self)?;
-            let evaluated = call
-                .diagnostics
-                .decision(
-                    RuntimeOperationStage::Before,
-                    self.callback(
-                        call,
-                        super::before::evaluate(
-                            policy,
-                            input.clone(),
-                            &self.context,
-                            self.host.limits.cancellation_poll,
-                        ),
-                        ToolRuntimeError::Unavailable,
+        call.boundary(self)?;
+        let evaluated = call
+            .diagnostics
+            .decision(
+                RuntimeOperationStage::Before,
+                self.callback(
+                    call,
+                    super::before::evaluate(
+                        input.clone(),
+                        &self.context,
+                        self.host.limits.cancellation_poll,
                     ),
-                    super::diagnostics::before_decision,
-                )
-                .await;
-            call.boundary(self)?;
-            match evaluated {
-                Ok(next) => {
-                    if let PreToolDecision::Ask { reason } = &next {
-                        ask_reasons.push(reason.clone());
-                    }
-                    decision = super::before::restrict(decision, next);
+                    ToolRuntimeError::Unavailable,
+                ),
+                super::diagnostics::before_decision,
+            )
+            .await;
+        call.boundary(self)?;
+        match evaluated {
+            Ok(next) => {
+                if let PreToolDecision::Ask { reason } = &next {
+                    ask_reasons.push(reason.clone());
                 }
-                Err(_) => failed = true,
+                decision = next;
             }
+            Err(_) => failed = true,
         }
-        let mut ask_snapshot = None;
         call.diagnostics
             .fact(OperationFact::Decision(match &decision {
                 PreToolDecision::Allow | PreToolDecision::Ask { .. } if failed => {
@@ -520,7 +537,6 @@ impl RuntimeEngine {
             }
             PreToolDecision::Ask { .. } if failed => return Err(ToolRuntimeError::Unavailable),
             PreToolDecision::Ask { .. } => {
-                let snapshot = self.registry.ask_snapshot(call.context.access())?;
                 let input = Arc::new(ToolAskInput::new(input.clone(), ask_reasons));
                 let resolution = call
                     .diagnostics
@@ -530,7 +546,6 @@ impl RuntimeEngine {
                             call,
                             async {
                                 Ok(super::ask::evaluate(
-                                    snapshot.clone(),
                                     input,
                                     &self.context,
                                     self.host.limits.cancellation_poll,
@@ -551,7 +566,7 @@ impl RuntimeEngine {
                     }));
                 call.boundary(self)?;
                 match resolution {
-                    AskResolution::Allow => ask_snapshot = Some(snapshot),
+                    AskResolution::Allow => {}
                     AskResolution::Rejected { reason } => {
                         return Ok(denied(reason, self.host.limits.max_error_bytes.get()));
                     }
@@ -622,19 +637,11 @@ impl RuntimeEngine {
             }
         }
         call.boundary(self)?;
-        let extensions = self.registry.execution_snapshot(call.context.access())?;
         let mut required_after = self.host.required_after.clone();
         required_after.extend_from_slice(entry.definition.required_after());
         let after = self
             .registry
             .after_snapshot(call.context.access(), &required_after)?;
-        for entry in &after.entries {
-            if after.required.contains(entry.registration.id())
-                && !entry.binding.producer().is_published(&self.context)
-            {
-                return Err(ToolRuntimeError::Unavailable);
-            }
-        }
         // SDK state is inspected outside Core locks. The admission gate below
         // only rechecks exact instances and atomic run/revocation state.
         for guard in &guards.entries {
@@ -648,8 +655,7 @@ impl RuntimeEngine {
             super::registry::AdmissionChecks {
                 guards: &guards,
                 before: &policies,
-                ask: ask_snapshot.as_ref(),
-                execution: &extensions,
+                ask: None,
                 after: &after,
                 rewritten: call
                     .rewrite_registrations
@@ -685,13 +691,7 @@ impl RuntimeEngine {
             .diagnostics
             .observe(
                 RuntimeOperationStage::Execute,
-                self.execute_stage(
-                    call.clone(),
-                    data,
-                    lease.entry.clone(),
-                    input.clone(),
-                    extensions,
-                ),
+                self.execute_stage(call.clone(), data, lease.entry.clone(), input.clone()),
             )
             .await
             .map_err(|error| bounded_error(error, self.host.limits.max_error_bytes.get()));

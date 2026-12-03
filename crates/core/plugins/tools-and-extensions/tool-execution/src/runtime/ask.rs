@@ -1,10 +1,8 @@
-//! Bound, single-claim Ask waterfall over registered Cordis owners.
-use super::registry::AskSnapshot;
-use cordis_plugin_sdk::{CallbackError, Context, DispatchMode, ListenerCall, ListenerKind, ListenerResult};
-use core_contracts::*;
-use tool_execution_contracts::*;
-use tool_execution_contracts::{AskResolution, ToolAskHandler, ToolAskInput, ToolAskRoute};
-use tool_execution_contracts::{ToolAskBinding, ToolAskEvent, ToolAskRequest};
+//! Public single-claim Ask waterfall over the calling scope.
+use cordis_plugin_sdk::EventRouting;
+use cordis_plugin_sdk::{
+    CallbackError, Context, DispatchMode, ListenerCall, ListenerKind, ListenerResult,
+};
 use futures_util::FutureExt;
 use std::{
     future::Future,
@@ -14,10 +12,11 @@ use std::{
     time::Duration,
 };
 use tokio::sync::Notify;
+use tool_execution_contracts::{AskResolution, ToolAskHandler, ToolAskInput, ToolAskRoute};
+use tool_execution_contracts::{ToolAskEvent, ToolAskRequest};
 
 pub(crate) struct Assessment {
     input: Arc<ToolAskInput>,
-    snapshot: Arc<AskSnapshot>,
     state: Mutex<State>,
     changed: Notify,
     stopped: Notify,
@@ -29,7 +28,7 @@ struct State {
     failed: bool,
     active: usize,
     started: Vec<Arc<()>>,
-    visited: Vec<ToolAskBinding>,
+    visited: usize,
     claimed: bool,
     resolved: Option<AskResolution>,
     restriction: Option<AskResolution>,
@@ -61,7 +60,6 @@ impl Assessment {
     }
     fn begin(
         self: &Arc<Self>,
-        binding: &ToolAskBinding,
         layer: &Arc<()>,
         request: &ToolAskRequest,
     ) -> Result<Completion, CallbackError> {
@@ -75,12 +73,6 @@ impl Assessment {
                 .started
                 .iter()
                 .any(|previous| Arc::ptr_eq(previous, layer))
-            || !binding.is_active()
-            || !self
-                .snapshot
-                .entries
-                .iter()
-                .any(|entry| entry.binding.same_instance(binding))
         {
             state.failed = true;
             return Err(CallbackError::new("Ask layer cannot start"));
@@ -106,7 +98,6 @@ impl Assessment {
     }
     pub(crate) async fn handle(
         &self,
-        binding: &ToolAskBinding,
         request: &ToolAskRequest,
         handler: &ToolAskHandler,
     ) -> Result<Option<AskResolution>, CallbackError> {
@@ -116,16 +107,11 @@ impl Assessment {
                 .state
                 .lock()
                 .map_err(|_| CallbackError::new("Ask assessment unavailable"))?;
-            if state.closed_to_new_work()
-                || state
-                    .visited
-                    .iter()
-                    .any(|previous| previous.same_instance(binding))
-            {
+            if state.closed_to_new_work() {
                 state.failed = true;
                 return Err(CallbackError::new("Ask handler already visited or claimed"));
             }
-            state.visited.push(binding.clone());
+            state.visited += 1;
         }
         // Selection is synchronous and side-effect-free by contract. Interaction
         // is exclusively in the Handle future, after this private claim.
@@ -141,7 +127,7 @@ impl Assessment {
                 .map_err(|_| CallbackError::new("Ask assessment unavailable"))?;
             // Routing may have run concurrent read-only work before returning
             // this future. Recheck the same monotone gate immediately at claim.
-            if state.closed_to_new_work() || !binding.is_active() {
+            if state.closed_to_new_work() {
                 state.failed = true;
                 return Err(CallbackError::new("Ask claim unavailable"));
             }
@@ -242,7 +228,6 @@ fn restrict(current: AskResolution, next: AskResolution) -> AskResolution {
     }
 }
 pub(crate) async fn intercept_layer(
-    binding: ToolAskBinding,
     layer: Arc<()>,
     kind: ListenerKind,
     call: ListenerCall,
@@ -255,7 +240,7 @@ pub(crate) async fn intercept_layer(
         .binding::<Arc<Assessment>>()
         .ok_or_else(|| CallbackError::new("missing Ask assessment"))?
         .clone();
-    let mut completion = assessment.begin(&binding, &layer, &request)?;
+    let mut completion = assessment.begin(&layer, &request)?;
     let attempt = AssertUnwindSafe(async {
         if kind == ListenerKind::Mapper {
             let mapped = call.run()?.resolve::<ToolAskRequest>().await?;
@@ -276,50 +261,28 @@ pub(crate) async fn intercept_layer(
     result
 }
 type ChainFuture = Pin<Box<dyn Future<Output = Result<AskResolution, CallbackError>> + Send>>;
-fn chain(index: usize, assessment: Arc<Assessment>, context: Context) -> ChainFuture {
-    Box::pin(async move {
-        let Some(entry) = assessment.snapshot.entries.get(index) else {
-            return Ok(AskResolution::Unavailable);
-        };
-        let context = context
-            .with_event_namespace(entry.binding.namespace())
-            .map_err(|_| CallbackError::new("Ask namespace unavailable"))?;
-        let request = ToolAskRequest::new(assessment.input.clone(), assessment.clone());
-        let selected = context
-            .with_event_routing(entry.binding.routing().clone())
-            .events()
-            .dispatch::<ToolAskEvent>(DispatchMode::Waterfall, request.clone())
-            .map_err(|_| CallbackError::new("Ask selection unavailable"))?;
-        let downstream = assessment.clone();
-        selected
-            .waterfall(move |request| {
-                let downstream = downstream.clone();
-                let context = context.clone();
-                async move {
-                    downstream.check(&request)?;
-                    chain(index + 1, downstream, context).await
-                }
-            })
-            .await
-            .map_err(|_| CallbackError::new("Ask dispatch failed"))
-    })
-}
 pub(super) async fn evaluate(
-    snapshot: AskSnapshot,
     input: Arc<ToolAskInput>,
     runtime: &Context,
     poll: Duration,
 ) -> AskResolution {
     let assessment = Arc::new(Assessment {
         input,
-        snapshot: Arc::new(snapshot),
         state: Mutex::new(State::default()),
         changed: Notify::new(),
         stopped: Notify::new(),
     });
     let _cancel = Cancel(assessment.clone());
     let returned = {
-        let dispatched = chain(0, assessment.clone(), runtime.clone());
+        let request = ToolAskRequest::new(assessment.input.clone(), assessment.clone());
+        let dispatched = match runtime
+            .with_event_routing(EventRouting::Broadcast)
+            .events()
+            .dispatch::<ToolAskEvent>(DispatchMode::Waterfall, request)
+        {
+            Ok(selected) => selected.waterfall(|_| async { Ok(AskResolution::Unavailable) }),
+            Err(_) => return AskResolution::Unavailable,
+        };
         tokio::pin!(dispatched);
         tokio::select! { biased;
             _ = interrupted(&assessment, poll) => { assessment.cancel(); None },
@@ -341,14 +304,7 @@ async fn interrupted(assessment: &Assessment, poll: Duration) {
     let deadline = tokio::time::sleep_until(tokio::time::Instant::from_std(input.deadline()));
     tokio::pin!(deadline);
     loop {
-        if input.cancellation().is_cancelled()
-            || std::time::Instant::now() >= input.deadline()
-            || assessment
-                .snapshot
-                .entries
-                .iter()
-                .any(|entry| !entry.binding.is_active())
-        {
+        if input.cancellation().is_cancelled() || std::time::Instant::now() >= input.deadline() {
             return;
         }
         tokio::select! { biased; _ = &mut deadline => return, _ = tick.tick() => {} }

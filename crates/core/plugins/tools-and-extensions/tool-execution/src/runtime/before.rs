@@ -1,12 +1,11 @@
-//! Per-invocation evaluator records cannot be weakened by waterfall wrappers.
+//! Public before-policy waterfall over the calling scope. Any listener may
+//! restrict the decision; the Runtime joins every recorded verdict with the
+//! monotonic `restrict` order Deny > Ask > Allow.
+use cordis_plugin_sdk::EventRouting;
 use cordis_plugin_sdk::{
     CallbackError, Context, DispatchMode, GenerationCancellation, ListenerCall, ListenerKind,
     ListenerResult,
 };
-use core_contracts::*;
-use tool_execution_contracts::*;
-use tool_execution_contracts::{PreToolDecision, ToolBeforeEvaluator, ToolPolicyId, ToolPolicyInput, ToolRuntimeError};
-use tool_execution_contracts::{ToolBeforeEvent, ToolBeforeRequest};
 use futures_util::FutureExt;
 use std::{
     panic::AssertUnwindSafe,
@@ -14,9 +13,14 @@ use std::{
     time::Duration,
 };
 use tokio::sync::Notify;
+use tool_execution_contracts::*;
+use tool_execution_contracts::{PreToolDecision, ToolPolicyInput, ToolRuntimeError};
+use tool_execution_contracts::{ToolBeforeEvent, ToolBeforeRequest};
 
+/// One invocation's monotonic decision record. Every actual listener layer
+/// writes its verdict here before the value reaches an enclosing wrapper, so
+/// a wrapper cannot erase a recorded Deny or Ask.
 pub(crate) struct Assessment {
-    id: ToolPolicyId,
     input: Arc<ToolPolicyInput>,
     state: Mutex<AssessmentState>,
     completed: Notify,
@@ -24,23 +28,15 @@ pub(crate) struct Assessment {
 }
 #[derive(Default)]
 struct AssessmentState {
-    claimed: bool,
     sealed: bool,
     completed: bool,
     cancelled: bool,
-    result: Option<Result<PreToolDecision, ToolRuntimeError>>,
     restriction: Option<PreToolDecision>,
-    failed: bool,
     active_layers: usize,
 }
 impl Assessment {
-    fn check_request(
-        &self,
-        id: &ToolPolicyId,
-        request: &ToolBeforeRequest,
-    ) -> Result<(), CallbackError> {
-        if id != &self.id
-            || !std::ptr::eq(request.input(), self.input.as_ref())
+    fn check_request(&self, request: &ToolBeforeRequest) -> Result<(), CallbackError> {
+        if !std::ptr::eq(request.input(), self.input.as_ref())
             || !request
                 .binding::<Arc<Self>>()
                 .is_some_and(|bound| std::ptr::eq(bound.as_ref(), self))
@@ -51,16 +47,14 @@ impl Assessment {
     }
     fn begin_layer(
         self: &Arc<Self>,
-        id: &ToolPolicyId,
         request: &ToolBeforeRequest,
     ) -> Result<LayerCompletion, CallbackError> {
-        self.check_request(id, request)?;
+        self.check_request(request)?;
         let mut state = self
             .state
             .lock()
             .map_err(|_| CallbackError::new("before assessment unavailable"))?;
         if state.sealed {
-            state.failed = true;
             return Err(CallbackError::new("before assessment is sealed"));
         }
         state.active_layers = state
@@ -81,34 +75,13 @@ impl Assessment {
         state.restriction = Some(restrict(current, decision));
         Ok(())
     }
-    pub(super) fn new(id: ToolPolicyId, input: Arc<ToolPolicyInput>) -> Arc<Self> {
-        Arc::new(Self {
-            id,
-            input,
-            state: Mutex::new(AssessmentState::default()),
-            completed: Notify::new(),
-            stopped: Notify::new(),
-        })
-    }
     pub(crate) async fn evaluate(
         &self,
-        id: &ToolPolicyId,
         request: &ToolBeforeRequest,
         evaluator: &ToolBeforeEvaluator,
         owner: &GenerationCancellation,
     ) -> Result<PreToolDecision, CallbackError> {
-        self.check_request(id, request)?;
-        {
-            let mut state = self
-                .state
-                .lock()
-                .map_err(|_| CallbackError::new("before assessment unavailable"))?;
-            if state.claimed || state.sealed {
-                return Err(CallbackError::new("invalid or repeated before evaluation"));
-            }
-            state.claimed = true;
-        }
-        let _completion = AssessmentCompletion(self);
+        self.check_request(request)?;
         let attempt =
             AssertUnwindSafe(async { evaluator(self.input.clone()).await }).catch_unwind();
         let result = tokio::select! {
@@ -117,11 +90,15 @@ impl Assessment {
             _ = self.cancelled() => Err(ToolRuntimeError::Unavailable),
             result = attempt => result.unwrap_or(Err(ToolRuntimeError::Unavailable)),
         };
-        self.state
-            .lock()
-            .map_err(|_| CallbackError::new("before assessment unavailable"))?
-            .result = Some(result.clone());
         result.map_err(|_| CallbackError::new("before evaluator failed"))
+    }
+    pub(super) fn new(input: Arc<ToolPolicyInput>) -> Arc<Self> {
+        Arc::new(Self {
+            input,
+            state: Mutex::new(AssessmentState::default()),
+            completed: Notify::new(),
+            stopped: Notify::new(),
+        })
     }
     fn cancel(&self) {
         if let Ok(mut state) = self.state.lock() {
@@ -158,20 +135,10 @@ impl Assessment {
                     .map_err(|_| ToolRuntimeError::Unavailable)?;
                 state.sealed = true;
                 if state.active_layers == 0 {
-                    if !state.claimed || !state.completed {
+                    if state.cancelled {
                         return Err(ToolRuntimeError::Unavailable);
                     }
-                    let mut decision = state.restriction.clone().unwrap_or(PreToolDecision::Allow);
-                    if let Some(Ok(recorded)) = &state.result {
-                        decision = restrict(decision, recorded.clone());
-                    }
-                    if matches!(decision, PreToolDecision::Deny { .. }) {
-                        return Ok(decision);
-                    }
-                    if state.failed || !matches!(state.result, Some(Ok(_))) {
-                        return Err(ToolRuntimeError::Unavailable);
-                    }
-                    return Ok(decision);
+                    return Ok(state.restriction.clone().unwrap_or(PreToolDecision::Allow));
                 }
             }
             completed.await;
@@ -179,10 +146,9 @@ impl Assessment {
     }
 }
 /// Records every actual layer result before it reaches an enclosing wrapper.
-/// This uses the SDK's existing registration interceptor only in the private
-/// before namespace; it does not change generic waterfall semantics.
+/// This uses the SDK's existing registration interceptor; it does not change
+/// generic waterfall semantics.
 pub(crate) async fn intercept_layer(
-    id: ToolPolicyId,
     kind: ListenerKind,
     call: ListenerCall,
 ) -> Result<ListenerResult, CallbackError> {
@@ -194,11 +160,11 @@ pub(crate) async fn intercept_layer(
         .binding::<Arc<Assessment>>()
         .ok_or_else(|| CallbackError::new("missing before assessment"))?
         .clone();
-    let mut layer = assessment.begin_layer(&id, &request)?;
+    let mut layer = assessment.begin_layer(&request)?;
     let attempt = AssertUnwindSafe(async {
         if kind == ListenerKind::Mapper {
             let mapped = call.run()?.resolve::<ToolBeforeRequest>().await?;
-            assessment.check_request(&id, &mapped)?;
+            assessment.check_request(&mapped)?;
             Ok(ListenerResult::value(mapped))
         } else {
             let decision = call.run()?.resolve::<PreToolDecision>().await?;
@@ -222,12 +188,7 @@ struct LayerCompletion {
 impl Drop for LayerCompletion {
     fn drop(&mut self) {
         if let Ok(mut state) = self.assessment.state.lock() {
-            state.failed |= !self.succeeded;
-            if state.active_layers == 0 {
-                state.failed = true;
-            } else {
-                state.active_layers -= 1;
-            }
+            state.active_layers = state.active_layers.saturating_sub(1);
         }
         self.assessment.completed.notify_waiters();
     }
@@ -238,21 +199,9 @@ impl Drop for CancelAssessment {
         self.0.cancel();
     }
 }
-struct AssessmentCompletion<'a>(&'a Assessment);
-impl Drop for AssessmentCompletion<'_> {
-    fn drop(&mut self) {
-        if let Ok(mut state) = self.0.state.lock() {
-            if state.result.is_none() {
-                state.result = Some(Err(ToolRuntimeError::Unavailable));
-            }
-            state.completed = true;
-        }
-        self.0.completed.notify_waiters();
-    }
-}
 
-/// A restrictive join: neither a wrapper's return nor the private evaluator
-/// record can erase a Deny or Ask recorded by the other.
+/// A restrictive join: no listener's return can erase a Deny or Ask recorded
+/// by another.
 pub(super) fn restrict(current: PreToolDecision, next: PreToolDecision) -> PreToolDecision {
     match (current, next) {
         (PreToolDecision::Ask { reason: left }, PreToolDecision::Ask { reason: right }) => {
@@ -271,43 +220,32 @@ pub(super) fn restrict(current: PreToolDecision, next: PreToolDecision) -> PreTo
         _ => PreToolDecision::Allow,
     }
 }
+/// One public waterfall over the calling scope. The terminal allows unless a
+/// listener denied, asked, or failed; failure stays Unavailable because a
+/// failed policy layer must not silently authorize a call.
 pub(super) async fn evaluate(
-    entry: &super::registry::BeforeEntry,
     input: Arc<ToolPolicyInput>,
     runtime: &Context,
     cancellation_poll: Duration,
 ) -> Result<PreToolDecision, ToolRuntimeError> {
-    if !entry.binding.is_active() {
-        return Err(ToolRuntimeError::Unavailable);
-    }
-    let assessment = Assessment::new(entry.registration.id().clone(), input.clone());
+    let assessment = Assessment::new(input.clone());
     let _cancel_assessment = CancelAssessment(assessment.clone());
     let request = ToolBeforeRequest::new(input.clone(), assessment.clone());
-    // Dispatch from the Runtime generation, never from the producer's staged
-    // apply context. Uncommitted policy listeners must not authorize calls.
-    let context = runtime
-        .with_event_namespace(entry.binding.namespace())
-        .map_err(|_| ToolRuntimeError::Unavailable)?;
-    let selected = context
-        .with_event_routing(entry.binding.routing().clone())
+    let selected = runtime
+        .with_event_routing(EventRouting::Broadcast)
         .events()
-        .dispatch::<ToolBeforeEvent>(DispatchMode::Waterfall, request.clone())
+        .dispatch::<ToolBeforeEvent>(DispatchMode::Waterfall, request)
         .map_err(|_| ToolRuntimeError::Unavailable)?;
-    let returned = {
-        let dispatched = selected.waterfall(|_| async {
-            Err(CallbackError::new("required evaluator did not run"))
-        });
-        tokio::pin!(dispatched);
-        tokio::select! {
-            biased;
-            _ = interrupted(entry, &input, cancellation_poll) => { assessment.cancel(); None },
-            result = &mut dispatched => Some(result),
-        }
-        // The native read-only controller future and its claims drop here.
+    let dispatched = selected.waterfall(|_| async { Ok(PreToolDecision::Allow) });
+    tokio::pin!(dispatched);
+    let returned = tokio::select! {
+        biased;
+        _ = interrupted(&input, cancellation_poll) => { assessment.cancel(); None },
+        result = &mut dispatched => Some(result),
     };
     let recorded = tokio::select! {
         biased;
-        _ = interrupted(entry, &input, cancellation_poll) => { assessment.cancel(); assessment.seal().await? },
+        _ = interrupted(&input, cancellation_poll) => { assessment.cancel(); assessment.seal().await? },
         recorded = assessment.seal() => recorded?,
     };
     match returned {
@@ -317,21 +255,14 @@ pub(super) async fn evaluate(
     }
 }
 
-async fn interrupted(
-    entry: &super::registry::BeforeEntry,
-    input: &ToolPolicyInput,
-    poll: Duration,
-) {
+async fn interrupted(input: &ToolPolicyInput, poll: Duration) {
     let mut tick = tokio::time::interval(poll);
     let deadline = tokio::time::sleep_until(tokio::time::Instant::from_std(input.deadline()));
     tokio::pin!(deadline);
     loop {
-        if input.cancellation().is_cancelled()
-            || !entry.binding.is_active()
-            || std::time::Instant::now() >= input.deadline()
-        {
+        if input.cancellation().is_cancelled() || std::time::Instant::now() >= input.deadline() {
             return;
         }
-        tokio::select! { biased; _ = entry.binding.cancelled() => return, _ = &mut deadline => return, _ = tick.tick() => {} }
+        tokio::select! { biased; _ = &mut deadline => return, _ = tick.tick() => {} }
     }
 }

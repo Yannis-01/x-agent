@@ -1,13 +1,16 @@
 //! Trusted typed extension producers on the existing Runtime service.
 use crate::runtime::engine::execution::{Session, Stage};
 use cordis_plugin_sdk::*;
-use core_contracts::*;
-use tool_execution_contracts::*;
-use tool_execution_contracts::{ScopeKey, ToolAroundHandler, ToolDelegateHandler, ToolRuntimeError};
-use tool_execution_contracts::{ToolDelegateEvent, ToolDelegation, ToolExecuteEvent, ToolExecutionBinding, ToolRuntimeService};
 use std::{
     convert::Infallible,
     sync::{Arc, Mutex},
+};
+use tool_execution_contracts::*;
+use tool_execution_contracts::{
+    ScopeKey, ToolAroundHandler, ToolDelegateHandler, ToolRuntimeError,
+};
+use tool_execution_contracts::{
+    ToolDelegateEvent, ToolDelegation, ToolExecuteEvent, ToolExecutionBinding, ToolRuntimeService,
 };
 
 #[derive(Clone)]
@@ -40,61 +43,48 @@ impl Plugin for ToolExecutionExtensionPlugin {
         let runtime = context
             .service_snapshot::<ToolRuntimeService>()
             .map_err(|_| ToolRuntimeError::Unavailable)?;
-        let namespace = context.context().new_event_namespace();
-        let isolated = context
-            .with_event_namespace(namespace)
-            .map_err(ResourceError::from)?;
         let binding = ToolExecutionBinding::new(
             config.scope.clone(),
             config.priority,
-            namespace,
-            EventRouting::TargetAndAncestors(isolated.context().event_scope().clone()),
+            context.context().new_event_namespace(),
+            EventRouting::TargetAndAncestors(context.context().event_scope().clone()),
             context.cancellation(),
             config.around.is_some(),
             config.delegate.is_some(),
         );
+        let layer = Arc::new(());
         if let Some(handler) = &config.around {
-            let intercept = binding.clone();
-            isolated.on_listen::<ToolExecuteEvent, _>(
+            let layer = layer.clone();
+            context.on_listen::<ToolExecuteEvent, _>(
                 ListenerOptions::global(),
                 move |registration| {
-                    let entry = intercept.clone();
-                    let layer = Arc::new(());
+                    let layer = layer.clone();
                     Ok(registration.wrap_async(move |call| {
-                        Session::intercept(entry.clone(), Stage::Around, layer.clone(), call)
+                        Session::intercept(Stage::Around, layer.clone(), call)
                     }))
                 },
             )?;
-            let (entry, handler) = (binding.clone(), handler.clone());
-            isolated.on(Listener::<ToolExecuteEvent>::around(
-                move |_, request, next| {
-                    Box::pin(Session::around(
-                        entry.clone(),
-                        request,
-                        handler.clone(),
-                        next,
-                    ))
-                },
+            let handler = handler.clone();
+            context.on(Listener::<ToolExecuteEvent>::around(
+                move |_, request, next| Box::pin(Session::around(request, handler.clone(), next)),
             ))?;
         }
         if let Some(handler) = &config.delegate {
-            let intercept = binding.clone();
-            isolated.on_listen::<ToolDelegateEvent, _>(
+            context.on_listen::<ToolDelegateEvent, _>(
                 ListenerOptions::global(),
                 move |registration| {
-                    let entry = intercept.clone();
-                    let layer = Arc::new(());
+                    let layer = layer.clone();
                     Ok(registration.wrap_async(move |call| {
-                        Session::intercept(entry.clone(), Stage::Delegate, layer.clone(), call)
+                        Session::intercept(Stage::Delegate, layer.clone(), call)
                     }))
                 },
             )?;
-            let (entry, handler) = (binding.clone(), handler.clone());
-            isolated.on(Listener::<ToolDelegateEvent>::around(
+            let handler = handler.clone();
+            context.on(Listener::<ToolDelegateEvent>::around(
                 move |_, request, next| {
-                    let (entry, handler) = (entry.clone(), handler.clone());
+                    let handler = handler.clone();
                     Box::pin(async move {
-                        match Session::delegate(entry, request.clone(), handler).await? {
+                        match Session::delegate(request.clone(), handler).await? {
                             Some(output) => Ok(ToolDelegation::Handled(output)),
                             None => next.run(request).await,
                         }
