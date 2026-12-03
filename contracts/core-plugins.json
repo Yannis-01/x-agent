@@ -50,6 +50,34 @@
       "delivery": "mvp"
     },
     {
+      "plugin_id": "tool_fs",
+      "domain": "tools-and-extensions",
+      "directory": "crates/core/plugins/tools-and-extensions/tool-fs",
+      "package": "codeagent-plugin-tool-fs",
+      "delivery": "mvp"
+    },
+    {
+      "plugin_id": "tool_fs_search",
+      "domain": "tools-and-extensions",
+      "directory": "crates/core/plugins/tools-and-extensions/tool-fs-search",
+      "package": "codeagent-plugin-tool-fs-search",
+      "delivery": "mvp"
+    },
+    {
+      "plugin_id": "tool_shell",
+      "domain": "tools-and-extensions",
+      "directory": "crates/core/plugins/tools-and-extensions/tool-shell",
+      "package": "codeagent-plugin-tool-shell",
+      "delivery": "mvp"
+    },
+    {
+      "plugin_id": "tool_ask_user",
+      "domain": "tools-and-extensions",
+      "directory": "crates/core/plugins/tools-and-extensions/tool-ask-user",
+      "package": "codeagent-plugin-tool-ask-user",
+      "delivery": "mvp"
+    },
+    {
       "plugin_id": "extension_management",
       "domain": "tools-and-extensions",
       "directory": "crates/core/plugins/tools-and-extensions/extension-management",
@@ -286,41 +314,6 @@
       "domain": "interfaces-and-services",
       "directory": "crates/core/plugins/interfaces-and-services/cli-permission-commands",
       "package": "codeagent-plugin-cli-permission-commands",
-      "delivery": "mvp"
-    },
-    {
-      "plugin_id": "tool_runtime",
-      "domain": "tools-and-extensions",
-      "directory": "crates/core/plugins/tools-and-extensions/tool-runtime",
-      "package": "codeagent-plugin-tool-runtime",
-      "delivery": "mvp"
-    },
-    {
-      "plugin_id": "tool_fs",
-      "domain": "tools-and-extensions",
-      "directory": "crates/core/plugins/tools-and-extensions/tool-fs",
-      "package": "codeagent-plugin-tool-fs",
-      "delivery": "mvp"
-    },
-    {
-      "plugin_id": "tool_fs_search",
-      "domain": "tools-and-extensions",
-      "directory": "crates/core/plugins/tools-and-extensions/tool-fs-search",
-      "package": "codeagent-plugin-tool-fs-search",
-      "delivery": "mvp"
-    },
-    {
-      "plugin_id": "tool_shell",
-      "domain": "tools-and-extensions",
-      "directory": "crates/core/plugins/tools-and-extensions/tool-shell",
-      "package": "codeagent-plugin-tool-shell",
-      "delivery": "mvp"
-    },
-    {
-      "plugin_id": "tool_ask_user",
-      "domain": "tools-and-extensions",
-      "directory": "crates/core/plugins/tools-and-extensions/tool-ask-user",
-      "package": "codeagent-plugin-tool-ask-user",
       "delivery": "mvp"
     }
   ],
