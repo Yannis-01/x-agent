@@ -9,6 +9,7 @@
 //! 边界，使引擎主体与测试不受影响。
 //! TODO(design): 压缩后关键内容恢复、附件重声明与会话 start hooks 依赖 fs / 附件服务，
 //! 当前只保证摘要正文生成；compact 主流程提交边界后由后续插件补齐恢复链。
+//! TODO(design): pass 2 近期交互轨迹（第 12 节）尚未接入，当前只产 pass 1 的 1-11 节。
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -36,8 +37,8 @@ use super::timing::CompactTiming;
 use super::timing::CompactTimingRecord;
 
 const LOG_TARGET: &str = "codeagent_compact_llm";
-/// 摘要请求的保守输入预算；模型运行时会按实际模型限制再次裁剪。
-const SUMMARY_REQUEST_TOKEN_BUDGET: u64 = 200_000;
+/// 摘要请求的最大输出 token（设计 `ARGS_MAX_OUTPUT_TOKENS_FOR_SUMMARY` 默认 20000）。
+const SUMMARY_MAX_OUTPUT_TOKENS: u64 = 20_000;
 /// 单次摘要模型调用的最长等待时间。
 const SUMMARY_MODEL_TIMEOUT: Duration = Duration::from_secs(300);
 /// 模型把错误文案当作正文返回时的前缀（与 API 错误文案约定一致）。
@@ -111,14 +112,21 @@ impl CompactEngine for CompactLlm {
         message_id: Option<MessageId>,
     ) -> BoxFuture<'a, Result<String, CompactError>> {
         Box::pin(async move {
-            let (summarized, _kept) =
+            let (summarized, kept) =
                 prompt::select_messages(&request.messages, direction, message_id.as_ref())?;
             if summarized.len() < 2 {
                 return Err(CompactError::NotEnoughMessages);
             }
-            let (mut summary_instructions, mut transcript) = prompt::build_messages(
+            // From 方向按设计发送全量消息（缓存前缀策略），但只摘要 pivot 之后的段。
+            let (prompt_messages, marker) = if direction == Some(CompactDirection::From) {
+                (&request.messages, Some(kept.len()))
+            } else {
+                (&summarized, None)
+            };
+            let (mut summary_instructions, mut transcript) = prompt::build_messages_with_marker(
                 &request.system_prompt,
-                &summarized,
+                prompt_messages,
+                marker,
                 instructions.as_deref(),
                 direction,
             );
@@ -148,7 +156,8 @@ impl CompactEngine for CompactLlm {
                 }
                 let Some((next_instructions, next_transcript)) = prompt::build_recovery_messages(
                     &request.system_prompt,
-                    &summarized,
+                    prompt_messages,
+                    marker,
                     instructions.as_deref(),
                     direction,
                     phase,
@@ -264,7 +273,8 @@ impl SummaryClient for RuntimeSummaryClient {
             context.session_id = Some(session_id.clone());
             let request = KernelModelRequest {
                 messages: &messages,
-                remaining_tokens: SUMMARY_REQUEST_TOKEN_BUDGET,
+                remaining_tokens: SUMMARY_MAX_OUTPUT_TOKENS,
+                // 内部摘要调用不消耗用户轮次预算；显式标记为不设成本上限。
                 remaining_cost_micros: u64::MAX,
             };
             let reply = call.complete(request, context).await.map_err(|failure| {

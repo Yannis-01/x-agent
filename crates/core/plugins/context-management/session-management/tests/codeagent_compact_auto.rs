@@ -155,6 +155,7 @@ struct RequestRecord {
 struct FakeCompact {
     requests: Arc<Mutex<Vec<RequestRecord>>>,
     result: Arc<Mutex<FakeResult>>,
+    gate: Arc<Mutex<Option<tokio::sync::oneshot::Receiver<()>>>>,
 }
 
 impl FakeCompact {
@@ -175,7 +176,11 @@ impl CompactApi for FakeCompact {
             instructions: request.custom_instructions,
         });
         let result = *self.result.lock().unwrap();
+        let gate = self.gate.lock().unwrap().take();
         Box::pin(async move {
+            if let Some(gate) = gate {
+                let _ = gate.await;
+            }
             match result {
                 FakeResult::Success => Ok(CompactionCommitted {
                     revision: MessageRevision {
@@ -282,6 +287,7 @@ async fn harness(
     let compact = FakeCompact {
         requests: Arc::default(),
         result: Arc::new(Mutex::new(result)),
+        gate: Arc::default(),
     };
     let published = compact.clone();
     root.plugin(
@@ -554,6 +560,63 @@ async fn closing_the_session_clears_its_breaker() {
     )
     .await;
     assert_eq!(harness.compact.requests().len(), 4);
+}
+
+#[tokio::test]
+async fn closing_the_session_during_compaction_does_not_resurrect_tracking_state() {
+    let harness = harness(config(), 190_000, 200_000, FakeResult::Failed).await;
+    let session = SessionId::from("s");
+    let (release, gate) = tokio::sync::oneshot::channel();
+    *harness.compact.gate.lock().unwrap() = Some(gate);
+
+    emit(
+        &harness.root,
+        turn_start(&session, "t1", "repl_main_thread"),
+    )
+    .await;
+    harness
+        .root
+        .emit::<SessionClosedEvent>(SessionClosedPayload {
+            session_id: session.clone(),
+        })
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    release.send(()).unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    for turn in ["t2", "t3", "t4"] {
+        emit(
+            &harness.root,
+            turn_start(&session, turn, "repl_main_thread"),
+        )
+        .await;
+    }
+
+    // 若关闭后在途失败把状态复活，熔断会在 t4 之前打开，只有 3 次请求。
+    assert_eq!(harness.compact.requests().len(), 4);
+}
+
+#[tokio::test]
+async fn a_second_turn_start_while_compaction_is_in_flight_does_not_request_again() {
+    let harness = harness(config(), 190_000, 200_000, FakeResult::Success).await;
+    let session = SessionId::from("s");
+    let (release, gate) = tokio::sync::oneshot::channel();
+    *harness.compact.gate.lock().unwrap() = Some(gate);
+
+    emit(
+        &harness.root,
+        turn_start(&session, "t1", "repl_main_thread"),
+    )
+    .await;
+    emit(
+        &harness.root,
+        turn_start(&session, "t2", "repl_main_thread"),
+    )
+    .await;
+
+    assert_eq!(harness.compact.requests().len(), 1);
+    release.send(()).unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
 }
 
 #[test]

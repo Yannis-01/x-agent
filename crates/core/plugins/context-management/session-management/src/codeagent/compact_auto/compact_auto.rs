@@ -231,27 +231,28 @@ impl CompactAuto {
             CompactionFailure,
         >,
     ) {
-        let (reason, error) = match outcome {
-            Ok(_) => {
-                self.sessions()
-                    .entry(session_id.clone())
-                    .or_default()
-                    .record_success();
-                (CompactionEndReason::Auto, None)
-            }
+        let (reason, error, record) = match outcome {
+            Ok(_) => (CompactionEndReason::Auto, None, Some(true)),
             Err(CompactionFailure::Aborted { .. }) => {
                 // abort 不计入熔断计数。
-                (CompactionEndReason::Aborted, None)
+                (CompactionEndReason::Aborted, None, None)
             }
             Err(CompactionFailure::Failed { error, .. }) => {
-                self.sessions()
-                    .entry(session_id.clone())
-                    .or_default()
-                    .record_failure();
-                (CompactionEndReason::Auto, Some(error))
+                (CompactionEndReason::Auto, Some(error), Some(false))
             }
         };
-        self.clear_compacting(session_id);
+        {
+            let mut sessions = self.sessions();
+            // 会话已关闭时不再重建状态，避免在途压缩把已清理的会话复活。
+            if let Some(state) = sessions.get_mut(session_id) {
+                state.end_compaction();
+                match record {
+                    Some(true) => state.record_success(),
+                    Some(false) => state.record_failure(),
+                    None => {}
+                }
+            }
+        }
         // TODO(design): 摘要增量文本来自 compact 主流程；当前回执不含正文，delta 事件待接入。
         let ended = CompactionEnded {
             session_id: session_id.clone(),

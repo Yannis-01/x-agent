@@ -55,12 +55,15 @@ impl Plugin for CompactLlmPlugin {
         (): &Self::Input,
     ) -> Result<(), Self::ApplyError> {
         let compact = context.service_snapshot::<CompactService>()?;
+        // 先发布服务：provide 失败时不会留下无法撤销的引擎注册。
+        context.provide(Arc::new(CompactLlmService))?;
+        // TODO(design): compact 的引擎槽是 OnceLock，暂不支持同代替换；热更新二次 apply
+        // 会得到 EngineAlreadyRegistered，待 compact 提供代次化注册接口后消除。
         let engine = CompactLlm::new(context.clone());
         compact
             .api
             .register_engine(Box::new(engine))
             .map_err(CompactLlmPluginError::Engine)?;
-        context.provide(Arc::new(CompactLlmService))?;
         Ok(())
     }
 }

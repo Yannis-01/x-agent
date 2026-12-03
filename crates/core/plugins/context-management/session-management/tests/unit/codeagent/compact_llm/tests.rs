@@ -18,6 +18,11 @@ use core_contracts::SessionId;
 use super::*;
 use crate::codeagent::compact_llm::prompt;
 
+#[test]
+fn summary_output_budget_matches_the_design() {
+    assert_eq!(SUMMARY_MAX_OUTPUT_TOKENS, 20_000);
+}
+
 fn message(id: &str, role: MessageRole, text: &str) -> Message {
     Message {
         id: MessageId(id.to_owned()),
@@ -82,6 +87,8 @@ struct FakeClient {
     results: Mutex<VecDeque<Result<String, CompactError>>>,
     prompts: Mutex<Vec<String>>,
     models: Mutex<Vec<String>>,
+    systems: Mutex<Vec<String>>,
+    transcripts: Mutex<Vec<String>>,
 }
 
 impl FakeClient {
@@ -114,6 +121,14 @@ impl FakeClient {
     fn models(&self) -> Vec<String> {
         self.models.lock().unwrap().clone()
     }
+
+    fn systems(&self) -> Vec<String> {
+        self.systems.lock().unwrap().clone()
+    }
+
+    fn transcripts(&self) -> Vec<String> {
+        self.transcripts.lock().unwrap().clone()
+    }
 }
 
 impl SummaryClient for FakeClient {
@@ -128,6 +143,8 @@ impl SummaryClient for FakeClient {
             .lock()
             .unwrap()
             .push(format!("{system_prompt}\n{transcript}"));
+        self.systems.lock().unwrap().push(system_prompt.to_owned());
+        self.transcripts.lock().unwrap().push(transcript.to_owned());
         self.models.lock().unwrap().push(model.0.clone());
         let result = self
             .results
@@ -361,7 +378,19 @@ fn engine_returns_the_model_summary_and_forwards_the_context_model() {
 }
 
 #[test]
-fn engine_uses_the_partial_prompt_and_only_the_selected_segment() {
+fn engine_keeps_system_instructions_and_untrusted_transcript_in_separate_roles() {
+    let client = FakeClient::returning("SUMMARY");
+    let request = request(conversation());
+
+    compact(&engine(client.clone()), &request, None, None, None).unwrap();
+
+    assert!(client.systems()[0].contains("system instructions"));
+    assert!(client.transcripts()[0].contains("first request"));
+    assert!(!client.transcripts()[0].contains("system instructions"));
+}
+
+#[test]
+fn engine_uses_the_partial_prompt_and_sends_all_messages_for_from() {
     let client = FakeClient::returning("SUMMARY");
     let request = request(conversation());
 
@@ -376,9 +405,11 @@ fn engine_uses_the_partial_prompt_and_only_the_selected_segment() {
 
     let prompt = &client.prompts()[0];
     assert!(prompt.contains("RECENT"));
+    assert!(prompt.contains("[recent messages to summarize start here]"));
     assert!(prompt.contains("second request"));
     assert!(prompt.contains("second answer"));
-    assert!(!prompt.contains("first request"));
+    // From 方向发送全量消息，利用已有缓存前缀；仅摘要段靠标记区分。
+    assert!(prompt.contains("first request"));
 }
 
 #[test]
@@ -423,6 +454,8 @@ fn tool_conversation() -> Vec<Message> {
         tool_result("t1", "old result"),
         tool_result("t2", "recent one"),
         tool_result("t3", "recent two"),
+        message("m5", MessageRole::User, "next request"),
+        message("m6", MessageRole::Assistant, "next answer"),
     ]
 }
 
@@ -452,7 +485,7 @@ fn prompt_too_long_after_two_recoveries_returns_prompt_too_long() {
         Err(CompactError::PromptTooLong),
         Err(CompactError::PromptTooLong),
     ]);
-    let request = request(conversation());
+    let request = request(tool_conversation());
 
     let error = compact(&engine(client.clone()), &request, None, None, None).unwrap_err();
 
@@ -461,11 +494,41 @@ fn prompt_too_long_after_two_recoveries_returns_prompt_too_long() {
 }
 
 #[test]
+fn prompt_too_long_without_trimmable_history_stops_without_resending() {
+    let client = FakeClient::sequence(vec![
+        Err(CompactError::PromptTooLong),
+        Err(CompactError::PromptTooLong),
+    ]);
+    let request = request(conversation());
+
+    let error = compact(&engine(client.clone()), &request, None, None, None).unwrap_err();
+
+    assert_eq!(error, CompactError::PromptTooLong);
+    assert_eq!(client.prompts().len(), 1);
+}
+
+#[test]
+fn oversized_transcripts_are_truncated_below_the_request_limit() {
+    let huge = "x".repeat(300_000);
+    let messages = vec![
+        message("m1", MessageRole::User, &huge),
+        message("m2", MessageRole::Assistant, "tail stays"),
+    ];
+
+    let (_, transcript) = prompt::build_messages(&[], &messages, None, None);
+
+    assert!(transcript.len() <= 180_000);
+    assert!(transcript.contains("[... transcript truncated to fit the model request ...]"));
+    assert!(transcript.contains("tail stays"));
+}
+
+#[test]
 fn timing_ring_keeps_only_the_latest_records_and_records_steps() {
     let timing = CompactTiming::with_capacity(3);
     let mut handle = timing.start(CompactStrategy::Auto, CompactTrigger::Manual);
     timing.record_step(&mut handle, "pre_hooks", 12, true);
     timing.record_step(&mut handle, "llm_summary", 34, false);
+    timing.record_step(&mut handle, "post_hooks", 5, true);
 
     assert!(
         timing
@@ -477,7 +540,10 @@ fn timing_ring_keeps_only_the_latest_records_and_records_steps() {
 
     let records = timing.recent_records();
     assert_eq!(records.len(), 3);
+    // 容量 3：最早的 pre_hooks 被淘汰，只保留最近两条步骤与 total。
+    assert_eq!(records[0].step, "llm_summary");
+    assert_eq!(records[1].step, "post_hooks");
     assert_eq!(records.last().unwrap().step, "total");
     assert!(!records.last().unwrap().ok);
-    assert_eq!(records[1].duration_ms, 34);
+    assert_eq!(records[0].duration_ms, 34);
 }

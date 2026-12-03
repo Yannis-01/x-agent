@@ -204,13 +204,25 @@ pub fn select_messages(
 
 /// 把请求快照与摘要段渲染成模型输入：系统提示词归指令消息，消息转录单独成用户消息，
 /// 避免把不可信的会话正文提升进系统角色。
+#[cfg(test)]
 pub fn build_messages(
     system_prompt: &[String],
     summarized: &[Message],
     instructions: Option<&str>,
     direction: Option<CompactDirection>,
 ) -> (String, String) {
-    render(system_prompt, summarized, instructions, direction)
+    render(system_prompt, summarized, None, instructions, direction)
+}
+
+/// 与 `build_messages` 相同，但在 `marker` 指向的消息前插入“待摘要段开始”标记。
+pub fn build_messages_with_marker(
+    system_prompt: &[String],
+    messages: &[Message],
+    marker: Option<usize>,
+    instructions: Option<&str>,
+    direction: Option<CompactDirection>,
+) -> (String, String) {
+    render(system_prompt, messages, marker, instructions, direction)
 }
 
 /// PTL 两阶段恢复：第一次裁历史 tool_result 正文，第二次移出当前轮。
@@ -223,24 +235,49 @@ pub enum RecoveryPhase {
 /// 按恢复阶段重建模型输入；无法再裁剪时返回 `None`，由引擎落 `PromptTooLong`。
 pub fn build_recovery_messages(
     system_prompt: &[String],
-    summarized: &[Message],
+    prompt_messages: &[Message],
+    marker: Option<usize>,
     instructions: Option<&str>,
     direction: Option<CompactDirection>,
     phase: RecoveryPhase,
 ) -> Option<(String, String)> {
-    let recovered = match phase {
-        RecoveryPhase::TrimToolResults => trim_historical_tool_results(summarized, 2),
-        RecoveryPhase::DropCurrentTurn => drop_current_turn(summarized)?,
+    let (recovered, marker) = match phase {
+        RecoveryPhase::TrimToolResults => {
+            let (recovered, changed) = trim_historical_tool_results(prompt_messages, 2);
+            // 一阶段没有任何可裁内容时不再重发同一提示词，直接落 PTL。
+            if !changed {
+                return None;
+            }
+            (recovered, marker)
+        }
+        RecoveryPhase::DropCurrentTurn => {
+            let recovered = drop_current_turn(prompt_messages)?;
+            (
+                recovered.clone(),
+                marker.filter(|index| *index < recovered.len()),
+            )
+        }
     };
     if recovered.len() < 2 {
         return None;
     }
-    Some(render(system_prompt, &recovered, instructions, direction))
+    Some(render(
+        system_prompt,
+        &recovered,
+        marker,
+        instructions,
+        direction,
+    ))
 }
+
+/// 单条请求的转录上限；低于 provider 的 256 KiB 请求体上限，留出提示词余量。
+const MAX_TRANSCRIPT_BYTES: usize = 180_000;
+const TRUNCATION_MARKER: &str = "\n[... transcript truncated to fit the model request ...]\n";
 
 fn render(
     system_prompt: &[String],
-    summarized: &[Message],
+    messages: &[Message],
+    marker: Option<usize>,
     instructions: Option<&str>,
     direction: Option<CompactDirection>,
 ) -> (String, String) {
@@ -254,15 +291,48 @@ fn render(
         prompt.push_str("\n\n");
     }
     let mut transcript = String::new();
-    for message in summarized {
+    for (index, message) in messages.iter().enumerate() {
+        if marker == Some(index) {
+            transcript.push_str("[recent messages to summarize start here]\n");
+        }
         transcript.push_str(&message_text(message));
         transcript.push('\n');
     }
-    (prompt, transcript)
+    (prompt, truncate_transcript(transcript))
+}
+
+fn truncate_transcript(transcript: String) -> String {
+    if transcript.len() <= MAX_TRANSCRIPT_BYTES {
+        return transcript;
+    }
+    let payload = MAX_TRANSCRIPT_BYTES.saturating_sub(TRUNCATION_MARKER.len());
+    let head_end = floor_char_boundary(&transcript, payload / 2);
+    let tail_start = ceil_char_boundary(&transcript, transcript.len() - (payload / 2));
+    let mut truncated = String::with_capacity(MAX_TRANSCRIPT_BYTES);
+    truncated.push_str(&transcript[..head_end]);
+    truncated.push_str(TRUNCATION_MARKER);
+    truncated.push_str(&transcript[tail_start..]);
+    truncated
+}
+
+fn floor_char_boundary(text: &str, index: usize) -> usize {
+    let mut index = index.min(text.len());
+    while index > 0 && !text.is_char_boundary(index) {
+        index -= 1;
+    }
+    index
+}
+
+fn ceil_char_boundary(text: &str, index: usize) -> usize {
+    let mut index = index.min(text.len());
+    while index < text.len() && !text.is_char_boundary(index) {
+        index += 1;
+    }
+    index
 }
 
 /// 把最近 `protect` 条工具结果之前的历史正文替换为占位文本，保留结构与错误标记。
-fn trim_historical_tool_results(messages: &[Message], protect: usize) -> Vec<Message> {
+fn trim_historical_tool_results(messages: &[Message], protect: usize) -> (Vec<Message>, bool) {
     let tool_result_indices: Vec<usize> = messages
         .iter()
         .enumerate()
@@ -276,7 +346,8 @@ fn trim_historical_tool_results(messages: &[Message], protect: usize) -> Vec<Mes
         .collect();
     let keep_from = tool_result_indices.len().saturating_sub(protect);
     let trimmed: Vec<usize> = tool_result_indices[..keep_from].to_vec();
-    messages
+    let changed = !trimmed.is_empty();
+    let messages = messages
         .iter()
         .enumerate()
         .map(|(index, message)| {
@@ -304,7 +375,8 @@ fn trim_historical_tool_results(messages: &[Message], protect: usize) -> Vec<Mes
                 .collect();
             message
         })
-        .collect()
+        .collect();
+    (messages, changed)
 }
 
 /// 移出当前轮：截断到最后一条用户消息之前；没有用户消息或剩余不足两条时放弃。
