@@ -1,5 +1,20 @@
 //! 发布启动时装配的工具目录，调用方仍负责冒用防护、审批和副作用授权。
 
+mod after;
+pub use after::{ToolAfterPolicyConfig, ToolAfterPolicyPlugin};
+mod ask;
+pub use ask::{ToolAskHandlerConfig, ToolAskHandlerPlugin};
+mod before;
+pub use before::{ToolBeforePolicyConfig, ToolBeforePolicyPlugin};
+mod execution;
+pub use execution::{ToolExecutionExtensionConfig, ToolExecutionExtensionPlugin};
+mod guards;
+pub use guards::{ToolGuardConfig, ToolGuardPlugin};
+mod rewrite;
+pub use rewrite::{ToolInputRewriterConfig, ToolInputRewriterPlugin};
+mod runtime;
+pub use runtime::{ToolRuntimeProviderError, ToolRuntimeProviderPlugin};
+
 mod gateway;
 mod text_catalog;
 

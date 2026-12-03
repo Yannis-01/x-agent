@@ -1,12 +1,19 @@
-//! CodeAgent Tool 插件目录。
+//! CodeAgent Tool 插件目录与通用 Tool Runtime。
 //!
-//! 本 Crate 只负责工具描述、注册和受控调用，不负责权限判定或执行器隔离。
+//! 通用 Runtime 负责注册、可信访问策略、准备/分类/调用及只读结果通知；
+//! 具体权限规则、审批交互与领域语义由各自模块提供，既有文本 MVP 保留。
 
 mod plugin;
 pub use plugin::{
+    ToolAfterPolicyConfig, ToolAfterPolicyPlugin, ToolAskHandlerConfig, ToolAskHandlerPlugin,
+    ToolBeforePolicyConfig, ToolBeforePolicyPlugin, ToolExecutionExtensionConfig,
+    ToolExecutionExtensionPlugin, ToolGuardConfig, ToolGuardPlugin, ToolInputRewriterConfig,
+    ToolInputRewriterPlugin, ToolRuntimeProviderError, ToolRuntimeProviderPlugin,
     TEXT_OPERATIONS, TextToolCatalog, TextToolCatalogPlugin, TextToolDefinition, ToolCatalogPlugin,
     ToolGatewayPlugin, ToolGatewayService, text_tool_name,
 };
+mod runtime;
+pub use runtime::{LocalToolRegistry, ToolRuntimeHost, ToolRuntimeLimits};
 
 use std::{collections::BTreeMap, sync::Arc};
 use thiserror::Error;
@@ -89,6 +96,13 @@ impl ToolCatalog {
 #[path = "../tests/unit/tests.rs"]
 mod tests;
 
+#[cfg(test)]
+#[path = "../tests/support/runtime.rs"]
+mod runtime_unit_support;
+
 mod descriptor;
 pub use descriptor::{DESCRIPTOR, PLUGIN_ID};
 pub use plugin::{Activation, Factory};
+
+#[cfg(test)]
+extern crate self as codeagent_plugin_tool_execution;
