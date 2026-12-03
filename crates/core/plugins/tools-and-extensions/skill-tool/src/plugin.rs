@@ -12,14 +12,12 @@
 
 use crate::{SkillTool, Sources};
 use skill_command_contracts::{CommandCatalogService, SkillCatalogService};
-use tool_execution_contracts::{
-    ScopeKey, ToolAuthority, ToolBodyOutput, ToolCatalog, ToolDefinition, ToolEffect,
-    ToolExecution, ToolExecutionMode, ToolName, ToolOutputDescriptor, ToolRawOutput,
-    ToolRegistrationOptions, ToolRegistrationOwner, ToolResult, ToolRuntimeError,
-    ToolRuntimeFuture, ToolRuntimeService, ToolSourceId,
-};
-use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext};
 use std::{convert::Infallible, io, sync::Arc};
+use tool_execution_contracts::{
+    ScopeKey, ToolBodyOutput, ToolCatalog, ToolDefinition, ToolEffect, ToolExecution,
+    ToolExecutionMode, ToolName, ToolOutputDescriptor, ToolRawOutput, ToolRegistrationOptions,
+    ToolRegistrationOwner, ToolResult, ToolRuntimeError, ToolRuntimeService, ToolSourceId,
+};
 
 /// `Skill` 工具在注册表中的来源标签。
 const TOOL_SOURCE: &str = "skill-tool";
@@ -27,7 +25,7 @@ const TOOL_SOURCE: &str = "skill-tool";
 /// 注册所需的宿主侧输入。
 ///
 /// `scope` 是工具挂入的权限 scope，由持有 `ToolAuthority` 的组合根签发；
-/// `authority` 用于派生注册归属。两者都不能由插件自行伪造。
+/// `owner` 是注册归属。两者都不能由插件自行伪造。
 #[derive(Clone)]
 pub struct SkillToolConfig {
     pub scope: ScopeKey,
@@ -36,7 +34,7 @@ pub struct SkillToolConfig {
 
 impl SkillToolConfig {
     /// 从宿主的权限签发者派生：注册到根 scope，归属一个新的 owner。
-    pub fn from_authority(authority: &ToolAuthority) -> Self {
+    pub fn from_authority(authority: &tool_execution_contracts::ToolAuthority) -> Self {
         Self {
             scope: authority.root_scope(),
             owner: ToolRegistrationOwner::new(),
@@ -46,7 +44,7 @@ impl SkillToolConfig {
 
 pub struct SkillToolPlugin;
 
-impl Plugin for SkillToolPlugin {
+impl cordis_plugin_sdk::Plugin for SkillToolPlugin {
     type Config = SkillToolConfig;
     type Input = SkillToolConfig;
     type PrepareError = Infallible;
@@ -60,14 +58,18 @@ impl Plugin for SkillToolPlugin {
         Ok(config)
     }
 
-    fn inject(&self, _: &Self::Input) -> InjectSpec {
-        InjectSpec::none()
+    fn inject(&self, _: &Self::Input) -> cordis_plugin_sdk::InjectSpec {
+        cordis_plugin_sdk::InjectSpec::none()
             .require::<ToolRuntimeService>()
             .optional::<SkillCatalogService>()
             .optional::<CommandCatalogService>()
     }
 
-    async fn apply(&self, context: PluginRunContext, config: &Self::Input) -> Result<(), io::Error> {
+    async fn apply(
+        &self,
+        context: cordis_plugin_sdk::PluginRunContext,
+        config: &Self::Input,
+    ) -> Result<(), io::Error> {
         // `require` 保证 apply 运行时运行时已发布。
         let runtime = context
             .service_snapshot::<ToolRuntimeService>()
@@ -105,7 +107,7 @@ pub fn register(
 ) -> Result<tool_execution_contracts::ToolRegistration, io::Error> {
     let tool = Arc::new(SkillTool::new(sources));
     let (name, description, schema) = tool.schema();
-    let definition = build_definition_for_test(name, description, schema, tool)?;
+    let definition = build_definition(name, description, schema, tool).map_err(io::Error::other)?;
     let source = ToolSourceId::new(TOOL_SOURCE).map_err(io::Error::other)?;
     let options = ToolRegistrationOptions::new(config.owner.clone(), source);
     runtime
@@ -113,30 +115,11 @@ pub fn register(
         .map_err(io::Error::other)
 }
 
-type DefinitionResult = Result<ToolDefinition, ToolRuntimeError>;
-
-pub fn build_definition_for_test(
-    name: String,
-    description: String,
-    schema: serde_json::Value,
-    tool: Arc<SkillTool>,
-) -> DefinitionResult {
-    let captured = tool.clone();
-    // 执行器只产出原始输出；如何变成最终结果由下方同属一次注册的描述符决定。
-    let executor: tool_execution_contracts::ToolExecutor = Arc::new(move |execution: ToolExecution| {
-        let tool = captured.clone();
-        Box::pin(async move {
-            let arguments = execution.prepared().effective_arguments();
-            match tool.execute(arguments) {
-                Ok(body) => Ok(ToolBodyOutput::Produced(ToolRawOutput::new(
-                    serde_json::json!({ "content": body }),
-                ))),
-                Err(error) => Err(error),
-            }
-        })
-    });
-    // 原始输出 -> 模型看到的文本结果。
-    let output_descriptor: ToolOutputDescriptor = Arc::new(|raw: &ToolRawOutput| {
+/// 把执行器的原始输出转成模型看到的文本结果。
+///
+/// 与执行器同属一次注册：执行器只产出 `{"content": …}`，最终结果由这里决定。
+pub fn output_descriptor() -> ToolOutputDescriptor {
+    Arc::new(|raw: &ToolRawOutput| {
         let content = raw
             .value()
             .get("content")
@@ -144,7 +127,30 @@ pub fn build_definition_for_test(
             .unwrap_or_default()
             .to_owned();
         Ok(ToolResult::text(content))
-    });
+    })
+}
+
+pub fn build_definition(
+    name: String,
+    description: String,
+    schema: serde_json::Value,
+    tool: Arc<SkillTool>,
+) -> Result<ToolDefinition, ToolRuntimeError> {
+    let captured = tool.clone();
+    // 执行器只产出原始输出；如何变成最终结果由同属一次注册的描述符决定。
+    let executor: tool_execution_contracts::ToolExecutor =
+        Arc::new(move |execution: ToolExecution| {
+            let tool = captured.clone();
+            Box::pin(async move {
+                let arguments = execution.prepared().effective_arguments();
+                match tool.execute(arguments) {
+                    Ok(body) => Ok(ToolBodyOutput::Produced(ToolRawOutput::new(
+                        serde_json::json!({ "content": body }),
+                    ))),
+                    Err(error) => Err(error),
+                }
+            })
+        });
     let definition = ToolDefinition::new(
         ToolName::new(name)?,
         description,
@@ -153,11 +159,11 @@ pub fn build_definition_for_test(
         // 加载提示词是无副作用的读取，可与其它工具并行。
         Some(Arc::new(|_| Ok(ToolExecutionMode::Parallel))),
         executor,
-        output_descriptor,
+        output_descriptor(),
     )?
     .with_effect(ToolEffect::ReadOnly);
     Ok(definition)
 }
 
-/// 为测试保留的 Future 类型别名，避免在测试模块里重复长路径。
-pub type SkillToolFuture<'a> = ToolRuntimeFuture<'a, ToolBodyOutput>;
+mod factory;
+pub use factory::{Activation, Factory};

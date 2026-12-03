@@ -9,9 +9,10 @@
 mod plugin;
 mod skill_tool;
 
-pub use plugin::{SkillToolConfig, SkillToolPlugin};
 pub use skill_tool::{SKILL_TOOL_NAME, SkillTool, Sources};
 
 mod descriptor;
 pub use descriptor::{DESCRIPTOR, PLUGIN_ID};
-pub use plugin::{Activation, Factory};
+pub use plugin::{
+    Activation, Factory, SkillToolConfig, SkillToolPlugin, build_definition, output_descriptor, register,
+};

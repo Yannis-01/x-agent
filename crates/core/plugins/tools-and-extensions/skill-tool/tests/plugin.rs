@@ -7,19 +7,23 @@
 
 use codeagent_plugin_skill_tool::{SKILL_TOOL_NAME, SkillTool, Sources};
 use skill_command_contracts::{CommandCatalogService, SkillCatalogService};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicU64, Ordering},
+};
 use tool_execution_contracts::{
-    ScopeKey, ToolAuthority, ToolCall, ToolCallContext, ToolCatalog, ToolDefinition,
-    ToolExecutionMode, ToolGateway, ToolInfo, ToolName, ToolRawOutput,
-    ToolRegistration, ToolRegistrationOptions, ToolRuntimeError, ToolRuntimeFuture,
+    ScopeKey, ToolAccessPolicy, ToolAuthority, ToolCall, ToolCallContext, ToolCatalog,
+    ToolDefinition, ToolExecutionMode, ToolGateway, ToolInfo, ToolName, ToolOutputDescriptor,
+    ToolPreparedCall, ToolPreparationFuture, ToolRawOutput, ToolRegistration,
+    ToolRegistrationOptions, ToolResult, ToolRuntimeError, ToolRuntimeFuture,
     ToolRuntimeService, ToolSchemaQuery, ToolSchemaSnapshot,
 };
-use std::sync::{Arc, Mutex};
 
 /// 记录注册调用的最小后端。
 #[derive(Default)]
 struct RecordingBackend {
-    registrations: Mutex<Vec<(ScopeKey, String, ToolDefinition)>>},
-    next_generation: std::sync::atomic::AtomicU64,
+    registrations: Mutex<Vec<(ScopeKey, String, ToolDefinition)>>,
+    next_generation: AtomicU64,
 }
 
 impl ToolCatalog for RecordingBackend {
@@ -29,10 +33,7 @@ impl ToolCatalog for RecordingBackend {
         definition: ToolDefinition,
         _options: ToolRegistrationOptions,
     ) -> Result<ToolRegistration, ToolRuntimeError> {
-        let generation = self
-            .next_generation
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-            + 1;
+        let generation = self.next_generation.fetch_add(1, Ordering::Relaxed) + 1;
         let name = definition.name.as_str().to_owned();
         self.registrations
             .lock()
@@ -40,7 +41,7 @@ impl ToolCatalog for RecordingBackend {
             .push((scope.clone(), name, definition));
         Ok(ToolRegistration::new(
             scope.clone(),
-            ToolName::new(SKILL_TOOL_NAME).unwrap(),
+            ToolName::new(SKILL_TOOL_NAME).expect("SKILL_TOOL_NAME is a valid tool name"),
             generation,
         ))
     }
@@ -59,35 +60,33 @@ impl ToolCatalog for RecordingBackend {
     fn lookup(
         &self,
         _name: &ToolName,
-        _access: &tool_execution_contracts::ToolAccessPolicy,
+        _access: &ToolAccessPolicy,
     ) -> Result<Option<ToolInfo>, ToolRuntimeError> {
         unimplemented!("not exercised by the registration tests")
     }
 }
 
+// Invocation belongs to the Tool Runtime; the registration tests never reach it.
 impl ToolGateway for RecordingBackend {
     fn prepare<'a>(
         &'a self,
         _call: ToolCall,
         _context: ToolCallContext,
-    ) -> tool_execution_contracts::ToolPreparationFuture<'a> {
+    ) -> ToolPreparationFuture<'a> {
         unimplemented!("invocation belongs to the Tool Runtime")
     }
 
     fn execution_mode(
         &self,
-        _prepared: &tool_execution_contracts::ToolPreparedCall,
+        _prepared: &ToolPreparedCall,
     ) -> Result<ToolExecutionMode, ToolRuntimeError> {
         unimplemented!("invocation belongs to the Tool Runtime")
     }
 
     fn invoke<'a>(
         &'a self,
-        _prepared: tool_execution_contracts::ToolPreparedCall,
-    ) -> ToolRuntimeFuture<
-        'a,
-        std::sync::Arc<tool_execution_contracts::ToolInvocationResult>,
-    > {
+        _prepared: ToolPreparedCall,
+    ) -> ToolRuntimeFuture<'a, Arc<tool_execution_contracts::ToolInvocationResult>> {
         unimplemented!("invocation belongs to the Tool Runtime")
     }
 
@@ -96,84 +95,181 @@ impl ToolGateway for RecordingBackend {
         _call: ToolCall,
         _context: ToolCallContext,
         _error: ToolRuntimeError,
-    ) -> ToolRuntimeFuture<
-        'a,
-        std::sync::Arc<tool_execution_contracts::ToolInvocationResult>,
-    > {
+    ) -> ToolRuntimeFuture<'a, Arc<tool_execution_contracts::ToolInvocationResult>> {
         unimplemented!("invocation belongs to the Tool Runtime")
     }
 }
 
-fn runtime() -> (ToolRuntimeService, Arc<RecordingBackend>) {
-    let authority = ToolAuthority::new();
-    let backend = Arc::new(RecordingBackend::default());
-    (
-        ToolRuntimeService::from_shared(authority.verifier(), backend.clone()),
-        backend,
-    )
+// Guard / drain plumbing belongs to the runtime; registration never reaches it.
+impl tool_execution_contracts::ToolRuntimeBackend for RecordingBackend {
+    fn drain_registration<'a>(
+        &'a self,
+        _registration: &'a ToolRegistration,
+    ) -> ToolRuntimeFuture<'a, ()> {
+        unimplemented!("drain belongs to the Tool Runtime")
+    }
+    fn register_guard(
+        &self,
+        _binding: tool_execution_contracts::ToolGuardBinding,
+    ) -> Result<tool_execution_contracts::ToolGuardRegistration, ToolRuntimeError> {
+        unimplemented!("guards belong to the Tool Runtime")
+    }
+    fn unregister_guard(
+        &self,
+        _registration: &tool_execution_contracts::ToolGuardRegistration,
+    ) -> Result<bool, ToolRuntimeError> {
+        unimplemented!("guards belong to the Tool Runtime")
+    }
+    fn register_after(
+        &self,
+        _binding: tool_execution_contracts::ToolAfterBinding,
+    ) -> Result<tool_execution_contracts::ToolAfterRegistration, ToolRuntimeError> {
+        unimplemented!("after hooks belong to the Tool Runtime")
+    }
+    fn unregister_after(
+        &self,
+        _registration: &tool_execution_contracts::ToolAfterRegistration,
+    ) -> Result<bool, ToolRuntimeError> {
+        unimplemented!("after hooks belong to the Tool Runtime")
+    }
+    fn drain_after<'a>(
+        &'a self,
+        _registration: &'a tool_execution_contracts::ToolAfterRegistration,
+    ) -> ToolRuntimeFuture<'a, ()> {
+        unimplemented!("drain belongs to the Tool Runtime")
+    }
+    fn register_rewrite(
+        &self,
+        _binding: tool_execution_contracts::ToolInputRewriteBinding,
+    ) -> Result<tool_execution_contracts::ToolInputRewriteRegistration, ToolRuntimeError> {
+        unimplemented!("rewrites belong to the Tool Runtime")
+    }
+    fn unregister_rewrite(
+        &self,
+        _registration: &tool_execution_contracts::ToolInputRewriteRegistration,
+    ) -> Result<bool, ToolRuntimeError> {
+        unimplemented!("rewrites belong to the Tool Runtime")
+    }
+    fn register_execution(
+        &self,
+        _binding: tool_execution_contracts::ToolExecutionBinding,
+    ) -> Result<tool_execution_contracts::ToolExecutionRegistration, ToolRuntimeError> {
+        unimplemented!("execution policies belong to the Tool Runtime")
+    }
+    fn unregister_execution(
+        &self,
+        _registration: &tool_execution_contracts::ToolExecutionRegistration,
+    ) -> Result<bool, ToolRuntimeError> {
+        unimplemented!("execution policies belong to the Tool Runtime")
+    }
+    fn drain_execution<'a>(
+        &'a self,
+        _registration: &'a tool_execution_contracts::ToolExecutionRegistration,
+    ) -> ToolRuntimeFuture<'a, ()> {
+        unimplemented!("drain belongs to the Tool Runtime")
+    }
+    fn register_ask(
+        &self,
+        _binding: tool_execution_contracts::ToolAskBinding,
+    ) -> Result<tool_execution_contracts::ToolAskRegistration, ToolRuntimeError> {
+        unimplemented!("ask policies belong to the Tool Runtime")
+    }
+    fn unregister_ask(
+        &self,
+        _registration: &tool_execution_contracts::ToolAskRegistration,
+    ) -> Result<bool, ToolRuntimeError> {
+        unimplemented!("ask policies belong to the Tool Runtime")
+    }
+    fn register_before(
+        &self,
+        _binding: tool_execution_contracts::ToolBeforeBinding,
+    ) -> Result<tool_execution_contracts::ToolBeforeRegistration, ToolRuntimeError> {
+        unimplemented!("before hooks belong to the Tool Runtime")
+    }
+    fn unregister_before(
+        &self,
+        _registration: &tool_execution_contracts::ToolBeforeRegistration,
+    ) -> Result<bool, ToolRuntimeError> {
+        unimplemented!("before hooks belong to the Tool Runtime")
+    }
 }
 
-fn config() -> codeagent_plugin_skill_tool::SkillToolConfig {
-    codeagent_plugin_skill_tool::SkillToolConfig::from_authority(&ToolAuthority::new())
+fn runtime() -> (ToolRuntimeService, Arc<RecordingBackend>, ToolAuthority) {
+    let authority = ToolAuthority::new();
+    let backend = Arc::new(RecordingBackend::default());
+    let service = ToolRuntimeService::from_shared(authority.verifier(), backend.clone());
+    (service, backend, authority)
 }
 
 #[test]
 fn registers_a_read_only_skill_tool_named_skill() {
-    let (runtime, backend) = runtime();
-    let registration =
-        codeagent_plugin_skill_tool::register(&runtime, &config(), Sources::default()).unwrap();
-    let _ = registration;
+    let (runtime, backend, authority) = runtime();
+    let config = codeagent_plugin_skill_tool::SkillToolConfig::from_authority(&authority);
+    codeagent_plugin_skill_tool::register(&runtime, &config, Sources::default()).unwrap();
 
     let regs = backend.registrations.lock().unwrap();
     assert_eq!(regs.len(), 1);
-    let (_, name, definition) = &regs[0];
+    let (scope, name, definition) = &regs[0];
+    // The tool is registered on the host-issued root scope, not one the plugin made up.
+    assert_eq!(scope, &authority.root_scope());
     assert_eq!(name, SKILL_TOOL_NAME);
-    assert_eq!(
-        definition.effect,
-        tool_execution_contracts::ToolEffect::ReadOnly
-    );
+    assert_eq!(definition.effect(), tool_execution_contracts::ToolEffect::ReadOnly);
+    assert_eq!(definition.aliases, Vec::<ToolName>::new());
+    assert_eq!(definition.input_schema["type"], "object");
     assert_eq!(definition.input_schema["required"], serde_json::json!(["name"]));
     assert!(definition.description.contains("no skills or commands"));
 }
 
 #[test]
-fn the_description_lists_available_assets_and_commands_win_collisions() {
-    let (runtime, backend) = runtime();
-    let tool = SkillTool::new(Sources::default());
-    let (_, description, _) = tool.schema();
-    let _ = description;
-    let _ = codeagent_plugin_skill_tool::register(&runtime, &config(), Sources::default()).unwrap();
+fn the_description_lists_available_assets() {
+    let (runtime, backend, authority) = runtime();
+    let user = tempfile::TempDir::new().unwrap();
+    let project = tempfile::TempDir::new().unwrap();
+    codeagent_plugin_skill_management::SkillCatalog::load(
+        &codeagent_plugin_skill_management::SkillConfig::new(user.path(), project.path()),
+    )
+    .unwrap();
+    std::fs::create_dir_all(user.path().join("review")).unwrap();
+    std::fs::write(
+        user.path().join("review/SKILL.md"),
+        "---\nname: review\ndescription: Review a change\n---\nBody.\n",
+    )
+    .unwrap();
+    let skills = SkillCatalogService::new(
+        codeagent_plugin_skill_management::SkillCatalog::load(
+            &codeagent_plugin_skill_management::SkillConfig::new(user.path(), project.path()),
+        )
+        .unwrap(),
+    );
+    let commands = CommandCatalogService::new(codeagent_plugin_command_management::CommandCatalog::new());
+    let config = codeagent_plugin_skill_tool::SkillToolConfig::from_authority(&authority);
+    codeagent_plugin_skill_tool::register(
+        &runtime,
+        &config,
+        Sources {
+            skills: Some(skills),
+            commands: Some(commands),
+        },
+    )
+    .unwrap();
     let regs = backend.registrations.lock().unwrap();
-    // Without catalogues the description says so; the listing itself is
-    // covered in tests/unit/skill_tool.rs.
-    assert!(regs[0].2.description.contains("no skills or commands"));
+    assert!(regs[0].2.description.contains("- review: Review a change"), "{}", regs[0].2.description);
 }
 
 #[test]
-fn a_second_registration_on_the_same_scope_is_a_duplicate() {
-    let (runtime, _backend) = runtime();
-    let config = config();
-    let _first =
-        codeagent_plugin_skill_tool::register(&runtime, &config, Sources::default()).unwrap();
-    let second = codeagent_plugin_skill_tool::register(&runtime, &config, Sources::default());
-    // Our recording backend does not enforce duplicates; the real one does.
-    // The contract guarantees `Duplicate` from the real runtime, so only
-    // assert that our wrapper surfaces whatever the backend returns.
-    let _ = second;
-}
-
-#[test]
-fn raw_output_is_turned_into_a_text_result_by_the_descriptor() {
+fn the_output_descriptor_turns_raw_output_into_a_text_result() {
     let tool = Arc::new(SkillTool::new(Sources::default()));
-    let (_, _, schema) = tool.schema();
-    let definition = codeagent_plugin_skill_tool::build_definition_for_test(
+    let (_, description, schema) = tool.schema();
+    let definition = codeagent_plugin_skill_tool::build_definition(
         SKILL_TOOL_NAME.to_owned(),
-        "desc".into(),
+        description,
         schema,
         tool,
     )
     .unwrap();
+    let descriptor = codeagent_plugin_skill_tool::output_descriptor();
     let raw = ToolRawOutput::new(serde_json::json!({ "content": "hello" }));
-    let result = (definition.output_descriptor)(&raw).unwrap();
+    let result = descriptor(&raw).unwrap();
     assert_eq!(result.content, "hello");
+    assert!(!result.is_error);
 }

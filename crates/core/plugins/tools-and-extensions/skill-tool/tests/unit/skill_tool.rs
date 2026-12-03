@@ -4,9 +4,9 @@ use super::*;
 use codeagent_plugin_command_management::CommandCatalog;
 use codeagent_plugin_skill_management::{FileSystemSkillProvider, SkillCatalog};
 use skill_command_contracts::{CommandCatalogService, SkillCatalogService};
-use tool_execution_contracts::ToolRuntimeError;
 use std::{fs, path::Path, sync::Arc};
 use tempfile::TempDir;
+use tool_execution_contracts::ToolRuntimeError;
 
 fn write_skill(root: &Path, name: &str, body: &str, description: &str) {
     let dir = root.join(name);
@@ -34,8 +34,8 @@ struct Fix {
     /// RAII handles: dropping them unregisters the providers, so they must
     /// outlive every assertion that reads the catalogues.
     _handles: (
-        core_services::SkillProviderRegistration,
-        core_services::CommandProviderRegistration,
+        skill_command_contracts::SkillProviderRegistration,
+        skill_command_contracts::CommandProviderRegistration,
     ),
 }
 
@@ -72,8 +72,8 @@ fn call(tool: &SkillTool, name: &str) -> Result<String, ToolRuntimeError> {
     tool.execute(&serde_json::json!({ "name": name }))
 }
 
-fn text(result: &Result<String, ToolRuntimeError>) -> &str {
-    result.as_deref().expect("expected Ok")
+fn text(body: &str) -> &str {
+    body
 }
 
 #[test]

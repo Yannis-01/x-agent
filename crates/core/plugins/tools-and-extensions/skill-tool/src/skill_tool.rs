@@ -8,9 +8,9 @@
 //!
 //! This module is Cordis-free so the tool can be unit-tested directly.
 
+use serde_json::{Value, json};
 use skill_command_contracts::{CommandCatalogService, ExtensionError, SkillCatalogService};
 use tool_execution_contracts::{ToolExecutionMode, ToolName, ToolRuntimeError};
-use serde_json::{Value, json};
 
 /// `SKILL_TOOL_NAME` from the design.
 pub const SKILL_TOOL_NAME: &str = "Skill";
