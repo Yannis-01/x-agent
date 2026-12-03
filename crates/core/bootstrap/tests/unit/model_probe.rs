@@ -53,6 +53,7 @@ impl ModelAdapter for FakeUpstream {
     ) -> ModelChunkStream<'a> {
         assert!(context.model_single_shot());
         assert!(matches!(request.messages, [KernelMessage::User(_)]));
+        assert_eq!(request.remaining_tokens, 256);
         self.0.fetch_add(1, Ordering::SeqCst);
         Box::pin(futures_util::stream::iter([ModelChunk::Finish(Err(
             ErrorCategory::RateLimited.into(),
@@ -68,7 +69,8 @@ async fn probe_uses_real_prepared_route_but_sends_once_and_checks_authorization(
             br#"{
         "enterprise":{"providers":{"custom":{
             "apiBaseUrl":"https://example.test/v1","apiKey":"fixture-key",
-            "mainModel":"probe-model","retry":{}
+            "mainModel":"probe-model","retry":{},
+            "modelCapabilities":{"probe-model":{"maxOutputTokens":512}}
         }}}
     }"#,
         ),

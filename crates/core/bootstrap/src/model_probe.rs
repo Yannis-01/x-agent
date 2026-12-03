@@ -22,7 +22,8 @@ use std::time::{Duration, Instant};
 
 pub(crate) const PROBE_PATH: &str = "/api/v1/model-providers/{provider_id}/test";
 pub(crate) const MODELS_PATH: &str = "/api/v1/models";
-const PROBE_TOKEN_BUDGET: u32 = 16;
+const DEFAULT_PROBE_TOKEN_BUDGET: u32 = 16;
+const MAX_PROBE_TOKEN_BUDGET: u32 = 256;
 
 #[cfg(test)]
 #[path = "../tests/unit/model_probe.rs"]
@@ -131,7 +132,16 @@ pub(crate) async fn test_provider(
         return failed("model is unavailable");
     };
     let mut params = CallParams::default();
-    params.max_tokens = Some(PROBE_TOKEN_BUDGET);
+    // 推理模型可能先消耗输出额度进行思考。使用已声明的模型上限，同时限制探测用量。
+    params.max_tokens = Some(
+        prepared
+            .model_info
+            .capabilities
+            .max_output_tokens
+            .map_or(DEFAULT_PROBE_TOKEN_BUDGET, |limit| {
+                limit.min(MAX_PROBE_TOKEN_BUDGET)
+            }),
+    );
     let reply = prepared
         .complete(AdapterCall {
             messages: vec![AdapterMessage {
