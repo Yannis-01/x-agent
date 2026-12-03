@@ -146,7 +146,7 @@ impl SqliteStore {
     ) -> StorageResult<AdmissionOutcome> {
         self.with_immediate_write_transaction(|db| {
             self.check_turn_schema(db)?;
-            self.admit_in_transaction(db, request, initial, model_scope, provider)
+            self.admit_in_transaction(db, request, initial, model_scope, provider, None)
         })
     }
 
@@ -157,6 +157,7 @@ impl SqliteStore {
         initial: Option<(TurnVersion<'_>, &str, Option<TurnWrite<'_>>)>,
         model_scope: Option<&str>,
         provider: Option<ProviderConfigBinding<'_>>,
+        model_binding_json: Option<&str>,
     ) -> StorageResult<AdmissionOutcome> {
         let MessageTurnAdmission {
             turn_id,
@@ -297,9 +298,12 @@ impl SqliteStore {
             )?;
         }
         let (payload, occurred_at): (String, String) = transaction.query_row(
-            "SELECT json_object('turn_id', ?1, 'queue_sequence', ?2, 'state', ?3, 'state_version', ?4, 'branch_id', ?5),
+            "SELECT json_patch(
+                         json_object('turn_id', ?1, 'queue_sequence', ?2, 'state', ?3, 'state_version', ?4, 'branch_id', ?5),
+                         CASE WHEN ?6 IS NULL THEN '{}' ELSE json_object('model_binding', json(?6)) END
+                    ),
                     strftime('%Y-%m-%dT%H:%M:%fZ', 'now')",
-            params![turn_id, sequence, initial_state.state, initial_state.version, branch_id],
+            params![turn_id, sequence, initial_state.state, initial_state.version, branch_id, model_binding_json],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
         append_event_to(

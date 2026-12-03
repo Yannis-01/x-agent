@@ -32,6 +32,8 @@ pub mod device_credentials;
 mod events;
 mod memory_ranker;
 mod model_http;
+mod model_probe;
+mod model_provider_http;
 mod models;
 mod notifications;
 pub mod observability;
@@ -107,6 +109,12 @@ fn router_with_transport(
     let mut routes = Router::new()
         .route("/health", get(health))
         .route(model_http::CATALOG_PATH, get(model_http::get_catalog))
+        .route(model_probe::MODELS_PATH, get(model_http::get_catalog))
+        .route(
+            model_probe::PROBE_PATH,
+            post(model_probe::test_provider).layer(axum::extract::DefaultBodyLimit::max(4096)),
+        )
+        .merge(model_provider_http::routes())
         .route(
             model_http::SELECTION_PATH,
             put(model_http::select_model).layer(axum::extract::DefaultBodyLimit::max(4096)),

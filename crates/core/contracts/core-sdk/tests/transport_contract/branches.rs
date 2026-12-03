@@ -2,7 +2,7 @@
 
 use super::{SESSION, listen};
 use axum::{Json, Router, routing::post};
-use core_contracts::{SessionId, SubmitTurn};
+use core_contracts::{ModelRef, SessionId, SubmitTurn};
 use core_sdk::{Client, ClientError, CreateBranch, SessionBranch};
 use serde_json::{Value, json};
 
@@ -43,13 +43,19 @@ async fn branch_creation_rejects_a_mismatched_receipt_and_fork_without_parent() 
 }
 
 #[tokio::test]
-async fn default_turn_submission_omits_branch_and_selected_turn_preserves_capabilities() {
+async fn default_turn_omits_optional_fields_and_selected_turn_keeps_branch_model_and_capabilities()
+{
     let route = post(|Json(body): Json<Value>| async move {
         assert_eq!(body["client_capabilities"], json!(["sse"]));
         if body["request_id"] == "default" {
             assert!(body.get("branch_id").is_none());
+            assert!(body.get("model").is_none());
         } else {
             assert_eq!(body["branch_id"], "new-branch");
+            assert_eq!(
+                body["model"],
+                json!({"provider_id":"gateway","model_id":"vendor/chat"})
+            );
         }
         Json(json!({"turn_id": "turn", "state": "Queued", "state_version": 1}))
     });
@@ -60,6 +66,10 @@ async fn default_turn_submission_omits_branch_and_selected_turn_preserves_capabi
     command.client_capabilities.push("sse".into());
     client.submit_turn(&command).await.unwrap();
     command.request_id = "selected".into();
+    command.model = Some(ModelRef {
+        provider_id: "gateway".into(),
+        model_id: "vendor/chat".into(),
+    });
     client
         .submit_turn_in_branch(
             &command,

@@ -1,4 +1,5 @@
 use crate::ServerState;
+#[cfg(test)]
 use agent_runtime_contracts::ExternalInvocationKind;
 pub(super) use codeagent_plugin_agent_runtime::v1::effects::dispatch::*;
 #[cfg(test)]

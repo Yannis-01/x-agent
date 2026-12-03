@@ -28,6 +28,16 @@
     "branch_id": {
       "$ref": "CreateBranch.schema.json#/$defs/branch_id"
     },
+    "model": {
+      "description": "仅用于本次 Turn 的接入与模型标识。",
+      "type": "object",
+      "required": ["provider_id", "model_id"],
+      "properties": {
+        "provider_id": { "type": "string", "minLength": 1 },
+        "model_id": { "type": "string", "minLength": 1 }
+      },
+      "additionalProperties": false
+    },
     "input": {
       "type": "string",
       "minLength": 1

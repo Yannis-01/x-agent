@@ -273,7 +273,7 @@ async fn interrupted_and_unmeasured_streams_do_not_produce_success_or_settlement
         ),
         (
             "event: error\ndata: {}\n\n".to_owned(),
-            ErrorCategory::Unavailable,
+            ErrorCategory::Validation,
         ),
         (
             format!(

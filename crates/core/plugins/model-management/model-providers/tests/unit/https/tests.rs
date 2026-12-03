@@ -250,3 +250,377 @@ async fn expired_call_returns_timeout_before_opening_a_connection() {
         ErrorCategory::Timeout
     );
 }
+
+#[tokio::test]
+async fn responses_gateway_preserves_api_prefix_and_selects_wire_format() {
+    let gateway = HttpsModelGateway::with_protocol(
+        "https://models.example.test:9443/api/v1/",
+        "gateway-test",
+        HttpsModelProtocol::OpenAiResponses,
+    )
+    .unwrap();
+    let provider = gateway.model("gateway/model".into()).unwrap();
+    assert_eq!(
+        provider.endpoint,
+        "https://models.example.test:9443/api/v1/responses"
+    );
+    assert_eq!(
+        gateway.list_request().unwrap().uri(),
+        "https://models.example.test:9443/api/v1/models"
+    );
+    let messages = [
+        KernelMessage::System("system".into()),
+        KernelMessage::User("hello".into()),
+    ];
+    let request = KernelModelRequest {
+        messages: &messages,
+        remaining_tokens: 40,
+        remaining_cost_micros: 0,
+    };
+    for (format, accept, streaming) in [
+        (ResponseFormat::Json, JSON, false),
+        (ResponseFormat::EventStream, EVENT_STREAM, true),
+    ] {
+        let outgoing = provider.request(&request, format).unwrap();
+        assert_eq!(outgoing.method(), http::Method::POST);
+        assert_eq!(outgoing.uri(), &provider.endpoint);
+        assert_eq!(outgoing.headers()[header::ACCEPT], accept);
+        assert!(outgoing.headers()[header::AUTHORIZATION].is_sensitive());
+        let body = outgoing.into_body().collect().await.unwrap().to_bytes();
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["instructions"], "system");
+        assert_eq!(body["model"], "gateway/model");
+        assert_eq!(body["max_output_tokens"], 40);
+        assert_eq!(body["stream"], streaming);
+        assert!(body.get("stream_options").is_none());
+    }
+    let non_streaming = gateway
+        .with_streaming(false)
+        .model("gateway/model".into())
+        .unwrap();
+    assert_ne!(
+        provider.provider_identity().config_digest,
+        non_streaming.provider_identity().config_digest
+    );
+}
+
+#[tokio::test]
+async fn responses_adapter_uses_real_http_parser_and_never_retries_transport_failures() {
+    use axum::{Json, Router, body::Body, http::Response, routing::post};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::net::TcpListener;
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let count = calls.clone();
+    let router = Router::new().route("/api/v1/responses", post(move |headers: HeaderMap, Json(request): Json<Value>| {
+        let count = count.clone();
+        async move {
+            count.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(headers[header::AUTHORIZATION], "Bearer gateway-test");
+            let model = request["model"].as_str().unwrap();
+            if model == "rate-limited" {
+                return Response::builder()
+                    .status(StatusCode::TOO_MANY_REQUESTS)
+                    .header(header::RETRY_AFTER, "3")
+                    .header(header::CONTENT_TYPE, JSON)
+                    .body(Body::from(r#"{"error":{"code":"rate_limit_exceeded"}}"#)).unwrap();
+            }
+            if model == "embedded-failure" {
+                let response = Response::builder().status(StatusCode::OK);
+                return if request["stream"] == true {
+                    response.header(header::CONTENT_TYPE, EVENT_STREAM)
+                        .body(Body::from("data: {\"type\":\"error\",\"code\":\"rate_limit_exceeded\"}\n\n")).unwrap()
+                } else {
+                    response.header(header::CONTENT_TYPE, JSON)
+                        .body(Body::from(r#"{"error":{"code":"rate_limit_exceeded"}}"#)).unwrap()
+                };
+            }
+            let terminal = json!({
+                "id":"response-hello", "model":model, "status":"completed",
+                "output":[{"type":"message","id":"msg","role":"assistant","content":[{"type":"output_text","text":"Hello"}]}],
+                "usage":{"input_tokens":6,"output_tokens":2,"total_tokens":8}
+            });
+            let response = Response::builder().status(StatusCode::OK);
+            if request["stream"] == true {
+                assert_eq!(headers[header::ACCEPT], EVENT_STREAM);
+                let delta = json!({"type":"response.output_text.delta","output_index":0,"content_index":0,"item_id":"msg","delta":"Hello"});
+                let finish = json!({"type":"response.completed","response":terminal});
+                response.header(header::CONTENT_TYPE, EVENT_STREAM)
+                    .body(Body::from(format!("data: {delta}\n\ndata: {finish}\n\n"))).unwrap()
+            } else {
+                assert_eq!(headers[header::ACCEPT], JSON);
+                response.header(header::CONTENT_TYPE, JSON).body(Body::from(terminal.to_string())).unwrap()
+            }
+        }
+    }));
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let mut gateway = HttpsModelGateway::with_protocol(
+        "https://models.example.test/api/v1",
+        "gateway-test",
+        HttpsModelProtocol::OpenAiResponses,
+    )
+    .unwrap();
+    // 禁止测试替身改变生产 HTTPS-only 构造入口。只为该测试绑定固定回环服务器。
+    gateway.model_endpoint = format!("http://{address}/api/v1/responses")
+        .parse()
+        .unwrap();
+    gateway.client = Client::builder(TokioExecutor::new())
+        .retry_canceled_requests(false)
+        .build(
+            HttpsConnectorBuilder::new()
+                .with_native_roots()
+                .unwrap()
+                .https_or_http()
+                .enable_http1()
+                .build(),
+        );
+    let messages = [KernelMessage::User("hello".into())];
+    let request = || KernelModelRequest {
+        messages: &messages,
+        remaining_tokens: 40,
+        remaining_cost_micros: 0,
+    };
+    let context = || {
+        CallContext::new(
+            "request".into(),
+            "trace".into(),
+            Instant::now() + Duration::from_secs(5),
+            "owner".into(),
+        )
+    };
+    let model = gateway.model("model".into()).unwrap();
+    let chunks: Vec<_> = ModelAdapter::stream(&model, request(), context())
+        .collect()
+        .await;
+    assert!(
+        chunks
+            .iter()
+            .any(|chunk| matches!(chunk, ModelChunk::TextDelta { text, .. } if text == "Hello"))
+    );
+    assert!(
+        matches!(chunks.last(), Some(ModelChunk::Finish(Ok(reply))) if reply.usage.output_tokens == 2)
+    );
+    let limited = gateway.model("rate-limited".into()).unwrap();
+    let mut limited_context = context();
+    let retry_after = limited_context.capture_model_retry_after();
+    let failures: Vec<_> = ModelAdapter::stream(&limited, request(), limited_context)
+        .collect()
+        .await;
+    assert!(matches!(
+        failures.as_slice(),
+        [ModelChunk::Finish(Err(failure))]
+            if failure.public_code() == "rate_limited" && failure.upstream_status() == Some(429)
+    ));
+    assert_eq!(retry_after.get(), Some(&Duration::from_secs(3)));
+    let embedded = gateway.model("embedded-failure".into()).unwrap();
+    let stream_failure: Vec<_> = ModelAdapter::stream(&embedded, request(), context())
+        .collect()
+        .await;
+    let [ModelChunk::Finish(Err(failure))] = stream_failure.as_slice() else {
+        panic!("expected one normalized terminal for the embedded SSE failure");
+    };
+    let public = failure.to_public_error();
+    assert_eq!(public.status, Some(200));
+    assert_eq!(public.code, "rate_limited");
+    let nonstream = KernelModelProvider::complete_measured(&embedded, request(), context())
+        .await
+        .unwrap_err()
+        .to_public_error();
+    assert_eq!(public, nonstream);
+
+    let model = gateway.with_streaming(false).model("model".into()).unwrap();
+    let chunks: Vec<_> = ModelAdapter::stream(&model, request(), context())
+        .collect()
+        .await;
+    assert!(matches!(chunks.as_slice(), [
+        ModelChunk::BlockCompleted { .. },
+        ModelChunk::Finish(Ok(reply)),
+    ] if matches!(&reply.action, core_contracts::ModelAction::Final(text) if text == "Hello") && reply.usage.output_tokens == 2));
+    assert_eq!(calls.load(Ordering::SeqCst), 5);
+    server.abort();
+    let _ = server.await;
+}
+
+#[test]
+fn retry_after_accepts_delay_seconds_and_http_dates() {
+    let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let mut headers = HeaderMap::new();
+    headers.insert(header::RETRY_AFTER, "3".parse().unwrap());
+    assert_eq!(retry_after(&headers, now), Some(Duration::from_secs(3)));
+    let date = httpdate::fmt_http_date(now + Duration::from_secs(12));
+    headers.insert(header::RETRY_AFTER, date.parse().unwrap());
+    assert_eq!(retry_after(&headers, now), Some(Duration::from_secs(12)));
+    headers.append(header::RETRY_AFTER, "1".parse().unwrap());
+    assert_eq!(retry_after(&headers, now), None);
+    headers.insert(header::RETRY_AFTER, "+10".parse().unwrap());
+    assert_eq!(retry_after(&headers, now), None);
+}
+
+#[test]
+fn http_failure_normalization_preserves_status_and_only_recognized_details() {
+    for (status, raw, code, suggested) in [
+        (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            br#"{"error":{"code":"context_length_exceeded"}}"#.as_slice(),
+            "context_window_exceeded",
+            413,
+        ),
+        (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            br#"{"error":{"code":"other","message":"withheld"}}"#,
+            "request_payload_too_large",
+            413,
+        ),
+        (
+            StatusCode::TOO_MANY_REQUESTS,
+            br#"{"error":{"code":"insufficient_quota"}}"#,
+            "quota_exhausted",
+            429,
+        ),
+        (
+            StatusCode::TOO_MANY_REQUESTS,
+            br#"{"error":{"code":"vendor.429"}}"#,
+            "rate_limited",
+            429,
+        ),
+        (
+            StatusCode::UNAUTHORIZED,
+            br#"{"error":{"code":"invalid_api_key"}}"#,
+            "auth_expired",
+            401,
+        ),
+        (
+            StatusCode::UNAUTHORIZED,
+            br#"{"error":{"code":"server_overloaded"}}"#,
+            "permission_denied",
+            403,
+        ),
+    ] {
+        let failure = protocol::normalize_http_failure(status, Some(raw));
+        let public = failure.to_public_error();
+        assert_eq!(public.status, Some(status.as_u16()));
+        assert_eq!(public.code, code);
+        assert_eq!(failure.public_http_status(), suggested);
+        let output = serde_json::to_string(&public).unwrap();
+        assert!(!output.contains("withheld") && !output.contains("vendor.429"));
+    }
+    let failure = connection_failure(&io::Error::new(
+        io::ErrorKind::ConnectionRefused,
+        "withheld",
+    ));
+    assert_eq!(failure.to_public_error().code, "network");
+    assert!(failure.upstream_status().is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn first_content_deadline_is_shared_across_codecs_and_ignores_metadata() {
+    const CHAT_HEADER: &str = "data: {\"id\":\"message\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"}}]}\n\n";
+    const CHAT_FINISH_AND_USAGE: &str = concat!(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1}}\n\n",
+    );
+    const CHAT_TEXT: &str =
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hello\"}}]}\n\n";
+    const CHAT_TERMINAL: &str = concat!(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1}}\n\n",
+        "data: [DONE]\n\n",
+    );
+    const RESPONSES_HEADER: &str = "data: {\"type\":\"response.created\",\"response\":{\"id\":\"message\",\"model\":\"model\"}}\n\n";
+    const RESPONSES_METADATA: &str = "data: {\"type\":\"response.in_progress\",\"response\":{\"id\":\"message\",\"status\":\"in_progress\"}}\n\n";
+    const RESPONSES_TEXT: &str = "data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"content_index\":0,\"item_id\":\"part\",\"delta\":\"Hello\"}\n\n";
+    const RESPONSES_TERMINAL: &str = concat!(
+        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"message\",\"status\":\"completed\",",
+        "\"output\":[{\"type\":\"message\",\"id\":\"part\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Hello\"}]}],",
+        "\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n",
+    );
+    const HEARTBEAT: &str = ": heartbeat\n\n";
+    let context = || {
+        CallContext::new(
+            "request".into(),
+            "trace".into(),
+            Instant::now() + Duration::from_secs(5),
+            "owner".into(),
+        )
+    };
+    let first_content = Duration::from_millis(35);
+    let read_idle = Duration::from_millis(20);
+    for (protocol, header, metadata, text, terminal) in [
+        (
+            HttpsModelProtocol::OpenAiChat,
+            CHAT_HEADER,
+            CHAT_FINISH_AND_USAGE,
+            CHAT_TEXT,
+            CHAT_TERMINAL,
+        ),
+        (
+            HttpsModelProtocol::OpenAiResponses,
+            RESPONSES_HEADER,
+            RESPONSES_METADATA,
+            RESPONSES_TEXT,
+            RESPONSES_TERMINAL,
+        ),
+    ] {
+        let started = tokio::time::Instant::now();
+        let timed_out = protocol
+            .chunks(
+                timed_sse([
+                    (0, header),
+                    (10, HEARTBEAT),
+                    (10, metadata),
+                    (10, HEARTBEAT),
+                ]),
+                &[],
+                context(),
+                UsageMode::GatewayFinal,
+                SseTimers::from_intervals(first_content, read_idle),
+            )
+            .collect::<Vec<_>>()
+            .await;
+        assert!(matches!(timed_out.as_slice(), [
+            ModelChunk::BlockStart(_),
+            ModelChunk::Finish(Err(failure)),
+        ] if failure.public_code() == "timeout"));
+        let elapsed = started.elapsed();
+        assert!(elapsed >= first_content && elapsed < Duration::from_millis(50));
+
+        let started = tokio::time::Instant::now();
+        let completed = protocol
+            .chunks(
+                timed_sse([
+                    (0, header),
+                    (10, text),
+                    (10, HEARTBEAT),
+                    (10, HEARTBEAT),
+                    (10, terminal),
+                ]),
+                &[],
+                context(),
+                UsageMode::GatewayFinal,
+                SseTimers::from_intervals(first_content, read_idle),
+            )
+            .collect::<Vec<_>>()
+            .await;
+        assert!(
+            matches!(completed.last(), Some(ModelChunk::Finish(Ok(reply)))
+            if matches!(&reply.action, core_contracts::ModelAction::Final(text) if text == "Hello"))
+        );
+        assert!(started.elapsed() > first_content);
+    }
+}
+
+fn timed_sse<const N: usize>(
+    frames: [(u64, &'static str); N],
+) -> impl hyper::body::Body<Data = Bytes, Error = std::convert::Infallible> + Send + Unpin {
+    use http_body_util::StreamBody;
+    use hyper::body::Frame;
+
+    let source = stream::iter(frames).then(|(milliseconds, frame)| async move {
+        if milliseconds > 0 {
+            tokio::time::sleep(Duration::from_millis(milliseconds)).await;
+        }
+        Ok(Frame::data(Bytes::from_static(frame.as_bytes())))
+    });
+    StreamBody::new(Box::pin(source.chain(stream::pending())))
+}

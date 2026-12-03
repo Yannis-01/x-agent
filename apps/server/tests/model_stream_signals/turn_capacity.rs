@@ -55,7 +55,7 @@ async fn measure(sessions: &[&str]) -> Value {
     let mut work = Vec::with_capacity(sessions.len());
     for session in sessions {
         create_session(address, session).await;
-        let sse = Sse::open(address, session, LAUNCHER, 0, None).await;
+        let sse = Sse::open(address, session, LAUNCHER, None).await;
         work.push((sse, Vec::new()));
     }
 
@@ -133,20 +133,21 @@ async fn observe(mut sse: Sse, submissions: Vec<Submission>) -> Vec<Observation>
     let mut first_tokens = HashMap::new();
     for submission in submissions {
         loop {
-            let frame = sse.next().await;
-            match frame.body["event_type"].as_str() {
-                Some("Token") => {
-                    // 实时与持久流独立送达，下一 Turn 的 Token 可能先于上一 Turn 的完成事实到客户端。
-                    let turn = frame.body["turn_id"].as_str().unwrap();
-                    assert_eq!(frame.body["payload"]["text"], model::SAMPLE);
-                    assert!(
-                        first_tokens
-                            .insert(turn.to_owned(), Instant::now())
-                            .is_none()
-                    );
-                }
+            let frame = sse.next_for_session().await;
+            if frame.kind == "message.part.delta" {
+                // 实时与持久流独立送达，下一 Turn 的 Token 可能先于上一 Turn 的完成事实到客户端。
+                let turn = frame.turn_id().unwrap();
+                assert_eq!(frame.properties()["text"], model::SAMPLE);
+                assert!(
+                    first_tokens
+                        .insert(turn.to_owned(), Instant::now())
+                        .is_none()
+                );
+                continue;
+            }
+            match frame.event_type() {
                 Some("TurnCompleted") => {
-                    assert_eq!(frame.body["turn_id"], submission.id);
+                    assert_eq!(frame.turn_id(), Some(submission.id.as_str()));
                     let first_token_at = first_tokens
                         .remove(&submission.id)
                         .expect("完成前应收到当前 Turn 的首 Token");

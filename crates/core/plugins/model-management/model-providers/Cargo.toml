@@ -30,6 +30,9 @@
 [ "dependencies"."http-body-util" ]
 "version" = "0.1"
 
+[ "dependencies"."httpdate" ]
+"version" = "1"
+
 [ "dependencies"."hyper" ]
 "version" = "1"
 "features" = ["client", "http1"]
@@ -76,7 +79,7 @@
 
 [ "dev-dependencies"."tokio" ]
 "version" = "1"
-"features" = ["io-util", "rt", "sync"]
+"features" = ["io-util", "rt", "sync", "test-util"]
 
 [ "dependencies"."core-plugin-catalog" ]
 "path" = "../../../../../crates/core/contracts/core-plugin-catalog"

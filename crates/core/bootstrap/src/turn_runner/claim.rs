@@ -139,9 +139,9 @@ fn parse_retry_budget(snapshot: Option<&str>) -> Result<Option<TextRetryBudget>,
         {
             Ok(None)
         }
-        Err(_) => Err(KernelRunError {
-            category: ErrorCategory::Conflict,
-            usage: KernelUsage::default(),
-        }),
+        Err(_) => Err(KernelRunError::new(
+            ErrorCategory::Conflict,
+            KernelUsage::default(),
+        )),
     }
 }

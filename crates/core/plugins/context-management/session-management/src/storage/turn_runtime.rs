@@ -1,9 +1,10 @@
 //! 运行时的阶段迁移和最终输出提交。
 
 use crate::storage::turn_state::{
-    write_transition, write_transition_with_output, write_turn_and_promote,
+    write_transition, write_transition_with_output, write_turn_and_promote_with_model_error,
 };
 use crate::storage::{SqliteStore, StorageError, StorageResult, TurnWrite};
+use core_contracts::PublicModelError;
 use rusqlite::params;
 use sha2::{Digest, Sha256};
 
@@ -16,6 +17,29 @@ impl SqliteStore {
         transition: TurnWrite<'_>,
         promotion: Option<TurnWrite<'_>>,
     ) -> StorageResult<()> {
+        self.commit_runtime_transition_inner(transition, promotion, None)
+    }
+
+    pub(super) fn commit_runtime_turn_with_model_error(
+        &self,
+        transition: TurnWrite<'_>,
+        promotion: Option<TurnWrite<'_>>,
+        error: PublicModelError,
+    ) -> StorageResult<()> {
+        if transition.after.state != "Failed" {
+            return Err(StorageError::TurnConflict);
+        }
+        let model_error = serde_json::to_string(&error)
+            .map_err(|_| StorageError::Recovery("could not serialize public model error".into()))?;
+        self.commit_runtime_transition_inner(transition, promotion, Some(&model_error))
+    }
+
+    fn commit_runtime_transition_inner(
+        &self,
+        transition: TurnWrite<'_>,
+        promotion: Option<TurnWrite<'_>>,
+        model_error_json: Option<&str>,
+    ) -> StorageResult<()> {
         let event = match (transition.before.state, transition.after.state, promotion) {
             ("Running", "WaitingApproval", None) => "TurnWaitingApproval",
             ("WaitingApproval", "Running", None) => "TurnResumed",
@@ -24,7 +48,13 @@ impl SqliteStore {
             _ => return Err(StorageError::TurnConflict),
         };
         self.with_transaction(|transaction| {
-            write_turn_and_promote(transaction, transition, promotion, event)
+            write_turn_and_promote_with_model_error(
+                transaction,
+                transition,
+                promotion,
+                event,
+                model_error_json,
+            )
         })
     }
 

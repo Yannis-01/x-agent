@@ -16,7 +16,10 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use codeagent_plugin_agent_runtime::v1::application::{AppError, TurnSnapshot, TurnTransition};
-use core_contracts::{IdempotencyKey, KernelModelProvider, RequestId, SessionId, SubmitTurn};
+use core_contracts::{
+    IdempotencyKey, KernelModelProvider, ModelRef, ModelRouteScope, RequestId, SessionId,
+    SubmitTurn,
+};
 use model_access_contracts::{ModelSelectionBackend, ModelSelectionError};
 
 mod backend;
@@ -75,6 +78,10 @@ pub(crate) fn execute_submit(
         input.input,
     );
     submission.client_capabilities = input.client_capabilities;
+    submission.model = input.model.map(|model| ModelRef {
+        provider_id: model.provider_id,
+        model_id: model.model_id,
+    });
     if submission.validate().is_err() {
         return validation_response("invalid Turn submission", Some(&request_id));
     }
@@ -92,8 +99,11 @@ pub(crate) fn execute_submit(
             Err(error) => return store_problem(error, &request_id),
         }
     }
-    let model = match resolve_model(state, scope, submission.session_id.as_str()) {
+    let model = match resolve_model(state, scope, &submission) {
         Ok(model) => model,
+        Err(TurnAdmissionError::Conflict) if submission.model.is_some() => {
+            return validation_response("requested model is not available", Some(&request_id));
+        }
         Err(error) => return store_problem(error, &request_id),
     };
     match app.submit_turn_planned_with(submission, |turn, submission, promotion| {
@@ -149,35 +159,57 @@ impl From<AppError> for AdmissionError {
 struct ResolvedAdmission {
     selected: core_contracts::ModelRef,
     expected: Option<core_contracts::ModelRef>,
+    expected_revision: Option<i64>,
     identity: core_contracts::TextProviderIdentity,
+    scope: Option<ModelRouteScope>,
 }
 
 fn resolve_model(
     state: &ServerState,
     scope: TurnAdmissionScope<'_>,
-    session_id: &str,
+    submission: &SubmitTurn,
 ) -> Result<Option<ResolvedAdmission>, TurnAdmissionError> {
     let Some(catalog) = state.model_catalog() else {
+        if submission.model.is_some() {
+            return Err(TurnAdmissionError::Conflict);
+        }
         return Ok(None);
     };
-    let selector = state
-        .model_selector()
-        .ok_or(TurnAdmissionError::Unavailable(None))?;
-    let choice = selector
-        .current(session_id, scope)
-        .map_err(|error| match error {
-            ModelSelectionError::SessionNotFound => TurnAdmissionError::SessionNotFound,
-            other => TurnAdmissionError::Unavailable(Some(Box::new(other))),
-        })?;
-    let identity = catalog
-        .resolve(&choice.model)
-        .and_then(|provider| provider.approval_provider_identity())
-        .ok_or(TurnAdmissionError::Conflict)?;
+    let session_id = submission.session_id.as_str();
+    let route_scope = crate::model_http::load_session_model_scope(state, session_id, scope)
+        .map_err(admission_model_error)?;
+    let (selected, expected, expected_revision) = if let Some(selected) = &submission.model {
+        (selected.clone(), None, None)
+    } else {
+        let selector = state
+            .model_selector()
+            .ok_or(TurnAdmissionError::Unavailable(None))?;
+        let choice = selector
+            .current(session_id, scope)
+            .map_err(admission_model_error)?;
+        (choice.model, choice.stored, choice.revision)
+    };
+    let identity = match &route_scope {
+        Some(scope) => catalog.resolve_for(scope, &selected),
+        None => catalog.resolve(&selected),
+    }
+    .and_then(|provider| provider.approval_provider_identity())
+    .ok_or(TurnAdmissionError::Conflict)?;
     Ok(Some(ResolvedAdmission {
-        selected: choice.model,
-        expected: choice.stored,
+        selected,
+        expected,
+        expected_revision,
         identity,
+        scope: route_scope,
     }))
+}
+
+fn admission_model_error(error: ModelSelectionError) -> TurnAdmissionError {
+    match error {
+        ModelSelectionError::SessionNotFound => TurnAdmissionError::SessionNotFound,
+        ModelSelectionError::ModelUnavailable => TurnAdmissionError::Conflict,
+        other => TurnAdmissionError::Unavailable(Some(Box::new(other))),
+    }
 }
 
 fn commit(
@@ -201,28 +233,42 @@ fn commit(
         plugin_version: identity.plugin_version.as_ref(),
         config_digest: identity.config_digest,
     });
-    let write = backend
-        .commit_admission(TurnAdmissionPlan {
-            request,
-            turn_id: turn.turn_id.as_str(),
-            version: version(turn),
-            promotion: promotion.map(|transition| AdmissionPromotion {
-                turn_id: transition.before.turn_id.as_str(),
-                session_id: transition.before.session_id.as_str(),
-                before: version(&transition.before),
-                after: version(&transition.after),
-            }),
-            model_credential_scope: state
-                .model_credentials
-                .as_ref()
-                .map(|credentials| credentials.scope()),
-            provider,
-            model: model.map(|model| AdmissionModel {
-                selected: &model.selected,
-                expected: model.expected.as_ref(),
-            }),
-        })
-        .map_err(AdmissionError::Store)?;
+    let plan = TurnAdmissionPlan {
+        request,
+        turn_id: turn.turn_id.as_str(),
+        version: version(turn),
+        promotion: promotion.map(|transition| AdmissionPromotion {
+            turn_id: transition.before.turn_id.as_str(),
+            session_id: transition.before.session_id.as_str(),
+            before: version(&transition.before),
+            after: version(&transition.after),
+        }),
+        model_credential_scope: state
+            .model_credentials
+            .as_ref()
+            .map(|credentials| credentials.scope()),
+        provider,
+        model: model.map(|model| AdmissionModel {
+            selected: &model.selected,
+            expected: model.expected.as_ref(),
+            expected_revision: model.expected_revision,
+        }),
+    };
+    let write = match model {
+        Some(model) => state
+            .model_catalog()
+            .and_then(|catalog| {
+                catalog.with_pinned_model(
+                    model.scope.as_ref(),
+                    &model.selected,
+                    &model.identity,
+                    || backend.commit_admission(plan),
+                )
+            })
+            .ok_or(AdmissionError::Store(TurnAdmissionError::Conflict))?,
+        None => backend.commit_admission(plan),
+    }
+    .map_err(AdmissionError::Store)?;
     match write {
         TurnAdmissionWrite::Committed { snapshot_error, .. } => {
             if let Some(error) = snapshot_error {
