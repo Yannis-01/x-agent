@@ -1,4 +1,4 @@
-//! $id L2 plugin.
+//! `tool_ask_user` L2 plugin.
 
 mod descriptor;
 mod plugin;

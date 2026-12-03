@@ -63,8 +63,7 @@ Cordis 运行时不在本仓：`cordis-rs`、`cordis-plugin-sdk`、`cordis-loade
 | `model-management` | `cac_llm` | `codeagent-plugin-cac-llm` | MVP，`cac-llm` 运行时挂载与目录装配 |
 | `model-management` | `model_custom` | `codeagent-plugin-model-custom` | MVP，自定义接入配置与适配器注册 |
 | `model-management` | `model_selection` | `codeagent-plugin-model-selection` | MVP，会话选模与个人默认 |
-| `tools-and-extensions` | `tool_execution` | `codeagent-plugin-tool-execution` | MVP，迁移过渡期保留，S1 改名为 `tool_runtime` |
-| `tools-and-extensions` | `tool_runtime` | `codeagent-plugin-tool-runtime` | MVP，通用 Runtime 与文本 MVP |
+| `tools-and-extensions` | `tool_execution` | `codeagent-plugin-tool-execution` | MVP，迁移过渡期保留 |
 | `tools-and-extensions` | `tool_fs` | `codeagent-plugin-tool-fs` | MVP，Read/Write/Edit |
 | `tools-and-extensions` | `tool_fs_search` | `codeagent-plugin-tool-fs-search` | MVP，Glob/Grep |
 | `tools-and-extensions` | `tool_shell` | `codeagent-plugin-tool-shell` | MVP，Bash/PowerShell 前台 |

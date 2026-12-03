@@ -1,4 +1,4 @@
-//! $id L2 plugin.
+//! `tool_fs` L2 plugin.
 
 mod descriptor;
 mod plugin;

@@ -1,4 +1,4 @@
-//! $id L2 plugin.
+//! `tool_shell` L2 plugin.
 
 mod descriptor;
 mod plugin;

@@ -1,4 +1,4 @@
-//! Cordis adapter entry for the $id L2 plugin.
+//! Cordis adapter entry for the `tool_fs_search` L2 plugin.
 
 use cordis_plugin_sdk::{Context, DisposeReport, FiberHandle, Plugin};
 use std::io;

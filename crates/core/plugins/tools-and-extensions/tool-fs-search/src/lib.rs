@@ -1,4 +1,4 @@
-//! $id L2 plugin.
+//! `tool_fs_search` L2 plugin.
 
 mod descriptor;
 mod plugin;
