@@ -26,7 +26,7 @@ async fn mount_write(f: &Fixture, options: WriteOptions) -> WriteConfig {
         required_capabilities: vec![],
         options,
         required_rewrite: rewrite,
-        required_before: before.id().clone(),
+        required_before: before,
         registration_ref,
         kia: f.kia.clone(),
     }

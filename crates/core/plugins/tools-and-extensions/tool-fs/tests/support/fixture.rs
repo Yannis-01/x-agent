@@ -410,7 +410,7 @@ impl Fixture {
         + Send
         + Sync
         + 'static,
-    ) -> ToolBeforeRegistration {
+    ) -> ToolPolicyId {
         let output = Arc::new(Mutex::new(None));
         let owner = self
             .context
@@ -602,7 +602,7 @@ impl Plugin for CaptureBefore {
         ScopeKey,
         ToolPolicyId,
         Arc<dyn Fn(GenerationCancellation) -> ToolBeforeEvaluator + Send + Sync>,
-        Arc<Mutex<Option<ToolBeforeRegistration>>>,
+        Arc<Mutex<Option<ToolPolicyId>>>,
     );
     type Input = Self::Config;
     type PrepareError = std::convert::Infallible;
@@ -622,7 +622,7 @@ impl Plugin for CaptureBefore {
         input: &Self::Input,
     ) -> Result<(), Self::ApplyError> {
         let owner = context.cancellation();
-        let receipt = codeagent_plugin_tool_runtime::ToolBeforePolicyPlugin::install_owned(
+        codeagent_plugin_tool_runtime::ToolBeforePolicyPlugin::install_owned(
             context,
             &codeagent_plugin_tool_runtime::ToolBeforePolicyConfig {
                 id: input.1.clone(),
@@ -633,7 +633,7 @@ impl Plugin for CaptureBefore {
             },
         )
         .await?;
-        *input.3.lock().unwrap() = Some(receipt);
+        *input.3.lock().unwrap() = Some(input.1.clone());
         Ok(())
     }
 }
