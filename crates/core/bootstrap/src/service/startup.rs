@@ -383,13 +383,6 @@ impl LocalService {
                     persistence.clone(),
                 )
                 .await?;
-            // 诊断维护仍允许授权的只读目录查询，与持久事件使用相同的可信存储。
-            let catalog = runtime
-                .mount_service::<_, crate::session_catalog::SessionCatalogService>(
-                    crate::session_catalog::SessionCatalogPlugin,
-                    persistence.clone(),
-                )
-                .await?;
             let projection = runtime
                 .mount_service::<_, crate::session_projection::SessionProjectionService>(
                     crate::session_projection::SessionProjectionPlugin,
@@ -412,7 +405,6 @@ impl LocalService {
             state.bind_verified_event_reader(reader);
             state.bind_sse_event_bus(event_bus);
             state.bind_session_messages(messages);
-            state.bind_session_catalog(catalog);
             state.bind_session_projection(projection);
             state.bind_session_export(export);
             state.bind_recovery_evidence(recovery_evidence);

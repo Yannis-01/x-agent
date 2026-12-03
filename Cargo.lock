@@ -1343,9 +1343,11 @@ dependencies = [
 name = "codeagent-plugin-session-management"
 version = "0.1.0"
 dependencies = [
+ "agent-plugin-http",
  "agent-runtime-activity",
  "agent-runtime-contracts",
  "authorization-and-approval-contracts",
+ "axum",
  "chrono",
  "codeagent-plugin-configuration-and-feature-flags",
  "configuration-and-feature-flags-contracts",
@@ -1358,6 +1360,8 @@ dependencies = [
  "flate2",
  "futures-core",
  "futures-executor",
+ "futures-util",
+ "http-body-util",
  "identity-and-credentials-contracts",
  "model-access-contracts",
  "rusqlite",
@@ -1376,6 +1380,7 @@ dependencies = [
  "time",
  "tokio",
  "tool-execution-contracts",
+ "tower",
  "tracing",
  "uuid",
  "windows-sys 0.61.2",

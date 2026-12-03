@@ -80,8 +80,6 @@ pub use status_observation::{
     ActivityObservation, CordisObservation, RuntimeObservations, SqliteObservation,
 };
 mod session_artifacts;
-mod session_catalog;
-mod sessions;
 mod text_tool_wire;
 pub mod turn_runner;
 mod turns;
@@ -129,9 +127,6 @@ fn router_with_transport(
                 .layer(axum::extract::DefaultBodyLimit::max(4096)),
         )
         .route(
-            "/api/v1/sessions",
-            get(session_catalog::list).post(sessions::create_session),
-        )
         // SDK 权限接口：待审批列表和回复审批在 v1、v2 下都可以访问，规则接口只在 v2 下。
         .route(
             permission_http::PENDING_PATHS[0],
@@ -164,10 +159,6 @@ fn router_with_transport(
             post(browser_auth::issue).layer(axum::extract::DefaultBodyLimit::max(128)),
         )
         .route(
-            session_projection::SESSION_PATH,
-            get(session_projection::get_snapshot),
-        )
-        .route(
             session_branches::PATH,
             post(session_branches::create_branch),
         )
@@ -193,7 +184,6 @@ fn router_with_transport(
             session_artifacts::CONTENT_PATH,
             get(session_artifacts::content),
         )
-        .route(session_messages::PATH, get(session_messages::get_message))
         .route(
             "/api/v1/sessions/{session_id}/turns",
             post(turns::submit_turn),
@@ -217,6 +207,7 @@ fn router_with_transport(
             session_projection::SNAPSHOT_PATH,
             get(session_projection::get_snapshot),
         )
+        .route(session_messages::PATH, get(session_messages::get_message))
         .route("/api/v1/capabilities", get(get_capabilities))
         .route("/api/v1/plugins", get(plugin_inventory::list_plugins))
         .merge(plugin_admin::routes())

@@ -12,12 +12,27 @@ use crate::{
     session_branches::{SessionBranchPlugin, SessionBranchService},
     session_deletion::{SessionDeletionPlugin, SessionDeletionService},
     session_lifecycle::{SessionLifecyclePlugin, SessionLifecycleService},
-    sessions::{SessionCreatePlugin, SessionCreateService},
     side_effects::{EffectLedgerPlugin, EffectLedgerService},
     turn_runner::{TurnContextPlugin, TurnContextService},
     turns::{TurnAdmissionPlugin, TurnAdmissionService},
 };
 use codeagent_plugin_agent_runtime::v1::application::{AppPlugin, AppService};
+use codeagent_plugin_session_management::codeagent::context_token_meter::ContextTokenMeter;
+use codeagent_plugin_session_management::codeagent::session::config::SessionConfig;
+use codeagent_plugin_session_management::codeagent::session_meta::SessionMetaConfig;
+use codeagent_plugin_session_management::codeagent::transcript::Transcript;
+use codeagent_plugin_session_management::codeagent::transcript_jsonl::JsonlStoreConfig;
+use codeagent_plugin_session_management::plugin::codeagent::context::ContextPlugin;
+use codeagent_plugin_session_management::plugin::codeagent::context_attachments::ContextAttachmentsPlugin;
+use codeagent_plugin_session_management::plugin::codeagent::context_prompt::ContextPromptPlugin;
+use codeagent_plugin_session_management::plugin::codeagent::session::SessionPlugin;
+use codeagent_plugin_session_management::plugin::codeagent::session_meta::SessionMetaPlugin;
+use codeagent_plugin_session_management::plugin::codeagent::transcript_jsonl::TranscriptJsonl;
+use context_management_contracts::context::service::{
+    ContextAttachmentsService, ContextPromptService, ContextService, ContextTokenMeterService,
+};
+use context_management_contracts::session::service::{SessionMetaService, SessionService};
+use context_management_contracts::transcript::service::TranscriptService;
 use codeagent_plugin_agent_runtime::v1::recovery::{RecoveryPlugin, RecoveryService};
 use codeagent_plugin_configuration_and_feature_flags::{
     FeatureFlagsPlugin, ProfilePlugin, ProfileService, PublishedProfile,
@@ -34,7 +49,7 @@ use codeagent_plugin_session_management::storage::{
     SessionDeletionFence, SqliteSessionDeletionStore,
 };
 use configuration_and_feature_flags_contracts::services::feature_flags::FeatureFlagSdk;
-use cordis_rs::Service;
+use cordis_rs::{FiberState, Service};
 use core_contracts::PluginId;
 use std::{io, path::Path, sync::Arc};
 
@@ -63,6 +78,7 @@ pub(super) async fn mount(
     runtime
         .mount_service::<_, FeatureFlagSdk>(FeatureFlagsPlugin, config)
         .await?;
+    mount_context(runtime, data_dir).await?;
     let storage = runtime
         .service::<codeagent_plugin_session_management::storage::SqliteStore>()
         .map_err(io::Error::other)?;
@@ -70,10 +86,6 @@ pub(super) async fn mount(
         .mount_service::<_, SessionArtifactService>(SessionArtifactPlugin, storage.clone())
         .await?;
     state.bind_session_artifacts(artifacts);
-    let creator = runtime
-        .mount_service::<_, SessionCreateService>(SessionCreatePlugin, storage.clone())
-        .await?;
-    state.bind_session_creator(creator);
     let deletion = runtime
         .mount_service::<_, SessionDeletionService>(
             SessionDeletionPlugin,
@@ -169,6 +181,60 @@ async fn mount_permissions(
     Ok(())
 }
 
+/// 挂载 context/session 组件栈：transcript -> meta -> session -> prompt/attachments/context。
+pub(super) async fn mount_context(
+    runtime: &mut BuiltinRuntime,
+    data_dir: &Path,
+) -> io::Result<()> {
+    let config_home = data_dir.join("session");
+    runtime
+        .mount_service::<_, TranscriptService>(Transcript::new(), ())
+        .await?;
+    let transcript_store = runtime
+        .mount(
+            PluginId::from("transcript-jsonl"),
+            TranscriptJsonl,
+            JsonlStoreConfig::new(config_home.clone()),
+        )
+        .await?;
+    if transcript_store != FiberState::Active {
+        return Err(io::Error::other(format!(
+            "built-in plugin transcript-jsonl did not become active: {transcript_store:?}"
+        )));
+    }
+    runtime
+        .mount_service::<_, SessionMetaService>(
+            SessionMetaPlugin,
+            SessionMetaConfig {
+                config_home: Some(config_home.clone()),
+                db_path: Some(data_dir.join("session_meta.db")),
+            },
+        )
+        .await?;
+    runtime
+        .mount_service::<_, SessionService>(
+            SessionPlugin,
+            SessionConfig {
+                config_home,
+                ..SessionConfig::from_env()
+            },
+        )
+        .await?;
+    runtime
+        .mount_service::<_, ContextPromptService>(ContextPromptPlugin, ())
+        .await?;
+    runtime
+        .mount_service::<_, ContextAttachmentsService>(ContextAttachmentsPlugin, ())
+        .await?;
+    runtime
+        .mount_service::<_, ContextTokenMeterService>(ContextTokenMeter::new(), ())
+        .await?;
+    runtime
+        .mount_service::<_, ContextService>(ContextPlugin, ())
+        .await?;
+    Ok(())
+}
+
 /// 挂载可写服务使用的对话运行时：先发布宿主模型服务，再发布 Runtime 服务。
 /// 未配置模型时 Runtime 使用本地占位模型；退役时由 Cordis 按代次撤销。
 pub(super) async fn mount_v2(
@@ -247,7 +313,6 @@ pub(super) async fn retire(runtime: &mut BuiltinRuntime) -> io::Result<()> {
         NotificationService::NAME,
         SessionLifecycleService::NAME,
         SessionDeletionService::NAME,
-        SessionCreateService::NAME,
         SessionArtifactService::NAME,
         FeatureFlagSdk::NAME,
         ProfileService::NAME,
