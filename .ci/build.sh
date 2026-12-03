@@ -6,6 +6,7 @@ set -euo pipefail
 #
 # 本脚本仅供 Jenkins CI 沙箱环境调用，强依赖平台注入的 CI SDK 命令
 #（runWithLog / saveDist / saveLogs / saveReport）及预置的跨平台交叉编译工具链。
+# MR 构建 Windows x86_64 Release，其他事件构建三端 Release。两者都运行 BotGate。
 #
 # 开发者本地日常构建与检查，请直接使用以下命令（无需运行本脚本）：
 #   首次检出后，以及 OpenAPI 契约变更后，先生成 Rust SDK：
@@ -46,7 +47,11 @@ require_ci_env() {
         echo "✖ .ci/build.sh 仅限 CI 流水线沙箱环境使用（未检测到 CI=true）。本地开发请参考脚本顶部注释中的 cargo / bot-gate 命令。" >&2
         exit 1
     fi
-    for cmd in runWithLog saveDist saveLogs saveReport cargo rustc cargo-zigbuild cargo-xwin python3; do
+    local required=(runWithLog saveDist saveLogs saveReport cargo rustc cargo-xwin python3)
+    if [[ "${CI_EVENT:-}" != "merge_request" ]]; then
+        required+=(cargo-zigbuild)
+    fi
+    for cmd in "${required[@]}"; do
         if ! command -v "${cmd}" >/dev/null 2>&1; then
             missing+=("${cmd}")
         fi
