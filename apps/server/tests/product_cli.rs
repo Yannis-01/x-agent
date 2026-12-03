@@ -37,6 +37,34 @@ fn sdv_product_cli_process() {
         assert!(help.contains(flag));
     }
     assert!(!help.contains("sessions"));
+    assert!(help.contains("serve"));
+
+    let output = invoke(&["serve", "--help"]);
+    assert!(output.status.success());
+    let serve = String::from_utf8_lossy(&output.stdout);
+    for option in [
+        "--config-dir",
+        "--host",
+        "--port",
+        "--settings",
+        "--skip-safe-check",
+        "--token",
+    ] {
+        assert!(serve.contains(option), "{option}");
+    }
+
+    let output = invoke(&["serve"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--config-dir is required"));
+
+    let output = invoke(&["serve", "--config-dir", "unused", "--host", "192.0.2.1"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("loopback"));
+
+    let output = invoke(&["serve", "--config-dir", "unused", "--token", " "]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--token requires a non-empty value"));
 
     let output = invoke(&["--output-format", "json", "--version"]);
     assert!(output.status.success());
