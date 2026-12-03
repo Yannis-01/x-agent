@@ -533,3 +533,61 @@ async fn sdv_database_result_and_request_budgets() {
     );
     backend.close_and_drain().await.unwrap();
 }
+
+/// 集成验收：已有主键的排序规则必须与建表路径一致，否则拒绝核验。
+///
+/// # 测试步骤
+/// 先建一张 `COLLATE NOCASE` 文本主键表，再声明默认排序规则的结构。
+#[tokio::test]
+async fn sdv_database_rejects_primary_key_collation() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("data.sqlite");
+    let raw = rusqlite::Connection::open(&path).unwrap();
+    raw.execute_batch(
+        "CREATE TABLE items(id TEXT PRIMARY KEY COLLATE NOCASE, value TEXT NOT NULL);
+         CREATE TABLE plain(id TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL);",
+    )
+    .unwrap();
+    drop(raw);
+    let backend = LocalSqliteBackend::new(StorageConfig::default()).unwrap();
+    let handle = backend.open_database(path).await.unwrap();
+    let text_table = |name: &str| DbTableSchema {
+        name: name.into(),
+        columns: vec![
+            DbColumn {
+                name: "id".into(),
+                value_type: DbColumnType::Text,
+                nullable: false,
+            },
+            DbColumn {
+                name: "value".into(),
+                value_type: DbColumnType::Text,
+                nullable: false,
+            },
+        ],
+        primary_key: vec!["id".into()],
+        indexes: Vec::new(),
+    };
+    assert!(matches!(
+        handle
+            .db_ensure_schema(DbSchema {
+                tables: vec![text_table("items")]
+            })
+            .await,
+        Err(StorageError::Conflict(_))
+    ));
+    handle
+        .db_ensure_schema(DbSchema {
+            tables: vec![text_table("plain")],
+        })
+        .await
+        .unwrap();
+    let row = |id: &str| {
+        DbRecord::from([
+            ("id".into(), DbValue::Text(id.into())),
+            ("value".into(), DbValue::Text("v".into())),
+        ])
+    };
+    handle.db_upsert("plain".into(), row("a")).await.unwrap();
+    assert_eq!(handle.db_upsert("plain".into(), row("A")).await.unwrap(), 1);
+}
