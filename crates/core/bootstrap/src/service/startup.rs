@@ -23,7 +23,6 @@ use codeagent_plugin_configuration_and_feature_flags::{
     settings::{SettingsEngine, SettingsPaths},
 };
 use codeagent_plugin_extension_management::TrustedKeyRing;
-use codeagent_plugin_sdk_integration::plugin::sdk_event_adapter::SdkEventAdapterPlugin;
 use codeagent_plugin_sdk_integration::sse_event_bus::{
     EventBusOptions, SseEventBusConfig, SseEventBusPlugin,
 };
@@ -34,7 +33,6 @@ use configuration_and_feature_flags_contracts::services::SettingsProvider;
 use cordis_rs::{FiberState, Service};
 use core_contracts::PluginId;
 use core_contracts::sse_event::EventService;
-use core_runtime_services::sdk_event_conversion::SdkEventConversionService;
 use sdk_integration_contracts::services::sse_event::SseEventBusService;
 use std::{io, net::SocketAddr, path::Path, sync::Arc};
 
@@ -262,7 +260,6 @@ impl LocalService {
         let recovery_lock = instance_lock.clone();
         let recovery_inventory = plugin_inventory.clone();
         let mut runtime = BuiltinRuntime::new().with_instance_lock(instance_lock.clone());
-        runtime.register_on_demand::<SdkEventConversionService, SdkEventAdapterPlugin>();
         // 先完成 Cordis 装配。后续任一步失败时，使用同一个 Runtime 逆序退役已挂载插件。
         let init = async {
             let http = runtime.mount_service::<_, core_runtime_services::http_server::HttpServerService>(http_plugin, ()).await?;

@@ -1,8 +1,8 @@
 use codeagent_plugin_sdk_integration::plugin::sdk_event_adapter::SdkEventAdapterPlugin;
-use cordis_plugin_sdk::{PreparedPlugin, Runtime};
+use cordis_plugin_sdk::{FiberState, InjectSpec, Runtime};
 use core_contracts::sse_event::ServerEvent;
-use core_runtime_services::sdk_event_conversion::SdkEventConversionService;
 use core_wire::events::event::Event;
+use sdk_integration_contracts::services::sdk_event_conversion::SdkEventConversionService;
 use serde_json::{Value, json};
 
 fn event(kind: &str, payload: Value) -> ServerEvent {
@@ -24,11 +24,24 @@ fn event(kind: &str, payload: Value) -> ServerEvent {
 async fn converter_reads_the_bus_envelope_and_validates_public_events() {
     let runtime = Runtime::new(tokio::runtime::Handle::current());
     let ctx = runtime.context();
-    let adapter = ctx
-        .spawn(PreparedPlugin::prepare(SdkEventAdapterPlugin, ()).unwrap())
+    // 只有需要转换功能的装配路径才注册提供方；消费者只声明服务依赖。
+    let consumer = ctx
+        .inject(
+            "test.sdk-event-consumer",
+            InjectSpec::none().require::<SdkEventConversionService<Event>>(),
+            |consumer| async move {
+                consumer.service_snapshot::<SdkEventConversionService<Event>>()?;
+                Ok::<_, cordis_plugin_sdk::ServiceLookupError>(())
+            },
+        )
         .await
         .unwrap();
-    let service = ctx.lookup_service::<SdkEventConversionService>().unwrap();
+    assert_eq!(consumer.state().state, FiberState::Pending);
+    let adapter = ctx.plugin(SdkEventAdapterPlugin, ()).await.unwrap();
+    assert_eq!(consumer.settle().await.unwrap().state, FiberState::Active);
+    let service = ctx
+        .lookup_service::<SdkEventConversionService<Event>>()
+        .unwrap();
     let converter = &service.0;
     let heartbeat = event("server.heartbeat", json!({"interval_ms": 15000}));
     let Some(Event::EventServerHeartbeat(result)) = converter.convert(&heartbeat).unwrap() else {
@@ -55,6 +68,10 @@ async fn converter_reads_the_bus_envelope_and_validates_public_events() {
     let internal = event("config.change.review", Value::Null);
     assert!(!converter.can_convert(&internal));
     assert!(matches!(converter.convert(&internal), Ok(None)));
+    consumer.dispose().await.unwrap();
     adapter.dispose().await.unwrap();
-    assert!(ctx.lookup_service::<SdkEventConversionService>().is_err());
+    assert!(
+        ctx.lookup_service::<SdkEventConversionService<Event>>()
+            .is_err()
+    );
 }

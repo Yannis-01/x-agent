@@ -1587,7 +1587,6 @@ dependencies = [
  "configuration-and-feature-flags-contracts",
  "cordis-rs",
  "core-contracts",
- "core-wire",
  "external-wire",
  "futures-util",
  "serde",

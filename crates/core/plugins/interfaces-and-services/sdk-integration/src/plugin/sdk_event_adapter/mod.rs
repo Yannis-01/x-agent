@@ -3,12 +3,13 @@ mod conversions;
 
 use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, ResourceError, Service};
 use core_contracts::sse_event::ServerEvent;
-use core_runtime_services::sdk_event_conversion::{SdkEventConversionService, SdkEventConverter};
 use core_wire::events::event::Event;
+use sdk_integration_contracts::services::sdk_event_conversion::{
+    SdkEventConversionService, SdkEventConverter,
+};
 use serde_json::json;
 use std::{collections::HashSet, io, sync::Arc};
 
-#[derive(Default)]
 pub struct SdkEventAdapterPlugin;
 
 pub struct Converter {
@@ -41,7 +42,7 @@ impl Converter {
     }
 }
 
-impl SdkEventConverter for Converter {
+impl SdkEventConverter<Event> for Converter {
     fn can_convert(&self, event: &ServerEvent) -> bool {
         let source_type = event.event_type.as_str();
         conversions::rule(source_type).is_some() || self.public_types.contains(source_type)
@@ -69,7 +70,7 @@ impl Plugin for SdkEventAdapterPlugin {
     type ApplyError = ResourceError;
 
     fn name(&self) -> &str {
-        SdkEventConversionService::NAME
+        SdkEventConversionService::<Event>::NAME
     }
     fn prepare(&self, _: ()) -> io::Result<Arc<Converter>> {
         Converter::from_contract().map(Arc::new)

@@ -41,8 +41,6 @@ mod notifications;
 mod operator_maintenance;
 #[path = "local_service/profile_operator.rs"]
 mod profile_operator;
-#[path = "local_service/sdk_event_conversion.rs"]
-mod sdk_event_conversion;
 #[path = "local_service/session_recovery.rs"]
 mod session_recovery;
 #[path = "local_service/session_retention.rs"]

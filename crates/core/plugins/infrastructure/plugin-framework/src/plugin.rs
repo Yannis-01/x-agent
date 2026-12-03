@@ -1,26 +1,15 @@
 //! 服务端持有内建插件句柄并协调关停顺序。
 
 use cordis_plugin_sdk::{
-    Context, FiberHandle, FiberState, InjectSpec, Plugin, PreparedPlugin, Runtime, Service,
-    ServiceLookupError,
+    Context, FiberHandle, FiberState, Plugin, PreparedPlugin, Runtime, Service, ServiceLookupError,
 };
 use core_contracts::PluginId;
-use std::{future::Future, io, pin::Pin, sync::Arc};
-
-type StartProvider = fn(Context) -> Pin<Box<dyn Future<Output = io::Result<FiberHandle>> + Send>>;
-
-struct OnDemandProvider {
-    name: &'static str,
-    rust_type: &'static str,
-    available: fn(&Context) -> bool,
-    start: StartProvider,
-}
+use std::{io, sync::Arc};
 
 pub struct BuiltinRuntime {
     runtime: Runtime,
     executor: tokio::runtime::Handle,
     instance_lock: Option<Arc<std::fs::File>>,
-    on_demand: Vec<OnDemandProvider>,
     mounted: Vec<(PluginId, Arc<FiberHandle>)>,
     primitives: Option<Arc<core_runtime_services::CorePrimitivesService>>,
 }
@@ -39,7 +28,6 @@ impl BuiltinRuntime {
             executor,
             instance_lock: None,
             mounted: Vec::new(),
-            on_demand: Vec::new(),
             primitives: None,
         }
     }
@@ -53,27 +41,6 @@ impl BuiltinRuntime {
     pub fn with_instance_lock(mut self, guard: Arc<std::fs::File>) -> Self {
         self.instance_lock = Some(guard);
         self
-    }
-
-    /// Register a root service provider. Preparing and spawning it is deferred until a
-    /// host-mounted plugin requires that service in the default realm.
-    pub fn register_on_demand<S, P>(&mut self)
-    where
-        S: Service,
-        P: Plugin<Config = ()> + Default,
-    {
-        self.on_demand.push(OnDemandProvider {
-            name: S::NAME,
-            rust_type: std::any::type_name::<S>(),
-            available: |ctx| ctx.lookup_service::<S>().is_ok(),
-            start: |ctx| {
-                Box::pin(async move {
-                    let provider =
-                        PreparedPlugin::prepare(P::default(), ()).map_err(io::Error::other)?;
-                    ctx.spawn(provider).await.map_err(io::Error::other)
-                })
-            },
-        });
     }
 
     pub async fn mount<P: Plugin>(
@@ -111,53 +78,15 @@ impl BuiltinRuntime {
             })
             .transpose()?;
         let prepared = PreparedPlugin::prepare(plugin, config).map_err(io::Error::other)?;
-        self.start_required_providers(&id, prepared.dependencies())
-            .await?;
-        let ctx = self.runtime.context();
-        let handle = ctx.spawn(prepared).await.map_err(io::Error::other)?;
+        let handle = self
+            .runtime
+            .context()
+            .spawn(prepared)
+            .await
+            .map_err(io::Error::other)?;
         let handle = Arc::new(handle);
         self.mounted.push((id, handle.clone()));
         Ok(handle)
-    }
-
-    async fn start_required_providers(
-        &mut self,
-        consumer: &PluginId,
-        dependencies: &InjectSpec,
-    ) -> io::Result<()> {
-        let ctx = self.runtime.context();
-        for demand in dependencies.entries() {
-            if !demand.required || demand.realm.is_some() {
-                continue;
-            }
-            let Some(provider) = self
-                .on_demand
-                .iter()
-                .find(|p| p.name == demand.name && p.rust_type == demand.rust_type)
-            else {
-                continue;
-            };
-            let provider_id = PluginId::from(provider.name);
-            if (provider.available)(&ctx) {
-                continue;
-            }
-            if &provider_id == consumer || self.mounted.iter().any(|(key, _)| key == &provider_id) {
-                return Err(io::Error::other(format!(
-                    "cannot start on-demand service {}: plugin ID is in use",
-                    provider.name
-                )));
-            }
-            let handle = (provider.start)(ctx.clone()).await?;
-            self.mounted.push((provider_id, Arc::new(handle)));
-            if !(provider.available)(&ctx) {
-                self.unmount(&PluginId::from(demand.name)).await?;
-                return Err(io::Error::other(format!(
-                    "on-demand service {} did not become available",
-                    demand.name
-                )));
-            }
-        }
-        Ok(())
     }
 
     pub async fn settled_state(&self, id: &PluginId) -> io::Result<Option<FiberState>> {
