@@ -14,6 +14,11 @@
 - [业务插件目录与依赖边界](plugin-boundaries.md)
 - [产品 CLI 框架](cli-framework.md)
 - [工程质量与测试布局](engineering-quality.md)
+- [SSE 事件总线实现与恢复协议](sse-event-bus.md) · [交付审查](sse-event-bus-review.md) · [交付清单](sse-event-bus-todo.md)
+
+## 契约
+
+Agent 核心插件与公共能力的声明在独立工程 [CodeAgentContracts](https://atomgit.com/rit-cac/CodeAgentContracts)，本仓以固定到 `v0.1.0` 标签的 git 依赖引入 `core-contracts`、`core-wire` 等契约 crate；契约变更先在契约仓提交并打标签，再由本仓升级依赖。
 
 ## 开发 Cordis 插件
 

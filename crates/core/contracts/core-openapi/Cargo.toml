@@ -6,6 +6,12 @@ license = "MIT"
 description = "Versioned CodeAgent HTTP contracts and OpenAPI export"
 
 [dependencies]
-core-wire = { path = "../../wire/core-wire" }
+core-wire = { workspace = true }
 serde_json = "1"
 schemars = { version = "1.2.3", features = ["preserve_order"] }
+
+[ "dependencies"."extension-management-contracts" ]
+"workspace" = true
+
+[ "dependencies"."model-providers-contracts" ]
+"workspace" = true

@@ -6,7 +6,7 @@ use crate::{
     worker_route::{VerifiedWorkerRoute, cancelled, category},
     worker_stateful::StatefulToolContext,
 };
-use codeagent_plugin_agent_runtime::agent_loop::{
+use codeagent_plugin_agent_runtime::v1::agent_loop::{
     ApprovalCapability, Budget, KernelTextGateway, TextOperation, TextToolCall, TextToolOutcome,
 };
 use codeagent_plugin_extension_management::CapabilityDecl;

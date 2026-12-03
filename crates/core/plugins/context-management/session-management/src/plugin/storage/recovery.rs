@@ -1,6 +1,6 @@
 //! SQLite 恢复端口适配，错误分类及恢复事务保持在存储实现中。
 use crate::storage::{SqliteStore, StorageError};
-use core_contracts::recovery::*;
+use agent_runtime_contracts::recovery::*;
 use std::sync::Arc;
 
 impl From<StorageError> for RecoveryError {

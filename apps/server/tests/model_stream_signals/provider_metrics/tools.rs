@@ -46,9 +46,9 @@ async fn assert_tool_telemetry(lose_confirmation: bool, outcome: &str) {
         });
     let addr = service.address(data).await;
     create_session(addr, SESSION).await;
-    let mut feed = Sse::open(addr, SESSION, LAUNCHER, 0, None).await;
+    let mut feed = Sse::open(addr, SESSION, LAUNCHER, None).await;
     let turn = submit(addr).await;
-    while feed.next().await.body["event_type"] != "ApprovalRequested" {}
+    while feed.next_for_session().await.event_type() != Some("ApprovalRequested") {}
     let database = Connection::open(data.join("db/codeagent.sqlite")).unwrap();
     let (approval, version): (String, i64) = database.query_row(
         "SELECT a.approval_id, t.state_version FROM approval_requests a JOIN turns t USING(turn_id)
@@ -72,7 +72,7 @@ async fn assert_tool_telemetry(lose_confirmation: bool, outcome: &str) {
     } else {
         "TurnCompleted"
     };
-    while feed.next().await.body["event_type"] != final_event {}
+    while feed.next_for_session().await.event_type() != Some(final_event) {}
     assert_eq!(
         wire::post(addr, &approval_url, LAUNCHER, approve, 202).await,
         receipt

@@ -6,4 +6,6 @@ __pycache__/
 /.tools/
 /tmp/
 **/node_modules/
+.worktrees/
+.idea/
 /.vscode/.local/

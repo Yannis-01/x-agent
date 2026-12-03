@@ -6,7 +6,6 @@ use core_contracts::{
     CallContext, ErrorCategory, ModelAction, ModelChunk, ModelChunkStream, ModelContentBlock,
     ModelFailure, ModelFailureDetail, ModelReply, ModelStreamHeader, TextOperation,
 };
-use core_services::base::text_tool_name;
 use futures_util::{StreamExt, stream};
 use http_body_util::{BodyExt, Limited};
 use hyper::body::{Body, Incoming};
@@ -16,6 +15,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::time::Instant as TokioInstant;
+use tool_execution_contracts::services::text_tool_name;
 
 mod sse;
 

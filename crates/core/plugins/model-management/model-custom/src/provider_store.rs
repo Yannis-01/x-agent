@@ -1,6 +1,6 @@
 //! Validate changes to the custom-provider section of a physical Settings document.
 
-use core_contracts::settings::{Document, SettingsValue};
+use configuration_and_feature_flags_contracts::settings::{Document, SettingsValue};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},

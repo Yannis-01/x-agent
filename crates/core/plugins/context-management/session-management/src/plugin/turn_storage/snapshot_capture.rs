@@ -1,8 +1,8 @@
-use core_contracts::{
+use session_management_contracts::{
     SnapshotCapture, SnapshotCaptureError, SnapshotCaptureReceipt, SnapshotCaptureRequest,
 };
 
-use core_services::base::SnapshotCaptureService;
+use session_management_contracts::services::SnapshotCaptureService;
 
 use cordis_plugin_sdk::{
     GenerationCancellation, InjectSpec, Plugin, PluginRunContext, ResourceError, Service,

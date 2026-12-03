@@ -289,7 +289,7 @@ async fn revoking_device_closes_an_idle_sse_subscription() {
     );
     let mut stream = TcpStream::connect(addr).await.unwrap();
     stream.write_all(format!(
-        "GET /api/v1/sessions/open/events/stream HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
+        "GET /api/v1/event?session_id=open HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
         token.expose_secret(),
     ).as_bytes()).await.unwrap();
     let mut buffer = [0; 512];

@@ -1,6 +1,6 @@
 use crate::{Auth, Capability, Contract, RequestType, Response, Schema};
-use core_wire::requests::provider::ProviderAddBody;
-use core_wire::responses::provider::ProviderAddResponse200;
+use model_providers_contracts::requests::provider::ProviderAddBody;
+use model_providers_contracts::responses::provider::ProviderAddResponse200;
 
 pub const PROVIDER_ADD: Contract = Contract {
     id: "provider.add",

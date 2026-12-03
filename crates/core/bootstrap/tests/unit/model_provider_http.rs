@@ -8,7 +8,7 @@ use codeagent_plugin_cac_llm::CacLlmPlugin;
 use codeagent_plugin_model_custom::{CustomModelPlugin, CustomModelPluginConfig, CustomModels};
 use codeagent_plugin_session_management::storage::SqliteStore;
 use core_contracts::ModelRef;
-use core_services::base::LlmRuntime;
+use model_access_contracts::services::LlmRuntime;
 use serde_json::Value;
 use tower::ServiceExt;
 

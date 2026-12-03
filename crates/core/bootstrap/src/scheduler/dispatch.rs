@@ -7,12 +7,12 @@ use crate::{
         TurnRunOutcome, TurnRunner, TurnRunnerError, read_context_error, selected_store,
     },
 };
-use codeagent_plugin_agent_runtime::agent_loop::{
+use agent_runtime_contracts::{TurnContextReadError, TurnDispatchRequest, TurnProviderBinding};
+use codeagent_plugin_agent_runtime::v1::agent_loop::{
     KernelContext, KernelLimits, KernelModelProvider, KernelTextGateway,
 };
-use codeagent_plugin_agent_runtime::application::TurnSnapshot;
+use codeagent_plugin_agent_runtime::v1::application::TurnSnapshot;
 use codeagent_plugin_session_management::storage::{ApprovalRenewalReceipt, LinkedApprovalState};
-use core_contracts::{TurnContextReadError, TurnDispatchRequest, TurnProviderBinding};
 use std::future::Future;
 use tokio::{sync::watch, task::spawn_blocking};
 

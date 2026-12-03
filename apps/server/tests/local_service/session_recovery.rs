@@ -10,7 +10,6 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::path::Path;
 use std::process::{Command, Output};
-use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::task::JoinHandle;
 use tokio_tungstenite::{
     connect_async,
@@ -153,24 +152,15 @@ async fn session_recovery_ignores_bad_client_cursor_but_detects_missing_committe
 }
 
 #[tokio::test]
-async fn session_recovery_sse_checks_digest_before_opening_stream() {
+async fn session_recovery_sse_snapshot_checks_digest() {
     let directory = fixture();
     let service = Running::start(directory.path()).await;
     corrupt(directory.path(), "alpha", "payload_json = '{}' ");
-    let mut socket = BufReader::new(TcpStream::connect(service.addr).await.unwrap());
-    socket
-        .get_mut()
-        .write_all(format!("GET /api/v1/sessions/alpha/events/stream HTTP/1.1\r\nHost: {}\r\n{}Connection: close\r\n\r\n", service.addr, auth()).as_bytes())
-        .await
-        .unwrap();
-    let mut status = String::new();
-    timeout(Duration::from_secs(5), socket.read_line(&mut status))
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(status.starts_with("HTTP/1.1 409"), "{status}");
+    let response = get(service.addr, "/api/v1/event/snapshot?session_id=alpha", &auth()).await;
+    assert!(response.starts_with("HTTP/1.1 409"), "{response}");
     assert_quarantined(service.addr, "event_payload_digest_mismatch").await;
-    drop(socket);
+    let response = get(service.addr, "/api/v1/event?session_id=alpha", &auth()).await;
+    assert!(response.starts_with("HTTP/1.1 409"), "{response}");
     service.shutdown().await;
 }
 

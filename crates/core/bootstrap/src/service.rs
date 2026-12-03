@@ -5,10 +5,10 @@
 
 use self::builtin_runtime::BuiltinRuntime;
 use crate::{InstalledPluginInventory, ServerState};
-use codeagent_plugin_agent_runtime::agent_loop::CheckpointSealKey;
+use codeagent_plugin_agent_runtime::v1::agent_loop::CheckpointSealKey;
 use codeagent_plugin_configuration_and_feature_flags::{Runtime, Transport};
 use codeagent_plugin_session_management::storage::{SessionDeletionFence, SqliteStore};
-use core_services::AuthenticatedUserProfilePublisher;
+use identity_and_credentials_contracts::services::AuthenticatedUserProfilePublisher;
 use std::{
     fs::{self, File, OpenOptions},
     io,
@@ -100,7 +100,7 @@ pub struct LocalService {
     state: ServerState,
     snapshot_wake: Arc<tokio::sync::Notify>,
     data_dir: PathBuf,
-    http: Arc<core_services::http_server::HttpServerService>,
+    http: Arc<core_runtime_services::http_server::HttpServerService>,
     // 外部持久化任务可克隆此租约，避免服务 Future 结束后与下一实例并发写入。
     instance_lock: Arc<File>,
     runtime: BuiltinRuntime,
@@ -160,7 +160,7 @@ impl LocalService {
     }
 
     /// Obtain the filesystem service for trusted, already authorized callers.
-    pub fn file_system(&self) -> Option<core_services::base::FileSystemService> {
+    pub fn file_system(&self) -> Option<fs_contracts::services::FileSystemService> {
         self.state.file_system.clone()
     }
 
@@ -176,6 +176,13 @@ impl LocalService {
     /// 获取在服务发布就绪前装配的写入入口。维护模式保留默认拒绝网关。
     pub fn artifact_gateway(&self) -> crate::ArtifactGateway {
         self.artifact_gateway.clone()
+    }
+
+    /// 获取当前 Cordis 代次发布的对话服务，可提交输入并等待实例报告。
+    pub fn agent_runtime(
+        &self,
+    ) -> io::Result<Arc<codeagent_plugin_agent_runtime::v2::runtime::AgentRuntime>> {
+        self.runtime.service().map_err(io::Error::other)
     }
 
     /// Mount a trusted plugin whose service dependencies are declared through Cordis.

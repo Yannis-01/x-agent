@@ -2,15 +2,16 @@
 
 use codeagent_plugin_cac_llm::CacLlmPlugin;
 use cordis_plugin_sdk::{FiberHandle, PreparedPlugin, Runtime};
+use core_contracts::ModelRef;
 use core_contracts::{
     CallContext, CallMetadata, ErrorCategory, KernelModelRequest, LegacyModelEvent,
     LegacyModelEventSink, ModelAction, ModelAdapter, ModelAdapterIdentity, ModelChunk,
     ModelChunkStream, ModelContentBlock, ModelFailure, ModelFailureDetail, ModelProviderInfo,
-    ModelRef, ModelReply, ModelStreamHeader, ModelUsage, TextOperation, TextProviderIdentity,
-    TextToolCall, TransientUpdate,
+    ModelReply, ModelStreamHeader, ModelUsage, TextOperation, TextProviderIdentity, TextToolCall,
+    TransientUpdate,
 };
-use core_services::base::{AdapterHandle, LlmRuntime};
 use futures_util::{StreamExt, stream};
+use model_access_contracts::services::{AdapterHandle, LlmRuntime};
 use serde_json::{Value, json};
 use std::{
     future::Future,

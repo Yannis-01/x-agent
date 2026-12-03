@@ -144,7 +144,7 @@ async fn shutdown_closes_an_idle_event_stream_and_captures_a_snapshot() {
     std::fs::create_dir_all(database.parent().unwrap()).unwrap();
     let store = codeagent_plugin_session_management::storage::SqliteStore::open(&database).unwrap();
     let now = "2026-11-22T00:00:00Z";
-    store.create_workspace("w", "u", ".", "local", now).unwrap();
+    store.create_workspace("w", "local-user", ".", "local", now).unwrap();
     store
         .create_session("open", "w", "cfg", "2027-02-20T00:00:00Z", now)
         .unwrap();
@@ -160,7 +160,7 @@ async fn shutdown_closes_an_idle_event_stream_and_captures_a_snapshot() {
     }));
     let mut io = TcpStream::connect(addr).await.unwrap();
     let request = format!(
-        "GET /api/v1/sessions/open/events/stream HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {TOKEN}\r\n\r\n"
+        "GET /api/v1/event?session_id=open HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {TOKEN}\r\n\r\n"
     );
     io.write_all(request.as_bytes()).await.unwrap();
     let mut response = [0; 512];
@@ -168,7 +168,8 @@ async fn shutdown_closes_an_idle_event_stream_and_captures_a_snapshot() {
         .await
         .unwrap()
         .unwrap();
-    assert!(String::from_utf8_lossy(&response[..count]).starts_with("HTTP/1.1 200"));
+    let response = String::from_utf8_lossy(&response[..count]);
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
     stop.send(()).unwrap();
     timeout(Duration::from_secs(5), serve)
         .await
@@ -190,7 +191,7 @@ async fn cancelling_the_service_future_closes_accepted_streams() {
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     let store = codeagent_plugin_session_management::storage::SqliteStore::open(path).unwrap();
     let now = "2026-11-22T00:00:00Z";
-    store.create_workspace("w", "u", ".", "local", now).unwrap();
+    store.create_workspace("w", "local-user", ".", "local", now).unwrap();
     store
         .create_session("open", "w", "cfg", "2027-02-20T00:00:00Z", now)
         .unwrap();
@@ -201,13 +202,14 @@ async fn cancelling_the_service_future_closes_accepted_streams() {
     let addr = service.local_addr().unwrap();
     let running = tokio::spawn(service.serve_until(std::future::pending()));
     let mut stream = TcpStream::connect(addr).await.unwrap();
-    stream.write_all(format!("GET /api/v1/sessions/open/events/stream HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {TOKEN}\r\n\r\n").as_bytes()).await.unwrap();
+    stream.write_all(format!("GET /api/v1/event?session_id=open HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {TOKEN}\r\n\r\n").as_bytes()).await.unwrap();
     let mut buffer = [0; 512];
     let size = timeout(Duration::from_secs(2), stream.read(&mut buffer))
         .await
         .unwrap()
         .unwrap();
-    assert!(String::from_utf8_lossy(&buffer[..size]).starts_with("HTTP/1.1 200"));
+    let response = String::from_utf8_lossy(&buffer[..size]);
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
     running.abort();
     assert!(running.await.unwrap_err().is_cancelled());
     let mut tail = Vec::new();
@@ -238,7 +240,7 @@ async fn transport_profile_is_applied_to_read_endpoints_and_advertised_capabilit
     assert!(capabilities.starts_with("HTTP/1.1 200"));
     assert!(!capabilities.contains("\"sse\""));
     assert!(capabilities.contains("\"websocket\""));
-    let response = get(addr, "/api/v1/sessions/any/events/stream", &authorized).await;
+    let response = get(addr, "/api/v1/event", &authorized).await;
     assert!(response.starts_with("HTTP/1.1 404"));
     stop.send(()).unwrap();
     timeout(Duration::from_secs(5), serve)
@@ -768,14 +770,14 @@ async fn orphaned_queue_reports_recovery_error_in_maintenance() {
 
 struct NoTools;
 
-impl codeagent_plugin_agent_runtime::agent_loop::KernelTextGateway for NoTools {
+impl codeagent_plugin_agent_runtime::v1::agent_loop::KernelTextGateway for NoTools {
     async fn invoke(
         &self,
-        _: &codeagent_plugin_agent_runtime::agent_loop::TextToolCall,
+        _: &codeagent_plugin_agent_runtime::v1::agent_loop::TextToolCall,
         _: Option<&core_contracts::ApprovalId>,
         _: core_contracts::CallContext,
     ) -> Result<
-        codeagent_plugin_agent_runtime::agent_loop::TextToolOutcome,
+        codeagent_plugin_agent_runtime::v1::agent_loop::TextToolOutcome,
         core_contracts::ErrorCategory,
     > {
         panic!("the configured text-only provider must not request tools")
@@ -787,20 +789,34 @@ async fn live_local_service_completes_a_turn_with_the_configured_loopback_model(
     use axum::{Json, Router, routing::post};
     let model_socket = tokio::net::TcpListener::bind(loopback()).await.unwrap();
     let model_addr = model_socket.local_addr().unwrap();
-    let model = Router::new().route("/v1/chat/completions", post(|Json(input): Json<serde_json::Value>| async move {
+    let entered_model = std::sync::Arc::new(tokio::sync::Notify::new());
+    let release_model = std::sync::Arc::new(tokio::sync::Notify::new());
+    let model = Router::new().route("/v1/chat/completions", post({
+        let entered_model = entered_model.clone();
+        let release_model = release_model.clone();
+        move |Json(input): Json<serde_json::Value>| {
+            let entered_model = entered_model.clone();
+            let release_model = release_model.clone();
+            async move {
         assert_eq!(input["model"], "test-model");
         assert_eq!(input["messages"][0]["content"], "hello");
         assert!(input.get("tools").is_none());
+        // 保持请求活动，便于测试通过 Cordis 发布的句柄取得实际 RunId。
+        entered_model.notify_one();
+        release_model.notified().await;
         Json(serde_json::json!({
             "choices": [{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"hello from model"}}],
             "usage":{"prompt_tokens":2,"completion_tokens":3,"total_tokens":5}
         }))
+            }
+        }
     }));
     let upstream = tokio::spawn(async move { axum::serve(model_socket, model).await.unwrap() });
     let directory = tempfile::tempdir().unwrap();
     let service = LocalService::open(directory.path(), loopback(), TOKEN)
         .await
         .unwrap();
+    let agent_runtime = service.agent_runtime().unwrap();
     let addr = service.local_addr().unwrap();
     let provider = codeagent_plugin_model_providers::LoopbackModelProvider::new(
         model_addr,
@@ -831,6 +847,12 @@ async fn live_local_service_completes_a_turn_with_the_configured_loopback_model(
     )
     .await;
     assert!(receipts.starts_with("HTTP/1.1 202"));
+    timeout(Duration::from_secs(5), entered_model.notified())
+        .await
+        .unwrap();
+    let handle = agent_runtime.persistent_handle(&"model".into()).unwrap();
+    let run_id = handle.status().active_run.unwrap();
+    release_model.notify_one();
     timeout(Duration::from_secs(5), async {
         loop {
             let events = get(addr, "/api/v1/sessions/model/events", &authorized).await;
@@ -842,6 +864,13 @@ async fn live_local_service_completes_a_turn_with_the_configured_loopback_model(
     })
     .await
     .unwrap();
+    // HTTP 已提交持久回复，同一 Cordis 实例也必须提供这次执行的 Run 报告。
+    let report = timeout(Duration::from_secs(5), handle.wait_run(run_id))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(report.reply.as_deref(), Some("hello from model"));
+    assert!(report.safe_exit);
     stop.send(()).unwrap();
     timeout(Duration::from_secs(5), serve)
         .await

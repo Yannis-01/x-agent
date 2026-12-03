@@ -163,11 +163,13 @@ def scope_implements_plugin(code, namespaces, inherited_names=(), trait_paths=()
 
 PLUGIN_ROOT = ("crates", "core", "plugins")
 PUBLIC_CONTRACTS = Path("crates/core/contracts")
-PRIVATE_SERVICES = Path("crates/core/contracts/core-services")
-# The Cordis framework is consumed as a tagged git dependency; it is the only
-# source a dependency may reach outside the workspace.
+PRIVATE_SERVICES = Path("crates/core/contracts/core-runtime-services")
+# The Cordis framework and the Agent contracts are consumed as tagged git
+# dependencies; they are the only sources a dependency may reach outside the workspace.
 CORDIS_REPOSITORY = "ssh://git@atomgit.com/rit-cac/CodeAgent-Cordis.git"
 CORDIS_PACKAGES = {"cordis-rs", "cordis-plugin-sdk", "cordis-loader"}
+CONTRACTS_REPOSITORY = "ssh://git@atomgit.com/rit-cac/CodeAgentContracts.git"
+CONTRACTS_PACKAGES = {"core-contracts", "core-domain-events", "core-wire", "core-proto", "session-management-contracts", "agent-runtime-contracts", "tool-execution-contracts", "model-access-contracts", "configuration-and-feature-flags-contracts", "identity-and-credentials-contracts", "authorization-and-approval-contracts", "background-jobs-contracts", "observability-service-contracts", "storage-contracts", "fs-contracts", "plugin-framework-contracts", "sdk-integration-contracts"}
 FORBIDDEN_TOOL_ABSTRACTIONS = {
     "SearchBackend": "Glob/Grep must consume SubprocessExecutor directly",
 }
@@ -194,6 +196,8 @@ def layer_of(location):
     parts = location.parts
     if not parts:
         return "unknown"
+    if parts[:1] == ("CodeAgentContracts",):
+        return "contract"
     if parts[:3] == PLUGIN_ROOT:
         return "plugin"
     if parts[:3] == ("crates", "core", "contracts"):
@@ -246,8 +250,10 @@ def dependency_problems(root, location, name, dependency, base):
     if "git" in dependency:
         if dependency["git"].rstrip("/") == CORDIS_REPOSITORY and package in CORDIS_PACKAGES:
             destination, target_layer = Path("CodeAgent-Cordis") / package, "cordis"
+        elif dependency["git"].rstrip("/") == CONTRACTS_REPOSITORY and package in CONTRACTS_PACKAGES:
+            destination, target_layer = Path("CodeAgentContracts") / package, "contract"
         else:
-            return problems + [f"{location}: git dependency {name} must come from the Cordis framework repository"]
+            return problems + [f"{location}: git dependency {name} must come from the Cordis framework or the Agent contracts repository"]
     elif "path" in dependency:
         target = (base / dependency["path"]).resolve()
         if not target.is_relative_to(root):
@@ -313,6 +319,13 @@ def crate_trait_exports(member, sources, namespaces):
                         known.add(target[:-1] + path.rsplit("::", 1)[-1])
         if previous == known: break
     return known
+
+def is_adapter_root(relative):
+    """适配代码位于 src/plugin.rs、src/plugin/，或版本化遗留模块的 src/<版本>/plugin/。"""
+    parts = relative.parts
+    return (relative == Path("src/plugin.rs") or parts[:2] == ("src", "plugin")
+            or len(parts) > 2 and parts[0] == "src" and parts[2] == "plugin")
+
 
 def production_sources(member, targets, *, excluded_target_kinds=NON_PRODUCTION_TARGET_KINDS,
                        excluded_source_directories=NON_PRODUCTION_SOURCE_DIRECTORIES):
@@ -430,7 +443,7 @@ def adapter_problems(member, location, namespaces, sources):
         if not implements_plugin(source.read_text(encoding="utf-8-sig"), namespaces, exports):
             continue
         relative = source.relative_to(member)
-        if not owns_adapter or (relative != Path("src/plugin.rs") and relative.parts[:2] != ("src", "plugin")):
+        if not owns_adapter or not is_adapter_root(relative):
             problems.append(f"{location / relative}: Cordis lifecycle belongs in src/plugin.rs or src/plugin/ of an approved L0 or L2 plugin crate")
     return problems
 

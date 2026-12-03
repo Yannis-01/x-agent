@@ -1,7 +1,7 @@
 use super::document::remove;
 use super::*;
-use core_contracts::settings::PathValues;
-use core_contracts::settings::SettingsValue as Value;
+use configuration_and_feature_flags_contracts::settings::PathValues;
+use configuration_and_feature_flags_contracts::settings::SettingsValue as Value;
 
 impl FieldCatalog {
     /// Collect all conversions against the same unmodified layer before applying any of them.
@@ -50,7 +50,11 @@ impl FieldCatalog {
                             "A compatibility callback proposed an undeclared edit".into(),
                         )
                     })?;
-                if let Ok(target) = core_contracts::settings::WritableSource::try_from(source) {
+                if let Ok(target) =
+                    configuration_and_feature_flags_contracts::settings::WritableSource::try_from(
+                        source,
+                    )
+                {
                     let entry = self
                         .entries
                         .values()

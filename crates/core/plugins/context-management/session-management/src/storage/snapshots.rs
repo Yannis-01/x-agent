@@ -1,12 +1,12 @@
 //! Session 快照捕获、阈值判定和读写。
 
 use crate::storage::{RecoveryIssue, SnapshotRecord, SqliteStore, StorageError, StorageResult};
-pub use core_contracts::SnapshotTrigger;
-use core_contracts::{
+use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
+pub use session_management_contracts::SnapshotTrigger;
+use session_management_contracts::{
     SessionProjection, SessionProjectionError, SessionProjectionReader, SessionProjectionSnapshot,
     SnapshotCapture, SnapshotCaptureError, SnapshotCaptureReceipt, SnapshotCaptureRequest,
 };
-use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 
@@ -576,7 +576,7 @@ fn generated_digest(payload: &str) -> String {
 }
 
 // 只投影消息和凭据之外的恢复信息。子查询显式排序，使相同视图产生相同摘要。
-const SNAPSHOT_PROJECTION: &str = "
+pub(super) const SNAPSHOT_PROJECTION: &str = "
 SELECT json_object(
     'snapshot_format', ?4,
     'schema_version', ?3,

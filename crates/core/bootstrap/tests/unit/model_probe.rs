@@ -12,7 +12,7 @@ use core_contracts::{
     CustomModelGateway, ErrorCategory, ModelAdapter, ModelAdapterIdentity, ModelChunk,
     ModelChunkStream, ModelListFuture, TextProviderIdentity,
 };
-use core_services::base::LlmRuntime;
+use model_access_contracts::services::LlmRuntime;
 use std::{
     io,
     sync::{

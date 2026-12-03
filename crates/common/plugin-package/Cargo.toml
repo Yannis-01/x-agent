@@ -7,9 +7,6 @@
 
 [ "dependencies" ]
 
-[ "dependencies"."core-contracts" ]
-"path" = "../../core/contracts/core-contracts"
-
 [ "dependencies"."ed25519-dalek" ]
 "version" = "2.2"
 
@@ -33,3 +30,6 @@
 "version" = "9.0.5"
 "default-features" = false
 "features" = ["deflate-flate2-zlib-rs"]
+
+[ "dependencies"."plugin-framework-contracts" ]
+"workspace" = true

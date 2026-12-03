@@ -4,8 +4,8 @@ use codeagent_plugin_model_custom::{
 use codeagent_plugin_model_providers::{HttpsModelGateway, HttpsModelProtocol};
 use cordis_plugin_sdk::Runtime;
 use core_contracts::{CallContext, KernelMessage, KernelModelRequest, ModelAction, ModelChunk};
-use core_services::base::LlmRuntime;
 use futures_util::StreamExt;
+use model_access_contracts::services::LlmRuntime;
 use std::{
     env, fs,
     sync::Arc,

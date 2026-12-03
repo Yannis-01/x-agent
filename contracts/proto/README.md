@@ -29,3 +29,7 @@ protoc -I. --include_imports --descriptor_set_out=codeagent/v1/descriptor.pb cod
 $descriptorHash = (Get-FileHash -Algorithm SHA256 codeagent/v1/descriptor.pb).Hash.ToLowerInvariant()
 Set-Content -Encoding ascii codeagent/v1/descriptor.sha256 "$descriptorHash  descriptor.pb"
 ```
+
+## 来源
+
+协议源文件的唯一来源是契约仓 [CodeAgentContracts](https://atomgit.com/rit-cac/CodeAgentContracts) 的 `contracts/proto/`。`external-wire` 在构建时通过 `core-proto` crate 取得这些文件并编译，本目录的副本只服务于发行脚本和契约测试；`external-wire` 的 `proto_sources` 测试保证副本与契约仓一致。

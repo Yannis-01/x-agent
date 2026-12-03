@@ -4,13 +4,13 @@ use crate::{
     ServerState,
     turn_runner::{TurnRunnerError, read_context_error},
 };
-use codeagent_plugin_agent_runtime::agent_loop::{
+use agent_runtime_contracts::{
+    ProviderConfigBinding, ProviderTurnScope, TurnContextReadError, TurnProviderVerificationError,
+};
+use codeagent_plugin_agent_runtime::v1::agent_loop::{
     KernelModelProvider, KernelRunError, KernelUsage, TextProviderIdentity, TurnMachine,
 };
-use core_contracts::{
-    CallContext, ErrorCategory, ProviderConfigBinding, ProviderTurnScope, TurnContextReadError,
-    TurnId, TurnProviderVerificationError,
-};
+use core_contracts::{CallContext, ErrorCategory, TurnId};
 
 #[cfg(test)]
 #[path = "../../tests/unit/turn_runner/provider_pin/tests.rs"]

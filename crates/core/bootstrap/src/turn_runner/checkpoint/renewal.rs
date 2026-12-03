@@ -4,13 +4,12 @@ use super::{TurnRunnerError, capture_snapshot, runtime::RuntimeApproval, selecte
 use crate::{
     ServerState, approval::renewal::Renewal, persistence::durable_write, turn_runner::TurnRunner,
 };
-use codeagent_plugin_agent_runtime::agent_loop::{
+use authorization_and_approval_contracts::{ApprovalRenewalReceipt, StoredApprovalCheckpoint};
+use codeagent_plugin_agent_runtime::v1::agent_loop::{
     CheckpointSealKey, KernelContext, KernelLimits, KernelModelProvider, KernelTextGateway,
     TurnCheckpoint,
 };
-use core_contracts::{
-    ApprovalRenewalReceipt, CallContext, StoredApprovalCheckpoint, TurnId, TurnState,
-};
+use core_contracts::{CallContext, TurnId, TurnState};
 use std::time::Instant;
 use tokio::{sync::watch, task::spawn_blocking};
 

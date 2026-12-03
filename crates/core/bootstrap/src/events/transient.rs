@@ -54,8 +54,41 @@ enum Payload {
 }
 
 impl TransientHub {
+    pub(crate) async fn bind_routed(
+        &self,
+        call: &mut CallContext,
+        turn_version: i64,
+        bus: Option<Arc<sdk_integration_contracts::services::sse_event::SseEventBusService>>,
+    ) -> Option<TurnSignals> {
+        let route = if let Some(bus) = bus {
+            let session = call.session_id.as_ref()?.as_str().to_owned();
+            let directory = bus
+                .directory_async(call.subject_id.as_str().to_owned(), session)
+                .await
+                .ok()
+                .flatten();
+            directory.map(|directory| (bus, directory))
+        } else {
+            None
+        };
+        self.bind_inner(call, turn_version, route)
+    }
+
     /// 调用方必须先取得匹配的持久执行租约，随后才能绑定固定的主体、会话与 Turn。
+    #[cfg(test)]
     pub(crate) fn bind(&self, call: &mut CallContext, turn_version: i64) -> Option<TurnSignals> {
+        self.bind_inner(call, turn_version, None)
+    }
+
+    fn bind_inner(
+        &self,
+        call: &mut CallContext,
+        turn_version: i64,
+        route: Option<(
+            Arc<sdk_integration_contracts::services::sse_event::SseEventBusService>,
+            String,
+        )>,
+    ) -> Option<TurnSignals> {
         let turn: Arc<str> = call.turn_id.as_ref()?.as_str().into();
         let scope = Arc::new(Scope {
             owner: call.subject_id.as_str().to_owned(),
@@ -80,6 +113,29 @@ impl TransientHub {
                     return;
                 };
                 // 标识仅依赖本次尝试，不能通过跨会话的全局计数推断其他活动。
+                if let Some((bus, directory)) = &route {
+                    let mut properties = serde_json::to_value(&payload).unwrap_or_default();
+                    properties["directory"] = serde_json::json!(directory);
+                    properties["ownerID"] = serde_json::json!(scope.owner);
+                    properties["turnID"] = serde_json::json!(&*turn);
+                    properties["turnStateVersion"] = serde_json::json!(turn_version);
+                    properties["attemptID"] = serde_json::json!(attempt_id);
+                    properties["streamSequence"] = serde_json::json!(id + 1);
+                    properties["occurredAt"] = serde_json::json!(
+                        OffsetDateTime::now_utc()
+                            .format(&Rfc3339)
+                            .unwrap_or_default()
+                    );
+                    let event_type = match payload {
+                        Payload::Token { .. } => "message.part.delta",
+                        Payload::Tool { .. } => "message.part.updated",
+                    };
+                    let _ = bus.append(core_contracts::sse_event::EventAppendInput::new(
+                        event_type,
+                        Some(scope.session.clone()),
+                        properties,
+                    ));
+                }
                 let _ = channel.send(Arc::new(Signal {
                     scope: scope.clone(),
                     turn: turn.clone(),
@@ -106,7 +162,7 @@ impl TransientHub {
                             return;
                         };
                         // 没有接收者也要计数，接入本次执行中段的连接可识别缺失首段。
-                        if channel.receiver_count() != 0 {
+                        if channel.receiver_count() != 0 || route.is_some() {
                             send(Payload::Token {
                                 text: chunk.to_owned(),
                                 token_index,
@@ -117,7 +173,7 @@ impl TransientHub {
                     }
                 }
                 TransientUpdate::ToolProgress { operation, phase } => {
-                    if channel.receiver_count() != 0 {
+                    if channel.receiver_count() != 0 || route.is_some() {
                         send(Payload::Tool {
                             operation,
                             phase: phase.as_str(),
@@ -136,6 +192,7 @@ impl TransientHub {
         Receiver {
             scope: Scope { owner, session },
             channel: self.0.subscribe(),
+            #[cfg(test)]
             stream_sequence: 0,
         }
     }
@@ -153,6 +210,7 @@ impl Drop for TurnSignals {
 pub(super) struct Receiver {
     scope: Scope,
     channel: broadcast::Receiver<Arc<Signal>>,
+    #[cfg(test)]
     stream_sequence: i64,
 }
 
@@ -164,15 +222,23 @@ impl Receiver {
                 Ok(_) | Err(RecvError::Lagged(_)) => continue,
                 Err(RecvError::Closed) => return None,
             };
-            let sequence = self.stream_sequence.checked_add(1)?;
-            self.stream_sequence = sequence;
-            return Some(Frame { signal, sequence });
+            #[cfg(test)]
+            let sequence = {
+                self.stream_sequence = self.stream_sequence.checked_add(1)?;
+                self.stream_sequence
+            };
+            return Some(Frame {
+                signal,
+                #[cfg(test)]
+                sequence,
+            });
         }
     }
 }
 
 pub(super) struct Frame {
     signal: Arc<Signal>,
+    #[cfg(test)]
     sequence: i64,
 }
 
@@ -196,6 +262,7 @@ impl Frame {
         self.signal.attempt_open.load(Ordering::Acquire)
     }
 
+    #[cfg(test)]
     pub(super) fn wire(&self) -> impl Serialize + '_ {
         self.wire_at(self.sequence)
     }

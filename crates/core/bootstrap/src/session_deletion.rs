@@ -10,9 +10,10 @@ use axum::{
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use core_contracts::{SessionDeletion, SessionDeletionError, SessionDeletionStore, SessionId};
+use core_contracts::SessionId;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use session_management_contracts::{SessionDeletion, SessionDeletionError, SessionDeletionStore};
 use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 

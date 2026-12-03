@@ -1,13 +1,14 @@
 use agent_runtime_activity::{DetachedWritePermit, DetachedWrites};
+use agent_runtime_contracts::TurnAdmissionScope;
 use cordis_plugin_sdk::{
     GenerationCancellation, InjectSpec, Plugin, PluginRunContext, ResourceError, Service,
 };
-use core_contracts::{
-    ModelRef, ModelRole, ModelRouteScope, ModelSelectionBackend, ModelSelectionCatalog,
-    ModelSelectionError, ModelSelectionStore, SessionModelChoice, SessionSelectionSource,
-    TurnAdmissionScope,
+use core_contracts::{ModelRef, ModelRole, ModelRouteScope};
+use model_access_contracts::{
+    ModelSelectionBackend, ModelSelectionCatalog, ModelSelectionError, ModelSelectionStore,
+    SessionModelChoice, SessionSelectionSource,
 };
-use core_services::base::ModelSelector;
+use model_selection_contracts::services::ModelSelector;
 use std::{convert::Infallible, sync::Arc};
 
 mod factory;

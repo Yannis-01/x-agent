@@ -1,6 +1,6 @@
 //! 内建文本模型的持久观测适配层。
 
-use codeagent_plugin_agent_runtime::agent_loop::{
+use codeagent_plugin_agent_runtime::v1::agent_loop::{
     KernelModelRequest, ModelCallObserver, ObservationFuture, TextBudgetSnapshot,
     TextProviderIdentity,
 };

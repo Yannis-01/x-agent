@@ -1,10 +1,10 @@
 //! 将适配器解码后的内容增量和完整块投影为旧 SDK 可消费的有序事件。
 
+use core_contracts::ModelRef;
 use core_contracts::{
     CallContext, ErrorCategory, LegacyModelEvent, LegacyModelEventSink, ModelAction, ModelChunk,
-    ModelChunkStream, ModelContentBlock, ModelFailure, ModelRef, ModelReply, ModelStreamHeader,
+    ModelChunkStream, ModelContentBlock, ModelFailure, ModelReply, ModelStreamHeader,
 };
-use core_services::base::text_tool_name;
 use futures_util::{StreamExt, stream};
 use serde_json::{Value, json};
 use std::{
@@ -15,6 +15,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
+use tool_execution_contracts::services::text_tool_name;
 
 const CANCELLATION_POLL: Duration = Duration::from_millis(10);
 static NEXT_MESSAGE_ID: AtomicU64 = AtomicU64::new(1);

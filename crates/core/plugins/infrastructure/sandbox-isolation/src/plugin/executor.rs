@@ -3,13 +3,13 @@
 use crate::executor::{
     RunningWorker, WorkerInvocationMode, WorkerProcessError, WorkerStateStartup, WorkerTermination,
 };
+use configuration_and_feature_flags_contracts::services::ProfileView;
 use cordis_plugin_sdk::{GenerationCancellation, InjectSpec, Plugin, PluginRunContext, Service};
-use core_contracts::plugin_management::{PackageView, PluginRouting};
-use core_services::base::ProfileView;
-use core_services::worker_host::{
+use core_runtime_services::worker_host::{
     InterruptedInvocation, WorkerHostService,
     rpc::{ReadOnlyWorker, WorkerReadError},
 };
+use plugin_framework_contracts::plugin_management::{PackageView, PluginRouting};
 use std::{
     convert::Infallible,
     future::Future,

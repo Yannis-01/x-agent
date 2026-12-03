@@ -1,6 +1,6 @@
 use crate::{Auth, Capability, Contract, RequestType, Response, Schema};
-use core_wire::requests::plugin::PluginAddBody;
-use core_wire::responses::plugin::PluginAddResponse200;
+use extension_management_contracts::requests::plugin::PluginAddBody;
+use extension_management_contracts::responses::plugin::PluginAddResponse200;
 
 pub const PLUGIN_ADD: Contract = Contract {
     id: "plugin.add",

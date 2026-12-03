@@ -14,7 +14,6 @@ use core_contracts::{
     ModelAdapter, ModelAdapterIdentity, ModelChunk, ModelChunkStream, ModelFailure,
     ModelFailureDetail, ModelListFuture, ModelReply, TextOperation, TextProviderIdentity,
 };
-use core_services::base::TextToolCatalog;
 use futures_util::{StreamExt, stream};
 use http::{HeaderMap, HeaderValue, Request, StatusCode, Uri, header};
 use http_body_util::{Full, Limited};
@@ -32,6 +31,7 @@ use std::{
     sync::Arc,
     time::{Duration, SystemTime},
 };
+use tool_execution_contracts::services::TextToolCatalog;
 
 const JSON: &str = "application/json";
 const EVENT_STREAM: &str = "text/event-stream";

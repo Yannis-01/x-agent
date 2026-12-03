@@ -10,11 +10,11 @@
 参考源: 无逐行为移植的实现源；以下是架构依据及 API 查证位置。
 
 - `D:/codeDevelopment/rust/CodeAgentDesign/system_spec/内核/服务与编排/详细设计/cli/cli-plugin-framework-design.md`：`CmdlineHostPlugin`、`CmdlineArgs`、`AppExit`、`AppReady`。
-- 同目录 `cli-command-registry-design.md`：`Command`、`CommandRegistry`、`CommandAuthorizeEvent`、`CommandDispatchEvent`、`FlagCommandGroupPlugin`。
+- 同目录 `cli-command-registry-design.md` 中的命令、注册表、执行前事件、分发事件和 Flag 命令组设计。
 - 同目录 `cli-commands-appendix.md`：版本、帮助及输入输出控制清单。
 - `docs/rust-cordis-api/index.html`：本仓 Cordis API 的统一阅读入口。
 - 独立 CodeAgent-Cordis 工程的 `Context::plugin`、`PluginRunContext::new_resource_group`、`PluginRunContext::spawn_task`：原语的实际签名和边界。
-- 本会话的用户确认：通用框架定位、动态注册与帮助、统一装配后执行、受控退出、统一参数声明、授权前改写、结构化 JSON、独立 TUI、标准输入与 prompt 合并，以及先以 Flag 命令组验证框架。
+- 本会话的用户确认：通用框架定位、动态注册与帮助、统一装配后执行、受控退出、统一参数声明、执行前检查之前改写参数、结构化 JSON、独立 TUI、标准输入与 prompt 合并，以及先以 Flag 命令组验证框架。
 
 约束:
 
@@ -106,7 +106,7 @@ classDiagram
 | 依赖注入 | bootstrap 复用现有进程内插件的 `BuiltinRuntime` 挂载三个 CLI 插件。宿主、注册表和执行端口由 Cordis 提供给调用方。 |
 | 注册表与命令模式 | 每组登记 `CommandSpec` 和组执行端口。解析结果中的 ID 用于查找目标，版本与帮助共享一个组端口。 |
 | 适配器 | `InvocationParser` 把项目的声明转换成 clap Builder，并把解析结果还原为 `CommandIntent`。 |
-| 责任链 | 规范化、授权和执行包装复用 Cordis waterfall。命令的最终执行由分发器绑定到已授权的入口和输入。 |
+| 责任链 | 规范化、执行前检查和执行包装复用 Cordis waterfall。分发器绑定校验过的入口和输入。 |
 
 `CliPlugin::apply` 负责发布服务和启动受 Cordis 管理的任务。解析放在 `parser.rs`，格式化及写入放在 `output.rs`，版本和帮助的处理放在 Flag 命令组。通用声明与接口放在 `cmdline-contracts`。各模块按这张文件表实现。
 
@@ -234,8 +234,8 @@ impl CommandRegistry {
 `crates/common/cli-framework/src/plugin.rs` 中的 `CliPlugin` 初始化时发布注册表、建立受控任务并返回。宿主完成已选插件集合的装配，确认就绪后提交 Ready。任务读取参数，调用 `list()` 取得当前命令声明，按以下顺序运行一次调用：
 
 1. 解析原始参数，产生 `CommandIntent` 和本次输出格式。帮助意图使用同一次解析读取的声明。
-2. `CommandNormalizeEvent` waterfall 产出规范化意图。框架用最终的命令 ID 查找登记项，对目标声明重新校验，并调用该组的业务校验。失败走参数错误处理，授权尚未开始。
-3. 将登记项与规范化意图绑定，构造只读调用交给 `CommandAuthorizeEvent`。无额外闸门时默认 Proceed。Abort 结束本次执行。业务 Service 仍处理自身的授权。
+2. `CommandNormalizeEvent` waterfall 产出规范化意图。框架用最终的命令 ID 查找登记项，对目标声明重新校验，并调用该组的业务校验。校验失败时返回参数错误。
+3. 框架将只读调用和控制台输出交给 `CommandBeforeExecuteEvent`。监听器可即时写入提示，也可返回带非空白原因的终止决定。终止时框架输出该原因并请求退出。默认继续执行。Flag 组的帮助和版本在校验后直接进入分发。
 4. Proceed 后，分发器将同一个只读调用作为 `CommandDispatchEvent` 的入参，并在 terminal 闭包内捕获它及其已绑定的执行入口。Cordis 允许监听器通过 `EventNext::run(args)` 传入新值，terminal 必须检查收到的是同一个调用（共享 `Arc` 的指针身份）。不同则返回执行错误，业务端口调用次数为零。校验通过时使用捕获的入口及意图执行。监听器可以审计、计时、包装结果或短路。
 5. 把 `CommandResult` 交给输出层，刷新后请求退出。执行异常、waterfall 异常、writer 错误均须转为有上下文的诊断，不能通过 `unwrap_or(1)` 丢失原错误。
 
@@ -263,13 +263,13 @@ pub trait CommandGroupBackend: Send + Sync + 'static {
 | `CommandIntent` | 命令 ID、已解析的位置参数与选项、原始参数、可选 `HelpRequest` | 共享契约 `command.rs` |
 | `InvocationParser::parse` | 参数、命令声明、输出设置 → 意图与格式，或带有效输出格式的参数错误 | 编排 crate `parser.rs` |
 | `CommandNormalizeEvent` | `CommandIntent` → `Result<CommandIntent, ArgumentError>` | 共享契约 `events.rs` |
-| `CommandAuthorizeEvent` | `Arc<AuthorizedInvocation>` → 授权决定 Proceed 或 Abort | 共享契约 `events.rs` |
-| `CommandDispatchEvent` | 同一 `Arc<AuthorizedInvocation>` → `Result<CommandResult, CommandError>` | 共享契约 `events.rs` |
+| `CommandBeforeExecuteEvent` | `Arc<CommandBeforeExecuteArgs>`（只读调用与控制台输出）→ `BeforeExecuteDecision` | 共享契约 `events.rs` |
+| `CommandDispatchEvent` | 同一 `Arc<CommandInvocation>` → `Result<CommandResult, CommandError>` | 共享契约 `events.rs` |
 | `Output` | `write_result`、`write_error`、`flush` 接收选定的格式或诊断，分别返回 `io::Result<()>` | 编排 crate `output.rs` |
 
-`AuthorizedInvocation` 通过 `new(intent: CommandIntent)` 构造只读视图，并提供 `intent(&self) -> &CommandIntent`。授权由 Cordis 授权链得出。框架持有同一 `Arc` 贯穿授权和执行。执行端口保留在分发器的闭包中，命令组通过上述接口收到只读意图。
+`CommandInvocation` 通过 `new(intent: CommandIntent)` 构造只读视图，并提供 `intent(&self) -> &CommandIntent`。框架持有同一 `Arc` 贯穿执行前检查和分发。执行端口保留在分发器的闭包中，命令组通过上述接口收到只读意图。
 
-**以 `codeagent -v` 为例**，解析器根据声明生成 ID 为 `flag.version` 的意图。注册表返回 Flag 组入口，编排器校验并授权后，从该入口调用 `FlagCommands::execute`。组返回产品名和版本，`Output` 写入并刷新，然后编排器请求受控退出。
+**以 `codeagent -v` 为例**，解析器根据声明生成 ID 为 `flag.version` 的意图。注册表返回 Flag 组入口，编排器校验后从该入口调用 `FlagCommands::execute`。组返回产品名和版本，`Output` 写入并刷新，然后编排器请求受控退出。
 
 ### D1-6. 结构化结果、输出及退出码
 
@@ -277,7 +277,7 @@ pub trait CommandGroupBackend: Send + Sync + 'static {
 
 本期输出格式为 text 和 json，由声明的 `--output-format` 选择，默认 text；其它格式未实现时不得出现在可用值帮助中。JSON 成功信封为 `{"ok":true,"command_id":"flag.version","data":{"version":"1.2.3","product":"CodeAgent"}}`（示例）；失败信封为 `{"ok":false,"error":{"code":"cli.invalid_arguments","message":"..."}}`。字段顺序不作为协议，值/类型作为协议。JSON 格式识别成功后，命令阶段的成功或失败都在 stdout 写一个 JSON 对象，诊断与进度走 stderr。譬如 `--output-format json --unknown` 的 stdout 为失败信封且退出码为 1。输出格式自身无效或缺值时，按默认文本规则将错误写入 stderr，stdout 为空。装配错误发生在参数解析之前，统一写 stderr。解析器在 clap 全量解析前读取 `--` 之前的共享输出选项，按同一份允许值校验，并把已确认的格式随解析错误返回。
 
-退出码固定为 0 成功/帮助、1 参数错误或框架授权闸门拒绝、2 初始化/执行/输出/清理错误。未知命令属于参数错误。重名注册属于初始化错误。stdout 已损坏时只能尽力向 stderr 诊断，仍返回非零，不能伪造完整 JSON。宿主被取消时进入同一受控清理路径；跨平台终端信号处理与长期命令的策略在其实施切片验证，本期不把强杀当作正常清理。
+退出码固定为 0 成功/帮助、1 参数错误或执行前终止、2 初始化/执行/输出/清理错误。未知命令属于参数错误。重名注册属于初始化错误。stdout 已损坏时只能尽力向 stderr 诊断，仍返回非零，不能伪造完整 JSON。宿主被取消时进入同一受控清理路径；跨平台终端信号处理与长期命令的策略在其实施切片验证，本期不把强杀当作正常清理。
 
 ### D1-7. 首个真实命令组
 
@@ -400,8 +400,8 @@ cargo clippy --workspace --all-targets --locked --no-deps -- -D warnings
 | Invalid child commands do not fall back | `inspect shwo x`，inspect 组已注册 | `sdv_unknown_child` | sdv | 码 1、stderr 有 inspect 用法、执行次数 0；依据 `design.md:194-205` |
 | Conflicting registration is atomic | 组 B 注册占用组 A 路由的另一 id | `sdv_registry_conflict` | sdv | B 返回冲突，A 可执行，help 中无 B 半注册；依据 `design.md:206-231` |
 | Revoked groups disappear | dispose inspect 组，保留其旧执行视图 | `sdv_group_revocation` | sdv | 新帮助无 inspect，旧视图新调用被拒绝；依据 `design.md:206-231` |
-| Normalization precedes authorization | 改 item=a 为 b，记录授权与执行输入 | `sdv_normalize_then_authorize` | sdv | 记录顺序 normalize/authorize/execute，后两者均 b；依据 `design.md:232-273` |
-| Authorization can abort execution | 授权钩子返回 Abort(1) | `sdv_authorization_abort` | sdv | terminal 次数 0、退出码 1、输出已刷新；依据 `design.md:232-273` |
+| Normalization precedes the pre-execution event | 改 item=a 为 b，记录执行前检查与执行输入 | `sdv_normalize_then_before_execute` | sdv | 顺序为 normalize、before_execute、execute，后两者均 b。依据 `design.md:232-273` |
+| A pre-execution listener can stop execution | 执行前监听器输出提示并返回带原因的终止决定 | `sdv_before_execute_abort` | sdv | 分发次数为 0，退出码为 1，输出已刷新。依据 `design.md:232-273` |
 | Execution wrappers preserve invocation | 执行 Around 记录调用前后并委托 | `sdv_dispatch_wrapper` | sdv | 固定顺序 before/terminal/after，目标及参数一致。另以不同调用对象调用 next，应报错且执行次数为 0；依据 `design.md:232-273` |
 | Version aliases produce a real result | 固定 CodeAgent/1.2.3，逐一输入三个别名 | `sdv_version_aliases` | sdv | stdout 精确 `1.2.3 (CodeAgent)\n`，码 0；依据 `design.md:282-294` |
 | Help aliases reflect registration | 固定组分别输入 --help/-h | `sdv_help_aliases` | sdv | 可用命令相同，不出现 -p/sessions/acp；依据 `design.md:282-294` |
@@ -418,5 +418,5 @@ cargo clippy --workspace --all-targets --locked --no-deps -- -D warnings
 1. 一个组注册成功后其后续 apply 失败：命令不得残留，测试 `sdv_failed_startup` 与 `sdv_group_revocation`，归属注册表实现任务。
 2. 别名占用同一路由：不能留下半注册内容；测试 `sdv_registry_conflict`，归属注册表实现任务。
 3. `inspect --help` 使用该组声明，`inspect show -- -h` 将 -h 作为位置参数。测试 `sdv_dynamic_help_and_parse`，归属解析实现任务。
-4. 规范化把合法参数改成无效值时禁止进入授权。执行监听器换掉已授权的调用对象时禁止调用端口。测试 `sdv_normalize_then_authorize` 和 `sdv_dispatch_wrapper`，归属编排实现任务。
+4. 规范化把合法参数改成无效值时，框架返回参数错误。分发监听器替换已检查的调用对象时，框架返回执行错误。对应测试为 `sdv_normalize_then_before_execute` 和 `sdv_dispatch_wrapper`。
 5. 输出 flush 失败而命令已返回成功：不能报告成功或跳过清理；测试 `sdv_output_failures`，归属输出与宿主收尾任务。

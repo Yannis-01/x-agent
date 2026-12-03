@@ -1,10 +1,10 @@
-use core_contracts::{
+use agent_runtime_contracts::{
     ProviderConfigBinding, ProviderTurnScope, TurnContextReadError, TurnContextReader,
     TurnContextRequest, TurnContextStore, TurnDispatchRequest, TurnExecutionContext,
     TurnProviderBinding, TurnProviderVerificationError, TurnProviderVerifier,
 };
 
-use core_services::base::TurnContextService;
+use agent_runtime_contracts::services::TurnContextService;
 
 use cordis_plugin_sdk::{
     GenerationCancellation, InjectSpec, Plugin, PluginRunContext, ResourceError, Service,

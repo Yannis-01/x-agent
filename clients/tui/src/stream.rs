@@ -1,6 +1,6 @@
 //! 从认证的公开事件流读取并续订会话事件。
 
-use core_contracts::{EventCursor, SessionId};
+use core_contracts::SessionId;
 use core_sdk::{
     Client, ClientError, Event, EventSubscription, ResumedSubscription, SessionRecoveryState,
     SessionSnapshot, SubscriptionTransport,
@@ -35,34 +35,17 @@ impl Follower {
         &self,
         session: &SessionId,
     ) -> Result<Option<ResumedSubscription>, ClientError> {
-        let snapshot = self.client.get_snapshot(session).await?;
-        // 隔离快照只提供诊断，不能作为事件订阅或命令投影的基线。
-        if requires_recovery(&snapshot) {
+        if requires_recovery(&self.client.get_snapshot(session).await?) {
             return Ok(None);
         }
-        let base = snapshot_cursor(&snapshot, session)?;
-        let (snapshot, subscription) = match self
+        let resumed = self
             .client
-            .subscribe_events(session, self.transport, Some(&base))
-            .await
-        {
-            Ok(subscription) => (snapshot, subscription),
-            Err(error) => {
-                let Some((snapshot, base)) = cursor_reset(&error, session) else {
-                    return Err(error);
-                };
-                let subscription = self
-                    .client
-                    .subscribe_events(session, self.transport, Some(&base))
-                    .await?;
-                (snapshot, subscription)
-            }
-        };
-        Ok(Some(ResumedSubscription {
-            snapshot,
-            reset_projection: true,
-            subscription,
-        }))
+            .subscribe_events(session, self.transport, None)
+            .await?;
+        if resumed.reset_projection && !crate::screen::can_restore_snapshot(&resumed.snapshot) {
+            return Err(ClientError::Protocol("invalid snapshot projection"));
+        }
+        Ok((!requires_recovery(&resumed.snapshot)).then_some(resumed))
     }
 
     pub async fn follow<F: Future<Output = Result<Client, ClientError>>>(
@@ -108,33 +91,26 @@ impl Follower {
                     // 先用当前凭据和服务能力重新认证，再读取快照与恢复事件。
                     let client = connect().await?;
                     let transport = transport(&client)?;
-                    // 即使快照已推进，当前终端仍保有投影。先从原游标补齐断线期间的事实。
-                    let snapshot = client.get_snapshot(&session).await?;
-                    if requires_recovery(&snapshot) {
+                    if requires_recovery(&client.get_snapshot(&session).await?) {
                         return Ok(None);
                     }
-                    match client
+                    let resumed = client
                         .subscribe_events(&session, transport, Some(&cursor))
-                        .await
-                    {
-                        Ok(next) => Ok(Some((client, next, snapshot, false))),
-                        Err(error) if is_session_recovery_required(&error) => Ok(None),
-                        Err(error) if matches!(status(&error), Some(400 | 409)) => {
-                            // 先用游标拒绝附带的同会话快照。旧服务继续用已认证读取的快照。
-                            let (snapshot, base) = match cursor_reset(&error, &session) {
-                                Some(reset) => reset,
-                                None => {
-                                    let base = snapshot_cursor(&snapshot, &session)?;
-                                    (snapshot, base)
-                                }
-                            };
-                            let next = client
-                                .subscribe_events(&session, transport, Some(&base))
-                                .await?;
-                            Ok(Some((client, next, snapshot, true)))
-                        }
-                        Err(error) => Err(error),
+                        .await?;
+                    if requires_recovery(&resumed.snapshot) {
+                        return Ok(None);
                     }
+                    if resumed.reset_projection
+                        && !crate::screen::can_restore_snapshot(&resumed.snapshot)
+                    {
+                        return Err(ClientError::Protocol("invalid snapshot projection"));
+                    }
+                    Ok(Some((
+                        client,
+                        resumed.subscription,
+                        resumed.snapshot,
+                        resumed.reset_projection,
+                    )))
                 }
                 .await;
                 match resumed {
@@ -182,24 +158,6 @@ pub(crate) fn requires_recovery(snapshot: &SessionSnapshot) -> bool {
                 SessionRecoveryState::RecoveryError | SessionRecoveryState::Recovering
             )
         })
-}
-
-fn cursor_reset(
-    error: &ClientError,
-    session: &SessionId,
-) -> Option<(SessionSnapshot, EventCursor)> {
-    // 事件位置正确也不代表快照正文能完整重建终端投影。
-    error
-        .event_cursor_reset(session)
-        .filter(|(snapshot, _)| crate::screen::can_restore_snapshot(snapshot))
-}
-
-fn snapshot_cursor(
-    snapshot: &SessionSnapshot,
-    session: &SessionId,
-) -> Result<EventCursor, ClientError> {
-    EventCursor::new(session.clone(), snapshot.last_sequence)
-        .map_err(|_| ClientError::Protocol("invalid snapshot cursor"))
 }
 
 pub(crate) fn is_session_recovery_required(error: &ClientError) -> bool {

@@ -136,7 +136,7 @@ fn duplicate_keys_in_checksum_list_are_rejected_before_signing() {
 
 #[test]
 fn a_forwarding_package_view_cannot_claim_verifier_authority() {
-    use core_contracts::plugin_management::PackageView;
+    use plugin_framework_contracts::plugin_management::PackageView;
     struct Forged(VerifiedPluginPackage);
     impl PackageView for Forged {
         fn plugin(&self) -> &VerifiedPlugin {

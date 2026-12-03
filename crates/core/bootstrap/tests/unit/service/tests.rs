@@ -6,7 +6,7 @@ mod workspace_settings;
 use super::{LocalService, startup::TrustedStartupPlugins};
 use crate::observability::storage_metrics::StorageTelemetryService;
 use crate::observability::tool_metrics::ToolTelemetryService;
-use codeagent_plugin_agent_runtime::agent_loop::{
+use codeagent_plugin_agent_runtime::v1::agent_loop::{
     Budget, KernelTextGateway, TextOperation, TextToolCall, TextToolOutcome,
 };
 use codeagent_plugin_configuration_and_feature_flags::Profile;

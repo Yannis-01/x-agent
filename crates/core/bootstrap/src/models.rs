@@ -8,16 +8,15 @@ use crate::{
     service::{critical_kernel::KernelService, critical_policy::PolicyService},
     turn_runner::{TurnRunner, TurnRunnerError},
 };
+use agent_runtime_contracts::{EffectLedger, TurnAdmissionScope, TurnContextStore};
+use authorization_and_approval_contracts::RuntimeApprovalStore;
 use axum::http::HeaderMap;
-use codeagent_plugin_agent_runtime::agent_loop::{KernelModelProvider, KernelTextGateway};
-use codeagent_plugin_agent_runtime::application::{AppAccessError, AppService, AppState};
+use codeagent_plugin_agent_runtime::v1::agent_loop::{KernelModelProvider, KernelTextGateway};
+use codeagent_plugin_agent_runtime::v1::application::{AppAccessError, AppService, AppState};
 use codeagent_plugin_authorization_and_approval::gateway::CapabilityGateway;
 use codeagent_plugin_session_management::storage::{SqliteStore, StorageError};
-use core_contracts::{
-    EffectLedger, ModelRouteScope, RuntimeApprovalStore, TurnAdmissionScope, TurnContextStore,
-    TurnLifecycleStore, VerifiedEventReader,
-};
-use core_services::base::ModelSelector;
+use core_contracts::{ModelRouteScope, TurnLifecycleStore, VerifiedEventReader};
+use model_selection_contracts::services::ModelSelector;
 use sha2::{Digest, Sha256};
 use std::{
     io,
@@ -34,7 +33,7 @@ pub use http::*;
 #[path = "../tests/unit/models/tests.rs"]
 mod tests;
 pub type SharedState = Arc<Mutex<AppState>>;
-type AdmissionProvider = dyn Fn() -> Option<codeagent_plugin_agent_runtime::agent_loop::TextProviderIdentity>
+type AdmissionProvider = dyn Fn() -> Option<codeagent_plugin_agent_runtime::v1::agent_loop::TextProviderIdentity>
     + Send
     + Sync;
 pub(crate) type ModelSettingsLoader =
@@ -77,6 +76,8 @@ enum PolicyBinding {
 #[derive(Clone)]
 pub struct ServerState {
     pub app: SharedState,
+    /// 持久 Turn 与插件公开接口共用的 V2 调度器。
+    pub(crate) agent_runtime: Arc<codeagent_plugin_agent_runtime::AgentRuntime>,
     managed_app: Option<Arc<AppService>>,
     turn_admission: Option<Arc<crate::turns::TurnAdmissionService>>,
     turn_context: Option<Arc<crate::turn_runner::TurnContextService>>,
@@ -97,10 +98,10 @@ pub struct ServerState {
     session_catalog: Option<Arc<crate::session_catalog::SessionCatalogService>>,
     session_projection: Option<Arc<crate::session_projection::SessionProjectionService>>,
     session_artifacts: Option<Arc<crate::session_artifacts::SessionArtifactService>>,
-    pub(crate) file_system: Option<core_services::base::FileSystemService>,
+    pub(crate) file_system: Option<fs_contracts::services::FileSystemService>,
     session_export: Option<Arc<crate::session_export::SessionExportService>>,
     recovery_evidence:
-        Option<Arc<codeagent_plugin_agent_runtime::recovery::RecoveryEvidenceService>>,
+        Option<Arc<codeagent_plugin_agent_runtime::v1::recovery::RecoveryEvidenceService>>,
     tool_telemetry: Option<Arc<crate::observability::tool_metrics::ToolTelemetryService>>,
     /// 应用层能力门禁，所有高风险能力调用都通过该共享状态审批。
     pub capability_gateway: Arc<Mutex<CapabilityGateway>>,
@@ -109,9 +110,10 @@ pub struct ServerState {
     pub(crate) managed_memory: Option<Arc<codeagent_plugin_memory_management::MemoryService>>,
     pub(crate) reapprovals: crate::approval::renewal::ReapprovalQueue,
     pub(crate) transients: crate::events::TransientHub,
+    sse_event_bus: Option<Arc<sdk_integration_contracts::services::sse_event::SseEventBusService>>,
     pub(crate) model_credentials: Option<Arc<crate::service::model_credentials::ModelCredentials>>,
     pub(crate) admission_provider: Option<Arc<AdmissionProvider>>,
-    model_catalog: Option<Arc<core_services::base::LlmRuntime>>,
+    model_catalog: Option<Arc<model_access_contracts::services::LlmRuntime>>,
     pub(crate) active_custom_models: Option<Arc<codeagent_plugin_model_custom::CustomModels>>,
     pub(crate) model_settings_loader: Option<Arc<ModelSettingsLoader>>,
     pub(crate) model_settings_refresh: Option<Arc<ModelSettingsRefresh>>,
@@ -126,6 +128,7 @@ impl ServerState {
     fn with_app(app: AppState) -> Self {
         Self {
             app: Arc::new(Mutex::new(app)),
+            agent_runtime: Arc::default(),
             managed_app: None,
             turn_admission: None,
             turn_context: None,
@@ -155,6 +158,7 @@ impl ServerState {
             managed_memory: None,
             reapprovals: Default::default(),
             transients: Default::default(),
+            sse_event_bus: None,
             model_credentials: None,
             admission_provider: None,
             model_catalog: None,
@@ -198,11 +202,14 @@ impl ServerState {
         self.turn_admission = Some(service);
     }
 
-    pub(crate) fn bind_model_catalog(&mut self, catalog: Arc<core_services::base::LlmRuntime>) {
+    pub(crate) fn bind_model_catalog(
+        &mut self,
+        catalog: Arc<model_access_contracts::services::LlmRuntime>,
+    ) {
         self.model_catalog = Some(catalog);
     }
 
-    pub(crate) fn model_catalog(&self) -> Option<&core_services::base::LlmRuntime> {
+    pub(crate) fn model_catalog(&self) -> Option<&model_access_contracts::services::LlmRuntime> {
         self.model_catalog.as_deref()
     }
 
@@ -214,13 +221,15 @@ impl ServerState {
         self.model_selector.as_deref()
     }
 
-    pub(crate) fn turn_admission(&self) -> Option<&dyn core_contracts::TurnAdmissionStore> {
+    pub(crate) fn turn_admission(
+        &self,
+    ) -> Option<&dyn agent_runtime_contracts::TurnAdmissionStore> {
         match &self.turn_admission {
             Some(service) => Some(service.as_ref()),
             None => self
                 .storage
                 .as_ref()
-                .map(|store| store as &dyn core_contracts::TurnAdmissionStore),
+                .map(|store| store as &dyn agent_runtime_contracts::TurnAdmissionStore),
         }
     }
 
@@ -277,13 +286,14 @@ impl ServerState {
         self.notification_inbox = Some(service);
     }
 
-    pub(crate) fn notification_inbox(&self) -> Option<Arc<dyn core_contracts::NotificationInbox>> {
+    pub(crate) fn notification_inbox(
+        &self,
+    ) -> Option<Arc<dyn sdk_integration_contracts::NotificationInbox>> {
         match &self.notification_inbox {
             Some(service) => Some(service.clone()),
-            None if self.verified_events.is_none() => self
-                .storage
-                .clone()
-                .map(|store| Arc::new(store) as Arc<dyn core_contracts::NotificationInbox>),
+            None if self.verified_events.is_none() => self.storage.clone().map(|store| {
+                Arc::new(store) as Arc<dyn sdk_integration_contracts::NotificationInbox>
+            }),
             None => None,
         }
     }
@@ -348,14 +358,29 @@ impl ServerState {
 
     pub(crate) fn bind_recovery_evidence(
         &mut self,
-        service: Arc<codeagent_plugin_agent_runtime::recovery::RecoveryEvidenceService>,
+        service: Arc<codeagent_plugin_agent_runtime::v1::recovery::RecoveryEvidenceService>,
     ) {
         self.recovery_evidence = Some(service);
     }
 
+    /// 绑定 SSE 事件总线服务（经 Cordis 组件装配发布）。
+    pub fn bind_sse_event_bus(
+        &mut self,
+        service: Arc<sdk_integration_contracts::services::sse_event::SseEventBusService>,
+    ) {
+        self.sse_event_bus = Some(service);
+    }
+
+    /// SSE 事件总线服务句柄；未装配时返回 `None`。
+    pub(crate) fn sse_event_bus(
+        &self,
+    ) -> Option<Arc<sdk_integration_contracts::services::sse_event::SseEventBusService>> {
+        self.sse_event_bus.clone()
+    }
+
     pub(crate) fn recovery_evidence(
         &self,
-    ) -> Option<Arc<codeagent_plugin_agent_runtime::recovery::RecoveryEvidenceService>> {
+    ) -> Option<Arc<codeagent_plugin_agent_runtime::v1::recovery::RecoveryEvidenceService>> {
         self.recovery_evidence.clone()
     }
 
@@ -376,24 +401,28 @@ impl ServerState {
         }
     }
 
-    pub(crate) fn lock_app(&self) -> Result<core_services::base::AppGuard<'_>, AppAccessError> {
+    pub(crate) fn lock_app(
+        &self,
+    ) -> Result<agent_runtime_contracts::services::AppGuard<'_>, AppAccessError> {
         match &self.managed_app {
             Some(service) => service.lock(),
             None => self
                 .app
                 .lock()
-                .map(codeagent_plugin_agent_runtime::application::guard_state)
+                .map(codeagent_plugin_agent_runtime::v1::application::guard_state)
                 .map_err(|_| AppAccessError::Poisoned),
         }
     }
 
-    pub(crate) fn try_lock_app(&self) -> Result<core_services::base::AppGuard<'_>, AppAccessError> {
+    pub(crate) fn try_lock_app(
+        &self,
+    ) -> Result<agent_runtime_contracts::services::AppGuard<'_>, AppAccessError> {
         match &self.managed_app {
             Some(service) => service.try_lock(),
             None => self
                 .app
                 .try_lock()
-                .map(codeagent_plugin_agent_runtime::application::guard_state)
+                .map(codeagent_plugin_agent_runtime::v1::application::guard_state)
                 .map_err(|error| match error {
                     TryLockError::WouldBlock => AppAccessError::Busy,
                     TryLockError::Poisoned(_) => AppAccessError::Poisoned,
@@ -417,7 +446,9 @@ impl ServerState {
         Ok(())
     }
 
-    pub(crate) fn lock_policy(&self) -> Option<core_services::base::GatewayGuard<'_>> {
+    pub(crate) fn lock_policy(
+        &self,
+    ) -> Option<authorization_and_approval_contracts::services::GatewayGuard<'_>> {
         match &self.policy {
             PolicyBinding::Standalone => self
                 .capability_gateway
@@ -459,7 +490,7 @@ impl ServerState {
         turn_id: &core_contracts::TurnId,
         state_version: i64,
     ) -> Result<
-        codeagent_plugin_agent_runtime::application::TurnSnapshot,
+        codeagent_plugin_agent_runtime::v1::application::TurnSnapshot,
         crate::TurnPersistenceError,
     > {
         self.finish_turn_inner(turn_id, state_version, None)
@@ -472,11 +503,12 @@ impl ServerState {
         state_version: i64,
         output: &str,
     ) -> Result<
-        codeagent_plugin_agent_runtime::application::TurnSnapshot,
+        codeagent_plugin_agent_runtime::v1::application::TurnSnapshot,
         crate::TurnPersistenceError,
     > {
-        let output_json = serde_json::to_string(output)
-            .map_err(|_| codeagent_plugin_agent_runtime::application::AppError::InvalidRequest)?;
+        let output_json = serde_json::to_string(output).map_err(|_| {
+            codeagent_plugin_agent_runtime::v1::application::AppError::InvalidRequest
+        })?;
         self.finish_turn_inner(turn_id, state_version, Some(&output_json))
     }
 
@@ -486,7 +518,7 @@ impl ServerState {
         state_version: i64,
         output_json: Option<&str>,
     ) -> Result<
-        codeagent_plugin_agent_runtime::application::TurnSnapshot,
+        codeagent_plugin_agent_runtime::v1::application::TurnSnapshot,
         crate::TurnPersistenceError,
     > {
         self.lock_app()
@@ -503,7 +535,7 @@ impl ServerState {
         state_version: i64,
         next: core_contracts::TurnState,
     ) -> Result<
-        codeagent_plugin_agent_runtime::application::TurnSnapshot,
+        codeagent_plugin_agent_runtime::v1::application::TurnSnapshot,
         crate::TurnPersistenceError,
     > {
         self.persist_turn_state_with_model_error(turn_id, state_version, next, None)
@@ -516,7 +548,7 @@ impl ServerState {
         next: core_contracts::TurnState,
         model_error: Option<core_contracts::PublicModelError>,
     ) -> Result<
-        codeagent_plugin_agent_runtime::application::TurnSnapshot,
+        codeagent_plugin_agent_runtime::v1::application::TurnSnapshot,
         crate::TurnPersistenceError,
     > {
         self.lock_app()
@@ -583,7 +615,7 @@ impl Default for ServerState {
 impl ServerState {
     pub(crate) fn tool_telemetry_handle(
         &self,
-    ) -> Option<Arc<core_services::base::ToolTelemetryService>> {
+    ) -> Option<Arc<observability_service_contracts::services::ToolTelemetryService>> {
         self.tool_telemetry
             .clone()
             .or_else(crate::observability::tool_metrics::standalone_service)

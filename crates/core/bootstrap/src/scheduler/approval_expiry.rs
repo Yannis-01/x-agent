@@ -5,11 +5,12 @@ use crate::{
     persistence::durable_write,
     turn_runner::{TurnRunnerError, capture_snapshot, selected_store},
 };
-use codeagent_plugin_agent_runtime::agent_loop::{
+use authorization_and_approval_contracts::StoredApprovalCheckpoint;
+use codeagent_plugin_agent_runtime::v1::agent_loop::{
     CheckpointSealKey, TurnCheckpoint, WaitingCheckpointBinding,
 };
-use codeagent_plugin_agent_runtime::application::TurnSnapshot;
-use core_contracts::{StoredApprovalCheckpoint, TurnId, TurnState};
+use codeagent_plugin_agent_runtime::v1::application::TurnSnapshot;
+use core_contracts::{TurnId, TurnState};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,

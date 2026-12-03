@@ -8,17 +8,16 @@ use crate::{
     scheduler::model_observation::TextObservation,
     turn_runner::{TurnRunOutcome, TurnRunnerError, close_scheduled_approval, reject_scheduled},
 };
-use codeagent_plugin_agent_runtime::{
+use agent_runtime_contracts::{TurnAdmissionScope, TurnProviderBinding};
+use codeagent_plugin_agent_runtime::v1::{
     agent_loop::{
         CheckpointSealKey, KernelContext, KernelLimits, KernelModelProvider, KernelTextGateway,
     },
     application::TurnSnapshot,
 };
 use codeagent_plugin_session_management::storage::{ApprovalRenewalReceipt, LinkedApprovalState};
-use core_contracts::{
-    ErrorCategory, ModelRouteScope, TextProviderIdentity, TurnAdmissionScope, TurnProviderBinding,
-};
-use core_services::base::{LlmRuntime, ModelProviderService};
+use core_contracts::{ErrorCategory, ModelRouteScope, TextProviderIdentity};
+use model_access_contracts::services::{LlmRuntime, ModelProviderService};
 use tokio::sync::watch;
 
 #[cfg(test)]

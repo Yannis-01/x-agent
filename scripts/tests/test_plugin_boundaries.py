@@ -1,4 +1,5 @@
 import importlib.util
+import json
 import os
 import re
 from pathlib import Path
@@ -12,6 +13,22 @@ SPEC.loader.exec_module(CHECKER)
 
 
 class PluginBoundaries(unittest.TestCase):
+    def test_storage_has_one_platform_owned_l2(self):
+        root = Path(__file__).resolve().parents[2]
+        catalog = json.loads((root / "contracts/core-plugins.json").read_text(encoding="utf-8"))
+        storage_entries = [entry for entry in catalog["plugins"] if entry["plugin_id"] == "storage"]
+        directory = "crates/core/plugins/infrastructure/storage"
+        self.assertEqual(storage_entries, [{
+            "plugin_id": "storage",
+            "domain": "infrastructure",
+            "directory": directory,
+            "package": "codeagent-plugin-storage",
+            "delivery": "mvp",
+            "implementation_owner": "platform",
+        }])
+        manifest = tomllib.loads((root / "Cargo.toml").read_text(encoding="utf-8"))
+        self.assertEqual(manifest["workspace"]["members"].count(directory), 1)
+
     def fixture(self, dependency, section="dependencies", owner="crates/core/plugins/context-management/consumer"):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -298,7 +315,7 @@ class PluginBoundaries(unittest.TestCase):
         self.assertEqual(CHECKER.check_boundaries(root), [])
 
     def test_private_services_and_sdk_may_use_file_types(self):
-        for owner in ("crates/core/contracts/core-services", "crates/core/contracts/core-sdk"):
+        for owner in ("crates/core/contracts/core-runtime-services", "crates/core/contracts/core-sdk"):
             with self.subTest(owner=owner):
                 root = self.fixture('', owner=owner)
                 (root / owner / "src/lib.rs").write_text(
@@ -406,7 +423,7 @@ class PluginBoundaries(unittest.TestCase):
         original = (root / "Cargo.toml").read_text(encoding="utf-8")
         for replaced, expected in (
             ('{ path="../CodeAgent-Cordis/crates/cordis/cordis-rs" }', "leaves the workspace"),
-            ('{ git="https://example.com/other/cordis.git" }', "must come from the Cordis framework repository"),
+            ('{ git="https://example.com/other/cordis.git" }', "must come from the Cordis framework or the Agent contracts repository"),
         ):
             (root / "Cargo.toml").write_text(original.replace(git, replaced), encoding="utf-8")
             self.assertTrue(any("crates/core/contracts/consumer" in item and expected in item

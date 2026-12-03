@@ -6,7 +6,7 @@ use rusqlite::{OptionalExtension, params};
 // SQLite 的 UTC 日期函数只支持到 9999 年末，越界会生成 NULL。
 const MAX_UNIX_TIME: i64 = 253_402_300_799;
 
-pub use core_contracts::identity::{NewDeviceToken, StoredDevicePrincipal};
+pub use identity_and_credentials_contracts::identity::{NewDeviceToken, StoredDevicePrincipal};
 
 impl SqliteStore {
     pub fn device_binding_revoked(
@@ -184,7 +184,7 @@ fn require_unix_time(timestamp: i64) -> StorageResult<()> {
     ))
 }
 
-use core_contracts::identity::{CredentialStoreError, DeviceCredentialStore};
+use identity_and_credentials_contracts::identity::{CredentialStoreError, DeviceCredentialStore};
 impl DeviceCredentialStore for SqliteStore {
     fn device_binding_revoked(
         &self,

@@ -1,7 +1,7 @@
 use crate::{Auth, Capability, Contract, RequestType, Response, Schema};
-use core_wire::requests::plugin::PluginDetailPath;
-use core_wire::requests::plugin::PluginDetailQuery;
-use core_wire::responses::plugin::PluginDetailResponse200;
+use extension_management_contracts::requests::plugin::PluginDetailPath;
+use extension_management_contracts::requests::plugin::PluginDetailQuery;
+use extension_management_contracts::responses::plugin::PluginDetailResponse200;
 
 pub const PLUGIN_DETAIL: Contract = Contract {
     id: "plugin.detail",

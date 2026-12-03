@@ -1,6 +1,7 @@
 //! 签名审批等候原工具路由，原包恢复后无需再次提交审批。
 
-use super::{super::http::http_with_bearer, retry::wait_for_state, *};
+use super::*;
+use super::{super::http::http_with_bearer, retry::wait_for_state};
 use codeagent_plugin_session_management::storage::SqliteStore;
 use core_bootstrap::device_credentials::TokenScope;
 use std::sync::atomic::AtomicUsize;
@@ -31,7 +32,7 @@ async fn approved_turn_waits_for_exact_worker_to_return_then_resumes_once() {
     .await
     .unwrap()
     .with_checkpoint_key(
-        codeagent_plugin_agent_runtime::agent_loop::CheckpointSealKey::new([7; 32]),
+        codeagent_plugin_agent_runtime::v1::agent_loop::CheckpointSealKey::new([7; 32]),
     );
     let devices = service.device_credentials().unwrap();
     devices

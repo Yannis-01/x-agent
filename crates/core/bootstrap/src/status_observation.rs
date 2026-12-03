@@ -8,6 +8,8 @@ use std::{fs::File, sync::Arc};
 
 #[derive(Serialize)]
 pub struct RuntimeObservations {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub event_bus: Option<core_contracts::sse_event::SseEventBusObservation>,
     pub cordis: CordisObservation,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub activity: Option<ActivityObservation>,
@@ -75,6 +77,7 @@ pub(crate) async fn collect(
         None => (None, None),
     };
     RuntimeObservations {
+        event_bus: None,
         cordis: CordisObservation {
             active_fibers: health.active_fibers,
             pending_fibers: health.pending_fibers,

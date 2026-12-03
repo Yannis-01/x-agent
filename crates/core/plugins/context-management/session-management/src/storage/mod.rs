@@ -53,6 +53,8 @@ pub enum StorageError {
     TurnConflict,
     #[error("this Session requires recovery")]
     SessionRecoveryRequired,
+    #[error("SSE source must be committed in source sequence order")]
+    SseSourceOutOfOrder,
     #[error("resource not found: {0}")]
     NotFound(String),
     #[error("storage mutex poisoned")]
@@ -91,6 +93,7 @@ pub struct SqliteStore {
     snapshot_commit_notifier: Option<Arc<snapshots::pending::SnapshotCommitNotifier>>,
     write_observer: Option<Arc<write_observation::WriteTransactionObserver>>,
     queue_limit: i64,
+    sse_snapshot_pins: Arc<Mutex<usize>>,
 }
 
 /// 追加事件后返回的 Session 序号和事件身份。
@@ -121,11 +124,11 @@ pub struct SnapshotRecord {
 }
 
 /// FTS5 返回的记忆检索结果，只暴露摘要和来源引用。
-pub use core_contracts::memory::MemorySearchResult;
+pub use session_management_contracts::memory::MemorySearchResult;
 
 /// 恢复扫描所处的阶段。应用层根据最终状态决定继续启动、暂停 Session
 /// 或进入维护流程，存储层不自行推进 Turn 状态机。
-pub use core_contracts::recovery::{
+pub use agent_runtime_contracts::recovery::{
     RecoverableTurn, RecoveryReport, RecoverySnapshotEvidence, RecoveryState,
 };
 
@@ -145,6 +148,8 @@ mod custom_provider_models;
 mod device_tokens;
 mod diagnostic_export;
 mod domain;
+mod event_backlog;
+mod event_delivery;
 mod events;
 mod invocation_dispatch;
 mod memory;
@@ -203,9 +208,9 @@ pub use checkpoints::{
     ApprovalRenewalCandidate, ApprovalRenewalCommand, ApprovalRenewalPage, ApprovalRenewalReceipt,
     StoredApprovalCheckpoint,
 };
-pub use core_contracts::{SessionBranchCatalog, SessionBranchEntry};
 pub use core_contracts::{SessionChange, SessionCommand, SessionTransition};
 pub use device_tokens::{NewDeviceToken, StoredDevicePrincipal};
+pub use event_backlog::{EventBacklogConfig, SqliteEventBacklog};
 pub use events::{BackupEventPosition, MAX_EVENT_HEAD_BATCH, UncoveredEventTimes};
 pub use invocation_dispatch::{
     ExternalInvocationIntent, ExternalInvocationKind, ExternalInvocationTarget,
@@ -245,6 +250,7 @@ pub use session_deletion::{
 };
 pub use session_deletion_fence::{DeletedSessionDigests, SessionDeletionFence};
 pub use session_export::{ExportAttachment, SessionExportAudit, SessionExportSnapshot};
+pub use session_management_contracts::{SessionBranchCatalog, SessionBranchEntry};
 pub use snapshots::{SessionSnapshotRead, SnapshotTrigger};
 pub use status_observation::{QueueObservation, StorageObservation};
 pub use turn_restore::RestoredTurnQueue;

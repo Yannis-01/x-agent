@@ -1,12 +1,15 @@
 use super::*;
-use crate::persistence::{TurnLifecyclePlugin, TurnLifecycleService};
+use crate::{
+    persistence::{TurnLifecyclePlugin, TurnLifecycleService},
+    tests::sse_bus_support as sse,
+};
 use cordis_rs::{PreparedPlugin, Runtime};
 use core_contracts::{
     ModelAdapter, ModelChunk, ModelChunkStream, ModelFailure, ModelFailureDetail,
     ModelProviderInfo, ModelRef, TurnLifecycleStore,
 };
-use core_services::base::LlmRuntime;
-use futures_util::{StreamExt, stream};
+use futures_util::stream;
+use model_access_contracts::services::LlmRuntime;
 use serde_json::{Value, json};
 use std::sync::Arc;
 
@@ -34,17 +37,12 @@ async fn model_failure_commits_sanitized_error_and_streams_the_same_fact() {
             .lookup_service::<TurnLifecycleService>()
             .unwrap(),
     );
+    let _bus = sse::mount(&mut state).await;
 
     let current = store.read_events(SESSION, 0, 100).unwrap();
     let after = current.last().unwrap().sequence;
-    let subscription = Request::builder()
-        .uri(format!("/api/v1/sessions/{SESSION}/events/stream"))
-        .header("last-event-id", format!("{SESSION}:{after}"))
-        .body(Body::empty())
-        .unwrap();
-    let response = router(state.clone()).oneshot(subscription).await.unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
-    let mut sse = response.into_body().into_data_stream();
+    let event_path = format!("/api/v1/event?session_id={SESSION}");
+    let mut stream = sse::open(&router(state.clone()), &event_path, None, None).await;
 
     let model = ModelRef {
         provider_id: "fixture".into(),
@@ -102,24 +100,11 @@ async fn model_failure_commits_sanitized_error_and_streams_the_same_fact() {
         serde_json::from_str::<Value>(failed.payload_json.as_deref().unwrap()).unwrap(),
         payload
     );
-    let frame = tokio::time::timeout(Duration::from_secs(2), sse.next())
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    let text = std::str::from_utf8(&frame).unwrap();
-    assert!(
-        text.lines().any(|line| line == "event: TurnFailed"),
-        "{text}"
-    );
-    let data = text
-        .lines()
-        .find_map(|line| line.strip_prefix("data: "))
-        .unwrap();
-    let fact: Value = serde_json::from_str(data).unwrap();
-    assert_eq!(fact["event_version"], 1);
-    assert_eq!(
-        serde_json::from_str::<Value>(fact["payload_json"].as_str().unwrap()).unwrap(),
-        payload
-    );
+    let (cursor, frame) = sse::next_event(&mut stream, "task.failed").await;
+    assert!(cursor.is_some());
+    let fact = &frame["properties"];
+    assert_eq!(fact["eventID"], failed.event_id);
+    assert_eq!(fact["eventType"], "TurnFailed");
+    assert_eq!(fact["eventVersion"], 1);
+    assert_eq!(fact["payload"], payload);
 }

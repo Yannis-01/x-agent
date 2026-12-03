@@ -1,4 +1,6 @@
-use core_services::base::{BackgroundLaunch, Completion, FileMaintenanceService, JobSpawner};
+use background_jobs_contracts::services::{
+    BackgroundLaunch, Completion, FileMaintenanceService, JobSpawner,
+};
 // 备份、快照检查、附件和审计清理归属同一文件维护代次。
 
 use super::jobs::CooperativeJobs;

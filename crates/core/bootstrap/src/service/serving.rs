@@ -21,7 +21,7 @@ use super::{
 use crate::model_provider_http::ProviderManagement;
 use crate::{ServerState, router_with_transport};
 use axum::Extension;
-use codeagent_plugin_agent_runtime::agent_loop::{KernelModelProvider, KernelTextGateway};
+use codeagent_plugin_agent_runtime::v1::agent_loop::{KernelModelProvider, KernelTextGateway};
 use codeagent_plugin_cac_llm::{CacLlmPlugin, CatalogConfig, CatalogPlugin};
 use codeagent_plugin_configuration_and_feature_flags::settings::{
     SettingsPaths, storage::FileTarget,
@@ -33,7 +33,8 @@ use codeagent_plugin_model_custom::{
 use codeagent_plugin_model_providers::{HttpsModelGateway, HttpsModelProtocol};
 use codeagent_plugin_model_selection::{ModelSelectionPlugin, SelectionConfig};
 use core_contracts::{CustomModelCache, CustomModelGateway, ModelRef, ModelRouteScope};
-use core_services::base::{LlmRuntime, ModelSelector, ScopedAdapterHandle};
+use model_access_contracts::services::{LlmRuntime, ScopedAdapterHandle};
+use model_selection_contracts::services::ModelSelector;
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
@@ -602,7 +603,7 @@ impl LocalService {
         runtime: &mut super::builtin_runtime::BuiltinRuntime,
     ) -> io::Result<()> {
         let primitive = runtime
-            .mount_service::<_, core_services::CorePrimitivesService>(
+            .mount_service::<_, core_runtime_services::CorePrimitivesService>(
                 codeagent_plugin_core_primitives::CorePrimitivesPlugin,
                 agent_runtime_activity::DetachedWrites::default(),
             )
@@ -610,19 +611,19 @@ impl LocalService {
         runtime.bind_primitives(primitive);
         let debug_scope = runtime.health_observer();
         runtime
-            .mount_service::<_, core_services::PluginFrameworkService>(
+            .mount_service::<_, core_runtime_services::PluginFrameworkService>(
                 codeagent_plugin_plugin_framework::PluginFrameworkPlugin,
                 debug_scope,
             )
             .await?;
         runtime
-            .mount_service::<_, core_services::DebugSessionsService>(
+            .mount_service::<_, debug_sessions_contracts::DebugSessionsService>(
                 codeagent_plugin_debug_sessions::DebugSessionsPlugin,
                 (),
             )
             .await?;
         runtime
-            .mount_service::<_, core_services::CliCommandsService>(
+            .mount_service::<_, core_runtime_services::CliCommandsService>(
                 codeagent_plugin_cli_integration::CliIntegrationPlugin,
                 (),
             )
@@ -1212,7 +1213,7 @@ struct RouterContext {
     sdk_ready: bool,
     resident: bool,
     edge: Arc<edge_plugin::EdgeService>,
-    plugin_http: Arc<core_services::http_server::HttpServerService>,
+    plugin_http: Arc<core_runtime_services::http_server::HttpServerService>,
     data_dir: std::path::PathBuf,
     deletion_fence: super::SessionDeletionFence,
     plugin_inventory: Option<crate::InstalledPluginInventory>,
@@ -1490,7 +1491,7 @@ struct PreparedListener {
 }
 
 fn prepare_listener(
-    http: &core_services::http_server::HttpServerService,
+    http: &core_runtime_services::http_server::HttpServerService,
     publisher: Option<Arc<scoped_operator_token::PublishOperatorToken>>,
     renew_credentials: bool,
 ) -> io::Result<PreparedListener> {
@@ -1601,7 +1602,7 @@ fn start_background_tasks(
 }
 
 struct ListenerStartup {
-    http: Arc<core_services::http_server::HttpServerService>,
+    http: Arc<core_runtime_services::http_server::HttpServerService>,
     app: axum::Router,
     address: std::net::SocketAddr,
     sdk_ready_token: Option<io::Result<zeroize::Zeroizing<String>>>,

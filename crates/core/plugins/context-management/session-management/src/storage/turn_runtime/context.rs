@@ -4,7 +4,7 @@ use crate::storage::{
     SqliteStore, StorageError, StorageResult, StoredTurnExecution,
     profile_snapshots::read_turn_profile,
 };
-use core_contracts::{
+use agent_runtime_contracts::{
     TurnContextReadError, TurnContextReader, TurnContextRequest, TurnDispatchRequest,
     TurnExecutionContext, TurnProviderBinding,
 };

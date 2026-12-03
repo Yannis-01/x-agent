@@ -1,6 +1,6 @@
 use crate::{Auth, Capability, Contract, RequestType, Response, Schema};
-use core_wire::requests::skill::SkillExistsQuery;
-use core_wire::responses::skill::SkillExistsResponse200;
+use extension_management_contracts::requests::skill::SkillExistsQuery;
+use extension_management_contracts::responses::skill::SkillExistsResponse200;
 
 pub const SKILL_EXISTS: Contract = Contract {
     id: "skill.exists",

@@ -4,9 +4,10 @@ use crate::storage::{
     SqliteStore, StorageError, StorageResult, events::append_event_to, session_create::LOCAL_OWNER,
     session_lifecycle::require_open_session, session_recovery::read_session_recovery,
 };
-use core_contracts::{
-    ModelRef, ModelRouteScope, ModelSelectionError, ModelSelectionStore, SessionSelectionSource,
-    StoredModelSelection, TurnAdmissionScope,
+use agent_runtime_contracts::TurnAdmissionScope;
+use core_contracts::{ModelRef, ModelRouteScope};
+use model_access_contracts::{
+    ModelSelectionError, ModelSelectionStore, SessionSelectionSource, StoredModelSelection,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};

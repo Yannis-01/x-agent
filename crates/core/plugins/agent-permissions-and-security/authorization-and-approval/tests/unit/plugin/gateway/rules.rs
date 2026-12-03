@@ -1,6 +1,6 @@
 use super::*;
+use authorization_and_approval_contracts::services::{PolicyRules, PolicyRulesBackend};
 use core_contracts::policy_advice::PolicyRule;
-use core_services::base::{PolicyRules, PolicyRulesBackend};
 use std::{collections::BTreeSet, io};
 
 struct Rules<const N: usize>([PolicyRule; N]);

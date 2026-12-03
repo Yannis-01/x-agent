@@ -14,11 +14,9 @@
 
 [ "dependencies" ]
 
-[ "dependencies"."core-services" ]
-"path" = "../../../contracts/core-services"
 
 [ "dependencies"."core-contracts" ]
-"path" = "../../../contracts/core-contracts"
+"workspace" = true
 
 [ "dependencies"."bytes" ]
 "version" = "1"
@@ -82,3 +80,12 @@
 [ "dev-dependencies"."tokio" ]
 "version" = "1"
 "features" = ["io-util", "rt", "sync", "test-util"]
+
+[ "dependencies"."core-plugin-catalog" ]
+"path" = "../../../../../crates/core/contracts/core-plugin-catalog"
+
+[ "dependencies"."model-access-contracts" ]
+"workspace" = true
+
+[ "dependencies"."tool-execution-contracts" ]
+"workspace" = true

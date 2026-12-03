@@ -4,6 +4,7 @@ use crate::{
     ErrorResponse, RequestIdentity, ServerState, device_credentials::TokenScope,
     write_json::WriteJson,
 };
+use agent_runtime_contracts::TurnAdmissionScope;
 use axum::{
     Json,
     extract::{Path, Query, State, rejection::QueryRejection},
@@ -11,15 +12,14 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use codeagent_plugin_model_custom::provider_store::DeclaredCandidate;
-use core_contracts::{
-    ModelRef, ModelRouteScope, ModelSelectionBackend, ModelSelectionError, TurnAdmissionScope,
-};
-use core_services::base::LlmRuntime;
+use core_contracts::{ModelRef, ModelRouteScope};
 use core_wire::{
     DefaultModelPreferenceResponse, ModelReference, ProviderConfigModel, ProviderConfigProvider,
     ProviderConfigProvidersResult, SelectSessionModelRequest, SessionModelSelection,
     SessionModelSelectionResponse, SetDefaultModelRequest,
 };
+use model_access_contracts::services::LlmRuntime;
+use model_access_contracts::{ModelSelectionBackend, ModelSelectionError};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 

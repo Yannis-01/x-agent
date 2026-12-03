@@ -2,8 +2,8 @@
 
 use super::*;
 use crate::approval::store::{RuntimeApprovalPlugin, RuntimeApprovalService};
+use authorization_and_approval_contracts::RuntimeApprovalStoreError;
 use cordis_rs::{PreparedPlugin, Runtime};
-use core_contracts::RuntimeApprovalStoreError;
 
 #[tokio::test]
 async fn retired_store_leaves_an_approved_checkpoint_unconsumed() {

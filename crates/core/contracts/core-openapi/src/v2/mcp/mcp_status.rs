@@ -1,6 +1,6 @@
 use crate::{Auth, Capability, Contract, RequestType, Response, Schema};
-use core_wire::requests::mcp::McpStatusQuery;
-use core_wire::responses::mcp::McpStatusResponse200;
+use extension_management_contracts::requests::mcp::McpStatusQuery;
+use extension_management_contracts::responses::mcp::McpStatusResponse200;
 
 pub const MCP_STATUS: Contract = Contract {
     id: "mcp.status",
@@ -24,7 +24,7 @@ pub const MCP_STATUS: Contract = Contract {
         status: 200,
         description: "MCP 服务器状态",
         schema: Some(Schema::for_alias::<McpStatusResponse200, _>(
-            core_wire::responses::mcp::McpStatusDetailMapSchema,
+            extension_management_contracts::responses::mcp::McpStatusDetailMapSchema,
         )),
     },
     capability: Capability {

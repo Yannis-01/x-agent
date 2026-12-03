@@ -1,7 +1,7 @@
 //! 发布代次绑定的 Worker Host 工厂，连接实现由本插件拥有。
 mod contracts;
 use cordis_plugin_sdk::{GenerationCancellation, InjectSpec, Plugin, PluginRunContext, Service};
-pub use core_services::worker_host::WorkerHostService;
+pub use core_runtime_services::worker_host::WorkerHostService;
 use std::{
     convert::Infallible,
     io,

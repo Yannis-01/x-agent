@@ -1,10 +1,8 @@
 use codeagent_plugin_fs::{Activation, Factory, FileSystemConfig, FileSystemPlugin};
 use cordis_plugin_sdk::{Context, Runtime};
-use core_contracts::{
-    CancellationToken,
-    fs::{FsErrorCode, FsWriteIntent, FsWriteOperation},
-};
-use core_services::base::FileSystemService;
+use core_contracts::CancellationToken;
+use fs_contracts::services::FileSystemService;
+use fs_contracts::{FsErrorCode, FsWriteIntent, FsWriteOperation};
 use std::{path::Path, sync::Arc};
 
 async fn mount(ctx: &Context, config: FileSystemConfig) -> (Activation, Arc<FileSystemService>) {

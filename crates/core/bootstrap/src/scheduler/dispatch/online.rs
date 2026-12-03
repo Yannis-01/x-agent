@@ -18,15 +18,16 @@ use crate::{
     turn_runner::{TurnRunOutcome, TurnRunner, TurnRunnerError, reject_scheduled},
     worker_memory::VerifiedWorkerMemory,
 };
-use codeagent_plugin_agent_runtime::agent_loop::{
+use agent_runtime_contracts::TurnProviderBinding;
+use codeagent_plugin_agent_runtime::v1::agent_loop::{
     ApprovalCapability, Budget, CheckpointSealKey, KernelContext, KernelLimits,
     KernelModelProvider, KernelTextGateway, TextOperation, TextProviderIdentity, TextToolCall,
     TextToolOutcome,
 };
-use codeagent_plugin_agent_runtime::application::TurnSnapshot;
+use codeagent_plugin_agent_runtime::v1::application::TurnSnapshot;
 use codeagent_plugin_model_providers::LoopbackModelService;
 use codeagent_plugin_session_management::storage::{ApprovalRenewalReceipt, LinkedApprovalState};
-use core_contracts::{ApprovalId, CallContext, ErrorCategory, TurnProviderBinding};
+use core_contracts::{ApprovalId, CallContext, ErrorCategory};
 use std::{io, sync::Arc};
 use tokio::sync::watch;
 

@@ -1,10 +1,10 @@
+pub(crate) use agent_runtime_contracts::services::TurnLifecycleService;
 pub(crate) use codeagent_plugin_session_management::turn_storage::TurnLifecyclePlugin;
-pub(crate) use core_services::base::TurnLifecycleService;
 // 通过 Cordis 发布可信 Turn 原子提交端口，应用负责迁移计划与快照触发。
 
 use super::{TurnPersistenceError, after_transition_snapshot, capture};
 use crate::{ServerState, observability::turn_metrics};
-use codeagent_plugin_agent_runtime::application::TurnTransition;
+use codeagent_plugin_agent_runtime::v1::application::TurnTransition;
 use codeagent_plugin_session_management::storage::StorageError;
 use core_contracts::{
     DurableTurnTransition, DurableTurnVersion, PublicModelError, TurnControlCommand,

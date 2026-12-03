@@ -16,8 +16,14 @@ mod write_json;
 #[path = "tests/admission.rs"]
 mod admission;
 
+#[path = "prompt_async/tests.rs"]
+mod prompt_async;
+
 #[path = "../../../../../apps/server/tests/support/wasi_component.rs"]
 pub(crate) mod wasi_component;
+
+#[path = "../support/sse_bus.rs"]
+pub(crate) mod sse_bus_support;
 
 /// 创建当前本机用户的默认 Session 和首个分支。
 fn persist_session(

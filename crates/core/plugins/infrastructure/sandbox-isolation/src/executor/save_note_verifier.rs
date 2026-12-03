@@ -1,6 +1,6 @@
 //! 固定形态的 Worker 确认。审批、写入与持久对账由受信任宿主负责。
 
-use core_services::worker_host::remote::{ReadOnlyRemote, RemoteError};
+use core_runtime_services::worker_host::remote::{ReadOnlyRemote, RemoteError};
 use external_wire::worker::InvokeRequest;
 use tokio::time::Instant;
 

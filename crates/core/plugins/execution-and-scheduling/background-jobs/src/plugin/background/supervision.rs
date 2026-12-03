@@ -1,9 +1,9 @@
 use super::shutdown::{ShutdownSignal, wait_for_shutdown};
-use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, Service};
-use core_services::base::{
+use background_jobs_contracts::services::{
     SupervisedLaunch, SupervisionBackend, WasiHealthConfig, WasiHealthService,
     WorkerSupervisionConfig, WorkerSupervisionService,
 };
+use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, Service};
 use futures_util::{
     FutureExt,
     future::{BoxFuture, Shared},

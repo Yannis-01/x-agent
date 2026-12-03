@@ -2,13 +2,14 @@ use codeagent_plugin_model_custom::{
     CustomModelConfig, CustomModelPlugin, CustomModels, Factory, ProviderRegistration,
 };
 use cordis_plugin_sdk::{Context, FiberState, PreparedPlugin, Runtime, Service};
+use core_contracts::ModelRef;
 use core_contracts::{
     CallContext, ErrorCategory, KernelModelRequest, ModelAction, ModelAdapter,
-    ModelAdapterIdentity, ModelChunk, ModelChunkStream, ModelProviderInfo, ModelRef, ModelReply,
+    ModelAdapterIdentity, ModelChunk, ModelChunkStream, ModelProviderInfo, ModelReply,
     TextProviderIdentity,
 };
-use core_services::base::LlmRuntime;
 use futures_util::StreamExt;
+use model_access_contracts::services::LlmRuntime;
 use std::{
     env, io,
     path::Path,

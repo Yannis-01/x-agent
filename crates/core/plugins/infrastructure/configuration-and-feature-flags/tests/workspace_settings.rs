@@ -1,8 +1,10 @@
 use codeagent_plugin_configuration_and_feature_flags::settings::{
     ChangeFuture, ChangeHook, SettingsEngine, SettingsPaths, WorkspaceBinding,
 };
-use core_contracts::settings::*;
-use core_services::base::settings_events::{ChangeOrigin, SettingsChange};
+use configuration_and_feature_flags_contracts::services::settings_events::{
+    ChangeOrigin, SettingsChange,
+};
+use configuration_and_feature_flags_contracts::settings::*;
 use serde_json::{Value, json};
 use std::{
     fs,

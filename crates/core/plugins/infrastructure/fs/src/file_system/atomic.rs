@@ -1,8 +1,6 @@
 use super::{check_cancelled, io_error, mutation::already_present, path};
-use core_contracts::{
-    CancellationToken,
-    fs::{FsError, FsErrorCode, FsTarget, FsVersion},
-};
+use core_contracts::CancellationToken;
+use fs_contracts::{FsError, FsErrorCode, FsTarget, FsVersion};
 use std::{
     collections::hash_map::RandomState,
     ffi::OsString,

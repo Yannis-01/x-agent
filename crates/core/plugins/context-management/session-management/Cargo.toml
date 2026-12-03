@@ -15,10 +15,19 @@
 [ "dependencies" ]
 
 [ "dependencies"."core-contracts" ]
-"path" = "../../../contracts/core-contracts"
+"workspace" = true
 
-[ "dependencies"."core-services" ]
-"path" = "../../../contracts/core-services"
+[ "dependencies"."agent-runtime-contracts" ]
+"workspace" = true
+
+[ "dependencies"."identity-and-credentials-contracts" ]
+"workspace" = true
+
+[ "dependencies"."session-management-contracts" ]
+"workspace" = true
+
+[ "dependencies"."tool-execution-contracts" ]
+"workspace" = true
 
 [ "dependencies"."agent-runtime-activity" ]
 "path" = "../../../../common/runtime-activity"
@@ -58,6 +67,13 @@
 
 [ "dependencies"."thiserror" ]
 "version" = "2"
+
+[ "dependencies"."time" ]
+"version" = "0.3"
+"features" = ["formatting", "parsing"]
+
+[ "dependencies"."tracing" ]
+"version" = "0.1"
 
 [ "dependencies"."cordis-plugin-sdk" ]
 "workspace" = true
@@ -99,3 +115,21 @@
 [ "target"."cfg(windows)"."dev-dependencies"."windows-sys" ]
 "version" = "0.61"
 "features" = ["Win32_System_Ioctl", "Win32_System_SystemServices"]
+
+[ "dependencies"."core-plugin-catalog" ]
+"path" = "../../../../../crates/core/contracts/core-plugin-catalog"
+
+[ "dependencies"."core-runtime-services" ]
+"path" = "../../../contracts/core-runtime-services"
+
+[ "dependencies"."authorization-and-approval-contracts" ]
+"workspace" = true
+
+[ "dependencies"."configuration-and-feature-flags-contracts" ]
+"workspace" = true
+
+[ "dependencies"."model-access-contracts" ]
+"workspace" = true
+
+[ "dependencies"."sdk-integration-contracts" ]
+"workspace" = true

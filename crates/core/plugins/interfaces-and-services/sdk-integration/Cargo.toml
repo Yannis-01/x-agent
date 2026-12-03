@@ -10,15 +10,16 @@
 "domain" = "interfaces-and-services"
 "plugin_id" = "sdk_integration"
 "logical_plugins" = ["sdk_integration"]
-"source_components" = ["agent-edge", "agent-notifications", "agent-events"]
+"source_components" = ["agent-edge", "agent-notifications", "agent-events", "agent-sse-event-bus"]
 
 [ "dependencies" ]
+
+[ "dependencies"."getrandom" ]
+"version" = "0.4.3"
 
 [ "dependencies"."agent-runtime-activity" ]
 "path" = "../../../../common/runtime-activity"
 
-[ "dependencies"."core-services" ]
-"path" = "../../../contracts/core-services"
 
 [ "dependencies"."axum" ]
 "version" = "0.8"
@@ -29,19 +30,29 @@
 
 [ "dependencies"."tokio" ]
 "version" = "1"
-"features" = ["net", "macros", "io-util", "time", "rt", "sync"]
+"features" = ["net", "macros", "io-util", "time", "rt", "sync", "sync"]
 
 [ "dependencies"."serde" ]
 "version" = "1"
 
 [ "dependencies"."core-contracts" ]
-"path" = "../../../contracts/core-contracts"
+"workspace" = true
 
 [ "dependencies"."core-wire" ]
-"path" = "../../../wire/core-wire"
+"workspace" = true
 
 [ "dependencies"."cordis-plugin-sdk" ]
 "workspace" = true
+
+[ "dependencies"."serde_json" ]
+"version" = "1"
+
+[ "dependencies"."time" ]
+"version" = "0.3"
+"features" = ["formatting", "parsing"]
+
+[ "dependencies"."tracing" ]
+"version" = "0.1"
 
 [ "dev-dependencies" ]
 
@@ -50,3 +61,18 @@
 "features" = ["rt", "macros"]
 
 [ "build-dependencies" ]
+
+[ "dependencies"."core-plugin-catalog" ]
+"path" = "../../../../../crates/core/contracts/core-plugin-catalog"
+
+[ "dependencies"."updates-and-operations-contracts" ]
+"workspace" = true
+
+[ "dependencies"."core-runtime-services" ]
+"path" = "../../../contracts/core-runtime-services"
+
+[ "dependencies"."sdk-integration-contracts" ]
+"workspace" = true
+
+[ "dependencies"."session-management-contracts" ]
+"workspace" = true

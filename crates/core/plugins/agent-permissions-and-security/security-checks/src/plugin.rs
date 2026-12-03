@@ -1,4 +1,4 @@
-pub use core_services::base::PolicyRules;
+pub use authorization_and_approval_contracts::services::PolicyRules;
 // 将已校验的规则集发布为可选建议服务，保留 Gateway 的最终授权权威。
 
 use crate::{PolicyDecision, PolicyError, PolicyRule, RiskLevel};
@@ -102,7 +102,7 @@ pub fn validate_rules(
 ) -> Result<PreparedRules, PolicyRulesConfigError> {
     PreparedRules::new(rules)
 }
-impl core_services::base::PolicyRulesBackend for PreparedRules {
+impl authorization_and_approval_contracts::services::PolicyRulesBackend for PreparedRules {
     fn recommend(&self, capability: &str, risk: RiskLevel) -> Option<PolicyDecision> {
         self.recommend(capability, risk)
     }

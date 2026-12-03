@@ -6,16 +6,17 @@ use crate::{
     observability::turn_metrics,
     persistence::durable_write,
 };
-use codeagent_plugin_agent_runtime::agent_loop::{
+use authorization_and_approval_contracts::{
+    ApprovalBindingRecord, ApprovalOverview, LinkedApprovalState, NewApprovalRequest,
+    RuntimeApprovalBinding, StoredApprovalCheckpoint,
+};
+use codeagent_plugin_agent_runtime::v1::agent_loop::{
     ApprovalCapability, ApprovalRisk, CheckpointSealKey, KernelContext, TextProviderIdentity,
     TurnCheckpoint, WaitingCheckpointBinding,
 };
-use codeagent_plugin_agent_runtime::application::{TurnSnapshot, TurnTransition};
+use codeagent_plugin_agent_runtime::v1::application::{TurnSnapshot, TurnTransition};
 use codeagent_plugin_authorization_and_approval::gateway::{CapabilityRequest, RiskLevel};
-use core_contracts::{
-    ApprovalBindingRecord, ApprovalId, ApprovalOverview, LinkedApprovalState, NewApprovalRequest,
-    RuntimeApprovalBinding, StoredApprovalCheckpoint, TurnId, TurnState, WorkspaceId,
-};
+use core_contracts::{ApprovalId, TurnId, TurnState, WorkspaceId};
 use sha2::{Digest, Sha256};
 use std::time::{SystemTime, UNIX_EPOCH};
 

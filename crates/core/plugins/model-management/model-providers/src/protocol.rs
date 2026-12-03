@@ -5,16 +5,18 @@ use core_contracts::{
     CallContext, ErrorCategory, KernelMessage, KernelModelRequest, ModelAction, ModelChunkStream,
     ModelFailure, ModelFailureDetail, ModelReply, ModelUsage, TextOperation, TextToolFeedback,
 };
-use core_services::base::TextToolCatalog;
 use http::StatusCode;
 use hyper::body::Body;
 use serde::{Deserialize, Serialize, de::IgnoredAny};
 use std::error::Error;
+use tool_execution_contracts::services::TextToolCatalog;
 
 mod responses;
 pub(super) mod streaming;
 mod tools;
-pub(crate) use core_services::base::{TEXT_OPERATIONS as TOOLS, text_tool_name as tool_name};
+pub(crate) use tool_execution_contracts::services::{
+    TEXT_OPERATIONS as TOOLS, text_tool_name as tool_name,
+};
 use tools::WireCall;
 
 pub(super) const MAX_REQUEST_BYTES: usize = 256 * 1024;

@@ -1,5 +1,5 @@
 use super::*;
-use core_contracts::updates::ReleasePackage;
+use updates_and_operations_contracts::updates::ReleasePackage;
 
 fn package() -> ReleasePackage {
     ReleasePackage {

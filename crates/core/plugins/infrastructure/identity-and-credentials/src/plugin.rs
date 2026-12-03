@@ -1,11 +1,13 @@
-use core_contracts::identity::{CredentialStoreError, NewDeviceToken, StoredDevicePrincipal};
+use identity_and_credentials_contracts::identity::{
+    CredentialStoreError, NewDeviceToken, StoredDevicePrincipal,
+};
 // 可信设备身份及浏览器引导以同一个 Cordis 代次发布。
 
 use super::{CredentialManager, DeviceCredentials};
 use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, Service};
-use core_services::{
+use identity_and_credentials_contracts::services::{
     AuthenticatedUserProfilePublisher, AuthenticatedUserProfileService,
-    base::DeviceCredentialStoreService,
+    DeviceCredentialStoreService,
 };
 use std::{convert::Infallible, fs::File, io, sync::Arc};
 
@@ -55,7 +57,7 @@ impl Plugin for DeviceCredentialsPlugin {
 }
 
 struct ArcStore(Arc<DeviceCredentialStoreService>);
-impl core_contracts::identity::DeviceCredentialStore for ArcStore {
+impl identity_and_credentials_contracts::identity::DeviceCredentialStore for ArcStore {
     fn device_binding_revoked(
         &self,
         device_id: &str,

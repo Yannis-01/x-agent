@@ -3,13 +3,13 @@
 use super::{
     ApprovalInputError, ErrorResponse, GatewayError, gateway_error_response, validation_response,
 };
+use authorization_and_approval_contracts::RuntimeApprovalStoreError;
 use axum::{
     Json,
     http::StatusCode,
     response::{IntoResponse, Response},
 };
 use codeagent_plugin_session_management::storage::StorageError;
-use core_contracts::RuntimeApprovalStoreError;
 
 pub(super) enum ApprovalError {
     Input(ApprovalInputError),

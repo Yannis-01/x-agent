@@ -12,7 +12,6 @@ use core_contracts::{
     KernelMessage, KernelModelProvider, KernelModelRequest, ModelFailure, ModelReply,
     TextOperation, TextProviderIdentity,
 };
-use core_services::base::TextToolCatalog;
 use http::HeaderValue;
 use sha2::{Digest, Sha256};
 use std::{
@@ -21,6 +20,7 @@ use std::{
     time::{Duration, Instant},
 };
 use thiserror::Error;
+use tool_execution_contracts::services::TextToolCatalog;
 
 mod protocol;
 mod transport;

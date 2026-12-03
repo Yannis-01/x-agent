@@ -9,7 +9,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use cordis_plugin_sdk::{GenerationCancellation, Plugin, PluginRunContext, Service};
-use core_services::http_server::{HttpServer, HttpServerService};
+use core_runtime_services::http_server::{HttpServer, HttpServerService};
 pub use factory::{Activation, Factory};
 use futures_util::future::BoxFuture;
 use std::{

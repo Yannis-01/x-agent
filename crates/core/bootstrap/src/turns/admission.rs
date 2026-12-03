@@ -4,19 +4,23 @@ use crate::{
     ErrorResponse, RequestIdentity, ServerState, SubmitTurnRequest, TurnResponse,
     app_error_response, validation_response, write_json::WriteJson,
 };
+use agent_runtime_contracts::{
+    AdmissionModel, AdmissionPromotion, AdmissionProvider, AdmissionVersion, TurnAdmissionError,
+    TurnAdmissionPlan, TurnAdmissionReceipt, TurnAdmissionRequest, TurnAdmissionScope,
+    TurnAdmissionStore, TurnAdmissionWrite,
+};
 use axum::{
     Json,
     extract::{Path, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
-use codeagent_plugin_agent_runtime::application::{AppError, TurnSnapshot, TurnTransition};
+use codeagent_plugin_agent_runtime::v1::application::{AppError, TurnSnapshot, TurnTransition};
 use core_contracts::{
-    AdmissionModel, AdmissionPromotion, AdmissionProvider, AdmissionVersion, IdempotencyKey,
-    KernelModelProvider, ModelRef, ModelRouteScope, ModelSelectionBackend, ModelSelectionError,
-    RequestId, SessionId, SubmitTurn, TurnAdmissionError, TurnAdmissionPlan, TurnAdmissionReceipt,
-    TurnAdmissionRequest, TurnAdmissionScope, TurnAdmissionStore, TurnAdmissionWrite,
+    IdempotencyKey, KernelModelProvider, ModelRef, ModelRouteScope, RequestId, SessionId,
+    SubmitTurn,
 };
+use model_access_contracts::{ModelSelectionBackend, ModelSelectionError};
 
 mod backend;
 pub(crate) use backend::{TurnAdmissionPlugin, TurnAdmissionService};

@@ -1,7 +1,8 @@
 //! 公开协议的客户端响应模型和 Problem Details。
 
+use core_contracts::ModelRef;
 use core_contracts::{
-    Durability, EventCursor, IdempotencyKey, ModelRef, RequestId, SessionId, ValidationError,
+    Durability, EventCursor, IdempotencyKey, RequestId, SessionId, ValidationError,
 };
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::Value;
@@ -75,6 +76,8 @@ pub enum BackupRecoveryReadiness {
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct RuntimeObservations {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_bus: Option<core_contracts::sse_event::SseEventBusObservation>,
     pub cordis: CordisObservation,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub activity: Option<ActivityObservation>,

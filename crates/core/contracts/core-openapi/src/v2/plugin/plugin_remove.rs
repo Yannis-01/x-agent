@@ -1,7 +1,7 @@
 use crate::{Auth, Capability, Contract, RequestType, Response, Schema};
-use core_wire::requests::plugin::PluginRemovePath;
-use core_wire::requests::plugin::PluginRemoveQuery;
-use core_wire::responses::plugin::PluginRemoveResponse200;
+use extension_management_contracts::requests::plugin::PluginRemovePath;
+use extension_management_contracts::requests::plugin::PluginRemoveQuery;
+use extension_management_contracts::responses::plugin::PluginRemoveResponse200;
 
 pub const PLUGIN_REMOVE: Contract = Contract {
     id: "plugin.remove",

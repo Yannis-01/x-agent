@@ -10,8 +10,8 @@ use axum::{
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use core_contracts::{SessionExportError, SessionExportStore};
 use serde::Deserialize;
+use session_management_contracts::{SessionExportError, SessionExportStore};
 
 mod archive;
 mod backend;

@@ -2,11 +2,12 @@
 
 use codeagent_plugin_cac_llm::{CatalogConfig, CatalogPlugin, ProviderRegistration};
 use cordis_plugin_sdk::{PreparedPlugin, Runtime};
+use core_contracts::ModelRef;
 use core_contracts::{
     CallContext, ErrorCategory, KernelMessage, KernelModelProvider, KernelModelRequest,
-    ModelAction, ModelFailure, ModelRef, ModelReply, ModelUsage, TextProviderIdentity,
+    ModelAction, ModelFailure, ModelReply, ModelUsage, TextProviderIdentity,
 };
-use core_services::base::ModelCatalogService;
+use model_access_contracts::services::ModelCatalogService;
 use std::{
     sync::{
         Arc,

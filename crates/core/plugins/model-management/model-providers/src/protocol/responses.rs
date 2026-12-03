@@ -11,12 +11,12 @@ use core_contracts::{
     ModelChunkStream, ModelContentBlock, ModelFailure, ModelFailureDetail, ModelReply,
     ModelStreamHeader, ModelUsage, TextOperation, TextToolFeedback,
 };
-use core_services::base::{TextToolCatalog, text_tool_name};
 use futures_util::{StreamExt, stream};
 use hyper::body::Body;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, error::Error};
+use tool_execution_contracts::services::{TextToolCatalog, text_tool_name};
 
 const MAX_STREAM_TEXT_BYTES: usize = 1024 * 1024;
 

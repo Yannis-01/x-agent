@@ -158,7 +158,7 @@ async fn concurrent_reads_use_stale_catalog_and_failed_refresh_backs_off() {
     use crate::CustomModelPlugin;
     use codeagent_plugin_cac_llm::CacLlmPlugin;
     use cordis_plugin_sdk::{PreparedPlugin, Runtime};
-    use core_services::base::LlmRuntime;
+    use model_access_contracts::services::LlmRuntime;
     use std::sync::atomic::Ordering;
     use std::time::Duration as Wait;
 

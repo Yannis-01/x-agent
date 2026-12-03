@@ -82,7 +82,7 @@ impl PluginHttpRoutes {
                 if response.status() == StatusCode::SWITCHING_PROTOCOLS
                     && response
                         .extensions()
-                        .get::<core_services::edge::ManagedUpgrade>()
+                        .get::<core_runtime_services::edge::ManagedUpgrade>()
                         .is_none() =>
             {
                 Some(

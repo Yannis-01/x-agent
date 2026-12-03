@@ -4,14 +4,14 @@ use super::{ApprovalError, is_runtime_approval_id, require_operator};
 use crate::{
     ServerState, TurnPersistenceError, turn_runner::TurnRunnerError, write_json::WriteJson,
 };
+use authorization_and_approval_contracts::{ApprovalRenewalCommand, ApprovalRenewalReceipt};
 use axum::{
     Json,
     extract::{Path, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
-use codeagent_plugin_agent_runtime::agent_loop::CheckpointSealKey;
-use core_contracts::{ApprovalRenewalCommand, ApprovalRenewalReceipt};
+use codeagent_plugin_agent_runtime::v1::agent_loop::CheckpointSealKey;
 use serde::Deserialize;
 use std::sync::{Arc, Mutex};
 use tokio::sync::{mpsc, oneshot};

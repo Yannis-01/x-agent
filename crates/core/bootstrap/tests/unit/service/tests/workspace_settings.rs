@@ -1,13 +1,13 @@
 use crate::LocalService;
-use cordis_rs::{FiberState, InjectSpec, Plugin, PluginRunContext};
-use core_contracts::{
-    PluginId,
-    settings::{
-        ConfigRead, ConfigSource, FieldSpec, Registration, WorkspaceBinding, WritableSource,
-        WriteFields,
-    },
+use configuration_and_feature_flags_contracts::services::{
+    ConfigSchemaRegistry, SettingsProvider, SettingsWriter,
 };
-use core_services::base::{ConfigSchemaRegistry, SettingsProvider, SettingsWriter};
+use configuration_and_feature_flags_contracts::settings::{
+    ConfigRead, ConfigSource, FieldSpec, Registration, WorkspaceBinding, WritableSource,
+    WriteFields,
+};
+use cordis_rs::{FiberState, InjectSpec, Plugin, PluginRunContext};
+use core_contracts::PluginId;
 use std::{convert::Infallible, io, path::PathBuf};
 
 struct SettingsConsumer;

@@ -1,12 +1,13 @@
-use core_contracts::{
+use authorization_and_approval_contracts::{
     ApprovalBindingRecord, ApprovalRenewalCommand, ApprovalRenewalPage, ApprovalRenewalReceipt,
-    DurableTurnTransition, LinkedApprovalState, NewApprovalRequest, PendingRuntimeApproval,
-    PolicyEvaluationAudit, ReadyApproval, RuntimeApprovalActor, RuntimeApprovalBinding,
-    RuntimeApprovalDecision, RuntimeApprovalStore, RuntimeApprovalStoreError,
-    StoredApprovalCheckpoint, VerifyRenewalCandidate,
+    LinkedApprovalState, NewApprovalRequest, PendingRuntimeApproval, PolicyEvaluationAudit,
+    ReadyApproval, RuntimeApprovalActor, RuntimeApprovalBinding, RuntimeApprovalDecision,
+    RuntimeApprovalStore, RuntimeApprovalStoreError, StoredApprovalCheckpoint,
+    VerifyRenewalCandidate,
 };
+use core_contracts::DurableTurnTransition;
 
-use core_services::base::RuntimeApprovalService;
+use authorization_and_approval_contracts::services::RuntimeApprovalService;
 
 use cordis_plugin_sdk::{
     GenerationCancellation, InjectSpec, Plugin, PluginRunContext, ResourceError, Service,

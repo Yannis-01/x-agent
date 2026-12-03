@@ -1,5 +1,7 @@
 use super::storage::FileTarget;
-use core_contracts::settings::{ConfigSource, SettingsError, WorkspaceBinding, WritableSource};
+use configuration_and_feature_flags_contracts::settings::{
+    ConfigSource, SettingsError, WorkspaceBinding, WritableSource,
+};
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug)]

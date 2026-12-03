@@ -11,7 +11,7 @@ use std::sync::{
 #[path = "../../tests/unit/storage/runtime_health/tests.rs"]
 mod tests;
 
-pub use core_contracts::recovery::RuntimeStorageFault;
+pub use agent_runtime_contracts::recovery::RuntimeStorageFault;
 
 pub(super) struct RuntimeHealth {
     fault: OnceLock<RuntimeStorageFault>,

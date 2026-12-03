@@ -1,4 +1,6 @@
-use core_services::base::{StorageTelemetryBackend, StorageTelemetryService, WriteTelemetrySink};
+use observability_service_contracts::services::{
+    StorageTelemetryBackend, StorageTelemetryService, WriteTelemetrySink,
+};
 // 可信应用出口只接收已完成写事务的耗时和固定结果类别。
 
 use cordis_plugin_sdk::{

@@ -1,11 +1,11 @@
 //! A schema can only be marked verified when read from a verified archive.
 use crate::VerifiedPluginPackage;
-use core_contracts::plugin_management::StateSchema;
-pub use core_contracts::plugin_management::StateSchemaError;
+use plugin_framework_contracts::plugin_management::StateSchema;
+pub use plugin_framework_contracts::plugin_management::StateSchemaError;
 
 /// Only the verifier-issued package can create a trusted schema.
 /// ```compile_fail
-/// use core_contracts::plugin_management::PackageView;
+/// use plugin_framework_contracts::plugin_management::PackageView;
 /// use codeagent_plugin_extension_management::VerifiedStateSchema;
 /// fn unsigned(view: &dyn PackageView) {
 ///     let _ = VerifiedStateSchema::from_package(view);

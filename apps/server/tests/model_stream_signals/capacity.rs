@@ -5,7 +5,7 @@ use futures_util::future::join_all;
 use serde_json::{Value, json};
 use std::{net::SocketAddr, time::Instant};
 use tokio::sync::Barrier;
-use wire::{Frame, Sse};
+use wire::Sse;
 
 const CONNECTIONS_PER_TRANSPORT: usize = 16;
 const READ_BATCHES: usize = 8;
@@ -24,7 +24,7 @@ async fn measures_local_api_and_streaming_fanout() {
     create_session(address, SESSION).await;
 
     let connect_sse = join_all(
-        (0..CONNECTIONS_PER_TRANSPORT).map(|_| Sse::open(address, SESSION, LAUNCHER, 0, None)),
+        (0..CONNECTIONS_PER_TRANSPORT).map(|_| Sse::open(address, SESSION, LAUNCHER, None)),
     );
     let connect_ws =
         join_all((0..CONNECTIONS_PER_TRANSPORT).map(|_| wire::ws(address, SESSION, LAUNCHER, 0)));
@@ -50,18 +50,36 @@ async fn measures_local_api_and_streaming_fanout() {
     let read_sse = join_all(sse.into_iter().map(|mut stream| {
         let turn = &turn;
         let observed = &all_subscribers_observed;
-        async move { observe_turn(turn, observed, async || stream.next().await).await }
+        async move {
+            observe_turn(turn, observed, async || {
+                let frame = stream.next_for_session().await;
+                let event = if frame.kind == "message.part.delta" {
+                    "Token"
+                } else {
+                    frame.event_type().unwrap_or_default()
+                };
+                (frame.turn_id().map(str::to_owned), event.to_owned())
+            })
+            .await
+        }
     }));
-    let read_ws =
-        join_all(
-            sockets.into_iter().map(|mut socket| {
-                let turn = &turn;
-                let observed = &all_subscribers_observed;
-                async move {
-                    observe_turn(turn, observed, async || wire::ws_frame(&mut socket).await).await
-                }
-            }),
-        );
+    let read_ws = join_all(sockets.into_iter().map(|mut socket| {
+        let turn = &turn;
+        let observed = &all_subscribers_observed;
+        async move {
+            observe_turn(turn, observed, async || {
+                let frame = wire::ws_frame(&mut socket).await;
+                (
+                    frame.body["turn_id"].as_str().map(str::to_owned),
+                    frame.body["event_type"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned(),
+                )
+            })
+            .await
+        }
+    }));
     let ((), sse, ws) = tokio::join!(send, read_sse, read_ws);
     let token_delivery_ms = |&(token, _): &(Instant, Instant)| {
         token.saturating_duration_since(emitted_at).as_secs_f64() * 1000.0
@@ -107,23 +125,23 @@ async fn measure_status(address: SocketAddr) -> f64 {
 async fn observe_turn(
     turn: &str,
     observed: &Barrier,
-    mut next: impl AsyncFnMut() -> Frame,
+    mut next: impl AsyncFnMut() -> (Option<String>, String),
 ) -> (Instant, Instant) {
     let mut first_token = None;
     loop {
-        let frame = next().await;
-        if frame.body["turn_id"] != turn {
+        let (event_turn, event_type) = next().await;
+        if event_turn.as_deref() != Some(turn) {
             continue;
         }
-        match frame.body["event_type"].as_str() {
-            Some("Token") => {
+        match event_type.as_str() {
+            "Token" => {
                 assert!(first_token.replace(Instant::now()).is_none());
                 observed.wait().await;
             }
-            Some("TurnCompleted") => {
+            "TurnCompleted" => {
                 return (first_token.expect("完成前应收到 Token"), Instant::now());
             }
-            Some("TurnFailed" | "TurnCancelled") => panic!("容量夹具中的 Turn 未成功完成"),
+            "TurnFailed" | "TurnCancelled" => panic!("容量夹具中的 Turn 未成功完成"),
             _ => {}
         }
     }

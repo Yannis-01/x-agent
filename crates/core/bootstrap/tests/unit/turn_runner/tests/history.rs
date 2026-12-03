@@ -1,7 +1,7 @@
 //! 多轮输入只包含按顺序完成的同分支消息对。
 
 use super::*;
-use core_contracts::{
+use agent_runtime_contracts::{
     ProviderConfigBinding, ProviderTurnScope, TurnContextReadError, TurnContextReader,
     TurnContextRequest, TurnDispatchRequest, TurnExecutionContext, TurnProviderBinding,
     TurnProviderVerificationError, TurnProviderVerifier,

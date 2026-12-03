@@ -1,7 +1,7 @@
 use codeagent_plugin_sdk_integration::events::EventReadPlugin;
 use cordis_plugin_sdk::{PreparedPlugin, Runtime};
 use core_contracts::{VerifiedEventPage, VerifiedEventReadError, VerifiedEventReader};
-use core_services::base::EventReadService;
+use session_management_contracts::services::EventReadService;
 use std::sync::Arc;
 
 struct Reader(i64);
@@ -29,7 +29,7 @@ impl VerifiedEventReader for Reader {
 // This consumer imports only the public service and its normative port.
 mod consumer {
     use core_contracts::{VerifiedEventReadError, VerifiedEventReader};
-    use core_services::base::EventReadService;
+    use session_management_contracts::services::EventReadService;
     pub fn head(reader: &EventReadService) -> Result<Option<i64>, VerifiedEventReadError> {
         reader.event_head("s")
     }

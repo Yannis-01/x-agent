@@ -1,13 +1,13 @@
 use super::Client;
 use crate::{ClientError, sse::SseSubscription};
-use core_wire::updates::{
+use http::{Method, StatusCode};
+use serde_json::json;
+use std::time::Duration;
+use updates_and_operations_contracts::wire::{
     APPLY_FEATURE, ApplyRequest, CHECK_PATH, CHECK_VERSION_ACCESS_PATH, DOWNLOAD_PATH,
     DownloadRequest, INSTALL_PATH, InstallRequest, InstallResult, PREPARE_PATH, UpdateCheck,
     UpdateFrame, VersionAccessResponse,
 };
-use http::{Method, StatusCode};
-use serde_json::json;
-use std::time::Duration;
 
 const CHECK_TIMEOUT: Duration = Duration::from_secs(12);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(920);

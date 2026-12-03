@@ -1,7 +1,7 @@
 use crate::{Auth, Capability, Contract, RequestType, Response, Schema};
-use core_wire::requests::mcp::McpDisconnectPath;
-use core_wire::requests::mcp::McpDisconnectQuery;
-use core_wire::responses::mcp::McpDisconnectResponse200V2;
+use extension_management_contracts::requests::mcp::McpDisconnectPath;
+use extension_management_contracts::requests::mcp::McpDisconnectQuery;
+use extension_management_contracts::responses::mcp::McpDisconnectResponse200V2;
 
 pub const MCP_DISCONNECT: Contract = Contract {
     id: "mcp.disconnect",

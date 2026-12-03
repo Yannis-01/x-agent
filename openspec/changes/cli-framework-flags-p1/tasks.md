@@ -27,10 +27,10 @@
   - anchor: `crates/core/contracts/cmdline-contracts/src/registry.rs::CommandRegistry`、`crates/core/contracts/cmdline-contracts/src/command.rs::CommandGroupService`。依据 design D1-4。
 - [x] 1.8 实现 clap 解析及帮助意图。把注册声明转换为动态 Builder，生成命令 ID、位置参数、选项及输出格式。帮助意图携带当前作用范围和同批声明。完成后运行 1.6 的注册解析套件。
   - anchor: `crates/common/cli-framework/src/parser.rs::InvocationParser`。依据 design D1-3。
-- [x] 1.9 写装配、分发和输出测试并记录 RED。组在登记后失败时检查无命令副作用、等待结束和清理。正常路径记录规范化、授权、执行的先后顺序。拒绝授权或替换已授权的调用时断言后端零调用。输出用例覆盖 JSON 对象、数组、错误及 writer 在 write / flush 失败。
-  - 测试名为 `sdv_ready_gates_execution`、`sdv_failed_startup`、`sdv_normalize_then_authorize`、`sdv_authorization_abort`、`sdv_dispatch_wrapper`、`sdv_json_results`、`sdv_invalid_arguments`、`sdv_output_failures`。
+- [x] 1.9 写装配、分发和输出测试并记录 RED。组在登记后失败时检查无命令副作用、等待结束和清理。正常路径记录规范化、执行前检查、执行的先后顺序。执行前终止或替换已检查的调用时断言后端零调用。输出用例覆盖 JSON 对象、数组、错误及 writer 在 write / flush 失败。
+  - 测试名为 `sdv_ready_gates_execution`、`sdv_failed_startup`、`sdv_normalize_then_before_execute`、`sdv_before_execute_abort`、`sdv_dispatch_wrapper`、`sdv_json_results`、`sdv_invalid_arguments`、`sdv_output_failures`。
   - anchor: `crates/common/cli-framework/tests/plugin.rs`、`crates/common/cli-framework/tests/dispatch.rs`、`crates/common/cli-framework/tests/output.rs`。依据 design D1-2、D1-5、D1-6。
-- [x] 1.10 实现编排与输出。apply 发布注册表并托管任务。就绪后执行解析、规范化、重新校验、授权和分发。终端闭包绑定已授权的入口及意图。输出对象按格式写入并刷新，再提交退出请求。执行错误码以 D1-6 为准。完成后运行 1.9 的测试并验证 GREEN。
+- [x] 1.10 实现编排与输出。apply 发布注册表并托管任务。就绪后执行解析、规范化、重新校验、执行前检查和分发。终端闭包绑定已检查的入口及意图。输出对象按格式写入并刷新，再提交退出请求。执行错误码以 D1-6 为准。完成后运行 1.9 的测试并验证 GREEN。
   - anchor: `crates/common/cli-framework/src/plugin.rs::CliPlugin`、`crates/core/contracts/cmdline-contracts/src/events.rs`、`crates/common/cli-framework/src/output.rs::Output`、`crates/core/contracts/cmdline-contracts/src/command.rs::CommandResult`。依据 design D1-5、D1-6。
 
 ### Flag 命令组及产品装配

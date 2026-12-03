@@ -111,6 +111,19 @@ $message.text
 
 通过标准为 Probe `ok: true`、Turn 到达 `TurnCompleted`、消息 API 返回非空正文。Probe 失败时记录 `reason`，收到上游错误时再记录脱敏的 `error.code` 和 `error.status`。连接故障可以没有上游状态。停止和失败依同一个会话检查，避免误把别的 Turn 结果当成当前回复。
 
+要验证实时推送，在创建会话后、提交 Turn 前启动下列读取任务。看到 `server.connected` 后继续提交 Turn。完成后再次读取任务输出，按 `properties.sessionID` 匹配当前会话，检查 `message.part.delta` 拼接后的正文与持久化消息一致，并收到带持久游标的 `task.completed`。
+
+```powershell
+$stream = Start-Job -ArgumentList "$base/api/v1/event?session_id=$session", $token -ScriptBlock {
+    param($url, $testToken)
+    curl.exe --silent --no-buffer --max-time 90 -H "Authorization: Bearer $testToken" $url
+}
+Receive-Job $stream -Keep
+# 完成 Turn 后，再次执行 Receive-Job $stream -Keep。
+# 验证结束后，停止读取并移除临时任务。
+# Stop-Job $stream; Remove-Job $stream
+```
+
 要验收失败投影，用测试网关在已建立的 HTTP 200 流中发送限流错误。确认终态是 `TurnFailed`，并从其 `payload_json` 读取 `model_error`。预期 `code` 为 `rate_limited`、`status` 为实际收到的 200、`message` 为脱敏提示。事件只结束该 Turn，同一事件可经 SSE 重放。
 
 ## 3. 验证选模和接入管理
@@ -124,9 +137,15 @@ $message.text
 ## 4. 自动化复测与停止服务
 
 ```powershell
-cargo test --offline --locked -p core-services --test model_runtime
+# 在 CodeAgentContracts 的 v0.1.2 检出中运行。
+# cargo test --offline --locked -p model-access-contracts --test model_runtime
+
+# 以下命令在 Core 仓库根目录执行。
+cargo test --offline --locked -p codeagent-plugin-session-management --test storage_migrations
 cargo test --offline --locked -p codeagent-plugin-model-custom -p codeagent-plugin-model-providers -p codeagent-plugin-cac-llm
 cargo test --offline --locked -p core-bootstrap --lib --test model_catalog
+cargo test --offline --locked -p codeagent-core --test model_stream_signals -- --include-ignored
+cargo test --offline --locked -p core-sdk --test transport_contract --test loopback
 
 # 可选真实 Rust 流测试。文件须含可直读的 fixture 凭据。
 $env:CODEAGENT_TEST_MODEL_SETTINGS = "$env:USERPROFILE/.cac/settings.json"
@@ -144,6 +163,10 @@ $server.WaitForExit(15000)
 
 ## 5. 本次验收边界
 
-最终构建的 651 项离线回归全部通过。显式运行的 Rust 真网关流测试也通过。实际服务端分别使用 Chat 和 Responses 接入完成 Probe、会话 Turn 与消息回读，两次均保存了 `Hello`。两套候选 API 在这两次验证中返回一致的结果。
+显式运行的 Rust 真网关流测试通过。实际服务端分别使用 Chat 和 Responses 接入完成 Probe、会话 Turn 与消息回读，两种协议均收到 `task.completed`，SSE 增量拼接正文与持久化消息一致。两套候选 API 返回一致的结果。
 
 当前支持两个内置 HTTPS 协议档。适配器测试覆盖 SSE 与上游非流式 JSON，服务端验证以 Settings 流式 Turn 为主。Windows 管理写钥使用 DPAPI。独立可扩展的 v4 codec 注册面、完整 StopReason 与媒体投影、非 Windows AES 凭据兼容，以及生成式 Provider 管理 SDK 绑定尚未验收。
+
+上游合并后，Core 固定依赖 CodeAgentContracts `v0.1.2`。本指南验证的是持久化会话 `/turns`。上游新增的 V2 `/promptAsync` 属于另一模型装配入口。
+
+上游 SSE 迁移保留 `033–035`，选模修订迁移编号为 `036`。已经应用旧开发分支选模迁移 `033` 的测试库存在编号和校验和冲突。按第 1 节使用新的隔离数据目录，避免直接打开该旧测试库。

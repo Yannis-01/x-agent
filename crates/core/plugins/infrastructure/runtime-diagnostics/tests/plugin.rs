@@ -1,9 +1,11 @@
+use agent_runtime_contracts::recovery::RuntimeStorageFault;
+use agent_runtime_contracts::services::{
+    PrimaryStorageHealth, PrimaryStorageService, PrimaryWatchSettings,
+};
 use codeagent_plugin_runtime_diagnostics::PrimaryWatchPlugin;
 use cordis_plugin_sdk::{
     FiberState, InjectSpec, Plugin, PluginRunContext, PreparedPlugin, Runtime,
 };
-use core_contracts::recovery::RuntimeStorageFault;
-use core_services::base::{PrimaryStorageHealth, PrimaryStorageService, PrimaryWatchSettings};
 use futures_util::FutureExt;
 use std::{convert::Infallible, fs::File, io, sync::Arc, time::Duration};
 use tokio::sync::watch;

@@ -68,13 +68,13 @@ async fn event_delivery_counts_live_transports_and_releases_closed_connections()
     .await;
     assert!(created.starts_with("HTTP/1.1 201"), "{created}");
     let events = format!("/api/v1/sessions/{SESSION}/events");
+    let mut sse = start_sse(addr, &format!("/api/v1/event?session_id={SESSION}"), &reader).await;
     let queued = post(addr, &format!("/api/v1/sessions/{SESSION}/turns"), &launcher, &json!({
         "request_id":"delivery-request", "idempotency_key":"delivery-idempotency", "input":"private payload"
     })).await;
     assert!(queued.starts_with("HTTP/1.1 202"), "{queued}");
 
-    // 等待服务端实际送出事实，证明活跃连接的零积压来自有效采样。
-    let sse = start_sse(addr, &format!("{events}/stream"), &reader).await;
+    assert_sse_receives_durable_event(&mut sse).await;
     let mut native = websocket_request(addr, &format!("{events}/ws"));
     native
         .headers_mut()
@@ -150,7 +150,7 @@ async fn assert_delivery(addr: SocketAddr, headers: &str, active: [u64; 3]) {
     for (transport, count) in TRANSPORTS.into_iter().zip(active) {
         expected[transport] = json!({
             "active_connections": count,
-            "sampled_connections": count,
+            "sampled_connections": if transport == "sse" { 0 } else { count },
             "pending_durable_events": 0,
             "max_pending_durable_events": 0
         });
@@ -184,17 +184,28 @@ async fn start_sse(addr: SocketAddr, path: &str, headers: &str) -> BufReader<Tcp
         let mut line = String::new();
         socket.read_line(&mut line).await.unwrap();
         assert!(line.starts_with("HTTP/1.1 200"), "{line}");
+    })
+    .await
+    .unwrap();
+    socket
+}
+
+async fn assert_sse_receives_durable_event(socket: &mut BufReader<TcpStream>) {
+    timeout(DEADLINE, async {
+        let mut line = String::new();
         loop {
             line.clear();
             assert_ne!(socket.read_line(&mut line).await.unwrap(), 0);
-            if line.starts_with("data:") && line.contains(SESSION) {
-                break;
+            if let Some(json) = line.strip_prefix("data: ") {
+                let event: Value = serde_json::from_str(json).unwrap();
+                if event["properties"]["sessionID"] == SESSION && event["sourceID"].is_string() {
+                    break;
+                }
             }
         }
     })
     .await
     .unwrap();
-    socket
 }
 
 fn websocket_request(addr: SocketAddr, path: &str) -> Request<()> {

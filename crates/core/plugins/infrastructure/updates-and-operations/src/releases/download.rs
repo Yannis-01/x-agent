@@ -4,7 +4,6 @@ use super::backend::{ReleaseBackend, valid_url};
 use crate::release_install::{
     ArchiveFormat, InstallerKind, MAX_ARCHIVE, ReleaseSelection, verify_signature,
 };
-use core_contracts::updates::{ReleasePackage, UpdateError};
 use http_body_util::{BodyExt, Limited};
 use hyper::{body::Body, header};
 use sha2::{Digest, Sha256};
@@ -14,6 +13,7 @@ use std::{
 };
 use tempfile::{NamedTempFile, TempPath};
 use tokio::io::AsyncWriteExt;
+use updates_and_operations_contracts::updates::{ReleasePackage, UpdateError};
 use url::Url;
 
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(300);

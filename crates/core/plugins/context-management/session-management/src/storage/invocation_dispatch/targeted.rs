@@ -3,7 +3,7 @@
 use super::*;
 use crate::storage::attachment_gc::is_file_digest;
 
-pub use core_contracts::ExternalInvocationTarget;
+pub use agent_runtime_contracts::ExternalInvocationTarget;
 
 impl SqliteStore {
     pub fn record_authorized_targeted_external_invocation(

@@ -22,10 +22,10 @@ use codeagent_plugin_model_custom::provider_store::{
     ProviderMutation, ProviderPatch, ProviderRetry, StoreError,
 };
 use codeagent_plugin_model_providers::HttpsModelGateway;
-use core_contracts::{
-    CustomModelCache, ModelRouteScope,
-    settings::{Document, SettingsError, WritableSource},
+use configuration_and_feature_flags_contracts::settings::{
+    Document, SettingsError, WritableSource,
 };
+use core_contracts::{CustomModelCache, ModelRouteScope};
 use serde::Deserialize;
 use serde_json::json;
 use std::{

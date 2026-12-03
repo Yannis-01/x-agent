@@ -11,10 +11,9 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use codeagent_plugin_session_management::storage::SessionDeletionFence;
-use core_contracts::{
-    CreateSession, ModelSelectionBackend, ModelSelectionError, SessionCreateCommand,
-    SessionCreateError, SessionId,
-};
+use core_contracts::{CreateSession, SessionId};
+use model_access_contracts::{ModelSelectionBackend, ModelSelectionError};
+use session_management_contracts::{SessionCreateCommand, SessionCreateError};
 
 mod backend;
 #[cfg(test)]

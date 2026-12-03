@@ -6,7 +6,7 @@ use crate::{
 };
 use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, Service};
 use core_contracts::{CustomModelCache, CustomModelGateway};
-use core_services::base::{AdapterHandle, LlmRuntime};
+use model_access_contracts::services::{AdapterHandle, AdapterRegistration, LlmRuntime};
 use std::{
     collections::BTreeMap,
     convert::Infallible,
@@ -114,7 +114,7 @@ impl CustomModels {
 
 fn registry_entries(
     providers: &BTreeMap<String, ProviderSnapshot>,
-) -> (Vec<core_services::base::AdapterRegistration>, Vec<String>) {
+) -> (Vec<AdapterRegistration>, Vec<String>) {
     let mut registrations = Vec::new();
     let mut unlisted = Vec::new();
     for (id, provider) in providers {
