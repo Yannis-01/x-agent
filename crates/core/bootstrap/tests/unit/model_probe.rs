@@ -53,6 +53,7 @@ impl ModelAdapter for FakeUpstream {
     ) -> ModelChunkStream<'a> {
         assert!(context.model_single_shot());
         assert!(matches!(request.messages, [KernelMessage::User(_)]));
+        assert_eq!(request.remaining_tokens, 256);
         self.0.fetch_add(1, Ordering::SeqCst);
         Box::pin(futures_util::stream::iter([ModelChunk::Finish(Err(
             ErrorCategory::RateLimited.into(),

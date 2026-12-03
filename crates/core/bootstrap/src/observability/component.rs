@@ -5,7 +5,8 @@ use codeagent_plugin_agent_runtime::v1::agent_loop::{
     KernelModelProvider, KernelModelRequest, ModelFailure, ModelReply, TextProviderIdentity,
     TextToolOutcome,
 };
-use core_contracts::{CallContext, ErrorCategory};
+use core_contracts::{CallContext, ErrorCategory, ModelChunk, ModelChunkStream};
+use futures_util::StreamExt;
 use tracing::Instrument;
 
 #[derive(Clone, Copy)]
@@ -101,4 +102,35 @@ impl<P: KernelModelProvider> KernelModelProvider for ObservedProvider<'_, P> {
         }
         result
     }
+}
+
+pub(crate) fn observe_model_stream(mut stream: ModelChunkStream<'_>) -> ModelChunkStream<'_> {
+    Box::pin(async_stream::stream! {
+        let span = component_span(Component::Model);
+        let mut sample = StreamSample::new();
+        while let Some(chunk) = stream.next().instrument(span.clone()).await {
+            match &chunk {
+                ModelChunk::TextDelta { text, .. } => {
+                    if let Some(sample) = &sample {
+                        sample.observe_token(text);
+                    }
+                }
+                ModelChunk::Finish(Ok(reply)) => {
+                    span.record("outcome", "completed");
+                    if let Some(sample) = sample.take() {
+                        sample.complete(reply.usage.output_tokens);
+                    }
+                }
+                ModelChunk::Finish(Err(failure)) => {
+                    span.record("outcome", failure.category.code());
+                }
+                _ => {}
+            }
+            let finished = matches!(chunk, ModelChunk::Finish(_));
+            yield chunk;
+            if finished {
+                return;
+            }
+        }
+    })
 }

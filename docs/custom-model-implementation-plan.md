@@ -13,13 +13,13 @@
 | 事项 | 详设要求 | 当前实现与差距 |
 | --- | --- | --- |
 | 工作区作用域与代次，01 §3.1.6.6.2、02 §3.1.6.3 和 §3.1.6.5 | 宿主提供认证命名空间和可信 WorkspaceId。目录、Probe、接纳与出站共享有效接入快照。同名项目条目整条覆盖用户条目 | 启动读取进程当前目录，目录请求校验工作区可见性后仍读全局候选。Runtime 用全局 Provider ID 查表，Turn 接纳也按无作用域 ModelRef resolve。已有单 Provider 替换和准备后复核机制，需扩为作用域内的原子发布。这里是生产交付阻断项。见 [启动装配](../crates/core/bootstrap/src/service/serving.rs)、[目录与选模 HTTP](../crates/core/bootstrap/src/model_http.rs)、[接纳](../crates/core/bootstrap/src/turns/admission.rs)、CodeAgentContracts 的 `crates/model-access-contracts/src/services/model/runtime.rs`。 |
-| 调用契约，01 §3.1.6.6.1、§3.1.6.6.3、§3.1.6.6 第 4、5 节 | 可信作用域、调用目的、控制项、能力与预算，冻结路由、协议、codec、代次和重试策略。出站前领取一次发送许可 | 已有 ModelRef、PreparedCall、单次分发保护、延迟至首轮询以及 complete 聚合同一流。缺 v4 模型域契约、独立 codec/配置候选/发现注册面、按控制项物化与降级、实际发送许可。保留门 B 的 KernelModelProvider 签名和宿主工具审批。见 CodeAgentContracts 的 `crates/core-contracts/src/model.rs`、CodeAgentContracts 的 `crates/model-access-contracts/src/services/model/runtime.rs`。 |
+| 调用契约，01 §3.1.6.6.1、§3.1.6.6.3、§3.1.6.6 第 4、5 节 | 可信作用域、调用目的、控制项、能力与预算。冻结路由、协议、codec、代次和重试策略。出站前领取一次发送许可 | 已有 `ModelRef`、`PreparedCall` 和单次分发保护。推理经 `prepare_call` 准备，再调用 `PreparedCall::stream(AdapterCall)` 或 `PreparedCall::complete(AdapterCall)`。目录模式的正式 Turn 由 AgentLoop 直接调用 `prepare_call` 和 `stream`。完整 v4 注册面及控制项和发送许可仍按本计划推进。见[模型调用接入指南](model-inference-usage.md)。 |
 | 协议与传输，01 §3.1.6.6 第 4 节、02 双协议 | 核心 Transport 只处理 HTTP、字节、帧和定时器。装配层登记独立 Chat/Responses codec。接入包装器补基础地址和认证 | 当前 HTTPS Adapter 直接构造 Chat 请求与 SSE 解码，已有 SSE 分帧、边界检查、截止、取消和 Hyper 禁用取消请求自动重试。缺 Responses、通用 codec 和共享发送面。显式 NonStream 需要上游 JSON 模式。Settings HTTPS 当前传空工具列表，现有工具流用例主要覆盖解析和回环端口。见 [HTTPS](../crates/core/plugins/model-management/model-providers/src/https.rs)、[传输](../crates/core/plugins/model-management/model-providers/src/transport.rs)、[流测试](../crates/core/plugins/model-management/model-providers/tests/streaming.rs)。 |
 | 错误与终态，00 §3.1.6.3 第 2 节、01 §3.1.6.6 第 4 节 | codec 归一内部失败。流式与聚合失败通过同一投影交付稳定字符串 code、实际收到的上游 status 和脱敏 message。未收到上游响应时省略 status。原始响应与厂商码仅供授权诊断 | 开发前 ModelFailure 主要承载 category 和已核验用量，普通流截断缺专门分类，Chat `length` 走资源错误。补 200 内失败、Truncated、MaxTokens 成功终态和 413 两类语义。同步区分未准备、重复分发等调用契约错误。见 CodeAgentContracts 的 `crates/core-contracts/src/model.rs`、[现有传输状态映射](../crates/core/plugins/model-management/model-providers/src/transport.rs)。 |
-| 输入与计量，01 §3.1.6.6.7–8 | 能力以 codec 基线、接入和模型约束收窄。社区图片剥离占位。按尝试核验互斥的普通输入、缓存读写及输出，宿主和 SDK 共用结果 | 已有 Token 用量、部分缓存用量、宿主预算和 checkpoint 恢复限制。现有 Chat 用量把缓存输入表示为总输入的子集，需在门 B 兼容转换并防止重复扣量。模型域还缺能力协商、图片投影和完整 CostTracker。现有 Chat 编码 256 KiB 上限与详设文本 7 MB 不同，需核对宿主和传输限制后统一。见 [Chat 编解码](../crates/core/plugins/model-management/model-providers/src/protocol.rs)、[宿主预算](../crates/core/plugins/execution-and-scheduling/agent-runtime/src/agent_loop/execution.rs)。 |
+| 输入与计量，01 §3.1.6.6.7–8 | 能力以 codec 基线、接入和模型约束收窄。社区图片剥离占位。按尝试核验互斥的普通输入、缓存读写及输出，宿主和 SDK 共用结果 | 已有 Token 用量、部分缓存用量、宿主预算和 checkpoint 恢复限制。现有 Chat 用量把缓存输入表示为总输入的子集，需在将推理终态映射到内核时防止重复扣量。模型域还缺能力协商、图片投影和完整 CostTracker。现有 Chat 编码 256 KiB 上限与详设文本 7 MB 不同，需核对宿主和传输限制后统一。见 [Chat 编解码](../crates/core/plugins/model-management/model-providers/src/protocol.rs)、[宿主预算](../crates/core/plugins/execution-and-scheduling/agent-runtime/src/v1/agent_loop/execution.rs)。 |
 | 自定义接入，02 | 来源可见、凭据加密优先和环境回退、旧格式可调用但只读且不进候选。停用保留候选，选中本地拒绝 | 当前仅装配完整、启用、明文凭据的 HTTPS Chat 接入。旧格式仅解析，停用和未支持协议被跳过，配置错误的完整接入可能中止整次启动。Volcano 显式入口已有 24h SQLite 发现缓存、旧缓存导入、单飞和故障降级，Settings 静态接入没有复用。见 [Settings](../crates/core/plugins/model-management/model-custom/src/settings.rs)、[发现](../crates/core/plugins/model-management/model-custom/src/discovery.rs)。 |
 | 选择与接纳，05 | 单次覆盖、逻辑与物理目标及来源、保存选择的版本复核、显式恢复默认、角色和别名、真实切换的事务事件 | 已有固定选模、个人默认、新会话初始化、旧 Turn 稳定绑定和重启恢复。原 Turn 接纳能在路由解析前回放幂等回执，目前请求与持久绑定缺可选 model 覆盖和版本化选择证据。现有会话选择只支持 fixed，没有详设的 default 语义和事务内 ModelSwitched。见 [选择插件](../crates/core/plugins/model-management/model-selection/src/plugin.rs)、[接纳事务](../crates/core/plugins/context-management/session-management/src/storage/admission/contract.rs)、[宿主回归](../crates/core/bootstrap/tests/model_catalog.rs)。 |
-| 社区重试，09 | 默认 SingleShot，显式带界策略。内部尝试使用同一绑定，重放查看可见输出、工具副作用及父预算 | 当前没有 PreparedCall 内模型尝试重试。宿主 checkpoint 文本恢复预算已有独立实现，继续复用其绝对时限与保守扣量语义。旧 SDK 投影用例已有，当前投影可能在内部 BlockStart 发布 message_start，重试前需对齐首个可交付内容批次。现有 Token 信号也需补逻辑请求与物理尝试标识。见 [旧 SDK 投影](../crates/core/plugins/model-management/cac-llm/src/legacy_stream_projection.rs)、[Token 信号](../crates/core/bootstrap/src/events/transient.rs)、[宿主恢复预算](../crates/core/plugins/execution-and-scheduling/agent-runtime/src/agent_loop/execution/retry_budget.rs)。 |
+| 社区重试，09 | 默认 SingleShot，显式带界策略。内部尝试使用同一绑定，重放查看可见输出、工具副作用及父预算 | 当前没有 PreparedCall 内模型尝试重试。宿主 checkpoint 文本恢复预算已有独立实现，继续复用其绝对时限与保守扣量语义。旧 SDK 投影用例已有，当前投影可能在内部 BlockStart 发布 message_start，重试前需对齐首个可交付内容批次。现有 Token 信号也需补逻辑请求与物理尝试标识。见 [旧 SDK 投影](../crates/core/plugins/model-management/cac-llm/src/legacy_stream_projection.rs)、[Token 信号](../crates/core/bootstrap/src/events/transient.rs)、[宿主恢复预算](../crates/core/plugins/execution-and-scheduling/agent-runtime/src/v1/agent_loop/execution/retry_budget.rs)。 |
 | 管理与 SDK 入口，01/02/05 | `GET /api/v1/models` 与 `/api/v1/model-providers` 管理及 Probe，保持既有 v2 目录兼容 | 活动目录入口是 `GET /api/v2/config/providers`。已有回环凭据运维探测属于另一入口。需要接通按作用域读取和管理的宿主路由，以实际注册和请求通过为验收依据。见 [路由注册](../crates/core/bootstrap/src/lib.rs)、[凭据运维](../crates/core/bootstrap/src/service/model_credentials.rs)。 |
 
 ## 开发顺序与验收
@@ -32,15 +32,15 @@
 
 ### P0.2 迁移 Chat，打通 v4 分发
 
-- 扩展模型域内部 CallConfig、AdapterCall、CallPurpose、ModelCapabilities、ProtocolFeatures、AttemptFailure、CallFailure 和 v4 版本。通过既有门 B 转换。冻结 codec、接入和请求控制，保留系统提示逐次构建。加入独立 codec 注册与发送许可。
+- 扩展模型域内部 CallConfig、AdapterCall、CallPurpose、ModelCapabilities、ProtocolFeatures、AttemptFailure、CallFailure 和 v4 版本。冻结 codec、接入和请求控制，保留系统提示逐次构建。加入独立 codec 注册与发送许可。AgentLoop 将正式 Turn 的输入转换为 `AdapterCall`，通过同一运行时准备并读取模型流。
 - 将 Chat 编解码迁到协议库，由装配层登记。核心共用 Transport、连接池、请求约束、SSE 分帧与传输定时器。分别覆盖连接、首个有效内容、流空闲、绝对截止，心跳或用量不能结束首内容计时。保留一份终态和一份用量结算。
-- 验收录制样本覆盖 SSE 和真正的 NonStream JSON。确认缺 codec、能力冲突、过期、重复分发与首次轮询前撤销的出站数。确认可选控制项逐项报告降级。分别验证 `stream`、`complete` 和门 B。普通限流及 HTTP 200 内嵌限流均归一为 `rate_limited`，保留各自收到的上游状态。区分 `context_window_exceeded` 与 `request_payload_too_large`、输出上限与异常断流、主动取消与网络失败。未收到上游状态时省略该字段。
-- 保留已通过的 Settings Chat 真网关 Turn 与旧 SDK 流回归。构造 Chat 工具定义、授权函数调用、工具回传与最终正文的实际 HTTP 样本。将协议的多工具块支持与现有门 B 单动作约束分开验收，禁止将未完成工具交给执行器。
+- 验收录制样本覆盖 SSE 和真正的 NonStream JSON。确认缺 codec、能力冲突、过期、重复分发与首次轮询前撤销的出站数。确认可选控制项逐项报告降级。在 `prepare_call` 后分别验证 `stream` 和 `complete`，并用正式 Turn 回归验证 AgentLoop 消费流。普通限流及 HTTP 200 内嵌限流均归一为 `rate_limited`，保留各自收到的上游状态。区分 `context_window_exceeded` 与 `request_payload_too_large`、输出上限与异常断流、主动取消与网络失败。未收到上游状态时省略该字段。
+- 保留已通过的 Settings Chat 真网关 Turn 与旧 SDK 流回归。构造 Chat 工具定义、授权函数调用、工具回传与最终正文的实际 HTTP 样本。分别验收协议的多工具块支持和内核单动作约束。执行器接收成功终态中的工具动作。
 
 ### P0.3 接入 Responses 与社区输入输出基线
 
 - 每条接入固定一份协议和传输包装器。对同一 API 前缀分别验证 `chat/completions` 与 `responses`。Responses 覆盖 instructions、工具定义及结果、按 output/item/content 索引组装、`call_id` 回传、终态快照去重、模型输出上限、SSE/JSON 等价与失效终态。跨轮状态由宿主管理。同 codec 透传允许回传的推理项。
-- 同步完成每条配置的模型能力与降级校验、文本入口的输出和上下文约束、互斥用量和门 B 兼容映射。真实 HTTPS 双协议 Turn 分别验收，Responses 使用独立可用接入。图片进入对外入口前，先验收社区投影占位。完整图片处理和细粒度费用归属在后续阶段扩展。
+- 同步完成每条配置的模型能力与降级校验、文本入口的输出和上下文约束、互斥用量和推理终态到内核动作的映射。真实 HTTPS 双协议 Turn 分别验收，Responses 使用独立可用接入。图片进入对外入口前，先验收社区投影占位。完整图片处理和细粒度费用归属在后续阶段扩展。
 
 ### P1 社区生命周期、选择与重试
 
