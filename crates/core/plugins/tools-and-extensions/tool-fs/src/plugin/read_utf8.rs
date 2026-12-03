@@ -3,10 +3,10 @@ use super::file_registration::FileRegistration;
 use crate::{ReadUtf8Options, kia_files::KiaFileInterceptor, read_utf8};
 use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, ResourceError};
 use fs_contracts::FileSystemService;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use tool_execution_contracts::{
     ScopeKey, ToolCapability, ToolCatalog, ToolInputRewriteRegistration, ToolPolicyId,
-    ToolRegistrationOptions, ToolRuntimeError, ToolRuntimeService,
+    ToolRegistrationOptions, ToolRegistrationReference, ToolRuntimeError, ToolRuntimeService,
 };
 
 #[derive(Clone)]
@@ -21,6 +21,9 @@ pub struct ReadUtf8Config {
     /// The composition root installs the matching before policy and passes its
     /// exact policy identity here.
     pub required_before: ToolPolicyId,
+    /// Filled by the adapter once the definition registration receipt exists,
+    /// so the before policy can match this exact registration instead of a name.
+    pub registration_ref: Arc<OnceLock<ToolRegistrationReference>>,
     pub kia: Arc<dyn KiaFileInterceptor>,
 }
 pub struct ReadUtf8Plugin;
@@ -67,6 +70,7 @@ impl Plugin for ReadUtf8Plugin {
             config.required_before.clone(),
         )?;
         let receipt = runtime.register(&config.scope, definition, config.registration.clone())?;
+        let _ = config.registration_ref.set(receipt.reference());
         let owned = FileRegistration::new(runtime, receipt);
         context
             .defer("read-utf8-registration", move || async move {

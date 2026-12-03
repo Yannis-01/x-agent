@@ -3,6 +3,7 @@ mod fixture;
 use codeagent_plugin_tool_fs::*;
 use fixture::*;
 use serde_json::json;
+use std::sync::{Arc, OnceLock};
 use tool_execution_contracts::*;
 
 async fn mount_read(
@@ -14,9 +15,14 @@ async fn mount_read(
         .await;
     let kia = f.kia.clone();
     let before_options = options.clone();
+    let registration_ref = Arc::new(OnceLock::new());
+    let before_ref = registration_ref.clone();
     let before = f
-        .install_before(ToolPolicyId::new(), move |owner| {
-            read_utf8_before(before_options.clone(), kia.clone(), owner)
+        .install_before(ToolPolicyId::new(), {
+            move |owner| {
+                let registration_ref = before_ref.clone();
+                read_utf8_before(before_options.clone(), kia.clone(), owner, registration_ref)
+            }
         })
         .await;
     ReadUtf8Config {
@@ -26,6 +32,7 @@ async fn mount_read(
         options,
         required_rewrite: rewrite,
         required_before: before.id().clone(),
+        registration_ref,
         kia: f.kia.clone(),
     }
 }

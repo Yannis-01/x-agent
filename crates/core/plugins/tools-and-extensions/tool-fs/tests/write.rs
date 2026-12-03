@@ -3,16 +3,21 @@ mod fixture;
 use codeagent_plugin_tool_fs::*;
 use fixture::*;
 use serde_json::json;
-use std::sync::atomic::Ordering;
+use std::sync::{Arc, OnceLock, atomic::Ordering};
 use tool_execution_contracts::*;
 
 async fn mount_write(f: &Fixture, options: WriteOptions) -> WriteConfig {
     let rewrite = f.install_rewriter(write_rewriter(options.clone())).await;
     let kia = f.kia.clone();
     let before_options = options.clone();
+    let registration_ref = Arc::new(OnceLock::new());
+    let before_ref = registration_ref.clone();
     let before = f
-        .install_before(ToolPolicyId::new(), move |owner| {
-            write_before(before_options.clone(), kia.clone(), owner)
+        .install_before(ToolPolicyId::new(), {
+            move |owner| {
+                let registration_ref = before_ref.clone();
+                write_before(before_options.clone(), kia.clone(), owner, registration_ref)
+            }
         })
         .await;
     WriteConfig {
@@ -22,6 +27,7 @@ async fn mount_write(f: &Fixture, options: WriteOptions) -> WriteConfig {
         options,
         required_rewrite: rewrite,
         required_before: before.id().clone(),
+        registration_ref,
         kia: f.kia.clone(),
     }
 }
@@ -207,5 +213,28 @@ async fn write_content_over_limit_is_rejected() {
         invocation.outcome(),
         Err(ToolRuntimeError::InvalidInput { .. })
     ));
+    f.close().await;
+}
+
+#[tokio::test]
+async fn overwrite_refuses_when_the_version_changes_before_publication() {
+    let f = Fixture::new().await;
+    let path = f.main.join("stale.txt");
+    f.fs.insert(&path, "original");
+    let _owner = f
+        .context
+        .plugin(WritePlugin, mount_write(&f, options(&f)).await)
+        .await
+        .unwrap();
+    f.fs.bump_before_replace();
+    let invocation = f
+        .invoke(call(
+            WRITE_TOOL_NAME,
+            json!({"file_path": path, "content": "replacement", "overwrite": true}),
+        ))
+        .await;
+    let out = result(&invocation);
+    assert!(out.is_error, "{:?}", out.content);
+    assert_eq!(text_of(&f, "stale.txt"), "original");
     f.close().await;
 }

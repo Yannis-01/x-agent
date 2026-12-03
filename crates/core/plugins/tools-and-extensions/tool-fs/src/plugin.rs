@@ -14,10 +14,10 @@ pub use write::{WriteConfig, WritePlugin, WritePluginError};
 
 use crate::{ReadUtf8Options, WriteOptions, kia_files::KiaFileInterceptor};
 use cordis_plugin_sdk::GenerationCancellation;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use tool_execution_contracts::{
     PreToolDecision, ToolBeforeEvaluator, ToolBeforeFuture, ToolInputRewriteInput,
-    ToolInputRewriter, ToolPolicyInput,
+    ToolInputRewriter, ToolPolicyInput, ToolRegistrationReference,
 };
 
 /// Frozen effective Read value for one bound definition. The composition root
@@ -69,8 +69,9 @@ pub fn read_utf8_before(
     options: ReadUtf8Options,
     kia: Arc<dyn KiaFileInterceptor>,
     owner: GenerationCancellation,
+    registration: Arc<OnceLock<ToolRegistrationReference>>,
 ) -> ToolBeforeEvaluator {
-    before_evaluator(crate::READ_TOOL_NAME, move |input| {
+    before_evaluator(registration, move |input| {
         let (options, kia, owner) = (options.clone(), kia.clone(), owner.clone());
         Box::pin(async move { crate::read_utf8::preflight(&options, &kia, owner, input).await })
     })
@@ -81,8 +82,9 @@ pub fn write_before(
     options: WriteOptions,
     kia: Arc<dyn KiaFileInterceptor>,
     owner: GenerationCancellation,
+    registration: Arc<OnceLock<ToolRegistrationReference>>,
 ) -> ToolBeforeEvaluator {
-    before_evaluator(crate::WRITE_TOOL_NAME, move |input| {
+    before_evaluator(registration, move |input| {
         let (options, kia, owner) = (options.clone(), kia.clone(), owner.clone());
         Box::pin(async move { crate::write::preflight(&options, &kia, owner, input).await })
     })
@@ -93,8 +95,9 @@ pub fn edit_before(
     options: WriteOptions,
     kia: Arc<dyn KiaFileInterceptor>,
     owner: GenerationCancellation,
+    registration: Arc<OnceLock<ToolRegistrationReference>>,
 ) -> ToolBeforeEvaluator {
-    before_evaluator(crate::EDIT_TOOL_NAME, move |input| {
+    before_evaluator(registration, move |input| {
         let (options, kia, owner) = (options.clone(), kia.clone(), owner.clone());
         Box::pin(async move { crate::edit::preflight(&options, &kia, owner, input).await })
     })
@@ -103,14 +106,19 @@ pub fn edit_before(
 type Preflight = Arc<dyn Fn(Arc<ToolPolicyInput>) -> ToolBeforeFuture + Send + Sync>;
 
 fn before_evaluator(
-    tool: &'static str,
+    registration: Arc<OnceLock<ToolRegistrationReference>>,
     preflight: impl Fn(Arc<ToolPolicyInput>) -> ToolBeforeFuture + Send + Sync + 'static,
 ) -> ToolBeforeEvaluator {
     let preflight: Preflight = Arc::new(preflight);
     Arc::new(move |input: Arc<ToolPolicyInput>| {
         let preflight = preflight.clone();
+        let registration = registration.clone();
         Box::pin(async move {
-            if input.call().name.as_str() != tool {
+            // The definition is not registered yet, so no call can target it.
+            let Some(expected) = registration.get() else {
+                return Ok(PreToolDecision::Allow);
+            };
+            if input.registration().reference() != expected {
                 return Ok(PreToolDecision::Allow);
             }
             preflight(input).await

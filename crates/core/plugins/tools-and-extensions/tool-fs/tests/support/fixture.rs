@@ -85,6 +85,9 @@ pub struct MemoryFs {
     pub reads: AtomicUsize,
     pub writes: AtomicUsize,
     pub fail_read_with: Mutex<Option<FsErrorCode>>,
+    /// Test hook: mutate the stored version right before a ReplaceIfVersion
+    /// compare, simulating an external write inside the read-to-publish window.
+    pub bump_before_replace: Mutex<bool>,
 }
 impl MemoryFs {
     pub fn new() -> Self {
@@ -100,6 +103,9 @@ impl MemoryFs {
             .get(path)
             .map(|(text, _)| text.clone())
             .unwrap_or_default()
+    }
+    pub fn bump_before_replace(&self) {
+        *self.bump_before_replace.lock().unwrap() = true;
     }
     pub fn insert(&self, path: impl Into<PathBuf>, text: &str) {
         let version = FsVersion::new(self.next_version.fetch_add(1, Ordering::SeqCst).to_string());
@@ -210,6 +216,14 @@ impl FileStore for MemoryFs {
             }
             let mut files = self.files.lock().unwrap();
             let key = self.key(target.key().as_path());
+            if *self.bump_before_replace.lock().unwrap() {
+                *self.bump_before_replace.lock().unwrap() = false;
+                if let Some((_, version)) = files.get_mut(&key) {
+                    *version = FsVersion::new(
+                        self.next_version.fetch_add(1, Ordering::SeqCst).to_string(),
+                    );
+                }
+            }
             let existing = files.get(&key).map(|(_, v)| v.clone());
             match (&intent, existing.clone()) {
                 (FsWriteIntent::CreateIfAbsent, Some(_)) => {

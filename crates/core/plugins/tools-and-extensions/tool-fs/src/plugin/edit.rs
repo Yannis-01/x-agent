@@ -3,10 +3,10 @@ use super::file_registration::FileRegistration;
 use crate::{WriteOptions, edit, kia_files::KiaFileInterceptor};
 use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, ResourceError};
 use fs_contracts::FileSystemService;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use tool_execution_contracts::{
     ScopeKey, ToolCapability, ToolCatalog, ToolInputRewriteRegistration, ToolPolicyId,
-    ToolRegistrationOptions, ToolRuntimeError, ToolRuntimeService,
+    ToolRegistrationOptions, ToolRegistrationReference, ToolRuntimeError, ToolRuntimeService,
 };
 
 #[derive(Clone)]
@@ -17,6 +17,9 @@ pub struct EditConfig {
     pub options: WriteOptions,
     pub required_rewrite: ToolInputRewriteRegistration,
     pub required_before: ToolPolicyId,
+    /// Filled by the adapter once the definition registration receipt exists,
+    /// so the before policy can match this exact registration instead of a name.
+    pub registration_ref: Arc<OnceLock<ToolRegistrationReference>>,
     pub kia: Arc<dyn KiaFileInterceptor>,
 }
 /// Registers Edit with its required exact rewriter, before policy and guard.
@@ -66,6 +69,7 @@ impl Plugin for EditPlugin {
             config.required_before.clone(),
         )?;
         let receipt = runtime.register(&config.scope, definition, config.registration.clone())?;
+        let _ = config.registration_ref.set(receipt.reference());
         let owned = FileRegistration::new(runtime, receipt);
         context
             .defer(

@@ -3,7 +3,7 @@ mod fixture;
 use codeagent_plugin_tool_fs::*;
 use fixture::*;
 use serde_json::json;
-use std::sync::atomic::Ordering;
+use std::sync::{Arc, OnceLock, atomic::Ordering};
 use tool_execution_contracts::*;
 
 async fn mount_edit(f: &Fixture) -> EditConfig {
@@ -14,9 +14,14 @@ async fn mount_edit(f: &Fixture) -> EditConfig {
     let rewrite = f.install_rewriter(edit_rewriter(options.clone())).await;
     let kia = f.kia.clone();
     let before_options = options.clone();
+    let registration_ref = Arc::new(OnceLock::new());
+    let before_ref = registration_ref.clone();
     let before = f
-        .install_before(ToolPolicyId::new(), move |owner| {
-            edit_before(before_options.clone(), kia.clone(), owner)
+        .install_before(ToolPolicyId::new(), {
+            move |owner| {
+                let registration_ref = before_ref.clone();
+                edit_before(before_options.clone(), kia.clone(), owner, registration_ref)
+            }
         })
         .await;
     EditConfig {
@@ -26,6 +31,7 @@ async fn mount_edit(f: &Fixture) -> EditConfig {
         options,
         required_rewrite: rewrite,
         required_before: before.id().clone(),
+        registration_ref,
         kia: f.kia.clone(),
     }
 }
@@ -150,5 +156,24 @@ async fn edit_rejects_invalid_shape_before_fs() {
         );
     }
     assert_eq!(f.fs.writes.load(Ordering::SeqCst), 0);
+    f.close().await;
+}
+
+#[tokio::test]
+async fn edit_refuses_when_the_version_changes_before_publication() {
+    let f = Fixture::new().await;
+    f.fs.insert(f.main.join("text.txt"), "alpha beta");
+    let _owner = f
+        .context
+        .plugin(EditPlugin, mount_edit(&f).await)
+        .await
+        .unwrap();
+    f.fs.bump_before_replace();
+    let invocation = f
+        .invoke(call(EDIT_TOOL_NAME, args(&f, "beta", "gamma")))
+        .await;
+    let out = result(&invocation);
+    assert!(out.is_error, "{:?}", out.content);
+    assert_eq!(f.fs.text(&f.main.join("text.txt")), "alpha beta");
     f.close().await;
 }
