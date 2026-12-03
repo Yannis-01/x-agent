@@ -83,11 +83,6 @@ impl Assessment {
         owner: &GenerationCancellation,
     ) -> Result<PreToolDecision, CallbackError> {
         self.check_request(request)?;
-        if let Ok(mut state) = self.state.lock()
-            && !state.evaluated.contains(id)
-        {
-            state.evaluated.push(id.clone());
-        }
         let attempt =
             AssertUnwindSafe(async { evaluator(self.input.clone()).await }).catch_unwind();
         let result = tokio::select! {
@@ -96,7 +91,13 @@ impl Assessment {
             _ = self.cancelled() => Err(ToolRuntimeError::Unavailable),
             result = attempt => result.unwrap_or(Err(ToolRuntimeError::Unavailable)),
         };
-        result.map_err(|_| CallbackError::new("before evaluator failed"))
+        let decision = result.map_err(|_| CallbackError::new("before evaluator failed"))?;
+        if let Ok(mut state) = self.state.lock()
+            && !state.evaluated.contains(id)
+        {
+            state.evaluated.push(id.clone());
+        }
+        Ok(decision)
     }
     /// Policies the definition requires but the waterfall never executed.
     pub(crate) fn missing_required(&self, required: &[ToolPolicyId]) -> Vec<ToolPolicyId> {
@@ -221,7 +222,7 @@ impl Drop for CancelAssessment {
 
 /// A restrictive join: no listener's return can erase a Deny or Ask recorded
 /// by another.
-pub(super) fn restrict(current: PreToolDecision, next: PreToolDecision) -> PreToolDecision {
+pub(crate) fn restrict(current: PreToolDecision, next: PreToolDecision) -> PreToolDecision {
     match (current, next) {
         (PreToolDecision::Ask { reason: left }, PreToolDecision::Ask { reason: right }) => {
             PreToolDecision::Ask {

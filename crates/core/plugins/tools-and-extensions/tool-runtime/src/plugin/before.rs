@@ -68,17 +68,23 @@ async fn install(
         context.cancellation(),
     );
     context.on(Listener::<ToolBeforeEvent>::around(
-        move |_, request, _next| {
+        move |_, request, next| {
             let (id, evaluator, owner) = (id.clone(), evaluator.clone(), owner.clone());
             Box::pin(async move {
                 let assessment = request
                     .binding::<Arc<Assessment>>()
                     .ok_or_else(|| CallbackError::new("missing invocation assessment"))?;
-                assessment
+                let own = assessment
                     .evaluate(&request, &id, &evaluator, &owner)
-                    .await
+                    .await?;
+                let downstream = next.run(request).await?;
+                Ok(crate::runtime::before::restrict(own, downstream))
             })
         },
     ))?;
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/plugin/before.rs"]
+mod tests;
