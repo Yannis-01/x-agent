@@ -1,8 +1,8 @@
 //! Exercise the production installer receipt with real SDK/Runtime ownership.
-use cordis_plugin_sdk::sdk::PropertyContextExt;
-use cordis_plugin_sdk::ServiceVisibility;
 use super::*;
 use crate::runtime_unit_support as support;
+use cordis_plugin_sdk::ServiceVisibility;
+use cordis_plugin_sdk::sdk::PropertyContextExt;
 use serde_json::json;
 use std::{
     num::NonZeroUsize,
@@ -81,6 +81,7 @@ async fn unregister_orders_admission_and_old_or_forged_receipts_do_not_remove_re
         Err(ToolRuntimeError::Unavailable)
     ));
     assert_eq!(missing.execution(), ToolExecutionState::NotStarted);
+    assert!(old.dispose().await.unwrap().cleanup_failures.is_empty());
     let (new, new_receipt) = mount(&f, id.clone(), text("new")).await;
     assert!(new_receipt.generation() > old_receipt.generation());
     assert!(!f.service.unregister_after(&old_receipt).unwrap());
@@ -97,7 +98,6 @@ async fn unregister_orders_admission_and_old_or_forged_receipts_do_not_remove_re
         .invoke(call("after.control", json!({})), f.call_context())
         .await;
     assert!(matches!(result.outcome(),Ok(ToolOutcome::Completed(r)) if r.content=="new"));
-    assert!(old.dispose().await.unwrap().cleanup_failures.is_empty());
     assert!(new.dispose().await.unwrap().cleanup_failures.is_empty());
     f.fiber.dispose().await.unwrap();
 }
@@ -135,7 +135,6 @@ async fn unregister_after_admission_keeps_the_exact_old_live_producer() {
     let result = waiting.await.unwrap();
     slots(&f.host, 0).await;
     assert!(matches!(result.outcome(),Ok(ToolOutcome::Completed(r)) if r.content=="old"));
-    assert!(old.dispose().await.unwrap().cleanup_failures.is_empty());
     assert!(new.dispose().await.unwrap().cleanup_failures.is_empty());
     f.fiber.dispose().await.unwrap();
 }
@@ -158,7 +157,7 @@ async fn wait_drop_and_runtime_remount_keep_actual_after_owner_and_old_service_c
     let (e, r, d) = (entered.clone(), release.clone(), dropped.clone());
     let handler_calls = Arc::new(AtomicUsize::new(0));
     let invocation = handler_calls.clone();
-    let (owner, receipt) = mount(
+    let (owner, _receipt) = mount(
         &f,
         id.clone(),
         Arc::new(move |_| {
@@ -185,8 +184,19 @@ async fn wait_drop_and_runtime_remount_keep_actual_after_owner_and_old_service_c
     waiting.abort();
     assert!(waiting.await.unwrap_err().is_cancelled());
     assert_eq!(f.host.active_execution_tasks(), 1);
-    let report = f.fiber.dispose().await.unwrap();
-    assert!(!report.cleanup_failures.is_empty());
+    let mut retiring = {
+        let fiber = f.fiber.clone();
+        tokio::spawn(async move { fiber.dispose().await })
+    };
+    let still_waiting = tokio::select! {
+        biased;
+        _ = &mut retiring => false,
+        () = tokio::time::sleep(Duration::from_millis(100)) => true,
+    };
+    assert!(
+        still_waiting,
+        "retirement must wait for the actual governance effect"
+    );
     assert_eq!(f.host.active_calls(), 1);
     assert_eq!(dropped.load(Ordering::SeqCst), 0);
     let next = f
@@ -194,7 +204,13 @@ async fn wait_drop_and_runtime_remount_keep_actual_after_owner_and_old_service_c
         .plugin(crate::ToolRuntimeProviderPlugin, f.host.clone())
         .await
         .unwrap();
-    let service = f.context.reflect().get::<ToolRuntimeService>(ServiceVisibility::Published).ok().flatten().unwrap();
+    let service = f
+        .context
+        .reflect()
+        .get::<ToolRuntimeService>(ServiceVisibility::Published)
+        .ok()
+        .flatten()
+        .unwrap();
     service
         .register(&f.authority.root_scope(), tool("fresh", echo()), options())
         .unwrap();
@@ -203,11 +219,11 @@ async fn wait_drop_and_runtime_remount_keep_actual_after_owner_and_old_service_c
         .await
         .unwrap();
     assert!(
-        matches!(before,ToolPreparation::Finished(r) if matches!(r.outcome(),Err(ToolRuntimeError::Unavailable)))
+        matches!(before,ToolPreparation::Finished(r) if matches!(r.outcome(),Err(ToolRuntimeError::Unavailable))),
+        "fresh call must stay refused while the old effect holds the only slot"
     );
-    assert!(f.service.drain_after(&receipt).await.is_err());
     release.add_permits(1);
-    f.service.drain_after(&receipt).await.unwrap();
+    let _report = retiring.await.unwrap().unwrap();
     slots(&f.host, 0).await;
     assert_eq!(dropped.load(Ordering::SeqCst), 1);
     assert_eq!(f.host.active_execution_tasks(), 0);

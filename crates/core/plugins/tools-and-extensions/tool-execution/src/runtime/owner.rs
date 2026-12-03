@@ -1,7 +1,6 @@
 //! Finite ownership for actual callbacks, shared across provider remounts.
-use core_contracts::{CancellationToken};
-use observability_service_contracts::{RecordedNotificationRejection};
-use tool_execution_contracts::{ToolAfterRegistration, ToolAuthorityVerifier, ToolExecutionRegistration, ToolPolicyId, ToolRegistration, ToolRuntimeError};
+use core_contracts::CancellationToken;
+use observability_service_contracts::RecordedNotificationRejection;
 use std::{
     collections::BTreeMap,
     num::NonZeroUsize,
@@ -12,6 +11,10 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::{runtime::Handle, sync::Notify};
+use tool_execution_contracts::{
+    ToolAfterRegistration, ToolAuthorityVerifier, ToolExecutionRegistration, ToolPolicyId,
+    ToolRegistration, ToolRuntimeError,
+};
 
 /// Generic mechanism limits. No product modes or tool-specific thresholds.
 #[derive(Clone, Debug)]
@@ -162,6 +165,8 @@ impl RegistrationAdmission<'_> {
 pub(super) enum EffectRegistration {
     Execution(ToolExecutionRegistration),
     After(ToolAfterRegistration),
+    /// One public around/delegate callback with no registered producer.
+    Callback(Arc<()>),
 }
 struct ExecutionTask {
     generation: Arc<()>,
@@ -442,7 +447,9 @@ impl HostInner {
         &self,
         registration: &ToolRegistration,
     ) -> Result<(), ToolRuntimeError> {
-        let observation = self.diagnostics.root(observability_service_contracts::OperationKind::Drain);
+        let observation = self
+            .diagnostics
+            .root(observability_service_contracts::OperationKind::Drain);
         self.snapshot_into(&observation);
         let result = async {
             let wait = async {
@@ -498,6 +505,18 @@ impl HostInner {
             generation,
             owner,
             EffectRegistration::Execution(registration),
+        )
+    }
+    /// A public around/delegate callback reserves capacity by identity only.
+    pub(super) fn reserve_callback(
+        self: &Arc<Self>,
+        generation: Arc<()>,
+        owner: Arc<()>,
+    ) -> Result<ExecutionPermit, ToolRuntimeError> {
+        self.reserve_effect(
+            generation,
+            owner,
+            EffectRegistration::Callback(Arc::new(())),
         )
     }
     pub(super) fn reserve_after(
@@ -575,7 +594,9 @@ impl HostInner {
         &self,
         registration: &EffectRegistration,
     ) -> Result<(), ToolRuntimeError> {
-        let observation = self.diagnostics.root(observability_service_contracts::OperationKind::Drain);
+        let observation = self
+            .diagnostics
+            .root(observability_service_contracts::OperationKind::Drain);
         self.snapshot_into(&observation);
         let result = async {
             let wait = async {
@@ -619,7 +640,9 @@ impl HostInner {
         &self,
         generation: &Arc<()>,
     ) -> Result<(), ToolRuntimeError> {
-        let observation = self.diagnostics.root(observability_service_contracts::OperationKind::Drain);
+        let observation = self
+            .diagnostics
+            .root(observability_service_contracts::OperationKind::Drain);
         self.snapshot_into(&observation);
         let result = async {
             self.cancel_generation(generation);
