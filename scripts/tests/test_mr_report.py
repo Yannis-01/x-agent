@@ -49,6 +49,35 @@ class MrQualityReport(unittest.TestCase):
         self.assertNotIn("<details open", details)
         return table, details
 
+    def test_wiki_uses_confirmed_stock_and_keeps_all_locations(self):
+        self.gate.update(status="partial", uncompared_steps=[{"step": "clippy", "reason": "partial"}],
+                         existing_findings=[dict(issue("same"), line=n) for n in range(1, 2001)],
+                         added_findings=[issue("new")], resolved_findings=[issue("fixed")],
+                         unclassified_findings=[issue("unknown")])
+        self.metric_comp["existing_findings"] = [issue("metric stock")]
+        self.render()
+        wiki = self.path / "wiki-input.md"
+        report.render(self.path, 1, 5, wiki_path=wiki, expected_base="a" * 40)
+        result = wiki.read_text(encoding="utf-8")
+        self.assertIn("BotGate · Clippy · 2000 项", result)
+        self.assertIn("1998, 1999, 2000", result)
+        self.assertIn("BotMetric · 1 项", result)
+        for token in ("new", "fixed", "unknown"):
+            self.assertNotIn(token, result)
+        report.render(self.path, 1, 5, wiki_path=wiki, expected_base="b" * 40)
+        self.assertEqual(wiki.read_bytes(), b"")
+
+    def test_wiki_skips_empty_or_unconfirmed_comparisons(self):
+        wiki = self.path / "wiki-input.md"
+        self.render()
+        report.render(self.path, 1, 5, wiki_path=wiki, expected_base="a" * 40)
+        self.assertEqual(wiki.read_bytes(), b"")
+        self.metric_comp["existing_findings"] = [issue("wrong baseline")]
+        self.metric_comp["base_sha"] = "b" * 40
+        self.render()
+        report.render(self.path, 1, 5, wiki_path=wiki, expected_base="a" * 40)
+        self.assertEqual(wiki.read_bytes(), b"")
+
     def test_four_combinations_use_only_new_issues_for_color(self):
         for new, stock in ((0, 0), (0, 1), (1, 0), (1, 1)):
             with self.subTest(new=new, stock=stock):

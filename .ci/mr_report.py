@@ -205,7 +205,42 @@ def incomplete_details(check):
         yield from finding_lines([(check, check.unknown)])
 
 
-def render(directory, gate_rc, gate_duration, warning=""):
+def wiki_stock(checks):
+    """Group repeated diagnostics without dropping locations or limiting the Wiki to the PR comment budget."""
+    parts = []
+    for check in checks:
+        if not check.stock:
+            continue
+        groups = defaultdict(lambda: defaultdict(list))
+        for row in check.stock:
+            loc = row.get("location") or {}
+            path = row.get("path") or row.get("file") or "项目级"
+            path = str(path).removeprefix(Path.cwd().as_posix() + "/")
+            rule = row.get("code") or row.get("rule_id") or ""
+            msg = row.get("message") or row.get("human_message") or row.get("stable_subject") or ""
+            line = row.get("line") or loc.get("start_line")
+            end = loc.get("end_line")
+            column = row.get("column") or loc.get("start_column")
+            position = str(line or "")
+            if line and end and line != end:
+                position += f"-{end}"
+            elif line and column:
+                position += f":{column}"
+            groups[(str(rule), str(msg))][path].append(position)
+        title = "BotMetric" if check.name == "BotMetric" else f"BotGate · {check.name}"
+        parts.extend(["<details>", f"<summary>{html.escape(title)} · {len(check.stock)} 项存量问题</summary>", ""])
+        for (rule, msg), paths in sorted(groups.items()):
+            parts.append(f"- {text(rule, len(rule))} {text(msg, len(msg))}".rstrip())
+            for path, positions in sorted(paths.items()):
+                where = ", ".join(filter(None, positions))
+                if not where and len(positions) > 1:
+                    where = f"{len(positions)} 处"
+                parts.append(f"  - {text(path, len(path))}" + (f"（{text(where, len(where))}）" if where else ""))
+        parts.extend(["", "</details>", ""])
+    return "\n".join(parts)
+
+
+def render(directory, gate_rc, gate_duration, warning="", wiki_path=None, expected_base=None):
     gates = load_object(directory / "gate-comparison.json")
     metric = load_object(directory / "metric.json")
     metrics = load_object(directory / "metric-comparison.json")
@@ -220,6 +255,16 @@ def render(directory, gate_rc, gate_duration, warning=""):
     checks = [c for name in first for c in checks if c.name == name] + [measurement] + [
         c for c in checks if c.name not in first
     ]
+    if wiki_path is not None:
+        confirmed = [c for c in checks if expected_base and
+                     (metrics if c is measurement else gates).get("base_sha") == expected_base]
+        try:
+            stock = wiki_stock(confirmed)
+            temporary = wiki_path.with_suffix(".tmp")
+            temporary.write_text(f"本次构建基线 `{expected_base}`\n\n{stock}\n" if stock else "", encoding="utf-8")
+            temporary.replace(wiki_path)
+        except (OSError, ValueError, TypeError, AttributeError) as exc:
+            print(f"Wiki 存量明细生成失败：{exc}", file=sys.stderr)
     duration = f" gate_dur={gate_duration}" if gate_duration is not None else ""
     header = f"<!-- CI_REPORT_V2: summary_owns_counts=1 review_table=1{duration} -->"
     rows = []
@@ -267,4 +312,5 @@ def render(directory, gate_rc, gate_duration, warning=""):
 
 if __name__ == "__main__":
     print(render(Path(sys.argv[1]), int(sys.argv[2]) if sys.argv[2] else None,
-                 int(sys.argv[3]) if sys.argv[3] else None, sys.argv[4]))
+                 int(sys.argv[3]) if sys.argv[3] else None, sys.argv[4],
+                 Path(sys.argv[5]) if len(sys.argv) > 5 else None, sys.argv[6] if len(sys.argv) > 6 else None))
