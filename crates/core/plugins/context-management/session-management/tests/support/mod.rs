@@ -28,11 +28,20 @@ use context_management_contracts::session::{
 use context_management_contracts::transcript::AppendReceipt;
 use core_contracts::CancellationToken;
 pub use core_contracts::SessionId;
+pub use core_contracts::ModelRef;
 use std::collections::HashSet;
 use std::convert::Infallible;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use tokio::runtime::Handle;
+
+/// 测试用模型引用：只关心模型名，接入方固定为 `test`。
+pub fn model_ref(model_id: &str) -> ModelRef {
+    ModelRef {
+        provider_id: "test".into(),
+        model_id: model_id.to_owned(),
+    }
+}
 
 #[derive(Default)]
 struct State {

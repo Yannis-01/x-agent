@@ -35,7 +35,10 @@ use context_management_contracts::context::{
     PromptSection, PromptSectionHandle, RequestContext, SessionWriteError, SystemMessageEdit,
     ViewError, parse_context_command,
 };
-use context_management_contracts::pending_deps::ModelId;
+use core_contracts::ModelRef;
+use model_access_contracts::inference::{
+    AdapterMessage, ContentBlock, MessageContent, Role, SystemBlock, ToolSchema,
+};
 use context_management_contracts::pending_deps::QuerySource;
 use context_management_contracts::pending_deps::ToolCatalogService;
 use context_management_contracts::pending_deps::{ToolCatalogApi, ToolCatalogError};
@@ -293,9 +296,67 @@ fn tool() -> ToolDefinition {
     ToolDefinition::new("t", "", serde_json::json!({}))
 }
 
+/// 与 `tool()` 对应的模型侧工具定义：hook 的 `tools_override` 使用这一格式。
+fn tool_schema() -> ToolSchema {
+    ToolSchema {
+        name: "t".into(),
+        description: Some(String::new()),
+        input_schema: serde_json::json!({}),
+        cache_control: None,
+        allowed_callers: None,
+        defer_loading: None,
+        eager_input_streaming: None,
+        strict: None,
+    }
+}
+
+/// 提示词文本：`RequestContext.system` 由系统块组成，这里取出各块的文本。
+fn system_texts(request: &RequestContext) -> Vec<&str> {
+    request.system.iter().map(|block| block.text.as_str()).collect()
+}
+
+/// 单行系统提示词块。
+fn system_block(text: &str) -> SystemBlock {
+    SystemBlock {
+        text: text.to_owned(),
+        cache_control: None,
+    }
+}
+
+/// `RequestContext.messages` 中的附件消息：用户角色，单个 `context.attachment` 扩展块。
+fn assert_adapter_attachment_message(message: &AdapterMessage, text: &str) {
+    assert_eq!(message.role, Role::User);
+    let payload = attachment_payload(message);
+    assert_eq!(payload["type"], "changed_files");
+    assert_eq!(payload["content"], text);
+}
+
+/// 取出适配器消息中的附件负载：要求恰好一个 `context.attachment` 扩展块。
+fn attachment_payload(message: &AdapterMessage) -> &serde_json::Value {
+    let MessageContent::Blocks(blocks) = &message.content else {
+        panic!("expected block content, got {:?}", message.content);
+    };
+    let [ContentBlock::Extension { block_type, payload }] = &blocks[..] else {
+        panic!("expected one extension block, got {blocks:?}");
+    };
+    assert_eq!(block_type, "context.attachment");
+    payload
+}
+
+/// 会话消息在 `RequestContext.messages` 中的形态：角色保留，文本块原样带出。
+/// `msg()` 生成的消息都是单个文本块。
+fn assert_adapter_text_message(message: &AdapterMessage, role: MessageRole, text: &str) {
+    let expected = match role {
+        MessageRole::Assistant => Role::Assistant,
+        MessageRole::System | MessageRole::User | MessageRole::Tool => Role::User,
+    };
+    assert_eq!(message.role, expected);
+    assert_eq!(message.content, MessageContent::Text(text.to_owned()));
+}
+
 /// 测试固定的请求模型：非空值才能证明模型真的从调用方流到组装结果。
-fn model() -> ModelId {
-    ModelId("test-model".into())
+fn model() -> ModelRef {
+    support::model_ref("test-model")
 }
 
 /// 测试固定的请求来源：主线程。
@@ -311,15 +372,16 @@ fn assert_default_assembly(
     session_id: &SessionId,
 ) {
     assert_eq!(request.session_id, *session_id);
-    assert_eq!(request.system_prompt, ["SYS"]);
-    // `Message` 未实现 `PartialEq`，用 Debug 投影比对整体。
-    assert_eq!(
-        format!("{:?}", request.messages),
-        format!("{:?}", fake.messages_snapshot())
-    );
+    assert_eq!(system_texts(&request), ["SYS"]);
+    // 请求消息是模型适配器格式：条数、顺序与会话快照一致，角色与文本原样带出。
+    let snapshot = fake.messages_snapshot();
+    assert_eq!(request.messages.len(), snapshot.len());
+    for (message, original) in request.messages.iter().zip(&snapshot) {
+        assert_adapter_text_message(message, original.role.clone(), "t");
+    }
     assert_eq!(request.revision.revision_id, fake.revision().to_string());
     assert_eq!(request.model, model());
-    assert_eq!(request.tools, ToolsContext::default());
+    assert!(request.tools.is_empty());
 }
 
 /// 由附件生成的消息：用户侧附件消息，单个 `changed_files` 附件块。
@@ -453,7 +515,7 @@ impl ContextTokenMeterApi for FakeMeter {
         _session_id: &SessionId,
         messages: &[Message],
         tools: &ToolsContext,
-        _model: &ModelId,
+        _model: &ModelRef,
         _input_only: bool,
     ) -> Result<u64, MeterError> {
         if self.fails {
@@ -465,21 +527,21 @@ impl ContextTokenMeterApi for FakeMeter {
         Ok(messages.len() as u64 * self.message_tokens)
     }
 
-    fn estimate_text(&self, text: &str, _model: &ModelId) -> Result<u64, MeterError> {
+    fn estimate_text(&self, text: &str, _model: &ModelRef) -> Result<u64, MeterError> {
         if self.fails {
             return Err(MeterError::EstimateFailed("meter unavailable".into()));
         }
         Ok((text.chars().count() / 4) as u64)
     }
 
-    fn estimate_messages(&self, messages: &[Message], _model: &ModelId) -> Result<u64, MeterError> {
+    fn estimate_messages(&self, messages: &[Message], _model: &ModelRef) -> Result<u64, MeterError> {
         if self.fails {
             return Err(MeterError::EstimateFailed("meter unavailable".into()));
         }
         Ok(messages.len() as u64 * self.message_tokens)
     }
 
-    fn estimate_tools(&self, tools: &ToolsContext, _model: &ModelId) -> Result<u64, MeterError> {
+    fn estimate_tools(&self, tools: &ToolsContext, _model: &ModelRef) -> Result<u64, MeterError> {
         if self.fails {
             return Err(MeterError::EstimateFailed("meter unavailable".into()));
         }
@@ -489,7 +551,7 @@ impl ContextTokenMeterApi for FakeMeter {
     fn estimate_attachment(
         &self,
         _attachment: &Attachment,
-        _model: &ModelId,
+        _model: &ModelRef,
     ) -> Result<TokenEstimate, MeterError> {
         if self.fails {
             return Err(MeterError::EstimateFailed("meter unavailable".into()));
@@ -514,7 +576,7 @@ impl ContextTokenMeterApi for FakeMeter {
     fn get_effective_context_window_size(
         &self,
         _session_id: &SessionId,
-        _model: &ModelId,
+        _model: &ModelRef,
     ) -> Result<ContextWindowLimits, MeterError> {
         if self.fails {
             return Err(MeterError::EstimateFailed("meter unavailable".into()));
@@ -556,7 +618,7 @@ impl ContextTokenMeterApi for FakeMeter {
     fn get_token_details(
         &self,
         _session_id: &SessionId,
-        _model: &ModelId,
+        _model: &ModelRef,
     ) -> Result<TokenDetails, MeterError> {
         if self.fails {
             return Err(MeterError::EstimateFailed("meter unavailable".into()));

@@ -12,7 +12,6 @@ use context_management_contracts::context::context_prompt::{
 };
 use context_management_contracts::context::service::ContextPromptService;
 use context_management_contracts::context::service::context_prompt::SystemPromptTransformEvent;
-use context_management_contracts::pending_deps::ModelId;
 use context_management_contracts::pending_deps::ToolsContext;
 use context_management_contracts::pending_deps::{QuerySource, ToolUseContext};
 use context_management_contracts::pending_deps::{
@@ -42,7 +41,7 @@ async fn env_lock() -> tokio::sync::MutexGuard<'static, ()> {
 fn opts(model: &str) -> PromptOpts {
     PromptOpts {
         tools: ToolsContext::default(),
-        model: ModelId(model.into()),
+        model: support::model_ref(model),
         additional_working_directories: Vec::new(),
         mcp_clients: Vec::new(),
         cwd: None,
@@ -93,7 +92,7 @@ fn turn_start(session: &SessionId) -> TurnStartPayload {
     TurnStartPayload {
         session_id: session.clone(),
         turn_id: TurnId::new("turn-test"),
-        model: ModelId("test-model".to_string()),
+        model: support::model_ref("test-model"),
         input: "hi".to_string(),
         tool_use_context: ToolUseContext {
             cancellation: CancellationToken::new(),
