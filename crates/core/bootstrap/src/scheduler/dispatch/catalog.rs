@@ -4,8 +4,7 @@ use super::{DispatchRuntime, StaticDispatch, load_pin, matches_binding};
 use crate::{
     ServerState,
     approval::renewal::Renewal,
-    model_inference::TurnModelProvider,
-    observability::component::ObservedProvider,
+    model_inference::BoundTurnRuntime,
     scheduler::model_observation::TextObservation,
     turn_runner::{TurnRunOutcome, TurnRunnerError, close_scheduled_approval, reject_scheduled},
 };
@@ -112,8 +111,10 @@ impl<G: KernelTextGateway> DispatchRuntime for CatalogDispatch<'_, G> {
         let observer = provider
             .text_provider_identity()
             .map(|identity| TextObservation::new(store.clone(), identity));
-        let model = TurnModelProvider(&provider);
-        self.dispatch(&ObservedProvider(&model), observer.as_ref())
+        let runtime = BoundTurnRuntime(&provider);
+        self.dispatch(&provider, observer.as_ref())
+            .runner(state)?
+            .with_model_runtime(&runtime)
             .execute(state, turn, context, approval, shutdown)
             .await
     }

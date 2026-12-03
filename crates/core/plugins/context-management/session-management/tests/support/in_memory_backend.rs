@@ -25,7 +25,7 @@ use std::sync::{Arc, Mutex};
 
 use codeagent_plugin_session_management::codeagent::session::codec::{Projected, project};
 use context_management_contracts::BoxFuture;
-use context_management_contracts::session_management::session::transcript::transcript::{
+use context_management_contracts::transcript::transcript::{
     AppendReceipt, DeleteReport, EntryRecord, EntryType, EntryValue, OperationId, ReadDirection,
     ReadParams, Revision, TranscriptError, TranscriptStoreBackend, TranscriptSummary,
     TranscriptTarget,

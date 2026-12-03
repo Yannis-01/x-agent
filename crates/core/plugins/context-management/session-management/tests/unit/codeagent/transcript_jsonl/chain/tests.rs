@@ -1,5 +1,5 @@
 use super::*;
-use context_management_contracts::session_management::session::transcript::transcript::TranscriptError;
+use context_management_contracts::transcript::transcript::TranscriptError;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 

@@ -12,7 +12,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use context_management_contracts::session_management::session::transcript::transcript::{
+use context_management_contracts::transcript::transcript::{
     EntryRecord, EntryType, EntryValue, ReadOptions, Revision, TranscriptError, Uuid,
 };
 use serde_json::Value;

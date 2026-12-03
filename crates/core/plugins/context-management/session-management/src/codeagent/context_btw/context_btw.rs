@@ -1,7 +1,5 @@
-use context_management_contracts::session_management::context::RequestContext;
-use context_management_contracts::session_management::context::context_btw::{
-    BtwError, BtwReply, ContextBtwApi,
-};
+use context_management_contracts::context::RequestContext;
+use context_management_contracts::context::context_btw::{BtwError, BtwReply, ContextBtwApi};
 use core_contracts::SessionId;
 
 /// 空实现桩：尚未接入的实现返回明确的不可用错误，不 panic。

@@ -8,7 +8,7 @@
 //! 领域插件协作，客户端可见的变更通知只有 [`MetaEventPort::updated`]。
 
 use context_management_contracts::BoxFuture;
-use context_management_contracts::session_management::session::session_meta::{
+use context_management_contracts::session::session_meta::{
     MetaChangeDecision, MetaChangePayload, MetaCreateDecision, MetaCreatePayload,
     MetaResumePayload, SessionMetaUpdatedPayload,
 };

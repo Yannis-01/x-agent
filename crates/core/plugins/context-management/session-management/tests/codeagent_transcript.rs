@@ -5,7 +5,7 @@ use std::task::{Context, Poll, Waker};
 
 use codeagent_plugin_session_management::codeagent::transcript::Transcript;
 use context_management_contracts::BoxFuture;
-use context_management_contracts::session_management::session::transcript::transcript::{
+use context_management_contracts::transcript::transcript::{
     AppendReceipt, ChainEntryInput, DeleteReport, EntryInput, EntryRecord, EntryValue, MessageType,
     OperationId, ReadParams, RevertAnchor, RevertBoundaryInput, Revision, StoreError,
     TranscriptApi, TranscriptError, TranscriptMessageInput, TranscriptStoreBackend,

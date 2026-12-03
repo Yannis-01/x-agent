@@ -6,7 +6,7 @@ use crate::{
 };
 use codeagent_plugin_agent_runtime::v1::agent_loop::{
     CheckpointSealKey, Kernel, KernelContext, KernelModelProvider, KernelOutcome, KernelRunError,
-    KernelTextGateway, KernelTurnInput, TurnMachine,
+    KernelTextGateway, KernelTurnInput, TurnMachine, TurnModelRuntime,
 };
 use codeagent_plugin_agent_runtime::v1::application::TurnSnapshot;
 use codeagent_plugin_session_management::storage::LinkedApprovalState;
@@ -83,6 +83,11 @@ impl<'a, P: KernelModelProvider, G: KernelTextGateway> TurnRunner<'a, P, G> {
         observer: &'a dyn codeagent_plugin_agent_runtime::v1::agent_loop::ModelCallObserver,
     ) -> Self {
         self.kernel = self.kernel.with_model_observer(observer);
+        self
+    }
+
+    pub(crate) fn with_model_runtime(mut self, runtime: &'a dyn TurnModelRuntime) -> Self {
+        self.kernel = self.kernel.with_model_runtime(runtime);
         self
     }
 

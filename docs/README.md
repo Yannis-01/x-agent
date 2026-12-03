@@ -6,6 +6,7 @@
 
 - [CodeAgent 开发指南](developer-guide.md)（代码归属、插件接入、本地调试与验证）
 - [CodeAgent 功能开发 SOP](development-sop.md)（需求、实现、检查与交付）
+- [模型调用接入指南](model-inference-usage.md)（权限模式旁路、AgentLoop 主流程和上下文窗口）
 
 ## 使用和维护 CodeAgent
 

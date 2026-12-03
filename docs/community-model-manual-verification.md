@@ -4,7 +4,7 @@
 
 ## 1. 构建并使用隔离数据目录启动
 
-先运行 `cargo build --locked --config net.git-fetch-with-cli=true -p codeagent-core --bin codeagent-core`。Git 凭据须能读取 GitCode 契约仓。验证已有 Settings 时沿用原来的配置目录，使用新的 `--data-dir` 隔离会话和实例状态。执行管理写入测试前，将 `CODEAGENT3_CONFIG_DIR` 指到专用配置目录，避免修改日常配置。
+先运行 `cargo build --locked --config net.git-fetch-with-cli=true -p codeagent-core --bin codeagent-core`。SSH 凭据须能读取 AtomGit 契约仓。验证已有 Settings 时沿用原来的配置目录，使用新的 `--data-dir` 隔离会话和实例状态。执行管理写入测试前，将 `CODEAGENT3_CONFIG_DIR` 指到专用配置目录，避免修改日常配置。
 
 ```powershell
 $testRoot = Join-Path (Resolve-Path target).Path ('manual-model-' + [guid]::NewGuid().ToString('N'))
@@ -137,7 +137,7 @@ Receive-Job $stream -Keep
 ## 4. 自动化复测与停止服务
 
 ```powershell
-# 在 CodeAgentContracts 的 v0.1.6-community-model-unified.1 检出中运行。
+# 在 CodeAgentContracts 的 v0.2.4-community-model-unified.1 检出中运行。
 # cargo test --offline --locked -p model-access-contracts --test model_runtime
 
 # 以下命令在 Core 仓库根目录执行。
@@ -169,6 +169,6 @@ $server.WaitForExit(15000)
 
 当前内置协议和正式 Turn 仍使用文本与固定工具的兼容层。完整 StopReason、富内容、全部控制项、非 Windows AES 凭据兼容以及生成式 Provider 管理 SDK 绑定尚未验收。上下文窗口查询读取注册能力，准备调用时不会按模型名称推断容量。只有宿主掌握投影后请求的精确 token 数时，才用该计数在出站前拒绝超限。
 
-Core 固定依赖 CodeAgentContracts 的社区预发布标签 `v0.1.6-community-model-unified.1`。本指南验证的是持久化会话 `/turns`。上游新增的 V2 `/promptAsync` 属于另一模型装配入口。
+Core 固定依赖 CodeAgentContracts 的社区预发布标签 `v0.2.4-community-model-unified.1`。本指南验证的是持久化会话 `/turns`。上游新增的 V2 `/promptAsync` 属于另一模型装配入口。
 
 上游 SSE 迁移保留 `033–035`，选模修订迁移编号为 `036`。已经应用旧开发分支选模迁移 `033` 的测试库存在编号和校验和冲突。按第 1 节使用新的隔离数据目录，避免直接打开该旧测试库。

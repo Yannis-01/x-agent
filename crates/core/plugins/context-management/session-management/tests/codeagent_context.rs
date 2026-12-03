@@ -3,6 +3,7 @@
 //! `SessionService` 由共享的 `FakeSessionPlugin` 提供；`ContextPromptService` 由本文件内的
 //! `FakePromptPlugin` 提供，不依赖并行开发中的 context-prompt 插件。
 
+use codeagent_plugin_session_management::ContextServiceSnapshot;
 mod support;
 
 use support::env_lock::env_lock;
@@ -14,40 +15,35 @@ use std::time::{Duration, Instant};
 
 use codeagent_plugin_session_management::plugin::codeagent::context::ContextPlugin;
 use context_management_contracts::BoxFuture;
-use context_management_contracts::session_management::DecisionAction;
-use context_management_contracts::session_management::context::context_attachments::{
+use context_management_contracts::DecisionAction;
+use context_management_contracts::context::context_attachments::{
     AttachmentSectionHandle, AttachmentSerializeService, StaticAttachmentProvider,
 };
-use context_management_contracts::session_management::context::context_token_meter::{
+use context_management_contracts::context::context_token_meter::{
     AgentTokenDetail, AttachmentEstimator, CategoryOpts, ContextTokenMeterApi, ContextWindowLimits,
     CountTokensError, McpToolTokenDetail, MemoryFileTokenDetail, MeterError, SkillTokenDetail,
     TokenCategory, TokenDetails, TokenEstimate,
 };
-use context_management_contracts::session_management::context::{
+use context_management_contracts::context::service::{
+    ContextAttachmentsService, ContextPostContextEvent, ContextPreContextEvent,
+    ContextPromptService, ContextService, ContextTokenMeterService,
+};
+use context_management_contracts::context::{
     Attachment, AttachmentContext, AttachmentType, ContextAttachmentsApi, ContextCommandArgs,
     ContextPromptApi, HookHandle, NormalizedTokenUsage, PostContextDecision, PostContextPayload,
     PostSystemPromptHook, PreContextDecision, PreContextPayload, PromptError, PromptOpts,
     PromptSection, PromptSectionHandle, RequestContext, SessionWriteError, SystemMessageEdit,
     ViewError, parse_context_command,
 };
-use context_management_contracts::session_management::pending_deps::ModelId;
-use context_management_contracts::session_management::pending_deps::QuerySource;
-use context_management_contracts::session_management::pending_deps::ToolCatalogService;
-use context_management_contracts::session_management::pending_deps::{
-    ToolCatalogApi, ToolCatalogError,
-};
-use context_management_contracts::session_management::pending_deps::{
-    ToolDefinition, ToolUseId, ToolsContext,
-};
-use context_management_contracts::session_management::service::context::{
-    ContextAttachmentsService, ContextPostContextEvent, ContextPreContextEvent,
-    ContextPromptService, ContextService, ContextTokenMeterService,
-};
-use context_management_contracts::session_management::service::session::{
+use context_management_contracts::pending_deps::ModelId;
+use context_management_contracts::pending_deps::QuerySource;
+use context_management_contracts::pending_deps::ToolCatalogService;
+use context_management_contracts::pending_deps::{ToolCatalogApi, ToolCatalogError};
+use context_management_contracts::pending_deps::{ToolDefinition, ToolUseId, ToolsContext};
+use context_management_contracts::session::service::{
     SessionCreatedEvent, SessionService, SessionStateRestoredEvent,
 };
-use context_management_contracts::session_management::session::transcript::AppendReceipt;
-use context_management_contracts::session_management::session::{
+use context_management_contracts::session::{
     AppendMessageError, CloseReport, CreateSessionParams, CrossProjectResumeResult,
     DeleteMessageError, ExportResponse, InsertMessageError, ListSessionsParams, Message,
     MessageBlock, MessageId, MessageKind, MessageRange, MessageRevision, MessageRole, MessageView,
@@ -55,6 +51,7 @@ use context_management_contracts::session_management::session::{
     SessionCreatedPayload, SessionError, SessionHandle, SessionInfo, SessionLogEntry,
     SessionResponse, SessionRestoreSource, SessionStateRestoredPayload,
 };
+use context_management_contracts::transcript::AppendReceipt;
 use cordis_plugin_sdk::{
     CallbackError, Context, Event, FiberHandle, InjectSpec, Listener, ListenerOptions, Plugin,
     PluginRunContext, ResourceError, Runtime, Service, sdk::FunctionPlugin,
@@ -210,7 +207,26 @@ async fn mounted_with(
     root.plugin(support::FakeSessionPlugin, fake).await.unwrap();
     root.plugin(FakePromptPlugin, prompt).await.unwrap();
     root.plugin(ContextPlugin, ()).await.unwrap();
-    let context = root.lookup_service::<ContextService>().unwrap();
+    let context = root.service_snapshot::<ContextService>().unwrap();
+    (runtime, root, context)
+}
+
+/// 先挂可选服务，再启动 `ContextPlugin`；Cordis 0.3 只向插件暴露 `InjectSpec` 声明的依赖。
+async fn mounted_with_setup<F, Fut, T>(
+    fake: Arc<support::FakeSession>,
+    prompt: FakePrompt,
+    setup: F,
+) -> (Runtime, Context, Arc<ContextService>)
+where
+    F: FnOnce(Context) -> Fut,
+    Fut: std::future::Future<Output = T>,
+{
+    let (runtime, root) = support::runtime();
+    root.plugin(support::FakeSessionPlugin, fake).await.unwrap();
+    root.plugin(FakePromptPlugin, prompt).await.unwrap();
+    setup(root.clone()).await;
+    root.plugin(ContextPlugin, ()).await.unwrap();
+    let context = root.service_snapshot::<ContextService>().unwrap();
     (runtime, root, context)
 }
 

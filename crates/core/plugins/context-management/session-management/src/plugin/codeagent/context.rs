@@ -7,10 +7,11 @@
 use std::convert::Infallible;
 use std::sync::Arc;
 
-use context_management_contracts::session_management::service::context::{
-    ContextPromptService, ContextService,
+use context_management_contracts::context::service::{
+    ContextAttachmentsService, ContextPromptService, ContextService, ContextTokenMeterService,
 };
-use context_management_contracts::session_management::service::session::{
+use context_management_contracts::pending_deps::ToolCatalogService;
+use context_management_contracts::session::service::{
     SessionCreatedEvent, SessionService, SessionStateRestoredEvent,
 };
 use cordis_plugin_sdk::{
@@ -50,6 +51,9 @@ impl Plugin for ContextPlugin {
         InjectSpec::none()
             .require::<SessionService>()
             .require::<ContextPromptService>()
+            .optional::<ContextTokenMeterService>()
+            .optional::<ToolCatalogService>()
+            .optional::<ContextAttachmentsService>()
     }
 
     async fn apply(

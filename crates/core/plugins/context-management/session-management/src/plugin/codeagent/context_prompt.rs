@@ -8,11 +8,9 @@
 use std::convert::Infallible;
 use std::sync::Arc;
 
-use context_management_contracts::session_management::pending_deps::{
-    SessionStartEvent, TurnStartEvent,
-};
-use context_management_contracts::session_management::service::context::ContextPromptService;
-use context_management_contracts::session_management::service::session::SessionClosedEvent;
+use context_management_contracts::context::service::ContextPromptService;
+use context_management_contracts::pending_deps::{SessionStartEvent, TurnStartEvent};
+use context_management_contracts::session::service::SessionClosedEvent;
 use cordis_plugin_sdk::{
     InjectSpec, Listener, ListenerOptions, Plugin, PluginRunContext, ResourceError, Service,
 };

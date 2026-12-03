@@ -1,8 +1,8 @@
-use context_management_contracts::session_management::session::file_backup::FileBackupApi;
-use context_management_contracts::session_management::session::file_backup::{
+use context_management_contracts::session::file_backup::FileBackupApi;
+use context_management_contracts::session::file_backup::{
     FILE_BACKUP_SERVICE_KEY, FileHistoryError, SessionFile, TurnDiff,
 };
-use context_management_contracts::session_management::session::session_history::{
+use context_management_contracts::session::session_history::{
     BackupService, CheckpointCtx, EffectRollbackReport, HistoryError, ReversibleEffect,
 };
 use core_contracts::SessionId;

@@ -169,8 +169,10 @@ impl LocalService {
         self.state.storage_service.clone()
     }
 
-    /// Bind model inference for a trusted host caller with an already authorized context.
-    /// The scheduler binds admitted Turns through their verified provider snapshot.
+    /// 为已授权的宿主调用方提供模型推理句柄。
+    /// `context` 携带主体、会话、截止时间及取消令牌。传入的 `routes` 须与调用主体和工作区
+    /// 一致，用于确定模型可见范围。作用域无效、上下文带有 Turn 标识或模型目录不可用时
+    /// 返回 `None`。已接纳的 Turn 由调度器用经过核验的接入绑定装配同一推理接口。
     pub fn model_inference<'a>(
         &'a self,
         context: core_contracts::CallContext,
@@ -188,15 +190,14 @@ impl LocalService {
         {
             return None;
         }
-        Some(crate::model_inference::ScopedModelRuntime {
-            catalog: self.state.model_catalog()?,
-            selector: self
-                .state
+        Some(crate::model_inference::ScopedModelRuntime::for_catalog(
+            self.state.model_catalog()?,
+            self.state
                 .model_selector()
                 .map(|selector| selector as &dyn model_access_contracts::ModelSelectionBackend),
             routes,
             context,
-        })
+        ))
     }
 
     pub(super) fn published_profile(

@@ -72,11 +72,8 @@ async fn injection_decision_drops_empty_and_duplicate_attachments() {
 
 #[tokio::test]
 async fn budget_drops_attachments_that_do_not_fit() {
-    let harness = harness(false).await;
-    let session = SessionId::from("s");
-    harness.fake.register(&session);
-    let _meter = mount_meter(
-        &harness.root,
+    let harness = harness_with_meter(
+        false,
         FakeMeter {
             per_message_tokens: 40_000,
             window: Some(100_000),
@@ -84,6 +81,8 @@ async fn budget_drops_attachments_that_do_not_fit() {
         },
     )
     .await;
+    let session = SessionId::from("s");
+    harness.fake.register(&session);
 
     harness
         .attachments
