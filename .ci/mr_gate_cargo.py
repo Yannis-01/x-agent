@@ -1,0 +1,133 @@
+"""Recover Cargo's structured source diagnostics from BotGate 1.4 raw event logs."""
+import json
+from pathlib import Path
+import re
+
+
+EVENT = re.compile(rb"\[event seq=\d+ stream=(stdout|stderr) at=[^\]]+\]\r?\n")
+
+
+def stdout_chunks(stream):
+    # Each event contains bytes from a pipe read plus one framing newline. A
+    # single compiler-message can span several stdout events interleaved with stderr.
+    stdout = False
+    previous = b""
+    for line in stream:
+        marker = EVENT.fullmatch(line)
+        footer = line.startswith(b"exit_code: ")
+        if marker or footer:
+            if stdout:
+                yield previous.removesuffix(b"\n")
+            if footer:
+                return
+            stdout = marker[1] == b"stdout"
+            previous = b""
+        elif stdout:
+            if previous:
+                yield previous
+            previous = line
+
+
+def cargo_events(stream):
+    pending = bytearray()
+    for chunk in stdout_chunks(stream):
+        *lines, tail = chunk.split(b"\n")
+        for line in lines:
+            pending.extend(line)
+            if pending.startswith(b"{"):
+                yield json.loads(pending)
+            pending.clear()
+        pending.extend(tail)
+    if pending.startswith(b"{"):
+        yield json.loads(pending)
+
+
+def workspace_path(name, root, manifest=None):
+    path = Path(name)
+    if path.is_absolute():
+        if not path.is_relative_to(root):
+            return None
+        path = path.relative_to(root)
+    if not path.parts or ".." in path.parts:
+        return None
+    if manifest and not (root / path).exists():
+        package_source = (root / manifest).parent / path
+        if package_source.is_relative_to(root) and package_source.is_file():
+            return package_source.relative_to(root).as_posix()
+    return path.as_posix()
+
+
+def key(diagnostic):
+    return tuple(diagnostic.get(field) for field in ("file", "line", "column", "code", "level", "message"))
+
+
+def detailed_diagnostics(step, output, root):
+    if "rawLog" not in step or not step["rawLog"]:
+        return None
+    raw = Path(step["rawLog"])
+    if raw.parent.name != "logs":
+        return None
+    path = output / "logs" / raw.name
+    if not path.resolve().is_relative_to(output.resolve()):
+        return None
+    diagnostics = {}
+    complete = False
+    try:
+        with path.open("rb") as stream:
+            for event in cargo_events(stream):
+                if event.get("reason") == "build-finished":
+                    complete = True
+                if event.get("reason") != "compiler-message":
+                    continue
+                manifest = Path(event.get("manifest_path") or "")
+                if manifest.is_absolute() and not manifest.is_relative_to(root):
+                    continue
+                message = event["message"]
+                if message["level"] not in ("warning", "error", "failure-note"):
+                    continue
+                for span in message["spans"]:
+                    if not span["is_primary"]:
+                        continue
+                    source = workspace_path(span["file_name"], root, manifest)
+                    if not source:
+                        continue
+                    item = dict(file=source, line=span["line_start"], column=span["column_start"],
+                                code=(message.get("code") or {}).get("code"), level=message["level"],
+                                message=message["message"])
+                    diagnostics[key(item)] = item
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    if not complete:
+        return None
+    # Cargo writes some diagnostics (e.g. workspace manifest warnings) only to
+    # stderr. Keep BotGate's parsed versions alongside individual compiler findings.
+    for item in step.get("diagnostics") or []:
+        file = item.get("file")
+        if not file and diagnostics and re.match(r"^(?:error: )?could not (?:compile|document)\b",
+                                                 item.get("message") or ""):
+            continue
+        normalized = {**item, "file": (workspace_path(file, root) or file) if file else file}
+        diagnostics.setdefault(key(normalized), normalized)
+    return list(diagnostics.values())
+
+
+def enrich_reports(current, baseline, current_out, baseline_out, root, base_root):
+    """Compare equivalent evidence on both sides, retaining native diagnostics on other steps."""
+    old_steps = {s["name"]: s for s in baseline.get("steps", []) if s.get("phase") == "run"}
+    for step in current.get("steps", []):
+        if step.get("phase") != "run" or step.get("component") not in ("check", "clippy", "doc-check"):
+            continue
+        other = old_steps.get(step["name"])
+        if other is None:
+            continue
+        if not any(s.get("rawLog") or "--message-format=json" in str(s.get("command", ""))
+                   for s in (step, other)):
+            continue
+        now = detailed_diagnostics(step, current_out, root)
+        old = detailed_diagnostics(other, baseline_out, base_root)
+        if now is not None:
+            step["diagnostics"] = now
+        if old is not None:
+            other["diagnostics"] = old
+        if now is None or old is None:
+            step["comparisonUnavailable"] = "无法取得两侧完整的 Cargo 编译诊断日志。"

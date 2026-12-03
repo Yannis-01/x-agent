@@ -46,15 +46,17 @@ run_botgate() {
         prepare_ci_tools
         tools_rc=$?
         started=$SECONDS
+        if (( metric_tools_rc != 0 )); then
+            echo "BotMetric tool preparation failed (exit $metric_tools_rc)" >&2
+        fi
         if (( tools_rc == 0 )); then
             echo "=== [BotGate: ${GATE_PROFILE} (non-blocking)] ==="
             python3 -B "$script_dir/mr_gate.py" "${GATE_OUT_DIR}" "${args[@]}"
             gate_rc=$?
-        fi
-        if (( metric_tools_rc == 0 )); then
+            python3 -B "$script_dir/mr_gate_baseline.py" "${GATE_OUT_DIR}" "$GATE_PROFILE" "$gate_rc" "$metric_tools_rc" ||
+                echo "MR baseline worker exited with code $?" >&2
+        elif (( metric_tools_rc == 0 )); then
             python3 -B "$script_dir/mr_metric.py" "${GATE_OUT_DIR}" || echo "BotMetric exited with code $?" >&2
-        else
-            echo "BotMetric tool preparation failed (exit $metric_tools_rc)" >&2
         fi
         printf '%d %d %d\n' "$tools_rc" "$gate_rc" "$((SECONDS - started))" > "$parallel_dir/gate.status"
         return

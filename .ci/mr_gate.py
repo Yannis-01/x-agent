@@ -67,6 +67,15 @@ def select_packages(root):
             if (len(path.parts) == 1 or path.parts[0] in {".ci", ".cargo", "contracts"}
                     or path.name == "Cargo.lock" or (path.name == "Cargo.toml" and not (root / path).is_file())):
                 return [], "workspace input or removed package manifest"
+            if path.name == "Cargo.toml":
+                old = subprocess.run(["git", "show", "HEAD:" + path.as_posix()], cwd=root,
+                                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                if old.returncode:
+                    return [], "package added or moved; compare both workspaces"
+                with (root / path).open("rb") as file:
+                    name = tomllib.load(file).get("package", {}).get("name")
+                if name != tomllib.loads(old.stdout.decode("utf-8")).get("package", {}).get("name"):
+                    return [], "package renamed; compare both workspaces"
         if has_source_overrides(root):
             return [], "workspace dependency overrides"
         metadata = subprocess.check_output([
@@ -78,6 +87,13 @@ def select_packages(root):
         return [], "could not determine affected packages"
 
 
+def gate_command(arguments, packages):
+    args = ["bot-gate", *arguments, "--skip", "metric"]
+    for package in packages:
+        args.extend(["--package", package])
+    return args
+
+
 def main():
     out_dir = Path(sys.argv[1])
     packages, reason = select_packages(Path.cwd())
@@ -87,9 +103,7 @@ def main():
     (out_dir / "gate-scope.json").write_text(json.dumps({
         "mode": mode, "packages": packages, "reason": reason,
     }), encoding="utf-8")
-    args = ["bot-gate", *sys.argv[2:], "--skip", "metric"]
-    for package in packages:
-        args.extend(["--package", package])
+    args = gate_command(sys.argv[2:], packages)
     os.execvp(args[0], args)
 
 

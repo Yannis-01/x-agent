@@ -52,7 +52,7 @@ class MrQualityReport(unittest.TestCase):
                 self.assertNotIn("新增 0 项", visible)
                 self.assertNotIn("存量问题（", folded)
 
-    def test_gate_hits_are_scanned_findings_not_new_issues(self):
+    def test_gate_without_valid_baseline_shows_current_hits_without_classifying_them(self):
         gate = {"steps": [
             {"phase": "run", "component": "clippy", "status": "failed", "diagnostics": [
                 {"file": "src/helper.rs", "line": 4, "message": "second"},
@@ -61,7 +61,8 @@ class MrQualityReport(unittest.TestCase):
             {"phase": "run", "component": "custom", "status": "failed", "reasonCode": "exit", "why": "failed test"},
         ]}
         output = "\n".join(report.gate_section(gate, {"mode": "packages", "packages": ["core"]}, 1, {"src/lib.rs"}))
-        self.assertIn("命中 3 项，是否新增待核实", output)
+        self.assertIn("本次 BotGate 未比较", output)
+        self.assertIn("命中 3 项（待分类）", output)
         self.assertIn("1 个包", output)
         self.assertIn("src/lib.rs:10（变更文件）", output)
         self.assertLess(output.index("first"), output.index("second"))
@@ -70,17 +71,81 @@ class MrQualityReport(unittest.TestCase):
         self.assertNotIn("新增 0 项", output)
         self.assertIn("全仓检查", "\n".join(report.gate_section(gate, {"mode": "workspace"}, 1, set())))
 
+    def test_native_gate_comparison_lists_added_and_resolved_and_folds_only_stock(self):
+        def entry(message, line):
+            return {"step": "check", "code": "dead_code", "message": message, "path": "src/lib.rs", "line": line}
+
+        current = {"steps": [{"phase": "run", "name": "check", "status": "failed",
+                              "diagnostics": [{"message": "new warning"}, {"message": "old warning"}]}]}
+        gate_comp = {"status": "compared", "base_sha": "b" * 40, "added_findings": [entry("new warning", 30)],
+                     "existing_findings": [entry("old warning", 51)], "resolved_findings": [entry("gone warning", 73)]}
+        with tempfile.TemporaryDirectory() as temp:
+            out = Path(temp)
+            (out / "report.json").write_text(json.dumps(current), encoding="utf-8")
+            (out / "gate-comparison.json").write_text(json.dumps(gate_comp), encoding="utf-8")
+            body = report.render(out, 1, 5).split("### BotGate")[1]
+        visible, stock = body.split("<details>")
+        for item in ("b" * 40, "新增 1 项", "已解决 1 项", "new warning", "gone warning", "BotGate 退出码 `1`"):
+            self.assertIn(item, visible)
+        self.assertNotIn("待分类", visible)
+        self.assertNotIn("old warning", visible)
+        self.assertIn("BotGate 存量问题（1 项）", stock)
+        self.assertIn("src/lib.rs:51", stock)
+        self.assertIn("old warning", stock)
+        self.assertTrue(stock.endswith("</details>"))
+
+    def test_partial_gate_comparison_keeps_unknown_visible_and_distinguishes_complete_zero(self):
+        current = {"steps": []}
+        comp = {"status": "partial", "base_sha": "b" * 40, "added_findings": [], "existing_findings": [],
+                "resolved_findings": [], "uncompared_steps": [{"step": "clippy", "reason": "检查超时"}],
+                "unclassified_findings": [{"step": "clippy", "message": "unchecked warning"}]}
+        partial = "\n".join(report.gate_section(current, {}, 1, set(), comparison=comp))
+        for item in ("已比较的检查中，新增 0 项", "部分检查未比较", "检查超时", "1 项待分类", "unchecked warning"):
+            self.assertIn(item, partial)
+        self.assertNotIn("<details>", partial)
+        comp["status"] = "compared"
+        complete = "\n".join(report.gate_section(current, {}, 0, set(), comparison=comp))
+        self.assertIn("新增 0 项 · 已解决 0 项 · 存量 0 项", complete)
+        self.assertNotIn("未比较", complete)
+        comp["base_sha"] = ""
+        unavailable = "\n".join(report.gate_section(current, {}, 0, set(), comparison=comp))
+        self.assertIn("本次 BotGate 未比较", unavailable)
+        self.assertNotIn("新增 0 项", unavailable)
+
+    def test_gate_stage_counts_use_current_comparison_and_fall_back_for_uncompared_steps(self):
+        def step(name, count):
+            return {"phase": "run", "name": name, "status": "failed",
+                    "diagnostics": [{"message": f"summary {n}"} for n in range(count)]}
+
+        current = {"steps": [step("clippy", 2), step("fmt", 1), step("doc-check", 2), step("check", 1)]}
+        comparison = {"status": "partial", "base_sha": "c" * 40,
+                      "added_findings": [{"step": "clippy"}] * 3, "existing_findings": [{"step": "clippy"}] * 5,
+                      "resolved_findings": [{"step": "clippy"}] * 4 + [{"step": "fmt"}],
+                      "unclassified_findings": [{"step": "check"}] * 3,
+                      "uncompared_steps": [{"step": "doc-check", "reason": "timeout"},
+                                           {"step": "check", "reason": "missing base step"}]}
+        body = "\n".join(report.gate_section(current, {}, 1, set(), comparison=comparison))
+        for name, expected in (("clippy", 8), ("fmt", 0), ("doc-check", 2), ("check", 3)):
+            self.assertIn(f"| {name} | failed | {expected} | 0s |", body)
+        self.assertIn("新增 3 项 · 已解决 5 项 · 存量 5 项", body)
+
     def test_large_reports_preserve_folding_and_cannot_inject_markup(self):
         issue = finding("<details open>|" + "long message " * 80)
+        gate_issue = {"step": "clippy", "message": issue["message"], "path": "src/lib.rs", "line": 22}
+        gate = {"status": "compared", "base_sha": "b" * 40}
         for key in ("added_findings", "existing_findings", "resolved_findings"):
             self.comp[key] = [issue] * 700
-        body = "\n".join(report.metric_section(self.metric, self.comp))
-        self.assertLess(len(body), 25000)
-        self.assertEqual(body.count("<details"), 1)
+            gate[key] = [gate_issue] * 700
+        body = "\n".join(report.metric_section(self.metric, self.comp) +
+                         report.gate_section({"steps": []}, {}, 0, set(), comparison=gate))
+        self.assertLess(len(body), 44000)
+        self.assertEqual(body.count("<details"), 2)
+        self.assertEqual(body.count("</details>"), 2)
         self.assertNotIn("<details open", body)
         self.assertIn("&lt;details open&gt;", body)
         self.assertTrue(body.endswith("</details>"))
         self.assertIn("metric-comparison.json", body)
+        self.assertIn("gate-comparison.json", body)
 
     def test_gate_startup_error_keeps_independent_current_metric_comparison(self):
         with tempfile.TemporaryDirectory() as temp:

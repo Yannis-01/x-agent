@@ -1,4 +1,5 @@
 """Render MR quality findings from the actual Gate run and full-workspace Metric comparison."""
+from collections import Counter
 import html
 import json
 import math
@@ -60,7 +61,18 @@ def location(path, line=None):
     return path, text(f"{path}:{line}" if path and line else path, 200)
 
 
-def gate_section(report, scope, gate_rc, changed, warning=""):
+def gate_finding_rows(findings):
+    rows = []
+    for finding in findings:
+        _, loc = location(finding.get("path"), finding.get("line"))
+        step = text(finding.get("step"), 100)
+        code = text(finding.get("code"), 100)
+        rows.append(f"- **{step}** {code} {loc} · {text(finding.get('message'))}")
+    return rows
+
+
+def gate_section(report, scope, gate_rc, changed, warning="", comparison=None):
+    comparison = comparison or {}
     lines = ["### BotGate 静态与规范检查", ""]
     if warning:
         lines.extend([f"⚠️ {warning}", ""])
@@ -71,13 +83,23 @@ def gate_section(report, scope, gate_rc, changed, warning=""):
         lines.extend([f"本次执行全仓检查。{text(scope.get('reason'))}", ""])
     if not isinstance(report.get("steps"), list):
         rc = f"（BotGate 退出码 `{gate_rc}`）" if gate_rc is not None else ""
-        return lines + [f"⚠️ 缺少有效的 `report.json`{rc}，检查结果待确认。"]
+        reason = text(comparison.get("reason"))
+        return lines + [f"⚠️ 缺少有效的 `report.json`{rc}，本次 BotGate 未比较。{reason}"]
 
+    base = comparison.get("base_sha")
+    valid_base = isinstance(base, str) and re.fullmatch("[a-fA-F0-9]{40}", base)
+    comparable = (comparison.get("status") in ("compared", "partial") and valid_base
+                  and all(isinstance(comparison.get(key), list)
+                          for key in ("added_findings", "existing_findings", "resolved_findings")))
+    counts = Counter(finding["step"] for key in ("added_findings", "existing_findings", "unclassified_findings")
+                     for finding in comparison.get(key, [])) if comparable else Counter()
+    incomplete = {item["step"] for item in comparison.get("uncompared_steps", [])} if comparable else set()
     steps, diagnostics = [], []
     for step in report["steps"]:
         if step.get("phase") != "run" or step.get("component") == "metric":
             continue
-        name = text(step.get("name") or step.get("component"), 100)
+        step_name = step.get("name") or step.get("component")
+        name = text(step_name, 100)
         status = step.get("status")
         issues = [(d.get("file"), d.get("line"), d.get("code") or name, d.get("message"))
                   for d in step.get("diagnostics") or []]
@@ -92,15 +114,48 @@ def gate_section(report, scope, gate_rc, changed, warning=""):
             diagnostics.append((path not in changed, f"- **{name}** {text(code, 100)} · {loc}{tag} {text(message)}"))
         state = {"passed": "✅ 通过", "skipped": "⏭️ 跳过"}.get(status, text(status))
         seconds = round((step.get("durationMs") or 0) / 1000)
-        steps.append(f"| {name} | {state} | {len(issues)} | {seconds}s |")
+        count = counts[step_name] if comparable and (step_name in counts or step_name not in incomplete) else len(issues)
+        steps.append(f"| {name} | {state} | {count} | {seconds}s |")
     lines.extend(["| 检查项 | 状态 | 命中数 | 耗时 |", "| --- | --- | ---: | ---: |",
                   *bounded(steps, 3500, "report.json")])
     if gate_rc:
         lines.extend(["", f"BotGate 退出码 `{gate_rc}`，详见 `report.json`。"])
-    if diagnostics:
-        lines.extend(["", f"**本次扫描命中 {len(diagnostics)} 项，是否新增待核实。**", "",
-                      *bounded([line for _, line in sorted(diagnostics, key=lambda entry: entry[0])],
-                               6000, "report.json")])
+    if valid_base:
+        lines.extend(["", f"对比基线 `{base}`。"])
+    return lines + gate_comparison_lines(comparison, diagnostics, comparable)
+
+
+def gate_comparison_lines(comparison, diagnostics, comparable):
+    lines = []
+    status = comparison.get("status")
+    if not comparable:
+        reason = text(comparison.get("reason") or "未取得有效的基线比较结果。")
+        lines.extend(["", f"⚠️ **本次 BotGate 未比较。** {reason}"])
+        if diagnostics:
+            lines.extend(["", f"**本次扫描命中 {len(diagnostics)} 项（待分类）**", "",
+                          *bounded([line for _, line in sorted(diagnostics, key=lambda entry: entry[0])],
+                                   6000, "report.json")])
+        return lines
+
+    added, fixed, stock = (comparison[key] for key in ("added_findings", "resolved_findings", "existing_findings"))
+    prefix = "已比较的检查中，" if status == "partial" else ""
+    lines.extend(["", f"**{prefix}新增 {len(added)} 项 · 已解决 {len(fixed)} 项 · 存量 {len(stock)} 项**"])
+    artifact = "gate-comparison.json"
+    for heading, findings, budget in (("新增问题", added, 4800), ("已解决的问题", fixed, 2200)):
+        if findings:
+            lines.extend(["", f"#### {heading}", "", *bounded(gate_finding_rows(findings), budget, artifact)])
+    if status == "partial":
+        lines.extend(["", f"⚠️ **部分检查未比较。** {text(comparison.get('reason'))}"])
+        steps = [f"- **{text(item['step'], 100)}** · {text(item['reason'])}"
+                 for item in comparison.get("uncompared_steps", [])]
+        lines.extend(bounded(steps, 1100, artifact))
+        unknown = comparison.get("unclassified_findings") or []
+        if unknown:
+            lines.extend(["", f"**本次命中 {len(unknown)} 项待分类**", "",
+                          *bounded(gate_finding_rows(unknown), 2300, artifact)])
+    if stock:
+        lines.extend(["", "<details>", f"<summary>BotGate 存量问题（{len(stock)} 项）</summary>", "",
+                      *bounded(gate_finding_rows(stock), 3400, artifact), "", "</details>"])
     return lines
 
 
@@ -188,7 +243,7 @@ def metric_section(metric, comparison):
 def render(directory, gate_rc, gate_duration, warning=""):
     metric = metric_section(load_object(directory / "metric.json"), load_object(directory / "metric-comparison.json"))
     gate = gate_section(load_object(directory / "report.json"), load_object(directory / "gate-scope.json"), gate_rc,
-                        staged_files(), warning)
+                        staged_files(), warning, load_object(directory / "gate-comparison.json"))
     duration = f" gate_dur={gate_duration}" if gate_duration is not None else ""
     return "\n".join([f"<!-- CI_REPORT_V2: summary_owns_counts=1{duration} -->", "",
                       *metric, "", *gate])

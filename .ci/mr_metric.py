@@ -92,7 +92,6 @@ def match_findings(report, keys, root):
 
 
 def compare(root, base, sha, temp, current):
-    checkout_base(root, base, sha)
     baseline = temp / "baseline.json"
     checked(["bot-metric", "baseline", "create", "Cargo.toml", "--config", "bot-metric.toml",
              "--output", baseline], base)
@@ -112,7 +111,7 @@ def compare(root, base, sha, temp, current):
             "resolved_findings": [old_map[k] for k in sorted(resolved)]}
 
 
-def run(root, output):
+def run(root, output, prepared_base=None):
     output.mkdir(parents=True, exist_ok=True)
     sha = None
     rc = 2
@@ -122,7 +121,12 @@ def run(root, output):
         sha = subprocess.check_output(["git", "rev-parse", "--verify", "HEAD^{commit}"], cwd=root, text=True).strip()
         with tempfile.TemporaryDirectory(prefix="mr-metric-") as td:
             temp = Path(td).resolve()
-            comparison = compare(root, temp / "base", sha, temp, current)
+            if prepared_base is None:
+                base = temp / "base"
+                checkout_base(root, base, sha)
+            else:
+                base = prepared_base(sha)
+            comparison = compare(root, base, sha, temp, current)
     except (OSError, subprocess.CalledProcessError, KeyError, TypeError, ValueError) as error:
         if isinstance(error, subprocess.CalledProcessError):
             command = [Path(error.cmd[0]).name, *error.cmd[1:3]]
