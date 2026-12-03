@@ -7,17 +7,21 @@ use agent_runtime_contracts::services::execution_and_scheduling::AgentRuntimeApi
 use codeagent_plugin_agent_runtime::{
     AgentRuntimePlugin, PLUGIN_ID, v2::runtime::AgentRuntimeController,
 };
-use cordis_plugin_sdk::{Runtime, Service};
+use cordis_plugin_sdk::{Runtime, Service, ServiceVisibility, sdk::PropertyContextExt};
 
 #[tokio::test]
 async fn activation_publishes_the_runtime_and_retirement_closes_cached_handles() {
     let host = Runtime::new(tokio::runtime::Handle::current());
     let context = host.context();
-    assert!(context.lookup_service::<AgentRuntimeController>().is_err());
+    assert!(context.get::<AgentRuntimeController>().is_err());
     let activation = AgentRuntimePlugin.activate(&context).await.unwrap();
     assert_eq!(activation.plugin_id(), PLUGIN_ID);
     assert_eq!(AgentRuntimeController::NAME, PLUGIN_ID);
-    let controller = context.lookup_service::<AgentRuntimeController>().unwrap();
+    let controller = context
+        .reflect()
+        .get::<AgentRuntimeController>(ServiceVisibility::Published)
+        .unwrap()
+        .unwrap();
     let request = RunAgentRequest::new(
         "session".into(),
         Prompt::text("hello"),
@@ -32,7 +36,7 @@ async fn activation_publishes_the_runtime_and_retirement_closes_cached_handles()
             .cleanup_failures
             .is_empty()
     );
-    assert!(context.lookup_service::<AgentRuntimeController>().is_err());
+    assert!(context.get::<AgentRuntimeController>().is_err());
     assert!(controller.run_agent(request).await.is_err());
 }
 
