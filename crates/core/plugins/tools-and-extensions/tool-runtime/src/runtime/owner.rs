@@ -493,8 +493,6 @@ impl HostInner {
         self.snapshot_into(&observation);
         observation.result(result)
     }
-    /// Nonwaiting reservation: nested around callbacks must never wait for a
-    /// slot held by their own parent. Saturation refuses the next effect.
     /// A public around/delegate callback reserves capacity by identity only.
     pub(super) fn reserve_callback(
         self: &Arc<Self>,
