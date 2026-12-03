@@ -19,18 +19,18 @@ pub struct PermissionSettings {
     pub permission_wait_timeout: Option<Duration>,
     /// 是否禁用 bypassPermissions 模式：permissions.disableBypassPermissionsMode。
     pub disable_bypass_permissions: bool,
+    /// 按配置分层的规则；为空时直接使用上面合并后的三组规则。
+    pub rule_layers: Vec<super::read_permission_settings::PermissionRuleLayer>,
 }
 
 /// 读取权限相关配置的入口，对应配置模块按工作目录读取合并后的配置。
-/// TODO(配置插件接入)：配置模块的 SettingsProvider 基于新版契约和 Cordis，本分支尚未迁移到那一版。
-/// 迁移后由插件装配实现本入口：用 SettingsProvider::bind_workspace 绑定工作目录，
-/// 再用 read_config 读取合并配置，从中取出 permissions.* 和 permissionWaitTimeoutMs；本入口随之删除。
+/// 默认实现 `SettingsPermissionReader` 通过配置模块的 SettingsProvider 读取；测试可以注入固定配置。
 pub trait ReadPermissionSettings: Send + Sync {
     /// 读取指定工作目录的权限相关配置；没有工作目录时读取全局配置。
-    fn read_permission_settings(
-        &self,
-        working_directory: Option<&std::path::Path>,
-    ) -> PermissionFuture<'_, PermissionSettings>;
+    fn read_permission_settings<'a>(
+        &'a self,
+        working_directory: Option<&'a std::path::Path>,
+    ) -> PermissionFuture<'a, PermissionSettings>;
 }
 
 /// 读取会话工作目录的入口。

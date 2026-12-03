@@ -6,6 +6,7 @@ pub mod check_system_permission_whitelist;
 pub mod config;
 pub mod evaluate_permission;
 pub mod get_permission_check_rules;
+pub mod read_permission_settings;
 pub mod session_permission_mode;
 pub use config::PermissionConfig;
 pub use evaluate_permission::EvaluatePermission;

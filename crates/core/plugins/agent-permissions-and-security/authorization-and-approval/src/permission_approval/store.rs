@@ -1,8 +1,8 @@
 //! Replaceable backend factory with fresh in-memory defaults.
 pub mod memory;
 use super::ApprovalLimits;
-use permission_approval_contracts::permission_approval::*;
 pub use memory::MemoryApprovalStore;
+use permission_approval_contracts::permission_approval::*;
 use std::sync::Arc;
 
 /// Fresh business store factory with configured clock and limits.

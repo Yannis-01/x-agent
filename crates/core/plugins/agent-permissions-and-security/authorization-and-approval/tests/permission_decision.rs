@@ -11,7 +11,9 @@ use codeagent_plugin_authorization_and_approval::{
 };
 use permission_approval_contracts::permission::*;
 use permission_approval_contracts::permission_rules::{PermissionRuleSource, RuleSpec};
-use permission_approval_contracts::services::permission::{CordisGetPermissionMode, SessionPermissionModeService};
+use permission_approval_contracts::services::permission::{
+    CordisGetPermissionMode, SessionPermissionModeService,
+};
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
 use support::permission_evaluate::*;
@@ -519,15 +521,17 @@ async fn sdv_orchestration_no_rule_check() {
     let plugin = mount_permission_with(&root, config()).await;
     set_mode(&root, "default").await;
     let sessions = Arc::new(
-        permission_approval_contracts::services::permission::SessionPermissionModeService::new(Arc::new(
-            codeagent_plugin_authorization_and_approval::SessionPermissionMode::new(
-                Arc::new(CordisGetPermissionMode(root.clone())),
-                None,
-                None,
-                None,
-                config().default_working_directory,
+        permission_approval_contracts::services::permission::SessionPermissionModeService::new(
+            Arc::new(
+                codeagent_plugin_authorization_and_approval::SessionPermissionMode::new(
+                    Arc::new(CordisGetPermissionMode(root.clone())),
+                    None,
+                    None,
+                    None,
+                    config().default_working_directory,
+                ),
             ),
-        )),
+        ),
     );
     let engine = EvaluatePermission::new(
         Arc::new(CordisGetPermissionMode(root.clone())),

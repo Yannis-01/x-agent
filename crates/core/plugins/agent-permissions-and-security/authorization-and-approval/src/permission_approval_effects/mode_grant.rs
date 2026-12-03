@@ -1,11 +1,11 @@
 //! Always adapter for a versioned session-mode selection.
 use super::{authorize_scope, invalid, scope, version};
 use cordis_plugin_sdk::ServiceRef;
+use permission_approval_contracts::services::permission::SessionPermissionModeService;
 use permission_approval_contracts::{
     permission::{ManageSessionPermissionMode, PermissionError},
     permission_approval::*,
 };
-use permission_approval_contracts::services::permission::SessionPermissionModeService;
 use serde_json::{Value, json};
 
 /// Changes only the session and target mode fixed in the approval plan.

@@ -43,7 +43,9 @@ pub fn normalize_path(path: &Path) -> PathBuf {
     } else {
         std::env::current_dir().unwrap_or_default().join(path)
     };
-    let resolved = std::fs::canonicalize(&absolute).unwrap_or(absolute);
+    // Windows 下 canonicalize 会带上 `\\?\` 前缀，而无法解析的路径没有这个前缀，比较时会不相等，
+    // 所以统一去掉前缀（UNC 路径还原成 `\\host\share`）。
+    let resolved = strip_verbatim_prefix(std::fs::canonicalize(&absolute).unwrap_or(absolute));
     let mut normalized = PathBuf::new();
     for component in resolved.components() {
         match component {
@@ -56,4 +58,36 @@ pub fn normalize_path(path: &Path) -> PathBuf {
     } else {
         normalized
     }
+}
+
+/// 去掉 Windows 路径的 `\\?\` 前缀；其他平台的路径原样返回。
+fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        use std::path::Prefix;
+        match path.components().next() {
+            Some(std::path::Component::Prefix(prefix)) => match prefix.kind() {
+                Prefix::VerbatimDisk(disk) | Prefix::Disk(disk) => {
+                    let mut rest = PathBuf::from(format!("{}:", disk as char));
+                    for component in path.components().skip(1) {
+                        rest.push(component.as_os_str());
+                    }
+                    rest
+                }
+                Prefix::VerbatimUNC(host, share) | Prefix::UNC(host, share) => {
+                    let mut rest = PathBuf::from(r"\\".to_owned());
+                    rest.push(host);
+                    rest.push(share);
+                    for component in path.components().skip(1) {
+                        rest.push(component.as_os_str());
+                    }
+                    rest
+                }
+                _ => path,
+            },
+            _ => path,
+        }
+    }
+    #[cfg(not(windows))]
+    path
 }

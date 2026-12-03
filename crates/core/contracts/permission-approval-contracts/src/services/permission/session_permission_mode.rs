@@ -1,6 +1,6 @@
 //! Public mode-selection service.
-use cordis_rs::Service;
 use crate::permission::*;
+use cordis_rs::Service;
 use std::sync::Arc;
 
 /// Thin Cordis wrapper around session business operations.

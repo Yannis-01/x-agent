@@ -3,6 +3,7 @@ use super::evaluate_permission_rules::{process_rule_scope, workspace_rule_scope}
 use super::manage_permission_rules::ManagePermissionRules;
 use super::parse_permission_rules::parse_permission_rule;
 use crate::permission_evaluate::config::PermissionSettings;
+use permission_approval_contracts::permission_rules::PermissionRuleSource;
 use permission_approval_contracts::{
     permission::DecisionVote,
     permission_rules::{RuleChange, RuleManagement},
@@ -43,28 +44,36 @@ pub async fn load_configured_permission_rules(
     let scope = workspace_rule_scope(working_directory);
     let existing = rules.get_permission_rules(scope.clone()).await?;
     let mut changes = Vec::new();
-    for (raw, behavior) in settings
-        .allow_rules
-        .iter()
-        .map(|raw| (raw, DecisionVote::Allow))
-        .chain(
-            settings
-                .deny_rules
-                .iter()
-                .map(|raw| (raw, DecisionVote::Deny)),
-        )
-        .chain(
-            settings
-                .ask_rules
-                .iter()
-                .map(|raw| (raw, DecisionVote::Ask)),
-        )
-    {
-        let rule = parse_permission_rule(
-            raw,
-            behavior,
-            permission_approval_contracts::permission_rules::PermissionRuleSource::LocalSettings,
-        )?;
+    // 配置模块按分层给出规则时，保留每一层的来源；否则把合并后的规则记为项目本地配置。
+    let mut layered: Vec<(PermissionRuleSource, &str, DecisionVote)> = Vec::new();
+    for layer in &settings.rule_layers {
+        for (rules, behavior) in [
+            (&layer.allow, DecisionVote::Allow),
+            (&layer.deny, DecisionVote::Deny),
+            (&layer.ask, DecisionVote::Ask),
+        ] {
+            for raw in rules {
+                layered.push((layer.source, raw.as_str(), behavior));
+            }
+        }
+    }
+    let merged = [
+        (settings.allow_rules.as_slice(), DecisionVote::Allow),
+        (settings.deny_rules.as_slice(), DecisionVote::Deny),
+        (settings.ask_rules.as_slice(), DecisionVote::Ask),
+    ];
+    let flat = merged.iter().flat_map(|(rules, behavior)| {
+        rules
+            .iter()
+            .map(move |raw| (PermissionRuleSource::LocalSettings, raw.as_str(), *behavior))
+    });
+    let entries: Vec<(PermissionRuleSource, &str, DecisionVote)> = if layered.is_empty() {
+        flat.collect()
+    } else {
+        layered
+    };
+    for (source, raw, behavior) in entries {
+        let rule = parse_permission_rule(raw, behavior, source)?;
         changes.try_reserve(1).map_err(|e| {
             permission_approval_contracts::permission::PermissionError::StoreFailure(e.to_string())
         })?;

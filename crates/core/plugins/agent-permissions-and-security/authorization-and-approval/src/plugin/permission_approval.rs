@@ -23,7 +23,10 @@ impl Event for ProcessEffect {
     type Output = ();
 }
 // 发布一条对外权限通知事件；没有监听者时不做任何事。
-fn emit<E: cordis_plugin_sdk::Event<Args = T, Output = ()>, T: Clone>(context: &Context, payload: T) {
+fn emit<E: cordis_plugin_sdk::Event<Args = T, Output = ()>, T: Clone>(
+    context: &Context,
+    payload: T,
+) {
     if let Ok(dispatch) =
         context.dispatch::<E>(EventRouting::Broadcast, payload, DispatchMode::Emit)
     {
@@ -111,8 +114,14 @@ impl Plugin for PermissionApprovalPlugin {
         }
         Ok(config)
     }
+    /// 配置模块是可选依赖：挂载了就从它读取审批超时，没挂载就永不超时。
     fn inject(&self, _: &Self::Input) -> InjectSpec {
+        use configuration_and_feature_flags_contracts::services::{
+            ConfigSchemaRegistry, SettingsProvider,
+        };
         InjectSpec::none()
+            .optional::<SettingsProvider>()
+            .optional::<ConfigSchemaRegistry>()
     }
     async fn apply(
         &self,
@@ -120,6 +129,28 @@ impl Plugin for PermissionApprovalPlugin {
         config: &Self::Input,
     ) -> Result<(), Self::ApplyError> {
         // 1. 选择可替换存储和状态通知出口，默认使用内存及 Cordis 事件。
+        // 配置模块已挂载时，通过它读取审批超时配置。
+        let mut config = config.clone();
+        if let Ok(registry) = ctx
+            .service_snapshot::<configuration_and_feature_flags_contracts::services::ConfigSchemaRegistry>()
+        {
+            // 登记审批模块用到的配置项；没登记的配置项不会出现在读取结果里。
+            // TODO(配置插件接入)：登记失败目前没有日志出口，先忽略错误。
+            let _ = registry.register_fields(
+                crate::permission_evaluate::read_permission_settings::permission_field_registration(),
+            );
+        }
+        if config.settings_reader.is_none()
+            && let Ok(provider) = ctx
+                .service_snapshot::<configuration_and_feature_flags_contracts::services::SettingsProvider>()
+        {
+            config.settings_reader = Some(Arc::new(
+                crate::permission_evaluate::read_permission_settings::SettingsPermissionReader::new(
+                    (*provider).clone(),
+                ),
+            ));
+        }
+        let config = &config;
         // 默认超时未单独设置时，从配置里读取 permissionWaitTimeoutMs；配置里也没有则永不超时。
         // TODO(配置插件接入)：配置变更事件接入后，在收到事件时更新超时设置。
         let mut limits = config.limits.clone();

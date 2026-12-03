@@ -138,7 +138,7 @@ impl EvaluatePermission {
     }
 
     // 组装当前会话的允许目录：工作目录、原始工作目录，以及配置里该工作目录的额外目录。
-    // TODO(配置插件接入)：配置模块提供按工作目录读取的接口后，extra_directories 直接来自配置；下面第二份列表是迁移前的备用值。
+    // 插件配置里的 additional_directories 是备用值，测试或未挂载配置模块时使用。
     async fn working_directories(&self, session: &SessionSnapshot) -> WorkingDirectories {
         let mut directories = Vec::new();
         if let Some(directory) = &session.session_paths.working_directory {

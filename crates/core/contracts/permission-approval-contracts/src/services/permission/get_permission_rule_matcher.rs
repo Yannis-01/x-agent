@@ -1,9 +1,9 @@
 //! 获取权限规则匹配器的 Cordis 适配。
 use super::check_permission_extension_id::check_permission_extension_id;
 use super::extensions::*;
-use cordis_rs::{Context, ServiceRef};
 use crate::permission::*;
 use crate::permission_rules::*;
+use cordis_rs::{Context, ServiceRef};
 use std::{collections::BTreeSet, sync::Arc};
 
 /// Matcher discovery with business format validation at the caller.

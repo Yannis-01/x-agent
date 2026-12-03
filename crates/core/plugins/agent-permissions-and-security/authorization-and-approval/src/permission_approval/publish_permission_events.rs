@@ -136,7 +136,9 @@ pub fn rule_to_string(rule: &permission_approval_contracts::permission_rules::Ru
     }
 }
 
-fn source_name(source: permission_approval_contracts::permission_rules::PermissionRuleSource) -> &'static str {
+fn source_name(
+    source: permission_approval_contracts::permission_rules::PermissionRuleSource,
+) -> &'static str {
     use permission_approval_contracts::permission_rules::PermissionRuleSource as S;
     match source {
         S::UserSettings => "userSettings",

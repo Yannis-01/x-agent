@@ -1,12 +1,12 @@
 //! Always adapter for a versioned idempotent rule grant.
 use super::{authorize_scope, invalid, scope, version};
 use cordis_plugin_sdk::ServiceRef;
+use permission_approval_contracts::services::permission_rules::RuleManagementService;
 use permission_approval_contracts::{
     permission::{DecisionVote, PermissionError},
     permission_approval::*,
     permission_rules::*,
 };
-use permission_approval_contracts::services::permission_rules::RuleManagementService;
 
 /// Applies only the rules fixed in the original approval plan.
 // TODO(规则归属)：按设计，“始终允许”增加的规则属于工作区；这里目前按会话作用域写入内存规则，

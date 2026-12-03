@@ -770,7 +770,9 @@ name = "codeagent-plugin-authorization-and-approval"
 version = "0.1.0"
 dependencies = [
  "authorization-and-approval-contracts",
+ "codeagent-plugin-configuration-and-feature-flags",
  "codeagent-plugin-security-checks",
+ "configuration-and-feature-flags-contracts",
  "cordis-plugin-sdk",
  "core-contracts",
  "core-plugin-catalog",

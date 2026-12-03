@@ -42,6 +42,9 @@
 [ "dependencies"."tree-sitter-powershell" ]
 "version" = "0.26.6"
 
+[ "dependencies"."configuration-and-feature-flags-contracts" ]
+"workspace" = true
+
 [ "dependencies"."permission-approval-contracts" ]
 "path" = "../../../contracts/permission-approval-contracts"
 
@@ -52,6 +55,9 @@
 "workspace" = true
 
 [ "dev-dependencies" ]
+
+[ "dev-dependencies"."codeagent-plugin-configuration-and-feature-flags" ]
+"path" = "../../infrastructure/configuration-and-feature-flags"
 
 [ "dev-dependencies"."codeagent-plugin-security-checks" ]
 "path" = "../security-checks"

@@ -1,7 +1,7 @@
 //! Long-term authorization uses the same Cordis-owned extension declarations.
+use crate::permission_approval::*;
 use crate::services::permission::extensions::declare_extension;
 use cordis_rs::{Context, Listener, ListenerOptions, PluginRunContext, ServiceRef};
-use crate::permission_approval::*;
 use std::{
     collections::BTreeSet,
     sync::{Arc, Mutex},

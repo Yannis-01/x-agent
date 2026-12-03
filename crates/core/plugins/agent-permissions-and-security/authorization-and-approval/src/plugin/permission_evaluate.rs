@@ -35,14 +35,47 @@ impl Plugin for PermissionEvaluatePlugin {
     fn prepare(&self, config: Self::Config) -> Result<Self::Input, Self::PrepareError> {
         Ok(config)
     }
+    /// 配置模块是可选依赖：挂载了就通过它读配置，没挂载就用插件自带的配置。
     fn inject(&self, _: &Self::Input) -> InjectSpec {
+        use configuration_and_feature_flags_contracts::services::{
+            ConfigSchemaRegistry, SettingsProvider,
+        };
         InjectSpec::none()
+            .optional::<SettingsProvider>()
+            .optional::<ConfigSchemaRegistry>()
     }
     async fn apply(
         &self,
         ctx: PluginRunContext,
         config: &Self::Input,
     ) -> Result<(), Self::ApplyError> {
+        // 0. 配置模块已挂载时，登记权限模块使用的配置项，并通过它读取配置；未挂载时使用插件自带的配置。
+        let mut config = config.clone();
+        if let Ok(registry) = ctx
+            .service_snapshot::<configuration_and_feature_flags_contracts::services::ConfigSchemaRegistry>()
+        {
+            // 登记权限模块用到的配置项；未登记的配置键不会出现在读取结果里。
+            // TODO(配置插件接入)：登记失败目前没有日志出口，先忽略错误。
+            let _ = registry.register_fields(
+                crate::permission_evaluate::read_permission_settings::permission_field_registration(),
+            );
+        }
+        if let Ok(provider) = ctx
+            .service_snapshot::<configuration_and_feature_flags_contracts::services::SettingsProvider>()
+        {
+            config.settings_reader = Some(Arc::new(
+                crate::permission_evaluate::read_permission_settings::SettingsPermissionReader::new(
+                    (*provider).clone(),
+                ),
+            ));
+        }
+        // 没有指定默认工作目录时使用当前进程目录，保证读取配置、加载规则和会话查询用的是同一个目录，
+        // 否则规则会写进一个会话查不到的作用域。
+        let default_working_directory = config
+            .default_working_directory
+            .clone()
+            .or_else(|| std::env::current_dir().ok());
+        let config = &config;
         // 1. 会话权限状态：权限插件自己的内存记录。
         let modes = Arc::new(CordisGetPermissionMode(ctx.context().clone()));
         // 模式切换后发布 permission.mode_changed 事件。
@@ -53,7 +86,7 @@ impl Plugin for PermissionEvaluatePlugin {
                 config.settings_reader.clone(),
                 config.mode_store.clone(),
                 config.session_directory_reader.clone(),
-                config.default_working_directory.clone(),
+                default_working_directory.clone(),
             )
             .with_mode_listener(Arc::new(move |snapshot| {
                 let payload = PermissionModeChangedProperties {
@@ -103,17 +136,13 @@ impl Plugin for PermissionEvaluatePlugin {
         if let Some(reader) = &config.settings_reader {
             // 配置读取失败不阻止插件启动：规则按空配置处理，默认模式回退 default。
             settings = reader
-                .read_permission_settings(config.default_working_directory.as_deref())
+                .read_permission_settings(default_working_directory.as_deref())
                 .await
                 .unwrap_or_default();
         }
-        load_configured_permission_rules(
-            &rules,
-            &settings,
-            config.default_working_directory.as_deref(),
-        )
-        .await
-        .map_err(std::io::Error::other)?;
+        load_configured_permission_rules(&rules, &settings, default_working_directory.as_deref())
+            .await
+            .map_err(std::io::Error::other)?;
         provide_policy(
             &ctx,
             Arc::new(EvaluatePermissionRules(rules.clone())) as Arc<dyn PermissionPolicy>,

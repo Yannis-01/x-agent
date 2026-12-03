@@ -3,8 +3,8 @@ use super::check_permission_extension_id::{
     check_permission_extension_id, permission_extension_error,
 };
 use super::extensions::*;
-use cordis_rs::{Context, ServiceRef};
 use crate::permission::*;
+use cordis_rs::{Context, ServiceRef};
 use std::{collections::BTreeSet, sync::Arc};
 
 /// Generic policy discovery with no rule dependency.

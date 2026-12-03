@@ -1,7 +1,7 @@
 //! One accepted business effect is processed inside a Cordis-owned callback.
 use super::{PermissionApproval, check_permission_approval_plan::check_permission_approval_plan};
-use permission_approval_contracts::permission_approval::*;
 use futures_util::FutureExt;
+use permission_approval_contracts::permission_approval::*;
 use std::{panic::AssertUnwindSafe, sync::Arc};
 
 pub(crate) type MakeSignal = Arc<dyn Fn(u64) -> EffectSignal + Send + Sync>;

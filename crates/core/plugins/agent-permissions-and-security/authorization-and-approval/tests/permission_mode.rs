@@ -1,6 +1,8 @@
 pub mod support;
 use permission_approval_contracts::permission::*;
-use permission_approval_contracts::services::permission::{CordisGetPermissionMode, SessionPermissionModeService};
+use permission_approval_contracts::services::permission::{
+    CordisGetPermissionMode, SessionPermissionModeService,
+};
 use serde_json::Value;
 use std::sync::Arc;
 use support::permission_evaluate::*;

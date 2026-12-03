@@ -420,7 +420,8 @@ async fn sdv_approval_timeout_from_settings() {
         fn read_permission_settings(
             &self,
             _: Option<&std::path::Path>,
-        ) -> permission_approval_contracts::permission::PermissionFuture<'_, PermissionSettings> {
+        ) -> permission_approval_contracts::permission::PermissionFuture<'_, PermissionSettings>
+        {
             Box::pin(async move {
                 Ok(PermissionSettings {
                     permission_wait_timeout: Some(Duration::from_secs(5)),

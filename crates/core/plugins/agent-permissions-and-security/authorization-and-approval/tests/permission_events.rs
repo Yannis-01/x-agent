@@ -18,7 +18,10 @@ fn log<T: Send + 'static>() -> (Log<T>, Arc<dyn Fn(T) + Send + Sync>) {
 }
 
 /// 挂载一个把事件内容记录下来的监听插件。
-async fn listen<T: Clone + Send + Sync + 'static, E: cordis_plugin_sdk::Event<Args = T, Output = ()>>(
+async fn listen<
+    T: Clone + Send + Sync + 'static,
+    E: cordis_plugin_sdk::Event<Args = T, Output = ()>,
+>(
     root: &cordis_plugin_sdk::Context,
     name: &'static str,
     sink: Arc<dyn Fn(T) + Send + Sync>,
@@ -257,7 +260,8 @@ async fn sdv_permission_rules_updated_event() {
         matcher_id: "command_content".into(),
         behavior: permission_approval_contracts::permission::DecisionVote::Allow,
         parameters: json!({ "tool": "Bash", "pattern": "git status" }),
-        source: permission_approval_contracts::permission_rules::PermissionRuleSource::LocalSettings,
+        source:
+            permission_approval_contracts::permission_rules::PermissionRuleSource::LocalSettings,
     };
     support::permission_evaluate::add_rules(&root, "/work/project", vec![rule]).await;
     let events = take(&log);

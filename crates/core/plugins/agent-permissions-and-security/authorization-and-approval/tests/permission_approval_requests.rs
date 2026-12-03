@@ -615,7 +615,9 @@ async fn sdv_ask_event_failure() {
         CallbackError, Listener, ListenerOptions, PluginRunContext, PreparedPlugin,
         sdk::FunctionPlugin,
     };
-    use permission_approval_contracts::services::permission::events::{PermissionReplied, PermissionRepliedProperties};
+    use permission_approval_contracts::services::permission::events::{
+        PermissionReplied, PermissionRepliedProperties,
+    };
     let runtime = runtime();
     let root = runtime.context();
     let observer = root

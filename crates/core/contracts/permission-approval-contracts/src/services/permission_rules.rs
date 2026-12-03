@@ -1,6 +1,6 @@
 //! Independently available rule-management service.
-use cordis_rs::Service;
 use crate::{permission::PermissionFuture, permission_rules::*};
+use cordis_rs::Service;
 use std::sync::Arc;
 
 /// Thin Cordis wrapper with no approval dependency.

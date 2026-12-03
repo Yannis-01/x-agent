@@ -81,7 +81,9 @@ async fn sdv_ask_close_pending() {
     use cordis_plugin_sdk::{
         Listener, ListenerOptions, PluginRunContext, PreparedPlugin, sdk::FunctionPlugin,
     };
-    use permission_approval_contracts::services::permission::events::{PermissionReplied, PermissionRepliedProperties};
+    use permission_approval_contracts::services::permission::events::{
+        PermissionReplied, PermissionRepliedProperties,
+    };
     let runtime = runtime();
     let root = runtime.context();
     let calls = Arc::new(AtomicUsize::new(0));

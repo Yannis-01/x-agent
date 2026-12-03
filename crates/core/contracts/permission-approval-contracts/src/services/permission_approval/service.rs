@@ -1,7 +1,7 @@
 //! Ask 插件的公开服务入口：把请求管理方法转发给业务实现。
 //! 外部通过服务方法创建请求和提交回复，状态事件用于通知已发生的变化。
-use cordis_rs::Service;
 use crate::permission_approval::*;
+use cordis_rs::Service;
 use std::sync::Arc;
 
 /// 我们定义的 Cordis 服务包装类型，内部持有实现 ManagePermissionApproval 的协调器。
