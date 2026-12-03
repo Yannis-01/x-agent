@@ -169,15 +169,24 @@ async fn mount_permissions(
     Ok(())
 }
 
-/// 挂载可写服务使用的对话运行时，退役时由 Cordis 按代次撤销。
+/// 挂载可写服务使用的对话运行时：先发布宿主模型服务，再发布 Runtime 服务。
+/// 未配置模型时 Runtime 使用本地占位模型；退役时由 Cordis 按代次撤销。
 pub(super) async fn mount_v2(
     runtime: &mut BuiltinRuntime,
     model: Option<codeagent_plugin_agent_runtime::SharedModel>,
-) -> io::Result<Arc<codeagent_plugin_agent_runtime::AgentRuntime>> {
+) -> io::Result<Arc<codeagent_plugin_agent_runtime::AgentRuntimeController>> {
+    if let Some(model) = model {
+        runtime
+            .mount_service::<_, codeagent_plugin_agent_runtime::SharedModel>(
+                codeagent_plugin_agent_runtime::SharedModelPlugin::new(model),
+                (),
+            )
+            .await?;
+    }
     runtime
-        .mount_service::<_, codeagent_plugin_agent_runtime::v2::runtime::AgentRuntime>(
-            codeagent_plugin_agent_runtime::Factory,
-            model,
+        .mount_service::<_, codeagent_plugin_agent_runtime::v2::runtime::AgentRuntimeController>(
+            codeagent_plugin_agent_runtime::AgentRuntimePlugin,
+            (),
         )
         .await
 }
@@ -221,7 +230,8 @@ pub(super) async fn retire(runtime: &mut BuiltinRuntime) -> io::Result<()> {
     file_system::retire(runtime).await?;
     for name in [
         crate::device_credentials::DeviceCredentials::NAME,
-        codeagent_plugin_agent_runtime::v2::runtime::AgentRuntime::NAME,
+        codeagent_plugin_agent_runtime::v2::runtime::AgentRuntimeController::NAME,
+        codeagent_plugin_agent_runtime::SharedModel::NAME,
         MemoryService::NAME,
         WasiHostService::NAME,
         ExecutorService::NAME,

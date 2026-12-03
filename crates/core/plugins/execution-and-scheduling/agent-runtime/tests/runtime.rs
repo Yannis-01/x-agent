@@ -2,9 +2,11 @@
 
 use agent_runtime_contracts::execution_and_scheduling::*;
 use agent_runtime_contracts::services::execution_and_scheduling::*;
-use codeagent_plugin_agent_runtime::{AgentHandle, AgentRuntime};
+use codeagent_plugin_agent_runtime::{AgentHandle, AgentRuntimeService};
 use codeagent_plugin_agent_runtime::{DefaultLoopFactory, v2::runtime::PersistentTurnReport};
 use core_contracts::SessionId;
+
+mod support;
 
 fn request(session: &str, text: &str) -> RunAgentRequest {
     RunAgentRequest::new(
@@ -15,8 +17,8 @@ fn request(session: &str, text: &str) -> RunAgentRequest {
 }
 
 /// 轮询实例快照直到满足条件；超时报告最后一次观测。
-async fn wait_for_snapshot(
-    handle: &AgentHandle,
+async fn wait_for_snapshot<H: LoopHandle + 'static>(
+    handle: &AgentHandle<H>,
     predicate: impl Fn(&AgentSnapshot) -> bool,
 ) -> AgentSnapshot {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -36,7 +38,9 @@ async fn wait_for_snapshot(
 /// SQLite 标识按原值区分，达到容量时可回收空闲持久代次。
 #[tokio::test]
 async fn persistent_slots_keep_exact_ids_and_recycle_an_idle_generation() {
-    let runtime = AgentRuntime::new(
+    let test_context = support::test_context().await;
+    let runtime = AgentRuntimeService::with_delegates(
+        test_context.ctx.clone(),
         RuntimeConfig {
             max_instances: 1,
             ..Default::default()
@@ -82,7 +86,16 @@ async fn persistent_slots_keep_exact_ids_and_recycle_an_idle_generation() {
 /// 宿主执行的 Run 没有 Loop 句柄可轮询，关闭必须在受理门禁内直接登记观测到的中断。
 #[tokio::test]
 async fn shutdown_marks_a_hosted_run_disposing_and_interrupting() {
-    let runtime = Arc::new(AgentRuntime::default());
+    let test_context = support::test_context().await;
+    let runtime = Arc::new(
+        AgentRuntimeService::with_delegates(
+            test_context.ctx.clone(),
+            RuntimeConfig::default(),
+            DefaultLoopFactory::default(),
+            InMemorySessionDelegate::default(),
+        )
+        .unwrap(),
+    );
     let session = SessionId::from("hosted");
     let (started, started_rx) = oneshot::channel::<()>();
     let (release, release_rx) = oneshot::channel::<()>();
@@ -137,7 +150,14 @@ async fn shutdown_marks_a_hosted_run_disposing_and_interrupting() {
 /// 旧句柄应能领取已结算报告，且无法取消同会话的新代次。
 #[tokio::test]
 async fn run_is_waitable_after_disposal_and_new_generation_is_distinct() {
-    let runtime = AgentRuntime::default();
+    let test_context = support::test_context().await;
+    let runtime = AgentRuntimeService::with_delegates(
+        test_context.ctx.clone(),
+        RuntimeConfig::default(),
+        DefaultLoopFactory::default(),
+        InMemorySessionDelegate::default(),
+    )
+    .unwrap();
     let session = SessionId::from("session");
     let receipt = runtime.run_agent(request("session", "one")).await.unwrap();
     let handle = runtime.get(&session).unwrap();
@@ -241,14 +261,21 @@ impl LoopHandle for Controlled {
     }
 }
 fn controlled(
+    test_context: &support::TestContext,
     config: RuntimeConfig,
 ) -> (
-    AgentRuntime<Factory, InMemorySessionDelegate>,
+    AgentRuntimeService<Factory, InMemorySessionDelegate>,
     mpsc::UnboundedReceiver<Driver>,
 ) {
     let (tx, rx) = mpsc::unbounded_channel();
     (
-        AgentRuntime::new(config, Factory(tx), InMemorySessionDelegate::default()).unwrap(),
+        AgentRuntimeService::with_delegates(
+            test_context.ctx.clone(),
+            config,
+            Factory(tx),
+            InMemorySessionDelegate::default(),
+        )
+        .unwrap(),
         rx,
     )
 }
@@ -256,7 +283,8 @@ fn controlled(
 /// Loop 自中断（未经 abort）也应从实时句柄进入快照与订阅流。
 #[tokio::test]
 async fn loop_interrupting_is_visible_in_status_and_subscription_without_abort() {
-    let (runtime, mut calls) = controlled(RuntimeConfig::default());
+    let test_context = support::test_context().await;
+    let (runtime, mut calls) = controlled(&test_context, RuntimeConfig::default());
     let receipt = runtime.run_agent(request("s", "status")).await.unwrap();
     let handle = runtime.get(&"s".into()).unwrap();
     let driver = calls.recv().await.unwrap();
@@ -291,7 +319,8 @@ async fn loop_interrupting_is_visible_in_status_and_subscription_without_abort()
 /// 状态未变化时重复读取快照不推进版本；真实变化只发布一次。
 #[tokio::test]
 async fn status_reads_do_not_advance_version_until_the_loop_status_changes() {
-    let (runtime, mut calls) = controlled(RuntimeConfig::default());
+    let test_context = support::test_context().await;
+    let (runtime, mut calls) = controlled(&test_context, RuntimeConfig::default());
     let receipt = runtime.run_agent(request("s", "version")).await.unwrap();
     let handle = runtime.get(&"s".into()).unwrap();
     let driver = calls.recv().await.unwrap();
@@ -334,10 +363,14 @@ async fn status_reads_do_not_advance_version_until_the_loop_status_changes() {
 /// 让多个会话同时持有活动 Run，核对会话内 FIFO 与取消隔离。
 #[tokio::test]
 async fn fifo_isolated_by_session_and_abort_only_affects_target_run() {
-    let (runtime, mut calls) = controlled(RuntimeConfig {
-        max_pending_inputs: 1,
-        ..RuntimeConfig::default()
-    });
+    let test_context = support::test_context().await;
+    let (runtime, mut calls) = controlled(
+        &test_context,
+        RuntimeConfig {
+            max_pending_inputs: 1,
+            ..RuntimeConfig::default()
+        },
+    );
     let first = runtime.run_agent(request("a", "first")).await.unwrap();
     let control = calls.recv().await.unwrap();
     let handle = runtime.get(&"a".into()).unwrap();
@@ -398,7 +431,8 @@ async fn fifo_isolated_by_session_and_abort_only_affects_target_run() {
 /// 在进入 Loop 前取消或创建失败时，队首都应继续获得执行机会。
 #[tokio::test]
 async fn pending_abort_and_creation_failure_release_the_next_input() {
-    let (runtime, mut calls) = controlled(RuntimeConfig::default());
+    let test_context = support::test_context().await;
+    let (runtime, mut calls) = controlled(&test_context, RuntimeConfig::default());
     let pending = runtime.run_agent(request("s", "skip")).await.unwrap();
     let handle = runtime.get(&"s".into()).unwrap();
     handle.abort().await.unwrap();
@@ -428,7 +462,8 @@ async fn pending_abort_and_creation_failure_release_the_next_input() {
 #[tokio::test]
 async fn malformed_report_cleanup_failure_and_panics_quarantine_the_instance() {
     for mode in ["mismatch", "unsafe", "panic"] {
-        let (runtime, mut calls) = controlled(RuntimeConfig::default());
+        let test_context = support::test_context().await;
+        let (runtime, mut calls) = controlled(&test_context, RuntimeConfig::default());
         let first = runtime.run_agent(request("s", "one")).await.unwrap();
         let queued = runtime.run_agent(request("s", "two")).await.unwrap();
         let handle = runtime.get(&"s".into()).unwrap();
@@ -491,7 +526,8 @@ fn failure() -> LoopError {
 /// 失败原因必须同时出现在已执行报告及被跳过的后续提交中。
 #[tokio::test]
 async fn failed_run_preserves_errors_and_settles_queued_followups() {
-    let (runtime, mut calls) = controlled(RuntimeConfig::default());
+    let test_context = support::test_context().await;
+    let (runtime, mut calls) = controlled(&test_context, RuntimeConfig::default());
     let first = runtime.run_agent(request("s", "one")).await.unwrap();
     let queued = runtime.run_agent(request("s", "two")).await.unwrap();
     let handle = runtime.get(&"s".into()).unwrap();
@@ -520,10 +556,14 @@ async fn failed_run_preserves_errors_and_settles_queued_followups() {
 /// 关闭超时仍拒绝新提交，重试时继续等待原先的运行。
 #[tokio::test]
 async fn shutdown_timeout_closes_admission_retry_joins_original_run() {
-    let (runtime, mut calls) = controlled(RuntimeConfig {
-        drain_timeout: std::time::Duration::from_millis(5),
-        ..Default::default()
-    });
+    let test_context = support::test_context().await;
+    let (runtime, mut calls) = controlled(
+        &test_context,
+        RuntimeConfig {
+            drain_timeout: std::time::Duration::from_millis(5),
+            ..Default::default()
+        },
+    );
     let first = runtime.run_agent(request("s", "one")).await.unwrap();
     let control = calls.recv().await.unwrap();
     let handle = runtime.get(&"s".into()).unwrap();
@@ -564,11 +604,15 @@ async fn shutdown_timeout_closes_admission_retry_joins_original_run() {
 /// 规范化的名单可以复用同一实例，过期和从未分配的标识返回不同错误。
 #[tokio::test]
 async fn admission_normalizes_tool_policy_and_distinguishes_expired_from_unknown() {
-    let (runtime, mut calls) = controlled(RuntimeConfig {
-        max_instances: 1,
-        outcome_capacity: 1,
-        ..Default::default()
-    });
+    let test_context = support::test_context().await;
+    let (runtime, mut calls) = controlled(
+        &test_context,
+        RuntimeConfig {
+            max_instances: 1,
+            outcome_capacity: 1,
+            ..Default::default()
+        },
+    );
     let mut first_request = request("s", "same prompt");
     first_request.agent_options.tool_policy = Some(ToolPolicy {
         allow: Some(vec![" tool ".into(), "tool".into(), " ".into()]),

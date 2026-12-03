@@ -182,6 +182,7 @@ impl<H: LoopHandle + 'static> AgentHandle<H> {
         result.ok_or(AgentError::WorkerFaulted)
     }
 }
+
 enum ReportKey {
     Submission(SubmissionId),
     Run(RunId),

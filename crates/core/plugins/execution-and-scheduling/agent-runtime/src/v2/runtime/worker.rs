@@ -20,6 +20,10 @@ pub(super) async fn run_worker<F: LoopFactory + 'static>(
             let Some(agent_instance) = instance.upgrade() else {
                 return;
             };
+            // 插件代次已退役时不再消费输入；代次清理会另行唤醒并等待 worker。
+            if agent_instance.ctx.is_cancelled() {
+                return;
+            }
             let (input, host_dispatch) = {
                 let mut state = agent_instance.state.lock().unwrap();
                 let lifecycle = state.lifecycle;

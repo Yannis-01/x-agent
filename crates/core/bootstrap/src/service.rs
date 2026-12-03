@@ -219,10 +219,10 @@ impl LocalService {
         self.artifact_gateway.clone()
     }
 
-    /// 获取当前 Cordis 代次发布的对话服务，可提交输入并等待实例报告。
+    /// 获取当前 Cordis 代次发布的对话控制器；业务入口由 `AgentRuntimeApi` 提供。
     pub fn agent_runtime(
         &self,
-    ) -> io::Result<Arc<codeagent_plugin_agent_runtime::v2::runtime::AgentRuntime>> {
+    ) -> io::Result<Arc<codeagent_plugin_agent_runtime::v2::runtime::AgentRuntimeController>> {
         self.runtime.service().map_err(io::Error::other)
     }
 

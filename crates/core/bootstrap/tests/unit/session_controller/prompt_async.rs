@@ -3,7 +3,9 @@
 use super::*;
 use agent_runtime_contracts::execution_and_scheduling::*;
 use agent_runtime_contracts::services::execution_and_scheduling::*;
-use codeagent_plugin_agent_runtime::{AgentRuntime, SharedModel};
+use codeagent_plugin_agent_runtime::{
+    AgentRuntimeService, DefaultLoopFactory, InMemorySessionDelegate, SharedModel,
+};
 use core_contracts::{CancellationToken, KernelMessage};
 use core_wire::responses::prompt::{AcceptedPromptResponse, AcceptedPromptResponseStatus};
 use std::sync::Arc;
@@ -50,7 +52,10 @@ async fn create_session(app: &axum::Router, session: &str) {
 
 #[tokio::test]
 async fn prompt_async_requires_write_auth_and_a_visible_session() {
-    let app = router(ServerState::with_auth_token(TOKEN));
+    let (_host, controller) = detached_agent_controller(default_agent_service).await;
+    let mut state = ServerState::with_auth_token(TOKEN);
+    state.agent_controller = Some(controller);
+    let app = router(state);
     let unauthorized = Request::builder()
         .method("POST")
         .uri("/api/v2/session/s/prompt_async")
@@ -135,10 +140,13 @@ impl ModelRequestDelegate for EchoModel {
 
 #[tokio::test]
 async fn prompt_async_starts_a_loop_and_returns_a_v2_receipt() {
+    let (_host, controller) = detached_agent_controller(|ctx| {
+        AgentRuntimeService::with_model(ctx, RuntimeConfig::default(), SharedModel::new(EchoModel))
+            .expect("valid agent service")
+    })
+    .await;
     let mut state = ServerState::with_auth_token(TOKEN);
-    state.agent_runtime = Arc::new(
-        AgentRuntime::with_model(RuntimeConfig::default(), SharedModel::new(EchoModel)).unwrap(),
-    );
+    state.agent_controller = Some(controller);
     let app = router(state.clone());
     create_session(&app, "s").await;
 
@@ -157,7 +165,9 @@ async fn prompt_async_starts_a_loop_and_returns_a_v2_receipt() {
     assert_eq!(receipt.command_uuid, None);
 
     let report = state
-        .agent_runtime
+        .agent_controller
+        .as_ref()
+        .unwrap()
         .get(&"s".into())
         .unwrap()
         .wait_run(receipt.prompt_id.into())
@@ -225,18 +235,21 @@ async fn prompt_async_rejects_recovery_isolated_sessions() {
 
 #[tokio::test]
 async fn prompt_async_maps_capacity_exhaustion_to_resource_exhausted() {
-    let mut state = ServerState::with_auth_token(TOKEN);
-    state.agent_runtime = Arc::new(
-        AgentRuntime::new(
+    let (_host, controller) = detached_agent_controller(|ctx| {
+        AgentRuntimeService::with_delegates(
+            ctx,
             RuntimeConfig {
                 max_instances: 1,
                 ..Default::default()
             },
-            codeagent_plugin_agent_runtime::DefaultLoopFactory::default(),
-            codeagent_plugin_agent_runtime::InMemorySessionDelegate::default(),
+            DefaultLoopFactory::default(),
+            InMemorySessionDelegate::default(),
         )
-        .unwrap(),
-    );
+        .expect("valid agent service")
+    })
+    .await;
+    let mut state = ServerState::with_auth_token(TOKEN);
+    state.agent_controller = Some(controller);
     let app = router(state);
     create_session(&app, "first").await;
     create_session(&app, "second").await;

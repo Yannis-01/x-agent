@@ -2,11 +2,13 @@
 
 use agent_runtime_contracts::execution_and_scheduling::*;
 use agent_runtime_contracts::services::execution_and_scheduling::*;
-use codeagent_plugin_agent_runtime::{AgentRuntime, DefaultLoopFactory};
+use codeagent_plugin_agent_runtime::{AgentRuntimeService, DefaultLoopFactory};
 use std::{
     collections::VecDeque,
     sync::{Arc, Mutex},
 };
+
+mod support;
 
 enum Call {
     Query(Option<SessionData>),
@@ -86,8 +88,12 @@ fn available() -> SessionData {
     }
 }
 
-fn runtime(sessions: Sessions) -> AgentRuntime<DefaultLoopFactory, Sessions> {
-    AgentRuntime::new(
+fn runtime(
+    test_context: &support::TestContext,
+    sessions: Sessions,
+) -> AgentRuntimeService<DefaultLoopFactory, Sessions> {
+    AgentRuntimeService::with_delegates(
+        test_context.ctx.clone(),
         RuntimeConfig::default(),
         DefaultLoopFactory::default(),
         sessions,
@@ -103,7 +109,8 @@ async fn create_race_resumes_the_existing_session_once() {
         Call::Create(Err(SessionDelegateError::AlreadyExists)),
         Call::Resume(Ok(available())),
     ]);
-    let runtime = runtime(sessions.clone());
+    let test_context = support::test_context().await;
+    let runtime = runtime(&test_context, sessions.clone());
     runtime.run_agent(request()).await.unwrap();
     sessions.assert_finished();
     runtime.shutdown(ShutdownMode::Graceful).await.unwrap();
@@ -117,7 +124,8 @@ async fn missing_session_rejects_followup_and_preserves_instance() {
         Call::Query(None),
         Call::Query(Some(available())),
     ]);
-    let runtime = runtime(sessions.clone());
+    let test_context = support::test_context().await;
+    let runtime = runtime(&test_context, sessions.clone());
     let initial = runtime.run_agent(request()).await.unwrap();
     assert_eq!(
         runtime.run_agent(request()).await.unwrap_err(),
@@ -133,7 +141,8 @@ async fn missing_session_rejects_followup_and_preserves_instance() {
 #[tokio::test]
 async fn conflicting_options_fail_before_a_session_query() {
     let sessions = Sessions::new([Call::Query(Some(available()))]);
-    let runtime = runtime(sessions.clone());
+    let test_context = support::test_context().await;
+    let runtime = runtime(&test_context, sessions.clone());
     runtime.run_agent(request()).await.unwrap();
     let mut changed = request();
     changed.agent_options.system_prompt = "different instructions".into();

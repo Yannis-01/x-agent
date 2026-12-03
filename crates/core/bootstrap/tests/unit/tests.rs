@@ -4,6 +4,31 @@ use codeagent_plugin_session_management::storage::SqliteStore;
 use http::{Request, StatusCode};
 use tower::ServiceExt;
 
+/// 创建一个空的 Cordis 代次并捕获其上下文，供需要 Controller 的单测使用。
+///
+/// 返回的宿主必须与测试同寿命：Controller 的代次清理登记在该上下文上。
+pub(crate) async fn detached_agent_context() -> (cordis_rs::Runtime, cordis_rs::PluginRunContext) {
+    let host = cordis_rs::Runtime::new(tokio::runtime::Handle::current());
+    let captured = std::sync::Arc::new(std::sync::OnceLock::new());
+    let cell = std::sync::Arc::clone(&captured);
+    host.context()
+        .inject(
+            "detached-agent-controller-context",
+            cordis_rs::InjectSpec::none(),
+            move |ctx: cordis_rs::PluginRunContext| {
+                let cell = std::sync::Arc::clone(&cell);
+                async move {
+                    let _ = cell.set(ctx);
+                    Ok::<(), std::io::Error>(())
+                }
+            },
+        )
+        .await
+        .expect("detached context must activate");
+    let ctx = captured.get().expect("context captured").clone();
+    (host, ctx)
+}
+
 #[path = "tests/approval_clock.rs"]
 mod approval_clock;
 #[path = "tests/session_projection.rs"]
@@ -24,6 +49,30 @@ pub(crate) mod wasi_component;
 
 #[path = "../support/sse_bus.rs"]
 pub(crate) mod sse_bus_support;
+
+/// 为同步构造的测试状态提供一个进程寿命的 V2 Controller。
+///
+/// `ServerState` 的构造是同步的，无法持有异步创建的 Cordis 宿主；测试进程内泄漏
+/// 宿主可保证 Controller 的代次在用例期间始终打开。
+pub(crate) async fn default_test_agent_controller()
+-> std::sync::Arc<codeagent_plugin_agent_runtime::AgentRuntimeController> {
+    let (host, ctx) = detached_agent_context().await;
+    std::mem::forget(host);
+    let service = codeagent_plugin_agent_runtime::AgentRuntimeService::with_delegates(
+        ctx.clone(),
+        agent_runtime_contracts::execution_and_scheduling::RuntimeConfig::default(),
+        codeagent_plugin_agent_runtime::DefaultLoopFactory::default(),
+        codeagent_plugin_agent_runtime::InMemorySessionDelegate::default(),
+    )
+    .expect("valid test agent service");
+    std::sync::Arc::new(
+        codeagent_plugin_agent_runtime::AgentRuntimeController::with_service(
+            ctx,
+            std::sync::Arc::new(service),
+        )
+        .expect("valid test agent controller"),
+    )
+}
 
 /// 创建当前本机用户的默认 Session 和首个分支。
 fn persist_session(

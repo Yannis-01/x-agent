@@ -149,7 +149,7 @@ impl LocalService {
         .await
     }
 
-    /// 用宿主提供的模型启动可写服务，调用方可通过 `agent_runtime()` 提交多轮对话。
+    /// 用宿主提供的模型启动可写服务，调用方可通过 `agent_runtime().service()` 提交多轮对话。
     /// HTTP Turn 的 Provider 和工具门禁由已有的 `serve_with_model` 接口装配。
     pub async fn open_with_agent_model(
         data_dir: &Path,
@@ -499,7 +499,9 @@ impl LocalService {
                 )
                 .await?;
                 // HTTP 调度器与进程内调用者共享同一个实例注册表和关停门禁。
-                state.agent_runtime = runtime_plugins::mount_v2(&mut runtime, plugins.agent_model).await?;
+                let agent_controller =
+                    runtime_plugins::mount_v2(&mut runtime, plugins.agent_model).await?;
+                state.bind_agent_controller(agent_controller);
                 let devices = runtime
                     .mount_service::<_, crate::device_credentials::DeviceCredentials>(
                         crate::device_credentials::DeviceCredentialsPlugin,

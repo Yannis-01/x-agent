@@ -1,22 +1,61 @@
-//! 每次 Cordis 激活拥有独立的 Runtime，撤销发布时关闭门禁并等待 worker 退出。
-pub use crate::v1::plugin::{Activation, Factory};
+//! 每次 Cordis 激活拥有独立的 Runtime，撤销发布时由登记在代次上的清理关闭 worker。
 
-use crate::{
-    AgentRuntime, DefaultLoopFactory, InMemorySessionDelegate, SharedModel,
-    v2::delegates::{DefaultContext, DelayedMockModel, EmptyDelegates},
-};
-use agent_runtime_contracts::execution_and_scheduling::ShutdownMode;
-use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, Service};
+pub use crate::v1::plugin::{Activation, AgentRuntimePlugin};
+
+use crate::{AgentRuntimeController, v2::delegates::SharedModel};
+use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, ResourceError, Service};
 use std::{convert::Infallible, io, sync::Arc};
 
-impl Service for AgentRuntime {
+impl Service for AgentRuntimeController {
     const NAME: &'static str = crate::PLUGIN_ID;
 }
 
-impl Plugin for Factory {
-    // Cordis 可以重新激活同一配置，每一代必须创建自己的队列和对话历史。
-    type Config = Option<SharedModel>;
-    type Input = Option<SharedModel>;
+impl Service for SharedModel {
+    /// 宿主模型在本代次服务目录中的稳定名称。
+    const NAME: &'static str = "codeagent.agent_runtime.model";
+}
+
+/// 把宿主模型发布为本次代次的服务，供 AgentInstance 在创建时解析。
+pub struct SharedModelPlugin {
+    /// 本次代次提供给所有对话实例的模型适配器。
+    model: SharedModel,
+}
+
+impl SharedModelPlugin {
+    /// 用宿主提供的模型适配器构造发布插件。
+    pub fn new(model: SharedModel) -> Self {
+        Self { model }
+    }
+}
+
+impl Plugin for SharedModelPlugin {
+    type Config = ();
+    type Input = ();
+    type PrepareError = Infallible;
+    type ApplyError = ResourceError;
+
+    fn name(&self) -> &str {
+        SharedModel::NAME
+    }
+
+    fn prepare(&self, _: Self::Config) -> Result<Self::Input, Self::PrepareError> {
+        Ok(())
+    }
+
+    fn inject(&self, _: &Self::Input) -> InjectSpec {
+        InjectSpec::none()
+    }
+
+    async fn apply(&self, ctx: PluginRunContext, _: &Self::Input) -> Result<(), Self::ApplyError> {
+        ctx.provide(Arc::new(self.model.clone()))?;
+        Ok(())
+    }
+}
+
+impl Plugin for AgentRuntimePlugin {
+    // 模型是宿主发布的服务依赖，不再作为插件配置传入；每次激活只装配 Runtime 本身。
+    type Config = ();
+    type Input = ();
     type PrepareError = Infallible;
     type ApplyError = io::Error;
 
@@ -24,37 +63,20 @@ impl Plugin for Factory {
         crate::PLUGIN_ID
     }
 
-    fn prepare(&self, model: Self::Config) -> Result<Self::Input, Infallible> {
-        Ok(model)
+    fn prepare(&self, _: Self::Config) -> Result<Self::Input, Infallible> {
+        Ok(())
     }
 
+    /// 模型可选：宿主未发布时由 Runtime 退回本地占位模型。
     fn inject(&self, _: &Self::Input) -> InjectSpec {
-        InjectSpec::none()
+        InjectSpec::none().optional::<SharedModel>()
     }
 
-    /// 先登记退役操作，再向当前 Cordis 上下文发布服务。
-    async fn apply(&self, ctx: PluginRunContext, model: &Self::Input) -> io::Result<()> {
-        let runtime = Arc::new(match model {
-            Some(model) => AgentRuntime::with_model(Default::default(), model.clone(), ctx.clone())
-                .map_err(io::Error::other)?,
-            // 未配置模型时仍使用协议一致的本地占位；可用环境变量拉长模型阶段以便手测 abort。
-            None => AgentRuntime::new(
-                Default::default(),
-                DefaultLoopFactory::new(
-                    DefaultContext::default(),
-                    SharedModel::new(DelayedMockModel),
-                    EmptyDelegates,
-                ),
-                InMemorySessionDelegate::default(),
-            )
-            .map_err(io::Error::other)?,
-        });
-        let retiring = Arc::clone(&runtime);
-        ctx.defer("join agent runtime workers", move || async move {
-            retiring.shutdown(ShutdownMode::AbortActive).await
-        })
-        .map_err(io::Error::other)?;
-        ctx.provide(runtime).map_err(io::Error::other)?;
+    /// 只实例化 Controller 并发布到当前 Cordis 上下文；代次清理在 `new` 内登记。
+    async fn apply(&self, ctx: PluginRunContext, _: &Self::Input) -> io::Result<()> {
+        let controller =
+            Arc::new(AgentRuntimeController::new(ctx.clone()).map_err(io::Error::other)?);
+        ctx.provide(controller).map_err(io::Error::other)?;
         Ok(())
     }
 }

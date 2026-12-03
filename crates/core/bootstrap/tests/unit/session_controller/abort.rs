@@ -1,9 +1,9 @@
 //! `/api/v2/session/{id}/abort` 的鉴权、会话级中止、幂等与排队继续测试。
 
 use super::*;
-use codeagent_plugin_agent_runtime::{AgentRuntime, SharedModel};
 use agent_runtime_contracts::execution_and_scheduling::*;
 use agent_runtime_contracts::services::execution_and_scheduling::*;
+use codeagent_plugin_agent_runtime::{AgentRuntimeService, SharedModel};
 use core_contracts::CancellationToken;
 use core_wire::responses::prompt::AcceptedPromptResponse;
 use std::sync::{
@@ -85,7 +85,7 @@ impl ModelRequestDelegate for BlockingModel {
     }
 }
 
-fn blocking_state() -> (ServerState, Arc<Notify>, Arc<Notify>) {
+async fn blocking_state() -> (cordis_rs::Runtime, ServerState, Arc<Notify>, Arc<Notify>) {
     let entered = Arc::new(Notify::new());
     let release = Arc::new(Notify::new());
     let model = BlockingModel {
@@ -93,11 +93,14 @@ fn blocking_state() -> (ServerState, Arc<Notify>, Arc<Notify>) {
         entered: entered.clone(),
         release: release.clone(),
     };
+    let (host, controller) = detached_agent_controller(|ctx| {
+        AgentRuntimeService::with_model(ctx, RuntimeConfig::default(), SharedModel::new(model))
+            .expect("valid agent service")
+    })
+    .await;
     let mut state = ServerState::with_auth_token(TOKEN);
-    state.agent_runtime = Arc::new(
-        AgentRuntime::with_model(RuntimeConfig::default(), SharedModel::new(model)).unwrap(),
-    );
-    (state, entered, release)
+    state.agent_controller = Some(controller);
+    (host, state, entered, release)
 }
 
 #[tokio::test]
@@ -123,7 +126,10 @@ async fn abort_requires_write_auth_and_a_visible_session() {
 
 #[tokio::test]
 async fn abort_without_active_run_returns_false() {
-    let app = router(ServerState::with_auth_token(TOKEN));
+    let (_host, controller) = detached_agent_controller(default_agent_service).await;
+    let mut state = ServerState::with_auth_token(TOKEN);
+    state.agent_controller = Some(controller);
+    let app = router(state);
     create_session(&app, "s").await;
     let response = app
         .oneshot(post_abort("/api/v2/session/s/abort"))
@@ -135,7 +141,7 @@ async fn abort_without_active_run_returns_false() {
 
 #[tokio::test]
 async fn abort_interrupts_the_active_run() {
-    let (state, entered, release) = blocking_state();
+    let (_host, state, entered, release) = blocking_state().await;
     let app = router(state.clone());
     create_session(&app, "s").await;
     let receipt = accepted_prompt(
@@ -161,7 +167,9 @@ async fn abort_interrupts_the_active_run() {
     let report = tokio::time::timeout(
         std::time::Duration::from_secs(3),
         state
-            .agent_runtime
+            .agent_controller
+            .as_ref()
+            .unwrap()
             .get(&"s".into())
             .unwrap()
             .wait_run(receipt.prompt_id.into()),
@@ -174,7 +182,7 @@ async fn abort_interrupts_the_active_run() {
 
 #[tokio::test]
 async fn abort_interrupts_only_the_active_run_and_queue_continues() {
-    let (state, entered, release) = blocking_state();
+    let (_host, state, entered, release) = blocking_state().await;
     let app = router(state.clone());
     create_session(&app, "s").await;
     let first = accepted_prompt(
@@ -208,7 +216,12 @@ async fn abort_interrupts_only_the_active_run_and_queue_continues() {
     assert!(abort_result(response).await);
     release.notify_one();
 
-    let handle = state.agent_runtime.get(&"s".into()).unwrap();
+    let handle = state
+        .agent_controller
+        .as_ref()
+        .unwrap()
+        .get(&"s".into())
+        .unwrap();
     let first_report = tokio::time::timeout(
         std::time::Duration::from_secs(3),
         handle.wait_run(first.prompt_id.into()),
@@ -232,7 +245,7 @@ async fn abort_interrupts_only_the_active_run_and_queue_continues() {
 
 #[tokio::test]
 async fn abort_is_idempotent_while_interrupting() {
-    let (state, entered, release) = blocking_state();
+    let (_host, state, entered, release) = blocking_state().await;
     let app = router(state.clone());
     create_session(&app, "s").await;
     let receipt = accepted_prompt(
@@ -259,7 +272,9 @@ async fn abort_is_idempotent_while_interrupting() {
     let report = tokio::time::timeout(
         std::time::Duration::from_secs(3),
         state
-            .agent_runtime
+            .agent_controller
+            .as_ref()
+            .unwrap()
             .get(&"s".into())
             .unwrap()
             .wait_run(receipt.prompt_id.into()),

@@ -2,7 +2,7 @@
 
 use agent_runtime_contracts::execution_and_scheduling::*;
 use agent_runtime_contracts::services::execution_and_scheduling::*;
-use codeagent_plugin_agent_runtime::{AgentRuntime, v2::loop_runtime::DefaultLoopFactory};
+use codeagent_plugin_agent_runtime::{AgentRuntimeService, v2::loop_runtime::DefaultLoopFactory};
 use futures_util::poll;
 use std::{
     future::{Future, pending},
@@ -16,6 +16,8 @@ use tokio::{
     sync::{mpsc, oneshot},
     time::timeout,
 };
+
+mod support;
 
 /// 只挂起第一次查询，使下一代创建请求可以继续。
 #[derive(Default)]
@@ -53,8 +55,11 @@ impl SessionDelegate for BlockFirstQuery {
     }
 }
 
-fn runtime() -> AgentRuntime<DefaultLoopFactory, BlockFirstQuery> {
-    AgentRuntime::new(
+fn runtime(
+    test_context: &support::TestContext,
+) -> AgentRuntimeService<DefaultLoopFactory, BlockFirstQuery> {
+    AgentRuntimeService::with_delegates(
+        test_context.ctx.clone(),
         RuntimeConfig::default(),
         DefaultLoopFactory::default(),
         BlockFirstQuery::default(),
@@ -79,7 +84,8 @@ async fn promptly<T>(operation: impl Future<Output = T>) -> T {
 /// 在创建者首次 await 处暂停，验证 dispose 能同时唤醒创建者和加入者。
 #[tokio::test]
 async fn dispose_retires_an_unpublished_generation_and_allows_a_retry() {
-    let runtime = runtime();
+    let test_context = support::test_context().await;
+    let runtime = runtime(&test_context);
     let mut creator = Box::pin(runtime.run_agent(request()));
     let mut waiter = Box::pin(runtime.run_agent(request()));
     assert!(poll!(&mut creator).is_pending());
@@ -105,7 +111,8 @@ async fn dispose_retires_an_unpublished_generation_and_allows_a_retry() {
 /// 关停期间应唤醒所有创建等待者，并禁止它们发布实例。
 #[tokio::test]
 async fn shutdown_wakes_session_creation_waiters_and_blocks_publication() {
-    let runtime = runtime();
+    let test_context = support::test_context().await;
+    let runtime = runtime(&test_context);
     let mut creator = Box::pin(runtime.run_agent(request()));
     let mut waiter = Box::pin(runtime.run_agent(request()));
     assert!(poll!(&mut creator).is_pending());
@@ -129,7 +136,8 @@ async fn shutdown_wakes_session_creation_waiters_and_blocks_publication() {
 /// 丢弃持有占位的 future 后，其他请求能看见中断并重试。
 #[tokio::test]
 async fn dropping_the_creation_request_releases_the_reservation_for_retry() {
-    let runtime = runtime();
+    let test_context = support::test_context().await;
+    let runtime = runtime(&test_context);
     let mut creator = Box::pin(runtime.run_agent(request()));
     let mut waiter = Box::pin(runtime.run_agent(request()));
     assert!(poll!(&mut creator).is_pending());
@@ -200,7 +208,9 @@ async fn dispose_during_live_session_query_returns_closed_not_stale() {
         started,
         release: Mutex::new(Some(release_rx)),
     };
-    let runtime = AgentRuntime::new(
+    let test_context = support::test_context().await;
+    let runtime = AgentRuntimeService::with_delegates(
+        test_context.ctx.clone(),
         RuntimeConfig::default(),
         DefaultLoopFactory::default(),
         sessions,

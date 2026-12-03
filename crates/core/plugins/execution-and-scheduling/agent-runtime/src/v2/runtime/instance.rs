@@ -58,8 +58,10 @@ pub(super) struct InstanceState<H> {
     pub next_run_seq: u64,
     pub snapshot_version: u64,
 }
-/// 持有不可变实例上下文、状态订阅和唯一 worker。
+/// 持有不可变实例上下文、代次上下文、状态订阅和唯一 worker。
 pub(super) struct AgentInstance<H: LoopHandle> {
+    /// 本次插件代次的 Cordis 上下文；随实例向下游（worker）传递。
+    pub(super) ctx: PluginRunContext,
     pub agent_context: Arc<AgentContext>,
     pub session_lane: SessionLane,
     agent_options: AgentOptions,
@@ -70,17 +72,34 @@ pub(super) struct AgentInstance<H: LoopHandle> {
     worker_task: AsyncMutex<Option<JoinHandle<()>>>,
 }
 
+/// 构造一代实例所需的装配输入；构造完成后所有权转交实例。
+pub(super) struct AgentInstanceAssembly<F: LoopFactory + 'static> {
+    /// 本次插件代次的 Cordis 上下文，随实例向下游传递。
+    pub ctx: PluginRunContext,
+    pub identity: AgentIdentity,
+    pub session_lane: SessionLane,
+    pub generation: u64,
+    pub agent_options: AgentOptions,
+    pub runtime_config: Arc<RuntimeConfig>,
+    pub loop_factory: Arc<F>,
+    pub conversation_history: Option<ConversationHistory>,
+}
+
 impl<H: LoopHandle + 'static> AgentInstance<H> {
     /// 为新代次构造上下文，用弱引用启动 worker，避免两个对象相互持有。
     pub fn new<F: LoopFactory<Handle = H> + 'static>(
-        identity: AgentIdentity,
-        session_lane: SessionLane,
-        generation: u64,
-        agent_options: AgentOptions,
-        runtime_config: Arc<RuntimeConfig>,
-        loop_factory: Arc<F>,
-        conversation_history: Option<ConversationHistory>,
+        assembly: AgentInstanceAssembly<F>,
     ) -> Arc<Self> {
+        let AgentInstanceAssembly {
+            ctx,
+            identity,
+            session_lane,
+            generation,
+            agent_options,
+            runtime_config,
+            loop_factory,
+            conversation_history,
+        } = assembly;
         let agent_context = Arc::new(AgentContext {
             identity: identity.clone(),
             generation,
@@ -115,6 +134,7 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
                 conversation_history,
             ));
             Self {
+                ctx,
                 agent_context,
                 session_lane,
                 agent_options,

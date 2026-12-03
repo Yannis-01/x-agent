@@ -7,6 +7,7 @@ use agent_runtime_contracts::{LoopOutcome, UsageSummary};
 use codeagent_plugin_agent_runtime::{
     v1::agent_loop::KernelUsage, v2::runtime::PersistentTurnReport,
 };
+use agent_runtime_contracts::services::execution_and_scheduling::AgentRuntimeApi;
 use core_contracts::SessionId;
 
 /// 保留原持久 Turn 的取消信号，把调度停机和 Runtime 中断合并到本次调用作用域。
@@ -18,8 +19,8 @@ pub(super) async fn run_persistent(
     mut context: KernelContext,
     execute: impl AsyncFnOnce(KernelContext) -> Result<TurnRunOutcome, TurnRunnerError>,
 ) -> Result<TurnRunOutcome, TurnRunnerError> {
-    state
-        .agent_runtime
+    let agent_controller = state.agent_controller().ok_or(TurnRunnerError::Shutdown)?;
+    agent_controller
         .run_persistent_turn(session.clone(), turn.clone(), async move |runtime_cancel| {
             let scheduler_cancel = std::mem::take(&mut context.call.cancellation_token);
             let local_cancel = context.call.cancellation_token.clone();

@@ -14,6 +14,8 @@ type ModelCall =
     dyn Fn(ModelRequestInput, CancellationToken) -> BoxFuture<'static, ModelResult> + Send + Sync;
 
 /// 将宿主提供的模型封装为可克隆的 Cordis 配置，保留阶段的提交、取消与用量协议。
+///
+/// 作为服务发布后，Runtime 在实例创建路径解析它；Runtime 本身不再持有模型配置。
 #[derive(Clone)]
 pub struct SharedModel(Arc<ModelCall>);
 

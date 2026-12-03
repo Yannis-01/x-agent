@@ -11,6 +11,40 @@ use core_wire::requests::prompt::{
     PromptAsyncRequestPartsItemTextType,
 };
 
+/// 构造一个带 Controller 的测试宿主；返回的宿主必须与测试同寿命。
+pub(super) async fn detached_agent_controller(
+    build: impl FnOnce(
+        cordis_rs::PluginRunContext,
+    ) -> codeagent_plugin_agent_runtime::AgentRuntimeService,
+) -> (
+    cordis_rs::Runtime,
+    std::sync::Arc<codeagent_plugin_agent_runtime::AgentRuntimeController>,
+) {
+    let (host, ctx) = crate::tests::detached_agent_context().await;
+    let service = build(ctx.clone());
+    let controller = std::sync::Arc::new(
+        codeagent_plugin_agent_runtime::AgentRuntimeController::with_service(
+            ctx,
+            std::sync::Arc::new(service),
+        )
+        .expect("valid controller assembly"),
+    );
+    (host, controller)
+}
+
+/// 默认装配的调度服务，供只验证 HTTP 分流的测试使用。
+pub(super) fn default_agent_service(
+    ctx: cordis_rs::PluginRunContext,
+) -> codeagent_plugin_agent_runtime::AgentRuntimeService {
+    codeagent_plugin_agent_runtime::AgentRuntimeService::with_delegates(
+        ctx,
+        agent_runtime_contracts::execution_and_scheduling::RuntimeConfig::default(),
+        codeagent_plugin_agent_runtime::DefaultLoopFactory::default(),
+        codeagent_plugin_agent_runtime::InMemorySessionDelegate::default(),
+    )
+    .expect("valid default agent service")
+}
+
 #[path = "prompt_async.rs"]
 mod prompt_async;
 

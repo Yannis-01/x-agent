@@ -4,15 +4,16 @@ use crate::{
     ErrorResponse, RequestIdentity, ServerState, device_credentials::TokenScope,
     persistence::SNAPSHOT_SCHEMA_VERSION, write_json::WriteJson,
 };
+use agent_runtime_contracts::execution_and_scheduling::{
+    AbortDisposition, AgentError, AgentId, AgentOptions, Prompt, PromptPart, RunAgentReceipt,
+    RunAgentRequest, RunDisposition,
+};
+use agent_runtime_contracts::services::execution_and_scheduling::AgentRuntimeApi;
 use axum::{
     Json,
     extract::{Path, Query, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
-};
-use agent_runtime_contracts::execution_and_scheduling::{
-    AbortDisposition, AgentError, AgentId, AgentOptions, Prompt, PromptPart, RunAgentReceipt,
-    RunAgentRequest, RunDisposition,
 };
 use core_contracts::SessionId;
 use core_wire::{
@@ -124,7 +125,8 @@ impl<'a> SessionController<'a> {
         let request = RunAgentRequest::new(SessionId::from(session_id.to_owned()), prompt, options);
         let receipt = self
             .server_state
-            .agent_runtime
+            .agent_controller()
+            .ok_or_else(unavailable)?
             .run_agent(request)
             .await
             .map_err(agent_error_response)?;
@@ -165,7 +167,8 @@ impl<'a> SessionController<'a> {
         }
         let accepted = match self
             .server_state
-            .agent_runtime
+            .agent_controller()
+            .ok_or_else(unavailable)?
             .abort(&SessionId::from(session_id.to_owned()))
             .await
         {
@@ -237,7 +240,6 @@ pub(crate) fn prompt_from_parts(
     }
     Ok(Prompt {
         text: text_fragments.join("\n"),
-        attachments: Vec::new(),
         parts: prompt_parts,
     })
 }

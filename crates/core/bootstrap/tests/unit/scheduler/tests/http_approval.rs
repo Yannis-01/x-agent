@@ -264,6 +264,7 @@ async fn http_approval_after_restart_resumes_exactly_once() {
 
     let mut state = ServerState::try_with_storage(SqliteStore::open(&path).unwrap()).unwrap();
     state.auth_token = Some("trusted-approval".into());
+    state.agent_controller = Some(crate::tests::default_test_agent_controller().await);
     assert_eq!(
         respond(&state, waiting_version, "wrong", "approved").await,
         StatusCode::UNAUTHORIZED
@@ -432,6 +433,7 @@ async fn approved_http_checkpoint_rejects_a_different_provider_configuration() {
 
     let mut state = ServerState::try_with_storage(SqliteStore::open(&path).unwrap()).unwrap();
     state.auth_token = Some("trusted-approval".into());
+    state.agent_controller = Some(crate::tests::default_test_agent_controller().await);
     assert_eq!(
         respond(&state, waiting_version, "trusted-approval", "approved").await,
         StatusCode::ACCEPTED
