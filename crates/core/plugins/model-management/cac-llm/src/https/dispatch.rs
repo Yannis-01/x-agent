@@ -149,7 +149,14 @@ impl HttpsModelProvider {
         let encoded = self
             .encode_call(codec, request, context, format)
             .map_err(|failure| failure.category)?;
-        model_request(self.base.as_ref(), &self.endpoint, &self.bearer, encoded).map(|_| ())
+        model_request(
+            self.base.as_ref(),
+            &self.endpoint,
+            &self.bearer,
+            &self.request_options,
+            encoded,
+        )
+        .map(|_| ())
     }
 
     pub(super) fn stream_call<'a>(
@@ -204,6 +211,7 @@ impl HttpsModelProvider {
             base: self.base.clone(),
             endpoint: self.endpoint.clone(),
             bearer: self.bearer.clone(),
+            request_options: self.request_options.clone(),
             context: context.clone(),
             model: self.model.clone(),
             active,

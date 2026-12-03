@@ -9,6 +9,7 @@ plugin_id = "cac_llm"
 logical_plugins = ["cac_llm"]
 
 [dependencies]
+async-stream = "0.3"
 cordis-plugin-sdk = { workspace = true }
 core-contracts = { workspace = true }
 futures-util = "0.3"

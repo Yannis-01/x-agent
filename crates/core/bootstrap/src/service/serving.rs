@@ -23,27 +23,24 @@ use crate::{ServerState, router_with_transport};
 use axum::Extension;
 use codeagent_plugin_agent_runtime::v1::agent_loop::{KernelModelProvider, KernelTextGateway};
 use codeagent_plugin_cac_llm::{CacLlmPlugin, CatalogConfig, CatalogPlugin};
+use codeagent_plugin_cac_llm::{HttpsCodecRegistry, HttpsModelGateway};
 use codeagent_plugin_configuration_and_feature_flags::settings::{
     SettingsPaths, storage::FileTarget,
 };
 use codeagent_plugin_model_custom::{
-    CatalogDatabase, CustomModelConfig, CustomModelPlugin, CustomModelPluginConfig, CustomModels,
-    CustomSettings, ModelProtocol, ProviderSnapshot, replace_provider_snapshots,
-    retire_replaced_discoveries,
+    CustomModelConfig, CustomModelPlugin, CustomModelPluginConfig, CustomModels, CustomSettings,
+    GatewayRequestOptions, ModelProtocol, ProjectModelSnapshots,
 };
-use codeagent_plugin_cac_llm::{HttpsCodecRegistry, HttpsModelGateway};
 use codeagent_plugin_model_selection::{ModelSelectionPlugin, SelectionConfig};
-use core_contracts::{ModelRef, ModelRouteScope};
-use model_access_contracts::services::{LlmRuntime, ScopedAdapterHandle};
+use core_contracts::ModelRef;
+use model_access_contracts::services::LlmRuntime;
 use model_providers_contracts::model_defaults::SettingsModelGateway;
 use model_selection_contracts::services::ModelSelector;
-use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
     future::Future,
     io,
     path::Path,
-    sync::{Arc, Mutex},
+    sync::Arc,
     time::{Duration, Instant},
 };
 use tokio::sync::watch;
@@ -59,7 +56,7 @@ pub(crate) fn prepare_settings_models(
         Vec<codeagent_plugin_model_custom::ProviderRegistration>,
     )>,
 > {
-    CustomSettings::parse(input, None)?.prepare_models_with_profiles(
+    CustomSettings::parse(input, None)?.prepare_models_with_request_options(
         connect_settings_gateway,
         settings_model_credentials::decrypt,
         true,
@@ -72,13 +69,21 @@ fn connect_settings_gateway(
     protocol: ModelProtocol<'_>,
     url: &str,
     key: &str,
+    options: GatewayRequestOptions<'_>,
 ) -> io::Result<Arc<dyn SettingsModelGateway>> {
-    Ok(Arc::new(HttpsModelGateway::with_profile(
+    let gateway = HttpsModelGateway::with_profile(
         url,
         key,
         protocol.profile(),
         HttpsCodecRegistry::builtins(),
-    )?))
+    )?;
+    let empty_headers = Default::default();
+    let gateway = gateway.with_request_options(
+        options.headers.unwrap_or(&empty_headers),
+        options.temperature,
+        options.top_p,
+    )?;
+    Ok(Arc::new(gateway))
 }
 
 fn settings_profile_available(profile: &str) -> bool {
@@ -96,160 +101,6 @@ fn read_optional_model_settings(
         .map(|document| serde_json::to_vec(&document).map(Zeroizing::new))
         .transpose()
         .map_err(io::Error::other)
-}
-
-struct ProjectModelSnapshots {
-    catalog_database: Option<Arc<CatalogDatabase>>,
-    entries: Mutex<BTreeMap<(String, String), ProjectModelSnapshot>>,
-}
-
-struct ProjectModelSnapshot {
-    revision: Option<[u8; 32]>,
-    generation: Arc<()>,
-    handle: ScopedAdapterHandle,
-    providers: BTreeMap<String, ProviderSnapshot>,
-}
-
-impl ProjectModelSnapshots {
-    fn load(
-        &self,
-        catalog: &LlmRuntime,
-        management: &ProviderManagement,
-        scope: &ModelRouteScope,
-        root: &Path,
-    ) -> io::Result<()> {
-        let Some(workspace) = &scope.workspace_id else {
-            return Ok(());
-        };
-        let key = (scope.owner_id.clone(), workspace.clone());
-        let mut entries = self
-            .entries
-            .lock()
-            .map_err(|_| io::Error::other("model settings snapshot is unavailable"))?;
-        let bytes = read_optional_model_settings(root, Path::new(".cac/settings.local.json"))?;
-        let revision = bytes
-            .as_ref()
-            .map(|bytes| Sha256::digest(bytes.as_slice()).into());
-        if entries
-            .get(&key)
-            .is_some_and(|current| current.revision == revision)
-        {
-            return Ok(());
-        }
-        if bytes.is_none() && !entries.contains_key(&key) {
-            return Ok(());
-        }
-        let settings = CustomSettings::parse(None, bytes.as_ref().map(|bytes| bytes.as_slice()))?;
-        let masks = settings
-            .providers
-            .keys()
-            .cloned()
-            .chain(settings.legacy_providers.keys().cloned())
-            .collect();
-        let registrations = settings
-            .prepare_models_with_profiles(
-                connect_settings_gateway,
-                settings_model_credentials::decrypt,
-                false,
-                true,
-                settings_profile_available,
-            )?
-            .map_or_else(Vec::new, |(_, providers)| providers);
-        let empty = BTreeMap::new();
-        let previous = entries.get(&key).map_or(&empty, |scope| &scope.providers);
-        let providers = replace_provider_snapshots(
-            registrations,
-            previous,
-            self.catalog_database.clone(),
-            Some(scope),
-        )?;
-        let unlisted = providers
-            .values()
-            .filter(|provider| !provider.registration.is_listed())
-            .map(|provider| provider.registration.provider_id().to_owned())
-            .collect::<Vec<_>>();
-        let registrations = providers
-            .values()
-            .map(|provider| provider.registration.clone().into_parts())
-            .collect();
-        let registration_error =
-            |error: core_contracts::ErrorCategory| io::Error::other(error.code());
-        management.publish_project(scope, bytes.as_ref().map(|bytes| bytes.as_slice()), || {
-            let generation = Arc::new(());
-            if let Some(current) = entries.get_mut(&key) {
-                current
-                    .handle
-                    .replace_with_visibility(registrations, masks, &unlisted)
-                    .map_err(registration_error)?;
-                current.revision = revision;
-                current.generation = generation;
-                retire_replaced_discoveries(&current.providers, &providers);
-                current.providers = providers;
-            } else {
-                let handle = catalog
-                    .register_scoped_adapters_with_visibility(
-                        scope,
-                        registrations,
-                        masks,
-                        &unlisted,
-                    )
-                    .map_err(registration_error)?;
-                entries.insert(
-                    key,
-                    ProjectModelSnapshot {
-                        revision,
-                        generation,
-                        handle,
-                        providers,
-                    },
-                );
-            }
-            Ok(())
-        })
-    }
-
-    async fn refresh(&self, scope: ModelRouteScope) {
-        let Some(workspace) = scope.workspace_id else {
-            return;
-        };
-        let key = (scope.owner_id, workspace);
-        let Some((generation, discovery)) = self.entries.lock().ok().and_then(|entries| {
-            entries.get(&key).map(|source| {
-                (
-                    source.generation.clone(),
-                    source
-                        .providers
-                        .values()
-                        .filter_map(|provider| provider.discovery.clone())
-                        .collect::<Vec<_>>(),
-                )
-            })
-        }) else {
-            return;
-        };
-        futures_util::future::join_all(discovery.iter().map(|directory| {
-            directory.refresh_if_expired(|registration| {
-                let mut entries = self
-                    .entries
-                    .lock()
-                    .map_err(|_| io::Error::other("model settings snapshot is unavailable"))?;
-                let entry = entries
-                    .get_mut(&key)
-                    .filter(|entry| Arc::ptr_eq(&entry.generation, &generation))
-                    .ok_or_else(|| io::Error::other("model settings snapshot has retired"))?;
-                let (provider, adapters) = registration.clone().into_parts();
-                entry
-                    .handle
-                    .update_catalog(provider, adapters)
-                    .map_err(|error| io::Error::other(error.code()))?;
-                if let Some(provider) = entry.providers.get_mut(registration.provider_id()) {
-                    provider.registration = registration;
-                }
-                Ok(())
-            })
-        }))
-        .await;
-    }
 }
 
 /// 接纳新 Turn 时只使用仍在线的 Provider 身份，确保持久记录与执行代次一致。
@@ -338,15 +189,16 @@ impl LocalService {
                 user.as_ref().map(|bytes| bytes.as_slice()),
             )?);
             let (model, registrations) =
-                prepare_settings_models(user.as_deref().map(Vec::as_slice))?.unwrap_or_else(|| {
-                    (
-                        ModelRef {
-                            provider_id: String::new(),
-                            model_id: String::new(),
-                        },
-                        Vec::new(),
-                    )
-                });
+                prepare_settings_models(user.as_ref().map(|bytes| bytes.as_slice()))?
+                    .unwrap_or_else(|| {
+                        (
+                            ModelRef {
+                                provider_id: String::new(),
+                                model_id: String::new(),
+                            },
+                            Vec::new(),
+                        )
+                    });
             Ok((management, model, registrations))
         })();
         let (management, default_model, registrations) = match prepared {
@@ -435,14 +287,21 @@ impl LocalService {
         self.state.active_custom_models = Some(models.clone());
         if let Some(management) = management {
             let runtime = catalog.clone();
-            let snapshots = Arc::new(ProjectModelSnapshots {
-                catalog_database: models.catalog_database(),
-                entries: Mutex::new(BTreeMap::new()),
-            });
+            let snapshots = Arc::new(ProjectModelSnapshots::new(
+                models.catalog_database(),
+                connect_settings_gateway,
+                settings_model_credentials::decrypt,
+                settings_profile_available,
+            ));
             let loader = snapshots.clone();
             let source = management.clone();
             self.state.model_settings_loader = Some(Arc::new(move |scope, root| {
-                loader.load(&runtime, &source, scope, root)
+                loader.load(
+                    &runtime,
+                    scope,
+                    || read_optional_model_settings(root, Path::new(".cac/settings.local.json")),
+                    |bytes, publish_routes| source.publish_project(scope, bytes, publish_routes),
+                )
             }));
             self.state.model_settings_refresh = Some(Arc::new(move |scope| {
                 let snapshots = snapshots.clone();

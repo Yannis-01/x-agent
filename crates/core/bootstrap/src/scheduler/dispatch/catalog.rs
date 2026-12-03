@@ -148,7 +148,7 @@ async fn load_route_scope(
     let state = state.clone();
     let session_id = session_id.to_owned();
     tokio::task::spawn_blocking(move || {
-        crate::model_http::load_session_model_scope(
+        crate::model_scope::load_session_model_scope(
             &state,
             &session_id,
             TurnAdmissionScope::Launcher,

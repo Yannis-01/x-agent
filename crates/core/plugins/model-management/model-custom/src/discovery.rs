@@ -163,6 +163,14 @@ impl RemoteModelsFetcher {
         key: &str,
         policy: SettingsModelPolicy,
     ) -> Self {
+        let mut cache_key = cache_key(url, key, registration.provider_id());
+        if let Some(headers) = policy.header_revision {
+            // Custom headers can select a different upstream catalog.
+            let mut digest = Sha256::new();
+            digest.update(cache_key.as_bytes());
+            digest.update(headers);
+            cache_key = hex::encode(digest.finalize());
+        }
         Self {
             source: ModelSource::Settings {
                 manual: registration.clone(),
@@ -170,7 +178,7 @@ impl RemoteModelsFetcher {
                 gateway: gateway.clone(),
             },
             gateway,
-            cache_key: cache_key(url, key, registration.provider_id()),
+            cache_key,
         }
     }
 

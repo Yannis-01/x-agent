@@ -195,7 +195,7 @@ impl LocalService {
         {
             return None;
         }
-        Some(crate::model_inference::ScopedModelRuntime::for_catalog(
+        Some(crate::model_inference::catalog_runtime(
             self.state.model_catalog()?,
             self.state
                 .model_selector()

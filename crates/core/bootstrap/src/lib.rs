@@ -35,6 +35,7 @@ mod model_http;
 mod model_inference;
 mod model_probe;
 mod model_provider_http;
+mod model_scope;
 mod models;
 mod notifications;
 pub mod observability;

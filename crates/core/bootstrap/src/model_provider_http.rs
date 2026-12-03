@@ -3,7 +3,8 @@
 use crate::{
     ServerState,
     device_credentials::TokenScope,
-    model_http::{identify_other_scope, resolve_model_workspace},
+    model_http::{ModelHttpError, identify_other_scope},
+    model_scope::resolve_model_workspace,
     service::{prepare_settings_models, settings_model_credentials},
     write_json::WriteJson,
 };
@@ -14,27 +15,26 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, patch, put},
 };
-use codeagent_plugin_configuration_and_feature_flags::settings::{
-    document::parse_file, storage::FileTarget,
-};
-use codeagent_plugin_model_custom::provider_store::{
-    self, DeclaredCandidate, DeclaredCandidates, ModelRowPatch, ProviderCredential,
-    ProviderMutation, ProviderPatch, ProviderRetry, StoreError,
-};
 use codeagent_plugin_cac_llm::{HttpsCodecRegistry, HttpsModelGateway};
+use codeagent_plugin_configuration_and_feature_flags::settings::{
+    document::parse_file,
+    storage::{FileTarget, LockedFile},
+};
+use codeagent_plugin_model_custom::{
+    LockedProviderSettings, ProviderManagement as ManagedProviders, ProviderManagementError,
+    ProviderManagementPolicy,
+    provider_store::{
+        DeclaredCandidate, ModelRowPatch, ProviderCredential, ProviderMutation, ProviderPatch,
+        ProviderRetry, StoreError,
+    },
+};
 use configuration_and_feature_flags_contracts::settings::{
     Document, SettingsError, WritableSource,
 };
 use core_contracts::ModelRouteScope;
 use serde::Deserialize;
 use serde_json::json;
-use std::{
-    collections::BTreeMap,
-    io,
-    path::Path as FilePath,
-    sync::Mutex,
-    time::Duration,
-};
+use std::{collections::BTreeMap, io, path::Path as FilePath, time::Duration};
 use zeroize::Zeroizing;
 
 #[cfg(test)]
@@ -72,14 +72,7 @@ pub(crate) fn is_provider_write(method: &Method, path: &str) -> bool {
 
 pub(crate) struct ProviderManagement {
     user: FileTarget,
-    published: Mutex<PublishedSettings>,
-}
-
-struct PublishedSettings {
-    document: Document,
-    declared: DeclaredCandidates,
-    projects: BTreeMap<ModelRouteScope, DeclaredCandidates>,
-    publication_pending: bool,
+    providers: ManagedProviders,
 }
 
 impl ProviderManagement {
@@ -91,43 +84,35 @@ impl ProviderManagement {
             .transpose()
             .map_err(|_| io::Error::other("could not read the initial provider settings"))?
             .unwrap_or_default();
-        let declared = declarations(&document, true)?;
-        Ok(Self {
-            user,
-            published: Mutex::new(PublishedSettings {
-                document,
-                declared,
-                projects: BTreeMap::new(),
-                publication_pending: false,
-            }),
-        })
+        let providers = ManagedProviders::new(
+            document,
+            ProviderManagementPolicy {
+                valid_base_url: HttpsModelGateway::is_supported_base_url,
+                has_environment_credential: |name| {
+                    std::env::var(name)
+                        .ok()
+                        .map(Zeroizing::new)
+                        .is_some_and(|value| !value.trim().is_empty())
+                },
+                profile_available: |profile| HttpsCodecRegistry::builtins().contains(profile),
+                protect_credential: settings_model_credentials::encrypt,
+            },
+        )?;
+        Ok(Self { user, providers })
     }
 
-    /// Commit diagnostics only when the corresponding scoped routes publish.
     pub(crate) fn publish_project(
         &self,
         scope: &ModelRouteScope,
         bytes: Option<&[u8]>,
         publish_routes: impl FnOnce() -> io::Result<()>,
     ) -> io::Result<()> {
-        let declared = bytes
-            .map(|bytes| {
-                let document = parse_file(bytes)
-                    .map_err(|_| io::Error::other("could not read workspace provider settings"))?;
-                declarations(&document, false)
-            })
-            .transpose()?;
-        let mut published = self
-            .published
-            .lock()
-            .map_err(|_| io::Error::other("provider publication is unavailable"))?;
-        publish_routes()?;
-        if let Some(declared) = declared {
-            published.projects.insert(scope.clone(), declared);
-        } else {
-            published.projects.remove(scope);
-        }
-        Ok(())
+        let document = bytes
+            .map(parse_file)
+            .transpose()
+            .map_err(|_| io::Error::other("could not read workspace provider settings"))?;
+        self.providers
+            .publish_project(scope, document.as_ref(), publish_routes)
     }
 
     pub(crate) fn with_catalog_declarations<T>(
@@ -135,16 +120,7 @@ impl ProviderManagement {
         scope: Option<&ModelRouteScope>,
         project: impl FnOnce(BTreeMap<String, DeclaredCandidate>) -> T,
     ) -> io::Result<T> {
-        let published = self
-            .published
-            .lock()
-            .map_err(|_| io::Error::other("provider publication is unavailable"))?;
-        let mut declared = published.declared.providers.clone();
-        if let Some(overlay) = scope.and_then(|scope| published.projects.get(scope)) {
-            declared.retain(|id, _| !overlay.legacy_provider_ids.contains(id));
-            declared.extend(overlay.providers.clone());
-        }
-        Ok(project(declared))
+        self.providers.with_catalog_declarations(scope, project)
     }
 
     pub(crate) fn probe_unavailable_reason(
@@ -152,14 +128,7 @@ impl ProviderManagement {
         scope: Option<&ModelRouteScope>,
         provider_id: &str,
     ) -> &'static str {
-        self.with_catalog_declarations(scope, |declared| {
-            declared
-                .get(provider_id)
-                .map_or("provider_not_found", |entry| {
-                    entry.unavailable_reason.code()
-                })
-        })
-        .unwrap_or("provider_unavailable")
+        self.providers.probe_unavailable_reason(scope, provider_id)
     }
 
     fn apply(
@@ -169,117 +138,56 @@ impl ProviderManagement {
         provider_id: &str,
         mutation: ProviderMutation,
     ) -> Result<(), Response> {
-        let mut published = self.published.lock().map_err(|_| unavailable())?;
         let catalog = state.model_catalog().ok_or_else(unavailable)?;
         let custom = state
             .active_custom_models
             .as_ref()
             .ok_or_else(unavailable)?;
-
-        // The config engine's physical lock serializes other writers to this file too.
-        // Keep it held across the commit and runtime publication.
-        let mut file = self
-            .user
-            .lock(WritableSource::User, Duration::from_secs(2))
-            .map_err(|_| unavailable())?;
-        let project = project_document(project_file)?;
-        let current = file.document().cloned().unwrap_or_default();
-        let mut draft = current.clone();
-        provider_store::apply(
-            &mut draft,
-            project.as_ref(),
-            provider_id,
-            mutation,
-            HttpsModelGateway::is_supported_base_url,
-            settings_model_credentials::encrypt,
-        )
-        .map_err(store_error)?;
-        if draft == current && !published.publication_pending {
-            return Ok(());
-        }
-        let declared = declarations(&draft, true).map_err(|_| unavailable())?;
-        let prepare = |document: &Document| {
-            let bytes = Zeroizing::new(serde_json::to_vec(document)?);
-            prepare_settings_models(Some(bytes.as_slice()))
-        };
-        let (default, registrations) = match prepare(&draft).map_err(|_| {
-            failure(
-                StatusCode::BAD_REQUEST,
-                "provider_invalid_settings",
-                "The resulting provider configuration cannot be used",
+        self.providers
+            .apply(
+                || {
+                    let file = self
+                        .user
+                        .lock(WritableSource::User, Duration::from_secs(2))?;
+                    Ok(LockedSettings {
+                        file,
+                        target: &self.user,
+                    })
+                },
+                || project_document(project_file),
+                provider_id,
+                mutation,
+                |document| {
+                    let bytes = Zeroizing::new(serde_json::to_vec(document)?);
+                    let prepared = prepare_settings_models(Some(bytes.as_slice()))?;
+                    Ok(match prepared {
+                        Some((default, registrations)) => (Some(default), registrations),
+                        None => (None, Vec::new()),
+                    })
+                },
+                |default, registrations| custom.replace_deployment(catalog, default, registrations),
             )
-        })? {
-            Some((default, registrations)) => (Some(default), registrations),
-            None => (None, Vec::new()),
-        };
-        if project != project_document(project_file)? {
-            return Err(failure(
-                StatusCode::CONFLICT,
-                "provider_project_changed",
-                "Workspace provider settings changed during this request",
-            ));
-        }
-        if let Err(error) = file.commit(draft.clone()) {
-            if matches!(error, SettingsError::CommitUnconfirmed { .. }) {
-                published.publication_pending = true;
-            }
-            return Err(unavailable());
-        }
-        if custom
-            .replace_deployment(catalog, default, registrations)
-            .is_ok()
-        {
-            published.document = draft;
-            published.declared = declared;
-            published.publication_pending = false;
-            return Ok(());
-        }
-
-        // A failed publication leaves the previous runtime generation intact. Rebuild
-        // from the committed file to reconcile rather than publishing a stale draft.
-        published.publication_pending = true;
-        if let Ok(Some(committed)) = self.user.read()
-            && let Ok(prepared) = prepare(&committed)
-            && let Ok(declared) = declarations(&committed, true)
-        {
-            let (default, registrations) = match prepared {
-                Some((default, registrations)) => (Some(default), registrations),
-                None => (None, Vec::new()),
-            };
-            if custom
-                .replace_deployment(catalog, default, registrations)
-                .is_ok()
-            {
-                published.document = committed;
-                published.declared = declared;
-                published.publication_pending = false;
-            }
-        }
-        Err(failure(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "provider_publish_failed",
-            "Provider settings were saved but initial model publication failed",
-        ))
+            .map_err(management_error)
     }
 }
 
-fn declarations(document: &Document, user_scope: bool) -> io::Result<DeclaredCandidates> {
-    provider_store::declared_candidates_with_profiles(
-        document,
-        HttpsModelGateway::is_supported_base_url,
-        |name| {
-            user_scope
-                && name
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
-                && std::env::var(name)
-                    .ok()
-                    .map(Zeroizing::new)
-                    .is_some_and(|value| !value.trim().is_empty())
-        },
-        |profile| HttpsCodecRegistry::builtins().contains(profile),
-    )
-    .map_err(|_| io::Error::other("could not inspect provider settings"))
+struct LockedSettings<'a> {
+    file: LockedFile,
+    target: &'a FileTarget,
+}
+
+impl LockedProviderSettings for LockedSettings<'_> {
+    fn document(&self) -> Option<&Document> {
+        self.file.document()
+    }
+
+    fn commit(&mut self, draft: Document) -> Result<(), SettingsError> {
+        self.file.commit(draft).map(|_| ())
+    }
+
+    fn read_committed(&self) -> Result<Option<Document>, SettingsError> {
+        self.target.read()
+    }
 }
 
 #[derive(Deserialize)]
@@ -345,6 +253,7 @@ impl ManagementRequest {
             self.query.workspace.as_deref(),
             self.query.directory.as_deref(),
         )
+        .map_err(ModelHttpError::from)
         .map_err(IntoResponse::into_response)?;
         root.map(|(scope, root)| {
             if root == "." && scope.workspace_id.as_deref() == Some("workspace-local") {
@@ -362,11 +271,8 @@ impl ManagementRequest {
     }
 }
 
-fn project_document(file: Option<&FileTarget>) -> Result<Option<Document>, Response> {
-    file.map(FileTarget::read)
-        .transpose()
-        .map(Option::flatten)
-        .map_err(|_| unavailable())
+fn project_document(file: Option<&FileTarget>) -> Result<Option<Document>, SettingsError> {
+    file.map(FileTarget::read).transpose().map(Option::flatten)
 }
 
 async fn list(request: ManagementRequest) -> Response {
@@ -377,14 +283,10 @@ async fn list(request: ManagementRequest) -> Response {
             .model_provider_management
             .as_ref()
             .ok_or_else(unavailable)?;
-        let published = management.published.lock().map_err(|_| unavailable())?;
-        let project = project_document(file.as_ref())?;
-        let providers = provider_store::summaries(
-            &published.document,
-            project.as_ref(),
-            HttpsModelGateway::is_supported_base_url,
-        )
-        .map_err(store_error)?;
+        let providers = management
+            .providers
+            .list(|| project_document(file.as_ref()))
+            .map_err(management_error)?;
         Ok(([(header::CACHE_CONTROL, "no-store")], Json(providers)).into_response())
     })
     .await
@@ -535,6 +437,28 @@ fn store_error(error: StoreError) -> Response {
         _ => StatusCode::OK,
     };
     failure(status, error.code(), error.reason())
+}
+
+fn management_error(error: ProviderManagementError) -> Response {
+    match error {
+        ProviderManagementError::Unavailable => unavailable(),
+        ProviderManagementError::Mutation(error) => store_error(error),
+        ProviderManagementError::InvalidSettings => failure(
+            StatusCode::BAD_REQUEST,
+            "provider_invalid_settings",
+            "The resulting provider configuration cannot be used",
+        ),
+        ProviderManagementError::ProjectChanged => failure(
+            StatusCode::CONFLICT,
+            "provider_project_changed",
+            "Workspace provider settings changed during this request",
+        ),
+        ProviderManagementError::PublishFailed => failure(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "provider_publish_failed",
+            "Provider settings were saved but initial model publication failed",
+        ),
+    }
 }
 
 fn failure(status: StatusCode, code: &'static str, reason: &'static str) -> Response {
