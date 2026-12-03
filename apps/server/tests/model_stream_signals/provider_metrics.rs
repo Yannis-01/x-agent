@@ -57,42 +57,6 @@ async fn interrupted_stream_records_first_token_and_omits_unsettled_throughput()
     assert!(data_sets(&metrics).all(|metric| metric.name != RATE));
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn local_flags_control_otlp_on_the_normal_server_entry() {
-    for disabled in [false, true] {
-        let (endpoint, mut received, collector) = start_collector().await;
-        let temp = tempfile::tempdir().unwrap();
-        let dir = temp.path().canonicalize().unwrap();
-        let model = model::Model::start().await;
-        let mut service =
-            FixtureService::start_with_options(&dir, model.address, &endpoint, |command| {
-                command.env("HOME", &dir).env("USERPROFILE", &dir).env(
-                    "CODEAGENT3_INTERNAL_FC_OVERRIDES",
-                    serde_json::json!({"DISABLE_NONESSENTIAL_TRAFFIC": disabled}).to_string(),
-                );
-            });
-        let addr = service.address(&dir).await;
-        create_session(addr, SESSION).await;
-        request_stop(addr).await;
-        service.wait().await;
-        if disabled {
-            assert!(
-                matches!(
-                    received.try_recv(),
-                    Err(tokio::sync::mpsc::error::TryRecvError::Empty)
-                ),
-                "disabled Core published OTLP metrics"
-            );
-        } else {
-            assert!(
-                received.try_recv().is_ok(),
-                "no OTLP metrics in the control process"
-            );
-        }
-        collector.abort();
-    }
-}
-
 async fn collect_stream_metrics(completed: bool) -> ExportMetricsServiceRequest {
     let (endpoint, mut received, collector) = start_collector().await;
     let directory = tempfile::tempdir().unwrap();

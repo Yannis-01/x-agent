@@ -126,12 +126,10 @@ async fn explicit_opt_in_exports_three_signals_to_loopback_collector() {
             .add_service(MetricsServiceServer::new(collector))
             .serve_with_incoming(TcpListenerStream::new(listener)),
     );
-    let providers = configure(variables(&[(ENDPOINT, &endpoint)]), |config| {
-        Providers::new(config, Default::default())
-    })
-    .unwrap()
-    .unwrap()
-    .unwrap();
+    let providers = configure(variables(&[(ENDPOINT, &endpoint)]), Providers::new)
+        .unwrap()
+        .unwrap()
+        .unwrap();
     tracing::subscriber::with_default(subscriber(Some(&providers), std::io::sink), || {
         tracing::warn!(detail = "sensitive-marker", "untrusted_detail");
         tracing::error!(target: LOCAL_SECURITY_TARGET, severity = "P0", "fixture emergency");

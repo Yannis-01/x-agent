@@ -732,7 +732,6 @@ async fn run_service(
     } else {
         println!("CodeAgent listening on http://{}", service.local_addr()?);
     }
-    observability.bind_feature_flags(&mut service);
     observability.ready();
     let serve = async {
         // 各模式均持有完整的服务状态，只将实际选中的服务循环放入堆中。

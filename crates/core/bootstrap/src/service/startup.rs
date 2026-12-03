@@ -521,7 +521,6 @@ impl LocalService {
                     http,
                     instance_lock,
                     runtime,
-                    telemetry_traffic: None,
                     sdk_ready: false,
                     resident_sdk: false,
                     transport,

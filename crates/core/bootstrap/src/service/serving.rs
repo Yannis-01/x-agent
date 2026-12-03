@@ -859,7 +859,6 @@ impl LocalService {
                 reattachment_incomplete,
             },
             &mut self.runtime,
-            self.telemetry_traffic.as_deref(),
             &self.artifact_gateway,
             &self.status_file,
             self.instance_lock,
@@ -1102,7 +1101,6 @@ struct ShutdownTasks {
 async fn finish_serving(
     tasks: ShutdownTasks,
     runtime: &mut super::builtin_runtime::BuiltinRuntime,
-    telemetry_traffic: Option<&crate::observability::TrafficGate>,
     artifact_gateway: &crate::ArtifactGateway,
     status_file: &super::StatusFile,
     instance_lock: Arc<std::fs::File>,
@@ -1164,7 +1162,7 @@ async fn finish_serving(
     } else {
         Ok(())
     };
-    let disposed = LocalService::shutdown_runtime(runtime, telemetry_traffic).await;
+    let disposed = runtime.shutdown().await.map_err(io::Error::other);
     // 各清理阶段已经执行完毕。合并结果时保留先发生阶段的错误。
     let result = served
         .and(backup_done)

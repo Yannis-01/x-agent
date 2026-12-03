@@ -105,7 +105,6 @@ pub struct LocalService {
     // 外部持久化任务可克隆此租约，避免服务 Future 结束后与下一实例并发写入。
     instance_lock: Arc<File>,
     runtime: BuiltinRuntime,
-    telemetry_traffic: Option<Arc<crate::observability::TrafficGate>>,
     pub(crate) resident_sdk: bool,
     sdk_ready: bool,
     transport: Transport,
@@ -232,24 +231,6 @@ impl LocalService {
     /// Internal feature decisions for trusted callers hosted with this Core instance.
     pub fn feature_flags(&self) -> Option<Arc<FeatureFlagSdk>> {
         self.runtime.service().ok()
-    }
-
-    pub(crate) fn bind_telemetry_traffic(
-        &mut self,
-        traffic: Arc<crate::observability::TrafficGate>,
-    ) {
-        self.telemetry_traffic = Some(traffic);
-    }
-
-    async fn shutdown_runtime(
-        runtime: &mut BuiltinRuntime,
-        traffic: Option<&crate::observability::TrafficGate>,
-    ) -> io::Result<()> {
-        if let Some(traffic) = traffic {
-            // The OTLP providers can flush after Cordis has retired the source.
-            traffic.freeze();
-        }
-        runtime.shutdown().await
     }
 
     /// 为本机 API 注入已安装插件清单。安装和启停仍由可信宿主执行。

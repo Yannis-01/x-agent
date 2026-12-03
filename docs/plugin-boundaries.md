@@ -142,7 +142,7 @@ bootstrap 提供内置 HTTP 路由和本地服务鉴权策略，并在宿主完�
 
 `configuration_and_feature_flags` 发布 `FeatureFlagSdk`、`OverrideStore`、`AttributeStore` 和 `FeatureRegistry` 四个类型化服务。插件内的 `src/feature_flags/` 负责进程配置、求值及刷新，`src/plugin/feature_flags.rs` 负责 Cordis 装配。业务插件从 Cordis 声明并取得需要的服务。查值依次使用会话覆写、进程覆写、Profile 远程配置覆写、宿主注入的可选 provider 和默认值。`FeatureRegistry` 为未传入默认值的评估声明兜底值，`get_feature_value` 使用调用方提供的默认值。Profile 的 `feature_flags` 映射随授权的 Profile 状态响应返回。热更新时显式提交该字段会替换整张映射，提交空映射可清除覆写。已接受的映射跨服务重启保留。在同一进程并发服务多个请求时，调用方通过 `get_feature_value_with` 传递当前请求的会话、模型及客户端属性。
 
-进程覆写由 `CODEAGENT3_INTERNAL_FC_OVERRIDES` 提供。宿主注入 provider 时，Core 接纳其预热快照并由 Cordis 代次管理后台首拉和可选轮询。OTLP 导出器通过 `DISABLE_NONESSENTIAL_TRAFFIC` 消费评估结果。
+进程覆写由 `CODEAGENT3_INTERNAL_FC_OVERRIDES` 提供。宿主注入 provider 时，Core 接纳其预热快照并由 Cordis 代次管理后台首拉和可选轮询。
 
 登录域的账号定向、账号令牌兼容和账号变化后的刷新留待身份域契约就绪后接入。TUI 和无界面客户端的本地开关实例、会话属性采集、启动与退出生命周期及跨进程缓存验收留待后续交付。
 
@@ -157,7 +157,6 @@ cargo test --locked -p codeagent-plugin-configuration-and-feature-flags
 cargo test --locked -p codeagent-core --test feature_flags
 cargo test --locked -p codeagent-core --test local_service feature_flag_profile_updates
 cargo test --locked -p core-sdk --test transport_contract profile_operator_confirms_the_original_command_and_pins_the_listener
-cargo test --locked -p codeagent-core --test model_stream_signals
 ```
 
 SDK 自身的测试在独立仓的固定提交检出中执行 `cargo test --locked`。

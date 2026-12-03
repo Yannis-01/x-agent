@@ -15,9 +15,6 @@ use configuration_and_feature_flags_contracts::services::feature_flags::{
 use serde_json::Value;
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
-/// Structured logging target for feature flag providers.
-pub const LOG_TARGET: &str = "codeagent_feature_flags";
-
 #[derive(Clone, Default)]
 /// Settings used to initialize Core's feature-flag plugin.
 pub struct FeatureFlagsConfig {

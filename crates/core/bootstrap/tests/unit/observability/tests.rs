@@ -5,49 +5,6 @@ use std::{cell::Cell, collections::BTreeMap, env};
 mod collector;
 
 #[test]
-fn otlp_gate_requires_live_flags_until_the_shutdown_decision_is_frozen() {
-    use configuration_and_feature_flags_contracts::{
-        feature_flags::{FeatureAttributes, FeatureEvaluation, FeatureSource},
-        services::feature_flags::{FeatureFlagBackend, FeatureFlagSdk},
-    };
-    use std::sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    };
-    use tokio::sync::watch;
-
-    struct Flags(AtomicBool);
-    impl FeatureFlagBackend for Flags {
-        fn evaluate(&self, key: &str, _: &FeatureAttributes) -> Option<FeatureEvaluation> {
-            assert_eq!(key, super::DISABLE_TRAFFIC);
-            Some(FeatureEvaluation::new(
-                self.0.load(Ordering::Relaxed).into(),
-                FeatureSource::RemoteDefault,
-            ))
-        }
-
-        fn subscribe(&self) -> watch::Receiver<u64> {
-            unreachable!("OTLP only evaluates the current value")
-        }
-    }
-
-    let gate = super::TrafficGate::new();
-    assert!(gate.disabled());
-    let flags = Arc::new(Flags(AtomicBool::new(false)));
-    assert!(
-        gate.flags
-            .set(Arc::new(FeatureFlagSdk::new(flags.clone())))
-            .is_ok()
-    );
-    assert!(!gate.disabled());
-
-    flags.0.store(true, Ordering::Relaxed);
-    gate.freeze();
-    flags.0.store(false, Ordering::Relaxed);
-    assert!(gate.disabled());
-}
-
-#[test]
 fn local_logging_accepts_security_and_plugin_dependency_diagnostics() {
     use std::{
         io,

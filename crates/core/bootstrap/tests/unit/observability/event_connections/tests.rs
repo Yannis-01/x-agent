@@ -101,7 +101,7 @@ async fn exports_live_connection_counts_by_transport_and_returns_to_zero() {
             config::ENDPOINT => Ok(endpoint.clone()),
             _ => Err(env::VarError::NotPresent),
         },
-        |config| Providers::new(config, Default::default()),
+        Providers::new,
     )
     .unwrap()
     .unwrap()
