@@ -58,7 +58,7 @@ pub(crate) struct TrustedStartupPlugins {
     /// 可信宿主为进程内对话指定的模型，生命周期跟随本次 Cordis 挂载。
     pub(super) agent_model: Option<codeagent_plugin_agent_runtime::SharedModel>,
     pub(super) package_trust: Option<TrustedKeyRing>,
-    feature_flags: Option<FeatureFlagStartupFactory>,
+    pub(super) feature_flags: Option<FeatureFlagStartupFactory>,
     pub(super) policy_rules: Vec<codeagent_plugin_security_checks::PolicyRule>,
     pub(super) write_telemetry: Option<WriteTelemetrySink>,
     pub(super) tool_telemetry: Option<ToolTelemetrySink>,

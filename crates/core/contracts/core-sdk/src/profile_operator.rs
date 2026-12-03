@@ -5,9 +5,8 @@ use crate::{
     transport::{LoopbackTransport, REQUEST_TIMEOUT},
     wire::is_lower_hex_digest,
 };
-use core_wire::profile::ProfilePreview;
-pub use core_wire::profile::{ProfileHealth, ProfileRateLimit, ProfileReceipt, ProfileStatus};
 use http::{Method, StatusCode};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{fmt, net::SocketAddr};
 use zeroize::Zeroizing;
@@ -29,6 +28,38 @@ pub struct ProfileCommand {
     pub request_id: String,
     pub idempotency_key: String,
     pub change: ProfileChange,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct ProfileStatus {
+    pub revision: u64,
+    pub snapshot_id: String,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub previous_snapshot_id: Option<String>,
+    pub schema_version: u32,
+    pub rate_limit: ProfileRateLimit,
+    pub plugin_health: ProfileHealth,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct ProfileRateLimit {
+    pub token_bucket_capacity: u32,
+    pub token_bucket_refill_per_second: u32,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct ProfileHealth {
+    pub window_seconds: u64,
+    pub error_rate_percent: u8,
+    pub p95_baseline_multiplier: u8,
+    pub cooldown_seconds: u64,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct ProfileReceipt {
+    pub state: String,
+    pub revision: u64,
+    pub snapshot_id: String,
 }
 
 pub struct ProfileConfirmation {
@@ -57,6 +88,15 @@ impl fmt::Debug for ProfileConfirmation {
             .field("expires_in_seconds", &self.expires_in_seconds)
             .finish_non_exhaustive()
     }
+}
+
+#[derive(Deserialize)]
+struct Preview {
+    state: String,
+    revision: u64,
+    confirmation_token: String,
+    expires_in_seconds: u64,
+    fields: Vec<String>,
 }
 
 impl ProfileOperator {
@@ -109,7 +149,7 @@ impl ProfileOperator {
         command: &ProfileCommand,
     ) -> Result<ProfileConfirmation, ClientError> {
         command.validate()?;
-        let preview: ProfilePreview = self.post(command, None).await?;
+        let preview: Preview = self.post(command, None).await?;
         let token = Zeroizing::new(preview.confirmation_token);
         if preview.state != "confirmation_required"
             || preview.revision != command.expected_revision

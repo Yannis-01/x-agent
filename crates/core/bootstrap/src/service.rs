@@ -172,6 +172,36 @@ impl LocalService {
         self.state.storage_service.clone()
     }
 
+    /// Bind model inference for a trusted host caller with an already authorized context.
+    /// The scheduler binds admitted Turns through their verified provider snapshot.
+    pub fn model_inference<'a>(
+        &'a self,
+        context: core_contracts::CallContext,
+        routes: Option<&'a core_contracts::ModelRouteScope>,
+    ) -> Option<impl model_access_contracts::inference::LlmRuntimeApi + 'a> {
+        let workspace = context
+            .workspace_id
+            .as_ref()
+            .map(core_contracts::WorkspaceId::as_str);
+        if context.turn_id.is_some()
+            || routes.map_or(workspace.is_some(), |scope| {
+                scope.owner_id != context.subject_id.as_str()
+                    || scope.workspace_id.as_deref() != workspace
+            })
+        {
+            return None;
+        }
+        Some(crate::model_inference::ScopedModelRuntime {
+            catalog: self.state.model_catalog()?,
+            selector: self
+                .state
+                .model_selector()
+                .map(|selector| selector as &dyn model_access_contracts::ModelSelectionBackend),
+            routes,
+            context,
+        })
+    }
+
     pub(super) fn published_profile(
         &self,
     ) -> Option<codeagent_plugin_configuration_and_feature_flags::PublishedProfile> {

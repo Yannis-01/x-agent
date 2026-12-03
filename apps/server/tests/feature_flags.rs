@@ -1,7 +1,6 @@
 //! Verify that the default Core can serve local flags without a vendor provider.
 
 use axum::{Router, http::StatusCode};
-use codeagent_plugin_configuration_and_feature_flags::Profile;
 use configuration_and_feature_flags_contracts::feature_flags::{FeatureSource, OverrideLevel};
 use core_bootstrap::{LocalService, ReasonCode, StatusFile};
 use serde_json::json;
@@ -82,10 +81,9 @@ async fn base_core_ignores_flaghub_configuration_without_a_provider() {
 
 async fn check_local_flags(directory: &Path) {
     let data = directory.join("core");
-    let profile = Profile::from_yaml("test", "feature_flags: {profile_flag: true}").unwrap();
     let service = timeout(
         Duration::from_secs(8),
-        LocalService::open_with_profile(&data, "127.0.0.1:0".parse().unwrap(), "fixture", &profile),
+        LocalService::open(&data, "127.0.0.1:0".parse().unwrap(), "fixture"),
     )
     .await
     .unwrap()
@@ -95,14 +93,12 @@ async fn check_local_flags(directory: &Path) {
         ReasonCode::Ready
     );
     let flags = service.feature_flags().unwrap();
-    for (name, level) in [
-        ("process_flag", OverrideLevel::Process),
-        ("profile_flag", OverrideLevel::Remote),
-    ] {
-        let evaluation = flags.eval_feature(name);
-        assert_eq!(evaluation.value, json!(true));
-        assert_eq!(evaluation.source, FeatureSource::Override(level));
-    }
+    let evaluation = flags.eval_feature("process_flag");
+    assert_eq!(evaluation.value, json!(true));
+    assert_eq!(
+        evaluation.source,
+        FeatureSource::Override(OverrideLevel::Process)
+    );
     assert!(!flags.is_on("flaghub_only"));
     assert!(flags.get_feature_value("unknown", true));
     let mut revisions = flags.subscribe();

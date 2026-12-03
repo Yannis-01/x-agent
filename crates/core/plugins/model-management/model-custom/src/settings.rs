@@ -1,6 +1,7 @@
 use crate::{ProviderRegistration, discovery::RemoteModelsFetcher, retry::RetryAdapter};
 use core_contracts::{
-    CustomModelCache, CustomModelGateway, ModelProviderInfo, ModelRef, ModelRole,
+    CustomModelCache, CustomModelGateway, Modality, ModelAdapter, ModelCapabilities,
+    ModelProviderInfo, ModelRef, ModelRole,
 };
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -90,10 +91,108 @@ pub struct CustomProviderSettings {
     capabilities: BTreeMap<String, ModelSettingsCapabilities>,
 }
 
-#[derive(Deserialize, Default)]
+#[derive(Clone, Deserialize, Default, Eq, PartialEq)]
 #[serde(rename_all = "camelCase")]
-struct ModelSettingsCapabilities {
+pub(super) struct ModelSettingsCapabilities {
+    context_window: Option<u64>,
+    max_input_tokens: Option<u64>,
     max_output_tokens: Option<u64>,
+    max_thinking_tokens: Option<u64>,
+    input_modalities: Option<Vec<String>>,
+    output_modalities: Option<Vec<String>>,
+}
+
+impl ModelSettingsCapabilities {
+    fn overlay(&mut self, configured: &Self) {
+        self.context_window = configured.context_window.or(self.context_window);
+        self.max_input_tokens = configured.max_input_tokens.or(self.max_input_tokens);
+        self.max_output_tokens = configured.max_output_tokens.or(self.max_output_tokens);
+        self.max_thinking_tokens = configured.max_thinking_tokens.or(self.max_thinking_tokens);
+        if let Some(input) = &configured.input_modalities {
+            self.input_modalities = Some(input.clone());
+        }
+        if let Some(output) = &configured.output_modalities {
+            self.output_modalities = Some(output.clone());
+        }
+    }
+
+    pub(super) fn max_output_tokens(&self) -> Option<u64> {
+        self.max_output_tokens.filter(|limit| *limit != 0)
+    }
+
+    pub(super) fn apply(&self, mut capabilities: ModelCapabilities) -> ModelCapabilities {
+        let as_limit = |limit: Option<u64>| {
+            limit
+                .and_then(|limit| u32::try_from(limit).ok())
+                .filter(|limit| *limit != 0)
+        };
+        capabilities.context_window = as_limit(self.context_window).or(capabilities.context_window);
+        capabilities.max_input_tokens =
+            as_limit(self.max_input_tokens).or(capabilities.max_input_tokens);
+        capabilities.max_output_tokens =
+            as_limit(self.max_output_tokens()).or(capabilities.max_output_tokens);
+        capabilities.max_thinking_tokens =
+            as_limit(self.max_thinking_tokens).or(capabilities.max_thinking_tokens);
+        capabilities.input_modalities = modalities(
+            self.input_modalities.as_deref(),
+            capabilities.input_modalities,
+        );
+        capabilities.output_modalities = modalities(
+            self.output_modalities.as_deref(),
+            capabilities.output_modalities,
+        );
+        capabilities
+    }
+}
+
+fn modalities(
+    configured: Option<&[String]>,
+    supported: Option<Vec<Modality>>,
+) -> Option<Vec<Modality>> {
+    let Some(configured) = configured else {
+        return supported;
+    };
+    Some(
+        configured
+            .iter()
+            .map(|name| match name.as_str() {
+                "text" => Modality::Text,
+                "image" => Modality::Image,
+                "audio" => Modality::Audio,
+                "video" => Modality::Video,
+                _ => Modality::Other(name.clone()),
+            })
+            .filter(|modality| {
+                supported
+                    .as_ref()
+                    .is_none_or(|supported| supported.contains(modality))
+            })
+            .collect(),
+    )
+}
+
+#[derive(Clone, Eq, PartialEq)]
+pub(super) struct SettingsModelPolicy {
+    capabilities: BTreeMap<String, ModelSettingsCapabilities>,
+    max_retries: u32,
+    credential_revision: [u8; 32],
+}
+
+impl SettingsModelPolicy {
+    pub(super) fn configure_adapter(
+        &self,
+        model: &str,
+        adapter: Arc<dyn ModelAdapter>,
+        roles: Vec<ModelRole>,
+    ) -> Arc<dyn ModelAdapter> {
+        RetryAdapter::configured(
+            adapter,
+            self.max_retries,
+            self.capabilities.get(model).cloned().unwrap_or_default(),
+            roles,
+            Some(self.credential_revision),
+        )
+    }
 }
 
 #[derive(Deserialize)]
@@ -107,7 +206,18 @@ struct RetrySettings {
 pub enum ModelProtocol<'a> {
     OpenAiChat,
     OpenAiResponses,
-    Unregistered(&'a str),
+    /// A named profile requiring resolution by the host's codec registry.
+    Named(&'a str),
+}
+
+impl<'a> ModelProtocol<'a> {
+    pub fn profile(self) -> &'a str {
+        match self {
+            Self::OpenAiChat => "openai-chat",
+            Self::OpenAiResponses => "openai-responses",
+            Self::Named(profile) => profile,
+        }
+    }
 }
 
 impl CustomProviderSettings {
@@ -115,7 +225,7 @@ impl CustomProviderSettings {
         match self.protocol.as_deref() {
             None | Some("openai" | "openai-chat") => ModelProtocol::OpenAiChat,
             Some("openai-responses") => ModelProtocol::OpenAiResponses,
-            Some(protocol) => ModelProtocol::Unregistered(protocol),
+            Some(protocol) => ModelProtocol::Named(protocol),
         }
     }
 
@@ -236,6 +346,7 @@ impl CustomSettings {
             false,
             false,
             None,
+            |profile| profile == "openai-chat",
         )
     }
 
@@ -247,12 +358,27 @@ impl CustomSettings {
         allow_environment: bool,
         cache: Option<Arc<dyn CustomModelCache>>,
     ) -> io::Result<Option<(ModelRef, Vec<ProviderRegistration>)>> {
+        self.prepare_models_with_profiles(connect, decrypt, allow_environment, cache, |profile| {
+            matches!(profile, "openai-chat" | "openai-responses")
+        })
+    }
+
+    /// Use the host codec registry to admit named profiles before accessing credentials.
+    pub fn prepare_models_with_profiles(
+        &self,
+        connect: impl Fn(ModelProtocol<'_>, &str, &str) -> io::Result<Arc<dyn CustomModelGateway>>,
+        decrypt: impl Fn(&str) -> io::Result<Zeroizing<String>>,
+        allow_environment: bool,
+        cache: Option<Arc<dyn CustomModelCache>>,
+        profile_available: impl Fn(&str) -> bool,
+    ) -> io::Result<Option<(ModelRef, Vec<ProviderRegistration>)>> {
         self.prepare_providers(
             |protocol, url, key| connect(protocol, url, key).map(Some),
             decrypt,
             allow_environment,
             true,
             cache,
+            profile_available,
         )
     }
 
@@ -267,11 +393,12 @@ impl CustomSettings {
         allow_environment: bool,
         include_legacy: bool,
         cache: Option<Arc<dyn CustomModelCache>>,
+        profile_available: impl Fn(&str) -> bool,
     ) -> io::Result<Option<(ModelRef, Vec<ProviderRegistration>)>> {
         let mut registrations = Vec::new();
         for (id, provider) in &self.providers {
             let protocol = provider.protocol();
-            if provider.disabled || matches!(protocol, ModelProtocol::Unregistered(_)) {
+            if provider.disabled || !profile_available(protocol.profile()) {
                 continue;
             }
             if !include_legacy
@@ -294,10 +421,29 @@ impl CustomSettings {
             let Some(key) = provider.bearer(&decrypt, allow_environment)? else {
                 continue;
             };
-            let Some(gateway) = connect(protocol, url, &key)? else {
-                continue;
+            let gateway = match connect(protocol, url, &key) {
+                Ok(Some(gateway)) => gateway,
+                Ok(None) => continue,
+                Err(error)
+                    if error.kind() == io::ErrorKind::Unsupported
+                        && matches!(protocol, ModelProtocol::Named(_)) =>
+                {
+                    continue;
+                }
+                Err(error) => return Err(error),
             };
-            let credential_revision = Sha256::digest(key.as_bytes()).into();
+            let mut capabilities = self.capabilities.clone();
+            for (model, configured) in &provider.capabilities {
+                capabilities
+                    .entry(model.clone())
+                    .or_default()
+                    .overlay(configured);
+            }
+            let policy = SettingsModelPolicy {
+                capabilities,
+                max_retries: provider.max_retries(),
+                credential_revision: Sha256::digest(key.as_bytes()).into(),
+            };
             let mut seen = BTreeSet::new();
             let models: Vec<_> = [
                 Some(main),
@@ -313,25 +459,9 @@ impl CustomSettings {
                 .iter()
                 .map(|model| {
                     let adapter = gateway.model_adapter(model)?;
-                    let max_output_tokens = provider
-                        .capabilities
-                        .get(*model)
-                        .and_then(|capabilities| capabilities.max_output_tokens)
-                        .or_else(|| {
-                            self.capabilities
-                                .get(*model)
-                                .and_then(|capabilities| capabilities.max_output_tokens)
-                        })
-                        .filter(|limit| *limit > 0);
                     Ok((
                         (*model).to_owned(),
-                        RetryAdapter::configured(
-                            adapter,
-                            provider.max_retries(),
-                            max_output_tokens,
-                            provider.roles_for(model),
-                            Some(credential_revision),
-                        ),
+                        policy.configure_adapter(model, adapter, provider.roles_for(model)),
                     ))
                 })
                 .collect::<io::Result<_>>()?;
@@ -353,12 +483,12 @@ impl CustomSettings {
                     cache.clone(),
                     url,
                     &key,
-                    provider.max_retries(),
+                    policy,
                 )));
             }
             registrations.push(registration);
         }
-        if include_legacy {
+        if include_legacy && profile_available("openai-chat") {
             for (id, provider) in &self.legacy_providers {
                 if provider.disabled || self.providers.contains_key(id) {
                     continue;

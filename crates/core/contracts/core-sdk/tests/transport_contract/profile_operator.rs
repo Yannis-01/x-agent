@@ -7,7 +7,7 @@ use axum::{
     http::{HeaderMap, StatusCode, header},
     routing::{get, post},
 };
-use core_sdk::{ProfileChange, ProfileCommand, ProfileOperator, ProfileStatus};
+use core_sdk::{ProfileChange, ProfileCommand, ProfileOperator};
 use serde_json::{Value, json};
 use std::{
     io::Write,
@@ -28,18 +28,11 @@ async fn profile_operator_confirms_the_original_command_and_pins_the_listener() 
     let (address, service) = listen(profile_routes(requests.clone())).await;
     let (foreign, other_service) = listen(Router::new()).await;
     let operator = ProfileOperator::from_token(address, "profile-launch-fixture").unwrap();
-    let ProfileStatus {
-        revision,
-        snapshot_id: _,
-        previous_snapshot_id: _,
-        schema_version: _,
-        rate_limit,
-        plugin_health: _,
-    } = operator.status().await.unwrap();
-    assert_eq!(revision, 4);
-    assert_eq!(rate_limit.token_bucket_capacity, 20);
+    let status = operator.status().await.unwrap();
+    assert_eq!(status.revision, 4);
+    assert_eq!(status.rate_limit.token_bucket_capacity, 20);
     let command = ProfileCommand {
-        expected_revision: revision,
+        expected_revision: status.revision,
         request_id: "r".into(),
         idempotency_key: "k".into(),
         change: ProfileChange::Update(YAML.into()),
@@ -54,7 +47,7 @@ async fn profile_operator_confirms_the_original_command_and_pins_the_listener() 
     }
     let rollback = operator
         .prepare(&ProfileCommand {
-            expected_revision: revision,
+            expected_revision: status.revision,
             request_id: "rollback-r".into(),
             idempotency_key: "rollback-k".into(),
             change: ProfileChange::Rollback,
@@ -123,8 +116,7 @@ fn profile_routes(requests: Arc<Mutex<Vec<Value>>>) -> Router {
         assert_eq!(headers[header::AUTHORIZATION], "Bearer profile-launch-fixture");
         Json(json!({"revision":4,"snapshot_id":snapshot(4),"previous_snapshot_id":snapshot(3),"schema_version":1,
             "rate_limit":{"token_bucket_capacity":20,"token_bucket_refill_per_second":5},
-            "plugin_health":{"window_seconds":300,"error_rate_percent":5,"p95_baseline_multiplier":2,"cooldown_seconds":60},
-            "feature_flags":{"example":true}}))
+            "plugin_health":{"window_seconds":300,"error_rate_percent":5,"p95_baseline_multiplier":2,"cooldown_seconds":60}}))
     })).route("/api/v1/admin/profile/{action}", post(move |Path(action): Path<String>, headers: HeaderMap, Json(body): Json<Value>| {
         let requests = requests.clone();
         async move {

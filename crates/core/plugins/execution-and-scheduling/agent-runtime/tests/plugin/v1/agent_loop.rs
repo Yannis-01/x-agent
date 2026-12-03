@@ -5,7 +5,7 @@
 use cordis_plugin_sdk::{
     FiberHandle, FiberState, InjectSpec, Plugin, PluginRunContext, PreparedPlugin, Runtime, Service,
 };
-use core_contracts::{CallContext, ErrorCategory, TurnState};
+use core_contracts::{CallContext, ModelFailure, TurnState};
 use std::{
     convert::Infallible,
     io,
@@ -178,7 +178,7 @@ impl KernelModelProvider for Model {
         &self,
         _: KernelModelRequest<'_>,
         _: CallContext,
-    ) -> Result<ModelReply, ErrorCategory> {
+    ) -> Result<ModelReply, ModelFailure> {
         Ok(ModelReply {
             action: ModelAction::Final(self.0.into()),
             usage: ModelUsage::default(),

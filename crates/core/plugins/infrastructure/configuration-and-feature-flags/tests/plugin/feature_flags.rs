@@ -1,6 +1,5 @@
 use codeagent_plugin_configuration_and_feature_flags::{
-    ConfigManager, FeatureFlagsPlugin, ProfilePlugin, PublishedProfile, UpdatePolicy,
-    feature_flags::FeatureFlagsConfig,
+    FeatureFlagsPlugin, feature_flags::FeatureFlagsConfig,
 };
 use configuration_and_feature_flags_contracts::services::feature_flags::{
     AttributeStore, FeatureAttributes, FeatureEvaluation, FeatureFlagProvider, FeatureFlagSdk,
@@ -58,15 +57,9 @@ impl FeatureFlagProvider for Scripted {
 }
 
 #[tokio::test]
-async fn evaluates_injected_and_published_overrides_before_cached_rules_and_defaults() {
+async fn evaluates_in_memory_overrides_before_cached_rules_and_defaults() {
     let runtime = Runtime::new(tokio::runtime::Handle::current());
     let ctx = runtime.context();
-    let mut profile_manager = ConfigManager::new();
-    let source = PublishedProfile::new(profile_manager.current());
-    let profile = ctx
-        .plugin(ProfilePlugin::new(), source.clone())
-        .await
-        .unwrap();
     let (refreshes, mut calls) = mpsc::unbounded_channel();
     let flags = ctx
         .plugin(
@@ -115,22 +108,15 @@ async fn evaluates_injected_and_published_overrides_before_cached_rules_and_defa
         overrides.get_override("preview"),
         Some((json!(false), OverrideLevel::Remote))
     );
-    overrides.clear("preview", OverrideLevel::Remote);
-    assert_eq!(eval.eval_feature("preview").source, FeatureSource::Force);
-    assert!(eval.is_on("preview"));
-    let proposal = profile_manager
-        .apply(
-            "test",
-            "feature_flags: { preview: false }",
-            UpdatePolicy::HotUpdate,
-        )
-        .unwrap();
-    source.publish(proposal.snapshot);
     assert_eq!(
         eval.eval_feature("preview").source,
         FeatureSource::Override(OverrideLevel::Remote)
     );
     assert!(!eval.is_on("preview"));
+    overrides.clear("preview", OverrideLevel::Remote);
+    assert!(overrides.get_override("preview").is_none());
+    assert_eq!(eval.eval_feature("preview").source, FeatureSource::Force);
+    assert!(eval.is_on("preview"));
     assert!(!eval.is_on("text"));
     assert!(eval.is_on("true_text"));
     assert_eq!(eval.get_feature_value("text", String::new()), "1");
@@ -150,10 +136,7 @@ async fn evaluates_injected_and_published_overrides_before_cached_rules_and_defa
     );
 
     registry.register_feature("preview", json!(false));
-    assert_eq!(
-        eval.eval_feature("preview").source,
-        FeatureSource::Override(OverrideLevel::Remote)
-    );
+    assert_eq!(eval.eval_feature("preview").source, FeatureSource::Force);
     registry.register_feature("registered", json!(true));
     assert!(eval.is_on("registered"));
     assert_eq!(
@@ -225,7 +208,6 @@ async fn evaluates_injected_and_published_overrides_before_cached_rules_and_defa
     assert!(!eval.is_on("preview"));
     assert!(overrides.get_override("preview").is_none());
     assert!(attrs.get_attribute(session).is_none());
-    profile.dispose().await.unwrap();
 }
 
 #[tokio::test]

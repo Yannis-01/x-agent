@@ -1,13 +1,10 @@
 //! Cordis publication and generation-owned feature configuration refresh.
 
 use crate::feature_flags::{FeatureFlags, FeatureFlagsConfig, run_refresh};
-use configuration_and_feature_flags_contracts::services::{
-    ProfileService,
-    feature_flags::{
-        AttributeBackend, AttributeCollector, AttributeStore, FeatureAttributes, FeatureEvaluation,
-        FeatureFlagBackend, FeatureFlagSdk, FeatureRegistry, FeatureRegistryBackend,
-        OverrideBackend, OverrideLevel, OverrideStore, UnknownFeatureAttribute,
-    },
+use configuration_and_feature_flags_contracts::services::feature_flags::{
+    AttributeBackend, AttributeCollector, AttributeStore, FeatureAttributes, FeatureEvaluation,
+    FeatureFlagBackend, FeatureFlagSdk, FeatureRegistry, FeatureRegistryBackend, OverrideBackend,
+    OverrideLevel, OverrideStore, UnknownFeatureAttribute,
 };
 use cordis_plugin_sdk::{
     GenerationCancellation, InjectSpec, Plugin, PluginRunContext, ResourceError, Service,
@@ -34,7 +31,7 @@ impl Plugin for FeatureFlagsPlugin {
     }
 
     fn inject(&self, _: &Self::Input) -> InjectSpec {
-        InjectSpec::none().optional::<ProfileService>()
+        InjectSpec::none()
     }
 
     async fn apply(
@@ -47,7 +44,6 @@ impl Plugin for FeatureFlagsPlugin {
         let runtime = Arc::new(FeatureRuntime {
             cancellation: cancellation.clone(),
             flags,
-            profile: ctx.service_snapshot::<ProfileService>().ok(),
         });
 
         ctx.provide(Arc::new(FeatureFlagSdk::new(runtime.clone())))?;
@@ -74,22 +70,11 @@ impl Plugin for FeatureFlagsPlugin {
 struct FeatureRuntime {
     cancellation: GenerationCancellation,
     flags: FeatureFlags,
-    profile: Option<Arc<ProfileService>>,
 }
 
 impl FeatureRuntime {
     fn active(&self) -> bool {
         !self.cancellation.is_cancelled()
-    }
-
-    fn profile_override(&self, key: &str) -> Option<Value> {
-        let profile = self.profile.as_ref()?.current()?;
-        profile
-            .profile
-            .feature_flags
-            .get(key)
-            .copied()
-            .map(Value::from)
     }
 }
 
@@ -98,9 +83,7 @@ impl FeatureFlagBackend for FeatureRuntime {
         if !self.active() {
             return None;
         }
-        let result = self
-            .flags
-            .evaluate(key, context, || self.profile_override(key));
+        let result = self.flags.evaluate(key, context);
         self.active().then_some(result)
     }
 
@@ -142,7 +125,7 @@ impl OverrideBackend for FeatureRuntime {
 
     fn get_override(&self, key: &str) -> Option<(Value, OverrideLevel)> {
         self.active()
-            .then(|| self.flags.get_override(key, || self.profile_override(key)))
+            .then(|| self.flags.get_override(key))
             .flatten()
     }
 }

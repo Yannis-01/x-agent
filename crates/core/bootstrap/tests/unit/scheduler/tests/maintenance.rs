@@ -15,7 +15,7 @@ impl KernelModelProvider for ControlledProvider {
         &self,
         _: KernelModelRequest<'_>,
         _: CallContext,
-    ) -> Result<ModelReply, ErrorCategory> {
+    ) -> Result<ModelReply, core_contracts::ModelFailure> {
         if self.calls.fetch_add(1, Ordering::AcqRel) == 0 {
             self.entered.notify_one();
             self.finish_first.notified().await;

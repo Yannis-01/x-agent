@@ -9,6 +9,9 @@
 
 [ "dependencies" ]
 
+[ "dependencies"."async-stream" ]
+"version" = "0.3"
+
 [ "dependencies"."agent-plugin-http" ]
 "path" = "../../common/plugin-http"
 

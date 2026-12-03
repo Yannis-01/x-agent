@@ -8,10 +8,6 @@ use codeagent_plugin_session_management::storage::{
     ProfileSnapshotCommit, ProfileSnapshotOperation, ProfileSnapshotWrite, SqliteStore,
     StorageError, StoredProfileSnapshot,
 };
-use core_wire::profile::{
-    ProfileChangeResponse, ProfileHealth, ProfilePreview, ProfileRateLimit, ProfileReceipt,
-    ProfileStatus, ProfileStatusResponse,
-};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
@@ -99,7 +95,7 @@ impl HotProfile {
         Ok(())
     }
 
-    fn read(&self) -> Result<ProfileStatusResponse, Failure> {
+    fn read(&self) -> Result<serde_json::Value, Failure> {
         let runtime = self.inner.lock().map_err(|_| Failure::Unavailable)?;
         let snapshot = match &self.service {
             Some(service) => service.current().ok_or(Failure::Unavailable)?,
@@ -108,7 +104,7 @@ impl HotProfile {
         Ok(view(&runtime.current, &snapshot.profile))
     }
 
-    fn change(&self, command: Command) -> Result<ProfileChangeResponse, Failure> {
+    fn change(&self, command: Command) -> Result<serde_json::Value, Failure> {
         let mut runtime = self.inner.lock().map_err(|_| Failure::Unavailable)?;
         if self
             .service
@@ -184,16 +180,10 @@ impl HotProfile {
                     expires: now + CONFIRMATION_TTL,
                 },
             );
-            return Ok(ProfileChangeResponse::Preview(ProfilePreview {
-                state: "confirmation_required".into(),
-                revision: command.expected_revision,
-                confirmation_token: token,
-                expires_in_seconds: CONFIRMATION_TTL.as_secs(),
-                fields: proposal
-                    .fields()
-                    .iter()
-                    .map(|field| field.path.clone())
-                    .collect(),
+            return Ok(serde_json::json!({
+                "state":"confirmation_required", "revision":command.expected_revision,
+                "confirmation_token":token, "expires_in_seconds":CONFIRMATION_TTL.as_secs(),
+                "fields":proposal.fields().iter().map(|field| &field.path).collect::<Vec<_>>(),
             }));
         };
         use subtle::ConstantTimeEq;
@@ -362,35 +352,16 @@ impl Command {
     }
 }
 
-fn receipt(record: &StoredProfileSnapshot) -> ProfileChangeResponse {
-    ProfileChangeResponse::Applied(ProfileReceipt {
-        state: "applied".into(),
-        revision: record.revision,
-        snapshot_id: record.snapshot_id.clone(),
-    })
+fn receipt(record: &StoredProfileSnapshot) -> serde_json::Value {
+    serde_json::json!({"state":"applied", "revision":record.revision, "snapshot_id":record.snapshot_id})
 }
 
-fn view(record: &StoredProfileSnapshot, profile: &Profile) -> ProfileStatusResponse {
-    let health = &profile.runtime.plugin_health;
-    ProfileStatusResponse {
-        status: ProfileStatus {
-            revision: record.revision,
-            snapshot_id: record.snapshot_id.clone(),
-            previous_snapshot_id: record.previous_id.clone(),
-            schema_version: record.schema_version,
-            rate_limit: ProfileRateLimit {
-                token_bucket_capacity: profile.rate_limit.token_bucket_capacity,
-                token_bucket_refill_per_second: profile.rate_limit.token_bucket_refill_per_second,
-            },
-            plugin_health: ProfileHealth {
-                window_seconds: health.window_seconds,
-                error_rate_percent: health.error_rate_percent,
-                p95_baseline_multiplier: health.p95_baseline_multiplier,
-                cooldown_seconds: health.cooldown_seconds,
-            },
-        },
-        feature_flags: profile.feature_flags.clone(),
-    }
+fn view(record: &StoredProfileSnapshot, profile: &Profile) -> serde_json::Value {
+    serde_json::json!({
+        "revision":record.revision, "snapshot_id":record.snapshot_id,
+        "previous_snapshot_id":record.previous_id, "schema_version":record.schema_version,
+        "rate_limit":profile.rate_limit, "plugin_health":profile.runtime.plugin_health,
+    })
 }
 
 fn config_failure(error: ConfigError) -> Failure {

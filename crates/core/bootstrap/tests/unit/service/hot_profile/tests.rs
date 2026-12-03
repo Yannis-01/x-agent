@@ -30,11 +30,11 @@ async fn retired_profile_service_rejects_reads_and_new_durable_updates() {
     .unwrap();
     let fiber = ctx.spawn(prepared).await.unwrap();
     profile.bind_service(ctx.lookup_service().unwrap()).unwrap();
-    assert_eq!(profile.read().unwrap().status.revision, 1);
-    let ProfileChangeResponse::Preview(preview) = profile.change(command(None)).unwrap() else {
-        panic!("expected Profile change preview");
-    };
-    let confirm = command(Some(preview.confirmation_token));
+    assert_eq!(profile.read().unwrap()["revision"], 1);
+    let preview = profile.change(command(None)).unwrap();
+    let confirm = command(Some(
+        preview["confirmation_token"].as_str().unwrap().to_owned(),
+    ));
 
     fiber.dispose().await.unwrap();
     assert!(matches!(profile.read(), Err(Failure::Unavailable)));
@@ -50,10 +50,10 @@ fn precise_confirmed_replay_reconciles_only_a_newer_active_revision() {
     let store = SqliteStore::open_in_memory().unwrap();
     let lock = tempfile::tempfile().unwrap();
     let service = HotProfile::open(store.clone(), Profile::default(), Arc::new(lock)).unwrap();
-    let ProfileChangeResponse::Preview(preview) = service.change(command(None)).unwrap() else {
-        panic!("expected Profile change preview");
-    };
-    let confirmed = command(Some(preview.confirmation_token));
+    let preview = service.change(command(None)).unwrap();
+    let confirmed = command(Some(
+        preview["confirmation_token"].as_str().unwrap().to_owned(),
+    ));
     {
         let runtime = service.inner.lock().unwrap();
         let proposal = runtime
@@ -81,10 +81,7 @@ fn precise_confirmed_replay_reconciles_only_a_newer_active_revision() {
         Err(Failure::Conflict)
     ));
     assert_eq!(service.publication().current().revision, 1);
-    let ProfileChangeResponse::Applied(receipt) = service.change(confirmed).unwrap() else {
-        panic!("expected applied Profile receipt");
-    };
-    assert_eq!(receipt.revision, 2);
+    assert_eq!(service.change(confirmed).unwrap()["revision"], 2);
     let active = service.publication().current();
     assert_eq!(active.revision, 2);
     assert_eq!(active.profile.rate_limit.token_bucket_capacity, 2);
@@ -131,9 +128,6 @@ fn prepared_rebase_becomes_visible_on_the_same_handle_only_after_commit() {
     let (service, _) = prepared.commit().unwrap();
     let current = store.active_profile_snapshot().unwrap().unwrap();
     assert_eq!(current.revision, previous.revision + 1);
-    assert_eq!(
-        service.read().unwrap().status.snapshot_id,
-        current.snapshot_id
-    );
+    assert_eq!(service.read().unwrap()["snapshot_id"], current.snapshot_id);
     assert_eq!(observed.current().revision, current.revision);
 }

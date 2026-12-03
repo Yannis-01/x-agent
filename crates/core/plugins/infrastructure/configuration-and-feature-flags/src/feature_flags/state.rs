@@ -69,14 +69,9 @@ impl FeatureFlags {
         (state, publish)
     }
 
-    /// Evaluate with precedence Session > Process > Remote (Profile) > rules > default.
-    pub fn evaluate(
-        &self,
-        key: &str,
-        context: &FeatureAttributes,
-        profile_override: impl FnOnce() -> Option<Value>,
-    ) -> FeatureEvaluation {
-        if let Some((value, level)) = self.get_override(key, profile_override) {
+    /// Evaluate with precedence Session > Process > Remote > rules > default.
+    pub fn evaluate(&self, key: &str, context: &FeatureAttributes) -> FeatureEvaluation {
+        if let Some((value, level)) = self.get_override(key) {
             return FeatureEvaluation::new(value, FeatureSource::Override(level));
         }
         self.provider
@@ -145,30 +140,23 @@ impl FeatureFlags {
             .remove(key);
     }
 
-    /// Read the effective override, including the Profile mapping supplied by the caller.
-    pub fn get_override(
-        &self,
-        key: &str,
-        profile_override: impl FnOnce() -> Option<Value>,
-    ) -> Option<(Value, OverrideLevel)> {
+    /// Read the highest-priority override currently stored for the key.
+    pub fn get_override(&self, key: &str) -> Option<(Value, OverrideLevel)> {
         let levels = [
             OverrideLevel::Session,
             OverrideLevel::Process,
             OverrideLevel::Remote,
         ];
-        let injected = {
-            let stores = self
-                .overrides
-                .read()
-                .unwrap_or_else(PoisonError::into_inner);
-            levels.into_iter().find_map(|level| {
-                stores
-                    .at(level)
-                    .get(key)
-                    .map(|value| (value.clone(), level))
-            })
-        };
-        injected.or_else(|| profile_override().map(|value| (value, OverrideLevel::Remote)))
+        let stores = self
+            .overrides
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        levels.into_iter().find_map(|level| {
+            stores
+                .at(level)
+                .get(key)
+                .map(|value| (value.clone(), level))
+        })
     }
 
     /// Set a process attribute.

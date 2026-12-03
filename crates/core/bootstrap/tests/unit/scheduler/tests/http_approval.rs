@@ -38,7 +38,7 @@ impl KernelModelProvider for ApprovalProvider {
         &self,
         request: KernelModelRequest<'_>,
         _: CallContext,
-    ) -> Result<ModelReply, ErrorCategory> {
+    ) -> Result<ModelReply, core_contracts::ModelFailure> {
         self.calls.fetch_add(1, Ordering::AcqRel);
         let action = if matches!(
             request.messages.last(),

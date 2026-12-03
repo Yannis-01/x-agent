@@ -167,6 +167,21 @@ pub fn declared_candidates(
     valid_base_url: impl Fn(&str) -> bool,
     has_environment_credential: impl Fn(&str) -> bool,
 ) -> Result<DeclaredCandidates, StoreError> {
+    declared_candidates_with_profiles(
+        document,
+        valid_base_url,
+        has_environment_credential,
+        |profile| matches!(profile, "openai-chat" | "openai-responses"),
+    )
+}
+
+/// Build the projection using the host's codec registry for profile availability.
+pub fn declared_candidates_with_profiles(
+    document: &Document,
+    valid_base_url: impl Fn(&str) -> bool,
+    has_environment_credential: impl Fn(&str) -> bool,
+    profile_available: impl Fn(&str) -> bool,
+) -> Result<DeclaredCandidates, StoreError> {
     let providers = custom_providers(document)?
         .into_iter()
         .flatten()
@@ -182,8 +197,13 @@ pub fn declared_candidates(
                     .map(str::to_owned)
                     .collect()
             });
-            let unavailable_reason =
-                unavailable_reason(entry, main, &valid_base_url, &has_environment_credential);
+            let unavailable_reason = unavailable_reason(
+                entry,
+                main,
+                &valid_base_url,
+                &has_environment_credential,
+                &profile_available,
+            );
             Ok((
                 id.clone(),
                 DeclaredCandidate {
@@ -209,14 +229,12 @@ fn unavailable_reason(
     main: Option<&str>,
     valid_base_url: impl Fn(&str) -> bool,
     has_environment_credential: impl Fn(&str) -> bool,
+    profile_available: impl Fn(&str) -> bool,
 ) -> CandidateUnavailable {
     if disabled(entry) {
         return CandidateUnavailable::Disabled;
     }
-    if !matches!(
-        protocol(field(entry, "protocol")),
-        "openai-chat" | "openai-responses"
-    ) {
+    if !profile_available(protocol(field(entry, "protocol"))) {
         return CandidateUnavailable::ProtocolUnregistered;
     }
     let Some(url) = nonblank(entry, "apiBaseUrl") else {
