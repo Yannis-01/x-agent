@@ -1,12 +1,10 @@
-//! File-backed agent extensions (skills and prompt commands).
+//! 文件型 Agent 扩展（技能与提示词命令）。
 //!
-//! This first delivery exposes a name, a description and the Markdown body.
-//! Invocation policy, parameters and richer frontmatter are deliberately
-//! deferred; these values contain no filesystem or Cordis types so every layer
-//! can depend on them.
+//! 本次交付只暴露名称、描述和 Markdown 正文。调用策略、参数和更丰富的
+//! frontmatter 刻意留到后续；这些值不包含文件系统或 Cordis 类型，因此每一层
+//! 都可以依赖它们。
 
-/// Where an asset comes from. Only two scopes exist in this delivery:
-/// `Project` overrides `User` when both provide the same name.
+/// 资产的来源。本次交付只有两个 scope：同名时 `Project` 覆盖 `User`。
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum ExtensionScope {
     User,
@@ -32,9 +30,9 @@ impl std::fmt::Display for ExtensionScope {
 pub struct SkillSummary {
     pub name: String,
     pub description: String,
-    /// Optional routing guidance from `when_to_use` / `when-to-use`.
+    /// 来自 `when_to_use` / `when-to-use` 的可选路由提示。
     pub when_to_use: Option<String>,
-    /// Optional version from frontmatter; file-backed skills usually omit it.
+    /// 来自 frontmatter 的可选版本号；文件型技能通常不填。
     pub version: Option<String>,
     pub scope: ExtensionScope,
     pub enabled: bool,
@@ -61,27 +59,26 @@ pub struct CommandDefinition {
     pub content: String,
 }
 
-/// One source of skill candidates. Providers only own discovery and loading;
-/// the registry owns merge, visibility and lookup.
+/// 技能候选的一个来源。Provider 只负责发现和加载；合并、可见性和查找由
+/// 注册表负责。
 ///
-/// `scope()` and `priority()` decide how names collide across providers:
-/// the higher scope wins first (`Project` > `User`), then the higher
-/// priority, then registration order. Both have defaults so a provider that
-/// does not care keeps working unchanged.
+/// `scope()` 和 `priority()` 决定多个 Provider 之间的同名裁决：先比 scope
+/// （`Project` > `User`），再比 priority，最后按注册顺序。两者都有默认实现，
+/// 不关心这些的 Provider 无需改动即可继续工作。
 pub trait SkillProvider: Send + Sync + 'static {
     fn list(&self) -> Result<Vec<SkillSummary>, ExtensionError>;
     fn get(&self, name: &str) -> Result<SkillDefinition, ExtensionError>;
     fn scope(&self) -> ExtensionScope {
         ExtensionScope::User
     }
-    /// Tie-breaker within the same scope. Defaults to `0`.
+    /// 同一 scope 内的次级排序键。默认为 `0`。
     fn priority(&self) -> u32 {
         0
     }
 }
 
-/// One source of prompt-command candidates. See [`SkillProvider`] for how
-/// `scope()` and `priority()` are used.
+/// 提示词命令候选的一个来源。`scope()` 和 `priority()` 的用法见
+/// [`SkillProvider`]。
 pub trait CommandProvider: Send + Sync + 'static {
     fn list(&self) -> Result<Vec<CommandSummary>, ExtensionError>;
     fn get(&self, name: &str) -> Result<CommandDefinition, ExtensionError>;
@@ -101,7 +98,7 @@ pub enum ExtensionError {
     Disabled(String),
     #[error("extension {0} is invalid: {1}")]
     Invalid(String, String),
-    /// The asset is locked (plugin/MCP source); its state cannot be changed.
+    /// 资产被锁定（插件/MCP 来源），不能更改其状态。
     #[error("extension {0} is locked by its provider")]
     Locked(String),
     #[error("extension storage is unavailable: {0}")]

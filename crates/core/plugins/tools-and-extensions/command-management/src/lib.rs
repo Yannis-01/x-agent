@@ -1,8 +1,8 @@
-//! File-backed prompt command catalogue plugin.
+//! //! 文件型提示词命令目录插件。
 //!
-//! Delivery scope: discovery, list/detail and prompt rendering. Namespace
-//! mapping, enable/disable, market installation, hooks and watching are
-//! follow-ups; commands are always enabled in this first version.
+//! //! 本次交付范围：发现、列表/详情和提示词渲染。命名空间
+//! //! 映射、启用/禁用、市场安装、hooks 和文件监控均为
+//! //! 后续工作；在首个版本中命令始终处于启用状态。
 
 mod catalog;
 mod plugin;

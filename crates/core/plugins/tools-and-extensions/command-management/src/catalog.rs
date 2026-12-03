@@ -1,8 +1,8 @@
-//! Command registry plus the bundled filesystem provider.
+//! //! 命令注册表及其内置的文件系统 Provider。
 //!
-//! Providers own discovery; the registry owns merge order and rendering.
-//! Other plugins can contribute sources through
-//! [`CommandCatalog::register_provider`] / [`skill_command_contracts::CommandCatalogService::register_provider`].
+//! //! Provider 负责发现；注册表负责合并顺序和渲染。
+//! //! 其他插件可以通过
+//! //! [`CommandCatalog::register_provider`] / [`skill_command_contracts::CommandCatalogService::register_provider`] 接入新来源。
 
 use codeagent_extension_assets::{
     AssetError, DEFAULT_MAX_FILE_BYTES, display_path, read_frontmatter_file, validate_command_name,
@@ -62,10 +62,10 @@ struct LoadedCommand {
     content: String,
 }
 
-/// The bundled directory provider for one scope. It rescans on every query so
-/// file changes are visible without a reload; the catalogue is small enough
-/// that this is cheap. Mount one provider per scope; the registry resolves
-/// collisions, so this provider never needs to know about the others.
+/// /// 面向单个 scope 的内置目录 Provider。它在每次查询时重新扫描，
+/// /// 因此文件变化无需重新加载即可看到；目录足够小，这样做的开销可以忽略。
+/// /// 每个 scope 挂载一个 Provider；重名由注册表裁决，
+/// /// 因此这个 Provider 不需要知道其他 Provider 的存在。
 pub struct FileSystemCommandProvider {
     root: PathBuf,
     scope: ExtensionScope,
@@ -132,8 +132,8 @@ struct RegisteredCommandProvider {
     priority: u32,
 }
 
-/// Merge owner. Name collisions resolve by scope (`Project` beats `User`),
-/// then by the provider's `priority()`, then by registration order.
+/// /// 合并的所有者。重名按 scope 裁决（`Project` 胜过 `User`），
+/// /// 再按 Provider 的 `priority()`，最后按注册顺序。
 pub struct CommandCatalog {
     providers: Mutex<Vec<RegisteredCommandProvider>>,
     next_provider_id: AtomicU64,
@@ -147,7 +147,7 @@ impl CommandCatalog {
         }
     }
 
-    /// Convenience constructor: one filesystem provider per scope.
+    /// /// 便捷构造函数：每个 scope 一个文件系统 Provider。
     pub fn load(config: &CommandConfig) -> Result<Self, ExtensionError> {
         let catalog = Self::new();
         catalog.register_provider(std::sync::Arc::new(FileSystemCommandProvider::new(
@@ -171,7 +171,7 @@ impl CommandCatalog {
         let scope = provider.scope();
         let priority = provider.priority();
         if let Ok(mut providers) = self.providers.lock() {
-            // Higher scope first, then higher priority, then earlier id.
+            // // 先按 scope 降序，再按 priority 降序，最后按 id 升序。
             let index = providers
                 .iter()
                 .position(|entry| (entry.scope, entry.priority) < (scope, priority))

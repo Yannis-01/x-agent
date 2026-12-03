@@ -1,8 +1,8 @@
-//! HTTP contract tests for the skill, command and slash-command endpoints.
+//! //! skill、command 和 slash-command 端点的 HTTP 契约测试。
 //!
-//! Every test drives the real router with `oneshot` and asserts on the
-//! decoded wire DTO, so the SDK's return shapes are exercised end to end.
-//! Paths and shapes follow the OpenAPI contracts in `core-openapi`.
+//! //! 每个测试都用 `oneshot` 驱动真实路由，并对解码后的 wire DTO 进行
+//! //! 断言，从而端到端地验证 SDK 的返回形状。
+//! //! 路径和形状遵循 `core-openapi` 中的 OpenAPI 契约。
 
 use super::*;
 use axum::body::{Body, to_bytes};
@@ -388,7 +388,7 @@ async fn command_list_detail_all_and_delete() {
 }
 
 // ---------------------------------------------------------------------------
-// Slash-command endpoints
+// // ---- 斜杠命令端点 ----
 // ---------------------------------------------------------------------------
 
 use core_contracts::CancellationToken;
@@ -416,17 +416,17 @@ impl SlashCommandHandler for EchoHandler {
     }
 }
 
-/// Registration handles are RAII and unregister on drop, so the caller must
-/// keep the returned `KeepAlive` for the duration of the test.
+/// /// 注册句柄是 RAII 的，drop 时即注销，因此调用方必须在测试期间
+/// /// 持有返回的 `KeepAlive`。
 struct KeepAlive {
     _echo: skill_command_contracts::SlashCommandRegistration,
     _sync: Arc<codeagent_plugin_skill_management::SkillSlashSync>,
     _user: TempDir,
 }
 
-/// `with_token`: when set, a bearer is required (for the auth assertions).
-/// When unset, `identify` yields `Launcher`, the only identity the
-/// storage-less admission path accepts — needed for the `Submit` test.
+/// /// `with_token`：为 true 时要求 bearer token（用于鉴权断言）。
+/// /// 为 false 时 `identify` 返回 `Launcher`，这是无存储的接纳路径
+/// /// 唯一接受的身份——`Submit` 测试需要它。
 async fn slash_fixture(with_token: bool) -> (axum::Router, KeepAlive) {
     let user = TempDir::new().unwrap();
     let project = TempDir::new().unwrap();
@@ -531,7 +531,7 @@ async fn slash_execute_submits_a_skill_as_a_user_turn() {
         Some(r#"{"line":"/safe-edit","session_id":"session-1"}"#),
     )
     .await;
-    // Admission is asynchronous: the turn is accepted, not completed.
+    // // 接纳是异步的：Turn 已被接受，但尚未完成。
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
     assert_eq!(body["type"], "submit");
     assert_eq!(body["content"], "Edit with care.");
@@ -642,7 +642,7 @@ async fn a_disabled_skill_is_refused_at_the_http_layer() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    // The skill stays listed (as disabled) and can be enabled again.
+    // // 该技能仍出现在列表中（状态为禁用），并且可以再次启用。
     let (_, list) = call(&app, Method::GET, "/api/v1/skill", None).await;
     let s = list
         .as_array()

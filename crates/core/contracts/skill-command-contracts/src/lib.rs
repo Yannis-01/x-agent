@@ -1,18 +1,16 @@
-//! Contracts of the skill, command and slash-command business plugins.
+//! skill、command 和 slash-command 三个业务插件的契约。
 //!
-//! Three groups, each split into its domain part (plain types and traits, no
-//! Cordis) and its Service slot (the type other plugins look up):
+//! 分为两组，每组再拆成领域部分（纯类型和 trait，不依赖 Cordis）和
+//! Service 槽（其他插件查找的类型）：
 //!
-//! | group | domain | Service slots |
+//! | 组 | 领域 | Service 槽 |
 //! |---|---|---|
-//! | skills and commands | [`extensions`] | [`extensions_services`] |
-//! | slash commands | [`slash_command`] | [`slash_command_services`] |
-//! | SDK transport | — | [`wire`] |
+//! | 技能与命令 | [`extensions`] | [`extensions_services`] |
+//! | 斜杠命令 | [`slash_command`] | [`slash_command_services`] |
 //!
-//! These are business-plugin contracts: only the plugins under
-//! `tools-and-extensions/{skill,command,slash}-*` and the bootstrap handlers
-//! that expose them provide or consume them, so they live in Core next to
-//! their plugins rather than in the CodeAgentContracts repository.
+//! 这些是业务插件契约：只有 `tools-and-extensions/` 下的 skill、command、
+//! slash 插件以及对外暴露它们的 bootstrap handler 提供或消费它们，因此放在
+//! Core 仓、紧邻各自的插件，而不进入 CodeAgentContracts 仓。
 
 pub mod extensions;
 pub mod extensions_services;

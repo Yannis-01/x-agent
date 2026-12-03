@@ -1,33 +1,33 @@
-//! Transport DTOs for the skill, command and slash-command endpoints that the
-//! reviewed OpenAPI baseline does not yet cover. Shapes follow the neighbouring
-//! `skill` / `command` modules so the generated SDK stays uniform.
+//! //! 已评审的 OpenAPI 基线尚未覆盖的 skill、command 和 slash-command 端点的
+//! //! 传输 DTO。形状与相邻的 `skill` / `command` 模块保持一致，
+//! //! 以便生成的 SDK 风格统一。
 
-/// Query of `GET /skill/detail`.
+/// /// `GET /skill/detail` 的 query。
 #[derive(schemars::JsonSchema, Clone, Debug, PartialEq, ::serde::Deserialize)]
 pub struct SkillDetailQuery {
     pub id: String,
 }
 
-/// Body of `POST /slash-command/execute`.
+/// /// `POST /slash-command/execute` 的 body。
 #[derive(
     schemars::JsonSchema, Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize,
 )]
 pub struct SlashCommandExecuteBody {
-    /// The raw line to run, e.g. `/team:fix 42`.
+    /// /// 要执行的原始行，例如 `/team:fix 42`。
     pub line: String,
-    /// Required when the command submits a turn.
+    /// /// 命令提交 Turn 时必填。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
 }
 
-/// Path parameter of `GET /command/{name}` and `DELETE /command/{name}`.
-/// The generator only accepts a plain string schema, so no field doc here.
+/// /// `GET /command/{name}` 和 `DELETE /command/{name}` 的路径参数。
+/// /// 生成器只接受纯字符串 schema，因此这里不加字段文档。
 #[derive(schemars::JsonSchema, Clone, Debug, PartialEq, ::serde::Deserialize)]
 pub struct CommandNameParams {
     pub name: String,
 }
 
-/// A registered `/<name>` command as listed by `GET /slash-command`.
+/// /// `GET /slash-command` 列出的一条已注册的 `/<name>` 命令。
 #[derive(
     schemars::JsonSchema, Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize,
 )]
@@ -40,22 +40,22 @@ pub struct SlashCommandInfo {
 pub type SlashCommandListResponse = Vec<SlashCommandInfo>;
 pub type SlashCommandListResponse200 = SlashCommandListResponse;
 
-/// Result of `POST /slash-command/execute`.
+/// /// `POST /slash-command/execute` 的结果。
 #[derive(
     schemars::JsonSchema, Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize,
 )]
 pub struct SlashCommandExecuteResponse {
-    /// `text` is shown to the user; `submit` means the content was admitted as a turn.
+    /// /// `text` 直接展示给用户；`submit` 表示内容已作为 Turn 接纳。
     #[serde(rename = "type")]
     pub kind: String,
     pub content: String,
-    /// Present when `kind` is `submit`.
+    /// /// 当 `kind` 为 `submit` 时存在。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_id: Option<String>,
 }
 pub type SlashCommandExecuteResponse200 = SlashCommandExecuteResponse;
 
-/// Response of `GET /skill/detail`: the skill's metadata plus its content.
+/// /// `GET /skill/detail` 的响应：技能元数据及其正文。
 #[derive(
     schemars::JsonSchema, Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize,
 )]
@@ -68,18 +68,18 @@ pub struct SkillDetail {
 }
 pub type SkillDetailResponse200 = SkillDetail;
 
-/// Response of `GET /command/all`.
+/// /// `GET /command/all` 的响应。
 #[derive(
     schemars::JsonSchema, Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize,
 )]
 pub struct CommandAllResponse {
     pub commands: Vec<core_wire::responses::command::CommandInfo>,
-    /// Empty until the marketplace is delivered.
+    /// /// 市场交付之前为空。
     pub market_commands: Vec<core_wire::responses::command::CommandInfo>,
 }
 pub type CommandAllResponse200 = CommandAllResponse;
 
-/// Response of `DELETE /command/{name}`.
+/// /// `DELETE /command/{name}` 的响应。
 #[derive(
     schemars::JsonSchema, Clone, Debug, PartialEq, ::serde::Deserialize, ::serde::Serialize,
 )]

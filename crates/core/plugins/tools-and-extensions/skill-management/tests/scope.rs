@@ -1,8 +1,8 @@
-//! Scope and priority decide name collisions, not registration order.
+//! //! 重名由 scope 和 priority 决定，而不是注册顺序。
 //!
-//! A provider that declares `Project` beats one that declares `User`, and a
-//! higher `priority()` beats a lower one inside the same scope. This is what
-//! lets new sources plug in without caring when they were registered.
+//! //! 声明 `Project` 的 Provider 胜过声明 `User` 的 Provider；
+//! //! 同一 scope 内 `priority()` 高者胜出。正因如此，
+//! //! 新来源接入时无需关心自己是在什么时候注册的。
 
 use codeagent_plugin_skill_management::{FileSystemSkillProvider, SkillCatalog};
 use skill_command_contracts::SkillCatalogService;
@@ -22,7 +22,7 @@ fn write(root: &Path, name: &str, body: &str) {
     .unwrap();
 }
 
-/// A provider that returns one fixed skill and declares a scope/priority.
+/// /// 返回一个固定技能并声明 scope/priority 的 Provider。
 struct Fixed {
     name: &'static str,
     body: &'static str,
@@ -62,7 +62,7 @@ impl SkillProvider for Fixed {
 #[test]
 fn project_scope_beats_user_scope_regardless_of_registration_order() {
     let catalog = SkillCatalogService::new(SkillCatalog::new(None));
-    // Project registered AFTER user — it must still win.
+    // // Project 在 user 之后注册——它仍然必须胜出。
     let _u = catalog.register_provider(Arc::new(Fixed {
         name: "x",
         body: "from user",
@@ -82,7 +82,7 @@ fn project_scope_beats_user_scope_regardless_of_registration_order() {
 #[test]
 fn scope_beats_priority() {
     let catalog = SkillCatalogService::new(SkillCatalog::new(None));
-    // User with a very high priority still loses to Project with priority 0.
+    // // priority 很高的 User 仍然输给 priority 为 0 的 Project。
     let _u = catalog.register_provider(Arc::new(Fixed {
         name: "x",
         body: "user hi",
@@ -101,7 +101,7 @@ fn scope_beats_priority() {
 #[test]
 fn priority_breaks_ties_inside_the_same_scope_before_registration_order() {
     let catalog = SkillCatalogService::new(SkillCatalog::new(None));
-    // Lower priority registered first; higher priority registered last wins.
+    // // 低 priority 先注册；后注册的高 priority 胜出。
     let _lo = catalog.register_provider(Arc::new(Fixed {
         name: "x",
         body: "lo",
@@ -116,7 +116,7 @@ fn priority_breaks_ties_inside_the_same_scope_before_registration_order() {
     }));
     assert_eq!(catalog.load("x").unwrap(), "hi");
 
-    // Equal priority: the earlier registration wins (stable, predictable).
+    // // priority 相同：先注册者胜出（稳定、可预测）。
     let catalog = SkillCatalogService::new(SkillCatalog::new(None));
     let _first = catalog.register_provider(Arc::new(Fixed {
         name: "y",
@@ -165,7 +165,7 @@ fn a_default_provider_is_user_scope_with_zero_priority() {
             Err(ExtensionError::NotFound(String::new()))
         }
     }
-    // Providers that do not override scope()/priority() keep working.
+    // // 不覆盖 scope()/priority() 的 Provider 仍能正常工作。
     let catalog = SkillCatalogService::new(SkillCatalog::new(None));
     let _r = catalog.register_provider(Arc::new(Plain));
     assert!(catalog.list().unwrap().is_empty());
@@ -180,7 +180,7 @@ fn filesystem_providers_are_per_scope_and_project_overrides_user() {
     write(user.path(), "both", "user body");
     write(project.path(), "both", "project body");
 
-    // Mount per-scope providers directly — no SkillConfig needed.
+    // // 直接按 scope 挂载 Provider——不需要 SkillConfig。
     let catalog = SkillCatalogService::new(SkillCatalog::new(None));
     let _u = catalog.register_provider(Arc::new(FileSystemSkillProvider::user(user.path())));
     let _p = catalog.register_provider(Arc::new(FileSystemSkillProvider::project(project.path())));

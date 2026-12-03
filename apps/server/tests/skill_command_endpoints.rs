@@ -1,13 +1,13 @@
-//! Skill / command / slash-command endpoints over a real TCP socket.
+//! //! 通过真实 TCP socket 测试 skill / command / slash-command 端点。
 //!
-//! The router-level tests in `core-bootstrap` use `tower::oneshot`, which
-//! skips TCP, HTTP framing and the real JSON codec. This suite drives the
-//! actual `LocalService` the way a client does, so it proves the endpoints are
-//! wired into the production composition root and speak the wire protocol.
+//! //! `core-bootstrap` 里的路由级测试使用 `tower::oneshot`，跳过了 TCP、
+//! //! HTTP 组帧和真实的 JSON 编解码。本套件以客户端的方式驱动真实的
+//! //! `LocalService`，从而证明端点已接入生产组合根并能正确讲线协议。
 //!
-//! It deliberately asserts protocol shape, not catalogue contents: the
-//! production roots come from `~/.cac` and `<cwd>/.cac`, which this test
-//! cannot isolate without a process-global environment change.
+//!
+//! //! 它刻意只断言协议形状，不断言目录内容：生产环境的根目录来自
+//! //! `~/.cac` 和 `<cwd>/.cac`，本测试无法在不改动进程全局环境的前提下
+//! //! 对其做隔离。
 
 use core_bootstrap::LocalService;
 use std::{future::pending, net::SocketAddr, time::Duration};
@@ -19,7 +19,7 @@ use tokio::{
 
 const LAUNCHER: &str = "skill-command-smoke-fixture";
 
-/// Minimal HTTP/1.1 client: one request per connection, closes afterwards.
+/// /// 最小 HTTP/1.1 客户端：每个连接只发一个请求，随后关闭。
 async fn request(
     address: SocketAddr,
     method: &str,
@@ -63,7 +63,7 @@ async fn start() -> (
         .unwrap();
     let address = service.local_addr().unwrap();
     let serve = tokio::spawn(service.serve_until(pending()));
-    // Wait for the listener to accept before the first request.
+    // // 等监听器开始接受连接后再发第一个请求。
     for _ in 0..50 {
         if TcpStream::connect(address).await.is_ok() {
             break;
@@ -83,7 +83,7 @@ fn asset_shape(v: &serde_json::Value, keys: &[&str]) {
 async fn every_skill_command_and_slash_endpoint_is_reachable_over_tcp() {
     let (address, _directory, serve) = start().await;
 
-    // (method, path, expected status with a valid token)
+    // // (方法, 路径, 带有效 token 时的预期状态码)
     let cases = [
         ("GET", "/api/v1/skill", 200),
         ("GET", "/api/v1/command", 200),
@@ -99,7 +99,7 @@ async fn every_skill_command_and_slash_endpoint_is_reachable_over_tcp() {
         assert_eq!(status, want, "{method} {path} -> {body}");
     }
 
-    // Response envelopes match the wire DTOs.
+    // // 响应外层结构与 wire DTO 一致。
     let (_, skills) = request(address, "GET", "/api/v1/skill", Some(LAUNCHER), None).await;
     assert!(skills.is_array(), "{skills}");
     for s in skills.as_array().unwrap() {
@@ -126,7 +126,7 @@ async fn every_skill_command_and_slash_endpoint_is_reachable_over_tcp() {
     for c in slash.as_array().unwrap() {
         asset_shape(c, &["name", "description", "aliases"]);
     }
-    // Every discovered skill is also a slash command: that is the `/<name>` contract.
+    // // 每个发现的技能同时也是一条斜杠命令：这就是 `/<name>` 契约。
     let skill_names: Vec<&str> = skills
         .as_array()
         .unwrap()
@@ -180,7 +180,7 @@ async fn every_endpoint_rejects_a_missing_or_wrong_token_over_tcp() {
 async fn slash_execute_round_trips_json_over_tcp() {
     let (address, _directory, serve) = start().await;
 
-    // Unknown command: the error envelope is valid JSON with a stable code.
+    // // 未知命令：错误外层结构是合法 JSON，并带有稳定的错误码。
     let (status, body) = request(
         address,
         "POST",
@@ -192,7 +192,7 @@ async fn slash_execute_round_trips_json_over_tcp() {
     assert_eq!(status, 404, "{body}");
     assert_eq!(body["code"], "not_found");
 
-    // Malformed input is a validation error, not a 500.
+    // // 格式错误的输入是校验错误，而不是 500。
     let (status, body) = request(
         address,
         "POST",
@@ -204,7 +204,7 @@ async fn slash_execute_round_trips_json_over_tcp() {
     assert_eq!(status, 400, "{body}");
     assert_eq!(body["code"], "validation");
 
-    // Validate reports structured issues for an unreadable path.
+    // // 对不可读的路径，validate 返回结构化的问题列表。
     let (status, body) = request(
         address,
         "POST",
@@ -231,8 +231,8 @@ async fn enable_and_disable_persist_through_the_real_data_directory() {
         .find(|s| s["enabled"] == true)
         .cloned()
     else {
-        // Nothing on this machine to toggle; the persistence path is covered
-        // by the router tests. Still prove the endpoint answers.
+        // // 本机上没有可切换的技能；持久化路径已由路由测试覆盖。
+        // // 这里仍然证明端点能够正常应答。
         let (status, _) = request(
             address,
             "POST",
@@ -258,14 +258,14 @@ async fn enable_and_disable_persist_through_the_real_data_directory() {
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["success"], true);
 
-    // The state file exists in the service's own data directory.
+    // // 状态文件位于服务自己的数据目录中。
     let state = std::fs::read_to_string(directory.path().join("extensions/skills.json")).unwrap();
     assert!(
         state.contains(name),
         "disabled set must be persisted: {state}"
     );
 
-    // Restore so the developer's machine is left as it was found.
+    // // 恢复状态，保证开发者的机器保持原样。
     let (status, _) = request(
         address,
         "POST",

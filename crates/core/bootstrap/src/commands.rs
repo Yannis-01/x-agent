@@ -1,12 +1,12 @@
-//! HTTP boundary for prompt-command assets, aligned with the OpenAPI contracts
-//! in `core-openapi/src/v1/command`:
+//! //! 提示词命令资产的 HTTP 边界，与 `core-openapi/src/v1/command` 中的
+//! //! OpenAPI 契约对齐：
 //!
-//!   GET    /api/v1/command          list installed commands
-//!   GET    /api/v1/command/all      installed + marketplace (marketplace empty for now)
-//!   GET    /api/v1/command/{name}   one command's metadata
-//!   DELETE /api/v1/command/{name}   remove the backing file
+//! //!   GET    /api/v1/command          列出已安装命令
+//! //!   GET    /api/v1/command/all      已安装 + 市场（市场暂为空）
+//! //!   GET    /api/v1/command/{name}   单个命令的元数据
+//! //!   DELETE /api/v1/command/{name}   删除底层文件
 //!
-//! `name` may use the `namespace:command` form for nested assets.
+//! //! 嵌套资产的 `name` 可以使用 `namespace:command` 形式。
 
 use crate::models::{ErrorResponse, RequestIdentity, ServerState};
 use axum::{
@@ -46,7 +46,7 @@ fn unauthorized() -> Response {
         .into_response()
 }
 
-/// Read endpoints accept a read-scoped token.
+/// /// 读端点接受 read 作用域的 token。
 fn require_read(state: &ServerState, headers: &HeaderMap) -> Option<RequestIdentity> {
     state.identify(headers, crate::device_credentials::TokenScope::Read)
 }
@@ -73,7 +73,7 @@ fn scope_of(scope: ExtensionScope) -> CommandInfoScope {
     }
 }
 
-/// File-backed `.md` assets are prompt commands.
+/// /// 文件型 `.md` 资产即为提示词命令。
 fn info(name: &str, description: &str, scope: ExtensionScope, path: &str) -> CommandInfo {
     CommandInfo {
         name: name.to_owned(),
@@ -147,7 +147,7 @@ pub(crate) async fn detail(
     let Some(service) = state.managed_commands.clone() else {
         return unavailable();
     };
-    // The design returns metadata only; the body is loaded when the command runs.
+    // // 设计只返回元数据；正文在命令运行时才加载。
     let command = match service.get(&name) {
         Ok(value) => value,
         Err(error) => return extension_error(error),
@@ -166,7 +166,7 @@ pub(crate) async fn delete(
     headers: HeaderMap,
     Path(name): Path<String>,
 ) -> Response {
-    // Deleting is a write: require a write-scoped token.
+    // // 删除属于写操作：要求 write 作用域的 token。
     if state
         .identify(&headers, crate::device_credentials::TokenScope::Write)
         .is_none()

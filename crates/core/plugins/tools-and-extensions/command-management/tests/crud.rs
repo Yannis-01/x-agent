@@ -1,7 +1,7 @@
-//! Basic CRUD behaviour of the command catalogue over a real file layout.
+//! //! 命令目录在真实文件布局上的基础增删查改行为。
 //!
-//! Exercises only `CommandCatalogService` — the public Cordis interface other
-//! plugins consume. No slash registry, no HTTP.
+//! //! 只测试 `CommandCatalogService`——其他插件消费的 Cordis 公开
+//! //! 接口。不涉及斜杠注册表，也不涉及 HTTP。
 
 use codeagent_plugin_command_management::{CommandCatalog, CommandConfig, CommandPlugin};
 use cordis_plugin_sdk::{PreparedPlugin, Runtime};
@@ -11,7 +11,7 @@ use std::{fs, path::Path, sync::Arc};
 use tempfile::TempDir;
 use tokio::runtime::Handle;
 
-/// `relative` may contain subdirectories: `team/fix.md` → `team:fix`.
+/// /// `relative` 可以包含子目录：`team/fix.md` 对应 `team:fix`。
 fn write(root: &Path, relative: &str, body: &str) {
     let path = root.join(relative);
     fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -65,7 +65,7 @@ fn names(catalog: &CommandCatalogService) -> Vec<String> {
         .collect()
 }
 
-// --- Read ------------------------------------------------------------------
+// // ---- 读取 ----
 
 #[tokio::test]
 async fn list_is_empty_when_no_files_exist() {
@@ -121,7 +121,7 @@ async fn get_an_unknown_command_is_not_found() {
         f.catalog.load("absent"),
         Err(ExtensionError::NotFound(_))
     ));
-    // The namespace form is required; the path form does not resolve.
+    // // 必须使用命名空间形式；路径形式无法解析。
     assert!(matches!(
         f.catalog.get("team/fix"),
         Err(ExtensionError::NotFound(_))
@@ -142,7 +142,7 @@ async fn description_falls_back_to_the_first_body_line() {
     );
 }
 
-// --- Bad input -------------------------------------------------------------
+// // ---- 非法输入 ----
 
 #[tokio::test]
 async fn malformed_files_are_skipped_without_breaking_the_catalogue() {
@@ -164,7 +164,7 @@ async fn malformed_files_are_skipped_without_breaking_the_catalogue() {
     assert_eq!(names(&f.catalog), ["good"]);
 }
 
-// --- Update ----------------------------------------------------------------
+// // ---- 更新 ----
 
 #[tokio::test]
 async fn editing_a_file_is_visible_on_the_next_read_without_remount() {
@@ -176,7 +176,7 @@ async fn editing_a_file_is_visible_on_the_next_read_without_remount() {
     assert_eq!(f.catalog.load("live").unwrap(), "v2");
 }
 
-// --- Delete (via file removal; the SDK DELETE endpoint does the same) ------
+// // ---- 删除（通过移除文件；SDK 的 DELETE 端点做的是同样的事）----
 
 #[tokio::test]
 async fn removing_the_file_removes_the_command_from_list_and_get() {
@@ -191,7 +191,7 @@ async fn removing_the_file_removes_the_command_from_list_and_get() {
         f.catalog.get("team:fix"),
         Err(ExtensionError::NotFound(_))
     ));
-    // The sibling file is untouched.
+    // // 兄弟文件不受影响。
     assert!(f.user.path().join("keep.md").exists());
 }
 
@@ -203,7 +203,7 @@ async fn adding_a_file_after_mount_makes_it_visible_immediately() {
     assert_eq!(names(&f.catalog), ["later:nested"]);
 }
 
-// --- Precedence ------------------------------------------------------------
+// // ---- 优先级 ----
 
 #[tokio::test]
 async fn project_overrides_user_and_removing_the_project_one_falls_back_to_user() {
@@ -224,7 +224,7 @@ async fn project_overrides_user_and_removing_the_project_one_falls_back_to_user(
     );
 }
 
-// --- Direct construction (no Cordis) ---------------------------------------
+// // ---- 直接构造（不经过 Cordis）----
 
 #[tokio::test]
 async fn catalog_can_be_constructed_and_queried_without_cordis() {

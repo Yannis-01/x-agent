@@ -1,5 +1,5 @@
-//! `SkillSlashSync` reconciles the slash registry with the catalogue:
-//! registers new skills, unregisters removed ones, and is idempotent.
+//! //! `SkillSlashSync` 让斜杠注册表与目录对齐：
+//! //! 注册新技能、注销被删除的技能，并且幂等。
 
 use codeagent_plugin_skill_management::{SkillCatalog, SkillConfig, SkillPlugin, SkillSlashSync};
 use cordis_plugin_sdk::{PreparedPlugin, Runtime};
@@ -43,21 +43,21 @@ async fn sync_registers_new_and_unregisters_removed_skills() {
     sync.sync(&registry, &catalog);
     assert_eq!(sorted_names(&registry), ["first"]);
 
-    // Idempotent: a second sync without changes registers nothing new.
+    // // 幂等：没有变化时再次同步不会注册任何新内容。
     sync.sync(&registry, &catalog);
     assert_eq!(sorted_names(&registry), ["first"]);
 
-    // A new file appears -> registered on the next sync.
+    // // 出现新文件 -> 下一次同步时注册。
     write_skill(user.path(), "second", "Second body.");
     sync.sync(&registry, &catalog);
     assert_eq!(sorted_names(&registry), ["first", "second"]);
 
-    // A file disappears -> unregistered on the next sync.
+    // // 文件消失 -> 下一次同步时注销。
     fs::remove_dir_all(user.path().join("first")).unwrap();
     sync.sync(&registry, &catalog);
     assert_eq!(sorted_names(&registry), ["second"]);
 
-    // Content edits are visible because the provider rescans on each load.
+    // // 因为 Provider 在每次加载时重新扫描，内容修改立即可见。
     write_skill(user.path(), "second", "Second body v2.");
     let result = registry
         .dispatch_line(
@@ -71,15 +71,15 @@ async fn sync_registers_new_and_unregisters_removed_skills() {
         .unwrap();
     assert_eq!(result, SlashCommandResult::Submit("Second body v2.".into()));
 
-    // Dropping the synchroniser unregisters everything it registered.
+    // // 释放同步器会注销它注册的所有内容。
     drop(sync);
     assert!(registry.list().is_empty());
 }
 
 #[tokio::test]
 async fn mounted_plugin_runs_the_sync_task() {
-    // The plugin starts a poll task; with real time the first sync already
-    // happened in `apply`, so the command is there before the first tick.
+    // // 插件启动了轮询任务；在真实时间下，首次同步已经在
+    // // `apply` 中完成，因此命令在第一个周期之前就已存在。
     let user = TempDir::new().unwrap();
     let project = TempDir::new().unwrap();
     write_skill(user.path(), "first", "First body.");
@@ -104,7 +104,7 @@ async fn mounted_plugin_runs_the_sync_task() {
         .unwrap();
     assert_eq!(sorted_names(&registry), ["first"]);
 
-    // Let the poll task run a couple of ticks so we know it does not panic.
+    // // 让轮询任务跑几个周期，确认它不会 panic。
     tokio::time::sleep(Duration::from_millis(1200)).await;
     assert_eq!(sorted_names(&registry), ["first"]);
 

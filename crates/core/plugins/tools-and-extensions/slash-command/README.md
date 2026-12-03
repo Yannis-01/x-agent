@@ -1,57 +1,55 @@
-# Slash Command
+# 斜杠命令（Slash Command）
 
-Slash-command **abstraction layer** for CodeAgentCore. The plugin is a Cordis
-L2 under `tools-and-extensions` and publishes `codeagent.slash-command.registry`.
+CodeAgentCore 的斜杠命令**抽象层**。本插件是 `tools-and-extensions` 下的一个
+Cordis L2，发布 `codeagent.slash-command.registry`。
 
-It owns a registry and a dispatcher and **hardcodes no command**. Feature
-plugins register their own commands during `apply`; the TUI and HTTP adapters
-dispatch through the same service. This keeps the command surface open: a
-plugin that is not mounted simply contributes nothing.
+它拥有一个注册表和一个分发器，并且**不硬编码任何命令**。功能插件在各自的
+`apply` 中注册自己的命令；TUI 和 HTTP 适配层通过同一个 Service 分发。
+这使命令面保持开放：未挂载的插件只是什么都不贡献。
 
 ## Service
 
 ```rust
 let registry = context.lookup_service::<SlashCommandRegistryService>()?;
 
-// Contribute a command (returns a handle; dropping it unregisters).
+// 贡献一条命令（返回句柄；句柄 drop 时即注销）。
 let registration = registry.register(
-    "skills",
-    "List, inspect, enable or disable skills",
-    &["sk"],                 // optional aliases
-    Arc::new(MyHandler),
+    "deploy",
+    "Deploy the current workspace",
+    &["dp"],                 // 可选别名
+    Arc::new(DeployHandler),
 )?;
 
-// Dispatch a raw line.
-let result = registry.dispatch_line("/skills off demo", &ctx).await?;
+// 分发一行原始输入。
+let result = registry.dispatch_line("/deploy --force", &ctx).await?;
 ```
 
-`SlashCommandHandler::execute(&self, raw_args, context)` returns a boxed
-future so handlers can be stored as `Arc<dyn SlashCommandHandler>`. The
-context carries the session id and a cancellation token.
+`SlashCommandHandler::execute(&self, raw_args, context)` 返回装箱 Future，
+因此 handler 可以存为 `Arc<dyn SlashCommandHandler>`。上下文携带会话 id
+和取消令牌。
 
-## Results
+## 结果
 
-| Variant | Meaning | Client behaviour |
+| 变体 | 含义 | 客户端行为 |
 |---|---|---|
-| `Text(content)` | shown directly to the user | print it; never sent to the model |
-| `Submit(content)` | the content is admitted as a user turn | server submits through the normal admission path and returns the `turn_id`; the reply arrives through the event stream |
+| `Text(content)` | 直接展示给用户 | 打印；不会发送给模型 |
+| `Submit(content)` | 内容作为用户 Turn 接纳 | 服务端通过常规接纳路径提交并返回 `turn_id`；回复经事件流到达 |
 
-`Clear` from the design is a follow-up.
+设计中的 `Clear` 留作后续工作。
 
-## Errors
+## 错误
 
-| Variant | Meaning | HTTP |
+| 变体 | 含义 | HTTP |
 |---|---|---|
-| `Unknown` | no command or alias with that name | 404 |
-| `Conflict` | name or alias already registered | 409 |
-| `InvalidName` | name not lowercase `[a-z0-9_-]` | 400 |
-| `InvalidArgument` | handler rejected the arguments | 400 |
-| `Failed` | handler failed | 500 |
+| `Unknown` | 没有该名称的命令或别名 | 404 |
+| `Conflict` | 名称或别名已被注册 | 409 |
+| `InvalidName` | 名称不是小写的 `[a-z0-9_:-]` | 400 |
+| `InvalidArgument` | handler 拒绝了参数 | 400 |
+| `Failed` | handler 执行失败 | 500 |
 
-## Registering from a plugin
+## 从插件中注册
 
-Declare the registry as an **optional** dependency so the feature plugin still
-works when the registry is not mounted:
+把注册表声明为**可选**依赖，这样注册表未挂载时功能插件仍能正常工作：
 
 ```rust
 fn inject(&self, _: &Input) -> InjectSpec {
@@ -60,44 +58,47 @@ fn inject(&self, _: &Input) -> InjectSpec {
 
 async fn apply(&self, ctx: PluginRunContext, input: &Input) -> Result<(), Error> {
     if let Ok(registry) = ctx.service_snapshot::<SlashCommandRegistryService>() {
-        let registration = my_slash::register(&registry, catalog)?;
-        ctx.defer_sync("slash:mine", move || { drop(registration); Ok::<_, Infallible>(()) })?;
+        let registration = registry.register(..)?;
+        // 把句柄交给一个与 fiber 同寿命的任务；fiber 释放时任务被取消，
+        // 句柄随之 drop，命令自动注销。
+        let cancellation = ctx.cancellation();
+        ctx.spawn_task(async move {
+            cancellation.cancelled().await;
+            drop(registration);
+        })?;
     }
     Ok(())
 }
 ```
 
-The registration handle is owned by the plugin generation; disposing the
-plugin unregisters its command automatically.
+注册句柄归插件代次所有；释放插件会自动注销其命令。
 
-## HTTP (bootstrap)
+## HTTP（bootstrap）
 
-| Method | Path | Purpose |
+| 方法 | 路径 | 用途 |
 |---|---|---|
-| `GET` | `/api/v1/slash-commands` | list contributed commands |
-| `POST` | `/api/v1/slash-commands/execute` | dispatch `{ line, session_id? }`; a `Submit` result is admitted as a turn and the response carries `turn_id` |
+| `GET` | `/api/v1/slash-command` | 列出已贡献的命令 |
+| `POST` | `/api/v1/slash-command/execute` | 分发 `{ line, session_id? }`；`Submit` 结果会作为 Turn 接纳，响应携带 `turn_id` |
 
-Skills and command assets have their own management endpoints under
-`/api/v1/skills*` and `/api/v1/commands*` (see `core-sdk::Client`); they are
-served by the owning plugins and are not part of the registry.
+技能和命令资产在 `/api/v1/skill*` 与 `/api/v1/command*` 下有自己的管理端点
+（见 `core-sdk::Client`）；它们由各自的插件提供，不属于注册表。
 
-## Current contributors
+## 当前的贡献方
 
-- `skill-management` → one command per skill: `/<skillname>` (submits the body)
-- `command-management` → one command per asset: `/<name>`, with subdirectories
-  as a `:` namespace (`team/fix.md` → `/team:fix`)
+- `skill-management` → 每个技能一条命令：`/<skillname>`（提交正文）
+- `command-management` → 每个资产一条命令：`/<name>`，子目录构成 `:` 命名空间
+  （`team/fix.md` → `/team:fix`）
 
-Both plugins poll their catalogue every second and register/unregister commands
-as files appear or disappear, so `/<name>` follows the files without a restart.
+两个插件每秒轮询各自的目录，随文件出现或消失注册/注销命令，因此 `/<name>`
+无需重启即可跟随文件变化。
 
-## Command names
+## 命令名
 
-Lowercase letters, digits, `-`, `_` and `:` (namespace separator), up to 128
-characters. `:` is what lets file-backed commands map one-to-one onto slash
-commands.
+小写字母、数字、`-`、`_` 和 `:`（命名空间分隔符），最长 128 个字符。
+正是 `:` 让文件型命令能够一一映射到斜杠命令。
 
-## Current scope
+## 当前范围
 
-Registry, aliases, stale-safe RAII unregistration, text results, HTTP and TUI
-dispatch. Telemetry, CapabilityGateway checks, `Clear`/`ForwardToModel`
-results, async event cache and ACP `session.command` are follow-ups.
+注册表、别名、陈旧安全的 RAII 注销、文本结果、HTTP 与 TUI 分发。
+遥测、CapabilityGateway 检查、`Clear`/`ForwardToModel` 结果、异步事件缓存
+以及 ACP 的 `session.command` 均为后续工作。

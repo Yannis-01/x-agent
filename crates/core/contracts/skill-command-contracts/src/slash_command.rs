@@ -1,15 +1,14 @@
-//! Slash-command abstraction: a registry other plugins contribute commands to.
+//! 斜杠命令抽象层：一个由其他插件向其注册命令的注册表。
 //!
-//! The registry never hardcodes commands. Feature plugins (skills, commands,
-//! MCP, ...) look the service up and register their own handlers during their
-//! `apply` phase. A slash command runs against the host directly and does not
-//! create a model message unless its handler explicitly forwards one.
+//! 注册表从不硬编码命令。功能插件（skill、command、MCP 等）在各自的 `apply`
+//! 阶段查找该 Service 并注册自己的 handler。斜杠命令直接在宿主上执行，除非
+//! handler 明确转发，否则不会产生模型消息。
 
 use std::{future::Future, pin::Pin};
 
-/// A command name is lowercase letters, digits, `-`, `_` or `:` without the
-/// leading slash (`skills`, `review-rule`, `team:fix`). `:` is the namespace
-/// separator used by file-backed command assets. Aliases share the grammar.
+/// 命令名由小写字母、数字、`-`、`_` 或 `:` 组成，不含前导斜杠（如 `skills`、
+/// `review-rule`、`team:fix`）。`:` 是文件型命令资产使用的命名空间分隔符。
+/// 别名遵循同一规则。
 pub fn valid_command_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 128
@@ -22,11 +21,11 @@ pub fn valid_command_name(name: &str) -> bool {
         })
 }
 
-/// One invocable slash command. The handler receives the raw text after the
-/// command name and returns a result for the caller to present.
+/// 一条可调用的斜杠命令。handler 接收命令名之后的原始文本，返回结果交给
+/// 调用方展示。
 ///
-/// The boxed future keeps the trait dyn-compatible so the registry can hold
-/// `Arc<dyn SlashCommandHandler>` contributed by many plugins.
+/// 使用装箱 Future 使该 trait 支持 dyn，注册表才能持有多个插件贡献的
+/// `Arc<dyn SlashCommandHandler>`。
 pub trait SlashCommandHandler: Send + Sync + 'static {
     fn execute<'a>(
         &'a self,
@@ -35,8 +34,7 @@ pub trait SlashCommandHandler: Send + Sync + 'static {
     ) -> Pin<Box<dyn Future<Output = Result<SlashCommandResult, SlashCommandError>> + Send + 'a>>;
 }
 
-/// Identity and cancellation for one invocation. Handlers must not retain the
-/// context beyond the call.
+/// 一次调用的身份信息和取消令牌。handler 不得在调用结束后继续持有该上下文。
 pub struct SlashCommandContext<'a> {
     pub session_id: Option<&'a str>,
     pub cancellation: core_contracts::CancellationToken,
@@ -44,11 +42,10 @@ pub struct SlashCommandContext<'a> {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum SlashCommandResult {
-    /// Text shown directly to the user; never sent to the model.
+    /// 直接展示给用户的文本；不会发送给模型。
     Text(String),
-    /// Content submitted to the model as a user turn, as if the user typed it.
-    /// Used by file-backed prompt assets so `/team:fix 42` behaves like pasting
-    /// the rendered prompt.
+    /// 作为用户 Turn 提交给模型的内容，效果等同于用户手动输入。文件型提示词
+    /// 资产使用它，使 `/team:fix 42` 的行为等同于粘贴渲染后的提示词。
     Submit(String),
 }
 

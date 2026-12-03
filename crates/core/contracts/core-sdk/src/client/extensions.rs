@@ -1,7 +1,7 @@
-//! Skills, prompt commands and the slash-command registry.
+//! //! 技能、提示词命令和斜杠命令注册表。
 //!
-//! Paths and shapes follow the OpenAPI contracts in `core-openapi`
-//! (singular resource; the asset id travels in the query or body).
+//! //! 路径和形状遵循 `core-openapi` 中的 OpenAPI 契约
+//! //! （单数资源名；资产 id 放在 query 或 body 中）。
 
 use super::{Client, ClientError, encode};
 pub use core_wire::responses::command::CommandInfo;
@@ -27,7 +27,7 @@ impl Client {
             .await
     }
 
-    /// Run a `/name args` line. A `submit` result answers 202 with the turn id.
+    /// /// 执行一行 `/name args`。`submit` 结果以 202 应答并附带 turn id。
     pub async fn execute_slash_command(
         &self,
         line: &str,
@@ -72,7 +72,7 @@ impl Client {
             .await
     }
 
-    /// `state` is `"name-only"` or `"user-only"`; `None` restores `"on"`.
+    /// /// `state` 为 `"name-only"` 或 `"user-only"`；`None` 表示恢复为 `"on"`。
     pub async fn enable_skill(
         &self,
         id: &str,

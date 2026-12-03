@@ -1,8 +1,8 @@
-//! Basic CRUD behaviour of the skill catalogue over a real file layout.
+//! //! 技能目录在真实文件布局上的基础增删查改行为。
 //!
-//! Exercises only `SkillCatalogService` — the public Cordis interface other
-//! plugins consume. No slash registry, no HTTP. Files are built in a temp
-//! dir and the catalogue is driven the way a plugin author would.
+//! //! 只测试 `SkillCatalogService`——其他插件消费的 Cordis 公开
+//! //! 接口。不涉及斜杠注册表，也不涉及 HTTP。文件在临时目录中
+//! //! 构建，目录的使用方式与插件作者的实际用法一致。
 
 use codeagent_plugin_skill_management::{SkillCatalog, SkillConfig, SkillPlugin};
 use cordis_plugin_sdk::{PreparedPlugin, Runtime};
@@ -12,7 +12,7 @@ use std::{fs, path::Path, sync::Arc};
 use tempfile::TempDir;
 use tokio::runtime::Handle;
 
-/// Directory bundle: `<root>/<name>/SKILL.md`.
+/// /// 目录 bundle 形式：`<root>/<name>/SKILL.md`。
 fn write_bundle(root: &Path, name: &str, body: &str, extra: &str) {
     let dir = root.join(name);
     fs::create_dir_all(&dir).unwrap();
@@ -23,7 +23,7 @@ fn write_bundle(root: &Path, name: &str, body: &str, extra: &str) {
     .unwrap();
 }
 
-/// Flat file: `<root>/<name>.md`.
+/// /// 单文件形式：`<root>/<name>.md`。
 fn write_flat(root: &Path, name: &str, body: &str) {
     fs::write(
         root.join(format!("{name}.md")),
@@ -83,7 +83,7 @@ fn names(catalog: &SkillCatalogService) -> Vec<String> {
         .collect()
 }
 
-// --- Read ------------------------------------------------------------------
+// // ---- 读取 ----
 
 #[tokio::test]
 async fn list_is_empty_when_no_files_exist() {
@@ -158,7 +158,7 @@ async fn description_falls_back_to_the_first_body_line() {
     );
 }
 
-// --- Bad input -------------------------------------------------------------
+// // ---- 非法输入 ----
 
 #[tokio::test]
 async fn malformed_files_are_skipped_without_breaking_the_catalogue() {
@@ -182,7 +182,7 @@ async fn malformed_files_are_skipped_without_breaking_the_catalogue() {
     assert_eq!(names(&f.catalog), ["good"]);
 }
 
-// --- Update ----------------------------------------------------------------
+// // ---- 更新 ----
 
 #[tokio::test]
 async fn editing_a_file_is_visible_on_the_next_read_without_remount() {
@@ -240,7 +240,7 @@ async fn toggling_an_unknown_skill_is_not_found_and_writes_nothing() {
     assert!(!f.state.path().join("skills.json").exists());
 }
 
-// --- Delete (via file removal; the SDK DELETE endpoint does the same) ------
+// // ---- 删除（通过移除文件；SDK 的 DELETE 端点做的是同样的事）----
 
 #[tokio::test]
 async fn removing_the_file_removes_the_skill_from_list_and_get() {
@@ -280,7 +280,7 @@ async fn adding_a_file_after_mount_makes_it_visible_immediately() {
     assert_eq!(names(&f.catalog), ["later"]);
 }
 
-// --- Precedence ------------------------------------------------------------
+// // ---- 优先级 ----
 
 #[tokio::test]
 async fn project_overrides_user_and_removing_the_project_one_falls_back_to_user() {
@@ -301,7 +301,7 @@ async fn project_overrides_user_and_removing_the_project_one_falls_back_to_user(
     );
 }
 
-// --- Direct construction (no Cordis) ---------------------------------------
+// // ---- 直接构造（不经过 Cordis）----
 
 #[tokio::test]
 async fn catalog_can_be_constructed_without_a_state_file() {
@@ -312,7 +312,7 @@ async fn catalog_can_be_constructed_without_a_state_file() {
         SkillCatalog::load(&SkillConfig::new(user.path(), project.path())).unwrap(),
     );
     assert_eq!(catalog.list().unwrap()[0].name, "a");
-    // Without a state path, toggles are in-memory only and still succeed.
+    // // 没有状态文件时，切换仅在内存中生效，但仍会成功。
     assert!(!catalog.set_enabled("a", false).unwrap().enabled);
     assert!(!catalog.list().unwrap()[0].enabled);
 }

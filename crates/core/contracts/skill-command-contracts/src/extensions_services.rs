@@ -1,7 +1,7 @@
-//! Cordis service slots for file-backed skills and prompt commands.
+//! //! 文件型技能与提示词命令的 Cordis Service 槽。
 //!
-//! The slots expose only catalogue/lookup operations. Filesystem discovery,
-//! enable/disable state and parsing stay inside the owning extension plugin.
+//! //! 这些槽只暴露目录/查找操作。文件系统发现、启用/禁用状态和解析
+//! //! 都留在拥有它们的扩展插件内部。
 
 use crate::extensions::{
     CommandDefinition, CommandProvider, CommandSummary, ExtensionError, SkillDefinition,
@@ -10,13 +10,13 @@ use crate::extensions::{
 use cordis_rs::Service;
 use std::sync::Arc;
 
-/// Stable handle returned by a provider registration. The registry never
-/// reuses an id, so a stale unregister cannot remove a newer provider.
+/// /// Provider 注册后返回的稳定句柄。注册表从不复用 id，
+/// /// 因此陈旧的注销操作不会误删更新的 Provider。
 pub type ExtensionProviderId = u64;
 
-/// Dropping the handle unregisters the exact provider registration. Keeping it
-/// in the owner's generation cleanup makes provider lifetime follow the plugin
-/// that contributed it, without callers remembering a numeric id.
+/// /// 句柄 drop 时会注销对应的那条 Provider 注册。把句柄保存在
+/// /// 所有者的代次清理中，Provider 的生命周期就会跟随贡献它的插件，
+/// /// 调用方也无需记住数字 id。
 pub struct SkillProviderRegistration {
     backend: Arc<dyn SkillCatalogBackend>,
     id: ExtensionProviderId,
@@ -54,11 +54,11 @@ impl Drop for CommandProviderRegistration {
 pub trait SkillCatalogBackend: Send + Sync + 'static {
     fn list(&self) -> Result<Vec<SkillSummary>, ExtensionError>;
     fn get(&self, name: &str) -> Result<SkillDefinition, ExtensionError>;
-    /// Return the body for actual use; disabled skills are rejected.
+    /// 返回供实际使用的正文；禁用的技能会被拒绝。
     fn load(&self, name: &str) -> Result<String, ExtensionError>;
     fn set_enabled(&self, name: &str, enabled: bool) -> Result<SkillSummary, ExtensionError>;
-    /// Contribute another skill source. The caller owns the provider's
-    /// lifetime and should unregister it from its generation cleanup.
+    /// 接入另一个技能来源。调用方负责 Provider 的生命周期，应在自身的代次
+    /// 清理中注销它。
     fn register_provider(&self, provider: Arc<dyn SkillProvider>) -> ExtensionProviderId;
     fn unregister_provider(&self, id: ExtensionProviderId);
 }
@@ -107,9 +107,9 @@ impl Service for SkillCatalogService {
 pub trait CommandCatalogBackend: Send + Sync + 'static {
     fn list(&self) -> Result<Vec<CommandSummary>, ExtensionError>;
     fn get(&self, name: &str) -> Result<CommandDefinition, ExtensionError>;
-    /// Return the body for actual use.
+    /// /// 返回供实际使用的正文。
     fn load(&self, name: &str) -> Result<String, ExtensionError>;
-    /// Contribute another command source. Registration order is precedence.
+    /// /// 接入另一个命令来源。注册顺序即优先级。
     fn register_provider(&self, provider: Arc<dyn CommandProvider>) -> ExtensionProviderId;
     fn unregister_provider(&self, id: ExtensionProviderId);
 }

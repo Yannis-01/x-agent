@@ -1,8 +1,8 @@
-//! File-backed skill catalogue plugin.
+//! //! 文件型技能目录插件。
 //!
-//! This first delivery covers discovery, list/detail, enable/disable and
-//! prompt rendering. Search, watching, market installation and model tooling
-//! are intentionally separate follow-ups.
+//! //! 本次交付覆盖发现、列表/详情、启用/禁用和
+//! //! 提示词渲染。搜索、文件监控、市场安装和模型工具
+//! //! 刻意留作后续独立工作。
 
 mod catalog;
 mod plugin;

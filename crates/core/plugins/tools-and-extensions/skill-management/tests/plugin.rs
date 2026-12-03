@@ -1,5 +1,5 @@
-//! Lifecycle, list/detail, enable/disable and load behaviour, plus the
-//! contributed `/<skillname>` slash commands and their hot reload.
+//! //! 生命周期、列表/详情、启用/禁用和加载行为，以及贡献的
+//! //! `/<skillname>` 斜杠命令及其热加载。
 
 use codeagent_plugin_skill_management::{SkillCatalog, SkillConfig, SkillPlugin};
 use cordis_plugin_sdk::{PreparedPlugin, Runtime};
@@ -76,7 +76,7 @@ async fn skill_catalog_lists_loads_and_persists_enable_state() {
         catalog.load("safe-edit"),
         Err(ExtensionError::Disabled(_))
     ));
-    // Detail remains readable while a skill is disabled.
+    // // 技能被禁用时详情仍然可读。
     assert_eq!(
         catalog.get("safe-edit").unwrap().content.trim(),
         "Edit with care."
@@ -166,8 +166,8 @@ async fn project_skill_shadows_a_user_skill_with_the_same_name() {
 
 #[tokio::test]
 async fn skill_plugin_without_the_slash_registry_still_works() {
-    // The registry is optional; mounting the skill plugin alone must not
-    // block or fail, and no slash command is contributed.
+    // // 注册表是可选的；只挂载 skill 插件不能
+    // // 被阻塞或失败，也不会贡献任何斜杠命令。
     let user = TempDir::new().unwrap();
     let project = TempDir::new().unwrap();
     write_skill(user.path(), "safe-edit", "Edit with care.");
@@ -196,7 +196,7 @@ struct Mounted {
     catalog: Arc<SkillCatalogService>,
 }
 
-/// Mount the registry first, then the skill plugin.
+/// /// 先挂载注册表，再挂载 skill 插件。
 async fn mount_with_registry(user: &Path, project: &Path, state: &Path) -> Mounted {
     let runtime = Runtime::new(Handle::current());
     let context = runtime.context();
@@ -240,7 +240,7 @@ async fn each_skill_is_registered_as_a_slash_command_that_submits_its_body() {
     let mounted = mount_with_registry(user.path(), project.path(), state.path()).await;
     assert_eq!(sorted_names(&mounted.registry), ["review", "safe-edit"]);
 
-    // /safe-edit submits the skill body as a user turn.
+    // // `/safe-edit` 将技能正文作为用户 Turn 提交。
     let result = mounted
         .registry
         .dispatch_line("/safe-edit", &slash_context())
@@ -248,14 +248,14 @@ async fn each_skill_is_registered_as_a_slash_command_that_submits_its_body() {
         .unwrap();
     assert_eq!(result, SlashCommandResult::Submit("Edit with care.".into()));
 
-    // A disabled skill can no longer be invoked through its command.
+    // // 被禁用的技能不能再通过其命令调用。
     mounted.catalog.set_enabled("review", false).unwrap();
     assert!(matches!(
         mounted.registry.dispatch_line("/review", &slash_context()).await,
         Err(SlashCommandError::Failed(name, _)) if name == "review"
     ));
 
-    // Disposing the skill plugin unregisters every skill command.
+    // // 释放 skill 插件会注销所有技能命令。
     mounted.skill_fiber.dispose().await.unwrap();
     assert!(mounted.registry.list().is_empty());
     mounted.registry_fiber.dispose().await.unwrap();

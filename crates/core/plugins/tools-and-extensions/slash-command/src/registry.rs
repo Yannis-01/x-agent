@@ -1,4 +1,4 @@
-//! In-memory registry: name/alias lookup, registration ownership and dispatch.
+//! //! 内存注册表：名称/别名查找、注册归属和分发。
 
 use skill_command_contracts::{
     SlashCommandContext, SlashCommandError, SlashCommandHandler, SlashCommandResult,
@@ -22,11 +22,11 @@ struct Entry {
 
 #[derive(Default)]
 struct State {
-    /// Primary name -> entry.
+    /// /// 主名称 -> 条目。
     entries: BTreeMap<String, Entry>,
-    /// Alias -> primary name.
+    /// /// 别名 -> 主名称。
     aliases: HashMap<String, String>,
-    /// Owned names (primary + aliases) -> generation, for stale-safe removal.
+    /// /// 拥有的名称（主名称 + 别名）-> 代次，用于陈旧安全的移除。
     owners: HashMap<String, u64>,
     next_generation: u64,
 }
@@ -36,8 +36,8 @@ impl State {
         self.entries.contains_key(key) || self.aliases.contains_key(key)
     }
 
-    /// Remove only when every owned key still belongs to `generation`. A
-    /// re-registered name is left untouched.
+    /// /// 只有当每个拥有的键仍属于 `generation` 时才移除。
+    /// /// 已被重新注册的名称保持不动。
     fn remove(&mut self, name: &str, aliases: &[String], generation: u64) {
         let keys = std::iter::once(name).chain(aliases.iter().map(String::as_str));
         for key in keys {
@@ -138,8 +138,8 @@ impl SlashCommandRegistryBackend for SlashCommandRegistry {
         raw_args: &'a str,
         context: &'a SlashCommandContext<'a>,
     ) -> DispatchFuture<'a> {
-        // Resolve the handler under the lock, then release it before user code
-        // runs so handlers can register or dispatch other commands freely.
+        // // 在锁内解析出 handler，然后在运行用户代码之前释放锁，
+        // // 这样 handler 就可以自由地注册或分发其他命令。
         let resolved = self.lock().and_then(|state| {
             let primary: &str = match state.aliases.get(name) {
                 Some(primary) => primary.as_str(),

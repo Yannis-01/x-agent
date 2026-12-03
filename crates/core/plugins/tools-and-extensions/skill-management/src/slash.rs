@@ -1,9 +1,9 @@
-//! `/`-invocation for each skill, kept in sync with the catalogue.
+//! //! 每个技能的 `/` 调用，与目录保持同步。
 //!
-//! Every discovered skill is registered as `/<skillname>` in the shared slash
-//! registry. Invoking it submits the skill body as a user turn. A poll-based
-//! synchroniser registers new skills and unregisters removed ones so the
-//! command surface follows the files without a restart.
+//! //! 每个发现的技能都在共享的斜杠注册表中注册为 `/<skillname>`。
+//! //! 调用它会将技能正文作为用户 Turn 提交。基于轮询的
+//! //! 同步器注册新技能、注销被删除的技能，使命令面
+//! //! 无需重启即可跟随文件变化。
 
 use skill_command_contracts::{
     SkillCatalogService, SlashCommandRegistration, SlashCommandRegistryService,
@@ -38,8 +38,8 @@ impl SlashCommandHandler for SkillInvocation {
     }
 }
 
-/// Tracks which skill names currently have a registered command so the
-/// synchroniser only touches the difference on each poll.
+/// /// 记录当前已注册命令的技能名，使同步器在每次轮询时
+/// /// 只处理差异部分。
 #[derive(Default)]
 pub struct SkillSlashSync {
     registered: Mutex<Vec<SlashCommandRegistration>>,
@@ -50,7 +50,7 @@ impl SkillSlashSync {
         Self::default()
     }
 
-    /// Reconcile the registry with the current catalogue. Idempotent.
+    /// /// 让注册表与当前目录对齐。幂等。
     pub fn sync(&self, registry: &SlashCommandRegistryService, catalog: &Arc<SkillCatalogService>) {
         let mut names: Vec<String> = match catalog.list() {
             Ok(skills) => skills.into_iter().map(|skill| skill.name).collect(),
@@ -63,9 +63,9 @@ impl SkillSlashSync {
         let Ok(mut registered) = self.registered.lock() else {
             return;
         };
-        // Unregister commands whose skill disappeared.
+        // // 注销技能已消失的命令。
         registered.retain(|registration| names.iter().any(|name| name == registration.name()));
-        // Register commands for newly discovered skills.
+        // // 为新发现的技能注册命令。
         for name in &names {
             let exists = registered
                 .iter()

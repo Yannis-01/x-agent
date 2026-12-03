@@ -1,4 +1,4 @@
-//! Cordis adapter for the slash-command registry.
+//! //! 斜杠命令注册表的 Cordis 适配器。
 
 use crate::SlashCommandRegistry;
 use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, Service};

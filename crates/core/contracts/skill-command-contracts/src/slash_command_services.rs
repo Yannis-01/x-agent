@@ -1,7 +1,7 @@
-//! Cordis service slot for the slash-command registry.
+//! 斜杠命令注册表的 Cordis Service 槽。
 //!
-//! Feature plugins register commands here; TUI/HTTP adapters dispatch through
-//! the same service. The registry itself owns no command implementations.
+//! 功能插件在此注册命令；TUI/HTTP 适配层通过同一个 Service 分发。
+//! 注册表本身不拥有任何命令实现。
 
 use crate::slash_command::{
     SlashCommandContext, SlashCommandError, SlashCommandHandler, SlashCommandResult,
@@ -10,7 +10,7 @@ use crate::slash_command::{
 use cordis_rs::Service;
 use std::{future::Future, pin::Pin, sync::Arc};
 
-/// Public description of one registered command, used for help and completion.
+/// 一条已注册命令的公开描述，用于帮助和补全。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SlashCommandDescriptor {
     pub name: String,
@@ -19,8 +19,8 @@ pub struct SlashCommandDescriptor {
 }
 
 pub trait SlashCommandRegistryBackend: Send + Sync + 'static {
-    /// Register under `name`; aliases resolve to the same handler. Returns
-    /// the generation token used for stale-safe removal.
+    /// 以 `name` 注册；别名解析到同一个 handler。返回用于陈旧安全移除的
+    /// 代次令牌。
     fn register(
         &self,
         name: &str,
@@ -28,8 +28,8 @@ pub trait SlashCommandRegistryBackend: Send + Sync + 'static {
         aliases: &[&str],
         handler: Arc<dyn SlashCommandHandler>,
     ) -> Result<u64, SlashCommandError>;
-    /// Remove the exact registration. The generation token prevents a stale
-    /// handle from removing a newer command registered under the same name.
+    /// 移除精确匹配的那条注册。代次令牌用于防止陈旧句柄误删同一名称下
+    /// 更新的命令。
     fn unregister(&self, name: &str, aliases: &[String], generation: u64);
     fn list(&self) -> Vec<SlashCommandDescriptor>;
     fn dispatch<'a>(
@@ -40,9 +40,8 @@ pub trait SlashCommandRegistryBackend: Send + Sync + 'static {
     ) -> Pin<Box<dyn Future<Output = Result<SlashCommandResult, SlashCommandError>> + Send + 'a>>;
 }
 
-/// Dropping the handle unregisters the exact command and its aliases. Keeping
-/// it in the owning plugin's generation cleanup ties the command's lifetime to
-/// the plugin that contributed it.
+/// /// 句柄 drop 时会注销对应的命令及其别名。把句柄保存在所属插件的
+/// /// 代次清理中，命令的生命周期就与贡献它的插件绑定在一起。
 pub struct SlashCommandRegistration {
     backend: Arc<dyn SlashCommandRegistryBackend>,
     name: String,
@@ -55,13 +54,13 @@ impl SlashCommandRegistration {
         &self.name
     }
 
-    /// Generation token of this registration, for stale-safe diagnostics.
+    /// /// 本次注册的代次令牌，用于陈旧句柄的安全诊断。
     pub fn generation(&self) -> u64 {
         self.generation
     }
 
-    /// Test-only: build a stale handle to prove old generations cannot remove
-    /// newer registrations. Not part of the public plugin-author surface.
+    /// /// 仅测试使用：构造一个陈旧句柄，用于证明旧代次无法移除
+    /// /// 更新的注册。不属于面向插件作者的公开接口。
     #[doc(hidden)]
     pub fn stale(backend: &SlashCommandRegistryService, name: &str, generation: u64) -> Self {
         Self {
@@ -125,7 +124,7 @@ impl SlashCommandRegistryService {
         self.0.dispatch(name, raw_args, context).await
     }
 
-    /// Dispatch a raw `/name args` line. Non-slash input is rejected.
+    /// /// 分发一行原始的 `/name args`。非斜杠输入会被拒绝。
     pub async fn dispatch_line<'a>(
         &'a self,
         line: &'a str,

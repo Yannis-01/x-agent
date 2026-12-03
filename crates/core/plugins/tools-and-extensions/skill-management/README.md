@@ -1,7 +1,7 @@
-# Skill Management
+# 技能管理（Skill Management）
 
-File-backed skill catalogue for CodeAgentCore. The plugin is a Cordis L2 under
-`tools-and-extensions` and publishes `codeagent.skill.catalog`.
+CodeAgentCore 的文件型技能目录。本插件是 `tools-and-extensions` 下的一个
+Cordis L2，发布 `codeagent.skill.catalog`。
 
 ## Service
 
@@ -13,67 +13,60 @@ let body = catalog.load("safe-edit")?;
 catalog.set_enabled("safe-edit", false)?;
 ```
 
-| Method | Purpose |
+| 方法 | 用途 |
 |---|---|
-| `list()` | Enabled/disabled summaries, sorted by name |
-| `get(name)` | Metadata plus the full instruction body (detail is readable even when disabled) |
-| `load(name)` | Body for actual use; disabled skills return `Disabled` |
-| `set_enabled(name, enabled)` | Toggle and persist to `extensions/skills.json` |
+| `list()` | 含启用/禁用状态的摘要，按名称排序 |
+| `get(name)` | 元数据及完整指令正文（禁用时详情仍可读） |
+| `load(name)` | 供实际使用的正文；禁用的技能返回 `Disabled` |
+| `set_enabled(name, enabled)` | 切换状态并持久化到 `extensions/skills.json` |
 
-`get` and `load` currently return the Markdown body as-is. Parameter
-substitution, `when_to_use`, invocation policy and richer frontmatter are
-deferred; only `name` and `description` are read from frontmatter.
+`get` 和 `load` 目前原样返回 Markdown 正文。参数替换、`when_to_use`、
+调用策略和更丰富的 frontmatter 均留待后续；当前只从 frontmatter 读取
+`name` 和 `description`。
 
-## Sources
+## 来源
 
-The bundled `FileSystemSkillProvider` scans:
+内置的 `FileSystemSkillProvider` 扫描：
 
 - `~/.cac/skills`
 - `<cwd>/.cac/skills`
 
-Both directory bundles (`<name>/SKILL.md`) and flat `<name>.md` files are
-accepted. `name` falls back to the directory/file stem when frontmatter omits
-it; `description` falls back to the first body line. Invalid files are logged
-and skipped.
+目录 bundle 形式（`<name>/SKILL.md`）和单文件形式（`<name>.md`）都被接受。
+frontmatter 省略 `name` 时回退到目录名/文件名；`description` 回退到正文
+第一行。非法文件会被记录并跳过。
 
-Each scope is its own provider (`FileSystemSkillProvider::user` / `::project`).
-Name collisions resolve by **scope** first (project beats user), then by the
-provider's `priority()`, then by registration order — so an external provider
-never depends on when it was registered. Only two scopes exist: `user` and
-`project`.
+每个 scope 是一个独立的 Provider（`FileSystemSkillProvider::user` /
+`::project`）。重名先按 **scope** 裁决（project 胜过 user），再按 Provider 的
+`priority()`，最后按注册顺序——因此外部 Provider 无需关心自己何时注册。
+只有 `user` 和 `project` 两个 scope。
 
-## Extending
+## 扩展
 
-Other plugins can contribute sources without touching the filesystem
-implementation:
+其他插件可以接入新来源，无需改动文件系统实现：
 
 ```rust
 let registration = catalog.register_provider(Arc::new(MySkillProvider));
-// keep `registration` in the owning generation; dropping it unregisters.
+// 把 `registration` 保存在所属代次中；句柄 drop 时即注销。
 ```
 
-`MySkillProvider` implements `core_contracts::SkillProvider` (`list`/`get`).
-The registry merges providers in registration order (first wins) and owns
-visibility.
+`MySkillProvider` 实现 `core_contracts::SkillProvider`（`list`/`get`）。
+可见性由注册表统一管理。
 
-## Slash command
+## 斜杠命令
 
-When `slash-command` is mounted, every discovered skill is registered as
-**`/<skillname>`**. Invoking it submits the skill body as a user turn, exactly
-as if the user had pasted the Markdown.
+挂载 `slash-command` 后，每个发现的技能都会注册为 **`/<skillname>`**。
+调用它会将技能正文作为用户 Turn 提交，效果等同于用户粘贴了这段 Markdown。
 
-- A disabled skill cannot be invoked (`load` returns `Disabled`).
-- The plugin polls the catalogue every second and registers or unregisters
-  commands as files appear or disappear, so new skills are usable without a
-  restart.
-- The dependency on the registry is optional: without it the catalogue works
-  and no commands are registered.
+- 被禁用的技能不能调用（`load` 返回 `Disabled`）。
+- 插件每秒轮询目录，随文件出现或消失注册/注销命令，因此新技能无需重启
+  即可使用。
+- 对注册表的依赖是可选的：没有它时目录照常工作，只是不注册任何命令。
 
-Enable/disable is exposed through `SkillCatalogService::set_enabled` (SDK),
-not through a slash command.
+启用/禁用通过 `SkillCatalogService::set_enabled`（SDK）暴露，
+不通过斜杠命令。
 
-## Current scope
+## 当前范围
 
-List/detail/enable/disable/load and provider registration only. Scope layering,
-rank, change events, runtime registration, async providers and the model-facing
-`skill` tool are follow-ups; the service names above stay stable when added.
+仅包含列表/详情/启用/禁用/加载和 Provider 注册。scope 分层、排序、
+变更事件、运行时注册、异步 Provider 以及面向模型的 `skill` 工具均为
+后续工作；新增时上述 Service 名保持不变。

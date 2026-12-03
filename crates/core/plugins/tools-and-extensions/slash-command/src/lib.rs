@@ -1,9 +1,8 @@
-//! Slash-command registry plugin.
+//! //! 斜杠命令注册表插件。
 //!
-//! This plugin is an abstraction layer only: it publishes the registry and
-//! dispatch service and never hardcodes a command. Feature plugins register
-//! their own commands during `apply`; TUI/HTTP adapters dispatch through the
-//! same service.
+//! //! 本插件只是一个抽象层：它发布注册表和分发 Service，
+//! //! 从不硬编码任何命令。功能插件在各自的 `apply` 中注册
+//! //! 自己的命令；TUI/HTTP 适配层通过同一个 Service 分发。
 
 mod plugin;
 mod registry;

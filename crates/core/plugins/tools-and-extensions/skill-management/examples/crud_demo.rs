@@ -1,11 +1,11 @@
-//! In-process, observable demo of the skill and command catalogues.
+//! //! 进程内、可观察的技能与命令目录演示。
 //!
-//! Run from the repo root:
+//! //! 在仓库根目录运行：
 //!   cargo run --offline -p codeagent-plugin-skill-management --example crud_demo
 //!
-//! It builds a real `.cac` layout under `tmp/demo-cac`, mounts both plugins
-//! into a Cordis runtime the way the server does, and prints the catalogue
-//! before and after each operation so the behaviour is visible.
+//! //! 它在 `tmp/demo-cac` 下构建真实的 `.cac` 目录布局，以服务端的方式
+//! //! 把两个插件挂载进 Cordis 运行时，并在每一步操作前后
+//! //! 打印目录内容，使行为清晰可见。
 
 use codeagent_plugin_command_management::{CommandConfig, CommandPlugin};
 use codeagent_plugin_skill_management::{SkillConfig, SkillPlugin};
@@ -355,7 +355,7 @@ async fn main() {
 
     // ---------------------------------------------------------------------
     hr("10. Unmount — services are withdrawn");
-    // Dropping the runtime is enough for this demo; the server calls unmount.
+    // // 对本演示而言，释放运行时就足够了；服务端会调用 unmount。
     drop((skills, commands));
     drop(runtime);
     println!("  runtime dropped");

@@ -1,9 +1,9 @@
-//! Skill registry plus the bundled filesystem provider.
+//! //! 技能注册表及其内置的文件系统 Provider。
 //!
-//! The split mirrors the reference harness design: a provider only discovers
-//! and loads candidates, while the registry owns merge order, visibility and
-//! prompt rendering. Other plugins can contribute sources through
-//! [`SkillCatalog::register_provider`] / [`skill_command_contracts::SkillCatalogService::register_provider`].
+//! //! 这种拆分呼应参考 harness 的设计：Provider 只负责发现和加载
+//! //! 候选项，注册表负责合并顺序、可见性和提示词渲染。
+//! //! 其他插件可以通过
+//! //! [`SkillCatalog::register_provider`] / [`skill_command_contracts::SkillCatalogService::register_provider`] 接入新来源。
 
 use codeagent_extension_assets::{
     AssetError, DEFAULT_MAX_FILE_BYTES, display_path, read_frontmatter_file, validate_skill_name,
@@ -23,19 +23,19 @@ use std::{
     },
 };
 
-/// Configuration handed to the plugin by the composition root.
+/// /// 组合根交给插件的配置。
 #[derive(Clone, Debug)]
 pub struct SkillConfig {
     pub user_root: PathBuf,
     pub project_root: PathBuf,
-    /// Optional JSON state file for enabled/disabled skills.
+    /// /// 可选的 JSON 状态文件，记录技能的启用/禁用状态。
     pub state_path: Option<PathBuf>,
     pub max_file_bytes: usize,
 }
 
 impl SkillConfig {
-    /// Default roots for a local server: user-level `~/.cac/skills` and a
-    /// project-level `.cac/skills` below the process working directory.
+    /// /// 本地服务的默认根目录：用户级 `~/.cac/skills`，
+    /// /// 以及进程工作目录下的项目级 `.cac/skills`。
     pub fn for_data_dir(data_dir: &Path) -> Self {
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         Self {
@@ -63,13 +63,13 @@ fn home_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
-/// The bundled directory provider for one scope. It rescans on every query so
-/// file changes are visible without a reload; the catalog is small enough that
-/// this is cheap. It deliberately has no visibility state: only the registry
-/// decides whether a skill is enabled or disabled.
+/// /// 面向单个 scope 的内置目录 Provider。它在每次查询时重新扫描，
+/// /// 因此文件变化无需重新加载即可看到；目录足够小，这样做的
+/// /// 开销可以忽略。它刻意不保存可见性状态：技能是启用还是禁用
+/// /// 只由注册表决定。
 ///
-/// Mount one provider per scope (`User`, `Project`); the registry resolves
-/// collisions by scope, so this provider never needs to know about the others.
+/// /// 每个 scope（`User`、`Project`）挂载一个 Provider；重名按 scope
+/// /// 裁决，因此这个 Provider 不需要知道其他 Provider 的存在。
 pub struct FileSystemSkillProvider {
     root: PathBuf,
     scope: ExtensionScope,
@@ -96,12 +96,12 @@ impl FileSystemSkillProvider {
         }
     }
 
-    /// Convenience: a user-scope provider with the default file size limit.
+    /// /// 便捷构造：使用默认文件大小上限的 user scope Provider。
     pub fn user(root: impl Into<PathBuf>) -> Self {
         Self::new(root, ExtensionScope::User, DEFAULT_MAX_FILE_BYTES)
     }
 
-    /// Convenience: a project-scope provider with the default file size limit.
+    /// /// 便捷构造：使用默认文件大小上限的 project scope Provider。
     pub fn project(root: impl Into<PathBuf>) -> Self {
         Self::new(root, ExtensionScope::Project, DEFAULT_MAX_FILE_BYTES)
     }
@@ -117,8 +117,8 @@ impl FileSystemSkillProvider {
             when_to_use: skill.when_to_use.clone(),
             version: skill.version.clone(),
             scope: skill.scope,
-            // Visibility is registry state; the provider always reports the
-            // candidate as visible and the registry overrides this field.
+            // // 可见性属于注册表状态；Provider 始终把候选报告为可见，
+            // // 由注册表覆盖该字段。
             enabled: true,
             path: skill.path.clone(),
         }
@@ -154,10 +154,10 @@ struct RegisteredSkillProvider {
     priority: u32,
 }
 
-/// Merge, visibility and rendering owner. Name collisions resolve by scope
-/// (`Project` beats `User`), then by the provider's `priority()`, then by
-/// registration order. The provider list is kept sorted by that key so the
-/// first provider that knows a name is the winner.
+/// /// 合并、可见性和渲染的所有者。重名按 scope 裁决
+/// /// （`Project` 胜过 `User`），再按 Provider 的 `priority()`，
+/// /// 最后按注册顺序。Provider 列表按该键排序，因此
+/// /// 第一个认识某名称的 Provider 即为胜出者。
 pub struct SkillCatalog {
     providers: Mutex<Vec<RegisteredSkillProvider>>,
     disabled: Mutex<BTreeSet<String>>,
@@ -175,7 +175,7 @@ impl SkillCatalog {
         }
     }
 
-    /// Convenience constructor: one filesystem provider per scope.
+    /// /// 便捷构造函数：每个 scope 一个文件系统 Provider。
     pub fn load(config: &SkillConfig) -> Result<Self, ExtensionError> {
         let catalog = Self::new(config.state_path.clone());
         catalog.register_provider(std::sync::Arc::new(FileSystemSkillProvider::new(
@@ -199,8 +199,8 @@ impl SkillCatalog {
         let scope = provider.scope();
         let priority = provider.priority();
         if let Ok(mut providers) = self.providers.lock() {
-            // Higher scope first, then higher priority, then earlier id. Using
-            // a stable insertion keeps registration order as the final tie-break.
+            // // 先按 scope 降序，再按 priority 降序，最后按 id 升序。
+            // // 使用稳定插入，使注册顺序成为最终的决胜键。
             let index = providers
                 .iter()
                 .position(|entry| (entry.scope, entry.priority) < (scope, priority))
@@ -234,7 +234,7 @@ impl SkillCatalog {
             match entry.provider.list() {
                 Ok(skills) => {
                     for skill in skills {
-                        // Providers are ordered best-first; the first claim wins.
+                        // // Provider 按最优优先排序；第一个声明者胜出。
                         merged.entry(skill.name.clone()).or_insert(skill);
                     }
                 }
@@ -302,7 +302,7 @@ impl SkillCatalogBackend for SkillCatalog {
     }
 
     fn set_enabled(&self, name: &str, enabled: bool) -> Result<SkillSummary, ExtensionError> {
-        // Ensure the name is currently resolvable before persisting a toggle.
+        // // 在持久化切换状态之前，先确认该名称当前可解析。
         let _ = self.definition(name)?;
         let mut disabled = self
             .disabled
@@ -479,8 +479,8 @@ fn write_disabled(path: Option<&Path>, disabled: &BTreeSet<String>) -> Result<()
     let temporary = path.with_extension("json.tmp");
     fs::write(&temporary, encoded)
         .map_err(|error| ExtensionError::Unavailable(error.to_string()))?;
-    // Windows cannot atomically replace an existing file with rename; a
-    // short remove+rename window is acceptable for this single-user state.
+    // // Windows 无法用 rename 原子地替换已存在的文件；
+    // // 对这个单用户状态来说，短暂的“先删后改名”窗口可以接受。
     let _ = fs::remove_file(path);
     fs::rename(&temporary, path).map_err(|error| ExtensionError::Unavailable(error.to_string()))?;
     Ok(())

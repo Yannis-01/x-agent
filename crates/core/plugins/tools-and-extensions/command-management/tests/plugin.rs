@@ -1,5 +1,5 @@
-//! Lifecycle, list/detail and load behaviour for file-backed commands, plus
-//! the contributed `/<commandname>` slash commands and their hot reload.
+//! //! 文件型命令的生命周期、列表/详情和加载行为，以及贡献的
+//! //! `/<commandname>` 斜杠命令及其热加载。
 
 use codeagent_plugin_command_management::{
     CommandCatalog, CommandConfig, CommandPlugin, CommandSlashSync,
@@ -173,7 +173,7 @@ struct Mounted {
     registry: Arc<SlashCommandRegistryService>,
 }
 
-/// Mount the registry first, then the command plugin.
+/// /// 先挂载注册表，再挂载 command 插件。
 async fn mount_with_registry(user: &Path, project: &Path) -> Mounted {
     let runtime = Runtime::new(Handle::current());
     let context = runtime.context();
@@ -207,7 +207,7 @@ async fn each_command_is_registered_as_a_slash_command_with_namespace() {
     let mounted = mount_with_registry(user.path(), project.path()).await;
     assert_eq!(sorted_names(&mounted.registry), ["review", "team:fix"]);
 
-    // `/team:fix` resolves the namespaced asset and submits its body.
+    // // `/team:fix` 解析到带命名空间的资产并提交其正文。
     let result = mounted
         .registry
         .dispatch_line("/team:fix", &slash_context())
@@ -224,7 +224,7 @@ async fn each_command_is_registered_as_a_slash_command_with_namespace() {
         SlashCommandResult::Submit("Review the change.".into())
     );
 
-    // Unknown commands are reported as such.
+    // // 未知命令会按原样报告。
     assert!(matches!(
         mounted.registry.dispatch_line("/nope", &slash_context()).await,
         Err(SlashCommandError::Unknown(name)) if name == "nope"
@@ -252,21 +252,21 @@ async fn sync_registers_new_and_unregisters_removed_commands() {
     sync.sync(&registry, &catalog);
     assert_eq!(sorted_names(&registry), ["first"]);
 
-    // Idempotent.
+    // // 幂等。
     sync.sync(&registry, &catalog);
     assert_eq!(sorted_names(&registry), ["first"]);
 
-    // A new namespaced file appears -> registered.
+    // // 出现新的带命名空间的文件 -> 已注册。
     write_command(project.path(), "team/fix.md", "Fix the issue.");
     sync.sync(&registry, &catalog);
     assert_eq!(sorted_names(&registry), ["first", "team:fix"]);
 
-    // A file disappears -> unregistered.
+    // // 文件消失 -> 已注销。
     fs::remove_file(user.path().join("first.md")).unwrap();
     sync.sync(&registry, &catalog);
     assert_eq!(sorted_names(&registry), ["team:fix"]);
 
-    // Content edits are visible because the provider rescans on each load.
+    // // 因为 Provider 在每次加载时重新扫描，内容修改立即可见。
     write_command(project.path(), "team/fix.md", "Fix the issue v2.");
     let result = registry
         .dispatch_line("/team:fix", &slash_context())
@@ -277,7 +277,7 @@ async fn sync_registers_new_and_unregisters_removed_commands() {
         SlashCommandResult::Submit("Fix the issue v2.".into())
     );
 
-    // Dropping the synchroniser unregisters everything it registered.
+    // // 释放同步器会注销它注册的所有命令。
     drop(sync);
     assert!(registry.list().is_empty());
 }
@@ -290,7 +290,7 @@ async fn mounted_plugin_runs_the_sync_task() {
     let mounted = mount_with_registry(user.path(), project.path()).await;
     assert_eq!(sorted_names(&mounted.registry), ["review"]);
 
-    // Let the poll task run a couple of ticks so we know it does not panic.
+    // // 让轮询任务跑几个周期，确认它不会 panic。
     tokio::time::sleep(Duration::from_millis(1200)).await;
     assert_eq!(sorted_names(&mounted.registry), ["review"]);
 
