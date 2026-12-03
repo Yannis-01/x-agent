@@ -1,7 +1,7 @@
 //! 权限判断（permission evaluate、permission mode、permission rules）与权限审批（permission ask / approval）的公共契约。
-//! TODO(契约归属)：按仓库约定，核心插件的公共契约应放在独立仓 CodeAgentContracts 的
-//! `authorization-and-approval-contracts` crate 中；该 crate 的发布版本里还没有这些类型，
-//! 所以先放在本仓库内，待契约仓库接纳后再整体迁移过去。
+//! 权限与审批属于业务插件，按仓库约定，它的契约放在本仓库的
+//! `crates/core/contracts/permission-approval-contracts/`，由权限插件、审批插件和直接使用方依赖，
+//! 不进入独立契约仓 CodeAgentContracts。
 #![warn(missing_docs)]
 pub mod permission;
 pub mod permission_approval;
