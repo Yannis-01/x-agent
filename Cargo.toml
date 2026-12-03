@@ -8,9 +8,6 @@ members = [
     "examples/plugins",
     "examples/plugins/agent",
     "examples/plugins/tools/greet-tool",
-    "crates/common/cac-codec-openai",
-    "crates/common/cac-codec-openai-responses",
-    "crates/common/model-inference-support",
     "crates/common/cli-framework",
     "crates/common/cmdline-host",
     "crates/common/local-credentials",
@@ -32,8 +29,6 @@ members = [
     "crates/core/contracts/core-runtime-services",
     "crates/core/contracts/context-management-contracts",
     "crates/core/plugins/agent-permissions-and-security/authorization-and-approval",
-    "crates/core/plugins/agent-permissions-and-security/permission",
-    "crates/core/plugins/agent-permissions-and-security/permission-approval",
     "crates/core/plugins/agent-permissions-and-security/security-checks",
     "crates/core/plugins/context-management/memory-management",
     "crates/core/plugins/context-management/session-management",
@@ -53,8 +48,6 @@ members = [
     "crates/core/plugins/interfaces-and-services/cli-integration",
     "crates/core/plugins/interfaces-and-services/http-server",
     "crates/core/plugins/interfaces-and-services/cli-flag-commands",
-    "crates/core/plugins/interfaces-and-services/cli-serve-commands",
-    "crates/core/plugins/interfaces-and-services/cli-permission-commands",
     "crates/core/plugins/interfaces-and-services/sdk-integration",
     "crates/core/plugins/model-management/cac-llm",
     "crates/core/plugins/model-management/model-access",
@@ -72,23 +65,23 @@ members = [
 # reproducible on every machine with read access to that repository.
 [workspace.dependencies]
 # Agent core and common capability contracts live in their own repository and are pinned to a release tag.
-core-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git", tag = "v0.3.1" }
-core-wire = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git", tag = "v0.3.1" }
-core-proto = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git", tag = "v0.3.1" }
-context-management-external-contracts = { package = "context-management-contracts", git = "https://gitcode.com/rit-cac/CodeAgentContracts.git", tag = "v0.3.1" }
+core-contracts = { git = "https://gitcode.com/fengzhibin1/CodeAgentContracts.git", branch = "master" }
+core-wire = { git = "https://gitcode.com/fengzhibin1/CodeAgentContracts.git", branch = "master" }
+core-proto = { git = "https://gitcode.com/fengzhibin1/CodeAgentContracts.git", branch = "master" }
+context-management-external-contracts = { package = "context-management-contracts", git = "https://gitcode.com/fengzhibin1/CodeAgentContracts.git", branch = "master" }
 context-management-contracts = { path = "crates/core/contracts/context-management-contracts" }
-agent-runtime-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git", tag = "v0.3.1" }
-tool-execution-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git", tag = "v0.3.1" }
-model-access-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git", tag = "v0.3.1" }
-configuration-and-feature-flags-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git", tag = "v0.3.1" }
-identity-and-credentials-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git", tag = "v0.3.1" }
-authorization-and-approval-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git", tag = "v0.3.1" }
-background-jobs-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git", tag = "v0.3.1" }
-observability-service-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git", tag = "v0.3.1" }
-storage-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git", tag = "v0.3.1" }
-fs-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git", tag = "v0.3.1" }
-plugin-framework-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git", tag = "v0.3.1" }
-sdk-integration-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git", tag = "v0.3.1" }
+agent-runtime-contracts = { git = "https://gitcode.com/fengzhibin1/CodeAgentContracts.git", branch = "master" }
+tool-execution-contracts = { git = "https://gitcode.com/fengzhibin1/CodeAgentContracts.git", branch = "master" }
+model-access-contracts = { git = "https://gitcode.com/fengzhibin1/CodeAgentContracts.git", branch = "master" }
+configuration-and-feature-flags-contracts = { git = "https://gitcode.com/fengzhibin1/CodeAgentContracts.git", branch = "master" }
+identity-and-credentials-contracts = { git = "https://gitcode.com/fengzhibin1/CodeAgentContracts.git", branch = "master" }
+authorization-and-approval-contracts = { git = "https://gitcode.com/fengzhibin1/CodeAgentContracts.git", branch = "master" }
+background-jobs-contracts = { git = "https://gitcode.com/fengzhibin1/CodeAgentContracts.git", branch = "master" }
+observability-service-contracts = { git = "https://gitcode.com/fengzhibin1/CodeAgentContracts.git", branch = "master" }
+storage-contracts = { git = "https://gitcode.com/fengzhibin1/CodeAgentContracts.git", branch = "master" }
+fs-contracts = { git = "https://gitcode.com/fengzhibin1/CodeAgentContracts.git", branch = "master" }
+plugin-framework-contracts = { git = "https://gitcode.com/fengzhibin1/CodeAgentContracts.git", branch = "master" }
+sdk-integration-contracts = { git = "https://gitcode.com/fengzhibin1/CodeAgentContracts.git", branch = "master" }
 model-selection-contracts = { path = "crates/core/contracts/model-selection-contracts" }
 # Business plugin contracts stay in Core, next to their plugin.
 updates-and-operations-contracts = { path = "crates/core/contracts/updates-and-operations-contracts" }
@@ -98,3 +91,8 @@ debug-sessions-contracts = { path = "crates/core/contracts/debug-sessions-contra
 subprocess-contracts = { path = "crates/core/contracts/subprocess-contracts" }
 cordis-plugin-sdk = { git = "ssh://git@atomgit.com/rit-cac/CodeAgent-Cordis.git", tag = "v0.3.0" }
 cordis-rs = { git = "ssh://git@atomgit.com/rit-cac/CodeAgent-Cordis.git", tag = "v0.3.0" }
+
+# Full DWARF costs link time and disk without helping the debugger on this
+# workspace; line tables keep panic backtraces and breakpoints working.
+[profile.dev]
+debug = "line-tables-only"
