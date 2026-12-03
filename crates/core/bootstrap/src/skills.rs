@@ -23,11 +23,10 @@ use extension_management_contracts::requests::skill::{
     SkillValidateRequest,
 };
 use extension_management_contracts::responses::skill::{
-    SkillDisableResponse, SkillEnableResponse, SkillExistsResponse, SkillExistsResponseData,
-    SkillInfo, SkillInfoSkillState, SkillInfoSource, SkillRemoveResponse, SkillValidateResponse,
-    SkillValidationError,
+    SkillExistsResponse, SkillExistsResponseData, SkillInfo, SkillInfoSkillState, SkillInfoSource,
+    SkillValidateResponse, SkillValidationError,
 };
-use skill_command_contracts::{ExtensionError, ExtensionScope, SkillCatalogService, SkillSummary};
+use skill_command_contracts::{ExtensionError, ExtensionScope, SkillSummary};
 
 /// 设计规定的详情截断阈值。
 const DETAIL_LINE_LIMIT: usize = 80;

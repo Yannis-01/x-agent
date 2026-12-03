@@ -20,7 +20,7 @@ use core_wire::responses::command::{
     CommandInfo, CommandInfoScope, CommandInfoSource, CommandInfoType,
 };
 use extension_management_contracts::extensions::{CommandAllResponse, CommandRemoveResponse};
-use skill_command_contracts::{CommandCatalogService, ExtensionError, ExtensionScope};
+use skill_command_contracts::{ExtensionError, ExtensionScope};
 
 fn unavailable() -> Response {
     (
