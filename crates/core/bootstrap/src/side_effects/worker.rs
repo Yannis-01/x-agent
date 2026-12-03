@@ -5,8 +5,9 @@ use crate::{
     text_tool_wire::read_only_envelope,
     worker_route::{VerifiedWorkerRoute, cancelled, category},
 };
+use agent_runtime_contracts::ExternalInvocationKind;
 use codeagent_plugin_sandbox_isolation::executor::{SAVE_NOTE_CAPABILITY, SaveNoteVerifier};
-use core_contracts::{CallContext, ErrorCategory, ExternalInvocationKind};
+use core_contracts::{CallContext, ErrorCategory};
 use sha2::{Digest, Sha256};
 use tokio::{runtime::Handle, time::Instant};
 
@@ -107,7 +108,7 @@ pub(super) fn artifact_descriptor<'a>(
     }
 }
 
-impl core_services::base::ArtifactWorker for WorkerArtifactDriver {
+impl tool_execution_contracts::services::ArtifactWorker for WorkerArtifactDriver {
     fn descriptor(&self) -> EffectDescriptor<'_> {
         self.descriptor()
     }

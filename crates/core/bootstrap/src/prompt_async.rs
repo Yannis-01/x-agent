@@ -3,13 +3,11 @@
 
 use super::*;
 use crate::{RequestIdentity, device_credentials::TokenScope, write_json::WriteJson};
-use axum::response::Response;
-use core_contracts::{
-    SessionId,
-    execution_and_scheduling::{
-        AgentError, AgentId, AgentOptions, Prompt, RunAgentReceipt, RunAgentRequest, RunDisposition,
-    },
+use agent_runtime_contracts::execution_and_scheduling::{
+    AgentError, AgentId, AgentOptions, Prompt, RunAgentReceipt, RunAgentRequest, RunDisposition,
 };
+use axum::response::Response;
+use core_contracts::SessionId;
 use core_wire::{PromptAsyncReceipt, PromptAsyncRequest};
 
 /// 路径大小写按用户指定保留，作为稳定的公开协议表面。

@@ -37,7 +37,7 @@ Runtime 不创建或读取 LoopContext，不重新解释 LoopOutcome，也不持
 
 ## 3. Contracts 变更
 
-在 `crates/core/contracts/core-contracts/src/execution-and-scheduling/` 增加数据与错误模块，并在 `core-contracts/src/lib.rs` 导出；由插件实现的外部接口契约放在 `crates/core/contracts/core-services/src/execution-and-scheduling/`，由 `core-services/src/lib.rs` 导出为 `core_services::execution_and_scheduling`。契约覆盖 Runtime 数据、Loop 数据、三类 delegate 及其接口。
+在 `../CodeAgentContracts/crates/agent-runtime-contracts/src/execution-and-scheduling/` 增加数据与错误模块，并在 `core-contracts/src/lib.rs` 导出；由插件实现的外部接口契约放在 `../CodeAgentContracts/crates/agent-runtime-contracts/src/services/execution_and_scheduling/`，由 `core-services/src/lib.rs` 导出为 `core_services::execution_and_scheduling`。契约覆盖 Runtime 数据、Loop 数据、三类 delegate 及其接口。
 
 ### 3.1 Runtime 类型
 

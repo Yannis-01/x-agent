@@ -1,9 +1,10 @@
 //! 通过可控制完成时机的 Loop 句柄验证调度、代次隔离和终态交付。
 
+use agent_runtime_contracts::execution_and_scheduling::*;
+use agent_runtime_contracts::services::execution_and_scheduling::*;
 use codeagent_plugin_agent_runtime::{AgentHandle, AgentRuntime};
 use codeagent_plugin_agent_runtime::{DefaultLoopFactory, v2::runtime::PersistentTurnReport};
-use core_contracts::{SessionId, execution_and_scheduling::*};
-use core_services::execution_and_scheduling::*;
+use core_contracts::SessionId;
 
 fn request(session: &str, text: &str) -> RunAgentRequest {
     RunAgentRequest::new(

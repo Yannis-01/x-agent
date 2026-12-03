@@ -1,12 +1,12 @@
 use crate::file_system;
 use agent_runtime_activity::DetachedWrites;
+use configuration_and_feature_flags_contracts::FileSystemProfile;
 use cordis_plugin_sdk::{GenerationCancellation, Plugin, PluginRunContext, Service};
-use core_contracts::{
-    CancellationToken,
-    config::FileSystemProfile,
-    fs::{FsError, FsErrorCode, FsStat, FsTarget, FsTextRead, FsWriteIntent, FsWriteOutcome},
+use core_contracts::CancellationToken;
+use fs_contracts::services::{FileStore, FileSystemService, FsFuture};
+use fs_contracts::{
+    FsError, FsErrorCode, FsStat, FsTarget, FsTextRead, FsWriteIntent, FsWriteOutcome,
 };
-use core_services::base::{FileStore, FileSystemService, FsFuture};
 use std::{
     convert::Infallible,
     io,

@@ -37,7 +37,7 @@ mod streaming;
 const MAX_TEXT_BYTES: usize = 64 * 1024;
 const FRAME_OVERHEAD: usize = 4096;
 const MAX_FRAME_BYTES: usize = MAX_TEXT_BYTES + FRAME_OVERHEAD;
-pub use core_services::worker_host::{MAX_MODEL_FRAME_BYTES, MAX_MODEL_INPUT_BYTES};
+pub use core_runtime_services::worker_host::{MAX_MODEL_FRAME_BYTES, MAX_MODEL_INPUT_BYTES};
 const STARTUP_REQUEST: &str = "codeagent-host-startup";
 const HEALTH_REQUEST: &str = "codeagent-host-health";
 pub(crate) const CANCEL_LIMIT: Duration = Duration::from_millis(200);
@@ -59,7 +59,7 @@ pub struct ReadOnlyRemote {
     max_input_bytes: usize,
 }
 
-pub use core_services::worker_host::RemoteError;
+pub use core_runtime_services::worker_host::RemoteError;
 
 enum PeerResult<T> {
     Terminal(Result<T, RemoteError>),

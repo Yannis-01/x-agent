@@ -53,8 +53,8 @@ impl<G: KernelTextGateway + 'static> Plugin for ToolGatewayPlugin<G> {
     }
 }
 
-pub use core_services::base::ToolGatewayService;
-use core_services::base::{ToolFuture, ToolGatewayBackend};
+pub use tool_execution_contracts::services::ToolGatewayService;
+use tool_execution_contracts::services::{ToolFuture, ToolGatewayBackend};
 struct ManagedGateway<G> {
     gateway: Arc<G>,
     generation: GenerationCancellation,

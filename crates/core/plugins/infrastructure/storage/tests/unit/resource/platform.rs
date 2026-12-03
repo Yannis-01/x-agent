@@ -1,6 +1,6 @@
 use super::BoundTarget;
 use crate::resource::Medium;
-use core_contracts::storage::StorageError;
+use storage_contracts::storage::StorageError;
 
 /// Darwin 资源键应与测试卷实际的大小写及 Unicode 规范化规则一致。
 #[cfg(target_os = "macos")]

@@ -1,5 +1,5 @@
 use codeagent_plugin_storage::{LocalFileBackend, StorageConfig};
-use core_contracts::storage::{FileBackend, StorageError};
+use storage_contracts::storage::{FileBackend, StorageError};
 
 /// 覆盖操作排队执行时，并发读取始终得到某一个完整文件版本。
 #[tokio::test]
@@ -216,7 +216,7 @@ async fn sdv_file_rejected_replacement_cleans_staging_file() {
         matches!(
             error,
             StorageError::UnknownState {
-                stage: core_contracts::storage::StorageStage::Publish,
+                stage: storage_contracts::storage::StorageStage::Publish,
                 ..
             }
         ),

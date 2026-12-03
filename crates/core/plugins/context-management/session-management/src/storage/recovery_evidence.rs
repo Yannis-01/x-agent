@@ -2,7 +2,7 @@
 
 use crate::storage::{SqliteStore, StorageResult, recovery::scan_connection};
 
-pub use core_contracts::recovery::RecoveryEvidence;
+pub use agent_runtime_contracts::recovery::RecoveryEvidence;
 
 impl SqliteStore {
     /// 未知副作用以持久调用结果为准，终端 Turn 状态本身不证明调用结果。

@@ -1,7 +1,7 @@
 //! Handle-relative access and publication on Windows.
 
 use super::{ParentDir, io_error, path_changed};
-use core_contracts::fs::{FsEntryType, FsError, FsStat, FsTarget, FsVersion};
+use fs_contracts::fs::{FsEntryType, FsError, FsStat, FsTarget, FsVersion};
 use std::{
     ffi::OsStr,
     fs::{File, OpenOptions},

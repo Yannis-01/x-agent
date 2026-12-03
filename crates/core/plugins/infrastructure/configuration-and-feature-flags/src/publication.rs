@@ -10,7 +10,7 @@ use tokio::sync::watch;
 
 const MAX_RATE_TRANSITIONS: usize = 64;
 
-impl From<PublishedProfile> for core_services::base::ProfileView {
+impl From<PublishedProfile> for configuration_and_feature_flags_contracts::services::ProfileView {
     fn from(publication: PublishedProfile) -> Self {
         Self::new(publication.subscribe())
     }
@@ -28,7 +28,9 @@ struct RateHistory {
     entries: VecDeque<RateLimitActivation>,
 }
 
-pub use core_contracts::config::{PublishedRateLimits, RateLimitActivation};
+pub use configuration_and_feature_flags_contracts::config::{
+    PublishedRateLimits, RateLimitActivation,
+};
 
 impl PublishedProfile {
     pub fn new(snapshot: Arc<ConfigSnapshot>) -> Self {
@@ -93,7 +95,7 @@ impl PublishedProfile {
     }
 }
 
-impl From<&PublishedProfile> for core_services::base::ProfileView {
+impl From<&PublishedProfile> for configuration_and_feature_flags_contracts::services::ProfileView {
     fn from(publication: &PublishedProfile) -> Self {
         publication.clone().into()
     }

@@ -1,7 +1,7 @@
 use codeagent_plugin_configuration_and_feature_flags::settings::catalog::{
     FieldCatalog, SchemaKind, merge_layer,
 };
-use core_contracts::settings::{
+use configuration_and_feature_flags_contracts::settings::{
     CompatEdit, ConfigSource, Document, FieldSpec, FieldType, ReadCompat, Registration,
     SettingsEdit, SettingsError, SettingsMutation, SettingsValue, WritableSource, declared_fields,
     validate_registered_fields,

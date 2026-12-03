@@ -14,7 +14,7 @@
 "path" = "../../crates/core/contracts/core-sdk"
 
 [ "dependencies"."core-contracts" ]
-"path" = "../../crates/core/contracts/core-contracts"
+"workspace" = true
 
 [ "dependencies"."agent-local-credentials" ]
 "path" = "../../crates/common/local-credentials"
@@ -42,8 +42,6 @@
 [ "dev-dependencies"."codeagent-plugin-sdk-integration" ]
 "path" = "../../crates/core/plugins/interfaces-and-services/sdk-integration"
 
-[ "dev-dependencies"."core-services" ]
-"path" = "../../crates/core/contracts/core-services"
 
 [ "dev-dependencies"."cordis-plugin-sdk" ]
 "workspace" = true
@@ -63,3 +61,6 @@
 [ "dev-dependencies"."tokio" ]
 "version" = "1"
 "features" = ["net", "test-util"]
+
+[ "dependencies"."updates-and-operations-contracts" ]
+"workspace" = true

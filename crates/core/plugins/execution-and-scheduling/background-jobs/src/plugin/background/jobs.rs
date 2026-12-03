@@ -12,7 +12,7 @@ use tokio::{
     task::{JoinError, JoinHandle},
 };
 
-use core_services::base::Completion;
+use background_jobs_contracts::services::Completion;
 
 pub(super) struct CooperativeJobs {
     cancellation: GenerationCancellation,

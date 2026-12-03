@@ -5,8 +5,8 @@ use std::{
     time::Duration,
 };
 
-use core_contracts::storage::{JsonlRepairReport, StorageError, StorageStage};
 use serde_json::Value;
+use storage_contracts::storage::{JsonlRepairReport, StorageError, StorageStage};
 use tokio::sync::{mpsc, oneshot, watch};
 
 use super::{reader, recovery};

@@ -6,12 +6,14 @@ use core_contracts::{
     KernelMessage, KernelModelRequest, ModelAction, ModelFailure, ModelReply, ModelUsage,
     TextOperation, TextToolFeedback,
 };
-use core_services::base::TextToolCatalog;
 use serde::{Deserialize, Serialize, de::IgnoredAny};
+use tool_execution_contracts::services::TextToolCatalog;
 
 pub(super) mod streaming;
 mod tools;
-pub(crate) use core_services::base::{TEXT_OPERATIONS as TOOLS, text_tool_name as tool_name};
+pub(crate) use tool_execution_contracts::services::{
+    TEXT_OPERATIONS as TOOLS, text_tool_name as tool_name,
+};
 use tools::WireCall;
 
 const MAX_REQUEST_BYTES: usize = 256 * 1024;

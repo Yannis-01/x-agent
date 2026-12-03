@@ -2,7 +2,7 @@
 
 use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, ResourceError, Service};
 use core_contracts::KernelModelProvider;
-pub use core_services::base::ModelProviderService;
+pub use model_access_contracts::services::ModelProviderService;
 use std::{convert::Infallible, marker::PhantomData, sync::Arc};
 
 /// 供应用显式绑定实现，本机回环模型也可使用其专用插件入口。

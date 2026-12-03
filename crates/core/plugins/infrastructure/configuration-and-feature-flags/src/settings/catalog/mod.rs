@@ -10,7 +10,7 @@ pub use document::merge_layer;
 pub use projection::LayerProjection;
 pub use schema::SchemaKind;
 
-use core_contracts::settings::{
+use configuration_and_feature_flags_contracts::settings::{
     ConfigSource, Document, FieldSpec, FieldType, Registration, SettingsError,
 };
 use document::{below, check_path, child, get, put};
@@ -46,8 +46,14 @@ impl FieldCatalog {
             };
             let same_validator = match (&old.validator, &registration.validator) {
                 (
-                    core_contracts::settings::FieldValidator::Plugin { rule_id: a, .. },
-                    core_contracts::settings::FieldValidator::Plugin { rule_id: b, .. },
+                    configuration_and_feature_flags_contracts::settings::FieldValidator::Plugin {
+                        rule_id: a,
+                        ..
+                    },
+                    configuration_and_feature_flags_contracts::settings::FieldValidator::Plugin {
+                        rule_id: b,
+                        ..
+                    },
                 ) => a == b,
                 (a, b) => std::mem::discriminant(a) == std::mem::discriminant(b),
             };
@@ -287,7 +293,9 @@ impl FieldCatalog {
                     let _ = put(
                         &mut out,
                         &entry.storage,
-                        core_contracts::settings::SettingsValue::Object(extras),
+                        configuration_and_feature_flags_contracts::settings::SettingsValue::Object(
+                            extras,
+                        ),
                     );
                 }
             } else {

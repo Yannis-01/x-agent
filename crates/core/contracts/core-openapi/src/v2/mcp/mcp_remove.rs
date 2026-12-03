@@ -1,7 +1,7 @@
 use crate::{Auth, Capability, Contract, RequestType, Response, Schema};
-use core_wire::requests::mcp::McpRemovePath;
-use core_wire::requests::mcp::McpRemoveQuery;
-use core_wire::responses::mcp::McpRemoveResponse200;
+use extension_management_contracts::requests::mcp::McpRemovePath;
+use extension_management_contracts::requests::mcp::McpRemoveQuery;
+use extension_management_contracts::responses::mcp::McpRemoveResponse200;
 
 pub const MCP_REMOVE: Contract = Contract {
     id: "mcp.remove",

@@ -1,0 +1,9 @@
+[package]
+name = "core-plugin-catalog"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Generated inventory of Core logical plugins; descriptor types live in CodeAgentContracts"
+
+[dependencies]
+core-contracts = { workspace = true }

@@ -1,8 +1,8 @@
 use codeagent_plugin_storage::{
     LocalFileBackend, LocalJsonlBackend, LocalSqliteBackend, StorageConfig,
 };
-use core_contracts::storage::{DatabaseOpener, FileBackend, JsonlBackend, StorageError};
 use serde_json::json;
+use storage_contracts::storage::{DatabaseOpener, FileBackend, JsonlBackend, StorageError};
 
 /// 同一目标的另一种路径表示不得额外占用执行器或写入器名额。
 #[tokio::test]

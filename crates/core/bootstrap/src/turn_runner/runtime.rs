@@ -2,13 +2,12 @@
 
 use super::{ErrorCategory, KernelContext, TurnId, TurnRunOutcome, TurnRunnerError};
 use crate::ServerState;
+use agent_runtime_contracts::execution_and_scheduling::AgentError;
+use agent_runtime_contracts::{LoopOutcome, UsageSummary};
 use codeagent_plugin_agent_runtime::{
     v1::agent_loop::KernelUsage, v2::runtime::PersistentTurnReport,
 };
-use core_contracts::{
-    SessionId,
-    execution_and_scheduling::{AgentError, LoopOutcome, UsageSummary},
-};
+use core_contracts::SessionId;
 
 /// 保留原持久 Turn 的取消信号，把调度停机和 Runtime 中断合并到本次调用作用域。
 /// 持久执行中断后按应用规则挂起，可通过 Turn 控制接口恢复或取消。

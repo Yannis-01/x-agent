@@ -7,7 +7,9 @@ use axum::{
     http::Request,
 };
 use cordis_rs::Service;
-use core_contracts::{CompletedSessionMessage, SessionMessageQuery, SessionMessageReader};
+use session_management_contracts::{
+    CompletedSessionMessage, SessionMessageQuery, SessionMessageReader,
+};
 use std::{
     io,
     sync::{

@@ -1,19 +1,19 @@
 //! 受信任启动器的审批记录和持久幂等回执。
 
 use super::{ApprovalError, GatewayError, RuntimeDecision, current_unix_time};
-use codeagent_plugin_authorization_and_approval::gateway::{
-    CapabilityRequest, PolicyDecision, RiskLevel,
-};
-use core_contracts::{
+use authorization_and_approval_contracts::{
     ApprovalBindingRecord, AutomaticPolicyDecision, NewApprovalRequest, PolicyEvaluationAudit,
     RuntimeApprovalActor, RuntimeApprovalBinding, RuntimeApprovalDecision,
     RuntimeApprovalDecisionKind, RuntimeApprovalStore, RuntimeApprovalStoreError,
+};
+use codeagent_plugin_authorization_and_approval::gateway::{
+    CapabilityRequest, PolicyDecision, RiskLevel,
 };
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
 pub(super) fn evaluate(
-    gateway: &mut impl core_services::base::GatewayAccess,
+    gateway: &mut impl authorization_and_approval_contracts::services::GatewayAccess,
     store: &dyn RuntimeApprovalStore,
     request: &CapabilityRequest,
     trace_id: &str,
@@ -92,7 +92,7 @@ pub(super) struct Command<'a> {
 }
 
 pub(super) fn respond(
-    gateway: &mut impl core_services::base::GatewayAccess,
+    gateway: &mut impl authorization_and_approval_contracts::services::GatewayAccess,
     store: &dyn RuntimeApprovalStore,
     command: Command<'_>,
 ) -> Result<(), ApprovalError> {

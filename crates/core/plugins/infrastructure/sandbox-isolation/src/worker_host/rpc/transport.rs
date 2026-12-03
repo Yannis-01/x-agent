@@ -23,7 +23,7 @@ use tonic::transport::{Error, Server, server::Connected};
 
 const CONNECTION_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
 
-pub use core_services::worker_host::LocalWorkerIo;
+pub use core_runtime_services::worker_host::LocalWorkerIo;
 
 struct GuardedIo {
     stream: LocalWorkerIo,

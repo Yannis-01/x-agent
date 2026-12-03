@@ -10,8 +10,9 @@ use crate::{
     DefaultLoopFactory, SharedModel,
     v2::delegates::{ConversationHistory, DefaultContext, EmptyDelegates},
 };
-use core_contracts::{CancellationToken, SessionId, execution_and_scheduling::*};
-use core_services::execution_and_scheduling::*;
+use agent_runtime_contracts::execution_and_scheduling::*;
+use agent_runtime_contracts::services::execution_and_scheduling::*;
+use core_contracts::{CancellationToken, SessionId};
 pub use handle::AgentHandle;
 use instance::AgentInstance;
 pub use persistent::PersistentTurnReport;

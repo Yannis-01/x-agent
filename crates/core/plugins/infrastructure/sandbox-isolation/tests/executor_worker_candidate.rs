@@ -469,7 +469,7 @@ async fn a_plan_cannot_switch_any_route_while_one_worker_remains_unready() {
 
 #[tokio::test]
 async fn public_candidate_source_without_an_observer_is_rejected_without_panicking() {
-    use core_services::worker_host::{WorkerCandidateProfile, WorkerCandidateSource};
+    use core_runtime_services::worker_host::{WorkerCandidateProfile, WorkerCandidateSource};
     struct NoObserver(LocalWorkerHost);
     impl WorkerCandidateSource for NoObserver {
         fn readiness(&self) -> tokio::sync::watch::Receiver<WorkerReadiness> {

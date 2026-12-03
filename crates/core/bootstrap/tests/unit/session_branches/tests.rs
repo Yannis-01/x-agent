@@ -4,7 +4,7 @@ use super::*;
 use crate::{router, service::builtin_runtime::BuiltinRuntime};
 use axum::{body::Body, http::Request};
 use cordis_rs::Service;
-use core_contracts::{BranchCreateError, SessionBranchCommand, SessionBranchWriter};
+use session_management_contracts::{BranchCreateError, SessionBranchCommand, SessionBranchWriter};
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},

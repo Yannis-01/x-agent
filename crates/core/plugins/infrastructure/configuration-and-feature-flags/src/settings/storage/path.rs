@@ -1,4 +1,4 @@
-use core_contracts::settings::SettingsError;
+use configuration_and_feature_flags_contracts::settings::SettingsError;
 use std::{
     ffi::OsStr,
     fs, io,

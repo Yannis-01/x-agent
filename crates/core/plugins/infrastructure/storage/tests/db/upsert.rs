@@ -1,5 +1,5 @@
 use codeagent_plugin_storage::{LocalSqliteBackend, StorageConfig};
-use core_contracts::storage::*;
+use storage_contracts::storage::*;
 
 fn schema(composite: bool, unique: bool) -> DbSchema {
     let mut columns = vec![

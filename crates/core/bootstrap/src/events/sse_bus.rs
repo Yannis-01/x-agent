@@ -16,7 +16,7 @@ use axum::{
 use codeagent_plugin_sdk_integration::sse_event_bus::{
     EventRouting, SseStreamOptions, create_global_sse_stream, create_instance_sse_stream,
 };
-use core_services::edge::EdgeCancellation;
+use core_runtime_services::edge::EdgeCancellation;
 use futures_util::StreamExt;
 use serde::Deserialize;
 
@@ -212,7 +212,7 @@ fn last_event_id(headers: &HeaderMap) -> Option<String> {
 }
 
 async fn check_scope(
-    bus: &core_services::sse_event::SseEventBusService,
+    bus: &sdk_integration_contracts::services::sse_event::SseEventBusService,
     query: &EventStreamQuery,
 ) -> Option<Response> {
     match bus

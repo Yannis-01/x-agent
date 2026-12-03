@@ -1,9 +1,9 @@
-use core_contracts::{
+use sdk_integration_contracts::{
     InboxNotification, NotificationAckReceipt, NotificationInbox, NotificationStoreError,
     OwnerNotificationAck,
 };
 
-use core_services::base::NotificationService;
+use sdk_integration_contracts::services::NotificationService;
 
 use cordis_plugin_sdk::{
     GenerationCancellation, InjectSpec, Plugin, PluginRunContext, ResourceError, Service,

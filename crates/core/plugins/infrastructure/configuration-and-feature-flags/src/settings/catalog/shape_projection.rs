@@ -1,5 +1,7 @@
 //! Project declared nested values for reads and for checking protected data during edits.
-use core_contracts::settings::{FieldType, SettingsValue as Value, ValueShape};
+use configuration_and_feature_flags_contracts::settings::{
+    FieldType, SettingsValue as Value, ValueShape,
+};
 
 pub(super) fn project(shape: &ValueShape, value: &Value, edit: bool) -> Option<Value> {
     if shape.is_write_only() {

@@ -1,9 +1,9 @@
 //! 构造定长、可校验的 ZIP，所有条目名均由服务端生成。
 
-use core_contracts::{
+use serde::Serialize;
+use session_management_contracts::{
     ExportAttachment, SessionArtifactEvidence, SessionExportError, SessionExportSnapshot,
 };
-use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{
     io::{Cursor, Write},

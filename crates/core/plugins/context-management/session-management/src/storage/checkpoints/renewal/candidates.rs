@@ -11,7 +11,7 @@ const CANDIDATE_WINDOW: usize = 16;
 #[path = "../../../../tests/unit/storage/checkpoints/renewal/candidates/tests.rs"]
 mod tests;
 
-pub use core_contracts::{ApprovalRenewalCandidate, ApprovalRenewalPage};
+pub use authorization_and_approval_contracts::{ApprovalRenewalCandidate, ApprovalRenewalPage};
 
 impl SqliteStore {
     /// 查询与续期写入共用暂停、版本和审批绑定条件。宿主额外验证签名及原期限。

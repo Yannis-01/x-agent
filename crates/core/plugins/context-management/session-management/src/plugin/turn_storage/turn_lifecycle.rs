@@ -3,7 +3,7 @@ use core_contracts::{
     TurnLifecycleErrorKind, TurnLifecycleStore,
 };
 
-use core_services::base::TurnLifecycleService;
+use agent_runtime_contracts::services::TurnLifecycleService;
 
 use cordis_plugin_sdk::{
     GenerationCancellation, InjectSpec, Plugin, PluginRunContext, ResourceError, Service,

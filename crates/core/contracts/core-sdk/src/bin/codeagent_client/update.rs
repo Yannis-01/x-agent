@@ -1,17 +1,15 @@
 use super::{CliResult, ordinary_client, print_json};
-use core_sdk::{
-    Client, UpdateStream,
-    protocol::updates::{
-        ApplyRequest, DownloadRequest, FEATURE, InstallRequest, InstallResult, UpdateCheck,
-        UpdateFrame, UpdateKind, VersionAccess,
-    },
-};
+use core_sdk::{Client, UpdateStream};
 use std::{
     env,
     future::Future,
     io::{self, IsTerminal, Write},
     net::SocketAddr,
     time::Duration,
+};
+use updates_and_operations_contracts::wire::{
+    ApplyRequest, DownloadRequest, FEATURE, InstallRequest, InstallResult, UpdateCheck,
+    UpdateFrame, UpdateKind, VersionAccess,
 };
 
 const PREFLIGHT_TIMEOUT: Duration = Duration::from_secs(1);

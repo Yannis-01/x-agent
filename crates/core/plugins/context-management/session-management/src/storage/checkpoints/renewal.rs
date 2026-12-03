@@ -7,7 +7,7 @@ use rusqlite::{Connection, Row};
 mod candidates;
 pub use candidates::{ApprovalRenewalCandidate, ApprovalRenewalPage};
 
-pub use core_contracts::{ApprovalRenewalCommand, ApprovalRenewalReceipt};
+pub use authorization_and_approval_contracts::{ApprovalRenewalCommand, ApprovalRenewalReceipt};
 
 impl SqliteStore {
     /// 相同命令重试返回原结果，即使新审批已进入后续状态。

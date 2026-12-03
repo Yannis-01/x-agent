@@ -15,7 +15,7 @@ use tokio::{
 };
 use tonic::Request;
 
-pub use core_services::worker_host::WorkerStateSnapshot;
+pub use core_runtime_services::worker_host::WorkerStateSnapshot;
 
 impl ReadOnlyRemote {
     /// 每个已验签实例只接收一个快照。超时或身份回执不完整会封闭 IPC。

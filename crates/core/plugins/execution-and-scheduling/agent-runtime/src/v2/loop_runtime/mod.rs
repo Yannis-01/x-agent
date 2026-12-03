@@ -5,15 +5,15 @@ mod engine;
 mod extensions;
 mod phases;
 
-pub use context::LoopContext;
-pub use core_contracts::execution_and_scheduling::{
+pub use agent_runtime_contracts::execution_and_scheduling::{
     Continuation, LoopEvent, LoopLimits, LoopPayload, LoopTurn, Phase, PhaseResult,
 };
+pub use context::LoopContext;
 pub use extensions::{CleanupListener, HookFuture, LoopExtension, PhaseWaterfall};
 
 use crate::v2::delegates::{DefaultContext, EmptyDelegates, SharedModel};
-use core_contracts::execution_and_scheduling::*;
-use core_services::execution_and_scheduling::*;
+use agent_runtime_contracts::execution_and_scheduling::*;
+use agent_runtime_contracts::services::execution_and_scheduling::*;
 use std::sync::{Arc, Mutex};
 
 /// 默认 Loop 的具体工厂类型。

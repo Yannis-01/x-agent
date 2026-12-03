@@ -1,7 +1,7 @@
 //! 跟随已经持久发布的健康策略；观察任务与 Worker 连接同生共退场。
 
-use core_contracts::config::ConfigSnapshot;
-use core_services::base::ProfileView;
+use configuration_and_feature_flags_contracts::config::ConfigSnapshot;
+use configuration_and_feature_flags_contracts::services::ProfileView;
 use std::future::pending;
 
 pub(crate) async fn follow(profile: Option<ProfileView>, mut apply: impl FnMut(&ConfigSnapshot)) {

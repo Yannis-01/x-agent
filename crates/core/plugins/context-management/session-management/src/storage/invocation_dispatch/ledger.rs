@@ -1,10 +1,10 @@
 //! 将可信账本契约映射到原 FULL 派发及对账事务。
 
 use super::*;
-use core_contracts::{
-    DurableTurnTransition, EffectLedger, EffectLedgerError, EffectReplay, ReconciliationPackage,
-    ReconciliationRoute,
+use agent_runtime_contracts::{
+    EffectLedger, EffectLedgerError, EffectReplay, ReconciliationPackage, ReconciliationRoute,
 };
+use core_contracts::DurableTurnTransition;
 
 impl EffectLedger for SqliteStore {
     fn ensure_available(&self) -> Result<(), EffectLedgerError> {

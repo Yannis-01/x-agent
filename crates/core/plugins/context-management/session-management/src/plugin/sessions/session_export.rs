@@ -1,9 +1,9 @@
-use core_contracts::{
+use session_management_contracts::{
     SessionExportAudit, SessionExportError, SessionExportQuery, SessionExportReceipt,
     SessionExportSnapshot, SessionExportStore,
 };
 
-use core_services::base::SessionExportService;
+use session_management_contracts::services::SessionExportService;
 
 use cordis_plugin_sdk::{
     GenerationCancellation, InjectSpec, Plugin, PluginRunContext, ResourceError, Service,

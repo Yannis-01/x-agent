@@ -1,7 +1,8 @@
 //! 将查询、恢复和首次创建编排成一次会话准备。
 
-use core_contracts::{SessionId, execution_and_scheduling::*};
-use core_services::execution_and_scheduling::*;
+use agent_runtime_contracts::execution_and_scheduling::*;
+use agent_runtime_contracts::services::execution_and_scheduling::*;
+use core_contracts::SessionId;
 use std::{collections::HashSet, sync::Mutex};
 
 /// 在本进程记录已创建的会话；释放 Agent 实例后仍可复用会话身份。

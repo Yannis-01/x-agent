@@ -16,10 +16,10 @@
 [ "dependencies" ]
 
 [ "dependencies"."core-contracts" ]
-"path" = "../../../contracts/core-contracts"
+"workspace" = true
 
-[ "dependencies"."core-services" ]
-"path" = "../../../contracts/core-services"
+[ "dependencies"."session-management-contracts" ]
+"workspace" = true
 
 [ "dependencies"."thiserror" ]
 "version" = "2"
@@ -38,3 +38,6 @@
 
 [ "dev-dependencies"."tempfile" ]
 "version" = "3"
+
+[ "dependencies"."core-plugin-catalog" ]
+"path" = "../../../../../crates/core/contracts/core-plugin-catalog"

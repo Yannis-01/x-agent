@@ -15,10 +15,10 @@ use std::{
     time::Duration,
 };
 
-use core_contracts::storage::{
+use serde_json::Value;
+use storage_contracts::storage::{
     JsonlBackend, JsonlRepairReport, StorageError, StorageFuture, StorageStage,
 };
-use serde_json::Value;
 use tokio::{sync::Semaphore, time::Instant};
 
 use self::writer::{Writer, receipt, uncertain};

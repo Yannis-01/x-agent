@@ -35,7 +35,7 @@ use tonic::{Request, Response, Status};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
-pub use core_services::worker_host::{ReadOnlyWorker, WorkerReadError, WorkerRpcConfig};
+pub use core_runtime_services::worker_host::{ReadOnlyWorker, WorkerReadError, WorkerRpcConfig};
 
 pub struct LocalWorkerHost {
     rpc: WorkerRpc,

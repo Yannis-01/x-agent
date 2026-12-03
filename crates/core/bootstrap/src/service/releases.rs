@@ -2,12 +2,13 @@ use super::BuiltinRuntime;
 use axum::Router;
 use codeagent_plugin_sdk_integration::plugin::updates::UpdateRoutesPlugin;
 use codeagent_plugin_updates_and_operations::{ReleaseQueryConfig, ReleaseQueryPlugin};
-use core_services::{
-    AuthenticatedUserProfilePublisher, AuthenticatedUserProfileService, UpdateFacadeService,
-    edge::UpdateRoutesService,
+use core_runtime_services::edge::UpdateRoutesService;
+use identity_and_credentials_contracts::services::{
+    AuthenticatedUserProfilePublisher, AuthenticatedUserProfileService,
 };
 use std::{io, sync::Arc};
 use tokio::sync::watch;
+use updates_and_operations_contracts::service::UpdateFacadeService;
 
 #[derive(Clone)]
 pub(crate) struct Available;

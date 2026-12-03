@@ -7,11 +7,11 @@ use super::{
     worker::{ACTION, artifact_descriptor, artifact_policy_version},
 };
 use crate::{InstalledPluginInventory, ServerState};
+use agent_runtime_contracts::ExternalInvocationKind;
 use codeagent_plugin_extension_management::{
     PermissionSet, PluginManifest, PluginPackagePin, RuntimeKind,
 };
 use codeagent_plugin_sandbox_isolation::executor::SAVE_NOTE_CAPABILITY;
-use core_contracts::ExternalInvocationKind;
 use std::io;
 
 pub(super) fn settle(

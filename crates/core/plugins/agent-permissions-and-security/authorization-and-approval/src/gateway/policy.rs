@@ -252,7 +252,7 @@ fn same_binding(approval: &ApprovalRecord, request: &CapabilityRequest) -> bool 
         && approval.policy_version == request.policy_version
 }
 
-impl core_services::base::GatewayAccess for CapabilityGateway {
+impl authorization_and_approval_contracts::services::GatewayAccess for CapabilityGateway {
     fn restrict_capability(&mut self, capability: &str, restriction: CapabilityRestriction) {
         CapabilityGateway::restrict_capability(self, capability, restriction)
     }

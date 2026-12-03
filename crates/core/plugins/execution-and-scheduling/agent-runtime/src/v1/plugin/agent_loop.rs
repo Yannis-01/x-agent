@@ -14,7 +14,7 @@ use std::{
 };
 
 /// 由生产部署的可信服务实现，用于代次进入退休阶段时立即停止新接纳。
-pub use core_services::base::KernelPrerequisite;
+pub use authorization_and_approval_contracts::services::KernelPrerequisite;
 
 /// 所选内核代次或其必需依赖已停止接纳。
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]

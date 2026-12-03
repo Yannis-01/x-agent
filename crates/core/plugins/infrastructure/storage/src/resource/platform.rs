@@ -5,7 +5,7 @@ use std::{
     path::PathBuf,
 };
 
-use core_contracts::storage::{StorageError, StorageStage};
+use storage_contracts::storage::{StorageError, StorageStage};
 
 use super::{Medium, ResourceKey};
 

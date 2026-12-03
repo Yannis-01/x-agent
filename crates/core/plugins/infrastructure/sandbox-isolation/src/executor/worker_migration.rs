@@ -1,7 +1,7 @@
 //! 只从同一已验签的原生包派生迁移目标。
 
 use crate::executor::WorkerProcessError;
-use core_contracts::plugin_management::{PackageView, StateMigration};
+use plugin_framework_contracts::plugin_management::{PackageView, StateMigration};
 use sha2::{Digest, Sha256};
 
 pub(super) fn target(

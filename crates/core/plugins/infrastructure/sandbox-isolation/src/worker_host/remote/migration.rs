@@ -18,7 +18,7 @@ use tonic::Request;
 const MAX_STATE_BYTES: usize = 64 * 1024;
 const MAX_DURATION: Duration = Duration::from_secs(10);
 
-pub use core_services::worker_host::{MigratedWorkerState, WorkerStateMigration};
+pub use core_runtime_services::worker_host::{MigratedWorkerState, WorkerStateMigration};
 
 pub(super) struct MigrationBinding {
     pub(super) package_digest: String,

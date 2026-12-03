@@ -1,6 +1,7 @@
 //! 签名审批等候原工具路由，原包恢复后无需再次提交审批。
 
-use super::{super::http::http_with_bearer, retry::wait_for_state, *};
+use super::*;
+use super::{super::http::http_with_bearer, retry::wait_for_state};
 use codeagent_plugin_session_management::storage::SqliteStore;
 use core_bootstrap::device_credentials::TokenScope;
 use std::sync::atomic::AtomicUsize;

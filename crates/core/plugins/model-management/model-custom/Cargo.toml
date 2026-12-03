@@ -10,8 +10,7 @@ logical_plugins = ["model_custom"]
 
 [dependencies]
 cordis-plugin-sdk = { workspace = true }
-core-contracts = { path = "../../../contracts/core-contracts" }
-core-services = { path = "../../../contracts/core-services" }
+core-contracts = { workspace = true }
 hex = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -28,3 +27,12 @@ codeagent-plugin-session-management = { path = "../../context-management/session
 futures-util = "0.3"
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "net", "time"] }
+
+[ "dependencies"."core-plugin-catalog" ]
+"path" = "../../../../../crates/core/contracts/core-plugin-catalog"
+
+[ "dependencies"."model-access-contracts" ]
+"workspace" = true
+
+[ "dependencies"."agent-runtime-contracts" ]
+"workspace" = true

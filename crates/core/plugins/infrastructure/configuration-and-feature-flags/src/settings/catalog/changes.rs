@@ -1,8 +1,10 @@
 use super::document::{merge_value, remove};
 use super::projection::OwnerView;
 use super::*;
-use core_contracts::settings::SettingsValue as Value;
-use core_contracts::settings::{SettingsEdit, SettingsMutation, WritableSource};
+use configuration_and_feature_flags_contracts::settings::SettingsValue as Value;
+use configuration_and_feature_flags_contracts::settings::{
+    SettingsEdit, SettingsMutation, WritableSource,
+};
 
 struct Change<'a> {
     catalog: &'a FieldCatalog,

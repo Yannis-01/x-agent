@@ -16,7 +16,7 @@ mod unix_worker;
 #[cfg(windows)]
 mod windows_worker;
 
-pub use core_services::worker_host::remote::{
+pub use core_runtime_services::worker_host::remote::{
     MigratedWorkerState, WorkerStateMigration, WorkerStateSnapshot,
 };
 pub use plugin::{ExecutorPlugin, ExecutorService};

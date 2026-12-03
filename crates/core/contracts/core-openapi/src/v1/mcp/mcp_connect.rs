@@ -1,7 +1,7 @@
 use crate::{Auth, Capability, Contract, RequestType, Response, Schema};
-use core_wire::requests::mcp::McpConnectPath;
-use core_wire::requests::mcp::McpConnectQuery;
-use core_wire::responses::mcp::McpConnectResponse200V1;
+use extension_management_contracts::requests::mcp::McpConnectPath;
+use extension_management_contracts::requests::mcp::McpConnectQuery;
+use extension_management_contracts::responses::mcp::McpConnectResponse200V1;
 
 pub const MCP_CONNECT: Contract = Contract {
     id: "mcp.connect",

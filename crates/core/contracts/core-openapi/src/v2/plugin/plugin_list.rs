@@ -1,6 +1,6 @@
 use crate::{Auth, Capability, Contract, RequestType, Response, Schema};
-use core_wire::requests::plugin::PluginListQuery;
-use core_wire::responses::plugin::PluginListResponse200;
+use extension_management_contracts::requests::plugin::PluginListQuery;
+use extension_management_contracts::responses::plugin::PluginListResponse200;
 
 pub const PLUGIN_LIST: Contract = Contract {
     id: "plugin.list",
@@ -24,7 +24,7 @@ pub const PLUGIN_LIST: Contract = Contract {
         status: 200,
         description: "已安装插件列表",
         schema: Some(Schema::for_alias::<PluginListResponse200, _>(
-            core_wire::responses::plugin::PluginListResponseSchema,
+            extension_management_contracts::responses::plugin::PluginListResponseSchema,
         )),
     },
     capability: Capability {

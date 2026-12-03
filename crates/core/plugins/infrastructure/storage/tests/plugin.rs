@@ -47,11 +47,11 @@ async fn storage_factory_rejects_foreign_component_before_preparation() {
 #[tokio::test]
 async fn sdv_service_three_media() {
     use codeagent_plugin_storage::{StorageConfig, StoragePlugin};
-    use core_contracts::storage::{
+    use serde_json::json;
+    use storage_contracts::services::StorageService;
+    use storage_contracts::storage::{
         DbColumn, DbColumnType, DbFilter, DbRecord, DbSchema, DbTableSchema, DbValue, StorageError,
     };
-    use core_services::StorageService;
-    use serde_json::json;
 
     let directory = tempfile::tempdir().unwrap();
     let file = directory.path().join("body");
@@ -162,11 +162,11 @@ async fn sdv_service_three_media() {
 #[tokio::test]
 async fn sdv_cancelled_waiter_drains() {
     use codeagent_plugin_storage::{StorageConfig, StoragePlugin};
-    use core_contracts::storage::{
+    use std::time::Duration;
+    use storage_contracts::services::StorageService;
+    use storage_contracts::storage::{
         DbColumn, DbColumnType, DbFilter, DbRecord, DbSchema, DbTableSchema, DbValue,
     };
-    use core_services::StorageService;
-    use std::time::Duration;
 
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("counter.sqlite");
@@ -241,7 +241,7 @@ async fn sdv_cancelled_waiter_drains() {
 
     let backend =
         codeagent_plugin_storage::LocalSqliteBackend::new(StorageConfig::default()).unwrap();
-    use core_contracts::storage::DatabaseOpener;
+    use storage_contracts::storage::DatabaseOpener;
     let db = backend.open_database(path).await.unwrap();
     let rows = db
         .db_query("counts".into(), DbFilter::default())
@@ -255,8 +255,8 @@ async fn sdv_cancelled_waiter_drains() {
 #[tokio::test]
 async fn sdv_failed_publication_drains() {
     use codeagent_plugin_storage::{StorageConfig, StoragePlugin};
-    use core_services::StorageService;
     use serde_json::json;
+    use storage_contracts::services::StorageService;
 
     let directory = tempfile::tempdir().unwrap();
     let file = directory.path().join("body");

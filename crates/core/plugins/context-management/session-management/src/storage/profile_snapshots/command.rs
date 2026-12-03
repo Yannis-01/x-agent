@@ -1,7 +1,7 @@
 //! 固定配置命令身份，审计仅保存字段路径、策略和摘要。
 
 use super::*;
-use core_contracts::config::UpdatePolicy;
+use configuration_and_feature_flags_contracts::config::UpdatePolicy;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 

@@ -2,8 +2,8 @@
 
 use crate::storage::{SqliteStore, StorageError, StorageResult};
 use crate::storage::{attachment_gc::is_file_digest, plugin_revocations::EMERGENCY_EVENT_PREFIX};
-use core_contracts::{NotificationInbox, NotificationStoreError};
 use rusqlite::params;
+use sdk_integration_contracts::{NotificationInbox, NotificationStoreError};
 use sha2::{Digest, Sha256};
 
 mod acknowledge;
@@ -11,8 +11,10 @@ mod backup;
 mod publication;
 mod security;
 pub use backup::BackupNotice;
-pub use core_contracts::{InboxNotification, NotificationAckReceipt, OwnerNotificationAck};
 pub(crate) use publication::{publish_committed_notice, publish_session_notice};
+pub use sdk_integration_contracts::{
+    InboxNotification, NotificationAckReceipt, OwnerNotificationAck,
+};
 pub(crate) use security::publish_device_revocation;
 
 impl NotificationInbox for SqliteStore {

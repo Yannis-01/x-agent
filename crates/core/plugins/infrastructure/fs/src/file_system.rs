@@ -11,10 +11,8 @@ pub(crate) use mutation::write_text;
 pub(crate) use path::{resolve, stat};
 pub(crate) use text::{read_bytes, read_text, too_large};
 
-use core_contracts::{
-    CancellationToken,
-    fs::{FsError, FsErrorCode},
-};
+use core_contracts::CancellationToken;
+use fs_contracts::{FsError, FsErrorCode};
 use std::{io, path::Path};
 
 pub(crate) fn check_cancelled(signal: &CancellationToken) -> Result<(), FsError> {

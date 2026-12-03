@@ -8,8 +8,8 @@ use super::{
     writer::{io_error, uncertain},
 };
 use crate::resource::platform::BoundTarget;
-use core_contracts::storage::{JsonlRepairReport, StorageError, StorageStage};
 use serde_json::Value;
+use storage_contracts::storage::{JsonlRepairReport, StorageError, StorageStage};
 
 pub(super) fn scan_and_repair_tail(
     target: &BoundTarget,

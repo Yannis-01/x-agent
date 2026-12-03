@@ -14,8 +14,8 @@
 
 [ "dependencies" ]
 
-[ "dependencies"."core-services" ]
-"path" = "../../../contracts/core-services"
+[ "dependencies"."background-jobs-contracts" ]
+"workspace" = true
 
 [ "dependencies"."futures-util" ]
 "version" = "0.3"
@@ -33,12 +33,12 @@
 "workspace" = true
 
 [ "dependencies"."core-contracts" ]
-"path" = "../../../contracts/core-contracts"
+"workspace" = true
 
 [ "dev-dependencies" ]
 
 [ "dev-dependencies"."core-contracts" ]
-"path" = "../../../contracts/core-contracts"
+"workspace" = true
 
 [ "dev-dependencies"."tokio" ]
 "version" = "1"
@@ -48,3 +48,6 @@
 "version" = "3"
 
 [ "build-dependencies" ]
+
+[ "dependencies"."core-plugin-catalog" ]
+"path" = "../../../../../crates/core/contracts/core-plugin-catalog"

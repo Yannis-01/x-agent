@@ -10,7 +10,7 @@ use crate::{
     },
     write_json::WriteJson,
 };
-use core_contracts::{InboxNotification, NotificationStoreError, OwnerNotificationAck};
+use sdk_integration_contracts::{InboxNotification, NotificationStoreError, OwnerNotificationAck};
 
 mod backend;
 use axum::{

@@ -50,7 +50,7 @@ path = "../../crates/core/plugins/interfaces-and-services/http-server"
 "features" = ["macros", "rt"]
 
 [ "dependencies"."core-contracts" ]
-"path" = "../../crates/core/contracts/core-contracts"
+"workspace" = true
 "optional" = true
 
 [ "dependencies"."codeagent-plugin-extension-management" ]

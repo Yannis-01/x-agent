@@ -4,19 +4,21 @@ use crate::{
     ErrorResponse, RequestIdentity, ServerState, device_credentials::TokenScope,
     write_json::WriteJson,
 };
+use agent_runtime_contracts::TurnAdmissionScope;
 use axum::{
     Json,
     extract::{Path, Query, State, rejection::QueryRejection},
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use core_contracts::{ModelRef, ModelSelectionBackend, ModelSelectionError, TurnAdmissionScope};
-use core_services::base::LlmRuntime;
+use core_contracts::ModelRef;
 use core_wire::{
     DefaultModelPreferenceResponse, ModelReference, ProviderConfigModel, ProviderConfigProvider,
     ProviderConfigProvidersResult, SelectSessionModelRequest, SessionModelSelection,
     SessionModelSelectionResponse, SetDefaultModelRequest,
 };
+use model_access_contracts::services::LlmRuntime;
+use model_access_contracts::{ModelSelectionBackend, ModelSelectionError};
 use serde::Deserialize;
 
 #[cfg(test)]

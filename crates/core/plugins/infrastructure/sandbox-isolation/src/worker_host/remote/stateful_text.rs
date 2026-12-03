@@ -9,7 +9,7 @@ use tokio::time::Instant;
 
 const MAX_STATEFUL_FRAME: usize = 2 * MAX_TEXT_BYTES + FRAME_OVERHEAD;
 
-pub use core_services::worker_host::{StatefulTextReply, StatefulTextSnapshot};
+pub use core_runtime_services::worker_host::{StatefulTextReply, StatefulTextSnapshot};
 
 impl ReadOnlyRemote {
     pub async fn invoke_stateful_text(

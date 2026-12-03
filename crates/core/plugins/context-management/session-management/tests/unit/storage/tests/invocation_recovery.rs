@@ -1,7 +1,7 @@
 //! 恢复时将已发起且无法确认的副作用与 Turn 对账状态一起提交。
 
 use super::*;
-use core_contracts::{
+use agent_runtime_contracts::{
     TurnContextReadError, TurnContextReader, TurnDispatchRequest, TurnProviderVerificationError,
     TurnProviderVerifier,
 };

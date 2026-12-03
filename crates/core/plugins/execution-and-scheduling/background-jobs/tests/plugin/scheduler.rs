@@ -3,8 +3,8 @@ use tokio::sync::watch;
 
 // 验证插件代次负责关闭调度输入并收束在途任务。
 
-use core_services::base::{DrainError, SchedulerFuture};
-type SchedulerService = core_services::base::SchedulerService<()>;
+use background_jobs_contracts::services::{DrainError, SchedulerFuture};
+type SchedulerService = background_jobs_contracts::services::SchedulerService<()>;
 type SchedulerPlugin = codeagent_plugin_background_jobs::scheduler::SchedulerPlugin<()>;
 use cordis_plugin_sdk::{PreparedPlugin, Runtime};
 use tokio::sync::oneshot;

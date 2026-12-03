@@ -1,10 +1,12 @@
 //! 将通过启动探测的 Worker 状态接入同一候选实例的切流决策。
 
-use core_contracts::plugin_management::{
+use core_runtime_services::worker_host::{
+    WorkerCandidateProfile, WorkerCandidateSource, WorkerReadiness,
+};
+use plugin_framework_contracts::plugin_management::{
     CandidateAttempt, LoadPlan, PackageView, PermissionSet, PluginIdentity, PluginManifest,
     PluginRouting, RouteError, RuntimeKind,
 };
-use core_services::worker_host::{WorkerCandidateProfile, WorkerCandidateSource, WorkerReadiness};
 use std::collections::BTreeSet;
 use thiserror::Error;
 use tokio::sync::watch;
