@@ -178,10 +178,7 @@ impl Execution<'_> {
     }
 
     pub(super) fn error(&self, category: ErrorCategory) -> KernelRunError {
-        KernelRunError {
-            category,
-            usage: self.progress.usage,
-        }
+        KernelRunError::new(category, self.progress.usage)
     }
 
     pub(super) fn pause(self, call: TextToolCall, approval_id: ApprovalId) -> KernelOutcome {

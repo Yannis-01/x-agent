@@ -1,7 +1,7 @@
 use super::{LocalJsonlBackend, StorageConfig};
 use crate::resource::lock;
-use core_contracts::storage::JsonlBackend as _;
 use std::time::Duration;
+use storage_contracts::JsonlBackend;
 
 #[tokio::test]
 async fn ut_retirement_flushes_pending_appends_without_waiting_for_the_batch_timer() {
@@ -40,23 +40,14 @@ async fn ut_cancelled_close_releases_the_path_for_new_writers() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("events.jsonl");
     let backend = std::sync::Arc::new(LocalJsonlBackend::new(StorageConfig::default()).unwrap());
-    core_contracts::storage::JsonlBackend::append_jsonl(
-        backend.as_ref(),
-        path.clone(),
-        serde_json::json!({"n": 1}),
-    )
-    .await
-    .unwrap();
+    JsonlBackend::append_jsonl(backend.as_ref(), path.clone(), serde_json::json!({"n": 1}))
+        .await
+        .unwrap();
     // 一个尚未确认的追加让执行任务留在合批阶段，关闭指令送达后不会立即完成。
     let pending = tokio::spawn({
         let (backend, path) = (backend.clone(), path.clone());
         async move {
-            core_contracts::storage::JsonlBackend::append_jsonl(
-                backend.as_ref(),
-                path,
-                serde_json::json!({"n": 2}),
-            )
-            .await
+            JsonlBackend::append_jsonl(backend.as_ref(), path, serde_json::json!({"n": 2})).await
         }
     });
     for _ in 0..8 {
@@ -80,13 +71,9 @@ async fn ut_cancelled_close_releases_the_path_for_new_writers() {
     .expect("close should reach the writer");
     closing.abort();
     let _ = closing.await;
-    core_contracts::storage::JsonlBackend::append_jsonl(
-        backend.as_ref(),
-        path.clone(),
-        serde_json::json!({"n": 3}),
-    )
-    .await
-    .unwrap();
+    JsonlBackend::append_jsonl(backend.as_ref(), path.clone(), serde_json::json!({"n": 3}))
+        .await
+        .unwrap();
     pending.await.unwrap().unwrap();
     backend.close_and_drain().await.unwrap();
     assert_eq!(

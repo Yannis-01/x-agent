@@ -226,6 +226,85 @@ async fn catalog_applies_scope_and_workspace_boundary_and_omits_secrets() {
 }
 
 #[tokio::test]
+async fn authorized_catalog_uses_the_persisted_workspace_and_masks_inherited_routes() {
+    let store = SqliteStore::open_in_memory().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let root_path = root.path().canonicalize().unwrap();
+    for (workspace, owner) in [("project", "local-user"), ("foreign", "foreign-owner")] {
+        store
+            .create_workspace(
+                workspace,
+                owner,
+                root_path.to_str().unwrap(),
+                "policy",
+                "now",
+            )
+            .unwrap();
+    }
+    let devices =
+        codeagent_plugin_identity_and_credentials::create_credentials(store.clone()).unwrap();
+    devices
+        .register_device("fixture", "local-user", "keychain:fixture")
+        .unwrap();
+    let token = devices
+        .issue_token(
+            "fixture",
+            &[TokenScope::ProvidersRead],
+            Duration::from_secs(60),
+        )
+        .unwrap();
+    let mut state = ServerState::with_storage(store);
+    state.devices = Some(devices);
+    let mut runtime = BuiltinRuntime::new();
+    test_catalog(&mut runtime, &mut state).await;
+
+    let scope = ModelRouteScope::new("local-user", Some("project".into()));
+    let _publication = state
+        .model_catalog()
+        .unwrap()
+        .register_scoped_adapters(&scope, vec![], vec!["zhipu".into()])
+        .unwrap();
+    let loads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    state.model_settings_loader = Some(Arc::new({
+        let loads = loads.clone();
+        move |loaded_scope, loaded_root| {
+            assert_eq!(loaded_scope, &scope);
+            assert_eq!(loaded_root, root_path);
+            loads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(())
+        }
+    }));
+    let app = router(state);
+    let token = token.expose_secret();
+    let (status, project) = request(
+        &app,
+        Method::GET,
+        &format!("{CATALOG_PATH}?workspace=project"),
+        token,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(project["default"], json!({"deepseek": "model"}));
+    let (status, deployment) = request(&app, Method::GET, CATALOG_PATH, token, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        deployment["default"],
+        json!({"deepseek": "model", "zhipu": "model"})
+    );
+    let (status, _) = request(
+        &app,
+        Method::GET,
+        &format!("{CATALOG_PATH}?workspace=foreign"),
+        token,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(loads.load(std::sync::atomic::Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
 async fn selection_validates_ownership_and_updates_snapshot() {
     let store = SqliteStore::open_in_memory().unwrap();
     store

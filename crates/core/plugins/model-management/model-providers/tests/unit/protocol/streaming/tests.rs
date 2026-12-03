@@ -192,12 +192,18 @@ async fn completed_tool_block_reuses_the_validated_terminal_action() {
 
 #[tokio::test]
 async fn unauthorized_or_interrupted_tool_has_no_completed_block() {
-    for (tools, end, expected) in [
-        (&[][..], "data: [DONE]\n\n", ErrorCategory::Validation),
+    for (tools, end, expected, code) in [
+        (
+            &[][..],
+            "data: [DONE]\n\n",
+            ErrorCategory::Validation,
+            "protocol",
+        ),
         (
             &[TextOperation::CountCharacters][..],
             "",
             ErrorCategory::Unavailable,
+            "truncated",
         ),
     ] {
         let body = Full::new(Bytes::from(format!("{TOOL_REPLY}{end}")));
@@ -210,9 +216,33 @@ async fn unauthorized_or_interrupted_tool_has_no_completed_block() {
             panic!("expected failure without a complete block");
         };
         assert_eq!(failure.category, expected);
+        assert_eq!(failure.public_code(), code);
         assert!(failure.usage.is_none());
         assert!(output.next().await.is_none());
     }
+}
+
+#[tokio::test]
+async fn waiting_for_sse_bytes_is_bounded_by_the_read_idle_deadline() {
+    use http_body_util::StreamBody;
+    use hyper::body::Frame;
+    use std::convert::Infallible;
+
+    let mut body = SseBody::new(
+        StreamBody::new(stream::pending::<Result<Frame<Bytes>, Infallible>>()),
+        SseTimers::from_intervals(Duration::from_secs(10), Duration::from_secs(1)),
+    );
+    body.last_frame = TokioInstant::now() - Duration::from_secs(2);
+    let failure = body
+        .next::<()>(&test_context(), |_, _| {
+            Ok(SseEvent {
+                value: None,
+                has_content: false,
+            })
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(failure.public_code(), "timeout");
 }
 
 #[tokio::test]

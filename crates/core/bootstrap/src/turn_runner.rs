@@ -10,7 +10,7 @@ use codeagent_plugin_agent_runtime::v1::agent_loop::{
 };
 use codeagent_plugin_agent_runtime::v1::application::TurnSnapshot;
 use codeagent_plugin_session_management::storage::LinkedApprovalState;
-use core_contracts::{ApprovalId, ErrorCategory, TurnId, TurnState};
+use core_contracts::{ApprovalId, ErrorCategory, PublicModelError, TurnId, TurnState};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
@@ -289,7 +289,7 @@ impl<'a, P: KernelModelProvider, G: KernelTextGateway> TurnRunner<'a, P, G> {
             return self.run_checked_approval(state, request).await;
         }
         provider_pin::verify_approval_credential_route(&owner, &machine.turn_id).await?;
-        let resumed = transition(&owner, &machine, TurnState::Running).await?;
+        let resumed = transition(&owner, &machine, TurnState::Running, None).await?;
         machine.state = resumed.state;
         machine.state_version = resumed.state_version;
         let signals = state
@@ -501,7 +501,8 @@ impl<'a, P: KernelModelProvider, G: KernelTextGateway> TurnRunner<'a, P, G> {
                     if authorization.is_some() {
                         return Err(TurnRunnerError::CheckpointKeyRequired);
                     }
-                    let waiting = transition(state, &machine, TurnState::WaitingApproval).await?;
+                    let waiting =
+                        transition(state, &machine, TurnState::WaitingApproval, None).await?;
                     (waiting, checkpoint)
                 };
                 machine.state = waiting.state;
@@ -572,10 +573,10 @@ pub(crate) async fn reject_scheduled(
         state,
         &machine,
         context,
-        KernelRunError {
+        KernelRunError::new(
             category,
-            usage: codeagent_plugin_agent_runtime::v1::agent_loop::KernelUsage::default(),
-        },
+            codeagent_plugin_agent_runtime::v1::agent_loop::KernelUsage::default(),
+        ),
         true,
     )
     .await
@@ -590,10 +591,10 @@ async fn record_failure(
     suspend_on_cancellation: bool,
 ) -> Result<TurnRunOutcome, TurnRunnerError> {
     if crate::side_effects::reconcile_unresolved(state, machine).await? {
-        return Err(TurnRunnerError::Kernel(KernelRunError {
-            category: ErrorCategory::SideEffectUnknown,
-            usage: error.usage,
-        }));
+        return Err(TurnRunnerError::Kernel(KernelRunError::new(
+            ErrorCategory::SideEffectUnknown,
+            error.usage,
+        )));
     }
     // 用户取消已持久完成，由原 Turn 的取消标记通知执行副本。
     if !(error.category == ErrorCategory::Cancelled && machine.is_cancelled()) {
@@ -605,7 +606,12 @@ async fn record_failure(
         } else {
             TurnState::Failed
         };
-        transition(state, machine, next).await?;
+        let model_error = if next == TurnState::Failed {
+            error.model_error()
+        } else {
+            None
+        };
+        transition(state, machine, next, model_error).await?;
     }
     Err(TurnRunnerError::Kernel(error))
 }
@@ -614,13 +620,15 @@ async fn transition(
     state: &ServerState,
     machine: &TurnMachine,
     next: TurnState,
+    model_error: Option<PublicModelError>,
 ) -> Result<TurnSnapshot, TurnRunnerError> {
     let owner = state.clone();
     let turn_id = machine.turn_id.clone();
     let version = machine.state_version;
     let used_steps = machine.budget.used_steps;
     spawn_blocking(move || {
-        let persisted = owner.persist_turn_state(&turn_id, version, next)?;
+        let persisted =
+            owner.persist_turn_state_with_model_error(&turn_id, version, next, model_error)?;
         turn_metrics::record_model_steps(persisted.state, used_steps);
         Ok(persisted)
     })

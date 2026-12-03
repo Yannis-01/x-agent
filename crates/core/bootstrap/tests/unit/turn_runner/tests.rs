@@ -30,6 +30,8 @@ const SECOND: &str = "run-session-turn-2";
 mod checkpoint;
 #[path = "tests/history.rs"]
 mod history;
+#[path = "tests/model_failure.rs"]
+mod model_failure;
 #[path = "tests/provider_pin.rs"]
 mod provider_pin;
 

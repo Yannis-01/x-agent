@@ -68,6 +68,8 @@ mod session_recovery;
 pub use session_recovery::confirm_local_session_recovery;
 mod scheduler_plugin;
 mod serving;
+pub(crate) mod settings_model_credentials;
+pub(crate) use serving::prepare_settings_models;
 mod shutdown;
 mod snapshot_worker;
 mod startup;

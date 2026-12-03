@@ -2,8 +2,9 @@
 
 use crate::storage::{SqliteStore, StorageError, TurnControl, TurnVersion, TurnWrite};
 use core_contracts::{
-    DurableTurnTransition, DurableTurnVersion, TurnControlCommand, TurnControlKind,
-    TurnControlReceipt, TurnLifecycleError, TurnLifecycleErrorKind, TurnLifecycleStore, TurnState,
+    DurableTurnTransition, DurableTurnVersion, PublicModelError, TurnControlCommand,
+    TurnControlKind, TurnControlReceipt, TurnLifecycleError, TurnLifecycleErrorKind,
+    TurnLifecycleStore, TurnState,
 };
 
 #[cfg(test)]
@@ -72,6 +73,20 @@ impl TurnLifecycleStore for SqliteStore {
         } else {
             self.commit_runtime_turn_state(transition.into(), promotion.map(Into::into))
         }
+        .map_err(map_error)
+    }
+
+    fn commit_model_failure(
+        &self,
+        transition: DurableTurnTransition<'_>,
+        promotion: Option<DurableTurnTransition<'_>>,
+        error: PublicModelError,
+    ) -> Result<(), TurnLifecycleError> {
+        self.commit_runtime_turn_with_model_error(
+            transition.into(),
+            promotion.map(Into::into),
+            error,
+        )
         .map_err(map_error)
     }
 }

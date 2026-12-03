@@ -8,6 +8,7 @@ use core_contracts::{
     ModelAdapterIdentity, ModelChunk, ModelChunkStream, ModelProviderInfo, ModelReply,
     TextProviderIdentity,
 };
+use futures_util::StreamExt;
 use model_access_contracts::services::LlmRuntime;
 use std::{
     env, io,
@@ -106,13 +107,20 @@ async fn verify_lifecycle() {
         "owner".into(),
     );
     for model in [&default, &glm] {
-        let reply = models
-            .prepare_call(model)
+        let mut prepared = models.prepare_call(model).unwrap();
+        let chunks: Vec<_> = prepared
+            .stream(request(), call.clone())
             .unwrap()
-            .complete(request(), call.clone())
-            .await
-            .unwrap();
-        assert!(matches!(reply.action, ModelAction::Final(text) if text == model.model_id));
+            .collect()
+            .await;
+        assert!(matches!(
+            chunks.as_slice(),
+            [
+                ModelChunk::TextDelta { text, .. },
+                ModelChunk::Finish(Ok(reply)),
+            ] if text == &model.model_id
+                && matches!(&reply.action, ModelAction::Final(text) if text == &model.model_id)
+        ));
     }
 
     let mut prepared = models.prepare_call(&glm).unwrap();

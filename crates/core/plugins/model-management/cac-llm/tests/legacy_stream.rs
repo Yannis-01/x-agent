@@ -6,8 +6,8 @@ use core_contracts::ModelRef;
 use core_contracts::{
     CallContext, CallMetadata, ErrorCategory, KernelModelRequest, LegacyModelEvent,
     LegacyModelEventSink, ModelAction, ModelAdapter, ModelAdapterIdentity, ModelChunk,
-    ModelChunkStream, ModelContentBlock, ModelFailure, ModelProviderInfo, ModelReply,
-    ModelStreamHeader, ModelUsage, TextOperation, TextProviderIdentity, TextToolCall,
+    ModelChunkStream, ModelContentBlock, ModelFailure, ModelFailureDetail, ModelProviderInfo,
+    ModelReply, ModelStreamHeader, ModelUsage, TextOperation, TextProviderIdentity, TextToolCall,
     TransientUpdate,
 };
 use futures_util::{StreamExt, stream};
@@ -38,6 +38,8 @@ enum Response {
     Terminal,
     Tool,
     Interrupted,
+    InterruptedBeforeContent,
+    Empty,
 }
 
 struct Fixture {
@@ -110,6 +112,28 @@ impl ModelAdapter for Fixture {
             Response::Interrupted => {
                 chunks.push(text_delta("3"));
                 chunks.push(ModelChunk::Finish(Err(ErrorCategory::Unavailable.into())));
+                return Box::pin(stream::iter(chunks));
+            }
+            Response::InterruptedBeforeContent | Response::Empty => {
+                chunks.extend([
+                    text_delta(""),
+                    ModelChunk::BlockCompleted {
+                        block_index: 0,
+                        block: ModelContentBlock::Text {
+                            text: String::new(),
+                        },
+                        validated_usage: None,
+                    },
+                ]);
+                let result = match self.response {
+                    Response::Empty => Ok(ModelReply {
+                        action: ModelAction::Final(String::new()),
+                        usage: USAGE,
+                    }),
+                    _ => Err(ModelFailure::from_detail(ModelFailureDetail::Truncated)
+                        .with_usage(Some(USAGE))),
+                };
+                chunks.push(ModelChunk::Finish(result));
                 return Box::pin(stream::iter(chunks));
             }
         };
@@ -273,6 +297,14 @@ async fn text_stream_projects_one_assistant_before_its_stop() {
     assert_eq!(mounted.calls.load(Ordering::Relaxed), 1);
 
     let batches = sink.0.lock().unwrap();
+    assert_eq!(
+        batches[0].iter().map(event_type).collect::<Vec<_>>(),
+        [
+            "message_start",
+            "content_block_start",
+            "content_block_delta"
+        ]
+    );
     let events: Vec<_> = batches.iter().flatten().collect();
     assert_eq!(
         events
@@ -376,9 +408,112 @@ async fn interrupted_stream_cannot_project_a_successful_stop() {
         [
             "message_start",
             "content_block_start",
-            "content_block_delta"
+            "content_block_delta",
+            "assistant",
         ]
     );
+    assert!(matches!(
+        &batches[1][0],
+        LegacyModelEvent::Assistant { error: Some(code), .. } if code == "unavailable"
+    ));
+}
+
+#[tokio::test]
+async fn interruption_before_content_only_projects_the_terminal_error() {
+    let mounted = mount(Response::InterruptedBeforeContent).await;
+    let sink = Arc::new(RecordingSink::default());
+    let mut prepared = mounted.models.prepare_call(&mounted.model).unwrap();
+    let mut chunks = prepared
+        .stream(request(), context(Some(sink.clone())))
+        .unwrap();
+    assert!(matches!(
+        chunks.next().await,
+        Some(ModelChunk::BlockStart(_))
+    ));
+    assert!(matches!(
+        chunks.next().await,
+        Some(ModelChunk::TextDelta { .. })
+    ));
+    assert!(matches!(
+        chunks.next().await,
+        Some(ModelChunk::BlockCompleted { .. })
+    ));
+    assert!(sink.0.lock().unwrap().is_empty());
+    let Some(ModelChunk::Finish(Err(failure))) = chunks.next().await else {
+        panic!("expected terminal failure");
+    };
+    assert!(chunks.next().await.is_none());
+    assert_eq!(failure.public_code(), "truncated");
+    assert_eq!(failure.usage, Some(USAGE));
+    let batches = sink.0.lock().unwrap();
+    let [batch] = batches.as_slice() else {
+        panic!("expected one terminal batch");
+    };
+    let [
+        LegacyModelEvent::Assistant {
+            message,
+            error: Some(code),
+        },
+    ] = batch.as_slice()
+    else {
+        panic!("expected one legacy error without a message_start");
+    };
+    assert_eq!(code, "truncated");
+    assert_eq!(message["id"], "upstream-message");
+    assert_eq!(message["content"], json!([]));
+}
+
+#[tokio::test]
+async fn empty_success_flushes_one_terminal_batch_without_an_assistant_block() {
+    let mounted = mount(Response::Empty).await;
+    let sink = Arc::new(RecordingSink::default());
+    let reply = mounted
+        .models
+        .prepare_call(&mounted.model)
+        .unwrap()
+        .complete(request(), context(Some(sink.clone())))
+        .await
+        .unwrap();
+    assert_eq!(reply.usage, USAGE);
+    let batches = sink.0.lock().unwrap();
+    let [batch] = batches.as_slice() else {
+        panic!("expected one terminal batch");
+    };
+    assert_eq!(
+        batch.iter().map(event_type).collect::<Vec<_>>(),
+        [
+            "message_start",
+            "content_block_start",
+            "content_block_stop",
+            "message_delta",
+            "message_stop"
+        ]
+    );
+    assert_eq!(
+        stream_event(&batch[3])["usage"]["output_tokens"],
+        USAGE.output_tokens
+    );
+}
+
+#[tokio::test]
+async fn cancellation_after_internal_header_does_not_publish_a_message_start() {
+    let mounted = mount(Response::Text).await;
+    let sink = Arc::new(RecordingSink::default());
+    let call = context(Some(sink.clone()));
+    let cancellation = call.cancellation_token.clone();
+    let mut prepared = mounted.models.prepare_call(&mounted.model).unwrap();
+    let mut chunks = prepared.stream(request(), call).unwrap();
+    assert!(matches!(
+        chunks.next().await,
+        Some(ModelChunk::BlockStart(_))
+    ));
+    cancellation.cancel();
+    assert!(matches!(
+        chunks.next().await,
+        Some(ModelChunk::Finish(Err(failure))) if failure.category == ErrorCategory::Cancelled
+    ));
+    assert!(chunks.next().await.is_none());
+    assert!(sink.0.lock().unwrap().is_empty());
 }
 
 #[tokio::test]

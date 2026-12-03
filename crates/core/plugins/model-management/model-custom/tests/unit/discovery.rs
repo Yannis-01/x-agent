@@ -1,4 +1,5 @@
 use super::*;
+use crate::CustomModels;
 use codeagent_plugin_model_providers::HttpsModelGateway;
 use codeagent_plugin_session_management::storage::SqliteStore;
 use serde_json::json;
@@ -22,7 +23,7 @@ fn discovery(
     });
     fs::write(&config_path, config.to_string()).unwrap();
     RemoteModelsFetcher {
-        config: CustomModelConfig::load(&config_path).unwrap(),
+        source: ModelSource::Explicit(CustomModelConfig::load(&config_path).unwrap()),
         gateway: Arc::new(HttpsModelGateway::new(base_url, key).unwrap()),
         cache: Arc::new(SqliteStore::open(directory.join("catalog.sqlite")).unwrap()),
         cache_key: cache_key(base_url, key, PROVIDER),
@@ -178,7 +179,14 @@ async fn concurrent_reads_use_stale_catalog_and_failed_refresh_backs_off() {
     let context = runtime.context();
     let catalog = context
         .spawn(
-            PreparedPlugin::prepare(CacLlmPlugin, fetcher.config.default_model().clone()).unwrap(),
+            PreparedPlugin::prepare(
+                CacLlmPlugin,
+                core_contracts::ModelRef {
+                    provider_id: PROVIDER.into(),
+                    model_id: DEFAULT.into(),
+                },
+            )
+            .unwrap(),
         )
         .await
         .unwrap();
@@ -198,20 +206,21 @@ async fn concurrent_reads_use_stale_catalog_and_failed_refresh_backs_off() {
             fetched_at: OffsetDateTime::now_utc() - CACHE_TTL,
         }),
     );
-    tokio::join!(active.refresh_if_expired(&service), async {
+    let publish = |registration| service.update_catalog(registration, 0);
+    tokio::join!(active.refresh_if_expired(publish), async {
         gateway.started.notified().await;
-        tokio::time::timeout(Wait::from_millis(200), active.refresh_if_expired(&service))
+        tokio::time::timeout(Wait::from_millis(200), active.refresh_if_expired(publish))
             .await
             .expect("a second reader should not wait for the gateway");
         assert_eq!(llm.providers()[0].models, [DEFAULT, MANUAL]);
         gateway.respond.notify_one();
     });
-    active.refresh_if_expired(&service).await;
+    active.refresh_if_expired(publish).await;
     assert_eq!(gateway.calls.load(Ordering::Relaxed), 1);
     assert_eq!(llm.providers()[0].models, [DEFAULT, MANUAL]);
 
     active.current.lock().await.retry_at = Some(tokio::time::Instant::now());
-    active.refresh_if_expired(&service).await;
+    active.refresh_if_expired(publish).await;
     assert_eq!(gateway.calls.load(Ordering::Relaxed), 2);
     assert_eq!(llm.providers()[0].models, [CACHED, DEFAULT, MANUAL]);
     custom.dispose().await.unwrap();

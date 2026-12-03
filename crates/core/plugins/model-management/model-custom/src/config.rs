@@ -74,6 +74,8 @@ impl CustomModelConfig {
                 default_model: self.default.model_id.clone(),
             },
             adapters,
+            listed: true,
+            discovery: None,
         })
     }
 
@@ -114,6 +116,28 @@ impl ModelConnection<'_> {
 pub struct ProviderRegistration {
     pub(super) info: ModelProviderInfo,
     pub(super) adapters: BTreeMap<String, Arc<dyn ModelAdapter>>,
+    pub(super) listed: bool,
+    pub(super) discovery: Option<Arc<crate::discovery::RemoteModelsFetcher>>,
+}
+
+impl ProviderRegistration {
+    pub fn take_discovery(&mut self) -> Option<Arc<crate::ActiveModelDiscovery>> {
+        self.discovery
+            .take()
+            .map(|fetcher| Arc::new(crate::ActiveModelDiscovery::pending(fetcher)))
+    }
+
+    pub fn provider_id(&self) -> &str {
+        &self.info.id
+    }
+
+    pub fn is_listed(&self) -> bool {
+        self.listed
+    }
+
+    pub fn into_parts(self) -> (ModelProviderInfo, BTreeMap<String, Arc<dyn ModelAdapter>>) {
+        (self.info, self.adapters)
+    }
 }
 
 fn valid_id(value: &str) -> bool {

@@ -31,6 +31,10 @@ async fn model_selection_uses_the_catalog_and_targets_the_exact_session() {
                 assert_eq!(uri.path(), "/api/v1/sessions/session%2F%E9%80%89%E6%A8%A1/model");
                 assert_eq!(headers[header::AUTHORIZATION], "Bearer model-client");
                 let model = json!({"provider_id": "zhipu", "model_id": "same-model"});
+                if body["selection"]["kind"] == "default" {
+                    assert_eq!(body, json!({"selection": {"kind": "default"}}));
+                    return Json(json!({"model_selection": {"provider_id":"deepseek","model_id":"same-model"}}));
+                }
                 assert_eq!(body, json!({"selection": {"kind": "fixed", "model": model}}));
                 Json(json!({"model_selection": model}))
             }),
@@ -55,6 +59,12 @@ async fn model_selection_uses_the_catalog_and_targets_the_exact_session() {
         .await
         .unwrap();
     assert_eq!(result, model);
+    let restored = client
+        .restore_session_default_model(&SessionId::from("session/选模"))
+        .await
+        .unwrap();
+    assert_eq!(restored.provider_id, "deepseek");
+    assert_eq!(restored.model_id, model.model_id);
     task.abort();
 }
 
