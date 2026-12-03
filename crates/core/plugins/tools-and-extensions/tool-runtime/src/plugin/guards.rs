@@ -1,11 +1,13 @@
 //! Independently owned direct guards on exact Runtime registrations.
 use cordis_plugin_sdk::*;
-use tool_execution_contracts::{ToolGuard, ToolGuardRegistration, ToolRegistration, ToolRuntimeError};
-use tool_execution_contracts::{ToolGuardBinding, ToolRuntimeService};
 use std::{
     convert::Infallible,
     sync::{Arc, Mutex},
 };
+use tool_execution_contracts::{
+    ToolGuard, ToolGuardRegistration, ToolRegistration, ToolRuntimeError,
+};
+use tool_execution_contracts::{ToolGuardBinding, ToolRuntimeService};
 
 #[derive(Clone)]
 pub struct ToolGuardConfig {

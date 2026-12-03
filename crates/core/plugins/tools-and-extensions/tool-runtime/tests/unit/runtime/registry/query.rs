@@ -1,7 +1,7 @@
 use super::*;
-use tool_execution_contracts::*;
 use serde_json::json;
 use std::{collections::BTreeSet, sync::Arc};
+use tool_execution_contracts::*;
 
 fn registry(authority: &ToolAuthority, entries: usize, bytes: usize) -> LocalToolRegistry {
     LocalToolRegistry::new(

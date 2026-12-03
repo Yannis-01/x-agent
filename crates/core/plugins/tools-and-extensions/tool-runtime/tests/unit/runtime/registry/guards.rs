@@ -3,9 +3,9 @@
 //! entry; this test uses an actual SDK generation rather than forged liveness.
 use super::*;
 use crate::runtime_unit_support::{echo, name, options, test_recorder, tool};
-use tool_execution_contracts::{ToolAuthority, ToolGuardDecision};
 use cordis_plugin_sdk::*;
 use std::convert::Infallible;
+use tool_execution_contracts::{ToolAuthority, ToolGuardDecision};
 
 type Sink = Arc<Mutex<Option<(GenerationCancellation, FiberHandle)>>>;
 struct Producer;

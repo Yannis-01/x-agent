@@ -1,11 +1,20 @@
 //! Closed operation facts. Observation refusal never changes Runtime behavior.
-use observability_service_contracts::{ObservationError, OperationCompletion, OperationContext, OperationErrorClass, OperationExecutionState, OperationFact, OperationKind, OperationOutcome, OperationReference, OperationRootReason, OperationStart, OperationToken, RecordedDecision, RecordedNotificationOutcome, RecordedNotificationRejection, RuntimeNotificationKind, RuntimeOperationStage};
-use tool_execution_contracts::{AskResolution, PreToolDecision, ToolExecutionState, ToolGuardDecision, ToolInvocationResult, ToolOutcome, ToolPolicyId, ToolRuntimeError};
 use observability_service_contracts::OperationRecorder;
+use observability_service_contracts::{
+    ObservationError, OperationCompletion, OperationContext, OperationErrorClass,
+    OperationExecutionState, OperationFact, OperationKind, OperationOutcome, OperationReference,
+    OperationRootReason, OperationStart, OperationToken, RecordedDecision,
+    RecordedNotificationOutcome, RecordedNotificationRejection, RuntimeNotificationKind,
+    RuntimeOperationStage,
+};
 use std::{
     future::Future,
     panic::{AssertUnwindSafe, catch_unwind},
     sync::Mutex,
+};
+use tool_execution_contracts::{
+    AskResolution, PreToolDecision, ToolExecutionState, ToolGuardDecision, ToolInvocationResult,
+    ToolOutcome, ToolPolicyId, ToolRuntimeError,
 };
 
 #[derive(Clone)]
@@ -220,7 +229,9 @@ pub(super) fn before_decision(
 ) -> (RecordedDecision, OperationOutcome) {
     before_decision_only(&value.0)
 }
-pub(super) fn before_decision_only(value: &PreToolDecision) -> (RecordedDecision, OperationOutcome) {
+pub(super) fn before_decision_only(
+    value: &PreToolDecision,
+) -> (RecordedDecision, OperationOutcome) {
     match value {
         PreToolDecision::Allow => (RecordedDecision::Allow, OperationOutcome::Success),
         PreToolDecision::Ask { .. } => (RecordedDecision::Ask, OperationOutcome::Success),

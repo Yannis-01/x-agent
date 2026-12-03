@@ -1,12 +1,12 @@
 //! Per-invocation bounded progress. No per-channel task or domain stream policy.
 use super::{owner::ToolRuntimeLimits, schema::within_limits};
-use tool_execution_contracts::{ToolProgress, ToolRuntimeError};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, VecDeque},
     sync::Mutex,
     time::{Duration, Instant},
 };
+use tool_execution_contracts::{ToolProgress, ToolRuntimeError};
 
 #[derive(Clone, Default)]
 struct Channel {

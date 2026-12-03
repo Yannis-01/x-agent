@@ -1,8 +1,13 @@
 //! Reauthorize and select first; cache only immutable presentation afterwards.
 use super::{Entry, LocalToolRegistry, names};
-use observability_service_contracts::{OperationFact, OperationKind, QueryOperation, RecordedCacheEvent, RecordedCacheReason};
-use tool_execution_contracts::{ToolInfo, ToolRegistryViewReference, ToolRuntimeError, ToolSchemaOrder, ToolSchemaProjection, ToolSchemaQuery, ToolSchemaSnapshot};
+use observability_service_contracts::{
+    OperationFact, OperationKind, QueryOperation, RecordedCacheEvent, RecordedCacheReason,
+};
 use std::{collections::LinkedList, mem::size_of, num::NonZeroUsize};
+use tool_execution_contracts::{
+    ToolInfo, ToolRegistryViewReference, ToolRuntimeError, ToolSchemaOrder, ToolSchemaProjection,
+    ToolSchemaQuery, ToolSchemaSnapshot,
+};
 
 #[derive(Default)]
 struct InsertFacts {
