@@ -15,16 +15,18 @@ impl Service for Interaction {
 }
 
 impl Interaction {
-    pub fn session(self: &Arc<Self>) -> Session {
+    pub fn session(&self) -> Session {
         Session {
-            interaction: Arc::clone(self),
+            agent: Arc::clone(&self.agent),
+            generation: self.generation.clone(),
             history: VecDeque::new(),
         }
     }
 }
 
 pub struct Session {
-    interaction: Arc<Interaction>,
+    agent: Arc<Agent>,
+    generation: GenerationCancellation,
     history: VecDeque<Vec<Message>>,
 }
 
@@ -34,7 +36,7 @@ impl Session {
     }
 
     pub async fn send(&mut self, task: &str) -> io::Result<TurnResult> {
-        if self.interaction.generation.is_cancelled() {
+        if self.generation.is_cancelled() {
             return Err(io::Error::new(
                 io::ErrorKind::Interrupted,
                 "interaction generation is closed",
@@ -49,8 +51,8 @@ impl Session {
         let history: Vec<_> = self.history.iter().flatten().cloned().collect();
         let turn = tokio::select! {
             biased;
-            _ = self.interaction.generation.cancelled() => return Err(io::Error::new(io::ErrorKind::Interrupted, "interaction generation is closed")),
-            result = self.interaction.agent.run_with_history(task, 8, &history) => result?,
+            _ = self.generation.cancelled() => return Err(io::Error::new(io::ErrorKind::Interrupted, "interaction generation is closed")),
+            result = self.agent.run_with_history(task, 8, &history) => result?,
         };
         let messages = turn
             .messages
