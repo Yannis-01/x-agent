@@ -54,6 +54,7 @@ pub(crate) mod manual_health;
 pub(crate) mod model_credentials;
 mod online_provider;
 pub(crate) mod operator_maintenance;
+pub mod platform_login;
 mod plugin_admin_recovery;
 mod plugin_emergency;
 mod plugin_state_init;
@@ -106,6 +107,7 @@ pub struct LocalService {
     http: Arc<core_runtime_services::http_server::HttpServerService>,
     // 外部持久化任务可克隆此租约，避免服务 Future 结束后与下一实例并发写入。
     instance_lock: Arc<File>,
+    platform_login: Option<platform_login::PlatformLoginMount>,
     runtime: BuiltinRuntime,
     pub(crate) resident_sdk: bool,
     sdk_ready: bool,

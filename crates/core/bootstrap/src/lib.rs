@@ -51,6 +51,7 @@ pub use plugin_inventory::InstalledPluginInventory;
 pub use wasi_memory::WasiMemoryBinding;
 pub use wasi_tool::{WasiTextBinding, WasiTextCatalog, WasiTextGateway};
 mod service;
+pub use service::platform_login;
 pub use service::{
     BuiltinPersistenceAction, BuiltinPersistencePhase, BuiltinPersistencePreview,
     BuiltinPersistenceStatus, BuiltinPluginStatus, BuiltinPluginTarget,

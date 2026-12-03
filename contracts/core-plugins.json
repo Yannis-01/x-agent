@@ -151,20 +151,6 @@
       "delivery": "mvp"
 
     },
-  {
-    "plugin_id": "permission",
-    "domain": "agent-permissions-and-security",
-    "directory": "crates/core/plugins/agent-permissions-and-security/permission",
-    "package": "codeagent-plugin-permission",
-    "delivery": "mvp"
-  },
-  {
-    "plugin_id": "permission_approval",
-    "domain": "agent-permissions-and-security",
-    "directory": "crates/core/plugins/agent-permissions-and-security/permission-approval",
-    "package": "codeagent-plugin-permission-approval",
-    "delivery": "mvp"
-  },
     {
       "plugin_id": "configuration_and_feature_flags",
       "domain": "infrastructure",
@@ -300,6 +286,20 @@
       "domain": "infrastructure",
       "directory": "crates/core/plugins/infrastructure/local-subprocess-executor",
       "package": "codeagent-plugin-local-subprocess-executor",
+      "delivery": "mvp"
+    },
+    {
+      "plugin_id": "permission",
+      "domain": "agent-permissions-and-security",
+      "directory": "crates/core/plugins/agent-permissions-and-security/permission",
+      "package": "codeagent-plugin-permission",
+      "delivery": "mvp"
+    },
+    {
+      "plugin_id": "permission_approval",
+      "domain": "agent-permissions-and-security",
+      "directory": "crates/core/plugins/agent-permissions-and-security/permission-approval",
+      "package": "codeagent-plugin-permission-approval",
       "delivery": "mvp"
     },
     {

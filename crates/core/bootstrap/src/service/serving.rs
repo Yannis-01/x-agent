@@ -1149,6 +1149,7 @@ impl LocalService {
                 snapshots,
                 final_backup,
                 reattachment_incomplete,
+                platform_login: self.platform_login.take(),
             },
             &mut self.runtime,
             &self.artifact_gateway,
@@ -1388,6 +1389,7 @@ struct ShutdownTasks {
     snapshots: Option<Arc<snapshot_worker::SnapshotCaptureService>>,
     final_backup: Option<backup_scheduler::BackupScheduler>,
     reattachment_incomplete: bool,
+    platform_login: Option<super::platform_login::PlatformLoginMount>,
 }
 
 async fn finish_serving(
@@ -1410,6 +1412,7 @@ async fn finish_serving(
         snapshots,
         final_backup,
         reattachment_incomplete,
+        platform_login,
     } = tasks;
     let backup_done = match backup {
         Some(task) => task.await.map_err(io::Error::other),
@@ -1454,6 +1457,10 @@ async fn finish_serving(
     } else {
         Ok(())
     };
+    let platform_login_done = match platform_login {
+        Some(platform_login) => platform_login.close().await,
+        None => Ok(()),
+    };
     let disposed = runtime.shutdown().await.map_err(io::Error::other);
     // 各清理阶段已经执行完毕。合并结果时保留先发生阶段的错误。
     let result = served
@@ -1465,6 +1472,7 @@ async fn finish_serving(
         .and(audit_retention_done)
         .and(snapshot_checks_done)
         .and(snapshotted)
+        .and(platform_login_done)
         .and(disposed);
     let reason = if reattachment_incomplete {
         ReasonCode::BuiltinPersistenceUnavailable

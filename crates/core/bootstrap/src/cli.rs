@@ -23,6 +23,8 @@ mod install_plugin;
 #[cfg(any(windows, target_os = "linux", target_os = "macos", test))]
 #[path = "cli/launcher_credentials.rs"]
 mod launcher_credentials;
+#[path = "cli/platform_login.rs"]
+mod platform_login;
 #[path = "cli/platform_stop.rs"]
 mod platform_stop;
 #[path = "cli/plugin_state_init.rs"]
@@ -33,6 +35,8 @@ mod plugin_trust;
 mod product_releases;
 #[path = "cli/resident.rs"]
 mod resident;
+#[path = "../../../../clients/agent-client-sdk/rust/src/resident/data_dir.rs"]
+mod resident_data_dir;
 #[path = "cli/revoke_plugin.rs"]
 mod revoke_plugin;
 #[path = "cli/sdk_serve.rs"]
@@ -790,22 +794,12 @@ fn run_main(
     version: Option<&str>,
     feature_flags: Option<FeatureFlagStartupFactory>,
 ) -> ExitCode {
-    let mut args = args.collect::<Vec<_>>().into_iter().peekable();
-    if args
-        .peek()
-        .is_some_and(|arg| arg == "--prepare-update-task")
-    {
-        args.next();
-        return ExitCode::from(product_releases::prepare_task(args));
+    let args: Vec<_> = args.collect();
+    if let Some(code) = prepare_update_task(&args) {
+        return ExitCode::from(code);
     }
-    // 命令框架按文本解析参数；`serve` 的路径可以不是合法 UTF-8，这时沿用按原始参数解析的旧入口。
-    let representable = args.peek().is_none_or(|first| first != "serve")
-        || args.clone().into_iter().all(|arg| arg.to_str().is_some());
-    if let Some(version) = version
-        && representable
-        && args.peek().is_some_and(|first| !is_legacy_startup(first))
-    {
-        return match crate::runtime::run(Box::pin(command_host::run(args.collect(), version))) {
+    if let Some(version) = command_version(&args, version) {
+        return match crate::runtime::run(Box::pin(command_host::run(args, version))) {
             Ok(code) => ExitCode::from(code),
             Err(error) => {
                 eprintln!("CodeAgent command error: {error}");
@@ -813,7 +807,7 @@ fn run_main(
             }
         };
     }
-    let result = crate::runtime::run(run(args, feature_flags));
+    let result = crate::runtime::run(run(args.into_iter(), feature_flags));
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
@@ -821,6 +815,38 @@ fn run_main(
             ExitCode::FAILURE
         }
     }
+}
+
+/// Dispatch product arguments on the caller's runtime.
+pub(crate) async fn dispatch(
+    args: impl IntoIterator<Item = OsString>,
+    version: &str,
+) -> io::Result<u8> {
+    let args: Vec<_> = args.into_iter().collect();
+    if let Some(code) = prepare_update_task(&args) {
+        return Ok(code);
+    }
+    if let Some(version) = command_version(&args, Some(version)) {
+        return command_host::run(args, version).await;
+    }
+    run(args.into_iter(), None).await.map(|()| 0)
+}
+
+fn prepare_update_task(args: &[OsString]) -> Option<u8> {
+    let (first, rest) = args.split_first()?;
+    (first == "--prepare-update-task").then(|| product_releases::prepare_task(rest.iter().cloned()))
+}
+
+fn command_version<'a>(args: &[OsString], version: Option<&'a str>) -> Option<&'a str> {
+    let version = version?;
+    let first = args.first()?;
+    // The command framework parses text. Keep the raw serve entry for non-UTF-8 paths.
+    if is_legacy_startup(first)
+        || (first == "serve" && args.iter().any(|arg| arg.to_str().is_none()))
+    {
+        return None;
+    }
+    Some(version)
 }
 
 fn is_legacy_startup(first: &std::ffi::OsStr) -> bool {

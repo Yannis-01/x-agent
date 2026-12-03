@@ -14,9 +14,26 @@
 
 [ "dependencies" ]
 
+[ "dependencies"."cmdline-contracts" ]
+"path" = "../../../contracts/cmdline-contracts"
+
+[ "dependencies"."agent-local-credentials" ]
+"path" = "../../../../common/local-credentials"
+
+[ "dependencies"."ring" ]
+"version" = "0.17"
+
+[ "dependencies"."tempfile" ]
+"version" = "3"
+
+[ "dependencies"."url" ]
+"version" = "2"
+
 [ "dependencies"."core-contracts" ]
 "workspace" = true
 
+[ "dependencies"."configuration-and-feature-flags-contracts" ]
+"workspace" = true
 
 [ "dependencies"."getrandom" ]
 "version" = "0.4"
@@ -42,7 +59,7 @@
 
 [ "dependencies"."tokio" ]
 "version" = "1"
-"features" = ["sync"]
+"features" = ["macros", "rt", "sync", "time"]
 
 [ "dependencies"."zeroize" ]
 "version" = "1"
@@ -50,13 +67,14 @@
 [ "dependencies"."cordis-plugin-sdk" ]
 "workspace" = true
 
+[ "target"."cfg(windows)"."dependencies"."windows-sys" ]
+"version" = "0.61"
+"features" = ["Win32_Storage_FileSystem"]
+
 [ "dev-dependencies" ]
 
 [ "dev-dependencies"."codeagent-plugin-session-management" ]
 "path" = "../../context-management/session-management"
-
-[ "dev-dependencies"."tempfile" ]
-"version" = "3"
 
 [ "dev-dependencies"."tokio" ]
 "version" = "1"

@@ -2,9 +2,11 @@
 
 use super::{
     LocalService, PersistenceService, ReasonCode, StatusFile, backup_scheduler, backup_status,
-    builtin_runtime::BuiltinRuntime, critical_services, edge_plugin, hot_profile, lock_data_dir,
-    maintenance_notice, operator_maintenance, plugin_admin_recovery, rate_limit, report_status,
-    runtime_plugins,
+    builtin_runtime::BuiltinRuntime,
+    critical_services, edge_plugin, hot_profile, lock_data_dir, maintenance_notice,
+    operator_maintenance,
+    platform_login::{PlatformLoginExtension, mount_platform_login, take_extension},
+    plugin_admin_recovery, rate_limit, report_status, runtime_plugins,
 };
 use crate::{
     ServerState,
@@ -29,8 +31,9 @@ use codeagent_plugin_sdk_integration::sse_event_bus::{
 use codeagent_plugin_session_management::storage::{
     EventBacklogConfig, SqliteEventBacklog, SqliteStore, StorageError,
 };
-use configuration_and_feature_flags_contracts::services::{
-    SettingsProvider, feature_flags::FeatureFlagProvider,
+use configuration_and_feature_flags_contracts::{
+    config::PlatformLoginMode,
+    services::{SettingsProvider, feature_flags::FeatureFlagProvider},
 };
 use cordis_rs::{FiberState, Service};
 use core_contracts::PluginId;
@@ -81,6 +84,28 @@ struct StartupBackup {
     database_path: std::path::PathBuf,
     backup_directory: std::path::PathBuf,
     backup_profile: codeagent_plugin_configuration_and_feature_flags::Backup,
+}
+
+struct StartupLogin<'a> {
+    profile: &'a Profile,
+    extension: PlatformLoginExtension,
+}
+
+impl StartupLogin<'_> {
+    async fn mount(self, service: &mut LocalService) -> io::Result<()> {
+        let mount = mount_platform_login(
+            &service.runtime.context(),
+            &service.data_dir,
+            service.instance_lock.clone(),
+            &self.profile.security.platform_login,
+            Duration::from_secs(self.profile.runtime.health_probe_deadline_seconds),
+            self.extension,
+            None,
+        )
+        .await?;
+        service.platform_login = Some(mount);
+        Ok(())
+    }
 }
 
 impl LocalService {
@@ -263,6 +288,7 @@ impl LocalService {
         prepare_runtime: impl AsyncFnOnce(&mut Self) -> io::Result<()>,
         prepare_credentials: impl FnOnce(&Self) -> io::Result<()>,
     ) -> io::Result<Self> {
+        let login_extension = take_extension();
         Self::validate_startup_access(data_dir, addr, bearer, profile)?;
 
         let data_dir = std::path::absolute(data_dir)?;
@@ -520,6 +546,7 @@ impl LocalService {
                     data_dir: service_data_dir,
                     http,
                     instance_lock,
+                    platform_login: None,
                     runtime,
                     sdk_ready: false,
                     resident_sdk: false,
@@ -564,6 +591,10 @@ impl LocalService {
                             database_path,
                             backup_directory,
                             backup_profile,
+                        },
+                        StartupLogin {
+                            profile,
+                            extension: login_extension,
                         },
                     )
                     .await
@@ -611,6 +642,7 @@ impl LocalService {
             backup_directory,
             backup_profile,
         }: StartupBackup,
+        login: StartupLogin<'_>,
     ) -> io::Result<Self> {
         let mut service = self;
         let maintenance = service.maintenance;
@@ -634,6 +666,29 @@ impl LocalService {
         {
             service.abort_startup(ReasonCode::RuntimeUnavailable).await;
             return Err(error);
+        }
+        let login_required =
+            login.profile.security.platform_login.mode == PlatformLoginMode::Required;
+        let mut login = Some(login);
+        if login_required && !service.maintenance {
+            // Runtime preparation can force recovery-only startup. Only writable
+            // startup requires a provider, and the launcher publishes after it is ready.
+            let ready = async {
+                service
+                    .verify_startup_recovery(&backup_directory, recovered)
+                    .await?;
+                if !service.maintenance
+                    && let Some(login) = login.take()
+                {
+                    login.mount(&mut service).await?;
+                }
+                Ok(())
+            }
+            .await;
+            if let Err(error) = ready {
+                service.abort_startup(ReasonCode::RuntimeUnavailable).await;
+                return Err(error);
+            }
         }
         if let Err(error) = prepare_credentials(&service) {
             // 凭据失败仍持有实例锁，发布失败时保留上次成功启动时间。
@@ -669,6 +724,9 @@ impl LocalService {
                 ));
             }
             let retired = async {
+                if let Some(login) = service.platform_login.take() {
+                    login.close().await?;
+                }
                 runtime_plugins::retire(&mut service.runtime).await?;
                 critical_services::retire_execution_services(
                     &mut service.runtime,
@@ -686,6 +744,13 @@ impl LocalService {
                 service.abort_startup(ReasonCode::RuntimeUnavailable).await;
                 return Err(error);
             }
+        }
+        if !service.maintenance
+            && let Some(login) = login
+            && let Err(error) = login.mount(&mut service).await
+        {
+            service.abort_startup(ReasonCode::RuntimeUnavailable).await;
+            return Err(error);
         }
         if let Err(error) = service.activate_prepared_runtime(prepared_artifact).await {
             service.abort_startup(ReasonCode::RuntimeUnavailable).await;

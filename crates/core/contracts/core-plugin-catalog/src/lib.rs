@@ -129,20 +129,6 @@ pub const BUILTIN_PLUGINS: &[LogicalPluginDescriptor] = &[
         delivered: true,
     },
     LogicalPluginDescriptor {
-        plugin_id: "permission",
-        domain: "agent-permissions-and-security",
-        directory: "crates/core/plugins/agent-permissions-and-security/permission",
-        crate_name: Some("codeagent_plugin_permission"),
-        delivered: true,
-    },
-    LogicalPluginDescriptor {
-        plugin_id: "permission_approval",
-        domain: "agent-permissions-and-security",
-        directory: "crates/core/plugins/agent-permissions-and-security/permission-approval",
-        crate_name: Some("codeagent_plugin_permission_approval"),
-        delivered: true,
-    },
-    LogicalPluginDescriptor {
         plugin_id: "configuration_and_feature_flags",
         domain: "infrastructure",
         directory: "crates/core/plugins/infrastructure/configuration-and-feature-flags",
@@ -266,6 +252,20 @@ pub const BUILTIN_PLUGINS: &[LogicalPluginDescriptor] = &[
         domain: "infrastructure",
         directory: "crates/core/plugins/infrastructure/local-subprocess-executor",
         crate_name: Some("codeagent_plugin_local_subprocess_executor"),
+        delivered: true,
+    },
+    LogicalPluginDescriptor {
+        plugin_id: "permission",
+        domain: "agent-permissions-and-security",
+        directory: "crates/core/plugins/agent-permissions-and-security/permission",
+        crate_name: Some("codeagent_plugin_permission"),
+        delivered: true,
+    },
+    LogicalPluginDescriptor {
+        plugin_id: "permission_approval",
+        domain: "agent-permissions-and-security",
+        directory: "crates/core/plugins/agent-permissions-and-security/permission-approval",
+        crate_name: Some("codeagent_plugin_permission_approval"),
         delivered: true,
     },
     LogicalPluginDescriptor {

@@ -47,6 +47,18 @@ fn sdv_product_cli_process() {
     }
     assert!(!help.contains("sessions"));
     assert!(help.contains("serve"));
+    for command in [
+        "platform-login login",
+        "platform-login status",
+        "platform-login logout",
+    ] {
+        assert!(help.contains(command), "{help}");
+    }
+
+    let output = invoke(&["platform-login", "--help"]);
+    assert_eq!(output.status.code(), Some(0));
+    let help = String::from_utf8_lossy(&output.stdout);
+    assert!(help.contains("--data-dir"), "{help}");
 
     let output = invoke(&["serve", "--help"]);
     assert!(output.status.success());
@@ -186,4 +198,115 @@ fn sdv_product_cli_process() {
         .unwrap();
     assert!(output.status.success());
     assert!(String::from_utf8_lossy(&output.stdout).contains("--data-dir <path>"));
+
+    let output = invoke(&["--output-format", "json", "platform-login", "status"]);
+    assert_eq!(output.status.code(), Some(1));
+    let error: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(error["error"]["code"], "cli.invalid_arguments");
+    assert_eq!(error["error"]["message"], "--data-dir requires a path");
+
+    // The legacy service entry leaves product commands to the product binary.
+    let output = Command::new(env!("CARGO_BIN_EXE_codeagent-server"))
+        .args(["--output-format=json", "auth", "status"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).starts_with("CodeAgent service error:"));
+}
+
+/// SDV for the canonical and compatibility paths for offline authentication.
+///
+/// # Brief
+/// Query a fresh data directory through both registered command paths.
+#[test]
+fn sdv_auth_status_preserves_both_command_ids() {
+    let data = tempfile::tempdir().unwrap();
+    for (group, id) in [
+        ("auth", "auth.status"),
+        ("platform-login", "platform-login.status"),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_codeagent-core"))
+            .args(["--output-format", "json", group, "status", "--data-dir"])
+            .arg(data.path())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap(),
+            serde_json::json!({
+                "ok": true,
+                "command_id": id,
+                "data": {"provider_available": false, "session": null}
+            })
+        );
+    }
+    let output = Command::new(env!("CARGO_BIN_EXE_codeagent-core"))
+        .args(["auth", "status", "--data-dir"])
+        .arg(data.path())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "No platform session. Login provider unavailable.\n"
+    );
+}
+
+/// SDV for the bare product login command and its resident data directory.
+///
+/// # Brief
+/// Isolate the child's normal per-user data source, run `codeagent-core auth login`,
+/// and verify the lock is the one the resident and the auth command share.
+#[test]
+fn sdv_codeagent_core_auth_uses_the_default_resident_data_directory() {
+    let root = tempfile::tempdir().unwrap();
+    #[cfg(target_os = "macos")]
+    let (user_root, resident) = (
+        "HOME",
+        root.path()
+            .join("Library/Application Support/codeagent/resident"),
+    );
+    #[cfg(windows)]
+    let (user_root, resident) = ("LOCALAPPDATA", root.path().join("codeagent/resident"));
+    #[cfg(not(any(target_os = "macos", windows)))]
+    let (user_root, resident) = ("XDG_DATA_HOME", root.path().join("codeagent/resident"));
+    let invoke = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_codeagent-core"))
+            .env(user_root, root.path())
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let login = invoke(&["auth", "login"]);
+    assert_eq!(login.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&login.stderr).contains("login provider unavailable"));
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(resident.join("service.lock"))
+        .unwrap();
+    file.try_lock().unwrap();
+    let status = invoke(&["auth", "status"]);
+    assert_eq!(status.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&status.stderr).contains("data directory is already in use"));
+
+    let legacy = invoke(&["platform-login", "status"]);
+    assert_eq!(legacy.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&legacy.stderr).contains("--data-dir requires a path"));
+    drop(file);
+
+    let logout = invoke(&["--output-format=json", "auth", "logout"]);
+    assert!(logout.status.success());
+    let value: serde_json::Value = serde_json::from_slice(&logout.stdout).unwrap();
+    assert_eq!(value["command_id"], "auth.logout");
+    assert_eq!(value["data"]["had_session"], false);
 }
