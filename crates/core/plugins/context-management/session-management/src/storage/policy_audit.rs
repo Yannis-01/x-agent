@@ -1,7 +1,7 @@
 //! 自动授权决定的脱敏审计。审计去重不会缓存授权结果。
 
 use crate::storage::{SqliteStore, StorageError, StorageResult};
-pub use core_contracts::{AutomaticPolicyDecision, PolicyEvaluationAudit};
+pub use authorization_and_approval_contracts::{AutomaticPolicyDecision, PolicyEvaluationAudit};
 use rusqlite::params;
 use sha2::{Digest, Sha256};
 

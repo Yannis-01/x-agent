@@ -8,7 +8,7 @@ use crate::{InstalledPluginInventory, ServerState};
 use codeagent_plugin_agent_runtime::v1::agent_loop::CheckpointSealKey;
 use codeagent_plugin_configuration_and_feature_flags::{Runtime, Transport};
 use codeagent_plugin_session_management::storage::{SessionDeletionFence, SqliteStore};
-use core_services::AuthenticatedUserProfilePublisher;
+use identity_and_credentials_contracts::services::AuthenticatedUserProfilePublisher;
 use std::{
     fs::{self, File, OpenOptions},
     io,
@@ -101,7 +101,7 @@ pub struct LocalService {
     state: ServerState,
     snapshot_wake: Arc<tokio::sync::Notify>,
     data_dir: PathBuf,
-    http: Arc<core_services::http_server::HttpServerService>,
+    http: Arc<core_runtime_services::http_server::HttpServerService>,
     // 外部持久化任务可克隆此租约，避免服务 Future 结束后与下一实例并发写入。
     instance_lock: Arc<File>,
     platform_login: Option<platform_login::PlatformLoginMount>,
@@ -162,7 +162,7 @@ impl LocalService {
     }
 
     /// Obtain the filesystem service for trusted, already authorized callers.
-    pub fn file_system(&self) -> Option<core_services::base::FileSystemService> {
+    pub fn file_system(&self) -> Option<fs_contracts::services::FileSystemService> {
         self.state.file_system.clone()
     }
 

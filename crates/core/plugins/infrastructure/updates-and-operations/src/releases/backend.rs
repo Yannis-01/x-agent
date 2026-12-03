@@ -1,6 +1,4 @@
 use super::ReleaseQueryConfig;
-use core_contracts::identity::AuthenticatedUserProfile;
-use core_contracts::updates::{ReleasePackage, UpdateError};
 use http_body_util::{BodyExt, Empty, LengthLimitError, Limited};
 use hyper::{
     Request, Response, StatusCode,
@@ -12,8 +10,10 @@ use hyper_util::{
     client::legacy::{Client, connect::HttpConnector},
     rt::TokioExecutor,
 };
+use identity_and_credentials_contracts::identity::AuthenticatedUserProfile;
 use serde::{Deserialize, de::DeserializeOwned};
 use std::{io, time::Duration};
+use updates_and_operations_contracts::updates::{ReleasePackage, UpdateError};
 use url::{Host, Url};
 
 mod tls;

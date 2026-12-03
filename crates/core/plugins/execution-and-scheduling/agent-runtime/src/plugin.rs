@@ -2,8 +2,8 @@
 pub use crate::v1::plugin::{Activation, Factory};
 
 use crate::{AgentRuntime, SharedModel};
+use agent_runtime_contracts::execution_and_scheduling::ShutdownMode;
 use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, Service};
-use core_contracts::execution_and_scheduling::ShutdownMode;
 use std::{convert::Infallible, io, sync::Arc};
 
 impl Service for AgentRuntime {

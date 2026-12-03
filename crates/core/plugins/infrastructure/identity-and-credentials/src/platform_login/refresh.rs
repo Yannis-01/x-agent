@@ -5,10 +5,10 @@ use super::{
     validate_verified,
 };
 use cordis_plugin_sdk::ServiceLease;
-use core_contracts::platform_login::{
+use identity_and_credentials_contracts::platform_login::{
     LoginError, LoginProviderManifest, LoginScope, LoginSession, RefreshReason, VerifiedLogin,
 };
-use core_services::LoginProviderService;
+use identity_and_credentials_contracts::services::LoginProviderService;
 use tokio::sync::watch;
 
 pub(super) type RefreshKey = (LoginScope, u64, u64);

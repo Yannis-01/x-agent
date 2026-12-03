@@ -2,9 +2,9 @@
 
 use super::*;
 
-pub use core_contracts::LinkedApprovalState;
+pub use authorization_and_approval_contracts::LinkedApprovalState;
 
-pub use core_contracts::ReadyApproval;
+pub use authorization_and_approval_contracts::ReadyApproval;
 
 pub struct StoredApprovalBinding {
     pub approval_id: String,

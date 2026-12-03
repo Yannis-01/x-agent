@@ -1,13 +1,13 @@
 //! 面向启动监督器的 Worker 握手与启动探测状态。
 
 use super::*;
-use core_contracts::config::ConfigSnapshot;
+use configuration_and_feature_flags_contracts::config::ConfigSnapshot;
 use futures_util::FutureExt;
 use std::{future::pending, panic::AssertUnwindSafe};
 
 pub(super) const MAX_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
-pub use core_services::worker_host::{WorkerCandidateProfile, WorkerReadiness};
+pub use core_runtime_services::worker_host::{WorkerCandidateProfile, WorkerReadiness};
 
 pub(super) struct StartupProbe {
     pub(super) timeout: Duration,

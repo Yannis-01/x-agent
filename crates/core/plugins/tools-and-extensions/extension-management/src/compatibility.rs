@@ -1,1 +1,3 @@
-pub use core_contracts::plugin_management::{HostCompatibility, HostCompatibilityError};
+pub use plugin_framework_contracts::plugin_management::{
+    HostCompatibility, HostCompatibilityError,
+};

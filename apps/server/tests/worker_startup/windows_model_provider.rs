@@ -1,4 +1,5 @@
-use super::{http::http, *};
+use super::http::http;
+use super::*;
 use tokio::sync::oneshot;
 
 #[path = "windows_runtime_provider.rs"]

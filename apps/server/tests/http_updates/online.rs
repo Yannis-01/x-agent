@@ -13,9 +13,6 @@ use codeagent_plugin_updates_and_operations::release_install::{
     Phase, ReleaseInstall, native_target,
 };
 use core_sdk::{Client, ClientError, UpdateStream};
-use core_wire::updates::{
-    ApplyRequest, CHECK_PATH, DownloadRequest, InstallRequest, UpdateCheck, UpdateFrame, UpdateKind,
-};
 use ed25519_dalek::{Signer, SigningKey};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -39,6 +36,9 @@ use tokio::{
     sync::Notify,
     task::JoinHandle,
     time::{sleep, timeout},
+};
+use updates_and_operations_contracts::wire::{
+    ApplyRequest, CHECK_PATH, DownloadRequest, InstallRequest, UpdateCheck, UpdateFrame, UpdateKind,
 };
 use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
 
@@ -272,7 +272,9 @@ async fn confirmed_apply_rejects_an_offer_replaced_with_a_new_build_of_the_same_
 async fn changing_authenticated_profile_requires_reconfirming_the_same_signed_build() {
     use codeagent_plugin_updates_and_operations::{OnlineUpdateConfig, ReleaseQueryConfig};
     use core_bootstrap::LocalService;
-    use core_services::{AuthenticatedUserProfile, AuthenticatedUserProfilePublisher};
+    use identity_and_credentials_contracts::services::{
+        AuthenticatedUserProfile, AuthenticatedUserProfilePublisher,
+    };
 
     let fixture = Fixture::new(VERSION, VERSION).await;
     let profile = Arc::new(AuthenticatedUserProfilePublisher::default());
@@ -1102,7 +1104,7 @@ async fn downloads_signed_archive_reports_progress_and_only_installs_its_receipt
             .capabilities()
             .features
             .iter()
-            .any(|feature| feature == core_wire::updates::FEATURE)
+            .any(|feature| feature == updates_and_operations_contracts::wire::FEATURE)
     );
     let check = client.check_update().await.unwrap();
     let update = check.update.unwrap();

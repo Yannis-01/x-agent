@@ -1,8 +1,9 @@
 use super::BuiltinRuntime;
 use codeagent_plugin_fs::{FileSystemConfig, FileSystemPlugin};
+use configuration_and_feature_flags_contracts::Profile;
 use cordis_rs::Service;
-use core_contracts::{PluginId, config::Profile};
-use core_services::base::FileSystemService;
+use core_contracts::PluginId;
+use fs_contracts::services::FileSystemService;
 use std::io;
 
 pub(super) async fn mount(

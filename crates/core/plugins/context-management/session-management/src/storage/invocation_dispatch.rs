@@ -15,7 +15,9 @@ pub use reconcile::ReconciliationCandidate;
 pub use targeted::ExternalInvocationTarget;
 pub(crate) use unpublished::has_unpublished_invocation_evidence;
 
-pub use core_contracts::{ExternalInvocationIntent, ExternalInvocationKind, InvocationAdmission};
+pub use agent_runtime_contracts::{
+    ExternalInvocationIntent, ExternalInvocationKind, InvocationAdmission,
+};
 
 impl SqliteStore {
     /// 精确重试只能读取原调用已提交的结果引用。

@@ -1,8 +1,9 @@
 //! 从宿主公开接口验证 Cordis 模型注入、上下文传递、会话隔离和退出。
 
+use agent_runtime_contracts::execution_and_scheduling::*;
+use agent_runtime_contracts::services::execution_and_scheduling::*;
 use core_bootstrap::LocalService;
-use core_contracts::{CancellationToken, KernelMessage, execution_and_scheduling::*};
-use core_services::execution_and_scheduling::*;
+use core_contracts::{CancellationToken, KernelMessage};
 
 /// 只接受测试预期的消息序列，会话历史缺失、串线或重复提交都会使断言失败。
 struct RememberName;

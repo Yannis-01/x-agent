@@ -1,5 +1,7 @@
+use agent_runtime_contracts::services::{
+    PrimaryStorageService, PrimaryWatchService, PrimaryWatchSettings,
+};
 use cordis_plugin_sdk::{GenerationCancellation, InjectSpec, Plugin, PluginRunContext, Service};
-use core_services::base::{PrimaryStorageService, PrimaryWatchService, PrimaryWatchSettings};
 use futures_util::FutureExt;
 use std::{convert::Infallible, io, sync::Arc, time::Duration};
 use tokio::{

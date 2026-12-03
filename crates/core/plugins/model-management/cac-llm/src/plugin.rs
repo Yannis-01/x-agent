@@ -1,8 +1,9 @@
 //! 发布 LlmRuntime，并在插件退役时收回模型注册表。
 
 use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, ResourceError};
-use core_contracts::{KernelModelProvider, ModelAdapter, ModelProviderInfo, ModelRef};
-use core_services::base::{LlmRuntime, ModelProviderService};
+use core_contracts::ModelRef;
+use core_contracts::{KernelModelProvider, ModelAdapter, ModelProviderInfo};
+use model_access_contracts::services::{LlmRuntime, ModelProviderService};
 use std::{collections::BTreeMap, convert::Infallible, io, marker::PhantomData, sync::Arc};
 
 const PLUGIN_NAME: &str = "cac-llm";

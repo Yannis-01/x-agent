@@ -13,8 +13,10 @@ async fn one_settings_plugin_serves_two_workspaces_and_retires_all_published_por
         SettingsPlugin,
         settings::{SettingsEngine, SettingsPaths, WorkspaceBinding, catalog::SchemaKind},
     };
-    use core_contracts::settings::*;
-    use core_services::base::{ConfigSchemaRegistry, SettingsProvider, SettingsWriter};
+    use configuration_and_feature_flags_contracts::services::{
+        ConfigSchemaRegistry, SettingsProvider, SettingsWriter,
+    };
+    use configuration_and_feature_flags_contracts::settings::*;
     let tmp = tempfile::tempdir().unwrap();
     let engine = Arc::new(SettingsEngine::new(SettingsPaths {
         home_dir: tmp.path().into(),
@@ -144,7 +146,7 @@ async fn observes_the_original_profile_publication_until_retirement() {
 
 #[tokio::test]
 async fn publication_identity_is_bound_to_the_actual_channel_not_its_snapshot() {
-    use core_services::base::ProfileView;
+    use configuration_and_feature_flags_contracts::services::ProfileView;
     let mut manager = ConfigManager::new();
     let original = manager.current();
     let publication = PublishedProfile::new(original.clone());

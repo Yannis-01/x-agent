@@ -7,7 +7,9 @@ use crate::{
 };
 use std::{sync::Arc, time::SystemTime};
 
-pub use core_contracts::config::{ConfigChange, ConfigSnapshot, ConfigSource, SCHEMA_VERSION};
+pub use configuration_and_feature_flags_contracts::config::{
+    ConfigChange, ConfigSnapshot, ConfigSource, SCHEMA_VERSION,
+};
 
 /// 已通过校验、尚未发布的快照。应用层可据此准备对应的运行时更新。
 pub struct ConfigProposal {

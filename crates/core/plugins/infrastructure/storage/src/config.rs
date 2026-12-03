@@ -1,6 +1,6 @@
-use core_contracts::storage::StorageError;
 use serde::Deserialize;
 use std::time::{Duration, Instant};
+use storage_contracts::storage::StorageError;
 
 const MIB: usize = 1024 * 1024;
 

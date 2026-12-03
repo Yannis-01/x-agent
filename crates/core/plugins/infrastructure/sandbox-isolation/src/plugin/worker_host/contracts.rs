@@ -3,9 +3,9 @@ use crate::worker_host::{
     remote::ReadOnlyRemote as TransportRemote,
     rpc::{LocalWorkerHost, WorkerHostObservation as HostObservation},
 };
+use configuration_and_feature_flags_contracts::services::ProfileView;
 use core_contracts::runtime_health::RuntimeHealthReport;
-use core_services::base::ProfileView;
-use core_services::worker_host::*;
+use core_runtime_services::worker_host::*;
 use external_wire::worker as wire;
 use futures_util::future::BoxFuture;
 use std::{sync::Arc, time::Duration};

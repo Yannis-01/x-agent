@@ -17,7 +17,7 @@ pub use renewal::{
     ApprovalRenewalCandidate, ApprovalRenewalCommand, ApprovalRenewalPage, ApprovalRenewalReceipt,
 };
 
-pub use core_contracts::StoredApprovalCheckpoint;
+pub use authorization_and_approval_contracts::StoredApprovalCheckpoint;
 
 impl SqliteStore {
     pub fn commit_approval_checkpoint(

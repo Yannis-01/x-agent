@@ -25,7 +25,7 @@
 "path" = "../plugins/interfaces-and-services/cli-flag-commands"
 
 [ "dependencies"."core-wire" ]
-"path" = "../wire/core-wire"
+"workspace" = true
 
 [ "dependencies"."codeagent-plugin-updates-and-operations" ]
 "path" = "../plugins/infrastructure/updates-and-operations"
@@ -48,8 +48,6 @@
 [ "dependencies"."codeagent-plugin-sdk-integration" ]
 "path" = "../plugins/interfaces-and-services/sdk-integration"
 
-[ "dependencies"."core-services" ]
-"path" = "../contracts/core-services"
 
 [ "dependencies"."codeagent-plugin-agent-runtime" ]
 "path" = "../plugins/execution-and-scheduling/agent-runtime"
@@ -67,7 +65,7 @@
 "workspace" = true
 
 [ "dependencies"."core-contracts" ]
-"path" = "../contracts/core-contracts"
+"workspace" = true
 
 [ "dependencies"."codeagent-plugin-sandbox-isolation" ]
 "path" = "../plugins/infrastructure/sandbox-isolation"
@@ -281,3 +279,48 @@ version = "0.17"
 
 [ "dev-dependencies"."wat" ]
 "version" = "1"
+
+[ "dependencies"."updates-and-operations-contracts" ]
+"workspace" = true
+
+[ "dependencies"."core-runtime-services" ]
+"path" = "../contracts/core-runtime-services"
+
+[ "dependencies"."debug-sessions-contracts" ]
+"path" = "../contracts/debug-sessions-contracts"
+
+[ "dependencies"."agent-runtime-contracts" ]
+"workspace" = true
+
+[ "dependencies"."authorization-and-approval-contracts" ]
+"workspace" = true
+
+[ "dependencies"."background-jobs-contracts" ]
+"workspace" = true
+
+[ "dependencies"."configuration-and-feature-flags-contracts" ]
+"workspace" = true
+
+[ "dependencies"."fs-contracts" ]
+"workspace" = true
+
+[ "dependencies"."identity-and-credentials-contracts" ]
+"workspace" = true
+
+[ "dependencies"."model-access-contracts" ]
+"workspace" = true
+
+[ "dependencies"."model-selection-contracts" ]
+"workspace" = true
+
+[ "dependencies"."observability-service-contracts" ]
+"workspace" = true
+
+[ "dependencies"."sdk-integration-contracts" ]
+"workspace" = true
+
+[ "dependencies"."session-management-contracts" ]
+"workspace" = true
+
+[ "dependencies"."tool-execution-contracts" ]
+"workspace" = true

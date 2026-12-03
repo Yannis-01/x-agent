@@ -1,9 +1,9 @@
 //! One authenticated snapshot is the sole durable commit point.
 
-use core_contracts::platform_login::{
+use identity_and_credentials_contracts::platform_login::{
     LoginError, LoginScope, LoginSecret, LoginSession, PlatformLoginStorageKey,
 };
-use core_services::PlatformAccountSnapshot;
+use identity_and_credentials_contracts::services::PlatformAccountSnapshot;
 use ring::aead::{AES_256_GCM, Aad, BoundKey, Nonce, NonceSequence, OpeningKey, SealingKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};

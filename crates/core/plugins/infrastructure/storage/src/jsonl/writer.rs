@@ -5,8 +5,8 @@ use std::{
     time::Duration,
 };
 
-use core_contracts::storage::{JsonlRepairReport, StorageError, StorageStage};
 use serde_json::Value;
+use storage_contracts::storage::{JsonlRepairReport, StorageError, StorageStage};
 use tokio::sync::{mpsc, oneshot, watch};
 
 use super::{reader, recovery};
@@ -111,6 +111,11 @@ impl Writer {
         }))?;
         dispatch.appends.push(completed);
         Ok(receiver)
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_closing(&self) -> bool {
+        lock(&self.dispatch).closing
     }
 
     pub(super) fn read(

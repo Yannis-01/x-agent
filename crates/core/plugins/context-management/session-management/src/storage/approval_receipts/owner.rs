@@ -3,7 +3,7 @@
 use super::*;
 use serde::Deserialize;
 
-pub use core_contracts::PendingRuntimeApproval as StoredPendingApproval;
+pub use authorization_and_approval_contracts::PendingRuntimeApproval as StoredPendingApproval;
 
 #[derive(Deserialize)]
 struct Overview {

@@ -1,8 +1,8 @@
-use core_contracts::storage::*;
 use rusqlite::{
     Connection, OptionalExtension, params_from_iter,
     types::{Value, ValueRef},
 };
+use storage_contracts::storage::*;
 
 use super::{db_error, invalid};
 

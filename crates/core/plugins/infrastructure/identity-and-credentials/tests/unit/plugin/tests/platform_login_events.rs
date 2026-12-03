@@ -1,6 +1,7 @@
 use super::*;
 use cordis_plugin_sdk::{EventNamespace, FiberHandle, Runtime, sdk::FunctionPlugin};
 use std::io;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::sync::Notify;

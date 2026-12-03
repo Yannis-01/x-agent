@@ -1,8 +1,12 @@
 //! Separate Cordis fiber for the login provider chosen by the trusted host.
 
 use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, Service};
-use core_contracts::platform_login::{LOGIN_PROVIDER_API_MAJOR, LoginProviderReadiness};
-use core_services::{LoginProvider, LoginProviderService, PlatformLoginService};
+use identity_and_credentials_contracts::platform_login::{
+    LOGIN_PROVIDER_API_MAJOR, LoginProviderReadiness,
+};
+use identity_and_credentials_contracts::services::{
+    LoginProvider, LoginProviderService, PlatformLoginService,
+};
 use std::{sync::Arc, time::Duration};
 
 /// Inputs for one provider generation.

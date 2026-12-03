@@ -5,7 +5,7 @@ use codeagent_plugin_extension_management::{
     PluginLoad, PluginPackagePin, RuntimeBreakerState, RuntimeHealthReport, RuntimeHealthState,
 };
 use codeagent_plugin_sandbox_isolation::executor::{RunningWorker, WorkerProcessObservation};
-use core_services::worker_host::{
+use core_runtime_services::worker_host::{
     ReadOnlyRemote, WorkerFault, WorkerHostObservation, WorkerReadiness,
 };
 use serde::Serialize;

@@ -1,18 +1,18 @@
 //! Stable Cordis facade for host-composed platform login.
 
-use super::PlatformLoginCommandBinding;
+use super::{PlatformLoginCommandBinding, platform_login_binding::PlatformLoginBinding};
 use crate::platform_login::PlatformLoginCoordinator;
+use configuration_and_feature_flags_contracts::config::PlatformLoginProfile;
 use cordis_plugin_sdk::{Plugin, PluginRunContext, Service, ServiceLease};
-use core_contracts::config::PlatformLoginProfile;
-use core_contracts::platform_login::{LoginError, PlatformLoginStorageKey};
-use core_services::{LoginProviderService, PlatformLoginService};
+use identity_and_credentials_contracts::platform_login::{LoginError, PlatformLoginStorageKey};
+use identity_and_credentials_contracts::services::{LoginProviderService, PlatformLoginService};
 use std::{
     convert::Infallible,
     fs::File,
     future::Future,
     io,
     path::PathBuf,
-    sync::{Arc, OnceLock, Weak},
+    sync::{Arc, Weak},
 };
 
 /// The one live lookup operation that Core's trusted host supplies to the facade.
@@ -21,7 +21,7 @@ pub type LoginProviderLease =
 
 /// Used by bootstrap to fence an outgoing provider before removing it.
 #[derive(Clone, Default)]
-pub struct PlatformLoginControl(Arc<OnceLock<Weak<PlatformLoginCoordinator>>>);
+pub struct PlatformLoginControl(Arc<PlatformLoginBinding<Weak<PlatformLoginCoordinator>>>);
 
 impl PlatformLoginControl {
     /// Serialize a slot change with account commits, fencing the outgoing generation on success.
@@ -32,8 +32,9 @@ impl PlatformLoginControl {
     ) -> io::Result<()> {
         let coordinator = self
             .0
-            .get()
-            .and_then(Weak::upgrade)
+            .current()
+            .map_err(io::Error::other)?
+            .upgrade()
             .ok_or_else(|| io::Error::other(LoginError::ProviderUnavailable))?;
         coordinator.change_provider(generation, change).await
     }
@@ -135,8 +136,6 @@ impl Plugin for PlatformLoginPlugin {
         config
             .control
             .0
-            .set(Arc::downgrade(&coordinator))
-            .map_err(|_| LoginError::ProviderUnavailable)?;
-        Ok(())
+            .bind(&ctx, "platform login control", Arc::downgrade(&coordinator))
     }
 }

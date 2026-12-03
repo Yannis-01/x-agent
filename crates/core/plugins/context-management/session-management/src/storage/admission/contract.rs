@@ -8,10 +8,11 @@ use crate::storage::{
     session_recovery::read_session_recovery,
     turn_state::{TurnVersion, TurnWrite},
 };
-use core_contracts::{
+use agent_runtime_contracts::{
     AdmissionVersion, TurnAdmissionError, TurnAdmissionPlan, TurnAdmissionReceipt,
-    TurnAdmissionRequest, TurnAdmissionStore, TurnAdmissionWrite, TurnState,
+    TurnAdmissionRequest, TurnAdmissionStore, TurnAdmissionWrite,
 };
+use core_contracts::TurnState;
 use rusqlite::{Connection, OptionalExtension, params};
 
 impl TurnAdmissionStore for SqliteStore {

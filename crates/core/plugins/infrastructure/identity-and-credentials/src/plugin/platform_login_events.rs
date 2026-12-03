@@ -1,14 +1,15 @@
 //! Private request/reply endpoint for the trusted one-shot CLI.
 
+use super::platform_login_binding::PlatformLoginBinding;
 use cordis_plugin_sdk::{
     CallbackError, Context, DispatchMode, Event, EventNamespace, EventRouting, FiberId, Listener,
     PluginRunContext,
 };
-use core_contracts::platform_login::{
+use identity_and_credentials_contracts::platform_login::{
     AttemptId, LoginCaller, LoginError, LoginProgress, LoginScope, LoginStatus, LogoutOutcome,
 };
-use core_services::PlatformLoginService;
-use std::sync::{Arc, OnceLock};
+use identity_and_credentials_contracts::services::PlatformLoginService;
+use std::sync::Arc;
 use tokio::sync::watch;
 
 #[cfg(test)]
@@ -42,7 +43,7 @@ pub enum PlatformLoginCommandResult {
 
 /// Retained by the trusted host while the interface plugin binds its listener.
 #[derive(Clone, Default)]
-pub struct PlatformLoginCommandBinding(Arc<OnceLock<CommandEndpoint>>);
+pub struct PlatformLoginCommandBinding(Arc<PlatformLoginBinding<CommandEndpoint>>);
 
 struct CommandEndpoint {
     namespace: EventNamespace,
@@ -52,7 +53,7 @@ struct CommandEndpoint {
 impl PlatformLoginCommandBinding {
     /// Resolve this invocation's endpoint after activating the interface plugin.
     pub fn client(&self, root: &Context) -> Result<PlatformLoginCommandClient, LoginError> {
-        let endpoint = self.0.get().ok_or(LoginError::ProviderUnavailable)?;
+        let endpoint = self.0.current()?;
         let context = root
             .with_event_namespace(endpoint.namespace)
             .map_err(|_| LoginError::ProviderUnavailable)?;
@@ -85,9 +86,11 @@ impl PlatformLoginCommandBinding {
                 },
             ))
             .map_err(|_| LoginError::ProviderUnavailable)?;
-        self.0
-            .set(CommandEndpoint { namespace, owner })
-            .map_err(|_| LoginError::ProviderUnavailable)
+        self.0.bind(
+            ctx,
+            "platform login command",
+            CommandEndpoint { namespace, owner },
+        )
     }
 }
 

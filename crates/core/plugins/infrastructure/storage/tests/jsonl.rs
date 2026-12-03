@@ -1,6 +1,6 @@
 use codeagent_plugin_storage::{LocalJsonlBackend, StorageConfig};
-use core_contracts::storage::{JsonlBackend, StorageError};
 use serde_json::json;
+use storage_contracts::storage::{JsonlBackend, StorageError};
 
 fn log() -> LocalJsonlBackend {
     LocalJsonlBackend::new(StorageConfig {
@@ -156,4 +156,51 @@ async fn sdv_jsonl_rejected_append_does_not_repair() {
     ));
     assert_eq!(std::fs::read(&path).unwrap(), b"1\nx\n2");
     backend.close_and_drain().await.unwrap();
+}
+
+/// 集成验收：读取端无法解析的记录在写入前被拒绝。
+#[tokio::test]
+async fn sdv_jsonl_rejects_records_the_reader_cannot_parse() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("events.jsonl");
+    let backend = log();
+    let mut deep = json!(0);
+    for _ in 0..200 {
+        deep = json!([deep]);
+    }
+    assert!(matches!(
+        backend.append_jsonl(path.clone(), deep).await,
+        Err(StorageError::Json { .. })
+    ));
+    assert!(!path.exists());
+    backend
+        .append_jsonl(path.clone(), json!({"n": 1}))
+        .await
+        .unwrap();
+    assert_eq!(backend.read_jsonl(path, 0, 10).await.unwrap().len(), 1);
+}
+
+/// 集成验收：目标是目录时不留下租约文件，目标修正后可正常追加。
+#[tokio::test]
+async fn sdv_jsonl_invalid_target_leaves_no_lease() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("events.jsonl");
+    std::fs::create_dir(&path).unwrap();
+    let backend = log();
+    assert!(matches!(
+        backend.append_jsonl(path.clone(), json!({"n": 1})).await,
+        Err(StorageError::InvalidPath(_))
+    ));
+    let mut entries: Vec<_> = std::fs::read_dir(directory.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    entries.sort();
+    assert_eq!(entries, [path.file_name().unwrap().to_owned()]);
+    std::fs::remove_dir(&path).unwrap();
+    backend
+        .append_jsonl(path.clone(), json!({"n": 2}))
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "{\"n\":2}\n");
 }

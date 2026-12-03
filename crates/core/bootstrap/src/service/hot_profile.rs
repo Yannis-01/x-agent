@@ -8,7 +8,9 @@ use codeagent_plugin_session_management::storage::{
     ProfileSnapshotCommit, ProfileSnapshotOperation, ProfileSnapshotWrite, SqliteStore,
     StorageError, StoredProfileSnapshot,
 };
-use core_contracts::config::{PlatformLoginProfile, PluginCatalog, Runtime};
+use configuration_and_feature_flags_contracts::config::{
+    PlatformLoginProfile, PluginCatalog, Runtime,
+};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,

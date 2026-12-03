@@ -1,6 +1,6 @@
 use crate::{Auth, Capability, Contract, RequestType, Response, Schema};
-use core_wire::requests::provider::ProviderTestBody;
-use core_wire::responses::provider::ProviderTestResponse200;
+use model_providers_contracts::requests::provider::ProviderTestBody;
+use model_providers_contracts::responses::provider::ProviderTestResponse200;
 
 pub const PROVIDER_TEST: Contract = Contract {
     id: "provider.test",

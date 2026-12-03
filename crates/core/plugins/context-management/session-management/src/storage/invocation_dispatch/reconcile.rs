@@ -8,7 +8,7 @@ use crate::storage::{
 };
 use rusqlite::{Transaction, params};
 
-pub use core_contracts::ReconciliationCandidate;
+pub use agent_runtime_contracts::ReconciliationCandidate;
 
 impl SqliteStore {
     /// 匹配当前运行版本与尚未确认的实际调用占位。

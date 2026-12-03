@@ -10,10 +10,9 @@ logical_plugins = ["agent_runtime"]
 source_components = ["agent-runtime", "agent-effects", "agent-loop", "agent-app", "agent-recovery"]
 
 [dependencies]
-core-contracts = { path = "../../../contracts/core-contracts" }
+core-contracts = { workspace = true }
 cordis-plugin-sdk = { workspace = true }
 
-core-services = { path = "../../../contracts/core-services" }
 getrandom = "0.4"
 hex = "0.4"
 serde_json = "1"
@@ -34,3 +33,21 @@ codeagent-plugin-authorization-and-approval = { path = "../../agent-permissions-
 tempfile = "3"
 rusqlite = "0.32"
 tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "sync", "time", "test-util"] }
+
+[ "dependencies"."core-plugin-catalog" ]
+"path" = "../../../../../crates/core/contracts/core-plugin-catalog"
+
+[ "dependencies"."agent-runtime-contracts" ]
+"workspace" = true
+
+[ "dependencies"."authorization-and-approval-contracts" ]
+"workspace" = true
+
+[ "dependencies"."observability-service-contracts" ]
+"workspace" = true
+
+[ "dependencies"."session-management-contracts" ]
+"workspace" = true
+
+[ "dependencies"."tool-execution-contracts" ]
+"workspace" = true

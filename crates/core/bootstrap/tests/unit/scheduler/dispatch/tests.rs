@@ -5,13 +5,14 @@ use crate::{
     service::builtin_runtime::BuiltinRuntime,
     turn_runner::{TurnContextPlugin, TurnContextService},
 };
-use codeagent_plugin_session_management::storage::SqliteStore;
-use cordis_rs::Service;
-use core_contracts::{
+use agent_runtime_contracts::{
     ProviderConfigBinding, ProviderTurnScope, TurnContextReadError, TurnContextReader,
     TurnContextRequest, TurnDispatchRequest, TurnExecutionContext, TurnProviderBinding,
-    TurnProviderVerificationError, TurnProviderVerifier, TurnState,
+    TurnProviderVerificationError, TurnProviderVerifier,
 };
+use codeagent_plugin_session_management::storage::SqliteStore;
+use cordis_rs::Service;
+use core_contracts::TurnState;
 use std::{
     sync::{Arc, Mutex, mpsc},
     time::Duration,

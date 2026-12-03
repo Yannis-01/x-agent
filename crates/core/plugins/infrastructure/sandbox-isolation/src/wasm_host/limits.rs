@@ -1,6 +1,6 @@
 //! 从宿主配置映射到 Wasmtime 每次调用的资源限制。
 
-use core_contracts::plugin_management::HostCompatibilityError;
+use plugin_framework_contracts::plugin_management::HostCompatibilityError;
 use std::time::{Duration, Instant};
 use thiserror::Error;
 use wasmtime::{ResourceLimiter, ResourcesRequired};

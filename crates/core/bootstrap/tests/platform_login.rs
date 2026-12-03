@@ -1,15 +1,15 @@
 //! Platform login through the public bootstrap and normal command dispatcher.
 
+use configuration_and_feature_flags_contracts::config::Profile;
 use core_bootstrap::{LocalService, TrustedCoreComposition, cli::run_with_composition};
-use core_contracts::{
-    config::Profile,
+use identity_and_credentials_contracts::{
     platform_login::{
         LoginCaller, LoginError, LoginInteraction, LoginProgress, LoginProviderCapabilities,
         LoginProviderManifest, LoginProviderReadiness, LoginScope, LoginSecret, PlatformAccount,
         PlatformAccountKey, PlatformLoginStorageKey, ProviderBegin, ProviderPoll, VerifiedLogin,
     },
+    services::{LoginFuture, LoginProvider, PlatformLoginService},
 };
-use core_services::{LoginFuture, LoginProvider};
 use std::{
     ffi::OsString,
     future::ready,
@@ -243,7 +243,7 @@ async fn open(
     .await
 }
 
-async fn complete(login: &core_services::PlatformLoginService) -> String {
+async fn complete(login: &PlatformLoginService) -> String {
     let caller = LoginCaller::new("terminal").unwrap();
     let scope = LoginScope::global();
     let LoginProgress::AwaitingUser {
@@ -849,64 +849,69 @@ async fn sdv_auth_cli_honors_persisted_provider_pin() {
     assert_eq!(std::fs::read(sealed_path).unwrap(), committed);
 }
 
-/// SDV for CLI Profile input that waits on an external writer.
+/// SDV for refusing an explicit Profile backed by a FIFO.
 /// # Brief
-/// Verify a blocked explicit Profile read leaves the instance lock available.
+/// Close a CLI with a writerless FIFO promptly and leave the data directory untouched.
 #[cfg(unix)]
 #[test]
-fn sdv_auth_cli_slow_explicit_profile_leaves_instance_lock_available() {
-    use rustix::{
-        fs::{Mode, OFlags, open},
-        io::Errno,
-    };
+fn sdv_auth_cli_rejects_fifo_profile_without_taking_the_instance_lock() {
     use std::{
-        io::Write,
+        os::unix::fs::symlink,
         process::{Command, Stdio},
         thread,
         time::Instant,
     };
 
     let directory = tempfile::tempdir().unwrap();
-    let profile = directory.path().join("slow-profile.yaml");
+    let data_dir = directory.path().join("data");
+    let fifo = directory.path().join("profile.fifo");
+    let alias = directory.path().join("profile.yaml");
     assert!(
         Command::new("mkfifo")
             .args(["-m", "600"])
-            .arg(&profile)
+            .arg(&fifo)
             .status()
             .unwrap()
             .success()
     );
-    let mut reader = fixture_cli(directory.path(), "status")
-        .env("CORE_PLATFORM_LOGIN_TEST_PROFILE", &profile)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let mut writer = loop {
-        match open(&profile, OFlags::WRONLY | OFlags::NONBLOCK, Mode::empty()) {
-            Ok(fd) => break std::fs::File::from(fd),
-            Err(Errno::NXIO) if Instant::now() < deadline => {
-                thread::sleep(Duration::from_millis(10));
-            }
-            Err(error) => {
+    symlink(&fifo, &alias).unwrap();
+    for profile in [fifo, alias] {
+        let mut reader = fixture_cli(&data_dir, "status")
+            .env("CORE_PLATFORM_LOGIN_TEST_PROFILE", profile)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while reader.try_wait().unwrap().is_none() {
+            if Instant::now() >= deadline {
                 let _ = reader.kill();
                 let _ = reader.wait();
-                panic!("explicit profile reader did not open the FIFO: {error}");
+                panic!("the CLI waited for a FIFO writer while reading its Profile");
             }
+            thread::sleep(Duration::from_millis(10));
         }
-    };
-    let competing = invoke_cli(directory.path(), "status");
-    let write = writer.write_all(b"{}\n");
-    drop(writer);
-    let profile_status = reader.wait_with_output().unwrap();
-    write.unwrap();
-    assert!(profile_status.status.success(), "{:?}", profile_status);
-    assert!(competing.status.success(), "{:?}", competing);
-    assert_eq!(
-        json_lines(&competing.stdout)[0]["command_id"],
-        "auth.status"
-    );
+        let output = reader.wait_with_output().unwrap();
+        assert_login_rejected(&output, "profile must be a regular file");
+        assert!(!data_dir.join("service.lock").exists());
+    }
+}
+
+/// SDV for loading ordinary YAML through a profile symlink.
+#[cfg(unix)]
+#[test]
+fn sdv_auth_cli_accepts_profile_symlink_to_regular_yaml() {
+    let directory = tempfile::tempdir().unwrap();
+    let profile = directory.path().join("profile.yaml");
+    let alias = directory.path().join("alias.yaml");
+    std::fs::write(&profile, "{}\n").unwrap();
+    std::os::unix::fs::symlink(&profile, &alias).unwrap();
+    let output = fixture_cli(&directory.path().join("data"), "status")
+        .env("CORE_PLATFORM_LOGIN_TEST_PROFILE", &alias)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(json_lines(&output.stdout)[0]["command_id"], "auth.status");
 }
 
 const MATCHING_LOGIN_POLICY: &str =

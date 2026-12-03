@@ -7,7 +7,7 @@ use crate::wasm_host::{
     package::{PackageBudget, restrict},
 };
 use core_contracts::CancellationToken;
-use core_contracts::plugin_management::{
+use plugin_framework_contracts::plugin_management::{
     CapabilityDecl, HostCompatibility, PermissionSet, PluginIdentity, RuntimeKind, StateMigration,
 };
 use std::{sync::Arc, time::Instant};
@@ -64,7 +64,7 @@ impl WasmHost {
     /// 仅加载已验签工件，协议与隔离配置固定，不接受来宾提供的宿主权限。
     pub fn load_verified_component(
         &self,
-        package: &dyn core_contracts::plugin_management::PackageView,
+        package: &dyn plugin_framework_contracts::plugin_management::PackageView,
         compatibility: &HostCompatibility,
         capability: &CapabilityDecl,
         profile: WasiProfile,

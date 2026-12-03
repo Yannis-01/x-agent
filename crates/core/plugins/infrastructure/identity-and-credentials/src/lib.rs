@@ -1,12 +1,14 @@
 //! 受信任本机启动器使用的设备凭据服务。
 
 use cordis_plugin_sdk::GenerationCancellation;
-pub use core_contracts::identity::{
+pub use identity_and_credentials_contracts::identity::{
     BROWSER_NONCE_TTL, CredentialError, DevicePrincipal, IssuedBrowserNonce, IssuedToken,
     MAX_TOKEN_TTL, TokenScope,
 };
-use core_contracts::identity::{DeviceCredentialStore, NewDeviceToken};
-pub use core_services::base::{DeviceCredentials, DeviceCredentialsBackend};
+use identity_and_credentials_contracts::identity::{DeviceCredentialStore, NewDeviceToken};
+pub use identity_and_credentials_contracts::services::{
+    DeviceCredentials, DeviceCredentialsBackend,
+};
 use sha2::{Digest, Sha256};
 use std::{
     fs::File,

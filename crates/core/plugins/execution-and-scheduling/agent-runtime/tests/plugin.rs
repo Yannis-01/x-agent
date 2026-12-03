@@ -1,8 +1,10 @@
 //! 通过 Cordis 的服务查询检验插件发布、退役及旧服务引用的行为。
 
+use agent_runtime_contracts::execution_and_scheduling::{
+    AgentId, AgentOptions, Prompt, RunAgentRequest,
+};
 use codeagent_plugin_agent_runtime::{Factory, PLUGIN_ID, v2::runtime::AgentRuntime};
 use cordis_plugin_sdk::{Runtime, Service};
-use core_contracts::execution_and_scheduling::{AgentId, AgentOptions, Prompt, RunAgentRequest};
 
 #[tokio::test]
 async fn activation_publishes_the_runtime_and_retirement_closes_cached_handles() {

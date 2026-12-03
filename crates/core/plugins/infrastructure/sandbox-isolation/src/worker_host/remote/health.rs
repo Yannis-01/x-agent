@@ -6,7 +6,7 @@ use crate::worker_host::rpc::WorkerRpcConfig;
 use agent_runtime_health::{
     HealthAdmissionKind, RuntimeHealth, RuntimeHealthAdmission, RuntimeHealthReport,
 };
-use core_services::base::ProfileView;
+use configuration_and_feature_flags_contracts::services::ProfileView;
 use std::{
     future::pending,
     sync::{
@@ -23,7 +23,7 @@ use tonic::Request;
 
 static MANUAL_PROBE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
-pub use core_services::worker_host::{RemoteHealthConfig, WorkerProbeState};
+pub use core_runtime_services::worker_host::{RemoteHealthConfig, WorkerProbeState};
 
 pub(super) struct RemoteHealth {
     state: Mutex<RuntimeHealth>,

@@ -1,8 +1,8 @@
 use super::jobs::CooperativeJobs;
-use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, ResourceError, Service};
-use core_services::base::{
+use background_jobs_contracts::services::{
     BackgroundLaunch, Completion, CredentialJobsBackend, CredentialJobsService,
 };
+use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, ResourceError, Service};
 use std::{convert::Infallible, io, sync::Arc};
 use tokio::sync::watch;
 struct ManagedCredentials {

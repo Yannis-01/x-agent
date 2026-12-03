@@ -6,7 +6,7 @@ use crate::storage::{
     read_pool::ReadPool,
     turn_restore::{read_restored_turn_queue, restore_turn_queue},
 };
-use core_contracts::config::{FieldChange, Profile, SCHEMA_VERSION};
+use configuration_and_feature_flags_contracts::config::{FieldChange, Profile, SCHEMA_VERSION};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use sha2::{Digest, Sha256};
 use std::path::Path;

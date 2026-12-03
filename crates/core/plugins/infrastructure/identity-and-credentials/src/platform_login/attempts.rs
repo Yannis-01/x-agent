@@ -1,7 +1,7 @@
 //! Bounded in-memory login attempts and per-attempt polling admission.
 
 use super::store::random_bytes;
-use core_contracts::platform_login::{
+use identity_and_credentials_contracts::platform_login::{
     AttemptId, LoginCaller, LoginError, LoginInteraction, LoginProgress, LoginScope, LoginSecret,
     LoginTerminal,
 };
@@ -186,14 +186,16 @@ impl Attempt {
         Ok(progress)
     }
 
-    pub fn poll(&self, id: AttemptId) -> Result<PollClaim, LoginError> {
-        match &self.phase {
+    pub fn poll(&mut self, id: AttemptId) -> Result<PollClaim, LoginError> {
+        match &mut self.phase {
             Phase::Starting(_) => Err(LoginError::AttemptUnavailable),
             Phase::Waiting(waiting) => {
                 let now = Instant::now();
-                if now < waiting.next_poll || waiting.checking.swap(true, Ordering::AcqRel) {
+                if now < waiting.next_poll || waiting.checking.load(Ordering::Acquire) {
                     return Ok(PollClaim::Local(waiting.progress(now, self.deadline, id)));
                 }
+                waiting.apply_interval(waiting.interaction.poll_interval, self.deadline)?;
+                waiting.checking.store(true, Ordering::Release);
                 Ok(PollClaim::Remote(RemotePoll {
                     checking: waiting.checking.clone(),
                     remote: waiting.remote.clone(),
@@ -244,6 +246,7 @@ impl Waiting {
             .checked_add(interval)
             .ok_or(LoginError::InvalidInput)?;
         self.next_poll = next.min(deadline);
+        self.interaction.poll_interval = interval;
         Ok(())
     }
 
@@ -284,3 +287,7 @@ fn validate_interaction(interaction: &LoginInteraction) -> Result<(), LoginError
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/platform_login/attempts.rs"]
+mod tests;

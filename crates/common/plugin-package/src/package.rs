@@ -61,7 +61,9 @@ pub struct VerifiedPluginPackage {
 }
 
 impl VerifiedPluginPackage {
-    pub fn from_view(view: &dyn core_contracts::plugin_management::PackageView) -> Option<&Self> {
+    pub fn from_view(
+        view: &dyn plugin_framework_contracts::plugin_management::PackageView,
+    ) -> Option<&Self> {
         (view as &dyn std::any::Any).downcast_ref::<Self>()
     }
 
@@ -194,7 +196,7 @@ fn sha256_hex(bytes: impl AsRef<[u8]>) -> String {
     hex::encode(Sha256::digest(bytes))
 }
 
-impl core_contracts::plugin_management::PackageView for VerifiedPluginPackage {
+impl plugin_framework_contracts::plugin_management::PackageView for VerifiedPluginPackage {
     fn plugin(&self) -> &VerifiedPlugin {
         VerifiedPluginPackage::plugin(self)
     }

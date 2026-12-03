@@ -3,7 +3,7 @@ use cordis_plugin_sdk::{
     GenerationCancellation, InjectSpec, Plugin, PluginRunContext, ResourceError, Service,
 };
 use core_contracts::runtime_diagnostics::CoreCliCommand;
-use core_services::{CliCommandsBackend, CliCommandsService};
+use core_runtime_services::{CliCommandsBackend, CliCommandsService};
 use std::{convert::Infallible, ffi::OsStr, sync::Arc};
 mod platform_login;
 pub use platform_login::{

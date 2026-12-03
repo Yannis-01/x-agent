@@ -19,16 +19,17 @@ use codeagent_plugin_identity_and_credentials::{
     PlatformLoginCommand as Request, PlatformLoginCommandBinding, PlatformLoginCommandClient,
     PlatformLoginCommandResult as Response,
 };
+use configuration_and_feature_flags_contracts::config::PlatformLoginMode;
 use cordis_rs::Context;
-use core_contracts::{
-    config::PlatformLoginMode,
-    platform_login::{AttemptId, LoginError, LoginProgress, LoginTerminal, RemoteRevocation},
+use identity_and_credentials_contracts::platform_login::{
+    AttemptId, LoginError, LoginProgress, LoginTerminal, RemoteRevocation,
 };
 use serde_json::json;
 use std::{
+    fs::OpenOptions,
     future::Future,
-    io::{self, Write},
-    path::PathBuf,
+    io::{self, Read, Write},
+    path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
 };
@@ -135,9 +136,12 @@ async fn run(
         data_dir,
         profile,
     } = invocation;
-    // Explicit input can block independently of the service data directory.
     let explicit_yaml = match profile {
-        Some(path) => Some(tokio::fs::read_to_string(path).await?),
+        Some(path) => Some(
+            tokio::task::spawn_blocking(move || read_explicit_profile(&path))
+                .await
+                .map_err(io::Error::other)??,
+        ),
         None => None,
     };
     let (mut policy, probe_timeout, data_dir, lock) = tokio::task::spawn_blocking(move || {
@@ -185,6 +189,40 @@ async fn run(
         (Err(error), _) | (Ok(_), Err(error)) => Err(error),
         (Ok(result), Ok(())) => Ok(result),
     }
+}
+
+fn read_explicit_profile(path: &Path) -> io::Result<String> {
+    let invalid_type = || {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "profile must be a regular file",
+        )
+    };
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use rustix::fs::OFlags;
+        use std::os::unix::fs::OpenOptionsExt;
+        // Follow symlinks to ordinary files without waiting on a FIFO writer.
+        options.custom_flags((OFlags::NONBLOCK | OFlags::NOCTTY).bits() as i32);
+    }
+    let mut file = options.open(path)?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_TYPE_DISK, GetFileType};
+        // SAFETY: The opened File keeps this handle valid during the call.
+        if unsafe { GetFileType(file.as_raw_handle()) } != FILE_TYPE_DISK {
+            return Err(invalid_type());
+        }
+    }
+    if !file.metadata()?.is_file() {
+        return Err(invalid_type());
+    }
+    let mut yaml = String::new();
+    file.read_to_string(&mut yaml)?;
+    Ok(yaml)
 }
 
 async fn execute(

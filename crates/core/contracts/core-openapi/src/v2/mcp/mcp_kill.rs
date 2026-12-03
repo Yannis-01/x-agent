@@ -1,5 +1,5 @@
 use crate::{Auth, Capability, Contract, RequestType, Response, Schema};
-use core_wire::responses::mcp::McpKillResponse200;
+use extension_management_contracts::responses::mcp::McpKillResponse200;
 
 pub const MCP_KILL: Contract = Contract {
     id: "mcp.kill",

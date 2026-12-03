@@ -7,18 +7,16 @@ use super::{
         EffectEvidence, EffectKey, PublicationFailure,
     },
 };
+use agent_runtime_contracts::ExternalInvocationKind;
+use authorization_and_approval_contracts::services::{GatewayGuard, PolicyService};
 use cordis_plugin_sdk::GenerationCancellation;
-use core_contracts::artifact::ArtifactPublicationError;
-use core_contracts::artifact::MAX_ARTIFACT_BYTES;
 use core_contracts::{
     ApprovalCapability, ApprovalRisk, Budget, KernelTextGateway, TextOperation, TextToolCall,
     TextToolOutcome,
 };
-use core_contracts::{ApprovalId, CallContext, ErrorCategory, ExternalInvocationKind};
-use core_services::base::{
-    ArtifactFiles, ArtifactWorker, EffectEnvironment, EffectLedgerService, GatewayGuard,
-    PolicyService, ToolTelemetryService,
-};
+use core_contracts::{ApprovalId, CallContext, ErrorCategory};
+use observability_service_contracts::services::ToolTelemetryService;
+use session_management_contracts::services::EffectLedgerService;
 use std::{
     collections::BTreeSet,
     fs::File,
@@ -27,6 +25,9 @@ use std::{
     time::Duration,
 };
 use tokio::time::Instant;
+use tool_execution_contracts::artifact::ArtifactPublicationError;
+use tool_execution_contracts::artifact::MAX_ARTIFACT_BYTES;
+use tool_execution_contracts::services::{ArtifactFiles, ArtifactWorker, EffectEnvironment};
 
 pub const PLUGIN_ID: &str = "codeagent.tool.artifact";
 pub const PLUGIN_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -317,7 +318,7 @@ impl ArtifactContext {
     }
 }
 impl EffectEnvironment for ArtifactContext {
-    fn effect_ledger(&self) -> Option<&dyn core_contracts::EffectLedger> {
+    fn effect_ledger(&self) -> Option<&dyn agent_runtime_contracts::EffectLedger> {
         Some(self.ledger.as_ref())
     }
     fn lock_policy(&self) -> Option<GatewayGuard<'_>> {
@@ -358,13 +359,13 @@ async fn observe_tool(
     result
 }
 pub(crate) struct ManagedArtifactApi(pub(crate) ManagedArtifactGateway);
-impl core_services::base::ToolGatewayBackend for ManagedArtifactApi {
+impl tool_execution_contracts::services::ToolGatewayBackend for ManagedArtifactApi {
     fn invoke<'a>(
         &'a self,
         call: &'a TextToolCall,
         approval: Option<&'a ApprovalId>,
         context: CallContext,
-    ) -> core_services::base::ToolFuture<'a> {
+    ) -> tool_execution_contracts::services::ToolFuture<'a> {
         Box::pin(self.0.invoke(call, approval, context))
     }
     fn invoke_for_turn<'a>(
@@ -374,7 +375,7 @@ impl core_services::base::ToolGatewayBackend for ManagedArtifactApi {
         context: CallContext,
         version: i64,
         budget: Budget,
-    ) -> core_services::base::ToolFuture<'a> {
+    ) -> tool_execution_contracts::services::ToolFuture<'a> {
         Box::pin(
             self.0
                 .invoke_for_turn(call, approval, context, version, budget),
@@ -388,7 +389,7 @@ impl core_services::base::ToolGatewayBackend for ManagedArtifactApi {
         self.0.approval_capability(call, context)
     }
 }
-impl core_services::base::ArtifactBackend for ManagedArtifactApi {
+impl tool_execution_contracts::services::ArtifactBackend for ManagedArtifactApi {
     fn close_and_drain(
         &self,
         allowance: Duration,

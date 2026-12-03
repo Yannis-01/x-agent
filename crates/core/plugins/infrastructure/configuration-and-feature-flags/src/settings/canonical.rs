@@ -1,6 +1,10 @@
 //! Content identity for settings, deliberately independent of serde's map and number formatting.
-use core_contracts::settings::{Document, SettingsNumber, SettingsValue as Value};
-use core_contracts::settings::{EffectiveHash, LayerHash, SettingsError};
+use configuration_and_feature_flags_contracts::settings::{
+    Document, SettingsNumber, SettingsValue as Value,
+};
+use configuration_and_feature_flags_contracts::settings::{
+    EffectiveHash, LayerHash, SettingsError,
+};
 use sha2::{Digest, Sha256};
 
 pub fn missing_hash() -> LayerHash {

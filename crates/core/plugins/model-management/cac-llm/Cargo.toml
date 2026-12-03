@@ -10,11 +10,22 @@ logical_plugins = ["cac_llm"]
 
 [dependencies]
 cordis-plugin-sdk = { workspace = true }
-core-contracts = { path = "../../../contracts/core-contracts" }
-core-services = { path = "../../../contracts/core-services" }
+core-contracts = { workspace = true }
 futures-util = "0.3"
 serde_json = "1"
 tokio = { version = "1", features = ["macros", "time"] }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt"] }
+
+[ "dependencies"."core-plugin-catalog" ]
+"path" = "../../../../../crates/core/contracts/core-plugin-catalog"
+
+[ "dependencies"."model-access-contracts" ]
+"workspace" = true
+
+[ "dependencies"."tool-execution-contracts" ]
+"workspace" = true
+
+[ "dependencies"."agent-runtime-contracts" ]
+"workspace" = true

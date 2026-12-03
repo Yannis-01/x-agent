@@ -39,7 +39,7 @@
 "path" = "../../crates/core/contracts/core-sdk"
 
 [ "dev-dependencies"."core-wire" ]
-"path" = "../../crates/core/wire/core-wire"
+"workspace" = true
 
 [ "dev-dependencies"."codeagent-plugin-updates-and-operations" ]
 "path" = "../../crates/core/plugins/infrastructure/updates-and-operations"
@@ -59,8 +59,6 @@
 [ "dev-dependencies"."codeagent-plugin-sdk-integration" ]
 "path" = "../../crates/core/plugins/interfaces-and-services/sdk-integration"
 
-[ "dev-dependencies"."core-services" ]
-"path" = "../../crates/core/contracts/core-services"
 
 [ "dev-dependencies"."codeagent-plugin-agent-runtime" ]
 "path" = "../../crates/core/plugins/execution-and-scheduling/agent-runtime"
@@ -78,7 +76,7 @@
 "workspace" = true
 
 [ "dev-dependencies"."core-contracts" ]
-"path" = "../../crates/core/contracts/core-contracts"
+"workspace" = true
 
 [ "dev-dependencies"."codeagent-plugin-sandbox-isolation" ]
 "path" = "../../crates/core/plugins/infrastructure/sandbox-isolation"
@@ -260,3 +258,18 @@
 
 [ "features" ]
 "container-tests" = ["core-bootstrap/container-tests", "dep:testcontainers"]
+
+[ "dev-dependencies"."updates-and-operations-contracts" ]
+"workspace" = true
+
+[ "dev-dependencies"."core-runtime-services" ]
+"path" = "../../crates/core/contracts/core-runtime-services"
+
+[ "dev-dependencies"."agent-runtime-contracts" ]
+"workspace" = true
+
+[ "dev-dependencies"."identity-and-credentials-contracts" ]
+"workspace" = true
+
+[ "dev-dependencies"."session-management-contracts" ]
+"workspace" = true

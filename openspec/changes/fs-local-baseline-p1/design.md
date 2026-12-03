@@ -56,9 +56,9 @@ flowchart TB
 
 | 文件 | 职责 | 依据 | 归属任务 |
 |---|---|---|---|
-| `crates/core/contracts/core-contracts/src/fs.rs` | 最小文件类型、两种写入意图、冲突错误 | `specs/fs-local-service/spec.md` File mutations | 1 |
-| `crates/core/contracts/core-services/src/base/file_system.rs` | 五个方法与类型化服务门面 | `specs/fs-local-service/spec.md` Core can mount | 1 |
-| `crates/core/contracts/core-contracts/src/config/{file_system,mod,profile,validation}.rs` | 保留两项文件配置，拒绝旧配置键 | `specs/fs-local-service/spec.md` A Profile still contains a removed field | 1 |
+| `../CodeAgentContracts/crates/fs-contracts/src/fs.rs` | 最小文件类型、两种写入意图、冲突错误 | `specs/fs-local-service/spec.md` File mutations | 1 |
+| `../CodeAgentContracts/crates/fs-contracts/src/services/file_system.rs` | 五个方法与类型化服务门面 | `specs/fs-local-service/spec.md` Core can mount | 1 |
+| `../CodeAgentContracts/crates/configuration-and-feature-flags-contracts/src/config/{file_system,mod,profile,validation}.rs` | 保留两项文件配置，拒绝旧配置键 | `specs/fs-local-service/spec.md` A Profile still contains a removed field | 1 |
 | `crates/core/plugins/infrastructure/fs/src/{lib,plugin,plugin/file_system}.rs` | 一个本地 Cordis 插件的装配、提供和排空 | `specs/fs-local-service/spec.md` Core can mount | 1 |
 | `crates/core/plugins/infrastructure/fs/src/{file_system,file_system/text,file_system/mutation,file_system/atomic,file_system/metrics}.rs` | 普通文件有界读取、原子条件写、作用域内清理 | `specs/fs-local-service/spec.md` Callers can resolve / File mutations | 1 |
 | `crates/core/plugins/infrastructure/fs/src/{file_system/directory,file_system/read_state,file_system/sandboxed,plugin/file_access}.rs` | 清理被替代的实现 | 本变更 proposal.md What Changes | 1 |

@@ -11,17 +11,17 @@ use std::{
 };
 
 use crate::v1::application::{AppError, SessionCoordinator, TurnSnapshot};
-use core_contracts::{CreateSession, SessionId, SubmitTurn, TurnId, TurnMachine, TurnState};
-pub use core_services::base::{AppAccessError, AppService};
-use core_services::base::{
+pub use agent_runtime_contracts::services::{AppAccessError, AppService};
+use agent_runtime_contracts::services::{
     AppGuard, ApplicationBackend, ApplicationSource, ApplicationState, SessionAccess, SessionView,
 };
+use core_contracts::{CreateSession, SessionId, SubmitTurn, TurnId, TurnMachine, TurnState};
 struct ManagedApplication {
     state: Arc<Mutex<AppState>>,
     cancellation: GenerationCancellation,
 }
 impl ApplicationBackend for ManagedApplication {
-    fn source_id(&self) -> Option<core_services::base::AppSourceId> {
+    fn source_id(&self) -> Option<agent_runtime_contracts::services::AppSourceId> {
         self.state.source_id()
     }
     fn is_active(&self) -> bool {
@@ -85,14 +85,14 @@ impl ApplicationState for ManagedGuard<'_> {
     fn submit_turn_with(
         &mut self,
         input: SubmitTurn,
-        persist: core_services::base::SubmitPersistence<'_>,
+        persist: agent_runtime_contracts::services::SubmitPersistence<'_>,
     ) -> Result<TurnId, AppError> {
         self.0.submit_turn_with(input, persist)
     }
     fn submit_turn_planned_with(
         &mut self,
         input: SubmitTurn,
-        persist: core_services::base::AdmissionPersistence<'_>,
+        persist: agent_runtime_contracts::services::AdmissionPersistence<'_>,
     ) -> Result<TurnSnapshot, AppError> {
         self.0.submit_turn_planned_with(input, persist)
     }
@@ -131,7 +131,7 @@ impl ApplicationState for ManagedGuard<'_> {
         &mut self,
         turn_id: &TurnId,
         expected_version: i64,
-        persist: core_services::base::TransitionPersistence<'_>,
+        persist: agent_runtime_contracts::services::TransitionPersistence<'_>,
     ) -> Result<TurnSnapshot, AppError> {
         self.0.finish_turn_with(turn_id, expected_version, persist)
     }
@@ -140,7 +140,7 @@ impl ApplicationState for ManagedGuard<'_> {
         turn_id: &TurnId,
         expected_version: i64,
         next: TurnState,
-        persist: core_services::base::TransitionPersistence<'_>,
+        persist: agent_runtime_contracts::services::TransitionPersistence<'_>,
     ) -> Result<TurnSnapshot, AppError> {
         self.0
             .transition_turn_with(turn_id, expected_version, next, persist)
@@ -156,7 +156,7 @@ impl ApplicationState for ManagedGuard<'_> {
         &mut self,
         turn_id: &TurnId,
         expected_version: i64,
-        persist: core_services::base::TransitionPersistence<'_>,
+        persist: agent_runtime_contracts::services::TransitionPersistence<'_>,
     ) -> Result<TurnSnapshot, AppError> {
         self.0.cancel_turn_with(turn_id, expected_version, persist)
     }
@@ -171,7 +171,7 @@ impl ApplicationState for ManagedGuard<'_> {
         &mut self,
         turn_id: &TurnId,
         expected_version: i64,
-        persist: core_services::base::ResumePersistence<'_>,
+        persist: agent_runtime_contracts::services::ResumePersistence<'_>,
     ) -> Result<TurnSnapshot, AppError> {
         self.0.resume_turn_with(turn_id, expected_version, persist)
     }
@@ -208,12 +208,14 @@ impl Plugin for AppPlugin {
         ctx: PluginRunContext,
         state: &Self::Input,
     ) -> Result<(), Self::ApplyError> {
-        ctx.provide(Arc::new(core_services::base::AppRecoveryService::new(
-            recovery::ManagedApplicationRecovery {
-                state: state.clone(),
-                generation: ctx.cancellation(),
-            },
-        )))?;
+        ctx.provide(Arc::new(
+            agent_runtime_contracts::services::AppRecoveryService::new(
+                recovery::ManagedApplicationRecovery {
+                    state: state.clone(),
+                    generation: ctx.cancellation(),
+                },
+            ),
+        ))?;
         ctx.provide(Arc::new(AppService::new(ManagedApplication {
             state: Arc::clone(state),
             cancellation: ctx.cancellation(),

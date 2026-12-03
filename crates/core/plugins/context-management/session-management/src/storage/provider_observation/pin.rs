@@ -1,10 +1,11 @@
 //! 为同一 Turn 固定 Provider 及其外部工具装配摘要。
 
 use crate::storage::{SqliteStore, StorageError, StorageResult};
-pub use core_contracts::{
+pub use agent_runtime_contracts::{
     ProviderConfigBinding, ProviderTurnScope, TurnProviderBinding as StoredProviderConfigBinding,
 };
-use core_contracts::{TurnProviderVerificationError, TurnProviderVerifier, model::ModelRef};
+use agent_runtime_contracts::{TurnProviderVerificationError, TurnProviderVerifier};
+use core_contracts::model::ModelRef;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
 impl SqliteStore {

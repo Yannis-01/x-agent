@@ -163,11 +163,13 @@ def scope_implements_plugin(code, namespaces, inherited_names=(), trait_paths=()
 
 PLUGIN_ROOT = ("crates", "core", "plugins")
 PUBLIC_CONTRACTS = Path("crates/core/contracts")
-PRIVATE_SERVICES = Path("crates/core/contracts/core-services")
-# The Cordis framework is consumed as a tagged git dependency; it is the only
-# source a dependency may reach outside the workspace.
+PRIVATE_SERVICES = Path("crates/core/contracts/core-runtime-services")
+# The Cordis framework and the Agent contracts are consumed as tagged git
+# dependencies; they are the only sources a dependency may reach outside the workspace.
 CORDIS_REPOSITORY = "ssh://git@atomgit.com/rit-cac/CodeAgent-Cordis.git"
 CORDIS_PACKAGES = {"cordis-rs", "cordis-plugin-sdk", "cordis-loader"}
+CONTRACTS_REPOSITORY = "ssh://git@atomgit.com/rit-cac/CodeAgentContracts.git"
+CONTRACTS_PACKAGES = {"core-contracts", "core-domain-events", "core-wire", "core-proto", "session-management-contracts", "agent-runtime-contracts", "tool-execution-contracts", "model-access-contracts", "configuration-and-feature-flags-contracts", "identity-and-credentials-contracts", "authorization-and-approval-contracts", "background-jobs-contracts", "observability-service-contracts", "storage-contracts", "fs-contracts", "plugin-framework-contracts", "sdk-integration-contracts"}
 FORBIDDEN_TOOL_ABSTRACTIONS = {
     "SearchBackend": "Glob/Grep must consume SubprocessExecutor directly",
 }
@@ -194,6 +196,8 @@ def layer_of(location):
     parts = location.parts
     if not parts:
         return "unknown"
+    if parts[:1] == ("CodeAgentContracts",):
+        return "contract"
     if parts[:3] == PLUGIN_ROOT:
         return "plugin"
     if parts[:3] == ("crates", "core", "contracts"):
@@ -246,8 +250,10 @@ def dependency_problems(root, location, name, dependency, base):
     if "git" in dependency:
         if dependency["git"].rstrip("/") == CORDIS_REPOSITORY and package in CORDIS_PACKAGES:
             destination, target_layer = Path("CodeAgent-Cordis") / package, "cordis"
+        elif dependency["git"].rstrip("/") == CONTRACTS_REPOSITORY and package in CONTRACTS_PACKAGES:
+            destination, target_layer = Path("CodeAgentContracts") / package, "contract"
         else:
-            return problems + [f"{location}: git dependency {name} must come from the Cordis framework repository"]
+            return problems + [f"{location}: git dependency {name} must come from the Cordis framework or the Agent contracts repository"]
     elif "path" in dependency:
         target = (base / dependency["path"]).resolve()
         if not target.is_relative_to(root):

@@ -33,7 +33,7 @@ pub struct PluginRouter {
     host: HostCompatibility,
 }
 
-pub use core_contracts::plugin_management::{CandidateAttempt, RouteError, RouteState};
+pub use plugin_framework_contracts::plugin_management::{CandidateAttempt, RouteError, RouteState};
 
 impl PluginRouter {
     pub fn with_host_compatibility(host: HostCompatibility) -> Self {
@@ -51,7 +51,7 @@ impl PluginRouter {
     /// 登记通过完整 ZIP 验证的包，并绑定后续启动必须使用的包摘要。
     pub fn register_verified_package(
         &mut self,
-        package: &dyn core_contracts::plugin_management::PackageView,
+        package: &dyn plugin_framework_contracts::plugin_management::PackageView,
     ) -> Result<(), RouteError> {
         let package = verified_package(package)?;
         self.register_plugin(
@@ -63,7 +63,7 @@ impl PluginRouter {
     /// 原样重试时使用现有登记。相同插件版本的其他包仍按版本冲突处理。
     pub fn bind_verified_package(
         &mut self,
-        package: &dyn core_contracts::plugin_management::PackageView,
+        package: &dyn plugin_framework_contracts::plugin_management::PackageView,
     ) -> Result<(), RouteError> {
         let package = verified_package(package)?;
         let manifest = &package.plugin().manifest;
@@ -258,13 +258,13 @@ impl CandidateAttemptExt for CandidateAttempt {
     }
 }
 
-impl core_contracts::plugin_management::PluginRouting for PluginRouter {
+impl plugin_framework_contracts::plugin_management::PluginRouting for PluginRouter {
     fn preflight_candidate_start(&self, id: &str, version: &str) -> Result<(), RouteError> {
         PluginRouter::preflight_candidate_start(self, id, version)
     }
     fn bind_verified_package(
         &mut self,
-        p: &dyn core_contracts::plugin_management::PackageView,
+        p: &dyn plugin_framework_contracts::plugin_management::PackageView,
     ) -> Result<(), RouteError> {
         PluginRouter::bind_verified_package(self, p)
     }
@@ -306,7 +306,7 @@ impl core_contracts::plugin_management::PluginRouting for PluginRouter {
 
 // Any 的类型身份不能由 PackageView 实现者覆盖，所有字段均读取验证器拥有的对象。
 fn verified_package(
-    package: &dyn core_contracts::plugin_management::PackageView,
+    package: &dyn plugin_framework_contracts::plugin_management::PackageView,
 ) -> Result<&VerifiedPluginPackage, RouteError> {
     let package: &dyn std::any::Any = package;
     package

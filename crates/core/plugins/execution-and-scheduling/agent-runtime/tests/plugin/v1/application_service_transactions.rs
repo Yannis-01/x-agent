@@ -1,8 +1,8 @@
+use agent_runtime_contracts::application::AppError;
+use agent_runtime_contracts::services::AppService;
 use codeagent_plugin_agent_runtime::v1::application::{AppPlugin, AppState};
 use cordis_plugin_sdk::{PreparedPlugin, Runtime};
-use core_contracts::application::AppError;
 use core_contracts::{IdempotencyKey, RequestId, SessionId, SubmitTurn};
-use core_services::base::AppService;
 use std::sync::{Arc, Mutex};
 
 #[derive(Debug, PartialEq)]

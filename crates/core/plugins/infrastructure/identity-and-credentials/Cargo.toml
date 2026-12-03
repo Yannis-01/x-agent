@@ -27,10 +27,10 @@
 "version" = "2"
 
 [ "dependencies"."core-contracts" ]
-"path" = "../../../contracts/core-contracts"
+"workspace" = true
 
-[ "dependencies"."core-services" ]
-"path" = "../../../contracts/core-services"
+[ "dependencies"."configuration-and-feature-flags-contracts" ]
+"workspace" = true
 
 [ "dependencies"."getrandom" ]
 "version" = "0.4"
@@ -76,3 +76,9 @@
 [ "dev-dependencies"."tokio" ]
 "version" = "1"
 "features" = ["macros", "rt", "time"]
+
+[ "dependencies"."core-plugin-catalog" ]
+"path" = "../../../../../crates/core/contracts/core-plugin-catalog"
+
+[ "dependencies"."identity-and-credentials-contracts" ]
+"workspace" = true

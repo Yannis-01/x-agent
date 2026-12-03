@@ -1,4 +1,6 @@
-use core_services::base::{DrainError, LaunchScheduler, SchedulerBackend, SchedulerService};
+use background_jobs_contracts::services::{
+    DrainError, LaunchScheduler, SchedulerBackend, SchedulerService,
+};
 // 调度器由 Cordis 代次收束，持久化尾部继续由实际任务持有实例锁。
 
 use super::shutdown::{ShutdownSignal, wait_for_shutdown};

@@ -5,15 +5,15 @@ mod refresh;
 mod store;
 
 use attempts::{AttemptBinding, Attempts, PollClaim};
+use configuration_and_feature_flags_contracts::config::{PlatformLoginMode, PlatformLoginProfile};
 use cordis_plugin_sdk::{GenerationCancellation, ServiceLease};
-use core_contracts::config::{PlatformLoginMode, PlatformLoginProfile};
-use core_contracts::platform_login::{
+use identity_and_credentials_contracts::platform_login::{
     AttemptId, LoginCaller, LoginError, LoginProgress, LoginProviderManifest, LoginScope,
     LoginSession, LoginStatus, LoginTerminal, LogoutOutcome, PlatformAccountKey,
     PlatformLoginStorageKey, ProviderBegin, ProviderPoll, RefreshReason, RemoteRevocation,
     VerifiedLogin,
 };
-use core_services::{
+use identity_and_credentials_contracts::services::{
     LoginFuture, LoginProviderService, PlatformAccountSnapshot, PlatformAccountView,
     PlatformLoginBackend, PlatformLoginService,
 };
@@ -470,12 +470,21 @@ impl State {
         if index.scopes.len() < MAX_SCOPES || index.scopes.contains_key(&scope) {
             return Ok(index.scopes.entry(scope).or_default());
         }
+        let now = now()?;
         let idle = index
             .scopes
             .iter()
-            .find_map(|(id, entry)| {
-                (entry.session.is_none() && !self.attempts.has_live_attempt(id)).then(|| id.clone())
+            .filter(|(id, entry)| {
+                entry
+                    .session
+                    .as_ref()
+                    .is_none_or(|s| s.snapshot.expires_at <= now)
+                    && !self.attempts.has_live_attempt(id)
+                    && !self.refreshes.keys().any(|(scope, _, _)| scope == *id)
             })
+            // Prefer a signed-out entry to a credential that can still be refreshed.
+            .min_by_key(|(_, entry)| entry.session.is_some())
+            .map(|(id, _)| id.clone())
             .ok_or(LoginError::Storage)?;
         // Carry the highest retired version into the replacement. Even after
         // a scope is evicted and later recreated, an old refresh cannot match it.
@@ -587,10 +596,7 @@ fn next(value: u64) -> Result<u64, LoginError> {
     value.checked_add(1).ok_or(LoginError::Storage)
 }
 
-fn matches_manifest(
-    manifest: &LoginProviderManifest,
-    key: &core_contracts::platform_login::PlatformAccountKey,
-) -> bool {
+fn matches_manifest(manifest: &LoginProviderManifest, key: &PlatformAccountKey) -> bool {
     key.provider_id == manifest.provider_id && key.authority == manifest.authority
 }
 

@@ -7,12 +7,12 @@ use codeagent_plugin_identity_and_credentials::{
     PlatformLoginCommandBinding, PlatformLoginControl, PlatformLoginPlugin,
     PlatformLoginPluginConfig,
 };
+use configuration_and_feature_flags_contracts::config::{PlatformLoginMode, PlatformLoginProfile};
 use cordis_rs::{Context, FiberState, sdk::ServiceSlot};
-use core_contracts::{
-    config::{PlatformLoginMode, PlatformLoginProfile},
+use identity_and_credentials_contracts::{
     platform_login::{LoginError, LoginScope, PlatformLoginStorageKey},
+    services::{LoginProvider, LoginProviderService, PlatformLoginService},
 };
-use core_services::{LoginProvider, LoginProviderService, PlatformLoginService};
 use std::{fs::File, io, path::Path, sync::Arc, time::Duration};
 
 /// Implementations provided by a trusted, statically linked product entry point.

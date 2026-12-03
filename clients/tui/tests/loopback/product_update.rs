@@ -597,7 +597,7 @@ async fn serve_with_apply(
             get(|State(catalog): State<Arc<Catalog>>| async move {
                 let mut features = vec!["product_updates"];
                 if catalog.confirmed_apply {
-                    features.push(core_sdk::protocol::updates::APPLY_FEATURE);
+                    features.push(updates_and_operations_contracts::wire::APPLY_FEATURE);
                 }
                 Json(json!({
                     "protocol_version": "codeagent.v1",

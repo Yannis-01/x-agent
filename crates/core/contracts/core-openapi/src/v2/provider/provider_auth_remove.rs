@@ -1,6 +1,6 @@
 use crate::{Auth, Capability, Contract, RequestType, Response, Schema};
-use core_wire::requests::provider::ProviderAuthRemoveBody;
-use core_wire::responses::provider::ProviderAuthRemoveResponse200;
+use model_providers_contracts::requests::provider::ProviderAuthRemoveBody;
+use model_providers_contracts::responses::provider::ProviderAuthRemoveResponse200;
 
 pub const PROVIDER_AUTH_REMOVE: Contract = Contract {
     id: "provider.auth.remove",

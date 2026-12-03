@@ -4,13 +4,13 @@ use codeagent_plugin_identity_and_credentials::{
     PlatformLoginControl, PlatformLoginPlugin, PlatformLoginPluginConfig,
 };
 use cordis_plugin_sdk::{Context, FiberHandle, FiberState, Runtime, sdk::ServiceSlot};
-use core_contracts::platform_login::{
+use identity_and_credentials_contracts::platform_login::{
     LOGIN_PROVIDER_API_MAJOR, LoginCaller, LoginError, LoginInteraction, LoginProgress,
     LoginProviderCapabilities, LoginProviderManifest, LoginProviderReadiness, LoginScope,
     LoginSecret, LoginTerminal, PlatformAccount, PlatformAccountKey, PlatformLoginStorageKey,
     ProviderBegin, ProviderPoll, RefreshReason, RemoteRevocation, VerifiedLogin,
 };
-use core_services::{
+use identity_and_credentials_contracts::services::{
     AuthenticatedUserProfile, AuthenticatedUserProfilePublisher, LoginFuture, LoginProvider,
     LoginProviderService, PlatformAccountView, PlatformLoginService,
 };
@@ -55,6 +55,7 @@ enum Step {
 
 struct FakeProvider {
     manifest: LoginProviderManifest,
+    session_lifetime_seconds: u64,
     steps: Mutex<VecDeque<Step>>,
     refresh_gate: Option<Arc<Gate>>,
     refresh_candidate_expiry: Option<watch::Sender<Option<u64>>>,
@@ -76,6 +77,7 @@ impl FakeProvider {
                 },
             },
             steps: Mutex::new(steps.into_iter().collect()),
+            session_lifetime_seconds: 600,
             refresh_gate: None,
             refresh_candidate_expiry: None,
             poll_gate: None,
@@ -102,7 +104,7 @@ impl FakeProvider {
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
                 .as_secs()
-                + 600,
+                + self.session_lifetime_seconds,
         }
     }
 }
@@ -333,6 +335,56 @@ async fn sdv_signed_out_scopes_release_capacity_after_reopen() {
     );
 }
 
+/// A restored index full of naturally expired sessions can admit a new scope.
+#[tokio::test]
+async fn sdv_expired_scopes_release_capacity_after_reopen() {
+    let data = data_dir();
+    let harness = Harness::start(data.path()).await;
+    let mut provider = FakeProvider::new(
+        "a",
+        "https://a.example.test",
+        (0..128).map(|_| Step::Immediate("A", "domain-a")),
+    );
+    provider.session_lifetime_seconds = 3;
+    harness.mount(provider, 1).await;
+    let mut latest_expiry = 0;
+    for i in 0..128 {
+        let scope = LoginScope::new(format!("old-{i:03}")).unwrap();
+        let LoginProgress::Authenticated(session) =
+            harness.facade.begin(&owner(), &scope).await.unwrap()
+        else {
+            panic!("initial login failed");
+        };
+        latest_expiry = latest_expiry.max(session.expires_at);
+    }
+    harness.platform.dispose().await.unwrap();
+    drop(harness);
+    let expiry = UNIX_EPOCH + Duration::from_secs(latest_expiry);
+    if let Ok(remaining) = expiry.duration_since(SystemTime::now()) {
+        tokio::time::sleep(remaining).await;
+    }
+    let reopened = Harness::start(data.path()).await;
+    let provider = FakeProvider::new(
+        "a",
+        "https://a.example.test",
+        [Step::Immediate("B", "domain-b")],
+    );
+    reopened.mount(provider, 1).await;
+    let old = LoginScope::new("old-000").unwrap();
+    assert!(
+        reopened
+            .facade
+            .status(&old)
+            .await
+            .unwrap()
+            .session
+            .is_none()
+    );
+    let new = LoginScope::new("new-scope").unwrap();
+    reopened.facade.begin(&owner(), &new).await.unwrap();
+    assert_eq!(subject(&reopened.facade, &new).await.as_deref(), Some("B"));
+}
+
 /// An authorization request that never returns an attempt ID must release its slot.
 #[tokio::test]
 async fn sdv_failed_and_abandoned_begins_release_attempt_capacity() {
@@ -425,6 +477,76 @@ async fn sdv_disposed_provider_cannot_commit() {
     assert_eq!(subject(&harness.facade, &scope).await.as_deref(), Some("B"));
     b.dispose().await.unwrap();
     harness.platform.dispose().await.unwrap();
+}
+
+/// SDV for rebinding both host handles when a platform Fiber restarts with the same config.
+#[tokio::test]
+async fn sdv_platform_restart_rebinds_host_handles_and_revokes_the_old_client() {
+    use PlatformLoginCommand as Command;
+    use PlatformLoginCommandResult as Response;
+
+    let data = data_dir();
+    let runtime = Runtime::new(tokio::runtime::Handle::current());
+    let root = runtime.context();
+    let lookup: Arc<LoginProviderLease> = Arc::new(|| Err(LoginError::ProviderUnavailable));
+    let control = PlatformLoginControl::default();
+    let binding = PlatformLoginCommandBinding::default();
+    let config = PlatformLoginPluginConfig::new(
+        data.path().to_owned(),
+        Arc::downgrade(&lookup),
+        Arc::new(File::open(data.path().join("instance-test")).unwrap()),
+        Some(Arc::new(PlatformLoginStorageKey::new([6; 32]).unwrap())),
+        control.clone(),
+    )
+    .with_commands(Some(binding.clone()));
+    let platform = root.plugin(PlatformLoginPlugin, config).await.unwrap();
+    let original = platform.ready().await.unwrap();
+    assert_eq!(original.state, FiberState::Active);
+    let old_facade = root.lookup_service::<PlatformLoginService>().unwrap();
+    let old_client = binding.client(&root).unwrap();
+    assert!(matches!(
+        old_client.request(Command::Status).await,
+        Ok(Response::Status(_))
+    ));
+    control
+        .change_provider(None, async { Ok(()) })
+        .await
+        .unwrap();
+
+    let restarted = platform.restart().await.unwrap();
+    assert_eq!(restarted.state, FiberState::Active);
+    assert_eq!(restarted.fiber_id, original.fiber_id);
+    assert_ne!(restarted.generation_id, original.generation_id);
+    assert_eq!(
+        old_facade.status(&LoginScope::global()).await,
+        Err(LoginError::ProviderUnavailable)
+    );
+    assert!(matches!(
+        old_client.request(Command::Status).await,
+        Err(LoginError::ProviderUnavailable)
+    ));
+    let new_client = binding.client(&root).unwrap();
+    assert!(matches!(
+        new_client.request(Command::Status).await,
+        Ok(Response::Status(_))
+    ));
+    control
+        .change_provider(None, async { Ok(()) })
+        .await
+        .unwrap();
+
+    let disposed = platform.dispose().await.unwrap();
+    assert!(disposed.cleanup_failures.is_empty());
+    assert!(matches!(
+        binding.client(&root),
+        Err(LoginError::ProviderUnavailable)
+    ));
+    assert!(
+        control
+            .change_provider(None, async { Ok(()) })
+            .await
+            .is_err()
+    );
 }
 
 /// SDV for a CLI event client that stays on the original platform interface through a provider swap.

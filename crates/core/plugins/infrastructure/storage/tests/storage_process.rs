@@ -1,12 +1,12 @@
 use codeagent_plugin_storage::{
     LocalFileBackend, LocalJsonlBackend, LocalSqliteBackend, StorageConfig,
 };
-use core_contracts::storage::{
+use serde_json::json;
+use std::time::Duration;
+use storage_contracts::storage::{
     DatabaseOpener, DbColumn, DbColumnType, DbFilter, DbRecord, DbSchema, DbTableSchema, DbValue,
     FileBackend, JsonlBackend, StorageError,
 };
-use serde_json::json;
-use std::time::Duration;
 
 mod support;
 use support::{child_channel, receive, send, start_worker};
@@ -29,11 +29,11 @@ async fn sdv_database_unknown_quarantine() {
 
 #[tokio::test]
 async fn storage_database_fault_child() {
-    use core_contracts::storage::StorageStage;
     use std::sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
     };
+    use storage_contracts::storage::StorageStage;
     let Some((mut socket, path)) = child_channel() else {
         return;
     };
@@ -116,14 +116,14 @@ async fn storage_database_fault_child() {
     faults.arm();
     let error = db
         .db_transaction(vec![
-            core_contracts::storage::DbWriteOperation::Upsert {
+            storage_contracts::storage::DbWriteOperation::Upsert {
                 table: "items".into(),
                 record: DbRecord::from([
                     ("id".into(), DbValue::Integer(2)),
                     ("value".into(), DbValue::Integer(20)),
                 ]),
             },
-            core_contracts::storage::DbWriteOperation::Delete {
+            storage_contracts::storage::DbWriteOperation::Delete {
                 table: "items".into(),
                 filter: DbFilter {
                     eq: vec![("id".into(), DbValue::Integer(1))],

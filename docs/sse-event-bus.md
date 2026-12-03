@@ -6,7 +6,7 @@
 
 | 层 | 职责 | 实现入口 |
 |---|---|---|
-| L0 契约 | 事件、发布确认、来源、回放策略、快照和总线 Service | `core-contracts`、`core-services` |
+| L0 契约 | 事件、发布确认、来源、回放策略、快照和总线 Service | `core-contracts`（事件信封与 SSE 事件语义）、`sdk-integration-contracts`（`services` 模块中的事件总线 Service） |
 | SDK 接入 L2 | 序号、缓存、广播、定向增量、SSE 编码、重放和发布任务 | `codeagent-plugin-sdk-integration` |
 | 会话存储 L2 | 业务事务、outbox、短期回放表、权威快照和数据完整性检查 | `codeagent-plugin-session-management` |
 | 组合根 | Cordis 装配、HTTP 鉴权、停机信号和服务端观测 | `core-bootstrap` |

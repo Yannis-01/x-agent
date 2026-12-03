@@ -18,11 +18,11 @@
 [ "dependencies"."agent-runtime-activity" ]
 "path" = "../../../../common/runtime-activity"
 
-[ "dependencies"."core-services" ]
-"path" = "../../../contracts/core-services"
+[ "dependencies"."configuration-and-feature-flags-contracts" ]
+"workspace" = true
 
 [ "dependencies"."core-contracts" ]
-"path" = "../../../contracts/core-contracts"
+"workspace" = true
 
 [ "dependencies"."serde" ]
 "version" = "1"
@@ -78,3 +78,6 @@ features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization"
 
 [dev-dependencies.tempfile]
 version = "3"
+
+[ "dependencies"."core-plugin-catalog" ]
+"path" = "../../../../../crates/core/contracts/core-plugin-catalog"

@@ -1,7 +1,7 @@
 //! 验证队列位置和完成事实的持久绑定。
 
 use crate::storage::{MessageTurnAdmission, SqliteStore, TurnVersion, TurnWrite};
-use core_contracts::{TurnContextReadError, TurnContextReader, TurnContextRequest};
+use agent_runtime_contracts::{TurnContextReadError, TurnContextReader, TurnContextRequest};
 
 const NOW: &str = "2026-11-22T00:00:00Z";
 

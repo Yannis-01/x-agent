@@ -1,8 +1,8 @@
 //! 验证关闭插件会停止维护任务，并等已经接纳的写入收束。
 
+use background_jobs_contracts::services::FileMaintenanceService;
 use codeagent_plugin_background_jobs::background::FileMaintenancePlugin;
 use cordis_plugin_sdk::{PreparedPlugin, Runtime};
-use core_services::base::FileMaintenanceService;
 use tokio::sync::{oneshot, watch};
 
 #[tokio::test]
@@ -69,8 +69,8 @@ async fn primary_write_stop_reaches_all_jobs_without_retiring_the_plugin() {
 
 #[tokio::test]
 async fn wasi_health_reports_job_failure_in_stop_and_disposal_report() {
+    use background_jobs_contracts::services::{WasiHealthConfig, WasiHealthService};
     use codeagent_plugin_background_jobs::background::WasiHealthPlugin;
-    use core_services::base::{WasiHealthConfig, WasiHealthService};
     use std::{io, sync::Arc};
     let runtime = cordis_plugin_sdk::Runtime::new(tokio::runtime::Handle::current());
     let ctx = runtime.context();

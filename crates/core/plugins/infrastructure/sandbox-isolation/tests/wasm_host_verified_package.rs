@@ -299,7 +299,7 @@ fn signed_deadline_covers_guest_initialization() {
 
 #[test]
 fn both_loaders_reject_a_forwarding_view_with_replaced_unsigned_artifact_bytes() {
-    use core_contracts::plugin_management::{PackageView, VerifiedPlugin};
+    use plugin_framework_contracts::plugin_management::{PackageView, VerifiedPlugin};
     struct Replaced(VerifiedPluginPackage);
     impl PackageView for Replaced {
         fn plugin(&self) -> &VerifiedPlugin {

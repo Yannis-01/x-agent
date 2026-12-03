@@ -5,14 +5,14 @@ use crate::{
     service::builtin_runtime::BuiltinRuntime,
     turn_runner::{TurnContextPlugin, TurnContextService},
 };
+use agent_runtime_contracts::{
+    TurnContextReadError, TurnContextReader, TurnContextRequest, TurnDispatchRequest,
+    TurnExecutionContext, TurnProviderBinding, TurnProviderVerificationError, TurnProviderVerifier,
+};
 use codeagent_plugin_agent_runtime::v1::agent_loop::Budget;
 use codeagent_plugin_model_providers::LoopbackModelProvider;
 use codeagent_plugin_session_management::storage::SqliteStore;
 use cordis_rs::Service;
-use core_contracts::{
-    TurnContextReadError, TurnContextReader, TurnContextRequest, TurnDispatchRequest,
-    TurnExecutionContext, TurnProviderBinding, TurnProviderVerificationError, TurnProviderVerifier,
-};
 use std::{
     sync::{
         Arc,

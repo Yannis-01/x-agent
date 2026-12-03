@@ -1,5 +1,7 @@
 use super::*;
-use core_contracts::platform_login::{LoginSession, PlatformAccount, PlatformAccountKey};
+use identity_and_credentials_contracts::platform_login::{
+    LoginSession, PlatformAccount, PlatformAccountKey,
+};
 use std::future::ready;
 
 fn completed_login() -> LoginProgress {

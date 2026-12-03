@@ -1,5 +1,5 @@
 use super::*;
-use core_contracts::settings::{SettingsValue as Value, ValueShape};
+use configuration_and_feature_flags_contracts::settings::{SettingsValue as Value, ValueShape};
 use serde_json::json;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

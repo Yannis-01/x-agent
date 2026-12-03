@@ -1,10 +1,10 @@
 //! 有界签名包验证基础设施；受信任密钥的选择由安装管理插件负责。
-pub use core_contracts::plugin_management::{
+use ed25519_dalek::{Signature, VerifyingKey};
+pub use plugin_framework_contracts::plugin_management::{
     CapabilityDecl, HealthPolicy, IsolationKind, IsolationProfile, ManifestError, PermissionSet,
     PluginManifest, ReplacePolicy, ResourceLimits, RuntimeKind, ServiceRequirement, StateMigration,
     VerifiedPlugin,
 };
-use ed25519_dalek::{Signature, VerifyingKey};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use thiserror::Error;
