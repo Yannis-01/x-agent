@@ -23,7 +23,9 @@ use permission_approval_contracts::permission::{
 };
 use permission_approval_contracts::permission_approval::*;
 use permission_approval_contracts::permission_rules::{
-    EditPermissionRuleRequest, EditPermissionRules, PermissionRuleSource, PermissionRulesOfSource,
+    AddPermissionRuleReceipt, AddPermissionRuleRequest, DeletePermissionRuleRequest,
+    EditPermissionRules, ListPermissionRulesQuery, PermissionRuleItem, PermissionRuleSource,
+    PermissionRuleValue, RuleBehavior,
 };
 use permission_approval_contracts::services::permission_approval::PermissionApprovalService;
 use permission_approval_contracts::services::permission_rules::EditPermissionRulesService;
@@ -232,40 +234,74 @@ fn rule_editor(root: &Context) -> ServiceRef<EditPermissionRulesService> {
     root.get::<EditPermissionRulesService>().unwrap()
 }
 
-/// 追加一条规则。
+/// 生成一条新增规则的请求。
+fn add_request(
+    source: PermissionRuleSource,
+    tool: &str,
+    content: Option<&str>,
+) -> AddPermissionRuleRequest {
+    AddPermissionRuleRequest {
+        source,
+        behavior: RuleBehavior::Allow,
+        rule_value: PermissionRuleValue {
+            tool_name: tool.into(),
+            rule_content: content.map(str::to_owned),
+        },
+        directory: None,
+        workspace: None,
+    }
+}
+
+/// 生成一条删除规则的请求。
+fn delete_request(source: PermissionRuleSource, raw: &str) -> DeletePermissionRuleRequest {
+    DeletePermissionRuleRequest {
+        source,
+        behavior: RuleBehavior::Allow,
+        raw_rule_string: raw.into(),
+        directory: None,
+        workspace: None,
+    }
+}
+
+/// 通过规则接口追加一条规则。
 async fn add_rule(
     root: &Context,
-    request: EditPermissionRuleRequest,
-) -> Result<(), PermissionError> {
+    request: AddPermissionRuleRequest,
+) -> Result<AddPermissionRuleReceipt, PermissionError> {
     rule_editor(root)
         .call_async(move |s, _| async move { s.add_permission_rule(request).await })
         .await
         .map_err(|_| PermissionError::StoreFailure("rule editing service is unavailable".into()))?
 }
 
-/// 删除一条规则。
+/// 通过规则接口删除一条规则。
 async fn delete_rule(
     root: &Context,
-    request: EditPermissionRuleRequest,
-) -> Result<(), PermissionError> {
+    request: DeletePermissionRuleRequest,
+) -> Result<bool, PermissionError> {
     rule_editor(root)
         .call_async(move |s, _| async move { s.delete_permission_rule(request).await })
         .await
         .map_err(|_| PermissionError::StoreFailure("rule editing service is unavailable".into()))?
 }
 
-/// 查询各来源的规则。
-async fn load_rules(root: &Context) -> Result<Vec<PermissionRulesOfSource>, PermissionError> {
+/// 通过规则接口查询规则。
+async fn list_rules(
+    root: &Context,
+    query: ListPermissionRulesQuery,
+) -> Result<Vec<PermissionRuleItem>, PermissionError> {
     rule_editor(root)
-        .call_async(move |s, _| async move { s.load_permission_rules(None).await })
+        .call_async(move |s, _| async move { s.list_permission_rules(query).await })
         .await
         .map_err(|_| PermissionError::StoreFailure("rule editing service is unavailable".into()))?
 }
 
-/// SDV for adding, listing and deleting rules in settings.
+/// SDV for listing, adding and deleting rules in settings.
 /// # Brief
-/// add writes the rule into the user settings file and it takes effect at once; delete removes it and
-/// reports the rule as missing on a second attempt; read-only sources and malformed rules are rejected.
+/// add writes the rule into the user settings file, returns the rule item and takes effect at once;
+/// list returns rule items with source, behavior, value, raw string and the editable flag, and can
+/// filter by behavior; delete removes the rule and reports the rule as missing on a second attempt;
+/// read-only sources and malformed rules are rejected.
 #[tokio::test]
 async fn sdv_rule_add_delete_load_through_configuration_plugin() {
     let (engine, root_dir) = write_settings("rules", r#"{"permissions":{"deny":["deny-tool"]}}"#);
@@ -282,80 +318,116 @@ async fn sdv_rule_add_delete_load_through_configuration_plugin() {
         .await
         .unwrap();
 
-    // 追加一条允许规则后，对应的工具调用立即被放行。
-    add_rule(
+    // 新增接口返回的规则项与规格一致，规则写入后立即生效。
+    let added = add_rule(
         &root,
-        EditPermissionRuleRequest {
-            source: PermissionRuleSource::UserSettings,
-            behavior: DecisionVote::Allow,
-            raw_rule: "Bash(git status)".into(),
-            directory: None,
-        },
+        add_request(
+            PermissionRuleSource::UserSettings,
+            "Bash",
+            Some("git status"),
+        ),
     )
     .await
     .unwrap();
+    assert!(added.success);
+    assert_eq!(added.rule.source, "userSettings");
+    assert_eq!(added.rule.rule_behavior, RuleBehavior::Allow);
+    assert_eq!(added.rule.rule_value.tool_name, "Bash");
+    assert_eq!(
+        added.rule.rule_value.rule_content.as_deref(),
+        Some("git status")
+    );
+    assert_eq!(added.rule.raw_rule_string, "Bash(git status)");
+    assert!(added.rule.editable);
     let git = json!({ "command": "git status", "isReadOnly": true });
     let allowed = evaluate_request(&root, PermissionConfig::default(), request("Bash", git))
         .await
         .unwrap();
     assert!(matches!(allowed, PermissionDecision::Allow { .. }));
 
-    // 规则确实写进了配置文件，查询接口按来源返回原始字符串。
-    let saved: Vec<PermissionRulesOfSource> = load_rules(&root).await.unwrap();
-    let user = saved
-        .iter()
-        .find(|rules| rules.source == PermissionRuleSource::UserSettings)
-        .unwrap();
-    assert_eq!(user.allow, ["Bash(git status)"]);
-    assert_eq!(user.deny, ["deny-tool"]);
+    // 规则确实写进了配置文件。
     let written = std::fs::read_to_string(root_dir.join("user/settings.json")).unwrap();
     assert!(written.contains("Bash(git status)"), "{written}");
 
-    // 删除后规则不再生效，再删一次报告规则不存在。
-    let target = EditPermissionRuleRequest {
-        source: PermissionRuleSource::UserSettings,
-        behavior: DecisionVote::Allow,
-        raw_rule: "Bash(git status)".into(),
-        directory: None,
-    };
-    delete_rule(&root, target.clone()).await.unwrap();
-    assert!(matches!(
-        delete_rule(&root, target).await,
-        Err(PermissionError::RuleNotFound(_))
-    ));
+    // 查询接口返回各来源的规则，并可以按行为过滤。
+    let all = list_rules(&root, ListPermissionRulesQuery::default())
+        .await
+        .unwrap();
+    let denied: Vec<_> = all
+        .iter()
+        .filter(|rule| rule.rule_behavior == RuleBehavior::Deny)
+        .collect();
+    assert_eq!(denied.len(), 1);
+    assert_eq!(denied[0].raw_rule_string, "deny-tool");
+    assert_eq!(denied[0].rule_value.tool_name, "deny-tool");
+    let allowed_only = list_rules(
+        &root,
+        ListPermissionRulesQuery {
+            behavior: Some(RuleBehavior::Allow),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        allowed_only
+            .iter()
+            .all(|rule| rule.rule_behavior == RuleBehavior::Allow)
+    );
+    assert!(
+        allowed_only
+            .iter()
+            .any(|rule| rule.raw_rule_string == "Bash(git status)")
+    );
+
+    // 删除接口返回 true；删除后规则不再生效，再删一次报告规则不存在（对应 404）。
+    assert!(
+        delete_rule(
+            &root,
+            delete_request(PermissionRuleSource::UserSettings, "Bash(git status)")
+        )
+        .await
+        .unwrap()
+    );
+    let missing = delete_rule(
+        &root,
+        delete_request(PermissionRuleSource::UserSettings, "Bash(git status)"),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(missing, PermissionError::RuleNotFound(_)));
+    assert_eq!(missing.http_status(), 404);
     let git = json!({ "command": "git status", "isReadOnly": true });
     let after = evaluate_request(&root, PermissionConfig::default(), request("Bash", git))
         .await
         .unwrap();
     assert!(matches!(after, PermissionDecision::Ask(_)));
 
-    // 只读来源和格式错误的规则不会被写入。
-    assert!(matches!(
-        add_rule(
-            &root,
-            EditPermissionRuleRequest {
-                source: PermissionRuleSource::Builtin,
-                behavior: DecisionVote::Allow,
-                raw_rule: "Bash(git status)".into(),
-                directory: None,
-            }
-        )
-        .await,
-        Err(PermissionError::InvalidRequest(_))
-    ));
-    assert!(matches!(
-        add_rule(
-            &root,
-            EditPermissionRuleRequest {
-                source: PermissionRuleSource::UserSettings,
-                behavior: DecisionVote::Allow,
-                raw_rule: "Bash(git status".into(),
-                directory: None,
-            }
-        )
-        .await,
-        Err(PermissionError::InvalidRequest(_))
-    ));
+    // 只读来源返回参数错误（400），格式错误的规则不会被写入。
+    let read_only = add_rule(
+        &root,
+        add_request(PermissionRuleSource::Builtin, "Bash", None),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(read_only.http_status(), 400);
+    let malformed = add_rule(
+        &root,
+        add_request(PermissionRuleSource::UserSettings, "", None),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(malformed.http_status(), 400);
+    let unsupported = add_rule(
+        &root,
+        add_request(
+            PermissionRuleSource::UserSettings,
+            "Bash",
+            Some("git status"),
+        ),
+    )
+    .await;
+    assert!(unsupported.is_ok());
 
     permission.dispose().await.unwrap();
     settings.dispose().await.unwrap();
@@ -502,8 +574,15 @@ async fn sdv_always_allow_writes_rule_to_settings() {
     )
     .await
     .unwrap();
-    let saved: Vec<PermissionRulesOfSource> = load_rules(&root).await.unwrap();
-    assert_eq!(saved[0].allow, ["Bash(git status)"]);
+    let saved = list_rules(&root, ListPermissionRulesQuery::default())
+        .await
+        .unwrap();
+    let written: Vec<_> = saved
+        .iter()
+        .filter(|rule| rule.source == "userSettings")
+        .map(|rule| rule.raw_rule_string.as_str())
+        .collect();
+    assert_eq!(written, ["Bash(git status)"]);
     let git = json!({ "command": "git status", "isReadOnly": true });
     let allowed = evaluate_request(&root, PermissionConfig::default(), request("Bash", git))
         .await

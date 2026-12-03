@@ -82,4 +82,50 @@ pub trait ManageSessionPermissionMode: Send + Sync {
         mode: String,
         command_key: String,
     ) -> PermissionFuture<'_, ModeSelectionReceipt>;
+
+    /// SDK 接口 query_session_permission_mode：只按会话 ID 查询当前生效的权限模式。
+    /// 默认实现用会话 ID 建立一个范围再查询；实现方可以覆盖它，以便找到调用方已经建立的会话记录。
+    fn query_session_permission_mode(&self, session_id: &str) -> PermissionFuture<'_, String> {
+        // 先复制会话 ID，异步块不借用入参。
+        let session_id = session_id.to_owned();
+        Box::pin(async move {
+            let scope = EvaluationScope {
+                subject: "*".into(),
+                workspace: None,
+                session: session_id.to_owned(),
+            };
+            Ok(self
+                .get_session_permission_mode(scope)
+                .await?
+                .binding
+                .mode_id)
+        })
+    }
+    /// SDK 接口 switch_session_permission_mode：按会话 ID 切换权限模式，返回实际生效的模式。
+    /// 门控不通过时返回原来的模式，不返回错误。
+    fn switch_session_permission_mode<'a>(
+        &'a self,
+        session_id: &'a str,
+        new_mode: &'a str,
+    ) -> PermissionFuture<'a, String> {
+        Box::pin(async move {
+            let scope = EvaluationScope {
+                subject: "*".into(),
+                workspace: None,
+                session: session_id.to_owned(),
+            };
+            match self
+                .set_session_permission_mode(scope.clone(), Some(new_mode.to_owned()))
+                .await
+            {
+                Ok(snapshot) => Ok(snapshot.binding.mode_id),
+                Err(PermissionError::ModeUnavailable(_)) => Ok(self
+                    .get_session_permission_mode(scope)
+                    .await?
+                    .binding
+                    .mode_id),
+                Err(error) => Err(error),
+            }
+        })
+    }
 }

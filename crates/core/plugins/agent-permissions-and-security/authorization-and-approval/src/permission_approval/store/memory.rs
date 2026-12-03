@@ -612,6 +612,32 @@ impl ApprovalStore for MemoryApprovalStore {
             })
         })
     }
+    fn list_all_pending(
+        &self,
+        limit: usize,
+    ) -> ApprovalFuture<'_, StoreOutcome<Vec<AskRequestView>>> {
+        Box::pin(async move {
+            self.run(|data, _, _, _| {
+                let mut requests = Vec::new();
+                for ids in data.pending.values() {
+                    for id in ids {
+                        if requests.len() == limit {
+                            return Ok(requests);
+                        }
+                        requests.push(
+                            data.records
+                                .get(id)
+                                .ok_or_else(|| failure("pending index inconsistent"))?
+                                .record
+                                .view
+                                .clone(),
+                        );
+                    }
+                }
+                Ok(requests)
+            })
+        })
+    }
     fn transition(
         &self,
         id: String,

@@ -6,6 +6,7 @@ pub mod check_system_permission_whitelist;
 pub mod config;
 pub mod evaluate_permission;
 pub mod get_permission_check_rules;
+pub mod list_available_permission_modes;
 pub mod read_permission_settings;
 pub mod session_permission_adapters;
 pub mod session_permission_mode;

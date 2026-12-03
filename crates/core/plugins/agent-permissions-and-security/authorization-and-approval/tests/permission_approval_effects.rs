@@ -554,7 +554,7 @@ async fn sdv_rule_grant_idempotent() {
                         provide_policy(
                             &ctx,
                             Arc::new(
-                                codeagent_plugin_authorization_and_approval::permission_rules::EvaluatePermissionRules(
+                                codeagent_plugin_authorization_and_approval::permission_rules::EvaluatePermissionRules::new(
                                     backend,
                                 ),
                             ),

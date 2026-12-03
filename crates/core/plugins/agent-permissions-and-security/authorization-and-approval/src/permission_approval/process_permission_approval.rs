@@ -287,6 +287,24 @@ impl ManagePermissionApproval for PermissionApproval {
             self.project(self.store.get_pending_permission_asks(query).await?)
         })
     }
+    fn list_pending_permissions(
+        &self,
+        _: ApprovalAccess,
+        _: ListPendingPermissionsQuery,
+    ) -> ApprovalFuture<'_, PendingPermissions> {
+        // 列出所有会话范围下的待审批请求；谁能查看由调用方的鉴权层决定。
+        Box::pin(async move {
+            self.maintenance().await?;
+            let requests = self.project(
+                self.store
+                    .list_all_pending(DEFAULT_PENDING_PAGE_SIZE)
+                    .await?,
+            )?;
+            Ok(PendingPermissions {
+                permissions: requests.iter().map(PendingPermission::from_view).collect(),
+            })
+        })
+    }
     fn reply_permission_approval(
         &self,
         access: ApprovalAccess,

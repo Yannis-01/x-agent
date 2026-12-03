@@ -11,7 +11,8 @@ use configuration_and_feature_flags_contracts::settings::{
 use permission_approval_contracts::permission::{DecisionVote, PermissionError};
 use permission_approval_contracts::permission_approval::ApprovalError;
 use permission_approval_contracts::permission_rules::{
-    EditPermissionRuleRequest, PermissionRuleSource, PermissionRulesOfSource, RuleSpec,
+    AddPermissionRuleRequest, DeletePermissionRuleRequest, PermissionRuleItem,
+    PermissionRuleSource, PermissionRuleValue, RuleBehavior, RuleSpec,
 };
 use std::path::{Path, PathBuf};
 
@@ -102,6 +103,59 @@ fn store_error(error: impl std::fmt::Display) -> PermissionError {
     PermissionError::StoreFailure(error.to_string())
 }
 
+/// 某个配置来源下的三组规则原始字符串。
+#[derive(Clone, Debug, Default)]
+pub struct RulesOfSource {
+    /// 规则来源。
+    pub source: PermissionRuleSource,
+    /// 允许规则。
+    pub allow: Vec<String>,
+    /// 拒绝规则。
+    pub deny: Vec<String>,
+    /// 询问规则。
+    pub ask: Vec<String>,
+}
+
+impl RulesOfSource {
+    fn list_mut(&mut self, behavior: RuleBehavior) -> &mut Vec<String> {
+        match behavior {
+            RuleBehavior::Allow => &mut self.allow,
+            RuleBehavior::Deny => &mut self.deny,
+            RuleBehavior::Ask => &mut self.ask,
+        }
+    }
+}
+
+/// 规则来源在接口里使用的名称。
+pub fn rule_source_name(source: PermissionRuleSource) -> &'static str {
+    match source {
+        PermissionRuleSource::UserSettings => "userSettings",
+        PermissionRuleSource::AdditionalSettings => "additionalSettings",
+        PermissionRuleSource::ProjectSettings => "projectSettings",
+        PermissionRuleSource::LocalSettings => "localSettings",
+        PermissionRuleSource::FlagSettings => "flagSettings",
+        PermissionRuleSource::CliArg => "cliArg",
+        PermissionRuleSource::Command => "command",
+        PermissionRuleSource::Session => "session",
+        PermissionRuleSource::Builtin => "builtin",
+    }
+}
+
+/// 把规则原始字符串拆成工具名和规则内容：`Bash(git status)` 拆成 `Bash` 和 `git status`。
+fn split_raw_rule(raw: &str) -> PermissionRuleValue {
+    let raw = raw.trim();
+    match raw.split_once('(') {
+        Some((tool, rest)) => PermissionRuleValue {
+            tool_name: tool.trim().to_owned(),
+            rule_content: Some(rest.trim_end_matches(')').trim().to_owned()),
+        },
+        None => PermissionRuleValue {
+            tool_name: raw.to_owned(),
+            rule_content: None,
+        },
+    }
+}
+
 /// 通过配置模块读取和写入权限规则。
 pub struct SettingsPermissionRuleWriter {
     provider: SettingsProvider,
@@ -136,7 +190,11 @@ impl SettingsPermissionRuleWriter {
         &self,
         directory: Option<&Path>,
         source: PermissionRuleSource,
-    ) -> Result<PermissionRulesOfSource, PermissionError> {
+    ) -> Result<RulesOfSource, PermissionError> {
+        let empty = || RulesOfSource {
+            source,
+            ..Default::default()
+        };
         let config_source = config_source_of(source).ok_or_else(|| {
             PermissionError::InvalidRequest(format!("source {source:?} is not stored in settings"))
         })?;
@@ -147,20 +205,14 @@ impl SettingsPermissionRuleWriter {
             .await
             .map_err(store_error)?;
         let ConfigRead::Layer(view) = read else {
-            return Ok(PermissionRulesOfSource {
-                source,
-                ..Default::default()
-            });
+            return Ok(empty());
         };
         let Some(values) = view.layer.values else {
-            return Ok(PermissionRulesOfSource {
-                source,
-                ..Default::default()
-            });
+            return Ok(empty());
         };
         let value = serde_json::to_value(&values).map_err(store_error)?;
         let permissions = value.get("permissions").cloned().unwrap_or_default();
-        Ok(PermissionRulesOfSource {
+        Ok(RulesOfSource {
             source,
             allow: strings(&permissions, "allow"),
             deny: strings(&permissions, "deny"),
@@ -172,7 +224,7 @@ impl SettingsPermissionRuleWriter {
     pub async fn replace_permission_rules(
         &self,
         directory: Option<&Path>,
-        rules: &PermissionRulesOfSource,
+        rules: &RulesOfSource,
     ) -> Result<bool, PermissionError> {
         let config_source = config_source_of(rules.source).ok_or_else(|| {
             PermissionError::InvalidRequest(format!(
@@ -185,8 +237,8 @@ impl SettingsPermissionRuleWriter {
             ConfigSource::Project => WritableSource::Project,
             ConfigSource::Local => WritableSource::Local,
             _ => {
-                return Err(PermissionError::InvalidRequest(format!(
-                    "source {:?} cannot be written",
+                return Err(PermissionError::StoreFailure(format!(
+                    "additional settings cannot be written: {:?}",
                     rules.source
                 )));
             }
@@ -230,82 +282,64 @@ impl SettingsPermissionRuleWriter {
         Ok(result.changed)
     }
 
-    /// 向可编辑来源追加一条规则；已经存在时不重复写入。
+    /// 追加一条规则。工具名不能为空，内容级规则必须能被解析；已经存在时不重复写入。
     pub async fn add_permission_rule(
         &self,
-        request: EditPermissionRuleRequest,
-    ) -> Result<(), PermissionError> {
-        let EditPermissionRuleRequest {
-            source,
-            behavior,
-            raw_rule,
-            directory,
-        } = request;
-        if !is_editable_rule_source(source) {
-            return Err(PermissionError::InvalidRequest(format!(
-                "source {source:?} is read-only"
-            )));
+        request: AddPermissionRuleRequest,
+        directory: Option<&Path>,
+    ) -> Result<PermissionRuleItem, PermissionError> {
+        self.check_editable(request.source)?;
+        if request.rule_value.tool_name.trim().is_empty() {
+            return Err(PermissionError::InvalidRequest(
+                "ruleValue.toolName must not be empty".into(),
+            ));
         }
+        let raw_rule = request.rule_value.raw_rule();
         // 先确认规则能被解析，格式错误的规则不写入配置。
-        parse_permission_rule(&raw_rule, behavior, source)?;
-        let directory = directory.map(PathBuf::from);
+        parse_permission_rule(&raw_rule, request.behavior.into(), request.source)?;
         let mut current = self
-            .read_permission_rules(directory.as_deref(), source)
+            .read_permission_rules(directory, request.source)
             .await?;
-        let list = match behavior {
-            DecisionVote::Allow => &mut current.allow,
-            DecisionVote::Deny => &mut current.deny,
-            DecisionVote::Ask | DecisionVote::Abstain => &mut current.ask,
-        };
-        if list.iter().any(|rule| rule == &raw_rule) {
-            return Ok(());
+        let list = current.list_mut(request.behavior);
+        if !list.iter().any(|rule| rule == &raw_rule) {
+            list.push(raw_rule.clone());
+            self.replace_permission_rules(directory, &current).await?;
         }
-        list.push(raw_rule);
-        self.replace_permission_rules(directory.as_deref(), &current)
-            .await?;
-        Ok(())
+        Ok(PermissionRuleItem {
+            source: rule_source_name(request.source).to_owned(),
+            rule_behavior: request.behavior,
+            rule_value: request.rule_value,
+            raw_rule_string: raw_rule,
+            editable: true,
+        })
     }
 
-    /// 从可编辑来源删除一条规则，按原始字符串精确匹配。
+    /// 删除一条规则，按原始字符串精确匹配。返回是否删除了规则。
     pub async fn delete_permission_rule(
         &self,
-        request: EditPermissionRuleRequest,
-    ) -> Result<(), PermissionError> {
-        let EditPermissionRuleRequest {
-            source,
-            behavior,
-            raw_rule,
-            directory,
-        } = request;
-        if !is_editable_rule_source(source) {
-            return Err(PermissionError::InvalidRequest(format!(
-                "source {source:?} is read-only"
-            )));
-        }
-        let directory = directory.map(PathBuf::from);
+        request: DeletePermissionRuleRequest,
+        directory: Option<&Path>,
+    ) -> Result<bool, PermissionError> {
+        self.check_editable(request.source)?;
         let mut current = self
-            .read_permission_rules(directory.as_deref(), source)
+            .read_permission_rules(directory, request.source)
             .await?;
-        let list = match behavior {
-            DecisionVote::Allow => &mut current.allow,
-            DecisionVote::Deny => &mut current.deny,
-            DecisionVote::Ask | DecisionVote::Abstain => &mut current.ask,
-        };
+        let list = current.list_mut(request.behavior);
         let before = list.len();
-        list.retain(|rule| rule != &raw_rule);
+        list.retain(|rule| rule != &request.raw_rule_string);
         if list.len() == before {
-            return Err(PermissionError::RuleNotFound(raw_rule));
+            return Err(PermissionError::RuleNotFound(request.raw_rule_string));
         }
-        self.replace_permission_rules(directory.as_deref(), &current)
-            .await?;
-        Ok(())
+        self.replace_permission_rules(directory, &current).await?;
+        Ok(true)
     }
 
-    /// 查询各配置来源里的规则；没有规则的来源不返回。
-    pub async fn load_permission_rules(
+    /// 查询各配置来源里的规则，可以按行为过滤。
+    pub async fn list_permission_rules(
         &self,
         directory: Option<&Path>,
-    ) -> Result<Vec<PermissionRulesOfSource>, PermissionError> {
+        behavior: Option<RuleBehavior>,
+    ) -> Result<Vec<PermissionRuleItem>, PermissionError> {
         let sources = [
             PermissionRuleSource::UserSettings,
             PermissionRuleSource::AdditionalSettings,
@@ -313,14 +347,46 @@ impl SettingsPermissionRuleWriter {
             PermissionRuleSource::LocalSettings,
             PermissionRuleSource::FlagSettings,
         ];
-        let mut result = Vec::new();
+        let mut items = Vec::new();
         for source in sources {
             let rules = self.read_permission_rules(directory, source).await?;
-            if !(rules.allow.is_empty() && rules.deny.is_empty() && rules.ask.is_empty()) {
-                result.push(rules);
+            let editable = is_editable_rule_source(source);
+            for (rule_behavior, list) in [
+                (RuleBehavior::Allow, &rules.allow),
+                (RuleBehavior::Deny, &rules.deny),
+                (RuleBehavior::Ask, &rules.ask),
+            ] {
+                if behavior.is_some_and(|wanted| wanted != rule_behavior) {
+                    continue;
+                }
+                for raw in list {
+                    items.push(PermissionRuleItem {
+                        source: rule_source_name(source).to_owned(),
+                        rule_behavior,
+                        rule_value: split_raw_rule(raw),
+                        raw_rule_string: raw.clone(),
+                        editable,
+                    });
+                }
             }
         }
-        Ok(result)
+        Ok(items)
+    }
+
+    fn check_editable(&self, source: PermissionRuleSource) -> Result<(), PermissionError> {
+        if source == PermissionRuleSource::AdditionalSettings {
+            // 规格里这个来源可编辑，但配置模块没有提供写入它的入口。
+            return Err(PermissionError::StoreFailure(
+                "additional settings cannot be written".into(),
+            ));
+        }
+        if !is_editable_rule_source(source) {
+            return Err(PermissionError::InvalidRequest(format!(
+                "source {} is read-only",
+                rule_source_name(source)
+            )));
+        }
+        Ok(())
     }
 }
 
@@ -335,9 +401,11 @@ impl PermissionSettingsWriter for SettingsPermissionRuleWriter {
             let source = rule_source_by_name(source).ok_or_else(|| {
                 ApprovalError::InvalidRequest(format!("unknown rule source: {source}"))
             })?;
-            if !is_editable_rule_source(source) {
+            if !is_editable_rule_source(source)
+                || source == PermissionRuleSource::AdditionalSettings
+            {
                 return Err(ApprovalError::InvalidRequest(format!(
-                    "rule source {source:?} is read-only"
+                    "rule source {source:?} cannot be written"
                 )));
             }
             let directory = directory.map(PathBuf::from);

@@ -1,5 +1,6 @@
 //! 权限插件装配：发布会话权限服务、规则检查项和六种内置模式；waterfall 事件接入待确认。
 use crate::permission_approval::publish_permission_events::rules_updated_event;
+use crate::permission_evaluate::list_available_permission_modes::ListAvailablePermissionModesImpl;
 use crate::permission_evaluate::session_permission_adapters::{
     SessionMetaPermissionModeStore, SessionServiceDirectoryReader,
 };
@@ -8,13 +9,10 @@ use crate::permission_evaluate::{PermissionConfig, SessionPermissionMode};
 use crate::permission_modes::{
     AcceptEditsMode, AutoMode, BypassPermissionsMode, DefaultMode, DontAskMode, PlanMode,
 };
+use crate::permission_rules::SyncConfiguredPermissionRules;
 use crate::permission_rules::{
     EditConfiguredPermissionRules, EvaluatePermissionRules, GetPermissionRuleMatcherWithDefaults,
-    ManagePermissionRules, MemoryRuleStore,
-    load_permission_rules::{
-        load_builtin_permission_rules, load_configured_permission_rules,
-        sync_configured_permission_rules,
-    },
+    ManagePermissionRules, MemoryRuleStore, load_permission_rules::load_builtin_permission_rules,
 };
 use configuration_and_feature_flags_contracts::services::{
     ConfigChanged, SettingsChange, SettingsProvider, SettingsWriter,
@@ -29,6 +27,7 @@ use cordis_plugin_sdk::{
 };
 use permission_approval_contracts::permission::{PermissionMode, PermissionPolicy};
 use permission_approval_contracts::permission_rules::RuleManagement;
+use permission_approval_contracts::services::permission::ListAvailablePermissionModesService;
 use permission_approval_contracts::services::permission::events::{
     PermissionModeChanged, PermissionModeChangedProperties, PermissionRulesUpdated, event_timestamp,
 };
@@ -128,6 +127,7 @@ impl Plugin for PermissionEvaluatePlugin {
         let config = &config;
         // 1. 会话权限状态：权限插件自己的内存记录。
         let modes = Arc::new(CordisGetPermissionMode(ctx.context().clone()));
+        let modes_for_modes = modes.clone();
         // 模式切换后发布 permission.mode_changed 事件。
         let mode_context = ctx.context().clone();
         let sessions = Arc::new(
@@ -156,6 +156,7 @@ impl Plugin for PermissionEvaluatePlugin {
             })),
         );
         let session_records = sessions.clone();
+        let session_records_for_modes = sessions.clone();
         ctx.provide(Arc::new(SessionPermissionModeService::new(sessions)))
             .map_err(std::io::Error::other)?;
         // 2. 规则：作为一个可选检查项接入，启动时加载内置规则和配置里的规则。
@@ -181,32 +182,42 @@ impl Plugin for PermissionEvaluatePlugin {
         load_builtin_permission_rules(&rules)
             .await
             .map_err(std::io::Error::other)?;
-        // 启动时读取一次配置：加载其中的权限规则，并取得 bypass 模式的禁用设置。
-        // TODO(配置插件接入)：配置变更事件（config.changed）接入后，在收到事件时重新加载规则。
-        let mut settings = crate::permission_evaluate::config::PermissionSettings::default();
-        if let Some(reader) = &config.settings_reader {
-            // 配置读取失败不阻止插件启动：规则按空配置处理，默认模式回退 default。
-            settings = reader
-                .read_permission_settings(default_working_directory.as_deref())
-                .await
+        // bypass 模式的禁用设置：每次读取配置时更新。
+        let bypass_disabled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        // 规则加载器：启动时加载默认工作目录的配置规则；其他工作目录在第一次参与判断时加载；
+        // 配置变化后，全局来源刷新所有已加载的工作目录，项目来源只刷新该项目的目录。
+        let rule_sync = config.settings_reader.clone().map(|reader| {
+            Arc::new(SyncConfiguredPermissionRules::new(
+                rules.clone(),
+                reader,
+                bypass_disabled.clone(),
+            ))
+        });
+        if let Some(rule_sync) = &rule_sync {
+            let directory = default_working_directory
+                .as_deref()
+                .and_then(|directory| directory.to_str())
                 .unwrap_or_default();
+            // 配置读取失败不阻止插件启动：该目录的规则为空，下次判断时会重新加载。
+            let _ = rule_sync.load_directory(directory.to_owned()).await;
         }
-        load_configured_permission_rules(&rules, &settings, default_working_directory.as_deref())
-            .await
+        // 规则检查项：会话的工作目录第一次参与判断时，先加载该目录配置里的规则。
+        let policy = match &rule_sync {
+            Some(rule_sync) => {
+                let rule_sync = rule_sync.clone();
+                EvaluatePermissionRules::new(rules.clone()).with_load_directory(Arc::new(
+                    move |directory| rule_sync.clone().load_directory(directory),
+                ))
+            }
+            None => EvaluatePermissionRules::new(rules.clone()),
+        };
+        provide_policy(&ctx, Arc::new(policy) as Arc<dyn PermissionPolicy>)
             .map_err(std::io::Error::other)?;
-        provide_policy(
-            &ctx,
-            Arc::new(EvaluatePermissionRules(rules.clone())) as Arc<dyn PermissionPolicy>,
-        )
-        .map_err(std::io::Error::other)?;
         // 规则管理服务使用同一个规则存储，供授权处理和外部管理使用。
         ctx.provide(Arc::new(RuleManagementService::new(
             rules.clone() as Arc<dyn RuleManagement>
         )))
         .map_err(std::io::Error::other)?;
-        let bypass_disabled = Arc::new(std::sync::atomic::AtomicBool::new(
-            settings.disable_bypass_permissions,
-        ));
         // 3. 六种内置模式通过模式注册能力提供给 Cordis，编排按模式 ID 查找。
         let builtin_modes: Vec<Arc<dyn PermissionMode>> = vec![
             Arc::new(DefaultMode),
@@ -219,48 +230,32 @@ impl Plugin for PermissionEvaluatePlugin {
         for mode in builtin_modes {
             provide_mode(&ctx, mode).map_err(std::io::Error::other)?;
         }
-        // 规则增删查接口：配置模块可读写时提供。
-        if let (Some(writer), Some(reader)) = (rule_writer, config.settings_reader.clone()) {
+        // 规则查询、新增和删除接口：配置模块可读写时提供。
+        if let (Some(writer), Some(rule_sync)) = (rule_writer, rule_sync.clone()) {
             ctx.provide(Arc::new(EditPermissionRulesService::new(Arc::new(
                 EditConfiguredPermissionRules::new(
                     writer,
-                    rules.clone(),
-                    reader,
+                    rule_sync,
                     default_working_directory.clone(),
                 ),
             ))))
             .map_err(std::io::Error::other)?;
         }
-        // 配置变化后重新加载规则，并更新 bypass 的禁用设置。
-        // TODO(配置变更范围)：项目配置按变更的项目目录重新加载；其他来源的配置对所有工作目录生效，
-        // 目前只刷新默认工作目录，其他已打开工作目录的规则待补充刷新方式。
-        if let Some(reader) = config.settings_reader.clone() {
-            let rules = rules.clone();
-            let bypass_disabled = bypass_disabled.clone();
-            let default_directory = default_working_directory.clone();
+        // 可用权限模式查询接口。
+        ctx.provide(Arc::new(ListAvailablePermissionModesService::new(
+            Arc::new(ListAvailablePermissionModesImpl::new(
+                session_records_for_modes.clone(),
+                modes_for_modes.clone(),
+            )),
+        )))
+        .map_err(std::io::Error::other)?;
+        // 配置变化后刷新规则和 bypass 的禁用设置。
+        if let Some(rule_sync) = rule_sync {
             ctx.on::<ConfigChanged>(
                 Listener::observer(move |_, change: SettingsChange| {
-                    let (rules, reader, bypass_disabled) =
-                        (rules.clone(), reader.clone(), bypass_disabled.clone());
-                    let directory = change
-                        .project_root
-                        .clone()
-                        .or_else(|| default_directory.clone());
+                    let rule_sync = rule_sync.clone();
                     async move {
-                        if let Ok(settings) =
-                            reader.read_permission_settings(directory.as_deref()).await
-                        {
-                            bypass_disabled.store(
-                                settings.disable_bypass_permissions,
-                                std::sync::atomic::Ordering::SeqCst,
-                            );
-                            let _ = sync_configured_permission_rules(
-                                &rules,
-                                &settings,
-                                directory.as_deref(),
-                            )
-                            .await;
-                        }
+                        let _ = rule_sync.reload_changed_settings(&change).await;
                         Ok::<(), CallbackError>(())
                     }
                 })

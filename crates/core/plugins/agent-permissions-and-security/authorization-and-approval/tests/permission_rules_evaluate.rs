@@ -112,7 +112,7 @@ async fn vote(
     repository: &Arc<ManagePermissionRules>,
     eval: &Evaluation,
 ) -> Result<VoteWithReason, PermissionError> {
-    let policy = EvaluatePermissionRules(repository.clone());
+    let policy = EvaluatePermissionRules::new(repository.clone());
     let snapshot = policy.snapshot(&eval.request.scope).await?;
     snapshot.evaluate(eval).await
 }

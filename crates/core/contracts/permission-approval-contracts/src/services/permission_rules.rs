@@ -44,7 +44,7 @@ impl RuleManagement for RuleManagementService {
     }
 }
 
-/// 对外提供规则增删查的 Cordis 服务。
+/// 对外提供规则查询、新增和删除的 Cordis 服务。
 pub struct EditPermissionRulesService(Arc<dyn EditPermissionRules>);
 impl EditPermissionRulesService {
     /// 包装规则增删查的业务实现。
@@ -58,20 +58,20 @@ impl Service for EditPermissionRulesService {
 impl EditPermissionRules for EditPermissionRulesService {
     fn add_permission_rule(
         &self,
-        request: EditPermissionRuleRequest,
-    ) -> crate::permission::PermissionFuture<'_, ()> {
+        request: AddPermissionRuleRequest,
+    ) -> crate::permission::PermissionFuture<'_, AddPermissionRuleReceipt> {
         self.0.add_permission_rule(request)
     }
     fn delete_permission_rule(
         &self,
-        request: EditPermissionRuleRequest,
-    ) -> crate::permission::PermissionFuture<'_, ()> {
+        request: DeletePermissionRuleRequest,
+    ) -> crate::permission::PermissionFuture<'_, bool> {
         self.0.delete_permission_rule(request)
     }
-    fn load_permission_rules(
+    fn list_permission_rules(
         &self,
-        directory: Option<String>,
-    ) -> crate::permission::PermissionFuture<'_, Vec<PermissionRulesOfSource>> {
-        self.0.load_permission_rules(directory)
+        query: ListPermissionRulesQuery,
+    ) -> crate::permission::PermissionFuture<'_, Vec<PermissionRuleItem>> {
+        self.0.list_permission_rules(query)
     }
 }

@@ -39,6 +39,33 @@ pub struct SessionPermissionMode {
 }
 
 impl SessionPermissionMode {
+    /// 按会话 ID 找到这个会话的权限记录，不会建立新记录。
+    pub fn find_session_permission_mode(&self, session_id: &str) -> Option<SessionSnapshot> {
+        self.lock()
+            .ok()?
+            .sessions
+            .values()
+            .find(|snapshot| snapshot.scope.session == session_id)
+            .cloned()
+    }
+
+    /// 按会话 ID 找到记录所在的作用域；这个会话还没有记录时，使用只含会话 ID 的作用域。
+    fn scope_of_session(&self, session_id: &str) -> EvaluationScope {
+        self.lock()
+            .ok()
+            .and_then(|data| {
+                data.sessions
+                    .values()
+                    .find(|snapshot| snapshot.scope.session == session_id)
+                    .map(|snapshot| snapshot.scope.clone())
+            })
+            .unwrap_or_else(|| EvaluationScope {
+                subject: "*".into(),
+                workspace: None,
+                session: session_id.to_owned(),
+            })
+    }
+
     /// 使用模式查询接口和两个可选的读取入口创建实例。
     pub fn new(
         modes: Arc<dyn GetPermissionMode>,
@@ -447,6 +474,42 @@ impl ManageSessionPermissionMode for SessionPermissionMode {
             data.sessions.remove(&scope);
             data.receipts.retain(|(s, _), _| *s != scope);
             Ok(())
+        })
+    }
+
+    fn query_session_permission_mode(&self, session_id: &str) -> PermissionFuture<'_, String> {
+        // 先复制会话 ID，异步块不借用入参。
+        let session_id = session_id.to_owned();
+        Box::pin(async move {
+            let scope = self.scope_of_session(&session_id);
+            Ok(self
+                .get_session_permission_mode(scope)
+                .await?
+                .binding
+                .mode_id)
+        })
+    }
+
+    fn switch_session_permission_mode<'a>(
+        &'a self,
+        session_id: &'a str,
+        new_mode: &'a str,
+    ) -> PermissionFuture<'a, String> {
+        Box::pin(async move {
+            let scope = self.scope_of_session(session_id);
+            match self
+                .set_session_permission_mode(scope.clone(), Some(new_mode.to_owned()))
+                .await
+            {
+                Ok(snapshot) => Ok(snapshot.binding.mode_id),
+                // 门控不通过时返回原来的模式，不返回错误。
+                Err(PermissionError::ModeUnavailable(_)) => Ok(self
+                    .get_session_permission_mode(scope)
+                    .await?
+                    .binding
+                    .mode_id),
+                Err(error) => Err(error),
+            }
         })
     }
 

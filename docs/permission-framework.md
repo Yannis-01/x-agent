@@ -126,6 +126,42 @@ evaluate_permission
 
 规则来源按配置模块的分层记录（用户配置记为用户规则，项目配置记为项目规则）。配置里的规则只在插件启动时加载一次，配置变更后重新加载需要接入配置模块的变更事件（见中文 TODO）。额外工作目录在每次判断时按会话的工作目录从配置读取；审批等待超时和 bypass 禁用设置在插件启动时读取一次。
 
+## 对外接口对照
+
+权限和审批两个插件通过 Cordis 服务对外提供《权限与审批模块接口规格》里的接口。HTTP 层的请求和响应结构由 `core-openapi`、`core-wire` 里的定义负责，服务方法的入参和出参与它们一一对应。
+
+| 接口 | 提供服务的插件 | 服务与方法 | 状态 |
+|---|---|---|---|
+| permission.list 查询待审批列表 | 审批 | `PermissionApprovalService::list_pending_permissions` | 已实现 |
+| permission.reply 回复审批 | 审批 | `PermissionApprovalService::reply_permission` | 已实现 |
+| permission.modes 可用权限模式 | 权限 | `ListAvailablePermissionModesService::list_available_permission_modes` | 已实现 |
+| permission.rules.list 查询规则 | 权限 | `EditPermissionRulesService::list_permission_rules` | 已实现 |
+| permission.rules.add 新增规则 | 权限 | `EditPermissionRulesService::add_permission_rule` | 已实现 |
+| permission.rules.delete 删除规则 | 权限 | `EditPermissionRulesService::delete_permission_rule` | 已实现 |
+| permission.explain 审批风险解释 | 审批 | `ExplainPermission` | 未实现，依赖模型服务的调用方式 |
+| query_session_permission_mode 查询会话模式 | 权限 | `SessionPermissionModeService::query_session_permission_mode` | 已实现 |
+| switch_session_permission_mode 切换会话模式 | 权限 | `SessionPermissionModeService::switch_session_permission_mode` | 已实现 |
+
+几条需要知道的行为：
+
+- **回复审批**：重复回复同一个请求返回成功；请求不存在返回 404；请求已取消或过期返回 410；没有传回复决策时按拒绝处理；“始终允许”写入配置失败时降级为“允许一次”。
+- **查询可用模式**：会话 ID、工作目录、工作空间 ID 都没有传时只返回 default 模式。
+- **切换会话模式**：只传会话 ID；门控不通过时返回原来的模式，不返回错误。
+- **规则增删查**：`directory` 和 `workspace` 都是可选项；只读来源返回 400，规则不存在返回 404。配置模块没有提供写附加配置（`additionalSettings`）的入口，往它写规则时返回 500。
+- **工作目录的确定**：规格要求 `directory` 为空时取当前会话的工作目录，或用 `workspace` 反查。这两种方式目前都没有来源，接口里也没有会话信息，所以现在退回默认工作目录，代码里标有 TODO。
+
+### 错误与 HTTP 状态码
+
+`PermissionError::http_status()` 和 `ApprovalError::http_status()` 给出每个错误对应的状态码，HTTP 层可以直接使用。
+
+| 状态码 | 触发场景 |
+|---|---|
+| 400 | 参数或规则格式错误；来源只读；回复的选择无效 |
+| 401、403 | 由接口的鉴权层返回，权限模块不产生 |
+| 404 | 请求或会话不存在；要删除的规则不存在 |
+| 410 | 回复一个已取消或已过期的审批请求 |
+| 500 | 配置或存储不可用；附加配置不可写；请求已回复且与之前的决定冲突；容量等内部限制 |
+
 ## 配置模块怎么接入
 
 两个插件都把配置模块声明为可选依赖（`InjectSpec::optional`）：挂载了配置插件就通过它读取，没有挂载就使用插件自带的配置。

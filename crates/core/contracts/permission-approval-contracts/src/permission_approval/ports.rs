@@ -5,6 +5,9 @@ use std::{future::Future, pin::Pin, sync::Arc};
 pub type ApprovalFuture<'a, T> =
     Pin<Box<dyn Future<Output = Result<T, ApprovalError>> + Send + 'a>>;
 
+/// 列表接口默认返回的待审批请求数量上限。
+pub const DEFAULT_PENDING_PAGE_SIZE: usize = 100;
+
 /// Public independent approval business service.
 pub trait ManagePermissionApproval: Send + Sync {
     /// Create a request or return its retained semantic equivalent.
@@ -31,6 +34,68 @@ pub trait ManagePermissionApproval: Send + Sync {
         access: ApprovalAccess,
         command: ReplyAsk,
     ) -> ApprovalFuture<'_, ReplyReceipt>;
+    /// SDK HTTP 接口 permission.list：返回全部待审批请求，字段与接口规格一致。
+    /// directory 和 workspace 目前只是兼容字段。
+    fn list_pending_permissions(
+        &self,
+        a: ApprovalAccess,
+        q: ListPendingPermissionsQuery,
+    ) -> ApprovalFuture<'_, PendingPermissions> {
+        Box::pin(async move {
+            let _ = q;
+            let scope = a.scope.clone();
+            let page = self
+                .get_pending_permission_asks(
+                    a,
+                    PendingAskQuery {
+                        scope,
+                        after: None,
+                        limit: DEFAULT_PENDING_PAGE_SIZE,
+                    },
+                )
+                .await?;
+            Ok(PendingPermissions {
+                permissions: page
+                    .requests
+                    .iter()
+                    .map(PendingPermission::from_view)
+                    .collect(),
+            })
+        })
+    }
+    /// SDK HTTP 接口 permission.reply：允许一次、始终允许或拒绝。
+    /// 返回 true 表示成功；同一个请求重复回复也返回 true。
+    /// 请求不存在返回 NotFound，请求已取消或过期返回 Gone。
+    fn reply_permission(
+        &self,
+        a: ApprovalAccess,
+        command: ReplyPermission,
+    ) -> ApprovalFuture<'_, bool> {
+        Box::pin(async move {
+            let current = self
+                .get_permission_ask(a.clone(), command.request_id.clone())
+                .await?;
+            match current.state {
+                AskState::Cancelled | AskState::Expired => {
+                    return Err(ApprovalError::Gone(current.state));
+                }
+                AskState::Approved | AskState::Rejected => return Ok(true),
+                AskState::Pending => {}
+            }
+            let choice = command.reply.unwrap_or(ReplyChoice::Reject);
+            self.reply_permission_approval(
+                a,
+                ReplyAsk {
+                    request_id: command.request_id,
+                    command_id: format!("sdk.reply:{choice:?}"),
+                    choice,
+                    message: command.message,
+                },
+            )
+            .await
+            .map(|_| true)
+        })
+    }
     /// Observe until the request and any effect are complete.
     fn wait_permission_approval(
         &self,
@@ -145,6 +210,19 @@ pub struct StoreOutcome<T> {
 
 /// Replaceable atomic approval backend.
 pub trait ApprovalStore: Send + Sync {
+    /// 列出所有会话范围下的待审批请求，最多返回 limit 条。默认实现返回空列表。
+    fn list_all_pending(
+        &self,
+        limit: usize,
+    ) -> ApprovalFuture<'_, StoreOutcome<Vec<AskRequestView>>> {
+        Box::pin(async move {
+            let _ = limit;
+            Ok(StoreOutcome {
+                result: Ok(Vec::new()),
+                events: Vec::new(),
+            })
+        })
+    }
     /// Look up retained semantic creation before validating new handler availability.
     fn lookup_creation(&self, request: &CreateAskRequest) -> ApprovalFuture<'_, Option<AskRecord>>;
     /// Atomically insert or replay a semantic equivalent.

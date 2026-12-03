@@ -1,21 +1,19 @@
-//! 二期：规则增删查接口。增删都写入配置文件，再把该工作目录的规则重新加载到内存。
-use super::{
-    load_permission_rules::sync_configured_permission_rules,
-    manage_permission_rules::ManagePermissionRules,
-};
+//! 二期：规则的查询、新增和删除，入参出参与 SDK HTTP 接口 permission.rules.* 一致。
+//! 增删都写入配置文件，再按规则来源刷新内存里的规则。
+use super::SyncConfiguredPermissionRules;
 use crate::permission_evaluate::write_permission_settings::SettingsPermissionRuleWriter;
 use permission_approval_contracts::permission::PermissionFuture;
 use permission_approval_contracts::permission_rules::{
-    EditPermissionRuleRequest, EditPermissionRules, PermissionRulesOfSource,
+    AddPermissionRuleReceipt, AddPermissionRuleRequest, DeletePermissionRuleRequest,
+    EditPermissionRules, ListPermissionRulesQuery, PermissionRuleItem,
 };
 use std::path::PathBuf;
 use std::sync::Arc;
 
-/// 规则增删查的实现：写入配置后，用最新的配置刷新内存里的规则。
+/// 规则查询、新增和删除的实现。
 pub struct EditConfiguredPermissionRules {
     writer: Arc<SettingsPermissionRuleWriter>,
-    rules: Arc<ManagePermissionRules>,
-    read_settings: Arc<dyn crate::permission_evaluate::config::ReadPermissionSettings>,
+    sync: Arc<SyncConfiguredPermissionRules>,
     default_working_directory: Option<PathBuf>,
 }
 
@@ -23,66 +21,81 @@ impl EditConfiguredPermissionRules {
     /// 创建规则增删查入口。
     pub fn new(
         writer: Arc<SettingsPermissionRuleWriter>,
-        rules: Arc<ManagePermissionRules>,
-        read_settings: Arc<dyn crate::permission_evaluate::config::ReadPermissionSettings>,
+        sync: Arc<SyncConfiguredPermissionRules>,
         default_working_directory: Option<PathBuf>,
     ) -> Self {
         Self {
             writer,
-            rules,
-            read_settings,
+            sync,
             default_working_directory,
         }
     }
 
+    /// 目标工作目录：优先使用 directory；没有时使用默认工作目录。
+    // TODO(默认工作目录)：规格要求 directory 为空时取当前会话的工作目录，或用 workspace 反查，
+    // 这两种方式都还没有来源，目前退回默认工作目录。
     fn directory(&self, directory: Option<String>) -> Option<PathBuf> {
         directory
+            .filter(|directory| !directory.trim().is_empty())
             .map(PathBuf::from)
             .or_else(|| self.default_working_directory.clone())
     }
 
-    /// 写入配置后刷新该工作目录的规则。刷新失败时规则仍在配置里，下次配置变更会再加载。
+    /// 写入配置后由配置变更通知负责刷新；这里再刷新一次，保证调用返回时规则已经生效。
     async fn reload(
         &self,
+        source: permission_approval_contracts::permission_rules::PermissionRuleSource,
         directory: Option<PathBuf>,
-    ) -> Result<(), permission_approval_contracts::permission::PermissionError> {
-        let settings = self
-            .read_settings
-            .read_permission_settings(directory.as_deref())
+    ) {
+        let _ = self
+            .sync
+            .reload_rule_source(source, directory.as_deref())
             .await;
-        if let Ok(settings) = settings {
-            sync_configured_permission_rules(&self.rules, &settings, directory.as_deref()).await?;
-        }
-        Ok(())
     }
 }
 
 impl EditPermissionRules for EditConfiguredPermissionRules {
-    fn add_permission_rule(&self, request: EditPermissionRuleRequest) -> PermissionFuture<'_, ()> {
+    fn add_permission_rule(
+        &self,
+        request: AddPermissionRuleRequest,
+    ) -> PermissionFuture<'_, AddPermissionRuleReceipt> {
         Box::pin(async move {
             let directory = self.directory(request.directory.clone());
-            self.writer.add_permission_rule(request).await?;
-            self.reload(directory).await
+            let source = request.source;
+            let rule = self
+                .writer
+                .add_permission_rule(request, directory.as_deref())
+                .await?;
+            self.reload(source, directory).await;
+            Ok(AddPermissionRuleReceipt {
+                success: true,
+                rule,
+            })
         })
     }
     fn delete_permission_rule(
         &self,
-        request: EditPermissionRuleRequest,
-    ) -> PermissionFuture<'_, ()> {
+        request: DeletePermissionRuleRequest,
+    ) -> PermissionFuture<'_, bool> {
         Box::pin(async move {
             let directory = self.directory(request.directory.clone());
-            self.writer.delete_permission_rule(request).await?;
-            self.reload(directory).await
+            let source = request.source;
+            let deleted = self
+                .writer
+                .delete_permission_rule(request, directory.as_deref())
+                .await?;
+            self.reload(source, directory).await;
+            Ok(deleted)
         })
     }
-    fn load_permission_rules(
+    fn list_permission_rules(
         &self,
-        directory: Option<String>,
-    ) -> PermissionFuture<'_, Vec<PermissionRulesOfSource>> {
+        query: ListPermissionRulesQuery,
+    ) -> PermissionFuture<'_, Vec<PermissionRuleItem>> {
         Box::pin(async move {
-            let directory = self.directory(directory);
+            let directory = self.directory(query.directory);
             self.writer
-                .load_permission_rules(directory.as_deref())
+                .list_permission_rules(directory.as_deref(), query.behavior)
                 .await
         })
     }

@@ -24,10 +24,34 @@ pub fn workspace_rule_scope(directory: &str) -> EvaluationScope {
 /// 把一次判断用到的三层规则在判断时取齐，避免切换模式或目录时混用。
 struct LayeredRuleSnapshot {
     rules: Arc<ManagePermissionRules>,
+    load_directory: Option<super::sync_configured_rules::LoadDirectoryHook>,
 }
 
 /// 可选的规则检查项；移除此实现不需要修改权限判断主流程。
-pub struct EvaluatePermissionRules(pub Arc<ManagePermissionRules>);
+pub struct EvaluatePermissionRules {
+    rules: Arc<ManagePermissionRules>,
+    // 工作目录第一次参与判断前调用，用来加载该目录配置里的规则；没有配置时为空。
+    load_directory: Option<super::sync_configured_rules::LoadDirectoryHook>,
+}
+
+impl EvaluatePermissionRules {
+    /// 只使用内存里已有的规则。
+    pub fn new(rules: Arc<ManagePermissionRules>) -> Self {
+        Self {
+            rules,
+            load_directory: None,
+        }
+    }
+
+    /// 工作目录第一次参与判断前先执行这个加载动作。
+    pub fn with_load_directory(
+        mut self,
+        load: super::sync_configured_rules::LoadDirectoryHook,
+    ) -> Self {
+        self.load_directory = Some(load);
+        self
+    }
+}
 impl PermissionPolicy for EvaluatePermissionRules {
     fn descriptor(&self) -> PolicyDescriptor {
         PolicyDescriptor {
@@ -40,7 +64,8 @@ impl PermissionPolicy for EvaluatePermissionRules {
     ) -> PermissionFuture<'a, Arc<dyn PolicySnapshot>> {
         Box::pin(async move {
             Ok(Arc::new(LayeredRuleSnapshot {
-                rules: self.0.clone(),
+                rules: self.rules.clone(),
+                load_directory: self.load_directory.clone(),
             }) as Arc<dyn PolicySnapshot>)
         })
     }
@@ -57,6 +82,10 @@ impl PolicySnapshot for LayeredRuleSnapshot {
                 .as_deref()
                 .and_then(|p| p.to_str())
             {
+                // 这个工作目录第一次参与判断时，先把它配置里的规则加载进来。
+                if let Some(load) = &self.load_directory {
+                    load(directory.to_owned()).await?;
+                }
                 layers.push(self.rules.snapshot(workspace_rule_scope(directory)).await?);
             }
             layers.push(self.rules.snapshot(eval.request.scope.clone()).await?);

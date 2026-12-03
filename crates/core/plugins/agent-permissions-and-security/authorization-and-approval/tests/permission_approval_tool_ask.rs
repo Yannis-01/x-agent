@@ -365,3 +365,55 @@ async fn sdv_tool_ask_route() {
     );
     owner.dispose().await.unwrap();
 }
+
+/// SDV for "always allow" on a tool ask.
+/// # Brief
+/// A tool ask offers "always"; approving it with always downgrades to once when no settings writer is
+/// mounted, still resolves the ask as Allow and records the downgrade.
+#[tokio::test]
+async fn sdv_tool_ask_always_downgrades_without_settings_writer() {
+    let rt = support::permission_evaluate::runtime();
+    // 这个测试需要插件内置的“始终允许”授权处理器。
+    let owner = rt
+        .context()
+        .spawn(
+            cordis_plugin_sdk::PreparedPlugin::prepare(
+                codeagent_plugin_authorization_and_approval::PermissionApprovalPlugin,
+                codeagent_plugin_authorization_and_approval::ApprovalConfig::default(),
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let m = support::permission_approval::TestManager(
+        rt.context().get::<PermissionApprovalService>().unwrap(),
+    );
+    let handler = HandleToolExecuteAsk::new(Arc::new(ServiceApproval(
+        rt.context().get::<PermissionApprovalService>().unwrap(),
+    )));
+    let mut pending = start(&handler, ask_request("call-always"));
+    still_pending(&mut pending).await;
+    let page = m
+        .get_pending_permission_asks(access(), pending_query())
+        .await
+        .unwrap();
+    assert!(
+        page.requests[0]
+            .allowed_replies
+            .contains(&ReplyChoice::Always)
+    );
+    m.reply_permission_approval(
+        access(),
+        reply(&page.requests[0].id, "r", ReplyChoice::Always),
+    )
+    .await
+    .unwrap();
+    assert_eq!(pending.await, ToolExecuteAskResolution::Allow);
+    let stored = m
+        .get_permission_ask(access(), page.requests[0].id.clone())
+        .await
+        .unwrap();
+    assert_eq!(stored.state, AskState::Approved);
+    assert!(stored.was_downgraded);
+    owner.dispose().await.unwrap();
+}

@@ -3,6 +3,7 @@
 //!
 //! TODO(工具运行时接入)：工具模块的 ToolAskHandlerPlugin 和 ToolAskInput 还没有合并进本分支。
 //! 合并后由插件装配把 ToolAskInput 转换成这里的 ToolExecuteAskRequest，并通过 ToolAskHandlerPlugin 挂载本处理器。
+use permission_approval_contracts::permission::{DecisionVote, EvaluationScope};
 use permission_approval_contracts::permission_approval::*;
 use serde_json::{Value, json};
 use std::{
@@ -125,6 +126,55 @@ fn binding_digest(request: &ToolExecuteAskRequest) -> [u8; 32] {
     digest
 }
 
+/// 工具询问默认的“始终允许”计划：把这次调用的允许规则写入项目本地配置（localSettings）。
+/// 写入失败时审批模块会把这次回复降级为“允许一次”。
+// TODO(始终允许的规则内容)：命令类工具按命令文本生成规则，其他工具按工具名生成；
+// 更精确的规则（例如按命令前缀）待确认后补充。
+fn always_allow_plan(request: &ToolExecuteAskRequest) -> AlwaysAuthorizationPlan {
+    let matcher = if matches!(request.tool_name.as_str(), "Bash" | "PowerShell") {
+        (
+            "command_content",
+            json!({ "tool": request.tool_name, "pattern": request.arguments.get("command").cloned().unwrap_or(Value::Null) }),
+        )
+    } else {
+        ("tool_name_equals", json!({ "name": request.tool_name }))
+    };
+    let raw = match &request.arguments.get("command") {
+        Some(command) if matches!(request.tool_name.as_str(), "Bash" | "PowerShell") => {
+            format!(
+                "{}({})",
+                request.tool_name,
+                command.as_str().unwrap_or_default()
+            )
+        }
+        _ => request.tool_name.clone(),
+    };
+    let rule = permission_approval_contracts::permission_rules::RuleSpec {
+        id: format!("LocalSettings/{raw}"),
+        matcher_id: matcher.0.into(),
+        behavior: DecisionVote::Allow,
+        parameters: matcher.1,
+        source:
+            permission_approval_contracts::permission_rules::PermissionRuleSource::LocalSettings,
+    };
+    AlwaysAuthorizationPlan {
+        handler_id: "settings_rule_grant".into(),
+        plan_schema: "settings-rule-grant/v1".into(),
+        parameters: json!({
+            "scope": EvaluationScope {
+                subject: request.subject.clone(),
+                workspace: request.workspace.clone(),
+                session: request.session.clone().unwrap_or_default(),
+            },
+            // 写入配置不依赖内存规则的版本，这里固定为 0。
+            "expected_revision": 0,
+            "rules": [rule],
+            "source": "localSettings",
+        }),
+        authorization_summary: format!("始终允许执行工具 {}", request.tool_name),
+    }
+}
+
 fn presentation(request: &ToolExecuteAskRequest) -> AskPresentation {
     let mut reasons = Vec::new();
     let _ = reasons.try_reserve(request.reasons.len());
@@ -182,7 +232,7 @@ impl ResolveToolExecuteAsk for dyn ManagePermissionApproval {
             },
             presentation: presentation(&request),
             timeout: None,
-            always_plan: None,
+            always_plan: Some(always_allow_plan(&request)),
         };
         let Ok(receipt) = self.create_permission_ask(access.clone(), create).await else {
             return ToolExecuteAskResolution::Unavailable;

@@ -166,3 +166,24 @@ impl std::fmt::Debug for Evaluation {
             .finish()
     }
 }
+
+/// SDK HTTP 接口返回的状态码：参数错误 400，找不到 404，其余按 500 处理。
+/// 401（未认证）和 403（权限不足）由接口的鉴权层返回，不在权限模块里产生。
+impl PermissionError {
+    /// 这个错误对应的 HTTP 状态码。
+    pub fn http_status(&self) -> u16 {
+        match self {
+            Self::InvalidRequest(_) => 400,
+            Self::RuleNotFound(_) | Self::SessionNotFound => 404,
+            Self::ModeUnavailable(_)
+            | Self::ModeStateIncompatible
+            | Self::StateConflict
+            | Self::IdempotencyConflict
+            | Self::PolicyUnavailable(_)
+            | Self::MatcherUnavailable(_)
+            | Self::MatcherIncompatible
+            | Self::RevisionConflict
+            | Self::StoreFailure(_) => 500,
+        }
+    }
+}

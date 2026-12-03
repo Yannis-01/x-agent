@@ -39,6 +39,14 @@ impl ManagePermissionApproval for PermissionApprovalService {
     ) -> ApprovalFuture<'_, PendingAskPage> {
         self.0.get_pending_permission_asks(a, q)
     }
+    /// 列出全部待审批请求，转发给业务实现。
+    fn list_pending_permissions(
+        &self,
+        a: ApprovalAccess,
+        q: ListPendingPermissionsQuery,
+    ) -> ApprovalFuture<'_, PendingPermissions> {
+        self.0.list_pending_permissions(a, q)
+    }
     fn reply_permission_approval(
         &self,
         a: ApprovalAccess,

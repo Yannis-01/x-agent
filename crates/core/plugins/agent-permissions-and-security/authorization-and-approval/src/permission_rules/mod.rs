@@ -9,6 +9,7 @@ pub mod match_permission_rules;
 pub mod parse_permission_command;
 pub mod parse_permission_rules;
 pub mod preprocess_permission_command;
+pub mod sync_configured_rules;
 pub use edit_permission_rules::EditConfiguredPermissionRules;
 pub use evaluate_permission_rules::{
     EvaluatePermissionRules, process_rule_scope, workspace_rule_scope,
@@ -21,3 +22,4 @@ pub use match_permission_rules::{
     CommandContent, FilePathContent, GetPermissionRuleMatcherWithDefaults, InputFieldEquals,
     ToolNameEquals,
 };
+pub use sync_configured_rules::{SyncConfiguredPermissionRules, is_project_settings_source};
