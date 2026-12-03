@@ -39,7 +39,7 @@ docs/plugin-development/             # 插件开发教程文字
 examples/plugins/                    # 可运行插件示例、Cargo 项目和测试
 ```
 
-Cordis 运行时不在本仓：`cordis-rs`、`cordis-plugin-sdk`、`cordis-loader` 及其文档、API 生成链路和分层门禁在独立工程 [CodeAgent-Cordis](https://atomgit.com/rit-cac/CodeAgent-Cordis)。本仓通过根 `Cargo.toml` 的 `[workspace.dependencies]` 以 git 依赖引入前两者，固定到标签 `v0.2.0`，各 crate 写 `workspace = true`；开发者和 CI 需要对 CodeAgent-Cordis 的 SSH 读权限。
+Cordis 运行时不在本仓：`cordis-rs`、`cordis-plugin-sdk`、`cordis-loader` 及其文档、API 生成链路和分层门禁在独立工程 [CodeAgent-Cordis](https://atomgit.com/rit-cac/CodeAgent-Cordis)。本仓通过根 `Cargo.toml` 的 `[workspace.dependencies]` 以 git 依赖引入前两者，固定到标签 `v0.3.0`，各 crate 写 `workspace = true`；开发者和 CI 需要对 CodeAgent-Cordis 的 SSH 读权限。
 
 `bootstrap/src/runtime.rs` 只负责执行器创建、执行入口与退出，不单独形成 crate。Context、Fiber、Registry、Service、Event 和资源生命周期仍只由 `cordis-rs` 实现。原 `agent-kernel` 的持久 Turn 循环位于 `agent-runtime/src/v1/agent_loop`，由 HTTP 路径使用。
 
@@ -49,7 +49,7 @@ Cordis 运行时不在本仓：`cordis-rs`、`cordis-plugin-sdk`、`cordis-loade
 
 ## L2 与实现
 
-固定设计基线包含 33 个逻辑位置，本仓额外交付平台插件 `http_server`、`storage` 和 `local_subprocess_executor`。合计 30 个平台位置与 6 个企业位置，其中 29 个位置有可运行 MVP，7 个按 SSOT 4.4 仅预留 ID/端口，不创建空实现目录。`contracts/core-plugins.json` 固定逻辑归属和交付状态，`scripts/generate_core_plugin_catalog.py` 生成 Rust 描述符，不能手改生成文件。
+固定设计基线包含 33 个逻辑位置，本仓额外交付平台插件 `http_server`、`storage` 和 `local_subprocess_executor`。本仓的权限与审批属于业务插件，协议和实现放在同一个插件 crate 里，另交付 `permission` 和 `permission_approval` 两个插件。合计 32 个平台位置与 6 个企业位置，其中 31 个位置有可运行 MVP，7 个按 SSOT 4.4 仅预留 ID/端口，不创建空实现目录。`contracts/core-plugins.json` 固定逻辑归属和交付状态，`scripts/generate_core_plugin_catalog.py` 生成 Rust 描述符，不能手改生成文件。
 
 产品 CLI 使用 `crates/common/cmdline-host` 和 `crates/common/cli-framework` 两个独立的 L0 插件。它们从各自的 `src/plugin.rs` 导出 Cordis 适配，复用 `crates/core/contracts/cmdline-contracts` 中的公共接口。CodeAgent 的版本和帮助由独立 L2 插件 `cli_flag_commands` 提供。
 
@@ -78,6 +78,8 @@ Cordis 运行时不在本仓：`cordis-rs`、`cordis-plugin-sdk`、`cordis-loade
 | `interfaces-and-services` | `cli_flag_commands` | `codeagent-plugin-cli-flag-commands` | MVP |
 | `agent-permissions-and-security` | `authorization_and_approval` | `codeagent-plugin-authorization-and-approval` | MVP，企业仓库拆分待办 |
 | `agent-permissions-and-security` | `security_checks` | `codeagent-plugin-security-checks` | MVP，企业仓库拆分待办 |
+| `agent-permissions-and-security` | `permission` | `codeagent-plugin-permission` || MVP，企业仓库拆分待办 |
+| `agent-permissions-and-security` | `permission_approval` | `codeagent-plugin-permission-approval` || MVP，企业仓库拆分待办 |
 | `infrastructure` | `configuration_and_feature_flags` | `codeagent-plugin-configuration-and-feature-flags` | MVP |
 | `infrastructure` | `updates_and_operations` | `codeagent-plugin-updates-and-operations` | MVP |
 | `infrastructure` | `plugin_framework` | `codeagent-plugin-plugin-framework` | MVP |
@@ -108,7 +110,7 @@ Cordis 运行时不在本仓：`cordis-rs`、`cordis-plugin-sdk`、`cordis-loade
 | HTTP 请求、响应、原始事件 | `core-wire` | serde/serde_json 用于序列化，schemars 用于从 DTO 导出 OpenAPI；兼容输入在输出时转换为规范 envelope |
 | 客户端通信、游标与重连策略 | `core-sdk` | 消费公开 wire；不能依赖内部 Service 或插件 |
 | Worker 跨进程协议 | `external-wire` 与根 `contracts/proto` | 当前 Worker 协议；不代表外部生态适配器已实现 |
-| Cordis 运行时与插件开发门面 | `CodeAgent-Cordis` | 独立工程；本仓只以固定到 `v0.2.0` 标签的 git 依赖使用 `cordis-rs` 与 `cordis-plugin-sdk`，不修改其源码，也不复制实现 |
+| Cordis 运行时与插件开发门面 | `CodeAgent-Cordis` | 独立工程；本仓只以固定到 `v0.3.0` 标签的 git 依赖使用 `cordis-rs` 与 `cordis-plugin-sdk`，不修改其源码，也不复制实现 |
 
 ```mermaid
 flowchart TD

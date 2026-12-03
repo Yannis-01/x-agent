@@ -1,0 +1,160 @@
+//! 权限判断的四层编排：系统白名单 → 规则判断 → 权限模式 → 路径安全，返回允许、拒绝或询问。
+use super::{
+    check_path_in_working_directory::WorkingDirectories,
+    check_permission_path_safety::check_permission_path_safety,
+    check_system_permission_whitelist::check_system_permission_whitelist, config::PermissionConfig,
+    get_permission_check_rules::get_permission_check_rules,
+};
+use crate::contracts::permission::*;
+use serde_json::Value;
+use std::{path::Path, sync::Arc};
+
+/// 权限判断的编排：只负责调用顺序和传递结果，不直接引用规则模块和具体模式。
+pub struct EvaluatePermission {
+    /// 查询可用权限模式。
+    modes: Arc<dyn GetPermissionMode>,
+    /// 取得本次使用的可选检查项；规则是其中一个检查项。
+    policies: Arc<dyn GetPermissionCheckRules>,
+    /// 会话权限状态的接口，实现由本插件的 SessionPermissionMode 提供。
+    sessions: Arc<dyn ManageSessionPermissionMode>,
+    /// 编排配置。
+    config: PermissionConfig,
+}
+
+impl EvaluatePermission {
+    /// 创建编排器。
+    pub fn new(
+        modes: Arc<dyn GetPermissionMode>,
+        policies: Arc<dyn GetPermissionCheckRules>,
+        sessions: Arc<dyn ManageSessionPermissionMode>,
+        config: PermissionConfig,
+    ) -> Self {
+        Self {
+            modes,
+            policies,
+            sessions,
+            config,
+        }
+    }
+
+    /// 根据本次调用资料和插件自己管理的会话权限状态，返回允许、拒绝或需要确认。
+    pub async fn evaluate_permission(
+        &self,
+        request: FrozenToolCall,
+    ) -> Result<PermissionDecision, PermissionError> {
+        // TODO(权限事件生命周期)：上游超时/取消如何传入并影响评估，待真实事件契约确认。
+        // 1. 按 sessionId 从本插件的状态表取得会话权限状态（当前模式、工作目录等）。
+        let session = self
+            .sessions
+            .get_session_permission_mode(request.scope.clone())
+            .await?;
+        // 2. 找到当前模式，并检查状态格式和可用性。
+        let mode = self
+            .modes
+            .get_permission_mode(&session.binding.mode_id)
+            .await?;
+        if mode.descriptor().state_schema != session.binding.state_schema {
+            return Err(PermissionError::ModeStateIncompatible);
+        }
+        if !mode.is_available(&session).await? {
+            return Err(PermissionError::ModeUnavailable(session.binding.mode_id));
+        }
+        // 3. 读取工具输入里的读写标记和文件路径。
+        let read_only = request
+            .input
+            .get("isReadOnly")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let mut reasons = Vec::new();
+        // 4. 第 0 步：系统白名单。命中时直接允许，不再执行后面的判断。
+        if let Some(path) = request
+            .input
+            .get("resolvedFilePath")
+            .and_then(Value::as_str)
+            .filter(|p| !p.trim().is_empty())
+            .map(Path::new)
+            && let Some(entry) = check_system_permission_whitelist(
+                path,
+                read_only,
+                &session.session_paths,
+                &self.config.whitelist_directories,
+            )
+        {
+            return Ok(PermissionDecision::Allow {
+                reasons: vec![format!("system whitelist matched: {}", entry.label())],
+            });
+        }
+        // 5. 取得本次使用的检查项，并固定它们本次使用的数据。
+        let policies = get_permission_check_rules(
+            self.policies.as_ref(),
+            &request.scope,
+            &self.config.required_policies,
+        )
+        .await?;
+        // 6. 组装本次判断的上下文：调用资料、会话状态和路径判断能力。
+        let directories = self.working_directories(&session).await;
+        let mut eval = Evaluation {
+            request: request.clone(),
+            session: session.clone(),
+            rule_outcome: DecisionVote::Abstain,
+            paths: Arc::new(directories.clone()),
+        };
+        // 7. 第 1 步：规则判断，得到结果 A。一期只有规则这一个检查项；没有检查项时结果为询问。
+        let rule_result = match policies.first() {
+            Some(policy) => policy.evaluate(&eval).await?,
+            None => VoteWithReason {
+                vote: DecisionVote::Ask,
+                reason: "no rule check is configured".into(),
+            },
+        };
+        eval.rule_outcome = rule_result.vote;
+        reasons.push(format!("rules: {}", rule_result.reason));
+        // 规则已经拒绝时立即返回，不执行模式判断和路径安全检查。
+        if eval.rule_outcome == DecisionVote::Deny {
+            return Ok(PermissionDecision::Deny { reasons });
+        }
+        // 8. 第 2 步：当前权限模式根据结果 A 做出决策，得到结果 B。
+        let mode_result = mode.evaluate_permission_mode(&eval).await?;
+        reasons.push(format!("mode: {}", mode_result.reason));
+        // 9. 第 3 步：路径安全检查，得到最终结果。
+        let final_result =
+            check_permission_path_safety(mode_result.vote, &eval, &policies, &directories).await?;
+        if final_result.vote != mode_result.vote {
+            reasons.push(format!("path safety: {}", final_result.reason));
+        }
+        // 10. 返回三态结果；询问时的展示内容在事件接入后按真实资料补齐。
+        // TODO(权限返回映射)：Ask 的展示内容需结合真实事件资料补齐，当前为通用文案。
+        Ok(match final_result.vote {
+            DecisionVote::Allow => PermissionDecision::Allow { reasons },
+            DecisionVote::Deny => PermissionDecision::Deny { reasons },
+            DecisionVote::Ask | DecisionVote::Abstain => PermissionDecision::Ask(AskDetails {
+                title: "Confirm tool execution".into(),
+                message: "This operation requires your approval.".into(),
+                details: Value::Null,
+                reasons,
+            }),
+        })
+    }
+
+    // 组装当前会话的允许目录：工作目录、原始工作目录，以及配置里该工作目录的额外目录。
+    // 插件配置里的 additional_directories 是备用值，测试或未挂载配置模块时使用。
+    async fn working_directories(&self, session: &SessionSnapshot) -> WorkingDirectories {
+        let mut directories = Vec::new();
+        if let Some(directory) = &session.session_paths.working_directory {
+            directories.push(directory.clone());
+        }
+        if let Some(directory) = &session.session_paths.original_working_directory {
+            directories.push(directory.clone());
+        }
+        if let Some(reader) = &self.config.settings_reader {
+            let settings = reader
+                .read_permission_settings(session.session_paths.working_directory.as_deref())
+                .await;
+            if let Ok(settings) = settings {
+                directories.extend(settings.additional_directories);
+            }
+        }
+        directories.extend(self.config.additional_directories.iter().cloned());
+        WorkingDirectories::new(directories)
+    }
+}
