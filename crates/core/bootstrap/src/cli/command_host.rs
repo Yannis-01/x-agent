@@ -125,7 +125,8 @@ impl ServerLaunchBackend for Launcher {
             let options = sdk_serve::launch_options(request)?;
             // 与旧 `serve` 入口相同：启动新服务，并在监听后写出就绪行。
             draining.store(true, Ordering::SeqCst);
-            let served = super::run_service(options, true, false).await;
+            // 命令框架入口不装配特性开关提供者，与 main_with_commands 的行为一致。
+            let served = super::run_service(options, true, false, None).await;
             draining.store(false, Ordering::SeqCst);
             served
         })
