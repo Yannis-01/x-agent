@@ -13,6 +13,25 @@
 
 每个 `PreparedCall` 只有一次分发资格。`complete` 内部消费同一条流直到收到 `Finish`。上下文模块查询容量时调用 `model_context_window`，读取实际 `ModelRef` 和窗口 token 数。
 
+### 参数与返回值
+
+| 方法 | 参数 | 返回值 |
+| --- | --- | --- |
+| `prepare_call(options, signal).await` | `options` 可指定 `target` 和控制项覆盖。省略时使用当前作用域的默认值。`signal` 是可选的附加取消令牌 | `Ok(PreparedCall)` 携带已绑定的模型信息和重试提示。`Err(CoreError)` 表示准备失败。此步完成选模和绑定 |
+| `prepared.stream(input)` | `input` 是本次实际发送的 `AdapterCall` | `ChunkStream` 按需返回增量及唯一的 `Finish(Result<ModelReply, CallFailure>)`。开始轮询时才尝试分发，流在终态后结束 |
+| `prepared.complete(input).await` | 与 `stream` 相同的 `AdapterCall` | `Ok(ModelReply)` 携带完整内容、停止原因及用量。`Err(CallFailure)` 携带失败类别和已知用量。仅返回终态 |
+
+`AdapterCall` 由调用方提供下列字段。系统提示和工具列表可为空，可选对象可用 `None`。
+
+| 字段 | 用途 |
+| --- | --- |
+| `messages` / `system` | 有序会话消息与独立系统提示 |
+| `tools` | 本次调用提供的工具定义。当前 Core 文本兼容层要求空列表 |
+| `params` / `metadata` | 本次生成参数和宿主元数据。`metadata.input_token_count` 仅填投影后的可信精确计数 |
+| `purpose` | 调用用途，例如 `Primary`、`Auxiliary` 或 `Probe`，运行时据此应用调用策略 |
+| `budget` / `task_budget` | `budget` 是本次调用的绝对截止时间和含首发的最大尝试次数。`task_budget` 表达上游任务预算，当前 Core 文本兼容层使用 `None` |
+| `signal` | 本次请求的必填取消令牌。它与宿主令牌及准备时提供的附加令牌共同生效 |
+
 ## 权限模式旁路
 
 用例是权限模式需要模型协助分类或解释，最终权限判定仍由权限策略完成。当前 Core 提供通用进程内入口。权限模式的调用方需要由宿主接入，现有 [Probe](../crates/core/bootstrap/src/model_probe.rs) 可作为生产调用示例。

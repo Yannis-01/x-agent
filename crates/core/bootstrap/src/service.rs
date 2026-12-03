@@ -170,6 +170,10 @@ impl LocalService {
     }
 
     /// Bind model inference for a trusted host caller with an already authorized context.
+    /// `context` carries identity, session, deadline and cancellation. `routes`, when supplied,
+    /// must match the caller's subject and workspace and determines model visibility.
+    /// Returns `None` when the caller's scope is invalid, a Turn is already bound, or the
+    /// catalogue is unavailable.
     /// The scheduler gives admitted Turns the same API with a verified provider snapshot.
     pub fn model_inference<'a>(
         &'a self,

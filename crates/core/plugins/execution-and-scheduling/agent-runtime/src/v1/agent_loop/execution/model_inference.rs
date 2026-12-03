@@ -10,6 +10,7 @@ use model_access_contracts::inference::{
 };
 use tool_execution_contracts::services::{TEXT_OPERATIONS, text_tool_name};
 
+/// Converts a preparation error into a kernel failure before an upstream usage receipt exists.
 pub(super) fn kernel_prepare_failure(error: CoreError) -> ModelFailure {
     match error {
         CoreError::InvalidConfig => ErrorCategory::Validation,
@@ -22,6 +23,9 @@ pub(super) fn kernel_prepare_failure(error: CoreError) -> ModelFailure {
     .into()
 }
 
+/// Projects the ordered kernel history into the primary inference request. Leading system
+/// messages become system blocks. Later system messages, retrieved context and tool feedback
+/// keep their positions. The remaining output budget and context cancellation enter the call.
 pub(super) fn turn_input(request: &KernelModelRequest<'_>, context: &CallContext) -> AdapterCall {
     let mut system = Vec::new();
     let mut messages = Vec::new();
@@ -120,6 +124,8 @@ fn kernel_tool(
     })
 }
 
+/// Converts a terminal reply into one kernel action. This text kernel accepts one text block
+/// or one supported text tool request. A rejected reply still carries its confirmed usage.
 pub(super) fn kernel_reply(reply: InferenceReply) -> Result<ModelReply, ModelFailure> {
     let usage = reply.usage;
     let invalid_reply = |category| ModelFailure::from(category).with_usage(Some(usage));

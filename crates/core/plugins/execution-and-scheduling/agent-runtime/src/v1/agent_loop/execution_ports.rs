@@ -12,6 +12,9 @@ pub use observation::{ModelCallObserver, ObservationFuture, TextProviderIdentity
 
 /// Binds model routing and the remaining turn budget to a single model step.
 pub trait TurnModelRuntime: Sync {
+    /// Supplies the inference handle for this model step. `request` carries the remaining Turn
+    /// budget, and `context` supplies the authenticated scope, deadline and cancellation.
+    /// The handle prepares one dispatch against the Turn's admitted provider binding.
     fn bind(
         &self,
         request: &KernelModelRequest<'_>,

@@ -58,7 +58,9 @@ impl TurnModelRuntime for BoundTurnRuntime<'_> {
 
 #[derive(Clone, Copy)]
 struct TurnBudget {
+    /// Remaining output budget available to this model step.
     tokens: u64,
+    /// Remaining cost in micros available to the bound provider.
     cost_micros: u64,
 }
 
@@ -86,6 +88,7 @@ fn kernel_tool(
     })
 }
 
+/// Runs inference with the caller identity, model visibility and deadline supplied by the host.
 pub(crate) struct ScopedModelRuntime<'a> {
     source: RouteSource<'a>,
     context: CallContext,
@@ -106,6 +109,8 @@ struct CatalogScope<'a> {
 }
 
 impl<'a> ScopedModelRuntime<'a> {
+    /// Creates a handle for an authorized catalogue caller. The optional selector supplies the
+    /// session or user default model, and `routes` supplies workspace-specific visibility.
     pub(crate) fn for_catalog(
         catalog: &'a LlmRuntime,
         selector: Option<&'a dyn ModelSelectionBackend>,
@@ -124,6 +129,8 @@ impl<'a> ScopedModelRuntime<'a> {
 }
 
 impl CatalogScope<'_> {
+    /// Resolves an explicit model in the visible catalogue or the default for `context`.
+    /// A bare model ID must match one provider. A bare route must match the resolved default.
     fn target(
         &self,
         target: Option<ModelTargetOptions>,
@@ -196,6 +203,10 @@ impl CatalogScope<'_> {
 }
 
 impl LlmRuntimeApi for ScopedModelRuntime<'_> {
+    /// Selects and binds the route for one dispatch. `options` supplies target and control
+    /// overrides for a catalogue caller. A Turn uses the provider previously verified by the
+    /// scheduler. `signal` adds cancellation alongside the host context's token and deadline.
+    /// The returned handle validates `AdapterCall` when the caller starts reading its stream.
     fn prepare_call(
         &self,
         options: Option<PrepareCallOptions>,
@@ -299,6 +310,10 @@ impl LlmRuntimeApi for ScopedModelRuntime<'_> {
     }
 }
 
+/// Validates and dispatches `call` on the prepared `route`. The effective request uses the
+/// prepared `controls`, the host `context`, and the caller's request budget. `signal` carries
+/// preparation-time cancellation. `turn` supplies the kernel's remaining token and cost budget.
+/// The stream yields adapter chunks and a single terminal success or failure with usage.
 fn stream_route(
     route: BoundRoute,
     model: ModelRef,
@@ -410,6 +425,9 @@ fn stream_route(
     })
 }
 
+/// Opens the bound adapter lazily and enforces the deadline plus host, preparation and input
+/// cancellation. `emit_tokens` forwards text via the context for callers using that sink.
+/// AgentLoop reads text chunks directly from the stream.
 fn dispatch_bound(
     mut route: BoundRoute,
     request: KernelModelRequest<'_>,
@@ -490,6 +508,8 @@ fn validate_window(
     Ok(())
 }
 
+/// Checks the actual request against the bound model and effective output limit, then projects
+/// supported content to kernel messages. A trusted Turn may also carry its tool history.
 fn validate_call(
     call: &AdapterCall,
     capabilities: &ModelCapabilities,
