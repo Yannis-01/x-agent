@@ -404,6 +404,8 @@ async fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
 }
 
 fn print_usage(sdk_mode: bool) {
+    use codeagent_plugin_cli_integration::platform_login::USAGE as LOGIN_USAGE;
+
     if !sdk_mode {
         println!("{USAGE}");
     }
@@ -419,7 +421,7 @@ fn print_usage(sdk_mode: bool) {
     println!("{}", service_definition::USAGE);
     println!("{}", service_manager::USAGE);
     println!("codeagent-core resident-stop [--data-dir <absolute-path>]");
-    println!("{}", platform_login::USAGE);
+    println!("{LOGIN_USAGE}");
 }
 
 async fn run_service(options: Options, sdk_mode: bool, resident_mode: bool) -> io::Result<()> {

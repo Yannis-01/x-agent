@@ -137,3 +137,81 @@ async fn ut_cancel_interrupt_reports_an_unknown_outcome_after_the_grace() {
         "platform login outcome is unknown. Check auth status."
     );
 }
+
+/// UT for the CLI command's ownership of a mounted login endpoint.
+///
+/// # Brief
+/// Drive both command paths through the registered backend interface: a failing login
+/// must still release its mount, and a successful offline status must surface a shutdown error.
+#[tokio::test]
+async fn ut_commands_close_the_mount_and_preserve_the_first_error() {
+    use cordis_plugin_sdk::Runtime;
+    use identity_and_credentials_contracts::platform_login::LoginStatus;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Clone, Default)]
+    struct Host(Arc<AtomicUsize>);
+    struct Endpoint {
+        offline: bool,
+    }
+
+    impl LoginCommandHost for Host {
+        type Mount = Self;
+        type Endpoint = Endpoint;
+
+        async fn open(
+            &self,
+            _: &Context,
+            options: LoginMountOptions,
+        ) -> io::Result<(Endpoint, Self)> {
+            Ok((
+                Endpoint {
+                    offline: options.allow_offline,
+                },
+                self.clone(),
+            ))
+        }
+    }
+
+    impl LoginCommandMount for Host {
+        async fn close(self) -> io::Result<()> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Err(io::Error::other("failed to close the fixture"))
+        }
+    }
+
+    impl PlatformLoginCommandEndpoint for Endpoint {
+        async fn request(&self, command: Request) -> Result<Response, LoginError> {
+            match command {
+                Request::Begin if !self.offline => Err(LoginError::ProviderUnavailable),
+                Request::Status if self.offline => Ok(Response::Status(LoginStatus {
+                    session: None,
+                    provider_available: false,
+                })),
+                _ => panic!("unexpected platform login command or mount policy"),
+            }
+        }
+    }
+
+    let runtime = Runtime::new(tokio::runtime::Handle::current());
+    let host = Host::default();
+    let closes = host.0.clone();
+    let (_signal, interrupted) = watch::channel(false);
+    let backend = PlatformLoginCommands::new(host, interrupted);
+    for (id, expected) in [
+        (AUTH_LOGIN, LoginError::ProviderUnavailable.to_string()),
+        (AUTH_STATUS, "failed to close the fixture".into()),
+    ] {
+        let intent = CommandIntent {
+            id: id.into(),
+            ..Default::default()
+        };
+        let error = backend
+            .execute(&runtime.context(), &intent)
+            .await
+            .unwrap_err();
+        assert_eq!(error.0, expected);
+    }
+    assert_eq!(closes.load(Ordering::Relaxed), 2);
+}

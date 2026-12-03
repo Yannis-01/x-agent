@@ -851,6 +851,8 @@ dependencies = [
  "core-contracts",
  "core-plugin-catalog",
  "core-runtime-services",
+ "identity-and-credentials-contracts",
+ "serde_json",
  "tokio",
 ]
 

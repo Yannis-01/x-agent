@@ -6,7 +6,10 @@ use cordis_plugin_sdk::{
     PluginRunContext,
 };
 use identity_and_credentials_contracts::platform_login::{
-    AttemptId, LoginCaller, LoginError, LoginProgress, LoginScope, LoginStatus, LogoutOutcome,
+    LoginCaller, LoginError, LoginScope, PlatformLoginCommandEndpoint,
+};
+pub use identity_and_credentials_contracts::platform_login::{
+    PlatformLoginCommand, PlatformLoginCommandResult,
 };
 use identity_and_credentials_contracts::services::PlatformLoginService;
 use std::sync::Arc;
@@ -15,31 +18,6 @@ use tokio::sync::watch;
 #[cfg(test)]
 #[path = "../../tests/unit/plugin/tests/platform_login_events.rs"]
 mod tests;
-
-/// The platform login actions supported by the local command.
-#[derive(Clone)]
-pub enum PlatformLoginCommand {
-    /// Start an authorization attempt.
-    Begin,
-    /// Check an authorization attempt.
-    Poll(AttemptId),
-    /// Cancel an authorization attempt.
-    Cancel(AttemptId),
-    /// Read the current public session state.
-    Status,
-    /// Clear the local session and report remote revocation.
-    Logout,
-}
-
-/// A public projection of the result of a local command.
-pub enum PlatformLoginCommandResult {
-    /// Progress of an authorization attempt.
-    Progress(LoginProgress),
-    /// Session and provider state.
-    Status(LoginStatus),
-    /// Result of clearing the session.
-    Logout(LogoutOutcome),
-}
 
 /// Retained by the trusted host while the interface plugin binds its listener.
 #[derive(Clone, Default)]
@@ -135,6 +113,15 @@ impl PlatformLoginCommandClient {
             .map_err(|_| LoginError::ProviderUnavailable)?;
         drop(waiting);
         result
+    }
+}
+
+impl PlatformLoginCommandEndpoint for PlatformLoginCommandClient {
+    async fn request(
+        &self,
+        command: PlatformLoginCommand,
+    ) -> Result<PlatformLoginCommandResult, LoginError> {
+        PlatformLoginCommandClient::request(self, command).await
     }
 }
 

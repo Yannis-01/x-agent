@@ -1,5 +1,6 @@
 use super::*;
 use cordis_plugin_sdk::{EventNamespace, FiberHandle, Runtime, sdk::FunctionPlugin};
+use identity_and_credentials_contracts::platform_login::LoginStatus;
 use std::io;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};

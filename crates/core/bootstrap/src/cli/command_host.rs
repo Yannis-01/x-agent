@@ -15,11 +15,13 @@ use cmdline_host::{CmdlineHostConfig, CmdlineHostPlugin};
 use codeagent_plugin_cli_flag_commands::{
     FlagCommandGroupPlugin, FlagGroupConfig, PLUGIN_ID, PUBLIC_COMMAND_IDS,
 };
-use codeagent_plugin_cli_integration::{PLATFORM_LOGIN_GROUP_ID, PlatformLoginCommandGroupPlugin};
+use codeagent_plugin_cli_integration::{
+    PLATFORM_LOGIN_GROUP_ID, PlatformLoginCommandGroupPlugin, platform_login::PlatformLoginCommands,
+};
 use cordis_rs::FiberState;
 use core_contracts::PluginId;
 
-use super::platform_login::PlatformLoginCommands;
+use super::platform_login::PlatformLoginHost;
 use crate::{platform_login::take_extension, service::builtin_runtime::BuiltinRuntime};
 use tokio::sync::watch;
 
@@ -47,7 +49,7 @@ pub(super) async fn run(args: Vec<OsString>, version: &str) -> io::Result<u8> {
             signal = tokio::signal::ctrl_c() => {
                 signal?;
                 interrupted.send_replace(true);
-                // Let the command finish explicit cancellation before disposing its Fiber.
+                // Give the active command time to finish before disposing its Fiber.
                 match tokio::time::timeout(INTERRUPT_GRACE, &mut completion).await {
                     Ok(Ok(code)) => Ok(code),
                     Ok(Err(_)) | Err(_) => Ok(2),
@@ -106,7 +108,7 @@ async fn assemble(
             id.clone(),
             PlatformLoginCommandGroupPlugin,
             Arc::new(CommandGroupService::new(PlatformLoginCommands::new(
-                take_extension(),
+                PlatformLoginHost::new(take_extension()),
                 interruption,
             ))),
         )

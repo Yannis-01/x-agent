@@ -1,4 +1,5 @@
-//! CLI command classification; execution and process assembly remain in bootstrap.
+//! CLI command classification, registration and platform login command handling.
+pub mod platform_login;
 mod plugin;
 pub use plugin::{
     AUTH_LOGIN, AUTH_LOGOUT, AUTH_STATUS, PLATFORM_LOGIN_GROUP_ID, PLATFORM_LOGIN_LOGIN,

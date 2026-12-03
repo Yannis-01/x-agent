@@ -23,11 +23,15 @@
 [ "dependencies"."cordis-plugin-sdk" ]
 "workspace" = true
 
-[ "dev-dependencies" ]
+[ "dependencies"."identity-and-credentials-contracts" ]
+"workspace" = true
 
-[ "dev-dependencies"."tokio" ]
+[ "dependencies"."serde_json" ]
 "version" = "1"
-"features" = ["macros", "rt"]
+
+[ "dependencies"."tokio" ]
+"version" = "1"
+"features" = ["macros", "rt", "sync", "time"]
 
 [ "dependencies"."core-plugin-catalog" ]
 "path" = "../../../../../crates/core/contracts/core-plugin-catalog"

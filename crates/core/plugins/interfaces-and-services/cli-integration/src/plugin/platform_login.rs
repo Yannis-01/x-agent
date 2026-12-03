@@ -19,7 +19,7 @@ pub const PLATFORM_LOGIN_STATUS: &str = "platform-login.status";
 /// Compatibility ID for logout.
 pub const PLATFORM_LOGIN_LOGOUT: &str = "platform-login.logout";
 
-/// Publishes the trusted Core backend for the three login commands.
+/// Registers the CLI login handler for the auth commands and their compatibility aliases.
 pub struct PlatformLoginCommandGroupPlugin;
 
 impl Plugin for PlatformLoginCommandGroupPlugin {
