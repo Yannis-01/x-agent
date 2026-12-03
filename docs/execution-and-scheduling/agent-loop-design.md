@@ -910,6 +910,12 @@ LoopEngine 内部根据运行限制、续推判定、阶段错误和控制检查
 
 每个 `LoopHandle` 只允许成功调用一次 `run()`。重复调用属于句柄使用错误。Runtime 对尚未进入 Loop 的 Pending Run 只触发 `LoopInput.cancel`，不调用 `abort()`；Loop 在 `run()` 启动前检查令牌并直接结束启动流程。进入执行后，Runtime 同时触发取消令牌并调用 `abort()`。`abort()` 只确认请求是否受理，不能替代 `run()` 返回的 `LoopReport`。
 
+#### 14.1.1 Loop 句柄携带宿主上下文
+
+默认实现 `EngineFactory` 可以通过 `with_plugin_ctx(PluginRunContext)` 携带 Loop 所处 Cordis 宿主的运行上下文。`create` 创建 `EngineHandle` 时把该上下文按值复制到句柄，句柄通过 `plugin_ctx()` 读取；未经装配时 `plugin_ctx()` 返回 `None`，其余行为不变。
+
+生产装配中，上下文由 `plugin.rs` 的 `apply` 入参沿 `AgentRuntime::with_model → EngineFactory` 传递。宿主未提供模型时 `apply` 使用 `AgentRuntime::default()`，这条路径没有宿主上下文，句柄的 `plugin_ctx()` 为 `None`。上下文只随句柄创建绑定，`run()` 不读取它；Loop 内消费该上下文（登记托管任务、查询服务、发布事件）由后续变更定义，不在本节范围内。
+
 ### 14.2 Runtime 调用边界
 
 Runtime Supervisor 负责创建 Loop、绑定 SessionId/AgentInstanceId/SubmissionId/RunId、传入同一个 AgentContext 和取消令牌、等待 LoopReport，并根据安全退出结果决定是否允许 AgentInstance 继续调度 Follow-up。Runtime 只消费 `LoopReport`，不构造、不读取 `LoopContext`，不重新判断 `LoopOutcome`。

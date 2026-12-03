@@ -12,6 +12,7 @@ use crate::{
 };
 use agent_runtime_contracts::execution_and_scheduling::*;
 use agent_runtime_contracts::services::execution_and_scheduling::*;
+use cordis_plugin_sdk::PluginRunContext;
 use core_contracts::{CancellationToken, SessionId};
 pub use handle::AgentHandle;
 use instance::AgentInstance;
@@ -41,16 +42,20 @@ pub struct AgentRuntime<F: LoopFactory = DefaultLoopFactory, S = InMemorySession
 }
 impl AgentRuntime {
     /// 接入宿主提供的模型，启用会话内的上下文装配，工具仍使用空 delegate。
+    ///
+    /// `plugin_ctx` 绑定到默认 Loop 工厂，使运行时创建的每个 Loop 句柄都携带宿主上下文。
     pub fn with_model(
         runtime_config: RuntimeConfig,
         model: SharedModel,
+        plugin_ctx: PluginRunContext,
     ) -> Result<Self, AgentError> {
         let conversation_history = ConversationHistory::default();
         let loop_factory = DefaultLoopFactory::new(
             DefaultContext(Some(conversation_history.clone())),
             model,
             EmptyDelegates,
-        );
+        )
+        .with_plugin_ctx(plugin_ctx);
         let mut runtime = Self::new(
             runtime_config,
             loop_factory,

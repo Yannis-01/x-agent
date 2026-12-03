@@ -32,7 +32,7 @@ impl Plugin for Factory {
     /// 先登记退役操作，再向当前 Cordis 上下文发布服务。
     async fn apply(&self, ctx: PluginRunContext, model: &Self::Input) -> io::Result<()> {
         let runtime = Arc::new(match model {
-            Some(model) => AgentRuntime::with_model(Default::default(), model.clone())
+            Some(model) => AgentRuntime::with_model(Default::default(), model.clone(), ctx.clone())
                 .map_err(io::Error::other)?,
             None => AgentRuntime::default(),
         });

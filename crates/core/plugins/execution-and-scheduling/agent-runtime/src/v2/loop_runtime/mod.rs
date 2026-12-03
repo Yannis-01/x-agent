@@ -14,6 +14,7 @@ pub use extensions::{CleanupListener, HookFuture, LoopExtension, PhaseWaterfall}
 use crate::v2::delegates::{DefaultContext, EmptyDelegates, SharedModel};
 use agent_runtime_contracts::execution_and_scheduling::*;
 use agent_runtime_contracts::services::execution_and_scheduling::*;
+use cordis_plugin_sdk::PluginRunContext;
 use std::sync::{Arc, Mutex};
 
 /// 默认 Loop 的具体工厂类型。
@@ -28,6 +29,8 @@ pub struct EngineFactory<C, M, T> {
     /// 普通 Phase 的 Waterfall 接入点；默认为空实现，不向任何监听方分发。
     waterfall: Arc<dyn PhaseWaterfall>,
     limits: LoopLimits,
+    /// Loop 所处 Cordis 宿主的运行上下文；创建句柄时按值复制，未注入时为 `None`。
+    plugin_ctx: Option<PluginRunContext>,
 }
 impl<C, M, T> Clone for EngineFactory<C, M, T> {
     fn clone(&self) -> Self {
@@ -38,6 +41,7 @@ impl<C, M, T> Clone for EngineFactory<C, M, T> {
             extensions: self.extensions.clone(),
             waterfall: self.waterfall.clone(),
             limits: self.limits.clone(),
+            plugin_ctx: self.plugin_ctx.clone(),
         }
     }
 }
@@ -60,6 +64,7 @@ impl<C, M, T> EngineFactory<C, M, T> {
             extensions: Vec::new(),
             waterfall: Arc::new(NoWaterfall),
             limits: LoopLimits::default(),
+            plugin_ctx: None,
         }
     }
     /// 设置新建 Run 使用的预算，计数在各个 Run 内独立。
@@ -76,6 +81,11 @@ impl<C, M, T> EngineFactory<C, M, T> {
     /// 替换普通 Phase 的 Waterfall 接入点；未替换时不向任何监听方分发。
     pub fn with_phase_waterfall(mut self, waterfall: Arc<dyn PhaseWaterfall>) -> Self {
         self.waterfall = waterfall;
+        self
+    }
+    /// 绑定 Loop 所处 Cordis 宿主的运行上下文；之后创建的每个句柄都携带它。
+    pub fn with_plugin_ctx(mut self, plugin_ctx: PluginRunContext) -> Self {
+        self.plugin_ctx = Some(plugin_ctx);
         self
     }
 }
@@ -97,6 +107,7 @@ impl<C: ContextAssemblyDelegate, M: ModelRequestDelegate, T: ToolExecutionDelega
                 abort_requested: false,
                 turn_count: 0,
             }),
+            plugin_ctx: self.plugin_ctx.clone(),
         })
     }
 }
@@ -120,6 +131,15 @@ pub struct EngineHandle<C, M, T> {
     engine: EngineFactory<C, M, T>,
     /// 运行期共享控制面；临界区极短且不跨 await，使 run 可被并发查询和取消。
     control: Mutex<Control>,
+    /// Loop 所处 Cordis 宿主的运行上下文，由工厂在创建时复制；未注入时为 `None`。
+    plugin_ctx: Option<PluginRunContext>,
+}
+
+impl<C, M, T> EngineHandle<C, M, T> {
+    /// 读取本次 Run 的宿主运行上下文；工厂未注入时返回 `None`。
+    pub fn plugin_ctx(&self) -> Option<&PluginRunContext> {
+        self.plugin_ctx.as_ref()
+    }
 }
 
 impl<C: ContextAssemblyDelegate, M: ModelRequestDelegate, T: ToolExecutionDelegate> LoopHandle
