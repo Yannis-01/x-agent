@@ -10,6 +10,28 @@ fn valid_url(url: &str) -> bool {
 }
 
 #[test]
+fn provider_candidate_reason_reflects_registered_profiles() {
+    let user = document(
+        r#"{"enterprise":{"providers":{"lab":{
+        "protocol":"private-codec","apiBaseUrl":"https://provider.example/v1","mainModel":"model"
+    }}}}"#,
+    );
+    let reason = |registered| {
+        declared_candidates_with_profiles(
+            &user,
+            valid_url,
+            |_| false,
+            |name| registered && name == "private-codec",
+        )
+        .unwrap()
+        .providers["lab"]
+            .unavailable_reason
+    };
+    assert_eq!(reason(false), CandidateUnavailable::ProtocolUnregistered);
+    assert_eq!(reason(true), CandidateUnavailable::MissingCredential);
+}
+
+#[test]
 fn a_project_entry_is_returned_instead_of_the_whole_same_name_user_entry() {
     let user = document(
         r#"{

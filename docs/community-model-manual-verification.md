@@ -137,7 +137,7 @@ Receive-Job $stream -Keep
 ## 4. 自动化复测与停止服务
 
 ```powershell
-# 在 CodeAgentContracts 的 v0.1.6-community-model.1 检出中运行。
+# 在 CodeAgentContracts 的 v0.1.6-community-model-unified.1 检出中运行。
 # cargo test --offline --locked -p model-access-contracts --test model_runtime
 
 # 以下命令在 Core 仓库根目录执行。
@@ -152,7 +152,7 @@ $env:CODEAGENT_TEST_MODEL_SETTINGS = "$env:USERPROFILE/.cac/settings.json"
 cargo test --offline --locked -p codeagent-plugin-model-custom --test live_settings_stream -- --ignored
 ```
 
-运行真实 Rust 测试前可设置 `CODEAGENT_TEST_MODEL_PROVIDER` 指定接入。它通过 Runtime 的 `prepare_call` 和 `.stream()` 验证正文、终态和用量。服务端 HTTP 测试仍需执行第 2 节，以验收自动装配与会话持久化。若 Windows 的 TEMP 指向 8.3 短路径，先在该测试终端把 TEMP 和 TMP 设为已解析的仓库 `target` 绝对路径。附件安全测试会比较经过验证的文件路径身份。
+运行真实 Rust 测试前可设置 `CODEAGENT_TEST_MODEL_PROVIDER` 指定接入。它通过已绑定路由的分块分发验证正文、终态和用量。服务端 HTTP 测试仍需执行第 2 节，以验收自动装配与会话持久化。若 Windows 的 TEMP 指向 8.3 短路径，先在该测试终端把 TEMP 和 TMP 设为已解析的仓库 `target` 绝对路径。附件安全测试会比较经过验证的文件路径身份。
 
 ```powershell
 Invoke-WebRequest -Uri "$base/api/v1/status/stop" -Method POST -Headers $headers -ContentType 'application/json' -Body '{"confirm":true}' | Out-Null
@@ -165,8 +165,10 @@ $server.WaitForExit(15000)
 
 显式运行的 Rust 真网关流测试通过。实际服务端分别使用 Chat 和 Responses 接入完成 Probe、会话 Turn 与消息回读，两种协议均收到 `task.completed`，SSE 增量拼接正文与持久化消息一致。两套候选 API 返回一致的结果。
 
-当前支持两个内置 HTTPS 协议档。适配器测试覆盖 SSE 与上游非流式 JSON，服务端验证以 Settings 流式 Turn 为主。Windows 管理写钥使用 DPAPI。独立可扩展的 v4 codec 注册面、完整 StopReason 与媒体投影、非 Windows AES 凭据兼容，以及生成式 Provider 管理 SDK 绑定尚未验收。
+当前支持两个内置 HTTPS 协议档。适配器测试覆盖 SSE 与上游非流式 JSON，服务端验证以 Settings 流式 Turn 为主。命名协议档可登记独立编解码，已用本地 HTTP 夹具验证注册、撤销、原始 SSE 帧及错误归一。Windows 管理写钥使用 DPAPI。
 
-Core 固定依赖 CodeAgentContracts 的社区预发布标签 `v0.1.6-community-model.1`。本指南验证的是持久化会话 `/turns`。上游新增的 V2 `/promptAsync` 属于另一模型装配入口。
+当前内置协议和正式 Turn 仍使用文本与固定工具的兼容层。完整 StopReason、富内容、全部控制项、非 Windows AES 凭据兼容以及生成式 Provider 管理 SDK 绑定尚未验收。上下文窗口查询读取注册能力，准备调用时不会按模型名称推断容量。只有宿主掌握投影后请求的精确 token 数时，才用该计数在出站前拒绝超限。
+
+Core 固定依赖 CodeAgentContracts 的社区预发布标签 `v0.1.6-community-model-unified.1`。本指南验证的是持久化会话 `/turns`。上游新增的 V2 `/promptAsync` 属于另一模型装配入口。
 
 上游 SSE 迁移保留 `033–035`，选模修订迁移编号为 `036`。已经应用旧开发分支选模迁移 `033` 的测试库存在编号和校验和冲突。按第 1 节使用新的隔离数据目录，避免直接打开该旧测试库。

@@ -68,14 +68,10 @@ async fn online_provider_and_probe_snapshots_reject_network_access_after_retirem
     );
     assert_eq!(
         snapshot
-            .complete_measured(request(), call.clone())
+            .complete(request(), call)
             .await
             .unwrap_err()
             .category,
-        ErrorCategory::Unavailable
-    );
-    assert_eq!(
-        snapshot.complete(request(), call).await.unwrap_err(),
         ErrorCategory::Unavailable
     );
     assert_eq!(

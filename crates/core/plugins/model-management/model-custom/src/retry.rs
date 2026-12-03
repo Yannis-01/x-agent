@@ -1,11 +1,13 @@
+use crate::settings::ModelSettingsCapabilities;
 use core_contracts::{
-    CallContext, ErrorCategory, KernelModelRequest, ModelAdapter, ModelAdapterIdentity, ModelChunk,
-    ModelChunkStream, ModelFailure, ModelRole,
+    CallContext, ErrorCategory, KernelModelRequest, ModelAdapter, ModelAdapterIdentity,
+    ModelCapabilities, ModelChunk, ModelChunkStream, ModelFailure, ModelRole,
 };
 use futures_util::StreamExt;
 use sha2::{Digest, Sha256};
 use std::{
     hash::RandomState,
+    num::NonZeroU32,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -17,25 +19,26 @@ mod tests;
 pub(super) struct RetryAdapter {
     inner: Arc<dyn ModelAdapter>,
     max_retries: u32,
-    max_output_tokens: Option<u64>,
+    capabilities: ModelSettingsCapabilities,
     roles: Vec<ModelRole>,
     publication_revision: Option<[u8; 32]>,
 }
 
 impl RetryAdapter {
+    #[cfg(test)]
     pub(super) fn wrap(inner: Arc<dyn ModelAdapter>, max_retries: u32) -> Arc<dyn ModelAdapter> {
-        Self::configured(inner, max_retries, None, Vec::new(), None)
+        Self::configured(inner, max_retries, Default::default(), Vec::new(), None)
     }
 
     pub(super) fn configured(
         inner: Arc<dyn ModelAdapter>,
         max_retries: u32,
-        max_output_tokens: Option<u64>,
+        capabilities: ModelSettingsCapabilities,
         roles: Vec<ModelRole>,
         publication_revision: Option<[u8; 32]>,
     ) -> Arc<dyn ModelAdapter> {
         if max_retries == 0
-            && max_output_tokens.is_none()
+            && capabilities == ModelSettingsCapabilities::default()
             && roles.is_empty()
             && publication_revision.is_none()
         {
@@ -44,7 +47,7 @@ impl RetryAdapter {
             Arc::new(Self {
                 inner,
                 max_retries,
-                max_output_tokens,
+                capabilities,
                 roles,
                 publication_revision,
             })
@@ -55,7 +58,8 @@ impl RetryAdapter {
         KernelModelRequest {
             messages: request.messages,
             remaining_tokens: self
-                .max_output_tokens
+                .capabilities
+                .max_output_tokens()
                 .map_or(request.remaining_tokens, |max| {
                     request.remaining_tokens.min(max)
                 }),
@@ -67,15 +71,15 @@ impl RetryAdapter {
         &'a self,
         request: KernelModelRequest<'a>,
         context: CallContext,
-        measured: bool,
     ) -> ModelChunkStream<'a> {
         let request = self.limit(&request);
-        if self.max_retries == 0 || context.model_single_shot() {
-            return if measured {
-                self.inner.stream(request, context)
-            } else {
-                self.inner.stream_unmeasured(request, context)
-            };
+        let max_retries = context
+            .model_max_attempts()
+            .map_or(self.max_retries, |limit| {
+                self.max_retries.min(limit.get() - 1)
+            });
+        if max_retries == 0 || context.model_single_shot() {
+            return self.inner.stream(request, context);
         }
         Box::pin(async_stream::stream! {
             let mut retries = 0u32;
@@ -88,11 +92,7 @@ impl RetryAdapter {
                     remaining_cost_micros: request.remaining_cost_micros,
                 };
                 let (failure, header, visible) = {
-                    let mut stream = if measured {
-                        self.inner.stream(request, attempt_context)
-                    } else {
-                        self.inner.stream_unmeasured(request, attempt_context)
-                    };
+                    let mut stream = self.inner.stream(request, attempt_context);
                     let mut header = None;
                     let mut visible = false;
                     let failure = loop {
@@ -121,7 +121,7 @@ impl RetryAdapter {
                     (failure, header, visible)
                 };
                 let may_retry = !visible
-                    && retries < self.max_retries
+                    && retries < max_retries
                     && context.model_route_still_current()
                     && retryable(&failure);
                 if !may_retry {
@@ -163,7 +163,8 @@ impl RetryAdapter {
 impl ModelAdapter for RetryAdapter {
     fn identity(&self) -> ModelAdapterIdentity {
         let mut identity = self.inner.identity();
-        if self.max_retries != 0 || self.max_output_tokens.is_some() {
+        let max_output_tokens = self.capabilities.max_output_tokens();
+        if self.max_retries != 0 || max_output_tokens.is_some() {
             for identity in [identity.text.as_mut(), identity.approval.as_mut()]
                 .into_iter()
                 .flatten()
@@ -172,7 +173,7 @@ impl ModelAdapter for RetryAdapter {
                 digest.update(b"codeagent.settings-model.policy.v1\0");
                 digest.update(identity.config_digest);
                 digest.update(self.max_retries.to_le_bytes());
-                digest.update(self.max_output_tokens.unwrap_or(0).to_le_bytes());
+                digest.update(max_output_tokens.unwrap_or(0).to_le_bytes());
                 identity.config_digest = digest.finalize().into();
             }
         }
@@ -185,6 +186,18 @@ impl ModelAdapter for RetryAdapter {
 
     fn model_roles(&self) -> &[ModelRole] {
         &self.roles
+    }
+
+    fn model_capabilities(&self) -> ModelCapabilities {
+        self.capabilities.apply(self.inner.model_capabilities())
+    }
+
+    fn retry_max_attempts(&self) -> NonZeroU32 {
+        NonZeroU32::new(self.max_retries.saturating_add(1)).expect("at least one attempt")
+    }
+
+    fn protocol_profile(&self) -> Option<&str> {
+        self.inner.protocol_profile()
     }
 
     fn publication_revision(&self) -> Option<[u8; 32]> {
@@ -204,15 +217,7 @@ impl ModelAdapter for RetryAdapter {
         request: KernelModelRequest<'a>,
         context: CallContext,
     ) -> ModelChunkStream<'a> {
-        self.stream_attempts(request, context, true)
-    }
-
-    fn stream_unmeasured<'a>(
-        &'a self,
-        request: KernelModelRequest<'a>,
-        context: CallContext,
-    ) -> ModelChunkStream<'a> {
-        self.stream_attempts(request, context, false)
+        self.stream_attempts(request, context)
     }
 }
 

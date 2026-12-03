@@ -28,11 +28,17 @@ impl ProviderSnapshot {
 
     fn matches(&self, registration: &ProviderRegistration) -> bool {
         let declared = &self.declaration;
+        let same_discovery = match (&self.discovery, &registration.discovery) {
+            (None, None) => true,
+            (Some(current), Some(proposed)) => current.matches_settings(proposed),
+            _ => false,
+        };
         declared.info.id == registration.info.id
             && declared.info.name == registration.info.name
             && declared.info.default_model == registration.info.default_model
             && declared.info.models == registration.info.models
             && declared.listed == registration.listed
+            && same_discovery
             && declared.adapters.len() == registration.adapters.len()
             && declared.adapters.iter().all(|(id, old)| {
                 registration.adapters.get(id).is_some_and(|new| {
@@ -41,7 +47,10 @@ impl ProviderSnapshot {
                             .publication_revision()
                             .is_some_and(|revision| new.publication_revision() == Some(revision))
                             && old.identity() == new.identity()
-                            && old.model_roles() == new.model_roles())
+                            && old.model_roles() == new.model_roles()
+                            && old.model_capabilities() == new.model_capabilities()
+                            && old.protocol_profile() == new.protocol_profile()
+                            && old.retry_max_attempts() == new.retry_max_attempts())
                 })
             })
     }

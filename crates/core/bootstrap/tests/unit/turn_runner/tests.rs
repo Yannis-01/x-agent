@@ -110,7 +110,7 @@ impl KernelModelProvider for Provider {
         &self,
         request: KernelModelRequest<'_>,
         _: CallContext,
-    ) -> Result<ModelReply, ErrorCategory> {
+    ) -> Result<ModelReply, core_contracts::ModelFailure> {
         self.requests
             .lock()
             .unwrap()
@@ -200,7 +200,7 @@ impl KernelModelProvider for PausedProvider {
         &self,
         _: KernelModelRequest<'_>,
         _: CallContext,
-    ) -> Result<ModelReply, ErrorCategory> {
+    ) -> Result<ModelReply, core_contracts::ModelFailure> {
         self.started.notify_one();
         self.proceed.notified().await;
         Ok(ModelReply {

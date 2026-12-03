@@ -107,9 +107,9 @@ async fn verify_lifecycle() {
         "owner".into(),
     );
     for model in [&default, &glm] {
-        let mut prepared = models.prepare_call(model).unwrap();
+        let mut prepared = models.bind_model(model).unwrap();
         let chunks: Vec<_> = prepared
-            .stream(request(), call.clone())
+            .dispatch_chunks(request(), call.clone())
             .unwrap()
             .collect()
             .await;
@@ -123,18 +123,14 @@ async fn verify_lifecycle() {
         ));
     }
 
-    let mut prepared = models.prepare_call(&glm).unwrap();
+    let mut prepared = models.bind_model(&glm).unwrap();
     assert!(custom.dispose().await.unwrap().cleanup_failures.is_empty());
     assert!(models.providers().is_empty());
     assert!(context.lookup_service::<CustomModels>().is_err());
-    assert_eq!(
-        prepared
-            .complete(request(), call)
-            .await
-            .unwrap_err()
-            .category,
-        ErrorCategory::Unavailable,
-    );
+    assert!(matches!(
+        prepared.dispatch_chunks(request(), call),
+        Err(ErrorCategory::Unavailable)
+    ));
 
     verify_registration_conflict(&context, &models, glm).await;
     owner.dispose().await.unwrap();

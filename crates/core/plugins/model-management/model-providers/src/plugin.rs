@@ -110,19 +110,9 @@ impl KernelModelProvider for LoopbackModelService {
         &self,
         request: KernelModelRequest<'_>,
         context: CallContext,
-    ) -> Result<ModelReply, ErrorCategory> {
-        self.complete_measured(request, context)
-            .await
-            .map_err(|failure| failure.category)
-    }
-
-    async fn complete_measured(
-        &self,
-        request: KernelModelRequest<'_>,
-        context: CallContext,
     ) -> Result<ModelReply, ModelFailure> {
         require_active(&self.generation)?;
-        self.provider.complete_measured(request, context).await
+        self.provider.complete(request, context).await
     }
 }
 
