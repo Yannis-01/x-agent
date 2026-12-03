@@ -637,3 +637,17 @@ impl Plugin for CaptureBefore {
         Ok(())
     }
 }
+/// Minimal raw-text body for shadow definitions that must not touch the FS.
+pub fn raw_text(text: impl Into<String>) -> ToolBodyOutput {
+    ToolBodyOutput::Produced(ToolRawOutput::new(serde_json::Value::String(text.into())))
+}
+pub fn text_descriptor() -> ToolOutputDescriptor {
+    Arc::new(|raw| {
+        raw.value()
+            .as_str()
+            .map(ToolResult::text)
+            .ok_or_else(|| ToolRuntimeError::Execution {
+                detail: "fixture expected raw text".into(),
+            })
+    })
+}

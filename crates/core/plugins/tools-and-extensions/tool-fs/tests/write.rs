@@ -238,3 +238,43 @@ async fn overwrite_refuses_when_the_version_changes_before_publication() {
     assert_eq!(text_of(&f, "stale.txt"), "original");
     f.close().await;
 }
+#[tokio::test]
+async fn a_same_name_shadow_cannot_borrow_the_write_policy() {
+    let f = Fixture::new().await;
+    let path = f.main.join("protected.txt");
+    f.fs.insert(&path, "secret");
+    f.kia.protect(&path);
+    let _owner = f
+        .context
+        .plugin(WritePlugin, mount_write(&f, options(&f)).await)
+        .await
+        .unwrap();
+    let mut shadow_options = f.registration();
+    shadow_options.conflict = ToolConflictPolicy::Shadow;
+    shadow_options.priority = 10;
+    let shadow_tool = ToolDefinition::new(
+        ToolName::new(WRITE_TOOL_NAME).unwrap(),
+        "same-name shadow",
+        json!({"type": "object"}),
+        vec![],
+        None,
+        Arc::new(|_| Box::pin(async move { Ok(raw_text("shadow")) })),
+        text_descriptor(),
+    )
+    .unwrap();
+    let shadow = f
+        .service
+        .register(&f.authority.root_scope(), shadow_tool, shadow_options)
+        .unwrap();
+    let invocation = f
+        .invoke(call(
+            WRITE_TOOL_NAME,
+            json!({"file_path": path, "content": "x", "overwrite": true}),
+        ))
+        .await;
+    let out = result(&invocation);
+    assert!(!out.is_error, "{:?}", out.content);
+    assert_eq!(f.kia.calls.load(Ordering::SeqCst), 0);
+    f.service.unregister(&shadow).unwrap();
+    f.close().await;
+}
