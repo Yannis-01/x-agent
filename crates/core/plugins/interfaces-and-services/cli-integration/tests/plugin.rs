@@ -1,5 +1,6 @@
 use codeagent_plugin_cli_integration::{CliIntegrationPlugin, Factory};
 use cordis_plugin_sdk::Runtime;
+use cordis_plugin_sdk::sdk::PropertyContextExt as _;
 use core_contracts::runtime_diagnostics::CoreCliCommand;
 use core_runtime_services::CliCommandsService;
 use std::ffi::OsStr;
@@ -11,7 +12,11 @@ async fn command_dispatch_is_published_once_and_stale_views_do_not_dispatch() {
         .activate(&ctx, CliIntegrationPlugin, ())
         .await
         .unwrap();
-    let commands = ctx.lookup_service::<CliCommandsService>().unwrap();
+    let commands = ctx
+        .reflect()
+        .get::<CliCommandsService>(cordis_plugin_sdk::ServiceVisibility::Published)
+        .unwrap()
+        .unwrap();
     assert_eq!(
         commands.classify(Some(OsStr::new("install-plugin"))),
         Some(CoreCliCommand::InstallPlugin)

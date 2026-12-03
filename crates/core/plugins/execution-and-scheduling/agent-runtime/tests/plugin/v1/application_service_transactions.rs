@@ -1,6 +1,7 @@
 use agent_runtime_contracts::application::AppError;
 use agent_runtime_contracts::services::AppService;
 use codeagent_plugin_agent_runtime::v1::application::{AppPlugin, AppState};
+use cordis_plugin_sdk::sdk::PropertyContextExt as _;
 use cordis_plugin_sdk::{PreparedPlugin, Runtime};
 use core_contracts::{IdempotencyKey, RequestId, SessionId, SubmitTurn};
 use std::sync::{Arc, Mutex};
@@ -27,7 +28,11 @@ async fn public_guard_preserves_transaction_rollback_and_original_callback_error
         )
         .await
         .unwrap();
-    let service = ctx.lookup_service::<AppService>().unwrap();
+    let service = ctx
+        .reflect()
+        .get::<AppService>(cordis_plugin_sdk::ServiceVisibility::Published)
+        .unwrap()
+        .unwrap();
     let session = SessionId::from("contract-transaction");
     let input = SubmitTurn::new(
         RequestId::from("r"),

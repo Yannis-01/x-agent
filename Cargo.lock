@@ -1403,16 +1403,16 @@ dependencies = [
 
 [[package]]
 name = "cordis-plugin-sdk"
-version = "0.1.0"
-source = "git+ssh://git@atomgit.com/rit-cac/CodeAgent-Cordis.git?tag=v0.2.0#e61807dc4b529aef2866f85907daa555dc4638d7"
+version = "0.2.0"
+source = "git+ssh://git@atomgit.com/rit-cac/CodeAgent-Cordis.git?tag=v0.3.0#36591eefda991046fefd49e22808f9a1cdffb3d1"
 dependencies = [
  "cordis-rs",
 ]
 
 [[package]]
 name = "cordis-rs"
-version = "0.2.0"
-source = "git+ssh://git@atomgit.com/rit-cac/CodeAgent-Cordis.git?tag=v0.2.0#e61807dc4b529aef2866f85907daa555dc4638d7"
+version = "0.3.0"
+source = "git+ssh://git@atomgit.com/rit-cac/CodeAgent-Cordis.git?tag=v0.3.0#36591eefda991046fefd49e22808f9a1cdffb3d1"
 dependencies = [
  "futures-util",
  "sha2",

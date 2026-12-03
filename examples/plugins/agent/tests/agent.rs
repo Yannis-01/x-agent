@@ -2,6 +2,7 @@ use codeagent_tutorial_agent::{
     Agent, AgentPlugin, FileTools, Message, Model, Publish, SkillCatalog, ToolCall, ToolsPlugin,
     Workspace,
 };
+use cordis_rs::sdk::PropertyContextExt as _;
 use cordis_rs::{Context, FiberState, Runtime, Service};
 use std::{fs, io};
 use tokio::runtime::Handle;
@@ -22,16 +23,26 @@ async fn mock_turn_loads_skill_edits_and_verifies_with_paired_results() {
     let skills = publish(&ctx, SkillCatalog::demo()).await;
     let model = publish(&ctx, Model::mock()).await;
     assert_eq!(agent.ready().await.unwrap().state, FiberState::Active);
-    let service = ctx.lookup_service::<Agent>().unwrap();
+    let bound = ctx.get::<Agent>().unwrap();
+    let service = ctx
+        .reflect()
+        .get::<Agent>(cordis_rs::ServiceVisibility::Published)
+        .unwrap()
+        .unwrap();
     assert!(
-        service
-            .run("edit", 0)
+        bound
+            .call_async(|agent, _| async move { agent.run("edit", 0).await })
             .await
+            .unwrap()
             .unwrap_err()
             .to_string()
             .contains("budget")
     );
-    let inspection = service.run("inspect the note", 8).await.unwrap();
+    let inspection = bound
+        .call_async(|agent, _| async move { agent.run("inspect the note", 8).await })
+        .await
+        .unwrap()
+        .unwrap();
     assert!(!inspection.messages.iter().any(|message| matches!(
         message,
         Message::Skill { .. }
@@ -41,7 +52,11 @@ async fn mock_turn_loads_skill_edits_and_verifies_with_paired_results() {
             }
     )));
 
-    let result = service.run("Find TODO and edit the note", 8).await.unwrap();
+    let result = bound
+        .call_async(|agent, _| async move { agent.run("Find TODO and edit the note", 8).await })
+        .await
+        .unwrap()
+        .unwrap();
     assert!(matches!(result.messages[0], Message::System(_)));
     assert!(matches!(
         result.messages[1],
@@ -64,7 +79,13 @@ async fn mock_turn_loads_skill_edits_and_verifies_with_paired_results() {
 
     workspace.dispose().await.unwrap();
     assert_eq!(agent.ready().await.unwrap().state, FiberState::Pending);
-    assert!(ctx.lookup_service::<Agent>().is_err());
+    assert!(ctx.get::<Agent>().is_err());
+    assert!(
+        bound
+            .call_async(|agent, _| async move { agent.run("edit", 8).await })
+            .await
+            .is_err()
+    );
     assert_eq!(
         service.run("edit", 8).await.unwrap_err().kind(),
         io::ErrorKind::Interrupted
@@ -81,7 +102,11 @@ async fn rejects_escaping_paths_missing_matches_and_writes_outside_the_demo() {
     let tools = ctx.plugin(ToolsPlugin, ()).await.unwrap();
     let demo = publish(&ctx, Workspace::demo().unwrap()).await;
     assert_eq!(tools.ready().await.unwrap().state, FiberState::Active);
-    let service = ctx.lookup_service::<FileTools>().unwrap();
+    let service = ctx
+        .reflect()
+        .get::<FileTools>(cordis_rs::ServiceVisibility::Published)
+        .unwrap()
+        .unwrap();
     let edit = |old: &str| ToolCall::Edit {
         path: "notes.txt".into(),
         old: old.into(),
@@ -122,7 +147,11 @@ async fn rejects_escaping_paths_missing_matches_and_writes_outside_the_demo() {
     fs::write(dir.path().join(".hidden"), "secret").unwrap();
     let workspace = publish(&ctx, Workspace::read_only(dir.path()).unwrap()).await;
     assert_eq!(tools.ready().await.unwrap().state, FiberState::Active);
-    let service = ctx.lookup_service::<FileTools>().unwrap();
+    let service = ctx
+        .reflect()
+        .get::<FileTools>(cordis_rs::ServiceVisibility::Published)
+        .unwrap()
+        .unwrap();
     assert_eq!(
         service.invoke(&edit("TODO")).unwrap_err().kind(),
         io::ErrorKind::PermissionDenied
@@ -165,7 +194,11 @@ async fn interaction_waits_for_agent_and_keeps_workspace_across_turns() {
     let tools = ctx.plugin(ToolsPlugin, ()).await.unwrap();
     let agent = ctx.plugin(AgentPlugin, ()).await.unwrap();
     assert_eq!(interaction.ready().await.unwrap().state, FiberState::Active);
-    let mut session = ctx.lookup_service::<Interaction>().unwrap().session();
+    let mut session = ctx
+        .get::<Interaction>()
+        .unwrap()
+        .call(|interaction, _| interaction.session())
+        .unwrap();
     let first = session.send("edit the note").await.unwrap();
     assert!(first.answer.contains("verified"));
     let second = session.send("check the note again").await.unwrap();
@@ -207,7 +240,9 @@ async fn host_bash_executes_argv_only_after_opt_in() {
     let workspace = publish(&ctx, Workspace::demo().unwrap()).await;
     assert_eq!(tools.ready().await.unwrap().state, FiberState::Active);
     assert_eq!(
-        ctx.lookup_service::<FileTools>()
+        ctx.reflect()
+            .get::<FileTools>(cordis_rs::ServiceVisibility::Published)
+            .unwrap()
             .unwrap()
             .invoke(&call)
             .unwrap_err()
@@ -217,7 +252,13 @@ async fn host_bash_executes_argv_only_after_opt_in() {
     workspace.dispose().await.unwrap();
     let workspace = publish(&ctx, Workspace::demo().unwrap().with_host_bash()).await;
     assert_eq!(tools.ready().await.unwrap().state, FiberState::Active);
-    match ctx.lookup_service::<FileTools>().unwrap().invoke(&call) {
+    match ctx
+        .reflect()
+        .get::<FileTools>(cordis_rs::ServiceVisibility::Published)
+        .unwrap()
+        .unwrap()
+        .invoke(&call)
+    {
         Ok(output) => assert_eq!(output.lines().last(), Some("literal; echo no")),
         Err(error) if error.kind() == io::ErrorKind::NotFound => (),
         Err(error) => panic!("bash failed: {error}"),

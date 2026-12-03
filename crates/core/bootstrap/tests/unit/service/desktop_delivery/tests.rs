@@ -1,6 +1,7 @@
 //! 验证桌面投递由代次收束，退役不会放掉已开始读写所需的租约。
 
 use super::*;
+use cordis_rs::sdk::PropertyContextExt as _;
 use cordis_rs::{PreparedPlugin, Runtime};
 use sdk_integration_contracts::{
     InboxNotification, NotificationAckReceipt, NotificationInbox, NotificationStoreError,
@@ -57,7 +58,11 @@ async fn desktop_delivery_retirement_waits_for_an_admitted_poll_and_holds_the_le
         .spawn(PreparedPlugin::prepare(DesktopDeliveryPlugin, signal).unwrap())
         .await
         .unwrap();
-    let service = ctx.lookup_service::<DesktopDeliveryService>().unwrap();
+    let service = ctx
+        .reflect()
+        .get::<DesktopDeliveryService>(cordis_rs::ServiceVisibility::Published)
+        .unwrap()
+        .unwrap();
     let temp = tempfile::tempdir().unwrap();
     let lease = Arc::new(tempfile::tempfile().unwrap());
     let live = Arc::downgrade(&lease);

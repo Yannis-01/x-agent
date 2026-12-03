@@ -416,7 +416,7 @@ class PluginBoundaries(unittest.TestCase):
     def test_cordis_git_dependency_is_the_only_source_outside_the_workspace(self):
         root = self.fixture('cordis-rs = { workspace=true }', owner="crates/core/contracts/consumer")
         self.sibling(root)
-        git = '{ git="ssh://git@atomgit.com/rit-cac/CodeAgent-Cordis.git", tag="v0.2.0" }'
+        git = '{ git="ssh://git@atomgit.com/rit-cac/CodeAgent-Cordis.git", tag="v0.3.0" }'
         with (root / "Cargo.toml").open("a", encoding="utf-8") as output:
             output.write('\n[workspace.dependencies]\ncordis-rs = ' + git + '\n')
         self.assertEqual(CHECKER.check_boundaries(root), [])
@@ -432,7 +432,7 @@ class PluginBoundaries(unittest.TestCase):
     def test_client_cannot_depend_on_the_cordis_repository(self):
         root = self.fixture('cordis-rs = { workspace=true }', owner="clients/example")
         with (root / "Cargo.toml").open("a", encoding="utf-8") as output:
-            output.write('\n[workspace.dependencies]\ncordis-rs = { git="ssh://git@atomgit.com/rit-cac/CodeAgent-Cordis.git", tag="v0.2.0" }\n')
+            output.write('\n[workspace.dependencies]\ncordis-rs = { git="ssh://git@atomgit.com/rit-cac/CodeAgent-Cordis.git", tag="v0.3.0" }\n')
         self.assertTrue(any("clients must use" in problem for problem in CHECKER.check_boundaries(root)))
 
     def test_wire_cannot_inherit_a_local_dependency_disguised_as_serde(self):

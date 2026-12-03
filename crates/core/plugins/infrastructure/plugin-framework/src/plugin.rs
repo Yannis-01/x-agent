@@ -2,6 +2,7 @@
 
 use cordis_plugin_sdk::{
     Context, FiberHandle, FiberState, Plugin, PreparedPlugin, Runtime, Service, ServiceLookupError,
+    ServiceVisibility, sdk::PropertyContextExt,
 };
 use core_contracts::PluginId;
 use std::{io, sync::Arc};
@@ -101,7 +102,11 @@ impl BuiltinRuntime {
     }
 
     pub fn service<S: Service>(&self) -> Result<Arc<S>, ServiceLookupError> {
-        self.runtime.context().lookup_service::<S>()
+        self.runtime
+            .context()
+            .reflect()
+            .get::<S>(ServiceVisibility::Published)?
+            .ok_or(ServiceLookupError::Missing { name: S::NAME })
     }
 
     /// The trusted composition root uses this context to dispatch typed events.

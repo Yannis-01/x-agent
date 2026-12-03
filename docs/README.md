@@ -25,11 +25,12 @@ Agent 核心插件与公共能力的声明在独立工程 [CodeAgentContracts](h
 - [CodeAgent 业务插件开发课程](plugin-development/index.md)
 - [Cordis 教程第七章：接入工具目录](plugin-development/cordis-tutorial-tools.md)
 
-Cordis 框架是独立工程 [CodeAgent-Cordis](https://atomgit.com/rit-cac/CodeAgent-Cordis)，本仓以固定到 `v0.2.0` 标签的 git 依赖引入 `cordis-rs` 与 `cordis-plugin-sdk`；框架文档随框架仓库维护：
+Cordis 框架是独立工程 [CodeAgent-Cordis](https://atomgit.com/rit-cac/CodeAgent-Cordis)，本仓以固定到 `v0.3.0` 标签的 git 依赖引入 `cordis-rs` 与 `cordis-plugin-sdk`；框架文档随框架仓库维护：
 
 - [Rust Cordis 教程](https://atomgit.com/rit-cac/CodeAgent-Cordis/blob/master/docs/rust-cordis-tutorial.md) · [Rust Cordis API 参考](https://atomgit.com/rit-cac/CodeAgent-Cordis/blob/master/docs/rust-cordis-api/index.html)
 - [Cordis 插件指南](https://atomgit.com/rit-cac/CodeAgent-Cordis/blob/master/docs/cordis-plugin-guide.md)
 - [Cordis 已知问题和迁移跟进](https://atomgit.com/rit-cac/CodeAgent-Cordis/blob/master/docs/cordis-followups.md)
+- [v0.3.0 升级说明](https://gitcode.com/rit-cac/CodeAgent-Cordis/blob/v0.3.0/CHANGELOG.md)
 
 ## 设计规格与历史追溯
 

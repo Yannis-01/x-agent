@@ -1,6 +1,7 @@
 //! 通过独立插件验证目录身份、旧端口语义和退役边界。
 
 use codeagent_plugin_cac_llm::{CatalogConfig, CatalogPlugin, ProviderRegistration};
+use cordis_plugin_sdk::sdk::PropertyContextExt as _;
 use cordis_plugin_sdk::{PreparedPlugin, Runtime};
 use core_contracts::ModelRef;
 use core_contracts::{
@@ -117,7 +118,11 @@ async fn catalog_keeps_provider_identity_for_same_model_id() {
         )
         .await
         .unwrap();
-    let catalog = context.lookup_service::<ModelCatalogService>().unwrap();
+    let catalog = context
+        .reflect()
+        .get::<ModelCatalogService>(cordis_plugin_sdk::ServiceVisibility::Published)
+        .unwrap()
+        .unwrap();
     assert_eq!(catalog.default_model(), &model_ref("first"));
     assert_eq!(catalog.providers().len(), 2);
     assert!(catalog.resolve(&model_ref("unknown")).is_none());
@@ -149,7 +154,7 @@ async fn catalog_keeps_provider_identity_for_same_model_id() {
     assert_eq!(second_calls.load(Ordering::Relaxed), 2);
     let mut prepared = catalog.prepare_call(&model_ref("second")).unwrap();
     fiber.dispose().await.unwrap();
-    assert!(context.lookup_service::<ModelCatalogService>().is_err());
+    assert!(context.get::<ModelCatalogService>().is_err());
     assert!(catalog.resolve(&model_ref("second")).is_none());
     let retired = prepared.complete(request(), invocation).await.unwrap_err();
     assert_eq!(retired.category, ErrorCategory::Unavailable);

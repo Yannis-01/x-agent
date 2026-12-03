@@ -1,6 +1,7 @@
 use super::*;
 use crate::session_export::{SessionExportPlugin, SessionExportService};
 use codeagent_plugin_session_management::storage::SqliteStore;
+use cordis_rs::sdk::PropertyContextExt as _;
 use cordis_rs::{PreparedPlugin, Runtime};
 use session_management_contracts::{SessionExportReceipt, SessionExportSnapshot};
 
@@ -48,7 +49,11 @@ async fn export_never_exposes_download_for_mismatched_or_retired_receipt_service
         )
         .await
         .unwrap();
-    let store = context.lookup_service::<SessionExportService>().unwrap();
+    let store = context
+        .reflect()
+        .get::<SessionExportService>(cordis_rs::ServiceVisibility::Published)
+        .unwrap()
+        .unwrap();
     let directory = tempfile::tempdir().unwrap();
     let exports = SessionExports::new(directory.path().to_path_buf());
     let request = |key: &str, confirmation_token| Request {

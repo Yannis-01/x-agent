@@ -1,5 +1,6 @@
 use codeagent_plugin_plugin_framework::{BuiltinRuntime, Factory, PluginFrameworkPlugin};
 use cordis_plugin_sdk::Runtime;
+use cordis_plugin_sdk::sdk::PropertyContextExt as _;
 use core_runtime_services::PluginFrameworkService;
 #[tokio::test]
 async fn a_published_runtime_scope_stops_observation_when_its_generation_is_retired() {
@@ -11,7 +12,11 @@ async fn a_published_runtime_scope_stops_observation_when_its_generation_is_reti
         .activate(&ctx, PluginFrameworkPlugin, observer)
         .await
         .unwrap();
-    let service = ctx.lookup_service::<PluginFrameworkService>().unwrap();
+    let service = ctx
+        .reflect()
+        .get::<PluginFrameworkService>(cordis_plugin_sdk::ServiceVisibility::Published)
+        .unwrap()
+        .unwrap();
     assert_eq!(service.snapshot().unwrap().active_fibers, 0);
     assert!(
         activation
@@ -22,5 +27,5 @@ async fn a_published_runtime_scope_stops_observation_when_its_generation_is_reti
             .is_empty()
     );
     assert!(service.snapshot().is_none());
-    assert!(ctx.lookup_service::<PluginFrameworkService>().is_err());
+    assert!(ctx.get::<PluginFrameworkService>().is_err());
 }

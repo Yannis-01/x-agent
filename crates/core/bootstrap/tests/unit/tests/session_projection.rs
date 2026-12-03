@@ -3,6 +3,7 @@
 use super::*;
 use crate::device_credentials::TokenScope;
 use crate::session_projection::{SessionProjectionPlugin, SessionProjectionService};
+use cordis_rs::sdk::PropertyContextExt as _;
 use cordis_rs::{PreparedPlugin, Runtime};
 use core_contracts::SessionRecovery;
 use session_management_contracts::{
@@ -112,7 +113,9 @@ async fn native_projection_enforces_identity_and_does_not_fall_back_after_dispos
         .unwrap();
     state.bind_session_projection(
         context
-            .lookup_service::<SessionProjectionService>()
+            .reflect()
+            .get::<SessionProjectionService>(cordis_rs::ServiceVisibility::Published)
+            .unwrap()
             .unwrap(),
     );
     let app = router(state);

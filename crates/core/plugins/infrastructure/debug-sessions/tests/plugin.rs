@@ -1,5 +1,6 @@
 use codeagent_plugin_debug_sessions::DebugSessionsPlugin;
 use codeagent_plugin_plugin_framework::{BuiltinRuntime, PluginFrameworkPlugin};
+use cordis_plugin_sdk::sdk::PropertyContextExt as _;
 use cordis_plugin_sdk::{FiberState, PreparedPlugin, Runtime};
 use debug_sessions_contracts::DebugSessionsService;
 #[tokio::test]
@@ -17,11 +18,15 @@ async fn debug_view_follows_its_runtime_scope_dependency_and_closes_old_handles(
         .await
         .unwrap();
     assert_eq!(debug.ready().await.unwrap().state, FiberState::Active);
-    let old = ctx.lookup_service::<DebugSessionsService>().unwrap();
+    let old = ctx
+        .reflect()
+        .get::<DebugSessionsService>(cordis_plugin_sdk::ServiceVisibility::Published)
+        .unwrap()
+        .unwrap();
     assert!(old.snapshot().is_some());
     framework.dispose().await.unwrap();
     assert_eq!(debug.ready().await.unwrap().state, FiberState::Pending);
     assert!(old.snapshot().is_none());
-    assert!(ctx.lookup_service::<DebugSessionsService>().is_err());
+    assert!(ctx.get::<DebugSessionsService>().is_err());
     debug.dispose().await.unwrap();
 }

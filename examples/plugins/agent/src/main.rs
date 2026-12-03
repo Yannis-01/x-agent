@@ -92,13 +92,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (outcome, interaction) = if interactive {
         let plugin = ctx.plugin(InteractionPlugin, ()).await?;
         assert_eq!(plugin.ready().await?.state, FiberState::Active);
-        let mut session = ctx.lookup_service::<Interaction>()?.session();
-        (chat(&mut session, prompt.as_deref()).await, Some(plugin))
+        let outcome = ctx
+            .get::<Interaction>()?
+            .call_async(|interaction, _| async move {
+                let mut session = interaction.session();
+                chat(&mut session, prompt.as_deref()).await
+            })
+            .await?;
+        (outcome, Some(plugin))
     } else {
         (
-            ctx.lookup_service::<Agent>()?
-                .run(task, 8)
-                .await
+            ctx.get::<Agent>()?
+                .call_async(|agent, _| async move { agent.run(task, 8).await })
+                .await?
                 .map(print_turn),
             None,
         )

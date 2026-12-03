@@ -144,6 +144,10 @@ impl Plugin for CleanupProbe {
 #[tokio::test]
 async fn health_observer_tracks_pending_active_and_retired_fibers_by_mount() {
     let mut runtime = BuiltinRuntime::new();
+    assert!(matches!(
+        runtime.service::<Counter>(),
+        Err(cordis_plugin_sdk::ServiceLookupError::Missing { name }) if name == Counter::NAME
+    ));
     let provider = PluginId::from("counter");
     let consumer = PluginId::from("consumer");
     assert_eq!(
@@ -198,7 +202,10 @@ async fn health_observer_tracks_pending_active_and_retired_fibers_by_mount() {
             ..BuiltinRuntimeHealth::default()
         }
     );
-    assert!(runtime.service::<Counter>().is_err());
+    assert!(matches!(
+        runtime.service::<Counter>(),
+        Err(cordis_plugin_sdk::ServiceLookupError::Missing { name }) if name == Counter::NAME
+    ));
     context
         .notify_serial::<Increment>(EventRouting::GlobalOnly, 5)
         .await

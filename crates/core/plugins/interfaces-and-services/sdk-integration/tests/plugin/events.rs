@@ -1,4 +1,5 @@
 use codeagent_plugin_sdk_integration::events::EventReadPlugin;
+use cordis_plugin_sdk::sdk::PropertyContextExt as _;
 use cordis_plugin_sdk::{PreparedPlugin, Runtime};
 use core_contracts::{VerifiedEventPage, VerifiedEventReadError, VerifiedEventReader};
 use session_management_contracts::services::EventReadService;
@@ -43,14 +44,22 @@ async fn the_same_service_slot_accepts_a_replacement_without_reopening_old_handl
         .spawn(PreparedPlugin::prepare(EventReadPlugin, Arc::new(Reader(7))).unwrap())
         .await
         .unwrap();
-    let old = ctx.lookup_service::<EventReadService>().unwrap();
+    let old = ctx
+        .reflect()
+        .get::<EventReadService>(cordis_plugin_sdk::ServiceVisibility::Published)
+        .unwrap()
+        .unwrap();
     assert_eq!(consumer::head(&old).unwrap(), Some(7));
     first.dispose().await.unwrap();
     let replacement = ctx
         .spawn(PreparedPlugin::prepare(EventReadPlugin, Arc::new(Reader(11))).unwrap())
         .await
         .unwrap();
-    let current = ctx.lookup_service::<EventReadService>().unwrap();
+    let current = ctx
+        .reflect()
+        .get::<EventReadService>(cordis_plugin_sdk::ServiceVisibility::Published)
+        .unwrap()
+        .unwrap();
     assert_eq!(consumer::head(&current).unwrap(), Some(11));
     assert!(consumer::head(&old).is_err());
     replacement.dispose().await.unwrap();

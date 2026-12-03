@@ -1,5 +1,6 @@
 use super::{GreetingService, greeting_plugin};
 use cordis_rs::Runtime;
+use cordis_rs::sdk::PropertyContextExt as _;
 use tokio::runtime::Handle;
 
 #[tokio::test]
@@ -17,7 +18,11 @@ async fn greeting_service_is_published_and_withdrawn_with_its_fiber() {
         greeting.call(|greeting, _| greeting.greet("Ada")).unwrap(),
         "Welcome, Ada!"
     );
-    let service = context.lookup_service::<GreetingService>().unwrap();
+    let service = context
+        .reflect()
+        .get::<GreetingService>(cordis_rs::ServiceVisibility::Published)
+        .unwrap()
+        .unwrap();
     assert_eq!(service.greet("Ada"), "Welcome, Ada!");
 
     fiber.dispose().await.unwrap();
