@@ -145,7 +145,7 @@ async fn confirmation_deletes_the_session_and_replays_without_exposing_stale_rou
     );
     let mut subscription = TcpStream::connect(address).await.unwrap();
     subscription.write_all(
-        format!("GET /api/v1/sessions/delete-me/events/stream HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {TOKEN}\r\nConnection: close\r\n\r\n").as_bytes(),
+        format!("GET /api/v1/event?session_id=delete-me HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {TOKEN}\r\nConnection: close\r\n\r\n").as_bytes(),
     ).await.unwrap();
     let mut header = [0_u8; 1024];
     let length = timeout(Duration::from_secs(2), subscription.read(&mut header))
@@ -219,6 +219,7 @@ async fn confirmation_deletes_the_session_and_replays_without_exposing_stale_rou
     for path in [
         "/api/v1/sessions/delete-me",
         "/api/v1/sessions/delete-me/events",
+        "/api/v1/event?session_id=delete-me",
     ] {
         assert!(
             request(address, "GET", path, &authorized, "")

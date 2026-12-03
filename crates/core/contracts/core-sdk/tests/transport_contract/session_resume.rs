@@ -2,7 +2,7 @@
 
 use super::*;
 use axum::{
-    extract::{Path, Query},
+    extract::{Path, Query, ws::WebSocketUpgrade},
     http::StatusCode,
     response::IntoResponse,
 };
@@ -25,13 +25,13 @@ async fn rebases_only_from_authorized_matching_cursor_error_hints() {
             }),
         )
         .route(
-            "/api/v1/sessions/{session}/events/stream",
-            get(|Path(session): Path<String>, Query(query): Query<HashMap<String, String>>| async move {
+            "/api/v1/sessions/{session}/events/ws",
+            get(|Path(session): Path<String>, Query(query): Query<HashMap<String, String>>, upgrade: WebSocketUpgrade| async move {
                 let cursor = &query["cursor"];
                 if cursor != &format!("{session}:99") {
                     let expected = if session == "valid" { 4 } else { 2 };
                     assert_eq!(cursor, &format!("{session}:{expected}"));
-                    return ([("content-type", "text/event-stream")], "").into_response();
+                    return upgrade.on_upgrade(|_| async {}).into_response();
                 }
                 let (status, code) = match session.as_str() {
                     "valid" => (StatusCode::BAD_REQUEST, "validation"),
@@ -85,7 +85,7 @@ async fn rebases_only_from_authorized_matching_cursor_error_hints() {
         let session = SessionId::from(name);
         let cursor = EventCursor::new(session.clone(), 99).unwrap();
         let resumed = client
-            .resume_events(&session, SubscriptionTransport::Sse, Some(&cursor))
+            .resume_events(&session, SubscriptionTransport::WebSocket, Some(&cursor))
             .await
             .unwrap();
         assert!(resumed.reset_projection);
@@ -100,7 +100,7 @@ async fn rebases_only_from_authorized_matching_cursor_error_hints() {
         let session = SessionId::from(name);
         let cursor = EventCursor::new(session.clone(), 99).unwrap();
         let Err(error) = client
-            .resume_events(&session, SubscriptionTransport::Sse, Some(&cursor))
+            .resume_events(&session, SubscriptionTransport::WebSocket, Some(&cursor))
             .await
         else {
             panic!("{name} was not rejected");

@@ -19,6 +19,12 @@ message SubmitTurn {
   string session_id = 3;
   string input = 4;
   repeated string client_capabilities = 5;
+  ModelReference model = 6;
+}
+
+message ModelReference {
+  string provider_id = 1;
+  string model_id = 2;
 }
 
 message CancelTurn {

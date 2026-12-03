@@ -134,6 +134,9 @@ impl Client {
         if let Some(branch) = branch {
             body["branch_id"] = json!(branch);
         }
+        if let Some(model) = &input.model {
+            body["model"] = json!(model);
+        }
         self.transport.json(Method::POST, &path, Some(body)).await
     }
 }

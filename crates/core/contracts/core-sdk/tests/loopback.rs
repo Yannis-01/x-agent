@@ -1,12 +1,19 @@
 //! 使用真实回环连接验证 SDK 和现有 Axum 路由之间的契约。
 
-use codeagent_plugin_session_management::storage::SqliteStore;
+use codeagent_plugin_sdk_integration::sse_event_bus::{
+    EventBusOptions, SseEventBusConfig, SseEventBusPlugin,
+};
+use codeagent_plugin_session_management::storage::{
+    EventBacklogConfig, SqliteEventBacklog, SqliteStore,
+};
+use cordis_plugin_sdk::{PreparedPlugin, Runtime};
 use core_bootstrap::ServerState;
 use core_contracts::{CreateSession, EventCursor, ResumeTurn, SessionId, SubmitTurn, TurnState};
 use core_sdk::{Client, ClientError, SubscriptionTransport};
 use std::{
     net::SocketAddr,
     process::{Command, Output},
+    sync::Arc,
     time::Duration,
 };
 use tokio::{net::TcpListener, task::JoinHandle};
@@ -16,6 +23,7 @@ struct TestServer {
     store: SqliteStore,
     state: ServerState,
     task: JoinHandle<()>,
+    _runtime: Runtime,
 }
 
 impl TestServer {
@@ -23,6 +31,27 @@ impl TestServer {
         let store = SqliteStore::open_in_memory().unwrap();
         let mut state = ServerState::with_storage(store.clone());
         state.auth_token = Some("test-device-token".into());
+        let runtime = Runtime::new(tokio::runtime::Handle::current());
+        let context = runtime.context();
+        let bus = context
+            .spawn(
+                PreparedPlugin::prepare(
+                    SseEventBusPlugin,
+                    SseEventBusConfig {
+                        event_service: Arc::new(SqliteEventBacklog::new(
+                            store.clone(),
+                            EventBacklogConfig::default(),
+                        )),
+                        options: EventBusOptions::default(),
+                        source: Some(Arc::new(store.clone())),
+                    },
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        bus.ready().await.unwrap();
+        state.bind_sse_event_bus(context.lookup_service().unwrap());
         let router = core_bootstrap::router(state.clone());
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -32,6 +61,7 @@ impl TestServer {
             store,
             state,
             task,
+            _runtime: runtime,
         }
     }
 
@@ -184,11 +214,13 @@ async fn http_and_both_live_transports_share_durable_event_identity() {
     let mut sse = client
         .subscribe_events(&session, SubscriptionTransport::Sse, Some(&cursor))
         .await
-        .unwrap();
+        .unwrap()
+        .subscription;
     let mut ws = client
         .subscribe_events(&session, SubscriptionTransport::WebSocket, Some(&cursor))
         .await
-        .unwrap();
+        .unwrap()
+        .subscription;
     client
         .submit_turn(&SubmitTurn::new(
             "req".into(),
@@ -229,32 +261,50 @@ async fn http_and_both_live_transports_share_durable_event_identity() {
 }
 
 #[tokio::test]
-async fn resume_fetches_snapshot_before_falling_back_from_expired_cursor() {
+async fn sse_resume_rebases_on_the_bus_snapshot_and_delivers_later_events() {
     let server = TestServer::start().await;
     let (client, session) = server.create("resume").await;
     let future_cursor = EventCursor::new(session.clone(), 99).unwrap();
-    server
-        .store
-        .append_event(
-            "evt",
-            session.as_str(),
-            None,
-            "example.saved",
-            1,
-            Some("{}"),
-            "digest",
-            None,
-            "2026-11-22T00:00:00Z",
-        )
+    client
+        .submit_turn(&SubmitTurn::new(
+            "before".into(),
+            "before-key".into(),
+            session.clone(),
+            "before".into(),
+        ))
+        .await
         .unwrap();
+    let before = client.read_events(&session, None, 10).await.unwrap();
+    let last_sequence = before.next_cursor.unwrap().sequence();
+    assert!(last_sequence > 0);
     let mut resumed = client
         .resume_events(&session, SubscriptionTransport::Sse, Some(&future_cursor))
         .await
         .unwrap();
     assert!(resumed.reset_projection);
-    assert_eq!(resumed.snapshot.last_sequence, 0);
-    let event = resumed.subscription.next_event().await.unwrap().unwrap();
-    assert_eq!(event.event_id, "evt");
+    assert_eq!(resumed.snapshot.last_sequence, last_sequence);
+    let boundary = resumed.subscription.cursor().clone();
+    assert_eq!(boundary.sequence(), last_sequence);
+
+    client
+        .submit_turn(&SubmitTurn::new(
+            "after".into(),
+            "after-key".into(),
+            session.clone(),
+            "after".into(),
+        ))
+        .await
+        .unwrap();
+    let next_page = client
+        .read_events(&session, Some(&boundary), 1)
+        .await
+        .unwrap();
+    let event = tokio::time::timeout(Duration::from_secs(4), resumed.subscription.next_event())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(event, next_page.events[0]);
 }
 
 #[tokio::test]

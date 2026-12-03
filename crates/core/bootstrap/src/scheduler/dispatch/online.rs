@@ -301,7 +301,7 @@ impl<G: KernelTextGateway> DispatchRuntime for OnlineDispatch<G> {
     ) -> Result<ApprovalRenewalReceipt, TurnRunnerError> {
         let (command, pinned) = match renewal_binding(state, command).await? {
             RenewalBinding::Replay(receipt) => return Ok(receipt),
-            RenewalBinding::Fresh(command, pinned) => (command, pinned),
+            RenewalBinding::Fresh(command, pinned, _) => (command, pinned),
         };
         let snapshot = self
             .select(pinned.as_ref(), true)

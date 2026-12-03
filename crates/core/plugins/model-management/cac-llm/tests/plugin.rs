@@ -71,10 +71,7 @@ impl KernelModelProvider for MeasuredProvider {
     ) -> Result<ModelReply, ModelFailure> {
         self.preflight(&request, &context)?;
         self.0.fetch_add(1, Ordering::Relaxed);
-        Err(ModelFailure {
-            category: ErrorCategory::ResourceExhausted,
-            usage: Some(USAGE),
-        })
+        Err(ModelFailure::from(ErrorCategory::ResourceExhausted).with_usage(Some(USAGE)))
     }
 }
 

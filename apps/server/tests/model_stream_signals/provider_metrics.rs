@@ -64,17 +64,17 @@ async fn collect_stream_metrics(completed: bool) -> ExportMetricsServiceRequest 
     let mut service = FixtureService::start(directory.path(), model.address, &endpoint);
     let addr = service.address(directory.path()).await;
     create_session(addr, SESSION).await;
-    let mut sse = Sse::open(addr, SESSION, LAUNCHER, 0, None).await;
+    let mut sse = Sse::open(addr, SESSION, LAUNCHER, None).await;
     let turn = submit(addr).await;
     model.entered().await;
     tokio::time::sleep(Duration::from_millis(30)).await;
     model.token(DATA_MARKER).await;
     // 等到消费者收到首片，再推进模型。这样既验证生产 sink 转发，也固定采样顺序。
     loop {
-        let frame = sse.next().await;
-        if frame.body["event_type"] == "Token" {
-            assert_eq!(frame.body["turn_id"], turn);
-            assert_eq!(frame.body["payload"]["text"], DATA_MARKER);
+        let frame = sse.next_for_session().await;
+        if frame.kind == "message.part.delta" {
+            assert_eq!(frame.turn_id(), Some(turn.as_str()));
+            assert_eq!(frame.properties()["text"], DATA_MARKER);
             break;
         }
     }
@@ -90,7 +90,7 @@ async fn collect_stream_metrics(completed: bool) -> ExportMetricsServiceRequest 
     } else {
         "TurnFailed"
     };
-    while sse.next().await.body["event_type"] != terminal {}
+    while sse.next_for_session().await.event_type() != Some(terminal) {}
     drop(sse);
     request_stop(addr).await;
     service.wait().await;

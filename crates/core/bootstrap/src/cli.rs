@@ -739,7 +739,7 @@ async fn run_service(options: Options, sdk_mode: bool, resident_mode: bool) -> i
                 Box::pin(service.serve_with_loopback_model(provider, gateway, fingerprint, stop))
                     .await
             }
-            (None, None) => Box::pin(service.serve_until(stop)).await,
+            (None, None) => Box::pin(service.serve_with_settings_models(gateway, stop)).await,
             (Some(_), Some(_)) => Err(io::Error::other("multiple model Providers were assembled")),
         }
     };

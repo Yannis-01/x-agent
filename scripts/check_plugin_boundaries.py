@@ -169,6 +169,7 @@ PRIVATE_SERVICES = Path("crates/core/contracts/core-runtime-services")
 CORDIS_REPOSITORY = "ssh://git@atomgit.com/rit-cac/CodeAgent-Cordis.git"
 CORDIS_PACKAGES = {"cordis-rs", "cordis-plugin-sdk", "cordis-loader"}
 CONTRACTS_REPOSITORY = "ssh://git@atomgit.com/rit-cac/CodeAgentContracts.git"
+CONTRACTS_GITCODE_REPOSITORY = "https://gitcode.com/rit-cac/CodeAgentContracts.git"
 CONTRACTS_PACKAGES = {"core-contracts", "core-domain-events", "core-wire", "core-proto", "context-management-contracts", "agent-runtime-contracts", "tool-execution-contracts", "model-access-contracts", "configuration-and-feature-flags-contracts", "identity-and-credentials-contracts", "authorization-and-approval-contracts", "background-jobs-contracts", "observability-service-contracts", "storage-contracts", "fs-contracts", "plugin-framework-contracts", "sdk-integration-contracts"}
 FORBIDDEN_TOOL_ABSTRACTIONS = {
     "SearchBackend": "Glob/Grep must consume SubprocessExecutor directly",
@@ -248,9 +249,16 @@ def dependency_problems(root, location, name, dependency, base):
         return problems
     layer = layer_of(location)
     if "git" in dependency:
-        if dependency["git"].rstrip("/") == CORDIS_REPOSITORY and package in CORDIS_PACKAGES:
+        repository = dependency["git"]
+        if repository.rstrip("/") == CORDIS_REPOSITORY and package in CORDIS_PACKAGES:
             destination, target_layer = Path("CodeAgent-Cordis") / package, "cordis"
-        elif dependency["git"].rstrip("/") == CONTRACTS_REPOSITORY and package in CONTRACTS_PACKAGES:
+        elif package in CONTRACTS_PACKAGES and (
+            repository.rstrip("/") == CONTRACTS_REPOSITORY
+            or repository == CONTRACTS_GITCODE_REPOSITORY
+        ):
+            tag = dependency.get("tag")
+            if not isinstance(tag, str) or not tag.strip() or "branch" in dependency or "rev" in dependency:
+                return problems + [f"{location}: Agent contracts dependency {name} must pin a release tag"]
             destination, target_layer = Path("CodeAgentContracts") / package, "contract"
         else:
             return problems + [f"{location}: git dependency {name} must come from the Cordis framework or the Agent contracts repository"]
