@@ -1,10 +1,8 @@
-//! 业务事实与短期 SSE 回放之间的事务 outbox。
+//! 权威快照、订阅范围与会话路由解析端口。
 
 use super::{SqliteStore, StorageError, StorageResult};
-use core_contracts::sse_event::{
-    EventAppendInput, EventStateSnapshot, ReplayStrategy, ServerEvent, SseEventSource,
-};
-use rusqlite::{OptionalExtension, Transaction, params};
+use core_contracts::sse_event::{SessionRoutingContext, SseEventSource};
+use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
 
 fn validate_session(
@@ -40,38 +38,67 @@ fn finish_integrity<T>(
     })
 }
 
-pub(crate) fn enqueue(
-    transaction: &Transaction<'_>,
-    source_id: &str,
+fn routing_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionRoutingContext> {
+    Ok(SessionRoutingContext {
+        owner_id: row.get(0)?,
+        directory: row.get(1)?,
+    })
+}
+
+/// 事务内捕获会话路由上下文（owner 与 directory）；会话行不存在返回 `None`。
+///
+/// 删除类事务在 DELETE 前经过本函数，捕获仍然成立。
+pub(crate) fn capture_routing(
+    transaction: &rusqlite::Transaction<'_>,
     session: &str,
-    event_type: &str,
+) -> StorageResult<Option<SessionRoutingContext>> {
+    let routing = transaction
+        .query_row(
+            "SELECT w.owner_id, w.root_path FROM sessions s JOIN workspaces w USING(workspace_id)
+             WHERE s.session_id=?1",
+            params![session],
+            routing_row,
+        )
+        .optional()?;
+    Ok(routing)
+}
+
+/// 事务内捕获路由并记入待发事实（直接事实点：不经 events 表追加的场景）。
+/// 会话行不存在时静默丢弃（与既有发件箱行为一致）。
+pub(crate) fn stage_fact(
+    transaction: &rusqlite::Transaction<'_>,
+    session_id: &str,
+    fact: &str,
     payload: Value,
 ) -> StorageResult<()> {
-    let payload = serde_json::to_string(&payload)
-        .map_err(|error| StorageError::Conflict(error.to_string()))?;
-    transaction.execute(
-        "INSERT INTO sse_outbox(source_id,session_id,directory,owner_id,event_type,payload)
-         SELECT ?1,s.session_id,w.root_path,w.owner_id,?3,?4
-         FROM sessions s JOIN workspaces w USING(workspace_id) WHERE s.session_id=?2",
-        params![source_id, session, event_type, payload],
-    )?;
+    if let Some(routing) = capture_routing(transaction, session_id)? {
+        crate::storage::events::stage_session_fact(core_contracts::sse_event::SessionFact {
+            session_id: session_id.to_owned(),
+            turn_id: None,
+            parent_session_id: None,
+            routing,
+            fact: fact.to_owned(),
+            payload,
+        });
+    }
     Ok(())
 }
 
 impl SseEventSource for SqliteStore {
-    fn directory(&self, owner: &str, session: &str) -> Result<Option<String>, String> {
+    fn session_routing(&self, session: &str) -> Result<Option<SessionRoutingContext>, String> {
         self.with_read_connection(|connection| {
             Ok(connection
                 .query_row(
-                    "SELECT w.root_path FROM sessions s JOIN workspaces w USING(workspace_id)
-                WHERE s.session_id=?1 AND w.owner_id=?2",
-                    params![session, owner],
-                    |row| row.get(0),
+                    "SELECT w.owner_id, w.root_path FROM sessions s JOIN workspaces w USING(workspace_id)
+                     WHERE s.session_id=?1",
+                    params![session],
+                    routing_row,
                 )
                 .optional()?)
         })
         .map_err(|error| error.to_string())
     }
+
     fn allows_scope(
         &self,
         owner: &str,
@@ -93,43 +120,13 @@ impl SseEventSource for SqliteStore {
         });
         finish_integrity(self, result, issues)
     }
-    fn pending(&self, limit: usize) -> Result<Vec<EventAppendInput>, String> {
-        self.with_read_connection(|connection| {
-            let mut statement = connection.prepare(
-                "SELECT source_id,source_sequence,session_id,directory,event_type,payload,owner_id
-                 FROM sse_outbox WHERE committed_event_id IS NULL ORDER BY source_sequence LIMIT ?1",
-            )?;
-            let rows = statement.query_map([limit.clamp(1, 128) as i64], |row| {
-                let raw: String = row.get(5)?;
-                let mut payload: Value = serde_json::from_str(&raw).map_err(|error| rusqlite::Error::FromSqlConversionFailure(5, rusqlite::types::Type::Text, Box::new(error)))?;
-                let directory: String = row.get(3)?;
-                payload["directory"] = Value::String(directory);
-                payload["ownerID"] = Value::String(row.get(6)?);
-                let event_type: String = row.get(4)?;
-                let strategy = if event_type == "permission.asked" { ReplayStrategy::CheckPending } else { ReplayStrategy::Always };
-                Ok(EventAppendInput::new(event_type, Some(row.get(2)?), payload)
-                    .with_source(row.get(0)?, row.get::<_, i64>(1)? as u64)
-                    .with_replay_strategy(strategy))
-            })?;
-            Ok(rows.collect::<Result<Vec<_>, _>>()?)
-        }).map_err(|error| error.to_string())
-    }
 
     fn snapshot(
         &self,
         owner: &str,
         directory: Option<&str>,
         session: Option<&str>,
-    ) -> Result<EventStateSnapshot, String> {
-        let pins = self.sse_snapshot_pins.clone();
-        *pins.lock().map_err(|error| error.to_string())? += 1;
-        let retention = std::sync::Arc::new(core_contracts::sse_event::EventRegistration::new(
-            move || {
-                if let Ok(mut count) = pins.lock() {
-                    *count = count.saturating_sub(1);
-                }
-            },
-        ));
+    ) -> Result<Value, String> {
         let mut issues = Vec::new();
         let result = self.with_read_transaction(|transaction| {
             let mut query = transaction.prepare(
@@ -186,67 +183,12 @@ impl SseEventSource for SqliteStore {
                     "branch_catalog":{"last_sequence":sequence,"branches":branches}});
                 states.push(metadata);
             }
-            let high: i64 = transaction.query_row("SELECT COALESCE(MAX(source_sequence),0) FROM sse_outbox", [], |row| row.get(0))?;
             let state = json!({"sessions":states});
             if serde_json::to_vec(&state).map_err(|error| StorageError::Conflict(error.to_string()))?.len() > 16 * 1024 * 1024 {
                 return Err(StorageError::Conflict("snapshot exceeds byte limit".into()));
             }
-            Ok(EventStateSnapshot { retention: Some(retention), source_sequence: high as u64, state })
+            Ok(state)
         });
         finish_integrity(self, result, issues)
-    }
-
-    fn barrier(&self, through: u64, epoch: &str) -> Result<Option<String>, String> {
-        self.with_read_transaction(|transaction| {
-            let pending: bool = transaction.query_row(
-                "SELECT EXISTS(SELECT 1 FROM sse_outbox WHERE source_sequence<=?1 AND committed_event_id IS NULL)",
-                [through as i64], |row| row.get(0),
-            )?;
-            if pending { return Ok(None); }
-            let prefix = format!("evt_{epoch}_");
-            let cursor: Option<String> = transaction.query_row(
-                "SELECT committed_event_id FROM sse_outbox WHERE source_sequence<=?1
-                 AND substr(committed_event_id,1,length(?2))=?2 ORDER BY source_sequence DESC LIMIT 1",
-                params![through as i64, prefix], |row| row.get(0),
-            ).optional()?;
-            Ok(Some(cursor.unwrap_or_else(|| format!("evt_{epoch}_0"))))
-        }).map_err(|error| error.to_string())
-    }
-
-    fn should_replay(&self, event: &ServerEvent) -> bool {
-        let Some(source) = event.source_id.as_deref() else {
-            return false;
-        };
-        self.with_read_connection(|connection| {
-            connection.query_row(
-                "SELECT EXISTS(SELECT 1 FROM approval_requests WHERE approval_id || ':ApprovalRequested'=?1
-                 AND state='Pending' AND julianday(expires_at)>julianday('now'))",
-                [source], |row| row.get(0),
-            ).map_err(StorageError::from)
-        }).unwrap_or(false)
-    }
-}
-
-impl SqliteStore {
-    pub(super) fn cleanup_sse_outbox(&self, before_millis: i64, keep: u64) -> StorageResult<u64> {
-        let pins = self
-            .sse_snapshot_pins
-            .lock()
-            .map_err(|_| StorageError::Poisoned)?;
-        if *pins != 0 {
-            return Ok(0);
-        }
-        self.with_immediate_write_transaction(|transaction| {
-            let deleted = transaction.execute(
-                "DELETE FROM sse_outbox WHERE committed_event_id IS NOT NULL
-                 AND source_sequence < (SELECT MAX(source_sequence) FROM sse_outbox)
-                 AND (julianday(committed_at) < julianday(?1 / 1000.0, 'unixepoch')
-                   OR source_sequence IN (SELECT source_sequence FROM sse_outbox
-                     WHERE committed_event_id IS NOT NULL ORDER BY source_sequence
-                     LIMIT MAX(0,(SELECT COUNT(*) FROM sse_outbox WHERE committed_event_id IS NOT NULL)-?2)))",
-                params![before_millis, i64::try_from(keep).unwrap_or(i64::MAX)],
-            )?;
-            Ok(deleted as u64)
-        })
     }
 }
