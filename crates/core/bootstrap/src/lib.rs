@@ -14,7 +14,7 @@ use axum::{
     extract::{Path, State},
     http::{HeaderMap, StatusCode},
     response::IntoResponse,
-    routing::{get, post, put},
+    routing::{delete, get, post, put},
 };
 use codeagent_plugin_agent_runtime::v1::application::AppError;
 use codeagent_plugin_authorization_and_approval::gateway::{
@@ -60,6 +60,7 @@ pub use service::{
 pub use service::{InstalledWorkerRuntime, WorkerBinding};
 pub use service::{LocalService, ReasonCode, ServiceState, ServiceStatus, StatusFile};
 pub use service::{confirm_local_session_recovery, initialize_local_worker_state};
+mod commands;
 mod persistence;
 mod recovery_report;
 pub mod scheduler;
@@ -70,6 +71,8 @@ mod session_lifecycle;
 mod session_messages;
 mod session_projection;
 mod side_effects;
+mod skills;
+mod slash_commands;
 pub use side_effects::ArtifactGateway;
 mod status_observation;
 pub use status_observation::{
@@ -187,6 +190,25 @@ fn router_with_transport(
         )
         .route("/api/v1/capabilities", get(get_capabilities))
         .route("/api/v1/plugins", get(plugin_inventory::list_plugins))
+        // Skills, prompt commands and the slash-command registry (business plugins).
+        .route("/api/v1/slash-commands", get(slash_commands::list_commands))
+        .route(
+            "/api/v1/slash-commands/execute",
+            post(slash_commands::execute_command),
+        )
+        .route("/api/v1/skills", get(skills::list))
+        .route("/api/v1/skills/validate", post(skills::validate))
+        .route("/api/v1/skills/{name}", delete(skills::delete))
+        .route("/api/v1/skills/{name}/exists", get(skills::exists))
+        .route("/api/v1/skills/{name}/enable", post(skills::enable))
+        .route("/api/v1/skills/{name}/disable", post(skills::disable))
+        .route("/api/v1/skills/{name}/detail", get(skills::detail))
+        .route("/api/v1/commands", get(commands::list))
+        .route("/api/v1/commands/all", get(commands::list_all))
+        .route(
+            "/api/v1/commands/{name}",
+            get(commands::detail).delete(commands::delete),
+        )
         .merge(plugin_admin::routes())
         .route(
             "/api/v1/capabilities/evaluate",

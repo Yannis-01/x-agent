@@ -110,3 +110,6 @@
 
 [ "dependencies"."agent-runtime-contracts" ]
 "workspace" = true
+
+[ "dependencies"."skill-command-contracts" ]
+workspace = true

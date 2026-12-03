@@ -53,6 +53,9 @@ pub enum Command<'a> {
     Cancel(&'a str),
     Resume(&'a str),
     Message(&'a str),
+    /// Unknown `/name ...` forwarded to the server-side slash registry. The
+    /// TUI does not hardcode plugin commands; the server decides.
+    Slash(&'a str),
 }
 
 impl<'a> Command<'a> {
@@ -91,6 +94,14 @@ impl<'a> Command<'a> {
             ("/cancel", turn) if !turn.is_empty() => Ok(Self::Cancel(turn)),
             ("/resume", turn) if !turn.is_empty() => Ok(Self::Resume(turn)),
             ("/message", message) if !message.is_empty() => Ok(Self::Message(message)),
+            // A reserved name with wrong arguments is a usage error, not a
+            // plugin command: keep it local so the user gets the right hint.
+            (name, _) if RESERVED_COMMANDS.contains(&name) => {
+                Err("命令参数无效。使用 /help 查看用法。")
+            }
+            // Anything else that looks like a slash command is delegated to
+            // the server registry (contributed by plugins such as /skills).
+            _ if is_slash_candidate(line) => Ok(Self::Slash(line.trim())),
             _ => Err("命令无效。使用 /help 查看用法。"),
         }
     }
@@ -138,9 +149,57 @@ impl<'a> Command<'a> {
                     .await?;
             }
             Self::Message(message) => screen.message(client, message, None).await?,
+            Self::Slash(line) => {
+                let response = client
+                    .execute_slash_command(line, Some(screen.session().as_str()))
+                    .await?;
+                if response.result_type == "submit" {
+                    // The server admitted the asset body as a user turn; the
+                    // reply arrives through the normal event stream.
+                    let turn = response.turn_id.unwrap_or_default();
+                    screen.line(&format!("已提交 {turn}"))?;
+                } else {
+                    screen.line(&response.content)?;
+                }
+            }
         }
         Ok(())
     }
+}
+
+/// Built-in command names handled by the TUI itself. A reserved name never
+/// falls through to the server registry, even when its arguments are wrong,
+/// so misuse produces a usage hint instead of "unknown command".
+const RESERVED_COMMANDS: &[&str] = &[
+    "/help",
+    "/quit",
+    "/status",
+    "/archive",
+    "/restore",
+    "/approval",
+    "/notifications",
+    "/notification-read",
+    "/artifacts",
+    "/cancel",
+    "/resume",
+    "/message",
+];
+
+/// A slash candidate has a leading `/` followed by a plain command name made
+/// of lowercase letters, digits, `-`, `_` or `:` (namespace separator). Paths
+/// and other text are left to the normal "invalid command" path so they are
+/// never sent to the server.
+fn is_slash_candidate(line: &str) -> bool {
+    let trimmed = line.trim();
+    let Some(rest) = trimmed.strip_prefix('/') else {
+        return false;
+    };
+    let name = rest.split_whitespace().next().unwrap_or("");
+    !name.is_empty()
+        && name.len() <= 128
+        && name.chars().all(|c| {
+            c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_' || c == ':'
+        })
 }
 
 pub(crate) fn request_id() -> Result<String> {

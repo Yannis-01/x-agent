@@ -1,0 +1,24 @@
+{
+  "$id": "https://codeagent/schemas/codeagent/v1/client/CommandList.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "CommandList",
+  "version": "1.0.0",
+  "description": "列出已安装的命令资产。",
+  "type": "object",
+  "required": [
+    "commands"
+  ],
+  "properties": {
+    "commands": {
+      "type": "array",
+      "items": {
+        "$ref": "../client/Command.schema.json"
+      }
+    }
+  },
+  "additionalProperties": false,
+  "x-codeagent-compatibility": {
+    "additive_fields_optional": true,
+    "breaking_fields_require_major": true
+  }
+}

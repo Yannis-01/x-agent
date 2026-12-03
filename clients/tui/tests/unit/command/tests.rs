@@ -66,6 +66,28 @@ fn parses_commands_without_rewriting_user_text() {
 }
 
 #[test]
+fn unknown_slash_commands_are_forwarded_to_the_server_registry() {
+    // Skills and commands are addressed by their own names.
+    assert!(matches!(
+        Command::parse("/safe-edit"),
+        Ok(Command::Slash("/safe-edit"))
+    ));
+    assert!(matches!(
+        Command::parse("/team:fix 42"),
+        Ok(Command::Slash("/team:fix 42"))
+    ));
+    // Built-in commands keep their local handling, including usage errors.
+    assert!(matches!(Command::parse("/status"), Ok(Command::Status)));
+    assert!(Command::parse("/cancel").is_err());
+    assert!(Command::parse("/approval yes turn-1").is_err());
+    assert!(Command::parse("/artifacts session-other").is_err());
+    // Paths and invalid names are still rejected locally.
+    assert!(Command::parse("/a/b").is_err());
+    assert!(Command::parse("/Bad Name").is_err());
+    assert!(Command::parse("/").is_err());
+}
+
+#[test]
 fn approval_requires_an_explicit_decision_on_its_own_command() {
     assert!(matches!(Command::parse("/approval"), Ok(Command::Approval)));
     for (input, expected) in [

@@ -1,0 +1,31 @@
+{
+  "$id": "https://codeagent/schemas/codeagent/v1/client/CommandAll.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "CommandAll",
+  "version": "1.0.0",
+  "description": "列出已安装与市场可用的命令资产。",
+  "type": "object",
+  "required": [
+    "commands",
+    "market_commands"
+  ],
+  "properties": {
+    "commands": {
+      "type": "array",
+      "items": {
+        "$ref": "../client/Command.schema.json"
+      }
+    },
+    "market_commands": {
+      "type": "array",
+      "items": {
+        "$ref": "../client/Command.schema.json"
+      }
+    }
+  },
+  "additionalProperties": false,
+  "x-codeagent-compatibility": {
+    "additive_fields_optional": true,
+    "breaking_fields_require_major": true
+  }
+}

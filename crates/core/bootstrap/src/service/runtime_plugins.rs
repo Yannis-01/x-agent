@@ -19,6 +19,7 @@ use crate::{
 };
 use codeagent_plugin_agent_runtime::v1::application::{AppPlugin, AppService};
 use codeagent_plugin_agent_runtime::v1::recovery::{RecoveryPlugin, RecoveryService};
+use codeagent_plugin_command_management::{CommandConfig, CommandPlugin};
 use codeagent_plugin_configuration_and_feature_flags::{
     ProfilePlugin, ProfileService, PublishedProfile,
 };
@@ -32,8 +33,13 @@ use codeagent_plugin_sandbox_isolation::worker_host::{WorkerHostPlugin, WorkerHo
 use codeagent_plugin_session_management::storage::{
     SessionDeletionFence, SqliteSessionDeletionStore,
 };
+use codeagent_plugin_skill_management::{SkillConfig, SkillPlugin};
+use codeagent_plugin_slash_command::SlashCommandPlugin;
 use cordis_rs::Service;
 use core_contracts::PluginId;
+use skill_command_contracts::{
+    CommandCatalogService, SkillCatalogService, SlashCommandRegistryService,
+};
 use std::{io, path::Path, sync::Arc};
 
 mod file_system;
@@ -57,6 +63,21 @@ pub(super) async fn mount(
     let storage = runtime
         .service::<codeagent_plugin_session_management::storage::SqliteStore>()
         .map_err(io::Error::other)?;
+    // Slash-command registry first: skill/command plugins register `/<name>`
+    // into it while applying.
+    let slash_commands = runtime
+        .mount_service::<_, SlashCommandRegistryService>(SlashCommandPlugin, ())
+        .await?;
+    state.bind_slash_commands(slash_commands);
+    let skills = runtime
+        .mount_service::<_, SkillCatalogService>(SkillPlugin, SkillConfig::for_data_dir(data_dir))
+        .await?;
+    state.bind_skills(skills);
+    let cwd = std::env::current_dir()?;
+    let commands = runtime
+        .mount_service::<_, CommandCatalogService>(CommandPlugin, CommandConfig::for_cwd(&cwd))
+        .await?;
+    state.bind_commands(commands);
     let artifacts = runtime
         .mount_service::<_, SessionArtifactService>(SessionArtifactPlugin, storage.clone())
         .await?;

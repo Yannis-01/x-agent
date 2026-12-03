@@ -1,0 +1,21 @@
+{
+  "$id": "https://codeagent/schemas/codeagent/v1/client/SkillState.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "SkillState",
+  "version": "1.0.0",
+  "description": "启用/禁用后的技能状态。",
+  "type": "object",
+  "required": [
+    "skill"
+  ],
+  "properties": {
+    "skill": {
+      "$ref": "../client/Skill.schema.json"
+    }
+  },
+  "additionalProperties": false,
+  "x-codeagent-compatibility": {
+    "additive_fields_optional": true,
+    "breaking_fields_require_major": true
+  }
+}

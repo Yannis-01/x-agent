@@ -1,0 +1,19 @@
+[package]
+name = "codeagent-plugin-slash-command"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[package.metadata.codeagent]
+domain = "tools-and-extensions"
+plugin_id = "slash_command"
+logical_plugins = ["slash_command"]
+
+[dependencies]
+core-contracts = { workspace = true }
+skill-command-contracts = { workspace = true }
+core-plugin-catalog = { path = "../../../contracts/core-plugin-catalog" }
+cordis-plugin-sdk = { workspace = true }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt"] }

@@ -1,0 +1,39 @@
+{
+  "$id": "https://codeagent/schemas/codeagent/v1/client/SkillDetail.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "SkillDetail",
+  "version": "1.0.0",
+  "description": "技能详情；超过 80 行或 5000 字符时截断并标记。",
+  "type": "object",
+  "required": [
+    "skill",
+    "content",
+    "truncated",
+    "original_lines",
+    "original_chars"
+  ],
+  "properties": {
+    "skill": {
+      "$ref": "../client/Skill.schema.json"
+    },
+    "content": {
+      "type": "string"
+    },
+    "truncated": {
+      "type": "boolean"
+    },
+    "original_lines": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "original_chars": {
+      "type": "integer",
+      "minimum": 0
+    }
+  },
+  "additionalProperties": false,
+  "x-codeagent-compatibility": {
+    "additive_fields_optional": true,
+    "breaking_fields_require_major": true
+  }
+}

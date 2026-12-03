@@ -45,6 +45,27 @@ pub const BUILTIN_PLUGINS: &[LogicalPluginDescriptor] = &[
         delivered: true,
     },
     LogicalPluginDescriptor {
+        plugin_id: "skill_management",
+        domain: "tools-and-extensions",
+        directory: "crates/core/plugins/tools-and-extensions/skill-management",
+        crate_name: Some("codeagent_plugin_skill_management"),
+        delivered: true,
+    },
+    LogicalPluginDescriptor {
+        plugin_id: "command_management",
+        domain: "tools-and-extensions",
+        directory: "crates/core/plugins/tools-and-extensions/command-management",
+        crate_name: Some("codeagent_plugin_command_management"),
+        delivered: true,
+    },
+    LogicalPluginDescriptor {
+        plugin_id: "slash_command",
+        domain: "tools-and-extensions",
+        directory: "crates/core/plugins/tools-and-extensions/slash-command",
+        crate_name: Some("codeagent_plugin_slash_command"),
+        delivered: true,
+    },
+    LogicalPluginDescriptor {
         plugin_id: "extension_management",
         domain: "tools-and-extensions",
         directory: "crates/core/plugins/tools-and-extensions/extension-management",

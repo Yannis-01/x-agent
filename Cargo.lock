@@ -760,6 +760,14 @@ name = "codeagent-dev-launcher"
 version = "0.1.0"
 
 [[package]]
+name = "codeagent-extension-assets"
+version = "0.1.0"
+dependencies = [
+ "serde_yaml",
+ "thiserror",
+]
+
+[[package]]
 name = "codeagent-plugin-agent-runtime"
 version = "0.1.0"
 dependencies = [
@@ -851,6 +859,22 @@ dependencies = [
  "core-plugin-catalog",
  "core-runtime-services",
  "tokio",
+]
+
+[[package]]
+name = "codeagent-plugin-command-management"
+version = "0.1.0"
+dependencies = [
+ "codeagent-extension-assets",
+ "codeagent-plugin-slash-command",
+ "cordis-plugin-sdk",
+ "core-contracts",
+ "core-plugin-catalog",
+ "skill-command-contracts",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -1235,6 +1259,36 @@ dependencies = [
 ]
 
 [[package]]
+name = "codeagent-plugin-skill-management"
+version = "0.1.0"
+dependencies = [
+ "codeagent-extension-assets",
+ "codeagent-plugin-command-management",
+ "codeagent-plugin-slash-command",
+ "cordis-plugin-sdk",
+ "core-contracts",
+ "core-plugin-catalog",
+ "serde",
+ "serde_json",
+ "skill-command-contracts",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "codeagent-plugin-slash-command"
+version = "0.1.0"
+dependencies = [
+ "cordis-plugin-sdk",
+ "core-contracts",
+ "core-plugin-catalog",
+ "skill-command-contracts",
+ "tokio",
+]
+
+[[package]]
 name = "codeagent-plugin-storage"
 version = "0.1.0"
 dependencies = [
@@ -1487,12 +1541,14 @@ dependencies = [
  "cli-framework",
  "cmdline-contracts",
  "cmdline-host",
+ "codeagent-extension-assets",
  "codeagent-plugin-agent-runtime",
  "codeagent-plugin-authorization-and-approval",
  "codeagent-plugin-background-jobs",
  "codeagent-plugin-cac-llm",
  "codeagent-plugin-cli-flag-commands",
  "codeagent-plugin-cli-integration",
+ "codeagent-plugin-command-management",
  "codeagent-plugin-configuration-and-feature-flags",
  "codeagent-plugin-core-primitives",
  "codeagent-plugin-debug-sessions",
@@ -1512,6 +1568,8 @@ dependencies = [
  "codeagent-plugin-sdk-integration",
  "codeagent-plugin-security-checks",
  "codeagent-plugin-session-management",
+ "codeagent-plugin-skill-management",
+ "codeagent-plugin-slash-command",
  "codeagent-plugin-storage",
  "codeagent-plugin-tool-execution",
  "codeagent-plugin-updates-and-operations",
@@ -1547,6 +1605,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "skill-command-contracts",
  "storage-contracts",
  "subtle",
  "tempfile",
@@ -1678,6 +1737,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "skill-command-contracts",
  "tempfile",
  "thiserror",
  "tokio",
@@ -4676,6 +4736,17 @@ name = "simdutf8"
 version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
+
+[[package]]
+name = "skill-command-contracts"
+version = "0.1.0"
+dependencies = [
+ "cordis-rs",
+ "core-contracts",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
 
 [[package]]
 name = "slab"

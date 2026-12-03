@@ -1,0 +1,21 @@
+{
+  "$id": "https://codeagent/schemas/codeagent/v1/client/DeleteReceipt.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "DeleteReceipt",
+  "version": "1.0.0",
+  "description": "删除技能或命令的回执。",
+  "type": "object",
+  "required": [
+    "success"
+  ],
+  "properties": {
+    "success": {
+      "type": "boolean"
+    }
+  },
+  "additionalProperties": false,
+  "x-codeagent-compatibility": {
+    "additive_fields_optional": true,
+    "breaking_fields_require_major": true
+  }
+}

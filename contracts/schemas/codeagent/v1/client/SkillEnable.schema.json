@@ -1,0 +1,24 @@
+{
+  "$id": "https://codeagent/schemas/codeagent/v1/client/SkillEnable.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "SkillEnable",
+  "version": "1.0.0",
+  "description": "启用技能；state 省略时恢复 on。",
+  "type": "object",
+  "required": [],
+  "properties": {
+    "state": {
+      "type": "string",
+      "enum": [
+        "on",
+        "name-only",
+        "user-only"
+      ]
+    }
+  },
+  "additionalProperties": false,
+  "x-codeagent-compatibility": {
+    "additive_fields_optional": true,
+    "breaking_fields_require_major": true
+  }
+}
