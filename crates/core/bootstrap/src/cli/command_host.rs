@@ -10,8 +10,6 @@ use std::{
     time::Duration,
 };
 
-use super::sdk_serve;
-use crate::service::builtin_runtime::BuiltinRuntime;
 use cli_framework::{CliConfig, CliPlugin, Output};
 use cmdline_contracts::{AppExit, CmdlineArgs, CommandRegistry, ReadyController};
 use cmdline_host::{CmdlineHostConfig, CmdlineHostPlugin};
