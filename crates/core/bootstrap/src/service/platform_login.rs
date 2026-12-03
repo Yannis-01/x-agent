@@ -40,11 +40,10 @@ pub(crate) fn take_extension() -> PlatformLoginExtension {
 
 /// Start a distribution with its trusted platform-login provider.
 pub fn main(extension: PlatformLoginExtension) -> std::process::ExitCode {
-    crate::cli::run_main_with_runner(
-        std::env::args_os().skip(1),
-        Some(crate::PRODUCT_VERSION),
-        |command| crate::runtime::run(Box::pin(with_extension(extension, command.execute(None)))),
-    )
+    // Core's runtime polls the process entry future on the calling thread.
+    DISTRIBUTION_EXTENSION.sync_scope(std::cell::Cell::new(extension), || {
+        crate::cli::main_with_commands(crate::PRODUCT_VERSION)
+    })
 }
 
 /// Run an argument list with a login extension scoped to this invocation.
@@ -54,7 +53,7 @@ pub async fn run(
 ) -> io::Result<u8> {
     with_extension(
         extension,
-        crate::cli::dispatch(args, Some(crate::PRODUCT_VERSION)),
+        crate::cli::dispatch(args, crate::PRODUCT_VERSION),
     )
     .await
 }

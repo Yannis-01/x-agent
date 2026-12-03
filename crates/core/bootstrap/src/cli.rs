@@ -794,36 +794,22 @@ fn run_main(
     version: Option<&str>,
     feature_flags: Option<FeatureFlagStartupFactory>,
 ) -> ExitCode {
-    run_main_with_runner(args, version, |command| {
-        crate::runtime::run(Box::pin(command.execute(feature_flags)))
-    })
-}
-
-/// Dispatch arguments after the executable name on the current runtime.
-pub(crate) async fn dispatch(
-    args: impl IntoIterator<Item = OsString>,
-    version: Option<&str>,
-) -> io::Result<u8> {
-    PreparedCli::new(args, version).execute(None).await
-}
-
-/// Run a prepared command, preserving process exit codes and synchronous update preparation.
-pub(crate) fn run_main_with_runner<'a>(
-    args: impl IntoIterator<Item = OsString>,
-    version: Option<&'a str>,
-    run_in_runtime: impl FnOnce(PreparedCli<'a>) -> io::Result<u8>,
-) -> ExitCode {
-    let command = PreparedCli::new(args, version);
-    let route = command.route;
-    if matches!(route, CliRoute::PrepareUpdate) {
-        return ExitCode::from(prepare_update(command.args));
+    let args: Vec<_> = args.collect();
+    if let Some(code) = prepare_update_task(&args) {
+        return ExitCode::from(code);
     }
-    match run_in_runtime(command) {
-        Ok(code) => ExitCode::from(code),
-        Err(error) if matches!(route, CliRoute::Commands(_)) => {
-            eprintln!("CodeAgent command error: {error}");
-            ExitCode::from(2)
-        }
+    if let Some(version) = command_version(&args, version) {
+        return match crate::runtime::run(Box::pin(command_host::run(args, version))) {
+            Ok(code) => ExitCode::from(code),
+            Err(error) => {
+                eprintln!("CodeAgent command error: {error}");
+                ExitCode::from(2)
+            }
+        };
+    }
+    let result = crate::runtime::run(run(args.into_iter(), feature_flags));
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("CodeAgent service error: {error}");
             ExitCode::FAILURE
@@ -831,50 +817,24 @@ pub(crate) fn run_main_with_runner<'a>(
     }
 }
 
-#[derive(Clone, Copy)]
-enum CliRoute<'a> {
-    PrepareUpdate,
-    Commands(&'a str),
-    Service,
-}
-
-/// A process invocation classified once before it is run.
-pub(crate) struct PreparedCli<'a> {
-    args: Vec<OsString>,
-    route: CliRoute<'a>,
-}
-
-impl<'a> PreparedCli<'a> {
-    fn new(args: impl IntoIterator<Item = OsString>, version: Option<&'a str>) -> Self {
-        let args: Vec<_> = args.into_iter().collect();
-        let route = if args
-            .first()
-            .is_some_and(|arg| arg == "--prepare-update-task")
-        {
-            CliRoute::PrepareUpdate
-        } else if let Some(version) = command_version(&args, version) {
-            CliRoute::Commands(version)
-        } else {
-            CliRoute::Service
-        };
-        Self { args, route }
+/// Dispatch product arguments on the caller's runtime.
+pub(crate) async fn dispatch(
+    args: impl IntoIterator<Item = OsString>,
+    version: &str,
+) -> io::Result<u8> {
+    let args: Vec<_> = args.into_iter().collect();
+    if let Some(code) = prepare_update_task(&args) {
+        return Ok(code);
     }
-
-    /// Execute the selected route on the current runtime.
-    pub(crate) async fn execute(
-        self,
-        feature_flags: Option<FeatureFlagStartupFactory>,
-    ) -> io::Result<u8> {
-        match self.route {
-            CliRoute::PrepareUpdate => Ok(prepare_update(self.args)),
-            CliRoute::Commands(version) => command_host::run(self.args, version).await,
-            CliRoute::Service => run(self.args.into_iter(), feature_flags).await.map(|()| 0),
-        }
+    if let Some(version) = command_version(&args, Some(version)) {
+        return command_host::run(args, version).await;
     }
+    run(args.into_iter(), None).await.map(|()| 0)
 }
 
-fn prepare_update(args: Vec<OsString>) -> u8 {
-    product_releases::prepare_task(args.into_iter().skip(1))
+fn prepare_update_task(args: &[OsString]) -> Option<u8> {
+    let (first, rest) = args.split_first()?;
+    (first == "--prepare-update-task").then(|| product_releases::prepare_task(rest.iter().cloned()))
 }
 
 fn command_version<'a>(args: &[OsString], version: Option<&'a str>) -> Option<&'a str> {
