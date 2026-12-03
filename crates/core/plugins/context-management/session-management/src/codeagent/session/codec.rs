@@ -1,0 +1,463 @@
+//! `session` 插件的消息编解码：`Message` 投影与转录条目之间的信封（设计决策 D12）、
+//! init 条目、盘上条目的投影恢复，以及导出用的文本渲染。
+
+use std::path::{Path, PathBuf};
+
+use context_management_contracts::session_management::context::context_token_meter::{
+    NormalizedTokenUsage, PermissionMode,
+};
+use context_management_contracts::session_management::pending_deps::ToolUseId;
+use context_management_contracts::session_management::session::transcript::{
+    ChainEntryInput, EntryInput, EntryValue, MessageType, TranscriptMessageInput,
+};
+use context_management_contracts::session_management::session::{
+    Message, MessageBlock, MessageId, MessageKind, MessageRole,
+};
+use core_contracts::{SessionId, WorkspaceId};
+use serde_json::{Map, Value, json};
+
+use crate::codeagent::session::ids::APP_VERSION;
+
+// 仅供单元测试的 `disk_entry` 助手把写入形态的条目摊平成盘上条目。
+#[cfg(test)]
+use context_management_contracts::session_management::session::transcript::{
+    ChainEntryBase, EntryBase, TranscriptMessage,
+};
+
+/// init 条目 `message.subtype` 的取值。
+pub const INIT_SUBTYPE: &str = "init";
+
+/// 占位标题前缀：`trim()` 后为空或以任一前缀开头的标题在标题回退链中被跳过。
+pub const PLACEHOLDER_TITLE_PREFIXES: [&str; 5] = [
+    "TUI session:",
+    "TUI:",
+    "opentui:",
+    "New session",
+    "untitled:",
+];
+
+/// 本插件写入转录链式条目的 `user_type`。
+const USER_TYPE: &str = "external";
+
+/// 从 init 条目恢复的会话上下文。
+#[derive(Debug, Clone)]
+pub struct InitInfo {
+    /// 会话工作目录。
+    pub cwd: PathBuf,
+    /// 权限模式；缺失或无法识别时为 `None`。
+    pub permission_mode: Option<PermissionMode>,
+    /// 工作区 ID。
+    pub workspace_id: Option<WorkspaceId>,
+    /// 父会话 ID。
+    pub parent_session_id: Option<SessionId>,
+    /// 创建该会话的应用版本。
+    pub version: Option<String>,
+}
+
+/// 盘上转录条目在会话视图中的投影。
+#[derive(Debug, Clone)]
+pub enum Projected {
+    /// `is_meta` 的 init 条目。
+    Init(InitInfo),
+    /// 可进入会话视图的消息。
+    Message(Message),
+    /// 边界、元数据等不进入会话视图的条目。
+    Other,
+}
+
+/// 构造会话的 init 条目：`type=system`、`is_meta=true`，`message` 记录会话身份；
+/// `uuid` 留空由转录层分配。
+pub fn init_entry(
+    session_id: &SessionId,
+    cwd: &Path,
+    permission_mode: PermissionMode,
+    workspace_id: Option<&WorkspaceId>,
+    parent: Option<&SessionId>,
+    timestamp: &str,
+) -> EntryInput {
+    let chain = chain_input(None, timestamp, cwd);
+    let message = json!({
+        "role": "system",
+        "subtype": INIT_SUBTYPE,
+        "sessionId": session_id,
+        "cwd": chain.cwd,
+        "permissionMode": permission_mode_name(permission_mode),
+        "workspaceId": workspace_id,
+        "parentSessionId": parent,
+        "version": APP_VERSION,
+    });
+    EntryInput::TranscriptMessage(Box::new(transcript_input(
+        chain,
+        MessageType::System,
+        Some(true),
+        message,
+    )))
+}
+
+/// 把 `Message` 编码为转录条目：盘上 `type` 由角色决定，`message` 为投影信封。
+pub fn message_entry(message: &Message, cwd: &Path) -> TranscriptMessageInput {
+    transcript_input(
+        chain_input(Some(message.uuid.clone()), &message.timestamp, cwd),
+        disk_type(message.role),
+        None,
+        envelope(message),
+    )
+}
+
+/// 角色对应的盘上 `type`：`Tool` 角色落盘为 `user`，真实角色由信封 `role` 保留。
+pub fn disk_type(role: MessageRole) -> MessageType {
+    match role {
+        MessageRole::User | MessageRole::Tool => MessageType::User,
+        MessageRole::Assistant => MessageType::Assistant,
+        MessageRole::System => MessageType::System,
+    }
+}
+
+/// 把盘上条目投影为会话视图元素。
+///
+/// - `type` 不是 `user|assistant|system|attachment`，或带 `subtype` → [`Projected::Other`]；
+/// - `is_meta == true` 且 `message.subtype == "init"` → [`Projected::Init`]；
+/// - `message.role` 可识别 → [`Projected::Message`]：`uuid`/`timestamp` 取条目顶层（缺失为空串），
+///   其余字段取自信封；没有信封字段的外部条目退化为基础投影（`id` 为空、`kind` 为
+///   `Conversation`、无用量等）；
+/// - 其余 → [`Projected::Other`]。
+pub fn project(entry: &EntryValue) -> Projected {
+    if !is_message_entry(entry) {
+        return Projected::Other;
+    }
+    let Some(message) = entry.get("message").and_then(Value::as_object) else {
+        return Projected::Other;
+    };
+    if entry
+        .get("isMeta")
+        .or_else(|| entry.get("is_meta"))
+        .and_then(Value::as_bool)
+        == Some(true)
+        && message.get("subtype").and_then(Value::as_str) == Some(INIT_SUBTYPE)
+    {
+        return Projected::Init(init_info(message));
+    }
+    let Some(role) = message
+        .get("role")
+        .and_then(Value::as_str)
+        .and_then(parse_role)
+    else {
+        return Projected::Other;
+    };
+    Projected::Message(Message {
+        id: MessageId(text_or_empty(message.get("id"))),
+        uuid: text_or_empty(entry.get("uuid")),
+        role,
+        kind: message
+            .get("kind")
+            .and_then(Value::as_str)
+            .and_then(parse_kind)
+            .unwrap_or(MessageKind::Conversation),
+        content: parse_blocks(message.get("content")),
+        timestamp: text_or_empty(entry.get("timestamp")),
+        model_response_id: optional_text(message.get("modelResponseId")),
+        usage: parse_usage(message.get("usage")),
+        synthesized: message
+            .get("synthesized")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        is_api_error: message
+            .get("isApiError")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        stop_reason: optional_text(message.get("stopReason")),
+    })
+}
+
+/// 权限模式在转录中的名称。
+pub fn permission_mode_name(mode: PermissionMode) -> &'static str {
+    match mode {
+        PermissionMode::AcceptEdits => "acceptEdits",
+        PermissionMode::BypassPermissions => "bypassPermissions",
+        PermissionMode::Default => "default",
+        PermissionMode::DontAsk => "dontAsk",
+        PermissionMode::Plan => "plan",
+        PermissionMode::Auto => "auto",
+    }
+}
+
+/// [`permission_mode_name`] 的逆映射；无法识别的名称返回 `None`。
+pub fn parse_permission_mode(name: &str) -> Option<PermissionMode> {
+    match name {
+        "acceptEdits" => Some(PermissionMode::AcceptEdits),
+        "bypassPermissions" => Some(PermissionMode::BypassPermissions),
+        "default" => Some(PermissionMode::Default),
+        "dontAsk" => Some(PermissionMode::DontAsk),
+        "plan" => Some(PermissionMode::Plan),
+        "auto" => Some(PermissionMode::Auto),
+        _ => None,
+    }
+}
+
+/// 标题是否为占位标题：`trim()` 后为空，或以 [`PLACEHOLDER_TITLE_PREFIXES`] 任一前缀开头。
+pub fn is_placeholder_title(title: &str) -> bool {
+    let title = title.trim();
+    title.is_empty()
+        || PLACEHOLDER_TITLE_PREFIXES
+            .iter()
+            .any(|prefix| title.starts_with(prefix))
+}
+
+/// 导出用的消息文本：首行 `## [{timestamp}] {role} ({id})`，其后每块一行；每行以 `\n` 结尾。
+pub fn render_message(message: &Message) -> String {
+    let mut out = format!(
+        "## [{}] {} ({})\n",
+        message.timestamp,
+        role_name(message.role),
+        message.id.0
+    );
+    for block in &message.content {
+        let line = match block {
+            MessageBlock::Text(body) => format!("{body}\n"),
+            MessageBlock::Thinking(thinking) => format!("[thinking] {thinking}\n"),
+            MessageBlock::ToolUse { name, input, .. } => format!("→ {name} {input}\n"),
+            MessageBlock::ToolResult {
+                content, is_error, ..
+            } => {
+                let error = if *is_error { " (error)" } else { "" };
+                format!("← {content}{error}\n")
+            }
+            MessageBlock::Image(value) => format!("[image] {value}\n"),
+            MessageBlock::Document(value) => format!("[document] {value}\n"),
+            MessageBlock::Attachment(value) => format!("[attachment] {value}\n"),
+            MessageBlock::Extension(value) => format!("[extension] {value}\n"),
+        };
+        out.push_str(&line);
+    }
+    out
+}
+
+/// 链式条目的写入戳：`uuid` 可由调用方提供，`user_type` 与 `version` 取本插件约定值。
+pub(super) fn chain_input(uuid: Option<String>, timestamp: &str, cwd: &Path) -> ChainEntryInput {
+    ChainEntryInput {
+        uuid,
+        timestamp: timestamp.to_owned(),
+        is_sidechain: false,
+        cwd: cwd.to_string_lossy().into_owned(),
+        user_type: USER_TYPE.into(),
+        version: APP_VERSION.into(),
+    }
+}
+
+/// 组装转录消息条目：`chain`、`type`、`is_meta`、`message` 之外的字段本插件不使用。
+fn transcript_input(
+    chain: ChainEntryInput,
+    r#type: MessageType,
+    is_meta: Option<bool>,
+    message: Value,
+) -> TranscriptMessageInput {
+    TranscriptMessageInput {
+        chain,
+        r#type,
+        is_meta,
+        is_auto_wake_up: None,
+        is_compact_summary: None,
+        tool_use_result: None,
+        is_visible_in_transcript_only: None,
+        attachment: None,
+        message: Some(message),
+        entrypoint: None,
+        team_name: None,
+        agent_name: None,
+        prompt_id: None,
+        git_branch: None,
+        slug: None,
+        agent_id: None,
+        source_tool_assistant_uuid: None,
+    }
+}
+
+/// 投影信封（D12）：角色、内容块、消息标识与种类，以及模型响应的元数据。
+fn envelope(message: &Message) -> Value {
+    json!({
+        "role": role_name(message.role),
+        "content": message.content.iter().map(block_value).collect::<Vec<_>>(),
+        "id": message.id,
+        "kind": kind_name(message.kind),
+        "modelResponseId": message.model_response_id,
+        "usage": message.usage.as_ref().map(usage_value),
+        "synthesized": message.synthesized,
+        "isApiError": message.is_api_error,
+        "stopReason": message.stop_reason,
+    })
+}
+
+fn block_value(block: &MessageBlock) -> Value {
+    match block {
+        MessageBlock::Text(text) => json!({"type": "text", "text": text}),
+        MessageBlock::Thinking(thinking) => json!({"type": "thinking", "thinking": thinking}),
+        MessageBlock::ToolUse { id, name, input } => {
+            json!({"type": "tool_use", "id": id, "name": name, "input": input})
+        }
+        MessageBlock::ToolResult {
+            tool_use_id,
+            content,
+            is_error,
+        } => json!({
+            "type": "tool_result",
+            "tool_use_id": tool_use_id,
+            "content": content,
+            "is_error": is_error,
+        }),
+        MessageBlock::Image(value) => typed_value("image", value),
+        MessageBlock::Document(value) => typed_value("document", value),
+        MessageBlock::Attachment(value) => typed_value("attachment", value),
+        MessageBlock::Extension(value) => typed_value("extension", value),
+    }
+}
+
+/// `{"type": kind, "value": value}` 形态的块。
+fn typed_value(kind: &str, value: &Value) -> Value {
+    json!({"type": kind, "value": value})
+}
+
+fn usage_value(usage: &NormalizedTokenUsage) -> Value {
+    json!({
+        "inputTokens": usage.input_tokens,
+        "outputTokens": usage.output_tokens,
+        "cacheCreationInputTokens": usage.cache_creation_input_tokens,
+        "cacheReadInputTokens": usage.cache_read_input_tokens,
+    })
+}
+
+/// `type` 属于消息类型，且不带 `subtype`（`null` 视为不带）。
+fn is_message_entry(entry: &EntryValue) -> bool {
+    matches!(
+        entry.get("type").and_then(Value::as_str),
+        Some("user" | "assistant" | "system" | "attachment")
+    ) && entry.get("subtype").is_none_or(|subtype| subtype.is_null())
+}
+
+fn init_info(message: &Map<String, Value>) -> InitInfo {
+    InitInfo {
+        cwd: message
+            .get("cwd")
+            .and_then(Value::as_str)
+            .map(PathBuf::from)
+            .unwrap_or_default(),
+        permission_mode: message
+            .get("permissionMode")
+            .and_then(Value::as_str)
+            .and_then(parse_permission_mode),
+        workspace_id: message
+            .get("workspaceId")
+            .and_then(Value::as_str)
+            .map(WorkspaceId::from),
+        parent_session_id: message
+            .get("parentSessionId")
+            .and_then(Value::as_str)
+            .map(SessionId::from),
+        version: optional_text(message.get("version")),
+    }
+}
+
+/// 按块 `type` 解码；外部条目把 `content` 写成纯字符串时视为单个文本块，其余形态为空。
+fn parse_blocks(content: Option<&Value>) -> Vec<MessageBlock> {
+    match content {
+        Some(Value::Array(blocks)) => blocks.iter().map(parse_block).collect(),
+        Some(Value::String(text)) => vec![MessageBlock::Text(text.clone())],
+        _ => Vec::new(),
+    }
+}
+
+/// 按块 `type` 解码；类型未知或字段不全的块整体保留为 [`MessageBlock::Extension`]。
+fn parse_block(block: &Value) -> MessageBlock {
+    typed_block(block).unwrap_or_else(|| MessageBlock::Extension(block.clone()))
+}
+
+fn typed_block(block: &Value) -> Option<MessageBlock> {
+    let text = |key: &str| block.get(key).and_then(Value::as_str);
+    let value = || block.get("value").cloned();
+    match block.get("type").and_then(Value::as_str)? {
+        "text" => Some(MessageBlock::Text(text("text")?.to_owned())),
+        "thinking" => Some(MessageBlock::Thinking(text("thinking")?.to_owned())),
+        "tool_use" => Some(MessageBlock::ToolUse {
+            id: ToolUseId(text("id")?.to_owned()),
+            name: text("name")?.to_owned(),
+            input: block.get("input")?.clone(),
+        }),
+        "tool_result" => Some(MessageBlock::ToolResult {
+            tool_use_id: ToolUseId(text("tool_use_id")?.to_owned()),
+            content: block.get("content")?.clone(),
+            is_error: block
+                .get("is_error")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        }),
+        "image" => Some(MessageBlock::Image(value()?)),
+        "document" => Some(MessageBlock::Document(value()?)),
+        "attachment" => Some(MessageBlock::Attachment(value()?)),
+        "extension" => Some(MessageBlock::Extension(value()?)),
+        _ => None,
+    }
+}
+
+fn parse_usage(value: Option<&Value>) -> Option<NormalizedTokenUsage> {
+    let value = value?;
+    let tokens = |key: &str| value.get(key).and_then(Value::as_u64);
+    Some(NormalizedTokenUsage {
+        input_tokens: tokens("inputTokens")?,
+        output_tokens: tokens("outputTokens")?,
+        cache_creation_input_tokens: tokens("cacheCreationInputTokens")?,
+        cache_read_input_tokens: tokens("cacheReadInputTokens")?,
+    })
+}
+
+fn optional_text(value: Option<&Value>) -> Option<String> {
+    value.and_then(Value::as_str).map(str::to_owned)
+}
+
+fn text_or_empty(value: Option<&Value>) -> String {
+    value.and_then(Value::as_str).unwrap_or_default().to_owned()
+}
+
+fn role_name(role: MessageRole) -> &'static str {
+    match role {
+        MessageRole::System => "system",
+        MessageRole::User => "user",
+        MessageRole::Assistant => "assistant",
+        MessageRole::Tool => "tool",
+    }
+}
+
+fn parse_role(name: &str) -> Option<MessageRole> {
+    match name {
+        "system" => Some(MessageRole::System),
+        "user" => Some(MessageRole::User),
+        "assistant" => Some(MessageRole::Assistant),
+        "tool" => Some(MessageRole::Tool),
+        _ => None,
+    }
+}
+
+fn kind_name(kind: MessageKind) -> &'static str {
+    match kind {
+        MessageKind::Conversation => "conversation",
+        MessageKind::Attachment => "attachment",
+        MessageKind::HookResult => "hook_result",
+        MessageKind::Command => "command",
+        MessageKind::CompactBoundary => "compact_boundary",
+        MessageKind::RevertBoundary => "revert_boundary",
+    }
+}
+
+fn parse_kind(name: &str) -> Option<MessageKind> {
+    match name {
+        "conversation" => Some(MessageKind::Conversation),
+        "attachment" => Some(MessageKind::Attachment),
+        "hook_result" => Some(MessageKind::HookResult),
+        "command" => Some(MessageKind::Command),
+        "compact_boundary" => Some(MessageKind::CompactBoundary),
+        "revert_boundary" => Some(MessageKind::RevertBoundary),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+#[path = "../../../tests/unit/codeagent/session/codec/tests.rs"]
+mod tests;

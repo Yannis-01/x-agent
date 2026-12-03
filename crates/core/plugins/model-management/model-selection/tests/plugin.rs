@@ -1,13 +1,13 @@
 use agent_runtime_contracts::TurnAdmissionScope;
 use codeagent_plugin_model_selection::{ModelSelectionPlugin, SelectionConfig};
 use codeagent_plugin_session_management::storage::SqliteStore;
+use context_management_contracts::{SessionCreateCommand, SessionCreator};
 use cordis_plugin_sdk::{PreparedPlugin, Runtime};
 use core_contracts::ModelRef;
 use model_access_contracts::{
     ModelSelectionBackend, ModelSelectionCatalog, ModelSelectionCommit, ModelSelectionError,
 };
 use model_selection_contracts::services::ModelSelector;
-use session_management_contracts::{SessionCreateCommand, SessionCreator};
 use std::sync::Arc;
 use tokio::runtime::Handle;
 

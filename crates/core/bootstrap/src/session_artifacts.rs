@@ -11,10 +11,10 @@ use axum::{
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use serde::{Deserialize, Serialize};
-use session_management_contracts::{
+use context_management_contracts::{
     ArtifactReadError, SessionArtifactEvidence, SessionArtifactReader, SessionArtifactScope,
 };
+use serde::{Deserialize, Serialize};
 
 mod backend;
 pub(crate) use backend::{SessionArtifactPlugin, SessionArtifactService};

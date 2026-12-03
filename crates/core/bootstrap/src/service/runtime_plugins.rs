@@ -37,6 +37,7 @@ use core_contracts::PluginId;
 use std::{io, path::Path, sync::Arc};
 
 mod file_system;
+mod storage;
 
 pub(super) async fn mount(
     runtime: &mut BuiltinRuntime,
@@ -52,6 +53,7 @@ pub(super) async fn mount(
             .await?;
         state.file_system = Some(file_system::mount(runtime, &snapshot.profile).await?);
     }
+    state.storage_service = Some(storage::mount(runtime).await?);
     let storage = runtime
         .service::<codeagent_plugin_session_management::storage::SqliteStore>()
         .map_err(io::Error::other)?;
@@ -178,6 +180,7 @@ pub(super) fn synchronize_startup(
 }
 
 pub(super) async fn retire(runtime: &mut BuiltinRuntime) -> io::Result<()> {
+    storage::retire(runtime).await?;
     file_system::retire(runtime).await?;
     for name in [
         crate::device_credentials::DeviceCredentials::NAME,

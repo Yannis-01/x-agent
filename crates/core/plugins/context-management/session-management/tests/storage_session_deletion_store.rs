@@ -3,7 +3,7 @@
 use codeagent_plugin_session_management::storage::{
     SessionDeletionFence, SqliteSessionDeletionStore, SqliteStore,
 };
-use session_management_contracts::{SessionDeletion, SessionDeletionError, SessionDeletionStore};
+use context_management_contracts::{SessionDeletion, SessionDeletionError, SessionDeletionStore};
 use std::sync::Arc;
 
 #[test]
