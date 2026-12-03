@@ -14,6 +14,9 @@
 
 [ "dependencies" ]
 
+[ "dependencies"."cmdline-contracts" ]
+"path" = "../../../contracts/cmdline-contracts"
+
 [ "dependencies"."agent-local-credentials" ]
 "path" = "../../../../common/local-credentials"
 
@@ -56,7 +59,7 @@
 
 [ "dependencies"."tokio" ]
 "version" = "1"
-"features" = ["rt", "sync", "time"]
+"features" = ["macros", "rt", "sync", "time"]
 
 [ "dependencies"."zeroize" ]
 "version" = "1"

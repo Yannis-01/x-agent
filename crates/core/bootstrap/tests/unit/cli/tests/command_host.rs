@@ -13,6 +13,11 @@ async fn product_cli_registers_commands_before_ready_and_retires_them_on_shutdow
         .await
         .unwrap();
     assert_eq!(runtime.health_observer().snapshot().active_fibers, 4);
+    let login_cli = PluginId::from("identity_and_credentials.platform_login_cli");
+    assert_eq!(
+        runtime.settled_state(&login_cli).await.unwrap(),
+        Some(FiberState::Active)
+    );
     assert_eq!(
         runtime.service::<AppReady>().unwrap().status(),
         cmdline_contracts::ReadyStatus::Starting

@@ -1,9 +1,6 @@
 //! Handle platform login commands over the mounted identity plugin's private endpoint.
 
-use crate::{
-    AUTH_LOGIN, AUTH_LOGOUT, AUTH_STATUS, PLATFORM_LOGIN_LOGIN, PLATFORM_LOGIN_LOGOUT,
-    PLATFORM_LOGIN_STATUS,
-};
+mod registration;
 use cmdline_contracts::{
     ArgumentError, CommandError, CommandFuture, CommandGroupBackend, CommandIntent, CommandResult,
     OptionValue,
@@ -16,6 +13,11 @@ use identity_and_credentials_contracts::platform_login::{
         PlatformLoginCommandResult as Response, PlatformLoginOutcome, PlatformLoginPrompt,
     },
 };
+use registration::{
+    AUTH_LOGIN, AUTH_LOGOUT, AUTH_STATUS, PLATFORM_LOGIN_LOGIN, PLATFORM_LOGIN_LOGOUT,
+    PLATFORM_LOGIN_STATUS,
+};
+pub use registration::{PLATFORM_LOGIN_GROUP_ID, PlatformLoginCommandGroupPlugin};
 use serde_json::json;
 use std::{
     future::Future,
@@ -25,7 +27,7 @@ use std::{
 use tokio::sync::{mpsc, watch};
 
 #[cfg(test)]
-#[path = "../tests/unit/platform_login.rs"]
+#[path = "../../tests/unit/plugin/tests/login_cli.rs"]
 mod tests;
 
 /// Usage for the product's top-level help.

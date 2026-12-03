@@ -13,9 +13,6 @@
 
 [ "dependencies" ]
 
-[ "dependencies"."cmdline-contracts" ]
-"path" = "../../../contracts/cmdline-contracts"
-
 [ "dependencies"."core-contracts" ]
 "workspace" = true
 
@@ -23,15 +20,11 @@
 [ "dependencies"."cordis-plugin-sdk" ]
 "workspace" = true
 
-[ "dependencies"."identity-and-credentials-contracts" ]
-"workspace" = true
+[ "dev-dependencies" ]
 
-[ "dependencies"."serde_json" ]
+[ "dev-dependencies"."tokio" ]
 "version" = "1"
-
-[ "dependencies"."tokio" ]
-"version" = "1"
-"features" = ["macros", "rt", "sync", "time"]
+"features" = ["macros", "rt"]
 
 [ "dependencies"."core-plugin-catalog" ]
 "path" = "../../../../../crates/core/contracts/core-plugin-catalog"

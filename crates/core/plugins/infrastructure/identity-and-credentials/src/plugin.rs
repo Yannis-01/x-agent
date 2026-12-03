@@ -11,6 +11,7 @@ use identity_and_credentials_contracts::services::{
 };
 use std::{convert::Infallible, fs::File, io, sync::Arc};
 
+pub mod login_cli;
 mod login_provider;
 mod platform_login;
 mod platform_login_binding;

@@ -22,7 +22,7 @@ mod browser;
 mod platform_login;
 mod plugin;
 
-pub use plugin::{DeviceCredentialsPlugin, PublishAuthenticatedUserProfilePlugin};
+pub use plugin::{DeviceCredentialsPlugin, PublishAuthenticatedUserProfilePlugin, login_cli};
 pub use plugin::{
     LoginProviderLease, LoginProviderPlugin, LoginProviderPluginConfig, LoginProviderService,
     PlatformLoginCommandBinding, PlatformLoginCommandClient, PlatformLoginControl,

@@ -4,20 +4,20 @@ use cmdline_contracts::{CommandGroupService, CommandRegistry, CommandSpec, Optio
 use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext};
 use std::{convert::Infallible, io, sync::Arc};
 
-/// Internal component key under the CLI integration L2.
-pub const PLATFORM_LOGIN_GROUP_ID: &str = "cli_integration.platform_login";
+/// Internal component key of the identity and credentials plugin.
+pub const PLATFORM_LOGIN_GROUP_ID: &str = "identity_and_credentials.platform_login_cli";
 /// Begin and wait for authorization.
-pub const AUTH_LOGIN: &str = "auth.login";
+pub(super) const AUTH_LOGIN: &str = "auth.login";
 /// Show committed platform identity.
-pub const AUTH_STATUS: &str = "auth.status";
+pub(super) const AUTH_STATUS: &str = "auth.status";
 /// Clear the committed platform session.
-pub const AUTH_LOGOUT: &str = "auth.logout";
+pub(super) const AUTH_LOGOUT: &str = "auth.logout";
 /// Compatibility ID for authorization.
-pub const PLATFORM_LOGIN_LOGIN: &str = "platform-login.login";
+pub(super) const PLATFORM_LOGIN_LOGIN: &str = "platform-login.login";
 /// Compatibility ID for status.
-pub const PLATFORM_LOGIN_STATUS: &str = "platform-login.status";
+pub(super) const PLATFORM_LOGIN_STATUS: &str = "platform-login.status";
 /// Compatibility ID for logout.
-pub const PLATFORM_LOGIN_LOGOUT: &str = "platform-login.logout";
+pub(super) const PLATFORM_LOGIN_LOGOUT: &str = "platform-login.logout";
 
 /// Registers the CLI login handler for the auth commands and their compatibility aliases.
 pub struct PlatformLoginCommandGroupPlugin;

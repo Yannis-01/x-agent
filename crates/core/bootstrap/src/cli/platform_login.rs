@@ -7,11 +7,9 @@ use crate::{
         platform_login::{PlatformLoginMount, mount_platform_login, resolve_platform_login_policy},
     },
 };
-use codeagent_plugin_cli_integration::platform_login::{
-    LoginCommandHost, LoginCommandMount, LoginMountOptions,
-};
 use codeagent_plugin_identity_and_credentials::{
     PlatformLoginCommandBinding, PlatformLoginCommandClient,
+    login_cli::{LoginCommandHost, LoginCommandMount, LoginMountOptions},
 };
 use configuration_and_feature_flags_contracts::config::PlatformLoginMode;
 use cordis_rs::Context;

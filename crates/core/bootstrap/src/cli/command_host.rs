@@ -15,8 +15,8 @@ use cmdline_host::{CmdlineHostConfig, CmdlineHostPlugin};
 use codeagent_plugin_cli_flag_commands::{
     FlagCommandGroupPlugin, FlagGroupConfig, PLUGIN_ID, PUBLIC_COMMAND_IDS,
 };
-use codeagent_plugin_cli_integration::{
-    PLATFORM_LOGIN_GROUP_ID, PlatformLoginCommandGroupPlugin, platform_login::PlatformLoginCommands,
+use codeagent_plugin_identity_and_credentials::login_cli::{
+    PLATFORM_LOGIN_GROUP_ID, PlatformLoginCommandGroupPlugin, PlatformLoginCommands,
 };
 use cordis_rs::FiberState;
 use core_contracts::PluginId;

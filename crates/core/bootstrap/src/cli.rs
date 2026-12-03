@@ -404,7 +404,7 @@ async fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
 }
 
 fn print_usage(sdk_mode: bool) {
-    use codeagent_plugin_cli_integration::platform_login::USAGE as LOGIN_USAGE;
+    use codeagent_plugin_identity_and_credentials::login_cli::USAGE as LOGIN_USAGE;
 
     if !sdk_mode {
         println!("{USAGE}");

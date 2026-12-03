@@ -5,11 +5,6 @@ use cordis_plugin_sdk::{
 use core_contracts::runtime_diagnostics::CoreCliCommand;
 use core_runtime_services::{CliCommandsBackend, CliCommandsService};
 use std::{convert::Infallible, ffi::OsStr, sync::Arc};
-mod platform_login;
-pub use platform_login::{
-    AUTH_LOGIN, AUTH_LOGOUT, AUTH_STATUS, PLATFORM_LOGIN_GROUP_ID, PLATFORM_LOGIN_LOGIN,
-    PLATFORM_LOGIN_LOGOUT, PLATFORM_LOGIN_STATUS, PlatformLoginCommandGroupPlugin,
-};
 pub fn classify(first: Option<&OsStr>) -> CoreCliCommand {
     match first.and_then(OsStr::to_str) {
         Some("builtin-persistence") => CoreCliCommand::BuiltinPersistence,
