@@ -20,9 +20,9 @@
 
 use std::sync::Arc;
 
-use context_management_contracts::session_management::service::session::transcript::TranscriptService;
-use context_management_contracts::session_management::session::transcript::JSONL_BACKEND_KIND;
-use context_management_contracts::session_management::session::transcript::transcript::StoreError;
+use context_management_contracts::transcript::JSONL_BACKEND_KIND;
+use context_management_contracts::transcript::service::TranscriptService;
+use context_management_contracts::transcript::transcript::StoreError;
 use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, ServiceLookupError};
 
 use crate::codeagent::transcript_jsonl::{JsonlStore, JsonlStoreConfig};

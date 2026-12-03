@@ -3,15 +3,15 @@
 
 use std::path::{Path, PathBuf};
 
-use context_management_contracts::session_management::context::context_token_meter::{
+use context_management_contracts::context::context_token_meter::{
     NormalizedTokenUsage, PermissionMode,
 };
-use context_management_contracts::session_management::pending_deps::ToolUseId;
-use context_management_contracts::session_management::session::transcript::{
-    ChainEntryInput, EntryInput, EntryValue, MessageType, TranscriptMessageInput,
-};
-use context_management_contracts::session_management::session::{
+use context_management_contracts::pending_deps::ToolUseId;
+use context_management_contracts::session::{
     Message, MessageBlock, MessageId, MessageKind, MessageRole,
+};
+use context_management_contracts::transcript::{
+    ChainEntryInput, EntryInput, EntryValue, MessageType, TranscriptMessageInput,
 };
 use core_contracts::{SessionId, WorkspaceId};
 use serde_json::{Map, Value, json};
@@ -20,9 +20,7 @@ use crate::codeagent::session::ids::APP_VERSION;
 
 // 仅供单元测试的 `disk_entry` 助手把写入形态的条目摊平成盘上条目。
 #[cfg(test)]
-use context_management_contracts::session_management::session::transcript::{
-    ChainEntryBase, EntryBase, TranscriptMessage,
-};
+use context_management_contracts::transcript::{ChainEntryBase, EntryBase, TranscriptMessage};
 
 /// init 条目 `message.subtype` 的取值。
 pub const INIT_SUBTYPE: &str = "init";

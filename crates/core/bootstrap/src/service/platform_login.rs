@@ -229,8 +229,10 @@ fn active_facade(root: &Context, activation: &Activation) -> io::Result<Arc<Plat
     if activation.fiber().state().state != FiberState::Active {
         return Err(io::Error::other("platform login facade did not activate"));
     }
-    root.lookup_service::<PlatformLoginService>()
-        .map_err(io::Error::other)
+    let service = root
+        .get::<PlatformLoginService>()
+        .map_err(io::Error::other)?;
+    Ok(Arc::clone(service.trace(root.clone()).original()))
 }
 
 impl LocalService {

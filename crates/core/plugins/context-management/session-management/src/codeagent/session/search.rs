@@ -8,12 +8,8 @@
 //! 不阻塞列表展示。
 
 use context_management_contracts::BoxFuture;
-use context_management_contracts::session_management::session::transcript::{
-    EntryValue, ReadParams, TranscriptTarget,
-};
-use context_management_contracts::session_management::session::{
-    MessageBlock, SessionError, SessionLogEntry,
-};
+use context_management_contracts::session::{MessageBlock, SessionError, SessionLogEntry};
+use context_management_contracts::transcript::{EntryValue, ReadParams, TranscriptTarget};
 use core_contracts::{CancellationToken, SessionId};
 use serde_json::Value;
 

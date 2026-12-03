@@ -252,8 +252,10 @@ impl Harness {
             .await
             .unwrap();
         assert_eq!(platform.ready().await.unwrap().state, FiberState::Active);
-        let facade = root.lookup_service::<PlatformLoginService>().unwrap();
-        let view = root.lookup_service::<PlatformAccountView>().unwrap();
+        let facade = root.get::<PlatformLoginService>().unwrap();
+        let facade = Arc::clone(facade.trace(root.clone()).original());
+        let view = root.get::<PlatformAccountView>().unwrap();
+        let view = Arc::clone(view.trace(root.clone()).original());
         Self {
             root,
             platform,
@@ -558,7 +560,8 @@ async fn sdv_platform_restart_rebinds_host_handles_and_revokes_the_old_client() 
     let platform = root.plugin(PlatformLoginPlugin, config).await.unwrap();
     let original = platform.ready().await.unwrap();
     assert_eq!(original.state, FiberState::Active);
-    let old_facade = root.lookup_service::<PlatformLoginService>().unwrap();
+    let old_facade = root.get::<PlatformLoginService>().unwrap();
+    let old_facade = Arc::clone(old_facade.trace(root.clone()).original());
     let old_client = binding.client(&root).unwrap();
     assert!(matches!(
         old_client.request(Command::Status).await,

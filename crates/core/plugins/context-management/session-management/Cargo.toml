@@ -34,6 +34,9 @@
 [ "dependencies"."context-management-contracts" ]
 "workspace" = true
 
+[ "dependencies"."context-management-external-contracts" ]
+"workspace" = true
+
 [ "dependencies"."tool-execution-contracts" ]
 "workspace" = true
 

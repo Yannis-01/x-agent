@@ -1,8 +1,6 @@
-use context_management_contracts::session_management::context::context_recap::ContextRecapApi;
-use context_management_contracts::session_management::context::context_recap::{
-    Language, RecapError, RecapTrigger,
-};
-use context_management_contracts::session_management::session::transcript::OperationId;
+use context_management_contracts::context::context_recap::ContextRecapApi;
+use context_management_contracts::context::context_recap::{Language, RecapError, RecapTrigger};
+use context_management_contracts::transcript::OperationId;
 use core_contracts::{CancellationToken, SessionId};
 
 /// 空实现桩：尚未接入的实现返回明确的不可用错误，不 panic。

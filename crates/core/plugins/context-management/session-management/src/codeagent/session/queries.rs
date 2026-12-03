@@ -13,14 +13,14 @@ use std::collections::HashMap;
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf, Prefix};
 
-use context_management_contracts::session_management::session::session::SessionScope;
-use context_management_contracts::session_management::session::session_meta::MetaValue;
-use context_management_contracts::session_management::session::transcript::{
-    ReadOptions, ReadParams, TranscriptError, TranscriptSummary, TranscriptTarget,
-};
-use context_management_contracts::session_management::session::{
+use context_management_contracts::session::session::SessionScope;
+use context_management_contracts::session::session_meta::MetaValue;
+use context_management_contracts::session::{
     CrossProjectResumeResult, ExportResponse, ListSessionsParams, Message, MessageBlock,
     MessageRole, SessionError, SessionInfo, SessionResponse, SessionTime,
+};
+use context_management_contracts::transcript::{
+    ReadOptions, ReadParams, TranscriptError, TranscriptSummary, TranscriptTarget,
 };
 use core_contracts::SessionId;
 use futures_executor::block_on;

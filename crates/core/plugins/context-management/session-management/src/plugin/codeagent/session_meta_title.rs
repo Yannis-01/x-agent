@@ -35,12 +35,10 @@
 use std::convert::Infallible;
 use std::sync::Arc;
 
-use context_management_contracts::session_management::service::session::SessionMetaService;
-use context_management_contracts::session_management::service::session::SessionMetaTitleService;
-use context_management_contracts::session_management::service::session::session_meta::SessionMetaChangePreEvent;
-use context_management_contracts::session_management::session::session_meta::{
-    MetaChangeDecision, MetaChangePayload,
-};
+use context_management_contracts::session::service::SessionMetaService;
+use context_management_contracts::session::service::SessionMetaTitleService;
+use context_management_contracts::session::service::session_meta::SessionMetaChangePreEvent;
+use context_management_contracts::session::session_meta::{MetaChangeDecision, MetaChangePayload};
 use cordis_plugin_sdk::{
     InjectSpec, Listener, ListenerOptions, Plugin, PluginRunContext, ResourceError, Service,
 };

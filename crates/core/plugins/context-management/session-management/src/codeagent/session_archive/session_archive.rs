@@ -1,8 +1,6 @@
 use context_management_contracts::BoxFuture;
-use context_management_contracts::session_management::session::session_archive::SessionArchiveApi;
-use context_management_contracts::session_management::session::session_archive::{
-    ArchiveError, DeleteReport,
-};
+use context_management_contracts::session::session_archive::SessionArchiveApi;
+use context_management_contracts::session::session_archive::{ArchiveError, DeleteReport};
 use core_contracts::SessionId;
 use std::time::Duration;
 

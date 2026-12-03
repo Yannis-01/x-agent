@@ -128,9 +128,17 @@ if (( cancelled )); then exit "$cancelled"; fi
 runner_rc=0
 wait "$runner_pid" || runner_rc=$?
 runner_pid=
-if (( runner_rc )); then exit "$runner_rc"; fi
+if (( runner_rc )) && [[ ${CI_EVENT:-} != merge_request || ! -s "$parallel_dir/gate.status" ]]; then
+    exit "$runner_rc"
+fi
 
-read -r worker_rc < "$parallel_dir/gate.worker"
+# A release can fail just after Gate flushed its status and before the scheduler recorded its exit.
+worker_rc=0
+if [[ -f "$parallel_dir/gate.worker" ]]; then
+    read -r worker_rc < "$parallel_dir/gate.worker"
+elif (( ! runner_rc )); then
+    exit 1
+fi
 
 cat "$parallel_dir/botgate-console.log"
 saveLogs "$parallel_dir/botgate-console.log" || true
@@ -172,14 +180,21 @@ saveLogs \
 if [[ "${CI_EVENT:-}" == "merge_request" ]]; then
     saveLogs "$report_dir/gate-scope.json" "$report_dir/gate-comparison.json" "$report_dir/metric-comparison.json" || true
     mr_summary="$parallel_dir/mr-summary.md"
-    if ! python3 -B "$script_dir/mr_report.py" "$report_dir" "$gate_rc" "$gate_dur" "$gate_warning" > "$mr_summary"; then
+    wiki_input="$parallel_dir/wiki-input.md"
+    if ! python3 -B "$script_dir/mr_report.py" "$report_dir" "$gate_rc" "$gate_dur" "$gate_warning" \
+            "$wiki_input" "$(git rev-parse --verify HEAD)" > "$mr_summary"; then
         printf '%s\n' '<!-- CI_REPORT_V2: summary_owns_counts=1 review_table=1 -->' '' \
             '| 质量检查 | 报告生成失败 | 🔴 未能比较 | — | — |' '' \
             '<details>' '<summary>质量检查 · 未能比较</summary>' '' \
             '报告生成失败，详见归档中的检查日志。' '' '</details>' > "$mr_summary"
+    elif [[ -s "$wiki_input" ]]; then
+        # Jenkins runs the registered publication hook after accepting this build's report.
+        if ! saveLogs "$wiki_input" "$script_dir/wiki-publish.sh"; then
+            echo "Wiki 存量问题归档失败，详见本次比较报告。" >&2
+        fi
     fi
     saveReport < "$mr_summary" || cat "$mr_summary"
-    exit 0
+    exit "$runner_rc"
 fi
 
 GATE_OUT_DIR="${GATE_OUT_DIR}" GATE_RC="${gate_rc}" GATE_DUR="${gate_dur}" BOT_GATE_VER="${BOT_GATE_VERSION}" BOT_METRIC_VER="${BOT_METRIC_VERSION}" python3 - <<'PY'

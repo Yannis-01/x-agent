@@ -9,29 +9,25 @@ use std::time::Duration;
 
 use codeagent_plugin_session_management::codeagent::context_attachments::ContextAttachments;
 use codeagent_plugin_session_management::plugin::codeagent::context_attachments::ContextAttachmentsPlugin;
-use context_management_contracts::session_management::context::context_attachments::{
+use context_management_contracts::context::context_attachments::{
     Attachment, AttachmentCollectScope, AttachmentContext, AttachmentSerializeService,
     AttachmentType, AttachmentsCollectPayload, CollectType, ContextAttachmentsApi,
     SessionCreateEvent, SessionRestoreEvent, SessionWriteError, StaticAttachmentProvider,
 };
-use context_management_contracts::session_management::context::context_token_meter::{
+use context_management_contracts::context::context_token_meter::{
     AttachmentEstimator, CategoryOpts, ContextTokenMeterApi, ContextWindowLimits, CountTokensError,
     MeterError, NormalizedTokenUsage, TokenCategory, TokenDetails, TokenEstimate,
 };
-use context_management_contracts::session_management::pending_deps::ModelId;
-use context_management_contracts::session_management::pending_deps::ToolsContext;
-use context_management_contracts::session_management::pending_deps::{QuerySource, ToolUseContext};
-use context_management_contracts::session_management::pending_deps::{
-    TurnEndEvent, TurnEndPayload, TurnStartPayload,
-};
-use context_management_contracts::session_management::service::context::context_attachments::AttachmentsCollectEvent;
-use context_management_contracts::session_management::service::context::{
+use context_management_contracts::context::service::context_attachments::AttachmentsCollectEvent;
+use context_management_contracts::context::service::{
     ContextAttachmentsService, ContextTokenMeterService,
 };
-use context_management_contracts::session_management::service::session::{
-    SessionService, SessionStateRestoredEvent,
-};
-use context_management_contracts::session_management::session::{
+use context_management_contracts::pending_deps::ModelId;
+use context_management_contracts::pending_deps::ToolsContext;
+use context_management_contracts::pending_deps::{QuerySource, ToolUseContext};
+use context_management_contracts::pending_deps::{TurnEndEvent, TurnEndPayload, TurnStartPayload};
+use context_management_contracts::session::service::{SessionService, SessionStateRestoredEvent};
+use context_management_contracts::session::{
     Message, MessageBlock, MessageId, MessageKind, MessageRole, MessageWriteError, SessionError,
     SessionRestoreSource, SessionStateRestoredPayload,
 };
@@ -52,6 +48,7 @@ enum EnvLock {
 
 struct Harness {
     _run_fiber: FiberHandle,
+    _meter: Option<FiberHandle>,
     root: Context,
     fake: Arc<FakeSession>,
     attachments: ContextAttachments,
@@ -82,6 +79,40 @@ async fn harness(exclusive_env: bool) -> Harness {
     let attachments = ContextAttachments::new(service, run);
     Harness {
         _run_fiber: run_fiber,
+        _meter: None,
+        root,
+        fake,
+        attachments,
+        _runtime: runtime,
+        _env: env,
+    }
+}
+
+async fn harness_with_meter(exclusive_env: bool, meter: FakeMeter) -> Harness {
+    let env = if exclusive_env {
+        EnvLock::Exclusive(
+            ENV_LOCK
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        )
+    } else {
+        EnvLock::Shared(
+            ENV_LOCK
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        )
+    };
+    let (runtime, root) = support::runtime();
+    let meter = root.plugin(FakeMeterPlugin, Arc::new(meter)).await.unwrap();
+    let fake = Arc::new(FakeSession::new());
+    let (run, run_fiber) = support::plugin_run_context(&root).await;
+    let service = Arc::new(SessionService {
+        api: Box::new((*fake).clone()),
+    });
+    let attachments = ContextAttachments::new(service, run);
+    Harness {
+        _run_fiber: run_fiber,
+        _meter: Some(meter),
         root,
         fake,
         attachments,

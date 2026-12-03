@@ -8,8 +8,8 @@
 //!
 //! 转换逻辑集中在本模块，标题 / 目录 / worktree 等业务插件不解析旧条目。
 
-use context_management_contracts::session_management::session::session_meta::{MetaKey, MetaValue};
-use context_management_contracts::session_management::session::transcript::transcript::{
+use context_management_contracts::session::session_meta::{MetaKey, MetaValue};
+use context_management_contracts::transcript::transcript::{
     EntryRecord, EntryType, MetadataEventSource, Revision,
 };
 use serde_json::Value;

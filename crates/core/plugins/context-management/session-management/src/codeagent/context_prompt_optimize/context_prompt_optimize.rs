@@ -1,5 +1,5 @@
-use context_management_contracts::session_management::context::context_prompt_optimize::ContextPromptOptimizeApi;
-use context_management_contracts::session_management::context::context_prompt_optimize::OptimizeError;
+use context_management_contracts::context::context_prompt_optimize::ContextPromptOptimizeApi;
+use context_management_contracts::context::context_prompt_optimize::OptimizeError;
 
 /// 空实现桩：尚未接入的实现返回明确的不可用错误，不 panic。
 #[derive(Debug, Default, Clone, Copy)]
