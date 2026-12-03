@@ -12,6 +12,7 @@ pub mod turn_storage;
 
 mod descriptor;
 pub use descriptor::{DESCRIPTOR, PLUGIN_ID};
+pub use plugin::tool_recording::ToolRecordingStorePlugin;
 pub use plugin::{Activation, Factory};
 
 /// Compatibility accessor for tests that hold a root `Context`.
