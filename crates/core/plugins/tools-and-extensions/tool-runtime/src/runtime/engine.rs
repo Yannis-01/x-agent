@@ -493,7 +493,7 @@ impl RuntimeEngine {
         ));
         let mut decision = PreToolDecision::Allow;
         let mut ask_reasons = Vec::new();
-        let mut failed = policies.missing_required;
+        let failed;
         call.boundary(self)?;
         let evaluated = call
             .diagnostics
@@ -505,6 +505,7 @@ impl RuntimeEngine {
                         input.clone(),
                         &self.context,
                         self.host.limits.cancellation_poll,
+                        &required,
                     ),
                     ToolRuntimeError::Unavailable,
                 ),
@@ -513,7 +514,8 @@ impl RuntimeEngine {
             .await;
         call.boundary(self)?;
         match evaluated {
-            Ok(next) => {
+            Ok((next, missing)) => {
+                failed = !missing.is_empty();
                 if let PreToolDecision::Ask { reason } = &next {
                     ask_reasons.push(reason.clone());
                 }

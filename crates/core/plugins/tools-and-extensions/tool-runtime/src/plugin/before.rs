@@ -74,8 +74,9 @@ async fn install(
                 let assessment = request
                     .binding::<Arc<Assessment>>()
                     .ok_or_else(|| CallbackError::new("missing invocation assessment"))?;
-                let _ = &id;
-                assessment.evaluate(&request, &evaluator, &owner).await
+                assessment
+                    .evaluate(&request, &id, &evaluator, &owner)
+                    .await
             })
         },
     ))?;

@@ -32,6 +32,7 @@ struct AssessmentState {
     cancelled: bool,
     restriction: Option<PreToolDecision>,
     active_layers: usize,
+    evaluated: Vec<ToolPolicyId>,
 }
 impl Assessment {
     fn check_request(&self, request: &ToolBeforeRequest) -> Result<(), CallbackError> {
@@ -77,10 +78,16 @@ impl Assessment {
     pub(crate) async fn evaluate(
         &self,
         request: &ToolBeforeRequest,
+        id: &ToolPolicyId,
         evaluator: &ToolBeforeEvaluator,
         owner: &GenerationCancellation,
     ) -> Result<PreToolDecision, CallbackError> {
         self.check_request(request)?;
+        if let Ok(mut state) = self.state.lock()
+            && !state.evaluated.contains(id)
+        {
+            state.evaluated.push(id.clone());
+        }
         let attempt =
             AssertUnwindSafe(async { evaluator(self.input.clone()).await }).catch_unwind();
         let result = tokio::select! {
@@ -90,6 +97,19 @@ impl Assessment {
             result = attempt => result.unwrap_or(Err(ToolRuntimeError::Unavailable)),
         };
         result.map_err(|_| CallbackError::new("before evaluator failed"))
+    }
+    /// Policies the definition requires but the waterfall never executed.
+    pub(crate) fn missing_required(&self, required: &[ToolPolicyId]) -> Vec<ToolPolicyId> {
+        let evaluated = self
+            .state
+            .lock()
+            .map(|state| state.evaluated.clone())
+            .unwrap_or_default();
+        required
+            .iter()
+            .filter(|id| !evaluated.contains(id))
+            .cloned()
+            .collect()
     }
     pub(super) fn new(input: Arc<ToolPolicyInput>) -> Arc<Self> {
         Arc::new(Self {
@@ -226,7 +246,8 @@ pub(super) async fn evaluate(
     input: Arc<ToolPolicyInput>,
     runtime: &Context,
     cancellation_poll: Duration,
-) -> Result<PreToolDecision, ToolRuntimeError> {
+    required: &[ToolPolicyId],
+) -> Result<(PreToolDecision, Vec<ToolPolicyId>), ToolRuntimeError> {
     let assessment = Assessment::new(input.clone());
     let _cancel_assessment = CancelAssessment(assessment.clone());
     let request = ToolBeforeRequest::new(input.clone(), assessment.clone());
@@ -247,9 +268,10 @@ pub(super) async fn evaluate(
         _ = interrupted(&input, cancellation_poll) => { assessment.cancel(); assessment.seal().await? },
         recorded = assessment.seal() => recorded?,
     };
+    let missing = assessment.missing_required(required);
     match returned {
-        Some(Ok(returned)) => Ok(restrict(recorded, returned)),
-        _ if matches!(recorded, PreToolDecision::Deny { .. }) => Ok(recorded),
+        Some(Ok(returned)) => Ok((restrict(recorded, returned), missing)),
+        _ if matches!(recorded, PreToolDecision::Deny { .. }) => Ok((recorded, missing)),
         _ => Err(ToolRuntimeError::Unavailable),
     }
 }
