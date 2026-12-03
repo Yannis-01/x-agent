@@ -435,6 +435,32 @@ class PluginBoundaries(unittest.TestCase):
             output.write('\n[workspace.dependencies]\ncordis-rs = { git="ssh://git@atomgit.com/rit-cac/CodeAgent-Cordis.git", tag="v0.2.0" }\n')
         self.assertTrue(any("clients must use" in problem for problem in CHECKER.check_boundaries(root)))
 
+    def test_contracts_require_tagged_dependencies_from_the_official_repositories(self):
+        root = self.fixture('core-contracts = { workspace=true }', owner="clients/example")
+        manifest = root / "Cargo.toml"
+        dependencies = manifest.read_text(encoding="utf-8") + "\n[workspace.dependencies]\n"
+        ssh = "ssh://git@atomgit.com/rit-cac/CodeAgentContracts.git"
+        https = "https://gitcode.com/rit-cac/CodeAgentContracts.git"
+        for repository, selector, expected in (
+            (ssh, ', tag="v0.1.1"', None),
+            (https, ', tag="v0.1.1-community-model.1"', None),
+            (ssh, "", "must pin a release tag"),
+            (https, ', branch="master"', "must pin a release tag"),
+            (https, ', rev="56cd2e76e"', "must pin a release tag"),
+            ("https://gitcode.com/other/CodeAgentContracts.git", ', tag="v0.1.1"', "must come from"),
+            ("https://gitcode.com.example/rit-cac/CodeAgentContracts.git", ', tag="v0.1.1"', "must come from"),
+        ):
+            with self.subTest(repository=repository, selector=selector):
+                manifest.write_text(
+                    dependencies + f'core-contracts = {{ git="{repository}"{selector} }}\n',
+                    encoding="utf-8",
+                )
+                problems = CHECKER.check_boundaries(root)
+                if expected is None:
+                    self.assertEqual(problems, [])
+                else:
+                    self.assertTrue(any(expected in problem for problem in problems), problems)
+
     def test_wire_cannot_inherit_a_local_dependency_disguised_as_serde(self):
         root = self.fixture('serde = { workspace=true }', owner="crates/core/wire/core-wire")
         with (root / "Cargo.toml").open("a", encoding="utf-8") as output:
