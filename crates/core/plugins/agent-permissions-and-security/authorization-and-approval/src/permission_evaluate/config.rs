@@ -43,9 +43,8 @@ pub trait ReadSessionDirectory: Send + Sync {
 }
 
 /// 会话权限模式的持久化入口，对应会话模块的元数据存储。
-/// TODO(会话元数据接入)：对应的契约还在 PR 中。合入后由插件装配改为调用 SessionMetaService：
-/// 读取用 get_session_meta(session_id, 权限插件名, "permission_mode")，
-/// 写入用 set_session_meta，键为 (权限插件名, "permission_mode")，值为模式名称的 JSON 字符串；本入口随之删除。
+/// 默认实现 `SessionMetaPermissionModeStore` 通过会话模块保存：读取会话信息里的元数据，
+/// 写入时向会话转录追加一条元数据变更记录。
 pub trait StoreSessionPermissionMode: Send + Sync {
     /// 读取会话保存的权限模式；没有记录时返回 None。
     fn load_permission_mode(&self, session_id: &str) -> PermissionFuture<'_, Option<String>>;

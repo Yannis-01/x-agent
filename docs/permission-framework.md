@@ -4,7 +4,7 @@
 
 这份指引按“先看入口，再看判断流程，最后看规则与审批”的顺序阅读。当前交付是两个独立插件：会话权限模式、规则判断、六种模式、系统白名单和路径安全、四层编排、审批流程，以及五个 `permission.*` 事件。配置模块已经接入；会话元数据、会话工作目录和真实工具事件仍然待接入。
 
-**先记住当前状态：权限判断的真实上游事件没有接入。** [plugin/permission_evaluate.rs](../crates/core/plugins/agent-permissions-and-security/authorization-and-approval/src/plugin/permission_evaluate.rs) 当前只发布会话权限模式服务，事件监听处保留中文 TODO。[permission_evaluate/evaluate_permission.rs](../crates/core/plugins/agent-permissions-and-security/authorization-and-approval/src/permission_evaluate/evaluate_permission.rs) 是已实现、可独立调用和测试的内部判断流程。审批插件可单独挂载并通过服务调用，但不会自动弹出产品 UI 或执行工具。
+**当前状态：工具运行时的执行前事件和询问事件已经接入。** 权限插件监听 `tool.execute.before` 做权限判断，审批插件监听 `tool.execute.ask` 等待用户回复。仓库里的工具插件目前还没有实现发出这两个事件的运行时宿主，联调时由工具模块接通。
 
 - [建议阅读顺序](#建议阅读顺序)
 - [权限判断怎么走](#权限判断怎么走)
@@ -160,6 +160,19 @@ evaluate_permission
 | 404 | 请求或会话不存在；要删除的规则不存在 |
 | 410 | 回复一个已取消或已过期的审批请求 |
 | 500 | 配置或存储不可用；附加配置不可写；请求已回复且与之前的决定冲突；容量等内部限制 |
+
+## 工具事件怎么接入
+
+权限和审批两个插件监听工具运行时的两个事件，代码在 [handle_tool_execute_before.rs](../crates/core/plugins/agent-permissions-and-security/authorization-and-approval/src/permission_evaluate/handle_tool_execute_before.rs) 和 [handle_tool_execute_ask.rs](../crates/core/plugins/agent-permissions-and-security/authorization-and-approval/src/permission_approval/handle_tool_execute_ask.rs)。
+
+| 事件 | 监听的插件 | 做什么 |
+|---|---|---|
+| `tool.execute.before` 工具执行前 | 权限 | 把工具调用转成权限判断请求，判断后返回允许、拒绝或询问 |
+| `tool.execute.ask` 需要询问用户 | 审批 | 创建审批请求并等待用户回复，再把结果返回给工具运行时 |
+
+判断为“询问”时，权限插件只告诉工具运行时需要询问；随后工具运行时发出 `tool.execute.ask`，由审批插件等待用户。两个插件之间不直接调用。
+
+工具调用里的调用 ID、会话 ID、调用主体、工具名和工具入参来自工具运行时的事件。工具版本在事件里没有，暂记为未知。测试见 [permission_tool_events.rs](../crates/core/plugins/agent-permissions-and-security/authorization-and-approval/tests/permission_tool_events.rs)。
 
 ## 配置模块怎么接入
 

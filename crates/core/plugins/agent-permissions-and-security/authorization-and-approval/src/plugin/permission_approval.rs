@@ -13,6 +13,7 @@ use permission_approval_contracts::services::permission_approval::{
     CordisGetPermissionApprovalHandler, PermissionApprovalService, provide_effect,
 };
 use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
+use tool_execution_contracts::services::tool_runtime::{ToolAskEvent, ToolAskRequest};
 
 // 私有内部事件：处理已接受的 Always 效果，不是外部创建 Ask 的入口。
 // 外部创建/回复请求使用下方发布的 PermissionApprovalService。
@@ -313,6 +314,26 @@ impl Plugin for PermissionApprovalPlugin {
             )
             .map_err(std::io::Error::other)?;
         }
+        // 监听工具运行时的 tool.execute.ask：权限判断要求询问用户时，工具运行时发起这个事件，
+        // 这里创建审批请求并等待用户回复，再把结果告诉工具运行时。
+        let handler = Arc::new(crate::permission_approval::HandleToolExecuteAsk::new(
+            permission_approval.clone(),
+        ));
+        ctx.on::<ToolAskEvent>(
+            Listener::around(move |_, request: ToolAskRequest, _| {
+                let handler = handler.clone();
+                Box::pin(async move {
+                    Ok(
+                        crate::permission_approval::handle_tool_execute_ask::handle_tool_ask(
+                            &handler, &request,
+                        )
+                        .await,
+                    )
+                })
+            })
+            .options(ListenerOptions::global()),
+        )
+        .map_err(std::io::Error::other)?;
         // 7. 关闭时只处理业务状态：取消 Pending 并唤醒等待者。
         // 服务撤回、在途回调和资源清理由 Cordis 负责。
         ctx.defer("cancel-pending-approval-business", move || {

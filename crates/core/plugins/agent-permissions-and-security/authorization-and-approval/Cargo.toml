@@ -51,6 +51,9 @@
 [ "dependencies"."model-access-contracts" ]
 "workspace" = true
 
+[ "dependencies"."tool-execution-contracts" ]
+"workspace" = true
+
 [ "dependencies"."permission-approval-contracts" ]
 "path" = "../../../contracts/permission-approval-contracts"
 

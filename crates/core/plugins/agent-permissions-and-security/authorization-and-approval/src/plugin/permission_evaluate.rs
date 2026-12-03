@@ -1,5 +1,7 @@
 //! 权限插件装配：发布会话权限服务、规则检查项和六种内置模式；waterfall 事件接入待确认。
 use crate::permission_approval::publish_permission_events::rules_updated_event;
+use crate::permission_evaluate::EvaluatePermission;
+use crate::permission_evaluate::handle_tool_execute_before::handle_tool_execute_before;
 use crate::permission_evaluate::list_available_permission_modes::ListAvailablePermissionModesImpl;
 use crate::permission_evaluate::session_permission_adapters::{
     SessionMetaPermissionModeStore, SessionServiceDirectoryReader,
@@ -17,10 +19,10 @@ use crate::permission_rules::{
 use configuration_and_feature_flags_contracts::services::{
     ConfigChanged, SettingsChange, SettingsProvider, SettingsWriter,
 };
-use context_management_contracts::session_management::service::session::session::SessionClosedEvent;
-use context_management_contracts::session_management::service::session::session::SessionService;
-use context_management_contracts::session_management::service::session::session_meta::SessionMetaService;
-use context_management_contracts::session_management::session::session::events::SessionClosedPayload;
+use context_management_contracts::session::service::session::SessionService;
+use context_management_contracts::session::service::session::events::SessionClosedEvent;
+use context_management_contracts::session::session::events::SessionClosedPayload;
+use context_management_contracts::transcript::service::transcript::TranscriptService;
 use cordis_plugin_sdk::{
     CallbackError, DispatchMode, EventRouting, InjectSpec, Listener, ListenerOptions, Plugin,
     PluginRunContext,
@@ -32,13 +34,15 @@ use permission_approval_contracts::services::permission::events::{
     PermissionModeChanged, PermissionModeChangedProperties, PermissionRulesUpdated, event_timestamp,
 };
 use permission_approval_contracts::services::permission::{
-    CordisGetPermissionMode, CordisGetPermissionRuleMatcher, SessionPermissionModeService,
+    CordisGetPermissionCheckRules, CordisGetPermissionMode, CordisGetPermissionRuleMatcher,
+    SessionPermissionModeService,
     extensions::{provide_mode, provide_policy},
 };
 use permission_approval_contracts::services::permission_rules::{
     EditPermissionRulesService, RuleManagementService,
 };
 use std::{convert::Infallible, sync::Arc};
+use tool_execution_contracts::services::tool_runtime::{ToolBeforeEvent, ToolBeforeRequest};
 
 /// 独立权限插件；当前发布会话权限服务、规则检查项和内置模式，事件入口尚未接入。
 pub struct PermissionEvaluatePlugin;
@@ -62,8 +66,8 @@ impl Plugin for PermissionEvaluatePlugin {
             .optional::<SettingsProvider>()
             .optional::<ConfigSchemaRegistry>()
             .optional::<SettingsWriter>()
-            .optional::<SessionMetaService>()
             .optional::<SessionService>()
+            .optional::<TranscriptService>()
             .optional::<model_access_contracts::services::ModelProviderService>()
     }
     async fn apply(
@@ -107,7 +111,10 @@ impl Plugin for PermissionEvaluatePlugin {
             ));
         }
         // 会话模块已挂载时，权限模式保存到会话元数据，工作目录向会话模块查询。
-        if config.mode_store.is_none() && ctx.service_snapshot::<SessionMetaService>().is_ok() {
+        if config.mode_store.is_none()
+            && ctx.service_snapshot::<TranscriptService>().is_ok()
+            && ctx.service_snapshot::<SessionService>().is_ok()
+        {
             config.mode_store = Some(Arc::new(SessionMetaPermissionModeStore::new(
                 ctx.context().clone(),
             )));
@@ -296,11 +303,35 @@ impl Plugin for PermissionEvaluatePlugin {
         // 依赖模型服务的调用方式和 permissionExplainerEnabled 开关，确认后再实现。
         // TODO(plan 模式工具)：设计稿 14-plan-mode-tools 的 EnterPlanMode / ExitPlanMode 两个工具由权限模块实现，
         // 但要注册到工具模块的工具目录；工具模块的注册通道确认后再实现，模式切换本身已由会话权限模式服务提供。
-        // TODO(权限事件接入)：等待上游提供真实 waterfall 事件类型、名称、参数和返回契约。
-        // STUB(上游事件尚未确认，因此这里暂不注册监听器。)
+        // 监听工具运行时的 tool.execute.before：每次工具调用执行前做一次权限判断。
+        // 判断为允许或拒绝时直接给出结论；判断为询问时交给工具运行时发起 tool.execute.ask，
+        // 由审批插件等待用户回复。
+        let engine = Arc::new(EvaluatePermission::new(
+            Arc::new(CordisGetPermissionMode(ctx.context().clone())),
+            Arc::new(CordisGetPermissionCheckRules(ctx.context().clone())),
+            Arc::new(crate::permission_evaluate::cordis_session_permission_mode::CordisManageSessionPermissionMode(
+                ctx.context()
+                    .get::<SessionPermissionModeService>()
+                    .map_err(std::io::Error::other)?,
+            )),
+            config.clone(),
+        ));
+        ctx.on::<ToolBeforeEvent>(
+            Listener::around(move |_, request: ToolBeforeRequest, _| {
+                let engine = engine.clone();
+                Box::pin(async move {
+                    let input = request.input().clone();
+                    handle_tool_execute_before(&engine, &input)
+                        .await
+                        .map_err(CallbackError::with_source)
+                })
+            })
+            .options(ListenerOptions::global()),
+        )
+        .map_err(std::io::Error::other)?;
         // TODO(权限请求映射)：确认 sessionId、调用主体、工具标识和参数如何映射到内部评估资料。
-        // TODO(权限返回映射)：确认 Allow/Deny/Ask、业务错误及回调错误如何返回，是否继续事件链。
-        // TODO(权限事件生命周期)：确认事件路由、监听范围，以及上游的超时和取消约定。
+
+        // TODO(权限事件生命周期)：上游的超时和取消约定确认后，在判断过程中响应工具调用的取消。
         // 契约明确后，在这里把事件转换为权限判断请求并调用 EvaluatePermission，再注册真实事件监听。
         Ok(())
     }
