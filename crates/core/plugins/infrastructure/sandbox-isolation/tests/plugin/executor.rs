@@ -1,6 +1,5 @@
 use codeagent_plugin_sandbox_isolation::executor::{ExecutorPlugin, ExecutorService};
 use codeagent_plugin_sandbox_isolation::worker_host::WorkerHostPlugin;
-use cordis_plugin_sdk::sdk::PropertyContextExt as _;
 use cordis_plugin_sdk::{FiberState, PreparedPlugin, Runtime};
 
 #[tokio::test]
@@ -17,11 +16,7 @@ async fn executor_reconverges_when_its_worker_host_is_replaced() {
         .await
         .unwrap();
     assert_eq!(executor.ready().await.unwrap().state, FiberState::Active);
-    let old = ctx
-        .reflect()
-        .get::<ExecutorService>(cordis_plugin_sdk::ServiceVisibility::Published)
-        .unwrap()
-        .unwrap();
+    let old = ctx.lookup_service::<ExecutorService>().unwrap();
     assert!(old.is_available());
 
     host.dispose().await.unwrap();
@@ -33,9 +28,7 @@ async fn executor_reconverges_when_its_worker_host_is_replaced() {
         .unwrap();
     assert_eq!(executor.ready().await.unwrap().state, FiberState::Active);
     assert!(
-        ctx.reflect()
-            .get::<ExecutorService>(cordis_plugin_sdk::ServiceVisibility::Published)
-            .unwrap()
+        ctx.lookup_service::<ExecutorService>()
             .unwrap()
             .is_available()
     );

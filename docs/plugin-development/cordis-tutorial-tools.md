@@ -77,7 +77,7 @@ let client = root.plugin(ToolClient, ()).await?; // 启动依赖目录的调用�
 assert_eq!(client.ready().await?.state, FiberState::Active);
 assert!(client.dispose().await?.cleanup_failures.is_empty());
 assert!(provider.dispose().await?.cleanup_failures.is_empty()); // 提供方退出时撤回服务
-assert!(root.get::<ToolCatalog>().is_err()); // 确认运行时已找不到工具目录
+assert!(root.lookup_service::<ToolCatalog>().is_err()); // 确认运行时已找不到工具目录
 println!("tool catalog removed");
 ```
 

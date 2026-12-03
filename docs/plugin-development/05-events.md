@@ -108,17 +108,16 @@ async fn main() {
     let ctx = runtime.context();
     let counter = Arc::new(AtomicUsize::new(0));
     let fiber = ctx.plugin(EventsPlugin, counter.clone()).await.unwrap();
-    ctx.get::<TickSource>()
+    ctx.lookup_service::<TickSource>()
         .unwrap()
-        .call_async(|source, caller| async move { source.emit(&caller, 2).await })
+        .emit(&ctx, 2)
         .await
-        .unwrap()
         .unwrap();
     assert_eq!(counter.load(Ordering::SeqCst), 2);
     println!("active: 2");
 
     fiber.dispose().await.unwrap();
-    assert!(ctx.get::<TickSource>().is_err());
+    assert!(ctx.lookup_service::<TickSource>().is_err());
     ctx.parallel::<Tick>(3).await.unwrap();
     assert_eq!(counter.load(Ordering::SeqCst), 2);
     println!("disposed: 2");

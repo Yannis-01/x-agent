@@ -3,7 +3,6 @@
 use super::*;
 use codeagent_plugin_agent_runtime::v1::agent_loop::{Budget, TurnMachine};
 use codeagent_plugin_session_management::storage::SqliteStore;
-use cordis_rs::sdk::PropertyContextExt as _;
 use cordis_rs::{PreparedPlugin, Runtime};
 use core_contracts::{TurnControlKind, TurnState};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -18,13 +17,7 @@ async fn retired_turn_service_does_not_fall_back_to_sqlite() {
         .await
         .unwrap();
     let mut state = ServerState::with_storage(SqliteStore::open_in_memory().unwrap());
-    state.bind_turn_lifecycle(
-        context
-            .reflect()
-            .get::<TurnLifecycleService>(cordis_rs::ServiceVisibility::Published)
-            .unwrap()
-            .unwrap(),
-    );
+    state.bind_turn_lifecycle(context.lookup_service::<TurnLifecycleService>().unwrap());
     let control = TurnControlCommand {
         turn_id: "turn",
         request_id: "request",
@@ -77,13 +70,7 @@ async fn unresolved_invocation_uses_one_managed_backend_for_read_and_reconcile()
         .await
         .unwrap();
     let mut state = ServerState::with_storage(SqliteStore::open_in_memory().unwrap());
-    state.bind_turn_lifecycle(
-        context
-            .reflect()
-            .get::<TurnLifecycleService>(cordis_rs::ServiceVisibility::Published)
-            .unwrap()
-            .unwrap(),
-    );
+    state.bind_turn_lifecycle(context.lookup_service::<TurnLifecycleService>().unwrap());
     {
         let mut app = state.app.lock().unwrap();
         app.restore_session("session".into());

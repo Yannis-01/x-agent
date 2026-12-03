@@ -1,7 +1,6 @@
 //! 真实 gRPC 双工流验证、取消和撤销路由。
 
 use super::*;
-use cordis_plugin_sdk::sdk::PropertyContextExt as _;
 use futures_util::{Stream, StreamExt, stream};
 use std::{
     pin::Pin,
@@ -485,11 +484,7 @@ async fn host_retirement_sends_cancel_and_receives_ack_before_closing_outbound_i
         .spawn(PreparedPlugin::prepare(WorkerHostPlugin, ()).unwrap())
         .await
         .unwrap();
-    let service = ctx
-        .reflect()
-        .get::<WorkerHostService>(cordis_plugin_sdk::ServiceVisibility::Published)
-        .unwrap()
-        .unwrap();
+    let service = ctx.lookup_service::<WorkerHostService>().unwrap();
     let activity = Arc::new(Activity::default());
     let (caller, callee) = tokio::io::duplex(32 * 1024);
     let worker = WorkerServer::new(Peer(activity.clone()));

@@ -2,7 +2,6 @@
 
 #![cfg(feature = "cordis")]
 
-use cordis_plugin_sdk::sdk::PropertyContextExt as _;
 use cordis_plugin_sdk::{
     FiberHandle, FiberState, InjectSpec, Plugin, PluginRunContext, PreparedPlugin, Runtime, Service,
 };
@@ -35,13 +34,9 @@ async fn standalone_text_plugin_needs_only_the_selected_model_for_a_turn() {
         .await
         .unwrap();
     assert_eq!(fiber.state().state, FiberState::Active);
-    assert!(context.get::<KernelService>().is_err());
+    assert!(context.lookup_service::<KernelService>().is_err());
 
-    let service = context
-        .reflect()
-        .get::<TextKernelService>(cordis_plugin_sdk::ServiceVisibility::Published)
-        .unwrap()
-        .unwrap();
+    let service = context.lookup_service::<TextKernelService>().unwrap();
     assert_eq!(
         execute(service.kernel(&Model("纯文本")).unwrap()).await,
         "纯文本"
@@ -69,11 +64,7 @@ async fn minimal_core_and_plugin_use_the_same_injected_execution_ports() {
 
     // 独立内核和插件入口只接收本轮选中的能力，模型替换后无需重建 Fiber。
     assert_eq!(execute(Kernel::text_only(&Model("独立"))).await, "独立");
-    let service = context
-        .reflect()
-        .get::<KernelService>(cordis_plugin_sdk::ServiceVisibility::Published)
-        .unwrap()
-        .unwrap();
+    let service = context.lookup_service::<KernelService>().unwrap();
     assert_eq!(
         execute(service.kernel(&Model("模型甲"), &EmptyToolGateway).unwrap()).await,
         "模型甲"
@@ -102,23 +93,15 @@ async fn required_services_and_retired_generations_gate_new_kernel_executions() 
         .await
         .unwrap();
     assert_eq!(plugin.ready().await.unwrap().state, FiberState::Pending);
-    assert!(context.get::<KernelService>().is_err());
+    assert!(context.lookup_service::<KernelService>().is_err());
 
     let persistence = context
         .spawn(PreparedPlugin::prepare(Publish::<Persistence>::default(), ()).unwrap())
         .await
         .unwrap();
     assert_eq!(plugin.ready().await.unwrap().state, FiberState::Active);
-    let old_kernel = context
-        .reflect()
-        .get::<KernelService>(cordis_plugin_sdk::ServiceVisibility::Published)
-        .unwrap()
-        .unwrap();
-    let old_policy = context
-        .reflect()
-        .get::<Policy>(cordis_plugin_sdk::ServiceVisibility::Published)
-        .unwrap()
-        .unwrap();
+    let old_kernel = context.lookup_service::<KernelService>().unwrap();
+    let old_policy = context.lookup_service::<Policy>().unwrap();
     assert!(old_kernel.is_available());
 
     // 策略代次拒收后，内核即使尚未收到发布撤回通知，也不能接纳新执行。
@@ -131,7 +114,7 @@ async fn required_services_and_retired_generations_gate_new_kernel_executions() 
     policy.dispose().await.unwrap();
 
     assert_eq!(plugin.ready().await.unwrap().state, FiberState::Pending);
-    assert!(context.get::<KernelService>().is_err());
+    assert!(context.lookup_service::<KernelService>().is_err());
     assert!(
         old_kernel
             .kernel(&Model("已退役"), &EmptyToolGateway)
@@ -143,11 +126,7 @@ async fn required_services_and_retired_generations_gate_new_kernel_executions() 
         .await
         .unwrap();
     assert_eq!(plugin.ready().await.unwrap().state, FiberState::Active);
-    let new_kernel = context
-        .reflect()
-        .get::<KernelService>(cordis_plugin_sdk::ServiceVisibility::Published)
-        .unwrap()
-        .unwrap();
+    let new_kernel = context.lookup_service::<KernelService>().unwrap();
     assert!(new_kernel.is_available());
     assert!(!old_kernel.is_available());
 

@@ -1,7 +1,6 @@
 //! 验证凭据任务的停写范围，以及已进入凭据库的发布如何随代次收束。
 
 use super::*;
-use cordis_rs::sdk::PropertyContextExt as _;
 use cordis_rs::{FiberState, PreparedPlugin, Runtime};
 use std::{
     sync::{Mutex, mpsc},
@@ -19,11 +18,7 @@ async fn primary_stop_only_stops_cleanup_until_global_shutdown() {
         .spawn(PreparedPlugin::prepare(CredentialJobsPlugin, (primary, global)).unwrap())
         .await
         .unwrap();
-    let jobs = ctx
-        .reflect()
-        .get::<CredentialJobsService>(cordis_rs::ServiceVisibility::Published)
-        .unwrap()
-        .unwrap();
+    let jobs = ctx.lookup_service::<CredentialJobsService>().unwrap();
     let cleanup = jobs
         .start_primary(|stop| tokio::spawn(wait_for_signal(stop)))
         .unwrap();
@@ -63,11 +58,7 @@ async fn launcher_renewal_survives_primary_stop_and_joins_publication_on_shutdow
         .spawn(PreparedPlugin::prepare(CredentialJobsPlugin, (primary, global)).unwrap())
         .await
         .unwrap();
-    let jobs = ctx
-        .reflect()
-        .get::<CredentialJobsService>(cordis_rs::ServiceVisibility::Published)
-        .unwrap()
-        .unwrap();
+    let jobs = ctx.lookup_service::<CredentialJobsService>().unwrap();
     primary_stop.send_replace(true);
     let (entered, wait_entered) = oneshot::channel();
     let (resume, wait_resume) = mpsc::channel();
@@ -124,11 +115,7 @@ async fn disposing_credential_jobs_waits_for_an_inflight_emergency_publication()
         .spawn(PreparedPlugin::prepare(CredentialJobsPlugin, (primary, global)).unwrap())
         .await
         .unwrap();
-    let jobs = ctx
-        .reflect()
-        .get::<CredentialJobsService>(cordis_rs::ServiceVisibility::Published)
-        .unwrap()
-        .unwrap();
+    let jobs = ctx.lookup_service::<CredentialJobsService>().unwrap();
     let (entered, wait_entered) = oneshot::channel();
     let (resume, wait_resume) = mpsc::channel();
     let entered = Mutex::new(Some(entered));

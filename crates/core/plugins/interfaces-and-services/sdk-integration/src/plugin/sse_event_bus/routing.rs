@@ -58,14 +58,15 @@ pub struct EventRouting {
 ///
 /// 定向订阅拒绝缺少目录的业务事件。
 pub(crate) fn matches_instance(event: &ServerEvent, routing: &EventRouting) -> bool {
-    if let Some(owner) = routing.owner_id.as_deref()
-        && event
+    if let Some(owner) = routing.owner_id.as_deref() {
+        if event
             .payload
             .get("ownerID")
             .and_then(serde_json::Value::as_str)
             != Some(owner)
-    {
-        return false;
+        {
+            return false;
+        }
     }
     match (&routing.directory, event.directory()) {
         (None, _) => true,

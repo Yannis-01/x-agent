@@ -1,7 +1,6 @@
 use super::*;
 use crate::executor::worker_termination::{StopSignal, WorkerTermination};
 use codeagent_plugin_sandbox_isolation::worker_host::WorkerHostPlugin;
-use cordis_plugin_sdk::sdk::PropertyContextExt as _;
 use cordis_plugin_sdk::{PreparedPlugin, Runtime};
 use tokio::sync::{oneshot, watch};
 
@@ -17,11 +16,7 @@ async fn drain_waits_for_a_launch_to_register_and_reap_its_worker() {
         .spawn(PreparedPlugin::prepare(ExecutorPlugin, ()).unwrap())
         .await
         .unwrap();
-    let service = ctx
-        .reflect()
-        .get::<ExecutorService>(cordis_plugin_sdk::ServiceVisibility::Published)
-        .unwrap()
-        .unwrap();
+    let service = ctx.lookup_service::<ExecutorService>().unwrap();
     let lease = service.begin_launch().unwrap();
     let (stop, requested) = oneshot::channel();
     let stop = Arc::new(StopSignal::new(stop));

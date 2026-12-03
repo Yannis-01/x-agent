@@ -5,7 +5,6 @@ use codeagent_plugin_session_management::{
 use codeagent_plugin_updates_and_operations::{
     ControlPlugin, Factory, ReleaseQueryConfig, ReleaseQueryPlugin,
 };
-use cordis_plugin_sdk::sdk::PropertyContextExt as _;
 use cordis_plugin_sdk::{PreparedPlugin, Runtime};
 use core_runtime_services::{
     maintenance::MaintenanceConfig, maintenance::MaintenanceControl, maintenance::MaintenanceDrain,
@@ -55,11 +54,7 @@ async fn maintenance_control_uses_real_ports_and_closes_old_write_admission_on_r
         snapshot_schema: "codeagent.snapshot.v1".into(),
     };
     let activation = Factory.activate(&ctx, ControlPlugin, config).await.unwrap();
-    let control = ctx
-        .reflect()
-        .get::<MaintenanceControl>(cordis_plugin_sdk::ServiceVisibility::Published)
-        .unwrap()
-        .unwrap();
+    let control = ctx.lookup_service::<MaintenanceControl>().unwrap();
     assert!(control.is_active());
     drop(control.admit().unwrap());
     let foreign = agent_runtime_activity::DetachedWrites::default();
@@ -83,7 +78,7 @@ async fn maintenance_control_uses_real_ports_and_closes_old_write_admission_on_r
     activation.deactivate().await.unwrap();
     assert!(!control.is_active());
     assert!(control.admit().is_err());
-    assert!(ctx.get::<MaintenanceControl>().is_err());
+    assert!(ctx.lookup_service::<MaintenanceControl>().is_err());
     snapshots.dispose().await.unwrap();
     database.dispose().await.unwrap();
 }
@@ -109,16 +104,12 @@ async fn update_facade_retires_with_its_provider_generation() {
         .activate(&ctx, ReleaseQueryPlugin::new(shutdown), config)
         .await
         .unwrap();
-    let facade = ctx
-        .reflect()
-        .get::<UpdateFacadeService>(cordis_plugin_sdk::ServiceVisibility::Published)
-        .unwrap()
-        .unwrap();
+    let facade = ctx.lookup_service::<UpdateFacadeService>().unwrap();
     assert!(facade.check_update().await.unwrap().offer.is_none());
     assert!(facade.check_version_access().await.unwrap().accessible);
 
     activation.deactivate().await.unwrap();
-    assert!(ctx.get::<UpdateFacadeService>().is_err());
+    assert!(ctx.lookup_service::<UpdateFacadeService>().is_err());
     assert_eq!(facade.check_update().await, Err(UpdateError::Retired));
     let mut frames = facade.download_update(DownloadInput {
         url: "https://releases.example/native.zip".into(),

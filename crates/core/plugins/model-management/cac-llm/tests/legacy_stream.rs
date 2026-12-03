@@ -1,7 +1,6 @@
 //! 从真实插件挂载路径验证原生流和兼容事件的顺序与一致性。
 
 use codeagent_plugin_cac_llm::CacLlmPlugin;
-use cordis_plugin_sdk::sdk::PropertyContextExt as _;
 use cordis_plugin_sdk::{FiberHandle, PreparedPlugin, Runtime};
 use core_contracts::ModelRef;
 use core_contracts::{
@@ -180,11 +179,7 @@ async fn mount(response: Response) -> Mounted {
         .spawn(PreparedPlugin::prepare(CacLlmPlugin, model.clone()).unwrap())
         .await
         .unwrap();
-    let models = context
-        .reflect()
-        .get::<LlmRuntime>(cordis_plugin_sdk::ServiceVisibility::Published)
-        .unwrap()
-        .unwrap();
+    let models = context.lookup_service::<LlmRuntime>().unwrap();
     let calls = Arc::new(AtomicUsize::new(0));
     let adapter: Arc<dyn ModelAdapter> = Arc::new(Fixture {
         response,

@@ -2,7 +2,6 @@
 
 use super::*;
 use codeagent_plugin_model_providers::{LoopbackModelPlugin, LoopbackModelService};
-use cordis_rs::sdk::PropertyContextExt as _;
 use cordis_rs::{PreparedPlugin, Runtime};
 use std::{io::ErrorKind, net::TcpListener};
 
@@ -29,11 +28,7 @@ async fn credential_preview_has_no_raw_model_probe_fallback() {
         .spawn(PreparedPlugin::prepare(LoopbackModelPlugin, provider).unwrap())
         .await
         .unwrap();
-    let live = context
-        .reflect()
-        .get::<LoopbackModelService>(cordis_rs::ServiceVisibility::Published)
-        .unwrap()
-        .unwrap();
+    let live = context.lookup_service::<LoopbackModelService>().unwrap();
     credentials.bind_probe(live.probe_handle()).unwrap();
     fiber.dispose().await.unwrap();
 
@@ -62,9 +57,7 @@ async fn model_rotation_rejects_old_pending_ticket_and_replays_committed_receipt
         .await
         .unwrap();
     let probe = context
-        .reflect()
-        .get::<LoopbackModelService>(cordis_rs::ServiceVisibility::Published)
-        .unwrap()
+        .lookup_service::<LoopbackModelService>()
         .unwrap()
         .probe_handle();
     credentials.bind_probe(probe.clone()).unwrap();
@@ -92,9 +85,7 @@ async fn model_rotation_rejects_old_pending_ticket_and_replays_committed_receipt
     credentials
         .bind_probe(
             context
-                .reflect()
-                .get::<LoopbackModelService>(cordis_rs::ServiceVisibility::Published)
-                .unwrap()
+                .lookup_service::<LoopbackModelService>()
                 .unwrap()
                 .probe_handle(),
         )

@@ -1,7 +1,6 @@
 use codeagent_plugin_agent_runtime::v1::application::{
     AppAccessError, AppPlugin, AppService, AppState,
 };
-use cordis_plugin_sdk::sdk::PropertyContextExt as _;
 use cordis_plugin_sdk::{FiberState, PreparedPlugin, Runtime};
 use core_contracts::SessionId;
 use std::sync::{Arc, Mutex};
@@ -16,11 +15,7 @@ async fn serves_the_original_coordinator_and_retires_old_handles() {
     assert_eq!(fiber.state().state, FiberState::Active);
 
     let session = SessionId::from("shared-coordinator-state");
-    let service = ctx
-        .reflect()
-        .get::<AppService>(cordis_plugin_sdk::ServiceVisibility::Published)
-        .unwrap()
-        .unwrap();
+    let service = ctx.lookup_service::<AppService>().unwrap();
     assert!(service.owns_state(&state));
     let held = state.lock().unwrap();
     let (send, receive) = std::sync::mpsc::channel();
@@ -43,7 +38,7 @@ async fn serves_the_original_coordinator_and_retires_old_handles() {
     assert!(state.lock().unwrap().session(&session).is_some());
 
     fiber.dispose().await.unwrap();
-    assert!(ctx.get::<AppService>().is_err());
+    assert!(ctx.lookup_service::<AppService>().is_err());
     assert!(!service.is_active());
     assert!(matches!(service.lock(), Err(AppAccessError::Unavailable)));
 }

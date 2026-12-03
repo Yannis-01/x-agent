@@ -1,7 +1,6 @@
 //! 模拟 SQLite 已完成提交，运行时尚未看到当前修订。
 
 use super::*;
-use cordis_rs::sdk::PropertyContextExt as _;
 use cordis_rs::{PreparedPlugin, Runtime};
 
 const YAML: &str = "rate_limit: { token_bucket_capacity: 2 }";
@@ -30,14 +29,7 @@ async fn retired_profile_service_rejects_reads_and_new_durable_updates() {
     )
     .unwrap();
     let fiber = ctx.spawn(prepared).await.unwrap();
-    profile
-        .bind_service(
-            ctx.reflect()
-                .get(cordis_rs::ServiceVisibility::Published)
-                .unwrap()
-                .unwrap(),
-        )
-        .unwrap();
+    profile.bind_service(ctx.lookup_service().unwrap()).unwrap();
     assert_eq!(profile.read().unwrap()["revision"], 1);
     let preview = profile.change(command(None)).unwrap();
     let confirm = command(Some(

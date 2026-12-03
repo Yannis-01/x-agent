@@ -1,7 +1,6 @@
 //! 工具门禁通过真实运行时代次保持权限路径和撤回行为。
 
 use codeagent_plugin_tool_execution::{ToolGatewayPlugin, ToolGatewayService};
-use cordis_plugin_sdk::sdk::PropertyContextExt as _;
 use cordis_plugin_sdk::{PreparedPlugin, Runtime};
 use core_contracts::{
     ApprovalCapability, ApprovalRisk, Budget, KernelTextGateway, TextOperation, TextToolCall,
@@ -74,11 +73,7 @@ async fn gateway_forwards_bound_approval_and_rejects_new_calls_after_restart() {
     let preparation =
         PreparedPlugin::prepare(ToolGatewayPlugin::new(), ApprovedOnly(calls.clone()));
     let fiber = context.spawn(preparation.unwrap()).await.unwrap();
-    let gateway = context
-        .reflect()
-        .get::<ToolGatewayService>(cordis_plugin_sdk::ServiceVisibility::Published)
-        .unwrap()
-        .unwrap();
+    let gateway = context.lookup_service::<ToolGatewayService>().unwrap();
     let bound = gateway.as_ref().clone();
     let call = TextToolCall {
         call_id: "call".into(),
@@ -127,11 +122,7 @@ async fn gateway_forwards_bound_approval_and_rejects_new_calls_after_restart() {
         Err(ErrorCategory::Unavailable),
     ));
     assert_eq!(calls.load(Ordering::Relaxed), 2);
-    let current = context
-        .reflect()
-        .get::<ToolGatewayService>(cordis_plugin_sdk::ServiceVisibility::Published)
-        .unwrap()
-        .unwrap();
+    let current = context.lookup_service::<ToolGatewayService>().unwrap();
     assert!(matches!(
         current
             .invoke_for_turn(&call, Some(&approved), invocation, 7, budget)

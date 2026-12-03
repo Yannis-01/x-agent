@@ -2,7 +2,6 @@ use super::*;
 use crate::CustomModels;
 use codeagent_plugin_model_providers::HttpsModelGateway;
 use codeagent_plugin_session_management::storage::SqliteStore;
-use cordis_plugin_sdk::sdk::PropertyContextExt as _;
 use serde_json::json;
 use tokio::net::TcpListener;
 
@@ -269,16 +268,8 @@ async fn concurrent_reads_use_stale_catalog_and_failed_refresh_backs_off() {
         )
         .await
         .unwrap();
-    let service = context
-        .reflect()
-        .get::<CustomModels>(cordis_plugin_sdk::ServiceVisibility::Published)
-        .unwrap()
-        .unwrap();
-    let llm = context
-        .reflect()
-        .get::<LlmRuntime>(cordis_plugin_sdk::ServiceVisibility::Published)
-        .unwrap()
-        .unwrap();
+    let service = context.lookup_service::<CustomModels>().unwrap();
+    let llm = context.lookup_service::<LlmRuntime>().unwrap();
     let active = ActiveModelDiscovery::new(
         Arc::new(fetcher),
         Some(CatalogSnapshot {

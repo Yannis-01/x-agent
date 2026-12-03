@@ -1,7 +1,6 @@
 //! 固定主库停写、进程停止以及实例锁释放的顺序。
 
 use super::*;
-use cordis_rs::sdk::PropertyContextExt as _;
 use cordis_rs::{PreparedPlugin, Runtime};
 use std::time::Duration;
 use tokio::{sync::oneshot, time::timeout};
@@ -40,9 +39,7 @@ async fn primary_fault_stops_wasi_probes_but_only_explicit_shutdown_stops_worker
         .await
         .unwrap();
     let worker = context
-        .reflect()
-        .get::<WorkerSupervisionService>(cordis_rs::ServiceVisibility::Published)
-        .unwrap()
+        .lookup_service::<WorkerSupervisionService>()
         .unwrap();
     let (wasi_stopping, wasi_stop) = oneshot::channel();
     let (release_probe, probe_release) = oneshot::channel();
@@ -63,11 +60,7 @@ async fn primary_fault_stops_wasi_probes_but_only_explicit_shutdown_stops_worker
         .spawn(PreparedPlugin::prepare(WasiHealthPlugin, wasi_config).unwrap())
         .await
         .unwrap();
-    let health = context
-        .reflect()
-        .get::<WasiHealthService>(cordis_rs::ServiceVisibility::Published)
-        .unwrap()
-        .unwrap();
+    let health = context.lookup_service::<WasiHealthService>().unwrap();
 
     primary.send_replace(true);
     timeout(Duration::from_secs(2), wasi_stop)
@@ -127,9 +120,7 @@ async fn retiring_worker_supervision_waits_for_both_jobs_even_if_one_fails() {
         .await
         .unwrap();
     let service = context
-        .reflect()
-        .get::<WorkerSupervisionService>(cordis_rs::ServiceVisibility::Published)
-        .unwrap()
+        .lookup_service::<WorkerSupervisionService>()
         .unwrap();
     let retiring = tokio::spawn(async move { fiber.dispose().await.unwrap() });
     timeout(Duration::from_secs(2), waiting)

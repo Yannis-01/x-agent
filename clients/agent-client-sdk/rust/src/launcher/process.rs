@@ -231,7 +231,7 @@ pub(super) async fn start_until(
     // wrapper process rather than the server itself.
     let batch_wrapper = binary
         .extension()
-        .is_some_and(|extension| extension.eq_ignore_ascii_case("bat"));
+        .is_some_and(|extension| extension.to_ascii_lowercase() == "bat");
     let mut command = command(&binary, options);
     let spawn_error = |source| LaunchError::Spawn {
         path: binary,

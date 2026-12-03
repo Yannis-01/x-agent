@@ -39,7 +39,6 @@ const MAX_EVENT_SEQUENCE: u64 = i64::MAX as u64;
 
 /// 事件监听器：进程内扩展钩子，事件发布后同步回调。
 pub type EventListener = Box<dyn Fn(&ServerEvent) + Send + Sync>;
-type SharedEventListener = Arc<dyn Fn(&ServerEvent) + Send + Sync>;
 
 /// EventBus 构造参数。
 #[derive(Clone, Debug)]
@@ -81,7 +80,7 @@ pub struct EventBus {
     broadcast_tx: RwLock<Option<Sender<ServerEvent>>>,
     // 流式增量 per-session 定向通道，惰性创建，无订阅者时由退订方触发清理。
     streaming_channels: RwLock<HashMap<String, Sender<ServerEvent>>>,
-    listeners: Arc<RwLock<Vec<SharedEventListener>>>,
+    listeners: Arc<RwLock<Vec<Arc<dyn Fn(&ServerEvent) + Send + Sync>>>>,
     gates: Arc<RwLock<Vec<Arc<dyn ReplayGate>>>>,
     sequence: AtomicU64,
     committed_sequence: AtomicU64,
@@ -214,13 +213,13 @@ impl EventBus {
         if self.is_retired() {
             return Err(EventAppendError::Retired);
         }
-        if let Some(source) = input.source_id.as_deref().filter(|_| !streaming)
-            && let Some(event) = self.event_service.find_source(source)?
-        {
-            return Ok(EventAppendReceipt {
-                event,
-                persistence: EventPersistence::Persisted,
-            });
+        if let Some(source) = input.source_id.as_deref().filter(|_| !streaming) {
+            if let Some(event) = self.event_service.find_source(source)? {
+                return Ok(EventAppendReceipt {
+                    event,
+                    persistence: EventPersistence::Persisted,
+                });
+            }
         }
         let sequence = self
             .sequence
@@ -264,10 +263,10 @@ impl EventBus {
                 true
             }
         });
-        if event.event_type == "session.deleted"
-            && let Some(session) = event.session_id.as_deref()
-        {
-            self.backlog.remove_session(session);
+        if event.event_type == "session.deleted" {
+            if let Some(session) = event.session_id.as_deref() {
+                self.backlog.remove_session(session);
+            }
         }
         if persistence == EventPersistence::Persisted || !self.event_service.persistent() {
             self.backlog.push(event.clone());
@@ -409,10 +408,10 @@ impl SseEventBusBackend for EventBus {
     }
 
     fn subscribe(&self) -> broadcast::Receiver<ServerEvent> {
-        if !self.is_retired()
-            && let Some(sender) = read_lock(&self.broadcast_tx).as_ref()
-        {
-            return sender.subscribe();
+        if !self.is_retired() {
+            if let Some(sender) = read_lock(&self.broadcast_tx).as_ref() {
+                return sender.subscribe();
+            }
         }
         broadcast::channel(BROADCAST_CAPACITY).1
     }

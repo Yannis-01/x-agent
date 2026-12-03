@@ -1,5 +1,4 @@
 use codeagent_plugin_fs::{Activation, Factory, FileSystemConfig, FileSystemPlugin};
-use cordis_plugin_sdk::sdk::PropertyContextExt as _;
 use cordis_plugin_sdk::{Context, Runtime};
 use core_contracts::CancellationToken;
 use fs_contracts::services::FileSystemService;
@@ -13,10 +12,7 @@ async fn mount(ctx: &Context, config: FileSystemConfig) -> (Activation, Arc<File
         .unwrap();
     (
         activation,
-        ctx.reflect()
-            .get::<FileSystemService>(cordis_plugin_sdk::ServiceVisibility::Published)
-            .unwrap()
-            .unwrap(),
+        ctx.lookup_service::<FileSystemService>().unwrap(),
     )
 }
 
@@ -46,7 +42,7 @@ async fn a_consumer_can_resolve_and_read_through_the_filesystem_service() {
         read.version
     );
     activation.deactivate().await.unwrap();
-    assert!(ctx.get::<FileSystemService>().is_err());
+    assert!(ctx.lookup_service::<FileSystemService>().is_err());
     assert_eq!(
         files.stat(&target, &signal).await.unwrap_err().code,
         FsErrorCode::Unavailable

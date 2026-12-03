@@ -1,25 +1,20 @@
 use codeagent_plugin_tool_execution::{ToolCatalog, ToolCatalogError};
 use codeagent_tutorial_greet_tool::{GreetToolConfig, GreetToolPlugin};
 use cordis_rs::Runtime;
-use cordis_rs::sdk::PropertyContextExt as _;
 use tokio::runtime::Handle;
 
 #[tokio::test]
 async fn greet_plugin_publishes_configured_tool_and_withdraws_it_on_dispose() {
     let runtime = Runtime::new(Handle::current());
     let context = runtime.context();
-    assert!(context.get::<ToolCatalog>().is_err());
+    assert!(context.lookup_service::<ToolCatalog>().is_err());
 
     let config = GreetToolConfig {
         greeting: "Welcome".into(),
         uppercase: true,
     };
     let fiber = context.plugin(GreetToolPlugin, config).await.unwrap();
-    let catalog = context
-        .reflect()
-        .get::<ToolCatalog>(cordis_rs::ServiceVisibility::Published)
-        .unwrap()
-        .unwrap();
+    let catalog = context.lookup_service::<ToolCatalog>().unwrap();
     assert_eq!(catalog.descriptors()[0].name, "greet");
     assert_eq!(
         catalog
@@ -42,5 +37,5 @@ async fn greet_plugin_publishes_configured_tool_and_withdraws_it_on_dispose() {
         ));
     }
     fiber.dispose().await.unwrap();
-    assert!(context.get::<ToolCatalog>().is_err());
+    assert!(context.lookup_service::<ToolCatalog>().is_err());
 }

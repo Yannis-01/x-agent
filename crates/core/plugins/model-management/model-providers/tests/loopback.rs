@@ -2,7 +2,6 @@
 
 use axum::{Json, Router, http::HeaderMap, http::StatusCode, routing::post};
 use codeagent_plugin_model_providers::LoopbackModelProvider;
-use cordis_plugin_sdk::sdk::PropertyContextExt as _;
 use core_contracts::{CallContext, ErrorCategory};
 use core_contracts::{
     KernelMessage, KernelModelProvider, KernelModelRequest, ModelAction, ModelUsage, TextOperation,
@@ -392,11 +391,7 @@ async fn model_advertises_only_selected_definitions_from_the_native_catalog() {
         .spawn(PreparedPlugin::prepare(TextToolCatalogPlugin, ()).unwrap())
         .await
         .unwrap();
-    let catalog = runtime_context
-        .reflect()
-        .get::<TextToolCatalog>(cordis_plugin_sdk::ServiceVisibility::Published)
-        .unwrap()
-        .unwrap();
+    let catalog = runtime_context.lookup_service::<TextToolCatalog>().unwrap();
     let expected = [TextOperation::Uppercase, TextOperation::SaveArtifact].map(|operation| {
         let definition = catalog.definition(operation);
         json!({

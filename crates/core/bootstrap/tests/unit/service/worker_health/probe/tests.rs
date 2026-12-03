@@ -7,7 +7,6 @@ use crate::{
 use codeagent_plugin_extension_management::{
     HostCompatibility, PluginManagerPlugin, PluginManagerService, PluginPackagePin, TrustedKeyRing,
 };
-use cordis_rs::sdk::PropertyContextExt as _;
 use cordis_rs::{FiberHandle, PreparedPlugin, Runtime};
 use ed25519_dalek::SigningKey;
 use std::{path::Path, sync::Mutex};
@@ -24,11 +23,7 @@ async fn manager(runtime: &Runtime) -> (FiberHandle, Arc<PluginManagerService>) 
         .unwrap();
     (
         fiber,
-        context
-            .reflect()
-            .get::<PluginManagerService>(cordis_rs::ServiceVisibility::Published)
-            .unwrap()
-            .unwrap(),
+        context.lookup_service::<PluginManagerService>().unwrap(),
     )
 }
 

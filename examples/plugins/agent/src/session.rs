@@ -5,7 +5,6 @@ use std::{collections::VecDeque, io, sync::Arc};
 const HISTORY_TURNS: usize = 4;
 
 /// Creates independent, in-memory conversations over the current Agent generation.
-#[derive(Clone)]
 pub struct Interaction {
     pub(crate) agent: Arc<Agent>,
     pub(crate) generation: GenerationCancellation,
@@ -16,16 +15,16 @@ impl Service for Interaction {
 }
 
 impl Interaction {
-    pub fn session(&self) -> Session {
+    pub fn session(self: &Arc<Self>) -> Session {
         Session {
-            interaction: self.clone(),
+            interaction: Arc::clone(self),
             history: VecDeque::new(),
         }
     }
 }
 
 pub struct Session {
-    interaction: Interaction,
+    interaction: Arc<Interaction>,
     history: VecDeque<Vec<Message>>,
 }
 

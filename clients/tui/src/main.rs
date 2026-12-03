@@ -251,7 +251,7 @@ async fn interact(
             update = events.recv() => match update {
                 Some(Update::Event(event)) => {
                     if let Some(client) = client.as_ref() {
-                        screen.event(client, *event).await?;
+                        screen.event(client, event).await?;
                     }
                 }
                 Some(Update::Retry) => {

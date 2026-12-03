@@ -318,7 +318,7 @@ Cargo 的 `dev` 别名显式选择开发启动器 `apps/dev`，别名包含向�
 
 #### 插件装配与关停
 
-Core 复用现有 Tokio 启动和 `BuiltinRuntime`，按现有进程内插件的方式依次挂载 `CmdlineHostPlugin`、`CliPlugin` 和 `FlagCommandGroupPlugin`。宿主确认三个插件激活后提交 Ready，并等待退出请求。本期使用主仓锁定的 Cordis `v0.3.0`。
+Core 复用现有 Tokio 启动和 `BuiltinRuntime`，按现有进程内插件的方式依次挂载 `CmdlineHostPlugin`、`CliPlugin` 和 `FlagCommandGroupPlugin`。宿主确认三个插件激活后提交 Ready，并等待退出请求。本期使用主仓锁定的 Cordis `v0.2.0`。
 
 `--help` 和 `--version` 使用同一套插件装配。可用命令由实际挂载的命令组向 `CommandRegistry` 注册。
 

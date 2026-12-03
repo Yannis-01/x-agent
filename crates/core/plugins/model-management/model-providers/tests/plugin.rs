@@ -3,7 +3,6 @@
 use codeagent_plugin_model_providers::{
     LoopbackModelPlugin, LoopbackModelProvider, LoopbackModelService,
 };
-use cordis_plugin_sdk::sdk::PropertyContextExt as _;
 use cordis_plugin_sdk::{PreparedPlugin, Runtime};
 use core_contracts::{CallContext, ErrorCategory};
 use core_contracts::{KernelMessage, KernelModelProvider, KernelModelRequest, TextOperation};
@@ -32,11 +31,7 @@ async fn online_provider_and_probe_snapshots_reject_network_access_after_retirem
         .spawn(PreparedPlugin::prepare(LoopbackModelPlugin, provider).unwrap())
         .await
         .unwrap();
-    let service = context
-        .reflect()
-        .get::<LoopbackModelService>(cordis_plugin_sdk::ServiceVisibility::Published)
-        .unwrap()
-        .unwrap();
+    let service = context.lookup_service::<LoopbackModelService>().unwrap();
     let snapshot = service
         .as_ref()
         .clone()
@@ -53,7 +48,7 @@ async fn online_provider_and_probe_snapshots_reject_network_access_after_retirem
     assert!(snapshot.is_active());
 
     fiber.dispose().await.unwrap();
-    assert!(context.get::<LoopbackModelService>().is_err());
+    assert!(context.lookup_service::<LoopbackModelService>().is_err());
     assert!(!snapshot.is_active());
     let messages = [KernelMessage::User("请求".into())];
     let request = || KernelModelRequest {

@@ -1,5 +1,4 @@
 use axum::Router;
-use cordis_plugin_sdk::sdk::PropertyContextExt as _;
 use cordis_plugin_sdk::{PreparedPlugin, Runtime};
 use std::{future::pending, time::Duration};
 use tokio::{
@@ -19,11 +18,7 @@ async fn http_server_retirement_releases_its_port_even_with_a_retained_service()
         .spawn(PreparedPlugin::prepare(plugin, ()).unwrap())
         .await
         .unwrap();
-    let original = ctx
-        .reflect()
-        .get::<HttpServerService>(cordis_plugin_sdk::ServiceVisibility::Published)
-        .unwrap()
-        .unwrap();
+    let original = ctx.lookup_service::<HttpServerService>().unwrap();
     let addr = original.0.local_addr().unwrap();
 
     // Stop once before serving, then use the same port on the new generation.
@@ -33,11 +28,7 @@ async fn http_server_retirement_releases_its_port_even_with_a_retained_service()
         .unwrap();
     assert!(original.0.registrar().is_err());
     assert!(original.0.listener_lease().is_err());
-    let current = ctx
-        .reflect()
-        .get::<HttpServerService>(cordis_plugin_sdk::ServiceVisibility::Published)
-        .unwrap()
-        .unwrap();
+    let current = ctx.lookup_service::<HttpServerService>().unwrap();
     assert_eq!(current.0.local_addr().unwrap(), addr);
 
     let router = current.0.clone().with_plugin_routes(Router::new());
@@ -98,11 +89,7 @@ async fn check_idle_event_stream(retire: bool) {
         .await
         .unwrap();
     fiber.ready().await.unwrap();
-    let http = ctx
-        .reflect()
-        .get::<HttpServerService>(cordis_plugin_sdk::ServiceVisibility::Published)
-        .unwrap()
-        .unwrap();
+    let http = ctx.lookup_service::<HttpServerService>().unwrap();
     let address = http.0.local_addr().unwrap();
     let app = Router::new().route(
         "/events",

@@ -93,3 +93,21 @@ debug-sessions-contracts = { path = "crates/core/contracts/debug-sessions-contra
 subprocess-contracts = { path = "crates/core/contracts/subprocess-contracts" }
 cordis-plugin-sdk = { git = "ssh://git@atomgit.com/rit-cac/CodeAgent-Cordis.git", tag = "v0.3.0" }
 cordis-rs = { git = "ssh://git@atomgit.com/rit-cac/CodeAgent-Cordis.git", tag = "v0.3.0" }
+
+# 本地联调：把契约依赖指向本机的契约仓源码。这个补丁不提交。
+[patch."https://gitcode.com/rit-cac/CodeAgentContracts.git"]
+core-contracts = { path = "D:/codeDevelopment/rust/CodeAgentContracts/crates/core-contracts" }
+core-wire = { path = "D:/codeDevelopment/rust/CodeAgentContracts/crates/core-wire" }
+core-proto = { path = "D:/codeDevelopment/rust/CodeAgentContracts/crates/core-proto" }
+agent-runtime-contracts = { path = "D:/codeDevelopment/rust/CodeAgentContracts/crates/agent-runtime-contracts" }
+tool-execution-contracts = { path = "D:/codeDevelopment/rust/CodeAgentContracts/crates/tool-execution-contracts" }
+model-access-contracts = { path = "D:/codeDevelopment/rust/CodeAgentContracts/crates/model-access-contracts" }
+configuration-and-feature-flags-contracts = { path = "D:/codeDevelopment/rust/CodeAgentContracts/crates/configuration-and-feature-flags-contracts" }
+identity-and-credentials-contracts = { path = "D:/codeDevelopment/rust/CodeAgentContracts/crates/identity-and-credentials-contracts" }
+authorization-and-approval-contracts = { path = "D:/codeDevelopment/rust/CodeAgentContracts/crates/authorization-and-approval-contracts" }
+background-jobs-contracts = { path = "D:/codeDevelopment/rust/CodeAgentContracts/crates/background-jobs-contracts" }
+observability-service-contracts = { path = "D:/codeDevelopment/rust/CodeAgentContracts/crates/observability-service-contracts" }
+storage-contracts = { path = "D:/codeDevelopment/rust/CodeAgentContracts/crates/storage-contracts" }
+fs-contracts = { path = "D:/codeDevelopment/rust/CodeAgentContracts/crates/fs-contracts" }
+plugin-framework-contracts = { path = "D:/codeDevelopment/rust/CodeAgentContracts/crates/plugin-framework-contracts" }
+sdk-integration-contracts = { path = "D:/codeDevelopment/rust/CodeAgentContracts/crates/sdk-integration-contracts" }
