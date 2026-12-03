@@ -907,6 +907,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "codeagent-plugin-cli-permission-commands"
+version = "0.1.0"
+dependencies = [
+ "cli-framework",
+ "cmdline-contracts",
+ "cmdline-host",
+ "cordis-plugin-sdk",
+ "core-contracts",
+ "core-plugin-catalog",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "codeagent-plugin-cli-serve-commands"
 version = "0.1.0"
 dependencies = [
@@ -1638,6 +1653,7 @@ dependencies = [
  "codeagent-plugin-cac-llm",
  "codeagent-plugin-cli-flag-commands",
  "codeagent-plugin-cli-integration",
+ "codeagent-plugin-cli-permission-commands",
  "codeagent-plugin-cli-serve-commands",
  "codeagent-plugin-configuration-and-feature-flags",
  "codeagent-plugin-core-primitives",
@@ -1652,6 +1668,7 @@ dependencies = [
  "codeagent-plugin-model-providers",
  "codeagent-plugin-model-selection",
  "codeagent-plugin-observability-service",
+ "codeagent-plugin-permission",
  "codeagent-plugin-plugin-framework",
  "codeagent-plugin-runtime-diagnostics",
  "codeagent-plugin-sandbox-isolation",
