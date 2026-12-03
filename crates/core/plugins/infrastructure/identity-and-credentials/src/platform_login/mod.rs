@@ -406,7 +406,12 @@ impl PlatformLoginCoordinator {
 
     fn seal(&self, index: &mut Index) -> Result<(), LoginError> {
         index.operation = random_bytes()?;
-        self.usable_store()?.commit(index)
+        let store = self.usable_store()?;
+        let result = store.commit(index);
+        if result.is_err() && store.require_confirmed().is_err() {
+            self.publish_account_snapshot(PlatformAccountSnapshot::default());
+        }
+        result
     }
 
     fn publish(&self, state: &mut State, index: Index) {
@@ -433,10 +438,19 @@ impl PlatformLoginCoordinator {
     }
 
     fn publish_snapshot(&self, state: &State) {
-        let manifest = self.current_manifest(state);
-        let snapshot = state
-            .index
-            .public_snapshot(|session| self.matches_binding(session, manifest.as_ref()));
+        let snapshot = match self.store.as_deref() {
+            Ok(store) if store.require_confirmed().is_ok() => {
+                let manifest = self.current_manifest(state);
+                state
+                    .index
+                    .public_snapshot(|session| self.matches_binding(session, manifest.as_ref()))
+            }
+            _ => PlatformAccountSnapshot::default(),
+        };
+        self.publish_account_snapshot(snapshot);
+    }
+
+    fn publish_account_snapshot(&self, snapshot: PlatformAccountSnapshot) {
         self.profile.send_if_modified(|previous| {
             if previous.as_ref() == &snapshot {
                 return false;

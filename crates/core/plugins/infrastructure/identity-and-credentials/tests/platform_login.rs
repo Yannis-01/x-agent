@@ -569,12 +569,14 @@ async fn sdv_failed_commit_preserves_previous_login() {
         .await;
     harness.facade.begin(&owner(), &scope).await.unwrap();
     let mut profile = harness.view.subscribe();
-    profile.borrow_and_update();
+    let published = profile.borrow_and_update().clone();
+    assert_eq!(published[&scope].account.key.subject, "A");
     fs::rename(data.path(), &renamed).unwrap();
     let failure = harness.facade.begin(&owner(), &scope).await;
     fs::rename(&renamed, data.path()).unwrap();
     assert_eq!(failure, Err(LoginError::Storage));
     assert!(!profile.has_changed().unwrap());
+    assert_eq!(harness.view.snapshot(), published);
     assert_eq!(subject(&harness.facade, &scope).await.as_deref(), Some("A"));
     provider.dispose().await.unwrap();
     harness.platform.dispose().await.unwrap();
@@ -583,6 +585,71 @@ async fn sdv_failed_commit_preserves_previous_login() {
         subject(&recovered.facade, &scope).await.as_deref(),
         Some("A")
     );
+}
+
+/// SDV for withdrawing existing public sessions on an unconfirmed credential write.
+#[tokio::test]
+async fn sdv_unconfirmed_commit_withdraws_the_public_account_view() {
+    let data = data_dir();
+    let scope = LoginScope::global();
+    let project = LoginScope::new("fixture-project").unwrap();
+    let harness = Harness::start(data.path()).await;
+    let provider = harness
+        .mount(
+            FakeProvider::new(
+                "a",
+                "https://a.example.test",
+                [
+                    Step::Immediate("A", "domain-a"),
+                    Step::Immediate("project-A", "domain-a"),
+                ],
+            ),
+            1,
+        )
+        .await;
+    harness.facade.begin(&owner(), &scope).await.unwrap();
+    harness.facade.begin(&owner(), &project).await.unwrap();
+    let mut profile = harness.view.subscribe();
+    {
+        let published = profile.borrow_and_update();
+        assert_eq!(published[&scope].account.key.subject, "A");
+        assert_eq!(published[&project].account.key.subject, "project-A");
+    }
+
+    // A directory at the sealed path prevents replacement and authenticated readback.
+    let sealed = data.path().join("platform-login.v1.sealed");
+    let original = data.path().join("fixture-original-sealed");
+    fs::rename(&sealed, &original).unwrap();
+    fs::create_dir(&sealed).unwrap();
+    let result = harness.facade.logout(&scope).await;
+    fs::remove_dir(&sealed).unwrap();
+    fs::rename(&original, &sealed).unwrap();
+
+    assert_eq!(result, Err(LoginError::Storage));
+    assert!(profile.has_changed().unwrap());
+    assert!(profile.borrow_and_update().is_empty());
+    assert!(harness.view.snapshot().is_empty());
+    assert_eq!(
+        harness.facade.status(&scope).await,
+        Err(LoginError::Storage)
+    );
+
+    // A replacement with the same account binding would ordinarily republish both sessions.
+    let replacement = harness
+        .swap(
+            provider,
+            1,
+            FakeProvider::new("a", "https://a.example.test", []),
+        )
+        .await;
+    assert!(!profile.has_changed().unwrap());
+    assert!(harness.view.snapshot().is_empty());
+    assert_eq!(
+        harness.facade.status(&project).await,
+        Err(LoginError::Storage)
+    );
+    replacement.dispose().await.unwrap();
+    harness.platform.dispose().await.unwrap();
 }
 
 /// SDV for a readable account view when the optional protected store cannot be opened.
