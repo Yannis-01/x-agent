@@ -1,0 +1,167 @@
+
+# Core 的仓库构建配置。run 退出 0 为成功，其他退出码使步骤失败并跳过后续普通步骤。
+# when: always 用于收集本次执行的诊断。取消或过期的构建由发布端抑制回写。
+# needs 引用的步骤必须成功产出文件，才会执行对应的发布操作。
+name: CodeAgentCore
+"on":
+  merge_request: {}
+  push:
+    branches: [master, main]
+  manual: {}
+
+runs-on: rust-builder
+# 同次构建共享预合并工作区、生成的 SDK 和 Cargo 并发预算；各次构建的输出隔离。
+workspace: {isolation: build, cargo-jobserver: shared}
+env:
+  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+
+jobs:
+  prepare:
+    steps:
+      - name: 校验 Core 布局、插件清单和依赖边界
+        run: bash .ci/check-core.sh
+      - name: 准备 Rust 格式化工具
+        run: command -v rustfmt >/dev/null || rustup component add rustfmt
+      # 引入 core-openapi 的分支需要先导出契约，再为各编译目标生成同一份 SDK。
+      - name: Export OpenAPI contracts
+        if: exists('crates/core/contracts/core-openapi/Cargo.toml')
+        run: python3 -B scripts/export_openapi.py
+        log: export-openapi.log
+      - name: Generate Rust SDK
+        if: exists('crates/core/contracts/core-openapi/Cargo.toml')
+        run: python3 -B scripts/generate_rust_sdk.py
+        log: generate-rust-sdk.log
+      - name: 创建本次报告目录
+        run: mkdir -p tmp/ci/reports
+
+  release:
+    needs: [prepare]
+    steps:
+      - parallel:
+          - name: Windows x86_64 Release Build (.exe)
+            run: bash .ci/release.sh windows-x86_64 tmp/ci
+            log: cargo-build-windows-x86_64.log
+          - name: Linux x86_64 Release Build
+            "on": [push, manual]
+            run: bash .ci/release.sh linux-x86_64 tmp/ci
+            log: cargo-build-linux-x86_64.log
+          - name: Linux ARM64 Release Build
+            "on": [push, manual]
+            run: bash .ci/release.sh linux-arm64 tmp/ci
+            log: cargo-build-linux-arm64.log
+      # 选中的 Release 全部完成就归档，无需等待质量检查。
+      - uses: saveDist
+        with:
+          paths: [tmp/ci/dist/*]
+
+  mr-quality:
+    "on": [merge_request]
+    needs: [prepare]
+    steps:
+      - id: gate
+        uses: botGate
+        with:
+          version: "1.4.2"
+          profile: pr
+          scope: changed-packages-and-dependents
+          scope-fallback: workspace
+          compare-with: target-commit
+          exclude-components: [metric]
+          output: tmp/ci/botgate
+        # 默认展示新增和存量。需要门禁时把 [] 换成下列规则列表，命中任一条即失败。
+        # where 中的条件同时匹配；缺少有效比较时计数未知，不能当成 0 放行。
+        # step 使用报告中的检查名，如 check、fmt、clippy、doc-check 或 bot-gate.toml 中的自定义任务名。
+        fail-if: []
+        #  - from: result.findings
+        #    where: {change: added, severity: error}
+        #    count: {gte: 1}
+        #  - from: result.findings
+        #    where: {step: clippy, change: added, severity: warning}
+        #    count: {gt: 3}
+
+      - uses: botMetric
+        with:
+          version: "1.4.0"
+          scope: workspace
+          compare-with: target-commit
+          output: tmp/ci/botmetric
+        # BM001 过长函数、BM002 unsafe、BM003 过大文件、BM004 圈复杂度、
+        # BM005 质量目标超限、BM006 重复代码块、BM007 完全重复文件。
+        # 数值规则读取 metric.json 的 metrics[].id；比例取值 0~1，比较支持 gt/gte/lt/lte。
+        fail-if: []
+        #  - from: result.findings
+        #    where: {code: BM004, change: added}
+        #    count: {gt: 2}
+        #  - from: result.metrics
+        #    where: {id: duplication.code_ratio}
+        #    value: {gt: 0.15}
+
+      - name: 归档可用的质量诊断
+        uses: saveLogs
+        when: always
+        with:
+          paths: [tmp/ci/botgate, tmp/ci/botmetric]
+          if-missing: skip
+      - id: mr-report
+        name: 生成 MR 检查表及已确认的存量明细
+        when: always
+        env:
+          GATE_RC: ${{ steps.gate.outputs.exit-code }}
+          GATE_DUR: ${{ steps.gate.outputs.duration-seconds }}
+        run: >-
+          python3 -B .ci/mr_report.py tmp/ci/botgate "${GATE_RC:-}" "${GATE_DUR:-}" ""
+          tmp/ci/reports/stock.md "${CI_PINNED_BASE_SHA:?}"
+          --metric-dir tmp/ci/botmetric --expand-added > tmp/ci/reports/mr.md
+      - uses: saveReport
+        needs: [mr-report]
+        when: always
+        with:
+          from: tmp/ci/reports/mr.md
+      - id: wiki-section
+        name: 生成带北京时间的 Wiki 存量记录
+        needs: [mr-report]
+        when: always
+        run: bash .ci/wiki-section.sh tmp/ci/reports/stock.md tmp/ci/reports/wiki.md
+
+  branch-quality:
+    "on": [push, manual]
+    needs: [prepare]
+    steps:
+      # 非 MR 沿用 pr profile，由 BotGate 调用 BotMetric，全仓只度量一次。
+      - id: gate
+        uses: botGate
+        with:
+          version: "1.4.2"
+          profile: pr
+          scope: workspace
+          metric-version: "1.4.0"
+          output: tmp/ci/botgate
+        fail-if: []
+      - uses: saveLogs
+        when: always
+        with:
+          paths: [tmp/ci/botgate]
+          if-missing: skip
+      - id: branch-report
+        name: 生成全仓检查报告
+        when: always
+        env:
+          GATE_RC: ${{ steps.gate.outputs.exit-code }}
+          GATE_DUR: ${{ steps.gate.outputs.duration-seconds }}
+          GATE_OUT_DIR: tmp/ci/botgate
+        run: python3 -B .ci/branch_report.py > tmp/ci/reports/branch.md
+      - uses: saveReport
+        needs: [branch-report]
+        when: always
+        with:
+          from: tmp/ci/reports/branch.md
+
+publish:
+  wiki:
+    "on": [merge_request]
+    needs: [mr-quality.wiki-section]
+    page: 代码规范问题.md
+    if-missing: create
+    insert: start
+    from: tmp/ci/reports/wiki.md
+    skip-empty: true

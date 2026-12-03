@@ -111,6 +111,30 @@ class MrQualityReport(unittest.TestCase):
         report.render(self.path, 1, 5, wiki_path=wiki, expected_base="a" * 40)
         self.assertEqual(wiki.read_bytes(), b"")
 
+    def test_separate_action_outputs_use_pinned_target_and_open_only_added(self):
+        self.gate["added_findings"] = [issue("new gate finding")]
+        self.metric_comp["existing_findings"] = [issue("old metric finding")]
+        self.render()
+        metric_dir = self.path / "botmetric"
+        metric_dir.mkdir()
+        for name in ("metric.json", "metric-comparison.json"):
+            (self.path / name).rename(metric_dir / name)
+        wiki = self.path / "stock.md"
+
+        def render(base):
+            return report.render(self.path, 1, 5, wiki_path=wiki, expected_base=base,
+                                 metric_directory=metric_dir, expand_added=True)
+
+        markdown = render("a" * 40)
+        self.assertIn("<details open>\n<summary>Clippy · 1 条新增问题", markdown)
+        self.assertIn("<details>\n<summary>查看存量问题（1 项）", markdown)
+        self.assertIn("old metric finding", wiki.read_text(encoding="utf-8"))
+        self.assertNotIn("new gate finding", wiki.read_text(encoding="utf-8"))
+        stale = render("b" * 40)
+        self.assertIn("🔴 未能比较", stale)
+        self.assertNotIn("🟢", stale)
+        self.assertEqual(wiki.read_bytes(), b"")
+
     def test_four_combinations_use_only_new_issues_for_color(self):
         for new, stock in ((0, 0), (0, 1), (1, 0), (1, 1)):
             with self.subTest(new=new, stock=stock):
