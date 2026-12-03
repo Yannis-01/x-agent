@@ -271,7 +271,13 @@ def dependency_problems(root, location, name, dependency, base):
     else:
         return problems
     if layer == "plugin" and target_layer in {"plugin", "runtime", "app", "client", "sdk"}:
-        problems.append(f"{location}: production dependency {name} must use shared contracts instead of {destination}")
+        # Permission and approval keep their protocols inside their own plugin crates, so the approval
+        # plugin is allowed to depend on the permission plugin for the types they share.
+        allowed_plugin_dependency = (location.name == "permission-approval" and name == "codeagent-plugin-permission"
+                                     and location.parent.name == "agent-permissions-and-security"
+                                     and destination == Path("crates/core/plugins/agent-permissions-and-security/permission"))
+        if not (target_layer == "plugin" and allowed_plugin_dependency):
+            problems.append(f"{location}: production dependency {name} must use shared contracts instead of {destination}")
     shared = {"contract", "wire", "common", "external-contract"}
     if layer in shared and target_layer in {"plugin", "runtime", "app", "client", "sdk", "adapter"}:
         problems.append(f"{location}: shared code must not depend on {destination}")

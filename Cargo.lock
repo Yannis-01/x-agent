@@ -791,24 +791,12 @@ name = "codeagent-plugin-authorization-and-approval"
 version = "0.1.0"
 dependencies = [
  "authorization-and-approval-contracts",
- "codeagent-plugin-configuration-and-feature-flags",
  "codeagent-plugin-security-checks",
- "configuration-and-feature-flags-contracts",
- "context-management-contracts",
  "cordis-plugin-sdk",
  "core-contracts",
  "core-plugin-catalog",
- "futures-util",
- "getrandom 0.3.4",
- "model-access-contracts",
- "permission-approval-contracts",
- "serde_json",
  "thiserror",
  "tokio",
- "tool-execution-contracts",
- "tree-sitter",
- "tree-sitter-bash",
- "tree-sitter-powershell",
 ]
 
 [[package]]
@@ -1121,6 +1109,46 @@ dependencies = [
  "core-plugin-catalog",
  "observability-service-contracts",
  "tokio",
+]
+
+[[package]]
+name = "codeagent-plugin-permission"
+version = "0.1.0"
+dependencies = [
+ "configuration-and-feature-flags-contracts",
+ "context-management-contracts",
+ "cordis-plugin-sdk",
+ "core-contracts",
+ "core-plugin-catalog",
+ "model-access-contracts",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tool-execution-contracts",
+ "tree-sitter",
+ "tree-sitter-bash",
+ "tree-sitter-powershell",
+]
+
+[[package]]
+name = "codeagent-plugin-permission-approval"
+version = "0.1.0"
+dependencies = [
+ "codeagent-plugin-configuration-and-feature-flags",
+ "codeagent-plugin-permission",
+ "configuration-and-feature-flags-contracts",
+ "cordis-plugin-sdk",
+ "core-contracts",
+ "core-plugin-catalog",
+ "futures-util",
+ "getrandom 0.3.4",
+ "model-access-contracts",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tool-execution-contracts",
 ]
 
 [[package]]
@@ -3778,17 +3806,6 @@ name = "percent-encoding"
 version = "2.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
-
-[[package]]
-name = "permission-approval-contracts"
-version = "0.1.0"
-dependencies = [
- "cordis-rs",
- "serde",
- "serde_json",
- "thiserror",
- "tokio",
-]
 
 [[package]]
 name = "petgraph"

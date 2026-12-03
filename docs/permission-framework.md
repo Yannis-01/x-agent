@@ -14,24 +14,28 @@
 - [完整文件清单](#完整文件清单)
 - [上游权限事件待接入](#上游权限事件待接入)
 
+权限与审批属于业务插件，协议和实现放在同一个插件 crate 里：权限相关的协议在权限插件的 `src/contracts/`，审批相关的协议在审批插件的 `src/contracts/`，都不单独放进 `crates/core/contracts/`，也不进入独立契约仓 CodeAgentContracts。
+
+权限和审批是两个独立的插件 crate，都在 `crates/core/plugins/agent-permissions-and-security/` 下：`permission` 是权限插件，`permission-approval` 是审批插件。两个插件的协议部分各自放在自己的 `src/contracts/` 里，审批插件引用权限插件。主干原有的 `authorization-and-approval` 和 `security-checks` 保持不变。
+
 ## 建议阅读顺序
 
 先读下面这些文件就能掌握主要流程；mod.rs、依赖配置和测试辅助可以最后看。
 
 | 顺序 | 文件 | 先看什么 |
 |---|---|---|
-| 1 | [plugin/permission_evaluate.rs](../crates/core/plugins/agent-permissions-and-security/authorization-and-approval/src/plugin/permission_evaluate.rs) | apply 当前创建了什么服务；中文 TODO 明确哪些还没有接上。 |
-| 2 | [permission_evaluate/evaluate_permission.rs](../crates/core/plugins/agent-permissions-and-security/authorization-and-approval/src/permission_evaluate/evaluate_permission.rs) | evaluate_permission 如何组织一次权限判断。 |
-| 3 | [permission_evaluate/session_permission_mode.rs](../crates/core/plugins/agent-permissions-and-security/authorization-and-approval/src/permission_evaluate/session_permission_mode.rs) | get_session_permission_mode 从本插件自己的状态表读取什么。 |
-| 4 | [permission_evaluate/get_permission_check_rules.rs](../crates/core/plugins/agent-permissions-and-security/authorization-and-approval/src/permission_evaluate/get_permission_check_rules.rs) | 如何取得本次检查规则并准备数据；没有规则时返回空列表。 |
-| 5 | [permission_evaluate/check_permission_path_safety.rs](../crates/core/plugins/agent-permissions-and-security/authorization-and-approval/src/permission_evaluate/check_permission_path_safety.rs) | 模式判断放行后，路径安全检查在什么情况下把结果改为拒绝或询问。 |
-| 6 | [permission_mode.rs](../crates/core/contracts/permission-approval-contracts/src/permission/permission_mode.rs) | 具体权限模式需要实现哪些方法；六种内置模式在插件的 `src/permission_modes/` 下。 |
-| 7 | [permission_rules/evaluate_permission_rules.rs](../crates/core/plugins/agent-permissions-and-security/authorization-and-approval/src/permission_rules/evaluate_permission_rules.rs) → [permission_rules/manage_permission_rules.rs](../crates/core/plugins/agent-permissions-and-security/authorization-and-approval/src/permission_rules/manage_permission_rules.rs) | 可选规则如何参与判断、如何更新数据。 |
-| 8 | [permission_approval/service.rs](../crates/core/contracts/permission-approval-contracts/src/services/permission_approval/service.rs) → [permission_approval/create_permission_ask.rs](../crates/core/plugins/agent-permissions-and-security/authorization-and-approval/src/permission_approval/create_permission_ask.rs) | 外部创建询问从哪里进入、如何校验和保存。 |
-| 9 | [permission_approval/process_permission_approval.rs](../crates/core/plugins/agent-permissions-and-security/authorization-and-approval/src/permission_approval/process_permission_approval.rs) → [permission_approval/state.rs](../crates/core/plugins/agent-permissions-and-security/authorization-and-approval/src/permission_approval/state.rs) | 用户回复、等待和取消如何处理。 |
-| 10 | [permission_approval/store/memory.rs](../crates/core/plugins/agent-permissions-and-security/authorization-and-approval/src/permission_approval/store/memory.rs) → [permission_approval/effects.rs](../crates/core/plugins/agent-permissions-and-security/authorization-and-approval/src/permission_approval/effects.rs) | 状态如何一次性提交，Always 的实际授权结果如何保存。 |
+| 1 | [plugin/permission_evaluate.rs](../crates/core/plugins/agent-permissions-and-security/permission/src/plugin/permission_evaluate.rs) | apply 当前创建了什么服务；中文 TODO 明确哪些还没有接上。 |
+| 2 | [permission_evaluate/evaluate_permission.rs](../crates/core/plugins/agent-permissions-and-security/permission/src/permission_evaluate/evaluate_permission.rs) | evaluate_permission 如何组织一次权限判断。 |
+| 3 | [permission_evaluate/session_permission_mode.rs](../crates/core/plugins/agent-permissions-and-security/permission/src/permission_evaluate/session_permission_mode.rs) | get_session_permission_mode 从本插件自己的状态表读取什么。 |
+| 4 | [permission_evaluate/get_permission_check_rules.rs](../crates/core/plugins/agent-permissions-and-security/permission/src/permission_evaluate/get_permission_check_rules.rs) | 如何取得本次检查规则并准备数据；没有规则时返回空列表。 |
+| 5 | [permission_evaluate/check_permission_path_safety.rs](../crates/core/plugins/agent-permissions-and-security/permission/src/permission_evaluate/check_permission_path_safety.rs) | 模式判断放行后，路径安全检查在什么情况下把结果改为拒绝或询问。 |
+| 6 | [permission_mode.rs](../crates/core/plugins/agent-permissions-and-security/permission/src/contracts/permission/permission_mode.rs) | 具体权限模式需要实现哪些方法；六种内置模式在插件的 `src/permission_modes/` 下。 |
+| 7 | [permission_rules/evaluate_permission_rules.rs](../crates/core/plugins/agent-permissions-and-security/permission/src/permission_rules/evaluate_permission_rules.rs) → [permission_rules/manage_permission_rules.rs](../crates/core/plugins/agent-permissions-and-security/permission/src/permission_rules/manage_permission_rules.rs) | 可选规则如何参与判断、如何更新数据。 |
+| 8 | [permission_approval/service.rs](../crates/core/plugins/agent-permissions-and-security/permission-approval/src/contracts/services/permission_approval/service.rs) → [permission_approval/create_permission_ask.rs](../crates/core/plugins/agent-permissions-and-security/permission-approval/src/permission_approval/create_permission_ask.rs) | 外部创建询问从哪里进入、如何校验和保存。 |
+| 9 | [permission_approval/process_permission_approval.rs](../crates/core/plugins/agent-permissions-and-security/permission-approval/src/permission_approval/process_permission_approval.rs) → [permission_approval/state.rs](../crates/core/plugins/agent-permissions-and-security/permission-approval/src/permission_approval/state.rs) | 用户回复、等待和取消如何处理。 |
+| 10 | [permission_approval/store/memory.rs](../crates/core/plugins/agent-permissions-and-security/permission-approval/src/permission_approval/store/memory.rs) → [permission_approval/effects.rs](../crates/core/plugins/agent-permissions-and-security/permission-approval/src/permission_approval/effects.rs) | 状态如何一次性提交，Always 的实际授权结果如何保存。 |
 
-想看内部判断目前怎样调用，可读 [tests/support/permission_evaluate.rs](../crates/core/plugins/agent-permissions-and-security/authorization-and-approval/tests/support/permission_evaluate.rs)。它直接组装 EvaluatePermission 并调用真实会话服务，不通过尚未确认的上游事件。
+想看内部判断目前怎样调用，可读 [tests/support/permission_evaluate.rs](../crates/core/plugins/agent-permissions-and-security/permission-approval/tests/support/permission_evaluate.rs)。它直接组装 EvaluatePermission 并调用真实会话服务，不通过尚未确认的上游事件。
 
 ## 权限判断怎么走
 
@@ -163,7 +167,7 @@ evaluate_permission
 
 ## 工具事件怎么接入
 
-权限和审批两个插件监听工具运行时的两个事件，代码在 [handle_tool_execute_before.rs](../crates/core/plugins/agent-permissions-and-security/authorization-and-approval/src/permission_evaluate/handle_tool_execute_before.rs) 和 [handle_tool_execute_ask.rs](../crates/core/plugins/agent-permissions-and-security/authorization-and-approval/src/permission_approval/handle_tool_execute_ask.rs)。
+权限和审批两个插件监听工具运行时的两个事件，代码在 [handle_tool_execute_before.rs](../crates/core/plugins/agent-permissions-and-security/permission/src/permission_evaluate/handle_tool_execute_before.rs) 和 [handle_tool_execute_ask.rs](../crates/core/plugins/agent-permissions-and-security/permission-approval/src/permission_approval/handle_tool_execute_ask.rs)。
 
 | 事件 | 监听的插件 | 做什么 |
 |---|---|---|
@@ -172,7 +176,7 @@ evaluate_permission
 
 判断为“询问”时，权限插件只告诉工具运行时需要询问；随后工具运行时发出 `tool.execute.ask`，由审批插件等待用户。两个插件之间不直接调用。
 
-工具调用里的调用 ID、会话 ID、调用主体、工具名和工具入参来自工具运行时的事件。工具版本在事件里没有，暂记为未知。测试见 [permission_tool_events.rs](../crates/core/plugins/agent-permissions-and-security/authorization-and-approval/tests/permission_tool_events.rs)。
+工具调用里的调用 ID、会话 ID、调用主体、工具名和工具入参来自工具运行时的事件。工具版本在事件里没有，暂记为未知。测试见 [permission_tool_events.rs](../crates/core/plugins/agent-permissions-and-security/permission-approval/tests/permission_tool_events.rs)。
 
 ## 配置模块怎么接入
 
@@ -181,7 +185,7 @@ evaluate_permission
 | 步骤 | 位置 | 做什么 |
 |---|---|---|
 | 登记配置项 | 两个插件的 `apply` | 向 `ConfigSchemaRegistry` 登记 `permissions`（开放对象）和 `permissionWaitTimeoutMs`；没有登记的配置项不会出现在读取结果里 |
-| 读取配置 | [read_permission_settings.rs](../crates/core/plugins/agent-permissions-and-security/authorization-and-approval/src/permission_evaluate/read_permission_settings.rs) | `SettingsPermissionReader` 用 `SettingsProvider` 按工作目录读取合并后的配置和各层配置，转成 `PermissionSettings` |
+| 读取配置 | [read_permission_settings.rs](../crates/core/plugins/agent-permissions-and-security/permission/src/permission_evaluate/read_permission_settings.rs) | `SettingsPermissionReader` 用 `SettingsProvider` 按工作目录读取合并后的配置和各层配置，转成 `PermissionSettings` |
 
 读取的配置项：
 
@@ -193,11 +197,11 @@ evaluate_permission
 | `permissions.disableBypassPermissionsMode` | 禁用 bypass 模式 | 插件启动时读取，配置变更时更新 |
 | `permissionWaitTimeoutMs` | 审批等待超时；没有配置或为 0 时永不超时 | 审批插件启动时读取一次 |
 
-没有指定默认工作目录时，插件使用当前进程目录读取配置和加载规则，会话查询也使用同一个目录。验证方式是挂载真实配置插件的 [tests/permission_settings_integration.rs](../crates/core/plugins/agent-permissions-and-security/authorization-and-approval/tests/permission_settings_integration.rs)。
+没有指定默认工作目录时，插件使用当前进程目录读取配置和加载规则，会话查询也使用同一个目录。验证方式是挂载真实配置插件的 [tests/permission_settings_integration.rs](../crates/core/plugins/agent-permissions-and-security/permission-approval/tests/permission_settings_integration.rs)。
 
 ## 规则增删查怎么用
 
-规则增删查是第二阶段的接口，实现在 [permission_rules/edit_permission_rules.rs](../crates/core/plugins/agent-permissions-and-security/authorization-and-approval/src/permission_rules/edit_permission_rules.rs)，读写配置在 [permission_evaluate/write_permission_settings.rs](../crates/core/plugins/agent-permissions-and-security/authorization-and-approval/src/permission_evaluate/write_permission_settings.rs)。只有配置模块的读写服务都可用时，插件才发布这个服务。
+规则增删查是第二阶段的接口，实现在 [permission_rules/edit_permission_rules.rs](../crates/core/plugins/agent-permissions-and-security/permission/src/permission_rules/edit_permission_rules.rs)，读写配置在 [permission_evaluate/write_permission_settings.rs](../crates/core/plugins/agent-permissions-and-security/permission/src/permission_evaluate/write_permission_settings.rs)。只有配置模块的读写服务都可用时，插件才发布这个服务。
 
 | 接口（`EditPermissionRulesService`） | 做什么 |
 |---|---|
@@ -212,7 +216,7 @@ evaluate_permission
 
 ## 会话模块怎么接入
 
-会话模块挂载后，权限插件自动使用它，代码在 [permission_evaluate/session_permission_adapters.rs](../crates/core/plugins/agent-permissions-and-security/authorization-and-approval/src/permission_evaluate/session_permission_adapters.rs)：
+会话模块挂载后，权限插件自动使用它，代码在 [permission_evaluate/session_permission_adapters.rs](../crates/core/plugins/agent-permissions-and-security/permission/src/permission_evaluate/session_permission_adapters.rs)：
 
 | 用途 | 使用的会话服务 | 说明 |
 |---|---|---|
@@ -234,7 +238,7 @@ evaluate_permission
 
 “始终允许”有三种效果：`RuleGrantEffect` 写入内存规则、`SessionModeGrantEffect` 切换会话模式、`SettingsRuleGrantEffect` 把规则写入配置文件。第三种通过 `PermissionSettingsWriter` 接入，配置模块的写入方法提供之前记为“未生效”，本次批准仍然有效。三种效果由审批插件在启动时注册（`ApprovalConfig.register_builtin_effects`）。
 
-实际对外入口是 [PermissionApprovalService](../crates/core/contracts/permission-approval-contracts/src/services/permission_approval/service.rs)，接口定义是 [ManagePermissionApproval](../crates/core/contracts/permission-approval-contracts/src/permission_approval/ports.rs)。创建询问和回复审批是两个不同操作。
+实际对外入口是 [PermissionApprovalService](../crates/core/plugins/agent-permissions-and-security/permission-approval/src/contracts/services/permission_approval/service.rs)，接口定义是 [ManagePermissionApproval](../crates/core/plugins/agent-permissions-and-security/permission-approval/src/contracts/permission_approval/ports.rs)。创建询问和回复审批是两个不同操作。
 
 ```text
 create_permission_ask
@@ -260,7 +264,7 @@ create_permission_ask.rs 是内部实现，外部仍通过服务方法进入。�
 
 ## 对外通知事件
 
-权限模块按事件清单发出五个通知事件，定义在 `permission-approval-contracts` 的 `permission/events.rs`。每个事件都带 `timestamp` 字段：从 Unix 纪元起的微秒数（64 位整数）。
+权限模块按事件清单发出五个通知事件，定义在插件的 `src/contracts/services/permission/events.rs`。每个事件都带 `timestamp` 字段：从 Unix 纪元起的微秒数（64 位整数）。
 
 | 事件 | 何时发出 | 主要内容 |
 |---|---|---|
@@ -299,106 +303,106 @@ create_permission_ask.rs 是内部实现，外部仍通过服务方法进入。�
 
 | 文件 | 作用 |
 |---|---|
-| [permission_evaluate/mod.rs](../crates/core/plugins/agent-permissions-and-security/authorization-and-approval/src/permission_evaluate/mod.rs) | 权限框架入口 |
-| [permission_evaluate/config.rs](../crates/core/plugins/agent-permissions-and-security/authorization-and-approval/src/permission_evaluate/config.rs) | 配置哪些可选检查项必须存在；默认空列表。真实事件接入后才会在插件中传给判断对象。 |
-| [permission_evaluate/get_permission_check_rules.rs](../crates/core/plugins/agent-permissions-and-security/authorization-and-approval/src/permission_evaluate/get_permission_check_rules.rs) | 取得这次要执行的可选检查项，检查必需项是否缺失，再固定它们本次使用的数据；不做判断。 |
-| [permission_evaluate/evaluate_permission.rs](../crates/core/plugins/agent-permissions-and-security/authorization-and-approval/src/permission_evaluate/evaluate_permission.rs) | 权限检查主流程：读会话模式、调用模式和可选检查项、合并意见，返回 Allow / Deny / Ask 或检查错误。 |
-| [permission_evaluate/session_permission_mode.rs](../crates/core/plugins/agent-permissions-and-security/authorization-and-approval/src/permission_evaluate/session_permission_mode.rs) | 保存每个会话当前使用的模式、模式状态和版本；提供创建、查询、切换、清理及切换回执。 |
+| [permission_evaluate/mod.rs](../crates/core/plugins/agent-permissions-and-security/permission/src/permission_evaluate/mod.rs) | 权限框架入口 |
+| [permission_evaluate/config.rs](../crates/core/plugins/agent-permissions-and-security/permission/src/permission_evaluate/config.rs) | 配置哪些可选检查项必须存在；默认空列表。真实事件接入后才会在插件中传给判断对象。 |
+| [permission_evaluate/get_permission_check_rules.rs](../crates/core/plugins/agent-permissions-and-security/permission/src/permission_evaluate/get_permission_check_rules.rs) | 取得这次要执行的可选检查项，检查必需项是否缺失，再固定它们本次使用的数据；不做判断。 |
+| [permission_evaluate/evaluate_permission.rs](../crates/core/plugins/agent-permissions-and-security/permission/src/permission_evaluate/evaluate_permission.rs) | 权限检查主流程：读会话模式、调用模式和可选检查项、合并意见，返回 Allow / Deny / Ask 或检查错误。 |
+| [permission_evaluate/session_permission_mode.rs](../crates/core/plugins/agent-permissions-and-security/permission/src/permission_evaluate/session_permission_mode.rs) | 保存每个会话当前使用的模式、模式状态和版本；提供创建、查询、切换、清理及切换回执。 |
 
 ### 权限规则实现
 
 | 文件 | 作用 |
 |---|---|
-| [permission_rules/mod.rs](../crates/core/plugins/agent-permissions-and-security/authorization-and-approval/src/permission_rules/mod.rs) | 可选规则入口 |
-| [permission_rules/evaluate_permission_rules.rs](../crates/core/plugins/agent-permissions-and-security/authorization-and-approval/src/permission_rules/evaluate_permission_rules.rs) | 将具体规则实现接到 PermissionPolicy 接口，让判断主流程能够按统一方式调用规则。 |
-| [permission_rules/manage_permission_rules.rs](../crates/core/plugins/agent-permissions-and-security/authorization-and-approval/src/permission_rules/manage_permission_rules.rs) | 查询、批量新增/修改/删除、重新加载、编译并发布整套规则；包含默认内存后端及授权回执去重。 |
-| [permission_rules/match_permission_rules.rs](../crates/core/plugins/agent-permissions-and-security/authorization-and-approval/src/permission_rules/match_permission_rules.rs) | 实现工具名等值、JSON 顶层字段等值两个参考算法；其他算法通过注入的接口获取。 |
+| [permission_rules/mod.rs](../crates/core/plugins/agent-permissions-and-security/permission/src/permission_rules/mod.rs) | 可选规则入口 |
+| [permission_rules/evaluate_permission_rules.rs](../crates/core/plugins/agent-permissions-and-security/permission/src/permission_rules/evaluate_permission_rules.rs) | 将具体规则实现接到 PermissionPolicy 接口，让判断主流程能够按统一方式调用规则。 |
+| [permission_rules/manage_permission_rules.rs](../crates/core/plugins/agent-permissions-and-security/permission/src/permission_rules/manage_permission_rules.rs) | 查询、批量新增/修改/删除、重新加载、编译并发布整套规则；包含默认内存后端及授权回执去重。 |
+| [permission_rules/match_permission_rules.rs](../crates/core/plugins/agent-permissions-and-security/permission/src/permission_rules/match_permission_rules.rs) | 实现工具名等值、JSON 顶层字段等值两个参考算法；其他算法通过注入的接口获取。 |
 
 ### 创建询问与审批实现
 
 | 文件 | 作用 |
 |---|---|
-| [permission_approval/mod.rs](../crates/core/plugins/agent-permissions-and-security/authorization-and-approval/src/permission_approval/mod.rs) | 通用审批实现入口 |
-| [permission_approval/config.rs](../crates/core/plugins/agent-permissions-and-security/authorization-and-approval/src/permission_approval/config.rs) | 请求和等待者限额、超时、保留期、效果并发等配置；提供默认时钟、随机 ID 及依赖注入位置。 |
-| [permission_approval/process_permission_approval.rs](../crates/core/plugins/agent-permissions-and-security/authorization-and-approval/src/permission_approval/process_permission_approval.rs) | 实现公开审批操作：委托创建询问，处理查询、回复、等待和取消；组织存储提交与状态通知。 |
-| [permission_approval/create_permission_ask.rs](../crates/core/plugins/agent-permissions-and-security/authorization-and-approval/src/permission_approval/create_permission_ask.rs) | 创建询问请求的内部实现：校验访问范围和输入、识别重试、校验 Always 计划、生成 ID、原子保存。 |
-| [permission_approval/state.rs](../crates/core/plugins/agent-permissions-and-security/authorization-and-approval/src/permission_approval/state.rs) | 纯状态机：规定 Once / Always / Reject / Cancel / Expire 如何改变请求状态；不读写存储。 |
-| [permission_approval/store.rs](../crates/core/plugins/agent-permissions-and-security/authorization-and-approval/src/permission_approval/store.rs) | 默认内存存储工厂；通过 ApprovalStoreFactory 接口保留替换后端的入口。 |
-| [permission_approval/store/memory.rs](../crates/core/plugins/agent-permissions-and-security/authorization-and-approval/src/permission_approval/store/memory.rs) | 内存状态核心：同一事务内判重和修改；管理请求、回复回执、等待者、授权效果、限额和保留回收。 |
-| [permission_approval/deadline.rs](../crates/core/plugins/agent-permissions-and-security/authorization-and-approval/src/permission_approval/deadline.rs) | 只判断请求或未开始的授权效果是否到期；实际状态修改和回收在存储中。 |
-| [permission_approval/effects.rs](../crates/core/plugins/agent-permissions-and-security/authorization-and-approval/src/permission_approval/effects.rs) | 领取已接受的 Always 效果，查找并调用处理器，保存真实结果；不执行原工具操作。 |
-| [permission_approval/check_permission_approval_plan.rs](../crates/core/plugins/agent-permissions-and-security/authorization-and-approval/src/permission_approval/check_permission_approval_plan.rs) | 检查授权计划的 handler_id、plan_schema 是否与当前处理器一致；不修改或执行计划。 |
+| [permission_approval/mod.rs](../crates/core/plugins/agent-permissions-and-security/permission-approval/src/permission_approval/mod.rs) | 通用审批实现入口 |
+| [permission_approval/config.rs](../crates/core/plugins/agent-permissions-and-security/permission-approval/src/permission_approval/config.rs) | 请求和等待者限额、超时、保留期、效果并发等配置；提供默认时钟、随机 ID 及依赖注入位置。 |
+| [permission_approval/process_permission_approval.rs](../crates/core/plugins/agent-permissions-and-security/permission-approval/src/permission_approval/process_permission_approval.rs) | 实现公开审批操作：委托创建询问，处理查询、回复、等待和取消；组织存储提交与状态通知。 |
+| [permission_approval/create_permission_ask.rs](../crates/core/plugins/agent-permissions-and-security/permission-approval/src/permission_approval/create_permission_ask.rs) | 创建询问请求的内部实现：校验访问范围和输入、识别重试、校验 Always 计划、生成 ID、原子保存。 |
+| [permission_approval/state.rs](../crates/core/plugins/agent-permissions-and-security/permission-approval/src/permission_approval/state.rs) | 纯状态机：规定 Once / Always / Reject / Cancel / Expire 如何改变请求状态；不读写存储。 |
+| [permission_approval/store.rs](../crates/core/plugins/agent-permissions-and-security/permission-approval/src/permission_approval/store.rs) | 默认内存存储工厂；通过 ApprovalStoreFactory 接口保留替换后端的入口。 |
+| [permission_approval/store/memory.rs](../crates/core/plugins/agent-permissions-and-security/permission-approval/src/permission_approval/store/memory.rs) | 内存状态核心：同一事务内判重和修改；管理请求、回复回执、等待者、授权效果、限额和保留回收。 |
+| [permission_approval/deadline.rs](../crates/core/plugins/agent-permissions-and-security/permission-approval/src/permission_approval/deadline.rs) | 只判断请求或未开始的授权效果是否到期；实际状态修改和回收在存储中。 |
+| [permission_approval/effects.rs](../crates/core/plugins/agent-permissions-and-security/permission-approval/src/permission_approval/effects.rs) | 领取已接受的 Always 效果，查找并调用处理器，保存真实结果；不执行原工具操作。 |
+| [permission_approval/check_permission_approval_plan.rs](../crates/core/plugins/agent-permissions-and-security/permission-approval/src/permission_approval/check_permission_approval_plan.rs) | 检查授权计划的 handler_id、plan_schema 是否与当前处理器一致；不修改或执行计划。 |
 
 ### Always 授权动作
 
 | 文件 | 作用 |
 |---|---|
-| [permission_approval_effects/mod.rs](../crates/core/plugins/agent-permissions-and-security/authorization-and-approval/src/permission_approval_effects/mod.rs) | 导出两个可选授权桥接，并检查计划中的会话范围、版本等共同字段。 |
-| [permission_approval_effects/rule_grant.rs](../crates/core/plugins/agent-permissions-and-security/authorization-and-approval/src/permission_approval_effects/rule_grant.rs) | RuleGrantEffect：按已确认计划添加 Allow 规则，重放使用原回执，避免恢复用户后来删除的授权。 |
-| [permission_approval_effects/mode_grant.rs](../crates/core/plugins/agent-permissions-and-security/authorization-and-approval/src/permission_approval_effects/mode_grant.rs) | SessionModeGrantEffect：按计划和会话版本切换模式，冲突时不覆盖用户的新选择。 |
+| [permission_approval_effects/mod.rs](../crates/core/plugins/agent-permissions-and-security/permission-approval/src/permission_approval_effects/mod.rs) | 导出两个可选授权桥接，并检查计划中的会话范围、版本等共同字段。 |
+| [permission_approval_effects/rule_grant.rs](../crates/core/plugins/agent-permissions-and-security/permission-approval/src/permission_approval_effects/rule_grant.rs) | RuleGrantEffect：按已确认计划添加 Allow 规则，重放使用原回执，避免恢复用户后来删除的授权。 |
+| [permission_approval_effects/mode_grant.rs](../crates/core/plugins/agent-permissions-and-security/permission-approval/src/permission_approval_effects/mode_grant.rs) | SessionModeGrantEffect：按计划和会话版本切换模式，冲突时不覆盖用户的新选择。 |
 
 ### 插件装配和对外导出
 
 | 文件 | 作用 |
 |---|---|
-| [Cargo.toml](../crates/core/plugins/agent-permissions-and-security/authorization-and-approval/Cargo.toml) | 本 crate 的依赖与 Cordis timer 等 feature 配置。 |
-| [src/lib.rs](../crates/core/plugins/agent-permissions-and-security/authorization-and-approval/src/lib.rs) | crate 对外导出两个新插件及业务类型；同时保留原有审批和 Gateway 导出。 |
-| [src/plugin.rs](../crates/core/plugins/agent-permissions-and-security/authorization-and-approval/src/plugin.rs) | 汇总新旧插件入口，不自动在产品启动链中启用新插件。 |
-| [src/plugin/permission_evaluate.rs](../crates/core/plugins/agent-permissions-and-security/authorization-and-approval/src/plugin/permission_evaluate.rs) | 权限插件装配入口：创建会话权限状态并发布服务；真实事件监听保留中文 TODO，当前不组装外部请求链路。 |
-| [src/plugin/permission_approval.rs](../crates/core/plugins/agent-permissions-and-security/authorization-and-approval/src/plugin/permission_approval.rs) | 审批插件装配入口：创建存储和审批处理对象，发布服务，声明定时维护、长期授权回调及关闭回调。 |
+| [Cargo.toml](../crates/core/plugins/agent-permissions-and-security/permission/Cargo.toml) | 权限插件的依赖：Cordis 插件 SDK、命令语法分析、配置和会话等契约。 |
+| [src/lib.rs](../crates/core/plugins/agent-permissions-and-security/permission/src/lib.rs) | 权限插件 crate 的导出：协议、权限判断、会话权限模式和插件入口。 |
+| [src/plugin.rs](../crates/core/plugins/agent-permissions-and-security/permission/src/plugin.rs) | 插件入口和工厂：按仓库约定提供 `Factory`，并导出权限插件的 Cordis 适配。 |
+| [src/plugin/permission_evaluate.rs](../crates/core/plugins/agent-permissions-and-security/permission/src/plugin/permission_evaluate.rs) | 权限插件装配入口：创建会话权限状态并发布服务；真实事件监听保留中文 TODO，当前不组装外部请求链路。 |
+| [src/plugin/permission_approval.rs](../crates/core/plugins/agent-permissions-and-security/permission-approval/src/plugin/permission_approval.rs) | 审批插件装配入口：创建存储和审批处理对象，发布服务，声明定时维护、长期授权回调及关闭回调。 |
 
-### 公共数据和业务接口：permission-approval-contracts
-
-| 文件 | 作用 |
-|---|---|
-| [lib.rs](../crates/core/contracts/permission-approval-contracts/src/lib.rs) | 导出权限、规则、Ask 公共模块 |
-| [permission/mod.rs](../crates/core/contracts/permission-approval-contracts/src/permission/mod.rs) | 权限领域入口 |
-| [permission/model.rs](../crates/core/contracts/permission-approval-contracts/src/permission/model.rs) | 内部调用资料 FrozenToolCall、scope、判断意见、三态结果和错误；真实事件字段映射标有 TODO。 |
-| [permission/permission_mode.rs](../crates/core/contracts/permission-approval-contracts/src/permission/permission_mode.rs) | PermissionMode 接口、模式标识/状态格式和 GetPermissionMode 查询接口；具体模式算法尚未填入。 |
-| [permission/policy.rs](../crates/core/contracts/permission-approval-contracts/src/permission/policy.rs) | PermissionPolicy / PolicySnapshot / GetPermissionCheckRules：定义可选检查项及本次固定数据的接口。 |
-| [permission/session_permission_mode.rs](../crates/core/contracts/permission-approval-contracts/src/permission/session_permission_mode.rs) | ManageSessionPermissionMode 接口，以及会话模式状态、版本和切换回执的数据类型。 |
-| [permission_rules/mod.rs](../crates/core/contracts/permission-approval-contracts/src/permission_rules/mod.rs) | 规则独立领域入口 |
-| [permission_rules/model.rs](../crates/core/contracts/permission-approval-contracts/src/permission_rules/model.rs) | 规则数据、批量变更、编译结果、整套规则版本和授权写入回执。 |
-| [permission_rules/ports.rs](../crates/core/contracts/permission-approval-contracts/src/permission_rules/ports.rs) | 规则管理、可替换存储、规则匹配及匹配器查询接口。 |
-| [permission_approval/mod.rs](../crates/core/contracts/permission-approval-contracts/src/permission_approval/mod.rs) | 通用审批领域入口 |
-| [permission_approval/model.rs](../crates/core/contracts/permission-approval-contracts/src/permission_approval/model.rs) | 创建询问的入参、请求所属的范围、操作关联、展示内容、请求状态、用户回复和回执。 |
-| [permission_approval/ports.rs](../crates/core/contracts/permission-approval-contracts/src/permission_approval/ports.rs) | ManagePermissionApproval、存储/观察接口、时钟、ID 源与通知出口。 |
-| [permission_approval/effects.rs](../crates/core/contracts/permission-approval-contracts/src/permission_approval/effects.rs) | Always 计划、实际授权结果、ApprovalEffectHandler 及处理器查询接口。 |
-
-### Cordis 服务适配：permission-approval-contracts 的 services 模块
+### 协议部分：两个插件各自的 `src/contracts` 模块
 
 | 文件 | 作用 |
 |---|---|
-| [lib.rs](../crates/core/contracts/permission-approval-contracts/src/lib.rs) | 导出权限、规则、Ask 的领域模块和 Cordis 服务 |
-| [permission/mod.rs](../crates/core/contracts/permission-approval-contracts/src/services/permission/mod.rs) | 权限 Service 入口 |
-| [permission/events.rs](../crates/core/contracts/permission-approval-contracts/src/services/permission/events.rs) | 本地候选 PermissionCheck 事件；当前没有监听注册，等待真实上游契约后替换或调整。 |
-| [permission/extensions.rs](../crates/core/contracts/permission-approval-contracts/src/services/permission/extensions.rs) | 模式/策略服务声明与 Cordis 接入 |
-| [permission/get_permission_mode.rs](../crates/core/contracts/permission-approval-contracts/src/services/permission/get_permission_mode.rs) | 通过 Cordis 查找可用权限模式，并把模式调用交给 Cordis 的服务引用处理。 |
-| [permission/get_permission_check_rules.rs](../crates/core/contracts/permission-approval-contracts/src/services/permission/get_permission_check_rules.rs) | 通过 Cordis 查询当前已接入的可选检查项；不读取某个会话的具体规则数据。 |
-| [permission/get_permission_rule_matcher.rs](../crates/core/contracts/permission-approval-contracts/src/services/permission/get_permission_rule_matcher.rs) | 通过 Cordis 按 matcher_id 查找规则匹配算法。 |
-| [permission/check_permission_extension_id.rs](../crates/core/contracts/permission-approval-contracts/src/services/permission/check_permission_extension_id.rs) | 拒绝空的或重复的业务 ID，避免无法确定该选择哪个实现；不管理插件生命周期。 |
-| [permission/session_permission_mode.rs](../crates/core/contracts/permission-approval-contracts/src/services/permission/session_permission_mode.rs) | SessionPermissionModeService：对外转发会话权限模式操作，内部使用同一个状态管理对象。 |
-| [permission_rules.rs](../crates/core/contracts/permission-approval-contracts/src/services/permission_rules.rs) | RuleManagementService：对外提供规则查询、更新、重新加载和授权写入。 |
-| [permission_approval/mod.rs](../crates/core/contracts/permission-approval-contracts/src/services/permission_approval/mod.rs) | 审批服务入口 |
-| [permission_approval/service.rs](../crates/core/contracts/permission-approval-contracts/src/services/permission_approval/service.rs) | PermissionApprovalService：外部创建询问、回复、查询、等待和取消的实际服务入口。 |
-| [permission_approval/get_permission_approval_handler.rs](../crates/core/contracts/permission-approval-contracts/src/services/permission_approval/get_permission_approval_handler.rs) | 声明 Always 处理器贡献，并通过 Cordis 按 handler_id 查找处理器。 |
-| [permission_approval/events.rs](../crates/core/contracts/permission-approval-contracts/src/services/permission_approval/mod.rs) | 请求已创建、决定已结束、授权效果已结束三类通知；通知不代替存储中的审批事实。 |
+| [lib.rs](../crates/core/plugins/agent-permissions-and-security/permission/src/contracts/mod.rs) | 导出权限、规则、Ask 公共模块 |
+| [permission/mod.rs](../crates/core/plugins/agent-permissions-and-security/permission/src/contracts/permission/mod.rs) | 权限领域入口 |
+| [permission/model.rs](../crates/core/plugins/agent-permissions-and-security/permission/src/contracts/permission/model.rs) | 内部调用资料 FrozenToolCall、scope、判断意见、三态结果和错误；真实事件字段映射标有 TODO。 |
+| [permission/permission_mode.rs](../crates/core/plugins/agent-permissions-and-security/permission/src/contracts/permission/permission_mode.rs) | PermissionMode 接口、模式标识/状态格式和 GetPermissionMode 查询接口；具体模式算法尚未填入。 |
+| [permission/policy.rs](../crates/core/plugins/agent-permissions-and-security/permission/src/contracts/permission/policy.rs) | PermissionPolicy / PolicySnapshot / GetPermissionCheckRules：定义可选检查项及本次固定数据的接口。 |
+| [permission/session_permission_mode.rs](../crates/core/plugins/agent-permissions-and-security/permission/src/contracts/permission/session_permission_mode.rs) | ManageSessionPermissionMode 接口，以及会话模式状态、版本和切换回执的数据类型。 |
+| [permission_rules/mod.rs](../crates/core/plugins/agent-permissions-and-security/permission/src/contracts/permission_rules/mod.rs) | 规则独立领域入口 |
+| [permission_rules/model.rs](../crates/core/plugins/agent-permissions-and-security/permission/src/contracts/permission_rules/model.rs) | 规则数据、批量变更、编译结果、整套规则版本和授权写入回执。 |
+| [permission_rules/ports.rs](../crates/core/plugins/agent-permissions-and-security/permission/src/contracts/permission_rules/ports.rs) | 规则管理、可替换存储、规则匹配及匹配器查询接口。 |
+| [permission_approval/mod.rs](../crates/core/plugins/agent-permissions-and-security/permission-approval/src/contracts/permission_approval/mod.rs) | 通用审批领域入口 |
+| [permission_approval/model.rs](../crates/core/plugins/agent-permissions-and-security/permission-approval/src/contracts/permission_approval/model.rs) | 创建询问的入参、请求所属的范围、操作关联、展示内容、请求状态、用户回复和回执。 |
+| [permission_approval/ports.rs](../crates/core/plugins/agent-permissions-and-security/permission-approval/src/contracts/permission_approval/ports.rs) | ManagePermissionApproval、存储/观察接口、时钟、ID 源与通知出口。 |
+| [permission_approval/effects.rs](../crates/core/plugins/agent-permissions-and-security/permission-approval/src/contracts/permission_approval/effects.rs) | Always 计划、实际授权结果、ApprovalEffectHandler 及处理器查询接口。 |
+
+### Cordis 服务适配：两个插件的 `src/contracts/services` 模块
+
+| 文件 | 作用 |
+|---|---|
+| [lib.rs](../crates/core/plugins/agent-permissions-and-security/permission/src/contracts/mod.rs) | 导出权限、规则、Ask 的领域模块和 Cordis 服务 |
+| [permission/mod.rs](../crates/core/plugins/agent-permissions-and-security/permission/src/contracts/services/permission/mod.rs) | 权限 Service 入口 |
+| [permission/events.rs](../crates/core/plugins/agent-permissions-and-security/permission/src/contracts/services/permission/events.rs) | 本地候选 PermissionCheck 事件；当前没有监听注册，等待真实上游契约后替换或调整。 |
+| [permission/extensions.rs](../crates/core/plugins/agent-permissions-and-security/permission/src/contracts/services/permission/extensions.rs) | 模式/策略服务声明与 Cordis 接入 |
+| [permission/get_permission_mode.rs](../crates/core/plugins/agent-permissions-and-security/permission/src/contracts/services/permission/get_permission_mode.rs) | 通过 Cordis 查找可用权限模式，并把模式调用交给 Cordis 的服务引用处理。 |
+| [permission/get_permission_check_rules.rs](../crates/core/plugins/agent-permissions-and-security/permission/src/contracts/services/permission/get_permission_check_rules.rs) | 通过 Cordis 查询当前已接入的可选检查项；不读取某个会话的具体规则数据。 |
+| [permission/get_permission_rule_matcher.rs](../crates/core/plugins/agent-permissions-and-security/permission/src/contracts/services/permission/get_permission_rule_matcher.rs) | 通过 Cordis 按 matcher_id 查找规则匹配算法。 |
+| [permission/check_permission_extension_id.rs](../crates/core/plugins/agent-permissions-and-security/permission/src/contracts/services/permission/check_permission_extension_id.rs) | 拒绝空的或重复的业务 ID，避免无法确定该选择哪个实现；不管理插件生命周期。 |
+| [permission/session_permission_mode.rs](../crates/core/plugins/agent-permissions-and-security/permission/src/contracts/services/permission/session_permission_mode.rs) | SessionPermissionModeService：对外转发会话权限模式操作，内部使用同一个状态管理对象。 |
+| [permission_rules.rs](../crates/core/plugins/agent-permissions-and-security/permission/src/contracts/services/permission_rules.rs) | RuleManagementService：对外提供规则查询、更新、重新加载和授权写入。 |
+| [permission_approval/mod.rs](../crates/core/plugins/agent-permissions-and-security/permission-approval/src/contracts/services/permission_approval/mod.rs) | 审批服务入口 |
+| [permission_approval/service.rs](../crates/core/plugins/agent-permissions-and-security/permission-approval/src/contracts/services/permission_approval/service.rs) | PermissionApprovalService：外部创建询问、回复、查询、等待和取消的实际服务入口。 |
+| [permission_approval/get_permission_approval_handler.rs](../crates/core/plugins/agent-permissions-and-security/permission-approval/src/contracts/services/permission_approval/get_permission_approval_handler.rs) | 声明 Always 处理器贡献，并通过 Cordis 按 handler_id 查找处理器。 |
+| [permission_approval/events.rs](../crates/core/plugins/agent-permissions-and-security/permission-approval/src/contracts/services/permission_approval/mod.rs) | 请求已创建、决定已结束、授权效果已结束三类通知；通知不代替存储中的审批事实。 |
 
 ### 测试与测试辅助
 
 | 文件 | 作用 |
 |---|---|
-| [tests/plugin.rs](../crates/core/plugins/agent-permissions-and-security/authorization-and-approval/tests/plugin.rs) | 插件集成测试入口；挂入新插件测试，同时保留既有 Gateway 回归。 |
-| [tests/plugin/permission_evaluate.rs](../crates/core/plugins/agent-permissions-and-security/authorization-and-approval/tests/plugin/permission_evaluate.rs) | 验证会话服务独立挂载、内部判断，以及插件不会误接管候选事件。 |
-| [tests/plugin/permission_approval.rs](../crates/core/plugins/agent-permissions-and-security/authorization-and-approval/tests/plugin/permission_approval.rs) | 验证审批独立挂载、空内存重建和关闭时处理 Pending 请求。 |
-| [tests/permission_evaluate.rs](../crates/core/plugins/agent-permissions-and-security/authorization-and-approval/tests/permission_evaluate.rs) | 验证无规则判断、可选检查组合、16 种意见合并、只返回 Ask 和必需检查项缺失。 |
-| [tests/permission_mode.rs](../crates/core/plugins/agent-permissions-and-security/authorization-and-approval/tests/permission_mode.rs) | 用测试模式验证动态接入、会话选择、版本冲突和模式状态格式兼容；不是六种模式的产品算法。 |
-| [tests/permission_rules.rs](../crates/core/plugins/agent-permissions-and-security/authorization-and-approval/tests/permission_rules.rs) | 验证规则增删改、整批提交、失败保留旧版本、固定规则数据和匹配算法扩展。 |
-| [tests/permission_approval_requests.rs](../crates/core/plugins/agent-permissions-and-security/authorization-and-approval/tests/permission_approval_requests.rs) | 验证创建、身份范围、回复重试、状态竞争、等待、取消、到期、限额及回收。 |
-| [tests/permission_approval_effects.rs](../crates/core/plugins/agent-permissions-and-security/authorization-and-approval/tests/permission_approval_effects.rs) | 验证 Always 生效/未生效/未知、断线、处理期限和两种真实授权桥接。 |
-| [tests/support/mod.rs](../crates/core/plugins/agent-permissions-and-security/authorization-and-approval/tests/support/mod.rs) | 本批测试支持模块入口 |
-| [tests/support/permission_evaluate.rs](../crates/core/plugins/agent-permissions-and-security/authorization-and-approval/tests/support/permission_evaluate.rs) | 测试模式、检查项及内部判断对象的组装示例；使用真实会话服务，不模拟已完成的上游接入。 |
-| [tests/support/permission_approval.rs](../crates/core/plugins/agent-permissions-and-security/authorization-and-approval/tests/support/permission_approval.rs) | 可控时钟、ID、长期授权结果和故障注入等测试辅助。 |
+| [tests/plugin.rs](../crates/core/plugins/agent-permissions-and-security/permission/tests/plugin.rs) | 插件集成测试入口；挂入新插件测试，同时保留既有 Gateway 回归。 |
+| [tests/plugin/permission_evaluate.rs](../crates/core/plugins/agent-permissions-and-security/permission/tests/plugin/permission_evaluate.rs) | 验证会话服务独立挂载、内部判断，以及插件不会误接管候选事件。 |
+| [tests/plugin/permission_approval.rs](../crates/core/plugins/agent-permissions-and-security/permission-approval/tests/plugin/permission_approval.rs) | 验证审批独立挂载、空内存重建和关闭时处理 Pending 请求。 |
+| [tests/permission_evaluate.rs](../crates/core/plugins/agent-permissions-and-security/permission-approval/tests/permission_evaluate.rs) | 验证无规则判断、可选检查组合、16 种意见合并、只返回 Ask 和必需检查项缺失。 |
+| [tests/permission_mode.rs](../crates/core/plugins/agent-permissions-and-security/permission/tests/permission_mode.rs) | 用测试模式验证动态接入、会话选择、版本冲突和模式状态格式兼容；不是六种模式的产品算法。 |
+| [tests/permission_rules.rs](../crates/core/plugins/agent-permissions-and-security/permission/tests/permission_rules.rs) | 验证规则增删改、整批提交、失败保留旧版本、固定规则数据和匹配算法扩展。 |
+| [tests/permission_approval_requests.rs](../crates/core/plugins/agent-permissions-and-security/permission-approval/tests/permission_approval_requests.rs) | 验证创建、身份范围、回复重试、状态竞争、等待、取消、到期、限额及回收。 |
+| [tests/permission_approval_effects.rs](../crates/core/plugins/agent-permissions-and-security/permission-approval/tests/permission_approval_effects.rs) | 验证 Always 生效/未生效/未知、断线、处理期限和两种真实授权桥接。 |
+| [tests/support/mod.rs](../crates/core/plugins/agent-permissions-and-security/permission/tests/support/mod.rs) | 本批测试支持模块入口 |
+| [tests/support/permission_evaluate.rs](../crates/core/plugins/agent-permissions-and-security/permission-approval/tests/support/permission_evaluate.rs) | 测试模式、检查项及内部判断对象的组装示例；使用真实会话服务，不模拟已完成的上游接入。 |
+| [tests/support/permission_approval.rs](../crates/core/plugins/agent-permissions-and-security/permission-approval/tests/support/permission_approval.rs) | 可控时钟、ID、长期授权结果和故障注入等测试辅助。 |
 
 ### 依赖和文档导航
 
@@ -428,7 +432,7 @@ create_permission_ask.rs 是内部实现，外部仍通过服务方法进入。�
 | 权限审批衔接 | 外部如何创建询问、确定请求所属的范围、关联原操作并提供 Always 计划。 |
 | 权限接入验收 | 使用真实上游契约验证字段映射、返回、错误及取消行为。 |
 
-候选事件位于 [permission/events.rs](../crates/core/contracts/permission-approval-contracts/src/services/permission/events.rs)，监听占位位于 [plugin/permission_evaluate.rs](../crates/core/plugins/agent-permissions-and-security/authorization-and-approval/src/plugin/permission_evaluate.rs)。测试只证明内部业务逻辑和独立服务可用，不证明真实上游事件已接通。
+候选事件位于 [permission/events.rs](../crates/core/plugins/agent-permissions-and-security/permission/src/contracts/services/permission/events.rs)，监听占位位于 [plugin/permission_evaluate.rs](../crates/core/plugins/agent-permissions-and-security/permission/src/plugin/permission_evaluate.rs)。测试只证明内部业务逻辑和独立服务可用，不证明真实上游事件已接通。
 
 ## 修改范围和保留内容
 

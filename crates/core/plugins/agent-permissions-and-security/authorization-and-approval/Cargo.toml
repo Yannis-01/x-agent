@@ -14,48 +14,15 @@
 
 [ "dependencies" ]
 
+[ "dependencies"."core-contracts" ]
+"workspace" = true
+
 [ "dependencies"."authorization-and-approval-contracts" ]
 "workspace" = true
 
 [ "dependencies"."tokio" ]
 "version" = "1"
-"features" = ["rt", "sync", "time", "macros"]
-
-[ "dependencies"."futures-util" ]
-"version" = "0.3"
-
-[ "dependencies"."serde_json" ]
-"version" = "1"
-
-[ "dependencies"."getrandom" ]
-"version" = "0.3"
-
-[ "dependencies"."tree-sitter" ]
-"version" = "0.27.2"
-
-[ "dependencies"."tree-sitter-bash" ]
-"version" = "0.25.1"
-
-[ "dependencies"."tree-sitter-powershell" ]
-"version" = "0.26.6"
-
-[ "dependencies"."configuration-and-feature-flags-contracts" ]
-"workspace" = true
-
-[ "dependencies"."context-management-contracts" ]
-"workspace" = true
-
-[ "dependencies"."core-contracts" ]
-"workspace" = true
-
-[ "dependencies"."model-access-contracts" ]
-"workspace" = true
-
-[ "dependencies"."tool-execution-contracts" ]
-"workspace" = true
-
-[ "dependencies"."permission-approval-contracts" ]
-"path" = "../../../contracts/permission-approval-contracts"
+"features" = ["rt", "sync"]
 
 [ "dependencies"."thiserror" ]
 "version" = "2"
@@ -64,9 +31,6 @@
 "workspace" = true
 
 [ "dev-dependencies" ]
-
-[ "dev-dependencies"."codeagent-plugin-configuration-and-feature-flags" ]
-"path" = "../../infrastructure/configuration-and-feature-flags"
 
 [ "dev-dependencies"."codeagent-plugin-security-checks" ]
 "path" = "../security-checks"

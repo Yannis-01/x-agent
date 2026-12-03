@@ -1,0 +1,287 @@
+//! 处理工具运行时的 tool.execute.ask：为一次被询问的工具调用创建审批请求、等待用户回复，
+//! 并把审批结果映射回工具运行时的询问结果。
+//!
+//! TODO(工具运行时接入)：工具模块的 ToolAskHandlerPlugin 和 ToolAskInput 还没有合并进本分支。
+//! 合并后由插件装配把 ToolAskInput 转换成这里的 ToolExecuteAskRequest，并通过 ToolAskHandlerPlugin 挂载本处理器。
+use crate::contracts::permission_approval::*;
+use codeagent_plugin_permission::contracts::permission::{DecisionVote, EvaluationScope};
+use serde_json::{Value, json};
+use std::{
+    future::Future,
+    hash::{Hash, Hasher},
+    pin::Pin,
+    sync::Arc,
+};
+
+/// 工具运行时发起询问时提供的、本处理器需要的资料。
+#[derive(Clone, Debug)]
+pub struct ToolExecuteAskRequest {
+    /// 发起调用的主体。
+    pub subject: String,
+    /// 工作区标识。
+    pub workspace: Option<String>,
+    /// 会话标识。
+    pub session: Option<String>,
+    /// 工具名。
+    pub tool_name: String,
+    /// 工具的输入参数。
+    pub arguments: Value,
+    /// 本次工具调用的标识。
+    pub call_id: String,
+    /// 需要询问的原因。
+    pub reasons: Vec<String>,
+    /// 发起请求的 Agent，子代理或团队成员发起时提供。
+    pub agent: Option<ToolExecuteAskAgent>,
+}
+
+/// 发起询问的 Agent 信息。
+#[derive(Clone, Debug, PartialEq)]
+pub struct ToolExecuteAskAgent {
+    /// Agent 标识，格式 `workerName@teamName`。
+    pub id: String,
+    /// Agent 显示名。
+    pub name: String,
+    /// Agent 显示颜色。
+    pub color: String,
+}
+
+/// 回给工具运行时的询问结果。
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ToolExecuteAskResolution {
+    /// 用户同意，本次调用可以执行。
+    Allow,
+    /// 用户拒绝。
+    Rejected {
+        /// 拒绝原因。
+        reason: String,
+    },
+    /// 请求被取消或已过期，本次调用不能执行。
+    Cancelled,
+    /// 审批服务不可用，无法得到结果。
+    Unavailable,
+}
+
+/// 同步的路由判断：接管这次询问，还是交给后面的处理方。
+pub enum ToolExecuteAskRoute {
+    /// 不接管，交给后面的处理方。
+    Next,
+    /// 接管这次询问；future 在工具运行时认领后才会执行。
+    Handle(Pin<Box<dyn Future<Output = ToolExecuteAskResolution> + Send + 'static>>),
+}
+
+impl std::fmt::Debug for ToolExecuteAskRoute {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Next => f.write_str("Next"),
+            Self::Handle(_) => f.write_str("Handle"),
+        }
+    }
+}
+
+/// 工具运行时询问的处理方：把询问转成审批插件的权限请求。
+pub struct HandleToolExecuteAsk {
+    approval: Arc<dyn ManagePermissionApproval>,
+}
+impl HandleToolExecuteAsk {
+    /// 使用审批插件的业务接口创建处理器。
+    pub fn new(approval: Arc<dyn ManagePermissionApproval>) -> Self {
+        Self { approval }
+    }
+
+    /// 同步判断是否接管。路由阶段不产生任何交互；没有会话标识时无法确定审批范围，交给后面的处理方。
+    pub fn route(&self, request: ToolExecuteAskRequest) -> ToolExecuteAskRoute {
+        if !request
+            .session
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+        {
+            return ToolExecuteAskRoute::Next;
+        }
+        if request.subject.trim().is_empty() || request.call_id.trim().is_empty() {
+            return ToolExecuteAskRoute::Next;
+        }
+        let approval = self.approval.clone();
+        ToolExecuteAskRoute::Handle(Box::pin(async move {
+            approval.handle_tool_execute_ask(request).await
+        }))
+    }
+}
+
+// 根据调用标识、工具名和参数计算绑定摘要，用于识别同一个操作的重复请求。
+fn binding_digest(request: &ToolExecuteAskRequest) -> [u8; 32] {
+    let mut digest = [0u8; 32];
+    let mut text = String::new();
+    text.push_str(&request.call_id);
+    text.push('\u{0}');
+    text.push_str(&request.tool_name);
+    text.push('\u{0}');
+    // 参数序列化失败时按空参数处理，不影响审批流程。
+    text.push_str(&request.arguments.to_string());
+    for (index, slot) in digest.iter_mut().enumerate() {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        (index as u64).hash(&mut hasher);
+        text.hash(&mut hasher);
+        *slot = u8::try_from(hasher.finish() % 256).unwrap_or(0);
+    }
+    digest
+}
+
+/// 工具询问默认的“始终允许”计划：把这次调用的允许规则写入项目本地配置（localSettings）。
+/// 写入失败时审批模块会把这次回复降级为“允许一次”。
+// TODO(始终允许的规则内容)：命令类工具按命令文本生成规则，其他工具按工具名生成；
+// 更精确的规则（例如按命令前缀）待确认后补充。
+fn always_allow_plan(request: &ToolExecuteAskRequest) -> AlwaysAuthorizationPlan {
+    let matcher = if matches!(request.tool_name.as_str(), "Bash" | "PowerShell") {
+        (
+            "command_content",
+            json!({ "tool": request.tool_name, "pattern": request.arguments.get("command").cloned().unwrap_or(Value::Null) }),
+        )
+    } else {
+        ("tool_name_equals", json!({ "name": request.tool_name }))
+    };
+    let raw = match &request.arguments.get("command") {
+        Some(command) if matches!(request.tool_name.as_str(), "Bash" | "PowerShell") => {
+            format!(
+                "{}({})",
+                request.tool_name,
+                command.as_str().unwrap_or_default()
+            )
+        }
+        _ => request.tool_name.clone(),
+    };
+    let rule = codeagent_plugin_permission::contracts::permission_rules::RuleSpec {
+        id: format!("LocalSettings/{raw}"),
+        matcher_id: matcher.0.into(),
+        behavior: DecisionVote::Allow,
+        parameters: matcher.1,
+        source: codeagent_plugin_permission::contracts::permission_rules::PermissionRuleSource::LocalSettings,
+    };
+    AlwaysAuthorizationPlan {
+        handler_id: "settings_rule_grant".into(),
+        plan_schema: "settings-rule-grant/v1".into(),
+        parameters: json!({
+            "scope": EvaluationScope {
+                subject: request.subject.clone(),
+                workspace: request.workspace.clone(),
+                session: request.session.clone().unwrap_or_default(),
+            },
+            // 写入配置不依赖内存规则的版本，这里固定为 0。
+            "expected_revision": 0,
+            "rules": [rule],
+            "source": "localSettings",
+        }),
+        authorization_summary: format!("始终允许执行工具 {}", request.tool_name),
+    }
+}
+
+fn presentation(request: &ToolExecuteAskRequest) -> AskPresentation {
+    let mut reasons = Vec::new();
+    let _ = reasons.try_reserve(request.reasons.len());
+    reasons.extend(request.reasons.iter().cloned());
+    AskPresentation {
+        title: format!("确认执行工具 {}", request.tool_name),
+        message: if reasons.is_empty() {
+            "这次操作需要你的确认。".into()
+        } else {
+            reasons.join("；")
+        },
+        details: json!({
+            "tool": request.tool_name,
+            "arguments": request.arguments,
+            "call_id": request.call_id,
+            "tool_call": { "callID": request.call_id },
+            "agent": request.agent.as_ref().map(|agent| {
+                json!({ "id": agent.id, "name": agent.name, "color": agent.color })
+            }),
+            "reasons": reasons,
+        }),
+    }
+}
+
+trait ResolveToolExecuteAsk: Send + Sync {
+    async fn handle_tool_execute_ask(
+        &self,
+        request: ToolExecuteAskRequest,
+    ) -> ToolExecuteAskResolution;
+}
+impl ResolveToolExecuteAsk for dyn ManagePermissionApproval {
+    // 创建审批请求并等待用户回复，再把审批结果映射为工具运行时的询问结果。
+    async fn handle_tool_execute_ask(
+        &self,
+        request: ToolExecuteAskRequest,
+    ) -> ToolExecuteAskResolution {
+        let scope = AskScope {
+            subject: request.subject.clone(),
+            workspace: request.workspace.clone(),
+            session: request.session.clone(),
+        };
+        let create = CreateAskRequest {
+            scope,
+            // 同一次工具调用的重复询问使用同一个键，不会重复创建审批请求。
+            idempotency_key: format!("tool.execute.ask:{}", request.call_id),
+            correlation: AskCorrelation {
+                category: "tool.execute".into(),
+                operation_id: request.call_id.clone(),
+                binding_digest: binding_digest(&request),
+            },
+            presentation: presentation(&request),
+            timeout: None,
+            always_plan: Some(always_allow_plan(&request)),
+        };
+        let Ok(receipt) = self.create_permission_ask(create).await else {
+            return ToolExecuteAskResolution::Unavailable;
+        };
+        let Ok(view) = self.wait_permission_approval(receipt.request.id).await else {
+            return ToolExecuteAskResolution::Unavailable;
+        };
+        match view.state {
+            AskState::Approved => ToolExecuteAskResolution::Allow,
+            AskState::Rejected => ToolExecuteAskResolution::Rejected {
+                reason: "用户拒绝了这次操作".into(),
+            },
+            AskState::Cancelled | AskState::Expired => ToolExecuteAskResolution::Cancelled,
+            AskState::Pending => ToolExecuteAskResolution::Unavailable,
+        }
+    }
+}
+
+/// 把工具运行时的询问事件转成处理器使用的请求，并等待用户回复。
+pub fn handle_tool_ask(
+    handler: &HandleToolExecuteAsk,
+    request: &tool_execution_contracts::services::tool_runtime::ToolAskRequest,
+) -> Pin<Box<dyn Future<Output = tool_execution_contracts::AskResolution> + Send>> {
+    let input = request.input();
+    let execution = input.execution();
+    let call = execution.call();
+    let origin = execution.origin();
+    let tool_request = ToolExecuteAskRequest {
+        subject: origin.subject_id().to_string(),
+        workspace: origin.workspace_id().map(|id| id.to_string()),
+        session: Some(execution.caller().session_id().to_string()),
+        tool_name: call.name.as_str().to_owned(),
+        arguments: call.arguments.clone(),
+        call_id: call.call_id.as_str().to_owned(),
+        reasons: input.reasons().to_vec(),
+        agent: None,
+    };
+    match handler.route(tool_request) {
+        ToolExecuteAskRoute::Handle(future) => Box::pin(async move {
+            match future.await {
+                ToolExecuteAskResolution::Allow => tool_execution_contracts::AskResolution::Allow,
+                ToolExecuteAskResolution::Rejected { reason } => {
+                    tool_execution_contracts::AskResolution::Rejected { reason }
+                }
+                ToolExecuteAskResolution::Cancelled => {
+                    tool_execution_contracts::AskResolution::Cancelled
+                }
+                ToolExecuteAskResolution::Unavailable => {
+                    tool_execution_contracts::AskResolution::Unavailable
+                }
+            }
+        }),
+        // 处理器不接管时，告诉工具运行时这次询问无法处理。
+        ToolExecuteAskRoute::Next => {
+            Box::pin(async { tool_execution_contracts::AskResolution::Unavailable })
+        }
+    }
+}
