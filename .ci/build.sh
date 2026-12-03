@@ -6,6 +6,7 @@ set -euo pipefail
 #
 # 本脚本仅供 Jenkins CI 沙箱环境调用，强依赖平台注入的 CI SDK 命令
 #（runWithLog / saveDist / saveLogs / saveReport）及预置的跨平台交叉编译工具链。
+# MR 构建 Windows x86_64 Release，其他事件构建三端 Release。两者都运行 BotGate。
 #
 # 开发者本地日常构建与检查，请直接使用以下命令（无需运行本脚本）：
 #   首次检出后，以及 OpenAPI 契约变更后，先生成 Rust SDK：
@@ -46,7 +47,11 @@ require_ci_env() {
         echo "✖ .ci/build.sh 仅限 CI 流水线沙箱环境使用（未检测到 CI=true）。本地开发请参考脚本顶部注释中的 cargo / bot-gate 命令。" >&2
         exit 1
     fi
-    for cmd in runWithLog saveDist saveLogs saveReport cargo rustc cargo-zigbuild cargo-xwin python3; do
+    local required=(runWithLog saveDist saveLogs saveReport cargo rustc cargo-xwin python3)
+    if [[ "${CI_EVENT:-}" != "merge_request" ]]; then
+        required+=(cargo-zigbuild)
+    fi
+    for cmd in "${required[@]}"; do
         if ! command -v "${cmd}" >/dev/null 2>&1; then
             missing+=("${cmd}")
         fi
@@ -129,28 +134,53 @@ read -r worker_rc < "$parallel_dir/gate.worker"
 
 cat "$parallel_dir/botgate-console.log"
 saveLogs "$parallel_dir/botgate-console.log" || true
+gate_warning=
 if (( worker_rc != 0 )) || ! read -r tools_rc gate_rc gate_dur < "$parallel_dir/gate.status"; then
-    saveReport <<EOF || true
-> ⚠️ BotGate 检查进程未正常完成（退出码 \`$worker_rc\`），详见 botgate-console.log。
-EOF
-    exit 0
+    gate_warning="BotGate 检查进程未正常完成（退出码 \`$worker_rc\`），详见 botgate-console.log。"
+    gate_rc=
+    gate_dur=
+elif (( tools_rc != 0 )); then
+    gate_warning="Gate 工具准备或配置校验失败（退出码 \`$tools_rc\`）"
+    if [[ "${CI_EVENT:-}" == "merge_request" ]]; then
+        gate_warning+="。"
+    else
+        gate_warning+="，本次仅保留构建结果。"
+    fi
+    gate_rc=
+    gate_dur=
 fi
-if (( tools_rc != 0 )); then
-    saveReport <<EOF || true
-> ⚠️ Gate 工具准备或配置校验失败（退出码 \`$tools_rc\`），本次仅保留构建结果。
-EOF
+if [[ -n "$gate_warning" && "${CI_EVENT:-}" != "merge_request" ]]; then
+    printf '> ⚠️ %s\n' "$gate_warning" | saveReport || true
     exit 0
 fi
 
 set +e
+report_dir="$GATE_OUT_DIR"
+if [[ "${CI_EVENT:-}" == "merge_request" && ! -f "$parallel_dir/gate.output-ready" ]]; then
+    # The worker may have failed before clearing the previous build's output.
+    report_dir="$parallel_dir/no-gate-output"
+fi
 # 按需将各类检查日志与原始报告直接存入平台日志目录（纯存储，不拼接链接）
 saveLogs \
-    "${GATE_OUT_DIR}/logs" \
-    "${GATE_OUT_DIR}/report.md" \
-    "${GATE_OUT_DIR}/report.json" \
-    "${GATE_OUT_DIR}/metric.json" \
-    "${GATE_OUT_DIR}/report.sarif.json" \
-    "${GATE_OUT_DIR}/junit.xml"
+    "$report_dir/logs" \
+    "$report_dir/report.md" \
+    "$report_dir/report.json" \
+    "$report_dir/metric.json" \
+    "$report_dir/report.sarif.json" \
+    "$report_dir/junit.xml"
+
+if [[ "${CI_EVENT:-}" == "merge_request" ]]; then
+    saveLogs "$report_dir/gate-scope.json" "$report_dir/gate-comparison.json" "$report_dir/metric-comparison.json" || true
+    mr_summary="$parallel_dir/mr-summary.md"
+    if ! python3 -B "$script_dir/mr_report.py" "$report_dir" "$gate_rc" "$gate_dur" "$gate_warning" > "$mr_summary"; then
+        printf '%s\n' '<!-- CI_REPORT_V2: summary_owns_counts=1 review_table=1 -->' '' \
+            '| 质量检查 | 报告生成失败 | 🔴 未能比较 | — | — |' '' \
+            '<details>' '<summary>质量检查 · 未能比较</summary>' '' \
+            '报告生成失败，详见归档中的检查日志。' '' '</details>' > "$mr_summary"
+    fi
+    saveReport < "$mr_summary" || cat "$mr_summary"
+    exit 0
+fi
 
 GATE_OUT_DIR="${GATE_OUT_DIR}" GATE_RC="${gate_rc}" GATE_DUR="${gate_dur}" BOT_GATE_VER="${BOT_GATE_VERSION}" BOT_METRIC_VER="${BOT_METRIC_VERSION}" python3 - <<'PY'
 import json

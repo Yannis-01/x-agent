@@ -13,14 +13,23 @@ pub(super) struct Decoder {
     started: bool,
     skip_lf: bool,
     has_data: bool,
-    error_event: bool,
+    event: Option<String>,
 }
 
 impl Decoder {
+    #[cfg(test)]
     pub(super) fn next<T>(
         &mut self,
         bytes: &mut Bytes,
         receive: impl FnOnce(&[u8], bool) -> Result<T, ErrorCategory>,
+    ) -> Result<Option<T>, ErrorCategory> {
+        self.next_named(bytes, |data, event| receive(data, event == Some("error")))
+    }
+
+    pub(super) fn next_named<T>(
+        &mut self,
+        bytes: &mut Bytes,
+        receive: impl FnOnce(&[u8], Option<&str>) -> Result<T, ErrorCategory>,
     ) -> Result<Option<T>, ErrorCategory> {
         for (index, &byte) in bytes.iter().enumerate() {
             if std::mem::take(&mut self.skip_lf) && byte == b'\n' {
@@ -30,10 +39,10 @@ impl Decoder {
                 self.skip_lf = byte == b'\r';
                 if self.finish_line()? {
                     bytes.advance(index + 1);
-                    let event = receive(&self.data, self.error_event);
+                    let event = receive(&self.data, self.event.as_deref());
                     self.data.clear();
                     self.has_data = false;
-                    self.error_event = false;
+                    self.event = None;
                     return event.map(Some);
                 }
             } else {
@@ -57,7 +66,11 @@ impl Decoder {
         };
         if line.is_empty() {
             self.line.clear();
-            return Ok(self.has_data || self.error_event);
+            let emit = self.has_data || self.event.as_deref() == Some("error");
+            if !emit {
+                self.event = None;
+            }
+            return Ok(emit);
         }
         let field_end = line
             .iter()
@@ -77,7 +90,7 @@ impl Decoder {
                 self.has_data = true;
                 self.data.extend_from_slice(value);
             }
-            b"event" => self.error_event = value == b"error",
+            b"event" => self.event = std::str::from_utf8(value).ok().map(str::to_owned),
             _ => {}
         }
         self.line.clear();

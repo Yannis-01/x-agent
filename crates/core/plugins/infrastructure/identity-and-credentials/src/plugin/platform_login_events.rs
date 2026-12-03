@@ -1,6 +1,6 @@
 //! Private request/reply endpoint for the trusted one-shot CLI.
 
-use super::platform_login_binding::PlatformLoginBinding;
+use super::{platform_login_binding::PlatformLoginBinding, platform_login_workflow};
 use cordis_plugin_sdk::{
     CallbackError, Context, DispatchMode, Event, EventNamespace, EventRouting, FiberId, Listener,
     PluginRunContext,
@@ -12,7 +12,7 @@ use identity_and_credentials_contracts::platform_login::{
     },
 };
 use identity_and_credentials_contracts::services::PlatformLoginService;
-use std::sync::Arc;
+use std::{future::Future, sync::Arc};
 use tokio::sync::watch;
 
 #[cfg(test)]
@@ -84,8 +84,8 @@ impl PlatformLoginCommandClient {
         &self,
         command: PlatformLoginCommand,
     ) -> Result<PlatformLoginCommandResult, LoginError> {
-        // Cordis starts Waterfall work eagerly. The sender stays with the
-        // waiter so an interrupted poll releases its provider lease.
+        // Cordis starts Waterfall work eagerly. Dropping the waiter notifies
+        // the workflow to cancel even if the progress receiver is still open.
         let (waiting, abandoned) = watch::channel(());
         let dispatch = self
             .context
@@ -134,7 +134,7 @@ struct CommandRequest {
 struct CommandRequestEvent;
 
 impl Event for CommandRequestEvent {
-    const NAME: &'static str = "codeagent.identity.platform_login.command.v1";
+    const NAME: &'static str = "codeagent.identity.platform_login.command.v2";
     type Args = CommandRequest;
     type Output = Result<PlatformLoginCommandResult, LoginError>;
 }
@@ -142,32 +142,44 @@ impl Event for CommandRequestEvent {
 async fn handle_request(
     service: &PlatformLoginService,
     caller: &LoginCaller,
-    CommandRequest {
-        command,
-        mut abandoned,
-    }: CommandRequest,
+    CommandRequest { command, abandoned }: CommandRequest,
 ) -> Result<PlatformLoginCommandResult, LoginError> {
+    use PlatformLoginCommand as Request;
+    use PlatformLoginCommandResult as Response;
+
     let scope = LoginScope::global();
-    let result = async {
-        use PlatformLoginCommand as Request;
-        use PlatformLoginCommandResult as Response;
-        match command {
-            Request::Begin => service.begin(caller, &scope).await.map(Response::Progress),
-            Request::Poll(attempt) => service
-                .poll(caller, &scope, &attempt)
-                .await
-                .map(Response::Progress),
-            Request::Cancel(attempt) => service
-                .cancel(caller, &scope, &attempt)
-                .await
-                .map(Response::Progress),
-            Request::Status => service.status(&scope).await.map(Response::Status),
-            Request::Logout => service.logout(&scope).await.map(Response::Logout),
-        }
-    };
+    match command {
+        Request::Login {
+            progress,
+            interrupted,
+        } => platform_login_workflow::run(
+            service,
+            caller,
+            &scope,
+            platform_login_workflow::LoginInteraction {
+                progress,
+                interrupted,
+                abandoned,
+            },
+        )
+        .await
+        .map(Response::Login),
+        Request::Status => while_waiting(abandoned, service.status(&scope))
+            .await
+            .map(Response::Status),
+        Request::Logout => while_waiting(abandoned, service.logout(&scope))
+            .await
+            .map(Response::Logout),
+    }
+}
+
+async fn while_waiting<T>(
+    mut abandoned: watch::Receiver<()>,
+    operation: impl Future<Output = Result<T, LoginError>>,
+) -> Result<T, LoginError> {
     tokio::select! {
         biased;
         _ = abandoned.changed() => Err(LoginError::ProviderUnavailable),
-        result = result => result,
+        result = operation => result,
     }
 }

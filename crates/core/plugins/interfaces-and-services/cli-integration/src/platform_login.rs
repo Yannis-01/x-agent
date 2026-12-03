@@ -10,10 +10,10 @@ use cmdline_contracts::{
 };
 use cordis_plugin_sdk::Context;
 use identity_and_credentials_contracts::platform_login::{
-    AttemptId, LoginError, LoginProgress, LoginTerminal, RemoteRevocation,
+    LoginError, LoginTerminal, RemoteRevocation,
     local_command::{
         PlatformLoginCommand as Request, PlatformLoginCommandEndpoint,
-        PlatformLoginCommandResult as Response,
+        PlatformLoginCommandResult as Response, PlatformLoginOutcome, PlatformLoginPrompt,
     },
 };
 use serde_json::json;
@@ -21,9 +21,8 @@ use std::{
     future::Future,
     io::{self, Write},
     path::PathBuf,
-    time::Duration,
 };
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 
 #[cfg(test)]
 #[path = "../tests/unit/platform_login.rs"]
@@ -32,8 +31,6 @@ mod tests;
 /// Usage for the product's top-level help.
 pub const USAGE: &str =
     "codeagent-core auth <login|status|logout> [--data-dir <path>] [--profile <yaml>]";
-
-const PROVIDER_CANCEL_GRACE: Duration = Duration::from_millis(750);
 
 /// Filesystem and provider requirements for one command invocation.
 pub struct LoginMountOptions {
@@ -164,7 +161,7 @@ async fn execute(
     interrupted: watch::Receiver<bool>,
 ) -> io::Result<CommandResult> {
     match command {
-        Command::Login => await_login(&login, interrupted).await,
+        Command::Login => render_login(&login, interrupted, write_pending).await,
         Command::Status => {
             let Response::Status(status) = login
                 .request(Request::Status)
@@ -216,146 +213,82 @@ async fn execute(
     }
 }
 
-async fn await_login(
+async fn render_login(
     login: &impl PlatformLoginCommandEndpoint,
-    mut interrupted: watch::Receiver<bool>,
+    interrupted: watch::Receiver<bool>,
+    render: impl FnOnce(&PlatformLoginPrompt) -> io::Result<()>,
 ) -> io::Result<CommandResult> {
-    let mut progress = begin_with_interrupt(
-        login_progress(login, Request::Begin),
-        |attempt| login_progress(login, Request::Cancel(attempt)),
-        &mut interrupted,
-    )
-    .await?;
-    let mut shown = false;
-    loop {
-        match progress {
-            LoginProgress::AwaitingUser {
-                attempt_id,
-                interaction,
-            } => {
-                if !shown {
-                    let result = write_pending(
-                        &interaction.verification_url,
-                        interaction.user_code.as_deref(),
-                    );
-                    if let Err(error) = result {
-                        let _ =
-                            resolve_interrupted(login_progress(login, Request::Cancel(attempt_id)))
-                                .await;
-                        return Err(error);
-                    }
-                    shown = true;
+    let (progress, mut prompts) = mpsc::channel(1);
+    let request = login.request(Request::Login {
+        progress,
+        interrupted,
+    });
+    tokio::pin!(request);
+    let mut render = Some(render);
+    let mut display_prompt = |prompt: PlatformLoginPrompt| -> io::Result<()> {
+        if let Some(render) = render.take() {
+            render(&prompt)?;
+            // A terminal response may already have ended the workflow.
+            let _ = prompt.displayed.send(());
+        }
+        Ok(())
+    };
+    let response = loop {
+        tokio::select! {
+            biased;
+            Some(prompt) = prompts.recv() => {
+                if let Err(error) = display_prompt(prompt) {
+                    prompts.close();
+                    // The provider settles cancellation before the mount is released.
+                    let _settled = request.await;
+                    return Err(error);
                 }
-                let poll = async {
-                    tokio::time::sleep(interaction.poll_interval.min(interaction.expires_in)).await;
-                    login_progress(login, Request::Poll(attempt_id))
-                        .await
-                        .map_err(io::Error::other)
-                };
-                progress = tokio::select! {
-                    biased;
-                    _ = wait_for_interrupt(&mut interrupted) => {
-                        resolve_interrupted(login_progress(login, Request::Cancel(attempt_id))).await?
-                    }
-                    result = poll => result?,
-                };
             }
-            LoginProgress::Authenticated(session) => {
-                let display = format!(
-                    "Signed in as {}",
-                    session.account.key.subject.escape_debug()
-                );
-                return Ok(CommandResult::new(
-                    json!({ "status": "authenticated", "session": session }),
-                    display,
-                ));
-            }
-            LoginProgress::Terminal(terminal) => {
-                let (status, kind) = match terminal {
-                    LoginTerminal::Denied => ("denied", io::ErrorKind::PermissionDenied),
-                    LoginTerminal::Expired => ("expired", io::ErrorKind::TimedOut),
-                    LoginTerminal::Cancelled => ("cancelled", io::ErrorKind::Interrupted),
-                };
-                return Err(io::Error::new(kind, format!("platform login {status}")));
+            response = &mut request => {
+                // The endpoint can queue its prompt and finish in the same poll.
+                if let Ok(prompt) = prompts.try_recv() {
+                    display_prompt(prompt)?;
+                }
+                break response;
             }
         }
-    }
-}
-
-async fn login_progress(
-    login: &impl PlatformLoginCommandEndpoint,
-    request: Request,
-) -> Result<LoginProgress, LoginError> {
-    match login.request(request).await? {
-        Response::Progress(progress) => Ok(progress),
-        _ => Err(LoginError::InvalidInput),
-    }
-}
-
-async fn wait_for_interrupt(interrupted: &mut watch::Receiver<bool>) {
-    let _ = interrupted.wait_for(|value| *value).await;
-}
-
-async fn begin_with_interrupt<F>(
-    begin: impl Future<Output = Result<LoginProgress, LoginError>>,
-    cancel: impl FnOnce(AttemptId) -> F,
-    interrupted: &mut watch::Receiver<bool>,
-) -> io::Result<LoginProgress>
-where
-    F: Future<Output = Result<LoginProgress, LoginError>>,
-{
-    if *interrupted.borrow() {
-        return Ok(LoginProgress::Terminal(LoginTerminal::Cancelled));
-    }
-    tokio::pin!(begin);
-    let completed = tokio::select! {
-        biased;
-        result = &mut begin => Some(result),
-        _ = wait_for_interrupt(interrupted) => None,
     };
-    let completed = match completed {
-        Some(result) if !*interrupted.borrow() => return result.map_err(io::Error::other),
-        other => other,
+    let Response::Login(outcome) = response.map_err(io::Error::other)? else {
+        return Err(io::Error::other(LoginError::InvalidInput));
     };
-    // A successful begin may already be committing a credential on the
-    // blocking worker. Keep its result during the existing signal grace.
-    let settle = async {
-        let progress = match completed {
-            Some(result) => result?,
-            None => begin.await?,
-        };
-        match progress {
-            LoginProgress::AwaitingUser { attempt_id, .. } => cancel(attempt_id).await,
-            known => Ok(known),
+    match outcome {
+        PlatformLoginOutcome::Authenticated(session) => {
+            let display = format!(
+                "Signed in as {}",
+                session.account.key.subject.escape_debug()
+            );
+            Ok(CommandResult::new(
+                json!({ "status": "authenticated", "session": session }),
+                display,
+            ))
         }
-    };
-    tokio::time::timeout(PROVIDER_CANCEL_GRACE, settle)
-        .await
-        .map_err(|_| interrupted_outcome_unknown())?
-        .map_err(io::Error::other)
-}
-
-async fn resolve_interrupted(
-    cancellation: impl Future<Output = Result<LoginProgress, LoginError>>,
-) -> io::Result<LoginProgress> {
-    match tokio::time::timeout(PROVIDER_CANCEL_GRACE, cancellation).await {
-        Ok(Ok(progress @ (LoginProgress::Authenticated(_) | LoginProgress::Terminal(_)))) => {
-            Ok(progress)
+        PlatformLoginOutcome::Terminal(terminal) => {
+            let (status, kind) = match terminal {
+                LoginTerminal::Denied => ("denied", io::ErrorKind::PermissionDenied),
+                LoginTerminal::Expired => ("expired", io::ErrorKind::TimedOut),
+                LoginTerminal::Cancelled => ("cancelled", io::ErrorKind::Interrupted),
+            };
+            Err(io::Error::new(kind, format!("platform login {status}")))
         }
-        _ => Err(interrupted_outcome_unknown()),
+        PlatformLoginOutcome::UnknownAfterInterrupt => Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "platform login outcome is unknown. Check auth status.",
+        )),
     }
 }
 
-fn interrupted_outcome_unknown() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::Interrupted,
-        "platform login outcome is unknown. Check auth status.",
-    )
-}
-
-fn write_pending(url: &str, code: Option<&str>) -> io::Result<()> {
+fn write_pending(prompt: &PlatformLoginPrompt) -> io::Result<()> {
     let mut output = io::stderr().lock();
-    let data = json!({ "status": "awaiting_user", "verification_url": url, "user_code": code });
+    let data = json!({
+        "status": "awaiting_user",
+        "verification_url": prompt.verification_url,
+        "user_code": prompt.user_code,
+    });
     serde_json::to_writer(&mut output, &data).map_err(io::Error::other)?;
     writeln!(output)?;
     output.flush()

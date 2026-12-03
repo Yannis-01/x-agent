@@ -10,6 +10,77 @@ const DEFAULT: &str = "test-default";
 const CACHED: &str = "cache-only-model";
 const MANUAL: &str = "test-manual";
 
+#[test]
+fn discovered_model_settings_apply_and_change_the_publication_snapshot() {
+    use crate::{CustomSettings, replace_provider_snapshots};
+    use std::collections::BTreeMap;
+
+    let directory = tempfile::tempdir().unwrap();
+    let cache = Arc::new(SqliteStore::open(directory.path().join("catalog.sqlite")).unwrap());
+    let declare = |context_window| {
+        let settings = json!({"enterprise":{"providers":{(PROVIDER):{
+            "apiBaseUrl":"https://127.0.0.1:1/v1","apiKey":"fixture","mainModel":DEFAULT,
+            "modelCapabilities":{(CACHED):{"contextWindow":context_window,"maxOutputTokens":64}}
+        }}}})
+        .to_string();
+        CustomSettings::parse(Some(settings.as_bytes()), None)
+            .unwrap()
+            .prepare_models(
+                |_, url, key| Ok(Arc::new(HttpsModelGateway::new(url, key)?)),
+                |_| unreachable!("fixture uses a plaintext key"),
+                false,
+                Some(cache.clone()),
+            )
+            .unwrap()
+            .unwrap()
+            .1
+    };
+
+    let original = declare(4096);
+    let discovered = original[0]
+        .discovery
+        .as_ref()
+        .unwrap()
+        .registration(&[CACHED.into()])
+        .unwrap();
+    let original_capabilities = discovered.adapters[CACHED].model_capabilities();
+    assert_eq!(original_capabilities.context_window, Some(4096));
+    assert_eq!(original_capabilities.max_output_tokens, Some(64));
+    assert_eq!(
+        discovered.adapters[DEFAULT]
+            .model_capabilities()
+            .context_window,
+        None
+    );
+
+    let mut published = replace_provider_snapshots(original, &BTreeMap::new()).unwrap();
+    published.get_mut(PROVIDER).unwrap().registration = discovered;
+    let unchanged = replace_provider_snapshots(declare(4096), &published).unwrap();
+    assert!(
+        unchanged[PROVIDER]
+            .registration
+            .adapters
+            .contains_key(CACHED)
+    );
+
+    let modified = declare(8192);
+    let updated = modified[0]
+        .discovery
+        .as_ref()
+        .unwrap()
+        .registration(&[CACHED.into()])
+        .unwrap();
+    let replacement = replace_provider_snapshots(modified, &published).unwrap();
+    assert!(!Arc::ptr_eq(
+        published[PROVIDER].discovery.as_ref().unwrap(),
+        replacement[PROVIDER].discovery.as_ref().unwrap(),
+    ));
+    assert_eq!(
+        updated.adapters[CACHED].model_capabilities().context_window,
+        Some(8192)
+    );
+}
+
 fn discovery(
     directory: &Path,
     base_url: &str,

@@ -15,6 +15,7 @@ mod login_provider;
 mod platform_login;
 mod platform_login_binding;
 mod platform_login_events;
+mod platform_login_workflow;
 
 pub use login_provider::{LoginProviderPlugin, LoginProviderPluginConfig, LoginProviderService};
 pub use platform_login::{

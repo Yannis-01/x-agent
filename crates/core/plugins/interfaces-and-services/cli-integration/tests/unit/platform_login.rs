@@ -1,142 +1,7 @@
 use super::*;
-use identity_and_credentials_contracts::platform_login::{
-    LoginSession, PlatformAccount, PlatformAccountKey,
-};
-use std::future::ready;
-
-fn completed_login() -> LoginProgress {
-    LoginProgress::Authenticated(LoginSession {
-        account: PlatformAccount {
-            key: PlatformAccountKey {
-                provider_id: "fixture".into(),
-                authority: "https://login.example.invalid".into(),
-                domain: "fixture-domain".into(),
-                subject: "committed-subject".into(),
-            },
-            display_name: None,
-            avatar_url: None,
-            email: None,
-        },
-        expires_at: 4_000_000_000,
-        login_version: 1,
-        credential_version: 1,
-    })
-}
-
-/// UT for interruption after a durable login wins.
-/// # Brief
-/// Observe the authenticated result returned by cancellation and retain it for CLI presentation.
-#[tokio::test]
-async fn ut_interrupt_preserves_the_completed_login() {
-    let result = resolve_interrupted(ready(Ok(completed_login())))
-        .await
-        .unwrap();
-    let LoginProgress::Authenticated(completed) = result else {
-        panic!("interrupted CLI discarded the completed login");
-    };
-    assert_eq!(completed.account.key.subject, "committed-subject");
-    assert_eq!(completed.login_version, 1);
-}
-
-/// UT for interruption while the initial authorization is committing independently.
-/// # Brief
-/// Interrupt after the blocking worker has started. Release its successful
-/// result and verify the CLI retains the committed account.
-#[tokio::test]
-async fn ut_begin_interrupt_preserves_the_result_of_an_in_flight_commit() {
-    let (signal, mut interrupted) = watch::channel(false);
-    let mut worker_started = interrupted.clone();
-    let (release, blocked) = std::sync::mpsc::channel();
-    let begin = async move {
-        tokio::task::spawn_blocking(move || {
-            signal.send_replace(true);
-            blocked.recv().unwrap();
-            Ok(completed_login())
-        })
-        .await
-        .unwrap()
-    };
-    let (result, ()) = tokio::join!(
-        begin_with_interrupt(
-            begin,
-            |_| async { panic!("no pending attempt to cancel") },
-            &mut interrupted
-        ),
-        async {
-            worker_started.wait_for(|flag| *flag).await.unwrap();
-            release.send(()).unwrap();
-        },
-    );
-    let LoginProgress::Authenticated(session) = result.unwrap() else {
-        panic!("completed initial login was discarded");
-    };
-    assert_eq!(session.account.key.subject, "committed-subject");
-}
-
-/// UT for cancellation before the initial authorization starts.
-/// # Brief
-/// Deliver the interruption before dispatch and verify the begin future is never polled.
-#[tokio::test]
-async fn ut_begin_interrupt_skips_an_unstarted_request() {
-    let (_signal, mut interrupted) = watch::channel(true);
-    let progress = begin_with_interrupt(
-        async { panic!("begin started after cancellation") },
-        |_| async { panic!("no pending attempt to cancel") },
-        &mut interrupted,
-    )
-    .await
-    .unwrap();
-    assert!(matches!(
-        progress,
-        LoginProgress::Terminal(LoginTerminal::Cancelled)
-    ));
-}
-
-/// UT for an unresolved initial operation after interruption.
-/// # Brief
-/// Leave the received operation pending and verify the CLI reports the
-/// uncertainty when the interruption budget expires.
-#[tokio::test]
-async fn ut_begin_interrupt_does_not_claim_an_unresolved_login_was_cancelled() {
-    let (signal, mut interrupted) = watch::channel(false);
-    let begin = async move {
-        signal.send_replace(true);
-        let result = std::future::pending().await;
-        drop(signal);
-        result
-    };
-    let result = begin_with_interrupt(
-        begin,
-        |_| async { panic!("no attempt was returned") },
-        &mut interrupted,
-    )
-    .await;
-    let Err(error) = result else {
-        panic!("unresolved operation was reported as a known outcome");
-    };
-    assert_eq!(error.kind(), io::ErrorKind::Interrupted);
-    assert_eq!(
-        error.to_string(),
-        "platform login outcome is unknown. Check auth status."
-    );
-}
-
-/// UT for an unresolved confirmation after interrupting a pending attempt.
-///
-/// # Brief
-/// Leave Cancel stalled so the CLI cannot distinguish a winning commit from a cancellation.
-#[tokio::test]
-async fn ut_cancel_interrupt_reports_an_unknown_outcome_after_the_grace() {
-    let answer = resolve_interrupted(std::future::pending()).await;
-    let Err(error) = answer else {
-        panic!("unconfirmed cancellation was reported as a known outcome");
-    };
-    assert_eq!(error.kind(), io::ErrorKind::Interrupted);
-    assert_eq!(
-        error.to_string(),
-        "platform login outcome is unknown. Check auth status."
-    );
-}
+use std::time::Duration;
+use tokio::sync::oneshot;
+use tokio::time::timeout;
 
 /// UT for the CLI command's ownership of a mounted login endpoint.
 ///
@@ -200,7 +65,7 @@ async fn ut_commands_close_the_mount_and_preserve_the_first_error() {
     impl PlatformLoginCommandEndpoint for Endpoint {
         async fn request(&self, command: Request) -> Result<Response, LoginError> {
             match command {
-                Request::Begin if !self.offline => Err(LoginError::ProviderUnavailable),
+                Request::Login { .. } if !self.offline => Err(LoginError::ProviderUnavailable),
                 Request::Status if self.offline => Ok(Response::Status(LoginStatus {
                     session: None,
                     provider_available: false,
@@ -230,4 +95,139 @@ async fn ut_commands_close_the_mount_and_preserve_the_first_error() {
         assert_eq!(error.0, expected);
     }
     assert_eq!(closes.load(Ordering::Relaxed), 2);
+}
+
+struct LoginEndpoint<F>(F);
+
+impl<F, Fut> PlatformLoginCommandEndpoint for LoginEndpoint<F>
+where
+    F: Fn(Request) -> Fut + Send + Sync,
+    Fut: Future<Output = Result<Response, LoginError>> + Send,
+{
+    async fn request(&self, command: Request) -> Result<Response, LoginError> {
+        (self.0)(command).await
+    }
+}
+
+fn prompt(code: &str) -> (PlatformLoginPrompt, oneshot::Receiver<()>) {
+    let (displayed, confirmation) = oneshot::channel();
+    (
+        PlatformLoginPrompt {
+            verification_url: "https://login.example.invalid".into(),
+            user_code: Some(code.into()),
+            displayed,
+        },
+        confirmation,
+    )
+}
+
+/// UT for a prompt queued in the same poll as the final login response.
+///
+/// # Brief
+/// Return immediately after sending the code and verify the CLI presents it before returning.
+#[tokio::test]
+async fn ut_renders_prompt_queued_with_the_terminal_response() {
+    let endpoint = LoginEndpoint(|command| async move {
+        let Request::Login { progress, .. } = command else {
+            panic!("expected login");
+        };
+        let (prompt, _confirmation) = prompt("ready");
+        progress.send(prompt).await.unwrap();
+        Ok(Response::Login(PlatformLoginOutcome::Terminal(
+            LoginTerminal::Denied,
+        )))
+    });
+    let (_signal, interrupted) = watch::channel(false);
+    let mut shown = None;
+    let error = render_login(&endpoint, interrupted, |prompt| {
+        shown.clone_from(&prompt.user_code);
+        Ok(())
+    })
+    .await
+    .unwrap_err();
+    assert_eq!(shown.as_deref(), Some("ready"));
+    assert_eq!(error.to_string(), "platform login denied");
+}
+
+/// UT for one login request carrying progress and the process interruption signal.
+///
+/// # Brief
+/// Wait for display confirmation, verify duplicate notifications get none, and
+/// observe the process interruption through that same login request.
+#[tokio::test]
+async fn ut_renders_only_the_first_prompt_and_forwards_the_interrupt() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let requests = AtomicUsize::new(0);
+    let endpoint = LoginEndpoint(|command| {
+        requests.fetch_add(1, Ordering::Relaxed);
+        async move {
+            let Request::Login {
+                progress,
+                mut interrupted,
+            } = command
+            else {
+                panic!("expected login");
+            };
+            let (first, displayed) = prompt("first");
+            progress.send(first).await.unwrap();
+            displayed
+                .await
+                .expect("the rendered prompt was not confirmed");
+            for code in ["second", "third"] {
+                let (duplicate, displayed) = prompt(code);
+                progress.send(duplicate).await.unwrap();
+                assert!(displayed.await.is_err(), "an unseen prompt was confirmed");
+            }
+            interrupted.wait_for(|flag| *flag).await.unwrap();
+            Ok(Response::Login(PlatformLoginOutcome::Terminal(
+                LoginTerminal::Cancelled,
+            )))
+        }
+    });
+    let (signal, interrupted) = watch::channel(false);
+    let mut shown = Vec::new();
+    let login = render_login(&endpoint, interrupted, |prompt| {
+        shown.push(prompt.user_code.as_ref().unwrap().clone());
+        signal.send_replace(true);
+        Ok(())
+    });
+    let error = timeout(Duration::from_secs(2), login)
+        .await
+        .expect("login did not drain progress and forward the interruption")
+        .unwrap_err();
+    assert_eq!(shown, ["first"]);
+    assert_eq!(requests.load(Ordering::Relaxed), 1);
+    assert_eq!(error.to_string(), "platform login cancelled");
+}
+
+/// UT for a failed prompt write during a pending login.
+///
+/// # Brief
+/// Observe the display confirmation and progress channel closing after a failed
+/// write. The CLI waits for the endpoint and returns the original output error.
+#[tokio::test]
+async fn ut_prompt_write_error_waits_for_the_endpoint_to_settle() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let settled = AtomicBool::new(false);
+    let endpoint = LoginEndpoint(|command| async {
+        let Request::Login { progress, .. } = command else {
+            panic!("expected login");
+        };
+        let (prompt, displayed) = prompt("pending");
+        progress.send(prompt).await.unwrap();
+        assert!(displayed.await.is_err(), "a failed write was confirmed");
+        progress.closed().await;
+        settled.store(true, Ordering::Relaxed);
+        Err(LoginError::ProviderUnavailable)
+    });
+    let (_signal, interrupted) = watch::channel(false);
+    let login = render_login(&endpoint, interrupted, |_| {
+        Err(io::ErrorKind::BrokenPipe.into())
+    });
+    let error = timeout(Duration::from_secs(2), login)
+        .await
+        .expect("the endpoint did not observe the progress receiver closing")
+        .unwrap_err();
+    assert!(settled.load(Ordering::Relaxed));
+    assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
 }

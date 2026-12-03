@@ -9,7 +9,9 @@ use identity_and_credentials_contracts::platform_login::{
     LoginProviderCapabilities, LoginProviderManifest, LoginProviderReadiness, LoginScope,
     LoginSecret, LoginTerminal, PlatformAccount, PlatformAccountKey, PlatformLoginStorageKey,
     ProviderBegin, ProviderPoll, RefreshReason, RemoteRevocation, VerifiedLogin,
-    local_command::{PlatformLoginCommand, PlatformLoginCommandResult},
+    local_command::{
+        PlatformLoginCommand, PlatformLoginCommandResult, PlatformLoginOutcome, PlatformLoginPrompt,
+    },
 };
 use identity_and_credentials_contracts::services::{
     AuthenticatedUserProfile, AuthenticatedUserProfilePublisher, LoginFuture, LoginProvider,
@@ -26,7 +28,10 @@ use std::{
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use tokio::sync::{Notify, watch};
+use tokio::sync::{Notify, mpsc, oneshot, watch};
+
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
+const PROVIDER_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
 struct Gate {
     entering: Notify,
@@ -54,13 +59,19 @@ enum Step {
     Pending,
 }
 
+enum PollStep {
+    Pending,
+    Held(&'static str, &'static str, Arc<Gate>),
+}
+
 struct FakeProvider {
     manifest: LoginProviderManifest,
     session_lifetime_seconds: u64,
     steps: Mutex<VecDeque<Step>>,
     refresh_gate: Option<Arc<Gate>>,
     refresh_candidate_expiry: Option<watch::Sender<Option<u64>>>,
-    poll_gate: Option<Arc<Gate>>,
+    polls: Mutex<VecDeque<PollStep>>,
+    cancelled: Option<mpsc::UnboundedSender<()>>,
     refresh_calls: Arc<AtomicUsize>,
     fail_revoke: bool,
 }
@@ -81,7 +92,8 @@ impl FakeProvider {
             session_lifetime_seconds: 600,
             refresh_gate: None,
             refresh_candidate_expiry: None,
-            poll_gate: None,
+            polls: Mutex::new(VecDeque::new()),
+            cancelled: None,
             refresh_calls: Arc::new(AtomicUsize::new(0)),
             fail_revoke: false,
         }
@@ -137,7 +149,7 @@ impl LoginProvider for FakeProvider {
                         verification_url: "https://example.test/verify".into(),
                         user_code: Some("TEST-123".into()),
                         expires_in: Duration::from_secs(300),
-                        poll_interval: Duration::from_secs(1),
+                        poll_interval: PROVIDER_POLL_INTERVAL,
                     },
                 }),
             }
@@ -146,20 +158,26 @@ impl LoginProvider for FakeProvider {
 
     fn poll<'a>(&'a self, _: &'a LoginSecret) -> LoginFuture<'a, ProviderPoll> {
         Box::pin(async {
-            if let Some(gate) = &self.poll_gate {
-                gate.wait().await;
-                return Ok(ProviderPoll::Authenticated(
-                    self.verified("stale-a", "domain-a"),
-                ));
+            let step = self.polls.lock().unwrap().pop_front();
+            match step.unwrap_or(PollStep::Pending) {
+                PollStep::Pending => Ok(ProviderPoll::Pending {
+                    retry_after: Duration::from_secs(1),
+                }),
+                PollStep::Held(subject, domain, gate) => {
+                    gate.wait().await;
+                    Ok(ProviderPoll::Authenticated(self.verified(subject, domain)))
+                }
             }
-            Ok(ProviderPoll::Pending {
-                retry_after: Duration::from_secs(1),
-            })
         })
     }
 
     fn cancel<'a>(&'a self, _: &'a LoginSecret) -> LoginFuture<'a, ()> {
-        Box::pin(async { Ok(()) })
+        Box::pin(async {
+            if let Some(cancelled) = &self.cancelled {
+                cancelled.send(()).unwrap();
+            }
+            Ok(())
+        })
     }
 
     fn refresh<'a>(&'a self, _: &'a LoginSecret) -> LoginFuture<'a, VerifiedLogin> {
@@ -203,6 +221,13 @@ struct Harness {
 
 impl Harness {
     async fn start(data_dir: &Path) -> Self {
+        Self::start_with_commands(data_dir, None).await
+    }
+
+    async fn start_with_commands(
+        data_dir: &Path,
+        commands: Option<PlatformLoginCommandBinding>,
+    ) -> Self {
         let runtime = Runtime::new(tokio::runtime::Handle::current());
         let root = runtime.context();
         let host = root.clone();
@@ -221,7 +246,8 @@ impl Harness {
                     lock,
                     Some(Arc::new(PlatformLoginStorageKey::new([6; 32]).unwrap())),
                     control.clone(),
-                ),
+                )
+                .with_commands(commands),
             )
             .await
             .unwrap();
@@ -284,6 +310,35 @@ fn data_dir() -> tempfile::TempDir {
 
 fn owner() -> LoginCaller {
     LoginCaller::new("original-caller").unwrap()
+}
+
+fn login_command() -> (
+    PlatformLoginCommand,
+    mpsc::Receiver<PlatformLoginPrompt>,
+    watch::Sender<bool>,
+) {
+    let (progress, prompts) = mpsc::channel(1);
+    let (interrupt, interrupted) = watch::channel(false);
+    (
+        PlatformLoginCommand::Login {
+            progress,
+            interrupted,
+        },
+        prompts,
+        interrupt,
+    )
+}
+
+async fn expect_login_prompt(
+    prompts: &mut mpsc::Receiver<PlatformLoginPrompt>,
+) -> oneshot::Sender<()> {
+    let prompt = tokio::time::timeout(COMMAND_TIMEOUT, prompts.recv())
+        .await
+        .unwrap()
+        .expect("the login request did not send an authorization prompt");
+    assert_eq!(prompt.verification_url, "https://example.test/verify");
+    assert_eq!(prompt.user_code.as_deref(), Some("TEST-123"));
+    prompt.displayed
 }
 
 async fn subject(service: &PlatformLoginService, scope: &LoginScope) -> Option<String> {
@@ -596,8 +651,9 @@ async fn sdv_same_event_client_observes_provider_replacement() {
                 .map_err(std::io::Error::other)
         }
     };
+    let (login, _prompts, _interrupt) = login_command();
     assert!(matches!(
-        client.request(Command::Begin).await,
+        client.request(login).await,
         Err(LoginError::ProviderUnavailable)
     ));
 
@@ -607,40 +663,49 @@ async fn sdv_same_event_client_observes_provider_replacement() {
         "https://a.example.test",
         [Step::Immediate("A", "domain-a"), Step::Pending],
     );
-    first.poll_gate = Some(gate.clone());
+    first
+        .polls
+        .get_mut()
+        .unwrap()
+        .push_back(PollStep::Held("stale-a", "domain-a", gate.clone()));
     control
         .change_provider(None, install(first, 1))
         .await
         .unwrap();
-    let Response::Progress(LoginProgress::Authenticated(first)) =
-        client.request(Command::Begin).await.unwrap()
+    let (login, _prompts, _interrupt) = login_command();
+    let Response::Login(PlatformLoginOutcome::Authenticated(first)) =
+        client.request(login).await.unwrap()
     else {
         panic!("the event client did not authenticate A");
     };
     assert_eq!(first.account.key.subject, "A");
 
-    let Response::Progress(LoginProgress::AwaitingUser {
-        attempt_id,
-        interaction,
-    }) = client.request(Command::Begin).await.unwrap()
-    else {
-        panic!("the event client did not receive A's second login attempt");
-    };
+    let (login, mut prompts, _interrupt) = login_command();
     let outgoing = {
         let client = client.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(interaction.poll_interval).await;
-            client.request(Command::Poll(attempt_id)).await
-        })
+        tokio::spawn(async move { client.request(login).await })
     };
-    tokio::time::timeout(Duration::from_secs(3), gate.entering.notified())
+    let displayed = expect_login_prompt(&mut prompts).await;
+    assert!(
+        tokio::time::timeout(
+            PROVIDER_POLL_INTERVAL + Duration::from_millis(250),
+            gate.entering.notified(),
+        )
+        .await
+        .is_err(),
+        "the provider was polled before the prompt was displayed"
+    );
+    assert!(!outgoing.is_finished());
+    displayed.send(()).unwrap();
+    tokio::time::timeout(COMMAND_TIMEOUT, gate.entering.notified())
         .await
         .unwrap();
-    let second = FakeProvider::new(
-        "fixture",
-        "https://b.example.test",
-        [Step::Immediate("B", "domain-b")],
-    );
+    let new_gate = Gate::new();
+    let mut second = FakeProvider::new("fixture", "https://b.example.test", [Step::Pending]);
+    second.polls.get_mut().unwrap().extend([
+        PollStep::Pending,
+        PollStep::Held("B", "domain-b", new_gate.clone()),
+    ]);
     control
         .change_provider(Some(1), install(second, 2))
         .await
@@ -650,16 +715,41 @@ async fn sdv_same_event_client_observes_provider_replacement() {
     };
     assert!(after_switch.provider_available);
     assert!(after_switch.session.is_none());
-    let Response::Progress(LoginProgress::Authenticated(second)) =
-        client.request(Command::Begin).await.unwrap()
+    let (login, mut prompts, _interrupt) = login_command();
+    let incoming = {
+        let client = client.clone();
+        tokio::spawn(async move { client.request(login).await })
+    };
+    expect_login_prompt(&mut prompts).await.send(()).unwrap();
+    tokio::time::timeout(COMMAND_TIMEOUT, new_gate.entering.notified())
+        .await
+        .unwrap();
+    assert!(!incoming.is_finished());
+    new_gate.release.notify_one();
+    let Response::Login(PlatformLoginOutcome::Authenticated(second)) =
+        tokio::time::timeout(COMMAND_TIMEOUT, incoming)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
     else {
         panic!("the same event client did not authenticate B");
     };
     assert_eq!(second.account.key.subject, "B");
     assert_ne!(first.account.key.authority, second.account.key.authority);
+    assert!(
+        tokio::time::timeout(COMMAND_TIMEOUT, prompts.recv())
+            .await
+            .unwrap()
+            .is_none(),
+        "the login sent a second prompt"
+    );
     gate.release.notify_one();
     assert!(matches!(
-        outgoing.await.unwrap(),
+        tokio::time::timeout(COMMAND_TIMEOUT, outgoing)
+            .await
+            .unwrap()
+            .unwrap(),
         Err(LoginError::StaleResult)
     ));
     let Response::Status(status) = client.request(Command::Status).await.unwrap() else {
@@ -668,6 +758,110 @@ async fn sdv_same_event_client_observes_provider_replacement() {
     assert_eq!(status.session, Some(second));
     assert!(slot.close().await.into_iter().all(|report| report.is_ok()));
     platform.dispose().await.unwrap();
+}
+
+/// A stopped request cancels authorization during display or polling without signing in.
+#[tokio::test]
+async fn sdv_event_login_cancels_on_interrupt_output_close_or_abandonment() {
+    enum Stop {
+        DisplayFailed,
+        Interrupt,
+        OutputClosed,
+        Abandoned,
+    }
+
+    let data = data_dir();
+    let binding = PlatformLoginCommandBinding::default();
+    let harness = Harness::start_with_commands(data.path(), Some(binding.clone())).await;
+    let client = Arc::new(binding.client(&harness.root).unwrap());
+    let gate = Gate::new();
+    let (cancelled, mut cancellations) = mpsc::unbounded_channel();
+    let mut provider = FakeProvider::new(
+        "fixture",
+        "https://example.test",
+        [Step::Pending, Step::Pending, Step::Pending, Step::Pending],
+    );
+    provider
+        .polls
+        .get_mut()
+        .unwrap()
+        .extend((0..3).map(|_| PollStep::Held("should-not-sign-in", "fixture", gate.clone())));
+    provider.cancelled = Some(cancelled);
+    let provider = harness.mount(provider, 1).await;
+
+    for stop in [
+        Stop::DisplayFailed,
+        Stop::Interrupt,
+        Stop::OutputClosed,
+        Stop::Abandoned,
+    ] {
+        let (login, mut prompts, interrupt) = login_command();
+        let request = {
+            let client = client.clone();
+            tokio::spawn(async move { client.request(login).await })
+        };
+        let displayed = expect_login_prompt(&mut prompts).await;
+        if matches!(stop, Stop::DisplayFailed) {
+            drop(displayed);
+        } else {
+            displayed.send(()).unwrap();
+            tokio::time::timeout(COMMAND_TIMEOUT, gate.entering.notified())
+                .await
+                .unwrap();
+        }
+        let settlement = match stop {
+            Stop::DisplayFailed => Some(request),
+            Stop::Interrupt => {
+                interrupt.send(true).unwrap();
+                Some(request)
+            }
+            Stop::OutputClosed => {
+                drop(prompts);
+                Some(request)
+            }
+            Stop::Abandoned => {
+                request.abort();
+                assert!(matches!(request.await, Err(error) if error.is_cancelled()));
+                None
+            }
+        };
+        if let Some(request) = settlement {
+            let outcome = tokio::time::timeout(COMMAND_TIMEOUT, request)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert!(matches!(
+                outcome,
+                PlatformLoginCommandResult::Login(PlatformLoginOutcome::Terminal(
+                    LoginTerminal::Cancelled
+                ))
+            ));
+        }
+        assert_eq!(
+            tokio::time::timeout(COMMAND_TIMEOUT, cancellations.recv())
+                .await
+                .unwrap(),
+            Some(())
+        );
+        assert!(matches!(
+            cancellations.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        let PlatformLoginCommandResult::Status(status) =
+            client.request(PlatformLoginCommand::Status).await.unwrap()
+        else {
+            panic!("the event client did not return status after cancellation");
+        };
+        assert!(status.session.is_none());
+    }
+
+    // The unreleased gate exposes any poll left holding the provider lease.
+    tokio::time::timeout(COMMAND_TIMEOUT, provider.dispose())
+        .await
+        .unwrap()
+        .unwrap();
+    harness.platform.dispose().await.unwrap();
 }
 
 /// SDV for a storage write failure followed by restart from the prior snapshot.

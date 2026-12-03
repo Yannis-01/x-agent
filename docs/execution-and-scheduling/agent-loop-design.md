@@ -1069,4 +1069,3 @@ Turn Continuation
 ~~~
 
 Context 超限时，当前 Turn 先由 Finalize 结算，Continuation Waterfall 消费该事实并返回 `ContinuationResult`。LoopEngine 根据 `is_continue` 决定是否启动下一 Turn，并记录 `continue_reason` 与 `source` 日志。Runtime 负责更高层的 AgentInstance、Follow-up、Abort 和 Session 关系管理。Steering 独立成模块，不进入 Loop 的上下文、队列、Phase 或生命周期协议。
-

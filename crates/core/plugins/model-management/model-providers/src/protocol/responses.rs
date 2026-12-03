@@ -84,10 +84,12 @@ pub(super) fn encode(
     let mut payload = json!({
         "model": model,
         "input": input,
-        "max_output_tokens": request.remaining_tokens,
         "stream": streaming,
         "store": false,
     });
+    if request.remaining_tokens != u64::MAX {
+        payload["max_output_tokens"] = request.remaining_tokens.into();
+    }
     if !instructions.is_empty() {
         payload["instructions"] = instructions.join("\n\n").into();
     }

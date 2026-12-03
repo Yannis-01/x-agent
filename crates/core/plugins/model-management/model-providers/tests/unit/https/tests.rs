@@ -246,7 +246,11 @@ async fn expired_call_returns_timeout_before_opening_a_connection() {
         "test".into(),
     );
     assert_eq!(
-        provider.complete(request, context).await.unwrap_err(),
+        provider
+            .complete(request, context)
+            .await
+            .unwrap_err()
+            .category,
         ErrorCategory::Timeout
     );
 }
@@ -302,6 +306,60 @@ async fn responses_gateway_preserves_api_prefix_and_selects_wire_format() {
         provider.provider_identity().config_digest,
         non_streaming.provider_identity().config_digest
     );
+}
+
+#[tokio::test]
+async fn gateway_uses_the_registered_codec_and_keeps_its_resolved_binding() {
+    let codecs = HttpsCodecRegistry::default();
+    let profile = "gateway-responses";
+    let base = "https://models.example.test/v1";
+    let missing = HttpsModelGateway::with_profile(base, "gateway-test", profile, &codecs);
+    assert!(matches!(missing, Err(err) if err.to_string() == "PROTOCOL_PROFILE_UNREGISTERED"));
+
+    let registration = codecs
+        .register_codec(profile, HttpsModelProtocol::OpenAiResponses)
+        .unwrap();
+    assert!(matches!(
+        codecs.register_codec(profile, HttpsModelProtocol::OpenAiChat),
+        Err(crate::HttpsCodecRegistrationError::DuplicateRoute)
+    ));
+    let gateway = HttpsModelGateway::with_profile(base, "gateway-test", profile, &codecs).unwrap();
+    drop(registration);
+    assert!(!codecs.contains(profile));
+
+    let provider = gateway.model("gateway/model".into()).unwrap();
+    assert_eq!(provider.protocol_profile(), Some(profile));
+    let messages = [KernelMessage::User("hello".into())];
+    let request = KernelModelRequest {
+        messages: &messages,
+        remaining_tokens: u64::MAX,
+        remaining_cost_micros: 0,
+    };
+    let wire_request = provider.request(&request, ResponseFormat::Json).unwrap();
+    assert_eq!(
+        wire_request.uri(),
+        "https://models.example.test/v1/responses"
+    );
+    let body = wire_request.into_body().collect().await.unwrap().to_bytes();
+    let body: Value = serde_json::from_slice(&body).unwrap();
+    assert!(body.get("input").is_some());
+    assert!(body.get("max_output_tokens").is_none());
+
+    let chat_provider = HttpsModelGateway::new(base, "gateway-test")
+        .unwrap()
+        .model("gateway/model".into())
+        .unwrap();
+    let wire_request = chat_provider
+        .request(&request, ResponseFormat::Json)
+        .unwrap();
+    assert_eq!(
+        wire_request.uri(),
+        "https://models.example.test/v1/chat/completions"
+    );
+    let body = wire_request.into_body().collect().await.unwrap().to_bytes();
+    let body: Value = serde_json::from_slice(&body).unwrap();
+    assert!(body.get("messages").is_some());
+    assert!(body.get("max_tokens").is_none());
 }
 
 #[tokio::test]
@@ -424,7 +482,7 @@ async fn responses_adapter_uses_real_http_parser_and_never_retries_transport_fai
     let public = failure.to_public_error();
     assert_eq!(public.status, Some(200));
     assert_eq!(public.code, "rate_limited");
-    let nonstream = KernelModelProvider::complete_measured(&embedded, request(), context())
+    let nonstream = KernelModelProvider::complete(&embedded, request(), context())
         .await
         .unwrap_err()
         .to_public_error();
@@ -439,6 +497,171 @@ async fn responses_adapter_uses_real_http_parser_and_never_retries_transport_fai
         ModelChunk::Finish(Ok(reply)),
     ] if matches!(&reply.action, core_contracts::ModelAction::Final(text) if text == "Hello") && reply.usage.output_tokens == 2));
     assert_eq!(calls.load(Ordering::SeqCst), 5);
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn native_codec_receives_https_frames_and_normalizes_failed_statuses() {
+    use model_access_contracts::inference as api;
+
+    struct FixtureCodec(api::ProtocolProfile);
+
+    impl api::ProtocolCodec for FixtureCodec {
+        fn profile(&self) -> &api::ProtocolProfile {
+            &self.0
+        }
+
+        fn protocol_features(&self) -> api::ProtocolFeatures {
+            api::ProtocolFeatures::default()
+        }
+
+        fn encode(
+            &self,
+            call: &api::AdapterCall,
+            context: &api::EncodeContext,
+        ) -> Result<api::EncodedRequest, api::CallFailure> {
+            assert!(
+                matches!(&call.messages[0].content, api::MessageContent::Text(text) if text == "hello")
+            );
+            let body = json!({ "target": context.model });
+            Ok(api::EncodedRequest {
+                method: api::HttpMethod::Post,
+                endpoint: api::Endpoint {
+                    path: "inference".into(),
+                    query: None,
+                },
+                headers: vec![("content-type".into(), "application/json".into())],
+                body: serde_json::to_vec(&body).unwrap(),
+                streaming: true,
+                applied: Vec::new(),
+                degraded: Vec::new(),
+                queue_eligible: false,
+            })
+        }
+
+        fn decode(
+            &self,
+            frames: api::FrameStream,
+            _: &api::DecodeContext,
+        ) -> api::AdapterChunkStream {
+            Box::pin(frames.frames.map(|frame| {
+                let frame = frame.ok().unwrap();
+                assert_eq!(frame.event.as_deref(), Some("answer"));
+                let text = String::from_utf8(frame.data).unwrap();
+                Ok(api::Chunk::Finish(Ok(api::ModelReply {
+                    content: vec![api::ContentBlock::Text {
+                        text,
+                        citations: None,
+                        cache_control: None,
+                    }],
+                    usage: api::ModelUsage {
+                        input_tokens: 1,
+                        output_tokens: 2,
+                        cached_input_tokens: 0,
+                        cost_micros: 0,
+                    },
+                    finish: api::StopReason::EndTurn,
+                })))
+            }))
+        }
+
+        fn normalize_error(&self, raw: api::RawUpstreamError) -> api::AttemptFailure {
+            assert_eq!(raw.status_code, Some(503));
+            assert_eq!(raw.body.as_deref(), Some(b"fixture failure".as_slice()));
+            api::AttemptFailure {
+                terminal: ErrorCategory::Validation.into(),
+                advice: api::RetryAdvice::default(),
+            }
+        }
+    }
+
+    use axum::{Router, response::IntoResponse, routing::post};
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let address = listener.local_addr().unwrap();
+    let router = Router::new().route(
+        "/api/v1/inference",
+        post(
+            |headers: HeaderMap, axum::Json(body): axum::Json<Value>| async move {
+                assert_eq!(headers[header::AUTHORIZATION], "Bearer gateway-test");
+                assert_eq!(headers[header::ACCEPT], EVENT_STREAM);
+                if body["target"] == "blocked" {
+                    return (StatusCode::SERVICE_UNAVAILABLE, "fixture failure").into_response();
+                }
+                (
+                    [(header::CONTENT_TYPE, EVENT_STREAM)],
+                    "event: answer\ndata: fixture output\n\n",
+                )
+                    .into_response()
+            },
+        ),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let profile = api::ProtocolProfile::named("fixture-native");
+    let codec: Arc<dyn api::ProtocolCodec> = Arc::new(FixtureCodec(profile.clone()));
+    let codecs = HttpsCodecRegistry::default();
+    let registration = codecs
+        .register_native(profile.clone(), codec.clone())
+        .unwrap();
+    assert!(matches!(
+        codecs.register_native(profile.clone(), codec),
+        Err(api::CoreError::DuplicateRoute)
+    ));
+
+    let mut gateway = HttpsModelGateway::with_profile(
+        "https://models.example.test/api/v1",
+        "gateway-test",
+        &profile.name,
+        &codecs,
+    )
+    .unwrap();
+    gateway.model_endpoint = format!("http://{address}/api/v1").parse().unwrap();
+    gateway.client = Client::builder(TokioExecutor::new())
+        .retry_canceled_requests(false)
+        .build(
+            HttpsConnectorBuilder::new()
+                .with_native_roots()
+                .unwrap()
+                .https_or_http()
+                .enable_http1()
+                .build(),
+        );
+    let messages = [KernelMessage::User("hello".into())];
+    for (model, succeeds) in [("allowed", true), ("blocked", false)] {
+        let provider = gateway.model(model.into()).unwrap();
+        let request = KernelModelRequest {
+            messages: &messages,
+            remaining_tokens: 40,
+            remaining_cost_micros: 0,
+        };
+        let mut context = CallContext::new(
+            "request".into(),
+            "trace".into(),
+            Instant::now() + Duration::from_secs(5),
+            "owner".into(),
+        );
+        context.set_model_route_check(|| true);
+        let chunks: Vec<_> = ModelAdapter::stream(&provider, request, context)
+            .collect()
+            .await;
+        if succeeds {
+            assert!(
+                matches!(chunks.as_slice(), [ModelChunk::Finish(Ok(reply))]
+                if matches!(&reply.action, core_contracts::ModelAction::Final(text) if text == "fixture output")),
+                "{chunks:?}"
+            );
+        } else {
+            assert!(
+                matches!(chunks.as_slice(), [ModelChunk::Finish(Err(failure))]
+                if failure.category == ErrorCategory::Validation && failure.upstream_status() == Some(503))
+            );
+        }
+    }
+    let provider = gateway.model("retired".into()).unwrap();
+    drop(registration);
+    assert!(!provider.is_active());
     server.abort();
     let _ = server.await;
 }

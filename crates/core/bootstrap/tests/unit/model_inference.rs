@@ -1,0 +1,263 @@
+use super::*;
+use core_contracts::{ModelAdapter, ModelChunkStream, ModelProviderInfo, ModelUsage};
+use model_access_contracts::inference::{AdapterMessage, CallMetadata, CallParams};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+#[tokio::test]
+async fn turn_keeps_kernel_message_order_and_settles_failed_usage_through_prepared_call() {
+    struct TurnFixture;
+
+    impl ModelAdapter for TurnFixture {
+        fn stream<'a>(
+            &'a self,
+            request: KernelModelRequest<'a>,
+            _: CallContext,
+        ) -> ModelChunkStream<'a> {
+            assert!(matches!(
+                request.messages,
+                [
+                    KernelMessage::System(_),
+                    KernelMessage::User(_),
+                    KernelMessage::System(_),
+                    KernelMessage::RetrievedContext(_),
+                    KernelMessage::ToolCall(_),
+                    KernelMessage::ToolResult {
+                        feedback: TextToolFeedback::Denied,
+                        ..
+                    }
+                ]
+            ));
+            assert_eq!(request.remaining_tokens, 11);
+            assert_eq!(request.remaining_cost_micros, 23);
+            Box::pin(futures_util::stream::iter([ModelChunk::Finish(Err(
+                ModelFailure::from_detail(ModelFailureDetail::ContextWindowExceeded).with_usage(
+                    Some(ModelUsage {
+                        input_tokens: 9,
+                        ..Default::default()
+                    }),
+                ),
+            ))]))
+        }
+    }
+
+    let model = ModelRef {
+        provider_id: "test".into(),
+        model_id: "model".into(),
+    };
+    let adapter: Arc<dyn ModelAdapter> = Arc::new(TurnFixture);
+    let catalog = LlmRuntime::new(
+        model.clone(),
+        vec![ModelProviderInfo {
+            id: model.provider_id.clone(),
+            name: "test".into(),
+            models: vec![model.model_id.clone()],
+            default_model: model.model_id.clone(),
+        }],
+        BTreeMap::from([(model.clone(), adapter)]),
+    );
+    let provider = catalog.resolve(&model).unwrap();
+    let request = KernelModelRequest {
+        messages: &[
+            KernelMessage::System("initial".into()),
+            KernelMessage::User("question".into()),
+            KernelMessage::System("later".into()),
+            KernelMessage::RetrievedContext("reference".into()),
+            KernelMessage::ToolCall(TextToolCall {
+                call_id: "tool".into(),
+                operation: core_contracts::TextOperation::Uppercase,
+                text: "input".into(),
+            }),
+            KernelMessage::ToolResult {
+                call_id: "tool".into(),
+                feedback: TextToolFeedback::Denied,
+            },
+        ],
+        remaining_tokens: 11,
+        remaining_cost_micros: 23,
+    };
+    let failure = TurnModelProvider(&provider)
+        .complete(request, runtime(&catalog).context)
+        .await
+        .unwrap_err();
+    assert_eq!(failure.public_code(), "context_window_exceeded");
+    assert_eq!(failure.usage.unwrap().input_tokens, 9);
+}
+
+struct FakeModel {
+    sends: Arc<AtomicUsize>,
+    modalities: Vec<Modality>,
+    profile: Option<&'static str>,
+}
+
+impl ModelAdapter for FakeModel {
+    fn protocol_profile(&self) -> Option<&str> {
+        self.profile
+    }
+
+    fn model_capabilities(&self) -> ModelCapabilities {
+        ModelCapabilities {
+            context_window: Some(128),
+            max_output_tokens: Some(32),
+            input_modalities: Some(self.modalities.clone()),
+            ..Default::default()
+        }
+    }
+
+    fn stream<'a>(
+        &'a self,
+        request: KernelModelRequest<'a>,
+        _: CallContext,
+    ) -> ModelChunkStream<'a> {
+        self.sends.fetch_add(1, Ordering::Relaxed);
+        assert_eq!(request.remaining_tokens, 32);
+        Box::pin(futures_util::stream::iter([ModelChunk::Finish(Ok(
+            core_contracts::ModelReply {
+                action: ModelAction::Final("answer".into()),
+                usage: ModelUsage::default(),
+            },
+        ))]))
+    }
+}
+
+fn fixture(modalities: Vec<Modality>) -> (LlmRuntime, ModelRef, Arc<AtomicUsize>) {
+    fixture_with_profile(modalities, None)
+}
+
+fn fixture_with_profile(
+    modalities: Vec<Modality>,
+    profile: Option<&'static str>,
+) -> (LlmRuntime, ModelRef, Arc<AtomicUsize>) {
+    let model = ModelRef {
+        provider_id: "test".into(),
+        model_id: "org/model".into(),
+    };
+    let sends = Arc::new(AtomicUsize::new(0));
+    let adapter: Arc<dyn ModelAdapter> = Arc::new(FakeModel {
+        sends: sends.clone(),
+        modalities,
+        profile,
+    });
+    let catalog = LlmRuntime::new(
+        model.clone(),
+        vec![ModelProviderInfo {
+            id: model.provider_id.clone(),
+            name: "test provider".into(),
+            models: vec![model.model_id.clone()],
+            default_model: model.model_id.clone(),
+        }],
+        BTreeMap::from([(model.clone(), adapter)]),
+    );
+    (catalog, model, sends)
+}
+
+#[tokio::test]
+async fn missing_codec_fails_preparation_and_prepare_signal_cancels_unsent_call() {
+    let (catalog, _, sends) =
+        fixture_with_profile(vec![Modality::Text], Some("missing-fixture-codec"));
+    let result = runtime(&catalog).prepare_call(None, None).await;
+    assert!(matches!(
+        result,
+        Err(CoreError::Unavailable {
+            code: PROTOCOL_PROFILE_UNREGISTERED
+        })
+    ));
+    assert_eq!(sends.load(Ordering::Relaxed), 0);
+
+    let (catalog, _, sends) = fixture(vec![Modality::Text]);
+    let signal = CancellationToken::new();
+    let prepared = runtime(&catalog)
+        .prepare_call(None, Some(signal.clone()))
+        .await
+        .unwrap();
+    signal.cancel();
+    let failure = prepared
+        .complete(call(1))
+        .await
+        .unwrap_err()
+        .into_kernel_failure();
+    assert_eq!(failure.category, ErrorCategory::Cancelled);
+    assert_eq!(sends.load(Ordering::Relaxed), 0);
+}
+
+fn runtime(catalog: &LlmRuntime) -> ScopedModelRuntime<'_> {
+    ScopedModelRuntime {
+        catalog,
+        selector: None,
+        routes: None,
+        context: CallContext::new(
+            "request".into(),
+            "trace".into(),
+            Instant::now() + Duration::from_secs(10),
+            "owner".into(),
+        ),
+    }
+}
+
+fn call(input_token_count: u64) -> AdapterCall {
+    let mut metadata = CallMetadata::default();
+    metadata.input_token_count = Some(input_token_count);
+    AdapterCall {
+        messages: vec![AdapterMessage {
+            role: Role::User,
+            content: MessageContent::Text("question".into()),
+        }],
+        system: vec![],
+        tools: vec![],
+        params: CallParams::default(),
+        metadata,
+        purpose: CallPurpose::Primary,
+        budget: None,
+        task_budget: None,
+        signal: CancellationToken::new(),
+    }
+}
+
+#[tokio::test]
+async fn window_and_preparation_do_not_send_then_dispatch_validates_the_actual_input() {
+    let (catalog, model, sends) = fixture(vec![Modality::Text]);
+    let runtime = runtime(&catalog);
+    let window = runtime.model_context_window(None).await.unwrap();
+    assert_eq!(window.model, model);
+    assert_eq!(window.context_window, 128);
+    let prepared = runtime.prepare_call(None, None).await.unwrap();
+    assert_eq!(sends.load(Ordering::Relaxed), 0);
+    let failure = prepared.complete(call(129)).await.unwrap_err();
+    assert_eq!(
+        failure.error_code.as_deref(),
+        Some("context_window_exceeded")
+    );
+    assert_eq!(sends.load(Ordering::Relaxed), 0);
+    let failure = prepared.complete(call(1)).await.unwrap_err();
+    assert_eq!(failure.error_code.as_deref(), Some("INVALID_PREPARED_CALL"));
+    let reply = runtime
+        .prepare_call(None, None)
+        .await
+        .unwrap()
+        .complete(call(1))
+        .await
+        .unwrap();
+    assert_eq!(reply.content, vec![text_block("answer".into())]);
+    assert_eq!(sends.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn known_output_overflow_and_unsupported_text_never_send() {
+    let (catalog, _, sends) = fixture(vec![Modality::Text]);
+    let prepared = runtime(&catalog).prepare_call(None, None).await.unwrap();
+    let failure = prepared.complete(call(100)).await.unwrap_err();
+    assert_eq!(
+        failure.error_code.as_deref(),
+        Some("output_limit_exceeds_window")
+    );
+    assert_eq!(sends.load(Ordering::Relaxed), 0);
+
+    let (catalog, _, sends) = fixture(vec![Modality::Image]);
+    let prepared = runtime(&catalog).prepare_call(None, None).await.unwrap();
+    let failure = prepared
+        .complete(call(1))
+        .await
+        .unwrap_err()
+        .into_kernel_failure();
+    assert_eq!(failure.category, ErrorCategory::Validation);
+    assert_eq!(sends.load(Ordering::Relaxed), 0);
+}

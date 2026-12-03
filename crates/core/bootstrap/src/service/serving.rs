@@ -30,7 +30,7 @@ use codeagent_plugin_model_custom::{
     CustomModelConfig, CustomModelPlugin, CustomModelPluginConfig, CustomModels, CustomSettings,
     ModelProtocol, ProviderSnapshot, replace_provider_snapshots,
 };
-use codeagent_plugin_model_providers::{HttpsModelGateway, HttpsModelProtocol};
+use codeagent_plugin_model_providers::{HttpsCodecRegistry, HttpsModelGateway};
 use codeagent_plugin_model_selection::{ModelSelectionPlugin, SelectionConfig};
 use core_contracts::{CustomModelCache, CustomModelGateway, ModelRef, ModelRouteScope};
 use model_access_contracts::services::{LlmRuntime, ScopedAdapterHandle};
@@ -58,11 +58,12 @@ pub(crate) fn prepare_settings_models(
         Vec<codeagent_plugin_model_custom::ProviderRegistration>,
     )>,
 > {
-    CustomSettings::parse(input, None)?.prepare_models(
+    CustomSettings::parse(input, None)?.prepare_models_with_profiles(
         connect_settings_gateway,
         settings_model_credentials::decrypt,
         true,
         cache,
+        settings_profile_available,
     )
 }
 
@@ -71,19 +72,16 @@ fn connect_settings_gateway(
     url: &str,
     key: &str,
 ) -> io::Result<Arc<dyn CustomModelGateway>> {
-    let protocol = match protocol {
-        ModelProtocol::OpenAiChat => HttpsModelProtocol::OpenAiChat,
-        ModelProtocol::OpenAiResponses => HttpsModelProtocol::OpenAiResponses,
-        ModelProtocol::Unregistered(_) => {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "model protocol is not registered",
-            ));
-        }
-    };
-    Ok(Arc::new(HttpsModelGateway::with_protocol(
-        url, key, protocol,
+    Ok(Arc::new(HttpsModelGateway::with_profile(
+        url,
+        key,
+        protocol.profile(),
+        HttpsCodecRegistry::builtins(),
     )?))
+}
+
+fn settings_profile_available(profile: &str) -> bool {
+    HttpsCodecRegistry::builtins().contains(profile)
 }
 
 fn read_optional_model_settings(
@@ -148,11 +146,12 @@ impl ProjectModelSnapshots {
             .chain(settings.legacy_providers.keys().cloned())
             .collect();
         let registrations = settings
-            .prepare_models(
+            .prepare_models_with_profiles(
                 connect_settings_gateway,
                 settings_model_credentials::decrypt,
                 false,
                 self.cache.clone(),
+                settings_profile_available,
             )?
             .map_or_else(Vec::new, |(_, providers)| providers);
         let empty = BTreeMap::new();

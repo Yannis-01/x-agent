@@ -38,6 +38,13 @@ impl SseTimers {
         }
     }
 
+    pub(crate) fn from_durations(first_content: Duration, read_idle: Duration) -> Self {
+        Self {
+            first_content: TokioInstant::now() + first_content,
+            read_idle,
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn from_intervals(first_content: Duration, read_idle: Duration) -> Self {
         Self {
@@ -48,9 +55,9 @@ impl SseTimers {
 }
 
 /// The codec decides which decoded events contain actual model content.
-pub(super) struct SseEvent<T> {
-    pub(super) value: Option<T>,
-    pub(super) has_content: bool,
+pub(crate) struct SseEvent<T> {
+    pub(crate) value: Option<T>,
+    pub(crate) has_content: bool,
 }
 
 #[derive(Deserialize)]
@@ -120,7 +127,7 @@ struct StreamingCompletion<'a, B> {
 }
 
 /// Protocol-independent SSE framing under the call's cancellation and deadline.
-pub(super) struct SseBody<B> {
+pub(crate) struct SseBody<B> {
     body: B,
     unread: Bytes,
     decoder: sse::Decoder,
@@ -134,7 +141,7 @@ where
     B: Body<Data = Bytes> + Unpin,
     B::Error: Into<Box<dyn Error + Send + Sync>>,
 {
-    pub(super) fn new(body: B, timers: SseTimers) -> Self {
+    pub(crate) fn new(body: B, timers: SseTimers) -> Self {
         Self {
             body,
             unread: Bytes::new(),
@@ -150,6 +157,17 @@ where
         context: &CallContext,
         mut receive: impl FnMut(&[u8], bool) -> Result<SseEvent<T>, ModelFailure>,
     ) -> Result<Option<T>, ModelFailure> {
+        self.next_named(context, |bytes, event| {
+            receive(bytes, event == Some("error"))
+        })
+        .await
+    }
+
+    pub(crate) async fn next_named<T>(
+        &mut self,
+        context: &CallContext,
+        mut receive: impl FnMut(&[u8], Option<&str>) -> Result<SseEvent<T>, ModelFailure>,
+    ) -> Result<Option<T>, ModelFailure> {
         loop {
             check_active(context)?;
             if self
@@ -160,9 +178,7 @@ where
             }
             let decoded = self
                 .decoder
-                .next(&mut self.unread, |bytes, error_event| {
-                    Ok(receive(bytes, error_event))
-                })
+                .next_named(&mut self.unread, |bytes, event| Ok(receive(bytes, event)))
                 .map_err(protocol_failure)?;
             if let Some(event) = decoded.transpose()? {
                 if event.has_content {

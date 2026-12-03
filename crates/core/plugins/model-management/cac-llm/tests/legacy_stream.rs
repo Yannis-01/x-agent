@@ -4,11 +4,11 @@ use codeagent_plugin_cac_llm::CacLlmPlugin;
 use cordis_plugin_sdk::{FiberHandle, PreparedPlugin, Runtime};
 use core_contracts::ModelRef;
 use core_contracts::{
-    CallContext, CallMetadata, ErrorCategory, KernelModelRequest, LegacyModelEvent,
-    LegacyModelEventSink, ModelAction, ModelAdapter, ModelAdapterIdentity, ModelChunk,
-    ModelChunkStream, ModelContentBlock, ModelFailure, ModelFailureDetail, ModelProviderInfo,
-    ModelReply, ModelStreamHeader, ModelUsage, TextOperation, TextProviderIdentity, TextToolCall,
-    TransientUpdate,
+    CallContext, CallMetadata, ErrorCategory, KernelModelProvider, KernelModelRequest,
+    LegacyModelEvent, LegacyModelEventSink, ModelAction, ModelAdapter, ModelAdapterIdentity,
+    ModelChunk, ModelChunkStream, ModelContentBlock, ModelFailure, ModelFailureDetail,
+    ModelProviderInfo, ModelReply, ModelStreamHeader, ModelUsage, TextOperation,
+    TextProviderIdentity, TextToolCall, TransientUpdate,
 };
 use futures_util::{StreamExt, stream};
 use model_access_contracts::services::{AdapterHandle, LlmRuntime};
@@ -262,9 +262,9 @@ fn context(sink: Option<Arc<dyn LegacyModelEventSink>>) -> CallContext {
 async fn text_stream_projects_one_assistant_before_its_stop() {
     let mounted = mount(Response::Text).await;
     let sink = Arc::new(RecordingSink::default());
-    let mut prepared = mounted.models.prepare_call(&mounted.model).unwrap();
+    let mut prepared = mounted.models.bind_model(&mounted.model).unwrap();
     let chunks: Vec<_> = prepared
-        .stream(request(), context(Some(sink.clone())))
+        .dispatch_chunks(request(), context(Some(sink.clone())))
         .unwrap()
         .collect()
         .await;
@@ -367,7 +367,7 @@ async fn complete_keeps_one_preview_for_each_delta_with_or_without_projection() 
         });
         let reply = mounted
             .models
-            .prepare_call(&mounted.model)
+            .resolve(&mounted.model)
             .unwrap()
             .complete(request(), call)
             .await
@@ -395,7 +395,7 @@ async fn interrupted_stream_cannot_project_a_successful_stop() {
     let sink = Arc::new(RecordingSink::default());
     let failure = mounted
         .models
-        .prepare_call(&mounted.model)
+        .resolve(&mounted.model)
         .unwrap()
         .complete(request(), context(Some(sink.clone())))
         .await
@@ -422,9 +422,9 @@ async fn interrupted_stream_cannot_project_a_successful_stop() {
 async fn interruption_before_content_only_projects_the_terminal_error() {
     let mounted = mount(Response::InterruptedBeforeContent).await;
     let sink = Arc::new(RecordingSink::default());
-    let mut prepared = mounted.models.prepare_call(&mounted.model).unwrap();
+    let mut prepared = mounted.models.bind_model(&mounted.model).unwrap();
     let mut chunks = prepared
-        .stream(request(), context(Some(sink.clone())))
+        .dispatch_chunks(request(), context(Some(sink.clone())))
         .unwrap();
     assert!(matches!(
         chunks.next().await,
@@ -469,7 +469,7 @@ async fn empty_success_flushes_one_terminal_batch_without_an_assistant_block() {
     let sink = Arc::new(RecordingSink::default());
     let reply = mounted
         .models
-        .prepare_call(&mounted.model)
+        .resolve(&mounted.model)
         .unwrap()
         .complete(request(), context(Some(sink.clone())))
         .await
@@ -501,8 +501,8 @@ async fn cancellation_after_internal_header_does_not_publish_a_message_start() {
     let sink = Arc::new(RecordingSink::default());
     let call = context(Some(sink.clone()));
     let cancellation = call.cancellation_token.clone();
-    let mut prepared = mounted.models.prepare_call(&mounted.model).unwrap();
-    let mut chunks = prepared.stream(request(), call).unwrap();
+    let mut prepared = mounted.models.bind_model(&mounted.model).unwrap();
+    let mut chunks = prepared.dispatch_chunks(request(), call).unwrap();
     assert!(matches!(
         chunks.next().await,
         Some(ModelChunk::BlockStart(_))
@@ -522,7 +522,7 @@ async fn tool_projection_uses_the_validated_tool_identity_and_parameters() {
     let sink = Arc::new(RecordingSink::default());
     let reply = mounted
         .models
-        .prepare_call(&mounted.model)
+        .resolve(&mounted.model)
         .unwrap()
         .complete(request(), context(Some(sink.clone())))
         .await
@@ -578,7 +578,7 @@ async fn terminal_only_reply_projects_one_assistant_and_one_stop() {
     let sink = Arc::new(RecordingSink::default());
     let reply = mounted
         .models
-        .prepare_call(&mounted.model)
+        .resolve(&mounted.model)
         .unwrap()
         .complete(request(), context(Some(sink.clone())))
         .await
@@ -631,7 +631,7 @@ async fn failing_block_publication_keeps_verified_terminal_usage() {
     let mounted = mount(Response::Text).await;
     let failure = mounted
         .models
-        .prepare_call(&mounted.model)
+        .resolve(&mounted.model)
         .unwrap()
         .complete(request(), context(Some(Arc::new(RejectCompletedBlock))))
         .await
@@ -647,7 +647,7 @@ async fn successful_delta_only_stream_completes_blocks_without_replaying_text() 
     let sink = Arc::new(RecordingSink::default());
     let reply = mounted
         .models
-        .prepare_call(&mounted.model)
+        .resolve(&mounted.model)
         .unwrap()
         .complete(request(), context(Some(sink.clone())))
         .await

@@ -14,13 +14,15 @@ def check_layout(root, members=None):
     baseline_count=30
     if ids.count("http_server") != 1:
         problems.append("Core requires one additional http_server plugin")
-    expected_count=baseline_count+1+len(MODEL_DESIGN_ADDITIONS)+len(STORAGE_DESIGN_ADDITIONS)
+    if ids.count("local_subprocess_executor") != 1:
+        problems.append("Core requires one additional local_subprocess_executor plugin")
+    expected_count=baseline_count+2+len(MODEL_DESIGN_ADDITIONS)+len(STORAGE_DESIGN_ADDITIONS)
     if ids.count("storage") != 1:
         problems.append("Core requires one additional storage plugin")
     if len(set(ids))!=len(ids):problems.append("Core requires unique logical plugin identities")
     if len(entries)!=expected_count or not (MODEL_DESIGN_ADDITIONS|STORAGE_DESIGN_ADDITIONS).issubset(ids):
         additions=", ".join(sorted(MODEL_DESIGN_ADDITIONS))
-        problems.append(f"Core requires {baseline_count} baseline logical identities plus http_server, storage and {additions}")
+        problems.append(f"Core requires {baseline_count} baseline logical identities plus http_server, storage, local_subprocess_executor and {additions}")
     if len({entry["domain"] for entry in entries})!=8:problems.append("SSOT requires eight L1 domains")
     expected={root/entry["directory"]:entry for entry in entries if entry["delivery"]!="reserved"}
     reserved=[entry for entry in entries if entry["delivery"]=="reserved"]
@@ -55,4 +57,4 @@ if __name__=="__main__":
     violations=check_layout(ROOT)
     for violation in violations:print(violation)
     if violations:raise SystemExit(1)
-    print("Core SSOT layout is valid: 35 logical IDs, 28 MVP crates, 7 explicitly reserved capabilities; cross-repository extraction remains separate.")
+    print("Core SSOT layout is valid: 36 logical IDs, 29 MVP crates, 7 explicitly reserved capabilities; cross-repository extraction remains separate.")

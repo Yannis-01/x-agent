@@ -24,7 +24,9 @@ use tool_execution_contracts::services::TextToolCatalog;
 
 mod protocol;
 mod transport;
-pub use protocol::HttpsModelProtocol;
+pub use protocol::{
+    HttpsCodecHandle, HttpsCodecRegistrationError, HttpsCodecRegistry, HttpsModelProtocol,
+};
 
 #[derive(Debug, Error, Eq, PartialEq)]
 pub enum ProviderConfigError {
@@ -254,16 +256,6 @@ impl KernelModelProvider for LoopbackModelProvider {
     }
 
     async fn complete(
-        &self,
-        request: KernelModelRequest<'_>,
-        context: CallContext,
-    ) -> Result<ModelReply, ErrorCategory> {
-        self.complete_measured(request, context)
-            .await
-            .map_err(|failure| failure.category)
-    }
-
-    async fn complete_measured(
         &self,
         request: KernelModelRequest<'_>,
         context: CallContext,

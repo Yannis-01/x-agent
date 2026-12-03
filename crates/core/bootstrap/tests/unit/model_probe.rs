@@ -9,8 +9,8 @@ use codeagent_plugin_model_custom::{
     CustomModelPlugin, CustomModelPluginConfig, CustomModels, CustomSettings,
 };
 use core_contracts::{
-    CustomModelGateway, ErrorCategory, ModelAdapter, ModelAdapterIdentity, ModelChunk,
-    ModelChunkStream, ModelListFuture, TextProviderIdentity,
+    CustomModelGateway, ErrorCategory, KernelMessage, KernelModelRequest, ModelAdapter,
+    ModelAdapterIdentity, ModelChunk, ModelChunkStream, ModelListFuture, TextProviderIdentity,
 };
 use model_access_contracts::services::LlmRuntime;
 use std::{
