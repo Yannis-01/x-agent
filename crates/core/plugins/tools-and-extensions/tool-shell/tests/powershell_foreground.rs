@@ -114,10 +114,39 @@ async fn powershell_missing_required_policy_is_unavailable() {
 
 #[cfg(not(windows))]
 #[tokio::test]
-async fn powershell_without_pwsh_is_unavailable_not_borrowed_from_bash() {
+async fn powershell_without_pwsh_is_unavailable_and_with_pwsh_it_runs() {
+    let Some(powershell) = shell_environment::programs()
+        .into_iter()
+        .find(|(kind, _)| *kind == ShellKind::PowerShell)
+    else {
+        let f = Fixture::configured(
+            ShellKind::PowerShell,
+            |_, _| {},
+            Some(PreToolDecision::Allow),
+        )
+        .await;
+        let invocation = invoke(
+            &f,
+            call(
+                POWERSHELL_TOOL_NAME,
+                serde_json::json!({"command": "Write-Output x"}),
+            ),
+        )
+        .await;
+        // The outcome is a materialized "unavailable" product, not a Bash result.
+        let output = result(&invocation);
+        assert_eq!(
+            output.structured.as_ref().unwrap()["status"],
+            "preflight_unavailable"
+        );
+        close(f).await;
+        return;
+    };
     let f = Fixture::configured(
         ShellKind::PowerShell,
-        |_, _| {},
+        |_, config| {
+            config.shell.powershell = Some(powershell.1);
+        },
         Some(PreToolDecision::Allow),
     )
     .await;
@@ -125,15 +154,12 @@ async fn powershell_without_pwsh_is_unavailable_not_borrowed_from_bash() {
         &f,
         call(
             POWERSHELL_TOOL_NAME,
-            serde_json::json!({"command": "Write-Output x"}),
+            serde_json::json!({"command": "Write-Output 'pwsh:'"}),
         ),
     )
     .await;
-    // The outcome is a materialized "unavailable" product, not a Bash result.
     let output = result(&invocation);
-    assert_eq!(
-        output.structured.as_ref().unwrap()["status"],
-        "preflight_unavailable"
-    );
+    assert!(!output.is_error, "{:?}", output.content);
+    assert_eq!(output.structured.as_ref().unwrap()["stdout"], "pwsh:");
     close(f).await;
 }

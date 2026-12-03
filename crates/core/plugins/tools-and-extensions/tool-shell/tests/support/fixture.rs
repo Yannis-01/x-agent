@@ -14,7 +14,7 @@ use codeagent_plugin_tool_shell::{
     ShellForegroundOptions, ShellForegroundPlugin,
 };
 use cordis_plugin_sdk::*;
-use core_contracts::CallContext;
+use core_contracts::{CallContext, CancellationToken};
 use observability_service_contracts::OperationRecorder;
 use std::{
     num::NonZeroUsize,
@@ -128,6 +128,19 @@ impl Fixture {
     /// Mount the tool so it requires a before policy that the host never installs.
     pub async fn missing_policy_for(kind: ShellKind) -> Self {
         Self::assemble(kind, |_, _| {}, None, true).await
+    }
+
+    /// Mount the tool with a smaller merged-output bound for truncation coverage.
+    pub async fn with_output_limit(kind: ShellKind, limit: usize) -> Self {
+        Self::assemble(
+            kind,
+            |options, _| {
+                options.output_limit_bytes = NonZeroUsize::new(limit).unwrap();
+            },
+            Some(PreToolDecision::Allow),
+            true,
+        )
+        .await
     }
 
     pub async fn configured(
@@ -283,6 +296,12 @@ fn access_policy(authority: &ToolAuthority, capability: &ToolCapability) -> Tool
 }
 
 pub fn call_context(f: &Fixture) -> ToolCallContext {
+    call_context_with_token(f, CancellationToken::new())
+}
+
+/// Builds a call context whose cancellation token stays with the test, so a
+/// caller-side cancellation can be issued after the process has started.
+pub fn call_context_with_token(f: &Fixture, token: CancellationToken) -> ToolCallContext {
     let mut request = CallContext::new(
         "request".into(),
         "trace".into(),
@@ -290,6 +309,7 @@ pub fn call_context(f: &Fixture) -> ToolCallContext {
         "subject".into(),
     );
     request.session_id = Some("session".into());
+    request.cancellation_token = token;
     ToolCallContext::new(request, f.access.clone()).unwrap()
 }
 

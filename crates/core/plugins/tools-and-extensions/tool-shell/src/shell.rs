@@ -298,6 +298,8 @@ fn decode_tail(bytes: &[u8], limit: usize) -> (String, bool) {
     if text.len() <= limit {
         return (text.into_owned(), false);
     }
+    // Keep the tail at or below the byte limit without splitting a character.
+    // When the limit is narrower than the last character, the tail is empty.
     let minimum = text.len() - limit;
     let start = text
         .char_indices()

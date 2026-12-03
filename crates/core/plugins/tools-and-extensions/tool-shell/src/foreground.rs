@@ -274,25 +274,23 @@ async fn execute(
     });
     tokio::pin!(result);
     let deadline = execution.prepared().context().request().deadline;
-    let outcome = loop {
-        tokio::select! {
-            biased;
-            returned=&mut result=>match returned {
-                Ok(outcome) => break outcome,
-                Err(ShellError::Unavailable) if kind == ShellKind::PowerShell => return Ok(ToolBodyOutput::Produced(ToolRawOutput::new(serde_json::to_value(Output {
-                    preflight_unavailable: true, exit_code: None, signal: None, stdout: String::new(), stderr: String::new(), truncated: false, timed_out: false, cancelled: false, command_name: None,
-                }).map_err(|_| ToolRuntimeError::Execution { detail: "unable to describe preflight result".into() })?))),
-                Err(error) => return Err(shell_error(error)),
-            },
-            _=generation.cancelled()=>{
-                stop.cancel();result.await.map_err(shell_error)?;return Err(ToolRuntimeError::Unavailable);
-            },
-            _=tokio::time::sleep_until(deadline.into())=>{
-                stop.cancel();result.await.map_err(shell_error)?;return Err(ToolRuntimeError::Timeout);
-            },
-            _=tokio::time::sleep(Duration::from_millis(2))=>if let Some(error)=stopped(&execution,generation) {
-                stop.cancel();result.await.map_err(shell_error)?;return Err(error);
-            },
+    let outcome = tokio::select! {
+        biased;
+        returned=&mut result=>match returned {
+            Ok(outcome) => outcome,
+            Err(ShellError::Unavailable) if kind == ShellKind::PowerShell => return Ok(ToolBodyOutput::Produced(ToolRawOutput::new(serde_json::to_value(Output {
+                preflight_unavailable: true, exit_code: None, signal: None, stdout: String::new(), stderr: String::new(), truncated: false, timed_out: false, cancelled: false, command_name: None,
+            }).map_err(|_| ToolRuntimeError::Execution { detail: "unable to describe preflight result".into() })?))),
+            Err(error) => return Err(shell_error(error)),
+        },
+        _=generation.cancelled()=>{
+            stop.cancel();result.await.map_err(shell_error)?;return Err(ToolRuntimeError::Unavailable);
+        },
+        _=tokio::time::sleep_until(deadline.into())=>{
+            stop.cancel();result.await.map_err(shell_error)?;return Err(ToolRuntimeError::Timeout);
+        },
+        _=execution.prepared().context().request().cancellation_token.cancelled()=>{
+            stop.cancel();result.await.map_err(shell_error)?;return Err(ToolRuntimeError::Cancelled);
         }
     };
     let output = Output {
