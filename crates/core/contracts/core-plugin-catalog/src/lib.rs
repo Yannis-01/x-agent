@@ -282,6 +282,41 @@ pub const BUILTIN_PLUGINS: &[LogicalPluginDescriptor] = &[
         crate_name: Some("codeagent_plugin_cli_permission_commands"),
         delivered: true,
     },
+    LogicalPluginDescriptor {
+        plugin_id: "tool_runtime",
+        domain: "tools-and-extensions",
+        directory: "crates/core/plugins/tools-and-extensions/tool-runtime",
+        crate_name: Some("codeagent_plugin_tool_runtime"),
+        delivered: true,
+    },
+    LogicalPluginDescriptor {
+        plugin_id: "tool_fs",
+        domain: "tools-and-extensions",
+        directory: "crates/core/plugins/tools-and-extensions/tool-fs",
+        crate_name: Some("codeagent_plugin_tool_fs"),
+        delivered: true,
+    },
+    LogicalPluginDescriptor {
+        plugin_id: "tool_fs_search",
+        domain: "tools-and-extensions",
+        directory: "crates/core/plugins/tools-and-extensions/tool-fs-search",
+        crate_name: Some("codeagent_plugin_tool_fs_search"),
+        delivered: true,
+    },
+    LogicalPluginDescriptor {
+        plugin_id: "tool_shell",
+        domain: "tools-and-extensions",
+        directory: "crates/core/plugins/tools-and-extensions/tool-shell",
+        crate_name: Some("codeagent_plugin_tool_shell"),
+        delivered: true,
+    },
+    LogicalPluginDescriptor {
+        plugin_id: "tool_ask_user",
+        domain: "tools-and-extensions",
+        directory: "crates/core/plugins/tools-and-extensions/tool-ask-user",
+        crate_name: Some("codeagent_plugin_tool_ask_user"),
+        delivered: true,
+    },
 ];
 /// Reserved identities only: no provider is mounted and no request schema is advertised as stable.
 pub const RESERVED_PORTS: &[ReservedPortContract] = &[
@@ -321,3 +356,22 @@ pub const RESERVED_PORTS: &[ReservedPortContract] = &[
         draft_version: 0,
     },
 ];
+/// Resolve a logical plugin by its stable ID; the lookup is const-folded by rustc.
+pub const fn find(plugin_id: &str) -> Option<&'static LogicalPluginDescriptor> {
+    let mut index = 0;
+    while index < BUILTIN_PLUGINS.len() {
+        let candidate = BUILTIN_PLUGINS[index].plugin_id.as_bytes();
+        let wanted = plugin_id.as_bytes();
+        let mut matched = candidate.len() == wanted.len();
+        let mut byte = 0;
+        while matched && byte < wanted.len() {
+            matched = candidate[byte] == wanted[byte];
+            byte += 1;
+        }
+        if matched {
+            return Some(&BUILTIN_PLUGINS[index]);
+        }
+        index += 1;
+    }
+    None
+}
