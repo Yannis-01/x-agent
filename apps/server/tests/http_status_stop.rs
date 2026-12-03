@@ -66,7 +66,7 @@ async fn status_observes_live_fibers_and_persisted_global_work_without_private_f
     assert_eq!(
         observation["cordis"],
         serde_json::json!({
-            "active_fibers": 46, "pending_fibers": 0, "transitioning_fibers": 0, "unavailable_fibers": 0
+            "active_fibers": 47, "pending_fibers": 0, "transitioning_fibers": 0, "unavailable_fibers": 0
         })
     );
     assert_eq!(
