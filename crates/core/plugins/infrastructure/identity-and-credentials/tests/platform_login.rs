@@ -1,7 +1,7 @@
 use codeagent_plugin_identity_and_credentials::{
     Factory, LoginProviderLease, LoginProviderPlugin, LoginProviderPluginConfig,
-    PlatformLoginCommand, PlatformLoginCommandBinding, PlatformLoginCommandResult,
-    PlatformLoginControl, PlatformLoginPlugin, PlatformLoginPluginConfig,
+    LoginProviderService, PlatformLoginCommandBinding, PlatformLoginControl, PlatformLoginPlugin,
+    PlatformLoginPluginConfig,
 };
 use cordis_plugin_sdk::{Context, FiberHandle, FiberState, Runtime, sdk::ServiceSlot};
 use identity_and_credentials_contracts::platform_login::{
@@ -9,10 +9,11 @@ use identity_and_credentials_contracts::platform_login::{
     LoginProviderCapabilities, LoginProviderManifest, LoginProviderReadiness, LoginScope,
     LoginSecret, LoginTerminal, PlatformAccount, PlatformAccountKey, PlatformLoginStorageKey,
     ProviderBegin, ProviderPoll, RefreshReason, RemoteRevocation, VerifiedLogin,
+    local_command::{PlatformLoginCommand, PlatformLoginCommandResult},
 };
 use identity_and_credentials_contracts::services::{
     AuthenticatedUserProfile, AuthenticatedUserProfilePublisher, LoginFuture, LoginProvider,
-    LoginProviderService, PlatformAccountView, PlatformLoginService,
+    PlatformAccountView, PlatformLoginService,
 };
 use std::{
     collections::VecDeque,

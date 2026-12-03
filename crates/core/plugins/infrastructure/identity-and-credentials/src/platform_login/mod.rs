@@ -4,6 +4,7 @@ mod attempts;
 mod refresh;
 mod store;
 
+use crate::LoginProviderService;
 use attempts::{AttemptBinding, Attempts, PollClaim};
 use configuration_and_feature_flags_contracts::config::{PlatformLoginMode, PlatformLoginProfile};
 use cordis_plugin_sdk::{GenerationCancellation, ServiceLease};
@@ -14,8 +15,8 @@ use identity_and_credentials_contracts::platform_login::{
     VerifiedLogin,
 };
 use identity_and_credentials_contracts::services::{
-    LoginFuture, LoginProviderService, PlatformAccountSnapshot, PlatformAccountView,
-    PlatformLoginBackend, PlatformLoginService,
+    LoginFuture, PlatformAccountSnapshot, PlatformAccountView, PlatformLoginBackend,
+    PlatformLoginService,
 };
 use std::{
     collections::BTreeMap,

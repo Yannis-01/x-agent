@@ -24,9 +24,9 @@ mod plugin;
 
 pub use plugin::{DeviceCredentialsPlugin, PublishAuthenticatedUserProfilePlugin};
 pub use plugin::{
-    LoginProviderLease, LoginProviderPlugin, LoginProviderPluginConfig, PlatformLoginCommand,
-    PlatformLoginCommandBinding, PlatformLoginCommandClient, PlatformLoginCommandResult,
-    PlatformLoginControl, PlatformLoginExtension, PlatformLoginPlugin, PlatformLoginPluginConfig,
+    LoginProviderLease, LoginProviderPlugin, LoginProviderPluginConfig, LoginProviderService,
+    PlatformLoginCommandBinding, PlatformLoginCommandClient, PlatformLoginControl,
+    PlatformLoginExtension, PlatformLoginPlugin, PlatformLoginPluginConfig,
 };
 
 const SECRET_BYTES: usize = 32;

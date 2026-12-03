@@ -4,10 +4,38 @@ use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, Service};
 use identity_and_credentials_contracts::platform_login::{
     LOGIN_PROVIDER_API_MAJOR, LoginProviderReadiness,
 };
-use identity_and_credentials_contracts::services::{
-    LoginProvider, LoginProviderService, PlatformLoginService,
-};
+use identity_and_credentials_contracts::services::{LoginProvider, PlatformLoginService};
 use std::{sync::Arc, time::Duration};
+
+/// Provider registration used by the trusted Core composition.
+pub struct LoginProviderService {
+    provider: Arc<dyn LoginProvider>,
+    generation: u64,
+}
+
+impl LoginProviderService {
+    /// Bind a provider to the generation chosen by bootstrap.
+    fn new(provider: Arc<dyn LoginProvider>, generation: u64) -> Self {
+        Self {
+            provider,
+            generation,
+        }
+    }
+
+    /// Generation used to fence all responses from this publication.
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Borrow the implementation only while holding the trusted service lease.
+    pub(crate) fn provider(&self) -> &dyn LoginProvider {
+        self.provider.as_ref()
+    }
+}
+
+impl Service for LoginProviderService {
+    const NAME: &'static str = "codeagent.identity.login_provider.v1";
+}
 
 /// Inputs for one provider generation.
 pub struct LoginProviderPluginConfig {

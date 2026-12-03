@@ -1,14 +1,13 @@
 //! Shared, version-qualified credential renewal.
 
 use super::{
-    PlatformLoginCoordinator, State, StoredSession, bounded, matches_manifest, next, now,
-    validate_verified,
+    LoginProviderService, PlatformLoginCoordinator, State, StoredSession, bounded,
+    matches_manifest, next, now, validate_verified,
 };
 use cordis_plugin_sdk::ServiceLease;
 use identity_and_credentials_contracts::platform_login::{
     LoginError, LoginProviderManifest, LoginScope, LoginSession, RefreshReason, VerifiedLogin,
 };
-use identity_and_credentials_contracts::services::LoginProviderService;
 use tokio::sync::watch;
 
 pub(super) type RefreshKey = (LoginScope, u64, u64);

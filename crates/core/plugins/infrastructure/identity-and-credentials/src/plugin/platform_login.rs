@@ -1,13 +1,13 @@
 //! Stable Cordis facade for host-composed platform login.
 
-use super::{PlatformLoginCommandBinding, platform_login_binding::PlatformLoginBinding};
+use super::{
+    LoginProviderService, PlatformLoginCommandBinding, platform_login_binding::PlatformLoginBinding,
+};
 use crate::platform_login::PlatformLoginCoordinator;
 use configuration_and_feature_flags_contracts::config::PlatformLoginProfile;
 use cordis_plugin_sdk::{Plugin, PluginRunContext, Service, ServiceLease};
 use identity_and_credentials_contracts::platform_login::{LoginError, PlatformLoginStorageKey};
-use identity_and_credentials_contracts::services::{
-    LoginProvider, LoginProviderService, PlatformLoginService,
-};
+use identity_and_credentials_contracts::services::{LoginProvider, PlatformLoginService};
 use std::{
     convert::Infallible,
     fs::File,

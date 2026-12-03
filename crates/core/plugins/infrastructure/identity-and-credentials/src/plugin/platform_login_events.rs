@@ -6,10 +6,10 @@ use cordis_plugin_sdk::{
     PluginRunContext,
 };
 use identity_and_credentials_contracts::platform_login::{
-    LoginCaller, LoginError, LoginScope, PlatformLoginCommandEndpoint,
-};
-pub use identity_and_credentials_contracts::platform_login::{
-    PlatformLoginCommand, PlatformLoginCommandResult,
+    LoginCaller, LoginError, LoginScope,
+    local_command::{
+        PlatformLoginCommand, PlatformLoginCommandEndpoint, PlatformLoginCommandResult,
+    },
 };
 use identity_and_credentials_contracts::services::PlatformLoginService;
 use std::sync::Arc;

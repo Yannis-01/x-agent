@@ -16,15 +16,12 @@ mod platform_login;
 mod platform_login_binding;
 mod platform_login_events;
 
-pub use login_provider::{LoginProviderPlugin, LoginProviderPluginConfig};
+pub use login_provider::{LoginProviderPlugin, LoginProviderPluginConfig, LoginProviderService};
 pub use platform_login::{
     LoginProviderLease, PlatformLoginControl, PlatformLoginExtension, PlatformLoginPlugin,
     PlatformLoginPluginConfig,
 };
-pub use platform_login_events::{
-    PlatformLoginCommand, PlatformLoginCommandBinding, PlatformLoginCommandClient,
-    PlatformLoginCommandResult,
-};
+pub use platform_login_events::{PlatformLoginCommandBinding, PlatformLoginCommandClient};
 
 pub struct DeviceCredentialsPlugin;
 

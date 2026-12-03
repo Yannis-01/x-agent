@@ -10,8 +10,11 @@ use cmdline_contracts::{
 };
 use cordis_plugin_sdk::Context;
 use identity_and_credentials_contracts::platform_login::{
-    AttemptId, LoginError, LoginProgress, LoginTerminal, PlatformLoginCommand as Request,
-    PlatformLoginCommandEndpoint, PlatformLoginCommandResult as Response, RemoteRevocation,
+    AttemptId, LoginError, LoginProgress, LoginTerminal, RemoteRevocation,
+    local_command::{
+        PlatformLoginCommand as Request, PlatformLoginCommandEndpoint,
+        PlatformLoginCommandResult as Response,
+    },
 };
 use serde_json::json;
 use std::{
