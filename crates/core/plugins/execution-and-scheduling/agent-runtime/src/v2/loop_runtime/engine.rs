@@ -34,9 +34,7 @@ pub(super) async fn run_cleanup(
     }
 }
 
-impl<C: ContextAssemblyDelegate, M: ModelRequestDelegate, T: ToolExecutionDelegate>
-    EngineFactory<C, M, T>
-{
+impl EngineFactory {
     /// 按注册顺序通知各扩展并归集错误，使后续观察者仍能读取事件。
     pub(super) async fn event(&self, event: LoopEvent, ctx: &mut LoopContext) -> bool {
         let mut ok = true;
@@ -106,8 +104,17 @@ impl<C: ContextAssemblyDelegate, M: ModelRequestDelegate, T: ToolExecutionDelega
         }
     }
 
-    /// 已开启的 Turn 始终进入 Finalize 和 TurnEnd，结算后归档本轮数据。
+    /// 已开启的 Turn 始终发出 TurnEnd 并完成结算。
     async fn run_turn(&self, ctx: &mut LoopContext) {
+        self.turn_start(ctx).await;
+        self.run_context_assembly(ctx).await;
+        self.run_llm_request(ctx).await;
+        self.run_tool_execution(ctx).await;
+        self.turn_end(ctx).await;
+        self.finalize(ctx).await;
+    }
+
+    async fn turn_start(&self, ctx: &mut LoopContext) {
         for ext in &self.extensions {
             if ctx.stopped() {
                 break;
@@ -121,33 +128,9 @@ impl<C: ContextAssemblyDelegate, M: ModelRequestDelegate, T: ToolExecutionDelega
         if !self.event(LoopEvent::TurnStart, ctx).await {
             ctx.fatal = true;
         }
-        let mut proceed = true;
-        for phase in [
-            Phase::ContextAssembly,
-            Phase::ModelRequest,
-            Phase::ToolExecution,
-        ] {
-            if proceed && !ctx.fatal && !ctx.stopped() {
-                proceed = self.execute_phase(phase, ctx).await;
-            } else {
-                ctx.current.phases.push(PhaseRecord {
-                    phase,
-                    result: PhaseResult::NotExecuted,
-                    skipped: Some(ctx.skip_reason()),
-                });
-            }
-        }
+    }
 
-        // Finalize and Turn End settle an opened turn even after abort or failure.
-        let mut complete = true;
-        for ext in &self.extensions {
-            if let Err(e) = ext.finalize(ctx).await {
-                ctx.record_error(ErrorPhase::Finalize, LoopErrorReason::FinalizeIncomplete, e);
-                complete = false;
-                ctx.fatal = true;
-            }
-        }
-        ctx.current.finalize_complete = complete;
+    async fn turn_end(&self, ctx: &mut LoopContext) {
         ctx.check_final_budget();
         ctx.current.stop_reason = ctx.report.stop_reason.clone();
         ctx.current.succeeded = ctx.current.errors.is_empty() && !ctx.stopped();
@@ -160,8 +143,22 @@ impl<C: ContextAssemblyDelegate, M: ModelRequestDelegate, T: ToolExecutionDelega
         if !self.event(LoopEvent::TurnEnd, ctx).await {
             ctx.fatal = true;
         }
+    }
+
+    async fn finalize(&self, ctx: &mut LoopContext) {
+        let mut complete = true;
+        for ext in &self.extensions {
+            if let Err(e) = ext.finalize(ctx).await {
+                ctx.record_error(ErrorPhase::Finalize, LoopErrorReason::FinalizeIncomplete, e);
+                complete = false;
+                ctx.fatal = true;
+            }
+        }
+        ctx.current.finalize_complete = complete;
+        ctx.check_final_budget();
         ctx.current.succeeded = ctx.current.errors.is_empty() && !ctx.stopped();
         ctx.current.stop_reason = ctx.report.stop_reason.clone();
+        ctx.remember_model_exchange();
         ctx.report.turns.push(ctx.current.clone());
         ctx.history.push(std::mem::take(&mut ctx.payload.turn));
     }

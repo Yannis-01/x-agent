@@ -1,12 +1,11 @@
 //! `/api/v2/session/{id}/prompt_async` 的认证、会话可见性、parts 校验与回执测试。
 
+use super::agent_model::{TestModel, echo};
 use super::*;
 use agent_runtime_contracts::execution_and_scheduling::*;
-use agent_runtime_contracts::services::execution_and_scheduling::*;
 use codeagent_plugin_agent_runtime::{
-    AgentRuntimeService, DefaultLoopFactory, InMemorySessionDelegate, SharedModel,
+    AgentRuntimeService, DefaultLoopFactory, InMemorySessionDelegate,
 };
-use core_contracts::{CancellationToken, KernelMessage};
 use core_wire::responses::prompt::{AcceptedPromptResponse, AcceptedPromptResponseStatus};
 use std::sync::Arc;
 
@@ -114,37 +113,9 @@ async fn prompt_async_rejects_blank_parts_and_unknown_fields() {
     );
 }
 
-struct EchoModel;
-impl ModelRequestDelegate for EchoModel {
-    async fn execute_model_request(
-        &self,
-        input: ModelRequestInput,
-        _: CancellationToken,
-    ) -> Result<ModelRequestOutput, ModelRequestFailure> {
-        let text = input
-            .messages
-            .iter()
-            .rev()
-            .find_map(|message| match message {
-                KernelMessage::User(text) => Some(text.clone()),
-                _ => None,
-            })
-            .unwrap_or_default();
-        Ok(ModelRequestOutput {
-            submitted: true,
-            response: format!("echo: {text}"),
-            ..Default::default()
-        })
-    }
-}
-
 #[tokio::test]
 async fn prompt_async_starts_a_loop_and_returns_a_v2_receipt() {
-    let (_host, controller) = detached_agent_controller(|ctx| {
-        AgentRuntimeService::with_model(ctx, RuntimeConfig::default(), SharedModel::new(EchoModel))
-            .expect("valid agent service")
-    })
-    .await;
+    let (_host, controller) = agent_controller_with_model(TestModel(echo)).await;
     let mut state = ServerState::with_auth_token(TOKEN);
     state.agent_controller = Some(controller);
     let app = router(state.clone());

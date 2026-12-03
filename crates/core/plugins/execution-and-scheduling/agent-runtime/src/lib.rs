@@ -5,8 +5,7 @@ pub mod v1;
 pub mod v2;
 
 pub use descriptor::{DESCRIPTOR, PLUGIN_ID};
-pub use plugin::{Activation, AgentRuntimePlugin, SharedModelPlugin};
-pub use v2::delegates::SharedModel;
+pub use plugin::{Activation, AgentRuntimePlugin, LlmRuntimePlugin, LlmRuntimeService};
 pub use v2::loop_runtime::DefaultLoopFactory;
 pub use v2::runtime::{
     AgentHandle, AgentRuntimeController, AgentRuntimeService, InMemorySessionDelegate,

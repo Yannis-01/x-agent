@@ -57,7 +57,7 @@ pub(crate) type FeatureFlagStartupFactory = Box<dyn FnOnce() -> FeatureFlagStart
 /// 可信启动器提供的扩展配置，YAML Profile 只配置已由代码接受的能力。
 pub(crate) struct TrustedStartupPlugins {
     /// 可信宿主为进程内对话指定的模型，生命周期跟随本次 Cordis 挂载。
-    pub(super) agent_model: Option<codeagent_plugin_agent_runtime::SharedModel>,
+    pub(super) agent_model: Option<codeagent_plugin_agent_runtime::LlmRuntimeService>,
     pub(super) package_trust: Option<TrustedKeyRing>,
     pub(super) feature_flags: Option<FeatureFlagStartupFactory>,
     pub(super) policy_rules: Vec<codeagent_plugin_security_checks::PolicyRule>,
@@ -156,8 +156,7 @@ impl LocalService {
         addr: SocketAddr,
         bearer: &str,
         profile: &Profile,
-        model: impl agent_runtime_contracts::services::execution_and_scheduling::ModelRequestDelegate
-        + 'static,
+        model: impl model_access_contracts::inference::LlmRuntimeApi + 'static,
     ) -> io::Result<Self> {
         Self::open_configured(
             data_dir,
@@ -165,7 +164,9 @@ impl LocalService {
             bearer,
             profile,
             TrustedStartupPlugins {
-                agent_model: Some(codeagent_plugin_agent_runtime::SharedModel::new(model)),
+                agent_model: Some(codeagent_plugin_agent_runtime::LlmRuntimeService(Arc::new(
+                    model,
+                ))),
                 ..Default::default()
             },
             async |_: &mut Self| Ok(()),

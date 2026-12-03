@@ -3,12 +3,16 @@
 use agent_runtime_contracts::execution_and_scheduling::*;
 use agent_runtime_contracts::services::execution_and_scheduling::*;
 use codeagent_plugin_agent_runtime::{
-    AgentRuntimeController, AgentRuntimePlugin, PLUGIN_ID, SharedModel, SharedModelPlugin,
+    AgentRuntimeController, AgentRuntimePlugin, LlmRuntimePlugin, LlmRuntimeService, PLUGIN_ID,
 };
 use codeagent_plugin_plugin_framework::BuiltinRuntime;
 use cordis_rs::{FiberState, Service};
 use core_contracts::PluginId;
-use core_contracts::{CancellationToken, KernelMessage};
+use std::sync::Arc;
+
+#[path = "support/agent_model.rs"]
+mod agent_model;
+use agent_model::{TestModel, echo};
 
 #[tokio::test]
 async fn builtin_runtime_tracks_and_retires_the_agent_runtime_service() {
@@ -26,37 +30,14 @@ async fn builtin_runtime_tracks_and_retires_the_agent_runtime_service() {
     assert!(builtin.service::<AgentRuntimeController>().is_err());
 }
 
-/// 只回显最后一条用户输入；用于确认宿主模型确实经由 Cordis 服务进入实例装配。
-struct EchoModel;
-
-impl ModelRequestDelegate for EchoModel {
-    async fn execute_model_request(
-        &self,
-        input: ModelRequestInput,
-        _: CancellationToken,
-    ) -> Result<ModelRequestOutput, ModelRequestFailure> {
-        let text = input
-            .messages
-            .iter()
-            .rev()
-            .find_map(|message| match message {
-                KernelMessage::User(text) => Some(text.clone()),
-                _ => None,
-            })
-            .unwrap_or_default();
-        Ok(ModelRequestOutput {
-            submitted: true,
-            response: format!("echo: {text}"),
-            ..Default::default()
-        })
-    }
-}
-
 #[tokio::test]
 async fn published_model_service_is_used_by_the_runtime_and_retired_with_it() {
     let mut builtin = BuiltinRuntime::new();
     builtin
-        .mount_service::<_, SharedModel>(SharedModelPlugin::new(SharedModel::new(EchoModel)), ())
+        .mount_service::<_, LlmRuntimeService>(
+            LlmRuntimePlugin::new(LlmRuntimeService(Arc::new(TestModel(echo)))),
+            (),
+        )
         .await
         .unwrap();
     let controller = builtin
@@ -91,7 +72,7 @@ async fn published_model_service_is_used_by_the_runtime_and_retired_with_it() {
     );
     assert!(
         builtin
-            .unmount(&PluginId::from(SharedModel::NAME))
+            .unmount(&PluginId::from(LlmRuntimeService::NAME))
             .await
             .unwrap()
     );

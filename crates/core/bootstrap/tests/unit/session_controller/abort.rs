@@ -1,11 +1,10 @@
 //! `/api/v2/session/{id}/abort` 的鉴权、会话级中止、幂等与排队继续测试。
 
+use super::agent_model::{TestModel, text_reply};
 use super::*;
 use agent_runtime_contracts::execution_and_scheduling::*;
-use agent_runtime_contracts::services::execution_and_scheduling::*;
-use codeagent_plugin_agent_runtime::{AgentRuntimeService, SharedModel};
-use core_contracts::CancellationToken;
 use core_wire::responses::prompt::AcceptedPromptResponse;
+use futures_util::{StreamExt, stream};
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
@@ -66,26 +65,12 @@ struct BlockingModel {
     release: Arc<Notify>,
 }
 
-impl ModelRequestDelegate for BlockingModel {
-    async fn execute_model_request(
-        &self,
-        _: ModelRequestInput,
-        _: CancellationToken,
-    ) -> Result<ModelRequestOutput, ModelRequestFailure> {
-        if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
-            self.entered.notify_one();
-            // 故意不响应取消令牌，让第一个 Run 停在模型阶段，便于观察中止与排队。
-            self.release.notified().await;
-        }
-        Ok(ModelRequestOutput {
-            submitted: true,
-            response: "released".into(),
-            ..Default::default()
-        })
-    }
-}
-
-async fn blocking_state() -> (cordis_rs::Runtime, ServerState, Arc<Notify>, Arc<Notify>) {
+async fn blocking_state() -> (
+    codeagent_plugin_plugin_framework::BuiltinRuntime,
+    ServerState,
+    Arc<Notify>,
+    Arc<Notify>,
+) {
     let entered = Arc::new(Notify::new());
     let release = Arc::new(Notify::new());
     let model = BlockingModel {
@@ -93,11 +78,18 @@ async fn blocking_state() -> (cordis_rs::Runtime, ServerState, Arc<Notify>, Arc<
         entered: entered.clone(),
         release: release.clone(),
     };
-    let (host, controller) = detached_agent_controller(|ctx| {
-        AgentRuntimeService::with_model(ctx, RuntimeConfig::default(), SharedModel::new(model))
-            .expect("valid agent service")
-    })
-    .await;
+    let model = TestModel(move |_| {
+        let model = model.clone();
+        stream::once(async move {
+            if model.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                model.entered.notify_one();
+                model.release.notified().await;
+            }
+            text_reply("released".into())
+        })
+        .boxed()
+    });
+    let (host, controller) = agent_controller_with_model(model).await;
     let mut state = ServerState::with_auth_token(TOKEN);
     state.agent_controller = Some(controller);
     (host, state, entered, release)

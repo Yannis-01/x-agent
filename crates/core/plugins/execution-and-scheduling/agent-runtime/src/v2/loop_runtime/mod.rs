@@ -1,9 +1,12 @@
 //! 为每次 Run 创建单独句柄，分别处理业务执行、取消受理和最终资源清理。
 
 mod context;
+mod context_assembly_invoke;
 mod engine;
 mod extensions;
+mod llm_request_invoke;
 mod phases;
+mod tool_execution_invoke;
 
 pub use agent_runtime_contracts::execution_and_scheduling::{
     Continuation, LoopEvent, LoopLimits, LoopPayload, LoopTurn, Phase, PhaseResult,
@@ -11,60 +14,39 @@ pub use agent_runtime_contracts::execution_and_scheduling::{
 pub use context::LoopContext;
 pub use extensions::{CleanupListener, HookFuture, LoopExtension, PhaseWaterfall};
 
-use crate::v2::delegates::{DefaultContext, EmptyDelegates, SharedModel};
+use crate::v2::conversation_history::ConversationHistory;
 use agent_runtime_contracts::execution_and_scheduling::*;
-use agent_runtime_contracts::services::execution_and_scheduling::*;
+use agent_runtime_contracts::services::execution_and_scheduling::{LoopFactory, LoopHandle};
 use cordis_plugin_sdk::PluginRunContext;
 use std::sync::{Arc, Mutex};
 
 /// 默认 Loop 的具体工厂类型。
-pub type DefaultLoopFactory = EngineFactory<DefaultContext, SharedModel, EmptyDelegates>;
+pub type DefaultLoopFactory = EngineFactory;
 
 /// 复用已装配的阶段服务和扩展，每次创建句柄时重新绑定 Run。
-pub struct EngineFactory<C, M, T> {
-    context: Arc<C>,
-    model: Arc<M>,
-    tools: Arc<T>,
+#[derive(Clone)]
+pub struct EngineFactory {
     extensions: Vec<Arc<dyn LoopExtension>>,
     /// 普通 Phase 的 Waterfall 接入点；默认为空实现，不向任何监听方分发。
     waterfall: Arc<dyn PhaseWaterfall>,
     limits: LoopLimits,
     /// Loop 所处 Cordis 宿主的运行上下文；创建句柄时按值复制，未注入时为 `None`。
     plugin_ctx: Option<PluginRunContext>,
+    conversation_history: Option<ConversationHistory>,
 }
-impl<C, M, T> Clone for EngineFactory<C, M, T> {
-    fn clone(&self) -> Self {
-        Self {
-            context: self.context.clone(),
-            model: self.model.clone(),
-            tools: self.tools.clone(),
-            extensions: self.extensions.clone(),
-            waterfall: self.waterfall.clone(),
-            limits: self.limits.clone(),
-            plugin_ctx: self.plugin_ctx.clone(),
-        }
-    }
-}
-impl Default for DefaultLoopFactory {
+impl Default for EngineFactory {
     fn default() -> Self {
-        Self::new(
-            DefaultContext::default(),
-            SharedModel::default(),
-            EmptyDelegates,
-        )
+        Self::new()
     }
 }
-impl<C, M, T> EngineFactory<C, M, T> {
-    /// 分别注入上下文装配、模型和工具服务，供所有新建句柄共享。
-    pub fn new(context: C, model: M, tools: T) -> Self {
+impl EngineFactory {
+    pub fn new() -> Self {
         Self {
-            context: Arc::new(context),
-            model: Arc::new(model),
-            tools: Arc::new(tools),
             extensions: Vec::new(),
             waterfall: Arc::new(NoWaterfall),
             limits: LoopLimits::default(),
             plugin_ctx: None,
+            conversation_history: None,
         }
     }
     /// 设置新建 Run 使用的预算，计数在各个 Run 内独立。
@@ -83,6 +65,10 @@ impl<C, M, T> EngineFactory<C, M, T> {
         self.waterfall = waterfall;
         self
     }
+    pub(crate) fn with_conversation_history(mut self, history: ConversationHistory) -> Self {
+        self.conversation_history = Some(history);
+        self
+    }
     /// 绑定 Loop 所处 Cordis 宿主的运行上下文；之后创建的每个句柄都携带它。
     pub fn with_plugin_ctx(mut self, plugin_ctx: PluginRunContext) -> Self {
         self.plugin_ctx = Some(plugin_ctx);
@@ -93,10 +79,8 @@ impl<C, M, T> EngineFactory<C, M, T> {
 /// 默认的 Waterfall 占位实现：不持有监听方，所有分派直接成功。
 struct NoWaterfall;
 impl PhaseWaterfall for NoWaterfall {}
-impl<C: ContextAssemblyDelegate, M: ModelRequestDelegate, T: ToolExecutionDelegate> LoopFactory
-    for EngineFactory<C, M, T>
-{
-    type Handle = EngineHandle<C, M, T>;
+impl LoopFactory for EngineFactory {
+    type Handle = EngineHandle;
     fn create(&self, input: LoopInput) -> Result<Self::Handle, LoopCreateError> {
         Ok(EngineHandle {
             input,
@@ -123,28 +107,26 @@ struct Control {
     turn_count: u32,
 }
 /// 驱动单个 Run 的一次性句柄；收尾期间仍可从其他任务查询和取消。
-pub struct EngineHandle<C, M, T> {
+pub struct EngineHandle {
     /// 本次 Run 的固定输入：五级身份、prompt、共享上下文快照和独立取消令牌；
     /// run 不再接受新参数，报告归属校验也依赖这里的标识。
     input: LoopInput,
     /// 装配好的执行环境：上下文、模型、工具服务、扩展链与预算，创建句柄时按值复制共享。
-    engine: EngineFactory<C, M, T>,
+    engine: EngineFactory,
     /// 运行期共享控制面；临界区极短且不跨 await，使 run 可被并发查询和取消。
     control: Mutex<Control>,
     /// Loop 所处 Cordis 宿主的运行上下文，由工厂在创建时复制；未注入时为 `None`。
     plugin_ctx: Option<PluginRunContext>,
 }
 
-impl<C, M, T> EngineHandle<C, M, T> {
+impl EngineHandle {
     /// 读取本次 Run 的宿主运行上下文；工厂未注入时返回 `None`。
     pub fn plugin_ctx(&self) -> Option<&PluginRunContext> {
         self.plugin_ctx.as_ref()
     }
 }
 
-impl<C: ContextAssemblyDelegate, M: ModelRequestDelegate, T: ToolExecutionDelegate> LoopHandle
-    for EngineHandle<C, M, T>
-{
+impl LoopHandle for EngineHandle {
     fn run_id(&self) -> &RunId {
         &self.input.run_id
     }
@@ -211,12 +193,15 @@ impl<C: ContextAssemblyDelegate, M: ModelRequestDelegate, T: ToolExecutionDelega
     }
 }
 
-impl<C: ContextAssemblyDelegate, M: ModelRequestDelegate, T: ToolExecutionDelegate>
-    EngineHandle<C, M, T>
-{
+impl EngineHandle {
     /// 在 LoopEnd 观察者退出前继续受理取消，确保迟到取消也能完成一次清理。
     async fn execute(&self, ctx: &mut LoopContext) {
         self.engine.run_turns(ctx, &self.control).await;
+        let explicit_abort = self.finish_cleanup(ctx).await;
+        self.finish_report(ctx, explicit_abort);
+    }
+
+    async fn finish_cleanup(&self, ctx: &mut LoopContext) -> bool {
         ctx.stopped();
         let listeners = std::mem::take(&mut ctx.cleanup);
         let token = &self.input.cancellation;
@@ -263,6 +248,11 @@ impl<C: ContextAssemblyDelegate, M: ModelRequestDelegate, T: ToolExecutionDelega
         if cancelled && !cleaned {
             ctx.record_cleanup(engine::run_cleanup(&listeners, run_id).await);
         }
+        explicit_abort
+    }
+
+    fn finish_report(&self, ctx: &mut LoopContext, explicit_abort: bool) {
+        let cancelled = self.input.cancellation.is_cancelled();
         ctx.report.outcome = if explicit_abort
             || (cancelled && ctx.report.stop_reason != Some(StopReason::MaxDuration))
         {

@@ -3,6 +3,7 @@
 use super::CleanupListener;
 use agent_runtime_contracts::execution_and_scheduling::*;
 use core_contracts::TurnId;
+use model_access_contracts::inference::{AdapterCall, AdapterMessage, ContentBlock};
 use std::sync::Arc;
 use tokio::time::Instant;
 
@@ -17,7 +18,7 @@ pub struct LoopContext {
     /// 本轮遇到可恢复错误（上下文超限、瞬时故障），允许扩展续推重试；
     /// 若最终没有扩展续推，结算时升级为 fatal。
     pub(super) recoverable: bool,
-    /// 遇到不可恢复错误；后续阶段与续推停止，但已开启的 Turn 仍走完 Finalize 与 TurnEnd。
+    /// 遇到不可恢复错误；后续阶段与续推停止，但已开启的 Turn 仍走完 TurnEnd 与 Finalize。
     pub(super) fatal: bool,
     /// 扩展登记的清理监听器；取消或 Run 结束时统一等待，结果写入 report.cleanup。
     pub(super) cleanup: Vec<Arc<dyn CleanupListener>>,
@@ -29,6 +30,10 @@ pub struct LoopContext {
     pub(super) usage_unknown: bool,
     /// 已结算轮次的消息、模型回复和工具结果，供后续 Turn 装配上下文。
     pub(super) history: Vec<LoopTurn>,
+    pub(super) request: Option<AdapterCall>,
+    pub(super) model_history: Vec<AdapterMessage>,
+    pub(super) model_content: Vec<ContentBlock>,
+    pub(super) tool_calls: Vec<ContentBlock>,
     /// 交给扩展读写的数据：本轮工作数据 `turn` 与跨轮共享的扩展数据 `extras`。
     /// 契约类型定义在 `core-contracts`，Waterfall 各边界的监听方都拿到它。
     pub payload: LoopPayload,
@@ -51,6 +56,10 @@ impl LoopContext {
             limits,
             deadline,
             history: Vec::new(),
+            request: None,
+            model_history: Vec::new(),
+            model_content: Vec::new(),
+            tool_calls: Vec::new(),
             payload: Default::default(),
             current: Default::default(),
             fatal: false,
@@ -171,6 +180,9 @@ impl LoopContext {
     }
     pub(super) fn open_turn(&mut self) {
         self.payload.turn = LoopTurn::default();
+        self.request = None;
+        self.model_content.clear();
+        self.tool_calls.clear();
         self.current = TurnSummary {
             turn_id: TurnId::new(format!("{}/{}", self.input.run_id, self.turns().len() + 1)),
             ..Default::default()

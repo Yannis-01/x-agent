@@ -24,44 +24,18 @@ pub struct AgentRuntimeService<F: LoopFactory = DefaultLoopFactory, S = InMemory
 }
 
 impl AgentRuntimeService<DefaultLoopFactory, InMemorySessionDelegate> {
-    /// 从本次代次的 Cordis 上下文组装生产实现。
-    ///
-    /// 模型由宿主发布为 `SharedModel` 服务：存在时用它装配公开对话，不存在时退回
-    /// 本地占位模型。运行时限额使用契约默认值，后续可由宿主扩展配置覆盖。
+    /// 为本次代次装配带 Cordis 上下文的 Loop。
     pub fn init(ctx: PluginRunContext) -> Result<Self, AgentError> {
-        match published_model(&ctx) {
-            Some(model) => Self::with_model(ctx, RuntimeConfig::default(), model),
-            None => Self::assemble(
-                ctx,
-                RuntimeConfig::default(),
-                DefaultLoopFactory::new(
-                    DefaultContext::default(),
-                    SharedModel::new(DelayedMockModel),
-                    EmptyDelegates,
-                ),
-                InMemorySessionDelegate::default(),
-                None,
-            ),
-        }
-    }
-
-    /// 用宿主提供的模型装配公开对话；模型只进入实例执行装配，不成为 Runtime 字段。
-    pub fn with_model(
-        ctx: PluginRunContext,
-        runtime_config: RuntimeConfig,
-        model: SharedModel,
-    ) -> Result<Self, AgentError> {
-        let conversation_history = ConversationHistory::default();
+        let history = ConversationHistory::default();
+        let loop_factory = DefaultLoopFactory::new()
+            .with_plugin_ctx(ctx.clone())
+            .with_conversation_history(history.clone());
         Self::assemble(
             ctx,
-            runtime_config,
-            DefaultLoopFactory::new(
-                DefaultContext(Some(conversation_history.clone())),
-                model,
-                EmptyDelegates,
-            ),
+            RuntimeConfig::default(),
+            loop_factory,
             InMemorySessionDelegate::default(),
-            Some(conversation_history),
+            Some(history),
         )
     }
 }
@@ -369,12 +343,6 @@ where
             _ => None,
         }
     }
-}
-
-/// 从本次代次已发布的服务读取宿主模型；未配置时返回 `None` 由调用方选择占位模型。
-fn published_model(ctx: &PluginRunContext) -> Option<SharedModel> {
-    let published = ctx.get::<SharedModel>().ok()?;
-    published.call(|model, _| model.clone()).ok()
 }
 
 /// 拒绝会让实例无法受理或无法结算的零值配置。

@@ -45,6 +45,30 @@ pub(super) fn default_agent_service(
     .expect("valid default agent service")
 }
 
+#[path = "../../support/agent_model.rs"]
+mod agent_model;
+
+async fn agent_controller_with_model(
+    model: impl model_access_contracts::inference::LlmRuntimeApi + 'static,
+) -> (
+    codeagent_plugin_plugin_framework::BuiltinRuntime,
+    std::sync::Arc<codeagent_plugin_agent_runtime::AgentRuntimeController>,
+) {
+    use codeagent_plugin_agent_runtime::{
+        AgentRuntimeController, AgentRuntimePlugin, LlmRuntimePlugin, LlmRuntimeService,
+    };
+    let mut host = codeagent_plugin_plugin_framework::BuiltinRuntime::new();
+    let model = LlmRuntimeService(std::sync::Arc::new(model));
+    host.mount_service::<_, LlmRuntimeService>(LlmRuntimePlugin::new(model), ())
+        .await
+        .unwrap();
+    let controller = host
+        .mount_service::<_, AgentRuntimeController>(AgentRuntimePlugin, ())
+        .await
+        .unwrap();
+    (host, controller)
+}
+
 #[path = "prompt_async.rs"]
 mod prompt_async;
 

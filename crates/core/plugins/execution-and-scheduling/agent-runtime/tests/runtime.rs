@@ -2,8 +2,17 @@
 
 use agent_runtime_contracts::execution_and_scheduling::*;
 use agent_runtime_contracts::services::execution_and_scheduling::*;
-use codeagent_plugin_agent_runtime::{AgentRuntimeService, DefaultLoopFactory};
+use codeagent_plugin_agent_runtime::{
+    AgentRuntimeController, AgentRuntimePlugin, AgentRuntimeService, DefaultLoopFactory,
+};
+use cordis_plugin_sdk::Runtime;
 use core_contracts::SessionId;
+use futures_util::{StreamExt, stream};
+use model_access_contracts::inference::ContentBlock;
+
+#[path = "support/loop_services.rs"]
+mod loop_services;
+use loop_services::{TestContext, TestModel, prepared, publish_context, publish_model, reply};
 
 mod support;
 
@@ -13,6 +22,70 @@ fn request(session: &str, text: &str) -> RunAgentRequest {
         Prompt::text(text),
         AgentOptions::new("agent".into(), "assistant"),
     )
+}
+
+#[tokio::test]
+async fn queued_run_uses_context_and_model_services() {
+    let model = TestModel(|_| {
+        Ok(prepared(|call| {
+            assert_eq!(call.system[0].text, "system from context");
+            assert_eq!(
+                call.messages.last().unwrap().content,
+                model_access_contracts::inference::MessageContent::Text("hello".into())
+            );
+            let text = ContentBlock::Text {
+                text: "from runtime API".into(),
+                citations: None,
+                cache_control: None,
+            };
+            stream::iter([reply(vec![text], 3)]).boxed()
+        }))
+    });
+    let host = Runtime::new(tokio::runtime::Handle::current());
+    let session_context = TestContext::default();
+    publish_context(&host, session_context.clone()).await;
+    publish_model(&host, model).await;
+    let context = host.context();
+    let _activation = context.plugin(AgentRuntimePlugin, ()).await.unwrap();
+    let runtime = context.lease::<AgentRuntimeController>().unwrap();
+    let receipt = runtime
+        .run_agent(request("queued-session", "hello"))
+        .await
+        .unwrap();
+    let handle = runtime.get(&"queued-session".into()).unwrap();
+    let result = handle.wait(receipt.submission_id).await.unwrap();
+    let SubmissionOutcome::Executed(report) = result.outcome else {
+        panic!("expected an executed run");
+    };
+    assert_eq!(report.outcome, LoopOutcome::Completed);
+    assert_eq!(report.reply.as_deref(), Some("from runtime API"));
+    assert_eq!(report.usage.model_requests, 1);
+    assert_eq!(report.usage.prompt_tokens, 3);
+    assert_eq!(session_context.events(), ["get", "create", "snapshot"]);
+    runtime.shutdown(ShutdownMode::Graceful).await.unwrap();
+}
+
+#[tokio::test]
+async fn queued_run_without_llm_service_finishes_without_submission() {
+    let host = Runtime::new(tokio::runtime::Handle::current());
+    let context = host.context();
+    let _activation = context.plugin(AgentRuntimePlugin, ()).await.unwrap();
+    let runtime = context.lease::<AgentRuntimeController>().unwrap();
+    let receipt = runtime
+        .run_agent(request("queued-session", "hello"))
+        .await
+        .unwrap();
+    let handle = runtime.get(&"queued-session".into()).unwrap();
+    let result = handle.wait(receipt.submission_id).await.unwrap();
+    let SubmissionOutcome::Executed(report) = result.outcome else {
+        panic!("expected an executed run");
+    };
+    assert_eq!(report.outcome, LoopOutcome::Completed);
+    assert_eq!(report.turn_count, 1);
+    assert_eq!(report.usage.model_requests, 0);
+    assert!(report.reply.is_none());
+    assert!(report.errors.is_empty());
+    runtime.shutdown(ShutdownMode::Graceful).await.unwrap();
 }
 
 /// 旧句柄应能领取已结算报告，且无法取消同会话的新代次。

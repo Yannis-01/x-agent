@@ -3,9 +3,13 @@
 use agent_runtime_contracts::execution_and_scheduling::*;
 use agent_runtime_contracts::services::execution_and_scheduling::{LoopFactory, LoopHandle};
 use codeagent_plugin_agent_runtime::DefaultLoopFactory;
-use cordis_plugin_sdk::{InjectSpec, PluginRunContext, Runtime, sdk::FunctionPlugin};
+use context_management_contracts::context::service::ContextService;
+use cordis_plugin_sdk::{InjectSpec, PluginRunContext, Runtime};
 use core_contracts::CancellationToken;
-use std::{convert::Infallible, sync::Mutex};
+
+#[path = "support/loop_services.rs"]
+mod loop_services;
+use loop_services::{TestContext, loop_context, publish_context};
 
 fn input() -> LoopInput {
     LoopInput {
@@ -21,26 +25,18 @@ fn input() -> LoopInput {
 }
 
 /// 挂载一个空插件，返回它的宿主上下文和用于退役的 Fiber 句柄。
-async fn host_context() -> (Runtime, PluginRunContext, cordis_plugin_sdk::FiberHandle) {
+async fn host_context(
+    service: Option<TestContext>,
+) -> (Runtime, PluginRunContext, cordis_plugin_sdk::FiberHandle) {
     let runtime = Runtime::new(tokio::runtime::Handle::current());
-    let context = runtime.context();
-    let (send, receive) = tokio::sync::oneshot::channel();
-    let send = Mutex::new(Some(send));
-    let fiber = context
-        .plugin(
-            FunctionPlugin::new(
-                "test.loop-plugin-ctx",
-                move |run: PluginRunContext, _: std::sync::Arc<()>| {
-                    let _ = send.lock().unwrap().take().unwrap().send(run);
-                    async { Ok::<_, Infallible>(()) }
-                },
-            )
-            .inject(InjectSpec::none()),
-            (),
-        )
-        .await
-        .unwrap();
-    (runtime, receive.await.unwrap(), fiber)
+    let inject = if let Some(service) = service {
+        publish_context(&runtime, service).await;
+        InjectSpec::none().require::<ContextService>()
+    } else {
+        InjectSpec::none()
+    };
+    let (plugin_ctx, fiber) = loop_context(&runtime, inject).await;
+    (runtime, plugin_ctx, fiber)
 }
 
 /// SDV for `<DefaultLoopFactory as LoopFactory>::create` 的宿主上下文复制
@@ -50,7 +46,7 @@ async fn host_context() -> (Runtime, PluginRunContext, cordis_plugin_sdk::FiberH
 /// 2. 断言句柄在 `run` 前后都能取到上下文，且它跟随源插件的代次状态。
 #[tokio::test]
 async fn sdv_loop_handle_exposes_plugin_ctx_injected_into_factory() {
-    let (_runtime, plugin_ctx, fiber) = host_context().await;
+    let (_runtime, plugin_ctx, fiber) = host_context(None).await;
     let handle = DefaultLoopFactory::default()
         .with_plugin_ctx(plugin_ctx.clone())
         .create(input())
@@ -69,6 +65,21 @@ async fn sdv_loop_handle_exposes_plugin_ctx_injected_into_factory() {
     assert!(
         handle.plugin_ctx().unwrap().is_cancelled(),
         "the handle must share the generation of the injected context"
+    );
+}
+
+#[tokio::test]
+async fn loop_gets_or_creates_session_context_through_cordis() {
+    let context = TestContext::default();
+    let (_runtime, plugin_ctx, _fiber) = host_context(Some(context.clone())).await;
+    let factory = DefaultLoopFactory::new().with_plugin_ctx(plugin_ctx);
+    for _ in 0..2 {
+        let report = factory.create(input()).unwrap().run().await;
+        assert_eq!(report.outcome, LoopOutcome::Completed);
+    }
+    assert_eq!(
+        context.events(),
+        ["get", "create", "snapshot", "get", "snapshot"]
     );
 }
 

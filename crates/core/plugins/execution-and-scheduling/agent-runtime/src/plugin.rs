@@ -2,40 +2,45 @@
 
 pub use crate::v1::plugin::{Activation, AgentRuntimePlugin};
 
-use crate::{AgentRuntimeController, v2::delegates::SharedModel};
+use crate::AgentRuntimeController;
+use context_management_contracts::context::service::ContextService;
 use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, ResourceError, Service};
+use model_access_contracts::inference::LlmRuntimeApi;
 use std::{convert::Infallible, io, sync::Arc};
 
 impl Service for AgentRuntimeController {
     const NAME: &'static str = crate::PLUGIN_ID;
 }
 
-impl Service for SharedModel {
-    /// 宿主模型在本代次服务目录中的稳定名称。
-    const NAME: &'static str = "codeagent.agent_runtime.model";
+/// 宿主发布给 V2 Loop 的模型调用接口。
+#[derive(Clone)]
+pub struct LlmRuntimeService(pub Arc<dyn LlmRuntimeApi>);
+
+impl Service for LlmRuntimeService {
+    const NAME: &'static str = "codeagent.agent-runtime.llm";
 }
 
-/// 把宿主模型发布为本次代次的服务，供 AgentInstance 在创建时解析。
-pub struct SharedModelPlugin {
+/// 把宿主模型发布为本次代次的服务，供 Loop 请求模型时查找。
+pub struct LlmRuntimePlugin {
     /// 本次代次提供给所有对话实例的模型适配器。
-    model: SharedModel,
+    model: LlmRuntimeService,
 }
 
-impl SharedModelPlugin {
+impl LlmRuntimePlugin {
     /// 用宿主提供的模型适配器构造发布插件。
-    pub fn new(model: SharedModel) -> Self {
+    pub fn new(model: LlmRuntimeService) -> Self {
         Self { model }
     }
 }
 
-impl Plugin for SharedModelPlugin {
+impl Plugin for LlmRuntimePlugin {
     type Config = ();
     type Input = ();
     type PrepareError = Infallible;
     type ApplyError = ResourceError;
 
     fn name(&self) -> &str {
-        SharedModel::NAME
+        LlmRuntimeService::NAME
     }
 
     fn prepare(&self, _: Self::Config) -> Result<Self::Input, Self::PrepareError> {
@@ -67,9 +72,11 @@ impl Plugin for AgentRuntimePlugin {
         Ok(())
     }
 
-    /// 模型可选：宿主未发布时由 Runtime 退回本地占位模型。
+    /// 按阶段使用宿主提供的可选服务。
     fn inject(&self, _: &Self::Input) -> InjectSpec {
-        InjectSpec::none().optional::<SharedModel>()
+        InjectSpec::none()
+            .optional::<ContextService>()
+            .optional::<LlmRuntimeService>()
     }
 
     /// 只实例化 Controller 并发布到当前 Cordis 上下文；代次清理在 `new` 内登记。

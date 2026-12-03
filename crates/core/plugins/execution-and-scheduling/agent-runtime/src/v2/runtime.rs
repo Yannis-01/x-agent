@@ -11,10 +11,7 @@ mod service;
 mod session;
 mod worker;
 
-use crate::{
-    DefaultLoopFactory, SharedModel,
-    v2::delegates::{ConversationHistory, DefaultContext, DelayedMockModel, EmptyDelegates},
-};
+use crate::{DefaultLoopFactory, v2::conversation_history::ConversationHistory};
 use agent_runtime_contracts::execution_and_scheduling::*;
 use agent_runtime_contracts::services::execution_and_scheduling::*;
 use cordis_plugin_sdk::PluginRunContext;
@@ -50,8 +47,7 @@ pub struct AgentRuntimeController<F: LoopFactory = DefaultLoopFactory, S = InMem
 impl AgentRuntimeController<DefaultLoopFactory, InMemorySessionDelegate> {
     /// 由插件入口调用：建立唯一调度服务并登记代次清理，返回可直接发布的服务对象。
     ///
-    /// 生产依赖从 `ctx` 解析：模型是宿主发布的可选服务，其余限额与占位实现使用
-    /// 本次阶段的默认装配；需要替换执行侧时使用 `with_service` 注入自定义调度服务。
+    /// Loop 通过 `ctx` 查找阶段服务，限额使用默认配置；需要替换执行侧时使用 `with_service` 注入自定义调度服务。
     pub fn new(ctx: PluginRunContext) -> Result<Self, AgentError> {
         let service = Arc::new(AgentRuntimeService::init(ctx.clone())?);
         Self::with_service(ctx, service)

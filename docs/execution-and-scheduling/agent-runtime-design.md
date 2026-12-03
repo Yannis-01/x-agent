@@ -105,7 +105,7 @@ V2 把"插件代次资源"与"业务接口"拆成两层，避免 Runtime 既是�
 - **分层**：`AgentRuntimePlugin`（Cordis 入口）→ `AgentRuntimeController`（实现契约，只转发）→ `AgentRuntimeService`（内部调度函数，不实现契约）→ `AgentInstance`（单会话执行）。
 - **装配顺序**：`AgentRuntimeController::new(ctx)` 解析可选模型服务并构造唯一的 `AgentRuntimeService`，再经 `with_service` 登记代次清理（`shutdown(AbortActive)`）。插件入口 `apply(&self, ctx)` 只做"实例化 Controller + `ctx.provide`"，不再接收模型或配置入参。
 - **上下文传递**：`PluginRunContext` 沿 Controller → Service → Instance → Worker 向下游传递；契约 `AgentContext` 保持纯数据不变。
-- **模型依赖**：宿主模型以 `SharedModel` 服务发布（`Service::NAME = codeagent.agent_runtime.model`），由宿主在挂载 Runtime 前发布；实例创建路径解析并装配 `DefaultLoopFactory`，模型不进入 Controller/Service 的对外状态。未发布模型服务时退回进程内占位模型，保证无模型启动仍可运行。
+- **模型依赖**：宿主通过 `LlmRuntimePlugin` 发布 `LlmRuntimeService`。Loop 在模型请求阶段通过 `plugin_ctx` 查找服务并调用 `LlmRuntimeApi`。服务缺席时跳过请求。
 - **实例目录**：`SessionId → AgentEntry` 的映射由 `AgentRuntimeService` 持有；每次 `promptAsync`/`runAgent` 按 `sessionId` 创建或复用 `AgentInstance`，实例数量由 `RuntimeConfig.max_instances` 约束。
 
 ## 3. 标识与生命周期
@@ -1191,13 +1191,13 @@ pub enum AgentError {
 
 ```text
 crates/core/plugins/execution-and-scheduling/agent-runtime/src/
-├── lib.rs                # 公开导出：AgentRuntimeController / AgentRuntimeService / AgentRuntimePlugin / AgentHandle / DefaultLoopFactory / SharedModelPlugin / InMemorySessionDelegate
+├── lib.rs                # 公开导出：AgentRuntimeController / AgentRuntimeService / AgentRuntimePlugin / AgentHandle / DefaultLoopFactory / LlmRuntimePlugin / InMemorySessionDelegate
 ├── descriptor.rs         # 插件描述符
-├── plugin.rs             # Cordis 适配入口：AgentRuntimePlugin / SharedModelPlugin，只实例化并 ctx.provide
+├── plugin.rs             # Cordis 适配入口：AgentRuntimePlugin / LlmRuntimePlugin，只实例化并 ctx.provide
 ├── v1/                   # 迁移期持久 Turn 内核（本设计不展开）
 └── v2/
     ├── mod.rs            # 声明 delegates / loop_runtime / runtime 三个模块
-    ├── delegates.rs      # 外部执行占位（SharedModel / DefaultContext / EmptyDelegates / DelayedMockModel）
+    ├── conversation_history.rs # V2 已完成问答的会话历史
     ├── loop_runtime/
     │   ├── mod.rs        # EngineFactory / DefaultLoopFactory / EngineHandle：创建句柄、状态观测与取消受理
     │   ├── engine.rs     # 每轮阶段编排、Finalize、续推与清理监听器汇总
@@ -1214,7 +1214,7 @@ crates/core/plugins/execution-and-scheduling/agent-runtime/src/
         └── session.rs    # prepare_session 编排 + InMemorySessionDelegate
 ```
 
-`LoopFactory` 由 **Loop 模块自己实现**（V2 为 `v2/loop_runtime/mod.rs` 的 `EngineFactory`，crate 根导出 `DefaultLoopFactory`）；Runtime 侧只持有注入的泛型 `Arc<F>`（`F: LoopFactory`），不构造 `LoopEngine` / `LoopContext` 等内部对象。V2 的装配顺序是：`AgentRuntimeController::new(ctx)` 从 `ctx` 解析可选 `SharedModel` 服务并构造唯一的 `AgentRuntimeService`（持有 `ctx`、`RuntimeConfig`、`Arc<F>`、`SessionDelegate`、对话历史与实例目录）→ `AgentRuntimeController::with_service` 在 `ctx` 上登记代次清理 → 创建者构造 `AgentInstance` 时把 `ctx` 与 `Arc<F>` 交给常驻 worker（实例本身不保存工厂字段）。
+`LoopFactory` 由 **Loop 模块自己实现**（V2 为 `v2/loop_runtime/mod.rs` 的 `EngineFactory`，crate 根导出 `DefaultLoopFactory`）；Runtime 侧只持有注入的泛型 `Arc<F>`（`F: LoopFactory`），不构造 `LoopEngine` / `LoopContext` 等内部对象。V2 的装配顺序是：`AgentRuntimeController::new(ctx)` 用 `ctx` 绑定默认 Loop 工厂并构造唯一的 `AgentRuntimeService`（持有 `ctx`、`RuntimeConfig`、`Arc<F>`、`SessionDelegate`、对话历史与实例目录）→ `AgentRuntimeController::with_service` 在 `ctx` 上登记代次清理 → 创建者构造 `AgentInstance` 时把 `ctx` 与 `Arc<F>` 交给常驻 worker（实例本身不保存工厂字段）。
 
 `v2/loop_runtime/` 的其余内部模块（Turn、Phase、Finalize、Continuation、Lifecycle）按 Loop V5 的模块结构组织，Runtime 不引用：`runtime` 只依赖 `LoopFactory::create`、`LoopHandle::{run, abort, status}` 与 `LoopReport`。
 
@@ -2150,7 +2150,7 @@ sequenceDiagram
 | `Api` | 对外业务接口契约 | Runtime 代次 | `AgentRuntimeApi` |
 | `Controller` | 实现契约、持有 ctx 与内部调度服务的门面 | Runtime 代次 | `AgentRuntimeController` |
 | `Service` | 内部调度实现，不实现对外契约 | Runtime 代次 | `AgentRuntimeService` |
-| `Plugin` | Cordis 插件适配对象，实现 `Plugin` 并发布服务 | 插件代次 | `AgentRuntimePlugin`、`SharedModelPlugin` |
+| `Plugin` | Cordis 插件适配对象，实现 `Plugin` 并发布服务 | 插件代次 | `AgentRuntimePlugin`、`LlmRuntimePlugin` |
 
 规则：
 
@@ -2195,7 +2195,7 @@ sequenceDiagram
 | `AgentRuntime`（六字段调度器） | `AgentRuntimeService<F, S>` | 字段 `ctx`、`runtime_id`、`runtime_config`、`loop_factory`、`session_preparer`、`conversation_history`、`instance_directory` |
 | `AgentRuntime`（服务） | `AgentRuntimeController { ctx, service }` | 实现 `AgentRuntimeApi`；业务入口由 Controller 暴露 |
 | `AgentService` | （合并进 `AgentRuntimeController`） | 不再单独存在 |
-| `with_model(&self, ...)` | `AgentRuntimeService::with_model(...)` + `SharedModel` 服务 | 模型在实例装配路径解析，不进入 Controller 字段 |
+| `with_model(&self, ...)` | `LlmRuntimePlugin` 发布 `LlmRuntimeService` | Loop 在模型请求阶段通过 `plugin_ctx` 解析 |
 | `Factory`（插件适配器） | `AgentRuntimePlugin` | 仅类型改名；文件保持 `v1/plugin/factory.rs`（SSOT 适配器约定），不再与 `LoopFactory` / `AgentFactory` 混名 |
 
 公共契约名、`AgentRuntimeController`、`AgentRuntimeService`、`AgentHandle`、`LoopFactory`、`LoopHandle`、`LoopContext`、`LoopReport` 保持不动。
@@ -2208,5 +2208,5 @@ sequenceDiagram
 - **`AgentFactory` 已内联。** V2 没有独立的 Factory 类型，等价的规范化与构造是 `AgentRuntimeService::normalize_request` + `AgentInstance::new`；`CreationTransaction` 与 `CreationReservation` 保留了创建事务语义。
 - **Controller / Service / Instance 三层。** `AgentRuntimeController` 是唯一注册的 Cordis 服务并实现 `AgentRuntimeApi`；`AgentRuntimeService` 只提供内部调度函数（不实现契约）；`AgentInstance` 持有 `ctx` 执行单会话 Run。接口契约位于 `core-services/src/execution-and-scheduling/runtime.rs`（`AgentRuntimeApi`）；实例句柄留在插件内部。
 - **Cordis 上下文沿链路下传。** `PluginRunContext` 由 Controller 传给 Service，再随实例交给 worker；契约 `AgentContext` 保持纯数据与可序列化，不携带框架对象。
-- **模型是可选的 Cordis 服务。** `SharedModel` 以 `codeagent.agent_runtime.model` 发布，宿主在挂载 Controller 之前提供；`AgentRuntimePlugin` 的 `Config`/`Input` 都是 `()`，`apply` 不再接收模型。Service 在实例装配路径解析模型；服务缺失时退回进程内占位模型（`DelayedMockModel`），因此未配置模型仍可启动与手测。
+- **模型是可选的 Cordis 服务。** 宿主可在挂载 Controller 前以 `codeagent.agent-runtime.llm` 发布 `LlmRuntimeService`。Loop 在请求阶段查找服务，缺席时以零次模型调用完成。
 - **宿主接入边界。** bootstrap 的 HTTP Turn 执行直接调用 V1 内核；V2 Runtime 在宿主中只服务 `/api/v2/session/{id}/prompt_async` 与 `/api/v2/session/{id}/abort`。V2 只保留进程内 `run_agent` 一条运行入口，不提供宿主持久 Turn 的接入接口。

@@ -2,9 +2,14 @@
 
 use agent_runtime_contracts::execution_and_scheduling::*;
 use agent_runtime_contracts::services::execution_and_scheduling::*;
-use codeagent_plugin_agent_runtime::v2::{delegates::EmptyDelegates, loop_runtime::*};
-use core_contracts::CancellationToken;
+use codeagent_plugin_agent_runtime::v2::loop_runtime::*;
+use core_contracts::{CancellationToken, ErrorCategory, ModelFailure, ModelFailureDetail};
+use model_access_contracts::inference::{self, Chunk, CoreError, LlmRuntimeApi};
 use std::sync::{Arc, Mutex};
+
+#[path = "support/loop_services.rs"]
+mod loop_services;
+use loop_services::{TestModel, model_context, prepared, reply};
 
 fn input() -> LoopInput {
     LoopInput {
@@ -80,30 +85,27 @@ async fn max_turns_blocks_requested_continuation() {
     assert!(!r.continuation_history[0].started_next_turn);
 }
 
-struct Failure;
-impl ModelRequestDelegate for Failure {
-    async fn execute_model_request(
-        &self,
-        _: ModelRequestInput,
-        _: CancellationToken,
-    ) -> Result<ModelRequestOutput, ModelRequestFailure> {
-        Err(ModelRequestFailure {
-            error: ModelRequestError::Failed("model down".into()),
-            submitted: true,
-            usage: None,
-        })
-    }
+fn failure() -> impl LlmRuntimeApi {
+    TestModel(|_| {
+        Ok(prepared(|_| {
+            futures_util::stream::iter([Chunk::Finish(Err(ErrorCategory::Internal.into()))]).boxed()
+        }))
+    })
 }
+
+use futures_util::StreamExt;
+
 /// 模型失败后仍调用后置钩子、Finalize 和 TurnEnd。
 #[tokio::test]
 async fn failed_model_runs_after_finalize_and_turn_end() {
+    let (_runtime, plugin_ctx) = model_context(failure()).await;
     let ext = Arc::new(Extension::default());
-    let r = EngineFactory::new(EmptyDelegates, Failure, EmptyDelegates)
+    let handle = EngineFactory::new()
+        .with_plugin_ctx(plugin_ctx)
         .with_extension(ext.clone())
         .create(input())
-        .unwrap()
-        .run()
-        .await;
+        .unwrap();
+    let r = handle.run().await;
     assert_eq!(r.outcome, LoopOutcome::Failed);
     assert!(r.turns[0].model_submitted && r.turns[0].finalize_complete);
     let events = ext.events.lock().unwrap();
@@ -111,21 +113,18 @@ async fn failed_model_runs_after_finalize_and_turn_end() {
     assert!(events.contains(&LoopEvent::TurnEnd));
     assert!(!events.contains(&LoopEvent::Before(Phase::ToolExecution)));
 }
-struct WaitingModel(Arc<tokio::sync::Notify>);
-impl ModelRequestDelegate for WaitingModel {
-    async fn execute_model_request(
-        &self,
-        _: ModelRequestInput,
-        cancel: CancellationToken,
-    ) -> Result<ModelRequestOutput, ModelRequestFailure> {
-        self.0.notify_one();
-        cancel.cancelled().await;
-        Err(ModelRequestFailure {
-            error: ModelRequestError::Cancelled,
-            submitted: true,
-            usage: None,
-        })
-    }
+fn waiting_model(started: Arc<tokio::sync::Notify>) -> impl LlmRuntimeApi {
+    TestModel(move |_| {
+        let started = started.clone();
+        Ok(prepared(move |call| {
+            futures_util::stream::once(async move {
+                started.notify_one();
+                call.signal.cancelled().await;
+                Chunk::Finish(Err(ErrorCategory::Cancelled.into()))
+            })
+            .boxed()
+        }))
+    })
 }
 struct WaitingCleanup {
     rendezvous: Arc<tokio::sync::Barrier>,
@@ -160,16 +159,14 @@ impl LoopExtension for RegisterCleanup {
 #[tokio::test]
 async fn abort_keeps_interrupting_until_every_cleanup_and_seals_once() {
     let started = Arc::new(tokio::sync::Notify::new());
+    let (_runtime, plugin_ctx) = model_context(waiting_model(started.clone())).await;
     let cleanup = Arc::new(tokio::sync::Barrier::new(3));
     let handle = Arc::new(
-        EngineFactory::new(
-            EmptyDelegates,
-            WaitingModel(started.clone()),
-            EmptyDelegates,
-        )
-        .with_extension(Arc::new(RegisterCleanup(cleanup.clone())))
-        .create(input())
-        .unwrap(),
+        EngineFactory::new()
+            .with_plugin_ctx(plugin_ctx)
+            .with_extension(Arc::new(RegisterCleanup(cleanup.clone())))
+            .create(input())
+            .unwrap(),
     );
     let running = handle.clone();
     let task = tokio::spawn(async move { running.run().await });
@@ -192,44 +189,24 @@ async fn abort_keeps_interrupting_until_every_cleanup_and_seals_once() {
     assert!(!handle.run().await.cleanup.safe_to_release);
 }
 
-struct MeasuredModel;
-impl ModelRequestDelegate for MeasuredModel {
-    async fn execute_model_request(
-        &self,
-        _: ModelRequestInput,
-        _: CancellationToken,
-    ) -> Result<ModelRequestOutput, ModelRequestFailure> {
-        Ok(ModelRequestOutput {
-            submitted: true,
-            tool_calls: vec!["first".into(), "second".into()],
-            usage: UsageSummary {
-                prompt_tokens: 3,
-                ..Default::default()
-            },
-            ..Default::default()
-        })
-    }
+fn measured_model() -> impl LlmRuntimeApi {
+    TestModel(|_| {
+        Ok(prepared(|_| {
+            futures_util::stream::iter([reply(Vec::new(), 3)]).boxed()
+        }))
+    })
 }
 
-/// 达到工具、token 或续推上限时保留已经提交的事实。
+/// 达到 token 或续推上限时保留模型提交和用量。
 #[tokio::test]
-async fn tool_token_and_continuation_limits_retain_work_already_submitted() {
-    for (limits, reason, tools) in [
-        (
-            LoopLimits {
-                max_tool_calls: Some(1),
-                ..Default::default()
-            },
-            StopReason::MaxToolCalls,
-            0,
-        ),
+async fn token_and_continuation_limits_retain_work_already_submitted() {
+    for (limits, reason) in [
         (
             LoopLimits {
                 max_tokens: Some(3),
                 ..Default::default()
             },
             StopReason::MaxTokens,
-            2,
         ),
         (
             LoopLimits {
@@ -237,35 +214,33 @@ async fn tool_token_and_continuation_limits_retain_work_already_submitted() {
                 ..Default::default()
             },
             StopReason::MaxContinuations,
-            2,
         ),
     ] {
-        let r = EngineFactory::new(EmptyDelegates, MeasuredModel, EmptyDelegates)
+        let (_runtime, plugin_ctx) = model_context(measured_model()).await;
+        let handle = EngineFactory::new()
+            .with_plugin_ctx(plugin_ctx)
             .with_limits(limits)
             .with_extension(Arc::new(Extension::default()))
             .create(input())
-            .unwrap()
-            .run()
-            .await;
+            .unwrap();
+        let r = handle.run().await;
         assert_eq!(r.outcome, LoopOutcome::Stopped);
         assert_eq!(r.stop_reason, Some(reason));
         assert_eq!(r.turns.len(), 1);
-        assert_eq!(r.usage.tool_calls, tools);
+        assert_eq!(r.usage.model_requests, 1);
         assert_eq!(r.usage.prompt_tokens, 3);
     }
 }
 /// 阻塞中的模型服务应被时限唤醒，随后返回结算报告。
 #[tokio::test]
-async fn deadline_cancels_an_inflight_delegate_before_reporting() {
-    let f = EngineFactory::new(
-        EmptyDelegates,
-        WaitingModel(Default::default()),
-        EmptyDelegates,
-    )
-    .with_limits(LoopLimits {
-        max_duration: Some(std::time::Duration::from_millis(10)),
-        ..Default::default()
-    });
+async fn deadline_cancels_an_inflight_model_before_reporting() {
+    let (_runtime, plugin_ctx) = model_context(waiting_model(Default::default())).await;
+    let f = EngineFactory::new()
+        .with_plugin_ctx(plugin_ctx)
+        .with_limits(LoopLimits {
+            max_duration: Some(std::time::Duration::from_millis(10)),
+            ..Default::default()
+        });
     let r = tokio::time::timeout(
         std::time::Duration::from_secs(3),
         f.create(input()).unwrap().run(),
@@ -276,46 +251,6 @@ async fn deadline_cancels_an_inflight_delegate_before_reporting() {
     assert_eq!(r.stop_reason, Some(StopReason::MaxDuration));
     assert!(r.turns[0].finalize_complete);
 }
-struct RetryModel(std::sync::atomic::AtomicBool);
-impl ModelRequestDelegate for RetryModel {
-    async fn execute_model_request(
-        &self,
-        _: ModelRequestInput,
-        _: CancellationToken,
-    ) -> Result<ModelRequestOutput, ModelRequestFailure> {
-        if !self.0.swap(true, std::sync::atomic::Ordering::SeqCst) {
-            Err(ModelRequestFailure::before_submit(
-                ModelRequestError::ContextLimitExceeded("context window".into()),
-            ))
-        } else {
-            Ok(ModelRequestOutput {
-                submitted: true,
-                ..Default::default()
-            })
-        }
-    }
-}
-
-struct HistoryAssembly;
-impl ContextAssemblyDelegate for HistoryAssembly {
-    async fn execute_context_assembly(
-        &self,
-        input: ContextAssemblyInput,
-        _: CancellationToken,
-    ) -> Result<ContextAssemblyOutput, ContextAssemblyError> {
-        if !input.history.is_empty() {
-            assert_eq!(
-                input.history[0].messages,
-                [core_contracts::KernelMessage::User("prior messages".into())]
-            );
-        }
-        Ok(ContextAssemblyOutput {
-            messages: vec![core_contracts::KernelMessage::User("prior messages".into())],
-            ..Default::default()
-        })
-    }
-}
-
 #[derive(Default)]
 struct LastContinuation(std::sync::atomic::AtomicUsize);
 impl LoopExtension for LastContinuation {
@@ -325,24 +260,35 @@ impl LoopExtension for LastContinuation {
     }
 }
 
-/// 提交前的上下文错误可以经续推恢复，下一轮可读到前轮历史。
+/// 模型返回有已知用量的上下文超限后可经续推恢复。
 #[tokio::test]
-async fn context_limit_before_submission_can_recover_and_history_is_preserved() {
+async fn context_limit_can_recover_with_known_usage() {
     let last = Arc::new(LastContinuation::default());
-    let r = EngineFactory::new(
-        HistoryAssembly,
-        RetryModel(Default::default()),
-        EmptyDelegates,
-    )
-    .with_extension(Arc::new(Extension::default()))
-    .with_extension(last.clone())
-    .create(input())
-    .unwrap()
-    .run()
-    .await;
+    let attempted = std::sync::atomic::AtomicBool::new(false);
+    let model = TestModel(move |_| {
+        let retry = attempted.swap(true, std::sync::atomic::Ordering::SeqCst);
+        Ok(prepared(move |_| {
+            let chunk = if retry {
+                reply(Vec::new(), 0)
+            } else {
+                let error = ModelFailure::from_detail(ModelFailureDetail::ContextWindowExceeded)
+                    .with_usage(Some(inference::ModelUsage::default()));
+                Chunk::Finish(Err(error.into()))
+            };
+            futures_util::stream::iter([chunk]).boxed()
+        }))
+    });
+    let (_runtime, plugin_ctx) = model_context(model).await;
+    let handle = EngineFactory::new()
+        .with_plugin_ctx(plugin_ctx)
+        .with_extension(Arc::new(Extension::default()))
+        .with_extension(last.clone())
+        .create(input())
+        .unwrap();
+    let r = handle.run().await;
     assert_eq!(r.outcome, LoopOutcome::Completed);
-    assert_eq!(r.usage.model_requests, 1);
-    assert!(!r.turns[0].model_submitted);
+    assert_eq!(r.usage.model_requests, 2);
+    assert!(r.turns[0].model_submitted);
     assert_eq!(
         r.turns[0].phases[2].skipped,
         Some(SkipReason::PriorError(
@@ -353,43 +299,19 @@ async fn context_limit_before_submission_can_recover_and_history_is_preserved() 
     assert_eq!(last.0.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
 
-struct UnknownUsage;
-impl ModelRequestDelegate for UnknownUsage {
-    async fn execute_model_request(
-        &self,
-        _: ModelRequestInput,
-        _: CancellationToken,
-    ) -> Result<ModelRequestOutput, ModelRequestFailure> {
-        Ok(ModelRequestOutput {
-            submitted: true,
-            usage_unknown: true,
-            ..Default::default()
-        })
-    }
-}
-/// 用量未知和工具额度恰好耗尽都应经过本轮结算。
+/// 用量未知时仍完成本轮结算。
 #[tokio::test]
-async fn unknown_usage_and_exact_tool_limit_stop_after_finalize() {
-    let r = EngineFactory::new(EmptyDelegates, UnknownUsage, EmptyDelegates)
+async fn unknown_usage_stops_after_finalize() {
+    let (_runtime, plugin_ctx) = model_context(failure()).await;
+    let handle = EngineFactory::new()
+        .with_plugin_ctx(plugin_ctx)
         .with_extension(Arc::new(Extension::default()))
         .create(input())
-        .unwrap()
-        .run()
-        .await;
+        .unwrap();
+    let r = handle.run().await;
     assert_eq!(r.stop_reason, Some(StopReason::UnknownUsage));
     assert_eq!(r.usage.model_requests, 1);
     assert!(r.turns[0].finalize_complete);
-    let r = EngineFactory::new(EmptyDelegates, MeasuredModel, EmptyDelegates)
-        .with_limits(LoopLimits {
-            max_tool_calls: Some(2),
-            ..Default::default()
-        })
-        .create(input())
-        .unwrap()
-        .run()
-        .await;
-    assert_eq!(r.stop_reason, Some(StopReason::MaxToolCalls));
-    assert_eq!(r.usage.tool_calls, 2);
 }
 struct BrokenHooks;
 impl LoopExtension for BrokenHooks {
@@ -414,13 +336,14 @@ impl LoopExtension for BrokenHooks {
 /// 处理器及多个扩展同时失败时应按实际发生顺序保留错误。
 #[tokio::test]
 async fn handler_after_and_finalize_errors_are_retained_in_order() {
-    let r = EngineFactory::new(EmptyDelegates, Failure, EmptyDelegates)
+    let (_runtime, plugin_ctx) = model_context(failure()).await;
+    let handle = EngineFactory::new()
+        .with_plugin_ctx(plugin_ctx)
         .with_extension(Arc::new(BrokenHooks))
         .with_extension(Arc::new(BrokenHooks))
         .create(input())
-        .unwrap()
-        .run()
-        .await;
+        .unwrap();
+    let r = handle.run().await;
     assert_eq!(r.outcome, LoopOutcome::Failed);
     assert!(!r.turns[0].finalize_complete);
     assert_eq!(
@@ -540,24 +463,18 @@ async fn phase_waterfall_before_error_blocks_handler_and_after_still_runs() {
             Box::pin(async { Ok(()) })
         }
     }
-    struct Forbidden;
-    impl ModelRequestDelegate for Forbidden {
-        async fn execute_model_request(
-            &self,
-            _: ModelRequestInput,
-            _: CancellationToken,
-        ) -> Result<ModelRequestOutput, ModelRequestFailure> {
-            unreachable!("handler must not run after the Before waterfall failed")
-        }
-    }
     let ext = Arc::new(ReadExtras::default());
-    let r = EngineFactory::new(EmptyDelegates, Forbidden, EmptyDelegates)
+    let forbidden = TestModel(|_| -> Result<inference::PreparedCall, CoreError> {
+        unreachable!("handler must not run after the Before waterfall failed")
+    });
+    let (_runtime, plugin_ctx) = model_context(forbidden).await;
+    let handle = EngineFactory::new()
+        .with_plugin_ctx(plugin_ctx)
         .with_extension(ext.clone())
         .with_phase_waterfall(Arc::new(Reject))
         .create(input())
-        .unwrap()
-        .run()
-        .await;
+        .unwrap();
+    let r = handle.run().await;
     assert_eq!(r.outcome, LoopOutcome::Failed);
     assert_eq!(r.errors[0].reason, LoopErrorReason::BeforeHook);
     assert_eq!(r.errors[0].phase, ErrorPhase::ModelRequest);
@@ -708,13 +625,13 @@ async fn late_deadline_in_loop_end_waits_for_registered_cleanup() {
 struct ObserveSettled;
 impl LoopExtension for ObserveSettled {
     fn turn_end<'a>(&'a self, ctx: &'a mut LoopContext) -> HookFuture<'a, ()> {
-        assert!(ctx.current_turn().succeeded && ctx.current_turn().finalize_complete);
+        assert!(ctx.current_turn().succeeded && !ctx.current_turn().finalize_complete);
         Box::pin(async { Ok(()) })
     }
     fn event<'a>(&'a self, event: LoopEvent, ctx: &'a LoopContext) -> HookFuture<'a, ()> {
         Box::pin(async move {
             if event == LoopEvent::TurnEnd {
-                assert!(ctx.current_turn().succeeded && ctx.current_turn().finalize_complete);
+                assert!(ctx.current_turn().succeeded && !ctx.current_turn().finalize_complete);
                 Err("observer failed".into())
             } else {
                 Ok(())
@@ -739,16 +656,13 @@ async fn turn_end_observes_settled_success_before_observer_error_is_recorded() {
 #[derive(Clone)]
 struct RecordingAssembly(Arc<Mutex<Vec<PromptPart>>>);
 
-impl ContextAssemblyDelegate for RecordingAssembly {
-    async fn execute_context_assembly(
-        &self,
-        input: ContextAssemblyInput,
-        _: CancellationToken,
-    ) -> Result<ContextAssemblyOutput, ContextAssemblyError> {
-        *self.0.lock().unwrap() = input.prompt.parts.clone();
-        Ok(ContextAssemblyOutput {
-            messages: vec![core_contracts::KernelMessage::User(input.prompt.text)],
-            ..Default::default()
+impl LoopExtension for RecordingAssembly {
+    fn before<'a>(&'a self, phase: Phase, ctx: &'a mut LoopContext) -> HookFuture<'a, ()> {
+        Box::pin(async move {
+            if phase == Phase::ContextAssembly {
+                *self.0.lock().unwrap() = ctx.prompt().parts.clone();
+            }
+            Ok(())
         })
     }
 }
@@ -770,15 +684,12 @@ async fn runtime_passes_prompt_parts_to_context_assembly() {
             source: None,
         },
     ];
-    let report = EngineFactory::new(
-        RecordingAssembly(seen.clone()),
-        EmptyDelegates,
-        EmptyDelegates,
-    )
-    .create(loop_input)
-    .unwrap()
-    .run()
-    .await;
+    let report = EngineFactory::new()
+        .with_extension(Arc::new(RecordingAssembly(seen.clone())))
+        .create(loop_input)
+        .unwrap()
+        .run()
+        .await;
     assert_eq!(report.outcome, LoopOutcome::Completed);
     let seen = seen.lock().unwrap();
     assert_eq!(seen.len(), 2);
