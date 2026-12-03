@@ -4,7 +4,7 @@ use crate::storage::{
     ArtifactDirectory, SessionArtifact, SessionDeletionFence, SqliteStore, StorageError,
     StorageResult,
 };
-use core_contracts::{
+use session_management_contracts::{
     SessionDeletion, SessionDeletionCommit, SessionDeletionError, SessionDeletionPreview,
     SessionDeletionStore,
 };

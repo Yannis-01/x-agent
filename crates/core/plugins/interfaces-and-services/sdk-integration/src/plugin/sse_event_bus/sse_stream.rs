@@ -12,8 +12,8 @@ use super::{
 };
 use axum::response::sse::{Event as SseEvent, Sse};
 use core_contracts::sse_event::{ReplayTruncated, ServerEvent, TruncationReason};
-use core_services::sse_event::SseEventBusService;
 use futures_util::{Future, FutureExt, Stream, stream};
+use sdk_integration_contracts::services::sse_event::SseEventBusService;
 use std::{io, pin::Pin, time::Duration, vec::IntoIter};
 use tokio::{
     sync::broadcast::{Receiver, error::RecvError},

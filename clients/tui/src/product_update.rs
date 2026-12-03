@@ -1,12 +1,5 @@
 use crate::{Result, screen::safe_line};
-use core_contracts::updates::UpdateError;
-use core_sdk::{
-    Client, ClientError, UpdateStream,
-    protocol::updates::{
-        ApplyRequest, DownloadRequest, InstallRequest, InstallResult, UpdateCheck, UpdateFrame,
-        UpdateInfo, UpdateKind, VersionAccess,
-    },
-};
+use core_sdk::{Client, ClientError, UpdateStream};
 use std::{
     error::Error,
     fmt,
@@ -15,6 +8,11 @@ use std::{
     time::Duration,
 };
 use tokio::sync::mpsc;
+use updates_and_operations_contracts::updates::UpdateError;
+use updates_and_operations_contracts::wire::{
+    ApplyRequest, DownloadRequest, InstallRequest, InstallResult, UpdateCheck, UpdateFrame,
+    UpdateInfo, UpdateKind, VersionAccess,
+};
 
 pub(crate) const POLL_INTERVAL: Duration = Duration::from_secs(5 * 60);
 
@@ -200,7 +198,7 @@ pub(crate) fn background_check_with_admission(
         .capabilities()
         .features
         .iter()
-        .any(|feature| feature == core_sdk::protocol::updates::FEATURE);
+        .any(|feature| feature == updates_and_operations_contracts::wire::FEATURE);
     advertised.then(|| {
         let client = client.clone();
         async move {

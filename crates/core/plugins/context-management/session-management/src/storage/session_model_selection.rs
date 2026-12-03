@@ -4,7 +4,9 @@ use crate::storage::{
     SqliteStore, StorageError, StorageResult, session_create::LOCAL_OWNER,
     session_lifecycle::require_open_session, session_recovery::read_session_recovery,
 };
-use core_contracts::{ModelRef, ModelSelectionError, ModelSelectionStore, TurnAdmissionScope};
+use agent_runtime_contracts::TurnAdmissionScope;
+use core_contracts::ModelRef;
+use model_access_contracts::{ModelSelectionError, ModelSelectionStore};
 use rusqlite::{Connection, OptionalExtension, params};
 
 impl SqliteStore {

@@ -1,6 +1,6 @@
 use super::*;
 use crate::resource::{Medium, ResourceRegistry};
-use core_contracts::storage::DbFilter;
+use storage_contracts::storage::DbFilter;
 
 /// 直接检查实际受管理的连接，避免另开指向同一 inode 的文件描述符。
 #[test]

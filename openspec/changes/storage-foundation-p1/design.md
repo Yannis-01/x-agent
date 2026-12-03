@@ -73,14 +73,14 @@ Harness 引用基于本轮重新核对的 841f76d3c51966375ebed9b25512ebce4ac020
 | `scripts/tests/test_plugin_boundaries.py` | 新身份的目录门禁回归 | `scripts/check_ssot_layout.py::check_layout` | 1 |
 | `scripts/tests/test_ssot_layout.py` | 重复身份回归按错误类别断言 | `scripts/check_ssot_layout.py::check_layout` | 1 |
 | `docs/plugin-boundaries.md` | 同步逻辑归属 | `specs/storage-resources/spec.md::Requirement: 类型化服务和范围` | 1 |
-| `crates/core/contracts/core-contracts/src/plugin_descriptor.rs` | 由现有脚本生成目录表 | `scripts/generate_core_plugin_catalog.py::generate` | 1 |
-| `crates/core/contracts/core-contracts/src/lib.rs` | 导出 storage 契约 | `specs/storage-resources/spec.md::Requirement: 类型化服务和范围` | 1 |
-| `crates/core/contracts/core-contracts/src/storage/mod.rs` | 契约导出 | `specs/storage-resources/spec.md::Requirement: 类型化服务和范围` | 1 |
-| `crates/core/contracts/core-contracts/src/storage/backend.rs` | DatabaseOpener、DatabaseBackend、JsonlBackend、FileBackend 和共同 Future 类型 | `specs/storage-resources/spec.md::Requirement: 后端独立装配`、`specs/storage-database/spec.md::Requirement: 受管理数据库借用` | 1 |
-| `crates/core/contracts/core-contracts/src/storage/types.rs` | DbValue/DbFilter/回调/句柄 | `specs/storage-database/spec.md::Requirement: 值和查询` | 1 |
-| `crates/core/contracts/core-contracts/src/storage/error.rs` | 稳定错误与执行阶段 | `specs/storage-resources/spec.md::Requirement: 有界接纳` | 1 |
-| `crates/core/contracts/core-services/src/base/mod.rs` | 导出具体 StorageService | `specs/storage-resources/spec.md::Requirement: 类型化服务和范围` | 1 |
-| `crates/core/contracts/core-services/src/base/storage.rs` | 具体 Service，委托后端 | `specs/storage-resources/spec.md::Requirement: 类型化服务和范围` | 1 |
+| `../CodeAgentContracts/crates/core-contracts/src/plugin_descriptor.rs` | 由现有脚本生成目录表 | `scripts/generate_core_plugin_catalog.py::generate` | 1 |
+| `../CodeAgentContracts/crates/core-contracts/src/lib.rs` | 导出 storage 契约 | `specs/storage-resources/spec.md::Requirement: 类型化服务和范围` | 1 |
+| `../CodeAgentContracts/crates/storage-contracts/src/storage/mod.rs` | 契约导出 | `specs/storage-resources/spec.md::Requirement: 类型化服务和范围` | 1 |
+| `../CodeAgentContracts/crates/storage-contracts/src/storage/backend.rs` | DatabaseOpener、DatabaseBackend、JsonlBackend、FileBackend 和共同 Future 类型 | `specs/storage-resources/spec.md::Requirement: 后端独立装配`、`specs/storage-database/spec.md::Requirement: 受管理数据库借用` | 1 |
+| `../CodeAgentContracts/crates/storage-contracts/src/storage/types.rs` | DbValue/DbFilter/回调/句柄 | `specs/storage-database/spec.md::Requirement: 值和查询` | 1 |
+| `../CodeAgentContracts/crates/storage-contracts/src/storage/error.rs` | 稳定错误与执行阶段 | `specs/storage-resources/spec.md::Requirement: 有界接纳` | 1 |
+| `../CodeAgentContracts/crates/storage-contracts/src/services/mod.rs` | 导出具体 StorageService | `specs/storage-resources/spec.md::Requirement: 类型化服务和范围` | 1 |
+| `../CodeAgentContracts/crates/storage-contracts/src/services/storage.rs` | 具体 Service，委托后端 | `specs/storage-resources/spec.md::Requirement: 类型化服务和范围` | 1 |
 | `crates/core/plugins/infrastructure/storage/Cargo.toml` | 唯一实现 crate 和元数据 | `specs/storage-resources/spec.md::Requirement: 类型化服务和范围` | 1 |
 | `crates/core/plugins/infrastructure/storage/src/lib.rs` | 根导出 | `specs/storage-resources/spec.md::Requirement: 类型化服务和范围` | 1 |
 | `crates/core/plugins/infrastructure/storage/src/config.rs` | 技术配置/限额 | `specs/storage-resources/spec.md::Requirement: 有界接纳` | 1 |

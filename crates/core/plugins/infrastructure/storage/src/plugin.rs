@@ -5,8 +5,8 @@ use std::{io, sync::Arc};
 use cordis_plugin_sdk::{
     GenerationCancellation, InjectSpec, Plugin, PluginRunContext, ResourceError, Service,
 };
-use core_contracts::storage::StorageError;
-use core_services::StorageService;
+use storage_contracts::services::StorageService;
+use storage_contracts::storage::StorageError;
 
 use crate::{
     LocalFileBackend, LocalJsonlBackend, LocalSqliteBackend, StorageConfig,

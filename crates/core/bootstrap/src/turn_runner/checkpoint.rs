@@ -5,11 +5,12 @@ use crate::{
     ServerState, TurnPersistenceError,
     persistence::{SNAPSHOT_SCHEMA_VERSION, durable_write},
 };
+use authorization_and_approval_contracts::RuntimeApprovalStore;
 use codeagent_plugin_agent_runtime::v1::agent_loop::{
     CheckpointSealKey, KernelContext, TurnCheckpoint, TurnMachine,
 };
 use codeagent_plugin_agent_runtime::v1::application::TurnSnapshot;
-use core_contracts::{ApprovalId, RuntimeApprovalStore, TurnId, TurnState, WorkspaceId};
+use core_contracts::{ApprovalId, TurnId, TurnState, WorkspaceId};
 use tokio::sync::watch;
 
 mod renewal;
@@ -183,7 +184,7 @@ pub(crate) fn selected_store(
     state
         .runtime_approval()
         .ok_or(TurnRunnerError::CheckpointStorage(
-            core_contracts::RuntimeApprovalStoreError::Unavailable,
+            authorization_and_approval_contracts::RuntimeApprovalStoreError::Unavailable,
         ))
 }
 

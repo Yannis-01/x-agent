@@ -1,14 +1,14 @@
-use core_contracts::capability::*;
-pub use core_services::base::PolicyService;
-use core_services::base::{
+pub use authorization_and_approval_contracts::services::PolicyService;
+use authorization_and_approval_contracts::services::{
     GatewayAccess, GatewayGuard, GatewaySource, GatewaySourceId, PolicyBackend,
 };
+use core_contracts::capability::*;
 use std::collections::BTreeSet;
 // 可信 Policy 的 Cordis generation 与共享审批状态。
 
 use crate::gateway::CapabilityGateway;
+use authorization_and_approval_contracts::services::PolicyRules;
 use cordis_plugin_sdk::{GenerationCancellation, InjectSpec, Plugin, PluginRunContext, Service};
-use core_services::base::PolicyRules;
 use std::{
     convert::Infallible,
     io,

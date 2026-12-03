@@ -1,7 +1,7 @@
 //! 持久化恢复记录到应用动作的确定性转换。
 
 use crate::v1::recovery::model::RecoveryAction;
-use core_contracts::recovery::{RecoverableTurn, RecoveryState};
+use agent_runtime_contracts::recovery::{RecoverableTurn, RecoveryState};
 
 pub(crate) fn build_actions(
     state: RecoveryState,

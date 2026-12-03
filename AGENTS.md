@@ -10,14 +10,14 @@
 
 - Cordis 框架（`cordis-rs`、`cordis-plugin-sdk`、`cordis-loader`）及其文档、API 生成链路和分层门禁在独立工程 CodeAgent-Cordis 维护；不在本仓修改、复制其实现或接口清单。
 - 本仓通过根 `Cargo.toml` 的 `[workspace.dependencies]` 以 git 依赖引入：`git = "ssh://git@atomgit.com/rit-cac/CodeAgent-Cordis.git", tag = "v0.2.0"`，各 crate 写 `workspace = true`。标签与 `cordis-rs` 的版本号一致；升级时改标签并用 `cargo update` 重新解析，`Cargo.lock` 记录标签解析到的提交。开发者和 CI 需要对该仓库的 SSH 读权限；本机联调可在根 `Cargo.toml` 用 `[patch."ssh://git@atomgit.com/rit-cac/CodeAgent-Cordis.git"]` 指向本地检出，但补丁不提交。
-- 插件只使用 `cordis-plugin-sdk`；`bootstrap`、`core-services` 和 `apps/server` 的测试可直接使用 `cordis-rs`；客户端（`clients/`、`core-sdk`）不得依赖 Cordis。`python -B scripts/check_plugin_boundaries.py` 校验这些边界：工作区之外唯一的依赖来源是 CodeAgent-Cordis 仓库的 git 依赖，路径依赖不得离开工作区。
+- 插件只使用 `cordis-plugin-sdk`；`bootstrap`、`core-runtime-services` 和 `apps/server` 的测试可直接使用 `cordis-rs`；客户端（`clients/`、`core-sdk`）不得依赖 Cordis。`python -B scripts/check_plugin_boundaries.py` 校验这些边界：工作区之外唯一的依赖来源是 CodeAgent-Cordis 仓库和 CodeAgentContracts 仓库的 git 依赖，路径依赖不得离开工作区。
 - 运行证据、审计快照及性能结果只写入忽略的 `tmp/`、`target/` 或 CI 制品。
 
 ## Cordis 插件模块
 
 - 插件设计先从业务目标、应有行为、状态与资源所有权推导职责和生命周期，再映射当前 rust-cordis 接口；不要直接用现有接口或示例限定插件设计。设计与接口存在差距时，先做[问题归因](docs/developer-guide.md#12-区分插件问题与框架问题)。
 - rust-cordis 接口缺失、实现缺陷或只能绕行的问题，记录到 [followup 台账](https://atomgit.com/rit-cac/CodeAgent-Cordis/blob/master/docs/cordis-followups.md)，明确插件和框架负责人并反馈。先用有边界且可验证的 workaround 推进开发；框架更新后由插件负责人完成替换和临时方案清理，在最终提交状态下重跑原复现及受影响回归，以通过结果关闭跟进项。
-- 业务插件放在 `crates/core/plugins/<业务域>/<L2>/`，业务域使用 `docs/plugin-boundaries.md` 中的八个领域。`package.metadata.codeagent` 声明相同的领域及逻辑职责；每个已交付 L2 唯一一个 crate；L0 公共端口和 Service 契约统一放在 `crates/core/contracts/`，传输 DTO 放在 `crates/core/wire/core-wire/`。
+- 业务插件放在 `crates/core/plugins/<业务域>/<L2>/`，业务域使用 `docs/plugin-boundaries.md` 中的八个领域。`package.metadata.codeagent` 声明相同的领域及逻辑职责；每个已交付 L2 唯一一个 crate；Agent 核心插件与公共能力的契约在独立仓 CodeAgentContracts，按单元聚合为 `<名称>-contracts` crate（Service 槽在其 `services` 模块），每个单元的领域端口在 crate 的根模块；跨插件共享的基础契约在 `core-contracts`，事件语义在 `core-domain-events`，尚未按单元归位的传输 DTO 在 `core-wire`，Core 以固定到发布标签的 git 依赖引入；业务与扩展插件的端口、Service 槽和传输 DTO 放在 `crates/core/contracts/<插件>-contracts/`，由该插件的实现和直接消费方依赖，例如 `updates-and-operations-contracts`；归属按依赖方向判定，核心插件与公共能力消费或实现的契约进入契约仓。依赖 Core 自身 crate 或传输运行时的 Service 槽（HTTP 监听、边缘传输、Worker 宿主、生命周期、运维排空）放在 `crates/core/contracts/core-runtime-services/`；SDK、CLI 契约与插件清单也放在 `crates/core/contracts/`，其中插件清单由 `scripts/generate_core_plugin_catalog.py` 生成到 `core-plugin-catalog`。
 - `crates/core/plugins/` 下的 Rust crate 统一使用 `src/plugin.rs` 作为 Cordis 适配入口。生命周期实现、类型化 Service 发布及代次控制集中在 `plugin` 模块，较大的适配按职责拆入 `src/plugin/`。
 - 工具、模型和存储等业务实现保留各自的职责模块。插件入口通过 crate 根重新导出公共类型。验证插件生命周期的主集成套件使用 `tests/plugin.rs`。
 

@@ -1,6 +1,6 @@
 use crate::{Auth, Capability, Contract, RequestType, Response, Schema};
-use core_wire::requests::skill::SkillRemoveBody;
-use core_wire::responses::skill::SkillRemoveResponse200;
+use extension_management_contracts::requests::skill::SkillRemoveBody;
+use extension_management_contracts::responses::skill::SkillRemoveResponse200;
 
 pub const SKILL_REMOVE: Contract = Contract {
     id: "skill.remove",

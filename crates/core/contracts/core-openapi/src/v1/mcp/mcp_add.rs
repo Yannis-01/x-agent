@@ -1,7 +1,7 @@
 use crate::{Auth, Capability, Contract, RequestType, Response, Schema};
-use core_wire::requests::mcp::McpAddBody;
-use core_wire::requests::mcp::McpAddQuery;
-use core_wire::responses::mcp::McpAddResponse200;
+use extension_management_contracts::requests::mcp::McpAddBody;
+use extension_management_contracts::requests::mcp::McpAddQuery;
+use extension_management_contracts::responses::mcp::McpAddResponse200;
 
 pub const MCP_ADD: Contract = Contract {
     id: "mcp.add",

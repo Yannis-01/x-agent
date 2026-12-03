@@ -1,12 +1,12 @@
 //! 本机故障报告适配；主库观察任务由插件管理。
 use super::{ReasonCode, StatusFile, maintenance_notice::MaintenanceNotice};
+pub(super) use agent_runtime_contracts::services::PrimaryWatchService;
 pub(super) use codeagent_plugin_runtime_diagnostics::PrimaryWatchPlugin;
 #[cfg(test)]
 use codeagent_plugin_session_management::storage::SqliteStore;
 use cordis_rs::GenerationCancellation;
 #[cfg(test)]
 use cordis_rs::Service;
-pub(super) use core_services::base::PrimaryWatchService;
 use futures_util::FutureExt;
 use std::{fs::File, io, path::PathBuf, sync::Arc, time::Duration};
 use tokio::sync::watch;
@@ -20,7 +20,7 @@ pub(super) struct PrimaryWatchConfig {
     pub(super) notices: watch::Sender<Option<MaintenanceNotice>>,
 }
 
-impl From<PrimaryWatchConfig> for core_services::base::PrimaryWatchSettings {
+impl From<PrimaryWatchConfig> for agent_runtime_contracts::services::PrimaryWatchSettings {
     fn from(config: PrimaryWatchConfig) -> Self {
         let PrimaryWatchConfig {
             data_dir,

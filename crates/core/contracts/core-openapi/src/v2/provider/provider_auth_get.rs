@@ -1,6 +1,6 @@
 use crate::{Auth, Capability, Contract, RequestType, Response, Schema};
-use core_wire::requests::provider::ProviderAuthGetBody;
-use core_wire::responses::provider::ProviderAuthGetResponse200;
+use model_providers_contracts::requests::provider::ProviderAuthGetBody;
+use model_providers_contracts::responses::provider::ProviderAuthGetResponse200;
 
 pub const PROVIDER_AUTH_GET: Contract = Contract {
     id: "provider.auth.get",

@@ -15,7 +15,6 @@ use crate::releases::{
     DownloadedFormat, ReleaseBackend, ReleaseQueryConfig, RemoteRelease, legacy_installer_kind,
     matches_platform, same_commit, valid_url,
 };
-use core_contracts::updates::UpdateError;
 use serde::Deserialize;
 use std::{
     env,
@@ -24,6 +23,7 @@ use std::{
     path::{Path, PathBuf},
 };
 use tempfile::TempPath;
+use updates_and_operations_contracts::updates::UpdateError;
 use url::Url;
 
 const TASK_FILE: &str = "update-task.json";

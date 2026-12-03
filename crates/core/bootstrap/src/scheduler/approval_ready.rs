@@ -1,10 +1,11 @@
 //! 汇总已决审批，数据库读取不占用异步调度线程。
 
 use crate::ServerState;
-use codeagent_plugin_agent_runtime::v1::application::TurnSnapshot;
-use core_contracts::{
-    LinkedApprovalState, ReadyApproval, RuntimeApprovalStoreError, TurnId, TurnState,
+use authorization_and_approval_contracts::{
+    LinkedApprovalState, ReadyApproval, RuntimeApprovalStoreError,
 };
+use codeagent_plugin_agent_runtime::v1::application::TurnSnapshot;
+use core_contracts::{TurnId, TurnState};
 use std::collections::HashMap;
 use tokio::task::{JoinHandle, spawn_blocking};
 

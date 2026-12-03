@@ -5,7 +5,7 @@ use crate::{
     worker_route::{VerifiedWorkerRoute, cancelled},
 };
 use core_contracts::CallContext;
-use core_services::worker_host::remote::RemoteError;
+use core_runtime_services::worker_host::remote::RemoteError;
 use external_wire::worker::InvokeRequest;
 use std::future::pending;
 use tokio::time::timeout_at;

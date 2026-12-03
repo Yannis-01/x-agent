@@ -1,0 +1,12 @@
+[package]
+name = "model-providers-contracts"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Transport DTOs of the model provider management operations owned by the model_providers plugin"
+
+[dependencies]
+core-wire = { workspace = true }
+schemars = "1.2.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

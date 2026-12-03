@@ -1,6 +1,6 @@
 use crate::{Auth, Capability, Contract, RequestType, Response, Schema};
-use core_wire::requests::provider::ProviderDisableBody;
-use core_wire::responses::provider::ProviderDisableResponse200;
+use model_providers_contracts::requests::provider::ProviderDisableBody;
+use model_providers_contracts::responses::provider::ProviderDisableResponse200;
 
 pub const PROVIDER_DISABLE: Contract = Contract {
     id: "provider.disable",

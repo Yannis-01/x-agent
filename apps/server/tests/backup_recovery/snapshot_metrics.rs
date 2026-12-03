@@ -1,6 +1,7 @@
 //! 通过真实分支事件跨过快照阈值，核对回环 OTLP 的已发布样本。
 
-use super::{otlp_fixture::MetricsFixture, *};
+use super::otlp_fixture::MetricsFixture;
+use super::*;
 use opentelemetry_proto::tonic::metrics::v1::metric::Data;
 use rusqlite::Connection;
 use serde_json::json;

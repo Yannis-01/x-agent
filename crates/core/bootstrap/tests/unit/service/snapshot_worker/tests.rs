@@ -1,7 +1,7 @@
 use super::*;
 use codeagent_plugin_session_management::storage::SqliteStore;
 use cordis_rs::{FiberHandle, PreparedPlugin, Runtime};
-use core_contracts::{
+use session_management_contracts::{
     SnapshotCaptureError, SnapshotCaptureReceipt, SnapshotCaptureRequest, SnapshotTrigger,
 };
 use std::sync::atomic::{AtomicUsize, Ordering};

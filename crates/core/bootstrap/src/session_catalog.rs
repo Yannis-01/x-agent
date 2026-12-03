@@ -10,8 +10,8 @@ use axum::{
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use core_contracts::SessionCatalogEntry;
 use serde::{Deserialize, Serialize};
+use session_management_contracts::SessionCatalogEntry;
 use time::{OffsetDateTime, UtcOffset, format_description::well_known::Rfc3339};
 
 mod backend;

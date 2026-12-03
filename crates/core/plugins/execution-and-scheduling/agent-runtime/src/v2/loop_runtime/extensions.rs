@@ -1,13 +1,15 @@
 //! Loop 扩展在指定边界串行运行，中断后的资源清理由独立监听器并行完成。
 
 use super::LoopContext;
-use core_contracts::execution_and_scheduling::RunId;
+use agent_runtime_contracts::execution_and_scheduling::RunId;
 use futures_util::future::BoxFuture;
 
 /// 钩子的生命周期绑定本次上下文借用，错误消息由引擎附加阶段分类。
 pub type HookFuture<'a, T> = BoxFuture<'a, Result<T, String>>;
 
-use core_contracts::execution_and_scheduling::{Continuation, LoopEvent, Phase, PhaseResult};
+use agent_runtime_contracts::execution_and_scheduling::{
+    Continuation, LoopEvent, Phase, PhaseResult,
+};
 /// 按优先级和注册顺序串行调用；前一模块写入的数据可供后续模块读取。
 pub trait LoopExtension: Send + Sync {
     /// 数值较小者先执行，相同值沿用注册先后。

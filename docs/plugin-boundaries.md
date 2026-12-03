@@ -13,11 +13,10 @@ crates/
     bootstrap/                       # 选择实现、装配、HTTP 路由及关停
       src/runtime.rs                 # 私有 Tokio 初始化、执行与退出支撑
     contracts/
-      core-contracts/                # 领域 DTO、错误、端口、逻辑 ID 与预留端口
-      core-services/                 # 进程内类型化 Service；含 edge/worker_host 端口
-      core-domain-events/            # 持久领域事件，不等于 Cordis 进程内事件
+      core-runtime-services/          # Core 专有的类型化 Service：HTTP 监听、edge/worker_host 端口与生命周期
       core-sdk/                      # 公开协议的客户端通信实现
-    wire/core-wire/                  # 纯 HTTP / 错误 / 事件传输 DTO
+      <插件>-contracts/               # 各业务插件的契约子 crate
+      core-plugin-catalog/           # 由插件清单生成的逻辑插件目录数据
     plugins/<L1>/<L2>/               # 每个已交付 L2 唯一一个 Plugin Crate
   compatibility/
     external-wire/                  # 当前 Worker Protobuf 编译与传输类型
@@ -44,7 +43,7 @@ Cordis 运行时不在本仓：`cordis-rs`、`cordis-plugin-sdk`、`cordis-loade
 
 `bootstrap/src/runtime.rs` 只负责执行器创建、执行入口与退出，不单独形成 crate。Context、Fiber、Registry、Service、Event 和资源生命周期仍只由 `cordis-rs` 实现。原 `agent-kernel` 的持久 Turn 循环位于 `agent-runtime/src/v1/agent_loop`，由 HTTP 路径使用。
 
-根目录 `contracts/` 保存跨语言 Proto、JSON Schema 和逻辑插件清单；`crates/core/contracts/` 保存 Rust 领域端口、Service 及 SDK。例如，`contracts/schemas/codeagent/v1/client/CreateSession.schema.json` 规定客户端 JSON 请求字段，`core-contracts::SessionCreator` 规定进程内创建会话的 Rust 接口，`core-services::SessionCreateService` 提供 Cordis 服务槽。传输边界负责解析、鉴权并转换为内部命令。
+根目录 `contracts/` 保存跨语言 Proto、JSON Schema 和逻辑插件清单；`crates/core/contracts/` 保存 Core 专有的 Service 槽、SDK 与业务插件的契约子 crate；核心插件与公共能力的领域端口和 Service 槽在独立仓 CodeAgentContracts 的各 `<名称>-contracts` crate 中。例如，`contracts/schemas/codeagent/v1/client/CreateSession.schema.json` 规定客户端 JSON 请求字段，`session-management-contracts` 中的 `SessionCreator` 规定进程内创建会话的 Rust 接口，其 `services` 模块中的 `SessionCreateService` 提供 Cordis 服务槽。传输边界负责解析、鉴权并转换为内部命令。
 
 [插件开发教程](plugin-development/index.md)链接到 `examples/plugins/` 中的真实代码；示例继续参与 Workspace 构建与测试。`apps/server` 只是目录名，Cargo package 与发布的二进制名保持兼容。
 
@@ -104,7 +103,7 @@ Cordis 运行时不在本仓：`cordis-rs`、`cordis-plugin-sdk`、`cordis-loade
 |---|---|---|
 | 跨插件 DTO、错误、Trait、数据不变量 | `core-contracts` | 由业务负责人共同演进，不包含业务算法及资源代次 |
 | 持久事件 | `core-domain-events` | 数据契约；与进程内 Event 分开 |
-| 类型化 Service 槽与内部传输端口 | `core-services` | 接口句柄，不持有生产实现类型 |
+| 类型化 Service 槽与内部传输端口 | `core-runtime-services`、CodeAgentContracts 中各单元的 `<名称>-contracts` crate | 接口句柄，不持有生产实现类型 |
 | HTTP 请求、响应、原始事件 | `core-wire` | serde/serde_json 用于序列化，schemars 用于从 DTO 导出 OpenAPI；兼容输入在输出时转换为规范 envelope |
 | 客户端通信、游标与重连策略 | `core-sdk` | 消费公开 wire；不能依赖内部 Service 或插件 |
 | Worker 跨进程协议 | `external-wire` 与根 `contracts/proto` | 当前 Worker 协议；不代表外部生态适配器已实现 |
@@ -114,7 +113,7 @@ Cordis 运行时不在本仓：`cordis-rs`、`cordis-plugin-sdk`、`cordis-loade
 flowchart TD
   App[apps/server] --> Bootstrap[core-bootstrap]
   Bootstrap --> Plugins[plugins/L1/L2]
-  Bootstrap --> Services[core-services]
+  Bootstrap --> Services[core-runtime-services 与各单元契约 crate]
   Plugins --> Services
   Plugins --> Contracts[core-contracts / core-domain-events]
   Plugins --> SDK[cordis-plugin-sdk]
@@ -126,7 +125,7 @@ flowchart TD
   PublicSDK --> Wire[core-wire]
 ```
 
-普通、构建和平台专属生产依赖禁止插件之间引用具体实现；同一 L2 内部通过模块协作。公共层不能反向依赖插件或 bootstrap；Cordis（独立工程）不能依赖 CodeAgent，本仓插件只经 `cordis-plugin-sdk` 使用框架，`bootstrap`、`core-services` 和 `apps/server` 的测试可直接使用 `cordis-rs`；客户端不能依赖内部 Service、插件、运行实现或 Cordis。组合根可引用具体构造器；真实集成测试可使用实现的 dev-dependencies。`check_plugin_boundaries.py` 只允许以 git 依赖从 CodeAgent-Cordis 仓库取得 `cordis-rs`、`cordis-plugin-sdk`、`cordis-loader`，路径依赖不得离开工作区。
+普通、构建和平台专属生产依赖禁止插件之间引用具体实现；同一 L2 内部通过模块协作。公共层不能反向依赖插件或 bootstrap；Cordis（独立工程）不能依赖 CodeAgent，本仓插件只经 `cordis-plugin-sdk` 使用框架，`bootstrap`、`core-runtime-services` 和 `apps/server` 的测试可直接使用 `cordis-rs`；客户端不能依赖内部 Service、插件、运行实现或 Cordis。组合根可引用具体构造器；真实集成测试可使用实现的 dev-dependencies。`check_plugin_boundaries.py` 只允许以 git 依赖从 CodeAgent-Cordis 仓库取得 `cordis-rs`、`cordis-plugin-sdk`、`cordis-loader`，路径依赖不得离开工作区。
 
 ## 生命周期与测试
 

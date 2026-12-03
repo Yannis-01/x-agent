@@ -3,8 +3,8 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind},
 };
 
-use core_contracts::storage::*;
 use rusqlite::{Connection, OptionalExtension, params};
+use storage_contracts::storage::*;
 
 use super::{
     db_error, invalid,

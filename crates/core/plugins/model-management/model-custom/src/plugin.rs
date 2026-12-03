@@ -4,7 +4,7 @@ use crate::{
 };
 use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, Service};
 use core_contracts::{CustomModelCache, CustomModelGateway};
-use core_services::base::{AdapterHandle, LlmRuntime};
+use model_access_contracts::services::{AdapterHandle, LlmRuntime};
 use std::{
     convert::Infallible,
     io,

@@ -5,7 +5,7 @@ use crate::wasm_host::{
     WasmLimits,
 };
 use agent_runtime_health::RuntimeHealthPolicy;
-use core_contracts::plugin_management::{
+use plugin_framework_contracts::plugin_management::{
     CapabilityDecl, HostCompatibility, PluginIdentity, ResourceLimits, RuntimeKind,
 };
 use std::{
@@ -45,7 +45,7 @@ impl WasmHost {
     /// 调用方从已获授权的路由提供完整能力标识与当前宿主兼容性。
     pub fn load_verified_package(
         &self,
-        package: &dyn core_contracts::plugin_management::PackageView,
+        package: &dyn plugin_framework_contracts::plugin_management::PackageView,
         compatibility: &HostCompatibility,
         capability: &CapabilityDecl,
     ) -> Result<VerifiedWasmPlugin, HostError> {

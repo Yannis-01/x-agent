@@ -6,8 +6,8 @@ use super::{
 use crate::release_install::{InstallerKind, ReleaseSelection};
 use crate::release_version::ReleaseVersion;
 use chrono::{DateTime, NaiveDateTime, Utc};
-use core_contracts::updates::ReleasePackage;
 use std::{cmp::Ordering, time::SystemTime};
+use updates_and_operations_contracts::updates::ReleasePackage;
 use url::Url;
 
 #[cfg(test)]

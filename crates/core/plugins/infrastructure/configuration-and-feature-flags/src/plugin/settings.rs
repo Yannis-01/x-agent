@@ -1,14 +1,14 @@
 use crate::settings::{ChangeFuture, ChangeHook, SettingsEngine};
 use agent_runtime_activity::{DetachedWritePermit, DetachedWrites};
-use cordis_plugin_sdk::{
-    EventRouting, GenerationCancellation, InjectSpec, Plugin, PluginRunContext, ResourceError,
-    Service,
-};
-use core_contracts::settings::*;
-use core_services::base::{
+use configuration_and_feature_flags_contracts::services::{
     BoundWorkspace, ConfigSchemaRegistry, SettingsBackend, SettingsFuture, SettingsProvider,
     SettingsWriter,
     settings_events::{ConfigChanged, ReviewSettingsChange, SettingsChange},
+};
+use configuration_and_feature_flags_contracts::settings::*;
+use cordis_plugin_sdk::{
+    EventRouting, GenerationCancellation, InjectSpec, Plugin, PluginRunContext, ResourceError,
+    Service,
 };
 use std::{convert::Infallible, sync::Arc, time::Duration};
 

@@ -1,7 +1,7 @@
 //! 系统通知只投影当前本机用户的待确认事实。提交到桌面不触发任何业务动作。
 
 use codeagent_plugin_session_management::storage::SqliteStore;
-use core_contracts::{InboxNotification, NotificationInbox};
+use sdk_integration_contracts::{InboxNotification, NotificationInbox};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{

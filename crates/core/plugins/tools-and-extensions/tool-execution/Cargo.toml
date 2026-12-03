@@ -15,11 +15,9 @@
 
 [ "dependencies" ]
 
-[ "dependencies"."core-services" ]
-"path" = "../../../contracts/core-services"
 
 [ "dependencies"."core-contracts" ]
-"path" = "../../../contracts/core-contracts"
+"workspace" = true
 
 [ "dependencies"."serde_json" ]
 "version" = "1"
@@ -39,3 +37,9 @@
 [[ "example" ]]
 "name" = "codeagent_cordis_tutorial"
 "path" = "examples/cordis_tutorial.rs"
+
+[ "dependencies"."core-plugin-catalog" ]
+"path" = "../../../../../crates/core/contracts/core-plugin-catalog"
+
+[ "dependencies"."tool-execution-contracts" ]
+"workspace" = true

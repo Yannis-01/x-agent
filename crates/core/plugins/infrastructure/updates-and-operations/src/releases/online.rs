@@ -11,7 +11,6 @@ use crate::release_install::InstallerTask;
 use crate::release_install::{
     ArchiveFormat, Phase, ReleaseInstall, ReleaseLock, ReleaseSelection, Status, UpdateTask,
 };
-use core_contracts::updates::{DownloadReceipt, InstallResult, ReleasePackage, UpdateError};
 use std::{
     io::{self, Write},
     path::{Path, PathBuf},
@@ -22,6 +21,9 @@ use std::{
 use tokio::{
     process::Command,
     sync::{Mutex, watch},
+};
+use updates_and_operations_contracts::updates::{
+    DownloadReceipt, InstallResult, ReleasePackage, UpdateError,
 };
 
 #[cfg(test)]

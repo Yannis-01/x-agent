@@ -1,6 +1,6 @@
 use super::*;
 use codeagent_plugin_storage::SqliteJournalMode;
-use core_contracts::storage::{DbIndex, OrderDirection};
+use storage_contracts::storage::{DbIndex, OrderDirection};
 
 fn labeled_table() -> DbTableSchema {
     let mut schema = table("items");

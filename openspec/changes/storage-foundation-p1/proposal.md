@@ -29,7 +29,7 @@
 
 ## Impact
 
-- 公共层：`crates/core/contracts/core-contracts/src/storage/`、`core-services/src/base/storage.rs`，及其模块导出。
+- 公共层：`../CodeAgentContracts/crates/storage-contracts/src/storage/`、`../CodeAgentContracts/crates/storage-contracts/src/services/storage.rs`，及其模块导出。
 - 新增实现位置已确认：`crates/core/plugins/infrastructure/storage/`，逻辑身份 `storage`，包名 `codeagent-plugin-storage`；三个介质模块保留在一个 crate 内。
 - 工程集成：Workspace、锁文件、逻辑插件清单、生成器及对应目录检查基线；准确写集见 `design.md`。
 - 依赖：沿用 Tokio；rusqlite 使用当前仓库的 0.32 系列，正式依赖和平台辅助 API 在设计中核对。没有安装额外运行时或引入另一种异步执行器。

@@ -10,8 +10,8 @@
 
 ```rust
 use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext};
-use core_contracts::settings::{FieldSpec, Registration, WritableSource};
-use core_services::base::ConfigSchemaRegistry;
+use configuration_and_feature_flags_contracts::settings::{FieldSpec, Registration, WritableSource};
+use configuration_and_feature_flags_contracts::services::ConfigSchemaRegistry;
 use std::{convert::Infallible, io};
 
 const PLUGIN_ID: &str = "example_pager";
@@ -73,7 +73,7 @@ impl Plugin for ExamplePager {
 
 需要修改自己字段的内部插件，先在业务入口校验变更，再用 `SettingsWriter::for_owner(PLUGIN_ID)` 写入，提交时携带刚读取的目标层哈希。遇到 `LayerHashConflict` 要重新读取该层、重新判断修改。底层写入器检查路径归属、允许的写入层和并发冲突，业务入口负责字段值是否合法。
 
-补丁使用 `core_contracts::settings::Document`，其中的值类型为 `SettingsValue`。从原始 JSON 读取长小数或大整数时，直接解析为配置值即可保留完整数字。先转成 `f64` 再构造补丁会丢失超出浮点精度的位数。
+补丁使用 `configuration_and_feature_flags_contracts::settings::Document`，其中的值类型为 `SettingsValue`。从原始 JSON 读取长小数或大整数时，直接解析为配置值即可保留完整数字。先转成 `f64` 再构造补丁会丢失超出浮点精度的位数。
 
 读取当前格式的文件无需获取文件写锁。发现需要写回的旧格式后，配置模块才获取目标文件锁，复核文件内容，并按锁内读到的版本迁移。
 

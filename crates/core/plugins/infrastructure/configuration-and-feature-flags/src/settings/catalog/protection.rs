@@ -2,7 +2,7 @@
 use super::document::remove;
 use super::projection::OwnerView;
 use super::*;
-use core_contracts::settings::SettingsValue as Value;
+use configuration_and_feature_flags_contracts::settings::SettingsValue as Value;
 
 impl FieldCatalog {
     pub(super) fn changes_protected_data(

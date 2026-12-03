@@ -18,8 +18,10 @@ use super::{
     canonical::{layer_hash, missing_hash},
     document::parse_file,
 };
-use core_contracts::settings::Document as Object;
-use core_contracts::settings::{LayerHash, SettingsError, WritableSource, WriteResult};
+use configuration_and_feature_flags_contracts::settings::Document as Object;
+use configuration_and_feature_flags_contracts::settings::{
+    LayerHash, SettingsError, WritableSource, WriteResult,
+};
 use platform::Directory;
 use std::{
     ffi::{OsStr, OsString},

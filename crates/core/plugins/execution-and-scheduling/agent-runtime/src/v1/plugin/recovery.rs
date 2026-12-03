@@ -1,17 +1,19 @@
-use core_services::base::RecoveryServiceBackend;
-pub use core_services::base::{RecoveryService, RecoveryServiceError};
+use agent_runtime_contracts::services::RecoveryServiceBackend;
+pub use agent_runtime_contracts::services::{RecoveryService, RecoveryServiceError};
 // 将恢复协调器绑定到已发布的应用状态与 SQLite 存储代次。
 
 mod evidence;
 pub use evidence::{RecoveryEvidencePlugin, RecoveryEvidenceService};
 
 use crate::v1::recovery::{RecoveryCoordinator, RecoveryError, RecoveryPlan};
+use agent_runtime_contracts::recovery::RecoveryReport;
+use agent_runtime_contracts::services::{
+    AppRecoveryService as AppService, RecoveryStoreService as StoreService,
+};
 use cordis_plugin_sdk::{
     GenerationCancellation, InjectSpec, Plugin, PluginRunContext, ResourceError, Service,
     ServiceLookupError,
 };
-use core_contracts::recovery::RecoveryReport;
-use core_services::base::{AppRecoveryService as AppService, RecoveryStoreService as StoreService};
 use std::{
     convert::Infallible,
     sync::{Arc, Mutex, MutexGuard, Weak},

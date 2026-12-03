@@ -1,6 +1,6 @@
 //! 发布本机模型及可派生的配置视图，每份视图保留原 Cordis 代次。
 
-pub use core_services::ModelProviderService;
+pub use model_access_contracts::services::ModelProviderService;
 
 use crate::LoopbackModelProvider;
 use cordis_plugin_sdk::{

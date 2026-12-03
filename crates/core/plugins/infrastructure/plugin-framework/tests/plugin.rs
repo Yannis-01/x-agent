@@ -1,6 +1,6 @@
 use codeagent_plugin_plugin_framework::{BuiltinRuntime, Factory, PluginFrameworkPlugin};
 use cordis_plugin_sdk::Runtime;
-use core_services::PluginFrameworkService;
+use core_runtime_services::PluginFrameworkService;
 #[tokio::test]
 async fn a_published_runtime_scope_stops_observation_when_its_generation_is_retired() {
     let owner = BuiltinRuntime::new();

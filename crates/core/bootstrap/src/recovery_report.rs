@@ -167,7 +167,7 @@ pub(crate) async fn get_summary(
         };
         if let Some(fault) = store.runtime_fault() {
             return Err(RecoveryError::Storage(
-                core_contracts::recovery::RecoveryStoreError::RuntimeFault(fault),
+                agent_runtime_contracts::recovery::RecoveryStoreError::RuntimeFault(fault),
             )
             .into());
         }
@@ -275,7 +275,7 @@ fn scan_problem(error: RecoveryServiceError) -> Response {
     let maintenance = matches!(
         error,
         RecoveryServiceError::Recovery(RecoveryError::Storage(
-            core_contracts::recovery::RecoveryStoreError::RuntimeFault(_)
+            agent_runtime_contracts::recovery::RecoveryStoreError::RuntimeFault(_)
         ))
     );
     // 普通摘要和启动器证据都只暴露稳定错误，避免把数据库路径带入响应。

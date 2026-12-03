@@ -1,6 +1,6 @@
 use crate::{Auth, Capability, Contract, RequestType, Response, Schema};
-use core_wire::requests::provider::ProviderModelDeleteBody;
-use core_wire::responses::provider::ProviderModelDeleteResponse200;
+use model_providers_contracts::requests::provider::ProviderModelDeleteBody;
+use model_providers_contracts::responses::provider::ProviderModelDeleteResponse200;
 
 pub const PROVIDER_MODEL_DELETE: Contract = Contract {
     id: "provider.model.delete",

@@ -15,7 +15,9 @@ pub(crate) use linked::{
 };
 pub use owner::StoredPendingApproval;
 
-pub use core_contracts::{ApprovalBindingRecord, ApprovalOverview, NewApprovalRequest};
+pub use authorization_and_approval_contracts::{
+    ApprovalBindingRecord, ApprovalOverview, NewApprovalRequest,
+};
 
 #[derive(Clone, Copy)]
 pub struct ApprovalDecisionRecord<'a> {

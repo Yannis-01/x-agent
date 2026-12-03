@@ -3,7 +3,7 @@
 use super::*;
 use crate::service::builtin_runtime::BuiltinRuntime;
 use cordis_rs::Service;
-use core_contracts::{
+use session_management_contracts::{
     SessionDeletionCommit, SessionDeletionError, SessionDeletionPreview, SessionDeletionReceipt,
     SessionDeletionStore,
 };

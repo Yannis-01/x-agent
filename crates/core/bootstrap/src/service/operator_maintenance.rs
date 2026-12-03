@@ -40,7 +40,7 @@ pub(super) async fn startup_state(
     .map_err(io::Error::other)?
 }
 
-pub(crate) use core_services::base::{
+pub(crate) use core_runtime_services::maintenance::{
     MaintenanceCommand as Command, MaintenanceControl as Control, MaintenanceFailure as Failure,
     MaintenanceWrite,
 };
@@ -54,7 +54,7 @@ pub(super) struct ControlConfig {
     pub(super) backup_status: BackupStatus,
     pub(super) startup_settlement: Option<StartupSettlement>,
 }
-impl From<ControlConfig> for core_services::base::MaintenanceConfig {
+impl From<ControlConfig> for core_runtime_services::maintenance::MaintenanceConfig {
     fn from(config: ControlConfig) -> Self {
         let business = config.business.clone();
         let background = config.background.clone();
@@ -67,8 +67,10 @@ impl From<ControlConfig> for core_services::base::MaintenanceConfig {
     }
 }
 struct NativeEnvironment(ControlConfig);
-impl core_services::base::MaintenanceEnvironment for NativeEnvironment {
-    fn begin_drain(&self) -> Result<Option<core_services::base::MaintenanceDrain>, Failure> {
+impl core_runtime_services::maintenance::MaintenanceEnvironment for NativeEnvironment {
+    fn begin_drain(
+        &self,
+    ) -> Result<Option<core_runtime_services::maintenance::MaintenanceDrain>, Failure> {
         self.0
             .dispatch
             .as_ref()
@@ -126,14 +128,16 @@ impl core_services::base::MaintenanceEnvironment for NativeEnvironment {
     }
     fn publish_status(
         &self,
-        status: core_services::base::MaintenanceStatus,
+        status: core_runtime_services::maintenance::MaintenanceStatus,
     ) -> futures_util::future::BoxFuture<'_, ()> {
         async move {
             let directory = self.0.data_dir.clone();
             let store = self.0.store.clone();
             let reason = match status {
-                core_services::base::MaintenanceStatus::Entered => ReasonCode::OperatorMaintenance,
-                core_services::base::MaintenanceStatus::Completed => {
+                core_runtime_services::maintenance::MaintenanceStatus::Entered => {
+                    ReasonCode::OperatorMaintenance
+                }
+                core_runtime_services::maintenance::MaintenanceStatus::Completed => {
                     ReasonCode::OperatorMaintenanceCompleted
                 }
             };
@@ -153,4 +157,4 @@ impl core_services::base::MaintenanceEnvironment for NativeEnvironment {
 }
 
 #[cfg(test)]
-use core_contracts::maintenance::OperatorMaintenanceCommand;
+use agent_runtime_contracts::maintenance::OperatorMaintenanceCommand;

@@ -1,7 +1,7 @@
 use codeagent_plugin_identity_and_credentials::{DeviceCredentialsPlugin, Factory};
 use codeagent_plugin_session_management::storage::{SqliteStoragePlugin, SqliteStore};
 use cordis_plugin_sdk::{PreparedPlugin, Runtime};
-use core_services::DeviceCredentials;
+use identity_and_credentials_contracts::services::DeviceCredentials;
 use std::{fs::File, sync::Arc};
 #[tokio::test]
 async fn device_identity_requires_real_storage_and_retires_previously_published_handles() {

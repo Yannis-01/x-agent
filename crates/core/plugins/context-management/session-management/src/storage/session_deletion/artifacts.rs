@@ -4,13 +4,13 @@ use crate::storage::{
     SqliteStore, StorageError, StorageResult, attachment_gc::is_file_digest,
     invocation_dispatch::has_unpublished_invocation_evidence,
 };
-use core_contracts::{
+use rusqlite::{Transaction, params};
+use session_management_contracts::{
     ArtifactReadError, SessionArtifactEvidence, SessionArtifactReader, SessionArtifactScope,
 };
-use rusqlite::{Transaction, params};
 use sha2::{Digest, Sha256};
 
-pub use core_contracts::SessionArtifactEvidence as SessionArtifact;
+pub use session_management_contracts::SessionArtifactEvidence as SessionArtifact;
 
 impl SqliteStore {
     /// 在同一读事务中核对会话归属，再列出有审批和发布证据的托管产物。

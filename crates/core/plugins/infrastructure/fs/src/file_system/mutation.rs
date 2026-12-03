@@ -1,7 +1,7 @@
 use super::{atomic, io_error, path, stat, text};
-use core_contracts::{
-    CancellationToken,
-    fs::{FsError, FsErrorCode, FsStat, FsTarget, FsWriteIntent, FsWriteOperation, FsWriteOutcome},
+use core_contracts::CancellationToken;
+use fs_contracts::{
+    FsError, FsErrorCode, FsStat, FsTarget, FsWriteIntent, FsWriteOperation, FsWriteOutcome,
 };
 use std::{fs, io};
 

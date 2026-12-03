@@ -1,6 +1,6 @@
 use super::*;
-use core_contracts::storage::JsonlBackend;
 use serde_json::json;
+use storage_contracts::storage::JsonlBackend;
 
 #[path = "../../support/mod.rs"]
 mod support;

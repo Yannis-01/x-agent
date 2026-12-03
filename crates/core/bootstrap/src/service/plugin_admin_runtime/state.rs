@@ -56,7 +56,10 @@ pub(super) struct RunningSelection {
     router: PluginRouter,
     durable: Option<PluginActivation>,
     active: Option<Instance>,
-    unavailable_fault: Option<(PluginPackagePin, core_services::worker_host::WorkerFault)>,
+    unavailable_fault: Option<(
+        PluginPackagePin,
+        core_runtime_services::worker_host::WorkerFault,
+    )>,
     restart: restart::RestartState,
     previous: Option<(Instance, Instant)>,
     draining: Vec<(Instance, Instant)>,

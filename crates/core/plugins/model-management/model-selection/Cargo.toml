@@ -12,10 +12,8 @@
 "path" = "../../../../common/runtime-activity"
 
 [ "dependencies"."core-contracts" ]
-"path" = "../../../contracts/core-contracts"
+"workspace" = true
 
-[ "dependencies"."core-services" ]
-"path" = "../../../contracts/core-services"
 
 [ "dependencies"."cordis-plugin-sdk" ]
 "workspace" = true
@@ -29,3 +27,18 @@
 
 [ "dev-dependencies"."tempfile" ]
 "version" = "3"
+
+[ "dependencies"."core-plugin-catalog" ]
+"path" = "../../../../../crates/core/contracts/core-plugin-catalog"
+
+[ "dependencies"."model-selection-contracts" ]
+"workspace" = true
+
+[ "dependencies"."agent-runtime-contracts" ]
+"workspace" = true
+
+[ "dependencies"."model-access-contracts" ]
+"workspace" = true
+
+[ "dev-dependencies"."session-management-contracts" ]
+"workspace" = true

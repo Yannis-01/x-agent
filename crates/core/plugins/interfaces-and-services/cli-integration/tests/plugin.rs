@@ -1,7 +1,7 @@
 use codeagent_plugin_cli_integration::{CliIntegrationPlugin, Factory};
 use cordis_plugin_sdk::Runtime;
 use core_contracts::runtime_diagnostics::CoreCliCommand;
-use core_services::CliCommandsService;
+use core_runtime_services::CliCommandsService;
 use std::ffi::OsStr;
 #[tokio::test]
 async fn command_dispatch_is_published_once_and_stale_views_do_not_dispatch() {

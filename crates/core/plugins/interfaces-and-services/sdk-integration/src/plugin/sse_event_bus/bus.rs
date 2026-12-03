@@ -15,7 +15,7 @@ use core_contracts::sse_event::{
     EventService, ReplayGate, ReplayStrategy, ReplayTruncated, ServerEvent, TruncationReason,
     is_streaming_event_type, parse_event_cursor,
 };
-use core_services::sse_event::SseEventBusBackend;
+use sdk_integration_contracts::services::sse_event::SseEventBusBackend;
 use std::{
     collections::HashMap,
     sync::{
@@ -71,7 +71,7 @@ impl EventBusOptions {
 
 /// SSE 事件总线。
 ///
-/// 对外经 `core_services::SseEventBusService` 端口消费；HTTP 流经
+/// 对外经 `sdk_integration_contracts::services::SseEventBusService` 端口消费；HTTP 流经
 /// `super::sse_stream` 工厂订阅。总线不反向依赖任何业务域。
 pub struct EventBus {
     require_source_context: bool,

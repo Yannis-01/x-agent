@@ -2,7 +2,7 @@ use super::*;
 use crate::session_export::{SessionExportPlugin, SessionExportService};
 use codeagent_plugin_session_management::storage::SqliteStore;
 use cordis_rs::{PreparedPlugin, Runtime};
-use core_contracts::{SessionExportReceipt, SessionExportSnapshot};
+use session_management_contracts::{SessionExportReceipt, SessionExportSnapshot};
 
 struct WrongReceipt(SqliteStore);
 

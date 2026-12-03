@@ -7,7 +7,6 @@ use core_contracts::{
     ModelAdapter, ModelAdapterIdentity, ModelChunk, ModelChunkStream, ModelFailure,
     ModelListFuture, ModelReply, TextProviderIdentity,
 };
-use core_services::base::TextToolCatalog;
 use futures_util::{StreamExt, stream};
 use http::{HeaderValue, Request, Uri, header};
 use http_body_util::{Full, Limited};
@@ -20,6 +19,7 @@ use hyper_util::{
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{collections::HashSet, io, sync::Arc, time::Duration};
+use tool_execution_contracts::services::TextToolCatalog;
 
 const JSON: &str = "application/json";
 const EVENT_STREAM: &str = "text/event-stream";

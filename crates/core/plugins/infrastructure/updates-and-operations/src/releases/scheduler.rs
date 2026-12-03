@@ -1,9 +1,9 @@
 use super::{
     OfferMode, ReleaseQueryRuntime, SelectedOffer, forced_target_is_current, supports_silent,
 };
-use core_contracts::updates::{UpdateError, UpdateKind};
 use std::time::Duration;
 use tokio::task::JoinHandle;
+use updates_and_operations_contracts::updates::{UpdateError, UpdateKind};
 
 impl ReleaseQueryRuntime {
     pub(crate) fn start_scheduler(&self) -> Option<JoinHandle<()>> {

@@ -1,8 +1,6 @@
 use super::check_cancelled;
-use core_contracts::{
-    CancellationToken,
-    fs::{FsError, FsTargetKey},
-};
+use core_contracts::CancellationToken;
+use fs_contracts::{FsError, FsTargetKey};
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},

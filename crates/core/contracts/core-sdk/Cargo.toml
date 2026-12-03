@@ -7,10 +7,10 @@
 [ "dependencies" ]
 
 [ "dependencies"."core-wire" ]
-"path" = "../../wire/core-wire"
+"workspace" = true
 
 [ "dependencies"."core-contracts" ]
-"path" = "../core-contracts"
+"workspace" = true
 
 [ "dependencies"."agent-local-credentials" ]
 "path" = "../../../common/local-credentials"
@@ -74,8 +74,6 @@
 [ "dev-dependencies"."codeagent-plugin-sdk-integration" ]
 "path" = "../../plugins/interfaces-and-services/sdk-integration"
 
-[ "dev-dependencies"."core-services" ]
-"path" = "../core-services"
 
 [ "dev-dependencies"."cordis-plugin-sdk" ]
 "workspace" = true
@@ -106,3 +104,9 @@
 "version" = "9.0.5"
 "default-features" = false
 "features" = ["deflate-flate2-zlib-rs"]
+
+[ "dependencies"."updates-and-operations-contracts" ]
+"workspace" = true
+
+[ "dependencies"."agent-runtime-contracts" ]
+"workspace" = true

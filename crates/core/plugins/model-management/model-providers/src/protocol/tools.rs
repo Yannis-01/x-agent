@@ -2,9 +2,9 @@
 
 use core_contracts::ErrorCategory;
 use core_contracts::{TextOperation, TextToolCall};
-use core_services::base::{TextToolCatalog, text_tool_name as tool_name};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tool_execution_contracts::services::{TextToolCatalog, text_tool_name as tool_name};
 
 pub(super) fn schema(catalog: &TextToolCatalog, operation: TextOperation) -> Value {
     let entry = catalog.definition(operation);

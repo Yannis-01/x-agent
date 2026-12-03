@@ -7,7 +7,7 @@ use crate::{
 use codeagent_plugin_agent_runtime::v1::agent_loop::TextProviderIdentity;
 use codeagent_plugin_extension_management::{PluginManagerService, PluginRouter};
 use core_contracts::{CallContext, ErrorCategory};
-use core_services::worker_host::{
+use core_runtime_services::worker_host::{
     remote::{ReadOnlyRemote, RemoteError},
     rpc::WorkerReadiness,
 };

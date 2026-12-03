@@ -1,0 +1,11 @@
+[package]
+name = "debug-sessions-contracts"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "In-process Service slot of the debug_sessions plugin"
+
+[dependencies]
+cordis-rs = { workspace = true }
+core-contracts = { workspace = true }
+core-runtime-services = { path = "../core-runtime-services" }

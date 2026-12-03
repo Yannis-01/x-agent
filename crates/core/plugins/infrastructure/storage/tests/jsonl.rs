@@ -1,6 +1,6 @@
 use codeagent_plugin_storage::{LocalJsonlBackend, StorageConfig};
-use core_contracts::storage::{JsonlBackend, StorageError};
 use serde_json::json;
+use storage_contracts::storage::{JsonlBackend, StorageError};
 
 fn log() -> LocalJsonlBackend {
     LocalJsonlBackend::new(StorageConfig {

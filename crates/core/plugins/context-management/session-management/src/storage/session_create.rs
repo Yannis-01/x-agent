@@ -3,8 +3,9 @@
 use crate::storage::{
     SqliteStore, StorageError, StorageResult, session_model_selection::save_selection,
 };
-use core_contracts::{ModelRef, SessionCreateCommand, SessionCreateError, SessionCreator};
+use core_contracts::ModelRef;
 use rusqlite::{OptionalExtension, Transaction, params};
+use session_management_contracts::{SessionCreateCommand, SessionCreateError, SessionCreator};
 
 pub(super) const LOCAL_OWNER: &str = "local-user";
 const LOCAL_WORKSPACE: &str = "workspace-local";
@@ -178,7 +179,7 @@ fn session_retention(
                 |row| row.get::<_, Option<i64>>(0),
             )?
             .and_then(|days| u32::try_from(days).ok()),
-        None => Some(core_contracts::config::Profile::default().session.retention_days),
+        None => Some(configuration_and_feature_flags_contracts::config::Profile::default().session.retention_days),
     }
     .filter(|days| *days > 0)
     .ok_or_else(|| {

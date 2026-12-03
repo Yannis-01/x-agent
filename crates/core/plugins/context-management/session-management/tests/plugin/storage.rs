@@ -30,8 +30,10 @@ async fn storage_plugin_publishes_the_prepared_store_and_withdraws_it_on_dispose
 
 #[tokio::test]
 async fn cached_storage_ports_reject_new_work_after_retirement() {
-    use core_contracts::{identity::DeviceCredentialStore, maintenance::*};
-    use core_services::base::{DeviceCredentialStoreService, MaintenanceStoreService};
+    use agent_runtime_contracts::maintenance::*;
+    use core_runtime_services::maintenance::MaintenanceStoreService;
+    use identity_and_credentials_contracts::DeviceCredentialStore;
+    use identity_and_credentials_contracts::services::DeviceCredentialStoreService;
     let runtime = Runtime::new(Handle::current());
     let context = runtime.context();
     let store = SqliteStore::open_in_memory().unwrap();
@@ -72,8 +74,8 @@ async fn cached_storage_ports_reject_new_work_after_retirement() {
 
 #[tokio::test]
 async fn maintenance_port_preserves_idempotency_conflicts() {
-    use core_contracts::maintenance::*;
-    use core_services::base::MaintenanceStoreService;
+    use agent_runtime_contracts::maintenance::*;
+    use core_runtime_services::maintenance::MaintenanceStoreService;
     let runtime = Runtime::new(Handle::current());
     let ctx = runtime.context();
     let fiber = ctx

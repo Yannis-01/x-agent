@@ -1,13 +1,13 @@
 use codeagent_plugin_storage::{DESCRIPTOR, Factory, PLUGIN_ID};
 use codeagent_plugin_storage::{SqliteJournalMode, StorageConfig};
-use core_contracts::storage::{
+use serde_json::{Value, json};
+use std::{path::PathBuf, sync::Arc};
+use storage_contracts::services::StorageService;
+use storage_contracts::storage::{
     DatabaseBackend, DatabaseHandle, DatabaseOpener, DbFilter, DbRecord, DbSchema, DbValue,
     DbWriteOperation, FileBackend, JsonlBackend, JsonlRepairReport, OrderDirection, RecordUpdater,
     StorageError, StorageFuture,
 };
-use core_services::StorageService;
-use serde_json::{Value, json};
-use std::{path::PathBuf, sync::Arc};
 
 #[test]
 fn storage_uses_its_independent_logical_descriptor() {

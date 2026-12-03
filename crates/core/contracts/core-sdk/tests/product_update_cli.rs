@@ -7,9 +7,6 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use core_wire::updates::{
-    CHECK_PATH, CHECK_VERSION_ACCESS_PATH, DOWNLOAD_PATH, FEATURE, INSTALL_PATH,
-};
 use serde_json::{Value, json};
 use std::{
     net::SocketAddr,
@@ -21,6 +18,9 @@ use std::{
     time::Duration,
 };
 use tokio::{net::TcpListener, process::Command, task::JoinHandle};
+use updates_and_operations_contracts::wire::{
+    CHECK_PATH, CHECK_VERSION_ACCESS_PATH, DOWNLOAD_PATH, FEATURE, INSTALL_PATH,
+};
 
 const TOKEN: &str = "product-update-cli-fixture";
 const STATUS: &str = "/api/v1/status";

@@ -5,7 +5,7 @@
 use super::*;
 use rusqlite::{OptionalExtension, params};
 
-pub use core_contracts::memory::MemoryScope;
+pub use session_management_contracts::memory::MemoryScope;
 
 impl SqliteStore {
     pub fn insert_memory_document(
