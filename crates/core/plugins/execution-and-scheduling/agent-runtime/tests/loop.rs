@@ -181,45 +181,14 @@ fn waiting_model(started: Arc<tokio::sync::Notify>) -> impl LlmRuntimeApi {
         }))
     })
 }
-struct WaitingCleanup {
-    rendezvous: Arc<tokio::sync::Barrier>,
-    fail: bool,
-}
-impl CleanupListener for WaitingCleanup {
-    fn cleanup<'a>(&'a self, id: &'a RunId) -> HookFuture<'a, ()> {
-        Box::pin(async move {
-            assert_eq!(id.as_str(), "r");
-            self.rendezvous.wait().await;
-            if self.fail {
-                Err("broken cleanup".into())
-            } else {
-                Ok(())
-            }
-        })
-    }
-}
-struct RegisterCleanup(Arc<tokio::sync::Barrier>);
-impl LoopExtension for RegisterCleanup {
-    fn turn_start<'a>(&'a self, ctx: &'a mut LoopContext) -> HookFuture<'a, ()> {
-        for fail in [false, true] {
-            ctx.register_cleanup(Arc::new(WaitingCleanup {
-                rendezvous: self.0.clone(),
-                fail,
-            }));
-        }
-        Box::pin(async { Ok(()) })
-    }
-}
-/// 一个清理监听器先失败时，句柄应保持中断中直到其余监听器返回。
+/// 中断活动模型请求后结算当前轮，并拒绝重复执行已结算的句柄。
 #[tokio::test]
-async fn abort_keeps_interrupting_until_every_cleanup_and_seals_once() {
+async fn abort_finalizes_the_turn_and_seals_the_handle() {
     let started = Arc::new(tokio::sync::Notify::new());
     let (_runtime, plugin_ctx) = model_context(waiting_model(started.clone())).await;
-    let cleanup = Arc::new(tokio::sync::Barrier::new(3));
     let handle = Arc::new(
         EngineFactory::new()
             .with_plugin_ctx(plugin_ctx)
-            .with_extension(Arc::new(RegisterCleanup(cleanup.clone())))
             .create(input())
             .unwrap(),
     );
@@ -230,18 +199,23 @@ async fn abort_keeps_interrupting_until_every_cleanup_and_seals_once() {
     assert_eq!(handle.abort(), AbortResult::Accepted);
     assert_eq!(handle.abort(), AbortResult::AlreadyStopping);
     assert_eq!(handle.status(), LoopStatus::Interrupting);
-    tokio::time::timeout(std::time::Duration::from_secs(3), cleanup.wait())
+    let report = tokio::time::timeout(std::time::Duration::from_secs(3), task)
         .await
+        .unwrap()
         .unwrap();
-    let report = task.await.unwrap();
     assert_eq!(report.outcome, LoopOutcome::Interrupted);
     assert!(report.turns[0].finalize_complete);
     assert!(report.continuation_history.is_empty());
-    assert!(report.cleanup.completed && !report.cleanup.safe_to_release);
-    assert_eq!(report.cleanup.errors.len(), 1);
+    assert!(report.cleanup.completed && report.cleanup.safe_to_release);
+    assert!(report.cleanup.errors.is_empty());
     assert_eq!(handle.snapshot().status, LoopStatus::Idle);
     assert_eq!(handle.abort(), AbortResult::AlreadyCompleted);
-    assert!(!handle.run().await.cleanup.safe_to_release);
+    let repeated = handle.run().await;
+    assert_eq!(repeated.outcome, LoopOutcome::Failed);
+    assert_eq!(
+        repeated.errors[0].reason,
+        LoopErrorReason::HandleAlreadyStarted
+    );
 }
 
 fn measured_model() -> impl LlmRuntimeApi {
@@ -514,27 +488,10 @@ async fn accepted_abort_blocks_continuation_that_is_already_pending() {
     );
 }
 #[derive(Default)]
-struct EndCleanup {
-    calls: std::sync::atomic::AtomicUsize,
-}
-impl CleanupListener for EndCleanup {
-    fn cleanup<'a>(&'a self, _: &'a RunId) -> HookFuture<'a, ()> {
-        Box::pin(async move {
-            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            Err("end resource still in use".into())
-        })
-    }
-}
-#[derive(Default)]
 struct WaitingFinalize {
     started: tokio::sync::Notify,
-    cleanup: Arc<EndCleanup>,
 }
 impl LoopExtension for WaitingFinalize {
-    fn turn_start<'a>(&'a self, ctx: &'a mut LoopContext) -> HookFuture<'a, ()> {
-        ctx.register_cleanup(self.cleanup.clone());
-        Box::pin(async { Ok(()) })
-    }
     fn finalize<'a>(&'a self, ctx: &'a mut LoopContext) -> HookFuture<'a, ()> {
         Box::pin(async move {
             self.started.notify_one();
@@ -577,25 +534,17 @@ async fn cancellation_in_finalize(deadline: bool) {
     if deadline {
         assert_eq!(report.stop_reason, Some(StopReason::MaxDuration));
     }
-    assert!(report.cleanup.completed && !report.cleanup.safe_to_release);
-    assert_eq!(report.cleanup.errors.len(), 1);
-    assert_eq!(
-        listener
-            .cleanup
-            .calls
-            .load(std::sync::atomic::Ordering::SeqCst),
-        1
-    );
+    assert!(report.turns[0].finalize_complete);
     assert_eq!(handle.status(), LoopStatus::Idle);
 }
-/// 在 Finalize 钩子等待期间取消，仍须等待已登记的清理。
+/// 在 Finalize 等待期间受理显式取消，报告为 Interrupted。
 #[tokio::test]
-async fn late_abort_in_finalize_waits_for_registered_cleanup() {
+async fn late_abort_in_finalize_returns_interrupted() {
     cancellation_in_finalize(false).await;
 }
-/// 让时限在 Finalize 期间到达，验证迟到的超时也执行清理。
+/// 在 Finalize 等待期间达到时限，报告为 Stopped。
 #[tokio::test]
-async fn late_deadline_in_finalize_waits_for_registered_cleanup() {
+async fn late_deadline_in_finalize_returns_stopped() {
     cancellation_in_finalize(true).await;
 }
 

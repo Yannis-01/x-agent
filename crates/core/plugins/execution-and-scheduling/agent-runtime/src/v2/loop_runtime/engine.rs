@@ -1,39 +1,6 @@
-//! 编排每轮阶段、Finalize 和续推，在 Run 结束前汇总监听器清理结果。
+//! 编排每轮阶段、Finalize 和续推。
 
 use super::*;
-use futures_util::{FutureExt, future::join_all};
-use std::panic::AssertUnwindSafe;
-
-// TODO 删除cleanup 相关逻辑
-/// 并行等待全部监听器，单个监听器失败或 panic 都记入报告。
-pub(super) async fn run_cleanup(
-    listeners: &[Arc<dyn CleanupListener>],
-    run_id: &RunId,
-) -> CleanupReport {
-    let futures = listeners.iter().map(|listener| async {
-        AssertUnwindSafe(async { listener.cleanup(run_id).await })
-            .catch_unwind()
-            .await
-            .unwrap_or_else(|_| Err("cleanup listener panicked".to_owned()))
-    });
-    let errors: Vec<_> = join_all(futures)
-        .await
-        .into_iter()
-        .filter_map(Result::err)
-        .map(|message| LoopError {
-            turn_id: None,
-            phase: ErrorPhase::Cleanup,
-            reason: LoopErrorReason::CleanupFailed,
-            retryable: false,
-            message,
-        })
-        .collect();
-    CleanupReport {
-        completed: true,
-        safe_to_release: errors.is_empty(),
-        errors,
-    }
-}
 
 impl EngineFactory {
     pub(super) fn emit_stage(&self, ctx: &LoopContext, stage: LoopStage) {

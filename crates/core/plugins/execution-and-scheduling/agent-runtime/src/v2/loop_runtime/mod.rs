@@ -1,4 +1,4 @@
-//! 为每次 Run 创建单独句柄，分别处理业务执行、取消受理和最终资源清理。
+//! 为每次 Run 创建单独句柄，处理业务执行、取消受理和报告结算。
 
 mod context;
 mod context_assembly_invoke;
@@ -16,7 +16,7 @@ pub use context::LoopContext;
 pub use events::{
     LoopPhaseHook, LoopPhaseWaterfall, LoopStage, LoopStageEvent, LoopStageNotification,
 };
-pub use extensions::{CleanupListener, HookFuture, LoopExtension};
+pub use extensions::{HookFuture, LoopExtension};
 
 use crate::v2::conversation_history::ConversationHistory;
 use agent_runtime_contracts::execution_and_scheduling::*;
@@ -189,8 +189,7 @@ impl LoopHandle for EngineHandle {
 impl EngineHandle {
     async fn execute(&self, ctx: &mut LoopContext) {
         self.engine.run_turns(ctx, &self.control).await;
-        let explicit_abort = self.finish_cleanup(ctx).await;
-        self.finish_report(ctx, explicit_abort);
+        self.finish_report(ctx);
         self.engine.emit_stage(
             ctx,
             LoopStage::LoopEnd {
@@ -201,27 +200,13 @@ impl EngineHandle {
         );
     }
 
-    async fn finish_cleanup(&self, ctx: &mut LoopContext) -> bool {
-        // 关闭取消受理和检查取消状态共用同一个锁。
-        let (cancelled, explicit_abort) = {
-            let mut control = self.control.lock().unwrap();
-            ctx.stopped();
-            control.sealed = true;
-            let cancelled = self.input.cancellation.is_cancelled();
-            if cancelled {
-                control.status = LoopStatus::Interrupting;
-            }
-            (cancelled, control.abort_requested)
-        };
-        if cancelled {
-            let listeners = std::mem::take(&mut ctx.cleanup);
-            ctx.record_cleanup(engine::run_cleanup(&listeners, &self.input.run_id).await);
-        }
-        explicit_abort
-    }
-
-    fn finish_report(&self, ctx: &mut LoopContext, explicit_abort: bool) {
-        let cancelled = self.input.cancellation.is_cancelled();
+    fn finish_report(&self, ctx: &mut LoopContext) {
+        // 取消请求和 Run 结算共用控制锁。
+        let mut control = self.control.lock().unwrap();
+        ctx.stopped();
+        control.sealed = true;
+        let explicit_abort = control.abort_requested;
+        let cancelled = ctx.is_cancelled();
         ctx.report.outcome = if explicit_abort
             || (cancelled && ctx.report.stop_reason != Some(StopReason::MaxDuration))
         {
@@ -233,7 +218,6 @@ impl EngineHandle {
         } else {
             LoopOutcome::Completed
         };
-        // 清理已完成，此时可以交付最后一轮正文。
         if ctx.report.outcome == LoopOutcome::Completed {
             ctx.report.reply = ctx
                 .history
@@ -242,6 +226,6 @@ impl EngineHandle {
                 .filter(|reply| !reply.is_empty())
                 .cloned();
         }
-        self.control.lock().unwrap().status = LoopStatus::Idle;
+        control.status = LoopStatus::Idle;
     }
 }

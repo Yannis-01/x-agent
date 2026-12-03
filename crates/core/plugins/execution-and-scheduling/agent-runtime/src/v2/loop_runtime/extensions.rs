@@ -1,20 +1,19 @@
-//! Loop 扩展在指定边界串行运行，中断后的资源清理由独立监听器并行完成。
+//! Loop 扩展在指定边界串行运行。
 
 use super::LoopContext;
-use agent_runtime_contracts::execution_and_scheduling::RunId;
+use agent_runtime_contracts::execution_and_scheduling::{Continuation, Phase, PhaseResult};
 use futures_util::future::BoxFuture;
 
 /// 钩子的生命周期绑定本次上下文借用，错误消息由引擎附加阶段分类。
 pub type HookFuture<'a, T> = BoxFuture<'a, Result<T, String>>;
 
-use agent_runtime_contracts::execution_and_scheduling::{Continuation, Phase, PhaseResult};
 /// 按优先级和注册顺序串行调用；前一模块写入的数据可供后续模块读取。
 pub trait LoopExtension: Send + Sync {
     /// 数值较小者先执行，相同值沿用注册先后。
     fn priority(&self) -> i32 {
         0
     }
-    /// 在本轮业务开始前准备工作数据或登记资源。
+    /// 在本轮业务开始前准备工作数据。
     fn turn_start<'a>(&'a self, _: &'a mut LoopContext) -> HookFuture<'a, ()> {
         Box::pin(async { Ok(()) })
     }
@@ -38,10 +37,4 @@ pub trait LoopExtension: Send + Sync {
     fn continuation<'a>(&'a self, _: &'a mut LoopContext) -> HookFuture<'a, Continuation> {
         Box::pin(async { Ok(Continuation::default()) })
     }
-}
-
-/// 负责确认本 Run 占用的资源已经释放，失败会阻止实例复用活动槽。
-pub trait CleanupListener: Send + Sync {
-    /// 等待当前监听器的清理工作结束，再返回该 Run 的清理结果。
-    fn cleanup<'a>(&'a self, run_id: &'a RunId) -> HookFuture<'a, ()>;
 }

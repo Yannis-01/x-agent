@@ -1,17 +1,15 @@
-//! 一个 Run 独占的执行上下文，保存当前轮工作数据、历史、预算和清理监听器。
+//! 一个 Run 独占的执行上下文，保存当前轮工作数据、历史和预算。
 
-use super::CleanupListener;
 use agent_runtime_contracts::execution_and_scheduling::*;
 use core_contracts::TurnId;
 use model_access_contracts::inference::{AdapterCall, AdapterMessage, ContentBlock};
-use std::sync::Arc;
 use tokio::time::Instant;
 
 /// 扩展可读取执行事实、调整本轮工作数据；阶段计数与终态由引擎维护。
 pub struct LoopContext {
     /// 本次 Run 的固定输入：五级身份、prompt、共享实例上下文及独立取消令牌。
     pub(super) input: LoopInput,
-    /// 正在累积的终态报告；outcome、用量、错误、续推记录和清理结果都汇总于此。
+    /// 正在累积的终态报告；outcome、用量、错误和续推记录都汇总于此。
     pub(super) report: LoopReport,
     /// 当前未结算 Turn 的摘要，结算后克隆进 report.turns。
     pub(super) current: TurnSummary,
@@ -20,8 +18,6 @@ pub struct LoopContext {
     pub(super) recoverable: bool,
     /// 遇到不可恢复错误；后续阶段与续推停止，但已开启的 Turn 仍走完 TurnEnd 与 Finalize。
     pub(super) fatal: bool,
-    /// 扩展登记的清理监听器；取消或 Run 结束时统一等待，结果写入 report.cleanup。
-    pub(super) cleanup: Vec<Arc<dyn CleanupListener>>,
     /// 本次 Run 的预算配置；轮数、token 与工具调用计数按 Run 独立累计。
     pub(super) limits: LoopLimits,
     /// 按 max_duration 算出的绝对时限；到达时触发协作取消并记录 MaxDuration。
@@ -64,7 +60,6 @@ impl LoopContext {
             current: Default::default(),
             fatal: false,
             recoverable: false,
-            cleanup: Vec::new(),
             usage_unknown: false,
         }
     }
@@ -131,17 +126,9 @@ impl LoopContext {
     pub fn current_turn(&self) -> &TurnSummary {
         &self.current
     }
-    /// 登记本 Run 取消时必须等待的清理操作。
-    pub fn register_cleanup(&mut self, listener: Arc<dyn CleanupListener>) {
-        self.cleanup.push(listener)
-    }
     /// 由扩展请求在下一控制检查处停止，并保留提出原因。
     pub fn request_stop(&mut self, reason: impl Into<String>) {
         self.stop(StopReason::Requested(reason.into()))
-    }
-    pub(super) fn record_cleanup(&mut self, report: CleanupReport) {
-        self.report.errors.extend(report.errors.iter().cloned());
-        self.report.cleanup = report;
     }
     pub(super) fn stop(&mut self, reason: StopReason) {
         self.report.stop_reason.get_or_insert(reason);
@@ -199,10 +186,8 @@ impl LoopContext {
         message: String,
     ) {
         let error = LoopError {
-            turn_id: (!matches!(
-                phase,
-                ErrorPhase::LoopStart | ErrorPhase::LoopEnd | ErrorPhase::Cleanup
-            ) && !self.current.turn_id.is_empty())
+            turn_id: (!matches!(phase, ErrorPhase::LoopStart | ErrorPhase::LoopEnd)
+                && !self.current.turn_id.is_empty())
             .then(|| self.current.turn_id.clone()),
             phase,
             reason,
