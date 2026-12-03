@@ -1,10 +1,11 @@
-//! 已认证 HTTP 审批的绑定、决定和审计事务。
+//! 已认证审批的绑定、决定和审计事务；在途 Ask 复用同一表与回执。
 
 use crate::storage::{SqliteStore, StorageError, StorageResult, events::append_event_to};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+mod inflight;
 mod linked;
 mod owner;
 mod runtime_store;

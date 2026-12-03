@@ -8,6 +8,7 @@ use authorization_and_approval_contracts::{
 use core_contracts::DurableTurnTransition;
 
 use authorization_and_approval_contracts::services::RuntimeApprovalService;
+use authorization_and_approval_contracts::{InflightApprovalQuery, InflightApprovalSnapshot};
 
 use cordis_plugin_sdk::{
     GenerationCancellation, InjectSpec, Plugin, PluginRunContext, ResourceError, Service,
@@ -31,6 +32,22 @@ impl ManagedRuntimeApproval {
 }
 
 impl RuntimeApprovalStore for ManagedRuntimeApproval {
+    fn create_inflight_approval(
+        &self,
+        workspace_id: &str,
+        approval: NewApprovalRequest<'_>,
+    ) -> Result<InflightApprovalSnapshot, RuntimeApprovalStoreError> {
+        self.backend()?
+            .create_inflight_approval(workspace_id, approval)
+    }
+
+    fn inspect_inflight_approval(
+        &self,
+        query: InflightApprovalQuery<'_>,
+    ) -> Result<InflightApprovalSnapshot, RuntimeApprovalStoreError> {
+        self.backend()?.inspect_inflight_approval(query)
+    }
+
     fn audit_policy_evaluation(
         &self,
         audit: PolicyEvaluationAudit<'_>,

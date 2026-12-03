@@ -4,14 +4,30 @@ use super::{ApprovalDecisionRecord, SqliteStore, StorageError};
 use crate::storage::SnapshotTrigger;
 use authorization_and_approval_contracts::{
     ApprovalBindingRecord, ApprovalRenewalCommand, ApprovalRenewalPage, ApprovalRenewalReceipt,
-    LinkedApprovalState, NewApprovalRequest, PendingRuntimeApproval, PolicyEvaluationAudit,
-    ReadyApproval, RuntimeApprovalActor, RuntimeApprovalBinding, RuntimeApprovalDecision,
-    RuntimeApprovalStore, RuntimeApprovalStoreError, StoredApprovalCheckpoint,
-    VerifyRenewalCandidate,
+    InflightApprovalQuery, InflightApprovalSnapshot, LinkedApprovalState, NewApprovalRequest,
+    PendingRuntimeApproval, PolicyEvaluationAudit, ReadyApproval, RuntimeApprovalActor,
+    RuntimeApprovalBinding, RuntimeApprovalDecision, RuntimeApprovalStore, RuntimeApprovalStoreError,
+    StoredApprovalCheckpoint, VerifyRenewalCandidate,
 };
 use core_contracts::DurableTurnTransition;
 
 impl RuntimeApprovalStore for SqliteStore {
+    fn create_inflight_approval(
+        &self,
+        workspace_id: &str,
+        approval: NewApprovalRequest<'_>,
+    ) -> Result<InflightApprovalSnapshot, RuntimeApprovalStoreError> {
+        self.create_inflight(workspace_id, approval)
+            .map_err(decision_error)
+    }
+
+    fn inspect_inflight_approval(
+        &self,
+        query: InflightApprovalQuery<'_>,
+    ) -> Result<InflightApprovalSnapshot, RuntimeApprovalStoreError> {
+        self.inspect_inflight(query).map_err(read_error)
+    }
+
     fn audit_policy_evaluation(
         &self,
         audit: PolicyEvaluationAudit<'_>,
