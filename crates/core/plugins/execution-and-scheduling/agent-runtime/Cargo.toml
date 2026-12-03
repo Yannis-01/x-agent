@@ -12,6 +12,7 @@ source_components = ["agent-runtime", "agent-effects", "agent-loop", "agent-app"
 [dependencies]
 core-contracts = { workspace = true }
 cordis-plugin-sdk = { workspace = true }
+model-access-contracts = { workspace = true }
 
 getrandom = "0.4"
 hex = "0.4"

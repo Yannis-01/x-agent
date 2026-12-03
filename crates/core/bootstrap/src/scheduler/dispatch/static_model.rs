@@ -27,7 +27,10 @@ impl<P: KernelModelProvider, G: KernelTextGateway> StaticDispatch<'_, P, G> {
         self.provider_ready.is_none_or(|ready| ready())
     }
 
-    fn runner(&self, state: &ServerState) -> Result<TurnRunner<'_, P, G>, TurnRunnerError> {
+    pub(in crate::scheduler) fn runner(
+        &self,
+        state: &ServerState,
+    ) -> Result<TurnRunner<'_, P, G>, TurnRunnerError> {
         // 普通派发、业务重试和续跑在创建执行器时核对绑定的内核代次。
         let mut runner = state.turn_runner(self.provider, self.gateway)?;
         if let Some(observer) = self.observer {
