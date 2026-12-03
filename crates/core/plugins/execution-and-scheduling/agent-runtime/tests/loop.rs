@@ -288,26 +288,6 @@ async fn token_and_continuation_limits_retain_work_already_submitted() {
         assert_eq!(r.usage.prompt_tokens, 3);
     }
 }
-/// 阻塞中的模型服务应被时限唤醒，随后返回结算报告。
-#[tokio::test]
-async fn deadline_cancels_an_inflight_model_before_reporting() {
-    let (_runtime, plugin_ctx) = model_context(waiting_model(Default::default())).await;
-    let f = LoopEngine::new()
-        .with_plugin_ctx(plugin_ctx)
-        .with_limits(LoopLimits {
-            max_duration: Some(std::time::Duration::from_millis(10)),
-            ..Default::default()
-        });
-    let r = tokio::time::timeout(
-        std::time::Duration::from_secs(3),
-        f.create(input()).unwrap().run(),
-    )
-    .await
-    .unwrap();
-    assert_eq!(r.outcome, LoopOutcome::Stopped);
-    assert_eq!(r.stop_reason, Some(StopReason::MaxDuration));
-    assert!(r.turns[0].finalize_complete);
-}
 /// 模型返回有已知用量的上下文超限后可经续推恢复。
 #[tokio::test]
 async fn context_limit_can_recover_with_known_usage() {
@@ -549,15 +529,12 @@ impl LoopExtension for WaitingFinalize {
         })
     }
 }
-async fn cancellation_in_finalize(deadline: bool) {
+/// 在 Finalize 等待期间受理显式取消，报告为 Interrupted。
+#[tokio::test]
+async fn late_abort_in_finalize_returns_interrupted() {
     let listener = Arc::new(WaitingFinalize::default());
-    let limits = LoopLimits {
-        max_duration: deadline.then(|| std::time::Duration::from_millis(30)),
-        ..Default::default()
-    };
     let handle = Arc::new(
         DefaultLoopFactory::default()
-            .with_limits(limits)
             .with_extension(listener.clone())
             .create(input())
             .unwrap(),
@@ -565,36 +542,14 @@ async fn cancellation_in_finalize(deadline: bool) {
     let run = handle.clone();
     let task = tokio::spawn(async move { run.run().await });
     listener.started.notified().await;
-    if !deadline {
-        assert_eq!(handle.abort(), AbortResult::Accepted);
-    }
+    assert_eq!(handle.abort(), AbortResult::Accepted);
     let report = tokio::time::timeout(std::time::Duration::from_secs(2), task)
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(
-        report.outcome,
-        if deadline {
-            LoopOutcome::Stopped
-        } else {
-            LoopOutcome::Interrupted
-        }
-    );
-    if deadline {
-        assert_eq!(report.stop_reason, Some(StopReason::MaxDuration));
-    }
+    assert_eq!(report.outcome, LoopOutcome::Interrupted);
     assert!(report.turns[0].finalize_complete);
     assert_eq!(handle.status(), LoopStatus::Idle);
-}
-/// 在 Finalize 等待期间受理显式取消，报告为 Interrupted。
-#[tokio::test]
-async fn late_abort_in_finalize_returns_interrupted() {
-    cancellation_in_finalize(false).await;
-}
-/// 在 Finalize 等待期间达到时限，报告为 Stopped。
-#[tokio::test]
-async fn late_deadline_in_finalize_returns_stopped() {
-    cancellation_in_finalize(true).await;
 }
 
 struct ObserveSettled;

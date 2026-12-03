@@ -5,9 +5,9 @@ use context_management_contracts::{
     pending_deps::QuerySource,
 };
 use cordis_plugin_sdk::ServiceLookupError;
+use core_contracts::ModelRef;
 use model_access_contracts::inference::{
-    AdapterCall, AdapterMessage, CallParams, CallPurpose, MessageContent, ModelRef, Role,
-    SystemBlock,
+    AdapterCall, AdapterMessage, CallParams, CallPurpose, MessageContent, Role, SystemBlock,
 };
 
 impl LoopEngine {

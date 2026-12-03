@@ -82,7 +82,6 @@ impl LoopFactory for LoopEngine {
             control: Mutex::new(Control {
                 status: LoopStatus::Idle,
                 sealed: false,
-                abort_requested: false,
                 turn_count: 0,
             }),
             plugin_ctx: self.plugin_ctx.clone(),
@@ -95,8 +94,6 @@ struct Control {
     status: LoopStatus,
     /// 收尾后封口，拒绝再次运行，并让 abort 回答 AlreadyCompleted。
     sealed: bool,
-    /// 是否发生过显式 abort，用于区分用户取消与超时或预算停止。
-    abort_requested: bool,
     /// 已开启的 Turn 数，供运行中的 snapshot 读取。
     turn_count: u32,
 }
@@ -142,7 +139,6 @@ impl LoopHandle for DefaultLoopHandle {
             LoopStatus::Idle if !c.sealed => AbortResult::Rejected,
             LoopStatus::Running if !c.sealed => {
                 c.status = LoopStatus::Interrupting;
-                c.abort_requested = true;
                 self.input.cancellation.cancel();
                 AbortResult::Accepted
             }
@@ -168,21 +164,7 @@ impl LoopHandle for DefaultLoopHandle {
             control.status = LoopStatus::Running;
         }
         let mut ctx = LoopContext::new(self.input.clone(), self.engine.limits.clone());
-        let token = self.input.cancellation.clone();
-        let deadline = ctx.deadline;
-        let execution = self.execute(&mut ctx);
-        if let Some(deadline) = deadline {
-            tokio::pin!(execution);
-            tokio::select! {
-                () = &mut execution => {},
-                () = tokio::time::sleep_until(deadline) => {
-                    token.cancel();
-                    execution.await;
-                }
-            }
-        } else {
-            execution.await;
-        }
+        self.execute(&mut ctx).await;
         ctx.report
     }
 }
@@ -204,13 +186,8 @@ impl DefaultLoopHandle {
     fn finish_report(&self, ctx: &mut LoopContext) {
         // 取消请求和 Run 结算共用控制锁。
         let mut control = self.control.lock().unwrap();
-        ctx.stopped();
         control.sealed = true;
-        let explicit_abort = control.abort_requested;
-        let cancelled = ctx.is_cancelled();
-        ctx.report.outcome = if explicit_abort
-            || (cancelled && ctx.report.stop_reason != Some(StopReason::MaxDuration))
-        {
+        ctx.report.outcome = if ctx.is_cancelled() {
             LoopOutcome::Interrupted
         } else if ctx.fatal {
             LoopOutcome::Failed

@@ -239,7 +239,7 @@ struct LoopContext {
 | `current_turn` | 保存当前 Turn 的阶段状态和阶段产出，包括 `TurnId`、ModelContext、模型结果、ToolCall、工具结果、请求提交事实和 Turn 级用量。 | Turn 级。Turn Start 创建，Finalize 和 Turn End 完成后移动到 `turn_history`。 |
 | `turn_history` | 按 `TurnId` 顺序保存已经完成结算的 TurnReport，供下一轮 Context Assembly 和最终 LoopReport 使用。 | Run 级。Turn End 后追加，只读。 |
 | `usage` | 汇总本 Run 已知的模型请求次数、输入和输出 Token、工具调用次数及其他计量数据。 | Run 级。各阶段报告事实，Finalize 统一归并。达到限制后由 LoopEngine 登记停止原因。 |
-| `limits` | 保存 `max_turns`、`max_tokens`、`max_tool_calls`、`max_duration` 和 `max_continuations` 等运行限制。 | Run 级。创建时确定，普通扩展不能降低限制或清除已达到的限制。 |
+| `limits` | 保存 `max_turns`、`max_tokens`、`max_tool_calls` 和 `max_continuations` 等运行限制。 | Run 级。创建时确定，普通扩展不能降低限制或清除已达到的限制。 |
 | `errors` | 保存当前 Turn 及整个 Run 的结构化错误事实，供 Finalize、TurnReport 和 LoopReport 使用。 | 当前 Turn 错误在 Turn Start 前清空，Run 历史只追加。错误写入由 LoopEngine 统一完成。 |
 | `continuation_history` | 保存每轮 Waterfall 返回的 `ContinuationResult`、对应 TurnId 和最终是否开启下一 Turn。 | Run 级。Turn End 后追加，只读。 |
 | `payload` | 保存扩展模块在运行过程中读写的数据：当前 Turn 的工作数据，以及跨阶段、跨 Turn 传递的扩展数据。类型 `LoopPayload` 定义在契约层。 | 由扩展通过 Waterfall 直接读写。不得覆盖身份、错误、用量和生命周期事实。 |
@@ -849,14 +849,13 @@ struct LoopLimits {
     max_turns: Option<u32>,
     max_tokens: Option<u64>,
     max_tool_calls: Option<u32>,
-    max_duration: Option<Duration>,
     max_continuations: Option<u32>,
 }
 ~~~
 
-`max_turns` 统计已经开启的 Turn，`max_continuations` 统计已经实际开启的续推 Turn。`max_tool_calls` 按原始 ToolCall 数量累计，包含并发批次中的每个调用。`max_tokens` 按 Finalize 已知的输入和输出 Token 累计，Usage 未知时默认禁止下一次模型请求。`max_duration` 从 Run 开始计时，覆盖模型请求、工具执行、用户反馈等待和清理等待，超时通过取消令牌触发协作停止。
+`max_turns` 统计已经开启的 Turn，`max_continuations` 统计已经实际开启的续推 Turn。`max_tool_calls` 按原始 ToolCall 数量累计，包含并发批次中的每个调用。`max_tokens` 按 Finalize 已知的输入和输出 Token 累计，Usage 未知时默认禁止下一次模型请求。
 
-上下文超限后的续推开启新 Turn，计入 `max_turns` 和 `max_continuations`。新一轮的上下文压缩计入运行时间，重新提交模型请求时仍需检查模型请求预算。
+上下文超限后的续推开启新 Turn，计入 `max_turns` 和 `max_continuations`。重新提交模型请求时仍需检查模型请求预算。
 
 Abort 后不允许 Continue。内部停止请求不能被扩展清除。模型请求提交后，即使传输失败，也要依据提交事实记录逻辑请求次数。
 

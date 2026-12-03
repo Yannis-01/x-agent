@@ -3,7 +3,6 @@
 use agent_runtime_contracts::execution_and_scheduling::*;
 use core_contracts::TurnId;
 use model_access_contracts::inference::{AdapterCall, AdapterMessage, ContentBlock};
-use tokio::time::Instant;
 
 /// 扩展可读取执行事实、调整本轮工作数据；阶段计数与终态由引擎维护。
 pub struct LoopContext {
@@ -20,8 +19,6 @@ pub struct LoopContext {
     pub(super) fatal: bool,
     /// 本次 Run 的预算配置；轮数、token 与工具调用计数按 Run 独立累计。
     pub(super) limits: LoopLimits,
-    /// 按 max_duration 算出的绝对时限；到达时触发协作取消并记录 MaxDuration。
-    pub(super) deadline: Option<Instant>,
     /// 模型请求已提交但未报告用量，预算无法准确判断时拒绝后续请求。
     pub(super) usage_unknown: bool,
     /// 已结算轮次的消息、模型回复和工具结果，供后续 Turn 装配上下文。
@@ -43,14 +40,10 @@ impl LoopContext {
             input.submission_id.clone(),
             input.run_id.clone(),
         );
-        let deadline = limits
-            .max_duration
-            .and_then(|duration| Instant::now().checked_add(duration));
         Self {
             input,
             report,
             limits,
-            deadline,
             history: Vec::new(),
             request: None,
             model_history: Vec::new(),
@@ -79,7 +72,7 @@ impl LoopContext {
     pub fn is_cancelled(&self) -> bool {
         self.input.cancellation.is_cancelled()
     }
-    /// 等待显式取消或时限触发，中断正在等待的扩展操作。
+    /// 等待 Run 收到取消信号。
     pub async fn cancelled(&self) {
         self.input.cancellation.cancelled().await;
     }
@@ -133,12 +126,8 @@ impl LoopContext {
     pub(super) fn stop(&mut self, reason: StopReason) {
         self.report.stop_reason.get_or_insert(reason);
     }
-    pub(super) fn stopped(&mut self) -> bool {
-        if self.deadline.is_some_and(|d| Instant::now() >= d) {
-            self.stop(StopReason::MaxDuration);
-            self.input.cancellation.cancel();
-        }
-        self.input.cancellation.is_cancelled() || self.report.stop_reason.is_some()
+    pub(super) fn stopped(&self) -> bool {
+        self.is_cancelled() || self.report.stop_reason.is_some()
     }
     pub(super) fn allow_turn(&mut self) -> bool {
         let n = self.turns().len();
@@ -242,7 +231,6 @@ impl LoopContext {
         {
             self.stop(StopReason::MaxToolCalls);
         }
-        self.stopped();
     }
     pub(super) fn record_continuation(&mut self, next: Continuation) {
         self.report.continuation_history.push(ContinuationRecord {
