@@ -10,7 +10,7 @@ use core_contracts::{
     TextProviderIdentity,
 };
 use futures_util::StreamExt;
-use http::{HeaderValue, Request, Uri, header};
+use http::{HeaderMap, HeaderName, HeaderValue, Request, Uri, header};
 use http_body_util::Full;
 use model_access_contracts::inference::ThinkingConfig;
 use model_inference_support::{
@@ -22,7 +22,12 @@ use model_providers_contracts::model_defaults::{
 };
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use std::{collections::HashSet, io, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeMap, HashSet},
+    io,
+    sync::Arc,
+    time::Duration,
+};
 use tool_execution_contracts::services::{TEXT_OPERATIONS, TextToolCatalog, text_tool_name};
 
 mod dispatch;
@@ -31,6 +36,50 @@ use registry::RegisteredCodec;
 pub use registry::{HttpsCodecRegistry, HttpsModelProtocol};
 
 const MODEL_LIST_TIMEOUT: Duration = Duration::from_secs(15);
+
+#[derive(Default)]
+pub(crate) struct GatewayRequestOptions {
+    headers: HeaderMap,
+    temperature: Option<f64>,
+    top_p: Option<f64>,
+}
+
+impl GatewayRequestOptions {
+    pub(crate) fn apply_headers<T>(
+        &self,
+        mut request: Request<T>,
+    ) -> Result<Request<T>, ErrorCategory> {
+        for (name, value) in &self.headers {
+            request
+                .headers_mut()
+                .try_insert(name, value.clone())
+                .map_err(|_| ErrorCategory::ResourceExhausted)?;
+        }
+        Ok(request)
+    }
+
+    fn update_digest(&self, digest: &mut Sha256) {
+        if !self.headers.is_empty() {
+            digest.update(b"\0gateway-request-headers\0");
+            let mut headers: Vec<_> = self.headers.iter().collect();
+            headers.sort_unstable_by(|(left, _), (right, _)| left.as_str().cmp(right.as_str()));
+            for (name, value) in headers {
+                digest.update(name.as_str().as_bytes());
+                digest.update([0]);
+                digest.update(value.as_bytes());
+                digest.update([0]);
+            }
+        }
+        if let Some(temperature) = self.temperature {
+            digest.update(b"\0gateway-temperature\0");
+            digest.update(temperature.to_bits().to_be_bytes());
+        }
+        if let Some(top_p) = self.top_p {
+            digest.update(b"\0gateway-top-p\0");
+            digest.update(top_p.to_bits().to_be_bytes());
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 enum ResponseFormat {
@@ -45,6 +94,7 @@ pub struct HttpsModelProvider {
     base: Option<Uri>,
     model: String,
     bearer: HeaderValue,
+    request_options: Arc<GatewayRequestOptions>,
     disable_thinking: bool,
     defaults: ModelDefaults,
     configured_output_limit: Option<u32>,
@@ -68,6 +118,7 @@ impl HttpsModelProvider {
             base: None,
             model,
             bearer,
+            request_options: Arc::default(),
             disable_thinking: false,
             defaults: ModelDefaults::default(),
             configured_output_limit: None,
@@ -109,6 +160,7 @@ impl HttpsModelProvider {
             self.base.as_ref(),
             &self.endpoint,
             &self.bearer,
+            &self.request_options,
             encoded,
         )?)
     }
@@ -170,9 +222,15 @@ impl HttpsModelProvider {
         let temperature = if enable_thinking == Some(true) || reasoning_effort.is_some() {
             None
         } else {
-            overrides.temperature.or(self.defaults.temperature)
+            overrides
+                .temperature
+                .or(self.defaults.temperature)
+                .or(self.request_options.temperature)
         };
-        let top_p = overrides.top_p.or(self.defaults.top_p);
+        let top_p = overrides
+            .top_p
+            .or(self.defaults.top_p)
+            .or(self.request_options.top_p);
         let limit = overrides
             .max_output_tokens
             .or(self.defaults.max_output_tokens)
@@ -215,6 +273,7 @@ impl HttpsModelProvider {
         digest.update(b"\0");
         digest.update(self.model.as_bytes());
         digest.update([u8::from(self.disable_thinking)]);
+        self.request_options.update_digest(&mut digest);
         if self.defaults != ModelDefaults::default() {
             digest.update(b"\0model-defaults-v1\0");
             if let Ok(encoded) = serde_json::to_vec(&self.defaults) {
@@ -352,6 +411,7 @@ pub struct HttpsModelGateway {
     model_endpoint: Uri,
     base: Uri,
     bearer: HeaderValue,
+    request_options: Arc<GatewayRequestOptions>,
     profile: Arc<str>,
     codec: Arc<RegisteredCodec>,
     codecs: HttpsCodecRegistry,
@@ -401,6 +461,7 @@ impl HttpsModelGateway {
             model_endpoint,
             base,
             bearer: parse_bearer(bearer)?,
+            request_options: Arc::default(),
             client: https_client()?,
             profile: profile.into(),
             codec,
@@ -409,6 +470,29 @@ impl HttpsModelGateway {
             tools: Arc::new([]),
             tool_catalog: Arc::new(TextToolCatalog::default()),
         })
+    }
+
+    /// 配置发现和模型请求共享的请求头，以及模型的网关级采样默认值。
+    pub fn with_request_options(
+        mut self,
+        headers: &BTreeMap<String, String>,
+        temperature: Option<f64>,
+        top_p: Option<f64>,
+    ) -> io::Result<Self> {
+        if temperature.is_some_and(|value| !(0.0..=2.0).contains(&value))
+            || top_p.is_some_and(|value| !(0.0..=1.0).contains(&value))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid model gateway sampling defaults",
+            ));
+        }
+        self.request_options = Arc::new(GatewayRequestOptions {
+            headers: gateway_headers(headers)?,
+            temperature,
+            top_p,
+        });
+        Ok(self)
     }
 
     /// 选择注册后模型适配器实际使用的传输模式。
@@ -458,6 +542,7 @@ impl HttpsModelGateway {
             base: Some(self.base.clone()),
             model: model_id,
             bearer: self.bearer.clone(),
+            request_options: self.request_options.clone(),
             disable_thinking: false,
             defaults: ModelDefaults::default(),
             configured_output_limit: None,
@@ -472,12 +557,57 @@ impl HttpsModelGateway {
     }
 
     fn list_request(&self) -> Result<Request<Full<Bytes>>, ErrorCategory> {
-        Request::get(self.models_endpoint.clone())
+        let request = Request::get(self.models_endpoint.clone())
             .header(header::AUTHORIZATION, self.bearer.clone())
             .header(header::ACCEPT, transport::JSON)
             .body(Full::new(Bytes::new()))
-            .map_err(|_| ErrorCategory::Internal)
+            .map_err(|_| ErrorCategory::Internal)?;
+        self.request_options.apply_headers(request)
     }
+}
+
+fn gateway_headers(headers: &BTreeMap<String, String>) -> io::Result<HeaderMap> {
+    let invalid = || {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid or protected model gateway request header",
+        )
+    };
+    let mut configured = HeaderMap::new();
+    for (name, value) in headers {
+        let name: HeaderName = name.parse().map_err(|_| invalid())?;
+        if matches!(
+            name.as_str(),
+            "accept"
+                | "authorization"
+                | "connection"
+                | "content-encoding"
+                | "content-length"
+                | "content-type"
+                | "cookie"
+                | "expect"
+                | "host"
+                | "keep-alive"
+                | "proxy-authorization"
+                | "proxy-connection"
+                | "te"
+                | "trailer"
+                | "transfer-encoding"
+                | "upgrade"
+        ) {
+            return Err(invalid());
+        }
+        let mut value = HeaderValue::from_str(value).map_err(|_| invalid())?;
+        value.set_sensitive(true);
+        if configured
+            .try_insert(name, value)
+            .map_err(|_| invalid())?
+            .is_some()
+        {
+            return Err(invalid());
+        }
+    }
+    Ok(configured)
 }
 
 impl SettingsModelGateway for HttpsModelGateway {

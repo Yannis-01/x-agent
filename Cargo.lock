@@ -77,6 +77,7 @@ dependencies = [
 name = "agent-local-credentials"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "rustix",
  "thiserror",
  "windows-sys 0.61.2",
@@ -855,6 +856,7 @@ name = "codeagent-plugin-cac-llm"
 version = "0.1.0"
 dependencies = [
  "agent-runtime-contracts",
+ "async-stream",
  "axum",
  "bytes",
  "cac-codec-openai",
@@ -1628,7 +1630,6 @@ dependencies = [
  "authorization-and-approval-contracts",
  "axum",
  "background-jobs-contracts",
- "base64 0.22.1",
  "cli-framework",
  "cmdline-contracts",
  "cmdline-host",

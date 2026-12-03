@@ -79,6 +79,80 @@ fn startup_prepares_all_eligible_providers_and_prefers_the_selected_model() {
 }
 
 #[test]
+fn provider_request_options_are_scoped_and_enterprise_auto_targets_are_ignored() {
+    let user = br#"{
+        "enterprise":{"providers":{
+            "my-provider":{
+                "provider":"openai","protocol":"openai",
+                "apiBaseUrl":"https://first.test/v1","apiKey":"fixture-one",
+                "mainModel":"Model-Main","smallModel":"Model-Small",
+                "deepModel":"Model-Deep","vlModel":"Model-VL",
+                "temperature":0.7,"topP":0.9,
+                "headers":{"X-Custom-Header":"fixture-value"},
+                "autoModels":[{"id":"auto-model","label":"Auto Model",
+                    "routes":{"large":"Model-Main","medium":"Model-Small","small":"org/other"}}],
+                "modelCapabilities":{
+                    "Model-Main":{"contextWindow":128000,"maxOutputTokens":8192},
+                    "Model-Small":{"contextWindow":32000,"maxOutputTokens":4096},
+                    "Model-Deep":{"contextWindow":128000,"maxOutputTokens":16384},
+                    "Model-VL":{"contextWindow":64000,"maxOutputTokens":8192}
+                }
+            },
+            "second":{
+                "provider":"openai-responses","protocol":"openai-chat",
+                "apiBaseUrl":"https://second.test/v1","apiKey":"fixture-two",
+                "mainModel":"Model-Main"
+            }
+        }}
+    }"#;
+    let settings = CustomSettings::parse(Some(user), None).unwrap();
+    let provider = &settings.providers["my-provider"];
+    assert_eq!(provider.provider_kind(), Some("openai"));
+    let (default, registered) = settings
+        .prepare_models_with_request_options(
+            |protocol, url, _, options| {
+                assert_eq!(protocol, ModelProtocol::OpenAiChat);
+                if url == "https://first.test/v1" {
+                    assert_eq!(options.temperature, Some(0.7));
+                    assert_eq!(options.top_p, Some(0.9));
+                    assert_eq!(options.headers.unwrap()["X-Custom-Header"], "fixture-value");
+                } else {
+                    assert_eq!(url, "https://second.test/v1");
+                    assert_eq!(options.temperature, None);
+                    assert_eq!(options.top_p, None);
+                    assert!(options.headers.unwrap().is_empty());
+                }
+                Ok(Arc::new(TestGateway))
+            },
+            |_| panic!("the fixture uses a plaintext credential"),
+            false,
+            false,
+            |profile| profile == "openai-chat",
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(default.provider_id, "my-provider");
+    let [first, second] = registered.as_slice() else {
+        panic!("expected two Providers");
+    };
+    assert_eq!(
+        first.info.models,
+        ["Model-Main", "Model-Small", "Model-Deep", "Model-VL"]
+    );
+    for (model, context, output) in [
+        ("Model-Main", 128_000, 8_192),
+        ("Model-Small", 32_000, 4_096),
+        ("Model-Deep", 128_000, 16_384),
+        ("Model-VL", 64_000, 8_192),
+    ] {
+        let capabilities = first.adapters[model].model_capabilities();
+        assert_eq!(capabilities.context_window, Some(context));
+        assert_eq!(capabilities.max_output_tokens, Some(output));
+    }
+    assert_eq!(second.info.models, ["Model-Main"]);
+}
+
+#[test]
 fn model_settings_register_authoritative_capabilities_with_per_field_precedence() {
     let user = br#"{"enterprise":{
         "modelCapabilities":{"org/main":{"contextWindow":8192,"maxOutputTokens":80}},

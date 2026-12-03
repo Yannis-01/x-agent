@@ -15,6 +15,45 @@ const CACHED: &str = "cache-only-model";
 const MANUAL: &str = "test-manual";
 
 #[test]
+fn settings_headers_partition_discovery_cache_without_changing_legacy_keys() {
+    use crate::CustomSettings;
+
+    let base_url = "https://example.test/v1";
+    let declare = |headers: serde_json::Value| {
+        let settings = json!({"enterprise":{"providers":{(PROVIDER):{
+            "apiBaseUrl":base_url,"apiKey":"fixture","mainModel":DEFAULT,"headers":headers
+        }}}})
+        .to_string();
+        let (_, mut registrations) = CustomSettings::parse(Some(settings.as_bytes()), None)
+            .unwrap()
+            .prepare_models_with_request_options(
+                |_, url, key, _| Ok(Arc::new(HttpsModelGateway::new(url, key)?)),
+                |_| unreachable!("fixture uses a plaintext key"),
+                false,
+                true,
+                |profile| profile == "openai-chat",
+            )
+            .unwrap()
+            .unwrap();
+        registrations
+            .pop()
+            .unwrap()
+            .discovery
+            .unwrap()
+            .cache_key
+            .clone()
+    };
+
+    let legacy = declare(json!({}));
+    let tenant_a = declare(json!({"X-Gateway-Tenant":"alpha"}));
+    let tenant_b = declare(json!({"X-Gateway-Tenant":"beta"}));
+    assert_eq!(legacy, cache_key(base_url, "fixture", PROVIDER));
+    assert_ne!(tenant_a, legacy);
+    assert_ne!(tenant_a, tenant_b);
+    assert_eq!(tenant_a, declare(json!({"X-Gateway-Tenant":"alpha"})));
+}
+
+#[test]
 fn discovered_model_settings_apply_and_change_the_publication_snapshot() {
     use crate::{CustomSettings, replace_provider_snapshots};
     use std::collections::BTreeMap;

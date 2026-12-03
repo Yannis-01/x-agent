@@ -1,7 +1,5 @@
-use codeagent_plugin_cac_llm::{HttpsModelGateway, HttpsModelProtocol};
-use codeagent_plugin_model_custom::{
-    CustomModelPlugin, CustomModelPluginConfig, CustomSettings, ModelProtocol,
-};
+use codeagent_plugin_cac_llm::{HttpsCodecRegistry, HttpsModelGateway};
+use codeagent_plugin_model_custom::{CustomModelPlugin, CustomModelPluginConfig, CustomSettings};
 use cordis_plugin_sdk::Runtime;
 use core_contracts::{CallContext, KernelMessage, KernelModelRequest, ModelAction, ModelChunk};
 use futures_util::StreamExt;
@@ -26,27 +24,33 @@ async fn live_settings_bind_and_dispatch_model() {
         settings.providers.retain(|id, _| id == &requested);
     }
     let (model, registrations) = settings
-        .prepare_models(
-            |protocol, url, key| {
-                let protocol = match protocol {
-                    ModelProtocol::OpenAiChat => HttpsModelProtocol::OpenAiChat,
-                    ModelProtocol::OpenAiResponses => HttpsModelProtocol::OpenAiResponses,
-                    ModelProtocol::Named(_) => unreachable!(),
-                };
-                Ok(Arc::new(HttpsModelGateway::with_protocol(
-                    url, key, protocol,
-                )?))
+        .prepare_models_with_request_options(
+            |protocol, url, key, options| {
+                let empty_headers = Default::default();
+                let gateway = HttpsModelGateway::with_profile(
+                    url,
+                    key,
+                    protocol.profile(),
+                    HttpsCodecRegistry::builtins(),
+                )?
+                .with_request_options(
+                    options.headers.unwrap_or(&empty_headers),
+                    options.temperature,
+                    options.top_p,
+                )?;
+                Ok(Arc::new(gateway))
             },
             |_| {
                 Err(std::io::Error::other(
                     "live test requires an explicit plaintext fixture credential",
                 ))
             },
+            true,
             false,
-            false,
+            |profile| HttpsCodecRegistry::builtins().contains(profile),
         )
         .unwrap_or_else(|_| panic!("could not prepare HTTPS model registrations"))
-        .expect("no eligible Chat provider");
+        .expect("no eligible Settings provider");
 
     let runtime = Runtime::new(Handle::current());
     let context = runtime.context();

@@ -3,6 +3,11 @@ use core_contracts::{ModelAdapter, ModelChunkStream, ModelProviderInfo, ModelUsa
 use model_access_contracts::inference::{AdapterMessage, CallMetadata, CallParams};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+const CODECS: CodecRegistry = CodecRegistry {
+    contains: |profile| profile == "openai-chat",
+    register: |_, _| panic!("this fixture does not register codecs"),
+};
+
 #[tokio::test]
 async fn prepared_turn_stream_keeps_pinned_budget_and_failed_usage() {
     struct TurnFixture;
@@ -58,12 +63,11 @@ async fn prepared_turn_stream_keeps_pinned_budget_and_failed_usage() {
         remaining_tokens: 11,
         remaining_cost_micros: 23,
     };
-    let binding = BoundTurnRuntime(&provider);
     let mut context = runtime(&catalog).context;
     context.set_transient_sink(|update| {
         assert!(!matches!(update, core_contracts::TransientUpdate::Token(_)));
     });
-    let bound = binding.bind(&request, context);
+    let bound = ScopedModelRuntime::for_turn(&provider, &request, context, CODECS, None);
     let prepared = bound.prepare_call(None, None).await.unwrap();
     let mut input = call(1);
     input.purpose = CallPurpose::Primary;
@@ -170,13 +174,13 @@ async fn missing_codec_fails_preparation_and_prepare_signal_cancels_unsent_call(
         })
     ));
     let provider = catalog.resolve(&model).unwrap();
-    let binding = BoundTurnRuntime(&provider);
     let request = KernelModelRequest {
         messages: &[KernelMessage::User("question".into())],
         remaining_tokens: 10,
         remaining_cost_micros: 0,
     };
-    let bound = binding.bind(&request, runtime(&catalog).context);
+    let bound =
+        ScopedModelRuntime::for_turn(&provider, &request, runtime(&catalog).context, CODECS, None);
     assert!(matches!(
         bound.prepare_call(None, None).await,
         Err(CoreError::Unavailable {
@@ -212,6 +216,7 @@ fn runtime(catalog: &LlmRuntime) -> ScopedModelRuntime<'_> {
             Instant::now() + Duration::from_secs(10),
             "owner".into(),
         ),
+        CODECS,
     )
 }
 
@@ -287,14 +292,16 @@ async fn window_reports_the_same_declared_limits_for_catalogue_and_bound_turn() 
     assert_eq!(window.max_output_tokens, Some(48));
 
     let provider = catalog.resolve(&model).unwrap();
-    let binding = BoundTurnRuntime(&provider);
-    let bound = binding.bind(
+    let bound = ScopedModelRuntime::for_turn(
+        &provider,
         &KernelModelRequest {
             messages: &[],
             remaining_tokens: 10,
             remaining_cost_micros: 0,
         },
         runtime.context,
+        CODECS,
+        None,
     );
     assert_eq!(bound.model_context_window(None).await.unwrap(), window);
     assert_eq!(sends.load(Ordering::Relaxed), 0);

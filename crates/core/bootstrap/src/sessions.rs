@@ -2,7 +2,8 @@
 
 use crate::{
     CreateSessionRequest, ErrorResponse, ServerState, SessionResponse,
-    device_credentials::TokenScope, model_http, validation_response, write_json::WriteJson,
+    device_credentials::TokenScope, model_http, model_scope::load_workspace_settings,
+    validation_response, write_json::WriteJson,
 };
 use axum::{
     Extension, Json,
@@ -86,7 +87,7 @@ pub(crate) async fn create_session(
                 Some(store) => {
                     match store.model_workspace_scope(admission, Some(workspace), None) {
                         Ok(Some((scope, root))) => {
-                            if model_http::load_workspace_settings(&state, &scope, &root).is_err() {
+                            if load_workspace_settings(&state, &scope, &root).is_err() {
                                 return creation_error_response(
                                     SessionCreateError::Unavailable,
                                     request_id,

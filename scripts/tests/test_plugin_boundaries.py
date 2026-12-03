@@ -633,6 +633,63 @@ class PluginBoundaries(unittest.TestCase):
         (source / "business.rs").write_text('use crate::facade::Lifecycle; impl Lifecycle for Business {}', encoding="utf-8")
         self.assertTrue(any("business.rs" in item for item in CHECKER.check_boundaries(root)))
 
+    def test_bootstrap_cannot_own_model_runtime_implementation(self):
+        owner = "crates/core/bootstrap"
+        root = self.fixture('', owner=owner)
+        sources = root / owner / "src"
+        (sources / "model.rs").write_text(
+            'use model_access_contracts::inference::{LlmRuntimeApi, PreparedCall}; '
+            'impl LlmRuntimeApi for Runtime {} fn prepare() { let _ = PreparedCall::new; }',
+            encoding="utf-8",
+        )
+        self.assertEqual(CHECKER.check_boundaries(root), [
+            f"{owner}/src/model.rs: bootstrap must not construct PreparedCall; cac-llm owns model runtime implementation",
+            f"{owner}/src/model.rs: bootstrap must not implement LlmRuntimeApi; cac-llm owns model runtime implementation",
+        ])
+
+    def test_bootstrap_model_runtime_gate_resolves_renamed_imports(self):
+        owner = "crates/core/bootstrap"
+        root = self.fixture(
+            'models = { package="model-access-contracts", '
+            'git="ssh://git@atomgit.com/rit-cac/CodeAgentContracts.git", tag="v1" }',
+            owner=owner,
+        )
+        sources = root / owner / "src"
+        (sources / "prelude.rs").write_text(
+            'pub(crate) use models::inference as inference_api;', encoding="utf-8"
+        )
+        (sources / "other.rs").write_text(
+            'use crate::prelude::inference_api::{LlmRuntimeApi as Api, PreparedCall as Call}; '
+            "type Bound = Call; impl<'a> Api for Runtime<'a> {} fn prepare() { let _ = <Bound>::new; }",
+            encoding="utf-8",
+        )
+        self.assertEqual(CHECKER.check_boundaries(root), [
+            f"{owner}/src/other.rs: bootstrap must not construct PreparedCall; cac-llm owns model runtime implementation",
+            f"{owner}/src/other.rs: bootstrap must not implement LlmRuntimeApi; cac-llm owns model runtime implementation",
+        ])
+
+    def test_bootstrap_can_consume_model_runtime_and_use_test_mocks(self):
+        owner = "crates/core/bootstrap"
+        root = self.fixture('', owner=owner)
+        bootstrap = root / owner
+        (bootstrap / "src/lib.rs").write_text(
+            'mod consumer { use model_access_contracts::inference::{LlmRuntimeApi, PreparedCall}; '
+            'fn run(runtime: &dyn LlmRuntimeApi) { let _ = runtime.prepare_call(None, None); } '
+            'fn consume(prepared: PreparedCall) { let _ = prepared; let _ = other :: PreparedCall :: new; } } '
+            'mod unrelated { trait LlmRuntimeApi {} impl LlmRuntimeApi for Other {} '
+            'fn constructor() { let _ = other::PreparedCall::new; } } '
+            '// model_access_contracts::inference::PreparedCall::new\n',
+            encoding="utf-8",
+        )
+        tests = bootstrap / "tests"
+        tests.mkdir()
+        (tests / "mock.rs").write_text(
+            'impl model_access_contracts::inference::LlmRuntimeApi for Mock {} '
+            'fn prepare() { let _ = model_access_contracts::inference::PreparedCall::new; }',
+            encoding="utf-8",
+        )
+        self.assertEqual(CHECKER.check_boundaries(root), [])
+
     def test_wire_rejects_a_local_serde_patch(self):
         root = self.fixture('serde="1"', owner="crates/core/wire/core-wire")
         replacement = root / "replacement"

@@ -81,6 +81,160 @@ async fn gateway_uses_one_fixed_origin_and_sensitive_credential_for_both_routes(
     );
 }
 
+#[tokio::test]
+async fn gateway_request_options_reach_both_builtin_protocols_and_discovery() {
+    let messages = [KernelMessage::User("hello".into())];
+    let request = KernelModelRequest {
+        messages: &messages,
+        remaining_tokens: 40,
+        remaining_cost_micros: 0,
+    };
+    for protocol in [
+        HttpsModelProtocol::OpenAiChat,
+        HttpsModelProtocol::OpenAiResponses,
+    ] {
+        let gateway = || {
+            HttpsModelGateway::with_protocol(
+                "https://models.example.test/v1",
+                "gateway-test",
+                protocol,
+            )
+            .unwrap()
+        };
+        let headers = BTreeMap::from([("X-Provider-Tenant".into(), "fixture-tenant".into())]);
+        let configured = gateway()
+            .with_request_options(&headers, Some(0.25), Some(0.75))
+            .unwrap();
+        let provider = configured.model("model".into()).unwrap();
+        let catalog = configured.list_request().unwrap();
+        let inference = provider
+            .request(&request, ResponseFormat::EventStream)
+            .unwrap();
+        for request in [&catalog, &inference] {
+            assert_eq!(request.headers()["x-provider-tenant"], "fixture-tenant");
+            assert!(request.headers()["x-provider-tenant"].is_sensitive());
+            assert_eq!(
+                request.headers()[header::AUTHORIZATION],
+                "Bearer gateway-test"
+            );
+        }
+        let body = inference.into_body().collect().await.unwrap().to_bytes();
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["temperature"], 0.25);
+        assert_eq!(body["top_p"], 0.75);
+
+        let plain = gateway().model("model".into()).unwrap();
+        let plain_request = plain
+            .request(&request, ResponseFormat::EventStream)
+            .unwrap();
+        assert!(!plain_request.headers().contains_key("x-provider-tenant"));
+        let body = plain_request
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes();
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        assert!(body.get("temperature").is_none());
+        assert!(body.get("top_p").is_none());
+        let digest = |gateway: HttpsModelGateway| {
+            gateway
+                .model("model".into())
+                .unwrap()
+                .provider_identity()
+                .config_digest
+        };
+        assert_eq!(
+            plain.provider_identity().config_digest,
+            digest(
+                gateway()
+                    .with_request_options(&BTreeMap::new(), None, None)
+                    .unwrap()
+            ),
+        );
+        let configured_digest = digest(configured);
+        assert_eq!(
+            configured_digest,
+            digest(
+                gateway()
+                    .with_request_options(
+                        &BTreeMap::from([("x-provider-tenant".into(), "fixture-tenant".into())]),
+                        Some(0.25),
+                        Some(0.75),
+                    )
+                    .unwrap()
+            ),
+        );
+        assert_ne!(
+            configured_digest,
+            digest(
+                gateway()
+                    .with_request_options(
+                        &BTreeMap::from([("X-Provider-Tenant".into(), "another-tenant".into())]),
+                        Some(0.25),
+                        Some(0.75),
+                    )
+                    .unwrap()
+            ),
+        );
+        assert_ne!(
+            configured_digest,
+            digest(
+                gateway()
+                    .with_request_options(&headers, Some(0.5), Some(0.75))
+                    .unwrap()
+            ),
+        );
+    }
+}
+
+#[tokio::test]
+async fn gateway_rejects_invalid_or_protected_request_options() {
+    let gateway =
+        || HttpsModelGateway::new("https://models.example.test/v1", "gateway-test").unwrap();
+    for name in [
+        "Authorization",
+        "HOST",
+        "Content-Length",
+        "Transfer-Encoding",
+        "Accept",
+        "Content-Type",
+        "invalid name",
+    ] {
+        let headers = BTreeMap::from([(name.to_owned(), "fixture".to_owned())]);
+        let error = gateway()
+            .with_request_options(&headers, None, None)
+            .err()
+            .unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    }
+    for headers in [
+        BTreeMap::from([("x-custom".into(), "fixture\r\nheader".into())]),
+        BTreeMap::from([
+            ("x-custom".into(), "one".into()),
+            ("X-CUSTOM".into(), "two".into()),
+        ]),
+    ] {
+        assert!(
+            gateway()
+                .with_request_options(&headers, None, None)
+                .is_err()
+        );
+    }
+    for (temperature, top_p) in [
+        (Some(f64::NAN), None),
+        (Some(2.01), None),
+        (None, Some(-0.01)),
+        (None, Some(1.01)),
+    ] {
+        assert!(
+            gateway()
+                .with_request_options(&BTreeMap::new(), temperature, top_p)
+                .is_err()
+        );
+    }
+}
+
 #[test]
 fn rejects_disallowed_gateway_base_urls_before_creating_client() {
     for base in [
@@ -557,6 +711,8 @@ async fn native_codec_receives_https_frames_and_normalizes_failed_statuses() {
             assert!(
                 matches!(&call.messages[0].content, api::MessageContent::Text(text) if text == "hello")
             );
+            assert_eq!(call.params.temperature, Some(0.25));
+            assert_eq!(call.params.top_p, Some(0.75));
             let body = json!({ "target": context.model });
             Ok(api::EncodedRequest {
                 method: api::HttpMethod::Post,
@@ -564,7 +720,10 @@ async fn native_codec_receives_https_frames_and_normalizes_failed_statuses() {
                     path: "inference".into(),
                     query: None,
                 },
-                headers: vec![("content-type".into(), "application/json".into())],
+                headers: vec![
+                    ("content-type".into(), "application/json".into()),
+                    ("x-provider-tenant".into(), "codec-default".into()),
+                ],
                 body: serde_json::to_vec(&body).unwrap(),
                 streaming: true,
                 applied: Vec::new(),
@@ -620,6 +779,8 @@ async fn native_codec_receives_https_frames_and_normalizes_failed_statuses() {
             |headers: HeaderMap, axum::Json(body): axum::Json<Value>| async move {
                 assert_eq!(headers[header::AUTHORIZATION], "Bearer gateway-test");
                 assert_eq!(headers[header::ACCEPT], EVENT_STREAM);
+                assert_eq!(headers["x-provider-tenant"], "fixture-tenant");
+                assert_eq!(headers.get_all("x-provider-tenant").iter().count(), 1);
                 if body["target"] == "blocked" {
                     return (StatusCode::SERVICE_UNAVAILABLE, "fixture failure").into_response();
                 }
@@ -648,6 +809,12 @@ async fn native_codec_receives_https_frames_and_normalizes_failed_statuses() {
         "gateway-test",
         &profile.name,
         &codecs,
+    )
+    .unwrap()
+    .with_request_options(
+        &BTreeMap::from([("X-Provider-Tenant".into(), "fixture-tenant".into())]),
+        Some(0.25),
+        Some(0.75),
     )
     .unwrap();
     gateway.base = format!("http://{address}/api/v1").parse().unwrap();
@@ -841,6 +1008,7 @@ async fn first_content_deadline_is_shared_across_codecs_and_ignores_metadata() {
                     base: None,
                     endpoint: ENDPOINT.parse().unwrap(),
                     bearer: parse_bearer("test").unwrap(),
+                    request_options: Arc::default(),
                     context: context.clone(),
                     model: "model".into(),
                     active: Arc::new(|| true),
