@@ -20,7 +20,7 @@ use cordis_rs::FiberState;
 use core_contracts::PluginId;
 
 use super::platform_login::PlatformLoginCommands;
-use crate::{TrustedCoreComposition, service::builtin_runtime::BuiltinRuntime};
+use crate::{platform_login::take_extension, service::builtin_runtime::BuiltinRuntime};
 use tokio::sync::watch;
 
 const INTERRUPT_GRACE: Duration = Duration::from_secs(1);
@@ -29,25 +29,14 @@ const INTERRUPT_GRACE: Duration = Duration::from_secs(1);
 #[path = "../../tests/unit/cli/tests/command_host.rs"]
 mod tests;
 
-pub(super) async fn run(
-    args: Vec<OsString>,
-    version: &str,
-    composition: TrustedCoreComposition,
-) -> io::Result<u8> {
+pub(super) async fn run(args: Vec<OsString>, version: &str) -> io::Result<u8> {
     let mut runtime = BuiltinRuntime::new();
     let (exit, requests) = AppExit::channel();
     let (ready, state) = ReadyController::channel();
     let (interrupted, interruption) = watch::channel(false);
     let host = CmdlineHostConfig::new(args, exit, state);
     let result = async {
-        Box::pin(assemble(
-            &mut runtime,
-            host,
-            version,
-            composition,
-            interruption,
-        ))
-        .await?;
+        Box::pin(assemble(&mut runtime, host, version, interruption)).await?;
         let completion = async {
             ready.commit();
             requests.await
@@ -88,7 +77,6 @@ async fn assemble(
     runtime: &mut BuiltinRuntime,
     host: CmdlineHostConfig,
     version: &str,
-    composition: TrustedCoreComposition,
     interruption: watch::Receiver<bool>,
 ) -> io::Result<()> {
     runtime
@@ -118,7 +106,7 @@ async fn assemble(
             id.clone(),
             PlatformLoginCommandGroupPlugin,
             Arc::new(CommandGroupService::new(PlatformLoginCommands::new(
-                composition,
+                take_extension(),
                 interruption,
             ))),
         )

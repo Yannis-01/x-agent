@@ -5,7 +5,9 @@ use crate::platform_login::PlatformLoginCoordinator;
 use configuration_and_feature_flags_contracts::config::PlatformLoginProfile;
 use cordis_plugin_sdk::{Plugin, PluginRunContext, Service, ServiceLease};
 use identity_and_credentials_contracts::platform_login::{LoginError, PlatformLoginStorageKey};
-use identity_and_credentials_contracts::services::{LoginProviderService, PlatformLoginService};
+use identity_and_credentials_contracts::services::{
+    LoginProvider, LoginProviderService, PlatformLoginService,
+};
 use std::{
     convert::Infallible,
     fs::File,
@@ -14,6 +16,31 @@ use std::{
     path::PathBuf,
     sync::{Arc, Weak},
 };
+
+/// Implementations provided by a trusted, statically linked product entry point.
+#[derive(Clone, Default)]
+pub struct PlatformLoginExtension {
+    /// Implementation selected by this distribution.
+    pub provider: Option<Arc<dyn LoginProvider>>,
+    /// Optional host-supplied key for the encrypted session store.
+    pub storage_key: Option<Arc<PlatformLoginStorageKey>>,
+}
+
+impl PlatformLoginExtension {
+    /// Bind one platform login provider to this Core invocation.
+    pub fn with_login_provider(provider: Arc<dyn LoginProvider>) -> Self {
+        Self {
+            provider: Some(provider),
+            ..Self::default()
+        }
+    }
+
+    /// Use a platform login encryption key supplied by the trusted host.
+    pub fn with_platform_login_storage_key(mut self, key: PlatformLoginStorageKey) -> Self {
+        self.storage_key = Some(Arc::new(key));
+        self
+    }
+}
 
 /// The one live lookup operation that Core's trusted host supplies to the facade.
 pub type LoginProviderLease =

@@ -10,32 +10,49 @@ use codeagent_plugin_identity_and_credentials::{
 use configuration_and_feature_flags_contracts::config::{PlatformLoginMode, PlatformLoginProfile};
 use cordis_rs::{Context, FiberState, sdk::ServiceSlot};
 use identity_and_credentials_contracts::{
-    platform_login::{LoginError, LoginScope, PlatformLoginStorageKey},
+    platform_login::{LoginError, LoginScope},
     services::{LoginProvider, LoginProviderService, PlatformLoginService},
 };
 use std::{fs::File, io, path::Path, sync::Arc, time::Duration};
 
-/// Implementations provided by a trusted, statically linked product entry point.
-#[derive(Clone, Default)]
-pub struct TrustedCoreComposition {
-    provider: Option<Arc<dyn LoginProvider>>,
-    storage_key: Option<Arc<PlatformLoginStorageKey>>,
+pub use codeagent_plugin_identity_and_credentials::PlatformLoginExtension;
+
+tokio::task_local! {
+    // A custom launcher owns this value until its login mount takes it. Cordis
+    // callbacks, other launches and spawned tasks cannot claim the binding.
+    static DISTRIBUTION_EXTENSION: std::cell::Cell<PlatformLoginExtension>;
 }
 
-impl TrustedCoreComposition {
-    /// Bind one platform login provider to this Core invocation.
-    pub fn with_login_provider(provider: Arc<dyn LoginProvider>) -> Self {
-        Self {
-            provider: Some(provider),
-            ..Self::default()
-        }
-    }
+pub(crate) fn take_extension() -> PlatformLoginExtension {
+    DISTRIBUTION_EXTENSION
+        .try_with(std::cell::Cell::take)
+        .unwrap_or_default()
+}
 
-    /// Use a platform login encryption key supplied by the trusted host.
-    pub fn with_platform_login_storage_key(mut self, key: PlatformLoginStorageKey) -> Self {
-        self.storage_key = Some(Arc::new(key));
-        self
-    }
+/// Start a distribution with its trusted platform-login provider.
+pub fn main(extension: PlatformLoginExtension) -> std::process::ExitCode {
+    crate::cli::run_main_with_runner(
+        std::env::args_os().skip(1),
+        Some(crate::PRODUCT_VERSION),
+        |command| {
+            crate::runtime::run(Box::pin(
+                DISTRIBUTION_EXTENSION.scope(std::cell::Cell::new(extension), command.execute()),
+            ))
+        },
+    )
+}
+
+/// Run an argument list with a login extension scoped to this invocation.
+pub async fn run(
+    args: impl IntoIterator<Item = std::ffi::OsString>,
+    extension: PlatformLoginExtension,
+) -> io::Result<u8> {
+    DISTRIBUTION_EXTENSION
+        .scope(
+            std::cell::Cell::new(extension),
+            crate::cli::dispatch(args, Some(crate::PRODUCT_VERSION)),
+        )
+        .await
 }
 
 pub(crate) struct PlatformLoginMount {
@@ -153,7 +170,7 @@ pub(crate) async fn mount_platform_login(
     instance_lock: Arc<File>,
     policy: &PlatformLoginProfile,
     probe_timeout: Duration,
-    composition: TrustedCoreComposition,
+    extension: PlatformLoginExtension,
     commands: Option<PlatformLoginCommandBinding>,
 ) -> io::Result<PlatformLoginMount> {
     let slot = ServiceSlot::new(root.clone());
@@ -165,7 +182,7 @@ pub(crate) async fn mount_platform_login(
         data_dir.to_owned(),
         Arc::downgrade(&lookup),
         instance_lock,
-        composition.storage_key,
+        extension.storage_key,
         control.clone(),
     )
     .with_profile(policy.clone())
@@ -189,7 +206,7 @@ pub(crate) async fn mount_platform_login(
         issued_generation: 0,
         active_generation: None,
     };
-    let readiness = match composition.provider {
+    let readiness = match extension.provider {
         Some(provider) => mount.install(provider).await,
         None => Err(mount.diagnostic(
             "no trusted provider bound",
@@ -217,6 +234,22 @@ fn active_facade(root: &Context, activation: &Activation) -> io::Result<Arc<Plat
 }
 
 impl LocalService {
+    /// Open this service instance with the login implementation selected by its host.
+    pub async fn open_with_login_extension(
+        data_dir: &Path,
+        addr: std::net::SocketAddr,
+        bearer: &str,
+        profile: &codeagent_plugin_configuration_and_feature_flags::Profile,
+        extension: PlatformLoginExtension,
+    ) -> io::Result<Self> {
+        DISTRIBUTION_EXTENSION
+            .scope(
+                std::cell::Cell::new(extension),
+                Self::open_with_profile(data_dir, addr, bearer, profile),
+            )
+            .await
+    }
+
     /// Open the platform login facade mounted in this instance.
     pub fn platform_login(&self) -> Option<Arc<PlatformLoginService>> {
         self.platform_login

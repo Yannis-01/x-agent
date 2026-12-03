@@ -18,7 +18,8 @@ mod platform_login_events;
 
 pub use login_provider::{LoginProviderPlugin, LoginProviderPluginConfig};
 pub use platform_login::{
-    LoginProviderLease, PlatformLoginControl, PlatformLoginPlugin, PlatformLoginPluginConfig,
+    LoginProviderLease, PlatformLoginControl, PlatformLoginExtension, PlatformLoginPlugin,
+    PlatformLoginPluginConfig,
 };
 pub use platform_login_events::{
     PlatformLoginCommand, PlatformLoginCommandBinding, PlatformLoginCommandClient,

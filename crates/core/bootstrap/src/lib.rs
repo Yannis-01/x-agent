@@ -48,6 +48,7 @@ pub use plugin_inventory::InstalledPluginInventory;
 pub use wasi_memory::WasiMemoryBinding;
 pub use wasi_tool::{WasiTextBinding, WasiTextCatalog, WasiTextGateway};
 mod service;
+pub use service::platform_login;
 pub use service::{
     BuiltinPersistenceAction, BuiltinPersistencePhase, BuiltinPersistencePreview,
     BuiltinPersistenceStatus, BuiltinPluginStatus, BuiltinPluginTarget,
@@ -56,9 +57,7 @@ pub use service::{
     preview_builtin_persistence, preview_builtin_plugin,
 };
 pub use service::{InstalledWorkerRuntime, WorkerBinding};
-pub use service::{
-    LocalService, ReasonCode, ServiceState, ServiceStatus, StatusFile, TrustedCoreComposition,
-};
+pub use service::{LocalService, ReasonCode, ServiceState, ServiceStatus, StatusFile};
 pub use service::{confirm_local_session_recovery, initialize_local_worker_state};
 mod persistence;
 mod recovery_report;

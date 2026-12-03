@@ -5,10 +5,12 @@ use codeagent_plugin_configuration_and_feature_flags::Profile;
 use codeagent_plugin_model_custom::CustomModelConfig;
 use codeagent_plugin_model_providers::LoopbackModelProvider;
 use core_bootstrap::{
-    LocalService, ReasonCode, TrustedCoreComposition, WasiMemoryBinding, WasiTextBinding,
-    WorkerBinding, WorkerTextGateway, compose_fingerprints,
+    LocalService, ReasonCode, WasiMemoryBinding, WasiTextBinding, WorkerBinding, WorkerTextGateway,
+    compose_fingerprints,
 };
-use std::{env, ffi::OsString, io, net::SocketAddr, path::PathBuf, process::ExitCode};
+use std::{
+    env, ffi::OsString, io, iter::Peekable, net::SocketAddr, path::PathBuf, process::ExitCode,
+};
 
 #[path = "cli/builtin_persistence.rs"]
 mod builtin_persistence;
@@ -327,10 +329,7 @@ fn text_route_operations(
     Ok(operations)
 }
 
-async fn run(
-    args: impl Iterator<Item = OsString>,
-    composition: TrustedCoreComposition,
-) -> io::Result<()> {
+async fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
     let mut args = args.peekable();
     if args.peek().is_some_and(|arg| arg == "--health-check") {
         if args.nth(1).is_some() {
@@ -401,7 +400,7 @@ async fn run(
         print_usage(sdk_mode);
         return Ok(());
     };
-    run_service(options, sdk_mode, resident_mode, composition).await
+    run_service(options, sdk_mode, resident_mode).await
 }
 
 fn print_usage(sdk_mode: bool) {
@@ -423,12 +422,7 @@ fn print_usage(sdk_mode: bool) {
     println!("{}", platform_login::USAGE);
 }
 
-async fn run_service(
-    options: Options,
-    sdk_mode: bool,
-    resident_mode: bool,
-    composition: TrustedCoreComposition,
-) -> io::Result<()> {
+async fn run_service(options: Options, sdk_mode: bool, resident_mode: bool) -> io::Result<()> {
     let Options {
         data_dir,
         bind,
@@ -681,12 +675,12 @@ async fn run_service(
         }
         Ok(())
     };
-    let mut service = LocalService::open_configured(
+    let mut service = LocalService::open_with_runtime(
         &data_dir,
         bind,
         &bearer,
         &profile,
-        crate::service::TrustedStartupPlugins::with_composition(trust, composition),
+        trust,
         prepare_runtime,
         prepare,
     )
@@ -760,84 +754,92 @@ async fn run_service(
 }
 
 pub fn main() -> ExitCode {
-    run_main(
-        env::args_os().skip(1),
-        None,
-        TrustedCoreComposition::default(),
-    )
+    run_main(env::args_os().skip(1), None)
 }
 
 /// Start Core, with top-level commands supplied by the configured CLI plugins.
 pub fn main_with_commands(version: &str) -> ExitCode {
-    run_main(
-        env::args_os().skip(1),
-        Some(version),
-        TrustedCoreComposition::default(),
-    )
+    run_main(env::args_os().skip(1), Some(version))
 }
 
-/// Start Core through the standard command dispatcher with a trusted static provider binding.
-pub fn main_with_composition(composition: TrustedCoreComposition) -> ExitCode {
-    run_main(
-        env::args_os().skip(1),
-        Some(crate::PRODUCT_VERSION),
-        composition,
-    )
+fn run_main(args: impl Iterator<Item = OsString>, version: Option<&str>) -> ExitCode {
+    run_main_with_runner(args, version, |command| {
+        crate::runtime::run(Box::pin(command.execute()))
+    })
 }
 
-/// Dispatch the composed Core command line, with arguments following the executable name.
-pub async fn run_with_composition(
+/// Dispatch arguments after the executable name on the current runtime.
+pub(crate) async fn dispatch(
     args: impl IntoIterator<Item = OsString>,
-    composition: TrustedCoreComposition,
+    version: Option<&str>,
 ) -> io::Result<u8> {
-    let mut args = args.into_iter().peekable();
-    if args
-        .peek()
-        .is_some_and(|arg| arg == "--prepare-update-task")
-    {
-        args.next();
-        return Ok(product_releases::prepare_task(args));
-    }
-    if let Some(version) = command_version(args.peek(), Some(crate::PRODUCT_VERSION)) {
-        return command_host::run(args.collect(), version, composition).await;
-    }
-    run(args, composition).await.map(|()| 0)
+    PreparedCli::new(args.into_iter(), version).execute().await
 }
 
-fn run_main(
-    args: impl Iterator<Item = OsString>,
-    version: Option<&str>,
-    composition: TrustedCoreComposition,
+/// Run a prepared command, preserving process exit codes and synchronous update preparation.
+pub(crate) fn run_main_with_runner<'a, I: Iterator<Item = OsString>>(
+    args: I,
+    version: Option<&'a str>,
+    run_in_runtime: impl FnOnce(PreparedCli<'a, I>) -> io::Result<u8>,
 ) -> ExitCode {
-    let mut args = args.peekable();
-    if args
-        .peek()
-        .is_some_and(|arg| arg == "--prepare-update-task")
-    {
-        args.next();
-        return ExitCode::from(product_releases::prepare_task(args));
+    let command = PreparedCli::new(args, version);
+    let route = command.route;
+    if matches!(route, CliRoute::PrepareUpdate) {
+        return ExitCode::from(prepare_update(command.args));
     }
-    if let Some(version) = command_version(args.peek(), version) {
-        return match crate::runtime::run(Box::pin(command_host::run(
-            args.collect(),
-            version,
-            composition,
-        ))) {
-            Ok(code) => ExitCode::from(code),
-            Err(error) => {
-                eprintln!("CodeAgent command error: {error}");
-                ExitCode::from(2)
-            }
-        };
-    }
-    let result = crate::runtime::run(run(args, composition));
-    match result {
-        Ok(()) => ExitCode::SUCCESS,
+    match run_in_runtime(command) {
+        Ok(code) => ExitCode::from(code),
+        Err(error) if matches!(route, CliRoute::Commands(_)) => {
+            eprintln!("CodeAgent command error: {error}");
+            ExitCode::from(2)
+        }
         Err(error) => {
             eprintln!("CodeAgent service error: {error}");
             ExitCode::FAILURE
         }
     }
+}
+
+#[derive(Clone, Copy)]
+enum CliRoute<'a> {
+    PrepareUpdate,
+    Commands(&'a str),
+    Service,
+}
+
+/// A process invocation classified once before it is run.
+pub(crate) struct PreparedCli<'a, I: Iterator<Item = OsString>> {
+    args: Peekable<I>,
+    route: CliRoute<'a>,
+}
+
+impl<'a, I: Iterator<Item = OsString>> PreparedCli<'a, I> {
+    fn new(args: I, version: Option<&'a str>) -> Self {
+        let mut args = args.peekable();
+        let first = args.peek();
+        let route = if first.is_some_and(|arg| arg == "--prepare-update-task") {
+            CliRoute::PrepareUpdate
+        } else if let Some(version) = command_version(first, version) {
+            CliRoute::Commands(version)
+        } else {
+            CliRoute::Service
+        };
+        Self { args, route }
+    }
+
+    /// Execute the selected route on the current runtime.
+    pub(crate) async fn execute(self) -> io::Result<u8> {
+        match self.route {
+            CliRoute::PrepareUpdate => Ok(prepare_update(self.args)),
+            CliRoute::Commands(version) => command_host::run(self.args.collect(), version).await,
+            CliRoute::Service => run(self.args).await.map(|()| 0),
+        }
+    }
+}
+
+fn prepare_update(mut args: impl Iterator<Item = OsString>) -> u8 {
+    args.next();
+    product_releases::prepare_task(args)
 }
 
 fn command_version<'a>(first: Option<&OsString>, version: Option<&'a str>) -> Option<&'a str> {

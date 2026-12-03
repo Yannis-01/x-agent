@@ -1,12 +1,16 @@
 //! Platform login through the public bootstrap and normal command dispatcher.
 
 use configuration_and_feature_flags_contracts::config::Profile;
-use core_bootstrap::{LocalService, TrustedCoreComposition, cli::run_with_composition};
+use core_bootstrap::{
+    LocalService,
+    platform_login::{self, PlatformLoginExtension},
+};
 use identity_and_credentials_contracts::{
     platform_login::{
         LoginCaller, LoginError, LoginInteraction, LoginProgress, LoginProviderCapabilities,
-        LoginProviderManifest, LoginProviderReadiness, LoginScope, LoginSecret, PlatformAccount,
-        PlatformAccountKey, PlatformLoginStorageKey, ProviderBegin, ProviderPoll, VerifiedLogin,
+        LoginProviderManifest, LoginProviderReadiness, LoginScope, LoginSecret, LoginTerminal,
+        PlatformAccount, PlatformAccountKey, PlatformLoginStorageKey, ProviderBegin, ProviderPoll,
+        VerifiedLogin,
     },
     services::{LoginFuture, LoginProvider, PlatformLoginService},
 };
@@ -56,6 +60,7 @@ async fn request(
 const FIXTURE_CREDENTIAL: &str = "test-platform-session-opaque";
 const FIXTURE_ATTEMPT: &str = "test-platform-provider-attempt-opaque";
 const VERIFICATION_URL: &str = "https://login.example.invalid/device";
+const REQUIRED_PROFILE_YAML: &str = "runtime:\n  health_probe_deadline_seconds: 1\nsecurity:\n  platform_login:\n    mode: required\n    expected_provider_id: fixture\n";
 
 struct FakeProvider {
     manifest: LoginProviderManifest,
@@ -208,13 +213,13 @@ impl LoginProvider for FakeProvider {
     }
 }
 
-fn composition(provider: Arc<FakeProvider>) -> TrustedCoreComposition {
-    TrustedCoreComposition::with_login_provider(provider)
+fn composition(provider: Arc<FakeProvider>) -> PlatformLoginExtension {
+    PlatformLoginExtension::with_login_provider(provider)
         .with_platform_login_storage_key(storage_key())
 }
 
-fn empty_composition() -> TrustedCoreComposition {
-    TrustedCoreComposition::default().with_platform_login_storage_key(storage_key())
+fn empty_composition() -> PlatformLoginExtension {
+    PlatformLoginExtension::default().with_platform_login_storage_key(storage_key())
 }
 
 fn storage_key() -> PlatformLoginStorageKey {
@@ -222,18 +227,15 @@ fn storage_key() -> PlatformLoginStorageKey {
 }
 
 fn required_profile() -> Profile {
-    Profile::from_yaml(
-        "required provider fixture",
-        "runtime:\n  health_probe_deadline_seconds: 1\nsecurity:\n  platform_login:\n    mode: required\n    expected_provider_id: fixture\n",
-    ).unwrap()
+    Profile::from_yaml("required provider fixture", REQUIRED_PROFILE_YAML).unwrap()
 }
 
 async fn open(
     data: &Path,
     profile: &Profile,
-    composition: TrustedCoreComposition,
+    composition: PlatformLoginExtension,
 ) -> io::Result<LocalService> {
-    LocalService::open_with_composition(
+    LocalService::open_with_login_extension(
         &data.canonicalize()?,
         loopback(),
         "local-test-launcher",
@@ -273,7 +275,7 @@ async fn sdv_optional_provider_preserves_device_access() {
     let service = open(
         directory.path(),
         &Profile::default(),
-        TrustedCoreComposition::default(),
+        PlatformLoginExtension::default(),
     )
     .await
     .unwrap();
@@ -314,6 +316,137 @@ async fn sdv_optional_provider_preserves_device_access() {
     running.await.unwrap().unwrap();
 }
 
+/// SDV for independent distributions launched on one runtime.
+#[tokio::test]
+async fn sdv_concurrent_service_starts_keep_provider_and_storage_key_local() {
+    let plain_dir = tempfile::tempdir().unwrap();
+    let first_dir = tempfile::tempdir().unwrap();
+    let second_dir = tempfile::tempdir().unwrap();
+    let profile = required_profile();
+    let plain_path = plain_dir.path().canonicalize().unwrap();
+    let first_provider = Arc::new(FakeProvider::new("fixture", "first-distribution"));
+    let second_provider = Arc::new(FakeProvider::new("fixture", "second-distribution"));
+    let extension = |provider: &Arc<FakeProvider>, key| {
+        PlatformLoginExtension::with_login_provider(provider.clone())
+            .with_platform_login_storage_key(PlatformLoginStorageKey::new([key; 32]).unwrap())
+    };
+    let (plain, first, second) = tokio::join!(
+        LocalService::open(&plain_path, loopback(), "local-test-launcher"),
+        open(first_dir.path(), &profile, extension(&first_provider, 31)),
+        open(second_dir.path(), &profile, extension(&second_provider, 47)),
+    );
+    let plain = plain.unwrap();
+    let first = first.unwrap();
+    let second = second.unwrap();
+    assert_eq!(first_provider.probes.load(Ordering::SeqCst), 1);
+    assert_eq!(second_provider.probes.load(Ordering::SeqCst), 1);
+
+    let scope = LoginScope::global();
+    let caller = LoginCaller::new("terminal").unwrap();
+    let plain_login = plain.platform_login().unwrap();
+    let first_login = first.platform_login().unwrap();
+    let second_login = second.platform_login().unwrap();
+    assert!(!plain_login.status(&scope).await.unwrap().provider_available);
+    assert_eq!(
+        plain_login.begin(&caller, &scope).await,
+        Err(LoginError::ProviderUnavailable)
+    );
+    let LoginProgress::AwaitingUser { attempt_id, .. } =
+        first_login.begin(&caller, &scope).await.unwrap()
+    else {
+        panic!("first distribution did not start authorization");
+    };
+    let (cancelled, signed_in) = tokio::join!(
+        first_login.cancel(&caller, &scope, &attempt_id),
+        complete(&second_login)
+    );
+    assert_eq!(
+        cancelled.unwrap(),
+        LoginProgress::Terminal(LoginTerminal::Cancelled)
+    );
+    assert!(first_login.status(&scope).await.unwrap().session.is_none());
+    assert_eq!(signed_in, "second-distribution");
+    assert_eq!(complete(&first_login).await, "first-distribution");
+    first.serve_until(ready(())).await.unwrap();
+    assert_eq!(
+        first_login.status(&scope).await,
+        Err(LoginError::ProviderUnavailable)
+    );
+    assert_eq!(
+        second_login
+            .status(&scope)
+            .await
+            .unwrap()
+            .session
+            .unwrap()
+            .account
+            .key
+            .subject,
+        "second-distribution"
+    );
+    assert!(!plain_login.status(&scope).await.unwrap().provider_available);
+    second.serve_until(ready(())).await.unwrap();
+    plain.serve_until(ready(())).await.unwrap();
+    drop((first_login, second_login, plain_login));
+
+    for (directory, provider, correct_key, other_key, subject) in [
+        (
+            first_dir.path(),
+            &first_provider,
+            31,
+            47,
+            "first-distribution",
+        ),
+        (
+            second_dir.path(),
+            &second_provider,
+            47,
+            31,
+            "second-distribution",
+        ),
+    ] {
+        assert_login_fixture_released_instance_lock(directory, "after orderly shutdown");
+        let wrong = open(directory, &profile, extension(provider, other_key))
+            .await
+            .err()
+            .expect("another distribution's key unlocked its store");
+        let error = wrong.to_string();
+        assert!(
+            error.contains("cause: Storage,") || error.contains(&LoginError::Storage.to_string()),
+            "wrong storage key must reach credential authentication: {wrong}"
+        );
+        assert_login_fixture_released_instance_lock(directory, "after rejected storage key");
+        let reopened = open(directory, &profile, extension(provider, correct_key))
+            .await
+            .unwrap();
+        assert_eq!(
+            reopened
+                .platform_login()
+                .unwrap()
+                .status(&scope)
+                .await
+                .unwrap()
+                .session
+                .unwrap()
+                .account
+                .key
+                .subject,
+            subject
+        );
+        reopened.serve_until(ready(())).await.unwrap();
+    }
+}
+
+fn assert_login_fixture_released_instance_lock(directory: &Path, stage: &str) {
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(directory.join("service.lock"))
+        .unwrap();
+    file.try_lock()
+        .unwrap_or_else(|error| panic!("instance lock still held {stage}: {error}"));
+}
+
 /// SDV for the required startup gate and transactional replacement.
 /// # Brief
 /// Reject missing, invalid, unready and timed-out candidates and preserve a working required slot.
@@ -330,7 +463,7 @@ async fn sdv_required_provider_must_be_usable() {
     slow.hangs = true;
     let failures = [
         (
-            TrustedCoreComposition::default(),
+            PlatformLoginExtension::default(),
             "no trusted provider bound",
         ),
         (
@@ -1033,6 +1166,138 @@ fn json_lines(output: &[u8]) -> Vec<serde_json::Value> {
         .collect()
 }
 
+struct LoginServiceChild(std::process::Child);
+
+impl LoginServiceChild {
+    async fn wait(&mut self) -> std::process::ExitStatus {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(status) = self.0.try_wait().unwrap() {
+                    return status;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("login fixture service did not exit")
+    }
+}
+
+impl Drop for LoginServiceChild {
+    fn drop(&mut self) {
+        if matches!(self.0.try_wait(), Ok(None)) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+}
+
+/// SDV for the native service route of a distribution's CLI.
+#[tokio::test]
+async fn sdv_distribution_cli_starts_required_native_service_with_its_extension() {
+    use std::{
+        io::{BufRead, BufReader, Read},
+        process::Stdio,
+    };
+
+    const BEARER: &str = "native-service-fixture-bearer";
+    let profile_dir = tempfile::tempdir().unwrap();
+    let profile = profile_dir.path().join("required.yml");
+    std::fs::write(&profile, REQUIRED_PROFILE_YAML).unwrap();
+    let command = |data: &Path| {
+        let mut command = fixture_cli(data, "native-service");
+        command
+            .env("CORE_PLATFORM_LOGIN_TEST_PROFILE", &profile)
+            .env("CODEAGENT_BEARER_TOKEN", BEARER);
+        command
+    };
+
+    let default_dir = tempfile::tempdir().unwrap();
+    let mut default = LoginServiceChild(
+        command(default_dir.path())
+            .env("CORE_PLATFORM_LOGIN_TEST_PROVIDER", "none")
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    assert_eq!(default.wait().await.code(), Some(1));
+    let mut error = String::new();
+    default
+        .0
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut error)
+        .unwrap();
+    assert!(error.contains("no trusted provider bound"), "{error}");
+
+    let custom_dir = tempfile::tempdir().unwrap();
+    // Seed an existing account so successful startup requires the extension's storage key too.
+    let seeded = open(
+        custom_dir.path(),
+        &required_profile(),
+        composition(Arc::new(FakeProvider::new("fixture", "seeded-cli-user"))),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        complete(&seeded.platform_login().unwrap()).await,
+        "seeded-cli-user"
+    );
+    seeded.serve_until(ready(())).await.unwrap();
+
+    let mut custom = LoginServiceChild(
+        command(custom_dir.path())
+            .env("CORE_PLATFORM_LOGIN_TEST_PROVIDER", "fixture")
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let stdout = custom.0.stdout.take().unwrap();
+    let (listening, address) = oneshot::channel();
+    let reader = tokio::task::spawn_blocking(move || {
+        let mut stdout = BufReader::new(stdout);
+        let address = stdout
+            .by_ref()
+            .lines()
+            .map_while(Result::ok)
+            .find_map(|line| {
+                line.strip_prefix("CodeAgent listening on http://")?
+                    .parse()
+                    .ok()
+            });
+        let _ = listening.send(address);
+        let _ = io::copy(&mut stdout, &mut io::sink());
+    });
+    let timeout = Duration::from_secs(10);
+    let address = tokio::time::timeout(timeout, address)
+        .await
+        .expect("custom service did not publish a listener")
+        .unwrap()
+        .expect("custom service exited before publishing a listener");
+    let health = tokio::time::timeout(timeout, get(address, "/health", ""))
+        .await
+        .unwrap();
+    assert!(health.starts_with("HTTP/1.1 200"));
+    let headers = format!("Authorization: Bearer {BEARER}\r\nContent-Type: application/json\r\n");
+    let response = tokio::time::timeout(
+        timeout,
+        request(
+            address,
+            "POST",
+            "/api/v1/status/stop",
+            &headers,
+            r#"{"confirm":true}"#,
+        ),
+    )
+    .await
+    .unwrap();
+    assert!(response.starts_with("HTTP/1.1 202"), "{response}");
+    assert!(custom.wait().await.success());
+    reader.await.unwrap();
+}
+
 /// Child entry for exercising the CLI with an injected provider and captured stdout.
 #[tokio::test]
 #[ignore = "invoked by the subprocess coverage"]
@@ -1059,6 +1324,30 @@ async fn fixture_platform_login_cli() {
             Duration::from_millis(delay.parse().unwrap()),
         ));
     }
+    if command == "native-service" {
+        let profile = std::env::var_os("CORE_PLATFORM_LOGIN_TEST_PROFILE").unwrap();
+        let args = [
+            "--data-dir".into(),
+            dir,
+            "--bind".into(),
+            "127.0.0.1:0".into(),
+            "--disable-update".into(),
+            "--profile".into(),
+            profile,
+        ];
+        let extension = if choice == "none" {
+            PlatformLoginExtension::default()
+        } else {
+            composition(Arc::new(provider))
+        };
+        match platform_login::run(args, extension).await {
+            Ok(code) => std::process::exit(i32::from(code)),
+            Err(error) => {
+                eprintln!("CodeAgent service error: {error}");
+                std::process::exit(1);
+            }
+        }
+    }
     let mut args = vec![
         OsString::from("--output-format=json"),
         std::env::var_os("CORE_PLATFORM_LOGIN_TEST_GROUP").unwrap_or_else(|| "auth".into()),
@@ -1074,7 +1363,7 @@ async fn fixture_platform_login_cli() {
     } else {
         composition(Arc::new(provider))
     };
-    let code = run_with_composition(args, composition).await.unwrap();
+    let code = platform_login::run(args, composition).await.unwrap();
     std::process::exit(i32::from(code));
 }
 

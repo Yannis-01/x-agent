@@ -1,7 +1,7 @@
 //! Product command backend for offline platform login operations.
 
 use crate::{
-    TrustedCoreComposition,
+    platform_login::PlatformLoginExtension,
     service::{
         lock_data_dir,
         platform_login::{mount_platform_login, resolve_platform_login_policy},
@@ -45,17 +45,17 @@ pub(super) const USAGE: &str =
 const PROVIDER_CANCEL_GRACE: Duration = Duration::from_millis(750);
 
 pub(super) struct PlatformLoginCommands {
-    composition: TrustedCoreComposition,
+    extension: PlatformLoginExtension,
     interrupted: watch::Receiver<bool>,
 }
 
 impl PlatformLoginCommands {
     pub(super) fn new(
-        composition: TrustedCoreComposition,
+        extension: PlatformLoginExtension,
         interrupted: watch::Receiver<bool>,
     ) -> Self {
         Self {
-            composition,
+            extension,
             interrupted,
         }
     }
@@ -72,7 +72,7 @@ impl CommandGroupBackend for PlatformLoginCommands {
             run(
                 &caller.root(),
                 invocation,
-                self.composition.clone(),
+                self.extension.clone(),
                 self.interrupted.clone(),
             )
             .await
@@ -128,7 +128,7 @@ impl Invocation {
 async fn run(
     root: &Context,
     invocation: Invocation,
-    composition: TrustedCoreComposition,
+    extension: PlatformLoginExtension,
     interrupted: watch::Receiver<bool>,
 ) -> io::Result<CommandResult> {
     let Invocation {
@@ -176,7 +176,7 @@ async fn run(
         lock,
         &policy,
         probe_timeout,
-        composition,
+        extension,
         Some(commands.clone()),
     )
     .await?;

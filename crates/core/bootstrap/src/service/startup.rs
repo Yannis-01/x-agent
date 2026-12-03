@@ -1,11 +1,12 @@
 //! 处理本机服务启动和恢复。准备完成后才允许接纳请求。
 
 use super::{
-    LocalService, PersistenceService, ReasonCode, StatusFile, TrustedCoreComposition,
-    backup_scheduler, backup_status, builtin_runtime::BuiltinRuntime, critical_services,
-    edge_plugin, hot_profile, lock_data_dir, maintenance_notice, operator_maintenance,
-    platform_login::mount_platform_login, plugin_admin_recovery, rate_limit, report_status,
-    runtime_plugins,
+    LocalService, PersistenceService, ReasonCode, StatusFile, backup_scheduler, backup_status,
+    builtin_runtime::BuiltinRuntime,
+    critical_services, edge_plugin, hot_profile, lock_data_dir, maintenance_notice,
+    operator_maintenance,
+    platform_login::{PlatformLoginExtension, mount_platform_login, take_extension},
+    plugin_admin_recovery, rate_limit, report_status, runtime_plugins,
 };
 use crate::{
     ServerState,
@@ -44,27 +45,13 @@ use storage::StartupStorage;
 
 #[derive(Default)]
 /// 可信启动器提供的扩展配置，YAML Profile 只配置已由代码接受的能力。
-pub(crate) struct TrustedStartupPlugins {
+pub(super) struct TrustedStartupPlugins {
     /// 可信宿主为进程内对话指定的模型，生命周期跟随本次 Cordis 挂载。
     pub(super) agent_model: Option<codeagent_plugin_agent_runtime::SharedModel>,
     pub(super) package_trust: Option<TrustedKeyRing>,
     pub(super) policy_rules: Vec<codeagent_plugin_security_checks::PolicyRule>,
     pub(super) write_telemetry: Option<WriteTelemetrySink>,
     pub(super) tool_telemetry: Option<ToolTelemetrySink>,
-    pub(super) composition: TrustedCoreComposition,
-}
-
-impl TrustedStartupPlugins {
-    pub(crate) fn with_composition(
-        package_trust: TrustedKeyRing,
-        composition: TrustedCoreComposition,
-    ) -> Self {
-        Self {
-            package_trust: Some(package_trust),
-            composition,
-            ..Self::default()
-        }
-    }
 }
 
 struct StartupBackup {
@@ -75,7 +62,7 @@ struct StartupBackup {
 
 struct StartupLogin<'a> {
     profile: &'a Profile,
-    composition: TrustedCoreComposition,
+    extension: PlatformLoginExtension,
 }
 
 impl StartupLogin<'_> {
@@ -86,7 +73,7 @@ impl StartupLogin<'_> {
             service.instance_lock.clone(),
             &self.profile.security.platform_login,
             Duration::from_secs(self.profile.runtime.health_probe_deadline_seconds),
-            self.composition,
+            self.extension,
             None,
         )
         .await?;
@@ -147,33 +134,12 @@ impl LocalService {
         bearer: &str,
         profile: &Profile,
     ) -> io::Result<Self> {
-        Self::open_with_composition(
-            data_dir,
-            addr,
-            bearer,
-            profile,
-            TrustedCoreComposition::default(),
-        )
-        .await
-    }
-
-    /// Open the standard Core service with a trusted static provider binding.
-    pub async fn open_with_composition(
-        data_dir: &Path,
-        addr: SocketAddr,
-        bearer: &str,
-        profile: &Profile,
-        composition: TrustedCoreComposition,
-    ) -> io::Result<Self> {
         Self::open_configured(
             data_dir,
             addr,
             bearer,
             profile,
-            TrustedStartupPlugins {
-                composition,
-                ..Default::default()
-            },
+            TrustedStartupPlugins::default(),
             async |_: &mut Self| Ok(()),
             |_| Ok(()),
         )
@@ -264,7 +230,7 @@ impl LocalService {
         .await
     }
 
-    pub(crate) async fn open_configured(
+    pub(super) async fn open_configured(
         data_dir: &Path,
         addr: SocketAddr,
         bearer: &str,
@@ -273,6 +239,7 @@ impl LocalService {
         prepare_runtime: impl AsyncFnOnce(&mut Self) -> io::Result<()>,
         prepare_credentials: impl FnOnce(&Self) -> io::Result<()>,
     ) -> io::Result<Self> {
+        let login_extension = take_extension();
         Self::validate_startup_access(data_dir, addr, bearer, profile)?;
 
         let data_dir = std::path::absolute(data_dir)?;
@@ -577,7 +544,7 @@ impl LocalService {
                         },
                         StartupLogin {
                             profile,
-                            composition: plugins.composition,
+                            extension: login_extension,
                         },
                     )
                     .await
