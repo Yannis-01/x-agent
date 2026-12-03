@@ -68,6 +68,9 @@
 [ "dev-dependencies"."codeagent-plugin-configuration-and-feature-flags" ]
 "path" = "../../crates/core/plugins/infrastructure/configuration-and-feature-flags"
 
+[ "dev-dependencies"."configuration-and-feature-flags-contracts" ]
+"workspace" = true
+
 [ "dev-dependencies"."cordis-rs" ]
 "workspace" = true
 

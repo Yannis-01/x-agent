@@ -26,7 +26,7 @@ pub(super) fn case_sensitive(handle: &File) -> Result<bool, StorageError> {
     let result = unsafe {
         if libc::fgetattrlist(
             handle.as_raw_fd(),
-            &mut attributes,
+            (&raw mut attributes).cast(),
             result.as_mut_ptr().cast(),
             size_of::<VolumeCapabilities>(),
             0,

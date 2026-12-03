@@ -19,13 +19,11 @@ NON_CODE = re.compile(
 
 
 def dependency_tables(manifest):
-    yield manifest.get("dependencies", {})
-    yield manifest.get("build-dependencies", {})
-    yield manifest.get("build_dependencies", {})
-    for target in manifest.get("target", {}).values():
-        yield target.get("dependencies", {})
-        yield target.get("build-dependencies", {})
-        yield target.get("build_dependencies", {})
+    for scope in (manifest, *manifest.get("target", {}).values()):
+        for section in ("dependencies", "build-dependencies", "build_dependencies"):
+            yield scope.get(section, {}), True
+        for section in ("dev-dependencies", "dev_dependencies"):
+            yield scope.get(section, {}), False
 
 
 def workspace_members(root):
@@ -170,7 +168,19 @@ CORDIS_REPOSITORY = "ssh://git@atomgit.com/rit-cac/CodeAgent-Cordis.git"
 CORDIS_PACKAGES = {"cordis-rs", "cordis-plugin-sdk", "cordis-loader"}
 CONTRACTS_REPOSITORY = "ssh://git@atomgit.com/rit-cac/CodeAgentContracts.git"
 CONTRACTS_GITCODE_REPOSITORY = "https://gitcode.com/rit-cac/CodeAgentContracts.git"
-CONTRACTS_PACKAGES = {"core-contracts", "core-domain-events", "core-wire", "core-proto", "context-management-contracts", "agent-runtime-contracts", "tool-execution-contracts", "model-access-contracts", "configuration-and-feature-flags-contracts", "identity-and-credentials-contracts", "authorization-and-approval-contracts", "background-jobs-contracts", "observability-service-contracts", "storage-contracts", "fs-contracts", "plugin-framework-contracts", "sdk-integration-contracts"}
+CONTRACTS_PACKAGES = {
+    "core-contracts", "core-domain-events", "core-wire", "core-proto",
+    "context-management-contracts", "agent-runtime-contracts", "tool-execution-contracts",
+    "model-access-contracts", "configuration-and-feature-flags-contracts",
+    "identity-and-credentials-contracts", "authorization-and-approval-contracts",
+    "background-jobs-contracts", "observability-service-contracts", "storage-contracts",
+    "fs-contracts", "plugin-framework-contracts", "sdk-integration-contracts",
+}
+FLAGHUB_PACKAGE = "codeagent-flaghub-sdk"
+FLAGHUB_REPOSITORY = re.compile(
+    r"(?:^|[/:@])gitcode\.com[/:]rit-cac/codeagent-flaghub-sdk(?:\.git)?(?:/?[?#]|/?$)",
+    re.IGNORECASE,
+)
 FORBIDDEN_TOOL_ABSTRACTIONS = {
     "SearchBackend": "Glob/Grep must consume SubprocessExecutor directly",
 }
@@ -235,6 +245,16 @@ def ownership_problems(location, manifest):
     if manifest["package"]["name"] != "codeagent-plugin-" + location.name:
         problems.append(f"{location}: plugin packages use the codeagent-plugin-<L2> prefix")
     return problems
+
+
+def dependency_identity(name, dependency):
+    if isinstance(dependency, dict):
+        return dependency.get("package", name), dependency.get("git", "")
+    return name, ""
+
+
+def is_flaghub_sdk(package, source=""):
+    return package == FLAGHUB_PACKAGE or FLAGHUB_REPOSITORY.search(source) is not None
 
 
 def dependency_problems(root, location, name, dependency, base):
@@ -464,31 +484,52 @@ def adapter_problems(member, location, namespaces, sources):
 
 def check_boundaries(root):
     root = root.resolve()
-    workspace = tomllib.loads((root / "Cargo.toml").read_text(encoding="utf-8-sig"))["workspace"]
-    inherited = workspace.get("dependencies", {})
-    problems = []
     workspace_manifest = tomllib.loads((root / "Cargo.toml").read_text(encoding="utf-8-sig"))
+    inherited = workspace_manifest["workspace"].get("dependencies", {})
+    problems = [
+        f"Cargo.toml: Core workspace must not declare FlagHubSDK ({name})"
+        for name, dependency in inherited.items()
+        if is_flaghub_sdk(*dependency_identity(name, dependency))
+    ]
+    lockfile = root / "Cargo.lock"
+    if lockfile.exists():
+        for package in tomllib.loads(lockfile.read_text(encoding="utf-8")).get("package", []):
+            if is_flaghub_sdk(package["name"], package.get("source", "")):
+                problems.append(f"Cargo.lock: Core workspace must not resolve FlagHubSDK ({package['name']})")
     # A serde declaration must not hide a workspace-local replacement source.
-    replacements = [table for table in workspace_manifest.get("patch", {}).values()]
+    patches = workspace_manifest.get("patch", {})
+    if any(is_flaghub_sdk("", source) for source in patches):
+        problems.append("Cargo.toml: Core workspace must not patch the FlagHubSDK Git source")
+    replacements = list(patches.values())
     replacements.append(workspace_manifest.get("replace", {}))
     for table in replacements:
         for name, replacement in table.items():
-            package = replacement.get("package", name.split(":")[0]) if isinstance(replacement, dict) else name
+            package, source = dependency_identity(name.split(":")[0], replacement)
             if package in WIRE_DEPENDENCIES:
                 problems.append(f"crates/core/wire/core-wire: wire DTOs cannot use a patched source for {package}")
+            if is_flaghub_sdk(package, source):
+                problems.append(f"Cargo.toml: Core workspace must not patch or replace FlagHubSDK ({name})")
     members = workspace_members(root)
     for member, targets in members:
         location = member.relative_to(root)
         manifest = tomllib.loads((member / "Cargo.toml").read_text(encoding="utf-8-sig"))
+        if is_flaghub_sdk(manifest.get("package", {}).get("name")):
+            problems.append(f"{location}: Core workspace must not contain the FlagHubSDK package")
         problems.extend(ownership_problems(location, manifest))
         namespaces = {"cordis_rs", "cordis_plugin_sdk", "cordis_kernel"}
         provider_roots = {"std": {"std"}, "tokio": {"tokio"}}
-        for table in dependency_tables(manifest):
+        for table, production in dependency_tables(manifest):
             for name, dependency in table.items():
                 base = member
                 if isinstance(dependency, dict) and dependency.get("workspace"):
                     dependency, base = inherited[name], root
-                package = dependency.get("package", name) if isinstance(dependency, dict) else name
+                package, source = dependency_identity(name, dependency)
+                if is_flaghub_sdk(package, source):
+                    if base == member:
+                        problems.append(f"{location}: Core workspace must not depend on FlagHubSDK ({name})")
+                    continue
+                if not production:
+                    continue
                 if package in {"cordis-rs", "cordis-plugin-sdk", "cordis-kernel"}:
                     namespaces.add(name.replace("-", "_"))
                 if package == "tokio":
