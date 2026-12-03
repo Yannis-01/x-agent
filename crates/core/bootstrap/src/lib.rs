@@ -126,7 +126,6 @@ fn router_with_transport(
                 .put(model_http::set_default_model)
                 .layer(axum::extract::DefaultBodyLimit::max(4096)),
         )
-        .route(
         // SDK 权限接口：待审批列表和回复审批在 v1、v2 下都可以访问，规则接口只在 v2 下。
         .route(
             permission_http::PENDING_PATHS[0],

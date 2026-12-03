@@ -19,6 +19,7 @@ use agent_runtime_contracts::execution_and_scheduling::*;
 use agent_runtime_contracts::services::execution_and_scheduling::*;
 use cordis_plugin_sdk::PluginRunContext;
 use core_contracts::{CancellationToken, SessionId};
+use futures_util::future::BoxFuture;
 pub use handle::AgentHandle;
 use instance::{AgentInstance, AgentInstanceAssembly};
 use registry::{AgentEntry, AgentRegistry, AgentRegistryHandle, InstanceAcquisition};
@@ -100,8 +101,11 @@ where
     F::Handle: 'static,
     S: SessionDelegate + 'static,
 {
-    async fn run_agent(&self, request: RunAgentRequest) -> Result<RunAgentReceipt, AgentError> {
-        self.service.run_agent(request).await
+    fn run_agent<'a>(
+        &'a self,
+        request: RunAgentRequest,
+    ) -> BoxFuture<'a, Result<RunAgentReceipt, AgentError>> {
+        Box::pin(self.service.run_agent(request))
     }
     fn status(&self, session_id: &SessionId) -> Result<AgentSnapshot, AgentError> {
         self.service.status(session_id)
@@ -109,14 +113,17 @@ where
     fn list(&self) -> Result<Vec<AgentSnapshot>, AgentError> {
         self.service.list()
     }
-    async fn abort(&self, session_id: &SessionId) -> Result<AbortReceipt, AgentError> {
-        self.service.abort(session_id).await
+    fn abort<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+    ) -> BoxFuture<'a, Result<AbortReceipt, AgentError>> {
+        Box::pin(self.service.abort(session_id))
     }
-    async fn dispose(&self, session_id: &SessionId) -> Result<(), AgentError> {
-        self.service.dispose(session_id).await
+    fn dispose<'a>(&'a self, session_id: &'a SessionId) -> BoxFuture<'a, Result<(), AgentError>> {
+        Box::pin(self.service.dispose(session_id))
     }
-    async fn shutdown(&self, mode: ShutdownMode) -> Result<(), AgentError> {
-        self.service.shutdown(mode).await
+    fn shutdown<'a>(&'a self, mode: ShutdownMode) -> BoxFuture<'a, Result<(), AgentError>> {
+        Box::pin(self.service.shutdown(mode))
     }
     fn lifecycle(&self) -> RuntimeLifecycle {
         self.service.lifecycle()
