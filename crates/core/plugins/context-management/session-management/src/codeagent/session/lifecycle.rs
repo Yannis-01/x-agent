@@ -460,6 +460,30 @@ impl Session {
     /// 3. 持久化一条回退边界，锚在 init 条目上（没有 init 时无锚、开启新链）；禁用持久化时跳过，
     ///    失败 → `Write(..)`，视图不变；
     /// 4. 清空视图，修订 +1，返回会话信息。
+    /// Delete a session: close it, delete its metadata, then delete its transcript.
+    /// A missing session is `NotFound`.
+    ///
+    /// The order matters: closing stops in-flight writes first, metadata goes next, the
+    /// transcript last. A failed step aborts the rest. Missing metadata or transcript is not
+    /// an error, so a partly failed delete can be retried.
+    pub(crate) async fn delete(&self, session_id: &SessionId) -> Result<(), SessionError> {
+        self.get_session(session_id).await?;
+        self.close(session_id).await?;
+        self.inner
+            .meta
+            .api
+            .delete_session_meta(session_id)
+            .await
+            .map_err(|error| SessionError::Internal(format!("{error:?}")))?;
+        self.inner
+            .transcript
+            .api
+            .delete_transcript(session_id, true)
+            .await
+            .map_err(SessionError::Transcript)?;
+        Ok(())
+    }
+
     pub(super) async fn reset_messages(
         &self,
         session_id: &SessionId,

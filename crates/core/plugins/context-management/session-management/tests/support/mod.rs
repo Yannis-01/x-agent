@@ -6,6 +6,7 @@
 #![allow(dead_code)]
 
 pub mod env_lock;
+pub mod http;
 mod session_helpers;
 #[allow(unused_imports)]
 pub use session_helpers::*;

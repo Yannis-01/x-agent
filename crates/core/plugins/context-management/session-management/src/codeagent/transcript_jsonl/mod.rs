@@ -9,5 +9,6 @@ mod store;
 mod time;
 mod write_engine;
 
+pub(crate) use layout::validate_session_id;
 pub use store::{JsonlStore, JsonlStoreConfig};
 pub(crate) use write_engine::WriteEngine;
