@@ -70,6 +70,7 @@ class CargoSources:
     def __init__(self, root, target):
         self.root = root
         self.target = target.absolute()
+        self.real_target = self.target.resolve()
         self.output_owners = {}
         self.members = {}
         self.files = {}
@@ -80,10 +81,11 @@ class CargoSources:
             return
         out = self.root / directory
         if (out.name != "out" or ".." in out.parts or not out.is_relative_to(self.target)
-                or "build" not in out.relative_to(self.target).parts[:-1]
-                or not out.resolve().is_relative_to(self.target.resolve())):
+                or "build" not in out.relative_to(self.target).parts[:-1]):
             return
-        self.output_owners[out] = package
+        actual = out.resolve()
+        if actual.is_relative_to(self.real_target):
+            self.output_owners[out] = (package, str(actual))
 
     def source(self, name, manifest=None, package=None):
         path = Path(name)
@@ -97,14 +99,15 @@ class CargoSources:
         if not absolute.is_relative_to(self.target):
             return workspace_path(name, self.root, manifest)
         for parent in absolute.parents:
-            owner = self.output_owners.get(parent)
-            if not owner:
+            record = self.output_owners.get(parent)
+            if not record:
                 continue
+            owner, physical = record
             if owner not in self.members or (manifest is not None and package != owner):
                 break
             relative = absolute.relative_to(parent).as_posix()
             logical = (self.members[owner] / "$OUT_DIR" / relative).as_posix()
-            self.files.setdefault(logical, set()).add((str(parent), relative))
+            self.files.setdefault(logical, set()).add((physical, relative))
             return logical
         return None
 
@@ -194,7 +197,9 @@ def detailed_diagnostics(step, output, root, cargo_target=None):
                     continue
                 manifest = Path(manifest)
                 package = event.get("package_id")
-                if package:
+                # Workspace members have path package IDs. A registry crate
+                # vendored into the checkout still owns external outputs.
+                if package and package.startswith("path+"):
                     sources.members[package] = manifest.parent
                 target = target_id(event, root)
                 if target:

@@ -87,7 +87,7 @@ class GateComparison(unittest.TestCase):
         self.assertEqual(sum("ls-files" in c for c in commands), 1)
 
     def cargo_output(self, slot, relative, content):
-        out = self.root / slot / "debug/build/package-hash/out"
+        out = self.root / slot / "debug/build/package/hash/out"
         physical = out / relative
         physical.parent.mkdir(parents=True, exist_ok=True)
         physical.write_text(content)

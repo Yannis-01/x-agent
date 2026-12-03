@@ -128,7 +128,7 @@ def cargo_source(records):
     representative = None
     for directory, relative in records:
         root, path = Path(directory), Path(relative)
-        if (not root.is_absolute() or root.name != "out" or root.parent.parent.name != "build"
+        if (not root.is_absolute() or root.name != "out" or "build" not in root.parts[:-1]
                 or root.resolve(strict=True) != root or not path.parts or path.anchor or ".." in path.parts):
             return None
         physical = (root / path).resolve(strict=True)

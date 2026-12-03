@@ -109,7 +109,7 @@ class CargoDiagnostics(unittest.TestCase):
             step = report["steps"][0]
             rows = cargo.detailed_diagnostics(step, output, checkout, target)
             self.assertEqual([r["file"] for r in rows if r.get("code") == "missing_docs"], [logical])
-            self.assertEqual(step["cargoGeneratedFiles"], {logical: [{"root": str(out), "path": "proto/service.rs"}]})
+            self.assertEqual(step["cargoGeneratedFiles"], {logical: [{"root": str(out.resolve()), "path": "proto/service.rs"}]})
             return next(r for r in rows if r.get("code") == "missing_docs")
 
         old = capture(base, targets[1], "differing-hash", False)
