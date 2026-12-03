@@ -49,7 +49,7 @@ Cordis 运行时不在本仓：`cordis-rs`、`cordis-plugin-sdk`、`cordis-loade
 
 ## L2 与实现
 
-固定设计基线包含 33 个逻辑位置，本仓额外交付平台插件 `http_server` 和 `storage`。合计 29 个平台位置与 6 个企业位置，其中 28 个位置有可运行 MVP，7 个按 SSOT 4.4 仅预留 ID/端口，不创建空实现目录。`contracts/core-plugins.json` 固定逻辑归属和交付状态，`scripts/generate_core_plugin_catalog.py` 生成 Rust 描述符，不能手改生成文件。
+固定设计基线包含 33 个逻辑位置，本仓额外交付平台插件 `http_server`、`storage` 和 `local_subprocess_executor`。合计 30 个平台位置与 6 个企业位置，其中 29 个位置有可运行 MVP，7 个按 SSOT 4.4 仅预留 ID/端口，不创建空实现目录。`contracts/core-plugins.json` 固定逻辑归属和交付状态，`scripts/generate_core_plugin_catalog.py` 生成 Rust 描述符，不能手改生成文件。
 
 产品 CLI 使用 `crates/common/cmdline-host` 和 `crates/common/cli-framework` 两个独立的 L0 插件。它们从各自的 `src/plugin.rs` 导出 Cordis 适配，复用 `crates/core/contracts/cmdline-contracts` 中的公共接口。CodeAgent 的版本和帮助由独立 L2 插件 `cli_flag_commands` 提供。
 
@@ -90,6 +90,7 @@ Cordis 运行时不在本仓：`cordis-rs`、`cordis-plugin-sdk`、`cordis-loade
 | `infrastructure` | `identity_and_credentials` | `codeagent-plugin-identity-and-credentials` | MVP，企业仓库拆分待办 |
 | `infrastructure` | `kia_checks` | `—` | 仅预留契约 |
 | `observability` | `observability_service` | `codeagent-plugin-observability-service` | MVP |
+| `infrastructure` | `local_subprocess_executor` | `codeagent-plugin-local-subprocess-executor` | MVP |
 
 合并到同一 L2 的组件保留职责模块：会话包含 `sessions/turn_storage/storage`；Agent Runtime 包含 `agent_loop/application/effects/recovery`；后台任务包含 `background/scheduler`；SDK 接入包含 `edge/events/notifications/sse_event_bus`（SSE 事件总线：汇聚、per-session 积压、回放与两条事件流端点的流适配）；授权包含 `gateway/approval`；隔离包含 `executor/worker_host/wasm_host`。组件 Cordis 类型仍用于兼容现有装配，描述符和工厂统一归属父 L2，不再用多个 crate 冒充一个 L2。
 
@@ -103,7 +104,7 @@ Cordis 运行时不在本仓：`cordis-rs`、`cordis-plugin-sdk`、`cordis-loade
 |---|---|---|
 | 跨插件 DTO、错误、Trait、数据不变量 | `core-contracts` | 由业务负责人共同演进，不包含业务算法及资源代次 |
 | 持久事件 | `core-domain-events` | 数据契约；与进程内 Event 分开 |
-| 类型化 Service 槽与内部传输端口 | `core-runtime-services`、CodeAgentContracts 中各单元的 `<名称>-contracts` crate | 接口句柄，不持有生产实现类型 |
+| 类型化 Service 槽与内部传输端口 | `core-runtime-services`、CodeAgentContracts 中各单元的 `<名称>-contracts` crate，以及本仓业务插件的 `crates/core/contracts/<插件>-contracts/`（如 `subprocess-contracts`） | 接口句柄，不持有生产实现类型 |
 | HTTP 请求、响应、原始事件 | `core-wire` | serde/serde_json 用于序列化，schemars 用于从 DTO 导出 OpenAPI；兼容输入在输出时转换为规范 envelope |
 | 客户端通信、游标与重连策略 | `core-sdk` | 消费公开 wire；不能依赖内部 Service 或插件 |
 | Worker 跨进程协议 | `external-wire` 与根 `contracts/proto` | 当前 Worker 协议；不代表外部生态适配器已实现 |
@@ -132,6 +133,12 @@ flowchart TD
 业务实现按职责分模块；`src/plugin.rs` 与 `src/plugin/` 集中依赖声明、Service 发布、代次接纳和清理。隔离中的遗留版本可以把该版本的适配器放在 `src/<版本>/plugin/`，业务模块通过同一路径引用。`tests/plugin.rs` 验证真实生命周期，`tests/contract.rs` 验证工厂归属。单元测试位于 `tests/unit/`，通过 cfg/path 访问私有接口。
 
 旧 Service 停止接纳后不会因重挂载而复活；已接纳事务返回实际提交结果。在途任务和 I/O 的许可保留至真实资源释放。维护许可必须来自当前控制器，不能用其他接纳器的许可替换。Edge 的 WebSocket 通过 `ManagedWebSocketUpgrade` 交付 handler 所有权；退役先关闭接纳并等待在途操作，再撤回空闲 handler、释放原始 I/O，不能只关闭 socket 副本后宣称排空。
+
+### Tool L0 本地 provider
+
+`local-subprocess-executor` 已提供真实 provider。宿主持有唯一 `LocalSubprocessHost`，以有界槽位保存实际进程范围与 I/O 的所有权；代次 Service 只是弱接纳视图，调用方丢弃等待或重新挂载不会遗失旧资源。Windows 保留实际进程身份，普通 Job 计数归零或 EXIT 通知不单独证明释放；成功需成员已退出且相关 I/O 资源和任务完成，未知身份继续保留 owner/槽位并使退役报告失败。Unix 同样验证进程组的实际存活与可观测前提，不仅等待根进程。
+
+操作错误与释放回执分开：`wait/terminate` 的成功证明范围已释放，错误只结算操作；已确认释放仍可返回原操作错误并归还槽位，不能把任意错误都解释为 Unknown。Windows 与真实 Linux 组件套件已验证这些行为；macOS 尚无真实运行证据。依赖 procfs 核验退出时，缺少 NSpid 等观测前提会拒绝确认并报告错误；不能据已验环境宣称所有内核和权限配置都已覆盖。此 provider 的定位是普通工具进程底座，不能替代沙箱隔离。
 
 bootstrap 提供内置 HTTP 路由和本地服务鉴权策略，并在宿主完成恢复后发布 SDK ready 消息。
 独立的 `http_server` 插件持有监听端口和当前代次的动态路由表，并为内置和动态路由统一装配请求观测、JSON 字符集、panic 错误响应、宿主访问策略及工作目录解析中间件。宿主提供鉴权策略并消费状态码和耗时，用于诊断和遥测。业务插件通过 `HttpRegistrar` 注册接口，Cordis 在业务插件退役时撤销对应路由。动态 WebSocket 路由使用 HTTP 插件导出的 `ManagedWebSocketUpgrade`，业务插件或 HTTP 服务退役时会取消并等待升级回调释放资源。普通停机会结束 SSE 订阅和动态 WebSocket 回调，并等待已接纳的普通 HTTP 写请求结束。

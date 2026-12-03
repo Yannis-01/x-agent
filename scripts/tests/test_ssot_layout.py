@@ -40,6 +40,13 @@ class SsotLayout(unittest.TestCase):
         (root / "contracts/core-plugins.json").write_text(json.dumps(data), encoding="utf-8")
         self.assertIn("Core requires one additional http_server plugin", CHECKER.check_layout(root, members))
 
+    def test_subprocess_identity_is_required_even_when_total_count_is_unchanged(self):
+        root, data, members = self.fixture()
+        item = next(item for item in data["plugins"] if item["plugin_id"] == "local_subprocess_executor")
+        item["plugin_id"] = "unrelated_provider"
+        (root / "contracts/core-plugins.json").write_text(json.dumps(data), encoding="utf-8")
+        self.assertIn("Core requires one additional local_subprocess_executor plugin", CHECKER.check_layout(root, members))
+
     def test_storage_is_required_in_addition_to_the_design_baseline(self):
         root, data, members = self.fixture()
         data["plugins"] = [item for item in data["plugins"] if item["plugin_id"] != "storage"]

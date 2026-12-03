@@ -22,6 +22,7 @@ members = [
     "crates/core/contracts/model-providers-contracts",
     "crates/core/contracts/debug-sessions-contracts",
     "crates/core/contracts/model-selection-contracts",
+    "crates/core/contracts/subprocess-contracts",
     "crates/core/contracts/core-plugin-catalog",
     "crates/core/contracts/core-openapi",
     "crates/core/contracts/core-sdk",
@@ -38,6 +39,7 @@ members = [
     "crates/core/plugins/infrastructure/debug-sessions",
     "crates/core/plugins/infrastructure/fs",
     "crates/core/plugins/infrastructure/identity-and-credentials",
+    "crates/core/plugins/infrastructure/local-subprocess-executor",
     "crates/core/plugins/infrastructure/plugin-framework",
     "crates/core/plugins/infrastructure/runtime-diagnostics",
     "crates/core/plugins/infrastructure/sandbox-isolation",
@@ -85,5 +87,6 @@ updates-and-operations-contracts = { path = "crates/core/contracts/updates-and-o
 extension-management-contracts = { path = "crates/core/contracts/extension-management-contracts" }
 model-providers-contracts = { path = "crates/core/contracts/model-providers-contracts" }
 debug-sessions-contracts = { path = "crates/core/contracts/debug-sessions-contracts" }
+subprocess-contracts = { path = "crates/core/contracts/subprocess-contracts" }
 cordis-plugin-sdk = { git = "ssh://git@atomgit.com/rit-cac/CodeAgent-Cordis.git", tag = "v0.2.0" }
 cordis-rs = { git = "ssh://git@atomgit.com/rit-cac/CodeAgent-Cordis.git", tag = "v0.2.0" }
