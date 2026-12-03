@@ -2,6 +2,7 @@
 //!
 //! `register_engine` 注册所有会话共用的引擎。提交压缩结果需要接入 session 服务。
 
+#[allow(clippy::module_inception, reason = "插件模块与所属子域同名")]
 mod compact;
 
 pub use crate::plugin::codeagent::compact::CompactPlugin;

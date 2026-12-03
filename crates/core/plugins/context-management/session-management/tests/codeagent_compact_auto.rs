@@ -1,0 +1,471 @@
+//! compact-auto 的 Cordis 适配：订阅 turn.start 做阈值触发与余量告警的事件驱动测试。
+
+mod support;
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use codeagent_plugin_session_management::codeagent::compact_auto::config::AutoCompactConfig;
+use codeagent_plugin_session_management::plugin::codeagent::compact_auto::CompactAutoPlugin;
+use context_management_contracts::context_management::BoxFuture;
+use context_management_contracts::context_management::session_management::compact::{
+    CompactApi, CompactEngine, CompactError, CompactRequest, CompactTrigger, CompactionCommitted,
+    CompactionFailure,
+};
+use context_management_contracts::context_management::session_management::context::context_token_meter::{
+    AttachmentEstimator, CategoryOpts, ContextWindowLimits, CountTokensError, MeterError,
+    NormalizedTokenUsage, TokenCategory, TokenDetails, TokenEstimate,
+};
+use context_management_contracts::context_management::session_management::context::ContextTokenMeterApi;
+use context_management_contracts::context_management::session_management::compact::TokenWarningState;
+use context_management_contracts::context_management::session_management::session::{
+    Message, MessageBlock, MessageId, MessageKind, MessageRevision, MessageRole,
+    SessionClosedPayload,
+};
+use context_management_contracts::execution_and_scheduling::agent_runtime::agentloop::{
+    QuerySource, ToolUseContext,
+};
+use context_management_contracts::model_management::model_access::ModelId;
+use context_management_contracts::services::session_management::agentloop::{
+    TurnStartEvent, TurnStartPayload,
+};
+use context_management_contracts::services::session_management::compact::compact_auto::TokenWarningStateChangedEvent;
+use context_management_contracts::services::session_management::compact::{
+    CompactAutoService, CompactService,
+};
+use context_management_contracts::services::session_management::context::ContextTokenMeterService;
+use context_management_contracts::services::session_management::session::SessionClosedEvent;
+use context_management_contracts::tools_and_extensions::tool_execution::ToolsContext;
+use cordis_plugin_sdk::sdk::FunctionPlugin;
+use cordis_plugin_sdk::{Listener, ListenerOptions, PluginRunContext, ResourceError, Service};
+use core_contracts::{CancellationToken, SessionId, TurnId};
+
+#[derive(Clone)]
+struct FakeMeter {
+    tokens: u64,
+    window: u64,
+}
+
+impl ContextTokenMeterApi for FakeMeter {
+    fn get_token(
+        &self,
+        _session_id: &SessionId,
+        _messages: &[Message],
+        _tools: &ToolsContext,
+        _model: &ModelId,
+        _input_only: bool,
+    ) -> Result<u64, MeterError> {
+        Ok(self.tokens)
+    }
+
+    fn get_effective_context_window_size(
+        &self,
+        _session_id: &SessionId,
+        _model: &ModelId,
+    ) -> Result<ContextWindowLimits, MeterError> {
+        Ok(ContextWindowLimits {
+            context_window: self.window,
+            max_input: self.window,
+            max_output: 0,
+        })
+    }
+
+    fn estimate_text(&self, _text: &str, _model: &ModelId) -> Result<u64, MeterError> {
+        Err(MeterError::EstimateFailed("test".to_owned()))
+    }
+
+    fn estimate_messages(
+        &self,
+        _messages: &[Message],
+        _model: &ModelId,
+    ) -> Result<u64, MeterError> {
+        Err(MeterError::EstimateFailed("test".to_owned()))
+    }
+
+    fn estimate_tools(&self, _tools: &ToolsContext, _model: &ModelId) -> Result<u64, MeterError> {
+        Err(MeterError::EstimateFailed("test".to_owned()))
+    }
+
+    fn estimate_attachment(
+        &self,
+        _attachment: &context_management_contracts::context_management::session_management::context::context_attachments::Attachment,
+        _model: &ModelId,
+    ) -> Result<TokenEstimate, MeterError> {
+        Err(MeterError::EstimateFailed("test".to_owned()))
+    }
+
+    fn get_last_api_usage(
+        &self,
+        _session_id: &SessionId,
+        _messages: &[Message],
+    ) -> Result<Option<NormalizedTokenUsage>, MeterError> {
+        Ok(None)
+    }
+
+    fn register_attachment_estimate(
+        &self,
+        _attachment_type: &str,
+        _estimator: Box<dyn AttachmentEstimator>,
+    ) -> Result<(), MeterError> {
+        Err(MeterError::AlreadyRegistered)
+    }
+
+    fn get_token_category(
+        &self,
+        _session_id: &SessionId,
+        _category: TokenCategory,
+        _opts: &CategoryOpts,
+    ) -> Result<u64, MeterError> {
+        Err(MeterError::EstimateFailed("test".to_owned()))
+    }
+
+    fn get_token_details(
+        &self,
+        _session_id: &SessionId,
+        _model: &ModelId,
+    ) -> Result<TokenDetails, MeterError> {
+        Ok(TokenDetails::default())
+    }
+
+    fn count_tokens_via_api(
+        &self,
+        _session_id: &SessionId,
+        _messages: &[Message],
+        _tools: Option<&ToolsContext>,
+    ) -> Result<u64, CountTokensError> {
+        Err(CountTokensError::ApiUnavailable)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum FakeResult {
+    Success,
+    Aborted,
+    Failed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RequestRecord {
+    trigger: CompactTrigger,
+    model: String,
+    instructions: Option<String>,
+}
+
+#[derive(Clone)]
+struct FakeCompact {
+    requests: Arc<Mutex<Vec<RequestRecord>>>,
+    result: Arc<Mutex<FakeResult>>,
+}
+
+impl FakeCompact {
+    fn requests(&self) -> Vec<RequestRecord> {
+        self.requests.lock().unwrap().clone()
+    }
+}
+
+impl CompactApi for FakeCompact {
+    fn request_compaction<'a>(
+        &'a self,
+        _session_id: &'a SessionId,
+        request: CompactRequest,
+    ) -> BoxFuture<'a, Result<CompactionCommitted, CompactionFailure>> {
+        self.requests.lock().unwrap().push(RequestRecord {
+            trigger: request.trigger,
+            model: request.model.0,
+            instructions: request.custom_instructions,
+        });
+        let result = *self.result.lock().unwrap();
+        Box::pin(async move {
+            match result {
+                FakeResult::Success => Ok(CompactionCommitted {
+                    revision: MessageRevision {
+                        revision_id: "2".to_owned(),
+                    },
+                    operation_id: "op".to_owned(),
+                }),
+                FakeResult::Aborted => Err(CompactionFailure::Aborted {
+                    operation_id: "op".to_owned(),
+                }),
+                FakeResult::Failed => Err(CompactionFailure::Failed {
+                    error: "engine unavailable".to_owned(),
+                    operation_id: "op".to_owned(),
+                }),
+            }
+        })
+    }
+
+    fn generate_summary<'a>(
+        &'a self,
+        _session_id: &'a SessionId,
+        _request: CompactRequest,
+    ) -> BoxFuture<'a, Result<String, CompactError>> {
+        Box::pin(async { Err(CompactError::Engine("not used".to_owned())) })
+    }
+
+    fn register_engine(&self, _engine: Box<dyn CompactEngine>) -> Result<(), CompactError> {
+        Ok(())
+    }
+}
+
+fn config() -> AutoCompactConfig {
+    AutoCompactConfig {
+        auto_enabled: true,
+        disabled: false,
+        pct_override: None,
+        window_override: None,
+        blocking_limit_override: None,
+    }
+}
+
+fn turn_start(session: &SessionId, turn: &str, source: &str) -> TurnStartPayload {
+    TurnStartPayload {
+        session_id: session.clone(),
+        turn_id: TurnId::new(turn),
+        model: ModelId("model-a".to_owned()),
+        input: "hello".to_owned(),
+        tool_use_context: ToolUseContext {
+            cancellation: CancellationToken::new(),
+            agent_id: None,
+        },
+        ide_selection: None,
+        queued_commands: Vec::new(),
+        messages: vec![Message {
+            id: MessageId("m1".to_owned()),
+            uuid: "uuid-1".to_owned(),
+            role: MessageRole::User,
+            kind: MessageKind::Conversation,
+            content: vec![MessageBlock::Text("hello".to_owned())],
+            timestamp: "2026-12-03T00:00:00Z".to_owned(),
+            model_response_id: None,
+            usage: None,
+            synthesized: false,
+            is_api_error: false,
+            stop_reason: None,
+        }],
+        // 递归守卫只看来源标签，切片内容不参与判定。
+        query_source: QuerySource(source.to_owned()),
+    }
+}
+
+struct Harness {
+    _runtime: cordis_plugin_sdk::Runtime,
+    root: cordis_plugin_sdk::Context,
+    compact: FakeCompact,
+    warnings: Arc<Mutex<Vec<TokenWarningState>>>,
+}
+
+async fn harness(
+    config: AutoCompactConfig,
+    tokens: u64,
+    window: u64,
+    result: FakeResult,
+) -> Harness {
+    let (runtime, root) = support::runtime();
+    let meter = FakeMeter { tokens, window };
+    root.plugin(
+        FunctionPlugin::new(
+            "test.meter",
+            move |run: PluginRunContext, meter: Arc<FakeMeter>| async move {
+                run.provide(Arc::new(ContextTokenMeterService {
+                    api: Box::new((*meter).clone()),
+                }))?;
+                Ok::<_, ResourceError>(())
+            },
+        ),
+        meter,
+    )
+    .await
+    .unwrap();
+
+    let compact = FakeCompact {
+        requests: Arc::default(),
+        result: Arc::new(Mutex::new(result)),
+    };
+    let published = compact.clone();
+    root.plugin(
+        FunctionPlugin::new(
+            "test.compact",
+            move |run: PluginRunContext, compact: Arc<FakeCompact>| async move {
+                run.provide(Arc::new(CompactService {
+                    api: Box::new((*compact).clone()),
+                }))?;
+                Ok::<_, ResourceError>(())
+            },
+        ),
+        published,
+    )
+    .await
+    .unwrap();
+
+    let warnings = Arc::new(Mutex::new(Vec::new()));
+    let captured = Arc::clone(&warnings);
+    root.plugin(
+        FunctionPlugin::new("test.warnings", move |run: PluginRunContext, _: Arc<()>| {
+            let captured = Arc::clone(&captured);
+            async move {
+                run.on(
+                    Listener::<TokenWarningStateChangedEvent>::observer(move |_, args| {
+                        captured.lock().unwrap().push(args.state);
+                        async { Ok(()) }
+                    })
+                    .options(ListenerOptions::global()),
+                )?;
+                Ok::<_, ResourceError>(())
+            }
+        }),
+        (),
+    )
+    .await
+    .unwrap();
+
+    root.plugin(CompactAutoPlugin, config).await.unwrap();
+    Harness {
+        _runtime: runtime,
+        root,
+        compact,
+        warnings,
+    }
+}
+
+async fn emit(root: &cordis_plugin_sdk::Context, turn: TurnStartPayload) {
+    root.emit::<TurnStartEvent>(turn).unwrap();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+}
+
+#[tokio::test]
+async fn below_the_threshold_only_publishes_the_warning_state() {
+    let harness = harness(config(), 100_000, 200_000, FakeResult::Success).await;
+    let session = SessionId::from("s");
+
+    emit(
+        &harness.root,
+        turn_start(&session, "t1", "repl_main_thread"),
+    )
+    .await;
+
+    let warnings = harness.warnings.lock().unwrap();
+    assert_eq!(warnings.len(), 1);
+    assert_eq!(warnings[0].percent_left, 50);
+    assert!(harness.compact.requests().is_empty());
+}
+
+#[tokio::test]
+async fn reaching_the_threshold_requests_an_auto_compaction() {
+    let harness = harness(config(), 190_000, 200_000, FakeResult::Success).await;
+    let session = SessionId::from("s");
+
+    emit(
+        &harness.root,
+        turn_start(&session, "t1", "repl_main_thread"),
+    )
+    .await;
+
+    let requests = harness.compact.requests();
+    assert_eq!(
+        requests,
+        vec![RequestRecord {
+            trigger: CompactTrigger::Auto,
+            model: "model-a".to_owned(),
+            instructions: None,
+        }]
+    );
+    let warnings = harness.warnings.lock().unwrap();
+    assert!(warnings[0].is_above_auto_compact_threshold);
+}
+
+#[tokio::test]
+async fn recursion_guard_sources_never_request_compaction() {
+    let harness = harness(config(), 190_000, 200_000, FakeResult::Success).await;
+    let session = SessionId::from("s");
+
+    emit(&harness.root, turn_start(&session, "t1", "compact")).await;
+
+    assert!(harness.compact.requests().is_empty());
+    assert_eq!(harness.warnings.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn disabling_auto_compaction_keeps_warnings_but_skips_the_request() {
+    let mut options = config();
+    options.auto_enabled = false;
+    let harness = harness(options, 190_000, 200_000, FakeResult::Success).await;
+    let session = SessionId::from("s");
+
+    emit(
+        &harness.root,
+        turn_start(&session, "t1", "repl_main_thread"),
+    )
+    .await;
+
+    assert!(harness.compact.requests().is_empty());
+    let warnings = harness.warnings.lock().unwrap();
+    assert!(!warnings[0].is_above_auto_compact_threshold);
+    assert!(warnings[0].is_above_warning_threshold);
+}
+
+#[tokio::test]
+async fn three_failures_open_the_session_breaker() {
+    let harness = harness(config(), 190_000, 200_000, FakeResult::Failed).await;
+    let session = SessionId::from("s");
+
+    for turn in ["t1", "t2", "t3", "t4"] {
+        emit(
+            &harness.root,
+            turn_start(&session, turn, "repl_main_thread"),
+        )
+        .await;
+    }
+
+    assert_eq!(harness.compact.requests().len(), 3);
+}
+
+#[tokio::test]
+async fn aborted_compactions_do_not_count_toward_the_breaker() {
+    let harness = harness(config(), 190_000, 200_000, FakeResult::Aborted).await;
+    let session = SessionId::from("s");
+
+    for turn in ["t1", "t2", "t3", "t4"] {
+        emit(
+            &harness.root,
+            turn_start(&session, turn, "repl_main_thread"),
+        )
+        .await;
+    }
+
+    assert_eq!(harness.compact.requests().len(), 4);
+}
+
+#[tokio::test]
+async fn closing_the_session_clears_its_breaker() {
+    let harness = harness(config(), 190_000, 200_000, FakeResult::Failed).await;
+    let session = SessionId::from("s");
+
+    for turn in ["t1", "t2", "t3"] {
+        emit(
+            &harness.root,
+            turn_start(&session, turn, "repl_main_thread"),
+        )
+        .await;
+    }
+    assert_eq!(harness.compact.requests().len(), 3);
+
+    harness
+        .root
+        .emit::<SessionClosedEvent>(SessionClosedPayload {
+            session_id: session.clone(),
+        })
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    emit(
+        &harness.root,
+        turn_start(&session, "t4", "repl_main_thread"),
+    )
+    .await;
+    assert_eq!(harness.compact.requests().len(), 4);
+}
+
+#[test]
+fn plugin_name_is_the_contract_service_name() {
+    assert_eq!(CompactAutoService::NAME, "codeagent.compact.auto");
+}
