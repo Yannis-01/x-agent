@@ -33,15 +33,6 @@ impl RuleManagement for RuleManagementService {
     ) -> PermissionFuture<'_, u64> {
         self.0.reload_permission_rules(scope, revision)
     }
-    fn grant_permission_rules(
-        &self,
-        scope: RuleScope,
-        key: String,
-        revision: u64,
-        rules: Vec<RuleSpec>,
-    ) -> PermissionFuture<'_, RuleGrantReceipt> {
-        self.0.grant_permission_rules(scope, key, revision, rules)
-    }
 }
 
 /// 对外提供规则查询、新增和删除的 Cordis 服务。

@@ -21,12 +21,6 @@ pub fn workspace_rule_scope(directory: &str) -> EvaluationScope {
     }
 }
 
-/// 把一次判断用到的三层规则在判断时取齐，避免切换模式或目录时混用。
-struct LayeredRuleSnapshot {
-    rules: Arc<ManagePermissionRules>,
-    load_directory: Option<super::sync_configured_rules::LoadDirectoryHook>,
-}
-
 /// 可选的规则检查项；移除此实现不需要修改权限判断主流程。
 pub struct EvaluatePermissionRules {
     rules: Arc<ManagePermissionRules>,
@@ -58,19 +52,7 @@ impl PermissionPolicy for EvaluatePermissionRules {
             policy_id: "rules".into(),
         }
     }
-    fn snapshot<'a>(
-        &'a self,
-        _: &'a EvaluationScope,
-    ) -> PermissionFuture<'a, Arc<dyn PolicySnapshot>> {
-        Box::pin(async move {
-            Ok(Arc::new(LayeredRuleSnapshot {
-                rules: self.rules.clone(),
-                load_directory: self.load_directory.clone(),
-            }) as Arc<dyn PolicySnapshot>)
-        })
-    }
-}
-impl PolicySnapshot for LayeredRuleSnapshot {
+    // 判断时按“进程级 → 工作区级 → 会话级”取齐三层规则，避免切换模式或目录时混用。
     fn evaluate<'a>(&'a self, eval: &'a Evaluation) -> PermissionFuture<'a, VoteWithReason> {
         Box::pin(async move {
             let mut layers = Vec::new();

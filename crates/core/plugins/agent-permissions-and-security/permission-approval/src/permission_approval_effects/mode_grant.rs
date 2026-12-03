@@ -2,7 +2,7 @@
 use super::{authorize_scope, invalid, scope, version};
 use crate::contracts::permission_approval::*;
 use codeagent_plugin_permission::contracts::permission::{
-    ManageSessionPermissionMode, PermissionError,
+    ManageSessionPermissionMode, ModeSelection, PermissionError,
 };
 use codeagent_plugin_permission::contracts::services::permission::SessionPermissionModeService;
 use cordis_plugin_sdk::ServiceRef;
@@ -62,17 +62,20 @@ impl ApprovalEffectHandler for SessionModeGrantEffect {
                 ));
             }
             let (scope, revision, mode) = (scope(p)?, version(p)?, mode(p)?);
+            let command_key = id.clone();
             let result = self
                 .sessions
                 .call_async(|service, _| async move {
                     service
-                        .compare_and_set_session_permission_mode(scope, revision, mode, id)
+                        .set_session_permission_mode(ModeSelection::guarded(
+                            scope, mode, revision, id,
+                        ))
                         .await
                 })
                 .await;
             Ok(match result {
-                Ok(Ok(receipt)) => EffectApplyOutcome::Applied(
-                    json!({"command_key":receipt.command_key,"revision":receipt.revision,"mode_id":receipt.mode_id}),
+                Ok(Ok(snapshot)) => EffectApplyOutcome::Applied(
+                    json!({"command_key":command_key,"revision":snapshot.revision,"mode_id":snapshot.binding.mode_id}),
                 ),
                 Ok(Err(PermissionError::StoreFailure(reason))) => {
                     EffectApplyOutcome::OutcomeUnknown(reason)

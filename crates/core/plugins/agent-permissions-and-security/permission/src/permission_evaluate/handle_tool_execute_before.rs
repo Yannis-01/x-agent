@@ -7,15 +7,18 @@ use crate::permission_evaluate::EvaluatePermission;
 use serde_json::{Value, json};
 use tool_execution_contracts::{PreToolDecision, ToolPolicyInput};
 
+use super::plan_mode_tools::is_plan_mode_tool;
+
 /// 把工具运行时给出的调用资料转成权限判断使用的请求。
 pub fn tool_call_from_policy(input: &ToolPolicyInput) -> FrozenToolCall {
     let call = input.call();
     let origin = input.origin();
     let session = input.caller().session_id().to_string();
-    // 工具入参之外，补上权限判断需要的三项：调用 ID、是否只读、操作的目标路径。
+    // 是否只读和目标路径只能来自工具注册时的声明：先清掉模型输入里的同名字段，再填入声明的值。
     let mut arguments = call.arguments.as_object().cloned().unwrap_or_default();
     arguments.insert("call_id".into(), json!(call.call_id.as_str()));
     arguments.insert("isReadOnly".into(), json!(input.is_read_only()));
+    arguments.remove("resolvedFilePath");
     if let Some(path) = input.subject_path() {
         arguments.insert("resolvedFilePath".into(), json!(path));
     }
@@ -59,6 +62,10 @@ pub async fn handle_tool_execute_before(
     evaluate: &EvaluatePermission,
     input: &ToolPolicyInput,
 ) -> Result<PreToolDecision, PermissionError> {
+    // plan 模式的两个工具由权限插件自己提供，执行前不需要审批。
+    if is_plan_mode_tool(input.call().name.as_str()) {
+        return Ok(PreToolDecision::Allow);
+    }
     let decision = evaluate
         .evaluate_permission(tool_call_from_policy(input))
         .await?;

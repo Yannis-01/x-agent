@@ -56,8 +56,8 @@ ApprovalEffectHandler 提供 descriptor、validate、apply。计划固定 handle
 
 | 桥接 | 效果与冲突 |
 |---|---|
-| RuleGrantEffect | 调用 RuleManagementService.grant_permission_rules；规则和回执同事务，旧重试不恢复用户后来删除的规则 |
-| SessionModeGrantEffect | 调用 SessionPermissionModeService.compare_and_set_session_permission_mode；会话版本变化时不覆盖用户的新选择 |
+| SettingsRuleGrantEffect | 调用权限插件的 EditPermissionRulesService.add_permission_rule；配置文件和内存里的规则在同一次调用里更新，同一条规则不会重复写入 |
+| SessionModeGrantEffect | 调用 SessionPermissionModeService.set_session_permission_mode（带版本检查的 ModeSelection）；会话版本变化时不覆盖用户的新选择 |
 
 调用方提供固定的长期授权计划。组合根在相应业务服务可用时装配桥接。长期授权实际写入不等于所有未来调用都会自动放行；后续裁决仍遵循模式和其他策略，见[权限结果合并规则](permission-framework.md#权限判断怎么走)。
 
