@@ -265,7 +265,7 @@ async fn transcript_jsonl_plugin_registers_the_backend_and_the_service_routes_to
         .await
         .unwrap();
     provider.ready().await.unwrap();
-    let service = context.lookup_service::<TranscriptService>().unwrap();
+    let service = context.reflect().get::<TranscriptService>(ServiceVisibility::Published).ok().flatten().unwrap();
     let session: SessionId = uuid::Uuid::new_v4().to_string().into();
 
     // 挂载后端之前：服务里没有可路由的后端。
@@ -331,7 +331,7 @@ async fn transcript_jsonl_plugin_registers_the_backend_and_the_service_routes_to
 
     backend.dispose().await.unwrap();
     provider.dispose().await.unwrap();
-    assert!(context.lookup_service::<TranscriptService>().is_err());
+    assert!(context.reflect().get::<TranscriptService>(ServiceVisibility::Published).ok().flatten().is_err());
 }
 
 #[tokio::test]
@@ -348,7 +348,7 @@ async fn transcript_jsonl_plugin_waits_for_the_transcript_service_before_it_regi
     let snapshot = backend.state();
     assert_eq!(snapshot.state, FiberState::Pending);
     assert_eq!(snapshot.missing_dependencies, [TranscriptService::NAME]);
-    assert!(context.lookup_service::<TranscriptService>().is_err());
+    assert!(context.reflect().get::<TranscriptService>(ServiceVisibility::Published).ok().flatten().is_err());
 
     // 服务发布之后自动启动并注册后端。
     let provider = context
@@ -356,13 +356,13 @@ async fn transcript_jsonl_plugin_waits_for_the_transcript_service_before_it_regi
         .await
         .unwrap();
     assert_eq!(leave_pending(&backend).await.state, FiberState::Active);
-    let service = context.lookup_service::<TranscriptService>().unwrap();
+    let service = context.reflect().get::<TranscriptService>(ServiceVisibility::Published).ok().flatten().unwrap();
     assert_same_config_reregistration_is_idempotent(home.path(), &service);
     assert_jsonl_already_registered(home.path(), &service);
 
     // 提供方退出时撤回服务，后端插件回到 Pending（不失败、不再注册）。
     provider.dispose().await.unwrap();
-    assert!(context.lookup_service::<TranscriptService>().is_err());
+    assert!(context.reflect().get::<TranscriptService>(ServiceVisibility::Published).ok().flatten().is_err());
     let snapshot = timeout(Duration::from_secs(5), async {
         let mut revision = backend.state().revision;
         loop {
@@ -398,7 +398,7 @@ async fn provider_restart_keeps_the_registered_backend_and_the_plugin_becomes_ac
     assert_eq!(first.state, FiberState::Active);
 
     // 重启之前：会话已选型到 jsonl 后端，并写入一条带幂等键的条目。
-    let previous_service = context.lookup_service::<TranscriptService>().unwrap();
+    let previous_service = context.reflect().get::<TranscriptService>(ServiceVisibility::Published).ok().flatten().unwrap();
     let session = assert_round_trip(
         &previous_service,
         home.path(),
@@ -428,7 +428,7 @@ async fn provider_restart_keeps_the_registered_backend_and_the_plugin_becomes_ac
 
     // 服务是新一代的发布，背后仍是同一个 Transcript——也就是第一次 apply 注册的那个后端实例：
     // 进程内幂等表命中，重复提交返回原回执、不再写入。
-    let service = context.lookup_service::<TranscriptService>().unwrap();
+    let service = context.reflect().get::<TranscriptService>(ServiceVisibility::Published).ok().flatten().unwrap();
     assert!(
         !Arc::ptr_eq(&previous_service, &service),
         "the provider must publish a new service value"
@@ -526,7 +526,7 @@ async fn a_config_update_switches_the_backend_to_the_new_config_home() {
     backend.ready().await.unwrap();
 
     // 新代次的后端接管：新会话 创建 → 追加 → flush → 读回，落在新的 config_home。
-    let service = context.lookup_service::<TranscriptService>().unwrap();
+    let service = context.reflect().get::<TranscriptService>(ServiceVisibility::Published).ok().flatten().unwrap();
     let session = assert_round_trip(&service, other_home.path(), "after the config update").await;
     let stored = other_home.path().join("projects");
     assert!(

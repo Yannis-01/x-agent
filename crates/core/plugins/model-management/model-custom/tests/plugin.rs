@@ -80,15 +80,15 @@ async fn verify_lifecycle() {
     let pending = custom.state();
     assert_eq!(pending.state, FiberState::Pending);
     assert_eq!(pending.missing_dependencies, [LlmRuntime::NAME]);
-    assert!(context.lookup_service::<CustomModels>().is_err());
+    assert!(context.reflect().get::<CustomModels>(ServiceVisibility::Published).ok().flatten().is_err());
 
     let owner = codeagent_plugin_cac_llm::Factory
         .activate(&context, default.clone())
         .await
         .unwrap();
     assert_eq!(custom.ready().await.unwrap().state, FiberState::Active);
-    assert!(context.lookup_service::<CustomModels>().is_ok());
-    let models = context.lookup_service::<LlmRuntime>().unwrap();
+    assert!(context.reflect().get::<CustomModels>(ServiceVisibility::Published).ok().flatten().is_ok());
+    let models = context.reflect().get::<LlmRuntime>(ServiceVisibility::Published).ok().flatten().unwrap();
     assert_eq!(models.default_model(), &default);
     let [provider]: [ModelProviderInfo; 1] = models.providers().try_into().unwrap();
     assert_eq!(provider.id, "volcano");
@@ -118,7 +118,7 @@ async fn verify_lifecycle() {
     let mut prepared = models.prepare_call(&glm).unwrap();
     assert!(custom.dispose().await.unwrap().cleanup_failures.is_empty());
     assert!(models.providers().is_empty());
-    assert!(context.lookup_service::<CustomModels>().is_err());
+    assert!(context.reflect().get::<CustomModels>(ServiceVisibility::Published).ok().flatten().is_err());
     assert_eq!(
         prepared
             .complete(request(), call)
@@ -168,7 +168,7 @@ async fn verify_registration_conflict(context: &Context, models: &LlmRuntime, gl
         failure.cause,
     );
     assert_eq!(models.providers(), [occupied]);
-    assert!(context.lookup_service::<CustomModels>().is_err());
+    assert!(context.reflect().get::<CustomModels>(ServiceVisibility::Published).ok().flatten().is_err());
     failed.dispose().await.unwrap();
     drop(reservation);
     assert!(models.providers().is_empty());

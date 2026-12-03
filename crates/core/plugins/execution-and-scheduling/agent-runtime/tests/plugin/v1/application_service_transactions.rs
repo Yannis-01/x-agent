@@ -27,7 +27,7 @@ async fn public_guard_preserves_transaction_rollback_and_original_callback_error
         )
         .await
         .unwrap();
-    let service = ctx.lookup_service::<AppService>().unwrap();
+    let service = ctx.reflect().get::<AppService>(ServiceVisibility::Published).ok().flatten().unwrap();
     let session = SessionId::from("contract-transaction");
     let input = SubmitTurn::new(
         RequestId::from("r"),

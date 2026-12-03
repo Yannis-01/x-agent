@@ -16,7 +16,7 @@ async fn executor_reconverges_when_its_worker_host_is_replaced() {
         .await
         .unwrap();
     assert_eq!(executor.ready().await.unwrap().state, FiberState::Active);
-    let old = ctx.lookup_service::<ExecutorService>().unwrap();
+    let old = ctx.reflect().get::<ExecutorService>(ServiceVisibility::Published).ok().flatten().unwrap();
     assert!(old.is_available());
 
     host.dispose().await.unwrap();
@@ -28,7 +28,7 @@ async fn executor_reconverges_when_its_worker_host_is_replaced() {
         .unwrap();
     assert_eq!(executor.ready().await.unwrap().state, FiberState::Active);
     assert!(
-        ctx.lookup_service::<ExecutorService>()
+        ctx.reflect().get::<ExecutorService>(ServiceVisibility::Published).ok().flatten()
             .unwrap()
             .is_available()
     );

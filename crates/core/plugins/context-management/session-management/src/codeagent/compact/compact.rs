@@ -8,7 +8,8 @@ use context_management_contracts::session_management::compact::{
 };
 use context_management_contracts::session_management::pending_deps::QuerySource;
 use context_management_contracts::session_management::service::context::ContextService;
-use cordis_plugin_sdk::PluginRunContext;
+use cordis_plugin_sdk::sdk::PropertyContextExt;
+use cordis_plugin_sdk::{PluginRunContext, ServiceVisibility};
 use core_contracts::{CancellationToken, SessionId};
 use tracing::Instrument;
 
@@ -125,10 +126,14 @@ impl Compact {
         let context_started = Instant::now();
         let context_service = self
             .run
-            .lookup_service::<ContextService>()
-            .map_err(|error| {
+            .context()
+            .reflect()
+            .get::<ContextService>(ServiceVisibility::Published)
+            .ok()
+            .flatten()
+            .ok_or_else(|| {
                 tracing::warn!(target: LOG_TARGET, "compaction_context_service_unavailable");
-                CompactError::Engine(format!("context service unavailable: {error}"))
+                CompactError::Engine("context service unavailable".to_string())
             })?;
         let request = self
             .guarded(

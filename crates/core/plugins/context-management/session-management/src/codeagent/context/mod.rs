@@ -41,7 +41,8 @@ use context_management_contracts::session_management::session::{
     CreateSessionParams, Message, MessageBlock, MessageId, MessageKind, MessageRevision,
     MessageRole, MessageView, SessionError,
 };
-use cordis_plugin_sdk::{Event, EventRouting, PluginRunContext};
+use cordis_plugin_sdk::sdk::PropertyContextExt;
+use cordis_plugin_sdk::{Event, EventRouting, PluginRunContext, ServiceVisibility};
 use core_contracts::SessionId;
 
 const LOG_TARGET: &str = "codeagent_context";
@@ -118,48 +119,40 @@ impl Inner {
 
     /// 计量服务句柄：缺席时记一次 debug 并返回 `None`，相关分类按 0 记录（不做本地粗估）。
     fn meter(&self) -> Option<Arc<ContextTokenMeterService>> {
-        match self.run.lookup_service::<ContextTokenMeterService>() {
-            Ok(meter) => Some(meter),
-            Err(error) => {
-                // TODO(design): meter provider not implemented——计量服务缺席时相关分类按 0 记录。
-                if !METER_ABSENT_LOGGED.swap(true, Ordering::Relaxed) {
-                    tracing::debug!(
-                        target: LOG_TARGET,
-                        error = ?error,
-                        "context_token_meter_absent"
-                    );
-                }
-                None
-            }
+        // TODO(design): meter provider not implemented——计量服务缺席时相关分类按 0 记录。
+        let meter = self
+            .run
+            .context()
+            .reflect()
+            .get::<ContextTokenMeterService>(ServiceVisibility::Published)
+            .ok()
+            .flatten();
+        if meter.is_none() && !METER_ABSENT_LOGGED.swap(true, Ordering::Relaxed) {
+            tracing::debug!(target: LOG_TARGET, "context_token_meter_absent");
         }
+        meter
     }
 
     /// 工具清单：经 tools 域的目录服务查询；服务缺席记一次 debug 并返回空清单。
     fn tools(&self, session_id: &SessionId) -> ToolsContext {
-        let catalog = match self.run.lookup_service::<ToolCatalogService>() {
-            Ok(catalog) => catalog,
-            Err(error) => {
-                // TODO(design): tool plugin provider not implemented——工具域未挂载时按空清单组装。
-                if !TOOL_CATALOG_ABSENT_LOGGED.swap(true, Ordering::Relaxed) {
-                    tracing::debug!(
-                        target: LOG_TARGET,
-                        session_id = %session_id,
-                        error = ?error,
-                        "tool_catalog_absent"
-                    );
-                }
-                return ToolsContext::default();
+        let catalog = self
+            .run
+            .context()
+            .reflect()
+            .get::<ToolCatalogService>(ServiceVisibility::Published)
+            .ok()
+            .flatten();
+        let Some(catalog) = catalog else {
+            // TODO(design): tool plugin provider not implemented——工具域未挂载时按空清单组装。
+            if !TOOL_CATALOG_ABSENT_LOGGED.swap(true, Ordering::Relaxed) {
+                tracing::debug!(target: LOG_TARGET, "tool_catalog_absent");
             }
+            return ToolsContext::default();
         };
         match catalog.api.list_tools(session_id) {
             Ok(tools) => tools,
             Err(error) => {
-                tracing::warn!(
-                    target: LOG_TARGET,
-                    session_id = %session_id,
-                    error = ?error,
-                    "tool_catalog_unavailable"
-                );
+                tracing::warn!(target: LOG_TARGET, "tool_catalog_unavailable");
                 ToolsContext::default()
             }
         }

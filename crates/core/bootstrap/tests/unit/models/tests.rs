@@ -12,7 +12,7 @@ async fn retiring_managed_app_keeps_business_operations_closed() {
         .spawn(PreparedPlugin::prepare(AppPlugin::new(), other).unwrap())
         .await
         .unwrap();
-    let service = ctx.lookup_service::<AppService>().unwrap();
+    let service = ctx.reflect().get::<AppService>(ServiceVisibility::Published).ok().flatten().unwrap();
     assert!(state.bind_app(service).is_err());
     wrong.dispose().await.unwrap();
 

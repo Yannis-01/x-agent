@@ -2,7 +2,8 @@ use codeagent_tutorial_agent::{
     Agent, AgentPlugin, Interaction, InteractionPlugin, Message, Model, Publish, RemoteModel,
     Session, SkillCatalog, ToolsPlugin, TurnResult, Workspace,
 };
-use cordis_rs::{FiberState, Runtime};
+use cordis_rs::sdk::PropertyContextExt;
+use cordis_rs::{FiberState, Runtime, ServiceVisibility};
 use std::io::{self, Write};
 use tokio::runtime::Handle;
 
@@ -92,11 +93,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (outcome, interaction) = if interactive {
         let plugin = ctx.plugin(InteractionPlugin, ()).await?;
         assert_eq!(plugin.ready().await?.state, FiberState::Active);
-        let mut session = ctx.lookup_service::<Interaction>()?.session();
+        let mut session = ctx.reflect().get::<Interaction>(ServiceVisibility::Published)?.ok_or("interaction service missing")?.session();
         (chat(&mut session, prompt.as_deref()).await, Some(plugin))
     } else {
         (
-            ctx.lookup_service::<Agent>()?
+            ctx.reflect().get::<Agent>(ServiceVisibility::Published)?.ok_or("agent service missing")?
                 .run(task, 8)
                 .await
                 .map(print_turn),

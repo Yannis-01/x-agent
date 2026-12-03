@@ -14,7 +14,7 @@ async fn retirement_stops_jobs_and_waits_for_their_persistent_tail() {
         .spawn(PreparedPlugin::prepare(FileMaintenancePlugin, signal).unwrap())
         .await
         .unwrap();
-    let jobs = ctx.lookup_service::<FileMaintenanceService>().unwrap();
+    let jobs = ctx.reflect().get::<FileMaintenanceService>(ServiceVisibility::Published).ok().flatten().unwrap();
     let (seen_stop, stopped) = oneshot::channel();
     let (commit, committed) = oneshot::channel();
     let completion = jobs
@@ -45,7 +45,7 @@ async fn primary_write_stop_reaches_all_jobs_without_retiring_the_plugin() {
         .spawn(PreparedPlugin::prepare(FileMaintenancePlugin, signal).unwrap())
         .await
         .unwrap();
-    let jobs = ctx.lookup_service::<FileMaintenanceService>().unwrap();
+    let jobs = ctx.reflect().get::<FileMaintenanceService>(ServiceVisibility::Published).ok().flatten().unwrap();
     let start = || {
         jobs.start(|mut stop| {
             tokio::spawn(async move {
@@ -63,7 +63,7 @@ async fn primary_write_stop_reaches_all_jobs_without_retiring_the_plugin() {
     })
     .await
     .unwrap();
-    assert!(ctx.lookup_service::<FileMaintenanceService>().is_ok());
+    assert!(ctx.reflect().get::<FileMaintenanceService>(ServiceVisibility::Published).ok().flatten().is_ok());
     assert!(fiber.dispose().await.unwrap().cleanup_failures.is_empty());
 }
 
@@ -90,7 +90,7 @@ async fn wasi_health_reports_job_failure_in_stop_and_disposal_report() {
         .spawn(cordis_plugin_sdk::PreparedPlugin::prepare(WasiHealthPlugin, config).unwrap())
         .await
         .unwrap();
-    let service = ctx.lookup_service::<WasiHealthService>().unwrap();
+    let service = ctx.reflect().get::<WasiHealthService>(ServiceVisibility::Published).ok().flatten().unwrap();
     assert!(service.stop_and_join().await.is_err());
     let report = fiber.dispose().await.unwrap();
     assert!(matches!(report.cleanup_failures.as_ref(), [failure]
@@ -106,7 +106,7 @@ async fn launch_callback_can_reenter_the_same_public_service() {
         .spawn(PreparedPlugin::prepare(FileMaintenancePlugin, signal).unwrap())
         .await
         .unwrap();
-    let jobs = ctx.lookup_service::<FileMaintenanceService>().unwrap();
+    let jobs = ctx.reflect().get::<FileMaintenanceService>(ServiceVisibility::Published).ok().flatten().unwrap();
     let nested = jobs.clone();
     let completion = jobs
         .start(move |_| {
@@ -129,7 +129,7 @@ async fn a_panicking_launch_callback_does_not_poison_or_leak_the_registry() {
         .spawn(PreparedPlugin::prepare(FileMaintenancePlugin, signal).unwrap())
         .await
         .unwrap();
-    let jobs = ctx.lookup_service::<FileMaintenanceService>().unwrap();
+    let jobs = ctx.reflect().get::<FileMaintenanceService>(ServiceVisibility::Published).ok().flatten().unwrap();
     assert!(
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(
             || jobs.start(|_| panic!("fixture launch failure"))

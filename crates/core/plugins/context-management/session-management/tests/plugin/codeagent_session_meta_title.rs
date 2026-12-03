@@ -53,14 +53,14 @@ impl Mounted {
     fn title(&self) -> Arc<SessionMetaTitleService> {
         self.runtime
             .context()
-            .lookup_service::<SessionMetaTitleService>()
+            .reflect().get::<SessionMetaTitleService>(ServiceVisibility::Published).ok().flatten()
             .unwrap()
     }
 
     fn meta(&self) -> Arc<SessionMetaService> {
         self.runtime
             .context()
-            .lookup_service::<SessionMetaService>()
+            .reflect().get::<SessionMetaService>(ServiceVisibility::Published).ok().flatten()
             .unwrap()
     }
 
@@ -102,7 +102,7 @@ async fn mount_runtime(dir: &Path) -> (Runtime, Vec<FiberHandle>, InMemoryBacken
             .await
             .unwrap(),
     );
-    ctx.lookup_service::<TranscriptService>()
+    ctx.reflect().get::<TranscriptService>(ServiceVisibility::Published).ok().flatten()
         .unwrap()
         .api
         .register_store(Box::new(backend.clone()))
@@ -132,7 +132,7 @@ async fn mount_runtime(dir: &Path) -> (Runtime, Vec<FiberHandle>, InMemoryBacken
 /// 为一个会话登记转录并写入 init 条目，使其元数据事实能按会话路由。
 async fn seed_session(ctx: Context, dir: &Path) -> SessionId {
     let session = SessionId::from("title");
-    let transcript = ctx.lookup_service::<TranscriptService>().unwrap();
+    let transcript = ctx.reflect().get::<TranscriptService>(ServiceVisibility::Published).ok().flatten().unwrap();
     transcript
         .api
         .create_transcripts(&session, dir)
@@ -155,7 +155,7 @@ async fn seed_session(ctx: Context, dir: &Path) -> SessionId {
         )
         .await
         .unwrap();
-    ctx.lookup_service::<SessionMetaService>()
+    ctx.reflect().get::<SessionMetaService>(ServiceVisibility::Published).ok().flatten()
         .unwrap()
         .lifecycle
         .session_opened(&session);

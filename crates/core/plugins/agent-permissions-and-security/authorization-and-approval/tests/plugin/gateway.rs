@@ -13,13 +13,13 @@ async fn state_identity_tracks_the_actual_gateway_and_old_generations_stay_close
         .spawn(PreparedPlugin::prepare(PolicyPlugin::default(), gateway.clone()).unwrap())
         .await
         .unwrap();
-    let old = ctx.lookup_service::<PolicyService>().unwrap();
+    let old = ctx.reflect().get::<PolicyService>(ServiceVisibility::Published).ok().flatten().unwrap();
     let held = gateway.lock().unwrap();
     assert!(old.owns_gateway(&gateway));
     drop(held);
     assert!(!old.owns_gateway(&independent));
     fiber.restart().await.unwrap();
-    let current = ctx.lookup_service::<PolicyService>().unwrap();
+    let current = ctx.reflect().get::<PolicyService>(ServiceVisibility::Published).ok().flatten().unwrap();
     assert!(current.owns_gateway(&gateway));
     assert!(current.lock().is_some());
     assert!(old.lock().is_none());

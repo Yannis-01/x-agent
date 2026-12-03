@@ -12,7 +12,7 @@ async fn mount(ctx: &Context, config: FileSystemConfig) -> (Activation, Arc<File
         .unwrap();
     (
         activation,
-        ctx.lookup_service::<FileSystemService>().unwrap(),
+        ctx.reflect().get::<FileSystemService>(ServiceVisibility::Published).ok().flatten().unwrap(),
     )
 }
 
@@ -42,7 +42,7 @@ async fn a_consumer_can_resolve_and_read_through_the_filesystem_service() {
         read.version
     );
     activation.deactivate().await.unwrap();
-    assert!(ctx.lookup_service::<FileSystemService>().is_err());
+    assert!(ctx.reflect().get::<FileSystemService>(ServiceVisibility::Published).ok().flatten().is_err());
     assert_eq!(
         files.stat(&target, &signal).await.unwrap_err().code,
         FsErrorCode::Unavailable

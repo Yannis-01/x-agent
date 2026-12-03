@@ -48,7 +48,7 @@ impl ContextAttachments {
         let mut static_tokens = match self.static_tokens(meter, session_id, model, sections) {
             Ok(tokens) => tokens,
             Err(error) => {
-                Self::meter_unavailable(session_id, error);
+                Self::meter_unavailable(session_id, Some(&error));
                 return;
             }
         };
@@ -108,7 +108,7 @@ impl ContextAttachments {
             match self.static_tokens(meter, session_id, model, sections) {
                 Ok(tokens) => *static_tokens = tokens,
                 Err(error) => {
-                    Self::meter_unavailable(session_id, error);
+                    Self::meter_unavailable(session_id, Some(&error));
                     break;
                 }
             }

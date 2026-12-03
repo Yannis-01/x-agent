@@ -196,7 +196,7 @@ async fn transform_hook_keeps_polling_after_a_pass_through_subscriber() {
         .unwrap();
     }
     root.plugin(ContextPromptPlugin, ()).await.unwrap();
-    let service = root.lookup_service::<ContextPromptService>().unwrap();
+    let service = root.reflect().get::<ContextPromptService>(ServiceVisibility::Published).ok().flatten().unwrap();
     let _guard = env_lock().await;
     service.api.register_section(section(0, "s")).unwrap();
 
@@ -412,7 +412,7 @@ async fn transform_hook_fails_open_after_an_erroring_subscriber() {
         .unwrap();
     }
     root.plugin(ContextPromptPlugin, ()).await.unwrap();
-    let service = root.lookup_service::<ContextPromptService>().unwrap();
+    let service = root.reflect().get::<ContextPromptService>(ServiceVisibility::Published).ok().flatten().unwrap();
     let _guard = env_lock().await;
     service.api.register_section(section(0, "s")).unwrap();
 

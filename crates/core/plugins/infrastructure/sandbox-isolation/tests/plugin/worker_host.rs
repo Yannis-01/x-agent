@@ -23,7 +23,7 @@ async fn worker_host_publishes_a_live_candidate_factory() {
         .spawn(PreparedPlugin::prepare(WorkerHostPlugin, ()).unwrap())
         .await
         .unwrap();
-    let service = ctx.lookup_service::<WorkerHostService>().unwrap();
+    let service = ctx.reflect().get::<WorkerHostService>(ServiceVisibility::Published).ok().flatten().unwrap();
     let config = config();
     let snapshot = ConfigManager::new().current();
 
@@ -58,7 +58,7 @@ async fn worker_host_publishes_a_live_candidate_factory() {
     .unwrap()
     .unwrap();
     connection.await.unwrap().unwrap();
-    assert!(ctx.lookup_service::<WorkerHostService>().is_err());
+    assert!(ctx.reflect().get::<WorkerHostService>(ServiceVisibility::Published).ok().flatten().is_err());
     let error = service
         .open_candidate(config, Echo, |_| {}, &snapshot, None, async { Ok(()) })
         .err()
@@ -94,7 +94,7 @@ async fn retirement_cancels_outbound_handshake_and_closes_cached_connections() {
         .spawn(PreparedPlugin::prepare(WorkerHostPlugin, ()).unwrap())
         .await
         .unwrap();
-    let service = ctx.lookup_service::<WorkerHostService>().unwrap();
+    let service = ctx.reflect().get::<WorkerHostService>(ServiceVisibility::Published).ok().flatten().unwrap();
     let (client, server) = tokio::io::duplex(32 * 1024);
     let host = LocalWorkerHost::new(config(), Echo, |_| {}).unwrap();
     let serving = tokio::spawn(host.serve(LocalWorkerIo::in_process(server), pending()));
@@ -154,7 +154,7 @@ async fn withdrawing_serve_does_not_report_drain_until_the_original_inbound_io_d
         .spawn(PreparedPlugin::prepare(WorkerHostPlugin, ()).unwrap())
         .await
         .unwrap();
-    let service = ctx.lookup_service::<WorkerHostService>().unwrap();
+    let service = ctx.reflect().get::<WorkerHostService>(ServiceVisibility::Published).ok().flatten().unwrap();
     let snapshot = ConfigManager::new().current();
     let host = service
         .open_candidate(config(), Echo, |_| {}, &snapshot, None, async { Ok(()) })

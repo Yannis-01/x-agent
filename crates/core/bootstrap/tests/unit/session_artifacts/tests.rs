@@ -89,7 +89,7 @@ async fn a_retired_reader_cannot_return_a_download_or_borrow_a_replacement() {
         .spawn(PreparedPlugin::prepare(SessionArtifactPlugin, backend.clone()).unwrap())
         .await
         .unwrap();
-    let retired = context.lookup_service::<SessionArtifactService>().unwrap();
+    let retired = context.reflect().get::<SessionArtifactService>(ServiceVisibility::Published).ok().flatten().unwrap();
     let mut state = ServerState::with_auth_token("fixture-token");
     state.bind_session_artifacts(retired.clone());
     assert!(state.session_artifact_reader().is_some());
@@ -119,7 +119,7 @@ async fn a_retired_reader_cannot_return_a_download_or_borrow_a_replacement() {
     );
     assert_eq!(
         context
-            .lookup_service::<SessionArtifactService>()
+            .reflect().get::<SessionArtifactService>(ServiceVisibility::Published).ok().flatten()
             .unwrap()
             .list_artifacts(SCOPE, None, 1)
             .unwrap()

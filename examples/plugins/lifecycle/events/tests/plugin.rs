@@ -28,7 +28,7 @@ async fn tick_source_preserves_global_only_routing_and_awaits_async_listeners() 
         .await
         .unwrap();
     let local_view = receive.await.unwrap();
-    root.lookup_service::<TickSource>()
+    root.reflect().get::<TickSource>(ServiceVisibility::Published).ok().flatten()
         .unwrap()
         .emit(local_view.context(), 4)
         .await

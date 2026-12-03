@@ -16,7 +16,7 @@ async fn drain_waits_for_a_launch_to_register_and_reap_its_worker() {
         .spawn(PreparedPlugin::prepare(ExecutorPlugin, ()).unwrap())
         .await
         .unwrap();
-    let service = ctx.lookup_service::<ExecutorService>().unwrap();
+    let service = ctx.reflect().get::<ExecutorService>(ServiceVisibility::Published).ok().flatten().unwrap();
     let lease = service.begin_launch().unwrap();
     let (stop, requested) = oneshot::channel();
     let stop = Arc::new(StopSignal::new(stop));

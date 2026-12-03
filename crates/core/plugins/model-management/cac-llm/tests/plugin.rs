@@ -117,7 +117,7 @@ async fn catalog_keeps_provider_identity_for_same_model_id() {
         )
         .await
         .unwrap();
-    let catalog = context.lookup_service::<ModelCatalogService>().unwrap();
+    let catalog = context.reflect().get::<ModelCatalogService>(ServiceVisibility::Published).ok().flatten().unwrap();
     assert_eq!(catalog.default_model(), &model_ref("first"));
     assert_eq!(catalog.providers().len(), 2);
     assert!(catalog.resolve(&model_ref("unknown")).is_none());
@@ -149,7 +149,7 @@ async fn catalog_keeps_provider_identity_for_same_model_id() {
     assert_eq!(second_calls.load(Ordering::Relaxed), 2);
     let mut prepared = catalog.prepare_call(&model_ref("second")).unwrap();
     fiber.dispose().await.unwrap();
-    assert!(context.lookup_service::<ModelCatalogService>().is_err());
+    assert!(context.reflect().get::<ModelCatalogService>(ServiceVisibility::Published).ok().flatten().is_err());
     assert!(catalog.resolve(&model_ref("second")).is_none());
     let retired = prepared.complete(request(), invocation).await.unwrap_err();
     assert_eq!(retired.category, ErrorCategory::Unavailable);

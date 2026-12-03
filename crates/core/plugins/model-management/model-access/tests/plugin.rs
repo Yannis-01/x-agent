@@ -97,7 +97,7 @@ async fn model_service_preserves_ports_and_usage_and_rejects_stale_dispatch() {
         )
         .await
         .unwrap();
-    let mounted = context.lookup_service::<ModelProviderService>().unwrap();
+    let mounted = context.reflect().get::<ModelProviderService>(ServiceVisibility::Published).ok().flatten().unwrap();
     let original = mounted.as_ref().clone();
     let invocation = CallContext::new(
         "request".into(),
@@ -159,7 +159,7 @@ async fn model_service_preserves_ports_and_usage_and_rejects_stale_dispatch() {
     );
     assert_eq!(calls.load(Ordering::Relaxed), 2);
 
-    let replacement = context.lookup_service::<ModelProviderService>().unwrap();
+    let replacement = context.reflect().get::<ModelProviderService>(ServiceVisibility::Published).ok().flatten().unwrap();
     assert!(replacement.complete(call(64), invocation).await.is_ok());
     assert_eq!(calls.load(Ordering::Relaxed), 3);
     fiber.dispose().await.unwrap();

@@ -155,7 +155,7 @@ async fn mount(response: Response) -> Mounted {
         .spawn(PreparedPlugin::prepare(CacLlmPlugin, model.clone()).unwrap())
         .await
         .unwrap();
-    let models = context.lookup_service::<LlmRuntime>().unwrap();
+    let models = context.reflect().get::<LlmRuntime>(ServiceVisibility::Published).ok().flatten().unwrap();
     let calls = Arc::new(AtomicUsize::new(0));
     let adapter: Arc<dyn ModelAdapter> = Arc::new(Fixture {
         response,

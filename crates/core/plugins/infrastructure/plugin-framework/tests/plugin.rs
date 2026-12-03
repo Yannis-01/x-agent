@@ -11,7 +11,7 @@ async fn a_published_runtime_scope_stops_observation_when_its_generation_is_reti
         .activate(&ctx, PluginFrameworkPlugin, observer)
         .await
         .unwrap();
-    let service = ctx.lookup_service::<PluginFrameworkService>().unwrap();
+    let service = ctx.reflect().get::<PluginFrameworkService>(ServiceVisibility::Published).ok().flatten().unwrap();
     assert_eq!(service.snapshot().unwrap().active_fibers, 0);
     assert!(
         activation
@@ -22,5 +22,5 @@ async fn a_published_runtime_scope_stops_observation_when_its_generation_is_reti
             .is_empty()
     );
     assert!(service.snapshot().is_none());
-    assert!(ctx.lookup_service::<PluginFrameworkService>().is_err());
+    assert!(ctx.reflect().get::<PluginFrameworkService>(ServiceVisibility::Published).ok().flatten().is_err());
 }

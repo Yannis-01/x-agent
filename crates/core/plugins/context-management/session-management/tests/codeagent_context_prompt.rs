@@ -165,7 +165,7 @@ async fn mounted_prompt(
     .await
     .unwrap();
     root.plugin(ContextPromptPlugin, ()).await.unwrap();
-    let service = root.lookup_service::<ContextPromptService>().unwrap();
+    let service = root.reflect().get::<ContextPromptService>(ServiceVisibility::Published).ok().flatten().unwrap();
     (runtime, service)
 }
 

@@ -28,7 +28,8 @@ use context_management_contracts::session_management::service::session::SessionS
 use context_management_contracts::session_management::session::{
     AppendMessageError, Message, MessageBlock, MessageId, MessageKind, MessageRole, SessionError,
 };
-use cordis_plugin_sdk::PluginRunContext;
+use cordis_plugin_sdk::sdk::PropertyContextExt;
+use cordis_plugin_sdk::{PluginRunContext, ServiceVisibility};
 use core_contracts::SessionId;
 use serde_json::json;
 
@@ -492,13 +493,27 @@ impl ContextAttachments {
     }
 
     /// token 服务缺席或计量失败：静态段限流跳过，本次收集的静态段全部保留。
-    fn meter_unavailable(session_id: &SessionId, error: impl Debug) {
-        tracing::warn!(
-            target: LOG_TARGET,
-            session_id = %session_id,
-            error = ?error,
-            "attachment_meter_unavailable"
-        );
+    fn meter_unavailable(session_id: &SessionId, error: Option<&MeterError>) {
+        match error {
+            Some(MeterError::AlreadyRegistered) => tracing::warn!(
+                target: LOG_TARGET,
+                session_id = %session_id,
+                meter_reason = "already_registered",
+                "attachment_meter_unavailable"
+            ),
+            Some(MeterError::EstimateFailed(_)) => tracing::warn!(
+                target: LOG_TARGET,
+                session_id = %session_id,
+                meter_reason = "estimate_failed",
+                "attachment_meter_unavailable"
+            ),
+            None => tracing::warn!(
+                target: LOG_TARGET,
+                session_id = %session_id,
+                meter_reason = "service_absent",
+                "attachment_meter_unavailable"
+            ),
+        }
     }
 
     /// 解析 token 服务并查询当前会话的上下文窗口，返回 `(窗口大小, 已解析的服务)`。
@@ -510,12 +525,16 @@ impl ContextAttachments {
         session_id: &SessionId,
         model: &ModelId,
     ) -> (Option<u64>, Option<Arc<ContextTokenMeterService>>) {
-        let meter = match self.run.lookup_service::<ContextTokenMeterService>() {
-            Ok(meter) => meter,
-            Err(error) => {
-                Self::meter_unavailable(session_id, error);
-                return (None, None);
-            }
+        let Some(meter) = self
+            .run
+            .context()
+            .reflect()
+            .get::<ContextTokenMeterService>(ServiceVisibility::Published)
+            .ok()
+            .flatten()
+        else {
+            Self::meter_unavailable(session_id, None);
+            return (None, None);
         };
         match meter
             .api
@@ -662,7 +681,13 @@ impl ContextAttachmentsApi for ContextAttachments {
     /// 组装请求级静态附件段：每次请求重新求值，不写会话消息。
     fn static_attachments(&self, context: &AttachmentContext) -> Vec<Attachment> {
         let mut sections = self.static_sections(context);
-        let meter = self.run.lookup_service::<ContextTokenMeterService>().ok();
+        let meter = self
+            .run
+            .context()
+            .reflect()
+            .get::<ContextTokenMeterService>(ServiceVisibility::Published)
+            .ok()
+            .flatten();
         let context_window = (context.context_window > 0).then_some(context.context_window);
         self.limit_static_sections(
             meter.as_deref(),

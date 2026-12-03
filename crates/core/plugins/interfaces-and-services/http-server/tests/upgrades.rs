@@ -86,7 +86,7 @@ async fn check_upgrade(shutdown: Shutdown) {
         .await
         .unwrap();
     server.ready().await.unwrap();
-    let http = ctx.lookup_service::<HttpServerService>().unwrap();
+    let http = ctx.reflect().get::<HttpServerService>(ServiceVisibility::Published).ok().flatten().unwrap();
     let addr = http.0.local_addr().unwrap();
     let (registrar, mount) = http.0.registrar().unwrap();
     let started = Arc::new(Notify::new());

@@ -81,7 +81,7 @@ async fn manual_choice_and_personal_default_keep_separate_lifetimes() {
         )
         .await
         .unwrap();
-    let selector = context.lookup_service::<ModelSelector>().unwrap();
+    let selector = context.reflect().get::<ModelSelector>(ServiceVisibility::Published).ok().flatten().unwrap();
     assert_eq!(selector.default_preference(OWNER).unwrap(), None);
     create_session(&store, "before", &selector.initial_model(OWNER).unwrap());
     create_session(&store, "switched", &selector.initial_model(OWNER).unwrap());
@@ -138,7 +138,7 @@ async fn manual_choice_and_personal_default_keep_separate_lifetimes() {
         )
         .await
         .unwrap();
-    let selector = context.lookup_service::<ModelSelector>().unwrap();
+    let selector = context.reflect().get::<ModelSelector>(ServiceVisibility::Published).ok().flatten().unwrap();
     assert_eq!(
         selector.default_preference(OWNER).unwrap(),
         Some(alternative.clone())
@@ -217,7 +217,7 @@ async fn write_validating_during_retirement_cannot_overwrite_the_next_generation
         )
         .await
         .unwrap();
-    let old_selector = context.lookup_service::<ModelSelector>().unwrap();
+    let old_selector = context.reflect().get::<ModelSelector>(ServiceVisibility::Published).ok().flatten().unwrap();
     let pending = tokio::task::spawn_blocking(move || {
         old_selector.select_for_session("session", OWNER, &stale)
     });
@@ -240,7 +240,7 @@ async fn write_validating_during_retirement_cannot_overwrite_the_next_generation
         )
         .await
         .unwrap();
-    let selector = context.lookup_service::<ModelSelector>().unwrap();
+    let selector = context.reflect().get::<ModelSelector>(ServiceVisibility::Published).ok().flatten().unwrap();
     selector
         .select_for_session("session", OWNER, &next)
         .unwrap();

@@ -210,7 +210,7 @@ async fn mounted_with(
     root.plugin(support::FakeSessionPlugin, fake).await.unwrap();
     root.plugin(FakePromptPlugin, prompt).await.unwrap();
     root.plugin(ContextPlugin, ()).await.unwrap();
-    let context = root.lookup_service::<ContextService>().unwrap();
+    let context = root.reflect().get::<ContextService>(ServiceVisibility::Published).ok().flatten().unwrap();
     (runtime, root, context)
 }
 

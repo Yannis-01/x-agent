@@ -24,18 +24,20 @@ impl ContextAttachments {
 
     /// 解析 token 服务：缺席时记一条 debug（自留项按"无数据"处理，不伪造用量）。
     fn meter(&self, session_id: &SessionId) -> Option<Arc<ContextTokenMeterService>> {
-        match self.run.lookup_service::<ContextTokenMeterService>() {
-            Ok(meter) => Some(meter),
-            Err(error) => {
+        self.run
+            .context()
+            .reflect()
+            .get::<ContextTokenMeterService>(ServiceVisibility::Published)
+            .ok()
+            .flatten()
+            .or_else(|| {
                 tracing::debug!(
                     target: LOG_TARGET,
                     session_id = %session_id,
-                    error = ?error,
                     "attachment_self_retained_meter_absent"
                 );
                 None
-            }
-        }
+            })
     }
 
     /// 跨日通知（设计 §1597 `date_change`）：按会话记录最近一次已发布的本地日期，

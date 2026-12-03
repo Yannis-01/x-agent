@@ -19,7 +19,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let runtime = Runtime::new(Handle::current());
     let context = runtime.context();
     let fiber = context.plugin(GreetToolPlugin, config).await?;
-    let catalog = context.lookup_service::<ToolCatalog>()?;
+    let catalog = context.reflect().get::<ToolCatalog>(ServiceVisibility::Published).ok().flatten()?;
     let input = serde_json::json!({"name": name}).to_string();
     let result = catalog.invoke("greet", input);
     fiber.dispose().await?;

@@ -19,7 +19,7 @@ async fn device_identity_requires_real_storage_and_retires_previously_published_
         .activate(&ctx, DeviceCredentialsPlugin, lock)
         .await
         .unwrap();
-    let service = ctx.lookup_service::<DeviceCredentials>().unwrap();
+    let service = ctx.reflect().get::<DeviceCredentials>(ServiceVisibility::Published).ok().flatten().unwrap();
     service
         .register_device("fixture-device", "fixture-owner", "fixture-keychain")
         .unwrap();
@@ -29,6 +29,6 @@ async fn device_identity_requires_real_storage_and_retires_previously_published_
             .register_device("later-device", "fixture-owner", "fixture-keychain")
             .is_err()
     );
-    assert!(ctx.lookup_service::<DeviceCredentials>().is_err());
+    assert!(ctx.reflect().get::<DeviceCredentials>(ServiceVisibility::Published).ok().flatten().is_err());
     store.dispose().await.unwrap();
 }

@@ -154,7 +154,7 @@ async fn session_start_clears_normal_and_volatile_caches() {
 async fn session_closed_event_drops_the_prompt_cache() {
     let (_runtime, root) = support::runtime();
     root.plugin(ContextPromptPlugin, ()).await.unwrap();
-    let service = root.lookup_service::<ContextPromptService>().unwrap();
+    let service = root.reflect().get::<ContextPromptService>(ServiceVisibility::Published).ok().flatten().unwrap();
     let _guard = env_lock().await;
     let counter = Arc::new(AtomicUsize::new(0));
     service
@@ -193,7 +193,7 @@ async fn session_closed_event_drops_the_prompt_cache() {
 async fn lifecycle_events_reset_and_advance_the_session_cache() {
     let (_runtime, root) = support::runtime();
     root.plugin(ContextPromptPlugin, ()).await.unwrap();
-    let service = root.lookup_service::<ContextPromptService>().unwrap();
+    let service = root.reflect().get::<ContextPromptService>(ServiceVisibility::Published).ok().flatten().unwrap();
     let _guard = env_lock().await;
     let normal = Arc::new(AtomicUsize::new(0));
     let volatile = Arc::new(AtomicUsize::new(0));

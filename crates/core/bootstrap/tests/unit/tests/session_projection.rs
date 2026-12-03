@@ -112,7 +112,7 @@ async fn native_projection_enforces_identity_and_does_not_fall_back_after_dispos
         .unwrap();
     state.bind_session_projection(
         context
-            .lookup_service::<SessionProjectionService>()
+            .reflect().get::<SessionProjectionService>(ServiceVisibility::Published).ok().flatten()
             .unwrap(),
     );
     let app = router(state);

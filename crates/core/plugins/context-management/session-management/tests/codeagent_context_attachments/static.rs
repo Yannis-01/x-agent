@@ -243,7 +243,7 @@ async fn session_restored_event_does_not_write_static_sections() {
         .await
         .unwrap();
     root.plugin(ContextAttachmentsPlugin, ()).await.unwrap();
-    let service = root.lookup_service::<ContextAttachmentsService>().unwrap();
+    let service = root.reflect().get::<ContextAttachmentsService>(ServiceVisibility::Published).ok().flatten().unwrap();
     service
         .api
         .register_static_section("files", static_section("static"))

@@ -8,7 +8,7 @@ use tokio::runtime::Handle;
 async fn storage_plugin_publishes_the_prepared_store_and_withdraws_it_on_dispose() {
     let runtime = Runtime::new(Handle::current());
     let context = runtime.context();
-    assert!(context.lookup_service::<SqliteStore>().is_err());
+    assert!(context.reflect().get::<SqliteStore>(ServiceVisibility::Published).ok().flatten().is_err());
 
     let store = SqliteStore::open_in_memory().unwrap();
     let original = store.clone();
@@ -17,7 +17,7 @@ async fn storage_plugin_publishes_the_prepared_store_and_withdraws_it_on_dispose
         .await
         .unwrap();
 
-    let service = context.lookup_service::<SqliteStore>().unwrap();
+    let service = context.reflect().get::<SqliteStore>(ServiceVisibility::Published).ok().flatten().unwrap();
     let now = "2026-11-24T00:00:00Z";
     service.create_workspace("w", "u", "w", "p", now).unwrap();
     original
@@ -25,7 +25,7 @@ async fn storage_plugin_publishes_the_prepared_store_and_withdraws_it_on_dispose
         .unwrap();
 
     fiber.dispose().await.unwrap();
-    assert!(context.lookup_service::<SqliteStore>().is_err());
+    assert!(context.reflect().get::<SqliteStore>(ServiceVisibility::Published).ok().flatten().is_err());
 }
 
 #[tokio::test]
@@ -42,9 +42,9 @@ async fn cached_storage_ports_reject_new_work_after_retirement() {
         .spawn(PreparedPlugin::prepare(SqliteStoragePlugin, store).unwrap())
         .await
         .unwrap();
-    let maintenance = context.lookup_service::<MaintenanceStoreService>().unwrap();
+    let maintenance = context.reflect().get::<MaintenanceStoreService>(ServiceVisibility::Published).ok().flatten().unwrap();
     let credentials = context
-        .lookup_service::<DeviceCredentialStoreService>()
+        .reflect().get::<DeviceCredentialStoreService>(ServiceVisibility::Published).ok().flatten()
         .unwrap();
     assert_eq!(
         maintenance.operator_maintenance_state().unwrap().phase,
@@ -85,7 +85,7 @@ async fn maintenance_port_preserves_idempotency_conflicts() {
         )
         .await
         .unwrap();
-    let maintenance = ctx.lookup_service::<MaintenanceStoreService>().unwrap();
+    let maintenance = ctx.reflect().get::<MaintenanceStoreService>(ServiceVisibility::Published).ok().flatten().unwrap();
     let digest = "0".repeat(64);
     let command = OperatorMaintenanceCommand {
         request_id: "first",

@@ -9,13 +9,13 @@ use tokio::runtime::Handle;
 async fn catalog_lists_canonical_text_operations_and_strict_input_shape() {
     let runtime = Runtime::new(Handle::current());
     let context = runtime.context();
-    assert!(context.lookup_service::<TextToolCatalog>().is_err());
+    assert!(context.reflect().get::<TextToolCatalog>(ServiceVisibility::Published).ok().flatten().is_err());
     let fiber = context
         .spawn(PreparedPlugin::prepare(TextToolCatalogPlugin, ()).unwrap())
         .await
         .unwrap();
 
-    let catalog = context.lookup_service::<TextToolCatalog>().unwrap();
+    let catalog = context.reflect().get::<TextToolCatalog>(ServiceVisibility::Published).ok().flatten().unwrap();
     let names = TEXT_OPERATIONS.map(|operation| catalog.definition(operation).name);
     assert_eq!(names, ["uppercase", "count_characters", "save_artifact"]);
     assert_eq!(
@@ -30,5 +30,5 @@ async fn catalog_lists_canonical_text_operations_and_strict_input_shape() {
     assert_eq!(catalog.input_schema()["additionalProperties"], false);
 
     fiber.dispose().await.unwrap();
-    assert!(context.lookup_service::<TextToolCatalog>().is_err());
+    assert!(context.reflect().get::<TextToolCatalog>(ServiceVisibility::Published).ok().flatten().is_err());
 }

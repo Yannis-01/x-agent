@@ -170,7 +170,7 @@ async fn mount_all(
             .await
             .unwrap(),
     );
-    ctx.lookup_service::<TranscriptService>()
+    ctx.reflect().get::<TranscriptService>(ServiceVisibility::Published).ok().flatten()
         .unwrap()
         .api
         .register_store(Box::new(support::InMemoryBackend::new()))
@@ -219,11 +219,11 @@ async fn created_sessions_reach_session_meta_through_the_create_waterfall() {
     let (runtime, fibers, seen) = mount_all(dir.path(), support::test_config(dir.path())).await;
     let service = runtime
         .context()
-        .lookup_service::<SessionService>()
+        .reflect().get::<SessionService>(ServiceVisibility::Published).ok().flatten()
         .unwrap();
     let meta = runtime
         .context()
-        .lookup_service::<SessionMetaService>()
+        .reflect().get::<SessionMetaService>(ServiceVisibility::Published).ok().flatten()
         .unwrap();
     let sid = service
         .api
@@ -252,15 +252,15 @@ async fn restored_sessions_trigger_the_resume_event_and_change_pre_can_modify() 
     let dir = tempfile::tempdir().unwrap();
     let (runtime, mut fibers, seen) = mount_all(dir.path(), support::test_config(dir.path())).await;
     let ctx = runtime.context();
-    let meta = ctx.lookup_service::<SessionMetaService>().unwrap();
+    let meta = ctx.reflect().get::<SessionMetaService>(ServiceVisibility::Published).ok().flatten().unwrap();
     let sid = SessionId::from("restored");
-    ctx.lookup_service::<TranscriptService>()
+    ctx.reflect().get::<TranscriptService>(ServiceVisibility::Published).ok().flatten()
         .unwrap()
         .api
         .create_transcripts(&sid, dir.path())
         .await
         .unwrap();
-    ctx.lookup_service::<TranscriptService>()
+    ctx.reflect().get::<TranscriptService>(ServiceVisibility::Published).ok().flatten()
         .unwrap()
         .api
         .append_entry(
@@ -280,7 +280,7 @@ async fn restored_sessions_trigger_the_resume_event_and_change_pre_can_modify() 
         .unwrap();
     // 模拟上一个进程写入的事实：本进程还没打开该会话，门闩不允许经 API 写入，
     // 这里直接追加 `MetadataChanged` 事件。
-    ctx.lookup_service::<TranscriptService>()
+    ctx.reflect().get::<TranscriptService>(ServiceVisibility::Published).ok().flatten()
         .unwrap()
         .api
         .append_entry(
@@ -307,7 +307,7 @@ async fn restored_sessions_trigger_the_resume_event_and_change_pre_can_modify() 
             .await
             .unwrap(),
     );
-    ctx.lookup_service::<SessionService>()
+    ctx.reflect().get::<SessionService>(ServiceVisibility::Published).ok().flatten()
         .unwrap()
         .api
         .open_session(&sid, None)
@@ -353,7 +353,7 @@ async fn activity_events_drive_leases_through_cordis() {
     let (runtime, fibers, _) = mount_all(dir.path(), support::test_config(dir.path())).await;
     let service = runtime
         .context()
-        .lookup_service::<SessionService>()
+        .reflect().get::<SessionService>(ServiceVisibility::Published).ok().flatten()
         .unwrap();
     let sid = service
         .api
@@ -393,7 +393,7 @@ async fn idle_sweeper_reclaims_idle_sessions() {
     let (runtime, fibers, _) = mount_all(dir.path(), config).await;
     let service = runtime
         .context()
-        .lookup_service::<SessionService>()
+        .reflect().get::<SessionService>(ServiceVisibility::Published).ok().flatten()
         .unwrap();
     let sid = service
         .api
