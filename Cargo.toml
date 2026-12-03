@@ -62,6 +62,7 @@ members = [
     "crates/core/plugins/tools-and-extensions/command-management",
     "crates/core/plugins/tools-and-extensions/slash-command",
     "crates/core/plugins/tools-and-extensions/skill-tool",
+    "crates/core/plugins/tools-and-extensions/extension-context",
     "crates/core/bootstrap",
 ]
 

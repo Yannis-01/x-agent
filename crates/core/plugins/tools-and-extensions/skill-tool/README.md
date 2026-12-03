@@ -62,8 +62,13 @@ runtime.register(&scope, definition, ToolRegistrationOptions::new(owner, source)
 ```rust
 let authority = ToolAuthority::new();          // 宿主持有的权限签发者
 let config = SkillToolConfig::from_authority(&authority);
-runtime.mount_service(SkillToolPlugin, config).await?;
+let root = runtime.context();
+root.plugin(SkillToolPlugin, config).await?;
 ```
+
+`ToolAuthority` 是进程级的信任签发者，由组合根创建并长期持有；运行时本身
+用 `ToolRuntimeService::new(authority.verifier(), backend)` 构造，两者必须来自
+同一个 `authority`，否则工具注册到的 scope 不会被运行时接受。
 
 ## 尚未实现
 

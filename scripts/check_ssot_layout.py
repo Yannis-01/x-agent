@@ -9,7 +9,7 @@ MODEL_DESIGN_ADDITIONS={"cac_llm","model_custom","model_selection"}
 # The storage infrastructure design adds its own L2 crate.
 STORAGE_DESIGN_ADDITIONS={"storage"}
 # The agent-extension design adds the skill, command and slash-command L2 crates.
-EXTENSION_DESIGN_ADDITIONS={"skill_management","command_management","slash_command","skill_tool","local_subprocess_executor"}
+EXTENSION_DESIGN_ADDITIONS={"skill_management","command_management","slash_command","skill_tool","extension_context","local_subprocess_executor"}
 ALL_DESIGN_ADDITIONS=MODEL_DESIGN_ADDITIONS|STORAGE_DESIGN_ADDITIONS|EXTENSION_DESIGN_ADDITIONS
 def check_layout(root, members=None):
     root=root.resolve();data=json.loads((root/"contracts/core-plugins.json").read_text(encoding="utf-8"));problems=[]

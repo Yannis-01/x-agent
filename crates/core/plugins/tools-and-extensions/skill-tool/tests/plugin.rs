@@ -13,10 +13,9 @@ use std::sync::{
 };
 use tool_execution_contracts::{
     ScopeKey, ToolAccessPolicy, ToolAuthority, ToolCall, ToolCallContext, ToolCatalog,
-    ToolDefinition, ToolExecutionMode, ToolGateway, ToolInfo, ToolName, ToolOutputDescriptor,
-    ToolPreparedCall, ToolPreparationFuture, ToolRawOutput, ToolRegistration,
-    ToolRegistrationOptions, ToolResult, ToolRuntimeError, ToolRuntimeFuture,
-    ToolRuntimeService, ToolSchemaQuery, ToolSchemaSnapshot,
+    ToolDefinition, ToolExecutionMode, ToolGateway, ToolInfo, ToolName, ToolPreparationFuture,
+    ToolPreparedCall, ToolRawOutput, ToolRegistration, ToolRegistrationOptions, ToolRuntimeError,
+    ToolRuntimeFuture, ToolRuntimeService, ToolSchemaQuery, ToolSchemaSnapshot,
 };
 
 /// 记录注册调用的最小后端。
@@ -50,10 +49,7 @@ impl ToolCatalog for RecordingBackend {
         Ok(true)
     }
 
-    fn schemas(
-        &self,
-        _query: &ToolSchemaQuery,
-    ) -> Result<ToolSchemaSnapshot, ToolRuntimeError> {
+    fn schemas(&self, _query: &ToolSchemaQuery) -> Result<ToolSchemaSnapshot, ToolRuntimeError> {
         unimplemented!("not exercised by the registration tests")
     }
 
@@ -213,10 +209,16 @@ fn registers_a_read_only_skill_tool_named_skill() {
     // The tool is registered on the host-issued root scope, not one the plugin made up.
     assert_eq!(scope, &authority.root_scope());
     assert_eq!(name, SKILL_TOOL_NAME);
-    assert_eq!(definition.effect(), tool_execution_contracts::ToolEffect::ReadOnly);
+    assert_eq!(
+        definition.effect(),
+        tool_execution_contracts::ToolEffect::ReadOnly
+    );
     assert_eq!(definition.aliases, Vec::<ToolName>::new());
     assert_eq!(definition.input_schema["type"], "object");
-    assert_eq!(definition.input_schema["required"], serde_json::json!(["name"]));
+    assert_eq!(
+        definition.input_schema["required"],
+        serde_json::json!(["name"])
+    );
     assert!(definition.description.contains("no skills or commands"));
 }
 
@@ -241,7 +243,8 @@ fn the_description_lists_available_assets() {
         )
         .unwrap(),
     );
-    let commands = CommandCatalogService::new(codeagent_plugin_command_management::CommandCatalog::new());
+    let commands =
+        CommandCatalogService::new(codeagent_plugin_command_management::CommandCatalog::new());
     let config = codeagent_plugin_skill_tool::SkillToolConfig::from_authority(&authority);
     codeagent_plugin_skill_tool::register(
         &runtime,
@@ -253,7 +256,11 @@ fn the_description_lists_available_assets() {
     )
     .unwrap();
     let regs = backend.registrations.lock().unwrap();
-    assert!(regs[0].2.description.contains("- review: Review a change"), "{}", regs[0].2.description);
+    assert!(
+        regs[0].2.description.contains("- review: Review a change"),
+        "{}",
+        regs[0].2.description
+    );
 }
 
 #[test]
@@ -267,6 +274,10 @@ fn the_output_descriptor_turns_raw_output_into_a_text_result() {
         tool,
     )
     .unwrap();
+    assert_eq!(
+        definition.schema().name,
+        ToolName::new(SKILL_TOOL_NAME).unwrap()
+    );
     let descriptor = codeagent_plugin_skill_tool::output_descriptor();
     let raw = ToolRawOutput::new(serde_json::json!({ "content": "hello" }));
     let result = descriptor(&raw).unwrap();

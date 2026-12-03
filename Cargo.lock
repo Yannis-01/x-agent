@@ -929,6 +929,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "codeagent-plugin-extension-context"
+version = "0.1.0"
+dependencies = [
+ "codeagent-plugin-command-management",
+ "codeagent-plugin-session-management",
+ "codeagent-plugin-skill-management",
+ "context-management-contracts 0.1.0",
+ "cordis-plugin-sdk",
+ "core-contracts",
+ "core-plugin-catalog",
+ "skill-command-contracts",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "codeagent-plugin-extension-management"
 version = "0.1.0"
 dependencies = [

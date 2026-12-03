@@ -73,6 +73,13 @@ pub const BUILTIN_PLUGINS: &[LogicalPluginDescriptor] = &[
         delivered: true,
     },
     LogicalPluginDescriptor {
+        plugin_id: "extension_context",
+        domain: "tools-and-extensions",
+        directory: "crates/core/plugins/tools-and-extensions/extension-context",
+        crate_name: Some("codeagent_plugin_extension_context"),
+        delivered: true,
+    },
+    LogicalPluginDescriptor {
         plugin_id: "extension_management",
         domain: "tools-and-extensions",
         directory: "crates/core/plugins/tools-and-extensions/extension-management",

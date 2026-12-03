@@ -49,7 +49,7 @@ Cordis 运行时不在本仓：`cordis-rs`、`cordis-plugin-sdk`、`cordis-loade
 
 ## L2 与实现
 
-固定设计基线包含 40 个逻辑位置（已额外交付 `http_server`、`storage` 与 `local_subprocess_executor`）包括 33 个平台位置与 7 个企业位置。目前 33 个位置有可运行 MVP，7 个按 SSOT 4.4 仅预留 ID/端口，不创建空实现目录。
+固定设计基线包含 41 个逻辑位置（已额外交付 `http_server`、`storage` 与 `local_subprocess_executor`）包括 34 个平台位置与 7 个企业位置。目前 34 个位置有可运行 MVP，7 个按 SSOT 4.4 仅预留 ID/端口，不创建空实现目录。
 产品 CLI 使用 `crates/common/cmdline-host` 和 `crates/common/cli-framework` 两个独立的 L0 插件。它们从各自的 `src/plugin.rs` 导出 Cordis 适配，复用 `crates/core/contracts/cmdline-contracts` 中的公共接口。CodeAgent 的版本和帮助由独立 L2 插件 `cli_flag_commands` 提供。
 
 | L1 | plugin_id | 唯一实现 crate | 当前范围 |
@@ -67,6 +67,7 @@ Cordis 运行时不在本仓：`cordis-rs`、`cordis-plugin-sdk`、`cordis-loade
 | `tools-and-extensions` | `command_management` | `codeagent-plugin-command-management` | MVP，发现 `.md` 命令资产，子目录映射为 `:` 命名空间并注册 `/<name>` |
 | `tools-and-extensions` | `slash_command` | `codeagent-plugin-slash-command` | MVP，斜杠命令注册表抽象层，不硬编码命令 |
 | `tools-and-extensions` | `skill_tool` | `codeagent-plugin-skill-tool` | MVP，向 Tool Runtime 注册共享的 `Skill` 工具（技能与命令按名加载）；command 与 skill 同名时 command 优先 |
+| `tools-and-extensions` | `extension_context` | `codeagent-plugin-extension-context` | MVP，把可用的技能与命令目录注入系统提示词；易失段落，每 Turn 重算 |
 | `tools-and-extensions` | `extension_management` | `codeagent-plugin-extension-management` | MVP |
 | `tools-and-extensions` | `ecosystem_compatibility` | `—` | 仅预留契约 |
 | `execution-and-scheduling` | `task_management` | `—` | 仅预留契约 |

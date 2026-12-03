@@ -14,5 +14,6 @@ pub use skill_tool::{SKILL_TOOL_NAME, SkillTool, Sources};
 mod descriptor;
 pub use descriptor::{DESCRIPTOR, PLUGIN_ID};
 pub use plugin::{
-    Activation, Factory, SkillToolConfig, SkillToolPlugin, build_definition, output_descriptor, register,
+    Activation, Factory, SkillToolConfig, SkillToolPlugin, build_definition, output_descriptor,
+    register,
 };

@@ -1,0 +1,25 @@
+[package]
+name = "codeagent-plugin-extension-context"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Injects the available skills and prompt commands into the system prompt"
+
+[package.metadata.codeagent]
+domain = "tools-and-extensions"
+plugin_id = "extension_context"
+logical_plugins = ["extension_context"]
+
+[dependencies]
+context-management-contracts = { workspace = true }
+core-contracts = { workspace = true }
+cordis-plugin-sdk = { workspace = true }
+skill-command-contracts = { workspace = true }
+core-plugin-catalog = { path = "../../../contracts/core-plugin-catalog" }
+
+[dev-dependencies]
+codeagent-plugin-session-management = { path = "../../context-management/session-management" }
+codeagent-plugin-command-management = { path = "../command-management" }
+codeagent-plugin-skill-management = { path = "../skill-management" }
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt"] }
