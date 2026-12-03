@@ -878,20 +878,15 @@ fn prepare_update(args: Vec<OsString>) -> u8 {
 }
 
 fn command_version<'a>(args: &[OsString], version: Option<&'a str>) -> Option<&'a str> {
+    let version = version?;
     let first = args.first()?;
     // The command framework parses text. Keep the raw serve entry for non-UTF-8 paths.
-    if first == "serve" && args.iter().any(|arg| arg.to_str().is_none()) {
+    if is_legacy_startup(first)
+        || (first == "serve" && args.iter().any(|arg| arg.to_str().is_none()))
+    {
         return None;
     }
-    if !is_legacy_startup(first) {
-        return version.or_else(|| {
-            let first = first.to_str()?;
-            (matches!(first, "auth" | "platform-login" | "--output-format")
-                || first.starts_with("--output-format="))
-            .then_some(crate::PRODUCT_VERSION)
-        });
-    }
-    None
+    Some(version)
 }
 
 fn is_legacy_startup(first: &std::ffi::OsStr) -> bool {

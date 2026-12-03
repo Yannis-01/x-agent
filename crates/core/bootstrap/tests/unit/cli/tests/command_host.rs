@@ -67,23 +67,18 @@ fn ut_prepare_update_task_skips_async_runner() {
     assert_eq!(code, ExitCode::from(2));
 }
 
-/// UT for the legacy executable's exit codes.
+/// UT for command and service entry exit codes.
 /// # Brief
-/// Preserve command errors with a leading output flag and the service error code for serve.
+/// Keep command runner errors distinct from service runner errors.
 #[test]
-fn ut_legacy_entry_preserves_command_and_service_error_codes() {
-    for (args, expected) in [
-        (&["auth", "status"][..], 2),
-        (
-            &["--output-format", "json", "platform-login", "status"][..],
-            2,
-        ),
-        (&["--output-format=json", "auth", "status"][..], 2),
-        (&["serve"][..], 1),
+fn ut_command_and_service_entries_preserve_error_codes() {
+    for (args, version, expected) in [
+        (&["--version"][..], Some("1.2.3"), 2),
+        (&["serve"][..], None, 1),
     ] {
         let code = crate::cli::run_main_with_runner(
             args.iter().copied().map(OsString::from),
-            None,
+            version,
             |_| Err(io::Error::other("test runtime error")),
         );
         assert_eq!(code, ExitCode::from(expected));

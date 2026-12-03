@@ -149,45 +149,28 @@ fn sdv_product_cli_process() {
     assert_eq!(error["error"]["code"], "cli.invalid_arguments");
     assert_eq!(error["error"]["message"], "--data-dir requires a path");
 
-    let directory = tempfile::tempdir().unwrap();
+    // The legacy service entry leaves product commands to the product binary.
     let output = Command::new(env!("CARGO_BIN_EXE_codeagent-server"))
-        .args([
-            "--output-format=json",
-            "platform-login",
-            "status",
-            "--data-dir",
-        ])
-        .arg(directory.path())
+        .args(["--output-format=json", "auth", "status"])
         .output()
         .unwrap();
-    assert_eq!(output.status.code(), Some(0));
-    let status: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(status["command_id"], "platform-login.status");
-    assert_eq!(status["data"]["provider_available"], false);
-    assert!(status["data"]["session"].is_null());
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).starts_with("CodeAgent service error:"));
 }
 
 /// SDV for the canonical and compatibility paths for offline authentication.
 ///
 /// # Brief
-/// Query a fresh data directory through both command paths and executable names.
+/// Query a fresh data directory through both registered command paths.
 #[test]
 fn sdv_auth_status_preserves_both_command_ids() {
     let data = tempfile::tempdir().unwrap();
-    for (binary, group, id) in [
-        (env!("CARGO_BIN_EXE_codeagent-core"), "auth", "auth.status"),
-        (
-            env!("CARGO_BIN_EXE_codeagent-core"),
-            "platform-login",
-            "platform-login.status",
-        ),
-        (
-            env!("CARGO_BIN_EXE_codeagent-server"),
-            "auth",
-            "auth.status",
-        ),
+    for (group, id) in [
+        ("auth", "auth.status"),
+        ("platform-login", "platform-login.status"),
     ] {
-        let output = Command::new(binary)
+        let output = Command::new(env!("CARGO_BIN_EXE_codeagent-core"))
             .args(["--output-format", "json", group, "status", "--data-dir"])
             .arg(data.path())
             .output()
@@ -206,7 +189,7 @@ fn sdv_auth_status_preserves_both_command_ids() {
             })
         );
     }
-    let output = Command::new(env!("CARGO_BIN_EXE_codeagent-server"))
+    let output = Command::new(env!("CARGO_BIN_EXE_codeagent-core"))
         .args(["auth", "status", "--data-dir"])
         .arg(data.path())
         .output()
