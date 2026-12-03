@@ -12,10 +12,10 @@ mod purge;
 mod view;
 pub use artifacts::SessionArtifact;
 pub(crate) use artifacts::load_for_export;
-pub use production::SqliteSessionDeletionStore;
-pub use session_management_contracts::{
+pub use context_management_contracts::{
     SessionDeletion, SessionDeletionPreview, SessionDeletionReceipt,
 };
+pub use production::SqliteSessionDeletionStore;
 
 impl SqliteStore {
     /// 返回应用可以在事务外核验的产物候选；此操作不消耗删除令牌。

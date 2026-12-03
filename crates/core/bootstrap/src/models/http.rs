@@ -44,7 +44,7 @@ pub struct SessionSnapshotResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub retention_until_unix_seconds: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub branch_catalog: Option<session_management_contracts::SessionBranchCatalog>,
+    pub branch_catalog: Option<context_management_contracts::SessionBranchCatalog>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model_selection: Option<core_wire::ModelReference>,
     #[serde(skip_serializing_if = "Option::is_none")]

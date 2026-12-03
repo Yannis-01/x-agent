@@ -1,6 +1,6 @@
 use core_contracts::{VerifiedEventPage, VerifiedEventReadError, VerifiedEventReader};
 
-use session_management_contracts::services::EventReadService;
+use context_management_contracts::services::EventReadService;
 
 use cordis_plugin_sdk::{
     GenerationCancellation, InjectSpec, Plugin, PluginRunContext, ResourceError, Service,

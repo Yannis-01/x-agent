@@ -1,0 +1,343 @@
+use super::*;
+use serde_json::json;
+use std::collections::HashSet;
+
+/// 固定参考时刻：2024-03-01T10:30:00Z 的 epoch 毫秒。
+const REF_MILLIS: u64 = 1_709_289_000_000;
+
+/// 用字面量拼出仅含 `type` / `subtype` 的条目，不经过被测常量。
+fn entry_of(disk_type: &str, subtype: Option<&str>) -> EntryValue {
+    let mut value = json!({ "type": disk_type });
+    if let Some(subtype) = subtype {
+        value["subtype"] = json!(subtype);
+    }
+    value
+}
+
+#[test]
+fn disk_field_names_match_transcript_format() {
+    assert_eq!(TYPE, "type");
+    assert_eq!(SUBTYPE, "subtype");
+    assert_eq!(UUID, "uuid");
+    assert_eq!(PARENT_UUID, "parentUuid");
+    assert_eq!(LOGICAL_PARENT_UUID, "logicalParentUuid");
+    assert_eq!(TIMESTAMP, "timestamp");
+    assert_eq!(IS_SIDECHAIN, "isSidechain");
+    assert_eq!(AGENT_ID, "agentId");
+    assert_eq!(IS_META, "isMeta");
+    assert_eq!(SESSION_ID, "sessionId");
+    assert_eq!(MESSAGE, "message");
+}
+
+#[test]
+fn split_lines_keeps_multibyte_utf8_intact_and_reports_partial_tail() {
+    let (lines, partial) = split_lines(b"{\"a\":\"\xe4\xb8\xad\"}\n{par");
+    // 只返回以 `\n` 结尾的完整行；末尾半行被丢弃，由标志报告。
+    assert_eq!(lines, vec!["{\"a\":\"中\"}".as_bytes()]);
+    assert!(partial);
+}
+
+#[test]
+fn split_lines_input_ending_with_newline_has_no_partial() {
+    assert_eq!(
+        split_lines(b"a\nb\n"),
+        (vec![b"a".as_slice(), b"b".as_slice()], false)
+    );
+}
+
+#[test]
+fn split_lines_strips_carriage_returns() {
+    let (lines, partial) = split_lines(b"a\r\nb\r\n");
+    assert_eq!(lines, vec![b"a".as_slice(), b"b".as_slice()]);
+    assert!(!partial);
+    // 末尾半行整体丢弃，不会作为残缺行泄出。
+    let (lines, partial) = split_lines(b"a\r\nb\r");
+    assert_eq!(lines, vec![b"a".as_slice()]);
+    assert!(partial);
+}
+
+#[test]
+fn split_lines_preserves_empty_lines_and_handles_empty_input() {
+    assert_eq!(split_lines(b""), (Vec::new(), false));
+    assert_eq!(split_lines(b"\n"), (vec![b"".as_slice()], false));
+    assert_eq!(
+        split_lines(b"a\n\nb\n"),
+        (
+            vec![b"a".as_slice(), b"".as_slice(), b"b".as_slice()],
+            false
+        )
+    );
+    // 只剥离行尾的一个 `\r`（CRLF）；行内与多余 `\r` 原样保留。
+    assert_eq!(
+        split_lines(b"a\r\r\n\rb\n"),
+        (vec![b"a\r".as_slice(), b"\rb".as_slice()], false)
+    );
+}
+
+#[test]
+fn parse_record_skips_invalid_json_and_unknown_type() {
+    assert!(parse_record(b"not json", 7).is_none());
+    assert!(parse_record(br#"{"type":"nope"}"#, 7).is_none());
+
+    let line = br#"{"type":"user","uuid":"u1","timestamp":"2024-03-01T10:30:00.123Z"}"#;
+    let record = parse_record(line, 7).expect("user entry parses");
+    assert_eq!(record.revision, 7);
+    assert_eq!(record.operation_id, None);
+    assert_eq!(record.created_at, REF_MILLIS + 123);
+    assert_eq!(
+        record.entry,
+        json!({"type":"user","uuid":"u1","timestamp":"2024-03-01T10:30:00.123Z"})
+    );
+
+    // 内部修订号覆盖调用方传入的行号，并从对外条目中剥离。
+    let line = br#"{"type":"user","uuid":"u2","_codeagentRevision":42}"#;
+    let record = parse_record(line, 0).expect("user entry with internal revision parses");
+    assert_eq!(record.revision, 42);
+    assert!(record.entry.get("_codeagentRevision").is_none());
+
+    // 修订号原样透传，不做任何换算。
+    let record = parse_record(br#"{"type":"assistant"}"#, Revision::MAX).unwrap();
+    assert_eq!(record.revision, Revision::MAX);
+}
+
+#[test]
+fn parse_record_rejects_non_objects_blank_lines_and_trailing_garbage() {
+    for line in [
+        b"[]".as_slice(),
+        b"[1,2]",
+        b"\"text\"",
+        b"null",
+        b"42",
+        b"",
+        b"   \t",
+        b"{\"type\":\"user\"} trailing",
+        b"{par",
+    ] {
+        assert!(parse_record(line, 1).is_none(), "{line:?}");
+    }
+}
+
+#[test]
+fn parse_record_defaults_created_at_to_zero_without_a_usable_timestamp() {
+    for line in [
+        br#"{"type":"user"}"#.as_slice(),
+        br#"{"type":"user","timestamp":null}"#,
+        br#"{"type":"user","timestamp":1709289000123}"#,
+        br#"{"type":"user","timestamp":"yesterday"}"#,
+    ] {
+        let record = parse_record(line, 0).expect("the entry itself is valid");
+        assert_eq!(record.created_at, 0, "{line:?}");
+        assert_eq!(record.revision, 0);
+    }
+}
+
+#[test]
+fn normalize_entry_strips_only_top_level_nulls() {
+    let normalized = normalize_entry(json!({"uuid": null, "message": {"x": null}, "type": "user"}));
+    assert_eq!(normalized, json!({"message": {"x": null}, "type": "user"}));
+    assert!(normalized.get("uuid").is_none());
+    assert_eq!(normalized["message"]["x"], Value::Null);
+
+    // 只剥 null：false / 0 / 空串 / 含 null 的数组全部保留。
+    let normalized =
+        normalize_entry(json!({"f": false, "z": 0, "e": "", "a": [null, 1], "n": null}));
+    assert_eq!(
+        normalized,
+        json!({"f": false, "z": 0, "e": "", "a": [null, 1]})
+    );
+}
+
+#[test]
+fn normalize_entry_returns_non_objects_unchanged() {
+    for value in [
+        json!(null),
+        json!(1),
+        json!("s"),
+        json!([null, {"k": null}]),
+    ] {
+        assert_eq!(normalize_entry(value.clone()), value);
+    }
+}
+
+#[test]
+fn entry_type_classifies_system_subtypes() {
+    assert_eq!(
+        entry_type(&json!({"type":"system","subtype":"revert_boundary"})),
+        Some(EntryType::RevertBoundary)
+    );
+    assert_eq!(
+        entry_type(&json!({"type":"system"})),
+        Some(EntryType::TranscriptMessage)
+    );
+    assert_eq!(
+        entry_type(&json!({"type":"custom-title"})),
+        Some(EntryType::CustomTitle)
+    );
+}
+
+#[test]
+fn entry_type_treats_missing_or_non_string_subtype_as_absent() {
+    for value in [
+        json!({"type":"system"}),
+        json!({"type":"system","subtype":null}),
+        json!({"type":"system","subtype":7}),
+    ] {
+        assert_eq!(
+            entry_type(&value),
+            Some(EntryType::TranscriptMessage),
+            "{value}"
+        );
+    }
+    // type 不是字符串、缺失，或值本身不是对象：无法分类。
+    for value in [json!({"type":7}), json!({}), json!("user"), Value::Null] {
+        assert_eq!(entry_type(&value), None, "{value}");
+    }
+}
+
+#[test]
+fn entry_type_from_disk_maps_every_variant_in_order() {
+    // 每个 EntryType 变体恰好一行，共 27 行。
+    let every_variant: &[(&str, Option<&str>, EntryType)] = &[
+        ("user", None, EntryType::TranscriptMessage),
+        ("system", Some("revert_boundary"), EntryType::RevertBoundary),
+        (
+            "system",
+            Some("compact_boundary"),
+            EntryType::CompactBoundary,
+        ),
+        (
+            "system",
+            Some("metadata_changed"),
+            EntryType::MetadataChanged,
+        ),
+        ("summary", None, EntryType::Summary),
+        ("custom-title", None, EntryType::CustomTitle),
+        ("ai-title", None, EntryType::AiTitle),
+        ("last-prompt", None, EntryType::LastPrompt),
+        ("first-prompt", None, EntryType::FirstPrompt),
+        ("task-summary", None, EntryType::TaskSummary),
+        ("tag", None, EntryType::Tag),
+        ("agent-name", None, EntryType::AgentName),
+        ("agent-color", None, EntryType::AgentColor),
+        ("agent-setting", None, EntryType::AgentSetting),
+        ("pr-link", None, EntryType::PrLink),
+        (
+            "file-history-snapshot",
+            None,
+            EntryType::FileHistorySnapshot,
+        ),
+        ("attribution-snapshot", None, EntryType::AttributionSnapshot),
+        ("queue-operation", None, EntryType::QueueOperation),
+        ("inference-metrics", None, EntryType::InferenceMetrics),
+        ("mode", None, EntryType::Mode),
+        ("worktree-state", None, EntryType::WorktreeState),
+        ("content-replacement", None, EntryType::ContentReplacement),
+        ("thread-goal", None, EntryType::ThreadGoal),
+        (
+            "pending-goal-replacement",
+            None,
+            EntryType::PendingGoalReplacement,
+        ),
+        ("session-metadata", None, EntryType::SessionMetadata),
+        (
+            "session-tokens-accumulated",
+            None,
+            EntryType::SessionTokensAccumulated,
+        ),
+        ("progress", None, EntryType::LegacyProgress),
+    ];
+    let covered: HashSet<EntryType> = every_variant.iter().map(|(_, _, kind)| *kind).collect();
+    assert_eq!(covered.len(), 27);
+
+    for (disk_type, subtype, expected) in every_variant {
+        assert_eq!(
+            EntryType::from_disk(disk_type, *subtype),
+            Some(*expected),
+            "from_disk({disk_type:?}, {subtype:?})"
+        );
+        assert_eq!(
+            entry_type(&entry_of(disk_type, *subtype)),
+            Some(*expected),
+            "entry_type({disk_type:?}, {subtype:?})"
+        );
+    }
+
+    // 顺序敏感：上面两行 system 边界若排在 system 兜底之后会变成 TranscriptMessage，
+    // 而兜底只覆盖 system，不吞未知 type；消息类的 subtype 不参与分类。
+    for (disk_type, subtype, expected) in [
+        ("system", None, Some(EntryType::TranscriptMessage)),
+        ("system", Some("other"), Some(EntryType::TranscriptMessage)),
+        ("user", Some("x"), Some(EntryType::TranscriptMessage)),
+        ("assistant", None, Some(EntryType::TranscriptMessage)),
+        ("attachment", None, Some(EntryType::TranscriptMessage)),
+        ("nope", None, None),
+    ] {
+        assert_eq!(
+            EntryType::from_disk(disk_type, subtype),
+            expected,
+            "from_disk({disk_type:?}, {subtype:?})"
+        );
+        assert_eq!(
+            entry_type(&entry_of(disk_type, subtype)),
+            expected,
+            "entry_type({disk_type:?}, {subtype:?})"
+        );
+    }
+}
+
+#[test]
+fn entry_timestamp_millis_reads_the_timestamp_field() {
+    assert_eq!(
+        entry_timestamp_millis(&json!({"timestamp":"2024-03-01T10:30:00Z"})),
+        Some(REF_MILLIS)
+    );
+    for value in [
+        json!({}),
+        json!({"timestamp": null}),
+        json!({"timestamp": 1_709_289_000_000_u64}),
+        json!({"timestamp": "yesterday"}),
+        json!("2024-03-01T10:30:00Z"),
+    ] {
+        assert_eq!(entry_timestamp_millis(&value), None, "{value}");
+    }
+}
+
+#[test]
+fn encode_line_is_compact_and_newline_terminated() {
+    let value = json!({"b": [1, 2], "a": "x", "中": "文"});
+    let line = encode_line(&value);
+    assert_eq!(line.last(), Some(&b'\n'));
+    let body = &line[..line.len() - 1];
+    // 紧凑：没有空白填充；非 ASCII 原样 UTF-8，不做 \u 转义。
+    assert!(!body.contains(&b' ') && !body.contains(&b'\n') && !body.contains(&b'\t'));
+    assert!(body.windows(3).any(|window| window == "中".as_bytes()));
+    assert!(!body.contains(&b'\\'));
+    assert_eq!(serde_json::from_slice::<EntryValue>(body).unwrap(), value);
+}
+
+#[test]
+fn encode_line_round_trips_through_parse_record() {
+    let value = json!({
+        "type": "assistant",
+        "uuid": "u1",
+        "parentUuid": null,
+        "timestamp": "2024-03-01T10:30:00.123Z",
+        "message": {"role": "assistant", "content": "你好"},
+    });
+    let line = encode_line(&normalize_entry(value));
+    assert_eq!(line.last(), Some(&b'\n'));
+
+    let record = parse_record(&line, 42).expect("encoded line parses back");
+    assert_eq!(record.revision, 42);
+    assert_eq!(record.created_at, REF_MILLIS + 123);
+    // 顶层 null 已被 normalize_entry 剥掉，落盘行与读回条目一致。
+    assert_eq!(
+        record.entry,
+        json!({
+            "type": "assistant",
+            "uuid": "u1",
+            "timestamp": "2024-03-01T10:30:00.123Z",
+            "message": {"role": "assistant", "content": "你好"},
+        })
+    );
+}

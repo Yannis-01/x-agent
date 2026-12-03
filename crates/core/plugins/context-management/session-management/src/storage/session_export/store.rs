@@ -2,11 +2,11 @@
 
 use super::{conflict, snapshot};
 use crate::storage::{SqliteStore, StorageError, StorageResult};
-use rusqlite::{Connection, params};
-use session_management_contracts::{
+use context_management_contracts::{
     SessionExportAudit, SessionExportError, SessionExportQuery, SessionExportReceipt,
     SessionExportSnapshot, SessionExportStore,
 };
+use rusqlite::{Connection, params};
 use sha2::{Digest, Sha256};
 
 impl SessionExportStore for SqliteStore {
