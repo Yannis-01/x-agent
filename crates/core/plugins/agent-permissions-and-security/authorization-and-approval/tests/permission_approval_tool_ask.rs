@@ -9,92 +9,78 @@ use permission_approval_contracts::permission_approval::*;
 use permission_approval_contracts::services::permission_approval::PermissionApprovalService;
 use serde_json::json;
 use std::{future::Future, pin::Pin, sync::Arc};
-use support::permission_approval::{TestClock, access, reply, scope};
+use support::permission_approval::{TestClock, reply, scope};
 
 /// 通过 Cordis 服务调用审批插件，供处理器使用。
 struct ServiceApproval(ServiceRef<PermissionApprovalService>);
 impl ManagePermissionApproval for ServiceApproval {
-    fn create_permission_ask(
-        &self,
-        a: ApprovalAccess,
-        r: CreateAskRequest,
-    ) -> ApprovalFuture<'_, CreateAskReceipt> {
+    fn create_permission_ask(&self, r: CreateAskRequest) -> ApprovalFuture<'_, CreateAskReceipt> {
         Box::pin(async move {
             self.0
-                .call_async(|s, _| async move { s.create_permission_ask(a, r).await })
+                .call_async(|s, _| async move { s.create_permission_ask(r).await })
                 .await
                 .map_err(|_| ApprovalError::Unavailable)?
         })
     }
-    fn get_permission_ask(
-        &self,
-        a: ApprovalAccess,
-        id: String,
-    ) -> ApprovalFuture<'_, AskRequestView> {
+    fn get_permission_ask(&self, id: String) -> ApprovalFuture<'_, AskRequestView> {
         Box::pin(async move {
             self.0
-                .call_async(|s, _| async move { s.get_permission_ask(a, id).await })
+                .call_async(|s, _| async move { s.get_permission_ask(id).await })
                 .await
                 .map_err(|_| ApprovalError::Unavailable)?
         })
     }
     fn get_pending_permission_asks(
         &self,
-        a: ApprovalAccess,
         q: PendingAskQuery,
     ) -> ApprovalFuture<'_, PendingAskPage> {
         Box::pin(async move {
             self.0
-                .call_async(|s, _| async move { s.get_pending_permission_asks(a, q).await })
+                .call_async(|s, _| async move { s.get_pending_permission_asks(q).await })
                 .await
                 .map_err(|_| ApprovalError::Unavailable)?
         })
     }
-    fn reply_permission_approval(
-        &self,
-        a: ApprovalAccess,
-        r: ReplyAsk,
-    ) -> ApprovalFuture<'_, ReplyReceipt> {
+    fn reply_permission_approval(&self, r: ReplyAsk) -> ApprovalFuture<'_, ReplyReceipt> {
         Box::pin(async move {
             self.0
-                .call_async(|s, _| async move { s.reply_permission_approval(a, r).await })
+                .call_async(|s, _| async move { s.reply_permission_approval(r).await })
                 .await
                 .map_err(|_| ApprovalError::Unavailable)?
         })
     }
-    fn wait_permission_approval(
+    fn list_pending_permissions(
         &self,
-        a: ApprovalAccess,
-        id: String,
-    ) -> ApprovalFuture<'_, AskResolution> {
+        q: ListPendingPermissionsQuery,
+    ) -> ApprovalFuture<'_, PendingPermissions> {
         Box::pin(async move {
             self.0
-                .call_async(|s, _| async move { s.wait_permission_approval(a, id).await })
+                .call_async(|s, _| async move { s.list_pending_permissions(q).await })
                 .await
                 .map_err(|_| ApprovalError::Unavailable)?
         })
     }
-    fn cancel_permission_ask(
-        &self,
-        a: ApprovalAccess,
-        r: CancelAsk,
-    ) -> ApprovalFuture<'_, CancelReceipt> {
+    fn wait_permission_approval(&self, id: String) -> ApprovalFuture<'_, AskResolution> {
         Box::pin(async move {
             self.0
-                .call_async(|s, _| async move { s.cancel_permission_ask(a, r).await })
+                .call_async(|s, _| async move { s.wait_permission_approval(id).await })
                 .await
                 .map_err(|_| ApprovalError::Unavailable)?
         })
     }
-    fn cancel_scope_permission_asks(
-        &self,
-        a: ApprovalAccess,
-        s: AskScope,
-    ) -> ApprovalFuture<'_, CancelScopeReceipt> {
+    fn cancel_permission_ask(&self, r: CancelAsk) -> ApprovalFuture<'_, CancelReceipt> {
+        Box::pin(async move {
+            self.0
+                .call_async(|s, _| async move { s.cancel_permission_ask(r).await })
+                .await
+                .map_err(|_| ApprovalError::Unavailable)?
+        })
+    }
+    fn cancel_scope_permission_asks(&self, s: AskScope) -> ApprovalFuture<'_, CancelScopeReceipt> {
         Box::pin(async move {
             self.0
                 .call_async(
-                    |backend, _| async move { backend.cancel_scope_permission_asks(a, s).await },
+                    |backend, _| async move { backend.cancel_scope_permission_asks(s).await },
                 )
                 .await
                 .map_err(|_| ApprovalError::Unavailable)?
@@ -160,7 +146,7 @@ async fn sdv_tool_ask_allow() {
     let mut pending = start(&handler, ask_request("call-1"));
     still_pending(&mut pending).await;
     let page = m
-        .get_pending_permission_asks(access(), pending_query())
+        .get_pending_permission_asks(pending_query())
         .await
         .unwrap();
     assert_eq!(page.requests.len(), 1);
@@ -169,12 +155,9 @@ async fn sdv_tool_ask_allow() {
             .as_str()
             .is_some_and(|r| r.contains("需要确认"))
     );
-    m.reply_permission_approval(
-        access(),
-        reply(&page.requests[0].id, "r", ReplyChoice::Once),
-    )
-    .await
-    .unwrap();
+    m.reply_permission_approval(reply(&page.requests[0].id, "r", ReplyChoice::Once))
+        .await
+        .unwrap();
     assert_eq!(pending.await, ToolExecuteAskResolution::Allow);
     owner.dispose().await.unwrap();
 }
@@ -197,13 +180,13 @@ async fn sdv_tool_ask_rejected() {
     let mut pending = start(&handler, ask_request("call-1"));
     still_pending(&mut pending).await;
     let id = m
-        .get_pending_permission_asks(access(), pending_query())
+        .get_pending_permission_asks(pending_query())
         .await
         .unwrap()
         .requests[0]
         .id
         .clone();
-    m.reply_permission_approval(access(), reply(&id, "r", ReplyChoice::Reject))
+    m.reply_permission_approval(reply(&id, "r", ReplyChoice::Reject))
         .await
         .unwrap();
     assert_eq!(
@@ -234,19 +217,16 @@ async fn sdv_tool_ask_cancelled() {
     let mut pending = start(&handler, ask_request("call-1"));
     still_pending(&mut pending).await;
     let id = m
-        .get_pending_permission_asks(access(), pending_query())
+        .get_pending_permission_asks(pending_query())
         .await
         .unwrap()
         .requests[0]
         .id
         .clone();
-    m.cancel_permission_ask(
-        access(),
-        CancelAsk {
-            request_id: id,
-            command_id: "cancel".into(),
-        },
-    )
+    m.cancel_permission_ask(CancelAsk {
+        request_id: id,
+        command_id: "cancel".into(),
+    })
     .await
     .unwrap();
     assert_eq!(pending.await, ToolExecuteAskResolution::Cancelled);
@@ -273,7 +253,7 @@ async fn sdv_tool_ask_cascade() {
     still_pending(&mut first).await;
     still_pending(&mut second).await;
     let items = m
-        .get_pending_permission_asks(access(), pending_query())
+        .get_pending_permission_asks(pending_query())
         .await
         .unwrap()
         .requests;
@@ -284,7 +264,7 @@ async fn sdv_tool_ask_cascade() {
         .unwrap()
         .id
         .clone();
-    m.reply_permission_approval(access(), reply(&rejected, "r", ReplyChoice::Reject))
+    m.reply_permission_approval(reply(&rejected, "r", ReplyChoice::Reject))
         .await
         .unwrap();
     assert_eq!(
@@ -317,12 +297,12 @@ async fn sdv_tool_ask_repeated_call() {
     still_pending(&mut a).await;
     still_pending(&mut b).await;
     let items = m
-        .get_pending_permission_asks(access(), pending_query())
+        .get_pending_permission_asks(pending_query())
         .await
         .unwrap()
         .requests;
     assert_eq!(items.len(), 1);
-    m.reply_permission_approval(access(), reply(&items[0].id, "r", ReplyChoice::Once))
+    m.reply_permission_approval(reply(&items[0].id, "r", ReplyChoice::Once))
         .await
         .unwrap();
     assert_eq!(a.await, ToolExecuteAskResolution::Allow);
@@ -357,7 +337,7 @@ async fn sdv_tool_ask_route() {
     ));
     // 路由判断本身不创建审批请求。
     assert!(
-        m.get_pending_permission_asks(access(), pending_query())
+        m.get_pending_permission_asks(pending_query())
             .await
             .unwrap()
             .requests
@@ -394,7 +374,7 @@ async fn sdv_tool_ask_always_downgrades_without_settings_writer() {
     let mut pending = start(&handler, ask_request("call-always"));
     still_pending(&mut pending).await;
     let page = m
-        .get_pending_permission_asks(access(), pending_query())
+        .get_pending_permission_asks(pending_query())
         .await
         .unwrap();
     assert!(
@@ -402,15 +382,12 @@ async fn sdv_tool_ask_always_downgrades_without_settings_writer() {
             .allowed_replies
             .contains(&ReplyChoice::Always)
     );
-    m.reply_permission_approval(
-        access(),
-        reply(&page.requests[0].id, "r", ReplyChoice::Always),
-    )
-    .await
-    .unwrap();
+    m.reply_permission_approval(reply(&page.requests[0].id, "r", ReplyChoice::Always))
+        .await
+        .unwrap();
     assert_eq!(pending.await, ToolExecuteAskResolution::Allow);
     let stored = m
-        .get_permission_ask(access(), page.requests[0].id.clone())
+        .get_permission_ask(page.requests[0].id.clone())
         .await
         .unwrap();
     assert_eq!(stored.state, AskState::Approved);

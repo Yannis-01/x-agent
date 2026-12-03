@@ -23,7 +23,7 @@ use permission_approval_contracts::services::permission::SessionPermissionModeSe
 use permission_approval_contracts::services::permission_rules::EditPermissionRulesService;
 use serde_json::json;
 use std::{path::PathBuf, sync::Arc};
-use support::permission_approval::{TestManager, access, request};
+use support::permission_approval::{TestManager, request};
 use support::permission_evaluate::{evaluate_request, request as tool_call, runtime};
 
 /// 固定返回某个工作目录的会话目录查询，用来模拟不同会话在不同项目里。
@@ -98,9 +98,7 @@ async fn mount_approval(root: &Context) -> (FiberHandle, TestManager) {
 async fn sdv_sdk_pending_list_matches_spec() {
     let rt = runtime();
     let (owner, m) = mount_approval(&rt.context()).await;
-    m.create_permission_ask(access(), tool_ask("list-1"))
-        .await
-        .unwrap();
+    m.create_permission_ask(tool_ask("list-1")).await.unwrap();
     let second_scope = AskScope {
         subject: "alice".into(),
         workspace: Some("w".into()),
@@ -108,30 +106,12 @@ async fn sdv_sdk_pending_list_matches_spec() {
     };
     let mut second = tool_ask("list-2");
     second.scope = second_scope.clone();
-    m.create_permission_ask(
-        ApprovalAccess {
-            scope: second_scope.clone(),
-            can_reply: true,
-        },
-        second,
-    )
-    .await
-    .unwrap();
+    m.create_permission_ask(second).await.unwrap();
     let listed = m
-        .list_pending_permissions(
-            ApprovalAccess {
-                scope: AskScope {
-                    subject: "alice".into(),
-                    workspace: Some("w".into()),
-                    session: None,
-                },
-                can_reply: true,
-            },
-            ListPendingPermissionsQuery {
-                directory: Some("ignored".into()),
-                workspace: None,
-            },
-        )
+        .list_pending_permissions(ListPendingPermissionsQuery {
+            directory: Some("ignored".into()),
+            workspace: None,
+        })
         .await
         .unwrap();
     assert_eq!(listed.permissions.len(), 2);
@@ -168,98 +148,80 @@ async fn sdv_sdk_reply_matches_spec() {
     let (owner, m) = mount_approval(&rt.context()).await;
     // 没有传 reply 时按拒绝处理。
     let id = m
-        .create_permission_ask(access(), tool_ask("reply-none"))
+        .create_permission_ask(tool_ask("reply-none"))
         .await
         .unwrap()
         .request
         .id;
     assert!(
-        m.reply_permission(
-            access(),
-            ReplyPermission {
-                request_id: id.clone(),
-                reply: None,
-                message: None,
-            }
-        )
+        m.reply_permission(ReplyPermission {
+            request_id: id.clone(),
+            reply: None,
+            message: None,
+        })
         .await
         .unwrap()
     );
     // 重复回复同一个请求仍然返回 true。
     assert!(
-        m.reply_permission(
-            access(),
-            ReplyPermission {
-                request_id: id.clone(),
-                reply: Some(ReplyChoice::Reject),
-                message: None,
-            }
-        )
+        m.reply_permission(ReplyPermission {
+            request_id: id.clone(),
+            reply: Some(ReplyChoice::Reject),
+            message: None,
+        })
         .await
         .unwrap()
     );
     // 允许一次，并带上用户反馈。
     let id = m
-        .create_permission_ask(access(), tool_ask("reply-once"))
+        .create_permission_ask(tool_ask("reply-once"))
         .await
         .unwrap()
         .request
         .id;
     assert!(
-        m.reply_permission(
-            access(),
-            ReplyPermission {
-                request_id: id.clone(),
-                reply: Some(ReplyChoice::Once),
-                message: Some("ok".into()),
-            }
-        )
+        m.reply_permission(ReplyPermission {
+            request_id: id.clone(),
+            reply: Some(ReplyChoice::Once),
+            message: Some("ok".into()),
+        })
         .await
         .unwrap()
     );
     assert_eq!(
-        m.get_permission_ask(access(), id).await.unwrap().state,
+        m.get_permission_ask(id).await.unwrap().state,
         AskState::Approved
     );
     // 已取消的请求返回 Gone，对应 410。
     let id = m
-        .create_permission_ask(access(), tool_ask("reply-gone"))
+        .create_permission_ask(tool_ask("reply-gone"))
         .await
         .unwrap()
         .request
         .id;
-    m.cancel_permission_ask(
-        access(),
-        CancelAsk {
-            request_id: id.clone(),
-            command_id: "cancel".into(),
-        },
-    )
+    m.cancel_permission_ask(CancelAsk {
+        request_id: id.clone(),
+        command_id: "cancel".into(),
+    })
     .await
     .unwrap();
     let gone = m
-        .reply_permission(
-            access(),
-            ReplyPermission {
-                request_id: id,
-                reply: Some(ReplyChoice::Once),
-                message: None,
-            },
-        )
+        .reply_permission(ReplyPermission {
+            request_id: id,
+            reply: Some(ReplyChoice::Once),
+            message: None,
+        })
         .await
         .unwrap_err();
     assert!(matches!(gone, ApprovalError::Gone(AskState::Cancelled)));
     assert_eq!(gone.http_status(), 410);
     // 不存在的请求对应 404。
     let missing = m
-        .reply_permission(
-            access(),
-            ReplyPermission {
-                request_id: "missing".into(),
-                reply: Some(ReplyChoice::Once),
-                message: None,
-            },
-        )
+        .reply_permission(ReplyPermission {
+            request_id: "missing".into(),
+            reply: Some(ReplyChoice::Once),
+            message: None,
+        })
         .await
         .unwrap_err();
     assert_eq!(missing.http_status(), 404);

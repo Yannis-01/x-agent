@@ -69,17 +69,9 @@ impl PermissionApproval {
     pub async fn close(&self) -> Result<CancelScopeReceipt, ApprovalError> {
         self.project(self.store.close_pending(None, None).await?)
     }
-    pub(super) async fn read(
-        &self,
-        access: &ApprovalAccess,
-        id: String,
-    ) -> Result<AskRecord, ApprovalError> {
+    pub(super) async fn read(&self, id: String) -> Result<AskRecord, ApprovalError> {
         self.maintenance().await?;
-        let record = self.project(self.store.get(id).await?)?;
-        if access.scope != record.view.scope {
-            return Err(ApprovalError::NotFound);
-        }
-        Ok(record)
+        self.project(self.store.get(id).await?)
     }
     /// 连续超时多少次后，在等待结果里附带“可能无人值守”的提示。
     const UNATTENDED_TIMEOUT_STREAK: u32 = 5;
@@ -117,14 +109,7 @@ impl PermissionApproval {
         }
         Ok(())
     }
-    pub(super) fn validate_request(
-        &self,
-        access: &ApprovalAccess,
-        r: &CreateAskRequest,
-    ) -> Result<(), ApprovalError> {
-        if access.scope != r.scope {
-            return Err(ApprovalError::NotFound);
-        }
+    pub(super) fn validate_request(&self, r: &CreateAskRequest) -> Result<(), ApprovalError> {
         for value in [
             &r.scope.subject,
             &r.idempotency_key,
@@ -260,36 +245,26 @@ fn value_size(value: &Value, depth: usize, remaining: &mut usize) -> Result<(), 
 impl ManagePermissionApproval for PermissionApproval {
     fn create_permission_ask(
         &self,
-        access: ApprovalAccess,
         request: CreateAskRequest,
     ) -> ApprovalFuture<'_, CreateAskReceipt> {
         Box::pin(super::create_permission_ask::create_permission_ask(
-            self, access, request,
+            self, request,
         ))
     }
-    fn get_permission_ask(
-        &self,
-        access: ApprovalAccess,
-        id: String,
-    ) -> ApprovalFuture<'_, AskRequestView> {
-        Box::pin(async move { Ok(self.read(&access, id).await?.view) })
+    fn get_permission_ask(&self, id: String) -> ApprovalFuture<'_, AskRequestView> {
+        Box::pin(async move { Ok(self.read(id).await?.view) })
     }
     fn get_pending_permission_asks(
         &self,
-        access: ApprovalAccess,
         query: PendingAskQuery,
     ) -> ApprovalFuture<'_, PendingAskPage> {
         Box::pin(async move {
-            if access.scope != query.scope {
-                return Err(ApprovalError::NotFound);
-            }
             self.maintenance().await?;
             self.project(self.store.get_pending_permission_asks(query).await?)
         })
     }
     fn list_pending_permissions(
         &self,
-        _: ApprovalAccess,
         _: ListPendingPermissionsQuery,
     ) -> ApprovalFuture<'_, PendingPermissions> {
         // 列出所有会话范围下的待审批请求。
@@ -305,22 +280,15 @@ impl ManagePermissionApproval for PermissionApproval {
             })
         })
     }
-    fn reply_permission_approval(
-        &self,
-        access: ApprovalAccess,
-        command: ReplyAsk,
-    ) -> ApprovalFuture<'_, ReplyReceipt> {
+    fn reply_permission_approval(&self, command: ReplyAsk) -> ApprovalFuture<'_, ReplyReceipt> {
         Box::pin(async move {
             // 1. 先检查回复权限和命令格式，再读取同一 scope 下的请求。
-            if !access.can_reply {
-                return Err(ApprovalError::NotFound);
-            }
             self.validate_command(
                 &command.request_id,
                 &command.command_id,
                 command.message.as_deref(),
             )?;
-            let record = self.read(&access, command.request_id.clone()).await?;
+            let record = self.read(command.request_id.clone()).await?;
             // 2. 仅在待处理请求允许 Always 时准备效果调用；准备不等于开始执行。
             let (prepared, start) = if record.view.state == AskState::Pending
                 && command.choice == ReplyChoice::Always
@@ -365,14 +333,10 @@ impl ManagePermissionApproval for PermissionApproval {
             Ok(result)
         })
     }
-    fn wait_permission_approval(
-        &self,
-        access: ApprovalAccess,
-        id: String,
-    ) -> ApprovalFuture<'_, AskResolution> {
+    fn wait_permission_approval(&self, id: String) -> ApprovalFuture<'_, AskResolution> {
         Box::pin(async move {
             // 已有最终结果就直接返回；因此 Reply 先于 wait 到达也不会丢失。
-            let first = self.read(&access, id.clone()).await?;
+            let first = self.read(id.clone()).await?;
             if Self::ready(&first.view) {
                 return Ok(self.settle_wait(first.view));
             }
@@ -396,14 +360,10 @@ impl ManagePermissionApproval for PermissionApproval {
             }
         })
     }
-    fn cancel_permission_ask(
-        &self,
-        access: ApprovalAccess,
-        command: CancelAsk,
-    ) -> ApprovalFuture<'_, CancelReceipt> {
+    fn cancel_permission_ask(&self, command: CancelAsk) -> ApprovalFuture<'_, CancelReceipt> {
         Box::pin(async move {
             self.validate_command(&command.request_id, &command.command_id, None)?;
-            self.read(&access, command.request_id.clone()).await?;
+            self.read(command.request_id.clone()).await?;
             self.project(
                 self.store
                     .transition(command.request_id.clone(), AskCommand::Cancel(command))
@@ -413,14 +373,8 @@ impl ManagePermissionApproval for PermissionApproval {
     }
     fn cancel_scope_permission_asks(
         &self,
-        access: ApprovalAccess,
         scope: AskScope,
     ) -> ApprovalFuture<'_, CancelScopeReceipt> {
-        Box::pin(async move {
-            if access.scope != scope {
-                return Err(ApprovalError::NotFound);
-            }
-            self.project(self.store.close_pending(Some(scope), None).await?)
-        })
+        Box::pin(async move { self.project(self.store.close_pending(Some(scope), None).await?) })
     }
 }

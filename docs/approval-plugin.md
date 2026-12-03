@@ -4,7 +4,7 @@ PermissionApprovalPlugin 提供 codeagent.approval.ask 服务，负责请求、�
 
 新审批使用内存后端，重启后旧请求失效。存储替换点是 ApprovalStoreFactory / ApprovalStore。现有 codeagent.approvals.runtime 和 Turn 持久恢复链保持原行为。
 
-TODO(权限审批衔接)：Ask 的独立服务可用；真实工具/权限事件如何映射到创建请求、可信访问范围、关联键、参数摘要及 Always 计划尚未接入，见[权限待接入清单](permission-framework.md#上游权限事件待接入)。
+TODO(权限审批衔接)：Ask 的独立服务可用；真实工具/权限事件如何映射到创建请求、请求范围、关联键、参数摘要及 Always 计划尚未接入，见[权限待接入清单](permission-framework.md#上游权限事件待接入)。
 
 ## 公共方法与身份
 
@@ -18,7 +18,7 @@ TODO(权限审批衔接)：Ask 的独立服务可用；真实工具/权限事件
 | cancel_permission_ask | 取消一个 Pending 请求 |
 | cancel_scope_permission_asks | 取消同一 scope 内的 Pending 请求 |
 
-通过 Cordis 的 PermissionApprovalService 调用这些方法。ApprovalAccess 来自可信宿主认证上下文，绑定 subject、workspace、session 及回复权限；接入层负责建立该上下文。请求表单与 Reply 不能自行扩张身份或授权范围。不匹配的访问返回 NotFound。
+通过 Cordis 的 PermissionApprovalService 调用这些方法。插件不做身份认证和访问控制，谁能调用这些方法由 SDK 或 server 统一处理。每个请求带有自己的范围（subject、workspace、session），用于确定它属于哪个会话。
 
 ## 创建、回复与状态
 
@@ -59,7 +59,7 @@ ApprovalEffectHandler 提供 descriptor、validate、apply。计划固定 handle
 | RuleGrantEffect | 调用 RuleManagementService.grant_permission_rules；规则和回执同事务，旧重试不恢复用户后来删除的规则 |
 | SessionModeGrantEffect | 调用 SessionPermissionModeService.compare_and_set_session_permission_mode；会话版本变化时不覆盖用户的新选择 |
 
-可信申请方提供冻结的长期授权计划。组合根在相应业务服务可用时装配桥接。长期授权实际写入不等于所有未来调用都会自动放行；后续裁决仍遵循模式和其他策略，见[权限结果合并规则](permission-framework.md#权限判断怎么走)。
+调用方提供固定的长期授权计划。组合根在相应业务服务可用时装配桥接。长期授权实际写入不等于所有未来调用都会自动放行；后续裁决仍遵循模式和其他策略，见[权限结果合并规则](permission-framework.md#权限判断怎么走)。
 
 ## 等待、取消、容量与通知
 

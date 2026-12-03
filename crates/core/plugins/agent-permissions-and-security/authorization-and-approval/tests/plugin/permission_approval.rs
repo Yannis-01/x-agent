@@ -18,25 +18,19 @@ async fn sdv_ask_independent() {
         ApprovalLimits::default(),
     )
     .await;
-    let created = m
-        .create_permission_ask(access(), request("k"))
-        .await
-        .unwrap();
+    let created = m.create_permission_ask(request("k")).await.unwrap();
     assert_eq!(
-        m.get_permission_ask(access(), created.request.id.clone())
+        m.get_permission_ask(created.request.id.clone())
             .await
             .unwrap(),
         created.request
     );
     let page = m
-        .get_pending_permission_asks(
-            access(),
-            PendingAskQuery {
-                scope: scope(),
-                after: None,
-                limit: 1,
-            },
-        )
+        .get_pending_permission_asks(PendingAskQuery {
+            scope: scope(),
+            after: None,
+            limit: 1,
+        })
         .await
         .unwrap();
     assert_eq!(page.requests.len(), 1);
@@ -54,7 +48,7 @@ async fn sdv_ask_memory_reset() {
     let clock = Arc::new(TestClock::default());
     let (first, m) = mount(&root, clock.clone(), ApprovalLimits::default()).await;
     let id = m
-        .create_permission_ask(access(), request("k"))
+        .create_permission_ask(request("k"))
         .await
         .unwrap()
         .request
@@ -62,13 +56,10 @@ async fn sdv_ask_memory_reset() {
     first.dispose().await.unwrap();
     let (second, new) = mount(&root, clock, ApprovalLimits::default()).await;
     assert!(matches!(
-        new.get_permission_ask(access(), id.clone()).await,
+        new.get_permission_ask(id.clone()).await,
         Err(ApprovalError::NotFound)
     ));
-    let fresh = new
-        .create_permission_ask(access(), request("k"))
-        .await
-        .unwrap();
+    let fresh = new.create_permission_ask(request("k")).await.unwrap();
     assert_ne!(fresh.request.id, id);
     second.dispose().await.unwrap();
 }
@@ -125,12 +116,12 @@ async fn sdv_ask_close_pending() {
     )
     .await;
     let id = m
-        .create_permission_ask(access(), request("k"))
+        .create_permission_ask(request("k"))
         .await
         .unwrap()
         .request
         .id;
-    let mut wait = Box::pin(m.wait_permission_approval(access(), id));
+    let mut wait = Box::pin(m.wait_permission_approval(id));
     pending(wait.as_mut()).await;
     let (disposed, result) = tokio::join!(owner.dispose(), wait);
     disposed.unwrap();

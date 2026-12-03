@@ -2,7 +2,7 @@ use crate::permission::{DecisionVote, EvaluationScope};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// Rule scope uses the same trusted evaluation identity.
+/// Rule scope uses the same evaluation identity.
 pub type RuleScope = EvaluationScope;
 
 /// 权限规则的来源。规则判断只区分“内置”和“用户”两类；用户类各来源合并使用，不按来源覆盖。

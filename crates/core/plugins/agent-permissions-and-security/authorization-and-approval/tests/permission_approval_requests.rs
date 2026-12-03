@@ -25,14 +25,8 @@ async fn sdv_ask_create_idempotent() {
         ..limits_with_default_timeout()
     };
     let (owner, m) = mount(&root, clock, limits).await;
-    let first = m
-        .create_permission_ask(access(), request("k"))
-        .await
-        .unwrap();
-    let second = m
-        .create_permission_ask(access(), request("k"))
-        .await
-        .unwrap();
+    let first = m.create_permission_ask(request("k")).await.unwrap();
+    let second = m.create_permission_ask(request("k")).await.unwrap();
     assert!(first.created);
     assert!(!second.created);
     assert_eq!(first.request.id, second.request.id);
@@ -53,9 +47,7 @@ async fn sdv_ask_create_conflict() {
         limits_with_default_timeout(),
     )
     .await;
-    m.create_permission_ask(access(), request("k"))
-        .await
-        .unwrap();
+    m.create_permission_ask(request("k")).await.unwrap();
     for change in 0..2 {
         let mut r = request("k");
         if change == 0 {
@@ -64,66 +56,19 @@ async fn sdv_ask_create_conflict() {
             r.presentation.message = "different".into();
         }
         assert!(matches!(
-            m.create_permission_ask(access(), r).await,
+            m.create_permission_ask(r).await,
             Err(ApprovalError::IdempotencyConflict)
         ));
     }
     let page = m
-        .get_pending_permission_asks(
-            access(),
-            PendingAskQuery {
-                scope: scope(),
-                after: None,
-                limit: 10,
-            },
-        )
+        .get_pending_permission_asks(PendingAskQuery {
+            scope: scope(),
+            after: None,
+            limit: 10,
+        })
         .await
         .unwrap();
     assert_eq!(page.requests.len(), 1);
-    owner.dispose().await.unwrap();
-}
-
-/// SDV for subject, workspace, session and reply authority.
-/// # Brief
-/// Unauthorized operations consistently return NotFound.
-#[tokio::test]
-async fn sdv_ask_scope_isolation() {
-    let runtime = runtime();
-    let (owner, m) = mount(
-        &runtime.context(),
-        Arc::new(TestClock::default()),
-        limits_with_default_timeout(),
-    )
-    .await;
-    let id = m
-        .create_permission_ask(access(), request("k"))
-        .await
-        .unwrap()
-        .request
-        .id;
-    for change in 0..3 {
-        let mut a = access();
-        match change {
-            0 => a.scope.subject = "bob".into(),
-            1 => a.scope.workspace = Some("other".into()),
-            _ => a.scope.session = Some("other".into()),
-        }
-        assert!(matches!(
-            m.get_permission_ask(a, id.clone()).await,
-            Err(ApprovalError::NotFound)
-        ));
-    }
-    let mut readonly = access();
-    readonly.can_reply = false;
-    assert!(matches!(
-        m.reply_permission_approval(readonly, reply(&id, "r", ReplyChoice::Once))
-            .await,
-        Err(ApprovalError::NotFound)
-    ));
-    assert_eq!(
-        m.get_permission_ask(access(), id).await.unwrap().state,
-        AskState::Pending
-    );
     owner.dispose().await.unwrap();
 }
 
@@ -144,13 +89,13 @@ async fn sdv_ask_reply_choices() {
         (ReplyChoice::Reject, AskState::Rejected),
     ] {
         let id = m
-            .create_permission_ask(access(), request(&format!("{choice:?}")))
+            .create_permission_ask(request(&format!("{choice:?}")))
             .await
             .unwrap()
             .request
             .id;
         let got = m
-            .reply_permission_approval(access(), reply(&id, "r", choice))
+            .reply_permission_approval(reply(&id, "r", choice))
             .await
             .unwrap();
         assert!(got.applied);
@@ -181,7 +126,7 @@ async fn sdv_ask_state_matrix() {
             )
             .await;
             let id = m
-                .create_permission_ask(access(), request("k"))
+                .create_permission_ask(request("k"))
                 .await
                 .unwrap()
                 .request
@@ -189,40 +134,34 @@ async fn sdv_ask_state_matrix() {
             match initial {
                 AskState::Pending => {}
                 AskState::Approved => {
-                    m.reply_permission_approval(access(), reply(&id, "seed", ReplyChoice::Once))
+                    m.reply_permission_approval(reply(&id, "seed", ReplyChoice::Once))
                         .await
                         .unwrap();
                 }
                 AskState::Rejected => {
-                    m.reply_permission_approval(access(), reply(&id, "seed", ReplyChoice::Reject))
+                    m.reply_permission_approval(reply(&id, "seed", ReplyChoice::Reject))
                         .await
                         .unwrap();
                 }
                 AskState::Cancelled => {
-                    m.cancel_permission_ask(
-                        access(),
-                        CancelAsk {
-                            request_id: id.clone(),
-                            command_id: "seed".into(),
-                        },
-                    )
+                    m.cancel_permission_ask(CancelAsk {
+                        request_id: id.clone(),
+                        command_id: "seed".into(),
+                    })
                     .await
                     .unwrap();
                 }
                 AskState::Expired => {
                     clock.advance(120000);
                     assert_eq!(
-                        m.get_permission_ask(access(), id.clone())
-                            .await
-                            .unwrap()
-                            .state,
+                        m.get_permission_ask(id.clone()).await.unwrap().state,
                         AskState::Expired
                     );
                 }
             }
             if action == 4 {
                 clock.advance(120000);
-                let got = m.get_permission_ask(access(), id.clone()).await.unwrap();
+                let got = m.get_permission_ask(id.clone()).await.unwrap();
                 assert_eq!(
                     got.state,
                     if initial == AskState::Pending {
@@ -233,23 +172,17 @@ async fn sdv_ask_state_matrix() {
                 );
             } else {
                 let result = if action == 3 {
-                    m.cancel_permission_ask(
-                        access(),
-                        CancelAsk {
-                            request_id: id.clone(),
-                            command_id: "new".into(),
-                        },
-                    )
+                    m.cancel_permission_ask(CancelAsk {
+                        request_id: id.clone(),
+                        command_id: "new".into(),
+                    })
                     .await
                 } else {
-                    m.reply_permission_approval(
-                        access(),
-                        reply(
-                            &id,
-                            "new",
-                            [ReplyChoice::Once, ReplyChoice::Always, ReplyChoice::Reject][action],
-                        ),
-                    )
+                    m.reply_permission_approval(reply(
+                        &id,
+                        "new",
+                        [ReplyChoice::Once, ReplyChoice::Always, ReplyChoice::Reject][action],
+                    ))
                     .await
                 };
                 if initial != AskState::Pending {
@@ -287,20 +220,14 @@ async fn sdv_ask_reply_replay() {
     )
     .await;
     let id = m
-        .create_permission_ask(access(), request("k"))
+        .create_permission_ask(request("k"))
         .await
         .unwrap()
         .request
         .id;
     let r = reply(&id, "cmd", ReplyChoice::Once);
-    let first = m
-        .reply_permission_approval(access(), r.clone())
-        .await
-        .unwrap();
-    let again = m
-        .reply_permission_approval(access(), r.clone())
-        .await
-        .unwrap();
+    let first = m.reply_permission_approval(r.clone()).await.unwrap();
+    let again = m.reply_permission_approval(r.clone()).await.unwrap();
     assert!(!again.applied);
     assert!(again.replayed);
     assert_eq!(again.decision_id, first.decision_id);
@@ -308,17 +235,14 @@ async fn sdv_ask_reply_replay() {
     let mut changed = r;
     changed.message = Some("changed".into());
     assert!(matches!(
-        m.reply_permission_approval(access(), changed).await,
+        m.reply_permission_approval(changed).await,
         Err(ApprovalError::IdempotencyConflict)
     ));
     assert!(matches!(
-        m.cancel_permission_ask(
-            access(),
-            CancelAsk {
-                request_id: id,
-                command_id: "cmd".into()
-            }
-        )
+        m.cancel_permission_ask(CancelAsk {
+            request_id: id,
+            command_id: "cmd".into()
+        })
         .await,
         Err(ApprovalError::IdempotencyConflict)
     ));
@@ -338,20 +262,17 @@ async fn sdv_ask_terminal_race() {
     )
     .await;
     let id = m
-        .create_permission_ask(access(), request("k"))
+        .create_permission_ask(request("k"))
         .await
         .unwrap()
         .request
         .id;
     let (x, y) = tokio::join!(
-        m.reply_permission_approval(access(), reply(&id, "r", ReplyChoice::Once)),
-        m.cancel_permission_ask(
-            access(),
-            CancelAsk {
-                request_id: id.clone(),
-                command_id: "c".into()
-            }
-        )
+        m.reply_permission_approval(reply(&id, "r", ReplyChoice::Once)),
+        m.cancel_permission_ask(CancelAsk {
+            request_id: id.clone(),
+            command_id: "c".into()
+        })
     );
     assert!(matches!(
         (&x, &y),
@@ -374,14 +295,14 @@ async fn sdv_ask_waiter() {
     )
     .await;
     let id = m
-        .create_permission_ask(access(), request("k"))
+        .create_permission_ask(request("k"))
         .await
         .unwrap()
         .request
         .id;
-    let mut wait = Box::pin(m.wait_permission_approval(access(), id.clone()));
+    let mut wait = Box::pin(m.wait_permission_approval(id.clone()));
     pending(wait.as_mut()).await;
-    m.reply_permission_approval(access(), reply(&id, "r", ReplyChoice::Once))
+    m.reply_permission_approval(reply(&id, "r", ReplyChoice::Once))
         .await
         .unwrap();
     assert_eq!(wait.await.unwrap().state, AskState::Approved);
@@ -401,19 +322,16 @@ async fn sdv_ask_reply_before_wait() {
     )
     .await;
     let id = m
-        .create_permission_ask(access(), request("k"))
+        .create_permission_ask(request("k"))
         .await
         .unwrap()
         .request
         .id;
-    m.reply_permission_approval(access(), reply(&id, "r", ReplyChoice::Once))
+    m.reply_permission_approval(reply(&id, "r", ReplyChoice::Once))
         .await
         .unwrap();
     assert_eq!(
-        m.wait_permission_approval(access(), id)
-            .await
-            .unwrap()
-            .state,
+        m.wait_permission_approval(id).await.unwrap().state,
         AskState::Approved
     );
     owner.dispose().await.unwrap();
@@ -432,24 +350,21 @@ async fn sdv_ask_multiple_waiters() {
     )
     .await;
     let id = m
-        .create_permission_ask(access(), request("k"))
+        .create_permission_ask(request("k"))
         .await
         .unwrap()
         .request
         .id;
-    let mut a = Box::pin(m.wait_permission_approval(access(), id.clone()));
-    let mut b = Box::pin(m.wait_permission_approval(access(), id.clone()));
+    let mut a = Box::pin(m.wait_permission_approval(id.clone()));
+    let mut b = Box::pin(m.wait_permission_approval(id.clone()));
     pending(a.as_mut()).await;
     pending(b.as_mut()).await;
     drop(a);
     assert_eq!(
-        m.get_permission_ask(access(), id.clone())
-            .await
-            .unwrap()
-            .state,
+        m.get_permission_ask(id.clone()).await.unwrap().state,
         AskState::Pending
     );
-    m.reply_permission_approval(access(), reply(&id, "r", ReplyChoice::Reject))
+    m.reply_permission_approval(reply(&id, "r", ReplyChoice::Reject))
         .await
         .unwrap();
     assert_eq!(b.await.unwrap().state, AskState::Rejected);
@@ -470,40 +385,31 @@ async fn sdv_ask_deadline_boundary() {
     )
     .await;
     let id = m
-        .create_permission_ask(access(), request("k"))
+        .create_permission_ask(request("k"))
         .await
         .unwrap()
         .request
         .id;
     clock.advance(120000);
     assert!(matches!(
-        m.reply_permission_approval(access(), reply(&id, "r", ReplyChoice::Once))
+        m.reply_permission_approval(reply(&id, "r", ReplyChoice::Once))
             .await,
         Err(ApprovalError::AlreadyFinalized(AskState::Expired))
     ));
     assert!(matches!(
-        m.cancel_permission_ask(
-            access(),
-            CancelAsk {
-                request_id: id.clone(),
-                command_id: "c".into()
-            }
-        )
+        m.cancel_permission_ask(CancelAsk {
+            request_id: id.clone(),
+            command_id: "c".into()
+        })
         .await,
         Err(ApprovalError::AlreadyFinalized(AskState::Expired))
     ));
     assert_eq!(
-        m.get_permission_ask(access(), id.clone())
-            .await
-            .unwrap()
-            .state,
+        m.get_permission_ask(id.clone()).await.unwrap().state,
         AskState::Expired
     );
     assert_eq!(
-        m.wait_permission_approval(access(), id)
-            .await
-            .unwrap()
-            .state,
+        m.wait_permission_approval(id).await.unwrap().state,
         AskState::Expired
     );
     owner.dispose().await.unwrap();
@@ -529,46 +435,40 @@ async fn sdv_ask_limits() {
         let mut r = request("invalid");
         r.timeout = Some(duration);
         assert!(matches!(
-            m.create_permission_ask(access(), r).await,
+            m.create_permission_ask(r).await,
             Err(ApprovalError::InvalidRequest(_))
         ));
     }
     let id = m
-        .create_permission_ask(access(), request("k"))
+        .create_permission_ask(request("k"))
         .await
         .unwrap()
         .request
         .id;
     assert!(matches!(
-        m.create_permission_ask(access(), request("extra")).await,
+        m.create_permission_ask(request("extra")).await,
         Err(ApprovalError::CapacityExceeded)
     ));
     assert!(matches!(
-        m.get_pending_permission_asks(
-            access(),
-            PendingAskQuery {
-                scope: scope(),
-                after: None,
-                limit: 2
-            }
-        )
+        m.get_pending_permission_asks(PendingAskQuery {
+            scope: scope(),
+            after: None,
+            limit: 2
+        })
         .await,
         Err(ApprovalError::CapacityExceeded)
     ));
-    let mut a = Box::pin(m.wait_permission_approval(access(), id.clone()));
+    let mut a = Box::pin(m.wait_permission_approval(id.clone()));
     pending(a.as_mut()).await;
     assert!(matches!(
-        m.wait_permission_approval(access(), id.clone()).await,
+        m.wait_permission_approval(id.clone()).await,
         Err(ApprovalError::CapacityExceeded)
     ));
     drop(a);
-    m.cancel_permission_ask(
-        access(),
-        CancelAsk {
-            request_id: id,
-            command_id: "c".into(),
-        },
-    )
+    m.cancel_permission_ask(CancelAsk {
+        request_id: id,
+        command_id: "c".into(),
+    })
     .await
     .unwrap();
     owner.dispose().await.unwrap();
@@ -587,19 +487,19 @@ async fn sdv_ask_retention() {
     };
     let (owner, m) = mount(&runtime.context(), clock.clone(), limits).await;
     let id = m
-        .create_permission_ask(access(), request("k"))
+        .create_permission_ask(request("k"))
         .await
         .unwrap()
         .request
         .id;
-    let mut wait = Box::pin(m.wait_permission_approval(access(), id.clone()));
+    let mut wait = Box::pin(m.wait_permission_approval(id.clone()));
     pending(wait.as_mut()).await;
-    m.reply_permission_approval(access(), reply(&id, "r", ReplyChoice::Once))
+    m.reply_permission_approval(reply(&id, "r", ReplyChoice::Once))
         .await
         .unwrap();
     clock.advance(11);
     assert!(matches!(
-        m.get_permission_ask(access(), id).await,
+        m.get_permission_ask(id).await,
         Err(ApprovalError::NotFound)
     ));
     assert_eq!(wait.await.unwrap().state, AskState::Approved);
@@ -649,19 +549,19 @@ async fn sdv_ask_event_failure() {
     )
     .await;
     let id = m
-        .create_permission_ask(access(), request("k"))
+        .create_permission_ask(request("k"))
         .await
         .unwrap()
         .request
         .id;
-    let mut wait = Box::pin(m.wait_permission_approval(access(), id.clone()));
+    let mut wait = Box::pin(m.wait_permission_approval(id.clone()));
     pending(wait.as_mut()).await;
-    m.reply_permission_approval(access(), reply(&id, "r", ReplyChoice::Once))
+    m.reply_permission_approval(reply(&id, "r", ReplyChoice::Once))
         .await
         .unwrap();
     assert_eq!(wait.await.unwrap().state, AskState::Approved);
     assert_eq!(
-        m.get_permission_ask(access(), id).await.unwrap().state,
+        m.get_permission_ask(id).await.unwrap().state,
         AskState::Approved
     );
     owner.dispose().await.unwrap();

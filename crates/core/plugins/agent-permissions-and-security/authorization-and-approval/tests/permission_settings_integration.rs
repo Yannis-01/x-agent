@@ -31,7 +31,7 @@ use permission_approval_contracts::services::permission_approval::PermissionAppr
 use permission_approval_contracts::services::permission_rules::EditPermissionRulesService;
 use serde_json::json;
 use std::sync::Arc;
-use support::permission_approval::{TestManager, access, request as ask_request};
+use support::permission_approval::{TestManager, request as ask_request};
 use support::permission_evaluate::{evaluate_request, request, runtime, scope};
 
 fn write_settings(name: &str, body: &str) -> (Arc<SettingsEngine>, std::path::PathBuf) {
@@ -209,14 +209,14 @@ async fn sdv_approval_timeout_from_configuration_plugin() {
         .unwrap();
     let manager = TestManager(root.get::<PermissionApprovalService>().unwrap());
     let id = manager
-        .create_permission_ask(access(), ask_request("timeout"))
+        .create_permission_ask(ask_request("timeout"))
         .await
         .unwrap()
         .request
         .id;
     let waited = tokio::time::timeout(
         std::time::Duration::from_secs(5),
-        manager.wait_permission_approval(access(), id.clone()),
+        manager.wait_permission_approval(id.clone()),
     )
     .await
     .expect("ask should reach a final state")

@@ -16,7 +16,7 @@ use std::{
 /// 工具运行时发起询问时提供的、本处理器需要的资料。
 #[derive(Clone, Debug)]
 pub struct ToolExecuteAskRequest {
-    /// 发起调用的可信主体。
+    /// 发起调用的主体。
     pub subject: String,
     /// 工作区标识。
     pub workspace: Option<String>,
@@ -216,13 +216,8 @@ impl ResolveToolExecuteAsk for dyn ManagePermissionApproval {
             workspace: request.workspace.clone(),
             session: request.session.clone(),
         };
-        // 处理方只创建和等待，不代替用户回复。
-        let access = ApprovalAccess {
-            scope,
-            can_reply: false,
-        };
         let create = CreateAskRequest {
-            scope: access.scope.clone(),
+            scope,
             // 同一次工具调用的重复询问使用同一个键，不会重复创建审批请求。
             idempotency_key: format!("tool.execute.ask:{}", request.call_id),
             correlation: AskCorrelation {
@@ -234,13 +229,10 @@ impl ResolveToolExecuteAsk for dyn ManagePermissionApproval {
             timeout: None,
             always_plan: Some(always_allow_plan(&request)),
         };
-        let Ok(receipt) = self.create_permission_ask(access.clone(), create).await else {
+        let Ok(receipt) = self.create_permission_ask(create).await else {
             return ToolExecuteAskResolution::Unavailable;
         };
-        let Ok(view) = self
-            .wait_permission_approval(access, receipt.request.id)
-            .await
-        else {
+        let Ok(view) = self.wait_permission_approval(receipt.request.id).await else {
             return ToolExecuteAskResolution::Unavailable;
         };
         match view.state {

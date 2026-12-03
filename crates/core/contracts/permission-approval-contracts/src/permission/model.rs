@@ -47,13 +47,13 @@ pub enum PermissionError {
     StoreFailure(String),
 }
 
-/// 本次权限判断所属的可信调用上下文：主体、工作区和会话标识。
+/// 本次权限判断所属的范围：主体、工作区和会话标识。
 /// 由宿主/调用入口传入，scope.session 对应 sessionId。
-/// TODO(权限请求映射)：确认真实事件的 sessionId 路径，以及主体/工作区由谁提供、如何可信建立。
+/// TODO(权限请求映射)：确认真实事件的 sessionId 路径，以及主体/工作区由谁提供。
 /// 这里是内部状态作用域，不表示真实事件已经具有这些同名字段。
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
 pub struct EvaluationScope {
-    /// 已认证的调用主体。
+    /// 发起调用的主体。
     pub subject: String,
     /// 可选的工作区标识。
     pub workspace: Option<String>,

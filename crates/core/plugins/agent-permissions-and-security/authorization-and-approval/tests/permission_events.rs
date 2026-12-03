@@ -4,7 +4,7 @@ use permission_approval_contracts::permission_approval::*;
 use permission_approval_contracts::services::permission::events::*;
 use serde_json::json;
 use std::sync::{Arc, Mutex};
-use support::permission_approval::{TestClock, access, reply, request};
+use support::permission_approval::{TestClock, reply, request};
 
 type Log<T> = Arc<Mutex<Vec<T>>>;
 
@@ -81,12 +81,7 @@ async fn sdv_permission_asked_and_replied() {
     .await;
     let mut r = request("k");
     r.presentation.details = json!({ "tool": "Bash", "arguments": { "command": "git push" }, "tool_call": { "callID": "call-1" }, "patterns": [], "always": [] });
-    let id = m
-        .create_permission_ask(access(), r)
-        .await
-        .unwrap()
-        .request
-        .id;
+    let id = m.create_permission_ask(r).await.unwrap().request.id;
     let asked = take(&asked_log);
     assert_eq!(asked.len(), 1);
     assert_eq!(asked[0].id, id);
@@ -98,7 +93,7 @@ async fn sdv_permission_asked_and_replied() {
     );
     assert_eq!(asked[0].metadata["is_danger"], json!(false));
     assert_microsecond_timestamp(asked[0].timestamp);
-    m.reply_permission_approval(access(), reply(&id, "r1", ReplyChoice::Once))
+    m.reply_permission_approval(reply(&id, "r1", ReplyChoice::Once))
         .await
         .unwrap();
     let replied = take(&replied_log);
@@ -199,16 +194,13 @@ async fn sdv_permission_timeout_events() {
     let clock = Arc::new(TestClock::default());
     let (owner, m) = support::permission_approval::mount(&root, clock.clone(), limits).await;
     let id = m
-        .create_permission_ask(access(), request("k"))
+        .create_permission_ask(request("k"))
         .await
         .unwrap()
         .request
         .id;
     clock.advance(5_000);
-    let waited = m
-        .wait_permission_approval(access(), id.clone())
-        .await
-        .unwrap();
+    let waited = m.wait_permission_approval(id.clone()).await.unwrap();
     assert_eq!(waited.state, AskState::Expired);
     let timeouts = take(&timeout_log);
     let replied = take(&replied_log);
@@ -293,14 +285,9 @@ async fn sdv_permission_asked_agent_fields() {
     plain.presentation.details = json!({ "tool": "Bash" });
     let mut with_agent = request("agent");
     with_agent.presentation.details = json!({ "tool": "Bash", "agent": { "id": "worker@team", "name": "Worker", "color": "#ff0000" } });
-    let plain_id = m
-        .create_permission_ask(access(), plain)
-        .await
-        .unwrap()
-        .request
-        .id;
+    let plain_id = m.create_permission_ask(plain).await.unwrap().request.id;
     let agent_id = m
-        .create_permission_ask(access(), with_agent)
+        .create_permission_ask(with_agent)
         .await
         .unwrap()
         .request

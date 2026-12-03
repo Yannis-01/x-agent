@@ -37,12 +37,6 @@ pub fn scope() -> AskScope {
         session: Some("s".into()),
     }
 }
-pub fn access() -> ApprovalAccess {
-    ApprovalAccess {
-        scope: scope(),
-        can_reply: true,
-    }
-}
 pub fn request(key: &str) -> CreateAskRequest {
     CreateAskRequest {
         scope: scope(),
@@ -71,99 +65,73 @@ pub fn reply(id: &str, command: &str, choice: ReplyChoice) -> ReplyAsk {
 }
 pub struct TestManager(pub ServiceRef<PermissionApprovalService>);
 impl ManagePermissionApproval for TestManager {
-    fn create_permission_ask(
-        &self,
-        a: ApprovalAccess,
-        r: CreateAskRequest,
-    ) -> ApprovalFuture<'_, CreateAskReceipt> {
+    fn create_permission_ask(&self, r: CreateAskRequest) -> ApprovalFuture<'_, CreateAskReceipt> {
         Box::pin(async move {
             self.0
-                .call_async(|s, _| async move { s.create_permission_ask(a, r).await })
+                .call_async(|s, _| async move { s.create_permission_ask(r).await })
                 .await
                 .map_err(|_| ApprovalError::Unavailable)?
         })
     }
-    fn get_permission_ask(
-        &self,
-        a: ApprovalAccess,
-        id: String,
-    ) -> ApprovalFuture<'_, AskRequestView> {
+    fn get_permission_ask(&self, id: String) -> ApprovalFuture<'_, AskRequestView> {
         Box::pin(async move {
             self.0
-                .call_async(|s, _| async move { s.get_permission_ask(a, id).await })
+                .call_async(|s, _| async move { s.get_permission_ask(id).await })
                 .await
                 .map_err(|_| ApprovalError::Unavailable)?
         })
     }
     fn get_pending_permission_asks(
         &self,
-        a: ApprovalAccess,
         q: PendingAskQuery,
     ) -> ApprovalFuture<'_, PendingAskPage> {
         Box::pin(async move {
             self.0
-                .call_async(|s, _| async move { s.get_pending_permission_asks(a, q).await })
+                .call_async(|s, _| async move { s.get_pending_permission_asks(q).await })
                 .await
                 .map_err(|_| ApprovalError::Unavailable)?
         })
     }
     fn list_pending_permissions(
         &self,
-        a: ApprovalAccess,
         q: ListPendingPermissionsQuery,
     ) -> ApprovalFuture<'_, PendingPermissions> {
         Box::pin(async move {
             self.0
-                .call_async(|s, _| async move { s.list_pending_permissions(a, q).await })
+                .call_async(|s, _| async move { s.list_pending_permissions(q).await })
                 .await
                 .map_err(|_| ApprovalError::Unavailable)?
         })
     }
-    fn reply_permission_approval(
-        &self,
-        a: ApprovalAccess,
-        r: ReplyAsk,
-    ) -> ApprovalFuture<'_, ReplyReceipt> {
+    fn reply_permission_approval(&self, r: ReplyAsk) -> ApprovalFuture<'_, ReplyReceipt> {
         Box::pin(async move {
             self.0
-                .call_async(|s, _| async move { s.reply_permission_approval(a, r).await })
+                .call_async(|s, _| async move { s.reply_permission_approval(r).await })
                 .await
                 .map_err(|_| ApprovalError::Unavailable)?
         })
     }
-    fn wait_permission_approval(
-        &self,
-        a: ApprovalAccess,
-        id: String,
-    ) -> ApprovalFuture<'_, AskResolution> {
+    fn wait_permission_approval(&self, id: String) -> ApprovalFuture<'_, AskResolution> {
         Box::pin(async move {
             self.0
-                .call_async(|s, _| async move { s.wait_permission_approval(a, id).await })
+                .call_async(|s, _| async move { s.wait_permission_approval(id).await })
                 .await
                 .map_err(|_| ApprovalError::Unavailable)?
         })
     }
-    fn cancel_permission_ask(
-        &self,
-        a: ApprovalAccess,
-        r: CancelAsk,
-    ) -> ApprovalFuture<'_, CancelReceipt> {
+    fn cancel_permission_ask(&self, r: CancelAsk) -> ApprovalFuture<'_, CancelReceipt> {
         Box::pin(async move {
             self.0
-                .call_async(|s, _| async move { s.cancel_permission_ask(a, r).await })
+                .call_async(|s, _| async move { s.cancel_permission_ask(r).await })
                 .await
                 .map_err(|_| ApprovalError::Unavailable)?
         })
     }
-    fn cancel_scope_permission_asks(
-        &self,
-        a: ApprovalAccess,
-        s: AskScope,
-    ) -> ApprovalFuture<'_, CancelScopeReceipt> {
+    fn cancel_scope_permission_asks(&self, s: AskScope) -> ApprovalFuture<'_, CancelScopeReceipt> {
         Box::pin(async move {
             self.0
                 .call_async(
-                    |backend, _| async move { backend.cancel_scope_permission_asks(a, s).await },
+                    |backend, _| async move { backend.cancel_scope_permission_asks(s).await },
                 )
                 .await
                 .map_err(|_| ApprovalError::Unavailable)?

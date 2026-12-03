@@ -17,63 +17,37 @@ impl Service for PermissionApprovalService {
     const NAME: &'static str = "codeagent.approval.ask";
 }
 impl ManagePermissionApproval for PermissionApprovalService {
-    fn create_permission_ask(
-        &self,
-        a: ApprovalAccess,
-        r: CreateAskRequest,
-    ) -> ApprovalFuture<'_, CreateAskReceipt> {
+    fn create_permission_ask(&self, r: CreateAskRequest) -> ApprovalFuture<'_, CreateAskReceipt> {
         // 接收创建请求后进入协调器：校验、判重、保存，再返回创建回执。
-        self.0.create_permission_ask(a, r)
+        self.0.create_permission_ask(r)
     }
-    fn get_permission_ask(
-        &self,
-        a: ApprovalAccess,
-        id: String,
-    ) -> ApprovalFuture<'_, AskRequestView> {
-        self.0.get_permission_ask(a, id)
+    fn get_permission_ask(&self, id: String) -> ApprovalFuture<'_, AskRequestView> {
+        self.0.get_permission_ask(id)
     }
     fn get_pending_permission_asks(
         &self,
-        a: ApprovalAccess,
         q: PendingAskQuery,
     ) -> ApprovalFuture<'_, PendingAskPage> {
-        self.0.get_pending_permission_asks(a, q)
+        self.0.get_pending_permission_asks(q)
     }
     /// 列出全部待审批请求，转发给业务实现。
     fn list_pending_permissions(
         &self,
-        a: ApprovalAccess,
         q: ListPendingPermissionsQuery,
     ) -> ApprovalFuture<'_, PendingPermissions> {
-        self.0.list_pending_permissions(a, q)
+        self.0.list_pending_permissions(q)
     }
-    fn reply_permission_approval(
-        &self,
-        a: ApprovalAccess,
-        r: ReplyAsk,
-    ) -> ApprovalFuture<'_, ReplyReceipt> {
+    fn reply_permission_approval(&self, r: ReplyAsk) -> ApprovalFuture<'_, ReplyReceipt> {
         // 回复由协调器处理 Once / Always / Reject 及状态竞争。
-        self.0.reply_permission_approval(a, r)
+        self.0.reply_permission_approval(r)
     }
-    fn wait_permission_approval(
-        &self,
-        a: ApprovalAccess,
-        id: String,
-    ) -> ApprovalFuture<'_, AskResolution> {
-        self.0.wait_permission_approval(a, id)
+    fn wait_permission_approval(&self, id: String) -> ApprovalFuture<'_, AskResolution> {
+        self.0.wait_permission_approval(id)
     }
-    fn cancel_permission_ask(
-        &self,
-        a: ApprovalAccess,
-        c: CancelAsk,
-    ) -> ApprovalFuture<'_, CancelReceipt> {
-        self.0.cancel_permission_ask(a, c)
+    fn cancel_permission_ask(&self, c: CancelAsk) -> ApprovalFuture<'_, CancelReceipt> {
+        self.0.cancel_permission_ask(c)
     }
-    fn cancel_scope_permission_asks(
-        &self,
-        a: ApprovalAccess,
-        s: AskScope,
-    ) -> ApprovalFuture<'_, CancelScopeReceipt> {
-        self.0.cancel_scope_permission_asks(a, s)
+    fn cancel_scope_permission_asks(&self, s: AskScope) -> ApprovalFuture<'_, CancelScopeReceipt> {
+        self.0.cancel_scope_permission_asks(s)
     }
 }

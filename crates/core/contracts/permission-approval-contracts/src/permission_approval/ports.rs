@@ -13,68 +13,29 @@ pub trait ManagePermissionApproval: Send + Sync {
     /// Create a request or return its retained semantic equivalent.
     fn create_permission_ask(
         &self,
-        access: ApprovalAccess,
         request: CreateAskRequest,
     ) -> ApprovalFuture<'_, CreateAskReceipt>;
     /// Read the current record.
-    fn get_permission_ask(
-        &self,
-        access: ApprovalAccess,
-        id: String,
-    ) -> ApprovalFuture<'_, AskRequestView>;
-    /// List requests in the exact authorized scope.
+    fn get_permission_ask(&self, id: String) -> ApprovalFuture<'_, AskRequestView>;
+    /// 按会话范围列出待审批请求。
     fn get_pending_permission_asks(
         &self,
-        access: ApprovalAccess,
         query: PendingAskQuery,
     ) -> ApprovalFuture<'_, PendingAskPage>;
     /// Submit or replay a user decision.
-    fn reply_permission_approval(
-        &self,
-        access: ApprovalAccess,
-        command: ReplyAsk,
-    ) -> ApprovalFuture<'_, ReplyReceipt>;
+    fn reply_permission_approval(&self, command: ReplyAsk) -> ApprovalFuture<'_, ReplyReceipt>;
     /// SDK HTTP 接口 permission.list：返回全部待审批请求，字段与接口规格一致。
     /// directory 和 workspace 目前只是兼容字段。
     fn list_pending_permissions(
         &self,
-        a: ApprovalAccess,
         q: ListPendingPermissionsQuery,
-    ) -> ApprovalFuture<'_, PendingPermissions> {
-        Box::pin(async move {
-            let _ = q;
-            let scope = a.scope.clone();
-            let page = self
-                .get_pending_permission_asks(
-                    a,
-                    PendingAskQuery {
-                        scope,
-                        after: None,
-                        limit: DEFAULT_PENDING_PAGE_SIZE,
-                    },
-                )
-                .await?;
-            Ok(PendingPermissions {
-                permissions: page
-                    .requests
-                    .iter()
-                    .map(PendingPermission::from_view)
-                    .collect(),
-            })
-        })
-    }
+    ) -> ApprovalFuture<'_, PendingPermissions>;
     /// SDK HTTP 接口 permission.reply：允许一次、始终允许或拒绝。
     /// 返回 true 表示成功；同一个请求重复回复也返回 true。
     /// 请求不存在返回 NotFound，请求已取消或过期返回 Gone。
-    fn reply_permission(
-        &self,
-        a: ApprovalAccess,
-        command: ReplyPermission,
-    ) -> ApprovalFuture<'_, bool> {
+    fn reply_permission(&self, command: ReplyPermission) -> ApprovalFuture<'_, bool> {
         Box::pin(async move {
-            let current = self
-                .get_permission_ask(a.clone(), command.request_id.clone())
-                .await?;
+            let current = self.get_permission_ask(command.request_id.clone()).await?;
             match current.state {
                 AskState::Cancelled | AskState::Expired => {
                     return Err(ApprovalError::Gone(current.state));
@@ -83,35 +44,23 @@ pub trait ManagePermissionApproval: Send + Sync {
                 AskState::Pending => {}
             }
             let choice = command.reply.unwrap_or(ReplyChoice::Reject);
-            self.reply_permission_approval(
-                a,
-                ReplyAsk {
-                    request_id: command.request_id,
-                    command_id: format!("sdk.reply:{choice:?}"),
-                    choice,
-                    message: command.message,
-                },
-            )
+            self.reply_permission_approval(ReplyAsk {
+                request_id: command.request_id,
+                command_id: format!("sdk.reply:{choice:?}"),
+                choice,
+                message: command.message,
+            })
             .await
             .map(|_| true)
         })
     }
     /// Observe until the request and any effect are complete.
-    fn wait_permission_approval(
-        &self,
-        access: ApprovalAccess,
-        id: String,
-    ) -> ApprovalFuture<'_, AskResolution>;
+    fn wait_permission_approval(&self, id: String) -> ApprovalFuture<'_, AskResolution>;
     /// Cancel one Pending request.
-    fn cancel_permission_ask(
-        &self,
-        access: ApprovalAccess,
-        command: CancelAsk,
-    ) -> ApprovalFuture<'_, CancelReceipt>;
-    /// Cancel Pending requests within a trusted scope.
+    fn cancel_permission_ask(&self, command: CancelAsk) -> ApprovalFuture<'_, CancelReceipt>;
+    /// 取消某个会话范围内的待审批请求。
     fn cancel_scope_permission_asks(
         &self,
-        access: ApprovalAccess,
         scope: AskScope,
     ) -> ApprovalFuture<'_, CancelScopeReceipt>;
 }

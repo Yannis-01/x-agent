@@ -52,7 +52,7 @@ pub struct ModeSelectionReceipt {
 }
 
 /// 会话权限模式的内存管理接口（Rust trait），实现是权限插件中的 SessionPermissionMode。
-/// 记录按可信 scope 隔离，其中 scope.session 就是 sessionId。所有操作只修改内存，不读写配置文件。
+/// 记录按 scope 区分，其中 scope.session 就是 sessionId。所有操作只修改内存，不读写配置文件。
 pub trait ManageSessionPermissionMode: Send + Sync {
     /// 新增或修改会话权限状态，并返回提交后的完整状态。
     /// 传入 Some(模式 ID) 时以它为目标：没有记录就直接建立，有记录就切换过去。

@@ -4,14 +4,13 @@ use permission_approval_contracts::permission_approval::*;
 
 pub(super) async fn create_permission_ask(
     permission_approval: &PermissionApproval,
-    access: ApprovalAccess,
     request: CreateAskRequest,
 ) -> Result<CreateAskReceipt, ApprovalError> {
-    // 1. 检查可信访问范围、请求身份、展示大小和超时配置。
-    permission_approval.validate_request(&access, &request)?;
+    // 1. 检查请求身份、展示大小和超时配置。
+    permission_approval.validate_request(&request)?;
     // 2. 先查同一语义的旧请求，重试直接复用，避免重复创建。
     if let Some(old) = permission_approval.store.lookup_creation(&request).await? {
-        match permission_approval.read(&access, old.view.id).await {
+        match permission_approval.read(old.view.id).await {
             Ok(old) => {
                 return Ok(CreateAskReceipt {
                     request: old.view,

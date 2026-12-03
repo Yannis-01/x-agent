@@ -2,25 +2,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::time::Duration;
 
-/// Trusted identity and request scope.
+/// 一次审批请求所属的范围：主体、工作区和会话。
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
 pub struct AskScope {
-    /// Authenticated subject.
+    /// 发起请求的主体。
     pub subject: String,
     /// Workspace boundary.
     pub workspace: Option<String>,
     /// Session boundary.
     pub session: Option<String>,
-}
-
-/// Access established by the trusted host, not by the request body.
-/// TODO(权限审批衔接)：权限事件进入审批时的可信访问上下文映射待对接；不从未验证的请求字段建立回复权限。
-#[derive(Clone, Debug)]
-pub struct ApprovalAccess {
-    /// Authorized scope.
-    pub scope: AskScope,
-    /// Whether this caller can submit user decisions.
-    pub can_reply: bool,
 }
 
 /// Immutable association with the applicant's operation.
@@ -60,7 +50,7 @@ pub struct CreateAskRequest {
     pub presentation: AskPresentation,
     /// Positive timeout or configured default.
     pub timeout: Option<Duration>,
-    /// Optional server-generated long-term authorization plan.
+    /// 可选的长期授权计划，由服务端生成。
     /// TODO(权限审批衔接)：真实调用方如何生成并提供授权计划尚未接入，不从原始事件自动推导。
     pub always_plan: Option<super::AlwaysAuthorizationPlan>,
 }
@@ -91,7 +81,7 @@ pub enum ReplyChoice {
     Reject,
 }
 
-/// A user decision; never supplies new authorization parameters.
+/// 用户的回复决定。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ReplyAsk {
     /// Target random request ID.
@@ -184,7 +174,7 @@ pub type AskResolution = AskRequestView;
 /// Pending list pagination is stable by random request ID.
 #[derive(Clone, Debug)]
 pub struct PendingAskQuery {
-    /// Exact authorized scope.
+    /// 请求所属的会话范围。
     pub scope: AskScope,
     /// Exclusive cursor.
     pub after: Option<String>,
@@ -221,7 +211,7 @@ pub enum ApprovalError {
     /// The choice was not offered.
     #[error("approval choice was not offered")]
     InvalidChoice,
-    /// Missing or unauthorized request.
+    /// 请求不存在。
     #[error("approval request not found")]
     NotFound,
     /// Retry key reused with different semantic input.

@@ -14,7 +14,7 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
-use support::permission_approval::{TestClock, TestManager, access, reply, request};
+use support::permission_approval::{TestClock, TestManager, reply, request};
 use support::permission_evaluate::runtime;
 
 struct NeverCancelled;
@@ -57,7 +57,7 @@ async fn mount_with(
 }
 
 async fn create(m: &TestManager, key: &str) -> String {
-    m.create_permission_ask(access(), request(key))
+    m.create_permission_ask(request(key))
         .await
         .unwrap()
         .request
@@ -65,7 +65,7 @@ async fn create(m: &TestManager, key: &str) -> String {
 }
 
 async fn state(m: &TestManager, id: &str) -> AskRequestView {
-    m.get_permission_ask(access(), id.to_owned()).await.unwrap()
+    m.get_permission_ask(id.to_owned()).await.unwrap()
 }
 
 /// SDV for the unset timeout.
@@ -81,12 +81,7 @@ async fn sdv_approval_no_timeout() {
     // 配置为 0 也表示永不超时。
     let mut zero = request("zero");
     zero.timeout = Some(Duration::ZERO);
-    let zero = m
-        .create_permission_ask(access(), zero)
-        .await
-        .unwrap()
-        .request
-        .id;
+    let zero = m.create_permission_ask(zero).await.unwrap().request.id;
     clock.advance(200_000);
     assert_eq!(state(&m, &zero).await.state, AskState::Pending);
     owner.dispose().await.unwrap();
@@ -107,13 +102,10 @@ async fn sdv_approval_timeout() {
     clock.advance(4_999);
     assert_eq!(state(&m, &id).await.state, AskState::Pending);
     clock.advance(1);
-    let waited = m
-        .wait_permission_approval(access(), id.clone())
-        .await
-        .unwrap();
+    let waited = m.wait_permission_approval(id.clone()).await.unwrap();
     assert_eq!(waited.state, AskState::Expired);
     assert!(matches!(
-        m.reply_permission_approval(access(), reply(&id, "late", ReplyChoice::Once))
+        m.reply_permission_approval(reply(&id, "late", ReplyChoice::Once))
             .await,
         Err(ApprovalError::AlreadyFinalized(AskState::Expired))
     ));
@@ -134,18 +126,18 @@ async fn sdv_approval_timeout_streak() {
     for streak in 1..=5 {
         let id = create(&m, &format!("t{streak}")).await;
         clock.advance(5_000);
-        let waited = m.wait_permission_approval(access(), id).await.unwrap();
+        let waited = m.wait_permission_approval(id).await.unwrap();
         assert_eq!(waited.state, AskState::Expired);
         assert_eq!(waited.notes.len(), usize::from(streak == 5), "{streak}");
     }
     // 用户正常回复后连续计数清零。
     let answered = create(&m, "answered").await;
-    m.reply_permission_approval(access(), reply(&answered, "r", ReplyChoice::Once))
+    m.reply_permission_approval(reply(&answered, "r", ReplyChoice::Once))
         .await
         .unwrap();
     let id = create(&m, "after").await;
     clock.advance(5_000);
-    let waited = m.wait_permission_approval(access(), id).await.unwrap();
+    let waited = m.wait_permission_approval(id).await.unwrap();
     assert!(waited.notes.is_empty());
     owner.dispose().await.unwrap();
 }
@@ -160,21 +152,18 @@ async fn sdv_approval_reject_cascade() {
     let first = create(&m, "a").await;
     let second = create(&m, "b").await;
     let third = create(&m, "c").await;
-    m.reply_permission_approval(access(), reply(&second, "r", ReplyChoice::Reject))
+    m.reply_permission_approval(reply(&second, "r", ReplyChoice::Reject))
         .await
         .unwrap();
     assert_eq!(state(&m, &second).await.state, AskState::Rejected);
     for id in [&first, &third] {
-        let view = m
-            .wait_permission_approval(access(), id.clone())
-            .await
-            .unwrap();
+        let view = m.wait_permission_approval(id.clone()).await.unwrap();
         assert_eq!(view.state, AskState::Cancelled);
         assert_eq!(view.cancelled_by.as_deref(), Some(second.as_str()));
     }
     // 对已经结束的请求再次拒绝不会改变它的状态。
     assert!(matches!(
-        m.reply_permission_approval(access(), reply(&first, "again", ReplyChoice::Reject))
+        m.reply_permission_approval(reply(&first, "again", ReplyChoice::Reject))
             .await,
         Err(ApprovalError::AlreadyFinalized(AskState::Cancelled))
     ));
@@ -190,7 +179,7 @@ async fn sdv_approval_once_isolated() {
     let (owner, _, m) = mount_with(&rt.context(), ApprovalLimits::default(), None, false).await;
     let first = create(&m, "a").await;
     let second = create(&m, "b").await;
-    m.reply_permission_approval(access(), reply(&first, "r", ReplyChoice::Once))
+    m.reply_permission_approval(reply(&first, "r", ReplyChoice::Once))
         .await
         .unwrap();
     assert_eq!(state(&m, &first).await.state, AskState::Approved);
@@ -325,16 +314,11 @@ async fn sdv_approval_always_rule_applies() {
     };
     let mut r = request("k");
     r.always_plan = Some(plan);
-    let id = m
-        .create_permission_ask(access(), r)
-        .await
-        .unwrap()
-        .request
-        .id;
-    m.reply_permission_approval(access(), reply(&id, "always", ReplyChoice::Always))
+    let id = m.create_permission_ask(r).await.unwrap().request.id;
+    m.reply_permission_approval(reply(&id, "always", ReplyChoice::Always))
         .await
         .unwrap();
-    let waited = m.wait_permission_approval(access(), id).await.unwrap();
+    let waited = m.wait_permission_approval(id).await.unwrap();
     assert_eq!(waited.state, AskState::Approved);
     assert!(matches!(
         waited.effect_state,
@@ -387,16 +371,11 @@ async fn sdv_approval_effect_failure() {
     .await;
     let mut r = request("k");
     r.always_plan = Some(settings_plan());
-    let id = m
-        .create_permission_ask(access(), r)
-        .await
-        .unwrap()
-        .request
-        .id;
-    m.reply_permission_approval(access(), reply(&id, "always", ReplyChoice::Always))
+    let id = m.create_permission_ask(r).await.unwrap().request.id;
+    m.reply_permission_approval(reply(&id, "always", ReplyChoice::Always))
         .await
         .unwrap();
-    let waited = m.wait_permission_approval(access(), id).await.unwrap();
+    let waited = m.wait_permission_approval(id).await.unwrap();
     assert_eq!(waited.state, AskState::Approved);
     assert!(matches!(
         waited.effect_state,
@@ -454,10 +433,7 @@ async fn sdv_approval_timeout_from_settings() {
     assert_eq!(state(&m, &id).await.state, AskState::Pending);
     clock.advance(1);
     assert_eq!(
-        m.wait_permission_approval(access(), id)
-            .await
-            .unwrap()
-            .state,
+        m.wait_permission_approval(id).await.unwrap().state,
         AskState::Expired
     );
     owner.dispose().await.unwrap();

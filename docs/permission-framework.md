@@ -239,7 +239,7 @@ reply_permission_approval
   → wait_permission_approval 等到决定与长期效果都结束
 ```
 
-create_permission_ask.rs 是内部实现，外部仍通过服务方法进入。创建请求只是保存询问内容并发布通知，不等于已开发产品弹窗。ApprovalAccess 要由可信宿主建立，真实工具事件到访问范围、操作关联和参数摘要的映射仍待接入。
+create_permission_ask.rs 是内部实现，外部仍通过服务方法进入。创建请求只是保存询问内容并发布通知，不等于已开发产品弹窗。真实工具事件到请求范围、操作关联和参数摘要的映射仍待接入。
 
 用户选 Once，只批准这次请求；选 Reject，拒绝这次请求；选 Always，还会请求一个已提供的长期授权计划。**“审批已接受”和“长期授权已生效”是两个事实**：实际效果可以是 Applied、NotApplied 或 OutcomeUnknown，不能只看 Approved。
 
@@ -348,7 +348,7 @@ create_permission_ask.rs 是内部实现，外部仍通过服务方法进入。�
 | [permission_rules/model.rs](../crates/core/contracts/permission-approval-contracts/src/permission_rules/model.rs) | 规则数据、批量变更、编译结果、整套规则版本和授权写入回执。 |
 | [permission_rules/ports.rs](../crates/core/contracts/permission-approval-contracts/src/permission_rules/ports.rs) | 规则管理、可替换存储、规则匹配及匹配器查询接口。 |
 | [permission_approval/mod.rs](../crates/core/contracts/permission-approval-contracts/src/permission_approval/mod.rs) | 通用审批领域入口 |
-| [permission_approval/model.rs](../crates/core/contracts/permission-approval-contracts/src/permission_approval/model.rs) | 创建询问的入参、可信访问范围、操作关联、展示内容、请求状态、用户回复和回执。 |
+| [permission_approval/model.rs](../crates/core/contracts/permission-approval-contracts/src/permission_approval/model.rs) | 创建询问的入参、请求所属的范围、操作关联、展示内容、请求状态、用户回复和回执。 |
 | [permission_approval/ports.rs](../crates/core/contracts/permission-approval-contracts/src/permission_approval/ports.rs) | ManagePermissionApproval、存储/观察接口、时钟、ID 源与通知出口。 |
 | [permission_approval/effects.rs](../crates/core/contracts/permission-approval-contracts/src/permission_approval/effects.rs) | Always 计划、实际授权结果、ApprovalEffectHandler 及处理器查询接口。 |
 
@@ -407,12 +407,12 @@ create_permission_ask.rs 是内部实现，外部仍通过服务方法进入。�
 | 代码中的 TODO 标识 | 待明确的内容 |
 |---|---|
 | 权限事件接入 | 真实事件类型、名称、输入输出，以及监听注册。 |
-| 权限请求映射 | sessionId、可信主体/工作区、调用 ID、工具名和版本的来源与字段类型。 |
+| 权限请求映射 | sessionId、主体/工作区、调用 ID、工具名和版本的来源与字段类型。 |
 | 权限会话初始化 | 首个请求前由谁创建会话权限状态、初始模式来源、清理时机。 |
 | 权限输入解析 | 参数是字符串还是结构化值，嵌套字段和命令/路径如何提取。 |
 | 权限返回映射 | 三态、错误、Ask 展示资料如何包装返回，是否继续 next。 |
 | 权限事件生命周期 | 路由、监听范围、超时、取消。 |
-| 权限审批衔接 | 外部如何创建询问、建立可信访问范围、关联原操作并提供 Always 计划。 |
+| 权限审批衔接 | 外部如何创建询问、确定请求所属的范围、关联原操作并提供 Always 计划。 |
 | 权限接入验收 | 使用真实上游契约验证字段映射、返回、错误及取消行为。 |
 
 候选事件位于 [permission/events.rs](../crates/core/contracts/permission-approval-contracts/src/services/permission/events.rs)，监听占位位于 [plugin/permission_evaluate.rs](../crates/core/plugins/agent-permissions-and-security/authorization-and-approval/src/plugin/permission_evaluate.rs)。测试只证明内部业务逻辑和独立服务可用，不证明真实上游事件已接通。
