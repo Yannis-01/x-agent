@@ -1,7 +1,7 @@
 //! Loop 扩展在指定边界串行运行。
 
 use super::LoopContext;
-use agent_runtime_contracts::execution_and_scheduling::{Continuation, Phase, PhaseResult};
+use agent_runtime_contracts::execution_and_scheduling::{Phase, PhaseResult};
 use futures_util::future::BoxFuture;
 
 /// 钩子的生命周期绑定本次上下文借用，错误消息由引擎附加阶段分类。
@@ -32,9 +32,5 @@ pub trait LoopExtension: Send + Sync {
     /// 在归档前读取已结算的本轮成功状态及错误。
     fn turn_end<'a>(&'a self, _: &'a mut LoopContext) -> HookFuture<'a, ()> {
         Box::pin(async { Ok(()) })
-    }
-    /// TurnEnd 后建议是否续推，引擎还会检查取消和预算。
-    fn continuation<'a>(&'a self, _: &'a mut LoopContext) -> HookFuture<'a, Continuation> {
-        Box::pin(async { Ok(Continuation::default()) })
     }
 }

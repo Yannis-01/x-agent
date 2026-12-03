@@ -511,8 +511,8 @@ Stop Check
 
 Waterfall 扩展链在实现上分为扩展本身和分发入口两部分：
 
-- 扩展实现 `LoopExtension`，通过 `EngineFactory::with_extension` 按优先级注册，同一优先级保持注册顺序。
-- 分发入口实现 `PhaseWaterfall`，由引擎在 Before Waterfall 和 After Waterfall 处调用，并传入当前的 `&mut LoopContext`。分发入口通过 `EngineFactory::with_phase_waterfall` 替换，默认实现不做任何事。
+- 扩展实现 `LoopExtension`，通过 `LoopEngine::with_extension` 按优先级注册，同一优先级保持注册顺序。
+- 分发入口实现 `PhaseWaterfall`，由引擎在 Before Waterfall 和 After Waterfall 处调用，并传入当前的 `&mut LoopContext`。分发入口通过 `LoopEngine::with_phase_waterfall` 替换，默认实现不做任何事。
 
 当前的分发入口是占位实现，尚未接入宿主的事件分发能力。扩展仍然直接由引擎逐个调用；分发入口被调用时不向任何外部监听方转发 `LoopContext`。后续接入宿主的 `waterfall` 分发时，只替换 `PhaseWaterfall` 的实现，引擎调用点、调用顺序和错误处理不变。
 
@@ -914,9 +914,9 @@ LoopEngine 内部根据运行限制、续推判定、阶段错误和控制检查
 
 #### 14.1.1 Loop 句柄携带宿主上下文
 
-默认实现 `EngineFactory` 可以通过 `with_plugin_ctx(PluginRunContext)` 携带 Loop 所处 Cordis 宿主的运行上下文。`create` 创建 `EngineHandle` 时把该上下文按值复制到句柄，句柄通过 `plugin_ctx()` 读取；未经装配时 `plugin_ctx()` 返回 `None`，其余行为不变。
+默认实现 `LoopEngine` 可以通过 `with_plugin_ctx(PluginRunContext)` 携带 Loop 所处 Cordis 宿主的运行上下文。`create` 创建 `DefaultLoopHandle` 时把该上下文按值复制到句柄，句柄通过 `plugin_ctx()` 读取；未经装配时 `plugin_ctx()` 返回 `None`，其余行为不变。
 
-生产装配中，上下文由 `plugin.rs` 的 `apply` 入参沿 `AgentRuntime::with_model → EngineFactory` 传递。宿主未提供模型时 `apply` 使用 `AgentRuntime::default()`，这条路径没有宿主上下文，句柄的 `plugin_ctx()` 为 `None`。上下文只随句柄创建绑定，`run()` 不读取它；Loop 内消费该上下文（登记托管任务、查询服务、发布事件）由后续变更定义，不在本节范围内。
+生产装配中，上下文由 `plugin.rs` 的 `apply` 入参沿 `AgentRuntime::with_model → LoopEngine` 传递。宿主未提供模型时 `apply` 使用 `AgentRuntime::default()`，这条路径没有宿主上下文，句柄的 `plugin_ctx()` 为 `None`。上下文只随句柄创建绑定，`run()` 不读取它；Loop 内消费该上下文（登记托管任务、查询服务、发布事件）由后续变更定义，不在本节范围内。
 
 ### 14.2 Runtime 调用边界
 

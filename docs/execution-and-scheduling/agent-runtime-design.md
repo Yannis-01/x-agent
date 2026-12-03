@@ -842,7 +842,7 @@ pub(crate) enum RunExit {
 }
 ```
 
-`LoopFactory` 由 Loop 模块自己实现（V2 在 `v2/loop_runtime/mod.rs` 的 `EngineFactory`，经 crate 根导出为 `DefaultLoopFactory`），Runtime 只持有注入的泛型工厂 `Arc<F>`（`F: LoopFactory`）。它没有 Run 级状态（Run 状态在 `LoopHandle` 与 `LoopContext` 里），所以一个工厂可以被多个实例共享；每调一次 `create` 才产出一个绑定 `RunId` 的句柄。
+`LoopFactory` 由 Loop 模块自己实现（V2 在 `v2/loop_runtime/mod.rs` 的 `LoopEngine`，经 crate 根导出为 `DefaultLoopFactory`），Runtime 只持有注入的泛型工厂 `Arc<F>`（`F: LoopFactory`）。它没有 Run 级状态（Run 状态在 `LoopHandle` 与 `LoopContext` 里），所以一个工厂可以被多个实例共享；每调一次 `create` 才产出一个绑定 `RunId` 的句柄。
 
 折算规则：
 
@@ -1199,7 +1199,7 @@ crates/core/plugins/execution-and-scheduling/agent-runtime/src/
     ├── mod.rs            # 声明 delegates / loop_runtime / runtime 三个模块
     ├── conversation_history.rs # V2 已完成问答的会话历史
     ├── loop_runtime/
-    │   ├── mod.rs        # EngineFactory / DefaultLoopFactory / EngineHandle：创建句柄、状态观测与取消受理
+    │   ├── mod.rs        # LoopEngine / DefaultLoopFactory / DefaultLoopHandle：创建句柄、状态观测与取消受理
     │   ├── engine.rs     # 每轮阶段编排、Finalize、续推与清理监听器汇总
     │   ├── context.rs    # LoopContext（单 Run 私有，Runtime 不可见）
     │   ├── phases.rs     # 公共业务阶段的钩子、事件与适配器协议
@@ -1214,7 +1214,7 @@ crates/core/plugins/execution-and-scheduling/agent-runtime/src/
         └── session.rs    # prepare_session 编排 + InMemorySessionDelegate
 ```
 
-`LoopFactory` 由 **Loop 模块自己实现**（V2 为 `v2/loop_runtime/mod.rs` 的 `EngineFactory`，crate 根导出 `DefaultLoopFactory`）；Runtime 侧只持有注入的泛型 `Arc<F>`（`F: LoopFactory`），不构造 `LoopEngine` / `LoopContext` 等内部对象。V2 的装配顺序是：`AgentRuntimeController::new(ctx)` 用 `ctx` 绑定默认 Loop 工厂并构造唯一的 `AgentRuntimeService`（持有 `ctx`、`RuntimeConfig`、`Arc<F>`、`SessionDelegate`、对话历史与实例目录）→ `AgentRuntimeController::with_service` 在 `ctx` 上登记代次清理 → 创建者构造 `AgentInstance` 时把 `ctx` 与 `Arc<F>` 交给常驻 worker（实例本身不保存工厂字段）。
+`LoopFactory` 由 **Loop 模块自己实现**（V2 为 `v2/loop_runtime/mod.rs` 的 `LoopEngine`，crate 根导出 `DefaultLoopFactory`）；Runtime 侧只持有注入的泛型 `Arc<F>`（`F: LoopFactory`），不构造 `LoopEngine` / `LoopContext` 等内部对象。V2 的装配顺序是：`AgentRuntimeController::new(ctx)` 用 `ctx` 绑定默认 Loop 工厂并构造唯一的 `AgentRuntimeService`（持有 `ctx`、`RuntimeConfig`、`Arc<F>`、`SessionDelegate`、对话历史与实例目录）→ `AgentRuntimeController::with_service` 在 `ctx` 上登记代次清理 → 创建者构造 `AgentInstance` 时把 `ctx` 与 `Arc<F>` 交给常驻 worker（实例本身不保存工厂字段）。
 
 `v2/loop_runtime/` 的其余内部模块（Turn、Phase、Finalize、Continuation、Lifecycle）按 Loop V5 的模块结构组织，Runtime 不引用：`runtime` 只依赖 `LoopFactory::create`、`LoopHandle::{run, abort, status}` 与 `LoopReport`。
 

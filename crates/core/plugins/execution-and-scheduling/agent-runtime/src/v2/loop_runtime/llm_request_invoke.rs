@@ -1,4 +1,4 @@
-use super::{EngineFactory, LoopContext, LoopErrorReason, UsageSummary};
+use super::{LoopContext, LoopEngine, LoopErrorReason, UsageSummary};
 use crate::plugin::LlmRuntimeService;
 use cordis_plugin_sdk::ServiceLookupError;
 use core_contracts::{ErrorCategory, ModelFailureDetail};
@@ -9,7 +9,7 @@ use model_access_contracts::inference::{
 };
 use std::collections::BTreeMap;
 
-impl EngineFactory {
+impl LoopEngine {
     pub(super) async fn llm_request(
         &self,
         ctx: &mut LoopContext,

@@ -14,7 +14,8 @@ pub use agent_runtime_contracts::execution_and_scheduling::{
 };
 pub use context::LoopContext;
 pub use events::{
-    LoopPhaseHook, LoopPhaseWaterfall, LoopStage, LoopStageEvent, LoopStageNotification,
+    LoopContinuationInput, LoopContinuationWaterfall, LoopPhaseHook, LoopPhaseWaterfall, LoopStage,
+    LoopStageEvent, LoopStageNotification,
 };
 pub use extensions::{HookFuture, LoopExtension};
 
@@ -25,23 +26,23 @@ use cordis_plugin_sdk::PluginRunContext;
 use std::sync::{Arc, Mutex};
 
 /// 默认 Loop 的具体工厂类型。
-pub type DefaultLoopFactory = EngineFactory;
+pub type DefaultLoopFactory = LoopEngine;
 
 /// 复用已装配的阶段服务和扩展，每次创建句柄时重新绑定 Run。
 #[derive(Clone)]
-pub struct EngineFactory {
+pub struct LoopEngine {
     extensions: Vec<Arc<dyn LoopExtension>>,
     limits: LoopLimits,
     /// Loop 所处 Cordis 宿主的运行上下文；创建句柄时按值复制，未注入时为 `None`。
     plugin_ctx: Option<PluginRunContext>,
     conversation_history: Option<ConversationHistory>,
 }
-impl Default for EngineFactory {
+impl Default for LoopEngine {
     fn default() -> Self {
         Self::new()
     }
 }
-impl EngineFactory {
+impl LoopEngine {
     pub fn new() -> Self {
         Self {
             extensions: Vec::new(),
@@ -72,10 +73,10 @@ impl EngineFactory {
     }
 }
 
-impl LoopFactory for EngineFactory {
-    type Handle = EngineHandle;
+impl LoopFactory for LoopEngine {
+    type Handle = DefaultLoopHandle;
     fn create(&self, input: LoopInput) -> Result<Self::Handle, LoopCreateError> {
-        Ok(EngineHandle {
+        Ok(DefaultLoopHandle {
             input,
             engine: self.clone(),
             control: Mutex::new(Control {
@@ -100,26 +101,26 @@ struct Control {
     turn_count: u32,
 }
 /// 驱动单个 Run 的一次性句柄；收尾期间仍可从其他任务查询和取消。
-pub struct EngineHandle {
+pub struct DefaultLoopHandle {
     /// 本次 Run 的固定输入：五级身份、prompt、共享上下文快照和独立取消令牌；
     /// run 不再接受新参数，报告归属校验也依赖这里的标识。
     input: LoopInput,
     /// 装配好的执行环境：上下文、模型、工具服务、扩展链与预算，创建句柄时按值复制共享。
-    engine: EngineFactory,
+    engine: LoopEngine,
     /// 运行期共享控制面；临界区极短且不跨 await，使 run 可被并发查询和取消。
     control: Mutex<Control>,
     /// Loop 所处 Cordis 宿主的运行上下文，由工厂在创建时复制；未注入时为 `None`。
     plugin_ctx: Option<PluginRunContext>,
 }
 
-impl EngineHandle {
+impl DefaultLoopHandle {
     /// 读取本次 Run 的宿主运行上下文；工厂未注入时返回 `None`。
     pub fn plugin_ctx(&self) -> Option<&PluginRunContext> {
         self.plugin_ctx.as_ref()
     }
 }
 
-impl LoopHandle for EngineHandle {
+impl LoopHandle for DefaultLoopHandle {
     fn run_id(&self) -> &RunId {
         &self.input.run_id
     }
@@ -186,7 +187,7 @@ impl LoopHandle for EngineHandle {
     }
 }
 
-impl EngineHandle {
+impl DefaultLoopHandle {
     async fn execute(&self, ctx: &mut LoopContext) {
         self.engine.run_turns(ctx, &self.control).await;
         self.finish_report(ctx);

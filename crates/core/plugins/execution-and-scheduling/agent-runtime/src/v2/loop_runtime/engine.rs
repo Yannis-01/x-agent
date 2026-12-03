@@ -2,7 +2,7 @@
 
 use super::*;
 
-impl EngineFactory {
+impl LoopEngine {
     pub(super) fn emit_stage(&self, ctx: &LoopContext, stage: LoopStage) {
         if self.plugin_ctx.is_some() {
             let _ = self
@@ -33,28 +33,7 @@ impl EngineFactory {
             if ctx.fatal || ctx.stopped() {
                 break;
             }
-            let mut next = Continuation::default();
-            for ext in &self.extensions {
-                if ctx.stopped() {
-                    break;
-                }
-                match ext.continuation(ctx).await {
-                    Ok(result) if result.is_continue => {
-                        next = result;
-                        break;
-                    }
-                    Ok(_) => {}
-                    Err(error) => {
-                        ctx.record_error(
-                            ErrorPhase::Continuation,
-                            LoopErrorReason::ContinuationFailed,
-                            error,
-                        );
-                        ctx.fatal = true;
-                        break;
-                    }
-                }
-            }
+            let next = self.continuation(ctx).await;
             let again = next.is_continue;
             ctx.record_continuation(next);
             if !again {
@@ -64,6 +43,39 @@ impl EngineFactory {
                 break;
             }
             tokio::task::yield_now().await;
+        }
+    }
+
+    async fn continuation(&self, ctx: &mut LoopContext) -> Continuation {
+        if self.plugin_ctx.is_none() {
+            return Continuation::default();
+        }
+        let input = LoopContinuationInput {
+            session_id: ctx.input.session_id.clone(),
+            run_id: ctx.run_id().clone(),
+            turn: ctx.current_turn().clone(),
+            turn_count: ctx.turns().len(),
+            tool_call_count: ctx.tool_calls.len(),
+        };
+        let result = self
+            .plugin_ctx
+            .as_ref()
+            .unwrap()
+            .waterfall::<LoopContinuationWaterfall, _, _>(input, |_| async {
+                Ok(Continuation::default())
+            })
+            .await;
+        match result {
+            Ok(decision) => decision,
+            Err(error) => {
+                ctx.record_error(
+                    ErrorPhase::Continuation,
+                    LoopErrorReason::ContinuationFailed,
+                    error.to_string(),
+                );
+                ctx.fatal = true;
+                Continuation::default()
+            }
         }
     }
 

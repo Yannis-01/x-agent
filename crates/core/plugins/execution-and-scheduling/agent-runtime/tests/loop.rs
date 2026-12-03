@@ -24,19 +24,27 @@ fn input() -> LoopInput {
         cancellation: CancellationToken::new(),
     }
 }
-struct Extension;
-impl LoopExtension for Extension {
-    fn continuation<'a>(&'a self, ctx: &'a mut LoopContext) -> HookFuture<'a, Continuation> {
-        let again = ctx.turns().len() == 1;
-        Box::pin(async move {
-            Ok(Continuation {
-                is_continue: again,
-                source: "test".into(),
-                reason: "retry".into(),
-            })
-        })
-    }
+fn continue_after_first_turn(plugin_ctx: &PluginRunContext) {
+    plugin_ctx
+        .on::<LoopContinuationWaterfall>(Listener::around(
+            |_, input: LoopContinuationInput, next| {
+                Box::pin(async move {
+                    assert!(input.turn.finalize_complete);
+                    if input.turn_count == 1 {
+                        Ok(Continuation {
+                            is_continue: true,
+                            source: "test".into(),
+                            reason: "retry".into(),
+                        })
+                    } else {
+                        next.run(input).await
+                    }
+                })
+            },
+        ))
+        .unwrap();
 }
+
 fn observe_stages(ctx: &PluginRunContext) -> Arc<Mutex<Vec<LoopStageNotification>>> {
     let notifications = Arc::new(Mutex::new(Vec::new()));
     let observed = notifications.clone();
@@ -54,9 +62,23 @@ async fn turns_finalize_once_and_continue_after_turn_end() {
     let runtime = Runtime::new(tokio::runtime::Handle::current());
     let (plugin_ctx, _fiber) = loop_context(&runtime, InjectSpec::none()).await;
     let notifications = observe_stages(&plugin_ctx);
-    let factory = DefaultLoopFactory::default()
-        .with_plugin_ctx(plugin_ctx)
-        .with_extension(Arc::new(Extension));
+    let observed = notifications.clone();
+    plugin_ctx
+        .on::<LoopContinuationWaterfall>(Listener::around(
+            move |_, input: LoopContinuationInput, next| {
+                let observed = observed.clone();
+                Box::pin(async move {
+                    assert!(observed.lock().unwrap().iter().any(|notice| {
+                        notice.turn_id.as_ref() == Some(&input.turn.turn_id)
+                            && matches!(notice.stage, LoopStage::Finalized { .. })
+                    }));
+                    next.run(input).await
+                })
+            },
+        ))
+        .unwrap();
+    continue_after_first_turn(&plugin_ctx);
+    let factory = DefaultLoopFactory::default().with_plugin_ctx(plugin_ctx);
     let report = factory.create(input()).unwrap().run().await;
     assert_eq!(report.outcome, LoopOutcome::Completed);
     assert_eq!(report.turns.len(), 2);
@@ -68,6 +90,9 @@ async fn turns_finalize_once_and_continue_after_turn_end() {
             .all(|t| t.finalize_complete && t.succeeded)
     );
     assert!(report.continuation_history[0].started_next_turn);
+    assert_eq!(report.continuation_history[0].source, "test");
+    assert_eq!(report.continuation_history[0].reason, "retry");
+    assert!(!report.continuation_history[1].is_continue);
     let notices = notifications.lock().unwrap();
     assert_eq!(notices.first().unwrap().stage, LoopStage::LoopStart);
     assert_eq!(
@@ -102,12 +127,15 @@ async fn turns_finalize_once_and_continue_after_turn_end() {
 /// 扩展仍请求续推时，轮数上限应阻止启动下一轮。
 #[tokio::test]
 async fn max_turns_blocks_requested_continuation() {
+    let runtime = Runtime::new(tokio::runtime::Handle::current());
+    let (plugin_ctx, _fiber) = loop_context(&runtime, InjectSpec::none()).await;
+    continue_after_first_turn(&plugin_ctx);
     let handle = DefaultLoopFactory::default()
+        .with_plugin_ctx(plugin_ctx)
         .with_limits(LoopLimits {
             max_turns: Some(1),
             ..Default::default()
         })
-        .with_extension(Arc::new(Extension))
         .create(input())
         .unwrap();
     let r = handle.run().await;
@@ -131,7 +159,7 @@ use futures_util::StreamExt;
 async fn failed_model_runs_after_finalize_and_turn_end() {
     let (_runtime, plugin_ctx) = model_context(failure()).await;
     let notifications = observe_stages(&plugin_ctx);
-    let handle = EngineFactory::new()
+    let handle = LoopEngine::new()
         .with_plugin_ctx(plugin_ctx)
         .create(input())
         .unwrap();
@@ -187,7 +215,7 @@ async fn abort_finalizes_the_turn_and_seals_the_handle() {
     let started = Arc::new(tokio::sync::Notify::new());
     let (_runtime, plugin_ctx) = model_context(waiting_model(started.clone())).await;
     let handle = Arc::new(
-        EngineFactory::new()
+        LoopEngine::new()
             .with_plugin_ctx(plugin_ctx)
             .create(input())
             .unwrap(),
@@ -246,10 +274,10 @@ async fn token_and_continuation_limits_retain_work_already_submitted() {
         ),
     ] {
         let (_runtime, plugin_ctx) = model_context(measured_model()).await;
-        let handle = EngineFactory::new()
+        continue_after_first_turn(&plugin_ctx);
+        let handle = LoopEngine::new()
             .with_plugin_ctx(plugin_ctx)
             .with_limits(limits)
-            .with_extension(Arc::new(Extension))
             .create(input())
             .unwrap();
         let r = handle.run().await;
@@ -264,7 +292,7 @@ async fn token_and_continuation_limits_retain_work_already_submitted() {
 #[tokio::test]
 async fn deadline_cancels_an_inflight_model_before_reporting() {
     let (_runtime, plugin_ctx) = model_context(waiting_model(Default::default())).await;
-    let f = EngineFactory::new()
+    let f = LoopEngine::new()
         .with_plugin_ctx(plugin_ctx)
         .with_limits(LoopLimits {
             max_duration: Some(std::time::Duration::from_millis(10)),
@@ -280,19 +308,10 @@ async fn deadline_cancels_an_inflight_model_before_reporting() {
     assert_eq!(r.stop_reason, Some(StopReason::MaxDuration));
     assert!(r.turns[0].finalize_complete);
 }
-#[derive(Default)]
-struct LastContinuation(std::sync::atomic::AtomicUsize);
-impl LoopExtension for LastContinuation {
-    fn continuation<'a>(&'a self, _: &'a mut LoopContext) -> HookFuture<'a, Continuation> {
-        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        Box::pin(async { Ok(Default::default()) })
-    }
-}
-
 /// 模型返回有已知用量的上下文超限后可经续推恢复。
 #[tokio::test]
 async fn context_limit_can_recover_with_known_usage() {
-    let last = Arc::new(LastContinuation::default());
+    let last = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let attempted = std::sync::atomic::AtomicBool::new(false);
     let model = TestModel(move |_| {
         let retry = attempted.swap(true, std::sync::atomic::Ordering::SeqCst);
@@ -308,10 +327,18 @@ async fn context_limit_can_recover_with_known_usage() {
         }))
     });
     let (_runtime, plugin_ctx) = model_context(model).await;
-    let handle = EngineFactory::new()
+    continue_after_first_turn(&plugin_ctx);
+    let observed = last.clone();
+    plugin_ctx
+        .on::<LoopContinuationWaterfall>(Listener::around(
+            move |_, input: LoopContinuationInput, next| {
+                observed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Box::pin(next.run(input))
+            },
+        ))
+        .unwrap();
+    let handle = LoopEngine::new()
         .with_plugin_ctx(plugin_ctx)
-        .with_extension(Arc::new(Extension))
-        .with_extension(last.clone())
         .create(input())
         .unwrap();
     let r = handle.run().await;
@@ -325,16 +352,15 @@ async fn context_limit_can_recover_with_known_usage() {
         ))
     );
     assert!(r.turns[0].errors[0].retryable && r.turns[0].finalize_complete);
-    assert_eq!(last.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(last.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
 
 /// 用量未知时仍完成本轮结算。
 #[tokio::test]
 async fn unknown_usage_stops_after_finalize() {
     let (_runtime, plugin_ctx) = model_context(failure()).await;
-    let handle = EngineFactory::new()
+    let handle = LoopEngine::new()
         .with_plugin_ctx(plugin_ctx)
-        .with_extension(Arc::new(Extension))
         .create(input())
         .unwrap();
     let r = handle.run().await;
@@ -366,7 +392,7 @@ impl LoopExtension for BrokenHooks {
 #[tokio::test]
 async fn handler_after_and_finalize_errors_are_retained_in_order() {
     let (_runtime, plugin_ctx) = model_context(failure()).await;
-    let handle = EngineFactory::new()
+    let handle = LoopEngine::new()
         .with_plugin_ctx(plugin_ctx)
         .with_extension(Arc::new(BrokenHooks))
         .with_extension(Arc::new(BrokenHooks))
@@ -425,7 +451,7 @@ async fn phase_waterfall_before_error_blocks_handler_and_after_still_runs() {
             })
         }))
         .unwrap();
-    let handle = EngineFactory::new()
+    let handle = LoopEngine::new()
         .with_plugin_ctx(plugin_ctx)
         .with_extension(ext.clone())
         .create(input())
@@ -443,41 +469,41 @@ async fn phase_waterfall_before_error_blocks_handler_and_after_still_runs() {
     assert!(!seen.iter().any(|(key, _)| key == "after:ToolExecution"));
 }
 
-struct PendingContinuation {
-    started: tokio::sync::Notify,
-    release: tokio::sync::Notify,
-}
-impl LoopExtension for PendingContinuation {
-    fn continuation<'a>(&'a self, _: &'a mut LoopContext) -> HookFuture<'a, Continuation> {
-        Box::pin(async move {
-            self.started.notify_one();
-            self.release.notified().await;
-            Ok(Continuation {
-                is_continue: true,
-                source: "test".into(),
-                reason: "resume".into(),
-            })
-        })
-    }
-}
-/// 暂停续推钩子，让取消先被受理，再检查没有开启下一轮。
+/// 暂停续推监听器，让取消先被受理，再检查没有开启下一轮。
 #[tokio::test]
 async fn accepted_abort_blocks_continuation_that_is_already_pending() {
-    let extension = Arc::new(PendingContinuation {
-        started: Default::default(),
-        release: Default::default(),
-    });
+    let runtime = Runtime::new(tokio::runtime::Handle::current());
+    let (plugin_ctx, _fiber) = loop_context(&runtime, InjectSpec::none()).await;
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let (listener_started, listener_release) = (started.clone(), release.clone());
+    plugin_ctx
+        .on::<LoopContinuationWaterfall>(Listener::around(move |_, _, _| {
+            let (started, release) = (listener_started.clone(), listener_release.clone());
+            Box::pin(async move {
+                started.notify_one();
+                release.notified().await;
+                Ok(Continuation {
+                    is_continue: true,
+                    source: "test".into(),
+                    reason: "resume".into(),
+                })
+            })
+        }))
+        .unwrap();
     let handle = Arc::new(
         DefaultLoopFactory::default()
-            .with_extension(extension.clone())
+            .with_plugin_ctx(plugin_ctx)
             .create(input())
             .unwrap(),
     );
     let run = handle.clone();
     let task = tokio::spawn(async move { run.run().await });
-    extension.started.notified().await;
+    tokio::time::timeout(std::time::Duration::from_secs(2), started.notified())
+        .await
+        .unwrap();
     assert_eq!(handle.abort(), AbortResult::Accepted);
-    extension.release.notify_one();
+    release.notify_one();
     let r = task.await.unwrap();
     assert_eq!(r.outcome, LoopOutcome::Interrupted);
     assert_eq!(r.turns.len(), 1);
@@ -487,6 +513,29 @@ async fn accepted_abort_blocks_continuation_that_is_already_pending() {
             .all(|decision| !decision.started_next_turn)
     );
 }
+#[tokio::test]
+async fn continuation_waterfall_error_fails_the_run_after_finalize() {
+    let runtime = Runtime::new(tokio::runtime::Handle::current());
+    let (plugin_ctx, _fiber) = loop_context(&runtime, InjectSpec::none()).await;
+    plugin_ctx
+        .on::<LoopContinuationWaterfall>(Listener::around(|_, _, _| {
+            Box::pin(async { Err(CallbackError::new("continuation failed")) })
+        }))
+        .unwrap();
+    let report = DefaultLoopFactory::default()
+        .with_plugin_ctx(plugin_ctx)
+        .create(input())
+        .unwrap()
+        .run()
+        .await;
+    assert_eq!(report.outcome, LoopOutcome::Failed);
+    assert_eq!(report.turns.len(), 1);
+    assert!(report.turns[0].finalize_complete);
+    assert_eq!(report.errors[0].phase, ErrorPhase::Continuation);
+    assert_eq!(report.errors[0].reason, LoopErrorReason::ContinuationFailed);
+    assert!(!report.continuation_history[0].started_next_turn);
+}
+
 #[derive(Default)]
 struct WaitingFinalize {
     started: tokio::sync::Notify,
@@ -621,7 +670,7 @@ async fn runtime_passes_prompt_parts_to_context_assembly() {
             source: None,
         },
     ];
-    let report = EngineFactory::new()
+    let report = LoopEngine::new()
         .with_extension(Arc::new(RecordingAssembly(seen.clone())))
         .create(loop_input)
         .unwrap()

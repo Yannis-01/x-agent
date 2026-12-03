@@ -2,7 +2,7 @@
 
 use super::*;
 
-impl EngineFactory {
+impl LoopEngine {
     pub(super) async fn run_context_assembly(&self, ctx: &mut LoopContext) {
         let phase = Phase::ContextAssembly;
         if ctx.fatal || ctx.recoverable || ctx.stopped() {

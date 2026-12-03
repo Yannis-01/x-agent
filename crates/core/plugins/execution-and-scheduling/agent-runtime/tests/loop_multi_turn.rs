@@ -8,7 +8,7 @@ use agent_runtime_contracts::services::execution_and_scheduling::{LoopFactory, L
 use codeagent_plugin_agent_runtime::plugin::LlmRuntimeService;
 use codeagent_plugin_agent_runtime::v2::loop_runtime::*;
 use context_management_contracts::context::service::ContextService;
-use cordis_plugin_sdk::{InjectSpec, Runtime};
+use cordis_plugin_sdk::{InjectSpec, Listener, Runtime};
 use core_contracts::ErrorCategory;
 use futures_util::{StreamExt, stream};
 use loop_services::{
@@ -44,15 +44,6 @@ impl LoopExtension for ObserveTools {
                     .push(ctx.payload.turn.tool_calls.clone());
             }
             Ok(())
-        })
-    }
-
-    fn continuation<'a>(&'a self, ctx: &'a mut LoopContext) -> HookFuture<'a, Continuation> {
-        Box::pin(async move {
-            Ok(Continuation {
-                is_continue: ctx.history().len() == 1,
-                ..Default::default()
-            })
         })
     }
 }
@@ -95,7 +86,23 @@ async fn completed_tool_reaches_the_placeholder_without_submission() {
             .require::<LlmRuntimeService>(),
     )
     .await;
-    let handle = EngineFactory::new()
+    plugin_ctx
+        .on::<LoopContinuationWaterfall>(Listener::around(
+            |_, input: LoopContinuationInput, next| {
+                Box::pin(async move {
+                    if input.turn_count == 1 && input.tool_call_count > 0 {
+                        Ok(Continuation {
+                            is_continue: true,
+                            ..Default::default()
+                        })
+                    } else {
+                        next.run(input).await
+                    }
+                })
+            },
+        ))
+        .unwrap();
+    let handle = LoopEngine::new()
         .with_plugin_ctx(plugin_ctx)
         .with_extension(observer.clone())
         .create(input())
@@ -131,7 +138,7 @@ async fn model_stream_failure_skips_the_tool_phase_and_finalizes() {
         }))
     });
     let (_runtime, plugin_ctx) = model_context(model).await;
-    let handle = EngineFactory::new()
+    let handle = LoopEngine::new()
         .with_plugin_ctx(plugin_ctx)
         .create(input())
         .unwrap();

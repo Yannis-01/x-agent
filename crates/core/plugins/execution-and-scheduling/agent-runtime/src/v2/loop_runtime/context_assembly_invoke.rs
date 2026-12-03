@@ -1,4 +1,4 @@
-use super::{EngineFactory, LoopContext, LoopErrorReason};
+use super::{LoopContext, LoopEngine, LoopErrorReason};
 use context_management_contracts::{
     SessionId,
     context::{ContextApi, ContextContext, RequestContext, ViewError, service::ContextService},
@@ -10,7 +10,7 @@ use model_access_contracts::inference::{
     SystemBlock,
 };
 
-impl EngineFactory {
+impl LoopEngine {
     pub(super) async fn context_assembly(
         &self,
         ctx: &mut LoopContext,

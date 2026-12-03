@@ -76,3 +76,22 @@ pub struct LoopPhaseHook {
     pub result: Option<PhaseResult>,
     pub payload: LoopPayload,
 }
+
+/// 监听器可以返回续推决定，或调用 `next.run(input)` 交给下一个监听器。
+/// 链尾默认停止续推。
+pub struct LoopContinuationWaterfall;
+
+impl Event for LoopContinuationWaterfall {
+    const NAME: &'static str = "agent-runtime/loop-continuation-waterfall";
+    type Args = LoopContinuationInput;
+    type Output = Continuation;
+}
+
+#[derive(Clone)]
+pub struct LoopContinuationInput {
+    pub session_id: SessionId,
+    pub run_id: RunId,
+    pub turn: TurnSummary,
+    pub turn_count: usize,
+    pub tool_call_count: usize,
+}
