@@ -18,7 +18,7 @@
 
 ## 契约
 
-Agent 核心插件与公共能力的声明在独立工程 [CodeAgentContracts](https://atomgit.com/rit-cac/CodeAgentContracts)，本仓以固定到 `v0.1.0` 标签的 git 依赖引入 `core-contracts`、`core-wire` 等契约 crate；契约变更先在契约仓提交并打标签，再由本仓升级依赖。
+Agent 核心插件与公共能力的声明在独立工程 [CodeAgentContracts](https://atomgit.com/rit-cac/CodeAgentContracts)，本仓以固定到 `v0.2.0` 标签的 git 依赖引入 `core-contracts`、`core-wire` 等契约 crate；契约变更先在契约仓提交并打标签，再由本仓升级依赖。
 
 ## 开发 Cordis 插件
 

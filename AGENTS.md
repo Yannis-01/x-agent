@@ -11,6 +11,7 @@
 - Cordis 框架（`cordis-rs`、`cordis-plugin-sdk`、`cordis-loader`）及其文档、API 生成链路和分层门禁在独立工程 CodeAgent-Cordis 维护；不在本仓修改、复制其实现或接口清单。
 - 本仓通过根 `Cargo.toml` 的 `[workspace.dependencies]` 以 git 依赖引入：`git = "ssh://git@atomgit.com/rit-cac/CodeAgent-Cordis.git", tag = "v0.3.0"`，各 crate 写 `workspace = true`。标签与 `cordis-rs` 的版本号一致；升级时改标签并用 `cargo update` 重新解析，`Cargo.lock` 记录标签解析到的提交。开发者和 CI 需要对该仓库的 SSH 读权限；本机联调可在根 `Cargo.toml` 用 `[patch."ssh://git@atomgit.com/rit-cac/CodeAgent-Cordis.git"]` 指向本地检出，但补丁不提交。
 - 插件只使用 `cordis-plugin-sdk`；`bootstrap`、`core-runtime-services` 和 `apps/server` 的测试可直接使用 `cordis-rs`；客户端（`clients/`、`core-sdk`）不得依赖 Cordis。`python -B scripts/check_plugin_boundaries.py` 校验这些边界：工作区之外唯一的依赖来源是 CodeAgent-Cordis 仓库和 CodeAgentContracts 仓库的 git 依赖，路径依赖不得离开工作区。
+- 升级 Cordis 时，同步核对 CodeAgentContracts 携带的 `Service`、`Event` 和代次令牌类型，使用兼容的契约发布标签；宿主与契约必须解析到同一份 Cordis 运行时。
 - 运行证据、审计快照及性能结果只写入忽略的 `tmp/`、`target/` 或 CI 制品。
 
 ## Cordis 插件模块
