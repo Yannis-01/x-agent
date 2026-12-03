@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 
 use context_management_contracts::context::{DuplicateFileRead, TokenStats};
-use context_management_contracts::pending_deps::ModelId;
+use core_contracts::ModelRef;
 use context_management_contracts::pending_deps::ToolUseId;
 use context_management_contracts::session::{Message, MessageBlock, MessageRole};
 use serde_json::Value;
@@ -33,7 +33,7 @@ struct Accumulator {
 impl ContextTokenMeter {
     /// 消息构成分解：工具请求/结果按工具名聚合，人类/助手消息只算对话块，
     /// 附件按类型计数，重复读取按 `floor(total/count) × (count-1)` 折算可省 token。
-    pub fn analyze_context(&self, model: &ModelId, messages: &[Message]) -> TokenStats {
+    pub fn analyze_context(&self, model: &ModelRef, messages: &[Message]) -> TokenStats {
         let mut accumulator = Accumulator::default();
         for message in messages {
             self.accumulate_message(model, message, &mut accumulator);
@@ -45,7 +45,7 @@ impl ContextTokenMeter {
     /// 单条消息的归属：先按块归类，再按角色累加对话、最后累加总计。
     fn accumulate_message(
         &self,
-        model: &ModelId,
+        model: &ModelRef,
         message: &Message,
         accumulator: &mut Accumulator,
     ) {
@@ -69,7 +69,7 @@ impl ContextTokenMeter {
     /// 附件按类型计数；其余块只进总计。
     fn accumulate_block(
         &self,
-        model: &ModelId,
+        model: &ModelRef,
         block: &MessageBlock,
         accumulator: &mut Accumulator,
     ) {
@@ -124,7 +124,7 @@ impl ContextTokenMeter {
     }
 
     /// 对话块（文本 / 思考）的计数：人类与助手消息分项只算这部分，工具与附件另计。
-    fn conversational_tokens(&self, model: &ModelId, message: &Message) -> u64 {
+    fn conversational_tokens(&self, model: &ModelRef, message: &Message) -> u64 {
         message
             .content
             .iter()

@@ -24,10 +24,7 @@ pub struct ToolUseContext {
     pub agent_id: Option<String>,
 }
 
-/// TODO(contracts): move to the model-access unit contracts.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
-#[serde(transparent)]
-pub struct ModelId(pub String);
+pub use core_contracts::ModelRef;
 
 /// TODO(contracts): move to the tool-execution unit contracts.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -114,7 +111,7 @@ pub struct QueuedCommand {
 pub struct TurnStartPayload {
     pub session_id: SessionId,
     pub turn_id: TurnId,
-    pub model: ModelId,
+    pub model: ModelRef,
     pub input: String,
     pub tool_use_context: ToolUseContext,
     pub ide_selection: Option<IdeSelection>,
@@ -127,7 +124,7 @@ pub struct TurnStartPayload {
 pub struct TurnEndPayload {
     pub session_id: SessionId,
     pub turn_id: TurnId,
-    pub model: ModelId,
+    pub model: ModelRef,
     pub tool_use_context: ToolUseContext,
     pub messages: Vec<Message>,
     pub query_source: QuerySource,
