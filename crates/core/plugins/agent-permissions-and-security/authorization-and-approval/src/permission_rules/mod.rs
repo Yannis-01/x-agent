@@ -1,6 +1,7 @@
 //! 可选的规则检查项：规则加载、有序判断、内存存储和匹配器。
 #![warn(missing_docs)]
 pub mod builtin_permission_rules;
+pub mod edit_permission_rules;
 pub mod evaluate_permission_rules;
 pub mod load_permission_rules;
 pub mod manage_permission_rules;
@@ -8,6 +9,7 @@ pub mod match_permission_rules;
 pub mod parse_permission_command;
 pub mod parse_permission_rules;
 pub mod preprocess_permission_command;
+pub use edit_permission_rules::EditConfiguredPermissionRules;
 pub use evaluate_permission_rules::{
     EvaluatePermissionRules, process_rule_scope, workspace_rule_scope,
 };

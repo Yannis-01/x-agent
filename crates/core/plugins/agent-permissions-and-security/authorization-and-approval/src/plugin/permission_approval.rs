@@ -117,11 +117,12 @@ impl Plugin for PermissionApprovalPlugin {
     /// 配置模块是可选依赖：挂载了就从它读取审批超时，没挂载就永不超时。
     fn inject(&self, _: &Self::Input) -> InjectSpec {
         use configuration_and_feature_flags_contracts::services::{
-            ConfigSchemaRegistry, SettingsProvider,
+            ConfigSchemaRegistry, SettingsProvider, SettingsWriter,
         };
         InjectSpec::none()
             .optional::<SettingsProvider>()
             .optional::<ConfigSchemaRegistry>()
+            .optional::<SettingsWriter>()
     }
     async fn apply(
         &self,
@@ -139,6 +140,20 @@ impl Plugin for PermissionApprovalPlugin {
             let _ = registry.register_fields(
                 crate::permission_evaluate::read_permission_settings::permission_field_registration(),
             );
+        }
+        // 配置模块可读写时，“始终允许”的规则会写进配置文件。
+        if config.settings_writer.is_none()
+            && let (Ok(provider), Ok(writer)) = (
+                ctx.service_snapshot::<configuration_and_feature_flags_contracts::services::SettingsProvider>(),
+                ctx.service_snapshot::<configuration_and_feature_flags_contracts::services::SettingsWriter>(),
+            )
+        {
+            config.settings_writer = Some(Arc::new(
+                crate::permission_evaluate::write_permission_settings::SettingsPermissionRuleWriter::new(
+                    (*provider).clone(),
+                    (*writer).clone(),
+                ),
+            ));
         }
         if config.settings_reader.is_none()
             && let Ok(provider) = ctx

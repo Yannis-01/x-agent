@@ -470,3 +470,18 @@ impl ManageSessionPermissionMode for SessionPermissionMode {
         })
     }
 }
+
+impl SessionPermissionMode {
+    /// 会话销毁时删除该会话的全部权限记录。
+    pub async fn remove_session_permission_modes(
+        &self,
+        session_id: &str,
+    ) -> Result<(), PermissionError> {
+        let _write = self.write.lock().await;
+        let mut data = self.lock()?;
+        data.sessions.retain(|scope, _| scope.session != session_id);
+        data.receipts
+            .retain(|(scope, _), _| scope.session != session_id);
+        Ok(())
+    }
+}

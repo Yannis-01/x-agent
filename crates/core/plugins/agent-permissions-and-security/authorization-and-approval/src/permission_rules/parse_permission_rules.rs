@@ -81,3 +81,21 @@ pub fn parse_permission_rule(
     };
     Ok(matcher)
 }
+
+/// 把规则还原成配置里的原始字符串：`ToolName` 或 `ToolName(content)`。
+/// 不是内置匹配器生成的规则返回 None。
+pub fn format_permission_rule(rule: &RuleSpec) -> Option<String> {
+    match rule.matcher_id.as_str() {
+        TOOL_NAME_MATCHER_ID => rule
+            .parameters
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned),
+        COMMAND_CONTENT_MATCHER_ID | FILE_PATH_MATCHER_ID => {
+            let tool = rule.parameters.get("tool")?.as_str()?;
+            let pattern = rule.parameters.get("pattern")?.as_str()?;
+            Some(format!("{tool}({pattern})"))
+        }
+        _ => None,
+    }
+}

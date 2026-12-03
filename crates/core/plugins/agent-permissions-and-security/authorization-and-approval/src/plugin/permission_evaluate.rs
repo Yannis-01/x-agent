@@ -1,15 +1,32 @@
 //! 权限插件装配：发布会话权限服务、规则检查项和六种内置模式；waterfall 事件接入待确认。
 use crate::permission_approval::publish_permission_events::rules_updated_event;
+use crate::permission_evaluate::session_permission_adapters::{
+    SessionMetaPermissionModeStore, SessionServiceDirectoryReader,
+};
+use crate::permission_evaluate::write_permission_settings::SettingsPermissionRuleWriter;
 use crate::permission_evaluate::{PermissionConfig, SessionPermissionMode};
 use crate::permission_modes::{
     AcceptEditsMode, AutoMode, BypassPermissionsMode, DefaultMode, DontAskMode, PlanMode,
 };
 use crate::permission_rules::{
-    EvaluatePermissionRules, GetPermissionRuleMatcherWithDefaults, ManagePermissionRules,
-    MemoryRuleStore,
-    load_permission_rules::{load_builtin_permission_rules, load_configured_permission_rules},
+    EditConfiguredPermissionRules, EvaluatePermissionRules, GetPermissionRuleMatcherWithDefaults,
+    ManagePermissionRules, MemoryRuleStore,
+    load_permission_rules::{
+        load_builtin_permission_rules, load_configured_permission_rules,
+        sync_configured_permission_rules,
+    },
 };
-use cordis_plugin_sdk::{DispatchMode, EventRouting, InjectSpec, Plugin, PluginRunContext};
+use configuration_and_feature_flags_contracts::services::{
+    ConfigChanged, SettingsChange, SettingsProvider, SettingsWriter,
+};
+use context_management_contracts::session_management::service::session::session::SessionClosedEvent;
+use context_management_contracts::session_management::service::session::session::SessionService;
+use context_management_contracts::session_management::service::session::session_meta::SessionMetaService;
+use context_management_contracts::session_management::session::session::events::SessionClosedPayload;
+use cordis_plugin_sdk::{
+    CallbackError, DispatchMode, EventRouting, InjectSpec, Listener, ListenerOptions, Plugin,
+    PluginRunContext,
+};
 use permission_approval_contracts::permission::{PermissionMode, PermissionPolicy};
 use permission_approval_contracts::permission_rules::RuleManagement;
 use permission_approval_contracts::services::permission::events::{
@@ -19,7 +36,9 @@ use permission_approval_contracts::services::permission::{
     CordisGetPermissionMode, CordisGetPermissionRuleMatcher, SessionPermissionModeService,
     extensions::{provide_mode, provide_policy},
 };
-use permission_approval_contracts::services::permission_rules::RuleManagementService;
+use permission_approval_contracts::services::permission_rules::{
+    EditPermissionRulesService, RuleManagementService,
+};
 use std::{convert::Infallible, sync::Arc};
 
 /// 独立权限插件；当前发布会话权限服务、规则检查项和内置模式，事件入口尚未接入。
@@ -43,6 +62,9 @@ impl Plugin for PermissionEvaluatePlugin {
         InjectSpec::none()
             .optional::<SettingsProvider>()
             .optional::<ConfigSchemaRegistry>()
+            .optional::<SettingsWriter>()
+            .optional::<SessionMetaService>()
+            .optional::<SessionService>()
     }
     async fn apply(
         &self,
@@ -60,14 +82,42 @@ impl Plugin for PermissionEvaluatePlugin {
                 crate::permission_evaluate::read_permission_settings::permission_field_registration(),
             );
         }
-        if let Ok(provider) = ctx
-            .service_snapshot::<configuration_and_feature_flags_contracts::services::SettingsProvider>()
+        let provider = ctx
+            .service_snapshot::<SettingsProvider>()
+            .ok()
+            .map(|provider| (*provider).clone());
+        let settings_writer = ctx
+            .service_snapshot::<SettingsWriter>()
+            .ok()
+            .map(|writer| (*writer).clone());
+        // 读写配置都可用时，提供规则增删查接口，供“始终允许”和外部管理使用。
+        let rule_writer = match (provider.clone(), settings_writer) {
+            (Some(provider), Some(writer)) => Some(Arc::new(SettingsPermissionRuleWriter::new(
+                provider, writer,
+            ))),
+            _ => None,
+        };
+        if config.settings_reader.is_none()
+            && let Some(provider) = provider
         {
             config.settings_reader = Some(Arc::new(
                 crate::permission_evaluate::read_permission_settings::SettingsPermissionReader::new(
-                    (*provider).clone(),
+                    provider,
                 ),
             ));
+        }
+        // 会话模块已挂载时，权限模式保存到会话元数据，工作目录向会话模块查询。
+        if config.mode_store.is_none() && ctx.service_snapshot::<SessionMetaService>().is_ok() {
+            config.mode_store = Some(Arc::new(SessionMetaPermissionModeStore::new(
+                ctx.context().clone(),
+            )));
+        }
+        if config.session_directory_reader.is_none()
+            && ctx.service_snapshot::<SessionService>().is_ok()
+        {
+            config.session_directory_reader = Some(Arc::new(SessionServiceDirectoryReader::new(
+                ctx.context().clone(),
+            )));
         }
         // 没有指定默认工作目录时使用当前进程目录，保证读取配置、加载规则和会话查询用的是同一个目录，
         // 否则规则会写进一个会话查不到的作用域。
@@ -105,6 +155,7 @@ impl Plugin for PermissionEvaluatePlugin {
                 }
             })),
         );
+        let session_records = sessions.clone();
         ctx.provide(Arc::new(SessionPermissionModeService::new(sessions)))
             .map_err(std::io::Error::other)?;
         // 2. 规则：作为一个可选检查项接入，启动时加载内置规则和配置里的规则。
@@ -153,20 +204,84 @@ impl Plugin for PermissionEvaluatePlugin {
             rules.clone() as Arc<dyn RuleManagement>
         )))
         .map_err(std::io::Error::other)?;
+        let bypass_disabled = Arc::new(std::sync::atomic::AtomicBool::new(
+            settings.disable_bypass_permissions,
+        ));
         // 3. 六种内置模式通过模式注册能力提供给 Cordis，编排按模式 ID 查找。
         let builtin_modes: Vec<Arc<dyn PermissionMode>> = vec![
             Arc::new(DefaultMode),
             Arc::new(PlanMode),
             Arc::new(AcceptEditsMode),
-            Arc::new(BypassPermissionsMode::new(Arc::new(
-                std::sync::atomic::AtomicBool::new(settings.disable_bypass_permissions),
-            ))),
+            Arc::new(BypassPermissionsMode::new(bypass_disabled.clone())),
             Arc::new(DontAskMode),
             Arc::new(AutoMode::new(config.auto_classifier.clone())),
         ];
         for mode in builtin_modes {
             provide_mode(&ctx, mode).map_err(std::io::Error::other)?;
         }
+        // 规则增删查接口：配置模块可读写时提供。
+        if let (Some(writer), Some(reader)) = (rule_writer, config.settings_reader.clone()) {
+            ctx.provide(Arc::new(EditPermissionRulesService::new(Arc::new(
+                EditConfiguredPermissionRules::new(
+                    writer,
+                    rules.clone(),
+                    reader,
+                    default_working_directory.clone(),
+                ),
+            ))))
+            .map_err(std::io::Error::other)?;
+        }
+        // 配置变化后重新加载规则，并更新 bypass 的禁用设置。
+        // TODO(配置变更范围)：项目配置按变更的项目目录重新加载；其他来源的配置对所有工作目录生效，
+        // 目前只刷新默认工作目录，其他已打开工作目录的规则待补充刷新方式。
+        if let Some(reader) = config.settings_reader.clone() {
+            let rules = rules.clone();
+            let bypass_disabled = bypass_disabled.clone();
+            let default_directory = default_working_directory.clone();
+            ctx.on::<ConfigChanged>(
+                Listener::observer(move |_, change: SettingsChange| {
+                    let (rules, reader, bypass_disabled) =
+                        (rules.clone(), reader.clone(), bypass_disabled.clone());
+                    let directory = change
+                        .project_root
+                        .clone()
+                        .or_else(|| default_directory.clone());
+                    async move {
+                        if let Ok(settings) =
+                            reader.read_permission_settings(directory.as_deref()).await
+                        {
+                            bypass_disabled.store(
+                                settings.disable_bypass_permissions,
+                                std::sync::atomic::Ordering::SeqCst,
+                            );
+                            let _ = sync_configured_permission_rules(
+                                &rules,
+                                &settings,
+                                directory.as_deref(),
+                            )
+                            .await;
+                        }
+                        Ok::<(), CallbackError>(())
+                    }
+                })
+                .options(ListenerOptions::global()),
+            )
+            .map_err(std::io::Error::other)?;
+        }
+        // 会话销毁后删除该会话的权限记录。
+        ctx.on::<SessionClosedEvent>(
+            Listener::observer(move |_, payload: SessionClosedPayload| {
+                let session_records = session_records.clone();
+                async move {
+                    let _ = session_records
+                        .remove_session_permission_modes(&payload.session_id.to_string())
+                        .await;
+                    Ok::<(), CallbackError>(())
+                }
+            })
+            .options(ListenerOptions::global()),
+        )
+        .map_err(std::io::Error::other)?;
         // TODO(权限事件接入)：等待上游提供真实 waterfall 事件类型、名称、参数和返回契约。
         // STUB(上游事件尚未确认，因此这里暂不注册监听器。)
         // TODO(权限请求映射)：确认 sessionId、可信身份、工具标识和参数如何映射到内部评估资料。

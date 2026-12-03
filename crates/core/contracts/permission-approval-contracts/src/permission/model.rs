@@ -30,6 +30,9 @@ pub enum PermissionError {
     /// A required session was not opened.
     #[error("permission session not found")]
     SessionNotFound,
+    /// 要删除或修改的规则在配置里不存在。
+    #[error("permission rule not found: {0}")]
+    RuleNotFound(String),
     /// A matcher cannot be called.
     #[error("rule matcher is unavailable: {0}")]
     MatcherUnavailable(String),

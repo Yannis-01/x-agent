@@ -794,6 +794,7 @@ dependencies = [
  "codeagent-plugin-configuration-and-feature-flags",
  "codeagent-plugin-security-checks",
  "configuration-and-feature-flags-contracts",
+ "context-management-contracts",
  "cordis-plugin-sdk",
  "core-contracts",
  "core-plugin-catalog",
