@@ -16,7 +16,7 @@ serde_json = "1"
 tokio = { version = "1", features = ["macros", "time"] }
 
 [dev-dependencies]
-tokio = { version = "1", features = ["macros", "rt"] }
+tokio = { version = "1", features = ["macros", "rt", "io-util", "net", "sync", "test-util"] }
 
 [ "dependencies"."core-plugin-catalog" ]
 "path" = "../../../../../crates/core/contracts/core-plugin-catalog"
@@ -29,3 +29,56 @@ tokio = { version = "1", features = ["macros", "rt"] }
 
 [ "dependencies"."agent-runtime-contracts" ]
 "workspace" = true
+
+[dependencies.cac-codec-openai]
+path = "../../../../common/cac-codec-openai"
+
+[dependencies.cac-codec-openai-responses]
+path = "../../../../common/cac-codec-openai-responses"
+
+[dependencies.model-inference-support]
+path = "../../../../common/model-inference-support"
+
+[dependencies.model-providers-contracts]
+workspace = true
+
+[dependencies.bytes]
+version = "1"
+
+[dependencies.http]
+version = "1"
+
+[dependencies.http-body-util]
+version = "0.1"
+
+[dependencies.httpdate]
+version = "1"
+
+[dependencies.hyper]
+version = "1"
+features = ["client", "http1"]
+
+[dependencies.hyper-rustls]
+version = "0.27"
+default-features = false
+features = ["http1", "native-tokio", "ring", "tls12"]
+
+[dependencies.hyper-util]
+version = "0.1"
+features = ["client-legacy", "http1", "tokio"]
+
+[dependencies.serde]
+version = "1"
+features = ["derive"]
+
+[dependencies.sha2]
+version = "0.10"
+
+[dependencies.thiserror]
+version = "2"
+
+[dependencies.tracing]
+version = "0.1"
+
+[dev-dependencies.axum]
+version = "0.8"

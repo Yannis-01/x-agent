@@ -1,6 +1,22 @@
 use super::*;
+use bytes::Bytes;
+use core_contracts::CallContext;
+use core_contracts::{ModelAction, ModelContentBlock};
 use http_body_util::Full;
-use std::time::Duration;
+use model_inference_support::sse::{SseTimers, body_frames, check_active};
+use std::time::{Duration, Instant};
+
+fn chunks<'a>(
+    body: Full<Bytes>,
+    enabled_tools: &'a [TextOperation],
+    context: CallContext,
+    usage_mode: UsageMode,
+) -> ModelChunkStream<'a> {
+    let frames = body_frames(body, context.clone(), SseTimers::start(), has_model_content);
+    decode_frames(frames, enabled_tools, usage_mode, move || {
+        check_active(&context)
+    })
+}
 
 fn test_context() -> CallContext {
     CallContext::new(
@@ -220,29 +236,6 @@ async fn unauthorized_or_interrupted_tool_has_no_completed_block() {
         assert!(failure.usage.is_none());
         assert!(output.next().await.is_none());
     }
-}
-
-#[tokio::test]
-async fn waiting_for_sse_bytes_is_bounded_by_the_read_idle_deadline() {
-    use http_body_util::StreamBody;
-    use hyper::body::Frame;
-    use std::convert::Infallible;
-
-    let mut body = SseBody::new(
-        StreamBody::new(stream::pending::<Result<Frame<Bytes>, Infallible>>()),
-        SseTimers::from_intervals(Duration::from_secs(10), Duration::from_secs(1)),
-    );
-    body.last_frame = TokioInstant::now() - Duration::from_secs(2);
-    let failure = body
-        .next::<()>(&test_context(), |_, _| {
-            Ok(SseEvent {
-                value: None,
-                has_content: false,
-            })
-        })
-        .await
-        .unwrap_err();
-    assert_eq!(failure.public_code(), "timeout");
 }
 
 #[tokio::test]

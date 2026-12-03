@@ -1,8 +1,23 @@
-use crate::{CustomModelConfig, ProviderRegistration, settings::SettingsModelPolicy};
-use core_contracts::{CachedCustomModelList, CustomModelCache, CustomModelGateway};
-use serde::Deserialize;
+use crate::{
+    CustomModelConfig, ProviderRegistration,
+    catalog_storage::{CatalogDatabase, CatalogKey, CatalogRow},
+    settings::SettingsModelPolicy,
+};
+use core_contracts::{CustomModelGateway, Modality, ModelRouteScope};
+use model_providers_contracts::model_defaults::{
+    ModelDefaults, ReasoningEffort, SettingsModelGateway,
+};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeSet, fs, io, path::Path, sync::Arc};
+use std::{
+    collections::BTreeSet,
+    fs, io,
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 use time::{Duration, OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::sync::Mutex;
 
@@ -12,11 +27,11 @@ mod tests;
 
 const CACHE_TTL: Duration = Duration::hours(24);
 const REFRESH_BACKOFF: std::time::Duration = std::time::Duration::from_secs(30);
+const SCHEMA_VERSION: u8 = 1;
 
 pub(super) struct RemoteModelsFetcher {
     source: ModelSource,
     gateway: Arc<dyn CustomModelGateway>,
-    cache: Arc<dyn CustomModelCache>,
     cache_key: String,
 }
 
@@ -25,35 +40,106 @@ enum ModelSource {
     Settings {
         manual: ProviderRegistration,
         policy: SettingsModelPolicy,
+        gateway: Arc<dyn SettingsModelGateway>,
     },
 }
 
 pub struct ActiveModelDiscovery {
     fetcher: Arc<RemoteModelsFetcher>,
+    cache: Option<Arc<CatalogDatabase>>,
+    key: CatalogKey,
+    active: AtomicBool,
     current: Mutex<RefreshState>,
 }
 
+#[derive(Default)]
 struct RefreshState {
-    snapshot: Option<CatalogSnapshot>,
+    initialized: bool,
+    snapshot: CatalogSnapshot,
     retry_at: Option<tokio::time::Instant>,
+    persisted: Option<CatalogRow>,
+    cache_read_succeeded: bool,
 }
 
+#[derive(Default)]
 pub(super) struct CatalogSnapshot {
     models: Vec<String>,
-    fetched_at: OffsetDateTime,
+    fetched_at: Option<OffsetDateTime>,
 }
 
 impl CatalogSnapshot {
     fn is_fresh(&self, now: OffsetDateTime) -> bool {
-        let age = now - self.fetched_at;
-        age >= Duration::ZERO && age < CACHE_TTL
+        self.fetched_at.is_some_and(|fetched_at| {
+            let age = now - fetched_at;
+            age >= Duration::ZERO && age < CACHE_TTL
+        })
     }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CatalogPayload {
+    schema_version: u8,
+    profile_digest: String,
+    models: Vec<CatalogModel>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct CatalogModel {
+    model_id: String,
+    discovered: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    context: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    input: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    output: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    modalities: Option<Modalities>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    capabilities: Option<CatalogCapabilities>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model_param: Option<ModelDefaults>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    custom_config: Option<CustomConfig>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Modalities {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    input: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    output: Option<Vec<String>>,
+}
+
+#[derive(Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct CatalogCapabilities {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    streaming: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool_calling: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    parallel_tool_calls: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    structured_outputs: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prompt_caching: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_thinking_tokens: Option<u32>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CustomConfig {
+    reasoning_effort: ReasoningEffort,
 }
 
 impl RemoteModelsFetcher {
     pub(super) fn new(
         config: CustomModelConfig,
-        cache: Arc<dyn CustomModelCache>,
         connect: impl FnOnce(&str, &str) -> io::Result<Arc<dyn CustomModelGateway>>,
     ) -> io::Result<Self> {
         let connection = config.connection()?;
@@ -66,15 +152,13 @@ impl RemoteModelsFetcher {
         Ok(Self {
             source: ModelSource::Explicit(config),
             gateway,
-            cache,
             cache_key,
         })
     }
 
     pub(super) fn for_settings(
         registration: &ProviderRegistration,
-        gateway: Arc<dyn CustomModelGateway>,
-        cache: Arc<dyn CustomModelCache>,
+        gateway: Arc<dyn SettingsModelGateway>,
         url: &str,
         key: &str,
         policy: SettingsModelPolicy,
@@ -83,41 +167,11 @@ impl RemoteModelsFetcher {
             source: ModelSource::Settings {
                 manual: registration.clone(),
                 policy,
+                gateway: gateway.clone(),
             },
             gateway,
-            cache,
             cache_key: cache_key(url, key, registration.provider_id()),
         }
-    }
-
-    pub(super) async fn prepare(
-        &self,
-    ) -> io::Result<(Option<CatalogSnapshot>, ProviderRegistration)> {
-        if let Some((snapshot, legacy)) = self.read_cache().await
-            && let Ok(registration) = self.registration(&snapshot.models)
-        {
-            if legacy {
-                self.save_cache(&snapshot).await;
-            }
-            tracing::debug!(
-                source = if legacy { "legacy" } else { "sqlite" },
-                "custom model catalog cache hit"
-            );
-            return Ok((Some(snapshot), registration));
-        }
-        let snapshot = match self.fetch().await {
-            Ok(snapshot) => snapshot,
-            Err(error) => {
-                tracing::warn!(kind = ?error.kind(), "could not discover remote custom models; using configured models");
-                return Ok((None, self.registration(&[])?));
-            }
-        };
-        let registration = match self.registration(&snapshot.models) {
-            Ok(registration) => registration,
-            Err(_) => return Ok((None, self.registration(&[])?)),
-        };
-        self.save_cache(&snapshot).await;
-        Ok((Some(snapshot), registration))
     }
 
     async fn fetch(&self) -> io::Result<CatalogSnapshot> {
@@ -125,22 +179,23 @@ impl RemoteModelsFetcher {
         let models = self.gateway.list_models().await?;
         Ok(CatalogSnapshot {
             models,
-            fetched_at: OffsetDateTime::now_utc(),
+            fetched_at: Some(OffsetDateTime::now_utc()),
         })
     }
 
     fn registration(&self, models: &[String]) -> io::Result<ProviderRegistration> {
         let config = match &self.source {
             ModelSource::Explicit(config) => config,
-            ModelSource::Settings { manual, policy } => {
+            ModelSource::Settings {
+                manual,
+                policy,
+                gateway,
+            } => {
                 let mut registration = manual.clone();
                 for id in models {
                     if !registration.adapters.contains_key(id) {
-                        let adapter = self.gateway.model_adapter(id)?;
-                        registration.adapters.insert(
-                            id.clone(),
-                            policy.configure_adapter(id, adapter, Vec::new()),
-                        );
+                        let adapter = policy.model_adapter(gateway.as_ref(), id, Vec::new())?;
+                        registration.adapters.insert(id.clone(), adapter);
                         registration.info.models.push(id.clone());
                     }
                 }
@@ -158,100 +213,231 @@ impl RemoteModelsFetcher {
         config.prepare(adapters)
     }
 
-    async fn read_cache(&self) -> Option<(CatalogSnapshot, bool)> {
-        let cache = self.cache.clone();
-        let cache_key = self.cache_key.clone();
-        let result = tokio::task::spawn_blocking(move || {
-            let now = OffsetDateTime::now_utc();
-            let persisted = match cache.load(&cache_key) {
-                Ok(record) => record,
-                Err(_) => {
-                    tracing::warn!("could not read the custom model catalog cache");
-                    None
-                }
+    fn row(
+        &self,
+        snapshot: &CatalogSnapshot,
+        registration: &ProviderRegistration,
+    ) -> io::Result<CatalogRow> {
+        let discovered: BTreeSet<_> = snapshot.models.iter().collect();
+        let mut models = Vec::with_capacity(registration.adapters.len());
+        let mut digest = Sha256::new();
+        digest.update(b"codeagent.custom-model-catalog.profile.v1\0");
+        for (id, adapter) in &registration.adapters {
+            let capabilities = adapter.model_capabilities();
+            let mut defaults = match &self.source {
+                ModelSource::Settings { policy, .. } => policy.defaults_for(id),
+                ModelSource::Explicit(_) => ModelDefaults::default(),
             };
-            if let Some(CachedCustomModelList { models, fetched_at }) = persisted
-                && let (Ok(models), Ok(fetched_at)) = (
-                    serde_json::from_str(&models),
-                    OffsetDateTime::parse(&fetched_at, &Rfc3339),
-                )
-            {
-                let snapshot = CatalogSnapshot { models, fetched_at };
-                if snapshot.is_fresh(now) {
-                    return Some((snapshot, false));
-                }
-            }
-            // Import only the configured endpoint's record and preserve the original TTL.
-            let path = std::env::home_dir()?.join(".cac.json");
-            let snapshot = read_legacy_cache(&path, &cache_key)?;
-            snapshot.is_fresh(now).then_some((snapshot, true))
-        })
-        .await;
-        match result {
-            Ok(snapshot) => snapshot,
-            Err(_) => {
-                tracing::warn!("custom model catalog cache reader stopped");
-                None
-            }
+            let custom_config = defaults
+                .reasoning_effort
+                .take()
+                .map(|reasoning_effort| CustomConfig { reasoning_effort });
+            let protocol = &capabilities.protocol;
+            // Only persist confirmed capabilities under the shared directory field names.
+            let features = CatalogCapabilities {
+                streaming: protocol.usage_in_stream.then_some(true),
+                tool_calling: (protocol.tool_choice || protocol.parallel_tool_calls)
+                    .then_some(true),
+                parallel_tool_calls: protocol.parallel_tool_calls.then_some(true),
+                structured_outputs: protocol.structured_outputs.then_some(true),
+                prompt_caching: protocol.prompt_caching.then_some(true),
+                max_thinking_tokens: capabilities.max_thinking_tokens,
+            };
+            let modal_names = |values: Option<Vec<Modality>>| {
+                values.map(|values| {
+                    values
+                        .into_iter()
+                        .filter_map(|item| {
+                            Some(match item {
+                                Modality::Text => "text".into(),
+                                Modality::Image => "image".into(),
+                                Modality::Audio => "audio".into(),
+                                Modality::Video => "video".into(),
+                                Modality::Other(name) => name,
+                                _ => return None,
+                            })
+                        })
+                        .collect()
+                })
+            };
+            let input = modal_names(capabilities.input_modalities);
+            let output = modal_names(capabilities.output_modalities);
+            let model = CatalogModel {
+                model_id: id.clone(),
+                discovered: discovered.contains(id),
+                context: capabilities.context_window,
+                input: capabilities.max_input_tokens,
+                output: capabilities.max_output_tokens,
+                modalities: (input.is_some() || output.is_some())
+                    .then_some(Modalities { input, output }),
+                capabilities: (features != CatalogCapabilities::default()).then_some(features),
+                model_param: (defaults != ModelDefaults::default()).then_some(defaults),
+                custom_config,
+            };
+            digest.update(adapter.protocol_profile().unwrap_or_default().as_bytes());
+            digest.update([0]);
+            digest.update(serde_json::to_vec(&model)?);
+            models.push(model);
         }
+        let payload = CatalogPayload {
+            schema_version: SCHEMA_VERSION,
+            profile_digest: hex::encode(digest.finalize()),
+            models,
+        };
+        let fetched_at = snapshot
+            .fetched_at
+            .map(|timestamp| timestamp.to_offset(time::UtcOffset::UTC).format(&Rfc3339))
+            .transpose()
+            .map_err(io::Error::other)?;
+        Ok(CatalogRow {
+            payload: serde_json::to_string(&payload)?,
+            fetched_at,
+        })
     }
 
-    async fn save_cache(&self, snapshot: &CatalogSnapshot) {
-        let cache = self.cache.clone();
+    async fn read_cli_cache(&self) -> Option<CatalogSnapshot> {
         let cache_key = self.cache_key.clone();
-        let models = snapshot.models.clone();
-        let fetched_at = snapshot.fetched_at;
-        let result = tokio::task::spawn_blocking(move || -> io::Result<()> {
-            let models = serde_json::to_string(&models)?;
-            let oldest = (OffsetDateTime::now_utc() - CACHE_TTL)
-                .format(&Rfc3339)
-                .map_err(io::Error::other)?;
-            let fetched_at = fetched_at.format(&Rfc3339).map_err(io::Error::other)?;
-            cache.save(
-                &cache_key,
-                &CachedCustomModelList { models, fetched_at },
-                &oldest,
-            )
+        tokio::task::spawn_blocking(move || {
+            let path = std::env::home_dir()?.join(".cac.json");
+            read_cli_cache(&path, &cache_key).filter(|snapshot| {
+                snapshot
+                    .fetched_at
+                    .is_some_and(|timestamp| timestamp <= OffsetDateTime::now_utc())
+            })
         })
-        .await;
-        if !matches!(result, Ok(Ok(()))) {
-            tracing::warn!("could not persist the custom model catalog cache");
-        }
+        .await
+        .ok()
+        .flatten()
     }
 }
 
 impl ActiveModelDiscovery {
+    pub(super) fn new(
+        fetcher: Arc<RemoteModelsFetcher>,
+        cache: Option<Arc<CatalogDatabase>>,
+        scope: Option<&ModelRouteScope>,
+    ) -> Self {
+        Self {
+            key: CatalogKey::new(&fetcher.cache_key, scope),
+            fetcher,
+            cache,
+            active: AtomicBool::new(true),
+            current: Mutex::new(RefreshState::default()),
+        }
+    }
+
     pub(super) fn matches_settings(&self, proposed: &RemoteModelsFetcher) -> bool {
         self.fetcher.cache_key == proposed.cache_key
             && matches!(
                 (&self.fetcher.source, &proposed.source),
-                (ModelSource::Settings { policy: current, .. }, ModelSource::Settings { policy: next, .. })
-                    if current == next
+                (ModelSource::Settings { policy: current, .. }, ModelSource::Settings { policy: next, .. }) if current == next
             )
     }
 
-    pub(super) fn pending(fetcher: Arc<RemoteModelsFetcher>) -> Self {
-        Self {
-            fetcher,
-            current: Mutex::new(RefreshState {
-                snapshot: None,
-                retry_at: None,
-            }),
+    pub fn retire(&self) {
+        self.active.store(false, Ordering::Release);
+    }
+
+    fn is_active(&self) -> bool {
+        self.active.load(Ordering::Acquire)
+    }
+
+    async fn read(&self) -> Option<(CatalogSnapshot, Option<CatalogRow>)> {
+        if let Some(cache) = &self.cache {
+            match cache.read(&self.key).await {
+                Ok(Some(row)) => {
+                    if let Some(snapshot) = decode_row(&row) {
+                        return Some((snapshot, Some(row)));
+                    }
+                }
+                Ok(None) => {}
+                Err(_) => {
+                    tracing::warn!("could not read the custom model catalog");
+                    return None;
+                }
+            }
+        }
+        Some((
+            self.fetcher.read_cli_cache().await.unwrap_or_default(),
+            None,
+        ))
+    }
+
+    async fn persist(&self, current: &mut RefreshState, registration: &ProviderRegistration) {
+        let Some(cache) = &self.cache else { return };
+        let Ok(row) = self.fetcher.row(&current.snapshot, registration) else {
+            tracing::warn!("could not encode the custom model catalog");
+            return;
+        };
+        if (current.cache_read_succeeded || current.snapshot.fetched_at.is_some())
+            && current.persisted.as_ref() != Some(&row)
+        {
+            match cache.write(&self.key, &row, || self.is_active()).await {
+                Ok(true) => current.persisted = Some(row),
+                Ok(false) if !self.is_active() => {}
+                _ => tracing::warn!("could not confirm the custom model catalog write"),
+            }
         }
     }
 
-    pub(super) fn new(
-        fetcher: Arc<RemoteModelsFetcher>,
-        snapshot: Option<CatalogSnapshot>,
-    ) -> Self {
-        Self {
-            fetcher,
-            current: Mutex::new(RefreshState {
-                retry_at: snapshot
-                    .is_none()
-                    .then(|| tokio::time::Instant::now() + REFRESH_BACKOFF),
-                snapshot,
-            }),
+    pub(super) async fn prepare(&self) -> io::Result<ProviderRegistration> {
+        let mut current = self.current.lock().await;
+        let restored = self.initialize(&mut current).await?;
+        if current.snapshot.is_fresh(OffsetDateTime::now_utc()) {
+            return Ok(restored);
+        }
+        match self.fetcher.fetch().await.and_then(|snapshot| {
+            let registration = self.fetcher.registration(&snapshot.models)?;
+            Ok((snapshot, registration))
+        }) {
+            Ok((snapshot, registration)) => {
+                current.snapshot = snapshot;
+                Ok(registration)
+            }
+            Err(error) => {
+                current.retry_at = Some(tokio::time::Instant::now() + REFRESH_BACKOFF);
+                tracing::warn!(kind = ?error.kind(), "could not discover remote custom models");
+                Ok(restored)
+            }
+        }
+    }
+
+    pub(super) async fn persist_initial(&self, registration: &ProviderRegistration) {
+        let mut current = self.current.lock().await;
+        self.persist(&mut current, registration).await;
+    }
+
+    async fn initialize(&self, current: &mut RefreshState) -> io::Result<ProviderRegistration> {
+        let read = self.read().await;
+        current.cache_read_succeeded = read.is_some();
+        let (mut snapshot, row) = read.unwrap_or_default();
+        let registration = match self.fetcher.registration(&snapshot.models) {
+            Ok(registration) => registration,
+            Err(_) => {
+                snapshot = CatalogSnapshot::default();
+                self.fetcher.registration(&[])?
+            }
+        };
+        current.snapshot = snapshot;
+        current.initialized = true;
+        current.persisted = row;
+        Ok(registration)
+    }
+
+    pub async fn restore_if_pending(
+        &self,
+        publish: impl FnOnce(ProviderRegistration) -> io::Result<()>,
+    ) {
+        let mut current = self.current.lock().await;
+        if !self.is_active() || current.initialized {
+            return;
+        }
+        if let Ok(registration) = self.initialize(&mut current).await {
+            if publish(registration.clone()).is_ok() {
+                self.persist(&mut current, &registration).await;
+            } else {
+                current.initialized = false;
+            }
         }
     }
 
@@ -259,50 +445,88 @@ impl ActiveModelDiscovery {
         &self,
         publish: impl FnOnce(ProviderRegistration) -> io::Result<()>,
     ) {
-        // Concurrent readers use the registered directory while one reader refreshes it.
         let Ok(mut current) = self.current.try_lock() else {
             return;
         };
-        if current
-            .snapshot
-            .as_ref()
-            .is_some_and(|snapshot| snapshot.is_fresh(OffsetDateTime::now_utc()))
-            || current
-                .retry_at
-                .is_some_and(|retry_at| tokio::time::Instant::now() < retry_at)
-        {
+        if !self.is_active() {
             return;
         }
-        match self.refresh(current.snapshot.as_ref(), publish).await {
-            Ok(snapshot) => {
+        let recovered = if current.initialized {
+            None
+        } else {
+            self.initialize(&mut current).await.ok()
+        };
+        let refresh_due = !current.snapshot.is_fresh(OffsetDateTime::now_utc())
+            && current
+                .retry_at
+                .is_none_or(|deadline| tokio::time::Instant::now() >= deadline);
+        let fetched = if refresh_due {
+            match self.fetcher.fetch().await.and_then(|snapshot| {
+                let registration = self.fetcher.registration(&snapshot.models)?;
+                Ok((snapshot, registration))
+            }) {
+                Ok(result) => Some(result),
+                Err(_) => {
+                    current.retry_at = Some(tokio::time::Instant::now() + REFRESH_BACKOFF);
+                    tracing::warn!("could not refresh the custom model catalog");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        if !self.is_active() {
+            return;
+        }
+        let result = async {
+            if let Some((snapshot, registration)) = fetched {
+                publish(registration.clone())?;
+                current.snapshot = snapshot;
                 current.retry_at = None;
-                let snapshot = current.snapshot.insert(snapshot);
-                self.fetcher.save_cache(snapshot).await;
+                self.persist(&mut current, &registration).await;
+            } else if let Some(registration) = recovered {
+                publish(registration.clone())?;
+                self.persist(&mut current, &registration).await;
             }
-            Err(_) => {
-                current.retry_at = Some(tokio::time::Instant::now() + REFRESH_BACKOFF);
-                tracing::warn!("could not refresh the custom model catalog");
-            }
+            Ok::<_, io::Error>(())
+        }
+        .await;
+        if result.is_err() {
+            current.initialized = false;
+            current.retry_at = Some(tokio::time::Instant::now() + REFRESH_BACKOFF);
+            tracing::warn!("could not refresh the custom model catalog");
         }
     }
+}
 
-    async fn refresh(
-        &self,
-        current: Option<&CatalogSnapshot>,
-        publish: impl FnOnce(ProviderRegistration) -> io::Result<()>,
-    ) -> io::Result<CatalogSnapshot> {
-        if current.is_none()
-            && let Some((snapshot, _)) = self.fetcher.read_cache().await
-        {
-            publish(self.fetcher.registration(&snapshot.models)?)?;
-            return Ok(snapshot);
-        }
-        let snapshot = self.fetcher.fetch().await?;
-        if current.is_none_or(|current| snapshot.models != current.models) {
-            publish(self.fetcher.registration(&snapshot.models)?)?;
-        }
-        Ok(snapshot)
+fn decode_row(row: &CatalogRow) -> Option<CatalogSnapshot> {
+    let payload: CatalogPayload = serde_json::from_str(&row.payload).ok()?;
+    if payload.schema_version != SCHEMA_VERSION
+        || payload.profile_digest.len() != 64
+        || !payload
+            .profile_digest
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit())
+    {
+        return None;
     }
+    let fetched_at = match row.fetched_at.as_deref() {
+        Some(value) => Some(OffsetDateTime::parse(value, &Rfc3339).ok()?),
+        None if payload.models.iter().any(|model| model.discovered) => return None,
+        None => None,
+    };
+    if fetched_at.is_some_and(|timestamp| timestamp > OffsetDateTime::now_utc()) {
+        return None;
+    }
+    // Only the discovery results survive a profile change. Parameters are always resolved from
+    // this generation's authorized settings and adapters, and written only if the row differs.
+    let models = payload
+        .models
+        .into_iter()
+        .filter(|model| model.discovered)
+        .map(|model| model.model_id)
+        .collect();
+    Some(CatalogSnapshot { models, fetched_at })
 }
 
 fn cache_key(base_url: &str, api_key: &str, provider_id: &str) -> String {
@@ -315,7 +539,7 @@ fn cache_key(base_url: &str, api_key: &str, provider_id: &str) -> String {
     hex::encode(digest.finalize())
 }
 
-fn read_legacy_cache(path: &Path, key: &str) -> Option<CatalogSnapshot> {
+fn read_cli_cache(path: &Path, key: &str) -> Option<CatalogSnapshot> {
     #[derive(Deserialize)]
     struct LegacySnapshot {
         models: Vec<String>,
@@ -331,5 +555,8 @@ fn read_legacy_cache(path: &Path, key: &str) -> Option<CatalogSnapshot> {
     .ok()?;
     let fetched_at =
         OffsetDateTime::from_unix_timestamp_nanos(i128::from(timestamp) * 1_000_000).ok()?;
-    Some(CatalogSnapshot { models, fetched_at })
+    Some(CatalogSnapshot {
+        models,
+        fetched_at: Some(fetched_at),
+    })
 }

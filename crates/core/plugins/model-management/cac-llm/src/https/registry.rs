@@ -1,17 +1,60 @@
-use super::HttpsModelProtocol;
+use cac_codec_openai::{OpenAiChatCodec, streaming::UsageMode};
+use cac_codec_openai_responses::OpenAiResponsesCodec;
+use model_access_contracts::inference::Frame;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HttpsModelProtocol {
+    OpenAiChat,
+    OpenAiResponses,
+}
+
+impl HttpsModelProtocol {
+    pub fn profile(self) -> &'static str {
+        match self {
+            Self::OpenAiChat => "openai-chat",
+            Self::OpenAiResponses => "openai-responses",
+        }
+    }
+
+    pub(super) fn endpoint_path(self) -> &'static str {
+        match self {
+            Self::OpenAiChat => cac_codec_openai::PATH,
+            Self::OpenAiResponses => cac_codec_openai_responses::PATH,
+        }
+    }
+
+    pub(super) fn registered(
+        self,
+        profile: ProtocolProfile,
+        usage_mode: UsageMode,
+    ) -> RegisteredCodec {
+        RegisteredCodec {
+            codec: match self {
+                Self::OpenAiChat => Arc::new(OpenAiChatCodec::new(profile, usage_mode)),
+                Self::OpenAiResponses => Arc::new(OpenAiResponsesCodec::new(profile)),
+            },
+            builtin: Some(self),
+            has_model_content: match self {
+                Self::OpenAiChat => OpenAiChatCodec::has_model_content,
+                Self::OpenAiResponses => OpenAiResponsesCodec::has_model_content,
+            },
+        }
+    }
+}
 use model_access_contracts::inference::{CodecHandle, CoreError, ProtocolCodec, ProtocolProfile};
 use std::{
     collections::{BTreeMap, btree_map::Entry},
     sync::{Arc, OnceLock, RwLock, Weak},
 };
 
-#[derive(Clone)]
-pub(crate) enum HttpsCodec {
-    Builtin(HttpsModelProtocol),
-    Native(Arc<dyn ProtocolCodec>),
+pub(super) struct RegisteredCodec {
+    pub(super) codec: Arc<dyn ProtocolCodec>,
+    // The original endpoint and profile markers are part of persisted Turn identities.
+    pub(super) builtin: Option<HttpsModelProtocol>,
+    pub(super) has_model_content: fn(&Frame) -> bool,
 }
 
-type CodecMap = RwLock<BTreeMap<String, Arc<HttpsCodec>>>;
+type CodecMap = RwLock<BTreeMap<String, Arc<RegisteredCodec>>>;
 
 /// Resolves the protocol profile used by the HTTPS gateway at route assembly.
 #[derive(Clone, Default)]
@@ -32,7 +75,10 @@ impl HttpsCodecRegistry {
                 .map(|codec| {
                     (
                         codec.profile().to_owned(),
-                        Arc::new(HttpsCodec::Builtin(codec)),
+                        Arc::new(codec.registered(
+                            ProtocolProfile::named(codec.profile()),
+                            UsageMode::GatewayFinal,
+                        )),
                     )
                 })
                 .into(),
@@ -40,12 +86,18 @@ impl HttpsCodecRegistry {
         })
     }
 
-    pub fn register_codec(
+    #[cfg(test)]
+    pub(super) fn register_codec(
         &self,
         profile: impl Into<String>,
         codec: HttpsModelProtocol,
     ) -> Result<HttpsCodecHandle, HttpsCodecRegistrationError> {
-        self.insert(profile.into(), HttpsCodec::Builtin(codec))
+        let profile = profile.into();
+        let codec = codec.registered(
+            ProtocolProfile::named(profile.clone()),
+            UsageMode::GatewayFinal,
+        );
+        self.insert(profile, codec)
     }
 
     pub fn register_native(
@@ -57,7 +109,14 @@ impl HttpsCodecRegistry {
             return Err(CoreError::InvalidConfig);
         }
         let handle = self
-            .insert(profile.name, HttpsCodec::Native(codec))
+            .insert(
+                profile.name,
+                RegisteredCodec {
+                    codec,
+                    builtin: None,
+                    has_model_content: |_| true,
+                },
+            )
             .map_err(|error| match error {
                 HttpsCodecRegistrationError::InvalidProfile => CoreError::InvalidConfig,
                 HttpsCodecRegistrationError::DuplicateRoute => CoreError::DuplicateRoute,
@@ -68,7 +127,7 @@ impl HttpsCodecRegistry {
     fn insert(
         &self,
         profile: String,
-        codec: HttpsCodec,
+        codec: RegisteredCodec,
     ) -> Result<HttpsCodecHandle, HttpsCodecRegistrationError> {
         if profile.is_empty()
             || profile
@@ -94,7 +153,7 @@ impl HttpsCodecRegistry {
         self.resolve(profile).is_some()
     }
 
-    pub(crate) fn resolve(&self, profile: &str) -> Option<Arc<HttpsCodec>> {
+    pub(super) fn resolve(&self, profile: &str) -> Option<Arc<RegisteredCodec>> {
         self.codecs
             .read()
             .unwrap_or_else(|err| err.into_inner())

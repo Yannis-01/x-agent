@@ -24,6 +24,8 @@ use tower::ServiceExt;
 
 struct FakeUpstream(Arc<AtomicUsize>);
 
+impl model_providers_contracts::model_defaults::SettingsModelGateway for FakeUpstream {}
+
 impl CustomModelGateway for FakeUpstream {
     fn list_models(&self) -> ModelListFuture<'_> {
         Box::pin(async { Ok(vec!["probe-model".into()]) })
@@ -81,7 +83,7 @@ async fn probe_uses_real_prepared_route_but_sends_once_and_checks_authorization(
             |_, _, _| Ok(Arc::new(FakeUpstream(count.clone()))),
             |_| panic!("probe fixture uses a plaintext credential"),
             false,
-            None,
+            false,
         )
         .unwrap()
         .unwrap();

@@ -1,41 +1,28 @@
-//! Compatibility projection from gate B to a registered protocol codec.
+//! 兼容已有 Agent Loop 的模型适配器接口，调用统一的 Codec + Transport。
 
-use super::{
-    ERROR_BODY_TIMEOUT, EVENT_STREAM, HttpsClient, HttpsModelProvider, JSON, MAX_ERROR_BYTES,
-    ResponseFormat, gateway_endpoint, retry_after, transport,
-};
-use crate::protocol::{
-    HttpsCodec, HttpsCodecRegistry, MAX_REQUEST_BYTES,
-    streaming::{SseBody, SseEvent, SseTimers},
-    tool_name,
-};
-use bytes::Bytes;
+use super::{HttpsModelProvider, ResponseFormat};
+use crate::transport::{CONNECT_TIMEOUT, HttpTransport, model_request};
 use core_contracts::{
     CallContext, ErrorCategory, KernelMessage, KernelModelRequest, ModelAction, ModelAdapter,
     ModelChunk, ModelChunkStream, ModelContentBlock, ModelFailure, ModelFailureDetail, ModelReply,
-    ModelStreamHeader, TextOperation, TextToolCall, TextToolFeedback,
+    ModelStreamHeader, ModelUsage, TextOperation, TextToolCall, TextToolFeedback,
 };
 use futures_util::{StreamExt, stream};
-use http::{HeaderValue, Method, Request, Uri, header};
-use http_body_util::{Full, Limited};
 use model_access_contracts::inference::{
-    AdapterCall, AdapterMessage, AttemptFailure, BlockHeader, CallControls, CallFailure,
-    CallMetadata, CallParams, CallPurpose, CancellationToken, Chunk, ContentBlock, DecodeContext,
-    EncodeContext, EncodedRequest, FirstFrameClass, Frame, FrameStream, HttpMethod, MessageContent,
-    ProtocolCodec, RawUpstreamError, RetryAdvice, Role, SendFailure, SystemBlock, TimerSet,
-    ToolSchema, Transport, TransportFuture, TransportPreference,
+    AdapterCall, AdapterMessage, BlockHeader, CallControls, CallFailure, CallMetadata, CallParams,
+    CallPurpose, Chunk, ContentBlock, DecodeContext, EncodeContext, EncodedRequest,
+    FirstFrameClass, MessageContent, ProtocolCodec, Role, SendFailure, SystemBlock, TimerSet,
+    ToolSchema, Transport, TransportPreference,
 };
 use serde_json::{Value, json};
 use std::{
-    sync::{
-        Arc, Weak,
-        atomic::{AtomicBool, Ordering},
-    },
-    time::{Duration, Instant, SystemTime},
+    sync::{Arc, atomic::AtomicBool},
+    time::{Duration, Instant},
 };
+use tool_execution_contracts::services::text_tool_name as tool_name;
 
 impl HttpsModelProvider {
-    fn native_encode(
+    pub(super) fn encode_call(
         &self,
         codec: &dyn ProtocolCodec,
         request: &KernelModelRequest<'_>,
@@ -69,11 +56,14 @@ impl HttpsModelProvider {
             task_budget: None,
             signal: context.cancellation_token.clone(),
         };
-        if request.remaining_tokens != u64::MAX {
-            call.params.max_tokens = Some(
-                u32::try_from(request.remaining_tokens).map_err(|_| ErrorCategory::Validation)?,
-            );
-        }
+        let wire = self.wire_controls(request.remaining_tokens)?;
+        call.params.temperature = wire.temperature;
+        call.params.top_p = wire.top_p;
+        call.params.max_tokens = wire
+            .output_tokens
+            .map(u32::try_from)
+            .transpose()
+            .map_err(|_| ErrorCategory::Validation)?;
         for message in request.messages {
             match message {
                 KernelMessage::System(text) => {
@@ -124,6 +114,17 @@ impl HttpsModelProvider {
             }
         }
         let mut controls = CallControls::default();
+        use model_access_contracts::inference::{EffortValue, ThinkingConfig};
+        controls.max_output_tokens_override =
+            call.params.max_tokens.filter(|_| wire.modern_chat_budget);
+        controls.thinking = wire.enable_thinking.map(|enabled| {
+            if enabled {
+                ThinkingConfig::Adaptive
+            } else {
+                ThinkingConfig::Disabled
+            }
+        });
+        controls.effort_value = wire.reasoning_effort.map(EffortValue);
         controls.transport = match format {
             ResponseFormat::Json => TransportPreference::NonStream,
             ResponseFormat::EventStream => TransportPreference::Stream,
@@ -138,7 +139,7 @@ impl HttpsModelProvider {
         )
     }
 
-    pub(super) fn native_preflight(
+    pub(super) fn preflight_call(
         &self,
         codec: &dyn ProtocolCodec,
         request: &KernelModelRequest<'_>,
@@ -146,12 +147,12 @@ impl HttpsModelProvider {
         format: ResponseFormat,
     ) -> Result<(), ErrorCategory> {
         let encoded = self
-            .native_encode(codec, request, context, format)
+            .encode_call(codec, request, context, format)
             .map_err(|failure| failure.category)?;
-        native_request(&self.endpoint, &self.bearer, encoded).map(|_| ())
+        model_request(self.base.as_ref(), &self.endpoint, &self.bearer, encoded).map(|_| ())
     }
 
-    pub(super) fn native_stream<'a>(
+    pub(super) fn stream_call<'a>(
         &'a self,
         codec: Arc<dyn ProtocolCodec>,
         request: KernelModelRequest<'a>,
@@ -160,7 +161,7 @@ impl HttpsModelProvider {
     ) -> ModelChunkStream<'a> {
         Box::pin(
             stream::once(async move {
-                let source = self.start_native(codec, &request, context, format).await;
+                let source = self.open_stream(codec, &request, context, format).await;
                 match source {
                     Ok(stream) => stream,
                     Err(failure) => {
@@ -172,7 +173,7 @@ impl HttpsModelProvider {
         )
     }
 
-    async fn start_native(
+    async fn open_stream(
         &self,
         codec: Arc<dyn ProtocolCodec>,
         request: &KernelModelRequest<'_>,
@@ -183,24 +184,39 @@ impl HttpsModelProvider {
             return Err(ErrorCategory::Unavailable.into());
         }
         let encoded = self
-            .native_encode(codec.as_ref(), request, &context, format)
+            .encode_call(codec.as_ref(), request, &context, format)
             .map_err(CallFailure::into_kernel_failure)?;
         let streaming = encoded.streaming;
-        let transport = Arc::new(NativeTransport {
+        let active = {
+            let codec = Arc::downgrade(&self.codec);
+            let codecs = self.codecs.clone();
+            let profile = self.profile.clone();
+            Arc::new(move || {
+                codecs.as_ref().is_none_or(|registry| {
+                    registry
+                        .resolve(&profile)
+                        .is_some_and(|current| codec.ptr_eq(&Arc::downgrade(&current)))
+                })
+            })
+        };
+        let transport = Arc::new(HttpTransport {
             client: self.client.clone(),
-            base: self.endpoint.clone(),
+            base: self.base.clone(),
+            endpoint: self.endpoint.clone(),
             bearer: self.bearer.clone(),
             context: context.clone(),
-            profile: self.profile.clone(),
-            codec: Arc::downgrade(&self.codec),
-            codecs: self.codecs.clone(),
+            model: self.model.clone(),
+            active,
+            require_current_route: self.codec.builtin.is_none(),
+            has_model_content: self.codec.has_model_content,
             sent: AtomicBool::new(false),
         });
         let timers = TimerSet {
-            connect: super::CONNECT_TIMEOUT,
+            connect: CONNECT_TIMEOUT,
             first_token: Duration::from_secs(480),
             stream_idle: Duration::from_secs(480),
-            end_to_end: context.deadline.saturating_duration_since(Instant::now()),
+            end_to_end: CONNECT_TIMEOUT
+                .min(context.deadline.saturating_duration_since(Instant::now())),
         };
         let signal = context.cancellation_token.clone();
         let mut frames = transport
@@ -239,18 +255,30 @@ impl HttpsModelProvider {
         };
         let decoded = codec.decode(frames, &decode);
         let tools = self.tools.clone();
+        let builtin = self.codec.builtin.is_some();
         Ok(Box::pin(stream::unfold(
-            (decoded, tools, false),
-            move |(mut decoded, tools, finished)| async move {
+            (decoded, tools, None, false),
+            move |(mut decoded, tools, mut usage, finished)| async move {
                 if finished {
                     return None;
                 }
                 let chunk = loop {
                     match decoded.next().await {
-                        Some(Ok(chunk)) => match kernel_chunk(chunk, &tools, status) {
+                        Some(Ok(Chunk::Usage(receipt))) => usage = Some(receipt),
+                        Some(Ok(chunk)) => match kernel_chunk(chunk, &tools, status, usage) {
                             Ok(Some(chunk)) => break chunk,
                             Ok(None) => continue,
-                            Err(failure) => break ModelChunk::Finish(Err(failure)),
+                            Err(mut failure) => {
+                                if builtin {
+                                    failure =
+                                        model_inference_support::protocol_failure(failure.category)
+                                            .with_usage(usage);
+                                }
+                                if let Some(status) = status {
+                                    failure = failure.with_upstream_status(status);
+                                }
+                                break ModelChunk::Finish(Err(failure));
+                            }
                         },
                         Some(Err(failure)) => {
                             break ModelChunk::Finish(Err(preserve_status(
@@ -266,7 +294,7 @@ impl HttpsModelProvider {
                     }
                 };
                 let finished = matches!(chunk, ModelChunk::Finish(_));
-                Some((chunk, (decoded, tools, finished)))
+                Some((chunk, (decoded, tools, usage, finished)))
             },
         )))
     }
@@ -276,6 +304,7 @@ fn kernel_chunk(
     chunk: Chunk,
     tools: &[TextOperation],
     status: Option<u16>,
+    usage: Option<ModelUsage>,
 ) -> Result<Option<ModelChunk>, ModelFailure> {
     Ok(Some(match chunk {
         Chunk::BlockStart(header) => ModelChunk::BlockStart(ModelStreamHeader {
@@ -297,7 +326,7 @@ fn kernel_chunk(
             ModelChunk::BlockCompleted {
                 block_index,
                 block,
-                validated_usage: None,
+                validated_usage: usage,
             }
         }
         Chunk::Finish(finish) => ModelChunk::Finish(match finish {
@@ -366,241 +395,4 @@ fn map_send_failure(codec: &dyn ProtocolCodec, failure: SendFailure) -> ModelFai
         }
         SendFailure::Normalized(failure) => failure.terminal.into_kernel_failure(),
     }
-}
-
-struct NativeTransport {
-    client: HttpsClient,
-    base: Uri,
-    bearer: HeaderValue,
-    context: CallContext,
-    profile: Arc<str>,
-    codec: Weak<HttpsCodec>,
-    codecs: Option<HttpsCodecRegistry>,
-    sent: AtomicBool,
-}
-
-impl Transport for NativeTransport {
-    fn send<'a>(
-        &'a self,
-        encoded: EncodedRequest,
-        timers: &'a TimerSet,
-        signal: &'a CancellationToken,
-    ) -> TransportFuture<'a> {
-        Box::pin(async move {
-            if signal.is_cancelled() || self.context.is_cancelled() {
-                return Err(local_failure(ErrorCategory::Cancelled));
-            }
-            let current = self
-                .codecs
-                .as_ref()
-                .and_then(|registry| registry.resolve(&self.profile));
-            let codec_current =
-                current.is_some_and(|codec| self.codec.ptr_eq(&Arc::downgrade(&codec)));
-            if !codec_current
-                || !self.context.model_route_still_current()
-                || self.sent.swap(true, Ordering::AcqRel)
-            {
-                return Err(local_failure(ErrorCategory::Unavailable));
-            }
-            let streaming = encoded.streaming;
-            let request =
-                native_request(&self.base, &self.bearer, encoded).map_err(local_failure)?;
-            let sse_timers = SseTimers::from_durations(timers.first_token, timers.stream_idle);
-            let mut context = self.context.clone();
-            if let Some(deadline) = Instant::now().checked_add(timers.end_to_end) {
-                context.deadline = context.deadline.min(deadline);
-            }
-            let response = transport::within_call(&context, async {
-                tokio::time::timeout_at(sse_timers.first_content, self.client.request(request))
-                    .await
-                    .map_err(|_| ErrorCategory::Timeout)?
-                    .map_err(|error| super::connection_failure(&error))
-            })
-            .await
-            .map_err(|failure| {
-                SendFailure::Normalized(AttemptFailure {
-                    terminal: failure.into(),
-                    advice: RetryAdvice::default(),
-                })
-            })?;
-            let status = response.status().as_u16();
-            if !response.status().is_success() {
-                if let Some(wait) = retry_after(response.headers(), SystemTime::now()) {
-                    context.report_model_retry_after(wait);
-                }
-                let headers = response
-                    .headers()
-                    .iter()
-                    .filter(|(name, _)| {
-                        matches!(name.as_str(), "request-id" | "x-request-id" | "retry-after")
-                            || name.as_str().starts_with("x-ratelimit-")
-                    })
-                    .filter_map(|(name, value)| {
-                        Some((name.as_str().to_owned(), value.to_str().ok()?.to_owned()))
-                    })
-                    .collect();
-                let body = transport::within_call(&context, async {
-                    Ok::<_, ErrorCategory>(
-                        tokio::time::timeout(
-                            ERROR_BODY_TIMEOUT,
-                            transport::read_bytes(Limited::new(
-                                response.into_body(),
-                                MAX_ERROR_BYTES,
-                            )),
-                        )
-                        .await
-                        .ok()
-                        .and_then(Result::ok),
-                    )
-                })
-                .await
-                .map_err(local_failure)?;
-                return Err(SendFailure::Raw(RawUpstreamError {
-                    status_code: Some(status),
-                    headers,
-                    body: body.map(|body| body.to_vec()),
-                    ..RawUpstreamError::default()
-                }));
-            }
-            let body =
-                transport::checked_body(response, if streaming { EVENT_STREAM } else { JSON })
-                    .map_err(|category| local_response_failure(category, status))?;
-            let frames = if streaming {
-                let body = SseBody::new(body, sse_timers);
-                Box::pin(stream::unfold(
-                    Some((body, context)),
-                    move |state| async move {
-                        let (mut body, context) = state?;
-                        match body
-                            .next_named(&context, |data, event| {
-                                Ok(SseEvent {
-                                    value: Some(Frame {
-                                        event: event.map(str::to_owned),
-                                        data: data.to_owned(),
-                                    }),
-                                    has_content: true,
-                                })
-                            })
-                            .await
-                        {
-                            Ok(Some(frame)) => Some((Ok(frame), Some((body, context)))),
-                            Ok(None) => None,
-                            Err(failure) => Some((Err(raw_stream_failure(failure, status)), None)),
-                        }
-                    },
-                )) as _
-            } else {
-                Box::pin(stream::once(async move {
-                    transport::within_call(&context, transport::read_bytes(body))
-                        .await
-                        .map(|data| Frame {
-                            event: None,
-                            data: data.to_vec(),
-                        })
-                        .map_err(|category| raw_stream_failure(category.into(), status))
-                })) as _
-            };
-            Ok(FrameStream {
-                status_code: Some(status),
-                frames,
-            })
-        })
-    }
-}
-
-fn raw_stream_failure(failure: ModelFailure, status: u16) -> RawUpstreamError {
-    RawUpstreamError {
-        status_code: Some(status),
-        transport_error: Some(failure.public_code().to_owned()),
-        ..RawUpstreamError::default()
-    }
-}
-
-fn local_response_failure(category: ErrorCategory, status: u16) -> SendFailure {
-    SendFailure::Normalized(AttemptFailure {
-        terminal: super::protocol::protocol_failure(category)
-            .with_upstream_status(status)
-            .into(),
-        advice: RetryAdvice::default(),
-    })
-}
-
-fn local_failure(category: ErrorCategory) -> SendFailure {
-    SendFailure::Normalized(AttemptFailure {
-        terminal: category.into(),
-        advice: RetryAdvice::default(),
-    })
-}
-
-fn native_request(
-    base: &Uri,
-    bearer: &HeaderValue,
-    encoded: EncodedRequest,
-) -> Result<Request<Full<Bytes>>, ErrorCategory> {
-    let path = encoded.endpoint.path.trim_start_matches('/');
-    if path.is_empty()
-        || !path.split('/').all(|segment| {
-            !segment.is_empty()
-                && !matches!(segment, "." | "..")
-                && segment
-                    .bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'_' | b'~'))
-        })
-    {
-        return Err(ErrorCategory::Validation);
-    }
-    if encoded.body.len() > MAX_REQUEST_BYTES {
-        return Err(ErrorCategory::ResourceExhausted);
-    }
-    let mut suffix = format!("/{path}");
-    if let Some(query) = &encoded.endpoint.query {
-        if query.contains('#') {
-            return Err(ErrorCategory::Validation);
-        }
-        suffix.push('?');
-        suffix.push_str(query);
-    }
-    let uri = gateway_endpoint(base, &suffix).map_err(|_| ErrorCategory::Validation)?;
-    let method = match encoded.method {
-        HttpMethod::Post => Method::POST,
-        HttpMethod::Get => Method::GET,
-        HttpMethod::Delete => Method::DELETE,
-        _ => return Err(ErrorCategory::Validation),
-    };
-    let mut request = Request::builder()
-        .method(method)
-        .uri(uri)
-        .header(header::AUTHORIZATION, bearer.clone())
-        .header(
-            header::ACCEPT,
-            if encoded.streaming {
-                EVENT_STREAM
-            } else {
-                JSON
-            },
-        );
-    for (name, value) in &encoded.headers {
-        let name: http::HeaderName = name.parse().map_err(|_| ErrorCategory::Validation)?;
-        if matches!(
-            name.as_str(),
-            "authorization"
-                | "proxy-authorization"
-                | "host"
-                | "cookie"
-                | "connection"
-                | "proxy-connection"
-                | "content-length"
-                | "te"
-                | "trailer"
-                | "transfer-encoding"
-                | "upgrade"
-                | "accept"
-        ) {
-            return Err(ErrorCategory::Validation);
-        }
-        request = request.header(name, value);
-    }
-    request
-        .body(Full::new(encoded.body.into()))
-        .map_err(|_| ErrorCategory::Validation)
 }

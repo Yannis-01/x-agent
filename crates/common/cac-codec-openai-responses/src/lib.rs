@@ -1,31 +1,33 @@
 //! OpenAI Responses 的单次请求编码和流式/普通响应归一。
 
-use super::{
-    MAX_REQUEST_BYTES, embedded_failure, protocol_failure,
-    streaming::{SseBody, SseEvent, SseTimers},
+use model_inference_support::{
+    MAX_REQUEST_BYTES, WireFrames, WireModelControls, embedded_failure, protocol_failure,
     tools::WireCall,
 };
+mod codec;
 use bytes::Bytes;
+pub use codec::{OpenAiResponsesCodec, PATH};
 use core_contracts::{
-    CallContext, ErrorCategory, KernelMessage, KernelModelRequest, ModelAction, ModelChunk,
-    ModelChunkStream, ModelContentBlock, ModelFailure, ModelFailureDetail, ModelReply,
-    ModelStreamHeader, ModelUsage, TextOperation, TextToolFeedback,
+    ErrorCategory, KernelMessage, KernelModelRequest, ModelAction, ModelChunk, ModelChunkStream,
+    ModelContentBlock, ModelFailure, ModelFailureDetail, ModelReply, ModelStreamHeader, ModelUsage,
+    TextOperation, TextToolFeedback,
 };
 use futures_util::{StreamExt, stream};
-use hyper::body::Body;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, error::Error};
+use std::collections::BTreeMap;
 use tool_execution_contracts::services::{TextToolCatalog, text_tool_name};
 
 const MAX_STREAM_TEXT_BYTES: usize = 1024 * 1024;
 
-pub(super) fn encode(
+fn encode(
     request: &KernelModelRequest<'_>,
     model: &str,
     enabled_tools: &[TextOperation],
     tool_catalog: &TextToolCatalog,
     streaming: bool,
+    controls: WireModelControls,
+    schemas: Option<&[model_access_contracts::inference::ToolSchema]>,
 ) -> Result<Bytes, ErrorCategory> {
     if request.remaining_tokens == 0 {
         return Err(ErrorCategory::ResourceExhausted);
@@ -87,27 +89,61 @@ pub(super) fn encode(
         "stream": streaming,
         "store": false,
     });
-    if request.remaining_tokens != u64::MAX {
-        payload["max_output_tokens"] = request.remaining_tokens.into();
+    let output_tokens = controls
+        .output_tokens
+        .or((request.remaining_tokens != u64::MAX).then_some(request.remaining_tokens));
+    if let Some(tokens) = output_tokens {
+        payload["max_output_tokens"] = tokens.into();
+    }
+    if let Some(value) = controls.temperature {
+        payload["temperature"] = value.into();
+    }
+    if let Some(value) = controls.top_p {
+        payload["top_p"] = value.into();
+    }
+    if let Some(effort) = controls
+        .reasoning_effort
+        .as_deref()
+        .or((controls.enable_thinking == Some(false)).then_some("none"))
+    {
+        payload["reasoning"] = json!({ "effort": effort });
     }
     if !instructions.is_empty() {
         payload["instructions"] = instructions.join("\n\n").into();
     }
     if !enabled_tools.is_empty() {
-        let tools: Vec<Value> = enabled_tools
-            .iter()
-            .copied()
-            .map(|operation| {
-                let definition = tool_catalog.definition(operation);
-                json!({
-                    "type": "function",
-                    "name": definition.name,
-                    "description": definition.description,
-                    "parameters": tool_catalog.input_schema(),
-                    "strict": true,
-                })
-            })
-            .collect();
+        let tools: Vec<Value> = schemas.map_or_else(
+            || {
+                enabled_tools
+                    .iter()
+                    .copied()
+                    .map(|operation| {
+                        let definition = tool_catalog.definition(operation);
+                        json!({
+                            "type": "function",
+                            "name": definition.name,
+                            "description": definition.description,
+                            "parameters": tool_catalog.input_schema(),
+                            "strict": true,
+                        })
+                    })
+                    .collect()
+            },
+            |schemas| {
+                schemas
+                    .iter()
+                    .map(|tool| {
+                        json!({
+                            "type": "function",
+                            "name": tool.name,
+                            "description": tool.description,
+                            "parameters": tool.input_schema,
+                            "strict": tool.strict.unwrap_or(true),
+                        })
+                    })
+                    .collect()
+            },
+        );
         payload["tools"] = tools.into();
         payload["parallel_tool_calls"] = false.into();
     }
@@ -593,10 +629,7 @@ fn finish_fragment(
     Ok(())
 }
 
-pub(super) fn decode(
-    body: &[u8],
-    enabled_tools: &[TextOperation],
-) -> Result<ModelReply, ModelFailure> {
+fn decode(body: &[u8], enabled_tools: &[TextOperation]) -> Result<ModelReply, ModelFailure> {
     #[derive(Deserialize)]
     #[serde(untagged)]
     enum Outcome {
@@ -614,47 +647,33 @@ pub(super) fn decode(
         .map(|(_, reply)| reply)
 }
 
-#[cfg(test)]
-fn chunks<'a, B>(
-    body: B,
-    enabled_tools: &'a [TextOperation],
-    context: CallContext,
-) -> ModelChunkStream<'a>
-where
-    B: Body<Data = Bytes> + Send + Unpin + 'a,
-    B::Error: Into<Box<dyn Error + Send + Sync>>,
-{
-    chunks_with_timers(body, enabled_tools, context, SseTimers::start())
+pub(crate) fn has_model_content(frame: &model_access_contracts::inference::Frame) -> bool {
+    serde_json::from_slice::<Event>(&frame.data).is_ok_and(|event| event.has_model_content())
 }
 
-pub(super) fn chunks_with_timers<'a, B>(
-    body: B,
+fn decode_frames<'a>(
+    frames: WireFrames<'a>,
     enabled_tools: &'a [TextOperation],
-    context: CallContext,
-    timers: SseTimers,
-) -> ModelChunkStream<'a>
-where
-    B: Body<Data = Bytes> + Send + Unpin + 'a,
-    B::Error: Into<Box<dyn Error + Send + Sync>>,
-{
-    let state = (SseBody::new(body, timers), Assembly::default(), context);
+) -> ModelChunkStream<'a> {
+    let state = (frames, Assembly::default());
     Box::pin(
         stream::unfold(Some(state), move |state| async move {
-            let (mut body, mut assembly, context) = state?;
+            let (mut frames, mut assembly) = state?;
             loop {
-                let event = body
-                    .next(&context, |bytes, error_event| {
-                        let event: Event = serde_json::from_slice(bytes)
-                            .map_err(|_| protocol_failure(ErrorCategory::Validation))?;
-                        if error_event && !matches!(event, Event::Error { .. }) {
-                            return Err(protocol_failure(ErrorCategory::Validation));
-                        }
-                        Ok(SseEvent {
-                            has_content: event.has_model_content(),
-                            value: Some(event),
+                let event = frames.next().await.transpose().and_then(|frame| {
+                    frame
+                        .map(|frame| {
+                            let event: Event = serde_json::from_slice(&frame.data)
+                                .map_err(|_| protocol_failure(ErrorCategory::Validation))?;
+                            if frame.event.as_deref() == Some("error")
+                                && !matches!(event, Event::Error { .. })
+                            {
+                                return Err(protocol_failure(ErrorCategory::Validation));
+                            }
+                            Ok(event)
                         })
-                    })
-                    .await;
+                        .transpose()
+                });
                 let terminal = match event {
                     Ok(Some(Event::Completed { response }))
                         if response.status == ResponseStatus::Completed =>
@@ -677,7 +696,7 @@ where
                     Ok(Some(Event::Error { code })) => Err(embedded_failure(code.as_deref())),
                     Ok(Some(event)) => match assembly.accept(event) {
                         Ok(chunks) if chunks.is_empty() => continue,
-                        Ok(chunks) => return Some((chunks, Some((body, assembly, context)))),
+                        Ok(chunks) => return Some((chunks, Some((frames, assembly)))),
                         Err(error) => Err(protocol_failure(error)),
                     },
                     Ok(None) => Err(ModelFailure::from_detail(ModelFailureDetail::Truncated)),
@@ -696,5 +715,5 @@ where
 }
 
 #[cfg(test)]
-#[path = "../../tests/unit/protocol/responses.rs"]
+#[path = "../tests/unit/protocol/responses.rs"]
 mod tests;

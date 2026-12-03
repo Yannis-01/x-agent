@@ -1,7 +1,7 @@
+use codeagent_plugin_cac_llm::{HttpsModelGateway, HttpsModelProtocol};
 use codeagent_plugin_model_custom::{
     CustomModelPlugin, CustomModelPluginConfig, CustomSettings, ModelProtocol,
 };
-use codeagent_plugin_model_providers::{HttpsModelGateway, HttpsModelProtocol};
 use cordis_plugin_sdk::Runtime;
 use core_contracts::{CallContext, KernelMessage, KernelModelRequest, ModelAction, ModelChunk};
 use futures_util::StreamExt;
@@ -43,7 +43,7 @@ async fn live_settings_bind_and_dispatch_model() {
                 ))
             },
             false,
-            None,
+            false,
         )
         .unwrap_or_else(|_| panic!("could not prepare HTTPS model registrations"))
         .expect("no eligible Chat provider");
@@ -61,9 +61,10 @@ async fn live_settings_bind_and_dispatch_model() {
         )
         .await
         .expect("could not mount custom model plugin");
-    let models = context.lookup_service::<LlmRuntime>().unwrap();
+    let models = context.get::<LlmRuntime>().unwrap();
     let mut prepared = models
-        .bind_model(&model)
+        .call(|runtime, _| runtime.bind_model(&model))
+        .expect("could not access LlmRuntime")
         .expect("could not prepare model call");
     let messages = [KernelMessage::User(
         "Reply with only the word Hello.".into(),

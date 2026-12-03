@@ -8,6 +8,10 @@ async fn prepared_turn_stream_keeps_pinned_budget_and_failed_usage() {
     struct TurnFixture;
 
     impl ModelAdapter for TurnFixture {
+        fn protocol_profile(&self) -> Option<&str> {
+            Some("openai-chat")
+        }
+
         fn stream<'a>(
             &'a self,
             request: KernelModelRequest<'a>,
@@ -15,6 +19,7 @@ async fn prepared_turn_stream_keeps_pinned_budget_and_failed_usage() {
         ) -> ModelChunkStream<'a> {
             assert!(matches!(request.messages, [KernelMessage::User(text)] if text == "question"));
             assert_eq!(request.remaining_tokens, 11);
+            assert_eq!(RequestOverrides::current().max_output_tokens, None);
             assert_eq!(request.remaining_cost_micros, 23);
             Box::pin(futures_util::stream::iter([
                 ModelChunk::TextDelta {
@@ -62,7 +67,7 @@ async fn prepared_turn_stream_keeps_pinned_budget_and_failed_usage() {
     let prepared = bound.prepare_call(None, None).await.unwrap();
     let mut input = call(1);
     input.purpose = CallPurpose::Primary;
-    input.params.max_tokens = None;
+    input.params.max_tokens = Some(11);
     let mut stream = prepared.stream(input);
     assert!(matches!(
         stream.next().await,
