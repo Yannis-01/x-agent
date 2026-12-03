@@ -121,6 +121,18 @@ class CiBuildParallel(unittest.TestCase):
             self.assert_stopped(child)
         self.assertFalse((self.root / "dist").exists())
 
+    def test_mr_report_render_failure_keeps_artifacts_and_publishes_a_red_row(self):
+        (self.root / ".ci/mr_report.py").write_text("raise ValueError('unreadable report')")
+        self.release("windows-x86_64")
+        self.release("gate")
+        self.start(CI_EVENT="merge_request")
+        self.assertEqual(self.job.wait(timeout=10), 0, self.log.read_text())
+        self.assert_release_artifacts(("windows-x86_64",))
+        body = (self.root / "report").read_text()
+        self.assertIn("review_table=1", body.splitlines()[0])
+        self.assertIn("| 🔴 未能比较 | — | — |", body.splitlines()[2])
+        self.assertIn("</details>", body)
+
     def test_single_compiler_slot_stages_releases_before_gate(self):
         for platform in BRANCHES[:-1]:
             self.release(platform)

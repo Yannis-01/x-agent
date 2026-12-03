@@ -11,153 +11,149 @@ report = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(report)
 
 
-def finding(message, line=10):
-    return {"code": "BM004", "path": "src/lib.rs", "location": {"start_line": line}, "message": message}
+def comparison():
+    return {"status": "compared", "base_sha": "a" * 40, "added_findings": [],
+            "existing_findings": [], "resolved_findings": []}
+
+
+def issue(message, step="clippy"):
+    return {"step": step, "code": "lint", "path": "src/lib.rs", "line": 42, "message": message}
+
+
+def run_step(name, status="passed", **extra):
+    return {"phase": "run", "name": name, "component": name, "status": status, "durationMs": 1200, **extra}
 
 
 class MrQualityReport(unittest.TestCase):
     def setUp(self):
-        self.metric = {
-            "metrics": [{"id": "duplication.code_ratio", "value": 0.15, "unit": "ratio"}],
-            "findings": [finding("added issue"), finding("old issue", 30)],
-        }
-        self.comp = {
-            "status": "compared", "base_sha": "a" * 40,
-            "added_findings": [finding("added issue")], "existing_findings": [finding("old issue", 30)],
-            "resolved_findings": [finding("fixed issue")], "metric_deltas": {"duplication.code_ratio": 0.015},
-        }
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.path = Path(temp.name)
+        self.raw = {"steps": [run_step("fmt"), run_step("check"), run_step("clippy", "failed"), run_step("doc-check")]}
+        self.gate = comparison()
+        self.metric = {"metrics": [{"id": "duplication.code_ratio", "value": 0.15, "unit": "ratio"}], "findings": []}
+        self.metric_comp = dict(comparison(), metric_deltas={"duplication.code_ratio": 0})
 
-    def test_classifies_individual_issues_in_same_file_and_folds_only_stock(self):
-        body = "\n".join(report.metric_section(self.metric, self.comp))
-        visible, folded = body.split("<details>")
-        for value in ("a" * 40, "新增 1 项", "已解决 1 项", "added issue", "fixed issue", "+1.5 个百分点"):
-            self.assertIn(value, visible)
-        self.assertNotIn("old issue", visible)
-        self.assertNotIn("15%", visible)
-        self.assertIn("old issue", folded)
-        self.assertIn("15%", folded)
-        self.assertTrue(folded.endswith("</details>"))
+    def render(self, gate_rc=1, warning=""):
+        for name, data in (("report", self.raw), ("gate-comparison", self.gate),
+                           ("metric", self.metric), ("metric-comparison", self.metric_comp)):
+            (self.path / f"{name}.json").write_text(json.dumps(data), encoding="utf-8")
+        result = report.render(self.path, gate_rc, 5, warning)
+        header, _, content = result.partition("\n\n")
+        self.assertIn("review_table=1", header)
+        self.assertIn("summary_owns_counts=1", header)
+        table, _, details = content.partition("\n\n")
+        for row in table.splitlines():
+            self.assertEqual(len(row.split("|")), 7, row)
+        self.assertEqual(details.count("<details>"), details.count("</details>"))
+        self.assertNotIn("<details open", details)
+        return table, details
 
-    def test_valid_zero_change_and_unavailable_baseline_are_distinct(self):
-        self.comp.update(added_findings=[], resolved_findings=[], metric_deltas={"duplication.code_ratio": 0})
-        unchanged = "\n".join(report.metric_section(self.metric, self.comp))
-        self.assertIn("新增 0 项", unchanged)
-        self.assertIn("没有变化", unchanged)
-        for comp in ({}, {"status": "unavailable", "reason": "config mismatch"}, {"status": "compared"}):
-            with self.subTest(comp=comp):
-                output = "\n".join(report.metric_section(self.metric, comp))
-                visible, folded = output.split("<details>")
-                self.assertIn("本次未比较", visible)
-                self.assertIn("old issue", visible)
-                self.assertNotIn("新增 0 项", visible)
-                self.assertNotIn("存量问题（", folded)
+    def test_four_combinations_use_only_new_issues_for_color(self):
+        for new, stock in ((0, 0), (0, 1), (1, 0), (1, 1)):
+            with self.subTest(new=new, stock=stock):
+                self.gate["added_findings"] = [issue("new warning")] * new
+                self.gate["existing_findings"] = [issue("old warning")] * stock
+                self.metric_comp["existing_findings"] = [issue("old metric")] * stock
+                table, detail = self.render()
+                self.assertIn(f"| Clippy | BotGate | {'🔴' if new else '🟢'} {new} | {stock} | 1s |", table)
+                self.assertIn(f"| BotMetric | 全仓度量 | 🟢 0 | {stock} | — |", table)
+                self.assertEqual(table.count("🔴"), int(new))
+                self.assertEqual(table.splitlines()[0].split("|")[1].strip(), "Cargo Check")
+                self.assertLess(table.index("BotMetric"), table.index("Rustfmt"))
+                self.assertNotIn("warning", table)
+                self.assertEqual(detail.count("<details>"), new + stock)
+                if new:
+                    self.assertIn("<summary>Clippy · 1 条新增问题</summary>", detail)
+                    self.assertIn("src/lib.rs:42", detail)
+                    self.assertIn("new warning", detail)
+                if stock:
+                    self.assertIn("<summary>查看存量问题（2 项）</summary>", detail)
+                    self.assertIn("old warning", detail)
+                    self.assertIn("old metric", detail)
 
-    def test_gate_without_valid_baseline_shows_current_hits_without_classifying_them(self):
-        gate = {"steps": [
-            {"phase": "run", "component": "clippy", "status": "failed", "diagnostics": [
-                {"file": "src/helper.rs", "line": 4, "message": "second"},
-                {"file": "src/lib.rs", "line": 10, "message": "first"},
-            ]},
-            {"phase": "run", "component": "custom", "status": "failed", "reasonCode": "exit", "why": "failed test"},
-        ]}
-        output = "\n".join(report.gate_section(gate, {"mode": "packages", "packages": ["core"]}, 1, {"src/lib.rs"}))
-        self.assertIn("本次 BotGate 未比较", output)
-        self.assertIn("命中 3 项（待分类）", output)
-        self.assertIn("1 个包", output)
-        self.assertIn("src/lib.rs:10（变更文件）", output)
-        self.assertLess(output.index("first"), output.index("second"))
-        self.assertIn("failed test", output)
-        self.assertNotIn("存量", output)
-        self.assertNotIn("新增 0 项", output)
-        self.assertIn("全仓检查", "\n".join(report.gate_section(gate, {"mode": "workspace"}, 1, set())))
+    def test_multiple_new_categories_and_resolved_issues_never_spill_into_table(self):
+        self.gate["added_findings"] = [issue("undocumented item", "doc-check"), issue("new warning")]
+        self.metric_comp["added_findings"] = [{"code": "BM1", "path": "src/helper.rs",
+                                             "location": {"start_line": 3}, "message": "new metric"}]
+        self.gate["resolved_findings"] = [issue("old fix")]
+        self.metric_comp["metric_deltas"] = {"duplication.code_ratio": 0.015}
+        table, detail = self.render()
+        self.assertEqual(table.count("🔴 1"), 3)
+        self.assertIn("文档检查 · 1 条新增问题", detail)
+        self.assertIn("BotMetric · 1 条新增问题", detail)
+        self.assertIn("src/helper.rs:3", detail)
+        self.assertIn("已解决的问题（1 项）", detail)
+        self.assertIn("old fix", detail)
+        self.assertIn("+1.5 个百分点", detail)
+        self.assertIn("当前 15%", detail)
+        self.assertNotIn("查看存量", detail)
 
-    def test_native_gate_comparison_lists_added_and_resolved_and_folds_only_stock(self):
-        def entry(message, line):
-            return {"step": "check", "code": "dead_code", "message": message, "path": "src/lib.rs", "line": line}
+    def test_partial_step_preserves_proven_counts_without_reporting_zero(self):
+        self.gate.update(status="partial", added_findings=[issue("genuinely new")],
+                         existing_findings=[issue("confirmed old")],
+                         unclassified_findings=[issue("uncertain"), issue("missing target", "baseline-only")],
+                         uncompared_steps=[{"step": "clippy", "reason": "partial coverage"},
+                                           {"step": "baseline-only", "reason": "no current step"}])
+        table, detail = self.render()
+        self.assertIn("🔴 已确认 1（部分未比较） | ≥1", table)
+        self.assertIn("| baseline-only | BotGate | 🔴 未能比较 | —", table)
+        self.assertIn("| Cargo Check | BotGate | 🟢 0 | 0", table)
+        for expected in ("genuinely new", "confirmed old", "uncertain", "partial coverage", "missing target"):
+            self.assertIn(expected, detail)
+        self.assertNotIn("uncertain", table)
 
-        current = {"steps": [{"phase": "run", "name": "check", "status": "failed",
-                              "diagnostics": [{"message": "new warning"}, {"message": "old warning"}]}]}
-        gate_comp = {"status": "compared", "base_sha": "b" * 40, "added_findings": [entry("new warning", 30)],
-                     "existing_findings": [entry("old warning", 51)], "resolved_findings": [entry("gone warning", 73)]}
-        with tempfile.TemporaryDirectory() as temp:
-            out = Path(temp)
-            (out / "report.json").write_text(json.dumps(current), encoding="utf-8")
-            (out / "gate-comparison.json").write_text(json.dumps(gate_comp), encoding="utf-8")
-            body = report.render(out, 1, 5).split("### BotGate")[1]
-        visible, stock = body.split("<details>")
-        for item in ("b" * 40, "新增 1 项", "已解决 1 项", "new warning", "gone warning", "BotGate 退出码 `1`"):
-            self.assertIn(item, visible)
-        self.assertNotIn("待分类", visible)
-        self.assertNotIn("old warning", visible)
-        self.assertIn("BotGate 存量问题（1 项）", stock)
-        self.assertIn("src/lib.rs:51", stock)
-        self.assertIn("old warning", stock)
-        self.assertTrue(stock.endswith("</details>"))
+    def test_missing_gate_tools_does_not_mask_metric_or_classify_unknowns(self):
+        self.raw = {}
+        self.gate = {}
+        self.metric_comp["added_findings"] = [issue("metric details")]
+        table, details = self.render(None, "工具准备失败（退出码 38）。")
+        self.assertIn("| BotGate | 静态与规范检查 | 🔴 未能比较 | —", table)
+        self.assertIn("| BotMetric | 全仓度量 | 🔴 1 | 0", table)
+        self.assertIn("退出码 38", details)
+        self.assertIn("metric details", details)
 
-    def test_partial_gate_comparison_keeps_unknown_visible_and_distinguishes_complete_zero(self):
-        current = {"steps": []}
-        comp = {"status": "partial", "base_sha": "b" * 40, "added_findings": [], "existing_findings": [],
-                "resolved_findings": [], "uncompared_steps": [{"step": "clippy", "reason": "检查超时"}],
-                "unclassified_findings": [{"step": "clippy", "message": "unchecked warning"}]}
-        partial = "\n".join(report.gate_section(current, {}, 1, set(), comparison=comp))
-        for item in ("已比较的检查中，新增 0 项", "部分检查未比较", "检查超时", "1 项待分类", "unchecked warning"):
-            self.assertIn(item, partial)
-        self.assertNotIn("<details>", partial)
-        comp["status"] = "compared"
-        complete = "\n".join(report.gate_section(current, {}, 0, set(), comparison=comp))
-        self.assertIn("新增 0 项 · 已解决 0 项 · 存量 0 项", complete)
-        self.assertNotIn("未比较", complete)
-        comp["base_sha"] = ""
-        unavailable = "\n".join(report.gate_section(current, {}, 0, set(), comparison=comp))
-        self.assertIn("本次 BotGate 未比较", unavailable)
-        self.assertNotIn("新增 0 项", unavailable)
+    def test_unavailable_and_malformed_compared_reports_fail_visible(self):
+        self.raw["steps"] = [run_step("clippy", "failed", diagnostics=[issue("current diagnostic")])]
+        self.metric["findings"] = [issue("current metric")]
+        for broken in ({}, {"status": "unavailable", "reason": "rule change"},
+                       dict(comparison(), base_sha="bad"), dict(comparison(), added_findings=[7]),
+                       dict(comparison(), status="partial")):
+            with self.subTest(broken=broken):
+                self.gate = self.metric_comp = broken
+                table, details = self.render()
+                self.assertEqual(table.count("🔴 未能比较"), 2)
+                self.assertNotIn("🟢", table)
+                self.assertIn("current diagnostic", details)
+                self.assertIn("current metric", details)
 
-    def test_gate_stage_counts_use_current_comparison_and_fall_back_for_uncompared_steps(self):
-        def step(name, count):
-            return {"phase": "run", "name": name, "status": "failed",
-                    "diagnostics": [{"message": f"summary {n}"} for n in range(count)]}
+    def test_checks_using_different_target_commits_do_not_report_green(self):
+        self.metric_comp["base_sha"] = "c" * 40
+        table, details = self.render()
+        self.assertNotIn("🟢", table)
+        self.assertIn("比较基线不一致", details)
 
-        current = {"steps": [step("clippy", 2), step("fmt", 1), step("doc-check", 2), step("check", 1)]}
-        comparison = {"status": "partial", "base_sha": "c" * 40,
-                      "added_findings": [{"step": "clippy"}] * 3, "existing_findings": [{"step": "clippy"}] * 5,
-                      "resolved_findings": [{"step": "clippy"}] * 4 + [{"step": "fmt"}],
-                      "unclassified_findings": [{"step": "check"}] * 3,
-                      "uncompared_steps": [{"step": "doc-check", "reason": "timeout"},
-                                           {"step": "check", "reason": "missing base step"}]}
-        body = "\n".join(report.gate_section(current, {}, 1, set(), comparison=comparison))
-        for name, expected in (("clippy", 8), ("fmt", 0), ("doc-check", 2), ("check", 3)):
-            self.assertIn(f"| {name} | failed | {expected} | 0s |", body)
-        self.assertIn("新增 3 项 · 已解决 5 项 · 存量 5 项", body)
+    def test_mixed_attempts_show_only_the_last_run_and_keep_skips_neutral(self):
+        self.raw["steps"] = [run_step("check", "failed", attempt=1), run_step("check", "passed", attempt=2),
+                             run_step("a-custom-task", "skipped")]
+        table, detail = self.render()
+        self.assertEqual(table.count("| Cargo Check "), 1)
+        self.assertIn("⏭ 跳过 | —", table)
+        self.assertFalse(detail)
 
-    def test_large_reports_preserve_folding_and_cannot_inject_markup(self):
-        issue = finding("<details open>|" + "long message " * 80)
-        gate_issue = {"step": "clippy", "message": issue["message"], "path": "src/lib.rs", "line": 22}
-        gate = {"status": "compared", "base_sha": "b" * 40}
+    def test_large_reports_preserve_folds_and_cannot_inject_markup_or_table_cells(self):
+        name = "odd|step</summary>\n<details open>"
+        self.raw["steps"].append(run_step(name))
+        bad = issue("</details>|" + "long message " * 80, name)
         for key in ("added_findings", "existing_findings", "resolved_findings"):
-            self.comp[key] = [issue] * 700
-            gate[key] = [gate_issue] * 700
-        body = "\n".join(report.metric_section(self.metric, self.comp) +
-                         report.gate_section({"steps": []}, {}, 0, set(), comparison=gate))
-        self.assertLess(len(body), 44000)
-        self.assertEqual(body.count("<details"), 2)
-        self.assertEqual(body.count("</details>"), 2)
-        self.assertNotIn("<details open", body)
-        self.assertIn("&lt;details open&gt;", body)
-        self.assertTrue(body.endswith("</details>"))
-        self.assertIn("metric-comparison.json", body)
-        self.assertIn("gate-comparison.json", body)
-
-    def test_gate_startup_error_keeps_independent_current_metric_comparison(self):
-        with tempfile.TemporaryDirectory() as temp:
-            out = Path(temp)
-            (out / "metric.json").write_text(json.dumps(self.metric), encoding="utf-8")
-            (out / "metric-comparison.json").write_text(json.dumps(self.comp), encoding="utf-8")
-            body = report.render(out, None, None, "工具准备失败（退出码 38）。")
-        self.assertIn("summary_owns_counts=1", body)
-        self.assertNotIn("gate_dur=0", body)
-        self.assertIn("工具准备失败（退出码 38）", body)
-        self.assertIn("新增 1 项", body)
-        self.assertNotIn("退出码 `None`", body)
+            self.gate[key] = [bad] * 1000
+            self.metric_comp[key] = [bad] * 1000
+        table, detail = self.render()
+        self.assertIn("odd&#124;step&lt;/summary&gt;", table)
+        self.assertIn("1000", table)
+        self.assertIn("&lt;/details&gt;", detail)
+        self.assertIn("完整明细见归档", detail)
+        self.assertLess(len(table) + len(detail), 44000)
 
 
 if __name__ == "__main__":

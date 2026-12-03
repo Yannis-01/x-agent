@@ -1,12 +1,11 @@
-"""Render MR quality findings from the actual Gate run and full-workspace Metric comparison."""
-from collections import Counter
+"""Render the MR quality rows and folded evidence consumed by the Jenkins PR reporter."""
+from collections import defaultdict
+from dataclasses import dataclass, field
 import html
 import json
 import math
-import os
 from pathlib import Path
 import re
-import subprocess
 import sys
 
 
@@ -20,6 +19,8 @@ METRICS = {
     "safety.unsafe_density": "Unsafe 密度",
     "rules.conformity.total": "规则遵从度",
 }
+GATE_NAMES = {"check": "Cargo Check", "clippy": "Clippy", "doc-check": "文档检查", "fmt": "Rustfmt"}
+FINDINGS = ("added_findings", "existing_findings", "resolved_findings")
 
 
 def load_object(path):
@@ -31,143 +32,148 @@ def load_object(path):
 
 
 def text(value, limit=300):
-    """Keep source-controlled tool output inside its own Markdown line or table cell."""
+    """Keep source-controlled diagnostics inside their Markdown cell or disclosure."""
     value = " ".join(str(value or "").split())
     if len(value) > limit:
         value = value[:limit] + "…"
-    return re.sub(r"([\\`\[\]*_|!~])", r"\\\1", html.escape(value, quote=False))
+    escaped = html.escape(value, quote=False).replace("|", "&#124;")
+    return re.sub(r"([\\`\[\]*_!~])", r"\\\1", escaped)
 
 
-def bounded(rows, budget, artifact):
-    # Leave room for all sections, including the closing details tag, in the PR comment.
-    result = []
-    for i, row in enumerate(rows):
-        budget -= len(row) + 1
-        if budget < 0:
-            result.append(f"另有 {len(rows) - i} 项，见 `{artifact}`。")
-            break
-        result.append(row)
-    return result
+def valid_base(comparison):
+    sha = comparison.get("base_sha")
+    return isinstance(sha, str) and re.fullmatch("[a-fA-F0-9]{40}", sha)
 
 
-def staged_files():
-    diff = subprocess.run(["git", "diff", "--cached", "--no-renames", "--name-only", "-z", "HEAD", "--"],
-                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False)
-    return {os.fsdecode(name) for name in diff.stdout.split(b"\0") if name} if diff.returncode == 0 else set()
+def records(items):
+    return isinstance(items, list) and all(isinstance(item, dict) for item in items)
 
 
-def location(path, line=None):
-    path = str(path or "").replace("\\", "/").removeprefix(Path.cwd().as_posix() + "/")
-    return path, text(f"{path}:{line}" if path and line else path, 200)
+def comparison_error(comp, gate=False):
+    reason = comp.get("reason") or "缺少有效的基线比较报告。"
+    if not valid_base(comp) or comp.get("status") not in (("compared", "partial") if gate else ("compared",)):
+        return reason
+    fields = list(FINDINGS)
+    if gate:
+        fields.extend(key for key in ("unclassified_findings", "uncompared_steps") if key in comp)
+        if comp["status"] == "partial" and not comp.get("uncompared_steps"):
+            return reason
+    elif not isinstance(comp.get("metric_deltas"), dict):
+        return reason
+    for key in fields:
+        items = comp.get(key)
+        if not records(items) or (gate and any(not isinstance(item.get("step"), str) or not item["step"]
+                                               for item in items)):
+            return reason
+    return ""
 
 
-def gate_finding_rows(findings):
-    rows = []
-    for finding in findings:
-        _, loc = location(finding.get("path"), finding.get("line"))
-        step = text(finding.get("step"), 100)
-        code = text(finding.get("code"), 100)
-        rows.append(f"- **{step}** {code} {loc} · {text(finding.get('message'))}")
-    return rows
+@dataclass
+class Check:
+    name: str
+    scope: str
+    duration: str = "—"
+    added: list = field(default_factory=list)
+    stock: list = field(default_factory=list)
+    fixed: list = field(default_factory=list)
+    unknown: list = field(default_factory=list)
+    reason: str = ""
+    skipped: bool = False
+
+    def row(self):
+        if self.reason:
+            state = f"🔴 已确认 {len(self.added)}（部分未比较）" if self.added else "🔴 未能比较"
+            stock = f"≥{len(self.stock)}" if self.stock else "—"
+        elif self.skipped:
+            state, stock = "⏭ 跳过", "—"
+        else:
+            state = f"{'🔴' if self.added else '🟢'} {len(self.added)}"
+            stock = str(len(self.stock))
+        return f"| {text(self.name, 80)} | {text(self.scope, 100)} | {state} | {stock} | {self.duration} |"
 
 
-def gate_section(report, scope, gate_rc, changed, warning="", comparison=None):
-    comparison = comparison or {}
-    lines = ["### BotGate 静态与规范检查", ""]
-    if warning:
-        lines.extend([f"⚠️ {warning}", ""])
-    if scope.get("mode") == "packages":
-        names = scope.get("packages", [])
-        lines.extend([f"检查改动包及其反向依赖，共 {len(names)} 个包。{text('、'.join(names), 400)}", ""])
-    elif scope.get("mode") == "workspace":
-        lines.extend([f"本次执行全仓检查。{text(scope.get('reason'))}", ""])
-    if not isinstance(report.get("steps"), list):
-        rc = f"（BotGate 退出码 `{gate_rc}`）" if gate_rc is not None else ""
-        reason = text(comparison.get("reason"))
-        return lines + [f"⚠️ 缺少有效的 `report.json`{rc}，本次 BotGate 未比较。{reason}"]
+def gate_checks(report, scope, comp, warning):
+    reason = warning or comparison_error(comp, gate=True)
+    steps = report.get("steps")
+    if not records(steps):
+        return [Check("BotGate", "静态与规范检查", reason=warning or "缺少有效的 report.json，未取得本次检查结果。")]
 
-    base = comparison.get("base_sha")
-    valid_base = isinstance(base, str) and re.fullmatch("[a-fA-F0-9]{40}", base)
-    comparable = (comparison.get("status") in ("compared", "partial") and valid_base
-                  and all(isinstance(comparison.get(key), list)
-                          for key in ("added_findings", "existing_findings", "resolved_findings")))
-    counts = Counter(finding["step"] for key in ("added_findings", "existing_findings", "unclassified_findings")
-                     for finding in comparison.get(key, [])) if comparable else Counter()
-    incomplete = {item["step"] for item in comparison.get("uncompared_steps", [])} if comparable else set()
-    steps, diagnostics = [], []
-    for step in report["steps"]:
+    latest = {}
+    for step in steps:
         if step.get("phase") != "run" or step.get("component") == "metric":
             continue
-        step_name = step.get("name") or step.get("component")
-        name = text(step_name, 100)
-        status = step.get("status")
-        issues = [(d.get("file"), d.get("line"), d.get("code") or name, d.get("message"))
-                  for d in step.get("diagnostics") or []]
-        issues.extend((tc.get("file"), None, tc.get("name"), tc.get("message") or tc.get("status"))
-                      for tc in step.get("testCases") or [] if tc.get("status") not in ("passed", "skipped"))
-        if status not in ("passed", "skipped") and not issues:
-            issues.append((None, None, step.get("reasonCode") or name,
-                           step.get("failureSummary") or step.get("stderrPreview") or step.get("why") or status))
-        for file, line, code, message in issues:
-            path, loc = location(file, line)
-            tag = "（变更文件）" if path in changed else ""
-            diagnostics.append((path not in changed, f"- **{name}** {text(code, 100)} · {loc}{tag} {text(message)}"))
-        state = {"passed": "✅ 通过", "skipped": "⏭️ 跳过"}.get(status, text(status))
-        seconds = round((step.get("durationMs") or 0) / 1000)
-        count = counts[step_name] if comparable and (step_name in counts or step_name not in incomplete) else len(issues)
-        steps.append(f"| {name} | {state} | {count} | {seconds}s |")
-    lines.extend(["| 检查项 | 状态 | 命中数 | 耗时 |", "| --- | --- | ---: | ---: |",
-                  *bounded(steps, 3500, "report.json")])
-    if gate_rc:
-        lines.extend(["", f"BotGate 退出码 `{gate_rc}`，详见 `report.json`。"])
-    if valid_base:
-        lines.extend(["", f"对比基线 `{base}`。"])
-    return lines + gate_comparison_lines(comparison, diagnostics, comparable)
+        name = step.get("name") or step.get("component")
+        if not isinstance(name, str) or not name:
+            return [Check("BotGate", "静态与规范检查", reason="报告中的检查名称无效。")]
+        previous = latest.get(name)
+        attempt = step.get("attempt", 1)
+        if not isinstance(attempt, int) or (previous and attempt == previous.get("attempt", 1)):
+            return [Check("BotGate", "静态与规范检查", reason=f"{name} 的执行次数记录无效。")]
+        if not previous or attempt > previous.get("attempt", 1):
+            latest[name] = step
+
+    groups = defaultdict(lambda: defaultdict(list))
+    if not reason:
+        for field_name in (*FINDINGS, "unclassified_findings", "uncompared_steps"):
+            for item in comp.get(field_name, []):
+                groups[item["step"]][field_name].append(item)
+    checks = []
+    for name in dict.fromkeys([*latest, *groups]):
+        step = latest.get(name, {})
+        group = groups[name]
+        label = GATE_NAMES.get(name, name)
+        description = "BotGate"
+        if name in ("check", "clippy", "doc-check") and scope.get("mode") == "packages":
+            packages = scope.get("packages")
+            description = f"改动包及反向依赖（{len(packages)} 个包）" if isinstance(packages, list) else "改动包及反向依赖"
+        elif scope.get("mode") == "workspace" and name in GATE_NAMES:
+            description = "全仓"
+        ms = step.get("durationMs")
+        duration = f"{round(ms / 1000)}s" if isinstance(ms, (int, float)) and math.isfinite(ms) and ms >= 0 else "—"
+        check = Check(label, description, duration, group["added_findings"], group["existing_findings"],
+                      group["resolved_findings"], group["unclassified_findings"])
+        incomplete = group["uncompared_steps"]
+        check.reason = reason or " ".join(str(item.get("reason") or "检查未完成。") for item in incomplete)
+        if not check.reason and (check.unknown or step.get("status") not in ("passed", "failed", "skipped")):
+            check.reason = "缺少完整检查结果。"
+        check.skipped = step.get("status") == "skipped"
+        if check.reason and not check.unknown:
+            diagnostics = step.get("diagnostics")
+            if records(diagnostics):
+                check.unknown = diagnostics
+            if not check.unknown and step.get("failureSummary"):
+                check.unknown = [{"message": step["failureSummary"]}]
+        checks.append(check)
+    return checks or [Check("BotGate", "静态与规范检查", reason=reason or "报告中缺少已执行的检查步骤。")]
 
 
-def gate_comparison_lines(comparison, diagnostics, comparable):
-    lines = []
-    status = comparison.get("status")
-    if not comparable:
-        reason = text(comparison.get("reason") or "未取得有效的基线比较结果。")
-        lines.extend(["", f"⚠️ **本次 BotGate 未比较。** {reason}"])
-        if diagnostics:
-            lines.extend(["", f"**本次扫描命中 {len(diagnostics)} 项（待分类）**", "",
-                          *bounded([line for _, line in sorted(diagnostics, key=lambda entry: entry[0])],
-                                   6000, "report.json")])
-        return lines
-
-    added, fixed, stock = (comparison[key] for key in ("added_findings", "resolved_findings", "existing_findings"))
-    prefix = "已比较的检查中，" if status == "partial" else ""
-    lines.extend(["", f"**{prefix}新增 {len(added)} 项 · 已解决 {len(fixed)} 项 · 存量 {len(stock)} 项**"])
-    artifact = "gate-comparison.json"
-    for heading, findings, budget in (("新增问题", added, 4800), ("已解决的问题", fixed, 2200)):
-        if findings:
-            lines.extend(["", f"#### {heading}", "", *bounded(gate_finding_rows(findings), budget, artifact)])
-    if status == "partial":
-        lines.extend(["", f"⚠️ **部分检查未比较。** {text(comparison.get('reason'))}"])
-        steps = [f"- **{text(item['step'], 100)}** · {text(item['reason'])}"
-                 for item in comparison.get("uncompared_steps", [])]
-        lines.extend(bounded(steps, 1100, artifact))
-        unknown = comparison.get("unclassified_findings") or []
-        if unknown:
-            lines.extend(["", f"**本次命中 {len(unknown)} 项待分类**", "",
-                          *bounded(gate_finding_rows(unknown), 2300, artifact)])
-    if stock:
-        lines.extend(["", "<details>", f"<summary>BotGate 存量问题（{len(stock)} 项）</summary>", "",
-                      *bounded(gate_finding_rows(stock), 3400, artifact), "", "</details>"])
-    return lines
+def metric_check(metric, comp):
+    check = Check("BotMetric", "全仓度量")
+    check.reason = comparison_error(comp)
+    if not check.reason and (not records(metric.get("metrics")) or metric.get("status", "complete") != "complete"):
+        check.reason = "缺少完整的 metric.json。"
+    if check.reason:
+        if records(metric.get("findings")):
+            check.unknown = metric["findings"]
+    else:
+        check.added, check.stock, check.fixed = (comp[key] for key in FINDINGS)
+    return check
 
 
-def finding_rows(findings):
-    rows = []
-    for finding in findings:
-        loc = finding.get("location") or {}
-        _, place = location(finding.get("path") or finding.get("file"), loc.get("start_line"))
-        rule = text(finding.get("code") or finding.get("rule_id") or "BotMetric", 100)
-        message = text(finding.get("message") or finding.get("human_message") or finding.get("stable_subject"))
-        rows.append(f"- **{rule}** {place} · {message}")
-    return rows
+def finding_line(name, item):
+    loc = item.get("location")
+    line = item.get("line") or (loc.get("start_line") if isinstance(loc, dict) else None)
+    path = str(item.get("path") or item.get("file") or "").replace("\\", "/").removeprefix(Path.cwd().as_posix() + "/")
+    place = text(f"{path}:{line}" if path and line else path, 200)
+    rule = text(item.get("code") or item.get("rule_id"), 100)
+    message = text(item.get("message") or item.get("human_message") or item.get("stable_subject"))
+    return "- " + " · ".join(v for v in (text(name, 80), place, rule, message) if v)
+
+
+def finding_lines(items, *, names=False):
+    for check, findings in items:
+        for finding in findings:
+            yield finding_line(check.name if names else "", finding)
 
 
 def value_text(value, unit, delta=False):
@@ -180,73 +186,83 @@ def value_text(value, unit, delta=False):
     return f"{'+' if delta and value > 0 else ''}{value:,.6g}{suffix}"
 
 
-def metric_section(metric, comparison):
-    metrics = {entry["id"]: entry for entry in metric.get("metrics", []) if "id" in entry}
-    targets = {entry["metric_id"]: entry for entry in metric.get("quality_targets", []) if "metric_id" in entry}
-    base = comparison.get("base_sha") or ""
-    compared = (comparison.get("status") == "compared" and re.fullmatch("[a-fA-F0-9]{40}", base)
-                and isinstance(comparison.get("metric_deltas"), dict)
-                and all(isinstance(comparison.get(key), list)
-                        for key in ("added_findings", "existing_findings", "resolved_findings")))
-    lines = ["### BotMetric 全仓度量", ""]
-    if re.fullmatch("[a-fA-F0-9]{40}", base):
-        lines.extend([f"对比基线 `{base}`。", ""])
-    if compared:
-        added = comparison["added_findings"]
-        fixed = comparison["resolved_findings"]
-        stock = comparison["existing_findings"]
-        lines.extend([f"**新增 {len(added)} 项 · 已解决 {len(fixed)} 项 · 存量 {len(stock)} 项**", ""])
-        if added:
-            lines.extend(["#### 新增问题", "", *bounded(finding_rows(added), 6500, "metric-comparison.json"), ""])
-        if fixed:
-            lines.extend(["#### 已解决的问题", "", *bounded(finding_rows(fixed), 3000, "metric-comparison.json"), ""])
-        deltas = comparison["metric_deltas"]
-        changes = [f"| {text(METRICS.get(key, key))} | {value_text(deltas[key], metrics.get(key, {}).get('unit'), True)} |"
-                   for key in dict.fromkeys([*METRICS, *sorted(deltas)]) if deltas.get(key)]
-        if changes:
-            lines.extend(["| 变化的全仓指标 | 相对基线 |", "| --- | ---: |",
-                          *bounded(changes, 4200, "metric-comparison.json"), ""])
-        else:
-            lines.extend(["可比较的全仓指标数值没有变化。", ""])
-    else:
-        reason = text(comparison.get("reason") or "未取得有效的基线比较结果。")
-        lines.extend([f"⚠️ **本次未比较，新增和存量均待确认。** {reason}", ""])
-        current = metric.get("findings") or []
-        if current:
-            lines.extend([f"**本次全仓扫描命中 {len(current)} 项（待分类）**", "",
-                          *bounded(finding_rows(current), 6500, "metric.json"), ""])
-        if not metrics:
-            lines.append("未取得有效的 `metric.json`。")
-            return lines
-        stock = []
+def metric_changes(metric, comp):
+    deltas = comp.get("metric_deltas") or {}
+    entries = metric.get("metrics")
+    entries = {m.get("id"): m for m in entries if isinstance(m.get("id"), str)} if records(entries) else {}
+    for key in sorted(deltas):
+        if deltas[key]:
+            entry = entries.get(key, {})
+            change = value_text(deltas[key], entry.get("unit"), True)
+            current = value_text(entry.get("value"), entry.get("unit"))
+            yield f"- {text(METRICS.get(key, key), 90)} · 当前 {current} · 相对基线 {change}"
 
-    title = f"存量问题（{len(stock)} 项）和全仓指标当前值" if compared else "全仓指标当前值"
-    lines.extend(["<details>", f"<summary>{title}</summary>", ""])
-    if metrics:
-        lines.extend(["| 全仓指标 | 当前值 | 目标 | 状态 |", "| --- | ---: | ---: | --- |"])
-        for key, label in METRICS.items():
-            if key not in metrics:
-                continue
-            entry = metrics[key]
-            unit = entry.get("unit")
-            target = targets.get(key, {})
-            limit = target.get("target")
-            goal = "—" if limit is None else ("≤" if target.get("operator") == "max" else "≥") + value_text(limit, unit)
-            status = {"passed": "达标", "failed": "超标"}.get(target.get("status"), text(target.get("status")) or "统计")
-            lines.append(f"| {label} | {value_text(entry.get('value'), unit)} | {goal} | {status} |")
-    if stock:
-        lines.extend(["", *bounded(finding_rows(stock), 6000, "metric-comparison.json")])
-    lines.extend(["", "</details>"])
-    return lines
+
+def incomplete_details(check):
+    yield text(check.reason)
+    if check.unknown:
+        yield f"本次扫描有 {len(check.unknown)} 项待分类。"
+        yield from finding_lines([(check, check.unknown)])
 
 
 def render(directory, gate_rc, gate_duration, warning=""):
-    metric = metric_section(load_object(directory / "metric.json"), load_object(directory / "metric-comparison.json"))
-    gate = gate_section(load_object(directory / "report.json"), load_object(directory / "gate-scope.json"), gate_rc,
-                        staged_files(), warning, load_object(directory / "gate-comparison.json"))
+    gates = load_object(directory / "gate-comparison.json")
+    metric = load_object(directory / "metric.json")
+    metrics = load_object(directory / "metric-comparison.json")
+    if valid_base(gates) and valid_base(metrics) and gates["base_sha"] != metrics["base_sha"]:
+        gates = metrics = {"status": "unavailable", "reason": "BotGate 和 BotMetric 的比较基线不一致。"}
+    if gate_rc not in (0, 1, None) and not warning:
+        warning = f"BotGate 异常退出（退出码 {gate_rc}）。"
+    checks = gate_checks(load_object(directory / "report.json"), load_object(directory / "gate-scope.json"),
+                         gates, warning)
+    measurement = metric_check(metric, metrics)
+    first = ("Cargo Check", "Clippy", "文档检查")
+    checks = [c for name in first for c in checks if c.name == name] + [measurement] + [
+        c for c in checks if c.name not in first
+    ]
     duration = f" gate_dur={gate_duration}" if gate_duration is not None else ""
-    return "\n".join([f"<!-- CI_REPORT_V2: summary_owns_counts=1{duration} -->", "",
-                      *metric, "", *gate])
+    header = f"<!-- CI_REPORT_V2: summary_owns_counts=1 review_table=1{duration} -->"
+    rows = []
+    blocks = []
+    row_budget = 9000
+    for index, check in enumerate(checks):
+        row = check.row()
+        row_budget -= len(row) + 1
+        if row_budget < 0:
+            rest = len(checks) - index
+            rows.append(f"| 其他检查 | {rest} 项，见归档报告 | 🔴 详见报告 | — | — |")
+            break
+        rows.append(row)
+        label = text(check.name, 80)
+        if check.added:
+            blocks.append((f"{label} · {len(check.added)} 条新增问题", finding_lines([(check, check.added)])))
+        if check.reason:
+            blocks.append((f"{label} · 未完整比较", incomplete_details(check)))
+    for field_name, title in (("stock", "查看存量问题"), ("fixed", "已解决的问题")):
+        items = [(check, getattr(check, field_name)) for check in checks if getattr(check, field_name)]
+        count = sum(len(findings) for _, findings in items)
+        if count:
+            blocks.append((f"{title}（{count} 项）", finding_lines(items, names=True)))
+    if not measurement.reason and any(metrics["metric_deltas"].values()):
+        blocks.append(("全仓指标变化", metric_changes(metric, metrics)))
+
+    # Each disclosure keeps its closing tag and a pointer to the full report.
+    # Share the space across checks so a noisy tool cannot displace other groups.
+    result = [header, "", *rows]
+    if blocks:
+        markup = sum(len(title) + 115 for title, _ in blocks)
+        budget = max(0, min(6500, (43000 - sum(map(len, result)) - markup) // len(blocks)))
+        for title, evidence in blocks:
+            result.extend(["", "<details>", f"<summary>{title}</summary>", ""])
+            remaining = budget
+            for line in evidence:
+                remaining -= len(line) + 1
+                if remaining < 0:
+                    result.append("完整明细见归档检查报告。")
+                    break
+                result.append(line)
+            result.extend(["", "</details>"])
+    return "\n".join(result)
 
 
 if __name__ == "__main__":
