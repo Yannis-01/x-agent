@@ -28,7 +28,7 @@ pub struct ApprovalLimits {
     /// Effects allowed to be claimed concurrently.
     pub effect_concurrency: usize,
     /// 默认等待时限。None 表示未配置时永不超时。
-    /// TODO(配置插件接入)：该值应来自配置里的 permissionWaitTimeoutMs（正数生效，未配置、0 或负数表示永不超时）。
+    /// 这里单独设置的值优先；没有设置时读取配置里的 permissionWaitTimeoutMs（正数生效，未配置、0 或负数表示永不超时）。
     pub default_timeout: Option<Duration>,
     /// Maximum explicit user-decision timeout.
     pub max_timeout: Duration,
@@ -131,7 +131,7 @@ pub struct ApprovalConfig {
         Option<Arc<dyn crate::permission_approval_effects::PermissionSettingsWriter>>,
     /// 是否由本插件注册“始终允许”的三种授权处理器。
     pub register_builtin_effects: bool,
-    /// TODO(配置插件接入)：读取审批等待超时的配置入口；默认超时未单独设置时，使用配置里的 permissionWaitTimeoutMs。
+    /// 读取审批等待超时的配置入口；默认超时未单独设置时，使用配置里的 permissionWaitTimeoutMs。
     pub settings_reader:
         Option<Arc<dyn crate::permission_evaluate::config::ReadPermissionSettings>>,
 }

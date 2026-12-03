@@ -56,7 +56,7 @@ pub trait StoreSessionPermissionMode: Send + Sync {
 pub struct PermissionConfig {
     /// 这些策略缺失时必须报错。它不是执行白名单，其他已接入策略仍会参与判断。
     pub required_policies: Vec<String>,
-    /// TODO(配置插件接入)：权限相关配置的读取入口，待本分支迁移到新版契约后替换为配置模块的服务。
+    /// 权限相关配置的读取入口。挂载了配置模块时自动使用它的服务读取；测试可以注入固定配置。
     pub settings_reader: Option<Arc<dyn ReadPermissionSettings>>,
     /// TODO(会话模块接入)：会话工作目录读取入口，待会话模块提供查询后移除。
     pub session_directory_reader: Option<Arc<dyn ReadSessionDirectory>>,
@@ -64,7 +64,7 @@ pub struct PermissionConfig {
     pub mode_store: Option<Arc<dyn StoreSessionPermissionMode>>,
     /// TODO(会话模块接入)：会话模块提供查询之前使用的默认工作目录，仅用于内部验证。
     pub default_working_directory: Option<PathBuf>,
-    /// TODO(配置插件接入)：配置里的额外允许目录，待按工作目录从配置读取后移除。
+    /// 备用的额外允许目录。挂载了配置模块时，额外目录在每次判断时从配置读取。
     pub additional_directories: Vec<PathBuf>,
     /// 系统白名单需要的外部目录（配置根目录、内置 skills 目录）。
     pub whitelist_directories: super::check_system_permission_whitelist::SystemWhitelistDirectories,
