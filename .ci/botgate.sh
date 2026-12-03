@@ -20,16 +20,46 @@ prepare_ci_tools() {
         rustup component add rustfmt clippy || return $?
     fi
     ensure_cargo_tool "bot-gate" "bot-gate" "${BOT_GATE_VERSION}" || return $?
-    ensure_cargo_tool "bot-metric" "bot-metric" "${BOT_METRIC_VERSION}" || return $?
-
+    if [[ "${CI_EVENT:-}" != merge_request ]]; then
+        ensure_cargo_tool "bot-metric" "bot-metric" "${BOT_METRIC_VERSION}" || return $?
+    fi
     bot-gate --version || return $?
-    bot-metric --version || return $?
+    if [[ "${CI_EVENT:-}" != merge_request ]]; then
+        bot-metric --version || return $?
+    fi
     bot-gate config validate bot-gate.toml
 }
 
 run_botgate() {
     set +e
     echo "=== [Prepare Gate Tools] ==="
+    local args=(run "${GATE_PROFILE}" --out-dir "${GATE_OUT_DIR}" --locked --strict-artifacts)
+    local gate_rc=0 started
+    if [[ "${CI_EVENT:-}" == merge_request ]]; then
+        # parallel.py has already checked that this path cannot remove a release cache.
+        rm -rf -- "${GATE_OUT_DIR}" || return $?
+        touch "$parallel_dir/gate.output-ready" || return $?
+        local script_dir tools_rc metric_tools_rc
+        script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd) || return $?
+        ensure_cargo_tool "bot-metric" "bot-metric" "${BOT_METRIC_VERSION}" && bot-metric --version
+        metric_tools_rc=$?
+        prepare_ci_tools
+        tools_rc=$?
+        started=$SECONDS
+        if (( tools_rc == 0 )); then
+            echo "=== [BotGate: ${GATE_PROFILE} (non-blocking)] ==="
+            python3 -B "$script_dir/mr_gate.py" "${GATE_OUT_DIR}" "${args[@]}"
+            gate_rc=$?
+        fi
+        if (( metric_tools_rc == 0 )); then
+            python3 -B "$script_dir/mr_metric.py" "${GATE_OUT_DIR}" || echo "BotMetric exited with code $?" >&2
+        else
+            echo "BotMetric tool preparation failed (exit $metric_tools_rc)" >&2
+        fi
+        printf '%d %d %d\n' "$tools_rc" "$gate_rc" "$((SECONDS - started))" > "$parallel_dir/gate.status"
+        return
+    fi
+
     prepare_ci_tools
     local tools_rc=$?
     if (( tools_rc != 0 )); then
@@ -39,9 +69,9 @@ run_botgate() {
 
     echo "=== [BotGate: ${GATE_PROFILE} (non-blocking)] ==="
     rm -rf -- "${GATE_OUT_DIR}"
-    local started=$SECONDS
-    bot-gate run "${GATE_PROFILE}" --out-dir "${GATE_OUT_DIR}" --locked --strict-artifacts
-    local gate_rc=$?
+    started=$SECONDS
+    bot-gate "${args[@]}"
+    gate_rc=$?
     printf '0 %d %d\n' "$gate_rc" "$((SECONDS - started))" > "$parallel_dir/gate.status"
 }
 

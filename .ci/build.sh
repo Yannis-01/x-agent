@@ -134,28 +134,50 @@ read -r worker_rc < "$parallel_dir/gate.worker"
 
 cat "$parallel_dir/botgate-console.log"
 saveLogs "$parallel_dir/botgate-console.log" || true
+gate_warning=
 if (( worker_rc != 0 )) || ! read -r tools_rc gate_rc gate_dur < "$parallel_dir/gate.status"; then
-    saveReport <<EOF || true
-> ⚠️ BotGate 检查进程未正常完成（退出码 \`$worker_rc\`），详见 botgate-console.log。
-EOF
-    exit 0
+    gate_warning="BotGate 检查进程未正常完成（退出码 \`$worker_rc\`），详见 botgate-console.log。"
+    gate_rc=
+    gate_dur=
+elif (( tools_rc != 0 )); then
+    gate_warning="Gate 工具准备或配置校验失败（退出码 \`$tools_rc\`）"
+    if [[ "${CI_EVENT:-}" == "merge_request" ]]; then
+        gate_warning+="。"
+    else
+        gate_warning+="，本次仅保留构建结果。"
+    fi
+    gate_rc=
+    gate_dur=
 fi
-if (( tools_rc != 0 )); then
-    saveReport <<EOF || true
-> ⚠️ Gate 工具准备或配置校验失败（退出码 \`$tools_rc\`），本次仅保留构建结果。
-EOF
+if [[ -n "$gate_warning" && "${CI_EVENT:-}" != "merge_request" ]]; then
+    printf '> ⚠️ %s\n' "$gate_warning" | saveReport || true
     exit 0
 fi
 
 set +e
+report_dir="$GATE_OUT_DIR"
+if [[ "${CI_EVENT:-}" == "merge_request" && ! -f "$parallel_dir/gate.output-ready" ]]; then
+    # The worker may have failed before clearing the previous build's output.
+    report_dir="$parallel_dir/no-gate-output"
+fi
 # 按需将各类检查日志与原始报告直接存入平台日志目录（纯存储，不拼接链接）
 saveLogs \
-    "${GATE_OUT_DIR}/logs" \
-    "${GATE_OUT_DIR}/report.md" \
-    "${GATE_OUT_DIR}/report.json" \
-    "${GATE_OUT_DIR}/metric.json" \
-    "${GATE_OUT_DIR}/report.sarif.json" \
-    "${GATE_OUT_DIR}/junit.xml"
+    "$report_dir/logs" \
+    "$report_dir/report.md" \
+    "$report_dir/report.json" \
+    "$report_dir/metric.json" \
+    "$report_dir/report.sarif.json" \
+    "$report_dir/junit.xml"
+
+if [[ "${CI_EVENT:-}" == "merge_request" ]]; then
+    saveLogs "$report_dir/gate-scope.json" "$report_dir/metric-comparison.json" || true
+    mr_summary="$parallel_dir/mr-summary.md"
+    if ! python3 -B "$script_dir/mr_report.py" "$report_dir" "$gate_rc" "$gate_dur" "$gate_warning" > "$mr_summary"; then
+        printf '<!-- CI_REPORT_V2: summary_owns_counts=1 -->\n\n⚠️ MR 质量报告生成失败，请查看归档中的检查日志。\n' > "$mr_summary"
+    fi
+    saveReport < "$mr_summary" || cat "$mr_summary"
+    exit 0
+fi
 
 GATE_OUT_DIR="${GATE_OUT_DIR}" GATE_RC="${gate_rc}" GATE_DUR="${gate_dur}" BOT_GATE_VER="${BOT_GATE_VERSION}" BOT_METRIC_VER="${BOT_METRIC_VERSION}" python3 - <<'PY'
 import json
