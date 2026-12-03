@@ -12,7 +12,7 @@ use std::{
     fs::{self, File},
     io::{self, Read, Write},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Weak},
 };
 use zeroize::Zeroizing;
 
@@ -93,6 +93,7 @@ pub(super) struct Store {
     key_id: String,
     key: Mutex<Option<Arc<PlatformLoginStorageKey>>>,
     write_base: Mutex<WriteBase>,
+    directory_gate: Arc<Mutex<()>>,
 }
 
 enum WriteBase {
@@ -111,11 +112,15 @@ impl Store {
         hash.update(directory.as_os_str().as_encoded_bytes());
         let hash = hash.finalize();
         let key_id = hex::encode(hash.get(..16).ok_or(LoginError::Storage)?);
+        let directory_gate = directory_gate(&directory)?;
+        // A retired generation may still be finishing a detached disk commit.
+        let _guard = directory_gate.lock().map_err(|_| LoginError::Storage)?;
         let mut store = Self {
             path: directory.join(FILE_NAME),
             key_id,
             key: Mutex::new(key),
             write_base: Mutex::new(WriteBase::Confirmed(None)),
+            directory_gate: directory_gate.clone(),
         };
         let index = store.read()?;
         if let Some(index) = &index {
@@ -178,7 +183,17 @@ impl Store {
         Ok(Some(index))
     }
 
-    pub(super) fn commit(&self, index: &Index) -> Result<(), LoginError> {
+    pub(super) fn commit(
+        &self,
+        index: &Index,
+        check_active: impl FnOnce() -> Result<(), LoginError>,
+    ) -> Result<(), LoginError> {
+        let _guard = self
+            .directory_gate
+            .lock()
+            .map_err(|_| LoginError::Storage)?;
+        // Cancellation while queued must fence this write even if a successor has opened.
+        check_active()?;
         self.commit_with(index, replace_staged, DIRECTORY_SYNC)
     }
 
@@ -248,6 +263,20 @@ impl Store {
         *write_base = WriteBase::Confirmed(Some(index.operation));
         Ok(())
     }
+}
+
+// Fresh configurations can reopen the same instance directory with a different control
+// handle. Detached writes keep its gate alive until the actual disk operation finishes.
+fn directory_gate(directory: &Path) -> Result<Arc<Mutex<()>>, LoginError> {
+    static GATES: Mutex<BTreeMap<PathBuf, Weak<Mutex<()>>>> = Mutex::new(BTreeMap::new());
+    let mut gates = GATES.lock().map_err(|_| LoginError::Storage)?;
+    if let Some(gate) = gates.get(directory).and_then(Weak::upgrade) {
+        return Ok(gate);
+    }
+    gates.retain(|_, gate| gate.strong_count() > 0);
+    let gate = Arc::new(Mutex::new(()));
+    gates.insert(directory.to_owned(), Arc::downgrade(&gate));
+    Ok(gate)
 }
 
 struct OneNonce(Option<[u8; NONCE_LEN]>);

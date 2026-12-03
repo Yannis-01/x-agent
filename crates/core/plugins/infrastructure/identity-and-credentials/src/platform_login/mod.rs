@@ -407,7 +407,7 @@ impl PlatformLoginCoordinator {
     fn seal(&self, index: &mut Index) -> Result<(), LoginError> {
         index.operation = random_bytes()?;
         let store = self.usable_store()?;
-        let result = store.commit(index);
+        let result = store.commit(index, || self.require_active());
         if result.is_err() && store.require_confirmed().is_err() {
             self.publish_account_snapshot(PlatformAccountSnapshot::default());
         }
