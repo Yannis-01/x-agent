@@ -4,7 +4,7 @@ use model_access_contracts::inference::{AdapterMessage, CallMetadata, CallParams
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[tokio::test]
-async fn turn_keeps_kernel_message_order_and_settles_failed_usage_through_prepared_call() {
+async fn prepared_turn_stream_keeps_pinned_budget_and_failed_usage() {
     struct TurnFixture;
 
     impl ModelAdapter for TurnFixture {
@@ -13,30 +13,22 @@ async fn turn_keeps_kernel_message_order_and_settles_failed_usage_through_prepar
             request: KernelModelRequest<'a>,
             _: CallContext,
         ) -> ModelChunkStream<'a> {
-            assert!(matches!(
-                request.messages,
-                [
-                    KernelMessage::System(_),
-                    KernelMessage::User(_),
-                    KernelMessage::System(_),
-                    KernelMessage::RetrievedContext(_),
-                    KernelMessage::ToolCall(_),
-                    KernelMessage::ToolResult {
-                        feedback: TextToolFeedback::Denied,
-                        ..
-                    }
-                ]
-            ));
+            assert!(matches!(request.messages, [KernelMessage::User(text)] if text == "question"));
             assert_eq!(request.remaining_tokens, 11);
             assert_eq!(request.remaining_cost_micros, 23);
-            Box::pin(futures_util::stream::iter([ModelChunk::Finish(Err(
-                ModelFailure::from_detail(ModelFailureDetail::ContextWindowExceeded).with_usage(
-                    Some(ModelUsage {
-                        input_tokens: 9,
-                        ..Default::default()
-                    }),
-                ),
-            ))]))
+            Box::pin(futures_util::stream::iter([
+                ModelChunk::TextDelta {
+                    block_index: 0,
+                    text: "partial".into(),
+                },
+                ModelChunk::Finish(Err(ModelFailure::from_detail(
+                    ModelFailureDetail::ContextWindowExceeded,
+                )
+                .with_usage(Some(ModelUsage {
+                    input_tokens: 9,
+                    ..Default::default()
+                })))),
+            ]))
         }
     }
 
@@ -57,35 +49,36 @@ async fn turn_keeps_kernel_message_order_and_settles_failed_usage_through_prepar
     );
     let provider = catalog.resolve(&model).unwrap();
     let request = KernelModelRequest {
-        messages: &[
-            KernelMessage::System("initial".into()),
-            KernelMessage::User("question".into()),
-            KernelMessage::System("later".into()),
-            KernelMessage::RetrievedContext("reference".into()),
-            KernelMessage::ToolCall(TextToolCall {
-                call_id: "tool".into(),
-                operation: core_contracts::TextOperation::Uppercase,
-                text: "input".into(),
-            }),
-            KernelMessage::ToolResult {
-                call_id: "tool".into(),
-                feedback: TextToolFeedback::Denied,
-            },
-        ],
+        messages: &[KernelMessage::User("question".into())],
         remaining_tokens: 11,
         remaining_cost_micros: 23,
     };
-    let failure = TurnModelProvider(&provider)
-        .complete(request, runtime(&catalog).context)
-        .await
-        .unwrap_err();
-    assert_eq!(failure.public_code(), "context_window_exceeded");
+    let binding = BoundTurnRuntime(&provider);
+    let mut context = runtime(&catalog).context;
+    context.set_transient_sink(|update| {
+        assert!(!matches!(update, core_contracts::TransientUpdate::Token(_)));
+    });
+    let bound = binding.bind(&request, context);
+    let prepared = bound.prepare_call(None, None).await.unwrap();
+    let mut input = call(1);
+    input.purpose = CallPurpose::Primary;
+    input.params.max_tokens = None;
+    let mut stream = prepared.stream(input);
+    assert!(matches!(
+        stream.next().await,
+        Some(Chunk::TextDelta { block_index: 0, text }) if text == "partial"
+    ));
+    let Some(Chunk::Finish(Err(failure))) = stream.next().await else {
+        panic!("expected a terminal failure after the text delta");
+    };
+    assert_eq!(failure.to_public_error().code, "context_window_exceeded");
     assert_eq!(failure.usage.unwrap().input_tokens, 9);
+    assert!(stream.next().await.is_none());
 }
 
 struct FakeModel {
     sends: Arc<AtomicUsize>,
-    modalities: Vec<Modality>,
+    capabilities: ModelCapabilities,
     profile: Option<&'static str>,
 }
 
@@ -95,12 +88,7 @@ impl ModelAdapter for FakeModel {
     }
 
     fn model_capabilities(&self) -> ModelCapabilities {
-        ModelCapabilities {
-            context_window: Some(128),
-            max_output_tokens: Some(32),
-            input_modalities: Some(self.modalities.clone()),
-            ..Default::default()
-        }
+        self.capabilities.clone()
     }
 
     fn stream<'a>(
@@ -127,6 +115,21 @@ fn fixture_with_profile(
     modalities: Vec<Modality>,
     profile: Option<&'static str>,
 ) -> (LlmRuntime, ModelRef, Arc<AtomicUsize>) {
+    configured_fixture(
+        ModelCapabilities {
+            context_window: Some(128),
+            max_output_tokens: Some(32),
+            input_modalities: Some(modalities),
+            ..Default::default()
+        },
+        profile,
+    )
+}
+
+fn configured_fixture(
+    capabilities: ModelCapabilities,
+    profile: Option<&'static str>,
+) -> (LlmRuntime, ModelRef, Arc<AtomicUsize>) {
     let model = ModelRef {
         provider_id: "test".into(),
         model_id: "org/model".into(),
@@ -134,7 +137,7 @@ fn fixture_with_profile(
     let sends = Arc::new(AtomicUsize::new(0));
     let adapter: Arc<dyn ModelAdapter> = Arc::new(FakeModel {
         sends: sends.clone(),
-        modalities,
+        capabilities,
         profile,
     });
     let catalog = LlmRuntime::new(
@@ -152,11 +155,25 @@ fn fixture_with_profile(
 
 #[tokio::test]
 async fn missing_codec_fails_preparation_and_prepare_signal_cancels_unsent_call() {
-    let (catalog, _, sends) =
+    let (catalog, model, sends) =
         fixture_with_profile(vec![Modality::Text], Some("missing-fixture-codec"));
     let result = runtime(&catalog).prepare_call(None, None).await;
     assert!(matches!(
         result,
+        Err(CoreError::Unavailable {
+            code: PROTOCOL_PROFILE_UNREGISTERED
+        })
+    ));
+    let provider = catalog.resolve(&model).unwrap();
+    let binding = BoundTurnRuntime(&provider);
+    let request = KernelModelRequest {
+        messages: &[KernelMessage::User("question".into())],
+        remaining_tokens: 10,
+        remaining_cost_micros: 0,
+    };
+    let bound = binding.bind(&request, runtime(&catalog).context);
+    assert!(matches!(
+        bound.prepare_call(None, None).await,
         Err(CoreError::Unavailable {
             code: PROTOCOL_PROFILE_UNREGISTERED
         })
@@ -180,17 +197,17 @@ async fn missing_codec_fails_preparation_and_prepare_signal_cancels_unsent_call(
 }
 
 fn runtime(catalog: &LlmRuntime) -> ScopedModelRuntime<'_> {
-    ScopedModelRuntime {
+    ScopedModelRuntime::for_catalog(
         catalog,
-        selector: None,
-        routes: None,
-        context: CallContext::new(
+        None,
+        None,
+        CallContext::new(
             "request".into(),
             "trace".into(),
             Instant::now() + Duration::from_secs(10),
             "owner".into(),
         ),
-    }
+    )
 }
 
 fn call(input_token_count: u64) -> AdapterCall {
@@ -219,6 +236,8 @@ async fn window_and_preparation_do_not_send_then_dispatch_validates_the_actual_i
     let window = runtime.model_context_window(None).await.unwrap();
     assert_eq!(window.model, model);
     assert_eq!(window.context_window, 128);
+    assert_eq!(window.max_input_tokens, None);
+    assert_eq!(window.max_output_tokens, Some(32));
     let prepared = runtime.prepare_call(None, None).await.unwrap();
     assert_eq!(sends.load(Ordering::Relaxed), 0);
     let failure = prepared.complete(call(129)).await.unwrap_err();
@@ -238,6 +257,42 @@ async fn window_and_preparation_do_not_send_then_dispatch_validates_the_actual_i
         .unwrap();
     assert_eq!(reply.content, vec![text_block("answer".into())]);
     assert_eq!(sends.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn window_reports_the_same_declared_limits_for_catalogue_and_bound_turn() {
+    let (catalog, model, sends) = configured_fixture(
+        ModelCapabilities {
+            context_window: Some(128),
+            max_input_tokens: Some(96),
+            max_output_tokens: Some(48),
+            ..Default::default()
+        },
+        None,
+    );
+    let runtime = runtime(&catalog);
+    let target = ModelTargetOptions {
+        route: Some(model.provider_id.clone()),
+        model_id: Some(model.model_id.clone()),
+    };
+    let window = runtime.model_context_window(Some(target)).await.unwrap();
+    assert_eq!(window.model, model);
+    assert_eq!(window.context_window, 128);
+    assert_eq!(window.max_input_tokens, Some(96));
+    assert_eq!(window.max_output_tokens, Some(48));
+
+    let provider = catalog.resolve(&model).unwrap();
+    let binding = BoundTurnRuntime(&provider);
+    let bound = binding.bind(
+        &KernelModelRequest {
+            messages: &[],
+            remaining_tokens: 10,
+            remaining_cost_micros: 0,
+        },
+        runtime.context,
+    );
+    assert_eq!(bound.model_context_window(None).await.unwrap(), window);
+    assert_eq!(sends.load(Ordering::Relaxed), 0);
 }
 
 #[tokio::test]

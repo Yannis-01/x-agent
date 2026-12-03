@@ -22,7 +22,8 @@ use std::time::{Duration, Instant};
 
 pub(crate) const PROBE_PATH: &str = "/api/v1/model-providers/{provider_id}/test";
 pub(crate) const MODELS_PATH: &str = "/api/v1/models";
-const PROBE_TOKEN_BUDGET: u32 = 16;
+// 部分模型的推理内容也占输出额度。统一推理层会再按模型声明的上限收紧。
+const PROBE_TOKEN_BUDGET: u32 = 256;
 
 #[cfg(test)]
 #[path = "../tests/unit/model_probe.rs"]
@@ -114,12 +115,7 @@ pub(crate) async fn test_provider(
     if let Some(scope) = &scope {
         context.workspace_id = scope.workspace_id.clone().map(Into::into);
     }
-    let runtime = ScopedModelRuntime {
-        catalog,
-        selector: None,
-        routes: scope.as_ref(),
-        context,
-    };
+    let runtime = ScopedModelRuntime::for_catalog(catalog, None, scope.as_ref(), context);
     let Ok(prepared) = runtime
         .prepare_call(
             Some(PrepareCallOptions {

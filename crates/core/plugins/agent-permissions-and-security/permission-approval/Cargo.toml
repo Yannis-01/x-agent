@@ -1,0 +1,64 @@
+[package]
+name = "codeagent-plugin-permission-approval"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "审批插件：创建询问、回复审批、始终允许和审批风险解释"
+
+[package.metadata.codeagent]
+domain = "agent-permissions-and-security"
+plugin_id = "permission_approval"
+logical_plugins = ["permission_approval"]
+source_components = ["agent-permission-approval"]
+
+[dependencies]
+
+[ "dependencies"."codeagent-plugin-permission" ]
+"path" = "../permission"
+
+[ "dependencies"."cordis-plugin-sdk" ]
+"workspace" = true
+
+[ "dependencies"."core-contracts" ]
+"workspace" = true
+
+[ "dependencies"."core-plugin-catalog" ]
+"path" = "../../../../../crates/core/contracts/core-plugin-catalog"
+
+[ "dependencies"."serde" ]
+version = "1"
+features = ["derive"]
+
+[ "dependencies"."serde_json" ]
+"version" = "1"
+
+[ "dependencies"."thiserror" ]
+"version" = "2"
+
+[ "dependencies"."tokio" ]
+"version" = "1"
+features = ["rt", "sync", "time", "macros"]
+
+[ "dependencies"."futures-util" ]
+"version" = "0.3"
+
+[ "dependencies"."getrandom" ]
+"version" = "0.3"
+
+[ "dependencies"."configuration-and-feature-flags-contracts" ]
+"workspace" = true
+
+[ "dependencies"."tool-execution-contracts" ]
+"workspace" = true
+
+[ "dependencies"."model-access-contracts" ]
+"workspace" = true
+
+[dev-dependencies]
+
+[ "dev-dependencies"."tokio" ]
+"version" = "1"
+features = ["rt", "macros", "time"]
+
+[ "dev-dependencies"."codeagent-plugin-configuration-and-feature-flags" ]
+"path" = "../../infrastructure/configuration-and-feature-flags"
