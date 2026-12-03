@@ -3,15 +3,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use context_management_contracts::BoxFuture;
-use context_management_contracts::session_management::context::context_prompt::ContextPromptApi;
-use context_management_contracts::session_management::context::context_prompt::PROTECTED_SECTION_NAMES;
-use context_management_contracts::session_management::context::context_prompt::PromptSectionHandle;
-use context_management_contracts::session_management::context::context_prompt::{
+use context_management_contracts::context::context_prompt::ContextPromptApi;
+use context_management_contracts::context::context_prompt::PROTECTED_SECTION_NAMES;
+use context_management_contracts::context::context_prompt::PromptSectionHandle;
+use context_management_contracts::context::context_prompt::{
     HookHandle, PostSystemPromptHook, PromptError, PromptOpts, PromptSection,
     SystemPromptTransformDecision, TransformHookInput,
 };
-use context_management_contracts::session_management::pending_deps::SessionStartSource;
-use context_management_contracts::session_management::service::context::context_prompt::SystemPromptTransformEvent;
+use context_management_contracts::context::service::context_prompt::SystemPromptTransformEvent;
+use context_management_contracts::pending_deps::SessionStartSource;
 use cordis_plugin_sdk::{EventRouting, PluginRunContext};
 use core_contracts::SessionId;
 

@@ -1,11 +1,11 @@
 use std::future::ready;
 
 use context_management_contracts::BoxFuture;
+use context_management_contracts::context::RequestContext;
+use context_management_contracts::session::MessageId;
 use context_management_contracts::session_management::compact::{
     CompactDirection, CompactEngine, CompactError,
 };
-use context_management_contracts::session_management::context::RequestContext;
-use context_management_contracts::session_management::session::MessageId;
 use core_contracts::SessionId;
 
 /// 摘要引擎空桩。

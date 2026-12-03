@@ -3,7 +3,7 @@
 use std::path::Path;
 use std::sync::Mutex;
 
-use context_management_contracts::session_management::session::transcript::transcript::{
+use context_management_contracts::transcript::transcript::{
     AppendReceipt, EntryValue, OperationId, Revision, TranscriptError,
 };
 use core_contracts::SessionId;

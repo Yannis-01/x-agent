@@ -7,7 +7,7 @@
 use std::convert::Infallible;
 use std::sync::Arc;
 
-use context_management_contracts::session_management::service::session::transcript::TranscriptService;
+use context_management_contracts::transcript::service::TranscriptService;
 use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, ResourceError, Service};
 
 use crate::codeagent::transcript::Transcript;

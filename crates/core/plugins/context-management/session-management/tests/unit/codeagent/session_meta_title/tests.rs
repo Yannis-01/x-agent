@@ -7,12 +7,12 @@
 use std::sync::Arc;
 
 use context_management_contracts::BoxFuture;
-use context_management_contracts::session_management::service::session::SessionMetaService;
-use context_management_contracts::session_management::session::session_meta::{
+use context_management_contracts::session::service::SessionMetaService;
+use context_management_contracts::session::session_meta::{
     DeleteSessionMetaParams, MetaChangeDecision, MetaChangePayload, MetaChangeSource, MetaError,
     MetaReceipt, MetaSnapshot, MetaValue, SessionMetaApi, SetSessionMetaParams,
 };
-use context_management_contracts::session_management::session::session_meta_title::TitleSource;
+use context_management_contracts::session::session_meta_title::TitleSource;
 use core_contracts::SessionId;
 use serde_json::{Value, json};
 

@@ -101,7 +101,9 @@ impl BuiltinRuntime {
     }
 
     pub fn service<S: Service>(&self) -> Result<Arc<S>, ServiceLookupError> {
-        self.runtime.context().lookup_service::<S>()
+        let context = self.runtime.context();
+        let service = context.get::<S>()?;
+        Ok(Arc::clone(service.trace(context).original()))
     }
 
     /// The trusted composition root uses this context to dispatch typed events.

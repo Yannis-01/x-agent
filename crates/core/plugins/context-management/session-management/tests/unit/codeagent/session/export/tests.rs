@@ -1,5 +1,5 @@
 use super::*;
-use context_management_contracts::session_management::session::MessageRole;
+use context_management_contracts::session::MessageRole;
 
 use crate::support;
 

@@ -3,7 +3,7 @@
 //! 方法为 `pub(super)`，只由 [`super::SessionMeta`] 门面与本模块内的提交链调用。
 
 use super::*;
-use context_management_contracts::session_management::session::transcript::transcript::AppendReceipt;
+use context_management_contracts::transcript::transcript::AppendReceipt;
 
 /// 一次写入在 pre hook 之后的结论：旧值、最终值、本次估算的辅助水位。
 struct Admitted {

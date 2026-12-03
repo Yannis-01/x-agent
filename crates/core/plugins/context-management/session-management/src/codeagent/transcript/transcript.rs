@@ -1,5 +1,5 @@
 use context_management_contracts::BoxFuture;
-use context_management_contracts::session_management::session::transcript::transcript::{
+use context_management_contracts::transcript::transcript::{
     AppendReceipt, DeleteReport, EntryInput, EntryRecord, EntryType, EntryValue, OperationId,
     ReadParams, ReadRange, Revision, StoreError, TranscriptApi, TranscriptError,
     TranscriptStoreBackend, TranscriptSummary, TranscriptTarget,
@@ -373,10 +373,16 @@ fn entry_value(input: EntryInput) -> EntryValue {
         EntryInput::LegacyProgress(message) => tagged_kind(EntryType::LegacyProgress, &message),
         EntryInput::TranscriptMessage(message) => {
             let role = match message.r#type {
-                context_management_contracts::session_management::session::transcript::transcript::MessageType::User => "user",
-                context_management_contracts::session_management::session::transcript::transcript::MessageType::Assistant => "assistant",
-                context_management_contracts::session_management::session::transcript::transcript::MessageType::System => "system",
-                context_management_contracts::session_management::session::transcript::transcript::MessageType::Attachment => "attachment",
+                context_management_contracts::transcript::transcript::MessageType::User => "user",
+                context_management_contracts::transcript::transcript::MessageType::Assistant => {
+                    "assistant"
+                }
+                context_management_contracts::transcript::transcript::MessageType::System => {
+                    "system"
+                }
+                context_management_contracts::transcript::transcript::MessageType::Attachment => {
+                    "attachment"
+                }
             };
             tagged(role, &*message)
         }

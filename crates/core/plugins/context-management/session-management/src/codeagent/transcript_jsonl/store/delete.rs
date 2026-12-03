@@ -6,9 +6,7 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use context_management_contracts::session_management::session::transcript::transcript::{
-    DeleteReport, TranscriptError,
-};
+use context_management_contracts::transcript::transcript::{DeleteReport, TranscriptError};
 use core_contracts::SessionId;
 use tokio::task::spawn_blocking;
 
