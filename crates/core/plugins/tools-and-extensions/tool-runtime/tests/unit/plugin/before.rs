@@ -21,24 +21,37 @@ fn allowing(scope: ScopeKey, id: ToolPolicyId, runs: Arc<AtomicUsize>) -> ToolBe
         }),
     }
 }
+struct CaptureBefore;
+struct BeforeConfig {
+    policy: ToolBeforePolicyConfig,
+}
+impl Plugin for CaptureBefore {
+    type Config = BeforeConfig;
+    type Input = BeforeConfig;
+    type PrepareError = std::convert::Infallible;
+    type ApplyError = super::super::runtime::ToolRuntimeProviderError;
+    fn name(&self) -> &str {
+        "test.capture-before-installer"
+    }
+    fn prepare(&self, c: BeforeConfig) -> Result<BeforeConfig, Self::PrepareError> {
+        Ok(c)
+    }
+    fn inject(&self, _: &BeforeConfig) -> InjectSpec {
+        InjectSpec::none().require::<ToolRuntimeService>()
+    }
+    async fn apply(
+        &self,
+        context: PluginRunContext,
+        c: &BeforeConfig,
+    ) -> Result<(), Self::ApplyError> {
+        install(context, &c.policy).await?;
+        Ok(())
+    }
+}
 async fn mount(f: &Fixture, id: ToolPolicyId, runs: Arc<AtomicUsize>) -> FiberHandle {
-    let counter = runs.clone();
-    f.context
-        .plugin(
-            ToolBeforePolicyCapturePlugin,
-            (
-                f.authority.root_scope(),
-                id,
-                Arc::new(move |_| {
-                    counter.fetch_add(1, Ordering::SeqCst);
-                    Arc::new(move |_| {
-                        Box::pin(async { Ok(PreToolDecision::Allow) }) as ToolBeforeFuture
-                    }) as ToolBeforeEvaluator
-                }),
-            ),
-        )
-        .await
-        .unwrap()
+    let policy = allowing(f.authority.root_scope(), id, runs.clone());
+    let config = BeforeConfig { policy };
+    f.context.plugin(CaptureBefore, config).await.unwrap()
 }
 #[tokio::test]
 async fn every_required_before_policy_runs_before_the_call_is_admitted() {

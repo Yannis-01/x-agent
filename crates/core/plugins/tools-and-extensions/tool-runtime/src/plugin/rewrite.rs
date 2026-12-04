@@ -20,10 +20,6 @@ pub struct ToolInputRewriterConfig {
     pub rewriter: ToolInputRewriter,
 }
 pub struct ToolInputRewriterPlugin;
-/// Mounts one owned rewriter and hands its exact registration receipt to the
-/// composer through the shared slot, so a tool definition can require this
-/// conversion while the registration stays owned by this generation.
-pub struct ToolInputRewriterCapturePlugin;
 impl ToolInputRewriterPlugin {
     /// Install the same owned producer inside a business plugin's Cordis
     /// generation. The returned exact receipt can make its definition require
@@ -33,43 +29,6 @@ impl ToolInputRewriterPlugin {
         config: &ToolInputRewriterConfig,
     ) -> Result<ToolInputRewriteRegistration, super::runtime::ToolRuntimeProviderError> {
         install(context, config).await
-    }
-}
-
-impl Plugin for ToolInputRewriterCapturePlugin {
-    type Config = (
-        ScopeKey,
-        ToolInputRewriter,
-        Arc<Mutex<Option<ToolInputRewriteRegistration>>>,
-    );
-    type Input = Self::Config;
-    type PrepareError = Infallible;
-    type ApplyError = super::runtime::ToolRuntimeProviderError;
-    fn name(&self) -> &str {
-        "tool.input.rewriter.capture"
-    }
-    fn prepare(&self, input: Self::Config) -> Result<Self::Input, Self::PrepareError> {
-        Ok(input)
-    }
-    fn inject(&self, _: &Self::Input) -> InjectSpec {
-        InjectSpec::none().require::<ToolRuntimeService>()
-    }
-    async fn apply(
-        &self,
-        context: PluginRunContext,
-        input: &Self::Input,
-    ) -> Result<(), Self::ApplyError> {
-        let receipt = ToolInputRewriterPlugin::install_owned(
-            context,
-            &ToolInputRewriterConfig {
-                scope: input.0.clone(),
-                priority: 0,
-                rewriter: input.1.clone(),
-            },
-        )
-        .await?;
-        *input.2.lock().unwrap() = Some(receipt);
-        Ok(())
     }
 }
 

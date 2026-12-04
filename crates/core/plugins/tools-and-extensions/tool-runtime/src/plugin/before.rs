@@ -17,12 +17,6 @@ pub struct ToolBeforePolicyConfig {
     pub middleware: Vec<Listener<ToolBeforeEvent>>,
 }
 pub struct ToolBeforePolicyPlugin;
-/// Evaluator factory used by [ToolBeforePolicyCapturePlugin]; it receives
-/// the installing generation's cancellation so teardown withdraws in-flight checks.
-pub type ToolBeforeFactory =
-    Arc<dyn Fn(GenerationCancellation) -> ToolBeforeEvaluator + Send + Sync + 'static>;
-/// Mounts one owned before policy with an evaluator bound to this generation.
-pub struct ToolBeforePolicyCapturePlugin;
 impl ToolBeforePolicyPlugin {
     /// Install the same policy inside its business plugin generation.
     pub async fn install_owned(
@@ -33,39 +27,6 @@ impl ToolBeforePolicyPlugin {
     }
 }
 
-impl Plugin for ToolBeforePolicyCapturePlugin {
-    type Config = (ScopeKey, ToolPolicyId, ToolBeforeFactory);
-    type Input = Self::Config;
-    type PrepareError = Infallible;
-    type ApplyError = super::runtime::ToolRuntimeProviderError;
-    fn name(&self) -> &str {
-        "tool.execute.before.policy.capture"
-    }
-    fn prepare(&self, input: Self::Config) -> Result<Self::Input, Self::PrepareError> {
-        Ok(input)
-    }
-    fn inject(&self, _: &Self::Input) -> InjectSpec {
-        InjectSpec::none().require::<ToolRuntimeService>()
-    }
-    async fn apply(
-        &self,
-        context: PluginRunContext,
-        input: &Self::Input,
-    ) -> Result<(), Self::ApplyError> {
-        let owner = context.cancellation();
-        ToolBeforePolicyPlugin::install_owned(
-            context,
-            &ToolBeforePolicyConfig {
-                id: input.1.clone(),
-                scope: input.0.clone(),
-                priority: 0,
-                middleware: Vec::new(),
-                evaluator: (input.2)(owner),
-            },
-        )
-        .await
-    }
-}
 impl Plugin for ToolBeforePolicyPlugin {
     type Config = ToolBeforePolicyConfig;
     type Input = Self::Config;

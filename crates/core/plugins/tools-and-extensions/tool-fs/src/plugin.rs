@@ -6,10 +6,12 @@
 mod edit;
 mod file_registration;
 mod read_utf8;
+mod suite;
 mod write;
 
 pub use edit::{EditConfig, EditPlugin, EditPluginError};
 pub use read_utf8::{ReadUtf8Config, ReadUtf8Plugin, ReadUtf8PluginError};
+pub use suite::{ToolFsConfig, ToolFsPlugin, ToolFsPluginError};
 pub use write::{WriteConfig, WritePlugin, WritePluginError};
 
 use crate::{ReadUtf8Options, WriteOptions, kia_files::KiaFileInterceptor};
