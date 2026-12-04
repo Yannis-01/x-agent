@@ -1423,12 +1423,20 @@ dependencies = [
 name = "codeagent-plugin-tool-fs"
 version = "0.1.0"
 dependencies = [
+ "codeagent-plugin-observability-service",
+ "codeagent-plugin-tool-runtime",
  "cordis-plugin-sdk",
  "core-contracts",
  "core-plugin-catalog",
+ "fs-contracts",
+ "observability-service-contracts",
+ "serde",
  "serde_json",
  "tempfile",
+ "thiserror",
  "tokio",
+ "tool-execution-contracts",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
