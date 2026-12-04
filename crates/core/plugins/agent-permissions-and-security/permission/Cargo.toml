@@ -59,8 +59,8 @@ features = ["rt", "sync", "time", "macros"]
 
 [dev-dependencies]
 
-[ "dev-dependencies"."codeagent-plugin-tool-execution" ]
-"path" = "../../tools-and-extensions/tool-execution"
+[ "dev-dependencies"."codeagent-plugin-tool-runtime" ]
+"path" = "../../tools-and-extensions/tool-runtime"
 
 [ "dev-dependencies"."codeagent-plugin-observability-service" ]
 "path" = "../../observability/observability-service"

@@ -1,0 +1,23 @@
+[ "package" ]
+"name" = "codeagent-plugin-tool-shell"
+"version" = "0.1.0"
+"edition" = "2024"
+"license" = "MIT"
+
+[ "package"."metadata" ]
+
+[ "package"."metadata"."codeagent" ]
+"domain" = "tools-and-extensions"
+"plugin_id" = "tool_shell"
+"logical_plugins" = ["tool_shell"]
+"source_components" = ["tool-execution"]
+
+[ "dependencies" ]
+"core-contracts" = { workspace = true }
+"cordis-plugin-sdk" = { workspace = true }
+"core-plugin-catalog" = { path = "../../../../../crates/core/contracts/core-plugin-catalog" }
+
+[ "dev-dependencies" ]
+"tokio" = { version = "1", features = ["macros", "rt"] }
+"serde_json" = { version = "1" }
+"tempfile" = { version = "3" }
