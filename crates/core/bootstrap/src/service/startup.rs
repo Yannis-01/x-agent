@@ -28,6 +28,7 @@ use codeagent_plugin_extension_management::TrustedKeyRing;
 use codeagent_plugin_sdk_integration::plugin::sdk_http_adapter::{
     SdkHttpAdapterPlugin, conversions,
 };
+use codeagent_plugin_sdk_integration::sse_event_bus::SseEventBusService;
 use codeagent_plugin_sdk_integration::sse_event_bus::{
     ErasedMapping, EventBusOptions, EventMapping, Notification, NotificationScope,
     SseEventBusConfig, SseEventBusPlugin,
@@ -39,7 +40,6 @@ use configuration_and_feature_flags_contracts::{
 };
 use cordis_rs::{FiberState, Service};
 use core_contracts::PluginId;
-use codeagent_plugin_sdk_integration::sse_event_bus::SseEventBusService;
 use sdk_integration_contracts::services::sse_event::SessionFactEvent;
 use std::{io, net::SocketAddr, path::Path, sync::Arc, time::Duration};
 
@@ -920,6 +920,7 @@ pub async fn mount_sse_event_bus(
 ) -> io::Result<Arc<SseEventBusService>> {
     let mut mappings = vec![session_fact_mapping()];
     mappings.extend(permission_event_mappings(Arc::new(store.clone())));
+    mappings.extend(context_event_mappings(Arc::new(store.clone())));
     let service = runtime
         .mount_service::<_, SseEventBusService>(
             SseEventBusPlugin,
@@ -1027,7 +1028,10 @@ fn permission_event_mappings(store: Arc<SqliteStore>) -> Vec<ErasedMapping> {
         E: cordis_rs::Event<Output = ()>,
     {
         let scope = match store.session_routing(&session_id) {
-            Ok(Some(routing)) => NotificationScope::Session { session_id, routing },
+            Ok(Some(routing)) => NotificationScope::Session {
+                session_id,
+                routing,
+            },
             _ => NotificationScope::Global,
         };
         Some(Notification {
@@ -1110,8 +1114,142 @@ fn permission_event_mappings(store: Arc<SqliteStore>) -> Vec<ErasedMapping> {
     vec![asked, replied, timeout, mode_changed, rules_updated]
 }
 
+/// `session.updated` 的最小发射间隔：窗口内只保留最后一次元数据变更。
+const SESSION_UPDATED_INTERVAL: Duration = Duration::from_millis(300);
+
+/// 上下文插件在 Cordis 事件总线上发布的会话与消息领域事件：翻译为客户端通知。
+///
+/// 这些事件只属于一个会话，不进入全局事件流：按负载里的会话 ID 查出路由，查不到时
+/// 丢弃这一条（总线记入 `invalid_context` 计数），事件流本身不受影响。
+/// 对外的载荷只带标识，不带消息正文。
+fn context_event_mappings(store: Arc<SqliteStore>) -> Vec<ErasedMapping> {
+    use context_management_contracts::session::service::session_meta::SessionMetaUpdatedEvent;
+    use context_management_contracts::session::service::session_revert::events::MessageRemovedEvent;
+    use context_management_contracts::session::service::{
+        MessageCreatedEvent, SessionClosedEvent, SessionStateRestoredEvent,
+    };
+
+    /// 把一个领域事件投影为会话通知；会话没有路由信息时返回 `None`。
+    fn notification<E>(
+        store: &SqliteStore,
+        event_type: &'static str,
+        session_id: &str,
+        payload: serde_json::Value,
+    ) -> Option<Notification>
+    where
+        E: cordis_rs::Event<Output = ()>,
+    {
+        let routing = store.session_routing(session_id).ok().flatten()?;
+        Some(Notification {
+            event_type,
+            scope: NotificationScope::Session {
+                session_id: session_id.to_owned(),
+                routing,
+            },
+            parent_session_id: None,
+            payload,
+        })
+    }
+
+    // 恢复已有会话不是新建，但对客户端同样意味着“会话已可用”：与新建共用
+    // `session.created`，用 `source` 区分来源。
+    let restored = {
+        let store = store.clone();
+        EventMapping::<SessionStateRestoredEvent>::new(
+            "session_state_restored",
+            None,
+            move |payload| {
+                notification::<SessionStateRestoredEvent>(
+                    &store,
+                    "session.created",
+                    payload.session_id.as_str(),
+                    serde_json::json!({
+                        "sessionID": payload.session_id.as_str(),
+                        "source": "resume",
+                    }),
+                )
+            },
+        )
+        .into()
+    };
+    let closed = {
+        let store = store.clone();
+        EventMapping::<SessionClosedEvent>::new("session_closed", None, move |payload| {
+            notification::<SessionClosedEvent>(
+                &store,
+                "session.closed",
+                payload.session_id.as_str(),
+                serde_json::json!({ "sessionID": payload.session_id.as_str() }),
+            )
+        })
+        .into()
+    };
+    let message_created = {
+        let store = store.clone();
+        EventMapping::<MessageCreatedEvent>::new("message_created", None, move |payload| {
+            notification::<MessageCreatedEvent>(
+                &store,
+                "message.created",
+                payload.session_id.as_str(),
+                serde_json::json!({
+                    "sessionID": payload.session_id.as_str(),
+                    "messageID": payload.message_id.0,
+                    "info": { "uuid": payload.uuid },
+                }),
+            )
+        })
+        .into()
+    };
+    let message_removed = {
+        let store = store.clone();
+        EventMapping::<MessageRemovedEvent>::new("message_removed", None, move |payload| {
+            notification::<MessageRemovedEvent>(
+                &store,
+                "message.removed",
+                payload.session_id.as_str(),
+                serde_json::json!({
+                    "sessionID": payload.session_id.as_str(),
+                    "messageID": payload.message_id.0,
+                    "info": payload.info.as_ref().map(|info| serde_json::json!({ "uuid": info.uuid })),
+                }),
+            )
+        })
+        .into()
+    };
+    let meta_updated = {
+        let store = store.clone();
+        EventMapping::<SessionMetaUpdatedEvent>::new(
+            "session_meta_updated",
+            Some(SESSION_UPDATED_INTERVAL),
+            move |payload| {
+                notification::<SessionMetaUpdatedEvent>(
+                    &store,
+                    "session.updated",
+                    payload.session_id.as_str(),
+                    serde_json::to_value(payload).ok()?,
+                )
+            },
+        )
+        .into()
+    };
+    vec![
+        restored,
+        closed,
+        message_created,
+        message_removed,
+        meta_updated,
+    ]
+}
+
 fn project_session_fact(event: &SessionFactEvent) -> Option<Notification> {
     let fact = &event.fact;
+    let mut payload = fact.payload.clone();
+    // 新建会话的事实只来自存储层写入；补上来源，客户端据此与恢复通知区分。
+    if fact.fact == "SessionCreated"
+        && let Some(fields) = payload.as_object_mut()
+    {
+        fields.insert("source".into(), serde_json::Value::String("create".into()));
+    }
     Some(Notification {
         event_type: session_fact_event_type(&fact.fact),
         scope: NotificationScope::Session {
@@ -1119,7 +1257,7 @@ fn project_session_fact(event: &SessionFactEvent) -> Option<Notification> {
             routing: fact.routing.clone(),
         },
         parent_session_id: fact.parent_session_id.clone(),
-        payload: fact.payload.clone(),
+        payload,
     })
 }
 
