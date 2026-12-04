@@ -1408,6 +1408,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "codeagent-plugin-tool-ask-user"
+version = "0.1.0"
+dependencies = [
+ "cordis-plugin-sdk",
+ "core-contracts",
+ "core-plugin-catalog",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "codeagent-plugin-tool-execution"
 version = "0.1.0"
 dependencies = [
@@ -1423,6 +1435,42 @@ dependencies = [
  "thiserror",
  "tokio",
  "tool-execution-contracts",
+]
+
+[[package]]
+name = "codeagent-plugin-tool-fs"
+version = "0.1.0"
+dependencies = [
+ "cordis-plugin-sdk",
+ "core-contracts",
+ "core-plugin-catalog",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
+name = "codeagent-plugin-tool-fs-search"
+version = "0.1.0"
+dependencies = [
+ "cordis-plugin-sdk",
+ "core-contracts",
+ "core-plugin-catalog",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
+name = "codeagent-plugin-tool-shell"
+version = "0.1.0"
+dependencies = [
+ "cordis-plugin-sdk",
+ "core-contracts",
+ "core-plugin-catalog",
+ "serde_json",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]

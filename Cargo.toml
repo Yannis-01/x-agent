@@ -64,6 +64,10 @@ members = [
     "crates/core/plugins/observability/observability-service",
     "crates/core/plugins/tools-and-extensions/extension-management",
     "crates/core/plugins/tools-and-extensions/tool-execution",
+    "crates/core/plugins/tools-and-extensions/tool-fs",
+    "crates/core/plugins/tools-and-extensions/tool-fs-search",
+    "crates/core/plugins/tools-and-extensions/tool-shell",
+    "crates/core/plugins/tools-and-extensions/tool-ask-user",
     "crates/core/bootstrap",
 ]
 
