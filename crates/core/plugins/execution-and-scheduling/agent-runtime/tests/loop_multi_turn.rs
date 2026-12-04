@@ -57,20 +57,24 @@ fn completed_tool() -> Chunk {
 
 #[tokio::test]
 async fn completed_tool_reaches_the_placeholder_without_submission() {
-    let model = TestModel(|_| {
-        Ok(prepared(|call| {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let seen = requests.clone();
+    let model = TestModel(move |_| {
+        let seen = seen.clone();
+        Ok(prepared(move |call| {
             assert_eq!(call.system[0].text, "system from context");
-            assert!(call.messages.iter().all(|message| {
-                match &message.content {
-                    MessageContent::Text(_) => true,
-                    MessageContent::Blocks(blocks) => blocks.iter().all(|block| {
-                        !matches!(
-                            block,
-                            ContentBlock::ToolUse { .. } | ContentBlock::ToolResult { .. }
-                        )
-                    }),
-                }
-            }));
+            // 记录每次请求里带内容块的消息；第 1 轮只有对话内容，之后带工具调用和结果。
+            let blocks = call
+                .messages
+                .iter()
+                .filter_map(|message| match &message.content {
+                    MessageContent::Blocks(blocks) => Some(blocks.as_slice()),
+                    MessageContent::Text(_) => None,
+                })
+                .flatten()
+                .cloned()
+                .collect::<Vec<_>>();
+            seen.lock().unwrap().push(blocks);
             stream::iter([completed_tool(), reply(vec![tool_block("a", "first")], 1)]).boxed()
         }))
     });
@@ -122,8 +126,51 @@ async fn completed_tool_reaches_the_placeholder_without_submission() {
     );
     assert_eq!(report.outcome, LoopOutcome::Completed);
     assert_eq!(report.usage.model_requests, 2);
-    assert_eq!(report.usage.tool_calls, 0);
+    assert_eq!(report.usage.tool_calls, 2);
     assert!(report.turns.iter().all(|turn| turn.finalize_complete));
+    // 第 1 轮的请求里没有工具交换；第 2 轮的请求带上了第 1 轮的工具调用及其结果。
+    let requests = requests.lock().unwrap();
+    assert!(requests[0].iter().all(|block| {
+        !matches!(
+            block,
+            ContentBlock::ToolUse { .. } | ContentBlock::ToolResult { .. }
+        )
+    }));
+    assert!(requests[1].iter().any(|block| matches!(
+        block,
+        ContentBlock::ToolResult {
+            tool_use_id,
+            content: Some(MessageContent::Text(text)),
+            ..
+        } if tool_use_id == "a" && text == "tool call return"
+    )));
+}
+
+/// 临时默认实现为每个工具调用生成结果，本轮数据保留工具调用与结果。
+#[tokio::test]
+async fn placeholder_tool_results_are_recorded_for_the_turn() {
+    let model = TestModel(|_| {
+        Ok(prepared(|_| {
+            stream::iter([completed_tool(), reply(vec![tool_block("a", "first")], 1)]).boxed()
+        }))
+    });
+    let (_runtime, plugin_ctx) = model_context(model).await;
+    let handle = LoopEngine::new()
+        .with_plugin_ctx(plugin_ctx)
+        .create(input())
+        .unwrap();
+    let report = handle.run().await;
+    assert_eq!(report.turns.len(), 1);
+    assert_eq!(report.usage.tool_calls, 1);
+    assert_eq!(report.turns[0].tools_submitted, 1);
+    assert_eq!(
+        report.turns[0]
+            .phases
+            .iter()
+            .find(|phase| phase.phase == Phase::ToolExecution)
+            .map(|phase| phase.result),
+        Some(PhaseResult::Completed)
+    );
 }
 
 #[tokio::test]

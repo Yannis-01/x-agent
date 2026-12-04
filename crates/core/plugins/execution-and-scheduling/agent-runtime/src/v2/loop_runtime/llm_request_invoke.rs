@@ -1,6 +1,8 @@
 use super::{LoopContext, LoopEngine};
 use crate::plugin::LlmRuntimeService;
-use agent_runtime_contracts::execution_and_scheduling::{LoopErrorReason, UsageSummary};
+use agent_runtime_contracts::execution_and_scheduling::{
+    LoopErrorReason, ToolResult, UsageSummary,
+};
 use cordis_plugin_sdk::ServiceLookupError;
 use core_contracts::{ErrorCategory, ModelFailureDetail};
 use futures_util::StreamExt;
@@ -111,11 +113,9 @@ async fn request_model(
 }
 
 impl LoopContext {
+    /// 把本轮的模型消息归档到后续请求的历史；有工具调用时，紧随其后归档工具结果消息。
     pub(super) fn remember_model_exchange(&mut self) {
-        let content = std::mem::take(&mut self.current_turn.model_content)
-            .into_iter()
-            .filter(|block| !matches!(block, ContentBlock::ToolUse { .. }))
-            .collect::<Vec<_>>();
+        let content = std::mem::take(&mut self.current_turn.model_content);
         if content.is_empty() {
             return;
         }
@@ -123,6 +123,41 @@ impl LoopContext {
             role: Role::Assistant,
             content: MessageContent::Blocks(content),
         });
+        // 工具调用和结果在本轮结算后仍会被续推监听器读取，这里只借用，不清空。
+        let results = self
+            .current_turn
+            .tool_calls
+            .iter()
+            .zip(self.payload.turn.tool_results.iter())
+            .map(|(call, result)| ContentBlock::ToolResult {
+                tool_use_id: match call {
+                    ContentBlock::ToolUse { id, .. } => id.clone(),
+                    _ => unreachable!("tool calls only contain ToolUse blocks"),
+                },
+                content: Some(MessageContent::Text(result_text(result))),
+                is_error: Some(matches!(result, ToolResult::Failed(_))),
+                cache_control: None,
+            })
+            .collect::<Vec<_>>();
+        if results.is_empty() {
+            return;
+        }
+        self.model_history.push(AdapterMessage {
+            role: Role::User,
+            content: MessageContent::Blocks(results),
+        });
+    }
+}
+
+/// 取出工具结果中可以交给模型的文字。
+fn result_text(result: &ToolResult) -> String {
+    match result {
+        ToolResult::Completed(text) | ToolResult::Failed(text) | ToolResult::Rejected(text) => {
+            text.clone()
+        }
+        ToolResult::Cancelled => "tool call cancelled".to_owned(),
+        ToolResult::Skipped => "tool call skipped".to_owned(),
+        ToolResult::OutcomeUnknown => "tool outcome unknown".to_owned(),
     }
 }
 

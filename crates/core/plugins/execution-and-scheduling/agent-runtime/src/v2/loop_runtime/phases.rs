@@ -162,7 +162,7 @@ impl LoopEngine {
         let result = if ctx.fatal || ctx.stopped() {
             PhaseResult::NotExecuted
         } else {
-            self.tool_execution(&ctx.current_turn.tool_calls).await;
+            self.tool_execution(ctx).await;
             PhaseResult::Completed
         };
 
