@@ -53,8 +53,8 @@
 [ "dev-dependencies" ]
 "serde_json" = "1"
 
-[ "dev-dependencies"."codeagent-plugin-tool-execution" ]
-"path" = "../../tools-and-extensions/tool-execution"
+[ "dev-dependencies"."codeagent-plugin-tool-runtime" ]
+"path" = "../../tools-and-extensions/tool-runtime"
 
 [ "dev-dependencies"."axum" ]
 "version" = "0.8"

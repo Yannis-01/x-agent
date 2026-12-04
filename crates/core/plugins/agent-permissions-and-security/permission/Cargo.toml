@@ -59,6 +59,15 @@ features = ["rt", "sync", "time", "macros"]
 
 [dev-dependencies]
 
+[ "dev-dependencies"."codeagent-plugin-tool-runtime" ]
+"path" = "../../tools-and-extensions/tool-runtime"
+
+[ "dev-dependencies"."codeagent-plugin-observability-service" ]
+"path" = "../../observability/observability-service"
+
+[ "dev-dependencies"."observability-service-contracts" ]
+"workspace" = true
+
 [ "dev-dependencies"."tokio" ]
 "version" = "1"
 features = ["rt", "macros", "time"]

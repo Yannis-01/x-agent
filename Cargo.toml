@@ -26,6 +26,7 @@ members = [
     "crates/core/contracts/debug-sessions-contracts",
     "crates/core/contracts/model-selection-contracts",
     "crates/core/contracts/subprocess-contracts",
+    "crates/core/contracts/shell-contracts",
     "crates/core/contracts/core-plugin-catalog",
     "crates/core/contracts/core-openapi",
     "crates/core/contracts/core-sdk",
@@ -54,7 +55,7 @@ members = [
     "crates/core/plugins/interfaces-and-services/http-server",
     "crates/core/plugins/interfaces-and-services/cli-flag-commands",
     "crates/core/plugins/interfaces-and-services/cli-serve-commands",
-    "crates/core/plugins/interfaces-and-services/cli-permission-commands",
+    "crates/core/plugins/interfaces-and-services/cli-plugin-commands",
     "crates/core/plugins/interfaces-and-services/sdk-integration",
     "crates/core/plugins/model-management/cac-llm",
     "crates/core/plugins/model-management/model-access",
@@ -63,7 +64,11 @@ members = [
     "crates/core/plugins/model-management/model-providers",
     "crates/core/plugins/observability/observability-service",
     "crates/core/plugins/tools-and-extensions/extension-management",
-    "crates/core/plugins/tools-and-extensions/tool-execution",
+    "crates/core/plugins/tools-and-extensions/tool-runtime",
+    "crates/core/plugins/tools-and-extensions/tool-fs",
+    "crates/core/plugins/tools-and-extensions/tool-fs-search",
+    "crates/core/plugins/tools-and-extensions/tool-shell",
+    "crates/core/plugins/tools-and-extensions/tool-ask-user",
     "crates/core/bootstrap",
 ]
 
@@ -96,5 +101,6 @@ extension-management-contracts = { path = "crates/core/contracts/extension-manag
 model-providers-contracts = { path = "crates/core/contracts/model-providers-contracts" }
 debug-sessions-contracts = { path = "crates/core/contracts/debug-sessions-contracts" }
 subprocess-contracts = { path = "crates/core/contracts/subprocess-contracts" }
+shell-contracts = { path = "crates/core/contracts/shell-contracts" }
 cordis-plugin-sdk = { git = "ssh://git@atomgit.com/rit-cac/CodeAgent-Cordis.git" }
 cordis-rs = { git = "ssh://git@atomgit.com/rit-cac/CodeAgent-Cordis.git" }

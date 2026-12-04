@@ -1,0 +1,63 @@
+
+[ "package" ]
+"name" = "codeagent-plugin-tool-runtime"
+"version" = "0.1.0"
+"edition" = "2024"
+"license" = "MIT"
+
+[ "package"."metadata" ]
+
+[ "package"."metadata"."codeagent" ]
+"domain" = "tools-and-extensions"
+"plugin_id" = "tool_runtime"
+"logical_plugins" = ["tool_runtime"]
+"source_components" = ["agent-plugins-tool"]
+
+[ "dependencies" ]
+
+[ "dependencies"."core-contracts" ]
+"workspace" = true
+
+[ "dependencies"."serde_json" ]
+"version" = "1"
+
+[ "dependencies"."serde" ]
+"version" = "1"
+
+[ "dependencies"."thiserror" ]
+"version" = "2"
+
+[ "dependencies"."cordis-plugin-sdk" ]
+"workspace" = true
+
+[ "dev-dependencies" ]
+
+[ "dev-dependencies"."tokio" ]
+"version" = "1"
+"features" = ["macros", "rt"]
+
+[ "dev-dependencies"."codeagent-plugin-observability-service" ]
+"path" = "../../observability/observability-service"
+
+[[ "example" ]]
+"name" = "codeagent_cordis_tutorial"
+"path" = "examples/cordis_tutorial.rs"
+
+[ "dependencies"."core-plugin-catalog" ]
+"path" = "../../../../../crates/core/contracts/core-plugin-catalog"
+
+[ "dependencies"."tool-execution-contracts" ]
+"workspace" = true
+
+[ "dependencies"."observability-service-contracts" ]
+"workspace" = true
+
+[ "dependencies"."agent-runtime-contracts" ]
+"workspace" = true
+
+[ "dependencies"."futures-util" ]
+"version" = "0.3"
+
+[ "dependencies"."tokio" ]
+"version" = "1"
+"features" = ["macros", "rt", "sync", "time"]
