@@ -3194,3 +3194,33 @@ async fn failed_writes_publish_no_message_events() {
     );
     assert_eq!(h.sink.events.lock().unwrap().len(), before);
 }
+
+/// 持久化中途失败：回退边界已落盘、重写的后缀失败。写入以错误结束，内存视图对齐磁盘，
+/// 但这次写入没有成功，不发布任何消息事件。
+#[tokio::test]
+async fn failed_edit_publishes_no_message_events() {
+    let h = harness();
+    let sid = create(&h, Some("s")).await.context.session_id;
+    for id in ["a", "b", "c", "d"] {
+        append(&h, &sid, id).await;
+    }
+    let before = h.sink.events.lock().unwrap().len();
+    h.backend.fail_append_after(2);
+    assert!(matches!(
+        h.session
+            .delete_message(
+                &sid,
+                MessageRange {
+                    start: MessageId("b".into()),
+                    end: MessageId("c".into()),
+                },
+                None,
+            )
+            .await,
+        Err(DeleteMessageError::Write(MessageWriteError::Transcript(_)))
+    ));
+    // 视图已对齐磁盘：编辑点之后被截断。即便如此也没有任何消息事件。
+    let view = h.session.get_session_messages(&sid, None).unwrap();
+    assert_eq!(ids_of(&view), ["a"]);
+    assert_eq!(h.sink.events.lock().unwrap().len(), before);
+}
