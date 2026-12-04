@@ -51,7 +51,7 @@ async fn prepared_turn_stream_keeps_pinned_budget_and_failed_usage() {
         model_id: "model".into(),
     };
     let adapter: Arc<dyn ModelAdapter> = Arc::new(TurnFixture);
-    let catalog = LlmRuntime::new(
+    let catalog = crate::model_catalog(
         model.clone(),
         vec![ModelProviderInfo {
             id: model.provider_id.clone(),
@@ -159,7 +159,7 @@ fn configured_fixture(
         capabilities,
         profile,
     });
-    let catalog = LlmRuntime::new(
+    let catalog = crate::model_catalog(
         model.clone(),
         vec![ModelProviderInfo {
             id: model.provider_id.clone(),

@@ -1,0 +1,332 @@
+//! W1: the final Write definition implements atomic creation and explicit
+//! version-checked overwrite. No model read-state, editing proof, history or
+//! direct OS I/O. Overwrite re-reads within this call; the model never supplies
+//! a version token.
+use crate::file_workflow::{FileControl, WriteOptions, expand, normalize, unc};
+use crate::kia_files::{KIA_FILE_DENY_MESSAGE, KiaFileInterceptor};
+use cordis_plugin_sdk::GenerationCancellation;
+use fs_contracts::*;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{path::Path, sync::Arc};
+use tool_execution_contracts::*;
+
+pub const WRITE_TOOL_NAME: &str = "Write";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Input {
+    file_path: String,
+    content: String,
+    #[serde(default)]
+    overwrite: bool,
+}
+fn invalid(detail: &str) -> ToolRuntimeError {
+    ToolRuntimeError::InvalidInput {
+        name: ToolName::new(WRITE_TOOL_NAME).expect("constant tool name"),
+        detail: detail.into(),
+    }
+}
+fn parse(value: &Value, options: &WriteOptions) -> Result<Input, ToolRuntimeError> {
+    let input: Input = serde_json::from_value(value.clone()).map_err(|_| {
+        invalid("expected file_path and content strings plus optional boolean overwrite only")
+    })?;
+    if input.file_path.is_empty() || input.file_path.contains('\0') {
+        return Err(invalid("file_path must be nonempty and NUL-free"));
+    }
+    if input.content.contains('\0') || input.content.len() > options.max_content_bytes {
+        return Err(invalid(
+            "content must be NUL-free text within the trusted byte limit",
+        ));
+    }
+    Ok(input)
+}
+pub(crate) fn rewrite(value: Value, options: &WriteOptions) -> Result<Value, ToolRuntimeError> {
+    let input = parse(&value, options)?;
+    let path = expand(&input.file_path, &options.main_cwd, options.home.as_deref())
+        .map_err(|_| invalid("path cannot be normalized as an absolute local path"))?;
+    let path = path
+        .to_str()
+        .ok_or_else(|| invalid("normalized path is not UTF-8"))?;
+    // Both branches emit UTF-8/LF. Conversion and the explicit overwrite
+    // flag are frozen before policy/approval, so the assessed value is the
+    // one actually published.
+    let content = input.content.replace("\r\n", "\n").replace('\r', "\n");
+    let mut effective = json!({"file_path":path,"content":content});
+    if input.overwrite {
+        effective["overwrite"] = json!(true);
+    }
+    Ok(effective)
+}
+fn validate_effective(value: &Value, options: &WriteOptions) -> Result<(), ToolRuntimeError> {
+    let input = parse(value, options)?;
+    let path = normalize(Path::new(&input.file_path))
+        .map_err(|_| invalid("effective file_path must be normalized and absolute"))?;
+    if path.to_str() != Some(input.file_path.as_str())
+        || input.content.contains('\r')
+        || value.get("overwrite").is_some_and(|v| *v != json!(true))
+    {
+        return Err(invalid(
+            "effective Write input must retain its normalized path, LF text and explicit overwrite",
+        ));
+    }
+    Ok(())
+}
+pub(crate) async fn preflight(
+    options: &WriteOptions,
+    kia: &Arc<dyn KiaFileInterceptor>,
+    owner: GenerationCancellation,
+    input: Arc<ToolPolicyInput>,
+) -> Result<PreToolDecision, ToolRuntimeError> {
+    let args = parse(input.effective_arguments(), options)?;
+    let path = Path::new(&args.file_path);
+    let control = FileControl::new(
+        input.origin().clone(),
+        input.cancellation().clone(),
+        owner,
+        options.cancellation_poll,
+    );
+    if !control.kia(kia, &options.main_cwd, path).await? {
+        return Ok(PreToolDecision::Deny {
+            reason: KIA_FILE_DENY_MESSAGE.into(),
+        });
+    }
+    if !options.grants.allows(path) {
+        return Ok(PreToolDecision::Deny {
+            reason: "Write path is outside explicit write grants or is denied".into(),
+        });
+    }
+    if unc(path) {
+        return Ok(PreToolDecision::Ask {
+            reason: "Write requires approval for this explicitly granted network path".into(),
+        });
+    }
+    Ok(PreToolDecision::Allow)
+}
+pub(crate) fn definition(
+    options: Arc<WriteOptions>,
+    fs: Arc<FileSystemService>,
+    kia: Arc<dyn KiaFileInterceptor>,
+    owner: GenerationCancellation,
+    capabilities: Vec<ToolCapability>,
+    rewrite: ToolInputRewriteRegistration,
+    policy: ToolPolicyId,
+) -> Result<ToolDefinition, ToolRuntimeError> {
+    let (guard_options, guard_kia, guard_owner) = (options.clone(), kia.clone(), owner.clone());
+    let validate_options = options.clone();
+    Ok(ToolDefinition::new(
+        ToolName::new(WRITE_TOOL_NAME)?,
+        "Write a UTF-8 file from file_path and content. Relative paths use the trusted working directory; new text uses LF. By default this assembly atomically creates absent targets and rejects existing files. With overwrite=true it re-reads the existing file and replaces it only if the version is unchanged at publication; a concurrent change is rejected. The result is a bounded diff and grants no editing baseline.",
+        json!({"type":"object","additionalProperties":false,"required":["file_path","content"],"properties":{
+            "file_path":{"type":"string","minLength":1},"content":{"type":"string"},
+            "overwrite":{"type":"boolean"}}}),
+        capabilities,
+        None, // Mutating calls remain Exclusive; no readonly/parallel assertion.
+        Arc::new(move |execution| {
+            let (options, fs, kia, owner) = (options.clone(), fs.clone(), kia.clone(), owner.clone());
+            Box::pin(async move { execute(&options, &fs, &kia, owner, execution).await })
+        }),
+        Arc::new(describe),
+    )?.with_required_rewrites(vec![rewrite]).with_required_before(vec![policy])
+        .with_effect(ToolEffect::Mutating)
+        .with_subject_path(Arc::new(|value| {
+            value
+                .get("file_path")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        }))
+        .with_validate_input(Arc::new(move |value| validate_effective(value, &validate_options)))
+        .with_guard(Arc::new(move |input| {
+            let (options, kia, owner) = (guard_options.clone(), guard_kia.clone(), guard_owner.clone());
+            Box::pin(async move {
+                // The mandatory before already declared any network Ask. This
+                // post-approval guard can only restrict that same frozen call.
+                Ok(match preflight(&options, &kia, owner, input).await? {
+                    PreToolDecision::Deny { reason } => ToolGuardDecision::Deny { reason },
+                    PreToolDecision::Allow | PreToolDecision::Ask { .. } => ToolGuardDecision::Allow,
+                })
+            })
+        })))
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Diff {
+    path: String,
+    before: String,
+    after: String,
+    create: bool,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Output {
+    diff: Option<Diff>,
+    committed: bool,
+    created: bool,
+    version_known: bool,
+    truncated: bool,
+    error: Option<String>,
+}
+fn raw(output: Output) -> Result<ToolBodyOutput, ToolRuntimeError> {
+    serde_json::to_value(output)
+        .map(|value| ToolBodyOutput::Produced(ToolRawOutput::new(value)))
+        .map_err(|_| ToolRuntimeError::Execution {
+            detail: "Write output serialization failed".into(),
+        })
+}
+fn known(message: &str) -> Result<ToolBodyOutput, ToolRuntimeError> {
+    raw(Output {
+        diff: None,
+        committed: false,
+        created: false,
+        version_known: false,
+        truncated: false,
+        error: Some(message.into()),
+    })
+}
+fn denied() -> ToolBodyOutput {
+    ToolBodyOutput::Denied {
+        reason: "Write target is denied by file preflight".into(),
+        code: Some("file_access_denied".into()),
+    }
+}
+async fn execute(
+    options: &WriteOptions,
+    fs: &FileSystemService,
+    kia: &Arc<dyn KiaFileInterceptor>,
+    owner: GenerationCancellation,
+    execution: ToolExecution,
+) -> Result<ToolBodyOutput, ToolRuntimeError> {
+    let input = parse(execution.prepared().effective_arguments(), options)?;
+    let path = Path::new(&input.file_path);
+    let request = execution.prepared().context().request();
+    let control = FileControl::new(
+        ToolCallOrigin::from_context(request),
+        ToolCancellationView::new(request.cancellation_token.clone()),
+        owner,
+        options.cancellation_poll,
+    );
+    // KIA and logical permission still precede even resolve/stat. No existence
+    // check grants overwrite rights, and a pass never authorizes the target.
+    if !control.kia(kia, &options.main_cwd, path).await? || !options.grants.allows(path) {
+        return Ok(denied());
+    }
+    let target = match control
+        .run(fs.resolve(path, None, control.signal()))
+        .await?
+    {
+        Ok(target) => target,
+        Err(error) => return fs_error(error),
+    };
+    let physical = normalize(target.key().as_path()).map_err(|_| ToolRuntimeError::Unavailable)?;
+    if !control.kia(kia, &options.main_cwd, &physical).await?
+        || !options.grants.allows(&physical)
+        || (unc(&physical) && !unc(path))
+    {
+        return Ok(denied());
+    }
+    // Overwrite reads the current text and version within this same call and
+    // publishes with ReplaceIfVersion. The provider re-checks under its own
+    // lock; an intervening change is StaleVersion, never a silent merge.
+    let previous = if input.overwrite {
+        match control.run(fs.read_text(&target, control.signal())).await? {
+            Ok(read) => Some(read),
+            Err(error) => return fs_error(error),
+        }
+    } else {
+        None
+    };
+    let intent = match &previous {
+        Some(read) => FsWriteIntent::ReplaceIfVersion {
+            version: read.version.clone(),
+        },
+        None => FsWriteIntent::CreateIfAbsent,
+    };
+    let outcome = match control
+        .settle_write(fs.write_text(&target, &input.content, intent, control.signal()))
+        .await?
+    {
+        Ok(outcome) => outcome,
+        Err(error) => return fs_error(error),
+    };
+    let expected = if input.overwrite {
+        FsWriteOperation::Update
+    } else {
+        FsWriteOperation::Create
+    };
+    if outcome.operation != expected {
+        return Err(ToolRuntimeError::Execution {
+            detail: "filesystem returned an unexpected mutation receipt".into(),
+        });
+    }
+    let cut = |s: &str| {
+        let mut end = s.len().min(options.max_preview_bytes);
+        while !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        (s[..end].to_owned(), end < s.len())
+    };
+    let (before, before_truncated) = match &previous {
+        Some(read) => cut(&read.text),
+        None => (String::new(), false),
+    };
+    let (after, after_truncated) = cut(&input.content);
+    raw(Output {
+        diff: Some(Diff {
+            path: input.file_path,
+            before,
+            after,
+            create: !input.overwrite,
+        }),
+        committed: true,
+        created: !input.overwrite,
+        version_known: outcome.version.is_some(),
+        truncated: before_truncated || after_truncated,
+        error: None,
+    })
+}
+fn fs_error(error: FsError) -> Result<ToolBodyOutput, ToolRuntimeError> {
+    match error.code {
+        FsErrorCode::Aborted => Err(ToolRuntimeError::Cancelled),
+        FsErrorCode::Unavailable => Err(ToolRuntimeError::Unavailable),
+        FsErrorCode::IoError => Err(ToolRuntimeError::Execution {
+            detail: "Write filesystem operation did not complete with a known result".into(),
+        }),
+        FsErrorCode::AlreadyExists => known(
+            "File already exists; set overwrite=true to replace it after an in-call version check",
+        ),
+        FsErrorCode::NotRegularFile => known("Write requires an absent regular-file target"),
+        FsErrorCode::NotFound => known("The write target could not be resolved"),
+        FsErrorCode::NotText => known("Write requires supported UTF-8 text"),
+        FsErrorCode::TooLarge => known("Write content exceeds the provider text limit"),
+        FsErrorCode::PermissionDenied => known("Host permissions denied the write"),
+        FsErrorCode::StaleVersion => {
+            known("Write target identity changed; the creation was refused")
+        }
+    }
+}
+fn describe(raw: &ToolRawOutput) -> Result<ToolResult, ToolRuntimeError> {
+    let output: Output =
+        serde_json::from_value(raw.value().clone()).map_err(|_| ToolRuntimeError::Execution {
+            detail: "Write descriptor received invalid raw output".into(),
+        })?;
+    let content = match (&output.error, &output.diff) {
+        (Some(error), _) => error.clone(),
+        (None, Some(diff)) => format!("Created {}\n{}", diff.path, diff.after),
+        _ => {
+            return Err(ToolRuntimeError::Execution {
+                detail: "Write descriptor received no result".into(),
+            });
+        }
+    };
+    Ok(ToolResult {
+        content,
+        structured: Some(serde_json::to_value(&output).map_err(|_| {
+            ToolRuntimeError::Execution {
+                detail: "Write descriptor serialization failed".into(),
+            }
+        })?),
+        truncated: output.truncated,
+        is_error: output.error.is_some(),
+    })
+}

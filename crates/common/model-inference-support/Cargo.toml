@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+cordis-plugin-sdk = { workspace = true }
 core-contracts = { workspace = true }
 model-access-contracts = { workspace = true }
 tool-execution-contracts = { workspace = true }

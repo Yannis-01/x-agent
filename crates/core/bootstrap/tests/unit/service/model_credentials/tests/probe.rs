@@ -28,8 +28,10 @@ async fn credential_preview_has_no_raw_model_probe_fallback() {
         .spawn(PreparedPlugin::prepare(LoopbackModelPlugin, provider).unwrap())
         .await
         .unwrap();
-    let live = context.lookup_service::<LoopbackModelService>().unwrap();
-    credentials.bind_probe(live.probe_handle()).unwrap();
+    let live = context.get::<LoopbackModelService>().unwrap();
+    credentials
+        .bind_probe(live.call(|service, _| service.probe_handle()).unwrap())
+        .unwrap();
     fiber.dispose().await.unwrap();
 
     assert!(matches!(
@@ -57,9 +59,10 @@ async fn model_rotation_rejects_old_pending_ticket_and_replays_committed_receipt
         .await
         .unwrap();
     let probe = context
-        .lookup_service::<LoopbackModelService>()
+        .get::<LoopbackModelService>()
         .unwrap()
-        .probe_handle();
+        .call(|service, _| service.probe_handle())
+        .unwrap();
     credentials.bind_probe(probe.clone()).unwrap();
     let command = |id: &str, expected_version| http::Command {
         request_id: id.into(),
@@ -85,9 +88,10 @@ async fn model_rotation_rejects_old_pending_ticket_and_replays_committed_receipt
     credentials
         .bind_probe(
             context
-                .lookup_service::<LoopbackModelService>()
+                .get::<LoopbackModelService>()
                 .unwrap()
-                .probe_handle(),
+                .call(|service, _| service.probe_handle())
+                .unwrap(),
         )
         .unwrap();
     assert!(matches!(

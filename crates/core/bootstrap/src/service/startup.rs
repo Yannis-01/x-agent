@@ -25,18 +25,22 @@ use codeagent_plugin_configuration_and_feature_flags::{
     settings::{SettingsEngine, SettingsPaths},
 };
 use codeagent_plugin_extension_management::TrustedKeyRing;
+use codeagent_plugin_sdk_integration::plugin::sdk_http_adapter::{
+    SdkHttpAdapterPlugin, conversions,
+};
 use codeagent_plugin_sdk_integration::sse_event_bus::{
     ErasedMapping, EventBusOptions, EventMapping, Notification, NotificationScope,
     SseEventBusConfig, SseEventBusPlugin,
 };
-use codeagent_plugin_session_management::storage::{SqliteStore, StorageError, set_fact_emitter};
+use codeagent_plugin_session_management::storage::{SqliteStore, StorageError};
 use configuration_and_feature_flags_contracts::{
     config::PlatformLoginMode,
     services::{SettingsProvider, feature_flags::FeatureFlagProvider},
 };
 use cordis_rs::{FiberState, Service};
 use core_contracts::PluginId;
-use sdk_integration_contracts::services::sse_event::{SessionFactEvent, SseEventBusService};
+use codeagent_plugin_sdk_integration::sse_event_bus::SseEventBusService;
+use sdk_integration_contracts::services::sse_event::SessionFactEvent;
 use std::{io, net::SocketAddr, path::Path, sync::Arc, time::Duration};
 
 mod storage;
@@ -334,6 +338,16 @@ impl LocalService {
         // 先完成 Cordis 装配。后续任一步失败时，使用同一个 Runtime 逆序退役已挂载插件。
         let init = async {
             let http = runtime.mount_service::<_, core_runtime_services::http_server::HttpServerService>(http_plugin, ()).await?;
+            runtime
+                .mount_handle(
+                    PluginId::from(SdkHttpAdapterPlugin::NAME),
+                    SdkHttpAdapterPlugin,
+                    conversions::routes(),
+                )
+                .await?
+                .ready()
+                .await
+                .map_err(io::Error::other)?;
             let store = if recovered {
                 store
             } else {
@@ -437,7 +451,7 @@ impl LocalService {
             state.auth_token = Some(bearer);
             if maintenance {
                 // 只读恢复保留存储与诊断入口，业务插件退出。
-                runtime_plugins::retire(&mut runtime).await?;
+                runtime_plugins::retire(&mut runtime, &mut state).await?;
                 state.disable_policy();
             } else {
                 let paths = SettingsPaths::from_env().map_err(io::Error::other)?;
@@ -528,6 +542,7 @@ impl LocalService {
                         return Err(error);
                     }
                 };
+                let subprocess_host = state.subprocess_host.clone();
                 let service = Self {
                     state,
                     snapshot_wake,
@@ -536,6 +551,7 @@ impl LocalService {
                     instance_lock,
                     platform_login: None,
                     runtime,
+                    subprocess_host,
                     sdk_ready: false,
                     resident_sdk: false,
                     transport,
@@ -715,7 +731,7 @@ impl LocalService {
                 if let Some(login) = service.platform_login.take() {
                     login.close().await?;
                 }
-                runtime_plugins::retire(&mut service.runtime).await?;
+                runtime_plugins::retire(&mut service.runtime, &mut service.state).await?;
                 critical_services::retire_execution_services(
                     &mut service.runtime,
                     &mut service.state,
@@ -900,30 +916,33 @@ impl LocalService {
 }
 
 /// 装配纯实时通知总线：声明会话事实映射并接线事实发射器。
-async fn mount_sse_event_bus(
+pub async fn mount_sse_event_bus(
     runtime: &mut BuiltinRuntime,
     store: &SqliteStore,
 ) -> io::Result<Arc<SseEventBusService>> {
+    let mut mappings = vec![session_fact_mapping()];
+    mappings.extend(permission_event_mappings(Arc::new(store.clone())));
+    let service = runtime
+        .mount_service::<_, SseEventBusService>(
+            SseEventBusPlugin,
+            SseEventBusConfig {
+                mappings,
+                options: EventBusOptions::default(),
+                source: Some(Arc::new(store.clone())),
+            },
+        )
+        .await?;
     // 会话事实发射器：存储事务提交成功后经 Cordis 上下文 emit 领域事件，
     // 总线映射监听并翻译为通知；业务插件零 SSE 知识。
     let context = runtime.context();
-    set_fact_emitter(Arc::new(move |fact| {
+    store.set_fact_emitter(Arc::new(move |fact| {
         if let Err(error) =
             context.emit::<SessionFactEvent>(SessionFactEvent { fact: fact.clone() })
         {
             tracing::warn!(target: "codeagent_sse_event_bus", %error, "session_fact_emit_failed");
         }
     }));
-    runtime
-        .mount_service::<_, SseEventBusService>(
-            SseEventBusPlugin,
-            SseEventBusConfig {
-                mappings: vec![session_fact_mapping()],
-                options: EventBusOptions::default(),
-                source: Some(Arc::new(store.clone())),
-            },
-        )
-        .await
+    Ok(service)
 }
 
 /// 会话事实映射：事实词表 → 通知类型翻译，词汇治理收口在此。
@@ -942,6 +961,72 @@ fn session_fact_event_type(fact: &str) -> &'static str {
         "TurnFailed" | "TurnFailedAfterReconciliation" => "task.failed",
         _ => "session.event",
     }
+}
+
+/// 审批插件在 Cordis 事件总线上广播的三个权限通知：转入事件通道，推送给客户端。
+/// 实例级事件流按会话的所有者和目录过滤，所以这里按负载里的会话 ID 查出这两项；
+/// 查不到会话时按全局通知发布，只进入全局事件流。
+fn permission_event_mappings(store: Arc<SqliteStore>) -> Vec<ErasedMapping> {
+    use codeagent_plugin_permission::contracts::services::permission::events::{
+        PermissionAsked, PermissionReplied, PermissionTimeout,
+    };
+    fn notification<E>(
+        event_type: &'static str,
+        store: &SqliteStore,
+        session_id: String,
+        payload: serde_json::Value,
+    ) -> Option<Notification>
+    where
+        E: cordis_rs::Event<Output = ()>,
+    {
+        let scope = match store.session_routing(&session_id) {
+            Ok(Some(routing)) => NotificationScope::Session { session_id, routing },
+            _ => NotificationScope::Global,
+        };
+        Some(Notification {
+            event_type,
+            scope,
+            parent_session_id: None,
+            payload,
+        })
+    }
+    let asked = {
+        let store = store.clone();
+        EventMapping::<PermissionAsked>::new("permission_asked", None, move |properties| {
+            notification::<PermissionAsked>(
+                "permission.asked",
+                &store,
+                properties.session_id.clone(),
+                serde_json::to_value(properties).ok()?,
+            )
+        })
+        .into()
+    };
+    let replied = {
+        let store = store.clone();
+        EventMapping::<PermissionReplied>::new("permission_replied", None, move |properties| {
+            notification::<PermissionReplied>(
+                "permission.replied",
+                &store,
+                properties.session_id.clone(),
+                serde_json::to_value(properties).ok()?,
+            )
+        })
+        .into()
+    };
+    let timeout = {
+        let store = store.clone();
+        EventMapping::<PermissionTimeout>::new("permission_timeout", None, move |properties| {
+            notification::<PermissionTimeout>(
+                "permission.timeout",
+                &store,
+                properties.session_id.clone(),
+                serde_json::to_value(properties).ok()?,
+            )
+        })
+        .into()
+    };
+    vec![asked, replied, timeout]
 }
 
 fn project_session_fact(event: &SessionFactEvent) -> Option<Notification> {

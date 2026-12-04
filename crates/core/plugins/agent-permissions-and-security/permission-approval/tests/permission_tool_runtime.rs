@@ -7,7 +7,7 @@ use codeagent_plugin_permission_approval::contracts::permission_approval::{
 };
 use codeagent_plugin_permission_approval::contracts::services::permission_approval::PermissionApprovalService;
 use codeagent_plugin_permission_approval::{ApprovalConfig, PermissionApprovalPlugin};
-use codeagent_plugin_tool_execution::{
+use codeagent_plugin_tool_runtime::{
     ToolRuntimeHost, ToolRuntimeLimits, ToolRuntimeProviderPlugin,
 };
 use cordis_plugin_sdk::{PreparedPlugin, Runtime, ServiceVisibility, sdk::PropertyContextExt};

@@ -9,6 +9,7 @@ mod hooks;
 mod io;
 mod snapshot;
 pub mod storage;
+mod validation;
 mod watch;
 mod workspace;
 
@@ -22,6 +23,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Instant;
 use tokio::sync::{Mutex as AsyncMutex, OnceCell, mpsc};
+pub use validation::validate_registered_fields;
 pub use workspace::SettingsPaths;
 use workspace::{FileLayer, Input, Workspace};
 

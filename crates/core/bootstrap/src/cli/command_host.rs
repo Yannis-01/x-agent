@@ -16,34 +16,22 @@ use cmdline_host::{CmdlineHostConfig, CmdlineHostPlugin};
 use codeagent_plugin_cli_flag_commands::{
     FlagCommandGroupPlugin, FlagGroupConfig, PLUGIN_ID, PUBLIC_COMMAND_IDS,
 };
-use codeagent_plugin_cli_permission_commands::{
-    Behavior, ModeInfo, PLUGIN_ID as PERMISSION_PLUGIN_ID, PermissionBackend,
-    PermissionCommandGroupPlugin, PermissionHostPlugin, PermissionReply, PermissionRequest,
-    PermissionRun, PermissionService, RuleItem, RuleOrigin,
+use codeagent_plugin_cli_headless_commands::{
+    HeadlessBackend, HeadlessCommandGroupPlugin, HeadlessHostPlugin, HeadlessRequest, HeadlessRun,
+    HeadlessService, PLUGIN_ID as HEADLESS_PLUGIN_ID,
+};
+use codeagent_plugin_cli_plugin_commands::{
+    PLUGIN_ID as PLUGIN_COMMANDS_PLUGIN_ID, PackageCheck, PluginCheckBackend,
+    PluginCheckHostPlugin, PluginCheckRun, PluginCheckService,
+    PluginCommandGroupPlugin as PluginCommands,
 };
 use codeagent_plugin_cli_serve_commands::{
     PLUGIN_ID as SERVE_PLUGIN_ID, ServeCommandGroupPlugin, ServerLaunch, ServerLaunchBackend,
     ServerLaunchPlugin, ServerLaunchService, ServerRun,
 };
-use codeagent_plugin_configuration_and_feature_flags::{
-    SettingsPlugin,
-    settings::{SettingsEngine, SettingsPaths},
+use codeagent_plugin_extension_management::{
+    HostCompatibility, PluginManagerPlugin, PluginManagerService,
 };
-use codeagent_plugin_permission::{
-    PermissionConfig, PermissionEvaluatePlugin,
-    contracts::{
-        permission::{ListAvailablePermissionModes, ListAvailablePermissionModesQuery},
-        permission_rules::{
-            AddPermissionRuleRequest, DeletePermissionRuleRequest, EditPermissionRules,
-            ListPermissionRulesQuery, PermissionRuleSource, PermissionRuleValue, RuleBehavior,
-        },
-        services::{
-            permission::ListAvailablePermissionModesService,
-            permission_rules::EditPermissionRulesService,
-        },
-    },
-};
-use configuration_and_feature_flags_contracts::services::SettingsProvider;
 use cordis_rs::FiberState;
 use core_contracts::PluginId;
 
@@ -155,34 +143,38 @@ async fn assemble(
     if runtime.settled_state(&serve).await? != Some(FiberState::Active) {
         return Err(io::Error::other("CLI serve command group did not activate"));
     }
-    // 权限命令读写配置文件：先挂配置插件，权限插件才会发布规则增删查服务。
-    let settings = SettingsPaths::from_env().map_err(io::Error::other)?;
+    // 插件命令只做适配：校验由插件管理模块的服务完成。
     runtime
-        .mount_service::<_, SettingsProvider>(
-            SettingsPlugin,
-            Arc::new(SettingsEngine::new(settings)),
-        )
-        .await?;
-    runtime
-        .mount_service::<_, EditPermissionRulesService>(
-            PermissionEvaluatePlugin,
-            PermissionConfig::default(),
-        )
+        .mount_service::<_, PluginManagerService>(PluginManagerPlugin, HostCompatibility::default())
         .await?;
     let context = runtime.context();
     runtime
-        .mount_service::<_, PermissionService>(
-            PermissionHostPlugin,
-            Arc::new(PermissionCommands(context)) as Arc<dyn PermissionBackend>,
+        .mount_service::<_, PluginCheckService>(
+            PluginCheckHostPlugin,
+            Arc::new(PackageVerifier(context)) as Arc<dyn PluginCheckBackend>,
         )
         .await?;
-    let permission = PluginId::from(PERMISSION_PLUGIN_ID);
-    runtime
-        .mount(permission.clone(), PermissionCommandGroupPlugin, ())
-        .await?;
-    if runtime.settled_state(&permission).await? != Some(FiberState::Active) {
+    let plugin = PluginId::from(PLUGIN_COMMANDS_PLUGIN_ID);
+    runtime.mount(plugin.clone(), PluginCommands, ()).await?;
+    if runtime.settled_state(&plugin).await? != Some(FiberState::Active) {
         return Err(io::Error::other(
-            "CLI permission command group did not activate",
+            "CLI plugin command group did not activate",
+        ));
+    }
+    let context = runtime.context();
+    runtime
+        .mount_service::<_, HeadlessService>(
+            HeadlessHostPlugin,
+            Arc::new(HeadlessRunner) as Arc<dyn HeadlessBackend>,
+        )
+        .await?;
+    let headless = PluginId::from(HEADLESS_PLUGIN_ID);
+    runtime
+        .mount(headless.clone(), HeadlessCommandGroupPlugin, ())
+        .await?;
+    if runtime.settled_state(&headless).await? != Some(FiberState::Active) {
+        return Err(io::Error::other(
+            "CLI headless command group did not activate",
         ));
     }
     let id = PluginId::from(PLUGIN_ID);
@@ -214,170 +206,65 @@ impl ServerLaunchBackend for Launcher {
             // 与旧 `serve` 入口相同：启动新服务，并在监听后写出就绪行。
             draining.store(true, Ordering::SeqCst);
             // 命令框架入口不装配特性开关提供者，与 main_with_commands 的行为一致。
-            let served =
-                with_extension(extension, super::run_service(options, true, false, None)).await;
+            let served = with_extension(
+                extension,
+                super::run_service(options, true, false, None, None),
+            )
+            .await;
             draining.store(false, Ordering::SeqCst);
             served
         })
     }
 }
 
-/// Answers the `permission` commands through the services the permission plugin publishes.
-struct PermissionCommands(cordis_rs::Context);
+/// Verifies packages through the plugin manager service and the trusted launch keys.
+struct PackageVerifier(cordis_rs::Context);
 
-impl PermissionBackend for PermissionCommands {
-    fn execute(&self, request: PermissionRequest) -> PermissionRun {
+impl PluginCheckBackend for PackageVerifier {
+    fn verify(&self, package: Vec<u8>) -> PluginCheckRun {
         let context = self.0.clone();
         Box::pin(async move {
-            match request {
-                PermissionRequest::Modes {
-                    session_id,
-                    directory,
-                } => {
-                    let modes = context
-                        .get::<ListAvailablePermissionModesService>()
-                        .map_err(io::Error::other)?
-                        .call_async(|service, _| async move {
-                            service
-                                .list_available_permission_modes(
-                                    ListAvailablePermissionModesQuery {
-                                        session_id,
-                                        directory,
-                                        workspace: None,
-                                    },
-                                )
-                                .await
-                        })
-                        .await
-                        .map_err(io::Error::other)?
-                        .map_err(permission_error)?;
-                    Ok(PermissionReply::Modes {
-                        modes: modes
-                            .modes
-                            .into_iter()
-                            .map(|mode| ModeInfo {
-                                mode: mode.mode,
-                                label: mode.label,
-                            })
-                            .collect(),
-                    })
-                }
-                PermissionRequest::Rules {
-                    directory,
-                    behavior,
-                } => {
-                    let items = context
-                        .get::<EditPermissionRulesService>()
-                        .map_err(io::Error::other)?
-                        .call_async(|service, _| async move {
-                            service
-                                .list_permission_rules(ListPermissionRulesQuery {
-                                    behavior: behavior.map(rule_behavior),
-                                    directory,
-                                    workspace: None,
-                                })
-                                .await
-                        })
-                        .await
-                        .map_err(io::Error::other)?
-                        .map_err(permission_error)?;
-                    Ok(PermissionReply::Rules {
-                        rules: items.iter().map(rule_item).collect(),
-                    })
-                }
-                PermissionRequest::AddRule {
-                    origin,
-                    rule,
-                    directory,
-                } => {
-                    let receipt = context
-                        .get::<EditPermissionRulesService>()
-                        .map_err(io::Error::other)?
-                        .call_async(|service, _| async move {
-                            service
-                                .add_permission_rule(AddPermissionRuleRequest {
-                                    source: rule_source(origin),
-                                    behavior: rule_behavior(rule.behavior),
-                                    rule_value: PermissionRuleValue {
-                                        tool_name: rule.tool.clone(),
-                                        rule_content: rule.content.clone(),
-                                    },
-                                    directory,
-                                    workspace: None,
-                                })
-                                .await
-                        })
-                        .await
-                        .map_err(io::Error::other)?
-                        .map_err(permission_error)?;
-                    Ok(PermissionReply::Added {
-                        rule: rule_item(&receipt.rule),
-                    })
-                }
-                PermissionRequest::DeleteRule {
-                    origin,
-                    rule,
-                    directory,
-                } => {
-                    let raw_rule = rule.raw();
-                    let requested_rule = raw_rule.clone();
-                    context
-                        .get::<EditPermissionRulesService>()
-                        .map_err(io::Error::other)?
-                        .call_async(|service, _| async move {
-                            service
-                                .delete_permission_rule(DeletePermissionRuleRequest {
-                                    source: rule_source(origin),
-                                    behavior: rule_behavior(rule.behavior),
-                                    raw_rule_string: requested_rule,
-                                    directory,
-                                    workspace: None,
-                                })
-                                .await
-                        })
-                        .await
-                        .map_err(io::Error::other)?
-                        .map_err(permission_error)?;
-                    Ok(PermissionReply::Deleted { raw_rule })
-                }
-            }
+            let trust = super::plugin_trust::build_keys()
+                .map_err(|error| io::Error::other(error.to_string()))?;
+            let verified = context
+                .get::<PluginManagerService>()
+                .map_err(io::Error::other)?
+                .call(|service, _| service.verify_package(&package, &trust))
+                .map_err(|error| io::Error::other(error.to_string()))?
+                .map_err(|error| io::Error::other(error.to_string()))?;
+            Ok(PackageCheck {
+                plugin_id: verified.plugin().manifest.plugin_id.clone(),
+                plugin_version: verified.plugin().manifest.plugin_version.clone(),
+                publisher_id: verified.plugin().manifest.publisher_id.clone(),
+                runtime_kind: format!("{:?}", verified.plugin().manifest.runtime_kind)
+                    .to_lowercase(),
+                package_sha256: verified.package_sha256().to_owned(),
+            })
         })
     }
 }
+/// Runs one prompt on the service assembled the same way as the server start.
+struct HeadlessRunner;
 
-fn rule_behavior(behavior: Behavior) -> RuleBehavior {
-    match behavior {
-        Behavior::Allow => RuleBehavior::Allow,
-        Behavior::Deny => RuleBehavior::Deny,
-        Behavior::Ask => RuleBehavior::Ask,
+impl HeadlessBackend for HeadlessRunner {
+    fn run(&self, request: HeadlessRequest) -> HeadlessRun {
+        Box::pin(async move {
+            let data_dir = super::resident_data_dir::default_data_dir()?;
+            let launch = ServerLaunch::new(data_dir, Some("127.0.0.1"), Some("0"), None, None)
+                .map_err(|error| io::Error::other(error.to_string()))?;
+            let options = sdk_serve::launch_options(launch)?;
+            let (done, finished) = tokio::sync::oneshot::channel();
+            super::run_service(
+                options,
+                false,
+                false,
+                None,
+                Some(super::headless::Hook { request, done }),
+            )
+            .await?;
+            finished
+                .await
+                .map_err(|_| io::Error::other("the service stopped before the run finished"))?
+        })
     }
-}
-
-fn rule_source(origin: RuleOrigin) -> PermissionRuleSource {
-    match origin {
-        RuleOrigin::User => PermissionRuleSource::UserSettings,
-        RuleOrigin::Project => PermissionRuleSource::ProjectSettings,
-        RuleOrigin::Local => PermissionRuleSource::LocalSettings,
-    }
-}
-
-fn rule_item(
-    item: &codeagent_plugin_permission::contracts::permission_rules::PermissionRuleItem,
-) -> RuleItem {
-    RuleItem {
-        source: item.source.clone(),
-        behavior: match item.rule_behavior {
-            RuleBehavior::Allow => Behavior::Allow,
-            RuleBehavior::Deny => Behavior::Deny,
-            RuleBehavior::Ask => Behavior::Ask,
-        },
-        raw_rule: item.raw_rule_string.clone(),
-        editable: item.editable,
-    }
-}
-
-fn permission_error(
-    error: codeagent_plugin_permission::contracts::permission::PermissionError,
-) -> io::Error {
-    io::Error::other(error.to_string())
 }

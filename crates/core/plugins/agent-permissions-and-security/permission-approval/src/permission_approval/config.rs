@@ -56,6 +56,19 @@ impl Default for ApprovalLimits {
         }
     }
 }
+/// 配置里的默认审批超时。审批插件在配置变更时更新它；未配置或表示永不超时时为 None。
+pub type SettingsTimeout = Arc<std::sync::RwLock<Option<Duration>>>;
+
+/// 创建一个尚未从配置读取过超时的共享值。
+pub fn settings_timeout() -> SettingsTimeout {
+    Arc::new(std::sync::RwLock::new(None))
+}
+
+/// 读取配置里的默认超时；锁不可用时按未配置处理。
+pub(crate) fn configured_timeout(cell: &SettingsTimeout) -> Option<Duration> {
+    cell.read().ok().and_then(|value| *value)
+}
+
 /// Convert durations without truncation or silent wraparound.
 pub(crate) fn millis(duration: Duration) -> Result<u64, ApprovalError> {
     if duration.is_zero() {

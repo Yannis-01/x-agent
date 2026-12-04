@@ -43,15 +43,26 @@ async fn the_same_service_slot_accepts_a_replacement_without_reopening_old_handl
         .spawn(PreparedPlugin::prepare(EventReadPlugin, Arc::new(Reader(7))).unwrap())
         .await
         .unwrap();
-    let old = ctx.lookup_service::<EventReadService>().unwrap();
+    let old = ctx
+        .get::<EventReadService>()
+        .unwrap()
+        .trace(ctx.clone())
+        .original()
+        .clone();
     assert_eq!(consumer::head(&old).unwrap(), Some(7));
     first.dispose().await.unwrap();
     let replacement = ctx
         .spawn(PreparedPlugin::prepare(EventReadPlugin, Arc::new(Reader(11))).unwrap())
         .await
         .unwrap();
-    let current = ctx.lookup_service::<EventReadService>().unwrap();
-    assert_eq!(consumer::head(&current).unwrap(), Some(11));
+    let current = ctx.get::<EventReadService>().unwrap();
+    assert_eq!(
+        current
+            .call(|current, _| consumer::head(current))
+            .unwrap()
+            .unwrap(),
+        Some(11)
+    );
     assert!(consumer::head(&old).is_err());
     replacement.dispose().await.unwrap();
 }

@@ -1,5 +1,6 @@
 //! 本机模型检查只向配置端点发送定长合成输入。
 
+use codeagent_plugin_configuration_and_feature_flags::ProfileExt as _;
 use super::*;
 use axum::{
     Json, Router, http::HeaderMap, http::StatusCode, response::IntoResponse, routing::post,

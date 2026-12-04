@@ -11,7 +11,11 @@ async fn command_dispatch_is_published_once_and_stale_views_do_not_dispatch() {
         .activate(&ctx, CliIntegrationPlugin, ())
         .await
         .unwrap();
-    let commands = ctx.lookup_service::<CliCommandsService>().unwrap();
+    let commands = ctx
+        .get::<CliCommandsService>()
+        .unwrap()
+        .call(|service, _| service.clone())
+        .unwrap();
     assert_eq!(
         commands.classify(Some(OsStr::new("install-plugin"))),
         Some(CoreCliCommand::InstallPlugin)

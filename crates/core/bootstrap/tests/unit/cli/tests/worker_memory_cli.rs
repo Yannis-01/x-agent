@@ -1,5 +1,6 @@
 //! Worker Memory 的原生启动选项与其它运行路由共用校验。
 
+use codeagent_plugin_configuration_and_feature_flags::ProfileExt as _;
 use super::*;
 
 #[test]

@@ -2,6 +2,8 @@
 pub mod edge;
 pub mod events;
 pub mod notifications;
+pub mod sdk_event_adapter;
+pub mod sdk_http_adapter;
 pub mod sse_event_bus;
 pub mod updates;
 

@@ -56,11 +56,11 @@
 | 开发分区 | 开发内容 | 当前目录或入口 | 职责 |
 |---|---|---|---|
 | `crates/core/contracts/` | Core 专有契约：依赖 Core 自身 crate 或传输运行时的 Service 槽、SDK、CLI 契约、插件清单与 OpenAPI 导出 | [core-runtime-services](../crates/core/contracts/core-runtime-services/src)、[core-sdk](../crates/core/contracts/core-sdk)、[core-plugin-catalog](../crates/core/contracts/core-plugin-catalog/src) | Service 槽、公开协议客户端与逻辑插件清单 |
-| CodeAgentContracts（独立仓） | Agent 核心插件与公共能力的声明 | [core-contracts](https://atomgit.com/rit-cac/CodeAgentContracts/blob/master/crates/core-contracts/src)、[core-domain-events](https://atomgit.com/rit-cac/CodeAgentContracts/blob/master/crates/core-domain-events/src)、[core-wire](https://atomgit.com/rit-cac/CodeAgentContracts/blob/master/crates/core-wire/src) | 领域端口、持久事件语义与公共传输 DTO；Core 以固定标签的 git 依赖引入 |
+| CodeAgentContracts（独立仓） | Agent 核心插件与公共能力的声明 | [core-contracts](https://atomgit.com/rit-cac/CodeAgentContracts/blob/master/crates/core-contracts/src)、[core-domain-events](https://atomgit.com/rit-cac/CodeAgentContracts/blob/master/crates/core-domain-events/src)、[core-wire](https://atomgit.com/rit-cac/CodeAgentContracts/blob/master/crates/core-wire/src) | 领域端口、持久事件语义与公共传输 DTO；Core 通过默认分支的 git 依赖引入 |
 | `crates/core/plugins/execution-and-scheduling/` | Agent 执行与后台任务 | [agent-runtime](../crates/core/plugins/execution-and-scheduling/agent-runtime/src)、[background-jobs](../crates/core/plugins/execution-and-scheduling/background-jobs/src) | Agent 循环、应用协调、恢复与任务调度 |
 | `crates/core/plugins/context-management/` | 会话、存储与记忆 | [session-management](../crates/core/plugins/context-management/session-management/src)、[memory-management](../crates/core/plugins/context-management/memory-management/src) | 会话状态、SQLite 持久化及检索 |
 | `crates/core/plugins/model-management/` | 模型实现与服务发布 | [model-providers](../crates/core/plugins/model-management/model-providers/src)、[model-access](../crates/core/plugins/model-management/model-access/src) | 请求编码、响应解码、流处理与 Provider 服务 |
-| `crates/core/plugins/tools-and-extensions/` | 工具与扩展管理 | [tool-execution](../crates/core/plugins/tools-and-extensions/tool-execution/src)、[extension-management](../crates/core/plugins/tools-and-extensions/extension-management/src) | 工具目录、网关、包校验与管理 |
+| `crates/core/plugins/tools-and-extensions/` | 工具与扩展管理 | [tool-runtime](../crates/core/plugins/tools-and-extensions/tool-runtime/src)、[extension-management](../crates/core/plugins/tools-and-extensions/extension-management/src) | 工具目录、网关、包校验与管理 |
 | `crates/core/plugins/agent-permissions-and-security/` | 审批与安全 | [authorization-and-approval](../crates/core/plugins/agent-permissions-and-security/authorization-and-approval/src)、[security-checks](../crates/core/plugins/agent-permissions-and-security/security-checks/src) | 调用授权、审批及安全检查 |
 | `crates/core/plugins/infrastructure/` | 基础设施与隔离 | [基础设施插件](../crates/core/plugins/infrastructure) | 配置、凭据、隔离宿主、装配、诊断与更新 |
 | `crates/core/plugins/interfaces-and-services/` | SDK 与 CLI 接入 | [接口插件](../crates/core/plugins/interfaces-and-services) | 事件接入、通知及命令分类 |
@@ -76,7 +76,7 @@
 
 ### 2.1 插件 crate 内部布局
 
-`crates/core/plugins/` 下的 crate 遵守根目录 [AGENTS.md](../AGENTS.md)，按八个业务域归属到已有 L2。例如，在 `tools-and-extensions/tool-execution` 中新增搜索业务模块时，可以采用下面的布局；`tools/search.rs` 是假设的模块位置，尚不代表仓库已交付搜索工具。
+`crates/core/plugins/` 下的 crate 遵守根目录 [AGENTS.md](../AGENTS.md)，按八个业务域归属到已有 L2。例如，在 `tools-and-extensions/tool-runtime` 中新增搜索业务模块时，可以采用下面的布局；`tools/search.rs` 是假设的模块位置，尚不代表仓库已交付搜索工具。
 
 ```text
 crates/core/plugins/<业务域>/<L2>/
@@ -100,7 +100,7 @@ crates/core/plugins/<业务域>/<L2>/
 
 生命周期实现、类型化 Service 发布和代次控制集中在 `plugin` 模块，业务实现保留在职责模块，公共类型通过 crate 根重新导出。测试和独立测试辅助文件放在与 `src/` 同级的 `tests/` 中。需要访问私有接口时，由源模块使用 `#[cfg(test)]` 和 `#[path = "..."]` 声明入口，具体路径按源文件位置计算。
 
-沿用上例，`tool-execution/Cargo.toml` 声明与目录和逻辑清单一致的元数据：
+沿用上例，`tool-runtime/Cargo.toml` 声明与目录和逻辑清单一致的元数据：
 
 ```toml
 [package.metadata.codeagent]
@@ -113,7 +113,7 @@ logical_plugins = ["tool_execution"]
 
 ### 2.2 当前工具扩展限制
 
-当前公共调用契约中的 [TextOperation](https://atomgit.com/rit-cac/CodeAgentContracts/blob/master/crates/core-contracts/src/model.rs) 只有 `Uppercase`、`CountCharacters`、`SaveArtifact` 三种操作。[TextToolCatalog](../crates/core/plugins/tools-and-extensions/tool-execution/src/plugin/text_catalog.rs) 为这些操作提供模型描述，生产模型接线见 [wasi_memory.rs](../crates/core/bootstrap/src/service/wasi_memory.rs)。
+当前公共调用契约中的 [TextOperation](https://atomgit.com/rit-cac/CodeAgentContracts/blob/master/crates/core-contracts/src/model.rs) 只有 `Uppercase`、`CountCharacters`、`SaveArtifact` 三种操作。[TextToolCatalog](../crates/core/plugins/tools-and-extensions/tool-runtime/src/plugin/text_catalog.rs) 为这些操作提供模型描述，生产模型接线见 [wasi_memory.rs](../crates/core/bootstrap/src/service/wasi_memory.rs)。
 
 普通 `ToolCatalog` 的注册和生命周期测试可以验证目录能力；生产模型使用的固定工具目录和实际执行路由需要另外接入。因此，新增 grep、读文件或 Shell 工具时，需要检查调用契约、模型描述与解码、执行路由、权限及必要的持久记录，不能只增加一个注册项。
 
@@ -138,7 +138,7 @@ Worker 和 WASI 使用应用约定的协议，不能直接调用进程内全部 
 3. 沿用 L2 的描述符与工厂，在 bootstrap 中选择实现，再把发布的服务连接到实际消费者。
 4. 用 `tests/plugin.rs` 验证启动、失败清理、旧引用和排空，用 `tests/contract.rs` 验证逻辑归属。
 
-例如，工具目录的业务适配见[工具插件](../crates/core/plugins/tools-and-extensions/tool-execution/src/plugin.rs)，模型适配见[模型插件](../crates/core/plugins/model-management/model-providers/src/plugin.rs)。统一装配入口为 [runtime_plugins.rs](../crates/core/bootstrap/src/service/runtime_plugins.rs)；模型与工具路由还需核对 [wasi_memory.rs](../crates/core/bootstrap/src/service/wasi_memory.rs) 及对应 Worker/WASI 接线。
+例如，工具目录的业务适配见[工具插件](../crates/core/plugins/tools-and-extensions/tool-runtime/src/plugin.rs)，模型适配见[模型插件](../crates/core/plugins/model-management/model-providers/src/plugin.rs)。统一装配入口为 [runtime_plugins.rs](../crates/core/bootstrap/src/service/runtime_plugins.rs)；模型与工具路由还需核对 [wasi_memory.rs](../crates/core/bootstrap/src/service/wasi_memory.rs) 及对应 Worker/WASI 接线。
 
 ### 3.3 调用与关停验收
 
@@ -162,8 +162,8 @@ cargo run --locked -p codeagent-plugin-tutorial --example hello
 业务问题先运行对应单元测试；服务发布、依赖和清理问题运行插件集成测试。例如，工具目录的生命周期可用现有集成套件验证：
 
 ```powershell
-cargo test --locked -p codeagent-plugin-tool-execution --test plugin
-cargo test --locked -p codeagent-plugin-tool-execution --test plugin -- --nocapture
+cargo test --locked -p codeagent-plugin-tool-runtime --test plugin
+cargo test --locked -p codeagent-plugin-tool-runtime --test plugin -- --nocapture
 ```
 
 该现有用例验证工具目录发布、读取、调用及撤销后的目录查询。它不证明生产模型已接入新工具，也不覆盖所有旧引用和排空场景。
@@ -171,7 +171,7 @@ cargo test --locked -p codeagent-plugin-tool-execution --test plugin -- --nocapt
 在 IDE 中调试相应测试，将断点放在业务方法、`prepare`、`apply` 和清理回调。需要独立调试测试进程时，用以下命令编译，并从 `compiler-artifact` 消息的 `executable` 字段取得本次产物路径，避免匹配旧的哈希文件：
 
 ```powershell
-cargo test --locked -p codeagent-plugin-tool-execution --test plugin --no-run --message-format=json
+cargo test --locked -p codeagent-plugin-tool-runtime --test plugin --no-run --message-format=json
 ```
 
 ### 4.3 运行完整服务
@@ -289,7 +289,7 @@ cargo test --workspace --all-targets --locked
 
 ### 5.2 按改动增加专项
 
-升级 Cordis 依赖时，在 Core 根 `Cargo.toml` 更新固定发布标签并刷新 `Cargo.lock`，重跑受影响的插件生命周期、应用接线与恢复场景。框架接口或行为的修改、回归和 API 文档生成在[CodeAgent-Cordis](https://atomgit.com/rit-cac/CodeAgent-Cordis/blob/master/AGENTS.md#rust-cordis-api-文档)完成。
+升级 Cordis 依赖时，运行 `cargo update --workspace` 刷新 `Cargo.lock` 中解析到的上游提交，重跑受影响的插件生命周期、应用接线与恢复场景。框架接口或行为的修改、回归和 API 文档生成在[CodeAgent-Cordis](https://atomgit.com/rit-cac/CodeAgent-Cordis/blob/master/AGENTS.md#rust-cordis-api-文档)完成。
 
 修改 Web 或公共契约时，按影响范围运行：
 

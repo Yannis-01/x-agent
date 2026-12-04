@@ -9,15 +9,6 @@ fn invoke(args: &[&str]) -> Output {
         .unwrap()
 }
 
-/// Runs one command with the user configuration kept inside a temporary directory.
-fn invoke_with_config(args: &[&str], config: &std::path::Path) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_codeagent-core"))
-        .args(args)
-        .env("CODEAGENT3_CONFIG_DIR", config)
-        .output()
-        .unwrap()
-}
-
 #[test]
 fn sdv_product_cli_process() {
     let output = invoke(&[]);
@@ -145,52 +136,26 @@ fn sdv_product_cli_process() {
     assert!(output.status.success());
     assert!(String::from_utf8_lossy(&output.stdout).contains("service-definition --data-dir"));
 
-    // The permission commands read and write real configuration files.
-    let config = tempfile::tempdir().unwrap();
-    let output = invoke_with_config(&["--help"], config.path());
-    assert!(String::from_utf8_lossy(&output.stdout).contains("permission rules"));
-
-    let output = invoke_with_config(&["permission", "modes"], config.path());
-    assert!(output.status.success());
-    assert!(String::from_utf8_lossy(&output.stdout).contains("default"));
-
-    let output = invoke_with_config(&["permission", "rules"], config.path());
-    assert!(output.status.success());
-    assert!(String::from_utf8_lossy(&output.stdout).contains("No permission rules found."));
-
-    let rule = [
-        "permission",
-        "add-rule",
-        "--tool",
-        "Bash",
-        "--content",
-        "git status",
-        "--behavior",
-        "allow",
-        "--source",
-        "user",
-    ];
-    let output = invoke_with_config(&rule, config.path());
-    assert!(output.status.success());
-    assert!(String::from_utf8_lossy(&output.stdout).contains("Added Bash(git status)"));
-
-    let output = invoke_with_config(&["permission", "rules"], config.path());
-    assert!(String::from_utf8_lossy(&output.stdout).contains("allow Bash(git status)"));
-
-    let mut delete = vec!["permission", "delete-rule"];
-    delete.extend_from_slice(&rule[2..]);
-    let output = invoke_with_config(&delete, config.path());
-    assert!(output.status.success());
-    assert!(String::from_utf8_lossy(&output.stdout).contains("Deleted Bash(git status)"));
-
-    let output = invoke_with_config(&["permission", "rules"], config.path());
-    assert!(String::from_utf8_lossy(&output.stdout).contains("No permission rules found."));
-
-    let output = invoke(&["permission", "add-rule", "--behavior", "maybe"]);
+    // plugin validate adapts to the plugin manager's package verification.
+    let output = invoke(&["plugin", "validate"]);
     assert_eq!(output.status.code(), Some(1));
-    assert!(
-        String::from_utf8_lossy(&output.stderr).contains("--behavior must be allow, deny or ask")
-    );
+    assert!(!output.stderr.is_empty());
+
+    let output = invoke(&["plugins", "validate", "does-not-exist.zip"]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("cannot read"));
+
+    let output = invoke(&["plugin", "validate", "apps/server/Cargo.toml"]);
+    assert_eq!(output.status.code(), Some(2));
+
+    let output = invoke(&["Plugin", "validate", "apps/server/Cargo.toml"]);
+    assert_eq!(output.status.code(), Some(1));
+
+    // -p/--print needs a prompt; running one starts the service, which the unit tests cover with a fake host.
+    for args in [vec!["-p"], vec!["--print"], vec!["-p", " "]] {
+        let output = invoke(&args);
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+    }
 
     let output = Command::new(env!("CARGO_BIN_EXE_codeagent-server"))
         .arg("--help")

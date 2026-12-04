@@ -299,7 +299,7 @@ impl LlmRuntimeApi for ScopedModelRuntime<'_> {
             }
             let model = route.model_ref().clone();
             let context = self.context.clone();
-            Ok(PreparedCall::new(
+            Ok(crate::prepared_call::prepare_dispatch(
                 ModelInfo {
                     model: model.clone(),
                     capabilities: route.model_capabilities().clone(),
@@ -307,7 +307,6 @@ impl LlmRuntimeApi for ScopedModelRuntime<'_> {
                 RetryHint {
                     max_attempts: route.retry_max_attempts(),
                 },
-                None,
                 move |call| stream_route(route, model, context, signal, controls, call, budget),
             ))
         })

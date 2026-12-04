@@ -97,7 +97,14 @@ async fn fixture() -> (Runtime, FiberHandle, ServerState, Arc<ProbeStore>) {
     // 真实但空的 SQLite 确保错误回退不会被误判为已选代次的行为。
     let mut state = ServerState::with_storage(SqliteStore::open_in_memory().unwrap());
     state.auth_token = Some(TOKEN.into());
-    state.bind_runtime_approval(context.lookup_service::<RuntimeApprovalService>().unwrap());
+    state.bind_runtime_approval(
+        context
+            .get::<RuntimeApprovalService>()
+            .unwrap()
+            .trace(context.clone())
+            .original()
+            .clone(),
+    );
     (runtime, fiber, state, store)
 }
 

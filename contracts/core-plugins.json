@@ -2,7 +2,7 @@
   "schema_version": 1,
   "ssot": {
     "url": "https://gitcode.com/rit-cac/CodeAgentDesign/pull/6",
-    "revision": "1cc2d3a1ff90bab9c6cfa06e8d2a37202a4b2992",
+    "revision": "eb3476b",
     "sha256": "10d0c2835f60a8e8c9efb75745891343289e3e83f5b842ba19d0feaa48124ec1"
   },
   "scope": "Core directory/crate alignment; cross-repository separation is tracked independently",
@@ -13,7 +13,6 @@
       "directory": "crates/core/plugins/context-management/session-management",
       "package": "codeagent-plugin-session-management",
       "delivery": "mvp"
-
     },
     {
       "plugin_id": "memory_management",
@@ -21,7 +20,6 @@
       "directory": "crates/core/plugins/context-management/memory-management",
       "package": "codeagent-plugin-memory-management",
       "delivery": "mvp"
-
     },
     {
       "plugin_id": "context_assembly",
@@ -29,7 +27,6 @@
       "directory": "crates/core/plugins/context-management/context-assembly",
       "package": null,
       "delivery": "reserved"
-
     },
     {
       "plugin_id": "model_providers",
@@ -37,7 +34,6 @@
       "directory": "crates/core/plugins/model-management/model-providers",
       "package": "codeagent-plugin-model-providers",
       "delivery": "mvp"
-
     },
     {
       "plugin_id": "model_access",
@@ -45,15 +41,41 @@
       "directory": "crates/core/plugins/model-management/model-access",
       "package": "codeagent-plugin-model-access",
       "delivery": "mvp"
-
     },
     {
-      "plugin_id": "tool_execution",
+      "plugin_id": "tool_runtime",
       "domain": "tools-and-extensions",
-      "directory": "crates/core/plugins/tools-and-extensions/tool-execution",
-      "package": "codeagent-plugin-tool-execution",
+      "directory": "crates/core/plugins/tools-and-extensions/tool-runtime",
+      "package": "codeagent-plugin-tool-runtime",
       "delivery": "mvp"
-
+    },
+    {
+      "plugin_id": "tool_fs",
+      "domain": "tools-and-extensions",
+      "directory": "crates/core/plugins/tools-and-extensions/tool-fs",
+      "package": "codeagent-plugin-tool-fs",
+      "delivery": "mvp"
+    },
+    {
+      "plugin_id": "tool_fs_search",
+      "domain": "tools-and-extensions",
+      "directory": "crates/core/plugins/tools-and-extensions/tool-fs-search",
+      "package": "codeagent-plugin-tool-fs-search",
+      "delivery": "mvp"
+    },
+    {
+      "plugin_id": "tool_shell",
+      "domain": "tools-and-extensions",
+      "directory": "crates/core/plugins/tools-and-extensions/tool-shell",
+      "package": "codeagent-plugin-tool-shell",
+      "delivery": "mvp"
+    },
+    {
+      "plugin_id": "tool_ask_user",
+      "domain": "tools-and-extensions",
+      "directory": "crates/core/plugins/tools-and-extensions/tool-ask-user",
+      "package": "codeagent-plugin-tool-ask-user",
+      "delivery": "mvp"
     },
     {
       "plugin_id": "extension_management",
@@ -61,7 +83,6 @@
       "directory": "crates/core/plugins/tools-and-extensions/extension-management",
       "package": "codeagent-plugin-extension-management",
       "delivery": "mvp"
-
     },
     {
       "plugin_id": "ecosystem_compatibility",
@@ -69,7 +90,6 @@
       "directory": "crates/core/plugins/tools-and-extensions/ecosystem-compatibility",
       "package": null,
       "delivery": "reserved"
-
     },
     {
       "plugin_id": "task_management",
@@ -77,7 +97,6 @@
       "directory": "crates/core/plugins/execution-and-scheduling/task-management",
       "package": null,
       "delivery": "reserved"
-
     },
     {
       "plugin_id": "execution_plans",
@@ -85,7 +104,6 @@
       "directory": "crates/core/plugins/execution-and-scheduling/execution-plans",
       "package": null,
       "delivery": "reserved"
-
     },
     {
       "plugin_id": "agent_coordination",
@@ -93,7 +111,6 @@
       "directory": "crates/core/plugins/execution-and-scheduling/agent-coordination",
       "package": null,
       "delivery": "reserved"
-
     },
     {
       "plugin_id": "agent_runtime",
@@ -101,7 +118,6 @@
       "directory": "crates/core/plugins/execution-and-scheduling/agent-runtime",
       "package": "codeagent-plugin-agent-runtime",
       "delivery": "mvp"
-
     },
     {
       "plugin_id": "background_jobs",
@@ -109,7 +125,6 @@
       "directory": "crates/core/plugins/execution-and-scheduling/background-jobs",
       "package": "codeagent-plugin-background-jobs",
       "delivery": "mvp"
-
     },
     {
       "plugin_id": "sdk_integration",
@@ -117,7 +132,6 @@
       "directory": "crates/core/plugins/interfaces-and-services/sdk-integration",
       "package": "codeagent-plugin-sdk-integration",
       "delivery": "mvp"
-
     },
     {
       "plugin_id": "acp_integration",
@@ -125,7 +139,6 @@
       "directory": "crates/core/plugins/interfaces-and-services/acp-integration",
       "package": null,
       "delivery": "reserved"
-
     },
     {
       "plugin_id": "cli_integration",
@@ -133,7 +146,6 @@
       "directory": "crates/core/plugins/interfaces-and-services/cli-integration",
       "package": "codeagent-plugin-cli-integration",
       "delivery": "mvp"
-
     },
     {
       "plugin_id": "authorization_and_approval",
@@ -141,7 +153,6 @@
       "directory": "crates/core/plugins/agent-permissions-and-security/authorization-and-approval",
       "package": "codeagent-plugin-authorization-and-approval",
       "delivery": "mvp"
-
     },
     {
       "plugin_id": "security_checks",
@@ -149,7 +160,6 @@
       "directory": "crates/core/plugins/agent-permissions-and-security/security-checks",
       "package": "codeagent-plugin-security-checks",
       "delivery": "mvp"
-
     },
     {
       "plugin_id": "configuration_and_feature_flags",
@@ -157,7 +167,6 @@
       "directory": "crates/core/plugins/infrastructure/configuration-and-feature-flags",
       "package": "codeagent-plugin-configuration-and-feature-flags",
       "delivery": "mvp"
-
     },
     {
       "plugin_id": "updates_and_operations",
@@ -165,7 +174,6 @@
       "directory": "crates/core/plugins/infrastructure/updates-and-operations",
       "package": "codeagent-plugin-updates-and-operations",
       "delivery": "mvp"
-
     },
     {
       "plugin_id": "plugin_framework",
@@ -173,7 +181,6 @@
       "directory": "crates/core/plugins/infrastructure/plugin-framework",
       "package": "codeagent-plugin-plugin-framework",
       "delivery": "mvp"
-
     },
     {
       "plugin_id": "core_primitives",
@@ -181,7 +188,6 @@
       "directory": "crates/core/plugins/infrastructure/core-primitives",
       "package": "codeagent-plugin-core-primitives",
       "delivery": "mvp"
-
     },
     {
       "plugin_id": "sandbox_isolation",
@@ -189,7 +195,6 @@
       "directory": "crates/core/plugins/infrastructure/sandbox-isolation",
       "package": "codeagent-plugin-sandbox-isolation",
       "delivery": "mvp"
-
     },
     {
       "plugin_id": "runtime_diagnostics",
@@ -197,7 +202,6 @@
       "directory": "crates/core/plugins/infrastructure/runtime-diagnostics",
       "package": "codeagent-plugin-runtime-diagnostics",
       "delivery": "mvp"
-
     },
     {
       "plugin_id": "debug_sessions",
@@ -205,7 +209,6 @@
       "directory": "crates/core/plugins/infrastructure/debug-sessions",
       "package": "codeagent-plugin-debug-sessions",
       "delivery": "mvp"
-
     },
     {
       "plugin_id": "identity_and_credentials",
@@ -213,7 +216,6 @@
       "directory": "crates/core/plugins/infrastructure/identity-and-credentials",
       "package": "codeagent-plugin-identity-and-credentials",
       "delivery": "mvp"
-
     },
     {
       "plugin_id": "kia_checks",
@@ -221,7 +223,6 @@
       "directory": "crates/core/plugins/infrastructure/kia-checks",
       "package": null,
       "delivery": "reserved"
-
     },
     {
       "plugin_id": "observability_service",
@@ -229,7 +230,6 @@
       "directory": "crates/core/plugins/observability/observability-service",
       "package": "codeagent-plugin-observability-service",
       "delivery": "mvp"
-
     },
     {
       "plugin_id": "fs",
@@ -303,17 +303,24 @@
       "delivery": "mvp"
     },
     {
+      "plugin_id": "cli_plugin_commands",
+      "domain": "interfaces-and-services",
+      "directory": "crates/core/plugins/interfaces-and-services/cli-plugin-commands",
+      "package": "codeagent-plugin-cli-plugin-commands",
+      "delivery": "mvp"
+    },
+    {
+      "plugin_id": "cli_headless_commands",
+      "domain": "interfaces-and-services",
+      "directory": "crates/core/plugins/interfaces-and-services/cli-headless-commands",
+      "package": "codeagent-plugin-cli-headless-commands",
+      "delivery": "mvp"
+    },
+    {
       "plugin_id": "cli_serve_commands",
       "domain": "interfaces-and-services",
       "directory": "crates/core/plugins/interfaces-and-services/cli-serve-commands",
       "package": "codeagent-plugin-cli-serve-commands",
-      "delivery": "mvp"
-    },
-    {
-      "plugin_id": "cli_permission_commands",
-      "domain": "interfaces-and-services",
-      "directory": "crates/core/plugins/interfaces-and-services/cli-permission-commands",
-      "package": "codeagent-plugin-cli-permission-commands",
       "delivery": "mvp"
     },
     {
@@ -322,6 +329,46 @@
       "directory": "crates/core/plugins/session-controller",
       "package": "codeagent-plugin-session-controller",
       "delivery": "mvp"
+    },
+    {
+      "plugin_id": "skill_management",
+      "domain": "tools-and-extensions",
+      "directory": "crates/core/plugins/tools-and-extensions/skill-management",
+      "package": "codeagent-plugin-skill-management",
+      "delivery": "mvp",
+      "implementation_owner": "platform"
+    },
+    {
+      "plugin_id": "command_management",
+      "domain": "tools-and-extensions",
+      "directory": "crates/core/plugins/tools-and-extensions/command-management",
+      "package": "codeagent-plugin-command-management",
+      "delivery": "mvp",
+      "implementation_owner": "platform"
+    },
+    {
+      "plugin_id": "slash_command",
+      "domain": "tools-and-extensions",
+      "directory": "crates/core/plugins/tools-and-extensions/slash-command",
+      "package": "codeagent-plugin-slash-command",
+      "delivery": "mvp",
+      "implementation_owner": "platform"
+    },
+    {
+      "plugin_id": "skill_tool",
+      "domain": "tools-and-extensions",
+      "directory": "crates/core/plugins/tools-and-extensions/skill-tool",
+      "package": "codeagent-plugin-skill-tool",
+      "delivery": "mvp",
+      "implementation_owner": "platform"
+    },
+    {
+      "plugin_id": "extension_context",
+      "domain": "tools-and-extensions",
+      "directory": "crates/core/plugins/tools-and-extensions/extension-context",
+      "package": "codeagent-plugin-extension-context",
+      "delivery": "mvp",
+      "implementation_owner": "platform"
     }
   ],
   "required_directories": [

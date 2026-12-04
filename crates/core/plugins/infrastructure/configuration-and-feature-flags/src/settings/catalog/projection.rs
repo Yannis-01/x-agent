@@ -25,7 +25,7 @@ impl FieldCatalog {
             let all = self.owner_view(r, raw, OwnerView::All);
             let visible = self.owner_view(r, raw, OwnerView::Read);
             let mut usable = visible.clone();
-            if let Ok(issues) = r.validate(Some(source), &all) {
+            if let Ok(issues) = validate_registration(r, Some(source), &all) {
                 for mut issue in issues {
                     issue.source = Some(source);
                     if self.owner_of(&issue.path) == Some(&r.owner) {
@@ -65,7 +65,7 @@ impl FieldCatalog {
                 }
             }
             diagnostics.extend(
-                r.validate(None, &owned)
+                validate_registration(r, None, &owned)
                     .unwrap_or_default()
                     .into_iter()
                     .map(|mut d| {

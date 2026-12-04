@@ -1,3 +1,4 @@
+use codeagent_plugin_configuration_and_feature_flags::ProfileExt as _;
 use configuration_and_feature_flags_contracts::Profile;
 use core_bootstrap::LocalService;
 use core_contracts::CancellationToken;
