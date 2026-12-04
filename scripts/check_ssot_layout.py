@@ -8,8 +8,8 @@ ROOT=Path(__file__).resolve().parents[1]
 MODEL_DESIGN_ADDITIONS={"cac_llm","model_custom","model_selection"}
 # The storage infrastructure design adds its own L2 crate.
 STORAGE_DESIGN_ADDITIONS={"storage"}
-# The CLI serve command adds its own L2 crate.
-CLI_DESIGN_ADDITIONS={"cli_serve_commands","cli_permission_commands"}
+# Each CLI command group adds its own L2 crate.
+CLI_DESIGN_ADDITIONS={"cli_serve_commands","cli_permission_commands","cli_tui_commands"}
 # The permission and approval plugin design adds these two L2 crates.
 PERMISSION_DESIGN_ADDITIONS={"permission","permission_approval"}
 def check_layout(root, members=None):
@@ -26,8 +26,8 @@ def check_layout(root, members=None):
         problems.append("Core requires one additional storage plugin")
     if len(set(ids))!=len(ids):problems.append("Core requires unique logical plugin identities")
     if len(entries)!=expected_count or not (MODEL_DESIGN_ADDITIONS|STORAGE_DESIGN_ADDITIONS|PERMISSION_DESIGN_ADDITIONS|CLI_DESIGN_ADDITIONS).issubset(ids):
-        additions=", ".join(sorted(MODEL_DESIGN_ADDITIONS))
-        problems.append(f"Core requires {baseline_count} baseline logical identities plus http_server, storage, local_subprocess_executor, permission, permission_approval, cli_serve_commands, cli_permission_commands and {additions}")
+        additions=", ".join(sorted(MODEL_DESIGN_ADDITIONS|CLI_DESIGN_ADDITIONS))
+        problems.append(f"Core requires {baseline_count} baseline logical identities plus http_server, storage, local_subprocess_executor, permission, permission_approval and {additions}")
     if len({entry["domain"] for entry in entries})!=8:problems.append("SSOT requires eight L1 domains")
     expected={root/entry["directory"]:entry for entry in entries if entry["delivery"]!="reserved"}
     reserved=[entry for entry in entries if entry["delivery"]=="reserved"]
@@ -62,4 +62,4 @@ if __name__=="__main__":
     violations=check_layout(ROOT)
     for violation in violations:print(violation)
     if violations:raise SystemExit(1)
-    print("Core SSOT layout is valid: 40 logical IDs, 33 MVP crates, 7 explicitly reserved capabilities; cross-repository extraction remains separate.")
+    print("Core SSOT layout is valid: 41 logical IDs, 34 MVP crates, 7 explicitly reserved capabilities.")

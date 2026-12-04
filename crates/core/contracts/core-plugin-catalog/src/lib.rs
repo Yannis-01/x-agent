@@ -282,6 +282,13 @@ pub const BUILTIN_PLUGINS: &[LogicalPluginDescriptor] = &[
         crate_name: Some("codeagent_plugin_cli_permission_commands"),
         delivered: true,
     },
+    LogicalPluginDescriptor {
+        plugin_id: "cli_tui_commands",
+        domain: "interfaces-and-services",
+        directory: "crates/core/plugins/interfaces-and-services/cli-tui-commands",
+        crate_name: Some("codeagent_plugin_cli_tui_commands"),
+        delivered: true,
+    },
 ];
 /// Reserved identities only: no provider is mounted and no request schema is advertised as stable.
 pub const RESERVED_PORTS: &[ReservedPortContract] = &[

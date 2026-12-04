@@ -215,6 +215,39 @@ fn sdv_product_cli_process() {
     assert!(String::from_utf8_lossy(&output.stderr).starts_with("CodeAgent service error:"));
 }
 
+#[test]
+fn sdv_codeagent_dispatches_the_tui_launcher_only_without_arguments() {
+    let config = tempfile::tempdir().unwrap();
+    let invoke = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_codeagent"))
+            .args(args)
+            .env("CODEAGENT3_CONFIG_DIR", config.path())
+            .env(
+                "CODEAGENT_TUI_EXECUTABLE",
+                config.path().join("missing-tui"),
+            )
+            .output()
+            .unwrap()
+    };
+    let output = invoke(&[]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("could not start codeagent-tui"));
+
+    let output = invoke(&["--output-format=json"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stdout).contains("no command selected"));
+
+    for (args, text) in [
+        (&["--help"][..], "Open the terminal UI"),
+        (&["--version"][..], env!("CARGO_PKG_VERSION")),
+        (&["serve", "--help"][..], "--config-dir"),
+    ] {
+        let output = invoke(args);
+        assert!(output.status.success(), "{args:?}: {:?}", output.stderr);
+        assert!(String::from_utf8_lossy(&output.stdout).contains(text));
+    }
+}
+
 /// SDV for the canonical and compatibility paths for offline authentication.
 ///
 /// # Brief

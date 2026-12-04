@@ -88,6 +88,19 @@ impl Drop for Terminal {
     }
 }
 
+#[test]
+fn bare_terminal_displays_welcome_before_connecting() {
+    let output = Command::new(env!("CARGO_BIN_EXE_codeagent-tui"))
+        .env("CODEAGENT_ADDRESS", "invalid-address")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{:?}", output.stderr);
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.starts_with("CodeAgent\n"));
+    assert!(stdout.contains("/quit"));
+}
+
 #[tokio::test]
 async fn terminal_submits_and_reads_committed_response_through_public_api() {
     let mut server = ServerState::with_storage(SqliteStore::open_in_memory().unwrap());

@@ -16,6 +16,10 @@
 "optional" = true
 
 [[ "bin" ]]
+"name" = "codeagent"
+"path" = "src/product_main.rs"
+
+[[ "bin" ]]
 "name" = "codeagent-core"
 "path" = "src/main.rs"
 

@@ -7,6 +7,8 @@ use thiserror::Error;
 /// How a command is selected from the command line.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CommandRoute {
+    /// The command selected when the executable receives no arguments.
+    Default,
     /// A flag at the command root. The first spelling is canonical.
     Flag(Vec<String>),
     /// A command path with optional aliases for its parent.
@@ -70,6 +72,11 @@ pub struct CommandSpec {
 }
 
 impl CommandSpec {
+    /// Declare the command for an invocation with no arguments.
+    pub fn default_command(id: &str, description: &str) -> Self {
+        Self::new(id, CommandRoute::Default, description)
+    }
+
     /// Declare a root flag and its alternate spellings.
     pub fn flag(id: &str, spellings: &[&str], description: &str) -> Self {
         Self::new(id, CommandRoute::Flag(strings(spellings)), description)

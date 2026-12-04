@@ -57,10 +57,17 @@ async fn main() -> ExitCode {
 }
 
 async fn run(args: &[String]) -> Result<ExitCode> {
-    let startup = Startup::parse(args)?;
+    let startup = match Startup::parse(args)? {
+        Startup::Interactive => match welcome()? {
+            Some(startup) => startup,
+            None => return Ok(ExitCode::SUCCESS),
+        },
+        startup => startup,
+    };
     if matches!(startup, Startup::Help) {
         println!(
-            "codeagent-tui new <工作区> <配置> <标题>\n\
+            "codeagent-tui\n\
+             codeagent-tui new <工作区> <配置> <标题>\n\
              codeagent-tui open <会话 ID>\n\
              codeagent-tui maintenance\n\n{INPUT_HELP}\n\n\
              CODEAGENT_ADDRESS 默认 127.0.0.1:8765。\n\
@@ -93,7 +100,7 @@ async fn run(args: &[String]) -> Result<ExitCode> {
     let session: SessionId = match startup {
         Startup::New(input) => client.create_session(&input).await?.session_id.into(),
         Startup::Open(session) => session,
-        Startup::Help | Startup::Maintenance => unreachable!(),
+        Startup::Interactive | Startup::Help | Startup::Maintenance => unreachable!(),
     };
     let mut screen = Screen::new(session.clone(), terminal);
     screen.line(&format!("会话 {}", screen::safe_line(session.as_str())))?;
@@ -132,6 +139,24 @@ async fn run(args: &[String]) -> Result<ExitCode> {
     .await;
     watcher.abort();
     result
+}
+
+fn welcome() -> Result<Option<Startup>> {
+    let mut output = io::stdout().lock();
+    let mut input = io::stdin().lock();
+    let mut line = String::new();
+    writeln!(output, "CodeAgent")?;
+    loop {
+        writeln!(output, "按 Enter 新建会话，输入 /quit 退出。")?;
+        output.flush()?;
+        line.clear();
+        if input.read_line(&mut line)? == 0 || line.trim() == "/quit" {
+            return Ok(None);
+        }
+        if line.trim().is_empty() {
+            return Startup::new_session("workspace-local", "config-default", "终端会话").map(Some);
+        }
+    }
 }
 
 async fn interact(

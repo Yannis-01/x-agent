@@ -1,6 +1,6 @@
 # 产品 CLI 框架
 
-`codeagent-core` 把命令参数交给 bootstrap。Bootstrap 使用 Core 现有的 `BuiltinRuntime`，依次挂载宿主、CLI 编排器、服务启动端口、Serve 命令组、配置插件、权限插件、权限命令的数据端口、Permission 命令组及 Flag 命令组。命令组各自独占一个 crate，Service 类型、命令声明与事件由 `cmdline-contracts` 提供。
+`codeagent` 和 `codeagent-core` 把命令参数交给 bootstrap。Bootstrap 使用 Core 现有的 `BuiltinRuntime` 挂载 CLI 宿主、编排器和命令组。命令组各自独占一个 crate，Service 类型、命令声明与事件由 `cmdline-contracts` 提供。
 
 | 插件 | crate | 职责 |
 |---|---|---|
@@ -9,6 +9,7 @@
 | `FlagCommandGroupPlugin` | `codeagent-plugin-cli-flag-commands` | 注册版本和帮助，提供这两个命令的执行端口 |
 | `ServerLaunchPlugin` | `codeagent-plugin-cli-serve-commands` | 提供 `ServerLaunchService`；启动实现由 bootstrap 给出 |
 | `ServeCommandGroupPlugin` | `codeagent-plugin-cli-serve-commands` | 注册 `serve`，校验参数后通过 `ServerLaunchService` 启动服务；启动请求和 Service 槽定义在该插件 crate 内 |
+| `TuiCommandGroupPlugin` | `codeagent-plugin-cli-tui-commands` | 为 `codeagent` 注册无参数入口，启动终端客户端并等待它退出 |
 | `PermissionHostPlugin` | `codeagent-plugin-cli-permission-commands` | 提供 `PermissionService`，把命令转给权限插件发布的服务 |
 | `PermissionCommandGroupPlugin` | `codeagent-plugin-cli-permission-commands` | 注册 `permission` 的四个命令；请求和 Service 槽定义在该插件 crate 内 |
 
@@ -20,11 +21,16 @@ cargo dev --help
 cargo dev --output-format json --version
 ```
 
-版本别名为 `-v` 和 `-V`，帮助别名为 `-h`。通过 `codeagent-core --help` 查看帮助。无参数调用沿用服务入口的用法检查。默认文本格式将结果写到 stdout、诊断写到 stderr。选择 JSON 时，stdout 包含一个结构化结果或命令错误，启动与写入故障通过 stderr 报告。退出码 0 表示成功，1 表示参数错误或执行前终止，2 表示运行故障。
+版本别名为 `-v` 和 `-V`，帮助别名为 `-h`。通过 `codeagent --help` 查看帮助。默认文本格式将结果写到 stdout、诊断写到 stderr。选择 JSON 时，stdout 包含一个结构化结果或命令错误，启动与写入故障通过 stderr 报告。退出码 0 表示成功，1 表示参数错误或执行前终止，2 表示运行故障。
+
+## TUI 启动
+
+直接运行 `codeagent` 即可打开 TUI。命令组默认从 `codeagent` 所在目录启动 `codeagent-tui`，子进程继承当前终端的标准输入和输出。单独构建的 TUI 可以通过 `CODEAGENT_TUI_EXECUTABLE` 指定。仓库内的 TUI 会先显示欢迎界面，可按 Enter 新建会话或输入 `/quit` 退出。裸 `codeagent-core` 继续使用服务参数。
+
 ## serve 命令
 
 ```powershell
-codeagent-core serve --config-dir <path> [--host <loopback>] [--port <port>] [--settings <profile.yaml>] [--skip-safe-check] [--token <token>]
+codeagent serve --config-dir <path> [--host <loopback>] [--port <port>] [--settings <profile.yaml>] [--skip-safe-check] [--token <token>]
 ```
 
 `serve` 在当前进程启动本机服务，供 SDK 启动器作为子进程拉起，与 `codeagent-server serve` 的启动行为一致。`--config-dir` 必填；`--host` 只接受回环地址或 `localhost`；`--port` 省略或为 0 时选择空闲端口；`--settings` 指定 YAML profile；`--skip-safe-check` 为启动器兼容参数，Rust 侧的安全检查始终执行。`--token` 指定 HTTP API 使用的 Bearer 令牌，省略时由服务生成；令牌会出现在进程参数中，仅适合在可信的本机环境使用。

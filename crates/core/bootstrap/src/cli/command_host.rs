@@ -25,6 +25,7 @@ use codeagent_plugin_cli_serve_commands::{
     PLUGIN_ID as SERVE_PLUGIN_ID, ServeCommandGroupPlugin, ServerLaunch, ServerLaunchBackend,
     ServerLaunchPlugin, ServerLaunchService, ServerRun,
 };
+use codeagent_plugin_cli_tui_commands::{PLUGIN_ID as TUI_PLUGIN_ID, TuiCommandGroupPlugin};
 use codeagent_plugin_configuration_and_feature_flags::{
     SettingsPlugin,
     settings::{SettingsEngine, SettingsPaths},
@@ -59,7 +60,13 @@ const INTERRUPT_GRACE: Duration = Duration::from_secs(1);
 #[path = "../../tests/unit/cli/tests/command_host.rs"]
 mod tests;
 
-pub(super) async fn run(args: Vec<OsString>, version: &str) -> io::Result<u8> {
+#[derive(Clone, Copy)]
+pub(super) struct Config<'a> {
+    pub(super) version: &'a str,
+    pub(super) enable_tui: bool,
+}
+
+pub(super) async fn run(args: Vec<OsString>, config: Config<'_>) -> io::Result<u8> {
     let mut runtime = BuiltinRuntime::new();
     let draining = Arc::new(AtomicBool::new(false));
     let login = platform_login::LoginInterruption::new();
@@ -70,7 +77,7 @@ pub(super) async fn run(args: Vec<OsString>, version: &str) -> io::Result<u8> {
         Box::pin(assemble(
             &mut runtime,
             host,
-            version,
+            config,
             draining.clone(),
             &login,
         ))
@@ -124,7 +131,7 @@ pub(super) async fn run(args: Vec<OsString>, version: &str) -> io::Result<u8> {
 async fn assemble(
     runtime: &mut BuiltinRuntime,
     host: CmdlineHostConfig,
-    version: &str,
+    config: Config<'_>,
     draining: Arc<AtomicBool>,
     login: &platform_login::LoginInterruption,
 ) -> io::Result<()> {
@@ -154,6 +161,15 @@ async fn assemble(
         .await?;
     if runtime.settled_state(&serve).await? != Some(FiberState::Active) {
         return Err(io::Error::other("CLI serve command group did not activate"));
+    }
+    if config.enable_tui {
+        let tui = PluginId::from(TUI_PLUGIN_ID);
+        runtime
+            .mount(tui.clone(), TuiCommandGroupPlugin, ())
+            .await?;
+        if runtime.settled_state(&tui).await? != Some(FiberState::Active) {
+            return Err(io::Error::other("CLI TUI command group did not activate"));
+        }
     }
     // 权限命令读写配置文件：先挂配置插件，权限插件才会发布规则增删查服务。
     let settings = SettingsPaths::from_env().map_err(io::Error::other)?;
@@ -190,7 +206,7 @@ async fn assemble(
         .mount(
             id.clone(),
             FlagCommandGroupPlugin,
-            FlagGroupConfig::new("CodeAgent", version),
+            FlagGroupConfig::new("CodeAgent", config.version),
         )
         .await?;
     if runtime.settled_state(&id).await? != Some(FiberState::Active) {

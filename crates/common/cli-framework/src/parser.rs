@@ -120,6 +120,16 @@ fn output_format(args: &[OsString], default: OutputFormat) -> Result<OutputForma
 }
 
 fn parse_intent(args: &[OsString], specs: &[CommandSpec]) -> Result<CommandIntent, ArgumentError> {
+    if args.is_empty()
+        && let Some(spec) = specs
+            .iter()
+            .find(|spec| spec.route == CommandRoute::Default)
+    {
+        return Ok(CommandIntent {
+            id: spec.id.clone(),
+            ..Default::default()
+        });
+    }
     let help = specs.iter().find(|spec| spec.role == CommandRole::Help);
     let command = build_parser(specs, help);
     let matches = command
@@ -179,19 +189,19 @@ fn select<'a>(
     let mut chosen = None;
     let wants_help = help.is_some_and(|spec| matches.get_flag(&flag_arg_id(spec)));
     for spec in specs.iter().filter(|spec| spec.role != CommandRole::Help) {
-        let active = match &spec.route {
-            CommandRoute::Flag(_) => matches.get_flag(&flag_arg_id(spec)),
+        let (active, compatible_with_help) = match &spec.route {
+            CommandRoute::Default => continue,
+            CommandRoute::Flag(_) => (
+                matches.get_flag(&flag_arg_id(spec)),
+                path.is_empty() && spec.role == CommandRole::Version,
+            ),
             CommandRoute::Subcommand {
                 path: command_path, ..
-            } => command_path.as_slice() == path,
+            } => (command_path.as_slice() == path, true),
         };
         if !active {
             continue;
         }
-        let compatible_with_help = match &spec.route {
-            CommandRoute::Flag(_) => path.is_empty() && spec.role == CommandRole::Version,
-            CommandRoute::Subcommand { .. } => true,
-        };
         if chosen.is_some() || (wants_help && !compatible_with_help) {
             return Err(ArgumentError("select one main command".into()));
         }
@@ -226,6 +236,7 @@ fn build_parser(specs: &[CommandSpec], help: Option<&CommandSpec>) -> Command {
     let mut groups: BTreeMap<&str, (Command, Vec<&str>)> = BTreeMap::new();
     for spec in specs {
         match &spec.route {
+            CommandRoute::Default => {}
             CommandRoute::Flag(names) => {
                 let mut arg = Arg::new(flag_arg_id(spec))
                     .action(ArgAction::SetTrue)

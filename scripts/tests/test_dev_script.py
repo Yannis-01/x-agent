@@ -59,11 +59,13 @@ class DevScriptTests(unittest.TestCase):
         executable = self.root / "custom target \u6d4b\u8bd5" / "debug" / "core-fixture.cmd"
         executable.parent.mkdir(parents=True)
         executable.write_text("@echo CORE_ARTIFACT_SELECTED\n@exit /b 23\n", encoding="ascii")
+        product = executable.with_name("codeagent.exe")
         fixture = tools / "cargo_fixture.py"
         fixture.write_text(
             "import json, os\n"
-            "print(json.dumps({'reason': 'compiler-artifact', 'target': {'name': 'codeagent-core'},"
-            " 'executable': os.environ['DEV_TEST_ARTIFACT']}, ensure_ascii=False))\n",
+            "for name, variable in [('codeagent', 'DEV_TEST_PRODUCT'), ('codeagent-core', 'DEV_TEST_ARTIFACT')]:\n"
+            "    print(json.dumps({'reason': 'compiler-artifact', 'target': {'name': name},"
+            " 'executable': os.environ[variable]}, ensure_ascii=False))\n",
             encoding="ascii",
         )
         (tools / "cargo.cmd").write_text(
@@ -74,6 +76,7 @@ class DevScriptTests(unittest.TestCase):
             "PATH": str(tools) + os.pathsep + self.env["PATH"],
             "CARGO_TARGET_DIR": str(executable.parent.parent),
             "DEV_TEST_ARTIFACT": str(executable),
+            "DEV_TEST_PRODUCT": str(product),
             "DEV_TEST_CARGO_FIXTURE": str(fixture),
             "DEV_TEST_PYTHON": sys.executable,
             "PYTHONIOENCODING": "utf-8",
@@ -85,7 +88,7 @@ class DevScriptTests(unittest.TestCase):
                 self.assertIn(b"CORE_ARTIFACT_SELECTED", result.stdout)
         result = self.invoke("cli-build")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout.decode("utf-8").rstrip("\r\n"), str(executable))
+        self.assertEqual(result.stdout.decode("utf-8").rstrip("\r\n"), str(product))
 
 
 if __name__ == "__main__":

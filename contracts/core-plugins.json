@@ -315,6 +315,13 @@
       "directory": "crates/core/plugins/interfaces-and-services/cli-permission-commands",
       "package": "codeagent-plugin-cli-permission-commands",
       "delivery": "mvp"
+    },
+    {
+      "plugin_id": "cli_tui_commands",
+      "domain": "interfaces-and-services",
+      "directory": "crates/core/plugins/interfaces-and-services/cli-tui-commands",
+      "package": "codeagent-plugin-cli-tui-commands",
+      "delivery": "mvp"
     }
   ],
   "required_directories": [
