@@ -1,4 +1,4 @@
-//! Verify event-bus replay and the persisted session cursor contract.
+//! Verify live SSE notifications, snapshot recovery and durable HTTP/WebSocket cursors.
 
 use crate::{ServerState, router, tests::sse_bus_support as sse};
 use axum::{
@@ -6,7 +6,6 @@ use axum::{
     body::{Body, BodyDataStream},
 };
 use codeagent_plugin_session_management::storage::SqliteStore;
-use core_contracts::sse_event::parse_event_cursor;
 use futures_util::StreamExt;
 use http::{Request, StatusCode};
 use serde_json::Value;
@@ -66,13 +65,16 @@ fn append(store: &SqliteStore, n: i64) {
 
 async fn next_sse(body: &mut BodyDataStream, expected_sequence: i64) -> (String, Value) {
     let (cursor, event) = sse::next_event(body, "task.completed").await;
-    let cursor = cursor.expect("durable event must carry a cursor");
-    assert!(parse_event_cursor(&cursor).is_some());
-    assert_eq!(event["id"], cursor);
+    assert!(
+        cursor.is_none(),
+        "SSE notifications must not advertise replay cursors"
+    );
+    let id = event["id"].as_str().unwrap().to_owned();
+    assert!(id.starts_with("evt_"));
     let properties = event["properties"].clone();
     assert_eq!(properties["sessionSequence"], expected_sequence);
     assert_eq!(properties["sessionID"], SESSION);
-    (cursor, properties)
+    (id, properties)
 }
 
 async fn next_ws(socket: &mut WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>) -> Value {
@@ -92,8 +94,25 @@ async fn get_status(app: &Router, path: &str) -> StatusCode {
         .status()
 }
 
+async fn get_json(app: &Router, path: &str, bearer: Option<&str>) -> Value {
+    let mut request = Request::builder().uri(path);
+    if let Some(bearer) = bearer {
+        request = request.header("authorization", bearer);
+    }
+    let response = app
+        .clone()
+        .oneshot(request.body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    serde_json::from_slice(&body).unwrap()
+}
+
 #[tokio::test]
-async fn sse_replays_committed_events_and_then_tails_across_reconnect() {
+async fn sse_reconnect_recovers_missed_facts_from_snapshot_then_delivers_live_events() {
     let store = store_with_session();
     let mut state = ServerState::with_storage(store.clone());
     let _bus = sse::mount(&mut state).await;
@@ -106,10 +125,13 @@ async fn sse_replays_committed_events_and_then_tails_across_reconnect() {
 
     append(&store, 2);
     append(&store, 3);
-    assert_eq!(get_status(&app, SNAPSHOT).await, StatusCode::OK);
+    let snapshot = get_json(&app, SNAPSHOT, None).await;
+    assert_eq!(
+        snapshot["state"]["sessions"][0]["snapshot"]["last_sequence"],
+        3
+    );
     let mut replay = sse::open(&app, STREAM, Some(&cursor), None).await;
-    next_sse(&mut replay, 2).await;
-    next_sse(&mut replay, 3).await;
+    sse::next_event(&mut replay, "server.connected").await;
     append(&store, 4);
     let (cursor, _) = next_sse(&mut replay, 4).await;
     drop(replay);
@@ -120,7 +142,7 @@ async fn sse_replays_committed_events_and_then_tails_across_reconnect() {
 }
 
 #[tokio::test]
-async fn browser_reconnect_uses_latest_cursor_on_unchanged_subscription_url() {
+async fn browser_reconnect_does_not_replay_notifications_from_last_event_id() {
     let store = store_with_session();
     let mut state = ServerState::with_storage(store.clone());
     let _bus = sse::mount(&mut state).await;
@@ -132,23 +154,29 @@ async fn browser_reconnect_uses_latest_cursor_on_unchanged_subscription_url() {
     let (cursor, _) = next_sse(&mut initial, 2).await;
     drop(initial);
     append(&store, 3);
-    assert_eq!(get_status(&app, SNAPSHOT).await, StatusCode::OK);
+    let snapshot = get_json(&app, SNAPSHOT, None).await;
+    assert_eq!(
+        snapshot["state"]["sessions"][0]["snapshot"]["last_sequence"],
+        3
+    );
 
     let mut reconnected = sse::open(&app, STREAM, Some(&cursor), None).await;
-    next_sse(&mut reconnected, 3).await;
+    sse::next_event(&mut reconnected, "server.connected").await;
+    append(&store, 4);
+    next_sse(&mut reconnected, 4).await;
 }
 
 #[tokio::test]
-async fn sse_rejects_a_legacy_cursor_with_a_replay_truncation_signal() {
+async fn sse_ignores_legacy_last_event_id_and_announces_the_current_epoch() {
     let store = store_with_session();
     let mut state = ServerState::with_storage(store.clone());
     let _bus = sse::mount(&mut state).await;
     let app = router(state);
     let legacy_cursor = "another-session:2";
     let mut body = sse::open(&app, STREAM, Some(legacy_cursor), None).await;
-    let (cursor, signal) = sse::next_event(&mut body, "server.replay_truncated").await;
+    let (cursor, signal) = sse::next_event(&mut body, "server.connected").await;
     assert!(cursor.is_none());
-    assert_eq!(signal["last_event_id"], legacy_cursor);
+    assert!(!signal["epoch"].as_str().unwrap().is_empty());
     append(&store, 1);
     next_sse(&mut body, 1).await;
 }
@@ -175,9 +203,9 @@ async fn future_cursor_is_rejected_and_zero_is_valid_for_empty_session() {
     let future_cursor = format!("evt_{}_200", connected["epoch"].as_str().unwrap());
     drop(initial);
     let mut resumed = sse::open(&app, STREAM, Some(&future_cursor), None).await;
-    let (cursor, signal) = sse::next_event(&mut resumed, "server.replay_truncated").await;
+    let (cursor, signal) = sse::next_event(&mut resumed, "server.connected").await;
     assert!(cursor.is_none());
-    assert_eq!(signal["last_event_id"], future_cursor);
+    assert_eq!(signal["epoch"], connected["epoch"]);
     append(&store, 2);
     next_sse(&mut resumed, 2).await;
 }
@@ -247,7 +275,7 @@ async fn sequence_gap_requires_recovery_before_events_can_be_read() {
 }
 
 #[tokio::test]
-async fn websocket_and_sse_continue_with_the_same_committed_facts() {
+async fn websocket_replays_missed_facts_while_sse_delivers_matching_live_notifications() {
     let store = store_with_session();
     let mut state = ServerState::with_storage(store.clone());
     state.auth_token = Some("event-secret".into());
@@ -299,11 +327,15 @@ async fn websocket_and_sse_continue_with_the_same_committed_facts() {
         .unwrap();
     assert_eq!(upgrade.status(), StatusCode::SWITCHING_PROTOCOLS);
 
+    let replayed = next_ws(&mut socket).await;
+    assert_eq!(replayed["sequence"], 2);
+    let history = get_json(&app, &format!("{EVENTS}?cursor={SESSION}:1"), Some(BEARER)).await;
+    assert_eq!(replayed["event_id"], history["events"][0]["event_id"]);
+
     let mut body = sse::open(&app, STREAM, Some(&sse_cursor), Some(BEARER)).await;
-    for sequence in [2, 3] {
-        if sequence == 3 {
-            append(&store, sequence);
-        }
+    sse::next_event(&mut body, "server.connected").await;
+    for sequence in [3, 4] {
+        append(&store, sequence);
         let frame = next_ws(&mut socket).await;
         let (_, properties) = next_sse(&mut body, sequence).await;
         assert_eq!(frame["event_id"], properties["eventID"]);

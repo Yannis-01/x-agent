@@ -936,6 +936,15 @@ async fn mount_sse_event_bus(
         .await
 }
 
+/// 让单元测试复用生产装配及事实映射。
+#[cfg(test)]
+pub(crate) async fn mount_test_sse_event_bus(
+    runtime: &mut BuiltinRuntime,
+    store: &SqliteStore,
+) -> io::Result<Arc<SseEventBusService>> {
+    mount_sse_event_bus(runtime, store).await
+}
+
 /// 会话事实映射：事实词表 → 通知类型翻译，词汇治理收口在此。
 fn session_fact_mapping() -> ErasedMapping {
     EventMapping::<SessionFactEvent>::new("session_fact", None, project_session_fact).into()

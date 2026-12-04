@@ -49,7 +49,7 @@ async fn the_capacity_fixture_size_does_not_limit_live_event_connections() {
 }
 
 #[tokio::test]
-async fn streaming_tokens_precede_durable_completion_and_reconnect_only_replays_facts() {
+async fn streaming_tokens_precede_durable_completion_and_reconnect_uses_snapshot() {
     let data = tempfile::tempdir().unwrap();
     seed_foreign_session(data.path());
     let mut model = model::Model::start().await;
@@ -124,9 +124,8 @@ async fn streaming_tokens_precede_durable_completion_and_reconnect_only_replays_
     assert_eq!(sessions[0]["snapshot"]["last_sequence"], prelude_head);
     assert_eq!(snap["last_event_id"], *live_ids.last().unwrap());
     assert!(!snap.to_string().contains("第一段"));
-    // 总线的传输游标独立于会话游标。从提交前的位置重连应收到相同的事实和传输 ID。
+    // 用权威快照重建投影后重连，只接收新通知，不回放旧事实或 Token。
     let mut sse = Sse::open(addr, SESSION, reader, Some(replay_anchor)).await;
-    assert_eq!(assert_bus_facts(&mut sse, &prelude).await, live_ids);
     let mut socket = ws(addr, SESSION, LAUNCHER, ws_cursor.sequence).await;
     model.token("第二段").await;
     sse.next_for_session()
@@ -256,7 +255,7 @@ async fn assert_bus_facts(sse: &mut Sse, facts: &[Value]) -> Vec<String> {
             assert_ne!(frame.kind, "message.part.delta", "持久事实前不应读到 Token");
             if frame.event_type().is_some() {
                 frame.assert_fact(fact);
-                let id = frame.durable_id().to_owned();
+                let id = frame.notification_id().to_owned();
                 assert!(!ids.contains(&id));
                 ids.push(id);
                 break;

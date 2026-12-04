@@ -76,6 +76,8 @@ mod shutdown;
 mod snapshot_worker;
 mod startup;
 pub use startup::FeatureFlagStartup;
+#[cfg(test)]
+pub(crate) use startup::mount_test_sse_event_bus;
 pub(crate) use startup::{FeatureFlagStartupFactory, TrustedStartupPlugins};
 mod startup_resources;
 mod status_file;
