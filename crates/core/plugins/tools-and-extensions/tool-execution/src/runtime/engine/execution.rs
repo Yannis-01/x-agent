@@ -1,9 +1,11 @@
 //! Effectful work stays owned until its actual callbacks and continuations end.
 use super::*;
-use crate::runtime::registry::{Entry, ExecutionSnapshot};
-use cordis_plugin_sdk::{CallbackError, DispatchMode, EventNext, ListenerCall};
-use tool_execution_contracts::{ToolDelegateEvent, ToolDelegation, ToolExecuteEvent, ToolExecuteRequest, ToolExecutionBinding};
+use crate::runtime::registry::Entry;
+use cordis_plugin_sdk::{CallbackError, DispatchMode, EventNext, EventRouting, ListenerCall};
 use tokio::sync::Notify;
+use tool_execution_contracts::{
+    ToolDelegateEvent, ToolDelegation, ToolExecuteEvent, ToolExecuteRequest,
+};
 
 #[derive(Debug)]
 struct ControlStop(ToolRuntimeError);
@@ -52,8 +54,6 @@ pub(crate) enum Stage {
 }
 struct RequestBinding {
     session: Arc<Session>,
-    entry: ToolExecutionBinding,
-    stage: Stage,
     input: Arc<ToolExecutionInput>,
 }
 pub(crate) struct Session {
@@ -62,7 +62,6 @@ pub(crate) struct Session {
     data: Arc<ToolPreparedData>,
     entry: Arc<Entry>,
     input: Arc<ToolPolicyInput>,
-    snapshot: ExecutionSnapshot,
     state: Mutex<State>,
     changed: Notify,
 }
@@ -74,16 +73,10 @@ struct State {
     deadline: Instant,
     active: usize,
     layers: Vec<Arc<()>>,
-    around: Vec<ToolExecutionBinding>,
-    delegates: Vec<ToolExecutionBinding>,
     terminal: bool,
     effects: Vec<EffectReceipt>,
 }
-struct EffectReceipt {
-    entry: ToolExecutionBinding,
-    stage: Stage,
-    returned: watch::Receiver<Option<Result<ToolBodyOutput, ToolRuntimeError>>>,
-}
+struct EffectReceipt;
 impl State {
     fn closed(&self) -> bool {
         self.sealed || self.error.is_some() || self.stop.is_some() || self.denial.is_some()
@@ -110,14 +103,6 @@ impl Session {
         let state = self.lock()?;
         if Instant::now() >= state.deadline {
             return Err(ToolRuntimeError::Timeout);
-        }
-        if self
-            .snapshot
-            .entries
-            .iter()
-            .any(|entry| !entry.binding.is_active())
-        {
-            return Err(ToolRuntimeError::Unavailable);
         }
         if let Some(error) = &state.stop {
             return Err(error.clone());
@@ -198,50 +183,18 @@ impl Session {
         }
         self.record(result);
     }
-    async fn actual_result(
-        &self,
-        entry: &ToolExecutionBinding,
-        stage: Stage,
-    ) -> Option<Result<ToolBodyOutput, ToolRuntimeError>> {
-        let mut receiver = self
-            .lock()
-            .ok()?
-            .effects
-            .iter()
-            .find(|effect| effect.stage == stage && effect.entry.same_instance(entry))?
-            .returned
-            .clone();
-        loop {
-            if let Some(result) = receiver.borrow_and_update().clone() {
-                return Some(result);
-            }
-            if receiver.changed().await.is_err() {
-                return Some(Err(ToolRuntimeError::Unavailable));
-            }
-        }
-    }
     async fn effect<F>(
         self: &Arc<Self>,
-        entry: ToolExecutionBinding,
         stage: Stage,
         factory: F,
     ) -> Result<ToolBodyOutput, EffectError>
     where
         F: FnOnce() -> ToolBodyFuture + Send + 'static,
     {
-        let registration = self
-            .snapshot
-            .entries
-            .iter()
-            .find(|candidate| candidate.binding.same_instance(&entry))
-            .ok_or(ToolRuntimeError::Unavailable)?
-            .registration
-            .clone();
-        let permit = self.engine.host.reserve_execution(
-            self.engine.generation.clone(),
-            self.call.owner.clone(),
-            registration,
-        )?;
+        let permit = self
+            .engine
+            .host
+            .reserve_callback(self.engine.generation.clone(), self.call.owner.clone())?;
         let (returned, mut receiver) = watch::channel(None);
         {
             let mut state = match self.lock() {
@@ -257,11 +210,7 @@ impl Session {
                 return Err(ToolRuntimeError::Unavailable.into());
             };
             state.active = active;
-            state.effects.push(EffectReceipt {
-                entry: entry.clone(),
-                stage,
-                returned: receiver.clone(),
-            });
+            state.effects.push(EffectReceipt);
         }
         let active = Active {
             session: self.clone(),
@@ -323,54 +272,12 @@ impl Session {
             tokio::select! {
                 biased;
                 changed=receiver.changed()=>{if changed.is_err(){return Err(EffectError::Actual(ToolRuntimeError::Unavailable));}},
-                _=entry.cancelled()=>{self.stop(ToolRuntimeError::Unavailable);return Err(EffectError::Stopped(ToolRuntimeError::Unavailable));},
                 _=self.engine.cancellation.cancelled()=>{self.stop(ToolRuntimeError::Unavailable);return Err(EffectError::Stopped(ToolRuntimeError::Unavailable));},
             }
         }
     }
-    fn request(
-        self: &Arc<Self>,
-        entry: &ToolExecutionBinding,
-        stage: Stage,
-    ) -> Result<ToolExecuteRequest, ToolRuntimeError> {
-        let input = Arc::new(ToolExecutionInput::new(
-            self.input.clone(),
-            self.lock()?.deadline,
-            self.call.feedback(&self.engine),
-        ));
-        let binding = Arc::new(RequestBinding {
-            session: self.clone(),
-            entry: entry.clone(),
-            stage,
-            input: input.clone(),
-        });
-        Ok(ToolExecuteRequest::new(input, binding))
-    }
-    fn decode(
-        request: &ToolExecuteRequest,
-        entry: &ToolExecutionBinding,
-        stage: Stage,
-    ) -> Result<Arc<RequestBinding>, CallbackError> {
-        let binding = request
-            .binding::<Arc<RequestBinding>>()
-            .ok_or_else(|| CallbackError::new("missing execution binding"))?
-            .clone();
-        if !std::ptr::eq(request.input(), binding.input.as_ref())
-            || !entry.same_instance(&binding.entry)
-            || stage != binding.stage
-            || !std::ptr::eq(request.input().input(), binding.session.input.as_ref())
-        {
-            binding.session.fail(ToolRuntimeError::InvalidPreparation);
-            return Err(CallbackError::new("invalid execution binding"));
-        }
-        Ok(binding)
-    }
-    fn begin(
-        self: &Arc<Self>,
-        entry: &ToolExecutionBinding,
-        stage: Stage,
-        layer: &Arc<()>,
-    ) -> Result<Active, ToolRuntimeError> {
+    fn begin(self: &Arc<Self>, stage: Stage, layer: &Arc<()>) -> Result<Active, ToolRuntimeError> {
+        let _ = stage;
         self.new_work()?;
         let mut state = self.lock()?;
         if state.closed()
@@ -379,14 +286,6 @@ impl Session {
                 .layers
                 .iter()
                 .any(|previous| Arc::ptr_eq(previous, layer))
-            || !entry.is_active()
-            || !self
-                .snapshot
-                .entries
-                .iter()
-                .any(|live| live.binding.same_instance(entry))
-            || (stage == Stage::Around && !entry.has_around())
-            || (stage == Stage::Delegate && !entry.has_delegate())
         {
             drop(state);
             self.fail(ToolRuntimeError::Unavailable);
@@ -402,34 +301,33 @@ impl Session {
             succeeded: false,
         })
     }
-    fn visit(&self, entry: &ToolExecutionBinding, stage: Stage) -> Result<(), ToolRuntimeError> {
-        self.new_work()?;
-        let mut state = self.lock()?;
-        let seen = if stage == Stage::Around {
-            &mut state.around
-        } else {
-            &mut state.delegates
-        };
-        if seen.iter().any(|previous| previous.same_instance(entry)) {
-            drop(state);
-            self.fail(ToolRuntimeError::Unavailable);
-            return Err(ToolRuntimeError::Unavailable);
-        }
-        seen.push(entry.clone());
-        Ok(())
+    fn session_of(request: &ToolExecuteRequest) -> Result<Arc<Session>, CallbackError> {
+        request
+            .binding::<Arc<RequestBinding>>()
+            .map(|bound| bound.session.clone())
+            .ok_or_else(|| CallbackError::new("missing execution binding"))
     }
-    fn was_visited(
-        &self,
-        entry: &ToolExecutionBinding,
-        stage: Stage,
-    ) -> Result<bool, ToolRuntimeError> {
-        let state = self.lock()?;
-        let seen = if stage == Stage::Around {
-            &state.around
-        } else {
-            &state.delegates
-        };
-        Ok(seen.iter().any(|previous| previous.same_instance(entry)))
+    fn session_input(
+        request: &ToolExecuteRequest,
+    ) -> Result<Arc<ToolExecutionInput>, CallbackError> {
+        request
+            .binding::<Arc<RequestBinding>>()
+            .map(|bound| bound.input.clone())
+            .ok_or_else(|| CallbackError::new("missing execution binding"))
+    }
+    fn request_next(self: &Arc<Self>) -> Result<ToolExecuteRequest, ToolRuntimeError> {
+        let input = Arc::new(ToolExecutionInput::new(
+            self.input.clone(),
+            self.lock()?.deadline,
+            self.call.feedback(&self.engine),
+        ));
+        Ok(ToolExecuteRequest::new(
+            input.clone(),
+            Arc::new(RequestBinding {
+                session: self.clone(),
+                input,
+            }),
+        ))
     }
     fn tighten(
         &self,
@@ -476,20 +374,15 @@ impl Session {
         }))
     }
     pub(crate) async fn around(
-        entry: ToolExecutionBinding,
         request: ToolExecuteRequest,
         handler: ToolAroundHandler,
         next: EventNext<ToolExecuteEvent>,
     ) -> Result<ToolBodyOutput, CallbackError> {
-        let bound = Self::decode(&request, &entry, Stage::Around)?;
-        let session = bound.session.clone();
-        session
-            .visit(&entry, Stage::Around)
-            .map_err(CallbackError::with_source)?;
+        let session = Self::session_of(&request)?;
+        let input = Self::session_input(&request)?;
         let working = session.clone();
-        let owning_entry = entry.clone();
         session
-            .effect(owning_entry, Stage::Around, move || {
+            .effect(Stage::Around, move || {
                 Box::pin(async move {
                     let session = working;
                     let frame = Arc::new(Frame {
@@ -497,8 +390,7 @@ impl Session {
                         next: Mutex::new(Some(next)),
                     });
                     let _close = CloseFrame(frame.clone());
-                    let current = request.input().deadline();
-                    let input = bound.input.clone();
+                    let current = input.deadline();
                     let weak = Arc::downgrade(&session);
                     let continuation = ToolExecuteNext::new(move |deadline| {
                         let Some(session) = weak.upgrade() else {
@@ -524,12 +416,12 @@ impl Session {
                         if let Err(error) = session.tighten(current, deadline) {
                             return Box::pin(async move { Err(error) });
                         }
-                        let request = match session.request(&entry, Stage::Around) {
+                        // Native next starts owned work now, before the returned waiter can
+                        // be dropped by an outer callback. Never spawn a second body here.
+                        let request = match session.request_next() {
                             Ok(request) => request,
                             Err(error) => return Box::pin(async move { Err(error) }),
                         };
-                        // Native next starts owned work now, before the returned waiter can
-                        // be dropped by an outer callback. Never spawn a second body here.
                         let wait = next.run(request);
                         Box::pin(async move {
                             wait.await.map_err(|_| ToolRuntimeError::Execution {
@@ -544,16 +436,12 @@ impl Session {
             .map_err(EffectError::callback)
     }
     pub(crate) async fn delegate(
-        entry: ToolExecutionBinding,
         request: ToolExecuteRequest,
         handler: ToolDelegateHandler,
     ) -> Result<Option<ToolBodyOutput>, CallbackError> {
-        let bound = Self::decode(&request, &entry, Stage::Delegate)?;
-        let session = &bound.session;
-        session
-            .visit(&entry, Stage::Delegate)
-            .map_err(CallbackError::with_source)?;
-        let route = std::panic::catch_unwind(AssertUnwindSafe(|| handler(bound.input.clone())))
+        let session = Self::session_of(&request)?;
+        let input = Self::session_input(&request)?;
+        let route = std::panic::catch_unwind(AssertUnwindSafe(|| handler(input)))
             .unwrap_or_else(|_| {
                 Err(ToolRuntimeError::Execution {
                     detail: "delegate selector panicked".into(),
@@ -571,13 +459,12 @@ impl Session {
             ToolDelegateRoute::NotHandled => Ok(None),
             ToolDelegateRoute::Handled(future) => {
                 session.claim(false).map_err(CallbackError::with_source)?;
-                let result = session.effect(entry, Stage::Delegate, move || future).await;
+                let result = session.effect(Stage::Delegate, move || future).await;
                 result.map(Some).map_err(EffectError::callback)
             }
         }
     }
     pub(crate) async fn intercept(
-        entry: ToolExecutionBinding,
         stage: Stage,
         layer: Arc<()>,
         call: ListenerCall,
@@ -585,10 +472,9 @@ impl Session {
         let request = call
             .args::<ToolExecuteRequest>()
             .ok_or_else(|| CallbackError::new("missing execution input"))?;
-        let bound = Self::decode(request, &entry, stage)?;
-        let session = bound.session.clone();
+        let session = Self::session_of(request)?;
         let mut active = session
-            .begin(&entry, stage, &layer)
+            .begin(stage, &layer)
             .map_err(CallbackError::with_source)?;
         let result = AssertUnwindSafe(async {
             if stage == Stage::Around {
@@ -655,42 +541,23 @@ impl Session {
             changed.await;
         }
     }
-    fn around_chain(self: Arc<Self>, index: usize) -> ToolBodyFuture {
+    fn around_chain(self: Arc<Self>) -> ToolBodyFuture {
         Box::pin(async move {
             self.new_work()?;
-            let next = (index..self.snapshot.entries.len())
-                .find(|index| self.snapshot.entries[*index].binding.has_around());
-            let Some(index) = next else {
-                return self.clone().dispatch().await;
-            };
-            let entry = self.snapshot.entries[index].binding.clone();
-            let request = self.request(&entry, Stage::Around)?;
-            let context = self
+            let request = self.request_bound()?;
+            let selected = self
                 .engine
                 .context
-                .with_event_namespace(entry.namespace())
-                .map_err(|_| ToolRuntimeError::Unavailable)?;
-            let selected = context
-                .with_event_routing(entry.routing().clone())
+                .with_event_routing(EventRouting::Broadcast)
                 .events()
                 .dispatch::<ToolExecuteEvent>(DispatchMode::Waterfall, request.clone())
                 .map_err(|_| ToolRuntimeError::Unavailable)?;
             let tail = self.clone();
-            let expected = entry.clone();
             let result = selected
-                .waterfall(move |request| {
+                .waterfall(move |_request| {
                     let tail = tail.clone();
-                    let expected = expected.clone();
                     async move {
-                        Self::decode(&request, &expected, Stage::Around)?;
-                        if !tail
-                            .was_visited(&expected, Stage::Around)
-                            .map_err(CallbackError::with_source)?
-                        {
-                            tail.fail(ToolRuntimeError::Unavailable);
-                            return Err(CallbackError::new("required around producer did not run"));
-                        }
-                        tail.around_chain(index + 1)
+                        tail.delegate_chain()
                             .await
                             .map_err(CallbackError::with_source)
                     }
@@ -703,63 +570,31 @@ impl Session {
                     }
                     failure
                 });
-            let mut result = if !self.was_visited(&entry, Stage::Around)? {
-                Err(ToolRuntimeError::Unavailable)
-            } else {
-                result
-            };
-            let stopping = self.lock()?.stop.is_some();
-            if result.is_err()
-                && stopping
-                && let Some(actual) = self.actual_result(&entry, Stage::Around).await
-            {
-                result = actual;
-            }
             self.record_dispatch(&result);
             result
         })
     }
-    fn delegate_chain(
-        self: Arc<Self>,
-        index: usize,
-    ) -> Pin<Box<dyn Future<Output = Result<ToolDelegation, ToolRuntimeError>> + Send>> {
+    fn delegate_chain(self: Arc<Self>) -> ToolBodyFuture {
         Box::pin(async move {
             self.new_work()?;
-            let next = (index..self.snapshot.entries.len())
-                .find(|index| self.snapshot.entries[*index].binding.has_delegate());
-            let Some(index) = next else {
-                return Ok(ToolDelegation::NotHandled);
-            };
-            let entry = self.snapshot.entries[index].binding.clone();
-            let request = self.request(&entry, Stage::Delegate)?;
-            let context = self
+            let request = self.request_bound()?;
+            let selected = self
                 .engine
                 .context
-                .with_event_namespace(entry.namespace())
-                .map_err(|_| ToolRuntimeError::Unavailable)?;
-            let selected = context
-                .with_event_routing(entry.routing().clone())
+                .with_event_routing(EventRouting::Broadcast)
                 .events()
                 .dispatch::<ToolDelegateEvent>(DispatchMode::Waterfall, request.clone())
                 .map_err(|_| ToolRuntimeError::Unavailable)?;
             let tail = self.clone();
-            let expected = entry.clone();
             let result = selected
-                .waterfall(move |request| {
+                .waterfall(move |_request| {
                     let tail = tail.clone();
-                    let expected = expected.clone();
                     async move {
-                        Self::decode(&request, &expected, Stage::Delegate)?;
-                        if !tail
-                            .was_visited(&expected, Stage::Delegate)
-                            .map_err(CallbackError::with_source)?
-                        {
-                            tail.fail(ToolRuntimeError::Unavailable);
-                            return Err(CallbackError::new("required delegate producer did not run"));
+                        match tail.dispatch_local().await {
+                            Ok(Some(output)) => Ok(ToolDelegation::Handled(output)),
+                            Ok(None) => Err(CallbackError::new("no delegate handled the call")),
+                            Err(error) => Err(CallbackError::with_source(error)),
                         }
-                        tail.delegate_chain(index + 1)
-                            .await
-                            .map_err(CallbackError::with_source)
                     }
                 })
                 .await
@@ -770,80 +605,72 @@ impl Session {
                     }
                     failure
                 });
-            let mut result = if !self.was_visited(&entry, Stage::Delegate)? {
-                Err(ToolRuntimeError::Unavailable)
-            } else {
-                result
-            };
-            let stopping = self.lock()?.stop.is_some();
-            if result.is_err()
-                && stopping
-                && let Some(actual) = self.actual_result(&entry, Stage::Delegate).await
-            {
-                result = actual.map(ToolDelegation::Handled);
+            match result {
+                Ok(ToolDelegation::Handled(output)) => Ok(output),
+                Ok(ToolDelegation::NotHandled) => Err(ToolRuntimeError::Unavailable),
+                Err(error) => Err(error),
             }
-            if result.is_err() && self.lock()?.stop.is_none() {
-                self.fail(self.dispatch_error("delegate dispatch failed"));
-            }
-            result
         })
     }
-    async fn dispatch(self: Arc<Self>) -> Result<ToolBodyOutput, ToolRuntimeError> {
-        match self.clone().delegate_chain(0).await? {
-            ToolDelegation::Handled(output) => {
-                if !self.lock()?.terminal {
-                    self.fail(ToolRuntimeError::Unavailable);
-                    return Err(ToolRuntimeError::Unavailable);
+    async fn dispatch_local(self: Arc<Self>) -> Result<Option<ToolBodyOutput>, ToolRuntimeError> {
+        let mut active = self.claim(true)?.expect("local owner");
+        let mut request = self.call.fused.request().clone();
+        request.deadline = self.lock()?.deadline;
+        let _context = ToolCallContext::new(request, self.call.context.access().clone())?;
+        let data = ToolPreparedData::new(
+            self.call.call.clone(),
+            self.call.effective.get().expect("prepared").clone(),
+            self.call.fused.clone(),
+            self.call.info.get().expect("registered").clone(),
+            self.data.mode(),
+        )
+        .with_rewrite_report(*self.data.rewrite_report());
+        let result = in_call_owner(
+            Arc::downgrade(&self.engine.host),
+            self.call.owner.clone(),
+            async {
+                let future = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                    self.entry
+                        .definition
+                        .execute(ToolExecution::new(data, self.call.feedback(&self.engine)))
+                }))
+                .map_err(|_| ToolRuntimeError::Execution {
+                    detail: "tool executor panicked".into(),
+                });
+                match future {
+                    Ok(future) => {
+                        self.engine
+                            .callback(
+                                &self.call,
+                                future,
+                                ToolRuntimeError::Execution {
+                                    detail: "tool executor panicked".into(),
+                                },
+                            )
+                            .await
+                    }
+                    Err(error) => Err(error),
                 }
-                Ok(output)
-            }
-            ToolDelegation::NotHandled => {
-                let mut active = self.claim(true)?.expect("local owner");
-                let mut request = self.call.fused.request().clone();
-                request.deadline = self.lock()?.deadline;
-                let context = ToolCallContext::new(request, self.call.context.access().clone())?;
-                let data = ToolPreparedData::new(
-                    self.call.call.clone(),
-                    self.call.effective.get().expect("prepared").clone(),
-                    context,
-                    self.call.info.get().expect("registered").clone(),
-                    self.data.mode(),
-                )
-                .with_rewrite_report(*self.data.rewrite_report());
-                let result = in_call_owner(
-                    Arc::downgrade(&self.engine.host),
-                    self.call.owner.clone(),
-                    async {
-                        let future = std::panic::catch_unwind(AssertUnwindSafe(|| {
-                            self.entry
-                                .definition
-                                .execute(ToolExecution::new(data, self.call.feedback(&self.engine)))
-                        }))
-                        .map_err(|_| ToolRuntimeError::Execution {
-                            detail: "tool executor panicked".into(),
-                        });
-                        match future {
-                            Ok(future) => {
-                                self.engine
-                                    .callback(
-                                        &self.call,
-                                        future,
-                                        ToolRuntimeError::Execution {
-                                            detail: "tool executor panicked".into(),
-                                        },
-                                    )
-                                    .await
-                            }
-                            Err(error) => Err(error),
-                        }
-                    },
-                )
-                .await;
-                self.record_callback(&result);
-                active.succeeded = result.is_ok();
-                result
-            }
-        }
+            },
+        )
+        .await;
+        self.record_callback(&result);
+        active.succeeded = result.is_ok();
+        result.map(Some)
+    }
+    fn request_bound(self: &Arc<Self>) -> Result<ToolExecuteRequest, ToolRuntimeError> {
+        let input = Arc::new(ToolExecutionInput::new(
+            self.input.clone(),
+            self.lock()?.deadline,
+            self.call.feedback(&self.engine),
+        ));
+        Ok(ToolExecuteRequest::new(
+            input.clone(),
+            Arc::new(RequestBinding {
+                session: self.clone(),
+                input: input.clone(),
+            }),
+        ))
     }
 }
 struct Active {
@@ -892,7 +719,6 @@ impl RuntimeEngine {
         data: Arc<ToolPreparedData>,
         entry: Arc<Entry>,
         input: Arc<ToolPolicyInput>,
-        snapshot: ExecutionSnapshot,
     ) -> Result<ToolBodyOutput, ToolRuntimeError> {
         let session = Arc::new(Session {
             engine: self.myself.upgrade().ok_or(ToolRuntimeError::Unavailable)?,
@@ -904,8 +730,6 @@ impl RuntimeEngine {
                 deadline: call.context.request().deadline,
                 active: 0,
                 layers: Vec::new(),
-                around: Vec::new(),
-                delegates: Vec::new(),
                 terminal: false,
                 effects: Vec::new(),
             }),
@@ -913,11 +737,10 @@ impl RuntimeEngine {
             data,
             entry,
             input,
-            snapshot,
             changed: Notify::new(),
         });
         let returned = {
-            let chain = AssertUnwindSafe(session.clone().around_chain(0)).catch_unwind();
+            let chain = AssertUnwindSafe(session.clone().around_chain()).catch_unwind();
             tokio::pin!(chain);
             tokio::select! {
                 biased;

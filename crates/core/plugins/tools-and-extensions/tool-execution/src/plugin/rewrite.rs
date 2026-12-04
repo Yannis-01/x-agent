@@ -1,13 +1,17 @@
 //! One trusted typed value producer, protected from transport wrapper returns.
 use crate::runtime::rewrite::Assessment;
+use cordis_plugin_sdk::EventRouting;
 use cordis_plugin_sdk::*;
-use core_contracts::*;
-use tool_execution_contracts::*;
-use tool_execution_contracts::{ScopeKey, ToolInputRewriteRegistration, ToolInputRewriter, ToolRuntimeError};
-use tool_execution_contracts::{ToolInputRewriteBinding, ToolInputRewriteEvent, ToolRuntimeService};
 use std::{
     convert::Infallible,
     sync::{Arc, Mutex},
+};
+use tool_execution_contracts::*;
+use tool_execution_contracts::{
+    ScopeKey, ToolInputRewriteRegistration, ToolInputRewriter, ToolRuntimeError,
+};
+use tool_execution_contracts::{
+    ToolInputRewriteBinding, ToolInputRewriteEvent, ToolRuntimeService,
 };
 
 #[derive(Clone)]
@@ -27,7 +31,7 @@ impl ToolInputRewriterPlugin {
     ) -> Result<ToolInputRewriteRegistration, super::runtime::ToolRuntimeProviderError> {
         install(context, config)
             .await
-            .map(|(registration, _)| registration)
+            .map(|registration| registration)
     }
 }
 
@@ -56,42 +60,28 @@ impl Plugin for ToolInputRewriterPlugin {
 async fn install(
     context: PluginRunContext,
     config: &ToolInputRewriterConfig,
-) -> Result<
-    (ToolInputRewriteRegistration, ToolInputRewriteBinding),
-    super::runtime::ToolRuntimeProviderError,
-> {
+) -> Result<ToolInputRewriteRegistration, super::runtime::ToolRuntimeProviderError> {
     let runtime = context
         .service_snapshot::<ToolRuntimeService>()
         .map_err(|_| ToolRuntimeError::Unavailable)?;
     let namespace = context.context().new_event_namespace();
-    let isolated = context
-        .with_event_namespace(namespace)
-        .map_err(ResourceError::from)?;
     let binding = ToolInputRewriteBinding::new(
         config.scope.clone(),
         config.priority,
         namespace,
-        EventRouting::TargetAndAncestors(isolated.context().event_scope().clone()),
+        EventRouting::TargetAndAncestors(context.context().event_scope().clone()),
         context.cancellation(),
     );
-    let intercept = binding.clone();
-    isolated.on_listen::<ToolInputRewriteEvent, _>(
+    context.on_listen::<ToolInputRewriteEvent, _>(
         ListenerOptions::global(),
         move |registration| {
-            let (entry, layer) = (intercept.clone(), Arc::new(()));
-            Ok(registration
-                .wrap_async(move |call| Assessment::intercept(entry.clone(), layer.clone(), call)))
+            let layer = Arc::new(());
+            Ok(registration.wrap_async(move |call| Assessment::intercept(layer.clone(), call)))
         },
     )?;
-    let (entry, rewriter) = (binding.clone(), config.rewriter.clone());
-    isolated.on(Listener::<ToolInputRewriteEvent>::around(
-        move |_, request, _| {
-            Box::pin(Assessment::produce(
-                entry.clone(),
-                request,
-                rewriter.clone(),
-            ))
-        },
+    let rewriter = config.rewriter.clone();
+    context.on(Listener::<ToolInputRewriteEvent>::around(
+        move |_, request, _| Box::pin(Assessment::produce(request, rewriter.clone())),
     ))?;
     let owned = Arc::new(Mutex::new(None));
     let retiring = owned.clone();
@@ -114,7 +104,7 @@ async fn install(
     let mut receipt = owned.lock().map_err(|_| ToolRuntimeError::Unavailable)?;
     let registration = runtime.register_rewrite(binding.clone())?;
     *receipt = Some(registration.clone());
-    Ok((registration, binding))
+    Ok(registration)
 }
 
 #[cfg(test)]

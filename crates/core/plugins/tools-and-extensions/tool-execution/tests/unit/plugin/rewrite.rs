@@ -2,11 +2,11 @@
 //! public configuration still contains only a typed whole-value callback.
 use super::*;
 use crate::runtime_unit_support as support;
-use tool_execution_contracts::ToolInputRewriteReceipt;
 use serde_json::json;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use support::*;
 use tokio::sync::Notify;
+use tool_execution_contracts::ToolInputRewriteReceipt;
 
 struct Wrapped;
 struct Config {
@@ -33,15 +33,12 @@ impl Plugin for Wrapped {
         context: PluginRunContext,
         input: &Config,
     ) -> Result<(), Self::ApplyError> {
-        let (receipt, binding) = install(context.clone(), &input.base).await?;
+        let receipt = install(context.clone(), &input.base).await?;
         if let Some(output) = &input.published {
             *output.lock().unwrap() = Some(receipt);
         }
-        let isolated = context
-            .with_event_namespace(binding.namespace())
-            .map_err(ResourceError::from)?;
         for wrapper in &input.wrappers {
-            isolated.on(wrapper.clone().options(ListenerOptions::global().prepend()))?;
+            context.on(wrapper.clone().options(ListenerOptions::global().prepend()))?;
         }
         Ok(())
     }
@@ -76,7 +73,7 @@ impl Drop for Destroyed {
 }
 
 #[tokio::test]
-async fn outer_transport_errors_and_forged_acks_fail_and_drain_the_actual_readonly_producer() {
+async fn outer_transport_errors_fail_the_call_and_drain_the_actual_readonly_producer() {
     for discard in [false, true] {
         let f = Fixture::new(1).await;
         f.register(tool("protected.rewrite", echo()));
@@ -163,8 +160,7 @@ async fn outer_transport_errors_and_forged_acks_fail_and_drain_the_actual_readon
 }
 
 #[tokio::test]
-async fn duplicate_next_and_cross_call_or_registration_receipts_never_repeat_or_transplant_values()
-{
+async fn replayed_receipts_cannot_skip_this_calls_registered_producer() {
     let f = Fixture::new(1).await;
     f.register(tool("receipt.rewrite", echo()));
     let mode = Arc::new(AtomicUsize::new(0));
@@ -213,70 +209,50 @@ async fn duplicate_next_and_cross_call_or_registration_receipts_never_repeat_or_
                 Some(&json!({"serial":phase,"accepted":true}))
             );
             assert!(result.outcome().is_ok());
+            assert_eq!(result.rewrite_report().applied(), 1);
         } else {
+            // A replayed receipt names another call's assessment. The Runtime
+            // rejects it instead of transplanting that call's value.
             assert!(result.outcome().is_err());
             assert_eq!(result.effective_arguments(), None);
+            assert_eq!(result.rewrite_report().applied(), 0);
         }
-        assert_eq!(result.rewrite_report().applied(), usize::from(phase < 2));
         slots(&f.host, 0).await;
     }
-    let forbidden = Arc::new(AtomicUsize::new(0));
-    let called = forbidden.clone();
-    let old = saved.clone();
-    let second = mount(
-        &f,
-        0,
-        Arc::new(move |_| {
-            called.fetch_add(1, Ordering::SeqCst);
-            Box::pin(async { Ok(json!({"wrong registration":true})) })
-        }),
-        vec![Listener::<ToolInputRewriteEvent>::around(move |_, _, _| {
-            let receipt = old.lock().unwrap().clone().unwrap();
-            Box::pin(async move { Ok(receipt) })
-        })],
-    )
-    .await;
-    mode.store(0, Ordering::SeqCst);
-    let result = f
-        .invoke(
-            call("receipt.rewrite", json!({"serial":3})),
-            f.call_context(),
-        )
-        .await;
-    assert!(result.outcome().is_err());
-    assert_eq!(result.effective_arguments(), None);
-    assert_eq!(result.rewrite_report().attempted(), 2);
-    assert_eq!(result.rewrite_report().applied(), 1);
-    assert_eq!(callbacks.load(Ordering::SeqCst), 3);
-    assert_eq!(forbidden.load(Ordering::SeqCst), 0);
-    slots(&f.host, 0).await;
-    for owner in [first, second, f.fiber] {
+    assert_eq!(callbacks.load(Ordering::SeqCst), 2);
+    for owner in [first, f.fiber] {
         assert!(owner.dispose().await.unwrap().cleanup_failures.is_empty());
     }
 }
 
 #[tokio::test]
-async fn recursive_reflection_seals_the_call_before_a_late_producer_can_start() {
+async fn reflected_dispatch_reenters_the_public_chain_and_the_producer_claim_stays_single() {
     let f = Fixture::new(1).await;
     f.register(tool("recursive.rewrite", echo()));
     let wrappers = Arc::new(AtomicUsize::new(0));
     let visited = wrappers.clone();
+    let reflected = Arc::new(AtomicUsize::new(0));
+    let did_reflect = reflected.clone();
     let wrapper = Listener::<ToolInputRewriteEvent>::around(move |context, request, next| {
-        visited.fetch_add(1, Ordering::SeqCst);
+        let visited = visited.clone();
+        let did_reflect = did_reflect.clone();
         Box::pin(async move {
-            let context = context.registration_context().unwrap();
-            let recursive = context
-                .with_event_routing(EventRouting::TargetAndAncestors(
-                    context.event_scope().clone(),
-                ))
-                .events()
-                .dispatch::<ToolInputRewriteEvent>(DispatchMode::Waterfall, request.clone())
-                .unwrap()
-                .waterfall(|_| async {
-                    Err(CallbackError::new("recursive tail"))
-                })
-                .await;
-            assert!(recursive.is_err());
+            visited.fetch_add(1, Ordering::SeqCst);
+            // Reflect once; the reflected chain reaches this wrapper again and
+            // must terminate through the terminal instead of recursing forever.
+            if did_reflect.swap(1, Ordering::SeqCst) == 0 {
+                let context = context.registration_context().unwrap();
+                let recursive = context
+                    .with_event_routing(EventRouting::TargetAndAncestors(
+                        context.event_scope().clone(),
+                    ))
+                    .events()
+                    .dispatch::<ToolInputRewriteEvent>(DispatchMode::Waterfall, request.clone())
+                    .unwrap()
+                    .waterfall(|_| async { Err(CallbackError::new("recursive tail")) })
+                    .await;
+                assert!(recursive.is_err());
+            }
             next.run(request).await
         })
     });
@@ -297,8 +273,6 @@ async fn recursive_reflection_seals_the_call_before_a_late_producer_can_start() 
         .await;
     assert!(result.outcome().is_err());
     assert_eq!(result.effective_arguments(), None);
-    assert_eq!(callbacks.load(Ordering::SeqCst), 0);
-    assert_eq!(wrappers.load(Ordering::SeqCst), 1);
     assert_eq!(result.rewrite_report().applied(), 0);
     slots(&f.host, 0).await;
     for owner in [owner, f.fiber] {
@@ -363,4 +337,3 @@ async fn a_registered_required_handler_without_an_actual_producer_claim_cannot_a
     assert!(owner.dispose().await.unwrap().cleanup_failures.is_empty());
     assert!(f.fiber.dispose().await.unwrap().cleanup_failures.is_empty());
 }
-

@@ -9,15 +9,19 @@ pub(super) use guards::{GuardEntry, GuardSnapshot};
 mod names;
 mod query;
 mod rewrite;
-use tool_execution_contracts::{ScopeKey, ToolAccessPolicy, ToolAuthorityVerifier, ToolBeforeRegistration, ToolCatalog, ToolConflictPolicy, ToolDefinition, ToolInfo, ToolName, ToolPolicyId, ToolRegistration, ToolRegistrationOptions, ToolRuntimeError, ToolSchemaQuery, ToolSchemaSnapshot};
-use tool_execution_contracts::{ToolRegistryViewChange, ToolRegistryViewReference};
-use tool_execution_contracts::{ToolBeforeBinding, ToolRegistryChangedNotice};
-pub(super) use execution::{ExecutionEntry, ExecutionSnapshot};
+pub(super) use execution::ExecutionEntry;
 pub(super) use rewrite::RewriteEntry;
 use std::{
     num::NonZeroUsize,
     sync::{Arc, Mutex, MutexGuard},
 };
+use tool_execution_contracts::{
+    ScopeKey, ToolAccessPolicy, ToolAuthorityVerifier, ToolBeforeRegistration, ToolCatalog,
+    ToolConflictPolicy, ToolDefinition, ToolInfo, ToolName, ToolPolicyId, ToolRegistration,
+    ToolRegistrationOptions, ToolRuntimeError, ToolSchemaQuery, ToolSchemaSnapshot,
+};
+use tool_execution_contracts::{ToolBeforeBinding, ToolRegistryChangedNotice};
+use tool_execution_contracts::{ToolRegistryViewChange, ToolRegistryViewReference};
 
 pub(super) struct Entry {
     pub(super) registration: ToolRegistration,
@@ -64,7 +68,6 @@ pub(super) struct AdmissionChecks<'a> {
     pub(super) guards: &'a GuardSnapshot,
     pub(super) before: &'a BeforeSnapshot,
     pub(super) ask: Option<&'a AskSnapshot>,
-    pub(super) execution: &'a ExecutionSnapshot,
     pub(super) after: &'a AfterSnapshot,
     pub(super) rewritten: &'a [tool_execution_contracts::ToolInputRewriteRegistration],
 }
@@ -84,8 +87,9 @@ pub struct LocalToolRegistry {
     view: ToolRegistryViewReference,
     changed: Option<Arc<RegistryObserver>>,
 }
-type RegistryObserver =
-    dyn Fn(ToolRegistryChangedNotice, Option<observability_service_contracts::OperationReference>) + Send + Sync;
+type RegistryObserver = dyn Fn(ToolRegistryChangedNotice, Option<observability_service_contracts::OperationReference>)
+    + Send
+    + Sync;
 impl LocalToolRegistry {
     /// All queries still authorize against live state; the formal writer is
     /// an observation dependency, never an authorization cache or executor.
@@ -151,11 +155,11 @@ impl LocalToolRegistry {
     /// Old policies, snapshots and control handles cannot reopen it. This is a
     /// catalog retirement receipt, not evidence that callbacks have drained.
     pub fn retire(&self) -> Result<(), ToolRuntimeError> {
-        let observation = self
-            .diagnostics
-            .root(observability_service_contracts::OperationKind::Registry(
-                observability_service_contracts::RegistryOperation::Retire,
-            ));
+        let observation =
+            self.diagnostics
+                .root(observability_service_contracts::OperationKind::Registry(
+                    observability_service_contracts::RegistryOperation::Retire,
+                ));
         let mut changed = false;
         let result = (|| {
             let mut state = self
@@ -174,7 +178,6 @@ impl LocalToolRegistry {
             let entries = std::mem::take(&mut state.entries);
             let before = std::mem::take(&mut state.before);
             let ask = std::mem::take(&mut state.ask);
-            let execution = std::mem::take(&mut state.execution);
             let rewrites = std::mem::take(&mut state.rewrites);
             let cached = self.clear_projection_cache();
             let after = std::mem::take(&mut state.after);
@@ -197,7 +200,6 @@ impl LocalToolRegistry {
             drop(entries);
             drop(before);
             drop(ask);
-            drop(execution);
             drop(rewrites);
             drop(after);
             drop(guards);
@@ -305,7 +307,6 @@ impl LocalToolRegistry {
             guards,
             before,
             ask,
-            execution,
             after,
             rewritten,
         } = checks;
@@ -315,7 +316,6 @@ impl LocalToolRegistry {
         // Revalidate the original requested name before dependency checks. A
         // new alias winner must not inherit an old preparation's execution.
         Self::check_requested_in(&state, &entry.registration, &prepared.call().name, access)?;
-        Self::check_execution(&state, access, execution)?;
         Self::check_after(&state, access, after)?;
         Self::check_guards(&state, &entry.registration, guards)?;
         Self::check_required_rewrites_in(
@@ -359,11 +359,11 @@ impl LocalToolRegistry {
         binding: ToolBeforeBinding,
         capacity: usize,
     ) -> Result<ToolBeforeRegistration, ToolRuntimeError> {
-        let observation = self
-            .diagnostics
-            .root(observability_service_contracts::OperationKind::Registry(
-                observability_service_contracts::RegistryOperation::Register,
-            ));
+        let observation =
+            self.diagnostics
+                .root(observability_service_contracts::OperationKind::Registry(
+                    observability_service_contracts::RegistryOperation::Register,
+                ));
         let result = (|| {
             self.authority.validate_scope(binding.scope())?;
             let mut state = self.state()?;
@@ -395,11 +395,11 @@ impl LocalToolRegistry {
         &self,
         registration: &ToolBeforeRegistration,
     ) -> Result<bool, ToolRuntimeError> {
-        let observation = self
-            .diagnostics
-            .root(observability_service_contracts::OperationKind::Registry(
-                observability_service_contracts::RegistryOperation::Unregister,
-            ));
+        let observation =
+            self.diagnostics
+                .root(observability_service_contracts::OperationKind::Registry(
+                    observability_service_contracts::RegistryOperation::Unregister,
+                ));
         let result = (|| {
             self.authority.validate_scope(registration.scope())?;
             let mut state = self.state()?;
@@ -560,21 +560,21 @@ impl ToolCatalog for LocalToolRegistry {
         definition: ToolDefinition,
         options: ToolRegistrationOptions,
     ) -> Result<ToolRegistration, ToolRuntimeError> {
-        let observation = self
-            .diagnostics
-            .root(observability_service_contracts::OperationKind::Registry(
-                observability_service_contracts::RegistryOperation::Register,
-            ));
+        let observation =
+            self.diagnostics
+                .root(observability_service_contracts::OperationKind::Registry(
+                    observability_service_contracts::RegistryOperation::Register,
+                ));
         let result = self.register_precompiled(scope, definition, options, None, &observation);
         observation.result(result)
     }
 
     fn unregister(&self, registration: &ToolRegistration) -> Result<bool, ToolRuntimeError> {
-        let observation = self
-            .diagnostics
-            .root(observability_service_contracts::OperationKind::Registry(
-                observability_service_contracts::RegistryOperation::Unregister,
-            ));
+        let observation =
+            self.diagnostics
+                .root(observability_service_contracts::OperationKind::Registry(
+                    observability_service_contracts::RegistryOperation::Unregister,
+                ));
         let result = (|| {
             self.authority.validate_scope(registration.scope())?;
             let mut state = self.state()?;
@@ -635,9 +635,11 @@ impl ToolCatalog for LocalToolRegistry {
         name: &ToolName,
         access: &ToolAccessPolicy,
     ) -> Result<Option<ToolInfo>, ToolRuntimeError> {
-        let observation = self.diagnostics.root(observability_service_contracts::OperationKind::Query(
-            observability_service_contracts::QueryOperation::Lookup,
-        ));
+        let observation =
+            self.diagnostics
+                .root(observability_service_contracts::OperationKind::Query(
+                    observability_service_contracts::QueryOperation::Lookup,
+                ));
         let result = (|| {
             self.authority.validate_policy(access)?;
             let state = self.state()?;

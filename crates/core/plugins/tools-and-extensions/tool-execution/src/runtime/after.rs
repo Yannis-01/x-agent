@@ -2,16 +2,16 @@
 use super::{
     engine::{Call, RuntimeEngine},
     owner::{ExecutionPermit, HostInner, in_call_owner},
-    registry::{AfterEntry, AfterSnapshot},
+    registry::AfterSnapshot,
     schema::within_limits,
 };
-use cordis_plugin_sdk::{CallbackError, DispatchMode, ListenerCall, ListenerResult};
+use cordis_plugin_sdk::{CallbackError, DispatchMode, EventRouting, ListenerCall, ListenerResult};
 use core_contracts::*;
-use tool_execution_contracts::*;
-use observability_service_contracts::{OperationErrorClass, OperationFact, OperationOutcome, RecordedAfterOutcome, RuntimeOperationStage};
-use tool_execution_contracts::{ToolAfterHandler, ToolAfterInput, ToolCancellationView, ToolOutputDraft, ToolPolicyInput, ToolRawOutput, ToolResult, ToolRuntimeError};
-use tool_execution_contracts::{ToolAfterBinding, ToolAfterEvent, ToolAfterReceipt, ToolAfterRequest};
 use futures_util::FutureExt;
+use observability_service_contracts::{
+    OperationErrorClass, OperationFact, OperationOutcome, RecordedAfterOutcome,
+    RuntimeOperationStage,
+};
 use std::{
     future::Future,
     panic::AssertUnwindSafe,
@@ -19,6 +19,11 @@ use std::{
     time::Instant,
 };
 use tokio::sync::{Notify, oneshot};
+use tool_execution_contracts::{ToolAfterEvent, ToolAfterReceipt, ToolAfterRequest};
+use tool_execution_contracts::{
+    ToolAfterHandler, ToolAfterInput, ToolCancellationView, ToolOutputDraft, ToolPolicyInput,
+    ToolRawOutput, ToolResult, ToolRuntimeError,
+};
 
 struct EffectOwner(Option<ExecutionPermit>);
 impl Drop for EffectOwner {
@@ -29,7 +34,6 @@ impl Drop for EffectOwner {
     }
 }
 pub(crate) struct Assessment {
-    entry: Arc<AfterEntry>,
     input: Arc<ToolAfterInput>,
     host: Arc<HostInner>,
     call_owner: Arc<()>,
@@ -53,13 +57,8 @@ struct Receipt {
     candidate: Arc<ToolOutputDraft>,
 }
 impl Assessment {
-    fn check(
-        &self,
-        binding: &ToolAfterBinding,
-        request: &ToolAfterRequest,
-    ) -> Result<(), CallbackError> {
-        if !binding.same_instance(&self.entry.binding)
-            || !std::ptr::eq(request.input(), self.input.as_ref())
+    fn check(&self, request: &ToolAfterRequest) -> Result<(), CallbackError> {
+        if !std::ptr::eq(request.input(), self.input.as_ref())
             || !request
                 .binding::<Arc<Self>>()
                 .is_some_and(|a| std::ptr::eq(a.as_ref(), self))
@@ -80,11 +79,10 @@ impl Assessment {
     }
     fn begin(
         self: &Arc<Self>,
-        binding: &ToolAfterBinding,
         request: &ToolAfterRequest,
         layer: &Arc<()>,
     ) -> Result<Layer, CallbackError> {
-        self.check(binding, request)?;
+        self.check(request)?;
         let actor = self
             .effects
             .upgrade()
@@ -93,12 +91,7 @@ impl Assessment {
             .state
             .lock()
             .map_err(|_| CallbackError::new("output governance unavailable"))?;
-        if state.closing
-            || state.failed
-            || !binding.is_active()
-            || !binding.producer().is_ready()
-            || state.layers.iter().any(|old| Arc::ptr_eq(old, layer))
-        {
+        if state.closing || state.failed || state.layers.iter().any(|old| Arc::ptr_eq(old, layer)) {
             drop(state);
             self.fail();
             return Err(CallbackError::new(
@@ -160,13 +153,10 @@ impl Assessment {
     async fn interrupted(&self) {
         let mut tick = tokio::time::interval(self.host.limits.cancellation_poll);
         loop {
-            if self.stop.is_cancelled()
-                || !self.entry.binding.is_active()
-                || Instant::now() >= self.input.governance_deadline()
-            {
+            if self.stop.is_cancelled() || Instant::now() >= self.input.governance_deadline() {
                 return;
             }
-            tokio::select! { biased; ()=self.entry.binding.cancelled()=>return, _=tick.tick()=>{} }
+            tokio::select! { biased; _=tick.tick()=>{} }
         }
     }
     fn valid(&self, receipt: &ToolAfterReceipt) -> bool {
@@ -186,7 +176,6 @@ impl Assessment {
             })
     }
     pub(crate) async fn produce(
-        binding: ToolAfterBinding,
         request: ToolAfterRequest,
         handler: ToolAfterHandler,
     ) -> Result<ToolAfterReceipt, CallbackError> {
@@ -194,13 +183,13 @@ impl Assessment {
             .binding::<Arc<Self>>()
             .ok_or_else(|| CallbackError::new("missing output governance assessment"))?
             .clone();
-        a.check(&binding, &request)?;
+        a.check(&request)?;
         {
             let mut state = a
                 .state
                 .lock()
                 .map_err(|_| CallbackError::new("output governance unavailable"))?;
-            if state.closing || state.failed || state.claimed || !binding.is_active() {
+            if state.closing || state.failed || state.claimed {
                 drop(state);
                 a.fail();
                 return Err(CallbackError::new(
@@ -219,9 +208,6 @@ impl Assessment {
         let running = a.clone();
         a.owned(async move {
             let _completed = completed;
-            if !running.entry.binding.is_active() || !running.entry.binding.producer().is_ready() {
-                return Err(CallbackError::new("output governance owner not ready"));
-            }
             let draft = handler(running.input.clone())
                 .await
                 .map_err(|_| CallbackError::new("output governance producer failed"))?;
@@ -238,7 +224,6 @@ impl Assessment {
                     .map_err(|_| CallbackError::new("output governance unavailable"))?;
                 if state.failed
                     || running.stop.is_cancelled()
-                    || !running.entry.binding.is_active()
                     || Instant::now() >= running.input.governance_deadline()
                 {
                     return Err(CallbackError::new("late output governance candidate"));
@@ -254,7 +239,6 @@ impl Assessment {
         .await
     }
     pub(crate) async fn intercept(
-        binding: ToolAfterBinding,
         layer: Arc<()>,
         call: ListenerCall,
     ) -> Result<ListenerResult, CallbackError> {
@@ -265,7 +249,7 @@ impl Assessment {
             .binding::<Arc<Self>>()
             .ok_or_else(|| CallbackError::new("missing output governance assessment"))?
             .clone();
-        let active = a.begin(&binding, request, &layer)?;
+        let active = a.begin(request, &layer)?;
         let _active = active;
         // Native call frames are task-local in e618. Transport wrappers stay
         // on that frame; only the typed governance producer may perform effects
@@ -363,14 +347,10 @@ fn valid_draft(draft: &ToolOutputDraft, host: &HostInner) -> bool {
 async fn evaluate(
     engine: &RuntimeEngine,
     call: &Arc<Call>,
-    entry: &Arc<AfterEntry>,
     execution: Arc<ToolPolicyInput>,
     raw: ToolRawOutput,
     previous: Arc<ToolResult>,
 ) -> Result<Arc<ToolOutputDraft>, ToolRuntimeError> {
-    if !entry.binding.is_active() || !entry.binding.producer().is_published(&engine.context) {
-        return Err(ToolRuntimeError::Unavailable);
-    }
     let deadline = Instant::now()
         .checked_add(engine.host.limits.governance_timeout)
         .ok_or(ToolRuntimeError::Unavailable)?;
@@ -383,13 +363,12 @@ async fn evaluate(
         deadline,
         call.feedback(engine),
     ));
-    let effects = Arc::new(EffectOwner(Some(engine.host.reserve_after(
-        engine.generation.clone(),
-        call.owner.clone(),
-        entry.registration.clone(),
-    )?)));
+    let effects = Arc::new(EffectOwner(Some(
+        engine
+            .host
+            .reserve_callback(engine.generation.clone(), call.owner.clone())?,
+    )));
     let a = Arc::new(Assessment {
-        entry: entry.clone(),
         input: input.clone(),
         host: engine.host.clone(),
         call_owner: call.owner.clone(),
@@ -399,40 +378,14 @@ async fn evaluate(
         changed: Notify::new(),
     });
     let request = ToolAfterRequest::new(input, a.clone());
-    let context = engine
+    let selected = engine
         .context
-        .with_event_namespace(entry.binding.namespace())
-        .map_err(|_| ToolRuntimeError::Unavailable)?;
-    let selected = context
-        .with_event_routing(entry.binding.routing().clone())
+        .with_event_routing(EventRouting::Broadcast)
         .events()
-        .dispatch::<ToolAfterEvent>(DispatchMode::Waterfall, request.clone())
+        .dispatch::<ToolAfterEvent>(DispatchMode::Waterfall, request)
         .map_err(|_| ToolRuntimeError::Unavailable)?;
-    let producer = entry.binding.producer();
-    let producer_context = engine
-        .context
-        .with_event_namespace(producer.namespace())
-        .map_err(|_| ToolRuntimeError::Unavailable)?;
-    let selected_producer = producer_context
-        .with_event_routing(producer.routing())
-        .events()
-        .dispatch::<ToolAfterEvent>(DispatchMode::Waterfall, request.clone())
-        .map_err(|_| ToolRuntimeError::Unavailable)?;
-    let producer = Mutex::new(Some(selected_producer));
-    let dispatched = selected.waterfall(move |request| {
-        let producer = producer.lock().ok().and_then(|mut slot| slot.take());
-        async move {
-            let Some(producer) = producer else {
-                return Err(CallbackError::new("registered governance producer absent"));
-            };
-            producer
-                .waterfall(|_| async {
-                    Err(CallbackError::new("registered governance producer absent"))
-                })
-                .await
-                .map_err(CallbackError::with_source)
-        }
-    });
+    let dispatched = selected
+        .waterfall(|_| async { Err(CallbackError::new("registered governance producer absent")) });
     tokio::pin!(dispatched);
     let returned = tokio::select! {
         biased;
@@ -458,41 +411,31 @@ pub(super) async fn govern(
     raw: ToolRawOutput,
     result: ToolResult,
 ) -> Result<ToolResult, ToolRuntimeError> {
-    let mut previous = Arc::new(result);
-    for entry in &snapshot.entries {
-        let observation = call.diagnostics.child(RuntimeOperationStage::After);
-        let result = evaluate(
-            engine,
-            call,
-            entry,
-            input.clone(),
-            raw.clone(),
-            previous.clone(),
-        )
-        .await;
-        let failed_outcome = result
-            .as_ref()
-            .err()
-            .map(super::diagnostics::error_outcome)
-            .unwrap_or(OperationOutcome::Error(OperationErrorClass::Execution));
-        match result {
-            Ok(draft) if call.context_data.append(draft.context.clone()).is_ok() => {
-                observation.fact(OperationFact::After(RecordedAfterOutcome::Applied));
-                observation.outcome(OperationOutcome::Success);
-                previous = Arc::new(draft.result.clone())
-            }
-            _ if snapshot.required.contains(entry.registration.id()) => {
-                observation.fact(OperationFact::After(RecordedAfterOutcome::RequiredFailed));
-                observation.outcome(failed_outcome);
-                return Err(ToolRuntimeError::Execution {
-                    detail: "required output governance did not complete".into(),
-                });
-            }
-            _ => {
-                observation.fact(OperationFact::After(RecordedAfterOutcome::OptionalFallback));
-                observation.outcome(failed_outcome);
-            } // Optional fallback is observed at its actual branch, never guessed from Completed.
+    let observation = call.diagnostics.child(RuntimeOperationStage::After);
+    let original = Arc::new(result);
+    let outcome = evaluate(engine, call, input, raw, original.clone()).await;
+    let failed_outcome = outcome
+        .as_ref()
+        .err()
+        .map(super::diagnostics::error_outcome)
+        .unwrap_or(OperationOutcome::Error(OperationErrorClass::Execution));
+    match outcome {
+        Ok(draft) if call.context_data.append(draft.context.clone()).is_ok() => {
+            observation.fact(OperationFact::After(RecordedAfterOutcome::Applied));
+            observation.outcome(OperationOutcome::Success);
+            Ok(draft.result.clone())
+        }
+        _ if !snapshot.required.is_empty() => {
+            observation.fact(OperationFact::After(RecordedAfterOutcome::RequiredFailed));
+            observation.outcome(failed_outcome);
+            Err(ToolRuntimeError::Execution {
+                detail: "required output governance did not complete".into(),
+            })
+        }
+        _ => {
+            observation.fact(OperationFact::After(RecordedAfterOutcome::OptionalFallback));
+            observation.outcome(failed_outcome);
+            Ok(original.as_ref().clone())
         }
     }
-    Ok(previous.as_ref().clone())
 }
