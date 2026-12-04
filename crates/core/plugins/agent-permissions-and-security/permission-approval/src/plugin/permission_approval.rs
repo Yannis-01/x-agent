@@ -331,15 +331,19 @@ impl Plugin for PermissionApprovalPlugin {
             permission_approval.clone(),
         ));
         ctx.on::<ToolAskEvent>(
-            Listener::around(move |_, request: ToolAskRequest, _| {
+            Listener::around(move |_, request: ToolAskRequest, next| {
                 let handler = handler.clone();
                 Box::pin(async move {
-                    Ok(
-                        crate::permission_approval::handle_tool_execute_ask::handle_tool_ask(
-                            &handler, &request,
-                        )
-                        .await,
+                    // 这个事件是公共的。审批插件接管这次询问时直接给出结论，不再往下传，避免重复向用户询问；
+                    // 不接管时让事件继续传给后面的监听。
+                    match crate::permission_approval::handle_tool_execute_ask::handle_tool_ask(
+                        &handler, &request,
                     )
+                    .await
+                    {
+                        Some(result) => Ok(result),
+                        None => next.run(request).await,
+                    }
                 })
             })
             .options(ListenerOptions::global()),
