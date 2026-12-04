@@ -19,7 +19,26 @@ def render(data):
     rows += ["];", "/// Reserved identities only: no provider is mounted and no request schema is advertised as stable.", "pub const RESERVED_PORTS: &[ReservedPortContract] = &["]
     for item in data["plugins"]:
         if item["delivery"]=="reserved": rows.append("    ReservedPortContract { plugin_id: "+json.dumps(item["plugin_id"])+", service_name: "+json.dumps("codeagent."+item["plugin_id"].replace("_",".")+".v0")+", draft_version: 0 },")
-    rows += ["];"]
+    rows += ["];",
+             "/// Resolve a logical plugin by its stable ID; the lookup is const-folded by rustc.",
+             "pub const fn find(plugin_id: &str) -> Option<&'static LogicalPluginDescriptor> {",
+             "    let mut index = 0;",
+             "    while index < BUILTIN_PLUGINS.len() {",
+             "        let candidate = BUILTIN_PLUGINS[index].plugin_id.as_bytes();",
+             "        let wanted = plugin_id.as_bytes();",
+             "        let mut matched = candidate.len() == wanted.len();",
+             "        let mut byte = 0;",
+             "        while matched && byte < wanted.len() {",
+             "            matched = candidate[byte] == wanted[byte];",
+             "            byte += 1;",
+             "        }",
+             "        if matched {",
+             "            return Some(&BUILTIN_PLUGINS[index]);",
+             "        }",
+             "        index += 1;",
+             "    }",
+             "    None",
+             "}"]
     return "\n".join(rows)+"\n"
 def generate(root=ROOT,check=False):
     data=json.loads((root/"contracts/core-plugins.json").read_text(encoding="utf-8"))

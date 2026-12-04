@@ -18,7 +18,7 @@ async fn memory_requires_sqlite_and_searches_the_committed_scope() {
         .spawn(PreparedPlugin::prepare(SqliteMemoryPlugin, ()).unwrap())
         .await
         .unwrap();
-    assert!(context.lookup_service::<MemoryService>().is_err());
+    assert!(context.get::<MemoryService>().is_err());
 
     let store = SqliteStore::open_in_memory().unwrap();
     let writer = SqliteMemory::new(store.clone());
@@ -32,8 +32,8 @@ async fn memory_requires_sqlite_and_searches_the_committed_scope() {
     let memory = timeout(Duration::from_secs(5), async {
         let mut revision = prior_revision;
         loop {
-            if let Ok(memory) = context.lookup_service::<MemoryService>() {
-                break memory;
+            if let Ok(memory) = context.get::<MemoryService>() {
+                break memory.trace(context.clone()).original().clone();
             }
             revision = memory_fiber.wait_state(revision).await.unwrap().revision;
         }
@@ -77,7 +77,7 @@ async fn memory_requires_sqlite_and_searches_the_committed_scope() {
     storage_fiber.dispose().await.unwrap();
     timeout(Duration::from_secs(5), async {
         let mut revision = prior_revision;
-        while context.lookup_service::<MemoryService>().is_ok() {
+        while context.get::<MemoryService>().is_ok() {
             revision = memory_fiber.wait_state(revision).await.unwrap().revision;
         }
     })

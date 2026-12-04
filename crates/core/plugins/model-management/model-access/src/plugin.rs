@@ -43,7 +43,7 @@ impl<P: KernelModelProvider + 'static> Plugin for ModelProviderPlugin<P> {
         context: PluginRunContext,
         provider: &Arc<P>,
     ) -> Result<(), ResourceError> {
-        context.provide(Arc::new(ModelProviderService::managed(
+        context.provide(Arc::new(model_inference_support::managed_model_provider(
             provider.clone(),
             context.cancellation(),
         )))?;

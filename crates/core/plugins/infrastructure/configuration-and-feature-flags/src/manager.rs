@@ -1,9 +1,10 @@
 //! 可被 Session 和 Turn 固定引用的配置快照，以及原子切换和回滚。
 
 use crate::{
-    ConfigError, FieldChange, PlatformLoginProfile, PluginCatalog, Profile, Runtime, UpdatePolicy,
-    changes::{changes, hash},
-    plugins::{initial_profiles, validate_plugins},
+    ConfigError, FieldChange, PlatformLoginProfile, PlatformLoginProfileExt, PluginCatalog,
+    Profile, ProfileExt, Runtime, UpdatePolicy,
+    profile_changes::{changes, hash},
+    profile_plugins::{initial_profiles, validate_plugins},
 };
 use std::{
     sync::Arc,

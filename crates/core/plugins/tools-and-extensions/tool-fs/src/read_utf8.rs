@@ -1,0 +1,328 @@
+//! R0 UTF-8 text Read. No read-state, unchanged stub, history or editing proof.
+use crate::file_workflow::{FileControl, ReadUtf8Options, expand, normalize, unc};
+use crate::kia_files::{KIA_FILE_DENY_MESSAGE, KiaFileInterceptor};
+use cordis_plugin_sdk::GenerationCancellation;
+use fs_contracts::{FileSystemService, FsErrorCode};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+use tool_execution_contracts::*;
+
+pub const READ_TOOL_NAME: &str = "Read";
+pub const READ_BYTE_LIMIT: usize = 256 * 1024;
+pub const READ_DEFAULT_LINES: u32 = 2000;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Input {
+    file_path: String,
+    offset: Option<Value>,
+    limit: Option<Value>,
+    pages: Option<String>,
+}
+fn invalid(detail: &str) -> ToolRuntimeError {
+    ToolRuntimeError::InvalidInput {
+        name: ToolName::new(READ_TOOL_NAME).expect("constant name"),
+        detail: detail.into(),
+    }
+}
+fn positive(value: Option<&Value>, default: u32) -> Result<u32, ToolRuntimeError> {
+    match value {
+        None => Ok(default),
+        Some(v) => v
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|n| *n > 0)
+            .or_else(|| {
+                v.as_f64()
+                    .filter(|n| *n >= 1.0 && *n <= f64::from(u32::MAX) && n.fract() == 0.0)
+                    .map(|n| n as u32)
+            })
+            .ok_or_else(|| invalid("offset and limit must be positive integral u32 values")),
+    }
+}
+fn parse(value: &Value) -> Result<(Input, u32, u32), ToolRuntimeError> {
+    if ["offset", "limit", "pages"]
+        .iter()
+        .any(|k| value.get(k).is_some_and(Value::is_null))
+    {
+        return Err(invalid(
+            "optional fields must have their declared type when present",
+        ));
+    }
+    let input: Input = serde_json::from_value(value.clone())
+        .map_err(|_| invalid("expected file_path and optional offset, limit, pages only"))?;
+    if input.file_path.is_empty() || input.file_path.contains('\0') {
+        return Err(invalid("file_path must be nonempty and NUL-free"));
+    }
+    let offset = positive(input.offset.as_ref(), 1)?;
+    let limit = positive(input.limit.as_ref(), READ_DEFAULT_LINES)?;
+    Ok((input, offset, limit))
+}
+pub(crate) fn rewrite(value: Value, options: &ReadUtf8Options) -> Result<Value, ToolRuntimeError> {
+    let (input, offset, limit) = parse(&value)?;
+    let path = expand(&input.file_path, &options.main_cwd, options.home.as_deref())
+        .map_err(|_| invalid("path cannot be normalized as an absolute local path"))?;
+    let path = path
+        .to_str()
+        .ok_or_else(|| invalid("normalized path is not UTF-8"))?;
+    let mut effective = json!({"file_path":path,"offset":offset,"limit":limit});
+    if let Some(pages) = input.pages {
+        effective["pages"] = json!(pages);
+    }
+    Ok(effective)
+}
+pub(crate) async fn preflight(
+    options: &ReadUtf8Options,
+    kia: &Arc<dyn KiaFileInterceptor>,
+    owner: GenerationCancellation,
+    input: Arc<ToolPolicyInput>,
+) -> Result<PreToolDecision, ToolRuntimeError> {
+    let (args, _, _) = parse(input.effective_arguments())?;
+    let path = Path::new(&args.file_path);
+    let control = FileControl::new(
+        input.origin().clone(),
+        input.cancellation().clone(),
+        owner,
+        options.cancellation_poll,
+    );
+    if !control.kia(kia, &options.main_cwd, path).await? {
+        return Ok(PreToolDecision::Deny {
+            reason: KIA_FILE_DENY_MESSAGE.into(),
+        });
+    }
+    if !options.grants.allows(path) {
+        return Ok(PreToolDecision::Deny {
+            reason: "Read path is outside explicit grants or is denied".into(),
+        });
+    }
+    if unc(path) {
+        return Ok(PreToolDecision::Ask {
+            reason: "Read requires approval for this explicitly granted network path".into(),
+        });
+    }
+    Ok(PreToolDecision::Allow)
+}
+pub(crate) fn definition(
+    options: Arc<ReadUtf8Options>,
+    fs: Arc<FileSystemService>,
+    kia: Arc<dyn KiaFileInterceptor>,
+    owner: GenerationCancellation,
+    capabilities: Vec<ToolCapability>,
+    rewrite: ToolInputRewriteRegistration,
+    policy: ToolPolicyId,
+) -> Result<ToolDefinition, ToolRuntimeError> {
+    Ok(ToolDefinition::new(
+        ToolName::new(READ_TOOL_NAME)?,
+        "Read UTF-8 text as numbered lines. file_path is required; offset is 1-based, limit defaults to 2000. This text-only assembly supports complete lines up to 256 KiB and verified small token budgets; pages and media formats are unavailable. It grants no editing baseline.",
+        json!({"type":"object","additionalProperties":false,"required":["file_path"],"properties":{
+            "file_path":{"type":"string","minLength":1},"offset":{"type":"number"},"limit":{"type":"number"},"pages":{"type":"string"}}}),
+        capabilities, Some(Arc::new(|_| Ok(ToolExecutionMode::Parallel))),
+        Arc::new(move |execution| {
+            let (options, fs, kia, owner) = (options.clone(), fs.clone(), kia.clone(), owner.clone());
+            Box::pin(async move { execute(&options, &fs, &kia, owner, execution).await })
+        }), Arc::new(describe),
+    )?.with_effect(ToolEffect::ReadOnly)
+        .with_subject_path(Arc::new(|value| {
+            value
+                .get("file_path")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        }))
+        .with_required_rewrites(vec![rewrite])
+        .with_required_before(vec![policy])
+        .with_validate_input(Arc::new(|v| parse(v).map(|_| ()))))
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Output {
+    content: String,
+    offset: u32,
+    lines_read: u32,
+    next_offset: u64,
+    has_more: bool,
+    byte_truncated: bool,
+    oversized_line: bool,
+    error: Option<String>,
+}
+fn raw(output: Output) -> Result<ToolBodyOutput, ToolRuntimeError> {
+    serde_json::to_value(output)
+        .map(|v| ToolBodyOutput::Produced(ToolRawOutput::new(v)))
+        .map_err(|_| ToolRuntimeError::Execution {
+            detail: "Read output serialization failed".into(),
+        })
+}
+fn known(message: &str, offset: u32) -> Result<ToolBodyOutput, ToolRuntimeError> {
+    raw(Output {
+        content: message.into(),
+        offset,
+        lines_read: 0,
+        next_offset: u64::from(offset),
+        has_more: false,
+        byte_truncated: false,
+        oversized_line: false,
+        error: Some(message.into()),
+    })
+}
+fn denied() -> ToolBodyOutput {
+    ToolBodyOutput::Denied {
+        reason: "Read target is denied by file preflight".into(),
+        code: Some("file_access_denied".into()),
+    }
+}
+async fn execute(
+    options: &ReadUtf8Options,
+    fs: &FileSystemService,
+    kia: &Arc<dyn KiaFileInterceptor>,
+    owner: GenerationCancellation,
+    execution: ToolExecution,
+) -> Result<ToolBodyOutput, ToolRuntimeError> {
+    let (input, offset, limit) = parse(execution.prepared().effective_arguments())?;
+    let path = PathBuf::from(&input.file_path);
+    let request = execution.prepared().context().request();
+    let control = FileControl::new(
+        ToolCallOrigin::from_context(request),
+        ToolCancellationView::new(request.cancellation_token.clone()),
+        owner,
+        options.cancellation_poll,
+    );
+    // Recheck after all global policies, Ask and guards. KIA is deliberately
+    // before even resolve/stat. Pass is never used as a permission grant.
+    if !control.kia(kia, &options.main_cwd, &path).await? || !options.grants.allows(&path) {
+        return Ok(denied());
+    }
+    if input.pages.is_some() {
+        return known("pages is unavailable in this UTF-8 text assembly", offset);
+    }
+    let extension = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if ["ipynb", "pdf", "png", "jpg", "jpeg", "gif", "webp"].contains(&extension.as_str()) {
+        return known(
+            "This format requires a later Read channel; UTF-8 text only is available",
+            offset,
+        );
+    }
+    let target = match control
+        .run(fs.resolve(&path, None, control.signal()))
+        .await?
+    {
+        Ok(t) => t,
+        Err(e) => return fs_error(e, offset),
+    };
+    let physical = normalize(target.key().as_path()).map_err(|_| ToolRuntimeError::Unavailable)?;
+    if !control.kia(kia, &options.main_cwd, &physical).await?
+        || !options.grants.allows(&physical)
+        || (unc(&physical) && !unc(&path))
+    {
+        return Ok(denied());
+    }
+    let read = match control.run(fs.read_text(&target, control.signal())).await? {
+        Ok(read) => read,
+        Err(e) => return fs_error(e, offset),
+    };
+    let output = line_view(&read.text, offset, limit);
+    // No tokenizer is installed in R0. Only the specified conservative coarse
+    // fast path is claimed. Outside it, return a known business refusal, never
+    // an invented precise token count or silently token-truncated output.
+    let divisor = if ["json", "jsonl"].contains(&extension.as_str()) {
+        2
+    } else {
+        4
+    };
+    let chars = output.content.chars().count().saturating_add(256);
+    let estimate = chars.div_ceil(divisor);
+    if estimate > options.max_output_tokens as usize / 4 {
+        return known(
+            "Read token budget cannot be verified without a tokenizer; use a smaller offset/limit segment",
+            offset,
+        );
+    }
+    raw(output)
+}
+fn fs_error(error: fs_contracts::FsError, offset: u32) -> Result<ToolBodyOutput, ToolRuntimeError> {
+    match error.code {
+        FsErrorCode::Aborted => Err(ToolRuntimeError::Cancelled),
+        FsErrorCode::Unavailable => Err(ToolRuntimeError::Unavailable),
+        FsErrorCode::IoError => Err(ToolRuntimeError::Execution {
+            detail: "Read filesystem operation did not complete with a known result".into(),
+        }),
+        code => known(
+            match code {
+                FsErrorCode::NotFound => "File does not exist",
+                FsErrorCode::NotText => "File is not supported UTF-8 text",
+                FsErrorCode::NotRegularFile => "Read requires a regular file",
+                FsErrorCode::PermissionDenied => "Host permissions denied the read",
+                FsErrorCode::TooLarge => {
+                    "File exceeds the provider text limit; large-file streaming is not available in this assembly"
+                }
+                FsErrorCode::StaleVersion => "File changed while being read; retry Read",
+                _ => "Filesystem rejected the read",
+            },
+            offset,
+        ),
+    }
+}
+fn line_view(text: &str, offset: u32, limit: u32) -> Output {
+    let mut output = Output {
+        content: String::new(),
+        offset,
+        lines_read: 0,
+        next_offset: u64::from(offset),
+        has_more: false,
+        byte_truncated: false,
+        oversized_line: false,
+        error: None,
+    };
+    let mut lines = text
+        .split_inclusive('\n')
+        .enumerate()
+        .skip(offset as usize - 1)
+        .peekable();
+    for _ in 0..limit {
+        let Some((index, line)) = lines.peek() else {
+            break;
+        };
+        let prefix = format!("{}\t", index + 1);
+        if output
+            .content
+            .len()
+            .saturating_add(prefix.len())
+            .saturating_add(line.len())
+            > READ_BYTE_LIMIT
+        {
+            output.byte_truncated = true;
+            output.oversized_line = output.lines_read == 0;
+            break;
+        }
+        output.content.push_str(&prefix);
+        output.content.push_str(line);
+        output.lines_read += 1;
+        lines.next();
+    }
+    output.has_more = lines.peek().is_some();
+    output.next_offset += u64::from(output.lines_read);
+    output
+}
+fn describe(raw: &ToolRawOutput) -> Result<ToolResult, ToolRuntimeError> {
+    let output: Output =
+        serde_json::from_value(raw.value().clone()).map_err(|_| ToolRuntimeError::Execution {
+            detail: "Read descriptor received invalid raw output".into(),
+        })?;
+    Ok(ToolResult {
+        content: output.content,
+        structured: Some(
+            json!({"kind":"text","offset":output.offset,"lines_read":output.lines_read,
+            "next_offset":output.next_offset,"has_more":output.has_more,"byte_truncated":output.byte_truncated,
+            "oversized_line":output.oversized_line,"error":output.error}),
+        ),
+        truncated: output.byte_truncated,
+        is_error: output.error.is_some(),
+    })
+}

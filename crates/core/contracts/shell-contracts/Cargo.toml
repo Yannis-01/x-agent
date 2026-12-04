@@ -1,0 +1,14 @@
+[package]
+name = "shell-contracts"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Contracts of the tool_shell plugin: provider-neutral shell port and Service slot"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
+
+[dependencies]
+cordis-rs = { workspace = true }
+core-contracts = { workspace = true }
+thiserror = "2"

@@ -37,6 +37,7 @@ impl SqliteStore {
             snapshot_commit_notifier: None,
             write_observer: None,
             queue_limit: QUEUE_LIMIT,
+            fact_delivery: Default::default(),
         };
         store.initialize()?;
         Ok(store)
@@ -81,6 +82,7 @@ impl SqliteStore {
             snapshot_commit_notifier: None,
             write_observer: None,
             queue_limit: QUEUE_LIMIT,
+            fact_delivery: Default::default(),
         };
         store.initialize()?;
         // 内存和 SQLite 临时库没有可供第二个连接打开的持久文件。
@@ -176,7 +178,7 @@ impl SqliteStore {
             let result = guard
                 .transaction()
                 .map_err(StorageError::from)
-                .and_then(|transaction| finish_transaction(transaction, f));
+                .and_then(|transaction| finish_transaction(&self.fact_delivery, transaction, f));
             let result = self.observe_runtime_result(result);
             let committed = result.is_ok();
             self.observe_snapshot_commit(guard, result, committed)
@@ -191,7 +193,11 @@ impl SqliteStore {
         self.observe_write_transaction(|| {
             let mut guard = self.idle_writer()?;
             self.require_runtime_writable()?;
-            let result = self.observe_runtime_result(immediate_write_transaction(&mut guard, f));
+            let result = self.observe_runtime_result(immediate_write_transaction(
+                &self.fact_delivery,
+                &mut guard,
+                f,
+            ));
             let committed = result.is_ok();
             self.observe_snapshot_commit(guard, result, committed)
         })
@@ -202,14 +208,18 @@ impl SqliteStore {
         &self,
         f: impl FnOnce(&rusqlite::Transaction<'_>) -> StorageResult<T>,
     ) -> StorageResult<T> {
-        self.with_full_sync(|connection| finish_transaction(connection.transaction()?, f))
+        self.with_full_sync(|connection| {
+            finish_transaction(&self.fact_delivery, connection.transaction()?, f)
+        })
     }
 
     pub(super) fn with_durable_immediate_write_transaction<T>(
         &self,
         f: impl FnOnce(&rusqlite::Transaction<'_>) -> StorageResult<T>,
     ) -> StorageResult<T> {
-        self.with_full_sync(|connection| immediate_write_transaction(connection, f))
+        self.with_full_sync(|connection| {
+            immediate_write_transaction(&self.fact_delivery, connection, f)
+        })
     }
 
     fn with_full_sync<T>(
@@ -255,29 +265,31 @@ impl SqliteStore {
 }
 
 fn finish_transaction<T>(
+    delivery: &super::events::FactDelivery,
     transaction: rusqlite::Transaction<'_>,
     f: impl FnOnce(&rusqlite::Transaction<'_>) -> StorageResult<T>,
 ) -> StorageResult<T> {
     let value = match f(&transaction) {
         Ok(value) => value,
         Err(error) => {
-            super::events::settle_staged_facts(false);
+            delivery.settle(false);
             return Err(error);
         }
     };
     match transaction.commit() {
         Ok(()) => {
-            super::events::settle_staged_facts(true);
+            delivery.settle(true);
             Ok(value)
         }
         Err(error) => {
-            super::events::settle_staged_facts(false);
+            delivery.settle(false);
             Err(error.into())
         }
     }
 }
 
 fn immediate_write_transaction<T>(
+    delivery: &super::events::FactDelivery,
     connection: &mut Connection,
     f: impl FnOnce(&rusqlite::Transaction<'_>) -> StorageResult<T>,
 ) -> StorageResult<T> {
@@ -292,7 +304,7 @@ fn immediate_write_transaction<T>(
     let value = match f(&transaction) {
         Err(StorageError::Sqlite(error)) if is_lock_contention(&error) => {
             // 回调可能已修改多张表，必须证明回滚成功后才能建议重放命令。
-            super::events::settle_staged_facts(false);
+            delivery.settle(false);
             return if transaction.rollback().is_ok() {
                 Err(StorageError::WriteContention)
             } else {
@@ -300,7 +312,7 @@ fn immediate_write_transaction<T>(
             };
         }
         Err(error) => {
-            super::events::settle_staged_facts(false);
+            delivery.settle(false);
             return Err(error);
         }
         Ok(value) => value,
@@ -308,11 +320,11 @@ fn immediate_write_transaction<T>(
     // COMMIT 的错误在通用层无法证明最终结果。保留原错误供上层保守处理。
     match transaction.commit() {
         Ok(()) => {
-            super::events::settle_staged_facts(true);
+            delivery.settle(true);
             Ok(value)
         }
         Err(error) => {
-            super::events::settle_staged_facts(false);
+            delivery.settle(false);
             Err(error.into())
         }
     }

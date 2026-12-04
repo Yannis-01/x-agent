@@ -58,7 +58,7 @@ impl TransientHub {
         &self,
         call: &mut CallContext,
         turn_version: i64,
-        bus: Option<Arc<sdk_integration_contracts::services::sse_event::SseEventBusService>>,
+        bus: Option<Arc<codeagent_plugin_sdk_integration::sse_event_bus::SseEventBusService>>,
     ) -> Option<TurnSignals> {
         let route = if let Some(bus) = bus {
             let session = call.session_id.as_ref()?.as_str().to_owned();
@@ -81,7 +81,7 @@ impl TransientHub {
         call: &mut CallContext,
         turn_version: i64,
         route: Option<(
-            Arc<sdk_integration_contracts::services::sse_event::SseEventBusService>,
+            Arc<codeagent_plugin_sdk_integration::sse_event_bus::SseEventBusService>,
             String,
         )>,
     ) -> Option<TurnSignals> {

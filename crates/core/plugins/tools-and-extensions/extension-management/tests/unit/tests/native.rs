@@ -11,7 +11,7 @@ async fn mounted_manager_routes_only_an_admitted_and_ready_verified_version() {
         .spawn(PreparedPlugin::prepare(PluginManagerPlugin, HostCompatibility::default()).unwrap())
         .await
         .unwrap();
-    let service = ctx.lookup_service::<PluginManagerService>().unwrap();
+    let service = ctx.get::<PluginManagerService>().unwrap().trace(ctx.clone()).original().clone();
     let (manifest, checksums, signature, trust) = signed_fixture();
     let bytes = archive(&[
         ("worker.exe", b"fixture only"),
@@ -42,7 +42,7 @@ async fn routed_selection_stays_pinned_but_retired_managers_grant_no_new_selecti
         .spawn(PreparedPlugin::prepare(PluginManagerPlugin, HostCompatibility::default()).unwrap())
         .await
         .unwrap();
-    let service = ctx.lookup_service::<PluginManagerService>().unwrap();
+    let service = ctx.get::<PluginManagerService>().unwrap().trace(ctx.clone()).original().clone();
     let mut active = Arc::new("v1");
     let first = service.select_route(|| active.clone()).unwrap();
     active = Arc::new("v2");
@@ -60,8 +60,8 @@ async fn routed_selection_stays_pinned_but_retired_managers_grant_no_new_selecti
     ));
     assert_eq!(*first, "v1");
     assert_eq!(
-        *ctx.lookup_service::<PluginManagerService>()
-            .unwrap()
+        *ctx.get::<PluginManagerService>()
+            .unwrap().trace(ctx.clone()).original().clone()
             .select_route(|| active.clone())
             .unwrap(),
         "v2"
@@ -77,7 +77,7 @@ async fn selection_waiting_for_the_route_table_cannot_escape_retirement() {
         .spawn(PreparedPlugin::prepare(PluginManagerPlugin, HostCompatibility::default()).unwrap())
         .await
         .unwrap();
-    let service = ctx.lookup_service::<PluginManagerService>().unwrap();
+    let service = ctx.get::<PluginManagerService>().unwrap().trace(ctx.clone()).original().clone();
     let (started, selecting) = tokio::sync::oneshot::channel();
     let (release, locked) = std::sync::mpsc::channel();
     let pending = tokio::task::spawn_blocking(move || {

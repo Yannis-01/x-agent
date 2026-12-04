@@ -1,5 +1,6 @@
 //! 真实隔离 Worker 只接收批准摘要，宿主写入后按已落盘证据恢复。
 
+use codeagent_plugin_configuration_and_feature_flags::ProfileExt as _;
 use super::http::http;
 use super::*;
 use axum::{Json, Router, routing::post};

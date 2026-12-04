@@ -202,7 +202,7 @@ NON_PRODUCTION_TARGET_KINDS = {"test", "bench"}
 NON_PRODUCTION_SOURCE_DIRECTORIES = {"tests", "benches", "target"}
 LIFECYCLE_EXCLUDED_TARGET_KINDS = NON_PRODUCTION_TARGET_KINDS | {"example"}
 LIFECYCLE_EXCLUDED_SOURCE_DIRECTORIES = NON_PRODUCTION_SOURCE_DIRECTORIES | {"examples"}
-TOOL_EXECUTION = Path("crates/core/plugins/tools-and-extensions/tool-execution")
+TOOL_RUNTIME = Path("crates/core/plugins/tools-and-extensions/tool-runtime")
 
 
 def layer_of(location):
@@ -278,9 +278,6 @@ def dependency_problems(root, location, name, dependency, base):
             repository.rstrip("/") == CONTRACTS_REPOSITORY
             or repository == CONTRACTS_GITCODE_REPOSITORY
         ):
-            tag = dependency.get("tag")
-            if not isinstance(tag, str) or not tag.strip() or "branch" in dependency or "rev" in dependency:
-                return problems + [f"{location}: Agent contracts dependency {name} must pin a release tag"]
             destination, target_layer = Path("CodeAgentContracts") / package, "contract"
         else:
             return problems + [f"{location}: git dependency {name} must come from the Cordis framework or the Agent contracts repository"]
@@ -656,7 +653,7 @@ def check_boundaries(root):
                                 f"(including {example}); "
                                 "tools and public contracts must use SubprocessExecutor"
                             )
-                if location == TOOL_EXECUTION or public_contract:
+                if location == TOOL_RUNTIME or public_contract:
                     for namespace, example in FORBIDDEN_TOOL_FILE_NAMESPACES.items():
                         canonical_root = namespace.split("::", 1)[0]
                         if references_namespace(

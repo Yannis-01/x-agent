@@ -347,8 +347,12 @@ async fn fifo_isolated_by_session_and_abort_only_affects_target_run() {
         runtime.run_agent(request("a", "excess")).await.unwrap_err(),
         AgentError::QueueFull
     );
-    let parallel = runtime.run_agent(request("b", "other")).await.unwrap();
+    let mut parallel_request = request("b", "other");
+    parallel_request.agent_options.source = "compact".into();
+    let parallel = runtime.run_agent(parallel_request).await.unwrap();
     let other = calls.recv().await.unwrap();
+    assert!(control.input.agent_context.source.is_empty());
+    assert_eq!(other.input.agent_context.source, "compact");
     assert_ne!(first.instance_id, parallel.instance_id);
     assert!(!Arc::ptr_eq(
         &control.input.agent_context,

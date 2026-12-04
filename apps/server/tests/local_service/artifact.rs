@@ -1,5 +1,6 @@
 //! 真实 HTTP 审批后的产物写入和丢失确认时的恢复。
 
+use codeagent_plugin_configuration_and_feature_flags::ProfileExt as _;
 use super::*;
 use axum::{Json, Router, routing::post};
 use rusqlite::Connection;

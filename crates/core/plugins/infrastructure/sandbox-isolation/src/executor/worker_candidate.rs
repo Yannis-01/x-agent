@@ -1,5 +1,6 @@
 //! 将通过启动探测的 Worker 状态接入同一候选实例的切流决策。
 
+use agent_plugin_package::PluginManifestExt as _;
 use core_runtime_services::worker_host::{
     WorkerCandidateProfile, WorkerCandidateSource, WorkerReadiness,
 };
