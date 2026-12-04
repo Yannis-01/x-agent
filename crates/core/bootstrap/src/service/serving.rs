@@ -337,19 +337,23 @@ impl LocalService {
                 return Err(error);
             }
         };
-        if let Err(error) = self
+        let llm_runtime_service = match self
             .runtime
             .mount_service::<_, LlmRuntimeService>(LlmRuntimePlugin, ())
             .await
         {
-            self.abort_startup(ReasonCode::RuntimeUnavailable).await;
-            return Err(error);
-        }
+            Ok(service) => service,
+            Err(error) => {
+                self.abort_startup(ReasonCode::RuntimeUnavailable).await;
+                return Err(error);
+            }
+        };
         let gateway = self.bind_tool_gateway(gateway).await?;
         let settings = crate::scheduler::SchedulerSettings::from(&self.runtime_profile);
         let checkpoint_key = self.checkpoint_key.take();
         self.state.bind_model_catalog(catalog.clone());
         self.state.bind_model_selector(selector);
+        self.state.bind_llm_runtime_service(llm_runtime_service);
         self.serve(
             stop,
             Some(Box::new(move |state, signal| {

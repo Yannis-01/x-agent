@@ -20,6 +20,47 @@ use std::time::{Duration, Instant, SystemTime};
 
 const ENDPOINT: &str = "https://models.example.test/api/paas/v4/chat/completions";
 
+impl HttpsModelProvider {
+    fn new(endpoint: &str, model: String, bearer: &str) -> io::Result<Self> {
+        let endpoint = parse_endpoint(endpoint)?;
+        validate_model_id(&model)?;
+        let bearer = parse_bearer(bearer)?;
+        Ok(Self {
+            client: https_client()?,
+            endpoint,
+            base: None,
+            model,
+            bearer,
+            request_options: Arc::default(),
+            disable_thinking: false,
+            defaults: ModelDefaults::default(),
+            configured_output_limit: None,
+            usage_mode: UsageMode::Strict,
+            profile: HttpsModelProtocol::OpenAiChat.profile().into(),
+            codec: Arc::new(
+                HttpsModelProtocol::OpenAiChat
+                    .registered(ProtocolProfile::openai_chat(), UsageMode::Strict),
+            ),
+            codecs: None,
+            format: ResponseFormat::EventStream,
+        })
+    }
+
+    fn with_thinking_disabled(mut self) -> Self {
+        self.disable_thinking = true;
+        self
+    }
+}
+
+fn parse_endpoint(endpoint: &str) -> io::Result<Uri> {
+    parse_https_uri(endpoint)
+        .filter(|uri| uri.path() != "/")
+        .ok_or_else(|| io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "model endpoint must be an absolute HTTPS URL with a path and no user info or query",
+        ))
+}
+
 #[test]
 fn rejects_endpoints_that_cannot_be_used_as_fixed_https_destinations() {
     for endpoint in [
@@ -466,10 +507,8 @@ async fn responses_gateway_preserves_api_prefix_and_selects_wire_format() {
         assert_eq!(body["stream"], streaming);
         assert!(body.get("stream_options").is_none());
     }
-    let non_streaming = gateway
-        .with_streaming(false)
-        .model("gateway/model".into())
-        .unwrap();
+    let mut non_streaming = gateway.model("gateway/model".into()).unwrap();
+    non_streaming.format = ResponseFormat::Json;
     assert_ne!(
         provider.provider_identity().config_digest,
         non_streaming.provider_identity().config_digest
@@ -670,12 +709,12 @@ async fn responses_adapter_uses_real_http_parser_and_never_retries_transport_fai
         .to_public_error();
     assert_eq!(public, nonstream);
 
-    let model = gateway
-        .with_streaming(false)
+    let mut model = gateway
         .model("model".into())
         .unwrap()
         .with_model_defaults(defaults, None)
         .unwrap();
+    model.format = ResponseFormat::Json;
     let chunks: Vec<_> = ModelAdapter::stream(&model, request(), context())
         .collect()
         .await;
@@ -724,6 +763,7 @@ async fn native_codec_receives_https_frames_and_normalizes_failed_statuses() {
             );
             assert_eq!(call.params.temperature, Some(0.25));
             assert_eq!(call.params.top_p, Some(0.75));
+            assert!(call.tools.is_empty());
             let body = json!({ "target": context.model });
             Ok(api::EncodedRequest {
                 method: api::HttpMethod::Post,
@@ -750,7 +790,8 @@ async fn native_codec_receives_https_frames_and_normalizes_failed_statuses() {
         ) -> api::AdapterChunkStream {
             Box::pin(frames.frames.map(|frame| {
                 let frame = frame.ok().unwrap();
-                match frame.event.as_deref() {
+                let event = frame.event.as_deref();
+                match event {
                     Some("usage") => return Ok(api::Chunk::Usage(RECEIPT)),
                     Some("failed") => {
                         let mut failure = api::CallFailure::from(ErrorCategory::Unavailable);
@@ -763,6 +804,27 @@ async fn native_codec_receives_https_frames_and_normalizes_failed_statuses() {
                         return Err(api::AttemptFailure {
                             terminal: ErrorCategory::Unavailable.into(),
                             advice: api::RetryAdvice::default(),
+                        });
+                    }
+                    Some("tool_block" | "tool_finish") => {
+                        let block = api::ContentBlock::ToolUse {
+                            id: "unexpected-call".into(),
+                            name: "uppercase".into(),
+                            input: json!({"text": "hello"}),
+                            caller: None,
+                            cache_control: None,
+                        };
+                        return Ok(if event == Some("tool_block") {
+                            api::Chunk::BlockCompleted {
+                                block_index: 0,
+                                block,
+                            }
+                        } else {
+                            api::Chunk::Finish(Ok(api::ModelReply {
+                                content: vec![block],
+                                usage: RECEIPT,
+                                finish: api::StopReason::ToolUse,
+                            }))
                         });
                     }
                     _ => {}
@@ -816,6 +878,12 @@ async fn native_codec_receives_https_frames_and_normalizes_failed_statuses() {
                     "decode_error" => {
                         "event: usage\ndata: receipt\n\nevent: decode_error\ndata: failed\n\n"
                     }
+                    "tool_block" => {
+                        "event: usage\ndata: receipt\n\nevent: tool_block\ndata: unexpected\n\n"
+                    }
+                    "tool_finish" => {
+                        "event: usage\ndata: receipt\n\nevent: tool_finish\ndata: unexpected\n\n"
+                    }
                     _ => "event: answer\ndata: fixture output\n\n",
                 };
                 ([(header::CONTENT_TYPE, EVENT_STREAM)], event_stream).into_response()
@@ -867,6 +935,8 @@ async fn native_codec_receives_https_frames_and_normalizes_failed_statuses() {
         "failed",
         "final_receipt",
         "decode_error",
+        "tool_block",
+        "tool_finish",
     ] {
         let provider = gateway.model(model.into()).unwrap();
         let request = KernelModelRequest {
@@ -907,6 +977,8 @@ async fn native_codec_receives_https_frames_and_normalizes_failed_statuses() {
                 assert_eq!(failure.upstream_status(), Some(200), "{model}");
                 if model == "truncated" {
                     assert_eq!(failure.public_code(), "truncated");
+                } else if matches!(model, "tool_block" | "tool_finish") {
+                    assert_eq!(failure.category, ErrorCategory::Validation, "{model}");
                 }
             }
         }

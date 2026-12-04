@@ -1,4 +1,4 @@
-use crate::{CodecRegistry, HttpsCodecRegistry, ScopedModelRuntime};
+use crate::{CodecRegistry, ScopedModelRuntime};
 use cordis_plugin_sdk::{GenerationCancellation, InjectSpec, Plugin, PluginRunContext, Service};
 use core_contracts::{CallContext, ModelRouteScope};
 use core_runtime_services::llm::{LlmRuntimeBinder, LlmRuntimeService};
@@ -80,12 +80,7 @@ impl LlmRuntimeBinder for CatalogBinder {
                 .map(|selector| selector as &dyn ModelSelectionBackend),
             routes,
             context,
-            CodecRegistry {
-                contains: |profile| HttpsCodecRegistry::builtins().contains(profile),
-                register: |profile, codec| {
-                    HttpsCodecRegistry::builtins().register_native(profile, codec)
-                },
-            },
+            CodecRegistry::https_builtins(),
         )))
     }
 }

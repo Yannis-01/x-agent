@@ -1,10 +1,11 @@
-use codeagent_plugin_cac_llm::{CodecRegistry, Factory as CatalogFactory, ScopedModelRuntime};
+use codeagent_plugin_cac_llm::{Factory as CatalogFactory, LlmRuntimePlugin};
 use codeagent_plugin_model_custom::{CustomModelConfig, CustomModels, Factory as CustomFactory};
 use cordis_plugin_sdk::{FiberState, Runtime, ServiceVisibility, sdk::PropertyContextExt};
 use core_contracts::{
     CallContext, KernelMessage, KernelModelRequest, ModelAction, ModelAdapter,
     ModelAdapterIdentity, ModelChunk, ModelChunkStream, ModelReply, TextProviderIdentity,
 };
+use core_runtime_services::llm::LlmRuntimeService;
 use model_access_contracts::services::LlmRuntime;
 use std::{
     path::Path,
@@ -92,6 +93,12 @@ async fn probe_completes_once_through_the_prepared_model_route() {
         .get::<CustomModels>(ServiceVisibility::Published)
         .unwrap()
         .unwrap();
+    let inference_fiber = context.plugin(LlmRuntimePlugin, ()).await.unwrap();
+    let inference = context
+        .reflect()
+        .get::<LlmRuntimeService>(ServiceVisibility::Published)
+        .unwrap()
+        .unwrap();
 
     let reply = custom
         .probe(
@@ -99,15 +106,9 @@ async fn probe_completes_once_through_the_prepared_model_route() {
             None,
             || catalog.providers(),
             |deadline| {
-                ScopedModelRuntime::for_catalog(
-                    &catalog,
-                    None,
-                    None,
+                inference.bind(
                     CallContext::new("probe".into(), "probe".into(), deadline, "owner".into()),
-                    CodecRegistry {
-                        contains: |_| false,
-                        register: |_, _| unreachable!("probe does not register codecs"),
-                    },
+                    None,
                 )
             },
             |_| unreachable!("fixture provider is visible"),
@@ -116,6 +117,7 @@ async fn probe_completes_once_through_the_prepared_model_route() {
         .unwrap_or_else(|_| panic!("the fixture probe should succeed"));
     assert_eq!(reply.text, "Hello!");
     assert_eq!(calls.load(Ordering::SeqCst), 1);
+    inference_fiber.dispose().await.unwrap();
     custom_fiber.dispose().await.unwrap();
     catalog_fiber.dispose().await.unwrap();
 }

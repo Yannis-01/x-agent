@@ -16,6 +16,7 @@ use codeagent_plugin_agent_runtime::v1::application::{AppAccessError, AppService
 use codeagent_plugin_authorization_and_approval::gateway::CapabilityGateway;
 use codeagent_plugin_session_management::storage::{SqliteStore, StorageError};
 use core_contracts::{ModelRouteScope, TurnLifecycleStore, VerifiedEventReader};
+use core_runtime_services::llm::LlmRuntimeService;
 use model_selection_contracts::services::ModelSelector;
 use sha2::{Digest, Sha256};
 use std::{
@@ -114,6 +115,7 @@ pub struct ServerState {
     pub(crate) model_credentials: Option<Arc<crate::service::model_credentials::ModelCredentials>>,
     pub(crate) admission_provider: Option<Arc<AdmissionProvider>>,
     model_catalog: Option<Arc<model_access_contracts::services::LlmRuntime>>,
+    llm_runtime_service: Option<Arc<LlmRuntimeService>>,
     pub(crate) active_custom_models: Option<Arc<codeagent_plugin_model_custom::CustomModels>>,
     pub(crate) model_settings_loader: Option<Arc<ModelSettingsLoader>>,
     pub(crate) model_settings_refresh: Option<Arc<ModelSettingsRefresh>>,
@@ -162,6 +164,7 @@ impl ServerState {
             model_credentials: None,
             admission_provider: None,
             model_catalog: None,
+            llm_runtime_service: None,
             active_custom_models: None,
             model_settings_loader: None,
             model_settings_refresh: None,
@@ -211,6 +214,14 @@ impl ServerState {
 
     pub(crate) fn model_catalog(&self) -> Option<&model_access_contracts::services::LlmRuntime> {
         self.model_catalog.as_deref()
+    }
+
+    pub(crate) fn bind_llm_runtime_service(&mut self, service: Arc<LlmRuntimeService>) {
+        self.llm_runtime_service = Some(service);
+    }
+
+    pub(crate) fn llm_runtime_service(&self) -> Option<&LlmRuntimeService> {
+        self.llm_runtime_service.as_deref()
     }
 
     pub(crate) fn bind_model_selector(&mut self, selector: Arc<ModelSelector>) {

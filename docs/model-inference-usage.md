@@ -27,7 +27,7 @@ Core 默认读取 `~/.cac/settings.json`。设置 `CODEAGENT3_CONFIG_DIR` 时，
 
 模型目录装配完成后，Core 在 Cordis 发布 `core_runtime_services::llm::LlmRuntimeService`，服务名是 `codeagent.model.inference`。需要该入口的插件在 `Plugin::inject` 返回 `InjectSpec::none().require::<LlmRuntimeService>()`，再从插件上下文获取服务。
 
-当前 `core-combine` 的锁文件使用 Contracts 提交 `5513217`，目录推理联调使用上面的 Core 类型。切换到独立契约仓的 `model_access_contracts::services::LlmRuntimeService` 时，Core 和 AgentLoop 须使用包含该服务的同一契约版本。
+Cordis 按 Rust 服务类型匹配依赖。目录推理的调用方须注入上文所示的 Core 类型。Core 与 AgentLoop 若切换到契约仓的 `model_access_contracts::services::LlmRuntimeService`，须同步切换发布端和调用端。
 
 ```rust
 use cordis_plugin_sdk::PluginRunContext;
@@ -88,7 +88,7 @@ async fn stream_model(
 
 用例是权限模式需要模型协助分类或解释，最终权限判定仍由权限策略完成。当前 Core 提供通用进程内入口。权限模式的调用方需要由宿主接入，现有 [Probe](../crates/core/bootstrap/src/model_probe.rs) 可作为生产调用示例。
 
-1. 由可信宿主先认证主体并授权这次辅助推理，再调用 [`LocalService::model_inference`](../crates/core/bootstrap/src/service.rs)。宿主提供 `CallContext` 和已验证的 `ModelRouteScope`。工作区、主体必须相符。此入口遇到带 `turn_id` 的上下文、作用域不匹配或目录未装配时返回 `None`。需要关联到某轮的旁路任务，由宿主另建具有独立授权、截止时间和取消信号的辅助上下文。
+1. 由可信宿主先认证主体并授权这次辅助推理。调用插件注入 `LlmRuntimeService`，再用 `bind` 传入 `CallContext` 和已验证的 `ModelRouteScope`。上下文中的工作区、主体须与作用域相符，且 `turn_id` 须留空。需要关联到某轮的旁路任务，由宿主另建具有独立授权、截止时间和取消信号的辅助上下文。
 2. 优先用 `route` 指定获准的接入 ID，并用 `model_id` 指定完整模型 ID。`target` 为 `None` 时沿用当前会话模型，无会话时使用个人及部署默认链。
 3. 用 `CallPurpose::Auxiliary` 表示通用辅助调用，同时设单次预算和宿主截止时间。当前实现将非主流程限制为单次发送。`AutoClassifier` 额外收紧到 8 秒，权限模块仍需自行完成授权。
 4. 将回复当作辅助判断的输入。模型失败或超时按权限模块既有策略处理，模型回复本身不能产生授权或替代审批。
@@ -188,8 +188,8 @@ async fn read_window(
 }
 ```
 
-- **接纳前或独立辅助任务**。宿主可用已授权的进程内句柄查询。传 `None` 查询当前模型；指定目标时同时提供接入与完整模型 ID。返回的 `window.model` 可作为随后准备调用的显式目标。
-- **已接纳的 Turn**。宿主用本轮已绑定的运行时调用 `model_context_window(None)`，再把返回的窗口传给需要容量的上下文模块。查询沿用这轮已复核的 Provider 绑定。`LocalService::model_inference` 面向独立进程内用例，正式 Turn 的运行时由调度器装配。
+- **接纳前或独立辅助任务**。调用方通过 `LlmRuntimeService::bind` 获取已授权的推理句柄，再查询窗口。传 `None` 查询当前模型。指定目标时同时提供接入与完整模型 ID。返回的 `window.model` 可作为随后准备调用的显式目标。
+- **已接纳的 Turn**。宿主用调度器装配的本轮运行时调用 `model_context_window(None)`，再把返回的窗口传给需要容量的上下文模块。查询沿用这轮已复核的 Provider 绑定。
 - **目录没有有效窗口**。查询返回 `CoreError::Unavailable`。调用方应区分明确容量与估算，不把缺值当成某个模型家族的已声明容量。
 
 实现见[窗口查询](../crates/core/plugins/model-management/cac-llm/src/inference.rs)和[配置窗口回归](../crates/core/plugins/model-management/model-custom/tests/settings_window.rs)。

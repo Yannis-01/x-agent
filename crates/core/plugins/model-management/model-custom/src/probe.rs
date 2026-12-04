@@ -3,7 +3,7 @@
 use crate::CustomModels;
 use core_contracts::{CancellationToken, ModelProviderInfo, PublicModelError};
 use model_access_contracts::inference::{
-    AdapterCall, AdapterMessage, CallParams, CallPurpose, ContentBlock, LlmRuntimeApi,
+    AdapterCall, AdapterMessage, CallParams, CallPurpose, ContentBlock, CoreError, LlmRuntimeApi,
     MessageContent, ModelTargetOptions, PrepareCallOptions, Role,
 };
 use std::time::{Duration, Instant};
@@ -24,12 +24,12 @@ pub enum ProbeError {
 
 impl CustomModels {
     /// Probe the selected model using the host's authorized catalog and call scope.
-    pub async fn probe<R: LlmRuntimeApi>(
+    pub async fn probe<'a>(
         &self,
         provider_id: String,
         model_id: Option<String>,
         providers: impl FnOnce() -> Vec<ModelProviderInfo>,
-        runtime: impl FnOnce(Instant) -> R,
+        runtime: impl FnOnce(Instant) -> Result<Box<dyn LlmRuntimeApi + 'a>, CoreError>,
         provider_unavailable: impl FnOnce(&str) -> &'static str,
     ) -> Result<ProbeReply, ProbeError> {
         let Some(_probe) = self.try_probe() else {
@@ -49,7 +49,8 @@ impl CustomModels {
         }
 
         let started = Instant::now();
-        let runtime = runtime(started + Duration::from_secs(30));
+        let runtime = runtime(started + Duration::from_secs(30))
+            .map_err(|_| ProbeError::Failed("model is unavailable"))?;
         let prepared = runtime
             .prepare_call(
                 Some(PrepareCallOptions {
