@@ -173,6 +173,28 @@ impl SqliteStore {
         })
     }
 
+    /// 读取会话所属的所有者和工作目录，供事件通道填写路由字段。
+    pub fn session_routing(
+        &self,
+        session_id: &str,
+    ) -> StorageResult<Option<core_contracts::sse_event::SessionRoutingContext>> {
+        self.with_read_connection(|connection| {
+            Ok(connection
+                .query_row(
+                    "SELECT w.owner_id, w.root_path FROM sessions s JOIN workspaces w USING(workspace_id)
+                     WHERE s.session_id=?1",
+                    params![session_id],
+                    |row| {
+                        Ok(core_contracts::sse_event::SessionRoutingContext {
+                            owner_id: row.get(0)?,
+                            directory: row.get(1)?,
+                        })
+                    },
+                )
+                .optional()?)
+        })
+    }
+
     /// 校验闭合的 Session 或 Turn 路径绑定，供本机设备的资源授权使用。
     pub fn owns_session(&self, owner: &str, session: &str) -> StorageResult<bool> {
         self.with_read_connection(|connection| {

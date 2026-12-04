@@ -50,7 +50,7 @@ where
     /// 窗口末必发最新一条（trailing-edge）——末条状态迁移永不丢。
     pub min_interval: Option<Duration>,
     /// 投影：领域事件 → 通知；返回 `None` 表示本条过滤。
-    pub project: fn(&E::Args) -> Option<Notification>,
+    pub project: Arc<dyn Fn(&E::Args) -> Option<Notification> + Send + Sync>,
     event: PhantomData<fn() -> E>,
 }
 
@@ -62,7 +62,7 @@ where
         Self {
             name: self.name,
             min_interval: self.min_interval,
-            project: self.project,
+            project: self.project.clone(),
             event: PhantomData,
         }
     }
@@ -76,12 +76,12 @@ where
     pub fn new(
         name: &'static str,
         min_interval: Option<Duration>,
-        project: fn(&E::Args) -> Option<Notification>,
+        project: impl Fn(&E::Args) -> Option<Notification> + Send + Sync + 'static,
     ) -> Self {
         Self {
             name,
             min_interval,
-            project,
+            project: Arc::new(project),
             event: PhantomData,
         }
     }
@@ -96,13 +96,14 @@ where
         let throttler = self
             .min_interval
             .map(|interval| Arc::new(Throttler::new(interval)));
-        let project = self.project;
+        let project = self.project.clone();
         let name = self.name;
         context
             .on(
                 Listener::<E>::observer(move |_, args| {
                     let bus = bus.clone();
                     let throttler = throttler.clone();
+                    let project = project.clone();
                     async move {
                         let notification =
                             match catch_unwind(AssertUnwindSafe(|| project(&args))) {
