@@ -44,6 +44,8 @@ def tui_probe_termination():
         yield lambda: requested
     finally:
         signal.signal(signal.SIGTERM, previous)
+        if requested:
+            raise SystemExit(128 + signal.SIGTERM)
 
 
 def wait_for_tui_probe(process, timeout, termination_requested):

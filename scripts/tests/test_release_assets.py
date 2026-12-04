@@ -250,6 +250,28 @@ time.sleep(20)
             process.wait.assert_called_once_with()
         self.assertEqual(signal.getsignal(signal.SIGTERM), previous)
 
+    @unittest.skipUnless(os.name == "posix", "POSIX routes SIGTERM through the verifier")
+    def test_tui_forwarding_sigterm_during_diagnostics_cancels_the_probe(self):
+        previous = signal.getsignal(signal.SIGTERM)
+        with (
+            patch("release_smoke.subprocess.Popen") as create,
+            patch("release_smoke.tempfile.TemporaryFile") as output,
+            patch("release_smoke.os.killpg") as kill_group,
+        ):
+            process = create.return_value.__enter__.return_value
+            process.wait.return_value = 2
+
+            def read_diagnostic():
+                signal.raise_signal(signal.SIGTERM)
+                return "codeagent-tui: launch argument 1: --sessions requires a value"
+
+            output.return_value.__enter__.return_value.read.side_effect = read_diagnostic
+            with self.assertRaises(SystemExit) as stopped:
+                tui_forwarding_probe(["codeagent", "--sessions"], cwd=None, env=None)
+            self.assertEqual(stopped.exception.code, 128 + signal.SIGTERM)
+            kill_group.assert_not_called()
+        self.assertEqual(signal.getsignal(signal.SIGTERM), previous)
+
     def test_deterministic_bundle_requires_an_independent_public_key_and_valid_signature(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
