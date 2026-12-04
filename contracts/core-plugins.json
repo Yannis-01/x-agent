@@ -308,13 +308,6 @@
       "directory": "crates/core/plugins/interfaces-and-services/cli-serve-commands",
       "package": "codeagent-plugin-cli-serve-commands",
       "delivery": "mvp"
-    },
-    {
-      "plugin_id": "cli_permission_commands",
-      "domain": "interfaces-and-services",
-      "directory": "crates/core/plugins/interfaces-and-services/cli-permission-commands",
-      "package": "codeagent-plugin-cli-permission-commands",
-      "delivery": "mvp"
     }
   ],
   "required_directories": [
