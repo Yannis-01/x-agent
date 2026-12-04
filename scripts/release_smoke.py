@@ -83,5 +83,5 @@ def smoke_tui(snapshot, manifest):
         # This argument is parsed by the child before it needs a terminal or a service.
         result = subprocess.run([root / entry, "--session-id"], cwd=root, env=environment,
                                 capture_output=True, encoding="utf-8", timeout=30)
-        if result.returncode != 1 or "codeagent-tui: launch argument 1: --session-id requires a value" not in result.stderr:
+        if result.returncode != 2 or "codeagent-tui: launch argument 1: --session-id requires a value" not in result.stderr:
             raise ReleaseError("packaged codeagent did not forward the session argument to its installed TUI")
