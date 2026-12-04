@@ -518,7 +518,7 @@ async fn sdv_sdk_modes_and_session_mode_by_session_id() {
 
 /// SDV for the error codes of rule editing.
 /// # Brief
-/// A read-only source maps to 400 and a missing rule maps to 404; additional settings cannot be written and map to 500.
+/// A read-only source maps to 400 and a missing rule maps to 404; additional settings cannot be written yet and also map to 400.
 #[tokio::test]
 async fn sdv_sdk_rule_editing_error_codes() {
     let root_dir = temp_dir("codes");
@@ -565,7 +565,7 @@ async fn sdv_sdk_rule_editing_error_codes() {
             .await
             .unwrap_err()
             .http_status(),
-        500
+        400
     );
     // 规则项序列化后的字段名与接口规格一致。
     let added = edit(request(PermissionRuleSource::LocalSettings))
