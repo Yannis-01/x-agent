@@ -3,11 +3,13 @@
 //! 两个工具由权限插件自己提供，执行前不经过权限判断（见 handle_tool_execute_before）。
 use crate::contracts::permission::*;
 use crate::permission_evaluate::session_permission_mode::PLAN_MODE_ID;
+use cordis_plugin_sdk::PluginRunContext;
 use serde_json::json;
 use std::sync::Arc;
 use tool_execution_contracts::{
-    ToolBodyOutput, ToolCallContext, ToolDefinition, ToolExecution, ToolExecutor, ToolName,
-    ToolRawOutput, ToolResult, ToolRuntimeError, ToolRuntimeFuture,
+    ScopeKey, ToolBodyOutput, ToolCallContext, ToolCatalog, ToolDefinition, ToolExecution,
+    ToolExecutor, ToolName, ToolRawOutput, ToolRegistrationOptions, ToolRegistrationOwner,
+    ToolResult, ToolRuntimeError, ToolRuntimeFuture, ToolRuntimeService, ToolSourceId,
 };
 
 /// 进入 plan 模式的工具名。
@@ -114,6 +116,37 @@ impl PlanModeTools {
             }),
         )
     }
+}
+
+/// 把两个工具登记到工具运行时；权限插件停止时自动注销。
+/// `scope` 是装配方从工具运行时取得的授权范围。
+pub fn register(
+    context: &PluginRunContext,
+    runtime: &Arc<ToolRuntimeService>,
+    scope: &ScopeKey,
+    tools: &PlanModeTools,
+) -> Result<(), ToolRuntimeError> {
+    let options = ToolRegistrationOptions::new(
+        ToolRegistrationOwner::new(),
+        ToolSourceId::new("codeagent/permission")?,
+    );
+    let mut registrations = Vec::new();
+    for definition in tools.definitions()? {
+        registrations.push(runtime.register(scope, definition, options.clone())?);
+    }
+    let runtime = runtime.clone();
+    context
+        .defer("plan-mode-tools", move || async move {
+            for registration in registrations {
+                match runtime.unregister(&registration) {
+                    Ok(_) | Err(ToolRuntimeError::Unavailable) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            Ok(())
+        })
+        .map_err(|_| ToolRuntimeError::Unavailable)?;
+    Ok(())
 }
 
 /// 调用方所在会话的作用域，和工具执行前事件里权限判断使用的作用域相同。
