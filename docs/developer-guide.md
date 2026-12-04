@@ -148,7 +148,7 @@ Core 消费方按[框架服务调用规则](https://atomgit.com/rit-cac/CodeAgen
 
 ### 4.1 准备开发环境
 
-以下 PowerShell 命令均在当前检出的仓库根目录执行；使用独立 worktree 时，在该 worktree 自己的根目录执行，保持在当前检出。准备支持 Rust 2024 Edition 的 Rust/Cargo 工具链与 Python 3.11+，Web 测试使用 Node.js 22 或更高版本（CI 使用 22）。环境准备见[教程环境说明](plugin-development/01-setup.md)。编译需要与 Rust target 匹配的本机构建工具，并具备 [Cordis git 依赖的读取权限](../AGENTS.md#cordis-依赖)；涉及协议编译时需要 `protoc`，浏览器和容器专项分别需要对应浏览器和 Docker 环境。
+以下 PowerShell 命令均在当前检出的仓库根目录执行；使用独立 worktree 时，在该 worktree 自己的根目录执行，保持在当前检出。准备支持 Rust 2024 Edition 的 Rust/Cargo 工具链与 Python 3.11+，Web 测试使用 Node.js 22 或更高版本（CI 使用 22）。环境准备见[教程环境说明](plugin-development/01-setup.md)。编译需要与 Rust target 匹配的本机构建工具，并具备 [外部 Git 依赖的读取权限](../AGENTS.md#外部-git-依赖)；涉及协议编译时需要 `protoc`，浏览器和容器专项分别需要对应浏览器和 Docker 环境。
 
 ```powershell
 cargo --version
