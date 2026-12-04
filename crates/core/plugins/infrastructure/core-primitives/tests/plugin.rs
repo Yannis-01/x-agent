@@ -10,7 +10,12 @@ async fn scope_retirement_rejects_new_mounts_and_drains_an_admitted_mount() {
         .activate(&ctx, CorePrimitivesPlugin, Default::default())
         .await
         .unwrap();
-    let service = ctx.lookup_service::<CorePrimitivesService>().unwrap();
+    // Retain a value snapshot to test the backend after Cordis withdrawal.
+    let service = ctx
+        .get::<CorePrimitivesService>()
+        .unwrap()
+        .call(|service, _| service.clone())
+        .unwrap();
     let admitted = service.admit_mount().unwrap();
     let retirement = activation.deactivate();
     tokio::pin!(retirement);
@@ -19,5 +24,5 @@ async fn scope_retirement_rejects_new_mounts_and_drains_an_admitted_mount() {
     assert!(service.admit_mount().is_none());
     drop(admitted);
     assert!(retirement.await.unwrap().cleanup_failures.is_empty());
-    assert!(ctx.lookup_service::<CorePrimitivesService>().is_err());
+    assert!(ctx.get::<CorePrimitivesService>().is_err());
 }

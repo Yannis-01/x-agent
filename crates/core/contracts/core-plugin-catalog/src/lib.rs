@@ -38,10 +38,38 @@ pub const BUILTIN_PLUGINS: &[LogicalPluginDescriptor] = &[
         delivered: true,
     },
     LogicalPluginDescriptor {
-        plugin_id: "tool_execution",
+        plugin_id: "tool_runtime",
         domain: "tools-and-extensions",
-        directory: "crates/core/plugins/tools-and-extensions/tool-execution",
-        crate_name: Some("codeagent_plugin_tool_execution"),
+        directory: "crates/core/plugins/tools-and-extensions/tool-runtime",
+        crate_name: Some("codeagent_plugin_tool_runtime"),
+        delivered: true,
+    },
+    LogicalPluginDescriptor {
+        plugin_id: "tool_fs",
+        domain: "tools-and-extensions",
+        directory: "crates/core/plugins/tools-and-extensions/tool-fs",
+        crate_name: Some("codeagent_plugin_tool_fs"),
+        delivered: true,
+    },
+    LogicalPluginDescriptor {
+        plugin_id: "tool_fs_search",
+        domain: "tools-and-extensions",
+        directory: "crates/core/plugins/tools-and-extensions/tool-fs-search",
+        crate_name: Some("codeagent_plugin_tool_fs_search"),
+        delivered: true,
+    },
+    LogicalPluginDescriptor {
+        plugin_id: "tool_shell",
+        domain: "tools-and-extensions",
+        directory: "crates/core/plugins/tools-and-extensions/tool-shell",
+        crate_name: Some("codeagent_plugin_tool_shell"),
+        delivered: true,
+    },
+    LogicalPluginDescriptor {
+        plugin_id: "tool_ask_user",
+        domain: "tools-and-extensions",
+        directory: "crates/core/plugins/tools-and-extensions/tool-ask-user",
+        crate_name: Some("codeagent_plugin_tool_ask_user"),
         delivered: true,
     },
     LogicalPluginDescriptor {
@@ -269,6 +297,20 @@ pub const BUILTIN_PLUGINS: &[LogicalPluginDescriptor] = &[
         delivered: true,
     },
     LogicalPluginDescriptor {
+        plugin_id: "cli_plugin_commands",
+        domain: "interfaces-and-services",
+        directory: "crates/core/plugins/interfaces-and-services/cli-plugin-commands",
+        crate_name: Some("codeagent_plugin_cli_plugin_commands"),
+        delivered: true,
+    },
+    LogicalPluginDescriptor {
+        plugin_id: "cli_headless_commands",
+        domain: "interfaces-and-services",
+        directory: "crates/core/plugins/interfaces-and-services/cli-headless-commands",
+        crate_name: Some("codeagent_plugin_cli_headless_commands"),
+        delivered: true,
+    },
+    LogicalPluginDescriptor {
         plugin_id: "cli_serve_commands",
         domain: "interfaces-and-services",
         directory: "crates/core/plugins/interfaces-and-services/cli-serve-commands",
@@ -276,17 +318,45 @@ pub const BUILTIN_PLUGINS: &[LogicalPluginDescriptor] = &[
         delivered: true,
     },
     LogicalPluginDescriptor {
-        plugin_id: "cli_permission_commands",
-        domain: "interfaces-and-services",
-        directory: "crates/core/plugins/interfaces-and-services/cli-permission-commands",
-        crate_name: Some("codeagent_plugin_cli_permission_commands"),
-        delivered: true,
-    },
-    LogicalPluginDescriptor {
         plugin_id: "session_controller",
         domain: "session-controller",
         directory: "crates/core/plugins/session-controller",
         crate_name: Some("codeagent_plugin_session_controller"),
+        delivered: true,
+    },
+    LogicalPluginDescriptor {
+        plugin_id: "skill_management",
+        domain: "tools-and-extensions",
+        directory: "crates/core/plugins/tools-and-extensions/skill-management",
+        crate_name: Some("codeagent_plugin_skill_management"),
+        delivered: true,
+    },
+    LogicalPluginDescriptor {
+        plugin_id: "command_management",
+        domain: "tools-and-extensions",
+        directory: "crates/core/plugins/tools-and-extensions/command-management",
+        crate_name: Some("codeagent_plugin_command_management"),
+        delivered: true,
+    },
+    LogicalPluginDescriptor {
+        plugin_id: "slash_command",
+        domain: "tools-and-extensions",
+        directory: "crates/core/plugins/tools-and-extensions/slash-command",
+        crate_name: Some("codeagent_plugin_slash_command"),
+        delivered: true,
+    },
+    LogicalPluginDescriptor {
+        plugin_id: "skill_tool",
+        domain: "tools-and-extensions",
+        directory: "crates/core/plugins/tools-and-extensions/skill-tool",
+        crate_name: Some("codeagent_plugin_skill_tool"),
+        delivered: true,
+    },
+    LogicalPluginDescriptor {
+        plugin_id: "extension_context",
+        domain: "tools-and-extensions",
+        directory: "crates/core/plugins/tools-and-extensions/extension-context",
+        crate_name: Some("codeagent_plugin_extension_context"),
         delivered: true,
     },
 ];
@@ -328,3 +398,22 @@ pub const RESERVED_PORTS: &[ReservedPortContract] = &[
         draft_version: 0,
     },
 ];
+/// Resolve a logical plugin by its stable ID; the lookup is const-folded by rustc.
+pub const fn find(plugin_id: &str) -> Option<&'static LogicalPluginDescriptor> {
+    let mut index = 0;
+    while index < BUILTIN_PLUGINS.len() {
+        let candidate = BUILTIN_PLUGINS[index].plugin_id.as_bytes();
+        let wanted = plugin_id.as_bytes();
+        let mut matched = candidate.len() == wanted.len();
+        let mut byte = 0;
+        while matched && byte < wanted.len() {
+            matched = candidate[byte] == wanted[byte];
+            byte += 1;
+        }
+        if matched {
+            return Some(&BUILTIN_PLUGINS[index]);
+        }
+        index += 1;
+    }
+    None
+}

@@ -66,6 +66,8 @@ mod plugin_supervision;
 mod rate_limit;
 mod runtime_maintenance;
 mod runtime_plugins;
+pub(crate) use runtime_plugins::ToolAssembly;
+pub(crate) use runtime_plugins::ToolRuntimeHandle;
 mod scoped_operator_token;
 mod session_recovery;
 pub use session_recovery::confirm_local_session_recovery;
@@ -76,6 +78,7 @@ pub(crate) use serving::prepare_settings_models;
 mod shutdown;
 mod snapshot_worker;
 mod startup;
+pub use startup::mount_sse_event_bus;
 pub use startup::FeatureFlagStartup;
 pub(crate) use startup::{FeatureFlagStartupFactory, TrustedStartupPlugins};
 mod startup_resources;
@@ -110,6 +113,10 @@ pub struct LocalService {
     instance_lock: Arc<File>,
     platform_login: Option<platform_login::PlatformLoginMount>,
     runtime: BuiltinRuntime,
+    // The subprocess host owns the native worker pool. Its executor view only
+    // holds a Weak reference, so the owner must outlive the tool plugins.
+    #[allow(dead_code)]
+    subprocess_host: Option<Arc<codeagent_plugin_local_subprocess_executor::LocalSubprocessHost>>,
     pub(crate) resident_sdk: bool,
     sdk_ready: bool,
     transport: Transport,
@@ -173,6 +180,42 @@ impl LocalService {
     /// Obtain the storage service for trusted, already authorized callers.
     pub fn storage(&self) -> Option<std::sync::Arc<storage_contracts::services::StorageService>> {
         self.state.storage_service.clone()
+    }
+
+    /// 已装配的工具运行时；可信调用方可在运行中的服务里注册工具和策略。
+    pub fn tool_runtime(&self) -> Option<Arc<crate::service::ToolRuntimeHandle>> {
+        self.state.tool_runtime.clone()
+    }
+
+    /// 为已授权的宿主调用方提供模型推理句柄。
+    /// `context` 携带主体、会话、截止时间及取消令牌。传入的 `routes` 须与调用主体和工作区
+    /// 一致，用于确定模型可见范围。作用域无效、上下文带有 Turn 标识或模型目录不可用时
+    /// 返回 `None`。已接纳的 Turn 由调度器用经过核验的接入绑定装配同一推理接口。
+    pub fn model_inference<'a>(
+        &'a self,
+        context: core_contracts::CallContext,
+        routes: Option<&'a core_contracts::ModelRouteScope>,
+    ) -> Option<impl model_access_contracts::inference::LlmRuntimeApi + 'a> {
+        let workspace = context
+            .workspace_id
+            .as_ref()
+            .map(core_contracts::WorkspaceId::as_str);
+        if context.turn_id.is_some()
+            || routes.map_or(workspace.is_some(), |scope| {
+                scope.owner_id != context.subject_id.as_str()
+                    || scope.workspace_id.as_deref() != workspace
+            })
+        {
+            return None;
+        }
+        Some(crate::model_inference::catalog_runtime(
+            self.state.model_catalog()?,
+            self.state
+                .model_selector()
+                .map(|selector| selector as &dyn model_access_contracts::ModelSelectionBackend),
+            routes,
+            context,
+        ))
     }
 
     pub(super) fn published_profile(

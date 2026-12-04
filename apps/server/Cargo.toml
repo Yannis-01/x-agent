@@ -95,8 +95,8 @@
 [ "dev-dependencies"."codeagent-plugin-security-checks" ]
 "path" = "../../crates/core/plugins/agent-permissions-and-security/security-checks"
 
-[ "dev-dependencies"."codeagent-plugin-tool-execution" ]
-"path" = "../../crates/core/plugins/tools-and-extensions/tool-execution"
+[ "dev-dependencies"."codeagent-plugin-tool-runtime" ]
+"path" = "../../crates/core/plugins/tools-and-extensions/tool-runtime"
 
 [ "dev-dependencies"."external-wire" ]
 "path" = "../../crates/compatibility/external-wire"

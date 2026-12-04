@@ -71,8 +71,8 @@
 
 [ "dev-dependencies" ]
 
-[ "dev-dependencies"."codeagent-plugin-sdk-integration" ]
-"path" = "../../plugins/interfaces-and-services/sdk-integration"
+[ "dev-dependencies"."codeagent-plugin-plugin-framework" ]
+"path" = "../../plugins/infrastructure/plugin-framework"
 
 
 [ "dev-dependencies"."cordis-plugin-sdk" ]
@@ -110,3 +110,6 @@
 
 [ "dependencies"."agent-runtime-contracts" ]
 "workspace" = true
+
+[ "dependencies"."extension-management-contracts" ]
+workspace = true

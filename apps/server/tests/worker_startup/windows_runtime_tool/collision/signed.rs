@@ -1,5 +1,6 @@
 //! 使用真实签名工件验证 Worker 与 WASI 的跨运行时装配门禁。
 
+use codeagent_plugin_extension_management::PluginManifestExt as _;
 use super::*;
 
 #[tokio::test]

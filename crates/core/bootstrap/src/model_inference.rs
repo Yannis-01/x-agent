@@ -1,9 +1,22 @@
-//! Host wiring for already admitted model calls.
+//! Host wiring for catalog-based and already admitted model calls.
 
 use codeagent_plugin_agent_runtime::v1::agent_loop::TurnModelRuntime;
 use codeagent_plugin_cac_llm::{CodecRegistry, ScopedModelRuntime};
-use core_contracts::{CallContext, KernelModelRequest};
-use model_access_contracts::{inference::LlmRuntimeApi, services::ModelProviderService};
+use core_contracts::{CallContext, KernelModelRequest, ModelRouteScope};
+use model_access_contracts::{
+    ModelSelectionBackend,
+    inference::LlmRuntimeApi,
+    services::{LlmRuntime, ModelProviderService},
+};
+
+pub(crate) fn catalog_runtime<'a>(
+    catalog: &'a LlmRuntime,
+    selector: Option<&'a dyn ModelSelectionBackend>,
+    routes: Option<&'a ModelRouteScope>,
+    context: CallContext,
+) -> ScopedModelRuntime<'a> {
+    ScopedModelRuntime::for_catalog(catalog, selector, routes, context, CodecRegistry::https_builtins())
+}
 
 pub(crate) struct BoundTurnRuntime<'a>(pub &'a ModelProviderService);
 

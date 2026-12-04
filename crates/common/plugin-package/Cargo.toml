@@ -33,3 +33,9 @@
 
 [ "dependencies"."plugin-framework-contracts" ]
 "workspace" = true
+
+[dependencies.semver]
+version = "1"
+
+[dependencies.serde_yaml]
+version = "0.9"

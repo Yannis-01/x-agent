@@ -1,5 +1,6 @@
 //! Platform login through the public bootstrap and normal command dispatcher.
 
+use codeagent_plugin_configuration_and_feature_flags::ProfileExt as _;
 use configuration_and_feature_flags_contracts::config::Profile;
 use core_bootstrap::{
     LocalService,

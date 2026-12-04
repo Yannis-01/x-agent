@@ -1,5 +1,6 @@
 //! 配置候选用于私有启动装配，所有启动必需步骤成功后才提交修订。
 
+use codeagent_plugin_configuration_and_feature_flags::ProfileExt as _;
 use super::*;
 use codeagent_plugin_agent_runtime::v1::application::AppState;
 use codeagent_plugin_configuration_and_feature_flags::FieldChange;

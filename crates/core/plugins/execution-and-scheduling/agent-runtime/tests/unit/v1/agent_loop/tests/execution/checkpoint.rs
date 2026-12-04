@@ -107,7 +107,7 @@ async fn persisted_approval_rejects_incomplete_request_before_turn_transition() 
     let encoded = checkpoint(&ctx).await.encode(&key).unwrap();
     let decoded = TurnCheckpoint::decode(&key, &encoded).unwrap();
     let mut torn = waiting();
-    torn.budget.consume_step().unwrap();
+    torn.consume_step().unwrap();
     assert_eq!(
         decoded.validate_waiting(&torn, &ctx),
         Err(CheckpointError::Conflict)

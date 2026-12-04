@@ -210,7 +210,14 @@ impl RuleMatcher for FilePathContent {
                 .get("pattern")
                 .and_then(Value::as_str)
                 .ok_or_else(invalid)?;
-            let Some(path) = eval.request.input.get("file_path").and_then(Value::as_str) else {
+            // Read、Write、Edit 的路径参数叫 file_path，Glob、Grep 的叫 path。
+            let Some(path) = eval
+                .request
+                .input
+                .get("file_path")
+                .or_else(|| eval.request.input.get("path"))
+                .and_then(Value::as_str)
+            else {
                 return Ok(false);
             };
             Ok(match_file_path_pattern(pattern, path))

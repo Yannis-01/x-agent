@@ -12,7 +12,12 @@ async fn manager_verifies_installs_and_rejects_retired_handles() {
         .spawn(PreparedPlugin::prepare(PluginManagerPlugin, HostCompatibility::default()).unwrap())
         .await
         .unwrap();
-    let service = ctx.lookup_service::<PluginManagerService>().unwrap();
+    let service = ctx
+        .get::<PluginManagerService>()
+        .unwrap()
+        .trace(ctx.clone())
+        .original()
+        .clone();
     let home = tempfile::tempdir().unwrap();
     let trust = TrustedKeyRing::default();
 
@@ -24,7 +29,7 @@ async fn manager_verifies_installs_and_rejects_retired_handles() {
     ));
 
     handle.dispose().await.unwrap();
-    assert!(ctx.lookup_service::<PluginManagerService>().is_err());
+    assert!(ctx.get::<PluginManagerService>().is_err());
     assert!(matches!(
         service.new_router(),
         Err(ManagedPluginError::Unavailable)

@@ -1,5 +1,6 @@
 //! 真实 Worker 调用连接中断后，精确签名选版最多重新启动一次。
 
+use codeagent_plugin_configuration_and_feature_flags::ProfileExt as _;
 use super::*;
 use codeagent_plugin_extension_management::{
     HostCompatibility, PluginInstallationStore, PluginPackagePin,

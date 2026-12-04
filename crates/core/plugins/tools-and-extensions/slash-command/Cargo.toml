@@ -1,0 +1,22 @@
+[package]
+name = "codeagent-plugin-slash-command"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[package.metadata.codeagent]
+domain = "tools-and-extensions"
+plugin_id = "slash_command"
+logical_plugins = ["slash_command"]
+
+[dependencies]
+core-contracts = { workspace = true }
+skill-command-contracts = { workspace = true }
+core-plugin-catalog = { path = "../../../contracts/core-plugin-catalog" }
+cordis-plugin-sdk = { workspace = true }
+# `Notify`: retiring the registry waits for in-flight handlers to finish.
+tokio = { version = "1", features = ["sync"] }
+
+[dev-dependencies]
+# `time`: the draining tests bound how long they are willing to wait.
+tokio = { version = "1", features = ["macros", "rt", "time"] }

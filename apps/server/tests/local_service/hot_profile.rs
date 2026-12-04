@@ -1,5 +1,6 @@
 //! 真实 HTTP 热更新、回执、请求限流和跨重启回滚。
 
+use codeagent_plugin_configuration_and_feature_flags::ProfileExt as _;
 use super::*;
 use serde_json::{Value, json};
 

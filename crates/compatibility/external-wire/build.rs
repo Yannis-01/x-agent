@@ -12,7 +12,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // The protocol sources come from CodeAgentContracts; they are written into
     // the build output so protoc compiles from one canonical copy.
     let proto_root = output.join("proto");
-    core_proto::write_to(&proto_root)?;
+    for file in core_proto::PROTO_FILES {
+        let target = proto_root.join(file.path);
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(target, file.source)?;
+    }
 
     // 运行系统无关的 vendored 编译器。省略注释等源码位置信息，固定 descriptor 内容。
     let mut config = prost_build::Config::new();

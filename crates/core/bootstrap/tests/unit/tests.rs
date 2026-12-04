@@ -40,6 +40,8 @@ mod write_json;
 
 #[path = "tests/admission.rs"]
 mod admission;
+#[path = "tests/extensions.rs"]
+mod extensions;
 
 #[path = "../../../../../apps/server/tests/support/wasi_component.rs"]
 pub(crate) mod wasi_component;

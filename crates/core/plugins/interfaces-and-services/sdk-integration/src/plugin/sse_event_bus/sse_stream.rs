@@ -13,7 +13,7 @@ use super::{
 use axum::response::sse::{Event as SseEvent, Sse};
 use core_contracts::sse_event::ServerEvent;
 use futures_util::{Future, FutureExt, Stream, stream};
-use sdk_integration_contracts::services::sse_event::SseEventBusService;
+use super::SseEventBusService;
 use std::{io, pin::Pin, time::Duration};
 use tokio::{
     sync::broadcast::{Receiver, error::RecvError},
