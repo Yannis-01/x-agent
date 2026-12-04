@@ -1,6 +1,9 @@
 #[path = "../../../../examples/plugins/http/custom-route/plugin.rs"]
 mod custom_route;
+#[path = "../../../../crates/core/plugins/interfaces-and-services/sdk-integration/tests/support/question_routes.rs"]
+mod question_routes;
 use super::{TOKEN, get, loopback, request};
+use axum::response::IntoResponse;
 use codeagent_plugin_http_server::{
     ApiError, ApiErrorCode, HttpRegistrar, Method, OriginalUri, Path, RequestDirectory, StatusCode,
 };
@@ -93,6 +96,58 @@ impl Plugin for WebhookPlugin {
                 directory.as_path().to_string_lossy().into_owned()
             },
         )?;
+        http.register(
+            &ctx,
+            Method::GET,
+            "/internal/questions/pending",
+            |OriginalUri(uri): OriginalUri| async move {
+                let item = serde_json::json!({"id":"q1","sessionID":"s1","questions":[]});
+                let mut pending = vec![item];
+                let range = match uri.query() {
+                    Some("scope=main") => {
+                        return axum::Json(serde_json::json!({"pending": []})).into_response();
+                    }
+                    Some("scope=partial") => "items 0-0/3",
+                    Some("scope=unknown") => "items 5-5/*",
+                    Some("scope=malformed") => "items invalid",
+                    Some("scope=mismatch") => {
+                        pending.clear();
+                        "items 0-9/20"
+                    }
+                    Some("scope=reversed") => "items 1-0/3",
+                    Some("scope=outside") => "items 3-3/3",
+                    Some("scope=overflow") => "items 0-18446744073709551615/*",
+                    Some("scope=bytes") => "bytes 0-13/30",
+                    _ => return StatusCode::NOT_FOUND.into_response(),
+                };
+                (
+                    StatusCode::PARTIAL_CONTENT,
+                    [("content-range", range)],
+                    axum::Json(serde_json::json!({"pending": pending})),
+                )
+                    .into_response()
+            },
+        )?;
+        http.register(
+            &ctx,
+            Method::DELETE,
+            "/internal/questions/{ticket}",
+            |Path(ticket): Path<String>| async move {
+                match ticket.as_str() {
+                    "completed" => StatusCode::NO_CONTENT.into_response(),
+                    "closed" => (
+                        StatusCode::CONFLICT,
+                        [
+                            ("x-question-error", "closed"),
+                            ("content-type", "application/json"),
+                        ],
+                        r#"{ "reason": "already closed" }"#,
+                    )
+                        .into_response(),
+                    _ => StatusCode::NOT_FOUND.into_response(),
+                }
+            },
+        )?;
         if *fail {
             return Err(io::Error::other("test initialization failed"));
         }
@@ -109,6 +164,15 @@ async fn http_routes_follow_a_cordis_plugin_on_the_running_listener() {
     let mut service = LocalService::open(directory.path(), loopback(), TOKEN)
         .await
         .unwrap();
+    let adapter = service
+        .mount_plugin(
+            PluginId::from("test.question-routes"),
+            codeagent_plugin_sdk_integration::plugin::sdk_http_adapter::SdkHttpAdapterPlugin,
+            question_routes::routes(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(adapter.ready().await.unwrap().state, FiberState::Active);
     let plugin = WebhookPlugin {
         registered: Arc::new(Notify::new()),
         finish_apply: Arc::new(Semaphore::new(1)),
@@ -153,6 +217,75 @@ async fn http_routes_follow_a_cordis_plugin_on_the_running_listener() {
         let _ = stopped.await;
     }));
     let authorized = format!("Authorization: Bearer {TOKEN}\r\n");
+    let questions = "/api/v2/question?workspace=main";
+    assert!(get(addr, questions, "").await.starts_with("HTTP/1.1 401"));
+    let listed = get(addr, questions, &authorized).await;
+    assert!(listed.starts_with("HTTP/1.1 200"), "{listed}");
+    assert!(listed.ends_with("[]"), "{listed}");
+    let rejected = request(
+        addr,
+        "POST",
+        "/api/v2/question/completed/reject",
+        &authorized,
+        "",
+    )
+    .await;
+    assert!(rejected.starts_with("HTTP/1.1 200"), "{rejected}");
+    assert_eq!(rejected.split_once("\r\n\r\n").unwrap().1, "true");
+    let partial = get(addr, "/api/v2/question?workspace=partial", &authorized).await;
+    let (headers, body) = partial.split_once("\r\n\r\n").unwrap();
+    assert!(headers.starts_with("HTTP/1.1 206"), "{partial}");
+    assert!(
+        headers
+            .to_ascii_lowercase()
+            .lines()
+            .any(|line| line == "content-range: items 0-0/3")
+    );
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(body).unwrap(),
+        serde_json::json!([{"id":"q1","sessionID":"s1","questions":[]}])
+    );
+    let unknown = get(addr, "/api/v2/question?workspace=unknown", &authorized).await;
+    assert!(unknown.starts_with("HTTP/1.1 206"), "{unknown}");
+    assert!(
+        unknown
+            .to_ascii_lowercase()
+            .lines()
+            .any(|line| line == "content-range: items 5-5/*")
+    );
+    for scope in [
+        "malformed",
+        "mismatch",
+        "reversed",
+        "outside",
+        "overflow",
+        "bytes",
+    ] {
+        let response = get(
+            addr,
+            &format!("/api/v2/question?workspace={scope}"),
+            &authorized,
+        )
+        .await;
+        assert!(response.starts_with("HTTP/1.1 502"), "{scope}: {response}");
+    }
+    let conflict = request(
+        addr,
+        "POST",
+        "/api/v2/question/closed/reject",
+        &authorized,
+        "",
+    )
+    .await;
+    let (headers, body) = conflict.split_once("\r\n\r\n").unwrap();
+    assert!(headers.starts_with("HTTP/1.1 409"), "{conflict}");
+    assert!(
+        headers
+            .to_ascii_lowercase()
+            .lines()
+            .any(|line| line == "x-question-error: closed")
+    );
+    assert_eq!(body, r#"{ "reason": "already closed" }"#);
     let path = "/webhook/github";
 
     assert!(
@@ -393,9 +526,13 @@ async fn retiring_edge_leaves_an_independent_http_route_on_the_same_listener() {
         .unwrap();
     http.ready().await.unwrap();
     assert_eq!(example.ready().await.unwrap().state, FiberState::Active);
-    let server = ctx.lookup_service::<HttpServerService>().unwrap();
-    let addr = server.0.local_addr().unwrap();
-    let (registrar, mount) = server.0.registrar().unwrap();
+    let server = ctx
+        .get::<HttpServerService>()
+        .unwrap()
+        .call(|service, _| service.0.clone())
+        .unwrap();
+    let addr = server.local_addr().unwrap();
+    let (registrar, mount) = server.registrar().unwrap();
     let webhook = Arc::new(
         ctx.plugin(
             WebhookPlugin {
@@ -413,16 +550,17 @@ async fn retiring_edge_leaves_an_independent_http_route_on_the_same_listener() {
     let edge = ctx.plugin(EdgePlugin, ()).await.unwrap();
     edge.ready().await.unwrap();
     let builtin = ctx
-        .lookup_service::<EdgeService>()
+        .get::<EdgeService>()
         .unwrap()
-        .protect(Router::new().route("/edge", get_route(|| async { StatusCode::NO_CONTENT })));
-    let router = server.0.clone().with_plugin_routes(builtin);
-    let serving = tokio::spawn(async move {
-        server
-            .0
-            .serve(router, Box::pin(std::future::pending()))
-            .await
-    });
+        .call(|edge, _| {
+            edge.protect(
+                Router::new().route("/edge", get_route(|| async { StatusCode::NO_CONTENT })),
+            )
+        })
+        .unwrap();
+    let router = server.clone().with_plugin_routes(builtin);
+    let serving =
+        tokio::spawn(async move { server.serve(router, Box::pin(std::future::pending())).await });
 
     assert!(get(addr, "/edge", "").await.starts_with("HTTP/1.1 204"));
     edge.dispose().await.unwrap();
