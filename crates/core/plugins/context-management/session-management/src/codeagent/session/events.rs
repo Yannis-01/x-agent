@@ -1,0 +1,22 @@
+//! `session` 插件生命周期事件的出口端口。
+//!
+//! 会话登记、状态恢复与关闭抽象为 [`SessionEventSink`]，让实现只依赖一个窄接口：生产环境由
+//! 插件适配层把事件转发到 Cordis 事件总线，测试以记录型假件替换。订阅方失败不得外溢到
+//! 发布方，这条约束由实现方保证。
+
+use context_management_contracts::session::session::{
+    SessionClosedPayload, SessionCreatedPayload, SessionStateRestoredPayload,
+};
+
+/// 接收 `session` 插件发布的生命周期事件。
+pub trait SessionEventSink: Send + Sync {
+    /// 新会话登记完成后发布 `session.created`。
+    ///
+    /// **仅新建**：恢复（open/resume/fork 回读）不发布本事件，恢复侧的订阅方由
+    /// [`Self::state_restored`] 驱动；否则元数据初值 hook 会在每次恢复时重跑。
+    fn created(&self, payload: SessionCreatedPayload);
+    /// 转录恢复后、SessionStart hook 之前发布 `session.state_restored`。
+    fn state_restored(&self, payload: SessionStateRestoredPayload);
+    /// 会话完成 dispose 后发布 `session.closed`。
+    fn closed(&self, payload: SessionClosedPayload);
+}

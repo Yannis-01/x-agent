@@ -15,7 +15,7 @@ use codeagent_plugin_agent_runtime::v1::agent_loop::{KernelModelProvider, Kernel
 use codeagent_plugin_agent_runtime::v1::application::{AppAccessError, AppService, AppState};
 use codeagent_plugin_authorization_and_approval::gateway::CapabilityGateway;
 use codeagent_plugin_session_management::storage::{SqliteStore, StorageError};
-use core_contracts::{TurnLifecycleStore, VerifiedEventReader};
+use core_contracts::{ModelRouteScope, TurnLifecycleStore, VerifiedEventReader};
 use model_selection_contracts::services::ModelSelector;
 use sha2::{Digest, Sha256};
 use std::{
@@ -34,6 +34,11 @@ pub use http::*;
 mod tests;
 pub type SharedState = Arc<Mutex<AppState>>;
 type AdmissionProvider = dyn Fn() -> Option<codeagent_plugin_agent_runtime::v1::agent_loop::TextProviderIdentity>
+    + Send
+    + Sync;
+pub(crate) type ModelSettingsLoader =
+    dyn Fn(&ModelRouteScope, &std::path::Path) -> io::Result<()> + Send + Sync;
+pub(crate) type ModelSettingsRefresh = dyn Fn(ModelRouteScope) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
     + Send
     + Sync;
 
@@ -83,6 +88,9 @@ pub struct ServerState {
     verified_events: Option<Arc<crate::events::EventReadService>>,
     turn_lifecycle: Option<Arc<crate::persistence::TurnLifecycleService>>,
     runtime_approval: Option<Arc<crate::approval::store::RuntimeApprovalService>>,
+    // SDK 权限接口使用的两个服务：审批插件和权限插件的规则编辑服务。
+    permission_approval: Option<Arc<crate::permission_http::ApprovalService>>,
+    rule_editor: Option<Arc<crate::permission_http::RuleEditor>>,
     notification_inbox: Option<Arc<crate::notifications::NotificationService>>,
     effect_ledger: Option<Arc<crate::side_effects::EffectLedgerService>>,
     session_creator: Option<Arc<crate::sessions::SessionCreateService>>,
@@ -94,6 +102,7 @@ pub struct ServerState {
     session_projection: Option<Arc<crate::session_projection::SessionProjectionService>>,
     session_artifacts: Option<Arc<crate::session_artifacts::SessionArtifactService>>,
     pub(crate) file_system: Option<fs_contracts::services::FileSystemService>,
+    pub(crate) storage_service: Option<std::sync::Arc<storage_contracts::services::StorageService>>,
     session_export: Option<Arc<crate::session_export::SessionExportService>>,
     recovery_evidence:
         Option<Arc<codeagent_plugin_agent_runtime::v1::recovery::RecoveryEvidenceService>>,
@@ -110,6 +119,10 @@ pub struct ServerState {
     pub(crate) admission_provider: Option<Arc<AdmissionProvider>>,
     model_catalog: Option<Arc<model_access_contracts::services::LlmRuntime>>,
     pub(crate) active_custom_models: Option<Arc<codeagent_plugin_model_custom::CustomModels>>,
+    pub(crate) model_settings_loader: Option<Arc<ModelSettingsLoader>>,
+    pub(crate) model_settings_refresh: Option<Arc<ModelSettingsRefresh>>,
+    pub(crate) model_provider_management:
+        Option<Arc<crate::model_provider_http::ProviderManagement>>,
     model_selector: Option<Arc<ModelSelector>>,
     pub(crate) maintenance_dispatch: Option<crate::scheduler::MaintenanceDispatch>,
 }
@@ -129,6 +142,8 @@ impl ServerState {
             verified_events: None,
             turn_lifecycle: None,
             runtime_approval: None,
+            permission_approval: None,
+            rule_editor: None,
             notification_inbox: None,
             effect_ledger: None,
             session_creator: None,
@@ -140,6 +155,7 @@ impl ServerState {
             session_projection: None,
             session_artifacts: None,
             file_system: None,
+            storage_service: None,
             session_export: None,
             recovery_evidence: None,
             tool_telemetry: None,
@@ -154,6 +170,9 @@ impl ServerState {
             admission_provider: None,
             model_catalog: None,
             active_custom_models: None,
+            model_settings_loader: None,
+            model_settings_refresh: None,
+            model_provider_management: None,
             model_selector: None,
             maintenance_dispatch: None,
         }
@@ -284,6 +303,25 @@ impl ServerState {
             }),
             None => None,
         }
+    }
+
+    pub(crate) fn permission_approval(
+        &self,
+    ) -> Option<&Arc<crate::permission_http::ApprovalService>> {
+        self.permission_approval.as_ref()
+    }
+
+    pub(crate) fn rule_editor(&self) -> Option<&Arc<crate::permission_http::RuleEditor>> {
+        self.rule_editor.as_ref()
+    }
+
+    pub(crate) fn bind_permission_services(
+        &mut self,
+        approval: Arc<crate::permission_http::ApprovalService>,
+        rules: Option<Arc<crate::permission_http::RuleEditor>>,
+    ) {
+        self.permission_approval = Some(approval);
+        self.rule_editor = rules;
     }
 
     pub(crate) fn bind_runtime_approval(
@@ -526,10 +564,28 @@ impl ServerState {
         codeagent_plugin_agent_runtime::v1::application::TurnSnapshot,
         crate::TurnPersistenceError,
     > {
+        self.persist_turn_state_with_model_error(turn_id, state_version, next, None)
+    }
+
+    pub(crate) fn persist_turn_state_with_model_error(
+        &self,
+        turn_id: &core_contracts::TurnId,
+        state_version: i64,
+        next: core_contracts::TurnState,
+        model_error: Option<core_contracts::PublicModelError>,
+    ) -> Result<
+        codeagent_plugin_agent_runtime::v1::application::TurnSnapshot,
+        crate::TurnPersistenceError,
+    > {
         self.lock_app()
             .map_err(|_| StorageError::Recovery("application coordinator unavailable".into()))?
             .transition_turn_with(turn_id, state_version, next, |transition, promotion| {
-                crate::persistence::persist_runtime_turn_state(self, transition, promotion)
+                crate::persistence::persist_runtime_turn_state(
+                    self,
+                    transition,
+                    promotion,
+                    model_error,
+                )
             })
     }
 

@@ -1,17 +1,21 @@
 //! HTTP projection of the deployment model catalog and session selection.
 
 use crate::{
-    ErrorResponse, RequestIdentity, ServerState, device_credentials::TokenScope,
+    ErrorResponse, RequestIdentity, ServerState,
+    device_credentials::TokenScope,
+    model_scope::{
+        ModelScopeError, admission_scope, authorize_model_catalog_scope, load_session_model_scope,
+    },
     write_json::WriteJson,
 };
-use agent_runtime_contracts::TurnAdmissionScope;
 use axum::{
     Json,
     extract::{Path, Query, State, rejection::QueryRejection},
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use core_contracts::ModelRef;
+use codeagent_plugin_model_custom::provider_store::DeclaredCandidate;
+use core_contracts::{ModelRef, ModelRouteScope};
 use core_wire::{
     DefaultModelPreferenceResponse, ModelReference, ProviderConfigModel, ProviderConfigProvider,
     ProviderConfigProvidersResult, SelectSessionModelRequest, SessionModelSelection,
@@ -20,6 +24,7 @@ use core_wire::{
 use model_access_contracts::services::LlmRuntime;
 use model_access_contracts::{ModelSelectionBackend, ModelSelectionError};
 use serde::Deserialize;
+use std::collections::BTreeMap;
 
 #[cfg(test)]
 #[path = "../tests/unit/model_http/tests.rs"]
@@ -48,23 +53,55 @@ pub(crate) async fn get_catalog(
     let authorized = tokio::task::spawn_blocking(move || {
         let identity = provider_read_identity(&authorization_state, &headers)?;
         let Query(query) = query.map_err(|_| ModelHttpError::InvalidSelector)?;
-        check_catalog_workspace(&authorization_state, identity.session_owner(), &query)
+        authorize_model_catalog_scope(
+            &authorization_state,
+            identity.session_owner(),
+            query.workspace.as_deref(),
+            query.directory.as_deref(),
+        )
+        .map_err(ModelHttpError::from)
     })
     .await;
-    match authorized {
-        Ok(Ok(())) => {}
+    let scope = match authorized {
+        Ok(Ok(scope)) => scope,
         Ok(Err(error)) => return error.into_response(),
         Err(_) => return ModelHttpError::Unavailable.into_response(),
-    }
-    let Some(catalog) = state.model_catalog() else {
-        return ModelHttpError::Unavailable.into_response();
     };
+    if state.model_catalog().is_none() {
+        return ModelHttpError::Unavailable.into_response();
+    }
     if let Some(models) = &state.active_custom_models {
         models.refresh_if_expired().await;
     }
-    let mut default = std::collections::BTreeMap::new();
-    let providers = catalog
-        .providers()
+    if let (Some(scope), Some(refresh)) = (&scope, &state.model_settings_refresh) {
+        refresh(scope.clone()).await;
+    }
+    let result = tokio::task::spawn_blocking(move || {
+        let catalog = state.model_catalog().ok_or(ModelHttpError::Unavailable)?;
+        let project = |declared| project_catalog(catalog, scope.as_ref(), declared);
+        match &state.model_provider_management {
+            Some(management) => management
+                .with_catalog_declarations(scope.as_ref(), project)
+                .map_err(|_| ModelHttpError::Unavailable),
+            None => Ok(project(BTreeMap::new())),
+        }
+    })
+    .await;
+    match result {
+        Ok(Ok(result)) => ([(header::CACHE_CONTROL, "no-store")], Json(result)).into_response(),
+        Ok(Err(error)) => error.into_response(),
+        Err(_) => ModelHttpError::Unavailable.into_response(),
+    }
+}
+
+fn project_catalog(
+    catalog: &LlmRuntime,
+    scope: Option<&ModelRouteScope>,
+    declared: BTreeMap<String, DeclaredCandidate>,
+) -> ProviderConfigProvidersResult {
+    let (active, declared) = codeagent_plugin_cac_llm::catalog_candidates(catalog, scope, declared);
+    let mut default = BTreeMap::new();
+    let mut providers: Vec<_> = active
         .into_iter()
         .map(|provider| {
             default.insert(provider.id.clone(), provider.default_model);
@@ -76,46 +113,37 @@ pub(crate) async fn get_catalog(
                 models: provider
                     .models
                     .into_iter()
-                    .map(|id| (id, ProviderConfigModel {}))
+                    .map(|id| (id, ProviderConfigModel::default()))
                     .collect(),
             }
         })
         .collect();
-    (
-        [(header::CACHE_CONTROL, "no-store")],
-        Json(ProviderConfigProvidersResult { providers, default }),
-    )
-        .into_response()
-}
-
-fn check_catalog_workspace(
-    state: &ServerState,
-    owner: Option<&str>,
-    query: &CatalogQuery,
-) -> Result<(), ModelHttpError> {
-    let (workspace, directory) = (query.workspace.as_deref(), query.directory.as_deref());
-    if workspace.is_none() && directory.is_none() {
-        return Ok(());
-    }
-    if workspace.is_some_and(|id| !valid_selector(id))
-        || directory.is_some_and(|path| {
-            !valid_selector(path) || path.split(['/', '\\']).any(|segment| segment == "..")
+    providers.extend(declared.into_iter().filter_map(|(provider_id, provider)| {
+        if provider.model_ids.is_empty() {
+            return None;
+        }
+        let reason = provider.unavailable_reason.code();
+        Some(ProviderConfigProvider {
+            name: provider_id.clone(),
+            id: provider_id,
+            env: Vec::new(),
+            options: Default::default(),
+            models: provider
+                .model_ids
+                .into_iter()
+                .map(|id| {
+                    (
+                        id,
+                        ProviderConfigModel {
+                            disabled: Some(true),
+                            disabled_reason: Some(reason.to_owned()),
+                        },
+                    )
+                })
+                .collect(),
         })
-    {
-        return Err(ModelHttpError::InvalidSelector);
-    }
-    let store = state.storage.as_ref().ok_or(ModelHttpError::Unavailable)?;
-    let visible = store
-        .model_workspace_visible(admission_scope(owner), workspace, directory)
-        .map_err(|_| ModelHttpError::Unavailable)?;
-    if !visible {
-        return Err(ModelHttpError::WorkspaceNotFound);
-    }
-    Ok(())
-}
-
-fn valid_selector(value: &str) -> bool {
-    value.len() <= 4096 && !value.trim().is_empty() && !value.chars().any(char::is_control)
+    }));
+    ProviderConfigProvidersResult { providers, default }
 }
 
 pub(crate) fn identify_other_scope(
@@ -124,6 +152,8 @@ pub(crate) fn identify_other_scope(
 ) -> Option<RequestIdentity> {
     [
         TokenScope::Read,
+        TokenScope::ProvidersRead,
+        TokenScope::ProvidersWrite,
         TokenScope::Write,
         TokenScope::Approve,
         TokenScope::PluginManage,
@@ -162,10 +192,17 @@ pub(crate) async fn select_model(
         let identity = state
             .identify(&headers, TokenScope::Write)
             .ok_or(ModelHttpError::Unauthorized)?;
-        let SessionModelSelection::Fixed { model } = request.selection;
-        let model = model_ref(model);
+        let scope = identity.admission_scope();
+        load_session_model_scope(&state, &session_id, scope)?;
         let selector = state.model_selector().ok_or(ModelHttpError::Unavailable)?;
-        selector.select_for_session(&session_id, identity.admission_scope(), &model)?;
+        let model = match request.selection {
+            SessionModelSelection::Fixed { model } => {
+                let model = model_ref(model);
+                selector.select_for_session(&session_id, scope, &model)?;
+                model
+            }
+            SessionModelSelection::Default => selector.restore_default(&session_id, scope)?,
+        };
         Ok(Json(SessionModelSelectionResponse {
             model_selection: model_reference(model),
         })
@@ -183,6 +220,7 @@ pub(crate) fn session_selection(
     state
         .model_selector()
         .map(|selector| {
+            load_session_model_scope(state, session_id, admission_scope(owner))?;
             selector
                 .current(session_id, admission_scope(owner))
                 .map(|choice| model_reference(choice.model))
@@ -227,12 +265,9 @@ pub(crate) async fn set_default_model(
 }
 
 fn default_model_response(model: Option<ModelRef>, catalog: Option<&LlmRuntime>) -> Response {
-    let deployment_default = catalog.and_then(|catalog| {
-        let default = catalog.default_model();
-        catalog
-            .resolve(default)
-            .map(|_| model_reference(default.clone()))
-    });
+    let deployment_default = catalog
+        .and_then(LlmRuntime::effective_default)
+        .map(model_reference);
     (
         [(header::CACHE_CONTROL, "no-store")],
         Json(DefaultModelPreferenceResponse {
@@ -257,10 +292,6 @@ fn model_reference(model: ModelRef) -> ModelReference {
     }
 }
 
-fn admission_scope(owner: Option<&str>) -> TurnAdmissionScope<'_> {
-    owner.map_or(TurnAdmissionScope::Launcher, TurnAdmissionScope::Owner)
-}
-
 fn model_result(
     result: Result<Result<Response, ModelHttpError>, tokio::task::JoinError>,
 ) -> Response {
@@ -271,7 +302,7 @@ fn model_result(
     }
 }
 
-enum ModelHttpError {
+pub(crate) enum ModelHttpError {
     Unauthorized,
     MissingCatalogScope,
     InvalidSelector,
@@ -291,6 +322,16 @@ impl From<ModelSelectionError> for ModelHttpError {
             ModelSelectionError::Conflict => Self::Conflict,
             ModelSelectionError::RecoveryRequired => Self::RecoveryRequired,
             ModelSelectionError::Unavailable => Self::Unavailable,
+        }
+    }
+}
+
+impl From<ModelScopeError> for ModelHttpError {
+    fn from(error: ModelScopeError) -> Self {
+        match error {
+            ModelScopeError::InvalidSelector => Self::InvalidSelector,
+            ModelScopeError::WorkspaceNotFound => Self::WorkspaceNotFound,
+            ModelScopeError::Unavailable => Self::Unavailable,
         }
     }
 }

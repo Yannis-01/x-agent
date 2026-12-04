@@ -3,15 +3,22 @@
 use crate::v1::agent_loop::{
     EmptyToolGateway, KernelLimits, KernelMessage, KernelModelProvider, KernelModelRequest,
     KernelTextGateway, KernelUsage, ModelAction, ModelCallObserver, ModelFailure, ModelReply,
-    TextOperation, TextToolCall, TextToolFeedback, TextToolOutcome, TurnMachine,
+    TextOperation, TextToolCall, TextToolFeedback, TextToolOutcome, TurnMachine, TurnModelRuntime,
     execution_limits::{check_active, guarded_call, guarded_call_until_complete},
 };
-use core_contracts::{ApprovalId, CallContext, ErrorCategory, ToolProgressPhase, TurnState};
+use core_contracts::{
+    ApprovalId, CallContext, ErrorCategory, ModelFailureDetail, PublicModelError,
+    ToolProgressPhase, TurnState,
+};
+use futures_util::StreamExt;
+use model_access_contracts::inference::{CallFailure, Chunk};
 use std::fmt;
 
+mod model_inference;
 mod retry_budget;
 mod state;
 
+use model_inference::{kernel_prepare_failure, kernel_reply, turn_input};
 pub use retry_budget::{TextBudgetSnapshot, TextRetryBudget};
 
 use state::{CheckpointData, CheckpointTime, Execution, Owner, Progress};
@@ -43,6 +50,21 @@ pub enum KernelOutcome {
 pub struct KernelRunError {
     pub category: ErrorCategory,
     pub usage: KernelUsage,
+    model_error: Option<PublicModelError>,
+}
+
+impl KernelRunError {
+    pub fn new(category: ErrorCategory, usage: KernelUsage) -> Self {
+        Self {
+            category,
+            usage,
+            model_error: None,
+        }
+    }
+
+    pub fn model_error(&self) -> Option<PublicModelError> {
+        self.model_error
+    }
 }
 
 impl fmt::Display for KernelRunError {
@@ -57,6 +79,7 @@ impl std::error::Error for KernelRunError {}
 pub struct Kernel<'a, P, G> {
     provider: &'a P,
     gateway: &'a G,
+    model_runtime: Option<&'a dyn TurnModelRuntime>,
     model_observer: Option<&'a dyn ModelCallObserver>,
 }
 
@@ -72,8 +95,15 @@ impl<'a, P: KernelModelProvider, G: KernelTextGateway> Kernel<'a, P, G> {
         Self {
             provider,
             gateway,
+            model_runtime: None,
             model_observer: None,
         }
+    }
+
+    /// 装配宿主提供的模型运行时，供本轮的各次模型调用使用。
+    pub fn with_model_runtime(mut self, runtime: &'a dyn TurnModelRuntime) -> Self {
+        self.model_runtime = Some(runtime);
+        self
     }
 
     pub fn with_model_observer(mut self, observer: &'a dyn ModelCallObserver) -> Self {
@@ -114,10 +144,10 @@ impl<'a, P: KernelModelProvider, G: KernelTextGateway> Kernel<'a, P, G> {
         budget: impl Into<TextRetryBudget>,
     ) -> Result<KernelOutcome, KernelRunError> {
         if self.model_observer.is_none() || self.provider.text_provider_identity().is_none() {
-            return Err(KernelRunError {
-                category: ErrorCategory::PermissionDenied,
-                usage: KernelUsage::default(),
-            });
+            return Err(KernelRunError::new(
+                ErrorCategory::PermissionDenied,
+                KernelUsage::default(),
+            ));
         }
         self.run_input(turn, input, context, Some(budget.into()))
             .await
@@ -136,10 +166,7 @@ impl<'a, P: KernelModelProvider, G: KernelTextGateway> Kernel<'a, P, G> {
         let mut timing = CheckpointTime::capture(deadline);
         let mut usage = KernelUsage::default();
         let allow_tools = retry_budget.is_none();
-        let empty_error = |category| KernelRunError {
-            category,
-            usage: KernelUsage::default(),
-        };
+        let empty_error = |category| KernelRunError::new(category, KernelUsage::default());
         validate_context(turn, &context.call).map_err(empty_error)?;
         if turn.budget.used_steps != 0 || turn.budget.used_tool_calls != 0 {
             return Err(empty_error(ErrorCategory::Conflict));
@@ -198,10 +225,7 @@ impl<'a, P: KernelModelProvider, G: KernelTextGateway> Kernel<'a, P, G> {
         if checkpoint.0.restored {
             checkpoint
                 .validate_resuming(turn, context)
-                .map_err(|category| KernelRunError {
-                    category,
-                    usage: checkpoint.usage(),
-                })?;
+                .map_err(|category| KernelRunError::new(category, checkpoint.usage()))?;
         }
         let CheckpointData {
             owner,
@@ -215,10 +239,7 @@ impl<'a, P: KernelModelProvider, G: KernelTextGateway> Kernel<'a, P, G> {
             approval_id,
             ..
         } = *checkpoint.0;
-        let error = |category| KernelRunError {
-            category,
-            usage: progress.usage,
-        };
+        let error = |category| KernelRunError::new(category, progress.usage);
         validate_context(turn, &context.call).map_err(error)?;
         if owner != Owner::new(turn, &context.call)
             || (!restored && budget != turn.budget)
@@ -304,6 +325,8 @@ impl<'a, P: KernelModelProvider, G: KernelTextGateway> Kernel<'a, P, G> {
         }
     }
 
+    /// 使用 `execution` 中的消息、剩余预算和截止时间发起下一次模型调用。
+    /// 目录模式下逐块转发文本增量，并按终态回执结算可信用量。返回下一步内核动作或错误。
     async fn model_step(
         &self,
         execution: &mut Execution<'_>,
@@ -344,15 +367,43 @@ impl<'a, P: KernelModelProvider, G: KernelTextGateway> Kernel<'a, P, G> {
         } else {
             None
         };
-        let result = guarded_call(&execution.cancellation, &call, |child_context| async {
-            Ok(self
-                .provider
-                .complete_measured(request, child_context)
-                .await)
+        let result = guarded_call(&execution.cancellation, &call, |child_context| async move {
+            let Some(model_runtime) = self.model_runtime else {
+                return Ok(self.provider.complete(request, child_context).await);
+            };
+            let runtime = model_runtime.bind(&request, child_context.clone());
+            let input = turn_input(&request, &child_context);
+            let prepared = match runtime.prepare_call(None, Some(input.signal.clone())).await {
+                Ok(prepared) => prepared,
+                Err(error) => return Ok(Err(kernel_prepare_failure(error))),
+            };
+            let mut stream = prepared.stream(input);
+            while let Some(chunk) = stream.next().await {
+                match chunk {
+                    Chunk::TextDelta { text, .. } => child_context.emit_token(&text),
+                    Chunk::Finish(terminal) => {
+                        return Ok(terminal
+                            .map_err(CallFailure::into_kernel_failure)
+                            .and_then(kernel_reply));
+                    }
+                    _ => {}
+                }
+                // 连续就绪的流也要让取消与截止时间继续被轮询。
+                tokio::task::consume_budget().await;
+            }
+            Ok(Err(ModelFailure::from_detail(
+                ModelFailureDetail::Truncated,
+            )))
         })
-        .await
-        .map_err(ModelFailure::from)
-        .and_then(|outcome| outcome);
+        .await;
+        let model_error = result
+            .as_ref()
+            .ok()
+            .and_then(|outcome| outcome.as_ref().err())
+            .map(ModelFailure::to_public_error);
+        let result = result
+            .map_err(ModelFailure::from)
+            .and_then(|outcome| outcome);
         let receipt = match &result {
             Ok(reply) => Some(reply.usage),
             Err(failure) => failure.usage,
@@ -376,8 +427,10 @@ impl<'a, P: KernelModelProvider, G: KernelTextGateway> Kernel<'a, P, G> {
                 .await
                 .map_err(|category| execution.error(category))?;
         }
-        let ModelReply { action, .. } =
-            result.map_err(|failure| execution.error(failure.category))?;
+        let ModelReply { action, .. } = result.map_err(|failure| KernelRunError {
+            model_error,
+            ..execution.error(failure.category)
+        })?;
         accounting.map_err(|category| execution.error(category))?;
         check_active(&execution.cancellation, &call, call.deadline)
             .map_err(|category| execution.error(category))?;

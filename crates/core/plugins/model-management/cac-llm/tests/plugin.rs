@@ -1,7 +1,7 @@
 //! 通过独立插件验证目录身份、旧端口语义和退役边界。
 
 use codeagent_plugin_cac_llm::{CatalogConfig, CatalogPlugin, ProviderRegistration};
-use cordis_plugin_sdk::{PreparedPlugin, Runtime};
+use cordis_plugin_sdk::{PreparedPlugin, Runtime, ServiceVisibility, sdk::PropertyContextExt};
 use core_contracts::ModelRef;
 use core_contracts::{
     CallContext, ErrorCategory, KernelMessage, KernelModelProvider, KernelModelRequest,
@@ -55,25 +55,17 @@ impl KernelModelProvider for MeasuredProvider {
         &self,
         request: KernelModelRequest<'_>,
         context: CallContext,
-    ) -> Result<ModelReply, ErrorCategory> {
-        self.preflight(&request, &context)?;
-        self.0.fetch_add(1, Ordering::Relaxed);
-        Ok(ModelReply {
-            action: ModelAction::Final("fixture".into()),
-            usage: USAGE,
-        })
-    }
-
-    async fn complete_measured(
-        &self,
-        request: KernelModelRequest<'_>,
-        context: CallContext,
     ) -> Result<ModelReply, ModelFailure> {
         self.preflight(&request, &context)?;
         self.0.fetch_add(1, Ordering::Relaxed);
-        Err(ModelFailure {
-            category: ErrorCategory::ResourceExhausted,
-            usage: Some(USAGE),
+        if request.remaining_tokens < USAGE.output_tokens {
+            return Err(
+                ModelFailure::from(ErrorCategory::ResourceExhausted).with_usage(Some(USAGE))
+            );
+        }
+        Ok(ModelReply {
+            action: ModelAction::Final("fixture".into()),
+            usage: USAGE,
         })
     }
 }
@@ -117,7 +109,11 @@ async fn catalog_keeps_provider_identity_for_same_model_id() {
         )
         .await
         .unwrap();
-    let catalog = context.lookup_service::<ModelCatalogService>().unwrap();
+    let catalog = context
+        .reflect()
+        .get::<ModelCatalogService>(ServiceVisibility::Published)
+        .unwrap()
+        .unwrap();
     assert_eq!(catalog.default_model(), &model_ref("first"));
     assert_eq!(catalog.providers().len(), 2);
     assert!(catalog.resolve(&model_ref("unknown")).is_none());
@@ -129,29 +125,31 @@ async fn catalog_keeps_provider_identity_for_same_model_id() {
         "owner".into(),
     );
     let messages = [KernelMessage::User("shared model".into())];
-    let request = || KernelModelRequest {
+    let request = |remaining_tokens| KernelModelRequest {
         messages: &messages,
-        remaining_tokens: 64,
+        remaining_tokens,
         remaining_cost_micros: 100,
     };
     let reply = provider
-        .complete(request(), invocation.clone())
+        .complete(request(64), invocation.clone())
         .await
         .unwrap();
     assert_eq!(reply.usage, USAGE);
     let measured = provider
-        .complete_measured(request(), invocation.clone())
+        .complete(request(1), invocation.clone())
         .await
         .unwrap_err();
     assert_eq!(measured.category, ErrorCategory::ResourceExhausted);
     assert_eq!(measured.usage, Some(USAGE));
     assert_eq!(first_calls.load(Ordering::Relaxed), 0);
     assert_eq!(second_calls.load(Ordering::Relaxed), 2);
-    let mut prepared = catalog.prepare_call(&model_ref("second")).unwrap();
+    let mut bound = catalog.bind_model(&model_ref("second")).unwrap();
     fiber.dispose().await.unwrap();
-    assert!(context.lookup_service::<ModelCatalogService>().is_err());
+    assert!(context.get::<ModelCatalogService>().is_err());
     assert!(catalog.resolve(&model_ref("second")).is_none());
-    let retired = prepared.complete(request(), invocation).await.unwrap_err();
-    assert_eq!(retired.category, ErrorCategory::Unavailable);
+    assert!(matches!(
+        bound.dispatch_chunks(request(64), invocation),
+        Err(ErrorCategory::Unavailable)
+    ));
     assert_eq!(second_calls.load(Ordering::Relaxed), 2);
 }

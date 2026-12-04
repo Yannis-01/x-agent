@@ -144,7 +144,9 @@ async fn shutdown_closes_an_idle_event_stream_and_captures_a_snapshot() {
     std::fs::create_dir_all(database.parent().unwrap()).unwrap();
     let store = codeagent_plugin_session_management::storage::SqliteStore::open(&database).unwrap();
     let now = "2026-11-22T00:00:00Z";
-    store.create_workspace("w", "u", ".", "local", now).unwrap();
+    store
+        .create_workspace("w", "local-user", ".", "local", now)
+        .unwrap();
     store
         .create_session("open", "w", "cfg", "2027-02-20T00:00:00Z", now)
         .unwrap();
@@ -160,7 +162,7 @@ async fn shutdown_closes_an_idle_event_stream_and_captures_a_snapshot() {
     }));
     let mut io = TcpStream::connect(addr).await.unwrap();
     let request = format!(
-        "GET /api/v1/sessions/open/events/stream HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {TOKEN}\r\n\r\n"
+        "GET /api/v1/event?session_id=open HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {TOKEN}\r\n\r\n"
     );
     io.write_all(request.as_bytes()).await.unwrap();
     let mut response = [0; 512];
@@ -168,7 +170,8 @@ async fn shutdown_closes_an_idle_event_stream_and_captures_a_snapshot() {
         .await
         .unwrap()
         .unwrap();
-    assert!(String::from_utf8_lossy(&response[..count]).starts_with("HTTP/1.1 200"));
+    let response = String::from_utf8_lossy(&response[..count]);
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
     stop.send(()).unwrap();
     timeout(Duration::from_secs(5), serve)
         .await
@@ -190,7 +193,9 @@ async fn cancelling_the_service_future_closes_accepted_streams() {
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     let store = codeagent_plugin_session_management::storage::SqliteStore::open(path).unwrap();
     let now = "2026-11-22T00:00:00Z";
-    store.create_workspace("w", "u", ".", "local", now).unwrap();
+    store
+        .create_workspace("w", "local-user", ".", "local", now)
+        .unwrap();
     store
         .create_session("open", "w", "cfg", "2027-02-20T00:00:00Z", now)
         .unwrap();
@@ -201,13 +206,14 @@ async fn cancelling_the_service_future_closes_accepted_streams() {
     let addr = service.local_addr().unwrap();
     let running = tokio::spawn(service.serve_until(std::future::pending()));
     let mut stream = TcpStream::connect(addr).await.unwrap();
-    stream.write_all(format!("GET /api/v1/sessions/open/events/stream HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {TOKEN}\r\n\r\n").as_bytes()).await.unwrap();
+    stream.write_all(format!("GET /api/v1/event?session_id=open HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {TOKEN}\r\n\r\n").as_bytes()).await.unwrap();
     let mut buffer = [0; 512];
     let size = timeout(Duration::from_secs(2), stream.read(&mut buffer))
         .await
         .unwrap()
         .unwrap();
-    assert!(String::from_utf8_lossy(&buffer[..size]).starts_with("HTTP/1.1 200"));
+    let response = String::from_utf8_lossy(&buffer[..size]);
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
     running.abort();
     assert!(running.await.unwrap_err().is_cancelled());
     let mut tail = Vec::new();
@@ -238,7 +244,7 @@ async fn transport_profile_is_applied_to_read_endpoints_and_advertised_capabilit
     assert!(capabilities.starts_with("HTTP/1.1 200"));
     assert!(!capabilities.contains("\"sse\""));
     assert!(capabilities.contains("\"websocket\""));
-    let response = get(addr, "/api/v1/sessions/any/events/stream", &authorized).await;
+    let response = get(addr, "/api/v1/event", &authorized).await;
     assert!(response.starts_with("HTTP/1.1 404"));
     stop.send(()).unwrap();
     timeout(Duration::from_secs(5), serve)

@@ -620,13 +620,26 @@ async fn authorize_bearer(
         has_origin,
         maintenance_write,
     } = route;
-    let needs_providers_read = matches!(parts.method, Method::GET | Method::HEAD)
-        && (matched_route(parts, crate::model_http::CATALOG_PATH)
-            || matched_route(parts, crate::model_http::DEFAULT_MODEL_PATH));
+    let model_management_path = parts
+        .extensions
+        .get::<axum::extract::MatchedPath>()
+        .map(axum::extract::MatchedPath::as_str)
+        .unwrap_or("");
+    let needs_providers_read =
+        crate::model_provider_http::is_provider_read(&parts.method, model_management_path)
+            || matches!(parts.method, Method::GET | Method::HEAD)
+                && (matched_route(parts, crate::model_http::CATALOG_PATH)
+                    || matched_route(parts, crate::model_probe::MODELS_PATH)
+                    || matched_route(parts, crate::model_http::DEFAULT_MODEL_PATH));
+    let needs_providers_write =
+        crate::model_provider_http::is_provider_write(&parts.method, model_management_path)
+            || parts.method == Method::POST && matched_route(parts, crate::model_probe::PROBE_PATH);
     let scope = if is_browser_issue {
         TokenScope::Bootstrap
     } else if needs_providers_read {
         TokenScope::ProvidersRead
+    } else if needs_providers_write {
+        TokenScope::ProvidersWrite
     } else if is_write && !is_credential_revocation && !is_ws_ticket {
         TokenScope::Write
     } else {
@@ -678,6 +691,18 @@ async fn authorize_bearer(
         matches!(identity, RequestIdentity::Launcher) && access.state.auth_token.is_some();
     if needs_providers_read && authenticated_scope != scope {
         return Err(crate::model_http::missing_catalog_scope().into());
+    }
+    if needs_providers_write && authenticated_scope != scope {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(ErrorResponse::new(
+                "permission_denied",
+                "providers:write is required",
+                false,
+            )),
+        )
+            .into_response()
+            .into());
     }
     if (is_revoke_device && !is_launcher)
         || (is_logout && !matches!(&identity, RequestIdentity::Device { .. }))
@@ -802,7 +827,10 @@ async fn identify_bearer(
         if let Some(identity) = state.identify(&headers, scope) {
             return Some((identity, scope));
         }
-        if scope == TokenScope::ProvidersRead {
+        if matches!(
+            scope,
+            TokenScope::ProvidersRead | TokenScope::ProvidersWrite
+        ) {
             return crate::model_http::identify_other_scope(&state, &headers)
                 .map(|identity| (identity, TokenScope::Read));
         }

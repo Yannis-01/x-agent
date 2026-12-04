@@ -14,6 +14,14 @@
 
 [ "dependencies" ]
 
+[ "dependencies"."flate2" ]
+"version" = "1"
+
+[ "dependencies"."chrono" ]
+"version" = "0.4"
+"default-features" = false
+"features" = ["clock", "std"]
+
 [ "dependencies"."core-contracts" ]
 "workspace" = true
 
@@ -23,7 +31,10 @@
 [ "dependencies"."identity-and-credentials-contracts" ]
 "workspace" = true
 
-[ "dependencies"."session-management-contracts" ]
+[ "dependencies"."context-management-contracts" ]
+"workspace" = true
+
+[ "dependencies"."context-management-external-contracts" ]
 "workspace" = true
 
 [ "dependencies"."tool-execution-contracts" ]
@@ -41,6 +52,9 @@
 [ "dependencies"."rusqlite" ]
 "version" = "0.32"
 "features" = ["backup", "bundled", "hooks"]
+
+[ "dependencies"."rustc-hash" ]
+"version" = "2"
 
 [ "dependencies"."serde" ]
 "version" = "1"
@@ -72,20 +86,29 @@
 "version" = "0.3"
 "features" = ["formatting", "parsing"]
 
+[ "dependencies"."tiktoken-rs" ]
+"version" = "0.12"
+
+[ "dependencies"."uuid" ]
+"version" = "1"
+"features" = ["v4"]
+
 [ "dependencies"."tracing" ]
 "version" = "0.1"
+"default-features" = false
+"features" = ["std"]
 
 [ "dependencies"."cordis-plugin-sdk" ]
 "workspace" = true
+
+[ "dependencies"."tokio" ]
+"version" = "1"
+"features" = ["macros", "rt", "sync", "time"]
 
 [ "dev-dependencies" ]
 
 [ "dev-dependencies"."codeagent-plugin-configuration-and-feature-flags" ]
 "path" = "../../infrastructure/configuration-and-feature-flags"
-
-[ "dev-dependencies"."tokio" ]
-"version" = "1"
-"features" = ["macros", "rt"]
 
 [ "build-dependencies" ]
 

@@ -280,6 +280,41 @@
       "package": "codeagent-plugin-storage",
       "delivery": "mvp",
       "implementation_owner": "platform"
+    },
+    {
+      "plugin_id": "local_subprocess_executor",
+      "domain": "infrastructure",
+      "directory": "crates/core/plugins/infrastructure/local-subprocess-executor",
+      "package": "codeagent-plugin-local-subprocess-executor",
+      "delivery": "mvp"
+    },
+    {
+      "plugin_id": "permission",
+      "domain": "agent-permissions-and-security",
+      "directory": "crates/core/plugins/agent-permissions-and-security/permission",
+      "package": "codeagent-plugin-permission",
+      "delivery": "mvp"
+    },
+    {
+      "plugin_id": "permission_approval",
+      "domain": "agent-permissions-and-security",
+      "directory": "crates/core/plugins/agent-permissions-and-security/permission-approval",
+      "package": "codeagent-plugin-permission-approval",
+      "delivery": "mvp"
+    },
+    {
+      "plugin_id": "cli_serve_commands",
+      "domain": "interfaces-and-services",
+      "directory": "crates/core/plugins/interfaces-and-services/cli-serve-commands",
+      "package": "codeagent-plugin-cli-serve-commands",
+      "delivery": "mvp"
+    },
+    {
+      "plugin_id": "cli_permission_commands",
+      "domain": "interfaces-and-services",
+      "directory": "crates/core/plugins/interfaces-and-services/cli-permission-commands",
+      "package": "codeagent-plugin-cli-permission-commands",
+      "delivery": "mvp"
     }
   ],
   "required_directories": [

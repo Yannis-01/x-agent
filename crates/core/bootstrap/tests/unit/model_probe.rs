@@ -1,0 +1,123 @@
+use super::*;
+use crate::{router, service::builtin_runtime::BuiltinRuntime};
+use axum::{
+    body::{Body, to_bytes},
+    http::Request,
+};
+use codeagent_plugin_cac_llm::CacLlmPlugin;
+use codeagent_plugin_model_custom::{
+    CustomModelPlugin, CustomModelPluginConfig, CustomModels, CustomSettings,
+};
+use core_contracts::{
+    CustomModelGateway, ErrorCategory, KernelMessage, KernelModelRequest, ModelAdapter,
+    ModelAdapterIdentity, ModelChunk, ModelChunkStream, ModelListFuture, TextProviderIdentity,
+};
+use model_access_contracts::services::LlmRuntime;
+use std::{
+    io,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
+use tower::ServiceExt;
+
+struct FakeUpstream(Arc<AtomicUsize>);
+
+impl model_providers_contracts::model_defaults::SettingsModelGateway for FakeUpstream {}
+
+impl CustomModelGateway for FakeUpstream {
+    fn list_models(&self) -> ModelListFuture<'_> {
+        Box::pin(async { Ok(vec!["probe-model".into()]) })
+    }
+
+    fn model_adapter(&self, _: &str) -> io::Result<Arc<dyn ModelAdapter>> {
+        Ok(Arc::new(Self(self.0.clone())))
+    }
+}
+
+impl ModelAdapter for FakeUpstream {
+    fn identity(&self) -> ModelAdapterIdentity {
+        ModelAdapterIdentity {
+            approval: Some(TextProviderIdentity {
+                plugin_id: "probe-fixture".into(),
+                plugin_version: "1".into(),
+                config_digest: [1; 32],
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn stream<'a>(
+        &'a self,
+        request: KernelModelRequest<'a>,
+        context: CallContext,
+    ) -> ModelChunkStream<'a> {
+        assert!(context.model_single_shot());
+        assert!(matches!(request.messages, [KernelMessage::User(_)]));
+        assert_eq!(request.remaining_tokens, 256);
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Box::pin(futures_util::stream::iter([ModelChunk::Finish(Err(
+            ErrorCategory::RateLimited.into(),
+        ))]))
+    }
+}
+
+#[tokio::test]
+async fn probe_uses_real_prepared_route_but_sends_once_and_checks_authorization() {
+    let count = Arc::new(AtomicUsize::new(0));
+    let settings = CustomSettings::parse(
+        Some(
+            br#"{
+        "enterprise":{"providers":{"custom":{
+            "apiBaseUrl":"https://example.test/v1","apiKey":"fixture-key",
+            "mainModel":"probe-model","retry":{}
+        }}}
+    }"#,
+        ),
+        None,
+    )
+    .unwrap();
+    let (default, providers) = settings
+        .prepare_models(
+            |_, _, _| Ok(Arc::new(FakeUpstream(count.clone()))),
+            |_| panic!("probe fixture uses a plaintext credential"),
+            false,
+            false,
+        )
+        .unwrap()
+        .unwrap();
+    let mut runtime = BuiltinRuntime::new();
+    let catalog = runtime
+        .mount_service::<_, LlmRuntime>(CacLlmPlugin, default)
+        .await
+        .unwrap();
+    let custom = runtime
+        .mount_service::<_, CustomModels>(
+            CustomModelPlugin,
+            CustomModelPluginConfig::from_registrations(providers),
+        )
+        .await
+        .unwrap();
+    let mut state = ServerState::with_auth_token("probe-test-token");
+    state.bind_model_catalog(catalog);
+    state.active_custom_models = Some(custom);
+    let app = router(state);
+    let call = |token: &str| {
+        Request::post("/api/v1/model-providers/custom/test")
+            .header(header::AUTHORIZATION, token)
+            .body(Body::empty())
+            .unwrap()
+    };
+    let denied = app.clone().oneshot(call("Bearer wrong")).await.unwrap();
+    assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(count.load(Ordering::SeqCst), 0);
+
+    let response = app.oneshot(call("Bearer probe-test-token")).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 1024).await.unwrap()).unwrap();
+    assert_eq!(body["ok"], false);
+    assert_eq!(body["reason"], "Test failed: rate_limited");
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+}

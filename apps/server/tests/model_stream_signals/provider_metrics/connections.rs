@@ -33,7 +33,7 @@ async fn connection_counter_increases_on_reconnect_and_not_on_resubscribe() {
     .await;
 
     for _ in 0..2 {
-        let sse = Sse::open(addr, SESSION, LAUNCHER, 0, None).await;
+        let sse = Sse::open(addr, SESSION, LAUNCHER, None).await;
         let mut socket = ws(addr, SESSION, LAUNCHER, 0).await;
         connect_and_close_browser(addr, &origin, &browser).await;
         for _ in 0..2 {

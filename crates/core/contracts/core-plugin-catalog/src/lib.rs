@@ -247,6 +247,41 @@ pub const BUILTIN_PLUGINS: &[LogicalPluginDescriptor] = &[
         crate_name: Some("codeagent_plugin_storage"),
         delivered: true,
     },
+    LogicalPluginDescriptor {
+        plugin_id: "local_subprocess_executor",
+        domain: "infrastructure",
+        directory: "crates/core/plugins/infrastructure/local-subprocess-executor",
+        crate_name: Some("codeagent_plugin_local_subprocess_executor"),
+        delivered: true,
+    },
+    LogicalPluginDescriptor {
+        plugin_id: "permission",
+        domain: "agent-permissions-and-security",
+        directory: "crates/core/plugins/agent-permissions-and-security/permission",
+        crate_name: Some("codeagent_plugin_permission"),
+        delivered: true,
+    },
+    LogicalPluginDescriptor {
+        plugin_id: "permission_approval",
+        domain: "agent-permissions-and-security",
+        directory: "crates/core/plugins/agent-permissions-and-security/permission-approval",
+        crate_name: Some("codeagent_plugin_permission_approval"),
+        delivered: true,
+    },
+    LogicalPluginDescriptor {
+        plugin_id: "cli_serve_commands",
+        domain: "interfaces-and-services",
+        directory: "crates/core/plugins/interfaces-and-services/cli-serve-commands",
+        crate_name: Some("codeagent_plugin_cli_serve_commands"),
+        delivered: true,
+    },
+    LogicalPluginDescriptor {
+        plugin_id: "cli_permission_commands",
+        domain: "interfaces-and-services",
+        directory: "crates/core/plugins/interfaces-and-services/cli-permission-commands",
+        crate_name: Some("codeagent_plugin_cli_permission_commands"),
+        delivered: true,
+    },
 ];
 /// Reserved identities only: no provider is mounted and no request schema is advertised as stable.
 pub const RESERVED_PORTS: &[ReservedPortContract] = &[

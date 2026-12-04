@@ -1,0 +1,694 @@
+//! transcript-jsonl 的后端装配：[`JsonlStore`] 把路径布局、单写者写队列、链逻辑、加载缓存与
+//! 摘要扫描接到 [`TranscriptStoreBackend`] 的 7 个方法之后，并提供配置指纹
+//! （[`TranscriptStoreBackend::config_fingerprint`]，供契约层裁决同类后端的幂等重注册）。
+//!
+//! # 状态布局
+//! - `sessions`：本进程已登记的会话——持久化启用时由 `create_transcripts` 创建（未登记且推导路径上没有文件时，先在
+//!   全部项目目录里找同 ID 的既有转录，找到就沿用它的路径，R36），或 `append` / `flush` / `read` 时从
+//!   盘上**采纳**既有文件（采纳 = 修复末尾半行 + 登记；关闭持久化时只读侧可以登记）→
+//!   [`SessionState`]。**会话的全部路径都从这里派生**
+//!   （主文件 `file`、会话目录 `dir`、子代理文件 `dir/subagents/agent-{id}.jsonl`），保证写队列、栅栏与
+//!   删除用的是同一个 `PathBuf`（写队列按路径取键，Windows 下大小写与拼写必须一致）。
+//! - 每个写入目标（主链 / 每个子代理）一个 [`ChainRuntime`]：**一把锁同时保护修订计数与链状态**。
+//!   首次访问时在锁外经 `LoadCache` 读盘，再锁内重建 `revision = 记录条数` 与 `ChainState`；
+//!   子代理文件没有 `create_transcripts`，首次写入前同样先修复末尾半行。
+//! - `path_cache`：全局扫描的正面结果缓存（brief 规定的读路径查找层级；与 `sessions` 同步写入 / 移除）。
+//! - `deleted`：删除栅栏，只增不减（不可逆终态）。创建、读 / 写两条定位、采纳登记与入队前的同步段
+//!   各查一次：已删会话既不能被重建，也不能被扫描到的旧文件"采纳"回来；子代理转录的读取（不带显式
+//!   路径）同样被拦。入队前同步段的复查命中时，本次调用刚建出来的子代理文件一并移除，不留幽灵。
+//! - `receipts`：`(session_id, operation_id) → 回执` 的进程内幂等表（JSONL 行没有 operation_id，
+//!   跨重启幂等仅 SQLite 成立）。
+//! - 记录本身不缓存在这里：统一经 `LoadCache` 读取，每次成功写入后失效对应文件。
+//!
+//! # 校验顺序与 persistence 开关
+//! 会话 ID 在任何 `find_*` 扫描之前校验；子代理 ID 在定位 / 采纳 / 修复之前校验——被拒的条目既不
+//! 触碰磁盘，也不登记会话。`persistence_enabled == false` 时 `create_transcripts` / `append_entry`
+//! 返回 `BackendUnavailable`，不建文件或内存状态；读路径仍可读取旧文件，删除维持原有语义。
+//!
+//! # 末尾半行
+//! 崩溃可能留下没有 `\n` 结尾的半行。`repair::create_transcript_file`（create 与全部采纳路径共用，子代理文件
+//! 在首次写入前也走它）把文件截断到最后一个 `\n`：否则下一次追加的新行会接在半行后面、整行不可解析。
+//!
+//! # 并发模型
+//! - 全部 `std::sync` 锁只在同步代码段内短暂持有，**绝不跨越 `.await`**。
+//! - 追加的同步段（修订校验 → 链字段赋值 → 占号 → 入队）在同一把 `ChainRuntime` 锁内完成、
+//!   无 await；写回执的等待在锁外。
+//! - 末尾半行的修复（一次截断）与写队列的追加由写引擎的单写者锁串行：再次 `create_transcripts`
+//!   修复**已登记**会话的文件之前先 `wait_active_drain().await`（在任何 std 锁之前）；首次创建 / 采纳
+//!   时该文件在本进程里还没有任何入队，不必等。
+//! - 嵌套顺序只有 `runtime → engine.queues`（入队时）与 `sessions → path_cache`；写引擎从不
+//!   反向获取本模块的锁，不会死锁。
+//!
+//! # 回执确定性
+//! `entry_seq == revision`；`receipt_id = "{session_id}:{revision}"`。修订 = 下一条待分配的
+//! 修订号：首次访问由盘上记录数重建，每条成功入队 `+1`；`expected_revision` 与之不等 →
+//! `StaleRevision`。写失败不回退游标（设计允许修订空洞，读侧对悬空父节点回退处理）。
+//!
+//! 必须在 tokio 运行时内使用（写队列武装定时器；文件 IO 在 `spawn_blocking` 上）。
+
+use std::collections::{HashMap, HashSet};
+use std::fmt;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::time::Duration;
+
+use context_management_contracts::BoxFuture;
+use context_management_contracts::transcript::JSONL_BACKEND_KIND;
+use context_management_contracts::transcript::transcript::{
+    AgentId, AppendReceipt, DeleteReport, EntryRecord, EntryType, EntryValue, OperationId,
+    ReadDirection, ReadParams, Revision, TranscriptError, TranscriptStoreBackend,
+    TranscriptSummary, TranscriptTarget,
+};
+use core_contracts::SessionId;
+
+use super::chain::{ChainState, chain_state_from_records, reachable_view};
+use super::format::entry_type;
+use super::layout::{Layout, validate_agent_id, validate_session_id};
+use super::lite;
+use super::load::{LoadCache, LoadedTranscript};
+use super::write_engine::{FLUSH_INTERVAL, MAX_CHUNK_BYTES, WriteEngine};
+
+const LOG_TARGET: &str = "codeagent_transcript_jsonl";
+
+/// 子代理转录目录名。
+const SUBAGENTS_DIR: &str = "subagents";
+
+mod append;
+mod config;
+mod delete;
+mod repair;
+pub use config::JsonlStoreConfig;
+use delete::DeletePlan;
+use repair::ensure_transcript_file;
+
+// ---- 运行时状态 ----
+
+/// 一个写入目标（主链或某个子代理）的运行时：修订计数与链状态由同一把锁保护。
+#[derive(Default)]
+struct ChainRuntime {
+    /// 下一条待分配的修订号（= 已占号条数；首次访问时由盘上记录数重建）。
+    revision: Revision,
+    chain: ChainState,
+    /// 是否已从盘上重建过。
+    initialized: bool,
+}
+
+impl ChainRuntime {
+    /// 首次访问时用 `loaded` 重建修订与链状态；已初始化则不动。
+    fn initialize(&mut self, loaded: &LoadedTranscript) {
+        if self.initialized {
+            return;
+        }
+        self.revision = loaded.revision();
+        self.chain = chain_state_from_records(&loaded.records);
+        self.initialized = true;
+    }
+}
+
+fn is_initialized(runtime: &Mutex<ChainRuntime>) -> bool {
+    runtime.lock().unwrap().initialized
+}
+
+fn initialize(runtime: &Mutex<ChainRuntime>, loaded: &LoadedTranscript) {
+    runtime.lock().unwrap().initialize(loaded);
+}
+
+/// 写失败后的回滚：只撤销 `recorded` 里的 uuid（游标不回退）。
+fn forget_uuid(runtime: &Mutex<ChainRuntime>, uuid: Option<&str>) {
+    if let Some(uuid) = uuid {
+        runtime.lock().unwrap().chain.recorded.remove(uuid);
+    }
+}
+
+/// 子代理转录的写入目标。
+struct AgentState {
+    file: PathBuf,
+    runtime: Mutex<ChainRuntime>,
+}
+
+/// 会话在本进程内的登记项；会话的全部路径都从这里派生。
+struct SessionState {
+    /// 会话主转录 `{project_dir}/{sid}.jsonl`。
+    file: PathBuf,
+    /// 会话目录 `{project_dir}/{sid}/`（主文件不在它之下）。
+    dir: PathBuf,
+    main: Mutex<ChainRuntime>,
+    sidechains: Mutex<HashMap<AgentId, Arc<AgentState>>>,
+}
+
+impl SessionState {
+    fn new(file: PathBuf, dir: PathBuf) -> Self {
+        Self {
+            file,
+            dir,
+            main: Mutex::new(ChainRuntime::default()),
+            sidechains: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// 子代理转录文件：`{dir}/subagents/agent-{agent_id}.jsonl`（与 `Layout::agent_file` 等价，
+    /// 对采纳的会话同样可用）。
+    fn agent_file(dir: &Path, agent_id: &str) -> PathBuf {
+        dir.join(SUBAGENTS_DIR)
+            .join(format!("agent-{agent_id}.jsonl"))
+    }
+
+    /// 取得（必要时创建）子代理 `agent_id` 的写入目标；调用方须先校验 `agent_id`。
+    fn agent(&self, agent_id: &str) -> Arc<AgentState> {
+        let mut sidechains = self.sidechains.lock().unwrap();
+        Arc::clone(sidechains.entry(agent_id.to_owned()).or_insert_with(|| {
+            Arc::new(AgentState {
+                file: Self::agent_file(&self.dir, agent_id),
+                runtime: Mutex::new(ChainRuntime::default()),
+            })
+        }))
+    }
+}
+
+/// 一次追加的写入目标。
+enum Target {
+    Main(Arc<SessionState>),
+    Agent(Arc<AgentState>),
+}
+
+impl Target {
+    fn file(&self) -> &Path {
+        match self {
+            Self::Main(state) => &state.file,
+            Self::Agent(agent) => &agent.file,
+        }
+    }
+
+    fn runtime(&self) -> &Mutex<ChainRuntime> {
+        match self {
+            Self::Main(state) => &state.main,
+            Self::Agent(agent) => &agent.runtime,
+        }
+    }
+}
+
+/// JSONL 转录后端；实现 [`TranscriptStoreBackend`]。用 [`JsonlStore::new`] 构造。
+pub struct JsonlStore {
+    cfg: JsonlStoreConfig,
+    layout: Layout,
+    engine: WriteEngine,
+    /// 包在 `Arc` 里：fire-and-forget 删除的后台任务需要在 `'static` 任务中失效缓存。
+    cache: Arc<LoadCache>,
+    sessions: Mutex<HashMap<SessionId, Arc<SessionState>>>,
+    deleted: RwLock<HashSet<SessionId>>,
+    /// 按 config_home 共享：插件代次重启后仍能返回同一进程内的原回执。
+    receipts: Arc<Mutex<HashMap<(SessionId, OperationId), AppendReceipt>>>,
+    /// 同一 operation_id 的并发追加串行化：后来者等待首个结果，而不是重复入队。
+    operation_locks: Mutex<HashMap<(SessionId, OperationId), Arc<tokio::sync::Mutex<()>>>>,
+    /// 显式 uuid 的并发追加串行化：首个写入完成前，重复 uuid 不提前返回成功。
+    uuid_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// 主文件已删但目录清理失败的删除目标：保留到目录清理成功，供重试。
+    pending_deletions: Arc<Mutex<HashMap<SessionId, DeletePlan>>>,
+    path_cache: Mutex<HashMap<SessionId, PathBuf>>,
+}
+
+impl JsonlStore {
+    /// 用给定配置构造后端；只做路径运算，不触碰磁盘。
+    pub fn new(cfg: JsonlStoreConfig) -> Self {
+        let layout = Layout::new(&cfg.config_home);
+        let engine = WriteEngine::new(FLUSH_INTERVAL, MAX_CHUNK_BYTES);
+        let receipts = shared_receipts(&cfg.config_home);
+        Self {
+            cfg,
+            layout,
+            engine,
+            cache: Arc::default(),
+            sessions: Mutex::new(HashMap::new()),
+            deleted: RwLock::new(HashSet::new()),
+            receipts,
+            operation_locks: Mutex::new(HashMap::new()),
+            uuid_locks: Mutex::new(HashMap::new()),
+            pending_deletions: Arc::default(),
+            path_cache: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// 写引擎句柄：插件卸载时可先撤销注册、再排空已入队的写入。
+    pub(crate) fn write_engine(&self) -> WriteEngine {
+        self.engine.clone()
+    }
+
+    /// 测试专用写队列构造入口；参数不会写入产品配置或配置指纹。
+    #[doc(hidden)]
+    pub fn with_test_write_settings(
+        cfg: JsonlStoreConfig,
+        flush_interval: Duration,
+        max_chunk_bytes: usize,
+    ) -> Self {
+        let mut store = Self::new(cfg);
+        store.engine = WriteEngine::new(flush_interval, max_chunk_bytes);
+        store
+    }
+
+    /// 会话是否已被删除栅栏拦截。
+    fn is_deleted(&self, session_id: &SessionId) -> bool {
+        self.deleted.read().unwrap().contains(session_id)
+    }
+
+    /// 已登记会话的 `SessionState`。
+    fn registered(&self, session_id: &SessionId) -> Option<Arc<SessionState>> {
+        self.sessions.lock().unwrap().get(session_id).cloned()
+    }
+
+    /// `(session_id, operation_id)` 已记录的回执。
+    fn lookup_receipt(&self, session_id: &SessionId, operation_id: &str) -> Option<AppendReceipt> {
+        self.receipts
+            .lock()
+            .unwrap()
+            .get(&(session_id.clone(), operation_id.to_owned()))
+            .cloned()
+    }
+
+    /// 写路径 / flush 的会话定位：已删 → `DeleteFenced`；登记项 → 全局扫描到既有文件则采纳
+    /// （`repair` 时修复末尾半行 + 登记）→ 都没有则 `BackendUnavailable`。采纳时的修复失败同样返回
+    /// `Err(IoError)`：半行未修复就追加，新行会接在半行后面整行不可解析。
+    /// `flush` 在 `persistence_enabled == false` 时传 `repair = false`：不写盘、不建文件。
+    async fn locate_session_for_write(
+        &self,
+        session_id: &SessionId,
+        repair: bool,
+    ) -> Result<Arc<SessionState>, TranscriptError> {
+        if self.is_deleted(session_id) {
+            return Err(delete_fenced(session_id));
+        }
+        if let Some(state) = self.registered(session_id) {
+            return Ok(state);
+        }
+        let file = self
+            .layout
+            .find_session_file(session_id.as_str())
+            .ok_or_else(|| unavailable(session_id))?;
+        adopt_found_session(self, session_id, file, repair).await
+    }
+
+    /// 读路径的会话定位：已删 → `None`；登记项 → 正面结果缓存 → 全局扫描到既有文件则采纳
+    /// （`persistence_enabled` 时修复末尾半行，否则只登记）。采纳时的修复失败只告警：照常只读该
+    /// 文件、不登记，留给之后的 append / flush 重试；采纳期间被删除则按已删除处理（`None`）。
+    /// 文件不存在时返回登记项的路径，由加载器按空结果处理。
+    async fn locate_session_for_read(&self, session_id: &SessionId) -> Option<PathBuf> {
+        if self.is_deleted(session_id) {
+            return None;
+        }
+        if let Some(state) = self.registered(session_id) {
+            return Some(state.file.clone());
+        }
+        if let Some(cached) = self.path_cache.lock().unwrap().get(session_id).cloned() {
+            return Some(cached);
+        }
+        let file = self.layout.find_session_file(session_id.as_str())?;
+        match adopt_found_session(self, session_id, file.clone(), self.cfg.persistence_enabled)
+            .await
+        {
+            Ok(state) => Some(state.file.clone()),
+            Err(TranscriptError::DeleteFenced { .. }) => None,
+            Err(error) => {
+                tracing::warn!(
+                    target: LOG_TARGET,
+                    path = %file.display(),
+                    ?error,
+                    "repairing adopted transcript failed; reading it without registering"
+                );
+                Some(file)
+            }
+        }
+    }
+
+    /// 子代理转录的定位：显式路径 → 登记项的会话目录 → 全局扫描。
+    fn locate_agent_file(
+        &self,
+        session_id: &SessionId,
+        agent_id: &str,
+        explicit_path: Option<&Path>,
+    ) -> Option<PathBuf> {
+        if let Some(path) = explicit_path {
+            return Some(path.to_path_buf());
+        }
+        match self.registered(session_id) {
+            Some(state) => Some(SessionState::agent_file(&state.dir, agent_id)),
+            None => self.layout.find_agent_file(session_id.as_str(), agent_id),
+        }
+    }
+
+    /// 未登记会话的转录位置（R36）：推导路径 `{projects}/{sanitize(cwd)}/{sid}.jsonl` 上已有文件就沿用它；
+    /// 没有则在全部项目目录里找同 ID 的既有转录——同一个 cwd 的另一种拼写（Windows 短路径、worktree
+    /// 路径）会净化成另一个项目目录，不复用就会得到一份空转录、把历史劈成两份；都没有才返回推导路径
+    /// （调用方在那里新建）。会话目录恒与主文件同目录，子代理文件因此也落在原处。
+    fn locate_or_derive(
+        &self,
+        session_id: &SessionId,
+        working_directory: &Path,
+    ) -> (PathBuf, PathBuf) {
+        let derived = self
+            .layout
+            .session_file(working_directory, session_id.as_str());
+        if derived.is_file() {
+            let dir = self
+                .layout
+                .session_dir(working_directory, session_id.as_str());
+            return (derived, dir);
+        }
+        match self.layout.find_session_file(session_id.as_str()) {
+            Some(found) => {
+                let dir = session_dir_of(&found, session_id);
+                (found, dir)
+            }
+            None => {
+                let dir = self
+                    .layout
+                    .session_dir(working_directory, session_id.as_str());
+                (derived, dir)
+            }
+        }
+    }
+}
+
+type ReceiptTable = Arc<Mutex<HashMap<(SessionId, OperationId), AppendReceipt>>>;
+
+static RECEIPT_TABLES: OnceLock<Mutex<HashMap<PathBuf, ReceiptTable>>> = OnceLock::new();
+
+fn shared_receipts(config_home: &Path) -> ReceiptTable {
+    let mut tables = RECEIPT_TABLES
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    Arc::clone(
+        tables
+            .entry(config_home.to_path_buf())
+            .or_insert_with(|| Arc::new(Mutex::new(HashMap::new()))),
+    )
+}
+
+impl TranscriptStoreBackend for JsonlStore {
+    fn kind(&self) -> &'static str {
+        JSONL_BACKEND_KIND
+    }
+
+    /// 配置指纹 = 配置的 JSON 序列化，恒为 `Some`（仅包含有效的产品配置）。
+    /// 序列化不会失败；万一失败退化为空串，而不是 `None`（`None` 会让同类重注册一律冲突）。
+    fn config_fingerprint(&self) -> Option<String> {
+        Some(serde_json::to_string(&self.cfg).unwrap_or_default())
+    }
+
+    fn create_transcripts<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        working_directory: &'a Path,
+    ) -> BoxFuture<'a, Result<(), TranscriptError>> {
+        Box::pin(async move {
+            validate_session_id(session_id)?;
+            if !self.cfg.persistence_enabled {
+                return Err(unavailable(session_id));
+            }
+            if self.is_deleted(session_id) {
+                return Err(delete_fenced(session_id));
+            }
+            // 已登记的会话沿用既有路径（修订计数与链状态保留）；否则由工作目录推导，推导路径上没有
+            // 文件时先复用别的项目目录里同 ID 的既有转录（R36）。
+            let registered = self.registered(session_id);
+            let (file, dir) = match &registered {
+                Some(state) => (state.file.clone(), state.dir.clone()),
+                None => self.locate_or_derive(session_id, working_directory),
+            };
+            // 已登记会话的文件可能正有写队列的批次在追加：修复末尾半行之前先等在途
+            // drain 写完。首次创建 / 采纳时该文件在本进程里还没有任何入队。
+            if registered.is_some() {
+                self.engine.wait_active_drain().await;
+            }
+            ensure_transcript_file(file.clone())
+                .await
+                .map_err(|error| io_error(session_id, error))?;
+            // 创建期间被并发删除：不登记，尽力移除刚建的文件，按栅栏拒绝。
+            if self.is_deleted(session_id) {
+                let _ = fs::remove_file(&file);
+                return Err(delete_fenced(session_id));
+            }
+            if registered.is_none() {
+                let mut sessions = self.sessions.lock().unwrap();
+                sessions
+                    .entry(session_id.clone())
+                    .or_insert_with(|| Arc::new(SessionState::new(file.clone(), dir.clone())));
+            }
+            self.path_cache
+                .lock()
+                .unwrap()
+                .insert(session_id.clone(), file);
+            Ok(())
+        })
+    }
+
+    fn append_entry<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        entry: EntryValue,
+        expected_revision: Option<Revision>,
+        operation_id: Option<OperationId>,
+    ) -> BoxFuture<'a, Result<AppendReceipt, TranscriptError>> {
+        Box::pin(self.append_entry_inner(session_id, entry, expected_revision, operation_id))
+    }
+    /// 按查询参数读取条目（语义见 trait 文档）。JSONL 后端对 `ReadOptions` 各字段的处理：
+    /// - `keep_dead_branches` / `keep_all_leaves`：范围内全部链条目入视图，不做回溯与闭包
+    ///   （`keep_all_leaves` 另使该文件的加载缓存失效）；
+    /// - `post_compact_only`：丢弃最后一个 CompactBoundary 之前的全部记录（含非链条目）；
+    /// - `keep_pre_compact`：回溯到 CompactBoundary 时沿 `logicalParentUuid` 继续回到压缩前的链；
+    /// - `skip_file_history_snapshots`：丢弃 `EntryType::FileHistorySnapshot` 条目，与 `select` /
+    ///   `key_values` / `range` 一样发生在 `limit` 与方向截取**之前**；
+    /// - `skip_pre_boundary_metadata`：空操作——元数据条目已迁出转录（D7），没有可按它丢弃的条目。
+    ///
+    /// 目标文件不存在（从未落盘、persistence 关闭、子代理文件尚未写出）返回 `Ok([])`。
+    fn read_events<'a>(
+        &'a self,
+        target: &'a TranscriptTarget,
+        params: &'a ReadParams,
+    ) -> BoxFuture<'a, Result<Vec<EntryRecord>, TranscriptError>> {
+        Box::pin(async move {
+            let file = match target {
+                TranscriptTarget::Session(session_id) => {
+                    validate_session_id(session_id)?;
+                    let Some(file) = self.locate_session_for_read(session_id).await else {
+                        return Ok(Vec::new());
+                    };
+                    file
+                }
+                TranscriptTarget::Agent {
+                    session_id,
+                    agent_id,
+                    explicit_path,
+                } => {
+                    validate_session_id(session_id)?;
+                    validate_agent_id(agent_id)?;
+                    // 已删除会话的子代理转录同样按已删除处理（与 Session 目标一致），且不再去扫描。
+                    // 显式路径是调用方点名的文件（跨会话恢复），不受会话栅栏约束。
+                    if explicit_path.is_none() && self.is_deleted(session_id) {
+                        return Ok(Vec::new());
+                    }
+                    let Some(file) =
+                        self.locate_agent_file(session_id, agent_id, explicit_path.as_deref())
+                    else {
+                        return Ok(Vec::new());
+                    };
+                    file
+                }
+            };
+            if params.opts.keep_all_leaves {
+                self.cache.invalidate(&file);
+            }
+            let loaded = self.cache.load(&file).await;
+            // keep_dead_branches / keep_all_leaves 时它返回全量下标（仍受 post_compact_only 截断）。
+            let view = reachable_view(&loaded.records, &params.opts);
+            let selected: Vec<&EntryRecord> = view
+                .iter()
+                .map(|&index| &loaded.records[index])
+                .filter(|record| passes_filters(record, params))
+                .collect();
+            Ok(apply_limit(selected, params))
+        })
+    }
+
+    /// 耐久性收口：排空该会话主文件与已登记子代理文件的写队列。未登记的会话按写路径定位（盘上既有
+    /// 文件则采纳；`persistence_enabled == false` 时只登记、不修复、不建文件）。
+    fn flush<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+    ) -> BoxFuture<'a, Result<(), TranscriptError>> {
+        Box::pin(async move {
+            validate_session_id(session_id)?;
+            let state = self
+                .locate_session_for_write(session_id, self.cfg.persistence_enabled)
+                .await?;
+            // 先主文件，再逐个已登记的子代理文件：写队列的单写者锁让顺序 flush 安全；
+            // 全部尝试后再返回首个写入错误，不让一个文件的故障掩盖其他文件仍未落盘。
+            let mut files = vec![state.file.clone()];
+            files.extend(
+                state
+                    .sidechains
+                    .lock()
+                    .unwrap()
+                    .values()
+                    .map(|agent| agent.file.clone()),
+            );
+            let mut first_error = None;
+            for file in &files {
+                if let Err(reason) = self.engine.flush_path(file).await {
+                    first_error.get_or_insert(reason);
+                }
+            }
+            first_error.map_or(Ok(()), |reason| Err(io_error(session_id, reason)))
+        })
+    }
+
+    fn delete_transcript<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        await_deletion: bool,
+    ) -> BoxFuture<'a, Result<DeleteReport, TranscriptError>> {
+        Box::pin(self.delete_inner(session_id, await_deletion))
+    }
+    fn list_transcripts(
+        &self,
+        limit: Option<u32>,
+    ) -> BoxFuture<'_, Result<Vec<TranscriptSummary>, TranscriptError>> {
+        Box::pin(lite::scan_summaries(&self.layout, limit))
+    }
+}
+
+// ---- 私有辅助 ----
+
+/// 采纳一个未在本进程创建的会话：`repair` 时先修复既有文件的末尾半行
+/// （失败则不登记，下次重试）；随后再查一次删除栅栏（镜像 `create_transcripts`：修复期间被并发删除
+/// → 不登记、自己刚建的空文件尽力移除、`DeleteFenced`）；最后登记——并发采纳时先登记者胜出，
+/// 后来者复用同一个状态。
+async fn adopt_found_session(
+    store: &JsonlStore,
+    session_id: &SessionId,
+    file: PathBuf,
+    repair: bool,
+) -> Result<Arc<SessionState>, TranscriptError> {
+    let mut created = false;
+    if repair {
+        created = ensure_transcript_file(file.clone())
+            .await
+            .map_err(|error| io_error(session_id, error))?;
+    }
+    if store.is_deleted(session_id) {
+        if created {
+            let _ = fs::remove_file(&file);
+        }
+        return Err(delete_fenced(session_id));
+    }
+    let mut sessions = store.sessions.lock().unwrap();
+    let state = Arc::clone(sessions.entry(session_id.clone()).or_insert_with(|| {
+        Arc::new(SessionState::new(
+            file.clone(),
+            session_dir_of(&file, session_id),
+        ))
+    }));
+    drop(sessions);
+    store
+        .path_cache
+        .lock()
+        .unwrap()
+        .insert(session_id.clone(), state.file.clone());
+    Ok(state)
+}
+
+/// 会话目录 = 主文件所在的项目目录 / `{sid}`（与 `Layout::session_dir` 等价，对采纳的会话同样成立）。
+fn session_dir_of(file: &Path, session_id: &SessionId) -> PathBuf {
+    file.parent()
+        .unwrap_or_else(|| Path::new(""))
+        .join(session_id.as_str())
+}
+
+/// 删除栅栏命中时丢弃本次调用刚建出来的子代理文件（`file` = `{dir}/subagents/agent-{id}.jsonl`），
+/// 连带清掉它所在的空目录：`subagents/` 与会话目录。只删得动**空**目录——里面还有别的子代理文件
+/// 时 `remove_dir` 失败、原样保留。每一步都尽力而为：删除方可能已经把其中一部分清掉了。
+fn discard_created_agent_file(file: &Path) {
+    let _ = fs::remove_file(file);
+    let Some(subagents) = file.parent() else {
+        return;
+    };
+    if fs::remove_dir(subagents).is_ok()
+        && let Some(session_dir) = subagents.parent()
+    {
+        let _ = fs::remove_dir(session_dir);
+    }
+}
+
+/// `select` / `key_values` / `range` 三个过滤条件同时满足，且不被 `skip_file_history_snapshots` 丢弃
+/// （R34：开启时 FileHistorySnapshot 条目一律剔除）。
+fn passes_filters(record: &EntryRecord, params: &ReadParams) -> bool {
+    let selected = params
+        .select
+        .as_ref()
+        .is_none_or(|types| entry_type(&record.entry).is_some_and(|kind| types.contains(&kind)));
+    let keyed = params.key_values.as_ref().is_none_or(|filter| {
+        filter
+            .key_values
+            .iter()
+            .all(|(key, value)| record.entry.get(key) == Some(value))
+    });
+    let in_range = record.revision >= params.range.from
+        && params.range.to.is_none_or(|to| record.revision <= to);
+    let snapshot_skipped = params.opts.skip_file_history_snapshots
+        && entry_type(&record.entry) == Some(EntryType::FileHistorySnapshot);
+    selected && keyed && in_range && !snapshot_skipped
+}
+
+/// 应用 `limit`（`params.limit` 优先于 `range.limit`）与方向：Forward 取前 n、Backward 取后 n；
+/// 结果按修订升序输出。
+fn apply_limit(mut selected: Vec<&EntryRecord>, params: &ReadParams) -> Vec<EntryRecord> {
+    if let Some(limit) = params.limit.or(params.range.limit) {
+        let limit = limit as usize;
+        if selected.len() > limit {
+            match params.direction {
+                ReadDirection::Forward => selected.truncate(limit),
+                ReadDirection::Backward => {
+                    let keep_from = selected.len() - limit;
+                    selected.drain(..keep_from);
+                }
+            }
+        }
+    }
+    selected.into_iter().cloned().collect()
+}
+
+fn new_uuid() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+
+fn receipt_for(
+    session_id: &SessionId,
+    revision: Revision,
+    uuid: impl Into<String>,
+) -> AppendReceipt {
+    AppendReceipt {
+        entry_seq: revision,
+        revision,
+        receipt_id: format!("{session_id}:{revision}"),
+        uuid: uuid.into(),
+    }
+}
+
+fn unavailable(session_id: &SessionId) -> TranscriptError {
+    TranscriptError::BackendUnavailable {
+        session_id: session_id.as_str().to_owned(),
+    }
+}
+
+fn delete_fenced(session_id: &SessionId) -> TranscriptError {
+    TranscriptError::DeleteFenced {
+        session_id: session_id.as_str().to_owned(),
+    }
+}
+
+fn io_error(session_id: &SessionId, reason: impl fmt::Display) -> TranscriptError {
+    TranscriptError::IoError {
+        session_id: session_id.as_str().to_owned(),
+        reason: reason.to_string(),
+    }
+}

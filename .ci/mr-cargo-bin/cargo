@@ -1,0 +1,16 @@
+#!/bin/sh
+# Let independent packages finish even when another package fails to compile.
+case "${1:-}" in
+    check|clippy|doc)
+        for argument do
+            case "$argument" in
+                --) break ;;
+                --keep-going) exec "$MR_GATE_REAL_CARGO" "$@" ;;
+            esac
+        done
+        subcommand=$1
+        shift
+        exec "$MR_GATE_REAL_CARGO" "$subcommand" --keep-going "$@"
+        ;;
+esac
+exec "$MR_GATE_REAL_CARGO" "$@"

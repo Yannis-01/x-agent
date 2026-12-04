@@ -12,6 +12,8 @@ use std::{
 mod checkpoint;
 #[path = "execution/preflight.rs"]
 mod preflight;
+#[path = "execution/streaming.rs"]
+mod streaming;
 
 struct ScriptedProvider {
     replies: Mutex<VecDeque<ModelReply>>,
@@ -34,7 +36,7 @@ impl KernelModelProvider for ScriptedProvider {
         &self,
         request: KernelModelRequest<'_>,
         _: CallContext,
-    ) -> Result<ModelReply, ErrorCategory> {
+    ) -> Result<ModelReply, ModelFailure> {
         self.requests
             .lock()
             .unwrap()
@@ -211,7 +213,7 @@ impl KernelModelProvider for ProviderWithChild {
         &self,
         _: KernelModelRequest<'_>,
         ctx: CallContext,
-    ) -> Result<ModelReply, ErrorCategory> {
+    ) -> Result<ModelReply, ModelFailure> {
         // 模拟已委托到子操作的能力调用，观察令牌是否同步取消。
         *self.child_token.lock().unwrap() = Some(ctx.cancellation_token);
         std::future::pending().await
@@ -362,7 +364,7 @@ impl KernelModelProvider for PendingProvider {
         &self,
         _: KernelModelRequest<'_>,
         _: CallContext,
-    ) -> Result<ModelReply, ErrorCategory> {
+    ) -> Result<ModelReply, ModelFailure> {
         std::future::pending().await
     }
 }

@@ -1,0 +1,429 @@
+//! 集成测试共享辅助：内存版 `SessionService` 与获取 `PluginRunContext` 的最小插件。
+//!
+//! `Session` 业务实现仍是桩，需要 `SessionService` 的插件测试一律挂载 `FakeSessionPlugin`。
+
+// 每个测试二进制只用到本模块的一部分，未用项不是缺陷。
+#![allow(dead_code)]
+
+pub mod env_lock;
+mod session_helpers;
+#[allow(unused_imports)]
+pub use session_helpers::*;
+
+use cordis_plugin_sdk::{
+    Context, FiberHandle, InjectSpec, Plugin, PluginRunContext, ResourceError, Runtime, Service,
+    sdk::FunctionPlugin,
+};
+
+use context_management_contracts::BoxFuture;
+use context_management_contracts::context::service::ContextTokenMeterService;
+use context_management_contracts::session::service::SessionService;
+use context_management_contracts::session::{
+    AppendMessageError, CloseReport, CreateSessionParams, CrossProjectResumeResult,
+    DeleteMessageError, ExportResponse, InsertMessageError, ListSessionsParams, Message,
+    MessageRevision, MessageView, MessageWriteError, ReplaceMessageError, ResetMessagesError,
+    RewindMessageError, SessionApi, SessionContext, SessionError, SessionHandle, SessionInfo,
+    SessionLogEntry, SessionResponse,
+};
+use context_management_contracts::transcript::AppendReceipt;
+use core_contracts::CancellationToken;
+pub use core_contracts::SessionId;
+use std::collections::HashSet;
+use std::convert::Infallible;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use tokio::runtime::Handle;
+
+#[derive(Default)]
+struct State {
+    sessions: HashSet<SessionId>,
+    messages: Vec<Message>,
+    revision: u64,
+    cwd: PathBuf,
+    /// 追加调用次数（含失败）：用于断言写入路径的重试行为。
+    appends: usize,
+}
+
+/// 进程内单会话存储的 `SessionApi` 假实现：按 `session_id` 登记会话，消息与修订全在内存。
+#[derive(Clone)]
+pub struct FakeSession {
+    state: Arc<Mutex<State>>,
+}
+
+impl FakeSession {
+    pub fn new() -> Self {
+        Self {
+            state: Arc::new(Mutex::new(State {
+                cwd: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+                ..State::default()
+            })),
+        }
+    }
+
+    /// 登记会话，使读取与写入对该 `session_id` 可见。
+    pub fn register(&self, session_id: &SessionId) {
+        self.locked().sessions.insert(session_id.clone());
+    }
+
+    /// 整体替换消息列表并递增修订。
+    pub fn set_messages(&self, messages: Vec<Message>) {
+        let mut state = self.locked();
+        state.messages = messages;
+        state.revision += 1;
+    }
+
+    pub fn messages_snapshot(&self) -> Vec<Message> {
+        self.locked().messages.clone()
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.locked().revision
+    }
+
+    /// 追加消息的调用次数（含失败）：写入路径的重试行为由此观察。
+    pub fn append_attempts(&self) -> usize {
+        self.locked().appends
+    }
+
+    pub fn cwd(&self) -> PathBuf {
+        self.locked().cwd.clone()
+    }
+
+    fn locked(&self) -> std::sync::MutexGuard<'_, State> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn handle(&self, state: &State, session_id: &SessionId) -> SessionHandle {
+        SessionHandle {
+            context: SessionContext {
+                session_id: session_id.clone(),
+                cwd: state.cwd.clone(),
+                original_cwd: state.cwd.clone(),
+                session_project_dir: state.cwd.clone(),
+                parent_session_id: None,
+            },
+            generation: 1,
+        }
+    }
+}
+
+fn unsupported(what: &str) -> SessionError {
+    SessionError::Internal(format!("fake session does not support {what}"))
+}
+
+fn write_unsupported(what: &str) -> MessageWriteError {
+    MessageWriteError::Internal(format!("fake session does not support {what}"))
+}
+
+fn revision_of(state: &State) -> MessageRevision {
+    MessageRevision {
+        revision_id: state.revision.to_string(),
+    }
+}
+
+impl SessionApi for FakeSession {
+    fn create_session(
+        &self,
+        params: CreateSessionParams,
+    ) -> BoxFuture<'_, Result<SessionHandle, SessionError>> {
+        let session_id = params
+            .session_id
+            .clone()
+            .unwrap_or_else(|| SessionId::from("session-fake"));
+        let result = {
+            let mut state = self.locked();
+            if !state.sessions.insert(session_id.clone()) {
+                Err(SessionError::InvalidInput(format!(
+                    "session {session_id} already exists"
+                )))
+            } else {
+                if let Some(cwd) = params.cwd {
+                    state.cwd = cwd;
+                }
+                Ok(self.handle(&state, &session_id))
+            }
+        };
+        Box::pin(async move { result })
+    }
+
+    fn open_session<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        _cwd: Option<PathBuf>,
+    ) -> BoxFuture<'a, Result<SessionHandle, SessionError>> {
+        let result = {
+            let state = self.locked();
+            if state.sessions.contains(session_id) {
+                Ok(self.handle(&state, session_id))
+            } else {
+                Err(SessionError::NotFound)
+            }
+        };
+        Box::pin(async move { result })
+    }
+
+    fn get_cwd(&self, session_id: &SessionId) -> Result<PathBuf, SessionError> {
+        let state = self.locked();
+        if state.sessions.contains(session_id) {
+            Ok(state.cwd.clone())
+        } else {
+            Err(SessionError::NotFound)
+        }
+    }
+
+    fn change_cwd(
+        &self,
+        session_id: &SessionId,
+        target_dir: PathBuf,
+    ) -> Result<PathBuf, SessionError> {
+        let mut state = self.locked();
+        if !state.sessions.contains(session_id) {
+            return Err(SessionError::NotFound);
+        }
+        let previous = state.cwd.clone();
+        state.cwd = target_dir;
+        Ok(previous)
+    }
+
+    fn close_session<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+    ) -> BoxFuture<'a, Result<CloseReport, SessionError>> {
+        let result = if self.locked().sessions.remove(session_id) {
+            Ok(CloseReport {
+                hooks_elapsed: None,
+                mcp_disconnect_failures: Vec::new(),
+                skipped_resources: Vec::new(),
+                disposed: true,
+            })
+        } else {
+            Err(SessionError::NotFound)
+        };
+        Box::pin(async move { result })
+    }
+
+    fn list_sessions(
+        &self,
+        _params: ListSessionsParams,
+    ) -> BoxFuture<'_, Result<Vec<SessionResponse>, SessionError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn get_session<'a>(
+        &'a self,
+        _session_id: &'a SessionId,
+    ) -> BoxFuture<'a, Result<SessionResponse, SessionError>> {
+        Box::pin(async { Err(SessionError::NotFound) })
+    }
+
+    fn agentic_session_search<'a>(
+        &'a self,
+        _query: &'a str,
+        _logs: &'a [SessionLogEntry],
+        _signal: Option<CancellationToken>,
+    ) -> BoxFuture<'a, Result<Vec<SessionLogEntry>, SessionError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn check_cross_project_resume(
+        &self,
+        _session_id: &SessionId,
+        _new_cwd: &std::path::Path,
+    ) -> Result<CrossProjectResumeResult, SessionError> {
+        Ok(CrossProjectResumeResult::UnknownProject)
+    }
+
+    fn export_session<'a>(
+        &'a self,
+        _session_id: &'a SessionId,
+        _filename: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<ExportResponse, SessionError>> {
+        Box::pin(async { Err(unsupported("export_session")) })
+    }
+
+    fn get_session_messages(
+        &self,
+        session_id: &SessionId,
+        revision: Option<&MessageRevision>,
+    ) -> Result<MessageView, SessionError> {
+        let state = self.locked();
+        if !state.sessions.contains(session_id) {
+            return Err(SessionError::NotFound);
+        }
+        let current = revision_of(&state);
+        if let Some(expected) = revision
+            && expected.revision_id != current.revision_id
+        {
+            return Err(SessionError::StaleRevision {
+                expected: (*expected).clone(),
+                actual: current,
+            });
+        }
+        Ok(MessageView {
+            revision: current,
+            messages: state.messages.clone(),
+        })
+    }
+
+    fn append_message<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        message: Message,
+        expected_revision: Option<MessageRevision>,
+    ) -> BoxFuture<'a, Result<AppendReceipt, AppendMessageError>> {
+        let mut state = self.locked();
+        // 先计次再判定：失败路径（会话不存在、修订过期）同样算一次写入尝试。
+        state.appends += 1;
+        if !state.sessions.contains(session_id) {
+            return Box::pin(async {
+                Err(AppendMessageError::Write(
+                    MessageWriteError::SessionNotFound,
+                ))
+            });
+        }
+        if let Some(expected) = &expected_revision {
+            let current = revision_of(&state);
+            if expected.revision_id != current.revision_id {
+                let stale = AppendMessageError::Write(MessageWriteError::StaleRevision {
+                    expected: (*expected).clone(),
+                    actual: current,
+                });
+                return Box::pin(async move { Err(stale) });
+            }
+        }
+        state.revision += 1;
+        state.messages.push(message);
+        let receipt = AppendReceipt {
+            entry_seq: state.messages.len() as u64,
+            revision: state.revision,
+            receipt_id: format!("{session_id}:{}", state.revision),
+            uuid: uuid::Uuid::new_v4().to_string(),
+        };
+        Box::pin(async move { Ok(receipt) })
+    }
+
+    fn replace_message<'a>(
+        &'a self,
+        _session_id: &'a SessionId,
+        _range: context_management_contracts::session::MessageRange,
+        _messages: Vec<Message>,
+        _expected_revision: Option<MessageRevision>,
+    ) -> BoxFuture<'a, Result<AppendReceipt, ReplaceMessageError>> {
+        Box::pin(async {
+            Err(ReplaceMessageError::Write(write_unsupported(
+                "replace_message",
+            )))
+        })
+    }
+
+    fn insert_message<'a>(
+        &'a self,
+        _session_id: &'a SessionId,
+        _before_message_id: Option<context_management_contracts::session::MessageId>,
+        _messages: Vec<Message>,
+        _expected_revision: Option<MessageRevision>,
+    ) -> BoxFuture<'a, Result<AppendReceipt, InsertMessageError>> {
+        Box::pin(async {
+            Err(InsertMessageError::Write(write_unsupported(
+                "insert_message",
+            )))
+        })
+    }
+
+    fn delete_message<'a>(
+        &'a self,
+        _session_id: &'a SessionId,
+        _range: context_management_contracts::session::MessageRange,
+        _expected_revision: Option<MessageRevision>,
+    ) -> BoxFuture<'a, Result<AppendReceipt, DeleteMessageError>> {
+        Box::pin(async {
+            Err(DeleteMessageError::Write(write_unsupported(
+                "delete_message",
+            )))
+        })
+    }
+
+    fn rewind_message<'a>(
+        &'a self,
+        _session_id: &'a SessionId,
+        _message_id: context_management_contracts::session::MessageId,
+        _expected_revision: Option<MessageRevision>,
+    ) -> BoxFuture<'a, Result<AppendReceipt, RewindMessageError>> {
+        Box::pin(async {
+            Err(RewindMessageError::Write(write_unsupported(
+                "rewind_message",
+            )))
+        })
+    }
+
+    fn reset_messages<'a>(
+        &'a self,
+        _session_id: &'a SessionId,
+    ) -> BoxFuture<'a, Result<SessionInfo, ResetMessagesError>> {
+        Box::pin(async { Err(ResetMessagesError(write_unsupported("reset_messages"))) })
+    }
+}
+
+/// 把 `FakeSession` 发布为当前代次的 `SessionService`。
+pub struct FakeSessionPlugin;
+
+impl Plugin for FakeSessionPlugin {
+    type Config = Arc<FakeSession>;
+    type Input = Arc<FakeSession>;
+    type PrepareError = Infallible;
+    type ApplyError = ResourceError;
+
+    fn name(&self) -> &str {
+        SessionService::NAME
+    }
+
+    fn prepare(&self, config: Self::Config) -> Result<Self::Input, Self::PrepareError> {
+        Ok(config)
+    }
+
+    fn inject(&self, _input: &Self::Input) -> InjectSpec {
+        InjectSpec::none()
+    }
+
+    async fn apply(
+        &self,
+        context: PluginRunContext,
+        session: &Self::Input,
+    ) -> Result<(), ResourceError> {
+        context.provide(Arc::new(SessionService {
+            api: Box::new((**session).clone()),
+        }))?;
+        Ok(())
+    }
+}
+
+/// 创建独立运行时并返回根上下文。
+pub fn runtime() -> (Runtime, Context) {
+    let runtime = Runtime::new(Handle::current());
+    let context = runtime.context();
+    (runtime, context)
+}
+
+/// 挂载一个空插件，返回它拿到的 `PluginRunContext`（用于直接构造需要发布事件的业务实例）。
+pub async fn plugin_run_context(context: &Context) -> (PluginRunContext, FiberHandle) {
+    let (send, receive) = tokio::sync::oneshot::channel();
+    let send = Mutex::new(Some(send));
+    let fiber = context
+        .plugin(
+            FunctionPlugin::new(
+                "test.run-context",
+                move |run: PluginRunContext, _: Arc<()>| {
+                    let _ = send.lock().unwrap().take().unwrap().send(run);
+                    async { Ok::<_, Infallible>(()) }
+                },
+            )
+            .inject(InjectSpec::none().optional::<ContextTokenMeterService>()),
+            (),
+        )
+        .await
+        .unwrap();
+    let run = receive.await.unwrap();
+    (run, fiber)
+}

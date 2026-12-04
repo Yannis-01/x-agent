@@ -81,7 +81,7 @@ async fn ask_with_context(
     context: CallContext,
 ) -> Result<core_contracts::ModelReply, core_contracts::ModelFailure> {
     provider
-        .complete_measured(
+        .complete(
             KernelModelRequest {
                 messages: &[KernelMessage::User("hi".into())],
                 remaining_tokens: 50,
@@ -273,7 +273,7 @@ async fn interrupted_and_unmeasured_streams_do_not_produce_success_or_settlement
         ),
         (
             "event: error\ndata: {}\n\n".to_owned(),
-            ErrorCategory::Unavailable,
+            ErrorCategory::Validation,
         ),
         (
             format!(

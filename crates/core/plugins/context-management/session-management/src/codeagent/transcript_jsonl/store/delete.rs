@@ -1,0 +1,194 @@
+//! 删除事务：先置不可逆栅栏并清空队列，再完成文件与会话目录清除。
+
+use std::collections::HashMap;
+use std::fs;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use context_management_contracts::transcript::transcript::{DeleteReport, TranscriptError};
+use core_contracts::SessionId;
+use tokio::task::spawn_blocking;
+
+use super::{JsonlStore, LOG_TARGET, session_dir_of};
+use crate::codeagent::transcript_jsonl::layout::validate_session_id;
+use crate::codeagent::transcript_jsonl::load::LoadCache;
+use crate::codeagent::transcript_jsonl::write_engine::WriteEngine;
+
+pub(super) struct DeletePlan {
+    /// 首位是会话主文件，后续是已知的子代理文件。
+    files: Vec<PathBuf>,
+    dir: PathBuf,
+    unflushed_count: u32,
+}
+
+impl JsonlStore {
+    pub(super) async fn delete_inner(
+        &self,
+        session_id: &SessionId,
+        await_deletion: bool,
+    ) -> Result<DeleteReport, TranscriptError> {
+        validate_session_id(session_id)?;
+        let report = |unflushed_count, file_removed| DeleteReport {
+            session_id: session_id.as_str().to_owned(),
+            unflushed_count,
+            file_removed,
+            awaited: await_deletion,
+        };
+        let Some(plan) = self.plan_deletion(session_id) else {
+            return Ok(report(0, await_deletion.then_some(false)));
+        };
+        if await_deletion {
+            let removed = finish_deletion(
+                self.engine.clone(),
+                Arc::clone(&self.cache),
+                plan.files,
+                plan.dir,
+                Arc::clone(&self.pending_deletions),
+                session_id.clone(),
+                plan.unflushed_count,
+            )
+            .await;
+            return Ok(report(plan.unflushed_count, Some(removed)));
+        }
+        let engine = self.engine.clone();
+        let cache = Arc::clone(&self.cache);
+        let pending = Arc::clone(&self.pending_deletions);
+        let session = session_id.clone();
+        tokio::spawn(async move {
+            finish_deletion(
+                engine,
+                cache,
+                plan.files,
+                plan.dir,
+                pending,
+                session,
+                plan.unflushed_count,
+            )
+            .await;
+        });
+        Ok(report(plan.unflushed_count, None))
+    }
+
+    /// 栅栏先于路径查找；pending_count 在队列被栅栏清除前读取。
+    fn plan_deletion(&self, session_id: &SessionId) -> Option<DeletePlan> {
+        self.deleted.write().unwrap().insert(session_id.clone());
+        if let Some(plan) = self.pending_deletions.lock().unwrap().remove(session_id) {
+            return Some(plan);
+        }
+        let state = self.sessions.lock().unwrap().remove(session_id);
+        let cached = self.path_cache.lock().unwrap().remove(session_id);
+        let (file, dir) = match &state {
+            Some(state) => (state.file.clone(), state.dir.clone()),
+            None => cached
+                .or_else(|| self.layout.find_session_file(session_id.as_str()))
+                .map(|file| {
+                    let dir = session_dir_of(&file, session_id);
+                    (file, dir)
+                })?,
+        };
+        let mut files = vec![file.clone()];
+        if let Some(state) = &state {
+            files.extend(
+                state
+                    .sidechains
+                    .lock()
+                    .unwrap()
+                    .values()
+                    .map(|agent| agent.file.clone()),
+            );
+        }
+        let count = files
+            .iter()
+            .map(|path| self.engine.pending_count(path))
+            .sum::<usize>();
+        // 主文件不在会话目录下，两者都须栅栏。
+        self.engine.fence_dir(file);
+        self.engine.fence_dir(dir.clone());
+        Some(DeletePlan {
+            files,
+            dir,
+            unflushed_count: u32::try_from(count).unwrap_or(u32::MAX),
+        })
+    }
+}
+
+/// 等待在途 drain → unlink 主文件 → 删除会话目录 → 失效主/侧链读取缓存。
+async fn finish_deletion(
+    engine: WriteEngine,
+    cache: Arc<LoadCache>,
+    files: Vec<PathBuf>,
+    dir: PathBuf,
+    pending: Arc<Mutex<HashMap<SessionId, DeletePlan>>>,
+    session_id: SessionId,
+    unflushed_count: u32,
+) -> bool {
+    engine.wait_active_drain().await;
+    let retry_files = files.clone();
+    let retry_dir = dir.clone();
+    let (main, agents) = files.split_first().expect("files 恒以主文件开头");
+    let removed = unlink_transcript(main).await;
+    let dir_removed = remove_session_dir(&dir).await;
+    cache.invalidate(main);
+    for agent in agents {
+        cache.invalidate(agent);
+    }
+    if !dir_removed {
+        pending.lock().unwrap().insert(
+            session_id,
+            DeletePlan {
+                files: retry_files,
+                dir: retry_dir,
+                unflushed_count,
+            },
+        );
+        return false;
+    }
+    removed
+}
+
+async fn unlink_transcript(main: &Path) -> bool {
+    match spawn_blocking({
+        let main = main.to_path_buf();
+        move || fs::remove_file(&main)
+    })
+    .await
+    {
+        Ok(Ok(())) => true,
+        Ok(Err(error)) if error.kind() == ErrorKind::NotFound => {
+            tracing::debug!(target: LOG_TARGET, path = %main.display(), "transcript file already absent");
+            false
+        }
+        Ok(Err(error)) => {
+            tracing::warn!(target: LOG_TARGET, path = %main.display(), error = %error, "unlink transcript failed");
+            false
+        }
+        Err(error) => {
+            tracing::warn!(target: LOG_TARGET, path = %main.display(), error = %error, "unlink task failed");
+            false
+        }
+    }
+}
+
+async fn remove_session_dir(dir: &Path) -> bool {
+    match spawn_blocking({
+        let dir = dir.to_path_buf();
+        move || fs::remove_dir_all(&dir)
+    })
+    .await
+    {
+        Ok(Ok(())) => return true,
+        Ok(Err(error)) if error.kind() == ErrorKind::NotFound => {
+            tracing::debug!(target: LOG_TARGET, path = %dir.display(), "session dir already absent");
+            return true;
+        }
+        Ok(Err(error)) => {
+            tracing::warn!(target: LOG_TARGET, path = %dir.display(), error = %error, "remove session dir failed");
+            return false;
+        }
+        Err(error) => {
+            tracing::warn!(target: LOG_TARGET, path = %dir.display(), error = %error, "remove session dir task failed");
+            return false;
+        }
+    }
+}

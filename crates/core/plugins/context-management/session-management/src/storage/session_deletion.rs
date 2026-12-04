@@ -12,10 +12,10 @@ mod purge;
 mod view;
 pub use artifacts::SessionArtifact;
 pub(crate) use artifacts::load_for_export;
-pub use production::SqliteSessionDeletionStore;
-pub use session_management_contracts::{
+pub use context_management_contracts::{
     SessionDeletion, SessionDeletionPreview, SessionDeletionReceipt,
 };
+pub use production::SqliteSessionDeletionStore;
 
 impl SqliteStore {
     /// 返回应用可以在事务外核验的产物候选；此操作不消耗删除令牌。
@@ -180,16 +180,10 @@ impl SqliteStore {
                 attachment_eligible_at,
             )?;
             artifacts::schedule_jobs(tx, proofs, attachment_eligible_at)?;
-            tx.execute(
-                "DELETE FROM event_backlog WHERE session_id=?1",
-                [session_id],
-            )?;
-            tx.execute("DELETE FROM sse_outbox WHERE session_id=?1", [session_id])?;
-            crate::storage::event_delivery::enqueue(
+            super::event_delivery::stage_fact(
                 tx,
-                &format!("session:{session_id}:deleted"),
                 session_id,
-                "session.deleted",
+                "SessionDeleted",
                 serde_json::json!({"sessionID":session_id}),
             )?;
             purge::session_data(tx, session_id)?;

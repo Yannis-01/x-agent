@@ -4,6 +4,48 @@ use codeagent_plugin_session_management::storage::SqliteStore;
 use rusqlite::Connection;
 
 #[test]
+fn selection_revision_upgrades_existing_sse_migration_history() {
+    let data = tempfile::tempdir().unwrap();
+    let db = data.path().join("database.sqlite");
+    drop(SqliteStore::open(&db).unwrap());
+    let connection = Connection::open(&db).unwrap();
+    let sse_history = |db: &Connection| -> Vec<(i64, Vec<u8>)> {
+        db.prepare("SELECT version, checksum FROM _sqlx_migrations WHERE version BETWEEN 33 AND 35 ORDER BY version")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    };
+    let original = sse_history(&connection);
+    assert_eq!(original.len(), 3);
+    connection
+        .execute_batch(
+            "DROP TABLE session_model_switch_history;
+         ALTER TABLE session_model_selections DROP COLUMN revision;
+         ALTER TABLE turn_admission_receipts DROP COLUMN requested_model_json;
+         ALTER TABLE turn_model_bindings DROP COLUMN selection_revision;
+         ALTER TABLE turn_model_bindings DROP COLUMN selection_source;
+         DELETE FROM _sqlx_migrations WHERE version = 36;
+         DELETE FROM schema_migrations WHERE version = '036';",
+        )
+        .unwrap();
+    drop(connection);
+
+    drop(SqliteStore::open(&db).unwrap());
+    let connection = Connection::open(&db).unwrap();
+    assert_eq!(sse_history(&connection), original);
+    let selection_revision_applied: bool = connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM _sqlx_migrations WHERE version = 36 AND success = 1)",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(selection_revision_applied);
+}
+
+#[test]
 fn sqlx_runs_numbered_scripts_and_keeps_legacy_indexes() {
     let data = tempfile::tempdir().unwrap();
     let db = data.path().join("database.sqlite");

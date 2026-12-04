@@ -1,5 +1,7 @@
 //! 单用户回环服务的命令行启动入口。
 
+pub use crate::service::FeatureFlagStartup;
+use crate::service::{FeatureFlagStartupFactory, TrustedStartupPlugins};
 use codeagent_plugin_agent_runtime::v1::agent_loop::TextOperation;
 use codeagent_plugin_configuration_and_feature_flags::Profile;
 use codeagent_plugin_model_custom::CustomModelConfig;
@@ -21,6 +23,8 @@ mod install_plugin;
 #[cfg(any(windows, target_os = "linux", target_os = "macos", test))]
 #[path = "cli/launcher_credentials.rs"]
 mod launcher_credentials;
+#[path = "cli/platform_login.rs"]
+mod platform_login;
 #[path = "cli/platform_stop.rs"]
 mod platform_stop;
 #[path = "cli/plugin_state_init.rs"]
@@ -31,6 +35,8 @@ mod plugin_trust;
 mod product_releases;
 #[path = "cli/resident.rs"]
 mod resident;
+#[path = "../../../../clients/agent-client-sdk/rust/src/resident/data_dir.rs"]
+mod resident_data_dir;
 #[path = "cli/revoke_plugin.rs"]
 mod revoke_plugin;
 #[path = "cli/sdk_serve.rs"]
@@ -67,6 +73,8 @@ struct Options {
     windows_client_credentials: bool,
     managed_service: bool,
     disable_update: bool,
+    /// `serve --token` 提供的 HTTP 令牌；为空时由启动流程决定。
+    token: Option<zeroize::Zeroizing<String>>,
 }
 
 fn options(mut args: impl Iterator<Item = OsString>) -> io::Result<Option<Options>> {
@@ -260,6 +268,7 @@ fn options(mut args: impl Iterator<Item = OsString>) -> io::Result<Option<Option
         windows_client_credentials,
         managed_service,
         disable_update,
+        token: None,
     }))
 }
 
@@ -323,7 +332,10 @@ fn text_route_operations(
     Ok(operations)
 }
 
-async fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
+async fn run(
+    args: impl Iterator<Item = OsString>,
+    feature_flags: Option<FeatureFlagStartupFactory>,
+) -> io::Result<()> {
     let mut args = args.peekable();
     if args.peek().is_some_and(|arg| arg == "--health-check") {
         if args.nth(1).is_some() {
@@ -394,7 +406,7 @@ async fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
         print_usage(sdk_mode);
         return Ok(());
     };
-    run_service(options, sdk_mode, resident_mode).await
+    run_service(options, sdk_mode, resident_mode, feature_flags).await
 }
 
 fn print_usage(sdk_mode: bool) {
@@ -415,7 +427,12 @@ fn print_usage(sdk_mode: bool) {
     println!("codeagent-core resident-stop [--data-dir <absolute-path>]");
 }
 
-async fn run_service(options: Options, sdk_mode: bool, resident_mode: bool) -> io::Result<()> {
+async fn run_service(
+    options: Options,
+    sdk_mode: bool,
+    resident_mode: bool,
+    feature_flags: Option<FeatureFlagStartupFactory>,
+) -> io::Result<()> {
     let Options {
         data_dir,
         bind,
@@ -429,6 +446,7 @@ async fn run_service(options: Options, sdk_mode: bool, resident_mode: bool) -> i
         windows_client_credentials,
         managed_service,
         disable_update,
+        token,
     } = options;
     if resident_mode && (!bind.ip().is_loopback() || managed_service || sdk_mode) {
         return Err(io::Error::other("invalid resident listener mode"));
@@ -471,7 +489,10 @@ async fn run_service(options: Options, sdk_mode: bool, resident_mode: bool) -> i
             let _ = LocalService::record_failed_launch(&data_dir, ReasonCode::InvalidCredential);
         })?;
     // 托管服务自行读取系统凭据，命令行手动启动仍支持受信任启动器传入。
-    let bearer = if managed.is_some() || sdk_mode || resident_mode {
+    let bearer = if let Some(token) = token {
+        // 调用方指定的令牌直接作为 HTTP Bearer 令牌，不进入日志。
+        Ok(token)
+    } else if managed.is_some() || sdk_mode || resident_mode {
         service_manager::launch::bearer()
     } else {
         env::var("CODEAGENT_BEARER_TOKEN")
@@ -668,12 +689,12 @@ async fn run_service(options: Options, sdk_mode: bool, resident_mode: bool) -> i
         }
         Ok(())
     };
-    let mut service = LocalService::open_with_runtime(
+    let mut service = LocalService::open_configured(
         &data_dir,
         bind,
         &bearer,
         &profile,
-        trust,
+        TrustedStartupPlugins::for_cli(trust, feature_flags),
         prepare_runtime,
         prepare,
     )
@@ -739,7 +760,7 @@ async fn run_service(options: Options, sdk_mode: bool, resident_mode: bool) -> i
                 Box::pin(service.serve_with_loopback_model(provider, gateway, fingerprint, stop))
                     .await
             }
-            (None, None) => Box::pin(service.serve_until(stop)).await,
+            (None, None) => Box::pin(service.serve_with_settings_models(gateway, stop)).await,
             (Some(_), Some(_)) => Err(io::Error::other("multiple model Providers were assembled")),
         }
     };
@@ -747,27 +768,38 @@ async fn run_service(options: Options, sdk_mode: bool, resident_mode: bool) -> i
 }
 
 pub fn main() -> ExitCode {
-    run_main(env::args_os().skip(1), None)
+    run_main(env::args_os().skip(1), None, None)
 }
 
 /// Start Core, with top-level commands supplied by the configured CLI plugins.
 pub fn main_with_commands(version: &str) -> ExitCode {
-    run_main(env::args_os().skip(1), Some(version))
+    run_main(env::args_os().skip(1), Some(version), None)
 }
 
-fn run_main(args: impl Iterator<Item = OsString>, version: Option<&str>) -> ExitCode {
-    let mut args = args.peekable();
-    if args
-        .peek()
-        .is_some_and(|arg| arg == "--prepare-update-task")
-    {
-        args.next();
-        return ExitCode::from(product_releases::prepare_task(args));
+/// Start a product with a trusted feature-flag provider.
+/// The factory runs only when mounting the normal service. A version enables the top-level CLI commands.
+pub fn main_with_feature_flag_provider(
+    version: Option<&str>,
+    make_provider: impl FnOnce() -> FeatureFlagStartup + Send + 'static,
+) -> ExitCode {
+    run_main(
+        env::args_os().skip(1),
+        version,
+        Some(Box::new(make_provider)),
+    )
+}
+
+fn run_main(
+    args: impl Iterator<Item = OsString>,
+    version: Option<&str>,
+    feature_flags: Option<FeatureFlagStartupFactory>,
+) -> ExitCode {
+    let args: Vec<_> = args.collect();
+    if let Some(code) = prepare_update_task(&args) {
+        return ExitCode::from(code);
     }
-    if let Some(version) = version
-        && args.peek().is_some_and(|first| !is_legacy_startup(first))
-    {
-        return match crate::runtime::run(Box::pin(command_host::run(args.collect(), version))) {
+    if let Some(version) = command_version(&args, version) {
+        return match crate::runtime::run(Box::pin(command_host::run(args, version))) {
             Ok(code) => ExitCode::from(code),
             Err(error) => {
                 eprintln!("CodeAgent command error: {error}");
@@ -775,7 +807,7 @@ fn run_main(args: impl Iterator<Item = OsString>, version: Option<&str>) -> Exit
             }
         };
     }
-    let result = crate::runtime::run(run(args));
+    let result = crate::runtime::run(run(args.into_iter(), feature_flags));
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
@@ -785,6 +817,38 @@ fn run_main(args: impl Iterator<Item = OsString>, version: Option<&str>) -> Exit
     }
 }
 
+/// Dispatch product arguments on the caller's runtime.
+pub(crate) async fn dispatch(
+    args: impl IntoIterator<Item = OsString>,
+    version: &str,
+) -> io::Result<u8> {
+    let args: Vec<_> = args.into_iter().collect();
+    if let Some(code) = prepare_update_task(&args) {
+        return Ok(code);
+    }
+    if let Some(version) = command_version(&args, Some(version)) {
+        return command_host::run(args, version).await;
+    }
+    run(args.into_iter(), None).await.map(|()| 0)
+}
+
+fn prepare_update_task(args: &[OsString]) -> Option<u8> {
+    let (first, rest) = args.split_first()?;
+    (first == "--prepare-update-task").then(|| product_releases::prepare_task(rest.iter().cloned()))
+}
+
+fn command_version<'a>(args: &[OsString], version: Option<&'a str>) -> Option<&'a str> {
+    let version = version?;
+    let first = args.first()?;
+    // The command framework parses text. Keep the raw serve entry for non-UTF-8 paths.
+    if is_legacy_startup(first)
+        || (first == "serve" && args.iter().any(|arg| arg.to_str().is_none()))
+    {
+        return None;
+    }
+    Some(version)
+}
+
 fn is_legacy_startup(first: &std::ffi::OsStr) -> bool {
     use core_contracts::runtime_diagnostics::CoreCliCommand;
 
@@ -792,8 +856,7 @@ fn is_legacy_startup(first: &std::ffi::OsStr) -> bool {
         || matches!(
             first.to_str(),
             Some(
-                "serve"
-                    | "resident-connect"
+                "resident-connect"
                     | "resident-refresh"
                     | "resident-stop"
                     | "resident-run"

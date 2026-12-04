@@ -32,9 +32,14 @@ pub mod device_credentials;
 mod events;
 mod memory_ranker;
 mod model_http;
+mod model_inference;
+mod model_probe;
+mod model_provider_http;
+mod model_scope;
 mod models;
 mod notifications;
 pub mod observability;
+mod permission_http;
 pub(crate) mod plugin_admin;
 mod plugin_installation;
 pub use plugin_installation::{install_local_plugin, revoke_local_plugin};
@@ -48,6 +53,7 @@ pub use plugin_inventory::InstalledPluginInventory;
 pub use wasi_memory::WasiMemoryBinding;
 pub use wasi_tool::{WasiTextBinding, WasiTextCatalog, WasiTextGateway};
 mod service;
+pub use service::platform_login;
 pub use service::{
     BuiltinPersistenceAction, BuiltinPersistencePhase, BuiltinPersistencePreview,
     BuiltinPersistenceStatus, BuiltinPluginStatus, BuiltinPluginTarget,
@@ -106,6 +112,12 @@ fn router_with_transport(
     let mut routes = Router::new()
         .route("/health", get(health))
         .route(model_http::CATALOG_PATH, get(model_http::get_catalog))
+        .route(model_probe::MODELS_PATH, get(model_http::get_catalog))
+        .route(
+            model_probe::PROBE_PATH,
+            post(model_probe::test_provider).layer(axum::extract::DefaultBodyLimit::max(4096)),
+        )
+        .merge(model_provider_http::routes())
         .route(
             model_http::SELECTION_PATH,
             put(model_http::select_model).layer(axum::extract::DefaultBodyLimit::max(4096)),
@@ -119,6 +131,29 @@ fn router_with_transport(
         .route(
             "/api/v1/sessions",
             get(session_catalog::list).post(sessions::create_session),
+        )
+        // SDK 权限接口：待审批列表和回复审批在 v1、v2 下都可以访问，规则接口只在 v2 下。
+        .route(
+            permission_http::PENDING_PATHS[0],
+            get(permission_http::list_permissions),
+        )
+        .route(
+            permission_http::PENDING_PATHS[1],
+            get(permission_http::list_permissions),
+        )
+        .route(
+            permission_http::REPLY_PATHS[0],
+            post(permission_http::reply_permission),
+        )
+        .route(
+            permission_http::REPLY_PATHS[1],
+            post(permission_http::reply_permission),
+        )
+        .route(
+            permission_http::RULES_PATH,
+            get(permission_http::list_rules)
+                .post(permission_http::add_rule)
+                .delete(permission_http::delete_rule),
         )
         .route(
             browser_auth::REDEEM_PATH,

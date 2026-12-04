@@ -2,7 +2,8 @@
 
 use crate::{
     CreateSessionRequest, ErrorResponse, ServerState, SessionResponse,
-    device_credentials::TokenScope, model_http, validation_response, write_json::WriteJson,
+    device_credentials::TokenScope, model_http, model_scope::load_workspace_settings,
+    validation_response, write_json::WriteJson,
 };
 use axum::{
     Extension, Json,
@@ -11,9 +12,9 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use codeagent_plugin_session_management::storage::SessionDeletionFence;
+use context_management_contracts::{SessionCreateCommand, SessionCreateError};
 use core_contracts::{CreateSession, SessionId};
-use model_access_contracts::ModelSelectionBackend;
-use session_management_contracts::{SessionCreateCommand, SessionCreateError};
+use model_access_contracts::{ModelSelectionBackend, ModelSelectionError};
 
 mod backend;
 #[cfg(test)]
@@ -78,8 +79,57 @@ pub(crate) async fn create_session(
         let initial = if session_exists {
             None
         } else if let Some(selector) = state.model_selector() {
-            match selector.initial_model(identity.admission_scope()) {
+            let admission = identity.admission_scope();
+            let workspace = request
+                .as_ref()
+                .map_or("workspace-local", |request| request.workspace_id.as_str());
+            let scope = match state.storage.as_ref() {
+                Some(store) => {
+                    match store.model_workspace_scope(admission, Some(workspace), None) {
+                        Ok(Some((scope, root))) => {
+                            if load_workspace_settings(&state, &scope, &root).is_err() {
+                                return creation_error_response(
+                                    SessionCreateError::Unavailable,
+                                    request_id,
+                                );
+                            }
+                            Some(scope)
+                        }
+                        Ok(None) if workspace == "workspace-local" => None,
+                        Ok(None) => {
+                            return creation_error_response(
+                                SessionCreateError::WorkspaceNotFound,
+                                request_id,
+                            );
+                        }
+                        Err(_) => {
+                            return creation_error_response(
+                                SessionCreateError::Unavailable,
+                                request_id,
+                            );
+                        }
+                    }
+                }
+                _ => None,
+            };
+            let initial = match &scope {
+                Some(scope) => selector.initial_model_for(admission, scope),
+                None => selector.initial_model(admission),
+            };
+            match initial {
                 Ok(model) => Some(model),
+                Err(ModelSelectionError::ModelUnavailable)
+                    if state.model_settings_loader.is_some()
+                        && state.model_catalog().is_some_and(|catalog| {
+                            match scope.as_ref() {
+                                Some(scope) => catalog.providers_for(scope),
+                                None => catalog.providers(),
+                            }
+                            .is_empty()
+                        }) =>
+                {
+                    None
+                }
                 Err(_) => {
                     return creation_error_response(SessionCreateError::Unavailable, request_id);
                 }

@@ -46,10 +46,10 @@ async fn catalog_dispatch_can_use_old_bindings_but_never_substitutes_an_explicit
         checkpoint_key: None,
         memory_retrieval_enabled: false,
     };
-    assert!(dispatch.provider(Some(&pin)).is_some());
+    assert!(dispatch.provider(None, Some(&pin)).is_some());
     pin.model = Some(ModelRef {
         model_id: "missing".into(),
         ..model
     });
-    assert!(dispatch.provider(Some(&pin)).is_none());
+    assert!(dispatch.provider(None, Some(&pin)).is_none());
 }

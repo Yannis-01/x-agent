@@ -157,7 +157,7 @@ impl KernelModelProvider for UnusedPorts {
         &self,
         _: KernelModelRequest<'_>,
         _: CallContext,
-    ) -> Result<ModelReply, ErrorCategory> {
+    ) -> Result<ModelReply, core_contracts::ModelFailure> {
         panic!("创建 Runner 不应调用模型")
     }
 }

@@ -32,6 +32,8 @@ pub(crate) fn project<'a>(
         context,
         sink,
         message_header: None,
+        message_started: false,
+        pending_empty_blocks: Vec::new(),
         blocks: BTreeMap::new(),
     };
     Box::pin(stream::unfold(Some(state), |state| async move {
@@ -65,6 +67,8 @@ struct Projection<'a> {
     context: CallContext,
     sink: Arc<dyn LegacyModelEventSink>,
     message_header: Option<Value>,
+    message_started: bool,
+    pending_empty_blocks: Vec<LegacyModelEvent>,
     blocks: BTreeMap<u32, BlockState>,
 }
 
@@ -72,7 +76,11 @@ impl Projection<'_> {
     async fn publish_chunk(&mut self, chunk: &ModelChunk) -> Result<(), ModelFailure> {
         let mut events = Vec::new();
         match chunk {
-            ModelChunk::BlockStart(header) => self.start_message(Some(header), &mut events),
+            ModelChunk::BlockStart(header) => {
+                // 只有尝试元数据时，兼容出口仍没有接纳任何可见输出。
+                self.message_header(Some(header));
+                return Ok(());
+            }
             ModelChunk::TextDelta { block_index, text } if !text.is_empty() => {
                 self.text_delta(*block_index, text, &mut events)?;
             }
@@ -80,6 +88,12 @@ impl Projection<'_> {
                 block_index, block, ..
             } => {
                 self.complete_block(*block_index, block, &mut events)?;
+                if !self.message_started
+                    && matches!(block, ModelContentBlock::Text { text } if text.is_empty())
+                {
+                    self.pending_empty_blocks.append(&mut events);
+                    return Ok(());
+                }
             }
             ModelChunk::Finish(Ok(reply)) => {
                 if self.blocks.is_empty() {
@@ -97,49 +111,66 @@ impl Projection<'_> {
                 }
                 self.finish_message(reply, &mut events);
             }
+            ModelChunk::Finish(Err(failure)) => {
+                if failure.category != ErrorCategory::Cancelled {
+                    let message = self.message_header(None).clone();
+                    // 兼容出口拒绝错误通知时，仍保留原始终态和已确认用量。
+                    let _ = publish_batch(
+                        &self.context,
+                        self.sink.as_ref(),
+                        vec![LegacyModelEvent::Assistant {
+                            message,
+                            error: Some(failure.public_code().into()),
+                        }],
+                    )
+                    .await;
+                }
+                return Ok(());
+            }
             _ => {}
         }
         if events.is_empty() {
             return Ok(());
         }
+        if !self.message_started {
+            let message = self.message_header(None).clone();
+            let mut first_batch = vec![stream_event(json!({
+                "type": "message_start",
+                "message": message
+            }))];
+            first_batch.append(&mut self.pending_empty_blocks);
+            first_batch.append(&mut events);
+            events = first_batch;
+            self.message_started = true;
+        }
         publish_batch(&self.context, self.sink.as_ref(), events).await
     }
 
-    fn start_message(
-        &mut self,
-        header: Option<&ModelStreamHeader>,
-        events: &mut Vec<LegacyModelEvent>,
-    ) {
-        if self.message_header.is_some() {
-            return;
-        }
-        let id = header
-            .and_then(|header| header.message_id.as_deref())
-            .filter(|id| !id.is_empty())
-            .map(str::to_owned)
-            .unwrap_or_else(|| {
-                let sequence = NEXT_MESSAGE_ID.fetch_add(1, Ordering::Relaxed);
-                format!("msg_{}_{}", self.context.request_id, sequence)
-            });
-        let model = header
-            .and_then(|header| header.model_id.as_deref())
-            .filter(|id| !id.is_empty())
-            .unwrap_or(&self.model_id);
-        let message = json!({
-            "id": id,
-            "type": "message",
-            "role": "assistant",
-            "model": model,
-            "content": [],
-            "stop_reason": null,
-            "stop_sequence": null,
-            "usage": { "input_tokens": 0, "output_tokens": 0 }
-        });
-        self.message_header = Some(message.clone());
-        events.push(stream_event(json!({
-            "type": "message_start",
-            "message": message
-        })));
+    fn message_header(&mut self, header: Option<&ModelStreamHeader>) -> &Value {
+        self.message_header.get_or_insert_with(|| {
+            let id = header
+                .and_then(|header| header.message_id.as_deref())
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| {
+                    let sequence = NEXT_MESSAGE_ID.fetch_add(1, Ordering::Relaxed);
+                    format!("msg_{}_{}", self.context.request_id, sequence)
+                });
+            let model = header
+                .and_then(|header| header.model_id.as_deref())
+                .filter(|id| !id.is_empty())
+                .unwrap_or(&self.model_id);
+            json!({
+                "id": id,
+                "type": "message",
+                "role": "assistant",
+                "model": model,
+                "content": [],
+                "stop_reason": null,
+                "stop_sequence": null,
+                "usage": { "input_tokens": 0, "output_tokens": 0 }
+            })
+        })
     }
 
     fn text_delta(
@@ -148,7 +179,6 @@ impl Projection<'_> {
         text: &str,
         events: &mut Vec<LegacyModelEvent>,
     ) -> Result<(), ErrorCategory> {
-        self.start_message(None, events);
         match self.blocks.entry(index) {
             Entry::Vacant(entry) => {
                 entry.insert(BlockState::TextStarted(text.into()));
@@ -172,7 +202,6 @@ impl Projection<'_> {
         block: &ModelContentBlock,
         events: &mut Vec<LegacyModelEvent>,
     ) -> Result<(), ErrorCategory> {
-        self.start_message(None, events);
         let previous = self.blocks.get(&index);
         if matches!(
             previous,
@@ -215,7 +244,7 @@ impl Projection<'_> {
             }
         };
         if nonempty {
-            let mut message = self.message_header.clone().ok_or(ErrorCategory::Internal)?;
+            let mut message = self.message_header(None).clone();
             message["content"] = json!([snapshot.clone()]);
             events.push(LegacyModelEvent::Assistant {
                 message,

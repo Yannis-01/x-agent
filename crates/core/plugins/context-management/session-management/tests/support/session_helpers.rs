@@ -1,0 +1,329 @@
+//! 跨测试目标共享的构造助手；本目录不放 `#[test]`。
+//!
+//! 本模块被两类编译单元各包含一次：库的 `cfg(test)` 目标经 `src/lib.rs` 以 `#[path]` 引入，
+//! 每个集成测试目标各自以 `#[path]` 引入。因此这里只能通过 `codeagent_plugin_session_management::…`、
+//! `core_contracts::…` 与 `core_services::…` 引用外部项，不得使用 `crate::…`。
+//! 没有任何目标会用到全部助手（部分助手只被集成测试使用，在库的单测目标里是死代码），
+//! 因此整模块放行 `dead_code`。
+#![allow(dead_code)]
+
+use std::collections::HashMap;
+use std::future::ready;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use codeagent_plugin_session_management::codeagent::session::config::{
+    DEFAULT_BRAND, SessionConfig,
+};
+use codeagent_plugin_session_management::codeagent::session::events::SessionEventSink;
+use codeagent_plugin_session_management::codeagent::transcript::Transcript;
+use context_management_contracts::BoxFuture;
+use context_management_contracts::context::context_token_meter::NormalizedTokenUsage;
+use context_management_contracts::pending_deps::ToolUseId;
+use context_management_contracts::session::service::session_meta::SessionMetaService;
+use context_management_contracts::session::session::{
+    SessionClosedPayload, SessionCreatedPayload, SessionStateRestoredPayload,
+};
+use context_management_contracts::session::session_meta::{
+    DeleteSessionMetaParams, META_PROJECTION_VERSION, MetaChangedEntry, MetaError, MetaKey,
+    MetaReceipt, MetaSnapshot, MetaValue, SessionMetaApi, SessionMetaLifecycle,
+    SetSessionMetaParams,
+};
+use context_management_contracts::session::{
+    Message, MessageBlock, MessageId, MessageKind, MessageRole,
+};
+use context_management_contracts::transcript::TranscriptApi;
+use context_management_contracts::transcript::service::TranscriptService;
+use context_management_contracts::transcript::transcript::MetadataEventSource;
+
+use super::SessionId;
+// 本模块自身不引用 `ChainEntryInput`，只为调用方的 `use support::*` 带出；库的单测目标用不到它。
+#[allow(unused_imports)]
+pub use context_management_contracts::transcript::transcript::ChainEntryInput;
+
+#[path = "in_memory_backend.rs"]
+mod in_memory_backend;
+pub use in_memory_backend::*;
+
+/// 假件与支撑件的日志 target。
+const LOG_TARGET: &str = "codeagent_test_support";
+
+/// 助手样例消息：文本、思考、工具调用、工具结果四类块齐全，带用量与停止原因。
+pub fn sample_message() -> Message {
+    Message {
+        id: MessageId("msg-1".into()),
+        uuid: "11111111-1111-4111-8111-111111111111".into(),
+        role: MessageRole::Assistant,
+        kind: MessageKind::Conversation,
+        content: vec![
+            MessageBlock::Text("hello".into()),
+            MessageBlock::Thinking("plan".into()),
+            MessageBlock::ToolUse {
+                id: ToolUseId("toolu_1".into()),
+                name: "Bash".into(),
+                input: serde_json::json!({"command": "ls"}),
+            },
+            MessageBlock::ToolResult {
+                tool_use_id: ToolUseId("toolu_1".into()),
+                content: serde_json::json!({"ok": true}),
+                is_error: false,
+            },
+        ],
+        timestamp: "2026-12-01T00:00:00.000Z".into(),
+        model_response_id: None,
+        usage: Some(NormalizedTokenUsage {
+            input_tokens: 1,
+            output_tokens: 2,
+            cache_creation_input_tokens: 3,
+            cache_read_input_tokens: 4,
+        }),
+        synthesized: false,
+        is_api_error: false,
+        stop_reason: Some("end_turn".into()),
+    }
+}
+
+/// 仅含一段文本的 user 消息；`uuid` 与 `timestamp` 留空，模拟尚未落盘的调用方输入。
+pub fn user_message(id: &str, text: &str) -> Message {
+    Message {
+        id: MessageId(id.into()),
+        uuid: String::new(),
+        role: MessageRole::User,
+        kind: MessageKind::Conversation,
+        content: vec![MessageBlock::Text(text.into())],
+        timestamp: String::new(),
+        model_response_id: None,
+        usage: None,
+        synthesized: false,
+        is_api_error: false,
+        stop_reason: None,
+    }
+}
+
+/// `RecordingEventSink` 录下的事件，按发布顺序保存。
+#[derive(Debug)]
+pub enum RecordedEvent {
+    Created(SessionCreatedPayload),
+    StateRestored(SessionStateRestoredPayload),
+    Closed(SessionClosedPayload),
+}
+
+/// 记录型事件订阅方：`fail` 为真时记一条 warn 并丢弃事件，模拟订阅方失败不外溢到发布方。
+#[derive(Clone)]
+pub struct RecordingEventSink {
+    pub events: Arc<Mutex<Vec<RecordedEvent>>>,
+    pub fail: Arc<AtomicBool>,
+}
+
+impl SessionEventSink for RecordingEventSink {
+    fn created(&self, payload: SessionCreatedPayload) {
+        self.record(RecordedEvent::Created(payload));
+    }
+
+    fn state_restored(&self, payload: SessionStateRestoredPayload) {
+        self.record(RecordedEvent::StateRestored(payload));
+    }
+
+    fn closed(&self, payload: SessionClosedPayload) {
+        self.record(RecordedEvent::Closed(payload));
+    }
+}
+
+impl RecordingEventSink {
+    fn record(&self, event: RecordedEvent) {
+        if self.fail.load(Ordering::SeqCst) {
+            tracing::warn!(target: LOG_TARGET, event = ?event, "recording_event_sink_dropped_event");
+            return;
+        }
+        self.events
+            .lock()
+            .expect("recording event sink poisoned")
+            .push(event);
+    }
+}
+
+/// 会话元数据假件：会话 ID →（`(plugin_name, name)` → 值）。所有操作直接读写同一份内存映射，
+/// 永不失败；回执里的修订号仅供断言调用链，不代表真实 transcript 修订。
+#[derive(Clone, Default)]
+pub struct FakeMetaApi {
+    metas: Arc<Mutex<HashMap<SessionId, MetaSnapshot>>>,
+}
+
+impl FakeMetaApi {
+    /// 直接写入一项元数据（写入方记为 `test`），用于布置测试前提。
+    pub fn insert(&self, session_id: &SessionId, name: &str, value: MetaValue) {
+        self.insert_with_plugin(session_id, "test", name, value);
+    }
+
+    /// 直接写入一项指定写入方的元数据，用于验证 `(plugin_name, name)` 键。
+    pub fn insert_with_plugin(
+        &self,
+        session_id: &SessionId,
+        plugin_name: &str,
+        name: &str,
+        value: MetaValue,
+    ) {
+        self.with(|metas| {
+            metas
+                .entry(session_id.clone())
+                .or_default()
+                .insert((plugin_name.to_owned(), name.to_owned()), value);
+        });
+    }
+
+    fn with<R>(&self, update: impl FnOnce(&mut HashMap<SessionId, MetaSnapshot>) -> R) -> R {
+        let mut metas = self.metas.lock().expect("fake session meta store poisoned");
+        update(&mut metas)
+    }
+}
+
+impl SessionMetaApi for FakeMetaApi {
+    fn set_session_meta<'a>(
+        &'a self,
+        params: SetSessionMetaParams,
+    ) -> BoxFuture<'a, Result<MetaReceipt, MetaError>> {
+        self.insert_with_plugin(
+            &params.session_id,
+            &params.plugin_name,
+            &params.name,
+            params.value.clone(),
+        );
+        let snapshot =
+            self.with(|metas| metas.get(&params.session_id).cloned().unwrap_or_default());
+        let revision = snapshot.len() as u64;
+        Box::pin(ready(Ok(MetaReceipt {
+            session_id: params.session_id,
+            transcript_revision: revision,
+            metadata_projection_revision: revision,
+            projection_version: META_PROJECTION_VERSION,
+            changed_entries: vec![MetaChangedEntry {
+                plugin_name: params.plugin_name,
+                name: params.name,
+                value: Some(params.value),
+                source: MetadataEventSource::Set,
+                transcript_revision: revision,
+                metadata_projection_revision: revision,
+            }],
+            effective_snapshot: snapshot,
+        })))
+    }
+
+    fn get_session_meta<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        plugin_name: &'a str,
+        name: &'a str,
+    ) -> BoxFuture<'a, Result<Option<MetaValue>, MetaError>> {
+        let key: MetaKey = (plugin_name.to_owned(), name.to_owned());
+        let value = self.with(|metas| {
+            metas
+                .get(session_id)
+                .and_then(|metas| metas.get(&key))
+                .cloned()
+        });
+        Box::pin(ready(Ok(value)))
+    }
+
+    fn get_session_metas<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+    ) -> BoxFuture<'a, Result<MetaSnapshot, MetaError>> {
+        let snapshot = self.with(|metas| metas.get(session_id).cloned().unwrap_or_default());
+        Box::pin(ready(Ok(snapshot)))
+    }
+
+    fn delete_session_meta_key<'a>(
+        &'a self,
+        params: DeleteSessionMetaParams,
+    ) -> BoxFuture<'a, Result<MetaReceipt, MetaError>> {
+        let key: MetaKey = (params.plugin_name.clone(), params.name.clone());
+        self.with(|metas| {
+            if let Some(metas) = metas.get_mut(&params.session_id) {
+                metas.remove(&key);
+            }
+        });
+        let snapshot =
+            self.with(|metas| metas.get(&params.session_id).cloned().unwrap_or_default());
+        let revision = snapshot.len() as u64;
+        Box::pin(ready(Ok(MetaReceipt {
+            session_id: params.session_id,
+            transcript_revision: revision,
+            metadata_projection_revision: revision,
+            projection_version: META_PROJECTION_VERSION,
+            changed_entries: vec![MetaChangedEntry {
+                plugin_name: params.plugin_name,
+                name: params.name,
+                value: None,
+                source: MetadataEventSource::Delete,
+                transcript_revision: revision,
+                metadata_projection_revision: revision,
+            }],
+            effective_snapshot: snapshot,
+        })))
+    }
+
+    fn delete_session_meta<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+    ) -> BoxFuture<'a, Result<(), MetaError>> {
+        self.with(|metas| metas.remove(session_id));
+        Box::pin(ready(Ok(())))
+    }
+}
+
+/// 把内存后端登记进真实的契约层 `Transcript`，再包装成 Cordis 服务句柄。
+pub fn transcript_service(backend: &InMemoryBackend) -> Arc<TranscriptService> {
+    let transcript = Transcript::new();
+    transcript
+        .register_store(Box::new(backend.clone()))
+        .expect("a fresh transcript accepts its first backend");
+    Arc::new(TranscriptService {
+        api: Box::new(transcript),
+    })
+}
+
+/// 会话元数据服务句柄，以及与它共享同一份存储的假件。
+pub fn meta_service() -> (Arc<SessionMetaService>, FakeMetaApi) {
+    let fake = FakeMetaApi::default();
+    let service = Arc::new(SessionMetaService {
+        lifecycle: Box::new(FakeLifecycle::default()),
+        api: Box::new(fake.clone()),
+    });
+    (service, fake)
+}
+
+/// 测试用元数据门闩：只记录 create/open 与关闭收尾，不参与并发控制。
+#[derive(Default)]
+pub struct FakeLifecycle {
+    generations: AtomicU64,
+}
+
+impl SessionMetaLifecycle for FakeLifecycle {
+    fn session_opened(&self, _session_id: &SessionId) -> u64 {
+        self.generations.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    fn begin_closing(&self, _session_id: &SessionId) -> Option<u64> {
+        Some(self.generations.load(Ordering::SeqCst))
+    }
+
+    fn finish_closing<'a>(
+        &'a self,
+        _session_id: &'a SessionId,
+        _generation: u64,
+    ) -> BoxFuture<'a, ()> {
+        Box::pin(ready(()))
+    }
+}
+
+/// 测试用配置：配置根目录指向 `dir`，空闲回收阈值与扫描周期都是 60 秒，品牌名 `codeagent`。
+pub fn test_config(dir: &Path) -> SessionConfig {
+    SessionConfig {
+        config_home: dir.to_path_buf(),
+        idle_timeout: Duration::from_secs(60),
+        sweep_interval: Duration::from_secs(60),
+        brand: DEFAULT_BRAND.to_owned(),
+    }
+}

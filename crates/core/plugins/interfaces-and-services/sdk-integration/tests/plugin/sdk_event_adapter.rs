@@ -13,10 +13,7 @@ fn event(kind: &str, payload: Value) -> ServerEvent {
         payload,
         session_id: None,
         parent_session_id: None,
-        source_id: None,
-        source_sequence: None,
         created_at: "2026-12-03T00:00:00Z".into(),
-        replay_strategy: Default::default(),
     }
 }
 
@@ -39,10 +36,11 @@ async fn converter_reads_the_bus_envelope_and_validates_public_events() {
     assert_eq!(consumer.state().state, FiberState::Pending);
     let adapter = ctx.plugin(SdkEventAdapterPlugin, ()).await.unwrap();
     assert_eq!(consumer.settle().await.unwrap().state, FiberState::Active);
-    let service = ctx
-        .lookup_service::<SdkEventConversionService<Event>>()
+    let converter = ctx
+        .get::<SdkEventConversionService<Event>>()
+        .unwrap()
+        .call(|service, _| service.0.clone())
         .unwrap();
-    let converter = &service.0;
     let heartbeat = event("server.heartbeat", json!({"interval_ms": 15000}));
     let Some(Event::EventServerHeartbeat(result)) = converter.convert(&heartbeat).unwrap() else {
         panic!("expected SDK heartbeat")
@@ -70,8 +68,5 @@ async fn converter_reads_the_bus_envelope_and_validates_public_events() {
     assert!(matches!(converter.convert(&internal), Ok(None)));
     consumer.dispose().await.unwrap();
     adapter.dispose().await.unwrap();
-    assert!(
-        ctx.lookup_service::<SdkEventConversionService<Event>>()
-            .is_err()
-    );
+    assert!(ctx.get::<SdkEventConversionService<Event>>().is_err());
 }

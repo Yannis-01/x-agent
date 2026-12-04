@@ -19,9 +19,15 @@ use tokio::sync::watch;
 use zeroize::Zeroizing;
 
 mod browser;
+mod platform_login;
 mod plugin;
 
-pub use plugin::{DeviceCredentialsPlugin, PublishAuthenticatedUserProfilePlugin};
+pub use plugin::{DeviceCredentialsPlugin, PublishAuthenticatedUserProfilePlugin, login_cli};
+pub use plugin::{
+    LoginProviderLease, LoginProviderPlugin, LoginProviderPluginConfig, LoginProviderService,
+    PlatformLoginCommandBinding, PlatformLoginCommandClient, PlatformLoginControl,
+    PlatformLoginExtension, PlatformLoginPlugin, PlatformLoginPluginConfig,
+};
 
 const SECRET_BYTES: usize = 32;
 

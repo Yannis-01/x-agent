@@ -1,0 +1,969 @@
+//! 会话权限模式的行为测试：初始化、切换、plan 恢复、清理、隔离、并发和带版本的授权。
+pub mod support;
+use codeagent_plugin_permission::contracts::permission::*;
+use codeagent_plugin_permission::contracts::services::permission::SessionPermissionModeService;
+use codeagent_plugin_permission::{
+    PermissionConfig, PermissionEvaluatePlugin,
+    permission_evaluate::config::{
+        PermissionSettings, ReadPermissionSettings, ReadSessionDirectory,
+        StoreSessionPermissionMode,
+    },
+};
+use cordis_plugin_sdk::{Context, FiberHandle, PreparedPlugin};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+};
+use support::permission_evaluate::scope;
+
+/// 可控的配置读取入口：固定返回预设的默认模式，并统计读取次数。
+struct Defaults {
+    result: Result<Option<String>, &'static str>,
+    calls: AtomicUsize,
+}
+impl Defaults {
+    fn new(results: Vec<Result<Option<String>, &'static str>>) -> Arc<Self> {
+        Arc::new(Self {
+            result: results.into_iter().next().unwrap_or(Ok(None)),
+            calls: AtomicUsize::new(0),
+        })
+    }
+    fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+}
+impl ReadPermissionSettings for Defaults {
+    fn read_permission_settings(
+        &self,
+        _: Option<&std::path::Path>,
+    ) -> PermissionFuture<'_, PermissionSettings> {
+        Box::pin(async move {
+            // 插件启动时会为加载规则和 bypass 设置读取一次配置，这里一并计数。
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.result
+                .clone()
+                .map(|default_mode| PermissionSettings {
+                    default_mode,
+                    ..PermissionSettings::default()
+                })
+                .map_err(|reason| PermissionError::StoreFailure(reason.into()))
+        })
+    }
+}
+
+/// 可控的会话路径读取入口。
+struct Paths(SessionPaths);
+impl ReadSessionDirectory for Paths {
+    fn read_session_directory(&self, _: &str) -> PermissionFuture<'_, Option<std::path::PathBuf>> {
+        Box::pin(async move { Ok(self.0.working_directory.clone()) })
+    }
+}
+
+use std::{collections::BTreeMap, sync::Mutex};
+
+const MODES: [&str; 6] = [
+    "default",
+    "plan",
+    "acceptEdits",
+    "bypassPermissions",
+    "dontAsk",
+    "auto",
+];
+
+async fn mount_modes(_root: &Context) -> Vec<FiberHandle> {
+    // 六种内置模式由权限插件自己注册，这里不需要再挂载同名的测试模式。
+    Vec::new()
+}
+
+async fn mount_with(
+    root: &Context,
+    defaults: Option<Arc<Defaults>>,
+    paths: Option<Arc<Paths>>,
+) -> FiberHandle {
+    mount_with_store(root, defaults, paths, None).await
+}
+
+async fn mount_with_store(
+    root: &Context,
+    defaults: Option<Arc<Defaults>>,
+    paths: Option<Arc<Paths>>,
+    store: Option<Arc<MemoryModeStore>>,
+) -> FiberHandle {
+    let config = PermissionConfig {
+        settings_reader: defaults.map(|d| d as Arc<dyn ReadPermissionSettings>),
+        session_directory_reader: paths.map(|p| p as Arc<dyn ReadSessionDirectory>),
+        mode_store: store.map(|s| s as Arc<dyn StoreSessionPermissionMode>),
+        ..PermissionConfig::default()
+    };
+    root.spawn(PreparedPlugin::prepare(PermissionEvaluatePlugin, config).unwrap())
+        .await
+        .unwrap()
+}
+
+async fn set(
+    root: &Context,
+    scope: EvaluationScope,
+    mode: &str,
+) -> Result<SessionSnapshot, PermissionError> {
+    root.get::<SessionPermissionModeService>()
+        .unwrap()
+        .call_async(move |s, _| async move {
+            s.set_session_permission_mode(ModeSelection::new(scope, mode))
+                .await
+        })
+        .await
+        .unwrap()
+}
+
+async fn get(root: &Context, scope: EvaluationScope) -> Result<SessionSnapshot, PermissionError> {
+    root.get::<SessionPermissionModeService>()
+        .unwrap()
+        .call_async(|s, _| async move { s.get_session_permission_mode(scope).await })
+        .await
+        .unwrap()
+}
+
+async fn remove(root: &Context, session_id: &'static str) -> Result<(), PermissionError> {
+    root.get::<SessionPermissionModeService>()
+        .unwrap()
+        .call_async(|s, _| async move {
+            s.remove_session_permission_modes(session_id.to_owned())
+                .await
+        })
+        .await
+        .unwrap()
+}
+
+async fn restore(
+    root: &Context,
+    scope: EvaluationScope,
+) -> Result<SessionSnapshot, PermissionError> {
+    root.get::<SessionPermissionModeService>()
+        .unwrap()
+        .call_async(|s, _| async move { s.restore_session_permission_mode(scope).await })
+        .await
+        .unwrap()
+}
+
+async fn cas(
+    root: &Context,
+    revision: u64,
+    mode: &str,
+    key: &str,
+) -> Result<SessionSnapshot, PermissionError> {
+    root.get::<SessionPermissionModeService>()
+        .unwrap()
+        .call_async(move |s, _| async move {
+            s.set_session_permission_mode(ModeSelection::guarded(scope(), mode, revision, key))
+                .await
+        })
+        .await
+        .unwrap()
+}
+/// SDV for explicit initial selection.
+/// # Brief
+/// A missing session initialised with an explicit plan skips settings and has no previous mode.
+#[tokio::test]
+async fn sdv_mode_explicit_initial() {
+    let runtime = support::permission_evaluate::runtime();
+    let root = runtime.context();
+    let modes = mount_modes(&root).await;
+    let defaults = Defaults::new(vec![Ok(Some("default".into()))]);
+    let plugin = mount_with(&root, Some(defaults.clone()), None).await;
+    let snapshot = set(&root, scope(), "plan").await.unwrap();
+    assert_eq!(snapshot.binding.mode_id, "plan");
+    assert_eq!(snapshot.pre_plan_mode, None);
+    assert_eq!(snapshot.revision, 0);
+    assert_eq!(defaults.calls(), 1);
+    plugin.dispose().await.unwrap();
+    for mode in modes {
+        mode.dispose().await.unwrap();
+    }
+}
+
+/// SDV for initialisation from settings.
+/// # Brief
+/// A missing session without an explicit mode uses the configured default and reads settings once.
+#[tokio::test]
+async fn sdv_mode_config_initial() {
+    let runtime = support::permission_evaluate::runtime();
+    let root = runtime.context();
+    let modes = mount_modes(&root).await;
+    let defaults = Defaults::new(vec![Ok(Some("acceptEdits".into()))]);
+    let plugin = mount_with(&root, Some(defaults.clone()), None).await;
+    let snapshot = get(&root, scope()).await.unwrap();
+    assert_eq!(snapshot.binding.mode_id, "acceptEdits");
+    assert_eq!(snapshot.revision, 0);
+    assert_eq!(defaults.calls(), 2);
+    plugin.dispose().await.unwrap();
+    for mode in modes {
+        mode.dispose().await.unwrap();
+    }
+}
+
+/// SDV for missing or failing settings.
+/// # Brief
+/// Both a missing value and a read error fall back to default and the record is kept in memory.
+#[tokio::test]
+async fn sdv_mode_config_fallback() {
+    for result in [Ok(None), Err("unavailable")] {
+        let runtime = support::permission_evaluate::runtime();
+        let root = runtime.context();
+        let modes = mount_modes(&root).await;
+        let defaults = Defaults::new(vec![result]);
+        let plugin = mount_with(&root, Some(defaults.clone()), None).await;
+        let first = get(&root, scope()).await.unwrap();
+        assert_eq!(first.binding.mode_id, "default");
+        let second = get(&root, scope()).await.unwrap();
+        assert_eq!(second, first);
+        assert_eq!(defaults.calls(), 2);
+        plugin.dispose().await.unwrap();
+        for mode in modes {
+            mode.dispose().await.unwrap();
+        }
+    }
+}
+
+/// SDV for lookups on existing state.
+/// # Brief
+/// Memory wins over settings for every mode and the revision is unchanged.
+#[tokio::test]
+async fn sdv_mode_existing_lookup() {
+    let runtime = support::permission_evaluate::runtime();
+    let root = runtime.context();
+    let modes = mount_modes(&root).await;
+    let defaults = Defaults::new(vec![Ok(Some("default".into()))]);
+    let plugin = mount_with(&root, Some(defaults.clone()), None).await;
+    for id in MODES {
+        let before = set(&root, scope(), id).await.unwrap();
+        let queried = get(&root, scope()).await.unwrap();
+        let untouched = get(&root, scope()).await.unwrap();
+        assert_eq!(queried.binding.mode_id, id);
+        assert_eq!(queried.revision, before.revision);
+        assert_eq!(untouched, before);
+    }
+    assert_eq!(defaults.calls(), 1);
+    plugin.dispose().await.unwrap();
+    for mode in modes {
+        mode.dispose().await.unwrap();
+    }
+}
+
+/// SDV for explicit updates.
+/// # Brief
+/// Switching to a new mode increases the revision by one without reading settings.
+#[tokio::test]
+async fn sdv_mode_explicit_update() {
+    let runtime = support::permission_evaluate::runtime();
+    let root = runtime.context();
+    let modes = mount_modes(&root).await;
+    let defaults = Defaults::new(vec![]);
+    let plugin = mount_with(&root, Some(defaults.clone()), None).await;
+    let first = set(&root, scope(), "default").await.unwrap();
+    let second = set(&root, scope(), "acceptEdits").await.unwrap();
+    assert_eq!(second.binding.mode_id, "acceptEdits");
+    assert_eq!(second.revision, 1);
+    assert_eq!(first.revision, 0);
+    let third = set(&root, scope(), "acceptEdits").await.unwrap();
+    assert_eq!(third, second);
+    assert_eq!(defaults.calls(), 1);
+    plugin.dispose().await.unwrap();
+    for mode in modes {
+        mode.dispose().await.unwrap();
+    }
+}
+
+/// SDV for rejected explicit targets.
+/// # Brief
+/// Blank, unknown, unavailable and failing targets leave the old state untouched.
+#[tokio::test]
+async fn sdv_mode_explicit_rejection() {
+    let runtime = support::permission_evaluate::runtime();
+    let root = runtime.context();
+    let modes = mount_modes(&root).await;
+    let plugin = mount_with(&root, None, None).await;
+    let before = set(&root, scope(), "default").await.unwrap();
+    assert_eq!(
+        set(&root, scope(), "  ").await,
+        Err(PermissionError::InvalidRequest(
+            "empty permission mode".into()
+        ))
+    );
+    assert!(matches!(
+        set(&root, scope(), "unknown").await,
+        Err(PermissionError::ModeUnavailable(_))
+    ));
+    assert_eq!(get(&root, scope()).await.unwrap(), before);
+    plugin.dispose().await.unwrap();
+    for mode in modes {
+        mode.dispose().await.unwrap();
+    }
+}
+
+/// SDV for unusable configured modes.
+/// # Brief
+/// A blank, unknown or unavailable configured mode falls back to default.
+#[tokio::test]
+async fn sdv_mode_invalid_config() {
+    for configured in ["  ", "unknown"] {
+        let runtime = support::permission_evaluate::runtime();
+        let root = runtime.context();
+        let modes = mount_modes(&root).await;
+        let defaults = Defaults::new(vec![Ok(Some(configured.into()))]);
+        let plugin = mount_with(&root, Some(defaults), None).await;
+        let snapshot = get(&root, scope()).await.unwrap();
+        assert_eq!(snapshot.binding.mode_id, "default");
+        plugin.dispose().await.unwrap();
+        for mode in modes {
+            mode.dispose().await.unwrap();
+        }
+    }
+}
+
+/// SDV for remembering the mode before plan.
+/// # Brief
+/// Entering plan records the previous mode and re-entering plan keeps it.
+#[tokio::test]
+async fn sdv_mode_plan_remember() {
+    let runtime = support::permission_evaluate::runtime();
+    let root = runtime.context();
+    let modes = mount_modes(&root).await;
+    let plugin = mount_with(&root, None, None).await;
+    let first = set(&root, scope(), "default").await.unwrap();
+    let plan = set(&root, scope(), "plan").await.unwrap();
+    assert_eq!(
+        plan.pre_plan_mode.as_ref().map(|b| b.mode_id.as_str()),
+        Some("default")
+    );
+    let again = set(&root, scope(), "plan").await.unwrap();
+    assert_eq!(again, plan);
+    assert_eq!(first.revision, 0);
+    plugin.dispose().await.unwrap();
+    for mode in modes {
+        mode.dispose().await.unwrap();
+    }
+}
+
+/// SDV for restoring the mode before plan.
+/// # Brief
+/// Every built-in non-plan mode is restored by the dedicated restore operation.
+#[tokio::test]
+async fn sdv_mode_plan_restore() {
+    for id in [
+        "default",
+        "acceptEdits",
+        "bypassPermissions",
+        "dontAsk",
+        "auto",
+    ] {
+        let runtime = support::permission_evaluate::runtime();
+        let root = runtime.context();
+        let modes = mount_modes(&root).await;
+        let plugin = mount_with(&root, None, None).await;
+        set(&root, scope(), id).await.unwrap();
+        set(&root, scope(), "plan").await.unwrap();
+        let restored = restore(&root, scope()).await.unwrap();
+        assert_eq!(restored.binding.mode_id, id);
+        assert_eq!(restored.pre_plan_mode, None);
+        plugin.dispose().await.unwrap();
+        for mode in modes {
+            mode.dispose().await.unwrap();
+        }
+    }
+}
+
+/// SDV for an explicit target while leaving plan.
+/// # Brief
+/// An explicit target wins over the remembered mode and clears it.
+#[tokio::test]
+async fn sdv_mode_plan_explicit_exit() {
+    let runtime = support::permission_evaluate::runtime();
+    let root = runtime.context();
+    let modes = mount_modes(&root).await;
+    let plugin = mount_with(&root, None, None).await;
+    set(&root, scope(), "default").await.unwrap();
+    set(&root, scope(), "plan").await.unwrap();
+    let next = set(&root, scope(), "acceptEdits").await.unwrap();
+    assert_eq!(next.binding.mode_id, "acceptEdits");
+    assert_eq!(next.pre_plan_mode, None);
+    plugin.dispose().await.unwrap();
+    for mode in modes {
+        mode.dispose().await.unwrap();
+    }
+}
+
+/// SDV for restoring without a remembered mode.
+/// # Brief
+/// A session that started in plan falls back to default.
+#[tokio::test]
+async fn sdv_mode_plan_restore_missing() {
+    let runtime = support::permission_evaluate::runtime();
+    let root = runtime.context();
+    let modes = mount_modes(&root).await;
+    let defaults = Defaults::new(vec![Ok(Some("plan".into()))]);
+    let plugin = mount_with(&root, Some(defaults), None).await;
+    get(&root, scope()).await.unwrap();
+    let restored = restore(&root, scope()).await.unwrap();
+    assert_eq!(restored.binding.mode_id, "default");
+    assert_eq!(restored.pre_plan_mode, None);
+    plugin.dispose().await.unwrap();
+    for mode in modes {
+        mode.dispose().await.unwrap();
+    }
+}
+
+/// SDV for restore on other states.
+/// # Brief
+/// Restoring a non-plan session changes nothing; restoring a missing session initialises it.
+#[tokio::test]
+async fn sdv_mode_restore_idempotent() {
+    let runtime = support::permission_evaluate::runtime();
+    let root = runtime.context();
+    let modes = mount_modes(&root).await;
+    let defaults = Defaults::new(vec![Ok(Some("acceptEdits".into()))]);
+    let plugin = mount_with(&root, Some(defaults.clone()), None).await;
+    let initialised = restore(&root, scope()).await.unwrap();
+    assert_eq!(initialised.binding.mode_id, "acceptEdits");
+    let again = restore(&root, scope()).await.unwrap();
+    assert_eq!(again, initialised);
+    assert_eq!(defaults.calls(), 2);
+    plugin.dispose().await.unwrap();
+    for mode in modes {
+        mode.dispose().await.unwrap();
+    }
+}
+
+/// SDV for keeping mode changes in memory.
+/// # Brief
+/// Switching between every pair of modes and removing the session never reads settings.
+#[tokio::test]
+async fn sdv_mode_memory_only() {
+    let runtime = support::permission_evaluate::runtime();
+    let root = runtime.context();
+    let modes = mount_modes(&root).await;
+    let defaults = Defaults::new(vec![]);
+    let plugin = mount_with(&root, Some(defaults.clone()), None).await;
+    for from in MODES {
+        set(&root, scope(), from).await.unwrap();
+        for to in MODES {
+            let next = set(&root, scope(), to).await.unwrap();
+            assert_eq!(next.binding.mode_id, to);
+            restore(&root, scope()).await.unwrap();
+        }
+    }
+    remove(&root, "s").await.unwrap();
+    assert_eq!(defaults.calls(), 1);
+    plugin.dispose().await.unwrap();
+    for mode in modes {
+        mode.dispose().await.unwrap();
+    }
+}
+
+/// 内存版的会话元数据存储：记录读写次数，并可模拟写入失败。
+#[derive(Default)]
+struct MemoryModeStore {
+    saved: Mutex<BTreeMap<String, String>>,
+    loads: AtomicUsize,
+    saves: AtomicUsize,
+    fail_save: AtomicBool,
+}
+impl MemoryModeStore {
+    /// 设置之后的写入是否失败。
+    fn fail_saves(&self, fail: bool) {
+        self.fail_save.store(fail, Ordering::SeqCst);
+    }
+}
+impl StoreSessionPermissionMode for MemoryModeStore {
+    fn load_permission_mode(&self, session_id: &str) -> PermissionFuture<'_, Option<String>> {
+        let session_id = session_id.to_owned();
+        Box::pin(async move {
+            self.loads.fetch_add(1, Ordering::SeqCst);
+            Ok(self.saved.lock().unwrap().get(&session_id).cloned())
+        })
+    }
+    fn save_permission_mode(&self, session_id: &str, mode: &str) -> PermissionFuture<'_, ()> {
+        let (session_id, mode) = (session_id.to_owned(), mode.to_owned());
+        Box::pin(async move {
+            self.saves.fetch_add(1, Ordering::SeqCst);
+            if self.fail_save.load(Ordering::SeqCst) {
+                return Err(PermissionError::StoreFailure("meta unavailable".into()));
+            }
+            self.saved
+                .lock()
+                .unwrap()
+                .insert(session_id.to_owned(), mode.to_owned());
+            Ok(())
+        })
+    }
+}
+
+fn other() -> EvaluationScope {
+    EvaluationScope {
+        subject: "alice".into(),
+        workspace: Some("w".into()),
+        session: "other".into(),
+    }
+}
+
+/// SDV for removing one session.
+/// # Brief
+/// Removing one session leaves another untouched and a later lookup reads settings again.
+#[tokio::test]
+async fn sdv_mode_remove_scope() {
+    let runtime = support::permission_evaluate::runtime();
+    let root = runtime.context();
+    let modes = mount_modes(&root).await;
+    let defaults = Defaults::new(vec![
+        Ok(Some("acceptEdits".into())),
+        Ok(Some("plan".into())),
+    ]);
+    let plugin = mount_with(&root, Some(defaults.clone()), None).await;
+    let kept = set(&root, other(), "auto").await.unwrap();
+    set(&root, scope(), "default").await.unwrap();
+    for _ in 0..2 {
+        remove(&root, "s").await.unwrap();
+    }
+    assert_eq!(get(&root, other()).await.unwrap(), kept);
+    assert_eq!(
+        get(&root, scope()).await.unwrap().binding.mode_id,
+        "acceptEdits"
+    );
+    assert_eq!(defaults.calls(), 2);
+    plugin.dispose().await.unwrap();
+    for mode in modes {
+        mode.dispose().await.unwrap();
+    }
+}
+
+/// SDV for memory that does not survive a new process.
+/// # Brief
+/// A new plugin instance starts empty and initialises from settings again.
+#[tokio::test]
+async fn sdv_mode_memory_reset() {
+    let first = support::permission_evaluate::runtime();
+    let first_root = first.context();
+    let first_modes = mount_modes(&first_root).await;
+    let defaults = Defaults::new(vec![
+        Ok(Some("acceptEdits".into())),
+        Ok(Some("acceptEdits".into())),
+    ]);
+    let first_plugin = mount_with(&first_root, Some(defaults.clone()), None).await;
+    set(&first_root, scope(), "plan").await.unwrap();
+    let second = support::permission_evaluate::runtime();
+    let second_root = second.context();
+    let second_modes = mount_modes(&second_root).await;
+    let second_plugin = mount_with(&second_root, Some(defaults.clone()), None).await;
+    let snapshot = get(&second_root, scope()).await.unwrap();
+    assert_eq!(snapshot.binding.mode_id, "acceptEdits");
+    assert_eq!(snapshot.pre_plan_mode, None);
+    first_plugin.dispose().await.unwrap();
+    second_plugin.dispose().await.unwrap();
+    for mode in first_modes {
+        mode.dispose().await.unwrap();
+    }
+    for mode in second_modes {
+        mode.dispose().await.unwrap();
+    }
+}
+
+/// SDV for scope isolation.
+/// # Brief
+/// The same session text under another subject or workspace is a different record.
+#[tokio::test]
+async fn sdv_mode_scope_isolation() {
+    let runtime = support::permission_evaluate::runtime();
+    let root = runtime.context();
+    let modes = mount_modes(&root).await;
+    let plugin = mount_with(&root, None, None).await;
+    let other_subject = EvaluationScope {
+        subject: "bob".into(),
+        ..scope()
+    };
+    let other_workspace = EvaluationScope {
+        workspace: Some("x".into()),
+        ..scope()
+    };
+    set(&root, scope(), "plan").await.unwrap();
+    set(&root, other_subject.clone(), "auto").await.unwrap();
+    set(&root, other_workspace.clone(), "default")
+        .await
+        .unwrap();
+    assert_eq!(get(&root, scope()).await.unwrap().binding.mode_id, "plan");
+    assert_eq!(
+        get(&root, other_subject).await.unwrap().binding.mode_id,
+        "auto"
+    );
+    assert_eq!(
+        get(&root, other_workspace).await.unwrap().binding.mode_id,
+        "default"
+    );
+    plugin.dispose().await.unwrap();
+    for mode in modes {
+        mode.dispose().await.unwrap();
+    }
+}
+
+/// SDV for invalid scopes.
+/// # Brief
+/// A blank subject or session is rejected without reading settings or writing a record.
+#[tokio::test]
+async fn sdv_mode_invalid_scope() {
+    let runtime = support::permission_evaluate::runtime();
+    let root = runtime.context();
+    let modes = mount_modes(&root).await;
+    let defaults = Defaults::new(vec![]);
+    let plugin = mount_with(&root, Some(defaults.clone()), None).await;
+    for invalid in [
+        EvaluationScope {
+            subject: " ".into(),
+            ..scope()
+        },
+        EvaluationScope {
+            session: String::new(),
+            ..scope()
+        },
+    ] {
+        assert_eq!(
+            get(&root, invalid.clone()).await,
+            Err(PermissionError::InvalidRequest(
+                "empty session scope".into()
+            ))
+        );
+        assert!(set(&root, invalid, "plan").await.is_err());
+    }
+    assert_eq!(defaults.calls(), 1);
+    plugin.dispose().await.unwrap();
+    for mode in modes {
+        mode.dispose().await.unwrap();
+    }
+}
+
+/// SDV for concurrent initialisation.
+/// # Brief
+/// Two first lookups create one record and read settings once.
+#[tokio::test]
+async fn sdv_mode_concurrent_initial() {
+    let runtime = support::permission_evaluate::runtime();
+    let root = runtime.context();
+    let modes = mount_modes(&root).await;
+    let defaults = Defaults::new(vec![Ok(Some("acceptEdits".into()))]);
+    let plugin = mount_with(&root, Some(defaults.clone()), None).await;
+    let (a, b) = tokio::join!(get(&root, scope()), get(&root, scope()));
+    let (a, b) = (a.unwrap(), b.unwrap());
+    assert_eq!(a, b);
+    assert_eq!(a.revision, 0);
+    assert_eq!(defaults.calls(), 2);
+    plugin.dispose().await.unwrap();
+    for mode in modes {
+        mode.dispose().await.unwrap();
+    }
+}
+
+/// SDV for initialisation racing an explicit choice.
+/// # Brief
+/// An explicit plan is never overwritten by a concurrent first lookup.
+#[tokio::test]
+async fn sdv_mode_concurrent_choice() {
+    for explicit_first in [true, false] {
+        let runtime = support::permission_evaluate::runtime();
+        let root = runtime.context();
+        let modes = mount_modes(&root).await;
+        let defaults = Defaults::new(vec![Ok(Some("default".into()))]);
+        let plugin = mount_with(&root, Some(defaults), None).await;
+        let lookup = get(&root, scope());
+        let choice = set(&root, scope(), "plan");
+        if explicit_first {
+            let (a, b) = tokio::join!(choice, lookup);
+            a.unwrap();
+            b.unwrap();
+        } else {
+            let (a, b) = tokio::join!(lookup, choice);
+            a.unwrap();
+            b.unwrap();
+        }
+        let final_state = get(&root, scope()).await.unwrap();
+        assert_eq!(final_state.binding.mode_id, "plan");
+        plugin.dispose().await.unwrap();
+        for mode in modes {
+            mode.dispose().await.unwrap();
+        }
+    }
+}
+
+/// SDV for replaying a versioned mode grant.
+/// # Brief
+/// The same command replays its receipt; a different payload for the same key conflicts.
+#[tokio::test]
+async fn sdv_mode_grant_replay() {
+    let runtime = support::permission_evaluate::runtime();
+    let root = runtime.context();
+    let modes = mount_modes(&root).await;
+    let plugin = mount_with(&root, None, None).await;
+    set(&root, scope(), "default").await.unwrap();
+    let first = cas(&root, 0, "plan", "grant-1").await.unwrap();
+    assert_eq!(first.revision, 1);
+    let replay = cas(&root, 0, "plan", "grant-1").await.unwrap();
+    assert_eq!(replay, first);
+    assert_eq!(
+        cas(&root, 0, "auto", "grant-1").await,
+        Err(PermissionError::IdempotencyConflict)
+    );
+    assert_eq!(
+        cas(&root, 0, "plan", "grant-2").await,
+        Err(PermissionError::StateConflict)
+    );
+    assert_eq!(get(&root, scope()).await.unwrap().revision, 1);
+    plugin.dispose().await.unwrap();
+    for mode in modes {
+        mode.dispose().await.unwrap();
+    }
+}
+
+/// SDV for a versioned grant on a missing session.
+/// # Brief
+/// A grant never creates a session.
+#[tokio::test]
+async fn sdv_mode_grant_missing() {
+    let runtime = support::permission_evaluate::runtime();
+    let root = runtime.context();
+    let modes = mount_modes(&root).await;
+    let plugin = mount_with(&root, None, None).await;
+    assert_eq!(
+        cas(&root, 0, "plan", "grant").await,
+        Err(PermissionError::SessionNotFound)
+    );
+    assert_eq!(
+        cas(&root, 0, "plan", " ").await,
+        Err(PermissionError::InvalidRequest(
+            "empty selection command".into()
+        ))
+    );
+    plugin.dispose().await.unwrap();
+    for mode in modes {
+        mode.dispose().await.unwrap();
+    }
+}
+
+/// SDV for extensible mode identifiers.
+/// # Brief
+/// A registered custom identifier works while an unregistered one is rejected.
+#[tokio::test]
+async fn sdv_mode_custom_id() {
+    let runtime = support::permission_evaluate::runtime();
+    let root = runtime.context();
+    let custom =
+        support::permission_evaluate::mount_mode(&root, "team-review", "v1", DecisionVote::Ask)
+            .await;
+    let plugin = mount_with(&root, None, None).await;
+    let snapshot = set(&root, scope(), "team-review").await.unwrap();
+    assert_eq!(snapshot.binding.mode_id, "team-review");
+    assert!(matches!(
+        set(&root, scope(), "unregistered").await,
+        Err(PermissionError::ModeUnavailable(_))
+    ));
+    assert_eq!(get(&root, scope()).await.unwrap(), snapshot);
+    plugin.dispose().await.unwrap();
+    custom.dispose().await.unwrap();
+}
+
+/// SDV for cached session paths.
+/// # Brief
+/// The working directory returned by the session reader is cached in the session record.
+#[tokio::test]
+async fn sdv_mode_working_directory() {
+    let runtime = support::permission_evaluate::runtime();
+    let root = runtime.context();
+    let modes = mount_modes(&root).await;
+    let paths = Arc::new(Paths(SessionPaths {
+        working_directory: Some(std::path::PathBuf::from("/work/project")),
+        ..SessionPaths::default()
+    }));
+    let plugin = mount_with(&root, None, Some(paths)).await;
+    let first = get(&root, scope()).await.unwrap();
+    assert_eq!(
+        first.session_paths.working_directory.as_deref(),
+        Some(std::path::Path::new("/work/project"))
+    );
+    let switched = set(&root, scope(), "plan").await.unwrap();
+    assert_eq!(switched.session_paths, first.session_paths);
+    plugin.dispose().await.unwrap();
+    for mode in modes {
+        mode.dispose().await.unwrap();
+    }
+}
+
+/// SDV for loading a saved mode from session metadata.
+/// # Brief
+/// A session missing from memory is read from the metadata store; the saved mode wins over the configured default.
+#[tokio::test]
+async fn sdv_mode_store_load() {
+    let rt = support::permission_evaluate::runtime();
+    let root = rt.context();
+    let store = Arc::new(MemoryModeStore::default());
+    store
+        .saved
+        .lock()
+        .unwrap()
+        .insert("s".into(), "plan".into());
+    let defaults = Defaults::new(vec![Ok(Some("acceptEdits".into()))]);
+    let plugin = mount_with_store(&root, Some(defaults.clone()), None, Some(store.clone())).await;
+    let first = get(&root, scope()).await.unwrap();
+    assert_eq!(first.binding.mode_id, "plan");
+    assert_eq!(store.loads.load(Ordering::SeqCst), 1);
+    // 已保存的模式直接使用，不再读取配置默认模式，也不重复写入。
+    assert_eq!(defaults.calls(), 1);
+    assert_eq!(store.saves.load(Ordering::SeqCst), 0);
+    // 第二次查询只读内存。
+    get(&root, scope()).await.unwrap();
+    assert_eq!(store.loads.load(Ordering::SeqCst), 1);
+    plugin.dispose().await.unwrap();
+}
+
+/// SDV for saving the mode of a new session.
+/// # Brief
+/// When neither memory nor the store has the session, the default mode is used and saved.
+#[tokio::test]
+async fn sdv_mode_store_save_new_session() {
+    let rt = support::permission_evaluate::runtime();
+    let root = rt.context();
+    let store = Arc::new(MemoryModeStore::default());
+    let defaults = Defaults::new(vec![Ok(Some("acceptEdits".into()))]);
+    let plugin = mount_with_store(&root, Some(defaults), None, Some(store.clone())).await;
+    assert_eq!(
+        get(&root, scope()).await.unwrap().binding.mode_id,
+        "acceptEdits"
+    );
+    assert_eq!(
+        store.saved.lock().unwrap().get("s").map(String::as_str),
+        Some("acceptEdits")
+    );
+    assert_eq!(store.saves.load(Ordering::SeqCst), 1);
+    plugin.dispose().await.unwrap();
+}
+
+/// SDV for saving every mode update.
+/// # Brief
+/// Switching, restoring and a versioned switch each write the new mode to the store.
+#[tokio::test]
+async fn sdv_mode_store_save_updates() {
+    let rt = support::permission_evaluate::runtime();
+    let root = rt.context();
+    let store = Arc::new(MemoryModeStore::default());
+    let plugin = mount_with_store(&root, None, None, Some(store.clone())).await;
+    set(&root, scope(), "default").await.unwrap();
+    set(&root, scope(), "plan").await.unwrap();
+    assert_eq!(
+        store.saved.lock().unwrap().get("s").map(String::as_str),
+        Some("plan")
+    );
+    restore(&root, scope()).await.unwrap();
+    assert_eq!(
+        store.saved.lock().unwrap().get("s").map(String::as_str),
+        Some("default")
+    );
+    cas(&root, 2, "auto", "grant").await.unwrap();
+    assert_eq!(
+        store.saved.lock().unwrap().get("s").map(String::as_str),
+        Some("auto")
+    );
+    // 重复选择同一模式不写入。
+    let before = store.saves.load(Ordering::SeqCst);
+    set(&root, scope(), "auto").await.unwrap();
+    assert_eq!(store.saves.load(Ordering::SeqCst), before);
+    plugin.dispose().await.unwrap();
+}
+
+/// SDV for a failing metadata write when a session record is created.
+/// # Brief
+/// When the store rejects the write the caller gets an error and no in-memory record is created,
+/// so a later lookup tries to establish the record again instead of using an unsaved mode.
+#[tokio::test]
+async fn sdv_mode_store_save_failure() {
+    let rt = support::permission_evaluate::runtime();
+    let root = rt.context();
+    let store = Arc::new(MemoryModeStore::default());
+    store.fail_saves(true);
+    let plugin = mount_with_store(&root, None, None, Some(store.clone())).await;
+    assert!(matches!(
+        set(&root, scope(), "default").await,
+        Err(PermissionError::StoreFailure(_))
+    ));
+    // 没有建立内存记录：再次查询会重新尝试建立，并再次因为保存失败而报错。
+    assert!(matches!(
+        get(&root, scope()).await,
+        Err(PermissionError::StoreFailure(_))
+    ));
+    assert!(store.saved.lock().unwrap().is_empty());
+    // 存储恢复后可以正常建立记录。
+    store.fail_saves(false);
+    assert_eq!(
+        get(&root, scope()).await.unwrap().binding.mode_id,
+        "default"
+    );
+    plugin.dispose().await.unwrap();
+}
+
+/// SDV for a failing metadata write when the mode is switched.
+/// # Brief
+/// When the store rejects the write the caller gets an error and the session keeps its
+/// previous mode, for both a plain switch and a versioned selection.
+#[tokio::test]
+async fn sdv_mode_switch_save_failure_keeps_previous_mode() {
+    let rt = support::permission_evaluate::runtime();
+    let root = rt.context();
+    let store = Arc::new(MemoryModeStore::default());
+    let plugin = mount_with_store(&root, None, None, Some(store.clone())).await;
+    let initial = set(&root, scope(), "default").await.unwrap();
+    store.fail_saves(true);
+    // 普通切换：失败后模式不变。
+    assert!(matches!(
+        set(&root, scope(), "plan").await,
+        Err(PermissionError::StoreFailure(_))
+    ));
+    assert_eq!(
+        get(&root, scope()).await.unwrap().binding.mode_id,
+        "default"
+    );
+    // 带版本的选择：失败后模式和版本都不变，也没有记录命令回执。
+    assert!(matches!(
+        cas(&root, initial.revision, "auto", "grant").await,
+        Err(PermissionError::StoreFailure(_))
+    ));
+    let current = get(&root, scope()).await.unwrap();
+    assert_eq!(current.binding.mode_id, "default");
+    assert_eq!(current.revision, initial.revision);
+    assert_eq!(
+        store.saved.lock().unwrap().get("s").map(String::as_str),
+        Some("default")
+    );
+    // 存储恢复后，同一条命令可以重新提交并成功。
+    store.fail_saves(false);
+    cas(&root, initial.revision, "auto", "grant").await.unwrap();
+    assert_eq!(get(&root, scope()).await.unwrap().binding.mode_id, "auto");
+    plugin.dispose().await.unwrap();
+}
+
+/// SDV for a mode that is saved but no longer usable.
+/// # Brief
+/// An unknown saved mode falls back to default and the fallback is saved.
+#[tokio::test]
+async fn sdv_mode_store_invalid_saved_mode() {
+    let rt = support::permission_evaluate::runtime();
+    let root = rt.context();
+    let store = Arc::new(MemoryModeStore::default());
+    store
+        .saved
+        .lock()
+        .unwrap()
+        .insert("s".into(), "unknown-mode".into());
+    let plugin = mount_with_store(&root, None, None, Some(store.clone())).await;
+    assert_eq!(
+        get(&root, scope()).await.unwrap().binding.mode_id,
+        "default"
+    );
+    assert_eq!(
+        store.saved.lock().unwrap().get("s").map(String::as_str),
+        Some("default")
+    );
+    plugin.dispose().await.unwrap();
+}

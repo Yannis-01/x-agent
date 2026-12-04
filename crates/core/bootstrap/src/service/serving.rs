@@ -18,24 +18,90 @@ use super::{
     scoped_operator_token, shutdown, snapshot_worker, stop_control, ui, wait_for_shutdown,
     worker_startup,
 };
+use crate::model_provider_http::ProviderManagement;
 use crate::{ServerState, router_with_transport};
 use axum::Extension;
 use codeagent_plugin_agent_runtime::v1::agent_loop::{KernelModelProvider, KernelTextGateway};
 use codeagent_plugin_cac_llm::{CacLlmPlugin, CatalogConfig, CatalogPlugin};
-use codeagent_plugin_model_custom::{
-    CustomModelConfig, CustomModelPlugin, CustomModelPluginConfig, CustomModels,
+use codeagent_plugin_cac_llm::{HttpsCodecRegistry, HttpsModelGateway};
+use codeagent_plugin_configuration_and_feature_flags::settings::{
+    SettingsPaths, storage::FileTarget,
 };
-use codeagent_plugin_model_providers::HttpsModelGateway;
+use codeagent_plugin_model_custom::{
+    CustomModelConfig, CustomModelPlugin, CustomModelPluginConfig, CustomModels, CustomSettings,
+    GatewayRequestOptions, ModelProtocol, ProjectModelSnapshots,
+};
 use codeagent_plugin_model_selection::{ModelSelectionPlugin, SelectionConfig};
+use core_contracts::ModelRef;
 use model_access_contracts::services::LlmRuntime;
+use model_providers_contracts::model_defaults::SettingsModelGateway;
 use model_selection_contracts::services::ModelSelector;
 use std::{
     future::Future,
     io,
+    path::Path,
     sync::Arc,
     time::{Duration, Instant},
 };
 use tokio::sync::watch;
+use zeroize::Zeroizing;
+
+use super::settings_model_credentials;
+
+pub(crate) fn prepare_settings_models(
+    input: Option<&[u8]>,
+) -> io::Result<
+    Option<(
+        ModelRef,
+        Vec<codeagent_plugin_model_custom::ProviderRegistration>,
+    )>,
+> {
+    CustomSettings::parse(input, None)?.prepare_models_with_request_options(
+        connect_settings_gateway,
+        settings_model_credentials::decrypt,
+        true,
+        true,
+        settings_profile_available,
+    )
+}
+
+fn connect_settings_gateway(
+    protocol: ModelProtocol<'_>,
+    url: &str,
+    key: &str,
+    options: GatewayRequestOptions<'_>,
+) -> io::Result<Arc<dyn SettingsModelGateway>> {
+    let gateway = HttpsModelGateway::with_profile(
+        url,
+        key,
+        protocol.profile(),
+        HttpsCodecRegistry::builtins(),
+    )?;
+    let empty_headers = Default::default();
+    let gateway = gateway.with_request_options(
+        options.headers.unwrap_or(&empty_headers),
+        options.temperature,
+        options.top_p,
+    )?;
+    Ok(Arc::new(gateway))
+}
+
+fn settings_profile_available(profile: &str) -> bool {
+    HttpsCodecRegistry::builtins().contains(profile)
+}
+
+fn read_optional_model_settings(
+    root: &Path,
+    path: &Path,
+) -> io::Result<Option<Zeroizing<Vec<u8>>>> {
+    let document = FileTarget::resolve(root, path)
+        .and_then(|target| target.read())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "could not read model settings"))?;
+    document
+        .map(|document| serde_json::to_vec(&document).map(Zeroizing::new))
+        .transpose()
+        .map_err(io::Error::other)
+}
 
 /// 接纳新 Turn 时只使用仍在线的 Provider 身份，确保持久记录与执行代次一致。
 pub(super) fn bind_static_provider_admission<P>(
@@ -106,6 +172,56 @@ impl LocalService {
         Box::pin(self.serve_with_registered_models(catalog, gateway, stop)).await
     }
 
+    /// Assemble the service user's Settings. Project providers are loaded only for authorized workspaces.
+    pub async fn serve_with_settings_models<G: KernelTextGateway + 'static>(
+        mut self,
+        gateway: G,
+        stop: impl Future<Output = ()> + Send + 'static,
+    ) -> io::Result<()> {
+        if self.maintenance {
+            return self.serve_until(stop).await;
+        }
+        let prepared: io::Result<_> = (|| {
+            let paths = SettingsPaths::from_env().map_err(io::Error::other)?;
+            let user = read_optional_model_settings(&paths.user_dir, Path::new("settings.json"))?;
+            let management = Arc::new(ProviderManagement::new(
+                &paths.user_dir,
+                user.as_ref().map(|bytes| bytes.as_slice()),
+            )?);
+            let (model, registrations) =
+                prepare_settings_models(user.as_ref().map(|bytes| bytes.as_slice()))?
+                    .unwrap_or_else(|| {
+                        (
+                            ModelRef {
+                                provider_id: String::new(),
+                                model_id: String::new(),
+                            },
+                            Vec::new(),
+                        )
+                    });
+            Ok((management, model, registrations))
+        })();
+        let (management, default_model, registrations) = match prepared {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                self.abort_startup(ReasonCode::InvalidConfiguration).await;
+                return Err(error);
+            }
+        };
+        if registrations.is_empty() && self.require_no_wasi_routes().is_err() {
+            return self.serve_until(stop).await;
+        }
+        self.require_no_wasi_routes()?;
+        Box::pin(self.serve_with_custom_registrations(
+            default_model,
+            CustomModelPluginConfig::from_registrations(registrations),
+            Some(management),
+            gateway,
+            stop,
+        ))
+        .await
+    }
+
     /// 装配 Custom 插件的网关和存储，挂载模型服务并启动调度。
     pub async fn serve_with_custom_models<G: KernelTextGateway + 'static>(
         mut self,
@@ -117,24 +233,28 @@ impl LocalService {
             return self.serve(stop, None).await;
         }
         self.require_no_wasi_routes()?;
-        let Some(store) = self.state.storage.clone() else {
-            self.abort_startup(ReasonCode::RuntimeUnavailable).await;
-            return Err(io::Error::other(
-                "custom model discovery requires session storage",
-            ));
-        };
         let default_model = config.default_model().clone();
-        let custom = match CustomModelPluginConfig::with_discovery(
-            config,
-            Arc::new(store),
-            |base_url, bearer| Ok(Arc::new(HttpsModelGateway::new(base_url, bearer)?)),
-        ) {
+        let custom = match CustomModelPluginConfig::with_discovery(config, |base_url, bearer| {
+            Ok(Arc::new(HttpsModelGateway::new(base_url, bearer)?))
+        }) {
             Ok(custom) => custom,
             Err(error) => {
                 self.abort_startup(ReasonCode::InvalidConfiguration).await;
                 return Err(error);
             }
         };
+        Box::pin(self.serve_with_custom_registrations(default_model, custom, None, gateway, stop))
+            .await
+    }
+
+    async fn serve_with_custom_registrations<G: KernelTextGateway + 'static>(
+        mut self,
+        default_model: ModelRef,
+        custom: CustomModelPluginConfig,
+        management: Option<Arc<ProviderManagement>>,
+        gateway: G,
+        stop: impl Future<Output = ()> + Send + 'static,
+    ) -> io::Result<()> {
         let catalog = match self
             .runtime
             .mount_service::<_, LlmRuntime>(CacLlmPlugin, default_model)
@@ -145,6 +265,13 @@ impl LocalService {
                 self.abort_startup(ReasonCode::RuntimeUnavailable).await;
                 return Err(error);
             }
+        };
+        let custom = match self.state.storage_service.clone() {
+            Some(storage) => custom.with_catalog_storage(
+                storage,
+                self.data_dir.join("db").join("model-catalog.sqlite"),
+            ),
+            None => custom,
         };
         let models = match self
             .runtime
@@ -157,7 +284,31 @@ impl LocalService {
                 return Err(error);
             }
         };
-        self.state.active_custom_models = Some(models);
+        self.state.active_custom_models = Some(models.clone());
+        if let Some(management) = management {
+            let runtime = catalog.clone();
+            let snapshots = Arc::new(ProjectModelSnapshots::new(
+                models.catalog_database(),
+                connect_settings_gateway,
+                settings_model_credentials::decrypt,
+                settings_profile_available,
+            ));
+            let loader = snapshots.clone();
+            let source = management.clone();
+            self.state.model_settings_loader = Some(Arc::new(move |scope, root| {
+                loader.load(
+                    &runtime,
+                    scope,
+                    || read_optional_model_settings(root, Path::new(".cac/settings.local.json")),
+                    |bytes, publish_routes| source.publish_project(scope, bytes, publish_routes),
+                )
+            }));
+            self.state.model_settings_refresh = Some(Arc::new(move |scope| {
+                let snapshots = snapshots.clone();
+                Box::pin(async move { snapshots.refresh(scope).await })
+            }));
+            self.state.model_provider_management = Some(management);
+        }
         Box::pin(self.serve_with_registered_models(catalog, gateway, stop)).await
     }
 
@@ -857,6 +1008,7 @@ impl LocalService {
                 snapshots,
                 final_backup,
                 reattachment_incomplete,
+                platform_login: self.platform_login.take(),
             },
             &mut self.runtime,
             &self.artifact_gateway,
@@ -1096,6 +1248,7 @@ struct ShutdownTasks {
     snapshots: Option<Arc<snapshot_worker::SnapshotCaptureService>>,
     final_backup: Option<backup_scheduler::BackupScheduler>,
     reattachment_incomplete: bool,
+    platform_login: Option<super::platform_login::PlatformLoginMount>,
 }
 
 async fn finish_serving(
@@ -1118,6 +1271,7 @@ async fn finish_serving(
         snapshots,
         final_backup,
         reattachment_incomplete,
+        platform_login,
     } = tasks;
     let backup_done = match backup {
         Some(task) => task.await.map_err(io::Error::other),
@@ -1162,6 +1316,10 @@ async fn finish_serving(
     } else {
         Ok(())
     };
+    let platform_login_done = match platform_login {
+        Some(platform_login) => platform_login.close().await,
+        None => Ok(()),
+    };
     let disposed = runtime.shutdown().await.map_err(io::Error::other);
     // 各清理阶段已经执行完毕。合并结果时保留先发生阶段的错误。
     let result = served
@@ -1173,6 +1331,7 @@ async fn finish_serving(
         .and(audit_retention_done)
         .and(snapshot_checks_done)
         .and(snapshotted)
+        .and(platform_login_done)
         .and(disposed);
     let reason = if reattachment_incomplete {
         ReasonCode::BuiltinPersistenceUnavailable

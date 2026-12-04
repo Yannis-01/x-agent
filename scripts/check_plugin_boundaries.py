@@ -16,16 +16,15 @@ NON_CODE = re.compile(
     r"//[^\n]*|/\*|(?P<raw>(?:br|cr|r)(?P<hashes>\#*)\")|(?:b|c)?\""
     r"|(?:b)?'(?:\\(?:u\{[^}]*\}|x..|.)|[^'\\])'"
 )
+RUST_PATH = r"(?:::)?[A-Za-z_]\w*(?:\s*::\s*[A-Za-z_]\w*)*"
 
 
 def dependency_tables(manifest):
-    yield manifest.get("dependencies", {})
-    yield manifest.get("build-dependencies", {})
-    yield manifest.get("build_dependencies", {})
-    for target in manifest.get("target", {}).values():
-        yield target.get("dependencies", {})
-        yield target.get("build-dependencies", {})
-        yield target.get("build_dependencies", {})
+    for scope in (manifest, *manifest.get("target", {}).values()):
+        for section in ("dependencies", "build-dependencies", "build_dependencies"):
+            yield scope.get(section, {}), True
+        for section in ("dev-dependencies", "dev_dependencies"):
+            yield scope.get(section, {}), False
 
 
 def workspace_members(root):
@@ -164,12 +163,26 @@ def scope_implements_plugin(code, namespaces, inherited_names=(), trait_paths=()
 PLUGIN_ROOT = ("crates", "core", "plugins")
 PUBLIC_CONTRACTS = Path("crates/core/contracts")
 PRIVATE_SERVICES = Path("crates/core/contracts/core-runtime-services")
+BOOTSTRAP = Path("crates/core/bootstrap")
 # The Cordis framework and the Agent contracts are consumed as tagged git
 # dependencies; they are the only sources a dependency may reach outside the workspace.
 CORDIS_REPOSITORY = "ssh://git@atomgit.com/rit-cac/CodeAgent-Cordis.git"
 CORDIS_PACKAGES = {"cordis-rs", "cordis-plugin-sdk", "cordis-loader"}
 CONTRACTS_REPOSITORY = "ssh://git@atomgit.com/rit-cac/CodeAgentContracts.git"
-CONTRACTS_PACKAGES = {"core-contracts", "core-domain-events", "core-wire", "core-proto", "session-management-contracts", "agent-runtime-contracts", "tool-execution-contracts", "model-access-contracts", "configuration-and-feature-flags-contracts", "identity-and-credentials-contracts", "authorization-and-approval-contracts", "background-jobs-contracts", "observability-service-contracts", "storage-contracts", "fs-contracts", "plugin-framework-contracts", "sdk-integration-contracts"}
+CONTRACTS_GITCODE_REPOSITORY = "https://gitcode.com/rit-cac/CodeAgentContracts.git"
+CONTRACTS_PACKAGES = {
+    "core-contracts", "core-domain-events", "core-wire", "core-proto",
+    "context-management-contracts", "agent-runtime-contracts", "tool-execution-contracts",
+    "model-access-contracts", "configuration-and-feature-flags-contracts",
+    "identity-and-credentials-contracts", "authorization-and-approval-contracts",
+    "background-jobs-contracts", "observability-service-contracts", "storage-contracts",
+    "fs-contracts", "plugin-framework-contracts", "sdk-integration-contracts",
+}
+FLAGHUB_PACKAGE = "codeagent-flaghub-sdk"
+FLAGHUB_REPOSITORY = re.compile(
+    r"(?:^|[/:@])gitcode\.com[/:]rit-cac/codeagent-flaghub-sdk(?:\.git)?(?:/?[?#]|/?$)",
+    re.IGNORECASE,
+)
 FORBIDDEN_TOOL_ABSTRACTIONS = {
     "SearchBackend": "Glob/Grep must consume SubprocessExecutor directly",
 }
@@ -204,7 +217,7 @@ def layer_of(location):
         return "sdk" if location == Path("crates/core/contracts/core-sdk") else "contract"
     if parts[:3] == ("crates", "core", "wire"):
         return "wire"
-    if parts[:3] == ("crates", "core", "bootstrap"):
+    if location.is_relative_to(BOOTSTRAP):
         return "runtime"
     if parts[:2] == ("crates", "common"):
         return "common"
@@ -236,6 +249,16 @@ def ownership_problems(location, manifest):
     return problems
 
 
+def dependency_identity(name, dependency):
+    if isinstance(dependency, dict):
+        return dependency.get("package", name), dependency.get("git", "")
+    return name, ""
+
+
+def is_flaghub_sdk(package, source=""):
+    return package == FLAGHUB_PACKAGE or FLAGHUB_REPOSITORY.search(source) is not None
+
+
 def dependency_problems(root, location, name, dependency, base):
     problems = []
     package = dependency.get("package", name) if isinstance(dependency, dict) else name
@@ -248,9 +271,16 @@ def dependency_problems(root, location, name, dependency, base):
         return problems
     layer = layer_of(location)
     if "git" in dependency:
-        if dependency["git"].rstrip("/") == CORDIS_REPOSITORY and package in CORDIS_PACKAGES:
+        repository = dependency["git"]
+        if repository.rstrip("/") == CORDIS_REPOSITORY and package in CORDIS_PACKAGES:
             destination, target_layer = Path("CodeAgent-Cordis") / package, "cordis"
-        elif dependency["git"].rstrip("/") == CONTRACTS_REPOSITORY and package in CONTRACTS_PACKAGES:
+        elif package in CONTRACTS_PACKAGES and (
+            repository.rstrip("/") == CONTRACTS_REPOSITORY
+            or repository == CONTRACTS_GITCODE_REPOSITORY
+        ):
+            tag = dependency.get("tag")
+            if not isinstance(tag, str) or not tag.strip() or "branch" in dependency or "rev" in dependency:
+                return problems + [f"{location}: Agent contracts dependency {name} must pin a release tag"]
             destination, target_layer = Path("CodeAgentContracts") / package, "contract"
         else:
             return problems + [f"{location}: git dependency {name} must come from the Cordis framework or the Agent contracts repository"]
@@ -263,7 +293,13 @@ def dependency_problems(root, location, name, dependency, base):
     else:
         return problems
     if layer == "plugin" and target_layer in {"plugin", "runtime", "app", "client", "sdk"}:
-        problems.append(f"{location}: production dependency {name} must use shared contracts instead of {destination}")
+        # Permission and approval keep their protocols inside their own plugin crates, so the approval
+        # plugin is allowed to depend on the permission plugin for the types they share.
+        allowed_plugin_dependency = (location.name == "permission-approval" and name == "codeagent-plugin-permission"
+                                     and location.parent.name == "agent-permissions-and-security"
+                                     and destination == Path("crates/core/plugins/agent-permissions-and-security/permission"))
+        if not (target_layer == "plugin" and allowed_plugin_dependency):
+            problems.append(f"{location}: production dependency {name} must use shared contracts instead of {destination}")
     shared = {"contract", "wire", "common", "external-contract"}
     if layer in shared and target_layer in {"plugin", "runtime", "app", "client", "sdk", "adapter"}:
         problems.append(f"{location}: shared code must not depend on {destination}")
@@ -276,8 +312,8 @@ def dependency_problems(root, location, name, dependency, base):
 
 
 
-def crate_trait_exports(member, sources, namespaces):
-    """Resolve public re-export chains across source files and inline modules."""
+def crate_reexport_edges(member, sources, namespaces):
+    """Collect public re-exports across source files and inline modules."""
     edges = []
     def normalize(path, module):
         path = path.lstrip(":")
@@ -308,6 +344,12 @@ def crate_trait_exports(member, sources, namespaces):
         if parts and parts[0] == "src": parts.pop(0)
         if parts and parts[-1] in {"lib", "main", "mod"}: parts.pop()
         visit(rust_code(source.read_text(encoding="utf-8-sig")), "crate::" + "".join(part + "::" for part in parts))
+    return edges
+
+
+def crate_trait_exports(member, sources, namespaces):
+    """Resolve public re-export chains across source files and inline modules."""
+    edges = crate_reexport_edges(member, sources, namespaces)
     known = {namespace + "::Plugin" for namespace in namespaces}
     for _ in range(len(edges) + 1):
         previous = set(known)
@@ -448,39 +490,134 @@ def adapter_problems(member, location, namespaces, sources):
     return problems
 
 
+def resolve_model_symbols(symbols, imports):
+    """Follow imports of the guarded types, including module aliases and globs."""
+    symbols = dict(symbols)
+    for _ in imports:
+        additions = {}
+        for target, origin in imports:
+            origin = origin.removesuffix("::self")
+            if origin.endswith("::*"):
+                prefix = origin[:-1]
+                additions.update(
+                    (target.removesuffix("*") + path[len(prefix):], symbol)
+                    for path, symbol in symbols.items()
+                    if path.startswith(prefix) and "::" not in path[len(prefix):]
+                )
+            else:
+                additions.update(
+                    (target + path[len(origin):], symbol)
+                    for path, symbol in symbols.items()
+                    if path == origin or path.startswith(origin + "::")
+                )
+        if additions.items() <= symbols.items():
+            break
+        symbols.update(additions)
+    return symbols
+
+
+def model_runtime_violations(code, qualified, inherited):
+    code, children = split_scopes(code)
+    imports = []
+    for item in expanded_imports(code):
+        path, _, alias = item.partition(" as ")
+        imports.append((alias.strip() or path.rsplit("::", 1)[-1], path))
+    imports.extend((alias or path, path) for path, alias in re.findall(
+        r"\bextern\s+crate\s+(\w+)(?:\s+as\s+(\w+))?\s*;", code
+    ))
+    imports.extend((name, re.sub(r"\s+", "", path).lstrip(":")) for name, path in re.findall(
+        rf"\btype\s+(\w+)\s*=\s*({RUST_PATH})\s*;", code
+    ))
+    visible = resolve_model_symbols(inherited, imports)
+    def symbol(path):
+        return visible.get(re.sub(r"\s+", "", path).lstrip(":"))
+
+    violations = set()
+    implementations = re.findall(rf"\bimpl\b[^;{{}}]*?(?<![\w:])({RUST_PATH})\s+for\b", code)
+    if any(symbol(path) == "LlmRuntimeApi" for path in implementations):
+        violations.add("implement LlmRuntimeApi")
+    constructors = re.findall(rf"(?<![\w:])(?:({RUST_PATH})|<\s*({RUST_PATH})\s*>)\s*::\s*new\b", code)
+    if any(symbol(path or qualified_path) == "PreparedCall" for path, qualified_path in constructors):
+        violations.add("construct PreparedCall")
+    for child, module in children:
+        violations.update(model_runtime_violations(child, qualified, qualified if module else visible))
+    return violations
+
+
+def model_runtime_problems(member, location, namespaces, sources):
+    symbols = {f"{namespace}::inference::{symbol}": symbol
+               for namespace in namespaces for symbol in ("LlmRuntimeApi", "PreparedCall")}
+    imports = crate_reexport_edges(member, sources, namespaces)
+    qualified = resolve_model_symbols(symbols, imports)
+    return [
+        f"{location / source.relative_to(member)}: bootstrap must not {violation}; "
+        "cac-llm owns model runtime implementation"
+        for source in sorted(sources)
+        for violation in model_runtime_violations(
+            rust_code(source.read_text(encoding="utf-8-sig")), qualified, qualified
+        )
+    ]
+
+
 def check_boundaries(root):
     root = root.resolve()
-    workspace = tomllib.loads((root / "Cargo.toml").read_text(encoding="utf-8-sig"))["workspace"]
-    inherited = workspace.get("dependencies", {})
-    problems = []
     workspace_manifest = tomllib.loads((root / "Cargo.toml").read_text(encoding="utf-8-sig"))
+    inherited = workspace_manifest["workspace"].get("dependencies", {})
+    problems = [
+        f"Cargo.toml: Core workspace must not declare FlagHubSDK ({name})"
+        for name, dependency in inherited.items()
+        if is_flaghub_sdk(*dependency_identity(name, dependency))
+    ]
+    lockfile = root / "Cargo.lock"
+    if lockfile.exists():
+        for package in tomllib.loads(lockfile.read_text(encoding="utf-8")).get("package", []):
+            if is_flaghub_sdk(package["name"], package.get("source", "")):
+                problems.append(f"Cargo.lock: Core workspace must not resolve FlagHubSDK ({package['name']})")
     # A serde declaration must not hide a workspace-local replacement source.
-    replacements = [table for table in workspace_manifest.get("patch", {}).values()]
+    patches = workspace_manifest.get("patch", {})
+    if any(is_flaghub_sdk("", source) for source in patches):
+        problems.append("Cargo.toml: Core workspace must not patch the FlagHubSDK Git source")
+    replacements = list(patches.values())
     replacements.append(workspace_manifest.get("replace", {}))
     for table in replacements:
         for name, replacement in table.items():
-            package = replacement.get("package", name.split(":")[0]) if isinstance(replacement, dict) else name
+            package, source = dependency_identity(name.split(":")[0], replacement)
             if package in WIRE_DEPENDENCIES:
                 problems.append(f"crates/core/wire/core-wire: wire DTOs cannot use a patched source for {package}")
+            if is_flaghub_sdk(package, source):
+                problems.append(f"Cargo.toml: Core workspace must not patch or replace FlagHubSDK ({name})")
     members = workspace_members(root)
     for member, targets in members:
         location = member.relative_to(root)
         manifest = tomllib.loads((member / "Cargo.toml").read_text(encoding="utf-8-sig"))
+        if is_flaghub_sdk(manifest.get("package", {}).get("name")):
+            problems.append(f"{location}: Core workspace must not contain the FlagHubSDK package")
         problems.extend(ownership_problems(location, manifest))
         namespaces = {"cordis_rs", "cordis_plugin_sdk", "cordis_kernel"}
+        model_namespaces = {"model_access_contracts"}
         provider_roots = {"std": {"std"}, "tokio": {"tokio"}}
-        for table in dependency_tables(manifest):
+        for table, production in dependency_tables(manifest):
             for name, dependency in table.items():
                 base = member
                 if isinstance(dependency, dict) and dependency.get("workspace"):
                     dependency, base = inherited[name], root
-                package = dependency.get("package", name) if isinstance(dependency, dict) else name
+                package, source = dependency_identity(name, dependency)
+                if is_flaghub_sdk(package, source):
+                    if base == member:
+                        problems.append(f"{location}: Core workspace must not depend on FlagHubSDK ({name})")
+                    continue
+                if not production:
+                    continue
                 if package in {"cordis-rs", "cordis-plugin-sdk", "cordis-kernel"}:
                     namespaces.add(name.replace("-", "_"))
+                if package == "model-access-contracts":
+                    model_namespaces.add(name.replace("-", "_"))
                 if package == "tokio":
                     provider_roots["tokio"].add(name.replace("-", "_"))
                 problems.extend(dependency_problems(root, location, name, dependency, base))
         sources = production_sources(member, targets)
+        if location == BOOTSTRAP:
+            problems.extend(model_runtime_problems(member, location, model_namespaces, sources))
         lifecycle_sources = production_sources(
             member,
             targets,

@@ -271,6 +271,16 @@ pub(super) fn write_turn_and_promote(
     promotion: Option<TurnWrite<'_>>,
     event_type: &str,
 ) -> StorageResult<()> {
+    write_turn_and_promote_with_model_error(transaction, transition, promotion, event_type, None)
+}
+
+pub(super) fn write_turn_and_promote_with_model_error(
+    transaction: &Transaction<'_>,
+    transition: TurnWrite<'_>,
+    promotion: Option<TurnWrite<'_>>,
+    event_type: &str,
+    model_error_json: Option<&str>,
+) -> StorageResult<()> {
     if let Some(promotion) = promotion
         && (promotion.session_id != transition.session_id
             || promotion.before.state != "Admitted"
@@ -278,7 +288,7 @@ pub(super) fn write_turn_and_promote(
     {
         return Err(StorageError::TurnConflict);
     }
-    write_transition(transaction, transition, event_type)?;
+    write_transition_with_payload(transaction, transition, event_type, None, model_error_json)?;
     if let Some(promotion) = promotion {
         write_transition(transaction, promotion, "TurnStarted")?;
     }
@@ -316,6 +326,16 @@ pub(super) fn write_transition_with_output(
     change: TurnWrite<'_>,
     event_type: &str,
     output_message_id: Option<&str>,
+) -> StorageResult<()> {
+    write_transition_with_payload(transaction, change, event_type, output_message_id, None)
+}
+
+fn write_transition_with_payload(
+    transaction: &Transaction<'_>,
+    change: TurnWrite<'_>,
+    event_type: &str,
+    output_message_id: Option<&str>,
+    model_error_json: Option<&str>,
 ) -> StorageResult<()> {
     let TurnWrite {
         turn_id,
@@ -406,9 +426,15 @@ pub(super) fn write_transition_with_output(
     let (payload, occurred_at): (String, String) = transaction.query_row(
         "SELECT json_patch(
                    json_object('turn_id', ?1, 'state', ?2, 'state_version', ?3),
-                   json_object('output_message_id', ?4)),
+                   json_object('output_message_id', ?4, 'model_error', json(?5))),
                 strftime('%Y-%m-%dT%H:%M:%fZ', 'now')",
-        params![turn_id, after.state, after.version, output_message_id],
+        params![
+            turn_id,
+            after.state,
+            after.version,
+            output_message_id,
+            model_error_json
+        ],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
     append_event_to(

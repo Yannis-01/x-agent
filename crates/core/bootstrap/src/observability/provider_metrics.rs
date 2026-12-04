@@ -50,21 +50,28 @@ pub(super) struct StreamSample {
 
 impl StreamSample {
     pub(super) fn start(context: &mut CallContext) -> Option<Self> {
-        let metrics = METRICS.get()?;
-        let started = Instant::now();
-        let seen = Arc::new(AtomicBool::new(false));
-        let first_observed = seen.clone();
+        let sample = Self::new()?;
+        let metrics = sample.metrics;
+        let started = sample.started;
+        let first_observed = sample.seen.clone();
         context.observe_first_token(move || {
-            metrics
-                .first_token
-                .record(started.elapsed().as_secs_f64(), &[]);
-            first_observed.store(true, Ordering::Relaxed);
+            record_first_token(metrics, started, &first_observed);
         });
+        Some(sample)
+    }
+
+    pub(super) fn new() -> Option<Self> {
         Some(Self {
-            metrics,
-            started,
-            seen,
+            metrics: METRICS.get()?,
+            started: Instant::now(),
+            seen: Arc::new(AtomicBool::new(false)),
         })
+    }
+
+    pub(super) fn observe_token(&self, text: &str) {
+        if !text.is_empty() {
+            record_first_token(self.metrics, self.started, &self.seen);
+        }
     }
 
     /// 只有完整回执才有已核算的量。SSE 分片数与 Provider 的 Token 数无直接关系。
@@ -77,5 +84,13 @@ impl StreamSample {
                     .record(output_tokens as f64 / elapsed, &[]);
             }
         }
+    }
+}
+
+fn record_first_token(metrics: &ProviderMetrics, started: Instant, seen: &AtomicBool) {
+    if !seen.swap(true, Ordering::Relaxed) {
+        metrics
+            .first_token
+            .record(started.elapsed().as_secs_f64(), &[]);
     }
 }

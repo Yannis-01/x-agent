@@ -2,7 +2,7 @@ use core_contracts::{
     SessionCommand, SessionLifecycleError, SessionLifecycleStore, SessionTransition,
 };
 
-use session_management_contracts::services::SessionLifecycleService;
+use context_management_contracts::services::SessionLifecycleService;
 
 use cordis_plugin_sdk::{
     GenerationCancellation, InjectSpec, Plugin, PluginRunContext, ResourceError, Service,

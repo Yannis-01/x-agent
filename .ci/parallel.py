@@ -7,7 +7,11 @@ import sys
 import time
 
 
-PLATFORMS = ("linux-x86_64", "linux-arm64", "windows-x86_64")
+RELEASE_NAMES = {
+    "linux-x86_64": "Linux x86_64 Release Build",
+    "linux-arm64": "Linux ARM64 Release Build",
+    "windows-x86_64": "Windows x86_64 Release Build (.exe)",
+}
 
 
 def signal_group(pid, signum):
@@ -55,7 +59,7 @@ def main():
     # rm may unlink the final symlink itself, and BotGate writes to the output.
     gate_paths = {gate_output.parent.resolve() / gate_output.name, gate_output.resolve()}
     cargo_target = Path(os.environ.get("CARGO_TARGET_DIR") or "target")
-    for directory in (cargo_target, *(cargo_target / name for name in PLATFORMS)):
+    for directory in (cargo_target, *(cargo_target / name for name in RELEASE_NAMES)):
         for cache in cache_paths(directory):
             for gate in gate_paths:
                 if gate == cache or gate in cache.parents or cache in gate.parents:
@@ -84,11 +88,17 @@ def main():
     env = {**os.environ, "CARGO_MAKEFLAGS": flags, "MAKEFLAGS": flags}
     env.pop("CARGO_BUILD_JOBS", None)  # Explicit per-process limits override the shared budget.
 
-    commands = {platform: ["bash", release_script, platform, temp] for platform in PLATFORMS}
+    platforms = ("windows-x86_64",) if os.environ.get("CI_EVENT") == "merge_request" else tuple(RELEASE_NAMES)
+    commands = {
+        platform: ["bash", "-c", 'runWithLog "$@"', "runWithLog", "--name",
+                   RELEASE_NAMES[platform], f"cargo-build-{platform}.log",
+                   "bash", release_script, platform, temp]
+        for platform in platforms
+    }
     commands["botgate"] = ["bash", gate_script, temp]
-    commands["saveDist"] = ["saveDist", *(temp / "dist" / platform for platform in PLATFORMS)]
-    pending = [*PLATFORMS, "botgate"]
-    releases_remaining = len(PLATFORMS)
+    commands["saveDist"] = ["saveDist", *(temp / "dist" / platform for platform in platforms)]
+    pending = [*platforms, "botgate"]
+    releases_remaining = len(platforms)
     active = {}
     # GNU jobserver clients receive one implicit slot from their launcher.
     # Reserve a slot per running branch, publishing any spare slots to the FIFO.
@@ -100,7 +110,7 @@ def main():
                 if spare > os.fpathconf(tokens.fileno(), "PC_PIPE_BUF"):
                     raise ValueError("job budget is too large for this FIFO")
                 tokens.write(b"+" * spare)
-            print(f"=== [Parallel] three releases + BotGate ({jobs} shared Cargo jobs) ===", flush=True)
+            print(f"=== [Parallel] Release: {', '.join(platforms)} + BotGate ({jobs} shared Cargo jobs) ===", flush=True)
             while pending or active:
                 if cancelled:
                     return cancelled
@@ -126,10 +136,10 @@ def main():
                         (temp / "gate.worker").write_text(f"{rc}\n")
                     elif rc:
                         return rc
-                    elif name in PLATFORMS:
+                    elif name in platforms:
                         releases_remaining -= 1
                         if releases_remaining == 0:
-                            # Stage all platforms even when BotGate is still running or waiting for a slot.
+                            # Publish the selected releases as soon as they finish, independently of BotGate.
                             pending.insert(0, "saveDist")
                     del active[name]
                     # Start a pending branch in this slot, or let the remaining

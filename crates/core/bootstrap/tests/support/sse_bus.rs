@@ -1,0 +1,99 @@
+//! Mount the production event bridge against a test's SQLite store.
+
+use crate::{ServerState, service::builtin_runtime::BuiltinRuntime};
+use axum::{
+    Router,
+    body::{Body, BodyDataStream},
+    http::{Request, StatusCode},
+};
+use codeagent_plugin_sdk_integration::sse_event_bus::{
+    EventBusOptions, SseEventBusConfig, SseEventBusPlugin,
+};
+use codeagent_plugin_session_management::storage::{EventBacklogConfig, SqliteEventBacklog};
+use futures_util::StreamExt;
+use sdk_integration_contracts::services::sse_event::SseEventBusService;
+use serde_json::Value;
+use std::{sync::Arc, time::Duration};
+use tokio::time::timeout;
+use tower::ServiceExt;
+
+const DEADLINE: Duration = Duration::from_secs(5);
+
+pub(crate) async fn mount(state: &mut ServerState) -> BuiltinRuntime {
+    let store = state.storage.as_ref().unwrap().clone();
+    let mut runtime = BuiltinRuntime::new();
+    let service = runtime
+        .mount_service::<_, SseEventBusService>(
+            SseEventBusPlugin,
+            SseEventBusConfig {
+                event_service: Arc::new(SqliteEventBacklog::new(
+                    store.clone(),
+                    EventBacklogConfig::default(),
+                )),
+                options: EventBusOptions::default(),
+                source: Some(Arc::new(store)),
+            },
+        )
+        .await
+        .unwrap();
+    state.bind_sse_event_bus(service);
+    runtime
+}
+
+pub(crate) async fn open(
+    app: &Router,
+    path: &str,
+    cursor: Option<&str>,
+    bearer: Option<&str>,
+) -> BodyDataStream {
+    let mut request = Request::builder().uri(path);
+    if let Some(cursor) = cursor {
+        request = request.header("last-event-id", cursor);
+    }
+    if let Some(bearer) = bearer {
+        request = request.header("authorization", bearer);
+    }
+    let response = app
+        .clone()
+        .oneshot(request.body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers()["content-type"],
+        "text/event-stream; charset=utf-8"
+    );
+    response.into_body().into_data_stream()
+}
+
+pub(crate) async fn next_event(
+    body: &mut BodyDataStream,
+    expected_type: &str,
+) -> (Option<String>, Value) {
+    timeout(DEADLINE, async {
+        loop {
+            let frame = body
+                .next()
+                .await
+                .expect("SSE disconnected before receiving expected event")
+                .unwrap();
+            let frame = std::str::from_utf8(&frame).unwrap();
+            if frame
+                .lines()
+                .any(|line| line.strip_prefix("event: ") == Some(expected_type))
+            {
+                let cursor = frame.lines().find_map(|line| line.strip_prefix("id: "));
+                let data = frame
+                    .lines()
+                    .find_map(|line| line.strip_prefix("data: "))
+                    .expect("SSE frame must contain the event payload");
+                return (
+                    cursor.map(str::to_owned),
+                    serde_json::from_str(data).unwrap(),
+                );
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("SSE did not deliver {expected_type}"))
+}

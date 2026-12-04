@@ -1,0 +1,272 @@
+//! SDK 权限接口的 HTTP 入口：待审批列表、回复审批，以及权限规则的查询、新增和删除。
+//! 请求和响应都使用 SDK 契约库定义的类型；业务由权限插件和审批插件完成。
+use crate::{ErrorResponse, ServerState, validation_response};
+use axum::{
+    Json,
+    extract::{Path, Query, State, rejection::JsonRejection},
+    http::StatusCode,
+    response::{IntoResponse, Response},
+};
+use codeagent_plugin_permission::contracts::permission_rules::{
+    AddPermissionRuleRequest, DeletePermissionRuleRequest, EditPermissionRules,
+    ListPermissionRulesQuery, PermissionRuleSource, PermissionRuleValue, RuleBehavior,
+};
+use codeagent_plugin_permission::contracts::services::permission_rules::EditPermissionRulesService;
+use codeagent_plugin_permission_approval::contracts::permission_approval::{
+    ListPendingPermissionsQuery, ManagePermissionApproval, PendingPermission, ReplyChoice,
+    ReplyPermission,
+};
+use codeagent_plugin_permission_approval::contracts::services::permission_approval::PermissionApprovalService;
+use core_wire::requests::permission::{
+    PermissionListQuery, PermissionReplyPath, PermissionReplyQuery, PermissionReplyRequest,
+    PermissionReplyRequestReply, PermissionRuleAddRequest, PermissionRuleAddRequestRuleBehavior,
+    PermissionRuleAddRequestSource, PermissionRuleDeleteRequest,
+    PermissionRuleDeleteRequestRuleBehavior, PermissionRuleDeleteRequestSource,
+    PermissionRulesListQuery, PermissionRulesListQueryBehavior,
+};
+use core_wire::responses::permission::{
+    PermissionRequest, PermissionRuleAddResponse, PermissionRuleItem, PermissionRulesListResponse,
+};
+
+/// 审批插件对外发布的服务。
+pub(crate) type ApprovalService = PermissionApprovalService;
+/// 权限插件对外发布的规则编辑服务。
+pub(crate) type RuleEditor = EditPermissionRulesService;
+
+#[cfg(test)]
+#[path = "../tests/unit/permission_http/tests.rs"]
+mod tests;
+
+/// 待审批列表：`permission.list`，v1 和 v2 的定义相同。
+pub(crate) const PENDING_PATHS: [&str; 2] = ["/api/v1/permission", "/api/v2/permission"];
+/// 回复审批：`permission.reply`，v1 和 v2 的定义相同。
+pub(crate) const REPLY_PATHS: [&str; 2] = [
+    "/api/v1/permission/{requestID}/reply",
+    "/api/v2/permission/{requestID}/reply",
+];
+/// 规则的查询、新增和删除：`permission.rules.*`，只在 v2 清单里。
+pub(crate) const RULES_PATH: &str = "/api/v2/permission/rules";
+
+/// 列出全部待审批请求。
+pub(crate) async fn list_permissions(
+    State(state): State<ServerState>,
+    Query(query): Query<PermissionListQuery>,
+) -> Response {
+    let Some(service) = state.permission_approval() else {
+        return unavailable();
+    };
+    let result = service
+        .list_pending_permissions(ListPendingPermissionsQuery {
+            directory: query.directory,
+            workspace: query.workspace,
+        })
+        .await;
+    match result {
+        Ok(pending) => match pending_requests(&pending.permissions) {
+            Ok(requests) => Json(requests).into_response(),
+            Err(_) => unavailable(),
+        },
+        Err(error) => request_failed(error.http_status(), &error.to_string()),
+    }
+}
+
+/// 回复一条审批请求；没有传决策时按拒绝处理。
+pub(crate) async fn reply_permission(
+    State(state): State<ServerState>,
+    Path(path): Path<PermissionReplyPath>,
+    Query(_query): Query<PermissionReplyQuery>,
+    body: Result<Json<PermissionReplyRequest>, JsonRejection>,
+) -> Response {
+    let Ok(Json(body)) = body else {
+        return validation_response("invalid permission reply", None);
+    };
+    let Some(service) = state.permission_approval() else {
+        return unavailable();
+    };
+    let result = service
+        .reply_permission(ReplyPermission {
+            request_id: path.request_id,
+            reply: body.reply.map(reply_choice),
+            message: body.message,
+        })
+        .await;
+    match result {
+        Ok(replied) => Json(replied).into_response(),
+        Err(error) => request_failed(error.http_status(), &error.to_string()),
+    }
+}
+
+/// 查询各配置来源里的权限规则。
+pub(crate) async fn list_rules(
+    State(state): State<ServerState>,
+    Query(query): Query<PermissionRulesListQuery>,
+) -> Response {
+    let Some(service) = state.rule_editor() else {
+        return unavailable();
+    };
+    let result = service
+        .list_permission_rules(ListPermissionRulesQuery {
+            behavior: query.behavior.map(listed_behavior),
+            directory: query.directory,
+            workspace: query.workspace,
+        })
+        .await;
+    match result {
+        Ok(rules) => match rule_items(&rules) {
+            Ok(rules) => Json(PermissionRulesListResponse { rules }).into_response(),
+            Err(_) => unavailable(),
+        },
+        Err(error) => request_failed(error.http_status(), &error.to_string()),
+    }
+}
+
+/// 向可编辑的配置来源追加一条规则，并让内存里的规则立即生效。
+pub(crate) async fn add_rule(
+    State(state): State<ServerState>,
+    body: Result<Json<PermissionRuleAddRequest>, JsonRejection>,
+) -> Response {
+    let Ok(Json(body)) = body else {
+        return validation_response("invalid permission rule", None);
+    };
+    let Some(service) = state.rule_editor() else {
+        return unavailable();
+    };
+    let result = service
+        .add_permission_rule(AddPermissionRuleRequest {
+            source: added_source(body.source),
+            behavior: rule_behavior(body.rule_behavior),
+            rule_value: PermissionRuleValue {
+                tool_name: body.rule_value.tool_name,
+                rule_content: body.rule_value.rule_content,
+            },
+            directory: body.directory,
+            workspace: body.workspace,
+        })
+        .await;
+    match result {
+        Ok(receipt) => match rule_item(&receipt.rule) {
+            Ok(rule) => Json(PermissionRuleAddResponse {
+                success: receipt.success,
+                rule,
+            })
+            .into_response(),
+            Err(_) => unavailable(),
+        },
+        Err(error) => request_failed(error.http_status(), &error.to_string()),
+    }
+}
+
+/// 按原始字符串从配置来源里删除一条规则。
+pub(crate) async fn delete_rule(
+    State(state): State<ServerState>,
+    body: Result<Json<PermissionRuleDeleteRequest>, JsonRejection>,
+) -> Response {
+    let Ok(Json(body)) = body else {
+        return validation_response("invalid permission rule", None);
+    };
+    let Some(service) = state.rule_editor() else {
+        return unavailable();
+    };
+    let result = service
+        .delete_permission_rule(DeletePermissionRuleRequest {
+            source: deleted_source(body.source),
+            behavior: deleted_behavior(body.rule_behavior),
+            raw_rule_string: body.raw_rule_string,
+            directory: body.directory,
+            workspace: body.workspace,
+        })
+        .await;
+    match result {
+        Ok(deleted) => Json(deleted).into_response(),
+        Err(error) => request_failed(error.http_status(), &error.to_string()),
+    }
+}
+
+// 插件的出参和 SDK 的类型字段相同，转换时经过 JSON，保证返回的内容符合 SDK 的定义。
+fn pending_requests(
+    pending: &[PendingPermission],
+) -> Result<Vec<PermissionRequest>, serde_json::Error> {
+    serde_json::from_value(serde_json::to_value(pending)?)
+}
+fn rule_items(
+    rules: &[codeagent_plugin_permission::contracts::permission_rules::PermissionRuleItem],
+) -> Result<Vec<PermissionRuleItem>, serde_json::Error> {
+    serde_json::from_value(serde_json::to_value(rules)?)
+}
+fn rule_item(
+    rule: &codeagent_plugin_permission::contracts::permission_rules::PermissionRuleItem,
+) -> Result<PermissionRuleItem, serde_json::Error> {
+    serde_json::from_value(serde_json::to_value(rule)?)
+}
+fn reply_choice(reply: PermissionReplyRequestReply) -> ReplyChoice {
+    match reply {
+        PermissionReplyRequestReply::Once => ReplyChoice::Once,
+        PermissionReplyRequestReply::Always => ReplyChoice::Always,
+        PermissionReplyRequestReply::Reject => ReplyChoice::Reject,
+    }
+}
+fn rule_behavior(behavior: PermissionRuleAddRequestRuleBehavior) -> RuleBehavior {
+    match behavior {
+        PermissionRuleAddRequestRuleBehavior::Allow => RuleBehavior::Allow,
+        PermissionRuleAddRequestRuleBehavior::Deny => RuleBehavior::Deny,
+        PermissionRuleAddRequestRuleBehavior::Ask => RuleBehavior::Ask,
+    }
+}
+fn deleted_behavior(behavior: PermissionRuleDeleteRequestRuleBehavior) -> RuleBehavior {
+    match behavior {
+        PermissionRuleDeleteRequestRuleBehavior::Allow => RuleBehavior::Allow,
+        PermissionRuleDeleteRequestRuleBehavior::Deny => RuleBehavior::Deny,
+        PermissionRuleDeleteRequestRuleBehavior::Ask => RuleBehavior::Ask,
+    }
+}
+fn listed_behavior(behavior: PermissionRulesListQueryBehavior) -> RuleBehavior {
+    match behavior {
+        PermissionRulesListQueryBehavior::Allow => RuleBehavior::Allow,
+        PermissionRulesListQueryBehavior::Deny => RuleBehavior::Deny,
+        PermissionRulesListQueryBehavior::Ask => RuleBehavior::Ask,
+    }
+}
+fn added_source(source: PermissionRuleAddRequestSource) -> PermissionRuleSource {
+    match source {
+        PermissionRuleAddRequestSource::UserSettings => PermissionRuleSource::UserSettings,
+        PermissionRuleAddRequestSource::AdditionalSettings => {
+            PermissionRuleSource::AdditionalSettings
+        }
+        PermissionRuleAddRequestSource::ProjectSettings => PermissionRuleSource::ProjectSettings,
+        PermissionRuleAddRequestSource::LocalSettings => PermissionRuleSource::LocalSettings,
+    }
+}
+fn deleted_source(source: PermissionRuleDeleteRequestSource) -> PermissionRuleSource {
+    match source {
+        PermissionRuleDeleteRequestSource::UserSettings => PermissionRuleSource::UserSettings,
+        PermissionRuleDeleteRequestSource::AdditionalSettings => {
+            PermissionRuleSource::AdditionalSettings
+        }
+        PermissionRuleDeleteRequestSource::ProjectSettings => PermissionRuleSource::ProjectSettings,
+        PermissionRuleDeleteRequestSource::LocalSettings => PermissionRuleSource::LocalSettings,
+    }
+}
+fn unavailable() -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(ErrorResponse::new(
+            "permission.unavailable",
+            "permission service is unavailable",
+            true,
+        )),
+    )
+        .into_response()
+}
+fn request_failed(status: u16, detail: &str) -> Response {
+    let status = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    let code = if status.is_client_error() {
+        "permission.invalid_request"
+    } else {
+        "permission.request_failed"
+    };
+    (
+        status,
+        Json(ErrorResponse::new(code, detail, status.is_server_error())),
+    )
+        .into_response()
+}

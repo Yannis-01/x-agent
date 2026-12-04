@@ -2,9 +2,11 @@
 
 use super::{
     LocalService, PersistenceService, ReasonCode, StatusFile, backup_scheduler, backup_status,
-    builtin_runtime::BuiltinRuntime, critical_services, edge_plugin, hot_profile, lock_data_dir,
-    maintenance_notice, operator_maintenance, plugin_admin_recovery, rate_limit, report_status,
-    runtime_plugins,
+    builtin_runtime::BuiltinRuntime,
+    critical_services, edge_plugin, hot_profile, lock_data_dir, maintenance_notice,
+    operator_maintenance,
+    platform_login::{PlatformLoginExtension, mount_platform_login, take_extension},
+    plugin_admin_recovery, rate_limit, report_status, runtime_plugins,
 };
 use crate::{
     ServerState,
@@ -24,36 +26,84 @@ use codeagent_plugin_configuration_and_feature_flags::{
 };
 use codeagent_plugin_extension_management::TrustedKeyRing;
 use codeagent_plugin_sdk_integration::sse_event_bus::{
-    EventBusOptions, SseEventBusConfig, SseEventBusPlugin,
+    ErasedMapping, EventBusOptions, EventMapping, Notification, NotificationScope,
+    SseEventBusConfig, SseEventBusPlugin,
 };
-use codeagent_plugin_session_management::storage::{
-    EventBacklogConfig, SqliteEventBacklog, SqliteStore, StorageError,
+use codeagent_plugin_session_management::storage::{SqliteStore, StorageError, set_fact_emitter};
+use configuration_and_feature_flags_contracts::{
+    config::PlatformLoginMode,
+    services::{SettingsProvider, feature_flags::FeatureFlagProvider},
 };
-use configuration_and_feature_flags_contracts::services::SettingsProvider;
 use cordis_rs::{FiberState, Service};
 use core_contracts::PluginId;
-use core_contracts::sse_event::EventService;
-use sdk_integration_contracts::services::sse_event::SseEventBusService;
-use std::{io, net::SocketAddr, path::Path, sync::Arc};
+use sdk_integration_contracts::services::sse_event::{SessionFactEvent, SseEventBusService};
+use std::{io, net::SocketAddr, path::Path, sync::Arc, time::Duration};
 
 mod storage;
 use storage::StartupStorage;
 
 #[derive(Default)]
+/// Feature-flag configuration supplied by a trusted product entry point.
+pub struct FeatureFlagStartup {
+    /// In-process provider. The default uses only Core's overrides and defaults.
+    pub provider: Option<Arc<dyn FeatureFlagProvider>>,
+    /// Explicit polling interval. Zero disables periodic polling.
+    pub refresh_interval: Option<Duration>,
+}
+
+pub(crate) type FeatureFlagStartupFactory = Box<dyn FnOnce() -> FeatureFlagStartup + Send>;
+
+#[derive(Default)]
 /// 可信启动器提供的扩展配置，YAML Profile 只配置已由代码接受的能力。
-pub(super) struct TrustedStartupPlugins {
+pub(crate) struct TrustedStartupPlugins {
     /// 可信宿主为进程内对话指定的模型，生命周期跟随本次 Cordis 挂载。
     pub(super) agent_model: Option<codeagent_plugin_agent_runtime::SharedModel>,
     pub(super) package_trust: Option<TrustedKeyRing>,
+    pub(super) feature_flags: Option<FeatureFlagStartupFactory>,
     pub(super) policy_rules: Vec<codeagent_plugin_security_checks::PolicyRule>,
     pub(super) write_telemetry: Option<WriteTelemetrySink>,
     pub(super) tool_telemetry: Option<ToolTelemetrySink>,
+}
+
+impl TrustedStartupPlugins {
+    pub(crate) fn for_cli(
+        package_trust: TrustedKeyRing,
+        feature_flags: Option<FeatureFlagStartupFactory>,
+    ) -> Self {
+        Self {
+            package_trust: Some(package_trust),
+            feature_flags,
+            ..Self::default()
+        }
+    }
 }
 
 struct StartupBackup {
     database_path: std::path::PathBuf,
     backup_directory: std::path::PathBuf,
     backup_profile: codeagent_plugin_configuration_and_feature_flags::Backup,
+}
+
+struct StartupLogin<'a> {
+    profile: &'a Profile,
+    extension: PlatformLoginExtension,
+}
+
+impl StartupLogin<'_> {
+    async fn mount(self, service: &mut LocalService) -> io::Result<()> {
+        let mount = mount_platform_login(
+            &service.runtime.context(),
+            &service.data_dir,
+            service.instance_lock.clone(),
+            &self.profile.security.platform_login,
+            Duration::from_secs(self.profile.runtime.health_probe_deadline_seconds),
+            self.extension,
+            None,
+        )
+        .await?;
+        service.platform_login = Some(mount);
+        Ok(())
+    }
 }
 
 impl LocalService {
@@ -74,6 +124,29 @@ impl LocalService {
 
     pub async fn open(data_dir: &Path, addr: SocketAddr, bearer: &str) -> io::Result<Self> {
         Self::open_with_profile(data_dir, addr, bearer, &Profile::default()).await
+    }
+
+    /// Start an embedded Core with a provider selected by its trusted host.
+    pub async fn open_with_feature_flag_provider(
+        data_dir: &Path,
+        addr: SocketAddr,
+        bearer: &str,
+        profile: &Profile,
+        feature_flags: FeatureFlagStartup,
+    ) -> io::Result<Self> {
+        Self::open_configured(
+            data_dir,
+            addr,
+            bearer,
+            profile,
+            TrustedStartupPlugins {
+                feature_flags: Some(Box::new(move || feature_flags)),
+                ..Default::default()
+            },
+            async |_: &mut Self| Ok(()),
+            |_| Ok(()),
+        )
+        .await
     }
 
     /// 用宿主提供的模型启动可写服务，调用方可通过 `agent_runtime()` 提交多轮对话。
@@ -204,7 +277,7 @@ impl LocalService {
         .await
     }
 
-    pub(super) async fn open_configured(
+    pub(crate) async fn open_configured(
         data_dir: &Path,
         addr: SocketAddr,
         bearer: &str,
@@ -213,6 +286,7 @@ impl LocalService {
         prepare_runtime: impl AsyncFnOnce(&mut Self) -> io::Result<()>,
         prepare_credentials: impl FnOnce(&Self) -> io::Result<()>,
     ) -> io::Result<Self> {
+        let login_extension = take_extension();
         Self::validate_startup_access(data_dir, addr, bearer, profile)?;
 
         let data_dir = std::path::absolute(data_dir)?;
@@ -302,7 +376,7 @@ impl LocalService {
             // SSE 事件总线与事件读取共用可信持久化；维护模式下保持可用，
             // 业务插件退役不影响事件流的汇聚与分发。
             let event_bus =
-                mount_sse_event_bus(&mut runtime, &store, &service_data_dir).await?;
+                mount_sse_event_bus(&mut runtime, &store).await?;
             let messages = runtime
                 .mount_service::<_, crate::session_messages::SessionMessageService>(
                     crate::session_messages::SessionMessagePlugin,
@@ -421,6 +495,7 @@ impl LocalService {
                         .map(hot_profile::StartupProfile::publication),
                     &service_data_dir,
                     deletion_fence.clone(),
+                    plugins.feature_flags.map_or_else(FeatureFlagStartup::default, |factory| factory()),
                 )
                 .await?;
                 // HTTP 调度器与进程内调用者共享同一个实例注册表和关停门禁。
@@ -469,6 +544,7 @@ impl LocalService {
                     data_dir: service_data_dir,
                     http,
                     instance_lock,
+                    platform_login: None,
                     runtime,
                     sdk_ready: false,
                     resident_sdk: false,
@@ -513,6 +589,10 @@ impl LocalService {
                             database_path,
                             backup_directory,
                             backup_profile,
+                        },
+                        StartupLogin {
+                            profile,
+                            extension: login_extension,
                         },
                     )
                     .await
@@ -560,6 +640,7 @@ impl LocalService {
             backup_directory,
             backup_profile,
         }: StartupBackup,
+        login: StartupLogin<'_>,
     ) -> io::Result<Self> {
         let mut service = self;
         let maintenance = service.maintenance;
@@ -583,6 +664,29 @@ impl LocalService {
         {
             service.abort_startup(ReasonCode::RuntimeUnavailable).await;
             return Err(error);
+        }
+        let login_required =
+            login.profile.security.platform_login.mode == PlatformLoginMode::Required;
+        let mut login = Some(login);
+        if login_required && !service.maintenance {
+            // Runtime preparation can force recovery-only startup. Only writable
+            // startup requires a provider, and the launcher publishes after it is ready.
+            let ready = async {
+                service
+                    .verify_startup_recovery(&backup_directory, recovered)
+                    .await?;
+                if !service.maintenance
+                    && let Some(login) = login.take()
+                {
+                    login.mount(&mut service).await?;
+                }
+                Ok(())
+            }
+            .await;
+            if let Err(error) = ready {
+                service.abort_startup(ReasonCode::RuntimeUnavailable).await;
+                return Err(error);
+            }
         }
         if let Err(error) = prepare_credentials(&service) {
             // 凭据失败仍持有实例锁，发布失败时保留上次成功启动时间。
@@ -618,6 +722,9 @@ impl LocalService {
                 ));
             }
             let retired = async {
+                if let Some(login) = service.platform_login.take() {
+                    login.close().await?;
+                }
                 runtime_plugins::retire(&mut service.runtime).await?;
                 critical_services::retire_execution_services(
                     &mut service.runtime,
@@ -635,6 +742,13 @@ impl LocalService {
                 service.abort_startup(ReasonCode::RuntimeUnavailable).await;
                 return Err(error);
             }
+        }
+        if !service.maintenance
+            && let Some(login) = login
+            && let Err(error) = login.mount(&mut service).await
+        {
+            service.abort_startup(ReasonCode::RuntimeUnavailable).await;
+            return Err(error);
         }
         if let Err(error) = service.activate_prepared_runtime(prepared_artifact).await {
             service.abort_startup(ReasonCode::RuntimeUnavailable).await;
@@ -795,25 +909,26 @@ impl LocalService {
     }
 }
 
-/// 装配持久化 SSE 总线；生产配置不允许关闭可靠恢复。
+/// 装配纯实时通知总线：声明会话事实映射并接线事实发射器。
 async fn mount_sse_event_bus(
     runtime: &mut BuiltinRuntime,
     store: &SqliteStore,
-    _data_dir: &Path,
 ) -> io::Result<Arc<SseEventBusService>> {
-    let config = event_backlog_config();
-    if !persistence_enabled() {
-        return Err(io::Error::other(
-            "SSE persistence is required for production recovery",
-        ));
-    }
-    let event_service: Arc<dyn EventService> =
-        Arc::new(SqliteEventBacklog::new(store.clone(), config));
+    // 会话事实发射器：存储事务提交成功后经 Cordis 上下文 emit 领域事件，
+    // 总线映射监听并翻译为通知；业务插件零 SSE 知识。
+    let context = runtime.context();
+    set_fact_emitter(Arc::new(move |fact| {
+        if let Err(error) =
+            context.emit::<SessionFactEvent>(SessionFactEvent { fact: fact.clone() })
+        {
+            tracing::warn!(target: "codeagent_sse_event_bus", %error, "session_fact_emit_failed");
+        }
+    }));
     runtime
         .mount_service::<_, SseEventBusService>(
             SseEventBusPlugin,
             SseEventBusConfig {
-                event_service,
+                mappings: vec![session_fact_mapping()],
                 options: EventBusOptions::default(),
                 source: Some(Arc::new(store.clone())),
             },
@@ -821,21 +936,35 @@ async fn mount_sse_event_bus(
         .await
 }
 
-/// 生产启动必须启用持久化；显式禁用会在装配阶段报错。
-fn persistence_enabled() -> bool {
-    std::env::var("SSE_PERSISTENCE_ENABLED")
-        .map(|value| !value.eq_ignore_ascii_case("false"))
-        .unwrap_or(true)
+/// 会话事实映射：事实词表 → 通知类型翻译，词汇治理收口在此。
+fn session_fact_mapping() -> ErasedMapping {
+    EventMapping::<SessionFactEvent>::new("session_fact", None, project_session_fact).into()
 }
 
-/// 写满三层防护参数，环境变量取值按详设范围收敛。
-fn event_backlog_config() -> EventBacklogConfig {
-    EventBacklogConfig {
-        ttl_ms: env_u64("SSE_BACKLOG_TTL_MS", 1_800_000, 60_000, 3_600_000),
-        max_entries: env_u64("SSE_BACKLOG_MAX_ENTRIES", 50_000, 10_000, 500_000),
-        max_db_bytes: env_u64("SSE_MAX_DB_BYTES", 67_108_864, 16_777_216, 536_870_912),
-        probe_interval_s: env_u64("SSE_DB_DEGRADE_PROBE_INTERVAL_S", 60, 30, 600),
+fn session_fact_event_type(fact: &str) -> &'static str {
+    match fact {
+        "ApprovalRequested" => "permission.asked",
+        "SessionArchived" => "session.archived",
+        "SessionRestored" => "session.restored",
+        "SessionCreated" => "session.created",
+        "SessionDeleted" => "session.deleted",
+        "TurnCompleted" => "task.completed",
+        "TurnFailed" | "TurnFailedAfterReconciliation" => "task.failed",
+        _ => "session.event",
     }
+}
+
+fn project_session_fact(event: &SessionFactEvent) -> Option<Notification> {
+    let fact = &event.fact;
+    Some(Notification {
+        event_type: session_fact_event_type(&fact.fact),
+        scope: NotificationScope::Session {
+            session_id: fact.session_id.clone(),
+            routing: fact.routing.clone(),
+        },
+        parent_session_id: fact.parent_session_id.clone(),
+        payload: fact.payload.clone(),
+    })
 }
 
 fn env_u64(name: &str, default: u64, min: u64, max: u64) -> u64 {

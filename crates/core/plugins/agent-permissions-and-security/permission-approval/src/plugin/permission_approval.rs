@@ -1,0 +1,326 @@
+//! Ask 插件装配入口：组装业务组件，并向 Cordis 声明服务、回调和定时维护。
+use crate::contracts::permission_approval::*;
+use crate::contracts::services::permission_approval::{
+    CordisGetPermissionApprovalHandler, PermissionApprovalService, provide_effect,
+};
+use crate::permission_approval::{
+    ApprovalConfig, MemoryStoreFactory, PermissionApproval,
+    effects::{self, MakeSignal},
+    process_permission_approval::{PrepareEffect, PreparedEffect},
+};
+use cordis_plugin_sdk::{
+    CallbackError, Context, DispatchMode, Event, EventRouting, GenerationCancellation, InjectSpec,
+    Listener, ListenerOptions, Plugin, PluginRunContext,
+};
+use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
+use tool_execution_contracts::services::tool_runtime::{ToolAskEvent, ToolAskRequest};
+
+// 私有内部事件：处理已接受的 Always 效果，不是外部创建 Ask 的入口。
+// 外部创建/回复请求使用下方发布的 PermissionApprovalService。
+struct ProcessEffect;
+impl Event for ProcessEffect {
+    const NAME: &'static str = "codeagent.approval.process_effect";
+    type Args = String;
+    type Output = ();
+}
+// 发布一条对外权限通知事件；没有监听者时不做任何事。
+fn emit<E: cordis_plugin_sdk::Event<Args = T, Output = ()>, T: Clone>(
+    context: &Context,
+    payload: T,
+) {
+    if let Ok(dispatch) =
+        context.dispatch::<E>(EventRouting::Broadcast, payload, DispatchMode::Emit)
+    {
+        let _ = dispatch.emit_contained(|_| {});
+    }
+}
+struct CordisSink(Context);
+impl ApprovalEventSink for CordisSink {
+    fn publish(&self, event: ApprovalEvent) {
+        // 审批状态事实在这里转换成对外的 permission.* 事件并发出。
+        use crate::permission_approval::PermissionEvent;
+        use codeagent_plugin_permission::contracts::services::permission::events::{
+            PermissionAsked, PermissionReplied, PermissionTimeout,
+        };
+        for permission_event in
+            crate::permission_approval::publish_permission_events::permission_events_for(&event)
+        {
+            match permission_event {
+                PermissionEvent::Asked(properties) => {
+                    emit::<PermissionAsked, _>(&self.0, *properties)
+                }
+                PermissionEvent::Replied(properties) => {
+                    emit::<PermissionReplied, _>(&self.0, properties)
+                }
+                PermissionEvent::Timeout(properties) => {
+                    emit::<PermissionTimeout, _>(&self.0, properties)
+                }
+            }
+        }
+    }
+}
+struct Cancellation(GenerationCancellation);
+impl EffectCancellation for Cancellation {
+    fn is_cancelled(&self) -> bool {
+        self.0.is_cancelled()
+    }
+    fn cancelled(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(self.0.cancelled())
+    }
+}
+struct DeadlineSignal {
+    base: GenerationCancellation,
+    clock: Arc<dyn ApprovalClock>,
+    deadline: u64,
+}
+impl EffectCancellation for DeadlineSignal {
+    fn is_cancelled(&self) -> bool {
+        self.base.is_cancelled() || self.clock.monotonic_ms() >= self.deadline
+    }
+    fn cancelled(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(async move {
+            loop {
+                if self.is_cancelled() {
+                    return;
+                }
+                let remaining = self
+                    .deadline
+                    .saturating_sub(self.clock.monotonic_ms())
+                    .min(100);
+                tokio::select! {
+                    _=self.base.cancelled()=>return,
+                    _=tokio::time::sleep(Duration::from_millis(remaining.max(1)))=>{}
+                }
+            }
+        })
+    }
+}
+
+/// 可独立挂载的审批插件，默认使用内存存储。
+pub struct PermissionApprovalPlugin;
+impl Plugin for PermissionApprovalPlugin {
+    type Config = ApprovalConfig;
+    type Input = ApprovalConfig;
+    type PrepareError = ApprovalError;
+    type ApplyError = std::io::Error;
+    fn name(&self) -> &str {
+        "codeagent.approval"
+    }
+    fn prepare(&self, config: Self::Config) -> Result<Self::Input, Self::PrepareError> {
+        config.limits.validate()?;
+        if config.tick_interval.is_zero() {
+            return Err(ApprovalError::InvalidRequest(
+                "maintenance interval must be positive".into(),
+            ));
+        }
+        Ok(config)
+    }
+    /// 配置模块是可选依赖：挂载了就从它读取审批超时，没挂载就永不超时。
+    /// 权限插件的会话权限服务和规则编辑服务也是可选依赖：声明后，插件启动时它们如果已挂载就一定能取到，
+    /// “始终允许”的两种授权处理器依赖这两个服务。
+    fn inject(&self, _: &Self::Input) -> InjectSpec {
+        use configuration_and_feature_flags_contracts::services::{
+            ConfigSchemaRegistry, SettingsProvider, SettingsWriter,
+        };
+        InjectSpec::none()
+            .optional::<SettingsProvider>()
+            .optional::<ConfigSchemaRegistry>()
+            .optional::<SettingsWriter>()
+            .optional::<model_access_contracts::services::ModelProviderService>()
+            .optional::<codeagent_plugin_permission::contracts::services::permission::SessionPermissionModeService>()
+            .optional::<codeagent_plugin_permission::contracts::services::permission_rules::EditPermissionRulesService>()
+    }
+    async fn apply(
+        &self,
+        ctx: PluginRunContext,
+        config: &Self::Input,
+    ) -> Result<(), Self::ApplyError> {
+        // 1. 选择可替换存储和状态通知出口，默认使用内存及 Cordis 事件。
+        // 配置模块已挂载时，通过它读取审批超时配置。
+        let mut config = config.clone();
+        if let Ok(registry) = ctx
+            .service_snapshot::<configuration_and_feature_flags_contracts::services::ConfigSchemaRegistry>()
+        {
+            // 登记审批模块用到的配置项；没登记的配置项不会出现在读取结果里。
+            // TODO(配置插件接入)：登记失败目前没有日志出口，先忽略错误。
+            let _ = registry.register_fields(
+                codeagent_plugin_permission::permission_evaluate::read_permission_settings::permission_field_registration(),
+            );
+        }
+        if config.settings_reader.is_none()
+            && let Ok(provider) = ctx
+                .service_snapshot::<configuration_and_feature_flags_contracts::services::SettingsProvider>()
+        {
+            config.settings_reader = Some(Arc::new(
+                codeagent_plugin_permission::permission_evaluate::read_permission_settings::SettingsPermissionReader::new(
+                    (*provider).clone(),
+                ),
+            ));
+        }
+        let config = &config;
+        // 默认超时未单独设置时，从配置里读取 permissionWaitTimeoutMs；配置里也没有则永不超时。
+        // TODO(配置插件接入)：配置变更事件接入后，在收到事件时更新超时设置。
+        let mut limits = config.limits.clone();
+        if limits.default_timeout.is_none()
+            && let Some(reader) = &config.settings_reader
+            && let Ok(settings) = reader.read_permission_settings(None).await
+            && let Some(timeout) = settings.permission_wait_timeout
+        {
+            limits.default_timeout = Some(timeout);
+        }
+        let config = &ApprovalConfig {
+            limits,
+            ..config.clone()
+        };
+        let factory = config.store_factory.clone().unwrap_or_else(|| {
+            Arc::new(MemoryStoreFactory::new(
+                config.limits.clone(),
+                config.clock.clone(),
+            ))
+        });
+        let store = factory.open().await.map_err(std::io::Error::other)?;
+        let events = config
+            .events
+            .clone()
+            .unwrap_or_else(|| Arc::new(CordisSink(ctx.context().clone())));
+        let context = ctx.context().clone();
+        let prepare: PrepareEffect = Arc::new(move |id| {
+            let dispatch = context
+                .dispatch::<ProcessEffect>(EventRouting::Broadcast, id, DispatchMode::Emit)
+                .map_err(|_| ApprovalError::Unavailable)?;
+            if dispatch.is_empty() {
+                return Err(ApprovalError::Unavailable);
+            }
+            Ok(Box::new(move || {
+                dispatch
+                    .emit_contained(|_| {})
+                    .map_err(|_| ApprovalError::Unavailable)
+            }) as PreparedEffect)
+        });
+        // 2. 把存储、效果目录、时钟等组合成业务协调器。
+        let permission_approval = Arc::new(PermissionApproval::new(
+            config,
+            store,
+            Arc::new(CordisGetPermissionApprovalHandler(ctx.context().clone())),
+            events,
+            prepare,
+            Arc::new(Cancellation(ctx.cancellation())),
+        ));
+        let current = permission_approval.clone();
+        let cancellation = ctx.cancellation();
+        let clock = permission_approval.clock.clone();
+        let signal: MakeSignal = Arc::new(move |deadline| {
+            Arc::new(DeadlineSignal {
+                base: cancellation.clone(),
+                clock: clock.clone(),
+                deadline,
+            })
+        });
+        // 3. 声明长期效果的业务回调；调用和异步任务生命周期由 Cordis 管理。
+        ctx.on::<ProcessEffect>(
+            Listener::observer(move |_, id| {
+                let (current, signal) = (current.clone(), signal.clone());
+                async move {
+                    effects::process(&current, id, signal)
+                        .await
+                        .map_err(CallbackError::with_source)
+                }
+            })
+            .options(ListenerOptions::global()),
+        )
+        .map_err(std::io::Error::other)?;
+        // 4. 定时处理到期、回收和未开始的效果，不自建后台任务管理器。
+        let maintenance = permission_approval.clone();
+        // 新版 Cordis 的 Timer 需要额外的 feature，插件统一用受管任务配合 tokio 的定时器。
+        let tick = config.tick_interval;
+        ctx.spawn_task(async move {
+            let mut ticker = tokio::time::interval(tick);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                ticker.tick().await;
+                let _ = maintenance.maintenance().await;
+            }
+        })
+        .map_err(std::io::Error::other)?;
+        // 5. 发布公开服务：create_permission_ask / reply / wait_permission_approval 等从这里进入。
+        ctx.provide(Arc::new(PermissionApprovalService::new(
+            permission_approval.clone(),
+        )))
+        .map_err(std::io::Error::other)?;
+        // 审批风险解释：模型服务已挂载时提供，是否启用由配置项 permissionExplainerEnabled 决定。
+        if ctx
+            .service_snapshot::<model_access_contracts::services::ModelProviderService>()
+            .is_ok()
+            && let Some(settings) = config.settings_reader.clone()
+        {
+            let context = ctx.context().clone();
+            let completion = codeagent_plugin_permission::permission_evaluate::complete_model_text::share(
+                codeagent_plugin_permission::permission_evaluate::complete_model_text::ModelServiceTextCompletion::new(
+                    context.clone(),
+                ),
+            );
+            ctx.provide(Arc::new(
+                crate::contracts::services::permission_approval::ExplainPermissionService::new(
+                    Arc::new(crate::permission_approval::explain_permission::ModelPermissionExplainer::new(
+                        context, completion,
+                    ).with_settings(settings)),
+                ),
+            ))
+            .map_err(std::io::Error::other)?;
+        }
+        // 6. 注册“始终允许”的两种授权处理器；切换模式需要会话权限服务，写入规则需要规则编辑服务。
+        if config.register_builtin_effects {
+            if let Ok(sessions) =
+                ctx.context()
+                    .get::<codeagent_plugin_permission::contracts::services::permission::SessionPermissionModeService>()
+            {
+                provide_effect(
+                    &ctx,
+                    Arc::new(
+                        crate::permission_approval_effects::SessionModeGrantEffect::new(sessions),
+                    ) as Arc<dyn ApprovalEffectHandler>,
+                )
+                .map_err(std::io::Error::other)?;
+            }
+            provide_effect(
+                &ctx,
+                Arc::new(
+                    crate::permission_approval_effects::SettingsRuleGrantEffect::new(
+                        ctx.service_snapshot::<codeagent_plugin_permission::contracts::services::permission_rules::EditPermissionRulesService>()
+                            .is_ok()
+                            .then(|| ctx.context().clone()),
+                    ),
+                ) as Arc<dyn ApprovalEffectHandler>,
+            )
+            .map_err(std::io::Error::other)?;
+        }
+        // 监听工具运行时的 tool.execute.ask：权限判断要求询问用户时，工具运行时发起这个事件，
+        // 这里创建审批请求并等待用户回复，再把结果告诉工具运行时。
+        let handler = Arc::new(crate::permission_approval::HandleToolExecuteAsk::new(
+            permission_approval.clone(),
+        ));
+        ctx.on::<ToolAskEvent>(
+            Listener::around(move |_, request: ToolAskRequest, _| {
+                let handler = handler.clone();
+                Box::pin(async move {
+                    Ok(
+                        crate::permission_approval::handle_tool_execute_ask::handle_tool_ask(
+                            &handler, &request,
+                        )
+                        .await,
+                    )
+                })
+            })
+            .options(ListenerOptions::global()),
+        )
+        .map_err(std::io::Error::other)?;
+        // 7. 关闭时只处理业务状态：取消 Pending 并唤醒等待者。
+        // 服务撤回、在途回调和资源清理由 Cordis 负责。
+        ctx.defer("cancel-pending-approval-business", move || {
+            let permission_approval = permission_approval.clone();
+            async move { permission_approval.close().await.map(|_| ()) }
+        })
+        .map_err(std::io::Error::other)?;
+        Ok(())
+    }
+}

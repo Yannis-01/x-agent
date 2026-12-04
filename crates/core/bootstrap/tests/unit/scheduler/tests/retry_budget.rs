@@ -120,16 +120,6 @@ impl KernelModelProvider for BilledModel {
 
     async fn complete(
         &self,
-        request: KernelModelRequest<'_>,
-        context: CallContext,
-    ) -> Result<ModelReply, ErrorCategory> {
-        self.complete_measured(request, context)
-            .await
-            .map_err(|failure| failure.category)
-    }
-
-    async fn complete_measured(
-        &self,
         _request: KernelModelRequest<'_>,
         _context: CallContext,
     ) -> Result<ModelReply, ModelFailure> {
@@ -139,10 +129,9 @@ impl KernelModelProvider for BilledModel {
             ..ModelUsage::default()
         };
         if self.reject {
-            return Err(ModelFailure {
-                category: ErrorCategory::ResourceExhausted,
-                usage: Some(usage),
-            });
+            return Err(
+                ModelFailure::from(ErrorCategory::ResourceExhausted).with_usage(Some(usage))
+            );
         }
         Ok(ModelReply {
             action: ModelAction::Final("charged".into()),
@@ -160,7 +149,7 @@ impl KernelModelProvider for RetryModel {
         &self,
         request: KernelModelRequest<'_>,
         call: CallContext,
-    ) -> Result<ModelReply, ErrorCategory> {
+    ) -> Result<ModelReply, core_contracts::ModelFailure> {
         self.provider.complete(request, call).await
     }
 }
@@ -400,7 +389,7 @@ impl KernelModelProvider for CapacityProbe {
         &self,
         request: KernelModelRequest<'_>,
         _context: CallContext,
-    ) -> Result<ModelReply, ErrorCategory> {
+    ) -> Result<ModelReply, core_contracts::ModelFailure> {
         self.0.lock().unwrap().push(request.remaining_tokens);
         Ok(ModelReply {
             action: ModelAction::Final("retried".into()),

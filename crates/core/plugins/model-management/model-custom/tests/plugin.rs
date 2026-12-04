@@ -1,13 +1,17 @@
 use codeagent_plugin_model_custom::{
     CustomModelConfig, CustomModelPlugin, CustomModels, Factory, ProviderRegistration,
 };
-use cordis_plugin_sdk::{Context, FiberState, PreparedPlugin, Runtime, Service};
+use cordis_plugin_sdk::{
+    Context, FiberState, PreparedPlugin, Runtime, Service, ServiceVisibility,
+    sdk::PropertyContextExt,
+};
 use core_contracts::ModelRef;
 use core_contracts::{
     CallContext, ErrorCategory, KernelModelRequest, ModelAction, ModelAdapter,
     ModelAdapterIdentity, ModelChunk, ModelChunkStream, ModelProviderInfo, ModelReply,
     TextProviderIdentity,
 };
+use futures_util::StreamExt;
 use model_access_contracts::services::LlmRuntime;
 use std::{
     env, io,
@@ -80,15 +84,19 @@ async fn verify_lifecycle() {
     let pending = custom.state();
     assert_eq!(pending.state, FiberState::Pending);
     assert_eq!(pending.missing_dependencies, [LlmRuntime::NAME]);
-    assert!(context.lookup_service::<CustomModels>().is_err());
+    assert!(context.get::<CustomModels>().is_err());
 
     let owner = codeagent_plugin_cac_llm::Factory
         .activate(&context, default.clone())
         .await
         .unwrap();
     assert_eq!(custom.ready().await.unwrap().state, FiberState::Active);
-    assert!(context.lookup_service::<CustomModels>().is_ok());
-    let models = context.lookup_service::<LlmRuntime>().unwrap();
+    assert!(context.get::<CustomModels>().is_ok());
+    let models = context
+        .reflect()
+        .get::<LlmRuntime>(ServiceVisibility::Published)
+        .unwrap()
+        .unwrap();
     assert_eq!(models.default_model(), &default);
     let [provider]: [ModelProviderInfo; 1] = models.providers().try_into().unwrap();
     assert_eq!(provider.id, "volcano");
@@ -106,27 +114,30 @@ async fn verify_lifecycle() {
         "owner".into(),
     );
     for model in [&default, &glm] {
-        let reply = models
-            .prepare_call(model)
+        let mut prepared = models.bind_model(model).unwrap();
+        let chunks: Vec<_> = prepared
+            .dispatch_chunks(request(), call.clone())
             .unwrap()
-            .complete(request(), call.clone())
-            .await
-            .unwrap();
-        assert!(matches!(reply.action, ModelAction::Final(text) if text == model.model_id));
+            .collect()
+            .await;
+        assert!(matches!(
+            chunks.as_slice(),
+            [
+                ModelChunk::TextDelta { text, .. },
+                ModelChunk::Finish(Ok(reply)),
+            ] if text == &model.model_id
+                && matches!(&reply.action, ModelAction::Final(text) if text == &model.model_id)
+        ));
     }
 
-    let mut prepared = models.prepare_call(&glm).unwrap();
+    let mut prepared = models.bind_model(&glm).unwrap();
     assert!(custom.dispose().await.unwrap().cleanup_failures.is_empty());
     assert!(models.providers().is_empty());
-    assert!(context.lookup_service::<CustomModels>().is_err());
-    assert_eq!(
-        prepared
-            .complete(request(), call)
-            .await
-            .unwrap_err()
-            .category,
-        ErrorCategory::Unavailable,
-    );
+    assert!(context.get::<CustomModels>().is_err());
+    assert!(matches!(
+        prepared.dispatch_chunks(request(), call),
+        Err(ErrorCategory::Unavailable)
+    ));
 
     verify_registration_conflict(&context, &models, glm).await;
     owner.dispose().await.unwrap();
@@ -168,7 +179,7 @@ async fn verify_registration_conflict(context: &Context, models: &LlmRuntime, gl
         failure.cause,
     );
     assert_eq!(models.providers(), [occupied]);
-    assert!(context.lookup_service::<CustomModels>().is_err());
+    assert!(context.get::<CustomModels>().is_err());
     failed.dispose().await.unwrap();
     drop(reservation);
     assert!(models.providers().is_empty());

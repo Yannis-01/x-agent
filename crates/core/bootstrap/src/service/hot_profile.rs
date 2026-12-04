@@ -8,10 +8,12 @@ use codeagent_plugin_session_management::storage::{
     ProfileSnapshotCommit, ProfileSnapshotOperation, ProfileSnapshotWrite, SqliteStore,
     StorageError, StoredProfileSnapshot,
 };
+use configuration_and_feature_flags_contracts::config::PlatformLoginProfile;
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
-    io,
+    fs, io,
+    path::Path,
     sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime},
 };
@@ -27,6 +29,44 @@ mod tests;
 const LAUNCHER: &str = "local-user";
 const MAX_CONFIRMATIONS: usize = 64;
 const CONFIRMATION_TTL: Duration = Duration::from_secs(60);
+
+/// Resolve the effective login policy and probe deadline under the instance lock.
+pub(crate) fn resolve_platform_login_policy(
+    data_dir: &Path,
+    explicit_yaml: Option<&str>,
+) -> io::Result<(PlatformLoginProfile, Duration)> {
+    let active = read_active_login_profile(data_dir)?;
+    codeagent_plugin_configuration_and_feature_flags::resolve_platform_login_policy(
+        active,
+        explicit_yaml,
+    )
+    .map_err(io::Error::other)
+}
+
+fn read_active_login_profile(data_dir: &Path) -> io::Result<Option<Profile>> {
+    let db_dir = data_dir.join("db");
+    match super::backup_catalog::plain_directory(&db_dir) {
+        Ok(true) => {}
+        Ok(false) => {
+            return Err(io::Error::other(
+                "platform login profile database directory is invalid",
+            ));
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    }
+    let database = db_dir.join("codeagent.sqlite");
+    match fs::symlink_metadata(&database) {
+        Ok(metadata) => super::backup_catalog::require_regular(&metadata)?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    }
+    SqliteStore::read_existing_active_profile(&database)
+        .map_err(io::Error::other)?
+        .as_ref()
+        .map(|snapshot| decode(snapshot).map(|value| value.profile))
+        .transpose()
+}
 
 #[derive(Clone)]
 pub(super) struct HotProfile {

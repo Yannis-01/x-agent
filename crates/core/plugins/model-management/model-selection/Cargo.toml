@@ -40,5 +40,5 @@
 [ "dependencies"."model-access-contracts" ]
 "workspace" = true
 
-[ "dev-dependencies"."session-management-contracts" ]
+[ "dev-dependencies"."context-management-contracts" ]
 "workspace" = true

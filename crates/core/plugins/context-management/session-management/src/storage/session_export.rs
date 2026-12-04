@@ -4,10 +4,10 @@ use crate::storage::{
     StorageError, StorageResult, attachment_gc::is_canonical_reference,
     session_deletion::load_for_export,
 };
-use rusqlite::{OptionalExtension, Transaction, params};
-pub use session_management_contracts::{
+pub use context_management_contracts::{
     ExportAttachment, SessionExportAudit, SessionExportSnapshot,
 };
+use rusqlite::{OptionalExtension, Transaction, params};
 use sha2::{Digest, Sha256};
 
 mod projection;

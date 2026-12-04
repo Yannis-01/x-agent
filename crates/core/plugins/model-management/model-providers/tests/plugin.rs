@@ -3,7 +3,7 @@
 use codeagent_plugin_model_providers::{
     LoopbackModelPlugin, LoopbackModelProvider, LoopbackModelService,
 };
-use cordis_plugin_sdk::{PreparedPlugin, Runtime};
+use cordis_plugin_sdk::{PreparedPlugin, Runtime, ServiceVisibility, sdk::PropertyContextExt};
 use core_contracts::{CallContext, ErrorCategory};
 use core_contracts::{KernelMessage, KernelModelProvider, KernelModelRequest, TextOperation};
 use std::{
@@ -31,7 +31,11 @@ async fn online_provider_and_probe_snapshots_reject_network_access_after_retirem
         .spawn(PreparedPlugin::prepare(LoopbackModelPlugin, provider).unwrap())
         .await
         .unwrap();
-    let service = context.lookup_service::<LoopbackModelService>().unwrap();
+    let service = context
+        .reflect()
+        .get::<LoopbackModelService>(ServiceVisibility::Published)
+        .unwrap()
+        .unwrap();
     let snapshot = service
         .as_ref()
         .clone()
@@ -48,7 +52,7 @@ async fn online_provider_and_probe_snapshots_reject_network_access_after_retirem
     assert!(snapshot.is_active());
 
     fiber.dispose().await.unwrap();
-    assert!(context.lookup_service::<LoopbackModelService>().is_err());
+    assert!(context.get::<LoopbackModelService>().is_err());
     assert!(!snapshot.is_active());
     let messages = [KernelMessage::User("请求".into())];
     let request = || KernelModelRequest {
@@ -68,14 +72,10 @@ async fn online_provider_and_probe_snapshots_reject_network_access_after_retirem
     );
     assert_eq!(
         snapshot
-            .complete_measured(request(), call.clone())
+            .complete(request(), call)
             .await
             .unwrap_err()
             .category,
-        ErrorCategory::Unavailable
-    );
-    assert_eq!(
-        snapshot.complete(request(), call).await.unwrap_err(),
         ErrorCategory::Unavailable
     );
     assert_eq!(

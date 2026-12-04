@@ -1,17 +1,19 @@
 //! 从真实插件挂载路径验证原生流和兼容事件的顺序与一致性。
 
 use codeagent_plugin_cac_llm::CacLlmPlugin;
-use cordis_plugin_sdk::{FiberHandle, PreparedPlugin, Runtime};
+use cordis_plugin_sdk::{FiberHandle, PreparedPlugin, Runtime, ServiceRef};
 use core_contracts::ModelRef;
 use core_contracts::{
-    CallContext, CallMetadata, ErrorCategory, KernelModelRequest, LegacyModelEvent,
-    LegacyModelEventSink, ModelAction, ModelAdapter, ModelAdapterIdentity, ModelChunk,
-    ModelChunkStream, ModelContentBlock, ModelFailure, ModelProviderInfo, ModelReply,
-    ModelStreamHeader, ModelUsage, TextOperation, TextProviderIdentity, TextToolCall,
-    TransientUpdate,
+    CallContext, CallMetadata, ErrorCategory, KernelModelProvider, KernelModelRequest,
+    LegacyModelEvent, LegacyModelEventSink, ModelAction, ModelAdapter, ModelAdapterIdentity,
+    ModelChunk, ModelChunkStream, ModelContentBlock, ModelFailure, ModelFailureDetail,
+    ModelProviderInfo, ModelReply, ModelStreamHeader, ModelUsage, TextOperation,
+    TextProviderIdentity, TextToolCall, TransientUpdate,
 };
 use futures_util::{StreamExt, stream};
-use model_access_contracts::services::{AdapterHandle, LlmRuntime};
+use model_access_contracts::services::{
+    AdapterHandle, BoundModelRoute, LlmRuntime, ModelProviderService,
+};
 use serde_json::{Value, json};
 use std::{
     future::Future,
@@ -38,6 +40,8 @@ enum Response {
     Terminal,
     Tool,
     Interrupted,
+    InterruptedBeforeContent,
+    Empty,
 }
 
 struct Fixture {
@@ -112,6 +116,28 @@ impl ModelAdapter for Fixture {
                 chunks.push(ModelChunk::Finish(Err(ErrorCategory::Unavailable.into())));
                 return Box::pin(stream::iter(chunks));
             }
+            Response::InterruptedBeforeContent | Response::Empty => {
+                chunks.extend([
+                    text_delta(""),
+                    ModelChunk::BlockCompleted {
+                        block_index: 0,
+                        block: ModelContentBlock::Text {
+                            text: String::new(),
+                        },
+                        validated_usage: None,
+                    },
+                ]);
+                let result = match self.response {
+                    Response::Empty => Ok(ModelReply {
+                        action: ModelAction::Final(String::new()),
+                        usage: USAGE,
+                    }),
+                    _ => Err(ModelFailure::from_detail(ModelFailureDetail::Truncated)
+                        .with_usage(Some(USAGE))),
+                };
+                chunks.push(ModelChunk::Finish(result));
+                return Box::pin(stream::iter(chunks));
+            }
         };
         chunks.extend([
             ModelChunk::BlockCompleted {
@@ -139,9 +165,25 @@ struct Mounted {
     _runtime: Runtime,
     _fiber: FiberHandle,
     _registration: AdapterHandle,
-    models: Arc<LlmRuntime>,
+    models: ServiceRef<LlmRuntime>,
     model: ModelRef,
     calls: Arc<AtomicUsize>,
+}
+
+impl Mounted {
+    fn bind_model(&self) -> BoundModelRoute {
+        self.models
+            .call(|runtime, _| runtime.bind_model(&self.model))
+            .unwrap()
+            .unwrap()
+    }
+
+    fn provider(&self) -> ModelProviderService {
+        self.models
+            .call(|runtime, _| runtime.resolve(&self.model))
+            .unwrap()
+            .unwrap()
+    }
 }
 
 async fn mount(response: Response) -> Mounted {
@@ -155,22 +197,25 @@ async fn mount(response: Response) -> Mounted {
         .spawn(PreparedPlugin::prepare(CacLlmPlugin, model.clone()).unwrap())
         .await
         .unwrap();
-    let models = context.lookup_service::<LlmRuntime>().unwrap();
+    let models = context.get::<LlmRuntime>().unwrap();
     let calls = Arc::new(AtomicUsize::new(0));
     let adapter: Arc<dyn ModelAdapter> = Arc::new(Fixture {
         response,
         calls: calls.clone(),
     });
     let registration = models
-        .register_adapter(
-            ModelProviderInfo {
-                id: model.provider_id.clone(),
-                name: "Fixture".into(),
-                models: vec![model.model_id.clone()],
-                default_model: model.model_id.clone(),
-            },
-            [(model.model_id.clone(), adapter)].into(),
-        )
+        .call(|runtime, _| {
+            runtime.register_adapter(
+                ModelProviderInfo {
+                    id: model.provider_id.clone(),
+                    name: "Fixture".into(),
+                    models: vec![model.model_id.clone()],
+                    default_model: model.model_id.clone(),
+                },
+                [(model.model_id.clone(), adapter)].into(),
+            )
+        })
+        .unwrap()
         .unwrap();
     Mounted {
         _runtime: runtime,
@@ -238,9 +283,9 @@ fn context(sink: Option<Arc<dyn LegacyModelEventSink>>) -> CallContext {
 async fn text_stream_projects_one_assistant_before_its_stop() {
     let mounted = mount(Response::Text).await;
     let sink = Arc::new(RecordingSink::default());
-    let mut prepared = mounted.models.prepare_call(&mounted.model).unwrap();
+    let mut prepared = mounted.bind_model();
     let chunks: Vec<_> = prepared
-        .stream(request(), context(Some(sink.clone())))
+        .dispatch_chunks(request(), context(Some(sink.clone())))
         .unwrap()
         .collect()
         .await;
@@ -273,6 +318,14 @@ async fn text_stream_projects_one_assistant_before_its_stop() {
     assert_eq!(mounted.calls.load(Ordering::Relaxed), 1);
 
     let batches = sink.0.lock().unwrap();
+    assert_eq!(
+        batches[0].iter().map(event_type).collect::<Vec<_>>(),
+        [
+            "message_start",
+            "content_block_start",
+            "content_block_delta"
+        ]
+    );
     let events: Vec<_> = batches.iter().flatten().collect();
     assert_eq!(
         events
@@ -333,13 +386,7 @@ async fn complete_keeps_one_preview_for_each_delta_with_or_without_projection() 
                 recorded.lock().unwrap().push(text.to_owned());
             }
         });
-        let reply = mounted
-            .models
-            .prepare_call(&mounted.model)
-            .unwrap()
-            .complete(request(), call)
-            .await
-            .unwrap();
+        let reply = mounted.provider().complete(request(), call).await.unwrap();
         assert_eq!(reply.usage, USAGE);
         assert!(matches!(reply.action, ModelAction::Final(text) if text == "391"));
         assert_eq!(*tokens.lock().unwrap(), ["3", "91"]);
@@ -362,9 +409,7 @@ async fn interrupted_stream_cannot_project_a_successful_stop() {
     let mounted = mount(Response::Interrupted).await;
     let sink = Arc::new(RecordingSink::default());
     let failure = mounted
-        .models
-        .prepare_call(&mounted.model)
-        .unwrap()
+        .provider()
         .complete(request(), context(Some(sink.clone())))
         .await
         .unwrap_err();
@@ -376,9 +421,110 @@ async fn interrupted_stream_cannot_project_a_successful_stop() {
         [
             "message_start",
             "content_block_start",
-            "content_block_delta"
+            "content_block_delta",
+            "assistant",
         ]
     );
+    assert!(matches!(
+        &batches[1][0],
+        LegacyModelEvent::Assistant { error: Some(code), .. } if code == "unavailable"
+    ));
+}
+
+#[tokio::test]
+async fn interruption_before_content_only_projects_the_terminal_error() {
+    let mounted = mount(Response::InterruptedBeforeContent).await;
+    let sink = Arc::new(RecordingSink::default());
+    let mut prepared = mounted.bind_model();
+    let mut chunks = prepared
+        .dispatch_chunks(request(), context(Some(sink.clone())))
+        .unwrap();
+    assert!(matches!(
+        chunks.next().await,
+        Some(ModelChunk::BlockStart(_))
+    ));
+    assert!(matches!(
+        chunks.next().await,
+        Some(ModelChunk::TextDelta { .. })
+    ));
+    assert!(matches!(
+        chunks.next().await,
+        Some(ModelChunk::BlockCompleted { .. })
+    ));
+    assert!(sink.0.lock().unwrap().is_empty());
+    let Some(ModelChunk::Finish(Err(failure))) = chunks.next().await else {
+        panic!("expected terminal failure");
+    };
+    assert!(chunks.next().await.is_none());
+    assert_eq!(failure.public_code(), "truncated");
+    assert_eq!(failure.usage, Some(USAGE));
+    let batches = sink.0.lock().unwrap();
+    let [batch] = batches.as_slice() else {
+        panic!("expected one terminal batch");
+    };
+    let [
+        LegacyModelEvent::Assistant {
+            message,
+            error: Some(code),
+        },
+    ] = batch.as_slice()
+    else {
+        panic!("expected one legacy error without a message_start");
+    };
+    assert_eq!(code, "truncated");
+    assert_eq!(message["id"], "upstream-message");
+    assert_eq!(message["content"], json!([]));
+}
+
+#[tokio::test]
+async fn empty_success_flushes_one_terminal_batch_without_an_assistant_block() {
+    let mounted = mount(Response::Empty).await;
+    let sink = Arc::new(RecordingSink::default());
+    let reply = mounted
+        .provider()
+        .complete(request(), context(Some(sink.clone())))
+        .await
+        .unwrap();
+    assert_eq!(reply.usage, USAGE);
+    let batches = sink.0.lock().unwrap();
+    let [batch] = batches.as_slice() else {
+        panic!("expected one terminal batch");
+    };
+    assert_eq!(
+        batch.iter().map(event_type).collect::<Vec<_>>(),
+        [
+            "message_start",
+            "content_block_start",
+            "content_block_stop",
+            "message_delta",
+            "message_stop"
+        ]
+    );
+    assert_eq!(
+        stream_event(&batch[3])["usage"]["output_tokens"],
+        USAGE.output_tokens
+    );
+}
+
+#[tokio::test]
+async fn cancellation_after_internal_header_does_not_publish_a_message_start() {
+    let mounted = mount(Response::Text).await;
+    let sink = Arc::new(RecordingSink::default());
+    let call = context(Some(sink.clone()));
+    let cancellation = call.cancellation_token.clone();
+    let mut prepared = mounted.bind_model();
+    let mut chunks = prepared.dispatch_chunks(request(), call).unwrap();
+    assert!(matches!(
+        chunks.next().await,
+        Some(ModelChunk::BlockStart(_))
+    ));
+    cancellation.cancel();
+    assert!(matches!(
+        chunks.next().await,
+        Some(ModelChunk::Finish(Err(failure))) if failure.category == ErrorCategory::Cancelled
+    ));
+    assert!(chunks.next().await.is_none());
+    assert!(sink.0.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -386,9 +532,7 @@ async fn tool_projection_uses_the_validated_tool_identity_and_parameters() {
     let mounted = mount(Response::Tool).await;
     let sink = Arc::new(RecordingSink::default());
     let reply = mounted
-        .models
-        .prepare_call(&mounted.model)
-        .unwrap()
+        .provider()
         .complete(request(), context(Some(sink.clone())))
         .await
         .unwrap();
@@ -442,9 +586,7 @@ async fn terminal_only_reply_projects_one_assistant_and_one_stop() {
     let mounted = mount(Response::Terminal).await;
     let sink = Arc::new(RecordingSink::default());
     let reply = mounted
-        .models
-        .prepare_call(&mounted.model)
-        .unwrap()
+        .provider()
         .complete(request(), context(Some(sink.clone())))
         .await
         .unwrap();
@@ -495,9 +637,7 @@ impl LegacyModelEventSink for RejectCompletedBlock {
 async fn failing_block_publication_keeps_verified_terminal_usage() {
     let mounted = mount(Response::Text).await;
     let failure = mounted
-        .models
-        .prepare_call(&mounted.model)
-        .unwrap()
+        .provider()
         .complete(request(), context(Some(Arc::new(RejectCompletedBlock))))
         .await
         .unwrap_err();
@@ -511,9 +651,7 @@ async fn successful_delta_only_stream_completes_blocks_without_replaying_text() 
     let mounted = mount(Response::DeltasOnly).await;
     let sink = Arc::new(RecordingSink::default());
     let reply = mounted
-        .models
-        .prepare_call(&mounted.model)
-        .unwrap()
+        .provider()
         .complete(request(), context(Some(sink.clone())))
         .await
         .unwrap();

@@ -135,6 +135,7 @@ fn switching_selection_preserves_pinned_model_and_rejects_stale_admission() {
         model: Some(AdmissionModel {
             selected: &initial,
             expected: None,
+            expected_revision: None,
         }),
     };
     assert!(matches!(
@@ -171,6 +172,34 @@ fn switching_selection_preserves_pinned_model_and_rejects_stale_admission() {
         Err(TurnAdmissionError::Conflict)
     ));
     assert!(store.load_turn("turn-second").unwrap().is_none());
+    // A -> B -> A 后模型值相同，旧的选择修订号仍不能接纳 Turn。
+    store
+        .write_session_model_selection("session", owner, &initial)
+        .unwrap();
+    store
+        .write_session_model_selection("session", owner, &target)
+        .unwrap();
+    assert!(matches!(
+        store.commit_admission(TurnAdmissionPlan {
+            request: TurnAdmissionRequest {
+                submission: &second,
+                ..first_plan().request
+            },
+            turn_id: "turn-second",
+            version: AdmissionVersion {
+                state: TurnState::Admitted,
+                version: 1
+            },
+            model: Some(AdmissionModel {
+                selected: &target,
+                expected: Some(&target),
+                expected_revision: Some(1),
+            }),
+            ..first_plan()
+        }),
+        Err(TurnAdmissionError::Conflict)
+    ));
+    assert!(store.load_turn("turn-second").unwrap().is_none());
     assert!(matches!(
         store.commit_admission(first_plan()).unwrap(),
         TurnAdmissionWrite::Replayed(_)
@@ -193,4 +222,99 @@ fn switching_selection_preserves_pinned_model_and_rejects_stale_admission() {
         .unwrap()
         .unwrap();
     assert_eq!(bound.model, Some(initial));
+}
+
+#[test]
+fn a_single_turn_override_replays_after_restart_and_never_changes_session_selection() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("session.sqlite");
+    let store = SqliteStore::open(&path).unwrap();
+    let scope = TurnAdmissionScope::Owner("local-user");
+    store.create_legacy_local_session("session").unwrap();
+    let session_model = ModelRef {
+        provider_id: "session-provider".into(),
+        model_id: "base".into(),
+    };
+    let override_model = ModelRef {
+        provider_id: "override-provider".into(),
+        model_id: "vendor/chat".into(),
+    };
+    store
+        .write_session_model_selection("session", scope, &session_model)
+        .unwrap();
+
+    let mut submission = submission("session", "override-request", "override-key");
+    submission.model = Some(override_model.clone());
+    let request = TurnAdmissionRequest {
+        scope,
+        branch_id: "branch-session",
+        submission: &submission,
+    };
+    let TurnAdmissionWrite::Committed { receipt, .. } = store
+        .commit_admission(TurnAdmissionPlan {
+            request,
+            turn_id: "overridden-turn",
+            version: AdmissionVersion {
+                state: TurnState::Running,
+                version: 2,
+            },
+            promotion: None,
+            model_credential_scope: None,
+            provider: Some(AdmissionProvider {
+                plugin_id: "example.provider",
+                plugin_version: "1.0.0",
+                config_digest: [17; 32],
+            }),
+            model: Some(AdmissionModel {
+                selected: &override_model,
+                expected: None,
+                expected_revision: None,
+            }),
+        })
+        .unwrap()
+    else {
+        panic!("a fresh override must commit");
+    };
+    drop(store);
+
+    let reopened = SqliteStore::open(&path).unwrap();
+    assert_eq!(reopened.inspect_admission(request).unwrap(), Some(receipt));
+    assert_eq!(
+        reopened
+            .read_session_model_selection("session", scope)
+            .unwrap(),
+        Some(session_model.clone())
+    );
+    assert_eq!(
+        reopened
+            .load_turn_provider_config("overridden-turn", "session", 2)
+            .unwrap()
+            .unwrap()
+            .model,
+        Some(override_model)
+    );
+    for model in [None, Some(session_model)] {
+        let mut modified = submission.clone();
+        modified.model = model;
+        assert!(matches!(
+            reopened.inspect_admission(TurnAdmissionRequest {
+                submission: &modified,
+                ..request
+            }),
+            Err(TurnAdmissionError::IdempotencyConflict)
+        ));
+    }
+    let accepted = reopened
+        .read_events("session", 0, 20)
+        .unwrap()
+        .into_iter()
+        .find(|event| event.event_type == "TurnAccepted")
+        .unwrap();
+    let payload: serde_json::Value =
+        serde_json::from_str(accepted.payload_json.as_deref().unwrap()).unwrap();
+    assert_eq!(payload["model_binding"]["source"], "sdk_override");
+    assert_eq!(
+        payload["model_binding"]["selected"]["model_id"],
+        "vendor/chat"
+    );
 }

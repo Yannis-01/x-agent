@@ -8,6 +8,7 @@ use crate::{InstalledPluginInventory, ServerState};
 use codeagent_plugin_agent_runtime::v1::agent_loop::CheckpointSealKey;
 use codeagent_plugin_configuration_and_feature_flags::{Runtime, Transport};
 use codeagent_plugin_session_management::storage::{SessionDeletionFence, SqliteStore};
+use configuration_and_feature_flags_contracts::services::feature_flags::FeatureFlagSdk;
 use identity_and_credentials_contracts::services::AuthenticatedUserProfilePublisher;
 use std::{
     fs::{self, File, OpenOptions},
@@ -53,6 +54,7 @@ pub(crate) mod manual_health;
 pub(crate) mod model_credentials;
 mod online_provider;
 pub(crate) mod operator_maintenance;
+pub mod platform_login;
 mod plugin_admin_recovery;
 mod plugin_emergency;
 mod plugin_state_init;
@@ -68,9 +70,13 @@ mod session_recovery;
 pub use session_recovery::confirm_local_session_recovery;
 mod scheduler_plugin;
 mod serving;
+pub(crate) mod settings_model_credentials;
+pub(crate) use serving::prepare_settings_models;
 mod shutdown;
 mod snapshot_worker;
 mod startup;
+pub use startup::FeatureFlagStartup;
+pub(crate) use startup::{FeatureFlagStartupFactory, TrustedStartupPlugins};
 mod startup_resources;
 mod status_file;
 pub(crate) mod stop_control;
@@ -101,6 +107,7 @@ pub struct LocalService {
     http: Arc<core_runtime_services::http_server::HttpServerService>,
     // 外部持久化任务可克隆此租约，避免服务 Future 结束后与下一实例并发写入。
     instance_lock: Arc<File>,
+    platform_login: Option<platform_login::PlatformLoginMount>,
     runtime: BuiltinRuntime,
     pub(crate) resident_sdk: bool,
     sdk_ready: bool,
@@ -162,6 +169,42 @@ impl LocalService {
         self.state.file_system.clone()
     }
 
+    /// Obtain the storage service for trusted, already authorized callers.
+    pub fn storage(&self) -> Option<std::sync::Arc<storage_contracts::services::StorageService>> {
+        self.state.storage_service.clone()
+    }
+
+    /// 为已授权的宿主调用方提供模型推理句柄。
+    /// `context` 携带主体、会话、截止时间及取消令牌。传入的 `routes` 须与调用主体和工作区
+    /// 一致，用于确定模型可见范围。作用域无效、上下文带有 Turn 标识或模型目录不可用时
+    /// 返回 `None`。已接纳的 Turn 由调度器用经过核验的接入绑定装配同一推理接口。
+    pub fn model_inference<'a>(
+        &'a self,
+        context: core_contracts::CallContext,
+        routes: Option<&'a core_contracts::ModelRouteScope>,
+    ) -> Option<impl model_access_contracts::inference::LlmRuntimeApi + 'a> {
+        let workspace = context
+            .workspace_id
+            .as_ref()
+            .map(core_contracts::WorkspaceId::as_str);
+        if context.turn_id.is_some()
+            || routes.map_or(workspace.is_some(), |scope| {
+                scope.owner_id != context.subject_id.as_str()
+                    || scope.workspace_id.as_deref() != workspace
+            })
+        {
+            return None;
+        }
+        Some(crate::model_inference::catalog_runtime(
+            self.state.model_catalog()?,
+            self.state
+                .model_selector()
+                .map(|selector| selector as &dyn model_access_contracts::ModelSelectionBackend),
+            routes,
+            context,
+        ))
+    }
+
     pub(super) fn published_profile(
         &self,
     ) -> Option<codeagent_plugin_configuration_and_feature_flags::PublishedProfile> {
@@ -218,6 +261,11 @@ impl LocalService {
     /// 供进程内受信任启动器注册设备；公网接口不暴露此管理能力。
     pub fn device_credentials(&self) -> Option<crate::device_credentials::DeviceCredentials> {
         self.state.devices.clone()
+    }
+
+    /// Internal feature decisions for trusted callers hosted with this Core instance.
+    pub fn feature_flags(&self) -> Option<Arc<FeatureFlagSdk>> {
+        self.runtime.service().ok()
     }
 
     /// 为本机 API 注入已安装插件清单。安装和启停仍由可信宿主执行。

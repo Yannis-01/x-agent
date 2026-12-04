@@ -5,7 +5,8 @@ use codeagent_plugin_agent_runtime::v1::agent_loop::{
     KernelModelProvider, KernelModelRequest, ModelFailure, ModelReply, TextProviderIdentity,
     TextToolOutcome,
 };
-use core_contracts::{CallContext, ErrorCategory};
+use core_contracts::{CallContext, ErrorCategory, ModelChunk, ModelChunkStream};
+use futures_util::StreamExt;
 use tracing::Instrument;
 
 #[derive(Clone, Copy)]
@@ -85,32 +86,11 @@ impl<P: KernelModelProvider> KernelModelProvider for ObservedProvider<'_, P> {
         &self,
         request: KernelModelRequest<'_>,
         mut context: CallContext,
-    ) -> Result<ModelReply, ErrorCategory> {
-        let sample = StreamSample::start(&mut context);
-        let result = observe(
-            Component::Model,
-            self.0.complete(request, context),
-            |result| match result {
-                Ok(_) => "completed",
-                Err(category) => category.code(),
-            },
-        )
-        .await;
-        if let (Some(sample), Ok(reply)) = (sample, &result) {
-            sample.complete(reply.usage.output_tokens);
-        }
-        result
-    }
-
-    async fn complete_measured(
-        &self,
-        request: KernelModelRequest<'_>,
-        mut context: CallContext,
     ) -> Result<ModelReply, ModelFailure> {
         let sample = StreamSample::start(&mut context);
         let result = observe(
             Component::Model,
-            self.0.complete_measured(request, context),
+            self.0.complete(request, context),
             |result| match result {
                 Ok(_) => "completed",
                 Err(failure) => failure.category.code(),
@@ -122,4 +102,35 @@ impl<P: KernelModelProvider> KernelModelProvider for ObservedProvider<'_, P> {
         }
         result
     }
+}
+
+pub(crate) fn observe_model_stream(mut stream: ModelChunkStream<'_>) -> ModelChunkStream<'_> {
+    Box::pin(async_stream::stream! {
+        let span = component_span(Component::Model);
+        let mut sample = StreamSample::new();
+        while let Some(chunk) = stream.next().instrument(span.clone()).await {
+            match &chunk {
+                ModelChunk::TextDelta { text, .. } => {
+                    if let Some(sample) = &sample {
+                        sample.observe_token(text);
+                    }
+                }
+                ModelChunk::Finish(Ok(reply)) => {
+                    span.record("outcome", "completed");
+                    if let Some(sample) = sample.take() {
+                        sample.complete(reply.usage.output_tokens);
+                    }
+                }
+                ModelChunk::Finish(Err(failure)) => {
+                    span.record("outcome", failure.category.code());
+                }
+                _ => {}
+            }
+            let finished = matches!(chunk, ModelChunk::Finish(_));
+            yield chunk;
+            if finished {
+                return;
+            }
+        }
+    })
 }

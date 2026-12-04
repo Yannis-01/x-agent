@@ -1,0 +1,600 @@
+//! 权限模块通过配置模块的真实服务读取配置：挂载真实的配置插件，验证规则和默认模式来自配置文件。
+pub mod support;
+use codeagent_plugin_configuration_and_feature_flags::{
+    SettingsPlugin,
+    settings::{SettingsEngine, SettingsPaths},
+};
+use codeagent_plugin_permission::contracts::permission::{
+    DecisionVote, ManageSessionPermissionMode, ModeSelection, PermissionDecision, PermissionError,
+};
+use codeagent_plugin_permission::contracts::permission_rules::{
+    AddPermissionRuleReceipt, AddPermissionRuleRequest, DeletePermissionRuleRequest,
+    EditPermissionRules, ListPermissionRulesQuery, PermissionRuleItem, PermissionRuleSource,
+    PermissionRuleValue, RuleBehavior,
+};
+use codeagent_plugin_permission::contracts::services::permission_rules::EditPermissionRulesService;
+use codeagent_plugin_permission::permission_evaluate::read_permission_settings::SettingsPermissionReader;
+use codeagent_plugin_permission::permission_rules::parse_permission_rules::parse_permission_rule;
+use codeagent_plugin_permission::{PermissionConfig, PermissionEvaluatePlugin};
+use codeagent_plugin_permission_approval::contracts::permission_approval::*;
+use codeagent_plugin_permission_approval::contracts::services::permission_approval::PermissionApprovalService;
+use codeagent_plugin_permission_approval::{ApprovalConfig, PermissionApprovalPlugin};
+use configuration_and_feature_flags_contracts::services::SettingsProvider;
+use configuration_and_feature_flags_contracts::settings::{ConfigRead, WorkspaceBinding};
+use configuration_and_feature_flags_contracts::settings::{
+    ConfigSource, SettingsEdit, SettingsValue, WritableSource, WriteFields,
+};
+use cordis_plugin_sdk::{Context, PreparedPlugin, ServiceRef};
+use serde_json::json;
+use std::{future::Future, pin::Pin, sync::Arc};
+use support::permission_approval::{TestManager, request as ask_request};
+use support::permission_evaluate::{evaluate_request, request, runtime, scope};
+
+fn write_settings(name: &str, body: &str) -> (Arc<SettingsEngine>, std::path::PathBuf) {
+    let root_dir = std::env::temp_dir().join(format!(
+        "permission-settings-{name}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let user_dir = root_dir.join("user");
+    std::fs::create_dir_all(&user_dir).unwrap();
+    std::fs::write(user_dir.join("settings.json"), body).unwrap();
+    let engine = Arc::new(SettingsEngine::new(SettingsPaths {
+        home_dir: root_dir.clone(),
+        user_dir,
+        additional_dir: None,
+    }));
+    (engine, root_dir)
+}
+
+/// 不会被取消的效果信号。
+struct NoCancellation;
+impl codeagent_plugin_permission_approval::contracts::permission_approval::EffectCancellation
+    for NoCancellation
+{
+    fn is_cancelled(&self) -> bool {
+        false
+    }
+    fn cancelled(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(std::future::pending())
+    }
+}
+
+/// SDV for settings read through the real configuration plugin.
+/// # Brief
+/// The default mode, rules, additional directories and the bypass switch come from the user settings file
+/// served by the configuration plugin.
+#[tokio::test]
+async fn sdv_settings_from_configuration_plugin() {
+    let extra_dir = std::env::temp_dir().join(format!(
+        "permission-settings-extra-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let (engine, root_dir) = write_settings(
+        "main",
+        &format!(
+            r#"{{"permissions":{{"defaultMode":"acceptEdits","allow":["Bash(git status)"],"deny":["deny-tool"],"additionalDirectories":[{}],"disableBypassPermissionsMode":true}}}}"#,
+            json!(extra_dir.to_string_lossy().replace('\\', "/"))
+        ),
+    );
+    std::fs::create_dir_all(&extra_dir).unwrap();
+    let runtime = runtime();
+    let root = runtime.context();
+    let settings = root
+        .spawn(PreparedPlugin::prepare(SettingsPlugin, engine.clone()).unwrap())
+        .await
+        .unwrap();
+    let permission = root
+        .spawn(
+            PreparedPlugin::prepare(PermissionEvaluatePlugin, PermissionConfig::default()).unwrap(),
+        )
+        .await
+        .unwrap();
+
+    // 新会话没有保存过模式时，默认模式来自配置文件。
+    let mode_service = root
+        .get::<codeagent_plugin_permission::contracts::services::permission::SessionPermissionModeService>()
+        .unwrap();
+    let snapshot = mode_service
+        .call_async(|s, _| async move { s.get_session_permission_mode(scope()).await })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(snapshot.binding.mode_id, "acceptEdits");
+
+    // 规则来自配置文件：allow 规则直接放行，deny 规则直接拒绝。
+    let config = PermissionConfig::default();
+    let git = json!({ "command": "git status", "isReadOnly": true });
+    let allowed = evaluate_request(&root, config.clone(), request("Bash", git))
+        .await
+        .unwrap();
+    assert!(matches!(
+        allowed,
+        codeagent_plugin_permission::contracts::permission::PermissionDecision::Allow { .. }
+    ));
+    let denied = evaluate_request(&root, config, request("deny-tool", json!({})))
+        .await
+        .unwrap();
+    assert!(matches!(
+        denied,
+        codeagent_plugin_permission::contracts::permission::PermissionDecision::Deny { .. }
+    ));
+
+    // 额外工作目录来自配置文件：往里面的文件写入算在工作目录内，acceptEdits 模式直接放行。
+    let inside_extra = json!({
+        "isReadOnly": false,
+        "resolvedFilePath": extra_dir.join("a.txt").to_string_lossy().replace('\\', "/"),
+    });
+    // 直接构造判断器时要带上配置读取入口，额外目录每次判断时从配置读取。
+    let with_settings = PermissionConfig {
+        settings_reader: Some(Arc::new(SettingsPermissionReader::new(
+            root.get::<SettingsProvider>()
+                .unwrap()
+                .call_async(|s, _| {
+                    let provider: &SettingsProvider = &s;
+                    let provider = provider.clone();
+                    async move { provider }
+                })
+                .await
+                .unwrap(),
+        ))),
+        ..PermissionConfig::default()
+    };
+    let extra = evaluate_request(&root, with_settings, request("ask-tool", inside_extra))
+        .await
+        .unwrap();
+    assert!(matches!(
+        extra,
+        codeagent_plugin_permission::contracts::permission::PermissionDecision::Allow { .. }
+    ));
+
+    // 禁用 bypass 来自配置文件：此时不能切换到 bypass 模式。
+    let result = mode_service
+        .call_async(|s, _| async move {
+            s.set_session_permission_mode(ModeSelection::new(scope(), "bypassPermissions"))
+                .await
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        result,
+        Err(
+            codeagent_plugin_permission::contracts::permission::PermissionError::ModeUnavailable(_)
+        )
+    ));
+
+    // 权限模块登记过的配置项，才能在配置模块的读取结果里看到。
+    let workspace = engine
+        .bind_workspace(WorkspaceBinding {
+            root: root_dir.clone(),
+            directory: root_dir.clone(),
+            enabled_sources: None,
+            flag_document: None,
+        })
+        .unwrap();
+    let ConfigRead::Workspace(view) = engine.read_config(&workspace, None).await.unwrap() else {
+        panic!("expected workspace config");
+    };
+    assert_eq!(
+        serde_json::to_value(&view.effective).unwrap()["permissions"]["allow"][0],
+        json!("Bash(git status)")
+    );
+
+    permission.dispose().await.unwrap();
+    settings.dispose().await.unwrap();
+    let _ = std::fs::remove_dir_all(&root_dir);
+    let _ = std::fs::remove_dir_all(&extra_dir);
+}
+
+/// SDV for the approval timeout read through the real configuration plugin.
+/// # Brief
+/// permissionWaitTimeoutMs in the settings file becomes the default timeout of asks created by the approval plugin.
+#[tokio::test]
+async fn sdv_approval_timeout_from_configuration_plugin() {
+    let (engine, root_dir) = write_settings("timeout", r#"{"permissionWaitTimeoutMs":60}"#);
+    let runtime = runtime();
+    let root = runtime.context();
+    let settings = root
+        .spawn(PreparedPlugin::prepare(SettingsPlugin, engine).unwrap())
+        .await
+        .unwrap();
+    // 权限插件和审批插件会登记同一批配置项，两个都挂载时登记不能互相影响。
+    let permission = root
+        .spawn(
+            PreparedPlugin::prepare(PermissionEvaluatePlugin, PermissionConfig::default()).unwrap(),
+        )
+        .await
+        .unwrap();
+    let approval = root
+        .spawn(
+            PreparedPlugin::prepare(PermissionApprovalPlugin, ApprovalConfig::default()).unwrap(),
+        )
+        .await
+        .unwrap();
+    let manager = TestManager(root.get::<PermissionApprovalService>().unwrap());
+    let id = manager
+        .create_permission_ask(ask_request("timeout"))
+        .await
+        .unwrap()
+        .request
+        .id;
+    let waited = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        manager.wait_permission_approval(id.clone()),
+    )
+    .await
+    .expect("ask should reach a final state")
+    .unwrap();
+    assert_eq!(waited.state, AskState::Expired);
+
+    approval.dispose().await.unwrap();
+    permission.dispose().await.unwrap();
+    settings.dispose().await.unwrap();
+    let _ = std::fs::remove_dir_all(&root_dir);
+}
+
+/// 取得规则增删查服务。
+fn rule_editor(root: &Context) -> ServiceRef<EditPermissionRulesService> {
+    root.get::<EditPermissionRulesService>().unwrap()
+}
+
+/// 生成一条新增规则的请求。
+fn add_request(
+    source: PermissionRuleSource,
+    tool: &str,
+    content: Option<&str>,
+) -> AddPermissionRuleRequest {
+    AddPermissionRuleRequest {
+        source,
+        behavior: RuleBehavior::Allow,
+        rule_value: PermissionRuleValue {
+            tool_name: tool.into(),
+            rule_content: content.map(str::to_owned),
+        },
+        directory: None,
+        workspace: None,
+    }
+}
+
+/// 生成一条删除规则的请求。
+fn delete_request(source: PermissionRuleSource, raw: &str) -> DeletePermissionRuleRequest {
+    DeletePermissionRuleRequest {
+        source,
+        behavior: RuleBehavior::Allow,
+        raw_rule_string: raw.into(),
+        directory: None,
+        workspace: None,
+    }
+}
+
+/// 通过规则接口追加一条规则。
+async fn add_rule(
+    root: &Context,
+    request: AddPermissionRuleRequest,
+) -> Result<AddPermissionRuleReceipt, PermissionError> {
+    rule_editor(root)
+        .call_async(move |s, _| async move { s.add_permission_rule(request).await })
+        .await
+        .map_err(|_| PermissionError::StoreFailure("rule editing service is unavailable".into()))?
+}
+
+/// 通过规则接口删除一条规则。
+async fn delete_rule(
+    root: &Context,
+    request: DeletePermissionRuleRequest,
+) -> Result<bool, PermissionError> {
+    rule_editor(root)
+        .call_async(move |s, _| async move { s.delete_permission_rule(request).await })
+        .await
+        .map_err(|_| PermissionError::StoreFailure("rule editing service is unavailable".into()))?
+}
+
+/// 通过规则接口查询规则。
+async fn list_rules(
+    root: &Context,
+    query: ListPermissionRulesQuery,
+) -> Result<Vec<PermissionRuleItem>, PermissionError> {
+    rule_editor(root)
+        .call_async(move |s, _| async move { s.list_permission_rules(query).await })
+        .await
+        .map_err(|_| PermissionError::StoreFailure("rule editing service is unavailable".into()))?
+}
+
+/// SDV for listing, adding and deleting rules in settings.
+/// # Brief
+/// add writes the rule into the user settings file, returns the rule item and takes effect at once;
+/// list returns rule items with source, behavior, value, raw string and the editable flag, and can
+/// filter by behavior; delete removes the rule and reports the rule as missing on a second attempt;
+/// read-only sources and malformed rules are rejected.
+#[tokio::test]
+async fn sdv_rule_add_delete_load_through_configuration_plugin() {
+    let (engine, root_dir) = write_settings("rules", r#"{"permissions":{"deny":["deny-tool"]}}"#);
+    let runtime = runtime();
+    let root = runtime.context();
+    let settings = root
+        .spawn(PreparedPlugin::prepare(SettingsPlugin, engine.clone()).unwrap())
+        .await
+        .unwrap();
+    let permission = root
+        .spawn(
+            PreparedPlugin::prepare(PermissionEvaluatePlugin, PermissionConfig::default()).unwrap(),
+        )
+        .await
+        .unwrap();
+
+    // 新增接口返回的规则项与规格一致，规则写入后立即生效。
+    let added = add_rule(
+        &root,
+        add_request(
+            PermissionRuleSource::UserSettings,
+            "Bash",
+            Some("git status"),
+        ),
+    )
+    .await
+    .unwrap();
+    assert!(added.success);
+    assert_eq!(added.rule.source, "userSettings");
+    assert_eq!(added.rule.rule_behavior, RuleBehavior::Allow);
+    assert_eq!(added.rule.rule_value.tool_name, "Bash");
+    assert_eq!(
+        added.rule.rule_value.rule_content.as_deref(),
+        Some("git status")
+    );
+    assert_eq!(added.rule.raw_rule_string, "Bash(git status)");
+    assert!(added.rule.editable);
+    let git = json!({ "command": "git status", "isReadOnly": true });
+    let allowed = evaluate_request(&root, PermissionConfig::default(), request("Bash", git))
+        .await
+        .unwrap();
+    assert!(matches!(allowed, PermissionDecision::Allow { .. }));
+
+    // 规则确实写进了配置文件。
+    let written = std::fs::read_to_string(root_dir.join("user/settings.json")).unwrap();
+    assert!(written.contains("Bash(git status)"), "{written}");
+
+    // 查询接口返回各来源的规则，并可以按行为过滤。
+    let all = list_rules(&root, ListPermissionRulesQuery::default())
+        .await
+        .unwrap();
+    let denied: Vec<_> = all
+        .iter()
+        .filter(|rule| rule.rule_behavior == RuleBehavior::Deny)
+        .collect();
+    assert_eq!(denied.len(), 1);
+    assert_eq!(denied[0].raw_rule_string, "deny-tool");
+    assert_eq!(denied[0].rule_value.tool_name, "deny-tool");
+    let allowed_only = list_rules(
+        &root,
+        ListPermissionRulesQuery {
+            behavior: Some(RuleBehavior::Allow),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        allowed_only
+            .iter()
+            .all(|rule| rule.rule_behavior == RuleBehavior::Allow)
+    );
+    assert!(
+        allowed_only
+            .iter()
+            .any(|rule| rule.raw_rule_string == "Bash(git status)")
+    );
+
+    // 删除接口返回 true；删除后规则不再生效，再删一次报告规则不存在（对应 404）。
+    assert!(
+        delete_rule(
+            &root,
+            delete_request(PermissionRuleSource::UserSettings, "Bash(git status)")
+        )
+        .await
+        .unwrap()
+    );
+    let missing = delete_rule(
+        &root,
+        delete_request(PermissionRuleSource::UserSettings, "Bash(git status)"),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(missing, PermissionError::RuleNotFound(_)));
+    assert_eq!(missing.http_status(), 404);
+    let git = json!({ "command": "git status", "isReadOnly": true });
+    let after = evaluate_request(&root, PermissionConfig::default(), request("Bash", git))
+        .await
+        .unwrap();
+    assert!(matches!(after, PermissionDecision::Ask(_)));
+
+    // 只读来源返回参数错误（400），格式错误的规则不会被写入。
+    let read_only = add_rule(
+        &root,
+        add_request(PermissionRuleSource::Builtin, "Bash", None),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(read_only.http_status(), 400);
+    let malformed = add_rule(
+        &root,
+        add_request(PermissionRuleSource::UserSettings, "", None),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(malformed.http_status(), 400);
+    let unsupported = add_rule(
+        &root,
+        add_request(
+            PermissionRuleSource::UserSettings,
+            "Bash",
+            Some("git status"),
+        ),
+    )
+    .await;
+    assert!(unsupported.is_ok());
+
+    permission.dispose().await.unwrap();
+    settings.dispose().await.unwrap();
+    let _ = std::fs::remove_dir_all(&root_dir);
+}
+
+/// SDV for reloading rules when settings change outside of the rule API.
+/// # Brief
+/// A rule written through the configuration plugin's own writer takes effect without restarting.
+#[tokio::test]
+async fn sdv_config_change_reloads_rules() {
+    let (engine, root_dir) = write_settings("reload", r#"{"permissions":{}}"#);
+    let runtime = runtime();
+    let root = runtime.context();
+    let settings = root
+        .spawn(PreparedPlugin::prepare(SettingsPlugin, engine.clone()).unwrap())
+        .await
+        .unwrap();
+    let permission = root
+        .spawn(
+            PreparedPlugin::prepare(PermissionEvaluatePlugin, PermissionConfig::default()).unwrap(),
+        )
+        .await
+        .unwrap();
+    let config = PermissionConfig::default();
+    let before = evaluate_request(&root, config.clone(), request("some-tool", json!({})))
+        .await
+        .unwrap();
+    assert!(matches!(before, PermissionDecision::Ask(_)));
+
+    // 绕过规则接口，直接通过配置模块写入一条拒绝规则。
+    let workspace = engine
+        .bind_workspace(WorkspaceBinding {
+            root: root_dir.clone(),
+            directory: root_dir.clone(),
+            enabled_sources: None,
+            flag_document: None,
+        })
+        .unwrap();
+    let ConfigRead::Layer(view) = engine
+        .read_config(&workspace, Some(ConfigSource::User))
+        .await
+        .unwrap()
+    else {
+        panic!("expected a settings layer");
+    };
+    let hash = view.layer.hash.unwrap();
+    engine
+        .write_fields(
+            &workspace,
+            WriteFields::edits(
+                WritableSource::User,
+                hash,
+                vec![SettingsEdit::Set {
+                    path: "permissions.deny".into(),
+                    value: SettingsValue::from(json!(["some-tool"])),
+                }],
+            ),
+        )
+        .await
+        .unwrap();
+
+    // 配置变更通知是异步到达的，最多等待一小段时间。
+    let mut denied = false;
+    for _ in 0..50 {
+        let decision = evaluate_request(&root, config.clone(), request("some-tool", json!({})))
+            .await
+            .unwrap();
+        if matches!(decision, PermissionDecision::Deny { .. }) {
+            denied = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(denied, "rule written to settings should be reloaded");
+
+    permission.dispose().await.unwrap();
+    settings.dispose().await.unwrap();
+    let _ = std::fs::remove_dir_all(&root_dir);
+}
+
+/// SDV for the "always allow" rule written back to settings.
+/// # Brief
+/// The settings rule effect appends the allowed rule to the user settings file through the rule
+/// editor, writes it only once, and the rule takes effect in memory at once.
+#[tokio::test]
+async fn sdv_always_allow_writes_rule_to_settings() {
+    let (engine, root_dir) = write_settings("always", r#"{"permissions":{}}"#);
+    let runtime = runtime();
+    let root = runtime.context();
+    let settings = root
+        .spawn(PreparedPlugin::prepare(SettingsPlugin, engine.clone()).unwrap())
+        .await
+        .unwrap();
+    let permission = root
+        .spawn(
+            PreparedPlugin::prepare(PermissionEvaluatePlugin, PermissionConfig::default()).unwrap(),
+        )
+        .await
+        .unwrap();
+    // “始终允许”的效果通过规则编辑服务写入配置文件，并立即刷新内存里的规则。
+    let effect = codeagent_plugin_permission_approval::permission_approval_effects::SettingsRuleGrantEffect::new(Some(root.clone()));
+    let plan = codeagent_plugin_permission_approval::contracts::permission_approval::AlwaysAuthorizationPlan {
+        handler_id: "settings_rule_grant".into(),
+        plan_schema: "settings-rule-grant/v1".into(),
+        parameters: json!({
+            "source": "userSettings",
+            "rules": [parse_permission_rule(
+                "Bash(git status)",
+                DecisionVote::Allow,
+                PermissionRuleSource::UserSettings,
+            )
+            .unwrap()]
+        }),
+        authorization_summary: "Always allow git status".into(),
+    };
+    let apply = || {
+        let effect = &effect;
+        let plan = &plan;
+        async move {
+            codeagent_plugin_permission_approval::contracts::permission_approval::ApprovalEffectHandler::apply(
+                effect,
+                "effect".into(),
+                plan,
+                Arc::new(NoCancellation),
+            )
+            .await
+            .unwrap()
+        }
+    };
+    assert!(matches!(apply().await, EffectApplyOutcome::Applied(_)));
+    // 重复写入同一条规则不会在配置里出现两次。
+    assert!(matches!(apply().await, EffectApplyOutcome::Applied(_)));
+    // 写入后内存里的规则立即生效，不需要等待配置变更通知。
+    let git_now = json!({ "command": "git status", "isReadOnly": true });
+    let allowed_now =
+        evaluate_request(&root, PermissionConfig::default(), request("Bash", git_now))
+            .await
+            .unwrap();
+    assert!(matches!(allowed_now, PermissionDecision::Allow { .. }));
+    let saved = list_rules(&root, ListPermissionRulesQuery::default())
+        .await
+        .unwrap();
+    let written: Vec<_> = saved
+        .iter()
+        .filter(|rule| rule.source == "userSettings")
+        .map(|rule| rule.raw_rule_string.as_str())
+        .collect();
+    assert_eq!(written, ["Bash(git status)"]);
+    let git = json!({ "command": "git status", "isReadOnly": true });
+    let allowed = evaluate_request(&root, PermissionConfig::default(), request("Bash", git))
+        .await
+        .unwrap();
+    assert!(matches!(allowed, PermissionDecision::Allow { .. }));
+
+    permission.dispose().await.unwrap();
+    settings.dispose().await.unwrap();
+    let _ = std::fs::remove_dir_all(&root_dir);
+}

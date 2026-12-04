@@ -1,7 +1,7 @@
 //! 模型端口的可用性、精确身份和用量行为通过运行时公开接口验证。
 
 use codeagent_plugin_model_access::{ModelProviderPlugin, ModelProviderService};
-use cordis_plugin_sdk::{PreparedPlugin, Runtime};
+use cordis_plugin_sdk::{PreparedPlugin, Runtime, ServiceVisibility, sdk::PropertyContextExt};
 use core_contracts::{CallContext, ErrorCategory};
 use core_contracts::{
     KernelMessage, KernelModelProvider, KernelModelRequest, ModelAction, ModelFailure, ModelReply,
@@ -54,25 +54,17 @@ impl KernelModelProvider for MeasuredProvider {
         &self,
         request: KernelModelRequest<'_>,
         context: CallContext,
-    ) -> Result<ModelReply, ErrorCategory> {
-        self.preflight(&request, &context)?;
-        self.0.fetch_add(1, Ordering::Relaxed);
-        Ok(ModelReply {
-            action: ModelAction::Final("fixture".into()),
-            usage: USAGE,
-        })
-    }
-
-    async fn complete_measured(
-        &self,
-        request: KernelModelRequest<'_>,
-        context: CallContext,
     ) -> Result<ModelReply, ModelFailure> {
         self.preflight(&request, &context)?;
         self.0.fetch_add(1, Ordering::Relaxed);
-        Err(ModelFailure {
-            category: ErrorCategory::ResourceExhausted,
-            usage: Some(USAGE),
+        if request.remaining_tokens < USAGE.output_tokens {
+            return Err(
+                ModelFailure::from(ErrorCategory::ResourceExhausted).with_usage(Some(USAGE))
+            );
+        }
+        Ok(ModelReply {
+            action: ModelAction::Final("fixture".into()),
+            usage: USAGE,
         })
     }
 }
@@ -97,7 +89,11 @@ async fn model_service_preserves_ports_and_usage_and_rejects_stale_dispatch() {
         )
         .await
         .unwrap();
-    let mounted = context.lookup_service::<ModelProviderService>().unwrap();
+    let mounted = context
+        .reflect()
+        .get::<ModelProviderService>(ServiceVisibility::Published)
+        .unwrap()
+        .unwrap();
     let original = mounted.as_ref().clone();
     let invocation = CallContext::new(
         "request".into(),
@@ -132,7 +128,7 @@ async fn model_service_preserves_ports_and_usage_and_rejects_stale_dispatch() {
     assert!(matches!(response.action, ModelAction::Final(text) if text == "fixture"));
     assert_eq!(response.usage, USAGE);
     let measured = original
-        .complete_measured(call(64), invocation.clone())
+        .complete(call(1), invocation.clone())
         .await
         .unwrap_err();
     assert_eq!(measured.category, ErrorCategory::ResourceExhausted);
@@ -143,12 +139,8 @@ async fn model_service_preserves_ports_and_usage_and_rejects_stale_dispatch() {
         original.preflight(&call(64), &invocation),
         Err(ErrorCategory::Unavailable)
     );
-    assert!(matches!(
-        original.complete(call(64), invocation.clone()).await,
-        Err(ErrorCategory::Unavailable)
-    ));
     let retired = original
-        .complete_measured(call(64), invocation.clone())
+        .complete(call(64), invocation.clone())
         .await
         .unwrap_err();
     assert_eq!(retired.category, ErrorCategory::Unavailable);
@@ -159,7 +151,11 @@ async fn model_service_preserves_ports_and_usage_and_rejects_stale_dispatch() {
     );
     assert_eq!(calls.load(Ordering::Relaxed), 2);
 
-    let replacement = context.lookup_service::<ModelProviderService>().unwrap();
+    let replacement = context
+        .reflect()
+        .get::<ModelProviderService>(ServiceVisibility::Published)
+        .unwrap()
+        .unwrap();
     assert!(replacement.complete(call(64), invocation).await.is_ok());
     assert_eq!(calls.load(Ordering::Relaxed), 3);
     fiber.dispose().await.unwrap();
