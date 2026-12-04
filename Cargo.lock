@@ -1363,8 +1363,10 @@ dependencies = [
 name = "codeagent-plugin-sdk-integration"
 version = "0.1.0"
 dependencies = [
+ "agent-plugin-http",
  "agent-runtime-activity",
  "axum",
+ "codeagent-plugin-http-server",
  "context-management-contracts 0.1.0",
  "cordis-plugin-sdk",
  "core-contracts",
@@ -1373,11 +1375,16 @@ dependencies = [
  "core-wire",
  "futures-util",
  "getrandom 0.4.3",
+ "matchit",
+ "mime",
+ "percent-encoding",
  "sdk-integration-contracts",
  "serde",
  "serde_json",
+ "serde_urlencoded",
  "time",
  "tokio",
+ "tower",
  "tracing",
  "updates-and-operations-contracts",
 ]

@@ -25,6 +25,9 @@ use codeagent_plugin_configuration_and_feature_flags::{
     settings::{SettingsEngine, SettingsPaths},
 };
 use codeagent_plugin_extension_management::TrustedKeyRing;
+use codeagent_plugin_sdk_integration::plugin::sdk_http_adapter::{
+    SdkHttpAdapterPlugin, conversions,
+};
 use codeagent_plugin_sdk_integration::sse_event_bus::{
     ErasedMapping, EventBusOptions, EventMapping, Notification, NotificationScope,
     SseEventBusConfig, SseEventBusPlugin,
@@ -338,6 +341,16 @@ impl LocalService {
         // 先完成 Cordis 装配。后续任一步失败时，使用同一个 Runtime 逆序退役已挂载插件。
         let init = async {
             let http = runtime.mount_service::<_, core_runtime_services::http_server::HttpServerService>(http_plugin, ()).await?;
+            runtime
+                .mount_handle(
+                    PluginId::from(SdkHttpAdapterPlugin::NAME),
+                    SdkHttpAdapterPlugin,
+                    conversions::routes(),
+                )
+                .await?
+                .ready()
+                .await
+                .map_err(io::Error::other)?;
             let store = if recovered {
                 store
             } else {
