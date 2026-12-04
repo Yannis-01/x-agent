@@ -608,6 +608,49 @@ async fn every_skill_and_command_call_of_the_sdk_works() {
             .any(|command| as_json(command)["name"] == "release")
     );
 
+    // Deleting through the SDK removes the asset from the disk and from the
+    // catalogue; nothing is deleted for an asset that is not installed.
+    let scratch_skill = server.user_skills_dir().join("scratch").join("SKILL.md");
+    std::fs::create_dir_all(scratch_skill.parent().unwrap()).unwrap();
+    std::fs::write(
+        &scratch_skill,
+        "---\nname: scratch\ndescription: To be deleted\n---\nBody.\n",
+    )
+    .unwrap();
+    let scratch_command = server.user_commands_dir().join("scratch.md");
+    std::fs::write(
+        &scratch_command,
+        "---\ndescription: To be deleted\n---\nBody.\n",
+    )
+    .unwrap();
+    let removed = client.delete_skill("scratch").await.unwrap();
+    assert_eq!(as_json(&removed)["success"], true, "{removed:?}");
+    assert!(
+        !scratch_skill.parent().unwrap().exists(),
+        "the skill's directory is gone"
+    );
+    assert!(
+        client
+            .list_skills()
+            .await
+            .unwrap()
+            .iter()
+            .all(|skill| skill.name != "scratch")
+    );
+    let removed = client.delete_command("scratch").await.unwrap();
+    assert_eq!(as_json(&removed)["success"], true, "{removed:?}");
+    assert!(!scratch_command.exists(), "the command's file is gone");
+    assert!(
+        client
+            .list_commands()
+            .await
+            .unwrap()
+            .iter()
+            .all(|command| as_json(command)["name"] != "scratch")
+    );
+    assert!(client.delete_skill("not-installed").await.is_err());
+    assert!(client.delete_command("not-installed").await.is_err());
+
     // Slash commands: the registry lists both assets, and executing a command
     // through the SDK submits its body as a Turn.
     let slash = client.list_slash_commands().await.unwrap();
@@ -655,10 +698,10 @@ async fn every_skill_and_command_call_of_the_sdk_works() {
 /// 模型一侧看到的 `Skill` 工具：注册在服务的工具运行时里，是只读工具，
 /// 只接受一个必填参数 `name`。
 ///
-/// 执行一次工具调用要经过权限检查：会话的权限规则没有放行时，调用会转成
-/// 一次审批请求，由用户批准后才执行，`Skill` 与其他工具一致。审批发生在
-/// 会话的事件流里，所以这里不直接执行调用；加载技能和命令正文的逻辑由
-/// `skill-tool` 自己的测试覆盖。
+/// 执行一次工具调用要经过执行前的权限策略，而策略会读取这次调用所属会话的
+/// 元数据，所以调用必须属于一个真实存在的会话。本套件启动的服务没有创建
+/// 会话的接口（`Client::create_session` 返回 404），无法在这里执行调用；
+/// 加载技能和命令正文的逻辑由 `skill-tool` 自己的测试覆盖。
 #[tokio::test]
 async fn the_skill_tool_is_exposed_to_the_model() {
     use tool_execution_contracts::{ToolAccessPolicy, ToolCatalog, ToolEffect, ToolSchemaQuery};
