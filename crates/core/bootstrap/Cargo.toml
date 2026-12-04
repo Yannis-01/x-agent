@@ -61,6 +61,9 @@
 [ "dependencies"."codeagent-plugin-agent-runtime" ]
 "path" = "../plugins/execution-and-scheduling/agent-runtime"
 
+[ "dependencies"."codeagent-plugin-session-controller" ]
+"path" = "../plugins/session-controller"
+
 [ "dependencies"."codeagent-plugin-session-management" ]
 "path" = "../plugins/context-management/session-management"
 

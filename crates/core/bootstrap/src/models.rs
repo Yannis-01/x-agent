@@ -76,9 +76,6 @@ enum PolicyBinding {
 #[derive(Clone)]
 pub struct ServerState {
     pub app: SharedState,
-    /// prompt_async 与 abort 两个入站接口使用的 V2 控制器；未装配代次时为 None。
-    pub(crate) agent_controller:
-        Option<Arc<codeagent_plugin_agent_runtime::v2::runtime::AgentRuntimeController>>,
     managed_app: Option<Arc<AppService>>,
     turn_admission: Option<Arc<crate::turns::TurnAdmissionService>>,
     turn_context: Option<Arc<crate::turn_runner::TurnContextService>>,
@@ -131,7 +128,6 @@ impl ServerState {
     fn with_app(app: AppState) -> Self {
         Self {
             app: Arc::new(Mutex::new(app)),
-            agent_controller: None,
             managed_app: None,
             turn_admission: None,
             turn_context: None,
@@ -204,21 +200,6 @@ impl ServerState {
 
     pub(crate) fn bind_turn_admission(&mut self, service: Arc<crate::turns::TurnAdmissionService>) {
         self.turn_admission = Some(service);
-    }
-
-    /// 绑定当前 Cordis 代次暴露的 V2 控制器。
-    pub(crate) fn bind_agent_controller(
-        &mut self,
-        controller: Arc<codeagent_plugin_agent_runtime::v2::runtime::AgentRuntimeController>,
-    ) {
-        self.agent_controller = Some(controller);
-    }
-
-    /// 取得当前代次的 V2 控制器；未装配或已退役时为 None。
-    pub(crate) fn agent_controller(
-        &self,
-    ) -> Option<Arc<codeagent_plugin_agent_runtime::v2::runtime::AgentRuntimeController>> {
-        self.agent_controller.clone()
     }
 
     pub(crate) fn bind_model_catalog(

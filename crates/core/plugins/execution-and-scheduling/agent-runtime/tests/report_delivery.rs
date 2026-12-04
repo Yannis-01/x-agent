@@ -1,10 +1,7 @@
 //! 将历史容量限制为一条，验证已注册的等待者仍能领取被立即淘汰的结果。
 
 use agent_runtime_contracts::execution_and_scheduling::*;
-use agent_runtime_contracts::services::execution_and_scheduling::*;
-use codeagent_plugin_agent_runtime::{
-    AgentRuntimeService, DefaultLoopFactory, InMemorySessionDelegate,
-};
+use codeagent_plugin_agent_runtime::{AgentRuntimeController, DefaultLoopFactory};
 
 mod support;
 
@@ -14,12 +11,11 @@ async fn already_waiting_observer_receives_queued_report_even_after_eviction() {
         outcome_capacity: 1,
         ..Default::default()
     };
-    let test_context = support::test_context().await;
-    let runtime = AgentRuntimeService::with_delegates(
+    let test_context = support::context_test_context().await;
+    let runtime = AgentRuntimeController::with_delegates(
         test_context.ctx.clone(),
         config,
         DefaultLoopFactory::default(),
-        InMemorySessionDelegate::default(),
     )
     .unwrap();
     let request = RunAgentRequest::new(

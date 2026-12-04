@@ -3,22 +3,31 @@
 use agent_runtime_contracts::execution_and_scheduling::*;
 use agent_runtime_contracts::services::execution_and_scheduling::*;
 use codeagent_plugin_agent_runtime::{
-    AgentRuntimeController, AgentRuntimePlugin, LlmRuntimePlugin, LlmRuntimeService, PLUGIN_ID,
+    AgentRuntimePlugin, LlmRuntimePlugin, LlmRuntimeService, PLUGIN_ID,
 };
 use codeagent_plugin_plugin_framework::BuiltinRuntime;
+use context_management_contracts::context::service::ContextService;
 use cordis_rs::{FiberState, Service};
 use core_contracts::PluginId;
 use std::sync::Arc;
 
+#[path = "support/agent_context.rs"]
+mod agent_context;
 #[path = "support/agent_model.rs"]
 mod agent_model;
+use agent_context::TestContextPlugin;
 use agent_model::{TestModel, echo};
 
 #[tokio::test]
 async fn builtin_runtime_tracks_and_retires_the_agent_runtime_service() {
     let mut builtin = BuiltinRuntime::new();
+    // Runtime 经上下文插件获取或创建会话，因此先发布上下文服务。
+    builtin
+        .mount_service::<_, ContextService>(TestContextPlugin, ())
+        .await
+        .unwrap();
     let _runtime = builtin
-        .mount_service::<_, AgentRuntimeController>(AgentRuntimePlugin, ())
+        .mount_service::<_, AgentRuntimeService>(AgentRuntimePlugin, ())
         .await
         .unwrap();
     let id = PluginId::from(PLUGIN_ID);
@@ -27,12 +36,17 @@ async fn builtin_runtime_tracks_and_retires_the_agent_runtime_service() {
         Some(FiberState::Active)
     );
     assert!(builtin.unmount(&id).await.unwrap());
-    assert!(builtin.service::<AgentRuntimeController>().is_err());
+    assert!(builtin.service::<AgentRuntimeService>().is_err());
 }
 
 #[tokio::test]
 async fn published_model_service_is_used_by_the_runtime_and_retired_with_it() {
     let mut builtin = BuiltinRuntime::new();
+    // Runtime 经上下文插件获取或创建会话，因此先发布上下文服务。
+    builtin
+        .mount_service::<_, ContextService>(TestContextPlugin, ())
+        .await
+        .unwrap();
     builtin
         .mount_service::<_, LlmRuntimeService>(
             LlmRuntimePlugin::new(LlmRuntimeService(Arc::new(TestModel(echo)))),
@@ -40,11 +54,12 @@ async fn published_model_service_is_used_by_the_runtime_and_retired_with_it() {
         )
         .await
         .unwrap();
-    let controller = builtin
-        .mount_service::<_, AgentRuntimeController>(AgentRuntimePlugin, ())
+    let runtime = builtin
+        .mount_service::<_, AgentRuntimeService>(AgentRuntimePlugin, ())
         .await
         .unwrap();
-    let receipt = controller
+    let receipt = runtime
+        .api
         .run_agent(RunAgentRequest::new(
             "session".into(),
             Prompt::text("hello"),
@@ -52,21 +67,25 @@ async fn published_model_service_is_used_by_the_runtime_and_retired_with_it() {
         ))
         .await
         .unwrap();
-    let report = controller
-        .get(&"session".into())
-        .unwrap()
-        .wait_run(match receipt.disposition {
-            RunDisposition::Started { run_id } => run_id,
-            RunDisposition::Queued { .. } => panic!("first input must start immediately"),
-        })
+    assert!(
+        matches!(receipt.disposition, RunDisposition::Started { .. }),
+        "first input must start immediately"
+    );
+    // 宿主只依赖契约接口即可领取终态，不需要实现类的实例句柄。
+    let report = runtime
+        .api
+        .wait_submission(&"session".into(), &receipt.submission_id)
         .await
         .unwrap();
-    assert_eq!(report.reply.as_deref(), Some("echo: hello"));
+    let SubmissionOutcome::Executed(run) = report.outcome else {
+        panic!("the accepted input must be executed");
+    };
+    assert_eq!(run.reply.as_deref(), Some("echo: hello"));
 
     // 先退役 Runtime 再撤销模型服务；退役动作必须收敛 worker 并关闭受理门禁。
     assert!(
         builtin
-            .unmount(&PluginId::from(AgentRuntimeController::NAME))
+            .unmount(&PluginId::from(AgentRuntimeService::NAME))
             .await
             .unwrap()
     );
@@ -77,7 +96,8 @@ async fn published_model_service_is_used_by_the_runtime_and_retired_with_it() {
             .unwrap()
     );
     assert_eq!(
-        controller
+        runtime
+            .api
             .run_agent(RunAgentRequest::new(
                 "session".into(),
                 Prompt::text("again"),

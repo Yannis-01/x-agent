@@ -18,6 +18,7 @@ crates/
       <插件>-contracts/               # 各业务插件的契约子 crate
       core-plugin-catalog/           # 由插件清单生成的逻辑插件目录数据
     plugins/<L1>/<L2>/               # 每个已交付 L2 唯一一个 Plugin Crate
+    plugins/session-controller/      # 面向宿主的编排插件直接位于 plugins/ 下，不占业务域
   compatibility/
     external-wire/                  # 当前 Worker Protobuf 编译与传输类型
     ecosystem-registry/             # 以下为待实现技术模块的说明，非空 Cargo crate
@@ -49,7 +50,9 @@ Cordis 运行时不在本仓：`cordis-rs`、`cordis-plugin-sdk`、`cordis-loade
 
 ## L2 与实现
 
-固定设计基线包含 33 个逻辑位置，本仓额外交付平台插件 `http_server`、`storage` 和 `local_subprocess_executor`。本仓的权限与审批属于业务插件，协议和实现放在同一个插件 crate 里，另交付 `permission` 和 `permission_approval` 两个插件。合计 32 个平台位置与 6 个企业位置，其中 31 个位置有可运行 MVP，7 个按 SSOT 4.4 仅预留 ID/端口，不创建空实现目录。`contracts/core-plugins.json` 固定逻辑归属和交付状态，`scripts/generate_core_plugin_catalog.py` 生成 Rust 描述符，不能手改生成文件。
+业务插件归属下表中的一个 L1 业务域，目录为 `crates/core/plugins/<L1>/<L2>/`。协调多个业务域、直接面向宿主的编排插件不占业务域，直接放在 `crates/core/plugins/<L2>/`；这类位置由 `scripts/check_plugin_boundaries.py` 的 `ROOT_LEVEL_PLUGINS` 逐个登记，未登记的扁平目录仍被门禁拒绝。
+
+固定设计基线包含 33 个逻辑位置，本仓额外交付平台插件 `http_server`、`storage` 和 `local_subprocess_executor`。本仓的权限与审批属于业务插件，协议和实现放在同一个插件 crate 里，另交付 `permission` 和 `permission_approval` 两个插件。合计 32 个平台位置与 6 个企业位置，其中 31 个位置有可运行 MVP，7 个按 SSOT 4.4 仅预留 ID/端口，不创建空实现目录。`contracts/core-plugins.json` 固定逻辑归属和交付状态，`scripts/generate_core_plugin_catalog.py` 生成 Rust 描述符，不能手改生成文件。另有本仓新增的编排插件 `session_controller`，不属于上述设计基线；清单合计 41 个位置，其中 34 个位置有可运行 MVP。
 
 产品 CLI 使用 `crates/common/cmdline-host` 和 `crates/common/cli-framework` 两个独立的 L0 插件。它们从各自的 `src/plugin.rs` 导出 Cordis 适配，复用 `crates/core/contracts/cmdline-contracts` 中的公共接口。CodeAgent 的版本和帮助由独立 L2 插件 `cli_flag_commands` 提供，`serve` 命令及其启动请求、Service 槽由独立 L2 插件 `cli_serve_commands` 提供，`permission` 命令及其数据端口由独立 L2 插件 `cli_permission_commands` 提供。
 
@@ -95,6 +98,7 @@ Cordis 运行时不在本仓：`cordis-rs`、`cordis-plugin-sdk`、`cordis-loade
 | `infrastructure` | `kia_checks` | `—` | 仅预留契约 |
 | `observability` | `observability_service` | `codeagent-plugin-observability-service` | MVP |
 | `infrastructure` | `local_subprocess_executor` | `codeagent-plugin-local-subprocess-executor` | MVP |
+| —（根层） | `session_controller` | `codeagent-plugin-session-controller` | MVP，`prompt_async` 与 `abort` 两条会话控制路由 |
 
 合并到同一 L2 的组件保留职责模块：会话包含 `sessions/turn_storage/storage`；Agent Runtime 包含 `agent_loop/application/effects/recovery`；后台任务包含 `background/scheduler`；SDK 接入包含 `edge/events/notifications/sse_event_bus`（SSE 事件总线：汇聚、per-session 积压、回放与两条事件流端点的流适配）；授权包含 `gateway/approval`；隔离包含 `executor/worker_host/wasm_host`。组件 Cordis 类型仍用于兼容现有装配，描述符和工厂统一归属父 L2，不再用多个 crate 冒充一个 L2。
 

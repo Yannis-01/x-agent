@@ -11,6 +11,9 @@ PLUGIN_DOMAINS = {
     "execution-and-scheduling", "interfaces-and-services",
     "agent-permissions-and-security", "infrastructure", "observability",
 }
+# Host-facing composition plugins that coordinate several domains sit directly under
+# plugins/ instead of claiming one business domain. Their domain label is the directory name.
+ROOT_LEVEL_PLUGINS = {"session-controller"}
 WIRE_DEPENDENCIES = {"serde", "serde_json", "schemars"}
 NON_CODE = re.compile(
     r"//[^\n]*|/\*|(?P<raw>(?:br|cr|r)(?P<hashes>\#*)\")|(?:b|c)?\""
@@ -237,9 +240,13 @@ def ownership_problems(location, manifest):
         return []
     problems = []
     ownership = manifest.get("package", {}).get("metadata", {}).get("codeagent", {})
-    if len(location.parts) != 5 or location.parts[3] not in PLUGIN_DOMAINS:
+    if len(location.parts) == 4 and location.name in ROOT_LEVEL_PLUGINS:
+        owner = location.name
+    elif len(location.parts) == 5 and location.parts[3] in PLUGIN_DOMAINS:
+        owner = location.parts[3]
+    else:
         return [f"{location}: plugins belong in crates/core/plugins/<business-domain>/<L2>"]
-    if ownership.get("domain") != location.parts[3]:
+    if ownership.get("domain") != owner:
         problems.append(f"{location}: package.metadata.codeagent.domain must match its business directory")
     expected = location.name.replace("-", "_")
     if ownership.get("plugin_id") != expected or ownership.get("logical_plugins") != [expected]:

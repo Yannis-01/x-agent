@@ -2,15 +2,12 @@
 
 pub use crate::v1::plugin::{Activation, AgentRuntimePlugin};
 
-use crate::AgentRuntimeController;
+use crate::AgentRuntime;
+use agent_runtime_contracts::services::execution_and_scheduling::AgentRuntimeService;
 use context_management_contracts::context::service::ContextService;
 use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, ResourceError, Service};
 use model_access_contracts::inference::LlmRuntimeApi;
 use std::{convert::Infallible, io, sync::Arc};
-
-impl Service for AgentRuntimeController {
-    const NAME: &'static str = crate::PLUGIN_ID;
-}
 
 /// 宿主发布给 V2 Loop 的模型调用接口。
 #[derive(Clone)]
@@ -72,18 +69,18 @@ impl Plugin for AgentRuntimePlugin {
         Ok(())
     }
 
-    /// 按阶段使用宿主提供的可选服务。
+    /// 会话上下文由上下文插件提供，缺少它时 Runtime 无法受理任何输入；模型是可选服务。
     fn inject(&self, _: &Self::Input) -> InjectSpec {
         InjectSpec::none()
-            .optional::<ContextService>()
+            .require::<ContextService>()
             .optional::<LlmRuntimeService>()
     }
 
-    /// 只实例化 Controller 并发布到当前 Cordis 上下文；代次清理在 `new` 内登记。
+    /// 只实例化 Runtime 并以契约类型发布到当前 Cordis 上下文；代次清理在 `new` 内登记。
     async fn apply(&self, ctx: PluginRunContext, _: &Self::Input) -> io::Result<()> {
-        let controller =
-            Arc::new(AgentRuntimeController::new(ctx.clone()).map_err(io::Error::other)?);
-        ctx.provide(controller).map_err(io::Error::other)?;
+        let api = AgentRuntime::new(ctx.clone()).map_err(io::Error::other)?;
+        ctx.provide(Arc::new(AgentRuntimeService { api: Box::new(api) }))
+            .map_err(io::Error::other)?;
         Ok(())
     }
 }

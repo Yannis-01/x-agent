@@ -17,7 +17,7 @@ class SsotLayout(unittest.TestCase):
         for item in data["plugins"]:
             (root/"crates/core/plugins"/item["domain"]).mkdir(parents=True,exist_ok=True)
             if item["delivery"]=="reserved":continue
-            directory=root/item["directory"];directory.mkdir(parents=True)
+            directory=root/item["directory"];directory.mkdir(parents=True,exist_ok=True)
             (directory/"Cargo.toml").write_text('[package]\nname="'+item["package"]+'"\nversion="0.1.0"\n[package.metadata.codeagent]\nplugin_id="'+item["plugin_id"]+'"\nlogical_plugins=["'+item["plugin_id"]+'"]\n',encoding="utf-8")
             for file in ["src/plugin.rs","src/descriptor.rs","src/plugin/factory.rs","tests/plugin.rs","tests/contract.rs"]:
                 path=directory/file;path.parent.mkdir(parents=True,exist_ok=True);path.write_text("",encoding="utf-8")
@@ -52,3 +52,25 @@ class SsotLayout(unittest.TestCase):
         data["plugins"] = [item for item in data["plugins"] if item["plugin_id"] != "storage"]
         (root / "contracts/core-plugins.json").write_text(json.dumps(data), encoding="utf-8")
         self.assertIn("Core requires one additional storage plugin", CHECKER.check_layout(root, members))
+
+    def test_session_controller_is_required_in_addition_to_the_design_baseline(self):
+        root, data, members = self.fixture()
+        data["plugins"] = [item for item in data["plugins"] if item["plugin_id"] != "session_controller"]
+        (root / "contracts/core-plugins.json").write_text(json.dumps(data), encoding="utf-8")
+        problems = CHECKER.check_layout(root, members)
+        self.assertIn("Core requires one additional session_controller plugin", problems)
+
+    def test_domain_set_is_the_eight_business_domains_plus_declared_root_level_plugins(self):
+        root, data, members = self.fixture()
+        for item in data["plugins"]:
+            if item["plugin_id"] == "session_controller":
+                item["domain"] = "undeclared-root-plugin"
+                item["directory"] = "crates/core/plugins/undeclared-root-plugin"
+        (root / "contracts/core-plugins.json").write_text(json.dumps(data), encoding="utf-8")
+        self.assertIn("SSOT requires eight L1 domains plus the declared root-level plugins", CHECKER.check_layout(root, members))
+
+    def test_a_business_domain_cannot_be_dropped(self):
+        root, data, members = self.fixture()
+        data["plugins"] = [item for item in data["plugins"] if item["domain"] != "observability"]
+        (root / "contracts/core-plugins.json").write_text(json.dumps(data), encoding="utf-8")
+        self.assertIn("SSOT requires eight L1 domains plus the declared root-level plugins", CHECKER.check_layout(root, members))

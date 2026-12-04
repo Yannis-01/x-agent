@@ -41,9 +41,6 @@ mod write_json;
 #[path = "tests/admission.rs"]
 mod admission;
 
-#[path = "session_controller/tests.rs"]
-mod session_controller;
-
 #[path = "../../../../../apps/server/tests/support/wasi_component.rs"]
 pub(crate) mod wasi_component;
 

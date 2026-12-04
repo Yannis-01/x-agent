@@ -315,6 +315,13 @@
       "directory": "crates/core/plugins/interfaces-and-services/cli-permission-commands",
       "package": "codeagent-plugin-cli-permission-commands",
       "delivery": "mvp"
+    },
+    {
+      "plugin_id": "session_controller",
+      "domain": "session-controller",
+      "directory": "crates/core/plugins/session-controller",
+      "package": "codeagent-plugin-session-controller",
+      "delivery": "mvp"
     }
   ],
   "required_directories": [

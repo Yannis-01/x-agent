@@ -2,7 +2,7 @@
 import json
 from pathlib import Path
 import tomllib
-from check_plugin_boundaries import workspace_members
+from check_plugin_boundaries import PLUGIN_DOMAINS, ROOT_LEVEL_PLUGINS, workspace_members
 ROOT=Path(__file__).resolve().parents[1]
 # The reviewed Core baseline has 30 identities. The model domain design adds these L2 crates.
 MODEL_DESIGN_ADDITIONS={"cac_llm","model_custom","model_selection"}
@@ -12,6 +12,8 @@ STORAGE_DESIGN_ADDITIONS={"storage"}
 CLI_DESIGN_ADDITIONS={"cli_serve_commands","cli_permission_commands"}
 # The permission and approval plugin design adds these two L2 crates.
 PERMISSION_DESIGN_ADDITIONS={"permission","permission_approval"}
+# The session-controller design adds one host-facing plugin directly under plugins/.
+SESSION_CONTROLLER_DESIGN_ADDITIONS={"session_controller"}
 def check_layout(root, members=None):
     root=root.resolve();data=json.loads((root/"contracts/core-plugins.json").read_text(encoding="utf-8"));problems=[]
     entries=data["plugins"];ids=[entry["plugin_id"] for entry in entries]
@@ -21,14 +23,17 @@ def check_layout(root, members=None):
     if ids.count("local_subprocess_executor") != 1:
         problems.append("Core requires one additional local_subprocess_executor plugin")
     expected_count=(baseline_count+2+len(MODEL_DESIGN_ADDITIONS)+len(STORAGE_DESIGN_ADDITIONS)
-                   +len(PERMISSION_DESIGN_ADDITIONS)+len(CLI_DESIGN_ADDITIONS))
+                   +len(PERMISSION_DESIGN_ADDITIONS)+len(CLI_DESIGN_ADDITIONS)
+                   +len(SESSION_CONTROLLER_DESIGN_ADDITIONS))
     if ids.count("storage") != 1:
         problems.append("Core requires one additional storage plugin")
+    if ids.count("session_controller") != 1:
+        problems.append("Core requires one additional session_controller plugin")
     if len(set(ids))!=len(ids):problems.append("Core requires unique logical plugin identities")
     if len(entries)!=expected_count or not (MODEL_DESIGN_ADDITIONS|STORAGE_DESIGN_ADDITIONS|PERMISSION_DESIGN_ADDITIONS|CLI_DESIGN_ADDITIONS).issubset(ids):
         additions=", ".join(sorted(MODEL_DESIGN_ADDITIONS))
         problems.append(f"Core requires {baseline_count} baseline logical identities plus http_server, storage, local_subprocess_executor, permission, permission_approval, cli_serve_commands, cli_permission_commands and {additions}")
-    if len({entry["domain"] for entry in entries})!=8:problems.append("SSOT requires eight L1 domains")
+    if {entry["domain"] for entry in entries}!=set(PLUGIN_DOMAINS)|ROOT_LEVEL_PLUGINS:problems.append("SSOT requires eight L1 domains plus the declared root-level plugins")
     expected={root/entry["directory"]:entry for entry in entries if entry["delivery"]!="reserved"}
     reserved=[entry for entry in entries if entry["delivery"]=="reserved"]
     if len(reserved)!=7:problems.append("Update the reviewed undelivered-capability baseline before changing the reserved set")
@@ -62,4 +67,4 @@ if __name__=="__main__":
     violations=check_layout(ROOT)
     for violation in violations:print(violation)
     if violations:raise SystemExit(1)
-    print("Core SSOT layout is valid: 40 logical IDs, 33 MVP crates, 7 explicitly reserved capabilities; cross-repository extraction remains separate.")
+    print("Core SSOT layout is valid: 41 logical IDs, 34 MVP crates, 7 explicitly reserved capabilities; cross-repository extraction remains separate.")

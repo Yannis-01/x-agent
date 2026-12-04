@@ -491,10 +491,9 @@ impl LocalService {
                     plugins.feature_flags.map_or_else(FeatureFlagStartup::default, |factory| factory()),
                 )
                 .await?;
-                // 持久 Turn 由 V1 内核直接执行；V2 控制器只服务 prompt_async 与 abort 接口。
-                let agent_controller =
-                    runtime_plugins::mount_v2(&mut runtime, plugins.agent_model).await?;
-                state.bind_agent_controller(agent_controller);
+                // 持久 Turn 由 V1 内核直接执行；V2 Runtime 的 HTTP 入口由 session-controller 插件注册。
+                runtime_plugins::mount_v2(&mut runtime, plugins.agent_model).await?;
+                runtime_plugins::mount_session_controller(&mut runtime).await?;
                 let devices = runtime
                     .mount_service::<_, crate::device_credentials::DeviceCredentials>(
                         crate::device_credentials::DeviceCredentialsPlugin,

@@ -5,3 +5,5 @@ mod conversation_history;
 pub mod loop_runtime;
 /// 按 Session 路由输入，管理实例代次、受理门禁和 worker 的关闭。
 pub mod runtime;
+/// 取得或创建会话的上下文访问句柄，供 Runtime 与 Loop 共用。
+mod session_context;

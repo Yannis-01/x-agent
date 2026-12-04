@@ -44,7 +44,6 @@ pub(crate) mod plugin_admin;
 mod plugin_installation;
 pub use plugin_installation::{install_local_plugin, revoke_local_plugin};
 mod plugin_inventory;
-mod session_controller;
 mod tool_fingerprint;
 pub use tool_fingerprint::compose_fingerprints;
 mod wasi_memory;
@@ -186,15 +185,6 @@ fn router_with_transport(
         .route(
             "/api/v1/sessions/{session_id}/turns",
             post(turns::submit_turn),
-        )
-        .route(
-            session_controller::PROMPT_ASYNC_PATH,
-            post(session_controller::prompt_async_handler)
-                .layer(axum::extract::DefaultBodyLimit::max(64 * 1024)),
-        )
-        .route(
-            session_controller::ABORT_PATH,
-            post(session_controller::abort_handler),
         )
         .route("/api/v1/turns/{turn_id}/cancel", post(turns::cancel_turn))
         .route("/api/v1/turns/{turn_id}/resume", post(turns::resume_turn))

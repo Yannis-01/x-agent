@@ -1,11 +1,12 @@
 #![allow(dead_code)]
 
 use codeagent_plugin_agent_runtime::plugin::LlmRuntimeService;
+pub use context_management_contracts::context::service::ContextService;
 use context_management_contracts::{
     BoxFuture, SessionId,
     context::{
         ContextApi, ContextCommandArgs, ContextContext, ContextContextApi, ContextData,
-        NormalizedTokenUsage, RequestContext, ViewError, service::ContextService,
+        NormalizedTokenUsage, RequestContext, ViewError,
     },
     pending_deps::QuerySource,
     session::MessageRevision,
@@ -15,8 +16,12 @@ use model_access_contracts::inference::*;
 use std::{
     convert::Infallible,
     num::NonZeroU32,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU32, Ordering},
+    },
 };
+use tokio::sync::{Notify, mpsc};
 
 pub async fn publish_model(runtime: &Runtime, model: impl LlmRuntimeApi + 'static) {
     runtime
@@ -44,7 +49,7 @@ pub async fn model_context(model: impl LlmRuntimeApi + 'static) -> (Runtime, Plu
     (runtime, plugin_ctx)
 }
 
-pub async fn publish_context(runtime: &Runtime, context: TestContext) {
+pub async fn publish_context(runtime: &Runtime, context: impl ContextApi + 'static) {
     runtime
         .context()
         .plugin(
@@ -157,6 +162,107 @@ impl ContextContextApi for TestContext {
                 tools: Vec::new(),
             })
         })
+    }
+
+    fn get_usage<'a>(
+        &'a self,
+        _: &'a SessionId,
+        _: Option<MessageRevision>,
+    ) -> BoxFuture<'a, Result<Option<NormalizedTokenUsage>, ViewError>> {
+        unreachable!()
+    }
+
+    fn analyze_context<'a>(
+        &'a self,
+        _: &'a SessionId,
+        _: Option<MessageRevision>,
+        _: ModelRef,
+    ) -> BoxFuture<'a, Result<ContextData, ViewError>> {
+        unreachable!()
+    }
+
+    fn run_context_command<'a>(
+        &'a self,
+        _: &'a SessionId,
+        _: ContextCommandArgs,
+        _: ModelRef,
+    ) -> BoxFuture<'a, Result<ContextData, ViewError>> {
+        unreachable!()
+    }
+}
+
+/// 可在获取会话时停住的上下文替身，用于检验准备过程中的释放与关停。
+///
+/// 第 `block_at` 次获取会话时（从 1 开始计数）先发出 `started`，然后停住，
+/// 直到调用 [`Self::release`]；0 表示从不停住。
+#[derive(Clone)]
+pub struct BlockingContext {
+    block_at: u32,
+    gets: Arc<AtomicU32>,
+    started: mpsc::UnboundedSender<()>,
+    resumed: Arc<Notify>,
+}
+
+impl BlockingContext {
+    /// 创建替身；返回的接收端在替身停住时收到通知。
+    pub fn new(block_at: u32) -> (Self, mpsc::UnboundedReceiver<()>) {
+        let (started, started_rx) = mpsc::unbounded_channel();
+        (
+            Self {
+                block_at,
+                gets: Arc::default(),
+                started,
+                resumed: Arc::default(),
+            },
+            started_rx,
+        )
+    }
+
+    /// 放行停住的获取请求；没有停住的请求时没有效果。
+    pub fn release(&self) {
+        self.resumed.notify_one();
+    }
+}
+
+impl ContextApi for BlockingContext {
+    fn get_session_context<'a>(
+        &'a self,
+        _: &'a SessionId,
+    ) -> BoxFuture<'a, Result<Option<ContextContext>, ViewError>> {
+        Box::pin(async move {
+            let nth = self.gets.fetch_add(1, Ordering::SeqCst) + 1;
+            if nth == self.block_at {
+                let _ = self.started.send(());
+                self.resumed.notified().await;
+            }
+            Ok(None)
+        })
+    }
+
+    fn create_session_context<'a>(
+        &'a self,
+        _: &'a SessionId,
+    ) -> BoxFuture<'a, Result<ContextContext, ViewError>> {
+        Box::pin(async move { Ok(Arc::new(self.clone()) as ContextContext) })
+    }
+
+    fn delete_session_context<'a>(
+        &'a self,
+        _: &'a SessionId,
+    ) -> BoxFuture<'a, Result<(), ViewError>> {
+        unreachable!("the runtime never deletes a session context")
+    }
+}
+
+impl ContextContextApi for BlockingContext {
+    fn get_request_context<'a>(
+        &'a self,
+        _: &'a SessionId,
+        _: Option<MessageRevision>,
+        _: ModelRef,
+        _: QuerySource,
+    ) -> BoxFuture<'a, Result<RequestContext, ViewError>> {
+        unreachable!("the runtime never assembles a request context")
     }
 
     fn get_usage<'a>(

@@ -16,6 +16,7 @@ use crate::{
     turn_runner::{TurnContextPlugin, TurnContextService},
     turns::{TurnAdmissionPlugin, TurnAdmissionService},
 };
+use agent_runtime_contracts::services::AgentRuntimeService;
 use codeagent_plugin_agent_runtime::v1::application::{AppPlugin, AppService};
 use codeagent_plugin_agent_runtime::v1::recovery::{RecoveryPlugin, RecoveryService};
 use codeagent_plugin_configuration_and_feature_flags::{
@@ -43,12 +44,12 @@ use codeagent_plugin_session_management::plugin::codeagent::transcript_jsonl::Tr
 use codeagent_plugin_session_management::storage::{
     SessionDeletionFence, SqliteSessionDeletionStore,
 };
+use configuration_and_feature_flags_contracts::services::feature_flags::FeatureFlagSdk;
 use context_management_contracts::context::service::{
     ContextAttachmentsService, ContextPromptService, ContextService, ContextTokenMeterService,
 };
 use context_management_contracts::session::service::{SessionMetaService, SessionService};
 use context_management_contracts::transcript::service::TranscriptService;
-use configuration_and_feature_flags_contracts::services::feature_flags::FeatureFlagSdk;
 use cordis_rs::{FiberState, Service};
 use core_contracts::PluginId;
 use std::{io, path::Path, sync::Arc};
@@ -237,7 +238,7 @@ pub(super) async fn mount_context(runtime: &mut BuiltinRuntime, data_dir: &Path)
 pub(super) async fn mount_v2(
     runtime: &mut BuiltinRuntime,
     model: Option<codeagent_plugin_agent_runtime::LlmRuntimeService>,
-) -> io::Result<Arc<codeagent_plugin_agent_runtime::AgentRuntimeController>> {
+) -> io::Result<Arc<AgentRuntimeService>> {
     if let Some(model) = model {
         runtime
             .mount_service::<_, codeagent_plugin_agent_runtime::LlmRuntimeService>(
@@ -247,11 +248,24 @@ pub(super) async fn mount_v2(
             .await?;
     }
     runtime
-        .mount_service::<_, codeagent_plugin_agent_runtime::v2::runtime::AgentRuntimeController>(
+        .mount_service::<_, AgentRuntimeService>(
             codeagent_plugin_agent_runtime::AgentRuntimePlugin,
             (),
         )
         .await
+}
+
+/// 挂载会话控制路由。它在 Runtime 之后挂载，依赖的服务此时都已发布；
+/// 自身不发布服务，路由随插件代次注册和撤销。
+pub(super) async fn mount_session_controller(runtime: &mut BuiltinRuntime) -> io::Result<()> {
+    runtime
+        .mount_handle(
+            PluginId::from(codeagent_plugin_session_controller::PLUGIN_ID),
+            codeagent_plugin_session_controller::SessionControllerPlugin,
+            (),
+        )
+        .await?;
+    Ok(())
 }
 
 pub(super) async fn mount_recovery(
@@ -293,7 +307,8 @@ pub(super) async fn retire(runtime: &mut BuiltinRuntime) -> io::Result<()> {
     file_system::retire(runtime).await?;
     for name in [
         crate::device_credentials::DeviceCredentials::NAME,
-        codeagent_plugin_agent_runtime::v2::runtime::AgentRuntimeController::NAME,
+        codeagent_plugin_session_controller::PLUGIN_ID,
+        AgentRuntimeService::NAME,
         codeagent_plugin_agent_runtime::LlmRuntimeService::NAME,
         MemoryService::NAME,
         WasiHostService::NAME,

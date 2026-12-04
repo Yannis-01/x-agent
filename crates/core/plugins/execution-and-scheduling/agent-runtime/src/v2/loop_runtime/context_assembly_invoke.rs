@@ -1,8 +1,9 @@
 use super::{LoopContext, LoopEngine};
 use agent_runtime_contracts::execution_and_scheduling::LoopErrorReason;
+use crate::v2::session_context::session_context;
 use context_management_contracts::{
     SessionId,
-    context::{ContextApi, ContextContext, RequestContext, ViewError, service::ContextService},
+    context::{ContextApi, RequestContext, ViewError, service::ContextService},
     pending_deps::QuerySource,
 };
 use cordis_plugin_sdk::ServiceLookupError;
@@ -113,22 +114,6 @@ async fn request_context(
         .await?
         .get_request_context(session_id, None, model, query_source)
         .await
-}
-
-async fn session_context(
-    api: &dyn ContextApi,
-    session_id: &SessionId,
-) -> Result<ContextContext, ViewError> {
-    if let Some(context) = api.get_session_context(session_id).await? {
-        return Ok(context);
-    }
-    match api.create_session_context(session_id).await {
-        Err(ViewError::SessionAlreadyExists) => api
-            .get_session_context(session_id)
-            .await?
-            .ok_or(ViewError::SessionNotFound),
-        result => result,
-    }
 }
 
 fn context_error(error: ViewError) -> (LoopErrorReason, String) {

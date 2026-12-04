@@ -1,12 +1,12 @@
 //! Runtime 的内部调度实现：受理输入、维护实例目录并按实例队列调度 worker。
 //!
-//! 本对象不实现对外契约，只提供固有方法供 `AgentRuntimeController` 调用；每组插件
-//! 代次由 Controller 创建一次，`sessionId → AgentInstance` 的目录因此天然共享。
+//! 本对象不实现对外契约，只提供固有方法供 `AgentRuntime` 调用；每组插件
+//! 代次由 Runtime 创建一次，`sessionId → AgentInstance` 的目录因此天然共享。
 
 use super::*;
 
-/// Runtime 的内部调度服务。它持有一次插件代次的全部调度状态和 Cordis 上下文。
-pub struct AgentRuntimeService<F: LoopFactory = DefaultLoopFactory, S = InMemorySessionDelegate> {
+/// Runtime 的内部调度器。它持有一次插件代次的全部调度状态和 Cordis 上下文。
+pub struct AgentRuntimeController<F: LoopFactory = DefaultLoopFactory> {
     /// 本次插件代次的 Cordis 上下文；创建实例时向下游传递。
     ctx: PluginRunContext,
     /// 本次插件代次的运行时标识，写入每个实例身份与报告归属校验。
@@ -15,45 +15,35 @@ pub struct AgentRuntimeService<F: LoopFactory = DefaultLoopFactory, S = InMemory
     runtime_config: Arc<RuntimeConfig>,
     /// 为每个 Run 创建独立句柄的装配；实例持有其共享引用。
     loop_factory: Arc<F>,
-    /// 在实例发布前查询、恢复或创建会话。
-    session_preparer: S,
     /// 启用上下文装配时记录的公开对话，供同一实例的后续输入复用。
     conversation_history: Option<ConversationHistory>,
     /// `SessionId → Creating | Live` 实例目录；创建占位与发布在同一把锁内完成。
     instance_directory: AgentRegistryHandle<F::Handle>,
 }
 
-impl AgentRuntimeService<DefaultLoopFactory, InMemorySessionDelegate> {
+impl AgentRuntimeController<DefaultLoopFactory> {
     /// 为本次代次装配带 Cordis 上下文的 Loop。
     pub fn init(ctx: PluginRunContext) -> Result<Self, AgentError> {
         let history = ConversationHistory::default();
         let loop_factory = DefaultLoopFactory::new()
             .with_plugin_ctx(ctx.clone())
             .with_conversation_history(history.clone());
-        Self::assemble(
-            ctx,
-            RuntimeConfig::default(),
-            loop_factory,
-            InMemorySessionDelegate::default(),
-            Some(history),
-        )
+        Self::assemble(ctx, RuntimeConfig::default(), loop_factory, Some(history))
     }
 }
 
-impl<F, S> AgentRuntimeService<F, S>
+impl<F> AgentRuntimeController<F>
 where
     F: LoopFactory + 'static,
     F::Handle: 'static,
-    S: SessionDelegate + 'static,
 {
-    /// 装配自定义 Loop 与会话准备实现，供组合根和测试替换执行侧。
+    /// 装配自定义 Loop，供组合根和测试替换执行侧；会话统一经上下文插件获取或创建。
     pub fn with_delegates(
         ctx: PluginRunContext,
         runtime_config: RuntimeConfig,
         loop_factory: F,
-        session_preparer: S,
     ) -> Result<Self, AgentError> {
-        Self::assemble(ctx, runtime_config, loop_factory, session_preparer, None)
+        Self::assemble(ctx, runtime_config, loop_factory, None)
     }
 
     /// 校验限额与默认模型，然后建立本次代次的实例目录。
@@ -61,7 +51,6 @@ where
         ctx: PluginRunContext,
         runtime_config: RuntimeConfig,
         loop_factory: F,
-        session_preparer: S,
         conversation_history: Option<ConversationHistory>,
     ) -> Result<Self, AgentError> {
         validate_runtime_config(&runtime_config)?;
@@ -70,7 +59,6 @@ where
             runtime_id: format!("runtime-{}", NEXT_RUNTIME.fetch_add(1, Ordering::Relaxed)).into(),
             runtime_config: Arc::new(runtime_config),
             loop_factory: Arc::new(loop_factory),
-            session_preparer,
             conversation_history,
             instance_directory: Arc::new(Mutex::new(AgentRegistry::default())),
         })
@@ -217,7 +205,7 @@ where
                         });
                         Err(reason.unwrap_or(AgentError::CreationInterrupted))
                     },
-                    prepared = timeout(self.runtime_config.creation_timeout, self.prepare_session(&request, true)) => {
+                    prepared = timeout(self.runtime_config.creation_timeout, self.prepare_session(&request)) => {
                         prepared.unwrap_or(Err(AgentError::CreationTimeout))
                     },
                 };
@@ -283,7 +271,7 @@ where
             InstanceAcquisition::Live(agent_instance) => {
                 timeout(
                     self.runtime_config.creation_timeout,
-                    self.prepare_session(&request, false),
+                    self.prepare_session(&request),
                 )
                 .await
                 .map_err(|_| AgentError::CreationTimeout)??;
@@ -318,13 +306,22 @@ where
         ))
     }
 
-    /// 首次创建时准备会话，已有实例只复用其已加载的会话。
-    async fn prepare_session(
-        &self,
-        request: &RunAgentRequest,
-        new_instance: bool,
-    ) -> Result<(), AgentError> {
-        session::prepare_session(&self.session_preparer, request, new_instance).await
+    /// 经上下文插件取得会话的上下文；会话尚未创建时由上下文插件创建。
+    async fn prepare_session(&self, request: &RunAgentRequest) -> Result<(), AgentError> {
+        let service = self
+            .ctx
+            .get::<ContextService>()
+            .map_err(|_| AgentError::SessionUnavailable)?;
+        let session_id = request.session_id.clone();
+        service
+            .call_async(|service, _| async move {
+                session_context(service.api.as_ref(), &session_id).await
+            })
+            .await
+            .map_err(|_| AgentError::SessionUnavailable)?
+            // Runtime 只负责确保会话上下文存在；装配请求上下文时由 Loop 自行读取。
+            .map(|_| ())
+            .map_err(|_| AgentError::SessionLoadFailed)
     }
 
     /// 只返回已发布实例，创建阶段的占位无法取得控制句柄。
