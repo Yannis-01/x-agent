@@ -578,6 +578,10 @@ def function_type_parameters(signature):
     return names, ""
 
 
+def service_type_of(path, symbols):
+    return symbols.get(re.sub(r"\s+", "", path))
+
+
 def cordis_service_calls(code, roots, inherited, bindings):
     """Track Cordis receivers using local type and constructor evidence."""
     code, children = split_scopes(code)
@@ -589,6 +593,7 @@ def cordis_service_calls(code, roots, inherited, bindings):
         if path.split("::", 1)[0] in local_modules:
             del symbols[path]
     symbols.update({f"{alias}::{name}": name for alias in aliases for name in framework_types})
+    symbols.update({f"::{root}::{name}": name for root in roots for name in framework_types})
     for item in expanded_imports(code):
         path, _, alias = item.partition(" as ")
         if path.endswith("::*"):
@@ -600,11 +605,8 @@ def cordis_service_calls(code, roots, inherited, bindings):
     for name in re.findall(r"\b(?:struct|enum|trait)\s+(\w+)", code):
         symbols.pop(name, None)
 
-    def type_of(path):
-        return symbols.get(re.sub(r"\s+", "", path).lstrip(":"))
-
     for name, path in re.findall(rf"\btype\s+(\w+)\s*=\s*({RUST_PATH})\s*;", code):
-        symbols[name] = type_of(path)
+        symbols[name] = service_type_of(path, symbols)
 
     def receiver_kind(kind, chain):
         for method in re.findall(r"\.\s*(\w+)", chain):
@@ -616,7 +618,7 @@ def cordis_service_calls(code, roots, inherited, bindings):
 
     service_contexts = {"Context", "PluginRunContext"}
     violations = {match[3] for match in SERVICE_TYPE.finditer(code)
-                  if type_of(match[1] or match[2]) in service_contexts}
+                  if service_type_of(match[1] or match[2], symbols) in service_contexts}
     bindings = dict(bindings)
     child_by_offset = {offset: child for child, _, offset in children}
 
@@ -668,11 +670,11 @@ def cordis_service_calls(code, roots, inherited, bindings):
             name, annotation = declaration.groups()
             expression = expression or ""
             annotated_type = re.fullmatch(rf"{RUST_REFERENCE}({RUST_PATH})\s*", annotation or "")
-            kind = type_of(annotated_type[1]) if annotated_type else None
+            kind = service_type_of(annotated_type[1], symbols) if annotated_type else None
             if not annotation:
                 constructor = re.match(rf"({RUST_PATH})\s*::\s*new\s*\(", expression)
                 copy = re.fullmatch(rf"{RUST_REFERENCE}(\w+)({CONTEXT_CHAIN})\s*", expression)
-                if constructor and type_of(constructor[1]) == "Runtime":
+                if constructor and service_type_of(constructor[1], symbols) == "Runtime":
                     kind = "Runtime"
                 elif copy:
                     kind = receiver_kind(bindings.get(copy[1]), copy[2])
@@ -696,10 +698,10 @@ def cordis_service_calls(code, roots, inherited, bindings):
             child_symbols = symbols
             if header:
                 type_parameters, signature = function_type_parameters(header[1])
-                child_symbols = {name: kind for name, kind in symbols.items()
-                                 if name not in type_parameters}
+                child_symbols = {path: kind for path, kind in symbols.items()
+                                 if path.split("::", 1)[0] not in type_parameters}
                 child_bindings = {
-                    name: child_symbols.get(re.sub(r"\s+", "", path).lstrip(":"))
+                    name: service_type_of(path, child_symbols)
                     for name, path in re.findall(
                         rf"(?:\(|,)\s*(?:mut\s+)?(\w+)\s*:\s*{RUST_REFERENCE}({RUST_PATH})\s*(?=[,)])",
                         signature,
@@ -713,9 +715,12 @@ def cordis_service_calls(code, roots, inherited, bindings):
                     if start <= offset < end:
                         for name in names:
                             child_bindings.pop(name, None)
+            if module:
+                child_symbols = {path: kind for path, kind in symbols.items()
+                                 if path.startswith("::")}
             violations.update(cordis_service_calls(
                 child, roots if module else roots - local_modules,
-                {} if module else child_symbols, {} if module else child_bindings,
+                child_symbols, {} if module else child_bindings,
             ))
     return violations
 

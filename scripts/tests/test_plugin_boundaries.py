@@ -177,6 +177,30 @@ fn unrelated<T>(ctx: &Ctx) { ctx.peek_service(); }
             CHECKER.cordis_service_calls(code, {"cordis_rs"}, {}, {}), {"peek_service"},
         )
 
+    def test_generic_parameter_shadows_relative_crate_paths(self):
+        code = """
+use cordis_rs as Framework;
+trait Business {
+    type Context: Registry;
+}
+fn relative<Framework: Business>(ctx: &Framework::Context) {
+    ctx.try_service();
+    {
+        let copy: &Framework::Context = ctx;
+        copy.try_service();
+        <Framework::Context>::try_service(copy);
+    }
+}
+fn absolute<cordis_rs: Business>(ctx: &::cordis_rs::Context) {
+    ctx.lookup_service();
+    <::cordis_rs::Context>::peek_service(ctx);
+}
+"""
+        self.assertEqual(
+            CHECKER.cordis_service_calls(code, {"cordis_rs"}, {}, {}),
+            {"lookup_service", "peek_service"},
+        )
+
     def test_nested_patterns_do_not_reuse_outer_cordis_binding(self):
         bodies = [
             "let callback = |ctx: &Business| { ctx.try_service(); };",
