@@ -55,7 +55,7 @@ members = [
     "crates/core/plugins/interfaces-and-services/http-server",
     "crates/core/plugins/interfaces-and-services/cli-flag-commands",
     "crates/core/plugins/interfaces-and-services/cli-serve-commands",
-    "crates/core/plugins/interfaces-and-services/cli-permission-commands",
+    "crates/core/plugins/interfaces-and-services/cli-plugin-commands",
     "crates/core/plugins/interfaces-and-services/sdk-integration",
     "crates/core/plugins/model-management/cac-llm",
     "crates/core/plugins/model-management/model-access",

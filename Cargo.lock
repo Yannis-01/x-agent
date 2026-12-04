@@ -909,7 +909,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "codeagent-plugin-cli-permission-commands"
+name = "codeagent-plugin-cli-plugin-commands"
 version = "0.1.0"
 dependencies = [
  "cli-framework",
@@ -920,6 +920,7 @@ dependencies = [
  "core-plugin-catalog",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
 ]
 
@@ -1730,7 +1731,7 @@ dependencies = [
  "codeagent-plugin-cac-llm",
  "codeagent-plugin-cli-flag-commands",
  "codeagent-plugin-cli-integration",
- "codeagent-plugin-cli-permission-commands",
+ "codeagent-plugin-cli-plugin-commands",
  "codeagent-plugin-cli-serve-commands",
  "codeagent-plugin-configuration-and-feature-flags",
  "codeagent-plugin-core-primitives",

@@ -297,17 +297,17 @@ pub const BUILTIN_PLUGINS: &[LogicalPluginDescriptor] = &[
         delivered: true,
     },
     LogicalPluginDescriptor {
+        plugin_id: "cli_plugin_commands",
+        domain: "interfaces-and-services",
+        directory: "crates/core/plugins/interfaces-and-services/cli-plugin-commands",
+        crate_name: Some("codeagent_plugin_cli_plugin_commands"),
+        delivered: true,
+    },
+    LogicalPluginDescriptor {
         plugin_id: "cli_serve_commands",
         domain: "interfaces-and-services",
         directory: "crates/core/plugins/interfaces-and-services/cli-serve-commands",
         crate_name: Some("codeagent_plugin_cli_serve_commands"),
-        delivered: true,
-    },
-    LogicalPluginDescriptor {
-        plugin_id: "cli_permission_commands",
-        domain: "interfaces-and-services",
-        directory: "crates/core/plugins/interfaces-and-services/cli-permission-commands",
-        crate_name: Some("codeagent_plugin_cli_permission_commands"),
         delivered: true,
     },
 ];
