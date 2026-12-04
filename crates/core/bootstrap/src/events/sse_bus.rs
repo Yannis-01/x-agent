@@ -84,7 +84,6 @@ pub(crate) async fn stream_instance_events(
             session_id: query.session_id,
         },
         heartbeat_interval: None,
-        last_event_id: last_event_id(&headers),
         termination: termination(stop, edge, state.clone(), headers.clone(), Some(scope)),
     };
     observe_response(sse_response(create_instance_sse_stream(
@@ -114,7 +113,6 @@ pub(crate) async fn stream_global_events(
             ..EventRouting::default()
         },
         heartbeat_interval: None,
-        last_event_id: last_event_id(&headers),
         termination: termination(stop, edge, state.clone(), headers.clone(), None),
     };
     observe_response(sse_response(create_global_sse_stream(
@@ -202,13 +200,6 @@ fn sse_response(stream: impl axum::response::IntoResponse) -> Response {
         );
     }
     response
-}
-
-fn last_event_id(headers: &HeaderMap) -> Option<String> {
-    headers
-        .get("last-event-id")
-        .and_then(|value| value.to_str().ok())
-        .map(str::to_owned)
 }
 
 async fn check_scope(
