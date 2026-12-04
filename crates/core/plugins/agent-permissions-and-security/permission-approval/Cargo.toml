@@ -71,3 +71,24 @@ features = ["rt", "macros", "time"]
 
 [ "dev-dependencies"."codeagent-plugin-configuration-and-feature-flags" ]
 "path" = "../../infrastructure/configuration-and-feature-flags"
+
+[dev-dependencies.codeagent-plugin-fs]
+path = "../../infrastructure/fs"
+
+[dev-dependencies.fs-contracts]
+workspace = true
+
+[dev-dependencies.codeagent-plugin-tool-fs]
+path = "../../tools-and-extensions/tool-fs"
+
+[dev-dependencies.codeagent-plugin-tool-shell]
+path = "../../tools-and-extensions/tool-shell"
+
+[dev-dependencies.codeagent-plugin-local-subprocess-executor]
+path = "../../infrastructure/local-subprocess-executor"
+
+[dev-dependencies.shell-contracts]
+workspace = true
+
+[dev-dependencies.tempfile]
+version = "3"
