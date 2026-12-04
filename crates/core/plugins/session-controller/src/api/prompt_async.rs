@@ -5,8 +5,8 @@ use super::{
     runtime_unavailable, unauthenticated, valid_session_id,
 };
 use agent_runtime_contracts::execution_and_scheduling::{
-    AgentId, AgentOptions, Prompt, PromptPart, RunAgentReceipt, RunAgentRequest, RunDisposition,
-    ToolPolicy,
+    AgentId, AgentOptions, ModelRef, Prompt, PromptPart, RunAgentReceipt, RunAgentRequest,
+    RunDisposition, ToolPolicy,
 };
 use axum::{
     Json,
@@ -169,6 +169,7 @@ async fn submit_prompt(
         tools,
         allowed_tools,
         agent,
+        model,
         ..
     } = prompt_request;
     let prompt = prompt_from_parts(parts).map_err(|error| {
@@ -179,9 +180,10 @@ async fn submit_prompt(
         Box::new(problem("validation", detail, false))
     })?;
     // 同一会话复用实例时配置必须一致，因此这里只映射请求里能稳定表达的项；
-    // 模型、系统提示词等仍由运行时补全。
+    // 系统提示词等仍由运行时补全，模型未传时留空，由模型服务解析。
     let mut options = AgentOptions::new(AgentId::new(session_id.to_owned()), "main");
     options.agent_type = agent_type(agent);
+    options.model = model.map(|model| ModelRef::new(model.provider_id, model.model_id));
     options.tool_policy = tool_policy(tools, allowed_tools);
     let request = RunAgentRequest::new(SessionId::from(session_id.to_owned()), prompt, options);
     let receipt = generation

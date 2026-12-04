@@ -1,8 +1,8 @@
 //! 通过真实 HTTP 服务在进程内请求两条路由，检验路由注册、会话可见性与代次退役。
 
 use agent_runtime_contracts::execution_and_scheduling::{
-    AbortDisposition, AbortReceipt, AgentError, AgentOptions, AgentSnapshot, Prompt, PromptPart,
-    RunAgentReceipt, RunDisposition, RuntimeLifecycle, ShutdownMode, SubmissionId,
+    AbortDisposition, AbortReceipt, AgentError, AgentOptions, AgentSnapshot, ModelRef, Prompt,
+    PromptPart, RunAgentReceipt, RunDisposition, RuntimeLifecycle, ShutdownMode, SubmissionId,
     SubmissionOutcome, SubmissionReport, ToolPolicy,
 };
 use agent_runtime_contracts::services::execution_and_scheduling::{
@@ -249,6 +249,14 @@ fn prompt_body(text: &str) -> String {
     serde_json::json!({ "parts": [{ "type": "text", "text": text }] }).to_string()
 }
 
+fn prompt_body_with_model(text: &str, provider: &str, model: &str) -> String {
+    serde_json::json!({
+        "parts": [{ "type": "text", "text": text }],
+        "model": { "providerID": provider, "modelID": model },
+    })
+    .to_string()
+}
+
 #[tokio::test]
 async fn prompt_async_accepts_input() {
     let host = start().await;
@@ -282,6 +290,32 @@ async fn prompt_async_accepts_input() {
     assert_eq!(options.agent_name, "main");
     assert!(options.agent_type.is_empty());
     assert!(options.tool_policy.is_none());
+    assert!(
+        options.model.is_none(),
+        "a request without a model must leave it unset"
+    );
+}
+
+/// 请求体里的模型必须原样进入实例配置，Runtime 再按该模型发起推理。
+#[tokio::test]
+async fn prompt_async_forwards_the_requested_model_to_the_runtime() {
+    let host = start().await;
+    host.mount().await;
+    let response = host
+        .send(
+            axum::http::Method::POST,
+            PROMPT_PATH,
+            &prompt_body_with_model("hello", "provider", "model"),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    let runs = host.runtime.runs.lock().expect("runs lock");
+    let (_, _, options) = &runs[0];
+    assert_eq!(
+        options.model,
+        Some(ModelRef::new("provider", "model")),
+        "the requested model must reach the runtime unchanged"
+    );
 }
 
 #[tokio::test]
