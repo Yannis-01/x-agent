@@ -26,6 +26,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crate::HttpsCodecRegistry;
+
 #[cfg(test)]
 #[path = "../tests/unit/inference.rs"]
 mod tests;
@@ -41,7 +43,19 @@ pub struct CodecRegistry {
     pub register: fn(ProtocolProfile, Arc<dyn ProtocolCodec>) -> Result<CodecHandle, CoreError>,
 }
 
-pub type StreamObserver =
+impl CodecRegistry {
+    /// Uses the same protocol registry as the built-in HTTPS gateways.
+    pub fn https_builtins() -> Self {
+        Self {
+            contains: |profile| HttpsCodecRegistry::builtins().contains(profile),
+            register: |profile, codec| {
+                HttpsCodecRegistry::builtins().register_native(profile, codec)
+            },
+        }
+    }
+}
+
+type StreamObserver =
     for<'a> fn(core_contracts::ModelChunkStream<'a>) -> core_contracts::ModelChunkStream<'a>;
 
 #[derive(Clone, Copy)]
