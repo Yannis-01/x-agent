@@ -183,10 +183,18 @@ async fn mount_permissions(
     use codeagent_plugin_permission::contracts::services::permission_rules::EditPermissionRulesService;
     use codeagent_plugin_permission_approval::contracts::services::permission_approval::PermissionApprovalService;
 
+    // 工具运行时已挂载时，把它的授权范围交给权限插件，权限插件据此登记 plan 模式的两个工具。
+    let permission_config = codeagent_plugin_permission::PermissionConfig {
+        tool_scope: state
+            .tool_runtime
+            .as_ref()
+            .map(|handle| handle.authority.root_scope()),
+        ..Default::default()
+    };
     runtime
         .mount_service::<_, SessionPermissionModeService>(
             codeagent_plugin_permission::PermissionEvaluatePlugin,
-            codeagent_plugin_permission::PermissionConfig::default(),
+            permission_config,
         )
         .await?;
     // 规则编辑服务只在配置模块可读写时提供；没有它时，规则接口和"始终允许"写入规则不可用。

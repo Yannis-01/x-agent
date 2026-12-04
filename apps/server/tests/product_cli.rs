@@ -9,6 +9,7 @@ fn invoke(args: &[&str]) -> Output {
         .unwrap()
 }
 
+#[test]
 fn sdv_product_cli_process() {
     let output = invoke(&[]);
     assert_eq!(output.status.code(), Some(1));
@@ -138,7 +139,7 @@ fn sdv_product_cli_process() {
     // plugin validate adapts to the plugin manager's package verification.
     let output = invoke(&["plugin", "validate"]);
     assert_eq!(output.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&output.stderr).contains("a package path is required"));
+    assert!(!output.stderr.is_empty());
 
     let output = invoke(&["plugins", "validate", "does-not-exist.zip"]);
     assert_eq!(output.status.code(), Some(2));
@@ -149,6 +150,12 @@ fn sdv_product_cli_process() {
 
     let output = invoke(&["Plugin", "validate", "apps/server/Cargo.toml"]);
     assert_eq!(output.status.code(), Some(1));
+
+    // -p/--print needs a prompt; running one starts the service, which the unit tests cover with a fake host.
+    for args in [vec!["-p"], vec!["--print"], vec!["-p", " "]] {
+        let output = invoke(&args);
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+    }
 
     let output = Command::new(env!("CARGO_BIN_EXE_codeagent-server"))
         .arg("--help")

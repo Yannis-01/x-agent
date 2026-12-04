@@ -37,7 +37,8 @@ fn global_event_types_keep_v1_egress_contract() {
             "session.archived",
             "session.restored",
             "session.deleted",
+            "permission.replied",
         ],
-        "会话生命周期类型只增不减"
+        "本系统新增的类型只增不减"
     );
 }
