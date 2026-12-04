@@ -21,6 +21,19 @@ pub struct ToolInputRewriterConfig {
 }
 pub struct ToolInputRewriterPlugin;
 impl ToolInputRewriterPlugin {
+    /// Install the producer and return the scoped context it listens in.
+    /// Wrappers that belong to the same generation must register through this
+    /// context so they share the producer's event namespace.
+    pub async fn install_scoped(
+        context: PluginRunContext,
+        config: &ToolInputRewriterConfig,
+    ) -> Result<
+        (ToolInputRewriteRegistration, PluginRunContext),
+        super::runtime::ToolRuntimeProviderError,
+    > {
+        install(context, config).await
+    }
+
     /// Install the same owned producer inside a business plugin's Cordis
     /// generation. The returned exact receipt can make its definition require
     /// this conversion; teardown withdraws the producer with that generation.
@@ -28,7 +41,7 @@ impl ToolInputRewriterPlugin {
         context: PluginRunContext,
         config: &ToolInputRewriterConfig,
     ) -> Result<ToolInputRewriteRegistration, super::runtime::ToolRuntimeProviderError> {
-        install(context, config).await
+        install(context, config).await.map(|(receipt, _)| receipt)
     }
 }
 
@@ -57,7 +70,10 @@ impl Plugin for ToolInputRewriterPlugin {
 async fn install(
     context: PluginRunContext,
     config: &ToolInputRewriterConfig,
-) -> Result<ToolInputRewriteRegistration, super::runtime::ToolRuntimeProviderError> {
+) -> Result<
+    (ToolInputRewriteRegistration, PluginRunContext),
+    super::runtime::ToolRuntimeProviderError,
+> {
     let runtime = context
         .service_snapshot::<ToolRuntimeService>()
         .map_err(|_| ToolRuntimeError::Unavailable)?;
@@ -65,11 +81,16 @@ async fn install(
     let binding = ToolInputRewriteBinding::new(
         config.scope.clone(),
         config.priority,
-        namespace,
+        namespace.clone(),
         EventRouting::TargetAndAncestors(context.context().event_scope().clone()),
         context.cancellation(),
     );
-    context.on_listen::<ToolInputRewriteEvent, _>(
+    // Each producer listens in its own namespace, so a call's rewrite step
+    // reaches exactly the producer whose receipt the definition requires.
+    let scoped = context
+        .with_event_namespace(namespace)
+        .map_err(|_| ToolRuntimeError::Unavailable)?;
+    scoped.on_listen::<ToolInputRewriteEvent, _>(
         ListenerOptions::global(),
         move |registration| {
             let layer = Arc::new(());
@@ -77,7 +98,7 @@ async fn install(
         },
     )?;
     let rewriter = config.rewriter.clone();
-    context.on(Listener::<ToolInputRewriteEvent>::around(
+    scoped.on(Listener::<ToolInputRewriteEvent>::around(
         move |_, request, _| Box::pin(Assessment::produce(request, rewriter.clone())),
     ))?;
     let owned = Arc::new(Mutex::new(None));
@@ -101,7 +122,7 @@ async fn install(
     let mut receipt = owned.lock().map_err(|_| ToolRuntimeError::Unavailable)?;
     let registration = runtime.register_rewrite(binding.clone())?;
     *receipt = Some(registration.clone());
-    Ok(registration)
+    Ok((registration, scoped))
 }
 
 #[cfg(test)]

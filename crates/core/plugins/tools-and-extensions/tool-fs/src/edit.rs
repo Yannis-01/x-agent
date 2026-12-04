@@ -184,6 +184,13 @@ pub(crate) fn definition(
         }),
         Arc::new(describe),
     )?
+    .with_effect(ToolEffect::Mutating)
+    .with_subject_path(Arc::new(|value| {
+        value
+            .get("file_path")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    }))
     .with_required_rewrites(vec![rewrite])
     .with_required_before(vec![policy])
     .with_validate_input(Arc::new(move |value| validate_effective(value, &validate_options)))

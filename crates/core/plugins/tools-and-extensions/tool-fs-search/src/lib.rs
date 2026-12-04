@@ -31,5 +31,5 @@ pub use kia_files::{
 pub use plugin::Factory;
 pub use plugin::{
     GlobConfig, GlobPlugin, GlobPluginError, GrepConfig, GrepPlugin, GrepPluginError,
-    glob_rewriter, grep_rewriter,
+    ToolFsSearchConfig, ToolFsSearchPlugin, ToolFsSearchPluginError, glob_rewriter, grep_rewriter,
 };

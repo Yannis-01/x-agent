@@ -6,9 +6,11 @@
 
 mod glob;
 mod grep;
+mod suite;
 
 pub use glob::{GlobConfig, GlobPlugin, GlobPluginError};
 pub use grep::{GrepConfig, GrepPlugin, GrepPluginError};
+pub use suite::{ToolFsSearchConfig, ToolFsSearchPlugin, ToolFsSearchPluginError};
 
 use crate::{GlobOptions, GrepEngineOptions};
 use std::sync::Arc;

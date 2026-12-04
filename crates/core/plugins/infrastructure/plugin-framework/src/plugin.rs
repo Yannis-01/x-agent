@@ -145,7 +145,7 @@ impl BuiltinRuntime {
             .map_err(io::Error::other)?;
         self.mounted.remove(index);
         if let Some(error) = report.cleanup_failures.first() {
-            return Err(io::Error::other(error.clone()));
+            return Err(io::Error::other(format!("{}: {error}", id.as_str())));
         }
         Ok(true)
     }
@@ -157,7 +157,7 @@ impl BuiltinRuntime {
             let count = self.mounted.len();
             if let Err(error) = self.unmount(&id).await {
                 if self.mounted.len() == count {
-                    return Err(error);
+                    return Err(io::Error::other(format!("{}: {error}", id.as_str())));
                 }
                 first_error.get_or_insert(error);
             }
