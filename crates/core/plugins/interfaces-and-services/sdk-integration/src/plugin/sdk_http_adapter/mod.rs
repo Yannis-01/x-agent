@@ -1,6 +1,7 @@
 //! Forward SDK requests to configured endpoints on the same host.
 /// Domain-specific forwarding rules registered at startup.
 pub mod conversions;
+mod error;
 /// Typed helpers for mapping request parameters and JSON responses.
 pub mod json;
 mod target;
@@ -10,7 +11,7 @@ use axum::{
     Router,
     extract::{FromRequestParts, Request},
     http::{Extensions, Uri},
-    response::{IntoResponse, Response},
+    response::Response,
 };
 use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext};
 use core_runtime_services::http_server::HttpServerService;
@@ -127,14 +128,14 @@ impl Plugin for SdkHttpAdapterPlugin {
 impl ForwardRoute {
     async fn forward(&self, targets: Router, path: &target::Target, request: Request) -> Response {
         if request.extensions().get::<Forwarded>().is_some() {
-            return StatusCode::LOOP_DETECTED.into_response();
+            return error::response(StatusCode::LOOP_DETECTED);
         }
         let (entry, body) = request.into_parts();
         let request = Request::from_parts(entry.clone(), body);
         let mut request = match self.request {
             Some(map) => match map(request).await {
                 Ok(request) => request,
-                Err(response) => return response,
+                Err(response) => return error::normalize(response).await,
             },
             None => request,
         };
@@ -144,7 +145,7 @@ impl ForwardRoute {
             request.extensions().get::<target::MappedTarget>(),
         ) {
             Ok(path) => path,
-            Err(status) => return status.into_response(),
+            Err(status) => return error::response(status),
         };
         *request.method_mut() = self.target_method.clone();
         *request.uri_mut() = Uri::from(path);
@@ -169,7 +170,7 @@ impl ForwardRoute {
             .unwrap_or_else(|never| match never {});
         match (response.status(), self.response) {
             (status, Some(map)) if status.is_success() && self.target_method != Method::HEAD => {
-                map(response).await
+                error::normalize(map(response).await).await
             }
             _ => response,
         }

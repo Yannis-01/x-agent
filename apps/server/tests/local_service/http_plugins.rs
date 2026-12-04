@@ -434,6 +434,23 @@ async fn custom_route_estimate_validates_input_and_retires_on_the_running_servic
         .await
         .unwrap();
     estimate.ready().await.unwrap();
+    use codeagent_plugin_sdk_integration::plugin::sdk_http_adapter::{
+        ForwardRoute, SdkHttpAdapterPlugin,
+    };
+    let adapter = service
+        .mount_plugin(
+            PluginId::from("test.estimate-adapter"),
+            SdkHttpAdapterPlugin,
+            vec![ForwardRoute::alias(
+                Method::POST,
+                "/api/v2/sdk-estimate/{project}",
+                Method::POST,
+                "/api/v2/plugin-demo/projects/{project}/estimate",
+            )],
+        )
+        .await
+        .unwrap();
+    adapter.ready().await.unwrap();
     let addr = service.local_addr().unwrap();
     let (stop, stopped) = oneshot::channel();
     let serve = tokio::spawn(service.serve_until(async {
@@ -470,6 +487,41 @@ async fn custom_route_estimate_validates_input_and_retires_on_the_running_servic
             .await
             .starts_with("HTTP/1.1 400")
     );
+    let wrong_types = serde_json::json!({"hours":"three","hourly_rate_cents":10});
+    let direct = request(
+        addr,
+        "POST",
+        estimate_path,
+        &json_headers,
+        &wrong_types.to_string(),
+    )
+    .await;
+    assert!(direct.starts_with("HTTP/1.1 400"));
+    let direct_error: codeagent_sdk::ErrorEnvelope =
+        serde_json::from_str(direct.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(direct_error.error.code, "invalid_request");
+    let mut options =
+        codeagent_sdk::ClientOptions::new(format!("http://{addr}"), "test.estimate", "test-key");
+    options.auth_token = Some(TOKEN.into());
+    let sdk = codeagent_sdk::create_code_agent_client_fetch(options)
+        .await
+        .unwrap();
+    for path in [
+        "/plugin-demo/projects/alpha/estimate",
+        "/sdk-estimate/alpha",
+    ] {
+        let Err(codeagent_sdk::SdkError::Api { status, envelope }) = sdk
+            .request_checked(Method::POST, path, None, Some(&wrong_types), None)
+            .await
+        else {
+            panic!("expected a typed SDK error for {path}")
+        };
+        assert_eq!(status, 400);
+        assert_eq!(envelope.error.code, direct_error.error.code);
+        assert_eq!(envelope.error.error_code, direct_error.error.error_code);
+        assert_eq!(envelope.error.message, direct_error.error.message);
+        assert_eq!(envelope.error.details, direct_error.error.details);
+    }
     for invalid in [
         r#"{"hours":0,"hourly_rate_cents":10}"#,
         r#"{"hours":2,"hourly_rate_cents":18446744073709551615}"#,

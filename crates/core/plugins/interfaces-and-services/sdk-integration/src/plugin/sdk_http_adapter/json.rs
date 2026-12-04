@@ -1,4 +1,4 @@
-use super::target::MappedTarget;
+use super::{error, target::MappedTarget};
 use agent_plugin_http::{Json, Path, Query, StatusCode, header};
 use axum::{
     body::{Body, to_bytes},
@@ -105,12 +105,16 @@ where
 {
     Box::pin(async move {
         let (mut parts, body) = request.into_parts();
-        let input = Inputs::from_request(Request::from_parts(parts.clone(), body), &())
+        let extracted = Inputs::from_request(Request::from_parts(parts.clone(), body), &())
             .await
-            .map_err(IntoResponse::into_response)?;
+            .map_err(IntoResponse::into_response);
+        let input = match extracted {
+            Ok(input) => input,
+            Err(response) => return Err(error::normalize(response).await),
+        };
         let target = map(input);
         let query = serde_urlencoded::to_string(target.query)
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?;
+            .map_err(|_| error::response(StatusCode::INTERNAL_SERVER_ERROR))?;
         parts.extensions.insert(MappedTarget {
             path: target.path,
             query,
@@ -120,7 +124,7 @@ where
             Some(value) => {
                 let mapped = Json(value).into_response();
                 if !mapped.status().is_success() {
-                    return Err(mapped);
+                    return Err(error::response(mapped.status()));
                 }
                 parts.headers.insert(
                     header::CONTENT_TYPE,
@@ -134,7 +138,7 @@ where
     })
 }
 
-fn clear_body_headers(headers: &mut HeaderMap) {
+pub(super) fn clear_body_headers(headers: &mut HeaderMap) {
     for name in [
         "content-type",
         "content-length",
@@ -197,12 +201,23 @@ where
             parts.status,
             StatusCode::NO_CONTENT | StatusCode::RESET_CONTENT | StatusCode::PARTIAL_CONTENT
         ) {
-            return StatusCode::BAD_GATEWAY.into_response();
+            return error::response(StatusCode::BAD_GATEWAY);
         }
         match read_json(&parts.headers, body, limits).await {
             Ok(value) => replace_json(parts, map(value)),
-            Err(status) => status.into_response(),
+            Err(status) => error::response(status),
         }
+    })
+}
+
+pub(super) fn is_json(headers: &HeaderMap) -> bool {
+    let content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<mime::Mime>().ok());
+    content_type.is_some_and(|m| {
+        m.type_() == mime::APPLICATION
+            && (m.subtype() == mime::JSON || m.suffix() == Some(mime::JSON))
     })
 }
 
@@ -211,14 +226,7 @@ async fn read_json<I: DeserializeOwned>(
     body: Body,
     limits: ResponseLimits,
 ) -> Result<I, StatusCode> {
-    let content_type = headers
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.parse::<mime::Mime>().ok());
-    if !content_type.is_some_and(|m| {
-        m.type_() == mime::APPLICATION
-            && (m.subtype() == mime::JSON || m.suffix() == Some(mime::JSON))
-    }) {
+    if !is_json(headers) {
         return Err(StatusCode::BAD_GATEWAY);
     }
     let bytes = tokio::time::timeout(limits.read_timeout, to_bytes(body, limits.max_bytes))
@@ -260,21 +268,21 @@ where
     }
     let (mut parts, body) = res.into_parts();
     if parts.headers.get_all(header::CONTENT_RANGE).iter().count() != 1 {
-        return StatusCode::BAD_GATEWAY.into_response();
+        return error::response(StatusCode::BAD_GATEWAY);
     }
     let Some(range) = parts.headers.remove(header::CONTENT_RANGE) else {
-        return StatusCode::BAD_GATEWAY.into_response();
+        return error::response(StatusCode::BAD_GATEWAY);
     };
     let Some(expected) = range.to_str().ok().and_then(item_range_len) else {
-        return StatusCode::BAD_GATEWAY.into_response();
+        return error::response(StatusCode::BAD_GATEWAY);
     };
     let value = match read_json(&parts.headers, body, ResponseLimits::default()).await {
         Ok(value) => value,
-        Err(status) => return status.into_response(),
+        Err(status) => return error::response(status),
     };
     let items = map(value);
     if items.len() != expected {
-        return StatusCode::BAD_GATEWAY.into_response();
+        return error::response(StatusCode::BAD_GATEWAY);
     }
     let mut mapped = replace_json(parts, items);
     if mapped.status() == StatusCode::PARTIAL_CONTENT {
@@ -302,7 +310,7 @@ where
         parts.status = StatusCode::OK;
         let mapped = match on_empty {
             Some(value) => replace_json(parts, value),
-            None => StatusCode::BAD_GATEWAY.into_response(),
+            None => error::response(StatusCode::BAD_GATEWAY),
         };
         return Box::pin(async move { mapped });
     }
@@ -315,7 +323,7 @@ where
 fn replace_json(mut parts: Parts, value: impl Serialize) -> Response {
     let output = Json(value).into_response();
     if !output.status().is_success() {
-        return output;
+        return error::response(output.status());
     }
     clear_body_headers(&mut parts.headers);
     for name in ["etag", "last-modified", "accept-ranges"] {
