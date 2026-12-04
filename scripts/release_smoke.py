@@ -6,6 +6,9 @@ import shutil
 import signal
 import subprocess
 import tempfile
+import threading
+import time
+from contextlib import contextmanager
 from pathlib import Path
 
 from release_assets import (
@@ -24,15 +27,52 @@ def smoke_command(executable, *arguments, cwd=None, env=None):
     return result.stdout
 
 
+@contextmanager
+def tui_probe_termination():
+    requested = False
+
+    def terminate(_signum, _frame):
+        # Defer cancellation until Popen has returned the process group we need to stop.
+        nonlocal requested
+        requested = True
+
+    if os.name != "posix" or threading.current_thread() is not threading.main_thread():
+        yield None
+        return
+    previous = signal.signal(signal.SIGTERM, terminate)
+    try:
+        yield lambda: requested
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+
+def wait_for_tui_probe(process, timeout, termination_requested):
+    if termination_requested is None:
+        return process.wait(timeout=timeout)
+    deadline = time.monotonic() + timeout
+    while not termination_requested():
+        remaining = max(0, deadline - time.monotonic())
+        try:
+            status = process.wait(timeout=min(0.1, remaining))
+        except subprocess.TimeoutExpired:
+            if remaining == 0:
+                raise
+        else:
+            if not termination_requested():
+                return status
+    raise SystemExit(128 + signal.SIGTERM)
+
+
 def tui_forwarding_probe(command, *, cwd, env, timeout=30):
     with (
+        tui_probe_termination() as termination_requested,
         tempfile.TemporaryFile(mode="w+", encoding="utf-8") as stderr,
         subprocess.Popen(command, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                          stderr=stderr, start_new_session=(os.name == "posix")) as process,
     ):
         try:
-            status = process.wait(timeout=timeout)
-        except (subprocess.TimeoutExpired, KeyboardInterrupt) as error:
+            status = wait_for_tui_probe(process, timeout, termination_requested)
+        except (subprocess.TimeoutExpired, KeyboardInterrupt, SystemExit) as error:
             try:
                 if os.name == "nt":
                     if process.poll() is None:
@@ -48,7 +88,7 @@ def tui_forwarding_probe(command, *, cwd, env, timeout=30):
                 if process.poll() is None:
                     process.kill()
                 process.wait()
-            if isinstance(error, KeyboardInterrupt):
+            if not isinstance(error, subprocess.TimeoutExpired):
                 raise
             raise ReleaseError("packaged codeagent timed out while forwarding the session argument") from error
         stderr.seek(0)

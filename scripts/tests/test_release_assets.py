@@ -229,6 +229,27 @@ time.sleep(20)
             kill_group.assert_called_once_with(process.pid, signal.SIGKILL)
             self.assertEqual(process.wait.call_count, 2)
 
+    @unittest.skipUnless(os.name == "posix", "POSIX routes SIGTERM through the verifier")
+    def test_tui_forwarding_sigterm_cleans_the_group_and_restores_the_handler(self):
+        previous = signal.getsignal(signal.SIGTERM)
+        with patch("release_smoke.subprocess.Popen") as create, patch("release_smoke.os.killpg") as kill_group:
+            process = create.return_value.__enter__.return_value
+            process.pid = 123
+            process.wait.return_value = -signal.SIGKILL
+            process.poll.return_value = -signal.SIGKILL
+
+            def enter_process():
+                signal.raise_signal(signal.SIGTERM)
+                return process
+
+            create.return_value.__enter__.side_effect = enter_process
+            with self.assertRaises(SystemExit) as stopped:
+                tui_forwarding_probe(["codeagent", "--sessions"], cwd=None, env=None)
+            self.assertEqual(stopped.exception.code, 128 + signal.SIGTERM)
+            kill_group.assert_called_once_with(process.pid, signal.SIGKILL)
+            process.wait.assert_called_once_with()
+        self.assertEqual(signal.getsignal(signal.SIGTERM), previous)
+
     def test_deterministic_bundle_requires_an_independent_public_key_and_valid_signature(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
