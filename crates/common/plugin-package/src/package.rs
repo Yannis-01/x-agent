@@ -1,5 +1,6 @@
 //! 签名 ZIP 包校验。完整校验结束后才向管理器提供可安装内容。
 
+use crate::PluginManifestExt as _;
 use crate::{
     ManifestError, PluginManifest, RuntimeKind, TrustedKeyRing, VerificationError, VerifiedPlugin,
 };

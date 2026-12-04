@@ -10,6 +10,8 @@ pub use document::merge_layer;
 pub use projection::LayerProjection;
 pub use schema::SchemaKind;
 
+use super::validation::validate_registration;
+
 use configuration_and_feature_flags_contracts::settings::{
     ConfigSource, Document, FieldSpec, FieldType, Registration, SettingsError,
 };

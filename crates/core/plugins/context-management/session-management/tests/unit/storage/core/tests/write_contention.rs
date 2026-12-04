@@ -13,10 +13,11 @@ fn callback_contention_reports_conflict_only_after_rollback() {
     database
         .execute_batch("CREATE TABLE marker (id INTEGER)")
         .unwrap();
-    let result: StorageResult<()> = immediate_write_transaction(&mut database, |transaction| {
-        transaction.execute("INSERT INTO marker VALUES (1)", [])?;
-        Err(rusqlite::Error::SqliteFailure(ffi::Error::new(ffi::SQLITE_BUSY), None).into())
-    });
+    let result: StorageResult<()> =
+        immediate_write_transaction(&Default::default(), &mut database, |transaction| {
+            transaction.execute("INSERT INTO marker VALUES (1)", [])?;
+            Err(rusqlite::Error::SqliteFailure(ffi::Error::new(ffi::SQLITE_BUSY), None).into())
+        });
     assert!(matches!(result, Err(StorageError::WriteContention)));
     assert!(database.is_autocommit());
     assert_eq!(marker_count(&database), 0);
@@ -65,7 +66,7 @@ fn contention_at_commit_keeps_the_raw_error() {
     reader.execute_batch("BEGIN").unwrap();
     assert_eq!(marker_count(&reader), 0);
     // 在 DELETE 日志模式下，读事务允许 BEGIN IMMEDIATE，却阻止提交取得独占锁。
-    let result = immediate_write_transaction(&mut writer, |transaction| {
+    let result = immediate_write_transaction(&Default::default(), &mut writer, |transaction| {
         transaction.execute("INSERT INTO marker VALUES (1)", [])?;
         Ok(())
     });

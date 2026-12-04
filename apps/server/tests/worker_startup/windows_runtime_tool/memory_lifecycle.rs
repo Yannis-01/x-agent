@@ -1,5 +1,6 @@
 //! 用真实签名和原生进程验证 Worker Memory 的受管选版生命周期。
 
+use codeagent_plugin_configuration_and_feature_flags::ProfileExt as _;
 use super::*;
 
 #[tokio::test]

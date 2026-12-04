@@ -17,11 +17,11 @@ async fn debug_view_follows_its_runtime_scope_dependency_and_closes_old_handles(
         .await
         .unwrap();
     assert_eq!(debug.ready().await.unwrap().state, FiberState::Active);
-    let old = ctx.lookup_service::<DebugSessionsService>().unwrap();
+    let old = ctx.get::<DebugSessionsService>().unwrap().trace(ctx.clone()).original().clone();
     assert!(old.snapshot().is_some());
     framework.dispose().await.unwrap();
     assert_eq!(debug.ready().await.unwrap().state, FiberState::Pending);
     assert!(old.snapshot().is_none());
-    assert!(ctx.lookup_service::<DebugSessionsService>().is_err());
+    assert!(ctx.get::<DebugSessionsService>().is_err());
     debug.dispose().await.unwrap();
 }

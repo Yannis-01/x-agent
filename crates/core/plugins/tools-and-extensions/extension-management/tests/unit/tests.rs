@@ -1,3 +1,4 @@
+use crate::PluginManifestExt as _;
 use super::*;
 use ed25519_dalek::{Signer, SigningKey};
 use sha2::{Digest, Sha256};

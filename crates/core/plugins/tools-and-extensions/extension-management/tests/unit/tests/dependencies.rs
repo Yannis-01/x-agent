@@ -1,5 +1,6 @@
 //! 装配顺序、版本约束、候选就绪和失败诊断的回归测试。
 
+use crate::PluginManifestExt as _;
 use super::*;
 
 fn plugin(id: &str, version: &str, service: &str, major: u32) -> VerifiedPlugin {

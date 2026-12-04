@@ -1,6 +1,7 @@
 //! 单用户回环服务的命令行启动入口。
 
 pub use crate::service::FeatureFlagStartup;
+use codeagent_plugin_configuration_and_feature_flags::ProfileExt as _;
 use crate::service::{FeatureFlagStartupFactory, TrustedStartupPlugins};
 use codeagent_plugin_agent_runtime::v1::agent_loop::TextOperation;
 use codeagent_plugin_configuration_and_feature_flags::Profile;

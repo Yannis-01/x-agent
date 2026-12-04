@@ -17,7 +17,7 @@ async fn greeting_service_is_published_and_withdrawn_with_its_fiber() {
         greeting.call(|greeting, _| greeting.greet("Ada")).unwrap(),
         "Welcome, Ada!"
     );
-    let service = context.lookup_service::<GreetingService>().unwrap();
+    let service = context.get::<GreetingService>().unwrap().trace(context.clone()).original().clone();
     assert_eq!(service.greet("Ada"), "Welcome, Ada!");
 
     fiber.dispose().await.unwrap();

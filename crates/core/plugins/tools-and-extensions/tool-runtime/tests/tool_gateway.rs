@@ -90,8 +90,7 @@ async fn gateway_forwards_bound_approval_and_rejects_new_calls_after_restart() {
         Instant::now() + Duration::from_secs(5),
         "owner".into(),
     );
-    let mut budget = Budget::new(2, 1);
-    budget.consume_tool_call().unwrap();
+    let budget = Budget { used_tool_calls: 1, ..Budget::new(2, 1) };
 
     assert_eq!(
         bound

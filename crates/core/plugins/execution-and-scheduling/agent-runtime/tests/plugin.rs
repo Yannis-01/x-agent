@@ -10,11 +10,11 @@ use cordis_plugin_sdk::{Runtime, Service};
 async fn activation_publishes_the_runtime_and_retirement_closes_cached_handles() {
     let host = Runtime::new(tokio::runtime::Handle::current());
     let context = host.context();
-    assert!(context.lookup_service::<AgentRuntime>().is_err());
+    assert!(context.get::<AgentRuntime>().is_err());
     let activation = Factory.activate(&context).await.unwrap();
     assert_eq!(activation.plugin_id(), PLUGIN_ID);
     assert_eq!(AgentRuntime::NAME, PLUGIN_ID);
-    let runtime = context.lookup_service::<AgentRuntime>().unwrap();
+    let runtime = context.get::<AgentRuntime>().unwrap().trace(context.clone()).original().clone();
     let request = RunAgentRequest::new(
         "session".into(),
         Prompt::text("hello"),
@@ -29,7 +29,7 @@ async fn activation_publishes_the_runtime_and_retirement_closes_cached_handles()
             .cleanup_failures
             .is_empty()
     );
-    assert!(context.lookup_service::<AgentRuntime>().is_err());
+    assert!(context.get::<AgentRuntime>().is_err());
     assert!(runtime.run_agent(request).await.is_err());
 }
 

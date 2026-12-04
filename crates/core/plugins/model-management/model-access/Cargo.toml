@@ -31,3 +31,6 @@
 
 [ "dependencies"."model-access-contracts" ]
 "workspace" = true
+
+[dependencies.model-inference-support]
+path = "../../../../common/model-inference-support"
