@@ -32,7 +32,7 @@ def tui_forwarding_probe(command, *, cwd, env, timeout=30):
     ):
         try:
             status = process.wait(timeout=timeout)
-        except subprocess.TimeoutExpired as error:
+        except (subprocess.TimeoutExpired, KeyboardInterrupt) as error:
             try:
                 if os.name == "nt":
                     if process.poll() is None:
@@ -48,6 +48,8 @@ def tui_forwarding_probe(command, *, cwd, env, timeout=30):
                 if process.poll() is None:
                     process.kill()
                 process.wait()
+            if isinstance(error, KeyboardInterrupt):
+                raise
             raise ReleaseError("packaged codeagent timed out while forwarding the session argument") from error
         stderr.seek(0)
         return status, stderr.read()

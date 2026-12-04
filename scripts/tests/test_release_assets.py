@@ -1,5 +1,6 @@
 import os
 import shutil
+import signal
 import socket
 import sys
 import tempfile
@@ -215,6 +216,18 @@ time.sleep(20)
                         return
                 time.sleep(0.02)
             self.fail("the probe's child was still listening after timeout cleanup")
+
+    @unittest.skipUnless(os.name == "posix", "POSIX uses an isolated process group")
+    def test_tui_forwarding_interrupt_cleans_the_group_and_propagates(self):
+        with patch("release_smoke.subprocess.Popen") as create, patch("release_smoke.os.killpg") as kill_group:
+            process = create.return_value.__enter__.return_value
+            process.pid = 123
+            process.wait.side_effect = [KeyboardInterrupt, -signal.SIGKILL]
+            process.poll.return_value = -signal.SIGKILL
+            with self.assertRaises(KeyboardInterrupt):
+                tui_forwarding_probe(["codeagent", "--sessions"], cwd=None, env=None)
+            kill_group.assert_called_once_with(process.pid, signal.SIGKILL)
+            self.assertEqual(process.wait.call_count, 2)
 
     def test_deterministic_bundle_requires_an_independent_public_key_and_valid_signature(self):
         with tempfile.TemporaryDirectory() as temporary:
