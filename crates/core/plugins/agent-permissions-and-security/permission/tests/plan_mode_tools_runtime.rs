@@ -3,7 +3,7 @@
 pub mod support;
 use codeagent_plugin_observability_service::{OperationRecordLimits, OperationRecordsHost};
 use codeagent_plugin_permission::{
-    PermissionConfig, PermissionEvaluatePlugin,
+    PermissionConfig,
     permission_evaluate::plan_mode_tools::{ENTER_PLAN_MODE, EXIT_PLAN_MODE},
 };
 use codeagent_plugin_tool_execution::{
@@ -21,8 +21,8 @@ use std::{
 };
 use support::permission_evaluate::{mount_permission_with, open, scope};
 use tool_execution_contracts::{
-    ToolAccessPolicy, ToolAuthority, ToolCall, ToolCallContext, ToolCatalog, ToolGateway, ToolName,
-    ToolOutcome, ToolPreparation, ToolRuntimeService,
+    ToolAccessPolicy, ToolAuthority, ToolCall, ToolCallContext, ToolGateway, ToolName, ToolOutcome,
+    ToolPreparation, ToolRuntimeService,
 };
 
 fn limits() -> ToolRuntimeLimits {
