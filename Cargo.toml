@@ -27,6 +27,7 @@ members = [
     "crates/core/contracts/skill-command-contracts",
     "crates/core/contracts/model-selection-contracts",
     "crates/core/contracts/subprocess-contracts",
+    "crates/core/contracts/shell-contracts",
     "crates/core/contracts/core-plugin-catalog",
     "crates/core/contracts/core-openapi",
     "crates/core/contracts/core-sdk",
@@ -64,7 +65,11 @@ members = [
     "crates/core/plugins/model-management/model-providers",
     "crates/core/plugins/observability/observability-service",
     "crates/core/plugins/tools-and-extensions/extension-management",
-    "crates/core/plugins/tools-and-extensions/tool-execution",
+    "crates/core/plugins/tools-and-extensions/tool-runtime",
+    "crates/core/plugins/tools-and-extensions/tool-fs",
+    "crates/core/plugins/tools-and-extensions/tool-fs-search",
+    "crates/core/plugins/tools-and-extensions/tool-shell",
+    "crates/core/plugins/tools-and-extensions/tool-ask-user",
     "crates/core/plugins/tools-and-extensions/skill-management",
     "crates/core/plugins/tools-and-extensions/command-management",
     "crates/core/plugins/tools-and-extensions/slash-command",
@@ -103,5 +108,6 @@ extension-management-contracts = { path = "crates/core/contracts/extension-manag
 model-providers-contracts = { path = "crates/core/contracts/model-providers-contracts" }
 debug-sessions-contracts = { path = "crates/core/contracts/debug-sessions-contracts" }
 subprocess-contracts = { path = "crates/core/contracts/subprocess-contracts" }
+shell-contracts = { path = "crates/core/contracts/shell-contracts" }
 cordis-plugin-sdk = { git = "ssh://git@atomgit.com/rit-cac/CodeAgent-Cordis.git", tag = "v0.3.0" }
 cordis-rs = { git = "ssh://git@atomgit.com/rit-cac/CodeAgent-Cordis.git", tag = "v0.3.0" }

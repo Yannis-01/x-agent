@@ -2,7 +2,7 @@
   "schema_version": 1,
   "ssot": {
     "url": "https://gitcode.com/rit-cac/CodeAgentDesign/pull/6",
-    "revision": "1cc2d3a1ff90bab9c6cfa06e8d2a37202a4b2992",
+    "revision": "eb3476b",
     "sha256": "10d0c2835f60a8e8c9efb75745891343289e3e83f5b842ba19d0feaa48124ec1"
   },
   "scope": "Core directory/crate alignment; cross-repository separation is tracked independently",
@@ -43,10 +43,38 @@
       "delivery": "mvp"
     },
     {
-      "plugin_id": "tool_execution",
+      "plugin_id": "tool_runtime",
       "domain": "tools-and-extensions",
-      "directory": "crates/core/plugins/tools-and-extensions/tool-execution",
-      "package": "codeagent-plugin-tool-execution",
+      "directory": "crates/core/plugins/tools-and-extensions/tool-runtime",
+      "package": "codeagent-plugin-tool-runtime",
+      "delivery": "mvp"
+    },
+    {
+      "plugin_id": "tool_fs",
+      "domain": "tools-and-extensions",
+      "directory": "crates/core/plugins/tools-and-extensions/tool-fs",
+      "package": "codeagent-plugin-tool-fs",
+      "delivery": "mvp"
+    },
+    {
+      "plugin_id": "tool_fs_search",
+      "domain": "tools-and-extensions",
+      "directory": "crates/core/plugins/tools-and-extensions/tool-fs-search",
+      "package": "codeagent-plugin-tool-fs-search",
+      "delivery": "mvp"
+    },
+    {
+      "plugin_id": "tool_shell",
+      "domain": "tools-and-extensions",
+      "directory": "crates/core/plugins/tools-and-extensions/tool-shell",
+      "package": "codeagent-plugin-tool-shell",
+      "delivery": "mvp"
+    },
+    {
+      "plugin_id": "tool_ask_user",
+      "domain": "tools-and-extensions",
+      "directory": "crates/core/plugins/tools-and-extensions/tool-ask-user",
+      "package": "codeagent-plugin-tool-ask-user",
       "delivery": "mvp"
     },
     {

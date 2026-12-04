@@ -6,7 +6,7 @@ use codeagent_plugin_agent_runtime::v1::agent_loop::KernelTextGateway;
 use codeagent_plugin_model_providers::{
     LoopbackModelPlugin, LoopbackModelProvider, LoopbackModelService,
 };
-use codeagent_plugin_tool_execution::{
+use codeagent_plugin_tool_runtime::{
     TextToolCatalog, TextToolCatalogPlugin, ToolGatewayPlugin, ToolGatewayService,
 };
 use sha2::{Digest, Sha256};

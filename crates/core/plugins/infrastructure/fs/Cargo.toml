@@ -48,8 +48,8 @@
 [ "dev-dependencies"."tempfile" ]
 "version" = "3"
 
-[ "dev-dependencies"."codeagent-plugin-tool-execution" ]
-"path" = "../../tools-and-extensions/tool-execution"
+[ "dev-dependencies"."codeagent-plugin-tool-runtime" ]
+"path" = "../../tools-and-extensions/tool-runtime"
 
 [ "dev-dependencies"."tokio" ]
 "version" = "1"
