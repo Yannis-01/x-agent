@@ -63,6 +63,8 @@ fn fix(skills: &[(&str, &str, &str)], commands: &[(&str, &str, &str)]) -> Fix {
         sources: Sources {
             skills: Some(skill_catalog),
             commands: Some(command_catalog),
+            // No registry: the tool falls back to its own "command wins" rule.
+            registry: None,
         },
         _handles: (skill_handle, command_handle),
     }
@@ -137,6 +139,7 @@ fn loads_a_skill_body_and_a_command_body() {
 
 #[test]
 fn command_wins_over_a_skill_with_the_same_name() {
+    // Without a slash registry the tool keeps its own rule: a command wins.
     let f = fix(
         &[("shared", "d", "from skill")],
         &[("shared.md", "d", "from command")],
@@ -146,11 +149,77 @@ fn command_wins_over_a_skill_with_the_same_name() {
 }
 
 #[test]
+fn with_a_registry_a_shared_name_loads_the_side_the_listing_shows() {
+    // The context listing is built from the slash registry, which keeps the
+    // handler registered first. The tool must load that same side, or the
+    // model would read one asset's description and receive another's body.
+    let f = fix(
+        &[("shared", "the skill", "from skill")],
+        &[("shared.md", "the command", "from command")],
+    );
+    let registry = skill_command_contracts::SlashCommandRegistryService::new(
+        codeagent_plugin_slash_command::SlashCommandRegistry::new(),
+    );
+
+    // 1. The skill registered first (the skill catalogue mounts first in
+    //    bootstrap): the listing describes the skill, so the tool loads it.
+    let first = registry
+        .register("shared", "the skill", &[], Arc::new(Noop))
+        .unwrap();
+    let tool = SkillTool::new(Sources {
+        registry: Some(registry.clone()),
+        ..f.sources.clone()
+    });
+    assert_eq!(text(&call(&tool, "shared").unwrap()), "from skill");
+
+    // 2. The command registered first instead: now the command is what the
+    //    listing shows and what the tool loads.
+    drop(first);
+    let _command_first = registry
+        .register("shared", "the command", &[], Arc::new(Noop))
+        .unwrap();
+    assert_eq!(text(&call(&tool, "shared").unwrap()), "from command");
+
+    // 3. The name is not registered at all: the catalogues decide, and a
+    //    command still wins over a same-named skill.
+    drop(_command_first);
+    assert_eq!(text(&call(&tool, "shared").unwrap()), "from command");
+}
+
+/// Only registered so the registry has a handler; never executed here.
+struct Noop;
+
+impl skill_command_contracts::SlashCommandHandler for Noop {
+    fn execute<'a>(
+        &'a self,
+        _raw_args: &'a str,
+        _context: &'a skill_command_contracts::SlashCommandContext<'a>,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<
+                        skill_command_contracts::SlashCommandResult,
+                        skill_command_contracts::SlashCommandError,
+                    >,
+                > + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async move {
+            Ok(skill_command_contracts::SlashCommandResult::Text(
+                String::new(),
+            ))
+        })
+    }
+}
+
+#[test]
 fn works_with_only_one_catalogue_mounted() {
     let both = fix(&[("s", "d", "SKILL")], &[("c.md", "d", "CMD")]);
     let only_skills = SkillTool::new(Sources {
         skills: both.sources.skills.clone(),
         commands: None,
+        registry: None,
     });
     assert_eq!(text(&call(&only_skills, "s").unwrap()), "SKILL");
     let err = call(&only_skills, "c").unwrap_err();
@@ -161,6 +230,7 @@ fn works_with_only_one_catalogue_mounted() {
     let only_commands = SkillTool::new(Sources {
         skills: None,
         commands: both.sources.commands.clone(),
+        registry: None,
     });
     assert_eq!(text(&call(&only_commands, "c").unwrap()), "CMD");
 }
@@ -230,6 +300,7 @@ fn the_listing_follows_file_changes_without_reregistering() {
     let tool = SkillTool::new(Sources {
         skills: Some(catalog),
         commands: None,
+        registry: None,
     });
     assert!(call(&tool, "late").is_err(), "not there yet");
     write_skill(&skills_dir, "late", "LATE", "added later");
@@ -286,6 +357,7 @@ fn a_command_that_fails_to_load_is_never_replaced_by_a_same_named_skill() {
     let tool = SkillTool::new(Sources {
         skills: Some(skill_catalog),
         commands: Some(command_catalog),
+        registry: None,
     });
 
     // A locked command reports the lock; the skill body never leaks out.

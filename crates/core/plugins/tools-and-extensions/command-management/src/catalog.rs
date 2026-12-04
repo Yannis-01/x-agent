@@ -323,7 +323,14 @@ fn walk(
         let metadata = match fs::symlink_metadata(&path) {
             Ok(metadata) => metadata,
             Err(error) => {
-                tracing::warn!(path = %display_path(&path), error = %error, "command entry skipped");
+                // 不记录完整路径：它包含用户主目录或项目位置。作用域加上文件名
+                // 足以定位是哪一项出了问题。
+                tracing::warn!(
+                    scope = %scope,
+                    entry = ?path.file_name().and_then(|name| name.to_str()),
+                    error = %error,
+                    "command entry skipped"
+                );
                 continue;
             }
         };
@@ -346,7 +353,12 @@ fn walk(
         match load_command(&path, &name, scope, max_file_bytes) {
             Ok(command) => commands.push(command),
             Err(error) => {
-                tracing::warn!(path = %display_path(&path), reason = error.reason(), "command skipped");
+                tracing::warn!(
+                    scope = %scope,
+                    name = %name,
+                    reason = error.reason(),
+                    "command skipped"
+                );
             }
         }
     }

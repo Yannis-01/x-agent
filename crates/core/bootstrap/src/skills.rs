@@ -20,8 +20,8 @@ use axum::{
 use codeagent_extension_assets::{DEFAULT_MAX_FILE_BYTES, read_frontmatter_file};
 use extension_management_contracts::extensions::{SkillDetail, SkillDetailResponse200};
 use extension_management_contracts::requests::skill::{
-    SkillDisableRequest, SkillEnableRequest, SkillListQuery, SkillRemoveRequest,
-    SkillValidateRequest,
+    SkillDisableRequest, SkillEnableRequest, SkillEnableRequestState, SkillListQuery,
+    SkillRemoveRequest, SkillRemoveRequestScope, SkillValidateRequest,
 };
 use extension_management_contracts::responses::skill::{
     SkillExistsResponse, SkillExistsResponseData, SkillInfo, SkillInfoSkillState, SkillInfoSource,
@@ -240,8 +240,26 @@ pub(crate) async fn enable(
     let Some(Json(request)) = body else {
         return receipt(false, "id is required");
     };
-    // `name-only` 和 `user-only` 在语法上被接受；本次交付只建模
-    // 开/关两种状态，因此它们都等同于启用。
+    // 本次交付只建模开/关两种状态。规范里定义的受限状态（`name-only`、
+    // `user-only`）尚未实现：收到这类请求必须明确拒绝。把它们当作完全启用并
+    // 回执成功，会让调用方以为限制已经生效，而技能实际上被完整启用了。
+    if let Some(state) = &request.state {
+        let (name, hint) = match state {
+            SkillEnableRequestState::NameOnly => ("name-only", "the skill will be fully enabled"),
+            SkillEnableRequestState::UserOnly => ("user-only", "project-level skills stay enabled"),
+        };
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(ErrorResponse::new(
+                "validation",
+                format!(
+                    "skill state \"{name}\" is not supported yet; omit \"state\" to enable ({hint})"
+                ),
+                false,
+            )),
+        )
+            .into_response();
+    }
     set_enabled(state, request.id, true).await
 }
 
@@ -297,7 +315,32 @@ pub(crate) async fn delete(
     let Some(service) = state.managed_skills.clone() else {
         return unavailable();
     };
-    let skill = match service.get(&request.id) {
+    // 请求指定了作用域时，必须删除该作用域里的那一份。按名称查询得到的是
+    // 同名裁决后的胜出者（项目级覆盖用户级），用它来删除会让“删除用户级技能”
+    // 实际删掉项目级的副本。该作用域里没有同名资产时拒绝删除，不回退到别的作用域。
+    let skill = match request.scope {
+        Some(SkillRemoveRequestScope::User) => {
+            service.get_in_scope(&request.id, ExtensionScope::User)
+        }
+        Some(SkillRemoveRequestScope::Project) => {
+            service.get_in_scope(&request.id, ExtensionScope::Project)
+        }
+        // 额外目录的作用域不在本次交付范围内；明确拒绝，不猜测删除目标。
+        Some(SkillRemoveRequestScope::Additional) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(ErrorResponse::new(
+                    "validation",
+                    "scope \"additional\" is not supported; use \"user\" or \"project\"",
+                    false,
+                )),
+            )
+                .into_response();
+        }
+        // 未指定作用域：删除同名裁决后的胜出者。
+        None => service.get(&request.id),
+    };
+    let skill = match skill {
         Ok(value) => value,
         Err(error) => return extension_error(error),
     };

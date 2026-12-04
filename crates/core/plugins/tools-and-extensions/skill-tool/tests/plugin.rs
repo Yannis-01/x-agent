@@ -285,6 +285,7 @@ fn the_description_does_not_depend_on_the_catalogues() {
         Sources {
             skills: Some(skills),
             commands: Some(commands),
+            registry: None,
         },
     )
     .unwrap();

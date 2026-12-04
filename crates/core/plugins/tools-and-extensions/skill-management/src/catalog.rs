@@ -173,17 +173,25 @@ pub struct SkillCatalog {
 }
 
 impl SkillCatalog {
+    /// 不带校验的构造函数：状态文件读不出来时按“没有禁用过任何技能”处理。
+    /// 服务端启动请使用 [`Self::load`]，它会把读取失败当作错误。
     pub fn new(state_path: Option<PathBuf>) -> Self {
         Self {
             providers: Mutex::new(Vec::new()),
-            disabled: Mutex::new(read_disabled(state_path.as_deref())),
+            disabled: Mutex::new(read_disabled(state_path.as_deref()).unwrap_or_default()),
             state_path,
             next_provider_id: AtomicU64::new(1),
         }
     }
 
     /// 便捷构造函数：每个 scope 一个文件系统 Provider。
+    ///
+    /// 先读取禁用状态，读取失败就返回错误。状态文件存在却读不出来（被占用、
+    /// 权限不足、内容损坏）时，如果按空集合继续，此前被用户禁用的技能会在
+    /// 重启后全部恢复为启用，而用户对此毫不知情。这里宁可让启动明确失败。
+    /// 只有状态文件确实不存在时才使用空集合。
     pub fn load(config: &SkillConfig) -> Result<Self, ExtensionError> {
+        read_disabled(config.state_path.as_deref())?;
         let catalog = Self::new(config.state_path.clone());
         catalog.register_provider(std::sync::Arc::new(FileSystemSkillProvider::new(
             &config.user_root,
@@ -319,6 +327,30 @@ impl SkillCatalogBackend for SkillCatalog {
         self.definition(name)
     }
 
+    fn get_in_scope(
+        &self,
+        name: &str,
+        scope: ExtensionScope,
+    ) -> Result<SkillDefinition, ExtensionError> {
+        // 只在声明了该作用域的 Provider 里查找，所以被同名裁决覆盖掉的资产
+        // 也能被精确定位。同一作用域内仍按优先级、注册顺序取第一个命中者。
+        let providers = self.provider_snapshot()?;
+        for (_, provider) in &providers {
+            if provider.scope() != scope {
+                continue;
+            }
+            match provider.get(name) {
+                Ok(mut definition) => {
+                    definition.summary.enabled = self.enabled(name)?;
+                    return Ok(definition);
+                }
+                Err(ExtensionError::NotFound(_)) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Err(ExtensionError::NotFound(name.to_owned()))
+    }
+
     fn load(&self, name: &str) -> Result<String, ExtensionError> {
         if !self.enabled(name)? {
             return Err(ExtensionError::Disabled(name.to_owned()));
@@ -327,8 +359,8 @@ impl SkillCatalogBackend for SkillCatalog {
     }
 
     fn set_enabled(&self, name: &str, enabled: bool) -> Result<SkillSummary, ExtensionError> {
-        // 在持久化切换状态之前，先确认该名称当前可解析。
-        let _ = self.definition(name)?;
+        // 在持久化切换状态之前，先确认该名称当前可解析，并保留这次查到的摘要。
+        let mut summary = self.definition(name)?.summary;
         let mut disabled = self
             .disabled
             .lock()
@@ -344,7 +376,11 @@ impl SkillCatalogBackend for SkillCatalog {
             return Err(error);
         }
         drop(disabled);
-        Ok(self.get(name)?.summary)
+        // 回执使用首次查到的摘要和本次提交的状态，不再重新查找：文件型来源
+        // 每次查询都重新扫描目录，资产在落盘之后、复查之前消失的话，重新查找
+        // 会返回 NotFound，而磁盘上的状态其实已经改变。
+        summary.enabled = enabled;
+        Ok(summary)
     }
 
     fn register_provider(
@@ -373,7 +409,14 @@ fn scan_root(root: &Path, scope: ExtensionScope, max_file_bytes: usize) -> Vec<L
         let metadata = match fs::symlink_metadata(&path) {
             Ok(metadata) => metadata,
             Err(error) => {
-                tracing::warn!(path = %display_path(&path), error = %error, "skill entry skipped");
+                // 不记录完整路径：它包含用户主目录或项目位置。作用域加上条目名
+                // 足以定位是哪一项出了问题。
+                tracing::warn!(
+                    scope = %scope,
+                    entry = ?path.file_name().and_then(|name| name.to_str()),
+                    error = %error,
+                    "skill entry skipped"
+                );
                 continue;
             }
         };
@@ -398,7 +441,12 @@ fn scan_root(root: &Path, scope: ExtensionScope, max_file_bytes: usize) -> Vec<L
         match load_skill(&file, &directory, is_bundle, scope, max_file_bytes) {
             Ok(skill) => skills.push(skill),
             Err(error) => {
-                tracing::warn!(path = %display_path(&file), reason = error.reason(), "skill skipped");
+                tracing::warn!(
+                    scope = %scope,
+                    entry = ?file.file_name().and_then(|name| name.to_str()),
+                    reason = error.reason(),
+                    "skill skipped"
+                );
             }
         }
     }
@@ -471,28 +519,55 @@ struct StateFile {
     disabled: Vec<String>,
 }
 
-fn read_disabled(path: Option<&Path>) -> BTreeSet<String> {
+/// 读取已禁用技能的名称集合。
+///
+/// 只有状态文件确实不存在时才返回空集合。文件存在却读不出来，或者内容不是
+/// 合法的状态文件，都返回错误：把这些情况当作空集合，会让此前禁用的技能
+/// 在重启后悄悄恢复为启用。
+fn read_disabled(path: Option<&Path>) -> Result<BTreeSet<String>, ExtensionError> {
     let Some(path) = path else {
-        return BTreeSet::new();
+        return Ok(BTreeSet::new());
     };
     let raw = match fs::read_to_string(path) {
         Ok(raw) => raw,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return BTreeSet::new(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeSet::new()),
         Err(error) => {
-            tracing::warn!(path = %display_path(path), error = %error, "skill state unreadable");
-            return BTreeSet::new();
+            // 状态文件只有一个，文件名足以识别；不记录它的目录，也不记录可能
+            // 带有路径的系统错误文本，只记录错误类型。
+            tracing::warn!(
+                file = ?path.file_name().and_then(|name| name.to_str()),
+                kind = ?error.kind(),
+                "skill state unreadable"
+            );
+            return Err(ExtensionError::Unavailable(format!(
+                "skill state file could not be read: {}",
+                error.kind()
+            )));
         }
     };
     match serde_json::from_str::<StateFile>(&raw) {
-        Ok(state) if state.version == 1 => state
+        Ok(state) if state.version == 1 => Ok(state
             .disabled
             .into_iter()
             .filter(|name| validate_skill_name(name).is_ok())
-            .collect(),
-        Ok(_) => BTreeSet::new(),
+            .collect()),
+        Ok(state) => {
+            tracing::warn!(version = state.version, "skill state version unsupported");
+            Err(ExtensionError::Unavailable(format!(
+                "skill state file has unsupported version {}",
+                state.version
+            )))
+        }
         Err(error) => {
-            tracing::warn!(path = %display_path(path), error = %error, "skill state ignored");
-            BTreeSet::new()
+            // 只记录 JSON 错误的类别，不记录路径；解析器的消息不包含文件内容。
+            tracing::warn!(
+                file = ?path.file_name().and_then(|name| name.to_str()),
+                category = ?error.classify(),
+                "skill state ignored"
+            );
+            Err(ExtensionError::Unavailable(
+                "skill state file is not valid".to_owned(),
+            ))
         }
     }
 }

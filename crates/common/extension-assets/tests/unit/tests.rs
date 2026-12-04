@@ -84,6 +84,54 @@ fn an_indented_dashes_line_inside_a_block_scalar_is_metadata_not_the_closing_mar
 }
 
 #[test]
+fn a_closing_marker_with_trailing_whitespace_closes_the_frontmatter() {
+    // The opening marker accepts `--- ` (trailing blanks are trimmed), so the
+    // closing marker must too. If it did not, a file whose closing line has
+    // one trailing space would be rejected as missing frontmatter and the
+    // whole asset skipped.
+    for closing in ["--- ", "---\t", "--- \t "] {
+        let raw = format!("---\nname: deploy\ndescription: Ship\n{closing}\nBody.\n");
+        let frontmatter = parse_frontmatter(&raw)
+            .unwrap_or_else(|error| panic!("{closing:?} must close the block: {error:?}"));
+        assert_eq!(frontmatter.text("name"), Some("deploy"));
+        assert_eq!(frontmatter.body, "Body.\n");
+    }
+}
+
+#[test]
+fn an_indented_dashes_line_with_trailing_whitespace_is_not_the_closing_marker() {
+    // Leading whitespace is still indentation, so an indented `---` never
+    // closes the block, whatever follows it on the line. Each case is checked
+    // on where the parser ends the frontmatter: the real closing marker is
+    // the unindented `---` two lines later, so the block still has both
+    // metadata lines and the body starts at "Body.".
+    for indented in [" ---", "\t---", "  --- ", "\t---\t"] {
+        let raw = format!("---\nname: x\ndescription: |\n  text\n{indented}\n  more\n---\nBody.\n");
+        // The YAML may or may not accept the line; the marker decision is what
+        // is under test, so a YAML error is tolerated and only the marker
+        // line's effect on the split is asserted.
+        let frontmatter = match parse_frontmatter(&raw) {
+            Ok(frontmatter) => frontmatter,
+            Err(AssetError::InvalidFrontmatter(_)) => {
+                // The block was still not closed by the indented line: with the
+                // indented line taken for the marker the parse would have failed
+                // as MISSING frontmatter's closing marker only if no later
+                // `---` existed. Here a later one exists, so a YAML error can
+                // only come from the indented line being kept as metadata.
+                continue;
+            }
+            Err(error) => panic!("{indented:?} must not close the block: {error:?}"),
+        };
+        let description = frontmatter.text("description").unwrap_or_default();
+        assert!(
+            description.contains("---"),
+            "{indented:?} belongs to the metadata, got {description:?}"
+        );
+        assert_eq!(frontmatter.body, "Body.\n", "{indented:?}");
+    }
+}
+
+#[test]
 fn reading_a_file_stops_at_the_size_limit() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("big.md");

@@ -1,15 +1,21 @@
 //! The `Skill` tool: one model-facing tool over skills and prompt commands.
 //!
 //! Design (Agent-extension Command §36): commands and skills share a single
-//! tool (`Skill`, `SKILL_TOOL_NAME`). The model discovers assets through the
-//! tool description, which lists every available skill/command with its
-//! description, then calls the tool by name. On a name collision a command
-//! wins over a skill.
+//! tool (`Skill`, `SKILL_TOOL_NAME`). The model reads the available assets and
+//! their descriptions from the context injection, which is re-evaluated for
+//! every request, then calls the tool by name. The tool description itself
+//! names no asset (see `describe`).
+//!
+//! A name shared by a skill and a command is settled the same way for the
+//! listing and for this tool: by the slash registry, which keeps the handler
+//! registered first. Without a registry the tool falls back to "command wins".
 //!
 //! This module is Cordis-free so the tool can be unit-tested directly.
 
 use serde_json::{Value, json};
-use skill_command_contracts::{CommandCatalogService, ExtensionError, SkillCatalogService};
+use skill_command_contracts::{
+    CommandCatalogService, ExtensionError, SkillCatalogService, SlashCommandRegistryService,
+};
 use tool_execution_contracts::{ToolExecutionMode, ToolName, ToolRuntimeError};
 
 /// `SKILL_TOOL_NAME` from the design.
@@ -22,7 +28,7 @@ pub fn input_schema() -> Value {
         "properties": {
             "name": {
                 "type": "string",
-                "description": "Skill or command to load, exactly as listed in the tool description (e.g. `code-review` or `team:fix`)."
+                "description": "Skill or command to load, exactly as named in the list of available extensions in the conversation context (e.g. `code-review` or `team:fix`)."
             }
         },
         "required": ["name"],
@@ -30,11 +36,15 @@ pub fn input_schema() -> Value {
     })
 }
 
-/// What the tool can serve right now: neither, either, or both catalogues.
+/// What the tool can serve right now: the catalogues and the slash registry,
+/// each optional.
 #[derive(Clone, Default)]
 pub struct Sources {
     pub skills: Option<SkillCatalogService>,
     pub commands: Option<CommandCatalogService>,
+    /// Same-name arbitration shared with the context listing. When present it
+    /// decides whether a shared name loads the skill or the command.
+    pub registry: Option<SlashCommandRegistryService>,
 }
 
 impl Sources {
@@ -61,25 +71,78 @@ pub fn describe() -> String {
     )
 }
 
-/// Resolve `name` to a body. Commands take precedence over skills.
+/// Which side owns a name shared by a skill and a command.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Owner {
+    Skill,
+    Command,
+}
+
+/// Decide the owner of a name the way the context listing does.
+///
+/// The listing comes from the slash registry, which keeps whichever handler
+/// registered first, so the tool must load the same side. The registry
+/// records only a description, not an origin, so the registered description
+/// is compared with the skill's: equal means the skill holds the name. On a
+/// tie in the description text the skill is chosen, since the skill catalogue
+/// mounts first and is therefore the one that registered first.
+///
+/// Without a registry the tool keeps its own rule: a command wins.
+fn owner_of(sources: &Sources, name: &str) -> Owner {
+    if sources.skills.is_none() {
+        return Owner::Command;
+    }
+    if sources.commands.is_none() {
+        return Owner::Skill;
+    }
+    let Some(registry) = &sources.registry else {
+        return Owner::Command;
+    };
+    let registered = registry
+        .list()
+        .into_iter()
+        .find(|command| command.name == name);
+    let Some(registered) = registered else {
+        // Not registered at all (for example a disabled skill): the catalogues
+        // will report the precise reason.
+        return Owner::Command;
+    };
+    let skill_description = sources
+        .skills
+        .as_ref()
+        .and_then(|skills| skills.get(name).ok())
+        .map(|skill| skill.summary.description);
+    match skill_description {
+        Some(description) if description == registered.description => Owner::Skill,
+        _ => Owner::Command,
+    }
+}
+
+/// Resolve `name` to a body from the skill and command catalogues.
 fn resolve(sources: &Sources, name: &str) -> Result<String, ExtensionError> {
     // 只有命令目录明确回答“没有这个名称”时才回退到技能目录。其他失败
     // （目录不可用、资产被锁定）必须原样返回：静默回退会让模型收到另一份
-    // 指令，而工具描述里列出的却是命令。
-    if let Some(commands) = &sources.commands {
-        match commands.load(name) {
-            Ok(body) => return Ok(body),
-            Err(ExtensionError::NotFound(_)) => {}
-            Err(error) => return Err(error),
-        }
-    }
-    if let Some(skills) = &sources.skills {
-        return skills.load(name);
-    }
-    // Only commands exist: surface the command catalogue's own error.
-    match &sources.commands {
-        Some(c) => c.load(name),
-        None => Err(ExtensionError::NotFound(name.to_owned())),
+    // 指令，而列表里描述的却是另一项。
+    let load_command = |sources: &Sources| match &sources.commands {
+        Some(commands) => match commands.load(name) {
+            Ok(body) => Ok(body),
+            Err(ExtensionError::NotFound(_)) => match &sources.skills {
+                Some(skills) => skills.load(name),
+                None => Err(ExtensionError::NotFound(name.to_owned())),
+            },
+            Err(error) => Err(error),
+        },
+        None => match &sources.skills {
+            Some(skills) => skills.load(name),
+            None => Err(ExtensionError::NotFound(name.to_owned())),
+        },
+    };
+    match owner_of(sources, name) {
+        Owner::Command => load_command(sources),
+        Owner::Skill => sources.skills.as_ref().map_or_else(
+            || Err(ExtensionError::NotFound(name.to_owned())),
+            |skills| skills.load(name),
+        ),
     }
 }
 

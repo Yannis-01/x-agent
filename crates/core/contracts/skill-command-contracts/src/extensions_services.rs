@@ -4,8 +4,8 @@
 //! 都留在拥有它们的扩展插件内部。
 
 use crate::extensions::{
-    CommandDefinition, CommandProvider, CommandSummary, ExtensionError, SkillDefinition,
-    SkillProvider, SkillSummary,
+    CommandDefinition, CommandProvider, CommandSummary, ExtensionError, ExtensionScope,
+    SkillDefinition, SkillProvider, SkillSummary,
 };
 use cordis_rs::Service;
 use std::sync::Arc;
@@ -54,6 +54,16 @@ impl Drop for CommandProviderRegistration {
 pub trait SkillCatalogBackend: Send + Sync + 'static {
     fn list(&self) -> Result<Vec<SkillSummary>, ExtensionError>;
     fn get(&self, name: &str) -> Result<SkillDefinition, ExtensionError>;
+    /// 按名称和来源作用域查找，不做同名裁决。
+    ///
+    /// [`Self::get`] 返回的是同名裁决后的胜出者（`Project` 覆盖 `User`），
+    /// 所以无法用它定位被覆盖的那一个。需要精确指向某个作用域里的资产时
+    /// （例如删除）必须使用这个方法；该作用域里没有同名资产时返回 `NotFound`。
+    fn get_in_scope(
+        &self,
+        name: &str,
+        scope: ExtensionScope,
+    ) -> Result<SkillDefinition, ExtensionError>;
     /// 返回供实际使用的正文；禁用的技能会被拒绝。
     fn load(&self, name: &str) -> Result<String, ExtensionError>;
     fn set_enabled(&self, name: &str, enabled: bool) -> Result<SkillSummary, ExtensionError>;
@@ -77,6 +87,16 @@ impl SkillCatalogService {
 
     pub fn get(&self, name: &str) -> Result<SkillDefinition, ExtensionError> {
         self.0.get(name)
+    }
+
+    /// 按名称和来源作用域查找，不做同名裁决。见
+    /// [`SkillCatalogBackend::get_in_scope`]。
+    pub fn get_in_scope(
+        &self,
+        name: &str,
+        scope: ExtensionScope,
+    ) -> Result<SkillDefinition, ExtensionError> {
+        self.0.get_in_scope(name, scope)
     }
 
     pub fn load(&self, name: &str) -> Result<String, ExtensionError> {

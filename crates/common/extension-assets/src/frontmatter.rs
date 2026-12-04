@@ -58,7 +58,11 @@ pub fn parse_frontmatter(raw: &str) -> Result<Frontmatter, AssetError> {
         offset += line.len();
         // 只认独立成行、未缩进的 `---`：YAML 块标量里缩进的 `---` 属于元数据，
         // 不能当作结束标记，否则其后的元数据会被当成正文。
-        if line.trim_end_matches(['\r', '\n']) == "---" {
+        //
+        // 行尾的空格和制表符不算缩进，要去掉：起始标记接受 `--- ` 这样的写法，
+        // 结束标记却因为多一个空格而匹配不上的话，整个文件会被判为缺少
+        // frontmatter。行首的空白必须保留参与比较，这正是排除缩进 `---` 的依据。
+        if line.trim_end_matches(['\r', '\n', ' ', '\t']) == "---" {
             closing = Some(offset - line.len());
             break;
         }

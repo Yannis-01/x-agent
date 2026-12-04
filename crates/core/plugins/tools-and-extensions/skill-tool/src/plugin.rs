@@ -63,6 +63,8 @@ impl cordis_plugin_sdk::Plugin for SkillToolPlugin {
             .require::<ToolRuntimeService>()
             .optional::<SkillCatalogService>()
             .optional::<CommandCatalogService>()
+            // 注册表决定同名时加载技能还是命令，与上下文里的列表保持一致。
+            .optional::<skill_command_contracts::SlashCommandRegistryService>()
     }
 
     async fn apply(
@@ -81,6 +83,10 @@ impl cordis_plugin_sdk::Plugin for SkillToolPlugin {
                 .map(|arc| (*arc).clone()),
             commands: context
                 .service_snapshot::<CommandCatalogService>()
+                .ok()
+                .map(|arc| (*arc).clone()),
+            registry: context
+                .service_snapshot::<skill_command_contracts::SlashCommandRegistryService>()
                 .ok()
                 .map(|arc| (*arc).clone()),
         };
