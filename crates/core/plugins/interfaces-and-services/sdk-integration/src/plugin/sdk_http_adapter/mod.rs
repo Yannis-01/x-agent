@@ -1,6 +1,7 @@
 //! Forward SDK requests to configured endpoints on the same host.
 /// Domain-specific forwarding rules registered at startup.
 pub mod conversions;
+mod error;
 /// Typed helpers for mapping request parameters and JSON responses.
 pub mod json;
 mod target;
@@ -10,7 +11,7 @@ use axum::{
     Router,
     extract::{FromRequestParts, Request},
     http::{Extensions, Uri},
-    response::{IntoResponse, Response},
+    response::Response,
 };
 use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext};
 use core_runtime_services::http_server::HttpServerService;
@@ -20,6 +21,9 @@ use tower::ServiceExt;
 
 #[derive(Clone)]
 struct Forwarded;
+
+#[derive(Clone, Copy)]
+struct StreamSdkErrors;
 
 /// Registers SDK entry points that dispatch to the local plugin HTTP route table.
 pub struct SdkHttpAdapterPlugin;
@@ -43,6 +47,7 @@ pub struct ForwardRoute {
     /// Runs for successful responses, including empty ones, except for HEAD targets. Errors pass through unchanged.
     pub response: Option<fn(Response) -> BoxFuture<'static, Response>>,
     context: Vec<fn(&Extensions, &mut Extensions)>,
+    stream_sdk_errors: bool,
 }
 
 impl ForwardRoute {
@@ -61,8 +66,17 @@ impl ForwardRoute {
             request: None,
             response: None,
             context: Vec::new(),
+            stream_sdk_errors: false,
         }
     }
+    /// Declare that this route's mappers and extractors supply SDK envelopes for all JSON
+    /// errors. Forward these responses without inspecting the body, so clients can receive
+    /// headers before the first data frame or trailers. Other routes validate by default.
+    pub fn stream_sdk_errors(mut self) -> Self {
+        self.stream_sdk_errors = true;
+        self
+    }
+
     /// Carry a typed middleware extension (such as the authenticated caller) to B.
     pub fn inherit_extension<T: Clone + Send + Sync + 'static>(mut self) -> Self {
         self.context.push(|entry, target| {
@@ -127,14 +141,17 @@ impl Plugin for SdkHttpAdapterPlugin {
 impl ForwardRoute {
     async fn forward(&self, targets: Router, path: &target::Target, request: Request) -> Response {
         if request.extensions().get::<Forwarded>().is_some() {
-            return StatusCode::LOOP_DETECTED.into_response();
+            return error::response(StatusCode::LOOP_DETECTED);
         }
         let (entry, body) = request.into_parts();
-        let request = Request::from_parts(entry.clone(), body);
+        let mut request = Request::from_parts(entry.clone(), body);
+        if self.stream_sdk_errors {
+            request.extensions_mut().insert(StreamSdkErrors);
+        }
         let mut request = match self.request {
             Some(map) => match map(request).await {
                 Ok(request) => request,
-                Err(response) => return response,
+                Err(response) => return error::normalize(response, self.stream_sdk_errors).await,
             },
             None => request,
         };
@@ -144,7 +161,7 @@ impl ForwardRoute {
             request.extensions().get::<target::MappedTarget>(),
         ) {
             Ok(path) => path,
-            Err(status) => return status.into_response(),
+            Err(status) => return error::response(status),
         };
         *request.method_mut() = self.target_method.clone();
         *request.uri_mut() = Uri::from(path);
@@ -169,7 +186,7 @@ impl ForwardRoute {
             .unwrap_or_else(|never| match never {});
         match (response.status(), self.response) {
             (status, Some(map)) if status.is_success() && self.target_method != Method::HEAD => {
-                map(response).await
+                error::normalize(map(response).await, self.stream_sdk_errors).await
             }
             _ => response,
         }
