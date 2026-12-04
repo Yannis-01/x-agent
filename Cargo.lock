@@ -950,7 +950,9 @@ dependencies = [
  "cordis-plugin-sdk",
  "core-contracts",
  "core-plugin-catalog",
+ "same-file",
  "serde_json",
+ "tempfile",
  "tokio",
 ]
 

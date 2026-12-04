@@ -1,0 +1,71 @@
+use std::{env, fs, io, path::Path};
+
+use super::tui_executable;
+
+#[test]
+fn configured_and_default_paths_reject_a_hard_link_to_the_launcher() {
+    let directory = tempfile::tempdir().unwrap();
+    let launcher = directory.path().join("codeagent.exe");
+    let tui_dir = directory.path().join("tui");
+    fs::create_dir(&tui_dir).unwrap();
+    let tui = tui_dir.join(format!("codeagent-tui{}", env::consts::EXE_SUFFIX));
+    fs::write(&launcher, b"fixture").unwrap();
+    fs::hard_link(&launcher, &tui).unwrap();
+
+    assert_rejected(&launcher, None);
+    assert_rejected(&launcher, Some(&tui));
+    assert_rejected(&launcher, Some(&launcher));
+
+    fs::remove_file(&tui).unwrap();
+    fs::write(&tui, b"fixture").unwrap();
+    assert_eq!(tui_executable(&launcher, None).unwrap(), tui);
+    assert_eq!(
+        tui_executable(&launcher, Some(tui.clone().into_os_string())).unwrap(),
+        tui
+    );
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn configured_path_rejects_a_symlink_to_the_launcher() {
+    let directory = tempfile::tempdir().unwrap();
+    let launcher = directory.path().join("codeagent");
+    let tui = directory
+        .path()
+        .join(format!("codeagent-tui{}", env::consts::EXE_SUFFIX));
+    fs::write(&launcher, b"fixture").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&launcher, &tui).unwrap();
+    #[cfg(windows)]
+    if let Err(error) = std::os::windows::fs::symlink_file(&launcher, &tui) {
+        // Windows can require a privilege to create file symlinks.
+        const ERROR_PRIVILEGE_NOT_HELD: i32 = 1314;
+        assert_eq!(error.raw_os_error(), Some(ERROR_PRIVILEGE_NOT_HELD));
+        return;
+    }
+
+    assert_rejected(&launcher, Some(&tui));
+}
+
+#[cfg(windows)]
+#[test]
+fn extensionless_path_checks_the_exe_windows_will_launch() {
+    let directory = tempfile::tempdir().unwrap();
+    let launcher = directory.path().join("codeagent.exe");
+    let path = directory.path().join("configured-tui");
+    fs::write(&launcher, b"launcher fixture").unwrap();
+    fs::write(&path, b"other file").unwrap();
+    fs::hard_link(&launcher, path.with_extension("exe")).unwrap();
+
+    assert_rejected(&launcher, Some(&path));
+}
+
+fn assert_rejected(launcher: &Path, configured: Option<&Path>) {
+    let configured = configured.map(|path| path.as_os_str().to_os_string());
+    let error = tui_executable(launcher, configured).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    assert_eq!(
+        error.to_string(),
+        "TUI executable points to the CodeAgent launcher"
+    );
+}

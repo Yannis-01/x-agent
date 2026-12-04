@@ -1,6 +1,13 @@
 //! Publish the default CLI command and keep its terminal child scoped to execution.
 
-use std::{convert::Infallible, env, io, path::PathBuf, sync::Arc};
+use std::{
+    convert::Infallible,
+    env,
+    ffi::OsString,
+    io,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use cmdline_contracts::{
     ArgumentError, CommandError, CommandFuture, CommandGroupBackend, CommandGroupService,
@@ -11,6 +18,10 @@ use tokio::process::Command;
 
 mod factory;
 pub use factory::Factory;
+
+#[cfg(test)]
+#[path = "../tests/unit/plugin.rs"]
+mod tests;
 
 /// Identity of the default terminal command.
 pub const COMMAND_ID: &str = "tui";
@@ -70,9 +81,11 @@ impl CommandGroupBackend for TuiCommand {
 
     fn execute<'a>(&'a self, _: &'a Context, _: &'a CommandIntent) -> CommandFuture<'a> {
         Box::pin(async move {
-            let executable = tui_executable().map_err(|error| {
+            let current = env::current_exe().map_err(|error| {
                 CommandError(format!("could not locate codeagent-tui: {error}"))
             })?;
+            let executable = tui_executable(&current, env::var_os("CODEAGENT_TUI_EXECUTABLE"))
+                .map_err(|error| CommandError(format!("could not start codeagent-tui: {error}")))?;
             // Inherit the terminal streams so the child owns input and rendering.
             let mut child = Command::new(executable)
                 .kill_on_drop(true)
@@ -97,18 +110,37 @@ impl CommandGroupBackend for TuiCommand {
     }
 }
 
-fn tui_executable() -> io::Result<PathBuf> {
-    let current = env::current_exe()?;
-    if let Some(path) = env::var_os("CODEAGENT_TUI_EXECUTABLE").filter(|path| !path.is_empty()) {
-        let path = std::path::absolute(path)?;
-        if path == current {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "CODEAGENT_TUI_EXECUTABLE points to the CodeAgent launcher",
-            ));
+fn tui_executable(current: &Path, configured: Option<OsString>) -> io::Result<PathBuf> {
+    let executable = match configured.filter(|path| !path.is_empty()) {
+        Some(path) => std::path::absolute(path)?,
+        None => {
+            let name = format!("codeagent-tui{}", env::consts::EXE_SUFFIX);
+            current.with_file_name("tui").join(name)
         }
+    };
+    #[cfg(windows)]
+    let executable = resolve_windows_executable(executable)?;
+    if same_file::is_same_file(current, &executable)? {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "TUI executable points to the CodeAgent launcher",
+        ));
+    }
+    Ok(executable)
+}
+
+#[cfg(windows)]
+fn resolve_windows_executable(path: PathBuf) -> io::Result<PathBuf> {
+    let suffix = path.as_os_str().as_encoded_bytes().last_chunk::<4>();
+    if suffix.is_some_and(|suffix| suffix.eq_ignore_ascii_case(b".exe")) {
         return Ok(path);
     }
-    let name = format!("codeagent-tui{}", env::consts::EXE_SUFFIX);
-    Ok(current.with_file_name("tui").join(name))
+    // Match Command's preference for an appended .exe before checking file identity.
+    let mut with_suffix = path.as_os_str().to_os_string();
+    with_suffix.push(env::consts::EXE_SUFFIX);
+    let with_suffix = PathBuf::from(with_suffix);
+    if with_suffix.try_exists()? {
+        return Ok(with_suffix);
+    }
+    Ok(path)
 }
