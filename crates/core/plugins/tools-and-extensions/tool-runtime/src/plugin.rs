@@ -5,13 +5,18 @@ pub use after::{ToolAfterPolicyConfig, ToolAfterPolicyPlugin};
 mod ask;
 pub use ask::{ToolAskHandlerConfig, ToolAskHandlerPlugin};
 mod before;
-pub use before::{ToolBeforePolicyConfig, ToolBeforePolicyPlugin};
+pub use before::{
+    ToolBeforeFactory, ToolBeforePolicyCapturePlugin, ToolBeforePolicyConfig,
+    ToolBeforePolicyPlugin,
+};
 mod execution;
 pub use execution::{ToolExecutionExtensionConfig, ToolExecutionExtensionPlugin};
 mod guards;
 pub use guards::{ToolGuardConfig, ToolGuardPlugin};
 mod rewrite;
-pub use rewrite::{ToolInputRewriterConfig, ToolInputRewriterPlugin};
+pub use rewrite::{
+    ToolInputRewriterCapturePlugin, ToolInputRewriterConfig, ToolInputRewriterPlugin,
+};
 mod runtime;
 pub use runtime::{ToolRuntimeProviderError, ToolRuntimeProviderPlugin};
 

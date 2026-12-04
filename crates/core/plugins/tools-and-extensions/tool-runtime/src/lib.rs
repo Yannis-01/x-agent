@@ -7,9 +7,10 @@ mod plugin;
 pub use plugin::{
     TEXT_OPERATIONS, TextToolCatalog, TextToolCatalogPlugin, TextToolDefinition,
     ToolAfterPolicyConfig, ToolAfterPolicyPlugin, ToolAskHandlerConfig, ToolAskHandlerPlugin,
-    ToolBeforePolicyConfig, ToolBeforePolicyPlugin, ToolCatalogPlugin,
-    ToolExecutionExtensionConfig, ToolExecutionExtensionPlugin, ToolGatewayPlugin,
-    ToolGatewayService, ToolGuardConfig, ToolGuardPlugin, ToolInputRewriterConfig,
+    ToolBeforeFactory, ToolBeforePolicyCapturePlugin, ToolBeforePolicyConfig,
+    ToolBeforePolicyPlugin, ToolCatalogPlugin, ToolExecutionExtensionConfig,
+    ToolExecutionExtensionPlugin, ToolGatewayPlugin, ToolGatewayService, ToolGuardConfig,
+    ToolGuardPlugin, ToolInputRewriterCapturePlugin, ToolInputRewriterConfig,
     ToolInputRewriterPlugin, ToolRuntimeProviderError, ToolRuntimeProviderPlugin, text_tool_name,
 };
 mod runtime;

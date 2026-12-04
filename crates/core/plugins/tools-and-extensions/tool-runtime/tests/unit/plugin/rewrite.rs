@@ -228,6 +228,42 @@ async fn replayed_receipts_cannot_skip_this_calls_registered_producer() {
 }
 
 #[tokio::test]
+async fn capture_adapter_publishes_the_exact_receipt_of_its_owned_registration() {
+    let f = Fixture::new(1).await;
+    let published: Arc<Mutex<Option<ToolInputRewriteRegistration>>> = Arc::new(Mutex::new(None));
+    let slot = published.clone();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let entered = calls.clone();
+    let owner = f
+        .context
+        .plugin(
+            ToolInputRewriterCapturePlugin,
+            (
+                f.authority.root_scope(),
+                Arc::new(move |input: Arc<ToolInputRewriteInput>| {
+                    entered.fetch_add(1, Ordering::SeqCst);
+                    let mut value = input.arguments().clone();
+                    value["captured"] = json!(true);
+                    Box::pin(async move { Ok(value) }) as ToolInputFuture
+                }) as ToolInputRewriter,
+                slot,
+            ),
+        )
+        .await
+        .unwrap();
+    let receipt = published.lock().unwrap().take().unwrap();
+    f.register(tool("captured.rewrite", echo()).with_required_rewrites(vec![receipt]));
+    let result = f
+        .invoke(call("captured.rewrite", json!({})), f.call_context())
+        .await;
+    assert!(matches!(result.outcome(), Ok(ToolOutcome::Completed(_))));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(result.rewrite_report().applied(), 1);
+    assert!(owner.dispose().await.unwrap().cleanup_failures.is_empty());
+    assert!(f.fiber.dispose().await.unwrap().cleanup_failures.is_empty());
+}
+
+#[tokio::test]
 async fn reflected_dispatch_reenters_the_public_chain_and_the_producer_claim_stays_single() {
     let f = Fixture::new(1).await;
     f.register(tool("recursive.rewrite", echo()));

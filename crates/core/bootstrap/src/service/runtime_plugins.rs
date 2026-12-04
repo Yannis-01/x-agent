@@ -41,7 +41,9 @@ use std::{io, path::Path, sync::Arc};
 mod file_system;
 mod storage;
 mod tool_runtime;
+mod tools;
 pub(crate) use tool_runtime::ToolRuntimeHandle;
+pub(crate) use tools::ToolAssembly;
 
 pub(super) async fn mount(
     runtime: &mut BuiltinRuntime,
@@ -51,6 +53,10 @@ pub(super) async fn mount(
     deletion_fence: SessionDeletionFence,
     feature_flags: super::FeatureFlagStartup,
 ) -> io::Result<()> {
+    let tool_cwd = profile
+        .as_ref()
+        .and_then(|p| p.current().profile.fs.cwd.clone())
+        .unwrap_or(std::env::current_dir()?);
     if let Some(profile) = profile {
         let snapshot = profile.current();
         runtime
@@ -60,6 +66,14 @@ pub(super) async fn mount(
     }
     state.storage_service = Some(storage::mount(runtime).await?);
     state.tool_runtime = Some(Arc::new(tool_runtime::mount(runtime).await?));
+    let (assembly, subprocess_host) = tools::mount(
+        runtime,
+        state.tool_runtime.as_ref().expect("tool runtime"),
+        &tool_cwd,
+    )
+    .await?;
+    state.tool_assembly = Some(assembly);
+    state.subprocess_host = Some(subprocess_host);
     let mut config = config_from_process(crate::PRODUCT_VERSION);
     config.provider = feature_flags.provider;
     config.refresh_interval = feature_flags.refresh_interval.or(config.refresh_interval);
@@ -219,7 +233,13 @@ pub(super) fn synchronize_startup(
     crate::persistence::summarize_recovery_scan(report)
 }
 
-pub(super) async fn retire(runtime: &mut BuiltinRuntime) -> io::Result<()> {
+pub(super) async fn retire(
+    runtime: &mut BuiltinRuntime,
+    state: &mut ServerState,
+) -> io::Result<()> {
+    if let Some(assembly) = state.tool_assembly.take() {
+        tools::retire(runtime, assembly).await?;
+    }
     tool_runtime::retire(runtime).await?;
     storage::retire(runtime).await?;
     file_system::retire(runtime).await?;

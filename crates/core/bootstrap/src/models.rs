@@ -104,6 +104,9 @@ pub struct ServerState {
     pub(crate) file_system: Option<fs_contracts::services::FileSystemService>,
     pub(crate) storage_service: Option<std::sync::Arc<storage_contracts::services::StorageService>>,
     pub(crate) tool_runtime: Option<Arc<crate::service::ToolRuntimeHandle>>,
+    pub(crate) tool_assembly: Option<crate::service::ToolAssembly>,
+    pub(crate) subprocess_host:
+        Option<std::sync::Arc<codeagent_plugin_local_subprocess_executor::LocalSubprocessHost>>,
     session_export: Option<Arc<crate::session_export::SessionExportService>>,
     recovery_evidence:
         Option<Arc<codeagent_plugin_agent_runtime::v1::recovery::RecoveryEvidenceService>>,
@@ -158,6 +161,8 @@ impl ServerState {
             file_system: None,
             storage_service: None,
             tool_runtime: None,
+            tool_assembly: None,
+            subprocess_host: None,
             session_export: None,
             recovery_evidence: None,
             tool_telemetry: None,
