@@ -3,7 +3,7 @@ pub mod support;
 use codeagent_plugin_observability_service::{OperationRecordLimits, OperationRecordsHost};
 use codeagent_plugin_permission::PermissionConfig;
 use codeagent_plugin_permission_approval::contracts::permission_approval::{
-    ListPendingPermissionsQuery, ManagePermissionApproval,
+    ListPendingPermissionsQuery, ManagePermissionApproval, ReplyChoice, ReplyPermission,
 };
 use codeagent_plugin_permission_approval::contracts::services::permission_approval::PermissionApprovalService;
 use codeagent_plugin_permission_approval::{ApprovalConfig, PermissionApprovalPlugin};
@@ -299,4 +299,84 @@ fn shell_tool() -> ToolDefinition {
         }),
     )
     .unwrap()
+}
+
+/// SDV for the ask flow on the public ask waterfall.
+/// # Brief
+/// A tool without an allow rule is asked about: the approval plugin only listens to the public
+/// tool.execute.ask event, creates a pending request, and the tool runs after a Once reply and not before.
+#[tokio::test]
+async fn sdv_ask_flow_on_public_ask_waterfall() {
+    let (runtime, service, authority) = mount().await;
+    let root = runtime.context();
+    let context = call_context(&authority);
+    support::permission_evaluate::open(&root, "default").await;
+    service
+        .register(
+            &authority.root_scope(),
+            ordinary_tool(),
+            ToolRegistrationOptions::new(
+                ToolRegistrationOwner::new(),
+                ToolSourceId::new("test/ordinary").unwrap(),
+            ),
+        )
+        .unwrap();
+    let invoking = {
+        let service = service.clone();
+        let context = context.clone();
+        tokio::spawn(async move {
+            let prepared = match service
+                .prepare(call("Ordinary", "call-ordinary"), context)
+                .await
+                .unwrap()
+            {
+                ToolPreparation::Ready(prepared) => prepared,
+                ToolPreparation::Finished(result) => {
+                    panic!("finished early: {:?}", result.outcome())
+                }
+            };
+            service.invoke(prepared).await.unwrap()
+        })
+    };
+    let approval = root.get::<PermissionApprovalService>().unwrap();
+    let pending = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let pending = approval
+                .call_async(|s, _| async move {
+                    s.list_pending_permissions(ListPendingPermissionsQuery::default())
+                        .await
+                })
+                .await
+                .unwrap()
+                .unwrap();
+            if let Some(first) = pending.permissions.first() {
+                return first.id.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!invoking.is_finished(), "the tool ran before the reply");
+    approval
+        .call_async(|s, _| async move {
+            s.reply_permission(ReplyPermission {
+                request_id: pending,
+                reply: Some(ReplyChoice::Once),
+                message: None,
+            })
+            .await
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(5), invoking)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(result.outcome(), Ok(ToolOutcome::Completed(_))),
+        "after reply: {:?}",
+        result.outcome()
+    );
 }
