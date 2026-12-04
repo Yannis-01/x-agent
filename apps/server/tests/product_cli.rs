@@ -128,6 +128,13 @@ fn sdv_product_cli_process() {
     assert!(output.status.success());
     assert!(String::from_utf8_lossy(&output.stdout).contains("--model-config <json>"));
 
+    let output = invoke(&["--model", "provider/demo", "--help"]);
+    assert!(output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stdout)
+            .contains("--model-address <loopback:port> --model <id>")
+    );
+
     let output = invoke(&["--disable-update", "--help"]);
     assert!(output.status.success());
     assert!(String::from_utf8_lossy(&output.stdout).contains("--data-dir <path>"));
@@ -215,7 +222,12 @@ fn sdv_codeagent_forwards_interactive_argv_and_keeps_management_priority() {
         &[][..],
         &["hello, \"中文\" world"][..],
         &["--continue"][..],
+        &["-c"][..],
         &["--session-id", "example"][..],
+        &["--sessions", "example"][..],
+        &["-s", "example"][..],
+        &["--model", "provider/demo"][..],
+        &["--model=provider/demo"][..],
         &["--", "--version"][..],
     ] {
         let output = invoke_product(args);
@@ -260,44 +272,57 @@ async fn sdv_codeagent_terminates_and_reaps_tui_on_sigterm() {
         io::Errno,
         process::{Pid, Signal, kill_process, test_kill_process},
     };
-    use std::{os::unix::fs::PermissionsExt, process::Stdio, time::Duration};
+    use std::{io::ErrorKind, os::unix::fs::PermissionsExt, process::Stdio, time::Duration};
     use tokio::{
-        io::{AsyncBufReadExt, BufReader},
         process::Command,
-        time::timeout,
+        time::{sleep, timeout},
     };
 
-    const TIMEOUT: Duration = Duration::from_secs(10);
     let config = tempfile::tempdir().unwrap();
     let executable = config.path().join("tui-wait");
+    let pid_file = config.path().join("tui.pid");
     fs::write(
         &executable,
-        "#!/bin/sh\nprintf '%s\\n' \"$$\"\nread -r line\n",
+        "#!/bin/sh\nprintf '%s\\n' \"$$\" > \"$1\"\nread -r line\n",
     )
     .unwrap();
     fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
 
     let mut launcher = Command::new(env!("CARGO_BIN_EXE_codeagent"))
+        .arg(&pid_file)
         .env("CODEAGENT3_CONFIG_DIR", config.path())
         .env("CODEAGENT_TUI_EXECUTABLE", &executable)
+        .env("TOKIO_WORKER_THREADS", "2")
         .kill_on_drop(true)
         .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
         .spawn()
         .unwrap();
     // Keep the child blocked on stdin even while waiting for the launcher.
     let _input = launcher.stdin.take().unwrap();
-    let mut ready = BufReader::new(launcher.stdout.take().unwrap());
-    let mut pid = String::new();
-    timeout(TIMEOUT, ready.read_line(&mut pid))
-        .await
-        .expect("TUI did not report its PID")
-        .unwrap();
-    let tui_pid = Pid::from_raw(pid.trim().parse().expect("missing TUI PID")).unwrap();
+    let tui_pid = timeout(Duration::from_secs(30), async {
+        loop {
+            match fs::read_to_string(&pid_file) {
+                Ok(pid) if pid.ends_with('\n') => {
+                    return Pid::from_raw(pid.trim().parse().unwrap()).unwrap();
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == ErrorKind::NotFound => {}
+                Err(error) => panic!("could not read the TUI PID: {error}"),
+            }
+            assert_eq!(
+                launcher.try_wait().unwrap(),
+                None,
+                "codeagent exited during TUI startup"
+            );
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("TUI did not report its PID");
     let launcher_pid = Pid::from_raw(launcher.id().unwrap().try_into().unwrap()).unwrap();
     kill_process(launcher_pid, Signal::TERM).unwrap();
 
-    let status = timeout(TIMEOUT, launcher.wait())
+    let status = timeout(Duration::from_secs(10), launcher.wait())
         .await
         .expect("codeagent did not exit after SIGTERM")
         .unwrap();

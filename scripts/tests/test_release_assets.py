@@ -7,15 +7,17 @@ import zipfile
 from datetime import datetime
 from hashlib import sha256
 from pathlib import Path
+from subprocess import CompletedProcess
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from release_assets import (  # noqa: E402
-    SIGN_DOMAIN, TAR_SIGN_DOMAIN, ReleaseError, archive_snapshot, installer_signature_request, package,
+    SIGN_DOMAIN, TAR_SIGN_DOMAIN, ReleaseError, archive_snapshot, inspect_archive, installer_signature_request, package,
     public_roots, release_bundle, sign_archive, signature_request, verify_archive,
     write_tar_zst,
 )
 from release import arguments as release_arguments  # noqa: E402
+from release_smoke import smoke_tui  # noqa: E402
 
 # RFC 8032 已公开的向量，不用于发行。夹具只写临时目录。
 SEED = bytes.fromhex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
@@ -153,6 +155,24 @@ class ReleaseAssets(unittest.TestCase):
                     self.assertEqual(manifest["revision"], identity["revision"])
                     self.assertEqual(manifest["tui_revision"], identity["tui_revision"])
                     self.assertEqual(set(manifest["files"]), set(assets))
+
+    def test_standalone_tui_smoke_accepts_older_and_newer_session_diagnostics(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            archive = Path(temporary) / "tui.zip"
+            package(archive, {"bin/codeagent.exe": b"launcher", "bin/tui/codeagent-tui.exe": b"tui"},
+                    {**self.metadata(), "tui_revision": "a" * 40})
+            manifest = inspect_archive(archive)
+            for option in ("--sessions", "--session-id"):
+                responses = [
+                    CompletedProcess([], 0, stdout="0.1.0 (CodeAgent)\n"),
+                    CompletedProcess([], 0, stdout="codeagent-tui 0.1.0\n"),
+                    CompletedProcess([], 2, stderr=f"codeagent-tui: launch argument 1: {option} requires a value\n"),
+                ]
+                with self.subTest(option=option), patch("release_smoke.subprocess.run", side_effect=responses) as run:
+                    smoke_tui(archive, manifest)
+                executable, flag = run.call_args.args[0]
+                self.assertEqual(executable.name, "codeagent.exe")
+                self.assertEqual(flag, "--sessions")
 
     def test_deterministic_bundle_requires_an_independent_public_key_and_valid_signature(self):
         with tempfile.TemporaryDirectory() as temporary:

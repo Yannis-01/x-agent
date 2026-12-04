@@ -885,7 +885,7 @@ fn command_version<'a>(
         return with_tui.then_some(version);
     };
     // The command framework parses text. Keep the raw serve entry for non-UTF-8 paths.
-    if is_legacy_startup(first)
+    if is_legacy_startup(first, with_tui)
         || (first == "serve" && args.iter().any(|arg| arg.to_str().is_none()))
     {
         return None;
@@ -893,10 +893,12 @@ fn command_version<'a>(
     Some(version)
 }
 
-fn is_legacy_startup(first: &std::ffi::OsStr) -> bool {
+fn is_legacy_startup(first: &std::ffi::OsStr, with_tui: bool) -> bool {
     use core_contracts::runtime_diagnostics::CoreCliCommand;
 
-    codeagent_plugin_cli_integration::classify(Some(first)) != CoreCliCommand::Serve
+    // The product entry uses --model as an interactive option.
+    (!with_tui && first == "--model")
+        || codeagent_plugin_cli_integration::classify(Some(first)) != CoreCliCommand::Serve
         || matches!(
             first.to_str(),
             Some(
@@ -911,7 +913,6 @@ fn is_legacy_startup(first: &std::ffi::OsStr) -> bool {
                     | "--profile"
                     | "--model-address"
                     | "--model-config"
-                    | "--model"
                     | "--model-streaming"
                     | "--wasm-memory"
                     | "--wasm-text-tool"

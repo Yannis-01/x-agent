@@ -80,8 +80,11 @@ def smoke_tui(snapshot, manifest):
             raise ReleaseError("invalid version from the packaged codeagent command")
         if not smoke_command(root / tui, "--version", cwd=root, env=environment).startswith("codeagent-tui "):
             raise ReleaseError("invalid version from the packaged TUI")
-        # This argument is parsed by the child before it needs a terminal or a service.
-        result = subprocess.run([root / entry, "--session-id"], cwd=root, env=environment,
+        # --sessions predates the session aliases and is parsed before terminal setup.
+        result = subprocess.run([root / entry, "--sessions"], cwd=root, env=environment,
                                 capture_output=True, encoding="utf-8", timeout=30)
-        if result.returncode != 2 or "codeagent-tui: launch argument 1: --session-id requires a value" not in result.stderr:
+        if result.returncode != 2 or not any(
+            f"codeagent-tui: launch argument 1: {flag} requires a value" in result.stderr
+            for flag in ("--sessions", "--session-id")
+        ):
             raise ReleaseError("packaged codeagent did not forward the session argument to its installed TUI")
