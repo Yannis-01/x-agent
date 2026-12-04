@@ -476,7 +476,6 @@ fn inspect_database(
         write_observer: None,
         connection: Arc::new(Mutex::new(connection)),
         queue_limit: crate::storage::QUEUE_LIMIT,
-        sse_snapshot_pins: Arc::default(),
     };
     if let Some(schema_version) = control.expected_snapshot_schema {
         // 使用启动的恢复扫描和队列规划，只校验暂存镜像，不提交恢复迁移。

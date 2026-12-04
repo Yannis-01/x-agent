@@ -95,7 +95,6 @@ pub struct SqliteStore {
     snapshot_commit_notifier: Option<Arc<snapshots::pending::SnapshotCommitNotifier>>,
     write_observer: Option<Arc<write_observation::WriteTransactionObserver>>,
     queue_limit: i64,
-    sse_snapshot_pins: Arc<Mutex<usize>>,
 }
 
 /// 追加事件后返回的 Session 序号和事件身份。
@@ -149,7 +148,6 @@ mod core;
 mod device_tokens;
 mod diagnostic_export;
 mod domain;
-mod event_backlog;
 mod event_delivery;
 mod events;
 mod invocation_dispatch;
@@ -212,7 +210,7 @@ pub use checkpoints::{
 pub use context_management_contracts::{SessionBranchCatalog, SessionBranchEntry};
 pub use core_contracts::{SessionChange, SessionCommand, SessionTransition};
 pub use device_tokens::{NewDeviceToken, StoredDevicePrincipal};
-pub use event_backlog::{EventBacklogConfig, SqliteEventBacklog};
+pub use events::set_fact_emitter;
 pub use events::{BackupEventPosition, MAX_EVENT_HEAD_BATCH, UncoveredEventTimes};
 pub use invocation_dispatch::{
     ExternalInvocationIntent, ExternalInvocationKind, ExternalInvocationTarget,
