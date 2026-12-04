@@ -212,6 +212,20 @@ impl ModelAdapter for RetryAdapter {
         self.inner.preflight(&self.limit(request), context)
     }
 
+    fn stream_structured(
+        &self,
+        call: core_contracts::structured_model::AdapterCall,
+        context: CallContext,
+        remaining_tokens: u64,
+    ) -> Result<core_contracts::structured_model::ChunkStream, ErrorCategory> {
+        let limit = self.limit(&KernelModelRequest {
+            messages: &[],
+            remaining_tokens,
+            remaining_cost_micros: 0,
+        }).remaining_tokens;
+        self.inner.stream_structured(call, context, limit)
+    }
+
     fn stream<'a>(
         &'a self,
         request: KernelModelRequest<'a>,

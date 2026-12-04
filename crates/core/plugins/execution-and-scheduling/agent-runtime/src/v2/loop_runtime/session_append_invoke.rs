@@ -34,6 +34,8 @@ impl LoopEngine {
         if let Err(error) = append_message(&sessions, &session_id, message).await {
             ctx.record_error(ErrorPhase::LoopStart, LoopErrorReason::HandlerFailed, error);
             ctx.stop.lock().unwrap().fail();
+        } else {
+            ctx.user_input_persisted = true;
         }
     }
 }

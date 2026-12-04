@@ -1299,3 +1299,166 @@ async fn model_defaults_follow_each_wire_protocol_and_yield_to_call_overrides() 
         }
     }
 }
+
+#[tokio::test]
+async fn prepared_chat_sends_tool_definition_and_matching_result_over_http() {
+    use axum::{Json, Router, routing::post};
+    use core_contracts::{ModelProviderInfo, ModelRef};
+    use model_access_contracts::inference::{
+        AdapterCall, AdapterMessage, CallMetadata, CallParams, CallPurpose, ContentBlock,
+        LlmRuntimeApi, MessageContent, Role, ToolSchema,
+    };
+    use std::collections::BTreeMap;
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let router = Router::new().route(
+        "/v1/chat/completions",
+        post(|Json(request): Json<Value>| async move {
+            assert_eq!(request["stream"], false);
+            assert_eq!(request["tools"][0]["function"]["name"], "git-bash");
+            let messages = request["messages"].as_array().unwrap();
+            let (message, finish) = match messages.as_slice() {
+                [user] => {
+                    assert_eq!(user["content"], "run echo");
+                    (
+                        json!({"role":"assistant","tool_calls":[{"id":"call-1","type":"function",
+                    "function":{"name":"git-bash","arguments":"{\"command\":\"echo hello\"}"}}]}),
+                        "tool_calls",
+                    )
+                }
+                [user, assistant, result] => {
+                    assert_eq!(user["content"], "run echo");
+                    assert_eq!(assistant["tool_calls"][0]["id"], "call-1");
+                    assert_eq!(
+                        result,
+                        &json!({"role":"tool","tool_call_id":"call-1","content":"hello"})
+                    );
+                    (json!({"role":"assistant","content":"done"}), "stop")
+                }
+                _ => panic!("unexpected chat message count"),
+            };
+            Json(
+                json!({"choices":[{"message":message,"finish_reason":finish}],
+            "usage":{"prompt_tokens":15,"completion_tokens":3,"total_tokens":18}}),
+            )
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let mut gateway = HttpsModelGateway::new("https://models.example.test/v1", "fixture").unwrap();
+    gateway.base = format!("http://{address}/v1").parse().unwrap();
+    gateway.model_endpoint = format!("http://{address}/v1/chat/completions")
+        .parse()
+        .unwrap();
+    gateway.client = Client::builder(TokioExecutor::new())
+        .retry_canceled_requests(false)
+        .build(
+            HttpsConnectorBuilder::new()
+                .with_native_roots()
+                .unwrap()
+                .https_or_http()
+                .enable_http1()
+                .build(),
+        );
+    let model = ModelRef {
+        provider_id: "fixture".into(),
+        model_id: "chat".into(),
+    };
+    let adapter: Arc<dyn ModelAdapter> = Arc::new(gateway.model(model.model_id.clone()).unwrap());
+    let catalog = crate::model_catalog(
+        model.clone(),
+        vec![ModelProviderInfo {
+            id: model.provider_id.clone(),
+            name: "Fixture".into(),
+            models: vec![model.model_id.clone()],
+            default_model: model.model_id.clone(),
+        }],
+        BTreeMap::from([(model, adapter)]),
+    );
+    let runtime = crate::ScopedModelRuntime::for_catalog(
+        &catalog,
+        None,
+        None,
+        CallContext::new(
+            "request".into(),
+            "trace".into(),
+            Instant::now() + Duration::from_secs(10),
+            "owner".into(),
+        ),
+        crate::CodecRegistry {
+            contains: |profile| profile == "openai-chat",
+            register: |_, _| unreachable!(),
+        },
+    );
+    let mut call = AdapterCall {
+        messages: vec![AdapterMessage {
+            role: Role::User,
+            content: MessageContent::Text("run echo".into()),
+        }],
+        system: vec![],
+        tools: vec![ToolSchema {
+            name: "git-bash".into(),
+            description: None,
+            input_schema: json!({"type":"object","properties":{"command":{"type":"string"}},"required":["command"]}),
+            cache_control: None,
+            allowed_callers: None,
+            defer_loading: None,
+            eager_input_streaming: None,
+            strict: None,
+        }],
+        params: CallParams::default(),
+        metadata: CallMetadata::default(),
+        purpose: CallPurpose::Primary,
+        budget: None,
+        task_budget: None,
+        signal: core_contracts::CancellationToken::new(),
+    };
+    let prepared = runtime.prepare_call(None, None).await.unwrap();
+    let mut stream = prepared.stream(call.clone());
+    let mut completed_tool = false;
+    let reply = loop {
+        match stream.next().await.unwrap() {
+            Chunk::BlockCompleted {
+                block:
+                    ContentBlock::ToolUse {
+                        id, name, input, ..
+                    },
+                ..
+            } => {
+                assert_eq!(
+                    (id.as_str(), name.as_str(), input),
+                    ("call-1", "git-bash", json!({"command":"echo hello"}))
+                );
+                completed_tool = true;
+            }
+            Chunk::Finish(reply) => break reply.unwrap(),
+            _ => {}
+        }
+    };
+    assert!(completed_tool);
+    call.messages.extend([
+        AdapterMessage {
+            role: Role::Assistant,
+            content: MessageContent::Blocks(reply.content),
+        },
+        AdapterMessage {
+            role: Role::User,
+            content: MessageContent::Blocks(vec![ContentBlock::ToolResult {
+                tool_use_id: "call-1".into(),
+                content: Some(MessageContent::Text("hello".into())),
+                is_error: Some(false),
+                cache_control: None,
+            }]),
+        },
+    ]);
+    let reply = runtime
+        .prepare_call(None, None)
+        .await
+        .unwrap()
+        .complete(call)
+        .await
+        .unwrap();
+    assert!(matches!(&reply.content[..], [ContentBlock::Text { text, .. }] if text == "done"));
+    server.abort();
+}

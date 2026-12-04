@@ -15,7 +15,7 @@ use core_contracts::{
 use futures_util::stream;
 use model_access_contracts::services::LlmRuntime;
 
-use super::model_ref;
+use crate::support::model_ref;
 
 /// 假模型收到的一次调用：请求内容，以及调用上下文里与本次调用有关的字段。
 #[derive(Clone, Debug)]

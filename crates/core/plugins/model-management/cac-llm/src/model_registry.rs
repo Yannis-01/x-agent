@@ -1026,6 +1026,21 @@ impl BoundRouteBackend for PinnedRoute {
         self.route.protocol_profile.as_deref()
     }
 
+    fn dispatch_structured(
+        &mut self,
+        call: model_access_contracts::inference::AdapterCall,
+        mut context: CallContext,
+        remaining_tokens: u64,
+    ) -> Result<model_access_contracts::inference::ChunkStream, ErrorCategory> {
+        if std::mem::replace(&mut self.dispatched, true) {
+            return Err(ErrorCategory::Conflict);
+        }
+        self.route.check_start(&context)?;
+        let bound = self.route.clone();
+        context.set_model_route_check(move || bound.is_active());
+        self.route.adapter.stream_structured(call, context, remaining_tokens)
+    }
+
     fn dispatch_chunks<'a>(
         &'a mut self,
         request: KernelModelRequest<'a>,

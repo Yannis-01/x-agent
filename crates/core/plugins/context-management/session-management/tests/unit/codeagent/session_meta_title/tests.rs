@@ -30,7 +30,9 @@ use model_access_contracts::services::LlmRuntime;
 use serde_json::{Value, json};
 
 use super::*;
-use crate::support::fake_model::{
+#[path = "../../../support/fake_model.rs"]
+mod fake_model;
+use fake_model::{
     FakeModel, ModelCallLog, Reply, fake_catalog, fake_model, recorded_calls, user_text,
 };
 use crate::support::{FakeLifecycle, FakeMetaApi, message, meta_service, model_ref, user_message};

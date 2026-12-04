@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize, de::IgnoredAny};
 use tool_execution_contracts::services::TextToolCatalog;
 
 mod codec;
+mod structured;
 pub mod streaming;
 pub use codec::{OpenAiChatCodec, PATH};
 pub use model_inference_support::WireModelControls as ModelControls;

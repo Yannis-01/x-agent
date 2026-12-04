@@ -67,6 +67,18 @@ impl WireCall {
         })
     }
 
+    pub fn into_structured(self) -> Result<(String, String, Value), ErrorCategory> {
+        if self.kind != "function" || !valid_call_id(&self.id) || self.function.name.is_empty() {
+            return Err(ErrorCategory::Validation);
+        }
+        let input: Value = serde_json::from_str(&self.function.arguments)
+            .map_err(|_| ErrorCategory::Validation)?;
+        if !input.is_object() {
+            return Err(ErrorCategory::Validation);
+        }
+        Ok((self.id, self.function.name, input))
+    }
+
     pub fn decode(self, enabled: &[TextOperation]) -> Result<TextToolCall, ErrorCategory> {
         if self.kind != "function" || !valid_call_id(&self.id) {
             return Err(ErrorCategory::Validation);

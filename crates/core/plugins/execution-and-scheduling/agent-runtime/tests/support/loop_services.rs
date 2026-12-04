@@ -370,6 +370,22 @@ where
     }
 }
 
+struct FixtureDispatch<F>(Mutex<Option<F>>);
+
+impl<F> PreparedCallBackend for FixtureDispatch<F>
+where
+    F: FnOnce(AdapterCall) -> ChunkStream + Send + 'static,
+{
+    fn stream(&self, input: AdapterCall) -> ChunkStream {
+        let dispatch = self.0.lock().unwrap().take().expect("one dispatch");
+        dispatch(input)
+    }
+
+    fn complete(&self, _: AdapterCall) -> PreparedCompletion<'_> {
+        panic!("the agent loop must read the stream")
+    }
+}
+
 pub fn prepared(
     dispatch: impl FnOnce(AdapterCall) -> ChunkStream + Send + 'static,
 ) -> PreparedCall {
@@ -385,7 +401,7 @@ pub fn prepared(
             max_attempts: NonZeroU32::MIN,
         },
         None,
-        dispatch,
+        FixtureDispatch(Mutex::new(Some(dispatch))),
     )
 }
 
@@ -423,10 +439,7 @@ pub fn final_answer() -> Chunk {
     )
 }
 
-/// 只发出一个工具调用的答复。
-///
-/// 引擎从流里已完成的工具调用块识别工具调用，所以答复里除了最终结果，
-/// 还要先发出对应的工具调用块。
+/// 发出包含一个已完成工具调用块的模型流。
 pub fn tool_call_answer() -> Vec<Chunk> {
     vec![
         Chunk::BlockCompleted {

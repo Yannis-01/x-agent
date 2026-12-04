@@ -422,13 +422,6 @@ fn stream_route(
         } else {
             output_limit
         };
-        let messages = match validate_call(&call, capabilities, checked_output, turn.is_some()) {
-            Ok(messages) => messages,
-            Err(failure) => {
-                yield Chunk::Finish(Err(failure));
-                return;
-            }
-        };
         let overrides = if supports_controls {
             let remaining_context_tokens = capabilities.context_window.map(u64::from)
                 .zip(call.metadata.input_token_count)
@@ -446,9 +439,59 @@ fn stream_route(
         }
         if call.metadata.legacy_event_sink.is_some() {
             context.set_model_call_metadata(core_contracts::CallMetadata {
-                legacy_event_sink: call.metadata.legacy_event_sink,
+                legacy_event_sink: call.metadata.legacy_event_sink.clone(),
             });
         }
+        if turn.is_none() && !call.tools.is_empty() {
+            let result = require_text(capabilities, !call.system.is_empty() || !call.messages.is_empty())
+                .map_err(CallFailure::from)
+                .and_then(|()| validate_window(capabilities, call.metadata.input_token_count, checked_output).map_err(CallFailure::from));
+            if let Err(failure) = result {
+                yield Chunk::Finish(Err(failure));
+                return;
+            }
+            if call.task_budget.is_some() {
+                yield Chunk::Finish(Err(ErrorCategory::Validation.into()));
+                return;
+            }
+            let input_signal = call.signal.clone();
+            let generation = route.publication_revision();
+            let mut route = route;
+            let mut source = match route.dispatch_structured(call, context.clone(), output_limit.map_or(u64::MAX, u64::from)) {
+                Ok(source) => source,
+                Err(error) => {
+                    yield Chunk::Finish(Err(error.into()));
+                    return;
+                }
+            };
+            let deadline = tokio::time::sleep_until(tokio::time::Instant::from_std(context.deadline));
+            tokio::pin!(deadline);
+            loop {
+                let mut chunk = tokio::select! {
+                    biased;
+                    _ = context.cancellation_token.cancelled() => Chunk::Finish(Err(ErrorCategory::Cancelled.into())),
+                    _ = cancelled(signal.as_ref()) => Chunk::Finish(Err(ErrorCategory::Cancelled.into())),
+                    _ = input_signal.cancelled() => Chunk::Finish(Err(ErrorCategory::Cancelled.into())),
+                    _ = &mut deadline => Chunk::Finish(Err(ErrorCategory::Timeout.into())),
+                    item = overrides.scope(source.next()) => item.unwrap_or_else(|| {
+                        Chunk::Finish(Err(ModelFailure::from_detail(ModelFailureDetail::Truncated).into()))
+                    }),
+                };
+                if let Chunk::BlockStart(header) = &mut chunk {
+                    header.generation = generation;
+                }
+                let finished = matches!(chunk, Chunk::Finish(_));
+                yield chunk;
+                if finished { return; }
+            }
+        }
+        let messages = match validate_call(&call, capabilities, checked_output, turn.is_some()) {
+            Ok(messages) => messages,
+            Err(failure) => {
+                yield Chunk::Finish(Err(failure));
+                return;
+            }
+        };
         let request = KernelModelRequest {
             messages: &messages,
             remaining_tokens: output_limit.map_or(u64::MAX, u64::from)
