@@ -1423,12 +1423,20 @@ dependencies = [
 name = "codeagent-plugin-tool-fs"
 version = "0.1.0"
 dependencies = [
+ "codeagent-plugin-observability-service",
+ "codeagent-plugin-tool-runtime",
  "cordis-plugin-sdk",
  "core-contracts",
  "core-plugin-catalog",
+ "fs-contracts",
+ "observability-service-contracts",
+ "serde",
  "serde_json",
  "tempfile",
+ "thiserror",
  "tokio",
+ "tool-execution-contracts",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1474,12 +1482,21 @@ dependencies = [
 name = "codeagent-plugin-tool-shell"
 version = "0.1.0"
 dependencies = [
+ "codeagent-plugin-local-subprocess-executor",
+ "codeagent-plugin-observability-service",
+ "codeagent-plugin-tool-runtime",
  "cordis-plugin-sdk",
  "core-contracts",
  "core-plugin-catalog",
+ "observability-service-contracts",
+ "serde",
  "serde_json",
- "tempfile",
+ "shell-contracts",
+ "shlex",
+ "subprocess-contracts",
+ "thiserror",
  "tokio",
+ "tool-execution-contracts",
 ]
 
 [[package]]
@@ -4923,6 +4940,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f40ca3c46823713e0d4209592e8d6e826aa57e928f09752619fc696c499637f6"
 dependencies = [
  "lazy_static",
+]
+
+[[package]]
+name = "shell-contracts"
+version = "0.1.0"
+dependencies = [
+ "cordis-rs",
+ "core-contracts",
+ "thiserror",
+ "tokio",
 ]
 
 [[package]]
