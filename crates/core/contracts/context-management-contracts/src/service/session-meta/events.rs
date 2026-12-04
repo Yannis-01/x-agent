@@ -4,40 +4,40 @@ use crate::session::session_meta::{
 };
 use cordis_rs::Event;
 
-/// 元数据变更前发布的 Cordis 事件，通过 `waterfall` 发布；订阅方的决策为 `Output`。
+/// 元数据变更前发布的 Cordis 事件 `pre/session-meta-change`，通过 `waterfall` 发布；订阅方的决策为 `Output`。
 pub struct SessionMetaChangePreEvent;
 
 impl Event for SessionMetaChangePreEvent {
-    const NAME: &'static str = "session.meta.change.pre";
+    const NAME: &'static str = "pre/session-meta-change";
     type Args = MetaChangePayload;
     type Output = MetaChangeDecision;
 }
 
-/// 元数据生效后发布的 Cordis 事件，通过 `emit` 分发。
+/// 元数据生效后发布的 Cordis 事件 `post/session-meta-change`，通过 `emit` 分发。
 pub struct SessionMetaChangePostEvent;
 
 impl Event for SessionMetaChangePostEvent {
-    const NAME: &'static str = "session.meta.change.post";
+    const NAME: &'static str = "post/session-meta-change";
     type Args = MetaChangePayload;
     type Output = ();
 }
 
-/// 收到 `session.created` 后发布的 Cordis 事件，通过 `waterfall` 发布并等待各插件写入初值。
+/// 收到 `session/created` 后发布的 Cordis 事件 `session-meta/create`，通过 `waterfall` 发布并等待各插件写入初值。
 ///
-/// 只在**新建**会话时发布：恢复只发 `session.state_restored`，不重跑初值 hook。
+/// 只在**新建**会话时发布：恢复只发 `session/state-restored`，不重跑初值 hook。
 pub struct SessionMetaCreateEvent;
 
 impl Event for SessionMetaCreateEvent {
-    const NAME: &'static str = "session.meta.create";
+    const NAME: &'static str = "session-meta/create";
     type Args = MetaCreatePayload;
     type Output = MetaCreateDecision;
 }
 
-/// 元数据回填结束后发布的 Cordis 事件，通过 `emit` 分发。
+/// 元数据回填结束后发布的 Cordis 事件 `session-meta/resume`，通过 `emit` 分发。
 pub struct SessionMetaResumeEvent;
 
 impl Event for SessionMetaResumeEvent {
-    const NAME: &'static str = "session.meta.resume";
+    const NAME: &'static str = "session-meta/resume";
     type Args = MetaResumePayload;
     type Output = ();
 }
@@ -52,7 +52,7 @@ impl Event for SessionMetaResumeEvent {
 pub struct SessionMetaUpdatedEvent;
 
 impl Event for SessionMetaUpdatedEvent {
-    const NAME: &'static str = "session.updated";
+    const NAME: &'static str = "session/updated";
     type Args = SessionMetaUpdatedPayload;
     type Output = ();
 }
