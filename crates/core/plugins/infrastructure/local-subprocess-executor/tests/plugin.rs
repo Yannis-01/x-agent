@@ -1,5 +1,4 @@
 use codeagent_plugin_local_subprocess_executor::{Factory, LocalSubprocessExecutorPlugin};
-use cordis_plugin_sdk::sdk::PropertyContextExt as _;
 use cordis_plugin_sdk::{FiberState, PreparedPlugin, Runtime};
 use core_contracts::CancellationToken;
 use std::{ffi::OsString, io, path::PathBuf, time::Duration};

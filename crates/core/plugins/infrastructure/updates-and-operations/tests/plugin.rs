@@ -5,7 +5,6 @@ use codeagent_plugin_session_management::{
 use codeagent_plugin_updates_and_operations::{
     ControlPlugin, Factory, ReleaseQueryConfig, ReleaseQueryPlugin,
 };
-use cordis_plugin_sdk::sdk::PropertyContextExt as _;
 use cordis_plugin_sdk::{PreparedPlugin, Runtime};
 use core_runtime_services::{
     maintenance::MaintenanceConfig, maintenance::MaintenanceControl, maintenance::MaintenanceDrain,
@@ -111,10 +110,11 @@ async fn update_facade_retires_with_its_provider_generation() {
         .await
         .unwrap();
     let facade = ctx
-        .reflect()
-        .get::<UpdateFacadeService>(cordis_plugin_sdk::ServiceVisibility::Published)
+        .get::<UpdateFacadeService>()
         .unwrap()
-        .unwrap();
+        .trace(ctx.clone())
+        .original()
+        .clone();
     assert!(facade.check_update().await.unwrap().offer.is_none());
     assert!(facade.check_version_access().await.unwrap().accessible);
 

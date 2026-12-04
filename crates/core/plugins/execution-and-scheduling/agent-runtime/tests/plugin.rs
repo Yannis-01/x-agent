@@ -4,7 +4,6 @@ use agent_runtime_contracts::execution_and_scheduling::{
     AgentId, AgentOptions, Prompt, RunAgentRequest,
 };
 use codeagent_plugin_agent_runtime::{Factory, PLUGIN_ID, v2::runtime::AgentRuntime};
-use cordis_plugin_sdk::sdk::PropertyContextExt as _;
 use cordis_plugin_sdk::{Runtime, Service};
 
 #[tokio::test]
@@ -16,10 +15,11 @@ async fn activation_publishes_the_runtime_and_retirement_closes_cached_handles()
     assert_eq!(activation.plugin_id(), PLUGIN_ID);
     assert_eq!(AgentRuntime::NAME, PLUGIN_ID);
     let runtime = context
-        .reflect()
-        .get::<AgentRuntime>(cordis_plugin_sdk::ServiceVisibility::Published)
+        .get::<AgentRuntime>()
         .unwrap()
-        .unwrap();
+        .trace(context.clone())
+        .original()
+        .clone();
     let request = RunAgentRequest::new(
         "session".into(),
         Prompt::text("hello"),

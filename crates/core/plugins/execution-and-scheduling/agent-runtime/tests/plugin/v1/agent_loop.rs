@@ -2,7 +2,6 @@
 
 #![cfg(feature = "cordis")]
 
-use cordis_plugin_sdk::sdk::PropertyContextExt as _;
 use cordis_plugin_sdk::{
     FiberHandle, FiberState, InjectSpec, Plugin, PluginRunContext, PreparedPlugin, Runtime, Service,
 };
@@ -38,10 +37,11 @@ async fn standalone_text_plugin_needs_only_the_selected_model_for_a_turn() {
     assert!(context.get::<KernelService>().is_err());
 
     let service = context
-        .reflect()
-        .get::<TextKernelService>(cordis_plugin_sdk::ServiceVisibility::Published)
+        .get::<TextKernelService>()
         .unwrap()
-        .unwrap();
+        .trace(context.clone())
+        .original()
+        .clone();
     assert_eq!(
         execute(service.kernel(&Model("纯文本")).unwrap()).await,
         "纯文本"
@@ -111,10 +111,11 @@ async fn required_services_and_retired_generations_gate_new_kernel_executions() 
         .unwrap();
     assert_eq!(plugin.ready().await.unwrap().state, FiberState::Active);
     let old_kernel = context
-        .reflect()
-        .get::<KernelService>(cordis_plugin_sdk::ServiceVisibility::Published)
+        .get::<KernelService>()
         .unwrap()
-        .unwrap();
+        .trace(context.clone())
+        .original()
+        .clone();
     let old_policy = context.get::<Policy>().unwrap();
     assert!(old_kernel.is_available());
 
@@ -143,10 +144,11 @@ async fn required_services_and_retired_generations_gate_new_kernel_executions() 
         .unwrap();
     assert_eq!(plugin.ready().await.unwrap().state, FiberState::Active);
     let new_kernel = context
-        .reflect()
-        .get::<KernelService>(cordis_plugin_sdk::ServiceVisibility::Published)
+        .get::<KernelService>()
         .unwrap()
-        .unwrap();
+        .trace(context.clone())
+        .original()
+        .clone();
     assert!(new_kernel.is_available());
     assert!(!old_kernel.is_available());
 

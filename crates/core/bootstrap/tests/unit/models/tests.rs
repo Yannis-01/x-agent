@@ -1,6 +1,5 @@
 use super::*;
 use codeagent_plugin_agent_runtime::v1::application::AppPlugin;
-use cordis_rs::sdk::PropertyContextExt as _;
 use cordis_rs::{PreparedPlugin, Runtime};
 
 #[tokio::test]
@@ -14,10 +13,11 @@ async fn retiring_managed_app_keeps_business_operations_closed() {
         .await
         .unwrap();
     let service = ctx
-        .reflect()
-        .get::<AppService>(cordis_rs::ServiceVisibility::Published)
+        .get::<AppService>()
         .unwrap()
-        .unwrap();
+        .trace(ctx.clone())
+        .original()
+        .clone();
     assert!(state.bind_app(service).is_err());
     wrong.dispose().await.unwrap();
 
@@ -27,10 +27,11 @@ async fn retiring_managed_app_keeps_business_operations_closed() {
         .unwrap();
     state
         .bind_app(
-            ctx.reflect()
-                .get(cordis_rs::ServiceVisibility::Published)
+            ctx.get::<codeagent_plugin_agent_runtime::v1::application::AppService>()
                 .unwrap()
-                .unwrap(),
+                .trace(ctx.clone())
+                .original()
+                .clone(),
         )
         .unwrap();
     assert_eq!(state.lock_app().unwrap().session_count(), 0);

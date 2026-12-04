@@ -1,7 +1,6 @@
 use super::*;
 use axum::{body::Body, http::Request};
 use context_management_contracts::{SessionCreateCommand, SessionCreateError, SessionCreator};
-use cordis_rs::sdk::PropertyContextExt as _;
 use cordis_rs::{PreparedPlugin, Runtime};
 use std::sync::{
     Arc,
@@ -56,10 +55,11 @@ async fn managed_creator_is_called_after_boundary_checks_and_never_falls_back_wh
     let mut state = ServerState::with_storage(store.clone());
     state.auth_token = Some("test-token".into());
     state.bind_session_creator(
-        ctx.reflect()
-            .get(cordis_rs::ServiceVisibility::Published)
+        ctx.get::<crate::sessions::SessionCreateService>()
             .unwrap()
-            .unwrap(),
+            .trace(ctx.clone())
+            .original()
+            .clone(),
     );
     let app = crate::router(state);
     assert_eq!(

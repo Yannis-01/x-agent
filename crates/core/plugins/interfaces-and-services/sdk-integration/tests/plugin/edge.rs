@@ -4,7 +4,6 @@ use axum::{
     routing::get,
 };
 use codeagent_plugin_sdk_integration::edge::EdgePlugin;
-use cordis_plugin_sdk::sdk::PropertyContextExt as _;
 use cordis_plugin_sdk::{PreparedPlugin, Runtime};
 use core_runtime_services::edge::{EdgeService, ManagedWebSocketUpgrade as WebSocketUpgrade};
 use std::{convert::Infallible, future::pending, time::Duration};

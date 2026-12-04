@@ -1,5 +1,5 @@
 use super::*;
-use crate::settings::{SettingsPaths, WorkspaceBinding};
+use crate::settings::{SettingsPaths, WorkspaceBinding, validate_registered_fields};
 use std::fs;
 
 fn doc(value: serde_json::Value) -> Document {

@@ -3,7 +3,6 @@ use codeagent_plugin_sandbox_isolation::worker_host::{
     ResourceLimits, WorkerHostPlugin, WorkerHostService,
     rpc::{LocalWorkerIo, ReadOnlyWorker, WorkerReadError, WorkerReadiness, WorkerRpcConfig},
 };
-use cordis_plugin_sdk::sdk::PropertyContextExt as _;
 use cordis_plugin_sdk::{PreparedPlugin, Runtime};
 use tokio::io::AsyncReadExt;
 

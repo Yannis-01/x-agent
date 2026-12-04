@@ -2,7 +2,6 @@
 
 use super::*;
 use codeagent_plugin_model_providers::{LoopbackModelPlugin, LoopbackModelService};
-use cordis_rs::sdk::PropertyContextExt as _;
 use cordis_rs::{PreparedPlugin, Runtime};
 use std::{io::ErrorKind, net::TcpListener};
 

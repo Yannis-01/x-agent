@@ -1,5 +1,4 @@
 use codeagent_plugin_fs::{Activation, Factory, FileSystemConfig, FileSystemPlugin};
-use cordis_plugin_sdk::sdk::PropertyContextExt as _;
 use cordis_plugin_sdk::{Context, Runtime, ServiceRef};
 use core_contracts::CancellationToken;
 use fs_contracts::services::FileSystemService;

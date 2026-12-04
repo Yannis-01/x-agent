@@ -1,7 +1,6 @@
 //! 验证桌面投递由代次收束，退役不会放掉已开始读写所需的租约。
 
 use super::*;
-use cordis_rs::sdk::PropertyContextExt as _;
 use cordis_rs::{PreparedPlugin, Runtime};
 use sdk_integration_contracts::{
     InboxNotification, NotificationAckReceipt, NotificationInbox, NotificationStoreError,

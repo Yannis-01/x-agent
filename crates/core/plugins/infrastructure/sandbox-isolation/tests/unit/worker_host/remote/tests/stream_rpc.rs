@@ -1,7 +1,6 @@
 //! 真实 gRPC 双工流验证、取消和撤销路由。
 
 use super::*;
-use cordis_plugin_sdk::sdk::PropertyContextExt as _;
 use futures_util::{Stream, StreamExt, stream};
 use std::{
     pin::Pin,

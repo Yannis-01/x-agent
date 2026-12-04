@@ -1,5 +1,4 @@
 use super::*;
-use cordis_rs::sdk::PropertyContextExt as _;
 use cordis_rs::{PreparedPlugin, Runtime};
 use core_contracts::{VerifiedEventReadError, VerifiedEventReader};
 use std::sync::Arc;
@@ -51,10 +50,11 @@ async fn verified_reader_uses_the_selected_native_backend_and_fails_closed_when_
     let fiber = ctx.spawn(prepared).await.unwrap();
     let mut state = ServerState::with_storage(SqliteStore::open_in_memory().unwrap());
     state.bind_verified_event_reader(
-        ctx.reflect()
-            .get(cordis_rs::ServiceVisibility::Published)
+        ctx.get::<crate::events::EventReadService>()
             .unwrap()
-            .unwrap(),
+            .trace(ctx.clone())
+            .original()
+            .clone(),
     );
     let reader = EventReader::open(
         &state,

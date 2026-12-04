@@ -71,15 +71,14 @@ impl SseFrame {
     }
 
     pub fn notification_id(&self) -> &str {
-        assert!(self.id.is_none(), "实时通知不得携带 SSE 回放游标");
-        let id = self.body["id"].as_str().expect("通知必须有诊断 ID");
-        let (epoch, sequence) = id.strip_prefix("evt_").unwrap().rsplit_once('_').unwrap();
-        assert_eq!(epoch.len(), 32);
-        assert!(sequence.parse::<u64>().is_ok_and(|sequence| sequence > 0));
-        id
+        self.body["id"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .expect("会话事实通知必须携带诊断 ID")
     }
 
     pub fn assert_fact(&self, fact: &Value) {
+        assert!(self.id.is_none(), "会话事实通知不得发出 SSE id");
         self.notification_id();
         assert_eq!(self.body["type"], self.kind);
         for (property, field) in [

@@ -1,20 +1,13 @@
 //! 使用真实回环连接验证 SDK 和现有 Axum 路由之间的契约。
 
-use codeagent_plugin_sdk_integration::sse_event_bus::{
-    EventBusOptions, EventMapping, Notification, NotificationScope, SseEventBusConfig,
-    SseEventBusPlugin,
-};
-use codeagent_plugin_session_management::storage::{SqliteStore, set_fact_emitter};
-use cordis_plugin_sdk::sdk::PropertyContextExt as _;
-use cordis_plugin_sdk::{PreparedPlugin, Runtime};
+use codeagent_plugin_plugin_framework::BuiltinRuntime;
+use codeagent_plugin_session_management::storage::SqliteStore;
 use core_bootstrap::ServerState;
-use core_contracts::sse_event::SessionFact;
 use core_contracts::{CreateSession, EventCursor, ResumeTurn, SessionId, SubmitTurn, TurnState};
 use core_sdk::{Client, ClientError, SubscriptionTransport};
 use std::{
     net::SocketAddr,
     process::{Command, Output},
-    sync::Arc,
     time::Duration,
 };
 use tokio::{net::TcpListener, task::JoinHandle};
@@ -24,79 +17,19 @@ struct TestServer {
     store: SqliteStore,
     state: ServerState,
     task: JoinHandle<()>,
-    _runtime: Runtime,
-    _emitter_lock: tokio::sync::OwnedMutexGuard<()>,
-}
-
-struct FixtureFact;
-
-impl cordis_plugin_sdk::Event for FixtureFact {
-    const NAME: &'static str = "test.sdk.session_fact";
-    type Args = SessionFact;
-    type Output = ();
-}
-
-impl Drop for TestServer {
-    fn drop(&mut self) {
-        self.task.abort();
-        set_fact_emitter(Arc::new(|_| {}));
-    }
+    _runtime: BuiltinRuntime,
 }
 
 impl TestServer {
     async fn start() -> Self {
-        // The production fact emitter is process-wide; fixtures own it exclusively.
-        static EMITTER_LOCK: std::sync::OnceLock<Arc<tokio::sync::Mutex<()>>> =
-            std::sync::OnceLock::new();
-        let emitter_lock = EMITTER_LOCK
-            .get_or_init(|| Arc::new(tokio::sync::Mutex::new(())))
-            .clone()
-            .lock_owned()
-            .await;
         let store = SqliteStore::open_in_memory().unwrap();
         let mut state = ServerState::with_storage(store.clone());
         state.auth_token = Some("test-device-token".into());
-        let runtime = Runtime::new(tokio::runtime::Handle::current());
-        let context = runtime.context();
-        let bus = context
-            .spawn(
-                PreparedPlugin::prepare(
-                    SseEventBusPlugin,
-                    SseEventBusConfig {
-                        mappings: vec![
-                            EventMapping::<FixtureFact>::new("sdk_fixture_fact", None, |fact| {
-                                Some(Notification {
-                                    event_type: "session.event",
-                                    scope: NotificationScope::Session {
-                                        session_id: fact.session_id.clone(),
-                                        routing: fact.routing.clone(),
-                                    },
-                                    parent_session_id: fact.parent_session_id.clone(),
-                                    payload: fact.payload.clone(),
-                                })
-                            })
-                            .into(),
-                        ],
-                        options: EventBusOptions::default(),
-                        source: Some(Arc::new(store.clone())),
-                    },
-                )
-                .unwrap(),
-            )
+        let mut runtime = BuiltinRuntime::new();
+        let bus = core_bootstrap::mount_sse_event_bus(&mut runtime, &store)
             .await
             .unwrap();
-        bus.ready().await.unwrap();
-        let emitter_context = context.clone();
-        set_fact_emitter(Arc::new(move |fact| {
-            emitter_context.emit::<FixtureFact>(fact.clone()).unwrap();
-        }));
-        state.bind_sse_event_bus(
-            context
-                .reflect()
-                .get(cordis_plugin_sdk::ServiceVisibility::Published)
-                .unwrap()
-                .unwrap(),
-        );
+        state.bind_sse_event_bus(bus);
         let router = core_bootstrap::router(state.clone());
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -107,7 +40,6 @@ impl TestServer {
             state,
             task,
             _runtime: runtime,
-            _emitter_lock: emitter_lock,
         }
     }
 
@@ -215,6 +147,12 @@ async fn reads_the_text_linked_by_a_real_completion_event() {
     assert!(output.status.success(), "{:?}", output.stderr);
     let body: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(body["text"], "答复\n下一行");
+}
+
+impl Drop for TestServer {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
 }
 
 #[tokio::test]

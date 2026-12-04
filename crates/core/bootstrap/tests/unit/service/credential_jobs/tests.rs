@@ -1,7 +1,6 @@
 //! 验证凭据任务的停写范围，以及已进入凭据库的发布如何随代次收束。
 
 use super::*;
-use cordis_rs::sdk::PropertyContextExt as _;
 use cordis_rs::{FiberState, PreparedPlugin, Runtime};
 use std::{
     sync::{Mutex, mpsc},
@@ -121,12 +120,12 @@ async fn disposing_credential_jobs_waits_for_an_inflight_emergency_publication()
         .spawn(PreparedPlugin::prepare(CredentialJobsPlugin, (primary, global)).unwrap())
         .await
         .unwrap();
-    // Retain the old backend to test its admission gate after Cordis starts withdrawal.
     let jobs = ctx
-        .reflect()
-        .get::<CredentialJobsService>(cordis_rs::ServiceVisibility::Published)
+        .get::<CredentialJobsService>()
         .unwrap()
-        .unwrap();
+        .trace(ctx.clone())
+        .original()
+        .clone();
     let (entered, wait_entered) = oneshot::channel();
     let (resume, wait_resume) = mpsc::channel();
     let entered = Mutex::new(Some(entered));

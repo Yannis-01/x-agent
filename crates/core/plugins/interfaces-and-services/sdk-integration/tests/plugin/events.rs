@@ -1,6 +1,5 @@
 use codeagent_plugin_sdk_integration::events::EventReadPlugin;
 use context_management_contracts::services::EventReadService;
-use cordis_plugin_sdk::sdk::PropertyContextExt as _;
 use cordis_plugin_sdk::{PreparedPlugin, Runtime};
 use core_contracts::{VerifiedEventPage, VerifiedEventReadError, VerifiedEventReader};
 use std::sync::Arc;
@@ -45,10 +44,11 @@ async fn the_same_service_slot_accepts_a_replacement_without_reopening_old_handl
         .await
         .unwrap();
     let old = ctx
-        .reflect()
-        .get::<EventReadService>(cordis_plugin_sdk::ServiceVisibility::Published)
+        .get::<EventReadService>()
         .unwrap()
-        .unwrap();
+        .trace(ctx.clone())
+        .original()
+        .clone();
     assert_eq!(consumer::head(&old).unwrap(), Some(7));
     first.dispose().await.unwrap();
     let replacement = ctx

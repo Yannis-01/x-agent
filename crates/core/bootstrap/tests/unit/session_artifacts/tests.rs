@@ -1,7 +1,6 @@
 //! 会话产物在文件读取前后都绑定同一主体、摘要和服务代次。
 
 use super::*;
-use cordis_rs::sdk::PropertyContextExt as _;
 use cordis_rs::{PreparedPlugin, Runtime};
 use std::sync::{Arc, Mutex};
 
@@ -91,10 +90,11 @@ async fn a_retired_reader_cannot_return_a_download_or_borrow_a_replacement() {
         .await
         .unwrap();
     let retired = context
-        .reflect()
-        .get::<SessionArtifactService>(cordis_rs::ServiceVisibility::Published)
+        .get::<SessionArtifactService>()
         .unwrap()
-        .unwrap();
+        .trace(context.clone())
+        .original()
+        .clone();
     let mut state = ServerState::with_auth_token("fixture-token");
     state.bind_session_artifacts(retired.clone());
     assert!(state.session_artifact_reader().is_some());

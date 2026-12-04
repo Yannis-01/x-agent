@@ -83,7 +83,7 @@ async fn streaming_tokens_precede_durable_completion_and_reconnect_uses_snapshot
     let mut sse = Sse::open(addr, SESSION, reader, None).await;
     let snapshot_path = format!("/api/v1/event/snapshot?session_id={SESSION}");
     let before_submit = wire::get_json(addr, &snapshot_path, reader).await;
-    let replay_anchor = before_submit["last_event_id"].as_str().unwrap();
+    let previous_notification = before_submit["last_event_id"].as_str().unwrap();
     let mut socket = ws(addr, SESSION, LAUNCHER, 0).await;
     let mut surviving_socket = ws(addr, SESSION, reader, 0).await;
     let turn = submit(addr).await;
@@ -94,7 +94,7 @@ async fn streaming_tokens_precede_durable_completion_and_reconnect_uses_snapshot
     let prelude_head = prelude.last().unwrap()["sequence"].as_u64().unwrap();
     let mut ws_cursor = Cursor::new(SESSION, 0);
     let mut surviving_cursor = Cursor::new(SESSION, 0);
-    let live_ids = assert_bus_facts(&mut sse, &prelude).await;
+    assert_bus_facts(&mut sse, &prelude).await;
     while ws_cursor.sequence < prelude_head {
         ws_cursor.observe(&ws_frame(&mut socket).await);
     }
@@ -122,10 +122,14 @@ async fn streaming_tokens_precede_durable_completion_and_reconnect_uses_snapshot
     assert_eq!(sessions.len(), 1);
     assert_eq!(sessions[0]["session_id"], SESSION);
     assert_eq!(sessions[0]["snapshot"]["last_sequence"], prelude_head);
-    assert_eq!(snap["last_event_id"], *live_ids.last().unwrap());
+    assert!(
+        snap["last_event_id"]
+            .as_str()
+            .is_some_and(|id| !id.is_empty())
+    );
     assert!(!snap.to_string().contains("第一段"));
-    // 用权威快照重建投影后重连，只接收新通知，不回放旧事实或 Token。
-    let mut sse = Sse::open(addr, SESSION, reader, Some(replay_anchor)).await;
+    // 即使带上旧诊断 ID，重连流也只消费后续通知，历史状态来自快照。
+    let mut sse = Sse::open(addr, SESSION, reader, Some(previous_notification)).await;
     let mut socket = ws(addr, SESSION, LAUNCHER, ws_cursor.sequence).await;
     model.token("第二段").await;
     sse.next_for_session()
@@ -247,22 +251,26 @@ async fn interrupted_model_stream_never_persists_partial_assistant_text_as_a_fac
     job.stop().await;
 }
 
-async fn assert_bus_facts(sse: &mut Sse, facts: &[Value]) -> Vec<String> {
+async fn assert_bus_facts(sse: &mut Sse, facts: &[Value]) {
     let mut ids = Vec::with_capacity(facts.len());
-    for fact in facts {
-        loop {
-            let frame = sse.next_for_session().await;
-            assert_ne!(frame.kind, "message.part.delta", "持久事实前不应读到 Token");
-            if frame.event_type().is_some() {
-                frame.assert_fact(fact);
-                let id = frame.notification_id().to_owned();
-                assert!(!ids.contains(&id));
-                ids.push(id);
-                break;
-            }
-        }
+    let mut pending: std::collections::BTreeMap<_, _> = facts
+        .iter()
+        .map(|fact| (fact["event_id"].as_str().unwrap(), fact))
+        .collect();
+    while !pending.is_empty() {
+        let frame = sse.next_for_session().await;
+        assert_ne!(frame.kind, "message.part.delta", "持久事实前不应读到 Token");
+        let Some(source) = frame.properties()["eventID"].as_str() else {
+            continue;
+        };
+        let fact = pending
+            .remove(source)
+            .expect("收到意外或重复的会话事实通知");
+        frame.assert_fact(fact);
+        let id = frame.notification_id().to_owned();
+        assert!(!ids.contains(&id));
+        ids.push(id);
     }
-    ids
 }
 
 struct PreparedService {

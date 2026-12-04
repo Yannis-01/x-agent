@@ -15,7 +15,6 @@ use axum::{
     response::Response,
 };
 use codeagent_plugin_session_management::storage::SqliteStore;
-use cordis_rs::sdk::PropertyContextExt as _;
 use cordis_rs::{FiberHandle, PreparedPlugin, Runtime};
 use core_contracts::DurableTurnTransition;
 use serde_json::{Value, json};
@@ -100,10 +99,11 @@ async fn fixture() -> (Runtime, FiberHandle, ServerState, Arc<ProbeStore>) {
     state.auth_token = Some(TOKEN.into());
     state.bind_runtime_approval(
         context
-            .reflect()
-            .get::<RuntimeApprovalService>(cordis_rs::ServiceVisibility::Published)
+            .get::<RuntimeApprovalService>()
             .unwrap()
-            .unwrap(),
+            .trace(context.clone())
+            .original()
+            .clone(),
     );
     (runtime, fiber, state, store)
 }

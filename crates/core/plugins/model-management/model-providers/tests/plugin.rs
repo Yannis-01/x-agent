@@ -3,7 +3,7 @@
 use codeagent_plugin_model_providers::{
     LoopbackModelPlugin, LoopbackModelProvider, LoopbackModelService,
 };
-use cordis_plugin_sdk::{PreparedPlugin, Runtime, sdk::PropertyContextExt};
+use cordis_plugin_sdk::{PreparedPlugin, Runtime};
 use core_contracts::{CallContext, ErrorCategory};
 use core_contracts::{KernelMessage, KernelModelProvider, KernelModelRequest, TextOperation};
 use std::{

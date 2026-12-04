@@ -7,7 +7,6 @@ use context_management_contracts::{
     SessionBranchCatalog, SessionBranchEntry, SessionProjection, SessionProjectionError,
     SessionProjectionReader, SessionProjectionSnapshot,
 };
-use cordis_rs::sdk::PropertyContextExt as _;
 use cordis_rs::{PreparedPlugin, Runtime};
 use core_contracts::SessionRecovery;
 use std::{
@@ -113,10 +112,11 @@ async fn native_projection_enforces_identity_and_does_not_fall_back_after_dispos
         .unwrap();
     state.bind_session_projection(
         context
-            .reflect()
-            .get::<SessionProjectionService>(cordis_rs::ServiceVisibility::Published)
+            .get::<SessionProjectionService>()
             .unwrap()
-            .unwrap(),
+            .trace(context.clone())
+            .original()
+            .clone(),
     );
     let app = router(state);
     let request = |path: &str| {

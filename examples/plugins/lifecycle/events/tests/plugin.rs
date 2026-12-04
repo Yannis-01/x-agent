@@ -1,5 +1,4 @@
 use super::*;
-use cordis_rs::sdk::PropertyContextExt as _;
 use cordis_rs::{Listener, ListenerOptions, PluginRunContext, sdk::FunctionPlugin};
 #[tokio::test]
 async fn tick_source_preserves_global_only_routing_and_awaits_async_listeners() {

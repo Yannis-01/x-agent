@@ -7,7 +7,7 @@
 use super::routing::GLOBAL_EVENT_TYPES;
 use cordis_plugin_sdk::{Event, Listener, ListenerOptions, PluginRunContext};
 use core_contracts::sse_event::{EventAppendError, EventAppendInput, SessionRoutingContext};
-use sdk_integration_contracts::services::sse_event::{MappingDrop, SseEventBusService};
+use super::service::{MappingDrop, SseEventBusService};
 use std::{
     collections::HashMap,
     marker::PhantomData,

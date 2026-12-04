@@ -1,5 +1,6 @@
 //! 收集签名输入并复用 Worker/WASI 宿主的规范化和完整验签。
 
+use codeagent_plugin_extension_management::PluginManifestExt as _;
 use super::{Result, bounded_read, trust};
 use codeagent_plugin_extension_management::{
     PluginManifest, RuntimeKind, StateMigration, VerifiedStateSchema, verify_zip_package,

@@ -1,6 +1,5 @@
 use codeagent_plugin_core_primitives::{CorePrimitivesPlugin, Factory};
 use cordis_plugin_sdk::Runtime;
-use cordis_plugin_sdk::sdk::PropertyContextExt as _;
 use core_runtime_services::CorePrimitivesService;
 use std::time::Duration;
 #[tokio::test]

@@ -1,6 +1,5 @@
 use authorization_and_approval_contracts::services::PolicyService;
 use codeagent_plugin_authorization_and_approval::gateway::{CapabilityGateway, PolicyPlugin};
-use cordis_plugin_sdk::sdk::PropertyContextExt as _;
 use cordis_plugin_sdk::{PreparedPlugin, Runtime};
 use std::sync::{Arc, Mutex};
 
@@ -15,10 +14,11 @@ async fn state_identity_tracks_the_actual_gateway_and_old_generations_stay_close
         .await
         .unwrap();
     let old = ctx
-        .reflect()
-        .get::<PolicyService>(cordis_plugin_sdk::ServiceVisibility::Published)
+        .get::<PolicyService>()
         .unwrap()
-        .unwrap();
+        .trace(ctx.clone())
+        .original()
+        .clone();
     let held = gateway.lock().unwrap();
     assert!(old.owns_gateway(&gateway));
     drop(held);

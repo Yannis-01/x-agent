@@ -2,7 +2,6 @@ use axum::Router;
 use codeagent_plugin_http_server::{
     HttpRegistrar, HttpServerPlugin, HttpServerService, ManagedWebSocketUpgrade, Method,
 };
-use cordis_plugin_sdk::sdk::PropertyContextExt as _;
 use cordis_plugin_sdk::{Plugin, PluginRunContext, Runtime};
 use std::{convert::Infallible, future::pending, io, sync::Arc, time::Duration};
 use tokio::{

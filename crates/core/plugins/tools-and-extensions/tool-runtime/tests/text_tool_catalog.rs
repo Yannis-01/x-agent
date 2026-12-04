@@ -1,7 +1,6 @@
 //! 工具声明由原生运行时发布，参数形态与固定文本工具一致。
 
 use codeagent_plugin_tool_runtime::{TEXT_OPERATIONS, TextToolCatalog, TextToolCatalogPlugin};
-use cordis_plugin_sdk::sdk::PropertyContextExt as _;
 use cordis_plugin_sdk::{PreparedPlugin, Runtime};
 use core_contracts::TextOperation;
 use tokio::runtime::Handle;

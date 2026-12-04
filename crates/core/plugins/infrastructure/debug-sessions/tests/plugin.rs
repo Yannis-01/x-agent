@@ -1,6 +1,5 @@
 use codeagent_plugin_debug_sessions::DebugSessionsPlugin;
 use codeagent_plugin_plugin_framework::{BuiltinRuntime, PluginFrameworkPlugin};
-use cordis_plugin_sdk::sdk::PropertyContextExt as _;
 use cordis_plugin_sdk::{FiberState, PreparedPlugin, Runtime};
 use debug_sessions_contracts::DebugSessionsService;
 #[tokio::test]

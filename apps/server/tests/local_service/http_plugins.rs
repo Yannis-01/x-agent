@@ -4,7 +4,6 @@ use super::{TOKEN, get, loopback, request};
 use codeagent_plugin_http_server::{
     ApiError, ApiErrorCode, HttpRegistrar, Method, OriginalUri, Path, RequestDirectory, StatusCode,
 };
-use cordis_rs::sdk::PropertyContextExt as _;
 use cordis_rs::{FiberState, InjectSpec, Plugin, PluginRunContext};
 use core_bootstrap::LocalService;
 use core_contracts::PluginId;

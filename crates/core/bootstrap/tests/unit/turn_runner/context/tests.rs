@@ -1,6 +1,5 @@
 use super::retrieve;
 use codeagent_plugin_session_management::storage::SqliteStore;
-use cordis_rs::sdk::PropertyContextExt as _;
 use core_contracts::CallContext;
 use std::{
     sync::{Arc, mpsc},
@@ -97,10 +96,11 @@ async fn managed_memory_binding_supplies_context_from_its_own_store() {
     let mut state = ServerState::with_storage(store.clone());
     state.managed_memory = Some(
         context
-            .reflect()
-            .get::<MemoryService>(cordis_rs::ServiceVisibility::Published)
+            .get::<MemoryService>()
             .unwrap()
-            .unwrap(),
+            .trace(context.clone())
+            .original()
+            .clone(),
     );
 
     let resolved = turn_memory(&state, &store).unwrap();

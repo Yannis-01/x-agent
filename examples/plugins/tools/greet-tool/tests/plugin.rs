@@ -1,7 +1,6 @@
 use codeagent_plugin_tool_runtime::{ToolCatalog, ToolCatalogError};
 use codeagent_tutorial_greet_tool::{GreetToolConfig, GreetToolPlugin};
 use cordis_rs::Runtime;
-use cordis_rs::sdk::PropertyContextExt as _;
 use tokio::runtime::Handle;
 
 #[tokio::test]

@@ -1,7 +1,7 @@
 //! 模型端口的可用性、精确身份和用量行为通过运行时公开接口验证。
 
 use codeagent_plugin_model_access::{ModelProviderPlugin, ModelProviderService};
-use cordis_plugin_sdk::{PreparedPlugin, Runtime, sdk::PropertyContextExt};
+use cordis_plugin_sdk::{PreparedPlugin, Runtime};
 use core_contracts::{CallContext, ErrorCategory};
 use core_contracts::{
     KernelMessage, KernelModelProvider, KernelModelRequest, ModelAction, ModelFailure, ModelReply,

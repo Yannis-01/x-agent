@@ -2,7 +2,6 @@ use super::*;
 use crate::session_export::{SessionExportPlugin, SessionExportService};
 use codeagent_plugin_session_management::storage::SqliteStore;
 use context_management_contracts::{SessionExportReceipt, SessionExportSnapshot};
-use cordis_rs::sdk::PropertyContextExt as _;
 use cordis_rs::{PreparedPlugin, Runtime};
 
 struct WrongReceipt(SqliteStore);
@@ -49,12 +48,12 @@ async fn export_never_exposes_download_for_mismatched_or_retired_receipt_service
         )
         .await
         .unwrap();
-    // SessionExports must observe the backend error after withdrawal, not a Cordis call error.
     let store = context
-        .reflect()
-        .get::<SessionExportService>(cordis_rs::ServiceVisibility::Published)
+        .get::<SessionExportService>()
         .unwrap()
-        .unwrap();
+        .trace(context.clone())
+        .original()
+        .clone();
     let directory = tempfile::tempdir().unwrap();
     let exports = SessionExports::new(directory.path().to_path_buf());
     let request = |key: &str, confirmation_token| Request {

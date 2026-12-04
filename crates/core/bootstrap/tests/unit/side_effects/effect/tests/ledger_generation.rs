@@ -2,7 +2,6 @@
 
 use super::*;
 use crate::side_effects::{EffectLedgerPlugin, EffectLedgerService};
-use cordis_rs::sdk::PropertyContextExt as _;
 use cordis_rs::{FiberHandle, PreparedPlugin, Runtime};
 use std::sync::Arc;
 
@@ -117,10 +116,11 @@ async fn mount(state: &mut ServerState, store: SqliteStore) -> (Runtime, FiberHa
     let fiber = context.spawn(prepared).await.unwrap();
     state.bind_effect_ledger(
         context
-            .reflect()
-            .get::<EffectLedgerService>(cordis_rs::ServiceVisibility::Published)
+            .get::<EffectLedgerService>()
             .unwrap()
-            .unwrap(),
+            .trace(context.clone())
+            .original()
+            .clone(),
     );
     (runtime, fiber)
 }

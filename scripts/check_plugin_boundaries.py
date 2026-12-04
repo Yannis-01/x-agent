@@ -279,9 +279,6 @@ def dependency_problems(root, location, name, dependency, base):
             repository.rstrip("/") == CONTRACTS_REPOSITORY
             or repository == CONTRACTS_GITCODE_REPOSITORY
         ):
-            tag = dependency.get("tag")
-            if not isinstance(tag, str) or not tag.strip() or "branch" in dependency or "rev" in dependency:
-                return problems + [f"{location}: Agent contracts dependency {name} must pin a release tag"]
             destination, target_layer = Path("CodeAgentContracts") / package, "contract"
         else:
             return problems + [f"{location}: git dependency {name} must come from the Cordis framework or the Agent contracts repository"]

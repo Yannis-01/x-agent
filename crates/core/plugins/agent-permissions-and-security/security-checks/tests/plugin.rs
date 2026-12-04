@@ -3,7 +3,6 @@
 use codeagent_plugin_security_checks::{
     PolicyDecision, PolicyRule, PolicyRuleExt, PolicyRules, PolicyRulesPlugin, RiskLevel,
 };
-use cordis_plugin_sdk::sdk::PropertyContextExt as _;
 use cordis_plugin_sdk::{PreparedPlugin, Runtime};
 use tokio::runtime::Handle;
 
@@ -25,10 +24,11 @@ async fn policy_plugin_publishes_validated_advice_and_rejects_duplicate_rules() 
         .unwrap();
 
     let policies = context
-        .reflect()
-        .get::<PolicyRules>(cordis_plugin_sdk::ServiceVisibility::Published)
+        .get::<PolicyRules>()
         .unwrap()
-        .unwrap();
+        .trace(context.clone())
+        .original()
+        .clone();
     assert!(policies.is_active());
     assert_eq!(
         policies.recommend("workspace.write", RiskLevel::High),

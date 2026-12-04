@@ -5,7 +5,6 @@ use crate::v1::effects::{ArtifactPlugin, ArtifactPluginConfig, EffectLedgerPlugi
 use authorization_and_approval_contracts::services::GatewaySource;
 use codeagent_plugin_authorization_and_approval::gateway::{CapabilityGateway, PolicyPlugin};
 use codeagent_plugin_session_management::storage::SqliteStore;
-use cordis_plugin_sdk::sdk::PropertyContextExt as _;
 use cordis_plugin_sdk::{FiberHandle, PreparedPlugin, Runtime};
 use std::time::Instant;
 use std::{path::Path, sync::Weak};
@@ -55,12 +54,12 @@ async fn mounted_artifact(
         .spawn(PreparedPlugin::prepare(ArtifactPlugin, config).unwrap())
         .await
         .unwrap();
-    // The replacement test compares the published Arc identities; drain tests retain the old value.
     let gateway = context
-        .reflect()
-        .get::<ArtifactGateway>(cordis_plugin_sdk::ServiceVisibility::Published)
+        .get::<ArtifactGateway>()
         .unwrap()
-        .unwrap();
+        .trace(context.clone())
+        .original()
+        .clone();
     (
         runtime,
         persistence,
@@ -184,12 +183,13 @@ async fn retire_and_rebind_auth_dependency_never_reopens_old_artifact_gateway() 
         cordis_plugin_sdk::FiberState::Active
     );
 
-    let rebound = runtime
-        .context()
-        .reflect()
-        .get::<ArtifactGateway>(cordis_plugin_sdk::ServiceVisibility::Published)
+    let cordis_context = runtime.context();
+    let rebound = cordis_context
+        .get::<ArtifactGateway>()
         .unwrap()
-        .unwrap();
+        .trace(cordis_context.clone())
+        .original()
+        .clone();
     assert!(!Arc::ptr_eq(&original, &rebound));
     assert!(original.approval_capability(&call, &context).is_none());
     assert!(rebound.approval_capability(&call, &context).is_some());

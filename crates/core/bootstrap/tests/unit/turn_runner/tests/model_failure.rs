@@ -3,14 +3,12 @@ use crate::{
     persistence::{TurnLifecyclePlugin, TurnLifecycleService},
     tests::sse_bus_support as sse,
 };
-use cordis_rs::sdk::PropertyContextExt as _;
 use cordis_rs::{PreparedPlugin, Runtime};
 use core_contracts::{
     ModelAdapter, ModelChunk, ModelChunkStream, ModelFailure, ModelFailureDetail,
     ModelProviderInfo, ModelRef, TurnLifecycleStore,
 };
 use futures_util::stream;
-use model_access_contracts::services::LlmRuntime;
 use serde_json::{Value, json};
 use std::sync::Arc;
 
@@ -35,10 +33,11 @@ async fn model_failure_commits_sanitized_error_and_streams_the_same_fact() {
     let _fiber = context_handle.spawn(lifecycle).await.unwrap();
     state.bind_turn_lifecycle(
         context_handle
-            .reflect()
-            .get::<TurnLifecycleService>(cordis_rs::ServiceVisibility::Published)
+            .get::<TurnLifecycleService>()
             .unwrap()
-            .unwrap(),
+            .trace(context_handle.clone())
+            .original()
+            .clone(),
     );
     let _bus = sse::mount(&mut state).await;
 
@@ -51,7 +50,7 @@ async fn model_failure_commits_sanitized_error_and_streams_the_same_fact() {
         provider_id: "fixture".into(),
         model_id: "model".into(),
     };
-    let models = LlmRuntime::new(
+    let models = codeagent_plugin_cac_llm::model_catalog(
         model.clone(),
         vec![ModelProviderInfo {
             id: model.provider_id.clone(),

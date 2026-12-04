@@ -31,7 +31,7 @@ set -euo pipefail
 # ==============================================================================
 
 export PATH="$HOME/.cargo/bin:$PATH"
-# Cargo 以 git 依赖（固定标签）引入 Cordis，统一走系统 git 以复用流水线的 SSH 配置。
+# Cargo 从上游默认分支解析 Git 依赖，使用系统 Git 的流水线认证配置。
 export CARGO_NET_GIT_FETCH_WITH_CLI=true
 
 BOT_GATE_VERSION="${BOT_GATE_VERSION:-1.4.2}"

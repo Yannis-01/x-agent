@@ -2,7 +2,6 @@ use codeagent_plugin_extension_management::{
     HostCompatibility, ManagedPluginError, PluginManagerPlugin, PluginManagerService,
     TrustedKeyRing,
 };
-use cordis_plugin_sdk::sdk::PropertyContextExt as _;
 use cordis_plugin_sdk::{PreparedPlugin, Runtime};
 
 #[tokio::test]
@@ -14,10 +13,11 @@ async fn manager_verifies_installs_and_rejects_retired_handles() {
         .await
         .unwrap();
     let service = ctx
-        .reflect()
-        .get::<PluginManagerService>(cordis_plugin_sdk::ServiceVisibility::Published)
+        .get::<PluginManagerService>()
         .unwrap()
-        .unwrap();
+        .trace(ctx.clone())
+        .original()
+        .clone();
     let home = tempfile::tempdir().unwrap();
     let trust = TrustedKeyRing::default();
 

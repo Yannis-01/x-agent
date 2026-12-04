@@ -1,9 +1,7 @@
 use codeagent_plugin_model_custom::{
     CustomModelConfig, CustomModelPlugin, CustomModels, Factory, ProviderRegistration,
 };
-use cordis_plugin_sdk::{
-    Context, FiberState, PreparedPlugin, Runtime, Service, sdk::PropertyContextExt,
-};
+use cordis_plugin_sdk::{Context, FiberState, PreparedPlugin, Runtime, Service};
 use core_contracts::ModelRef;
 use core_contracts::{
     CallContext, ErrorCategory, KernelModelRequest, ModelAction, ModelAdapter,

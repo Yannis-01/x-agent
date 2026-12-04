@@ -5,7 +5,6 @@ use crate::service::critical_kernel::closed_fixture;
 use codeagent_plugin_model_providers::{
     LoopbackModelPlugin, LoopbackModelProvider, LoopbackModelService,
 };
-use cordis_rs::sdk::PropertyContextExt as _;
 
 #[tokio::test]
 async fn closed_kernel_prevents_static_and_online_dispatch_from_claiming_work() {

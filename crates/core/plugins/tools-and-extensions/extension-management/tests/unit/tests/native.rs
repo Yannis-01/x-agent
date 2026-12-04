@@ -1,6 +1,5 @@
 use super::package::{archive, signed_fixture};
 use crate::{HostCompatibility, ManagedPluginError, PluginManagerPlugin, PluginManagerService};
-use cordis_plugin_sdk::sdk::PropertyContextExt as _;
 use cordis_plugin_sdk::{PreparedPlugin, Runtime};
 use std::sync::Arc;
 
@@ -50,10 +49,11 @@ async fn routed_selection_stays_pinned_but_retired_managers_grant_no_new_selecti
         .await
         .unwrap();
     let service = ctx
-        .reflect()
-        .get::<PluginManagerService>(cordis_plugin_sdk::ServiceVisibility::Published)
+        .get::<PluginManagerService>()
         .unwrap()
-        .unwrap();
+        .trace(ctx.clone())
+        .original()
+        .clone();
     let mut active = Arc::new("v1");
     let first = service.select_route(|| active.clone()).unwrap();
     active = Arc::new("v2");
@@ -89,12 +89,12 @@ async fn selection_waiting_for_the_route_table_cannot_escape_retirement() {
         .spawn(PreparedPlugin::prepare(PluginManagerPlugin, HostCompatibility::default()).unwrap())
         .await
         .unwrap();
-    // Do not pin the publication: the backend must recheck retirement after the route lock opens.
     let service = ctx
-        .reflect()
-        .get::<PluginManagerService>(cordis_plugin_sdk::ServiceVisibility::Published)
+        .get::<PluginManagerService>()
         .unwrap()
-        .unwrap();
+        .trace(ctx.clone())
+        .original()
+        .clone();
     let (started, selecting) = tokio::sync::oneshot::channel();
     let (release, locked) = std::sync::mpsc::channel();
     let pending = tokio::task::spawn_blocking(move || {

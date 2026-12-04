@@ -3,7 +3,6 @@
 use super::*;
 use crate::approval::store::{RuntimeApprovalPlugin, RuntimeApprovalService};
 use authorization_and_approval_contracts::RuntimeApprovalStoreError;
-use cordis_rs::sdk::PropertyContextExt as _;
 use cordis_rs::{PreparedPlugin, Runtime};
 
 #[tokio::test]
@@ -17,10 +16,11 @@ async fn retired_store_leaves_an_approved_checkpoint_unconsumed() {
     let fiber = context.spawn(prepared).await.unwrap();
     state.bind_runtime_approval(
         context
-            .reflect()
-            .get::<RuntimeApprovalService>(cordis_rs::ServiceVisibility::Published)
+            .get::<RuntimeApprovalService>()
             .unwrap()
-            .unwrap(),
+            .trace(context.clone())
+            .original()
+            .clone(),
     );
 
     let provider = ApprovalProvider::default();

@@ -1,4 +1,3 @@
-use cordis_plugin_sdk::sdk::PropertyContextExt as _;
 use std::{sync::Arc, time::Duration};
 use tokio::sync::watch;
 
@@ -33,12 +32,12 @@ async fn retiring_scheduler_delivers_stop_and_waits_for_the_persisted_tail() {
         )
         .await
         .unwrap();
-    // Keep the old scheduler to verify its own start() gate while its tail is draining.
     let service = ctx
-        .reflect()
-        .get::<SchedulerService>(cordis_plugin_sdk::ServiceVisibility::Published)
+        .get::<SchedulerService>()
         .unwrap()
-        .unwrap();
+        .trace(ctx.clone())
+        .original()
+        .clone();
     let (_parent, signal) = watch::channel(false);
     let lock = Arc::new(tempfile::tempfile().unwrap());
     service.start((), signal.clone(), lock.clone()).unwrap();

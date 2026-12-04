@@ -2,7 +2,6 @@
 
 use background_jobs_contracts::services::FileMaintenanceService;
 use codeagent_plugin_background_jobs::background::FileMaintenancePlugin;
-use cordis_plugin_sdk::sdk::PropertyContextExt as _;
 use cordis_plugin_sdk::{PreparedPlugin, Runtime};
 use tokio::sync::{oneshot, watch};
 
@@ -15,12 +14,12 @@ async fn retirement_stops_jobs_and_waits_for_their_persistent_tail() {
         .spawn(PreparedPlugin::prepare(FileMaintenancePlugin, signal).unwrap())
         .await
         .unwrap();
-    // Test the job registry rejection during retirement independently of Cordis call admission.
     let jobs = ctx
-        .reflect()
-        .get::<FileMaintenanceService>(cordis_plugin_sdk::ServiceVisibility::Published)
+        .get::<FileMaintenanceService>()
         .unwrap()
-        .unwrap();
+        .trace(ctx.clone())
+        .original()
+        .clone();
     let (seen_stop, stopped) = oneshot::channel();
     let (commit, committed) = oneshot::channel();
     let completion = jobs

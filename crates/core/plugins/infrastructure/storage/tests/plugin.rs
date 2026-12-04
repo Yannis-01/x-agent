@@ -1,4 +1,3 @@
-use cordis_plugin_sdk::sdk::PropertyContextExt as _;
 use std::{convert::Infallible, io};
 
 use codeagent_plugin_storage::Factory;
@@ -65,10 +64,11 @@ async fn sdv_service_three_media() {
         .await
         .unwrap();
     let service = ctx
-        .reflect()
-        .get::<StorageService>(cordis_plugin_sdk::ServiceVisibility::Published)
+        .get::<StorageService>()
         .unwrap()
-        .unwrap();
+        .trace(ctx.clone())
+        .original()
+        .clone();
 
     assert_eq!(
         service

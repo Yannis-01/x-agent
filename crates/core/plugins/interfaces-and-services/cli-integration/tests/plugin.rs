@@ -1,6 +1,5 @@
 use codeagent_plugin_cli_integration::{CliIntegrationPlugin, Factory};
 use cordis_plugin_sdk::Runtime;
-use cordis_plugin_sdk::sdk::PropertyContextExt as _;
 use core_contracts::runtime_diagnostics::CoreCliCommand;
 use core_runtime_services::CliCommandsService;
 use std::ffi::OsStr;

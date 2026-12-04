@@ -5,7 +5,6 @@ use codeagent_plugin_memory_management::{
     SqliteMemory, SqliteMemoryPlugin,
 };
 use codeagent_plugin_session_management::storage::{SqliteStoragePlugin, SqliteStore};
-use cordis_plugin_sdk::sdk::PropertyContextExt as _;
 use cordis_plugin_sdk::{
     InjectSpec, Plugin, PluginRunContext, PreparedPlugin, ResourceError, Runtime,
 };

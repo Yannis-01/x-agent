@@ -1,7 +1,6 @@
 //! 验证已注册的工具目录可以经 Cordis 获取和撤回。
 
 use codeagent_plugin_tool_runtime::{ToolCatalog, ToolCatalogPlugin, ToolDescriptor};
-use cordis_plugin_sdk::sdk::PropertyContextExt as _;
 use cordis_plugin_sdk::{PreparedPlugin, Runtime};
 use tokio::runtime::Handle;
 

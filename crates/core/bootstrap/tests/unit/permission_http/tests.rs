@@ -96,22 +96,24 @@ fn rule_sources_map_one_to_one() {
 fn pending_request_conforms_to_sdk_schema() {
     use codeagent_plugin_permission_approval::contracts::permission_approval::{
         AlwaysEffectState, AskCorrelation, AskPresentation, AskRequestView, AskScope, AskState,
+        ReplyChoice,
     };
+
     let pending = PendingPermission::from_view(&AskRequestView {
         id: "p1".to_owned(),
         scope: AskScope {
-            subject: "alice".into(),
+            subject: "alice".to_owned(),
             workspace: None,
-            session: Some("s".into()),
+            session: Some("s".to_owned()),
         },
         correlation: AskCorrelation {
-            category: "test".into(),
-            operation_id: "k".into(),
+            category: "test".to_owned(),
+            operation_id: "k".to_owned(),
             binding_digest: [1; 32],
         },
         presentation: AskPresentation {
-            title: "Confirm".into(),
-            message: "Continue?".into(),
+            title: "Confirm".to_owned(),
+            message: "Continue?".to_owned(),
             details: serde_json::Value::Null,
         },
         state: AskState::Pending,

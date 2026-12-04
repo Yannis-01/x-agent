@@ -17,7 +17,7 @@ const DEADLINE: Duration = Duration::from_secs(5);
 pub(crate) async fn mount(state: &mut ServerState) -> BuiltinRuntime {
     let store = state.storage.as_ref().unwrap().clone();
     let mut runtime = BuiltinRuntime::new();
-    let service = crate::service::mount_test_sse_event_bus(&mut runtime, &store)
+    let service = crate::mount_sse_event_bus(&mut runtime, &store)
         .await
         .unwrap();
     state.bind_sse_event_bus(service);

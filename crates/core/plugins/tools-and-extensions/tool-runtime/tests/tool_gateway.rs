@@ -1,7 +1,6 @@
 //! 工具门禁通过真实运行时代次保持权限路径和撤回行为。
 
 use codeagent_plugin_tool_runtime::{ToolGatewayPlugin, ToolGatewayService};
-use cordis_plugin_sdk::sdk::PropertyContextExt as _;
 use cordis_plugin_sdk::{PreparedPlugin, Runtime};
 use core_contracts::{
     ApprovalCapability, ApprovalRisk, Budget, KernelTextGateway, TextOperation, TextToolCall,
@@ -87,8 +86,10 @@ async fn gateway_forwards_bound_approval_and_rejects_new_calls_after_restart() {
         Instant::now() + Duration::from_secs(5),
         "owner".into(),
     );
-    let mut budget = Budget::new(2, 1);
-    budget.consume_tool_call().unwrap();
+    let budget = Budget {
+        used_tool_calls: 1,
+        ..Budget::new(2, 1)
+    };
 
     assert_eq!(
         bound
