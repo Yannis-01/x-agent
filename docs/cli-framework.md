@@ -10,8 +10,8 @@
 | `ServerLaunchPlugin` | `codeagent-plugin-cli-serve-commands` | 提供 `ServerLaunchService`；启动实现由 bootstrap 给出 |
 | `ServeCommandGroupPlugin` | `codeagent-plugin-cli-serve-commands` | 注册 `serve`，校验参数后通过 `ServerLaunchService` 启动服务；启动请求和 Service 槽定义在该插件 crate 内 |
 | `TuiCommandGroupPlugin` | `codeagent-plugin-cli-tui-commands` | 为 `codeagent` 注册无参数入口，启动终端客户端并等待它退出 |
-| `PermissionHostPlugin` | `codeagent-plugin-cli-permission-commands` | 提供 `PermissionService`，把命令转给权限插件发布的服务 |
-| `PermissionCommandGroupPlugin` | `codeagent-plugin-cli-permission-commands` | 注册 `permission` 的四个命令；请求和 Service 槽定义在该插件 crate 内 |
+| `PluginCheckHostPlugin` | `codeagent-plugin-cli-plugin-commands` | 提供 `PluginCheckService`；校验由 bootstrap 转给插件管理服务 |
+| `PluginCommandGroupPlugin` | `codeagent-plugin-cli-plugin-commands` | 注册 `plugin validate`，命令组别名 `plugins` |
 
 命令组向注册表提供声明和执行端口。解析和帮助使用同一批声明。Cordis 在命令组停用或初始化失败时收回其注册，分发时保护执行端口的生命周期。上述插件激活后，宿主提交应用 Ready。退出时，`BuiltinRuntime` 按挂载的逆序停用它们。
 
@@ -43,25 +43,15 @@ codeagent serve --config-dir <path> [--host <loopback>] [--port <port>] [--setti
 
 地址和端口在 `base_url` 中，鉴权令牌在 `auth.token` 中；指定 `--token` 时它就是该令牌，否则由服务生成。服务停止后 CLI 才呈现命令结果，就绪行不受 `--output-format` 影响。启动失败时原因写到 stderr，退出码为 2。普通命令收到第一次 Ctrl+C 就以 2 退出；服务运行中，第一次 Ctrl+C 让服务排空后以 0 退出，再次按下才以 2 强制退出。参数含有非 UTF-8 内容时，`serve` 改走按原始参数解析的旧入口。
 
-## permission 命令
+## plugin 命令
 
 ```powershell
-codeagent-core permission modes [--session <id>] [--directory <dir>]
-codeagent-core permission rules [--behavior allow|deny|ask] [--directory <dir>]
-codeagent-core permission add-rule --tool <name> [--content <text>] --behavior allow|deny|ask [--source user|project|local] [--directory <dir>]
-codeagent-core permission delete-rule --tool <name> [--content <text>] --behavior allow|deny|ask [--source user|project|local] [--directory <dir>]
+codeagent-core plugin validate <package>
 ```
 
-| 命令 | 作用 |
-|---|---|
-| `permission modes` | 列出当前可用的权限模式；不带会话和工作目录时只返回 `default` |
-| `permission rules` | 列出各配置来源里的权限规则，可按行为过滤 |
-| `permission add-rule` | 向配置文件追加一条规则，默认写入项目本地配置 |
-| `permission delete-rule` | 按规则的书写形式从配置文件删除一条规则 |
+校验一个已签名的插件包，不安装它。命令组也可以写成 `plugins`，例如 `plugins validate <package>`。命令名区分大小写，必须按小写书写。
 
-规则写成 `工具名` 或 `工具名(规则内容)`，例如 `Bash` 或 `Bash(git status)`。`--source` 只能是用户配置（`user`）、项目配置（`project`）或项目本地配置（`local`）；内置规则和启动参数里的规则不能通过这些命令修改。删除不存在的规则会以运行故障结束。
-
-这些命令在当前进程里挂载配置插件和权限插件，直接读写配置文件，不需要先启动服务。JSON 模式在 `data` 里给出 `modes` 或 `rules`。
+校验由插件管理模块的服务完成，CLI 只负责读取文件、转交参数和呈现结果：校验通过时输出插件的标识、版本、运行时和发布者；文件不存在或包未通过校验时以运行故障结束，退出码为 2；缺少包路径时以参数错误结束，退出码为 1。
 
 ## 执行前检查
 

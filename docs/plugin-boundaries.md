@@ -2,7 +2,7 @@
 
 SSE 事件总线的职责、发布确认和恢复协议见 [实现详设](sse-event-bus.md)，验收进度见 [交付清单](sse-event-bus-todo.md)。
 
-目录基于 [CodeAgentDesign PR !4](https://gitcode.com/rit-cac/CodeAgentDesign/pull/4)，本轮入口、bootstrap 和教程简化对应 [Design MR !6](https://gitcode.com/rit-cac/CodeAgentDesign/merge_requests/6)，固定修订 `1cc2d3a1ff90bab9c6cfa06e8d2a37202a4b2992`（待设计 MR 合入）。本次只对齐 Core；TUI、企业实现及外部生态运行时的独立仓库和发布制品另开 MR。现有 MVP 保持可运行；下表的 MVP 不代表对应 L2 的目标业务已经全部交付。
+目录基于 [CodeAgentDesign PR !4](https://gitcode.com/rit-cac/CodeAgentDesign/pull/4)，本轮入口、bootstrap 和教程简化对应 [Design MR !6](https://gitcode.com/rit-cac/CodeAgentDesign/merge_requests/6)，固定修订 `eb3476b`（含 Tool L0 五 L2 拆分）。本次只对齐 Core；TUI、企业实现及外部生态运行时的独立仓库和发布制品另开 MR。现有 MVP 保持可运行；下表的 MVP 不代表对应 L2 的目标业务已经全部交付。
 
 ## 目录
 
@@ -51,7 +51,7 @@ Cordis 运行时不在本仓：`cordis-rs`、`cordis-plugin-sdk`、`cordis-loade
 
 固定设计基线包含 33 个逻辑位置，本仓额外交付平台插件 `http_server`、`storage` 和 `local_subprocess_executor`。本仓的权限与审批属于业务插件，协议和实现放在同一个插件 crate 里，另交付 `permission` 和 `permission_approval` 两个插件。合计 32 个平台位置与 6 个企业位置，其中 31 个位置有可运行 MVP，7 个按 SSOT 4.4 仅预留 ID/端口，不创建空实现目录。`contracts/core-plugins.json` 固定逻辑归属和交付状态，`scripts/generate_core_plugin_catalog.py` 生成 Rust 描述符，不能手改生成文件。
 
-产品 CLI 使用 `crates/common/cmdline-host` 和 `crates/common/cli-framework` 两个独立的 L0 插件。它们从各自的 `src/plugin.rs` 导出 Cordis 适配，复用 `crates/core/contracts/cmdline-contracts` 中的公共接口。CodeAgent 的版本和帮助由独立 L2 插件 `cli_flag_commands` 提供，`serve` 命令及其启动请求、Service 槽由独立 L2 插件 `cli_serve_commands` 提供，`permission` 命令及其数据端口由独立 L2 插件 `cli_permission_commands` 提供。
+产品 CLI 使用 `crates/common/cmdline-host` 和 `crates/common/cli-framework` 两个独立的 L0 插件。它们从各自的 `src/plugin.rs` 导出 Cordis 适配，复用 `crates/core/contracts/cmdline-contracts` 中的公共接口。CodeAgent 的版本和帮助由独立 L2 插件 `cli_flag_commands` 提供，`serve` 命令及其启动请求、Service 槽由独立 L2 插件 `cli_serve_commands` 提供，`plugin validate` 由独立 L2 插件 `cli_plugin_commands` 提供。
 `cli_tui_commands` 注册 `codeagent` 的默认命令并管理终端子进程的生命周期。终端客户端通过独立可执行文件运行。
 
 | L1 | plugin_id | 唯一实现 crate | 当前范围 |
@@ -64,7 +64,11 @@ Cordis 运行时不在本仓：`cordis-rs`、`cordis-plugin-sdk`、`cordis-loade
 | `model-management` | `cac_llm` | `codeagent-plugin-cac-llm` | MVP，`cac-llm` 运行时挂载与目录装配 |
 | `model-management` | `model_custom` | `codeagent-plugin-model-custom` | MVP，自定义接入配置与适配器注册 |
 | `model-management` | `model_selection` | `codeagent-plugin-model-selection` | MVP，会话选模与个人默认 |
-| `tools-and-extensions` | `tool_execution` | `codeagent-plugin-tool-execution` | MVP |
+| `tools-and-extensions` | `tool_runtime` | `codeagent-plugin-tool-runtime` | MVP，通用 Runtime 与文本 MVP |
+| `tools-and-extensions` | `tool_fs` | `codeagent-plugin-tool-fs` | MVP，Read/Write/Edit |
+| `tools-and-extensions` | `tool_fs_search` | `codeagent-plugin-tool-fs-search` | MVP，Glob/Grep |
+| `tools-and-extensions` | `tool_shell` | `codeagent-plugin-tool-shell` | MVP，Bash/PowerShell 前台 |
+| `tools-and-extensions` | `tool_ask_user` | `codeagent-plugin-tool-ask-user` | MVP，AskUserQuestion |
 | `tools-and-extensions` | `extension_management` | `codeagent-plugin-extension-management` | MVP |
 | `tools-and-extensions` | `ecosystem_compatibility` | `—` | 仅预留契约 |
 | `execution-and-scheduling` | `task_management` | `—` | 仅预留契约 |
@@ -78,8 +82,8 @@ Cordis 运行时不在本仓：`cordis-rs`、`cordis-plugin-sdk`、`cordis-loade
 | `interfaces-and-services` | `cli_integration` | `codeagent-plugin-cli-integration` | MVP |
 |`interfaces-and-services` | `cli_flag_commands` | `codeagent-plugin-cli-flag-commands` | MVP |
 | `interfaces-and-services` | `cli_serve_commands` | `codeagent-plugin-cli-serve-commands` | MVP |
+| `interfaces-and-services` | `cli_plugin_commands` | `codeagent-plugin-cli-plugin-commands` | MVP |
 | `interfaces-and-services` | `cli_tui_commands` | `codeagent-plugin-cli-tui-commands` | MVP |
-| `interfaces-and-services` | `cli_permission_commands` | `codeagent-plugin-cli-permission-commands` | MVP |
 | `agent-permissions-and-security` | `authorization_and_approval` | `codeagent-plugin-authorization-and-approval` | MVP，企业仓库拆分待办 |
 | `agent-permissions-and-security` | `security_checks` | `codeagent-plugin-security-checks` | MVP，企业仓库拆分待办 |
 | `agent-permissions-and-security` | `permission` | `codeagent-plugin-permission` || MVP，企业仓库拆分待办 |

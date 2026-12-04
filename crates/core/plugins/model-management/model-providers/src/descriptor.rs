@@ -1,4 +1,4 @@
 //! Logical plugin identity; Cordis component service names are not additional plugin IDs.
 pub const DESCRIPTOR: &core_contracts::plugin_descriptor::LogicalPluginDescriptor =
-    &core_plugin_catalog::BUILTIN_PLUGINS[3];
+    core_plugin_catalog::find("model_providers").expect("model_providers is a built-in plugin");
 pub const PLUGIN_ID: &str = DESCRIPTOR.plugin_id;

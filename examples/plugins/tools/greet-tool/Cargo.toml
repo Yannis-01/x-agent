@@ -7,8 +7,8 @@
 
 [ "dependencies" ]
 
-[ "dependencies"."codeagent-plugin-tool-execution" ]
-"path" = "../../../../crates/core/plugins/tools-and-extensions/tool-execution"
+[ "dependencies"."codeagent-plugin-tool-runtime" ]
+"path" = "../../../../crates/core/plugins/tools-and-extensions/tool-runtime"
 
 [ "dependencies"."cordis-rs" ]
 "workspace" = true

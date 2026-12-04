@@ -1,0 +1,35 @@
+// Native fault fixture, not a substitute for real ripgrep acceptance.
+use std::{
+    fs,
+    io::{self, Write},
+    thread,
+    time::Duration,
+};
+fn main() {
+    let mode = fs::read_to_string("engine-mode.control").unwrap();
+    fs::write("engine-started.control", "ready").unwrap();
+    match mode.as_str() {
+        "hold" => loop {
+            thread::sleep(Duration::from_millis(10));
+        },
+        "exit" => {
+            eprintln!("controlled engine failure");
+            std::process::exit(42);
+        }
+        "bad-utf8" => io::stdout().write_all(&[255, 0]).unwrap(),
+        "incomplete" => io::stdout().write_all(b"unterminated path").unwrap(),
+        "visibility-error" => {
+            let has_positive = std::env::args().any(|arg| {
+                arg.strip_prefix("--glob=")
+                    .is_some_and(|glob| !glob.starts_with('!'))
+            });
+            if has_positive {
+                io::stdout().write_all(b"./visible.txt\0").unwrap();
+            } else {
+                eprintln!("controlled second enumeration failure");
+                std::process::exit(42);
+            }
+        }
+        _ => panic!("unknown native fault fixture mode"),
+    }
+}

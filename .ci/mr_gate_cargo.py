@@ -222,6 +222,8 @@ def detailed_diagnostics(step, output, root, cargo_target=None):
                                 code=(message.get("code") or {}).get("code"), level=message["level"],
                                 message=message["message"])
                     entry = diagnostics.setdefault(key(item), dict(item, cargoTargets=set()))
+                    if message.get("rendered"):
+                        entry.setdefault("rendered", message["rendered"])
                     if target:
                         entry["cargoTargets"].add(target)
     except (OSError, ValueError, KeyError, TypeError):
