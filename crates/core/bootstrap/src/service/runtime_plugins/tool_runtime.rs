@@ -1,7 +1,9 @@
 //! 可写服务启动时挂载工具运行时，供权限等插件通过公共事件总线接入。
 use super::BuiltinRuntime;
 use codeagent_plugin_observability_service::{OperationRecordLimits, OperationRecordsHost};
-use codeagent_plugin_tool_runtime::{ToolRuntimeHost, ToolRuntimeLimits, ToolRuntimeProviderPlugin};
+use codeagent_plugin_tool_runtime::{
+    ToolRuntimeHost, ToolRuntimeLimits, ToolRuntimeProviderPlugin,
+};
 use cordis_rs::Service;
 use core_contracts::PluginId;
 use std::{io, num::NonZeroUsize, sync::Arc};
@@ -39,7 +41,9 @@ pub(super) async fn mount(runtime: &mut BuiltinRuntime) -> io::Result<ToolRuntim
     )
     .map_err(io::Error::other)?;
     let id = PluginId::from(ToolRuntimeService::NAME);
-    runtime.mount(id, ToolRuntimeProviderPlugin, Arc::new(host)).await?;
+    runtime
+        .mount(id, ToolRuntimeProviderPlugin, Arc::new(host))
+        .await?;
     let service = runtime
         .service::<ToolRuntimeService>()
         .map_err(|error| io::Error::other(error.to_string()))?;

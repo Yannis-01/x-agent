@@ -52,13 +52,25 @@ codeagent-core plugin validate <package>
 ## 无头模式
 
 ```powershell
-codeagent-core -p <prompt>
-codeagent-core --print <prompt>
+codeagent-core -p <prompt> [--model <provider>/<model>] [--system-prompt <text> | --system-prompt-file <path>] [--tools <names> | --allowed-tools <names>] [--disallowed-tools <names>] [--replay-user-messages]
+codeagent-core --print <prompt> [...]
 ```
 
 在当前进程内按服务端的方式启动一次服务，提交一条提示词，等待运行结束后把模型回复写到标准输出，随后停止服务并退出。每次运行使用新的会话。数据目录默认是当前用户的常驻目录，服务端正在使用同一目录时无法运行。
 
-模型和权限由运行时自身的配置决定，命令不做额外检查。运行结束时没有回复，以运行故障结束，退出码为 2；没有给出提示词时以参数错误结束，退出码为 1。逐 token 和逐轮流式输出尚未接入。
+| 选项 | 作用 |
+|---|---|
+| `--model <provider>/<model>` | 指定模型；省略时由运行时使用默认模型 |
+| `--system-prompt <text>` 或 `--system-prompt-file <path>` | 用给定的文本替换默认系统提示词，两者不能同时使用 |
+| `--tools <names>` 或 `--allowed-tools <names>` | 只保留列出的工具，逗号分隔；两者是同一个选项，不能同时使用 |
+| `--disallowed-tools <names>` | 禁用列出的工具，优先于白名单 |
+| `--replay-user-messages` | 输出回复之前先打印提示词 |
+
+这些选项原样交给 agent-runtime 的提交接口，缺省项由运行时补全。模型和权限由运行时自身的配置决定，命令不做额外检查。
+
+设计里还有以下选项，运行时的提交接口目前没有对应字段，暂不提供：`--fallback-model`、`--append-system-prompt`、`--thinking`、`--max-thinking-tokens`、`--agent`、`--agents`、`--max-turns`、`--max-budget-usd`、`--task-budget`、`--verbose`、`--include-partial-messages`、`--json-schema`、`--mcp-config`。
+
+运行结束时没有回复，以运行故障结束，退出码为 2；没有给出提示词或选项无效时以参数错误结束，退出码为 1。
 
 ## 执行前检查
 

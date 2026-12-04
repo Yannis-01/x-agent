@@ -17,8 +17,8 @@ use codeagent_plugin_cli_flag_commands::{
     FlagCommandGroupPlugin, FlagGroupConfig, PLUGIN_ID, PUBLIC_COMMAND_IDS,
 };
 use codeagent_plugin_cli_headless_commands::{
-    HeadlessBackend, HeadlessCommandGroupPlugin, HeadlessHostPlugin, HeadlessRun, HeadlessService,
-    PLUGIN_ID as HEADLESS_PLUGIN_ID,
+    HeadlessBackend, HeadlessCommandGroupPlugin, HeadlessHostPlugin, HeadlessRequest, HeadlessRun,
+    HeadlessService, PLUGIN_ID as HEADLESS_PLUGIN_ID,
 };
 use codeagent_plugin_cli_plugin_commands::{
     PLUGIN_ID as PLUGIN_COMMANDS_PLUGIN_ID, PackageCheck, PluginCheckBackend,
@@ -247,7 +247,7 @@ impl PluginCheckBackend for PackageVerifier {
 struct HeadlessRunner;
 
 impl HeadlessBackend for HeadlessRunner {
-    fn run(&self, prompt: String) -> HeadlessRun {
+    fn run(&self, request: HeadlessRequest) -> HeadlessRun {
         Box::pin(async move {
             let data_dir = super::resident_data_dir::default_data_dir()?;
             let launch = ServerLaunch::new(data_dir, Some("127.0.0.1"), Some("0"), None, None)
@@ -259,7 +259,7 @@ impl HeadlessBackend for HeadlessRunner {
                 false,
                 false,
                 None,
-                Some(super::headless::Hook { prompt, done }),
+                Some(super::headless::Hook { request, done }),
             )
             .await?;
             finished

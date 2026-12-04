@@ -38,3 +38,13 @@ CLI 框架中的命令 SHALL 对应支持的命令清单，并且只适配其他
 
 - WHEN 用户运行 -p 或 --print 而没有给出提示词
 - THEN 命令以参数错误结束，退出码为 1
+
+#### Scenario: Prompt options reach the runtime
+
+- WHEN 用户在 -p 或 --print 上给出 --model、--system-prompt、--system-prompt-file、--tools、--allowed-tools、--disallowed-tools 或 --replay-user-messages
+- THEN 命令把这些选项原样放进提交请求；给出 --replay-user-messages 时先打印提示词再打印回复
+
+#### Scenario: Conflicting prompt options are rejected
+
+- WHEN --model 不是 <provider>/<model> 的形式，或同时给出 --system-prompt 与 --system-prompt-file，或同时给出 --tools 与 --allowed-tools
+- THEN 命令以参数错误结束，退出码为 1，不提交对话

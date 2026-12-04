@@ -6,4 +6,5 @@
 - [x] 1.4 新增 cli_plugin_commands 插件，注册 plugin validate，别名 plugins。
 - [x] 1.5 新增 cli_headless_commands 插件，注册 -p/--print，并在 bootstrap 中接通提交、等待和停机。
 - [x] 1.6 补充测试，更新文档。
-- [ ] 1.7 接入逐 token 流式输出。
+- [x] 1.7 适配 -p 的 --model、--system-prompt、--system-prompt-file、--tools/--allowed-tools、--disallowed-tools、--replay-user-messages。
+- [ ] 1.8 接入逐 token 流式输出。

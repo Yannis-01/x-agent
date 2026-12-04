@@ -908,6 +908,7 @@ dependencies = [
  "core-contracts",
  "core-plugin-catalog",
  "serde_json",
+ "tempfile",
  "tokio",
 ]
 
