@@ -102,3 +102,6 @@ fn normalize_directory(value: &str) -> String {
         trimmed.trim_end_matches('/').to_owned()
     }
 }
+#[cfg(test)]
+#[path = "../../../tests/unit/plugin/sse_event_bus/routing.rs"]
+mod routing_tests;

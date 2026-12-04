@@ -26,19 +26,17 @@ use codeagent_plugin_configuration_and_feature_flags::{
 };
 use codeagent_plugin_extension_management::TrustedKeyRing;
 use codeagent_plugin_sdk_integration::sse_event_bus::{
-    EventBusOptions, SseEventBusConfig, SseEventBusPlugin,
+    ErasedMapping, EventBusOptions, EventMapping, Notification, NotificationScope,
+    SseEventBusConfig, SseEventBusPlugin,
 };
-use codeagent_plugin_session_management::storage::{
-    EventBacklogConfig, SqliteEventBacklog, SqliteStore, StorageError,
-};
+use codeagent_plugin_session_management::storage::{SqliteStore, StorageError, set_fact_emitter};
 use configuration_and_feature_flags_contracts::{
     config::PlatformLoginMode,
     services::{SettingsProvider, feature_flags::FeatureFlagProvider},
 };
 use cordis_rs::{FiberState, Service};
 use core_contracts::PluginId;
-use core_contracts::sse_event::EventService;
-use sdk_integration_contracts::services::sse_event::SseEventBusService;
+use sdk_integration_contracts::services::sse_event::{SessionFactEvent, SseEventBusService};
 use std::{io, net::SocketAddr, path::Path, sync::Arc, time::Duration};
 
 mod storage;
@@ -378,7 +376,7 @@ impl LocalService {
             // SSE 事件总线与事件读取共用可信持久化；维护模式下保持可用，
             // 业务插件退役不影响事件流的汇聚与分发。
             let event_bus =
-                mount_sse_event_bus(&mut runtime, &store, &service_data_dir).await?;
+                mount_sse_event_bus(&mut runtime, &store).await?;
             let messages = runtime
                 .mount_service::<_, crate::session_messages::SessionMessageService>(
                     crate::session_messages::SessionMessagePlugin,
@@ -911,25 +909,26 @@ impl LocalService {
     }
 }
 
-/// 装配持久化 SSE 总线；生产配置不允许关闭可靠恢复。
+/// 装配纯实时通知总线：声明会话事实映射并接线事实发射器。
 async fn mount_sse_event_bus(
     runtime: &mut BuiltinRuntime,
     store: &SqliteStore,
-    _data_dir: &Path,
 ) -> io::Result<Arc<SseEventBusService>> {
-    let config = event_backlog_config();
-    if !persistence_enabled() {
-        return Err(io::Error::other(
-            "SSE persistence is required for production recovery",
-        ));
-    }
-    let event_service: Arc<dyn EventService> =
-        Arc::new(SqliteEventBacklog::new(store.clone(), config));
+    // 会话事实发射器：存储事务提交成功后经 Cordis 上下文 emit 领域事件，
+    // 总线映射监听并翻译为通知；业务插件零 SSE 知识。
+    let context = runtime.context();
+    set_fact_emitter(Arc::new(move |fact| {
+        if let Err(error) =
+            context.emit::<SessionFactEvent>(SessionFactEvent { fact: fact.clone() })
+        {
+            tracing::warn!(target: "codeagent_sse_event_bus", %error, "session_fact_emit_failed");
+        }
+    }));
     runtime
         .mount_service::<_, SseEventBusService>(
             SseEventBusPlugin,
             SseEventBusConfig {
-                event_service,
+                mappings: vec![session_fact_mapping()],
                 options: EventBusOptions::default(),
                 source: Some(Arc::new(store.clone())),
             },
@@ -937,21 +936,35 @@ async fn mount_sse_event_bus(
         .await
 }
 
-/// 生产启动必须启用持久化；显式禁用会在装配阶段报错。
-fn persistence_enabled() -> bool {
-    std::env::var("SSE_PERSISTENCE_ENABLED")
-        .map(|value| !value.eq_ignore_ascii_case("false"))
-        .unwrap_or(true)
+/// 会话事实映射：事实词表 → 通知类型翻译，词汇治理收口在此。
+fn session_fact_mapping() -> ErasedMapping {
+    EventMapping::<SessionFactEvent>::new("session_fact", None, project_session_fact).into()
 }
 
-/// 写满三层防护参数，环境变量取值按详设范围收敛。
-fn event_backlog_config() -> EventBacklogConfig {
-    EventBacklogConfig {
-        ttl_ms: env_u64("SSE_BACKLOG_TTL_MS", 1_800_000, 60_000, 3_600_000),
-        max_entries: env_u64("SSE_BACKLOG_MAX_ENTRIES", 50_000, 10_000, 500_000),
-        max_db_bytes: env_u64("SSE_MAX_DB_BYTES", 67_108_864, 16_777_216, 536_870_912),
-        probe_interval_s: env_u64("SSE_DB_DEGRADE_PROBE_INTERVAL_S", 60, 30, 600),
+fn session_fact_event_type(fact: &str) -> &'static str {
+    match fact {
+        "ApprovalRequested" => "permission.asked",
+        "SessionArchived" => "session.archived",
+        "SessionRestored" => "session.restored",
+        "SessionCreated" => "session.created",
+        "SessionDeleted" => "session.deleted",
+        "TurnCompleted" => "task.completed",
+        "TurnFailed" | "TurnFailedAfterReconciliation" => "task.failed",
+        _ => "session.event",
     }
+}
+
+fn project_session_fact(event: &SessionFactEvent) -> Option<Notification> {
+    let fact = &event.fact;
+    Some(Notification {
+        event_type: session_fact_event_type(&fact.fact),
+        scope: NotificationScope::Session {
+            session_id: fact.session_id.clone(),
+            routing: fact.routing.clone(),
+        },
+        parent_session_id: fact.parent_session_id.clone(),
+        payload: fact.payload.clone(),
+    })
 }
 
 fn env_u64(name: &str, default: u64, min: u64, max: u64) -> u64 {
