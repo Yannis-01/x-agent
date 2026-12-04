@@ -26,6 +26,9 @@
 
 [ "target"."cfg(windows)"."dependencies" ]
 
+[ "target"."cfg(windows)"."dependencies"."base64" ]
+"version" = "0.22"
+
 [ "target"."cfg(windows)"."dependencies"."windows-sys" ]
 "version" = "0.61"
-"features" = ["Win32_Foundation", "Win32_Security_Credentials"]
+"features" = ["Win32_Foundation", "Win32_Security_Credentials", "Win32_Security_Cryptography"]

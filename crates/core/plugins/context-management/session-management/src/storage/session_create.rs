@@ -154,11 +154,10 @@ fn insert_local_session(
     if let Some(model) = initial_model {
         save_selection(transaction, session_id, model)?;
     }
-    crate::storage::event_delivery::enqueue(
+    crate::storage::event_delivery::stage_fact(
         transaction,
-        &format!("session:{session_id}:created"),
         session_id,
-        "session.created",
+        "SessionCreated",
         serde_json::json!({"sessionID":session_id}),
     )?;
     Ok(())

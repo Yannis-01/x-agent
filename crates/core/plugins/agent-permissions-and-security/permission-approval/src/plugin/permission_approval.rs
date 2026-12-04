@@ -116,6 +116,8 @@ impl Plugin for PermissionApprovalPlugin {
         Ok(config)
     }
     /// 配置模块是可选依赖：挂载了就从它读取审批超时，没挂载就永不超时。
+    /// 权限插件的会话权限服务和规则编辑服务也是可选依赖：声明后，插件启动时它们如果已挂载就一定能取到，
+    /// “始终允许”的两种授权处理器依赖这两个服务。
     fn inject(&self, _: &Self::Input) -> InjectSpec {
         use configuration_and_feature_flags_contracts::services::{
             ConfigSchemaRegistry, SettingsProvider, SettingsWriter,
@@ -125,6 +127,8 @@ impl Plugin for PermissionApprovalPlugin {
             .optional::<ConfigSchemaRegistry>()
             .optional::<SettingsWriter>()
             .optional::<model_access_contracts::services::ModelProviderService>()
+            .optional::<codeagent_plugin_permission::contracts::services::permission::SessionPermissionModeService>()
+            .optional::<codeagent_plugin_permission::contracts::services::permission_rules::EditPermissionRulesService>()
     }
     async fn apply(
         &self,
@@ -142,20 +146,6 @@ impl Plugin for PermissionApprovalPlugin {
             let _ = registry.register_fields(
                 codeagent_plugin_permission::permission_evaluate::read_permission_settings::permission_field_registration(),
             );
-        }
-        // 配置模块可读写时，“始终允许”的规则会写进配置文件。
-        if config.settings_writer.is_none()
-            && let (Ok(provider), Ok(writer)) = (
-                ctx.service_snapshot::<configuration_and_feature_flags_contracts::services::SettingsProvider>(),
-                ctx.service_snapshot::<configuration_and_feature_flags_contracts::services::SettingsWriter>(),
-            )
-        {
-            config.settings_writer = Some(Arc::new(
-                codeagent_plugin_permission::permission_evaluate::write_permission_settings::SettingsPermissionRuleWriter::new(
-                    (*provider).clone(),
-                    (*writer).clone(),
-                ),
-            ));
         }
         if config.settings_reader.is_none()
             && let Ok(provider) = ctx
@@ -278,20 +268,8 @@ impl Plugin for PermissionApprovalPlugin {
             ))
             .map_err(std::io::Error::other)?;
         }
-        // 6. 注册“始终允许”的三种授权处理器；需要的业务服务不存在时跳过对应处理器。
+        // 6. 注册“始终允许”的两种授权处理器；切换模式需要会话权限服务，写入规则需要规则编辑服务。
         if config.register_builtin_effects {
-            if let Ok(rules) =
-                ctx.context()
-                    .get::<codeagent_plugin_permission::contracts::services::permission_rules::RuleManagementService>()
-            {
-                provide_effect(
-                    &ctx,
-                    Arc::new(crate::permission_approval_effects::RuleGrantEffect::new(
-                        rules,
-                    )) as Arc<dyn ApprovalEffectHandler>,
-                )
-                .map_err(std::io::Error::other)?;
-            }
             if let Ok(sessions) =
                 ctx.context()
                     .get::<codeagent_plugin_permission::contracts::services::permission::SessionPermissionModeService>()
@@ -308,7 +286,9 @@ impl Plugin for PermissionApprovalPlugin {
                 &ctx,
                 Arc::new(
                     crate::permission_approval_effects::SettingsRuleGrantEffect::new(
-                        config.settings_writer.clone(),
+                        ctx.service_snapshot::<codeagent_plugin_permission::contracts::services::permission_rules::EditPermissionRulesService>()
+                            .is_ok()
+                            .then(|| ctx.context().clone()),
                     ),
                 ) as Arc<dyn ApprovalEffectHandler>,
             )

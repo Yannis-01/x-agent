@@ -6,6 +6,9 @@ license = "MIT"
 description = "Transport DTOs of the model provider management operations owned by the model_providers plugin"
 
 [dependencies]
+core-contracts = { workspace = true }
+model-access-contracts = { workspace = true }
+tokio = { version = "1", features = ["rt"] }
 core-wire = { workspace = true }
 schemars = "1.2.3"
 serde = { version = "1", features = ["derive"] }

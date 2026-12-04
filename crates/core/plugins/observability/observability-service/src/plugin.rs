@@ -1,3 +1,5 @@
+mod operations;
+pub use operations::OperationRecordsPlugin;
 mod storage;
 mod tool;
 pub use storage::StorageTelemetryPlugin;

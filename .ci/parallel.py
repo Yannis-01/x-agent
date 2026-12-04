@@ -7,7 +7,11 @@ import sys
 import time
 
 
-PLATFORMS = ("linux-x86_64", "linux-arm64", "windows-x86_64")
+RELEASE_NAMES = {
+    "linux-x86_64": "Linux x86_64 Release Build",
+    "linux-arm64": "Linux ARM64 Release Build",
+    "windows-x86_64": "Windows x86_64 Release Build (.exe)",
+}
 
 
 def signal_group(pid, signum):
@@ -55,7 +59,7 @@ def main():
     # rm may unlink the final symlink itself, and BotGate writes to the output.
     gate_paths = {gate_output.parent.resolve() / gate_output.name, gate_output.resolve()}
     cargo_target = Path(os.environ.get("CARGO_TARGET_DIR") or "target")
-    for directory in (cargo_target, *(cargo_target / name for name in PLATFORMS)):
+    for directory in (cargo_target, *(cargo_target / name for name in RELEASE_NAMES)):
         for cache in cache_paths(directory):
             for gate in gate_paths:
                 if gate == cache or gate in cache.parents or cache in gate.parents:
@@ -84,8 +88,13 @@ def main():
     env = {**os.environ, "CARGO_MAKEFLAGS": flags, "MAKEFLAGS": flags}
     env.pop("CARGO_BUILD_JOBS", None)  # Explicit per-process limits override the shared budget.
 
-    platforms = ("windows-x86_64",) if os.environ.get("CI_EVENT") == "merge_request" else PLATFORMS
-    commands = {platform: ["bash", release_script, platform, temp] for platform in platforms}
+    platforms = ("windows-x86_64",) if os.environ.get("CI_EVENT") == "merge_request" else tuple(RELEASE_NAMES)
+    commands = {
+        platform: ["bash", "-c", 'runWithLog "$@"', "runWithLog", "--name",
+                   RELEASE_NAMES[platform], f"cargo-build-{platform}.log",
+                   "bash", release_script, platform, temp]
+        for platform in platforms
+    }
     commands["botgate"] = ["bash", gate_script, temp]
     commands["saveDist"] = ["saveDist", *(temp / "dist" / platform for platform in platforms)]
     pending = [*platforms, "botgate"]

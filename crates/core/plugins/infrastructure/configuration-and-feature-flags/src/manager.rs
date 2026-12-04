@@ -1,15 +1,51 @@
 //! 可被 Session 和 Turn 固定引用的配置快照，以及原子切换和回滚。
 
 use crate::{
-    ConfigError, FieldChange, PluginCatalog, Profile, UpdatePolicy,
+    ConfigError, FieldChange, PlatformLoginProfile, PluginCatalog, Profile, Runtime, UpdatePolicy,
     changes::{changes, hash},
     plugins::{initial_profiles, validate_plugins},
 };
-use std::{sync::Arc, time::SystemTime};
+use std::{
+    sync::Arc,
+    time::{Duration, SystemTime},
+};
 
 pub use configuration_and_feature_flags_contracts::config::{
     ConfigChange, ConfigSnapshot, ConfigSource, SCHEMA_VERSION,
 };
+
+/// Resolve an invocation's login policy using the committed Profile as its security baseline.
+pub fn resolve_platform_login_policy(
+    active: Option<Profile>,
+    explicit_yaml: Option<&str>,
+) -> Result<(PlatformLoginProfile, Duration), ConfigError> {
+    let active = active.unwrap_or_default();
+    let profile = match explicit_yaml {
+        Some(yaml) => {
+            // Inherit the committed deadline through YAML's leaf-wise overlay. Other
+            // fields retain the existing standalone CLI Profile semantics.
+            let baseline = Profile {
+                runtime: Runtime {
+                    health_probe_deadline_seconds: active.runtime.health_probe_deadline_seconds,
+                    ..Runtime::default()
+                },
+                ..Profile::default()
+            };
+            let candidate =
+                baseline.overlay("platform login profile", yaml, &PluginCatalog::new())?;
+            candidate.security.platform_login.ensure_stricter(
+                &active.security.platform_login,
+                "platform login CLI profile",
+            )?;
+            candidate
+        }
+        None => active,
+    };
+    Ok((
+        profile.security.platform_login,
+        Duration::from_secs(profile.runtime.health_probe_deadline_seconds),
+    ))
+}
 
 /// 已通过校验、尚未发布的快照。应用层可据此准备对应的运行时更新。
 pub struct ConfigProposal {

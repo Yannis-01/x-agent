@@ -65,21 +65,12 @@ impl PermissionMode for FixedMode {
     }
 }
 pub struct FixedPolicy(pub DecisionVote);
-struct FixedSnapshot(DecisionVote);
 impl PermissionPolicy for FixedPolicy {
     fn descriptor(&self) -> PolicyDescriptor {
         PolicyDescriptor {
             policy_id: "extra".into(),
         }
     }
-    fn snapshot<'a>(
-        &'a self,
-        _: &'a EvaluationScope,
-    ) -> PermissionFuture<'a, Arc<dyn PolicySnapshot>> {
-        Box::pin(async move { Ok(Arc::new(FixedSnapshot(self.0)) as Arc<dyn PolicySnapshot>) })
-    }
-}
-impl PolicySnapshot for FixedSnapshot {
     fn evaluate<'a>(&'a self, _: &'a Evaluation) -> PermissionFuture<'a, VoteWithReason> {
         Box::pin(async move {
             Ok(VoteWithReason {
@@ -89,6 +80,7 @@ impl PolicySnapshot for FixedSnapshot {
         })
     }
 }
+
 pub async fn mount_mode(root: &Context, id: &str, schema: &str, vote: DecisionVote) -> FiberHandle {
     mount_custom(
         root,
@@ -148,7 +140,10 @@ pub async fn open(root: &Context, mode: &str) {
     let mode = mode.to_owned();
     root.get::<SessionPermissionModeService>()
         .unwrap()
-        .call_async(|s, _| async move { s.set_session_permission_mode(scope(), Some(mode)).await })
+        .call_async(|s, _| async move {
+            s.set_session_permission_mode(ModeSelection::new(scope(), mode))
+                .await
+        })
         .await
         .unwrap()
         .unwrap();
@@ -161,12 +156,11 @@ fn session_error(error: impl ToString) -> PermissionError {
 impl ManageSessionPermissionMode for TestSessionPermissionMode {
     fn set_session_permission_mode(
         &self,
-        scope: EvaluationScope,
-        mode: Option<String>,
+        command: ModeSelection,
     ) -> PermissionFuture<'_, SessionSnapshot> {
         Box::pin(async move {
             self.0
-                .call_async(|s, _| async move { s.set_session_permission_mode(scope, mode).await })
+                .call_async(|s, _| async move { s.set_session_permission_mode(command).await })
                 .await
                 .map_err(session_error)?
         })
@@ -193,27 +187,12 @@ impl ManageSessionPermissionMode for TestSessionPermissionMode {
                 .map_err(session_error)?
         })
     }
-    fn compare_and_set_session_permission_mode(
-        &self,
-        scope: EvaluationScope,
-        revision: u64,
-        mode: String,
-        key: String,
-    ) -> PermissionFuture<'_, ModeSelectionReceipt> {
+    fn remove_session_permission_modes(&self, session_id: String) -> PermissionFuture<'_, ()> {
         Box::pin(async move {
             self.0
-                .call_async(|s, _| async move {
-                    s.compare_and_set_session_permission_mode(scope, revision, mode, key)
-                        .await
-                })
-                .await
-                .map_err(session_error)?
-        })
-    }
-    fn remove_session_permission_mode(&self, scope: EvaluationScope) -> PermissionFuture<'_, ()> {
-        Box::pin(async move {
-            self.0
-                .call_async(|s, _| async move { s.remove_session_permission_mode(scope).await })
+                .call_async(
+                    |s, _| async move { s.remove_session_permission_modes(session_id).await },
+                )
                 .await
                 .map_err(session_error)?
         })
@@ -268,7 +247,7 @@ pub async fn set_mode(root: &Context, mode: &str) {
     root.get::<SessionPermissionModeService>()
         .unwrap()
         .call_async(|s, _| async move {
-            s.set_session_permission_mode(scope(), Some(mode.to_owned()))
+            s.set_session_permission_mode(ModeSelection::new(scope(), mode.to_owned()))
                 .await
         })
         .await

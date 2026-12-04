@@ -339,6 +339,15 @@ pub(crate) fn stat_file(file: &File) -> io::Result<FsStat> {
         version: file_version(&info, &basic, size),
         kind,
         size,
+        modified: basic
+            .LastWriteTime
+            .checked_sub(116_444_736_000_000_000)
+            .and_then(|ticks| {
+                super::modified_time(
+                    ticks.div_euclid(10_000_000),
+                    ticks.rem_euclid(10_000_000) * 100,
+                )
+            }),
     })
 }
 

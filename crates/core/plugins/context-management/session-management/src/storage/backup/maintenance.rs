@@ -89,7 +89,6 @@ impl SqliteStore {
             snapshot_commit_notifier: None,
             write_observer: None,
             queue_limit: crate::storage::QUEUE_LIMIT,
-            sse_snapshot_pins: Arc::default(),
         })
     }
 }

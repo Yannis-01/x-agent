@@ -408,10 +408,10 @@ async fn list_modes(
         .collect()
 }
 
-/// SDV for permission.modes and for querying / switching a mode by session id.
+/// SDV for permission.modes and for querying / switching a mode of one session.
 /// # Brief
 /// Without any parameter only default is listed; with a session every available mode is listed with its label;
-/// query and switch take a session id, and a switch that fails gating returns the previous mode.
+/// querying a session creates its record with the default mode, and switching to a disabled mode is rejected.
 #[tokio::test]
 async fn sdv_sdk_modes_and_session_mode_by_session_id() {
     let root_dir = temp_dir("modes");
@@ -437,17 +437,41 @@ async fn sdv_sdk_modes_and_session_mode_by_session_id() {
             .any(|(mode, label)| mode == "acceptEdits" && label == "Accept edits")
     );
 
-    // 查询可用模式不会为会话建立权限记录；按会话 ID 查询模式会建立并返回默认模式。
+    // 查询可用模式不会为会话建立权限记录；查询会话权限模式会建立记录并返回默认模式。
     let service = root.get::<SessionPermissionModeService>().unwrap();
-    let mode = |session: &'static str, new_mode: Option<&'static str>| {
+    let session = codeagent_plugin_permission::contracts::permission::EvaluationScope {
+        subject: "*".to_owned(),
+        workspace: None,
+        session: "s".to_owned(),
+    };
+    let mode = |scope: codeagent_plugin_permission::contracts::permission::EvaluationScope| {
         let service = service.clone();
         async move {
             service
+                .call_async(move |s, _| async move { s.get_session_permission_mode(scope).await })
+                .await
+                .map_err(|_| {
+                    PermissionError::StoreFailure("session mode service is unavailable".into())
+                })
+                .unwrap()
+                .unwrap()
+                .binding
+                .mode_id
+        }
+    };
+    let select = |mode: &'static str| {
+        let service = service.clone();
+        let session = session.clone();
+        async move {
+            service
                 .call_async(move |s, _| async move {
-                    match new_mode {
-                        Some(new_mode) => s.switch_session_permission_mode(session, new_mode).await,
-                        None => s.query_session_permission_mode(session).await,
-                    }
+                    s.set_session_permission_mode(
+                        codeagent_plugin_permission::contracts::permission::ModeSelection::new(
+                            session.clone(),
+                            mode,
+                        ),
+                    )
+                    .await
                 })
                 .await
                 .map_err(|_| {
@@ -456,12 +480,16 @@ async fn sdv_sdk_modes_and_session_mode_by_session_id() {
                 .unwrap()
         }
     };
-    assert_eq!(mode("s", None).await.unwrap(), "default");
-    // 切换成功时返回实际生效的模式。
-    assert_eq!(mode("s", Some("plan")).await.unwrap(), "plan");
-    assert_eq!(mode("s", None).await.unwrap(), "plan");
-    // 门控不通过时返回原来的模式，不返回错误。
-    assert_eq!(mode("s", Some("bypassPermissions")).await.unwrap(), "plan");
+    assert_eq!(mode(session.clone()).await, "default");
+    // 切换成功后查询返回实际生效的模式。
+    select("plan").await.unwrap();
+    assert_eq!(mode(session.clone()).await, "plan");
+    // 配置禁用了 bypass：切换到它返回错误，查询仍是原来的模式。
+    assert!(matches!(
+        select("bypassPermissions").await,
+        Err(PermissionError::ModeUnavailable(_))
+    ));
+    assert_eq!(mode(session).await, "plan");
 
     // 查询接口返回的列表可以序列化成接口规格里的形状。
     let wire = serde_json::to_value(

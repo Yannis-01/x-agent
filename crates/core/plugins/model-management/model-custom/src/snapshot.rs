@@ -1,4 +1,5 @@
-use crate::{ActiveModelDiscovery, ProviderRegistration};
+use crate::{ActiveModelDiscovery, CatalogDatabase, ProviderRegistration};
+use core_contracts::ModelRouteScope;
 use std::{
     collections::{BTreeMap, btree_map::Entry},
     io,
@@ -59,6 +60,8 @@ impl ProviderSnapshot {
 pub fn replace_provider_snapshots(
     registrations: Vec<ProviderRegistration>,
     previous: &BTreeMap<String, ProviderSnapshot>,
+    database: Option<Arc<CatalogDatabase>>,
+    scope: Option<&ModelRouteScope>,
 ) -> io::Result<BTreeMap<String, ProviderSnapshot>> {
     let mut providers = BTreeMap::new();
     for mut registration in registrations {
@@ -66,7 +69,9 @@ pub fn replace_provider_snapshots(
         let snapshot = match previous.get(&id) {
             Some(previous) if previous.matches(&registration) => previous.clone(),
             _ => {
-                let discovery = registration.take_discovery();
+                let discovery = registration.discovery.take().map(|fetcher| {
+                    Arc::new(ActiveModelDiscovery::new(fetcher, database.clone(), scope))
+                });
                 ProviderSnapshot::new(registration.clone(), registration, discovery)
             }
         };
@@ -78,4 +83,21 @@ pub fn replace_provider_snapshots(
         }
     }
     Ok(providers)
+}
+
+/// Retire discovery only after the replacement routes have been published.
+pub fn retire_replaced_discoveries(
+    previous: &BTreeMap<String, ProviderSnapshot>,
+    current: &BTreeMap<String, ProviderSnapshot>,
+) {
+    for (id, provider) in previous {
+        if let Some(discovery) = &provider.discovery
+            && !current
+                .get(id)
+                .and_then(|provider| provider.discovery.as_ref())
+                .is_some_and(|replacement| Arc::ptr_eq(replacement, discovery))
+        {
+            discovery.retire();
+        }
+    }
 }

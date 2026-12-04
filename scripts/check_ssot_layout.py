@@ -8,12 +8,14 @@ ROOT=Path(__file__).resolve().parents[1]
 MODEL_DESIGN_ADDITIONS={"cac_llm","model_custom","model_selection"}
 # The storage infrastructure design adds its own L2 crate.
 STORAGE_DESIGN_ADDITIONS={"storage"}
+# The CLI serve command adds its own L2 crate.
+CLI_DESIGN_ADDITIONS={"cli_serve_commands","cli_permission_commands"}
 # The permission and approval plugin design adds these two L2 crates.
 PERMISSION_DESIGN_ADDITIONS={"permission","permission_approval"}
 # The agent-extension design adds the skill, command and slash-command L2 crates.
 EXTENSION_DESIGN_ADDITIONS={"skill_management","command_management","slash_command","skill_tool","extension_context","local_subprocess_executor"}
 # Every design addition in one place; the expected count below derives from it.
-ALL_DESIGN_ADDITIONS=MODEL_DESIGN_ADDITIONS|STORAGE_DESIGN_ADDITIONS|PERMISSION_DESIGN_ADDITIONS|EXTENSION_DESIGN_ADDITIONS
+ALL_DESIGN_ADDITIONS=MODEL_DESIGN_ADDITIONS|STORAGE_DESIGN_ADDITIONS|PERMISSION_DESIGN_ADDITIONS|CLI_DESIGN_ADDITIONS|EXTENSION_DESIGN_ADDITIONS
 def check_layout(root, members=None):
     root=root.resolve();data=json.loads((root/"contracts/core-plugins.json").read_text(encoding="utf-8"));problems=[]
     entries=data["plugins"];ids=[entry["plugin_id"] for entry in entries]

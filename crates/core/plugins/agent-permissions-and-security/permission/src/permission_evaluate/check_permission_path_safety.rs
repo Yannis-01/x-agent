@@ -43,7 +43,7 @@ pub fn is_cd_git_combination(command: &str, directories: &WorkingDirectories) ->
 async fn match_virtual_rule(
     name: &str,
     eval: &Evaluation,
-    policies: &[Arc<dyn PolicySnapshot>],
+    policies: &[Arc<dyn PermissionPolicy>],
 ) -> Result<DecisionVote, PermissionError> {
     let mut virtual_eval = eval.clone();
     virtual_eval.request.tool_name = name.to_owned();
@@ -58,7 +58,7 @@ async fn match_virtual_rule(
 pub async fn check_permission_path_safety(
     result_b: DecisionVote,
     eval: &Evaluation,
-    policies: &[Arc<dyn PolicySnapshot>],
+    policies: &[Arc<dyn PermissionPolicy>],
     directories: &WorkingDirectories,
 ) -> Result<VoteWithReason, PermissionError> {
     // 结果 B 已经是拒绝时直接返回，后续检查不会改写它。

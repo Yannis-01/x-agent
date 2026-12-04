@@ -11,6 +11,49 @@ pub use backup_position::{BackupEventPosition, UncoveredEventTimes};
 /// 一次观测最多读取的会话提交头数量。
 pub const MAX_EVENT_HEAD_BATCH: usize = 128;
 
+thread_local! {
+    /// 事务级待发事实：事务提交成功后 emit，回滚即丢弃（不产生幻影通知）。
+    static PENDING_FACTS: std::cell::RefCell<Vec<core_contracts::sse_event::SessionFact>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+static FACT_EMITTER: std::sync::RwLock<
+    Option<std::sync::Arc<dyn Fn(&core_contracts::sse_event::SessionFact) + Send + Sync>>,
+> = std::sync::RwLock::new(None);
+
+/// 装配会话事实发射器：组合根经 Cordis 上下文 emit 领域事件；未装配时待发事实静默丢弃。
+pub fn set_fact_emitter(
+    emitter: std::sync::Arc<dyn Fn(&core_contracts::sse_event::SessionFact) + Send + Sync>,
+) {
+    *FACT_EMITTER
+        .write()
+        .unwrap_or_else(|error| error.into_inner()) = Some(emitter);
+}
+
+/// 记入事务级待发队列；由存储写事务的提交点决定 emit 或丢弃。
+pub(crate) fn stage_session_fact(fact: core_contracts::sse_event::SessionFact) {
+    PENDING_FACTS.with(|facts| facts.borrow_mut().push(fact));
+}
+
+/// 事务收尾：提交成功 emit 全部待发事实，失败丢弃。emit 在写事务包装器内、
+/// 连接锁仍持有时进行——会话事实的监听器不得回查存储。
+pub(crate) fn settle_staged_facts(committed: bool) {
+    let facts = if committed {
+        PENDING_FACTS.with(|facts| std::mem::take(&mut *facts.borrow_mut()))
+    } else {
+        PENDING_FACTS.with(|facts| facts.borrow_mut().clear());
+        Vec::new()
+    };
+    let emitter = FACT_EMITTER
+        .read()
+        .unwrap_or_else(|error| error.into_inner());
+    if let Some(emitter) = emitter.as_deref() {
+        for fact in facts {
+            emitter(&fact);
+        }
+    }
+}
+
 impl SqliteStore {
     pub fn append_event(
         &self,
@@ -266,20 +309,17 @@ pub(crate) fn append_event_to(
         "payloadJSON": payload_json,
         "payloadReference": payload_reference, "payloadDigest": payload_digest, "occurredAt": occurred_at,
     });
-    let delivery_type = match event_type {
-        "ApprovalRequested" => "permission.asked",
-        "SessionArchived" => "session.archived",
-        "SessionRestored" => "session.restored",
-        "TurnCompleted" => "task.completed",
-        "TurnFailed" | "TurnFailedAfterReconciliation" => "task.failed",
-        _ => "session.event",
-    };
-    crate::storage::event_delivery::enqueue(
-        transaction,
-        event_id,
-        session_id,
-        delivery_type,
-        payload,
-    )?;
+    // 事实通告经事务级待发队列：路由在事务内捕获（会话行仍在库；删除类事务在
+    // DELETE 前经过本函数），提交成功后由存储层 emit 领域事件，回滚即丢弃。
+    if let Some(routing) = super::event_delivery::capture_routing(transaction, session_id)? {
+        stage_session_fact(core_contracts::sse_event::SessionFact {
+            session_id: session_id.to_owned(),
+            turn_id: turn_id.map(str::to_owned),
+            parent_session_id: None,
+            routing,
+            fact: event_type.to_owned(),
+            payload,
+        });
+    }
     Ok(sequence)
 }

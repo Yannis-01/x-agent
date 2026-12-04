@@ -1,8 +1,5 @@
-#[path = "../../../../../../clients/agent-client-sdk/rust/src/resident/data_dir.rs"]
-mod data_dir;
-
 use super::{Action, Manager, instance_lock_held, native_command, native_query, receipt::Receipt};
-use crate::cli::resident;
+use crate::cli::{resident, resident_data_dir};
 use std::{
     ffi::{OsStr, OsString},
     fs, io,
@@ -21,7 +18,7 @@ pub(in super::super) fn run(
             PathBuf::from(args.next().ok_or_else(super::invalid)?)
         }
         None if stopping => {
-            let path = data_dir::default_data_dir()?;
+            let path = resident_data_dir::default_data_dir()?;
             if !path.try_exists()? {
                 return Ok(());
             }

@@ -1,11 +1,11 @@
 use crate::{
-    ProviderSnapshot,
+    CatalogDatabase, ProviderSnapshot,
     config::{CustomModelConfig, ProviderRegistration},
     discovery::{ActiveModelDiscovery, RemoteModelsFetcher},
-    replace_provider_snapshots,
+    replace_provider_snapshots, retire_replaced_discoveries,
 };
 use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, Service};
-use core_contracts::{CustomModelCache, CustomModelGateway};
+use core_contracts::CustomModelGateway;
 use model_access_contracts::services::{AdapterHandle, AdapterRegistration, LlmRuntime};
 use std::{
     collections::BTreeMap,
@@ -20,6 +20,7 @@ pub use factory::Factory;
 pub struct CustomModels {
     published: Mutex<PublishedModels>,
     probe: tokio::sync::Mutex<()>,
+    catalog_database: Option<Arc<CatalogDatabase>>,
 }
 
 struct PublishedModels {
@@ -34,8 +35,32 @@ impl CustomModels {
         self.probe.try_lock().ok()
     }
 
+    pub fn catalog_database(&self) -> Option<Arc<CatalogDatabase>> {
+        self.catalog_database.clone()
+    }
+
+    pub async fn restore_catalogs(&self) {
+        if let Some((epoch, discoveries)) = self.active_discoveries() {
+            futures_util::future::join_all(discoveries.iter().map(|discovery| {
+                discovery
+                    .restore_if_pending(|registration| self.update_catalog(registration, epoch))
+            }))
+            .await;
+        }
+    }
+
     pub async fn refresh_if_expired(&self) {
-        let Some((epoch, discoveries)) = self.published.lock().ok().and_then(|published| {
+        if let Some((epoch, discoveries)) = self.active_discoveries() {
+            futures_util::future::join_all(discoveries.iter().map(|discovery| {
+                discovery
+                    .refresh_if_expired(|registration| self.update_catalog(registration, epoch))
+            }))
+            .await;
+        }
+    }
+
+    fn active_discoveries(&self) -> Option<(u64, Vec<Arc<ActiveModelDiscovery>>)> {
+        self.published.lock().ok().and_then(|published| {
             published.active.then(|| {
                 (
                     published.epoch,
@@ -46,13 +71,7 @@ impl CustomModels {
                         .collect::<Vec<_>>(),
                 )
             })
-        }) else {
-            return;
-        };
-        futures_util::future::join_all(discoveries.iter().map(|discovery| {
-            discovery.refresh_if_expired(|registration| self.update_catalog(registration, epoch))
-        }))
-        .await;
+        })
     }
 
     /// Publish the entire new deployment snapshot after the Settings write commits.
@@ -69,7 +88,12 @@ impl CustomModels {
         if !published.active {
             return Err(io::Error::other("custom model publication has retired"));
         }
-        let providers = replace_provider_snapshots(registrations, &published.providers)?;
+        let providers = replace_provider_snapshots(
+            registrations,
+            &published.providers,
+            self.catalog_database.clone(),
+            None,
+        )?;
         let (registrations, unlisted) = registry_entries(&providers);
         runtime
             .replace_registered_adapters_with_default(
@@ -79,6 +103,7 @@ impl CustomModels {
                 default,
             )
             .map_err(registration_error)?;
+        retire_replaced_discoveries(&published.providers, &providers);
         published.providers = providers;
         published.epoch += 1;
         Ok(())
@@ -139,7 +164,10 @@ impl Service for CustomModels {
 
 pub struct CustomModelPlugin;
 
-pub struct CustomModelPluginConfig(RegistrationSource);
+pub struct CustomModelPluginConfig {
+    source: RegistrationSource,
+    catalog_database: Option<Arc<CatalogDatabase>>,
+}
 
 enum RegistrationSource {
     Static(Vec<ProviderRegistration>),
@@ -154,16 +182,30 @@ impl From<ProviderRegistration> for CustomModelPluginConfig {
 
 impl CustomModelPluginConfig {
     pub fn from_registrations(registrations: Vec<ProviderRegistration>) -> Self {
-        Self(RegistrationSource::Static(registrations))
+        Self {
+            source: RegistrationSource::Static(registrations),
+            catalog_database: None,
+        }
+    }
+
+    pub fn with_catalog_storage(
+        mut self,
+        storage: Arc<storage_contracts::services::StorageService>,
+        database_path: std::path::PathBuf,
+    ) -> Self {
+        self.catalog_database = Some(Arc::new(CatalogDatabase::new(storage, database_path)));
+        self
     }
 
     pub fn with_discovery(
         config: CustomModelConfig,
-        cache: Arc<dyn CustomModelCache>,
         connect: impl FnOnce(&str, &str) -> io::Result<Arc<dyn CustomModelGateway>>,
     ) -> io::Result<Self> {
-        let fetcher = RemoteModelsFetcher::new(config, cache, connect)?;
-        Ok(Self(RegistrationSource::Gateway(Arc::new(fetcher))))
+        let fetcher = RemoteModelsFetcher::new(config, connect)?;
+        Ok(Self {
+            source: RegistrationSource::Gateway(Arc::new(fetcher)),
+            catalog_database: None,
+        })
     }
 }
 
@@ -187,24 +229,42 @@ impl Plugin for CustomModelPlugin {
 
     async fn apply(&self, context: PluginRunContext, input: &Self::Input) -> io::Result<()> {
         let runtime = context.get::<LlmRuntime>().map_err(io::Error::other)?;
-        let providers = match &input.0 {
+        let catalog_database = input.catalog_database.clone();
+        if let Some(database) = &catalog_database {
+            let to_close = database.clone();
+            context
+                .defer("close custom model catalog database", move || async move {
+                    to_close.close().await
+                })
+                .map_err(io::Error::other)?;
+            database.ensure_schema().await;
+        }
+        let providers = match &input.source {
             RegistrationSource::Static(registrations) => {
                 let mut prepared = BTreeMap::new();
                 let results = futures_util::future::join_all(registrations.iter().cloned().map(
-                    |mut registration| async move {
-                        let Some(fetcher) = registration.discovery.take() else {
-                            return Ok::<_, io::Error>(ProviderSnapshot::new(
-                                registration.clone(),
-                                registration,
+                    |mut registration| {
+                        let catalog_database = catalog_database.clone();
+                        async move {
+                            let Some(fetcher) = registration.discovery.take() else {
+                                return Ok::<_, io::Error>(ProviderSnapshot::new(
+                                    registration.clone(),
+                                    registration,
+                                    None,
+                                ));
+                            };
+                            let discovery = Arc::new(ActiveModelDiscovery::new(
+                                fetcher,
+                                catalog_database,
                                 None,
                             ));
-                        };
-                        let (snapshot, effective) = fetcher.prepare().await?;
-                        Ok(ProviderSnapshot::new(
-                            registration,
-                            effective,
-                            Some(Arc::new(ActiveModelDiscovery::new(fetcher, snapshot))),
-                        ))
+                            let effective = discovery.prepare().await?;
+                            Ok(ProviderSnapshot::new(
+                                registration,
+                                effective,
+                                Some(discovery),
+                            ))
+                        }
                     },
                 ))
                 .await;
@@ -220,8 +280,12 @@ impl Plugin for CustomModelPlugin {
                 prepared
             }
             RegistrationSource::Gateway(fetcher) => {
-                let (snapshot, registration) = fetcher.prepare().await?;
-                let discovery = Arc::new(ActiveModelDiscovery::new(fetcher.clone(), snapshot));
+                let discovery = Arc::new(ActiveModelDiscovery::new(
+                    fetcher.clone(),
+                    catalog_database.clone(),
+                    None,
+                ));
+                let registration = discovery.prepare().await?;
                 [(
                     registration.provider_id().to_owned(),
                     ProviderSnapshot::new(registration.clone(), registration, Some(discovery)),
@@ -234,6 +298,13 @@ impl Plugin for CustomModelPlugin {
             .call(|runtime, _| runtime.register_adapters(registrations, &unlisted))
             .map_err(io::Error::other)?
             .map_err(registration_error)?;
+        futures_util::future::join_all(providers.values().filter_map(|provider| {
+            provider
+                .discovery
+                .as_ref()
+                .map(|discovery| discovery.persist_initial(&provider.registration))
+        }))
+        .await;
         let service = Arc::new(CustomModels {
             published: Mutex::new(PublishedModels {
                 active: true,
@@ -242,6 +313,7 @@ impl Plugin for CustomModelPlugin {
                 providers,
             }),
             probe: tokio::sync::Mutex::new(()),
+            catalog_database,
         });
         let retired = service.clone();
         context
@@ -252,6 +324,7 @@ impl Plugin for CustomModelPlugin {
                     .unwrap_or_else(|error| error.into_inner());
                 published.active = false;
                 published.handles.clear();
+                retire_replaced_discoveries(&published.providers, &BTreeMap::new());
                 published.providers.clear();
                 Ok::<_, Infallible>(())
             })

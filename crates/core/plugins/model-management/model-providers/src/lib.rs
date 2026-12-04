@@ -1,8 +1,6 @@
 //! 对接宿主显式配置的回环与 HTTPS 文本模型。
 
-mod https;
 mod plugin;
-pub use https::{HTTPS_MODEL_REQUEST_TARGET, HttpsModelGateway, HttpsModelProvider};
 pub use plugin::{
     LoopbackModelPlugin, LoopbackModelProbe, LoopbackModelService, ModelProviderService,
 };
@@ -22,11 +20,8 @@ use std::{
 use thiserror::Error;
 use tool_execution_contracts::services::TextToolCatalog;
 
-mod protocol;
+use cac_codec_openai as protocol;
 mod transport;
-pub use protocol::{
-    HttpsCodecHandle, HttpsCodecRegistrationError, HttpsCodecRegistry, HttpsModelProtocol,
-};
 
 #[derive(Debug, Error, Eq, PartialEq)]
 pub enum ProviderConfigError {
@@ -125,7 +120,7 @@ impl LoopbackModelProvider {
                 tools: &[],
                 streaming: self.streaming,
                 tool_catalog: &self.tool_catalog,
-                disable_thinking: false,
+                controls: protocol::ModelControls::default(),
             },
         )?;
         let result = if self.streaming {
@@ -170,7 +165,7 @@ impl LoopbackModelProvider {
 
     /// 按已选路由声明固定工具。调用使用独立的权限校验与审批。
     pub fn with_text_tools(mut self, tools: Vec<TextOperation>) -> Self {
-        self.tools = protocol::TOOLS
+        self.tools = tool_execution_contracts::services::TEXT_OPERATIONS
             .into_iter()
             .filter(|tool| tools.contains(tool) || self.tools.contains(tool))
             .collect();
@@ -227,7 +222,9 @@ impl LoopbackModelProvider {
             // 序列化配置标记与模型名分开，工具集变化后旧审批不能被复用。
             digest.update([self.tools.len() as u8]);
             for operation in &self.tools {
-                digest.update(protocol::tool_name(*operation).as_bytes());
+                digest.update(
+                    tool_execution_contracts::services::text_tool_name(*operation).as_bytes(),
+                );
                 digest.update(b"\0");
             }
             if let Some(fingerprint) = self.tool_fingerprint {
@@ -268,7 +265,7 @@ impl KernelModelProvider for LoopbackModelProvider {
                     tools: &self.tools,
                     streaming: self.streaming,
                     tool_catalog: &self.tool_catalog,
-                    disable_thinking: false,
+                    controls: protocol::ModelControls::default(),
                 },
             )?;
             let live;

@@ -7,6 +7,7 @@ use std::{
     fs::{self, File},
     io,
     path::{Path, PathBuf},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 #[cfg(unix)]
@@ -236,6 +237,7 @@ fn stat_raw(info: &rustix::fs::Stat) -> FsStat {
         ),
         kind,
         size: info.st_size as u64,
+        modified: modified_time(info.st_mtime as i64, info.st_mtime_nsec as i64),
     }
 }
 
@@ -293,7 +295,21 @@ fn stat_with_version(metadata: &fs::Metadata, version: FsVersion) -> FsStat {
         version,
         kind,
         size: metadata.len(),
+        modified: metadata.modified().ok(),
     }
+}
+
+/// Convert an OS timestamp without panicking on unsupported host clock ranges.
+fn modified_time(seconds: i64, nanoseconds: i64) -> Option<SystemTime> {
+    let nanoseconds = u32::try_from(nanoseconds)
+        .ok()
+        .filter(|value| *value < 1_000_000_000)?;
+    let whole = if seconds < 0 {
+        UNIX_EPOCH.checked_sub(Duration::from_secs(seconds.unsigned_abs()))?
+    } else {
+        UNIX_EPOCH.checked_add(Duration::from_secs(seconds as u64))?
+    };
+    whole.checked_add(Duration::from_nanos(u64::from(nanoseconds)))
 }
 
 #[cfg(test)]

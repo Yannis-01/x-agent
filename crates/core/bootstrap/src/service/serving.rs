@@ -23,25 +23,24 @@ use crate::{ServerState, router_with_transport};
 use axum::Extension;
 use codeagent_plugin_agent_runtime::v1::agent_loop::{KernelModelProvider, KernelTextGateway};
 use codeagent_plugin_cac_llm::{CacLlmPlugin, CatalogConfig, CatalogPlugin};
+use codeagent_plugin_cac_llm::{HttpsCodecRegistry, HttpsModelGateway};
 use codeagent_plugin_configuration_and_feature_flags::settings::{
     SettingsPaths, storage::FileTarget,
 };
 use codeagent_plugin_model_custom::{
     CustomModelConfig, CustomModelPlugin, CustomModelPluginConfig, CustomModels, CustomSettings,
-    ModelProtocol, ProviderSnapshot, replace_provider_snapshots,
+    GatewayRequestOptions, ModelProtocol, ProjectModelSnapshots,
 };
-use codeagent_plugin_model_providers::{HttpsCodecRegistry, HttpsModelGateway};
 use codeagent_plugin_model_selection::{ModelSelectionPlugin, SelectionConfig};
-use core_contracts::{CustomModelCache, CustomModelGateway, ModelRef, ModelRouteScope};
-use model_access_contracts::services::{LlmRuntime, ScopedAdapterHandle};
+use core_contracts::ModelRef;
+use model_access_contracts::services::LlmRuntime;
+use model_providers_contracts::model_defaults::SettingsModelGateway;
 use model_selection_contracts::services::ModelSelector;
-use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
     future::Future,
     io,
     path::Path,
-    sync::{Arc, Mutex},
+    sync::Arc,
     time::{Duration, Instant},
 };
 use tokio::sync::watch;
@@ -51,18 +50,17 @@ use super::settings_model_credentials;
 
 pub(crate) fn prepare_settings_models(
     input: Option<&[u8]>,
-    cache: Option<Arc<dyn CustomModelCache>>,
 ) -> io::Result<
     Option<(
         ModelRef,
         Vec<codeagent_plugin_model_custom::ProviderRegistration>,
     )>,
 > {
-    CustomSettings::parse(input, None)?.prepare_models_with_profiles(
+    CustomSettings::parse(input, None)?.prepare_models_with_request_options(
         connect_settings_gateway,
         settings_model_credentials::decrypt,
         true,
-        cache,
+        true,
         settings_profile_available,
     )
 }
@@ -71,13 +69,21 @@ fn connect_settings_gateway(
     protocol: ModelProtocol<'_>,
     url: &str,
     key: &str,
-) -> io::Result<Arc<dyn CustomModelGateway>> {
-    Ok(Arc::new(HttpsModelGateway::with_profile(
+    options: GatewayRequestOptions<'_>,
+) -> io::Result<Arc<dyn SettingsModelGateway>> {
+    let gateway = HttpsModelGateway::with_profile(
         url,
         key,
         protocol.profile(),
         HttpsCodecRegistry::builtins(),
-    )?))
+    )?;
+    let empty_headers = Default::default();
+    let gateway = gateway.with_request_options(
+        options.headers.unwrap_or(&empty_headers),
+        options.temperature,
+        options.top_p,
+    )?;
+    Ok(Arc::new(gateway))
 }
 
 fn settings_profile_available(profile: &str) -> bool {
@@ -95,154 +101,6 @@ fn read_optional_model_settings(
         .map(|document| serde_json::to_vec(&document).map(Zeroizing::new))
         .transpose()
         .map_err(io::Error::other)
-}
-
-struct ProjectModelSnapshots {
-    cache: Option<Arc<dyn CustomModelCache>>,
-    entries: Mutex<BTreeMap<(String, String), ProjectModelSnapshot>>,
-}
-
-struct ProjectModelSnapshot {
-    revision: Option<[u8; 32]>,
-    generation: Arc<()>,
-    handle: ScopedAdapterHandle,
-    providers: BTreeMap<String, ProviderSnapshot>,
-}
-
-impl ProjectModelSnapshots {
-    fn load(
-        &self,
-        catalog: &LlmRuntime,
-        management: &ProviderManagement,
-        scope: &ModelRouteScope,
-        root: &Path,
-    ) -> io::Result<()> {
-        let Some(workspace) = &scope.workspace_id else {
-            return Ok(());
-        };
-        let key = (scope.owner_id.clone(), workspace.clone());
-        let mut entries = self
-            .entries
-            .lock()
-            .map_err(|_| io::Error::other("model settings snapshot is unavailable"))?;
-        let bytes = read_optional_model_settings(root, Path::new(".cac/settings.local.json"))?;
-        let revision = bytes
-            .as_ref()
-            .map(|bytes| Sha256::digest(bytes.as_slice()).into());
-        if entries
-            .get(&key)
-            .is_some_and(|current| current.revision == revision)
-        {
-            return Ok(());
-        }
-        if bytes.is_none() && !entries.contains_key(&key) {
-            return Ok(());
-        }
-        let settings = CustomSettings::parse(None, bytes.as_ref().map(|bytes| bytes.as_slice()))?;
-        let masks = settings
-            .providers
-            .keys()
-            .cloned()
-            .chain(settings.legacy_providers.keys().cloned())
-            .collect();
-        let registrations = settings
-            .prepare_models_with_profiles(
-                connect_settings_gateway,
-                settings_model_credentials::decrypt,
-                false,
-                self.cache.clone(),
-                settings_profile_available,
-            )?
-            .map_or_else(Vec::new, |(_, providers)| providers);
-        let empty = BTreeMap::new();
-        let previous = entries.get(&key).map_or(&empty, |scope| &scope.providers);
-        let providers = replace_provider_snapshots(registrations, previous)?;
-        let unlisted = providers
-            .values()
-            .filter(|provider| !provider.registration.is_listed())
-            .map(|provider| provider.registration.provider_id().to_owned())
-            .collect::<Vec<_>>();
-        let registrations = providers
-            .values()
-            .map(|provider| provider.registration.clone().into_parts())
-            .collect();
-        let registration_error =
-            |error: core_contracts::ErrorCategory| io::Error::other(error.code());
-        management.publish_project(scope, bytes.as_ref().map(|bytes| bytes.as_slice()), || {
-            let generation = Arc::new(());
-            if let Some(current) = entries.get_mut(&key) {
-                current
-                    .handle
-                    .replace_with_visibility(registrations, masks, &unlisted)
-                    .map_err(registration_error)?;
-                current.revision = revision;
-                current.generation = generation;
-                current.providers = providers;
-            } else {
-                let handle = catalog
-                    .register_scoped_adapters_with_visibility(
-                        scope,
-                        registrations,
-                        masks,
-                        &unlisted,
-                    )
-                    .map_err(registration_error)?;
-                entries.insert(
-                    key,
-                    ProjectModelSnapshot {
-                        revision,
-                        generation,
-                        handle,
-                        providers,
-                    },
-                );
-            }
-            Ok(())
-        })
-    }
-
-    async fn refresh(&self, scope: ModelRouteScope) {
-        let Some(workspace) = scope.workspace_id else {
-            return;
-        };
-        let key = (scope.owner_id, workspace);
-        let Some((generation, discovery)) = self.entries.lock().ok().and_then(|entries| {
-            entries.get(&key).map(|source| {
-                (
-                    source.generation.clone(),
-                    source
-                        .providers
-                        .values()
-                        .filter_map(|provider| provider.discovery.clone())
-                        .collect::<Vec<_>>(),
-                )
-            })
-        }) else {
-            return;
-        };
-        futures_util::future::join_all(discovery.iter().map(|directory| {
-            directory.refresh_if_expired(|registration| {
-                let mut entries = self
-                    .entries
-                    .lock()
-                    .map_err(|_| io::Error::other("model settings snapshot is unavailable"))?;
-                let entry = entries
-                    .get_mut(&key)
-                    .filter(|entry| Arc::ptr_eq(&entry.generation, &generation))
-                    .ok_or_else(|| io::Error::other("model settings snapshot has retired"))?;
-                let (provider, adapters) = registration.clone().into_parts();
-                entry
-                    .handle
-                    .update_catalog(provider, adapters)
-                    .map_err(|error| io::Error::other(error.code()))?;
-                if let Some(provider) = entry.providers.get_mut(registration.provider_id()) {
-                    provider.registration = registration;
-                }
-                Ok(())
-            })
-        }))
-        .await;
-    }
 }
 
 /// 接纳新 Turn 时只使用仍在线的 Provider 身份，确保持久记录与执行代次一致。
@@ -330,22 +188,17 @@ impl LocalService {
                 &paths.user_dir,
                 user.as_ref().map(|bytes| bytes.as_slice()),
             )?);
-            let (model, registrations) = prepare_settings_models(
-                user.as_ref().map(|bytes| bytes.as_slice()),
-                self.state
-                    .storage
-                    .clone()
-                    .map(|store| Arc::new(store) as Arc<dyn CustomModelCache>),
-            )?
-            .unwrap_or_else(|| {
-                (
-                    ModelRef {
-                        provider_id: String::new(),
-                        model_id: String::new(),
-                    },
-                    Vec::new(),
-                )
-            });
+            let (model, registrations) =
+                prepare_settings_models(user.as_ref().map(|bytes| bytes.as_slice()))?
+                    .unwrap_or_else(|| {
+                        (
+                            ModelRef {
+                                provider_id: String::new(),
+                                model_id: String::new(),
+                            },
+                            Vec::new(),
+                        )
+                    });
             Ok((management, model, registrations))
         })();
         let (management, default_model, registrations) = match prepared {
@@ -380,18 +233,10 @@ impl LocalService {
             return self.serve(stop, None).await;
         }
         self.require_no_wasi_routes()?;
-        let Some(store) = self.state.storage.clone() else {
-            self.abort_startup(ReasonCode::RuntimeUnavailable).await;
-            return Err(io::Error::other(
-                "custom model discovery requires session storage",
-            ));
-        };
         let default_model = config.default_model().clone();
-        let custom = match CustomModelPluginConfig::with_discovery(
-            config,
-            Arc::new(store),
-            |base_url, bearer| Ok(Arc::new(HttpsModelGateway::new(base_url, bearer)?)),
-        ) {
+        let custom = match CustomModelPluginConfig::with_discovery(config, |base_url, bearer| {
+            Ok(Arc::new(HttpsModelGateway::new(base_url, bearer)?))
+        }) {
             Ok(custom) => custom,
             Err(error) => {
                 self.abort_startup(ReasonCode::InvalidConfiguration).await;
@@ -421,6 +266,13 @@ impl LocalService {
                 return Err(error);
             }
         };
+        let custom = match self.state.storage_service.clone() {
+            Some(storage) => custom.with_catalog_storage(
+                storage,
+                self.data_dir.join("db").join("model-catalog.sqlite"),
+            ),
+            None => custom,
+        };
         let models = match self
             .runtime
             .mount_service::<_, CustomModels>(CustomModelPlugin, custom)
@@ -432,21 +284,24 @@ impl LocalService {
                 return Err(error);
             }
         };
-        self.state.active_custom_models = Some(models);
+        self.state.active_custom_models = Some(models.clone());
         if let Some(management) = management {
             let runtime = catalog.clone();
-            let snapshots = Arc::new(ProjectModelSnapshots {
-                cache: self
-                    .state
-                    .storage
-                    .clone()
-                    .map(|store| Arc::new(store) as Arc<dyn CustomModelCache>),
-                entries: Mutex::new(BTreeMap::new()),
-            });
+            let snapshots = Arc::new(ProjectModelSnapshots::new(
+                models.catalog_database(),
+                connect_settings_gateway,
+                settings_model_credentials::decrypt,
+                settings_profile_available,
+            ));
             let loader = snapshots.clone();
             let source = management.clone();
             self.state.model_settings_loader = Some(Arc::new(move |scope, root| {
-                loader.load(&runtime, &source, scope, root)
+                loader.load(
+                    &runtime,
+                    scope,
+                    || read_optional_model_settings(root, Path::new(".cac/settings.local.json")),
+                    |bytes, publish_routes| source.publish_project(scope, bytes, publish_routes),
+                )
             }));
             self.state.model_settings_refresh = Some(Arc::new(move |scope| {
                 let snapshots = snapshots.clone();
@@ -1153,6 +1008,7 @@ impl LocalService {
                 snapshots,
                 final_backup,
                 reattachment_incomplete,
+                platform_login: self.platform_login.take(),
             },
             &mut self.runtime,
             &self.artifact_gateway,
@@ -1392,6 +1248,7 @@ struct ShutdownTasks {
     snapshots: Option<Arc<snapshot_worker::SnapshotCaptureService>>,
     final_backup: Option<backup_scheduler::BackupScheduler>,
     reattachment_incomplete: bool,
+    platform_login: Option<super::platform_login::PlatformLoginMount>,
 }
 
 async fn finish_serving(
@@ -1414,6 +1271,7 @@ async fn finish_serving(
         snapshots,
         final_backup,
         reattachment_incomplete,
+        platform_login,
     } = tasks;
     let backup_done = match backup {
         Some(task) => task.await.map_err(io::Error::other),
@@ -1458,6 +1316,10 @@ async fn finish_serving(
     } else {
         Ok(())
     };
+    let platform_login_done = match platform_login {
+        Some(platform_login) => platform_login.close().await,
+        None => Ok(()),
+    };
     let disposed = runtime.shutdown().await.map_err(io::Error::other);
     // 各清理阶段已经执行完毕。合并结果时保留先发生阶段的错误。
     let result = served
@@ -1469,6 +1331,7 @@ async fn finish_serving(
         .and(audit_retention_done)
         .and(snapshot_checks_done)
         .and(snapshotted)
+        .and(platform_login_done)
         .and(disposed);
     let reason = if reattachment_incomplete {
         ReasonCode::BuiltinPersistenceUnavailable

@@ -58,8 +58,16 @@ impl SqliteStore {
             "INSERT INTO queue_entries(queue_entry_id, session_id, request_id, idempotency_key, queue_sequence, input_reference, state, admitted_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'Queued', ?7)",
             params![queue_entry_id, session_id, request_id, idempotency_key, sequence, input_reference, admitted_at],
         )?;
-        transaction.commit()?;
-        Ok(sequence)
+        match transaction.commit() {
+            Ok(()) => {
+                super::events::settle_staged_facts(true);
+                Ok(sequence)
+            }
+            Err(error) => {
+                super::events::settle_staged_facts(false);
+                Err(error.into())
+            }
+        }
     }
 
     pub fn scan_recovery(&self, expected_schema_version: &str) -> StorageResult<RecoveryReport> {

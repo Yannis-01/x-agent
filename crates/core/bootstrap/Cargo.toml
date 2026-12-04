@@ -27,6 +27,12 @@
 [ "dependencies"."codeagent-plugin-cli-flag-commands" ]
 "path" = "../plugins/interfaces-and-services/cli-flag-commands"
 
+[ "dependencies"."codeagent-plugin-cli-permission-commands" ]
+"path" = "../plugins/interfaces-and-services/cli-permission-commands"
+
+[ "dependencies"."codeagent-plugin-cli-serve-commands" ]
+"path" = "../plugins/interfaces-and-services/cli-serve-commands"
+
 [ "dependencies"."core-wire" ]
 "workspace" = true
 
@@ -229,6 +235,12 @@ version = "0.17"
 [ "dependencies"."codeagent-plugin-debug-sessions" ]
 "path" = "../plugins/infrastructure/debug-sessions"
 
+[ "dependencies"."codeagent-plugin-permission" ]
+"path" = "../plugins/agent-permissions-and-security/permission"
+
+[ "dependencies"."codeagent-plugin-permission-approval" ]
+"path" = "../plugins/agent-permissions-and-security/permission-approval"
+
 [ "dependencies"."codeagent-plugin-cli-integration" ]
 "path" = "../plugins/interfaces-and-services/cli-integration"
 
@@ -238,12 +250,9 @@ version = "0.17"
 
 [ "target"."cfg(windows)"."dependencies" ]
 
-[ "target"."cfg(windows)"."dependencies"."base64" ]
-"version" = "0.22"
-
 [ "target"."cfg(windows)"."dependencies"."windows-sys" ]
 "version" = "0.61"
-"features" = ["Win32_Foundation", "Win32_Security_Authorization", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"]
+"features" = ["Win32_Foundation", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"]
 
 [ "target"."cfg(windows)"."dev-dependencies" ]
 
@@ -338,6 +347,9 @@ version = "0.17"
 "workspace" = true
 
 [ "dependencies"."tool-execution-contracts" ]
+"workspace" = true
+
+[ "dependencies"."model-providers-contracts" ]
 "workspace" = true
 
 [ "dependencies"."codeagent-plugin-skill-management" ]

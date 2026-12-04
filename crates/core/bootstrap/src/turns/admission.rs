@@ -176,7 +176,7 @@ fn resolve_model(
         return Ok(None);
     };
     let session_id = submission.session_id.as_str();
-    let route_scope = crate::model_http::load_session_model_scope(state, session_id, scope)
+    let route_scope = crate::model_scope::load_session_model_scope(state, session_id, scope)
         .map_err(admission_model_error)?;
     let (selected, expected, expected_revision) = if let Some(selected) = &submission.model {
         (selected.clone(), None, None)

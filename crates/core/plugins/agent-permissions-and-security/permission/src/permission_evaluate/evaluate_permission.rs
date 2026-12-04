@@ -84,13 +84,10 @@ impl EvaluatePermission {
                 reasons: vec![format!("system whitelist matched: {}", entry.label())],
             });
         }
-        // 5. 取得本次使用的检查项，并固定它们本次使用的数据。
-        let policies = get_permission_check_rules(
-            self.policies.as_ref(),
-            &request.scope,
-            &self.config.required_policies,
-        )
-        .await?;
+        // 5. 取得本次使用的检查项。
+        let policies =
+            get_permission_check_rules(self.policies.as_ref(), &self.config.required_policies)
+                .await?;
         // 6. 组装本次判断的上下文：调用资料、会话状态和路径判断能力。
         let directories = self.working_directories(&session).await;
         let mut eval = Evaluation {

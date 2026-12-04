@@ -36,8 +36,12 @@ impl SqliteStore {
                 "INSERT INTO sessions(session_id, workspace_id, state, state_version, config_snapshot_id, retention_until, created_at, updated_at) VALUES (?1, ?2, 'Active', 0, ?3, ?4, ?5, ?5)",
                 params![session_id, workspace_id, config_snapshot_id, retention_until, now],
             )?;
-            crate::storage::event_delivery::enqueue(connection, &format!("session:{session_id}:created"), session_id,
-                "session.created", serde_json::json!({"sessionID":session_id}))?;
+            crate::storage::event_delivery::stage_fact(
+                connection,
+                session_id,
+                "SessionCreated",
+                serde_json::json!({"sessionID":session_id}),
+            )?;
             Ok(())
         })
     }

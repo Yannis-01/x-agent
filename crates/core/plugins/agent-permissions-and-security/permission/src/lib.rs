@@ -8,6 +8,9 @@ pub mod plugin;
 
 mod descriptor;
 pub use descriptor::{DESCRIPTOR, PLUGIN_ID};
+pub use permission_evaluate::plan_mode_tools::{
+    ENTER_PLAN_MODE, EXIT_PLAN_MODE, PlanModeTools, is_plan_mode_tool,
+};
 pub use permission_evaluate::{EvaluatePermission, PermissionConfig, SessionPermissionMode};
 pub use plugin::permission_evaluate::PermissionEvaluatePlugin;
 pub use plugin::{Activation, Factory};

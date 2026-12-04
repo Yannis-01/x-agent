@@ -1,20 +1,12 @@
 pub mod support;
 use codeagent_plugin_permission::contracts::permission::{
-    DecisionVote, ManageSessionPermissionMode,
+    DecisionVote, ManageSessionPermissionMode, ModeSelection,
 };
-use codeagent_plugin_permission::contracts::permission_rules::*;
-use codeagent_plugin_permission::contracts::services::permission::{
-    CordisGetPermissionRuleMatcher, SessionPermissionModeService,
-};
-use codeagent_plugin_permission::contracts::services::permission_rules::RuleManagementService;
-use codeagent_plugin_permission::permission_rules::{
-    GetPermissionRuleMatcherWithDefaults, ManagePermissionRules, MemoryRuleStore,
-};
+use codeagent_plugin_permission::contracts::services::permission::SessionPermissionModeService;
 use codeagent_plugin_permission_approval::contracts::permission_approval::*;
 use codeagent_plugin_permission_approval::contracts::services::permission_approval::provide_effect;
 use codeagent_plugin_permission_approval::{
-    ApprovalLimits,
-    permission_approval_effects::{RuleGrantEffect, SessionModeGrantEffect},
+    ApprovalLimits, permission_approval_effects::SessionModeGrantEffect,
 };
 use cordis_plugin_sdk::{
     Context, FiberHandle, PluginRunContext, PreparedPlugin, sdk::FunctionPlugin,
@@ -500,93 +492,6 @@ fn signal() -> EffectSignal {
     Arc::new(NeverCancelled)
 }
 
-/// SDV for idempotent business rule grants.
-/// # Brief
-/// Retrying an old effect cannot restore a rule deleted by the user.
-#[tokio::test]
-async fn sdv_rule_grant_idempotent() {
-    use codeagent_plugin_permission::contracts::services::permission::extensions::provide_policy;
-    let runtime = runtime();
-    let root = runtime.context();
-    let matchers = Arc::new(GetPermissionRuleMatcherWithDefaults::new(Arc::new(
-        CordisGetPermissionRuleMatcher(root.clone()),
-    )));
-    let repo = Arc::new(ManagePermissionRules::new(
-        Arc::new(MemoryRuleStore::default()),
-        matchers,
-    ));
-    let backend = repo.clone();
-    let owner = root
-        .spawn(
-            PreparedPlugin::prepare(
-                FunctionPlugin::new("rule-service", move |ctx: PluginRunContext, _: Arc<()>| {
-                    let backend = backend.clone();
-                    async move {
-                        ctx.provide(Arc::new(RuleManagementService::new(backend.clone())))
-                            .map_err(std::io::Error::other)?;
-                        provide_policy(
-                            &ctx,
-                            Arc::new(
-                                codeagent_plugin_permission::permission_rules::EvaluatePermissionRules::new(
-                                    backend,
-                                ),
-                            ),
-                        )
-                    }
-                }),
-                (),
-            )
-            .unwrap(),
-        )
-        .await
-        .unwrap();
-    let handler = RuleGrantEffect::new(root.get::<RuleManagementService>().unwrap());
-    let plan = AlwaysAuthorizationPlan {
-        handler_id: "rule_grant".into(),
-        plan_schema: "rule-grant/v1".into(),
-        parameters: json!({"scope":support::permission_evaluate::scope(),"expected_revision":0,"rules":[{"id":"grant","matcher_id":"tool_name_equals","behavior":"Allow","parameters":{"name":"read"}}]}),
-        authorization_summary: "Allow read".into(),
-    };
-    let r = request("k");
-    handler.validate(&plan, &r).await.unwrap();
-    let first = handler
-        .apply("effect".into(), &plan, signal())
-        .await
-        .unwrap();
-    assert!(matches!(first, EffectApplyOutcome::Applied(_)));
-    repo.update_permission_rules(
-        support::permission_evaluate::scope(),
-        1,
-        vec![RuleChange::Remove("grant".into())],
-    )
-    .await
-    .unwrap();
-    assert_eq!(
-        handler
-            .apply("effect".into(), &plan, signal())
-            .await
-            .unwrap(),
-        first
-    );
-    assert!(
-        repo.get_permission_rules(support::permission_evaluate::scope())
-            .await
-            .unwrap()
-            .rules
-            .is_empty()
-    );
-    let mut changed = plan;
-    changed.parameters["rules"][0]["parameters"]["name"] = json!("write");
-    assert!(matches!(
-        handler
-            .apply("effect".into(), &changed, signal())
-            .await
-            .unwrap(),
-        EffectApplyOutcome::NotApplied(_)
-    ));
-    owner.dispose().await.unwrap();
-}
-
 /// SDV for versioned mode-grant conflicts.
 /// # Brief
 /// An intervening user selection must not be overwritten by an old approval.
@@ -614,8 +519,11 @@ async fn sdv_mode_grant_conflict() {
     assert!(matches!(accepted, EffectApplyOutcome::Applied(_)));
     reference
         .call_async(|s, _| async move {
-            s.set_session_permission_mode(support::permission_evaluate::scope(), Some("a".into()))
-                .await
+            s.set_session_permission_mode(ModeSelection::new(
+                support::permission_evaluate::scope(),
+                "a",
+            ))
+            .await
         })
         .await
         .unwrap()

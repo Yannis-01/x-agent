@@ -1,4 +1,5 @@
 """Render the MR quality rows and folded evidence consumed by the Jenkins PR reporter."""
+import argparse
 from collections import defaultdict
 from dataclasses import dataclass, field
 import html
@@ -270,12 +271,20 @@ def wiki_stock(checks):
     return "\n".join(parts)
 
 
-def render(directory, gate_rc, gate_duration, warning="", wiki_path=None, expected_base=None):
+def render(directory, gate_rc, gate_duration, warning="", wiki_path=None, expected_base=None,
+           *, metric_directory=None, expand_added=False):
     gates = load_object(directory / "gate-comparison.json")
-    metric = load_object(directory / "metric.json")
-    metrics = load_object(directory / "metric-comparison.json")
+    metric_directory = metric_directory or directory
+    metric = load_object(metric_directory / "metric.json")
+    metrics = load_object(metric_directory / "metric-comparison.json")
     if valid_base(gates) and valid_base(metrics) and gates["base_sha"] != metrics["base_sha"]:
         gates = metrics = {"status": "unavailable", "reason": "BotGate 和 BotMetric 的比较基线不一致。"}
+    if expected_base:
+        mismatch = {"status": "unavailable", "reason": "比较报告的基线与本次预合并使用的目标提交不一致。"}
+        if valid_base(gates) and gates["base_sha"] != expected_base:
+            gates = mismatch
+        if valid_base(metrics) and metrics["base_sha"] != expected_base:
+            metrics = mismatch
     if gate_rc not in (0, 1, None) and not warning:
         warning = f"BotGate 异常退出（退出码 {gate_rc}）。"
     checks = gate_checks(load_object(directory / "report.json"), load_object(directory / "gate-scope.json"),
@@ -310,25 +319,25 @@ def render(directory, gate_rc, gate_duration, warning="", wiki_path=None, expect
         rows.append(row)
         label = text(check.name, 80)
         if check.added:
-            blocks.append((f"{label} · {len(check.added)} 条新增问题", finding_lines([(check, check.added)])))
+            blocks.append((f"{label} · {len(check.added)} 条新增问题", finding_lines([(check, check.added)]), expand_added))
         if check.reason:
-            blocks.append((f"{label} · 未完整比较", incomplete_details(check)))
+            blocks.append((f"{label} · 未完整比较", incomplete_details(check), False))
     for field_name, title in (("stock", "查看存量问题"), ("fixed", "已解决的问题")):
         items = [(check, getattr(check, field_name)) for check in checks if getattr(check, field_name)]
         count = sum(len(findings) for _, findings in items)
         if count:
-            blocks.append((f"{title}（{count} 项）", finding_lines(items, names=True)))
+            blocks.append((f"{title}（{count} 项）", finding_lines(items, names=True), False))
     if not measurement.reason and any(metrics["metric_deltas"].values()):
-        blocks.append(("全仓指标变化", metric_changes(metric, metrics)))
+        blocks.append(("全仓指标变化", metric_changes(metric, metrics), False))
 
     # Each disclosure keeps its closing tag and a pointer to the full report.
     # Share the space across checks so a noisy tool cannot displace other groups.
     result = [header, "", *rows]
     if blocks:
-        markup = sum(len(title) + 115 for title, _ in blocks)
+        markup = sum(len(title) + 120 for title, _, _ in blocks)
         budget = max(0, min(6500, (43000 - sum(map(len, result)) - markup) // len(blocks)))
-        for title, evidence in blocks:
-            result.extend(["", "<details>", f"<summary>{title}</summary>", ""])
+        for title, evidence, opened in blocks:
+            result.extend(["", "<details open>" if opened else "<details>", f"<summary>{title}</summary>", ""])
             remaining = budget
             for line in evidence:
                 remaining -= len(line) + 1
@@ -341,6 +350,16 @@ def render(directory, gate_rc, gate_duration, warning="", wiki_path=None, expect
 
 
 if __name__ == "__main__":
-    print(render(Path(sys.argv[1]), int(sys.argv[2]) if sys.argv[2] else None,
-                 int(sys.argv[3]) if sys.argv[3] else None, sys.argv[4],
-                 Path(sys.argv[5]) if len(sys.argv) > 5 else None, sys.argv[6] if len(sys.argv) > 6 else None))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("directory", type=Path)
+    parser.add_argument("gate_rc")
+    parser.add_argument("duration")
+    parser.add_argument("warning")
+    parser.add_argument("wiki_body", type=Path, nargs="?")
+    parser.add_argument("expected_base", nargs="?")
+    parser.add_argument("--metric-dir", type=Path)
+    parser.add_argument("--expand-added", action="store_true")
+    args = parser.parse_args()
+    print(render(args.directory, int(args.gate_rc) if args.gate_rc else None,
+                 int(args.duration) if args.duration else None, args.warning, args.wiki_body,
+                 args.expected_base, metric_directory=args.metric_dir, expand_added=args.expand_added))

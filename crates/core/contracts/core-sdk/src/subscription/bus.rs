@@ -1,7 +1,7 @@
 use crate::{
     ClientError, Event, SessionSnapshot, sse::SseSubscription, transport::LoopbackTransport,
 };
-use core_contracts::{Durability, EventCursor, SessionId, sse_event::parse_event_cursor};
+use core_contracts::{Durability, EventCursor, SessionId};
 use http::Method;
 use serde_json::Value;
 
@@ -9,8 +9,7 @@ pub(crate) struct BusSubscription {
     stream: SseSubscription,
     session: SessionId,
     epoch: String,
-    source_high: u64,
-    sequence: u64,
+    business_sequence: i64,
     stream_sequence: i64,
 }
 
@@ -23,6 +22,7 @@ impl BusSubscription {
             "session_id={}",
             super::super::client::encode(session.as_str())
         );
+        // 先订阅开窗，再拉快照——快照未覆盖的新事件必在实时流中。
         let stream = SseSubscription::new(
             transport
                 .open_sse(&format!("/api/v1/event?{scope}"))
@@ -36,15 +36,6 @@ impl BusSubscription {
             )
             .await?;
         let epoch = text(&snapshot, "epoch")?.to_owned();
-        let cursor = text(&snapshot, "last_event_id")?;
-        let (identity, sequence) = parse_event_cursor(cursor)
-            .ok_or(ClientError::Protocol("invalid event bus snapshot cursor"))?;
-        if identity != epoch {
-            return Err(ClientError::Protocol(
-                "snapshot epoch does not match its cursor",
-            ));
-        }
-        let source_high = integer(&snapshot, "source_sequence")?;
         let sessions = snapshot["state"]["sessions"]
             .as_array()
             .ok_or(ClientError::Protocol("missing snapshot sessions"))?;
@@ -56,13 +47,16 @@ impl BusSubscription {
         let state: SessionSnapshot =
             serde_json::from_value(sessions[0]["snapshot"].clone()).map_err(ClientError::Decode)?;
         let state = crate::wire::validate_snapshot(state, session)?;
+        // 业务序号基准：快照事实水位之上的事件才进入投影（幂等套用）。
+        let business_sequence = sessions[0]["snapshot"]["last_sequence"]
+            .as_i64()
+            .unwrap_or_default();
         Ok((
             Self {
                 stream,
                 session: session.clone(),
                 epoch,
-                source_high,
-                sequence,
+                business_sequence,
                 stream_sequence: 0,
             },
             state,
@@ -80,13 +74,14 @@ impl BusSubscription {
                 .map_err(|_| ClientError::Protocol("invalid SSE event type"))?;
             match kind {
                 "server.connected" => {
+                    // 订阅与快照之间服务重启：快照 epoch 与连接 epoch 不一致，重来。
                     if text(&envelope, "epoch")? != self.epoch {
                         return Err(ClientError::EventStateResetRequired);
                     }
                     continue;
                 }
                 "server.heartbeat" => continue,
-                "server.replay_truncated" => return Err(ClientError::EventStateResetRequired),
+                "server.stream_reset" => return Err(ClientError::EventStateResetRequired),
                 _ => {}
             }
             if text(&envelope, "type")? != kind {
@@ -100,11 +95,6 @@ impl BusSubscription {
                 return Err(ClientError::EventStateResetRequired);
             }
             if matches!(kind, "message.part.delta" | "message.part.updated") {
-                if message.id.is_some() {
-                    return Err(ClientError::Protocol(
-                        "transient event carries a durable cursor",
-                    ));
-                }
                 let payload = if kind == "message.part.delta" {
                     serde_json::json!({"text":properties["text"],"token_index":properties["token_index"],"turn_state_version":properties["turn_state_version"]})
                 } else {
@@ -139,33 +129,16 @@ impl BusSubscription {
                     occurred_at: text(properties, "occurredAt")?.into(),
                 }));
             }
-            let raw_id = message
-                .id
-                .as_deref()
-                .and_then(|id| std::str::from_utf8(id).ok())
-                .ok_or(ClientError::Protocol("durable event has no SSE id"))?;
-            if envelope["id"].as_str() != Some(raw_id) {
-                return Err(ClientError::Protocol("event bus SSE id mismatch"));
-            }
-            let (epoch, sequence) = parse_event_cursor(raw_id)
-                .ok_or(ClientError::Protocol("invalid event bus cursor"))?;
-            if epoch != self.epoch {
-                return Err(ClientError::EventStateResetRequired);
-            }
-            if sequence <= self.sequence {
-                continue;
-            }
-            self.sequence = sequence;
-            let source = integer(&envelope, "sourceSequence")?;
-            if source <= self.source_high {
-                continue;
-            }
-            self.source_high = source;
+            // 事实通告：按业务序号幂等去重——快照基准之上单调推进，重叠部分跳过。
             if properties.get("sessionSequence").is_none() {
                 continue;
             }
             let sequence = i64::try_from(integer(properties, "sessionSequence")?)
                 .map_err(|_| ClientError::Protocol("invalid business sequence"))?;
+            if sequence <= self.business_sequence {
+                continue;
+            }
+            self.business_sequence = sequence;
             let cursor = EventCursor::new(self.session.clone(), sequence)
                 .map_err(|_| ClientError::Protocol("invalid business cursor"))?;
             let event_version = u32::try_from(integer(properties, "eventVersion")?)

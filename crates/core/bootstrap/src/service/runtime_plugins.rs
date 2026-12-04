@@ -21,7 +21,8 @@ use codeagent_plugin_agent_runtime::v1::application::{AppPlugin, AppService};
 use codeagent_plugin_agent_runtime::v1::recovery::{RecoveryPlugin, RecoveryService};
 use codeagent_plugin_command_management::{CommandConfig, CommandPlugin};
 use codeagent_plugin_configuration_and_feature_flags::{
-    ProfilePlugin, ProfileService, PublishedProfile,
+    FeatureFlagsPlugin, ProfilePlugin, ProfileService, PublishedProfile,
+    feature_flags::config_from_process,
 };
 use codeagent_plugin_extension_management::{
     HostCompatibility, PluginManagerPlugin, PluginManagerService,
@@ -35,6 +36,7 @@ use codeagent_plugin_session_management::storage::{
 };
 use codeagent_plugin_skill_management::{SkillConfig, SkillPlugin};
 use codeagent_plugin_slash_command::SlashCommandPlugin;
+use configuration_and_feature_flags_contracts::services::feature_flags::FeatureFlagSdk;
 use cordis_rs::Service;
 use core_contracts::PluginId;
 use skill_command_contracts::{
@@ -51,6 +53,7 @@ pub(super) async fn mount(
     profile: Option<PublishedProfile>,
     data_dir: &Path,
     deletion_fence: SessionDeletionFence,
+    feature_flags: super::FeatureFlagStartup,
 ) -> io::Result<()> {
     if let Some(profile) = profile {
         let snapshot = profile.current();
@@ -60,6 +63,12 @@ pub(super) async fn mount(
         state.file_system = Some(file_system::mount(runtime, &snapshot.profile).await?);
     }
     state.storage_service = Some(storage::mount(runtime).await?);
+    let mut config = config_from_process(crate::PRODUCT_VERSION);
+    config.provider = feature_flags.provider;
+    config.refresh_interval = feature_flags.refresh_interval.or(config.refresh_interval);
+    runtime
+        .mount_service::<_, FeatureFlagSdk>(FeatureFlagsPlugin, config)
+        .await?;
     let storage = runtime
         .service::<codeagent_plugin_session_management::storage::SqliteStore>()
         .map_err(io::Error::other)?;
@@ -150,6 +159,34 @@ pub(super) async fn mount(
             .mount_service::<_, MemoryService>(SqliteMemoryPlugin, ())
             .await?,
     );
+    mount_permissions(runtime, state).await
+}
+
+/// 加载权限插件和审批插件：SDK 的权限接口、工具执行前的权限判断和"始终允许"都由它们提供。
+/// 权限插件先加载，审批插件启动时会使用它发布的服务。
+async fn mount_permissions(
+    runtime: &mut BuiltinRuntime,
+    state: &mut ServerState,
+) -> io::Result<()> {
+    use codeagent_plugin_permission::contracts::services::permission::SessionPermissionModeService;
+    use codeagent_plugin_permission::contracts::services::permission_rules::EditPermissionRulesService;
+    use codeagent_plugin_permission_approval::contracts::services::permission_approval::PermissionApprovalService;
+
+    runtime
+        .mount_service::<_, SessionPermissionModeService>(
+            codeagent_plugin_permission::PermissionEvaluatePlugin,
+            codeagent_plugin_permission::PermissionConfig::default(),
+        )
+        .await?;
+    // 规则编辑服务只在配置模块可读写时提供；没有它时，规则接口和"始终允许"写入规则不可用。
+    let rules = runtime.service::<EditPermissionRulesService>().ok();
+    let approval = runtime
+        .mount_service::<_, PermissionApprovalService>(
+            codeagent_plugin_permission_approval::PermissionApprovalPlugin,
+            codeagent_plugin_permission_approval::ApprovalConfig::default(),
+        )
+        .await?;
+    state.bind_permission_services(approval, rules);
     Ok(())
 }
 
@@ -223,6 +260,7 @@ pub(super) async fn retire(runtime: &mut BuiltinRuntime) -> io::Result<()> {
         SessionDeletionService::NAME,
         SessionCreateService::NAME,
         SessionArtifactService::NAME,
+        FeatureFlagSdk::NAME,
         ProfileService::NAME,
         RecoveryService::NAME,
         AppService::NAME,

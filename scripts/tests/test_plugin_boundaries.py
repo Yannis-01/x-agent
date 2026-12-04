@@ -413,7 +413,7 @@ class PluginBoundaries(unittest.TestCase):
         root = self.fixture('service = { path="../service" }', owner="crates/core/wire/core-wire")
         self.assertTrue(any("wire DTOs" in problem for problem in CHECKER.check_boundaries(root)))
 
-    def test_cordis_git_dependency_is_the_only_source_outside_the_workspace(self):
+    def test_cordis_git_dependency_uses_the_framework_repository(self):
         root = self.fixture('cordis-rs = { workspace=true }', owner="crates/core/contracts/consumer")
         self.sibling(root)
         git = '{ git="ssh://git@atomgit.com/rit-cac/CodeAgent-Cordis.git", tag="v0.3.0" }'
@@ -435,6 +435,47 @@ class PluginBoundaries(unittest.TestCase):
             output.write('\n[workspace.dependencies]\ncordis-rs = { git="ssh://git@atomgit.com/rit-cac/CodeAgent-Cordis.git", tag="v0.3.0" }\n')
         self.assertTrue(any("clients must use" in problem for problem in CHECKER.check_boundaries(root)))
 
+    def test_flaghub_sdk_is_forbidden_in_all_member_dependency_kinds(self):
+        for section, dependency in (
+            ("dependencies", 'codeagent-flaghub-sdk = "0.1.4"'),
+            ("build-dependencies", 'flags = { package="codeagent-flaghub-sdk", version="0.1.4" }'),
+            ("dev-dependencies", 'flags = { package="codeagent-flaghub-sdk", version="0.1.4" }'),
+            ("target.'cfg(windows)'.dev-dependencies",
+             'flags = { git="https://gitcode.com/rit-cac/CodeAgent-Flaghub-SDK.git", tag="v0.1.4" }'),
+        ):
+            with self.subTest(section=section):
+                problems = CHECKER.check_boundaries(self.fixture(dependency, section))
+                self.assertTrue(any("must not depend on FlagHubSDK" in problem for problem in problems), problems)
+
+    def test_flaghub_sdk_is_forbidden_in_shared_declarations_and_patches(self):
+        for declaration, expected in (
+            ('[workspace.dependencies]\nflags = { package="codeagent-flaghub-sdk", version="0.1.4" }',
+             "must not declare FlagHubSDK"),
+            ('[patch.crates-io]\nflags = { package="codeagent-flaghub-sdk", git="https://example.com/flags" }',
+             "must not patch or replace FlagHubSDK"),
+        ):
+            with self.subTest(declaration=declaration):
+                root = self.fixture("")
+                with (root / "Cargo.toml").open("a", encoding="utf-8") as manifest:
+                    manifest.write(f"\n{declaration}\n")
+                problems = CHECKER.check_boundaries(root)
+                self.assertTrue(any(expected in problem for problem in problems), problems)
+
+    def test_flaghub_sdk_is_forbidden_in_resolved_dependencies(self):
+        for name, source in (
+            ("codeagent-flaghub-sdk", "registry+https://example.com/index"),
+            ("flags", "git+ssh://git@gitcode.com/rit-cac/CodeAgent-Flaghub-SDK.git?tag=v0.1.4#abcdef"),
+        ):
+            with self.subTest(name=name, source=source):
+                root = self.fixture("")
+                (root / "Cargo.lock").write_text(
+                    f'version = 4\n[[package]]\nname = "{name}"\nversion = "0.1.4"\nsource = "{source}"\n',
+                    encoding="utf-8",
+                )
+                problems = CHECKER.check_boundaries(root)
+                self.assertTrue(any("Cargo.lock: Core workspace must not resolve FlagHubSDK" in problem
+                                    for problem in problems), problems)
+
     def test_contracts_require_tagged_dependencies_from_the_official_repositories(self):
         root = self.fixture('core-contracts = { workspace=true }', owner="clients/example")
         manifest = root / "Cargo.toml"
@@ -447,6 +488,7 @@ class PluginBoundaries(unittest.TestCase):
             (ssh, "", "must pin a release tag"),
             (https, ', branch="master"', "must pin a release tag"),
             (https, ', rev="56cd2e76e"', "must pin a release tag"),
+            (https, ', tag="v0.1.1", package="unrelated"', "must come from"),
             ("https://gitcode.com/other/CodeAgentContracts.git", ', tag="v0.1.1"', "must come from"),
             ("https://gitcode.com.example/rit-cac/CodeAgentContracts.git", ', tag="v0.1.1"', "must come from"),
         ):
@@ -590,6 +632,63 @@ class PluginBoundaries(unittest.TestCase):
         (source / "facade.rs").write_text('pub use crate::prelude::Adapter as Lifecycle;', encoding="utf-8")
         (source / "business.rs").write_text('use crate::facade::Lifecycle; impl Lifecycle for Business {}', encoding="utf-8")
         self.assertTrue(any("business.rs" in item for item in CHECKER.check_boundaries(root)))
+
+    def test_bootstrap_cannot_own_model_runtime_implementation(self):
+        owner = "crates/core/bootstrap"
+        root = self.fixture('', owner=owner)
+        sources = root / owner / "src"
+        (sources / "model.rs").write_text(
+            'use model_access_contracts::inference::{LlmRuntimeApi, PreparedCall}; '
+            'impl LlmRuntimeApi for Runtime {} fn prepare() { let _ = PreparedCall::new; }',
+            encoding="utf-8",
+        )
+        self.assertEqual(CHECKER.check_boundaries(root), [
+            f"{owner}/src/model.rs: bootstrap must not construct PreparedCall; cac-llm owns model runtime implementation",
+            f"{owner}/src/model.rs: bootstrap must not implement LlmRuntimeApi; cac-llm owns model runtime implementation",
+        ])
+
+    def test_bootstrap_model_runtime_gate_resolves_renamed_imports(self):
+        owner = "crates/core/bootstrap"
+        root = self.fixture(
+            'models = { package="model-access-contracts", '
+            'git="ssh://git@atomgit.com/rit-cac/CodeAgentContracts.git", tag="v1" }',
+            owner=owner,
+        )
+        sources = root / owner / "src"
+        (sources / "prelude.rs").write_text(
+            'pub(crate) use models::inference as inference_api;', encoding="utf-8"
+        )
+        (sources / "other.rs").write_text(
+            'use crate::prelude::inference_api::{LlmRuntimeApi as Api, PreparedCall as Call}; '
+            "type Bound = Call; impl<'a> Api for Runtime<'a> {} fn prepare() { let _ = <Bound>::new; }",
+            encoding="utf-8",
+        )
+        self.assertEqual(CHECKER.check_boundaries(root), [
+            f"{owner}/src/other.rs: bootstrap must not construct PreparedCall; cac-llm owns model runtime implementation",
+            f"{owner}/src/other.rs: bootstrap must not implement LlmRuntimeApi; cac-llm owns model runtime implementation",
+        ])
+
+    def test_bootstrap_can_consume_model_runtime_and_use_test_mocks(self):
+        owner = "crates/core/bootstrap"
+        root = self.fixture('', owner=owner)
+        bootstrap = root / owner
+        (bootstrap / "src/lib.rs").write_text(
+            'mod consumer { use model_access_contracts::inference::{LlmRuntimeApi, PreparedCall}; '
+            'fn run(runtime: &dyn LlmRuntimeApi) { let _ = runtime.prepare_call(None, None); } '
+            'fn consume(prepared: PreparedCall) { let _ = prepared; let _ = other :: PreparedCall :: new; } } '
+            'mod unrelated { trait LlmRuntimeApi {} impl LlmRuntimeApi for Other {} '
+            'fn constructor() { let _ = other::PreparedCall::new; } } '
+            '// model_access_contracts::inference::PreparedCall::new\n',
+            encoding="utf-8",
+        )
+        tests = bootstrap / "tests"
+        tests.mkdir()
+        (tests / "mock.rs").write_text(
+            'impl model_access_contracts::inference::LlmRuntimeApi for Mock {} '
+            'fn prepare() { let _ = model_access_contracts::inference::PreparedCall::new; }',
+            encoding="utf-8",
+        )
+        self.assertEqual(CHECKER.check_boundaries(root), [])
 
     def test_wire_rejects_a_local_serde_patch(self):
         root = self.fixture('serde="1"', owner="crates/core/wire/core-wire")

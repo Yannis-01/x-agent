@@ -1,0 +1,331 @@
+//! 共用 HTTP/SSE 出站传输。路由限定请求的目标、凭据和单次发送。
+
+use crate::https::{GatewayRequestOptions, invalid_gateway_url};
+use bytes::Bytes;
+use core_contracts::{CallContext, ErrorCategory, ModelFailure, ModelFailureDetail};
+use futures_util::{StreamExt, stream};
+use http::{HeaderMap, HeaderValue, Method, Request, Uri, header};
+use http_body_util::{Full, Limited};
+use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
+use hyper_util::{
+    client::legacy::{Client, connect::HttpConnector},
+    rt::TokioExecutor,
+};
+use model_access_contracts::inference::{
+    AttemptFailure, CancellationToken, EncodedRequest, Frame, FrameStream, HttpMethod,
+    RawUpstreamError, RetryAdvice, SendFailure, TimerSet, Transport, TransportFuture,
+};
+use model_inference_support::{
+    MAX_REQUEST_BYTES, protocol_failure,
+    sse::{SseTimers, body_frames, checked_body, read_bytes, within_call},
+};
+use std::{
+    io,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant, SystemTime},
+};
+
+pub(crate) const JSON: &str = "application/json";
+pub(crate) const EVENT_STREAM: &str = "text/event-stream";
+pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(1800);
+const ERROR_BODY_TIMEOUT: Duration = Duration::from_millis(100);
+const MAX_ERROR_BYTES: usize = 8 * 1024;
+pub const HTTPS_MODEL_REQUEST_TARGET: &str = "codeagent_https_model";
+
+pub(crate) type HttpsClient = Client<HttpsConnector<HttpConnector>, Full<Bytes>>;
+
+pub(crate) fn https_client() -> io::Result<HttpsClient> {
+    let mut tcp = HttpConnector::new();
+    tcp.enforce_http(false);
+    tcp.set_connect_timeout(Some(CONNECT_TIMEOUT));
+    let connector = HttpsConnectorBuilder::new()
+        .with_native_roots()
+        .map_err(|_| io::Error::other("could not load TLS root certificates"))?
+        .https_only()
+        .enable_http1()
+        .wrap_connector(tcp);
+    Ok(Client::builder(TokioExecutor::new())
+        .retry_canceled_requests(false)
+        .build(connector))
+}
+
+pub(crate) fn connection_failure(error: &(dyn std::error::Error + 'static)) -> ModelFailure {
+    let mut cause = Some(error);
+    while let Some(error) = cause {
+        if error
+            .downcast_ref::<io::Error>()
+            .is_some_and(|error| error.kind() == io::ErrorKind::TimedOut)
+        {
+            return ErrorCategory::Timeout.into();
+        }
+        cause = error.source();
+    }
+    ModelFailure::from_detail(ModelFailureDetail::Network)
+}
+
+pub(crate) fn retry_after(headers: &HeaderMap, now: SystemTime) -> Option<Duration> {
+    let mut values = headers.get_all(header::RETRY_AFTER).iter();
+    let value = values.next()?.to_str().ok()?.trim();
+    if values.next().is_some() {
+        return None;
+    }
+    if !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return value.parse().ok().map(Duration::from_secs);
+    }
+    httpdate::parse_http_date(value)
+        .ok()
+        .map(|time| time.duration_since(now).unwrap_or_default())
+}
+
+pub(crate) fn gateway_endpoint(base: &Uri, suffix: &str) -> io::Result<Uri> {
+    let path = format!("{}{suffix}", base.path().trim_end_matches('/'));
+    let mut parts = base.clone().into_parts();
+    parts.path_and_query = Some(path.parse().map_err(|_| invalid_gateway_url())?);
+    Uri::from_parts(parts).map_err(|_| invalid_gateway_url())
+}
+
+pub(crate) struct HttpTransport {
+    pub(crate) client: HttpsClient,
+    pub(crate) base: Option<Uri>,
+    pub(crate) endpoint: Uri,
+    pub(crate) bearer: HeaderValue,
+    pub(crate) request_options: Arc<GatewayRequestOptions>,
+    pub(crate) context: CallContext,
+    pub(crate) model: String,
+    pub(crate) active: Arc<dyn Fn() -> bool + Send + Sync>,
+    pub(crate) require_current_route: bool,
+    pub(crate) has_model_content: fn(&Frame) -> bool,
+    pub(crate) sent: AtomicBool,
+}
+
+impl Transport for HttpTransport {
+    fn send<'a>(
+        &'a self,
+        encoded: EncodedRequest,
+        timers: &'a TimerSet,
+        signal: &'a CancellationToken,
+    ) -> TransportFuture<'a> {
+        Box::pin(async move {
+            if signal.is_cancelled() || self.context.is_cancelled() {
+                return Err(local_failure(ErrorCategory::Cancelled));
+            }
+            if Instant::now() >= self.context.deadline {
+                return Err(local_failure(ErrorCategory::Timeout));
+            }
+            if !(self.active)()
+                || (self.require_current_route && !self.context.model_route_still_current())
+                || self.sent.swap(true, Ordering::AcqRel)
+            {
+                return Err(local_failure(ErrorCategory::Unavailable));
+            }
+            let streaming = encoded.streaming;
+            let request = model_request(
+                self.base.as_ref(),
+                &self.endpoint,
+                &self.bearer,
+                &self.request_options,
+                encoded,
+            )
+            .map_err(local_failure)?;
+            let sse_timers = SseTimers::from_durations(timers.first_token, timers.stream_idle);
+            let mut context = self.context.clone();
+            if let Some(deadline) = Instant::now().checked_add(timers.end_to_end) {
+                context.deadline = context.deadline.min(deadline);
+            }
+            let response = within_call(&context, async {
+                tokio::time::timeout_at(sse_timers.first_content, self.client.request(request))
+                    .await
+                    .map_err(|_| ErrorCategory::Timeout)?
+                    .map_err(|error| connection_failure(&error))
+            })
+            .await
+            .map_err(|failure| {
+                SendFailure::Normalized(AttemptFailure {
+                    terminal: failure.into(),
+                    advice: RetryAdvice::default(),
+                })
+            })?;
+            let status = response.status().as_u16();
+            tracing::info!(
+                target: HTTPS_MODEL_REQUEST_TARGET,
+                turn_id = context.turn_id.as_ref().map(core_contracts::TurnId::as_str),
+                model = %self.model,
+                endpoint_host = self.endpoint.host(),
+                status,
+                streaming,
+                "HTTPS model request returned headers"
+            );
+            if !response.status().is_success() {
+                if let Some(wait) = retry_after(response.headers(), SystemTime::now()) {
+                    context.report_model_retry_after(wait);
+                }
+                let headers = response
+                    .headers()
+                    .iter()
+                    .filter(|(name, _)| {
+                        matches!(name.as_str(), "request-id" | "x-request-id" | "retry-after")
+                            || name.as_str().starts_with("x-ratelimit-")
+                    })
+                    .filter_map(|(name, value)| {
+                        Some((name.as_str().to_owned(), value.to_str().ok()?.to_owned()))
+                    })
+                    .collect();
+                let body = within_call(&context, async {
+                    Ok::<_, ErrorCategory>(
+                        tokio::time::timeout(
+                            ERROR_BODY_TIMEOUT,
+                            read_bytes(Limited::new(response.into_body(), MAX_ERROR_BYTES)),
+                        )
+                        .await
+                        .ok()
+                        .and_then(Result::ok),
+                    )
+                })
+                .await
+                .map_err(local_failure)?;
+                return Err(SendFailure::Raw(RawUpstreamError {
+                    status_code: Some(status),
+                    headers,
+                    body: body.map(|body| body.to_vec()),
+                    ..RawUpstreamError::default()
+                }));
+            }
+            let body = checked_body(response, if streaming { EVENT_STREAM } else { JSON })
+                .map_err(|category| local_response_failure(category, status))?;
+            let frames = if streaming {
+                Box::pin(
+                    body_frames(body, context, sse_timers, self.has_model_content)
+                        .map(move |frame| frame.map_err(|error| raw_stream_failure(error, status))),
+                ) as _
+            } else {
+                Box::pin(stream::once(async move {
+                    within_call(&context, read_bytes(body))
+                        .await
+                        .map(|data| Frame {
+                            event: None,
+                            data: data.to_vec(),
+                        })
+                        .map_err(|category| {
+                            let failure = match category {
+                                ErrorCategory::Unavailable => {
+                                    ModelFailure::from_detail(ModelFailureDetail::Truncated)
+                                }
+                                category => category.into(),
+                            };
+                            raw_stream_failure(failure, status)
+                        })
+                })) as _
+            };
+            Ok(FrameStream {
+                status_code: Some(status),
+                frames,
+            })
+        })
+    }
+}
+
+pub(crate) fn raw_stream_failure(failure: ModelFailure, status: u16) -> RawUpstreamError {
+    RawUpstreamError {
+        status_code: Some(status),
+        transport_error: Some(failure.public_code().to_owned()),
+        ..RawUpstreamError::default()
+    }
+}
+
+fn local_response_failure(category: ErrorCategory, status: u16) -> SendFailure {
+    SendFailure::Normalized(AttemptFailure {
+        terminal: protocol_failure(category)
+            .with_upstream_status(status)
+            .into(),
+        advice: RetryAdvice::default(),
+    })
+}
+
+fn local_failure(category: ErrorCategory) -> SendFailure {
+    SendFailure::Normalized(AttemptFailure {
+        terminal: category.into(),
+        advice: RetryAdvice::default(),
+    })
+}
+
+pub(crate) fn model_request(
+    base: Option<&Uri>,
+    endpoint: &Uri,
+    bearer: &HeaderValue,
+    options: &GatewayRequestOptions,
+    encoded: EncodedRequest,
+) -> Result<Request<Full<Bytes>>, ErrorCategory> {
+    let path = encoded.endpoint.path.trim_start_matches('/');
+    if path.is_empty()
+        || !path.split('/').all(|segment| {
+            !segment.is_empty()
+                && !matches!(segment, "." | "..")
+                && segment
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'_' | b'~'))
+        })
+    {
+        return Err(ErrorCategory::Validation);
+    }
+    if encoded.body.len() > MAX_REQUEST_BYTES {
+        return Err(ErrorCategory::ResourceExhausted);
+    }
+    let mut suffix = format!("/{path}");
+    if let Some(query) = &encoded.endpoint.query {
+        if query.contains('#') {
+            return Err(ErrorCategory::Validation);
+        }
+        suffix.push('?');
+        suffix.push_str(query);
+    }
+    let uri = match base {
+        Some(base) => gateway_endpoint(base, &suffix).map_err(|_| ErrorCategory::Validation)?,
+        None => endpoint.clone(),
+    };
+    let method = match encoded.method {
+        HttpMethod::Post => Method::POST,
+        HttpMethod::Get => Method::GET,
+        HttpMethod::Delete => Method::DELETE,
+        _ => return Err(ErrorCategory::Validation),
+    };
+    let mut request = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header(header::AUTHORIZATION, bearer.clone())
+        .header(
+            header::ACCEPT,
+            if encoded.streaming {
+                EVENT_STREAM
+            } else {
+                JSON
+            },
+        );
+    for (name, value) in &encoded.headers {
+        let name: http::HeaderName = name.parse().map_err(|_| ErrorCategory::Validation)?;
+        if matches!(
+            name.as_str(),
+            "authorization"
+                | "proxy-authorization"
+                | "host"
+                | "cookie"
+                | "connection"
+                | "proxy-connection"
+                | "content-length"
+                | "te"
+                | "trailer"
+                | "transfer-encoding"
+                | "upgrade"
+                | "accept"
+        ) {
+            return Err(ErrorCategory::Validation);
+        }
+        request = request.header(name, value);
+    }
+    let request = request
+        .body(Full::new(encoded.body.into()))
+        .map_err(|_| ErrorCategory::Validation)?;
+    options.apply_headers(request)
+}
