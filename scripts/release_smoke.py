@@ -3,6 +3,7 @@
 import json
 import os
 import shutil
+import signal
 import subprocess
 import tempfile
 from pathlib import Path
@@ -21,6 +22,35 @@ def smoke_command(executable, *arguments, cwd=None, env=None):
     if result.returncode:
         raise ReleaseError(f"native release smoke failed for {executable.name} {arguments[0]}: {result.stderr.strip()}")
     return result.stdout
+
+
+def tui_forwarding_probe(command, *, cwd, env, timeout=30):
+    with (
+        tempfile.TemporaryFile(mode="w+", encoding="utf-8") as stderr,
+        subprocess.Popen(command, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=stderr, start_new_session=(os.name == "posix")) as process,
+    ):
+        try:
+            status = process.wait(timeout=timeout)
+        except subprocess.TimeoutExpired as error:
+            try:
+                if os.name == "nt":
+                    if process.poll() is None:
+                        taskkill = Path(os.environ["SystemRoot"]) / "System32/taskkill.exe"
+                        subprocess.run([taskkill, "/PID", str(process.pid), "/T", "/F"],
+                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10, check=True)
+                else:
+                    try:
+                        os.killpg(process.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                process.wait()
+            raise ReleaseError("packaged codeagent timed out while forwarding the session argument") from error
+        stderr.seek(0)
+        return status, stderr.read()
 
 
 def native_smoke(snapshot, manifest, plugin_package=None):
@@ -81,10 +111,9 @@ def smoke_tui(snapshot, manifest):
         if not smoke_command(root / tui, "--version", cwd=root, env=environment).startswith("codeagent-tui "):
             raise ReleaseError("invalid version from the packaged TUI")
         # --sessions predates the session aliases and is parsed before terminal setup.
-        result = subprocess.run([root / entry, "--sessions"], cwd=root, env=environment,
-                                capture_output=True, encoding="utf-8", timeout=30)
-        if result.returncode != 2 or not any(
-            f"codeagent-tui: launch argument 1: {flag} requires a value" in result.stderr
+        status, diagnostic = tui_forwarding_probe([root / entry, "--sessions"], cwd=root, env=environment)
+        if status != 2 or not any(
+            f"codeagent-tui: launch argument 1: {flag} requires a value" in diagnostic
             for flag in ("--sessions", "--session-id")
         ):
             raise ReleaseError("packaged codeagent did not forward the session argument to its installed TUI")

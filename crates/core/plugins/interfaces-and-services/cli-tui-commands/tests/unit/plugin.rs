@@ -81,6 +81,34 @@ fn extensionless_path_checks_the_exe_windows_will_launch() {
     assert_rejected(&launcher, Some(&path));
 }
 
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_child_can_finish_cleanup_during_the_shutdown_grace() {
+    use std::time::Duration;
+
+    const MARKER_ENV: &str = "CODEAGENT_TEST_TUI_CLEANUP_MARKER";
+    if let Some(marker) = env::var_os(MARKER_ENV) {
+        std::thread::sleep(Duration::from_millis(100));
+        fs::write(marker, "restored").unwrap();
+        return;
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let marker = directory.path().join("restored");
+    let mut child = tokio::process::Command::new(env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "plugin::tests::windows_child_can_finish_cleanup_during_the_shutdown_grace",
+        ])
+        .env(MARKER_ENV, &marker)
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    super::stop_child(&mut child).await.unwrap();
+    assert!(child.wait().await.unwrap().success());
+    assert_eq!(fs::read_to_string(marker).unwrap(), "restored");
+}
+
 fn assert_rejected(launcher: &Path, configured: Option<&Path>) {
     let configured = configured.map(|path| path.as_os_str().to_os_string());
     let error = tui_executable(launcher, configured).unwrap_err();

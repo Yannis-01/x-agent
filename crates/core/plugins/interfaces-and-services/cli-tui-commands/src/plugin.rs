@@ -125,28 +125,28 @@ impl CommandGroupBackend for TuiCommand {
 
 async fn stop_child(child: &mut Child) -> io::Result<()> {
     #[cfg(unix)]
-    {
-        use rustix::{
-            io::Errno,
-            process::{Pid, Signal, kill_process},
-        };
-        use std::time::Duration;
+    request_child_stop(child);
 
-        const TERMINAL_RESTORE_GRACE: Duration = Duration::from_secs(2);
-        if let Some(pid) = child
-            .id()
-            .and_then(|id| i32::try_from(id).ok())
-            .and_then(Pid::from_raw)
-        {
-            // Give the TUI a chance to restore the inherited terminal before escalating.
-            if matches!(kill_process(pid, Signal::TERM), Ok(()) | Err(Errno::SRCH))
-                && let Ok(status) = tokio::time::timeout(TERMINAL_RESTORE_GRACE, child.wait()).await
-            {
-                return status.map(|_| ());
-            }
-        }
+    // Windows delivers Ctrl+C to the attached console processes, including the TUI.
+    // Give the child time to restore the inherited terminal before escalating.
+    const TERMINAL_RESTORE_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+    if let Ok(status) = tokio::time::timeout(TERMINAL_RESTORE_GRACE, child.wait()).await {
+        return status.map(|_| ());
     }
     child.kill().await
+}
+
+#[cfg(unix)]
+fn request_child_stop(child: &Child) {
+    use rustix::process::{Pid, Signal, kill_process};
+
+    if let Some(pid) = child
+        .id()
+        .and_then(|id| i32::try_from(id).ok())
+        .and_then(Pid::from_raw)
+    {
+        let _ = kill_process(pid, Signal::TERM);
+    }
 }
 
 fn tui_executable(current: &Path, configured: Option<OsString>) -> io::Result<PathBuf> {

@@ -1,7 +1,9 @@
 import os
 import shutil
+import socket
 import sys
 import tempfile
+import time
 import unittest
 import zipfile
 from datetime import datetime
@@ -17,7 +19,7 @@ from release_assets import (  # noqa: E402
     write_tar_zst,
 )
 from release import arguments as release_arguments  # noqa: E402
-from release_smoke import smoke_tui  # noqa: E402
+from release_smoke import smoke_tui, tui_forwarding_probe  # noqa: E402
 
 # RFC 8032 已公开的向量，不用于发行。夹具只写临时目录。
 SEED = bytes.fromhex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
@@ -167,23 +169,52 @@ class ReleaseAssets(unittest.TestCase):
                 responses = [
                     CompletedProcess([], 0, stdout="0.1.0 (CodeAgent)\n"),
                     CompletedProcess([], 0, stdout="codeagent-tui 0.1.0\n"),
-                    CompletedProcess([], 2, stderr=f"codeagent-tui: launch argument 1: {option} requires a value\n"),
                     CompletedProcess([], 1, stderr=f"codeagent-tui: launch argument 1: {alias_diagnostic}\n"),
                 ]
                 with (
                     self.subTest(option=option, alias_supported=alias_supported),
                     patch("release_smoke.subprocess.run", side_effect=responses) as run,
+                    patch("release_smoke.tui_forwarding_probe",
+                          return_value=(2, f"codeagent-tui: launch argument 1: {option} requires a value\n")) as probe,
                 ):
                     if alias_supported:
                         smoke_tui(archive, manifest)
                     else:
                         with self.assertRaisesRegex(ReleaseError, "does not support the --session-id launch option"):
                             smoke_tui(archive, manifest)
-                    forwarding_call, alias_call = run.call_args_list[2:]
-                    launcher, session_flag = forwarding_call.args[0]
-                    tui, alias_flag = alias_call.args[0]
+                    launcher, session_flag = probe.call_args.args[0]
+                    tui, alias_flag = run.call_args.args[0]
                     self.assertEqual((launcher.name, session_flag), ("codeagent.exe", "--sessions"))
                     self.assertEqual((tui.name, alias_flag), ("codeagent-tui.exe", "--session-id"))
+
+    def test_tui_forwarding_timeout_stops_the_launched_client(self):
+        client_source = """
+import pathlib, socket, sys, time
+with socket.socket() as listener:
+    listener.bind(("127.0.0.1", 0))
+    listener.listen()
+    pathlib.Path(sys.argv[1]).write_text(str(listener.getsockname()[1]), encoding="ascii")
+    time.sleep(20)
+"""
+        launcher_source = """
+import subprocess, sys, time
+subprocess.Popen([sys.executable, "-c", sys.argv[1], sys.argv[2]])
+time.sleep(20)
+"""
+        with tempfile.TemporaryDirectory() as temporary:
+            ready = Path(temporary) / "port"
+            with self.assertRaisesRegex(ReleaseError, "timed out while forwarding"):
+                tui_forwarding_probe([sys.executable, "-c", launcher_source, client_source, ready],
+                                     cwd=temporary, env=os.environ, timeout=3)
+            port = int(ready.read_text(encoding="ascii"))
+            deadline = time.monotonic() + 1
+            while time.monotonic() < deadline:
+                with socket.socket() as probe:
+                    probe.settimeout(0.1)
+                    if probe.connect_ex(("127.0.0.1", port)) != 0:
+                        return
+                time.sleep(0.02)
+            self.fail("the probe's child was still listening after timeout cleanup")
 
     def test_deterministic_bundle_requires_an_independent_public_key_and_valid_signature(self):
         with tempfile.TemporaryDirectory() as temporary:
