@@ -1,6 +1,10 @@
 //! Process-level coverage of the product command line.
 
-use std::process::{Command, Output};
+use std::{
+    env, fs,
+    path::Path,
+    process::{Command, Output},
+};
 
 fn invoke(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_codeagent-core"))
@@ -181,22 +185,50 @@ fn sdv_product_cli_process() {
 }
 
 #[test]
-fn sdv_codeagent_dispatches_the_tui_launcher_only_without_arguments() {
+fn sdv_codeagent_forwards_interactive_argv_and_keeps_management_priority() {
     let config = tempfile::tempdir().unwrap();
+    let executable = config
+        .path()
+        .join(format!("tui-argv{}", env::consts::EXE_SUFFIX));
+    let compile = Command::new(env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tui_argv.rs"))
+        .args(["--edition", "2024", "-o"])
+        .arg(&executable)
+        .output()
+        .unwrap();
+    assert!(
+        compile.status.success(),
+        "{}",
+        String::from_utf8_lossy(&compile.stderr)
+    );
+    let argv = config.path().join("argv.bin");
     let invoke_product = |args: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_codeagent"))
             .args(args)
             .env("CODEAGENT3_CONFIG_DIR", config.path())
-            .env(
-                "CODEAGENT_TUI_EXECUTABLE",
-                config.path().join("missing-tui"),
-            )
+            .env("CODEAGENT_TUI_EXECUTABLE", &executable)
+            .env("CODEAGENT_TEST_TUI_ARGV", &argv)
             .output()
             .unwrap()
     };
-    let output = invoke_product(&[]);
-    assert_eq!(output.status.code(), Some(2));
-    assert!(String::from_utf8_lossy(&output.stderr).contains("could not start codeagent-tui"));
+    for args in [
+        &[][..],
+        &["hello, \"中文\" world"][..],
+        &["--continue"][..],
+        &["--session-id", "example"][..],
+        &["--", "--version"][..],
+    ] {
+        let output = invoke_product(args);
+        assert!(
+            output.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(output.stderr.is_empty(), "{args:?}");
+        let expected: Vec<_> = args.iter().flat_map(|arg| arg.bytes().chain([0])).collect();
+        assert_eq!(fs::read(&argv).unwrap(), expected, "{args:?}");
+        fs::remove_file(&argv).unwrap();
+    }
 
     let output = invoke_product(&["--output-format=json"]);
     assert_eq!(output.status.code(), Some(1));
@@ -208,13 +240,16 @@ fn sdv_codeagent_dispatches_the_tui_launcher_only_without_arguments() {
         &["--output-format", "json", "--version"][..],
         &["serve", "--help"][..],
         &["serve"][..],
+        &["serve", "--unknown"][..],
         &["plugins", "validate", "--help"][..],
+        &["plugins", "invalid"][..],
     ] {
         let core = invoke(args);
         let output = invoke_product(args);
         assert_eq!(output.status, core.status, "{args:?}");
         assert_eq!(output.stdout, core.stdout, "{args:?}");
         assert_eq!(output.stderr, core.stderr, "{args:?}");
+        assert!(!argv.exists(), "{args:?} unexpectedly launched the TUI");
     }
 }
 

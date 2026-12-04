@@ -26,7 +26,7 @@ mod tests;
 /// Identity of the default terminal command.
 pub const COMMAND_ID: &str = "tui";
 
-/// Registers the command that opens the terminal client for a bare invocation.
+/// Registers the fallback that opens the terminal client.
 pub struct TuiCommandGroupPlugin;
 
 impl Plugin for TuiCommandGroupPlugin {
@@ -58,7 +58,7 @@ impl Plugin for TuiCommandGroupPlugin {
         let scope = ctx
             .new_resource_group("tui-command")
             .map_err(io::Error::other)?;
-        let command = CommandSpec::subcommand(COMMAND_ID, &[COMMAND_ID], "Open the terminal UI");
+        let command = CommandSpec::fallback(COMMAND_ID, "Open the terminal UI");
         ctx.get::<CommandRegistry>()
             .map_err(io::Error::other)?
             .call(|registry, _| registry.register_group(&scope, vec![command], realm))
@@ -72,14 +72,12 @@ struct TuiCommand(GenerationCancellation);
 impl CommandGroupBackend for TuiCommand {
     fn validate(&self, intent: &CommandIntent) -> Result<(), ArgumentError> {
         if intent.id != COMMAND_ID {
-            return Err(ArgumentError(
-                "run codeagent without arguments to open the TUI".into(),
-            ));
+            return Err(ArgumentError("invalid TUI command".into()));
         }
         Ok(())
     }
 
-    fn execute<'a>(&'a self, _: &'a Context, _: &'a CommandIntent) -> CommandFuture<'a> {
+    fn execute<'a>(&'a self, _: &'a Context, intent: &'a CommandIntent) -> CommandFuture<'a> {
         Box::pin(async move {
             let current = env::current_exe().map_err(|error| {
                 CommandError(format!("could not locate codeagent-tui: {error}"))
@@ -88,6 +86,7 @@ impl CommandGroupBackend for TuiCommand {
                 .map_err(|error| CommandError(format!("could not start codeagent-tui: {error}")))?;
             // Inherit the terminal streams so the child owns input and rendering.
             let mut child = Command::new(executable)
+                .args(intent.raw_args.iter())
                 .kill_on_drop(true)
                 .spawn()
                 .map_err(|error| CommandError(format!("could not start codeagent-tui: {error}")))?;

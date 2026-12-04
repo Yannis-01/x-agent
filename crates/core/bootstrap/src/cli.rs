@@ -1,10 +1,10 @@
 //! 单用户回环服务的命令行启动入口。
 
 pub use crate::service::FeatureFlagStartup;
-use codeagent_plugin_configuration_and_feature_flags::ProfileExt as _;
 use crate::service::{FeatureFlagStartupFactory, TrustedStartupPlugins};
 use codeagent_plugin_agent_runtime::v1::agent_loop::TextOperation;
 use codeagent_plugin_configuration_and_feature_flags::Profile;
+use codeagent_plugin_configuration_and_feature_flags::ProfileExt as _;
 use codeagent_plugin_model_custom::CustomModelConfig;
 use codeagent_plugin_model_providers::LoopbackModelProvider;
 use core_bootstrap::{
@@ -794,21 +794,17 @@ async fn run_service(
 }
 
 pub fn main() -> ExitCode {
-    run_main(env::args_os().skip(1), None, None)
+    run_main(env::args_os().skip(1), None, None, false)
 }
 
 /// Start Core, with top-level commands supplied by the configured CLI plugins.
 pub fn main_with_commands(version: &str) -> ExitCode {
-    run_main(env::args_os().skip(1), Some(version), None)
+    run_main(env::args_os().skip(1), Some(version), None, false)
 }
 
-/// Open the TUI on a bare invocation and dispatch explicit CLI arguments as usual.
+/// Dispatch product commands and pass other invocations to the TUI.
 pub fn main_with_tui(version: &str) -> ExitCode {
-    let mut args = env::args_os().skip(1).peekable();
-    if args.peek().is_none() {
-        return command_exit_code(crate::runtime::run(Box::pin(command_host::open_tui())));
-    }
-    run_main(args, Some(version), None)
+    run_main(env::args_os().skip(1), Some(version), None, true)
 }
 
 /// Start a product with a trusted feature-flag provider.
@@ -821,6 +817,7 @@ pub fn main_with_feature_flag_provider(
         env::args_os().skip(1),
         version,
         Some(Box::new(make_provider)),
+        false,
     )
 }
 
@@ -828,13 +825,14 @@ fn run_main(
     args: impl Iterator<Item = OsString>,
     version: Option<&str>,
     feature_flags: Option<FeatureFlagStartupFactory>,
+    with_tui: bool,
 ) -> ExitCode {
     let args: Vec<_> = args.collect();
     if let Some(code) = prepare_update_task(&args) {
         return ExitCode::from(code);
     }
-    if let Some(version) = command_version(&args, version) {
-        let result = crate::runtime::run(Box::pin(command_host::run(args, version)));
+    if let Some(version) = command_version(&args, version, with_tui) {
+        let result = crate::runtime::run(Box::pin(command_host::run(args, version, with_tui)));
         return command_exit_code(result);
     }
     let result = crate::runtime::run(run(args.into_iter(), feature_flags));
@@ -866,8 +864,8 @@ pub(crate) async fn dispatch(
     if let Some(code) = prepare_update_task(&args) {
         return Ok(code);
     }
-    if let Some(version) = command_version(&args, Some(version)) {
-        return command_host::run(args, version).await;
+    if let Some(version) = command_version(&args, Some(version), false) {
+        return command_host::run(args, version, false).await;
     }
     run(args.into_iter(), None).await.map(|()| 0)
 }
@@ -877,9 +875,15 @@ fn prepare_update_task(args: &[OsString]) -> Option<u8> {
     (first == "--prepare-update-task").then(|| product_releases::prepare_task(rest.iter().cloned()))
 }
 
-fn command_version<'a>(args: &[OsString], version: Option<&'a str>) -> Option<&'a str> {
+fn command_version<'a>(
+    args: &[OsString],
+    version: Option<&'a str>,
+    with_tui: bool,
+) -> Option<&'a str> {
     let version = version?;
-    let first = args.first()?;
+    let Some(first) = args.first() else {
+        return with_tui.then_some(version);
+    };
     // The command framework parses text. Keep the raw serve entry for non-UTF-8 paths.
     if is_legacy_startup(first)
         || (first == "serve" && args.iter().any(|arg| arg.to_str().is_none()))

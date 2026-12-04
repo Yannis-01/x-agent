@@ -151,6 +151,7 @@ fn route_label(spec: &CommandSpec) -> String {
     match &spec.route {
         CommandRoute::Flag(flags) => flags.join(", "),
         CommandRoute::Subcommand { path, .. } => path.join(" "),
+        CommandRoute::Fallback => String::new(),
     }
 }
 
@@ -175,7 +176,7 @@ fn help_entry(spec: &CommandSpec, display: &mut String) -> Value {
             option.name, option.description
         );
     }
-    let (path, aliases) = match &spec.route {
+    let (path, aliases): (&[String], &[String]) = match &spec.route {
         CommandRoute::Flag(flags) => (
             flags.get(..1).unwrap_or_default(),
             flags.get(1..).unwrap_or_default(),
@@ -184,6 +185,7 @@ fn help_entry(spec: &CommandSpec, display: &mut String) -> Value {
             path,
             parent_aliases,
         } => (path.as_slice(), parent_aliases.as_slice()),
+        CommandRoute::Fallback => (&[], &[]),
     };
     json!({
         "id": spec.id, "path": path, "aliases": aliases, "description": spec.description,

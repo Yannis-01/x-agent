@@ -33,10 +33,7 @@ async fn tui_registers_and_withdraws_its_command() {
             .call(|registry, _| registry.find(COMMAND_ID))
             .unwrap()
     };
-    assert!(matches!(
-        registered().unwrap().spec().route,
-        CommandRoute::Subcommand { ref path, .. } if path == &[COMMAND_ID]
-    ));
+    assert_eq!(registered().unwrap().spec().route, CommandRoute::Fallback,);
     group.dispose().await.unwrap();
     assert!(registered().is_none());
 }

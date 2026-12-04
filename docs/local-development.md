@@ -23,7 +23,7 @@ $env:Path = "$(Resolve-Path .\target\debug);$env:Path"
 codeagent
 ```
 
-默认启动路径为 `codeagent` 所在目录下的 `tui/codeagent-tui`，Windows 上带 `.exe` 后缀。部署时可将从 `CodeAgentTUI` 构建的可执行文件放到该目录。
+TUI 安装包提供 `bin/codeagent` 和 `bin/tui/codeagent-tui`，Windows 文件名带 `.exe`。解压后可直接从 `bin` 调用 `codeagent`。用 `codeagent "hello"` 预填提示词，用 `codeagent --continue` 或 `codeagent --session-id <id>` 恢复会话。 [TUI 包的构建与校验](operations-and-delivery.md#独立-tui-安装包)
 
 ## 本机服务器
 
