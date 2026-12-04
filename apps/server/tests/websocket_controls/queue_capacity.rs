@@ -1,5 +1,6 @@
 //! 使用真实回环监听验证两种传输返回相同的队列容量。
 
+use codeagent_plugin_configuration_and_feature_flags::ProfileExt as _;
 use super::{RunningService, command, http_submit, submit};
 
 #[tokio::test]

@@ -10,6 +10,7 @@ mod encode;
 mod epoch;
 mod mapping;
 mod routing;
+mod service;
 mod sse_stream;
 mod transform;
 
@@ -25,7 +26,7 @@ pub use sse_stream::{
 
 use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, Service};
 use core_contracts::sse_event::SseEventSource;
-use sdk_integration_contracts::services::sse_event::SseEventBusService;
+pub use service::SseEventBusService;
 use std::{convert::Infallible, sync::Arc};
 
 /// 组件装配参数：领域事件映射表与快照端口。

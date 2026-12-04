@@ -29,7 +29,7 @@ async fn exercise() -> Vec<String> {
         .plugin(EventsPlugin, Arc::new(AtomicUsize::new(0)))
         .await
         .unwrap();
-    let source = ctx.lookup_service::<TickSource>().unwrap();
+    let source = ctx.get::<TickSource>().unwrap().trace(ctx.clone()).original().clone();
     assert_eq!(
         announcement.ready().await.unwrap().state,
         FiberState::Pending
@@ -65,7 +65,7 @@ async fn exercise() -> Vec<String> {
         announcement.ready().await.unwrap().state,
         FiberState::Pending
     );
-    assert!(ctx.lookup_service::<TickSource>().is_err());
+    assert!(ctx.get::<TickSource>().is_err());
     announcement.dispose().await.unwrap();
     hello.dispose().await.unwrap();
     let result = messages.lock().unwrap().clone();

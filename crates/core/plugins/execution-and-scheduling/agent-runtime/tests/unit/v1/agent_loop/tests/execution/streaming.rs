@@ -2,11 +2,28 @@ use super::*;
 use core_contracts::{CancellationToken, ModelFailureDetail, ModelRef};
 use futures_util::{StreamExt, stream};
 use model_access_contracts::inference::{
-    AdapterMessage, CallPurpose, Chunk, CodecHandle, ContentBlock, CoreError, LlmRuntimeApi,
-    MessageContent, ModelContextWindow, ModelInfo, ModelTargetOptions, PrepareCallOptions,
-    PreparedCall, ProtocolCodec, ProtocolProfile, RetryHint, Role, RuntimeFuture, SystemBlock,
+    AdapterCall, AdapterMessage, CallPurpose, Chunk, ChunkStream, CodecHandle, ContentBlock,
+    CoreError, LlmRuntimeApi, MessageContent, ModelContextWindow, ModelInfo, ModelTargetOptions,
+    PrepareCallOptions, PreparedCall, PreparedCallBackend, PreparedCompletion, ProtocolCodec,
+    ProtocolProfile, RetryHint, Role, RuntimeFuture, SystemBlock,
 };
 use std::num::NonZeroU32;
+
+struct FixtureDispatch<F>(Mutex<Option<F>>);
+
+impl<F> PreparedCallBackend for FixtureDispatch<F>
+where
+    F: FnOnce(AdapterCall) -> ChunkStream + Send + 'static,
+{
+    fn stream(&self, input: AdapterCall) -> ChunkStream {
+        let dispatch = self.0.lock().unwrap().take().expect("one dispatch");
+        dispatch(input)
+    }
+
+    fn complete(&self, _: AdapterCall) -> PreparedCompletion<'_> {
+        panic!("the agent loop must read the stream")
+    }
+}
 
 #[derive(Clone)]
 struct StreamingRuntime {
@@ -63,7 +80,7 @@ impl LlmRuntimeApi for StreamingRuntime {
                     max_attempts: NonZeroU32::MIN,
                 },
                 None,
-                move |input| {
+                FixtureDispatch(Mutex::new(Some(move |input: AdapterCall| -> ChunkStream {
                     assert_eq!(input.purpose, CallPurpose::Primary);
                     assert!(!input.signal.is_cancelled());
                     assert_eq!(input.params.max_tokens, Some(100));
@@ -103,7 +120,7 @@ impl LlmRuntimeApi for StreamingRuntime {
                             events.lock().unwrap().push("finish");
                         }
                     }))
-                },
+                }))),
             ))
         })
     }

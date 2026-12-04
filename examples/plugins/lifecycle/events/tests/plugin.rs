@@ -28,10 +28,11 @@ async fn tick_source_preserves_global_only_routing_and_awaits_async_listeners() 
         .await
         .unwrap();
     let local_view = receive.await.unwrap();
-    root.lookup_service::<TickSource>()
+    root.get::<TickSource>()
         .unwrap()
-        .emit(local_view.context(), 4)
+        .call_async(|source, _| async move { source.emit(local_view.context(), 4).await })
         .await
+        .unwrap()
         .unwrap();
     assert_eq!(global.load(Ordering::SeqCst), 4);
     assert_eq!(local.load(Ordering::SeqCst), 0);

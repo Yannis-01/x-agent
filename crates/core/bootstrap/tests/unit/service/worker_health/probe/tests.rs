@@ -23,7 +23,7 @@ async fn manager(runtime: &Runtime) -> (FiberHandle, Arc<PluginManagerService>) 
         .unwrap();
     (
         fiber,
-        context.lookup_service::<PluginManagerService>().unwrap(),
+        context.get::<PluginManagerService>().unwrap().trace(context.clone()).original().clone(),
     )
 }
 

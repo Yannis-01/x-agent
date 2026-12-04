@@ -7,14 +7,14 @@ use tokio::runtime::Handle;
 async fn greet_plugin_publishes_configured_tool_and_withdraws_it_on_dispose() {
     let runtime = Runtime::new(Handle::current());
     let context = runtime.context();
-    assert!(context.lookup_service::<ToolCatalog>().is_err());
+    assert!(context.get::<ToolCatalog>().is_err());
 
     let config = GreetToolConfig {
         greeting: "Welcome".into(),
         uppercase: true,
     };
     let fiber = context.plugin(GreetToolPlugin, config).await.unwrap();
-    let catalog = context.lookup_service::<ToolCatalog>().unwrap();
+    let catalog = context.get::<ToolCatalog>().unwrap().trace(context.clone()).original().clone();
     assert_eq!(catalog.descriptors()[0].name, "greet");
     assert_eq!(
         catalog
@@ -37,5 +37,5 @@ async fn greet_plugin_publishes_configured_tool_and_withdraws_it_on_dispose() {
         ));
     }
     fiber.dispose().await.unwrap();
-    assert!(context.lookup_service::<ToolCatalog>().is_err());
+    assert!(context.get::<ToolCatalog>().is_err());
 }

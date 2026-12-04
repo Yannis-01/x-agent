@@ -94,23 +94,42 @@ fn rule_sources_map_one_to_one() {
 /// 插件生成的待审批请求符合 SDK 定义的字段。
 #[test]
 fn pending_request_conforms_to_sdk_schema() {
-    let digest = vec![1; 32];
-    let pending = PendingPermission::from_view(
-        &codeagent_plugin_permission_approval::contracts::permission_approval::AskRequestView {
-            id: "p1".to_owned(),
-            ..serde_json::from_value(json!({
-                "id": "p1",
-                "scope": {"subject": "alice", "session": "s"},
-                "correlation": {"category": "test", "operation_id": "k", "binding_digest": digest},
-                "presentation": {"title": "Confirm", "message": "Continue?"},
-                "state": "pending",
-                "revision": 1,
-                "created_at": 1,
-                "deadline_at": 2
-            }))
-            .unwrap()
+    use codeagent_plugin_permission_approval::contracts::permission_approval::{
+        AlwaysEffectState, AskCorrelation, AskPresentation, AskRequestView, AskScope, AskState,
+        ReplyChoice,
+    };
+
+    let pending = PendingPermission::from_view(&AskRequestView {
+        id: "p1".to_owned(),
+        scope: AskScope {
+            subject: "alice".to_owned(),
+            workspace: None,
+            session: Some("s".to_owned()),
         },
-    );
+        correlation: AskCorrelation {
+            category: "test".to_owned(),
+            operation_id: "k".to_owned(),
+            binding_digest: [1; 32],
+        },
+        presentation: AskPresentation {
+            title: "Confirm".to_owned(),
+            message: "Continue?".to_owned(),
+            details: serde_json::Value::Null,
+        },
+        state: AskState::Pending,
+        revision: 1,
+        created_at: 1,
+        deadline_at: 2,
+        terminal_at: None,
+        completed_at: None,
+        allowed_replies: vec![ReplyChoice::Once, ReplyChoice::Reject],
+        requested_reply: None,
+        effective_reply: None,
+        was_downgraded: false,
+        effect_state: AlwaysEffectState::NotRequested,
+        cancelled_by: None,
+        notes: Vec::new(),
+    });
     let requests = pending_requests(std::slice::from_ref(&pending)).unwrap();
     assert_eq!(requests[0].id, "p1");
     assert!(matches!(
