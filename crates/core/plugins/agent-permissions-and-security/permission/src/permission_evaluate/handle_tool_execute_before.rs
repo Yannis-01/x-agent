@@ -57,6 +57,27 @@ pub fn pre_tool_decision(decision: &PermissionDecision) -> PreToolDecision {
     }
 }
 
+/// 合并两个执行前结论，取更严格的一个：拒绝优先于询问，询问优先于允许。
+/// 两个都是询问且原因不同时，把两个原因都保留。
+pub fn stricter(left: PreToolDecision, right: PreToolDecision) -> PreToolDecision {
+    match (left, right) {
+        (decision @ PreToolDecision::Deny { .. }, _)
+        | (_, decision @ PreToolDecision::Deny { .. }) => decision,
+        (PreToolDecision::Ask { reason: left }, PreToolDecision::Ask { reason: right }) => {
+            PreToolDecision::Ask {
+                reason: if left == right {
+                    left
+                } else {
+                    format!("{left}\n{right}")
+                },
+            }
+        }
+        (decision @ PreToolDecision::Ask { .. }, _)
+        | (_, decision @ PreToolDecision::Ask { .. }) => decision,
+        _ => PreToolDecision::Allow,
+    }
+}
+
 /// 处理一次执行前事件：返回允许、拒绝，或者要求工具运行时发起询问。
 pub async fn handle_tool_execute_before(
     evaluate: &EvaluatePermission,
