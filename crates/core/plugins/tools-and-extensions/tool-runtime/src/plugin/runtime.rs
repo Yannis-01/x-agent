@@ -1,5 +1,8 @@
 //! One typed Runtime service per Cordis generation, with actual owned work.
-use crate::{ToolRuntimeHost, runtime::engine::RuntimeEngine};
+use crate::{
+    ToolRuntimeHost,
+    runtime::{checked::CheckedToolRuntime, engine::RuntimeEngine},
+};
 use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, ResourceError, Service};
 use std::{convert::Infallible, sync::Arc};
 use tool_execution_contracts::ToolRuntimeError;
@@ -43,11 +46,13 @@ impl Plugin for ToolRuntimeProviderPlugin {
                 retiring.retire().await
             })
             .map_err(ResourceError::from)?;
-        context.provide(Arc::new(ToolRuntimeService::from_shared(
-            host.inner.authority.clone(),
-            engine,
-            host.inner.diagnostics.recorder.clone(),
-        )))?;
+        context.provide(Arc::new(ToolRuntimeService::new(Arc::new(
+            CheckedToolRuntime::new(
+                host.inner.authority.clone(),
+                engine,
+                host.inner.diagnostics.recorder.clone(),
+            ),
+        ))))?;
         Ok(())
     }
 }

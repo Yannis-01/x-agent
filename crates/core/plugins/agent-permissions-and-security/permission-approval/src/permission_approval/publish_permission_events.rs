@@ -50,7 +50,24 @@ pub fn permission_events_for(event: &ApprovalEvent) -> Vec<PermissionEvent> {
     match event {
         ApprovalEvent::Asked(view) => {
             let details = &view.presentation.details;
-            let tool = details.get("tool_call").cloned();
+            // SDK 要求 tool 只含 messageID 和 callID；请求里没有消息 ID 时只有 callID。
+            let tool = Some(serde_json::json!({
+                "messageID": details
+                    .get("tool_call")
+                    .and_then(|call| call.get("messageID"))
+                    .or_else(|| details.get("message_id"))
+                    .and_then(serde_json::Value::as_str),
+                "callID": details
+                    .get("tool_call")
+                    .and_then(|call| call.get("callID"))
+                    .or_else(|| details.get("call_id"))
+                    .and_then(serde_json::Value::as_str),
+            }))
+            .filter(|tool: &serde_json::Value| {
+                ["messageID", "callID"]
+                    .iter()
+                    .any(|key| tool.get(key).is_some_and(|value| !value.is_null()))
+            });
             // Agent 信息由发起方随请求提供，只有子代理或团队成员的请求才有。
             let agent = details.get("agent");
             let agent_field = |key: &str| {
@@ -59,13 +76,18 @@ pub fn permission_events_for(event: &ApprovalEvent) -> Vec<PermissionEvent> {
                     .and_then(serde_json::Value::as_str)
                     .map(str::to_owned)
             };
-            let mut metadata = details.clone();
+            // SDK 要求 metadata 是对象；展示详情不是对象时使用空对象。
+            let mut metadata = match details {
+                serde_json::Value::Object(map) => map.clone(),
+                _ => serde_json::Map::new(),
+            };
             // 约定的元数据字段：是否危险操作、被阻止的路径、虚拟工具名。
-            if let Some(metadata) = metadata.as_object_mut() {
+            {
                 metadata.insert("is_danger".into(), serde_json::Value::Bool(false));
                 metadata.insert("blocked_path".into(), serde_json::Value::Null);
                 metadata.insert("virtual_tool".into(), serde_json::Value::Null);
             }
+            let metadata = serde_json::Value::Object(metadata);
             let permission = details
                 .get("tool")
                 .and_then(serde_json::Value::as_str)

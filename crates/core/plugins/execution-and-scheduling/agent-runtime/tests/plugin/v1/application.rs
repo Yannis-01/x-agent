@@ -15,7 +15,12 @@ async fn serves_the_original_coordinator_and_retires_old_handles() {
     assert_eq!(fiber.state().state, FiberState::Active);
 
     let session = SessionId::from("shared-coordinator-state");
-    let service = ctx.lookup_service::<AppService>().unwrap();
+    let service = ctx
+        .get::<AppService>()
+        .unwrap()
+        .trace(ctx.clone())
+        .original()
+        .clone();
     assert!(service.owns_state(&state));
     let held = state.lock().unwrap();
     let (send, receive) = std::sync::mpsc::channel();
@@ -38,7 +43,7 @@ async fn serves_the_original_coordinator_and_retires_old_handles() {
     assert!(state.lock().unwrap().session(&session).is_some());
 
     fiber.dispose().await.unwrap();
-    assert!(ctx.lookup_service::<AppService>().is_err());
+    assert!(ctx.get::<AppService>().is_err());
     assert!(!service.is_active());
     assert!(matches!(service.lock(), Err(AppAccessError::Unavailable)));
 }

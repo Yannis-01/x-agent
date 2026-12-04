@@ -12,6 +12,8 @@ mod skill_enable;
 pub use skill_enable::SKILL_ENABLE;
 mod skill_validate;
 pub use skill_validate::SKILL_VALIDATE;
+mod skill_extensions;
+pub use skill_extensions::{SKILL_DETAIL, SLASH_COMMAND_EXECUTE, SLASH_COMMAND_LIST};
 pub const CONTRACTS: &[&crate::Contract] = &[
     &SKILL_LIST,
     &SKILL_REMOVE,
@@ -20,4 +22,7 @@ pub const CONTRACTS: &[&crate::Contract] = &[
     &SKILL_DISABLE,
     &SKILL_ENABLE,
     &SKILL_VALIDATE,
+    &SKILL_DETAIL,
+    &SLASH_COMMAND_LIST,
+    &SLASH_COMMAND_EXECUTE,
 ];

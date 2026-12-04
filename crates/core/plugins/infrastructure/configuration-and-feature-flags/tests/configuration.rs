@@ -1,3 +1,4 @@
+use codeagent_plugin_configuration_and_feature_flags::ProfileExt as _;
 use codeagent_plugin_configuration_and_feature_flags::{
     ConfigError, ConfigManager, Profile, UpdatePolicy,
 };

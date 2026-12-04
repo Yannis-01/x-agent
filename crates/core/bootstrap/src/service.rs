@@ -77,6 +77,7 @@ pub(crate) use serving::prepare_settings_models;
 mod shutdown;
 mod snapshot_worker;
 mod startup;
+pub use startup::mount_sse_event_bus;
 pub use startup::FeatureFlagStartup;
 pub(crate) use startup::{FeatureFlagStartupFactory, TrustedStartupPlugins};
 mod startup_resources;

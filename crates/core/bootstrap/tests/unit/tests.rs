@@ -15,6 +15,8 @@ mod write_json;
 
 #[path = "tests/admission.rs"]
 mod admission;
+#[path = "tests/extensions.rs"]
+mod extensions;
 
 #[path = "prompt_async/tests.rs"]
 mod prompt_async;

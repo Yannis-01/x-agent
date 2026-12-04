@@ -1,5 +1,6 @@
 //! 用不可执行夹具和签名证明验证真实本机插件管理路径。
 
+use codeagent_plugin_extension_management::PluginManifestExt as _;
 use codeagent_plugin_extension_management::{PluginManifest, zip_signing_payload};
 use ed25519_dalek::{Signer, SigningKey};
 use serde_json::json;

@@ -17,17 +17,21 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
-static FACT_EMITTER: std::sync::RwLock<
-    Option<std::sync::Arc<dyn Fn(&core_contracts::sse_event::SessionFact) + Send + Sync>>,
-> = std::sync::RwLock::new(None);
+type FactEmitter = Arc<dyn Fn(&core_contracts::sse_event::SessionFact) + Send + Sync>;
 
-/// 装配会话事实发射器：组合根经 Cordis 上下文 emit 领域事件；未装配时待发事实静默丢弃。
-pub fn set_fact_emitter(
-    emitter: std::sync::Arc<dyn Fn(&core_contracts::sse_event::SessionFact) + Send + Sync>,
-) {
-    *FACT_EMITTER
-        .write()
-        .unwrap_or_else(|error| error.into_inner()) = Some(emitter);
+/// 共享同一存储实例的克隆使用同一个事务提交通知出口。
+#[derive(Clone, Default)]
+pub(super) struct FactDelivery(Arc<std::sync::RwLock<Option<FactEmitter>>>);
+
+impl SqliteStore {
+    /// 为此存储实例绑定会话事实发射器。
+    pub fn set_fact_emitter(&self, emitter: FactEmitter) {
+        *self
+            .fact_delivery
+            .0
+            .write()
+            .unwrap_or_else(|error| error.into_inner()) = Some(emitter);
+    }
 }
 
 /// 记入事务级待发队列；由存储写事务的提交点决定 emit 或丢弃。
@@ -37,19 +41,21 @@ pub(crate) fn stage_session_fact(fact: core_contracts::sse_event::SessionFact) {
 
 /// 事务收尾：提交成功 emit 全部待发事实，失败丢弃。emit 在写事务包装器内、
 /// 连接锁仍持有时进行——会话事实的监听器不得回查存储。
-pub(crate) fn settle_staged_facts(committed: bool) {
-    let facts = if committed {
-        PENDING_FACTS.with(|facts| std::mem::take(&mut *facts.borrow_mut()))
-    } else {
-        PENDING_FACTS.with(|facts| facts.borrow_mut().clear());
-        Vec::new()
-    };
-    let emitter = FACT_EMITTER
-        .read()
-        .unwrap_or_else(|error| error.into_inner());
-    if let Some(emitter) = emitter.as_deref() {
-        for fact in facts {
-            emitter(&fact);
+impl FactDelivery {
+    pub(super) fn settle(&self, committed: bool) {
+        let facts = PENDING_FACTS.with(|facts| std::mem::take(&mut *facts.borrow_mut()));
+        if !committed || facts.is_empty() {
+            return;
+        }
+        let emitter = self
+            .0
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        if let Some(emitter) = emitter {
+            for fact in facts {
+                emitter(&fact);
+            }
         }
     }
 }
@@ -170,6 +176,28 @@ impl SqliteStore {
                 |row| row.get(0),
             )?;
             Ok(exists != 0)
+        })
+    }
+
+    /// 读取会话所属的所有者和工作目录，供事件通道填写路由字段。
+    pub fn session_routing(
+        &self,
+        session_id: &str,
+    ) -> StorageResult<Option<core_contracts::sse_event::SessionRoutingContext>> {
+        self.with_read_connection(|connection| {
+            Ok(connection
+                .query_row(
+                    "SELECT w.owner_id, w.root_path FROM sessions s JOIN workspaces w USING(workspace_id)
+                     WHERE s.session_id=?1",
+                    params![session_id],
+                    |row| {
+                        Ok(core_contracts::sse_event::SessionRoutingContext {
+                            owner_id: row.get(0)?,
+                            directory: row.get(1)?,
+                        })
+                    },
+                )
+                .optional()?)
         })
     }
 

@@ -10,7 +10,7 @@ mod state;
 
 pub use errors::AppError;
 pub use models::{SESSION_QUEUE_LIMIT, TurnSnapshot, TurnTransition};
-pub use plugin::{AppAccessError, AppPlugin, AppService, guard_state};
+pub use plugin::{AppAccessError, AppGuard, AppPlugin, AppService, guard_state};
 pub use session::SessionCoordinator;
 pub use state::AppState;
 

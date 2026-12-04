@@ -68,7 +68,12 @@ async fn retired_services_reject_new_work_and_remount_does_not_revive_them() {
         .await
         .unwrap();
     assert_eq!(activation.state().state, FiberState::Active);
-    let old = ctx.lookup_service::<SubprocessExecutorService>().unwrap();
+    // Retain a value snapshot to test the backend after Cordis withdrawal.
+    let old = ctx
+        .get::<SubprocessExecutorService>()
+        .unwrap()
+        .call(|service, _| service.clone())
+        .unwrap();
     let program = fixture_program();
     assert!(
         old.resolve_executable(program.as_os_str(), &SubprocessEnvironment::new())
@@ -80,7 +85,7 @@ async fn retired_services_reject_new_work_and_remount_does_not_revive_them() {
         .await
         .expect("retirement must drain child processes")
         .unwrap();
-    assert!(ctx.lookup_service::<SubprocessExecutorService>().is_err());
+    assert!(ctx.get::<SubprocessExecutorService>().is_err());
     tokio::time::timeout(Duration::from_millis(100), running.wait())
         .await
         .expect("retirement must finish admitted processes")
@@ -102,8 +107,11 @@ async fn retired_services_reject_new_work_and_remount_does_not_revive_them() {
         old.spawn(long_running_spec()),
         Err(SubprocessError::Unavailable)
     ));
-    let current = ctx.lookup_service::<SubprocessExecutorService>().unwrap();
-    let running = current.spawn(long_running_spec()).unwrap();
+    let current = ctx.get::<SubprocessExecutorService>().unwrap();
+    let running = current
+        .call(|current, _| current.spawn(long_running_spec()))
+        .unwrap()
+        .unwrap();
     replacement.dispose().await.unwrap();
     running.wait().await.unwrap();
 }
@@ -152,7 +160,11 @@ async fn failed_termination_cannot_be_forgotten_as_successful_plugin_drain() {
         .spawn(PreparedPlugin::prepare(LocalSubprocessExecutorPlugin, host.executor()).unwrap())
         .await
         .unwrap();
-    let service = ctx.lookup_service::<SubprocessExecutorService>().unwrap();
+    let service = ctx
+        .get::<SubprocessExecutorService>()
+        .unwrap()
+        .call(|service, _| service.clone())
+        .unwrap();
     let directory = tempfile::tempdir().unwrap();
     let ready = directory.path().join("ready");
     let identity = directory.path().join("identity");
@@ -220,7 +232,7 @@ async fn failed_termination_cannot_be_forgotten_as_successful_plugin_drain() {
         .spawn(PreparedPlugin::prepare(LocalSubprocessExecutorPlugin, host.executor()).unwrap())
         .await
         .unwrap();
-    let remounted = ctx.lookup_service::<SubprocessExecutorService>().unwrap();
+    let remounted = ctx.get::<SubprocessExecutorService>().unwrap();
     let bypass = directory.path().join("capacity-bypass");
     let mut bypass_request = long_running_spec();
     #[cfg(windows)]
@@ -244,7 +256,9 @@ async fn failed_termination_cannot_be_forgotten_as_successful_plugin_drain() {
     );
     assert!(
         matches!(
-            remounted.spawn(bypass_request),
+            remounted
+                .call(|remounted, _| remounted.spawn(bypass_request))
+                .unwrap(),
             Err(SubprocessError::Unavailable)
         ),
         "same Host remount must not reset capacity"

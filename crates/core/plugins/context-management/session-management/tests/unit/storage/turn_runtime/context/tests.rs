@@ -1,5 +1,6 @@
 //! 验证队列位置和完成事实的持久绑定。
 
+use codeagent_plugin_configuration_and_feature_flags::ProfileExt as _;
 use crate::storage::{MessageTurnAdmission, SqliteStore, TurnVersion, TurnWrite};
 use agent_runtime_contracts::{TurnContextReadError, TurnContextReader, TurnContextRequest};
 

@@ -1,5 +1,6 @@
 //! 使用真实回环 WebSocket 验证控制帧及持久事实。
 
+use codeagent_plugin_configuration_and_feature_flags::ProfileExt as _;
 use codeagent_plugin_session_management::storage::SqliteStore;
 use core_bootstrap::{
     LocalService, ServerState,

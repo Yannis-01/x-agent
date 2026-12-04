@@ -116,9 +116,13 @@ pub struct ServerState {
     policy: PolicyBinding,
     pub(crate) managed_kernel: Option<Arc<KernelService>>,
     pub(crate) managed_memory: Option<Arc<codeagent_plugin_memory_management::MemoryService>>,
+    pub(crate) managed_slash_commands:
+        Option<Arc<skill_command_contracts::SlashCommandRegistryService>>,
+    pub(crate) managed_skills: Option<Arc<skill_command_contracts::SkillCatalogService>>,
+    pub(crate) managed_commands: Option<Arc<skill_command_contracts::CommandCatalogService>>,
     pub(crate) reapprovals: crate::approval::renewal::ReapprovalQueue,
     pub(crate) transients: crate::events::TransientHub,
-    sse_event_bus: Option<Arc<sdk_integration_contracts::services::sse_event::SseEventBusService>>,
+    sse_event_bus: Option<Arc<codeagent_plugin_sdk_integration::sse_event_bus::SseEventBusService>>,
     pub(crate) model_credentials: Option<Arc<crate::service::model_credentials::ModelCredentials>>,
     pub(crate) admission_provider: Option<Arc<AdmissionProvider>>,
     model_catalog: Option<Arc<model_access_contracts::services::LlmRuntime>>,
@@ -170,6 +174,9 @@ impl ServerState {
             policy: PolicyBinding::default(),
             managed_kernel: None,
             managed_memory: None,
+            managed_slash_commands: None,
+            managed_skills: None,
+            managed_commands: None,
             reapprovals: Default::default(),
             transients: Default::default(),
             sse_event_bus: None,
@@ -210,6 +217,27 @@ impl ServerState {
         let mut state = Self::with_storage(storage);
         state.app = Arc::new(Mutex::new(app));
         Ok(state)
+    }
+
+    pub(crate) fn bind_slash_commands(
+        &mut self,
+        service: Arc<skill_command_contracts::SlashCommandRegistryService>,
+    ) {
+        self.managed_slash_commands = Some(service);
+    }
+
+    pub(crate) fn bind_skills(
+        &mut self,
+        service: Arc<skill_command_contracts::SkillCatalogService>,
+    ) {
+        self.managed_skills = Some(service);
+    }
+
+    pub(crate) fn bind_commands(
+        &mut self,
+        service: Arc<skill_command_contracts::CommandCatalogService>,
+    ) {
+        self.managed_commands = Some(service);
     }
 
     pub(crate) fn bind_turn_admission(&mut self, service: Arc<crate::turns::TurnAdmissionService>) {
@@ -399,7 +427,7 @@ impl ServerState {
     /// 绑定 SSE 事件总线服务（经 Cordis 组件装配发布）。
     pub fn bind_sse_event_bus(
         &mut self,
-        service: Arc<sdk_integration_contracts::services::sse_event::SseEventBusService>,
+        service: Arc<codeagent_plugin_sdk_integration::sse_event_bus::SseEventBusService>,
     ) {
         self.sse_event_bus = Some(service);
     }
@@ -407,7 +435,7 @@ impl ServerState {
     /// SSE 事件总线服务句柄；未装配时返回 `None`。
     pub(crate) fn sse_event_bus(
         &self,
-    ) -> Option<Arc<sdk_integration_contracts::services::sse_event::SseEventBusService>> {
+    ) -> Option<Arc<codeagent_plugin_sdk_integration::sse_event_bus::SseEventBusService>> {
         self.sse_event_bus.clone()
     }
 
@@ -436,7 +464,7 @@ impl ServerState {
 
     pub(crate) fn lock_app(
         &self,
-    ) -> Result<agent_runtime_contracts::services::AppGuard<'_>, AppAccessError> {
+    ) -> Result<codeagent_plugin_agent_runtime::v1::application::AppGuard<'_>, AppAccessError> {
         match &self.managed_app {
             Some(service) => service.lock(),
             None => self
@@ -449,7 +477,7 @@ impl ServerState {
 
     pub(crate) fn try_lock_app(
         &self,
-    ) -> Result<agent_runtime_contracts::services::AppGuard<'_>, AppAccessError> {
+    ) -> Result<codeagent_plugin_agent_runtime::v1::application::AppGuard<'_>, AppAccessError> {
         match &self.managed_app {
             Some(service) => service.try_lock(),
             None => self

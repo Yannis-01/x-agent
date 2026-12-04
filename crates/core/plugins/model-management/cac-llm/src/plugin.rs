@@ -1,9 +1,10 @@
 //! 发布 LlmRuntime，并在插件退役时收回模型注册表。
 
+use crate::model_registry::ModelRegistry;
 use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, ResourceError};
 use core_contracts::ModelRef;
 use core_contracts::{KernelModelProvider, ModelAdapter, ModelProviderInfo};
-use model_access_contracts::services::{LlmRuntime, ModelProviderService};
+use model_access_contracts::services::LlmRuntime;
 use std::{collections::BTreeMap, convert::Infallible, io, marker::PhantomData, sync::Arc};
 
 const PLUGIN_NAME: &str = "cac-llm";
@@ -55,7 +56,7 @@ impl Plugin for CacLlmPlugin {
     ) -> Result<(), ResourceError> {
         publish_runtime(
             &context,
-            LlmRuntime::new(default.clone(), Vec::new(), BTreeMap::new()),
+            ModelRegistry::new(default.clone(), Vec::new(), BTreeMap::new()),
         )
     }
 }
@@ -148,7 +149,7 @@ impl<P: KernelModelProvider + 'static> Plugin for CatalogPlugin<P> {
             .map(|(model, provider)| {
                 (
                     model.clone(),
-                    Arc::new(ModelProviderService::managed(
+                    Arc::new(model_inference_support::managed_model_provider(
                         provider.clone(),
                         generation.clone(),
                     )) as Arc<dyn ModelAdapter>,
@@ -157,12 +158,15 @@ impl<P: KernelModelProvider + 'static> Plugin for CatalogPlugin<P> {
             .collect();
         publish_runtime(
             &context,
-            LlmRuntime::new(input.default.clone(), input.providers.clone(), routes),
+            ModelRegistry::new(input.default.clone(), input.providers.clone(), routes),
         )
     }
 }
 
-fn publish_runtime(context: &PluginRunContext, runtime: LlmRuntime) -> Result<(), ResourceError> {
+fn publish_runtime(
+    context: &PluginRunContext,
+    runtime: ModelRegistry,
+) -> Result<(), ResourceError> {
     let runtime =
         Arc::new(runtime.with_legacy_stream_projector(crate::legacy_stream_projection::project));
     let retired = runtime.clone();
@@ -170,7 +174,7 @@ fn publish_runtime(context: &PluginRunContext, runtime: LlmRuntime) -> Result<()
         retired.retire();
         Ok::<_, Infallible>(())
     })?;
-    context.provide(runtime)?;
+    context.provide(Arc::new(LlmRuntime::new(runtime)))?;
     Ok(())
 }
 

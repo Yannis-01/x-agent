@@ -1,1 +1,1 @@
-pub(crate) use plugin_framework_contracts::plugin_management::version_range::parse_range;
+pub(crate) use agent_plugin_package::version_range::parse_range;

@@ -21,6 +21,8 @@ pub struct PermissionApproval {
     pub(crate) events: Arc<dyn ApprovalEventSink>,
     pub(crate) clock: Arc<dyn ApprovalClock>,
     pub(crate) limits: ApprovalLimits,
+    // 配置里的默认超时，配置变更后由插件更新。
+    settings_timeout: super::config::SettingsTimeout,
     pub(super) ids: Arc<dyn AskIdSource>,
     prepare_effect: PrepareEffect,
     // 按会话作用域记录连续超时的次数。
@@ -28,6 +30,11 @@ pub struct PermissionApproval {
     signal: EffectSignal,
 }
 impl PermissionApproval {
+    /// 使用配置里的默认超时；配置变更时插件通过它更新。
+    pub(crate) fn with_settings_timeout(mut self, cell: super::config::SettingsTimeout) -> Self {
+        self.settings_timeout = cell;
+        self
+    }
     pub(crate) fn new(
         config: &super::ApprovalConfig,
         store: Arc<dyn ApprovalStore>,
@@ -42,6 +49,7 @@ impl PermissionApproval {
             events,
             clock: config.clock.clone(),
             limits: config.limits.clone(),
+            settings_timeout: super::config::settings_timeout(),
             ids: config.ids.clone(),
             prepare_effect,
             signal,
@@ -131,7 +139,11 @@ impl PermissionApproval {
             ));
         }
         // 未配置、或配置为 0 时永不超时。
-        let timeout = match r.timeout.or(self.limits.default_timeout) {
+        let timeout = match r
+            .timeout
+            .or(self.limits.default_timeout)
+            .or_else(|| super::config::configured_timeout(&self.settings_timeout))
+        {
             Some(duration) if duration.is_zero() => None,
             other => other,
         };

@@ -310,11 +310,58 @@
       "delivery": "mvp"
     },
     {
+      "plugin_id": "cli_headless_commands",
+      "domain": "interfaces-and-services",
+      "directory": "crates/core/plugins/interfaces-and-services/cli-headless-commands",
+      "package": "codeagent-plugin-cli-headless-commands",
+      "delivery": "mvp"
+    },
+    {
       "plugin_id": "cli_serve_commands",
       "domain": "interfaces-and-services",
       "directory": "crates/core/plugins/interfaces-and-services/cli-serve-commands",
       "package": "codeagent-plugin-cli-serve-commands",
       "delivery": "mvp"
+    },
+    {
+      "plugin_id": "skill_management",
+      "domain": "tools-and-extensions",
+      "directory": "crates/core/plugins/tools-and-extensions/skill-management",
+      "package": "codeagent-plugin-skill-management",
+      "delivery": "mvp",
+      "implementation_owner": "platform"
+    },
+    {
+      "plugin_id": "command_management",
+      "domain": "tools-and-extensions",
+      "directory": "crates/core/plugins/tools-and-extensions/command-management",
+      "package": "codeagent-plugin-command-management",
+      "delivery": "mvp",
+      "implementation_owner": "platform"
+    },
+    {
+      "plugin_id": "slash_command",
+      "domain": "tools-and-extensions",
+      "directory": "crates/core/plugins/tools-and-extensions/slash-command",
+      "package": "codeagent-plugin-slash-command",
+      "delivery": "mvp",
+      "implementation_owner": "platform"
+    },
+    {
+      "plugin_id": "skill_tool",
+      "domain": "tools-and-extensions",
+      "directory": "crates/core/plugins/tools-and-extensions/skill-tool",
+      "package": "codeagent-plugin-skill-tool",
+      "delivery": "mvp",
+      "implementation_owner": "platform"
+    },
+    {
+      "plugin_id": "extension_context",
+      "domain": "tools-and-extensions",
+      "directory": "crates/core/plugins/tools-and-extensions/extension-context",
+      "package": "codeagent-plugin-extension-context",
+      "delivery": "mvp",
+      "implementation_owner": "platform"
     }
   ],
   "required_directories": [

@@ -30,7 +30,7 @@ async fn mounted_artifact(
         .spawn(PreparedPlugin::prepare(EffectLedgerPlugin, Arc::new(store)).unwrap())
         .await
         .unwrap();
-    assert!(context.lookup_service::<SqliteStore>().is_err());
+    assert!(context.get::<SqliteStore>().is_err());
     let gateway = Arc::new(Mutex::new(CapabilityGateway::default()));
     gateway
         .lock()
@@ -54,7 +54,12 @@ async fn mounted_artifact(
         .spawn(PreparedPlugin::prepare(ArtifactPlugin, config).unwrap())
         .await
         .unwrap();
-    let gateway = context.lookup_service::<ArtifactGateway>().unwrap();
+    let gateway = context
+        .get::<ArtifactGateway>()
+        .unwrap()
+        .trace(context.clone())
+        .original()
+        .clone();
     (
         runtime,
         persistence,
@@ -134,12 +139,7 @@ async fn retired_artifact_generation_rejects_new_work_and_drains_admitted_writes
     blocking.await.unwrap();
     assert!(stop.await.unwrap().cleanup_failures.is_empty());
     assert!(lock_data_dir(&data).is_ok());
-    assert!(
-        runtime
-            .context()
-            .lookup_service::<ArtifactGateway>()
-            .is_err()
-    );
+    assert!(runtime.context().get::<ArtifactGateway>().is_err());
     policy.dispose().await.unwrap();
     persistence.dispose().await.unwrap();
 }
@@ -164,12 +164,7 @@ async fn artifact_plugin_cleanup_does_not_extend_an_expired_product_drain() {
 
     let report = disposed.expect("Fiber 清理须复用既有排空截止点").unwrap();
     assert_eq!(report.cleanup_failures.len(), 1);
-    assert!(
-        runtime
-            .context()
-            .lookup_service::<ArtifactGateway>()
-            .is_err()
-    );
+    assert!(runtime.context().get::<ArtifactGateway>().is_err());
     policy.dispose().await.unwrap();
     persistence.dispose().await.unwrap();
 }
@@ -188,10 +183,13 @@ async fn retire_and_rebind_auth_dependency_never_reopens_old_artifact_gateway() 
         cordis_plugin_sdk::FiberState::Active
     );
 
-    let rebound = runtime
-        .context()
-        .lookup_service::<ArtifactGateway>()
-        .unwrap();
+    let cordis_context = runtime.context();
+    let rebound = cordis_context
+        .get::<ArtifactGateway>()
+        .unwrap()
+        .trace(cordis_context.clone())
+        .original()
+        .clone();
     assert!(!Arc::ptr_eq(&original, &rebound));
     assert!(original.approval_capability(&call, &context).is_none());
     assert!(rebound.approval_capability(&call, &context).is_some());
@@ -229,12 +227,7 @@ async fn ledger_retirement_rejects_new_approvals_and_dispatch_without_sqlite_ser
         assert!(matches!(result, Ok(TextToolOutcome::Denied)));
     }
     assert!(data.join("artifacts").read_dir().unwrap().next().is_none());
-    assert!(
-        runtime
-            .context()
-            .lookup_service::<ArtifactGateway>()
-            .is_err()
-    );
+    assert!(runtime.context().get::<ArtifactGateway>().is_err());
     fiber.dispose().await.unwrap();
     policy.dispose().await.unwrap();
 }

@@ -50,6 +50,12 @@ pub fn normalize_path(path: &Path) -> PathBuf {
     for component in resolved.components() {
         match component {
             Component::CurDir => {}
+            // 目标不存在时无法解析真实路径，这里按路径段去掉 ..：回到上一段，没有上一段时保留。
+            Component::ParentDir => {
+                if !normalized.pop() {
+                    normalized.push(component.as_os_str());
+                }
+            }
             other => normalized.push(other.as_os_str()),
         }
     }

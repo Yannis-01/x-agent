@@ -1,3 +1,2 @@
-pub use plugin_framework_contracts::plugin_management::{
-    HostCompatibility, HostCompatibilityError,
-};
+pub use agent_plugin_package::HostCompatibility;
+pub use plugin_framework_contracts::plugin_management::HostCompatibilityError;

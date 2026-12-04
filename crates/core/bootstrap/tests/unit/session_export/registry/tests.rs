@@ -48,7 +48,12 @@ async fn export_never_exposes_download_for_mismatched_or_retired_receipt_service
         )
         .await
         .unwrap();
-    let store = context.lookup_service::<SessionExportService>().unwrap();
+    let store = context
+        .get::<SessionExportService>()
+        .unwrap()
+        .trace(context.clone())
+        .original()
+        .clone();
     let directory = tempfile::tempdir().unwrap();
     let exports = SessionExports::new(directory.path().to_path_buf());
     let request = |key: &str, confirmation_token| Request {

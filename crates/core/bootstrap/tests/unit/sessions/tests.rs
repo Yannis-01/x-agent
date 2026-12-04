@@ -54,7 +54,13 @@ async fn managed_creator_is_called_after_boundary_checks_and_never_falls_back_wh
         codeagent_plugin_session_management::storage::SqliteStore::open_in_memory().unwrap();
     let mut state = ServerState::with_storage(store.clone());
     state.auth_token = Some("test-token".into());
-    state.bind_session_creator(ctx.lookup_service().unwrap());
+    state.bind_session_creator(
+        ctx.get::<crate::sessions::SessionCreateService>()
+            .unwrap()
+            .trace(ctx.clone())
+            .original()
+            .clone(),
+    );
     let app = crate::router(state);
     assert_eq!(
         app.clone()

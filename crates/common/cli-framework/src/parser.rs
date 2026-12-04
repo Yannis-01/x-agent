@@ -144,6 +144,24 @@ fn parse_intent(args: &[OsString], specs: &[CommandSpec]) -> Result<CommandInten
             commands: specs.to_vec().into(),
             output_formats: &OutputFormat::NAMES,
         });
+    } else if let Some(value) = valued_flag(selected) {
+        if let Some(text) = matches.get_one::<String>(&flag_arg_id(selected)) {
+            intent.positionals.insert(value.name.clone(), text.into());
+        }
+        for option in &selected.options {
+            let id = option_arg_id(selected, &option.name);
+            let found = if option.takes_value {
+                matches
+                    .get_one::<String>(&id)
+                    .cloned()
+                    .map(OptionValue::Text)
+            } else {
+                matches.get_flag(&id).then_some(OptionValue::Present)
+            };
+            if let Some(found) = found {
+                intent.options.insert(option.name.clone(), found);
+            }
+        }
     } else if matches!(selected.route, CommandRoute::Subcommand { .. }) {
         let leaf = path
             .iter()
@@ -180,6 +198,9 @@ fn select<'a>(
     let wants_help = help.is_some_and(|spec| matches.get_flag(&flag_arg_id(spec)));
     for spec in specs.iter().filter(|spec| spec.role != CommandRole::Help) {
         let active = match &spec.route {
+            CommandRoute::Flag(_) if flag_is_valued(spec) => {
+                matches.contains_id(&flag_arg_id(spec))
+            }
             CommandRoute::Flag(_) => matches.get_flag(&flag_arg_id(spec)),
             CommandRoute::Subcommand {
                 path: command_path, ..
@@ -211,6 +232,23 @@ fn select<'a>(
         })
 }
 
+/// The single value a root flag carries, when it declares exactly one positional.
+fn valued_flag(spec: &CommandSpec) -> Option<&cmdline_contracts::PositionalSpec> {
+    (spec.role == CommandRole::Command
+        && matches!(spec.route, CommandRoute::Flag(_))
+        && spec.positionals.len() == 1)
+        .then(|| &spec.positionals[0])
+}
+
+fn flag_is_valued(spec: &CommandSpec) -> bool {
+    valued_flag(spec).is_some()
+}
+
+/// Root-level options of a valued flag are keyed by the flag so they cannot collide with other arguments.
+fn option_arg_id(spec: &CommandSpec, name: &str) -> String {
+    format!("flag.{}.option.{name}", spec.id)
+}
+
 fn flag_arg_id(spec: &CommandSpec) -> String {
     // Declared positional and option names cannot contain a dot.
     format!("flag.{}", spec.id)
@@ -227,8 +265,13 @@ fn build_parser(specs: &[CommandSpec], help: Option<&CommandSpec>) -> Command {
     for spec in specs {
         match &spec.route {
             CommandRoute::Flag(names) => {
+                let value = valued_flag(spec).map(|value| value.name.clone());
                 let mut arg = Arg::new(flag_arg_id(spec))
-                    .action(ArgAction::SetTrue)
+                    .action(if value.is_some() {
+                        ArgAction::Set
+                    } else {
+                        ArgAction::SetTrue
+                    })
                     .help(spec.description.clone());
                 let mut long_set = false;
                 let mut short_set = false;
@@ -252,7 +295,23 @@ fn build_parser(specs: &[CommandSpec], help: Option<&CommandSpec>) -> Command {
                         short_set = true;
                     }
                 }
+                if let Some(value) = value {
+                    arg = arg.value_name(value).value_parser(ValueParser::string());
+                }
                 root = root.arg(arg.global(spec.role == CommandRole::Help));
+                // 带值的顶层标记把选项声明在根上，和标记一起解析。
+                for option in &spec.options {
+                    root = root.arg(
+                        Arg::new(option_arg_id(spec, &option.name))
+                            .long(option.name.clone())
+                            .help(option.description.clone())
+                            .action(if option.takes_value {
+                                ArgAction::Set
+                            } else {
+                                ArgAction::SetTrue
+                            }),
+                    );
+                }
             }
             CommandRoute::Subcommand {
                 path,

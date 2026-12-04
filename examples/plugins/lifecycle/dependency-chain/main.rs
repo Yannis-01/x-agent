@@ -29,18 +29,26 @@ async fn exercise() -> Vec<String> {
         .plugin(EventsPlugin, Arc::new(AtomicUsize::new(0)))
         .await
         .unwrap();
-    let source = ctx.lookup_service::<TickSource>().unwrap();
+    let source = ctx.get::<TickSource>().unwrap();
     assert_eq!(
         announcement.ready().await.unwrap().state,
         FiberState::Pending
     );
-    source.emit(&ctx, 1).await.unwrap();
+    source
+        .call_async(|source, caller| async move { source.emit(&caller, 1).await })
+        .await
+        .unwrap()
+        .unwrap();
     assert!(messages.lock().unwrap().is_empty());
 
     let hello = ctx.plugin(greeting_plugin(), "Hello".into()).await.unwrap();
     let first = announcement.ready().await.unwrap();
     assert_eq!(first.state, FiberState::Active);
-    source.emit(&ctx, 2).await.unwrap();
+    source
+        .call_async(|source, caller| async move { source.emit(&caller, 2).await })
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(*messages.lock().unwrap(), ["Hello, tick 2!"]);
 
     hello.dispose().await.unwrap();
@@ -48,7 +56,11 @@ async fn exercise() -> Vec<String> {
         announcement.ready().await.unwrap().state,
         FiberState::Pending
     );
-    source.emit(&ctx, 3).await.unwrap();
+    source
+        .call_async(|source, caller| async move { source.emit(&caller, 3).await })
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(*messages.lock().unwrap(), ["Hello, tick 2!"]);
 
     let hello = ctx
@@ -58,14 +70,18 @@ async fn exercise() -> Vec<String> {
     let second = announcement.ready().await.unwrap();
     assert_eq!(second.state, FiberState::Active);
     assert_ne!(second.generation_id, first.generation_id);
-    source.emit(&ctx, 4).await.unwrap();
+    source
+        .call_async(|source, caller| async move { source.emit(&caller, 4).await })
+        .await
+        .unwrap()
+        .unwrap();
 
     events.dispose().await.unwrap();
     assert_eq!(
         announcement.ready().await.unwrap().state,
         FiberState::Pending
     );
-    assert!(ctx.lookup_service::<TickSource>().is_err());
+    assert!(ctx.get::<TickSource>().is_err());
     announcement.dispose().await.unwrap();
     hello.dispose().await.unwrap();
     let result = messages.lock().unwrap().clone();

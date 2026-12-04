@@ -19,6 +19,7 @@ use crate::{
 };
 use codeagent_plugin_agent_runtime::v1::application::{AppPlugin, AppService};
 use codeagent_plugin_agent_runtime::v1::recovery::{RecoveryPlugin, RecoveryService};
+use codeagent_plugin_command_management::{CommandConfig, CommandPlugin};
 use codeagent_plugin_configuration_and_feature_flags::{
     FeatureFlagsPlugin, ProfilePlugin, ProfileService, PublishedProfile,
     feature_flags::config_from_process,
@@ -33,9 +34,14 @@ use codeagent_plugin_sandbox_isolation::worker_host::{WorkerHostPlugin, WorkerHo
 use codeagent_plugin_session_management::storage::{
     SessionDeletionFence, SqliteSessionDeletionStore,
 };
+use codeagent_plugin_skill_management::{SkillConfig, SkillPlugin};
+use codeagent_plugin_slash_command::SlashCommandPlugin;
 use configuration_and_feature_flags_contracts::services::feature_flags::FeatureFlagSdk;
 use cordis_rs::Service;
 use core_contracts::PluginId;
+use skill_command_contracts::{
+    CommandCatalogService, SkillCatalogService, SlashCommandRegistryService,
+};
 use std::{io, path::Path, sync::Arc};
 
 mod file_system;
@@ -83,6 +89,29 @@ pub(super) async fn mount(
     let storage = runtime
         .service::<codeagent_plugin_session_management::storage::SqliteStore>()
         .map_err(io::Error::other)?;
+    // Slash-command registry first: skill/command plugins register `/<name>`
+    // into it while applying.
+    let slash_commands = runtime
+        .mount_service::<_, SlashCommandRegistryService>(SlashCommandPlugin, ())
+        .await?;
+    state.bind_slash_commands(slash_commands);
+    let skills = runtime
+        .mount_service::<_, SkillCatalogService>(SkillPlugin, SkillConfig::for_data_dir(data_dir))
+        .await?;
+    state.bind_skills(skills);
+    // 工作目录只用来定位项目级命令。解析不出它时只停用项目级来源，
+    // 不能让整段装配失败：后面还有会话、Turn 等服务要在这里挂载。
+    let command_config = match std::env::current_dir() {
+        Ok(cwd) => CommandConfig::for_cwd(&cwd),
+        Err(error) => {
+            tracing::warn!(error = %error, "current directory unavailable; project-level commands are disabled");
+            CommandConfig::without_project_root()
+        }
+    };
+    let commands = runtime
+        .mount_service::<_, CommandCatalogService>(CommandPlugin, command_config)
+        .await?;
+    state.bind_commands(commands);
     let artifacts = runtime
         .mount_service::<_, SessionArtifactService>(SessionArtifactPlugin, storage.clone())
         .await?;
@@ -168,10 +197,18 @@ async fn mount_permissions(
     use codeagent_plugin_permission::contracts::services::permission_rules::EditPermissionRulesService;
     use codeagent_plugin_permission_approval::contracts::services::permission_approval::PermissionApprovalService;
 
+    // 工具运行时已挂载时，把它的授权范围交给权限插件，权限插件据此登记 plan 模式的两个工具。
+    let permission_config = codeagent_plugin_permission::PermissionConfig {
+        tool_scope: state
+            .tool_runtime
+            .as_ref()
+            .map(|handle| handle.authority.root_scope()),
+        ..Default::default()
+    };
     runtime
         .mount_service::<_, SessionPermissionModeService>(
             codeagent_plugin_permission::PermissionEvaluatePlugin,
-            codeagent_plugin_permission::PermissionConfig::default(),
+            permission_config,
         )
         .await?;
     // 规则编辑服务只在配置模块可读写时提供；没有它时，规则接口和"始终允许"写入规则不可用。
@@ -244,6 +281,12 @@ pub(super) async fn retire(
     storage::retire(runtime).await?;
     file_system::retire(runtime).await?;
     for name in [
+        // 扩展资产最先退役，顺序与挂载时相反：两个目录在 apply 时向斜杠
+        // 注册表注册了 `/<name>`，必须先于注册表卸载，否则注册表会先消失，
+        // 目录手里的 RAII 句柄就无处注销。
+        CommandCatalogService::NAME,
+        SkillCatalogService::NAME,
+        SlashCommandRegistryService::NAME,
         crate::device_credentials::DeviceCredentials::NAME,
         codeagent_plugin_agent_runtime::v2::runtime::AgentRuntime::NAME,
         MemoryService::NAME,
