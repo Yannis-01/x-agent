@@ -268,7 +268,7 @@ impl ContextTokenMeterApi for ContextTokenMeter {
         model: &ModelRef,
         input_only: bool,
     ) -> Result<u64, MeterError> {
-        // TODO(design): `context.pre_usage` / `context.post_usage` 的 waterfall 分发尚未接线——
+        // TODO(design): `pre/context-usage` / `post/context-usage` 的 waterfall 分发尚未接线——
         // 本入口在契约层是同步方法，而 Cordis 同步查询只接受同步订阅方；待契约改为异步后接入。
         Ok(self
             .estimate_breakdown(session_id, messages, tools, model, input_only)?

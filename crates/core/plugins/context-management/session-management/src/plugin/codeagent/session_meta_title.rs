@@ -1,6 +1,6 @@
 //! `session-meta-title` 的 Cordis 适配入口：把 `SessionMetaTitle` 绑定进
 //! `SessionMetaTitleService`，接入模型目录，订阅 `turn.start` 触发标题生成，并把 AI 标题门控
-//! 挂到 `session.meta.change.pre` waterfall 上。
+//! 挂到 `pre/session-meta-change` waterfall 上。
 //!
 //! 服务类型与事件由共享契约层定义，本 crate 只负责生命周期：`prepare` → `inject` 声明
 //! `SessionMetaService`、`SessionService` 依赖与可选的 `LlmRuntime` → `apply` 订阅事件与门控并
@@ -12,7 +12,7 @@
 //! 因此放进本插件代次拥有的后台任务，发布方不等它；插件退役时任务随代次取消，进行中的
 //! 生成不会在退役后落盘。
 //!
-//! 订阅约定：`session.meta.change.pre` 是 waterfall，用 `Listener::around` 订阅——放行时把
+//! 订阅约定：`pre/session-meta-change` 是 waterfall，用 `Listener::around` 订阅——放行时把
 //! 载荷交给 `next`，拦截时直接短路成 `MetaChangeDecision::Reject`。
 //!
 //! 模型目录是可选依赖：`LlmRuntime`（`codeagent.model.catalog`，由模型插件发布）缺席时插件
@@ -170,7 +170,7 @@ fn start_generation(
     }
 }
 
-/// 把 AI 标题门控挂到 `session.meta.change.pre` waterfall：放行交给 `next`，拦截直接短路。
+/// 把 AI 标题门控挂到 `pre/session-meta-change` waterfall：放行交给 `next`，拦截直接短路。
 fn mount_pre_write_gate(
     ctx: &PluginRunContext,
     title: &SessionMetaTitle,

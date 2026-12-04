@@ -270,7 +270,7 @@ impl SessionMeta {
         ))
     }
 
-    /// 面向订阅方的一次生效通知：内部 `change.post` + 对外 `session.updated`。
+    /// 面向订阅方的一次生效通知：内部 `change.post` + 对外 `session/updated`。
     async fn notify_applied(
         &self,
         session_id: &SessionId,

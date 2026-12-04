@@ -2,7 +2,7 @@
 //! 写入规则、显示优先级与 AI 覆盖门控。
 //!
 //! 字段不是 `SessionHeader` 的一部分，一律经 `SessionMetaService` 写入：事实是转录里的
-//! `MetadataChanged` 事件，`session_meta` 表只是可重建的投影，`session.updated` 由 session-meta
+//! `MetadataChanged` 事件，`session_meta` 表只是可重建的投影，`session/updated` 由 session-meta
 //! 在耐久提交后统一发布一次，本插件不重复推送。
 //!
 //! 两条规则都以**数据表**表达，控制流只有一份遍历实现：
@@ -12,7 +12,7 @@
 //!   `CustomTitlePresent`；④ 是写入前对同一张表的重跑。
 //!
 //! 实现范围（本模块已落地）：显示链、占位标题过滤（5 前缀 + 空串/纯空白）、用户命名优先
-//! （`Auto` 被拒 + `ai_title` 覆盖写在 `session.meta.change.pre` 上被拦截 + 写前终点复查），
+//! （`Auto` 被拒 + `ai_title` 覆盖写在 `pre/session-meta-change` 上被拦截 + 写前终点复查），
 //! 以及轮次开始时经模型目录生成 AI 标题（[`SessionMetaTitle::on_turn_started`] /
 //! [`SessionMetaTitle::generate_title`]）：描述从会话消息视图抽取（[`ConversationText`]），
 //! 斜杠命令透传，轮次取消时中止模型调用，每次生成记一条结果日志。
@@ -236,7 +236,7 @@ impl SessionMetaTitle {
     /// 门控①②③在生成前判断，门控④在写入前做终点复查：小模型调用期间用户可能已经重命名。
     /// 返回 `Ok(false)` 表示候选被跳过、没有落盘。
     ///
-    /// 若写入仍被 `session.meta.change.pre` 拦下（并发 rename 恰好落在复查与其后），按跳过处理，
+    /// 若写入仍被 `pre/session-meta-change` 拦下（并发 rename 恰好落在复查与其后），按跳过处理，
     /// 不固化偶发竞争结果。
     pub async fn save_ai_title(
         &self,
@@ -372,7 +372,7 @@ impl SessionMetaTitle {
         );
     }
 
-    /// 固化候选并返回落盘的标题；被门控④或 `session.meta.change.pre` 拦下时返回 `None`。
+    /// 固化候选并返回落盘的标题；被门控④或 `pre/session-meta-change` 拦下时返回 `None`。
     async fn persist(
         &self,
         session_id: &SessionId,
@@ -498,7 +498,7 @@ impl SessionMetaTitle {
         context
     }
 
-    /// `session.meta.change.pre` 上的门控：用户命名后拒绝 `ai_title` 的覆盖写（AR-ST-04）。
+    /// `pre/session-meta-change` 上的门控：用户命名后拒绝 `ai_title` 的覆盖写（AR-ST-04）。
     ///
     /// 读取不到用户命名时同样拒绝——小模型超时/限速/投影故障属于预期运维失败，不固化偶发
     /// 结果比覆盖用户命名安全（AR-ST-02）。
@@ -894,7 +894,7 @@ fn unquote(text: &str) -> &str {
         .unwrap_or(text)
 }
 
-/// 一次 `session.meta.change.pre` 载荷是否在覆盖式写入本插件的 `ai_title`。
+/// 一次 `pre/session-meta-change` 载荷是否在覆盖式写入本插件的 `ai_title`。
 fn is_ai_title_overwrite(payload: &MetaChangePayload) -> bool {
     payload.plugin_name == PLUGIN_NAME
         && payload.name == AI_TITLE

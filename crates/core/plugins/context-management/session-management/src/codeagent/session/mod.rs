@@ -1,8 +1,10 @@
 //! `session` 插件的核心实现：会话注册表、生命周期、消息读写与修订仲裁、查询与检索。
 //!
 //! 消费的服务：`TranscriptService`（转录读写与落盘）、`SessionMetaService`（元数据读取）。
-//! 发布的事件：`session.created`（**仅新建**登记完成；恢复不重发）、`session.state_restored`
-//! （转录恢复后、SessionStart hook 之前）、`session.closed`（dispose 完成）；出口是
+//! 发布的事件：`session/created`（**仅新建**登记完成；恢复不重发）、`session/state-restored`
+//! （转录恢复后、SessionStart hook 之前）、`session/closed`（dispose 完成）、
+//! `message/created`（追加成功的消息，每条一次）与 `message/removed`（被删除或回退移除的
+//! 消息，每条一次）；出口是
 //! [`events::SessionEventSink`] 端口，由 Cordis 适配器转发到事件总线。登记进注册表的会话
 //! 只在显式关闭或销毁时移除，进程不做空闲回收。
 //!

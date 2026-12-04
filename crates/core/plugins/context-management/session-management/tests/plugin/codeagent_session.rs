@@ -1,6 +1,6 @@
 //! `session` / `session-meta` 的 Cordis 适配器端到端测试：真实运行时挂载真实插件，
-//! 覆盖 `session.created` → `session.meta.create` 初值、`state_restored` → 逐条重放与
-//! `session.meta.resume`。
+//! 覆盖 `session/created` → `session-meta/create` 初值、`session/state-restored` → 逐条重放与
+//! `session-meta/resume`。
 
 use super::support;
 use codeagent_plugin_session_management::ContextServiceSnapshot;
@@ -37,7 +37,7 @@ use core_contracts::SessionId;
 use serde_json::json;
 use tokio::runtime::Handle;
 
-/// 业务领域插件：在 `session.meta.create` 里写初值，并记录 create / resume / closed。
+/// 业务领域插件：在 `session-meta/create` 里写初值，并记录 create / resume / closed。
 struct TitleSeeder {
     seen: Arc<Mutex<Vec<String>>>,
 }
@@ -119,7 +119,7 @@ impl Plugin for TitleSeeder {
     }
 }
 
-/// 业务领域插件：把 `ai_title` 在 `session.meta.change.pre` 上改写为 `modified`。
+/// 业务领域插件：把 `ai_title` 在 `pre/session-meta-change` 上改写为 `modified`。
 struct TitleModifier;
 
 impl Plugin for TitleModifier {

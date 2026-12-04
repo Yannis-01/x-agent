@@ -1,6 +1,6 @@
 //! `session-meta-title` 的 Cordis 装配测试：真实运行时挂载 `transcript` / `session-meta` /
 //! `session-meta-title`，验证标题事实经 session-meta 提交、占位标题不落盘、用户命名优先，
-//! `session.meta.change.pre` 上的 AI 覆盖门控真的接进了 waterfall，以及 `turn.start` 在后台
+//! `pre/session-meta-change` 上的 AI 覆盖门控真的接进了 waterfall，以及 `turn.start` 在后台
 //! 触发标题生成。消息视图由内存版 `SessionService` 提供。
 
 use codeagent_plugin_session_management::ContextServiceSnapshot;
@@ -444,7 +444,7 @@ async fn turn_start_for_an_unregistered_session_is_ignored() {
     mounted.dispose().await;
 }
 
-/// AI 标题落盘后由 session-meta 发布一次 `session.updated`。
+/// AI 标题落盘后由 session-meta 发布一次 `session/updated`。
 #[tokio::test]
 async fn an_ai_title_is_announced_as_session_updated() {
     let dir = tempfile::tempdir().unwrap();
@@ -509,7 +509,7 @@ async fn an_ai_title_is_announced_as_session_updated() {
     mounted.dispose().await;
 }
 
-/// 等到本会话出现携带 `ai_title` 变更项的 `session.updated`；超时返回 `None`。
+/// 等到本会话出现携带 `ai_title` 变更项的 `session/updated`；超时返回 `None`。
 async fn ai_title_update(
     updates: &Arc<std::sync::Mutex<Vec<SessionMetaUpdatedPayload>>>,
     session: &SessionId,

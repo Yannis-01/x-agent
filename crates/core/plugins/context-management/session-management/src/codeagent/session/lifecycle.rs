@@ -193,7 +193,7 @@ impl Session {
         generation: u64,
         init: Option<EntryInput>,
     ) -> Result<SessionHandle, SessionError> {
-        // 登记成功后立刻打开元数据门闩：此后到达的 `session.meta.create` 初值写入才被允许。
+        // 登记成功后立刻打开元数据门闩：此后到达的 `session-meta/create` 初值写入才被允许。
         self.inner.meta.lifecycle.session_opened(&session_id);
         let registry = &self.inner.registry;
         let cleanup_session = session_id.clone();
@@ -262,7 +262,7 @@ impl Session {
         }
         // 恢复同样开启新的元数据代次：门闩先于 `state_restored` 的异步重建，重建期间写入即可用。
         self.inner.meta.lifecycle.session_opened(session_id);
-        // ⑤ 只发布 `state_restored`：恢复不是新建，不重发 `created`（否则 `session.meta.create`
+        // ⑤ 只发布 `state_restored`：恢复不是新建，不重发 `created`（否则 `session-meta/create`
         //    的初值逻辑会在每次恢复时覆盖已持久化的元数据）。
         self.inner
             .events

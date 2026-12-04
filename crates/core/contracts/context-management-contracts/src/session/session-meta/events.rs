@@ -1,16 +1,16 @@
 //! session-meta 的 hook 载荷、决策与对外通知载荷。
 //!
-//! `session.meta.create`、`session.meta.change.pre`、`session.meta.change.post`、
-//! `session.meta.resume` 都是**内部** hook，不作为公共事件协议；对外只发布一次
-//! [`SessionMetaUpdatedPayload`]（公共事件 `session.updated`）。
+//! `session-meta/create`、`pre/session-meta-change`、`post/session-meta-change`、
+//! `session-meta/resume` 都是**内部** hook，不作为公共事件协议；对外只发布一次
+//! [`SessionMetaUpdatedPayload`]（公共事件 `session/updated`）。
 
 use crate::SessionId;
 use serde::{Deserialize, Serialize};
 
 use super::{MetaChangedEntry, MetaKey, MetaValue};
 
-/// 元数据变更前通过 `waterfall` 发布 `session.meta.change.pre`。
-/// 元数据生效后通过 `emit` 发布 `session.meta.change.post`。
+/// 元数据变更前通过 `waterfall` 发布 `pre/session-meta-change`。
+/// 元数据生效后通过 `emit` 发布 `post/session-meta-change`。
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MetaChangePayload {
     pub session_id: SessionId,
@@ -23,7 +23,7 @@ pub struct MetaChangePayload {
     pub source: super::MetaChangeSource,
 }
 
-/// `session.meta.change.pre` 的订阅方返回值。Modify 传给下一个订阅方，Reject 终止本次变更。
+/// `pre/session-meta-change` 的订阅方返回值。Modify 传给下一个订阅方，Reject 终止本次变更。
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum MetaChangeDecision {
@@ -32,13 +32,13 @@ pub enum MetaChangeDecision {
     Reject { reason: String },
 }
 
-/// 收到 `session.created` 后通过 `waterfall` 发布 `session.meta.create`，等待各插件写入初值。
+/// 收到 `session/created` 后通过 `waterfall` 发布 `session-meta/create`，等待各插件写入初值。
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MetaCreatePayload {
     pub session_id: SessionId,
 }
 
-/// `session.meta.create` 等待全部订阅方的返回值。
+/// `session-meta/create` 等待全部订阅方的返回值。
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum MetaCreateDecision {
@@ -46,7 +46,7 @@ pub enum MetaCreateDecision {
     Reject { reason: String },
 }
 
-/// 元数据投影恢复结束后通过 `emit` 发布 `session.meta.resume`（内部 hook）。
+/// 元数据投影恢复结束后通过 `emit` 发布 `session-meta/resume`（内部 hook）。
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MetaResumePayload {
     pub session_id: SessionId,
@@ -71,9 +71,9 @@ pub struct MetaResumeFailure {
     pub reason: String,
 }
 
-/// 对外发布的元数据变更通知（公共事件 `session.updated`）。
+/// 对外发布的元数据变更通知（公共事件 `session/updated`）。
 ///
-/// `session-meta-title`、`session-worktree` 等领域插件不再各自发送公共 `session.updated`，
+/// `session-meta-title`、`session-worktree` 等领域插件不再各自发送公共 `session/updated`，
 /// 统一由 session-meta 在事件耐久提交并刷新 projection-cache 之后发布一次。并发中被更晚的
 /// 提交越过时不再补发（避免用旧修订发通知），订阅方以 transcript 修订读取事实。
 #[derive(Clone, Debug, Serialize, Deserialize)]

@@ -42,10 +42,10 @@ impl Event for SessionMetaResumeEvent {
     type Output = ();
 }
 
-/// 元数据变更的对外通知，经 `emit` 分发；线上公共事件名为 `session.updated`。
+/// 元数据变更的对外通知，经 `emit` 分发；对外 SSE 事件名为 `session.updated`。
 ///
 /// 由 session-meta 在 `MetadataChanged` 耐久提交并刷新 projection-cache 之后发布一次；
-/// 领域插件不再各自发布公共 `session.updated`。
+/// 领域插件不再各自发布公共 `session/updated`。
 ///
 /// 载荷里的 `metadata_projection_revision` 只是辅助水位（并发下可能重复），订阅方比较先后
 /// 请用 `transcript_revision`。并发中被更晚提交越过的写入不再补发通知。

@@ -1,5 +1,5 @@
 //! `session-meta` 的集成测试：事实写入顺序、幂等、projection-cache 命中/落后/失效、旧条目投影、
-//! 删除墓碑、内部 hook 与对外 `session.updated` 的边界。
+//! 删除墓碑、内部 hook 与对外 `session/updated` 的边界。
 //!
 //! 事实源用真正的契约层 `Transcript` + 内存后端（可断言 append 顺序、operation_id、
 //! expected_revision 与 reading 范围）；projection-cache 用内存 SQLite 并包一层记录写入顺序、
@@ -42,7 +42,7 @@ enum Policy {
     Reject(String),
 }
 
-/// 记录内部 hook 与对外 `session.updated` 的假事件端口。
+/// 记录内部 hook 与对外 `session/updated` 的假事件端口。
 #[derive(Default)]
 struct FakeEventPort {
     /// 内部 hook 的调用记录，形如 `pre:name:set:value`。
@@ -859,7 +859,7 @@ async fn higher_revision_survives_a_slower_lower_revision_commit() {
     assert_eq!(entries[2]["value"], json!("fast"));
 }
 
-/// 并发回归：被更晚提交越过的写入不再补发 `session.updated`，避免用旧修订发通知。
+/// 并发回归：被更晚提交越过的写入不再补发 `session/updated`，避免用旧修订发通知。
 #[tokio::test]
 async fn a_superseded_commit_does_not_emit_a_second_session_updated() {
     let h = harness();
@@ -988,7 +988,7 @@ async fn an_older_projection_cannot_downgrade_the_rows() {
 
 // ---- 关闭语义与锁回收 ----
 
-/// 恢复不是新建：`session.meta.create` 只在新会话上运行一次，恢复只重建投影，不覆盖已有值。
+/// 恢复不是新建：`session-meta/create` 只在新会话上运行一次，恢复只重建投影，不覆盖已有值。
 #[tokio::test]
 async fn restoring_a_session_does_not_replay_the_create_hook() {
     let h = harness();

@@ -4,14 +4,14 @@
 //! cache：读取优先命中内存投影，落后时从 checkpoint 之后补 replay，缺失、版本不兼容或不可信
 //! 时从事件日志完整重建。本插件不拥有 `SessionHeader`，不声明标题、cwd、worktree、tag 等
 //! 业务字段，也不解析扩展值的语义——字段 schema 归写入方插件，经内部
-//! `session.meta.change.pre` hook 表达。
+//! `pre/session-meta-change` hook 表达。
 //!
 //! 消费的服务：`TranscriptService`（追加 `MetadataChanged`、读取事件）。
-//! 对外公共事件：`session.updated`（每次耐久提交后发布一次）。
-//! 内部 hook：`session.meta.create` / `session.meta.change.pre` / `session.meta.change.post` /
-//! `session.meta.resume`，不作为公共事件协议。
-//! 订阅的事件：`session.created`（**仅新建**时触发 create hook）、`session.state_restored`
-//! （校验 cache 并补 replay/重建，不重跑初值 hook）、`session.closed`（在会话写锁内标记关闭
+//! 对外公共事件：`session/updated`（每次耐久提交后发布一次）。
+//! 内部 hook：`session-meta/create` / `pre/session-meta-change` / `post/session-meta-change` /
+//! `session-meta/resume`，不作为公共事件协议。
+//! 订阅的事件：`session/created`（**仅新建**时触发 create hook）、`session/state-restored`
+//! （校验 cache 并补 replay/重建，不重跑初值 hook）、`session/closed`（在会话写锁内标记关闭
 //! 并清理内存投影）。
 //!
 //! 已知限制：

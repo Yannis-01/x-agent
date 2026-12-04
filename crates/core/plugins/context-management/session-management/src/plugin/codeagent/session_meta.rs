@@ -6,13 +6,13 @@
 //! 调用方只依赖 `core-services` 即可按 `SessionMetaService::NAME` 解析，不需要依赖本插件。
 //!
 //! 订阅约定（供业务领域插件遵循）：
-//! - `session.meta.create` 与 `session.meta.change.pre` 是 waterfall：用 `Listener::mapper`
+//! - `session-meta/create` 与 `pre/session-meta-change` 是 waterfall：用 `Listener::mapper`
 //!   订阅（返回改写后的载荷即 `Modify`，返回 `Err(CallbackError::new(reason))` 视为拦截），
 //!   或用 `Listener::around` 短路返回 `Ok(MetaChangeDecision::Reject { .. })`；
-//! - `session.created` / `session.state_restored` / `session.closed` /
-//!   `session.meta.change.post` / `session.meta.resume` 是内部通知：用 `Listener::new` 订阅；
-//! - 对外公共通知只有 `session.updated`（`SessionMetaUpdatedEvent`），由本插件在事件耐久
-//!   提交并刷新 projection-cache 之后发布一次；领域插件不再各自发送公共 `session.updated`。
+//! - `session/created` / `session/state-restored` / `session/closed` /
+//!   `post/session-meta-change` / `session-meta/resume` 是内部通知：用 `Listener::new` 订阅；
+//! - 对外公共通知只有 `session/updated`（`SessionMetaUpdatedEvent`），由本插件在事件耐久
+//!   提交并刷新 projection-cache 之后发布一次；领域插件不再各自发送公共 `session/updated`。
 
 use std::convert::Infallible;
 use std::sync::{Arc, Mutex};
@@ -124,7 +124,7 @@ impl Plugin for SessionMetaPlugin {
     }
 }
 
-/// 把 `MetaEventPort` 映射到 `session.meta.*` 内部 hook 与公共 `session.updated`。
+/// 把 `MetaEventPort` 映射到 `session-meta/*`、`pre|post/session-meta-change` 内部 hook 与公共 `session/updated`。
 struct CordisMetaEvents {
     ctx: Context,
 }
