@@ -2,8 +2,7 @@ use codeagent_plugin_model_custom::{
     CustomModelConfig, CustomModelPlugin, CustomModels, Factory, ProviderRegistration,
 };
 use cordis_plugin_sdk::{
-    Context, FiberState, PreparedPlugin, Runtime, Service, ServiceVisibility,
-    sdk::PropertyContextExt,
+    Context, FiberState, PreparedPlugin, Runtime, Service, sdk::PropertyContextExt,
 };
 use core_contracts::ModelRef;
 use core_contracts::{
@@ -92,13 +91,18 @@ async fn verify_lifecycle() {
         .unwrap();
     assert_eq!(custom.ready().await.unwrap().state, FiberState::Active);
     assert!(context.get::<CustomModels>().is_ok());
-    let models = context
-        .reflect()
-        .get::<LlmRuntime>(ServiceVisibility::Published)
+    let models = context.get::<LlmRuntime>().unwrap();
+    assert_eq!(
+        models
+            .call(|models, _| models.default_model().clone())
+            .unwrap(),
+        default
+    );
+    let [provider]: [ModelProviderInfo; 1] = models
+        .call(|models, _| models.providers())
         .unwrap()
+        .try_into()
         .unwrap();
-    assert_eq!(models.default_model(), &default);
-    let [provider]: [ModelProviderInfo; 1] = models.providers().try_into().unwrap();
     assert_eq!(provider.id, "volcano");
     assert_eq!(provider.models, [DEFAULT_MODEL, SECOND_MODEL]);
 
@@ -114,7 +118,10 @@ async fn verify_lifecycle() {
         "owner".into(),
     );
     for model in [&default, &glm] {
-        let mut prepared = models.bind_model(model).unwrap();
+        let mut prepared = models
+            .call(|models, _| models.bind_model(model))
+            .unwrap()
+            .unwrap();
         let chunks: Vec<_> = prepared
             .dispatch_chunks(request(), call.clone())
             .unwrap()
@@ -130,9 +137,16 @@ async fn verify_lifecycle() {
         ));
     }
 
-    let mut prepared = models.bind_model(&glm).unwrap();
+    let mut prepared = models
+        .call(|models, _| models.bind_model(&glm))
+        .unwrap()
+        .unwrap();
     assert!(custom.dispose().await.unwrap().cleanup_failures.is_empty());
-    assert!(models.providers().is_empty());
+    assert!(
+        models
+            .call(|models, _| models.providers().is_empty())
+            .unwrap()
+    );
     assert!(context.get::<CustomModels>().is_err());
     assert!(matches!(
         prepared.dispatch_chunks(request(), call),
@@ -143,7 +157,11 @@ async fn verify_lifecycle() {
     owner.dispose().await.unwrap();
 }
 
-async fn verify_registration_conflict(context: &Context, models: &LlmRuntime, glm: ModelRef) {
+async fn verify_registration_conflict(
+    context: &Context,
+    models: &cordis_plugin_sdk::ServiceRef<LlmRuntime>,
+    glm: ModelRef,
+) {
     let occupied = ModelProviderInfo {
         id: glm.provider_id,
         name: "Occupied".into(),
@@ -152,7 +170,10 @@ async fn verify_registration_conflict(context: &Context, models: &LlmRuntime, gl
     };
     let adapter: Arc<dyn ModelAdapter> = Arc::new(OccupiedRoute);
     let reservation = models
-        .register_adapter(occupied.clone(), [(glm.model_id, adapter)].into())
+        .call(|models, _| {
+            models.register_adapter(occupied.clone(), [(glm.model_id, adapter)].into())
+        })
+        .unwrap()
         .unwrap();
     // 已有同名网关时保持原目录，避免半挂载的代次替换。
     let failed = context
@@ -178,11 +199,18 @@ async fn verify_registration_conflict(context: &Context, models: &LlmRuntime, gl
         "{:?}",
         failure.cause,
     );
-    assert_eq!(models.providers(), [occupied]);
+    assert_eq!(
+        models.call(|models, _| models.providers()).unwrap(),
+        [occupied]
+    );
     assert!(context.get::<CustomModels>().is_err());
     failed.dispose().await.unwrap();
     drop(reservation);
-    assert!(models.providers().is_empty());
+    assert!(
+        models
+            .call(|models, _| models.providers().is_empty())
+            .unwrap()
+    );
 }
 
 fn load_config() -> CustomModelConfig {

@@ -22,6 +22,7 @@ async fn manager(runtime: &Runtime) -> (FiberHandle, Arc<PluginManagerService>) 
         .spawn(PreparedPlugin::prepare(PluginManagerPlugin, HostCompatibility::default()).unwrap())
         .await
         .unwrap();
+    // WorkerProbeFence owns Arc<PluginManagerService> across probes and retirement.
     (
         fiber,
         context

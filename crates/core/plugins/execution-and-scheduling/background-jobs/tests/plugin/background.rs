@@ -15,6 +15,7 @@ async fn retirement_stops_jobs_and_waits_for_their_persistent_tail() {
         .spawn(PreparedPlugin::prepare(FileMaintenancePlugin, signal).unwrap())
         .await
         .unwrap();
+    // Test the job registry rejection during retirement independently of Cordis call admission.
     let jobs = ctx
         .reflect()
         .get::<FileMaintenanceService>(cordis_plugin_sdk::ServiceVisibility::Published)
@@ -50,17 +51,16 @@ async fn primary_write_stop_reaches_all_jobs_without_retiring_the_plugin() {
         .spawn(PreparedPlugin::prepare(FileMaintenancePlugin, signal).unwrap())
         .await
         .unwrap();
-    let jobs = ctx
-        .reflect()
-        .get::<FileMaintenanceService>(cordis_plugin_sdk::ServiceVisibility::Published)
-        .unwrap()
-        .unwrap();
+    let jobs = ctx.get::<FileMaintenanceService>().unwrap();
     let start = || {
-        jobs.start(|mut stop| {
-            tokio::spawn(async move {
-                stop.wait_for(|stopped| *stopped).await.unwrap();
+        jobs.call(|jobs, _| {
+            jobs.start(|mut stop| {
+                tokio::spawn(async move {
+                    stop.wait_for(|stopped| *stopped).await.unwrap();
+                })
             })
         })
+        .unwrap()
         .unwrap()
     };
     let first = start();
@@ -99,12 +99,14 @@ async fn wasi_health_reports_job_failure_in_stop_and_disposal_report() {
         .spawn(cordis_plugin_sdk::PreparedPlugin::prepare(WasiHealthPlugin, config).unwrap())
         .await
         .unwrap();
-    let service = ctx
-        .reflect()
-        .get::<WasiHealthService>(cordis_plugin_sdk::ServiceVisibility::Published)
-        .unwrap()
-        .unwrap();
-    assert!(service.stop_and_join().await.is_err());
+    let service = ctx.get::<WasiHealthService>().unwrap();
+    assert!(
+        service
+            .call_async(|service, _| async move { service.stop_and_join().await })
+            .await
+            .unwrap()
+            .is_err()
+    );
     let report = fiber.dispose().await.unwrap();
     assert!(matches!(report.cleanup_failures.as_ref(), [failure]
         if matches!(failure.kind(), cordis_plugin_sdk::CleanupFailureKind::Action(error) if error.is::<io::Error>())));
@@ -119,19 +121,21 @@ async fn launch_callback_can_reenter_the_same_public_service() {
         .spawn(PreparedPlugin::prepare(FileMaintenancePlugin, signal).unwrap())
         .await
         .unwrap();
-    let jobs = ctx
-        .reflect()
-        .get::<FileMaintenanceService>(cordis_plugin_sdk::ServiceVisibility::Published)
-        .unwrap()
-        .unwrap();
+    let jobs = ctx.get::<FileMaintenanceService>().unwrap();
     let nested = jobs.clone();
     let completion = jobs
-        .start(move |_| {
-            let child = nested.start(|_| tokio::spawn(async {})).unwrap();
-            tokio::spawn(async move {
-                child.await.unwrap();
+        .call(|jobs, _| {
+            jobs.start(move |_| {
+                let child = nested
+                    .call(|nested, _| nested.start(|_| tokio::spawn(async {})))
+                    .unwrap()
+                    .unwrap();
+                tokio::spawn(async move {
+                    child.await.unwrap();
+                })
             })
         })
+        .unwrap()
         .unwrap();
     completion.await.unwrap();
     fiber.dispose().await.unwrap();
@@ -146,18 +150,15 @@ async fn a_panicking_launch_callback_does_not_poison_or_leak_the_registry() {
         .spawn(PreparedPlugin::prepare(FileMaintenancePlugin, signal).unwrap())
         .await
         .unwrap();
-    let jobs = ctx
-        .reflect()
-        .get::<FileMaintenanceService>(cordis_plugin_sdk::ServiceVisibility::Published)
-        .unwrap()
-        .unwrap();
+    let jobs = ctx.get::<FileMaintenanceService>().unwrap();
     assert!(
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(
-            || jobs.start(|_| panic!("fixture launch failure"))
+            || jobs.call(|jobs, _| jobs.start(|_| panic!("fixture launch failure")))
         ))
         .is_err()
     );
-    jobs.start(|_| tokio::spawn(async {}))
+    jobs.call(|jobs, _| jobs.start(|_| tokio::spawn(async {})))
+        .unwrap()
         .unwrap()
         .await
         .unwrap();

@@ -12,11 +12,7 @@ async fn mounted_manager_routes_only_an_admitted_and_ready_verified_version() {
         .spawn(PreparedPlugin::prepare(PluginManagerPlugin, HostCompatibility::default()).unwrap())
         .await
         .unwrap();
-    let service = ctx
-        .reflect()
-        .get::<PluginManagerService>(cordis_plugin_sdk::ServiceVisibility::Published)
-        .unwrap()
-        .unwrap();
+    let service = ctx.get::<PluginManagerService>().unwrap();
     let (manifest, checksums, signature, trust) = signed_fixture();
     let bytes = archive(&[
         ("worker.exe", b"fixture only"),
@@ -24,8 +20,14 @@ async fn mounted_manager_routes_only_an_admitted_and_ready_verified_version() {
         ("manifest.yaml", manifest.as_bytes()),
         ("checksums.json", &checksums),
     ]);
-    let package = service.verify_package(&bytes, &trust).unwrap();
-    let mut router = service.new_router().unwrap();
+    let package = service
+        .call(|service, _| service.verify_package(&bytes, &trust))
+        .unwrap()
+        .unwrap();
+    let mut router = service
+        .call(|service, _| service.new_router())
+        .unwrap()
+        .unwrap();
     let id = &package.plugin().manifest.plugin_id;
     let version = &package.plugin().manifest.plugin_version;
 
@@ -69,11 +71,10 @@ async fn routed_selection_stays_pinned_but_retired_managers_grant_no_new_selecti
     ));
     assert_eq!(*first, "v1");
     assert_eq!(
-        *ctx.reflect()
-            .get::<PluginManagerService>(cordis_plugin_sdk::ServiceVisibility::Published)
+        *ctx.get::<PluginManagerService>()
             .unwrap()
+            .call(|manager, _| manager.select_route(|| active.clone()))
             .unwrap()
-            .select_route(|| active.clone())
             .unwrap(),
         "v2"
     );
@@ -88,6 +89,7 @@ async fn selection_waiting_for_the_route_table_cannot_escape_retirement() {
         .spawn(PreparedPlugin::prepare(PluginManagerPlugin, HostCompatibility::default()).unwrap())
         .await
         .unwrap();
+    // Do not pin the publication: the backend must recheck retirement after the route lock opens.
     let service = ctx
         .reflect()
         .get::<PluginManagerService>(cordis_plugin_sdk::ServiceVisibility::Published)

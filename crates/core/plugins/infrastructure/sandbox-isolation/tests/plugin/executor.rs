@@ -33,11 +33,10 @@ async fn executor_reconverges_when_its_worker_host_is_replaced() {
         .unwrap();
     assert_eq!(executor.ready().await.unwrap().state, FiberState::Active);
     assert!(
-        ctx.reflect()
-            .get::<ExecutorService>(cordis_plugin_sdk::ServiceVisibility::Published)
+        ctx.get::<ExecutorService>()
             .unwrap()
+            .call(|executor, _| executor.is_available())
             .unwrap()
-            .is_available()
     );
     assert!(!old.is_available());
 

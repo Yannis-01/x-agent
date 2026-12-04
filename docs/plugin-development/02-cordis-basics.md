@@ -96,7 +96,11 @@ cargo run --locked -p codeagent-plugin-tutorial --example hello -- Ada
 cargo test --locked -p codeagent-plugin-tutorial --example hello
 ```
 
-第一条输出 `Hello, Ada!`。测试验证发布前查找失败、发布后可调用、卸载后再次查找失败。普通调用使用 `get().call(...)`，调用期间的提供方保留由框架处理。测试还单独检查宿主目录反射 `reflect().get::<S>(ServiceVisibility::Published)` 返回的数据快照：其 `Arc` 可在撤回后继续读数据，因此快照不能用来替代受生命周期保护的服务调用。
+第一条输出 `Hello, Ada!`。测试验证发布前查找失败、发布后可调用、卸载后再次查找失败。
+
+普通调用使用 `get().call(...)`，调用期间的提供方保留由框架处理，测试也遵循这一约定。配置、派生句柄和可克隆的服务值在 `call` 中提取。接收接口要求 `Arc<S>`、比较 Arc 身份，或需要不可克隆的旧服务验证其自身退役保护时，才使用目录反射。
+
+测试还单独检查 `reflect().get::<S>(ServiceVisibility::Published)` 返回的数据快照：其 `Arc` 可在撤回后继续读数据，因此快照不能替代受生命周期保护的服务调用。
 
 如果以后依赖其他 `Service`，在函数插件上追加 `.inject(InjectSpec::none().require::<S>())`（`S` 是实际类型）。依赖缺失时 Fiber 可以处于 Pending；检查实际状态再使用能力。排查查找失败时依次核对依赖、Service 类型、Realm 和 Fiber 状态。
 

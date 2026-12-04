@@ -391,6 +391,7 @@ async fn model_advertises_only_selected_definitions_from_the_native_catalog() {
         .spawn(PreparedPlugin::prepare(TextToolCatalogPlugin, ()).unwrap())
         .await
         .unwrap();
+    // with_tool_catalog() owns Arc<TextToolCatalog>; this is host assembly.
     let catalog = runtime_context
         .reflect()
         .get::<TextToolCatalog>(ServiceVisibility::Published)

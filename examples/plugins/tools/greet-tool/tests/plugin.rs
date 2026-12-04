@@ -15,32 +15,32 @@ async fn greet_plugin_publishes_configured_tool_and_withdraws_it_on_dispose() {
         uppercase: true,
     };
     let fiber = context.plugin(GreetToolPlugin, config).await.unwrap();
-    let catalog = context
-        .reflect()
-        .get::<ToolCatalog>(cordis_rs::ServiceVisibility::Published)
-        .unwrap()
-        .unwrap();
-    assert_eq!(catalog.descriptors()[0].name, "greet");
-    assert_eq!(
-        catalog
-            .invoke("greet", r#"{"name":" Ada "}"#.into())
-            .unwrap(),
-        "WELCOME, ADA!"
-    );
+    let catalog = context.get::<ToolCatalog>().unwrap();
+    catalog
+        .call(|catalog, _| {
+            assert_eq!(catalog.descriptors()[0].name, "greet");
+            assert_eq!(
+                catalog
+                    .invoke("greet", r#"{"name":" Ada "}"#.into())
+                    .unwrap(),
+                "WELCOME, ADA!"
+            );
 
-    for invalid in [
-        "Ada",
-        r#""Ada""#,
-        "{}",
-        r#"{"name":7}"#,
-        r#"{"name":"  "}"#,
-        r#"{"name":"Ada","extra":true}"#,
-    ] {
-        assert!(matches!(
-            catalog.invoke("greet", invalid.into()),
-            Err(ToolCatalogError::InvocationFailed(_))
-        ));
-    }
+            for invalid in [
+                "Ada",
+                r#""Ada""#,
+                "{}",
+                r#"{"name":7}"#,
+                r#"{"name":"  "}"#,
+                r#"{"name":"Ada","extra":true}"#,
+            ] {
+                assert!(matches!(
+                    catalog.invoke("greet", invalid.into()),
+                    Err(ToolCatalogError::InvocationFailed(_))
+                ));
+            }
+        })
+        .unwrap();
     fiber.dispose().await.unwrap();
     assert!(context.get::<ToolCatalog>().is_err());
 }

@@ -24,13 +24,13 @@ async fn state_identity_tracks_the_actual_gateway_and_old_generations_stay_close
     drop(held);
     assert!(!old.owns_gateway(&independent));
     fiber.restart().await.unwrap();
-    let current = ctx
-        .reflect()
-        .get::<PolicyService>(cordis_plugin_sdk::ServiceVisibility::Published)
-        .unwrap()
-        .unwrap();
-    assert!(current.owns_gateway(&gateway));
-    assert!(current.lock().is_some());
+    let current = ctx.get::<PolicyService>().unwrap();
+    assert!(
+        current
+            .call(|current, _| current.owns_gateway(&gateway))
+            .unwrap()
+    );
+    assert!(current.call(|current, _| current.lock().is_some()).unwrap());
     assert!(old.lock().is_none());
     fiber.dispose().await.unwrap();
 }

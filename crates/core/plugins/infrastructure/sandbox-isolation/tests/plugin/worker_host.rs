@@ -24,10 +24,11 @@ async fn worker_host_publishes_a_live_candidate_factory() {
         .spawn(PreparedPlugin::prepare(WorkerHostPlugin, ()).unwrap())
         .await
         .unwrap();
+    // Retain a value snapshot to test the backend after Cordis withdrawal.
     let service = ctx
-        .reflect()
-        .get::<WorkerHostService>(cordis_plugin_sdk::ServiceVisibility::Published)
+        .get::<WorkerHostService>()
         .unwrap()
+        .call(|service, _| service.clone())
         .unwrap();
     let config = config();
     let snapshot = ConfigManager::new().current();
@@ -99,10 +100,11 @@ async fn retirement_cancels_outbound_handshake_and_closes_cached_connections() {
         .spawn(PreparedPlugin::prepare(WorkerHostPlugin, ()).unwrap())
         .await
         .unwrap();
+    // Retain a value snapshot to test the backend after Cordis withdrawal.
     let service = ctx
-        .reflect()
-        .get::<WorkerHostService>(cordis_plugin_sdk::ServiceVisibility::Published)
+        .get::<WorkerHostService>()
         .unwrap()
+        .call(|service, _| service.clone())
         .unwrap();
     let (client, server) = tokio::io::duplex(32 * 1024);
     let host = LocalWorkerHost::new(config(), Echo, |_| {}).unwrap();
@@ -164,9 +166,9 @@ async fn withdrawing_serve_does_not_report_drain_until_the_original_inbound_io_d
         .await
         .unwrap();
     let service = ctx
-        .reflect()
-        .get::<WorkerHostService>(cordis_plugin_sdk::ServiceVisibility::Published)
+        .get::<WorkerHostService>()
         .unwrap()
+        .call(|service, _| service.clone())
         .unwrap();
     let snapshot = ConfigManager::new().current();
     let host = service

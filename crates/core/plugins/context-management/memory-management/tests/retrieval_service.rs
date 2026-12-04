@@ -105,10 +105,11 @@ async fn retrieval_slot_accepts_replacement_and_withdrawal_rejects_old_calls() {
         .spawn(PreparedPlugin::prepare(TestMemoryPlugin, ("first", calls.clone())).unwrap())
         .await
         .unwrap();
+    // Retain a value snapshot to test the backend after Cordis withdrawal.
     let retired = context
-        .reflect()
-        .get::<MemoryService>(cordis_plugin_sdk::ServiceVisibility::Published)
+        .get::<MemoryService>()
         .unwrap()
+        .call(|service, _| service.clone())
         .unwrap();
     let mut no_workspace = call.clone();
     no_workspace.workspace_id = None;
@@ -154,13 +155,13 @@ async fn retrieval_slot_accepts_replacement_and_withdrawal_rejects_old_calls() {
         .spawn(PreparedPlugin::prepare(SqliteMemoryPlugin, ()).unwrap())
         .await
         .unwrap();
-    let replacement = context
-        .reflect()
-        .get::<MemoryService>(cordis_plugin_sdk::ServiceVisibility::Published)
-        .unwrap()
-        .unwrap();
+    let replacement = context.get::<MemoryService>().unwrap();
     assert_eq!(
-        replacement.search(&call, "match", limits).unwrap()[0].reference_id,
+        replacement
+            .call(|replacement, _| replacement.search(&call, "match", limits))
+            .unwrap()
+            .unwrap()[0]
+            .reference_id,
         "replacement"
     );
     assert_eq!(calls.load(Ordering::Relaxed), 1);

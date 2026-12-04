@@ -33,10 +33,11 @@ async fn retirement_closes_sse_and_upgraded_websocket_before_drain_finishes() {
             .spawn(PreparedPlugin::prepare(EdgePlugin, ()).unwrap())
             .await
             .unwrap();
+        // Serving must observe backend retirement without pinning the Cordis publication.
         let service = ctx
-            .reflect()
-            .get::<EdgeService>(cordis_plugin_sdk::ServiceVisibility::Published)
+            .get::<EdgeService>()
             .unwrap()
+            .call(|service, _| service.clone())
             .unwrap();
         let router = Router::new()
             .route(
@@ -135,10 +136,11 @@ async fn retirement_closes_the_socket_but_drains_an_already_admitted_operation()
         .spawn(PreparedPlugin::prepare(EdgePlugin, ()).unwrap())
         .await
         .unwrap();
+    // The backend owns draining; do not hold a Cordis call across withdrawal.
     let service = ctx
-        .reflect()
-        .get::<EdgeService>(cordis_plugin_sdk::ServiceVisibility::Published)
+        .get::<EdgeService>()
         .unwrap()
+        .call(|service, _| service.clone())
         .unwrap();
     let entered = Arc::new(Notify::new());
     let release = Arc::new(Notify::new());

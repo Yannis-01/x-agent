@@ -33,10 +33,7 @@ async fn memory_requires_sqlite_and_searches_the_committed_scope() {
     let memory = timeout(Duration::from_secs(5), async {
         let mut revision = prior_revision;
         loop {
-            if let Ok(Some(memory)) = context
-                .reflect()
-                .get::<MemoryService>(cordis_plugin_sdk::ServiceVisibility::Published)
-            {
+            if let Ok(memory) = context.get::<MemoryService>() {
                 break memory;
             }
             revision = memory_fiber.wait_state(revision).await.unwrap().revision;
@@ -66,14 +63,17 @@ async fn memory_requires_sqlite_and_searches_the_committed_scope() {
         )
         .unwrap();
     let hits = memory
-        .search(
-            &call,
-            "CAFE",
-            MemorySearchLimits {
-                max_results: 1,
-                max_snippet_bytes: 100,
-            },
-        )
+        .call(|memory, _| {
+            memory.search(
+                &call,
+                "CAFE",
+                MemorySearchLimits {
+                    max_results: 1,
+                    max_snippet_bytes: 100,
+                },
+            )
+        })
+        .unwrap()
         .unwrap();
     assert_eq!(hits[0].reference_id, "memory");
 

@@ -124,11 +124,10 @@ async fn a_retired_reader_cannot_return_a_download_or_borrow_a_replacement() {
     );
     assert_eq!(
         context
-            .reflect()
-            .get::<SessionArtifactService>(cordis_rs::ServiceVisibility::Published)
+            .get::<SessionArtifactService>()
             .unwrap()
+            .call(|service, _| service.list_artifacts(SCOPE, None, 1))
             .unwrap()
-            .list_artifacts(SCOPE, None, 1)
             .unwrap()
             .len(),
         1

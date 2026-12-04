@@ -19,6 +19,7 @@ async fn http_server_retirement_releases_its_port_even_with_a_retained_service()
         .spawn(PreparedPlugin::prepare(plugin, ()).unwrap())
         .await
         .unwrap();
+    // Deliberately retain the service Arc: it must not keep the retired listener alive.
     let original = ctx
         .reflect()
         .get::<HttpServerService>(cordis_plugin_sdk::ServiceVisibility::Published)
@@ -99,11 +100,11 @@ async fn check_idle_event_stream(retire: bool) {
         .unwrap();
     fiber.ready().await.unwrap();
     let http = ctx
-        .reflect()
-        .get::<HttpServerService>(cordis_plugin_sdk::ServiceVisibility::Published)
+        .get::<HttpServerService>()
         .unwrap()
+        .call(|service, _| service.0.clone())
         .unwrap();
-    let address = http.0.local_addr().unwrap();
+    let address = http.local_addr().unwrap();
     let app = Router::new().route(
         "/events",
         get(|| async {
@@ -129,14 +130,13 @@ async fn check_idle_event_stream(retire: bool) {
     );
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let serving = tokio::spawn(async move {
-        http.0
-            .serve(
-                app,
-                Box::pin(async {
-                    let _ = stopped.await;
-                }),
-            )
-            .await
+        http.serve(
+            app,
+            Box::pin(async {
+                let _ = stopped.await;
+            }),
+        )
+        .await
     });
     let mut client = TcpStream::connect(address).await.unwrap();
     client

@@ -15,12 +15,8 @@ async fn mounted_provider(tools: Vec<TextOperation>) -> (LoopbackModelService, F
         .spawn(PreparedPlugin::prepare(LoopbackModelPlugin, provider).unwrap())
         .await
         .unwrap();
-    let service = context
-        .reflect()
-        .get::<LoopbackModelService>(cordis_rs::ServiceVisibility::Published)
-        .unwrap()
-        .unwrap();
-    (service.as_ref().clone(), fiber)
+    let service = context.get::<LoopbackModelService>().unwrap();
+    (service.call(|service, _| service.clone()).unwrap(), fiber)
 }
 
 fn saved(snapshot: &DispatchSnapshot) -> TurnProviderBinding {

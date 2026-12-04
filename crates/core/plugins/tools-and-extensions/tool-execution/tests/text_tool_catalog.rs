@@ -16,23 +16,23 @@ async fn catalog_lists_canonical_text_operations_and_strict_input_shape() {
         .await
         .unwrap();
 
-    let catalog = context
-        .reflect()
-        .get::<TextToolCatalog>(cordis_plugin_sdk::ServiceVisibility::Published)
-        .unwrap()
+    let catalog = context.get::<TextToolCatalog>().unwrap();
+    catalog
+        .call(|catalog, _| {
+            let names = TEXT_OPERATIONS.map(|operation| catalog.definition(operation).name);
+            assert_eq!(names, ["uppercase", "count_characters", "save_artifact"]);
+            assert_eq!(
+                catalog.definition(TextOperation::SaveArtifact).description,
+                "Save a text artifact for this turn. Requires user approval."
+            );
+            assert_eq!(catalog.input_schema()["required"][0], "text");
+            assert_eq!(
+                catalog.input_schema()["properties"]["text"]["type"],
+                "string"
+            );
+            assert_eq!(catalog.input_schema()["additionalProperties"], false);
+        })
         .unwrap();
-    let names = TEXT_OPERATIONS.map(|operation| catalog.definition(operation).name);
-    assert_eq!(names, ["uppercase", "count_characters", "save_artifact"]);
-    assert_eq!(
-        catalog.definition(TextOperation::SaveArtifact).description,
-        "Save a text artifact for this turn. Requires user approval."
-    );
-    assert_eq!(catalog.input_schema()["required"][0], "text");
-    assert_eq!(
-        catalog.input_schema()["properties"]["text"]["type"],
-        "string"
-    );
-    assert_eq!(catalog.input_schema()["additionalProperties"], false);
 
     fiber.dispose().await.unwrap();
     assert!(context.get::<TextToolCatalog>().is_err());

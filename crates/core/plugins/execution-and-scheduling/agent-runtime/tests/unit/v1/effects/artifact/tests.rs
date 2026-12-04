@@ -55,6 +55,7 @@ async fn mounted_artifact(
         .spawn(PreparedPlugin::prepare(ArtifactPlugin, config).unwrap())
         .await
         .unwrap();
+    // The replacement test compares the published Arc identities; drain tests retain the old value.
     let gateway = context
         .reflect()
         .get::<ArtifactGateway>(cordis_plugin_sdk::ServiceVisibility::Published)

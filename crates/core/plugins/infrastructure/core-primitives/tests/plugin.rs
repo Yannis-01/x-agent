@@ -11,10 +11,11 @@ async fn scope_retirement_rejects_new_mounts_and_drains_an_admitted_mount() {
         .activate(&ctx, CorePrimitivesPlugin, Default::default())
         .await
         .unwrap();
+    // Retain a value snapshot to test the backend after Cordis withdrawal.
     let service = ctx
-        .reflect()
-        .get::<CorePrimitivesService>(cordis_plugin_sdk::ServiceVisibility::Published)
+        .get::<CorePrimitivesService>()
         .unwrap()
+        .call(|service, _| service.clone())
         .unwrap();
     let admitted = service.admit_mount().unwrap();
     let retirement = activation.deactivate();

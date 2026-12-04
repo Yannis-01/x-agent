@@ -13,9 +13,9 @@ async fn command_dispatch_is_published_once_and_stale_views_do_not_dispatch() {
         .await
         .unwrap();
     let commands = ctx
-        .reflect()
-        .get::<CliCommandsService>(cordis_plugin_sdk::ServiceVisibility::Published)
+        .get::<CliCommandsService>()
         .unwrap()
+        .call(|service, _| service.clone())
         .unwrap();
     assert_eq!(
         commands.classify(Some(OsStr::new("install-plugin"))),

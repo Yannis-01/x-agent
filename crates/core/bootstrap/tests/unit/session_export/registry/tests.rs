@@ -49,6 +49,7 @@ async fn export_never_exposes_download_for_mismatched_or_retired_receipt_service
         )
         .await
         .unwrap();
+    // SessionExports must observe the backend error after withdrawal, not a Cordis call error.
     let store = context
         .reflect()
         .get::<SessionExportService>(cordis_rs::ServiceVisibility::Published)

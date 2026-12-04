@@ -13,9 +13,9 @@ async fn a_published_runtime_scope_stops_observation_when_its_generation_is_reti
         .await
         .unwrap();
     let service = ctx
-        .reflect()
-        .get::<PluginFrameworkService>(cordis_plugin_sdk::ServiceVisibility::Published)
+        .get::<PluginFrameworkService>()
         .unwrap()
+        .call(|service, _| service.clone())
         .unwrap();
     assert_eq!(service.snapshot().unwrap().active_fibers, 0);
     assert!(

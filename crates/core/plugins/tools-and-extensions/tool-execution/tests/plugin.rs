@@ -22,13 +22,13 @@ async fn tool_plugin_publishes_registered_descriptors_and_handlers() {
         .await
         .unwrap();
 
-    let service = context
-        .reflect()
-        .get::<ToolCatalog>(cordis_plugin_sdk::ServiceVisibility::Published)
-        .unwrap()
+    let service = context.get::<ToolCatalog>().unwrap();
+    service
+        .call(|service, _| {
+            assert_eq!(service.descriptors(), [echo]);
+            assert_eq!(service.invoke("echo", "fixture".into()).unwrap(), "fixture");
+        })
         .unwrap();
-    assert_eq!(service.descriptors(), [echo]);
-    assert_eq!(service.invoke("echo", "fixture".into()).unwrap(), "fixture");
 
     fiber.dispose().await.unwrap();
     assert!(context.get::<ToolCatalog>().is_err());

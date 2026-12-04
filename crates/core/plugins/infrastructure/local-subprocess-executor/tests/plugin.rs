@@ -69,10 +69,11 @@ async fn retired_services_reject_new_work_and_remount_does_not_revive_them() {
         .await
         .unwrap();
     assert_eq!(activation.state().state, FiberState::Active);
+    // Retain a value snapshot to test the backend after Cordis withdrawal.
     let old = ctx
-        .reflect()
-        .get::<SubprocessExecutorService>(cordis_plugin_sdk::ServiceVisibility::Published)
+        .get::<SubprocessExecutorService>()
         .unwrap()
+        .call(|service, _| service.clone())
         .unwrap();
     let program = fixture_program();
     assert!(
@@ -107,12 +108,11 @@ async fn retired_services_reject_new_work_and_remount_does_not_revive_them() {
         old.spawn(long_running_spec()),
         Err(SubprocessError::Unavailable)
     ));
-    let current = ctx
-        .reflect()
-        .get::<SubprocessExecutorService>(cordis_plugin_sdk::ServiceVisibility::Published)
+    let current = ctx.get::<SubprocessExecutorService>().unwrap();
+    let running = current
+        .call(|current, _| current.spawn(long_running_spec()))
         .unwrap()
         .unwrap();
-    let running = current.spawn(long_running_spec()).unwrap();
     replacement.dispose().await.unwrap();
     running.wait().await.unwrap();
 }
@@ -162,9 +162,9 @@ async fn failed_termination_cannot_be_forgotten_as_successful_plugin_drain() {
         .await
         .unwrap();
     let service = ctx
-        .reflect()
-        .get::<SubprocessExecutorService>(cordis_plugin_sdk::ServiceVisibility::Published)
+        .get::<SubprocessExecutorService>()
         .unwrap()
+        .call(|service, _| service.clone())
         .unwrap();
     let directory = tempfile::tempdir().unwrap();
     let ready = directory.path().join("ready");
@@ -233,11 +233,7 @@ async fn failed_termination_cannot_be_forgotten_as_successful_plugin_drain() {
         .spawn(PreparedPlugin::prepare(LocalSubprocessExecutorPlugin, host.executor()).unwrap())
         .await
         .unwrap();
-    let remounted = ctx
-        .reflect()
-        .get::<SubprocessExecutorService>(cordis_plugin_sdk::ServiceVisibility::Published)
-        .unwrap()
-        .unwrap();
+    let remounted = ctx.get::<SubprocessExecutorService>().unwrap();
     let bypass = directory.path().join("capacity-bypass");
     let mut bypass_request = long_running_spec();
     #[cfg(windows)]
@@ -261,7 +257,9 @@ async fn failed_termination_cannot_be_forgotten_as_successful_plugin_drain() {
     );
     assert!(
         matches!(
-            remounted.spawn(bypass_request),
+            remounted
+                .call(|remounted, _| remounted.spawn(bypass_request))
+                .unwrap(),
             Err(SubprocessError::Unavailable)
         ),
         "same Host remount must not reset capacity"

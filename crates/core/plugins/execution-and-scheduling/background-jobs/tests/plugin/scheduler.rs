@@ -33,6 +33,7 @@ async fn retiring_scheduler_delivers_stop_and_waits_for_the_persisted_tail() {
         )
         .await
         .unwrap();
+    // Keep the old scheduler to verify its own start() gate while its tail is draining.
     let service = ctx
         .reflect()
         .get::<SchedulerService>(cordis_plugin_sdk::ServiceVisibility::Published)
@@ -69,17 +70,22 @@ async fn timeout_leaves_the_instance_lock_with_the_live_tail() {
         .spawn(PreparedPlugin::prepare(SchedulerPlugin::new(), (launcher, Duration::ZERO)).unwrap())
         .await
         .unwrap();
-    let service = ctx
-        .reflect()
-        .get::<SchedulerService>(cordis_plugin_sdk::ServiceVisibility::Published)
-        .unwrap()
-        .unwrap();
+    let service = ctx.get::<SchedulerService>().unwrap();
     let (_parent, signal) = watch::channel(false);
     let lock = Arc::new(tempfile::tempfile().unwrap());
     let live = Arc::downgrade(&lock);
-    service.start((), signal, lock).unwrap();
+    service
+        .call(|service, _| service.start((), signal, lock))
+        .unwrap()
+        .unwrap();
 
-    assert!(matches!(service.drain().await, Err(DrainError::TimedOut)));
+    assert!(matches!(
+        service
+            .call_async(|service, _| async move { service.drain().await })
+            .await
+            .unwrap(),
+        Err(DrainError::TimedOut)
+    ));
     assert!(live.upgrade().is_some());
     let report = fiber.dispose().await.unwrap();
     assert_eq!(report.cleanup_failures.len(), 1);

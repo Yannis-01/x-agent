@@ -486,9 +486,9 @@ async fn host_retirement_sends_cancel_and_receives_ack_before_closing_outbound_i
         .await
         .unwrap();
     let service = ctx
-        .reflect()
-        .get::<WorkerHostService>(cordis_plugin_sdk::ServiceVisibility::Published)
+        .get::<WorkerHostService>()
         .unwrap()
+        .call(|service, _| service.clone())
         .unwrap();
     let activity = Arc::new(Activity::default());
     let (caller, callee) = tokio::io::duplex(32 * 1024);

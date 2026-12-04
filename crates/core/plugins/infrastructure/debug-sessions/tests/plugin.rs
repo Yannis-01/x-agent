@@ -19,9 +19,9 @@ async fn debug_view_follows_its_runtime_scope_dependency_and_closes_old_handles(
         .unwrap();
     assert_eq!(debug.ready().await.unwrap().state, FiberState::Active);
     let old = ctx
-        .reflect()
-        .get::<DebugSessionsService>(cordis_plugin_sdk::ServiceVisibility::Published)
+        .get::<DebugSessionsService>()
         .unwrap()
+        .call(|service, _| service.clone())
         .unwrap();
     assert!(old.snapshot().is_some());
     framework.dispose().await.unwrap();

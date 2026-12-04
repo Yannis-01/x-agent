@@ -17,6 +17,7 @@ async fn drain_waits_for_a_launch_to_register_and_reap_its_worker() {
         .spawn(PreparedPlugin::prepare(ExecutorPlugin, ()).unwrap())
         .await
         .unwrap();
+    // Observe backend cancellation while a launch lease is registering during retirement.
     let service = ctx
         .reflect()
         .get::<ExecutorService>(cordis_plugin_sdk::ServiceVisibility::Published)

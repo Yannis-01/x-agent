@@ -39,11 +39,7 @@ async fn primary_fault_stops_wasi_probes_but_only_explicit_shutdown_stops_worker
         .spawn(PreparedPlugin::prepare(WorkerSupervisionPlugin, worker_config).unwrap())
         .await
         .unwrap();
-    let worker = context
-        .reflect()
-        .get::<WorkerSupervisionService>(cordis_rs::ServiceVisibility::Published)
-        .unwrap()
-        .unwrap();
+    let worker = context.get::<WorkerSupervisionService>().unwrap();
     let (wasi_stopping, wasi_stop) = oneshot::channel();
     let (release_probe, probe_release) = oneshot::channel();
     let wasi_config = WasiHealthConfig {
@@ -63,11 +59,7 @@ async fn primary_fault_stops_wasi_probes_but_only_explicit_shutdown_stops_worker
         .spawn(PreparedPlugin::prepare(WasiHealthPlugin, wasi_config).unwrap())
         .await
         .unwrap();
-    let health = context
-        .reflect()
-        .get::<WasiHealthService>(cordis_rs::ServiceVisibility::Published)
-        .unwrap()
-        .unwrap();
+    let health = context.get::<WasiHealthService>().unwrap();
 
     primary.send_replace(true);
     timeout(Duration::from_secs(2), wasi_stop)
@@ -80,7 +72,12 @@ async fn primary_fault_stops_wasi_probes_but_only_explicit_shutdown_stops_worker
         .unwrap()
         .unwrap();
     assert!(crate::service::lock_data_dir(&data).is_err());
-    let stop = tokio::spawn(async move { worker.stop_and_join().await });
+    let stop = tokio::spawn(async move {
+        worker
+            .call_async(|worker, _| async move { worker.stop_and_join().await })
+            .await
+            .unwrap()
+    });
     timeout(Duration::from_secs(2), worker_stop)
         .await
         .unwrap()
@@ -92,7 +89,11 @@ async fn primary_fault_stops_wasi_probes_but_only_explicit_shutdown_stops_worker
     workers.dispose().await.unwrap();
     assert!(crate::service::lock_data_dir(&data).is_err());
     release_probe.send(()).unwrap();
-    health.stop_and_join().await.unwrap();
+    health
+        .call_async(|health, _| async move { health.stop_and_join().await })
+        .await
+        .unwrap()
+        .unwrap();
     wasi.dispose().await.unwrap();
     assert!(crate::service::lock_data_dir(&data).is_ok());
 }
@@ -126,6 +127,7 @@ async fn retiring_worker_supervision_waits_for_both_jobs_even_if_one_fails() {
         .spawn(PreparedPlugin::prepare(WorkerSupervisionPlugin, config).unwrap())
         .await
         .unwrap();
+    // Join the retiring backend itself; a ServiceRef would reject the call before its drain runs.
     let service = context
         .reflect()
         .get::<WorkerSupervisionService>(cordis_rs::ServiceVisibility::Published)

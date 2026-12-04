@@ -10,7 +10,7 @@
 
 - Cordis 框架（`cordis-rs`、`cordis-plugin-sdk`、`cordis-loader`）及其文档、API 生成链路和分层门禁在独立工程 CodeAgent-Cordis 维护；不在本仓修改、复制其实现或接口清单。
 - 本仓通过根 `Cargo.toml` 的 `[workspace.dependencies]` 以 git 依赖引入：`git = "ssh://git@atomgit.com/rit-cac/CodeAgent-Cordis.git", tag = "v0.3.0"`，各 crate 写 `workspace = true`。标签与 `cordis-rs` 的版本号一致；升级时改标签并用 `cargo update` 重新解析，`Cargo.lock` 记录标签解析到的提交。开发者和 CI 需要对该仓库的 SSH 读权限；本机联调可在根 `Cargo.toml` 用 `[patch."ssh://git@atomgit.com/rit-cac/CodeAgent-Cordis.git"]` 指向本地检出，但补丁不提交。
-- Cordis 服务业务调用使用 `get` 返回的 `ServiceRef` 及 `call`/`call_async`；宿主装配和测试需要原始服务值时，显式使用目录反射并处理缺失值。生产代码、测试和示例均不得使用 Cordis 已移除的 `lookup_service`、`try_service`、`peek_service`；静态门禁只报告有 Cordis 类型或构造来源证据的调用，无法归因的接收者由全目标编译验证。提交前运行 `cargo check --workspace --all-targets --locked`。
+- Cordis 服务业务调用使用 `get` 返回的 `ServiceRef` 及 `call`/`call_async`；测试中的业务调用同样遵循此约定。配置、派生端口和拥有所有权的副本通过 `call` 提取；只有宿主接收接口要求 `Arc<S>`、比较服务的 Arc 身份，或必须持有不可克隆的旧服务验证其自身退役保护时，才显式使用目录反射并处理缺失值。生产代码、测试和示例均不得使用 Cordis 已移除的 `lookup_service`、`try_service`、`peek_service`；静态门禁只报告有 Cordis 类型或构造来源证据的调用，无法归因的接收者由全目标编译验证。提交前运行 `cargo check --workspace --all-targets --locked`。
 - 插件只使用 `cordis-plugin-sdk`。`bootstrap`、`core-runtime-services` 和 `apps/server` 的测试可直接使用 `cordis-rs`。客户端（`clients/`、`core-sdk`）不得依赖 Cordis。
 - 企业宿主在独立工作区接入 FlagHubSDK，通过 Core 的特性开关接口注入 provider。Core 的 Cargo 清单和锁文件不得引入 FlagHubSDK，包括测试和间接依赖。
 - `python -B scripts/check_plugin_boundaries.py` 将外部 Git 依赖限定为 CodeAgent-Cordis 的框架包与 CodeAgentContracts 的契约包。路径依赖不得离开工作区。

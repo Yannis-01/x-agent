@@ -55,12 +55,14 @@ async fn the_same_service_slot_accepts_a_replacement_without_reopening_old_handl
         .spawn(PreparedPlugin::prepare(EventReadPlugin, Arc::new(Reader(11))).unwrap())
         .await
         .unwrap();
-    let current = ctx
-        .reflect()
-        .get::<EventReadService>(cordis_plugin_sdk::ServiceVisibility::Published)
-        .unwrap()
-        .unwrap();
-    assert_eq!(consumer::head(&current).unwrap(), Some(11));
+    let current = ctx.get::<EventReadService>().unwrap();
+    assert_eq!(
+        current
+            .call(|current, _| consumer::head(current))
+            .unwrap()
+            .unwrap(),
+        Some(11)
+    );
     assert!(consumer::head(&old).is_err());
     replacement.dispose().await.unwrap();
 }

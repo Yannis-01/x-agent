@@ -55,10 +55,11 @@ async fn maintenance_control_uses_real_ports_and_closes_old_write_admission_on_r
         snapshot_schema: "codeagent.snapshot.v1".into(),
     };
     let activation = Factory.activate(&ctx, ControlPlugin, config).await.unwrap();
+    // Retain a value snapshot to test the backend after Cordis withdrawal.
     let control = ctx
-        .reflect()
-        .get::<MaintenanceControl>(cordis_plugin_sdk::ServiceVisibility::Published)
+        .get::<MaintenanceControl>()
         .unwrap()
+        .call(|service, _| service.clone())
         .unwrap();
     assert!(control.is_active());
     drop(control.admit().unwrap());

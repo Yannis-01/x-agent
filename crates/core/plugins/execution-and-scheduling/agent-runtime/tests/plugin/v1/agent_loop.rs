@@ -69,19 +69,20 @@ async fn minimal_core_and_plugin_use_the_same_injected_execution_ports() {
 
     // 独立内核和插件入口只接收本轮选中的能力，模型替换后无需重建 Fiber。
     assert_eq!(execute(Kernel::text_only(&Model("独立"))).await, "独立");
-    let service = context
-        .reflect()
-        .get::<KernelService>(cordis_plugin_sdk::ServiceVisibility::Published)
-        .unwrap()
+    let service = context.get::<KernelService>().unwrap();
+    service
+        .call_async(|service, _| async move {
+            assert_eq!(
+                execute(service.kernel(&Model("模型甲"), &EmptyToolGateway).unwrap()).await,
+                "模型甲"
+            );
+            assert_eq!(
+                execute(service.kernel(&Model("模型乙"), &EmptyToolGateway).unwrap()).await,
+                "模型乙"
+            );
+        })
+        .await
         .unwrap();
-    assert_eq!(
-        execute(service.kernel(&Model("模型甲"), &EmptyToolGateway).unwrap()).await,
-        "模型甲"
-    );
-    assert_eq!(
-        execute(service.kernel(&Model("模型乙"), &EmptyToolGateway).unwrap()).await,
-        "模型乙"
-    );
     assert_eq!(plugin.state().state, FiberState::Active);
 
     dispose_all([plugin, persistence, policy]).await;
@@ -114,15 +115,13 @@ async fn required_services_and_retired_generations_gate_new_kernel_executions() 
         .get::<KernelService>(cordis_plugin_sdk::ServiceVisibility::Published)
         .unwrap()
         .unwrap();
-    let old_policy = context
-        .reflect()
-        .get::<Policy>(cordis_plugin_sdk::ServiceVisibility::Published)
-        .unwrap()
-        .unwrap();
+    let old_policy = context.get::<Policy>().unwrap();
     assert!(old_kernel.is_available());
 
     // 策略代次拒收后，内核即使尚未收到发布撤回通知，也不能接纳新执行。
-    old_policy.0.store(false, Ordering::Release);
+    old_policy
+        .call(|policy, _| policy.0.store(false, Ordering::Release))
+        .unwrap();
     assert!(
         old_kernel
             .kernel(&Model("拒绝"), &EmptyToolGateway)
