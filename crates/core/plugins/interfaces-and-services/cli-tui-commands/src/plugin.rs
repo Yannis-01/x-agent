@@ -14,7 +14,7 @@ use cmdline_contracts::{
     CommandIntent, CommandRegistry, CommandResult, CommandSpec,
 };
 use cordis_plugin_sdk::{Context, GenerationCancellation, InjectSpec, Plugin, PluginRunContext};
-use tokio::process::Command;
+use tokio::process::{Child, Command};
 #[cfg(unix)]
 use tokio::signal::unix::{SignalKind, signal};
 
@@ -107,7 +107,7 @@ impl CommandGroupBackend for TuiCommand {
                 _ = terminate => None,
             };
             let Some(status) = status else {
-                child.kill().await.map_err(|error| {
+                stop_child(&mut child).await.map_err(|error| {
                     CommandError(format!("could not stop codeagent-tui: {error}"))
                 })?;
                 return Err(CommandError("the terminal command was cancelled".into()));
@@ -121,6 +121,32 @@ impl CommandGroupBackend for TuiCommand {
             Ok(CommandResult::new(serde_json::Value::Null, ""))
         })
     }
+}
+
+async fn stop_child(child: &mut Child) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use rustix::{
+            io::Errno,
+            process::{Pid, Signal, kill_process},
+        };
+        use std::time::Duration;
+
+        const TERMINAL_RESTORE_GRACE: Duration = Duration::from_secs(2);
+        if let Some(pid) = child
+            .id()
+            .and_then(|id| i32::try_from(id).ok())
+            .and_then(Pid::from_raw)
+        {
+            // Give the TUI a chance to restore the inherited terminal before escalating.
+            if matches!(kill_process(pid, Signal::TERM), Ok(()) | Err(Errno::SRCH))
+                && let Ok(status) = tokio::time::timeout(TERMINAL_RESTORE_GRACE, child.wait()).await
+            {
+                return status.map(|_| ());
+            }
+        }
+    }
+    child.kill().await
 }
 
 fn tui_executable(current: &Path, configured: Option<OsString>) -> io::Result<PathBuf> {

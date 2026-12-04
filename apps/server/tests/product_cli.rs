@@ -267,7 +267,18 @@ fn sdv_codeagent_forwards_interactive_argv_and_keeps_management_priority() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn sdv_codeagent_terminates_and_reaps_tui_on_sigterm() {
+async fn sdv_codeagent_lets_tui_restore_its_terminal_on_sigterm() {
+    assert!(terminate_tui("trap 'printf restored > \"$2\"; exit 0' TERM").await);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sdv_codeagent_reaps_tui_that_ignores_sigterm() {
+    assert!(!terminate_tui("trap '' TERM").await);
+}
+
+#[cfg(unix)]
+async fn terminate_tui(signal_handler: &str) -> bool {
     use rustix::{
         io::Errno,
         process::{Pid, Signal, kill_process, test_kill_process},
@@ -281,15 +292,17 @@ async fn sdv_codeagent_terminates_and_reaps_tui_on_sigterm() {
     let config = tempfile::tempdir().unwrap();
     let executable = config.path().join("tui-wait");
     let pid_file = config.path().join("tui.pid");
+    let restored = config.path().join("tui-restored");
     fs::write(
         &executable,
-        "#!/bin/sh\nprintf '%s\\n' \"$$\" > \"$1\"\nread -r line\n",
+        format!("#!/bin/sh\n{signal_handler}\nprintf '%s\\n' \"$$\" > \"$1\"\nread -r line\n"),
     )
     .unwrap();
     fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
 
     let mut launcher = Command::new(env!("CARGO_BIN_EXE_codeagent"))
         .arg(&pid_file)
+        .arg(&restored)
         .env("CODEAGENT3_CONFIG_DIR", config.path())
         .env("CODEAGENT_TUI_EXECUTABLE", &executable)
         .env("TOKIO_WORKER_THREADS", "2")
@@ -332,6 +345,7 @@ async fn sdv_codeagent_terminates_and_reaps_tui_on_sigterm() {
         "TUI still exists"
     );
     assert_eq!(status.code(), Some(2));
+    restored.exists()
 }
 
 /// SDV for the canonical and compatibility paths for offline authentication.

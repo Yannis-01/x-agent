@@ -974,6 +974,7 @@ dependencies = [
  "cordis-plugin-sdk",
  "core-contracts",
  "core-plugin-catalog",
+ "rustix",
  "same-file",
  "serde_json",
  "tempfile",
