@@ -40,7 +40,7 @@ impl EvaluatePermission {
     /// 根据本次调用资料和插件自己管理的会话权限状态，返回允许、拒绝或需要确认。
     pub async fn evaluate_permission(
         &self,
-        request: FrozenToolCall,
+        mut request: FrozenToolCall,
     ) -> Result<PermissionDecision, PermissionError> {
         // TODO(权限事件生命周期)：上游超时/取消如何传入并影响评估，待真实事件契约确认。
         // 1. 按 sessionId 从本插件的状态表取得会话权限状态（当前模式、工作目录等）。
@@ -58,6 +58,19 @@ impl EvaluatePermission {
         }
         if !mode.is_available(&session).await? {
             return Err(PermissionError::ModeUnavailable(session.binding.mode_id));
+        }
+        // 工具声明的目标路径可能是相对路径，工具自己按会话的工作目录解析；这里按同一个目录补全，
+        // 否则会被当成相对于服务端进程所在的目录，工作目录内的文件就被误判为目录外。
+        if let Some(path) = request
+            .input
+            .get("resolvedFilePath")
+            .and_then(Value::as_str)
+            .filter(|path| !path.trim().is_empty())
+            && Path::new(path).is_relative()
+            && let Some(directory) = &session.session_paths.working_directory
+        {
+            request.input["resolvedFilePath"] =
+                Value::String(directory.join(path).to_string_lossy().into_owned());
         }
         // 3. 读取工具输入里的读写标记和文件路径。
         let read_only = request
