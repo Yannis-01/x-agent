@@ -1,16 +1,17 @@
 //! HTTP routes contributed by trusted, in-process Cordis plugins.
 
 mod api_error;
+mod extractors;
 mod request_directory;
 pub use api_error::{ApiError, ApiErrorCode, InvalidApiError};
+pub use extractors::{Json, Path, Query};
 pub use request_directory::RequestDirectory;
 
+use axum::{Router, handler::Handler};
 pub use axum::{
-    Json,
-    extract::{OriginalUri, Path, Query},
+    extract::OriginalUri,
     http::{Method, StatusCode, header},
 };
-use axum::{Router, handler::Handler};
 use cordis_rs::{FiberHandle, FiberState, PluginRunContext};
 use std::{
     io,
@@ -53,6 +54,8 @@ impl HttpRegistrar {
     }
 
     /// Registers a route for this apply generation. Axum-style path captures are supported.
+    /// Use this crate's [`Path`], [`Query`], and [`Json`] for SDK input errors. Handlers
+    /// that handle Axum rejection types explicitly can import the extractors from Axum.
     /// The host's built-in router has priority for methods it implements.
     /// Plugins enforce any resource-specific authorization in their handlers.
     pub fn register<H, T>(
