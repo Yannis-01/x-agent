@@ -12,8 +12,8 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from release_assets import (  # noqa: E402
-    SIGN_DOMAIN, TAR_SIGN_DOMAIN, ReleaseError, archive_snapshot, inspect_archive, installer_signature_request, package,
-    public_roots, release_bundle, sign_archive, signature_request, verify_archive,
+    SIGN_DOMAIN, TAR_SIGN_DOMAIN, ReleaseError, archive_snapshot, inspect_archive,
+    installer_signature_request, package, public_roots, release_bundle, sign_archive, signature_request, verify_archive,
     write_tar_zst,
 )
 from release import arguments as release_arguments  # noqa: E402
@@ -156,23 +156,34 @@ class ReleaseAssets(unittest.TestCase):
                     self.assertEqual(manifest["tui_revision"], identity["tui_revision"])
                     self.assertEqual(set(manifest["files"]), set(assets))
 
-    def test_standalone_tui_smoke_accepts_older_and_newer_session_diagnostics(self):
+    def test_standalone_tui_smoke_checks_forwarding_and_requires_the_session_id_alias(self):
         with tempfile.TemporaryDirectory() as temporary:
             archive = Path(temporary) / "tui.zip"
             package(archive, {"bin/codeagent.exe": b"launcher", "bin/tui/codeagent-tui.exe": b"tui"},
                     {**self.metadata(), "tui_revision": "a" * 40})
             manifest = inspect_archive(archive)
-            for option in ("--sessions", "--session-id"):
+            for option, alias_supported in (("--sessions", True), ("--session-id", True), ("--sessions", False)):
+                alias_diagnostic = "--session-id requires a value" if alias_supported else "unknown launch option"
                 responses = [
                     CompletedProcess([], 0, stdout="0.1.0 (CodeAgent)\n"),
                     CompletedProcess([], 0, stdout="codeagent-tui 0.1.0\n"),
                     CompletedProcess([], 2, stderr=f"codeagent-tui: launch argument 1: {option} requires a value\n"),
+                    CompletedProcess([], 1, stderr=f"codeagent-tui: launch argument 1: {alias_diagnostic}\n"),
                 ]
-                with self.subTest(option=option), patch("release_smoke.subprocess.run", side_effect=responses) as run:
-                    smoke_tui(archive, manifest)
-                executable, flag = run.call_args.args[0]
-                self.assertEqual(executable.name, "codeagent.exe")
-                self.assertEqual(flag, "--sessions")
+                with (
+                    self.subTest(option=option, alias_supported=alias_supported),
+                    patch("release_smoke.subprocess.run", side_effect=responses) as run,
+                ):
+                    if alias_supported:
+                        smoke_tui(archive, manifest)
+                    else:
+                        with self.assertRaisesRegex(ReleaseError, "does not support the --session-id launch option"):
+                            smoke_tui(archive, manifest)
+                    forwarding_call, alias_call = run.call_args_list[2:]
+                    launcher, session_flag = forwarding_call.args[0]
+                    tui, alias_flag = alias_call.args[0]
+                    self.assertEqual((launcher.name, session_flag), ("codeagent.exe", "--sessions"))
+                    self.assertEqual((tui.name, alias_flag), ("codeagent-tui.exe", "--session-id"))
 
     def test_deterministic_bundle_requires_an_independent_public_key_and_valid_signature(self):
         with tempfile.TemporaryDirectory() as temporary:
