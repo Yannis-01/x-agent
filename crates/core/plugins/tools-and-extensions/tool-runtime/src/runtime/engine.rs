@@ -373,6 +373,7 @@ impl RuntimeEngine {
                         super::rewrite::evaluate(
                             input,
                             &self.context,
+                            rewriter.binding.namespace(),
                             limits.cancellation_poll,
                             limits.max_input_bytes.get(),
                             limits.max_json_depth.get(),

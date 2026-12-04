@@ -4,7 +4,7 @@
 mod fixture;
 use codeagent_plugin_tool_fs::*;
 use fixture::*;
-use tool_execution_contracts::{ToolCatalog, ToolName};
+use tool_execution_contracts::{ToolCatalog, ToolEffect, ToolName};
 
 #[tokio::test]
 async fn suite_registers_every_file_tool_and_withdraws_them_together() {
@@ -35,6 +35,13 @@ async fn suite_registers_every_file_tool_and_withdraws_them_together() {
             .lookup(&ToolName::new(name).unwrap(), &access)
             .unwrap_or_else(|error| panic!("lookup {name}: {error}"));
         assert!(found.is_some(), "{name} was not registered");
+        let effect = found.unwrap().effect;
+        let expected = if name == READ_TOOL_NAME {
+            ToolEffect::ReadOnly
+        } else {
+            ToolEffect::Mutating
+        };
+        assert_eq!(effect, expected, "{name} declared the wrong effect");
     }
 
     owner.dispose().await.unwrap();
