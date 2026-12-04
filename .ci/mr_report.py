@@ -5,9 +5,13 @@ from dataclasses import dataclass, field
 import html
 import json
 import math
+import os
 from pathlib import Path
 import re
+import subprocess
 import sys
+
+from mr_gate_cargo import detailed_diagnostics
 
 
 METRICS = {
@@ -22,6 +26,8 @@ METRICS = {
 }
 GATE_NAMES = {"check": "Cargo Check", "clippy": "Clippy", "doc-check": "文档检查", "fmt": "Rustfmt"}
 FINDINGS = ("added_findings", "existing_findings", "resolved_findings")
+CARGO_STEPS = ("check", "clippy", "doc-check")
+CARGO_CHECKS = tuple(GATE_NAMES[step] for step in CARGO_STEPS)
 
 
 def load_object(path):
@@ -88,12 +94,57 @@ class Check:
         elif self.skipped:
             state, stock = "⏭ 跳过", "—"
         else:
-            state = f"{'🔴' if self.added else '🟢'} {len(self.added)}"
+            state = f"🔴 新增 {len(self.added)} 条{issue_type(self.added)}" if self.added else "🟢 无新增"
             stock = str(len(self.stock))
         return f"| {text(self.name, 80)} | {text(self.scope, 100)} | {state} | {stock} | {self.duration} |"
 
 
-def gate_checks(report, scope, comp, warning):
+def issue_type(findings):
+    levels = {item.get("level") or item.get("severity") for item in findings}
+    if levels == {"warning"}:
+        return "警告"
+    if levels == {"error"}:
+        return "错误"
+    return "问题"
+
+
+def package_scope(directory, packages, base):
+    scope = f"检查 {len(packages)} 个包（含改动包及依赖它们的包）"
+    if not packages or not re.fullmatch(r"[0-9a-fA-F]{40}", base or ""):
+        return scope
+    # Use the same staged pre-merge and Cargo package roots as the scope selector.
+    metadata = load_object(directory / "cache/cargo-workspace-metadata.json").get("metadata")
+    if not isinstance(metadata, dict) or not metadata.get("workspace_root"):
+        return scope
+    root = Path(metadata["workspace_root"])
+    members = set(metadata.get("workspace_members") or [])
+    roots = {}
+    for package in metadata.get("packages") or []:
+        if package.get("id") in members and package.get("name") in packages:
+            manifest = Path(package.get("manifest_path") or "")
+            if manifest.is_relative_to(root):
+                roots[manifest.parent.relative_to(root)] = package["name"]
+    if set(roots.values()) != set(packages):
+        return scope
+    changes = subprocess.run(["git", "diff", "--cached", "--no-renames", "--name-only", "-z", base, "--"],
+                             capture_output=True)
+    if changes.returncode or not changes.stdout:
+        return scope
+    direct = set()
+    for path in changes.stdout.rstrip(b"\0").split(b"\0"):
+        owner = next((roots[d] for d in Path(os.fsdecode(path)).parents if d in roots), None)
+        if owner is None:
+            return scope
+        direct.add(owner)
+    return f"检查 {len(packages)} 个包（本次改动 {len(direct)} 个，依赖它们的 {len(packages) - len(direct)} 个）"
+
+
+def diagnostic_key(item):
+    return (item.get("path") or item.get("file"), item.get("line"), item.get("column"),
+            item.get("code"), item.get("level"), item.get("message"))
+
+
+def gate_checks(report, scope, comp, warning, directory, expected_base):
     reason = warning or comparison_error(comp, gate=True)
     steps = report.get("steps")
     if not records(steps):
@@ -119,14 +170,16 @@ def gate_checks(report, scope, comp, warning):
             for item in comp.get(field_name, []):
                 groups[item["step"]][field_name].append(item)
     checks = []
+    packages = scope.get("packages")
+    selected = (package_scope(directory, packages, expected_base)
+                if scope.get("mode") == "packages" and isinstance(packages, list) else "改动包及反向依赖")
     for name in dict.fromkeys([*latest, *groups]):
         step = latest.get(name, {})
         group = groups[name]
         label = GATE_NAMES.get(name, name)
         description = "BotGate"
-        if name in ("check", "clippy", "doc-check") and scope.get("mode") == "packages":
-            packages = scope.get("packages")
-            description = f"改动包及反向依赖（{len(packages)} 个包）" if isinstance(packages, list) else "改动包及反向依赖"
+        if name in CARGO_STEPS and scope.get("mode") == "packages":
+            description = selected
         elif scope.get("mode") == "workspace" and name in GATE_NAMES:
             description = "全仓"
         ms = step.get("durationMs")
@@ -138,6 +191,14 @@ def gate_checks(report, scope, comp, warning):
         if not check.reason and (check.unknown or step.get("status") not in ("passed", "failed", "skipped")):
             check.reason = "缺少完整检查结果。"
         check.skipped = step.get("status") == "skipped"
+        if name in CARGO_STEPS and step.get("rawLog") and (check.added or check.stock):
+            root = Path(report.get("cwd") or Path.cwd())
+            raw = detailed_diagnostics(step.copy(), directory, root)
+            rendered = {diagnostic_key(d): d["rendered"] for d in raw or [] if d.get("rendered")}
+            for item in (*check.added, *check.stock):
+                original = rendered.get(diagnostic_key(item))
+                if original:
+                    item["rendered"] = original
         if check.reason and not check.unknown:
             diagnostics = step.get("diagnostics")
             if records(diagnostics):
@@ -205,6 +266,55 @@ def finding_lines(items, *, names=False):
     for check, findings in items:
         for finding in findings:
             yield finding_line(check.name if names else "", finding)
+
+
+def collect_evidence(checks, field_name):
+    evidence = {}
+    for check in checks:
+        for item in getattr(check, field_name):
+            # Only the three Cargo tools share rustc diagnostics. A rule without
+            # a precise source location is not evidence of the same occurrence.
+            key = diagnostic_key(item)
+            same_source = (check.name in CARGO_CHECKS and item.get("kind") == "diagnostic"
+                           and key[0] and key[1] and key[2])
+            identity = key if same_source else len(evidence)
+            if identity not in evidence:
+                evidence[identity] = (item, [])
+            previous, names = evidence[identity]
+            if check.name not in names:
+                names.append(check.name)
+            if item.get("rendered") and not previous.get("rendered"):
+                evidence[identity] = (item, names)
+    return list(evidence.values())
+
+
+def raw_evidence(entries):
+    # rustc can underline multiple primary spans in one rendered message.
+    # Count each confirmed location, but print that source excerpt only once.
+    excerpts = defaultdict(int)
+    for item, names in entries:
+        if item.get("rendered"):
+            excerpts[(item["rendered"], tuple(names))] += 1
+    for item, names in entries:
+        rule = item.get("code") or item.get("rule_id")
+        label = " · ".join(filter(None, (text(rule, 100), "、".join(text(n, 80) for n in names))))
+        original = item.get("rendered")
+        if original:
+            count = excerpts.pop((original, tuple(names)), 0)
+            if not count:
+                continue
+            if count > 1:
+                label += f" · {count} 个位置"
+        else:
+            location = item.get("location") or {}
+            path = item.get("path") or item.get("file")
+            if path:
+                place = ":".join(str(v) for v in (path, item.get("line") or location.get("start_line"),
+                                                  item.get("column") or location.get("start_column")) if v)
+                label += " · " + text(place, 250)
+            original = item.get("message") or item.get("evidence") or json.dumps(item, ensure_ascii=False)
+        # Escape only for HTML display. Keep tool output, spacing, source and help together.
+        yield f"{label}\n\n<pre>{html.escape(str(original).rstrip(), quote=False)}</pre>\n"
 
 
 def value_text(value, unit, delta=False):
@@ -288,11 +398,10 @@ def render(directory, gate_rc, gate_duration, warning="", wiki_path=None, expect
     if gate_rc not in (0, 1, None) and not warning:
         warning = f"BotGate 异常退出（退出码 {gate_rc}）。"
     checks = gate_checks(load_object(directory / "report.json"), load_object(directory / "gate-scope.json"),
-                         gates, warning)
+                         gates, warning, directory, expected_base)
     measurement = metric_check(metric, metrics)
-    first = ("Cargo Check", "Clippy", "文档检查")
-    checks = [c for name in first for c in checks if c.name == name] + [measurement] + [
-        c for c in checks if c.name not in first
+    checks = [c for name in CARGO_CHECKS for c in checks if c.name == name] + [measurement] + [
+        c for c in checks if c.name not in CARGO_CHECKS
     ]
     if wiki_path is not None:
         confirmed = [c for c in checks if expected_base and
@@ -318,15 +427,19 @@ def render(directory, gate_rc, gate_duration, warning="", wiki_path=None, expect
             break
         rows.append(row)
         label = text(check.name, 80)
-        if check.added:
-            blocks.append((f"{label} · {len(check.added)} 条新增问题", finding_lines([(check, check.added)]), expand_added))
         if check.reason:
             blocks.append((f"{label} · 未完整比较", incomplete_details(check), False))
-    for field_name, title in (("stock", "查看存量问题"), ("fixed", "已解决的问题")):
-        items = [(check, getattr(check, field_name)) for check in checks if getattr(check, field_name)]
-        count = sum(len(findings) for _, findings in items)
-        if count:
-            blocks.append((f"{title}（{count} 项）", finding_lines(items, names=True), False))
+    added = collect_evidence(checks, "added")
+    if added:
+        title = f"本次新增 · 去重后 {len(added)} 条{issue_type([item for item, _ in added])}"
+        blocks.insert(0, (title, raw_evidence(added), expand_added))
+    stock = collect_evidence(checks, "stock")
+    if stock:
+        blocks.append((f"查看存量问题（各检查项合计 {sum(len(c.stock) for c in checks)} 条）",
+                       raw_evidence(stock), False))
+    fixed = [(check, check.fixed) for check in checks if check.fixed]
+    if fixed:
+        blocks.append((f"已解决的问题（{sum(len(f) for _, f in fixed)} 项）", finding_lines(fixed, names=True), False))
     if not measurement.reason and any(metrics["metric_deltas"].values()):
         blocks.append(("全仓指标变化", metric_changes(metric, metrics), False))
 
@@ -335,16 +448,19 @@ def render(directory, gate_rc, gate_duration, warning="", wiki_path=None, expect
     result = [header, "", *rows]
     if blocks:
         markup = sum(len(title) + 120 for title, _, _ in blocks)
-        budget = max(0, min(6500, (43000 - sum(map(len, result)) - markup) // len(blocks)))
-        for title, evidence, opened in blocks:
+        budget = max(0, 43000 - sum(map(len, result)) - markup)
+        for index, (title, evidence, opened) in enumerate(blocks):
             result.extend(["", "<details open>" if opened else "<details>", f"<summary>{title}</summary>", ""])
-            remaining = budget
+            reserve = (len(blocks) - index - 1) * 2000
+            remaining = max(0, budget - reserve) if index == 0 and added else budget // (len(blocks) - index)
             for line in evidence:
-                remaining -= len(line) + 1
-                if remaining < 0:
+                cost = len(line) + 1
+                if remaining < cost:
                     result.append("完整明细见归档检查报告。")
                     break
                 result.append(line)
+                remaining -= cost
+                budget -= cost
             result.extend(["", "</details>"])
     return "\n".join(result)
 
