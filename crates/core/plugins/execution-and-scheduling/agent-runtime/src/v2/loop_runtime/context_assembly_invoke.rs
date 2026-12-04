@@ -25,6 +25,7 @@ impl LoopEngine {
         } else {
             "main"
         };
+        // 未指定模型时这里是空快照；请求上下文仍按会话装配，模型相关段落由下游按未知模型处理。
         let model = ModelRef {
             provider_id: agent.model.provider.clone(),
             model_id: agent.model.model.clone(),

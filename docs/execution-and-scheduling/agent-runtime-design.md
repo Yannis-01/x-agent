@@ -188,7 +188,7 @@ pub struct AgentOptions {
     pub system_prompt: String,
     pub extras: AgentExtras,                  // 默认 {}
     pub tool_policy: Option<ToolPolicy>,      // 缺省为不额外限制
-    pub model: Option<ModelRef>,              // 缺省取 RuntimeConfig.default_model
+    pub model: Option<ModelRef>,              // 缺省为空快照，由模型服务解析
 }
 
 /// 只表达工具名单：Runtime 规范化后透传，不做工具解析与权限判定。
@@ -209,9 +209,11 @@ pub struct ToolPolicy {
 | `system_prompt` | 是 | 无 | 实例级 system prompt。Loop 阶段装配时读取 |
 | `extras` | 是 | `{}` | 按命名空间划分的扩展 JSON，Runtime 不解释 |
 | `tool_policy` | 是 | `allow = None`、`deny` 为空（不额外限制） | 只含 allow / deny 名单；不含并发上限，也不做判定 |
-| `model` | 是 | `RuntimeConfig.default_model` | provider / model / reasoning effort / max_tokens 的组合 |
+| `model` | 是 | 空快照（空 `provider` / `model`） | provider / model / reasoning effort / max_tokens 的组合；调用方未指定时保持空快照，不注入运行时默认值 |
 
 `tool_policy` 是唯一的工具能力表达。Runtime 只负责规范化（去重、排序、剔除空名）并把结果写进 `AgentContext`；工具集解析、权限判定与执行并发全部由工具与权限模块负责，`allow = None` 也不是"一定可执行"的承诺，只是"Runtime 不额外收窄"。工作区、运行预算与实例队列容量都不是 Agent 属性：工作区属于会话配置，预算属于 Loop 模块，队列容量是 Runtime 的全局配置项，三者都不进入 `AgentOptions`。
+
+V2 的 `/prompt_async` 适配层把请求体的 `model.providerID` / `model.modelID` 映射为 `AgentOptions.model`；请求未携带模型时保持空快照，由模型服务解析会话选择或部署默认模型。
 
 ### 4.3 补充参数的取舍
 
@@ -282,7 +284,7 @@ Runtime 不提供 `get_context`，也不提供按会话的匿名 `wait`。`get` 
 
 ### 4.5 校验与配置一致性
 
-- `session_id` 非空、`prompt.text` 非空、`agent_id` / `agent_name` 非空、模型 `provider` / `model` 非空；`parent_agent_id == agent_id` 直接拒绝（`InvalidInput`）。`agent_type` 是可选标签，未指定时保留空串，不合成默认类型。
+- `session_id` 非空、`prompt.text` 非空、`agent_id` / `agent_name` 非空、模型若提供则 `provider` / `model` 非空；`parent_agent_id == agent_id` 直接拒绝（`InvalidInput`）。`agent_type` 是可选标签，未指定时保留空串，不合成默认类型。
 - `session_id` 去首尾空白后再校验与写入。V2 的校验落在 `normalize_request`，并且发生在获取创建占位之前。
 - `agent_options` 先规范化再比较：字符串去首尾空白、`extras` 按键排序、缺省值补齐。实例已存在且规范化结果不同 → `AgentOptionsConflict`，且**在查询会话之前**失败，避免产生无意义的会话查询与准备；同一会话已有创建事务但 `agent_options` 不同也返回 `AgentOptionsConflict`。
 - 本版不做请求去重：没有幂等键，重复提交同一 `prompt` 会产生两条独立输入，各自分配 `SubmissionId`，按 FIFO 各执行一次。去重与重试判定由调用方或编排层负责。
@@ -655,7 +657,7 @@ pub struct AgentContext {
     pub extras: AgentExtras,
     pub tool_policy: ToolPolicy,
 
-    // Runtime 补全：模型快照（缺省已由 RuntimeConfig 填好）
+    // 模型快照：来自 AgentOptions；未指定时为空快照，不注入运行时默认值
     pub model: ModelRef,
 }
 
@@ -682,7 +684,7 @@ flowchart LR
         A3["model / toolPolicy"]
     end
     subgraph CFG["RuntimeConfig · 插件配置"]
-        C1["默认模型 / 默认工具策略"]
+        C1["默认工具策略"]
     end
     subgraph OUT["AgentContext · 实例内 Arc 共享"]
         O1["业务身份（规范化）"]
@@ -693,7 +695,7 @@ flowchart LR
     A1 --> O1
     A2 --> O2
     A3 --> O3
-    C1 -->|"补全缺省"| O3
+    C1 -->|"补全工具名单缺省"| O3
     RUN["runAgent.sessionId"] --> O4
     RTM["Runtime 分配"] --> O4
 ```
@@ -705,7 +707,7 @@ flowchart LR
 | `agentOptions` | `system_prompt` | 原样写入；允许为空，表示只用 Loop 的装配规则 |
 | `agentOptions` | `tool_policy` | 规范化 allow / deny（去重、排序、剔除空名）；缺省 `allow = None`、`deny` 为空 |
 | `agentOptions` | `extras` | 未提供时写入空对象 `{}`；键必须带命名空间前缀（如 `module.key`） |
-| `agentOptions` | `model` | 未提供时用 `RuntimeConfig.default_model` 补全，写入**补齐后的快照**，后续不再变化 |
+| `agentOptions` | `model` | 提供时去首尾空白并写入**冻结快照**，后续不再变化；未提供时写入空快照，由模型服务在请求阶段解析会话选择或部署默认模型 |
 | `runAgent` | `session_id` | 路由参数写入 `identity.session_id`，同时作为会话插件查找键 |
 | Runtime | `agent_instance_id` | 每次实例创建分配 Runtime 内唯一字符串，写入 `identity.agent_instance_id`；同一 Session 的新实例代际不同 |
 | Runtime | `runtime_id` | 插件激活时分配，写入 `identity.runtime_id` |
@@ -1165,10 +1167,12 @@ pub enum AgentError {
 
 `WorkerFaulted` 表示 worker 任务 panic / join 失败（或 `run()` 抛出 `JoinError`）；`InstanceFaulted` 表示实例已处于 `Faulted` 子态，拒绝新输入。两者都保留实例与映射，等待 `dispose` 收敛，绝不静默重建同名实例。`LoopCreateFailed` 表示 `LoopFactory::create` 返回 `LoopCreateError`：该输入未进入 Loop，实例不受影响。`CreationInterrupted` 表示会话准备期间创建占位被撤销（例如创建者被丢弃或 Runtime 开始关闭），输入未进入实例。`StaleReport` 表示 `LoopReport` 的身份字段与当前 Run / 实例不一致，按迟到结果丢弃并置 fault。`CancelledBeforeStart` 表示输入在进入 Loop 前被取消。`creation_timeout` 只约束**会话准备**的时长（V2 的实例构造是本地同步动作，不在计时内），`drain_timeout` 约束 `dispose` / `shutdown` 等待 worker 退出的时长。
 
+`RuntimeConfig.default_model` 是契约保留字段：Runtime 不再读取它，`AgentOptions.model` 缺省时保持空快照，`validate_runtime_config` 也不校验该字段。模型选择交给模型服务：Loop 的模型请求仅在快照非空时提交目标（`PrepareCallOptions.target`），未指定模型时不提交目标，由模型服务按会话选择或部署默认值解析。
+
 | Rust 错误 | 对外错误码 | 场景 |
 |---|---|---|
-| `InvalidInput` | `agent.runtime.invalid_input` | 必填缺失、身份自引用、附件格式非法 |
-| `ConfigError` | `agent.runtime.config_error` | 默认模型/工作区缺失，插件配置非法 |
+| `InvalidInput` | `agent.runtime.invalid_input` | 必填缺失、身份自引用、显式模型缺 provider / model、附件格式非法 |
+| `ConfigError` | `agent.runtime.config_error` | 实例限额、超时或终态保留等运行时配置非法 |
 | `NotFound` | `agent.runtime.instance_not_found` | 按 `sessionId` 找不到实例 |
 | `Closing` / `Disposed` | `agent.runtime.instance_closing` / `.disposed` | 实例已进入关闭或已关闭 |
 | `RuntimeClosed` | `agent.runtime.shutting_down` | Runtime 门禁已关闭 |
@@ -1765,7 +1769,7 @@ classDiagram
 | `system_prompt` | `String` | 实例级 System Prompt，允许为空 |
 | `extras` | `AgentExtras` | 扩展数据，缺省空对象 |
 | `tool_policy` | `Option<ToolPolicy>` | 工具名单；缺省表示不额外限制 |
-| `model` | `Option<ModelRef>` | 模型选择；缺省取 `RuntimeConfig.default_model` |
+| `model` | `Option<ModelRef>` | 模型选择；未指定时快照为空，由模型服务解析会话或部署默认模型 |
 
 #### 15.3.5 `ToolPolicy`（阶段 ①→⑤）
 
@@ -1786,7 +1790,7 @@ Runtime 只做规范化（去重、排序、剔除空名）；工具解析、权
 | `drain_timeout` | `Duration` | dispose / shutdown 等待 worker 退出的时限 |
 | `outcome_retention` | `Duration` | 完成记录保留期，过期返回 `ReportExpired` |
 | `outcome_capacity` | `usize` | 每实例完成记录条数上限 |
-| `default_model` | `ModelRef` | `AgentOptions.model` 的缺省值 |
+| `default_model` | `ModelRef` | 契约保留字段；Runtime 不读取，未指定模型时由模型服务解析 |
 | `default_tool_policy` | `ToolPolicy` | `AgentOptions.tool_policy` 的缺省值（默认不额外限制） |
 
 #### 15.3.7 `AgentContext`（阶段 ①–⑤）
@@ -1802,7 +1806,7 @@ Runtime 只做规范化（去重、排序、剔除空名）；工具解析、权
 | `system_prompt` | `String` | 实例级 System Prompt |
 | `extras` | `AgentExtras` | 扩展数据 |
 | `tool_policy` | `ToolPolicy` | 规范化后的工具名单（缺省已补全） |
-| `model` | `ModelRef` | 补全后的模型快照 |
+| `model` | `ModelRef` | 模型快照；未指定模型时为空快照 |
 
 `AgentContext` 是纯数据：不含 prompt、会话历史、LoopContext、服务端口或回调。
 

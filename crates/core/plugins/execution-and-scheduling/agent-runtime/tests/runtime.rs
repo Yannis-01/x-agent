@@ -8,11 +8,11 @@ use codeagent_plugin_agent_runtime::{
 use cordis_plugin_sdk::Runtime;
 use core_contracts::SessionId;
 use futures_util::{StreamExt, stream};
-use model_access_contracts::inference::ContentBlock;
+use model_access_contracts::inference::{ContentBlock, ModelTargetOptions, PrepareCallOptions};
 
 mod support;
 use support::loop_services::{
-    TestContext, TestModel, prepared, publish_context, publish_model, reply,
+    TestContext, TestModel, final_answer, prepared, publish_context, publish_model, reply,
 };
 
 fn request(session: &str, text: &str) -> RunAgentRequest {
@@ -97,6 +97,104 @@ async fn queued_run_without_llm_service_finishes_without_submission() {
     assert_eq!(report.usage.model_requests, 0);
     assert!(report.reply.is_none());
     assert!(report.errors.is_empty());
+    runtime.api.shutdown(ShutdownMode::Graceful).await.unwrap();
+}
+
+/// 调用方未指定模型时实例快照保持空模型，不把运行时默认值当作真实模型写进实例。
+#[tokio::test]
+async fn unspecified_model_stays_empty_in_the_instance_snapshot() {
+    let test_context = support::context_test_context().await;
+    let (runtime, mut calls) = controlled(&test_context, RuntimeConfig::default());
+    let receipt = runtime.run_agent(request("s", "hello")).await.unwrap();
+    let control = calls.recv().await.unwrap();
+    assert_eq!(control.input.agent_context.model, ModelRef::default());
+    control.complete();
+    runtime
+        .get(&"s".into())
+        .unwrap()
+        .wait(receipt.submission_id)
+        .await
+        .unwrap();
+    runtime.shutdown(ShutdownMode::Graceful).await.unwrap();
+}
+
+/// 未指定模型时不提交模型目标；显式指定时按规范化后的快照提交。
+#[tokio::test]
+async fn model_target_is_sent_only_for_a_specified_model() {
+    let observed = Arc::new(Mutex::new(Vec::new()));
+    let recorder = Arc::clone(&observed);
+    let model = TestModel(move |options: Option<PrepareCallOptions>| {
+        recorder
+            .lock()
+            .unwrap()
+            .push(options.and_then(|options| options.target));
+        Ok(prepared(|_| stream::iter([final_answer()]).boxed()))
+    });
+    let host = Runtime::new(tokio::runtime::Handle::current());
+    publish_context(&host, TestContext::default()).await;
+    publish_model(&host, model).await;
+    let context = host.context();
+    let _activation = context.plugin(AgentRuntimePlugin, ()).await.unwrap();
+    let runtime = context.lease::<AgentRuntimeService>().unwrap();
+
+    let unspecified = runtime
+        .api
+        .run_agent(request("without-model", "hello"))
+        .await
+        .unwrap();
+    runtime
+        .api
+        .wait_submission(&"without-model".into(), &unspecified.submission_id)
+        .await
+        .unwrap();
+    let mut options = AgentOptions::new("agent".into(), "assistant");
+    options.model = Some(ModelRef::new(" provider ", " model "));
+    let specified = runtime
+        .api
+        .run_agent(RunAgentRequest::new(
+            "with-model".into(),
+            Prompt::text("hello"),
+            options,
+        ))
+        .await
+        .unwrap();
+    runtime
+        .api
+        .wait_submission(&"with-model".into(), &specified.submission_id)
+        .await
+        .unwrap();
+
+    {
+        let targets = observed.lock().unwrap();
+        assert_eq!(targets.len(), 2);
+        assert_eq!(
+            targets[0], None,
+            "an unspecified model must not send a target"
+        );
+        assert_eq!(
+            targets[1],
+            Some(ModelTargetOptions {
+                route: Some("provider".into()),
+                model_id: Some("model".into()),
+            }),
+            "the specified model is trimmed and forwarded as the target"
+        );
+    }
+
+    let mut invalid = AgentOptions::new("agent".into(), "assistant");
+    invalid.model = Some(ModelRef::new(" ", "model"));
+    assert_eq!(
+        runtime
+            .api
+            .run_agent(RunAgentRequest::new(
+                "invalid-model".into(),
+                Prompt::text("hello"),
+                invalid,
+            ))
+            .await
+            .unwrap_err(),
+        AgentError::InvalidInput
+    );
     runtime.api.shutdown(ShutdownMode::Graceful).await.unwrap();
 }
 
@@ -210,7 +308,7 @@ async fn run_is_waitable_after_disposal_and_new_generation_is_distinct() {
     );
 }
 use std::sync::{
-    Arc,
+    Arc, Mutex,
     atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use tokio::sync::{mpsc, oneshot};

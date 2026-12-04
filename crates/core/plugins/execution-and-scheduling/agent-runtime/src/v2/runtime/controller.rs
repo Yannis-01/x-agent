@@ -349,8 +349,6 @@ fn validate_runtime_config(runtime_config: &RuntimeConfig) -> Result<(), AgentEr
         || runtime_config.creation_timeout.is_zero()
         || runtime_config.drain_timeout.is_zero()
         || runtime_config.outcome_retention.is_zero()
-        || runtime_config.default_model.provider.trim().is_empty()
-        || runtime_config.default_model.model.trim().is_empty()
     {
         return Err(AgentError::ConfigError);
     }
@@ -381,17 +379,18 @@ fn normalize_request(
     {
         return Err(AgentError::InvalidInput);
     }
-    let model = agent_options
-        .model
-        .get_or_insert_with(|| runtime_config.default_model.clone());
-    model.provider = model.provider.trim().to_owned();
-    model.model = model.model.trim().to_owned();
-    model.reasoning_effort = model
-        .reasoning_effort
-        .as_ref()
-        .map(|value| value.trim().to_owned());
-    if model.provider.is_empty() || model.model.is_empty() {
-        return Err(AgentError::InvalidInput);
+    // 调用方未指定模型时保持为空：模型由模型服务按会话选择或部署默认值解析，
+    // Runtime 不注入 `default_model` 这类占位快照，避免把它当成真实模型传给下游。
+    if let Some(model) = &mut agent_options.model {
+        model.provider = model.provider.trim().to_owned();
+        model.model = model.model.trim().to_owned();
+        model.reasoning_effort = model
+            .reasoning_effort
+            .as_ref()
+            .map(|value| value.trim().to_owned());
+        if model.provider.is_empty() || model.model.is_empty() {
+            return Err(AgentError::InvalidInput);
+        }
     }
     let policy = agent_options
         .tool_policy

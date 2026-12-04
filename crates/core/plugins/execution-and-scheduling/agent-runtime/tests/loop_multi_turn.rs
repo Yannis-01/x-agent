@@ -5,7 +5,6 @@ mod loop_services;
 
 use agent_runtime_contracts::execution_and_scheduling::*;
 use agent_runtime_contracts::services::execution_and_scheduling::{LoopFactory, LoopHandle};
-use codeagent_plugin_agent_runtime::plugin::LlmRuntimeService;
 use codeagent_plugin_agent_runtime::v2::loop_runtime::*;
 use context_management_contracts::context::service::ContextService;
 use cordis_plugin_sdk::{InjectSpec, Runtime};
@@ -16,6 +15,7 @@ use loop_services::{
     reply, tool_block,
 };
 use model_access_contracts::inference::{Chunk, ContentBlock, MessageContent};
+use model_access_contracts::services::LlmRuntimeService;
 use std::sync::{Arc, Mutex};
 
 fn input() -> LoopInput {

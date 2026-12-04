@@ -1,6 +1,5 @@
 #![allow(dead_code)]
 
-use codeagent_plugin_agent_runtime::plugin::LlmRuntimeService;
 pub use context_management_contracts::context::service::ContextService;
 use context_management_contracts::{
     BoxFuture, SessionId,
@@ -12,8 +11,9 @@ use context_management_contracts::{
     session::MessageRevision,
 };
 use cordis_plugin_sdk::{FiberHandle, InjectSpec, PluginRunContext, Runtime, sdk::FunctionPlugin};
+use core_contracts::{CallContext, ModelRouteScope};
 use futures_util::StreamExt;
-use model_access_contracts::inference::*;
+use model_access_contracts::{LlmRuntimeBinder, LlmRuntimeService, inference::*};
 use std::{
     convert::Infallible,
     num::NonZeroU32,
@@ -36,7 +36,7 @@ pub async fn publish_model(runtime: &Runtime, model: impl LlmRuntimeApi + 'stati
                 },
             )
             .inject(InjectSpec::none()),
-            LlmRuntimeService(Arc::new(model)),
+            LlmRuntimeService::new(ApiBinder(model)),
         )
         .await
         .unwrap();
@@ -320,6 +320,53 @@ where
         _: Arc<dyn ProtocolCodec>,
     ) -> Result<CodecHandle, CoreError> {
         unreachable!()
+    }
+}
+
+/// 把只实现推理 API 的测试替身适配成 Cordis 服务需要的绑定器。
+struct ApiBinder<A>(A);
+
+impl<A> LlmRuntimeBinder for ApiBinder<A>
+where
+    A: LlmRuntimeApi + 'static,
+{
+    fn bind<'a>(
+        &'a self,
+        _: CallContext,
+        _: Option<&'a ModelRouteScope>,
+    ) -> Result<Box<dyn LlmRuntimeApi + 'a>, CoreError> {
+        Ok(Box::new(Borrowed(&self.0)))
+    }
+}
+
+/// 借用式推理 API：绑定句柄只在本次调用内存活，不需要克隆测试替身。
+struct Borrowed<'a, A: ?Sized>(&'a A);
+
+impl<A> LlmRuntimeApi for Borrowed<'_, A>
+where
+    A: LlmRuntimeApi + ?Sized,
+{
+    fn prepare_call(
+        &self,
+        options: Option<PrepareCallOptions>,
+        signal: Option<CancellationToken>,
+    ) -> RuntimeFuture<'_, PreparedCall> {
+        self.0.prepare_call(options, signal)
+    }
+
+    fn model_context_window(
+        &self,
+        target: Option<ModelTargetOptions>,
+    ) -> RuntimeFuture<'_, ModelContextWindow> {
+        self.0.model_context_window(target)
+    }
+
+    fn register_codec(
+        &self,
+        profile: ProtocolProfile,
+        codec: Arc<dyn ProtocolCodec>,
+    ) -> Result<CodecHandle, CoreError> {
+        self.0.register_codec(profile, codec)
     }
 }
 

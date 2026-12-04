@@ -106,7 +106,8 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
             mode: None,
             system_prompt: agent_options.system_prompt.clone(),
             extras: agent_options.extras.clone(),
-            model: agent_options.model.clone().expect("normalized model"),
+            // 未指定模型时写入空快照；Loop 请求阶段据此不提交模型目标，交由模型服务解析。
+            model: agent_options.model.clone().unwrap_or_default(),
             // 发起来源与受理时保持一致，供装配与适配阶段识别 compact 等实例。
             source: agent_options.source.clone(),
             tool_policy: agent_options
