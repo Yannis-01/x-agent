@@ -8,6 +8,8 @@ ROOT=Path(__file__).resolve().parents[1]
 MODEL_DESIGN_ADDITIONS={"cac_llm","model_custom","model_selection"}
 # The storage infrastructure design adds its own L2 crate.
 STORAGE_DESIGN_ADDITIONS={"storage"}
+# The tool L2 split adds four new crates beside tool_execution.
+TOOL_DESIGN_ADDITIONS={"tool_fs","tool_fs_search","tool_shell","tool_ask_user"}
 # The CLI serve command adds its own L2 crate.
 CLI_DESIGN_ADDITIONS={"cli_serve_commands","cli_plugin_commands"}
 # The permission and approval plugin design adds these two L2 crates.
@@ -21,11 +23,11 @@ def check_layout(root, members=None):
     if ids.count("local_subprocess_executor") != 1:
         problems.append("Core requires one additional local_subprocess_executor plugin")
     expected_count=(baseline_count+2+len(MODEL_DESIGN_ADDITIONS)+len(STORAGE_DESIGN_ADDITIONS)
-                   +len(PERMISSION_DESIGN_ADDITIONS)+len(CLI_DESIGN_ADDITIONS))
+                   +len(PERMISSION_DESIGN_ADDITIONS)+len(CLI_DESIGN_ADDITIONS)+len(TOOL_DESIGN_ADDITIONS))
     if ids.count("storage") != 1:
         problems.append("Core requires one additional storage plugin")
     if len(set(ids))!=len(ids):problems.append("Core requires unique logical plugin identities")
-    if len(entries)!=expected_count or not (MODEL_DESIGN_ADDITIONS|STORAGE_DESIGN_ADDITIONS|PERMISSION_DESIGN_ADDITIONS|CLI_DESIGN_ADDITIONS).issubset(ids):
+    if len(entries)!=expected_count or not (MODEL_DESIGN_ADDITIONS|STORAGE_DESIGN_ADDITIONS|PERMISSION_DESIGN_ADDITIONS|CLI_DESIGN_ADDITIONS|TOOL_DESIGN_ADDITIONS).issubset(ids):
         additions=", ".join(sorted(MODEL_DESIGN_ADDITIONS))
         problems.append(f"Core requires {baseline_count} baseline logical identities plus http_server, storage, local_subprocess_executor, permission, permission_approval, cli_serve_commands, cli_plugin_commands and {additions}")
     if len({entry["domain"] for entry in entries})!=8:problems.append("SSOT requires eight L1 domains")
@@ -62,4 +64,4 @@ if __name__=="__main__":
     violations=check_layout(ROOT)
     for violation in violations:print(violation)
     if violations:raise SystemExit(1)
-    print("Core SSOT layout is valid: 40 logical IDs, 33 MVP crates, 7 explicitly reserved capabilities; cross-repository extraction remains separate.")
+    print("Core SSOT layout is valid: 44 logical IDs, 37 MVP crates, 7 explicitly reserved capabilities; cross-repository extraction remains separate.")

@@ -1,11 +1,13 @@
 import importlib.util
 import json
 from pathlib import Path
+import sys
 import tempfile
 import unittest
 
 
 path = Path(__file__).resolve().parents[2] / ".ci/mr_report.py"
+sys.path.insert(0, str(path.parent))
 spec = importlib.util.spec_from_file_location("mr_report", path)
 report = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(report)
@@ -62,12 +64,12 @@ class MrQualityReport(unittest.TestCase):
         self.metric_comp["existing_findings"] = [finding]
         table, details = self.render()
         self.assertIn("| BotMetric | 全仓度量 · 代码重复率 11.70% / 上限 15%；"
-                      "文件重复率 10.74% / 上限 4%（存量超限） | 🟢 0 | 1 | — |", table)
+                      "文件重复率 10.74% / 上限 4%（存量超限） | 🟢 无新增 | 1 | — |", table)
         self.assertNotIn("全仓指标变化", details)
         self.metric_comp.update(existing_findings=[], added_findings=[finding])
         self.metric["quality_targets"][1]["target"] = 0.075
         table, _ = self.render()
-        self.assertIn("文件重复率 10.74% / 上限 7.5%（新增超限） | 🔴 1 | 0", table)
+        self.assertIn("文件重复率 10.74% / 上限 7.5%（新增超限） | 🔴 新增 1 条问题 | 0", table)
         self.metric_comp = {"status": "unavailable"}
         table, _ = self.render()
         self.assertIn("文件重复率 10.74% / 上限 7.5%（超限） | 🔴 未能比较 | —", table)
@@ -118,20 +120,20 @@ class MrQualityReport(unittest.TestCase):
                 self.gate["existing_findings"] = [issue("old warning")] * stock
                 self.metric_comp["existing_findings"] = [issue("old metric")] * stock
                 table, detail = self.render()
-                self.assertIn(f"| Clippy | BotGate | {'🔴' if new else '🟢'} {new} | {stock} | 1s |", table)
+                self.assertIn(f"| Clippy | BotGate | {'🔴 新增 1 条问题' if new else '🟢 无新增'} | {stock} | 1s |", table)
                 row = next(line for line in table.splitlines() if line.startswith("| BotMetric |"))
-                self.assertTrue(row.endswith(f"| 🟢 0 | {stock} | — |"))
+                self.assertTrue(row.endswith(f"| 🟢 无新增 | {stock} | — |"))
                 self.assertEqual(table.count("🔴"), int(new))
                 self.assertEqual(table.splitlines()[0].split("|")[1].strip(), "Cargo Check")
                 self.assertLess(table.index("BotMetric"), table.index("Rustfmt"))
                 self.assertNotIn("warning", table)
                 self.assertEqual(detail.count("<details>"), new + stock)
                 if new:
-                    self.assertIn("<summary>Clippy · 1 条新增问题</summary>", detail)
+                    self.assertIn("<summary>本次新增 · 去重后 1 条问题</summary>", detail)
                     self.assertIn("src/lib.rs:42", detail)
                     self.assertIn("new warning", detail)
                 if stock:
-                    self.assertIn("<summary>查看存量问题（2 项）</summary>", detail)
+                    self.assertIn("<summary>查看存量问题（各检查项合计 2 条）</summary>", detail)
                     self.assertIn("old warning", detail)
                     self.assertIn("old metric", detail)
 
@@ -142,15 +144,55 @@ class MrQualityReport(unittest.TestCase):
         self.gate["resolved_findings"] = [issue("old fix")]
         self.metric_comp["metric_deltas"] = {"duplication.code_ratio": 0.015}
         table, detail = self.render()
-        self.assertEqual(table.count("🔴 1"), 3)
-        self.assertIn("文档检查 · 1 条新增问题", detail)
-        self.assertIn("BotMetric · 1 条新增问题", detail)
+        self.assertEqual(table.count("🔴 新增 1"), 3)
+        self.assertIn("本次新增 · 去重后 3 条问题", detail)
         self.assertIn("src/helper.rs:3", detail)
         self.assertIn("已解决的问题（1 项）", detail)
         self.assertIn("old fix", detail)
         self.assertIn("+1.5 个百分点", detail)
         self.assertIn("当前 15%", detail)
         self.assertNotIn("查看存量", detail)
+
+    def test_raw_rustc_excerpt_is_shown_once_across_tools_and_primary_spans(self):
+        raw = "warning: unused value\n  --> src/lib.rs:42:4\n  |  </details>\n  = help: remove the import"
+        (self.path / "logs").mkdir()
+        for step in ("check", "clippy", "doc-check"):
+            event = {"reason": "compiler-message", "manifest_path": str(self.path / "Cargo.toml"),
+                     "target": {"name": "app", "kind": ["lib"]},
+                     "message": {"code": {"code": "lint"}, "message": "unused value", "level": "warning",
+                                 "rendered": raw, "spans": [
+                                     {"is_primary": True, "file_name": "src/lib.rs", "line_start": 42,
+                                      "column_start": col} for col in (4, 8)]}}
+            log = self.path / "logs" / f"{step}.log"
+            log.write_bytes(("[event seq=0 stream=stdout at=t]\n" + json.dumps(event) +
+                             '\n{"reason":"build-finished","success":true}\n\nexit_code: 0\n').encode())
+            next(s for s in self.raw["steps"] if s["name"] == step)["rawLog"] = str(log)
+            self.gate["added_findings"].extend(dict(issue("unused value", step), kind="diagnostic",
+                                                    level="warning", column=col) for col in (4, 8))
+        self.raw["cwd"] = str(self.path)
+        self.render()
+        result = report.render(self.path, 1, 5, expand_added=True)
+        self.assertIn("<details open>\n<summary>本次新增 · 去重后 2 条警告", result)
+        self.assertIn("Cargo Check、Clippy、文档检查 · 2 个位置", result)
+        self.assertEqual(result.count("help: remove the import"), 1)
+        self.assertIn("  |  &lt;/details&gt;", result)
+        self.assertEqual(result.count("🔴 新增 2 条警告"), 3)
+        # The same compiler excerpt can refer to both new and existing spans.
+        self.gate["existing_findings"] = [f for f in self.gate["added_findings"] if f["column"] == 8]
+        self.gate["added_findings"] = [f for f in self.gate["added_findings"] if f["column"] == 4]
+        _, detail = self.render()
+        added, stock = detail.split("查看存量问题")
+        self.assertIn("src/lib.rs:42:4", added.split("<pre>")[0])
+        self.assertIn("src/lib.rs:42:8", stock.split("<pre>")[0])
+
+    def test_large_compiler_excerpt_keeps_its_location_and_later_raw_diagnostics(self):
+        new = [dict(issue("huge", "check"), rendered="x" * 50000),
+               dict(issue("small", "clippy"), line=53, rendered="warning: small\n  = help: keep me")]
+        self.gate["added_findings"] = new
+        _, detail = self.render()
+        self.assertIn("src/lib.rs:42 · 原文见归档", detail)
+        self.assertIn("<pre>warning: small\n  = help: keep me</pre>", detail)
+        self.assertNotIn("x" * 100, detail)
 
     def test_partial_step_preserves_proven_counts_without_reporting_zero(self):
         self.gate.update(status="partial", added_findings=[issue("genuinely new")],
@@ -161,7 +203,7 @@ class MrQualityReport(unittest.TestCase):
         table, detail = self.render()
         self.assertIn("🔴 已确认 1（部分未比较） | ≥1", table)
         self.assertIn("| baseline-only | BotGate | 🔴 未能比较 | —", table)
-        self.assertIn("| Cargo Check | BotGate | 🟢 0 | 0", table)
+        self.assertIn("| Cargo Check | BotGate | 🟢 无新增 | 0", table)
         for expected in ("genuinely new", "confirmed old", "uncertain", "partial coverage", "missing target"):
             self.assertIn(expected, detail)
         self.assertNotIn("uncertain", table)
@@ -173,7 +215,7 @@ class MrQualityReport(unittest.TestCase):
         table, details = self.render(None, "工具准备失败（退出码 38）。")
         self.assertIn("| BotGate | 静态与规范检查 | 🔴 未能比较 | —", table)
         row = next(line for line in table.splitlines() if line.startswith("| BotMetric |"))
-        self.assertIn("| 🔴 1 | 0", row)
+        self.assertIn("| 🔴 新增 1 条问题 | 0", row)
         self.assertIn("退出码 38", details)
         self.assertIn("metric details", details)
 
