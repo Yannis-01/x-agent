@@ -11,7 +11,7 @@ STORAGE_DESIGN_ADDITIONS={"storage"}
 # The tool L2 split adds four new crates beside tool_execution.
 TOOL_DESIGN_ADDITIONS={"tool_fs","tool_fs_search","tool_shell","tool_ask_user"}
 # Each CLI command group adds its own L2 crate.
-CLI_DESIGN_ADDITIONS={"cli_serve_commands","cli_plugin_commands","cli_tui_commands"}
+CLI_DESIGN_ADDITIONS={"cli_serve_commands","cli_plugin_commands","cli_headless_commands","cli_tui_commands"}
 # The permission and approval plugin design adds these two L2 crates.
 PERMISSION_DESIGN_ADDITIONS={"permission","permission_approval"}
 def check_layout(root, members=None):
@@ -64,4 +64,4 @@ if __name__=="__main__":
     violations=check_layout(ROOT)
     for violation in violations:print(violation)
     if violations:raise SystemExit(1)
-    print("Core SSOT layout is valid: 45 logical IDs, 38 MVP crates, 7 explicitly reserved capabilities.")
+    print("Core SSOT layout is valid: 46 logical IDs, 39 MVP crates, 7 explicitly reserved capabilities.")

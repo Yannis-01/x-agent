@@ -49,7 +49,7 @@ Cordis 运行时不在本仓：`cordis-rs`、`cordis-plugin-sdk`、`cordis-loade
 
 ## L2 与实现
 
-当前 Core 清单登记 45 个 L2 插件位置，其中 38 个有实现 crate，7 个预留 ID。插件实现随相应入口和配置装配。`contracts/core-plugins.json` 固定逻辑归属和交付状态，Rust 描述符由 `scripts/generate_core_plugin_catalog.py` 生成。
+当前 Core 清单登记 46 个 L2 插件位置，其中 39 个有实现 crate，7 个预留 ID。插件实现随相应入口和配置装配。`contracts/core-plugins.json` 固定逻辑归属和交付状态，Rust 描述符由 `scripts/generate_core_plugin_catalog.py` 生成。
 
 产品 CLI 使用 `crates/common/cmdline-host` 和 `crates/common/cli-framework` 两个独立的 L0 插件。它们从各自的 `src/plugin.rs` 导出 Cordis 适配，复用 `crates/core/contracts/cmdline-contracts` 中的公共接口。CodeAgent 的版本和帮助由独立 L2 插件 `cli_flag_commands` 提供，`serve` 命令及其启动请求、Service 槽由独立 L2 插件 `cli_serve_commands` 提供，`plugin validate` 由独立 L2 插件 `cli_plugin_commands` 提供。
 `cli_tui_commands` 在无参数运行 `codeagent` 时挂载，负责启动 CodeAgentTUI 和管理终端子进程的生命周期。
@@ -83,6 +83,7 @@ Cordis 运行时不在本仓：`cordis-rs`、`cordis-plugin-sdk`、`cordis-loade
 | `interfaces-and-services` | `cli_flag_commands` | `codeagent-plugin-cli-flag-commands` | MVP |
 | `interfaces-and-services` | `cli_serve_commands` | `codeagent-plugin-cli-serve-commands` | MVP |
 | `interfaces-and-services` | `cli_plugin_commands` | `codeagent-plugin-cli-plugin-commands` | MVP |
+| `interfaces-and-services` | `cli_headless_commands` | `codeagent-plugin-cli-headless-commands` | MVP |
 | `interfaces-and-services` | `cli_tui_commands` | `codeagent-plugin-cli-tui-commands` | MVP |
 | `agent-permissions-and-security` | `authorization_and_approval` | `codeagent-plugin-authorization-and-approval` | MVP，企业仓库拆分待办 |
 | `agent-permissions-and-security` | `security_checks` | `codeagent-plugin-security-checks` | MVP，企业仓库拆分待办 |

@@ -1,11 +1,10 @@
-use core_bootstrap::LocalService;
 use cordis_rs::{InjectSpec, Listener, ListenerOptions, Plugin, PluginRunContext, ResourceError};
+use core_bootstrap::LocalService;
 use core_contracts::CallContext;
 use std::{convert::Infallible, future::ready, sync::Arc, time::Duration};
 use tool_execution_contracts::{
-    PreToolDecision, ToolBeforeEvent, ToolCall, ToolCallContext, ToolDefinition, ToolName,
-    ToolCatalog, ToolGateway, ToolOutcome, ToolPreparation, ToolRegistrationOptions,
-    ToolRuntimeError,
+    PreToolDecision, ToolBeforeEvent, ToolCall, ToolCallContext, ToolCatalog, ToolDefinition,
+    ToolGateway, ToolName, ToolOutcome, ToolPreparation, ToolRegistrationOptions, ToolRuntimeError,
 };
 
 fn definition(name: &str) -> ToolDefinition {
@@ -60,7 +59,8 @@ impl Plugin for DenyAll {
                     reason: "denied by test policy".into(),
                 })
             })
-        }).options(ListenerOptions::global().prepend()))?;
+        })
+        .options(ListenerOptions::global().prepend()))?;
         Ok(())
     }
 }
@@ -75,7 +75,9 @@ async fn startup_mounts_tool_runtime_and_public_listener_can_deny_until_shutdown
     )
     .await
     .unwrap();
-    let runtime = service.tool_runtime().expect("Core mounted the tool runtime");
+    let runtime = service
+        .tool_runtime()
+        .expect("Core mounted the tool runtime");
 
     let scope = runtime.authority.root_scope();
     let access = tool_execution_contracts::ToolAccessPolicy::new(
@@ -123,7 +125,9 @@ async fn startup_mounts_tool_runtime_and_public_listener_can_deny_until_shutdown
     };
     let prepared = match runtime.service.prepare(call, context).await.unwrap() {
         ToolPreparation::Ready(prepared) => prepared,
-        ToolPreparation::Finished(result) => panic!("before stage finished early: {:?}", result.outcome()),
+        ToolPreparation::Finished(result) => {
+            panic!("before stage finished early: {:?}", result.outcome())
+        }
     };
     let denied = runtime.service.invoke(prepared).await.unwrap();
     assert!(
@@ -133,6 +137,8 @@ async fn startup_mounts_tool_runtime_and_public_listener_can_deny_until_shutdown
     );
 
     service.serve_until(ready(())).await.unwrap();
-    let stale = runtime.service.lookup(&ToolName::new("smoke").unwrap(), &access);
+    let stale = runtime
+        .service
+        .lookup(&ToolName::new("smoke").unwrap(), &access);
     assert!(stale.is_err(), "lookup after shutdown: {:?}", stale.err());
 }

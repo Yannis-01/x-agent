@@ -25,6 +25,9 @@ use codeagent_plugin_configuration_and_feature_flags::{
     settings::{SettingsEngine, SettingsPaths},
 };
 use codeagent_plugin_extension_management::TrustedKeyRing;
+use codeagent_plugin_sdk_integration::plugin::sdk_http_adapter::{
+    SdkHttpAdapterPlugin, conversions,
+};
 use codeagent_plugin_sdk_integration::sse_event_bus::{
     ErasedMapping, EventBusOptions, EventMapping, Notification, NotificationScope,
     SseEventBusConfig, SseEventBusPlugin,
@@ -338,6 +341,16 @@ impl LocalService {
         // 先完成 Cordis 装配。后续任一步失败时，使用同一个 Runtime 逆序退役已挂载插件。
         let init = async {
             let http = runtime.mount_service::<_, core_runtime_services::http_server::HttpServerService>(http_plugin, ()).await?;
+            runtime
+                .mount_handle(
+                    PluginId::from(SdkHttpAdapterPlugin::NAME),
+                    SdkHttpAdapterPlugin,
+                    conversions::routes(),
+                )
+                .await?
+                .ready()
+                .await
+                .map_err(io::Error::other)?;
             let store = if recovered {
                 store
             } else {
@@ -915,11 +928,13 @@ pub async fn mount_sse_event_bus(
     runtime: &mut BuiltinRuntime,
     store: &SqliteStore,
 ) -> io::Result<Arc<SseEventBusService>> {
+    let mut mappings = vec![session_fact_mapping()];
+    mappings.extend(permission_event_mappings(Arc::new(store.clone())));
     let service = runtime
         .mount_service::<_, SseEventBusService>(
             SseEventBusPlugin,
             SseEventBusConfig {
-                mappings: vec![session_fact_mapping()],
+                mappings,
                 options: EventBusOptions::default(),
                 source: Some(Arc::new(store.clone())),
             },
@@ -954,6 +969,72 @@ fn session_fact_event_type(fact: &str) -> &'static str {
         "TurnFailed" | "TurnFailedAfterReconciliation" => "task.failed",
         _ => "session.event",
     }
+}
+
+/// 审批插件在 Cordis 事件总线上广播的三个权限通知：转入事件通道，推送给客户端。
+/// 实例级事件流按会话的所有者和目录过滤，所以这里按负载里的会话 ID 查出这两项；
+/// 查不到会话时按全局通知发布，只进入全局事件流。
+fn permission_event_mappings(store: Arc<SqliteStore>) -> Vec<ErasedMapping> {
+    use codeagent_plugin_permission::contracts::services::permission::events::{
+        PermissionAsked, PermissionReplied, PermissionTimeout,
+    };
+    fn notification<E>(
+        event_type: &'static str,
+        store: &SqliteStore,
+        session_id: String,
+        payload: serde_json::Value,
+    ) -> Option<Notification>
+    where
+        E: cordis_rs::Event<Output = ()>,
+    {
+        let scope = match store.session_routing(&session_id) {
+            Ok(Some(routing)) => NotificationScope::Session { session_id, routing },
+            _ => NotificationScope::Global,
+        };
+        Some(Notification {
+            event_type,
+            scope,
+            parent_session_id: None,
+            payload,
+        })
+    }
+    let asked = {
+        let store = store.clone();
+        EventMapping::<PermissionAsked>::new("permission_asked", None, move |properties| {
+            notification::<PermissionAsked>(
+                "permission.asked",
+                &store,
+                properties.session_id.clone(),
+                serde_json::to_value(properties).ok()?,
+            )
+        })
+        .into()
+    };
+    let replied = {
+        let store = store.clone();
+        EventMapping::<PermissionReplied>::new("permission_replied", None, move |properties| {
+            notification::<PermissionReplied>(
+                "permission.replied",
+                &store,
+                properties.session_id.clone(),
+                serde_json::to_value(properties).ok()?,
+            )
+        })
+        .into()
+    };
+    let timeout = {
+        let store = store.clone();
+        EventMapping::<PermissionTimeout>::new("permission_timeout", None, move |properties| {
+            notification::<PermissionTimeout>(
+                "permission.timeout",
+                &store,
+                properties.session_id.clone(),
+                serde_json::to_value(properties).ok()?,
+            )
+        })
+        .into()
+    };
+    vec![asked, replied, timeout]
 }
 
 fn project_session_fact(event: &SessionFactEvent) -> Option<Notification> {

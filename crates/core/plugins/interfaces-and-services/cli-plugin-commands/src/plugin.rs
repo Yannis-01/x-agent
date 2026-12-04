@@ -18,6 +18,9 @@ pub const PLUGIN_CHECK_GROUP_ID: &str = crate::PLUGIN_ID;
 const VALIDATE: &str = "plugin.validate";
 const PACKAGE: &str = "package";
 
+/// 插件包的大小上限，超过时不再读入内存。
+const MAX_PACKAGE_BYTES: u64 = 64 * 1024 * 1024;
+
 /// Publishes the host's package verification for the plugin commands.
 pub struct PluginCheckHostPlugin;
 
@@ -108,9 +111,7 @@ impl CommandGroupBackend for PluginCommands {
     fn execute<'a>(&'a self, caller: &'a Context, intent: &'a CommandIntent) -> CommandFuture<'a> {
         Box::pin(async move {
             let path = package_path(intent).map_err(|error| CommandError(error.0))?;
-            let package = std::fs::read(&path).map_err(|error| {
-                CommandError(format!("cannot read {}: {error}", path.display()))
-            })?;
+            let package = read_package(&path)?;
             let check = caller
                 .lease_visible::<PluginCheckService>()
                 .map_err(|_| unavailable())?
@@ -126,8 +127,9 @@ fn package_path(intent: &CommandIntent) -> Result<std::path::PathBuf, ArgumentEr
     intent
         .positionals
         .get(PACKAGE)
-        .map(|path| std::path::PathBuf::from(path.trim()))
-        .filter(|path| !path.as_os_str().is_empty())
+        // 文件名可以合法地包含首尾空白，按用户给出的原样构造路径。
+        .map(std::path::PathBuf::from)
+        .filter(|path| !path.to_string_lossy().trim().is_empty())
         .ok_or_else(|| ArgumentError("a package path is required".into()))
 }
 
@@ -144,4 +146,34 @@ fn result(check: &PackageCheck) -> CommandResult {
         check.plugin_id, check.plugin_version, check.runtime_kind, check.publisher_id
     );
     CommandResult::new(data, display)
+}
+
+/// 读取插件包；先检查大小，读取时再限制字节数，防止检查后文件继续增长。
+fn read_package(path: &std::path::Path) -> Result<Vec<u8>, CommandError> {
+    use std::io::Read as _;
+    let oversized = || {
+        CommandError(format!(
+            "{} exceeds the {} MiB package limit",
+            path.display(),
+            MAX_PACKAGE_BYTES / (1024 * 1024)
+        ))
+    };
+    let file = std::fs::File::open(path)
+        .map_err(|error| CommandError(format!("cannot read {}: {error}", path.display())))?;
+    if file
+        .metadata()
+        .map_err(|error| CommandError(error.to_string()))?
+        .len()
+        > MAX_PACKAGE_BYTES
+    {
+        return Err(oversized());
+    }
+    let mut package = Vec::new();
+    std::io::Read::take(file, MAX_PACKAGE_BYTES + 1)
+        .read_to_end(&mut package)
+        .map_err(|error| CommandError(format!("cannot read {}: {error}", path.display())))?;
+    if package.len() as u64 > MAX_PACKAGE_BYTES {
+        return Err(oversized());
+    }
+    Ok(package)
 }
