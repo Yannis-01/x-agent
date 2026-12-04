@@ -4,25 +4,28 @@
 //! `prepare` 生成运行输入 → `inject` 声明服务依赖 → `apply` 提供服务实例；
 //! 调用方只依赖 `core-services` 即可按 `SessionService::NAME` 解析，不需要依赖本插件。
 //!
-//! 事件接线：`session.created` / `session.state_restored` / `session.closed` 由
-//! [`CordisEventSink`] 经 `ctx.emit` 发布，`session-meta` 等订阅方按需回填。
+//! 事件接线：`session/created` / `session/state-restored` / `session/closed` / `message/created` /
+//! `message/removed` 由 [`CordisEventSink`] 经 `ctx.emit` 发布，`session-meta` 等订阅方按需回填。
 
 use std::convert::Infallible;
 use std::sync::Arc;
 
+use context_management_contracts::session::service::session_revert::events::MessageRemovedEvent;
 use context_management_contracts::session::service::{
+    MessageCreatedEvent,
     SessionClosedEvent, SessionCreatedEvent, SessionMetaService, SessionService,
     SessionStateRestoredEvent,
 };
 use context_management_contracts::session::session::{
-    SessionClosedPayload, SessionCreatedPayload, SessionStateRestoredPayload,
+    MessageCreatedPayload, SessionClosedPayload, SessionCreatedPayload, SessionStateRestoredPayload,
 };
+use context_management_contracts::session::session_revert::events::MessageRemovedPayload;
 use context_management_contracts::transcript::service::TranscriptService;
-use core_runtime_services::http_server::HttpServerService;
 use cordis_plugin_sdk::{
     Context, Event, InjectSpec, Plugin, PluginRunContext, ResourceError, Service,
     ServiceLookupError,
 };
+use core_runtime_services::http_server::HttpServerService;
 
 use crate::codeagent::session::Session;
 use crate::codeagent::session::config::SessionConfig;
@@ -131,5 +134,13 @@ impl SessionEventSink for CordisEventSink {
 
     fn closed(&self, payload: SessionClosedPayload) {
         self.emit::<SessionClosedEvent>(payload);
+    }
+
+    fn message_created(&self, payload: MessageCreatedPayload) {
+        self.emit::<MessageCreatedEvent>(payload);
+    }
+
+    fn message_removed(&self, payload: MessageRemovedPayload) {
+        self.emit::<MessageRemovedEvent>(payload);
     }
 }

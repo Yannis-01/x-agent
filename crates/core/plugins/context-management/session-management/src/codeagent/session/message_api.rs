@@ -11,6 +11,8 @@
 //! 5. 持久化：禁用持久化时跳过；否则逐条 `append_entry`。边界之前失败时视图不变；回退边界已落盘
 //!    而后续条目失败时，磁盘上的活动链已在编辑点截断，内存以一次回退对齐磁盘；
 //! 6. 应用视图操作，修订 +1；
+//!    随后发布消息事件：每条新追加的消息一次 `message/created`，每条被删除或回退移除的消息一次
+//!    `message/removed`（插入、替换不算追加，也不移除消息，不发布这两种事件）；
 //! 7. 返回回执：`entry_seq` 与 `revision` 都是新的会话修订，`receipt_id` 为 `{session_id}:{revision}`，
 //!    `uuid` 取首条写入消息的 uuid，没有写入消息时取回退边界的 uuid。
 //!
@@ -25,10 +27,13 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
 
+use context_management_contracts::session::session_revert::events::{
+    MessageRemovedPayload, RemovedMessageInfo,
+};
 use context_management_contracts::session::{
-    AppendMessageError, DeleteMessageError, InsertMessageError, Message, MessageId, MessageKind,
-    MessageRange, MessageRevision, MessageView, MessageWriteError, ReplaceMessageError,
-    RewindMessageError, SessionError,
+    AppendMessageError, DeleteMessageError, InsertMessageError, Message, MessageCreatedPayload,
+    MessageId, MessageKind, MessageRange, MessageRevision, MessageView, MessageWriteError,
+    ReplaceMessageError, RewindMessageError, SessionError,
 };
 use context_management_contracts::transcript::transcript::{
     AppendReceipt, EntryInput, RevertAnchor, RevertBoundaryInput,
@@ -58,6 +63,10 @@ struct WritePlan {
     edit_point: Option<usize>,
     /// 本次编辑重写后缀的新消息；失败时用于把已落盘的后缀同步进内存视图。
     rewritten_messages: Vec<Message>,
+    /// 写入成功后要发布的 `message/created` 事件载荷，按消息顺序。
+    created: Vec<MessageCreatedPayload>,
+    /// 写入成功后要发布的 `message/removed` 事件载荷，按视图顺序。
+    removed: Vec<MessageRemovedPayload>,
 }
 
 /// 持久化中途失败：写入错误，以及失败前已经落盘的条目数。
@@ -66,6 +75,17 @@ pub(super) struct PersistFailure {
     pub(super) error: MessageWriteError,
     /// 失败前已经落盘的条目数。
     landed: usize,
+}
+
+/// 一条被删除或回退移除的消息对应的 `message/removed` 事件载荷。
+fn removed_payload(entry: &SessionEntry, message: &Message) -> MessageRemovedPayload {
+    MessageRemovedPayload {
+        session_id: entry.context.session_id.clone(),
+        message_id: message.id.clone(),
+        info: Some(RemovedMessageInfo {
+            uuid: message.uuid.clone(),
+        }),
+    }
 }
 
 /// 从原写入计划中取出已确认落盘的新消息（编辑类计划的首条是回退边界）。
@@ -125,7 +145,7 @@ impl Session {
             expected_revision,
             AppendMessageError::Write,
             |entry| {
-                self.plan_append(entry, vec![message])
+                self.plan_append(entry, vec![message], true)
                     .map_err(AppendMessageError::InvalidMessage)
             },
         )
@@ -228,6 +248,8 @@ impl Session {
             receipt_uuid,
             edit_point,
             rewritten_messages,
+            created,
+            removed,
         } = planned.map_err(wrap)??;
         // ⑤ 持久化。
         let first_entry_uuid = match self.persist(session_id, entries, disable_persistence).await {
@@ -271,6 +293,13 @@ impl Session {
         let revision = self
             .update_locked_entry(session_id, &write_lock, |entry| entry.log.apply(op))
             .map_err(wrap)?;
+        // 视图已更新，此时发布消息事件：订阅方读到的视图包含这次写入的结果。
+        for payload in created {
+            self.inner.events.message_created(payload);
+        }
+        for payload in removed {
+            self.inner.events.message_removed(payload);
+        }
         // ⑦
         Ok(AppendReceipt {
             entry_seq: revision,
@@ -308,16 +337,29 @@ impl Session {
         Ok(first_uuid)
     }
 
-    /// 追加的写入计划：补全后整体追加。插入到末尾复用本计划。
+    /// 追加的写入计划：补全后整体追加。插入到末尾复用本计划，但那不是追加，
+    /// 由 `notify_created` 决定是否为新消息发布 `message/created`。
     fn plan_append(
         &self,
         entry: &SessionEntry,
         mut messages: Vec<Message>,
+        notify_created: bool,
     ) -> Result<WritePlan, String> {
         validate(&messages)?;
         let (_, now) = self.now();
         self.complete(&mut messages, entry.log.view(), &now);
         let receipt_uuid = messages.first().map(|message| message.uuid.clone());
+        let created = notify_created
+            .then(|| {
+                messages.iter().map(|message| MessageCreatedPayload {
+                    session_id: entry.context.session_id.clone(),
+                    message_id: message.id.clone(),
+                    uuid: message.uuid.clone(),
+                })
+            })
+            .into_iter()
+            .flatten()
+            .collect();
         let entries = messages
             .iter()
             .map(|message| message_input(message, &entry.context.cwd))
@@ -328,6 +370,8 @@ impl Session {
             receipt_uuid,
             edit_point: None,
             rewritten_messages: Vec::new(),
+            created,
+            removed: Vec::new(),
         })
     }
 
@@ -364,6 +408,8 @@ impl Session {
             receipt_uuid,
             edit_point: Some(start),
             rewritten_messages: rewritten,
+            created: Vec::new(),
+            removed: Vec::new(),
         })
     }
 
@@ -385,7 +431,7 @@ impl Session {
         };
         if at == view.len() {
             return self
-                .plan_append(entry, messages)
+                .plan_append(entry, messages, false)
                 .map_err(InsertMessageError::InvalidMessage);
         }
         validate(&messages).map_err(InsertMessageError::InvalidMessage)?;
@@ -411,6 +457,8 @@ impl Session {
             receipt_uuid,
             edit_point: Some(at),
             rewritten_messages: rewritten,
+            created: Vec::new(),
+            removed: Vec::new(),
         })
     }
 
@@ -433,6 +481,10 @@ impl Session {
             &rewritten,
         );
         let rewritten_uuids = uuids_of(&rewritten);
+        let removed = view[start..=end]
+            .iter()
+            .map(|message| removed_payload(entry, message))
+            .collect();
         Ok(WritePlan {
             entries,
             op: Op::Delete {
@@ -443,6 +495,8 @@ impl Session {
             receipt_uuid,
             edit_point: Some(start),
             rewritten_messages: rewritten,
+            created: Vec::new(),
+            removed,
         })
     }
 
@@ -465,12 +519,18 @@ impl Session {
             &[],
             &[],
         );
+        let removed = view[keep..]
+            .iter()
+            .map(|message| removed_payload(entry, message))
+            .collect();
         Ok(WritePlan {
             entries,
             op: Op::Rewind { keep },
             receipt_uuid,
             edit_point: Some(keep),
             rewritten_messages: Vec::new(),
+            created: Vec::new(),
+            removed,
         })
     }
 

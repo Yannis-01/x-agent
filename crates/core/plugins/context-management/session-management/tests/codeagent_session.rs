@@ -1656,9 +1656,15 @@ async fn close_session_waits_for_a_write_already_past_its_relookup() {
     assert_eq!(h.backend.flushed(), std::slice::from_ref(&sid));
     assert_eq!(h.backend.entries(&sid).len(), 3);
     assert_eq!(h.session.active_session_count(), 0);
+    // 追加的两条消息各发布一次 message/created，随后才是 closed。
     assert!(matches!(
         h.sink.events.lock().unwrap().as_slice(),
-        [_, RecordedEvent::Closed(p)] if p.session_id == sid
+        [
+            _,
+            RecordedEvent::MessageCreated(_),
+            RecordedEvent::MessageCreated(_),
+            RecordedEvent::Closed(p)
+        ] if p.session_id == sid
     ));
 }
 
@@ -2983,4 +2989,208 @@ async fn restoring_a_legacy_transcript_reports_an_unknown_creation_time() {
     let info = h.session.get_session(&sid).await.unwrap().info;
     assert_eq!(info.time.created, Some(0), "未知创建时间不得用恢复时刻顶替");
     assert_eq!(info.time.updated, Some(42));
+}
+
+// ---- 消息事件：message/created 与 message/removed ----
+
+/// 记录下来的 `message/created` 事件：消息 ID 与事件里的 uuid，按发布顺序。
+fn created_events(h: &Harness) -> Vec<(String, String)> {
+    h.sink
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|event| match event {
+            RecordedEvent::MessageCreated(p) => Some((p.message_id.0.clone(), p.uuid.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+/// 记录下来的 `message/removed` 事件：消息 ID 与被移除消息的 uuid，按发布顺序。
+fn removed_events(h: &Harness) -> Vec<(String, Option<String>)> {
+    h.sink
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|event| match event {
+            RecordedEvent::MessageRemoved(p) => Some((
+                p.message_id.0.clone(),
+                p.info.as_ref().map(|info| info.uuid.clone()),
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
+/// 当前消息视图里各消息的 uuid，按视图顺序。
+fn view_uuids(h: &Harness, sid: &SessionId) -> Vec<String> {
+    h.session
+        .get_session_messages(sid, None)
+        .unwrap()
+        .messages
+        .into_iter()
+        .map(|message| message.uuid)
+        .collect()
+}
+
+#[tokio::test]
+async fn append_publishes_one_created_event_per_message() {
+    let h = harness();
+    let sid = create(&h, Some("s")).await.context.session_id;
+    append(&h, &sid, "m1").await;
+    append(&h, &sid, "m2").await;
+    let created = created_events(&h);
+    let ids: Vec<&str> = created.iter().map(|(id, _)| id.as_str()).collect();
+    assert_eq!(ids, ["m1", "m2"]);
+    // 事件里的 uuid 就是进入消息视图的消息 uuid。
+    let uuids = view_uuids(&h, &sid);
+    assert_eq!(created[0].1, uuids[0]);
+    assert_eq!(created[1].1, uuids[1]);
+    assert!(
+        h.sink
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|event| match event {
+                RecordedEvent::MessageCreated(p) => p.session_id == sid,
+                _ => true,
+            })
+    );
+    assert!(removed_events(&h).is_empty());
+}
+
+#[tokio::test]
+async fn insert_and_replace_do_not_publish_message_events() {
+    let h = harness();
+    let sid = create(&h, Some("s")).await.context.session_id;
+    append(&h, &sid, "m1").await;
+    append(&h, &sid, "m2").await;
+    h.session
+        .replace_message(
+            &sid,
+            MessageRange {
+                start: MessageId("m2".into()),
+                end: MessageId("m2".into()),
+            },
+            vec![user_message("m3", "three")],
+            None,
+        )
+        .await
+        .unwrap();
+    // 插到末尾、插到锚点之前都不算追加。
+    h.session
+        .insert_message(&sid, None, vec![user_message("m4", "four")], None)
+        .await
+        .unwrap();
+    h.session
+        .insert_message(
+            &sid,
+            Some(MessageId("m1".into())),
+            vec![user_message("m0", "zero")],
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(created_events(&h).len(), 2);
+    assert!(removed_events(&h).is_empty());
+}
+
+#[tokio::test]
+async fn delete_publishes_one_removed_event_per_message() {
+    let h = harness();
+    let sid = create(&h, Some("s")).await.context.session_id;
+    append(&h, &sid, "m1").await;
+    append(&h, &sid, "m2").await;
+    append(&h, &sid, "m3").await;
+    let uuids = view_uuids(&h, &sid);
+    h.session
+        .delete_message(
+            &sid,
+            MessageRange {
+                start: MessageId("m1".into()),
+                end: MessageId("m2".into()),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        removed_events(&h),
+        [
+            ("m1".to_owned(), Some(uuids[0].clone())),
+            ("m2".to_owned(), Some(uuids[1].clone())),
+        ]
+    );
+    // 删除不产生 created。
+    assert_eq!(created_events(&h).len(), 3);
+    assert!(
+        h.sink
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|event| match event {
+                RecordedEvent::MessageRemoved(p) => p.session_id == sid,
+                _ => true,
+            })
+    );
+}
+
+#[tokio::test]
+async fn rewind_publishes_one_removed_event_per_removed_message() {
+    let h = harness();
+    let sid = create(&h, Some("s")).await.context.session_id;
+    append(&h, &sid, "m1").await;
+    append(&h, &sid, "m2").await;
+    append(&h, &sid, "m3").await;
+    let uuids = view_uuids(&h, &sid);
+    h.session
+        .rewind_message(&sid, MessageId("m2".into()), None)
+        .await
+        .unwrap();
+    // 锚点消息及其后的消息各发布一次，按视图顺序。
+    assert_eq!(
+        removed_events(&h),
+        [
+            ("m2".to_owned(), Some(uuids[1].clone())),
+            ("m3".to_owned(), Some(uuids[2].clone())),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn failed_writes_publish_no_message_events() {
+    let h = harness();
+    let sid = create(&h, Some("s")).await.context.session_id;
+    append(&h, &sid, "m1").await;
+    let before = h.sink.events.lock().unwrap().len();
+    assert!(
+        h.session
+            .append_message(
+                &sid,
+                user_message("m2", "two"),
+                Some(MessageRevision {
+                    revision_id: "stale".into(),
+                }),
+            )
+            .await
+            .is_err()
+    );
+    assert!(
+        h.session
+            .delete_message(
+                &sid,
+                MessageRange {
+                    start: MessageId("missing".into()),
+                    end: MessageId("missing".into()),
+                },
+                None,
+            )
+            .await
+            .is_err()
+    );
+    assert_eq!(h.sink.events.lock().unwrap().len(), before);
 }

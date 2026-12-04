@@ -23,13 +23,14 @@ use context_management_contracts::context::context_token_meter::NormalizedTokenU
 use context_management_contracts::pending_deps::ToolUseId;
 use context_management_contracts::session::service::session_meta::SessionMetaService;
 use context_management_contracts::session::session::{
-    SessionClosedPayload, SessionCreatedPayload, SessionStateRestoredPayload,
+    MessageCreatedPayload, SessionClosedPayload, SessionCreatedPayload, SessionStateRestoredPayload,
 };
 use context_management_contracts::session::session_meta::{
     DeleteSessionMetaParams, META_PROJECTION_VERSION, MetaChangedEntry, MetaError, MetaKey,
     MetaReceipt, MetaSnapshot, MetaValue, SessionMetaApi, SessionMetaLifecycle,
     SetSessionMetaParams,
 };
+use context_management_contracts::session::session_revert::events::MessageRemovedPayload;
 use context_management_contracts::session::{
     Message, MessageBlock, MessageId, MessageKind, MessageRole,
 };
@@ -139,6 +140,8 @@ pub enum RecordedEvent {
     Created(SessionCreatedPayload),
     StateRestored(SessionStateRestoredPayload),
     Closed(SessionClosedPayload),
+    MessageCreated(MessageCreatedPayload),
+    MessageRemoved(MessageRemovedPayload),
 }
 
 /// 记录型事件订阅方：`fail` 为真时记一条 warn 并丢弃事件，模拟订阅方失败不外溢到发布方。
@@ -159,6 +162,14 @@ impl SessionEventSink for RecordingEventSink {
 
     fn closed(&self, payload: SessionClosedPayload) {
         self.record(RecordedEvent::Closed(payload));
+    }
+
+    fn message_created(&self, payload: MessageCreatedPayload) {
+        self.record(RecordedEvent::MessageCreated(payload));
+    }
+
+    fn message_removed(&self, payload: MessageRemovedPayload) {
+        self.record(RecordedEvent::MessageRemoved(payload));
     }
 }
 
