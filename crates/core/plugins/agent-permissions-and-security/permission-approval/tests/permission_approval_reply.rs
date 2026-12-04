@@ -1,12 +1,25 @@
-//! 审批部分的行为测试：超时、连续超时提示、级联拒绝和“始终允许”的三种效果。
+//! 审批部分的行为测试：超时、连续超时提示、级联拒绝和“始终允许”的两种效果。
 pub mod support;
+use codeagent_plugin_permission::contracts::permission::{
+    DecisionVote, PermissionError, PermissionFuture,
+};
+use codeagent_plugin_permission::contracts::permission_rules::{
+    AddPermissionRuleReceipt, AddPermissionRuleRequest, DeletePermissionRuleRequest,
+    EditPermissionRules, ListPermissionRulesQuery, PermissionRuleItem, PermissionRuleSource,
+    RuleChange, RuleManagement, RuleSpec,
+};
+use codeagent_plugin_permission::contracts::services::permission_rules::{
+    EditPermissionRulesService, RuleManagementService,
+};
 use codeagent_plugin_permission_approval::contracts::permission_approval::*;
 use codeagent_plugin_permission_approval::contracts::services::permission_approval::PermissionApprovalService;
 use codeagent_plugin_permission_approval::{
     ApprovalConfig, ApprovalLimits, PermissionApprovalPlugin,
-    permission_approval_effects::{PermissionSettingsWriter, SettingsRuleGrantEffect},
+    permission_approval_effects::SettingsRuleGrantEffect,
 };
-use cordis_plugin_sdk::{Context, FiberHandle, PreparedPlugin, sdk::FunctionPlugin};
+use cordis_plugin_sdk::{
+    Context, FiberHandle, PluginRunContext, PreparedPlugin, ServiceRef, sdk::FunctionPlugin,
+};
 use serde_json::json;
 use std::{
     future::Future,
@@ -29,12 +42,35 @@ impl EffectCancellation for NeverCancelled {
 fn signal() -> EffectSignal {
     Arc::new(NeverCancelled)
 }
+/// 规则编辑服务的宿主插件；保持到进程结束，让被测插件能取到服务。
+static EDITOR_HOSTS: Mutex<Vec<FiberHandle>> = Mutex::new(Vec::new());
+
 async fn mount_with(
     root: &Context,
     limits: ApprovalLimits,
-    writer: Option<Arc<dyn PermissionSettingsWriter>>,
+    editor: Option<Arc<dyn EditPermissionRules>>,
     builtin_effects: bool,
 ) -> (FiberHandle, Arc<TestClock>, TestManager) {
+    if let Some(editor) = editor {
+        let host = root
+            .spawn(
+                PreparedPlugin::prepare(
+                    FunctionPlugin::new("rule-editor", move |ctx: PluginRunContext, _: Arc<()>| {
+                        let editor = editor.clone();
+                        async move {
+                            ctx.provide(Arc::new(EditPermissionRulesService::new(editor)))
+                                .map_err(std::io::Error::other)?;
+                            Ok::<(), std::io::Error>(())
+                        }
+                    }),
+                    (),
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        EDITOR_HOSTS.lock().unwrap().push(host);
+    }
     let clock = Arc::new(TestClock::default());
     let owner = root
         .spawn(
@@ -43,7 +79,6 @@ async fn mount_with(
                 ApprovalConfig {
                     clock: clock.clone(),
                     limits,
-                    settings_writer: writer,
                     register_builtin_effects: builtin_effects,
                     ..ApprovalConfig::default()
                 },
@@ -188,29 +223,53 @@ async fn sdv_approval_once_isolated() {
     owner.dispose().await.unwrap();
 }
 
+/// 记录“始终允许”写入的规则；可以模拟写入失败。
 #[derive(Default)]
-struct RecordingWriter {
-    calls: Mutex<Vec<(String, Option<String>, usize)>>,
+struct RecordingEditor {
+    calls: Mutex<Vec<(String, Option<String>, String)>>,
     fail: Option<&'static str>,
 }
-impl PermissionSettingsWriter for RecordingWriter {
-    fn write_permission_rules<'a>(
-        &'a self,
-        source: &'a str,
-        directory: Option<&'a str>,
-        rules: Vec<codeagent_plugin_permission::contracts::permission_rules::RuleSpec>,
-    ) -> ApprovalFuture<'a, ()> {
+fn unsupported<T>() -> PermissionFuture<'static, T> {
+    Box::pin(async { Err(PermissionError::InvalidRequest("not supported".into())) })
+}
+impl EditPermissionRules for RecordingEditor {
+    fn add_permission_rule(
+        &self,
+        request: AddPermissionRuleRequest,
+    ) -> PermissionFuture<'_, AddPermissionRuleReceipt> {
         Box::pin(async move {
             if let Some(reason) = self.fail {
-                let _ = reason;
-                return Err(ApprovalError::InvalidRequest("config write refused".into()));
+                return Err(PermissionError::InvalidRequest(reason.into()));
             }
+            let raw_rule_string = request.rule_value.raw_rule();
             self.calls
                 .lock()
-                .map_err(|_| ApprovalError::StoreFailure("poisoned".into()))?
-                .push((source.to_owned(), directory.map(str::to_owned), rules.len()));
-            Ok(())
+                .map_err(|_| PermissionError::StoreFailure("poisoned".into()))?
+                .push((
+                    format!("{:?}", request.source),
+                    request.directory.clone(),
+                    raw_rule_string.clone(),
+                ));
+            Ok(AddPermissionRuleReceipt {
+                success: true,
+                rule: PermissionRuleItem {
+                    source: format!("{:?}", request.source),
+                    rule_behavior: request.behavior,
+                    rule_value: request.rule_value,
+                    raw_rule_string,
+                    editable: true,
+                },
+            })
         })
+    }
+    fn delete_permission_rule(&self, _: DeletePermissionRuleRequest) -> PermissionFuture<'_, bool> {
+        unsupported()
+    }
+    fn list_permission_rules(
+        &self,
+        _: ListPermissionRulesQuery,
+    ) -> PermissionFuture<'_, Vec<PermissionRuleItem>> {
+        unsupported()
     }
 }
 
@@ -231,12 +290,20 @@ fn settings_plan() -> AlwaysAuthorizationPlan {
 
 /// SDV for the settings rule grant effect.
 /// # Brief
-/// The effect writes the frozen rules through the settings writer; without a writer it is not applied.
+/// The effect hands the frozen rules to the rule editor, which writes settings and refreshes memory;
+/// without an editor it is not applied, and a refused write is reported as not applied.
 #[tokio::test]
 async fn sdv_approval_always_effects() {
-    let writer = Arc::new(RecordingWriter::default());
-    let handler =
-        SettingsRuleGrantEffect::new(Some(writer.clone() as Arc<dyn PermissionSettingsWriter>));
+    let rt = runtime();
+    let editor = Arc::new(RecordingEditor::default());
+    let (_editor_host, _, _) = mount_with(
+        &rt.context(),
+        ApprovalLimits::default(),
+        Some(editor.clone()),
+        false,
+    )
+    .await;
+    let handler = SettingsRuleGrantEffect::new(Some(rt.context().clone()));
     let r = request("k");
     let plan = settings_plan();
     handler.validate(&plan, &r).await.unwrap();
@@ -246,11 +313,11 @@ async fn sdv_approval_always_effects() {
         .unwrap();
     assert!(matches!(outcome, EffectApplyOutcome::Applied(_)));
     assert_eq!(
-        writer.calls.lock().unwrap().as_slice(),
+        editor.calls.lock().unwrap().as_slice(),
         [(
-            "localSettings".to_owned(),
+            "LocalSettings".to_owned(),
             Some("/work/project".to_owned()),
-            1
+            "Read".to_owned()
         )]
     );
     let without = SettingsRuleGrantEffect::new(None);
@@ -261,55 +328,99 @@ async fn sdv_approval_always_effects() {
             .unwrap(),
         EffectApplyOutcome::NotApplied(_)
     ));
-    let failing = SettingsRuleGrantEffect::new(Some(Arc::new(RecordingWriter {
+    // 被拒绝的写入放在另一个运行时里，避免和上面记录用的规则编辑服务冲突。
+    let refused_rt = runtime();
+    let refused = Arc::new(RecordingEditor {
         fail: Some("refused"),
-        ..RecordingWriter::default()
-    }) as Arc<dyn PermissionSettingsWriter>));
+        ..RecordingEditor::default()
+    });
+    let (refused_host, _, _) = mount_with(
+        &refused_rt.context(),
+        ApprovalLimits::default(),
+        Some(refused),
+        false,
+    )
+    .await;
+    let handler = SettingsRuleGrantEffect::new(Some(refused_rt.context().clone()));
     assert!(matches!(
-        failing
+        handler
             .apply("effect".into(), &plan, signal())
             .await
             .unwrap(),
         EffectApplyOutcome::NotApplied(_)
     ));
+    refused_host.dispose().await.unwrap();
 }
 
 /// SDV for an Always grant that later satisfies the rule check.
 /// # Brief
-/// A rule granted through the built-in rule effect makes the next evaluation of the same tool allow.
+/// An Always reply runs the settings rule effect through the rule editor registered by the plugin;
+/// once the rule is in memory the next evaluation of the same tool allows it.
 #[tokio::test]
 async fn sdv_approval_always_rule_applies() {
+    /// 只把规则写进内存的规则编辑替身，用来验证“始终允许”到规则生效的链路。
+    struct MemoryEditor(ServiceRef<RuleManagementService>);
+    impl EditPermissionRules for MemoryEditor {
+        fn add_permission_rule(
+            &self,
+            request: AddPermissionRuleRequest,
+        ) -> PermissionFuture<'_, AddPermissionRuleReceipt> {
+            let rules = self.0.clone();
+            Box::pin(async move {
+                rules
+                    .call_async(|s, _| async move {
+                        let scope = support::permission_evaluate::scope();
+                        let current = s.get_permission_rules(scope.clone()).await?;
+                        s.update_permission_rules(
+                            scope,
+                            current.revision,
+                            vec![RuleChange::Add(RuleSpec {
+                                id: "granted".into(),
+                                matcher_id: "tool_name_equals".into(),
+                                behavior: DecisionVote::Allow,
+                                parameters: json!({"name": "granted-tool"}),
+                                source: PermissionRuleSource::LocalSettings,
+                            })],
+                        )
+                        .await
+                    })
+                    .await
+                    .map_err(|error| PermissionError::StoreFailure(error.to_string()))??;
+                Ok(AddPermissionRuleReceipt {
+                    success: true,
+                    rule: PermissionRuleItem {
+                        source: "localSettings".into(),
+                        rule_behavior: request.behavior,
+                        raw_rule_string: request.rule_value.raw_rule(),
+                        rule_value: request.rule_value,
+                        editable: true,
+                    },
+                })
+            })
+        }
+        fn delete_permission_rule(
+            &self,
+            _: DeletePermissionRuleRequest,
+        ) -> PermissionFuture<'_, bool> {
+            unsupported()
+        }
+        fn list_permission_rules(
+            &self,
+            _: ListPermissionRulesQuery,
+        ) -> PermissionFuture<'_, Vec<PermissionRuleItem>> {
+            unsupported()
+        }
+    }
     let rt = runtime();
     let root = rt.context();
     let permission = support::permission_evaluate::mount_permission(&root, vec![]).await;
     support::permission_evaluate::open(&root, "default").await;
-    let (owner, _, m) = mount_with(&rt.context(), ApprovalLimits::default(), None, false).await;
-    let handler = Arc::new(codeagent_plugin_permission_approval::permission_approval_effects::RuleGrantEffect::new(
-        root.get::<codeagent_plugin_permission::contracts::services::permission_rules::RuleManagementService>().unwrap(),
-    ));
-    let rules =
-        root
-            .spawn(
-                PreparedPlugin::prepare(
-                    FunctionPlugin::new(
-                        "rule-grant",
-                        move |ctx: cordis_plugin_sdk::PluginRunContext, _: Arc<()>| {
-                            let handler = handler.clone();
-                            async move {
-                                codeagent_plugin_permission_approval::contracts::services::permission_approval::provide_effect(&ctx, handler)
-                            }
-                        },
-                    ),
-                    (),
-                )
-                .unwrap(),
-            )
-            .await
-            .unwrap();
+    let editor = Arc::new(MemoryEditor(root.get::<RuleManagementService>().unwrap()));
+    let (owner, _, m) = mount_with(&root, ApprovalLimits::default(), Some(editor), true).await;
     let plan = AlwaysAuthorizationPlan {
-        handler_id: "rule_grant".into(),
-        plan_schema: "rule-grant/v1".into(),
-        parameters: json!({"scope":support::permission_evaluate::scope(),"expected_revision":0,"rules":[{"id":"granted","matcher_id":"tool_name_equals","behavior":"Allow","parameters":{"name":"granted-tool"}}]}),
+        handler_id: "settings_rule_grant".into(),
+        plan_schema: "settings-rule-grant/v1".into(),
+        parameters: json!({"scope":support::permission_evaluate::scope(),"expected_revision":0,"source":"localSettings","rules":[{"id":"granted","matcher_id":"tool_name_equals","behavior":"Allow","parameters":{"name":"granted-tool"}}]}),
         authorization_summary: "Always allow granted-tool".into(),
     };
     let mut r = request("k");
@@ -320,10 +431,10 @@ async fn sdv_approval_always_rule_applies() {
         .unwrap();
     let waited = m.wait_permission_approval(id).await.unwrap();
     assert_eq!(waited.state, AskState::Approved);
-    assert!(matches!(
-        waited.effect_state,
-        AlwaysEffectState::Applied { .. }
-    ));
+    assert!(
+        matches!(waited.effect_state, AlwaysEffectState::Applied { .. }),
+        "{waited:?}"
+    );
     let config = codeagent_plugin_permission::PermissionConfig::default();
     let before = support::permission_evaluate::evaluate_request(
         &root,
@@ -347,7 +458,6 @@ async fn sdv_approval_always_rule_applies() {
         after,
         codeagent_plugin_permission::contracts::permission::PermissionDecision::Allow { .. }
     ));
-    rules.dispose().await.unwrap();
     owner.dispose().await.unwrap();
     permission.dispose().await.unwrap();
 }
@@ -358,17 +468,12 @@ async fn sdv_approval_always_rule_applies() {
 #[tokio::test]
 async fn sdv_approval_effect_failure() {
     let rt = runtime();
-    let writer = Arc::new(RecordingWriter {
+    let editor = Arc::new(RecordingEditor {
         fail: Some("refused"),
-        ..RecordingWriter::default()
+        ..RecordingEditor::default()
     });
-    let (owner, _, m) = mount_with(
-        &rt.context(),
-        ApprovalLimits::default(),
-        Some(writer as Arc<dyn PermissionSettingsWriter>),
-        true,
-    )
-    .await;
+    let (owner, _, m) =
+        mount_with(&rt.context(), ApprovalLimits::default(), Some(editor), true).await;
     let mut r = request("k");
     r.always_plan = Some(settings_plan());
     let id = m.create_permission_ask(r).await.unwrap().request.id;

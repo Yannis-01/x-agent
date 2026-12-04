@@ -61,7 +61,7 @@ jobs:
         shell: powershell
         run: ./crates/core/plugins/infrastructure/updates-and-operations/tests/support/verify_windows_installer.ps1
       - name: Run the Core Cordis tutorial checkpoint
-        run: cargo +stable run --locked -p codeagent-plugin-tool-execution --example codeagent_cordis_tutorial
+        run: cargo +stable run --locked -p codeagent-plugin-tool-runtime --example codeagent_cordis_tutorial
       - uses: actions/setup-node@v4
         if: runner.os == 'Linux'
         with:

@@ -37,7 +37,6 @@ impl SqliteStore {
             snapshot_commit_notifier: None,
             write_observer: None,
             queue_limit: QUEUE_LIMIT,
-            sse_snapshot_pins: Arc::default(),
         };
         store.initialize()?;
         Ok(store)
@@ -82,7 +81,6 @@ impl SqliteStore {
             snapshot_commit_notifier: None,
             write_observer: None,
             queue_limit: QUEUE_LIMIT,
-            sse_snapshot_pins: Arc::default(),
         };
         store.initialize()?;
         // 内存和 SQLite 临时库没有可供第二个连接打开的持久文件。
@@ -260,9 +258,23 @@ fn finish_transaction<T>(
     transaction: rusqlite::Transaction<'_>,
     f: impl FnOnce(&rusqlite::Transaction<'_>) -> StorageResult<T>,
 ) -> StorageResult<T> {
-    let value = f(&transaction)?;
-    transaction.commit()?;
-    Ok(value)
+    let value = match f(&transaction) {
+        Ok(value) => value,
+        Err(error) => {
+            super::events::settle_staged_facts(false);
+            return Err(error);
+        }
+    };
+    match transaction.commit() {
+        Ok(()) => {
+            super::events::settle_staged_facts(true);
+            Ok(value)
+        }
+        Err(error) => {
+            super::events::settle_staged_facts(false);
+            Err(error.into())
+        }
+    }
 }
 
 fn immediate_write_transaction<T>(
@@ -280,17 +292,30 @@ fn immediate_write_transaction<T>(
     let value = match f(&transaction) {
         Err(StorageError::Sqlite(error)) if is_lock_contention(&error) => {
             // 回调可能已修改多张表，必须证明回滚成功后才能建议重放命令。
+            super::events::settle_staged_facts(false);
             return if transaction.rollback().is_ok() {
                 Err(StorageError::WriteContention)
             } else {
                 Err(error.into())
             };
         }
-        result => result?,
+        Err(error) => {
+            super::events::settle_staged_facts(false);
+            return Err(error);
+        }
+        Ok(value) => value,
     };
     // COMMIT 的错误在通用层无法证明最终结果。保留原错误供上层保守处理。
-    transaction.commit()?;
-    Ok(value)
+    match transaction.commit() {
+        Ok(()) => {
+            super::events::settle_staged_facts(true);
+            Ok(value)
+        }
+        Err(error) => {
+            super::events::settle_staged_facts(false);
+            Err(error.into())
+        }
+    }
 }
 
 pub(super) fn is_lock_contention(error: &rusqlite::Error) -> bool {

@@ -138,6 +138,34 @@ pub(super) async fn mount(
             .mount_service::<_, MemoryService>(SqliteMemoryPlugin, ())
             .await?,
     );
+    mount_permissions(runtime, state).await
+}
+
+/// 加载权限插件和审批插件：SDK 的权限接口、工具执行前的权限判断和"始终允许"都由它们提供。
+/// 权限插件先加载，审批插件启动时会使用它发布的服务。
+async fn mount_permissions(
+    runtime: &mut BuiltinRuntime,
+    state: &mut ServerState,
+) -> io::Result<()> {
+    use codeagent_plugin_permission::contracts::services::permission::SessionPermissionModeService;
+    use codeagent_plugin_permission::contracts::services::permission_rules::EditPermissionRulesService;
+    use codeagent_plugin_permission_approval::contracts::services::permission_approval::PermissionApprovalService;
+
+    runtime
+        .mount_service::<_, SessionPermissionModeService>(
+            codeagent_plugin_permission::PermissionEvaluatePlugin,
+            codeagent_plugin_permission::PermissionConfig::default(),
+        )
+        .await?;
+    // 规则编辑服务只在配置模块可读写时提供；没有它时，规则接口和"始终允许"写入规则不可用。
+    let rules = runtime.service::<EditPermissionRulesService>().ok();
+    let approval = runtime
+        .mount_service::<_, PermissionApprovalService>(
+            codeagent_plugin_permission_approval::PermissionApprovalPlugin,
+            codeagent_plugin_permission_approval::ApprovalConfig::default(),
+        )
+        .await?;
+    state.bind_permission_services(approval, rules);
     Ok(())
 }
 

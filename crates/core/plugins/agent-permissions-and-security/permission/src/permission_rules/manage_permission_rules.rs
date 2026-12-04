@@ -14,7 +14,7 @@ fn revision(value: u64) -> Result<u64, PermissionError> {
         .ok_or_else(|| storage("rule revision exhausted"))
 }
 
-/// Default memory backend; compare-and-commit includes grant receipts.
+/// Default memory backend; compare-and-commit is atomic.
 #[derive(Default)]
 pub struct MemoryRuleStore {
     data: Mutex<BTreeMap<RuleScope, RuleSetView>>,
@@ -56,12 +56,16 @@ impl RuleStore for MemoryRuleStore {
     }
 }
 /// 编译后的整套规则，以及编译时使用的匹配器。
-/// 编排层通过 PolicySnapshot 使用它，不直接引用这个类型；测试可以用它验证单个作用域的规则。
+/// 规则检查项按作用域取用它；测试可以用它验证单个作用域的规则。
 pub struct CompiledRuleSet {
     rules: Vec<CompiledRule>,
     matchers: Arc<dyn GetPermissionRuleMatcher>,
 }
 impl CompiledRuleSet {
+    /// 只用这一个作用域的规则判断一次请求。
+    pub fn evaluate<'a>(&'a self, eval: &'a Evaluation) -> PermissionFuture<'a, VoteWithReason> {
+        Box::pin(async move { evaluate_permission_rules(std::slice::from_ref(&self), eval).await })
+    }
     // 判断一条规则是否匹配本次调用。
     async fn matches(
         &self,
@@ -76,13 +80,6 @@ impl CompiledRuleSet {
             return Err(PermissionError::MatcherIncompatible);
         }
         matcher.evaluate(rule, eval).await
-    }
-}
-
-/// 单个作用域的规则快照：判断时只使用这一层规则。
-impl PolicySnapshot for CompiledRuleSet {
-    fn evaluate<'a>(&'a self, eval: &'a Evaluation) -> PermissionFuture<'a, VoteWithReason> {
-        Box::pin(async move { evaluate_permission_rules(std::slice::from_ref(&self), eval).await })
     }
 }
 
@@ -359,49 +356,6 @@ impl RuleManagement for ManagePermissionRules {
             }
             next.revision = revision(expected)?;
             self.publish(scope, expected, next).await
-        })
-    }
-    fn grant_permission_rules(
-        &self,
-        scope: RuleScope,
-        key: String,
-        expected: u64,
-        rules: Vec<RuleSpec>,
-    ) -> PermissionFuture<'_, RuleGrantReceipt> {
-        Box::pin(async move {
-            let _write = self.write.lock().await;
-            let mut next = self.store.load(scope.clone()).await?;
-            if let Some((_, original, receipt)) = next.grants.iter().find(|(k, _, _)| *k == key) {
-                return if *original == rules {
-                    Ok(receipt.clone())
-                } else {
-                    Err(PermissionError::IdempotencyConflict)
-                };
-            }
-            if key.trim().is_empty()
-                || rules.is_empty()
-                || rules.iter().any(|r| r.behavior != DecisionVote::Allow)
-            {
-                return Err(PermissionError::InvalidRequest("invalid rule grant".into()));
-            }
-            if next.revision != expected {
-                return Err(PermissionError::RevisionConflict);
-            }
-            let mut changes = Vec::new();
-            changes.try_reserve(rules.len()).map_err(storage)?;
-            for rule in &rules {
-                changes.push(RuleChange::Add(rule.clone()));
-            }
-            Self::change(&mut next, changes)?;
-            next.revision = revision(expected)?;
-            let receipt = RuleGrantReceipt {
-                command_key: key.clone(),
-                revision: next.revision,
-            };
-            next.grants.try_reserve(1).map_err(storage)?;
-            next.grants.push((key, rules, receipt.clone()));
-            self.publish(scope, expected, next).await?;
-            Ok(receipt)
         })
     }
 }

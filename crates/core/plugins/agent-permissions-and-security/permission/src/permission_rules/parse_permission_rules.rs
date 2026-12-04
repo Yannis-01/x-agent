@@ -82,6 +82,29 @@ pub fn parse_permission_rule(
     Ok(matcher)
 }
 
+/// 把规则转换成规则编辑接口使用的规则值：工具名加上可选的规则内容。
+/// 只有内置匹配器生成的规则才能转换。
+pub fn rule_value_of(
+    rule: &RuleSpec,
+) -> Option<crate::contracts::permission_rules::PermissionRuleValue> {
+    let value = crate::contracts::permission_rules::PermissionRuleValue {
+        tool_name: match rule.matcher_id.as_str() {
+            TOOL_NAME_MATCHER_ID => rule.parameters.get("name")?.as_str()?.to_owned(),
+            COMMAND_CONTENT_MATCHER_ID | FILE_PATH_MATCHER_ID => {
+                rule.parameters.get("tool")?.as_str()?.to_owned()
+            }
+            _ => return None,
+        },
+        rule_content: match rule.matcher_id.as_str() {
+            COMMAND_CONTENT_MATCHER_ID | FILE_PATH_MATCHER_ID => {
+                Some(rule.parameters.get("pattern")?.as_str()?.to_owned())
+            }
+            _ => None,
+        },
+    };
+    Some(value)
+}
+
 /// 把规则还原成配置里的原始字符串：`ToolName` 或 `ToolName(content)`。
 /// 不是内置匹配器生成的规则返回 None。
 pub fn format_permission_rule(rule: &RuleSpec) -> Option<String> {

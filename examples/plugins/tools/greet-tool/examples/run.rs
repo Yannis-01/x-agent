@@ -1,4 +1,4 @@
-use codeagent_plugin_tool_execution::ToolCatalog;
+use codeagent_plugin_tool_runtime::ToolCatalog;
 use codeagent_tutorial_greet_tool::{GreetToolConfig, GreetToolPlugin};
 use cordis_rs::Runtime;
 use tokio::runtime::Handle;

@@ -70,7 +70,7 @@
 先运行相关 crate 或测试套件。例如，工具插件的生命周期使用以下现有套件验证；其他能力选择对应套件：
 
 ```powershell
-cargo test --locked -p codeagent-plugin-tool-execution --test plugin
+cargo test --locked -p codeagent-plugin-tool-runtime --test plugin
 ```
 
 Rust 变更提交前，先执行[目录、描述符、依赖边界和测试布局门禁](developer-guide.md#51-rust-提交基础门禁)，再从仓库根目录逐条执行并检查退出码：

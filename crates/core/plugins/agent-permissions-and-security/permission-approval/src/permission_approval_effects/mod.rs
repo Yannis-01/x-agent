@@ -1,16 +1,13 @@
 //! Optional business authorization bridges, separate from the approval core.
-//! 三种授权处理器只消费既定计划；计划由工具询问处理器在创建审批请求时生成。
+//! 两种授权处理器只消费既定计划；计划由工具询问处理器在创建审批请求时生成。
 #![warn(missing_docs)]
 mod mode_grant;
-mod rule_grant;
 mod settings_rule_grant;
-mod settings_rule_writer;
 use crate::contracts::permission_approval::*;
 use codeagent_plugin_permission::contracts::permission::EvaluationScope;
 pub use mode_grant::SessionModeGrantEffect;
-pub use rule_grant::RuleGrantEffect;
 use serde_json::Value;
-pub use settings_rule_grant::{PermissionSettingsWriter, SettingsRuleGrantEffect};
+pub use settings_rule_grant::SettingsRuleGrantEffect;
 
 fn invalid() -> ApprovalError {
     ApprovalError::InvalidRequest("invalid frozen authorization plan".into())

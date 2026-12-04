@@ -5,7 +5,7 @@ use codeagent_plugin_configuration_and_feature_flags::{
     settings::{SettingsEngine, SettingsPaths},
 };
 use codeagent_plugin_permission::contracts::permission::{
-    DecisionVote, ManageSessionPermissionMode, PermissionDecision, PermissionError,
+    DecisionVote, ManageSessionPermissionMode, ModeSelection, PermissionDecision, PermissionError,
 };
 use codeagent_plugin_permission::contracts::permission_rules::{
     AddPermissionRuleReceipt, AddPermissionRuleRequest, DeletePermissionRuleRequest,
@@ -14,22 +14,19 @@ use codeagent_plugin_permission::contracts::permission_rules::{
 };
 use codeagent_plugin_permission::contracts::services::permission_rules::EditPermissionRulesService;
 use codeagent_plugin_permission::permission_evaluate::read_permission_settings::SettingsPermissionReader;
-use codeagent_plugin_permission::permission_evaluate::write_permission_settings::SettingsPermissionRuleWriter;
 use codeagent_plugin_permission::permission_rules::parse_permission_rules::parse_permission_rule;
 use codeagent_plugin_permission::{PermissionConfig, PermissionEvaluatePlugin};
 use codeagent_plugin_permission_approval::contracts::permission_approval::*;
 use codeagent_plugin_permission_approval::contracts::services::permission_approval::PermissionApprovalService;
-use codeagent_plugin_permission_approval::permission_approval_effects::PermissionSettingsWriter;
 use codeagent_plugin_permission_approval::{ApprovalConfig, PermissionApprovalPlugin};
 use configuration_and_feature_flags_contracts::services::SettingsProvider;
-use configuration_and_feature_flags_contracts::services::SettingsWriter;
 use configuration_and_feature_flags_contracts::settings::{ConfigRead, WorkspaceBinding};
 use configuration_and_feature_flags_contracts::settings::{
     ConfigSource, SettingsEdit, SettingsValue, WritableSource, WriteFields,
 };
 use cordis_plugin_sdk::{Context, PreparedPlugin, ServiceRef};
 use serde_json::json;
-use std::sync::Arc;
+use std::{future::Future, pin::Pin, sync::Arc};
 use support::permission_approval::{TestManager, request as ask_request};
 use support::permission_evaluate::{evaluate_request, request, runtime, scope};
 
@@ -51,6 +48,19 @@ fn write_settings(name: &str, body: &str) -> (Arc<SettingsEngine>, std::path::Pa
         additional_dir: None,
     }));
     (engine, root_dir)
+}
+
+/// 不会被取消的效果信号。
+struct NoCancellation;
+impl codeagent_plugin_permission_approval::contracts::permission_approval::EffectCancellation
+    for NoCancellation
+{
+    fn is_cancelled(&self) -> bool {
+        false
+    }
+    fn cancelled(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(std::future::pending())
+    }
 }
 
 /// SDV for settings read through the real configuration plugin.
@@ -148,7 +158,7 @@ async fn sdv_settings_from_configuration_plugin() {
     // 禁用 bypass 来自配置文件：此时不能切换到 bypass 模式。
     let result = mode_service
         .call_async(|s, _| async move {
-            s.set_session_permission_mode(scope(), Some("bypassPermissions".into()))
+            s.set_session_permission_mode(ModeSelection::new(scope(), "bypassPermissions"))
                 .await
         })
         .await
@@ -512,8 +522,8 @@ async fn sdv_config_change_reloads_rules() {
 
 /// SDV for the "always allow" rule written back to settings.
 /// # Brief
-/// The settings writer used by the approval plugin appends the allowed rule to the user settings file
-/// and the rule takes effect at once.
+/// The settings rule effect appends the allowed rule to the user settings file through the rule
+/// editor, writes it only once, and the rule takes effect in memory at once.
 #[tokio::test]
 async fn sdv_always_allow_writes_rule_to_settings() {
     let (engine, root_dir) = write_settings("always", r#"{"permissions":{}}"#);
@@ -529,52 +539,46 @@ async fn sdv_always_allow_writes_rule_to_settings() {
         )
         .await
         .unwrap();
-    let provider: SettingsProvider = root
-        .get::<SettingsProvider>()
-        .unwrap()
-        .call_async(|s, _| {
-            let provider: &SettingsProvider = &s;
-            let provider = provider.clone();
-            async move { provider }
-        })
-        .await
-        .unwrap();
-    let writer: SettingsWriter = root
-        .get::<SettingsWriter>()
-        .unwrap()
-        .call_async(|s, _| {
-            let writer: &SettingsWriter = &s;
-            let writer = writer.clone();
-            async move { writer }
-        })
-        .await
-        .unwrap();
-    let writer = SettingsPermissionRuleWriter::new(provider, writer);
-    let rule = parse_permission_rule(
-        "Bash(git status)",
-        DecisionVote::Allow,
-        PermissionRuleSource::UserSettings,
-    )
-    .unwrap();
-    PermissionSettingsWriter::write_permission_rules(&writer, "userSettings", None, vec![rule])
-        .await
-        .unwrap();
-    // 重复写入同一条规则不会在配置里出现两次。
-    PermissionSettingsWriter::write_permission_rules(
-        &writer,
-        "userSettings",
-        None,
-        vec![
-            parse_permission_rule(
+    // “始终允许”的效果通过规则编辑服务写入配置文件，并立即刷新内存里的规则。
+    let effect = codeagent_plugin_permission_approval::permission_approval_effects::SettingsRuleGrantEffect::new(Some(root.clone()));
+    let plan = codeagent_plugin_permission_approval::contracts::permission_approval::AlwaysAuthorizationPlan {
+        handler_id: "settings_rule_grant".into(),
+        plan_schema: "settings-rule-grant/v1".into(),
+        parameters: json!({
+            "source": "userSettings",
+            "rules": [parse_permission_rule(
                 "Bash(git status)",
                 DecisionVote::Allow,
                 PermissionRuleSource::UserSettings,
             )
-            .unwrap(),
-        ],
-    )
-    .await
-    .unwrap();
+            .unwrap()]
+        }),
+        authorization_summary: "Always allow git status".into(),
+    };
+    let apply = || {
+        let effect = &effect;
+        let plan = &plan;
+        async move {
+            codeagent_plugin_permission_approval::contracts::permission_approval::ApprovalEffectHandler::apply(
+                effect,
+                "effect".into(),
+                plan,
+                Arc::new(NoCancellation),
+            )
+            .await
+            .unwrap()
+        }
+    };
+    assert!(matches!(apply().await, EffectApplyOutcome::Applied(_)));
+    // 重复写入同一条规则不会在配置里出现两次。
+    assert!(matches!(apply().await, EffectApplyOutcome::Applied(_)));
+    // 写入后内存里的规则立即生效，不需要等待配置变更通知。
+    let git_now = json!({ "command": "git status", "isReadOnly": true });
+    let allowed_now =
+        evaluate_request(&root, PermissionConfig::default(), request("Bash", git_now))
+            .await
+            .unwrap();
+    assert!(matches!(allowed_now, PermissionDecision::Allow { .. }));
     let saved = list_rules(&root, ListPermissionRulesQuery::default())
         .await
         .unwrap();

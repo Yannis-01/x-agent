@@ -382,7 +382,7 @@ async fn oversized_body_and_invalid_usage_are_rejected() {
 
 #[tokio::test]
 async fn model_advertises_only_selected_definitions_from_the_native_catalog() {
-    use codeagent_plugin_tool_execution::{TextToolCatalog, TextToolCatalogPlugin};
+    use codeagent_plugin_tool_runtime::{TextToolCatalog, TextToolCatalogPlugin};
     use cordis_plugin_sdk::{PreparedPlugin, Runtime, ServiceVisibility, sdk::PropertyContextExt};
 
     let runtime = Runtime::new(tokio::runtime::Handle::current());

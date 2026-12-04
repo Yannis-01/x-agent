@@ -622,7 +622,7 @@ async fn sdv_settings_bypass_disabled() {
         .unwrap();
     let result = service
         .call_async(|s, _| async move {
-            s.set_session_permission_mode(scope(), Some("bypassPermissions".into()))
+            s.set_session_permission_mode(ModeSelection::new(scope(), "bypassPermissions"))
                 .await
         })
         .await

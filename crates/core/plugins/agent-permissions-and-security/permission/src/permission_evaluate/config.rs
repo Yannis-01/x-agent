@@ -56,6 +56,9 @@ pub trait StoreSessionPermissionMode: Send + Sync {
 pub struct PermissionConfig {
     /// 这些策略缺失时必须报错。它不是执行白名单，其他已接入策略仍会参与判断。
     pub required_policies: Vec<String>,
+    /// 工具运行时的授权范围：由装配方在挂载工具运行时后传入。
+    /// 有它且工具运行时已挂载时，把进入和退出 plan 模式的两个工具登记到工具运行时。
+    pub tool_scope: Option<tool_execution_contracts::ScopeKey>,
     /// 权限相关配置的读取入口。挂载了配置模块时自动使用它的服务读取；测试可以注入固定配置。
     pub settings_reader: Option<Arc<dyn ReadPermissionSettings>>,
     /// 会话工作目录读取入口；挂载了会话模块时自动使用。
