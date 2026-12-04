@@ -23,8 +23,8 @@ pub use kia_files::{
 };
 pub use plugin::{
     EditConfig, EditPlugin, EditPluginError, ReadUtf8Config, ReadUtf8Plugin, ReadUtf8PluginError,
-    WriteConfig, WritePlugin, WritePluginError, edit_before, edit_rewriter, read_utf8_before,
-    read_utf8_rewriter, write_before, write_rewriter,
+    ToolFsConfig, ToolFsPlugin, ToolFsPluginError, WriteConfig, WritePlugin, WritePluginError,
+    edit_before, edit_rewriter, read_utf8_before, read_utf8_rewriter, write_before, write_rewriter,
 };
 pub use read_utf8::{READ_BYTE_LIMIT, READ_DEFAULT_LINES, READ_TOOL_NAME};
 pub use write::WRITE_TOOL_NAME;

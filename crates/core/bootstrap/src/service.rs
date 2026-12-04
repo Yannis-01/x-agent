@@ -65,6 +65,7 @@ mod plugin_supervision;
 mod rate_limit;
 mod runtime_maintenance;
 mod runtime_plugins;
+pub(crate) use runtime_plugins::ToolAssembly;
 pub(crate) use runtime_plugins::ToolRuntimeHandle;
 mod scoped_operator_token;
 mod session_recovery;
@@ -111,6 +112,10 @@ pub struct LocalService {
     instance_lock: Arc<File>,
     platform_login: Option<platform_login::PlatformLoginMount>,
     runtime: BuiltinRuntime,
+    // The subprocess host owns the native worker pool. Its executor view only
+    // holds a Weak reference, so the owner must outlive the tool plugins.
+    #[allow(dead_code)]
+    subprocess_host: Option<Arc<codeagent_plugin_local_subprocess_executor::LocalSubprocessHost>>,
     pub(crate) resident_sdk: bool,
     sdk_ready: bool,
     transport: Transport,

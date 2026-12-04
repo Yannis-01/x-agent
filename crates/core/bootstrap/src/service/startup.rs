@@ -462,7 +462,7 @@ impl LocalService {
             state.auth_token = Some(bearer);
             if maintenance {
                 // 只读恢复保留存储与诊断入口，业务插件退出。
-                runtime_plugins::retire(&mut runtime).await?;
+                runtime_plugins::retire(&mut runtime, &mut state).await?;
                 state.disable_policy();
             } else {
                 let paths = SettingsPaths::from_env().map_err(io::Error::other)?;
@@ -552,6 +552,7 @@ impl LocalService {
                         return Err(error);
                     }
                 };
+                let subprocess_host = state.subprocess_host.clone();
                 let service = Self {
                     state,
                     snapshot_wake,
@@ -560,6 +561,7 @@ impl LocalService {
                     instance_lock,
                     platform_login: None,
                     runtime,
+                    subprocess_host,
                     sdk_ready: false,
                     resident_sdk: false,
                     transport,
@@ -739,7 +741,7 @@ impl LocalService {
                 if let Some(login) = service.platform_login.take() {
                     login.close().await?;
                 }
-                runtime_plugins::retire(&mut service.runtime).await?;
+                runtime_plugins::retire(&mut service.runtime, &mut service.state).await?;
                 critical_services::retire_execution_services(
                     &mut service.runtime,
                     &mut service.state,

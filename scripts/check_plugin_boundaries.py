@@ -296,6 +296,14 @@ def dependency_problems(root, location, name, dependency, base):
         allowed_plugin_dependency = (location.name == "permission-approval" and name == "codeagent-plugin-permission"
                                      and location.parent.name == "agent-permissions-and-security"
                                      and destination == Path("crates/core/plugins/agent-permissions-and-security/permission"))
+        # Tool suites install their own rewriters and before policies inside their Cordis
+        # generation, which requires the owned installer that only tool-runtime provides.
+        tool_suite_dependency = (
+            location.is_relative_to(Path("crates/core/plugins/tools-and-extensions"))
+            and name == "codeagent-plugin-tool-runtime"
+            and destination == TOOL_RUNTIME
+        )
+        allowed_plugin_dependency = allowed_plugin_dependency or tool_suite_dependency
         if not (target_layer == "plugin" and allowed_plugin_dependency):
             problems.append(f"{location}: production dependency {name} must use shared contracts instead of {destination}")
     shared = {"contract", "wire", "common", "external-contract"}

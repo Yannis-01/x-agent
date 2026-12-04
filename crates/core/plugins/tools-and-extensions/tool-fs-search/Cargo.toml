@@ -11,6 +11,7 @@ logical_plugins = ["tool_fs_search"]
 source_components = ["tool-execution"]
 
 [dependencies]
+codeagent-plugin-tool-runtime.path = "../tool-runtime"
 cordis-plugin-sdk.workspace = true
 core-contracts.workspace = true
 core-plugin-catalog.path = "../../../../../crates/core/contracts/core-plugin-catalog"

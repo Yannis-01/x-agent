@@ -103,6 +103,24 @@
 [ "dependencies"."codeagent-plugin-tool-runtime" ]
 "path" = "../plugins/tools-and-extensions/tool-runtime"
 
+[ "dependencies"."codeagent-plugin-tool-fs" ]
+"path" = "../plugins/tools-and-extensions/tool-fs"
+
+[ "dependencies"."codeagent-plugin-tool-fs-search" ]
+"path" = "../plugins/tools-and-extensions/tool-fs-search"
+
+[ "dependencies"."codeagent-plugin-tool-shell" ]
+"path" = "../plugins/tools-and-extensions/tool-shell"
+
+[ "dependencies"."codeagent-plugin-local-subprocess-executor" ]
+"path" = "../plugins/infrastructure/local-subprocess-executor"
+
+[ "dependencies"."shell-contracts" ]
+"path" = "../contracts/shell-contracts"
+
+[ "dependencies"."subprocess-contracts" ]
+"path" = "../contracts/subprocess-contracts"
+
 [ "dependencies"."testcontainers" ]
 "version" = "=0.28.0"
 "default-features" = false

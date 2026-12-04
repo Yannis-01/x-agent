@@ -3,7 +3,7 @@ mod fixture;
 use codeagent_plugin_tool_fs::*;
 use fixture::*;
 use serde_json::json;
-use std::sync::{Arc, OnceLock, atomic::Ordering};
+use std::sync::{Arc, Mutex, OnceLock, atomic::Ordering};
 use tool_execution_contracts::*;
 
 async fn mount_edit(f: &Fixture) -> EditConfig {
@@ -57,6 +57,36 @@ async fn edit_replaces_exact_unique_match() {
     assert_eq!(structured["replacements"], 1);
     assert_eq!(structured["committed"], true);
     assert_eq!(f.fs.text(&f.main.join("text.txt")), "alpha gamma");
+    f.close().await;
+}
+
+#[tokio::test]
+async fn edit_declares_its_mutating_subject_to_before_policies() {
+    let f = Fixture::new().await;
+    f.fs.insert(&f.main.join("text.txt"), "old");
+    let seen = Arc::new(Mutex::new(None));
+    let slot = seen.clone();
+    f.install_before(ToolPolicyId::new(), move |_| {
+        let slot = slot.clone();
+        Arc::new(move |input: Arc<ToolPolicyInput>| {
+            let slot = slot.clone();
+            Box::pin(async move {
+                *slot.lock().unwrap() = Some((input.registration().effect(), input.subject_path()));
+                Ok(PreToolDecision::Allow)
+            })
+        })
+    })
+    .await;
+    let _owner = f
+        .context
+        .plugin(EditPlugin, mount_edit(&f).await)
+        .await
+        .unwrap();
+    let invocation = f.invoke(call(EDIT_TOOL_NAME, args(&f, "old", "new"))).await;
+    assert!(!result(&invocation).is_error);
+    let (effect, subject) = seen.lock().unwrap().take().unwrap();
+    assert_eq!(effect, ToolEffect::Mutating);
+    assert_eq!(subject.as_deref(), f.main.join("text.txt").to_str());
     f.close().await;
 }
 

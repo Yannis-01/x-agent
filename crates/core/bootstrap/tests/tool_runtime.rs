@@ -78,7 +78,6 @@ async fn startup_mounts_tool_runtime_and_public_listener_can_deny_until_shutdown
     let runtime = service
         .tool_runtime()
         .expect("Core mounted the tool runtime");
-
     let scope = runtime.authority.root_scope();
     let access = tool_execution_contracts::ToolAccessPolicy::new(
         runtime
@@ -90,6 +89,11 @@ async fn startup_mounts_tool_runtime_and_public_listener_can_deny_until_shutdown
         Default::default(),
     )
     .unwrap();
+    let glob = runtime
+        .service
+        .lookup(&ToolName::new("Glob").unwrap(), &access)
+        .expect("catalog lookup");
+    assert!(glob.is_some(), "Glob was not mounted at startup");
     runtime
         .service
         .register(

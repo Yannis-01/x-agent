@@ -3,7 +3,7 @@ mod fixture;
 use codeagent_plugin_tool_fs::*;
 use fixture::*;
 use serde_json::json;
-use std::sync::{Arc, OnceLock, atomic::Ordering};
+use std::sync::{Arc, Mutex, OnceLock, atomic::Ordering};
 use tool_execution_contracts::*;
 
 async fn mount_write(f: &Fixture, options: WriteOptions) -> WriteConfig {
@@ -113,6 +113,40 @@ async fn write_overwrite_replaces_when_version_is_unchanged() {
     assert_eq!(structured["diff"]["before"], "original");
     assert_eq!(structured["diff"]["after"], "replacement");
     assert_eq!(text_of(&f, "text.txt"), "replacement");
+    f.close().await;
+}
+
+#[tokio::test]
+async fn write_declares_its_mutating_subject_to_before_policies() {
+    let f = Fixture::new().await;
+    let seen = Arc::new(Mutex::new(None));
+    let slot = seen.clone();
+    f.install_before(ToolPolicyId::new(), move |_| {
+        let slot = slot.clone();
+        Arc::new(move |input: Arc<ToolPolicyInput>| {
+            let slot = slot.clone();
+            Box::pin(async move {
+                *slot.lock().unwrap() = Some((input.registration().effect(), input.subject_path()));
+                Ok(PreToolDecision::Allow)
+            })
+        })
+    })
+    .await;
+    let _owner = f
+        .context
+        .plugin(WritePlugin, mount_write(&f, options(&f)).await)
+        .await
+        .unwrap();
+    let invocation = f
+        .invoke(call(
+            WRITE_TOOL_NAME,
+            json!({"file_path": "text.txt", "content": "body"}),
+        ))
+        .await;
+    assert!(!result(&invocation).is_error);
+    let (effect, subject) = seen.lock().unwrap().take().unwrap();
+    assert_eq!(effect, ToolEffect::Mutating);
+    assert_eq!(subject.as_deref(), f.main.join("text.txt").to_str());
     f.close().await;
 }
 
