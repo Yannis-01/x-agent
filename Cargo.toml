@@ -80,9 +80,10 @@ members = [
     "crates/core/bootstrap",
 ]
 
-# The Cordis framework lives in its own repository and is pinned to a release
-# tag. Cargo.lock records the commit the tag resolves to, so --locked is
-# reproducible on every machine with read access to that repository.
+# The Cordis framework and the Agent contracts live in their own repositories.
+# Both are consumed from their default branches. Cargo.lock records the commit
+# each resolves to, so --locked is reproducible on every machine with read
+# access to those repositories.
 [workspace.dependencies]
 # Agent core and common capability contracts live in their own repository and follow its default branch.
 core-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git" }

@@ -12,7 +12,7 @@ require_cordis_access() {
     fi
     if ! git ls-remote --exit-code "${repository}" HEAD >/dev/null 2>&1; then
         echo "✖ 无法读取 Cordis 仓库：${repository}" >&2
-        echo "  CodeAgent 以 git 依赖（固定标签）引入 Cordis，请检查本次构建凭证对该仓库的读权限。" >&2
+        echo "  CodeAgent 以 git 依赖引入 Cordis 的默认分支，请检查本次构建凭证对该仓库的读权限。" >&2
         exit 1
     fi
 }
