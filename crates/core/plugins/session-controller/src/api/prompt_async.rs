@@ -6,6 +6,7 @@ use super::{
 };
 use agent_runtime_contracts::execution_and_scheduling::{
     AgentId, AgentOptions, Prompt, PromptPart, RunAgentReceipt, RunAgentRequest, RunDisposition,
+    ToolPolicy,
 };
 use axum::{
     Json,
@@ -20,6 +21,7 @@ use core_wire::requests::prompt::{
     PromptAsyncRequest, PromptAsyncRequestPartsItem, SessionPromptAsyncQuery,
 };
 use core_wire::responses::prompt::{AcceptedPromptResponse, AcceptedPromptResponseStatus};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 /// v2 输入片段无法构成一次模型输入。
@@ -71,6 +73,53 @@ fn prompt_from_parts(parts: Vec<PromptAsyncRequestPartsItem>) -> Result<Prompt, 
     })
 }
 
+/// 归一化工具名单：去首尾空白、丢弃空名、排序去重。
+fn tool_names(names: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut names = names
+        .into_iter()
+        .map(|name| name.trim().to_owned())
+        .filter(|name| !name.is_empty())
+        .collect::<Vec<_>>();
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// 把 v2 的工具开关表与白名单合并成实例的工具策略。
+///
+/// `allowedTools` 提供白名单时以它为准（空列表表示禁用全部工具）；`tools` 里显式为
+/// `false` 的工具进入黑名单，黑名单覆盖白名单。只给 `tools` 时，被显式启用的工具构成
+/// 白名单，未提及的工具按禁用处理。两者都未提供时返回 `None`，沿用运行时默认策略。
+fn tool_policy(
+    tools: Option<BTreeMap<String, bool>>,
+    allowed_tools: Option<Vec<String>>,
+) -> Option<ToolPolicy> {
+    let mut enabled = Vec::new();
+    let mut denied = Vec::new();
+    for (name, on) in tools.unwrap_or_default() {
+        if on {
+            enabled.push(name);
+        } else {
+            denied.push(name);
+        }
+    }
+    let allow = allowed_tools
+        .map(tool_names)
+        .or_else(|| (!enabled.is_empty()).then(|| tool_names(enabled)));
+    let deny = tool_names(denied);
+    if allow.is_none() && deny.is_empty() {
+        return None;
+    }
+    Some(ToolPolicy { allow, deny })
+}
+
+/// v2 的 `agent` 选择实例类型；未指定或纯空白时保留空标签，不合成默认类型。
+fn agent_type(agent: Option<String>) -> String {
+    agent
+        .map(|agent| agent.trim().to_owned())
+        .unwrap_or_default()
+}
+
 /// 把 Runtime 受理事实投影成 v2 回执；缺失字段按契约留空。
 fn accepted_prompt_response(
     session_id: &str,
@@ -115,15 +164,25 @@ async fn submit_prompt(
     if !valid_session_id(session_id) {
         return Err(Box::new(problem("validation", "invalid session id", false)));
     }
-    let prompt = prompt_from_parts(prompt_request.parts).map_err(|error| {
+    let PromptAsyncRequest {
+        parts,
+        tools,
+        allowed_tools,
+        agent,
+        ..
+    } = prompt_request;
+    let prompt = prompt_from_parts(parts).map_err(|error| {
         let detail = match error {
             PromptInputError::EmptyParts => "prompt parts must not be empty",
             PromptInputError::EmptyText => "prompt text must not be empty",
         };
         Box::new(problem("validation", detail, false))
     })?;
-    // 同一会话复用实例时配置必须一致；这里只给确定性默认值，不覆盖模型与工具策略。
-    let options = AgentOptions::new(AgentId::new(session_id.to_owned()), "assistant");
+    // 同一会话复用实例时配置必须一致，因此这里只映射请求里能稳定表达的项；
+    // 模型、系统提示词等仍由运行时补全。
+    let mut options = AgentOptions::new(AgentId::new(session_id.to_owned()), "main");
+    options.agent_type = agent_type(agent);
+    options.tool_policy = tool_policy(tools, allowed_tools);
     let request = RunAgentRequest::new(SessionId::from(session_id.to_owned()), prompt, options);
     let receipt = generation
         .runtime

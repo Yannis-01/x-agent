@@ -205,7 +205,7 @@ pub struct ToolPolicy {
 |---|---|---|---|
 | `agent_id` | 是 | 无 | 业务身份。根 Agent 与子 Agent 由调用方各自分配 |
 | `parent_agent_id` | 是 | `None` | 父 Agent 关联。同一插件内并发运行的父子 Agent 使用不同 `sessionId` |
-| `agent_name` / `agent_type` | 是 | 无 | 展示名与类型；参与日志与指标的低基数标签 |
+| `agent_name` / `agent_type` | 是 | `agent_name = "main"`、`agent_type = ""`（未指定） | 展示名与类型；参与日志与指标的低基数标签 |
 | `system_prompt` | 是 | 无 | 实例级 system prompt。Loop 阶段装配时读取 |
 | `extras` | 是 | `{}` | 按命名空间划分的扩展 JSON，Runtime 不解释 |
 | `tool_policy` | 是 | `allow = None`、`deny` 为空（不额外限制） | 只含 allow / deny 名单；不含并发上限，也不做判定 |
@@ -282,7 +282,7 @@ Runtime 不提供 `get_context`，也不提供按会话的匿名 `wait`。`get` 
 
 ### 4.5 校验与配置一致性
 
-- `session_id` 非空、`prompt.text` 非空、`agent_id` / `agent_name` / `agent_type` 非空、模型 `provider` / `model` 非空；`parent_agent_id == agent_id` 直接拒绝（`InvalidInput`）。
+- `session_id` 非空、`prompt.text` 非空、`agent_id` / `agent_name` 非空、模型 `provider` / `model` 非空；`parent_agent_id == agent_id` 直接拒绝（`InvalidInput`）。`agent_type` 是可选标签，未指定时保留空串，不合成默认类型。
 - `session_id` 去首尾空白后再校验与写入。V2 的校验落在 `normalize_request`，并且发生在获取创建占位之前。
 - `agent_options` 先规范化再比较：字符串去首尾空白、`extras` 按键排序、缺省值补齐。实例已存在且规范化结果不同 → `AgentOptionsConflict`，且**在查询会话之前**失败，避免产生无意义的会话查询与准备；同一会话已有创建事务但 `agent_options` 不同也返回 `AgentOptionsConflict`。
 - 本版不做请求去重：没有幂等键，重复提交同一 `prompt` 会产生两条独立输入，各自分配 `SubmissionId`，按 FIFO 各执行一次。去重与重试判定由调用方或编排层负责。

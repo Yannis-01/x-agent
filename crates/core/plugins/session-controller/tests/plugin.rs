@@ -1,9 +1,9 @@
 //! 通过真实 HTTP 服务在进程内请求两条路由，检验路由注册、会话可见性与代次退役。
 
 use agent_runtime_contracts::execution_and_scheduling::{
-    AbortDisposition, AbortReceipt, AgentError, AgentSnapshot, Prompt, PromptPart, RunAgentReceipt,
-    RunDisposition, RuntimeLifecycle, ShutdownMode, SubmissionId, SubmissionOutcome,
-    SubmissionReport,
+    AbortDisposition, AbortReceipt, AgentError, AgentOptions, AgentSnapshot, Prompt, PromptPart,
+    RunAgentReceipt, RunDisposition, RuntimeLifecycle, ShutdownMode, SubmissionId,
+    SubmissionOutcome, SubmissionReport, ToolPolicy,
 };
 use agent_runtime_contracts::services::execution_and_scheduling::{
     AgentRuntimeApi, AgentRuntimeService,
@@ -26,7 +26,7 @@ const OTHER_SESSION_ABORT_PATH: &str = "/api/v2/session/session-2/abort";
 
 /// 记录收到的请求并返回固定结果的 Runtime 替身；克隆之间共享同一份记录。
 struct FakeRuntime {
-    runs: Arc<std::sync::Mutex<Vec<(String, Prompt)>>>,
+    runs: Arc<std::sync::Mutex<Vec<(String, Prompt, AgentOptions)>>>,
     aborts: Arc<std::sync::Mutex<Vec<String>>>,
     run_error: Option<AgentError>,
     abort_disposition: AbortDisposition,
@@ -60,10 +60,11 @@ impl AgentRuntimeApi for FakeRuntime {
         request: agent_runtime_contracts::execution_and_scheduling::RunAgentRequest,
     ) -> BoxFuture<'a, Result<RunAgentReceipt, AgentError>> {
         Box::pin(async move {
-            self.runs
-                .lock()
-                .expect("runs lock")
-                .push((request.session_id.to_string(), request.prompt));
+            self.runs.lock().expect("runs lock").push((
+                request.session_id.to_string(),
+                request.prompt,
+                request.agent_options,
+            ));
             if let Some(error) = self.run_error {
                 return Err(error);
             }
@@ -266,18 +267,21 @@ async fn prompt_async_accepts_input() {
     assert_eq!(receipt.session_id, SESSION);
     assert_eq!(receipt.prompt_id, "run-1");
     let runs = host.runtime.runs.lock().expect("runs lock");
+    let (session, prompt, options) = &runs[0];
+    assert_eq!(runs.len(), 1);
+    assert_eq!(session, SESSION);
     assert_eq!(
-        runs.as_slice(),
-        [(
-            SESSION.to_owned(),
-            Prompt {
+        prompt,
+        &Prompt {
+            text: "hello".to_owned(),
+            parts: vec![PromptPart::Text {
                 text: "hello".to_owned(),
-                parts: vec![PromptPart::Text {
-                    text: "hello".to_owned(),
-                }],
-            },
-        )]
+            }],
+        }
     );
+    assert_eq!(options.agent_name, "main");
+    assert!(options.agent_type.is_empty());
+    assert!(options.tool_policy.is_none());
 }
 
 #[tokio::test]
@@ -438,7 +442,7 @@ async fn text_parts_are_joined_with_newlines_and_blank_text_is_dropped_from_the_
         .await;
     assert_eq!(response.status(), StatusCode::ACCEPTED);
     let runs = host.runtime.runs.lock().expect("runs lock");
-    let (_, prompt) = &runs[0];
+    let (_, prompt, _) = &runs[0];
     assert_eq!(
         prompt.text,
         "first
@@ -466,7 +470,7 @@ async fn non_text_parts_are_forwarded_unchanged() {
         .await;
     assert_eq!(response.status(), StatusCode::ACCEPTED);
     let runs = host.runtime.runs.lock().expect("runs lock");
-    let (_, prompt) = &runs[0];
+    let (_, prompt, _) = &runs[0];
     let [PromptPart::Text { .. }, file, agent, subtask] = prompt.parts.as_slice() else {
         panic!("expected one text, file, agent and subtask part");
     };
@@ -486,4 +490,115 @@ async fn non_text_parts_are_forwarded_unchanged() {
         subtask,
         PromptPart::Subtask { description, .. } if description.as_deref() == Some("summarize")
     ));
+}
+
+#[tokio::test]
+async fn tool_switches_are_mapped_into_the_tool_policy() {
+    let host = start().await;
+    host.mount().await;
+    let body = serde_json::json!({
+        "parts": [{ "type": "text", "text": "hello" }],
+        "tools": { "edit": true, "bash": false },
+    })
+    .to_string();
+    let response = host
+        .send(axum::http::Method::POST, PROMPT_PATH, &body)
+        .await;
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    let runs = host.runtime.runs.lock().expect("runs lock");
+    let (_, _, options) = &runs[0];
+    // 只给开关表时，显式启用的工具构成白名单，未提及的工具不可用。
+    assert_eq!(
+        options.tool_policy,
+        Some(ToolPolicy {
+            allow: Some(vec!["edit".to_owned()]),
+            deny: vec!["bash".to_owned()],
+        })
+    );
+}
+
+#[tokio::test]
+async fn allowlist_is_authoritative_and_deny_overrides_it() {
+    let host = start().await;
+    host.mount().await;
+    let body = serde_json::json!({
+        "parts": [{ "type": "text", "text": "hello" }],
+        "allowed_tools": ["read", "bash"],
+        "tools": { "bash": false },
+    })
+    .to_string();
+    let response = host
+        .send(axum::http::Method::POST, PROMPT_PATH, &body)
+        .await;
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    let runs = host.runtime.runs.lock().expect("runs lock");
+    let (_, _, options) = &runs[0];
+    assert_eq!(
+        options.tool_policy,
+        Some(ToolPolicy {
+            allow: Some(vec!["bash".to_owned(), "read".to_owned()]),
+            deny: vec!["bash".to_owned()],
+        })
+    );
+}
+
+#[tokio::test]
+async fn empty_allowlist_disables_every_tool() {
+    let host = start().await;
+    host.mount().await;
+    let body = serde_json::json!({
+        "parts": [{ "type": "text", "text": "hello" }],
+        "allowed_tools": [],
+    })
+    .to_string();
+    let response = host
+        .send(axum::http::Method::POST, PROMPT_PATH, &body)
+        .await;
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    let runs = host.runtime.runs.lock().expect("runs lock");
+    let (_, _, options) = &runs[0];
+    assert_eq!(
+        options.tool_policy,
+        Some(ToolPolicy {
+            allow: Some(Vec::new()),
+            deny: Vec::new(),
+        })
+    );
+}
+
+#[tokio::test]
+async fn agent_selects_the_instance_type() {
+    let host = start().await;
+    host.mount().await;
+    let body = serde_json::json!({
+        "parts": [{ "type": "text", "text": "hello" }],
+        "agent": "  reviewer  ",
+    })
+    .to_string();
+    let response = host
+        .send(axum::http::Method::POST, PROMPT_PATH, &body)
+        .await;
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    let runs = host.runtime.runs.lock().expect("runs lock");
+    let (_, _, options) = &runs[0];
+    assert_eq!(options.agent_type, "reviewer");
+    assert_eq!(options.agent_name, "main");
+}
+
+#[tokio::test]
+async fn blank_agent_leaves_the_instance_type_empty() {
+    let host = start().await;
+    host.mount().await;
+    let body = serde_json::json!({
+        "parts": [{ "type": "text", "text": "hello" }],
+        "agent": "   ",
+    })
+    .to_string();
+    let response = host
+        .send(axum::http::Method::POST, PROMPT_PATH, &body)
+        .await;
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    let runs = host.runtime.runs.lock().expect("runs lock");
+    let (_, _, options) = &runs[0];
+    assert!(options.agent_type.is_empty());
 }

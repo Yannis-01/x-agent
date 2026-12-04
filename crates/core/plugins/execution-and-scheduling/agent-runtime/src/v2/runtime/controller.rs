@@ -370,13 +370,13 @@ fn normalize_request(
         .as_ref()
         .map(|id| id.as_str().trim().into());
     agent_options.agent_name = agent_options.agent_name.trim().to_owned();
+    // `agent_type` 是可选标签：调用方未指定时保留空串，不合成默认类型。
     agent_options.agent_type = agent_options.agent_type.trim().to_owned();
     agent_options.system_prompt = agent_options.system_prompt.trim().to_owned();
     if request.session_id.as_str().trim().is_empty()
         || request.prompt.text.trim().is_empty()
         || agent_options.agent_id.is_empty()
         || agent_options.agent_name.is_empty()
-        || agent_options.agent_type.is_empty()
         || agent_options.parent_agent_id.as_ref() == Some(&agent_options.agent_id)
     {
         return Err(AgentError::InvalidInput);

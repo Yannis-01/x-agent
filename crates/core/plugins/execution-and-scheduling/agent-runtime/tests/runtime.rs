@@ -100,6 +100,26 @@ async fn queued_run_without_llm_service_finishes_without_submission() {
     runtime.api.shutdown(ShutdownMode::Graceful).await.unwrap();
 }
 
+/// `agent_type` 是可选标签：空串表示调用方未指定类型，不被当作非法输入。
+#[tokio::test]
+async fn unset_agent_type_is_accepted_as_an_empty_label() {
+    let host = Runtime::new(tokio::runtime::Handle::current());
+    publish_context(&host, TestContext::default()).await;
+    let context = host.context();
+    let _activation = context.plugin(AgentRuntimePlugin, ()).await.unwrap();
+    let runtime = context.lease::<AgentRuntimeService>().unwrap();
+    let mut request = request("empty-agent-type", "hello");
+    request.agent_options.agent_type = String::new();
+    let receipt = runtime.api.run_agent(request).await.unwrap();
+    let report = runtime
+        .api
+        .wait_submission(&SessionId::from("empty-agent-type"), &receipt.submission_id)
+        .await
+        .unwrap();
+    assert!(matches!(report.outcome, SubmissionOutcome::Executed(_)));
+    runtime.api.shutdown(ShutdownMode::Graceful).await.unwrap();
+}
+
 /// 契约接口上的等待不需要实现类的句柄：排队输入等到执行完成，未知目标按稳定错误码返回。
 #[tokio::test]
 async fn wait_submission_on_the_api_delivers_the_report_without_a_handle() {
