@@ -15,6 +15,8 @@ use cmdline_contracts::{
 };
 use cordis_plugin_sdk::{Context, GenerationCancellation, InjectSpec, Plugin, PluginRunContext};
 use tokio::process::Command;
+#[cfg(unix)]
+use tokio::signal::unix::{SignalKind, signal};
 
 mod factory;
 pub use factory::Factory;
@@ -84,6 +86,15 @@ impl CommandGroupBackend for TuiCommand {
             })?;
             let executable = tui_executable(&current, env::var_os("CODEAGENT_TUI_EXECUTABLE"))
                 .map_err(|error| CommandError(format!("could not start codeagent-tui: {error}")))?;
+            // Register before spawning so SIGTERM cannot bypass cleanup once the child exists.
+            #[cfg(unix)]
+            let mut sigterm = signal(SignalKind::terminate())
+                .map_err(|error| CommandError(format!("could not listen for SIGTERM: {error}")))?;
+            #[cfg(unix)]
+            let terminate = sigterm.recv();
+            #[cfg(not(unix))]
+            let terminate = std::future::pending::<Option<()>>();
+
             // Inherit the terminal streams so the child owns input and rendering.
             let mut child = Command::new(executable)
                 .args(intent.raw_args.iter())
@@ -91,16 +102,19 @@ impl CommandGroupBackend for TuiCommand {
                 .spawn()
                 .map_err(|error| CommandError(format!("could not start codeagent-tui: {error}")))?;
             let status = tokio::select! {
-                status = child.wait() => status.map_err(|error| {
-                    CommandError(format!("could not wait for codeagent-tui: {error}"))
-                })?,
-                () = self.0.cancelled() => {
-                    child.kill().await.map_err(|error| {
-                        CommandError(format!("could not stop codeagent-tui: {error}"))
-                    })?;
-                    return Err(CommandError("the terminal command was cancelled".into()));
-                }
+                status = child.wait() => Some(status),
+                () = self.0.cancelled() => None,
+                _ = terminate => None,
             };
+            let Some(status) = status else {
+                child.kill().await.map_err(|error| {
+                    CommandError(format!("could not stop codeagent-tui: {error}"))
+                })?;
+                return Err(CommandError("the terminal command was cancelled".into()));
+            };
+            let status = status.map_err(|error| {
+                CommandError(format!("could not wait for codeagent-tui: {error}"))
+            })?;
             if !status.success() {
                 return Err(CommandError(format!("codeagent-tui exited with {status}")));
             }

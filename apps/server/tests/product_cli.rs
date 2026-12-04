@@ -253,6 +253,62 @@ fn sdv_codeagent_forwards_interactive_argv_and_keeps_management_priority() {
     }
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn sdv_codeagent_terminates_and_reaps_tui_on_sigterm() {
+    use rustix::{
+        io::Errno,
+        process::{Pid, Signal, kill_process, test_kill_process},
+    };
+    use std::{os::unix::fs::PermissionsExt, process::Stdio, time::Duration};
+    use tokio::{
+        io::{AsyncBufReadExt, BufReader},
+        process::Command,
+        time::timeout,
+    };
+
+    const TIMEOUT: Duration = Duration::from_secs(10);
+    let config = tempfile::tempdir().unwrap();
+    let executable = config.path().join("tui-wait");
+    fs::write(
+        &executable,
+        "#!/bin/sh\nprintf '%s\\n' \"$$\"\nread -r line\n",
+    )
+    .unwrap();
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let mut launcher = Command::new(env!("CARGO_BIN_EXE_codeagent"))
+        .env("CODEAGENT3_CONFIG_DIR", config.path())
+        .env("CODEAGENT_TUI_EXECUTABLE", &executable)
+        .kill_on_drop(true)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Keep the child blocked on stdin even while waiting for the launcher.
+    let _input = launcher.stdin.take().unwrap();
+    let mut ready = BufReader::new(launcher.stdout.take().unwrap());
+    let mut pid = String::new();
+    timeout(TIMEOUT, ready.read_line(&mut pid))
+        .await
+        .expect("TUI did not report its PID")
+        .unwrap();
+    let tui_pid = Pid::from_raw(pid.trim().parse().expect("missing TUI PID")).unwrap();
+    let launcher_pid = Pid::from_raw(launcher.id().unwrap().try_into().unwrap()).unwrap();
+    kill_process(launcher_pid, Signal::TERM).unwrap();
+
+    let status = timeout(TIMEOUT, launcher.wait())
+        .await
+        .expect("codeagent did not exit after SIGTERM")
+        .unwrap();
+    assert_eq!(
+        test_kill_process(tui_pid),
+        Err(Errno::SRCH),
+        "TUI still exists"
+    );
+    assert_eq!(status.code(), Some(2));
+}
+
 /// SDV for the canonical and compatibility paths for offline authentication.
 ///
 /// # Brief

@@ -257,7 +257,7 @@
 
 [ "target"."cfg(unix)"."dev-dependencies"."rustix" ]
 "version" = "1"
-"features" = ["fs"]
+"features" = ["fs", "process"]
 
 [ "features" ]
 "container-tests" = ["core-bootstrap/container-tests", "dep:testcontainers"]
