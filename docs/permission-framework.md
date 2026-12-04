@@ -93,7 +93,7 @@ sessionId（实际键是 subject + workspace + session）
 
 切换统一通过 `ModeSelection` 表达：不带版本检查时直接切换，带 `ModeSelectionGuard` 时先检查版本并按命令标识去重。
 
-plan 模式的两个工具 `EnterPlanMode` 和 `ExitPlanMode` 由权限插件提供（`permission_evaluate/plan_mode_tools.rs`）：进入时把调用方所在的会话切换到 plan 模式，退出时恢复进入前的模式。会话取自工具运行时的调用上下文。这两个工具执行前不经过权限判断，也不需要审批；工具运行时提供注册服务后，由插件装配时注册。
+plan 模式的两个工具 `EnterPlanMode` 和 `ExitPlanMode` 由权限插件提供（`permission_evaluate/plan_mode_tools.rs`）：进入时把调用方所在的会话切换到 plan 模式，退出时恢复进入前的模式。会话取自工具运行时的调用上下文。这两个工具执行前不经过权限判断，也不需要审批；工具运行时已挂载、并且装配方通过 `PermissionConfig.tool_scope` 传入它的授权范围时，权限插件启动时用工具运行时通用的 `register` 登记这两个工具，停止时自动注销；没有传入授权范围时不登记。
 
 查询和更新的顺序：
 
