@@ -72,6 +72,17 @@ pub trait SkillCatalogBackend: Send + Sync + 'static {
     /// 与 [`Self::get_in_scope`] 一样不做同名裁决：该作用域里没有同名资产时
     /// 返回 `NotFound`，不会退而删除另一个作用域里的副本。
     fn remove_in_scope(&self, name: &str, scope: ExtensionScope) -> Result<bool, ExtensionError>;
+    /// 在指定的来源作用域里新建一个名为 `name` 的空技能，返回是否新建了。
+    ///
+    /// 与 [`Self::remove_in_scope`] 一样交给持有该作用域的来源完成，并且不做
+    /// 同名裁决：只看该作用域里有没有同名技能。同名技能已存在而不允许覆盖时
+    /// 返回 `false`，什么都不写。
+    fn add_in_scope(
+        &self,
+        name: &str,
+        scope: ExtensionScope,
+        overwrite: bool,
+    ) -> Result<bool, ExtensionError>;
     /// 返回供实际使用的正文；禁用的技能会被拒绝。
     fn load(&self, name: &str) -> Result<String, ExtensionError>;
     fn set_enabled(&self, name: &str, enabled: bool) -> Result<SkillSummary, ExtensionError>;
@@ -126,6 +137,17 @@ impl SkillCatalogService {
         scope: ExtensionScope,
     ) -> Result<bool, ExtensionError> {
         self.0.remove_in_scope(name, scope)
+    }
+
+    /// 在指定的来源作用域里新建一个空技能，返回是否新建了。见
+    /// [`SkillCatalogBackend::add_in_scope`]。
+    pub fn add_in_scope(
+        &self,
+        name: &str,
+        scope: ExtensionScope,
+        overwrite: bool,
+    ) -> Result<bool, ExtensionError> {
+        self.0.add_in_scope(name, scope, overwrite)
     }
 
     pub fn load(&self, name: &str) -> Result<String, ExtensionError> {

@@ -738,3 +738,240 @@ async fn the_skill_tool_is_exposed_to_the_model() {
     );
     server.serve.abort();
 }
+
+/// TUI 内置的 SDK 是按 v2 接口规范生成的，它的技能面板和命令面板全部走
+/// `/api/v2`。这里按 TUI 实际发送的请求逐个重放：同样的路径、查询参数和
+/// 请求体，确认服务端在 v2 下给出与 v1 相同的结果，返回的字段也恰好是 TUI
+/// 的类型所认识的那一些。
+#[tokio::test]
+async fn the_requests_the_tui_sends_work_on_the_v2_paths() {
+    let server = start(SERIAL.lock().await).await;
+    install_assets(&server).await;
+    let address = server.address;
+    // The TUI passes the directory it is connected to with every call.
+    let directory = query_value(&server.user_skills_dir().to_string_lossy());
+
+    // List: the TUI asks for bundled skills as well.
+    let (status, skills) = request(
+        address,
+        "GET",
+        &format!("/api/v2/skill?directory={directory}&includeBundled=true"),
+        Some(LAUNCHER),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{skills}");
+    let deploy = skills
+        .as_array()
+        .expect("a list")
+        .iter()
+        .find(|skill| skill["name"] == "deploy")
+        .expect("the installed skill is listed");
+    // Exactly the fields the TUI's type knows; it refuses unknown ones.
+    let known = [
+        "name",
+        "description",
+        "location",
+        "content",
+        "userInvocable",
+        "source",
+        "scope",
+        "enabled",
+        "skillState",
+        "pluginName",
+    ];
+    for key in deploy.as_object().expect("an object").keys() {
+        assert!(known.contains(&key.as_str()), "unknown field {key}");
+    }
+    for required in ["name", "location", "content"] {
+        assert!(
+            deploy.get(required).is_some(),
+            "{required} is required by the TUI"
+        );
+    }
+    assert_eq!(deploy["scope"], "user");
+    assert_eq!(deploy["enabled"], true);
+    assert_eq!(deploy["skillState"], "on");
+
+    // Exists: the TUI names the scope it is asking about.
+    let exists = |project: bool| {
+        format!("/api/v2/skill/exists?id=deploy&directory={directory}&isProject={project}")
+    };
+    let (status, body) = request(address, "GET", &exists(false), Some(LAUNCHER), None).await;
+    assert_eq!(
+        (status, body["data"]["isExist"].clone()),
+        (200, serde_json::json!(true)),
+        "{body}"
+    );
+    let (_, body) = request(address, "GET", &exists(true), Some(LAUNCHER), None).await;
+    assert_eq!(
+        body["data"]["isExist"], false,
+        "the skill is a user-level one: {body}"
+    );
+
+    // Disable and enable. Both carry the same request body.
+    let toggle = serde_json::json!({ "id": "deploy", "directory": directory });
+    let (status, receipt) = request(
+        address,
+        "POST",
+        "/api/v2/skill/disable",
+        Some(LAUNCHER),
+        Some(&toggle),
+    )
+    .await;
+    assert_eq!(
+        (status, receipt["success"].clone()),
+        (200, serde_json::json!(true)),
+        "{receipt}"
+    );
+    assert!(receipt["message"].is_string(), "{receipt}");
+    let (status, receipt) = request(
+        address,
+        "POST",
+        "/api/v2/skill/enable",
+        Some(LAUNCHER),
+        Some(&toggle),
+    )
+    .await;
+    assert_eq!(
+        (status, receipt["success"].clone()),
+        (200, serde_json::json!(true)),
+        "{receipt}"
+    );
+
+    // Add: a new skill, then the same name again without and with overwrite.
+    let added = |overwrite: bool| {
+        serde_json::json!({
+            "id": "fresh",
+            "scope": "user",
+            "isOverWrite": overwrite,
+            "directory": directory,
+        })
+    };
+    let (status, body) = request(
+        address,
+        "POST",
+        "/api/v2/skill/add",
+        Some(LAUNCHER),
+        Some(&added(false)),
+    )
+    .await;
+    assert_eq!(
+        (status, body["success"].clone()),
+        (200, serde_json::json!(true)),
+        "{body}"
+    );
+    let file = server.user_skills_dir().join("fresh").join("SKILL.md");
+    assert!(
+        file.is_file(),
+        "the new skill is a directory with a SKILL.md"
+    );
+    assert!(
+        std::fs::read_to_string(&file)
+            .unwrap()
+            .contains("name: fresh")
+    );
+    let (status, skills) = request(
+        address,
+        "GET",
+        &format!("/api/v2/skill?directory={directory}"),
+        Some(LAUNCHER),
+        None,
+    )
+    .await;
+    assert!(
+        skills
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|skill| skill["name"] == "fresh"),
+        "{skills}"
+    );
+    let (_, body) = request(
+        address,
+        "POST",
+        "/api/v2/skill/add",
+        Some(LAUNCHER),
+        Some(&added(false)),
+    )
+    .await;
+    assert_eq!(
+        body["success"], false,
+        "an existing skill is not replaced without overwrite: {body}"
+    );
+    assert!(body["message"].is_string(), "{body}");
+    let (_, body) = request(
+        address,
+        "POST",
+        "/api/v2/skill/add",
+        Some(LAUNCHER),
+        Some(&added(true)),
+    )
+    .await;
+    assert_eq!(body["success"], true, "{body}");
+    // The same operation is declared for v1 as well.
+    let (status, body) = request(
+        address,
+        "POST",
+        "/api/v1/skill/add",
+        Some(LAUNCHER),
+        Some(&serde_json::json!({ "id": "fresh-v1", "scope": "user" })),
+    )
+    .await;
+    assert_eq!(
+        (status, body["success"].clone()),
+        (200, serde_json::json!(true)),
+        "{body}"
+    );
+
+    // Remove.
+    let removal = serde_json::json!({ "id": "fresh", "scope": "user", "directory": directory });
+    let (status, body) = request(
+        address,
+        "DELETE",
+        "/api/v2/skill",
+        Some(LAUNCHER),
+        Some(&removal),
+    )
+    .await;
+    assert_eq!(
+        (status, body["success"].clone()),
+        (200, serde_json::json!(true)),
+        "{body}"
+    );
+    assert!(!file.exists());
+
+    // Commands.
+    let (status, commands) = request(
+        address,
+        "GET",
+        &format!("/api/v2/command?directory={directory}"),
+        Some(LAUNCHER),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{commands}");
+    assert!(
+        commands
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|command| command["name"] == "release"),
+        "{commands}"
+    );
+    server.serve.abort();
+}
+
+/// Encode a value for a query string: letters, digits and `-_.~` stay as they
+/// are, everything else becomes `%XX`.
+fn query_value(value: &str) -> String {
+    let mut encoded = String::new();
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            encoded.push(byte as char);
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    encoded
+}
