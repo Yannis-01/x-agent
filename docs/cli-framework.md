@@ -1,6 +1,6 @@
 # 产品 CLI 框架
 
-`codeagent-core` 把命令参数交给 bootstrap。Bootstrap 使用 Core 现有的 `BuiltinRuntime`，依次挂载宿主、CLI 编排器、服务启动端口、Serve 命令组、插件管理服务、插件命令的数据端口、Plugin 命令组及 Flag 命令组。命令组各自独占一个 crate，Service 类型、命令声明与事件由 `cmdline-contracts` 提供。
+`codeagent-core` 把命令参数交给 bootstrap。Bootstrap 使用 Core 现有的 `BuiltinRuntime`，依次挂载宿主、CLI 编排器、服务启动端口、Serve 命令组、插件管理服务、插件命令的数据端口、Plugin 命令组、无头运行的数据端口、无头命令组及 Flag 命令组。命令组各自独占一个 crate，Service 类型、命令声明与事件由 `cmdline-contracts` 提供。
 
 | 插件 | crate | 职责 |
 |---|---|---|
@@ -11,6 +11,8 @@
 | `ServeCommandGroupPlugin` | `codeagent-plugin-cli-serve-commands` | 注册 `serve`，校验参数后通过 `ServerLaunchService` 启动服务；启动请求和 Service 槽定义在该插件 crate 内 |
 | `PluginCheckHostPlugin` | `codeagent-plugin-cli-plugin-commands` | 提供 `PluginCheckService`；校验由 bootstrap 转给插件管理服务 |
 | `PluginCommandGroupPlugin` | `codeagent-plugin-cli-plugin-commands` | 注册 `plugin validate`，命令组别名 `plugins` |
+| `HeadlessHostPlugin` | `codeagent-plugin-cli-headless-commands` | 提供 `HeadlessService`；bootstrap 按服务端的方式装配运行时 |
+| `HeadlessCommandGroupPlugin` | `codeagent-plugin-cli-headless-commands` | 注册 `-p` / `--print <prompt>` |
 
 命令组向注册表提供声明和执行端口。解析和帮助使用同一批声明。Cordis 在命令组停用或初始化失败时收回其注册，分发时保护执行端口的生命周期。上述插件激活后，宿主提交应用 Ready。退出时，`BuiltinRuntime` 按挂载的逆序停用它们。
 
@@ -46,6 +48,29 @@ codeagent-core plugin validate <package>
 校验一个已签名的插件包，不安装它。命令组也可以写成 `plugins`，例如 `plugins validate <package>`。命令名区分大小写，必须按小写书写。
 
 校验由插件管理模块的服务完成，CLI 只负责读取文件、转交参数和呈现结果：校验通过时输出插件的标识、版本、运行时和发布者；文件不存在或包未通过校验时以运行故障结束，退出码为 2；缺少包路径时以参数错误结束，退出码为 1。
+
+## 无头模式
+
+```powershell
+codeagent-core -p <prompt> [--model <provider>/<model>] [--system-prompt <text> | --system-prompt-file <path>] [--tools <names> | --allowed-tools <names>] [--disallowed-tools <names>] [--replay-user-messages]
+codeagent-core --print <prompt> [...]
+```
+
+在当前进程内按服务端的方式启动一次服务，提交一条提示词，等待运行结束后把模型回复写到标准输出，随后停止服务并退出。每次运行使用新的会话。数据目录默认是当前用户的常驻目录，服务端正在使用同一目录时无法运行。
+
+| 选项 | 作用 |
+|---|---|
+| `--model <provider>/<model>` | 指定模型；省略时由运行时使用默认模型 |
+| `--system-prompt <text>` 或 `--system-prompt-file <path>` | 用给定的文本替换默认系统提示词，两者不能同时使用 |
+| `--tools <names>` 或 `--allowed-tools <names>` | 只保留列出的工具，逗号分隔；两者是同一个选项，不能同时使用 |
+| `--disallowed-tools <names>` | 禁用列出的工具，优先于白名单 |
+| `--replay-user-messages` | 输出回复之前先打印提示词 |
+
+这些选项原样交给 agent-runtime 的提交接口，缺省项由运行时补全。模型和权限由运行时自身的配置决定，命令不做额外检查。
+
+设计里还有以下选项，运行时的提交接口目前没有对应字段，暂不提供：`--fallback-model`、`--append-system-prompt`、`--thinking`、`--max-thinking-tokens`、`--agent`、`--agents`、`--max-turns`、`--max-budget-usd`、`--task-budget`、`--verbose`、`--include-partial-messages`、`--json-schema`、`--mcp-config`。
+
+运行结束时没有回复，以运行故障结束，退出码为 2；没有给出提示词或选项无效时以参数错误结束，退出码为 1。
 
 ## 执行前检查
 

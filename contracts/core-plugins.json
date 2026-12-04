@@ -310,6 +310,13 @@
       "delivery": "mvp"
     },
     {
+      "plugin_id": "cli_headless_commands",
+      "domain": "interfaces-and-services",
+      "directory": "crates/core/plugins/interfaces-and-services/cli-headless-commands",
+      "package": "codeagent-plugin-cli-headless-commands",
+      "delivery": "mvp"
+    },
+    {
       "plugin_id": "cli_serve_commands",
       "domain": "interfaces-and-services",
       "directory": "crates/core/plugins/interfaces-and-services/cli-serve-commands",
