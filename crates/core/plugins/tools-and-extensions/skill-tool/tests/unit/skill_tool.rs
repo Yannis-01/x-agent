@@ -189,7 +189,7 @@ fn missing_or_blank_name_argument_is_rejected() {
         serde_json::json!({}),
         serde_json::json!({ "name": "" }),
         serde_json::json!({ "name": "  " }),
-        serde_json::json!({ "name": 42 }),
+        serde_json::json!({ "name": 42_i32 }),
     ] {
         let err = tool.execute(&args).unwrap_err();
         assert!(

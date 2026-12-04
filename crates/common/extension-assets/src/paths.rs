@@ -1,18 +1,21 @@
-//! Name and display-path checks shared by both extension loaders.
+//! 两个扩展加载器共用的名称与显示路径检查。
 
 use crate::AssetError;
 use std::path::Path;
 
+/// 把路径统一成正斜杠形式，供日志、错误消息和线协议使用，
+/// 这样 Windows 与其他平台的输出保持一致。
 pub fn display_path(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
 }
 
-/// Skill and command names are command-like identifiers. Colons are allowed
-/// so a future namespace (`plugin:skill`) does not require a format change.
+/// 校验技能名称。技能和命令的名称都是类似命令的标识符：允许使用冒号，
+/// 这样将来引入命名空间（如 `plugin:skill`）时不需要更改格式。
 pub fn validate_skill_name(name: &str) -> Result<(), AssetError> {
     validate(name)
 }
 
+/// 校验命令名称，规则与 [`validate_skill_name`] 相同。
 pub fn validate_command_name(name: &str) -> Result<(), AssetError> {
     validate(name)
 }
