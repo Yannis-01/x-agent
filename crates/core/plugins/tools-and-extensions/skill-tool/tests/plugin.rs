@@ -249,18 +249,20 @@ fn registers_a_read_only_skill_tool_named_skill() {
         definition.input_schema["required"],
         serde_json::json!(["name"])
     );
-    assert!(definition.description.contains("no skills or commands"));
+    assert!(
+        definition
+            .description
+            .contains("Load a skill or prompt command by name")
+    );
 }
 
 #[test]
-fn the_description_lists_available_assets() {
+fn the_description_does_not_depend_on_the_catalogues() {
+    // Registered with full catalogues, the description is the same fixed text
+    // as with none: nothing in it can go stale when the catalogues change.
     let (runtime, backend, authority) = runtime();
     let user = tempfile::TempDir::new().unwrap();
     let project = tempfile::TempDir::new().unwrap();
-    codeagent_plugin_skill_management::SkillCatalog::load(
-        &codeagent_plugin_skill_management::SkillConfig::new(user.path(), project.path()),
-    )
-    .unwrap();
     std::fs::create_dir_all(user.path().join("review")).unwrap();
     std::fs::write(
         user.path().join("review/SKILL.md"),
@@ -273,6 +275,7 @@ fn the_description_lists_available_assets() {
         )
         .unwrap(),
     );
+    assert_eq!(skills.list().unwrap().len(), 1, "the fixture has a skill");
     let commands =
         CommandCatalogService::new(codeagent_plugin_command_management::CommandCatalog::new());
     let config = codeagent_plugin_skill_tool::SkillToolConfig::from_authority(&authority);
@@ -286,10 +289,11 @@ fn the_description_lists_available_assets() {
     )
     .unwrap();
     let regs = backend.registrations.lock().unwrap();
+    let description = &regs[0].2.description;
+    assert_eq!(*description, codeagent_plugin_skill_tool::describe());
     assert!(
-        regs[0].2.description.contains("- review: Review a change"),
-        "{}",
-        regs[0].2.description
+        !description.contains("review") && !description.contains("Review a change"),
+        "the description must not list assets: {description}"
     );
 }
 

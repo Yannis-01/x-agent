@@ -43,56 +43,22 @@ impl Sources {
     }
 }
 
-/// One row of the listing.
-struct Entry {
-    name: String,
-    description: String,
-}
-
-/// Build the listing the model reads. Commands are listed first and win
-/// collisions; disabled skills are omitted because they cannot be invoked.
-fn entries(sources: &Sources) -> Vec<Entry> {
-    let mut out: Vec<Entry> = Vec::new();
-    if let Some(commands) = &sources.commands
-        && let Ok(list) = commands.list()
-    {
-        out.extend(list.into_iter().map(|c| Entry {
-            name: c.name,
-            description: c.description,
-        }));
-    }
-    if let Some(skills) = &sources.skills
-        && let Ok(list) = skills.list()
-    {
-        for s in list {
-            if s.enabled && !out.iter().any(|e| e.name == s.name) {
-                out.push(Entry {
-                    name: s.name,
-                    description: s.description,
-                });
-            }
-        }
-    }
-    out.sort_by(|a, b| a.name.cmp(&b.name));
-    out
-}
-
-/// Tool description: a short instruction plus the live listing.
-pub fn describe(sources: &Sources) -> String {
-    let items = entries(sources);
-    let mut text = String::from(
+/// Tool description: a fixed instruction. It deliberately does NOT list the
+/// available skills and commands.
+///
+/// The description is produced once, at registration, while a call resolves
+/// the name against the catalogues as they are at call time. Listing the
+/// assets here would let the two drift apart: after a same-named asset is
+/// replaced, the model would pick a name from the stale description and
+/// receive a different body. The listing lives in the context injection
+/// (`extension-context`), which is re-evaluated for every request, so the
+/// model always sees the current assets and their descriptions there.
+pub fn describe() -> String {
+    String::from(
         "Load a skill or prompt command by name and follow its instructions. \
-         Available skills and commands are listed below; pass the exact name.",
-    );
-    if items.is_empty() {
-        text.push_str("\n\n(no skills or commands are currently available)");
-        return text;
-    }
-    text.push_str("\n\nAvailable:");
-    for e in &items {
-        text.push_str(&format!("\n- {}: {}", e.name, e.description));
-    }
-    text
+         Pass the exact name as it appears in the list of available extensions \
+         in the conversation context.",
+    )
 }
 
 /// Resolve `name` to a body. Commands take precedence over skills.
@@ -150,12 +116,11 @@ impl SkillTool {
     }
 
     /// `(name, description, input_schema)` for `ToolDefinition::new`.
+    ///
+    /// The description does not depend on the catalogues, so the result is
+    /// the same for every `SkillTool` whatever sources it was built with.
     pub fn schema(&self) -> (String, String, Value) {
-        (
-            SKILL_TOOL_NAME.to_owned(),
-            describe(&self.sources),
-            input_schema(),
-        )
+        (SKILL_TOOL_NAME.to_owned(), describe(), input_schema())
     }
 
     /// Loading a prompt is a read; it does not touch shared state, so calls

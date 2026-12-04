@@ -226,9 +226,17 @@ impl SkillCatalog {
     }
 
     pub fn unregister_provider(&self, id: ExtensionProviderId) {
-        if let Ok(mut providers) = self.providers.lock() {
-            providers.retain(|entry| entry.id != id);
-        }
+        // 在锁内只摘除注册项；摘下来的项要等锁释放后才销毁。注册项可能持有
+        // Provider 的最后一个 `Arc`，而 Provider 的析构可能释放它在同一个目录里
+        // 登记的另一条句柄，那会再次请求这把非重入的锁。
+        let removed = if let Ok(mut providers) = self.providers.lock() {
+            providers
+                .extract_if(.., |entry| entry.id == id)
+                .collect::<Vec<_>>()
+        } else {
+            return;
+        };
+        drop(removed);
     }
 
     /// 在锁内复制有序的 Provider 引用，返回后锁已释放。

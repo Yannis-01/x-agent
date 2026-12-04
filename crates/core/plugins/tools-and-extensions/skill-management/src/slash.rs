@@ -51,29 +51,36 @@ impl SkillSlashSync {
     }
 
     /// 让注册表与当前目录对齐。幂等。
-    pub fn sync(&self, registry: &SlashCommandRegistryService, catalog: &Arc<SkillCatalogService>) {
-        let mut names: Vec<String> = match catalog.list() {
-            Ok(skills) => skills.into_iter().map(|skill| skill.name).collect(),
-            Err(error) => {
-                tracing::warn!(error = %error, "skill slash sync skipped");
-                return;
-            }
-        };
-        names.sort();
+    ///
+    /// 只读取一次目录快照：`list()` 返回的摘要已经带有描述，不再为每个名称
+    /// 单独调用 `get()`（文件型 Provider 的 `get()` 每次都会重新扫描并解析整个
+    /// 根目录）。快照由调用方在阻塞线程池上取得，见 [`Self::snapshot`]。
+    ///
+    /// 只登记**已启用**的技能：禁用的技能从注册表移除，重新启用时再登记。
+    /// 否则注册表会继续把禁用的技能列为可调用项，而执行路径会拒绝它。
+    pub fn sync(
+        &self,
+        registry: &SlashCommandRegistryService,
+        catalog: &Arc<SkillCatalogService>,
+        skills: Vec<skill_command_contracts::SkillSummary>,
+    ) {
+        let mut skills: Vec<_> = skills
+            .into_iter()
+            .filter(|skill| skill.enabled)
+            .map(|skill| (skill.name, skill.description))
+            .collect();
+        skills.sort_by(|left, right| left.0.cmp(&right.0));
         let Ok(mut registered) = self.registered.lock() else {
             return;
         };
-        // 注销技能已消失的命令。
-        registered.retain(|registration| names.iter().any(|name| name == registration.name()));
-        // 为新发现的技能注册命令；描述已经变化的技能先注销再重新注册。
-        for name in &names {
+        // 注销已消失或已禁用的技能对应的命令。
+        registered
+            .retain(|registration| skills.iter().any(|(name, _)| name == registration.name()));
+        // 为新启用的技能注册命令；描述已经变化的技能先注销再重新注册。
+        for (name, description) in &skills {
             // 描述随资产变化（编辑了 frontmatter，或项目级同名技能覆盖了
             // 用户级的）。只按名称去重会让注册表一直保留第一次注册时的
             // 描述，而执行时 handler 会重新加载正文，造成列表与实际执行不一致。
-            let description = catalog
-                .get(name)
-                .map(|skill| skill.summary.description)
-                .unwrap_or_default();
             let existing = registered
                 .iter()
                 .position(|registration| registration.name() == name);
@@ -88,7 +95,7 @@ impl SkillSlashSync {
             }
             match registry.register(
                 name,
-                &description,
+                description,
                 &[],
                 Arc::new(SkillInvocation {
                     catalog: catalog.clone(),
@@ -99,6 +106,26 @@ impl SkillSlashSync {
                 Err(error) => {
                     tracing::warn!(command = %name, error = %error, "skill slash registration skipped")
                 }
+            }
+        }
+    }
+}
+
+impl SkillSlashSync {
+    /// 在阻塞线程池上读取一次目录快照。目录读不出来时返回 `None`，
+    /// 调用方保留上一轮的注册不动。
+    pub async fn snapshot(
+        catalog: Arc<SkillCatalogService>,
+    ) -> Option<Vec<skill_command_contracts::SkillSummary>> {
+        match tokio::task::spawn_blocking(move || catalog.list()).await {
+            Ok(Ok(skills)) => Some(skills),
+            Ok(Err(error)) => {
+                tracing::warn!(error = %error, "skill slash sync skipped");
+                None
+            }
+            Err(error) => {
+                tracing::warn!(error = %error, "skill slash sync task failed");
+                None
             }
         }
     }

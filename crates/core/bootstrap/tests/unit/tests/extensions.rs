@@ -785,13 +785,15 @@ use codeagent_plugin_session_management::storage::{SqliteStoragePlugin, SqliteSt
 use cordis_rs::Service;
 use std::time::Duration;
 
-/// 挂载设备凭据服务并签发一枚只读令牌。返回的元组必须比使用它的 `ServerState`
+/// 挂载设备凭据服务并签发一枚只读令牌。返回的结构体必须比使用它的 `ServerState`
 /// 活得更久：运行时和存储一旦释放，令牌就失效。
 struct ReadOnlyToken {
     token: String,
     credentials: Arc<DeviceCredentials>,
     _runtime: Arc<crate::service::builtin_runtime::BuiltinRuntime>,
-    _storage: Arc<SqliteStore>,
+    /// `open_in_memory()` 直接返回 `SqliteStore`；它内部共享同一个库，
+    /// 克隆即可，不需要再包一层 `Arc`。
+    _storage: SqliteStore,
 }
 
 async fn read_only_token() -> ReadOnlyToken {

@@ -40,6 +40,46 @@ fn sorted_names(registry: &SlashCommandRegistryService) -> Vec<String> {
     names
 }
 
+#[test]
+fn a_project_root_that_does_not_exist_disables_only_project_level_commands() {
+    // When the current directory cannot be resolved, bootstrap configures the
+    // command catalogue without a project root. That must degrade to "no
+    // project commands" rather than to an error, so user-level commands and
+    // every other service keep working.
+    let user = TempDir::new().unwrap();
+    write_command(user.path(), "review.md", "Review the change.");
+    let missing = user
+        .path()
+        .join("does-not-exist")
+        .join(".cac")
+        .join("commands");
+
+    let config = CommandConfig::new(user.path(), &missing);
+    let catalog = CommandCatalogService::new(CommandCatalog::load(&config).unwrap());
+
+    let names: Vec<String> = catalog
+        .list()
+        .unwrap()
+        .into_iter()
+        .map(|c| c.name)
+        .collect();
+    assert_eq!(names, ["review"], "the user-level command is still listed");
+    assert_eq!(catalog.load("review").unwrap(), "Review the change.");
+    assert!(
+        !missing.exists(),
+        "reading a missing project root must not create it"
+    );
+
+    // The fallback constructor keeps the user root and blanks the project root.
+    let fallback = CommandConfig::without_project_root();
+    assert!(fallback.project_root.as_os_str().is_empty());
+    assert_eq!(
+        CommandConfig::for_cwd(Path::new("/some/cwd")).user_root,
+        fallback.user_root,
+        "both constructors resolve the same user-level root"
+    );
+}
+
 #[tokio::test]
 async fn command_catalog_lists_details_and_loads_namespaced_commands() {
     let user = TempDir::new().unwrap();
@@ -275,21 +315,34 @@ async fn sync_registers_new_and_unregisters_removed_commands() {
     ));
     let sync = CommandSlashSync::new();
 
-    sync.sync(&registry, &catalog);
+    // 按插件的做法同步一次：先在阻塞线程池上取目录快照，再对齐注册表。
+    async fn run_sync(
+        sync: &codeagent_plugin_command_management::CommandSlashSync,
+        registry: &SlashCommandRegistryService,
+        catalog: &Arc<CommandCatalogService>,
+    ) {
+        let commands =
+            codeagent_plugin_command_management::CommandSlashSync::snapshot(catalog.clone())
+                .await
+                .expect("the catalogue is readable");
+        sync.sync(registry, catalog, commands);
+    }
+
+    run_sync(&sync, &registry, &catalog).await;
     assert_eq!(sorted_names(&registry), ["first"]);
 
     // 幂等。
-    sync.sync(&registry, &catalog);
+    run_sync(&sync, &registry, &catalog).await;
     assert_eq!(sorted_names(&registry), ["first"]);
 
     // 出现新的带命名空间的文件 -> 已注册。
     write_command(project.path(), "team/fix.md", "Fix the issue.");
-    sync.sync(&registry, &catalog);
+    run_sync(&sync, &registry, &catalog).await;
     assert_eq!(sorted_names(&registry), ["first", "team:fix"]);
 
     // 文件消失 -> 已注销。
     fs::remove_file(user.path().join("first.md")).unwrap();
-    sync.sync(&registry, &catalog);
+    run_sync(&sync, &registry, &catalog).await;
     assert_eq!(sorted_names(&registry), ["team:fix"]);
 
     // 因为 Provider 在每次加载时重新扫描，内容修改立即可见。

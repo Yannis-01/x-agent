@@ -17,19 +17,22 @@ tool-runtime ──publish──▶ ToolRuntimeService ◀──register── s
 ## 设计
 
 依据 Agent 扩展详细设计（Command §36）：命令与技能共用一个工具
-（`Skill`，`SKILL_TOOL_NAME`）。模型通过工具描述发现可用资产——描述会列出
-每个资产及其说明——然后以 `{ "name": "<asset>" }` 调用工具。
+（`Skill`，`SKILL_TOOL_NAME`）。工具描述是一段固定的说明，只讲用途；可用
+资产及其说明由上下文注入（`extension-context`）随每次请求提供。模型从
+请求上下文里读到名称后，以 `{ "name": "<asset>" }` 调用工具。
 
 | 规则 | 行为 |
 |---|---|
 | 同名冲突 | **command 胜过**同名的 skill |
-| 被禁用的 skill | 不列出，加载时拒绝（`Execution`） |
+| 被禁用的 skill | 加载时拒绝（`Execution`） |
 | 未知名称 | `InvalidInput`——模型写错了，不是执行失败 |
 | 执行模式 | `Parallel`——加载提示词是无副作用的读取 |
 | 效果 | `ReadOnly` |
 
-列表在注册时计算。目录在每次查询时重新扫描，因此新文件无需重新注册即可
-被工具加载；给模型看的描述在插件重新激活时刷新。
+描述里刻意不列出资产。描述在注册时生成一次，而调用是按调用当时的目录解析
+名称的；如果把列表写进描述，同名资产被替换之后，模型会照旧说明选一个名称，
+拿到的却是另一份正文。目录在每次查询时重新扫描，因此新文件无需重新注册
+即可被工具加载。
 
 ## 注册
 
@@ -83,6 +86,6 @@ cargo test -p codeagent-plugin-skill-tool
 
 | 套件 | 覆盖 |
 |---|---|
-| `tests/unit/skill_tool.rs` | 列表、command 胜过 skill、禁用、未知、只挂一个目录、文件变化 |
+| `tests/unit/skill_tool.rs` | 描述不含任何资产且不随来源变化、command 胜过 skill、禁用、未知、只挂一个目录、文件变化 |
 | `tests/plugin.rs` | 向真实的 `ToolRuntimeService` 注册：名称、只读效果、schema、描述符把原始输出转成文本 |
 | `tests/contract.rs` | 工厂拒绝属于其他逻辑所有者的组件 |

@@ -9,7 +9,7 @@
 mod plugin;
 mod skill_tool;
 
-pub use skill_tool::{SKILL_TOOL_NAME, SkillTool, Sources};
+pub use skill_tool::{SKILL_TOOL_NAME, SkillTool, Sources, describe};
 
 mod descriptor;
 pub use descriptor::{DESCRIPTOR, PLUGIN_ID};

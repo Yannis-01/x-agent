@@ -4,7 +4,8 @@ CodeAgentCore 的斜杠命令**抽象层**。本插件是 `tools-and-extensions`
 Cordis L2，发布 `codeagent.slash-command.registry`。
 
 它拥有一个注册表和一个分发器，并且**不硬编码任何命令**。功能插件在各自的
-`apply` 中注册自己的命令；TUI 和 HTTP 适配层通过同一个 Service 分发。
+`apply` 中注册自己的命令；调用方（HTTP 适配层、客户端 SDK）通过同一个 Service
+分发。客户端是否把用户输入转发给这个 Service 由客户端自己决定，不属于本插件。
 这使命令面保持开放：未挂载的插件只是什么都不贡献。
 
 ## Service
@@ -95,11 +96,12 @@ async fn apply(&self, ctx: PluginRunContext, input: &Input) -> Result<(), Error>
 
 ## 命令名
 
-小写字母、数字、`-`、`_` 和 `:`（命名空间分隔符），最长 128 个字符。
+ASCII 字母（区分大小写）、数字、`-`、`_` 和 `:`（命名空间分隔符），最长 128 个
+字符。与文件型资产的名称校验规则一致，所以目录能列出的资产都能注册为斜杠命令。
 正是 `:` 让文件型命令能够一一映射到斜杠命令。
 
 ## 当前范围
 
-注册表、别名、陈旧安全的 RAII 注销、文本结果、HTTP 与 TUI 分发。
+注册表、别名、陈旧安全的 RAII 注销、文本结果、HTTP 分发。
 遥测、CapabilityGateway 检查、`Clear`/`ForwardToModel` 结果、异步事件缓存
 以及 ACP 的 `session.command` 均为后续工作。

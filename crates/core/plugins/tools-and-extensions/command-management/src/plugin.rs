@@ -45,7 +45,11 @@ impl Plugin for CommandPlugin {
             context.service_snapshot::<skill_command_contracts::SlashCommandRegistryService>()
         {
             let sync = Arc::new(crate::slash::CommandSlashSync::new());
-            sync.sync(&registry, &catalog);
+            // 目录扫描在阻塞线程池上完成，不占 Tokio 的执行线程。
+            if let Some(commands) = crate::slash::CommandSlashSync::snapshot(catalog.clone()).await
+            {
+                sync.sync(&registry, &catalog, commands);
+            }
             let cancellation = context.cancellation();
             context
                 .spawn_task(async move {
@@ -54,7 +58,11 @@ impl Plugin for CommandPlugin {
                             biased;
                             () = cancellation.cancelled() => break,
                             _ = tokio::time::sleep(SLASH_SYNC_INTERVAL) => {
-                                sync.sync(&registry, &catalog);
+                                if let Some(commands) =
+                                    crate::slash::CommandSlashSync::snapshot(catalog.clone()).await
+                                {
+                                    sync.sync(&registry, &catalog, commands);
+                                }
                             }
                         }
                     }

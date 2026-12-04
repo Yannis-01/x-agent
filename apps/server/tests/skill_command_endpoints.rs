@@ -50,7 +50,7 @@ impl Drop for IsolatedHome {
     }
 }
 
-/// /// 最小 HTTP/1.1 客户端：每个连接只发一个请求，随后关闭。
+/// 最小 HTTP/1.1 客户端：每个连接只发一个请求，随后关闭。
 async fn request(
     address: SocketAddr,
     method: &str,
@@ -97,6 +97,14 @@ struct Running {
     _home: IsolatedHome,
     /// 持有到测试结束，保证同一时刻只有一个测试在改环境变量。
     _serial: tokio::sync::MutexGuard<'static, ()>,
+}
+
+impl Running {
+    /// 隔离的用户级技能目录（`<home>/.cac/skills`）。测试在这里写入夹具，
+    /// 服务每次查询都会重新扫描，所以启动后写入也能被看到。
+    fn user_skills_dir(&self) -> std::path::PathBuf {
+        self._home.0.path().join(".cac").join("skills")
+    }
 }
 
 /// 项目级目录来自 `std::env::current_dir()`。测试期间把它指向临时目录，
@@ -169,7 +177,7 @@ async fn every_skill_command_and_slash_endpoint_is_reachable_over_tcp() {
     let server = start(SERIAL.lock().await).await;
     let address = server.address;
 
-    // // (方法, 路径, 带有效 token 时的预期状态码)
+    // (方法, 路径, 带有效 token 时的预期状态码)
     let cases = [
         ("GET", "/api/v1/skill", 200),
         ("GET", "/api/v1/command", 200),
@@ -185,7 +193,7 @@ async fn every_skill_command_and_slash_endpoint_is_reachable_over_tcp() {
         assert_eq!(status, want, "{method} {path} -> {body}");
     }
 
-    // // 响应外层结构与 wire DTO 一致。
+    // 响应外层结构与 wire DTO 一致。
     let (_, skills) = request(address, "GET", "/api/v1/skill", Some(LAUNCHER), None).await;
     assert!(skills.is_array(), "{skills}");
     for s in skills.as_array().unwrap() {
@@ -212,7 +220,7 @@ async fn every_skill_command_and_slash_endpoint_is_reachable_over_tcp() {
     for c in slash.as_array().unwrap() {
         asset_shape(c, &["name", "description", "aliases"]);
     }
-    // // 每个发现的技能同时也是一条斜杠命令：这就是 `/<name>` 契约。
+    // 每个发现的技能同时也是一条斜杠命令：这就是 `/<name>` 契约。
     let skill_names: Vec<&str> = skills
         .as_array()
         .unwrap()
@@ -268,7 +276,7 @@ async fn slash_execute_round_trips_json_over_tcp() {
     let server = start(SERIAL.lock().await).await;
     let address = server.address;
 
-    // // 未知命令：错误外层结构是合法 JSON，并带有稳定的错误码。
+    // 未知命令：错误外层结构是合法 JSON，并带有稳定的错误码。
     let (status, body) = request(
         address,
         "POST",
@@ -280,7 +288,7 @@ async fn slash_execute_round_trips_json_over_tcp() {
     assert_eq!(status, 404, "{body}");
     assert_eq!(body["code"], "not_found");
 
-    // // 格式错误的输入是校验错误，而不是 500。
+    // 格式错误的输入是校验错误，而不是 500。
     let (status, body) = request(
         address,
         "POST",
@@ -292,7 +300,7 @@ async fn slash_execute_round_trips_json_over_tcp() {
     assert_eq!(status, 400, "{body}");
     assert_eq!(body["code"], "validation");
 
-    // // 对不可读的路径，validate 返回结构化的问题列表。
+    // 对不可读的路径，validate 返回结构化的问题列表。
     let (status, body) = request(
         address,
         "POST",
@@ -312,57 +320,70 @@ async fn slash_execute_round_trips_json_over_tcp() {
 async fn enable_and_disable_persist_through_the_real_data_directory() {
     let server = start(SERIAL.lock().await).await;
     let address = server.address;
+
+    // 服务运行在隔离的空目录里，所以夹具由测试自己写入。必须是一个已知的
+    // 技能，下面的每一步才真正执行到：之前目录为空时，这里只会对一个不存在
+    // 的名称断言 404，禁用和落盘从未被验证过。
+    let skills_dir = server.user_skills_dir();
+    std::fs::create_dir_all(skills_dir.join("persist-me")).unwrap();
+    std::fs::write(
+        skills_dir.join("persist-me").join("SKILL.md"),
+        "---\nname: persist-me\ndescription: used by the persistence test\n---\nBody.\n",
+    )
+    .unwrap();
     let (_, skills) = request(address, "GET", "/api/v1/skill", Some(LAUNCHER), None).await;
-    let Some(skill) = skills
+    let listed = skills
         .as_array()
         .unwrap()
         .iter()
-        .find(|s| s["enabled"] == true)
-        .cloned()
-    else {
-        // // 本机上没有可切换的技能；持久化路径已由路由测试覆盖。
-        // // 这里仍然证明端点能够正常应答。
-        let (status, _) = request(
-            address,
-            "POST",
-            "/api/v1/skill/disable",
-            Some(LAUNCHER),
-            Some(&serde_json::json!({ "id": "none" })),
-        )
-        .await;
-        assert_eq!(status, 404);
-        server.serve.abort();
-        return;
-    };
-    let name = skill["name"].as_str().unwrap();
+        .find(|s| s["name"] == "persist-me")
+        .expect("the fixture skill is listed");
+    assert_eq!(listed["enabled"], true, "a fresh skill starts enabled");
 
+    // 禁用。
     let (status, body) = request(
         address,
         "POST",
         "/api/v1/skill/disable",
         Some(LAUNCHER),
-        Some(&serde_json::json!({ "id": name })),
+        Some(&serde_json::json!({ "id": "persist-me" })),
     )
     .await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["success"], true);
 
-    // // 状态文件位于服务自己的数据目录中。
-    let state = std::fs::read_to_string(server.data.path().join("extensions/skills.json")).unwrap();
+    // 状态文件位于服务自己的数据目录中，并且记下了这个技能。
+    let state_path = server.data.path().join("extensions/skills.json");
+    let state =
+        std::fs::read_to_string(&state_path).expect("disabling a skill must write the state file");
     assert!(
-        state.contains(name),
-        "disabled set must be persisted: {state}"
+        state.contains("persist-me"),
+        "the disabled set must be persisted: {state}"
     );
+    // 列表反映持久化后的状态。
+    let (_, skills) = request(address, "GET", "/api/v1/skill", Some(LAUNCHER), None).await;
+    let listed = skills
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == "persist-me")
+        .unwrap();
+    assert_eq!(listed["enabled"], false);
 
-    // // 恢复状态，保证开发者的机器保持原样。
-    let (status, _) = request(
+    // 重新启用。
+    let (status, body) = request(
         address,
         "POST",
         "/api/v1/skill/enable",
         Some(LAUNCHER),
-        Some(&serde_json::json!({ "id": name })),
+        Some(&serde_json::json!({ "id": "persist-me" })),
     )
     .await;
-    assert_eq!(status, 200);
+    assert_eq!(status, 200, "{body}");
+    let state = std::fs::read_to_string(&state_path).unwrap();
+    assert!(
+        !state.contains("persist-me"),
+        "re-enabling must remove the skill from the disabled set: {state}"
+    );
     server.serve.abort();
 }

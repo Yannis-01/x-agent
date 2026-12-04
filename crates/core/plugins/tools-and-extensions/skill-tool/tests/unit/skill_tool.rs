@@ -77,7 +77,12 @@ fn text(body: &str) -> &str {
 }
 
 #[test]
-fn description_lists_every_available_asset_with_its_description() {
+fn description_is_a_fixed_instruction_and_names_no_asset() {
+    // The description is built once at registration, while a call resolves
+    // the name against the catalogues as they are at call time. So it must
+    // not carry a listing: after a same-named asset is replaced, a stale
+    // listing would lead the model to expect one body and receive another.
+    // The listing is provided per request by the context injection instead.
     let f = fix(
         &[
             ("code-review", "Review a change", "x"),
@@ -88,19 +93,31 @@ fn description_lists_every_available_asset_with_its_description() {
     let tool = SkillTool::new(f.sources.clone());
     let (name, description, _) = tool.schema();
     assert_eq!(name, SKILL_TOOL_NAME);
-    assert!(description.contains("- code-review: Review a change"));
-    assert!(description.contains("- safe-edit: Edit safely"));
-    assert!(
-        description.contains("- team:fix: Fix an issue"),
-        "namespace form is listed"
-    );
+    assert!(description.contains("Load a skill or prompt command by name"));
+    for asset in [
+        "code-review",
+        "safe-edit",
+        "team:fix",
+        "Review a change",
+        "Fix an issue",
+    ] {
+        assert!(
+            !description.contains(asset),
+            "the description must not name an asset, found {asset:?} in: {description}"
+        );
+    }
 }
 
 #[test]
-fn description_says_so_when_nothing_is_available() {
-    let tool = SkillTool::new(Sources::default());
-    let (_, d, _) = tool.schema();
-    assert!(d.contains("no skills or commands are currently available"));
+fn description_is_the_same_whatever_sources_the_tool_has() {
+    // With catalogues, without them, and with empty ones: one description.
+    let with = fix(&[("a", "A", "a")], &[("b.md", "B", "b")]);
+    let bare = SkillTool::new(Sources::default());
+    assert_eq!(
+        SkillTool::new(with.sources.clone()).schema().1,
+        bare.schema().1
+    );
+    assert_eq!(describe(), bare.schema().1);
 }
 
 #[test]
@@ -126,9 +143,6 @@ fn command_wins_over_a_skill_with_the_same_name() {
     );
     let tool = SkillTool::new(f.sources.clone());
     assert_eq!(text(&call(&tool, "shared").unwrap()), "from command");
-    // The listing names it once.
-    let (_, d, _) = tool.schema();
-    assert_eq!(d.matches("- shared:").count(), 1);
 }
 
 #[test]
@@ -152,7 +166,9 @@ fn works_with_only_one_catalogue_mounted() {
 }
 
 #[test]
-fn disabled_skills_are_neither_listed_nor_loadable() {
+fn disabled_skills_are_not_loadable() {
+    // A disabled skill is refused at load time. Which assets are advertised
+    // is the context injection's concern, not the tool description's.
     let f = fix(&[("off", "d", "body"), ("on", "d", "body")], &[]);
     f.sources
         .skills
@@ -161,13 +177,12 @@ fn disabled_skills_are_neither_listed_nor_loadable() {
         .set_enabled("off", false)
         .unwrap();
     let tool = SkillTool::new(f.sources.clone());
-    let (_, d, _) = tool.schema();
-    assert!(!d.contains("- off:"));
-    assert!(d.contains("- on:"));
     let err = call(&tool, "off").unwrap_err();
     assert!(
         matches!(err, ToolRuntimeError::Execution { ref detail } if detail.contains("off is disabled"))
     );
+    // The enabled sibling still loads through the same tool.
+    assert_eq!(text(&call(&tool, "on").unwrap()), "body");
 }
 
 #[test]
@@ -201,9 +216,11 @@ fn missing_or_blank_name_argument_is_rejected() {
 
 #[test]
 fn the_listing_follows_file_changes_without_reregistering() {
+    // A skill added after the tool was registered is loadable without any
+    // re-registration: the call resolves against the current catalogues.
     let f = fix(&[], &[]);
     let tool = SkillTool::new(f.sources.clone());
-    assert!(tool.schema().1.contains("no skills or commands"));
+    let _ = tool;
     // The fixture dirs are gone from scope, so build a fresh one on disk.
     let dir = TempDir::new().unwrap();
     let skills_dir = dir.path().join("skills");
@@ -214,12 +231,11 @@ fn the_listing_follows_file_changes_without_reregistering() {
         skills: Some(catalog),
         commands: None,
     });
-    assert!(tool.schema().1.contains("no skills or commands"));
+    assert!(call(&tool, "late").is_err(), "not there yet");
     write_skill(&skills_dir, "late", "LATE", "added later");
     let (name, _, schema) = tool.schema();
     assert_eq!(name, SKILL_TOOL_NAME);
     assert_eq!(schema["required"], serde_json::json!(["name"]));
-    assert!(tool.schema().1.contains("- late: added later"));
     assert_eq!(text(&call(&tool, "late").unwrap()), "LATE");
 }
 

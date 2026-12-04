@@ -166,6 +166,51 @@ async fn rejects_conflicts_and_invalid_names_atomically() {
 }
 
 #[tokio::test]
+async fn names_with_uppercase_letters_are_accepted_and_matched_exactly() {
+    // The asset validators accept ASCII upper case, so the registry must too:
+    // otherwise a command the catalogue lists can never be registered as a
+    // slash command. Matching stays exact, as it does in the catalogues.
+    let service = SlashCommandRegistryService::new(SlashCommandRegistry::new());
+    let _upper = service
+        .register("Deploy", "ship it", &["ShipIt"], Arc::new(Echo("upper")))
+        .unwrap();
+    let _lower = service
+        .register(
+            "deploy",
+            "a different command",
+            &[],
+            Arc::new(Echo("lower")),
+        )
+        .unwrap();
+
+    assert_eq!(
+        service.dispatch("Deploy", "", &context()).await.unwrap(),
+        SlashCommandResult::Text("upper:".into())
+    );
+    assert_eq!(
+        service.dispatch("deploy", "", &context()).await.unwrap(),
+        SlashCommandResult::Text("lower:".into())
+    );
+    assert_eq!(
+        service
+            .dispatch_line("/ShipIt now", &context())
+            .await
+            .unwrap(),
+        SlashCommandResult::Text("upper:now".into())
+    );
+    // Names the asset validators also reject stay rejected: a space, a slash.
+    for bad in ["Bad Name", "bad/name", "bad\\name", "bad..name", ""] {
+        assert!(
+            matches!(
+                service.register(bad, "invalid", &[], Arc::new(Echo("x"))),
+                Err(SlashCommandError::InvalidName(_))
+            ),
+            "{bad:?} must be rejected"
+        );
+    }
+}
+
+#[tokio::test]
 async fn dropping_a_registration_unregisters_and_stale_handles_cannot_remove_newer_commands() {
     let service = SlashCommandRegistryService::new(SlashCommandRegistry::new());
     let registration = service

@@ -6,15 +6,18 @@
 
 use std::{future::Future, pin::Pin};
 
-/// 命令名由小写字母、数字、`-`、`_` 或 `:` 组成，不含前导斜杠（如 `skills`、
-/// `review-rule`、`team:fix`）。`:` 是文件型命令资产使用的命名空间分隔符。
-/// 别名遵循同一规则。
+/// 命令名由 ASCII 字母（区分大小写）、数字、`-`、`_` 或 `:` 组成，不含前导
+/// 斜杠（如 `skills`、`Review-Rule`、`team:fix`）。`:` 是文件型命令资产使用的
+/// 命名空间分隔符。别名遵循同一规则。
+///
+/// 这里的规则与文件型资产的名称校验一致（`is_ascii_alphanumeric`）：资产目录
+/// 接受的名称，注册表也必须接受，否则目录里能列出的资产无法通过斜杠入口
+/// 调用。
 pub fn valid_command_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 128
         && name.chars().all(|character| {
-            character.is_ascii_lowercase()
-                || character.is_ascii_digit()
+            character.is_ascii_alphanumeric()
                 || character == '-'
                 || character == '_'
                 || character == ':'

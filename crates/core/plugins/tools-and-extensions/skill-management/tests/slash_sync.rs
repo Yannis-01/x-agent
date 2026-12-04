@@ -28,6 +28,18 @@ fn sorted_names(registry: &SlashCommandRegistryService) -> Vec<String> {
     names
 }
 
+/// 按插件的做法同步一次：先在阻塞线程池上取目录快照，再对齐注册表。
+async fn run_sync(
+    sync: &SkillSlashSync,
+    registry: &SlashCommandRegistryService,
+    catalog: &Arc<SkillCatalogService>,
+) {
+    let skills = SkillSlashSync::snapshot(catalog.clone())
+        .await
+        .expect("the catalogue is readable");
+    sync.sync(registry, catalog, skills);
+}
+
 #[tokio::test]
 async fn sync_registers_new_and_unregisters_removed_skills() {
     let user = TempDir::new().unwrap();
@@ -42,21 +54,21 @@ async fn sync_registers_new_and_unregisters_removed_skills() {
     ));
     let sync = SkillSlashSync::new();
 
-    sync.sync(&registry, &catalog);
+    run_sync(&sync, &registry, &catalog).await;
     assert_eq!(sorted_names(&registry), ["first"]);
 
     // 幂等：没有变化时再次同步不会注册任何新内容。
-    sync.sync(&registry, &catalog);
+    run_sync(&sync, &registry, &catalog).await;
     assert_eq!(sorted_names(&registry), ["first"]);
 
     // 出现新文件 -> 下一次同步时注册。
     write_skill(user.path(), "second", "Second body.");
-    sync.sync(&registry, &catalog);
+    run_sync(&sync, &registry, &catalog).await;
     assert_eq!(sorted_names(&registry), ["first", "second"]);
 
     // 文件消失 -> 下一次同步时注销。
     fs::remove_dir_all(user.path().join("first")).unwrap();
-    sync.sync(&registry, &catalog);
+    run_sync(&sync, &registry, &catalog).await;
     assert_eq!(sorted_names(&registry), ["second"]);
 
     // 因为 Provider 在每次加载时重新扫描，内容修改立即可见。
@@ -115,4 +127,114 @@ async fn mounted_plugin_runs_the_sync_task() {
     skill_fiber.dispose().await.unwrap();
     assert!(registry.list().is_empty());
     registry_fiber.dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_disabled_skill_is_not_a_slash_command_until_it_is_enabled_again() {
+    // A disabled skill must not stay advertised as an invocable slash command:
+    // the registry listing is what clients show as callable, while the
+    // execution path refuses to load a disabled skill.
+    let user = TempDir::new().unwrap();
+    let project = TempDir::new().unwrap();
+    write_skill(user.path(), "first", "First body.");
+    write_skill(user.path(), "second", "Second body.");
+
+    let registry = Arc::new(SlashCommandRegistryService::new(
+        codeagent_plugin_slash_command::SlashCommandRegistry::new(),
+    ));
+    let catalog = Arc::new(SkillCatalogService::new(
+        SkillCatalog::load(&SkillConfig::new(user.path(), project.path())).unwrap(),
+    ));
+    let sync = SkillSlashSync::new();
+
+    run_sync(&sync, &registry, &catalog).await;
+    assert_eq!(sorted_names(&registry), ["first", "second"]);
+
+    catalog.set_enabled("first", false).unwrap();
+    run_sync(&sync, &registry, &catalog).await;
+    assert_eq!(
+        sorted_names(&registry),
+        ["second"],
+        "a disabled skill is unregistered"
+    );
+
+    // Re-enabling brings the command back with its current description.
+    catalog.set_enabled("first", true).unwrap();
+    run_sync(&sync, &registry, &catalog).await;
+    assert_eq!(sorted_names(&registry), ["first", "second"]);
+    let listed = registry.list();
+    let first = listed.iter().find(|c| c.name == "first").unwrap();
+    assert_eq!(first.description, "first description");
+}
+
+#[tokio::test]
+async fn one_sync_reads_the_catalogue_once_regardless_of_how_many_skills_exist() {
+    // A file-backed provider rescans and re-parses its whole root on every
+    // `get()`. The synchroniser must take one `list()` snapshot and use the
+    // descriptions it already carries instead of calling `get()` per name,
+    // otherwise each sync reads the directory a number of times that grows
+    // with the square of the skill count.
+    let user = TempDir::new().unwrap();
+    let project = TempDir::new().unwrap();
+    for index in 0..12 {
+        write_skill(user.path(), &format!("skill-{index:02}"), "Body.");
+    }
+
+    // Count root scans by wrapping the file provider in a counting provider.
+    struct Counting {
+        inner: Arc<codeagent_plugin_skill_management::FileSystemSkillProvider>,
+        reads: Arc<std::sync::atomic::AtomicUsize>,
+    }
+    impl skill_command_contracts::SkillProvider for Counting {
+        fn list(
+            &self,
+        ) -> Result<
+            Vec<skill_command_contracts::SkillSummary>,
+            skill_command_contracts::ExtensionError,
+        > {
+            self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.list()
+        }
+        fn get(
+            &self,
+            name: &str,
+        ) -> Result<skill_command_contracts::SkillDefinition, skill_command_contracts::ExtensionError>
+        {
+            self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.get(name)
+        }
+        fn scope(&self) -> skill_command_contracts::ExtensionScope {
+            self.inner.scope()
+        }
+        fn priority(&self) -> u32 {
+            self.inner.priority()
+        }
+    }
+
+    let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = Arc::new(SkillCatalogService::new(
+        SkillCatalog::load(&SkillConfig::new(user.path(), project.path())).unwrap(),
+    ));
+    let _handle = counted.register_provider(Arc::new(Counting {
+        inner: Arc::new(
+            codeagent_plugin_skill_management::FileSystemSkillProvider::user(user.path()),
+        ),
+        reads: Arc::clone(&reads),
+    }));
+    let registry = Arc::new(SlashCommandRegistryService::new(
+        codeagent_plugin_slash_command::SlashCommandRegistry::new(),
+    ));
+    let sync = SkillSlashSync::new();
+
+    run_sync(&sync, &registry, &counted).await;
+    assert_eq!(sorted_names(&registry).len(), 12);
+    assert_eq!(
+        reads.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "one sync must read the catalogue exactly once"
+    );
+
+    // A second sync with no change is also a single read.
+    run_sync(&sync, &registry, &counted).await;
+    assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 2);
 }

@@ -37,6 +37,14 @@ impl CommandConfig {
         }
     }
 
+    /// 当前工作目录无法解析时的配置：保留用户级目录，停用项目级来源。
+    ///
+    /// 项目级目录指向一个不存在的路径，扫描时会得到空列表而不是错误，
+    /// 因此用户级命令照常可用，其余服务也不必因为一个目录而无法启动。
+    pub fn without_project_root() -> Self {
+        Self::new(home_dir().join(".cac").join("commands"), "")
+    }
+
     pub fn new(user_root: impl Into<PathBuf>, project_root: impl Into<PathBuf>) -> Self {
         Self {
             user_root: user_root.into(),
@@ -193,9 +201,17 @@ impl CommandCatalog {
     }
 
     pub fn unregister_provider(&self, id: ExtensionProviderId) {
-        if let Ok(mut providers) = self.providers.lock() {
-            providers.retain(|entry| entry.id != id);
-        }
+        // 在锁内只摘除注册项；摘下来的项要等锁释放后才销毁。注册项可能持有
+        // Provider 的最后一个 `Arc`，而 Provider 的析构可能释放它在同一个目录里
+        // 登记的另一条句柄，那会再次请求这把非重入的锁。
+        let removed = if let Ok(mut providers) = self.providers.lock() {
+            providers
+                .extract_if(.., |entry| entry.id == id)
+                .collect::<Vec<_>>()
+        } else {
+            return;
+        };
+        drop(removed);
     }
 
     /// 在锁内复制有序的 Provider 引用，返回后锁已释放。

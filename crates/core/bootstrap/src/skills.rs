@@ -375,13 +375,29 @@ pub(crate) async fn validate(
         }
         Ok(Ok(frontmatter)) => frontmatter,
     };
-    if frontmatter.text("name").is_none() {
-        errors.push(SkillValidationError {
+    match frontmatter.text("name") {
+        None => errors.push(SkillValidationError {
             field: "name".into(),
             line: None,
             message: "frontmatter is missing a name".into(),
             suggestion: Some("add `name: <kebab-case-id>`".into()),
-        });
+        }),
+        // 校验接口必须使用与技能目录相同的名称规则。只检查字段是否存在，
+        // 会把含空格、斜杠或控制字符的名称报告为有效，而目录在加载时会拒绝
+        // 这些名称，用户拿到的结论与实际能否使用不一致。
+        Some(name) => {
+            if let Err(error) = codeagent_extension_assets::validate_skill_name(name) {
+                errors.push(SkillValidationError {
+                    field: "name".into(),
+                    line: None,
+                    message: format!("skill name {name:?} is not a valid asset name: {error}"),
+                    suggestion: Some(format!(
+                        "use 1 to 128 ASCII letters, digits, `-`, `_` or `:` ({})",
+                        error.reason()
+                    )),
+                });
+            }
+        }
     }
     if frontmatter.body.trim().is_empty() {
         errors.push(SkillValidationError {

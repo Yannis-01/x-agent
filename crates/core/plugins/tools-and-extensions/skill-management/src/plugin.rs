@@ -51,7 +51,10 @@ impl Plugin for SkillPlugin {
             context.service_snapshot::<skill_command_contracts::SlashCommandRegistryService>()
         {
             let sync = Arc::new(crate::slash::SkillSlashSync::new());
-            sync.sync(&registry, &catalog);
+            // 目录扫描在阻塞线程池上完成，不占 Tokio 的执行线程。
+            if let Some(skills) = crate::slash::SkillSlashSync::snapshot(catalog.clone()).await {
+                sync.sync(&registry, &catalog, skills);
+            }
             let cancellation = context.cancellation();
             context
                 .spawn_task(async move {
@@ -60,7 +63,11 @@ impl Plugin for SkillPlugin {
                             biased;
                             () = cancellation.cancelled() => break,
                             _ = tokio::time::sleep(SLASH_SYNC_INTERVAL) => {
-                                sync.sync(&registry, &catalog);
+                                if let Some(skills) =
+                                    crate::slash::SkillSlashSync::snapshot(catalog.clone()).await
+                                {
+                                    sync.sync(&registry, &catalog, skills);
+                                }
                             }
                         }
                     }

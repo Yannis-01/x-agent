@@ -85,9 +85,17 @@ pub(super) async fn mount(
         .mount_service::<_, SkillCatalogService>(SkillPlugin, SkillConfig::for_data_dir(data_dir))
         .await?;
     state.bind_skills(skills);
-    let cwd = std::env::current_dir()?;
+    // 工作目录只用来定位项目级命令。解析不出它时只停用项目级来源，
+    // 不能让整段装配失败：后面还有会话、Turn 等服务要在这里挂载。
+    let command_config = match std::env::current_dir() {
+        Ok(cwd) => CommandConfig::for_cwd(&cwd),
+        Err(error) => {
+            tracing::warn!(error = %error, "current directory unavailable; project-level commands are disabled");
+            CommandConfig::without_project_root()
+        }
+    };
     let commands = runtime
-        .mount_service::<_, CommandCatalogService>(CommandPlugin, CommandConfig::for_cwd(&cwd))
+        .mount_service::<_, CommandCatalogService>(CommandPlugin, command_config)
         .await?;
     state.bind_commands(commands);
     let artifacts = runtime

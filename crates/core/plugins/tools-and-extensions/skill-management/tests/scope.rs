@@ -280,3 +280,77 @@ fn a_provider_that_reads_back_into_the_same_catalogue_does_not_deadlock() {
     assert_eq!(catalog.get("wrapped").unwrap().content, "Wrapped.");
     assert_eq!(catalog.load("base").unwrap(), "Base.");
 }
+
+/// 持有同一目录中另一条注册句柄的 Provider。句柄是 RAII 的：Provider 被
+/// 销毁时句柄随之销毁，而这会再次进入目录去注销。
+struct OwnsAnotherRegistration {
+    inner: Fixed,
+    _other: skill_command_contracts::SkillProviderRegistration,
+}
+
+impl SkillProvider for OwnsAnotherRegistration {
+    fn list(&self) -> Result<Vec<SkillSummary>, ExtensionError> {
+        self.inner.list()
+    }
+    fn get(&self, name: &str) -> Result<SkillDefinition, ExtensionError> {
+        self.inner.get(name)
+    }
+    fn scope(&self) -> ExtensionScope {
+        self.inner.scope()
+    }
+    fn priority(&self) -> u32 {
+        self.inner.priority()
+    }
+}
+
+#[test]
+fn unregistering_a_provider_that_owns_another_registration_does_not_deadlock() {
+    // A plugin may keep several registrations together in one provider. If the
+    // catalogue holds the provider's last Arc, removing it destroys the
+    // provider, whose drop releases the other registration, which re-enters
+    // the catalogue. That re-entry must happen after the providers lock is
+    // released, or the unregister waits forever on the lock it holds.
+    let catalog = SkillCatalogService::new(SkillCatalog::new(None));
+    let other = catalog.register_provider(Arc::new(Fixed {
+        name: "other",
+        body: "Other.",
+        scope: ExtensionScope::User,
+        priority: 0,
+    }));
+    // The catalogue must end up as the ONLY owner of the owning provider, so
+    // that unregistering it really destroys it.
+    let owner_id = catalog
+        .register_provider(Arc::new(OwnsAnotherRegistration {
+            inner: Fixed {
+                name: "owner",
+                body: "Owner.",
+                scope: ExtensionScope::User,
+                priority: 1,
+            },
+            _other: other,
+        }))
+        .id();
+
+    // Before the fix this line deadlocked; the test has no timeout, so a
+    // regression hangs visibly instead of failing softly.
+    catalog.unregister_provider(owner_id);
+
+    let names: Vec<String> = catalog
+        .list()
+        .unwrap()
+        .into_iter()
+        .map(|s| s.name)
+        .collect();
+    assert!(
+        names.is_empty(),
+        "the owner and the registration it held are both gone, found {names:?}"
+    );
+    // The lock is usable again.
+    let _again = catalog.register_provider(Arc::new(Fixed {
+        name: "owner",
+        body: "Owner again.",
+        scope: ExtensionScope::User,
+        priority: 1,
+    }));
+    assert_eq!(catalog.load("owner").unwrap(), "Owner again.");
+}

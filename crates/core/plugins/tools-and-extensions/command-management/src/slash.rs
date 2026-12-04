@@ -51,31 +51,32 @@ impl CommandSlashSync {
     }
 
     /// 让注册表与当前目录对齐。幂等。
+    ///
+    /// 只读取一次目录快照：`list()` 返回的摘要已经带有描述，不再为每个名称
+    /// 单独调用 `get()`。文件型 Provider 的 `get()` 每次都会重新扫描并解析
+    /// 整个根目录，按名称逐个查询会让每轮同步的文件读取量随命令数平方增长。
+    /// 快照由调用方在阻塞线程池上取得（见 [`Self::snapshot`]），本方法只做
+    /// 内存中的对齐。
     pub fn sync(
         &self,
         registry: &SlashCommandRegistryService,
         catalog: &Arc<CommandCatalogService>,
+        commands: Vec<skill_command_contracts::CommandSummary>,
     ) {
-        let mut names: Vec<String> = match catalog.list() {
-            Ok(commands) => commands.into_iter().map(|command| command.name).collect(),
-            Err(error) => {
-                tracing::warn!(error = %error, "command slash sync skipped");
-                return;
-            }
-        };
-        names.sort();
+        let mut commands: Vec<_> = commands
+            .into_iter()
+            .map(|command| (command.name, command.description))
+            .collect();
+        commands.sort_by(|left, right| left.0.cmp(&right.0));
         let Ok(mut registered) = self.registered.lock() else {
             return;
         };
-        registered.retain(|registration| names.iter().any(|name| name == registration.name()));
-        for name in &names {
+        registered
+            .retain(|registration| commands.iter().any(|(name, _)| name == registration.name()));
+        for (name, description) in &commands {
             // 描述随资产变化（编辑了 frontmatter，或项目级同名命令覆盖了
             // 用户级的）。只按名称去重会让注册表一直保留第一次注册时的
             // 描述，而执行时 handler 会重新加载正文，造成列表与实际执行不一致。
-            let description = catalog
-                .get(name)
-                .map(|command| command.summary.description)
-                .unwrap_or_default();
             let existing = registered
                 .iter()
                 .position(|registration| registration.name() == name);
@@ -90,7 +91,7 @@ impl CommandSlashSync {
             }
             match registry.register(
                 name,
-                &description,
+                description,
                 &[],
                 Arc::new(CommandInvocation {
                     catalog: catalog.clone(),
@@ -101,6 +102,26 @@ impl CommandSlashSync {
                 Err(error) => {
                     tracing::warn!(command = %name, error = %error, "command slash registration skipped")
                 }
+            }
+        }
+    }
+}
+
+impl CommandSlashSync {
+    /// 在阻塞线程池上读取一次目录快照。文件扫描不占 Tokio 的执行线程；
+    /// 目录读不出来时返回 `None`，调用方保留上一轮的注册不动。
+    pub async fn snapshot(
+        catalog: Arc<CommandCatalogService>,
+    ) -> Option<Vec<skill_command_contracts::CommandSummary>> {
+        match tokio::task::spawn_blocking(move || catalog.list()).await {
+            Ok(Ok(commands)) => Some(commands),
+            Ok(Err(error)) => {
+                tracing::warn!(error = %error, "command slash sync skipped");
+                None
+            }
+            Err(error) => {
+                tracing::warn!(error = %error, "command slash sync task failed");
+                None
             }
         }
     }
