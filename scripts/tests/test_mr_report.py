@@ -177,6 +177,22 @@ class MrQualityReport(unittest.TestCase):
         self.assertEqual(result.count("help: remove the import"), 1)
         self.assertIn("  |  &lt;/details&gt;", result)
         self.assertEqual(result.count("🔴 新增 2 条警告"), 3)
+        # The same compiler excerpt can refer to both new and existing spans.
+        self.gate["existing_findings"] = [f for f in self.gate["added_findings"] if f["column"] == 8]
+        self.gate["added_findings"] = [f for f in self.gate["added_findings"] if f["column"] == 4]
+        _, detail = self.render()
+        added, stock = detail.split("查看存量问题")
+        self.assertIn("src/lib.rs:42:4", added.split("<pre>")[0])
+        self.assertIn("src/lib.rs:42:8", stock.split("<pre>")[0])
+
+    def test_large_compiler_excerpt_keeps_its_location_and_later_raw_diagnostics(self):
+        new = [dict(issue("huge", "check"), rendered="x" * 50000),
+               dict(issue("small", "clippy"), line=53, rendered="warning: small\n  = help: keep me")]
+        self.gate["added_findings"] = new
+        _, detail = self.render()
+        self.assertIn("src/lib.rs:42 · 原文见归档", detail)
+        self.assertIn("<pre>warning: small\n  = help: keep me</pre>", detail)
+        self.assertNotIn("x" * 100, detail)
 
     def test_partial_step_preserves_proven_counts_without_reporting_zero(self):
         self.gate.update(status="partial", added_findings=[issue("genuinely new")],

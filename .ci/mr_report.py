@@ -291,30 +291,65 @@ def collect_evidence(checks, field_name):
 def raw_evidence(entries):
     # rustc can underline multiple primary spans in one rendered message.
     # Count each confirmed location, but print that source excerpt only once.
-    excerpts = defaultdict(int)
+    excerpts = defaultdict(list)
     for item, names in entries:
+        loc = item.get("location") or {}
+        place = ":".join(str(v) for v in (item.get("path") or item.get("file"),
+                                          item.get("line") or loc.get("start_line"),
+                                          item.get("column") or loc.get("start_column")) if v)
         if item.get("rendered"):
-            excerpts[(item["rendered"], tuple(names))] += 1
-    for item, names in entries:
+            key = (item["rendered"], tuple(names))
+        else:
+            key = len(excerpts)
+        excerpts[key].append((item, names, place))
+    for group in excerpts.values():
+        item, names, _ = group[0]
         rule = item.get("code") or item.get("rule_id")
         label = " · ".join(filter(None, (text(rule, 100), "、".join(text(n, 80) for n in names))))
-        original = item.get("rendered")
-        if original:
-            count = excerpts.pop((original, tuple(names)), 0)
-            if not count:
-                continue
-            if count > 1:
-                label += f" · {count} 个位置"
-        else:
-            location = item.get("location") or {}
-            path = item.get("path") or item.get("file")
-            if path:
-                place = ":".join(str(v) for v in (path, item.get("line") or location.get("start_line"),
-                                                  item.get("column") or location.get("start_column")) if v)
-                label += " · " + text(place, 250)
-            original = item.get("message") or item.get("evidence") or json.dumps(item, ensure_ascii=False)
+        if len(group) > 1:
+            label += f" · {len(group)} 个位置"
+        places = "、".join(place for _, _, place in group if place)
+        if places:
+            label += " · " + text(places, 500)
+        original = (item.get("rendered") or item.get("message") or item.get("evidence")
+                    or json.dumps(item, ensure_ascii=False))
         # Escape only for HTML display. Keep tool output, spacing, source and help together.
-        yield f"{label}\n\n<pre>{html.escape(str(original).rstrip(), quote=False)}</pre>\n"
+        yield f"{label}\n\n<pre>{html.escape(str(original).rstrip(), quote=False)}</pre>\n", label
+
+
+def fit_evidence(evidence, budget):
+    # Reserve space for locations first so a long excerpt cannot hide a later finding.
+    candidates = []
+    for entry in evidence:
+        if isinstance(entry, tuple):
+            full, label = entry
+            compact = label + " · 原文见归档"
+            if len(full) < len(compact):
+                compact = full
+        else:
+            compact = full = entry
+        candidates.append((compact, full))
+    locator_budget = budget
+    if sum(len(compact) + 1 for compact, _ in candidates) > budget and any(a != b for a, b in candidates):
+        locator_budget //= 2  # Even a very large stock list should show some complete diagnostics.
+    preview, omitted = [], False
+    for compact, full in candidates:
+        cost = len(compact) + 1
+        if cost > locator_budget:
+            omitted = True
+            continue
+        preview.append((compact, full))
+        locator_budget -= cost
+        budget -= cost
+    for compact, full in preview:
+        if len(full) - len(compact) <= budget:
+            budget -= len(full) - len(compact)
+            yield full
+        else:
+            omitted = True
+            yield compact
+    if omitted:
+        yield "完整明细见归档检查报告。"
 
 
 def value_text(value, unit, delta=False):
@@ -453,14 +488,9 @@ def render(directory, gate_rc, gate_duration, warning="", wiki_path=None, expect
             result.extend(["", "<details open>" if opened else "<details>", f"<summary>{title}</summary>", ""])
             reserve = (len(blocks) - index - 1) * 2000
             remaining = max(0, budget - reserve) if index == 0 and added else budget // (len(blocks) - index)
-            for line in evidence:
-                cost = len(line) + 1
-                if remaining < cost:
-                    result.append("完整明细见归档检查报告。")
-                    break
+            for line in fit_evidence(evidence, remaining):
                 result.append(line)
-                remaining -= cost
-                budget -= cost
+                budget -= len(line) + 1
             result.extend(["", "</details>"])
     return "\n".join(result)
 
