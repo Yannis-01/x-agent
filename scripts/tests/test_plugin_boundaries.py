@@ -480,22 +480,22 @@ fn example(ctx: &Context) { ctx.get::<Tools>(); ctx.reflect().get::<Tools>(visib
                     "SubprocessExecutor" in item for item in CHECKER.check_boundaries(root)
                 ))
 
-    def test_tool_execution_file_tools_cannot_bypass_file_store(self):
+    def test_tool_runtime_file_tools_cannot_bypass_file_store(self):
         cases = (
             ("std::fs", 'use std::fs as filesystem; fn run() { filesystem::read("file"); }'),
             ("tokio::fs", 'use tokio::{fs as filesystem}; async fn run() { filesystem::read("file").await; }'),
         )
         for namespace, source in cases:
             with self.subTest(namespace=namespace):
-                root = self.fixture('', owner="crates/core/plugins/tools-and-extensions/tool-execution")
-                (root / "crates/core/plugins/tools-and-extensions/tool-execution/src/lib.rs").write_text(
+                root = self.fixture('', owner="crates/core/plugins/tools-and-extensions/tool-runtime")
+                (root / "crates/core/plugins/tools-and-extensions/tool-runtime/src/lib.rs").write_text(
                     source, encoding="utf-8")
                 self.assertTrue(any(
                     namespace in item and "FileStore" in item
                     for item in CHECKER.check_boundaries(root)
                 ))
 
-    def test_tool_execution_file_gate_rejects_parent_crate_aliases(self):
+    def test_tool_runtime_file_gate_rejects_parent_crate_aliases(self):
         cases = (
             (
                 "std::fs",
@@ -528,8 +528,8 @@ fn example(ctx: &Context) { ctx.get::<Tools>(); ctx.reflect().get::<Tools>(visib
         for namespace, source in cases:
             with self.subTest(source=source):
                 root = self.fixture(
-                    '', owner="crates/core/plugins/tools-and-extensions/tool-execution")
-                (root / "crates/core/plugins/tools-and-extensions/tool-execution/src/lib.rs").write_text(
+                    '', owner="crates/core/plugins/tools-and-extensions/tool-runtime")
+                (root / "crates/core/plugins/tools-and-extensions/tool-runtime/src/lib.rs").write_text(
                     source, encoding="utf-8")
                 self.assertTrue(any(
                     namespace in item and "FileStore" in item
@@ -545,7 +545,7 @@ fn example(ctx: &Context) { ctx.get::<Tools>(); ctx.reflect().get::<Tools>(visib
                 "SubprocessExecutor",
             ),
             (
-                "crates/core/plugins/tools-and-extensions/tool-execution",
+                "crates/core/plugins/tools-and-extensions/tool-runtime",
                 'async fn run() { runtime::fs::read("file").await; }',
                 "tokio::fs",
                 "FileStore",
@@ -563,7 +563,7 @@ fn example(ctx: &Context) { ctx.get::<Tools>(); ctx.reflect().get::<Tools>(visib
                 ))
 
     def test_tool_gates_reject_contract_reexports_of_provider_apis(self):
-        owner = "crates/core/plugins/tools-and-extensions/tool-execution"
+        owner = "crates/core/plugins/tools-and-extensions/tool-runtime"
         root = self.fixture(
             'service = { path="../../../contracts/service" }', owner=owner)
         (root / "crates/core/contracts/service/src/lib.rs").write_text(
