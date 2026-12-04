@@ -10,14 +10,18 @@ use futures_util::future::BoxFuture;
 use serde::{Serialize, de::DeserializeOwned};
 use std::{collections::BTreeMap, time::Duration};
 
-/// A query can be a serializable struct or a sequence of pairs (including repeated keys).
+/// Parameters produced by a request mapper for the target plugin route.
 pub struct TargetRequest<Q = (), B = ()> {
+    /// Unencoded values for named captures in the target path template.
     pub path: BTreeMap<&'static str, String>,
+    /// Query fields to URL-encode. A sequence of pairs can represent repeated keys.
     pub query: Q,
+    /// Optional value to serialize as the target request body.
     pub body: Option<B>,
 }
 
 impl TargetRequest {
+    /// Starts a mapping with no capture overrides, query parameters, or body.
     pub fn empty() -> Self {
         Self {
             path: BTreeMap::new(),
@@ -28,11 +32,13 @@ impl TargetRequest {
 }
 
 impl<Q, B> TargetRequest<Q, B> {
+    /// Sets or replaces the value for one target path capture.
     pub fn path(mut self, name: &'static str, value: String) -> Self {
         self.path.insert(name, value);
         self
     }
 
+    /// Replaces the complete target query.
     pub fn query<T>(self, query: T) -> TargetRequest<T, B> {
         TargetRequest {
             path: self.path,
@@ -41,6 +47,7 @@ impl<Q, B> TargetRequest<Q, B> {
         }
     }
 
+    /// Sets the JSON body to send to the target.
     pub fn body<T>(self, body: T) -> TargetRequest<Q, T> {
         TargetRequest {
             path: self.path,
@@ -146,9 +153,12 @@ fn clear_body_headers(headers: &mut HeaderMap) {
     }
 }
 
+/// Bounds the resources used to read a target response for JSON conversion.
 #[derive(Clone, Copy)]
 pub struct ResponseLimits {
+    /// Maximum number of response body bytes to buffer. Defaults to 16 MiB.
     pub max_bytes: usize,
+    /// Maximum time to collect the entire response body. Defaults to 300 seconds.
     pub read_timeout: Duration,
 }
 
@@ -161,6 +171,7 @@ impl Default for ResponseLimits {
     }
 }
 
+/// Maps a complete JSON response using the default [`ResponseLimits`].
 pub fn response<I, O>(response: Response, map: fn(I) -> O) -> BoxFuture<'static, Response>
 where
     I: DeserializeOwned + Send + 'static,
@@ -169,6 +180,8 @@ where
     response_with_limits(response, map, ResponseLimits::default())
 }
 
+/// Maps a complete JSON body under the supplied read limits, preserving its HTTP status on success.
+/// An invalid, oversized, 204, 205, or 206 response yields 502. A body read timeout yields 504.
 pub fn response_with_limits<I, O>(
     response: Response,
     map: fn(I) -> O,
@@ -270,6 +283,8 @@ where
     mapped
 }
 
+/// Maps a successful target response to SDK JSON with status 200.
+/// A 204 or 205 requires a fallback value in `on_empty`. Use [`sdk_item_list`] for item ranges.
 pub fn sdk_json_ok<I, O>(
     mut res: Response,
     map: fn(I) -> O,

@@ -1,4 +1,4 @@
-use axum::http::uri::PathAndQuery;
+use axum::http::{StatusCode, uri::PathAndQuery};
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use std::{collections::BTreeMap, io};
 
@@ -50,21 +50,23 @@ impl Target {
         entry: &str,
         query: Option<&str>,
         mapped: Option<&MappedTarget>,
-    ) -> Result<PathAndQuery, ()> {
-        if let Some(mapped) = mapped {
-            if mapped.path.keys().any(|name| {
+    ) -> Result<PathAndQuery, StatusCode> {
+        if let Some(mapped) = mapped
+            && mapped.path.keys().any(|name| {
                 !self
                     .template
                     .split('/')
                     .any(|seg| capture(seg) == Some(*name))
-            }) {
-                return Err(());
-            }
+            })
+        {
+            return Err(StatusCode::INTERNAL_SERVER_ERROR);
         }
         let mut path = match &self.source {
             None => self.template.to_owned(),
             Some(source) => {
-                let matched = source.at(entry).map_err(|_| ())?;
+                let matched = source
+                    .at(entry)
+                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
                 let mut rendered = String::new();
                 for segment in self.template[1..].split('/') {
                     rendered.push('/');
@@ -72,7 +74,7 @@ impl Target {
                         Some(name) => {
                             if let Some(value) = mapped.and_then(|m| m.path.get(name)) {
                                 if value.is_empty() {
-                                    return Err(());
+                                    return Err(StatusCode::BAD_REQUEST);
                                 }
                                 const SEGMENT: percent_encoding::AsciiSet = NON_ALPHANUMERIC
                                     .remove(b'-')
@@ -81,7 +83,12 @@ impl Target {
                                     .remove(b'~');
                                 rendered.extend(utf8_percent_encode(value, &SEGMENT));
                             } else {
-                                rendered.push_str(matched.params.get(name).ok_or(())?);
+                                rendered.push_str(
+                                    matched
+                                        .params
+                                        .get(name)
+                                        .ok_or(StatusCode::INTERNAL_SERVER_ERROR)?,
+                                );
                             }
                         }
                         None => rendered.push_str(segment),
@@ -95,7 +102,7 @@ impl Target {
             path.push('?');
             path.push_str(query);
         }
-        path.parse().map_err(|_| ())
+        path.parse().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
     }
 }
 

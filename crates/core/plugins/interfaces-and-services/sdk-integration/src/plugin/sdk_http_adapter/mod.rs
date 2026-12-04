@@ -1,5 +1,7 @@
 //! Forward SDK requests to configured endpoints on the same host.
+/// Domain-specific forwarding rules registered at startup.
 pub mod conversions;
+/// Typed helpers for mapping request parameters and JSON responses.
 pub mod json;
 mod target;
 
@@ -19,24 +21,32 @@ use tower::ServiceExt;
 #[derive(Clone)]
 struct Forwarded;
 
+/// Registers SDK entry points that dispatch to the local plugin HTTP route table.
 pub struct SdkHttpAdapterPlugin;
+
+/// Maps the incoming request or returns an early response to the SDK caller.
+pub type RequestMapper = fn(Request) -> BoxFuture<'static, Result<Request, Response>>;
 
 /// An alias streams the original bodies. Set a mapper only when the contracts differ.
 #[derive(Clone)]
 pub struct ForwardRoute {
+    /// HTTP method accepted by the SDK entry point.
     pub method: Method,
+    /// SDK route template, including any named path captures.
     pub path: &'static str,
+    /// HTTP method used to look up the target plugin route.
     pub target_method: Method,
     /// Local target template. A full segment such as `{id}` copies an encoded capture from A.
     pub target_path: &'static str,
     /// Runs with A's path captures and query, before rewriting the route.
-    pub request: Option<fn(Request) -> BoxFuture<'static, Result<Request, Response>>>,
+    pub request: Option<RequestMapper>,
     /// Runs for successful responses, including empty ones, except for HEAD targets. Errors pass through unchanged.
     pub response: Option<fn(Response) -> BoxFuture<'static, Response>>,
     context: Vec<fn(&Extensions, &mut Extensions)>,
 }
 
 impl ForwardRoute {
+    /// Creates a forwarding rule that passes request and response bodies through unchanged.
     pub fn alias(
         method: Method,
         path: &'static str,
@@ -65,6 +75,7 @@ impl ForwardRoute {
 }
 
 impl SdkHttpAdapterPlugin {
+    /// Cordis plugin name used for registration.
     pub const NAME: &'static str = "sdk.http.adapter";
 }
 
@@ -127,12 +138,13 @@ impl ForwardRoute {
             },
             None => request,
         };
-        let Ok(path) = path.render(
+        let path = match path.render(
             entry.uri.path(),
             request.uri().query(),
             request.extensions().get::<target::MappedTarget>(),
-        ) else {
-            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        ) {
+            Ok(path) => path,
+            Err(status) => return status.into_response(),
         };
         *request.method_mut() = self.target_method.clone();
         *request.uri_mut() = Uri::from(path);

@@ -199,6 +199,9 @@ async fn authorized_entry_dispatches_to_the_live_target_without_a_listener_round
             },
         )
     });
+    let mut misconfigured_lookup = lookup.clone();
+    misconfigured_lookup.path = "/sdk/misconfigured-lookup";
+    misconfigured_lookup.target_path = "/internal/search/{wrong_name}";
     let mut routes = conversions::routes();
     assert!(
         routes
@@ -218,6 +221,7 @@ async fn authorized_entry_dispatches_to_the_live_target_without_a_listener_round
         dynamic,
         search,
         lookup,
+        misconfigured_lookup,
     ]);
     let adapter = ctx.plugin(SdkHttpAdapterPlugin, routes).await.unwrap();
     adapter.ready().await.unwrap();
@@ -231,7 +235,10 @@ async fn authorized_entry_dispatches_to_the_live_target_without_a_listener_round
             |mut req: Request, next: Next| async move {
                 if !(req.method() == Method::POST
                     || (req.method() == Method::GET
-                        && matches!(req.uri().path(), "/sdk/lookup" | "/api/v2/question")))
+                        && matches!(
+                            req.uri().path(),
+                            "/sdk/lookup" | "/sdk/misconfigured-lookup" | "/api/v2/question"
+                        )))
                     || !req.headers().contains_key("authorization")
                 {
                     return StatusCode::UNAUTHORIZED.into_response();
@@ -333,17 +340,27 @@ async fn authorized_entry_dispatches_to_the_live_target_without_a_listener_round
         .await
         .unwrap();
     assert_eq!(missing_list.status(), StatusCode::BAD_GATEWAY);
-    let lookup = app
-        .clone()
-        .oneshot(
+    let get_lookup = |uri| {
+        app.clone().oneshot(
             Request::builder()
-                .uri("/sdk/lookup?term=a%2Fb%3Fc%23d")
+                .uri(uri)
                 .header("authorization", "Bearer test")
                 .body(Body::empty())
                 .unwrap(),
         )
-        .await
-        .unwrap();
+    };
+    assert_eq!(
+        get_lookup("/sdk/lookup?term=").await.unwrap().status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        get_lookup("/sdk/misconfigured-lookup?term=value")
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+    let lookup = get_lookup("/sdk/lookup?term=a%2Fb%3Fc%23d").await.unwrap();
     assert_eq!(lookup.status(), StatusCode::OK);
     assert_eq!(
         &to_bytes(lookup.into_body(), 64).await.unwrap()[..],
