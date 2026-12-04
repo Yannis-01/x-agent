@@ -1,6 +1,9 @@
 //! 各业务阶段的钩子、事件和业务调用顺序。
 
-use super::*;
+use super::{LoopContext, LoopEngine, LoopPhaseHook, LoopPhaseWaterfall, LoopStage};
+use agent_runtime_contracts::execution_and_scheduling::{
+    LoopErrorReason, Phase, PhaseRecord, PhaseResult,
+};
 
 impl LoopEngine {
     pub(super) async fn run_context_assembly(&self, ctx: &mut LoopContext) {

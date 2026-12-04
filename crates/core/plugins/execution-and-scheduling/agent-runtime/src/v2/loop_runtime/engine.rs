@@ -1,6 +1,70 @@
-//! 编排每轮阶段、Finalize 和续推。
+//! 装配 Loop，编排每轮阶段、Finalize 和续推。
 
-use super::*;
+use super::{
+    DefaultLoopHandle, LoopContext, LoopContinuationInput, LoopContinuationWaterfall,
+    LoopExtension, LoopLifecycleHook, LoopLifecycleStage, LoopLifecycleWaterfall, LoopLimits,
+    LoopStage, LoopStageEvent, LoopStageNotification,
+};
+use crate::v2::conversation_history::ConversationHistory;
+use agent_runtime_contracts::execution_and_scheduling::{
+    Continuation, ErrorPhase, LoopCreateError, LoopErrorReason, LoopInput,
+};
+use agent_runtime_contracts::services::execution_and_scheduling::LoopFactory;
+use cordis_plugin_sdk::PluginRunContext;
+use std::sync::Arc;
+
+/// 复用已装配的阶段服务和扩展，每次创建句柄时重新绑定 Run。
+#[derive(Clone)]
+pub struct LoopEngine {
+    pub(super) extensions: Vec<Arc<dyn LoopExtension>>,
+    pub(super) limits: LoopLimits,
+    /// Loop 所处 Cordis 宿主的运行上下文；创建句柄时按值复制，未注入时为 `None`。
+    pub(super) plugin_ctx: Option<PluginRunContext>,
+    pub(super) conversation_history: Option<ConversationHistory>,
+}
+impl Default for LoopEngine {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+impl LoopEngine {
+    pub fn new() -> Self {
+        Self {
+            extensions: Vec::new(),
+            limits: LoopLimits::default(),
+            plugin_ctx: None,
+            conversation_history: None,
+        }
+    }
+    /// 设置新建 Run 使用的预算，计数在各个 Run 内独立。
+    pub fn with_limits(mut self, limits: LoopLimits) -> Self {
+        self.limits = limits;
+        self
+    }
+    /// 按优先级注册扩展，同一优先级保持原注册顺序。
+    pub fn with_extension(mut self, extension: Arc<dyn LoopExtension>) -> Self {
+        self.extensions.push(extension);
+        self.extensions.sort_by_key(|e| e.priority());
+        self
+    }
+    pub(crate) fn with_conversation_history(mut self, history: ConversationHistory) -> Self {
+        self.conversation_history = Some(history);
+        self
+    }
+    /// 绑定 Loop 所处 Cordis 宿主的运行上下文；之后创建的每个句柄都携带它。
+    pub fn with_plugin_ctx(mut self, plugin_ctx: PluginRunContext) -> Self {
+        self.plugin_ctx = Some(plugin_ctx);
+        self
+    }
+}
+
+impl LoopFactory for LoopEngine {
+    type Handle = DefaultLoopHandle;
+
+    fn create(&self, input: LoopInput) -> Result<Self::Handle, LoopCreateError> {
+        Ok(DefaultLoopHandle::new(input, self.clone()))
+    }
+}
 
 impl LoopEngine {
     pub(super) fn emit_stage(&self, ctx: &LoopContext, stage: LoopStage) {
@@ -55,7 +119,7 @@ impl LoopEngine {
     }
 
     /// 开启新一轮前与取消操作共用控制锁，避免已受理取消后再启动续推。
-    pub(super) async fn run_turns(&self, ctx: &mut LoopContext, control: &Mutex<Control>) {
+    pub(super) async fn run_turns(&self, ctx: &mut LoopContext, handle: &DefaultLoopHandle) {
         if ctx.stopped() {
             return;
         }
@@ -66,14 +130,8 @@ impl LoopEngine {
             return;
         }
         loop {
-            // Opening a turn and accepting an abort share one linearization point.
-            {
-                let mut current = control.lock().unwrap();
-                if current.status != LoopStatus::Running || !ctx.allow_turn() {
-                    break;
-                }
-                ctx.open_turn();
-                current.turn_count = current.turn_count.saturating_add(1);
+            if !handle.try_open_turn(ctx) {
+                break;
             }
             self.run_turn(ctx).await;
             if ctx.fatal || ctx.stopped() {

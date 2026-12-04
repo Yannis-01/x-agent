@@ -1,5 +1,6 @@
-use super::{LoopContext, LoopEngine, LoopErrorReason, UsageSummary};
+use super::{LoopContext, LoopEngine};
 use crate::plugin::LlmRuntimeService;
+use agent_runtime_contracts::execution_and_scheduling::{LoopErrorReason, UsageSummary};
 use cordis_plugin_sdk::ServiceLookupError;
 use core_contracts::{ErrorCategory, ModelFailureDetail};
 use futures_util::StreamExt;

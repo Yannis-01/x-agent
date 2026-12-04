@@ -1,4 +1,5 @@
-use super::{LoopContext, LoopEngine, LoopErrorReason};
+use super::{LoopContext, LoopEngine};
+use agent_runtime_contracts::execution_and_scheduling::LoopErrorReason;
 use context_management_contracts::{
     SessionId,
     context::{ContextApi, ContextContext, RequestContext, ViewError, service::ContextService},
