@@ -180,16 +180,10 @@ impl SqliteStore {
                 attachment_eligible_at,
             )?;
             artifacts::schedule_jobs(tx, proofs, attachment_eligible_at)?;
-            tx.execute(
-                "DELETE FROM event_backlog WHERE session_id=?1",
-                [session_id],
-            )?;
-            tx.execute("DELETE FROM sse_outbox WHERE session_id=?1", [session_id])?;
-            crate::storage::event_delivery::enqueue(
+            super::event_delivery::stage_fact(
                 tx,
-                &format!("session:{session_id}:deleted"),
                 session_id,
-                "session.deleted",
+                "SessionDeleted",
                 serde_json::json!({"sessionID":session_id}),
             )?;
             purge::session_data(tx, session_id)?;
