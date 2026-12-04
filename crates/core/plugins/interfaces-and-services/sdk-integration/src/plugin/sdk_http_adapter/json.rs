@@ -110,7 +110,10 @@ where
             .map_err(IntoResponse::into_response);
         let input = match extracted {
             Ok(input) => input,
-            Err(response) => return Err(error::normalize(response).await),
+            Err(response) => {
+                let streaming = parts.extensions.get::<super::StreamSdkErrors>().is_some();
+                return Err(error::normalize(response, streaming).await);
+            }
         };
         let target = map(input);
         let query = serde_urlencoded::to_string(target.query)

@@ -7,7 +7,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 
-use http_body_util::{BodyExt, Limited};
+use http_body_util::{BodyExt, BodyStream, Limited, StreamBody};
 use std::{convert::Infallible, io::Read};
 
 pub(super) fn response(status: StatusCode) -> Response {
@@ -124,12 +124,20 @@ async fn valid_gzip_envelope(wire: Bytes, limit: usize) -> bool {
 }
 
 // Preserve SDK envelopes, including those assembled by custom mappers.
-pub(super) async fn normalize(original: Response) -> Response {
+pub(super) async fn normalize(mut original: Response, stream_sdk_errors: bool) -> Response {
     let status = original.status();
     if !(status.is_client_error() || status.is_server_error()) {
         return original;
     }
 
+    if stream_sdk_errors && json::is_json(original.headers()) {
+        if original.headers().contains_key(header::TRAILER) {
+            // An exact size hint makes Axum add Content-Length and prevents HTTP/1.1 trailers.
+            original.headers_mut().remove(header::CONTENT_LENGTH);
+            return original.map(|body| Body::new(StreamBody::new(BodyStream::new(body))));
+        }
+        return original;
+    }
     let coding = ContentCoding::from_headers(original.headers());
     if matches!(coding, ContentCoding::Opaque) {
         return original;

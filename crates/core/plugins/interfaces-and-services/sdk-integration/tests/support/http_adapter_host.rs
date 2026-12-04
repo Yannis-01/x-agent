@@ -1,6 +1,6 @@
 #[path = "question_routes.rs"]
 mod question_routes;
-use agent_plugin_http::{Json, Method, Path, RequestDirectory, StatusCode};
+use agent_plugin_http::{ApiError, ApiErrorCode, Json, Method, Path, RequestDirectory, StatusCode};
 use axum::{
     Router,
     extract::Request,
@@ -71,6 +71,21 @@ impl Plugin for Answers {
             "/internal/questions/pending",
             |uri: axum::extract::OriginalUri, body: String| async move {
                 assert!(body.is_empty());
+                if uri.query() == Some("scope=locked") {
+                    return ApiError::new(
+                        StatusCode::CONFLICT,
+                        ApiErrorCode::Conflict,
+                        "Workspace is locked",
+                    )
+                    .unwrap()
+                    .with_error_code("question.workspace_locked")
+                    .with_details(
+                        [("workspace".into(), "locked".into())]
+                            .into_iter()
+                            .collect(),
+                    )
+                    .into_response();
+                }
                 if uri.query() == Some("scope=empty") {
                     return StatusCode::NO_CONTENT.into_response();
                 }
@@ -233,6 +248,10 @@ pub(super) struct TestHost {
 
 impl TestHost {
     pub(super) async fn start() -> Self {
+        Self::with_routes(forwarding_routes()).await
+    }
+
+    pub(super) async fn with_routes(routes: Vec<ForwardRoute>) -> Self {
         let runtime = Runtime::new(tokio::runtime::Handle::current());
         let ctx = runtime.context();
         let host = ctx
@@ -244,10 +263,7 @@ impl TestHost {
             .unwrap();
         let backend = ctx.plugin(Answers, ()).await.unwrap();
         backend.ready().await.unwrap();
-        let adapter = ctx
-            .plugin(SdkHttpAdapterPlugin, forwarding_routes())
-            .await
-            .unwrap();
+        let adapter = ctx.plugin(SdkHttpAdapterPlugin, routes).await.unwrap();
         adapter.ready().await.unwrap();
 
         let http = ctx.get::<HttpServerService>().unwrap();
@@ -265,6 +281,7 @@ impl TestHost {
                                     | "/sdk/misconfigured-lookup"
                                     | "/sdk/custom-error"
                                     | "/api/v2/question"
+                                    | "/internal/questions/pending"
                             )))
                         || !req.headers().contains_key("authorization")
                     {

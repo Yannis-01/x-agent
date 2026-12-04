@@ -252,6 +252,31 @@ async fn adapter_errors_use_sdk_envelopes() {
 }
 
 #[tokio::test]
+async fn target_api_error_is_identical_directly_and_via_sdk_route() {
+    let fixture = TestHost::start().await;
+    let direct = get(&fixture.app, "/internal/questions/pending?scope=locked").await;
+    let forwarded = get(&fixture.app, "/api/v2/question?workspace=locked").await;
+    assert_eq!(direct.status(), StatusCode::CONFLICT);
+    assert_eq!(forwarded.status(), direct.status());
+    assert_eq!(forwarded.headers(), direct.headers());
+    let expected = to_bytes(direct.into_body(), 4096).await.unwrap();
+    let actual = to_bytes(forwarded.into_body(), 4096).await.unwrap();
+    assert_eq!(actual, expected);
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&actual).unwrap(),
+        serde_json::json!({
+            "error": {
+                "code": "conflict",
+                "error_code": "question.workspace_locked",
+                "message": "Workspace is locked",
+                "details": {"workspace": "locked"}
+            }
+        })
+    );
+    fixture.stop().await;
+}
+
+#[tokio::test]
 async fn target_errors_pass_through_and_unmounted_routes_return_not_found() {
     let fixture = TestHost::start().await;
     let app = &fixture.app;
@@ -843,4 +868,84 @@ async fn encoded_mapper_errors_preserve_the_wire_representation() {
         )
         .await;
     }
+}
+
+#[tokio::test]
+async fn streaming_mapper_errors_send_headers_before_trailers() {
+    use axum::http::{HeaderMap, header};
+    use codeagent_plugin_sdk_integration::plugin::sdk_http_adapter::{
+        ForwardRoute,
+        json::{TargetRequest, request_from},
+    };
+    use http_body_util::{BodyExt, Full};
+    use tokio::{
+        io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+        net::{TcpListener, TcpStream},
+        sync::Notify,
+    };
+
+    static RELEASE: Notify = Notify::const_new();
+    const ENVELOPE: &str = r#"{"error":{"code":"service_unavailable","message":"Try later"}}"#;
+    fn busy() -> Response {
+        let body =
+            Full::new(axum::body::Bytes::from_static(ENVELOPE.as_bytes())).with_trailers(async {
+                RELEASE.notified().await;
+                let mut trailers = HeaderMap::new();
+                trailers.insert("x-check", "complete".parse().unwrap());
+                Some(Ok(trailers))
+            });
+        Response::builder()
+            .status(503)
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::RETRY_AFTER, "7")
+            .header(header::TRAILER, "x-check")
+            .body(Body::new(body))
+            .unwrap()
+    }
+    struct Rejected;
+    impl axum::extract::FromRequest<()> for Rejected {
+        type Rejection = Response;
+        async fn from_request(_: Request, _: &()) -> Result<Self, Response> {
+            Err(busy())
+        }
+    }
+    let route = |path| {
+        ForwardRoute::alias(
+            Method::POST,
+            path,
+            Method::GET,
+            "/internal/questions/pending",
+        )
+    };
+    let mut early = route("/sdk/early").stream_sdk_errors();
+    early.request = Some(|req| request_from(req, |_: Rejected| TargetRequest::empty()));
+    let mut mapped = route("/sdk/mapped").stream_sdk_errors();
+    mapped.response = Some(|res| {
+        Box::pin(async move {
+            assert!(res.status().is_success());
+            busy()
+        })
+    });
+    let fixture = TestHost::with_routes(vec![early, mapped]).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = fixture.app.clone();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    for path in ["/sdk/early", "/sdk/mapped"] {
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            let mut client=BufReader::new(TcpStream::connect(addr).await.unwrap());
+            client.get_mut().write_all(format!("POST {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer test\r\nTE: trailers\r\nConnection: TE, close\r\nContent-Length: 0\r\n\r\n").as_bytes()).await.unwrap();
+            let mut headers=String::new();
+            while !headers.ends_with("\r\n\r\n") { assert_ne!(client.read_line(&mut headers).await.unwrap(),0); }
+            assert!(headers.starts_with("HTTP/1.1 503"));
+            assert!(headers.to_ascii_lowercase().contains("\r\nretry-after: 7\r\n"));
+            RELEASE.notify_one();
+            let mut body=String::new();
+            client.read_to_string(&mut body).await.unwrap();
+            assert!(body.contains(ENVELOPE));
+            assert!(body.ends_with("\r\n0\r\nx-check: complete\r\n\r\n"));
+        }).await.expect("headers must arrive before the client releases the trailers");
+    }
+    server.abort();
+    fixture.stop().await;
 }
