@@ -1,12 +1,16 @@
 //! 管理单个 Run 的执行、取消、状态查询和报告结算。
 
-use super::{LoopContext, LoopEngine, LoopLifecycleStage, LoopStage, StopState};
+use super::{
+    LoopContext, LoopEngine, LoopLifecycleStage, LoopStage, StopState,
+    llm_request_invoke::{call_context, configured_model},
+};
 use agent_runtime_contracts::execution_and_scheduling::{
     AbortResult, CleanupReport, ErrorPhase, LoopError, LoopErrorReason, LoopInput, LoopOutcome,
     LoopReport, LoopSnapshot, LoopStatus, RunId,
 };
 use agent_runtime_contracts::services::execution_and_scheduling::LoopHandle;
 use cordis_plugin_sdk::PluginRunContext;
+use core_runtime_services::llm::SessionModelFallback;
 use std::sync::{Arc, Mutex};
 
 #[cfg(test)]
@@ -94,7 +98,13 @@ impl LoopHandle for DefaultLoopHandle {
             self.engine.limits.clone(),
             Arc::clone(&self.stop),
         );
-        self.execute(&mut ctx).await;
+        let fallback = configured_model(&self.input).map_or(
+            SessionModelFallback::Initial,
+            SessionModelFallback::Selected,
+        );
+        fallback
+            .scope(&call_context(&self.input), self.execute(&mut ctx))
+            .await;
         ctx.report
     }
     fn run_id(&self) -> &RunId {

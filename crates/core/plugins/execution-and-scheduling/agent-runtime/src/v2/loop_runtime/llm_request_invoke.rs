@@ -3,18 +3,21 @@ use super::{
     session_append_invoke::{append_completed_block, session_service},
 };
 use agent_runtime_contracts::execution_and_scheduling::{
-    LoopErrorReason, ToolResult, UsageSummary,
+    LoopErrorReason, LoopInput, ToolResult, UsageSummary,
 };
 use context_management_contracts::session::service::SessionService;
 use cordis_plugin_sdk::{ServiceLookupError, ServiceRef};
 use core_contracts::{
-    CallContext, ErrorCategory, ModelFailureDetail, RequestId, SubjectId, TraceId,
+    CallContext, ErrorCategory, ModelFailureDetail, ModelRef, RequestId, SubjectId, TraceId,
 };
 use futures_util::StreamExt;
-use model_access_contracts::{LlmRuntimeService, inference::{
-    AdapterMessage, CallFailure, Chunk, ContentBlock, CoreError, LlmRuntimeApi, MessageContent,
-    ModelTargetOptions, ModelUsage, PrepareCallOptions, Role,
-}};
+use model_access_contracts::{
+    LlmRuntimeService,
+    inference::{
+        AdapterMessage, CallFailure, Chunk, ContentBlock, CoreError, LlmRuntimeApi, MessageContent,
+        ModelTargetOptions, ModelUsage, PrepareCallOptions, Role,
+    },
+};
 use std::{
     collections::BTreeMap,
     time::{Duration, Instant},
@@ -41,7 +44,9 @@ impl LoopEngine {
         let sessions = session_service(plugin_ctx)?;
         service
             .call_async(|service, _| async move {
-                let api = service.bind(call_context(ctx), None).map_err(prepare_error)?;
+                let api = service
+                    .bind(call_context(&ctx.input), None)
+                    .map_err(prepare_error)?;
                 request_model(ctx, api.as_ref(), sessions).await
             })
             .await
@@ -50,17 +55,29 @@ impl LoopEngine {
 }
 
 /// 模型调用的上下文：以本次 Run 标识请求，带上会话和取消信号，不属于任何轮次。
-fn call_context(ctx: &LoopContext) -> CallContext {
-    let run_id = ctx.input.run_id.to_string();
+pub(super) fn call_context(input: &LoopInput) -> CallContext {
+    let run_id = input.run_id.to_string();
     let mut context = CallContext::new(
         RequestId::new(run_id.clone()),
         TraceId::new(run_id),
         Instant::now() + MODEL_CALL_TIMEOUT,
         SubjectId::from(crate::PLUGIN_ID),
     );
-    context.session_id = Some(ctx.input.session_id.clone());
-    context.cancellation_token = ctx.input.cancellation.clone();
+    context.session_id = Some(input.session_id.clone());
+    context.cancellation_token = input.cancellation.clone();
     context
+}
+
+/// Convert a specified instance model into the catalog's model reference.
+pub(super) fn configured_model(input: &LoopInput) -> Option<ModelRef> {
+    let selected = input.agent_context.model.as_ref()?;
+    if selected.provider.trim().is_empty() || selected.model.trim().is_empty() {
+        return None;
+    }
+    Some(ModelRef {
+        provider_id: selected.provider.clone(),
+        model_id: selected.model.clone(),
+    })
 }
 
 async fn request_model(
@@ -75,20 +92,14 @@ async fn request_model(
         ));
     };
     let signal = request.signal.clone();
-    // 调用方未指定模型时快照为 `None`：不提交目标，由模型服务解析会话选择或部署默认模型。
-    let target = ctx.input.agent_context.model.as_ref().and_then(|model| {
-        (!model.provider.trim().is_empty() && !model.model.trim().is_empty()).then(|| {
-            ModelTargetOptions {
-                route: Some(model.provider.clone()),
-                model_id: Some(model.model.clone()),
-            }
-        })
-    });
-    let options = PrepareCallOptions {
-        target,
+    let options = configured_model(&ctx.input).map(|selected| PrepareCallOptions {
+        target: Some(ModelTargetOptions {
+            route: Some(selected.provider_id),
+            model_id: Some(selected.model_id),
+        }),
         ..Default::default()
-    };
-    let prepared = match model.prepare_call(Some(options), Some(signal)).await {
+    });
+    let prepared = match model.prepare_call(options, Some(signal)).await {
         Ok(prepared) => prepared,
         Err(error) => return Err(prepare_error(error)),
     };

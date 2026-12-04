@@ -6,9 +6,10 @@ use core_contracts::{
     ModelAction, ModelCapabilities, ModelChunk, ModelContentBlock, ModelFailure,
     ModelFailureDetail, ModelRef, ModelRouteScope, TextToolCall, TextToolFeedback,
 };
+use core_runtime_services::llm::SessionModelFallback;
 use futures_util::StreamExt;
 use model_access_contracts::{
-    ModelSelectionBackend,
+    ModelSelectionBackend, ModelSelectionError,
     inference::{
         AdapterCall, BlockHeader, CallControls, CallFailure, CallPurpose, Chunk, ChunkStream,
         CodecHandle, ContentBlock, CoreError, LlmRuntimeApi, MessageContent, ModelContextWindow,
@@ -205,15 +206,22 @@ impl CatalogScope<'_> {
             TurnAdmissionScope::Owner(&scope.owner_id)
         });
         let model = match (self.selector, &context.session_id) {
-            (Some(selector), Some(session)) => selector
-                .current(session.as_str(), admission)
-                .map(|choice| choice.model)
-                .map_err(|_| MODEL_UNAVAILABLE)?,
-            (Some(selector), None) => match self.routes {
-                Some(scope) => selector.initial_model_for(admission, scope),
-                None => selector.initial_model(admission),
+            (Some(selector), Some(session)) => {
+                match selector.current(session.as_str(), admission) {
+                    Ok(choice) => choice.model,
+                    Err(ModelSelectionError::SessionNotFound) if target.route.is_none() => {
+                        match SessionModelFallback::for_call(context) {
+                            Some(SessionModelFallback::Selected(model)) => model,
+                            Some(SessionModelFallback::Initial) => {
+                                self.initial_model(selector, admission)?
+                            }
+                            None => return Err(MODEL_UNAVAILABLE),
+                        }
+                    }
+                    Err(_) => return Err(MODEL_UNAVAILABLE),
+                }
             }
-            .map_err(|_| MODEL_UNAVAILABLE)?,
+            (Some(selector), None) => self.initial_model(selector, admission)?,
             (None, Some(_)) => return Err(MODEL_UNAVAILABLE),
             (None, None) => self
                 .routes
@@ -227,6 +235,18 @@ impl CatalogScope<'_> {
             return Err(CoreError::InvalidConfig);
         }
         Ok(model)
+    }
+
+    fn initial_model(
+        &self,
+        selector: &dyn ModelSelectionBackend,
+        admission: TurnAdmissionScope<'_>,
+    ) -> Result<ModelRef, CoreError> {
+        match self.routes {
+            Some(scope) => selector.initial_model_for(admission, scope),
+            None => selector.initial_model(admission),
+        }
+        .map_err(|_| MODEL_UNAVAILABLE)
     }
 }
 

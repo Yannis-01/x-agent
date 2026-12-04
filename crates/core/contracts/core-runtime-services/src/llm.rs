@@ -6,4 +6,64 @@
 //! 传入工作区时须提供与主体、工作区一致的模型可见范围；已接纳的 Core Turn
 //! 由调度器直接提供经核验的本轮运行时。
 
+use core_contracts::{CallContext, ModelRef, RequestId, SessionId, SubjectId, WorkspaceId};
+use std::future::Future;
+
 pub use model_access_contracts::{LlmRuntimeBinder, LlmRuntimeService};
+
+/// Trusted model state supplied by the agent running the current request.
+#[derive(Clone)]
+pub enum SessionModelFallback {
+    /// The agent does not yet have a selected model.
+    Initial,
+    /// The model held by this live agent instance.
+    Selected(ModelRef),
+}
+
+struct AgentModelScope {
+    session_id: SessionId,
+    request_id: RequestId,
+    subject_id: SubjectId,
+    workspace_id: Option<WorkspaceId>,
+    fallback: SessionModelFallback,
+}
+
+tokio::task_local! {
+    static AGENT_MODEL_SCOPE: AgentModelScope;
+}
+
+impl SessionModelFallback {
+    /// Expose the agent's model only within a trusted, authorized session call.
+    pub async fn scope<F: Future>(self, context: &CallContext, future: F) -> F::Output {
+        let Some(session_id) = context.session_id.clone() else {
+            return future.await;
+        };
+        AGENT_MODEL_SCOPE
+            .scope(
+                AgentModelScope {
+                    session_id,
+                    request_id: context.request_id.clone(),
+                    subject_id: context.subject_id.clone(),
+                    workspace_id: context.workspace_id.clone(),
+                    fallback: self,
+                },
+                future,
+            )
+            .await
+    }
+
+    /// Accept a fallback only for the same request, session, and authorized caller.
+    pub fn for_call(context: &CallContext) -> Option<Self> {
+        let session_id = context.session_id.as_ref()?;
+        AGENT_MODEL_SCOPE
+            .try_with(|scope| {
+                (scope.session_id == *session_id
+                    && scope.request_id == context.request_id
+                    && scope.subject_id == context.subject_id
+                    && scope.workspace_id == context.workspace_id)
+                    .then(|| scope.fallback.clone())
+            })
+            .ok()
+            .flatten()
+    }
+}

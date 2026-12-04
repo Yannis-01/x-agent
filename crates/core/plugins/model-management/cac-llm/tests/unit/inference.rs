@@ -338,3 +338,202 @@ async fn known_output_overflow_and_unsupported_text_never_send() {
     assert_eq!(failure.category, ErrorCategory::Validation);
     assert_eq!(sends.load(Ordering::Relaxed), 0);
 }
+
+struct SessionSelectorFixture {
+    current: Result<ModelRef, ModelSelectionError>,
+    initial: ModelRef,
+}
+
+impl ModelSelectionBackend for SessionSelectorFixture {
+    fn current(
+        &self,
+        _: &str,
+        _: TurnAdmissionScope<'_>,
+    ) -> Result<model_access_contracts::SessionModelChoice, ModelSelectionError> {
+        self.current
+            .clone()
+            .map(|model| model_access_contracts::SessionModelChoice {
+                model,
+                stored: None,
+                revision: None,
+            })
+    }
+
+    fn initial_model(&self, _: TurnAdmissionScope<'_>) -> Result<ModelRef, ModelSelectionError> {
+        Ok(self.initial.clone())
+    }
+
+    fn initial_model_for(
+        &self,
+        _: TurnAdmissionScope<'_>,
+        _: &ModelRouteScope,
+    ) -> Result<ModelRef, ModelSelectionError> {
+        unreachable!()
+    }
+
+    fn select_for_session(
+        &self,
+        _: &str,
+        _: TurnAdmissionScope<'_>,
+        _: &ModelRef,
+    ) -> Result<(), ModelSelectionError> {
+        unreachable!()
+    }
+
+    fn restore_default(
+        &self,
+        _: &str,
+        _: TurnAdmissionScope<'_>,
+    ) -> Result<ModelRef, ModelSelectionError> {
+        unreachable!()
+    }
+
+    fn resolve_role(
+        &self,
+        _: core_contracts::ModelRole,
+        _: Option<&str>,
+        _: TurnAdmissionScope<'_>,
+    ) -> Result<ModelRef, ModelSelectionError> {
+        unreachable!()
+    }
+
+    fn default_preference(
+        &self,
+        _: TurnAdmissionScope<'_>,
+    ) -> Result<Option<ModelRef>, ModelSelectionError> {
+        unreachable!()
+    }
+
+    fn set_default(
+        &self,
+        _: TurnAdmissionScope<'_>,
+        _: Option<&ModelRef>,
+    ) -> Result<(), ModelSelectionError> {
+        unreachable!()
+    }
+}
+
+#[tokio::test]
+async fn missing_session_uses_only_the_current_requests_agent_model() {
+    let model = ModelRef {
+        provider_id: "test".into(),
+        model_id: "org/instance-model".into(),
+    };
+    let default_model = ModelRef {
+        provider_id: model.provider_id.clone(),
+        model_id: "org/default-model".into(),
+    };
+    let adapter: Arc<dyn ModelAdapter> = Arc::new(FakeModel {
+        sends: Arc::new(AtomicUsize::new(0)),
+        capabilities: ModelCapabilities {
+            context_window: Some(128),
+            ..Default::default()
+        },
+        profile: None,
+    });
+    let catalog = LlmRuntime::new(
+        default_model.clone(),
+        vec![ModelProviderInfo {
+            id: model.provider_id.clone(),
+            name: "Test provider".into(),
+            models: vec![model.model_id.clone(), default_model.model_id.clone()],
+            default_model: default_model.model_id.clone(),
+        }],
+        BTreeMap::from([
+            (model.clone(), adapter.clone()),
+            (default_model.clone(), adapter),
+        ]),
+    );
+    let mut context = runtime(&catalog).context;
+    context.session_id = Some("active-session".into());
+    let selector = SessionSelectorFixture {
+        current: Err(ModelSelectionError::SessionNotFound),
+        initial: default_model.clone(),
+    };
+    let bound =
+        ScopedModelRuntime::for_catalog(&catalog, Some(&selector), None, context.clone(), CODECS);
+
+    assert!(matches!(
+        bound.prepare_call(None, None).await,
+        Err(MODEL_UNAVAILABLE)
+    ));
+    let prepared = SessionModelFallback::Selected(model.clone())
+        .scope(&context, bound.prepare_call(None, None))
+        .await
+        .unwrap();
+    assert_eq!(prepared.model_info.model, model);
+    let window = SessionModelFallback::Selected(model.clone())
+        .scope(&context, bound.model_context_window(None))
+        .await
+        .unwrap();
+    assert_eq!(window.model, model);
+    assert_eq!(window.context_window, 128);
+
+    let controls = PrepareCallOptions {
+        target: None,
+        controls: Some(CallControls::default()),
+    };
+    let prepared = SessionModelFallback::Selected(model.clone())
+        .scope(&context, bound.prepare_call(Some(controls), None))
+        .await
+        .unwrap();
+    assert_eq!(prepared.model_info.model, model);
+    assert_eq!(
+        SessionModelFallback::Initial
+            .scope(&context, bound.prepare_call(None, None))
+            .await
+            .unwrap()
+            .model_info
+            .model,
+        default_model
+    );
+
+    let mut unrelated = context.clone();
+    unrelated.session_id = Some("another-session".into());
+    let result = SessionModelFallback::Selected(model.clone())
+        .scope(&unrelated, bound.prepare_call(None, None))
+        .await;
+    assert!(matches!(result, Err(MODEL_UNAVAILABLE)));
+
+    let explicit = PrepareCallOptions {
+        target: Some(ModelTargetOptions {
+            route: Some(default_model.provider_id.clone()),
+            model_id: Some(default_model.model_id.clone()),
+        }),
+        controls: None,
+    };
+    let prepared = SessionModelFallback::Selected(model.clone())
+        .scope(&context, bound.prepare_call(Some(explicit), None))
+        .await
+        .unwrap();
+    assert_eq!(prepared.model_info.model, default_model);
+
+    for (current, expected) in [
+        (Ok(default_model.clone()), Ok(default_model)),
+        (
+            Err(ModelSelectionError::Unavailable),
+            Err(MODEL_UNAVAILABLE),
+        ),
+        (
+            Err(ModelSelectionError::ModelUnavailable),
+            Err(MODEL_UNAVAILABLE),
+        ),
+    ] {
+        let selector = SessionSelectorFixture {
+            current,
+            initial: model.clone(),
+        };
+        let bound = ScopedModelRuntime::for_catalog(
+            &catalog,
+            Some(&selector),
+            None,
+            context.clone(),
+            CODECS,
+        );
+        let result = SessionModelFallback::Selected(model.clone())
+            .scope(&context, bound.prepare_call(None, None))
+            .await
+            .map(|prepared| prepared.model_info.model);
+        assert_eq!(result, expected);
+    }
+}

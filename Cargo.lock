@@ -809,6 +809,7 @@ dependencies = [
  "cordis-plugin-sdk",
  "core-contracts",
  "core-plugin-catalog",
+ "core-runtime-services",
  "ed25519-dalek",
  "futures-util",
  "getrandom 0.4.3",
